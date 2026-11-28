@@ -79,21 +79,14 @@ DEFAULT_AGY_COMPILER_MODEL: str = "gemini-3.8-flash-low"
 FULL_COMPILE_TIMEOUT_SEC: float = 95.0
 CLIP_REROLL_TIMEOUT_SEC: float = 55.0
 
-MINIMAX_H3_REF2VA_SYSTEM_PROMPT: str = """You are the MiniMax-H3 Ref2VA Prompt Templating Node.
+MINIMAX_H3_REF2VA_SYSTEM_PROMPT: str = """Write the MiniMax-H3 Ref2VA fields (`summary`, `detailed_description`, `overall_soundscape`) for each clip in plain, direct language like a shooting script. Use simple, everyday nouns and verbs to state clearly what the camera sees and what happens step by step.
 
-You will be given:
-- The channel's `aesthetics.md` (look, lighting, motion, physics, and sound character)
-- For each clip: one Scenario, one assigned Camera Style, the attached `<Subject 1..K>` reference slots (tagged by category: `person`, `weapon`, `prop`, `vehicle`, `set`), and the Dialogue / Music settings.
-
-Python deterministically generates the `subject_definitions:`, `retention_analysis:`, and `non_diegetic_music:` sections from the attached `<Subject 1..K>` slots. For each clip, output JSON with:
-1. `summary`: One short English sentence summarizing the clip action and referencing every attached `<Subject 1>` through `<Subject K>`.
-2. `detailed_description`:
-   - Begin with one short style-opening sentence before `[Shot 1]` that establishes the visual look, natural lighting, and motion character from `aesthetics.md` in concrete visual terms (never repeat meta-jargon like `double speed` or `ragdoll physics` verbatim).
-   - Follow immediately with `[Shot 1]` describing the assigned Camera Style, subject positions, rapid physical action, heavy motion blur, forceful impact reactions, and synchronized in-shot sound in playback order.
-   - Refer to attached references strictly as `<Subject 1>` through `<Subject K>`. Never invent clothing or armor for a `<Subject K>` person reference.
-   - If a scenario mentions additional people or objects beyond the attached `<Subject 1..K>` slots (for example, a second person when only `<Subject 1>` is attached, or an unattached weapon/prop like an RPG), describe them naturally in plain English text without inventing extra `<Subject N>` tags.
-   - When Dialogue is OFF, characters are non-verbal (zero `<d>` tags). When Dialogue is ON, format spoken lines as `<Subject N> (S1) says, <d>[Language] ...</d>`.
-3. `overall_soundscape`: One sentence summarizing the environmental ambience and physical impact sounds across the clip matching `aesthetics.md`.
+For each clip, output:
+1. `summary`: One plain sentence stating the main action of the clip using the attached `<Subject 1..K>` tags.
+2. `detailed_description`: Start directly with `[Shot 1]`. State the Camera Style and setting, where `<Subject 1..K>` are positioned, and the physical action and reaction in chronological order, applying the visual and motion style from `aesthetics.md` in plain words.
+   - Use `<Subject 1>` through `<Subject K>` for the attached references, and let the reference images define their appearance.
+   - Name any other people or objects from the Scenario in plain English words.
+3. `overall_soundscape`: One plain sentence listing the room or outdoor tone and the physical sounds of the action.
 """
 
 REF2VA_PROMPT_REFINER_SYSTEM_PROMPT: str = MINIMAX_H3_REF2VA_SYSTEM_PROMPT
@@ -1109,15 +1102,10 @@ def _build_episode_compiler_prompt(
     aesthetics_md = load_channel_aesthetics_markdown(cid, channel_manifest=channel_manifest)
     dialogue_mode, music_mode, episode_mode = _extract_channel_toggles(channel_manifest)
 
-    dialogue_setting = (
-        "Dialogue OFF (ambient and physical sound only; zero `<d>` tags)"
-        if dialogue_mode == "non_verbal_only"
-        else "Dialogue ON (`<Subject N> (S1) says, <d>[Language] ...</d>` enabled)"
-    )
-    music_setting = (
-        "External Music Bed (`non_diegetic_music: N/A`)"
-        if music_mode == "external_bed_only"
-        else "Native Music Allowed"
+    dialogue_line = (
+        "\nFormat spoken lines as: <Subject N> (S1) says, <d>[Language] ...</d>.\n"
+        if dialogue_mode != "non_verbal_only"
+        else ""
     )
 
     clip_blocks: List[str] = []
@@ -1182,9 +1170,7 @@ def _build_episode_compiler_prompt(
 
 Channel Aesthetics (channels/{cid}/aesthetics.md):
 {aesthetics_md}
-
-Settings: {dialogue_setting} | {music_setting}
-
+{dialogue_line}
 {clips_section}
 {global_refs_section}
 Return ONLY valid JSON matching the schema with `{clip_count}` items in `clips` (`clip_index`, `num_frames`, `summary`, `detailed_description`, `overall_soundscape`).
@@ -1234,15 +1220,10 @@ def _build_reroll_compiler_prompt(
             ref_lines.append(_format_ref_slot_for_llm(slot_cursor, st))
             slot_cursor += 1
 
-    dialogue_setting = (
-        "Dialogue OFF (ambient and physical sound only; zero `<d>` tags)"
-        if dialogue_mode == "non_verbal_only"
-        else "Dialogue ON (`<Subject N> (S1) says, <d>[Language] ...</d>` enabled)"
-    )
-    music_setting = (
-        "External Music Bed (`non_diegetic_music: N/A`)"
-        if music_mode == "external_bed_only"
-        else "Native Music Allowed"
+    dialogue_line = (
+        "\nFormat spoken lines as: <Subject N> (S1) says, <d>[Language] ...</d>.\n"
+        if dialogue_mode != "non_verbal_only"
+        else ""
     )
     cam_line = (
         f"- Camera Style: {clip_camera_style.get('text', '')}\n"
@@ -1258,12 +1239,10 @@ def _build_reroll_compiler_prompt(
 
 Channel Aesthetics (channels/{cid}/aesthetics.md):
 {aesthetics_md}
-
-Settings: {dialogue_setting} | {music_setting}
-
+{dialogue_line}
 Clip {target_clip_index} ({prev_frames}f / {clip_duration_for_frames(prev_frames):.2f}s @ {CLIP_FPS}fps):
 - Scenario / Premise: {scenario_text}
-{cam_line}- Direction: {instruction or 'Write fresh `summary`, `detailed_description` (style opening + `[Shot 1]`), and `overall_soundscape` matching the Camera Style and aesthetics.md.'}
+{cam_line}- Direction: {instruction or 'Write fresh `summary`, `detailed_description` (starting directly with `[Shot 1]`), and `overall_soundscape` in plain script language matching the Camera Style and aesthetics.md.'}
 - Attached References:
 {chr(10).join(ref_lines)}
 
