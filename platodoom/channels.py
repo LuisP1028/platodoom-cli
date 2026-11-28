@@ -230,11 +230,11 @@ def load_channel_aesthetics_markdown(
     repo_dir: Optional[Union[str, Path]] = None,
 ) -> str:
     """
-    Loads the channel's `aesthetics.md` markdown document:
+    Loads any channel's `aesthetics.md` markdown document:
       1. Explicit `aesthetics_markdown` in `channel_manifest` if populated.
       2. Repo-local `channels/<channel_id>/aesthetics.md` file if present.
       3. `channel_manifest["aesthetic_vibe"]` / `style_bible["aesthetic_vibe"]`.
-      4. `KNIGHTCORE_DEFAULT_AESTHETIC_VIBE` for `knightcore`.
+      4. Default channel aesthetics markdown.
     """
     cid = validate_channel_id(channel_id)
     if isinstance(channel_manifest, Mapping):
@@ -257,165 +257,26 @@ def load_channel_aesthetics_markdown(
             return vibe
     if cid == KNIGHTCORE_CHANNEL_ID:
         return KNIGHTCORE_DEFAULT_AESTHETIC_VIBE
-    return ""
+    return (
+        f"# {cid} Aesthetics\n\n"
+        "- **Look & Lighting:** Live-action realism with natural location lighting and authentic surface texture.\n"
+        "- **Motion & Physics:** Continuous physical movement with natural momentum and clear action readability.\n"
+        "- **Sound:** Diegetic environmental ambience and physical impact sound matched to visible action."
+    )
+
 
 KNIGHTCORE_DEFAULT_STYLE_BIBLE: Dict[str, Any] = {
     "version": KNIGHTCORE_STYLE_BIBLE_VERSION,
     "aesthetic_vibe": KNIGHTCORE_DEFAULT_AESTHETIC_VIBE,
     "disambiguation_rule": (
-        "Preserve <Picture 1..K> appearance faithfully inside gritty, lived-in modern locations (dim basements, "
-        "neon dive bars, 2am diners, convenience stores, night parking lots, backyards, bowling alleys). "
-        "Treat <Picture 1..K> as exact visual ground truth without inventing armor not in the photo (and without "
-        "stripping masks/armor that ARE in the photo); use varied, kinetic, candid camera angles and real-world "
-        "physical velocity/reactions — never flat side-profile stage diagrams, slow-motion floating projectiles, "
-        "floor camera-drops, or fantasy castle / Renaissance faire settings."
-    ),
-    "era_and_medium": (
-        "Raw 2000s / late-night underground found-footage chaos in 16:9 landscape (1344x768): "
-        "gritty handheld MiniDV camcorder with harsh practical/direct flash, off-axis bystander smartphone, "
-        "fixed high-angle corner security CCTV (zero fake REC/date HUD), or kinetic low-angle wide tracking "
-        "matched naturally and varied across clips."
+        "Preserve <Picture 1..K> identity faithfully as <Subject 1..K> inside the target scene without "
+        "carrying over the reference image background."
     ),
     "aspect_ratio": "16:9",
     "resolution": "1344x768",
     "dialogue_mode": "non_verbal_only",
     "music_mode": "external_bed_only",
     "episode_mode": "multi_scenario_montage",
-    "camera_playbook": [
-        {
-            "id": "handheld_camcorder",
-            "label": "Gritty 2000s Handheld Camcorder (3/4 Diagonal / OTS)",
-            "lens": "wide 24-28mm MiniDV camcorder lens with raw organic motion blur and imperfect focus",
-            "framing": "tight 3/4 diagonal or over-the-shoulder candid angle positioned in the room with depth (NEVER a flat 90-degree side-profile stage diagram)",
-            "lighting": "dim single hanging tungsten bulb, neon bar spill, or harsh direct on-camera flash with deep background shadow falloff",
-            "motion": "raw handheld breathing and natural operator recoil/jolt on impact without dropping to the floor",
-            "ontology": [
-                "ada-filmontology:Montage/FoundFootage=home video",
-                "awesome-visual-realism:04-camera-motion#9-handheld-shaky",
-            ],
-        },
-        {
-            "id": "bystander_smartphone",
-            "label": "Off-Axis Bystander Smartphone Witness",
-            "lens": "wide smartphone lens with authentic daylight glare or gritty night noise",
-            "framing": "candid low-angle or 3/4 diagonal witness framing with foreground depth and dynamic subject motion",
-            "lighting": "harsh afternoon sun, gritty practical lamps, or dim night ambience matched to location (never flat sterile studio lighting)",
-            "motion": "reactive handheld tracking, stepping back or jolting naturally as chaos erupts",
-            "ontology": [
-                "ada-filmontology:Montage/FoundFootage=witness",
-                "awesome-visual-realism:04-camera-motion#9-handheld-shaky",
-            ],
-        },
-        {
-            "id": "corner_security_cctv",
-            "label": "Fixed High-Angle Corner Security CCTV (Zero HUD)",
-            "lens": "wide corner security lens looking diagonally downward across the room",
-            "framing": "elevated high-angle corner mount overlooking booth, aisle, or parking lane (zero fake REC/date HUD)",
-            "lighting": "dim 2am buzzing overhead fluorescent tubes against dark night windows or 2200K sodium-vapor streetlamps",
-            "motion": "fixed wall/ceiling mount capturing violent physical trajectories and flying debris across the floor",
-            "ontology": [
-                "ada-filmontology:Montage/FoundFootage=surveillance",
-                "video-notation-schema:shot_parameters.camera_angle=high_angle",
-            ],
-        },
-        {
-            "id": "action_cam",
-            "label": "Kinetic Low-Angle Wide Tracking",
-            "lens": "low wide-angle handheld/action lens with crisp motion blur and physical proximity",
-            "framing": "low-angle kinetic tracking pan running alongside moving vehicles, leaps, or heavy impacts",
-            "lighting": "raw outdoor sunlight, night floodlights, or harsh practical fire/muzzle illumination",
-            "motion": "fast kinetic pan/follow matching real-world speed, weight, and sudden shockwave recoil",
-            "ontology": [
-                "video-notation-schema:shot_parameters.camera_motion=tracking",
-                "ai-shortfilm-prompts:genre-camera-sop#2-action",
-            ],
-        },
-    ],
-    "camera_grammar": {
-        "primary_cameras": [
-            "Tight 3/4 diagonal or over-the-shoulder 2000s handheld camcorder with harsh practical/flash falloff and real recoil",
-            "Off-axis low-angle bystander smartphone witness tracking and reacting naturally to the blast/impact",
-            "Fixed high-angle corner security CCTV looking diagonally down over dim 2am rooms (zero fake HUD/REC text)",
-            "Kinetic low-angle wide tracking shot panning at full speed with vehicles, stunts, and violent impacts",
-        ],
-        "depth_of_field": "natural candid focus with real motion blur on fast impacts and raw foreground/background depth",
-        "angles": ["three_quarter_diagonal", "over_the_shoulder", "high_angle", "low_angle", "point_of_view"],
-        "motion": (
-            "varied kinetic handheld, tracking, or elevated corner-CCTV framing with authentic recoil and weight — "
-            "NEVER repetitive flat eye-level left-to-right side-profile stage shots, and never drop the camera onto the floor"
-        ),
-    },
-    "lighting_color": {
-        "direct_flash_mode": (
-            "dim gritty interior lit by a single hanging tungsten bulb or neon spill plus harsh direct on-camera "
-            "camcorder flash with deep shadow falloff, specular hotspots, and raw flash exposure jump on blasts"
-        ),
-        "bystander_practical_mode": (
-            "authentic gritty location lighting matched to time of day: dim 2am diner/store fluorescents against "
-            "black night windows, amber sodium-vapor parking lots, or raw sunlit outdoor contrast with crisp shadows — "
-            "zero sterile flat sitcom lighting and zero studio softbox fill"
-        ),
-        "color_design": (
-            "raw high-contrast candid footage with gritty real-world grain, imperfect highlights, natural motion blur, "
-            "and zero glossy Hollywood teal-and-orange cinema LUT"
-        ),
-    },
-    "audio_grammar": {
-        "music_bed_role": (
-            "Continuous 48kHz stereo external music bed (channels/<id>/music/, -13 dB ducked, 0.15s "
-            "cut crossfade, 1.2s tail fade) when music_mode == 'external_bed_only' (non_diegetic_music: N/A)"
-        ),
-        "diegetic_sfx_directive": (
-            "Raw, heavy diegetic ambience and physical Foley sounds matched strictly to visible "
-            "motion and impact (dim room hum, clattering chips, thunderous split-second rocket blast, roaring "
-            "flamethrower combustion, shattering ceramic plates and syrup bottles, violent water deluge, tires "
-            "ripping grass) without any canned boilerplate disclaimer sentence."
-        ),
-        "dialogue_rule": (
-            "Channel-scoped: default 'non_verbal_only' (0 spoken words, zero <d> tags); custom channels "
-            "may opt into 'dialogue_allowed' for spoken <d>[Language] ...</d> cues."
-        ),
-    },
-    "montage_pacing": {
-        "default_mode": "multi_scenario_montage",
-        "clip_count_range": [MIN_EPISODE_CLIPS, MAX_EPISODE_CLIPS],
-        "default_clip_count": DEFAULT_EPISODE_CLIPS,
-        "frame_ladder_24fps": list(VALID_CLIP_NUM_FRAMES),
-        "primary_fast_cut_frames": list(FAST_MONTAGE_NUM_FRAMES),
-        "extended_punchline_frames": [90, 107, 124],
-        "rhythm": (
-            "Flexible multi-scenario montage (or continuous_narrative per channel toggle) using native "
-            "17k+5 frame counts (56, 73, 90, 107, 124) @ 24fps matched cleanly to the physical action."
-        ),
-        "recommended_refs_per_clip": [1, 4],
-        "max_refs_per_clip": MAX_REFS_PER_CLIP,
-        "zero_cross_clip_carryover": True,
-    },
-    "anti_patterns": [
-        "repetitive flat eye-level left-to-right side-profile stage shots ('camera-left ... camera-right ... stays steadily centered')",
-        "slow-motion floating projectiles or staged physics demos (rockets, explosions, and hits must happen at brutal real-world speed)",
-        "frozen wax-mannequin posture caused by repeating 'deadpan' and stripping natural human weight, recoil, and flinching",
-        "sterile, brightly and evenly lit sitcom/stock-video lighting that destroys gritty late-night found-footage atmosphere",
-        "dropping or knocking the camera onto the floor so the primary payoff leaves frame",
-        "forcing medieval steel armor overrides when <Picture 1..K> does not depict armor",
-        "synthetic VHS tracking bars, fake REC HUD overlays, fake CCTV date-stamps, subtitles, or watermarks",
-        "glossy Hollywood teal-and-orange LUT or sterile studio softbox lighting",
-        "replacing everyday modern environments with fantasy castles, medieval villages, or Renaissance faires",
-        "vertical 9:16 framing (strictly 16:9 landscape 1344x768)",
-    ],
-    "craft_lookup_citations": [
-        "video-notation-schema:shot_parameters.camera_angle=high_angle|low_angle|over_the_shoulder",
-        "video-notation-schema:shot_parameters.camera_motion=handheld|pan|tracking",
-        "ada-filmontology:ImageComposition/LightContrast=high",
-        "ada-filmontology:Montage/FoundFootage=home video|witness|surveillance",
-        "ada-filmontology:Acoustics/DominantAcousticLevel=sounds",
-        "ada-filmontology:Acoustics/SoundGestureDynamics=explosive|swell",
-        "awesome-visual-realism:01-physical-realism#layer-4-contact-physics",
-        "awesome-visual-realism:01-physical-realism#layer-7-lighting-physics",
-        "awesome-visual-realism:04-camera-motion#9-handheld-shaky",
-        "ai-shortfilm-prompts:genre-camera-sop#2-action",
-        "movielabs-omc:NarrativeAudio",
-    ],
 }
 
 KNIGHTCORE_VISUAL_BIBLE: Dict[str, Any] = copy.deepcopy(KNIGHTCORE_DEFAULT_STYLE_BIBLE)
@@ -624,92 +485,9 @@ KNIGHTCORE_DEFAULT_SEED_BANK: List[Dict[str, Any]] = [
     },
 ]
 
-SEED_AUTO_ASSET_BINDING_MAP: Dict[str, Dict[str, Any]] = {
-    "kc-seed-01-poker-rpg": {
-        "subfolder": "weapons",
-        "kind": "weapon",
-        "default_label": "rpg launcher",
-        "keywords": ("rpg", "rocket_launcher", "rocket", "bazooka", "launcher"),
-    },
-    "kc-seed-03-pool-flamethrower-grill": {
-        "subfolder": "weapons",
-        "kind": "weapon",
-        "default_label": "flamethrower",
-        "keywords": ("flamethrower", "flame_thrower", "torch"),
-    },
-    "kc-seed-04-backyard-trebuchet-keg": {
-        "subfolder": "props",
-        "kind": "prop",
-        "default_label": "wooden catapult",
-        "keywords": ("catapult", "trebuchet", "keg"),
-    },
-    "kc-seed-06-bowling-battering-ram": {
-        "subfolder": "props",
-        "kind": "prop",
-        "default_label": "bowling ball",
-        "keywords": ("bowling_ball", "bowling"),
-    },
-    "kc-seed-07-parking-lot-bat-splinter": {
-        "subfolder": "weapons",
-        "kind": "weapon",
-        "default_label": "wooden baseball bat",
-        "keywords": ("baseball_bat", "wooden_bat", "bat"),
-    },
-    "kc-seed-09-corner-store-bottle-smash": {
-        "subfolder": "props",
-        "kind": "prop",
-        "default_label": "slushie machine",
-        "keywords": ("slushie", "slush"),
-    },
-    "kc-seed-10-linebacker-houseparty-bounce": {
-        "subfolder": "props",
-        "kind": "prop",
-        "default_label": "folding table",
-        "keywords": ("folding_table", "table"),
-    },
-    "kc-seed-11-culdesac-dirtbike-joust": {
-        "subfolder": "vehicles",
-        "kind": "vehicle",
-        "default_label": "shopping cart",
-        "keywords": ("shopping_cart", "cart"),
-    },
-    "kc-seed-12-garage-roof-table-drop": {
-        "subfolder": "props",
-        "kind": "prop",
-        "default_label": "folding table",
-        "keywords": ("folding_table", "table"),
-    },
-    "kc-seed-13-parking-lot-cart-joust": {
-        "subfolder": "vehicles",
-        "kind": "vehicle",
-        "default_label": "shopping cart",
-        "keywords": ("shopping_cart", "cart"),
-    },
-    "kc-seed-14-golf-cart-pool-ramp": {
-        "subfolder": "vehicles",
-        "kind": "vehicle",
-        "default_label": "golf cart",
-        "keywords": ("golf_cart", "golfcart", "buggy"),
-    },
-    "kc-seed-15-drive-thru-coupon-mace": {
-        "subfolder": "weapons",
-        "kind": "weapon",
-        "default_label": "air cannon",
-        "keywords": ("air_cannon", "cannon", "launcher"),
-    },
-    "kc-seed-17-slushie-broadsword-brawl": {
-        "subfolder": "props",
-        "kind": "prop",
-        "default_label": "chip rack",
-        "keywords": ("chip_rack", "rack"),
-    },
-    "kc-seed-18-parking-spot-flail-showdown": {
-        "subfolder": "vehicles",
-        "kind": "vehicle",
-        "default_label": "shopping cart",
-        "keywords": ("shopping_cart", "cart"),
-    },
-}
+# Automatic regex/keyword asset binding is disabled by design: physical props, weapons,
+# and vehicles are strictly opt-in (explicit UI selection, seed pin, or @mention in prompt).
+SEED_AUTO_ASSET_BINDING_MAP: Dict[str, Dict[str, Any]] = {}
 
 _LEGACY_V2_DEFAULT_SEED_IDS: frozenset[str] = frozenset(
     {
@@ -1532,14 +1310,22 @@ def format_ref2va_prompt(
             return ASSET_SUBFOLDER_TO_KIND.get(sub, "prop")
         return "set"
 
+    max_slot = len(refs_list)
+
+    def _clamp_or_format_subject_slot(match: re.Match[str]) -> str:
+        n = int(match.group(1))
+        if 1 <= n <= max_slot:
+            return f"<Subject {n}>"
+        return "the other person"
+
     def _to_subject_tokens(text_in: str) -> str:
         t = str(text_in or "").strip()
         if not t:
             return ""
-        # Normalize `<Picture i>` -> `<Subject i>` inside visual narrative & summary for idiomatic Ref2VA
-        t = _PICTURE_TOKEN_RE.sub(lambda m: f"<Subject {int(m.group(1))}>", t)
-        t = _ANGLE_SUBJECT_RE.sub(lambda m: f"<Subject {int(m.group(1))}>", t)
-        t = _BARE_SUBJECT_RE.sub(lambda m: f"<Subject {int(m.group(1))}>", t)
+        # Normalize `<Picture i>` / `<Subject i>` / `Subject i` -> `<Subject i>` (or plain text if i > max_slot)
+        t = _PICTURE_TOKEN_RE.sub(_clamp_or_format_subject_slot, t)
+        t = _ANGLE_SUBJECT_RE.sub(_clamp_or_format_subject_slot, t)
+        t = _BARE_SUBJECT_RE.sub(_clamp_or_format_subject_slot, t)
         # Resolve any `<set_m>` or `<item_m>` to their assigned slots
         set_slots = [
             int(r.get("picture_slot") or idx)
@@ -1617,18 +1403,18 @@ def format_ref2va_prompt(
         kind = _norm_kind(ref)
         if kind == "person":
             subj_def_lines.append(
-                f"<Subject {slot}> is the person in <Picture {slot}>, maintaining their exact face, build, and outfit."
+                f"<Subject {slot}> is the person in <Picture {slot}>, maintaining their exact face, build, and outfit. Do not carry over the background of <Picture {slot}>."
             )
             retention_lines.append(
-                f"<Subject {slot}> (appears in {shot_list_str}): fully_preserved - exact appearance, face, and clothing from <Picture {slot}> are retained."
+                f"<Subject {slot}> (appears in {shot_list_str}): fully_preserved - exact appearance, face, and clothing from <Picture {slot}> are retained; the background of <Picture {slot}> is discarded."
             )
         elif kind in ("weapon", "prop", "vehicle"):
             albl = clean_asset_label(ref, fallback_kind=kind)
             subj_def_lines.append(
-                f"<Subject {slot}> is the {kind} ({albl}) in <Picture {slot}>, maintaining its exact shape, materials, and proportions."
+                f"<Subject {slot}> is the {kind} ({albl}) in <Picture {slot}>, maintaining its exact shape, materials, and proportions. Do not carry over the background of <Picture {slot}>."
             )
             retention_lines.append(
-                f"<Subject {slot}> (appears in {shot_list_str}): fully_preserved - exact {kind} shape, materials, and proportions from <Picture {slot}> are retained."
+                f"<Subject {slot}> (appears in {shot_list_str}): fully_preserved - exact {kind} shape, materials, and proportions from <Picture {slot}> are retained; the background of <Picture {slot}> is discarded."
             )
         else:  # set
             subj_def_lines.append(
@@ -2502,39 +2288,31 @@ def build_default_channel_manifest(
             status_code=400,
         )
 
-    if cid == KNIGHTCORE_CHANNEL_ID:
-        style_bible = get_knightcore_style_bible()
-        style_bible["aesthetic_vibe"] = aesthetic_vibe or KNIGHTCORE_DEFAULT_AESTHETIC_VIBE
-        style_bible["dialogue_mode"] = dialogue_mode
-        style_bible["music_mode"] = music_mode
-        style_bible["episode_mode"] = episode_mode
-        description = str(ov.get("description") or "").strip() or (
-            "Candid 2000s / late-night found-footage physical comedy in everyday modern settings "
-            "using native 6-section MiniMax-H3 Ref2VA prompting."
-        )
-        disamb = style_bible["disambiguation_rule"]
-    else:
-        style_bible = {
-            "version": KNIGHTCORE_STYLE_BIBLE_VERSION,
-            "aesthetic_vibe": aesthetic_vibe,
-            "disambiguation_rule": aesthetic_vibe or f"Preserve <Picture 1..K> identity faithfully for channel '{cid}'.",
-            "aspect_ratio": "16:9",
-            "resolution": "1344x768",
-            "dialogue_mode": dialogue_mode,
-            "music_mode": music_mode,
-            "episode_mode": episode_mode,
-            "montage_pacing": {
-                "default_mode": episode_mode,
-                "clip_count_range": [MIN_EPISODE_CLIPS, MAX_EPISODE_CLIPS],
-                "default_clip_count": prefs["default_clip_count"],
-                "frame_ladder_24fps": list(VALID_CLIP_NUM_FRAMES),
-                "zero_cross_clip_carryover": True,
-            },
-        }
-        description = str(ov.get("description") or "").strip() or (
-            aesthetic_vibe[:220] if aesthetic_vibe else f"Custom MiniMax-H3 Ref2VA channel '{cid}'."
-        )
-        disamb = style_bible["disambiguation_rule"]
+    resolved_aesthetics_md = (
+        aesthetic_vibe
+        if aesthetic_vibe
+        else load_channel_aesthetics_markdown(cid)
+    )
+    style_bible = {
+        "version": KNIGHTCORE_STYLE_BIBLE_VERSION,
+        "aesthetic_vibe": resolved_aesthetics_md,
+        "disambiguation_rule": (
+            f"Preserve <Picture 1..K> identity faithfully as <Subject 1..K> for channel '{cid}' "
+            "without carrying over the reference image background."
+        ),
+        "aspect_ratio": "16:9",
+        "resolution": "1344x768",
+        "dialogue_mode": dialogue_mode,
+        "music_mode": music_mode,
+        "episode_mode": episode_mode,
+    }
+    description = str(ov.get("description") or "").strip() or (
+        "Candid 2000s / late-night found-footage physical comedy in everyday modern settings "
+        "using native 6-section MiniMax-H3 Ref2VA prompting."
+        if cid == KNIGHTCORE_CHANNEL_ID
+        else (resolved_aesthetics_md[:220] if resolved_aesthetics_md else f"Custom MiniMax-H3 Ref2VA channel '{cid}'.")
+    )
+    disamb = style_bible["disambiguation_rule"]
 
     if "seed_bank" in ov and ov.get("seed_bank") is not None:
         seed_bank = normalize_seed_bank(ov["seed_bank"], allow_empty=True)
@@ -2543,10 +2321,8 @@ def build_default_channel_manifest(
 
     if "camera_styles" in ov and ov.get("camera_styles") is not None:
         camera_styles = normalize_camera_styles(ov["camera_styles"])
-    elif cid == KNIGHTCORE_CHANNEL_ID:
-        camera_styles = get_default_knightcore_camera_styles()
     else:
-        camera_styles = []
+        camera_styles = get_default_knightcore_camera_styles()
 
     return {
         "schema_version": 2,
@@ -2554,7 +2330,7 @@ def build_default_channel_manifest(
         "display_title": display_title,
         "description": description,
         "aesthetic_vibe": style_bible["aesthetic_vibe"],
-        "aesthetics_markdown": load_channel_aesthetics_markdown(cid) if cid == KNIGHTCORE_CHANNEL_ID else style_bible["aesthetic_vibe"],
+        "aesthetics_markdown": resolved_aesthetics_md,
         "disambiguation_rule": disamb,
         "dialogue_mode": dialogue_mode,
         "music_mode": music_mode,
@@ -3720,16 +3496,26 @@ class ChannelDriveStore:
                         merged["seed_bank"] = get_default_knightcore_seed_bank()
                         upgraded = True
                 else:
-                    # Non-knightcore custom channels preserve custom aesthetic_vibe, toggles, and seed_bank
+                    # Non-knightcore custom channels use the exact same 3 building blocks:
+                    # aesthetics.md, camera_styles bank, and seed_bank.
                     if "seed_bank" not in loaded or loaded["seed_bank"] is None:
                         merged["seed_bank"] = copy.deepcopy(default_manifest["seed_bank"])
                     elif isinstance(loaded["seed_bank"], list):
                         merged["seed_bank"] = normalize_seed_bank(loaded["seed_bank"], allow_empty=True)
+                    loaded_cams = loaded.get("camera_styles")
+                    if "camera_styles" not in loaded or not isinstance(loaded_cams, list) or not loaded_cams:
+                        merged["camera_styles"] = copy.deepcopy(default_manifest["camera_styles"])
+                    else:
+                        merged["camera_styles"] = normalize_camera_styles(loaded_cams)
                     if not isinstance(merged.get("style_bible"), dict):
                         merged["style_bible"] = copy.deepcopy(default_manifest["style_bible"])
                     if "aesthetic_vibe" not in loaded:
                         merged["aesthetic_vibe"] = str(
                             (merged.get("style_bible") or {}).get("aesthetic_vibe") or default_manifest["aesthetic_vibe"]
+                        )
+                    if not str(merged.get("aesthetics_markdown") or "").strip():
+                        merged["aesthetics_markdown"] = load_channel_aesthetics_markdown(
+                            cid, channel_manifest=merged
                         )
 
                 # Normalize channel behavior toggles defensively

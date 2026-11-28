@@ -79,17 +79,21 @@ DEFAULT_AGY_COMPILER_MODEL: str = "gemini-3.8-flash-low"
 FULL_COMPILE_TIMEOUT_SEC: float = 95.0
 CLIP_REROLL_TIMEOUT_SEC: float = 55.0
 
-MINIMAX_H3_REF2VA_SYSTEM_PROMPT: str = """You write short, plain-English prompts for MiniMax-H3 Reference-to-Video (ComfyUI `MiniMaxH3ReferenceToVideo`).
+MINIMAX_H3_REF2VA_SYSTEM_PROMPT: str = """You are the MiniMax-H3 Ref2VA Prompt Templating Node.
 
 You will be given:
 - The channel's `aesthetics.md` (look, lighting, motion, physics, and sound character)
-- For each clip: one Scenario, one assigned Camera Style, the attached `<Picture 1..K>` reference images, and the Realism LoRA and dialogue settings.
+- For each clip: one Scenario, one assigned Camera Style, the attached `<Subject 1..K>` reference slots (tagged by category: `person`, `weapon`, `prop`, `vehicle`, `set`), and the Dialogue / Music settings.
 
-For each clip, write a clean 4-sentence plain-English paragraph (roughly 65–105 words total) with NO section headers, NO bullet lists, and NO markdown:
-1. When Realism LoRA is ON, start the prompt directly with `r34l1sm, `. When Realism LoRA is OFF, omit `r34l1sm`.
-2. Establish the visual look, natural lighting, and the clip's assigned Camera Style in plain, natural English.
-3. Reference every attached image directly by its exact `<Picture 1>` through `<Picture K>` tag. Never invent clothing or armor from filenames — either inspect `image_path` directly or simply refer to each image neutrally (for example, `the figure from <Picture 1>`, `the man from <Picture 2>`, `the launcher from <Picture 3>`).
-4. Describe the continuous physical action, rapid frantic movement, heavy motion blur, forceful impact reactions, and raw diegetic environmental and impact sound chronologically in concrete visual terms that embody `aesthetics.md` (never repeat meta-jargon like `double speed` or `ragdoll physics` verbatim). When dialogue is enabled, wrap spoken lines in `<d>[Language] ...</d>`.
+Python deterministically generates the `subject_definitions:`, `retention_analysis:`, and `non_diegetic_music:` sections from the attached `<Subject 1..K>` slots. For each clip, output JSON with:
+1. `summary`: One short English sentence summarizing the clip action and referencing every attached `<Subject 1>` through `<Subject K>`.
+2. `detailed_description`:
+   - Begin with one short style-opening sentence before `[Shot 1]` that establishes the visual look, natural lighting, and motion character from `aesthetics.md` in concrete visual terms (never repeat meta-jargon like `double speed` or `ragdoll physics` verbatim).
+   - Follow immediately with `[Shot 1]` describing the assigned Camera Style, subject positions, rapid physical action, heavy motion blur, forceful impact reactions, and synchronized in-shot sound in playback order.
+   - Refer to attached references strictly as `<Subject 1>` through `<Subject K>`. Never invent clothing or armor for a `<Subject K>` person reference.
+   - If a scenario mentions additional people or objects beyond the attached `<Subject 1..K>` slots (for example, a second person when only `<Subject 1>` is attached, or an unattached weapon/prop like an RPG), describe them naturally in plain English text without inventing extra `<Subject N>` tags.
+   - When Dialogue is OFF, characters are non-verbal (zero `<d>` tags). When Dialogue is ON, format spoken lines as `<Subject N> (S1) says, <d>[Language] ...</d>`.
+3. `overall_soundscape`: One sentence summarizing the environmental ambience and physical impact sounds across the clip matching `aesthetics.md`.
 """
 
 REF2VA_PROMPT_REFINER_SYSTEM_PROMPT: str = MINIMAX_H3_REF2VA_SYSTEM_PROMPT
@@ -99,11 +103,15 @@ _CLIP_ITEM_SCHEMA: Dict[str, Any] = {
     "properties": {
         "clip_index": {"type": "integer", "minimum": 1, "maximum": 8},
         "num_frames": {"type": "integer", "enum": [56, 73, 90, 107, 124]},
-        "prompt": {"type": "string"},
+        "summary": {"type": "string"},
+        "detailed_description": {"type": "string"},
+        "overall_soundscape": {"type": "string"},
     },
     "required": [
         "clip_index",
-        "prompt",
+        "summary",
+        "detailed_description",
+        "overall_soundscape",
     ],
     "additionalProperties": True,
 }
@@ -112,10 +120,6 @@ EPISODE_COMPILE_JSON_SCHEMA: Dict[str, Any] = {
     "type": "object",
     "properties": {
         "premise_summary": {"type": "string"},
-        "craft_lookup_terms": {
-            "type": "array",
-            "items": {"type": "string"},
-        },
         "clips": {
             "type": "array",
             "minItems": MIN_EPISODE_CLIPS,
@@ -130,10 +134,6 @@ EPISODE_COMPILE_JSON_SCHEMA: Dict[str, Any] = {
 CLIP_REROLL_JSON_SCHEMA: Dict[str, Any] = {
     "type": "object",
     "properties": {
-        "craft_lookup_terms": {
-            "type": "array",
-            "items": {"type": "string"},
-        },
         "clip": _CLIP_ITEM_SCHEMA,
     },
     "required": ["clip"],
@@ -486,22 +486,19 @@ def probe_warm_qwen_endpoint(
 
 
 def get_compiler_capabilities(*, env: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
-    """Fast (< 1s) read-only compiler capability status for `GET /api/channels/knightcore`."""
+    """Fast (< 1s) read-only compiler capability status for `GET /api/channels/<id>`."""
     eff_env = dict(env) if env is not None else dict(os.environ)
     agy_bin = _resolve_agy_binary(eff_env)
-    craft_cfg = _resolve_craft_lookup_mcp_cfg(env=eff_env)
-    craft_disabled = str(eff_env.get("PLATODOOM_CRAFT_LOOKUP_DISABLED") or "").strip().lower() in ("1", "true", "yes")
     warm_qwen = probe_warm_qwen_endpoint(env=eff_env, timeout_sec=0.45)
 
     return {
         "default_backend": "agy-local",
         "backends": {
             "agy-local": {
-                "available": bool(agy_bin) and (craft_cfg is not None) and (not craft_disabled),
+                "available": bool(agy_bin),
                 "agy_bin_found": bool(agy_bin),
-                "craft_lookup_configured": bool(craft_cfg) and (not craft_disabled),
                 "requires_colab_gpu": False,
-                "label": "agy + craft-lookup (Local · Default)",
+                "label": "agy (Local · Default)",
             },
             "qwen3.8-27b": {
                 "available": warm_qwen is not None,
@@ -809,11 +806,48 @@ def _normalize_item_inputs(raw_items: Sequence[Mapping[str, Any]]) -> List[Dict[
             "size_bytes": int(item.get("size_bytes") or 0),
             "category": "assets",
         }
-        lp_i = str(item.get("local_path") or "").strip()
-        if lp_i:
-            entry_i["local_path"] = lp_i
+        if "selected" in item:
+            entry_i["selected"] = bool(item.get("selected"))
         out.append(entry_i)
     return out
+
+
+_AT_MENTION_RE = re.compile(r"(?<![A-Za-z0-9._-])@([A-Za-z0-9][A-Za-z0-9_.-]{0,120})")
+
+
+def _extract_at_mentions(text: str) -> List[str]:
+    out: List[str] = []
+    for m in _AT_MENTION_RE.finditer(str(text or "")):
+        tok = m.group(1).strip().rstrip(".,;:!?").lower()
+        if tok and tok not in out:
+            out.append(tok)
+    return out
+
+
+def _matches_ref_token(entity: Mapping[str, Any], token: str) -> bool:
+    key = str(token or "").strip().lstrip("@").lower()
+    if not key:
+        return False
+    fname = str(entity.get("drive_name") or entity.get("name") or "").strip().lower()
+    stem = os.path.splitext(fname)[0].lower() if fname else ""
+    albl = str(entity.get("asset_label") or entity.get("label") or "").strip().lower()
+    albl_slug = re.sub(r"[\s_-]+", "_", albl)
+    stem_slug = re.sub(r"[\s_-]+", "_", stem)
+    key_slug = re.sub(r"[\s_-]+", "_", key)
+    candidates = {
+        str(entity.get("drive_file_id") or "").strip().lower(),
+        str(entity.get("id") or "").strip().lower(),
+        str(entity.get("item_id") or "").strip().lower(),
+        str(entity.get("set_id") or "").strip().lower(),
+        fname,
+        stem,
+        albl,
+        albl_slug,
+        stem_slug,
+        f"{entity.get('asset_subfolder', '')}/{fname}".strip("/").lower(),
+        f"{entity.get('asset_subfolder', '')}/{stem}".strip("/").lower(),
+    }
+    return key in candidates or key_slug in candidates
 
 
 def _resolve_seed_bound_items(
@@ -823,76 +857,46 @@ def _resolve_seed_bound_items(
     available_items: Sequence[Mapping[str, Any]],
 ) -> List[Dict[str, Any]]:
     """
-    Resolves physical weapon/prop/vehicle items for a clip's seed/premise:
-      1. Explicit `seed.pinned_assets` matched in exact order against `available_items`.
-      2. Deterministic `SEED_AUTO_ASSET_BINDING_MAP` matching by `seed.id` or premise keywords.
-      3. Returns `[]` cleanly when no uploaded asset matches (text-only fallback, zero error).
+    Strictly opt-in resolution of physical weapon/prop/vehicle items for a clip:
+      1. Explicit `seed.pinned_assets` matched in order against `available_items`.
+      2. Explicit `@mention` tags in `seed.text` or `premise_text` (e.g. `@rpg_launcher`).
+      3. Items explicitly marked `selected=True` by the operator in the UI.
+      4. Never auto-attaches assets via background keyword/regex scanning.
     """
     if not available_items:
         return []
 
-    def _match_ref_str(ref_str: str) -> Optional[Dict[str, Any]]:
-        key = str(ref_str or "").strip().lower()
-        if not key:
-            return None
-        for it in available_items:
-            candidates = {
-                str(it.get("drive_file_id") or "").strip().lower(),
-                str(it.get("id") or "").strip().lower(),
-                str(it.get("item_id") or "").strip().lower(),
-                str(it.get("drive_name") or "").strip().lower(),
-                str(it.get("drive_rel_path") or "").strip().lower(),
-                str(it.get("asset_label") or "").strip().lower(),
-                f"{it.get('asset_subfolder', '')}/{it.get('drive_name', '')}".strip("/").lower(),
-            }
-            if key in candidates:
-                return dict(it)
-        return None
+    matched: List[Dict[str, Any]] = []
+    seen_ids: set[str] = set()
 
-    # Layer 1: Explicit seed pinned_assets
-    if isinstance(seed, Mapping) and isinstance(seed.get("pinned_assets"), (list, tuple)) and seed["pinned_assets"]:
-        matched_pinned: List[Dict[str, Any]] = []
-        seen_ids: set[str] = set()
+    def _add_item(it: Mapping[str, Any]) -> None:
+        uid = str(it.get("drive_file_id") or it.get("drive_name") or it.get("item_id"))
+        if uid not in seen_ids:
+            seen_ids.add(uid)
+            matched.append(dict(it))
+
+    # 1. Explicit seed.pinned_assets
+    if isinstance(seed, Mapping) and isinstance(seed.get("pinned_assets"), (list, tuple)):
         for pin in seed["pinned_assets"]:
-            found = _match_ref_str(str(pin))
-            if found is not None:
-                uid = str(found.get("drive_file_id") or found.get("drive_name") or found.get("item_id"))
-                if uid not in seen_ids:
-                    seen_ids.add(uid)
-                    matched_pinned.append(found)
-        if matched_pinned:
-            return matched_pinned
-
-    # Layer 2: Deterministic seed-ID / keyword auto-binding against uploaded assets/{props,weapons,vehicles}
-    rules: List[Dict[str, Any]] = []
-    seed_id = str(seed.get("id") or "").strip() if isinstance(seed, Mapping) else ""
-    if seed_id and seed_id in SEED_AUTO_ASSET_BINDING_MAP:
-        rules.append(SEED_AUTO_ASSET_BINDING_MAP[seed_id])
-    else:
-        haystack = f"{seed.get('text', '') if isinstance(seed, Mapping) else ''} {premise_text}".lower()
-        for rule in SEED_AUTO_ASSET_BINDING_MAP.values():
-            kws = rule.get("keywords") or ()
-            if any(re.search(rf"\b{re.escape(kw.replace('_', ' '))}\b|\b{re.escape(kw)}\b", haystack) for kw in kws):
-                rules.append(rule)
-
-    matched_auto: List[Dict[str, Any]] = []
-    seen_auto: set[str] = set()
-    for rule in rules:
-        target_sub = str(rule.get("subfolder") or "").strip().lower()
-        kws = tuple(str(k).lower() for k in (rule.get("keywords") or ()))
-        for it in available_items:
-            sub = str(it.get("asset_subfolder") or "").strip().lower()
-            stem = os.path.splitext(str(it.get("drive_name") or ""))[0].lower()
-            albl = str(it.get("asset_label") or "").lower()
-            if target_sub and sub and sub != target_sub:
-                continue
-            if any((kw in stem or kw.replace("_", " ") in albl) for kw in kws):
-                uid = str(it.get("drive_file_id") or it.get("drive_name") or it.get("item_id"))
-                if uid not in seen_auto:
-                    seen_auto.add(uid)
-                    matched_auto.append(dict(it))
+            for it in available_items:
+                if _matches_ref_token(it, str(pin)):
+                    _add_item(it)
                     break
-    return matched_auto
+
+    # 2. Explicit @mention in seed text or custom premise text
+    combined_text = f"{seed.get('text', '') if isinstance(seed, Mapping) else ''} {premise_text}".strip()
+    for mention in _extract_at_mentions(combined_text):
+        for it in available_items:
+            if _matches_ref_token(it, mention):
+                _add_item(it)
+                break
+
+    # 3. Explicitly selected items from UI (`selected=True`)
+    for it in available_items:
+        if it.get("selected") is True:
+            _add_item(it)
+
+    return matched
 
 
 def _extract_channel_toggles(
@@ -933,8 +937,8 @@ def _preassign_clip_references(
     sets: Sequence[Mapping[str, Any]],
 ) -> List[List[Dict[str, Any]]]:
     """
-    Deterministically assigns compacted `<Picture 1..K>` references for each clip BEFORE calling the LLM,
-    so the LLM inspects the exact `<Picture 1..K>` files for that clip and writes all 6 Ref2VA sections natively.
+    Deterministically assigns compacted `<Picture 1..K>` / `<Subject 1..K>` references for each clip
+    strictly from operator-selected or `@mentioned` references (`person` -> `weapon`/`prop`/`vehicle` -> `set`).
     """
     plan: List[List[Dict[str, Any]]] = []
     subj_list = list(subjects or [])
@@ -942,16 +946,14 @@ def _preassign_clip_references(
     for idx in range(1, int(clip_count) + 1):
         sd = clip_seeds[idx - 1] if (clip_seeds and idx - 1 < len(clip_seeds)) else None
         seed_text = str(sd.get("text") or "") if isinstance(sd, Mapping) else str(premise or "")
+        combined_text = f"{seed_text} {premise}".strip()
+        mentions = _extract_at_mentions(combined_text)
+
         mentioned_nums = sorted(
             {
-                int(m.group(1))
+                int(m.group(1) or m.group(2))
                 for m in re.finditer(r"\bSubject\s+(\d+)\b|<\s*Subject\s+(\d+)\s*>", seed_text, flags=re.IGNORECASE)
                 if m.group(1) or m.group(2)
-            }
-            | {
-                int(m.group(2))
-                for m in re.finditer(r"\bSubject\s+(\d+)\b|<\s*Subject\s+(\d+)\s*>", seed_text, flags=re.IGNORECASE)
-                if m.group(2)
             }
         )
         chosen_subjs: List[Dict[str, Any]] = []
@@ -961,62 +963,129 @@ def _preassign_clip_references(
                     s_cand = dict(subj_list[n - 1])
                     if s_cand not in chosen_subjs:
                         chosen_subjs.append(s_cand)
+        for mention in mentions:
+            for s in subj_list:
+                if _matches_ref_token(s, mention) and dict(s) not in chosen_subjs:
+                    chosen_subjs.append(dict(s))
         if not chosen_subjs and subj_list:
-            chosen_subjs = [dict(subj_list[(idx - 1) % len(subj_list)])]
+            if not mentioned_nums:
+                # Custom prompt without explicit "Subject 1"/"Subject 2" numbering: include all selected people
+                chosen_subjs = [dict(s) for s in subj_list[:MAX_REFS_PER_CLIP]]
+            else:
+                chosen_subjs = [dict(subj_list[(idx - 1) % len(subj_list)])]
 
-        bound_items = _resolve_seed_bound_items(seed=sd, premise_text=seed_text, available_items=items)
-        chosen_sets = [dict(set_list[(idx - 1) % len(set_list)])] if set_list else []
+        bound_items = _resolve_seed_bound_items(seed=sd, premise_text=combined_text, available_items=items)
+
+        chosen_sets: List[Dict[str, Any]] = []
+        for mention in mentions:
+            for st in set_list:
+                if _matches_ref_token(st, mention) and dict(st) not in chosen_sets:
+                    chosen_sets.append(dict(st))
+        if not chosen_sets and set_list:
+            chosen_sets = [dict(set_list[(idx - 1) % len(set_list)])]
 
         clip_refs: List[Dict[str, Any]] = []
         slot = 1
         for s in chosen_subjs:
-            entry = {
-                "picture_slot": slot,
-                "kind": "person",
-                "label": s["label"],
-                "drive_file_id": s["drive_file_id"],
-                "drive_name": s["drive_name"],
-                "category": "people",
-                "drive_rel_path": s["drive_rel_path"],
-            }
-            if s.get("local_path"):
-                entry["local_path"] = s["local_path"]
-            clip_refs.append(entry)
+            clip_refs.append(
+                {
+                    "picture_slot": slot,
+                    "kind": "person",
+                    "label": s["label"],
+                    "drive_file_id": s["drive_file_id"],
+                    "drive_name": s["drive_name"],
+                    "category": "people",
+                    "drive_rel_path": s["drive_rel_path"],
+                }
+            )
             slot += 1
         for it in bound_items:
-            entry = {
-                "picture_slot": slot,
-                "kind": it["kind"],
-                "label": it.get("label") or it["asset_label"],
-                "asset_label": it["asset_label"],
-                "asset_subfolder": it["asset_subfolder"],
-                "item_id": it["item_id"],
-                "drive_file_id": it["drive_file_id"],
-                "drive_name": it["drive_name"],
-                "category": "assets",
-                "drive_rel_path": it["drive_rel_path"],
-            }
-            if it.get("local_path"):
-                entry["local_path"] = it["local_path"]
-            clip_refs.append(entry)
+            clip_refs.append(
+                {
+                    "picture_slot": slot,
+                    "kind": it["kind"],
+                    "label": it.get("label") or it["asset_label"],
+                    "asset_label": it["asset_label"],
+                    "asset_subfolder": it["asset_subfolder"],
+                    "item_id": it["item_id"],
+                    "drive_file_id": it["drive_file_id"],
+                    "drive_name": it["drive_name"],
+                    "category": "assets",
+                    "drive_rel_path": it["drive_rel_path"],
+                }
+            )
             slot += 1
         for st in chosen_sets:
-            entry = {
-                "picture_slot": slot,
-                "kind": "set",
-                "label": st.get("label") or st["set_id"],
-                "set_id": st["set_id"],
-                "drive_file_id": st["drive_file_id"],
-                "drive_name": st["drive_name"],
-                "category": "sets",
-                "drive_rel_path": st["drive_rel_path"],
-            }
-            if st.get("local_path"):
-                entry["local_path"] = st["local_path"]
-            clip_refs.append(entry)
+            clip_refs.append(
+                {
+                    "picture_slot": slot,
+                    "kind": "set",
+                    "label": st.get("label") or st["set_id"],
+                    "set_id": st["set_id"],
+                    "drive_file_id": st["drive_file_id"],
+                    "drive_name": st["drive_name"],
+                    "category": "sets",
+                    "drive_rel_path": st["drive_rel_path"],
+                }
+            )
             slot += 1
         plan.append(clip_refs[:MAX_REFS_PER_CLIP])
     return plan
+
+
+def _format_ref_slot_for_llm(slot: int, r: Mapping[str, Any]) -> str:
+    """Formats a reference slot for the LLM by category only (never exposing local file paths)."""
+    kind = str(r.get("kind") or "person").strip().lower()
+    if kind in ("weapon", "prop", "vehicle"):
+        albl = str(r.get("asset_label") or r.get("label") or kind).strip()
+        return f"    - <Subject {slot}> (bound to <Picture {slot}>): {kind} ({albl})"
+    if kind == "set":
+        return f"    - <Subject {slot}> (bound to <Picture {slot}>): set (location environment)"
+    return f"    - <Subject {slot}> (bound to <Picture {slot}>): person"
+
+
+def _adapt_scenario_for_attached_refs(
+    scenario_text: str,
+    clip_refs: Sequence[Mapping[str, Any]],
+) -> str:
+    """
+    Rewrites `@mention` tokens to their assigned `<Subject slot>` tag and converts any
+    `Subject N` in a scenario where `N` exceeds the number of attached person references
+    into plain text (`"the other person"`) so the LLM never invents unattached `<Subject N>` tags.
+    """
+    text = str(scenario_text or "").strip()
+    if not text:
+        return text
+
+    person_slots = [
+        int(r.get("picture_slot") or idx)
+        for idx, r in enumerate(clip_refs, start=1)
+        if str(r.get("kind") or "person").lower() == "person"
+    ]
+    max_person_count = len(person_slots)
+
+    def _replace_subj_num(m: re.Match[str]) -> str:
+        num = int(m.group(1) or m.group(2))
+        if 1 <= num <= max_person_count:
+            return f"<Subject {person_slots[num - 1]}>"
+        return "the other person"
+
+    text = re.sub(
+        r"<\s*Subject\s+(\d+)\s*>|\bSubject\s+(\d+)\b",
+        _replace_subj_num,
+        text,
+        flags=re.IGNORECASE,
+    )
+
+    def _replace_mention(m: re.Match[str]) -> str:
+        tok = m.group(1).strip().rstrip(".,;:!?")
+        for idx, r in enumerate(clip_refs, start=1):
+            if _matches_ref_token(r, tok):
+                slot = int(r.get("picture_slot") or idx)
+                return f"<Subject {slot}>"
+        return tok.replace("_", " ")
+
+    return _AT_MENTION_RE.sub(_replace_mention, text)
 
 
 def _build_episode_compiler_prompt(
@@ -1036,25 +1105,14 @@ def _build_episode_compiler_prompt(
     fast_cuts: bool = False,
     include_system_prompt: bool = True,
 ) -> str:
-    style_bible = (
-        channel_manifest.get("style_bible")
-        if isinstance(channel_manifest.get("style_bible"), Mapping)
-        else get_knightcore_style_bible()
-    )
     cid = str(channel_manifest.get("channel_id") or KNIGHTCORE_CHANNEL_ID)
-    bible_version = str(style_bible.get("version") or KNIGHTCORE_STYLE_BIBLE_VERSION)
     aesthetics_md = load_channel_aesthetics_markdown(cid, channel_manifest=channel_manifest)
     dialogue_mode, music_mode, episode_mode = _extract_channel_toggles(channel_manifest)
 
-    lora_setting = (
-        "Realism LoRA ON (`r34l1sm`)"
-        if render_profile.get("use_realism_lora")
-        else "Realism LoRA OFF (4-step Turbo; omit `r34l1sm`)"
-    )
     dialogue_setting = (
-        "Dialogue OFF (ambient and physical sound only)"
+        "Dialogue OFF (ambient and physical sound only; zero `<d>` tags)"
         if dialogue_mode == "non_verbal_only"
-        else "Dialogue ON (`<d>[Language] ...</d>` enabled)"
+        else "Dialogue ON (`<Subject N> (S1) says, <d>[Language] ...</d>` enabled)"
     )
     music_setting = (
         "External Music Bed (`non_diegetic_music: N/A`)"
@@ -1062,22 +1120,21 @@ def _build_episode_compiler_prompt(
         else "Native Music Allowed"
     )
 
-    def _fmt_ref_line(slot: int, r: Mapping[str, Any]) -> str:
-        kind = str(r.get("kind") or "person")
-        name = str(r.get("drive_name") or r.get("label") or f"ref_{slot}")
-        extra_lbl = f" ({r.get('asset_label')})" if kind in ("weapon", "prop", "vehicle") and r.get("asset_label") else ""
-        lp = str(r.get("local_path") or "").strip()
-        file_part = f" | image_path: {lp}" if lp else ""
-        return f"    - <Picture {slot}>: {kind}{extra_lbl} · {name}{file_part}"
-
     clip_blocks: List[str] = []
     for idx in range(1, int(clip_count) + 1):
         sd = clip_seeds[idx - 1] if (clip_seeds and idx - 1 < len(clip_seeds)) else None
-        scenario_text = (
+        raw_scenario = (
             str(sd.get("text") or "").strip()
             if isinstance(sd, Mapping) and str(sd.get("text") or "").strip()
             else (premise or f"Episode beat {idx} for {cid}")
         )
+        c_refs = (
+            list(clip_refs_plan[idx - 1])
+            if (clip_refs_plan and idx - 1 < len(clip_refs_plan) and clip_refs_plan[idx - 1])
+            else []
+        )
+        scenario_text = _adapt_scenario_for_attached_refs(raw_scenario, c_refs) if c_refs else raw_scenario
+
         cs = clip_camera_styles[idx - 1] if (clip_camera_styles and idx - 1 < len(clip_camera_styles)) else None
         cam_text = (
             str(cs.get("text") or "").strip()
@@ -1095,10 +1152,10 @@ def _build_episode_compiler_prompt(
         lines.append(f"- Scenario: {scenario_text}")
         if cam_text:
             lines.append(f"- Camera Style: {cam_text}")
-        if clip_refs_plan and idx - 1 < len(clip_refs_plan) and clip_refs_plan[idx - 1]:
-            lines.append("- References:")
-            for r_i, ref in enumerate(clip_refs_plan[idx - 1], start=1):
-                lines.append(_fmt_ref_line(int(ref.get("picture_slot") or r_i), ref))
+        if c_refs:
+            lines.append("- Attached References:")
+            for r_i, ref in enumerate(c_refs, start=1):
+                lines.append(_format_ref_slot_for_llm(int(ref.get("picture_slot") or r_i), ref))
         clip_blocks.append("\n".join(lines))
 
     global_refs_section = ""
@@ -1106,39 +1163,31 @@ def _build_episode_compiler_prompt(
         ref_lines: List[str] = []
         slot_cursor = 1
         for s in subjects:
-            ref_lines.append(_fmt_ref_line(slot_cursor, s))
+            ref_lines.append(_format_ref_slot_for_llm(slot_cursor, s))
             slot_cursor += 1
         for it in items:
-            ref_lines.append(_fmt_ref_line(slot_cursor, it))
-            slot_cursor += 1
+            if it.get("selected") is True:
+                ref_lines.append(_format_ref_slot_for_llm(slot_cursor, it))
+                slot_cursor += 1
         for st in sets:
-            ref_lines.append(_fmt_ref_line(slot_cursor, st))
+            ref_lines.append(_format_ref_slot_for_llm(slot_cursor, st))
             slot_cursor += 1
-        global_refs_section = "\nAvailable References:\n" + "\n".join(ref_lines) + "\n"
+        if ref_lines:
+            global_refs_section = "\nAttached References:\n" + "\n".join(ref_lines) + "\n"
 
     sys_prefix = f"{MINIMAX_H3_REF2VA_SYSTEM_PROMPT.strip()}\n\n" if include_system_prompt else ""
     clips_section = "\n\n".join(clip_blocks)
 
-    has_local_images = bool(
-        clip_refs_plan
-        and any(str(r.get("local_path") or "").strip() for grp in clip_refs_plan for r in grp)
-    )
-    img_instruction = (
-        "For every clip, read any provided `image_path` files directly and put the clean 4-sentence plain-English MiniMax-H3 prompt in `prompt` along with `clip_index` and `num_frames`."
-        if has_local_images
-        else "No local image files are attached in this call — return JSON immediately without searching the filesystem, putting the clean 4-sentence plain-English MiniMax-H3 prompt in `prompt` along with `clip_index` and `num_frames`."
-    )
-
-    return f"""{sys_prefix}Channel: `{cid}` (Profile Version: {bible_version} | Mode: {episode_mode})
+    return f"""{sys_prefix}Channel: `{cid}` (Mode: {episode_mode})
 
 Channel Aesthetics (channels/{cid}/aesthetics.md):
 {aesthetics_md}
 
-Settings: {lora_setting} | {dialogue_setting} | {music_setting}
+Settings: {dialogue_setting} | {music_setting}
 
 {clips_section}
 {global_refs_section}
-Return ONLY valid JSON matching the schema with `{clip_count}` items in `clips`. {img_instruction}
+Return ONLY valid JSON matching the schema with `{clip_count}` items in `clips` (`clip_index`, `num_frames`, `summary`, `detailed_description`, `overall_soundscape`).
 """
 
 
@@ -1156,13 +1205,7 @@ def _build_reroll_compiler_prompt(
     clip_camera_style: Optional[Mapping[str, Any]] = None,
     include_system_prompt: bool = True,
 ) -> str:
-    style_bible = (
-        channel_manifest.get("style_bible")
-        if isinstance(channel_manifest.get("style_bible"), Mapping)
-        else get_knightcore_style_bible()
-    )
     cid = str(channel_manifest.get("channel_id") or draft.get("channel_id") or KNIGHTCORE_CHANNEL_ID)
-    bible_version = str(style_bible.get("version") or KNIGHTCORE_STYLE_BIBLE_VERSION)
     aesthetics_md = load_channel_aesthetics_markdown(cid, channel_manifest=channel_manifest)
     dialogue_mode, music_mode, episode_mode = _extract_channel_toggles(channel_manifest, draft)
 
@@ -1177,35 +1220,24 @@ def _build_reroll_compiler_prompt(
     if prev_refs:
         for r_i, ref in enumerate(prev_refs, start=1):
             slot = int(ref.get("picture_slot") or r_i)
-            kind = str(ref.get("kind") or "person")
-            name = str(ref.get("drive_name") or ref.get("label") or f"ref_{slot}")
-            lp = str(ref.get("local_path") or "").strip()
-            file_part = f" | image_path: {lp}" if lp else ""
-            ref_lines.append(f"  - <Picture {slot}> / <Subject {slot}>: {kind} · {name}{file_part}")
+            ref_lines.append(_format_ref_slot_for_llm(slot, ref))
     else:
         slot_cursor = 1
         for s in subjects:
-            lp = str(s.get("local_path") or "").strip()
-            ref_lines.append(f"  - <Picture {slot_cursor}> / <Subject {slot_cursor}>: person · {s['drive_name']}{(' | image_path: ' + lp) if lp else ''}")
+            ref_lines.append(_format_ref_slot_for_llm(slot_cursor, s))
             slot_cursor += 1
         for it in items:
-            lp = str(it.get("local_path") or "").strip()
-            ref_lines.append(f"  - <Picture {slot_cursor}> / <Subject {slot_cursor}>: {it['kind']} ({it['asset_label']}) · {it['drive_name']}{(' | image_path: ' + lp) if lp else ''}")
-            slot_cursor += 1
+            if it.get("selected") is True:
+                ref_lines.append(_format_ref_slot_for_llm(slot_cursor, it))
+                slot_cursor += 1
         for st in sets:
-            lp = str(st.get("local_path") or "").strip()
-            ref_lines.append(f"  - <Picture {slot_cursor}> / <Subject {slot_cursor}>: set · {st['drive_name']}{(' | image_path: ' + lp) if lp else ''}")
+            ref_lines.append(_format_ref_slot_for_llm(slot_cursor, st))
             slot_cursor += 1
 
-    lora_setting = (
-        "Realism LoRA ON (`r34l1sm`)"
-        if render_profile.get("use_realism_lora")
-        else "Realism LoRA OFF (4-step Turbo; omit `r34l1sm`)"
-    )
     dialogue_setting = (
-        "Dialogue OFF (ambient and physical sound only)"
+        "Dialogue OFF (ambient and physical sound only; zero `<d>` tags)"
         if dialogue_mode == "non_verbal_only"
-        else "Dialogue ON (`<d>[Language] ...</d>` enabled)"
+        else "Dialogue ON (`<Subject N> (S1) says, <d>[Language] ...</d>` enabled)"
     )
     music_setting = (
         "External Music Bed (`non_diegetic_music: N/A`)"
@@ -1218,25 +1250,24 @@ def _build_reroll_compiler_prompt(
         else ""
     )
     prev_frames = int((target_prev or {}).get("num_frames") or FAST_MONTAGE_NUM_FRAMES[0])
+    raw_scenario = str(draft.get("premise") or "(active channel scenario)")
+    scenario_text = _adapt_scenario_for_attached_refs(raw_scenario, prev_refs) if prev_refs else raw_scenario
     sys_prefix = f"{MINIMAX_H3_REF2VA_SYSTEM_PROMPT.strip()}\n\n" if include_system_prompt else ""
 
-    return f"""{sys_prefix}Re-rolling Clip {target_clip_index} of `{cid}` (Profile Version: {bible_version} | Mode: {episode_mode}).
+    return f"""{sys_prefix}Re-rolling Clip {target_clip_index} of `{cid}` (Mode: {episode_mode}).
 
 Channel Aesthetics (channels/{cid}/aesthetics.md):
 {aesthetics_md}
 
-Settings: {lora_setting} | {dialogue_setting} | {music_setting}
+Settings: {dialogue_setting} | {music_setting}
 
 Clip {target_clip_index} ({prev_frames}f / {clip_duration_for_frames(prev_frames):.2f}s @ {CLIP_FPS}fps):
-- Scenario / Premise: {draft.get('premise') or '(active channel scenario)'}
-{cam_line}- Direction: {instruction or 'Write a fresh 4-sentence plain-English MiniMax-H3 prompt matching the Camera Style and aesthetics.md.'}
-- References:
+- Scenario / Premise: {scenario_text}
+{cam_line}- Direction: {instruction or 'Write fresh `summary`, `detailed_description` (style opening + `[Shot 1]`), and `overall_soundscape` matching the Camera Style and aesthetics.md.'}
+- Attached References:
 {chr(10).join(ref_lines)}
 
-Previous Clip {target_clip_index}:
-{json.dumps(target_prev or {}, ensure_ascii=False)}
-
-Return ONLY valid JSON matching the single-clip re-roll schema with `clip.clip_index = {target_clip_index}`, `clip.num_frames`, and the clean 4-sentence plain-English MiniMax-H3 prompt in `clip.prompt`.
+Return ONLY valid JSON matching the single-clip re-roll schema with `clip.clip_index = {target_clip_index}`, `clip.num_frames`, `clip.summary`, `clip.detailed_description`, and `clip.overall_soundscape`.
 """
 
 
@@ -1553,18 +1584,21 @@ def _build_clip_ref2va_prompt(
     music_mode: str,
 ) -> Tuple[str, str, str, int]:
     """
-    Preserves the LLM-written MiniMax-H3 prompt verbatim (stock ComfyUI plain-English
-    4-sentence `<Picture 1..K>` format by default, with leading `r34l1sm, ` when Realism LoRA
-    is ON; also preserves legacy 6-section `Ref2VA` prompts verbatim when supplied).
-    Applies technical-only guards: slot normalization, 0 out-of-range/ghost slots, Turbo
-    `r34l1sm` hygiene, and channel `dialogue_mode`.
+    Step 4: Deterministically assembles the canonical 6-section MiniMax-H3 `Ref2VA` prompt
+    (`subject_definitions:`, `summary:`, `retention_analysis:`, `detailed_description:`,
+    `overall_soundscape:`, `non_diegetic_music:`) from the LLM's structured creative fields
+    (`summary`, `detailed_description`, `overall_soundscape`) and the clip's attached
+    `<Picture 1..K>` / `<Subject 1..K>` references.
     """
     raw_prompt = str(rc.get("prompt") or "").strip()
     raw_desc = str(rc.get("detailed_description") or "").strip()
+    raw_summary = str(rc.get("summary") or "").strip()
+    raw_soundscape = str(rc.get("overall_soundscape") or rc.get("sfx_notes") or "").strip()
+    raw_music = str(rc.get("non_diegetic_music") or "N/A").strip() or "N/A"
     wf = str((render_profile or {}).get("workflow_mode") or "").strip().lower()
     use_realism = False if wf == "draft_turbo_4step" else bool((render_profile or {}).get("use_realism_lora", True))
 
-    # Optional compatibility path: caller explicitly provided a 6-section Ref2VA prompt -> preserve verbatim
+    # Case 1: Caller explicitly provided a full 6-section Ref2VA prompt -> normalize & validate
     if raw_prompt and is_ref2va_prompt(raw_prompt):
         sec = parse_ref2va_sections(raw_prompt)
         if not use_realism:
@@ -1602,67 +1636,63 @@ def _build_clip_ref2va_prompt(
         )
         return assembled, validated_sec["overall_soundscape"], spoken, words
 
-    # Default path: clean plain-English ComfyUI stock MiniMax-H3 R2V prompt (zero 6-section bloat)
-    plain = raw_prompt or raw_desc
-    if not plain:
+    # Case 2 (Standard Path): Deterministically assemble the 6-section MiniMax-H3 Ref2VA prompt
+    desc_text = raw_desc or raw_prompt
+    if not desc_text:
         raise FilmsError(
             "AGY_MALFORMED_OUTPUT",
-            "Compiler returned an empty prompt for clip.",
+            "Compiler returned an empty detailed_description/prompt for clip.",
             status_code=502,
         )
 
-    plain = _remap_episode_slots_to_clip_slots(
-        plain,
+    desc_text = _remap_episode_slots_to_clip_slots(
+        desc_text,
         clip_refs=refs,
         subjects=subjects,
         items=items,
         sets=sets,
-        target_tag="Picture",
+        target_tag="Subject",
     )
-    plain = normalize_clip_picture_tokens(plain, refs)
+    summary_text = _remap_episode_slots_to_clip_slots(
+        raw_summary,
+        clip_refs=refs,
+        subjects=subjects,
+        items=items,
+        sets=sets,
+        target_tag="Subject",
+    )
 
     if dialogue_mode == "non_verbal_only":
-        plain = _strip_dialogue_tags(plain)
+        desc_text = _strip_dialogue_tags(desc_text)
+        summary_text = _strip_dialogue_tags(summary_text)
+        soundscape_text = _strip_dialogue_tags(raw_soundscape)
         spoken = ""
         words = 0
     else:
+        soundscape_text = raw_soundscape
         raw_spoken = str(rc.get("spoken_dialogue") or "").strip()
         if not raw_spoken:
-            d_matches = [m.strip() for m in _DIALOGUE_TAG_BLOCK_RE.findall(plain) if m.strip()]
+            d_matches = [m.strip() for m in _DIALOGUE_TAG_BLOCK_RE.findall(desc_text) if m.strip()]
             raw_spoken = " ".join(d_matches)
         spoken = raw_spoken
         words = count_spoken_words(spoken)
 
-    # Strip any stray mid-prompt `r34l1sm` tokens and place cleanly at char 0 iff Realism LoRA is ON
-    plain_no_trigger = re.sub(r"\br34l1sm\b[\.,:\s]*", "", plain, flags=re.IGNORECASE).strip()
-    plain_no_trigger = re.sub(r"^[,\.;:\s]+", "", plain_no_trigger).strip()
-    if use_realism:
-        plain = f"r34l1sm, {plain_no_trigger}" if plain_no_trigger else "r34l1sm"
-    else:
-        plain = plain_no_trigger
-
-    # Guarantee 0 ghost references: every attached <Picture 1..K> appears in the prompt
-    missing_slots: List[int] = []
-    for idx, ref in enumerate(refs, start=1):
-        slot = int(ref.get("picture_slot") or idx)
-        if not re.search(rf"<\s*Picture\s+{slot}\s*>", plain, flags=re.IGNORECASE):
-            missing_slots.append(slot)
-    if missing_slots:
-        tags = ", ".join(f"<Picture {s}>" for s in missing_slots)
-        plain = f"{plain.rstrip('. ')} featuring {tags}."
-
-    if (
-        str(music_mode or "external_bed_only").strip().lower() == "native_music_allowed"
-        and str(rc.get("non_diegetic_music") or "").strip()
-        and str(rc.get("non_diegetic_music") or "").strip().upper() != "N/A"
-    ):
-        music_note = str(rc.get("non_diegetic_music") or "").strip()
-        if music_note.lower() not in plain.lower():
-            plain = f"{plain.rstrip('. ')}. {music_note}"
-
-    validate_picture_tokens(plain, len(refs))
-    sfx_out = strip_canned_soundscape_suffix(str(rc.get("sfx_notes") or rc.get("overall_soundscape") or ""))
-    return plain, sfx_out, spoken, words
+    assembled = format_ref2va_prompt(
+        detailed_description=desc_text,
+        overall_soundscape=soundscape_text,
+        references=refs,
+        summary=summary_text,
+        render_profile=render_profile,
+        music_mode=music_mode,
+        non_diegetic_music=raw_music,
+    )
+    validated_sec = validate_ref2va_prompt(
+        assembled,
+        refs,
+        render_profile=render_profile,
+        dialogue_mode=dialogue_mode,
+    )
+    return assembled, validated_sec["overall_soundscape"], spoken, words
 
 
 def _validate_and_hydrate_compiled_clips(
@@ -2283,7 +2313,7 @@ def compile_episode_prompts(
             premise = full_joined
 
     raw_cam_bank = eff_manifest.get("camera_styles")
-    if not isinstance(raw_cam_bank, list) and cid == KNIGHTCORE_CHANNEL_ID:
+    if not isinstance(raw_cam_bank, list) or not raw_cam_bank:
         raw_cam_bank = get_default_knightcore_camera_styles()
     clip_camera_styles = draw_distinct_camera_styles(raw_cam_bank or [], clip_count)
 
@@ -2316,15 +2346,6 @@ def compile_episode_prompts(
         include_system_prompt=(backend == "agy-local"),
     )
 
-    ref_dirs: List[str] = []
-    for grp in clip_refs_plan:
-        for r in grp:
-            lp = str(r.get("local_path") or "").strip()
-            if lp and os.path.isfile(lp):
-                parent_d = os.path.dirname(os.path.abspath(lp))
-                if parent_d not in ref_dirs:
-                    ref_dirs.append(parent_d)
-
     if backend == "agy-local":
         if agy_runner_fn is not None:
             t0 = time.perf_counter()
@@ -2350,7 +2371,6 @@ def compile_episode_prompts(
                 timeout_sec=FULL_COMPILE_TIMEOUT_SEC,
                 env=env,
                 agy_bin=agy_bin,
-                add_dirs=ref_dirs,
             )
     else:
         raw_payload, elapsed_ms = _compile_via_warm_qwen(
@@ -2365,7 +2385,7 @@ def compile_episode_prompts(
         raw_payload,
         subjects=[{k: v for k, v in s.items() if k != "local_path"} for s in subjects],
         sets=[{k: v for k, v in s.items() if k != "local_path"} for s in sets],
-        items=[{k: v for k, v in it.items() if k != "local_path"} for it in items],
+        items=[{k: v for k, v in it.items() if k not in ("local_path", "selected")} for it in items],
         render_profile=render_profile,
         expected_clip_count=clip_count,
         channel_id=cid,
@@ -2483,7 +2503,7 @@ def reroll_single_clip(
         eff_manifest["music_mode"] = music_mode
         eff_manifest["episode_mode"] = episode_mode
         raw_cam_bank = eff_manifest.get("camera_styles")
-        if not isinstance(raw_cam_bank, list) and cid == KNIGHTCORE_CHANNEL_ID:
+        if not isinstance(raw_cam_bank, list) or not raw_cam_bank:
             raw_cam_bank = get_default_knightcore_camera_styles()
         prev_cam_id = str(existing_clip.get("camera_style_id") or "").strip()
         drawn_reroll_cams = draw_distinct_camera_styles(
@@ -2523,33 +2543,17 @@ def reroll_single_clip(
                         "Headless `agy` binary is not installed or not found on PATH.",
                         status_code=503,
                     )
-                reroll_ref_dirs = [
-                    os.path.dirname(os.path.abspath(str(r.get("local_path"))))
-                    for r in (list(existing_clip.get("references") or []) + list(subjects) + list(items) + list(sets))
-                    if str(r.get("local_path") or "").strip() and os.path.isfile(str(r.get("local_path")))
-                ]
                 raw_payload, elapsed_ms = _invoke_headless_agy(
                     reroll_prompt,
                     schema=CLIP_REROLL_JSON_SCHEMA,
                     timeout_sec=CLIP_REROLL_TIMEOUT_SEC,
                     env=env,
                     agy_bin=agy_bin,
-                    add_dirs=reroll_ref_dirs,
                 )
         else:
-            draft_premise = str(validated_draft.get("premise") or "").strip()
-            reroll_craft_q = " ".join(
-                part
-                for part in (
-                    "cinematography camera motion lighting acoustics",
-                    draft_premise,
-                    instruction,
-                )
-                if part
-            ).strip()
             raw_payload, elapsed_ms = _compile_via_warm_qwen(
                 prompt=reroll_prompt,
-                craft_question=reroll_craft_q,
+                craft_question="",
                 env=env,
                 qwen_client_fn=qwen_client_fn,
                 mcp_call_fn=mcp_probe_fn,

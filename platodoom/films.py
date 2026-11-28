@@ -5828,6 +5828,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     music: [],
     episodes: [],
     selectedSubjectIds: [],
+    selectedItemIds: [],
     selectedSetIds: [],
     excludedSubjectIds: [],
     excludedSetIds: [],
@@ -6251,7 +6252,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     for (const item of visible) {{
       const sub = normalizeAssetSubfolder(item.asset_subfolder || (item.kind === "weapon" ? "weapons" : (item.kind === "vehicle" ? "vehicles" : "props")));
       const kind = item.kind || ASSET_SUBFOLDER_TO_KIND[sub] || "prop";
-      const bindLabel = boundIds.get(item.id) || "";
+      const isSelected = (kcState.selectedItemIds || []).includes(item.id);
+      const bindLabel = isSelected ? "SELECTED" : (boundIds.get(item.id) || "");
       const isExcluded = excl.has(item.id);
 
       const tile = document.createElement("div");
@@ -6273,23 +6275,23 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       const fn = document.createElement("div");
       fn.className = "asset-fname";
       fn.textContent = item.name;
-      fn.title = item.name;
+      fn.title = `Click to toggle reference selection, or @${{String(item.name || "").replace(/\\.[^.]+$/, "")}} in prompt`;
 
       const fp = document.createElement("div");
       fp.className = "asset-path";
-      fp.textContent = `assets/${{sub}}/`;
+      fp.textContent = `assets/${{sub}}/ · @${{String(item.name || "").replace(/\\.[^.]+$/, "")}}`;
 
       const poolBtn = document.createElement("button");
       poolBtn.type = "button";
-      poolBtn.className = `pool-pill-btn ${{isExcluded ? "excluded" : "in-pool"}}`;
-      poolBtn.textContent = isExcluded ? "○ EXCLUDED" : "● AVAILABLE";
+      poolBtn.className = `pool-pill-btn ${{isSelected ? "in-pool" : "excluded"}}`;
+      poolBtn.textContent = isSelected ? "● SELECTED REF" : "○ OPTIONAL (CLICK / @TAG)";
       poolBtn.addEventListener("click", () => {{
-        const exPos = kcState.excludedItemIds.indexOf(item.id);
-        if (exPos >= 0) kcState.excludedItemIds.splice(exPos, 1);
-        else kcState.excludedItemIds.push(item.id);
+        if (!Array.isArray(kcState.selectedItemIds)) kcState.selectedItemIds = [];
+        const selPos = kcState.selectedItemIds.indexOf(item.id);
+        if (selPos >= 0) kcState.selectedItemIds.splice(selPos, 1);
+        else kcState.selectedItemIds.push(item.id);
         renderKcAssets();
         renderKcSeeds();
-        persistKcPoolState();
       }});
 
       tile.appendChild(top);
@@ -6837,15 +6839,15 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       const slot = idx + 1;
       const k = r.kind || "prop";
       if (k === "person") {{
-        sdLines.push(`<Subject ${{slot}}> is the person in <Picture ${{slot}}>, maintaining their exact face, build, and outfit.`);
-        retLines.push(`<Subject ${{slot}}> (appears in [Shot 1]): fully_preserved - exact appearance, face, and clothing from <Picture ${{slot}}> are retained.`);
+        sdLines.push(`<Subject ${{slot}}> is the person in <Picture ${{slot}}>, maintaining their exact face, build, and outfit. Do not carry over the background of <Picture ${{slot}}>.`);
+        retLines.push(`<Subject ${{slot}}> (appears in [Shot 1]): fully_preserved - exact appearance, face, and clothing from <Picture ${{slot}}> are retained; the background of <Picture ${{slot}}> is discarded.`);
       }} else if (k === "set") {{
         sdLines.push(`<Subject ${{slot}}> is the location environment in <Picture ${{slot}}>.`);
         retLines.push(`<Subject ${{slot}}> (appears in [Shot 1]): partially_preserved - key spatial layout, lighting, and environment details from <Picture ${{slot}}> are retained.`);
       }} else {{
         const lbl = r.asset_label || r.label || String(r.drive_name || "object").replace(/\\.[^.]+$/, "").replace(/[_-]+/g, " ");
-        sdLines.push(`<Subject ${{slot}}> is the ${{k}} (${{lbl}}) in <Picture ${{slot}}>, maintaining its exact shape, materials, and proportions.`);
-        retLines.push(`<Subject ${{slot}}> (appears in [Shot 1]): fully_preserved - exact ${{k}} shape, materials, and proportions from <Picture ${{slot}}> are retained.`);
+        sdLines.push(`<Subject ${{slot}}> is the ${{k}} (${{lbl}}) in <Picture ${{slot}}>, maintaining its exact shape, materials, and proportions. Do not carry over the background of <Picture ${{slot}}>.`);
+        retLines.push(`<Subject ${{slot}}> (appears in [Shot 1]): fully_preserved - exact ${{k}} shape, materials, and proportions from <Picture ${{slot}}> are retained; the background of <Picture ${{slot}}> is discarded.`);
       }}
     }});
     clip.prompt = [
@@ -7390,6 +7392,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       return p ? {{ label: `Subject ${{i + 1}}`, drive_file_id: p.id, drive_name: p.name, drive_rel_path: p.drive_rel_path, size_bytes: p.size_bytes || 0 }} : null;
     }}).filter(Boolean);
     const exclItems = new Set(kcState.excludedItemIds || []);
+    const selectedItemsSet = new Set(kcState.selectedItemIds || []);
     const items = (kcState.assets || [])
       .filter((a) => !exclItems.has(a.id))
       .map((a, i) => {{
@@ -7407,6 +7410,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           drive_name: a.name,
           drive_rel_path: a.drive_rel_path,
           size_bytes: a.size_bytes || 0,
+          selected: selectedItemsSet.has(a.id),
         }};
       }});
     const sets = kcState.selectedSetIds.map((id, i) => {{
@@ -8993,40 +8997,12 @@ class FilmsLocalServer:
                                                     if aid and aid not in seen_aids:
                                                         seen_aids.add(aid)
                                                         raw_assets.append(a)
+                                            # Catalog items default to selected=False so they only attach when explicitly @mentioned or pinned
                                             body["items"] = [
-                                                a for a in raw_assets if str(a.get("id") or "") not in excl_items
+                                                {**a, "selected": False}
+                                                for a in raw_assets
+                                                if isinstance(a, dict) and str(a.get("id") or "") not in excl_items
                                             ]
-                                        except Exception:
-                                            pass
-                                    # Cache selected Drive reference images locally so headless agy can inspect <Picture 1..K> directly
-                                    if owner._agy_runner_fn is None:
-                                        try:
-                                            cache_dir = Path(
-                                                (owner.env or {}).get("PLATODOOM_HOME")
-                                                or (Path((owner.env or {}).get("HOME") or str(Path.home())).expanduser() / ".platodoom")
-                                            ) / "ref_cache"
-                                            cache_dir.mkdir(parents=True, exist_ok=True)
-                                            tok_val = owner.auth_manager.get_valid_access_token()
-                                            for list_key in ("subjects", "items", "sets"):
-                                                entries = body.get(list_key)
-                                                if not isinstance(entries, list):
-                                                    continue
-                                                for ent in entries:
-                                                    if not isinstance(ent, dict) or ent.get("local_path"):
-                                                        continue
-                                                    fid = str(ent.get("drive_file_id") or ent.get("id") or "").strip()
-                                                    fname = os.path.basename(str(ent.get("drive_name") or ent.get("name") or "").strip())
-                                                    if not fid or not fname:
-                                                        continue
-                                                    dest_p = cache_dir / f"{fid}_{fname}"
-                                                    if not dest_p.is_file() or dest_p.stat().st_size == 0:
-                                                        dl_req = urllib.request.Request(
-                                                            f"{GOOGLE_DRIVE_API_BASE}/files/{urllib.parse.quote(fid, safe='')}?alt=media",
-                                                            headers={"Authorization": f"Bearer {tok_val}"},
-                                                        )
-                                                        with urllib.request.urlopen(dl_req, timeout=20) as dl_resp:
-                                                            dest_p.write_bytes(dl_resp.read())
-                                                    ent["local_path"] = str(dest_p)
                                         except Exception:
                                             pass
                                 if bool(body.get("random_seed")) and not str(body.get("premise") or "").strip():
@@ -9095,7 +9071,9 @@ class FilmsLocalServer:
                                             alist = owner.drive_client.list_category_references(category="assets")
                                             raw_assets = list((alist.get("categories") or {}).get("assets") or [])
                                             body["items"] = [
-                                                a for a in raw_assets if str(a.get("id") or "") not in excl_items
+                                                {**a, "selected": False}
+                                                for a in raw_assets
+                                                if isinstance(a, dict) and str(a.get("id") or "") not in excl_items
                                             ]
                                         except Exception:
                                             pass
