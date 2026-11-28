@@ -41,6 +41,7 @@ On your first launch:
 platodoom                     # Launch interactive chat (default model: qwen3.8-27b)
 platodoom auth                # Sign into Google Colab or update HF / tunnel tokens
 platodoom auth status         # Show redacted credential & tunnel status
+platodoom films               # Launch localhost Google Drive reference uploader GUI (people/scenes/assets)
 platodoom models              # List all 14 open-source Qwen & DeepSeek models
 platodoom -m qwen-9b          # Launch with a specific model alias
 platodoom --plan              # Start in read-only Plan Mode
@@ -52,6 +53,7 @@ platodoom --endpoint URL      # Connect to any OpenAI-compatible /v1 server dire
 ## Inside the REPL
 
 - `/auth` — sign in or update HuggingFace / ngrok credentials
+- `/films` — launch localhost Google Drive reference uploader GUI (`people`, `scenes`, `assets`)
 - `/model` — interactive numbered model picker (`qwen3.8-27b`, `qwen-9b`, `r1-14b`, `qwen-27b`, `qwen-35b-moe`, `r1-32b`, and more)
 - `/plan` / `/build` — switch between read-only analysis and file editing
 - `/gpu` / `/stack` — select Colab hardware tier (`G4`, `H100`, `A100-80GB`, `A100`, `L4`, `T4`, `v6e-1`, `v5e-1`) or co-resident multi-model stacks

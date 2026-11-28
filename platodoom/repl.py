@@ -953,12 +953,31 @@ def render_session_banner(session: Any) -> str:
         padded = _pad_visible(value, max_val_w)
         return f"{BOX_VERTICAL} {prefix}{padded} {BOX_VERTICAL}"
 
+    gpu_role = getattr(session, "gpu_role", None)
+    owner_slug = getattr(session, "owner_session_slug", None)
+    borrower_cnt = 0
+    if callable(getattr(session, "get_lease_status", None)) and getattr(session, "endpoint_url", None):
+        try:
+            l_st = session.get_lease_status()
+            gpu_role = gpu_role or l_st.get("gpu_role")
+            owner_slug = owner_slug or l_st.get("owner_session_slug")
+            borrower_cnt = int(l_st.get("active_borrower_count") or 0)
+        except Exception:
+            pass
+    if gpu_role == "owner":
+        role_display = green(f"Owner (borrowers: {borrower_cnt})")
+    elif gpu_role == "borrower":
+        role_display = cyan(f"Borrower (owner: {owner_slug or 'unknown'})")
+    else:
+        role_display = dim("Detached / Idle")
+
     card: List[str] = [
         top_line,
         _field("Title:     ", bold(title)),
         _field("Workspace: ", dim(ws)),
         _field("Model:     ", model_line),
         _field("GPU Tier:  ", yellow(gpu_spec)),
+        _field("GPU Role:  ", role_display),
         _field("Endpoint:  ", dim(ep_display)),
         _field("Workflow:  ", mode_text),
         _field("Safety:    ", dim(safety_text)),
@@ -992,20 +1011,26 @@ def format_repl_prompt(session: Any) -> str:
 # 5. Multi-Conversation History Table Formatter (FR-4.1, FR-4.2, VC-4)
 # ---------------------------------------------------------------------------
 
-def format_sessions_table(sessions: List[Dict[str, Any]], active_slug: Optional[str] = None) -> str:
-    """Renders the aligned, high-taste saved sessions history table."""
+def format_sessions_table(
+    sessions: List[Dict[str, Any]],
+    active_slug: Optional[str] = None,
+    *,
+    active_session_slug: Optional[str] = None,
+) -> str:
+    """Renders the aligned, high-taste saved sessions history table with GPU ownership/borrower columns."""
+    eff_active = active_slug or active_session_slug
     w = get_term_width()
     lines: List[str] = []
     lines.append("Saved Conversations (~/.platodoom/sessions/):\n")
 
-    hdr = f"  {'#':<3} {'ID':<10} {'Title':<45} {'Model':<10} {'GPU':<5} {'Mode':<6} {'Msgs':<5} {'Tokens':<8} {'Updated'}"
+    hdr = f"  {'#':<3} {'ID':<10} {'Title':<45} {'Model':<10} {'GPU':<5} {'Mode':<6} {'Msgs':<5} {'Tokens':<8} {'Updated':<16} {'Role':<9} {'Borrowers'}"
     lines.append(dim(hdr))
     lines.append(dim(f"  {BOX_HORIZONTAL * (w - 6)}"))
 
     for idx, s in enumerate(sessions, start=1):
         slug = str(s.get("session_slug", s.get("session_id", "")))
         short_id = slug.replace("platodoom-chat-", "")[:8] or slug[:8]
-        is_active = (slug == active_slug)
+        is_active = (slug == eff_active)
         marker = bold(green("*")) if is_active else " "
 
         title = str(s.get("title", "Untitled Session"))
@@ -1021,6 +1046,11 @@ def format_sessions_table(sessions: List[Dict[str, Any]], active_slug: Optional[
         toks = f"{int(s.get('estimated_tokens', 0)):,}"
         raw_updated = str(s.get("updated_at", "")).replace("T", " ")[:16] or "unknown"
 
+        raw_role = str(s.get("gpu_role") or s.get("role") or "idle").lower()[:8]
+        role_str = green(raw_role) if raw_role == "owner" else (cyan(raw_role) if raw_role == "borrower" else dim(raw_role))
+        b_cnt = s.get("active_borrower_count")
+        borrowers_str = str(int(b_cnt)) if isinstance(b_cnt, int) else "-"
+
         idx_str = bold(f"[{idx}]")
         row = (
             f"{marker} {_pad_visible(idx_str, 3)} "
@@ -1031,7 +1061,9 @@ def format_sessions_table(sessions: List[Dict[str, Any]], active_slug: Optional[
             f"{_pad_visible(mode_str, 6)} "
             f"{_pad_visible(msgs, 5)} "
             f"{_pad_visible(toks, 8)} "
-            f"{dim(raw_updated)}"
+            f"{_pad_visible(dim(raw_updated), 16)} "
+            f"{_pad_visible(role_str, 9)} "
+            f"{borrowers_str}"
         )
         lines.append(row)
 
@@ -1196,13 +1228,31 @@ def render_compact_top_left_welcome(session: Any) -> str:
             else b_green("Build (confirm-writes)")
         )
     )
+    role_badge = ""
+    if getattr(session, "endpoint_url", None):
+        g_role = getattr(session, "gpu_role", None)
+        o_slug = getattr(session, "owner_session_slug", None)
+        b_cnt = 0
+        if callable(getattr(session, "get_lease_status", None)):
+            try:
+                lst = session.get_lease_status()
+                g_role = g_role or lst.get("gpu_role")
+                o_slug = o_slug or lst.get("owner_session_slug")
+                b_cnt = int(lst.get("active_borrower_count") or 0)
+            except Exception:
+                pass
+        if g_role == "owner":
+            role_badge = f" · {green(f'owner (borrowers: {b_cnt})')}"
+        elif g_role == "borrower":
+            owner_lbl = o_slug or "unknown"
+            role_badge = f" · {cyan(f'borrower (owner: {owner_lbl})')}"
     return "\n".join(
         [
-            f"{b_cyan('platodoom v1.0.1')} {dim(f'· {model} ({gpu})')}",
+            f"{b_cyan('platodoom v1.0.1')} {dim(f'· {model} ({gpu})')}{role_badge}",
             dim(ws_display),
             "",
             f"{bar} {mode_label} {bold('is the active agent mode')}",
-            f"{bar} {dim('Use /model, /auth, /plan, /build, or /help · Ctrl+C or /exit to quit')}",
+            f"{bar} {dim('Use /model, /auth, /plan, /build, /films, or /help · Ctrl+C or /exit to quit')}",
         ]
     )
 
@@ -1227,6 +1277,11 @@ def run_interactive_repl(
     if threading.current_thread() is threading.main_thread():
         def _repl_signal_handler(signum: int, _frame: Any) -> None:
             try:
+                if callable(getattr(session, "release_lease", None)):
+                    session.release_lease()
+            except Exception:
+                pass
+            try:
                 if callable(getattr(session, "save_state", None)):
                     session.save_state()
             except Exception:
@@ -1246,14 +1301,22 @@ def run_interactive_repl(
     try:
         if (
             not getattr(session, "endpoint_url", None)
+            and not getattr(session, "_new_gpu", False)
             and callable(getattr(session, "_should_attempt_warm_discovery", None))
             and session._should_attempt_warm_discovery()
             and callable(getattr(session, "try_attach_warm_endpoint", None))
         ):
-            session.try_attach_warm_endpoint(allow_inplace_switch=True, probe_timeout_sec=0.65)
+            session.try_attach_warm_endpoint(
+                allow_inplace_switch=True,
+                probe_timeout_sec=0.65,
+                force_switch=bool(getattr(session, "_force_switch", False)),
+            )
 
         # Render compact top-left agy-style header beneath the logo and "Welcome!"
         output_fn(render_compact_top_left_welcome(session))
+        if callable(getattr(session, "drain_lifecycle_notices", None)):
+            for notice in session.drain_lifecycle_notices():
+                output_fn(dim(notice))
 
         if auto_provision_on_start and not getattr(session, "endpoint_url", None):
             output_fn(format_provisioning_stage_banner(0, None, session.active_model, session.gpu_tier))
@@ -1390,11 +1453,15 @@ def run_interactive_repl(
                     raise EOFError
             except (EOFError, KeyboardInterrupt):
                 output_fn(f"\nExiting platodoom REPL. Session '{session.session_slug}' state saved.")
+                if callable(getattr(session, "release_lease", None)):
+                    session.release_lease()
                 session.save_state()
                 emit_terminal_goodbye(output_fn=output_fn, force=True)
                 return 0
 
             if line is None:
+                if callable(getattr(session, "release_lease", None)):
+                    session.release_lease()
                 session.save_state()
                 return 0
 
@@ -1450,6 +1517,8 @@ def run_interactive_repl(
                             chosen_arg = (raw_pick or "").strip().strip("[]")
                         except (EOFError, KeyboardInterrupt):
                             output_fn(f"\nExiting platodoom REPL. Session '{session.session_slug}' state saved.")
+                            if callable(getattr(session, "release_lease", None)):
+                                session.release_lease()
                             session.save_state()
                             emit_terminal_goodbye(output_fn=output_fn, force=True)
                             return 0
@@ -1498,6 +1567,8 @@ def run_interactive_repl(
                             pass
                     except (EOFError, KeyboardInterrupt):
                         output_fn(f"\nExiting platodoom REPL. Session '{session.session_slug}' state saved.")
+                        if callable(getattr(session, "release_lease", None)):
+                            session.release_lease()
                         session.save_state()
                         emit_terminal_goodbye(output_fn=output_fn, force=True)
                         return 0
@@ -1578,12 +1649,23 @@ def run_interactive_repl(
     except KeyboardInterrupt:
         output_fn(f"\nExiting platodoom REPL. Session '{getattr(session, 'session_slug', 'unknown')}' state saved.")
         try:
+            if callable(getattr(session, "release_lease", None)):
+                session.release_lease()
+        except Exception:
+            pass
+        try:
             if callable(getattr(session, "save_state", None)):
                 session.save_state()
         except Exception:
             pass
         return 130
     finally:
+        try:
+            from platodoom.films import stop_films_server
+
+            stop_films_server()
+        except Exception:
+            pass
         for sig_num, prev_handler in prev_sig_handlers.items():
             try:
                 signal.signal(sig_num, prev_handler)

@@ -610,8 +610,10 @@ def run_standby_watchdog_once(
             }
 
         # 4. Before spinning up a new VM, adopt any already-warm small tier (T4 / v5e-1) active in user sessions
+        #    while respecting active leases (never silently evict a model held by a live CLI or /films lease).
         if reboot_fn is None and probe_fn is None:
             try:
+                from platodoom.leases import inspect_endpoint_leases
                 from scripts.provision_colab_serving import discover_warm_colab_endpoints
 
                 warm_small = discover_warm_colab_endpoints(
@@ -621,9 +623,24 @@ def run_standby_watchdog_once(
                     probe_timeout_sec=min(0.65, bounded_probe_timeout),
                     config=config,
                     allowed_tiers=SMALL_STANDBY_TIERS,
+                    env=env,
+                    allow_leased_switch=False,
                 )
                 warm_cand = warm_small.get("candidate")
-                if warm_small.get("match_type") in ("exact_model_loaded", "compatible_warm_switch") and isinstance(warm_cand, dict):
+                warm_match = warm_small.get("match_type")
+                can_adopt_small = False
+                if warm_match == "exact_model_loaded" and isinstance(warm_cand, dict):
+                    can_adopt_small = True
+                elif warm_match == "compatible_warm_switch" and isinstance(warm_cand, dict):
+                    cand_ep = str(warm_cand.get("endpoint_url") or "").strip()
+                    l_info = (
+                        inspect_endpoint_leases(cand_ep, viewer_session_slug=STANDBY_SESSION_SLUG, env=env)
+                        if cand_ep
+                        else {}
+                    )
+                    if not (l_info.get("other_active_leases") or []) and not l_info.get("corrupt"):
+                        can_adopt_small = True
+                if can_adopt_small and isinstance(warm_cand, dict):
                     synced = sync_standby_from_live_small_endpoint(warm_cand, env=env)
                     if synced:
                         return {

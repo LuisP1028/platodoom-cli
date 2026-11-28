@@ -56,6 +56,34 @@ DEFAULT_USER_CONFIG_SCHEMA: Dict[str, Any] = {
         "completed": False,
         "skipped": False,
     },
+    "films": {
+        "refs_root_name": "PLATODOOM_FILMS_REFS",
+        "default_conflict_policy": "unique_suffix",
+        "oauth_client_id": None,
+        "oauth_client_secret": None,
+        "oauth_credentials_path": None,
+        "gemini_api_key": None,
+        "active_channel_id": "knightcore",
+        "channels": {
+            "knightcore": {
+                "display_title": "knightcore — Candid Late-Night Physical Comedy",
+                "aesthetic_vibe": None,
+                "dialogue_mode": "non_verbal_only",
+                "music_mode": "external_bed_only",
+                "episode_mode": "multi_scenario_montage",
+                "render_profile": "final_20step_realism",
+                "compiler_backend": "agy-local",
+                "default_clip_count": 6,
+                "autopilot": False,
+                "target_knight_count": 2,
+                "excluded_subject_ids": [],
+                "excluded_set_ids": [],
+                "excluded_item_ids": [],
+                "last_random_seed_id": None,
+                "seed_bank": None,
+            },
+        },
+    },
     "models": {
         "custom": {},
     },
@@ -89,6 +117,12 @@ _FORBIDDEN_PROJECT_SECRET_KEYS = {
     "credentials",
     "google_token_path",
     "google_credentials_path",
+    "client_secret",
+    "oauth_client_secret",
+    "access_token",
+    "refresh_token",
+    "films_google_token_path",
+    "gemini_api_key",
 }
 
 
@@ -131,10 +165,19 @@ def atomic_write_json(
             "messages.json",
             "transcript.jsonl",
             "audit.jsonl",
+            "films_google_token.json",
+            "films_drive_folders.json",
         )
         or (
             isinstance(data, dict)
-            and (bool(data.get("bearer_token")) or bool(data.get("auth_token")))
+            and (
+                bool(data.get("bearer_token"))
+                or bool(data.get("auth_token"))
+                or bool(data.get("access_token"))
+                or bool(data.get("refresh_token"))
+                or bool(data.get("oauth_client_secret"))
+                or bool(data.get("gemini_api_key"))
+            )
         )
     ):
         effective_mode = 0o600

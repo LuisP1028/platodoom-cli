@@ -33,11 +33,16 @@ RUNTIME_BUNDLE_MANIFEST: Tuple[str, ...] = (
     "platodoom/bundle.py",
     "platodoom/cache_model.py",
     "platodoom/catalog.py",
+    "platodoom/channels.py",
     "platodoom/cli.py",
     "platodoom/config.py",
     "platodoom/discovery.py",
+    "platodoom/episode_compiler.py",
+    "platodoom/films.py",
+    "platodoom/leases.py",
     "platodoom/mcp_bridge.py",
     "platodoom/onboarding.py",
+    "platodoom/person_ortho.py",
     "platodoom/repl.py",
     "platodoom/response_cache.py",
     "platodoom/security.py",
@@ -49,6 +54,12 @@ RUNTIME_BUNDLE_MANIFEST: Tuple[str, ...] = (
     "curation/__init__.py",
     "curation/api_client.py",
     "curation/colab_server.py",
+    "channels/knightcore/aesthetics.md",
+    "notebooks/MiniMax_H3_Character_Swap_Native.ipynb",
+    "notebooks/MiniMax_H3_Character_Swap_Relay_SAM.ipynb",
+    "notebooks/MiniMax_H3_Episode_Engine.ipynb",
+    "notebooks/MiniMax_H3_Native.ipynb",
+    "notebooks/MiniMax_H3_Prompt_Lab_Turbo8.ipynb",
     "notebooks/serve_sandcastle_vllm.ipynb",
     "scripts/__init__.py",
     "scripts/omp_qwen_adapter.py",
@@ -234,12 +245,13 @@ def bootstrap_directory_platodoom_runtime(
     plato_dir = target_ws / ".platodoom"
     runtime_dir = plato_dir / "runtime"
     sessions_dir = plato_dir / "sessions"
+    leases_dir = plato_dir / "leases"
     cache_dir = plato_dir / "cache"
     responses_dir = cache_dir / "responses"
     standby_dir = plato_dir / "standby"
     config_path = plato_dir / "config.json"
 
-    for d_path in (plato_dir, sessions_dir, cache_dir, responses_dir, standby_dir):
+    for d_path in (plato_dir, sessions_dir, leases_dir, cache_dir, responses_dir, standby_dir):
         d_path.mkdir(parents=True, exist_ok=True)
         try:
             os.chmod(str(d_path), 0o700)

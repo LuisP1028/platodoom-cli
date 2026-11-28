@@ -41,6 +41,10 @@ from platodoom.config import (
     resolve_response_cache_dir,
     resolve_session_state_dir,
 )
+from platodoom.leases import (
+    inspect_endpoint_leases,
+    is_pid_alive as _leases_is_pid_alive,
+)
 from platodoom.response_cache import LocalResponseCache, redact_cache_payload
 from platodoom.security import generate_ephemeral_tunnel_token
 
@@ -89,15 +93,7 @@ def _is_pid_alive(pid: Optional[int]) -> bool:
     if pid is None:
         return False
     try:
-        pid_int = int(pid)
-        if pid_int <= 0:
-            return False
-        os.kill(pid_int, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
+        return _leases_is_pid_alive(int(pid))
     except Exception:
         return False
 
@@ -581,11 +577,50 @@ def list_active_sessions(
     discovered: Dict[str, Dict[str, Any]] = {}
 
     def _enrich_daemon_liveness(rec: Dict[str, Any]) -> None:
-        daemon_pid = rec.get("daemon_pid")
-        alive = _is_pid_alive(daemon_pid)
+        ep_url = str(rec.get("endpoint_url") or "").strip()
+        s_slug = str(rec.get("session_slug") or "").strip() or None
+        lease_info: Optional[Dict[str, Any]] = None
+        if ep_url:
+            try:
+                lease_info = inspect_endpoint_leases(ep_url, viewer_session_slug=s_slug)
+            except Exception:
+                lease_info = None
+
+        if isinstance(lease_info, dict) and lease_info.get("exists"):
+            owner_s = lease_info.get("owner_session_slug")
+            rec["owner_session_slug"] = owner_s or rec.get("owner_session_slug")
+            role_for_s = lease_info.get("role_for_session") or rec.get("gpu_role")
+            if role_for_s is None and owner_s and s_slug:
+                role_for_s = "owner" if owner_s == s_slug else None
+            rec["gpu_role"] = role_for_s
+            rec["role"] = role_for_s
+            rec["active_borrowers"] = list(lease_info.get("active_borrowers") or [])
+            rec["active_borrower_count"] = int(lease_info.get("active_borrower_count") or 0)
+            rec["active_lease_count"] = int(lease_info.get("active_lease_count") or 0)
+            rec["lease_status"] = str(lease_info.get("status") or "active")
+            if str(lease_info.get("status") or "").lower() == "offline":
+                rec["status"] = "Offline"
+                if lease_info.get("offline_reason"):
+                    rec["offline_reason"] = lease_info["offline_reason"]
+        else:
+            rec.setdefault("gpu_role", rec.get("role"))
+            rec.setdefault("role", rec.get("gpu_role"))
+            rec.setdefault("owner_session_slug", None)
+            rec.setdefault("active_borrowers", [])
+            rec.setdefault("active_borrower_count", 0)
+            rec.setdefault("active_lease_count", 0)
+            rec.setdefault("lease_status", "offline" if not ep_url else "idle")
+
+        daemon_pid = rec.get("owned_daemon_pid") if rec.get("owned_daemon_pid") is not None else rec.get("daemon_pid")
+        is_borrower = str(rec.get("gpu_role") or "").strip().lower() == "borrower"
+        if is_borrower and daemon_pid is None:
+            adopted_pid = rec.get("adopted_daemon_pid") or ((lease_info or {}).get("owner_daemon_pid") if isinstance(lease_info, dict) else None)
+            alive = _is_pid_alive(adopted_pid) or bool((lease_info or {}).get("owner_alive"))
+        else:
+            alive = _is_pid_alive(daemon_pid)
         rec["daemon_alive"] = alive
         rec["has_bearer_token"] = bool(rec.get("bearer_token"))
-        if daemon_pid is not None and not alive:
+        if not is_borrower and daemon_pid is not None and not alive:
             rec["liveness_status"] = "stale_daemon_dead"
             if str(rec.get("status") or "").lower() in ("online", "active", "allocated", ""):
                 rec["status"] = "stale_daemon_dead"

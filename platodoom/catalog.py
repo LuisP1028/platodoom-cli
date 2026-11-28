@@ -569,15 +569,23 @@ _VARIANTS_QWEN_27B = _build_precision_variants(
     q4_repo="cyankiwi/Qwen3.5-27B-AWQ-4bit",
     q4_method="compressed-tensors",
     fp8_repo="Qwen/Qwen3.5-27B-FP8",
-    weights_by_tier={"BF16": 54.0, "FP8": 27.5, "INT8": 27.5, "Q8": 28.6, "Q6": 22.2, "Q5": 19.0, "Q4": 15.0},
+    weights_by_tier={"BF16": 54.0, "FP8": 27.5, "INT8": 27.5, "Q8": 28.6, "Q6": 22.2, "Q5": 20.0, "Q4": 18.0},
 )
+# Hybrid Gated DeltaNet 27B AWQ leaves ~3.1B linear-attn/lm_head params in BF16 (17.53 GiB LM-only
+# safetensors -> ~18.0 GiB repacked GPU weights) + 200 MiB/block aligned Mamba/KV cache; starts at v6e-1/A100.
+_VARIANTS_QWEN_27B["Q4"]["min_vram_gb"] = 28.0
+_VARIANTS_QWEN_27B["Q5"]["min_vram_gb"] = 28.0
 _VARIANTS_QWEN38_27B = _build_precision_variants(
     base_repo="Qwen/Qwen3.8-27B",
     q4_repo="cyankiwi/Qwen3.8-27B-AWQ-INT4",
     q4_method="compressed-tensors",
     fp8_repo="Qwen/Qwen3.8-27B-FP8",
-    weights_by_tier={"BF16": 54.0, "FP8": 27.5, "INT8": 27.5, "Q8": 28.6, "Q6": 22.2, "Q5": 19.0, "Q4": 15.0},
+    weights_by_tier={"BF16": 54.0, "FP8": 27.5, "INT8": 27.5, "Q8": 28.6, "Q6": 22.4, "Q5": 20.4, "Q4": 18.4},
 )
+# Hybrid Gated DeltaNet Qwen3.8-27B AWQ-INT4 leaves 3.49B params in BF16 (17.93 GiB LM-only
+# safetensors -> ~18.37 GiB repacked GPU weights) + 200 MiB/block aligned Mamba/KV cache; starts at v6e-1/A100.
+_VARIANTS_QWEN38_27B["Q4"]["min_vram_gb"] = 28.0
+_VARIANTS_QWEN38_27B["Q5"]["min_vram_gb"] = 28.0
 _VARIANTS_QWEN_35B_MOE = _build_precision_variants(
     base_repo="Qwen/Qwen3.5-35B-A3B",
     q4_repo="Qwen/Qwen3.5-35B-A3B-GPTQ-Int4",
@@ -794,15 +802,15 @@ BUILTIN_MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
         "model_type": "qwen3_5",
         "template_family": "qwen3_chatml",
         "preferred_gpu": "A100",
-        "min_gpu_tier": "L4",
+        "min_gpu_tier": "A100",
         "recommended_gpu_tier": "A100",
         "supported_gpus": _compute_supported_hardware_tiers(_VARIANTS_QWEN_27B),
         "compatible_gpus": _compute_supported_hardware_tiers(_VARIANTS_QWEN_27B),
-        "compatible_gpu_tiers": ["L4", "A100"],
-        "min_vram_gb": 19.0,
+        "compatible_gpu_tiers": ["A100"],
+        "min_vram_gb": 28.0,
+        "empirical_lm_weights_gib": 18.0,
         "stop_token_ids": [248046, 248044],
         "default_precision_by_gpu": {
-            "L4": "awq_4bit",
             "v6e-1": "awq_4bit",
             "A100": "awq_4bit",
             "A100-80GB": "bfloat16",
@@ -810,7 +818,6 @@ BUILTIN_MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
             "G4": "bfloat16",
         },
         "precision_by_gpu": {
-            "L4": "awq_4bit",
             "v6e-1": "awq_4bit",
             "A100": "awq_4bit",
             "A100-80GB": "bfloat16",
@@ -821,7 +828,7 @@ BUILTIN_MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
         "max_model_len_a100": 32768,
         "max_num_seqs": 48,
         "storage_uri": None,
-        "description": "Daily workhorse 27B dense coding & tool model (Qwen3.5/3.6-27B, fits L4/v6e-1/A100 in Q4 and 80GB+ in BF16).",
+        "description": "Daily workhorse 27B dense coding & tool model (Qwen3.5/3.6-27B, fits v6e-1/A100 in Q4 and 80GB+ in BF16).",
     },
     "qwen3.8-27b": {
         "alias": "qwen3.8-27b",
@@ -848,15 +855,15 @@ BUILTIN_MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
         "model_type": "qwen3_5",
         "template_family": "qwen3_chatml",
         "preferred_gpu": "A100",
-        "min_gpu_tier": "L4",
+        "min_gpu_tier": "A100",
         "recommended_gpu_tier": "A100",
         "supported_gpus": _compute_supported_hardware_tiers(_VARIANTS_QWEN38_27B),
         "compatible_gpus": _compute_supported_hardware_tiers(_VARIANTS_QWEN38_27B),
-        "compatible_gpu_tiers": ["L4", "A100"],
-        "min_vram_gb": 19.0,
+        "compatible_gpu_tiers": ["A100"],
+        "min_vram_gb": 28.0,
+        "empirical_lm_weights_gib": 18.4,
         "stop_token_ids": [248046, 248044],
         "default_precision_by_gpu": {
-            "L4": "awq_4bit",
             "v6e-1": "awq_4bit",
             "A100": "awq_4bit",
             "A100-80GB": "bfloat16",
@@ -864,7 +871,6 @@ BUILTIN_MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
             "G4": "bfloat16",
         },
         "precision_by_gpu": {
-            "L4": "awq_4bit",
             "v6e-1": "awq_4bit",
             "A100": "awq_4bit",
             "A100-80GB": "bfloat16",
@@ -875,7 +881,7 @@ BUILTIN_MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
         "max_model_len_a100": 32768,
         "max_num_seqs": 48,
         "storage_uri": None,
-        "description": "Default platodoom 27B dense coding, reasoning & vision model (Qwen3.8-27B, fits L4/v6e-1/A100 in Q4 and 80GB+ in BF16).",
+        "description": "Default platodoom 27B dense coding, reasoning & vision model (Qwen3.8-27B, fits v6e-1/A100 in Q4 and 80GB+ in BF16).",
     },
     "qwen-35b-moe": {
         "alias": "qwen-35b-moe",
@@ -1729,10 +1735,8 @@ HARDWARE_STACK_PRESETS: Dict[str, Dict[str, Any]] = {
         "default_solo": {"alias": "qwen-30b-moe", "precision": "Q4"},
         "default_stack": "recommended",
         "solo_options": [
-            {"alias": "qwen3.8-27b", "precision": "Q4"},
             {"alias": "qwen-30b-moe", "precision": "Q4"},
             {"alias": "qwen-coder-30b-moe", "precision": "Q4"},
-            {"alias": "qwen-27b", "precision": "Q4"},
             {"alias": "qwen-35b-moe", "precision": "Q4"},
             {"alias": "qwen-14b", "precision": "Q8"},
             {"alias": "r1-14b", "precision": "Q5"},

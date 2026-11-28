@@ -1,0 +1,1006 @@
+"""
+Atomic Multi-GPU Ownership & Active-Lease Coordination Registry for platodoom.
+
+Provides race-free, crash-safe per-endpoint lease tracking under `<platodoom_home>/leases/`
+using `fcntl.flock(LOCK_EX)` and atomic temp-file replacement (`atomic_write_json`, `0o600`),
+enforcing distinct owner vs. borrower roles, deterministic dead-PID stale pruning,
+non-PID heartbeat TTL expiration (`<= 120 s`), atomic idle-GPU claim-for-switch, and
+cross-session forced-offline status propagation.
+"""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+import fcntl
+import hashlib
+import json
+import logging
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Tuple
+
+from platodoom.config import atomic_write_json, resolve_platodoom_home
+
+logger = logging.getLogger("platodoom.leases")
+
+LEASE_SCHEMA_VERSION = 1
+DEFAULT_LEASE_TTL_SEC = 120.0
+MAX_NON_PID_LEASE_TTL_SEC = 120.0
+VALID_LEASE_ROLES: Tuple[str, ...] = ("owner", "borrower")
+VALID_CONSUMER_TYPES: Tuple[str, ...] = (
+    "cli",
+    "repl",
+    "oneshot",
+    "films",
+    "subagent",
+    "pipeline",
+    "standby",
+)
+
+_UNSET: Any = object()
+
+
+def normalize_lease_endpoint_url(raw_url: str) -> str:
+    """Normalizes any Colab/OpenAI serving URL into canonical `.../v1` form without importing `curation.api_client`."""
+    cleaned = str(raw_url or "").strip().rstrip("/")
+    if not cleaned:
+        return ""
+    if cleaned.endswith("/v1/chat/completions"):
+        cleaned = cleaned[: -len("/chat/completions")]
+    elif cleaned.endswith("/chat/completions"):
+        cleaned = cleaned[: -len("/chat/completions")]
+        if not cleaned.endswith("/v1"):
+            cleaned += "/v1"
+    elif not cleaned.endswith("/v1"):
+        cleaned += "/v1"
+    return cleaned
+
+
+def compute_endpoint_lease_key(endpoint_url: str) -> Tuple[str, str]:
+    """Returns `(normalized_url, sha256_prefix_24)` for `endpoint_url`; raises `ValueError` if empty."""
+    norm_url = normalize_lease_endpoint_url(endpoint_url)
+    if not norm_url:
+        raise ValueError("endpoint_url must be a non-empty URL.")
+    key = hashlib.sha256(norm_url.encode("utf-8")).hexdigest()[:24]
+    return norm_url, key
+
+
+def resolve_leases_dir(env: Optional[Mapping[str, str]] = None) -> Path:
+    """Resolves `<platodoom_home>/leases` and enforces `0o700` directory permissions."""
+    eff_env = dict(env) if env is not None else None
+    home_dir = resolve_platodoom_home(env=eff_env)
+    leases_dir = home_dir / "leases"
+    try:
+        home_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(str(home_dir), 0o700)
+        leases_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(str(leases_dir), 0o700)
+    except OSError:
+        pass
+    return leases_dir
+
+
+def is_pid_alive(pid: Optional[int]) -> bool:
+    """Checks deterministically whether a local OS process PID is alive and not a defunct zombie."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+        return False
+    if pid == os.getpid():
+        return True
+    try:
+        reaped_pid, _ = os.waitpid(pid, os.WNOHANG)
+        if reaped_pid == pid:
+            return False
+    except (ChildProcessError, OSError):
+        pass
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+    proc_stat = Path(f"/proc/{pid}/stat")
+    if proc_stat.is_file():
+        try:
+            stat_txt = proc_stat.read_text(encoding="utf-8", errors="ignore")
+            rparen = stat_txt.rfind(")")
+            if rparen != -1:
+                state_tok = stat_txt[rparen + 1 :].strip().split(" ", 1)[0]
+                if state_tok.upper().startswith("Z"):
+                    return False
+        except OSError:
+            pass
+    elif sys.platform == "darwin":
+        try:
+            ps_res = subprocess.run(
+                ["ps", "-p", str(pid), "-o", "stat="],
+                capture_output=True,
+                text=True,
+                timeout=1.0,
+            )
+            if ps_res.returncode == 0 and ps_res.stdout.strip().upper().startswith("Z"):
+                return False
+        except Exception:
+            pass
+    return True
+
+
+def _validate_lease_record_schema(data: Any) -> bool:
+    if not isinstance(data, dict):
+        return False
+    if not isinstance(data.get("endpoint_url"), str) or not data["endpoint_url"].strip():
+        return False
+    if not isinstance(data.get("leases"), dict):
+        return False
+    return True
+
+
+def _make_empty_record(
+    norm_url: str,
+    endpoint_key: str,
+    *,
+    now_epoch: Optional[float] = None,
+) -> Dict[str, Any]:
+    now = float(now_epoch) if now_epoch is not None else time.time()
+    return {
+        "version": LEASE_SCHEMA_VERSION,
+        "endpoint_url": norm_url,
+        "endpoint_key": endpoint_key,
+        "owner_session_slug": None,
+        "owner_pid": None,
+        "owner_daemon_pid": None,
+        "daemon_session_slug": None,
+        "owner_workspace_dir": None,
+        "gpu_tier": None,
+        "active_model": None,
+        "status": "active",
+        "offline_reason": None,
+        "forced_offline_by": None,
+        "forced_offline_at_epoch": None,
+        "created_at_epoch": now,
+        "updated_at_epoch": now,
+        "leases": {},
+    }
+
+
+@contextmanager
+def _locked_endpoint_lease_file(
+    endpoint_url: str,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> Iterator[Tuple[str, str, Path]]:
+    norm_url, endpoint_key = compute_endpoint_lease_key(endpoint_url)
+    leases_dir = resolve_leases_dir(env=env)
+    lock_path = leases_dir / f"{endpoint_key}.lock"
+    json_path = leases_dir / f"{endpoint_key}.json"
+
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+        except (AttributeError, OSError):
+            pass
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield norm_url, endpoint_key, json_path
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _read_record_unlocked(
+    json_path: Path,
+    *,
+    quarantine_on_corrupt: bool = False,
+) -> Tuple[Optional[Dict[str, Any]], bool, Optional[str], Optional[str]]:
+    """
+    Reads an endpoint lease JSON file while holding its `LOCK_EX` flock.
+    Returns `(record, is_corrupt, corrupt_error, quarantined_path)`.
+    """
+    if not json_path.is_file():
+        return None, False, None, None
+    try:
+        raw_text = json_path.read_text(encoding="utf-8")
+        data = json.loads(raw_text)
+        if not _validate_lease_record_schema(data):
+            raise ValueError("Invalid lease registry schema (missing endpoint_url or leases map).")
+        return data, False, None, None
+    except Exception as exc:
+        err_msg = f"{type(exc).__name__}: {exc}"
+        quarantined_path: Optional[str] = None
+        if quarantine_on_corrupt:
+            try:
+                q_path = json_path.with_name(f"{json_path.name}.corrupt.{time.time_ns()}")
+                os.replace(str(json_path), str(q_path))
+                quarantined_path = str(q_path)
+            except OSError:
+                quarantined_path = None
+        logger.warning("Corrupt lease metadata encountered at %s (%s)", json_path, err_msg)
+        return None, True, err_msg, quarantined_path
+
+
+def prune_stale_leases(
+    record: Dict[str, Any],
+    *,
+    now_epoch: Optional[float] = None,
+    pid_alive_fn: Callable[[Optional[int]], bool] = is_pid_alive,
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    """
+    Deterministically prunes dead local PID leases and expired non-PID heartbeat leases (`TTL <= 120 s`).
+    Memoizes `pid_alive_fn` per unique PID in a single pass. Never guesses or terminates any PID.
+    """
+    now = float(now_epoch) if now_epoch is not None else time.time()
+    updated = dict(record)
+    raw_leases = record.get("leases")
+    if not isinstance(raw_leases, dict):
+        updated["leases"] = {}
+        return updated, []
+
+    kept: Dict[str, Dict[str, Any]] = {}
+    pruned: List[Dict[str, Any]] = []
+    pid_cache: Dict[int, bool] = {}
+
+    def _check_pid(pid_val: int) -> bool:
+        if pid_val not in pid_cache:
+            pid_cache[pid_val] = bool(pid_alive_fn(pid_val))
+        return pid_cache[pid_val]
+
+    for lease_key, entry in raw_leases.items():
+        if not isinstance(entry, dict):
+            pruned.append({"lease_id": str(lease_key), "prune_reason": "malformed_entry"})
+            continue
+
+        raw_pid = entry.get("consumer_pid") if "consumer_pid" in entry else entry.get("pid")
+        if raw_pid is not None:
+            if not isinstance(raw_pid, int) or isinstance(raw_pid, bool) or raw_pid <= 1:
+                pruned.append({**entry, "lease_id": str(lease_key), "prune_reason": "invalid_pid"})
+                continue
+            if not _check_pid(raw_pid):
+                pruned.append({**entry, "lease_id": str(lease_key), "prune_reason": "dead_pid"})
+                continue
+            kept[str(lease_key)] = dict(entry)
+        else:
+            hb_epoch = float(entry.get("heartbeat_epoch") or entry.get("acquired_at_epoch") or 0.0)
+            raw_ttl = entry.get("ttl_sec")
+            ttl_val = DEFAULT_LEASE_TTL_SEC if raw_ttl is None else float(raw_ttl)
+            eff_ttl = min(max(ttl_val, 0.0), MAX_NON_PID_LEASE_TTL_SEC)
+            if (now - hb_epoch) > eff_ttl:
+                pruned.append(
+                    {
+                        **entry,
+                        "lease_id": str(lease_key),
+                        "prune_reason": "heartbeat_ttl_expired",
+                    }
+                )
+                continue
+            kept[str(lease_key)] = dict(entry)
+
+    updated["leases"] = kept
+    if pruned:
+        updated["updated_at_epoch"] = now
+    return updated, pruned
+
+
+def _build_inspection_summary(
+    record: Optional[Dict[str, Any]],
+    *,
+    norm_url: str,
+    endpoint_key: str,
+    viewer_session_slug: Optional[str] = None,
+    pruned_entries: Optional[List[Dict[str, Any]]] = None,
+    corrupt: bool = False,
+    corrupt_error: Optional[str] = None,
+    pid_alive_fn: Callable[[Optional[int]], bool] = is_pid_alive,
+) -> Dict[str, Any]:
+    pruned_list = list(pruned_entries or [])
+    if record is None or corrupt:
+        return {
+            "ok": not corrupt,
+            "exists": False,
+            "corrupt": bool(corrupt),
+            "corrupt_error": corrupt_error,
+            "endpoint_url": norm_url,
+            "endpoint_key": endpoint_key,
+            "owner_session_slug": None,
+            "owner_pid": None,
+            "owner_daemon_pid": None,
+            "daemon_session_slug": None,
+            "owner_workspace_dir": None,
+            "owner_alive": False,
+            "gpu_tier": None,
+            "active_model": None,
+            "status": "corrupt" if corrupt else "active",
+            "offline_reason": corrupt_error if corrupt else None,
+            "forced_offline_by": None,
+            "forced_offline_at_epoch": None,
+            "active_leases": [],
+            "other_active_leases": [],
+            "active_borrowers": [],
+            "active_lease_count": 0,
+            "active_borrower_count": 0,
+            "role_for_session": None,
+            "pruned_count": len(pruned_list),
+            "pruned_leases": pruned_list,
+        }
+
+    leases_map = record.get("leases") if isinstance(record.get("leases"), dict) else {}
+    active_leases = sorted(
+        [dict(v) for v in leases_map.values() if isinstance(v, dict)],
+        key=lambda e: (float(e.get("acquired_at_epoch") or 0.0), str(e.get("session_slug") or "")),
+    )
+
+    owner_slug = str(record.get("owner_session_slug") or "").strip() or None
+    raw_owner_pid = record.get("owner_pid")
+    owner_pid = int(raw_owner_pid) if (isinstance(raw_owner_pid, int) and not isinstance(raw_owner_pid, bool)) else None
+    raw_daemon_pid = record.get("owner_daemon_pid")
+    owner_daemon_pid = (
+        int(raw_daemon_pid) if (isinstance(raw_daemon_pid, int) and not isinstance(raw_daemon_pid, bool)) else None
+    )
+    daemon_slug = str(record.get("daemon_session_slug") or "").strip() or owner_slug
+
+    if owner_pid is not None:
+        owner_alive = bool(pid_alive_fn(owner_pid))
+    elif owner_slug:
+        owner_alive = owner_slug in leases_map
+    else:
+        owner_alive = False
+
+    viewer = str(viewer_session_slug or "").strip() or None
+    other_active_leases = (
+        [e for e in active_leases if str(e.get("session_slug") or "") != viewer]
+        if viewer
+        else list(active_leases)
+    )
+    active_borrowers = [
+        e
+        for e in active_leases
+        if str(e.get("role") or "") == "borrower"
+        or (owner_slug is not None and str(e.get("session_slug") or "") != owner_slug)
+    ]
+
+    role_for_session: Optional[str] = None
+    if viewer:
+        if owner_slug and viewer == owner_slug:
+            role_for_session = "owner"
+        elif viewer in leases_map and isinstance(leases_map[viewer], dict):
+            role_for_session = str(leases_map[viewer].get("role") or "borrower")
+
+    return {
+        "ok": True,
+        "exists": True,
+        "corrupt": False,
+        "corrupt_error": None,
+        "endpoint_url": norm_url,
+        "endpoint_key": endpoint_key,
+        "owner_session_slug": owner_slug,
+        "owner_pid": owner_pid,
+        "owner_daemon_pid": owner_daemon_pid,
+        "daemon_session_slug": daemon_slug,
+        "owner_workspace_dir": record.get("owner_workspace_dir"),
+        "owner_alive": owner_alive,
+        "gpu_tier": record.get("gpu_tier"),
+        "active_model": record.get("active_model"),
+        "status": str(record.get("status") or "active"),
+        "offline_reason": record.get("offline_reason"),
+        "forced_offline_by": record.get("forced_offline_by"),
+        "forced_offline_at_epoch": record.get("forced_offline_at_epoch"),
+        "active_leases": active_leases,
+        "other_active_leases": other_active_leases,
+        "active_borrowers": active_borrowers,
+        "active_lease_count": len(active_leases),
+        "active_borrower_count": len(active_borrowers),
+        "role_for_session": role_for_session,
+        "pruned_count": len(pruned_list),
+        "pruned_leases": pruned_list,
+    }
+
+
+def acquire_lease(
+    endpoint_url: str,
+    *,
+    session_slug: str,
+    role: str = "borrower",
+    consumer_type: str = "cli",
+    consumer_pid: Any = _UNSET,
+    model_alias: str = "",
+    gpu_tier: Optional[str] = None,
+    daemon_pid: Optional[int] = None,
+    daemon_session_slug: Optional[str] = None,
+    workspace_dir: Optional[Path | str] = None,
+    ttl_sec: float = DEFAULT_LEASE_TTL_SEC,
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """
+    Atomically acquires or refreshes an owner or borrower lease on `endpoint_url`.
+    Quarantines corrupt state deterministically without guessing PIDs to kill, prunes stale
+    leases, rejects borrowers if the endpoint was marked forced-offline, and persists with `0o600`.
+    """
+    clean_slug = str(session_slug or "").strip()
+    if not clean_slug:
+        raise ValueError("session_slug must be a non-empty string.")
+    clean_role = str(role or "").strip().lower()
+    if clean_role not in VALID_LEASE_ROLES:
+        raise ValueError(f"Invalid lease role {role!r}; expected one of {VALID_LEASE_ROLES}.")
+    clean_ctype = str(consumer_type or "cli").strip().lower() or "cli"
+    eff_pid: Optional[int] = os.getpid() if consumer_pid is _UNSET else consumer_pid
+    if eff_pid is not None and (not isinstance(eff_pid, int) or isinstance(eff_pid, bool) or eff_pid <= 1):
+        raise ValueError(f"consumer_pid must be a valid OS PID > 1 or None, got {eff_pid!r}.")
+    eff_ttl = min(max(float(ttl_sec), 1.0), MAX_NON_PID_LEASE_TTL_SEC) if eff_pid is None else max(float(ttl_sec), 1.0)
+
+    with _locked_endpoint_lease_file(endpoint_url, env=env) as (norm_url, endpoint_key, json_path):
+        now = time.time()
+        record, was_corrupt, corrupt_err, quarantined_path = _read_record_unlocked(
+            json_path, quarantine_on_corrupt=True
+        )
+        recovered_from_corrupt = bool(was_corrupt)
+        if record is None:
+            record = _make_empty_record(norm_url, endpoint_key, now_epoch=now)
+
+        if str(record.get("status") or "active").lower() == "offline":
+            if clean_role == "borrower":
+                summary = _build_inspection_summary(
+                    record,
+                    norm_url=norm_url,
+                    endpoint_key=endpoint_key,
+                    viewer_session_slug=clean_slug,
+                )
+                return {
+                    **summary,
+                    "ok": False,
+                    "acquired": False,
+                    "error_code": "ENDPOINT_FORCED_OFFLINE",
+                    "error": str(
+                        record.get("offline_reason")
+                        or f"Endpoint {norm_url} was marked offline by operator."
+                    ),
+                }
+            # Fresh owner reusing an endpoint URL clears prior offline marker
+            record["status"] = "active"
+            record["offline_reason"] = None
+            record["forced_offline_by"] = None
+            record["forced_offline_at_epoch"] = None
+
+        record, pruned = prune_stale_leases(record, now_epoch=now)
+
+        if clean_role == "owner":
+            record["owner_session_slug"] = clean_slug
+            record["owner_pid"] = eff_pid
+            if daemon_pid is not None and isinstance(daemon_pid, int) and not isinstance(daemon_pid, bool) and daemon_pid > 1:
+                record["owner_daemon_pid"] = int(daemon_pid)
+            record["daemon_session_slug"] = str(daemon_session_slug or clean_slug).strip()
+            if workspace_dir is not None and str(workspace_dir).strip():
+                record["owner_workspace_dir"] = str(Path(workspace_dir).expanduser().resolve())
+        else:
+            # Borrower never overwrites existing owner metadata
+            if daemon_pid is not None and record.get("owner_daemon_pid") is None and record.get("owner_session_slug") is None:
+                # Preserve informational daemon_pid only if unclaimed
+                pass
+
+        if gpu_tier and str(gpu_tier).strip():
+            record["gpu_tier"] = str(gpu_tier).strip()
+        if model_alias and str(model_alias).strip():
+            record["active_model"] = str(model_alias).strip()
+
+        existing_entry = record["leases"].get(clean_slug) if isinstance(record.get("leases"), dict) else None
+        acquired_at = (
+            float(existing_entry.get("acquired_at_epoch"))
+            if isinstance(existing_entry, dict) and existing_entry.get("acquired_at_epoch") is not None
+            else now
+        )
+        record["leases"][clean_slug] = {
+            "lease_id": clean_slug,
+            "session_slug": clean_slug,
+            "role": clean_role,
+            "consumer_type": clean_ctype,
+            "consumer_pid": eff_pid,
+            "model_alias": str(model_alias or record.get("active_model") or "").strip(),
+            "acquired_at_epoch": acquired_at,
+            "heartbeat_epoch": now,
+            "ttl_sec": eff_ttl,
+        }
+        record["updated_at_epoch"] = now
+        atomic_write_json(json_path, record, mode=0o600)
+
+        summary = _build_inspection_summary(
+            record,
+            norm_url=norm_url,
+            endpoint_key=endpoint_key,
+            viewer_session_slug=clean_slug,
+            pruned_entries=pruned,
+        )
+        summary["acquired"] = True
+        summary["recovered_from_corrupt"] = recovered_from_corrupt
+        if quarantined_path:
+            summary["quarantined_path"] = quarantined_path
+        if corrupt_err:
+            summary["corrupt_error"] = corrupt_err
+        return summary
+
+
+def try_claim_idle_gpu_for_switch(
+    endpoint_url: str,
+    *,
+    claimant_session_slug: str,
+    target_model: str,
+    consumer_type: str = "cli",
+    consumer_pid: Any = _UNSET,
+    gpu_tier: Optional[str] = None,
+    ttl_sec: float = DEFAULT_LEASE_TTL_SEC,
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """
+    Atomic compare-and-acquire guard for simultaneous startup races against an idle warm GPU.
+    Succeeds (`claimed=True`) iff the endpoint is not offline, not corrupt, and has ZERO
+    other active live leases after deterministic stale-lease pruning.
+    """
+    clean_slug = str(claimant_session_slug or "").strip()
+    if not clean_slug:
+        raise ValueError("claimant_session_slug must be a non-empty string.")
+    eff_pid: Optional[int] = os.getpid() if consumer_pid is _UNSET else consumer_pid
+    eff_ttl = min(max(float(ttl_sec), 1.0), MAX_NON_PID_LEASE_TTL_SEC) if eff_pid is None else max(float(ttl_sec), 1.0)
+    clean_ctype = str(consumer_type or "cli").strip().lower() or "cli"
+
+    with _locked_endpoint_lease_file(endpoint_url, env=env) as (norm_url, endpoint_key, json_path):
+        now = time.time()
+        record, was_corrupt, corrupt_err, _ = _read_record_unlocked(json_path, quarantine_on_corrupt=False)
+        if was_corrupt:
+            return {
+                "ok": False,
+                "claimed": False,
+                "reason": "corrupt_lease_state",
+                "corrupt": True,
+                "error": corrupt_err,
+                "endpoint_url": norm_url,
+                "endpoint_key": endpoint_key,
+            }
+
+        if record is None:
+            record = _make_empty_record(norm_url, endpoint_key, now_epoch=now)
+            pruned: List[Dict[str, Any]] = []
+        else:
+            if str(record.get("status") or "active").lower() == "offline":
+                return {
+                    "ok": True,
+                    "claimed": False,
+                    "reason": "endpoint_offline",
+                    "status": "offline",
+                    "offline_reason": record.get("offline_reason"),
+                    "endpoint_url": norm_url,
+                    "endpoint_key": endpoint_key,
+                }
+            record, pruned = prune_stale_leases(record, now_epoch=now)
+
+        other_leases = [
+            dict(entry)
+            for slug, entry in (record.get("leases") or {}).items()
+            if slug != clean_slug and isinstance(entry, dict)
+        ]
+        if other_leases:
+            if pruned:
+                atomic_write_json(json_path, record, mode=0o600)
+            return {
+                "ok": True,
+                "claimed": False,
+                "reason": "active_leases_present",
+                "active_leases": other_leases,
+                "pruned_count": len(pruned),
+                "endpoint_url": norm_url,
+                "endpoint_key": endpoint_key,
+                "owner_session_slug": record.get("owner_session_slug"),
+            }
+
+        # Zero other live leases -> winner atomically claims the idle GPU
+        existing_owner = str(record.get("owner_session_slug") or "").strip() or None
+        claim_role = "owner" if (existing_owner is None or existing_owner == clean_slug) else "borrower"
+        if claim_role == "owner" and existing_owner is None:
+            record["owner_session_slug"] = clean_slug
+            record["owner_pid"] = eff_pid
+
+        if gpu_tier and str(gpu_tier).strip():
+            record["gpu_tier"] = str(gpu_tier).strip()
+        if target_model and str(target_model).strip():
+            record["active_model"] = str(target_model).strip()
+
+        record["leases"][clean_slug] = {
+            "lease_id": clean_slug,
+            "session_slug": clean_slug,
+            "role": claim_role,
+            "consumer_type": clean_ctype,
+            "consumer_pid": eff_pid,
+            "model_alias": str(target_model or "").strip(),
+            "acquired_at_epoch": now,
+            "heartbeat_epoch": now,
+            "ttl_sec": eff_ttl,
+        }
+        record["updated_at_epoch"] = now
+        atomic_write_json(json_path, record, mode=0o600)
+        return {
+            "ok": True,
+            "claimed": True,
+            "reason": "claimed_idle_gpu",
+            "role": claim_role,
+            "owner_session_slug": record.get("owner_session_slug"),
+            "pruned_count": len(pruned),
+            "endpoint_url": norm_url,
+            "endpoint_key": endpoint_key,
+        }
+
+
+def release_lease(
+    endpoint_url: str,
+    *,
+    session_slug: str,
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """Removes ONLY `session_slug`'s lease from `endpoint_url`. Never terminates any daemon."""
+    clean_slug = str(session_slug or "").strip()
+    if not clean_slug:
+        return {"ok": True, "released": False, "remaining_leases": []}
+    norm_url, endpoint_key = compute_endpoint_lease_key(endpoint_url)
+    leases_dir = resolve_leases_dir(env=env)
+    json_path = leases_dir / f"{endpoint_key}.json"
+    if not json_path.is_file():
+        return {
+            "ok": True,
+            "released": False,
+            "endpoint_url": norm_url,
+            "endpoint_key": endpoint_key,
+            "remaining_leases": [],
+        }
+
+    with _locked_endpoint_lease_file(endpoint_url, env=env) as (n_url, e_key, j_path):
+        now = time.time()
+        record, was_corrupt, corrupt_err, _ = _read_record_unlocked(j_path, quarantine_on_corrupt=False)
+        if was_corrupt:
+            return {
+                "ok": False,
+                "released": False,
+                "corrupt": True,
+                "error": corrupt_err,
+                "endpoint_url": n_url,
+                "endpoint_key": e_key,
+                "remaining_leases": [],
+            }
+        if record is None:
+            return {
+                "ok": True,
+                "released": False,
+                "endpoint_url": n_url,
+                "endpoint_key": e_key,
+                "remaining_leases": [],
+            }
+        record, pruned = prune_stale_leases(record, now_epoch=now)
+        removed = record["leases"].pop(clean_slug, None)
+        if removed is not None or pruned:
+            record["updated_at_epoch"] = now
+            atomic_write_json(j_path, record, mode=0o600)
+        remaining = list(record["leases"].values())
+        return {
+            "ok": True,
+            "released": removed is not None,
+            "pruned_count": len(pruned),
+            "endpoint_url": n_url,
+            "endpoint_key": e_key,
+            "remaining_leases": remaining,
+        }
+
+
+def heartbeat_lease(
+    endpoint_url: str,
+    *,
+    session_slug: str,
+    model_alias: Optional[str] = None,
+    consumer_pid: Any = _UNSET,
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """Refreshes `heartbeat_epoch` (and optional `model_alias`/`consumer_pid`) for an active lease."""
+    clean_slug = str(session_slug or "").strip()
+    if not clean_slug or not str(endpoint_url or "").strip():
+        return {"ok": False, "updated": False}
+
+    with _locked_endpoint_lease_file(endpoint_url, env=env) as (norm_url, endpoint_key, json_path):
+        now = time.time()
+        record, was_corrupt, corrupt_err, _ = _read_record_unlocked(json_path, quarantine_on_corrupt=False)
+        if was_corrupt:
+            return {"ok": False, "updated": False, "corrupt": True, "error": corrupt_err}
+        if record is None:
+            return {"ok": True, "updated": False, "endpoint_url": norm_url}
+
+        record, pruned = prune_stale_leases(record, now_epoch=now)
+        entry = record["leases"].get(clean_slug)
+        if not isinstance(entry, dict):
+            if pruned:
+                atomic_write_json(json_path, record, mode=0o600)
+            return {
+                "ok": True,
+                "updated": False,
+                "status": record.get("status", "active"),
+                "endpoint_url": norm_url,
+                "pruned_count": len(pruned),
+            }
+
+        entry["heartbeat_epoch"] = now
+        if model_alias and str(model_alias).strip():
+            entry["model_alias"] = str(model_alias).strip()
+            record["active_model"] = str(model_alias).strip()
+        if consumer_pid is not _UNSET:
+            entry["consumer_pid"] = consumer_pid
+        record["updated_at_epoch"] = now
+        atomic_write_json(json_path, record, mode=0o600)
+        return {
+            "ok": True,
+            "updated": True,
+            "status": record.get("status", "active"),
+            "endpoint_url": norm_url,
+            "heartbeat_epoch": now,
+            "pruned_count": len(pruned),
+        }
+
+
+def rebind_session_lease(
+    endpoint_url: str,
+    *,
+    old_session_slug: str,
+    new_session_slug: str,
+    consumer_pid: Any = _UNSET,
+    model_alias: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """
+    Migrates an active lease (and owner_session_slug if matching) across `/new` or `/resume`
+    slug transitions while preserving `owner_daemon_pid` and `daemon_session_slug`.
+    """
+    old_slug = str(old_session_slug or "").strip()
+    new_slug = str(new_session_slug or "").strip()
+    if not old_slug or not new_slug or old_slug == new_slug:
+        return {"ok": True, "rebound": False}
+
+    with _locked_endpoint_lease_file(endpoint_url, env=env) as (norm_url, endpoint_key, json_path):
+        now = time.time()
+        record, was_corrupt, corrupt_err, _ = _read_record_unlocked(json_path, quarantine_on_corrupt=False)
+        if was_corrupt:
+            return {"ok": False, "rebound": False, "corrupt": True, "error": corrupt_err}
+        if record is None:
+            return {"ok": True, "rebound": False, "endpoint_url": norm_url}
+
+        record, _ = prune_stale_leases(record, now_epoch=now)
+        old_entry = record["leases"].pop(old_slug, None)
+        was_owner = record.get("owner_session_slug") == old_slug
+        if was_owner:
+            # Preserve daemon_session_slug so terminate_directory_daemon targets original headless_<slug>
+            if not record.get("daemon_session_slug"):
+                record["daemon_session_slug"] = old_slug
+            record["owner_session_slug"] = new_slug
+
+        if isinstance(old_entry, dict) or was_owner:
+            base = dict(old_entry) if isinstance(old_entry, dict) else {}
+            eff_pid = (
+                base.get("consumer_pid", os.getpid())
+                if consumer_pid is _UNSET
+                else consumer_pid
+            )
+            record["leases"][new_slug] = {
+                "lease_id": new_slug,
+                "session_slug": new_slug,
+                "role": "owner" if was_owner else str(base.get("role") or "borrower"),
+                "consumer_type": str(base.get("consumer_type") or "cli"),
+                "consumer_pid": eff_pid,
+                "model_alias": str(model_alias or base.get("model_alias") or record.get("active_model") or "").strip(),
+                "acquired_at_epoch": float(base.get("acquired_at_epoch") or now),
+                "heartbeat_epoch": now,
+                "ttl_sec": float(base.get("ttl_sec") or DEFAULT_LEASE_TTL_SEC),
+            }
+            record["updated_at_epoch"] = now
+            atomic_write_json(json_path, record, mode=0o600)
+            return {
+                "ok": True,
+                "rebound": True,
+                "was_owner": was_owner,
+                "endpoint_url": norm_url,
+                "old_session_slug": old_slug,
+                "new_session_slug": new_slug,
+                "daemon_session_slug": record.get("daemon_session_slug"),
+            }
+
+        return {"ok": True, "rebound": False, "endpoint_url": norm_url}
+
+
+def inspect_endpoint_leases(
+    endpoint_url: str,
+    *,
+    viewer_session_slug: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+    pid_alive_fn: Callable[[Optional[int]], bool] = is_pid_alive,
+) -> Dict[str, Any]:
+    """
+    Inspects ownership and active leases for `endpoint_url`, deterministically pruning dead
+    PIDs and expired non-PID heartbeats under `LOCK_EX` (`< 25 ms`).
+    """
+    norm_url, endpoint_key = compute_endpoint_lease_key(endpoint_url)
+    leases_dir = resolve_leases_dir(env=env)
+    json_path = leases_dir / f"{endpoint_key}.json"
+    if not json_path.is_file():
+        return _build_inspection_summary(
+            None,
+            norm_url=norm_url,
+            endpoint_key=endpoint_key,
+            viewer_session_slug=viewer_session_slug,
+            pid_alive_fn=pid_alive_fn,
+        )
+
+    with _locked_endpoint_lease_file(endpoint_url, env=env) as (n_url, e_key, j_path):
+        now = time.time()
+        record, was_corrupt, corrupt_err, _ = _read_record_unlocked(j_path, quarantine_on_corrupt=False)
+        if was_corrupt:
+            return _build_inspection_summary(
+                None,
+                norm_url=n_url,
+                endpoint_key=e_key,
+                viewer_session_slug=viewer_session_slug,
+                corrupt=True,
+                corrupt_error=corrupt_err,
+                pid_alive_fn=pid_alive_fn,
+            )
+        if record is None:
+            return _build_inspection_summary(
+                None,
+                norm_url=n_url,
+                endpoint_key=e_key,
+                viewer_session_slug=viewer_session_slug,
+                pid_alive_fn=pid_alive_fn,
+            )
+        record, pruned = prune_stale_leases(record, now_epoch=now, pid_alive_fn=pid_alive_fn)
+        if pruned:
+            atomic_write_json(j_path, record, mode=0o600)
+        return _build_inspection_summary(
+            record,
+            norm_url=n_url,
+            endpoint_key=e_key,
+            viewer_session_slug=viewer_session_slug,
+            pruned_entries=pruned,
+            pid_alive_fn=pid_alive_fn,
+        )
+
+
+def _propagate_offline_to_registries(
+    norm_url: str,
+    *,
+    actor_session_slug: str,
+    reason: str,
+    now_epoch: float,
+    env: Optional[Mapping[str, str]] = None,
+) -> List[str]:
+    """Propagates `status='Offline'` & `offline_reason` to local session/standby registries pointing at `norm_url`."""
+    eff_env = dict(env) if env is not None else None
+    home_dir = resolve_platodoom_home(env=eff_env)
+    candidate_files: List[Path] = []
+    sessions_root = home_dir / "sessions"
+    if sessions_root.is_dir():
+        for child in sorted(sessions_root.iterdir()):
+            if not child.is_dir():
+                continue
+            for fname in ("endpoint.json", "colab_endpoint.json"):
+                fp = child / fname
+                if fp.is_file():
+                    candidate_files.append(fp)
+    standby_ep = home_dir / "standby" / "endpoint.json"
+    if standby_ep.is_file():
+        candidate_files.append(standby_ep)
+
+    updated_paths: List[str] = []
+    for fp in candidate_files:
+        try:
+            raw = json.loads(fp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(raw, dict):
+            continue
+        file_url = normalize_lease_endpoint_url(str(raw.get("endpoint_url") or ""))
+        if not file_url or file_url != norm_url:
+            continue
+        updated = dict(raw)
+        updated["status"] = "Offline"
+        updated["offline_reason"] = reason
+        updated["forced_offline_by"] = actor_session_slug
+        updated["forced_offline_at_epoch"] = now_epoch
+        updated["daemon_pid"] = None
+        updated["owned_daemon_pid"] = None
+        updated["updated_at_epoch"] = now_epoch
+        try:
+            atomic_write_json(fp, updated, mode=0o600)
+            updated_paths.append(str(fp))
+        except Exception:
+            continue
+    return updated_paths
+
+
+def mark_endpoint_forced_offline(
+    endpoint_url: str,
+    *,
+    actor_session_slug: str,
+    reason: str,
+    propagate_registries: bool = True,
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """
+    Atomically marks `endpoint_url` offline in the lease registry, clears all active leases,
+    and propagates Offline status + reason to referencing session/standby registries.
+    """
+    actor = str(actor_session_slug or "").strip() or "operator"
+    clean_reason = str(reason or f"Endpoint shut down by {actor}.").strip()
+    now = time.time()
+
+    with _locked_endpoint_lease_file(endpoint_url, env=env) as (norm_url, endpoint_key, json_path):
+        record, _, _, _ = _read_record_unlocked(json_path, quarantine_on_corrupt=True)
+        if record is None:
+            record = _make_empty_record(norm_url, endpoint_key, now_epoch=now)
+        cleared_leases = list((record.get("leases") or {}).values()) if isinstance(record.get("leases"), dict) else []
+        record["status"] = "offline"
+        record["offline_reason"] = clean_reason
+        record["forced_offline_by"] = actor
+        record["forced_offline_at_epoch"] = now
+        record["owner_daemon_pid"] = None
+        record["leases"] = {}
+        record["updated_at_epoch"] = now
+        atomic_write_json(json_path, record, mode=0o600)
+
+    propagated: List[str] = []
+    if propagate_registries:
+        propagated = _propagate_offline_to_registries(
+            norm_url,
+            actor_session_slug=actor,
+            reason=clean_reason,
+            now_epoch=now,
+            env=env,
+        )
+
+    return {
+        "ok": True,
+        "status": "offline",
+        "endpoint_url": norm_url,
+        "endpoint_key": endpoint_key,
+        "forced_offline_by": actor,
+        "offline_reason": clean_reason,
+        "cleared_lease_count": len(cleared_leases),
+        "propagated_paths": propagated,
+    }
+
+
+def list_all_endpoint_leases(
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    pid_alive_fn: Callable[[Optional[int]], bool] = is_pid_alive,
+) -> Dict[str, Dict[str, Any]]:
+    """Scans `<platodoom_home>/leases/*.json` and returns `{normalized_endpoint_url: inspection_summary}`."""
+    leases_dir = resolve_leases_dir(env=env)
+    out: Dict[str, Dict[str, Any]] = {}
+    if not leases_dir.is_dir():
+        return out
+    for fp in sorted(leases_dir.glob("*.json")):
+        if ".corrupt." in fp.name:
+            continue
+        try:
+            raw = json.loads(fp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(raw, dict):
+            continue
+        ep_url = str(raw.get("endpoint_url") or "").strip()
+        if not ep_url:
+            continue
+        try:
+            info = inspect_endpoint_leases(ep_url, env=env, pid_alive_fn=pid_alive_fn)
+            out[info["endpoint_url"]] = info
+        except Exception:
+            continue
+    return out

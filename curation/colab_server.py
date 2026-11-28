@@ -473,8 +473,8 @@ _SUPERVISOR_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
         "total_params_b": 27.0,
         "active_params_b": 27.0,
         "is_moe": False,
-        "min_vram_gb": 19.0,
-        "weights_q4_gb": 15.2,
+        "min_vram_gb": 28.0,
+        "weights_q4_gb": 18.0,
         "weights_bf16_gb": 54.0,
         "model_type": "qwen3_5",
         "quant_method": "compressed-tensors",
@@ -499,8 +499,8 @@ _SUPERVISOR_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
         "total_params_b": 27.0,
         "active_params_b": 27.0,
         "is_moe": False,
-        "min_vram_gb": 19.0,
-        "weights_q4_gb": 15.2,
+        "min_vram_gb": 28.0,
+        "weights_q4_gb": 18.0,
         "weights_bf16_gb": 54.0,
         "model_type": "qwen3_5",
         "quant_method": "compressed-tensors",
@@ -525,8 +525,8 @@ _SUPERVISOR_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
         "total_params_b": 27.0,
         "active_params_b": 27.0,
         "is_moe": False,
-        "min_vram_gb": 19.0,
-        "weights_q4_gb": 15.2,
+        "min_vram_gb": 28.0,
+        "weights_q4_gb": 18.4,
         "weights_bf16_gb": 54.0,
         "model_type": "qwen3_5",
         "quant_method": "compressed-tensors",
@@ -870,7 +870,7 @@ _SUPERVISOR_FLOAT16_REPOS = frozenset(
 
 _SUPERVISOR_STACK_PRESETS: Dict[str, Dict[str, List[str]]] = {
     "T4": {"solo": ["qwen-9b@Q4"], "recommended": ["qwen-9b@Q4", "r1-7b@Q4"], "triple": ["qwen-9b@Q4", "r1-7b@Q4", "qwen-4b@Q4"]},
-    "L4": {"solo": ["qwen-27b@Q4"], "recommended": ["qwen-14b@Q4", "r1-7b@Q4"], "triple": ["qwen-9b@Q4", "r1-7b@Q4", "qwen-4b@Q4"]},
+    "L4": {"solo": ["qwen-30b-moe@Q4"], "recommended": ["qwen-14b@Q4", "r1-7b@Q4"], "triple": ["qwen-9b@Q4", "r1-7b@Q4", "qwen-4b@Q4"]},
     "A100": {"solo": ["qwen-35b-moe@Q4"], "recommended": ["qwen-27b@Q4", "r1-14b@Q4"], "triple": ["qwen-27b@Q4", "r1-14b@Q4", "qwen-9b@Q4"]},
     "A100-80GB": {"solo": ["qwen-122b-moe@Q4"], "recommended": ["qwen-27b@BF16", "r1-14b@Q4"], "triple": ["qwen-35b-moe@Q4", "r1-32b@Q4", "qwen-9b@BF16"]},
     "H100": {"solo": ["qwen-122b-moe@Q4"], "recommended": ["qwen-27b@BF16", "r1-14b@Q4"], "triple": ["qwen-35b-moe@Q4", "r1-32b@Q4", "qwen-9b@BF16"]},
@@ -3409,7 +3409,7 @@ def compute_physical_vllm_memory_budget(
 
     slot_budget_gib = min(total_vram * gpu_util, free_vram - (min_free_cushion_gib / active_slots))
     post_weight_budget_gib = slot_budget_gib - weights
-    vram_feasible = post_weight_budget_gib >= 1.5
+    raw_post_weight_feasible = post_weight_budget_gib >= 1.5
 
     # 2. Exact KV + Mamba `'align'` block footprint
     req_len_clamped = max(1024, min(int(requested_max_model_len or 16384), int(native_max_pos or 32768)))
@@ -3437,7 +3437,7 @@ def compute_physical_vllm_memory_budget(
     )
 
     enforce_eager = bool(
-        not vram_feasible
+        not raw_post_weight_feasible
         or post_weight_budget_gib < compile_required_headroom_gib
     )
 
@@ -3447,12 +3447,22 @@ def compute_physical_vllm_memory_budget(
         else (eager_workspace_gib + 0.55 * compile_cudagraph_overhead_gib)
     )
     net_kv_pool_gib = max(0.0, post_weight_budget_gib - active_runtime_workspace_gib)
+    min_4k_blocks = max(2, math.ceil(4096 / float(aligned_block_tokens))) if is_q35_hybrid else 0
+    min_4k_kv_gib = (
+        (min_4k_blocks * aligned_block_gib)
+        if is_q35_hybrid
+        else ((float(fp["kv_bytes_per_token"]) * 4096) / float(1024 ** 3))
+    )
+    min_required_kv_gib = max(1.0, min_4k_kv_gib)
+    vram_feasible = bool(raw_post_weight_feasible and net_kv_pool_gib >= min_required_kv_gib)
     eff_tier_cap = max(1, min(256, int(tier_seq_cap or 256)))
     target_seqs = min(eff_tier_cap, max(4, eff_agents * 2))
 
     # 4. Context-first window (`max_model_len`) allocation: achieve target catalog length before scaling unused seq slots
-    clamped_max_len = req_len_clamped
-    if vram_feasible and net_kv_pool_gib > 0.0:
+    if not vram_feasible or net_kv_pool_gib <= 0.0:
+        clamped_max_len = min(req_len_clamped, 4096)
+    else:
+        clamped_max_len = req_len_clamped
         single_seq_full_gib = float(fp.get("total_gb_per_seq_at_max_len") or 0.0)
         if is_q35_hybrid:
             blocks_for_req_len = max(2, math.ceil(req_len_clamped / float(aligned_block_tokens)))
@@ -3489,7 +3499,7 @@ def compute_physical_vllm_memory_budget(
 
     # 6. Concurrent sequences (`max_num_seqs`) strictly bounded by physical KV + realistic active agent demand
     if not vram_feasible or net_kv_pool_gib <= 0.0:
-        physical_seq_cap = 4
+        physical_seq_cap = 1
     else:
         working_tokens = min(max(512, clamped_max_len), 4096 if clamped_max_len >= 32768 else 2048)
         working_kv_gib = (float(fp["kv_bytes_per_token"]) * working_tokens) / float(1024 ** 3)
@@ -3500,9 +3510,11 @@ def compute_physical_vllm_memory_budget(
 
     if requested_max_num_seqs is not None:
         caller_seqs = max(1, min(256, int(requested_max_num_seqs)))
-        resolved_seqs = min(caller_seqs, physical_seq_cap) if vram_feasible else caller_seqs
+        resolved_seqs = min(caller_seqs, physical_seq_cap) if vram_feasible else 1
     else:
-        if clamped_max_len >= 32768:
+        if not vram_feasible:
+            resolved_seqs = 1
+        elif clamped_max_len >= 32768:
             demand_seq_cap = min(eff_tier_cap, max(16, target_seqs * 3))
             resolved_seqs = max(1, min(demand_seq_cap, physical_seq_cap))
         else:
@@ -3516,6 +3528,7 @@ def compute_physical_vllm_memory_budget(
         "active_runtime_workspace_gib": round(active_runtime_workspace_gib, 3),
         "compile_required_headroom_gib": round(compile_required_headroom_gib, 3),
         "net_kv_pool_gib": round(net_kv_pool_gib, 3),
+        "min_required_kv_gib": round(min_required_kv_gib, 3),
         "os_driver_margin_gib": round(total_vram - total_vram * gpu_util, 3),
         "free_vram_cushion_gib": round(free_vram - slot_budget_gib, 3),
         "enforce_eager": enforce_eager,
@@ -4388,6 +4401,30 @@ def _default_spawn_vllm_process_slot(
         enable_vision=enable_vision,
     )
     flags = built["resolved_flags"]
+    mem_budget = flags.get("memory_budget") if isinstance(flags.get("memory_budget"), Mapping) else {}
+    if not bool(mem_budget.get("vram_feasible", True)):
+        slot_b = float(mem_budget.get("slot_budget_gib", 0.0))
+        ws_b = float(mem_budget.get("active_runtime_workspace_gib", 0.0))
+        kv_b = float(mem_budget.get("net_kv_pool_gib", 0.0))
+        min_kv = float(mem_budget.get("min_required_kv_gib", 1.0))
+        w_b = float(flags.get("weights_gb", 0.0))
+        err_msg = (
+            f"Physical VRAM pre-flight failed for '{flags['model_alias']}' on {gpu_tier} "
+            f"(free={float(free_vram_gb):.2f} GiB, slot_budget={slot_b:.2f} GiB): "
+            f"checkpoint weights ({w_b:.2f} GiB) + runtime workspace ({ws_b:.2f} GiB) leave only "
+            f"{kv_b:.2f} GiB for KV cache blocks (< {min_kv:.2f} GiB minimum). "
+            f"Retry on a higher VRAM tier (e.g. A100 40GB / v6e-1 32GB) or switch to a smaller model "
+            f"(e.g. `/model qwen-14b`, `/model r1-14b`, or `/model qwen-9b`)."
+        )
+        raise VLLMStartupError(
+            err_msg,
+            is_oom=True,
+            error_code="cuda_oom",
+            http_status=507,
+            root_cause_line=err_msg,
+            diagnostic_excerpt=err_msg,
+            returncode=1,
+        )
     eff_slot_prec = str(flags.get("resolved_precision") or precision or "Q4")
     log_dir = Path(os.environ.get("PLATODOOM_VLLM_LOG_DIR", "/tmp"))
     log_dir.mkdir(parents=True, exist_ok=True)

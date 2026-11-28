@@ -18,6 +18,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import sys
 import threading
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
@@ -35,6 +36,16 @@ from curation.api_client import (
 )
 from curation.colab_server import validate_model_identifier_syntax
 from platodoom.config import resolve_response_cache_dir
+from platodoom.leases import (
+    acquire_lease,
+    heartbeat_lease,
+    inspect_endpoint_leases,
+    list_all_endpoint_leases,
+    mark_endpoint_forced_offline,
+    rebind_session_lease,
+    release_lease,
+    try_claim_idle_gpu_for_switch,
+)
 from platodoom.response_cache import LocalResponseCache, compute_response_cache_key
 from scripts.provision_colab_serving import (
     discover_warm_colab_endpoints,
@@ -127,13 +138,13 @@ FALLBACK_MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
         "architecture": "Qwen3_5ForConditionalGeneration",
         "model_type": "qwen3_5_text",
         "preferred_gpu": "A100",
-        "min_gpu_tier": "L4",
+        "min_gpu_tier": "A100",
         "recommended_gpu_tier": "A100",
-        "compatible_gpus": ["A100", "A100-80GB"],
-        "compatible_gpu_tiers": ["L4", "A100"],
-        "min_vram_gb": 34.0,
+        "compatible_gpus": ["v6e-1", "A100", "A100-80GB", "H100", "G4"],
+        "compatible_gpu_tiers": ["A100"],
+        "min_vram_gb": 28.0,
         "stop_token_ids": [248046, 248044],
-        "precision_by_gpu": {"L4": "awq_4bit", "A100": "awq_4bit", "A100-80GB": "bfloat16"},
+        "precision_by_gpu": {"v6e-1": "awq_4bit", "A100": "awq_4bit", "A100-80GB": "bfloat16"},
         "max_model_len": 32768,
         "max_num_seqs": 6,
         "template_family": "qwen3_chatml",
@@ -148,13 +159,13 @@ FALLBACK_MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
         "architecture": "Qwen3_5ForConditionalGeneration",
         "model_type": "qwen3_5_text",
         "preferred_gpu": "A100",
-        "min_gpu_tier": "L4",
+        "min_gpu_tier": "A100",
         "recommended_gpu_tier": "A100",
-        "compatible_gpus": ["A100", "A100-80GB"],
-        "compatible_gpu_tiers": ["L4", "A100"],
-        "min_vram_gb": 34.0,
+        "compatible_gpus": ["v6e-1", "A100", "A100-80GB", "H100", "G4"],
+        "compatible_gpu_tiers": ["A100"],
+        "min_vram_gb": 28.0,
         "stop_token_ids": [248046, 248044],
-        "precision_by_gpu": {"L4": "awq_4bit", "A100": "awq_4bit", "A100-80GB": "bfloat16"},
+        "precision_by_gpu": {"v6e-1": "awq_4bit", "A100": "awq_4bit", "A100-80GB": "bfloat16"},
         "max_model_len": 32768,
         "max_num_seqs": 6,
         "template_family": "qwen3_chatml",
@@ -291,6 +302,13 @@ def _resolve_config(
                 "hf_token_env": "PLATODOOM_HF_TOKEN",
                 "google_token_path": "~/.mcp-colab/token.json",
                 "google_credentials_path": "~/.mcp-colab/credentials.json",
+            },
+            "films": {
+                "refs_root_name": "PLATODOOM_FILMS_REFS",
+                "default_conflict_policy": "unique_suffix",
+                "oauth_client_id": None,
+                "oauth_client_secret": None,
+                "oauth_credentials_path": None,
             },
             "models": {"custom": {}},
             "security": {"extra_denylist_globs": [], "redact_env_secrets": True},
@@ -985,11 +1003,16 @@ _SENSITIVE_PERSISTENCE_KEYS = {
     "credentials",
     "google_token_path",
     "google_credentials_path",
+    "client_secret",
+    "oauth_client_secret",
+    "access_token",
+    "refresh_token",
+    "films_google_token_path",
 }
 
 
 _INLINE_PERSISTENCE_SECRET_RE = re.compile(
-    r"\b(?:sk-[A-Za-z0-9_\-]{16,}|hf_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z\-_]{30,})\b"
+    r"\b(?:sk-[A-Za-z0-9_\-]{16,}|hf_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z\-_]{30,}|ya29\.[0-9A-Za-z_\-]{16,})\b"
 )
 
 
@@ -1795,6 +1818,10 @@ class PlatoSession:
         extra_workspace_roots: Optional[List[Path | str]] = None,
         confirm_callback: Optional[Callable[..., bool]] = None,
         env: Optional[Dict[str, str]] = None,
+        new_gpu: bool = False,
+        dedicated_gpu: bool = False,
+        force_switch: bool = False,
+        consumer_type: Optional[str] = None,
         **kwargs: Any,
     ) -> None:
         self.env: Dict[str, str] = dict(os.environ) if env is None else dict(env)
@@ -1900,6 +1927,24 @@ class PlatoSession:
         self._sync_standby: bool = bool(kwargs.get("sync_standby", False))
         self._auto_attach_warm: Optional[bool] = kwargs.get("auto_attach_warm")
         self._no_colab: bool = bool(kwargs.get("no_colab", False))
+        self._new_gpu: bool = bool(new_gpu or dedicated_gpu)
+        self._force_switch: bool = bool(force_switch)
+        self._consumer_type: str = str(
+            consumer_type
+            or (
+                "subagent"
+                if session_type == "subagent"
+                else ("oneshot" if session_type == "oneshot" else "cli")
+            )
+        ).strip().lower()
+        self.gpu_role: Optional[str] = None
+        self.owner_session_slug: Optional[str] = None
+        self.owned_daemon_pid: Optional[int] = None
+        self.adopted_daemon_pid: Optional[int] = None
+        self.daemon_session_slug: Optional[str] = None
+        self.last_lifecycle_notice: Optional[str] = None
+        self.lifecycle_notices: List[str] = []
+        self._lifecycle_notice_callback: Optional[Callable[[str], None]] = kwargs.get("lifecycle_notice_callback")
         init_res = kwargs.get("resident_models")
         self.resident_models: List[str] = (
             [str(m) for m in init_res if str(m).strip()]
@@ -1948,7 +1993,66 @@ class PlatoSession:
         self.max_model_len: int = _resolve_effective_max_model_len(self.model_profile, self.gpu_tier)
         prof_seqs = int(self.model_profile.get("max_num_seqs", tier_max_seqs))
         self.max_num_seqs: int = max(int(tier_max_seqs), prof_seqs) if not self.gpu_tier.lower().startswith("v") else prof_seqs
-        self.daemon_pid: Optional[int] = os.getpid() if self.endpoint_url else None
+        self.daemon_pid: Optional[int] = None
+        if self.endpoint_url:
+            explicit_role = str(kwargs.get("gpu_role") or "").strip().lower() or None
+            explicit_owner_slug = str(kwargs.get("owner_session_slug") or "").strip() or None
+            try:
+                ep_lease_info = inspect_endpoint_leases(
+                    self.endpoint_url,
+                    viewer_session_slug=self.session_slug,
+                    env=self.env,
+                )
+            except Exception:
+                ep_lease_info = {}
+            existing_owner = str(ep_lease_info.get("owner_session_slug") or "").strip() or None
+            if (
+                explicit_role == "borrower"
+                or self.parent_session_slug
+                or (existing_owner and existing_owner != self.session_slug)
+            ):
+                self.gpu_role = "borrower"
+                self.owner_session_slug = explicit_owner_slug or existing_owner or self.parent_session_slug
+                self.owned_daemon_pid = None
+                self.daemon_pid = None
+                self.adopted_daemon_pid = ep_lease_info.get("owner_daemon_pid")
+                self.daemon_session_slug = ep_lease_info.get("daemon_session_slug") or self.owner_session_slug
+                if str(ep_lease_info.get("status") or "active").lower() != "offline":
+                    try:
+                        acquire_lease(
+                            self.endpoint_url,
+                            session_slug=self.session_slug,
+                            role="borrower",
+                            consumer_type=self._consumer_type,
+                            consumer_pid=os.getpid(),
+                            model_alias=self.active_model,
+                            gpu_tier=self.gpu_tier,
+                            env=self.env,
+                        )
+                    except Exception:
+                        pass
+            else:
+                self.gpu_role = explicit_role or "owner"
+                self.owner_session_slug = self.session_slug
+                self.owned_daemon_pid = None
+                self.daemon_pid = None
+                self.daemon_session_slug = self.session_slug
+                try:
+                    acquire_lease(
+                        self.endpoint_url,
+                        session_slug=self.session_slug,
+                        role="owner",
+                        consumer_type=self._consumer_type,
+                        consumer_pid=os.getpid(),
+                        model_alias=self.active_model,
+                        gpu_tier=self.gpu_tier,
+                        daemon_pid=None,
+                        daemon_session_slug=self.session_slug,
+                        workspace_dir=self.workspace_dir,
+                        env=self.env,
+                    )
+                except Exception:
+                    pass
 
         raw_stack = (
             kwargs.get("stack_preset")
@@ -2133,7 +2237,12 @@ class PlatoSession:
             "active_stack": getattr(self, "active_stack", None),
             "max_model_len": self.max_model_len,
             "max_num_seqs": self.max_num_seqs,
-            "daemon_pid": self.daemon_pid,
+            "gpu_role": self.gpu_role,
+            "owner_session_slug": self.owner_session_slug,
+            "owned_daemon_pid": self.owned_daemon_pid,
+            "adopted_daemon_pid": self.adopted_daemon_pid,
+            "daemon_session_slug": self.daemon_session_slug,
+            "daemon_pid": None if self.gpu_role == "borrower" else (self.owned_daemon_pid if self.owned_daemon_pid is not None else self.daemon_pid),
             "status": "Online" if self.endpoint_url else "Offline",
             "updated_at": now_iso,
             "updated_at_epoch": now_ns / 1e9,
@@ -2281,9 +2390,15 @@ class PlatoSession:
             target,
             sessions_root=self.session_dir.parent,
         )
+        old_slug = self.session_slug
         warm_endpoint = self.endpoint_url
         warm_token = self.bearer_token
         warm_daemon_pid = self.daemon_pid
+        warm_gpu_role = self.gpu_role
+        warm_owner_slug = self.owner_session_slug
+        warm_owned_daemon_pid = self.owned_daemon_pid
+        warm_adopted_daemon_pid = self.adopted_daemon_pid
+        warm_daemon_session_slug = self.daemon_session_slug
 
         self.session_dir = state_dir
         self.state_dir = state_dir
@@ -2357,6 +2472,23 @@ class PlatoSession:
             self.endpoint_url = warm_endpoint
             self.bearer_token = warm_token
             self.daemon_pid = warm_daemon_pid
+            self.gpu_role = warm_gpu_role
+            self.owned_daemon_pid = warm_owned_daemon_pid
+            self.adopted_daemon_pid = warm_adopted_daemon_pid
+            self.daemon_session_slug = warm_daemon_session_slug
+            self.owner_session_slug = self.session_slug if warm_gpu_role == "owner" else warm_owner_slug
+            if old_slug != self.session_slug:
+                try:
+                    rebind_session_lease(
+                        warm_endpoint,
+                        old_session_slug=old_slug,
+                        new_session_slug=self.session_slug,
+                        consumer_pid=os.getpid(),
+                        model_alias=self.active_model,
+                        env=self.env,
+                    )
+                except Exception:
+                    pass
         else:
             ep_file = state_dir / "endpoint.json"
             if ep_file.is_file():
@@ -2366,12 +2498,28 @@ class PlatoSession:
                         ep_status = str(ep_data.get("status") or "").strip().lower()
                         if ep_data.get("endpoint_url") and ep_status not in ("offline", "terminated", "failed"):
                             self.endpoint_url = normalize_colab_endpoint_url(str(ep_data["endpoint_url"]))
+                            self.gpu_role = ep_data.get("gpu_role")
+                            self.owner_session_slug = ep_data.get("owner_session_slug")
+                            self.owned_daemon_pid = ep_data.get("owned_daemon_pid")
+                            self.adopted_daemon_pid = ep_data.get("adopted_daemon_pid")
+                            self.daemon_session_slug = ep_data.get("daemon_session_slug")
                         if ep_data.get("bearer_token") and ep_data["bearer_token"] != "[REDACTED]":
                             self.bearer_token = str(ep_data["bearer_token"])
                 except Exception:
                     pass
 
         self.save_state()
+        if self.endpoint_url:
+            try:
+                heartbeat_lease(
+                    self.endpoint_url,
+                    session_slug=self.session_slug,
+                    model_alias=self.active_model,
+                    consumer_pid=os.getpid(),
+                    env=self.env,
+                )
+            except Exception:
+                pass
         return {
             "ok": True,
             "session_id": self.session_id,
@@ -2392,9 +2540,10 @@ class PlatoSession:
     def start_new_conversation(self, title: Optional[str] = None) -> Dict[str, Any]:
         """
         Flushes the current session to disk and starts a fresh conversation with a new `session_slug`
-        while reusing the warm Colab GPU endpoint (`<= 200 ms`, FR-4.2).
+        while reusing the warm Colab GPU endpoint (`<= 200 ms`, FR-4.2) and rebinding its active lease.
         """
         self.save_state()
+        old_slug = self.session_slug
         sessions_parent = self.session_dir.parent
         new_id = secrets.token_hex(4)
         new_slug = f"platodoom-chat-{new_id}"
@@ -2402,6 +2551,23 @@ class PlatoSession:
         self.session_slug = new_slug
         self.session_dir = sessions_parent / new_slug
         self.state_dir = self.session_dir
+
+        if self.endpoint_url:
+            if self.gpu_role == "owner":
+                if not self.daemon_session_slug:
+                    self.daemon_session_slug = old_slug
+                self.owner_session_slug = self.session_slug
+            try:
+                rebind_session_lease(
+                    self.endpoint_url,
+                    old_session_slug=old_slug,
+                    new_session_slug=self.session_slug,
+                    consumer_pid=os.getpid(),
+                    model_alias=self.active_model,
+                    env=self.env,
+                )
+            except Exception:
+                pass
 
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         self.title = str(title).strip() if (title and str(title).strip()) else "New Conversation"
@@ -2413,6 +2579,17 @@ class PlatoSession:
         self.tool_state["session_slug"] = self.session_slug
         self.messages = [{"role": "system", "content": self._build_system_prompt()}]
         self.save_state()
+        if self.endpoint_url:
+            try:
+                heartbeat_lease(
+                    self.endpoint_url,
+                    session_slug=self.session_slug,
+                    model_alias=self.active_model,
+                    consumer_pid=os.getpid(),
+                    env=self.env,
+                )
+            except Exception:
+                pass
         return {
             "ok": True,
             "session_id": self.session_id,
@@ -2455,8 +2632,76 @@ class PlatoSession:
                     continue
         return False
 
+    def _emit_lifecycle_notice(self, message: str) -> None:
+        """Records and visibly emits concise GPU lifecycle decisions (zero silent mutations)."""
+        cleaned = str(message or "").strip()
+        if not cleaned:
+            return
+        self.last_lifecycle_notice = cleaned
+        self.lifecycle_notices.append(cleaned)
+        if callable(self._lifecycle_notice_callback):
+            try:
+                self._lifecycle_notice_callback(cleaned)
+                return
+            except Exception:
+                pass
+        try:
+            print(cleaned, file=sys.stderr)
+        except Exception:
+            pass
+
+    def drain_lifecycle_notices(self) -> List[str]:
+        """Returns and clears buffered lifecycle notices for interactive REPL display."""
+        out = list(self.lifecycle_notices)
+        self.lifecycle_notices.clear()
+        return out
+
+    def release_lease(self) -> Dict[str, Any]:
+        """Releases ONLY this session's active lease on `self.endpoint_url`. Never terminates any daemon."""
+        if not self.endpoint_url:
+            return {"ok": True, "released": False, "remaining_leases": []}
+        try:
+            return release_lease(
+                self.endpoint_url,
+                session_slug=self.session_slug,
+                env=self.env,
+            )
+        except Exception as exc:
+            return {"ok": False, "released": False, "error": str(exc), "remaining_leases": []}
+
+    def get_lease_status(self) -> Dict[str, Any]:
+        """Returns live pruned lease inspection metadata for `self.endpoint_url`."""
+        if not self.endpoint_url:
+            return {
+                "ok": True,
+                "exists": False,
+                "endpoint_url": None,
+                "gpu_role": self.gpu_role,
+                "owner_session_slug": self.owner_session_slug,
+                "active_leases": [],
+                "other_active_leases": [],
+                "active_borrowers": [],
+                "active_lease_count": 0,
+                "active_borrower_count": 0,
+                "status": "offline",
+            }
+        info = inspect_endpoint_leases(
+            self.endpoint_url,
+            viewer_session_slug=self.session_slug,
+            env=self.env,
+        )
+        eff_role = self.gpu_role or info.get("role_for_session")
+        if eff_role is None and info.get("owner_session_slug"):
+            eff_role = "owner" if info["owner_session_slug"] == self.session_slug else "borrower"
+        return {
+            **info,
+            "gpu_role": eff_role,
+        }
+
     def _should_attempt_warm_discovery(self) -> bool:
         """Determines whether cross-registry warm discovery should run automatically without leaking into bare offline tmp tests."""
+        if self._new_gpu:
+            return False
         if self._auto_attach_warm is False:
             return False
         if self._auto_attach_warm is True:
@@ -2498,7 +2743,7 @@ class PlatoSession:
                     "resident_models": getattr(self, "resident_models", None) or [self.active_model],
                     "gpu_tier": self.gpu_tier,
                     "vram_total_gb": self.vram_total_gb,
-                    "daemon_pid": self.daemon_pid or os.getpid(),
+                    "daemon_pid": self.owned_daemon_pid or self.adopted_daemon_pid or os.getpid(),
                 },
                 env=self.env,
             )
@@ -2511,11 +2756,28 @@ class PlatoSession:
         probe: Optional[Dict[str, Any]] = None,
         *,
         save: bool = True,
+        role: str = "borrower",
+        acquire: bool = True,
     ) -> Dict[str, Any]:
-        """Adopts a verified warm Colab endpoint record (`endpoint_url`, `bearer_token`, `gpu_tier`, `vram_total_gb`)."""
+        """
+        Adopts a verified warm Colab endpoint record (`endpoint_url`, `bearer_token`, `gpu_tier`, `vram_total_gb`)
+        while preserving distinct owner vs. borrower role and acquiring a lease without stealing daemon ownership.
+        """
         norm_url = normalize_colab_endpoint_url(str(record.get("endpoint_url") or ""))
         if not norm_url:
             raise ValueError("Cannot adopt a warm endpoint record with an empty endpoint_url.")
+
+        lease_info = (
+            dict(record["_lease_info"])
+            if isinstance(record.get("_lease_info"), dict)
+            else inspect_endpoint_leases(norm_url, viewer_session_slug=self.session_slug, env=self.env)
+        )
+        if str(lease_info.get("status") or "active").lower() == "offline":
+            raise RuntimeError(
+                f"Cannot adopt warm endpoint {norm_url}: endpoint was marked offline "
+                f"({lease_info.get('offline_reason') or 'operator shutdown'})."
+            )
+
         self.endpoint_url = norm_url
         cand_tok = resolve_serving_bearer_token(record=record)
         if cand_tok and cand_tok != "EMPTY":
@@ -2535,17 +2797,81 @@ class PlatoSession:
             self.vram_total_gb = float(record["vram_gb"])
         else:
             self.vram_total_gb = default_vram
-        raw_pid = record.get("daemon_pid")
-        self.daemon_pid = int(raw_pid) if (isinstance(raw_pid, int) and is_pid_alive(raw_pid)) else os.getpid()
+
+        owner_slug = (
+            str(
+                lease_info.get("owner_session_slug")
+                or record.get("owner_session_slug")
+                or record.get("session_slug")
+                or ""
+            ).strip()
+            or None
+        )
+        eff_role = str(role or "borrower").strip().lower()
+        if eff_role not in ("owner", "borrower"):
+            eff_role = "borrower"
+        self.gpu_role = eff_role
+
+        raw_daemon_pid = (
+            lease_info.get("owner_daemon_pid")
+            or record.get("owned_daemon_pid")
+            or record.get("daemon_pid")
+        )
+        live_owner_dpid = (
+            int(raw_daemon_pid)
+            if (isinstance(raw_daemon_pid, int) and not isinstance(raw_daemon_pid, bool) and is_pid_alive(raw_daemon_pid))
+            else None
+        )
+        if eff_role == "owner":
+            self.owner_session_slug = self.session_slug
+            self.owned_daemon_pid = live_owner_dpid if (owner_slug in (None, self.session_slug)) else None
+            self.daemon_pid = self.owned_daemon_pid
+            self.adopted_daemon_pid = None if self.owned_daemon_pid is not None else live_owner_dpid
+            self.daemon_session_slug = (
+                str(lease_info.get("daemon_session_slug") or record.get("daemon_session_slug") or self.session_slug).strip()
+            )
+        else:
+            self.owner_session_slug = owner_slug
+            self.owned_daemon_pid = None
+            self.daemon_pid = None
+            self.adopted_daemon_pid = live_owner_dpid
+            self.daemon_session_slug = (
+                str(lease_info.get("daemon_session_slug") or record.get("daemon_session_slug") or owner_slug or "").strip()
+                or None
+            )
+
         served = (probe or {}).get("models") or record.get("resident_models") or record.get("served_models")
         self.resident_models = (
             [str(m) for m in served if str(m).strip()]
             if isinstance(served, list) and served
             else [self.active_model]
         )
+
+        if acquire:
+            acq = acquire_lease(
+                norm_url,
+                session_slug=self.session_slug,
+                role=eff_role,
+                consumer_type=self._consumer_type,
+                consumer_pid=os.getpid(),
+                model_alias=self.active_model,
+                gpu_tier=self.gpu_tier,
+                daemon_pid=self.owned_daemon_pid,
+                daemon_session_slug=self.daemon_session_slug,
+                workspace_dir=self.workspace_dir if eff_role == "owner" else None,
+                env=self.env,
+            )
+            if not acq.get("ok"):
+                raise RuntimeError(str(acq.get("error") or f"Unable to acquire lease on {norm_url}."))
+
         if save:
             self.save_state()
             self._sync_standby_if_small()
+        owner_display = self.owner_session_slug or "unclaimed"
+        self._emit_lifecycle_notice(
+            f"[platodoom] Warm-attached as {self.gpu_role} to {self.endpoint_url} "
+            f"(owner: {owner_display}, model: {self.active_model}, gpu: {self.gpu_tier})."
+        )
         return {
             "endpoint_url": self.endpoint_url,
             "bearer_token": self.bearer_token,
@@ -2553,6 +2879,9 @@ class PlatoSession:
             "gpu_tier": self.gpu_tier,
             "vram_total_gb": self.vram_total_gb,
             "resident_models": list(self.resident_models),
+            "role": self.gpu_role,
+            "gpu_role": self.gpu_role,
+            "owner_session_slug": self.owner_session_slug,
             "status": "Online",
         }
 
@@ -2562,13 +2891,23 @@ class PlatoSession:
         *,
         allow_inplace_switch: bool = True,
         probe_timeout_sec: float = 0.65,
+        force_switch: Optional[bool] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Discovers and attaches to a live warm Colab instance across `standby/`, `.sandcastle/`, and `sessions/*`.
-        - Attaches directly in `< 1.0 s` when `target_model` is already loaded (`Spec 866 §3.1.2`).
-        - Performs an in-place model switch when `allow_inplace_switch=True` and a compatible warm accelerator is live (`Spec 866 §3.1.3`).
+        - Bypassed completely when `--new-gpu` / `self._new_gpu` is enabled.
+        - Attaches directly in `< 1.0 s` as a borrower when `target_model` is already loaded.
+        - Performs an in-place model switch ONLY when the GPU has 0 other live leases (atomic claim win)
+          or `force_switch=True`; leaves actively leased GPUs untouched so an isolated GPU is provisioned.
         """
+        if self._new_gpu:
+            self._emit_lifecycle_notice(
+                "[platodoom] Dedicated GPU requested (--new-gpu); bypassing warm GPU reuse."
+            )
+            return None
+
         eff_model = str(target_model or self.active_model).strip()
+        eff_force = self._force_switch if force_switch is None else bool(force_switch)
         stack_specs = (
             (self.active_stack or {}).get("models")
             if isinstance(self.active_stack, dict) and int(self.active_stack.get("model_count", 1)) > 1
@@ -2583,10 +2922,25 @@ class PlatoSession:
             probe_timeout_sec=probe_timeout_sec,
             config=self.config,
             env=self.env,
+            allow_leased_switch=eff_force,
         )
         match_type = warm_res.get("match_type")
         cand = warm_res.get("candidate")
         probe = warm_res.get("probe")
+        leased_others = warm_res.get("leased_other_endpoints") or []
+
+        if leased_others and match_type == "none":
+            first_l = leased_others[0]
+            l_models = ", ".join(first_l.get("resident_models") or ["unknown"])
+            l_holders = ", ".join(
+                str(e.get("session_slug") or e.get("lease_id") or "unknown")
+                for e in (first_l.get("active_leases") or [])
+            ) or str(first_l.get("owner_session_slug") or "active session")
+            self._emit_lifecycle_notice(
+                f"[platodoom] Existing warm GPU ({l_models} on {first_l.get('gpu_tier') or 'GPU'}) is actively leased "
+                f"by {l_holders}; leaving it untouched and provisioning an isolated GPU for '{eff_model}'."
+            )
+
         if not isinstance(cand, dict) or not cand.get("endpoint_url"):
             return None
 
@@ -2600,7 +2954,10 @@ class PlatoSession:
                 self.model_id = self.hf_repo_id
                 self.protocol_profile = _introspect_model_protocol(self.hf_repo_id, self.config)
                 self._refresh_system_prompt()
-            adopted = self._adopt_warm_endpoint_record(cand, probe, save=True)
+            try:
+                adopted = self._adopt_warm_endpoint_record(cand, probe, save=True, role="borrower", acquire=True)
+            except Exception:
+                return None
             return {
                 **adopted,
                 "attached": True,
@@ -2610,19 +2967,56 @@ class PlatoSession:
             }
 
         if match_type == "compatible_warm_switch" and allow_inplace_switch:
+            cand_url = normalize_colab_endpoint_url(str(cand["endpoint_url"]))
+            claimed_by_us = False
+            claimed_role = "borrower"
+            if not eff_force:
+                claim_res = try_claim_idle_gpu_for_switch(
+                    cand_url,
+                    claimant_session_slug=self.session_slug,
+                    target_model=eff_model,
+                    consumer_type=self._consumer_type,
+                    consumer_pid=os.getpid(),
+                    gpu_tier=cand.get("gpu_tier"),
+                    env=self.env,
+                )
+                if not claim_res.get("claimed"):
+                    holders = ", ".join(
+                        str(e.get("session_slug") or e.get("lease_id") or "unknown")
+                        for e in (claim_res.get("active_leases") or [])
+                    ) or str(claim_res.get("reason") or "active_leases_present")
+                    self._emit_lifecycle_notice(
+                        f"[platodoom] Warm GPU {cand_url} is actively leased ({holders}); "
+                        f"leaving it untouched and provisioning an isolated GPU for '{eff_model}'."
+                    )
+                    return None
+                claimed_by_us = True
+                claimed_role = str(claim_res.get("role") or "borrower")
+
             prev_ep = self.endpoint_url
             prev_tok = self.bearer_token
             prev_tier = self.gpu_tier
             prev_mem = self.memory_type
             prev_vram = self.vram_total_gb
             prev_pid = self.daemon_pid
+            prev_owned_pid = self.owned_daemon_pid
+            prev_adopted_pid = self.adopted_daemon_pid
+            prev_role = self.gpu_role
+            prev_owner = self.owner_session_slug
+            prev_dslug = self.daemon_session_slug
             prev_res = list(getattr(self, "resident_models", []))
             try:
-                self._adopt_warm_endpoint_record(cand, probe, save=False)
+                self._adopt_warm_endpoint_record(
+                    cand,
+                    probe,
+                    save=False,
+                    role=claimed_role,
+                    acquire=not claimed_by_us,
+                )
                 if stack_specs and self.stack_preset:
                     self.configure_stack(self.stack_preset)
                 else:
-                    self.switch_model(eff_model)
+                    self.switch_model(eff_model, force_switch=eff_force)
                 self.save_state()
                 self._sync_standby_if_small()
                 return {
@@ -2633,17 +3027,30 @@ class PlatoSession:
                     "active_model": self.active_model,
                     "gpu_tier": self.gpu_tier,
                     "vram_total_gb": self.vram_total_gb,
+                    "role": self.gpu_role,
+                    "gpu_role": self.gpu_role,
+                    "owner_session_slug": self.owner_session_slug,
                     "registry_source": cand.get("_registry_source"),
                     "elapsed_ms": warm_res.get("elapsed_ms", 0.0),
                     "status": "Online",
                 }
             except Exception:
+                if claimed_by_us:
+                    try:
+                        release_lease(cand_url, session_slug=self.session_slug, env=self.env)
+                    except Exception:
+                        pass
                 self.endpoint_url = prev_ep
                 self.bearer_token = prev_tok
                 self.gpu_tier = prev_tier
                 self.memory_type = prev_mem
                 self.vram_total_gb = prev_vram
                 self.daemon_pid = prev_pid
+                self.owned_daemon_pid = prev_owned_pid
+                self.adopted_daemon_pid = prev_adopted_pid
+                self.gpu_role = prev_role
+                self.owner_session_slug = prev_owner
+                self.daemon_session_slug = prev_dslug
                 self.resident_models = prev_res
                 return None
 
@@ -2657,7 +3064,7 @@ class PlatoSession:
     ) -> Dict[str, Any]:
         """
         Verifies or provisions the isolated Colab GPU serving endpoint for `self.session_slug`,
-        attaching in `< 1.0 s` to warm instances across registries before provisioning (`Spec 866 §3.1`).
+        attaching in `< 1.0 s` to warm instances across registries before provisioning unless `--new-gpu` is active.
         """
         expected_probe_model: Any = self.active_model
         if isinstance(self.active_stack, dict) and int(self.active_stack.get("model_count", 1)) > 1:
@@ -2665,11 +3072,46 @@ class PlatoSession:
             if stack_aliases:
                 expected_probe_model = stack_aliases
 
-        if not self.endpoint_url and not force_reprovision and not self._explicit_endpoint_requested:
+        # Detect operator-forced offline state immediately before attempting reuse
+        if self.endpoint_url and not force_reprovision:
+            try:
+                cur_lease = inspect_endpoint_leases(
+                    self.endpoint_url,
+                    viewer_session_slug=self.session_slug,
+                    env=self.env,
+                )
+            except Exception:
+                cur_lease = {}
+            if str(cur_lease.get("status") or "active").lower() == "offline":
+                off_reason = str(
+                    cur_lease.get("offline_reason")
+                    or f"Endpoint {self.endpoint_url} was forced offline by operator."
+                )
+                self._emit_lifecycle_notice(
+                    f"[platodoom] Attached endpoint {self.endpoint_url} is Offline: {off_reason}"
+                )
+                self.endpoint_url = None
+                self.gpu_role = None
+                self.owner_session_slug = None
+                self.owned_daemon_pid = None
+                self.adopted_daemon_pid = None
+                self.daemon_pid = None
+                self.daemon_session_slug = None
+                self.save_state()
+                if not auto_provision or self._explicit_endpoint_requested:
+                    raise RuntimeError(f"Attached GPU endpoint is offline: {off_reason}")
+
+        if (
+            not self.endpoint_url
+            and not force_reprovision
+            and not self._explicit_endpoint_requested
+            and not self._new_gpu
+        ):
             attached = self.try_attach_warm_endpoint(
                 self.active_model,
                 allow_inplace_switch=True,
                 probe_timeout_sec=0.65,
+                force_switch=self._force_switch,
             )
             if attached and self.endpoint_url:
                 return {
@@ -2681,6 +3123,8 @@ class PlatoSession:
                     "stack_preset": self.stack_preset,
                     "active_stack": self.active_stack,
                     "match_type": attached.get("match_type"),
+                    "gpu_role": self.gpu_role,
+                    "owner_session_slug": self.owner_session_slug,
                     "status": "Online",
                 }
 
@@ -2701,9 +3145,18 @@ class PlatoSession:
 
             probe = probe_colab_qwen_endpoint(self.endpoint_url, **probe_kwargs)
             if probe.get("online"):
-                self.daemon_pid = self.daemon_pid or os.getpid()
                 if probe.get("models"):
                     self.resident_models = [str(m) for m in probe["models"] if str(m).strip()]
+                try:
+                    heartbeat_lease(
+                        self.endpoint_url,
+                        session_slug=self.session_slug,
+                        model_alias=self.active_model,
+                        consumer_pid=os.getpid(),
+                        env=self.env,
+                    )
+                except Exception:
+                    pass
                 self.save_state()
                 self._sync_standby_if_small()
                 return {
@@ -2713,6 +3166,8 @@ class PlatoSession:
                     "gpu_tier": self.gpu_tier,
                     "stack_preset": self.stack_preset,
                     "active_stack": self.active_stack,
+                    "gpu_role": self.gpu_role,
+                    "owner_session_slug": self.owner_session_slug,
                     "status": "Online",
                 }
             if probe.get("model_mismatch"):
@@ -2720,8 +3175,7 @@ class PlatoSession:
                     if isinstance(self.active_stack, dict) and int(self.active_stack.get("model_count", 1)) > 1 and self.stack_preset:
                         self.configure_stack(self.stack_preset)
                     else:
-                        self.switch_model(self.active_model)
-                    self.daemon_pid = self.daemon_pid or os.getpid()
+                        self.switch_model(self.active_model, force_switch=self._force_switch)
                     self.save_state()
                     self._sync_standby_if_small()
                     return {
@@ -2731,19 +3185,28 @@ class PlatoSession:
                         "gpu_tier": self.gpu_tier,
                         "stack_preset": self.stack_preset,
                         "active_stack": self.active_stack,
+                        "gpu_role": self.gpu_role,
+                        "owner_session_slug": self.owner_session_slug,
                         "status": "Online",
                     }
                 except RuntimeError:
                     if not auto_provision:
                         raise
                     force_reprovision = True
-            elif not self._explicit_endpoint_requested and self._should_attempt_warm_discovery():
-                # Stale session URL is unreachable; re-discover any warm endpoint across registries before cold provisioning
+            elif not self._explicit_endpoint_requested and not self._new_gpu and self._should_attempt_warm_discovery():
+                # Stale session URL is unreachable; release stale lease and re-discover any warm endpoint before cold provisioning
+                self.release_lease()
                 self.endpoint_url = None
+                self.gpu_role = None
+                self.owner_session_slug = None
+                self.owned_daemon_pid = None
+                self.adopted_daemon_pid = None
+                self.daemon_pid = None
                 attached_fallback = self.try_attach_warm_endpoint(
                     self.active_model,
                     allow_inplace_switch=True,
                     probe_timeout_sec=0.65,
+                    force_switch=self._force_switch,
                 )
                 if attached_fallback and self.endpoint_url:
                     return {
@@ -2755,6 +3218,8 @@ class PlatoSession:
                         "stack_preset": self.stack_preset,
                         "active_stack": self.active_stack,
                         "match_type": attached_fallback.get("match_type"),
+                        "gpu_role": self.gpu_role,
+                        "owner_session_slug": self.owner_session_slug,
                         "status": "Online",
                     }
 
@@ -2779,6 +3244,10 @@ class PlatoSession:
             "force_reprovision": force_reprovision,
             "explicit_gpu_requested": self._explicit_gpu_requested,
             "sync_standby": self._sync_standby,
+            "new_gpu": self._new_gpu,
+            "force_switch": self._force_switch,
+            "allow_cross_registry_warm": not self._new_gpu,
+            "consumer_type": self._consumer_type,
         }
         try:
             sig = inspect.signature(ensure_colab_serving_endpoint)
@@ -2807,8 +3276,64 @@ class PlatoSession:
                 pass
         if rec.get("served_models"):
             self.resident_models = [str(m) for m in rec["served_models"] if str(m).strip()]
-        if rec.get("daemon_pid"):
-            self.daemon_pid = int(rec["daemon_pid"])
+
+        rec_role = str(rec.get("gpu_role") or "").strip().lower()
+        is_borrowed_rec = (
+            rec_role == "borrower"
+            or (bool(rec.get("adopted_from_registry")) and rec_role != "owner")
+            or (bool(rec.get("warm_attached")) and rec_role != "owner")
+        )
+        if is_borrowed_rec:
+            self.gpu_role = "borrower"
+            self.owner_session_slug = rec.get("owner_session_slug") or self.owner_session_slug
+            self.owned_daemon_pid = None
+            self.daemon_pid = None
+            raw_ap = rec.get("adopted_daemon_pid")
+            self.adopted_daemon_pid = int(raw_ap) if isinstance(raw_ap, int) else None
+            self.daemon_session_slug = rec.get("daemon_session_slug") or self.owner_session_slug
+            if self.endpoint_url:
+                try:
+                    acquire_lease(
+                        self.endpoint_url,
+                        session_slug=self.session_slug,
+                        role="borrower",
+                        consumer_type=self._consumer_type,
+                        consumer_pid=os.getpid(),
+                        model_alias=self.active_model,
+                        gpu_tier=self.gpu_tier,
+                        env=self.env,
+                    )
+                except Exception:
+                    pass
+        else:
+            self.gpu_role = "owner"
+            self.owner_session_slug = self.session_slug
+            raw_dpid = rec.get("owned_daemon_pid") if isinstance(rec.get("owned_daemon_pid"), int) else rec.get("daemon_pid")
+            self.owned_daemon_pid = int(raw_dpid) if (isinstance(raw_dpid, int) and not isinstance(raw_dpid, bool) and raw_dpid > 1) else None
+            self.daemon_pid = self.owned_daemon_pid
+            self.adopted_daemon_pid = None
+            self.daemon_session_slug = str(rec.get("daemon_session_slug") or self.session_slug)
+            if self.endpoint_url:
+                try:
+                    acquire_lease(
+                        self.endpoint_url,
+                        session_slug=self.session_slug,
+                        role="owner",
+                        consumer_type=self._consumer_type,
+                        consumer_pid=os.getpid(),
+                        model_alias=self.active_model,
+                        gpu_tier=self.gpu_tier,
+                        daemon_pid=self.owned_daemon_pid,
+                        daemon_session_slug=self.daemon_session_slug,
+                        workspace_dir=self.workspace_dir,
+                        env=self.env,
+                    )
+                except Exception:
+                    pass
+                self._emit_lifecycle_notice(
+                    f"[platodoom] Provisioned isolated GPU as owner: {self.endpoint_url} "
+                    f"(model: {self.active_model}, gpu: {self.gpu_tier})."
+                )
         self.save_state()
         self._sync_standby_if_small()
         return rec
@@ -2962,6 +3487,17 @@ class PlatoSession:
             self._refresh_system_prompt()
 
         self.save_state()
+        if self.endpoint_url:
+            try:
+                heartbeat_lease(
+                    self.endpoint_url,
+                    session_slug=self.session_slug,
+                    model_alias=self.active_model,
+                    consumer_pid=os.getpid(),
+                    env=self.env,
+                )
+            except Exception:
+                pass
         return {
             "ok": True,
             "hardware_tier": self.gpu_tier,
@@ -3131,14 +3667,16 @@ class PlatoSession:
         new_alias: str,
         target_vram_gb: Optional[float] = None,
         provisioner_callback: Optional[Callable[[str, str, Dict[str, Any]], Optional[Dict[str, Any]]]] = None,
+        *,
+        force_switch: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """
         Switches the active model mid-session (`/model <alias>`, FR-2.1.4, FR-3.2, AC-4)
         while preserving 100% of `self.messages`, workspace state, and tool trajectory.
-        - Physically switches weights & tokenizer on the bound serving endpoint via `POST /v1/internal/switch-model`
-          and verifies `GET /v1/models` reports `new_alias` before updating session state.
-        - Fails fast with `ValueError` / `RuntimeError` without mutating `self.active_model` when invalid,
-          unreachable, or insufficient VRAM without an attached GPU tier-upgrade callback.
+        - Protects active leases: NEVER issues `POST /v1/internal/switch-model` on an endpoint with
+          other live leases unless `force_switch=True`, routing to an isolated GPU instead.
+        - Physically switches weights & tokenizer on an unleased/owned serving endpoint and verifies
+          `GET /v1/models` reports `new_alias` before updating session state.
         """
         target_alias = str(new_alias or "").strip()
         if not target_alias:
@@ -3148,8 +3686,10 @@ class PlatoSession:
         if not valid_syntax:
             raise ValueError(syntax_err or f"Invalid model identifier '{target_alias}'.")
 
+        eff_force = self._force_switch if force_switch is None else bool(force_switch)
         previous_model = self.active_model
         previous_gpu = self.gpu_tier
+        prev_ep = self.endpoint_url
         new_profile = _resolve_model_profile(target_alias, self.config)
         effective_vram = float(target_vram_gb) if target_vram_gb is not None else float(self.vram_total_gb)
         vram_check = _verify_vram_compatibility(target_alias, effective_vram, self.config)
@@ -3166,6 +3706,13 @@ class PlatoSession:
         next_gpu_tier = self.gpu_tier
         next_vram_gb = self.vram_total_gb
         switch_target_ep = self.endpoint_url
+        next_role: Optional[str] = self.gpu_role
+        next_owner_slug: Optional[str] = self.owner_session_slug
+        next_owned_daemon_pid: Optional[int] = self.owned_daemon_pid
+        next_adopted_daemon_pid: Optional[int] = self.adopted_daemon_pid
+        next_daemon_session_slug: Optional[str] = self.daemon_session_slug
+        claimed_switch_url: Optional[str] = None
+        lease_blocked_reason: Optional[str] = None
 
         estimated_weights_gb = float(new_profile.get("weights_gb") or new_profile.get("min_vram_gb") or 9.0)
         switch_timeout = max(float(self.config.get("switch_timeout_sec", 300.0)), 120.0 + estimated_weights_gb * 5.0)
@@ -3212,6 +3759,7 @@ class PlatoSession:
         if (
             not co_resident_fast_switched
             and not self._explicit_endpoint_requested
+            and not self._new_gpu
             and self._should_attempt_warm_discovery()
         ):
             warm_res = discover_warm_colab_endpoints(
@@ -3221,6 +3769,7 @@ class PlatoSession:
                 probe_timeout_sec=0.65,
                 config=self.config,
                 env=self.env,
+                allow_leased_switch=eff_force,
             )
             warm_match = warm_res.get("match_type")
             warm_cand = warm_res.get("candidate")
@@ -3243,6 +3792,17 @@ class PlatoSession:
                 warm_attached_without_eviction = True
                 transition_mode = "warm_attach"
                 transition_type = "warm_attach"
+                lease_meta = warm_cand.get("_lease_info") if isinstance(warm_cand.get("_lease_info"), dict) else {}
+                next_role = "borrower"
+                next_owner_slug = (
+                    lease_meta.get("owner_session_slug")
+                    or warm_cand.get("owner_session_slug")
+                    or warm_cand.get("session_slug")
+                )
+                next_owned_daemon_pid = None
+                raw_ap = lease_meta.get("owner_daemon_pid") or warm_cand.get("owned_daemon_pid") or warm_cand.get("daemon_pid")
+                next_adopted_daemon_pid = int(raw_ap) if (isinstance(raw_ap, int) and is_pid_alive(raw_ap)) else None
+                next_daemon_session_slug = lease_meta.get("daemon_session_slug") or next_owner_slug
                 remote_switch_response = {
                     "ok": True,
                     "active_model": resolved_candidate_alias,
@@ -3257,166 +3817,286 @@ class PlatoSession:
             ):
                 cand_norm_url = normalize_colab_endpoint_url(str(warm_cand["endpoint_url"]))
                 if cand_norm_url and cand_norm_url != switch_target_ep:
-                    switch_target_ep = cand_norm_url
-                    next_endpoint_url = cand_norm_url
-                    cand_tok = resolve_serving_bearer_token(record=warm_cand)
-                    if cand_tok and cand_tok != "EMPTY":
-                        next_bearer_token = cand_tok
-                    cand_tier_raw = str(
-                        warm_cand.get("gpu_tier")
-                        or warm_cand.get("gpu_type")
-                        or warm_cand.get("colab_gpu_type")
-                        or next_gpu_tier
-                    ).strip()
-                    norm_wt, def_wv, _, _ = _resolve_hardware_tier_info(cand_tier_raw)
-                    next_gpu_tier = norm_wt
-                    next_vram_gb = float(warm_cand.get("vram_total_gb") or def_wv)
-                    effective_vram = next_vram_gb
-                    vram_check = _verify_vram_compatibility(target_alias, effective_vram, self.config)
+                    can_claim = True
+                    claimed_role = "borrower"
+                    if not eff_force:
+                        claim_res = try_claim_idle_gpu_for_switch(
+                            cand_norm_url,
+                            claimant_session_slug=self.session_slug,
+                            target_model=target_alias,
+                            consumer_type=self._consumer_type,
+                            consumer_pid=os.getpid(),
+                            gpu_tier=warm_cand.get("gpu_tier"),
+                            env=self.env,
+                        )
+                        can_claim = bool(claim_res.get("claimed"))
+                        if can_claim:
+                            claimed_switch_url = cand_norm_url
+                            claimed_role = str(claim_res.get("role") or "borrower")
+                    if can_claim:
+                        switch_target_ep = cand_norm_url
+                        next_endpoint_url = cand_norm_url
+                        cand_tok = resolve_serving_bearer_token(record=warm_cand)
+                        if cand_tok and cand_tok != "EMPTY":
+                            next_bearer_token = cand_tok
+                        cand_tier_raw = str(
+                            warm_cand.get("gpu_tier")
+                            or warm_cand.get("gpu_type")
+                            or warm_cand.get("colab_gpu_type")
+                            or next_gpu_tier
+                        ).strip()
+                        norm_wt, def_wv, _, _ = _resolve_hardware_tier_info(cand_tier_raw)
+                        next_gpu_tier = norm_wt
+                        next_vram_gb = float(warm_cand.get("vram_total_gb") or def_wv)
+                        effective_vram = next_vram_gb
+                        vram_check = _verify_vram_compatibility(target_alias, effective_vram, self.config)
+                        lease_meta = warm_cand.get("_lease_info") if isinstance(warm_cand.get("_lease_info"), dict) else {}
+                        next_role = claimed_role
+                        next_owner_slug = (
+                            self.session_slug
+                            if claimed_role == "owner"
+                            else (lease_meta.get("owner_session_slug") or warm_cand.get("owner_session_slug") or warm_cand.get("session_slug"))
+                        )
+                        next_owned_daemon_pid = None
+                        raw_ap = lease_meta.get("owner_daemon_pid") or warm_cand.get("owned_daemon_pid") or warm_cand.get("daemon_pid")
+                        next_adopted_daemon_pid = int(raw_ap) if (isinstance(raw_ap, int) and is_pid_alive(raw_ap)) else None
+                        next_daemon_session_slug = lease_meta.get("daemon_session_slug") or next_owner_slug
 
+        # Lease-safety gate BEFORE sending POST /v1/internal/switch-model to switch_target_ep
         if switch_target_ep and not co_resident_fast_switched and not warm_attached_without_eviction:
-            norm_ep = normalize_colab_endpoint_url(switch_target_ep)
-            switch_url = f"{norm_ep}/internal/switch-model"
-            req_body = {
-                "model_alias": target_alias,
-                "hf_repo_id": new_profile.get("hf_repo_id", target_alias),
-                "source": new_source,
-                "storage_uri": new_storage_uri,
-                "gcs_bucket": new_profile.get("gcs_bucket"),
-                "gcs_prefix": new_profile.get("gcs_prefix"),
-                "fallback_hf_repo_id": new_profile.get("fallback_hf_repo_id"),
-                "precision": vram_check.get("selected_precision", "gptq_4bit"),
-                "max_model_len": _resolve_effective_max_model_len(new_profile, next_gpu_tier),
-            }
-            req = urllib.request.Request(
-                switch_url,
-                data=json.dumps(req_body).encode("utf-8"),
-                headers={
-                    "Content-Type": "application/json",
-                    "Authorization": f"Bearer {next_bearer_token}",
-                },
-                method="POST",
+            norm_ep_check = normalize_colab_endpoint_url(switch_target_ep)
+            lease_check = inspect_endpoint_leases(
+                norm_ep_check,
+                viewer_session_slug=self.session_slug,
+                env=self.env,
             )
-            try:
-                with _open_session_http_request(req, timeout=switch_timeout) as resp:
-                    remote_switch_response = json.loads(resp.read().decode("utf-8"))
-                    if isinstance(remote_switch_response, dict) and remote_switch_response.get("ok") is False:
-                        err_code = str(
-                            remote_switch_response.get("code")
-                            or (remote_switch_response.get("error") or {}).get("code")
-                            or "switch_failed"
-                        )
-                        diag = str(
-                            remote_switch_response.get("diagnostic")
-                            or remote_switch_response.get("error")
-                            or f"Switch to '{target_alias}' rejected."
-                        )
-                        if err_code in ("insufficient_vram", "MODEL_SWITCH_VRAM_EXCEEDED") and callable(cb):
+            other_live = lease_check.get("other_active_leases") or []
+            if (len(other_live) > 0 or lease_check.get("corrupt")) and not eff_force:
+                holders_str = ", ".join(
+                    str(e.get("session_slug") or e.get("lease_id") or "unknown") for e in other_live
+                ) or "corrupt lease state"
+                lease_blocked_reason = (
+                    f"Endpoint {norm_ep_check} is actively leased by {holders_str}; "
+                    f"refusing in-place model eviction to '{target_alias}'."
+                )
+                self._emit_lifecycle_notice(
+                    f"[platodoom] {lease_blocked_reason} Provisioning an isolated GPU for '{target_alias}'."
+                )
+                transition_mode = "isolated_gpu"
+                transition_type = "isolated_gpu"
+
+        try:
+            if (
+                switch_target_ep
+                and not co_resident_fast_switched
+                and not warm_attached_without_eviction
+                and transition_mode != "isolated_gpu"
+            ):
+                norm_ep = normalize_colab_endpoint_url(switch_target_ep)
+                switch_url = f"{norm_ep}/internal/switch-model"
+                req_body = {
+                    "model_alias": target_alias,
+                    "hf_repo_id": new_profile.get("hf_repo_id", target_alias),
+                    "source": new_source,
+                    "storage_uri": new_storage_uri,
+                    "gcs_bucket": new_profile.get("gcs_bucket"),
+                    "gcs_prefix": new_profile.get("gcs_prefix"),
+                    "fallback_hf_repo_id": new_profile.get("fallback_hf_repo_id"),
+                    "precision": vram_check.get("selected_precision", "gptq_4bit"),
+                    "max_model_len": _resolve_effective_max_model_len(new_profile, next_gpu_tier),
+                }
+                req = urllib.request.Request(
+                    switch_url,
+                    data=json.dumps(req_body).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {next_bearer_token}",
+                    },
+                    method="POST",
+                )
+                try:
+                    with _open_session_http_request(req, timeout=switch_timeout) as resp:
+                        remote_switch_response = json.loads(resp.read().decode("utf-8"))
+                        if isinstance(remote_switch_response, dict) and remote_switch_response.get("ok") is False:
+                            err_code = str(
+                                remote_switch_response.get("code")
+                                or (remote_switch_response.get("error") or {}).get("code")
+                                or "switch_failed"
+                            )
+                            diag = str(
+                                remote_switch_response.get("diagnostic")
+                                or remote_switch_response.get("error")
+                                or f"Switch to '{target_alias}' rejected."
+                            )
+                            if err_code in ("insufficient_vram", "MODEL_SWITCH_VRAM_EXCEEDED") and callable(cb):
+                                transition_mode = "tier_transition"
+                                transition_type = "tier_upgrade"
+                            else:
+                                raise RuntimeError(f"Model switch to '{target_alias}' failed ({err_code}): {diag}")
+                except urllib.error.HTTPError as http_err:
+                    raw_err = ""
+                    err_payload: Dict[str, Any] = {}
+                    try:
+                        raw_err = http_err.read().decode("utf-8")
+                        err_payload = json.loads(raw_err)
+                    except Exception:
+                        err_payload = {"ok": False, "http_status": int(http_err.code), "error": raw_err or str(http_err)}
+                    remote_switch_response = err_payload
+                    err_code = str(
+                        err_payload.get("code")
+                        or (err_payload.get("error") if isinstance(err_payload.get("error"), dict) else {}).get("code")
+                        or ""
+                    ).strip()
+                    diag = str(
+                        err_payload.get("diagnostic")
+                        or (err_payload.get("error") if isinstance(err_payload.get("error"), dict) else {}).get("message")
+                        or err_payload.get("error")
+                        or raw_err
+                        or str(http_err)
+                    )
+                    if http_err.code in (409, 507) and err_code in ("insufficient_vram", "MODEL_SWITCH_VRAM_EXCEEDED", ""):
+                        if callable(cb):
                             transition_mode = "tier_transition"
                             transition_type = "tier_upgrade"
                         else:
-                            raise RuntimeError(f"Model switch to '{target_alias}' failed ({err_code}): {diag}")
-            except urllib.error.HTTPError as http_err:
-                raw_err = ""
-                err_payload: Dict[str, Any] = {}
-                try:
-                    raw_err = http_err.read().decode("utf-8")
-                    err_payload = json.loads(raw_err)
-                except Exception:
-                    err_payload = {"ok": False, "http_status": int(http_err.code), "error": raw_err or str(http_err)}
-                remote_switch_response = err_payload
-                err_code = str(
-                    err_payload.get("code")
-                    or (err_payload.get("error") if isinstance(err_payload.get("error"), dict) else {}).get("code")
-                    or ""
-                ).strip()
-                diag = str(
-                    err_payload.get("diagnostic")
-                    or (err_payload.get("error") if isinstance(err_payload.get("error"), dict) else {}).get("message")
-                    or err_payload.get("error")
-                    or raw_err
-                    or str(http_err)
-                )
-                if http_err.code in (409, 507) and err_code in ("insufficient_vram", "MODEL_SWITCH_VRAM_EXCEEDED", ""):
-                    if callable(cb):
-                        transition_mode = "tier_transition"
-                        transition_type = "tier_upgrade"
+                            raise RuntimeError(
+                                f"Model switch to '{target_alias}' rejected with HTTP {http_err.code} (insufficient VRAM): {diag}"
+                            ) from http_err
+                    elif http_err.code == 524:
+                        remote_switch_response = self._poll_inflight_model_switch(norm_ep, target_alias, deadline)
                     else:
                         raise RuntimeError(
-                            f"Model switch to '{target_alias}' rejected with HTTP {http_err.code} (insufficient VRAM): {diag}"
+                            f"Model switch to '{target_alias}' failed with HTTP {http_err.code}: {diag}"
                         ) from http_err
-                elif http_err.code == 524:
+                except TimeoutError:
                     remote_switch_response = self._poll_inflight_model_switch(norm_ep, target_alias, deadline)
-                else:
+                except RuntimeError:
+                    raise
+                except Exception as exc:
+                    if "timed out" in str(exc).lower():
+                        remote_switch_response = self._poll_inflight_model_switch(norm_ep, target_alias, deadline)
+                    else:
+                        raise RuntimeError(f"Failed reaching endpoint '{norm_ep}' to switch model to '{target_alias}': {exc}") from exc
+            elif (
+                not co_resident_fast_switched
+                and not warm_attached_without_eviction
+                and transition_mode != "isolated_gpu"
+                and not vram_check.get("compatible", False)
+            ):
+                transition_mode = "tier_transition"
+                transition_type = "tier_upgrade"
+
+            if transition_mode in ("tier_transition", "isolated_gpu"):
+                preferred_gpu = str(new_profile.get("preferred_gpu") or "A100")
+                norm_pref_gpu, pref_vram_gb, _, _ = _resolve_hardware_tier_info(preferred_gpu)
+                next_gpu_tier = norm_pref_gpu
+                next_vram_gb = pref_vram_gb
+                if callable(cb):
+                    cb_res = cb(target_alias, norm_pref_gpu, new_profile)
+                    if isinstance(cb_res, dict):
+                        if cb_res.get("endpoint_url"):
+                            next_endpoint_url = normalize_colab_endpoint_url(str(cb_res["endpoint_url"]))
+                        if cb_res.get("bearer_token"):
+                            next_bearer_token = str(cb_res["bearer_token"])
+                        if cb_res.get("gpu_tier"):
+                            next_gpu_tier = str(cb_res["gpu_tier"])
+                        if cb_res.get("vram_total_gb") is not None:
+                            next_vram_gb = float(cb_res["vram_total_gb"])
+                        next_role = str(cb_res.get("gpu_role") or "owner")
+                        next_owner_slug = self.session_slug if next_role == "owner" else cb_res.get("owner_session_slug")
+                        raw_cb_pid = cb_res.get("owned_daemon_pid") or cb_res.get("daemon_pid")
+                        next_owned_daemon_pid = int(raw_cb_pid) if (next_role == "owner" and isinstance(raw_cb_pid, int)) else None
+                        next_adopted_daemon_pid = None if next_role == "owner" else (int(raw_cb_pid) if isinstance(raw_cb_pid, int) else None)
+                        next_daemon_session_slug = str(cb_res.get("daemon_session_slug") or self.session_slug)
+                elif transition_mode == "isolated_gpu" and not self._no_colab and not self._explicit_endpoint_requested:
+                    iso_token = _generate_bearer_token()
+                    iso_rec = ensure_colab_serving_endpoint(
+                        repo_dir=self.workspace_dir,
+                        auto_provision=True,
+                        include_global=False,
+                        headless_launch=True,
+                        session_slug=self.session_slug,
+                        model_alias=target_alias,
+                        bearer_token=iso_token,
+                        gpu_override=norm_pref_gpu,
+                        new_gpu=True,
+                        allow_cross_registry_warm=False,
+                        consumer_type=self._consumer_type,
+                    )
+                    next_endpoint_url = normalize_colab_endpoint_url(str(iso_rec.get("endpoint_url") or ""))
+                    iso_tok = str(iso_rec.get("bearer_token") or iso_rec.get("auth_token") or iso_token).strip()
+                    if iso_tok and iso_tok != "EMPTY":
+                        next_bearer_token = iso_tok
+                    if iso_rec.get("gpu_tier"):
+                        next_gpu_tier = str(iso_rec["gpu_tier"])
+                    if iso_rec.get("vram_total_gb") is not None:
+                        next_vram_gb = float(iso_rec["vram_total_gb"])
+                    next_role = "owner"
+                    next_owner_slug = self.session_slug
+                    raw_iso_pid = iso_rec.get("owned_daemon_pid") or iso_rec.get("daemon_pid")
+                    next_owned_daemon_pid = int(raw_iso_pid) if isinstance(raw_iso_pid, int) else None
+                    next_adopted_daemon_pid = None
+                    next_daemon_session_slug = str(iso_rec.get("daemon_session_slug") or self.session_slug)
+                elif transition_mode == "isolated_gpu":
                     raise RuntimeError(
-                        f"Model switch to '{target_alias}' failed with HTTP {http_err.code}: {diag}"
-                    ) from http_err
-            except TimeoutError as terr:
-                remote_switch_response = self._poll_inflight_model_switch(norm_ep, target_alias, deadline)
-            except RuntimeError:
-                raise
-            except Exception as exc:
-                if "timed out" in str(exc).lower():
-                    remote_switch_response = self._poll_inflight_model_switch(norm_ep, target_alias, deadline)
-                else:
-                    raise RuntimeError(f"Failed reaching endpoint '{norm_ep}' to switch model to '{target_alias}': {exc}") from exc
-        elif not co_resident_fast_switched and not warm_attached_without_eviction and not vram_check.get("compatible", False):
-            transition_mode = "tier_transition"
-            transition_type = "tier_upgrade"
+                        f"{lease_blocked_reason or 'Active leases prevent in-place switch.'} "
+                        "Use `--force-switch` to explicitly override, or launch a separate dedicated GPU (`--new-gpu`)."
+                    )
+                elif switch_target_ep:
+                    raise RuntimeError(
+                        f"Model '{target_alias}' exceeds active endpoint VRAM ({effective_vram:.1f} GB) and no tier-upgrade provisioner is bound."
+                    )
 
-        if transition_mode == "tier_transition":
-            preferred_gpu = str(new_profile.get("preferred_gpu") or "A100")
-            norm_pref_gpu, pref_vram_gb, _, _ = _resolve_hardware_tier_info(preferred_gpu)
-            next_gpu_tier = norm_pref_gpu
-            next_vram_gb = pref_vram_gb
-            if callable(cb):
-                cb_res = cb(target_alias, norm_pref_gpu, new_profile)
-                if isinstance(cb_res, dict):
-                    if cb_res.get("endpoint_url"):
-                        next_endpoint_url = normalize_colab_endpoint_url(str(cb_res["endpoint_url"]))
-                    if cb_res.get("bearer_token"):
-                        next_bearer_token = str(cb_res["bearer_token"])
-                    if cb_res.get("gpu_tier"):
-                        next_gpu_tier = str(cb_res["gpu_tier"])
-                    if cb_res.get("vram_total_gb") is not None:
-                        next_vram_gb = float(cb_res["vram_total_gb"])
-            elif switch_target_ep:
-                raise RuntimeError(
-                    f"Model '{target_alias}' exceeds active endpoint VRAM ({effective_vram:.1f} GB) and no tier-upgrade provisioner is bound."
-                )
-
-        resolved_target_alias = str(new_profile.get("alias", target_alias))
-        if next_endpoint_url:
-            post_kwargs: Dict[str, Any] = {
-                "api_key": next_bearer_token,
-                "timeout_sec": 5.0,
-                "verify_inference": False,
-                "expected_model": resolved_target_alias,
-                "bearer_token": next_bearer_token,
-            }
-            try:
-                psig = inspect.signature(probe_colab_qwen_endpoint)
-                if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in psig.parameters.values()):
-                    post_kwargs = {k: v for k, v in post_kwargs.items() if k in psig.parameters}
-            except (ValueError, TypeError):
-                pass
-            post_probe = probe_colab_qwen_endpoint(next_endpoint_url, **post_kwargs)
-            if not post_probe.get("online"):
-                raise RuntimeError(
-                    f"Post-switch verification failed: endpoint '{next_endpoint_url}' did not report '{resolved_target_alias}' as loaded ({post_probe.get('error')})."
-                )
-            if post_probe.get("models"):
-                self.resident_models = [str(m) for m in post_probe["models"] if str(m).strip()]
+            resolved_target_alias = str(new_profile.get("alias", target_alias))
+            if next_endpoint_url:
+                post_kwargs: Dict[str, Any] = {
+                    "api_key": next_bearer_token,
+                    "timeout_sec": 5.0,
+                    "verify_inference": False,
+                    "expected_model": resolved_target_alias,
+                    "bearer_token": next_bearer_token,
+                }
+                try:
+                    psig = inspect.signature(probe_colab_qwen_endpoint)
+                    if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in psig.parameters.values()):
+                        post_kwargs = {k: v for k, v in post_kwargs.items() if k in psig.parameters}
+                except (ValueError, TypeError):
+                    pass
+                post_probe = probe_colab_qwen_endpoint(next_endpoint_url, **post_kwargs)
+                if not post_probe.get("online"):
+                    raise RuntimeError(
+                        f"Post-switch verification failed: endpoint '{next_endpoint_url}' did not report '{resolved_target_alias}' as loaded ({post_probe.get('error')})."
+                    )
+                if post_probe.get("models"):
+                    self.resident_models = [str(m) for m in post_probe["models"] if str(m).strip()]
+        except Exception:
+            if claimed_switch_url:
+                try:
+                    release_lease(claimed_switch_url, session_slug=self.session_slug, env=self.env)
+                except Exception:
+                    pass
+            raise
 
         # Strip completed <think>...</think> blocks from prior assistant messages only once switch succeeds (FR-3.4)
         for msg in self.messages:
             if msg.get("role") == "assistant" and isinstance(msg.get("content"), str) and "<think>" in msg["content"]:
                 msg["content"] = THINK_TAG_RE.sub("", msg["content"]).strip()
 
+        # Reconcile leases across endpoint transitions
+        if prev_ep and next_endpoint_url and normalize_colab_endpoint_url(prev_ep) != normalize_colab_endpoint_url(next_endpoint_url):
+            try:
+                release_lease(prev_ep, session_slug=self.session_slug, env=self.env)
+            except Exception:
+                pass
+
         self.endpoint_url = next_endpoint_url
         self.bearer_token = next_bearer_token
-        if next_endpoint_url and not self.daemon_pid:
-            self.daemon_pid = os.getpid()
+        self.gpu_role = next_role
+        self.owner_session_slug = next_owner_slug
+        self.owned_daemon_pid = next_owned_daemon_pid
+        self.adopted_daemon_pid = next_adopted_daemon_pid
+        self.daemon_session_slug = next_daemon_session_slug
+        self.daemon_pid = None if self.gpu_role == "borrower" else self.owned_daemon_pid
         self.gpu_tier = next_gpu_tier
         _, _, next_mem_type, next_tier_seqs = _resolve_hardware_tier_info(self.gpu_tier)
         self.memory_type = next_mem_type
@@ -3437,6 +4117,36 @@ class PlatoSession:
         self.max_num_seqs = max(int(next_tier_seqs), next_prof_seqs) if not self.gpu_tier.lower().startswith("v") else next_prof_seqs
         self.protocol_profile = _introspect_model_protocol(self.hf_repo_id, self.config)
 
+        if self.endpoint_url:
+            if not prev_ep or normalize_colab_endpoint_url(prev_ep) != normalize_colab_endpoint_url(self.endpoint_url):
+                try:
+                    acquire_lease(
+                        self.endpoint_url,
+                        session_slug=self.session_slug,
+                        role=self.gpu_role or "borrower",
+                        consumer_type=self._consumer_type,
+                        consumer_pid=os.getpid(),
+                        model_alias=self.active_model,
+                        gpu_tier=self.gpu_tier,
+                        daemon_pid=self.owned_daemon_pid,
+                        daemon_session_slug=self.daemon_session_slug,
+                        workspace_dir=self.workspace_dir if self.gpu_role == "owner" else None,
+                        env=self.env,
+                    )
+                except Exception:
+                    pass
+            else:
+                try:
+                    heartbeat_lease(
+                        self.endpoint_url,
+                        session_slug=self.session_slug,
+                        model_alias=self.active_model,
+                        consumer_pid=os.getpid(),
+                        env=self.env,
+                    )
+                except Exception:
+                    pass
+
         # Update system message header while keeping the rest of messages untouched
         self._refresh_system_prompt()
 
@@ -3452,6 +4162,8 @@ class PlatoSession:
             "previous_gpu_tier": previous_gpu,
             "gpu_tier": self.gpu_tier,
             "vram_total_gb": self.vram_total_gb,
+            "gpu_role": self.gpu_role,
+            "owner_session_slug": self.owner_session_slug,
             "transition_mode": transition_mode,
             "transition_type": transition_type,
             "vram_check": vram_check,
@@ -3494,6 +4206,17 @@ class PlatoSession:
         self.tool_state["workflow_mode"] = self.workflow_mode
         self._refresh_system_prompt()
         self.save_state()
+        if self.endpoint_url:
+            try:
+                heartbeat_lease(
+                    self.endpoint_url,
+                    session_slug=self.session_slug,
+                    model_alias=self.active_model,
+                    consumer_pid=os.getpid(),
+                    env=self.env,
+                )
+            except Exception:
+                pass
         return {
             "ok": True,
             "previous_access_mode": prev,
@@ -3511,6 +4234,17 @@ class PlatoSession:
             self.workspace_roots.append(target)
         self.tool_state["workspace_roots"] = self.workspace_roots
         self.save_state()
+        if self.endpoint_url:
+            try:
+                heartbeat_lease(
+                    self.endpoint_url,
+                    session_slug=self.session_slug,
+                    model_alias=self.active_model,
+                    consumer_pid=os.getpid(),
+                    env=self.env,
+                )
+            except Exception:
+                pass
         return {"ok": True, "workspace_roots": [str(p) for p in self.workspace_roots]}
 
     def compact_context(self) -> Dict[str, Any]:
@@ -3534,22 +4268,221 @@ class PlatoSession:
             "messages_after": len(self.messages),
         }
 
-    def shutdown(self) -> Dict[str, Any]:
-        """Terminates the session's Colab Keep-Alive Daemon and marks the endpoint Offline (`/shutdown`, FR-2.1.6)."""
-        res = terminate_directory_daemon(self.workspace_dir, session_slug=self.session_slug)
+    def shutdown(self, force: bool = False) -> Dict[str, Any]:
+        """
+        Lease-safe `/shutdown [--force]`:
+        - Borrower: detaches cleanly, releases only its own lease, leaves shared GPU & owner daemon Online
+          (except explicit orphan reclaim when `force=True`, owner is dead, and 0 other live leases remain).
+        - Owner (default `force=False`): refuses teardown when `>= 1` other live borrowers hold leases.
+        - Owner (`force=True` or `0` other live borrowers after stale pruning): terminates ONLY owner's daemon,
+          marks endpoint offline across referencing sessions, and clears local state.
+        """
+        ep_url = self.endpoint_url
+        lease_info: Dict[str, Any] = {}
+        if ep_url:
+            try:
+                lease_info = inspect_endpoint_leases(
+                    ep_url,
+                    viewer_session_slug=self.session_slug,
+                    env=self.env,
+                )
+            except Exception:
+                lease_info = {}
+
+        owner_in_lease = str(lease_info.get("owner_session_slug") or "").strip() or None
+        if self.gpu_role == "borrower" or (owner_in_lease is not None and owner_in_lease != self.session_slug):
+            eff_role = "borrower"
+        else:
+            eff_role = "owner"
+
+        other_leases = list(lease_info.get("other_active_leases") or [])
+
+        if eff_role == "borrower":
+            owner_alive = bool(lease_info.get("owner_alive"))
+            orphan_daemon_slug = str(
+                lease_info.get("daemon_session_slug") or owner_in_lease or self.daemon_session_slug or ""
+            ).strip()
+            orphan_daemon_pid = lease_info.get("owner_daemon_pid") or self.adopted_daemon_pid
+            if (
+                force
+                and ep_url
+                and not owner_alive
+                and len(other_leases) == 0
+                and (orphan_daemon_slug or isinstance(orphan_daemon_pid, int))
+            ):
+                orphan_ws = lease_info.get("owner_workspace_dir") or self.workspace_dir
+                term_kwargs: Dict[str, Any] = {"session_slug": orphan_daemon_slug or self.session_slug}
+                if isinstance(orphan_daemon_pid, int) and orphan_daemon_pid > 1:
+                    term_kwargs["daemon_pid_override"] = orphan_daemon_pid
+                try:
+                    tsig = inspect.signature(terminate_directory_daemon)
+                    if "daemon_pid_override" not in tsig.parameters:
+                        term_kwargs.pop("daemon_pid_override", None)
+                except (ValueError, TypeError):
+                    pass
+                term_res = terminate_directory_daemon(orphan_ws, **term_kwargs)
+                reason = (
+                    f"Orphaned GPU reclaimed and shut down by borrower {self.session_slug} "
+                    f"(/shutdown --force; owner '{owner_in_lease or 'unknown'}' was dead)."
+                )
+                mark_endpoint_forced_offline(
+                    ep_url,
+                    actor_session_slug=self.session_slug,
+                    reason=reason,
+                    propagate_registries=True,
+                    env=self.env,
+                )
+                self.endpoint_url = None
+                self.daemon_pid = None
+                self.owned_daemon_pid = None
+                self.adopted_daemon_pid = None
+                self.gpu_role = None
+                self.owner_session_slug = None
+                self.daemon_session_slug = None
+                self.save_state()
+                msg = (
+                    f"Reclaimed orphaned GPU (owner '{owner_in_lease or 'unknown'}' no longer alive) "
+                    f"and terminated its Keep-Alive Daemon via `/shutdown --force`."
+                )
+                self._emit_lifecycle_notice(f"[platodoom] {msg}")
+                return {
+                    "ok": True,
+                    "action": "orphan_reclaimed_shutdown",
+                    "role": "borrower",
+                    "forced": True,
+                    "session_slug": self.session_slug,
+                    "owner_session_slug": owner_in_lease,
+                    "daemon_terminated": term_res,
+                    "exit": True,
+                    "exit_repl": True,
+                    "keep_gpu_warm": False,
+                    "output": msg,
+                }
+
+            # Safe borrower detach: release ONLY own lease; never touch owner's daemon or registry
+            self.release_lease()
+            owner_lbl = self.owner_session_slug or owner_in_lease or "another active session"
+            self.endpoint_url = None
+            self.daemon_pid = None
+            self.owned_daemon_pid = None
+            self.adopted_daemon_pid = None
+            self.gpu_role = None
+            self.owner_session_slug = None
+            self.daemon_session_slug = None
+            self.save_state()
+            msg = (
+                f"Detached borrower session '{self.session_slug}' and released its lease. "
+                f"Shared GPU remains Online because it is owned by '{owner_lbl}'."
+            )
+            self._emit_lifecycle_notice(f"[platodoom] {msg}")
+            return {
+                "ok": True,
+                "action": "detached",
+                "role": "borrower",
+                "forced": bool(force),
+                "session_slug": self.session_slug,
+                "owner_session_slug": owner_lbl,
+                "daemon_terminated": False,
+                "exit": True,
+                "exit_repl": True,
+                "keep_gpu_warm": True,
+                "output": msg,
+            }
+
+        # Owner path: refuse default teardown if >= 1 other live borrowers still hold leases
+        if len(other_leases) >= 1 and not force:
+            borrower_lines = []
+            for b in other_leases:
+                b_slug = str(b.get("session_slug") or b.get("lease_id") or "unknown")
+                b_type = str(b.get("consumer_type") or "cli")
+                b_pid = b.get("consumer_pid")
+                pid_lbl = f"pid={b_pid}" if b_pid is not None else "remote"
+                borrower_lines.append(f"  - {b_slug} ({b_type}, {pid_lbl})")
+            refusal_msg = (
+                f"Refused `/shutdown` for owner '{self.session_slug}': {len(other_leases)} active borrower "
+                f"lease(s) still depend on this GPU:\n"
+                + "\n".join(borrower_lines)
+                + "\nWait for borrowers to exit/detach, or run `/shutdown --force` to override and tear down immediately."
+            )
+            self._emit_lifecycle_notice(f"[platodoom] {refusal_msg}")
+            return {
+                "ok": False,
+                "action": "refused_active_borrowers",
+                "role": "owner",
+                "forced": False,
+                "session_slug": self.session_slug,
+                "daemon_terminated": False,
+                "active_borrowers": other_leases,
+                "active_borrower_count": len(other_leases),
+                "exit": False,
+                "exit_repl": False,
+                "keep_gpu_warm": True,
+                "output": refusal_msg,
+            }
+
+        # Authorized owner teardown (0 live borrowers or explicit --force)
+        target_daemon_slug = self.daemon_session_slug or self.session_slug
+        term_kwargs = {"session_slug": target_daemon_slug}
+        if isinstance(self.owned_daemon_pid, int) and self.owned_daemon_pid > 1:
+            term_kwargs["daemon_pid_override"] = self.owned_daemon_pid
+        try:
+            tsig = inspect.signature(terminate_directory_daemon)
+            if "daemon_pid_override" not in tsig.parameters:
+                term_kwargs.pop("daemon_pid_override", None)
+        except (ValueError, TypeError):
+            pass
+        res = terminate_directory_daemon(self.workspace_dir, **term_kwargs)
+
+        reason = (
+            f"Operator forced shutdown by owner {self.session_slug} (/shutdown --force)."
+            if force
+            else f"Session {self.session_slug} shut down by operator."
+        )
+        propagated_info: Dict[str, Any] = {}
+        if ep_url:
+            try:
+                propagated_info = mark_endpoint_forced_offline(
+                    ep_url,
+                    actor_session_slug=self.session_slug,
+                    reason=reason,
+                    propagate_registries=True,
+                    env=self.env,
+                )
+            except Exception:
+                propagated_info = {}
         mark_endpoint_offline(
             repo_dir=self.workspace_dir,
-            reason=f"Session {self.session_slug} shut down by operator.",
+            reason=reason,
             include_global=False,
             session_slug=self.session_slug,
         )
         self.endpoint_url = None
         self.daemon_pid = None
+        self.owned_daemon_pid = None
+        self.adopted_daemon_pid = None
+        self.gpu_role = None
+        self.owner_session_slug = None
+        self.daemon_session_slug = None
+        self.save_state()
+        msg = (
+            f"Force-terminated Colab GPU session and Keep-Alive Daemon for '{self.session_slug}' "
+            f"(propagated Offline status to referencing sessions)."
+            if force
+            else f"Terminated Colab GPU session and Keep-Alive Daemon for '{self.session_slug}'."
+        )
+        self._emit_lifecycle_notice(f"[platodoom] {msg}")
         return {
             "ok": True,
             "action": "shutdown",
+            "role": "owner",
+            "forced": bool(force),
             "session_slug": self.session_slug,
             "daemon_terminated": res,
+            "propagated_offline": propagated_info,
+            "exit": True,
+            "exit_repl": True,
+            "keep_gpu_warm": False,
+            "output": msg,
         }
 
     def handle_slash_command(self, raw_line: str) -> Dict[str, Any]:
@@ -3673,13 +4606,16 @@ class PlatoSession:
                         f"Usage: /model <1-{len(ordered_aliases)} or alias>"
                     ),
                 }
-            target_arg = arg.strip().strip("[]")
+            arg_tokens = [t.strip() for t in arg.split() if t.strip()]
+            cmd_force_switch = any(t.lower() in ("--force-switch", "--force") for t in arg_tokens)
+            model_tokens = [t for t in arg_tokens if t.lower() not in ("--force-switch", "--force")]
+            target_arg = (model_tokens[0] if model_tokens else "").strip().strip("[]")
             if target_arg.isdigit():
                 pick_idx = int(target_arg) - 1
                 if 0 <= pick_idx < len(ordered_aliases):
                     target_arg = ordered_aliases[pick_idx]
             try:
-                sw = self.switch_model(target_arg)
+                sw = self.switch_model(target_arg, force_switch=(True if cmd_force_switch else None))
             except (ValueError, RuntimeError) as exc:
                 return {
                     "ok": False,
@@ -3728,11 +4664,30 @@ class PlatoSession:
                 if a_slug and a_slug not in seen_slugs and "-sub-" not in a_slug:
                     saved.append(active_s)
                     seen_slugs.add(a_slug)
+            try:
+                all_leases = list_all_endpoint_leases(env=self.env)
+            except Exception:
+                all_leases = {}
+            for entry in saved:
+                ep_raw = str(entry.get("endpoint_url") or "").strip()
+                norm_ep_s = normalize_colab_endpoint_url(ep_raw) if ep_raw else ""
+                l_info = all_leases.get(norm_ep_s) if norm_ep_s else None
+                if isinstance(l_info, dict):
+                    s_slug = str(entry.get("session_slug") or "")
+                    owner_s = l_info.get("owner_session_slug")
+                    entry.setdefault("owner_session_slug", owner_s)
+                    if owner_s and s_slug == owner_s:
+                        entry["gpu_role"] = "owner"
+                    elif any(str(b.get("session_slug") or "") == s_slug for b in (l_info.get("active_leases") or [])):
+                        entry["gpu_role"] = "borrower"
+                    entry["active_borrowers"] = list(l_info.get("active_borrowers") or [])
+                    entry["active_borrower_count"] = int(l_info.get("active_borrower_count") or 0)
+                    entry["lease_status"] = str(l_info.get("status") or "active")
             lines = [f"Saved Conversations / Discovered Sessions ({len(saved)}):"]
             try:
                 from platodoom.repl import format_sessions_table
 
-                lines.append(format_sessions_table(saved, active_session_slug=self.session_slug))
+                lines.append(format_sessions_table(saved, active_slug=self.session_slug))
             except Exception:
                 for idx_s, s in enumerate(saved, start=1):
                     s_idx = s.get("index", idx_s)
@@ -3864,8 +4819,16 @@ class PlatoSession:
             }
 
         if cmd == "/status":
-            daemon_alive = is_directory_daemon_alive(self.workspace_dir, session_slug=self.session_slug)
+            daemon_alive = is_directory_daemon_alive(
+                self.workspace_dir,
+                session_slug=self.daemon_session_slug or self.session_slug,
+            )
+            lease_status = self.get_lease_status()
             mem_type = getattr(self, "memory_type", "VRAM")
+            eff_gpu_role = lease_status.get("gpu_role") or self.gpu_role or ("owner" if self.endpoint_url else "detached")
+            eff_owner_slug = lease_status.get("owner_session_slug") or self.owner_session_slug
+            active_borrowers = list(lease_status.get("active_borrowers") or [])
+            borrower_count = int(lease_status.get("active_borrower_count") or len(active_borrowers))
             status_info = {
                 "ok": True,
                 "handled": True,
@@ -3885,7 +4848,15 @@ class PlatoSession:
                 "access_mode": self.access_mode,
                 "endpoint_url": self.endpoint_url,
                 "daemon_pid": self.daemon_pid,
+                "owned_daemon_pid": self.owned_daemon_pid,
                 "daemon_alive": daemon_alive,
+                "gpu_role": eff_gpu_role,
+                "role": eff_gpu_role,
+                "owner_session_slug": eff_owner_slug,
+                "active_borrowers": active_borrowers,
+                "active_borrower_count": borrower_count,
+                "active_lease_count": int(lease_status.get("active_lease_count") or 0),
+                "lease_status": str(lease_status.get("status") or ("active" if self.endpoint_url else "offline")),
                 "workspace_roots": [str(p) for p in self.workspace_roots],
                 "stateful_cwd": str(self.stateful_cwd),
                 "message_count": len(self.messages),
@@ -3897,9 +4868,19 @@ class PlatoSession:
             stack_summary = ""
             if isinstance(self.active_stack, dict) and int(self.active_stack.get("model_count", 1)) > 1:
                 stack_summary = f" | Stack: {self.stack_preset} (x={self.active_stack.get('model_count')})"
+            role_summary = (
+                f"owner (borrowers: {borrower_count})"
+                if eff_gpu_role == "owner"
+                else (
+                    f"borrower (owner: {eff_owner_slug or 'unknown'}, borrowers: {borrower_count})"
+                    if eff_gpu_role == "borrower"
+                    else str(eff_gpu_role)
+                )
+            )
             status_info["output"] = (
                 f"Session: {self.session_slug} ('{self.title}') | Model: {self.active_model} ({self.hf_repo_id}) | "
-                f"GPU: {self.gpu_tier} ({self.vram_total_gb:.0f}GB {mem_type}){stack_summary} | Mode: {self.workflow_mode} ({self.access_mode}) | "
+                f"GPU: {self.gpu_tier} ({self.vram_total_gb:.0f}GB {mem_type}){stack_summary} | Role: {role_summary} | "
+                f"Mode: {self.workflow_mode} ({self.access_mode}) | "
                 f"Messages: {len(self.messages)} | Skills: {status_info['skills_count']} | MCP: {status_info['mcp_servers_count']}"
             )
             return status_info
@@ -4084,6 +5065,7 @@ class PlatoSession:
             }
 
         if cmd in ("/exit", "/quit"):
+            self.release_lease()
             self.save_state()
             return {
                 "ok": True,
@@ -4092,20 +5074,16 @@ class PlatoSession:
                 "exit": True,
                 "exit_repl": True,
                 "keep_gpu_warm": True,
-                "output": f"Exiting platodoom REPL. Colab GPU session '{self.session_slug}' remains warm in background.",
+                "output": f"Exiting platodoom REPL. Lease released; Colab GPU session '{self.session_slug}' remains warm in background.",
             }
 
         if cmd == "/shutdown":
-            res = self.shutdown()
+            force_flag = any(tok.strip().lower() in ("--force", "-f", "force") for tok in arg.split())
+            res = self.shutdown(force=force_flag)
             return {
-                "ok": True,
                 "handled": True,
                 "command": "/shutdown",
-                "exit": True,
-                "exit_repl": True,
-                "keep_gpu_warm": False,
                 **res,
-                "output": f"Terminated Colab GPU session and Keep-Alive Daemon for '{self.session_slug}'.",
             }
 
         if cmd == "/auth":
@@ -4133,10 +5111,162 @@ class PlatoSession:
                 "output": format_auth_status(status),
             }
 
+        if cmd == "/films":
+            from platodoom.films import (
+                FilmsError,
+                VALID_SWAP_MODES,
+                ensure_films_server,
+                format_films_modes_text,
+                format_films_status_text,
+                format_films_swap_dispatch_text,
+                get_films_status,
+                list_films_modes,
+                open_browser_non_blocking,
+                resolve_films_swap_mode,
+                stop_films_server,
+            )
+
+            sub_tokens = arg.split() if arg else []
+            films_action = "open"
+            films_port = 0
+            films_no_open = False
+            swap_mode_arg: Optional[str] = None
+            tok_i = 0
+            while tok_i < len(sub_tokens):
+                t = sub_tokens[tok_i].strip()
+                low_t = t.lower()
+                if low_t in ("open", "status", "stop"):
+                    films_action = low_t
+                elif low_t in ("modes", "list"):
+                    films_action = "modes"
+                elif low_t == "swap":
+                    films_action = "swap"
+                    if tok_i + 1 < len(sub_tokens) and not sub_tokens[tok_i + 1].startswith("-"):
+                        swap_mode_arg = sub_tokens[tok_i + 1].strip()
+                        tok_i += 1
+                elif low_t == "--no-open":
+                    films_no_open = True
+                elif low_t == "--open":
+                    films_no_open = False
+                elif low_t == "--port" and tok_i + 1 < len(sub_tokens):
+                    try:
+                        films_port = int(sub_tokens[tok_i + 1])
+                    except ValueError:
+                        return {
+                            "ok": False,
+                            "handled": True,
+                            "command": "/films",
+                            "error": f"Invalid --port value: {sub_tokens[tok_i + 1]!r}",
+                            "output": f"Invalid --port value: {sub_tokens[tok_i + 1]!r}",
+                        }
+                    tok_i += 1
+                elif low_t.startswith("--port="):
+                    try:
+                        films_port = int(t.split("=", 1)[1])
+                    except ValueError:
+                        return {
+                            "ok": False,
+                            "handled": True,
+                            "command": "/films",
+                            "error": f"Invalid --port value: {t!r}",
+                            "output": f"Invalid --port value: {t!r}",
+                        }
+                elif films_action == "swap" and swap_mode_arg is None and not t.startswith("-"):
+                    swap_mode_arg = t
+                tok_i += 1
+
+            if films_action == "modes":
+                modes_list = list_films_modes()
+                return {
+                    "ok": True,
+                    "handled": True,
+                    "command": "/films",
+                    "action": "modes",
+                    "modes": modes_list,
+                    "output": format_films_modes_text(modes_list),
+                }
+
+            if films_action == "swap":
+                try:
+                    resolved = resolve_films_swap_mode(swap_mode_arg or "")
+                except FilmsError as exc:
+                    return {
+                        "ok": False,
+                        "handled": True,
+                        "command": "/films",
+                        "action": "swap",
+                        "error": exc.message,
+                        "valid_modes": list(VALID_SWAP_MODES),
+                        "output": f"[platodoom /films error] {exc.message}",
+                    }
+                opened = (
+                    open_browser_non_blocking(str(resolved["open_target"]))
+                    if not films_no_open
+                    else False
+                )
+                resolved["browser_opened"] = bool(opened)
+                return {
+                    "ok": True,
+                    "handled": True,
+                    "command": "/films",
+                    "action": "swap",
+                    "mode": resolved["mode"],
+                    "swap": resolved,
+                    "output": format_films_swap_dispatch_text(resolved),
+                }
+
+            if films_action == "status":
+                st = get_films_status(config=self.config)
+                return {
+                    "ok": True,
+                    "handled": True,
+                    "command": "/films",
+                    "action": "status",
+                    "films": st,
+                    "output": format_films_status_text(st),
+                }
+
+            if films_action == "stop":
+                stop_res = stop_films_server()
+                return {
+                    "ok": True,
+                    "handled": True,
+                    "command": "/films",
+                    "action": "stop",
+                    **stop_res,
+                    "output": stop_res["message"],
+                }
+
+            try:
+                st = ensure_films_server(
+                    port=films_port,
+                    open_browser=not films_no_open,
+                    config=self.config,
+                )
+            except FilmsError as exc:
+                return {
+                    "ok": False,
+                    "handled": True,
+                    "command": "/films",
+                    "action": "open",
+                    "error": exc.message,
+                    "output": f"[platodoom /films error] {exc.message}",
+                }
+
+            return {
+                "ok": True,
+                "handled": True,
+                "command": "/films",
+                "action": "open",
+                "films": st,
+                "output": format_films_status_text(st),
+            }
+
         if cmd == "/help":
             help_text = (
                 "Built-in slash commands:\n"
-                "  /auth [status|reset]       Sign into Google Colab in browser or configure HF / tunnel tokens\n"
+                "  /auth [status|reset]                          Sign into Google Colab in browser or configure HF / tunnel tokens\n"
+                "  /films [open|status|stop|modes|swap <mode>]   Launch /films reference uploader GUI, list modes, or dispatch Character Swap\n"
                 "  /plan [<prompt>]           Switch to read-only Plan Mode (inspect & design without modifying files)\n"
                 "  /build [<prompt>]          Switch to Build Mode (enable write_file, edit_file, and shell commands)\n"
                 "  /model [<alias>]           Show or switch the active model across all 14 priority Qwen/DeepSeek models\n"
@@ -4153,8 +5283,8 @@ class PlatoSession:
                 "  /mcp                       List all discovered MCP servers\n"
                 "  /dirs [<path>]             Show or add authorized workspace directories\n"
                 "  /compact                   Compact conversation history to free context window\n"
-                "  /exit                      Exit terminal REPL while keeping Colab GPU warm\n"
-                "  /shutdown                  Terminate the active Colab GPU runtime and Keep-Alive Daemon"
+                "  /exit                      Exit terminal REPL, releasing lease while keeping Colab GPU warm\n"
+                "  /shutdown [--force]        Detach borrower lease or safely terminate owned GPU (--force overrides active borrowers)"
             )
             return {"ok": True, "handled": True, "command": "/help", "output": help_text}
 
@@ -4425,6 +5555,35 @@ class PlatoSession:
 
         if self.title in ("", "New Conversation") and user_prompt.strip():
             self.title = user_prompt.strip().splitlines()[0].strip()[:60]
+
+        if self.endpoint_url:
+            try:
+                hb_res = heartbeat_lease(
+                    self.endpoint_url,
+                    session_slug=self.session_slug,
+                    model_alias=self.active_model,
+                    consumer_pid=os.getpid(),
+                    env=self.env,
+                )
+                if str(hb_res.get("status") or "").lower() == "offline":
+                    l_info = inspect_endpoint_leases(self.endpoint_url, viewer_session_slug=self.session_slug, env=self.env)
+                    off_reason = str(l_info.get("offline_reason") or "Endpoint was forced offline by operator.")
+                    self.endpoint_url = None
+                    self.gpu_role = None
+                    self.owner_session_slug = None
+                    self.owned_daemon_pid = None
+                    self.adopted_daemon_pid = None
+                    self.daemon_pid = None
+                    self.save_state()
+                    return {
+                        "ok": False,
+                        "error_code": "ENDPOINT_FORCED_OFFLINE",
+                        "error": f"Attached GPU endpoint is Offline: {off_reason}",
+                        "output": f"Attached GPU endpoint is Offline: {off_reason}",
+                        "session_slug": self.session_slug,
+                    }
+            except Exception:
+                pass
 
         self.messages.append({"role": "user", "content": user_prompt})
         self.turn_count = sum(1 for m in self.messages if m.get("role") == "user")
@@ -4831,6 +5990,17 @@ class PlatoSession:
             self.save_state()
 
         self.save_state()
+        if self.endpoint_url:
+            try:
+                heartbeat_lease(
+                    self.endpoint_url,
+                    session_slug=self.session_slug,
+                    model_alias=self.active_model,
+                    consumer_pid=os.getpid(),
+                    env=self.env,
+                )
+            except Exception:
+                pass
         return {
             "ok": True,
             "session_slug": self.session_slug,
@@ -4982,6 +6152,13 @@ def invoke_subagent(
         gpu_tier=parent_session.gpu_tier if parent_session else "T4",
         vram_total_gb=parent_session.vram_total_gb if parent_session else 16.0,
         session_type="subagent",
+        consumer_type="subagent",
+        gpu_role="borrower" if (same_gpu_reused and parent_ep) else None,
+        owner_session_slug=(
+            (getattr(parent_session, "owner_session_slug", None) or parent_session.session_slug)
+            if (same_gpu_reused and parent_session)
+            else None
+        ),
         env=parent_session.env if parent_session else None,
         resident_models=list(getattr(parent_session, "resident_models", None) or []) if parent_session else None,
         inactive_models=list(getattr(parent_session, "inactive_models", None) or []) if parent_session else None,
@@ -5070,6 +6247,11 @@ def invoke_subagent(
             "batch_meta": None,
             "verification_results": str(exc),
         }
+    finally:
+        try:
+            child_session.release_lease()
+        except Exception:
+            pass
 
     if parent_session is not None:
         parent_session.subagent_invocations.append(result)

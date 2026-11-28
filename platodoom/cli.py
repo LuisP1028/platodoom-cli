@@ -29,6 +29,12 @@ def fast_non_hanging_exit(exit_code: int = 0) -> None:
     to prevent Py_FinalizeEx C++/gRPC/socket destructor hangs (<= 1.0s budget).
     """
     try:
+        from platodoom.films import stop_films_server
+
+        stop_films_server()
+    except Exception:
+        pass
+    try:
         from platodoom.repl import emit_terminal_goodbye
 
         emit_terminal_goodbye(force=False)
@@ -167,13 +173,24 @@ _CONFIG_SECRET_FIELD_NAMES = frozenset(
         "password",
         "secret",
         "client_secret",
+        "oauth_client_secret",
+        "gemini_api_key",
+        "access_token",
+        "refresh_token",
     }
 )
 
 
 def _redact_config_for_display(obj: Any, *, key_name: Optional[str] = None) -> Any:
     """Masks sensitive credential values before printing config output to stdout."""
-    from platodoom.onboarding import mask_secret_preview
+    try:
+        from platodoom.onboarding import mask_secret_preview
+    except ImportError:
+        def mask_secret_preview(secret: Optional[str]) -> str:
+            raw = str(secret or "").strip()
+            if not raw:
+                return "<not set>"
+            return "***" if len(raw) <= 8 else f"{raw[:4]}...{raw[-4:]}"
 
     if isinstance(obj, dict):
         return {k: _redact_config_for_display(v, key_name=str(k)) for k, v in obj.items()}
@@ -256,23 +273,28 @@ def _cmd_config(action: str, key_path: Optional[str], value_raw: Optional[str], 
                 cur = cur[p]
             cur[parts[-1]] = parsed_val
             _atomic_write_json_mode(cfg_file, cfg, mode=0o600)
+            leaf_key = parts[-1] if parts else ""
+            safe_val = _redact_config_for_display(parsed_val, key_name=leaf_key)
+            safe_cfg = _redact_config_for_display(cfg)
             if as_json:
-                print(json.dumps({"ok": True, "key": key_path, "value": parsed_val, "config": cfg}, indent=2))
+                print(json.dumps({"ok": True, "key": key_path, "value": safe_val, "config": safe_cfg}, indent=2))
             else:
-                print(f"Updated {cfg_file}: {key_path} = {json.dumps(parsed_val)}")
+                print(f"Updated {cfg_file}: {key_path} = {json.dumps(safe_val)}")
             return 0
 
         if action == "get" and key_path:
             cur: Any = cfg
-            for p in [p for p in key_path.split(".") if p]:
+            parts = [p for p in key_path.split(".") if p]
+            for p in parts:
                 cur = cur.get(p) if isinstance(cur, dict) else None
+            safe_val = _redact_config_for_display(cur, key_name=parts[-1] if parts else None)
             if as_json:
-                print(json.dumps({"ok": True, "key": key_path, "value": cur}, indent=2))
+                print(json.dumps({"ok": True, "key": key_path, "value": safe_val}, indent=2))
             else:
-                print(json.dumps(cur, indent=2) if isinstance(cur, (dict, list)) else str(cur))
+                print(json.dumps(safe_val, indent=2) if isinstance(safe_val, (dict, list)) else str(safe_val))
             return 0
 
-        print(json.dumps(cfg, indent=2))
+        print(json.dumps(_redact_config_for_display(cfg), indent=2))
         return 0
 
 
@@ -315,22 +337,88 @@ def _cmd_init(model_alias: Optional[str], access_mode: Optional[str], as_json: b
 
 
 def _cmd_sessions(as_json: bool = False) -> int:
-    """Lists saved conversations from `~/.platodoom/sessions/` (FR-4.1, FR-4.2)."""
+    """Lists saved conversations and live GPU sessions with ownership/borrower lease visibility."""
+    sessions: List[Dict[str, Any]] = []
+    by_slug: Dict[str, Dict[str, Any]] = {}
     try:
         from platodoom.session import list_saved_sessions
 
-        sessions = list_saved_sessions()
+        for s in list_saved_sessions():
+            if isinstance(s, dict):
+                slug = str(s.get("session_slug") or s.get("session_id") or "")
+                item = dict(s)
+                if slug:
+                    by_slug[slug] = item
+                sessions.append(item)
     except Exception:
-        sessions = []
         sess_root = _resolve_platodoom_home() / "sessions"
         if sess_root.is_dir():
             for ep_file in sorted(sess_root.glob("*/endpoint.json")):
                 try:
                     data = json.loads(ep_file.read_text(encoding="utf-8"))
                     if isinstance(data, dict):
+                        slug = str(data.get("session_slug") or ep_file.parent.name)
+                        by_slug[slug] = data
                         sessions.append(data)
                 except Exception:
                     continue
+
+    try:
+        from platodoom.swarm import list_active_sessions
+
+        for active_s in list_active_sessions(include_dir_swarms=True):
+            if not isinstance(active_s, dict):
+                continue
+            a_slug = str(active_s.get("session_slug") or "")
+            if not a_slug or "-sub-" in a_slug:
+                continue
+            if a_slug in by_slug:
+                target = by_slug[a_slug]
+                for lk in (
+                    "gpu_role",
+                    "role",
+                    "owner_session_slug",
+                    "active_borrowers",
+                    "active_borrower_count",
+                    "active_lease_count",
+                    "lease_status",
+                    "daemon_alive",
+                    "liveness_status",
+                    "endpoint_url",
+                    "status",
+                ):
+                    if lk in active_s and active_s[lk] is not None:
+                        target[lk] = active_s[lk]
+            else:
+                by_slug[a_slug] = dict(active_s)
+                sessions.append(by_slug[a_slug])
+    except Exception:
+        pass
+
+    # Enrich any remaining records directly from the lease registry
+    try:
+        from platodoom.leases import list_all_endpoint_leases, normalize_lease_endpoint_url
+
+        all_leases = list_all_endpoint_leases()
+        for entry in sessions:
+            ep_raw = str(entry.get("endpoint_url") or "").strip()
+            norm_ep = normalize_lease_endpoint_url(ep_raw) if ep_raw else ""
+            l_info = all_leases.get(norm_ep) if norm_ep else None
+            if isinstance(l_info, dict):
+                s_slug = str(entry.get("session_slug") or "")
+                owner_s = l_info.get("owner_session_slug")
+                entry.setdefault("owner_session_slug", owner_s)
+                if not entry.get("gpu_role"):
+                    if owner_s and s_slug == owner_s:
+                        entry["gpu_role"] = "owner"
+                    elif any(str(b.get("session_slug") or "") == s_slug for b in (l_info.get("active_leases") or [])):
+                        entry["gpu_role"] = "borrower"
+                entry.setdefault("role", entry.get("gpu_role"))
+                entry.setdefault("active_borrowers", list(l_info.get("active_borrowers") or []))
+                entry.setdefault("active_borrower_count", int(l_info.get("active_borrower_count") or 0))
+                entry.setdefault("lease_status", str(l_info.get("status") or "active"))
+    except Exception:
+        pass
 
     if as_json:
         print(json.dumps({"ok": True, "count": len(sessions), "sessions": sessions}, indent=2))
@@ -602,6 +690,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--backend", type=str, default=None, help="Inference backend (colab, hf-api, custom-url)")
     parser.add_argument("--endpoint", "--endpoint-url", dest="endpoint", type=str, default=None, help="Explicit OpenAI-compatible /v1 endpoint URL")
     parser.add_argument("--no-colab", action="store_true", help="Disable automated Colab provisioning")
+    parser.add_argument("--new-gpu", "--dedicated-gpu", dest="new_gpu", action="store_true", help="Skip warm GPU adoption/switching and provision a brand-new isolated GPU session")
+    parser.add_argument("--force-switch", dest="force_switch", action="store_true", help="Explicitly override active-lease model switch protection")
     parser.add_argument("--access", type=str, default=None, help="Operator access mode (read-only, confirm-writes, workspace-write, full-access)")
     parser.add_argument("--plan", action="store_true", help="Start session in Plan Mode (read-only architectural investigation)")
     parser.add_argument("--build", action="store_true", help="Start session in Build Mode (confirm-writes file modification)")
@@ -622,7 +712,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--force-refresh", action="store_true", help="Bypass cached completions and overwrite local cache from live inference")
     parser.add_argument("--dry-run", action="store_true", help="Validate without provisioning cloud resources")
     parser.add_argument("--local-source-dir", type=str, default=None, help="Optional local model directory for cache-model")
-    parser.add_argument("positional", nargs="*", help="Subcommand (auth, models, config, init, sessions, history, swarm, cache-model, standby, watchdog) and arguments")
+    parser.add_argument("--port", type=int, default=0, help="Explicit loopback port for `platodoom films` (default: 0 = automatic ephemeral port)")
+    parser.add_argument("--no-open", action="store_true", help="Do not automatically open the system browser for `platodoom films`")
+    parser.add_argument("positional", nargs="*", help="Subcommand (auth, films, models, config, init, sessions, history, swarm, cache-model, standby, watchdog) and arguments")
     return parser
 
 
@@ -690,6 +782,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             sub_action=auth_action,
             as_json=args.json,
             non_interactive=bool(args.non_interactive),
+        )
+
+    if subcmd == "films":
+        from platodoom.films import run_films_cli
+
+        return run_films_cli(
+            pos[1:],
+            port=int(args.port or 0),
+            no_open=bool(args.no_open),
+            as_json=bool(args.json),
         )
 
     if subcmd == "models":
@@ -851,6 +953,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     return 0
         begin_interactive_terminal_session(emit_banner=False)
 
+    is_oneshot = args.prompt is not None
     session_kwargs: Dict[str, Any] = {
         "model_alias": selected_model,
         "access_mode": selected_access,
@@ -860,9 +963,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         "endpoint_url": args.endpoint,
         "gpu_tier": args.gpu if (args.gpu and args.gpu.lower() != "auto") else None,
         "stack_preset": args.stack or cfg.get("default_stack"),
-        "auto_attach_warm": bool(not args.no_colab and not args.endpoint),
+        "auto_attach_warm": bool(not args.no_colab and not args.endpoint and not args.new_gpu),
         "sync_standby": True,
         "no_colab": bool(args.no_colab),
+        "new_gpu": bool(args.new_gpu),
+        "force_switch": bool(args.force_switch),
+        "consumer_type": "oneshot" if is_oneshot else "cli",
     }
     if workflow_mode:
         session_kwargs["workflow_mode"] = workflow_mode
@@ -879,107 +985,119 @@ def main(argv: Optional[List[str]] = None) -> int:
     if (
         not args.no_colab
         and not args.endpoint
+        and not args.new_gpu
         and session.endpoint_url is None
         and str(cfg.get("default_backend", "colab")).lower() == "colab"
         and not (args.prompt and args.prompt.strip().startswith("/"))
     ):
-        session.try_attach_warm_endpoint(allow_inplace_switch=True, probe_timeout_sec=0.65)
-
-    # One-shot command execution
-    if args.prompt is not None:
-        if args.prompt.strip().startswith("/"):
-            slash_res = session.handle_slash_command(args.prompt.strip())
-            if args.json:
-                print(json.dumps(slash_res, indent=2))
-            else:
-                print(str(slash_res.get("output") or json.dumps(slash_res)))
-            return 0 if slash_res.get("ok", True) else 1
-
-        stream_state = {"tokens": 0, "in_reasoning": False}
-
-        def _cli_stream_cb(event_or_delta: Any) -> None:
-            if isinstance(event_or_delta, str):
-                token = event_or_delta
-                if not token or "<tool_call>" in token or "<function=" in token:
-                    return
-                if not args.json:
-                    if stream_state["in_reasoning"]:
-                        sys.stdout.write("\n")
-                        stream_state["in_reasoning"] = False
-                    sys.stdout.write(token)
-                    sys.stdout.flush()
-                stream_state["tokens"] += len(token)
-                return
-
-            if not isinstance(event_or_delta, dict) or args.json:
-                return
-
-            ev_type = event_or_delta.get("type")
-            if ev_type == "token_delta":
-                token = str(event_or_delta.get("content") or "")
-                if token and "<tool_call>" not in token and "<function=" not in token:
-                    if stream_state["in_reasoning"]:
-                        sys.stdout.write("\n")
-                        stream_state["in_reasoning"] = False
-                    sys.stdout.write(token)
-                    sys.stdout.flush()
-                    stream_state["tokens"] += len(token)
-            elif ev_type == "reasoning_delta":
-                r_delta = str(event_or_delta.get("content") or "")
-                if r_delta:
-                    if not stream_state["in_reasoning"]:
-                        sys.stdout.write("\n[Reasoning]: ")
-                        stream_state["in_reasoning"] = True
-                    sys.stdout.write(r_delta)
-                    sys.stdout.flush()
-            elif ev_type in ("thinking", "reasoning"):
-                content = str(event_or_delta.get("content") or "").strip()
-                if content:
-                    sys.stdout.write(f"\n[Reasoning]: {content}\n")
-                    sys.stdout.flush()
-            elif ev_type == "tool_call":
-                if stream_state["in_reasoning"]:
-                    sys.stdout.write("\n")
-                    stream_state["in_reasoning"] = False
-                t_name = event_or_delta.get("name", "unknown")
-                t_args = event_or_delta.get("arguments", {})
-                sys.stdout.write(f"\n▶ [tool:{t_name}] {json.dumps(t_args, ensure_ascii=False)}\n")
-                sys.stdout.flush()
-            elif ev_type == "tool_result":
-                t_name = event_or_delta.get("name", "unknown")
-                t_out = str(event_or_delta.get("output") or "")
-                if "PERMISSION_DENIED_READ_ONLY" in t_out:
-                    from platodoom.repl import format_permission_denied_banner
-
-                    sys.stdout.write("\n" + format_permission_denied_banner(tool_name=t_name, workflow_mode=getattr(session, "workflow_mode", "plan")) + "\n")
-                    sys.stdout.flush()
-                else:
-                    lines_count = len(t_out.splitlines())
-                    chars_count = len(t_out)
-                    sys.stdout.write(f"  ✔ [result:{t_name}] {lines_count} lines ({chars_count:,} chars)\n")
-                    sys.stdout.flush()
-
-        turn_res = session.run_turn(
-            user_prompt=args.prompt,
-            stream_callback=_cli_stream_cb,
-            use_cache=False if args.no_cache else None,
-            force_refresh=bool(args.force_refresh),
+        session.try_attach_warm_endpoint(
+            allow_inplace_switch=True,
+            probe_timeout_sec=0.65,
+            force_switch=bool(args.force_switch),
         )
-        if not args.json and stream_state["in_reasoning"]:
-            sys.stdout.write("\n")
-            sys.stdout.flush()
-            stream_state["in_reasoning"] = False
-        if args.json:
-            print(json.dumps(turn_res, indent=2))
-        else:
-            if not turn_res.get("ok", True) and turn_res.get("error"):
-                print(str(turn_res["error"]), file=sys.stderr)
-            elif stream_state["tokens"] == 0:
-                print(str(turn_res.get("response") or turn_res.get("output") or ""))
-            else:
+
+    # One-shot command execution (always releases its lease on completion without terminating warm GPUs)
+    if args.prompt is not None:
+        try:
+            if args.prompt.strip().startswith("/"):
+                slash_res = session.handle_slash_command(args.prompt.strip())
+                if args.json:
+                    print(json.dumps(slash_res, indent=2))
+                else:
+                    print(str(slash_res.get("output") or json.dumps(slash_res)))
+                return 0 if slash_res.get("ok", True) else 1
+
+            stream_state = {"tokens": 0, "in_reasoning": False}
+
+            def _cli_stream_cb(event_or_delta: Any) -> None:
+                if isinstance(event_or_delta, str):
+                    token = event_or_delta
+                    if not token or "<tool_call>" in token or "<function=" in token:
+                        return
+                    if not args.json:
+                        if stream_state["in_reasoning"]:
+                            sys.stdout.write("\n")
+                            stream_state["in_reasoning"] = False
+                        sys.stdout.write(token)
+                        sys.stdout.flush()
+                    stream_state["tokens"] += len(token)
+                    return
+
+                if not isinstance(event_or_delta, dict) or args.json:
+                    return
+
+                ev_type = event_or_delta.get("type")
+                if ev_type == "token_delta":
+                    token = str(event_or_delta.get("content") or "")
+                    if token and "<tool_call>" not in token and "<function=" not in token:
+                        if stream_state["in_reasoning"]:
+                            sys.stdout.write("\n")
+                            stream_state["in_reasoning"] = False
+                        sys.stdout.write(token)
+                        sys.stdout.flush()
+                        stream_state["tokens"] += len(token)
+                elif ev_type == "reasoning_delta":
+                    r_delta = str(event_or_delta.get("content") or "")
+                    if r_delta:
+                        if not stream_state["in_reasoning"]:
+                            sys.stdout.write("\n[Reasoning]: ")
+                            stream_state["in_reasoning"] = True
+                        sys.stdout.write(r_delta)
+                        sys.stdout.flush()
+                elif ev_type in ("thinking", "reasoning"):
+                    content = str(event_or_delta.get("content") or "").strip()
+                    if content:
+                        sys.stdout.write(f"\n[Reasoning]: {content}\n")
+                        sys.stdout.flush()
+                elif ev_type == "tool_call":
+                    if stream_state["in_reasoning"]:
+                        sys.stdout.write("\n")
+                        stream_state["in_reasoning"] = False
+                    t_name = event_or_delta.get("name", "unknown")
+                    t_args = event_or_delta.get("arguments", {})
+                    sys.stdout.write(f"\n▶ [tool:{t_name}] {json.dumps(t_args, ensure_ascii=False)}\n")
+                    sys.stdout.flush()
+                elif ev_type == "tool_result":
+                    t_name = event_or_delta.get("name", "unknown")
+                    t_out = str(event_or_delta.get("output") or "")
+                    if "PERMISSION_DENIED_READ_ONLY" in t_out:
+                        from platodoom.repl import format_permission_denied_banner
+
+                        sys.stdout.write("\n" + format_permission_denied_banner(tool_name=t_name, workflow_mode=getattr(session, "workflow_mode", "plan")) + "\n")
+                        sys.stdout.flush()
+                    else:
+                        lines_count = len(t_out.splitlines())
+                        chars_count = len(t_out)
+                        sys.stdout.write(f"  ✔ [result:{t_name}] {lines_count} lines ({chars_count:,} chars)\n")
+                        sys.stdout.flush()
+
+            turn_res = session.run_turn(
+                user_prompt=args.prompt,
+                stream_callback=_cli_stream_cb,
+                use_cache=False if args.no_cache else None,
+                force_refresh=bool(args.force_refresh),
+            )
+            if not args.json and stream_state["in_reasoning"]:
                 sys.stdout.write("\n")
                 sys.stdout.flush()
-        return 0 if turn_res.get("ok", True) else 1
+                stream_state["in_reasoning"] = False
+            if args.json:
+                print(json.dumps(turn_res, indent=2))
+            else:
+                if not turn_res.get("ok", True) and turn_res.get("error"):
+                    print(str(turn_res["error"]), file=sys.stderr)
+                elif stream_state["tokens"] == 0:
+                    print(str(turn_res.get("response") or turn_res.get("output") or ""))
+                else:
+                    sys.stdout.write("\n")
+                    sys.stdout.flush()
+            return 0 if turn_res.get("ok", True) else 1
+        finally:
+            try:
+                if callable(getattr(session, "release_lease", None)):
+                    session.release_lease()
+            except Exception:
+                pass
 
     return run_interactive_repl(session)
 

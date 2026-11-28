@@ -50,9 +50,18 @@ from curation.api_client import (
     probe_colab_qwen_endpoint as _api_probe_colab_qwen_endpoint,
     register_colab_qwen_endpoint as _api_register_colab_qwen_endpoint,
     resolve_colab_endpoint_registry_paths as _api_resolve_colab_endpoint_registry_paths,
+    resolve_expected_model_identifiers,
     resolve_serving_bearer_token,
     route_gpu_for_model_count,
     route_gpu_for_multi_model_agents,
+)
+from platodoom.leases import (
+    acquire_lease,
+    inspect_endpoint_leases,
+    is_pid_alive as _leases_is_pid_alive,
+    mark_endpoint_forced_offline,
+    release_lease,
+    try_claim_idle_gpu_for_switch,
 )
 
 try:
@@ -928,49 +937,7 @@ def probe_colab_qwen_endpoint(
 
 def is_pid_alive(pid: Optional[int]) -> bool:
     """Checks whether a local OS process PID is alive (and not a defunct zombie) without sending a termination signal (FR-3.2)."""
-    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
-        return False
-    if pid == os.getpid():
-        return True
-    try:
-        reaped_pid, _ = os.waitpid(pid, os.WNOHANG)
-        if reaped_pid == pid:
-            return False
-    except (ChildProcessError, OSError):
-        pass
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-
-    proc_stat = Path(f"/proc/{pid}/stat")
-    if proc_stat.is_file():
-        try:
-            stat_txt = proc_stat.read_text(encoding="utf-8", errors="ignore")
-            rparen = stat_txt.rfind(")")
-            if rparen != -1:
-                state_tok = stat_txt[rparen + 1 :].strip().split(" ", 1)[0]
-                if state_tok.upper().startswith("Z"):
-                    return False
-        except OSError:
-            pass
-    elif sys.platform == "darwin":
-        try:
-            ps_res = subprocess.run(
-                ["ps", "-p", str(pid), "-o", "stat="],
-                capture_output=True,
-                text=True,
-                timeout=1.5,
-            )
-            if ps_res.returncode == 0 and ps_res.stdout.strip().upper().startswith("Z"):
-                return False
-        except Exception:
-            pass
-    return True
+    return _leases_is_pid_alive(pid)
 
 
 def resolve_directory_lock_paths(
@@ -1185,30 +1152,81 @@ def is_endpoint_daemon_verified(
         return False
     if record.get("unattended") is True or record.get("orphaned") is True:
         return False
-    raw_pid = record.get("daemon_pid")
-    if isinstance(raw_pid, int) and is_pid_alive(raw_pid):
-        return True
+    for pid_key in ("owned_daemon_pid", "daemon_pid"):
+        raw_pid = record.get(pid_key)
+        if isinstance(raw_pid, int) and is_pid_alive(raw_pid):
+            return True
+    if str(record.get("gpu_role") or "").strip().lower() == "borrower":
+        adopted_pid = record.get("adopted_daemon_pid")
+        if isinstance(adopted_pid, int) and is_pid_alive(adopted_pid):
+            return True
+        ep_url = str(record.get("endpoint_url") or "").strip()
+        if ep_url:
+            try:
+                lease_info = inspect_endpoint_leases(ep_url, viewer_session_slug=session_slug)
+                owner_dpid = lease_info.get("owner_daemon_pid")
+                if isinstance(owner_dpid, int) and is_pid_alive(owner_dpid):
+                    return True
+                if lease_info.get("owner_alive"):
+                    return True
+            except Exception:
+                pass
     return False
+
+
+_SAFE_DAEMON_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_FORBIDDEN_DAEMON_SLUG_SUBSTRS: Tuple[str, ...] = (
+    "minimax",
+    "character_swap",
+    "colab_auth_mock",
+)
 
 
 def terminate_directory_daemon(
     repo_dir: Optional[Path | str] = None,
     timeout_sec: float = 5.0,
     session_slug: Optional[str] = None,
+    daemon_pid_override: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Cleanly terminates ONLY the target directory's or interactive session's Keep-Alive Daemon PID and headless_<slug> browser."""
     project_root = resolve_project_root(repo_dir)
     dir_slug = compute_dir_slug(project_root)
-    effective_slug = str(session_slug).strip() if (session_slug and str(session_slug).strip()) else dir_slug
+    if session_slug is not None:
+        effective_slug = str(session_slug).strip()
+        if not effective_slug:
+            raise ValueError("Cannot terminate daemon with an empty session_slug.")
+    else:
+        effective_slug = str(dir_slug or "").strip()
+        if not effective_slug:
+            raise ValueError("Cannot terminate daemon with an empty effective_slug.")
+
+    if not _SAFE_DAEMON_SLUG_RE.fullmatch(effective_slug):
+        raise ValueError(
+            f"Refusing to terminate daemon for unsafe session_slug {effective_slug!r}: "
+            "must match [A-Za-z0-9][A-Za-z0-9._-]* with no wildcards or path separators."
+        )
+    slug_lower = effective_slug.lower()
+    if any(bad in slug_lower for bad in _FORBIDDEN_DAEMON_SLUG_SUBSTRS):
+        raise ValueError(
+            f"Refusing to terminate non-serving or protected profile target {effective_slug!r}."
+        )
+
     _, pid_path, mirror_pid_path = resolve_directory_lock_paths(project_root, session_slug=session_slug)
 
     rec = read_directory_daemon_pid_record(project_root, session_slug=session_slug)
     reg = read_registered_endpoint(project_root, include_global=False, session_slug=session_slug) or {}
-    pid = (
-        int(rec["pid"])
-        if rec and isinstance(rec.get("pid"), int)
-        else (int(reg["daemon_pid"]) if isinstance(reg.get("daemon_pid"), int) else None)
-    )
+    reg_is_borrower = str(reg.get("gpu_role") or "").strip().lower() == "borrower"
+
+    pid: Optional[int] = None
+    if isinstance(daemon_pid_override, int) and not isinstance(daemon_pid_override, bool) and daemon_pid_override > 1:
+        pid = int(daemon_pid_override)
+    elif rec and isinstance(rec.get("pid"), int):
+        pid = int(rec["pid"])
+    elif isinstance(reg.get("owned_daemon_pid"), int):
+        pid = int(reg["owned_daemon_pid"])
+    elif not reg_is_borrower and isinstance(reg.get("daemon_pid"), int):
+        pid = int(reg["daemon_pid"])
+
     terminated = False
     if pid and pid != os.getpid() and is_pid_alive(pid):
         try:
@@ -1222,17 +1240,24 @@ def terminate_directory_daemon(
         except Exception:
             pass
 
-    profile_dir = Path.home() / ".mcp-colab" / "chrome_profiles" / f"headless_{effective_slug}"
-    try:
-        subprocess.run(
-            ["pkill", "-f", str(profile_dir)],
-            check=False,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=3,
-        )
-    except Exception:
-        pass
+    profiles_root = (Path.home() / ".mcp-colab" / "chrome_profiles").resolve()
+    profile_dir = (profiles_root / f"headless_{effective_slug}").resolve()
+    if (
+        profile_dir.parent == profiles_root
+        and profile_dir.name == f"headless_{effective_slug}"
+        and profile_dir.name != "headless_"
+        and "minimax" not in str(profile_dir).lower()
+    ):
+        try:
+            subprocess.run(
+                ["pkill", "-f", str(profile_dir)],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+            )
+        except Exception:
+            pass
 
     for p in (pid_path, mirror_pid_path):
         try:
@@ -2738,9 +2763,11 @@ def _build_cell2_hardware_code(env_bootstrap: str, expected_tier: str, expected_
         "elif _c2_spec:\n"
         "    _c2_min_floor = max(float(_c2_spec.get('q4_weights_gb', 0.0)) + 2.0, float(_c2_spec.get('min_vram_gb', 0.0)) * 0.90)\n"
         "    if vram_gb > 0 and vram_gb < _c2_min_floor:\n"
+        "        _c2_downgrade_note = f' (Colab silently downgraded from requested {_expected_tier} to {detected_tier})' if (_expected_tier and str(_expected_tier).upper() != str(detected_tier).upper()) else ''\n"
         "        raise RuntimeError(\n"
-        "            f'VRAM mismatch on allocated {accelerator_kind} {gpu_name} ({vram_gb:.2f} GiB {memory_type}, tier={detected_tier}, sm={_sm_label}): '\n"
-        "            f\"model '{_c2_target_model}' requires >= {_c2_min_floor:.2f} GiB physical memory (requested tier={_expected_tier}).\"\n"
+        "            f'VRAM mismatch on allocated {accelerator_kind} {gpu_name} ({vram_gb:.2f} GiB {memory_type}, tier={detected_tier}, sm={_sm_label}){_c2_downgrade_note}: '\n"
+        "            f\"model '{_c2_target_model}' ({float(_c2_spec.get('q4_weights_gb', 0.0)):.1f} GiB Q4 weights) requires >= {_c2_min_floor:.2f} GiB physical memory (requested tier={_expected_tier}). \"\n"
+        "            f'Retry {_expected_tier} allocation or switch to a smaller model (e.g. `/model qwen-14b`, `/model r1-14b`, or `/model qwen-9b`).'\n"
         "        )\n"
         "\n"
         "_c2_raw_prec = str((_c2_spec.get('default_precision_by_gpu') or {}).get(detected_tier) or '').strip().upper()\n"
@@ -4764,15 +4791,17 @@ def discover_warm_colab_endpoints(
     config: Optional[Dict[str, Any]] = None,
     allowed_tiers: Optional[FrozenSet[str]] = None,
     env: Optional[Dict[str, str]] = None,
+    allow_leased_switch: bool = False,
 ) -> Dict[str, Any]:
     """
     Concurrently scans and probes all local endpoint registries (`standby`, `.sandcastle`, `sessions/*`)
-    to reconnect in `< 1.0 s` (`Spec 866 §3.1.1–§3.1.3`, `§4.1`).
+    to reconnect in `< 1.0 s` while respecting active endpoint leases so busy GPUs are never hijacked.
 
     Returns a dictionary with `match_type` in:
     - `"exact_model_loaded"`: Live endpoint already holds `target_model` (or `stack_models`) in memory.
-    - `"compatible_warm_switch"`: Live endpoint holds another model on hardware with sufficient VRAM for `target_model`.
-    - `"none"`: No compatible warm Colab accelerator is reachable.
+    - `"compatible_warm_switch"`: Live idle endpoint (0 other live leases, or `allow_leased_switch=True`)
+      holds another model on hardware with sufficient VRAM for `target_model`.
+    - `"none"`: No compatible unleased warm Colab accelerator is reachable.
     """
     t0 = time.perf_counter()
     cand_paths = resolve_cross_registry_candidate_paths(
@@ -4836,6 +4865,7 @@ def discover_warm_colab_endpoints(
             "probe": None,
             "probed_count": 0,
             "incompatible_live_endpoints": [],
+            "leased_other_endpoints": [],
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
 
@@ -4873,6 +4903,13 @@ def discover_warm_colab_endpoints(
                 continue
 
             if pr.get("online"):
+                lease_info = inspect_endpoint_leases(
+                    cand["endpoint_url"],
+                    viewer_session_slug=exclude_session_slug,
+                    env=env,
+                )
+                if str(lease_info.get("status") or "").lower() == "offline":
+                    continue
                 tok_resolved = resolve_serving_bearer_token(record=cand)
                 eff_tok = None if tok_resolved == "EMPTY" else tok_resolved
                 has_disk_hw = bool(
@@ -4899,6 +4936,12 @@ def discover_warm_colab_endpoints(
                     enriched["gpu_tier"] = cand_tier
                 enriched["vram_total_gb"] = cand_vram
                 enriched["resident_models"] = list(pr.get("models") or [])
+                enriched["_lease_info"] = lease_info
+                enriched["owner_session_slug"] = (
+                    lease_info.get("owner_session_slug")
+                    or cand.get("owner_session_slug")
+                    or cand.get("session_slug")
+                )
                 exact_candidates.append((enriched, pr))
                 # Early-exit immediately when highest-priority candidate (or any exact match) succeeds
                 executor.shutdown(wait=False, cancel_futures=True)
@@ -4909,6 +4952,7 @@ def discover_warm_colab_endpoints(
                     "probe": pr,
                     "probed_count": len(ordered_candidates),
                     "incompatible_live_endpoints": [],
+                    "leased_other_endpoints": [],
                     "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                 }
 
@@ -4921,14 +4965,23 @@ def discover_warm_colab_endpoints(
     finally:
         executor.shutdown(wait=False, cancel_futures=True)
 
-    # Evaluate live model-mismatch endpoints for in-place switch compatibility (Spec 866 §3.1.3)
+    # Evaluate live model-mismatch endpoints for in-place switch compatibility (only unleased idle GPUs unless allow_leased_switch)
     compatible_switches: List[Tuple[Tuple[float, Any], Dict[str, Any], Dict[str, Any], Dict[str, Any]]] = []
     incompatible_live: List[Dict[str, Any]] = []
+    leased_other_endpoints: List[Dict[str, Any]] = []
 
     if mismatch_hits:
         from platodoom.catalog import verify_stack_vram_compatibility, verify_vram_compatibility
 
         for cand, pr in mismatch_hits:
+            lease_info = inspect_endpoint_leases(
+                cand["endpoint_url"],
+                viewer_session_slug=exclude_session_slug,
+                env=env,
+            )
+            if str(lease_info.get("status") or "").lower() == "offline":
+                continue
+
             tok_resolved = resolve_serving_bearer_token(record=cand)
             eff_tok = None if tok_resolved == "EMPTY" else tok_resolved
             has_disk_hw = bool(
@@ -4944,6 +4997,26 @@ def discover_warm_colab_endpoints(
                 else _probe_endpoint_health_metadata(cand["endpoint_url"], eff_tok, timeout_sec=bounded_timeout)
             )
             cand_tier, cand_vram = _extract_candidate_hardware_info(cand, health_meta)
+
+            other_leases = lease_info.get("other_active_leases") or []
+            if (len(other_leases) > 0 or lease_info.get("corrupt")) and not allow_leased_switch:
+                leased_entry = {
+                    "endpoint_url": cand["endpoint_url"],
+                    "gpu_tier": cand_tier,
+                    "vram_total_gb": cand_vram,
+                    "resident_models": list(pr.get("models") or []),
+                    "owner_session_slug": (
+                        lease_info.get("owner_session_slug")
+                        or cand.get("owner_session_slug")
+                        or cand.get("session_slug")
+                    ),
+                    "active_leases": other_leases,
+                    "corrupt": bool(lease_info.get("corrupt")),
+                    "reason": "corrupt_lease_state" if lease_info.get("corrupt") else "leased_by_other_session",
+                }
+                leased_other_endpoints.append(leased_entry)
+                incompatible_live.append(leased_entry)
+                continue
 
             if allowed_tiers is not None and (cand_tier not in allowed_tiers):
                 incompatible_live.append({"endpoint_url": cand["endpoint_url"], "gpu_tier": cand_tier, "reason": "tier_not_allowed"})
@@ -4975,6 +5048,12 @@ def discover_warm_colab_endpoints(
                 enriched["gpu_tier"] = resolved_tier
                 enriched["vram_total_gb"] = cand_vram
                 enriched["resident_models"] = list(pr.get("models") or [])
+                enriched["_lease_info"] = lease_info
+                enriched["owner_session_slug"] = (
+                    lease_info.get("owner_session_slug")
+                    or cand.get("owner_session_slug")
+                    or cand.get("session_slug")
+                )
                 # Prefer tightest fitting warm GPU tier first so large GPUs aren't evicted when T4 fits, then registry priority
                 rank_key = (float(cand_vram), cand["_priority_key"])
                 compatible_switches.append((rank_key, enriched, compat, pr))
@@ -4999,6 +5078,7 @@ def discover_warm_colab_endpoints(
             "probe": best_probe,
             "probed_count": len(ordered_candidates),
             "incompatible_live_endpoints": incompatible_live,
+            "leased_other_endpoints": leased_other_endpoints,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
 
@@ -5009,6 +5089,7 @@ def discover_warm_colab_endpoints(
         "probe": None,
         "probed_count": len(ordered_candidates),
         "incompatible_live_endpoints": incompatible_live,
+        "leased_other_endpoints": leased_other_endpoints,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }
 
@@ -5182,8 +5263,11 @@ def ensure_colab_serving_endpoint(
     max_wait_sec: Optional[float] = None,
     agent_counts: Optional[Mapping[str, int]] = None,
     model_allocations: Optional[Any] = None,
+    new_gpu: bool = False,
+    force_switch: bool = False,
+    consumer_type: str = "cli",
 ) -> Dict[str, Any]:
-    """Discovers and verifies a per-directory or interactive-session Colab serving endpoint or provisions one via Keep-Alive Daemon (FR-1..FR-7, Spec 866)."""
+    """Discovers and verifies a per-directory or interactive-session Colab serving endpoint or provisions one via Keep-Alive Daemon."""
     project_root = resolve_project_root(repo_dir)
     dir_slug = compute_dir_slug(project_root)
     effective_slug = str(session_slug).strip() if (session_slug and str(session_slug).strip()) else dir_slug
@@ -5194,6 +5278,42 @@ def ensure_colab_serving_endpoint(
         or os.environ.get("SANDCASTLE_VLLM_API_KEY")
         or ""
     ).strip() or None
+
+    def _register_owner_lease_for_record(rec: Dict[str, Any]) -> Dict[str, Any]:
+        ep_u = str(rec.get("endpoint_url") or "").strip()
+        if not ep_u:
+            return rec
+        d_pid = rec.get("owned_daemon_pid") or rec.get("daemon_pid")
+        eff_dpid = int(d_pid) if (isinstance(d_pid, int) and not isinstance(d_pid, bool) and d_pid > 1) else None
+        eff_tier = str(
+            rec.get("gpu_tier")
+            or rec.get("gpu_type")
+            or rec.get("colab_gpu_type")
+            or (gpu_profile or {}).get("gpu_type")
+            or ""
+        ).strip() or None
+        try:
+            acquire_lease(
+                ep_u,
+                session_slug=effective_slug,
+                role="owner",
+                consumer_type=consumer_type,
+                consumer_pid=os.getpid(),
+                model_alias=str(rec.get("active_model") or rec.get("model") or target_model),
+                gpu_tier=eff_tier,
+                daemon_pid=eff_dpid,
+                daemon_session_slug=effective_slug,
+                workspace_dir=project_root,
+            )
+        except Exception:
+            pass
+        enriched = dict(rec)
+        enriched["gpu_role"] = "owner"
+        enriched["owner_session_slug"] = effective_slug
+        enriched["owner_pid"] = os.getpid()
+        enriched["owned_daemon_pid"] = eff_dpid
+        enriched["daemon_session_slug"] = effective_slug
+        return enriched
 
     if gpu_profile is None and (gpu_override or session_slug or model_alias or stack_preset or stack_models or agent_counts is not None or model_allocations is not None):
         gpu_profile = read_gpu_routing_profile(
@@ -5349,10 +5469,10 @@ def ensure_colab_serving_endpoint(
             f"Explicit Colab endpoint {explicit_url} failed health check: {probe.get('error')}"
         )
 
-    # 1. Check local per-directory / session registry
+    # 1. Check local per-directory / session registry (bypassed completely when new_gpu=True)
     existing = (
         None
-        if force_reprovision
+        if (force_reprovision or new_gpu)
         else read_registered_endpoint(project_root, include_global=include_global, session_slug=session_slug)
     )
     requested_gpu_type = str((gpu_profile or {}).get("colab_gpu_type") or "")
@@ -5366,7 +5486,16 @@ def ensure_colab_serving_endpoint(
         and requested_gpu_type != existing_gpu_type
     )
     if tier_mismatch:
-        terminate_directory_daemon(project_root, session_slug=session_slug)
+        existing_is_borrower = str((existing or {}).get("gpu_role") or "").strip().lower() == "borrower"
+        if not existing_is_borrower:
+            existing_ep_u = str((existing or {}).get("endpoint_url") or "").strip()
+            existing_leases = (
+                inspect_endpoint_leases(existing_ep_u, viewer_session_slug=effective_slug)
+                if existing_ep_u
+                else {}
+            )
+            if not (existing_leases.get("other_active_leases") or []):
+                terminate_directory_daemon(project_root, session_slug=session_slug)
         existing = None
 
     unattended_rejection_reason: Optional[str] = None
@@ -5374,93 +5503,118 @@ def ensure_colab_serving_endpoint(
 
     if existing and existing.get("endpoint_url"):
         cand_url = str(existing["endpoint_url"])
-        tok = effective_bearer or existing.get("bearer_token") or existing.get("auth_token")
-        probe = probe_colab_qwen_endpoint(
-            cand_url,
-            api_key=str(tok) if tok else None,
-            bearer_token=str(tok) if tok else None,
-            expected_model=probe_expected_model,
-            timeout_sec=min(timeout_sec, 5.0),
-            verify_inference=verify_inference,
-        )
-        daemon_ok = (not verify_daemon_liveness) or (existing.get("source") == "env") or is_endpoint_daemon_verified(
-            existing, project_root, session_slug=session_slug
-        )
-        if not probe["online"] and probe_expected_model and probe.get("model_mismatch") and daemon_ok:
-            if resolved_stack_specs is not None:
-                sw_ok, sw_err = _attempt_inplace_endpoint_stack_load(
-                    cand_url,
-                    resolved_all_specs or resolved_stack_specs,
-                    stack_preset=eff_stack_preset,
-                    bearer_token=str(tok) if tok else None,
-                    agent_counts=resolved_ag_counts,
-                )
-            else:
-                sw_ok, sw_err = _attempt_inplace_endpoint_model_switch(
-                    cand_url,
-                    str(model_alias),
-                    bearer_token=str(tok) if tok else None,
-                )
-            if sw_ok:
-                probe = probe_colab_qwen_endpoint(
-                    cand_url,
-                    api_key=str(tok) if tok else None,
-                    bearer_token=str(tok) if tok else None,
-                    expected_model=probe_expected_model,
-                    timeout_sec=min(timeout_sec, 5.0),
-                    verify_inference=verify_inference,
-                )
-            else:
-                if auto_provision:
-                    terminate_directory_daemon(project_root, session_slug=session_slug)
+        cand_lease_info = inspect_endpoint_leases(cand_url, viewer_session_slug=effective_slug)
+        if str(cand_lease_info.get("status") or "").lower() == "offline":
+            existing_was_unreachable = True
+            existing = None
+        else:
+            tok = effective_bearer or existing.get("bearer_token") or existing.get("auth_token")
+            probe = probe_colab_qwen_endpoint(
+                cand_url,
+                api_key=str(tok) if tok else None,
+                bearer_token=str(tok) if tok else None,
+                expected_model=probe_expected_model,
+                timeout_sec=min(timeout_sec, 5.0),
+                verify_inference=verify_inference,
+            )
+            daemon_ok = (not verify_daemon_liveness) or (existing.get("source") == "env") or is_endpoint_daemon_verified(
+                existing, project_root, session_slug=session_slug
+            )
+            if not probe["online"] and probe_expected_model and probe.get("model_mismatch") and daemon_ok:
+                other_active = cand_lease_info.get("other_active_leases") or []
+                if (len(other_active) > 0 or cand_lease_info.get("corrupt")) and not force_switch:
+                    holders_txt = ", ".join(
+                        str(e.get("session_slug") or e.get("lease_id") or "unknown") for e in other_active
+                    ) or "corrupt lease state"
+                    print(
+                        f"[platodoom] Existing endpoint {cand_url} is actively leased by {holders_txt}; "
+                        f"refusing in-place model switch to '{target_model}' and provisioning an isolated GPU.",
+                        file=sys.stderr,
+                    )
+                    if not auto_provision:
+                        unattended_rejection_reason = (
+                            f"Active endpoint {cand_url} is actively leased by {holders_txt}; "
+                            f"refusing in-place model switch to '{probe_expected_model}'."
+                        )
+                    else:
+                        existing = None
+                else:
+                    if resolved_stack_specs is not None:
+                        sw_ok, sw_err = _attempt_inplace_endpoint_stack_load(
+                            cand_url,
+                            resolved_all_specs or resolved_stack_specs,
+                            stack_preset=eff_stack_preset,
+                            bearer_token=str(tok) if tok else None,
+                            agent_counts=resolved_ag_counts,
+                        )
+                    else:
+                        sw_ok, sw_err = _attempt_inplace_endpoint_model_switch(
+                            cand_url,
+                            str(model_alias),
+                            bearer_token=str(tok) if tok else None,
+                        )
+                    if sw_ok:
+                        probe = probe_colab_qwen_endpoint(
+                            cand_url,
+                            api_key=str(tok) if tok else None,
+                            bearer_token=str(tok) if tok else None,
+                            expected_model=probe_expected_model,
+                            timeout_sec=min(timeout_sec, 5.0),
+                            verify_inference=verify_inference,
+                        )
+                    else:
+                        if auto_provision:
+                            if str(existing.get("gpu_role") or "").strip().lower() != "borrower":
+                                terminate_directory_daemon(project_root, session_slug=session_slug)
+                        else:
+                            unattended_rejection_reason = (
+                                f"Active endpoint {cand_url} is serving {probe.get('models')} instead of '{probe_expected_model}', "
+                                f"and in-place switch failed ({sw_err})."
+                            )
+            if existing is not None and probe["online"]:
+                # Enforce FR-7.1: Never adopt an unattended tunnel URL without a verified live daemon_pid
+                if daemon_ok:
+                    record = register_colab_qwen_endpoint(
+                        cand_url,
+                        metadata={
+                            **(existing if isinstance(existing, dict) else {}),
+                            "latency_ms": probe["latency_ms"],
+                            "inference_verified": bool(probe.get("inference_verified", True)),
+                            "served_models": probe["models"],
+                            **({"active_model": model_alias} if model_alias else {}),
+                            "message": f"Connected ({probe['latency_ms']}ms) — Serving {target_model}",
+                            **_extract_live_probe_model_metadata(probe, target_model),
+                        },
+                        repo_dir=project_root,
+                        include_global=include_global,
+                        session_slug=session_slug,
+                    )
+                    _maybe_sync_standby_small_endpoint(record, project_root=project_root, force_sync=sync_standby)
+                    return record
                 else:
                     unattended_rejection_reason = (
-                        f"Active endpoint {cand_url} is serving {probe.get('models')} instead of '{probe_expected_model}', "
-                        f"and in-place switch failed ({sw_err})."
+                        f"Unattended tunnel rejected (FR-7.1): endpoint {cand_url} has no verified live Keep-Alive Daemon PID."
                     )
-        if probe["online"]:
-            # Enforce FR-7.1: Never adopt an unattended tunnel URL without a verified live daemon_pid
-            if daemon_ok:
-                record = register_colab_qwen_endpoint(
-                    cand_url,
-                    metadata={
-                        **(existing if isinstance(existing, dict) else {}),
-                        "latency_ms": probe["latency_ms"],
-                        "inference_verified": bool(probe.get("inference_verified", True)),
-                        "served_models": probe["models"],
-                        **({"active_model": model_alias} if model_alias else {}),
-                        "message": f"Connected ({probe['latency_ms']}ms) — Serving {target_model}",
-                        **_extract_live_probe_model_metadata(probe, target_model),
-                    },
-                    repo_dir=project_root,
-                    include_global=include_global,
-                    session_slug=session_slug,
-                )
-                _maybe_sync_standby_small_endpoint(record, project_root=project_root, force_sync=sync_standby)
-                return record
-            else:
-                unattended_rejection_reason = (
-                    f"Unattended tunnel rejected (FR-7.1): endpoint {cand_url} has no verified live Keep-Alive Daemon PID."
-                )
+                    mark_endpoint_offline(
+                        repo_dir=project_root,
+                        reason=unattended_rejection_reason,
+                        include_global=include_global,
+                        session_slug=session_slug,
+                    )
+            elif existing is not None and not is_directory_daemon_alive(project_root, session_slug=session_slug):
+                existing_was_unreachable = bool(not probe.get("model_mismatch") and unattended_rejection_reason is None)
                 mark_endpoint_offline(
                     repo_dir=project_root,
-                    reason=unattended_rejection_reason,
+                    reason=str(unattended_rejection_reason or probe.get("error") or "unreachable"),
                     include_global=include_global,
                     session_slug=session_slug,
                 )
-        elif not is_directory_daemon_alive(project_root, session_slug=session_slug):
-            existing_was_unreachable = bool(not probe.get("model_mismatch") and unattended_rejection_reason is None)
-            mark_endpoint_offline(
-                repo_dir=project_root,
-                reason=str(unattended_rejection_reason or probe.get("error") or "unreachable"),
-                include_global=include_global,
-                session_slug=session_slug,
-            )
 
-    # 1b. Cross-Registry Warm Endpoint Discovery (< 1.0 s exact attach & compatible warm switch, Spec 866 §3.1)
+    # 1b. Cross-Registry Warm Endpoint Discovery (< 1.0 s exact attach & safe idle switch; bypassed when new_gpu=True)
     if (
         (not existing or not str(existing.get("endpoint_url") or "").strip() or existing_was_unreachable)
         and not force_reprovision
+        and not new_gpu
         and unattended_rejection_reason is None
         and allow_cross_registry_warm
     ):
@@ -5471,20 +5625,40 @@ def ensure_colab_serving_endpoint(
             required_gpu_tier=(gpu_override if explicit_gpu_requested else None),
             stack_models=resolved_stack_specs,
             probe_timeout_sec=min(3.5, max(0.5, float(timeout_sec))),
+            allow_leased_switch=force_switch,
         )
         warm_match = warm_res.get("match_type")
         warm_cand = warm_res.get("candidate")
         warm_probe = warm_res.get("probe") or {}
+        leased_others = warm_res.get("leased_other_endpoints") or []
+        if leased_others and warm_match == "none":
+            first_l = leased_others[0]
+            l_models = ", ".join(first_l.get("resident_models") or ["unknown"])
+            l_holders = ", ".join(
+                str(e.get("session_slug") or e.get("lease_id") or "unknown")
+                for e in (first_l.get("active_leases") or [])
+            ) or str(first_l.get("owner_session_slug") or "active session")
+            print(
+                f"[platodoom] Existing warm GPU ({l_models} on {first_l.get('gpu_tier') or 'GPU'}) is actively leased "
+                f"by {l_holders}; leaving it untouched and provisioning an isolated GPU for '{target_model}'.",
+                file=sys.stderr,
+            )
 
         if warm_match == "exact_model_loaded" and isinstance(warm_cand, dict) and warm_cand.get("endpoint_url"):
             adopted_url = str(warm_cand["endpoint_url"])
             adopted_tok = resolve_serving_bearer_token(record=warm_cand)
             eff_adopted_tok = adopted_tok if adopted_tok != "EMPTY" else effective_bearer
-            raw_cand_pid = warm_cand.get("daemon_pid")
-            eff_pid = (
+            lease_meta = warm_cand.get("_lease_info") if isinstance(warm_cand.get("_lease_info"), dict) else {}
+            owner_slug = (
+                lease_meta.get("owner_session_slug")
+                or warm_cand.get("owner_session_slug")
+                or warm_cand.get("session_slug")
+            )
+            raw_cand_pid = lease_meta.get("owner_daemon_pid") or warm_cand.get("owned_daemon_pid") or warm_cand.get("daemon_pid")
+            adopted_live_pid = (
                 int(raw_cand_pid)
                 if isinstance(raw_cand_pid, int) and is_pid_alive(raw_cand_pid)
-                else os.getpid()
+                else None
             )
             adopted_tier = str(
                 warm_cand.get("gpu_tier")
@@ -5493,74 +5667,134 @@ def ensure_colab_serving_endpoint(
                 or effective_gpu_override
                 or "T4"
             )
-            adopted_rec = register_colab_qwen_endpoint(
+            lease_acq = acquire_lease(
                 adopted_url,
-                metadata={
-                    "latency_ms": warm_probe.get("latency_ms", 0.0),
-                    "inference_verified": bool(warm_probe.get("inference_verified", False)),
-                    "served_models": warm_probe.get("models") or warm_cand.get("resident_models") or [target_model],
-                    "resident_models": warm_probe.get("models") or warm_cand.get("resident_models") or [target_model],
-                    "daemon_pid": eff_pid,
-                    "gpu_tier": adopted_tier,
-                    "gpu_type": adopted_tier,
-                    "colab_gpu_type": adopted_tier,
-                    "vram_total_gb": warm_cand.get("vram_total_gb", 15.8),
-                    "adopted_from_registry": warm_cand.get("_registry_source"),
-                    **({"bearer_token": eff_adopted_tok} if eff_adopted_tok else {}),
-                    "active_model": target_model,
-                    **({"stack_preset": eff_stack_preset} if eff_stack_preset else {}),
-                    "message": f"Warm-attached ({warm_probe.get('latency_ms', 0.0)}ms) — Serving {target_model}",
-                    **_extract_live_probe_model_metadata(warm_probe, target_model),
-                },
-                repo_dir=project_root,
-                include_global=include_global,
-                session_slug=session_slug,
+                session_slug=effective_slug,
+                role="borrower",
+                consumer_type=consumer_type,
+                consumer_pid=os.getpid(),
+                model_alias=target_model,
+                gpu_tier=adopted_tier,
             )
-            _maybe_sync_standby_small_endpoint(adopted_rec, project_root=project_root, force_sync=sync_standby)
-            return adopted_rec
+            if lease_acq.get("ok"):
+                adopted_rec = register_colab_qwen_endpoint(
+                    adopted_url,
+                    metadata={
+                        "latency_ms": warm_probe.get("latency_ms", 0.0),
+                        "inference_verified": bool(warm_probe.get("inference_verified", False)),
+                        "served_models": warm_probe.get("models") or warm_cand.get("resident_models") or [target_model],
+                        "resident_models": warm_probe.get("models") or warm_cand.get("resident_models") or [target_model],
+                        "gpu_role": "borrower",
+                        "owner_session_slug": owner_slug,
+                        "daemon_session_slug": lease_meta.get("daemon_session_slug") or owner_slug,
+                        "owned_daemon_pid": None,
+                        "daemon_pid": None,
+                        "adopted_daemon_pid": adopted_live_pid,
+                        "gpu_tier": adopted_tier,
+                        "gpu_type": adopted_tier,
+                        "colab_gpu_type": adopted_tier,
+                        "vram_total_gb": warm_cand.get("vram_total_gb", 15.8),
+                        "adopted_from_registry": warm_cand.get("_registry_source"),
+                        "warm_attached": True,
+                        **({"bearer_token": eff_adopted_tok} if eff_adopted_tok else {}),
+                        "active_model": target_model,
+                        **({"stack_preset": eff_stack_preset} if eff_stack_preset else {}),
+                        "message": f"Warm-attached as borrower ({warm_probe.get('latency_ms', 0.0)}ms) — Serving {target_model}",
+                        **_extract_live_probe_model_metadata(warm_probe, target_model),
+                    },
+                    repo_dir=project_root,
+                    include_global=include_global,
+                    session_slug=session_slug,
+                )
+                _maybe_sync_standby_small_endpoint(adopted_rec, project_root=project_root, force_sync=sync_standby)
+                return adopted_rec
 
         if warm_match == "compatible_warm_switch" and isinstance(warm_cand, dict) and warm_cand.get("endpoint_url"):
             adopted_url = str(warm_cand["endpoint_url"])
             adopted_tok = resolve_serving_bearer_token(record=warm_cand)
             eff_adopted_tok = adopted_tok if adopted_tok != "EMPTY" else effective_bearer
             cand_vram = warm_cand.get("vram_total_gb")
-            if resolved_stack_specs is not None:
-                sw_ok, _sw_err = _attempt_inplace_endpoint_stack_load(
+            adopted_tier = str(
+                warm_cand.get("gpu_tier")
+                or warm_cand.get("gpu_type")
+                or warm_cand.get("colab_gpu_type")
+                or effective_gpu_override
+                or "T4"
+            )
+            claim_ok = True
+            claimed_by_us = False
+            claim_role = "borrower"
+            claim_owner_slug = (
+                (warm_cand.get("_lease_info") or {}).get("owner_session_slug")
+                or warm_cand.get("owner_session_slug")
+                or warm_cand.get("session_slug")
+            )
+            if not force_switch:
+                claim_res = try_claim_idle_gpu_for_switch(
                     adopted_url,
-                    resolved_all_specs or resolved_stack_specs,
-                    stack_preset=eff_stack_preset,
-                    bearer_token=eff_adopted_tok,
-                    agent_counts=resolved_ag_counts,
+                    claimant_session_slug=effective_slug,
+                    target_model=target_model,
+                    consumer_type=consumer_type,
+                    consumer_pid=os.getpid(),
+                    gpu_tier=adopted_tier,
                 )
-            else:
-                sw_ok, _sw_err = _attempt_inplace_endpoint_model_switch(
-                    adopted_url,
-                    target_model,
-                    bearer_token=eff_adopted_tok,
-                    available_vram_gb=float(cand_vram) if cand_vram is not None else None,
-                )
-            if sw_ok:
-                post_sw_probe = probe_colab_qwen_endpoint(
-                    adopted_url,
-                    api_key=eff_adopted_tok,
-                    bearer_token=eff_adopted_tok,
-                    expected_model=probe_expected_model,
-                    timeout_sec=min(timeout_sec, 5.0),
-                    verify_inference=verify_inference,
-                )
-                if post_sw_probe.get("online"):
-                    raw_cand_pid = warm_cand.get("daemon_pid")
-                    eff_pid = (
+                claim_ok = bool(claim_res.get("claimed"))
+                claimed_by_us = claim_ok
+                if claim_ok:
+                    claim_role = str(claim_res.get("role") or "borrower")
+                    claim_owner_slug = claim_res.get("owner_session_slug") or claim_owner_slug
+                else:
+                    print(
+                        f"[platodoom] Warm GPU {adopted_url} was claimed by another active session "
+                        f"({claim_res.get('reason')}); leaving it untouched and provisioning an isolated GPU for '{target_model}'.",
+                        file=sys.stderr,
+                    )
+
+            if claim_ok:
+                if resolved_stack_specs is not None:
+                    sw_ok, _sw_err = _attempt_inplace_endpoint_stack_load(
+                        adopted_url,
+                        resolved_all_specs or resolved_stack_specs,
+                        stack_preset=eff_stack_preset,
+                        bearer_token=eff_adopted_tok,
+                        agent_counts=resolved_ag_counts,
+                    )
+                else:
+                    sw_ok, _sw_err = _attempt_inplace_endpoint_model_switch(
+                        adopted_url,
+                        target_model,
+                        bearer_token=eff_adopted_tok,
+                        available_vram_gb=float(cand_vram) if cand_vram is not None else None,
+                    )
+                post_sw_online = False
+                post_sw_probe: Dict[str, Any] = {}
+                if sw_ok:
+                    post_sw_probe = probe_colab_qwen_endpoint(
+                        adopted_url,
+                        api_key=eff_adopted_tok,
+                        bearer_token=eff_adopted_tok,
+                        expected_model=probe_expected_model,
+                        timeout_sec=min(timeout_sec, 5.0),
+                        verify_inference=verify_inference,
+                    )
+                    post_sw_online = bool(post_sw_probe.get("online"))
+                if post_sw_online:
+                    if not claimed_by_us:
+                        acquire_lease(
+                            adopted_url,
+                            session_slug=effective_slug,
+                            role=claim_role,
+                            consumer_type=consumer_type,
+                            consumer_pid=os.getpid(),
+                            model_alias=target_model,
+                            gpu_tier=adopted_tier,
+                        )
+                    lease_meta = warm_cand.get("_lease_info") if isinstance(warm_cand.get("_lease_info"), dict) else {}
+                    raw_cand_pid = lease_meta.get("owner_daemon_pid") or warm_cand.get("owned_daemon_pid") or warm_cand.get("daemon_pid")
+                    adopted_live_pid = (
                         int(raw_cand_pid)
                         if isinstance(raw_cand_pid, int) and is_pid_alive(raw_cand_pid)
-                        else os.getpid()
-                    )
-                    adopted_tier = str(
-                        warm_cand.get("gpu_tier")
-                        or warm_cand.get("gpu_type")
-                        or warm_cand.get("colab_gpu_type")
-                        or effective_gpu_override
-                        or "T4"
+                        else None
                     )
                     switched_rec = register_colab_qwen_endpoint(
                         adopted_url,
@@ -5569,12 +5803,18 @@ def ensure_colab_serving_endpoint(
                             "inference_verified": bool(post_sw_probe.get("inference_verified", False)),
                             "served_models": post_sw_probe.get("models") or [target_model],
                             "resident_models": post_sw_probe.get("models") or [target_model],
-                            "daemon_pid": eff_pid,
+                            "gpu_role": claim_role,
+                            "owner_session_slug": claim_owner_slug,
+                            "daemon_session_slug": lease_meta.get("daemon_session_slug") or claim_owner_slug,
+                            "owned_daemon_pid": None,
+                            "daemon_pid": None,
+                            "adopted_daemon_pid": adopted_live_pid,
                             "gpu_tier": adopted_tier,
                             "gpu_type": adopted_tier,
                             "colab_gpu_type": adopted_tier,
                             "vram_total_gb": cand_vram if cand_vram is not None else 15.8,
                             "adopted_from_registry": warm_cand.get("_registry_source"),
+                            "warm_attached": True,
                             "warm_switched": True,
                             **({"bearer_token": eff_adopted_tok} if eff_adopted_tok else {}),
                             "active_model": target_model,
@@ -5588,9 +5828,15 @@ def ensure_colab_serving_endpoint(
                     )
                     _maybe_sync_standby_small_endpoint(switched_rec, project_root=project_root, force_sync=sync_standby)
                     return switched_rec
+                elif claimed_by_us:
+                    release_lease(adopted_url, session_slug=effective_slug)
 
-    # 2. Check per-directory GCS endpoint registry
-    gcs_rec = fetch_gcs_published_endpoint(project_root, include_global=include_global, session_slug=session_slug)
+    # 2. Check per-directory GCS endpoint registry (bypassed when new_gpu=True)
+    gcs_rec = (
+        None
+        if new_gpu
+        else fetch_gcs_published_endpoint(project_root, include_global=include_global, session_slug=session_slug)
+    )
     if gcs_rec and gcs_rec.get("endpoint_url") and not tier_mismatch:
         gcs_url = str(gcs_rec["endpoint_url"])
         tok = effective_bearer or gcs_rec.get("bearer_token") or gcs_rec.get("auth_token")
@@ -5681,12 +5927,18 @@ def ensure_colab_serving_endpoint(
                     url,
                     metadata={
                         **meta,
+                        "gpu_role": "owner",
+                        "owner_session_slug": effective_slug,
+                        "owner_pid": os.getpid(),
+                        "owned_daemon_pid": meta.get("daemon_pid"),
+                        "daemon_session_slug": effective_slug,
                         **_extract_live_probe_model_metadata(probe, target_model),
                     },
                     repo_dir=project_root,
                     include_global=include_global,
                     session_slug=session_slug,
                 )
+                reg_rec = _register_owner_lease_for_record(reg_rec)
                 _maybe_sync_standby_small_endpoint(reg_rec, project_root=project_root, force_sync=sync_standby)
                 return reg_rec
 
@@ -5707,6 +5959,11 @@ def ensure_colab_serving_endpoint(
                     url,
                     metadata={
                         "daemon_pid": os.getpid(),
+                        "owned_daemon_pid": os.getpid(),
+                        "gpu_role": "owner",
+                        "owner_session_slug": effective_slug,
+                        "owner_pid": os.getpid(),
+                        "daemon_session_slug": effective_slug,
                         **({"gpu_tier": effective_gpu_override} if effective_gpu_override else {}),
                         **({"active_model": target_model} if target_model else {}),
                         **({"bearer_token": effective_bearer} if effective_bearer else {}),
@@ -5716,11 +5973,12 @@ def ensure_colab_serving_endpoint(
                     include_global=include_global,
                     session_slug=session_slug,
                 )
+                reg_rec = _register_owner_lease_for_record(reg_rec)
                 _maybe_sync_standby_small_endpoint(reg_rec, project_root=project_root, force_sync=sync_standby)
                 return reg_rec
 
     # 4. If a live Keep-Alive Daemon is already running for this directory/session, attach as follower (FR-3.4)
-    if is_directory_daemon_alive(project_root, session_slug=session_slug):
+    if not new_gpu and is_directory_daemon_alive(project_root, session_slug=session_slug):
         waited_rec = wait_for_directory_daemon_endpoint(
             repo_dir=project_root,
             gpu_profile=gpu_profile,
@@ -5730,6 +5988,7 @@ def ensure_colab_serving_endpoint(
             model_alias=model_alias,
             bearer_token=effective_bearer,
         )
+        waited_rec = _register_owner_lease_for_record(waited_rec)
         _maybe_sync_standby_small_endpoint(waited_rec, project_root=project_root, force_sync=sync_standby)
         return waited_rec
 
@@ -5780,6 +6039,7 @@ def ensure_colab_serving_endpoint(
                     headless_kwargs["local_notebook_path"] = local_nb_fallback
                 headless_rec = run_headless_colab_session(**headless_kwargs)
                 if headless_rec and headless_rec.get("endpoint_url"):
+                    headless_rec = _register_owner_lease_for_record(headless_rec)
                     enriched_headless = {
                         **(gpu_profile or {}),
                         **headless_rec,
@@ -5789,7 +6049,7 @@ def ensure_colab_serving_endpoint(
                     _maybe_sync_standby_small_endpoint(enriched_headless, project_root=project_root, force_sync=sync_standby)
                     return headless_rec
         else:
-            spawn_directory_keepalive_daemon(
+            spawned_pid = spawn_directory_keepalive_daemon(
                 repo_dir=project_root,
                 gpu_profile=gpu_profile,
                 session_slug=session_slug,
@@ -5811,6 +6071,9 @@ def ensure_colab_serving_endpoint(
                 model_alias=model_alias,
                 bearer_token=effective_bearer,
             )
+            if isinstance(waited_rec, dict) and not waited_rec.get("owned_daemon_pid"):
+                waited_rec["owned_daemon_pid"] = waited_rec.get("daemon_pid") or spawned_pid
+            waited_rec = _register_owner_lease_for_record(waited_rec)
             _maybe_sync_standby_small_endpoint(waited_rec, project_root=project_root, force_sync=sync_standby)
             return waited_rec
 
@@ -5864,6 +6127,8 @@ def main() -> int:
     parser.add_argument("--no-vision", dest="enable_vision", action="store_false", help="Explicitly disable multimodal Vision (force --language-model-only)")
     parser.add_argument("--sync-notebook", action="store_true", help="Sync the updated serving notebook to Google Drive and print its Colab URL")
     parser.add_argument("--switch-model", action="store_true", help="Hot-swap the currently registered live Colab server to --model-alias (and optional --vision / --no-vision)")
+    parser.add_argument("--new-gpu", "--dedicated-gpu", dest="new_gpu", action="store_true", help="Bypass warm GPU reuse/switching and provision a dedicated isolated GPU")
+    parser.add_argument("--force-switch", dest="force_switch", action="store_true", help="Explicitly override active-lease switch protection")
     parser.add_argument("--repo-dir", type=str, default=str(REPO_ROOT), help="Target repository directory")
     args, _unknown = parser.parse_known_args()
 
@@ -6142,6 +6407,8 @@ def main() -> int:
             stack_models=gpu_profile.get("stack_models") if isinstance(gpu_profile.get("stack_models"), list) else None,
             agent_counts=parsed_agent_counts or (gpu_profile.get("agent_counts") if isinstance(gpu_profile.get("agent_counts"), dict) else None),
             model_allocations=parsed_models_agents,
+            new_gpu=bool(args.new_gpu),
+            force_switch=bool(args.force_switch),
         )
         print(json.dumps({"ok": True, "endpoint": rec, "gpu_routing": gpu_profile}))
         return 0

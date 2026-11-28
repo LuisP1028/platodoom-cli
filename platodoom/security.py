@@ -32,6 +32,10 @@ DEFAULT_SECRET_PATH_PATTERNS: Tuple[str, ...] = (
     "*/.mcp-colab/credentials.json",
     "*/.platodoom/config.json",
     "*/.platodoom/auth/*",
+    "*/.platodoom/films_google_token.json",
+    "*/.platodoom/films_drive_folders.json",
+    "*/.platodoom/films/*",
+    "*films_google_token*.json",
     "*/.platodoom/sessions/*/endpoint.json",
     "*/.sandcastle/colab_qwen_endpoint.json",
     "*/colab_qwen_endpoint.json",
@@ -50,6 +54,11 @@ SECRET_ENDPOINT_KEYS: Tuple[str, ...] = (
     "hf_token",
     "ngrok_authtoken",
     "ngrok_token",
+    "client_secret",
+    "oauth_client_secret",
+    "gemini_api_key",
+    "access_token",
+    "refresh_token",
     "headers",
     "authorization",
 )
@@ -191,6 +200,7 @@ _SECRET_BASENAMES = {
     "secring.gpg",
     "credentials.json",
     "token.json",
+    "films_google_token.json",
 }
 
 _SECRET_EXTENSIONS = {

@@ -24,7 +24,7 @@ export const BUILTIN_MODEL_CATALOG = {
     hf_repo_id: "Qwen/Qwen3.8-27B",
     quantized_hf_repo_id: "cyankiwi/Qwen3.8-27B-AWQ-INT4",
     preferred_gpu: "A100",
-    min_vram_gb: 19.0,
+    min_vram_gb: 28.0,
     template_family: "qwen3_chatml",
   },
   "qwen-9b": {
@@ -48,7 +48,7 @@ export const BUILTIN_MODEL_CATALOG = {
     hf_repo_id: "Qwen/Qwen3.5-27B",
     quantized_hf_repo_id: "cyankiwi/Qwen3.5-27B-AWQ-4bit",
     preferred_gpu: "A100",
-    min_vram_gb: 19.0,
+    min_vram_gb: 28.0,
     template_family: "qwen3_chatml",
   },
   "qwen-35b-moe": {

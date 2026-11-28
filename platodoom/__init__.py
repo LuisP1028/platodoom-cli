@@ -122,6 +122,20 @@ _LAZY_EXPORT_MAP = {
     "compute_bundle_digest": ("platodoom.bundle", "compute_bundle_digest"),
     "bootstrap_directory_platodoom_runtime": ("platodoom.bundle", "bootstrap_directory_platodoom_runtime"),
     "sync_global_platodoom_template": ("platodoom.bundle", "sync_global_platodoom_template"),
+    # /films Localhost Reference Uploader GUI & Google Drive Studio
+    "ensure_films_server": ("platodoom.films", "ensure_films_server"),
+    "get_films_status": ("platodoom.films", "get_films_status"),
+    "stop_films_server": ("platodoom.films", "stop_films_server"),
+    "run_films_cli": ("platodoom.films", "run_films_cli"),
+    # Multi-GPU Ownership & Active-Lease Coordination Registry
+    "acquire_lease": ("platodoom.leases", "acquire_lease"),
+    "try_claim_idle_gpu_for_switch": ("platodoom.leases", "try_claim_idle_gpu_for_switch"),
+    "release_lease": ("platodoom.leases", "release_lease"),
+    "heartbeat_lease": ("platodoom.leases", "heartbeat_lease"),
+    "rebind_session_lease": ("platodoom.leases", "rebind_session_lease"),
+    "inspect_endpoint_leases": ("platodoom.leases", "inspect_endpoint_leases"),
+    "mark_endpoint_forced_offline": ("platodoom.leases", "mark_endpoint_forced_offline"),
+    "list_all_endpoint_leases": ("platodoom.leases", "list_all_endpoint_leases"),
 }
 
 __all__ = ["__version__", *list(_LAZY_EXPORT_MAP.keys())]
