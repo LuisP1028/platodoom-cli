@@ -6839,15 +6839,15 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       const slot = idx + 1;
       const k = r.kind || "prop";
       if (k === "person") {{
-        sdLines.push(`<Subject ${{slot}}> is the person in <Picture ${{slot}}>, maintaining their exact face, build, and outfit. Do not carry over the background of <Picture ${{slot}}>.`);
-        retLines.push(`<Subject ${{slot}}> (appears in [Shot 1]): fully_preserved - exact appearance, face, and clothing from <Picture ${{slot}}> are retained; the background of <Picture ${{slot}}> is discarded.`);
+        sdLines.push(`<Subject ${{slot}}> is the person in <Picture ${{slot}}>.`);
+        retLines.push(`<Subject ${{slot}}> (appears in [Shot 1]): fully_preserved.`);
       }} else if (k === "set") {{
-        sdLines.push(`<Subject ${{slot}}> is the location environment in <Picture ${{slot}}>.`);
-        retLines.push(`<Subject ${{slot}}> (appears in [Shot 1]): partially_preserved - key spatial layout, lighting, and environment details from <Picture ${{slot}}> are retained.`);
+        sdLines.push(`<Subject ${{slot}}> is the environment in <Picture ${{slot}}>.`);
+        retLines.push(`<Subject ${{slot}}> (appears in [Shot 1]): partially_preserved.`);
       }} else {{
         const lbl = r.asset_label || r.label || String(r.drive_name || "object").replace(/\\.[^.]+$/, "").replace(/[_-]+/g, " ");
-        sdLines.push(`<Subject ${{slot}}> is the ${{k}} (${{lbl}}) in <Picture ${{slot}}>, maintaining its exact shape, materials, and proportions. Do not carry over the background of <Picture ${{slot}}>.`);
-        retLines.push(`<Subject ${{slot}}> (appears in [Shot 1]): fully_preserved - exact ${{k}} shape, materials, and proportions from <Picture ${{slot}}> are retained; the background of <Picture ${{slot}}> is discarded.`);
+        sdLines.push(`<Subject ${{slot}}> is the ${{k}} (${{lbl}}) in <Picture ${{slot}}>.`);
+        retLines.push(`<Subject ${{slot}}> (appears in [Shot 1]): fully_preserved.`);
       }}
     }});
     clip.prompt = [

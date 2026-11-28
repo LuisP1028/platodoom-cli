@@ -1402,27 +1402,15 @@ def format_ref2va_prompt(
         slot = int(ref.get("picture_slot") or idx)
         kind = _norm_kind(ref)
         if kind == "person":
-            subj_def_lines.append(
-                f"<Subject {slot}> is the person in <Picture {slot}>, maintaining their exact face, build, and outfit. Do not carry over the background of <Picture {slot}>."
-            )
-            retention_lines.append(
-                f"<Subject {slot}> (appears in {shot_list_str}): fully_preserved - exact appearance, face, and clothing from <Picture {slot}> are retained; the background of <Picture {slot}> is discarded."
-            )
+            subj_def_lines.append(f"<Subject {slot}> is the person in <Picture {slot}>.")
+            retention_lines.append(f"<Subject {slot}> (appears in {shot_list_str}): fully_preserved.")
         elif kind in ("weapon", "prop", "vehicle"):
             albl = clean_asset_label(ref, fallback_kind=kind)
-            subj_def_lines.append(
-                f"<Subject {slot}> is the {kind} ({albl}) in <Picture {slot}>, maintaining its exact shape, materials, and proportions. Do not carry over the background of <Picture {slot}>."
-            )
-            retention_lines.append(
-                f"<Subject {slot}> (appears in {shot_list_str}): fully_preserved - exact {kind} shape, materials, and proportions from <Picture {slot}> are retained; the background of <Picture {slot}> is discarded."
-            )
+            subj_def_lines.append(f"<Subject {slot}> is the {kind} ({albl}) in <Picture {slot}>.")
+            retention_lines.append(f"<Subject {slot}> (appears in {shot_list_str}): fully_preserved.")
         else:  # set
-            subj_def_lines.append(
-                f"<Subject {slot}> is the location environment in <Picture {slot}>."
-            )
-            retention_lines.append(
-                f"<Subject {slot}> (appears in {shot_list_str}): partially_preserved - key spatial layout, lighting, and environment details from <Picture {slot}> are retained."
-            )
+            subj_def_lines.append(f"<Subject {slot}> is the environment in <Picture {slot}>.")
+            retention_lines.append(f"<Subject {slot}> (appears in {shot_list_str}): partially_preserved.")
 
     sound_clean = strip_canned_soundscape_suffix(overall_soundscape)
     if not use_realism:
