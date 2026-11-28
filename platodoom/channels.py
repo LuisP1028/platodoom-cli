@@ -182,7 +182,7 @@ KNIGHTCORE_MUSIC_MIX_DEFAULTS: Dict[str, Any] = {
 KNIGHTCORE_DEFAULT_AESTHETIC_VIBE: str = (
     "# Knightcore Aesthetics\n\n"
     "- **Look & Lighting:** Live-action everyday realism with natural location lighting, raw exposure, subtle digital grain, and authentic surface texture.\n"
-    "- **Motion & Physics:** Rapid, snappy actor movements at double speed with heavy motion blur, abrupt physical momentum, and ragdoll physics during forceful contact.\n"
+    "- **Motion & Physics:** Rapid, snappy actor movements and ragdoll physics during forceful contact.\n"
     "- **Sound:** Raw environmental ambience and punchy diegetic physical sound."
 )
 
@@ -239,7 +239,7 @@ def load_channel_aesthetics_markdown(
     cid = validate_channel_id(channel_id)
     if isinstance(channel_manifest, Mapping):
         md_val = str(channel_manifest.get("aesthetics_markdown") or "").strip()
-        if md_val:
+        if md_val and "at double speed with heavy motion blur" not in md_val.lower():
             return md_val
     base_dir = Path(repo_dir) if repo_dir is not None else Path(__file__).resolve().parent.parent
     local_md = base_dir / "channels" / cid / "aesthetics.md"
@@ -3440,6 +3440,8 @@ class ChannelDriveStore:
                             not cur_vibe
                             or "never pad scenes with secondary debris lists" in cur_vibe.lower()
                             or "real-world split-second speed" in cur_vibe.lower()
+                            or "at double speed with heavy motion blur" in cur_vibe.lower()
+                            or "at double speed with heavy motion blur" in str(merged.get("aesthetics_markdown") or "").lower()
                         ):
                             merged["aesthetic_vibe"] = KNIGHTCORE_DEFAULT_AESTHETIC_VIBE
                             merged["aesthetics_markdown"] = load_channel_aesthetics_markdown(KNIGHTCORE_CHANNEL_ID)
