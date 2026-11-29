@@ -56,7 +56,7 @@ MAX_REFS_PER_CLIP: int = 9
 MAX_SPOKEN_WORDS_PER_CLIP: int = 0
 
 MIN_TARGET_KNIGHT_COUNT: int = 1
-MAX_TARGET_KNIGHT_COUNT: int = 3
+MAX_TARGET_KNIGHT_COUNT: int = MAX_REFS_PER_CLIP
 DEFAULT_TARGET_KNIGHT_COUNT: int = 2
 KNIGHTCORE_STYLE_BIBLE_VERSION: str = "5.0.0-aesthetic-profile"
 
@@ -88,77 +88,83 @@ CANNED_SOUNDSCAPE_SPEECH_SUFFIX: str = (
     "Purely physical environmental and impact sounds, with no human speech or voices."
 )
 
-DEFAULT_RENDER_PROFILE_ID: str = "final_20step_realism"
+DEFAULT_RENDER_PROFILE_ID: str = "realism_30step"
 DEFAULT_COMPILER_BACKEND: str = "agy-local"
 VALID_COMPILER_BACKENDS: Tuple[str, ...] = ("agy-local", "qwen3.8-27b")
 
 PIKA_FLEX_SIGMAS: str = "1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0"
 
 RENDER_PROFILE_REGISTRY: Dict[str, Dict[str, Any]] = {
-    "final_20step_realism": {
-        "profile_id": "final_20step_realism",
-        "display_label": "20-step Un-Distilled + Realism LoRA @ 1.0",
-        "short_label": "20-step Un-Distilled",
-        "workflow_mode": "final_20step",
+    "realism_30step": {
+        "profile_id": "realism_30step",
+        "display_label": "30-Step Realism LoRA @ 0.75 (Production)",
+        "short_label": "30-Step Realism LoRA",
+        "workflow_mode": "final_30step_realism",
+        "backing_notebook": "notebooks/MiniMax_H3_Episode_Engine.ipynb",
+        "notebook_name": "MiniMax_H3_Episode_Engine.ipynb",
+        "lora_repo": "fal/MiniMax-H3-Realism-People-LoRA",
+        "lora_filename": "h3-realism-people-t2v-i2v-r2v.safetensors",
         "use_realism_lora": True,
-        "realism_lora_strength": 1.0,
+        "realism_lora_strength": 0.75,
         "realism_trigger_token": "r34l1sm",
-        "steps": 20,
+        "steps": 30,
         "sampler": "res_multistep",
         "scheduler": "beta",
         "custom_sigmas": None,
         "eta_a100_bf16": "~8-9 min/clip",
         "is_default": True,
     },
-    "pika_flex_6step_realism": {
-        "profile_id": "pika_flex_6step_realism",
-        "display_label": "Pika Flex (6-step) + Realism LoRA @ 0.60",
-        "short_label": "Pika Flex (6-step)",
-        "workflow_mode": "draft_pika_flex",
-        "use_realism_lora": True,
-        "realism_lora_strength": 0.60,
-        "realism_trigger_token": "r34l1sm",
-        "steps": 6,
-        "sampler": "lcm",
-        "scheduler": "simple",
-        "custom_sigmas": PIKA_FLEX_SIGMAS,
-        "eta_a100_bf16": "~3.2-3.5 min/clip",
-        "is_default": False,
-    },
-    "turbo_4step": {
-        "profile_id": "turbo_4step",
-        "display_label": "4-step Turbo (Realism Disabled)",
-        "short_label": "4-step Turbo",
-        "workflow_mode": "draft_turbo_4step",
+    "turbo_8step": {
+        "profile_id": "turbo_8step",
+        "display_label": "8-Step Turbo v1.1 LoRA (Fast Draft)",
+        "short_label": "8-Step Turbo LoRA",
+        "workflow_mode": "draft_turbo_8step",
+        "backing_notebook": "notebooks/MiniMax_H3_Prompt_Lab_Turbo8.ipynb",
+        "notebook_name": "MiniMax_H3_Prompt_Lab_Turbo8.ipynb",
+        "lora_repo": "lightx2v/Minimax-h3-Turbo",
+        "lora_filename": "minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors",
         "use_realism_lora": False,
         "realism_lora_strength": 0.0,
         "realism_trigger_token": "",
-        "steps": 4,
-        "sampler": "res_multistep",
+        "steps": 8,
+        "sampler": "euler",
         "scheduler": "simple",
+        "shift_video": 6.0,
+        "shift_audio": 3.0,
         "custom_sigmas": None,
-        "eta_a100_bf16": "~2.0 min/clip",
+        "eta_a100_bf16": "~45s/clip",
         "is_default": False,
     },
 }
 
 _RENDER_PROFILE_ALIASES: Dict[str, str] = {
-    "final_20step_realism": "final_20step_realism",
-    "final_20step": "final_20step_realism",
-    "hero": "final_20step_realism",
-    "pika_flex_6step_realism": "pika_flex_6step_realism",
-    "draft_pika_flex_realism": "pika_flex_6step_realism",
-    "draft_pika_flex": "pika_flex_6step_realism",
-    "pika_flex": "pika_flex_6step_realism",
-    "turbo_4step": "turbo_4step",
-    "draft_turbo_4step": "turbo_4step",
-    "turbo": "turbo_4step",
+    "realism_30step": "realism_30step",
+    "final_30step_realism": "realism_30step",
+    "final_30step": "realism_30step",
+    "realism": "realism_30step",
+    "final_20step_realism": "realism_30step",
+    "final_20step": "realism_30step",
+    "hero": "realism_30step",
+    "pika_flex_6step_realism": "realism_30step",
+    "draft_pika_flex_realism": "realism_30step",
+    "draft_pika_flex": "realism_30step",
+    "pika_flex": "realism_30step",
+    "turbo_8step": "turbo_8step",
+    "draft_turbo_8step": "turbo_8step",
+    "turbo8": "turbo_8step",
+    "8step_turbo": "turbo_8step",
+    "turbo_4step": "turbo_8step",
+    "draft_turbo_4step": "turbo_8step",
+    "turbo": "turbo_8step",
 }
 
 _WORKFLOW_MODE_TO_PROFILE_ID: Dict[str, str] = {
-    "final_20step": "final_20step_realism",
-    "draft_pika_flex": "pika_flex_6step_realism",
-    "draft_turbo_4step": "turbo_4step",
+    "final_30step_realism": "realism_30step",
+    "final_30step": "realism_30step",
+    "final_20step": "realism_30step",
+    "draft_pika_flex": "realism_30step",
+    "draft_turbo_8step": "turbo_8step",
+    "draft_turbo_4step": "turbo_8step",
 }
 
 # ---------------------------------------------------------------------------
@@ -1294,7 +1300,7 @@ def format_ref2va_prompt(
 
     if isinstance(render_profile, Mapping):
         wf = str(render_profile.get("workflow_mode") or "").strip().lower()
-        use_realism = False if wf == "draft_turbo_4step" else bool(render_profile.get("use_realism_lora", True))
+        use_realism = False if wf in ("draft_turbo_8step", "draft_turbo_4step") else bool(render_profile.get("use_realism_lora", True))
     else:
         use_realism = True
 
@@ -1528,15 +1534,15 @@ def validate_ref2va_prompt(
                 details={"slot": slot, "ref_count": ref_count},
             )
 
-    # 3. 4-Step Turbo / Realism-off guard
+    # 3. 8-Step Turbo / Realism-off guard
     if isinstance(render_profile, Mapping):
         wf = str(render_profile.get("workflow_mode") or "").strip().lower()
         use_lora = render_profile.get("use_realism_lora")
-        if wf == "draft_turbo_4step" or use_lora is False:
+        if wf in ("draft_turbo_8step", "draft_turbo_4step") or use_lora is False:
             if re.search(r"\br34l1sm\b", prompt, flags=re.IGNORECASE):
                 raise FilmsValidationError(
                     "FORBIDDEN_PROFILE_COMBO",
-                    "Realism trigger token `r34l1sm` is forbidden when `draft_turbo_4step` or `use_realism_lora=False` is active.",
+                    "Realism trigger token `r34l1sm` is forbidden when `turbo_8step` or `use_realism_lora=False` is active.",
                     status_code=400,
                     details={"workflow_mode": wf, "use_realism_lora": use_lora},
                 )
@@ -1784,11 +1790,10 @@ def validate_picture_tokens(prompt: str, ref_count: int) -> List[int]:
 
 
 def list_render_profiles() -> List[Dict[str, Any]]:
-    """Returns the 3 canonical render profiles in deterministic operator order."""
+    """Returns the 2 canonical render profiles in deterministic operator order (1-to-1 with backing notebooks)."""
     return [
-        copy.deepcopy(RENDER_PROFILE_REGISTRY["final_20step_realism"]),
-        copy.deepcopy(RENDER_PROFILE_REGISTRY["pika_flex_6step_realism"]),
-        copy.deepcopy(RENDER_PROFILE_REGISTRY["turbo_4step"]),
+        copy.deepcopy(RENDER_PROFILE_REGISTRY["realism_30step"]),
+        copy.deepcopy(RENDER_PROFILE_REGISTRY["turbo_8step"]),
     ]
 
 
@@ -1804,8 +1809,8 @@ def resolve_render_profile(
     strict: bool = True,
 ) -> Dict[str, Any]:
     """
-    Normalizes render profile selection and enforces the hard 4-step Turbo safety guard:
-      - `draft_turbo_4step` + `use_realism_lora=True` MUST raise `FORBIDDEN_PROFILE_COMBO`
+    Normalizes render profile selection and enforces the hard Turbo safety guard:
+      - `draft_turbo_8step` / `draft_turbo_4step` + `use_realism_lora=True` MUST raise `FORBIDDEN_PROFILE_COMBO`
         when `strict=True`, or coerce `use_realism_lora=False, realism_lora_strength=0.0`
         when `strict=False` (UI profile switching coercion).
     """
@@ -1832,7 +1837,7 @@ def resolve_render_profile(
             )
         if resolved_id is None:
             resolved_id = wf_mapped
-        elif RENDER_PROFILE_REGISTRY[resolved_id]["workflow_mode"] != norm_wf:
+        elif RENDER_PROFILE_REGISTRY[resolved_id]["workflow_mode"] != norm_wf and wf_mapped != resolved_id:
             raise FilmsValidationError(
                 "FORBIDDEN_PROFILE_COMBO",
                 f"render_profile '{resolved_id}' does not match workflow_mode '{norm_wf}'.",
@@ -1845,13 +1850,12 @@ def resolve_render_profile(
     base = copy.deepcopy(RENDER_PROFILE_REGISTRY[resolved_id])
     eff_wf = base["workflow_mode"]
 
-    if eff_wf == "draft_turbo_4step":
+    if eff_wf in ("draft_turbo_8step", "draft_turbo_4step"):
         if strict and use_realism_lora is True:
             raise FilmsValidationError(
                 "FORBIDDEN_PROFILE_COMBO",
-                "FORBIDDEN COMBINATION: 4-step Turbo (`draft_turbo_4step`) cannot be combined with "
-                "Realism LoRA (`use_realism_lora=True`). Disable Realism LoRA or switch to "
-                "`final_20step_realism` / `pika_flex_6step_realism`.",
+                "FORBIDDEN COMBINATION: 8-step Turbo (`draft_turbo_8step`) cannot be combined with "
+                "Realism LoRA (`use_realism_lora=True`). Disable Realism LoRA or switch to `realism_30step`.",
                 status_code=400,
                 details={
                     "profile_id": resolved_id,
@@ -1862,7 +1866,7 @@ def resolve_render_profile(
         if strict and realism_lora_strength is not None and float(realism_lora_strength) > 0.0:
             raise FilmsValidationError(
                 "FORBIDDEN_PROFILE_COMBO",
-                "FORBIDDEN COMBINATION: 4-step Turbo requires `realism_lora_strength == 0.0` with Realism LoRA disabled.",
+                "FORBIDDEN COMBINATION: 8-step Turbo requires `realism_lora_strength == 0.0` with Realism LoRA disabled.",
                 status_code=400,
                 details={
                     "profile_id": resolved_id,
@@ -1875,7 +1879,7 @@ def resolve_render_profile(
         base["realism_trigger_token"] = ""
         return base
 
-    # Non-turbo profiles (final_20step or draft_pika_flex)
+    # Non-turbo profile (realism_30step)
     if use_realism_lora is not None:
         base["use_realism_lora"] = bool(use_realism_lora)
     if not base["use_realism_lora"]:
@@ -2880,12 +2884,12 @@ def validate_episode_manifest(
             )
         else:
             validate_picture_tokens(prompt_text, len(norm_refs))
-            if (resolved_rp["workflow_mode"] == "draft_turbo_4step" or not resolved_rp["use_realism_lora"]) and re.search(
+            if (resolved_rp["workflow_mode"] in ("draft_turbo_8step", "draft_turbo_4step") or not resolved_rp["use_realism_lora"]) and re.search(
                 r"\br34l1sm\b", prompt_text, flags=re.IGNORECASE
             ):
                 raise FilmsValidationError(
                     "FORBIDDEN_PROFILE_COMBO",
-                    "Realism trigger token `r34l1sm` is forbidden when `draft_turbo_4step` or `use_realism_lora=False` is active.",
+                    "Realism trigger token `r34l1sm` is forbidden when `turbo_8step` or `use_realism_lora=False` is active.",
                     status_code=400,
                 )
             if dialogue_mode == "non_verbal_only" and _DIALOGUE_TAG_RE.search(prompt_text):
@@ -2999,6 +3003,10 @@ def validate_episode_manifest(
             "profile_id": resolved_rp["profile_id"],
             "display_label": resolved_rp["display_label"],
             "workflow_mode": resolved_rp["workflow_mode"],
+            "backing_notebook": resolved_rp.get("backing_notebook", "notebooks/MiniMax_H3_Episode_Engine.ipynb"),
+            "notebook_name": resolved_rp.get("notebook_name", "MiniMax_H3_Episode_Engine.ipynb"),
+            "lora_repo": resolved_rp.get("lora_repo", ""),
+            "lora_filename": resolved_rp.get("lora_filename", ""),
             "use_realism_lora": resolved_rp["use_realism_lora"],
             "realism_lora_strength": resolved_rp["realism_lora_strength"],
             "realism_trigger_token": resolved_rp.get("realism_trigger_token", ""),
@@ -3209,6 +3217,65 @@ class ChannelDriveStore:
             "mime_type": str(uploaded.get("mimeType") or mime_type),
             "modified_time": str(uploaded.get("modifiedTime") or ""),
             "web_view_link": str(uploaded.get("webViewLink") or f"https://drive.google.com/file/d/{fid}/view"),
+            "mode": mode,
+        }
+
+    def upsert_notebook_file(
+        self,
+        folder_id: str,
+        filename: str,
+        notebook_obj: Mapping[str, Any],
+    ) -> Dict[str, Any]:
+        """Uploads or updates a `.ipynb` notebook with native Google Colaboratory MIME types."""
+        raw_bytes = (json.dumps(notebook_obj, indent=1, ensure_ascii=False) + "\n").encode("utf-8")
+        drive_mime = "application/vnd.google.colaboratory"
+        media_mime = "application/ipynb+json"
+        fields_q = "id,name,size,mimeType,modifiedTime,parents,webViewLink"
+        existing = self._find_named_file_in_folder(folder_id, filename)
+
+        if existing and existing.get("id"):
+            eid = str(existing["id"])
+            url = (
+                f"{self.drive_client.drive_upload_api_base}/files/{urllib.parse.quote(eid, safe='')}"
+                f"?uploadType=media&fields={urllib.parse.quote(fields_q, safe='(),')}"
+            )
+            _, _, uploaded = self.drive_client._drive_request(
+                "PATCH",
+                url,
+                data=raw_bytes,
+                headers={"Content-Type": media_mime},
+                timeout=30.0,
+            )
+            mode = "replace"
+        else:
+            boundary = f"platodoom_chnb_{secrets.token_hex(12)}"
+            meta_bytes = json.dumps({"name": filename, "parents": [folder_id], "mimeType": drive_mime}).encode("utf-8")
+            body = (
+                f"--{boundary}\r\n"
+                "Content-Type: application/json; charset=UTF-8\r\n\r\n"
+            ).encode("utf-8") + meta_bytes + (
+                f"\r\n--{boundary}\r\n"
+                f"Content-Type: {media_mime}\r\n\r\n"
+            ).encode("utf-8") + raw_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+            url = f"{self.drive_client.drive_upload_api_base}/files?uploadType=multipart&fields={urllib.parse.quote(fields_q, safe='(),')}"
+            _, _, uploaded = self.drive_client._drive_request(
+                "POST",
+                url,
+                data=body,
+                headers={"Content-Type": f"multipart/related; boundary={boundary}"},
+                timeout=30.0,
+            )
+            mode = "create"
+
+        fid = str(uploaded.get("id") or "")
+        return {
+            "id": fid,
+            "name": str(uploaded.get("name") or filename),
+            "size_bytes": int(uploaded.get("size") or len(raw_bytes)),
+            "mime_type": str(uploaded.get("mimeType") or drive_mime),
+            "modified_time": str(uploaded.get("modifiedTime") or ""),
+            "web_view_link": str(uploaded.get("webViewLink") or f"https://drive.google.com/file/d/{fid}/view"),
+            "colab_url": f"https://colab.research.google.com/drive/{fid}",
             "mode": mode,
         }
 
@@ -3856,10 +3923,16 @@ class ChannelDriveStore:
             ef_id = str(ef.get("id") or "")
             children = self._list_folder_files(ef_id)
             names = {str(c.get("name") or ""): c for c in children}
-            clips_present = sorted(n for n in names if re.fullmatch(r"clip_\d{2}\.mp4", n))
+            clips_present = sorted(n for n in names if re.fullmatch(r"(?:draft_)?clip_\d{2}\.mp4", n))
             master_name = f"master_{ep_id}.mp4"
-            master_file = names.get(master_name)
+            draft_master_name = f"draft_master_{ep_id}.mp4"
+            master_file = names.get(master_name) or names.get(draft_master_name)
             manifest_file = names.get("episode.json")
+            nb_file = (
+                names.get("MiniMax_H3_Prompt_Lab_Turbo8.ipynb")
+                or names.get("MiniMax_H3_Episode_Engine.ipynb")
+                or next((c for n, c in names.items() if n.endswith(".ipynb")), None)
+            )
             episodes.append(
                 {
                     "episode_id": ep_id,
@@ -3872,6 +3945,14 @@ class ChannelDriveStore:
                     "rendered_clip_count": len(clips_present),
                     "has_master": master_file is not None,
                     "master_file_id": str(master_file["id"]) if master_file else None,
+                    "master_web_view_link": (
+                        str(master_file.get("webViewLink") or f"https://drive.google.com/file/d/{master_file['id']}/view")
+                        if master_file and master_file.get("id")
+                        else None
+                    ),
+                    "notebook_file_id": str(nb_file["id"]) if nb_file and nb_file.get("id") else None,
+                    "notebook_name": str(nb_file["name"]) if nb_file and nb_file.get("name") else None,
+                    "colab_url": f"https://colab.research.google.com/drive/{nb_file['id']}" if nb_file and nb_file.get("id") else None,
                     "drive_rel_path": f"{folders['studio_root_name']}/channels/{cid}/episodes/{ep_id}/episode.json",
                 }
             )

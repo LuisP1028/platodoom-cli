@@ -3501,7 +3501,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   .editor-footer {{ display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }}
   .editor-sync-hint {{ font-family: var(--mono); font-size: 10.5px; color: var(--text-dim); }}
 
-  .profile-grid {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }}
+  .profile-grid {{ display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }}
   @media (max-width: 900px) {{ .profile-grid {{ grid-template-columns: 1fr; }} }}
   .profile-card {{
     text-align: left; flex-direction: column; align-items: flex-start; gap: 5px;
@@ -3509,9 +3509,50 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   }}
   .profile-card:hover {{ background: var(--bg-card); border-color: var(--border-strong); }}
   .profile-card.active {{ background: var(--bg-card); border-color: var(--crimson-bright); box-shadow: 0 0 0 1px rgba(239, 68, 68, 0.35); }}
-  .profile-card.active[data-profile="final_20step_realism"] {{ border-color: var(--green); box-shadow: 0 0 0 1px rgba(34, 197, 94, 0.35); }}
-  .profile-card.active[data-profile="pika_flex_6step_realism"] {{ border-color: var(--blue); box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.35); }}
-  .profile-card.active[data-profile="turbo_4step"] {{ border-color: var(--amber); box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.45); }}
+  .profile-card.active[data-profile="realism_30step"] {{ border-color: var(--green); box-shadow: 0 0 0 1px rgba(34, 197, 94, 0.35); }}
+  .profile-card.active[data-profile="turbo_8step"] {{ border-color: var(--amber); box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.45); }}
+  .colab-runner-body {{ display: flex; flex-direction: column; gap: 9px; font-size: 12px; }}
+  .colab-runner-row {{ display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }}
+  .colab-runner-msg {{ color: var(--text); line-height: 1.45; font-size: 12px; flex: 1; min-width: 220px; }}
+  .colab-runner-msg.err {{ color: #fca5a5; }}
+  .colab-runner-msg.ok {{ color: #86efac; }}
+  .colab-runner-actions {{ display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }}
+  .colab-status-pill {{
+    display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px;
+    font-family: var(--mono); font-size: 10px; font-weight: 700; text-transform: uppercase;
+    letter-spacing: 0.05em; border: 1px solid var(--border-strong); background: rgba(14, 16, 22, 0.85); color: var(--text-dim);
+  }}
+  .colab-status-pill.running, .colab-status-pill.launching, .colab-status-pill.opening, .colab-status-pill.triggering, .colab-status-pill.uploading_fallback {{
+    border-color: rgba(56, 189, 248, 0.55); background: rgba(56, 189, 248, 0.14); color: #7dd3fc;
+  }}
+  .colab-status-pill.completed, .colab-status-pill.opened {{
+    border-color: rgba(34, 197, 94, 0.55); background: rgba(34, 197, 94, 0.14); color: #86efac;
+  }}
+  .colab-status-pill.failed {{
+    border-color: rgba(239, 68, 68, 0.65); background: rgba(239, 68, 68, 0.18); color: #fca5a5;
+  }}
+  .colab-status-pill.stopped, .colab-status-pill.stopping {{
+    border-color: rgba(245, 158, 11, 0.55); background: rgba(245, 158, 11, 0.14); color: #fde68a;
+  }}
+  .colab-output-tail {{
+    margin: 0; padding: 8px 10px; border-radius: 6px; background: rgba(9, 10, 14, 0.92);
+    border: 1px solid var(--border); font-family: var(--mono); font-size: 10.5px; color: #cbd5e1;
+    max-height: 150px; overflow-y: auto; white-space: pre-wrap; word-break: break-word; display: none;
+  }}
+  .colab-output-tail.show {{ display: block; }}
+  .btn-colab {{
+    background: rgba(56, 189, 248, 0.14); color: #bae6fd; border: 1px solid rgba(56, 189, 248, 0.45);
+  }}
+  .btn-colab:hover:not(:disabled) {{ background: rgba(56, 189, 248, 0.24); border-color: #38bdf8; color: #f0f9ff; }}
+  .btn-autorun {{
+    background: rgba(245, 158, 11, 0.18); color: #fef3c7; border: 1px solid rgba(245, 158, 11, 0.55);
+  }}
+  .btn-autorun:hover:not(:disabled) {{ background: rgba(245, 158, 11, 0.30); border-color: #f59e0b; color: #fffbeb; }}
+  .ep-row {{
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px;
+    padding: 7px 0; border-bottom: 1px solid var(--border); font-family: var(--mono); font-size: 11px;
+  }}
+  .ep-row-actions {{ display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }}
   .profile-card-head {{ width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px; }}
   .profile-card-title {{ font-size: 12px; font-weight: 700; color: var(--text); }}
   .profile-card-eta {{ font-family: var(--mono); font-size: 10px; color: var(--text-dim); }}
@@ -3901,9 +3942,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       <div id="stickyBadgeTop" class="sticky-profile-badge profile-hero" title="Persisted across restarts in ~/.platodoom/config.json">
         <div>
           <div class="sticky-label">Sticky Render Profile</div>
-          <div id="stickyBadgeName" class="sticky-value">20-step Un-Distilled</div>
+          <div id="stickyBadgeName" class="sticky-value">30-Step Realism LoRA</div>
         </div>
-        <span id="stickyBadgeLora" class="sticky-lora on">Realism LoRA @ 0.65</span>
+        <span id="stickyBadgeLora" class="sticky-lora on">Realism LoRA @ 0.75</span>
       </div>
     </nav>
 
@@ -4215,34 +4256,26 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         </div>
 
         <div id="kcProfileGrid" class="profile-grid" role="radiogroup" aria-label="Sticky Render Profile">
-          <button type="button" class="profile-card active" data-profile="final_20step_realism">
+          <button type="button" class="profile-card active" data-profile="realism_30step">
             <div class="profile-card-head">
-              <span class="profile-card-title">20-step Un-Distilled + Realism @ 1.0</span>
-              <span class="profile-card-eta">~8-9m/clip &middot; Default</span>
+              <span class="profile-card-title">30-Step Realism LoRA (Production)</span>
+              <span class="profile-card-eta">~10-12m/clip &middot; Default</span>
             </div>
-            <div class="profile-card-sub">Hero final quality (res_multistep/beta, r34l1sm trigger). Preserves &lt;Picture 1..K&gt; faces, outfits &amp; physical object geometry.</div>
+            <div class="profile-card-sub">Runs <code>MiniMax_H3_Episode_Engine.ipynb</code> &middot; Realism LoRA @ 0.75 (<code>res_multistep/beta</code>, <code>r34l1sm</code> ON). Hero quality for all selected &lt;Picture 1..K&gt; refs.</div>
           </button>
 
-          <button type="button" class="profile-card" data-profile="pika_flex_6step_realism">
+          <button type="button" class="profile-card" data-profile="turbo_8step">
             <div class="profile-card-head">
-              <span class="profile-card-title">Pika Flex (6-step) + Realism @ 0.60</span>
-              <span class="profile-card-eta">~3.2-3.5m/clip &middot; 2.7&times;</span>
+              <span class="profile-card-title">8-Step Turbo LoRA (Fast Draft)</span>
+              <span class="profile-card-eta">~45s/clip &middot; Realism OFF</span>
             </div>
-            <div class="profile-card-sub">Fast review profile (LCM 6-step schedule) with Realism LoRA @ 0.60 and r34l1sm trigger.</div>
-          </button>
-
-          <button type="button" class="profile-card" data-profile="turbo_4step">
-            <div class="profile-card-head">
-              <span class="profile-card-title">4-step Turbo (Fastest Draft)</span>
-              <span class="profile-card-eta">~2.0m/clip &middot; Realism OFF</span>
-            </div>
-            <div class="profile-card-sub">Ultra-fast blocking pass. Strictly disables Realism LoRA and forbids r34l1sm token (Turbo Guard).</div>
+            <div class="profile-card-sub">Runs <code>MiniMax_H3_Prompt_Lab_Turbo8.ipynb</code> &middot; Turbo v1.1 LoRA (<code>euler/simple</code>, shift 6.0/3.0). Locks Realism LoRA OFF and strips <code>r34l1sm</code>.</div>
           </button>
         </div>
 
         <div id="kcTurboGuardNote" class="turbo-guard-note">
-          <span><strong>Turbo Guard Active:</strong> Realism LoRA is automatically locked <strong>OFF</strong> for <code>4-step Turbo</code> and <code>r34l1sm</code> is forbidden in prompts.</span>
-          <span style="font-family:var(--mono);font-weight:700;">REALISM_LORA = FALSE</span>
+          <span><strong>Turbo Guard Active:</strong> Using <code>MiniMax_H3_Prompt_Lab_Turbo8.ipynb</code> (8-Step Turbo v1.1 LoRA). Realism LoRA is locked <strong>OFF</strong> and <code>r34l1sm</code> is automatically stripped from prompts.</span>
+          <span style="font-family:var(--mono);font-weight:700;">TURBO_8STEP &middot; REALISM OFF</span>
         </div>
       </section>
 
@@ -4264,6 +4297,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
                     <button type="button" class="seg-opt" data-kcount="1">1</button>
                     <button type="button" class="seg-opt active" data-kcount="2">2</button>
                     <button type="button" class="seg-opt" data-kcount="3">3</button>
+                    <button type="button" class="seg-opt" data-kcount="4">4</button>
+                    <button type="button" class="seg-opt" data-kcount="6">6</button>
                   </div>
                   <button id="kcRandomizeKnightsBtn" type="button" class="btn-amber btn-xs">&#127922; Randomize Cast</button>
                 </div>
@@ -4481,19 +4516,42 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             <div class="approve-bar">
               <div class="approve-summary">
                 <strong id="kcApprovePath">PLATODOOM_FILMS/channels/knightcore/episodes/&lt;episode_id&gt;/episode.json</strong>
-                <span id="kcApproveMeta">Profile: final_20step_realism (Realism @ 0.65)</span>
+                <span id="kcApproveMeta">Profile: realism_30step (Realism LoRA @ 0.75)</span>
               </div>
-              <div style="display:flex;gap:8px;align-items:center;">
+              <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
                 <button id="kcResetDraftBtn" type="button" class="btn-ghost">Reset Draft</button>
-                <button id="kcPublishBtn" type="button" class="btn-success" disabled>Approve &amp; Send to Drive &rarr;</button>
+                <button id="kcPublishBtn" type="button" class="btn-success" disabled>Publish to Drive</button>
+                <button id="kcOpenColabTabBtn" type="button" class="btn-colab" disabled>Publish &amp; Open in Colab &#8599;</button>
+                <button id="kcAutorunColabBtn" type="button" class="btn-autorun" disabled>Publish &amp; Auto-Run &#9654;</button>
               </div>
+            </div>
+          </section>
+
+          <section id="kcColabRunPanel" class="panel" aria-label="Google Colab Render Runner">
+            <div class="panel-header">
+              <div class="panel-title-wrap">
+                <span class="panel-title">Google Colab Render Runner</span>
+                <span id="kcColabNotebookTag" class="panel-sub-tag">MiniMax_H3_Episode_Engine.ipynb</span>
+              </div>
+              <span id="kcColabStateBadge" class="colab-status-pill">IDLE</span>
+            </div>
+            <div class="panel-body colab-runner-body">
+              <div class="colab-runner-row">
+                <div id="kcColabStatusMessage" class="colab-runner-msg">Ready. Select a LoRA profile above and click <strong>Open in Colab &#8599;</strong> or <strong>Auto-Run &#9654;</strong> on your compiled draft or any published episode below.</div>
+                <div class="colab-runner-actions">
+                  <a id="kcColabUrlLink" href="#" target="_blank" rel="noopener noreferrer" class="btn-xs btn-colab" style="display:none;text-decoration:none;">Open Staged Notebook &#8599;</a>
+                  <a id="kcColabDriveLink" href="#" target="_blank" rel="noopener noreferrer" class="btn-xs btn-ghost" style="display:none;text-decoration:none;">Episode Folder &#8599;</a>
+                  <button id="kcStopColabAutorunBtn" type="button" class="btn-xs btn-danger" style="display:none;">Stop Auto-Run</button>
+                </div>
+              </div>
+              <pre id="kcColabOutputTail" class="colab-output-tail"></pre>
             </div>
           </section>
 
           <section class="panel" aria-label="Published Channel Episodes">
             <div class="panel-header">
               <span class="panel-title">Recent Drive Episodes</span>
-              <span class="panel-sub-tag">notebooks/MiniMax_H3_Episode_Engine.ipynb</span>
+              <span id="kcEpisodesSubTag" class="panel-sub-tag">Click Open in Colab or Auto-Run on any episode</span>
             </div>
             <div id="kcEpisodesList" class="panel-body" style="font-size:12px;color:var(--text-dim);">No published episodes yet.</div>
           </section>
@@ -5757,28 +5815,40 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   }};
 
   const KC_PROFILES = {{
-    final_20step_realism: {{
-      name: "20-step Un-Distilled",
-      lora: "Realism LoRA @ 0.65",
+    realism_30step: {{
+      name: "30-Step Realism LoRA",
+      shortLabel: "30-Step Realism",
+      lora: "Realism LoRA @ 0.75",
       loraOn: true,
       badgeCls: "profile-hero",
-      summary: "final_20step_realism (Realism @ 0.65)",
+      notebookName: "MiniMax_H3_Episode_Engine.ipynb",
+      summary: "realism_30step (Realism LoRA @ 0.75 · MiniMax_H3_Episode_Engine.ipynb)",
     }},
-    pika_flex_6step_realism: {{
-      name: "Pika Flex (6-step)",
-      lora: "Realism LoRA @ 0.60",
-      loraOn: true,
-      badgeCls: "profile-flex",
-      summary: "pika_flex_6step_realism (Realism @ 0.60)",
-    }},
-    turbo_4step: {{
-      name: "4-step Turbo",
-      lora: "Realism OFF (Turbo Guard)",
+    turbo_8step: {{
+      name: "8-Step Turbo LoRA",
+      shortLabel: "8-Step Turbo",
+      lora: "Realism OFF (Turbo v1.1)",
       loraOn: false,
       badgeCls: "profile-turbo",
-      summary: "turbo_4step (Realism DISABLED)",
+      notebookName: "MiniMax_H3_Prompt_Lab_Turbo8.ipynb",
+      summary: "turbo_8step (8-Step Turbo v1.1 · MiniMax_H3_Prompt_Lab_Turbo8.ipynb)",
     }},
   }};
+
+  const KC_PROFILE_ALIASES = {{
+    final_20step_realism: "realism_30step",
+    pika_flex_6step_realism: "realism_30step",
+    turbo_4step: "turbo_8step",
+    draft_turbo_4step: "turbo_8step",
+    draft_turbo_8step: "turbo_8step",
+  }};
+
+  function normalizeKcProfileId(rawId) {{
+    const key = String(rawId || "").trim().toLowerCase();
+    if (KC_PROFILES[key]) return key;
+    if (KC_PROFILE_ALIASES[key]) return KC_PROFILE_ALIASES[key];
+    return "realism_30step";
+  }}
 
   const KC_FRAME_LADDER = [
     {{ frames: 56, sec: 2.33, label: "56f (2.33s)", ext: false }},
@@ -5814,7 +5884,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     dialogueMode: "non_verbal_only",
     musicMode: "external_bed_only",
     episodeMode: "multi_scenario_montage",
-    profileId: "final_20step_realism",
+    profileId: "realism_30step",
     clipCount: 6,
     multiScenario: true,
     level2Enabled: true,
@@ -5846,6 +5916,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     draft: null,
     attachingClipIndex: null,
     compiling: false,
+    colabLaunching: false,
+    colabStatus: null,
+    colabPollTimer: null,
     newChannelSlugTouched: false,
   }};
 
@@ -5954,8 +6027,30 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }}
   }}
 
+  function syncDraftPromptsForProfile(pid) {{
+    if (!kcState.draft || !Array.isArray(kcState.draft.clips)) return;
+    const p = KC_PROFILES[pid] || KC_PROFILES.realism_30step;
+    if (kcState.draft.render_profile && typeof kcState.draft.render_profile === "object") {{
+      kcState.draft.render_profile.profile_id = pid;
+      kcState.draft.render_profile.use_realism_lora = p.loraOn;
+      kcState.draft.render_profile.notebook_name = p.notebookName;
+    }}
+    for (const clip of kcState.draft.clips) {{
+      if (!clip || typeof clip.prompt !== "string") continue;
+      if (!p.loraOn) {{
+        clip.prompt = clip.prompt.replace(/\\br34l1sm\\b[\\.,:\\s]*/gi, "").trim();
+      }} else if (!/\\br34l1sm\\b/i.test(clip.prompt)) {{
+        if (/^detailed_description:\\s*$/im.test(clip.prompt)) {{
+          clip.prompt = clip.prompt.replace(/(^detailed_description:\\s*\\n)/im, "$1[reference generation] r34l1sm ");
+        }} else {{
+          clip.prompt = `[reference generation] r34l1sm ${{clip.prompt}}`;
+        }}
+      }}
+    }}
+  }}
+
   function applyKcProfileUI(profileId) {{
-    const pid = KC_PROFILES[profileId] ? profileId : "final_20step_realism";
+    const pid = normalizeKcProfileId(profileId);
     kcState.profileId = pid;
     const p = KC_PROFILES[pid];
     document.querySelectorAll("#kcProfileGrid .profile-card").forEach((c) => {{
@@ -5968,7 +6063,12 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     loraEl.textContent = p.lora;
     loraEl.className = `sticky-lora ${{p.loraOn ? "on" : "off"}}`;
     $("kcTurboGuardNote").classList.toggle("show", !p.loraOn);
+    if ($("kcColabNotebookTag") && (!kcState.colabStatus || !kcState.colabStatus.active)) {{
+      $("kcColabNotebookTag").textContent = p.notebookName;
+    }}
+    syncDraftPromptsForProfile(pid);
     updateKcApproveBar();
+    renderKcEpisodes();
     if (kcState.draft) renderKcDraft();
   }}
 
@@ -6018,14 +6118,15 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   }}
 
   function updateKcApproveBar() {{
-    const p = KC_PROFILES[kcState.profileId] || KC_PROFILES.final_20step_realism;
+    const p = KC_PROFILES[kcState.profileId] || KC_PROFILES.realism_30step;
     const cid = kcState.channelId || "knightcore";
     const epId = (kcState.draft && kcState.draft.episode_id) || "<episode_id>";
     $("kcApprovePath").textContent = `PLATODOOM_FILMS/channels/${{cid}}/episodes/${{epId}}/episode.json`;
     const musicObj = kcState.music.find((m) => m.id === kcState.selectedMusicId);
     const musicLbl = musicObj ? musicObj.name : (kcState.musicMode === "native_music_allowed" ? "Native Music" : "No External Bed");
     const clipsN = kcState.draft ? kcState.draft.clip_count : kcState.clipCount;
-    const setLbl = kcState.selectedSetIds.length ? `${{kcState.selectedSetIds.length}} Set(s)` : "0 Sets (Prompt-Only)";
+    const totalRefs = (kcState.selectedSubjectIds || []).length + (kcState.selectedItemIds || []).length + (kcState.selectedSetIds || []).length;
+    const refsLbl = totalRefs > 9 ? `Refs: ${{totalRefs}}/9 (OVER LIMIT)` : `Refs: ${{totalRefs}}/9`;
     const dialLbl = kcState.dialogueMode === "dialogue_allowed" ? "Dialogue ON" : "Dialogue OFF";
     const musModeLbl = kcState.musicMode === "native_music_allowed" ? "Native Music" : "External Bed";
     let durSummary = `~${{(clipsN * 3.5).toFixed(1)}}s est.`;
@@ -6036,8 +6137,17 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       );
       durSummary = `${{totalSec.toFixed(1)}}s`;
     }}
-    $("kcApproveMeta").textContent = `Profile: ${{p.summary}} · ${{clipsN}} clips (${{durSummary}}) · ${{setLbl}} · ${{dialLbl}} · ${{musModeLbl}} (${{musicLbl}})`;
-    $("kcPublishBtn").disabled = !kcState.draft || kcState.compiling;
+    $("kcApproveMeta").textContent = `Profile: ${{p.summary}} · ${{refsLbl}} · ${{clipsN}} clips (${{durSummary}}) · ${{dialLbl}} · ${{musModeLbl}} (${{musicLbl}})`;
+    const actionDisabled = !kcState.draft || kcState.compiling || kcState.colabLaunching;
+    $("kcPublishBtn").disabled = actionDisabled;
+    if ($("kcOpenColabTabBtn")) {{
+      $("kcOpenColabTabBtn").disabled = actionDisabled;
+      if (!kcState.colabLaunching) $("kcOpenColabTabBtn").textContent = `Publish & Open in Colab (${{p.shortLabel}}) ↗`;
+    }}
+    if ($("kcAutorunColabBtn")) {{
+      $("kcAutorunColabBtn").disabled = actionDisabled;
+      if (!kcState.colabLaunching) $("kcAutorunColabBtn").textContent = `Publish & Auto-Run (${{p.shortLabel}}) ▶`;
+    }}
   }}
 
   async function persistKcPoolState() {{
@@ -6291,7 +6401,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         if (selPos >= 0) kcState.selectedItemIds.splice(selPos, 1);
         else kcState.selectedItemIds.push(item.id);
         renderKcAssets();
+        renderKcSets();
         renderKcSeeds();
+        updateKcApproveBar();
       }});
 
       tile.appendChild(top);
@@ -6323,7 +6435,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       updateKcApproveBar();
       return;
     }}
-    const baseSlot = kcState.selectedSubjectIds.length;
+    const baseSlot = kcState.selectedSubjectIds.length + (kcState.selectedItemIds || []).length;
     kcState.sets.forEach((item) => {{
       const selIdx = kcState.selectedSetIds.indexOf(item.id);
       const isExcluded = exclSet.has(item.id);
@@ -6686,9 +6798,233 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     updateKcApproveBar();
   }}
 
+  function renderKcColabRunner(status) {{
+    const s = status && typeof status === "object" ? status : {{}};
+    kcState.colabStatus = s;
+    const state = String(s.state || "idle").toLowerCase();
+    const badge = $("kcColabStateBadge");
+    const msgEl = $("kcColabStatusMessage");
+    const nbTag = $("kcColabNotebookTag");
+    const urlLink = $("kcColabUrlLink");
+    const driveLink = $("kcColabDriveLink");
+    const stopBtn = $("kcStopColabAutorunBtn");
+    const tailEl = $("kcColabOutputTail");
+
+    const activeProf = KC_PROFILES[kcState.profileId] || KC_PROFILES.realism_30step;
+    if (nbTag) {{
+      nbTag.textContent = s.notebook_name || activeProf.notebookName;
+    }}
+    if (badge) {{
+      const cellSuffix = s.cell_total > 0 && (state === "running" || state === "completed")
+        ? ` · CELL ${{s.cell_current || 0}}/${{s.cell_total}}`
+        : "";
+      badge.className = `colab-status-pill ${{state}}`;
+      badge.textContent = `${{state.replace(/_/g, " ").toUpperCase()}}${{cellSuffix}}`;
+    }}
+    if (msgEl) {{
+      const txt = s.error || s.message || "Ready. Click Open in Colab or Auto-Run on your draft or any episode below.";
+      msgEl.className = `colab-runner-msg ${{state === "failed" ? "err" : (state === "completed" || state === "opened" ? "ok" : "")}}`.trim();
+      msgEl.textContent = txt;
+    }}
+    if (urlLink) {{
+      if (s.colab_url) {{
+        urlLink.href = s.colab_url;
+        urlLink.style.display = "inline-flex";
+      }} else {{
+        urlLink.style.display = "none";
+      }}
+    }}
+    if (driveLink) {{
+      if (s.episode_folder_link) {{
+        driveLink.href = s.episode_folder_link;
+        driveLink.style.display = "inline-flex";
+      }} else {{
+        driveLink.style.display = "none";
+      }}
+    }}
+    if (stopBtn) {{
+      stopBtn.style.display = s.active ? "inline-flex" : "none";
+      stopBtn.disabled = state === "stopping";
+    }}
+    if (tailEl) {{
+      const out = String(s.output_tail || "").trim();
+      if (out) {{
+        tailEl.textContent = out;
+        tailEl.classList.add("show");
+        tailEl.scrollTop = tailEl.scrollHeight;
+      }} else {{
+        tailEl.textContent = "";
+        tailEl.classList.remove("show");
+      }}
+    }}
+  }}
+
+  function stopKcColabPolling() {{
+    if (kcState.colabPollTimer) {{
+      clearTimeout(kcState.colabPollTimer);
+      kcState.colabPollTimer = null;
+    }}
+  }}
+
+  async function pollKcColabStatus() {{
+    stopKcColabPolling();
+    try {{
+      const res = await apiFetch(chApi("/colab/status"));
+      const st = res && res.autorun ? res.autorun : null;
+      if (st) {{
+        const prevActive = Boolean(kcState.colabStatus && kcState.colabStatus.active);
+        renderKcColabRunner(st);
+        if (st.active) {{
+          kcState.colabPollTimer = setTimeout(pollKcColabStatus, 2500);
+        }} else if (prevActive && st.state === "completed") {{
+          showAlert(st.message || "Colab render completed!", "success");
+          await loadKnightcoreChannel(kcState.channelId);
+        }} else if (prevActive && st.state === "failed") {{
+          showAlert(st.error || st.message || "Colab Auto-Run failed.", "error");
+        }}
+      }}
+    }} catch (_e) {{
+      // Keep polling briefly if a transient request hiccup happened while active
+      if (kcState.colabStatus && kcState.colabStatus.active) {{
+        kcState.colabPollTimer = setTimeout(pollKcColabStatus, 4000);
+      }}
+    }}
+  }}
+
+  async function stopKcColabAutorun() {{
+    const btn = $("kcStopColabAutorunBtn");
+    if (btn) btn.disabled = true;
+    try {{
+      const res = await apiFetch(chApi("/colab/stop"), {{ method: "POST" }});
+      if (res && res.autorun) renderKcColabRunner(res.autorun);
+      showAlert("Stopping Colab Auto-Run session...", "info");
+      pollKcColabStatus();
+    }} catch (err) {{
+      showAlert(err.message || "Failed to stop Colab Auto-Run.", "error");
+    }}
+  }}
+
+  async function launchKcColabRun(mode, opts = {{}}) {{
+    const effMode = mode === "autorun" ? "autorun" : "open_tab";
+    const fromDraft = Boolean(opts.fromDraft);
+    const epId = opts.episodeId || (fromDraft && kcState.draft ? kcState.draft.episode_id : "");
+    const btnEl = opts.buttonEl || null;
+    const p = KC_PROFILES[kcState.profileId] || KC_PROFILES.realism_30step;
+
+    if (fromDraft && !kcState.draft) {{
+      showAlert("Compile a draft episode before launching Google Colab.", "error");
+      return;
+    }}
+    if (!fromDraft && !epId) {{
+      showAlert("Missing episode ID for Colab launch.", "error");
+      return;
+    }}
+
+    // Open blank tab synchronously inside user click gesture so browser popup blockers never kill it
+    let preopenedTab = null;
+    if (effMode === "open_tab") {{
+      preopenedTab = window.open("about:blank", "_blank");
+      if (preopenedTab && preopenedTab.document) {{
+        try {{
+          preopenedTab.document.title = `Staging ${{p.notebookName}}...`;
+          preopenedTab.document.body.style.cssText = "margin:0;padding:36px;background:#090a0e;color:#e2e8f0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;";
+          preopenedTab.document.body.textContent = `Staging ${{p.notebookName}} (${{p.name}}) for ${{epId || "episode"}} on Google Drive...`;
+        }} catch (_e) {{}}
+      }}
+    }}
+
+    const origBtnText = btnEl ? btnEl.textContent : "";
+    kcState.colabLaunching = true;
+    updateKcApproveBar();
+    if (btnEl) {{
+      btnEl.disabled = true;
+      btnEl.textContent = effMode === "autorun" ? "Starting Auto-Run..." : "Staging Notebook...";
+    }}
+
+    const runPanel = $("kcColabRunPanel");
+    renderKcColabRunner({{
+      active: effMode === "autorun",
+      state: "launching",
+      notebook_name: p.notebookName,
+      episode_id: epId,
+      message: fromDraft
+        ? `Publishing episode.json and staging ${{p.notebookName}} (${{p.name}}) on Google Drive...`
+        : `Staging ${{p.notebookName}} (${{p.name}}) for ${{epId}} on Google Drive...`,
+    }});
+    if (runPanel && typeof runPanel.scrollIntoView === "function") {{
+      runPanel.scrollIntoView({{ behavior: "smooth", block: "nearest" }});
+    }}
+
+    try {{
+      const payload = {{
+        mode: effMode,
+        render_profile: kcState.profileId,
+        publish_first: fromDraft,
+      }};
+      if (fromDraft) {{
+        syncDraftPromptsForProfile(kcState.profileId);
+        payload.episode = kcState.draft;
+      }} else {{
+        payload.episode_id = epId;
+      }}
+      const res = await apiFetch(chApi("/colab/launch"), {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify(payload),
+      }});
+
+      if (res && res.autorun) {{
+        renderKcColabRunner(res.autorun);
+      }}
+
+      if (effMode === "open_tab") {{
+        const colabUrl = (res && res.colab_url) || (res && res.staged && res.staged.colab_url) || "";
+        if (colabUrl) {{
+          if (preopenedTab && !preopenedTab.closed) {{
+            preopenedTab.location.href = colabUrl;
+          }} else {{
+            window.open(colabUrl, "_blank", "noopener,noreferrer");
+          }}
+        }} else if (preopenedTab && !preopenedTab.closed) {{
+          preopenedTab.close();
+        }}
+        showAlert(`Opened ${{res.notebook_name || p.notebookName}} (${{p.name}}) for ${{res.episode_id || epId}} in Colab!`, "success");
+      }} else {{
+        showAlert(`Started Colab Auto-Run with ${{res.notebook_name || p.notebookName}} (${{p.name}}) for ${{res.episode_id || epId}}.`, "success");
+        pollKcColabStatus();
+      }}
+
+      if (fromDraft) {{
+        await loadKnightcoreChannel(kcState.channelId);
+      }}
+    }} catch (err) {{
+      if (preopenedTab && !preopenedTab.closed) {{
+        preopenedTab.close();
+      }}
+      const errMsg = (err && err.message) ? err.message : "Failed to launch Google Colab run.";
+      renderKcColabRunner({{
+        active: false,
+        state: "failed",
+        notebook_name: p.notebookName,
+        episode_id: epId,
+        error: errMsg,
+        message: `Launch failed: ${{errMsg}}`,
+      }});
+      showAlert(errMsg, "error");
+    }} finally {{
+      kcState.colabLaunching = false;
+      if (btnEl) {{
+        btnEl.disabled = false;
+        btnEl.textContent = origBtnText;
+      }}
+      updateKcApproveBar();
+    }}
+  }}
+
   function renderKcEpisodes() {{
     const el = $("kcEpisodesList");
     const cid = kcState.channelId || "knightcore";
+    const p = KC_PROFILES[kcState.profileId] || KC_PROFILES.realism_30step;
     if (!kcState.episodes.length) {{
       el.textContent = `No published ${{cid}} episodes on Drive yet.`;
       return;
@@ -6696,22 +7032,51 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     el.textContent = "";
     for (const ep of kcState.episodes.slice(0, 8)) {{
       const row = document.createElement("div");
-      row.style.cssText = "display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-bottom:1px solid var(--border);font-family:var(--mono);font-size:11px;";
+      row.className = "ep-row";
+
       const info = document.createElement("span");
       const strong = document.createElement("strong");
       strong.textContent = ep.episode_id || "episode";
       info.appendChild(strong);
-      info.appendChild(document.createTextNode(` · clips: ${{ep.rendered_clip_count || 0}} · master: ${{ep.has_master ? "READY" : "pending"}}`));
+      const clipsCount = ep.rendered_clip_count || 0;
+      const masterLbl = ep.has_master ? "READY" : "pending";
+      info.appendChild(document.createTextNode(` · clips: ${{clipsCount}} · master: ${{masterLbl}}`));
       row.appendChild(info);
+
+      const actions = document.createElement("div");
+      actions.className = "ep-row-actions";
+
+      const openColabBtn = document.createElement("button");
+      openColabBtn.type = "button";
+      openColabBtn.className = "btn-xs btn-colab";
+      openColabBtn.textContent = `Open in Colab (${{p.name}}) ↗`;
+      openColabBtn.title = `Stage ${{p.notebookName}} for ${{ep.episode_id}} and open in a new Colab tab`;
+      openColabBtn.addEventListener("click", () => {{
+        launchKcColabRun("open_tab", {{ episodeId: ep.episode_id, fromDraft: false, buttonEl: openColabBtn }});
+      }});
+      actions.appendChild(openColabBtn);
+
+      const autoRunBtn = document.createElement("button");
+      autoRunBtn.type = "button";
+      autoRunBtn.className = "btn-xs btn-autorun";
+      autoRunBtn.textContent = "Auto-Run ▶";
+      autoRunBtn.title = `Launch automated Colab run for ${{ep.episode_id}} with ${{p.notebookName}}`;
+      autoRunBtn.addEventListener("click", () => {{
+        launchKcColabRun("autorun", {{ episodeId: ep.episode_id, fromDraft: false, buttonEl: autoRunBtn }});
+      }});
+      actions.appendChild(autoRunBtn);
+
       if (ep.web_view_link) {{
         const a = document.createElement("a");
         a.href = ep.web_view_link;
         a.target = "_blank";
         a.rel = "noopener noreferrer";
-        a.textContent = "Open in Drive ↗";
-        a.style.color = "#fca5a5";
-        row.appendChild(a);
+        a.textContent = "Drive ↗";
+        a.style.cssText = "color:#fca5a5;margin-left:4px;";
+        actions.appendChild(a);
       }}
+
+      row.appendChild(actions);
       el.appendChild(row);
     }}
   }}
@@ -6768,7 +7133,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
     const dialMode = kcState.dialogueMode || (kcState.draft && kcState.draft.dialogue_mode) || "non_verbal_only";
     const dialogueViolation = dialMode === "non_verbal_only" && DIALOGUE_TAG_RE.test(promptText);
-    const isTurbo = kcState.profileId === "turbo_4step";
+    const isTurbo = kcState.profileId === "turbo_8step";
     const turboViolation = isTurbo && REALISM_TOKEN_RE.test(promptText);
     const refsValid = K >= 1 && K <= 9 && ghostCount === 0 && outOfRange === 0;
     return {{
@@ -6882,7 +7247,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
     let totalSec = 0;
     let allClipsHealthy = true;
-    const isRealismOn = kcState.profileId !== "turbo_4step";
+    const isRealismOn = kcState.profileId !== "turbo_8step";
     draft.clips.forEach((c) => {{
       const cf = Number(c.num_frames || 124);
       const cd = Number(c.duration_sec || kcDurationForFrames(cf));
@@ -7207,7 +7572,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       kcState.clipCount = Number(prefs.default_clip_count || manifest.default_clip_count || 6);
       kcState.autopilot = Boolean(prefs.autopilot);
       kcState.backend = prefs.compiler_backend || "agy-local";
-      kcState.targetKnightCount = Math.max(1, Math.min(3, Number(prefs.target_knight_count || 2)));
+      kcState.targetKnightCount = Math.max(1, Math.min(9, Number(prefs.target_knight_count || 2)));
       kcState.excludedSubjectIds = Array.isArray(prefs.excluded_subject_ids) ? prefs.excluded_subject_ids.slice() : [];
       kcState.excludedSetIds = Array.isArray(prefs.excluded_set_ids) ? prefs.excluded_set_ids.slice() : [];
       kcState.excludedItemIds = Array.isArray(prefs.excluded_item_ids) ? prefs.excluded_item_ids.slice() : [];
@@ -7227,7 +7592,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       const rp = data.sticky_render_profile || manifest.sticky_render_profile || {{}};
       renderChannelSwitcher();
       renderChannelIdentityAndSettings();
-      applyKcProfileUI(rp.profile_id || prefs.render_profile || "final_20step_realism");
+      applyKcProfileUI(rp.profile_id || prefs.render_profile || "realism_30step");
       renderKcKnightCountBtns();
       updateKcComposerButtons();
       renderKcSeeds();
@@ -7237,6 +7602,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       renderKcMusic();
       renderKcEpisodes();
       renderKcDraft();
+      pollKcColabStatus();
     }} catch (err) {{
       showAlert(err.message || `Failed to load channel pack "${{cid}}".`, "error");
     }}
@@ -7648,7 +8014,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
   document.querySelectorAll("#kcKnightCountGroup .seg-opt").forEach((btn) => {{
     btn.addEventListener("click", () => {{
-      kcState.targetKnightCount = Math.max(1, Math.min(3, Number(btn.dataset.kcount || 2)));
+      kcState.targetKnightCount = Math.max(1, Math.min(9, Number(btn.dataset.kcount || 2)));
       renderKcKnightCountBtns();
       persistKcPoolState();
     }});
@@ -7670,7 +8036,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       pool[i] = pool[j];
       pool[j] = tmp;
     }}
-    const k = Math.max(1, Math.min(kcState.targetKnightCount, pool.length, 3));
+    const k = Math.max(1, Math.min(kcState.targetKnightCount, pool.length, 9));
     kcState.selectedSubjectIds = pool.slice(0, k).map((p) => p.id);
     const dt = Math.max(0.1, performance.now() - t0).toFixed(1);
     $("kcKnightRandMetric").textContent = `${{dt}} ms · 0 tok`;
@@ -7882,12 +8248,14 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     if (!kcState.draft) return;
     $("kcPublishBtn").disabled = true;
     try {{
+      syncDraftPromptsForProfile(kcState.profileId);
       const res = await apiFetch(chApi("/episodes/publish"), {{
         method: "POST",
         headers: {{ "Content-Type": "application/json" }},
         body: JSON.stringify({{ episode: kcState.draft }}),
       }});
-      showAlert(`Published ${{res.drive_rel_path}} (${{res.verified_assets_count}} Drive assets verified). Ready for MiniMax_H3_Episode_Engine.ipynb!`, "success");
+      const p = KC_PROFILES[kcState.profileId] || KC_PROFILES.realism_30step;
+      showAlert(`Published ${{res.drive_rel_path}} (${{res.verified_assets_count}} Drive assets verified). Ready for ${{p.notebookName}}!`, "success");
       await loadKnightcoreChannel(kcState.channelId);
     }} catch (err) {{
       showAlert(err.message, "error");
@@ -7895,6 +8263,19 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       updateKcApproveBar();
     }}
   }});
+  if ($("kcOpenColabTabBtn")) {{
+    $("kcOpenColabTabBtn").addEventListener("click", () => {{
+      launchKcColabRun("open_tab", {{ fromDraft: true, buttonEl: $("kcOpenColabTabBtn") }});
+    }});
+  }}
+  if ($("kcAutorunColabBtn")) {{
+    $("kcAutorunColabBtn").addEventListener("click", () => {{
+      launchKcColabRun("autorun", {{ fromDraft: true, buttonEl: $("kcAutorunColabBtn") }});
+    }});
+  }}
+  if ($("kcStopColabAutorunBtn")) {{
+    $("kcStopColabAutorunBtn").addEventListener("click", stopKcColabAutorun);
+  }}
 
   $("kcUploadSetBtn").addEventListener("click", () => $("kcSetFileInput").click());
   $("kcSetFileInput").addEventListener("change", async (ev) => {{
@@ -7996,6 +8377,7 @@ class FilmsLocalServer:
         ortho_generator_fn: Optional[Callable[[str, Sequence[str], str], bytes]] = None,
         agy_runner_fn: Optional[Callable[..., Any]] = None,
         qwen_client_fn: Optional[Callable[..., Any]] = None,
+        colab_worker_fn: Optional[Callable[..., None]] = None,
     ) -> None:
         self.env: Optional[Dict[str, str]] = dict(env) if env is not None else None
         self.auth_manager = auth_manager or FilmsAuthManager(config=config, env=self.env)
@@ -8004,6 +8386,7 @@ class FilmsLocalServer:
         self._ortho_generator_fn = ortho_generator_fn
         self._agy_runner_fn = agy_runner_fn
         self._qwen_client_fn = qwen_client_fn
+        self._colab_worker_fn = colab_worker_fn
         self._channel_store: Any = None
 
         self.bootstrap_token: str = secrets.token_urlsafe(32)
@@ -8046,6 +8429,12 @@ class FilmsLocalServer:
     def stop(self) -> None:
         with self._shutdown_lock:
             self.stop_requested.set()
+            try:
+                from platodoom.films_colab import stop_episode_colab_autorun
+
+                stop_episode_colab_autorun(wait_sec=0.5)
+            except Exception:
+                pass
             try:
                 self.ortho_store.clear_all()
             except Exception:
@@ -9099,6 +9488,49 @@ class FilmsLocalServer:
                                 self._send_json(
                                     200,
                                     {"ok": True, "channel_id": cid, "episodes": episodes},
+                                )
+                                return
+
+                            if method == "POST" and subpath == "colab/launch":
+                                from platodoom.films_colab import launch_episode_on_colab
+
+                                body = dict(self._read_json_body())
+                                res = launch_episode_on_colab(
+                                    owner._get_channel_store(),
+                                    cid,
+                                    mode=str(body.get("mode") or "open_tab"),
+                                    episode_id=body.get("episode_id"),
+                                    manifest=body.get("episode") or body.get("draft"),
+                                    render_profile=body.get("render_profile") or body.get("profile_id"),
+                                    reroll_clip=int(body.get("reroll_clip") or 0),
+                                    publish_first=bool(body.get("publish_first", True)),
+                                    headless=bool(body.get("headless", False)),
+                                    env=owner.env,
+                                    worker_fn=owner._colab_worker_fn,
+                                )
+                                self._send_json(200, res)
+                                return
+
+                            if method == "GET" and subpath == "colab/status":
+                                from platodoom.films_colab import get_episode_colab_autorun_status
+
+                                self._send_json(
+                                    200,
+                                    {
+                                        "ok": True,
+                                        "channel_id": cid,
+                                        "autorun": get_episode_colab_autorun_status(),
+                                    },
+                                )
+                                return
+
+                            if method == "POST" and subpath == "colab/stop":
+                                from platodoom.films_colab import stop_episode_colab_autorun
+
+                                st = stop_episode_colab_autorun(wait_sec=1.0)
+                                self._send_json(
+                                    200,
+                                    {"ok": True, "channel_id": cid, "autorun": st},
                                 )
                                 return
 

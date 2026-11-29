@@ -71,7 +71,7 @@ DEFAULT_USER_CONFIG_SCHEMA: Dict[str, Any] = {
                 "dialogue_mode": "non_verbal_only",
                 "music_mode": "external_bed_only",
                 "episode_mode": "multi_scenario_montage",
-                "render_profile": "final_20step_realism",
+                "render_profile": "realism_30step",
                 "compiler_backend": "agy-local",
                 "default_clip_count": 6,
                 "autopilot": False,

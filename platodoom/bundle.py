@@ -39,6 +39,7 @@ RUNTIME_BUNDLE_MANIFEST: Tuple[str, ...] = (
     "platodoom/discovery.py",
     "platodoom/episode_compiler.py",
     "platodoom/films.py",
+    "platodoom/films_colab.py",
     "platodoom/leases.py",
     "platodoom/mcp_bridge.py",
     "platodoom/onboarding.py",

@@ -931,51 +931,20 @@ def _preassign_clip_references(
 ) -> List[List[Dict[str, Any]]]:
     """
     Deterministically assigns compacted `<Picture 1..K>` / `<Subject 1..K>` references for each clip
-    strictly from operator-selected or `@mentioned` references (`person` -> `weapon`/`prop`/`vehicle` -> `set`).
+    preserving ALL operator-selected references (`person` -> `weapon`/`prop`/`vehicle` -> `set`),
+    failing fast if a clip would exceed MiniMax-H3's 9-reference ceiling (`MAX_REFS_PER_CLIP`).
     """
     plan: List[List[Dict[str, Any]]] = []
-    subj_list = list(subjects or [])
-    set_list = list(sets or [])
+    subj_list = [dict(s) for s in (subjects or [])]
+    set_list = [dict(st) for st in (sets or [])]
     for idx in range(1, int(clip_count) + 1):
         sd = clip_seeds[idx - 1] if (clip_seeds and idx - 1 < len(clip_seeds)) else None
         seed_text = str(sd.get("text") or "") if isinstance(sd, Mapping) else str(premise or "")
         combined_text = f"{seed_text} {premise}".strip()
-        mentions = _extract_at_mentions(combined_text)
 
-        mentioned_nums = sorted(
-            {
-                int(m.group(1) or m.group(2))
-                for m in re.finditer(r"\bSubject\s+(\d+)\b|<\s*Subject\s+(\d+)\s*>", seed_text, flags=re.IGNORECASE)
-                if m.group(1) or m.group(2)
-            }
-        )
-        chosen_subjs: List[Dict[str, Any]] = []
-        if mentioned_nums and subj_list:
-            for n in mentioned_nums:
-                if 1 <= n <= len(subj_list):
-                    s_cand = dict(subj_list[n - 1])
-                    if s_cand not in chosen_subjs:
-                        chosen_subjs.append(s_cand)
-        for mention in mentions:
-            for s in subj_list:
-                if _matches_ref_token(s, mention) and dict(s) not in chosen_subjs:
-                    chosen_subjs.append(dict(s))
-        if not chosen_subjs and subj_list:
-            if not mentioned_nums:
-                # Custom prompt without explicit "Subject 1"/"Subject 2" numbering: include all selected people
-                chosen_subjs = [dict(s) for s in subj_list[:MAX_REFS_PER_CLIP]]
-            else:
-                chosen_subjs = [dict(subj_list[(idx - 1) % len(subj_list)])]
-
+        chosen_subjs: List[Dict[str, Any]] = [dict(s) for s in subj_list]
         bound_items = _resolve_seed_bound_items(seed=sd, premise_text=combined_text, available_items=items)
-
-        chosen_sets: List[Dict[str, Any]] = []
-        for mention in mentions:
-            for st in set_list:
-                if _matches_ref_token(st, mention) and dict(st) not in chosen_sets:
-                    chosen_sets.append(dict(st))
-        if not chosen_sets and set_list:
-            chosen_sets = [dict(set_list[(idx - 1) % len(set_list)])]
+        chosen_sets: List[Dict[str, Any]] = [dict(st) for st in set_list]
 
         clip_refs: List[Dict[str, Any]] = []
         slot = 1
@@ -1022,7 +991,18 @@ def _preassign_clip_references(
                 }
             )
             slot += 1
-        plan.append(clip_refs[:MAX_REFS_PER_CLIP])
+        if len(clip_refs) > MAX_REFS_PER_CLIP:
+            raise FilmsValidationError(
+                "CLIP_LIMIT_EXCEEDED",
+                (
+                    f"Clip {idx} has {len(clip_refs)} selected references "
+                    f"({len(chosen_subjs)} people, {len(bound_items)} assets, {len(chosen_sets)} sets), "
+                    f"exceeding MiniMax-H3's ceiling of {MAX_REFS_PER_CLIP}. "
+                    f"Deselect {len(clip_refs) - MAX_REFS_PER_CLIP} reference(s) and try again."
+                ),
+                status_code=400,
+            )
+        plan.append(clip_refs)
     return plan
 
 
@@ -1078,7 +1058,16 @@ def _adapt_scenario_for_attached_refs(
                 return f"<Subject {slot}>"
         return tok.replace("_", " ")
 
-    return _AT_MENTION_RE.sub(_replace_mention, text)
+    text = _AT_MENTION_RE.sub(_replace_mention, text)
+
+    mentioned_slots = {
+        int(m.group(1))
+        for m in re.finditer(r"<\s*Subject\s+(\d+)\s*>", text, flags=re.IGNORECASE)
+    }
+    unmentioned_people = [f"<Subject {slot}>" for slot in person_slots if slot not in mentioned_slots]
+    if unmentioned_people:
+        text = f"{text} (Include {', '.join(unmentioned_people)} in the scene action.)"
+    return text
 
 
 def _build_episode_compiler_prompt(
@@ -1384,14 +1373,7 @@ def _assign_clip_references(
             if ent and ent[0] == "person" and ent[1] not in chosen_subjects:
                 chosen_subjects.append(ent[1])
         if not chosen_subjects:
-            # Check seed / premise for explicit Subject 1 / Subject 2 count so we don't pad unmentioned cast
-            seed_txt = str((clip_seed.get("text") if isinstance(clip_seed, Mapping) else "") or premise_text or "")
-            seed_subj_nums = sorted({int(m.group(1) or m.group(2)) for m in _PROMPT_SUBJ_REF_RE.finditer(seed_txt)})
-            for s_num in seed_subj_nums:
-                if 1 <= s_num <= len(subjects) and subjects[s_num - 1] not in chosen_subjects:
-                    chosen_subjects.append(subjects[s_num - 1])
-        if not chosen_subjects:
-            chosen_subjects = list(subjects[: min(2, len(subjects))])
+            chosen_subjects = list(subjects)
 
     if not chosen_items and items:
         for m in _PROMPT_ITEM_REF_RE.finditer(prompt_str):
@@ -1424,7 +1406,7 @@ def _assign_clip_references(
             if ent and ent[0] == "set" and ent[1] not in chosen_sets:
                 chosen_sets.append(ent[1])
         if not chosen_sets and not has_explicit_set_ids:
-            chosen_sets = [sets[(clip_index - 1) % len(sets)]]
+            chosen_sets = list(sets)
 
     # Build compacted contiguous 1..K references: person -> weapon/prop/vehicle -> set (0 ghost refs)
     refs_out: List[Dict[str, Any]] = []
@@ -1575,7 +1557,7 @@ def _build_clip_ref2va_prompt(
     raw_soundscape = str(rc.get("overall_soundscape") or rc.get("sfx_notes") or "").strip()
     raw_music = str(rc.get("non_diegetic_music") or "N/A").strip() or "N/A"
     wf = str((render_profile or {}).get("workflow_mode") or "").strip().lower()
-    use_realism = False if wf == "draft_turbo_4step" else bool((render_profile or {}).get("use_realism_lora", True))
+    use_realism = False if wf in ("draft_turbo_8step", "draft_turbo_4step") else bool((render_profile or {}).get("use_realism_lora", True))
 
     # Case 1: Caller explicitly provided a full 6-section Ref2VA prompt -> normalize & validate
     if raw_prompt and is_ref2va_prompt(raw_prompt):
@@ -1951,16 +1933,31 @@ def compile_verbatim_episode(
                 f"Episode clip_count must be between {MIN_EPISODE_CLIPS} and {MAX_EPISODE_CLIPS}; got {clip_count}.",
             )
         bound_items = _resolve_seed_bound_items(seed=None, premise_text=premise, available_items=items)
-        subj_slots = [f"<Subject {i}>" for i in range(1, min(len(subjects), 2) + 1)]
-        subjs_tag = " and ".join(subj_slots) if subj_slots else "<Subject 1>"
+        total_refs = len(subjects) + len(bound_items) + len(sets)
+        if total_refs > MAX_REFS_PER_CLIP:
+            raise FilmsValidationError(
+                "CLIP_LIMIT_EXCEEDED",
+                (
+                    f"Selected {total_refs} references ({len(subjects)} people, {len(bound_items)} assets, {len(sets)} sets), "
+                    f"exceeding MiniMax-H3's ceiling of {MAX_REFS_PER_CLIP}. "
+                    f"Deselect {total_refs - MAX_REFS_PER_CLIP} reference(s) and try again."
+                ),
+                status_code=400,
+            )
+        subj_slots = [f"<Subject {i}>" for i in range(1, len(subjects) + 1)]
+        subjs_tag = ", ".join(subj_slots[:-1]) + f" and {subj_slots[-1]}" if len(subj_slots) > 1 else (subj_slots[0] if subj_slots else "<Subject 1>")
         item_offset = len(subj_slots)
         item_suffix = (
             " with " + " and ".join(f"<Subject {item_offset + idx}>" for idx in range(1, len(bound_items) + 1))
             if bound_items
             else ""
         )
-        set_slot_idx = item_offset + len(bound_items) + 1
-        set_suffix = f" inside <Subject {set_slot_idx}>" if sets else ""
+        set_offset = item_offset + len(bound_items)
+        set_suffix = (
+            " inside " + " and ".join(f"<Subject {set_offset + idx}>" for idx in range(1, len(sets) + 1))
+            if sets
+            else ""
+        )
         prepared_clips = []
         for idx in range(1, clip_count + 1):
             role = f"Clip {idx}"
@@ -1975,9 +1972,9 @@ def compile_verbatim_episode(
                     "detailed_description": base_desc,
                     "overall_soundscape": "Natural ambient room tone and physical impact sounds matching the visible action.",
                     "spoken_dialogue": "",
-                    "subject_labels": [s["label"] for s in subjects[: min(len(subjects), 2)]],
+                    "subject_labels": [s["label"] for s in subjects],
                     "item_ids": [it["item_id"] for it in bound_items],
-                    "set_ids": [sets[(idx - 1) % len(sets)]["set_id"]] if sets else [],
+                    "set_ids": [st["set_id"] for st in sets],
                     "craft_lookup_terms": [],
                 }
             )

@@ -27,6 +27,7 @@ const RUNTIME_BUNDLE_MANIFEST = [
   "platodoom/discovery.py",
   "platodoom/episode_compiler.py",
   "platodoom/films.py",
+  "platodoom/films_colab.py",
   "platodoom/leases.py",
   "platodoom/mcp_bridge.py",
   "platodoom/onboarding.py",
@@ -187,7 +188,7 @@ function bootstrapLocalPlatodoomRuntime(cwd, sourceRoot) {
         gemini_api_key: null,
         channels: {
           knightcore: {
-            render_profile: "final_20step_realism",
+            render_profile: "realism_30step",
             compiler_backend: "agy-local",
             default_clip_count: 6,
             autopilot: false,
