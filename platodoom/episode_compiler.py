@@ -1,8 +1,9 @@
 """
-platodoom/episode_compiler.py — Local Full-Agentic Prompt Compiler (`agy` + `craft-lookup` MCP),
-Optional Warm-Only `qwen3.8-27b` Backend, Level 2 OFF Verbatim Bypass, and Single-Clip Re-Roll.
+platodoom/episode_compiler.py — Plain Local Headless `agy` Prompt Compiler,
+Single-Clip Custom Clip Builder Compiler, Optional Warm-Only `qwen3.8-27b` Backend,
+Verbatim Bypass (`<= 200 ms`), and Single-Clip Re-Roll.
 
-Zero Colab GPU allocation is required for default local compilation (`agy-local`).
+Zero Colab GPU allocation and zero `craft-lookup` MCP dependencies.
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ from platodoom.channels import (
     CLIP_HEIGHT,
     CLIP_NUM_FRAMES,
     CLIP_WIDTH,
+    DEFAULT_ASPECT_RATIO,
     DEFAULT_EPISODE_CLIPS,
     FAST_MONTAGE_NUM_FRAMES,
     KIND_TO_ASSET_SUBFOLDER,
@@ -35,8 +37,10 @@ from platodoom.channels import (
     KNIGHTCORE_DEFAULT_AESTHETIC_VIBE,
     KNIGHTCORE_STYLE_BIBLE_VERSION,
     MAX_EPISODE_CLIPS,
+    MAX_MIXED_REFS_PER_CLIP,
     MAX_REFS_PER_CLIP,
     MAX_SPOKEN_WORDS_PER_CLIP,
+    MAX_VOICE_REFS_PER_CLIP,
     MIN_EPISODE_CLIPS,
     SEED_AUTO_ASSET_BINDING_MAP,
     VALID_ASSET_SUBFOLDERS,
@@ -44,8 +48,10 @@ from platodoom.channels import (
     VALID_DIALOGUE_MODES,
     VALID_EPISODE_MODES,
     VALID_MUSIC_MODES,
+    _extract_canonical_ref_coords,
     build_default_channel_manifest,
     clean_asset_label,
+    clean_voice_label,
     clip_duration_for_frames,
     count_spoken_words,
     draw_distinct_camera_styles,
@@ -53,6 +59,7 @@ from platodoom.channels import (
     draw_random_seed,
     format_ref2va_prompt,
     generate_episode_id,
+    get_channel_preferences,
     get_default_knightcore_camera_styles,
     get_knightcore_music_mix_defaults,
     get_knightcore_style_bible,
@@ -60,11 +67,15 @@ from platodoom.channels import (
     is_ref2va_prompt,
     load_channel_aesthetics_markdown,
     normalize_clip_picture_tokens,
+    normalize_voice_language,
+    normalize_voice_references,
     parse_ref2va_sections,
+    resolve_aspect_ratio_dimensions,
     resolve_render_profile,
     snap_clip_num_frames,
     strip_canned_soundscape_suffix,
     validate_channel_id,
+    validate_clip_reference_caps,
     validate_episode_manifest,
     validate_picture_tokens,
     validate_ref2va_prompt,
@@ -75,18 +86,19 @@ from platodoom.films import FilmsError, FilmsValidationError
 # Public Constants, Prompt-Refiner System Prompt & JSON Schemas
 # ---------------------------------------------------------------------------
 COMPILER_BACKENDS: Tuple[str, ...] = ("agy-local", "qwen3.8-27b")
-DEFAULT_AGY_COMPILER_MODEL: str = "gemini-3.8-flash-low"
+DEFAULT_AGY_COMPILER_MODEL: str = "gemini-4-hydrogen-high"
+DEFAULT_AGY_COMPILER_EFFORT: str = "high"
 FULL_COMPILE_TIMEOUT_SEC: float = 95.0
 CLIP_REROLL_TIMEOUT_SEC: float = 55.0
 
-MINIMAX_H3_REF2VA_SYSTEM_PROMPT: str = """Write the MiniMax-H3 Ref2VA fields (`summary`, `detailed_description`, `overall_soundscape`) for each clip in plain, direct language like a shooting script. Use simple, everyday nouns and verbs to state clearly what the camera sees and what happens step by step.
+MINIMAX_H3_REF2VA_SYSTEM_PROMPT: str = """Write the MiniMax-H3 Ref2VA fields (`summary`, `detailed_description`, `overall_soundscape`) for each clip in simple, straightforward, practical language like a shooting script. State clearly what the camera sees and what happens in chronological order.
 
 For each clip, output:
-1. `summary`: One plain sentence stating the main action of the clip using the attached `<Subject 1..K>` tags.
-2. `detailed_description`: Start directly with `[Shot 1]`. State the Camera Style and setting, where `<Subject 1..K>` are positioned, and the physical action and reaction in chronological order, applying the visual and motion style from `aesthetics.md` in plain words.
-   - Use `<Subject 1>` through `<Subject K>` for the attached references, and let the reference images define their appearance.
+1. `summary`: State the main focus of the clip using the attached `<Subject 1..K>` tags.
+2. `detailed_description`: Start directly with `[Shot 1]`. State the Camera Style, setting, where `<Subject 1..K>` are positioned, and what happens in chronological order, applying the visual and motion style from `aesthetics.md` in plain words.
+   - Use `<Subject 1>` through `<Subject K>` for the attached visual references, and let the reference images define their appearance.
    - Name any other people or objects from the Scenario in plain English words.
-3. `overall_soundscape`: One plain sentence listing the room or outdoor tone and the physical sounds of the action.
+3. `overall_soundscape`: Describe the ambient sound and diegetic sounds of the scene (never repeat spoken dialogue here).
 """
 
 REF2VA_PROMPT_REFINER_SYSTEM_PROMPT: str = MINIMAX_H3_REF2VA_SYSTEM_PROMPT
@@ -94,7 +106,7 @@ REF2VA_PROMPT_REFINER_SYSTEM_PROMPT: str = MINIMAX_H3_REF2VA_SYSTEM_PROMPT
 _CLIP_ITEM_SCHEMA: Dict[str, Any] = {
     "type": "object",
     "properties": {
-        "clip_index": {"type": "integer", "minimum": 1, "maximum": 8},
+        "clip_index": {"type": "integer", "minimum": 1, "maximum": MAX_EPISODE_CLIPS},
         "num_frames": {"type": "integer", "enum": [56, 73, 90, 107, 124]},
         "summary": {"type": "string"},
         "detailed_description": {"type": "string"},
@@ -133,6 +145,8 @@ CLIP_REROLL_JSON_SCHEMA: Dict[str, Any] = {
     "additionalProperties": True,
 }
 
+SINGLE_CLIP_COMPILE_JSON_SCHEMA: Dict[str, Any] = CLIP_REROLL_JSON_SCHEMA
+
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -154,291 +168,44 @@ def _resolve_agy_binary(env: Optional[Mapping[str, str]] = None) -> Optional[str
     return None
 
 
-def _parse_agy_mcp_list_craft_lookup(output: str) -> Tuple[bool, Optional[str]]:
-    """Parses `agy mcp list` stdout to verify whether `craft-lookup` is registered and enabled."""
-    for raw_line in (output or "").splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        parts = line.split()
-        if parts and parts[0].lower() == "craft-lookup":
-            status = parts[2].lower() if len(parts) >= 3 else ""
-            cmd_part = " ".join(parts[3:]) if len(parts) >= 4 else ""
-            return (status == "enabled"), (cmd_part or None)
-    return False, None
-
-
-def _resolve_craft_lookup_mcp_cfg(
+# ---------------------------------------------------------------------------
+# Preflight & Warm Endpoint Discovery (Plain Local Headless `agy` — Zero MCP)
+# ---------------------------------------------------------------------------
+def check_plain_agy_preflight(
     *,
     env: Optional[Mapping[str, str]] = None,
-    fallback_cmd_str: Optional[str] = None,
-) -> Optional[Dict[str, Any]]:
-    try:
-        from platodoom.discovery import discover_workspace_capabilities
-        from platodoom.mcp_bridge import _resolve_server_config
-
-        home_dir = Path(env["HOME"]).expanduser() if (env and env.get("HOME")) else None
-        caps = discover_workspace_capabilities(Path.cwd(), home_dir=home_dir, include_global=True)
-        cfg = _resolve_server_config("craft-lookup", capabilities=caps)
-        if isinstance(cfg, dict) and cfg.get("command"):
-            return cfg
-    except Exception:
-        pass
-
-    # Pure-stdlib fallback when optional PyYAML (used by discovery.py) is absent
-    home_base = Path(env["HOME"]).expanduser() if (env and env.get("HOME")) else Path.home()
-    for cfg_file in (
-        home_base / ".gemini" / "config" / "mcp_config.json",
-        home_base / ".gemini" / "antigravity" / "mcp_config.json",
-    ):
-        if cfg_file.is_file():
-            try:
-                raw = json.loads(cfg_file.read_text(encoding="utf-8"))
-                servers = raw.get("mcpServers") if isinstance(raw, dict) else {}
-                entry = servers.get("craft-lookup") if isinstance(servers, dict) else None
-                if isinstance(entry, dict) and entry.get("command"):
-                    return {
-                        "name": "craft-lookup",
-                        "scope": "user",
-                        "transport": "stdio",
-                        "command": str(entry["command"]),
-                        "args": [str(a) for a in (entry.get("args") or [])],
-                        "env": dict(entry.get("env") or {}),
-                    }
-            except Exception:
-                pass
-
-    if fallback_cmd_str:
-        tokens = fallback_cmd_str.strip().split()
-        if tokens:
-            return {
-                "name": "craft-lookup",
-                "scope": "user",
-                "transport": "stdio",
-                "command": tokens[0],
-                "args": tokens[1:],
-                "env": {"PYTHONUNBUFFERED": "1"},
-            }
-    return None
-
-
-def _execute_stdio_jsonrpc_pure_stdlib(
-    srv_cfg: Dict[str, Any],
-    method: str,
-    params: Dict[str, Any],
-    timeout_sec: float = 5.0,
 ) -> Dict[str, Any]:
-    """Reuses `platodoom.mcp_bridge._execute_stdio_jsonrpc` when available, with pure-stdlib JSON-RPC 2.0 fallback."""
-    try:
-        from platodoom.mcp_bridge import _execute_stdio_jsonrpc
-
-        return _execute_stdio_jsonrpc(srv_cfg, method, params, timeout_sec=timeout_sec)
-    except ImportError:
-        pass
-
-    import select
-
-    command = srv_cfg.get("command")
-    if not command:
-        return {"ok": False, "error": "Missing stdio command for MCP server."}
-    args = [str(a) for a in (srv_cfg.get("args") or [])]
-    child_env = dict(os.environ)
-    for k, v in (srv_cfg.get("env") or {}).items():
-        child_env[str(k)] = str(v)
-
-    init_req = {
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2024-11-05",
-            "capabilities": {},
-            "clientInfo": {"name": "platodoom", "version": "1.0.1"},
-        },
-    }
-    notif = {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}
-    target_req = {"jsonrpc": "2.0", "id": 2, "method": method, "params": params}
-
-    proc: Optional[subprocess.Popen[str]] = None
-    try:
-        proc = subprocess.Popen(
-            [str(command), *args],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env=child_env,
-            bufsize=1,
+    """
+    Fail-fast preflight verifying ONLY that the local headless `agy` binary exists
+    and is executable. Zero `agy mcp list` subprocesses and zero MCP JSON-RPC probes.
+    Raises `FilmsError("AGY_UNAVAILABLE", 503)` if `agy` is missing.
+    """
+    eff_env = dict(env) if env is not None else dict(os.environ)
+    agy_bin = _resolve_agy_binary(eff_env)
+    if not agy_bin:
+        raise FilmsError(
+            "AGY_UNAVAILABLE",
+            "Headless `agy` CLI binary was not found on PATH. Install/authenticate Antigravity CLI (`agy`), "
+            "or switch to Verbatim mode to author clip prompts directly.",
+            status_code=503,
+            details={"suggested_fallback": "verbatim"},
         )
-        assert proc.stdin is not None and proc.stdout is not None
-        proc.stdin.write(json.dumps(init_req) + "\n" + json.dumps(notif) + "\n" + json.dumps(target_req) + "\n")
-        proc.stdin.flush()
-
-        deadline = time.monotonic() + max(0.5, float(timeout_sec))
-        fd = proc.stdout.fileno()
-        buf = ""
-        while time.monotonic() < deadline:
-            remaining = max(0.05, deadline - time.monotonic())
-            ready, _, _ = select.select([fd], [], [], min(0.25, remaining))
-            if not ready:
-                if proc.poll() is not None and not buf:
-                    break
-                continue
-            chunk = os.read(fd, 65536).decode("utf-8", errors="replace")
-            if not chunk:
-                if proc.poll() is not None:
-                    break
-                continue
-            buf += chunk
-            while "\n" in buf:
-                line, buf = buf.split("\n", 1)
-                line = line.strip()
-                if not line.startswith("{"):
-                    continue
-                try:
-                    msg = json.loads(line)
-                except Exception:
-                    continue
-                if isinstance(msg, dict) and msg.get("id") == 2:
-                    if msg.get("error"):
-                        return {"ok": False, "error": msg["error"]}
-                    return {"ok": True, "result": msg.get("result")}
-        return {"ok": False, "error": "Timed out waiting for stdio JSON-RPC response."}
-    except Exception as exc:
-        return {"ok": False, "error": str(exc)}
-    finally:
-        if proc is not None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=1.0)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+    return {
+        "agy_bin": agy_bin,
+        "ready": True,
+        "label": "Local Headless agy",
+    }
 
 
-# ---------------------------------------------------------------------------
-# Preflight & Warm Endpoint Discovery
-# ---------------------------------------------------------------------------
 def check_agy_and_craft_lookup_preflight(
     *,
     env: Optional[Mapping[str, str]] = None,
     runner_fn: Optional[Callable[..., Any]] = None,
     mcp_probe_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """
-    Fail-fast preflight verifying:
-      1. Local `agy` binary is available and executable.
-      2. `craft-lookup` MCP server is enabled in `agy mcp list` AND responds live to JSON-RPC `tools/list`.
-    Raises `FilmsError("AGY_UNAVAILABLE", 503)` or `FilmsError("CRAFT_LOOKUP_UNAVAILABLE", 503)`.
-    """
-    eff_env = dict(env) if env is not None else dict(os.environ)
-    if str(eff_env.get("PLATODOOM_CRAFT_LOOKUP_DISABLED") or "").strip().lower() in ("1", "true", "yes"):
-        raise FilmsError(
-            "CRAFT_LOOKUP_UNAVAILABLE",
-            "craft-lookup MCP server is disabled or unreachable. Enable `craft-lookup` in `agy mcp list`, "
-            "or switch Level 2 OFF (Verbatim) to author 5-second clip prompts directly without MCP compilation.",
-            status_code=503,
-            details={"suggested_fallback": "level2_off_verbatim"},
-        )
-
-    agy_bin = _resolve_agy_binary(eff_env)
-    if not agy_bin:
-        raise FilmsError(
-            "AGY_UNAVAILABLE",
-            "Headless `agy` CLI binary was not found on PATH. Install/authenticate Antigravity CLI (`agy`), "
-            "or switch Level 2 OFF (Verbatim) to write clip prompts directly.",
-            status_code=503,
-            details={"suggested_fallback": "level2_off_verbatim"},
-        )
-
-    # 1. Verify `craft-lookup` is enabled in `agy mcp list`
-    run_proc = runner_fn or subprocess.run
-    try:
-        mcp_list_proc = run_proc(
-            [agy_bin, "mcp", "list"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=6.0,
-            env=eff_env,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise FilmsError(
-            "AGY_UNAVAILABLE",
-            "`agy mcp list` timed out after 6s while checking local `craft-lookup` availability.",
-            status_code=503,
-        ) from exc
-    except Exception as exc:
-        raise FilmsError(
-            "AGY_UNAVAILABLE",
-            f"Failed to execute `{agy_bin} mcp list`: {exc}",
-            status_code=503,
-        ) from exc
-
-    if int(getattr(mcp_list_proc, "returncode", 1)) != 0:
-        err_snip = str(getattr(mcp_list_proc, "stderr", "") or getattr(mcp_list_proc, "stdout", "")).strip()[:300]
-        raise FilmsError(
-            "AGY_UNAVAILABLE",
-            f"`agy mcp list` exited with code {mcp_list_proc.returncode}: {err_snip or 'unauthenticated or broken agy CLI'}",
-            status_code=503,
-        )
-
-    enabled_in_agy, cmd_str = _parse_agy_mcp_list_craft_lookup(str(getattr(mcp_list_proc, "stdout", "") or ""))
-    if not enabled_in_agy:
-        raise FilmsError(
-            "CRAFT_LOOKUP_UNAVAILABLE",
-            "`craft-lookup` MCP server is not enabled in `agy mcp list`. Level 2 compilation requires live "
-            "`craft-lookup` cinematography ontology access (never fabricated). Enable `craft-lookup` or switch "
-            "Level 2 OFF (Verbatim) to edit clip prompts directly.",
-            status_code=503,
-            details={"suggested_fallback": "level2_off_verbatim"},
-        )
-
-    # 2. Verify live JSON-RPC `tools/list` on `craft-lookup`
-    srv_cfg = _resolve_craft_lookup_mcp_cfg(env=eff_env, fallback_cmd_str=cmd_str)
-    if not srv_cfg:
-        raise FilmsError(
-            "CRAFT_LOOKUP_UNAVAILABLE",
-            "`craft-lookup` MCP server configuration could not be resolved locally. Switch Level 2 OFF (Verbatim) "
-            "or repair your `craft-lookup` MCP config.",
-            status_code=503,
-            details={"suggested_fallback": "level2_off_verbatim"},
-        )
-
-    if mcp_probe_fn is not None:
-        probe_res = mcp_probe_fn(srv_cfg)
-    else:
-        probe_res = _execute_stdio_jsonrpc_pure_stdlib(srv_cfg, "tools/list", {}, timeout_sec=5.0)
-
-    if not isinstance(probe_res, dict) or not probe_res.get("ok"):
-        err_detail = (probe_res or {}).get("error") if isinstance(probe_res, dict) else "no response"
-        raise FilmsError(
-            "CRAFT_LOOKUP_UNAVAILABLE",
-            f"`craft-lookup` MCP server failed live health probe ({err_detail}). "
-            "Switch Level 2 OFF (Verbatim) to author prompts directly without MCP compilation.",
-            status_code=503,
-            details={"suggested_fallback": "level2_off_verbatim", "probe_error": str(err_detail)},
-        )
-
-    tools_raw = ((probe_res.get("result") or {}).get("tools") or []) if isinstance(probe_res.get("result"), dict) else []
-    tool_names = [str(t.get("name") or "") for t in tools_raw if isinstance(t, dict) and t.get("name")]
-    if not any(t in tool_names for t in ("craft_lookup", "lookup_ontology_term")):
-        raise FilmsError(
-            "CRAFT_LOOKUP_UNAVAILABLE",
-            f"`craft-lookup` MCP server is reachable but does not expose expected cinematography lookup tools (found: {tool_names}). "
-            "Switch Level 2 OFF (Verbatim) to author clips directly.",
-            status_code=503,
-            details={"suggested_fallback": "level2_off_verbatim", "tools": tool_names},
-        )
-
-    return {
-        "agy_bin": agy_bin,
-        "craft_lookup_ready": True,
-        "tools": tool_names,
-        "craft_lookup_config": srv_cfg,
-    }
+    """Deprecated compatibility alias delegating strictly to `check_plain_agy_preflight` with zero MCP calls."""
+    _ = (runner_fn, mcp_probe_fn)
+    return check_plain_agy_preflight(env=env)
 
 
 def probe_warm_qwen_endpoint(
@@ -491,7 +258,7 @@ def get_compiler_capabilities(*, env: Optional[Mapping[str, str]] = None) -> Dic
                 "available": bool(agy_bin),
                 "agy_bin_found": bool(agy_bin),
                 "requires_colab_gpu": False,
-                "label": "agy (Local · Default)",
+                "label": "Local Headless agy",
             },
             "qwen3.8-27b": {
                 "available": warm_qwen is not None,
@@ -601,7 +368,8 @@ def _invoke_headless_agy(
     run_fn = subprocess_fn or subprocess.run
     bounded_timeout = max(5.0, float(timeout_sec))
     print_timeout_int = max(5, int(bounded_timeout))
-    effort = str(eff_env.get("PLATODOOM_AGY_COMPILER_EFFORT") or "low").strip() or "low"
+    raw_effort = eff_env.get("PLATODOOM_AGY_COMPILER_EFFORT")
+    effort = str(raw_effort).strip() if raw_effort is not None else ""
     raw_model = eff_env.get("PLATODOOM_AGY_COMPILER_MODEL")
     if raw_model is None:
         model_override = DEFAULT_AGY_COMPILER_MODEL
@@ -609,6 +377,12 @@ def _invoke_headless_agy(
         model_override = ""
     else:
         model_override = str(raw_model).strip()
+
+    model_embeds_effort = bool(
+        re.search(r"-(?:low|medium|high|xhigh|max)$", model_override, flags=re.IGNORECASE)
+    )
+    if not effort and not model_embeds_effort:
+        effort = DEFAULT_AGY_COMPILER_EFFORT
 
     with tempfile.TemporaryDirectory(prefix="platodoom_agy_compile_") as tmp_dir:
         schema_path = os.path.join(tmp_dir, "episode_schema.json")
@@ -621,9 +395,10 @@ def _invoke_headless_agy(
             "--json-schema", schema_path,
             "--disable-slash-commands",
             "--dangerously-skip-permissions",
-            "--effort", effort,
             "--print-timeout", f"{print_timeout_int}s",
         ]
+        if effort and not (raw_effort is None and model_embeds_effort):
+            cmd.extend(["--effort", effort])
         if model_override:
             cmd.extend(["--model", model_override])
         seen_dirs: set[str] = set()
@@ -698,15 +473,23 @@ def _normalize_subject_inputs(raw_subjects: Sequence[Mapping[str, Any]]) -> List
     for idx, item in enumerate(raw_subjects or [], start=1):
         if not isinstance(item, Mapping):
             continue
-        fid = str(item.get("drive_file_id") or item.get("id") or "").strip()
-        fname = str(item.get("drive_name") or item.get("name") or f"subject_{idx}.png").strip()
+        coords = _extract_canonical_ref_coords(
+            item,
+            default_gcs_prefix="refs/people",
+            default_drive_rel_prefix="PLATODOOM_FILMS_REFS/people",
+        )
+        fname = coords["name"] or f"subject_{idx}.png"
         label = str(item.get("label") or f"Subject {idx}").strip()
-        rel = str(item.get("drive_rel_path") or f"PLATODOOM_FILMS_REFS/people/{fname}").strip()
         entry: Dict[str, Any] = {
             "label": label,
-            "drive_file_id": fid,
+            "id": coords["id"],
+            "name": fname,
+            "object_path": coords["object_path"],
+            "gcs_uri": coords["gcs_uri"],
+            "generation": coords["generation"],
+            "drive_file_id": coords["drive_file_id"],
             "drive_name": fname,
-            "drive_rel_path": rel,
+            "drive_rel_path": coords["drive_rel_path"],
             "size_bytes": int(item.get("size_bytes") or 0),
             "category": "people",
             "kind": "person",
@@ -723,16 +506,24 @@ def _normalize_set_inputs(raw_sets: Sequence[Mapping[str, Any]], channel_id: str
     for idx, item in enumerate(raw_sets or [], start=1):
         if not isinstance(item, Mapping):
             continue
-        fid = str(item.get("drive_file_id") or item.get("id") or "").strip()
-        fname = str(item.get("drive_name") or item.get("name") or f"set_{idx}.png").strip()
+        coords = _extract_canonical_ref_coords(
+            item,
+            default_gcs_prefix=f"channels/{channel_id}/sets",
+            default_drive_rel_prefix=f"PLATODOOM_FILMS/channels/{channel_id}/sets",
+        )
+        fname = coords["name"] or f"set_{idx}.png"
         set_id = str(item.get("set_id") or f"set_{idx}").strip()
-        rel = str(item.get("drive_rel_path") or f"PLATODOOM_FILMS/channels/{channel_id}/sets/{fname}").strip()
         entry_s: Dict[str, Any] = {
             "set_id": set_id,
             "label": str(item.get("label") or f"Set {idx}"),
-            "drive_file_id": fid,
+            "id": coords["id"],
+            "name": fname,
+            "object_path": coords["object_path"],
+            "gcs_uri": coords["gcs_uri"],
+            "generation": coords["generation"],
+            "drive_file_id": coords["drive_file_id"],
             "drive_name": fname,
-            "drive_rel_path": rel,
+            "drive_rel_path": coords["drive_rel_path"],
             "size_bytes": int(item.get("size_bytes") or 0),
             "category": "sets",
             "kind": "set",
@@ -747,61 +538,140 @@ def _normalize_set_inputs(raw_sets: Sequence[Mapping[str, Any]], channel_id: str
 def _normalize_music_input(raw_music: Optional[Mapping[str, Any]], channel_id: str) -> Optional[Dict[str, Any]]:
     if not isinstance(raw_music, Mapping):
         return None
-    fid = str(raw_music.get("drive_file_id") or raw_music.get("id") or "").strip()
-    fname = str(raw_music.get("drive_name") or raw_music.get("name") or "").strip()
-    if not fid and not fname:
+    coords = _extract_canonical_ref_coords(
+        raw_music,
+        default_gcs_prefix=f"channels/{channel_id}/music",
+        default_drive_rel_prefix=f"PLATODOOM_FILMS/channels/{channel_id}/music",
+    )
+    if not coords["id"] and not coords["name"]:
         return None
     mix_defaults = get_knightcore_music_mix_defaults()
     raw_mix = raw_music.get("mix_config")
     if isinstance(raw_mix, Mapping):
         mix_defaults.update(raw_mix)
     return {
-        "drive_file_id": fid,
-        "drive_name": fname,
-        "drive_rel_path": str(raw_music.get("drive_rel_path") or f"PLATODOOM_FILMS/channels/{channel_id}/music/{fname}"),
+        "id": coords["id"],
+        "name": coords["name"],
+        "object_path": coords["object_path"],
+        "gcs_uri": coords["gcs_uri"],
+        "generation": coords["generation"],
+        "drive_file_id": coords["drive_file_id"],
+        "drive_name": coords["drive_name"],
+        "drive_rel_path": coords["drive_rel_path"],
         "size_bytes": int(raw_music.get("size_bytes") or 0),
         "mix_config": mix_defaults,
     }
 
 
 def _normalize_item_inputs(raw_items: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
-    """Normalizes physical object references (`assets/{props,weapons,vehicles}`) for Ref2VA binding."""
+    """Normalizes physical object references (`refs/assets/{props,weapons,vehicles}`) for Ref2VA binding."""
     out: List[Dict[str, Any]] = []
     for idx, item in enumerate(raw_items or [], start=1):
         if not isinstance(item, Mapping):
             continue
-        fid = str(item.get("drive_file_id") or item.get("id") or "").strip()
-        fname = str(item.get("drive_name") or item.get("name") or f"item_{idx}.png").strip()
         raw_sub = str(item.get("asset_subfolder") or item.get("subfolder") or "").strip().lower()
         raw_kind = str(item.get("kind") or "").strip().lower()
         if raw_sub not in VALID_ASSET_SUBFOLDERS:
-            # Infer subfolder from drive_rel_path if present
-            rel_low = str(item.get("drive_rel_path") or "").lower().replace("\\", "/")
+            rel_low = str(item.get("object_path") or item.get("drive_rel_path") or "").lower().replace("\\", "/")
             inferred_sub = ""
             for cand_sub in VALID_ASSET_SUBFOLDERS:
-                if f"/assets/{cand_sub}/" in rel_low or rel_low.startswith(f"assets/{cand_sub}/"):
+                if f"/assets/{cand_sub}/" in rel_low or rel_low.startswith(f"assets/{cand_sub}/") or rel_low.startswith(f"refs/assets/{cand_sub}/"):
                     inferred_sub = cand_sub
                     break
             raw_sub = inferred_sub or KIND_TO_ASSET_SUBFOLDER.get(raw_kind, "props")
         kind = raw_kind if raw_kind in ("weapon", "prop", "vehicle") else ASSET_SUBFOLDER_TO_KIND.get(raw_sub, "prop")
+        coords = _extract_canonical_ref_coords(
+            item,
+            default_gcs_prefix=f"refs/assets/{raw_sub}",
+            default_drive_rel_prefix=f"PLATODOOM_FILMS_REFS/assets/{raw_sub}",
+        )
+        fname = coords["name"] or f"item_{idx}.png"
         item_id = str(item.get("item_id") or f"item_{idx}").strip()
         asset_label = clean_asset_label(item, fallback_kind=kind)
-        rel = str(item.get("drive_rel_path") or f"PLATODOOM_FILMS_REFS/assets/{raw_sub}/{fname}").strip()
         entry_i: Dict[str, Any] = {
             "item_id": item_id,
             "label": str(item.get("label") or asset_label),
             "asset_label": asset_label,
             "kind": kind,
             "asset_subfolder": raw_sub,
-            "drive_file_id": fid,
+            "id": coords["id"],
+            "name": fname,
+            "object_path": coords["object_path"],
+            "gcs_uri": coords["gcs_uri"],
+            "generation": coords["generation"],
+            "drive_file_id": coords["drive_file_id"],
             "drive_name": fname,
-            "drive_rel_path": rel,
+            "drive_rel_path": coords["drive_rel_path"],
             "size_bytes": int(item.get("size_bytes") or 0),
             "category": "assets",
         }
         if "selected" in item:
             entry_i["selected"] = bool(item.get("selected"))
         out.append(entry_i)
+    return out
+
+
+def _normalize_voice_inputs(raw_voices: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    """Normalizes standalone voice references (`refs/voices/`) for Ref2VA `<Audio 1..3>` binding."""
+    out: List[Dict[str, Any]] = []
+    for idx, item in enumerate(raw_voices or [], start=1):
+        if not isinstance(item, Mapping):
+            continue
+        coords = _extract_canonical_ref_coords(
+            item,
+            default_gcs_prefix="refs/voices",
+            default_drive_rel_prefix="PLATODOOM_FILMS_REFS/voices",
+        )
+        if not coords["id"] and not coords["name"]:
+            continue
+        fname = coords["name"] or f"voice_{idx}.wav"
+        vlbl = clean_voice_label(item, fallback=f"voice {idx}")
+        raw_role = str(item.get("target_role") or "").strip().lower()
+        target_role = "narrator" if raw_role == "narrator" else "subject"
+        raw_slot = item.get("target_subject_slot")
+        target_slot: Optional[int] = None
+        if target_role != "narrator" and raw_slot is not None and str(raw_slot).strip() != "":
+            try:
+                parsed_slot = int(raw_slot)
+                if parsed_slot >= 1:
+                    target_slot = parsed_slot
+            except (TypeError, ValueError):
+                target_slot = None
+        raw_dur = item.get("duration_sec")
+        dur_val: Optional[float] = None
+        if raw_dur is not None and raw_dur != "":
+            try:
+                dur_f = float(raw_dur)
+                if dur_f > 0:
+                    dur_val = round(dur_f, 2)
+            except (TypeError, ValueError):
+                dur_val = None
+        entry_v: Dict[str, Any] = {
+            "voice_id": str(item.get("voice_id") or f"voice_{idx}").strip(),
+            "label": str(item.get("label") or vlbl).strip(),
+            "voice_label": vlbl,
+            "kind": "voice",
+            "category": "voices",
+            "id": coords["id"],
+            "name": fname,
+            "object_path": coords["object_path"],
+            "gcs_uri": coords["gcs_uri"],
+            "generation": coords["generation"],
+            "drive_file_id": coords["drive_file_id"],
+            "drive_name": fname,
+            "drive_rel_path": coords["drive_rel_path"],
+            "size_bytes": int(item.get("size_bytes") or 0),
+            "duration_sec": dur_val,
+            "target_role": target_role,
+            "target_subject_id": str(item.get("target_subject_id") or "").strip() or None,
+            "target_subject_slot": target_slot,
+            "language": normalize_voice_language(item.get("language")),
+        }
+        if "selected" in item:
+            entry_v["selected"] = bool(item.get("selected"))
+        else:
+            entry_v["selected"] = True
+        out.append(entry_v)
     return out
 
 
@@ -823,7 +693,7 @@ def _matches_ref_token(entity: Mapping[str, Any], token: str) -> bool:
         return False
     fname = str(entity.get("drive_name") or entity.get("name") or "").strip().lower()
     stem = os.path.splitext(fname)[0].lower() if fname else ""
-    albl = str(entity.get("asset_label") or entity.get("label") or "").strip().lower()
+    albl = str(entity.get("voice_label") or entity.get("asset_label") or entity.get("label") or "").strip().lower()
     albl_slug = re.sub(r"[\s_-]+", "_", albl)
     stem_slug = re.sub(r"[\s_-]+", "_", stem)
     key_slug = re.sub(r"[\s_-]+", "_", key)
@@ -831,6 +701,7 @@ def _matches_ref_token(entity: Mapping[str, Any], token: str) -> bool:
         str(entity.get("drive_file_id") or "").strip().lower(),
         str(entity.get("id") or "").strip().lower(),
         str(entity.get("item_id") or "").strip().lower(),
+        str(entity.get("voice_id") or "").strip().lower(),
         str(entity.get("set_id") or "").strip().lower(),
         fname,
         stem,
@@ -839,8 +710,72 @@ def _matches_ref_token(entity: Mapping[str, Any], token: str) -> bool:
         stem_slug,
         f"{entity.get('asset_subfolder', '')}/{fname}".strip("/").lower(),
         f"{entity.get('asset_subfolder', '')}/{stem}".strip("/").lower(),
+        f"voices/{fname}".lower() if entity.get("kind") == "voice" else "",
+        f"voices/{stem}".lower() if entity.get("kind") == "voice" else "",
     }
+    candidates.discard("")
     return key in candidates or key_slug in candidates
+
+
+def _resolve_seed_bound_voices(
+    *,
+    seed: Optional[Mapping[str, Any]],
+    premise_text: str,
+    available_voices: Sequence[Mapping[str, Any]],
+) -> List[Dict[str, Any]]:
+    """
+    Resolves voice references for a clip:
+      1. Explicit `@mention` tags in `seed.text` or `premise_text` matching a voice filename/label.
+      2. Voices explicitly selected by the operator in the UI (`selected=True`).
+    """
+    if not available_voices:
+        return []
+    matched: List[Dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    def _add_voice(v: Mapping[str, Any]) -> None:
+        uid = str(v.get("drive_file_id") or v.get("drive_name") or v.get("voice_id"))
+        if uid not in seen_ids:
+            seen_ids.add(uid)
+            matched.append(dict(v))
+
+    combined_text = f"{seed.get('text', '') if isinstance(seed, Mapping) else ''} {premise_text}".strip()
+    for mention in _extract_at_mentions(combined_text):
+        for v in available_voices:
+            if _matches_ref_token(v, mention):
+                _add_voice(v)
+                break
+
+    for v in available_voices:
+        if v.get("selected") is True:
+            _add_voice(v)
+
+    return matched
+
+
+def _preassign_clip_voice_references(
+    *,
+    clip_count: int,
+    clip_seeds: Optional[Sequence[Mapping[str, Any]]],
+    premise: str,
+    voices: Sequence[Mapping[str, Any]],
+    clip_refs_plan: Sequence[Sequence[Mapping[str, Any]]],
+) -> List[List[Dict[str, Any]]]:
+    """
+    Deterministically assigns compacted `<Audio 1..M>` voice references (`0 <= M <= 3`,
+    `K + M <= 12`, total known duration `<= 15s`) per clip, auto-pairing to `<Subject N>`
+    or `narrator` with global speaker IDs `S1..SM`.
+    """
+    plan: List[List[Dict[str, Any]]] = []
+    for idx in range(1, int(clip_count) + 1):
+        sd = clip_seeds[idx - 1] if (clip_seeds and idx - 1 < len(clip_seeds)) else None
+        seed_text = str(sd.get("text") or "") if isinstance(sd, Mapping) else str(premise or "")
+        combined_text = f"{seed_text} {premise}".strip()
+        c_refs = list(clip_refs_plan[idx - 1]) if idx - 1 < len(clip_refs_plan) else []
+        bound = _resolve_seed_bound_voices(seed=sd, premise_text=combined_text, available_voices=voices)
+        norm_voices = normalize_voice_references(bound, visual_references=c_refs) if bound else []
+        plan.append(norm_voices)
+    return plan
 
 
 def _resolve_seed_bound_items(
@@ -1017,12 +952,45 @@ def _format_ref_slot_for_llm(slot: int, r: Mapping[str, Any]) -> str:
     return f"    - <Subject {slot}> (bound to <Picture {slot}>): person"
 
 
+def _format_voice_slot_for_llm(v: Mapping[str, Any]) -> str:
+    """Formats a voice reference slot `<Audio j>` for the LLM with its assigned speaker & language."""
+    aslot = int(v.get("audio_slot") or 1)
+    spk = str(v.get("speaker_id") or f"S{aslot}")
+    lang = str(v.get("language") or "English")
+    if v.get("target_role") == "subject" and v.get("target_subject_slot"):
+        tslot = int(v["target_subject_slot"])
+        return f"    - <Audio {aslot}> -> <Subject {tslot}> ({spk}), {lang}"
+    return f"    - <Audio {aslot}> -> off-screen narrator ({spk}), {lang}"
+
+
+def _build_voice_reference_instructions(voice_items: Sequence[Mapping[str, Any]]) -> str:
+    """Builds clean, example-free voice reference formatting instructions for attached roles only."""
+    if not voice_items:
+        return ""
+    has_subject = any(str(v.get("target_role") or "subject").strip().lower() != "narrator" for v in voice_items)
+    has_narrator = any(str(v.get("target_role") or "").strip().lower() == "narrator" for v in voice_items)
+    lines = [
+        "\nVoice References:",
+        "- Reference each attached `<Audio j>` where its assigned speaker talks, wrapping only `[Language]` and the spoken words inside `<d>...</d>` (keep delivery notes outside `<d>`).",
+    ]
+    if has_subject:
+        lines.append(
+            "- On-screen speaker format: `<Subject N> (Sx), using the voice from <Audio j>, says, <d>[Language] ...</d>`"
+        )
+    if has_narrator:
+        lines.append(
+            "- Off-screen narrator format: `The off-screen narrator (Sx), using the voice from <Audio j>, says in an off-screen voiceover: <d>[Language] ...</d>` (note that on-screen characters' lips remain closed)."
+        )
+    return "\n".join(lines) + "\n"
+
+
 def _adapt_scenario_for_attached_refs(
     scenario_text: str,
     clip_refs: Sequence[Mapping[str, Any]],
+    clip_voices: Sequence[Mapping[str, Any]] = (),
 ) -> str:
     """
-    Rewrites `@mention` tokens to their assigned `<Subject slot>` tag and converts any
+    Rewrites `@mention` tokens to their assigned `<Subject slot>` or `<Audio slot>` tag and converts any
     `Subject N` in a scenario where `N` exceeds the number of attached person references
     into plain text (`"the other person"`) so the LLM never invents unattached `<Subject N>` tags.
     """
@@ -1056,6 +1024,10 @@ def _adapt_scenario_for_attached_refs(
             if _matches_ref_token(r, tok):
                 slot = int(r.get("picture_slot") or idx)
                 return f"<Subject {slot}>"
+        for v_i, v in enumerate(clip_voices or (), start=1):
+            if _matches_ref_token(v, tok):
+                aslot = int(v.get("audio_slot") or v_i)
+                return f"<Audio {aslot}>"
         return tok.replace("_", " ")
 
     text = _AT_MENTION_RE.sub(_replace_mention, text)
@@ -1078,11 +1050,13 @@ def _build_episode_compiler_prompt(
     subjects: Sequence[Mapping[str, Any]],
     sets: Sequence[Mapping[str, Any]],
     items: Sequence[Mapping[str, Any]] = (),
+    voices: Sequence[Mapping[str, Any]] = (),
     render_profile: Mapping[str, Any],
     craft_context_note: Optional[str] = None,
     clip_seeds: Optional[Sequence[Mapping[str, Any]]] = None,
     clip_camera_styles: Optional[Sequence[Mapping[str, Any]]] = None,
     clip_refs_plan: Optional[Sequence[Sequence[Mapping[str, Any]]]] = None,
+    clip_voices_plan: Optional[Sequence[Sequence[Mapping[str, Any]]]] = None,
     clip_frame_targets: Optional[Sequence[int]] = None,
     fast_cuts: bool = False,
     include_system_prompt: bool = True,
@@ -1091,11 +1065,22 @@ def _build_episode_compiler_prompt(
     aesthetics_md = load_channel_aesthetics_markdown(cid, channel_manifest=channel_manifest)
     dialogue_mode, music_mode, episode_mode = _extract_channel_toggles(channel_manifest)
 
-    dialogue_line = (
-        "\nFormat spoken lines as: <Subject N> (S1) says, <d>[Language] ...</d>.\n"
-        if dialogue_mode != "non_verbal_only"
-        else ""
-    )
+    planned_voice_items: List[Mapping[str, Any]] = []
+    for cv in (clip_voices_plan or ()):
+        if cv:
+            planned_voice_items.extend(cv)
+    if not planned_voice_items:
+        planned_voice_items = [v for v in (voices or ()) if bool(v.get("selected", True))]
+
+    if planned_voice_items:
+        dialogue_line = _build_voice_reference_instructions(planned_voice_items)
+    elif dialogue_mode != "non_verbal_only":
+        dialogue_line = (
+            "\nFormat spoken lines as: <Subject N> (S1) says, <d>[Language] ...</d> "
+            "(assign sequential (S1), (S2), (S3) for distinct speakers).\n"
+        )
+    else:
+        dialogue_line = ""
 
     clip_blocks: List[str] = []
     for idx in range(1, int(clip_count) + 1):
@@ -1110,7 +1095,12 @@ def _build_episode_compiler_prompt(
             if (clip_refs_plan and idx - 1 < len(clip_refs_plan) and clip_refs_plan[idx - 1])
             else []
         )
-        scenario_text = _adapt_scenario_for_attached_refs(raw_scenario, c_refs) if c_refs else raw_scenario
+        c_voices = (
+            list(clip_voices_plan[idx - 1])
+            if (clip_voices_plan and idx - 1 < len(clip_voices_plan) and clip_voices_plan[idx - 1])
+            else []
+        )
+        scenario_text = _adapt_scenario_for_attached_refs(raw_scenario, c_refs, c_voices) if (c_refs or c_voices) else raw_scenario
 
         cs = clip_camera_styles[idx - 1] if (clip_camera_styles and idx - 1 < len(clip_camera_styles)) else None
         cam_text = (
@@ -1133,6 +1123,10 @@ def _build_episode_compiler_prompt(
             lines.append("- Attached References:")
             for r_i, ref in enumerate(c_refs, start=1):
                 lines.append(_format_ref_slot_for_llm(int(ref.get("picture_slot") or r_i), ref))
+        if c_voices:
+            lines.append("- Attached Voice References:")
+            for v in c_voices:
+                lines.append(_format_voice_slot_for_llm(v))
         clip_blocks.append("\n".join(lines))
 
     global_refs_section = ""
@@ -1153,13 +1147,14 @@ def _build_episode_compiler_prompt(
             global_refs_section = "\nAttached References:\n" + "\n".join(ref_lines) + "\n"
 
     sys_prefix = f"{MINIMAX_H3_REF2VA_SYSTEM_PROMPT.strip()}\n\n" if include_system_prompt else ""
+    dialogue_block = f"{dialogue_line.strip()}\n\n" if dialogue_line.strip() else ""
     clips_section = "\n\n".join(clip_blocks)
 
-    return f"""{sys_prefix}Channel: `{cid}` (Mode: {episode_mode})
+    return f"""{sys_prefix}{dialogue_block}Channel: `{cid}` (Mode: {episode_mode})
 
 Channel Aesthetics (channels/{cid}/aesthetics.md):
 {aesthetics_md}
-{dialogue_line}
+
 {clips_section}
 {global_refs_section}
 Return ONLY valid JSON matching the schema with `{clip_count}` items in `clips` (`clip_index`, `num_frames`, `summary`, `detailed_description`, `overall_soundscape`).
@@ -1175,6 +1170,7 @@ def _build_reroll_compiler_prompt(
     subjects: Sequence[Mapping[str, Any]],
     sets: Sequence[Mapping[str, Any]],
     items: Sequence[Mapping[str, Any]] = (),
+    voices: Sequence[Mapping[str, Any]] = (),
     render_profile: Mapping[str, Any],
     craft_context_note: Optional[str] = None,
     clip_camera_style: Optional[Mapping[str, Any]] = None,
@@ -1191,6 +1187,13 @@ def _build_reroll_compiler_prompt(
             break
 
     prev_refs = list((target_prev or {}).get("references") or [])
+    prev_voices = list((target_prev or {}).get("voice_references") or [])
+    if not prev_voices and voices:
+        prev_voices = normalize_voice_references(
+            [v for v in voices if v.get("selected", True)],
+            visual_references=prev_refs,
+        )
+
     ref_lines: List[str] = []
     if prev_refs:
         for r_i, ref in enumerate(prev_refs, start=1):
@@ -1209,11 +1212,21 @@ def _build_reroll_compiler_prompt(
             ref_lines.append(_format_ref_slot_for_llm(slot_cursor, st))
             slot_cursor += 1
 
-    dialogue_line = (
-        "\nFormat spoken lines as: <Subject N> (S1) says, <d>[Language] ...</d>.\n"
-        if dialogue_mode != "non_verbal_only"
-        else ""
-    )
+    voice_block = ""
+    if prev_voices:
+        vlines = [_format_voice_slot_for_llm(v) for v in prev_voices]
+        voice_block = "\n- Attached Voice References:\n" + "\n".join(vlines)
+
+    if prev_voices:
+        dialogue_line = _build_voice_reference_instructions(prev_voices)
+    elif dialogue_mode != "non_verbal_only":
+        dialogue_line = (
+            "\nFormat spoken lines as: <Subject N> (S1) says, <d>[Language] ...</d> "
+            "(assign sequential (S1), (S2), (S3) for distinct speakers).\n"
+        )
+    else:
+        dialogue_line = ""
+
     cam_line = (
         f"- Camera Style: {clip_camera_style.get('text', '')}\n"
         if isinstance(clip_camera_style, Mapping) and str(clip_camera_style.get("text") or "").strip()
@@ -1221,19 +1234,24 @@ def _build_reroll_compiler_prompt(
     )
     prev_frames = int((target_prev or {}).get("num_frames") or FAST_MONTAGE_NUM_FRAMES[0])
     raw_scenario = str(draft.get("premise") or "(active channel scenario)")
-    scenario_text = _adapt_scenario_for_attached_refs(raw_scenario, prev_refs) if prev_refs else raw_scenario
+    scenario_text = (
+        _adapt_scenario_for_attached_refs(raw_scenario, prev_refs, prev_voices)
+        if (prev_refs or prev_voices)
+        else raw_scenario
+    )
     sys_prefix = f"{MINIMAX_H3_REF2VA_SYSTEM_PROMPT.strip()}\n\n" if include_system_prompt else ""
+    dialogue_block = f"{dialogue_line.strip()}\n\n" if dialogue_line.strip() else ""
 
-    return f"""{sys_prefix}Re-rolling Clip {target_clip_index} of `{cid}` (Mode: {episode_mode}).
+    return f"""{sys_prefix}{dialogue_block}Re-rolling Clip {target_clip_index} of `{cid}` (Mode: {episode_mode}).
 
 Channel Aesthetics (channels/{cid}/aesthetics.md):
 {aesthetics_md}
-{dialogue_line}
+
 Clip {target_clip_index} ({prev_frames}f / {clip_duration_for_frames(prev_frames):.2f}s @ {CLIP_FPS}fps):
 - Scenario / Premise: {scenario_text}
 {cam_line}- Direction: {instruction or 'Write fresh `summary`, `detailed_description` (starting directly with `[Shot 1]`), and `overall_soundscape` in plain script language matching the Camera Style and aesthetics.md.'}
 - Attached References:
-{chr(10).join(ref_lines)}
+{chr(10).join(ref_lines)}{voice_block}
 
 Return ONLY valid JSON matching the single-clip re-roll schema with `clip.clip_index = {target_clip_index}`, `clip.num_frames`, `clip.summary`, `clip.detailed_description`, and `clip.overall_soundscape`.
 """
@@ -1533,23 +1551,128 @@ def _enforce_realism_trigger_in_prompt(prompt: str, render_profile: Mapping[str,
     return text
 
 
+def _compact_clip_voices_for_prompt(
+    desc_text: str,
+    summary_text: str,
+    planned_voices: Sequence[Mapping[str, Any]],
+    *,
+    visual_refs: Sequence[Mapping[str, Any]],
+    prune_unused: bool = True,
+) -> Tuple[List[Dict[str, Any]], str, str]:
+    """
+    Eliminates ghost voice references for a clip:
+      - If `prune_unused=True` and the clip has no `<d>` spoken lines (and no `<Audio N>` mentions
+        in `detailed_description`), omits voice references from that clip and strips stray `<Audio N>`
+        mentions from `summary_text`.
+      - When multiple voices were planned, retains only the speakers who vocalize in `detailed_description`
+        (matching `<Audio j>`, `(Sx)`, bound `<Subject N>` near `<d>`, or narrator/voiceover cues),
+        re-compacting surviving voices to contiguous `<Audio 1..M'>` / `(S1..SM')` and remapping tokens.
+    """
+    norm_planned = (
+        normalize_voice_references(planned_voices, visual_references=visual_refs)
+        if planned_voices
+        else []
+    )
+    if not norm_planned:
+        return [], desc_text, summary_text
+    if not prune_unused:
+        return norm_planned, desc_text, summary_text
+
+    has_dialogue = bool(_DIALOGUE_TAG_BLOCK_RE.search(desc_text) or _DIALOGUE_TAG_ANY_RE.search(desc_text))
+    has_audio_tag = bool(re.search(r"<\s*Audio\s+\d+\s*>", desc_text, flags=re.IGNORECASE))
+    if not has_dialogue and not has_audio_tag:
+        clean_sum = re.sub(r"\s*[^.]*<\s*Audio\s+\d+\s*>[^.]*\.?", "", summary_text or "", flags=re.IGNORECASE).strip()
+        return [], desc_text, clean_sum
+
+    if len(norm_planned) == 1:
+        return norm_planned, desc_text, summary_text
+
+    d_spans = [m.start() for m in _DIALOGUE_TAG_BLOCK_RE.finditer(desc_text)]
+    kept: List[Dict[str, Any]] = []
+    for v in norm_planned:
+        aslot = int(v["audio_slot"])
+        spk = str(v["speaker_id"])
+        tslot = v.get("target_subject_slot")
+        role = str(v.get("target_role") or "subject")
+        cited_audio = bool(re.search(rf"<\s*Audio\s+{aslot}\s*>", desc_text, flags=re.IGNORECASE))
+        cited_spk = bool(re.search(rf"\(\s*{re.escape(spk)}\s*\)", desc_text, flags=re.IGNORECASE))
+        cited_subj_speaking = False
+        if role == "subject" and tslot:
+            subj_pat = re.compile(rf"<\s*Subject\s+{int(tslot)}\s*>", flags=re.IGNORECASE)
+            for ds in d_spans:
+                window = desc_text[max(0, ds - 140) : ds]
+                if subj_pat.search(window):
+                    cited_subj_speaking = True
+                    break
+        elif role == "narrator":
+            if re.search(r"\b(?:narrator|voiceover|voice-over)\b", desc_text, flags=re.IGNORECASE):
+                cited_subj_speaking = True
+        if cited_audio or cited_spk or cited_subj_speaking:
+            kept.append(dict(v))
+
+    if not kept:
+        kept = [dict(norm_planned[0])]
+
+    if len(kept) == len(norm_planned):
+        return norm_planned, desc_text, summary_text
+
+    audio_remap: Dict[int, int] = {}
+    spk_remap: Dict[str, str] = {}
+    recompacted: List[Dict[str, Any]] = []
+    for new_slot, v in enumerate(kept, start=1):
+        old_slot = int(v["audio_slot"])
+        old_spk = str(v["speaker_id"])
+        new_spk = f"S{new_slot}"
+        audio_remap[old_slot] = new_slot
+        spk_remap[old_spk.upper()] = new_spk
+        v_copy = dict(v)
+        v_copy["audio_slot"] = new_slot
+        v_copy["speaker_id"] = new_spk
+        recompacted.append(v_copy)
+
+    def _remap_tokens(text_in: str) -> str:
+        if not text_in:
+            return text_in
+
+        def _sub_aud(m: re.Match[str]) -> str:
+            old_n = int(m.group(1))
+            if old_n in audio_remap:
+                return f"<Audio {audio_remap[old_n]}>"
+            return ""
+
+        def _sub_spk(m: re.Match[str]) -> str:
+            old_s = f"S{int(m.group(1))}"
+            if old_s in spk_remap:
+                return f"({spk_remap[old_s]})"
+            return m.group(0)
+
+        out = re.sub(r"<\s*Audio\s+(\d+)\s*>", _sub_aud, text_in, flags=re.IGNORECASE)
+        out = re.sub(r"\(\s*S(\d+)\s*\)", _sub_spk, out, flags=re.IGNORECASE)
+        return re.sub(r"[ \t]{2,}", " ", out).strip()
+
+    recompacted_norm = normalize_voice_references(recompacted, visual_references=visual_refs)
+    return recompacted_norm, _remap_tokens(desc_text), _remap_tokens(summary_text)
+
+
 def _build_clip_ref2va_prompt(
     rc: Mapping[str, Any],
     *,
     refs: Sequence[Mapping[str, Any]],
+    voice_refs: Sequence[Mapping[str, Any]] = (),
     subjects: Sequence[Mapping[str, Any]],
     items: Sequence[Mapping[str, Any]],
     sets: Sequence[Mapping[str, Any]],
     render_profile: Mapping[str, Any],
     dialogue_mode: str,
     music_mode: str,
-) -> Tuple[str, str, str, int]:
+    prune_unused_voices: bool = True,
+) -> Tuple[str, str, str, int, List[Dict[str, Any]]]:
     """
     Step 4: Deterministically assembles the canonical 6-section MiniMax-H3 `Ref2VA` prompt
     (`subject_definitions:`, `summary:`, `retention_analysis:`, `detailed_description:`,
     `overall_soundscape:`, `non_diegetic_music:`) from the LLM's structured creative fields
-    (`summary`, `detailed_description`, `overall_soundscape`) and the clip's attached
-    `<Picture 1..K>` / `<Subject 1..K>` references.
+    (`summary`, `detailed_description`, `overall_soundscape`), visual `<Picture 1..K>` /
+    `<Subject 1..K>` references, and optional standalone `<Audio 1..M>` voice references.
     """
     raw_prompt = str(rc.get("prompt") or "").strip()
     raw_desc = str(rc.get("detailed_description") or "").strip()
@@ -1558,6 +1681,8 @@ def _build_clip_ref2va_prompt(
     raw_music = str(rc.get("non_diegetic_music") or "N/A").strip() or "N/A"
     wf = str((render_profile or {}).get("workflow_mode") or "").strip().lower()
     use_realism = False if wf in ("draft_turbo_8step", "draft_turbo_4step") else bool((render_profile or {}).get("use_realism_lora", True))
+    norm_voices = normalize_voice_references(voice_refs, visual_references=refs) if voice_refs else []
+    eff_dialogue_mode = "dialogue_allowed" if norm_voices else dialogue_mode
 
     # Case 1: Caller explicitly provided a full 6-section Ref2VA prompt -> normalize & validate
     if raw_prompt and is_ref2va_prompt(raw_prompt):
@@ -1567,7 +1692,7 @@ def _build_clip_ref2va_prompt(
                 sec[k] = re.sub(r"\br34l1sm\b[\.,:\s]*", "", sec[k], flags=re.IGNORECASE).strip()
         if str(music_mode or "external_bed_only").strip().lower() == "external_bed_only":
             sec["non_diegetic_music"] = "N/A"
-        if dialogue_mode == "non_verbal_only":
+        if eff_dialogue_mode == "non_verbal_only" and not norm_voices:
             for k in ("summary", "detailed_description", "overall_soundscape"):
                 sec[k] = _strip_dialogue_tags(sec[k])
             spoken = ""
@@ -1592,10 +1717,11 @@ def _build_clip_ref2va_prompt(
         validated_sec = validate_ref2va_prompt(
             assembled,
             refs,
+            voice_references=norm_voices,
             render_profile=render_profile,
-            dialogue_mode=dialogue_mode,
+            dialogue_mode=eff_dialogue_mode,
         )
-        return assembled, validated_sec["overall_soundscape"], spoken, words
+        return assembled, validated_sec["overall_soundscape"], spoken, words, norm_voices
 
     # Case 2 (Standard Path): Deterministically assemble the 6-section MiniMax-H3 Ref2VA prompt
     desc_text = raw_desc or raw_prompt
@@ -1623,7 +1749,16 @@ def _build_clip_ref2va_prompt(
         target_tag="Subject",
     )
 
-    if dialogue_mode == "non_verbal_only":
+    active_voices, desc_text, summary_text = _compact_clip_voices_for_prompt(
+        desc_text,
+        summary_text,
+        norm_voices,
+        visual_refs=refs,
+        prune_unused=prune_unused_voices,
+    )
+    eff_dialogue_mode = "dialogue_allowed" if active_voices else eff_dialogue_mode
+
+    if eff_dialogue_mode == "non_verbal_only" and not active_voices:
         desc_text = _strip_dialogue_tags(desc_text)
         summary_text = _strip_dialogue_tags(summary_text)
         soundscape_text = _strip_dialogue_tags(raw_soundscape)
@@ -1642,6 +1777,7 @@ def _build_clip_ref2va_prompt(
         detailed_description=desc_text,
         overall_soundscape=soundscape_text,
         references=refs,
+        voice_references=active_voices,
         summary=summary_text,
         render_profile=render_profile,
         music_mode=music_mode,
@@ -1650,10 +1786,11 @@ def _build_clip_ref2va_prompt(
     validated_sec = validate_ref2va_prompt(
         assembled,
         refs,
+        voice_references=active_voices,
         render_profile=render_profile,
-        dialogue_mode=dialogue_mode,
+        dialogue_mode=eff_dialogue_mode,
     )
-    return assembled, validated_sec["overall_soundscape"], spoken, words
+    return assembled, validated_sec["overall_soundscape"], spoken, words, active_voices
 
 
 def _validate_and_hydrate_compiled_clips(
@@ -1662,6 +1799,7 @@ def _validate_and_hydrate_compiled_clips(
     subjects: Sequence[Mapping[str, Any]],
     sets: Sequence[Mapping[str, Any]],
     items: Sequence[Mapping[str, Any]] = (),
+    voices: Sequence[Mapping[str, Any]] = (),
     render_profile: Mapping[str, Any],
     expected_clip_count: int,
     channel_id: str = KNIGHTCORE_CHANNEL_ID,
@@ -1677,15 +1815,16 @@ def _validate_and_hydrate_compiled_clips(
     dialogue_mode: str = "non_verbal_only",
     music_mode: str = "external_bed_only",
     episode_mode: str = "multi_scenario_montage",
+    aspect_ratio: Optional[str] = None,
     clip_seeds: Optional[Sequence[Mapping[str, Any]]] = None,
     clip_camera_styles: Optional[Sequence[Mapping[str, Any]]] = None,
     clip_refs_plan: Optional[Sequence[Sequence[Mapping[str, Any]]]] = None,
+    clip_voices_plan: Optional[Sequence[Sequence[Mapping[str, Any]]]] = None,
 ) -> Dict[str, Any]:
     """
-    Validates raw compiler JSON output, compacts per-clip `1..K` references (`0` ghost refs),
-    formats every clip into canonical 6-section `Ref2VA` prose (zero word/shot caps, zero
-    `CRAFT_LOOKUP_UNAVAILABLE` failure on empty `craft_lookup_terms`), and runs
-    `validate_episode_manifest(..., strict_profile=True)`.
+    Validates raw compiler JSON output, compacts per-clip `1..K` visual references and `0..3`
+    voice references (`0` ghost refs), formats every clip into canonical 6-section `Ref2VA`
+    prose (zero word/shot caps), and runs `validate_episode_manifest(..., strict_profile=True)`.
     """
     if not isinstance(raw_payload, Mapping):
         raise FilmsError("AGY_MALFORMED_OUTPUT", "Compiled episode payload must be a JSON object.", status_code=502)
@@ -1709,6 +1848,8 @@ def _validate_and_hydrate_compiled_clips(
 
     hydrated_clips: List[Dict[str, Any]] = []
     used_items_by_key: Dict[str, Dict[str, Any]] = {}
+    used_voices_by_key: Dict[str, Dict[str, Any]] = {}
+    any_voices_used = False
     for idx, rc in enumerate(raw_clips, start=1):
         if not isinstance(rc, Mapping):
             raise FilmsError("AGY_MALFORMED_OUTPUT", f"Compiled clip #{idx} is not a JSON object.", status_code=502)
@@ -1767,16 +1908,40 @@ def _validate_and_hydrate_compiled_clips(
                 ukey = str(r.get("drive_file_id") or r.get("drive_name") or r.get("item_id"))
                 used_items_by_key[ukey] = dict(r)
 
-        prompt_text, soundscape_out, spoken, words = _build_clip_ref2va_prompt(
+        if isinstance(rc.get("voice_references"), list):
+            planned_clip_voices = list(rc.get("voice_references") or [])
+            prune_flag = False
+        elif clip_voices_plan and idx - 1 < len(clip_voices_plan):
+            planned_clip_voices = list(clip_voices_plan[idx - 1] or [])
+            prune_flag = bool(level2_enabled)
+        elif voices:
+            planned_clip_voices = _resolve_seed_bound_voices(
+                seed=c_seed,
+                premise_text=c_premise,
+                available_voices=voices,
+            )
+            prune_flag = bool(level2_enabled)
+        else:
+            planned_clip_voices = []
+            prune_flag = False
+
+        prompt_text, soundscape_out, spoken, words, active_voice_refs = _build_clip_ref2va_prompt(
             rc,
             refs=refs,
+            voice_refs=planned_clip_voices,
             subjects=subjects,
             items=items,
             sets=sets,
             render_profile=render_profile,
             dialogue_mode=dialogue_mode,
             music_mode=music_mode,
+            prune_unused_voices=prune_flag,
         )
+        if active_voice_refs:
+            any_voices_used = True
+            for v in active_voice_refs:
+                vkey = str(v.get("drive_file_id") or v.get("drive_name") or v.get("voice_id"))
+                used_voices_by_key[vkey] = dict(v)
 
         raw_seed = rc.get("seed")
         try:
@@ -1816,6 +1981,7 @@ def _validate_and_hydrate_compiled_clips(
             "spoken_dialogue": spoken,
             "spoken_word_count": words,
             "references": refs,
+            "voice_references": active_voice_refs,
         }
         if c_cam_style:
             clip_entry["camera_style_id"] = str(c_cam_style.get("id") or "")
@@ -1823,19 +1989,28 @@ def _validate_and_hydrate_compiled_clips(
         hydrated_clips.append(clip_entry)
 
     manifest_items = list(used_items_by_key.values()) if used_items_by_key else []
+    manifest_voices = list(used_voices_by_key.values()) if used_voices_by_key else []
+    eff_dialogue_mode = "dialogue_allowed" if (any_voices_used or bool(manifest_voices)) else dialogue_mode
+    ar_info = resolve_aspect_ratio_dimensions(
+        aspect_ratio or DEFAULT_ASPECT_RATIO,
+        render_profile=render_profile,
+        strict=True,
+    )
     manifest: Dict[str, Any] = {
         "schema_version": 2,
         "episode_id": episode_id or generate_episode_id(channel_id),
         "channel_id": channel_id,
-        "dialogue_mode": dialogue_mode,
+        "dialogue_mode": eff_dialogue_mode,
         "music_mode": music_mode,
         "episode_mode": episode_mode,
+        "aspect_ratio": ar_info["aspect_ratio"],
         "created_at": _utc_now_iso(),
         "premise": premise or str(raw_payload.get("premise_summary") or "").strip(),
         "clip_count": int(expected_clip_count),
         "video_spec": {
-            "width": CLIP_WIDTH,
-            "height": CLIP_HEIGHT,
+            "aspect_ratio": ar_info["aspect_ratio"],
+            "width": ar_info["production_width"],
+            "height": ar_info["production_height"],
             "fps": CLIP_FPS,
             "num_frames": CLIP_NUM_FRAMES,
             "clip_duration_sec": CLIP_DURATION_SEC,
@@ -1847,13 +2022,13 @@ def _validate_and_hydrate_compiled_clips(
             "subjects": list(subjects),
             "items": manifest_items,
             "sets": list(sets),
+            "voices": manifest_voices,
             "music": dict(music) if isinstance(music, Mapping) else None,
         },
         "clips": hydrated_clips,
         "compiler_telemetry": {
             "level2_enabled": bool(level2_enabled),
             "backend": backend,
-            "craft_lookup_terms": top_terms,
             "latency_ms": round(float(latency_ms), 2),
             "reroll_history": [],
         },
@@ -1880,6 +2055,7 @@ def compile_verbatim_episode(
     subjects = _normalize_subject_inputs(request.get("subjects") or [])
     items = _normalize_item_inputs(request.get("items") or request.get("assets") or [])
     sets = _normalize_set_inputs(request.get("sets") or [], cid)
+    voices = _normalize_voice_inputs(request.get("voices") or [])
     music = _normalize_music_input(request.get("music"), cid)
     premise = str(request.get("premise") or "").strip()
 
@@ -1896,6 +2072,9 @@ def compile_verbatim_episode(
         else build_default_channel_manifest(cid, env=env)
     )
     dialogue_mode, music_mode, episode_mode = _extract_channel_toggles(eff_manifest, request)
+    bound_voices_preview = _resolve_seed_bound_voices(seed=None, premise_text=premise, available_voices=voices)
+    if bound_voices_preview and dialogue_mode == "non_verbal_only":
+        dialogue_mode = "dialogue_allowed"
 
     raw_rp = request.get("render_profile")
     if isinstance(raw_rp, Mapping):
@@ -1944,6 +2123,23 @@ def compile_verbatim_episode(
                 ),
                 status_code=400,
             )
+        preview_visual_refs: List[Dict[str, Any]] = []
+        v_slot = 1
+        for s in subjects:
+            preview_visual_refs.append({"picture_slot": v_slot, "kind": "person", "drive_file_id": s["drive_file_id"]})
+            v_slot += 1
+        for it in bound_items:
+            preview_visual_refs.append({"picture_slot": v_slot, "kind": it["kind"], "drive_file_id": it["drive_file_id"]})
+            v_slot += 1
+        for st in sets:
+            preview_visual_refs.append({"picture_slot": v_slot, "kind": "set", "drive_file_id": st["drive_file_id"]})
+            v_slot += 1
+        norm_clip_voices = (
+            normalize_voice_references(bound_voices_preview, visual_references=preview_visual_refs)
+            if bound_voices_preview
+            else []
+        )
+
         subj_slots = [f"<Subject {i}>" for i in range(1, len(subjects) + 1)]
         subjs_tag = ", ".join(subj_slots[:-1]) + f" and {subj_slots[-1]}" if len(subj_slots) > 1 else (subj_slots[0] if subj_slots else "<Subject 1>")
         item_offset = len(subj_slots)
@@ -1958,12 +2154,31 @@ def compile_verbatim_episode(
             if sets
             else ""
         )
+        voice_sentences: List[str] = []
+        for v in norm_clip_voices:
+            aslot = int(v["audio_slot"])
+            spk = str(v["speaker_id"])
+            lang = str(v.get("language") or "English")
+            if v.get("target_role") == "subject" and v.get("target_subject_slot"):
+                tslot = int(v["target_subject_slot"])
+                voice_sentences.append(
+                    f"<Subject {tslot}> ({spk}), using the voice timbre referenced from <Audio {aslot}>, "
+                    f"says, <d>[{lang}] Watch this.</d>"
+                )
+            else:
+                voice_sentences.append(
+                    f"The off-screen narrator ({spk}), using the voice timbre referenced from <Audio {aslot}>, "
+                    f"says in an off-screen voiceover: <d>[{lang}] Watch what happens next.</d> "
+                    "while on-screen characters' lips remain closed."
+                )
+        voice_desc_suffix = (" " + " ".join(voice_sentences)) if voice_sentences else ""
+
         prepared_clips = []
         for idx in range(1, clip_count + 1):
             role = f"Clip {idx}"
             base_desc = (
                 f"[Shot 1] Verbatim Clip {idx}: {subjs_tag}{item_suffix}{set_suffix}, "
-                f"{premise or 'candid handheld physical scene in a modern everyday setting'}."
+                f"{premise or 'candid handheld physical scene in a modern everyday setting'}.{voice_desc_suffix}"
             )
             prepared_clips.append(
                 {
@@ -1975,6 +2190,7 @@ def compile_verbatim_episode(
                     "subject_labels": [s["label"] for s in subjects],
                     "item_ids": [it["item_id"] for it in bound_items],
                     "set_ids": [st["set_id"] for st in sets],
+                    "voice_references": copy.deepcopy(norm_clip_voices),
                     "craft_lookup_terms": [],
                 }
             )
@@ -1985,11 +2201,13 @@ def compile_verbatim_episode(
         if request.get("num_frames") is not None
         else CLIP_NUM_FRAMES
     )
+    req_aspect = request.get("aspect_ratio") or eff_manifest.get("aspect_ratio") or DEFAULT_ASPECT_RATIO
     return _validate_and_hydrate_compiled_clips(
-        {"clips": prepared_clips, "craft_lookup_terms": []},
+        {"clips": prepared_clips},
         subjects=subjects,
         sets=sets,
         items=items,
+        voices=voices,
         render_profile=render_profile,
         expected_clip_count=clip_count,
         channel_id=cid,
@@ -2004,82 +2222,22 @@ def compile_verbatim_episode(
         dialogue_mode=dialogue_mode,
         music_mode=music_mode,
         episode_mode=episode_mode,
+        aspect_ratio=str(req_aspect),
     )
 
 
 # ---------------------------------------------------------------------------
 # Optional Warm-Only `qwen3.8-27b` Compiler Execution (Spec 880 Lease Safe)
 # ---------------------------------------------------------------------------
-def _query_craft_lookup_for_qwen(
-    question: str,
-    *,
-    env: Optional[Mapping[str, str]] = None,
-    mcp_call_fn: Optional[Callable[[Dict[str, Any], str, Dict[str, Any]], Dict[str, Any]]] = None,
-) -> Tuple[str, List[str]]:
-    eff_env = dict(env) if env is not None else dict(os.environ)
-    if str(eff_env.get("PLATODOOM_CRAFT_LOOKUP_DISABLED") or "").strip().lower() in ("1", "true", "yes"):
-        raise FilmsError(
-            "CRAFT_LOOKUP_UNAVAILABLE",
-            "`craft-lookup` MCP is disabled. Switch Level 2 OFF (Verbatim) or enable `craft-lookup`.",
-            status_code=503,
-        )
-    srv_cfg = _resolve_craft_lookup_mcp_cfg(env=eff_env)
-    if mcp_call_fn is not None:
-        res = mcp_call_fn(
-            srv_cfg or {"name": "craft-lookup", "transport": "stdio"},
-            "tools/call",
-            {"name": "craft_lookup", "arguments": {"question": question, "top_k": 5}},
-        )
-    else:
-        if not srv_cfg:
-            raise FilmsError(
-                "CRAFT_LOOKUP_UNAVAILABLE",
-                "`craft-lookup` MCP config not found locally. Switch Level 2 OFF (Verbatim) or configure `craft-lookup`.",
-                status_code=503,
-            )
-        res = _execute_stdio_jsonrpc_pure_stdlib(
-            srv_cfg,
-            "tools/call",
-            {"name": "craft_lookup", "arguments": {"question": question, "top_k": 5}},
-            timeout_sec=8.0,
-        )
-    if not isinstance(res, dict) or not res.get("ok"):
-        raise FilmsError(
-            "CRAFT_LOOKUP_UNAVAILABLE",
-            f"`craft-lookup` MCP query failed ({(res or {}).get('error')}). Switch Level 2 OFF (Verbatim) to bypass MCP.",
-            status_code=503,
-        )
-
-    result_obj = res.get("result") or {}
-    content_blocks = result_obj.get("content") if isinstance(result_obj, dict) else []
-    text_parts: List[str] = []
-    if isinstance(content_blocks, list):
-        for blk in content_blocks:
-            if isinstance(blk, dict) and blk.get("text"):
-                text_parts.append(str(blk["text"]))
-    raw_chunk = "\n".join(text_parts).strip() or json.dumps(result_obj, ensure_ascii=False)
-    # Extract ontology term tokens from returned chunk
-    found_terms = re.findall(r"[A-Za-z][A-Za-z0-9_/-]{2,}:[A-Za-z0-9 _|-]{2,40}", raw_chunk)
-    dedup_terms: List[str] = []
-    for t in found_terms:
-        clean = t.strip().rstrip(".,;:")
-        if clean and clean not in dedup_terms:
-            dedup_terms.append(clean)
-        if len(dedup_terms) >= 8:
-            break
-    if not dedup_terms:
-        dedup_terms = ["craft-lookup:handheld", "craft-lookup:direct-flash"]
-    return raw_chunk[:4000], dedup_terms
-
-
 def _compile_via_warm_qwen(
     *,
     prompt: str,
-    craft_question: str,
+    craft_question: str = "",
     env: Optional[Mapping[str, str]] = None,
     qwen_client_fn: Optional[Callable[..., Any]] = None,
     mcp_call_fn: Optional[Callable[..., Any]] = None,
 ) -> Tuple[Dict[str, Any], float]:
+    _ = (craft_question, mcp_call_fn)
     t0 = time.perf_counter()
     eff_env = dict(env) if env is not None else dict(os.environ)
 
@@ -2098,7 +2256,6 @@ def _compile_via_warm_qwen(
             details={"suggested_backend": "agy-local"},
         )
 
-    # Lazy import Spec 880 lease helpers to prevent circular import with platodoom.films
     from platodoom.films import acquire_films_llm_lease, release_films_llm_lease
 
     lease_slug = f"films-compile-{os.getpid()}-{secrets.token_hex(3)}"
@@ -2112,24 +2269,15 @@ def _compile_via_warm_qwen(
         env=eff_env,
     )
     try:
-        if craft_question:
-            craft_text, craft_terms = _query_craft_lookup_for_qwen(
-                craft_question, env=eff_env, mcp_call_fn=mcp_call_fn
-            )
-            concise_terms_block = ", ".join(craft_terms) if craft_terms else craft_text[:600]
-            enriched_prompt = f"{prompt}\n\nCRAFT-LOOKUP ONTOLOGY TERMS:\n{concise_terms_block}\n"
-        else:
-            craft_terms = []
-            enriched_prompt = prompt
         messages = [
             {
                 "role": "system",
                 "content": MINIMAX_H3_REF2VA_SYSTEM_PROMPT,
             },
-            {"role": "user", "content": enriched_prompt},
+            {"role": "user", "content": prompt},
         ]
         if qwen_client_fn is not None:
-            raw_resp = qwen_client_fn(messages=messages, warm_endpoint=warm, craft_terms=craft_terms)
+            raw_resp = qwen_client_fn(messages=messages, warm_endpoint=warm, craft_terms=[])
             if isinstance(raw_resp, dict):
                 payload = raw_resp
             else:
@@ -2161,8 +2309,6 @@ def _compile_via_warm_qwen(
                     content = str(getattr(msg, "content", "") or "")
             payload = _extract_json_object_from_text(content)
 
-        if not payload.get("craft_lookup_terms"):
-            payload["craft_lookup_terms"] = craft_terms
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return payload, elapsed_ms
     finally:
@@ -2182,10 +2328,10 @@ def compile_episode_prompts(
     mcp_probe_fn: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
     """
-    Compiles a `3..8` clip episode draft for any valid channel:
-      - `level2_enabled=False`: Verbatim pass-through (`< 200 ms`, `0` agy/MCP/LLM calls).
-      - `backend="agy-local"` (default): Preflights `agy` + live `craft-lookup` MCP, invokes headless `agy`
-        with `REF2VA_PROMPT_REFINER_SYSTEM_PROMPT` (NO 1,800-char Python `craft-lookup` dump).
+    Compiles a `1..24` clip episode draft (`3..8` default for Seed Bank Montage) for any valid channel:
+      - `level2_enabled=False`: Verbatim pass-through (`< 200 ms`, `0` agy/LLM calls).
+      - `backend="agy-local"` (default): Preflights plain local headless `agy` (zero MCP dependencies)
+        and invokes headless `agy` with `MINIMAX_H3_REF2VA_SYSTEM_PROMPT`.
       - `backend="qwen3.8-27b"` (optional): Warm-only Colab GPU path with Spec 880 lease protection.
     """
     level2_enabled = bool(request.get("level2_enabled", True))
@@ -2216,6 +2362,7 @@ def compile_episode_prompts(
     subjects = _normalize_subject_inputs(request.get("subjects") or [])
     items = _normalize_item_inputs(request.get("items") or request.get("assets") or [])
     sets = _normalize_set_inputs(request.get("sets") or [], cid)
+    voices = _normalize_voice_inputs(request.get("voices") or [])
     music = _normalize_music_input(request.get("music"), cid)
     premise = str(request.get("premise") or "").strip()
 
@@ -2301,6 +2448,17 @@ def compile_episode_prompts(
         items=items,
         sets=sets,
     )
+    clip_voices_plan = _preassign_clip_voice_references(
+        clip_count=clip_count,
+        clip_seeds=clip_seeds,
+        premise=premise,
+        voices=voices,
+        clip_refs_plan=clip_refs_plan,
+    )
+    if any(bool(cv) for cv in clip_voices_plan) and dialogue_mode == "non_verbal_only":
+        dialogue_mode = "dialogue_allowed"
+        eff_manifest["dialogue_mode"] = dialogue_mode
+
     clip_frame_targets = [
         FAST_MONTAGE_NUM_FRAMES[(i - 1) % len(FAST_MONTAGE_NUM_FRAMES)] if fast_cuts else CLIP_NUM_FRAMES
         for i in range(1, clip_count + 1)
@@ -2313,10 +2471,12 @@ def compile_episode_prompts(
         subjects=subjects,
         sets=sets,
         items=items,
+        voices=voices,
         render_profile=render_profile,
         clip_seeds=clip_seeds,
         clip_camera_styles=clip_camera_styles,
         clip_refs_plan=clip_refs_plan,
+        clip_voices_plan=clip_voices_plan,
         clip_frame_targets=clip_frame_targets,
         fast_cuts=fast_cuts,
         include_system_prompt=(backend == "agy-local"),
@@ -2357,11 +2517,13 @@ def compile_episode_prompts(
             mcp_call_fn=mcp_probe_fn,
         )
 
+    req_aspect = request.get("aspect_ratio") or eff_manifest.get("aspect_ratio") or DEFAULT_ASPECT_RATIO
     return _validate_and_hydrate_compiled_clips(
         raw_payload,
         subjects=[{k: v for k, v in s.items() if k != "local_path"} for s in subjects],
         sets=[{k: v for k, v in s.items() if k != "local_path"} for s in sets],
         items=[{k: v for k, v in it.items() if k not in ("local_path", "selected")} for it in items],
+        voices=[{k: v for k, v in v.items() if k not in ("local_path", "selected")} for v in voices],
         render_profile=render_profile,
         expected_clip_count=clip_count,
         channel_id=cid,
@@ -2376,9 +2538,11 @@ def compile_episode_prompts(
         dialogue_mode=dialogue_mode,
         music_mode=music_mode,
         episode_mode=episode_mode,
+        aspect_ratio=str(req_aspect),
         clip_seeds=clip_seeds,
         clip_camera_styles=clip_camera_styles,
         clip_refs_plan=clip_refs_plan,
+        clip_voices_plan=clip_voices_plan,
     )
 
 
@@ -2419,6 +2583,9 @@ def reroll_single_clip(
         request.get("items") or (validated_draft.get("assets") or {}).get("items") or []
     )
     sets = _normalize_set_inputs((validated_draft.get("assets") or {}).get("sets") or [], cid)
+    voices = _normalize_voice_inputs(
+        request.get("voices") or (validated_draft.get("assets") or {}).get("voices") or []
+    )
     instruction = str(request.get("instruction") or "").strip()
     level2_enabled = bool(request.get("level2_enabled", (validated_draft.get("compiler_telemetry") or {}).get("level2_enabled", True)))
     backend = str(request.get("backend") or (validated_draft.get("compiler_telemetry") or {}).get("backend") or "agy-local").strip().lower()
@@ -2434,6 +2601,9 @@ def reroll_single_clip(
 
     updated_draft = copy.deepcopy(validated_draft)
     existing_clip = updated_draft["clips"][target_idx - 1]
+    existing_clip_voices = list(existing_clip.get("voice_references") or [])
+    if existing_clip_voices and dialogue_mode == "non_verbal_only":
+        dialogue_mode = "dialogue_allowed"
     t0 = time.perf_counter()
 
     if not level2_enabled:
@@ -2448,24 +2618,27 @@ def reroll_single_clip(
             else snap_clip_num_frames(existing_clip.get("num_frames"), default=CLIP_NUM_FRAMES)
         )
         new_clip = copy.deepcopy(existing_clip)
-        hydrated_prompt, soundscape_out, new_spoken, words = _build_clip_ref2va_prompt(
+        hydrated_prompt, soundscape_out, new_spoken, words, active_voices = _build_clip_ref2va_prompt(
             {
                 "prompt": raw_new_prompt,
                 "sfx_notes": request.get("sfx_notes") or existing_clip.get("sfx_notes") or "",
                 "spoken_dialogue": request.get("spoken_dialogue") or existing_clip.get("spoken_dialogue") or "",
             },
             refs=new_clip["references"],
+            voice_refs=existing_clip_voices,
             subjects=subjects,
             items=items,
             sets=sets,
             render_profile=render_profile,
             dialogue_mode=dialogue_mode,
             music_mode=music_mode,
+            prune_unused_voices=False,
         )
         new_clip["prompt"] = hydrated_prompt
         new_clip["sfx_notes"] = soundscape_out
         new_clip["spoken_dialogue"] = new_spoken
         new_clip["spoken_word_count"] = words
+        new_clip["voice_references"] = active_voices
         new_clip["num_frames"] = c_frames
         new_clip["duration_sec"] = clip_duration_for_frames(c_frames)
         new_clip["seed"] = new_seed
@@ -2496,6 +2669,7 @@ def reroll_single_clip(
             subjects=subjects,
             sets=sets,
             items=items,
+            voices=voices,
             render_profile=render_profile,
             clip_camera_style=reroll_cam_style,
             include_system_prompt=(backend == "agy-local"),
@@ -2561,15 +2735,22 @@ def reroll_single_clip(
             if (rc.get("subject_labels") or rc.get("item_ids") or rc.get("asset_ids") or rc.get("set_ids") or rc.get("references"))
             else copy.deepcopy(existing_clip["references"])
         )
-        hydrated_prompt, soundscape_out, spoken, words = _build_clip_ref2va_prompt(
+        planned_reroll_voices = (
+            list(rc.get("voice_references") or [])
+            if isinstance(rc.get("voice_references"), list)
+            else copy.deepcopy(existing_clip_voices)
+        )
+        hydrated_prompt, soundscape_out, spoken, words, active_voices = _build_clip_ref2va_prompt(
             rc,
             refs=refs,
+            voice_refs=planned_reroll_voices,
             subjects=subjects,
             items=items,
             sets=sets,
             render_profile=render_profile,
             dialogue_mode=dialogue_mode,
             music_mode=music_mode,
+            prune_unused_voices=True,
         )
 
         new_seed = secrets.randbelow(2**31 - 1) + 1
@@ -2600,6 +2781,7 @@ def reroll_single_clip(
             "spoken_dialogue": spoken,
             "spoken_word_count": words,
             "references": refs,
+            "voice_references": active_voices,
         }
         used_backend = backend
 
@@ -2633,4 +2815,435 @@ def reroll_single_clip(
         "draft": final_draft,
         "latency_ms": elapsed_ms,
         "backend": used_backend,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Seed-Bank-Free Custom Clip Builder: Independent Single-Clip Compiler (Spec 003)
+# ---------------------------------------------------------------------------
+def reindex_custom_clips(clips: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Deterministically renumbers `clip_index = 1..len(clips)` after delete or reorder
+    while keeping each clip's internal `<Subject 1..K>`, `references`, `voice_references`,
+    `num_frames`, `prompt`, `seed`, and `situation` intact.
+    """
+    out: List[Dict[str, Any]] = []
+    for new_idx, raw_clip in enumerate(clips or [], start=1):
+        if not isinstance(raw_clip, Mapping):
+            continue
+        clip_copy = copy.deepcopy(dict(raw_clip))
+        clip_copy["clip_index"] = new_idx
+        if not str(clip_copy.get("beat_role") or "").strip() or re.fullmatch(r"clip_\d+", str(clip_copy.get("beat_role") or "").strip()):
+            clip_copy["beat_role"] = f"clip_{new_idx}"
+        out.append(clip_copy)
+    return out
+
+
+def _normalize_single_clip_visual_references(
+    visual_references: Sequence[Mapping[str, Any]],
+    *,
+    channel_id: str,
+) -> List[Dict[str, Any]]:
+    """
+    Binds `1..9` operator-selected visual references strictly in exact selection order
+    to `<Subject 1..K>` (`picture_slot = 1..K`) with canonical GCS coordinates.
+    """
+    norm_refs: List[Dict[str, Any]] = []
+    person_ord = 0
+    item_ord = 0
+    set_ord = 0
+    for slot_idx, raw_ref in enumerate(visual_references or [], start=1):
+        if not isinstance(raw_ref, Mapping):
+            raise FilmsValidationError("INVALID_REFERENCE", f"Visual reference #{slot_idx} must be a JSON object.", status_code=400)
+        raw_kind = str(raw_ref.get("kind") or "").strip().lower()
+        raw_cat = str(raw_ref.get("category") or "").strip().lower()
+        raw_sub = str(raw_ref.get("asset_subfolder") or raw_ref.get("subfolder") or "").strip().lower()
+        obj_hint = str(raw_ref.get("object_path") or raw_ref.get("drive_rel_path") or "").lower()
+
+        if raw_kind in ("weapon", "prop", "vehicle") or raw_cat == "assets" or raw_sub in VALID_ASSET_SUBFOLDERS or "/assets/" in obj_hint or obj_hint.startswith("refs/assets/"):
+            if raw_sub not in VALID_ASSET_SUBFOLDERS:
+                inferred = next(
+                    (s for s in VALID_ASSET_SUBFOLDERS if f"/assets/{s}/" in obj_hint or obj_hint.startswith(f"refs/assets/{s}/")),
+                    "",
+                )
+                raw_sub = inferred or KIND_TO_ASSET_SUBFOLDER.get(raw_kind, "props")
+            kind = raw_kind if raw_kind in ("weapon", "prop", "vehicle") else ASSET_SUBFOLDER_TO_KIND.get(raw_sub, "prop")
+            item_ord += 1
+            coords = _extract_canonical_ref_coords(
+                raw_ref,
+                default_gcs_prefix=f"refs/assets/{raw_sub}",
+                default_drive_rel_prefix=f"PLATODOOM_FILMS_REFS/assets/{raw_sub}",
+            )
+            albl = clean_asset_label(raw_ref, fallback_kind=kind)
+            entry: Dict[str, Any] = {
+                "picture_slot": slot_idx,
+                "kind": kind,
+                "category": "assets",
+                "asset_subfolder": raw_sub,
+                "item_id": str(raw_ref.get("item_id") or f"item_{item_ord}"),
+                "asset_label": albl,
+                "label": str(raw_ref.get("label") or albl),
+                "size_bytes": int(raw_ref.get("size_bytes") or 0),
+                **coords,
+            }
+        elif raw_kind == "set" or raw_cat == "sets" or "/sets/" in obj_hint:
+            set_ord += 1
+            coords = _extract_canonical_ref_coords(
+                raw_ref,
+                default_gcs_prefix=f"channels/{channel_id}/sets",
+                default_drive_rel_prefix=f"PLATODOOM_FILMS/channels/{channel_id}/sets",
+            )
+            entry = {
+                "picture_slot": slot_idx,
+                "kind": "set",
+                "category": "sets",
+                "set_id": str(raw_ref.get("set_id") or f"set_{set_ord}"),
+                "label": str(raw_ref.get("label") or f"Set {set_ord}"),
+                "size_bytes": int(raw_ref.get("size_bytes") or 0),
+                **coords,
+            }
+        else:
+            person_ord += 1
+            coords = _extract_canonical_ref_coords(
+                raw_ref,
+                default_gcs_prefix="refs/people",
+                default_drive_rel_prefix="PLATODOOM_FILMS_REFS/people",
+            )
+            entry = {
+                "picture_slot": slot_idx,
+                "kind": "person",
+                "category": "people",
+                "label": str(raw_ref.get("label") or f"Subject {person_ord}"),
+                "size_bytes": int(raw_ref.get("size_bytes") or 0),
+                **coords,
+            }
+        if not entry["id"] and not entry["name"]:
+            raise FilmsValidationError(
+                "MISSING_ASSET",
+                f"Visual reference #{slot_idx} is missing object_path/id and filename.",
+                status_code=400,
+            )
+        norm_refs.append(entry)
+    return norm_refs
+
+
+def compile_single_custom_clip(
+    *,
+    channel_id: str,
+    visual_references: Sequence[Mapping[str, Any]],
+    voice_references: Sequence[Mapping[str, Any]] = (),
+    situation: str = "",
+    raw_prompt: str = "",
+    verbatim: bool = False,
+    num_frames: int = 124,
+    camera_style_id: Optional[str] = None,
+    camera_styles_bank: Optional[Sequence[Mapping[str, Any]]] = None,
+    render_profile: Any = None,
+    dialogue_mode: str = "non_verbal_only",
+    music_mode: str = "external_bed_only",
+    aesthetic_vibe: Optional[str] = None,
+    clip_index: int = 1,
+    seed: Optional[int] = None,
+    compiler_backend: str = "agy-local",
+    timeout_sec: float = 55.0,
+    repo_dir: Optional[Path] = None,
+    env: Optional[Mapping[str, str]] = None,
+    agy_runner_fn: Optional[Callable[..., Any]] = None,
+    qwen_client_fn: Optional[Callable[..., Any]] = None,
+    channel_manifest: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Compiles a single completely independent clip for the Seed-Bank-Free Custom Clip Builder:
+      - Enforces MiniMax-H3 caps via `validate_clip_reference_caps` (`1..9` visual, `0..3` voice <= 15s, <= 12 total).
+      - Binds visual refs in exact selection order to `<Subject 1..K>` and voice refs to `<Audio 1..M>`.
+      - Zero Seed Bank fallback, zero cross-clip narrative continuity injection, zero `craft-lookup` MCP probing.
+      - Verbatim mode (`verbatim=True`): `<= 200 ms`, 0 LLM calls.
+      - Plain headless `agy` mode (`verbatim=False`): target `<= 25 s`, hard cap `timeout_sec <= 55.0`.
+    """
+    _ = repo_dir
+    t0 = time.perf_counter()
+    eff_env = dict(env) if env is not None else dict(os.environ)
+    cid = validate_channel_id(channel_id)
+
+    # 1. Hard MiniMax-H3 Reference Caps Gate (HTTP 400 on overflow/missing)
+    validate_clip_reference_caps(visual_references, voice_references)
+
+    situation_text = str(situation or "").strip()
+    raw_prompt_text = str(raw_prompt or "").strip()
+    if verbatim:
+        if not raw_prompt_text and not situation_text:
+            raise FilmsValidationError(
+                "EMPTY_CLIP_PROMPT",
+                "Provide a raw clip prompt (or situation description) when Verbatim mode is enabled.",
+                status_code=400,
+            )
+    else:
+        if not situation_text and not raw_prompt_text:
+            raise FilmsValidationError(
+                "EMPTY_SITUATION",
+                "Describe this clip's situation in plain English before compiling (or switch to Verbatim mode).",
+                status_code=400,
+            )
+
+    # 2. Deterministic Slot Binding in exact operator selection order
+    bound_refs = _normalize_single_clip_visual_references(visual_references, channel_id=cid)
+    bound_voices = (
+        normalize_voice_references(voice_references, visual_references=bound_refs)
+        if voice_references
+        else []
+    )
+
+    # 3. Resolve render profile, toggles, frames, camera style, and seed
+    if isinstance(render_profile, Mapping):
+        resolved_rp = resolve_render_profile(
+            profile_id=render_profile.get("profile_id") or render_profile.get("render_profile_id"),
+            workflow_mode=render_profile.get("workflow_mode"),
+            use_realism_lora=render_profile.get("use_realism_lora"),
+            realism_lora_strength=render_profile.get("realism_lora_strength"),
+            strict=True,
+        )
+    elif isinstance(render_profile, str) and render_profile.strip():
+        resolved_rp = resolve_render_profile(render_profile.strip(), strict=True)
+    else:
+        resolved_rp = get_sticky_render_profile(cid, env=eff_env)
+
+    eff_dialogue = str(dialogue_mode or "non_verbal_only").strip().lower()
+    if eff_dialogue not in VALID_DIALOGUE_MODES:
+        eff_dialogue = "non_verbal_only"
+    if bound_voices and eff_dialogue == "non_verbal_only":
+        eff_dialogue = "dialogue_allowed"
+
+    eff_music = str(music_mode or "external_bed_only").strip().lower()
+    if eff_music not in VALID_MUSIC_MODES:
+        eff_music = "external_bed_only"
+
+    c_frames = snap_clip_num_frames(num_frames, default=CLIP_NUM_FRAMES)
+    c_dur = clip_duration_for_frames(c_frames)
+    c_idx = max(1, min(MAX_EPISODE_CLIPS, int(clip_index or 1)))
+    try:
+        c_seed = int(seed) if seed is not None and str(seed).strip() != "" else (secrets.randbelow(2**31 - 1) + 1)
+        if c_seed < 0:
+            c_seed = secrets.randbelow(2**31 - 1) + 1
+    except (TypeError, ValueError):
+        c_seed = secrets.randbelow(2**31 - 1) + 1
+
+    cam_bank = list(camera_styles_bank or [])
+    if not cam_bank and isinstance(channel_manifest, Mapping) and isinstance(channel_manifest.get("camera_styles"), list):
+        cam_bank = list(channel_manifest["camera_styles"])
+    if not cam_bank:
+        cam_bank = get_default_knightcore_camera_styles()
+
+    selected_cam: Optional[Dict[str, Any]] = None
+    req_cam_id = str(camera_style_id or "").strip()
+    if req_cam_id and req_cam_id.lower() != "auto":
+        selected_cam = next((dict(c) for c in cam_bank if isinstance(c, Mapping) and str(c.get("id") or "") == req_cam_id), None)
+    if selected_cam is None and cam_bank:
+        drawn = draw_distinct_camera_styles(cam_bank, 1)
+        selected_cam = drawn[0] if drawn else None
+
+    subjects_only = [r for r in bound_refs if r.get("kind") == "person"]
+    items_only = [r for r in bound_refs if r.get("kind") in ("prop", "weapon", "vehicle")]
+    sets_only = [r for r in bound_refs if r.get("kind") == "set"]
+
+    # 4. Fast Path: Verbatim Mode (<= 200 ms, 0 LLM calls)
+    if verbatim:
+        verbatim_body = raw_prompt_text or situation_text
+        if not is_ref2va_prompt(verbatim_body):
+            # Ensure all bound <Subject 1..K> tokens appear cleanly in detailed_description
+            missing_tags = [
+                f"<Subject {slot}>"
+                for slot in range(1, len(bound_refs) + 1)
+                if f"<Subject {slot}>" not in verbatim_body and f"<Picture {slot}>" not in verbatim_body
+            ]
+            if missing_tags:
+                verbatim_body = f"{', '.join(missing_tags)}: {verbatim_body}"
+            if not verbatim_body.lstrip().startswith("[Shot 1]"):
+                verbatim_body = f"[Shot 1] {verbatim_body}"
+        hydrated_prompt, soundscape_out, spoken, words, active_voices = _build_clip_ref2va_prompt(
+            {
+                "prompt": verbatim_body if is_ref2va_prompt(verbatim_body) else "",
+                "detailed_description": "" if is_ref2va_prompt(verbatim_body) else verbatim_body,
+                "summary": situation_text[:220] if situation_text else "",
+                "overall_soundscape": "Natural ambient room tone and diegetic physical sounds matching the visible action.",
+            },
+            refs=bound_refs,
+            voice_refs=bound_voices,
+            subjects=subjects_only,
+            items=items_only,
+            sets=sets_only,
+            render_profile=resolved_rp,
+            dialogue_mode=eff_dialogue,
+            music_mode=eff_music,
+            prune_unused_voices=False,
+        )
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        clip_dict: Dict[str, Any] = {
+            "clip_index": c_idx,
+            "beat_role": f"clip_{c_idx}",
+            "shot_scale": "",
+            "camera_motion": str((selected_cam or {}).get("label") or ""),
+            "sfx_notes": soundscape_out,
+            "duration_sec": c_dur,
+            "num_frames": c_frames,
+            "fps": CLIP_FPS,
+            "seed": c_seed,
+            "prompt": hydrated_prompt,
+            "situation": situation_text or raw_prompt_text,
+            "spoken_dialogue": spoken,
+            "spoken_word_count": words,
+            "references": bound_refs,
+            "voice_references": active_voices,
+        }
+        if selected_cam:
+            clip_dict["camera_style_id"] = str(selected_cam.get("id") or "")
+            clip_dict["camera_style_label"] = str(selected_cam.get("label") or "")
+        return {
+            "ok": True,
+            "clip": clip_dict,
+            "compile_ms": int(round(elapsed_ms)),
+            "latency_ms": elapsed_ms,
+            "compiler_backend": "verbatim",
+            "verbatim": True,
+            "compiler_telemetry": {
+                "backend": "verbatim",
+                "latency_ms": elapsed_ms,
+                "verbatim": True,
+                "level2_enabled": False,
+            },
+        }
+
+    # 5. Plain Headless `agy` (or Warm Qwen) Single-Clip Mode (Zero craft-lookup, Zero prior-clip context)
+    backend = str(compiler_backend or "agy-local").strip().lower()
+    if backend not in COMPILER_BACKENDS:
+        raise FilmsValidationError(
+            "INVALID_COMPILER_BACKEND",
+            f"Unsupported compiler_backend '{backend}'. Choose one of: {', '.join(COMPILER_BACKENDS)}.",
+            status_code=400,
+        )
+
+    eff_aesthetics = (
+        str(aesthetic_vibe).strip()
+        if aesthetic_vibe is not None and str(aesthetic_vibe).strip()
+        else load_channel_aesthetics_markdown(cid, channel_manifest=channel_manifest)
+    )
+    ref_lines = [_format_ref_slot_for_llm(slot_i, r) for slot_i, r in enumerate(bound_refs, start=1)]
+    voice_block = _build_voice_reference_instructions(bound_voices) if bound_voices else ""
+    cam_line = (
+        f"- Camera Style: {selected_cam.get('text') or selected_cam.get('label')}"
+        if selected_cam
+        else "- Camera Style: Candid handheld view with clear action readability"
+    )
+    dialogue_rule = (
+        "- Spoken Dialogue: ALLOWED. Use `<d>[Language] ...</d>` tags cleanly when characters speak."
+        if eff_dialogue == "dialogue_allowed"
+        else "- Spoken Dialogue: NONE (non-verbal physical action only; zero `<d>` tags)."
+    )
+    music_rule = (
+        "- Music: Native in-scene music allowed if requested."
+        if eff_music == "native_music_allowed"
+        else "- Music: External bed only (keep non-diegetic music silent / N/A)."
+    )
+
+    user_prompt = (
+        f"CHANNEL: {cid}\n"
+        f"AESTHETICS (`aesthetics.md`):\n{eff_aesthetics}\n\n"
+        f"CLIP SPECIFICATION (INDEPENDENT SINGLE CLIP #{c_idx}):\n"
+        f"- Target frames: {c_frames} ({c_dur}s @ {CLIP_FPS}fps)\n"
+        f"{cam_line}\n"
+        f"{dialogue_rule}\n"
+        f"{music_rule}\n\n"
+        "ATTACHED VISUAL REFERENCES (EXACT SLOT ORDER — USE EVERY TAG `<Subject 1..K>`):\n"
+        + "\n".join(ref_lines)
+        + (f"\n\n{voice_block}" if voice_block else "")
+        + f"\n\nSITUATION FOR THIS CLIP:\n{situation_text or raw_prompt_text}\n\n"
+        "Return strict JSON matching the schema: "
+        '{"clip": {"clip_index": '
+        f"{c_idx}, \"num_frames\": {c_frames}, \"summary\": \"...\", "
+        '"detailed_description": "[Shot 1] ...", "overall_soundscape": "..."}}.'
+    )
+
+    capped_timeout = min(55.0, max(10.0, float(timeout_sec or 55.0)))
+    if backend == "agy-local":
+        full_prompt = f"{MINIMAX_H3_REF2VA_SYSTEM_PROMPT}\n\n{user_prompt}"
+        if agy_runner_fn is not None:
+            raw_out = agy_runner_fn(
+                prompt=full_prompt,
+                schema=SINGLE_CLIP_COMPILE_JSON_SCHEMA,
+                timeout_sec=capped_timeout,
+                mode="single_clip",
+                clip_index=c_idx,
+            )
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            raw_payload = raw_out if isinstance(raw_out, dict) else _extract_json_object_from_text(str(raw_out))
+        else:
+            pf = check_plain_agy_preflight(env=eff_env)
+            raw_payload, elapsed_ms = _invoke_headless_agy(
+                full_prompt,
+                schema=SINGLE_CLIP_COMPILE_JSON_SCHEMA,
+                timeout_sec=capped_timeout,
+                env=eff_env,
+                agy_bin=pf["agy_bin"],
+            )
+    else:
+        raw_payload, elapsed_ms = _compile_via_warm_qwen(
+            prompt=user_prompt,
+            env=eff_env,
+            qwen_client_fn=qwen_client_fn,
+        )
+
+    rc = raw_payload.get("clip") if isinstance(raw_payload.get("clip"), Mapping) else raw_payload
+    if not isinstance(rc, Mapping) or not str(rc.get("detailed_description") or rc.get("prompt") or "").strip():
+        raise FilmsError(
+            "AGY_MALFORMED_OUTPUT",
+            "Single-clip compiler returned an empty or malformed clip object.",
+            status_code=502,
+        )
+
+    hydrated_prompt, soundscape_out, spoken, words, active_voices = _build_clip_ref2va_prompt(
+        rc,
+        refs=bound_refs,
+        voice_refs=bound_voices,
+        subjects=subjects_only,
+        items=items_only,
+        sets=sets_only,
+        render_profile=resolved_rp,
+        dialogue_mode=eff_dialogue,
+        music_mode=eff_music,
+        prune_unused_voices=False,
+    )
+
+    clip_dict = {
+        "clip_index": c_idx,
+        "beat_role": str(rc.get("beat_role") or f"clip_{c_idx}").strip(),
+        "shot_scale": str(rc.get("shot_scale") or "").strip(),
+        "camera_motion": str(rc.get("camera_motion") or (selected_cam or {}).get("label") or "").strip(),
+        "sfx_notes": soundscape_out,
+        "duration_sec": c_dur,
+        "num_frames": c_frames,
+        "fps": CLIP_FPS,
+        "seed": c_seed,
+        "prompt": hydrated_prompt,
+        "situation": situation_text or raw_prompt_text,
+        "spoken_dialogue": spoken,
+        "spoken_word_count": words,
+        "references": bound_refs,
+        "voice_references": active_voices,
+    }
+    if selected_cam:
+        clip_dict["camera_style_id"] = str(selected_cam.get("id") or "")
+        clip_dict["camera_style_label"] = str(selected_cam.get("label") or "")
+
+    return {
+        "ok": True,
+        "clip": clip_dict,
+        "compile_ms": int(round(elapsed_ms)),
+        "latency_ms": round(float(elapsed_ms), 2),
+        "compiler_backend": backend,
+        "verbatim": False,
+        "compiler_telemetry": {
+            "backend": backend,
+            "latency_ms": round(float(elapsed_ms), 2),
+            "verbatim": False,
+            "level2_enabled": True,
+        },
     }

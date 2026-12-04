@@ -11,6 +11,7 @@ from __future__ import annotations
 import atexit
 import base64
 from collections import OrderedDict
+import copy
 from datetime import datetime, timezone
 import hashlib
 import hmac
@@ -44,7 +45,8 @@ logger = logging.getLogger("platodoom.films")
 # ---------------------------------------------------------------------------
 VALID_REF_CATEGORIES: Tuple[str, ...] = ("people", "scenes", "assets")
 VALID_VIDEO_CATEGORIES: Tuple[str, ...] = ("videos",)
-VALID_STUDIO_CATEGORIES: Tuple[str, ...] = ("people", "scenes", "assets", "videos")
+VALID_VOICE_CATEGORIES: Tuple[str, ...] = ("voices",)
+VALID_STUDIO_CATEGORIES: Tuple[str, ...] = ("people", "scenes", "assets", "videos", "voices")
 DEFAULT_REFS_ROOT_NAME: str = "PLATODOOM_FILMS_REFS"
 DRIVE_FILE_SCOPE: str = "https://www.googleapis.com/auth/drive.file"
 GOOGLE_AUTH_URI: str = "https://accounts.google.com/o/oauth2/v2/auth"
@@ -55,7 +57,11 @@ DRIVE_UPLOAD_API_BASE: str = "https://www.googleapis.com/upload/drive/v3"
 
 MAX_UPLOAD_FILE_BYTES: int = 25 * 1024 * 1024  # 25 MiB
 MAX_VIDEO_UPLOAD_FILE_BYTES: int = 250 * 1024 * 1024  # 250 MiB
+MAX_VOICE_UPLOAD_FILE_BYTES: int = 25 * 1024 * 1024  # 25 MiB
 MULTIPART_THRESHOLD_BYTES: int = 5 * 1024 * 1024  # 5 MiB
+RESUMABLE_CHUNK_BYTES: int = 8 * 1024 * 1024  # 8 MiB (multiple of 256 KiB for Drive resumable API)
+STREAM_IO_CHUNK_BYTES: int = 256 * 1024  # 256 KiB streaming buffer
+MEDIA_PROXY_CHUNK_BYTES: int = 64 * 1024  # 64 KiB Range pass-through buffer
 MAX_CONCURRENT_UPLOADS: int = 3
 MAX_TRANSIENT_RETRIES: int = 3
 THUMBNAIL_CACHE_MAX_BYTES: int = 64 * 1024 * 1024  # 64 MiB
@@ -66,6 +72,7 @@ PROACTIVE_REFRESH_MARGIN_SECONDS: float = 60.0
 MAX_JSON_BODY_BYTES: int = 256 * 1024  # 256 KiB
 MAX_UPLOAD_BODY_BYTES: int = MAX_UPLOAD_FILE_BYTES + (2 * 1024 * 1024)
 MAX_VIDEO_UPLOAD_BODY_BYTES: int = MAX_VIDEO_UPLOAD_FILE_BYTES + (2 * 1024 * 1024)
+MAX_VOICE_UPLOAD_BODY_BYTES: int = MAX_VOICE_UPLOAD_FILE_BYTES + (2 * 1024 * 1024)
 
 DEFAULT_GEMINI_MODEL_ID: str = "gemini-3.1-flash-image-preview"
 VALID_ORTHO_POSES: Tuple[str, ...] = ("neutral", "apose", "tpose")
@@ -74,6 +81,7 @@ DEFAULT_ORTHO_POSE: str = "neutral"
 CHARACTER_SWAP_V15_FILENAME: str = "h3_character_swap_v1.5.safetensors"
 CHARACTER_SWAP_V15_SHA256: str = "8f2c3c3eba161df8d0c6099598b4730f641f5ce01e04cd16d2427cff8a35218f"
 CHARACTER_SWAP_V15_SIZE_BYTES: int = 155_110_792
+FL2V_TURBO_8STEP_REPO: str = "lightx2v/Minimax-h3-Turbo"
 FL2V_TURBO_8STEP_FILENAME: str = "minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors"
 
 # Optional build-time non-confidential Desktop OAuth client ID (empty in source control)
@@ -90,10 +98,18 @@ _SUPPORTED_VIDEO_FORMATS_TO_EXTS: Dict[str, Tuple[str, ...]] = {
     "MP4": (".mp4",),
     "MOV": (".mov",),
 }
+_SUPPORTED_VOICE_FORMATS_TO_EXTS: Dict[str, Tuple[str, ...]] = {
+    "WAV": (".wav",),
+    "MP3": (".mp3",),
+    "M4A": (".m4a",),
+    "FLAC": (".flac",),
+    "OGG": (".ogg",),
+}
 _CONFLICT_POLICIES: Tuple[str, ...] = ("unique_suffix", "replace", "ask")
+VALID_CONFLICT_POLICIES: Tuple[str, ...] = _CONFLICT_POLICIES
+DEFAULT_CONFLICT_POLICY: str = "unique_suffix"
 
-VALID_SWAP_MODES: Tuple[str, ...] = ("fast", "final", "sam-fast", "sam-final")
-CANONICAL_MODE_ORDER: Tuple[str, ...] = ("default", "fast", "final", "sam-fast", "sam-final")
+CANONICAL_MODE_ORDER: Tuple[str, ...] = ("default", "swap")
 
 FILMS_MODES_REGISTRY: Dict[str, Dict[str, Any]] = {
     "default": {
@@ -102,30 +118,33 @@ FILMS_MODES_REGISTRY: Dict[str, Dict[str, Any]] = {
         "cli_command": "platodoom films",
         "backing_notebook": "notebooks/MiniMax_H3_Episode_Engine.ipynb",
         "notebook_name": "MiniMax_H3_Episode_Engine.ipynb",
-        "workflow_engine": "Pure Native Ref2VA + Localhost Uploader GUI",
+        "workflow_engine": "Ref2VA Episode Studio (30-Step Realism / 8-Step Ref2V Turbo v1.1)",
         "sampling_profile": {
-            "label": "30-step Realism Production (res_multistep, beta, CFG 4.0, 30 steps)",
+            "label": "30-step Realism Production (res_multistep, beta, CFG 4.0, 30 steps) or 8-step Ref2V Turbo",
             "sampler": "res_multistep",
             "scheduler": "beta",
             "cfg": 4.0,
             "steps": 30,
         },
         "active_adapter_stack": [
-            {"name": "h3_realism_v1.0.safetensors", "strength": 0.75, "optional": False}
+            {"name": "h3-realism-people-t2v-i2v-r2v.safetensors", "strength": 0.75, "optional": False}
         ],
-        "required_inputs": ["<Picture 1..N> (Drive people/scenes/assets)"],
+        "required_inputs": [
+            "<Picture 1..K> (GCS refs/people, scenes, assets)",
+            "<Audio 1..3> (optional GCS refs/voices/)",
+        ],
         "sam_verification_required": False,
-        "primary_use_case": "Production Ref2VA episode rendering with Realism LoRA + local Drive reference uploader",
+        "primary_use_case": "Production Ref2VA episode channels (e.g. knightcore) + Reference Library Studio",
     },
-    "fast": {
-        "mode": "fast",
-        "command": "/films swap fast",
-        "cli_command": "platodoom films swap fast",
-        "backing_notebook": "notebooks/MiniMax_H3_Prompt_Lab_Turbo8.ipynb",
-        "notebook_name": "MiniMax_H3_Prompt_Lab_Turbo8.ipynb",
-        "workflow_engine": "Pure Native ComfyUI (zero custom nodes)",
+    "swap": {
+        "mode": "swap",
+        "command": "/films swap",
+        "cli_command": "platodoom films swap",
+        "backing_notebook": "notebooks/MiniMax_H3_Character_Swap.ipynb",
+        "notebook_name": "MiniMax_H3_Character_Swap.ipynb",
+        "workflow_engine": "Character Swap LoRA V1.5 + H3 Relay 2.0 + SAM 3.1 (Web Studio Shortcut)",
         "sampling_profile": {
-            "label": "8-step Turbo (er_sde, normal, CFG 1.0, 8 steps)",
+            "label": "8-Step FL2V Turbo (er_sde, normal, CFG 1.0, 8 steps) or 30-Step Un-Distilled Hero (res_multistep, beta, CFG 1.0, 30 steps)",
             "sampler": "er_sde",
             "scheduler": "normal",
             "cfg": 1.0,
@@ -141,107 +160,18 @@ FILMS_MODES_REGISTRY: Dict[str, Dict[str, Any]] = {
             },
             {
                 "name": FL2V_TURBO_8STEP_FILENAME,
-                "repo_id": "Comfy-Org/MiniMax-H3",
+                "repo_id": FL2V_TURBO_8STEP_REPO,
                 "strength": 1.0,
-            },
-        ],
-        "required_inputs": ["<Video 1> (Drive videos/)", "<Picture 1> (Drive people/ frontal ortho)"],
-        "sam_verification_required": False,
-        "primary_use_case": "Rapid 5-10s single-shot character swap iteration",
-    },
-    "final": {
-        "mode": "final",
-        "command": "/films swap final",
-        "cli_command": "platodoom films swap final",
-        "backing_notebook": "notebooks/MiniMax_H3_Episode_Engine.ipynb",
-        "notebook_name": "MiniMax_H3_Episode_Engine.ipynb",
-        "workflow_engine": "Pure Native ComfyUI (zero custom nodes)",
-        "sampling_profile": {
-            "label": "20-step Un-Distilled (res_multistep, beta, CFG 1.0, 20 steps)",
-            "sampler": "res_multistep",
-            "scheduler": "beta",
-            "cfg": 1.0,
-            "steps": 20,
-        },
-        "active_adapter_stack": [
-            {
-                "name": CHARACTER_SWAP_V15_FILENAME,
-                "repo_id": "akatz-ai/MiniMax-H3-Character-Swap-LoRA",
-                "strength": 1.0,
-                "sha256": CHARACTER_SWAP_V15_SHA256,
-                "size_bytes": CHARACTER_SWAP_V15_SIZE_BYTES,
-            },
-        ],
-        "required_inputs": ["<Video 1> (Drive videos/)", "<Picture 1> (Drive people/ frontal ortho)"],
-        "sam_verification_required": False,
-        "primary_use_case": "Hero-quality single-shot character swap (zero Turbo adapters)",
-    },
-    "sam-fast": {
-        "mode": "sam-fast",
-        "command": "/films swap sam-fast",
-        "cli_command": "platodoom films swap sam-fast",
-        "backing_notebook": "notebooks/MiniMax_H3_Prompt_Lab_Turbo8.ipynb",
-        "notebook_name": "MiniMax_H3_Prompt_Lab_Turbo8.ipynb",
-        "workflow_engine": "H3 Relay 2.0 + SAM Masking",
-        "sampling_profile": {
-            "label": "8-step Turbo (er_sde, normal, CFG 1.0, 8 steps)",
-            "sampler": "er_sde",
-            "scheduler": "normal",
-            "cfg": 1.0,
-            "steps": 8,
-        },
-        "active_adapter_stack": [
-            {
-                "name": CHARACTER_SWAP_V15_FILENAME,
-                "repo_id": "akatz-ai/MiniMax-H3-Character-Swap-LoRA",
-                "strength": 1.0,
-                "sha256": CHARACTER_SWAP_V15_SHA256,
-                "size_bytes": CHARACTER_SWAP_V15_SIZE_BYTES,
-            },
-            {
-                "name": FL2V_TURBO_8STEP_FILENAME,
-                "repo_id": "Comfy-Org/MiniMax-H3",
-                "strength": 1.0,
+                "optional": True,
             },
         ],
         "required_inputs": [
-            "<Video 1> (Drive videos/)",
-            "<Picture 1> (Drive people/ frontal ortho)",
-            "SAM Target Description/Points (Verified)",
+            "<Video 1> (GCS refs/videos/)",
+            "<Picture 1> (GCS refs/people/)",
+            "SAM 3.1 Target Person Description (Optional Mask Preview Only dry-run)",
         ],
-        "sam_verification_required": True,
-        "primary_use_case": "Fast iteration on crowded scenes or clips longer than 15s",
-    },
-    "sam-final": {
-        "mode": "sam-final",
-        "command": "/films swap sam-final",
-        "cli_command": "platodoom films swap sam-final",
-        "backing_notebook": "notebooks/MiniMax_H3_Episode_Engine.ipynb",
-        "notebook_name": "MiniMax_H3_Episode_Engine.ipynb",
-        "workflow_engine": "H3 Relay 2.0 + SAM Masking",
-        "sampling_profile": {
-            "label": "20-step Un-Distilled (res_multistep, beta, CFG 1.0, 20 steps)",
-            "sampler": "res_multistep",
-            "scheduler": "beta",
-            "cfg": 1.0,
-            "steps": 20,
-        },
-        "active_adapter_stack": [
-            {
-                "name": CHARACTER_SWAP_V15_FILENAME,
-                "repo_id": "akatz-ai/MiniMax-H3-Character-Swap-LoRA",
-                "strength": 1.0,
-                "sha256": CHARACTER_SWAP_V15_SHA256,
-                "size_bytes": CHARACTER_SWAP_V15_SIZE_BYTES,
-            },
-        ],
-        "required_inputs": [
-            "<Video 1> (Drive videos/)",
-            "<Picture 1> (Drive people/ frontal ortho)",
-            "SAM Target Description/Points (Verified)",
-        ],
-        "sam_verification_required": True,
-        "primary_use_case": "Hero-quality swaps on crowded scenes or clips longer than 15s (zero Turbo adapters)",
+        "sam_verification_required": False,
+        "primary_use_case": "Video-to-Video Character Swap channels with inline media picker, SAM 3.1 masking, and live Colab staging",
     },
 }
 
@@ -473,6 +403,84 @@ def save_gemini_api_key(
 
 
 # ---------------------------------------------------------------------------
+# Hugging Face Token Management (0o600, Zero Raw Key Exposure in Notebooks)
+# ---------------------------------------------------------------------------
+def resolve_hf_token(
+    config: Optional[Mapping[str, Any]] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Resolves the user's Hugging Face token for authenticated Colab model downloads:
+      1. `PLATODOOM_HF_TOKEN`, `HF_TOKEN`, or `HUGGING_FACE_HUB_TOKEN` env var -> source `"env"`
+      2. Explicit `config["auth"]["hf_token"]` or `config["films"]["hf_token"]` -> source `"config"`
+      3. `~/.platodoom/config.json` `auth.hf_token` (shared with `platodoom auth`) -> source `"config"`
+    """
+    eff_env = env if env is not None else os.environ
+    for env_key in ("PLATODOOM_HF_TOKEN", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
+        val = str(eff_env.get(env_key) or "").strip()
+        if val:
+            return val, "env"
+
+    for cfg_obj in (config, _load_user_cfg(eff_env)):
+        if not isinstance(cfg_obj, Mapping):
+            continue
+        auth_block = cfg_obj.get("auth")
+        if isinstance(auth_block, Mapping):
+            val = str(auth_block.get("hf_token") or "").strip()
+            if val:
+                return val, "config"
+        films_block = cfg_obj.get("films")
+        if isinstance(films_block, Mapping):
+            val = str(films_block.get("hf_token") or "").strip()
+            if val:
+                return val, "config"
+
+    return None, None
+
+
+def get_public_hf_status(
+    config: Optional[Mapping[str, Any]] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """Returns strictly redacted HF token status for `/api/status` without exposing the raw token."""
+    tok, source = resolve_hf_token(config=config, env=env)
+    return {
+        "configured": bool(tok),
+        "source": source,
+        "masked_preview": _mask_secret_preview(tok),
+        "colab_secret_name": "HF_TOKEN",
+    }
+
+
+def save_hf_token(
+    hf_token: Optional[str],
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """Persists or clears `auth.hf_token` inside `config.json` with `0o600` permissions."""
+    eff_env = env if env is not None else os.environ
+    cleaned = str(hf_token or "").strip()
+    if cleaned and any(ch.isspace() for ch in cleaned):
+        raise FilmsValidationError(
+            "INVALID_HF_TOKEN",
+            "Hugging Face token must not contain spaces or line breaks.",
+            status_code=400,
+        )
+    cfg = _load_user_cfg(eff_env)
+    auth_block = dict(cfg.get("auth")) if isinstance(cfg.get("auth"), Mapping) else {}
+    auth_block["hf_token"] = cleaned or None
+    cfg["auth"] = auth_block
+    if isinstance(cfg.get("films"), Mapping) and "hf_token" in cfg["films"]:
+        films_block = dict(cfg["films"])
+        films_block.pop("hf_token", None)
+        cfg["films"] = films_block
+    _save_user_cfg(cfg, env=eff_env)
+    return {
+        "ok": True,
+        "hf": get_public_hf_status(config=cfg, env=eff_env),
+    }
+
+
+# ---------------------------------------------------------------------------
 # Canonical `/films` Mode Index & < 200 ms Local Dispatch
 # ---------------------------------------------------------------------------
 def _resolve_runtime_root(
@@ -529,40 +537,49 @@ def _read_cached_drive_refs_link(env: Optional[Mapping[str, str]] = None) -> Opt
     return None
 
 
-def resolve_films_swap_mode(
-    mode_name: str,
+def resolve_active_swap_channel_id(
     *,
-    runtime_root: Optional[Path | str] = None,
+    requested_channel: Optional[str] = None,
+    config: Optional[Mapping[str, Any]] = None,
     env: Optional[Mapping[str, str]] = None,
-) -> Dict[str, Any]:
+) -> str:
     """
-    Deterministically resolves `/films swap <mode>` in < 200 ms (zero blocking network I/O).
-    Fails fast with `FilmsValidationError("INVALID_FILMS_MODE")` on empty or unknown mode names.
+    Returns the target Character Swap channel ID for `platodoom films swap` / `/films swap`.
+    If `requested_channel` is supplied, validates that it is a Character Swap channel; otherwise
+    returns the active channel if its kind is `character_swap`, else `"character-swap"`.
     """
-    t0 = time.perf_counter()
-    norm = str(mode_name or "").strip().lower()
-    if not norm or norm not in VALID_SWAP_MODES:
-        valid_str = ", ".join(VALID_SWAP_MODES)
-        raise FilmsValidationError(
-            "INVALID_FILMS_MODE",
-            f"Unknown /films swap mode {mode_name!r}. Valid swap modes: {valid_str}.",
-            status_code=400,
-            details={"requested_mode": norm, "valid_modes": list(VALID_SWAP_MODES)},
-        )
+    from platodoom.channels import (
+        CHANNEL_KIND_CHARACTER_SWAP,
+        CHARACTER_SWAP_CHANNEL_ID,
+        get_active_channel_id,
+        get_channel_kind,
+        validate_channel_id,
+    )
 
-    root = _resolve_runtime_root(runtime_root=runtime_root, env=env)
-    entry = _deep_clone_json_obj(FILMS_MODES_REGISTRY[norm])
-    nb_path = (root / str(entry["backing_notebook"])).resolve()
-    drive_refs_link = _read_cached_drive_refs_link(env=env)
-    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    if requested_channel and str(requested_channel).strip():
+        cid = validate_channel_id(str(requested_channel).strip())
+        if get_channel_kind(cid, env=env) != CHANNEL_KIND_CHARACTER_SWAP:
+            raise FilmsValidationError(
+                "CHANNEL_KIND_MISMATCH",
+                f"Channel '{cid}' is not a Character Swap channel.",
+                status_code=400,
+            )
+        return cid
 
-    entry["ok"] = True
-    entry["notebook_path"] = str(nb_path)
-    entry["notebook_exists"] = nb_path.is_file()
-    entry["drive_refs_link"] = drive_refs_link
-    entry["open_target"] = drive_refs_link or nb_path.as_uri()
-    entry["resolution_ms"] = elapsed_ms
-    return entry
+    if isinstance(config, Mapping):
+        films_cfg = config.get("films")
+        if isinstance(films_cfg, Mapping):
+            act = str(films_cfg.get("active_channel_id") or "").strip().lower()
+            ch_map = films_cfg.get("channels")
+            if act and isinstance(ch_map, Mapping) and isinstance(ch_map.get(act), Mapping):
+                kind = str((ch_map[act] or {}).get("channel_kind") or "").strip().lower()
+                if kind == CHANNEL_KIND_CHARACTER_SWAP or act == CHARACTER_SWAP_CHANNEL_ID:
+                    return act
+
+    active_cid = get_active_channel_id(env=env)
+    if get_channel_kind(active_cid, env=env) == CHANNEL_KIND_CHARACTER_SWAP:
+        return active_cid
+    return CHARACTER_SWAP_CHANNEL_ID
 
 
 def resolve_films_mode(
@@ -571,21 +588,26 @@ def resolve_films_mode(
     runtime_root: Optional[Path | str] = None,
     env: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
-    """Resolves any canonical `/films` mode (`default`, `fast`, `final`, `sam-fast`, `sam-final`)."""
+    """Resolves canonical `/films` modes (`default`, `swap`)."""
+    t0 = time.perf_counter()
     norm = str(mode_name or "").strip().lower()
-    if norm == "default":
-        t0 = time.perf_counter()
-        root = _resolve_runtime_root(runtime_root=runtime_root, env=env)
-        entry = _deep_clone_json_obj(FILMS_MODES_REGISTRY["default"])
-        nb_path = (root / str(entry["backing_notebook"])).resolve()
-        entry["ok"] = True
-        entry["notebook_path"] = str(nb_path)
-        entry["notebook_exists"] = nb_path.is_file()
-        entry["drive_refs_link"] = _read_cached_drive_refs_link(env=env)
-        entry["open_target"] = entry["drive_refs_link"] or nb_path.as_uri()
-        entry["resolution_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
-        return entry
-    return resolve_films_swap_mode(norm, runtime_root=runtime_root, env=env)
+    if norm not in FILMS_MODES_REGISTRY:
+        raise FilmsValidationError(
+            "INVALID_FILMS_MODE",
+            f"Unknown /films mode {mode_name!r}. Valid modes: {', '.join(CANONICAL_MODE_ORDER)}.",
+            status_code=400,
+            details={"requested_mode": norm, "valid_modes": list(CANONICAL_MODE_ORDER)},
+        )
+    root = _resolve_runtime_root(runtime_root=runtime_root, env=env)
+    entry = _deep_clone_json_obj(FILMS_MODES_REGISTRY[norm])
+    nb_path = (root / str(entry["backing_notebook"])).resolve()
+    entry["ok"] = True
+    entry["notebook_path"] = str(nb_path)
+    entry["notebook_exists"] = nb_path.is_file()
+    entry["drive_refs_link"] = _read_cached_drive_refs_link(env=env)
+    entry["open_target"] = entry["drive_refs_link"] or nb_path.as_uri()
+    entry["resolution_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
+    return entry
 
 
 def _format_adapter_stack_brief(adapters: Sequence[Mapping[str, Any]]) -> str:
@@ -600,51 +622,25 @@ def _format_adapter_stack_brief(adapters: Sequence[Mapping[str, Any]]) -> str:
 
 
 def format_films_modes_text(modes: Optional[Sequence[Mapping[str, Any]]] = None) -> str:
-    """Formats a crisp terminal index table of all 5 canonical `/films` studio modes."""
+    """Formats a crisp terminal index table of canonical `/films` studio modes."""
     rows = list(modes) if modes is not None else list_films_modes()
     lines = [
         "PLATODOOM // FILMS Studio Modes:",
         "-" * 104,
-        f"{'Mode Command':<22} | {'Backing Notebook':<42} | {'Steps':<7} | {'SAM Gate':<8} | Workflow Engine",
+        f"{'Mode Command':<18} | {'Backing Notebook':<40} | Workflow Engine",
         "-" * 104,
     ]
     for m in rows:
         cmd = str(m.get("command") or "")
         nb = str(m.get("notebook_name") or m.get("backing_notebook") or "")
         sp = m.get("sampling_profile") if isinstance(m.get("sampling_profile"), Mapping) else {}
-        steps = str(sp.get("steps") or "-")
-        sam = "REQUIRED" if m.get("sam_verification_required") else "no"
         eng = str(m.get("workflow_engine") or "")
         adapters = _format_adapter_stack_brief(m.get("active_adapter_stack") or [])
-        lines.append(f"{cmd:<22} | {nb:<42} | {steps:<7} | {sam:<8} | {eng}")
+        lines.append(f"{cmd:<18} | {nb:<40} | {eng}")
         lines.append(f"    Sampling : {sp.get('label', '')}")
         lines.append(f"    Adapters : {adapters}")
     lines.append("-" * 104)
-    lines.append("Run `/films swap <fast|final|sam-fast|sam-final>` or `platodoom films swap <mode>` to dispatch.")
-    return "\n".join(lines)
-
-
-def format_films_swap_dispatch_text(resolved: Mapping[str, Any]) -> str:
-    """Formats the resolved `/films swap <mode>` dispatch summary."""
-    sp = resolved.get("sampling_profile") if isinstance(resolved.get("sampling_profile"), Mapping) else {}
-    adapters = _format_adapter_stack_brief(resolved.get("active_adapter_stack") or [])
-    req_inputs = ", ".join(str(x) for x in (resolved.get("required_inputs") or []))
-    sam_str = "MANDATORY (inspect 4-6 frame overlay & confirm before diffusion)" if resolved.get("sam_verification_required") else "Not required (single-shot native)"
-    lines = [
-        f"PLATODOOM // FILMS Character Swap Dispatch ({resolved.get('command')}):",
-        f"  Mode             : {resolved.get('mode')}",
-        f"  Backing Notebook : {resolved.get('backing_notebook')} ({'found' if resolved.get('notebook_exists') else 'missing'})",
-        f"  Local Path       : {resolved.get('notebook_path')}",
-        f"  Workflow Engine  : {resolved.get('workflow_engine')}",
-        f"  Sampling Profile : {sp.get('label')}",
-        f"  Adapter Stack    : {adapters}",
-        f"  SAM Gate         : {sam_str}",
-        f"  Required Inputs  : {req_inputs}",
-    ]
-    if resolved.get("drive_refs_link"):
-        lines.append(f"  Drive Refs Link  : {resolved.get('drive_refs_link')}")
-    if resolved.get("browser_opened"):
-        lines.append("  Browser Launch   : Opened in default browser for concurrent Colab GPU session")
+    lines.append("Run `/films` (Studio) or `/films swap` / `platodoom films swap` to open the active Character Swap channel.")
     return "\n".join(lines)
 
 
@@ -1859,6 +1855,16 @@ def _infer_mime_from_bytes(data: bytes, fallback: str = "application/octet-strea
         return "image/jpeg"
     if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return "image/webp"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WAVE":
+        return "audio/wav"
+    if data.startswith(b"fLaC"):
+        return "audio/flac"
+    if data.startswith(b"OggS"):
+        return "audio/ogg"
+    if len(data) >= 12 and data[4:8] == b"ftyp":
+        return "audio/mp4"
+    if data.startswith(b"ID3") or (len(data) >= 2 and data[0] == 0xFF and (data[1] & 0xE0) == 0xE0):
+        return "audio/mpeg"
     return fallback
 
 
@@ -2051,6 +2057,159 @@ class FilmsDriveClient:
                     status_code=503,
                 ) from exc
 
+    def _resolve_video_cache_dir(self) -> Path:
+        cache_dir = _resolve_plato_home(self._eff_env()) / "cache" / "films_videos"
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(str(cache_dir), 0o700)
+        except OSError:
+            pass
+        return cache_dir
+
+    def _safe_video_cache_key(self, file_id: str) -> str:
+        return re.sub(r"[^A-Za-z0-9_.-]+", "_", str(file_id or "").strip())[:120] or "unknown"
+
+    def _save_local_video_cache(
+        self,
+        file_id: str,
+        metadata: Mapping[str, Any],
+        thumbnail_jpeg: Optional[bytes] = None,
+    ) -> None:
+        if not file_id:
+            return
+        cache_dir = self._resolve_video_cache_dir()
+        key = self._safe_video_cache_key(file_id)
+        meta_clean = {
+            k: metadata.get(k)
+            for k in (
+                "width",
+                "height",
+                "duration_sec",
+                "fps",
+                "has_audio",
+                "aspect_ratio",
+                "estimated_24fps_frames",
+                "estimated_dimensions",
+                "estimated_window_count",
+                "long_clip_warning",
+                "format",
+                "modified_time",
+            )
+            if metadata.get(k) is not None
+        }
+        try:
+            _atomic_write_json_0600(cache_dir / f"{key}.json", meta_clean)
+        except Exception:
+            pass
+        if thumbnail_jpeg and len(thumbnail_jpeg) >= 64:
+            thumb_path = cache_dir / f"{key}.jpg"
+            try:
+                fd, tmp_name = tempfile.mkstemp(prefix=f".{key}.", suffix=".jpg.tmp", dir=str(cache_dir))
+                try:
+                    os.fchmod(fd, 0o600)
+                except OSError:
+                    pass
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(thumbnail_jpeg)
+                os.replace(tmp_name, str(thumb_path))
+                try:
+                    os.chmod(str(thumb_path), 0o600)
+                except OSError:
+                    pass
+            except Exception:
+                pass
+
+    def _load_local_video_meta(self, file_id: str) -> Optional[Dict[str, Any]]:
+        if not file_id:
+            return None
+        key = self._safe_video_cache_key(file_id)
+        p = self._resolve_video_cache_dir() / f"{key}.json"
+        if not p.is_file():
+            return None
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+
+    def _load_local_video_thumb(self, file_id: str) -> Optional[bytes]:
+        if not file_id:
+            return None
+        key = self._safe_video_cache_key(file_id)
+        p = self._resolve_video_cache_dir() / f"{key}.jpg"
+        if not p.is_file():
+            return None
+        try:
+            raw = p.read_bytes()
+            return raw if len(raw) >= 64 else None
+        except Exception:
+            return None
+
+    def _drive_resumable_put_chunk(
+        self,
+        session_uri: str,
+        *,
+        chunk: bytes,
+        start_byte: int,
+        total_bytes: int,
+        mime_type: str,
+        timeout: float = 120.0,
+    ) -> Tuple[int, Dict[str, str], Optional[Dict[str, Any]]]:
+        """Uploads a single chunk (`<= 8 MiB`) to a Google Drive resumable session URI, handling HTTP 308 Resume Incomplete."""
+        end_byte = start_byte + len(chunk) - 1
+        content_range = f"bytes {start_byte}-{end_byte}/{total_bytes}"
+        refreshed_after_401 = False
+        attempt = 0
+        while True:
+            token = self.auth_manager.get_valid_access_token(force_refresh=refreshed_after_401 and attempt == 0)
+            req_headers = {
+                "Authorization": f"Bearer {token}",
+                "Content-Type": mime_type,
+                "Content-Length": str(len(chunk)),
+                "Content-Range": content_range,
+            }
+            req = urllib.request.Request(session_uri, data=chunk, headers=req_headers, method="PUT")
+            try:
+                with self._http_opener(req, timeout=timeout) as resp:
+                    status = int(getattr(resp, "status", 200) or 200)
+                    resp_headers = {k.lower(): v for k, v in getattr(resp, "headers", {}).items()}
+                    raw_body = resp.read()
+                    parsed = json.loads(raw_body.decode("utf-8", errors="replace")) if raw_body.strip() else None
+                    return status, resp_headers, parsed
+            except urllib.error.HTTPError as err:
+                status = int(err.code)
+                resp_headers = {k.lower(): v for k, v in getattr(err, "headers", {}).items()}
+                if status == 308:
+                    try:
+                        err.read()
+                    except Exception:
+                        pass
+                    return 308, resp_headers, None
+                err_raw = err.read().decode("utf-8", errors="replace")
+                if status == 401 and not refreshed_after_401:
+                    refreshed_after_401 = True
+                    attempt = 0
+                    continue
+                if (status == 429 or 500 <= status < 600) and attempt < MAX_TRANSIENT_RETRIES - 1:
+                    delay = self._retry_base_delay * (2 ** attempt)
+                    if delay > 0:
+                        time.sleep(delay)
+                    attempt += 1
+                    continue
+                raise FilmsDriveError(
+                    "DRIVE_RESUMABLE_CHUNK_ERROR",
+                    f"Google Drive resumable chunk upload failed (HTTP {status} on {content_range}): {err_raw[:240]}",
+                    status_code=status if 400 <= status < 600 else 502,
+                ) from err
+            except FilmsError:
+                raise
+            except Exception as exc:
+                raise FilmsDriveError(
+                    "DRIVE_NETWORK_ERROR",
+                    f"Network error during chunked Drive upload ({content_range}): {exc}",
+                    status_code=503,
+                ) from exc
+
     def _verify_folder_id(
         self,
         folder_id: str,
@@ -2128,14 +2287,16 @@ class FilmsDriveClient:
         refs_root_name: Optional[str] = None,
         *,
         include_videos: bool = False,
+        include_voices: bool = False,
         include_asset_subfolders: bool = False,
     ) -> Dict[str, Any]:
         """
         Synchronized, idempotent provisioning of `<RefsRoot>/{people,scenes,assets}`
-        (plus `<RefsRoot>/videos` when `include_videos=True` and `<RefsRoot>/assets/{props,weapons,vehicles}`
-        when `include_asset_subfolders=True`) per signed-in Google account. Never creates duplicate
+        (plus `<RefsRoot>/videos` when `include_videos=True`, `<RefsRoot>/voices` when
+        `include_voices=True`, and `<RefsRoot>/assets/{props,weapons,vehicles}` when
+        `include_asset_subfolders=True`) per signed-in Google account. Never creates duplicate
         folders under concurrency and preserves Spec 877's 4-folder invariant (`root + people + scenes + assets`)
-        whenever `include_videos=False` and `include_asset_subfolders=False`.
+        whenever `include_videos=False`, `include_voices=False`, and `include_asset_subfolders=False`.
         """
         asset_sub_names = ("props", "weapons", "vehicles")
         with self._folder_lock:
@@ -2155,9 +2316,12 @@ class FilmsDriveClient:
 
             cached_cats = cached_entry.get("categories") if isinstance(cached_entry.get("categories"), dict) else {}
             cats_out: Dict[str, Dict[str, str]] = {}
-            cats_to_provision: Tuple[str, ...] = (
-                VALID_STUDIO_CATEGORIES if include_videos else VALID_REF_CATEGORIES
-            )
+            cats_list: List[str] = list(VALID_REF_CATEGORIES)
+            if include_videos:
+                cats_list.append("videos")
+            if include_voices:
+                cats_list.append("voices")
+            cats_to_provision: Tuple[str, ...] = tuple(cats_list)
             for cat in cats_to_provision:
                 cat_cached_id = ""
                 if isinstance(cached_cats.get(cat), dict):
@@ -2171,16 +2335,17 @@ class FilmsDriveClient:
                     "web_view_link": cat_info["web_view_link"],
                 }
 
-            # Preserve already-provisioned `videos` folder in cache without creating a 5th folder implicitly
-            if not include_videos and isinstance(cached_cats.get("videos"), dict):
-                vid_cached_id = str(cached_cats["videos"].get("id") or "")
-                vid_info = self._verify_folder_id(vid_cached_id, "videos", expected_parent_id=root_id)
-                if vid_info is not None:
-                    cats_out["videos"] = {
-                        "id": vid_info["id"],
-                        "name": "videos",
-                        "web_view_link": vid_info["web_view_link"],
-                    }
+            # Preserve already-provisioned `videos` and `voices` folders in cache without creating them implicitly
+            for opt_cat, opt_enabled in (("videos", include_videos), ("voices", include_voices)):
+                if not opt_enabled and isinstance(cached_cats.get(opt_cat), dict):
+                    opt_cached_id = str(cached_cats[opt_cat].get("id") or "")
+                    opt_info = self._verify_folder_id(opt_cached_id, opt_cat, expected_parent_id=root_id)
+                    if opt_info is not None:
+                        cats_out[opt_cat] = {
+                            "id": opt_info["id"],
+                            "name": opt_cat,
+                            "web_view_link": opt_info["web_view_link"],
+                        }
 
             cached_asset_subs = (
                 cached_entry.get("asset_subfolders")
@@ -2277,29 +2442,56 @@ class FilmsDriveClient:
         fid = str(raw.get("id") or "")
         fname = str(raw.get("name") or "")
         mtime = str(raw.get("modifiedTime") or "")
-        is_video = category == "videos" or str(raw.get("mimeType") or "").startswith("video/")
+        raw_mime = str(raw.get("mimeType") or "")
+        is_video = category == "videos" or raw_mime.startswith("video/")
+        is_voice = category == "voices" or ((not is_video) and raw_mime.startswith("audio/"))
         img_meta = raw.get("imageMediaMetadata") if isinstance(raw.get("imageMediaMetadata"), dict) else {}
-        width = int(img_meta.get("width") or 0) or None
-        height = int(img_meta.get("height") or 0) or None
+        vid_meta = raw.get("videoMediaMetadata") if isinstance(raw.get("videoMediaMetadata"), dict) else {}
+        width = int(img_meta.get("width") or vid_meta.get("width") or 0) or None
+        height = int(img_meta.get("height") or vid_meta.get("height") or 0) or None
+        duration_sec: Optional[float] = None
+        if vid_meta.get("durationMillis") not in (None, ""):
+            try:
+                d_ms = float(vid_meta["durationMillis"])
+                if d_ms > 0:
+                    duration_sec = round(d_ms / 1000.0, 3)
+            except (TypeError, ValueError):
+                duration_sec = None
+
         short_edge = min(width, height) if (width and height) else None
         advisories: List[str] = []
-        if not is_video and short_edge is not None and short_edge < 768:
+        if (not is_video) and (not is_voice) and short_edge is not None and short_edge < 768:
             advisories.append(f"Short edge {short_edge}px < 768px")
+
+        ext_lower = os.path.splitext(fname)[1].lower()
+        voice_ext_mime = {
+            ".wav": "audio/wav",
+            ".mp3": "audio/mpeg",
+            ".m4a": "audio/mp4",
+            ".flac": "audio/flac",
+            ".ogg": "audio/ogg",
+        }
+        default_mime = (
+            ("video/quicktime" if ext_lower == ".mov" else "video/mp4")
+            if is_video
+            else (voice_ext_mime.get(ext_lower, "audio/wav") if is_voice else "image/png")
+        )
+        media_kind = "video" if is_video else ("audio" if is_voice else "image")
         item: Dict[str, Any] = {
             "id": fid,
             "name": fname,
             "category": category,
-            "media_kind": "video" if is_video else "image",
+            "media_kind": media_kind,
             "size_bytes": int(raw.get("size") or 0),
-            "mime_type": str(raw.get("mimeType") or ("video/mp4" if is_video else "image/png")),
+            "mime_type": raw_mime or default_mime,
             "modified_time": mtime,
             "width": width,
             "height": height,
-            "short_edge_warning": bool((not is_video) and short_edge is not None and short_edge < 768),
+            "short_edge_warning": bool((not is_video) and (not is_voice) and short_edge is not None and short_edge < 768),
             "advisories": advisories,
             "thumbnail_url": (
                 None
-                if is_video
+                if is_voice
                 else f"/api/files/{urllib.parse.quote(fid, safe='')}/thumbnail?v={urllib.parse.quote(mtime, safe='')}"
             ),
             "web_view_link": str(raw.get("webViewLink") or f"https://drive.google.com/file/d/{fid}/view"),
@@ -2324,8 +2516,46 @@ class FilmsDriveClient:
         elif category == "people":
             item["kind"] = "person"
             item["drive_rel_path"] = f"{root}/people/{fname}"
-        elif category in ("scenes", "videos"):
-            item["drive_rel_path"] = f"{root}/{category}/{fname}"
+        elif category == "voices" or is_voice:
+            stem = os.path.splitext(fname)[0]
+            clean_lbl = re.sub(r"[_\-]+", " ", stem)
+            clean_lbl = re.sub(r"\s+", " ", clean_lbl).strip() or "voice"
+            item["kind"] = "voice"
+            item["voice_label"] = clean_lbl
+            item["format"] = ext_lower.lstrip(".").upper() or "AUDIO"
+            item["media_url"] = f"/api/files/{urllib.parse.quote(fid, safe='')}/media?v={urllib.parse.quote(mtime, safe='')}"
+            item["drive_rel_path"] = f"{root}/voices/{fname}"
+        elif category == "videos" or is_video:
+            local_meta = self._load_local_video_meta(fid) or {}
+            eff_w = local_meta.get("width") or width
+            eff_h = local_meta.get("height") or height
+            eff_dur = local_meta.get("duration_sec") or duration_sec
+            item["kind"] = "video"
+            item["format"] = str(local_meta.get("format") or (ext_lower.lstrip(".").upper() or "MP4"))
+            item["width"] = eff_w
+            item["height"] = eff_h
+            item["duration_sec"] = eff_dur
+            item["fps"] = local_meta.get("fps")
+            item["has_audio"] = local_meta.get("has_audio")
+            item["media_url"] = f"/api/files/{urllib.parse.quote(fid, safe='')}/media?v={urllib.parse.quote(mtime, safe='')}"
+            item["drive_rel_path"] = f"{root}/videos/{fname}"
+            if raw.get("thumbnailLink"):
+                item["drive_thumbnail_link"] = str(raw["thumbnailLink"])
+            try:
+                from platodoom.character_swap import compute_video_relay_estimates
+
+                est = compute_video_relay_estimates(width=eff_w, height=eff_h, duration_sec=eff_dur)
+                item["aspect_ratio"] = local_meta.get("aspect_ratio") or est["aspect_ratio"]
+                item["estimated_24fps_frames"] = local_meta.get("estimated_24fps_frames") or est["estimated_24fps_frames"]
+                item["estimated_dimensions"] = local_meta.get("estimated_dimensions") or est["estimated_dimensions"]
+                item["estimated_window_count"] = local_meta.get("estimated_window_count") or est["estimated_window_count"]
+                item["long_clip_warning"] = bool(local_meta.get("long_clip_warning") or est["long_clip_warning"])
+                if est["advisories"]:
+                    item["advisories"] = list(dict.fromkeys([*item["advisories"], *est["advisories"]]))
+            except Exception:
+                pass
+        elif category == "scenes":
+            item["drive_rel_path"] = f"{root}/scenes/{fname}"
         return item
 
     def list_category_references(
@@ -2334,30 +2564,62 @@ class FilmsDriveClient:
         *,
         refs_root_name: Optional[str] = None,
         include_videos: bool = False,
+        include_voices: bool = False,
         include_asset_subfolders: bool = False,
     ) -> Dict[str, Any]:
         """
-        Lists Drive references grouped into `people`, `scenes`, `assets` (and `videos` when requested or present).
-        Discovers existing `assets/{props,weapons,vehicles}` subfolders without creating new folders unless
-        `include_asset_subfolders=True`, preserving Spec 877's 4-folder baseline invariant.
+        Lists Drive references grouped into `people`, `scenes`, `assets` (plus `videos` and/or
+        `voices` when requested or already present). Discovers existing `voices/` and
+        `assets/{props,weapons,vehicles}` folders read-only without creating new folders unless
+        explicitly requested on upload, preserving Spec 877's 4-folder baseline invariant.
         """
         req_cat = str(category or "").strip().lower()
         if req_cat and req_cat != "all" and req_cat not in VALID_STUDIO_CATEGORIES:
             raise FilmsValidationError(
                 "INVALID_CATEGORY",
-                f"Invalid category '{category}'. Use people, scenes, assets, or videos.",
+                f"Invalid category '{category}'. Use people, scenes, assets, videos, or voices.",
             )
 
         need_videos = bool(include_videos or req_cat == "videos")
+        want_voices = bool(include_voices or req_cat == "voices")
         folders = self.ensure_reference_folders(
             refs_root_name,
             include_videos=need_videos,
+            include_voices=False,
             include_asset_subfolders=bool(include_asset_subfolders),
         )
+        # Discover existing `<RefsRoot>/voices/` folder read-only without creating it during GET
+        if want_voices and "voices" not in (folders.get("categories") or {}):
+            vq = (
+                f"name = 'voices' and '{_escape_drive_query_literal(folders['root_folder_id'])}' in parents and "
+                "mimeType = 'application/vnd.google-apps.folder' and trashed = false"
+            )
+            vparams = urllib.parse.urlencode({"q": vq, "fields": "files(id,name,webViewLink)", "pageSize": 5})
+            try:
+                _, _, vresp = self._drive_request("GET", f"{self.drive_api_base}/files?{vparams}")
+                vfiles = vresp.get("files") or []
+                if vfiles:
+                    vfid = str(vfiles[0].get("id") or "")
+                    if vfid:
+                        folders["categories"]["voices"] = {
+                            "id": vfid,
+                            "name": "voices",
+                            "web_view_link": str(
+                                vfiles[0].get("webViewLink")
+                                or f"https://drive.google.com/drive/folders/{vfid}"
+                            ),
+                        }
+            except Exception:
+                pass
+
         has_videos_folder = "videos" in (folders.get("categories") or {})
-        active_cats: Tuple[str, ...] = (
-            VALID_STUDIO_CATEGORIES if (need_videos or has_videos_folder) else VALID_REF_CATEGORIES
-        )
+        has_voices_folder = "voices" in (folders.get("categories") or {})
+        active_list: List[str] = list(VALID_REF_CATEGORIES)
+        if need_videos or has_videos_folder:
+            active_list.append("videos")
+        if want_voices or has_voices_folder:
+            active_list.append("voices")
+        active_cats: Tuple[str, ...] = tuple(active_list)
         target_cats = (req_cat,) if req_cat in VALID_STUDIO_CATEGORIES else active_cats
         parent_to_cat: Dict[str, str] = {
             folders["categories"][c]["id"]: c for c in target_cats if c in folders["categories"]
@@ -2389,12 +2651,6 @@ class FilmsDriveClient:
                 except Exception:
                     pass
 
-        parent_clauses = " or ".join(f"'{_escape_drive_query_literal(pid)}' in parents" for pid in parent_to_cat)
-        query = (
-            f"({parent_clauses}) and trashed = false and "
-            "mimeType != 'application/vnd.google-apps.folder'"
-        )
-
         grouped: Dict[str, List[Dict[str, Any]]] = {c: [] for c in active_cats}
         asset_subfolders_grouped: Dict[str, List[Dict[str, Any]]] = {
             "props": [],
@@ -2402,37 +2658,43 @@ class FilmsDriveClient:
             "vehicles": [],
         }
         refs_root = str(folders.get("refs_root_name") or DEFAULT_REFS_ROOT_NAME)
-        page_token: Optional[str] = None
-        for _ in range(10):
-            params: Dict[str, Any] = {
-                "q": query,
-                "pageSize": 200,
-                "orderBy": "modifiedTime desc",
-                "fields": "nextPageToken,files(id,name,size,mimeType,modifiedTime,parents,webViewLink,imageMediaMetadata(width,height))",
-            }
-            if page_token:
-                params["pageToken"] = page_token
-            _, _, resp_data = self._drive_request("GET", f"{self.drive_api_base}/files?{urllib.parse.urlencode(params)}")
-            for raw_item in (resp_data.get("files") or []):
-                parents = raw_item.get("parents") or []
-                matched_parent = next((p for p in parents if p in parent_to_cat), None)
-                if matched_parent:
-                    matched_cat = parent_to_cat[matched_parent]
-                    matched_sub = parent_to_asset_sub.get(matched_parent)
-                    formatted = self._format_drive_file_item(
-                        raw_item,
-                        matched_cat,
-                        asset_subfolder=matched_sub,
-                        refs_root_name=refs_root,
-                    )
-                    grouped[matched_cat].append(formatted)
-                    if matched_cat == "assets":
-                        eff_sub = str(formatted.get("asset_subfolder") or "props")
-                        if eff_sub in asset_subfolders_grouped:
-                            asset_subfolders_grouped[eff_sub].append(formatted)
-            page_token = resp_data.get("nextPageToken")
-            if not page_token:
-                break
+        if parent_to_cat:
+            parent_clauses = " or ".join(f"'{_escape_drive_query_literal(pid)}' in parents" for pid in parent_to_cat)
+            query = (
+                f"({parent_clauses}) and trashed = false and "
+                "mimeType != 'application/vnd.google-apps.folder'"
+            )
+            page_token: Optional[str] = None
+            for _ in range(10):
+                params: Dict[str, Any] = {
+                    "q": query,
+                    "pageSize": 200,
+                    "orderBy": "modifiedTime desc",
+                    "fields": "nextPageToken,files(id,name,size,mimeType,modifiedTime,parents,webViewLink,thumbnailLink,imageMediaMetadata(width,height),videoMediaMetadata(width,height,durationMillis))",
+                }
+                if page_token:
+                    params["pageToken"] = page_token
+                _, _, resp_data = self._drive_request("GET", f"{self.drive_api_base}/files?{urllib.parse.urlencode(params)}")
+                for raw_item in (resp_data.get("files") or []):
+                    parents = raw_item.get("parents") or []
+                    matched_parent = next((p for p in parents if p in parent_to_cat), None)
+                    if matched_parent:
+                        matched_cat = parent_to_cat[matched_parent]
+                        matched_sub = parent_to_asset_sub.get(matched_parent)
+                        formatted = self._format_drive_file_item(
+                            raw_item,
+                            matched_cat,
+                            asset_subfolder=matched_sub,
+                            refs_root_name=refs_root,
+                        )
+                        grouped[matched_cat].append(formatted)
+                        if matched_cat == "assets":
+                            eff_sub = str(formatted.get("asset_subfolder") or "props")
+                            if eff_sub in asset_subfolders_grouped:
+                                asset_subfolders_grouped[eff_sub].append(formatted)
+                page_token = resp_data.get("nextPageToken")
+                if not page_token:
+                    break
 
         counts = {c: len(grouped[c]) for c in active_cats}
         counts["total"] = sum(counts.values())
@@ -2671,23 +2933,29 @@ class FilmsDriveClient:
             self.thumbnail_cache.put((account_key, item["id"], item["modified_time"]), raw_bytes, mime_type)
             return {"ok": True, "file": item, **item}
 
-    def upload_reference_video(
+    def upload_reference_video_from_path(
         self,
         *,
+        file_path: Path | str,
         filename: str,
-        data: bytes,
         conflict_policy: str = "unique_suffix",
         refs_root_name: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        Validates source performance video magic bytes (`.mp4`/`.mov`) locally, provisions
-        `<RefsRoot>/videos/` on demand, resolves duplicates, and uploads to Google Drive
-        with bounded concurrency (`<= 3`). Never enters the orthographic pipeline.
+        Fail-fast local validation (magic bytes + local `ffprobe` + first-frame JPEG thumbnail),
+        provisions `<RefsRoot>/videos/`, resolves duplicate filenames, and uploads to Google Drive:
+          - `<= 5 MiB`: multipart upload
+          - `> 5 MiB`: chunked resumable upload in `8 MiB` chunks (<= 8 MiB RAM per active upload)
+        Bounded concurrency (`<= 3`). Never enters the orthographic pipeline.
         """
-        inspection = inspect_video_payload(data, filename)
+        from platodoom.character_swap import inspect_video_file_with_ffprobe
+
+        path_obj = Path(file_path)
+        inspection = inspect_video_file_with_ffprobe(path_obj, filename, extract_thumbnail=True)
         clean_name = inspection["filename"]
         mime_type = inspection["mime_type"]
-        raw_bytes = bytes(data)
+        total_bytes = int(inspection["size_bytes"])
+        thumb_jpeg: Optional[bytes] = inspection.pop("thumbnail_jpeg", None)
 
         with self._upload_semaphore:
             folders = self.ensure_reference_folders(refs_root_name, include_videos=True)
@@ -2695,9 +2963,10 @@ class FilmsDriveClient:
             collision = self.resolve_upload_collision(cat_folder_id, clean_name, conflict_policy)
             target_name = collision["target_name"]
             existing_id = collision["existing_file_id"]
-            fields_q = "id,name,size,mimeType,modifiedTime,parents,webViewLink"
+            fields_q = "id,name,size,mimeType,modifiedTime,parents,webViewLink,thumbnailLink,videoMediaMetadata(width,height,durationMillis)"
 
-            if len(raw_bytes) <= MULTIPART_THRESHOLD_BYTES:
+            if total_bytes <= MULTIPART_THRESHOLD_BYTES:
+                raw_bytes = path_obj.read_bytes()
                 if collision["mode"] == "replace" and existing_id:
                     transport = "media_patch"
                     url = (
@@ -2731,6 +3000,218 @@ class FilmsDriveClient:
                         data=body,
                         headers={"Content-Type": f"multipart/related; boundary={boundary}"},
                         timeout=120.0,
+                    )
+            else:
+                transport = "resumable_chunked"
+                if collision["mode"] == "replace" and existing_id:
+                    init_method = "PATCH"
+                    init_url = (
+                        f"{self.drive_upload_api_base}/files/{urllib.parse.quote(existing_id, safe='')}"
+                        f"?uploadType=resumable&fields={urllib.parse.quote(fields_q, safe='(),')}"
+                    )
+                    init_meta = json.dumps({"name": target_name, "mimeType": mime_type}).encode("utf-8")
+                else:
+                    init_method = "POST"
+                    init_url = f"{self.drive_upload_api_base}/files?uploadType=resumable&fields={urllib.parse.quote(fields_q, safe='(),')}"
+                    init_meta = json.dumps(
+                        {"name": target_name, "parents": [cat_folder_id], "mimeType": mime_type}
+                    ).encode("utf-8")
+
+                _, init_headers, _ = self._drive_request(
+                    init_method,
+                    init_url,
+                    data=init_meta,
+                    headers={
+                        "Content-Type": "application/json; charset=UTF-8",
+                        "X-Upload-Content-Type": mime_type,
+                        "X-Upload-Content-Length": str(total_bytes),
+                    },
+                    timeout=30.0,
+                    expect_json=False,
+                )
+                session_uri = init_headers.get("location")
+                if not session_uri:
+                    raise FilmsDriveError(
+                        "DRIVE_RESUMABLE_INIT_FAILED",
+                        "Google Drive resumable upload initiation did not return a Location session URI.",
+                        status_code=502,
+                    )
+                if session_uri.startswith("/"):
+                    parsed_base = urllib.parse.urlsplit(self.drive_upload_api_base)
+                    session_uri = f"{parsed_base.scheme}://{parsed_base.netloc}{session_uri}"
+
+                uploaded = None
+                offset = 0
+                with path_obj.open("rb") as fh:
+                    while offset < total_bytes:
+                        fh.seek(offset)
+                        chunk = fh.read(RESUMABLE_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        st_code, st_headers, parsed = self._drive_resumable_put_chunk(
+                            session_uri,
+                            chunk=chunk,
+                            start_byte=offset,
+                            total_bytes=total_bytes,
+                            mime_type=mime_type,
+                            timeout=180.0,
+                        )
+                        if st_code in (200, 201) and isinstance(parsed, dict):
+                            uploaded = parsed
+                            break
+                        if st_code == 308:
+                            rng = st_headers.get("range") or ""
+                            m_rng = re.search(r"bytes=0-(\d+)", rng)
+                            if m_rng:
+                                offset = int(m_rng.group(1)) + 1
+                            else:
+                                offset += len(chunk)
+                            continue
+                        raise FilmsDriveError(
+                            "DRIVE_RESUMABLE_FAILED",
+                            f"Unexpected HTTP {st_code} during chunked resumable upload.",
+                            status_code=502,
+                        )
+                if not isinstance(uploaded, dict):
+                    raise FilmsDriveError(
+                        "DRIVE_RESUMABLE_FAILED",
+                        "Google Drive resumable upload completed without returning file metadata.",
+                        status_code=502,
+                    )
+
+            fid = str(uploaded.get("id") or "")
+            mtime = str(uploaded.get("modifiedTime") or "")
+            cache_meta = dict(inspection)
+            cache_meta["modified_time"] = mtime
+            self._save_local_video_cache(fid, cache_meta, thumbnail_jpeg=thumb_jpeg)
+
+            if thumb_jpeg and fid:
+                account_key = self.auth_manager.get_signed_in_email() or "default"
+                self.thumbnail_cache.invalidate_file(fid)
+                self.thumbnail_cache.put((account_key, fid, mtime), thumb_jpeg, "image/jpeg")
+
+            item = self._format_drive_file_item(uploaded, "videos", refs_root_name=folders["refs_root_name"])
+            item["size_bytes"] = item["size_bytes"] or total_bytes
+            item["transport"] = transport
+            item["conflict_resolution_mode"] = collision["mode"]
+            item["collision_detected"] = collision["collision_detected"]
+            item["format"] = inspection["format"]
+            item["width"] = inspection["width"]
+            item["height"] = inspection["height"]
+            item["duration_sec"] = inspection["duration_sec"]
+            item["fps"] = inspection["fps"]
+            item["has_audio"] = inspection["has_audio"]
+            item["aspect_ratio"] = inspection["aspect_ratio"]
+            item["estimated_24fps_frames"] = inspection["estimated_24fps_frames"]
+            item["estimated_dimensions"] = inspection["estimated_dimensions"]
+            item["estimated_window_count"] = inspection["estimated_window_count"]
+            item["long_clip_warning"] = inspection["long_clip_warning"]
+            item["advisories"] = list(inspection["advisories"])
+            return {"ok": True, "file": item, **item}
+
+    def upload_reference_video(
+        self,
+        *,
+        filename: str,
+        data: bytes,
+        conflict_policy: str = "unique_suffix",
+        refs_root_name: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Spools `data` to a `0o600` temp file and delegates to `upload_reference_video_from_path()`
+        so every video upload gets uniform magic-byte + `ffprobe` validation, first-frame JPEG
+        thumbnail extraction, and `8 MiB` chunked resumable Drive transport.
+        """
+        if not isinstance(data, (bytes, bytearray)) or len(data) == 0:
+            raise FilmsValidationError("EMPTY_FILE", "Video file is empty (0 bytes).")
+        suffix = os.path.splitext(filename or "video.mp4")[1].lower()
+        if suffix not in (".mp4", ".mov"):
+            suffix = ".bin"
+        fd, tmp_name = tempfile.mkstemp(prefix="platodoom_vid_", suffix=suffix)
+        tmp_path = Path(tmp_name)
+        try:
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(bytes(data))
+            return self.upload_reference_video_from_path(
+                file_path=tmp_path,
+                filename=filename,
+                conflict_policy=conflict_policy,
+                refs_root_name=refs_root_name,
+            )
+        finally:
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
+
+    def upload_reference_voice(
+        self,
+        *,
+        filename: str,
+        data: bytes,
+        conflict_policy: str = "unique_suffix",
+        refs_root_name: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Validates voice timbre reference audio (`.wav`, `.mp3`, `.m4a`, `.flac`, `.ogg`,
+        2–15s, <= 25 MiB) locally via `inspect_voice_audio_payload()`, lazily provisions
+        `<RefsRoot>/voices/`, resolves duplicates, and uploads to Google Drive with bounded
+        concurrency (`<= 3`).
+        """
+        from platodoom.channels import inspect_voice_audio_payload
+
+        inspection = inspect_voice_audio_payload(data, filename)
+        clean_name = inspection["filename"]
+        mime_type = inspection["mime_type"]
+        raw_bytes = bytes(data)
+
+        with self._upload_semaphore:
+            folders = self.ensure_reference_folders(refs_root_name, include_voices=True)
+            cat_folder_id = folders["categories"]["voices"]["id"]
+            collision = self.resolve_upload_collision(cat_folder_id, clean_name, conflict_policy)
+            target_name = collision["target_name"]
+            existing_id = collision["existing_file_id"]
+            fields_q = "id,name,size,mimeType,modifiedTime,parents,webViewLink"
+
+            if len(raw_bytes) <= MULTIPART_THRESHOLD_BYTES:
+                if collision["mode"] == "replace" and existing_id:
+                    transport = "media_patch"
+                    url = (
+                        f"{self.drive_upload_api_base}/files/{urllib.parse.quote(existing_id, safe='')}"
+                        f"?uploadType=media&fields={urllib.parse.quote(fields_q, safe='(),')}"
+                    )
+                    _, _, uploaded = self._drive_request(
+                        "PATCH",
+                        url,
+                        data=raw_bytes,
+                        headers={"Content-Type": mime_type},
+                        timeout=90.0,
+                    )
+                else:
+                    transport = "multipart"
+                    boundary = f"platodoom_films_voice_{secrets.token_hex(12)}"
+                    meta_bytes = json.dumps(
+                        {"name": target_name, "parents": [cat_folder_id], "mimeType": mime_type}
+                    ).encode("utf-8")
+                    body = (
+                        f"--{boundary}\r\n"
+                        "Content-Type: application/json; charset=UTF-8\r\n\r\n"
+                    ).encode("utf-8") + meta_bytes + (
+                        f"\r\n--{boundary}\r\n"
+                        f"Content-Type: {mime_type}\r\n\r\n"
+                    ).encode("utf-8") + raw_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+                    url = f"{self.drive_upload_api_base}/files?uploadType=multipart&fields={urllib.parse.quote(fields_q, safe='(),')}"
+                    _, _, uploaded = self._drive_request(
+                        "POST",
+                        url,
+                        data=body,
+                        headers={"Content-Type": f"multipart/related; boundary={boundary}"},
+                        timeout=90.0,
                     )
             else:
                 transport = "resumable"
@@ -2779,20 +3260,438 @@ class FilmsDriveClient:
                         "Content-Type": mime_type,
                         "Content-Length": str(len(raw_bytes)),
                     },
-                    timeout=300.0,
+                    timeout=180.0,
                     expect_json=True,
                 )
 
-            item = self._format_drive_file_item(uploaded, "videos", refs_root_name=folders["refs_root_name"])
+            item = self._format_drive_file_item(uploaded, "voices", refs_root_name=folders["refs_root_name"])
             item["size_bytes"] = item["size_bytes"] or inspection["size_bytes"]
+            item["format"] = inspection["format"]
+            item["duration_sec"] = inspection.get("duration_sec")
+            item["sample_rate"] = inspection.get("sample_rate")
+            item["channels"] = inspection.get("channels")
+            item["advisories"] = list(inspection.get("advisories") or [])
             item["transport"] = transport
             item["conflict_resolution_mode"] = collision["mode"]
             item["collision_detected"] = collision["collision_detected"]
-            item["format"] = inspection["format"]
             return {"ok": True, "file": item, **item}
 
+    def get_file_media_bytes(self, file_id: str, *, fallback_mime: str = "audio/mpeg") -> Tuple[bytes, str]:
+        """Proxies raw Drive audio/media bytes for small files."""
+        fid = str(file_id or "").strip()
+        if not fid:
+            raise FilmsValidationError("INVALID_FILE_ID", "File ID is required.")
+        url = f"{self.drive_api_base}/files/{urllib.parse.quote(fid, safe='')}?alt=media"
+        _, resp_headers, raw_data = self._drive_request("GET", url, timeout=45.0, expect_json=False)
+        content_type = str(resp_headers.get("content-type") or "").split(";")[0].strip()
+        if content_type and content_type != "application/octet-stream":
+            return raw_data, content_type
+        return raw_data, _infer_mime_from_bytes(raw_data, fallback_mime)
+
+    def stream_file_media_to_handler(
+        self,
+        file_id: str,
+        handler: BaseHTTPRequestHandler,
+        *,
+        method: str = "GET",
+        range_header: Optional[str] = None,
+        fallback_mime: str = "video/mp4",
+    ) -> None:
+        """
+        Streamed HTTP `HEAD` + `Range` / `206 Partial Content` pass-through for smooth HTML5
+        `<video>` / `<audio>` playback and seeking without buffering large MP4 files into RAM.
+        """
+        fid = str(file_id or "").strip()
+        if not fid:
+            raise FilmsValidationError("INVALID_FILE_ID", "File ID is required.")
+
+        # 1. HEAD: query lightweight Drive metadata only (zero media download)
+        if method.upper() == "HEAD":
+            meta_url = f"{self.drive_api_base}/files/{urllib.parse.quote(fid, safe='')}?fields=id,name,size,mimeType"
+            _, _, meta = self._drive_request("GET", meta_url, timeout=20.0)
+            size_val = int(meta.get("size") or 0)
+            fname = str(meta.get("name") or "").lower()
+            ct = str(meta.get("mimeType") or "").strip()
+            if not ct or ct == "application/octet-stream":
+                if fname.endswith(".mov"):
+                    ct = "video/quicktime"
+                elif fname.endswith(".mp4"):
+                    ct = "video/mp4"
+                elif fname.endswith(".wav"):
+                    ct = "audio/wav"
+                elif fname.endswith(".mp3"):
+                    ct = "audio/mpeg"
+                else:
+                    ct = fallback_mime
+            handler.send_response(200)
+            handler.send_header("Content-Type", ct)
+            if size_val > 0:
+                handler.send_header("Content-Length", str(size_val))
+            handler.send_header("Accept-Ranges", "bytes")
+            handler.send_header("Cache-Control", "private, max-age=300")
+            handler.send_header("X-Content-Type-Options", "nosniff")
+            handler.send_header("X-Frame-Options", "DENY")
+            handler.send_header("Referrer-Policy", "no-referrer")
+            handler.end_headers()
+            return
+
+        # 2. GET: streamed Range / 206 pass-through directly from Drive to client socket
+        media_url = f"{self.drive_api_base}/files/{urllib.parse.quote(fid, safe='')}?alt=media"
+        refreshed_after_401 = False
+        while True:
+            token = self.auth_manager.get_valid_access_token(force_refresh=refreshed_after_401)
+            req_headers: Dict[str, str] = {"Authorization": f"Bearer {token}"}
+            if range_header and str(range_header).strip():
+                req_headers["Range"] = str(range_header).strip()
+            req = urllib.request.Request(media_url, headers=req_headers, method="GET")
+            try:
+                with self._http_opener(req, timeout=60.0) as resp:
+                    up_status = int(getattr(resp, "status", 200) or 200)
+                    up_headers = {k.lower(): v for k, v in getattr(resp, "headers", {}).items()}
+                    ct = str(up_headers.get("content-type") or "").split(";")[0].strip()
+                    if not ct or ct == "application/octet-stream":
+                        ct = fallback_mime
+                    handler.send_response(up_status)
+                    handler.send_header("Content-Type", ct)
+                    if up_headers.get("content-length"):
+                        handler.send_header("Content-Length", str(up_headers["content-length"]))
+                    if up_headers.get("content-range"):
+                        handler.send_header("Content-Range", str(up_headers["content-range"]))
+                    handler.send_header("Accept-Ranges", "bytes")
+                    handler.send_header("Cache-Control", "private, max-age=300")
+                    handler.send_header("X-Content-Type-Options", "nosniff")
+                    handler.send_header("X-Frame-Options", "DENY")
+                    handler.send_header("Referrer-Policy", "no-referrer")
+                    handler.end_headers()
+                    try:
+                        while True:
+                            chunk = resp.read(MEDIA_PROXY_CHUNK_BYTES)
+                            if not chunk:
+                                break
+                            handler.wfile.write(chunk)
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                        # Browser cancelled mid-range during video scrub/seek — normal behavior
+                        pass
+                    return
+            except urllib.error.HTTPError as err:
+                status = int(err.code)
+                if status == 401 and not refreshed_after_401:
+                    try:
+                        err.read()
+                    except Exception:
+                        pass
+                    refreshed_after_401 = True
+                    continue
+                err_raw = err.read().decode("utf-8", errors="replace")
+                if status == 416:
+                    up_cr = err.headers.get("Content-Range") if err.headers else None
+                    handler.send_response(416)
+                    if up_cr:
+                        handler.send_header("Content-Range", str(up_cr))
+                    handler.send_header("Content-Length", "0")
+                    handler.end_headers()
+                    return
+                if status == 404:
+                    raise FilmsDriveError("DRIVE_NOT_FOUND", "Requested Google Drive media file was not found.", status_code=404) from err
+                raise FilmsDriveError(
+                    "DRIVE_MEDIA_ERROR",
+                    f"Google Drive media stream error (HTTP {status}): {err_raw[:200]}",
+                    status_code=status if 400 <= status < 600 else 502,
+                ) from err
+            except FilmsError:
+                raise
+            except Exception as exc:
+                raise FilmsDriveError(
+                    "DRIVE_NETWORK_ERROR",
+                    f"Network error streaming Google Drive media: {exc}",
+                    status_code=503,
+                ) from exc
+
+    def get_file_metadata(self, file_id: str) -> Dict[str, Any]:
+        """Fetches lightweight Drive metadata for a single file (zero media download)."""
+        fid = str(file_id or "").strip()
+        if not fid:
+            raise FilmsValidationError("INVALID_FILE_ID", "File ID is required.")
+        fields_q = "id,name,size,mimeType,modifiedTime,parents,webViewLink,trashed"
+        url = f"{self.drive_api_base}/files/{urllib.parse.quote(fid, safe='')}?fields={urllib.parse.quote(fields_q, safe='(),')}"
+        _, _, meta = self._drive_request("GET", url, timeout=25.0)
+        if not isinstance(meta, dict) or not meta.get("id"):
+            raise FilmsDriveError("DRIVE_NOT_FOUND", "Requested Google Drive file was not found.", status_code=404)
+        if bool(meta.get("trashed")):
+            raise FilmsDriveError("DRIVE_NOT_FOUND", "Requested Google Drive file is in the trash.", status_code=404)
+        return meta
+
+    def download_file_to_path(
+        self,
+        file_id: str,
+        dst_path: Path | str,
+        *,
+        max_bytes: int = MAX_VIDEO_UPLOAD_FILE_BYTES,
+        progress_cb: Optional[Callable[[int, int], None]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Streams a Google Drive file directly to `dst_path` (0o600) in 256 KiB chunks
+        without buffering large MP4s into RAM. Proactively retries once on HTTP 401.
+        """
+        fid = str(file_id or "").strip()
+        if not fid:
+            raise FilmsValidationError("INVALID_FILE_ID", "File ID is required.")
+        target = Path(dst_path).expanduser().resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        media_url = f"{self.drive_api_base}/files/{urllib.parse.quote(fid, safe='')}?alt=media"
+
+        refreshed_after_401 = False
+        attempt = 0
+        while True:
+            token = self.auth_manager.get_valid_access_token(force_refresh=refreshed_after_401)
+            req = urllib.request.Request(media_url, headers={"Authorization": f"Bearer {token}"}, method="GET")
+            try:
+                with self._http_opener(req, timeout=180.0) as resp:
+                    up_headers = {k.lower(): v for k, v in getattr(resp, "headers", {}).items()}
+                    total_hint = int(up_headers.get("content-length") or 0)
+                    if total_hint > max_bytes:
+                        raise FilmsValidationError(
+                            "FILE_TOO_LARGE",
+                            f"Drive video ({total_hint / (1024 * 1024):.1f} MiB) exceeds maximum {max_bytes // (1024 * 1024)} MiB limit.",
+                            status_code=413,
+                        )
+                    written = 0
+                    fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    try:
+                        try:
+                            os.fchmod(fd, 0o600)
+                        except OSError:
+                            pass
+                        with os.fdopen(fd, "wb") as fh:
+                            while True:
+                                chunk = resp.read(STREAM_IO_CHUNK_BYTES)
+                                if not chunk:
+                                    break
+                                written += len(chunk)
+                                if written > max_bytes:
+                                    raise FilmsValidationError(
+                                        "FILE_TOO_LARGE",
+                                        f"Drive video exceeded maximum {max_bytes // (1024 * 1024)} MiB limit during download.",
+                                        status_code=413,
+                                    )
+                                fh.write(chunk)
+                                if progress_cb:
+                                    progress_cb(written, total_hint)
+                    except Exception:
+                        try:
+                            if target.exists():
+                                target.unlink()
+                        except OSError:
+                            pass
+                        raise
+                    if written <= 0:
+                        try:
+                            if target.exists():
+                                target.unlink()
+                        except OSError:
+                            pass
+                        raise FilmsValidationError("EMPTY_FILE", "Downloaded Drive video is empty (0 bytes).")
+                    return {"path": str(target), "size_bytes": written}
+            except urllib.error.HTTPError as err:
+                status = int(err.code)
+                if status == 401 and not refreshed_after_401:
+                    try:
+                        err.read()
+                    except Exception:
+                        pass
+                    refreshed_after_401 = True
+                    continue
+                if status in (429, 500, 502, 503, 504) and attempt < MAX_TRANSIENT_RETRIES:
+                    attempt += 1
+                    try:
+                        err.read()
+                    except Exception:
+                        pass
+                    time.sleep(0.6 * (2 ** (attempt - 1)))
+                    continue
+                err_raw = err.read().decode("utf-8", errors="replace")
+                if status == 404:
+                    raise FilmsDriveError("DRIVE_NOT_FOUND", "Google Drive video was not found.", status_code=404) from err
+                raise FilmsDriveError(
+                    "DRIVE_DOWNLOAD_ERROR",
+                    f"Google Drive download failed (HTTP {status}): {err_raw[:200]}",
+                    status_code=status if 400 <= status < 600 else 502,
+                ) from err
+            except FilmsError:
+                raise
+            except Exception as exc:
+                if attempt < MAX_TRANSIENT_RETRIES:
+                    attempt += 1
+                    time.sleep(0.6 * (2 ** (attempt - 1)))
+                    continue
+                raise FilmsDriveError(
+                    "DRIVE_NETWORK_ERROR",
+                    f"Network error downloading Google Drive video: {exc}",
+                    status_code=503,
+                ) from exc
+
+    def upload_video_to_folder_from_path(
+        self,
+        *,
+        folder_id: str,
+        file_path: Path | str,
+        filename: str,
+        conflict_policy: str = "unique_suffix",
+    ) -> Dict[str, Any]:
+        """
+        Uploads a validated local `.mp4` video directly into an arbitrary Google Drive `folder_id`
+        (such as an episode folder, swap job folder, or `videos/` folder) using multipart (`<= 5 MiB`)
+        or 8 MiB chunked resumable upload (`> 5 MiB`), strictly non-destructive by default.
+        """
+        parent_id = str(folder_id or "").strip()
+        if not parent_id:
+            raise FilmsValidationError("MISSING_PARENT_FOLDER", "Target Google Drive folder_id is required.")
+        path_obj = Path(file_path).expanduser().resolve()
+        if not path_obj.is_file() or path_obj.stat().st_size <= 0:
+            raise FilmsValidationError("EMPTY_FILE", f"Video file '{filename}' is missing or empty.")
+        total_bytes = int(path_obj.stat().st_size)
+        if total_bytes > MAX_VIDEO_UPLOAD_FILE_BYTES:
+            raise FilmsValidationError(
+                "FILE_TOO_LARGE",
+                f"Video '{filename}' exceeds {MAX_VIDEO_UPLOAD_FILE_BYTES // (1024 * 1024)} MiB maximum.",
+                status_code=413,
+            )
+
+        mime_type = "video/mp4"
+        fields_q = "id,name,size,mimeType,modifiedTime,parents,webViewLink,thumbnailLink,videoMediaMetadata(width,height,durationMillis)"
+
+        with self._upload_semaphore:
+            collision = self.resolve_upload_collision(parent_id, filename, conflict_policy)
+            target_name = collision["target_name"]
+            existing_id = collision["existing_file_id"]
+
+            if total_bytes <= MULTIPART_THRESHOLD_BYTES:
+                raw_bytes = path_obj.read_bytes()
+                if collision["mode"] == "replace" and existing_id:
+                    url = (
+                        f"{self.drive_upload_api_base}/files/{urllib.parse.quote(existing_id, safe='')}"
+                        f"?uploadType=media&fields={urllib.parse.quote(fields_q, safe='(),')}"
+                    )
+                    _, _, uploaded = self._drive_request(
+                        "PATCH",
+                        url,
+                        data=raw_bytes,
+                        headers={"Content-Type": mime_type},
+                        timeout=120.0,
+                    )
+                else:
+                    boundary = f"platodoom_wm_vid_{secrets.token_hex(12)}"
+                    meta_bytes = json.dumps(
+                        {"name": target_name, "parents": [parent_id], "mimeType": mime_type}
+                    ).encode("utf-8")
+                    body = (
+                        f"--{boundary}\r\n"
+                        "Content-Type: application/json; charset=UTF-8\r\n\r\n"
+                    ).encode("utf-8") + meta_bytes + (
+                        f"\r\n--{boundary}\r\n"
+                        f"Content-Type: {mime_type}\r\n\r\n"
+                    ).encode("utf-8") + raw_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+                    url = f"{self.drive_upload_api_base}/files?uploadType=multipart&fields={urllib.parse.quote(fields_q, safe='(),')}"
+                    _, _, uploaded = self._drive_request(
+                        "POST",
+                        url,
+                        data=body,
+                        headers={"Content-Type": f"multipart/related; boundary={boundary}"},
+                        timeout=120.0,
+                    )
+            else:
+                if collision["mode"] == "replace" and existing_id:
+                    init_method = "PATCH"
+                    init_url = (
+                        f"{self.drive_upload_api_base}/files/{urllib.parse.quote(existing_id, safe='')}"
+                        f"?uploadType=resumable&fields={urllib.parse.quote(fields_q, safe='(),')}"
+                    )
+                    init_meta = json.dumps({"name": target_name, "mimeType": mime_type}).encode("utf-8")
+                else:
+                    init_method = "POST"
+                    init_url = f"{self.drive_upload_api_base}/files?uploadType=resumable&fields={urllib.parse.quote(fields_q, safe='(),')}"
+                    init_meta = json.dumps(
+                        {"name": target_name, "parents": [parent_id], "mimeType": mime_type}
+                    ).encode("utf-8")
+
+                _, init_headers, _ = self._drive_request(
+                    init_method,
+                    init_url,
+                    data=init_meta,
+                    headers={
+                        "Content-Type": "application/json; charset=UTF-8",
+                        "X-Upload-Content-Type": mime_type,
+                        "X-Upload-Content-Length": str(total_bytes),
+                    },
+                    timeout=30.0,
+                    expect_json=False,
+                )
+                session_uri = init_headers.get("location")
+                if not session_uri:
+                    raise FilmsDriveError(
+                        "DRIVE_RESUMABLE_INIT_FAILED",
+                        "Google Drive resumable upload initiation did not return a Location session URI.",
+                        status_code=502,
+                    )
+                if session_uri.startswith("/"):
+                    parsed_base = urllib.parse.urlsplit(self.drive_upload_api_base)
+                    session_uri = f"{parsed_base.scheme}://{parsed_base.netloc}{session_uri}"
+
+                uploaded = None
+                offset = 0
+                with path_obj.open("rb") as fh:
+                    while offset < total_bytes:
+                        fh.seek(offset)
+                        chunk = fh.read(RESUMABLE_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        st_code, st_headers, parsed = self._drive_resumable_put_chunk(
+                            session_uri,
+                            chunk=chunk,
+                            start_byte=offset,
+                            total_bytes=total_bytes,
+                            mime_type=mime_type,
+                            timeout=180.0,
+                        )
+                        if st_code in (200, 201) and isinstance(parsed, dict):
+                            uploaded = parsed
+                            break
+                        if st_code == 308:
+                            rng = st_headers.get("range") or ""
+                            m_rng = re.search(r"bytes=0-(\d+)", rng)
+                            offset = int(m_rng.group(1)) + 1 if m_rng else (offset + len(chunk))
+                            continue
+                        raise FilmsDriveError(
+                            "DRIVE_RESUMABLE_FAILED",
+                            f"Unexpected HTTP {st_code} during chunked resumable upload.",
+                            status_code=502,
+                        )
+                if not isinstance(uploaded, dict):
+                    raise FilmsDriveError(
+                        "DRIVE_RESUMABLE_FAILED",
+                        "Google Drive resumable upload completed without returning file metadata.",
+                        status_code=502,
+                    )
+
+            fid = str(uploaded.get("id") or "")
+            mtime = str(uploaded.get("modifiedTime") or "")
+            return {
+                "id": fid,
+                "name": str(uploaded.get("name") or target_name),
+                "size_bytes": int(uploaded.get("size") or total_bytes),
+                "mime_type": str(uploaded.get("mimeType") or mime_type),
+                "modified_time": mtime,
+                "parents": list(uploaded.get("parents") or [parent_id]),
+                "web_view_link": str(uploaded.get("webViewLink") or f"https://drive.google.com/file/d/{fid}/view"),
+                "media_url": f"/api/files/{urllib.parse.quote(fid, safe='')}/media?v={urllib.parse.quote(mtime, safe='')}",
+            }
+
     def get_file_thumbnail(self, file_id: str, modified_time: str = "") -> Tuple[bytes, str]:
-        """Returns localhost-proxied thumbnail bytes from the 64 MiB LRU cache or Drive API."""
+        """
+        Returns localhost-proxied thumbnail bytes from the 64 MiB LRU cache, local first-frame JPEG
+        video cache, Drive `thumbnailLink` (for videos — NEVER full `?alt=media`), or Drive `?alt=media`
+        (strictly for image files).
+        """
         fid = str(file_id or "").strip()
         if not fid:
             raise FilmsValidationError("INVALID_FILE_ID", "File ID is required.")
@@ -2801,6 +3700,47 @@ class FilmsDriveClient:
         cached = self.thumbnail_cache.get(cache_key)
         if cached is not None:
             return cached
+
+        local_vthumb = self._load_local_video_thumb(fid)
+        if local_vthumb is not None:
+            self.thumbnail_cache.put(cache_key, local_vthumb, "image/jpeg")
+            return local_vthumb, "image/jpeg"
+
+        # Probe lightweight Drive metadata first so video thumbnails NEVER pull full `?alt=media`
+        is_video = False
+        thumb_link = ""
+        try:
+            meta_url = f"{self.drive_api_base}/files/{urllib.parse.quote(fid, safe='')}?fields=id,name,mimeType,thumbnailLink"
+            _, _, meta = self._drive_request("GET", meta_url, timeout=15.0)
+            if isinstance(meta, dict):
+                m_mime = str(meta.get("mimeType") or "").lower()
+                m_name = str(meta.get("name") or "").lower()
+                thumb_link = str(meta.get("thumbnailLink") or "").strip()
+                if m_mime.startswith("video/") or m_name.endswith((".mp4", ".mov")):
+                    is_video = True
+        except FilmsError:
+            raise
+        except Exception:
+            is_video = False
+
+        if is_video:
+            if thumb_link:
+                try:
+                    _, resp_headers, raw_thumb = self._drive_request("GET", thumb_link, timeout=20.0, expect_json=False)
+                    ct = str(resp_headers.get("content-type") or "").split(";")[0].strip()
+                    mime_type = ct if ct.startswith("image/") else _infer_mime_from_bytes(raw_thumb, "image/jpeg")
+                    self.thumbnail_cache.put(cache_key, raw_thumb, mime_type)
+                    return raw_thumb, mime_type
+                except Exception:
+                    pass
+            placeholder_svg = (
+                b'<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180" viewBox="0 0 320 180">'
+                b'<rect width="320" height="180" fill="#13161f"/>'
+                b'<circle cx="160" cy="90" r="28" fill="#1f2433" stroke="#38bdf8" stroke-width="2"/>'
+                b'<polygon points="152,76 178,90 152,104" fill="#38bdf8"/>'
+                b'</svg>'
+            )
+            return placeholder_svg, "image/svg+xml"
 
         url = f"{self.drive_api_base}/files/{urllib.parse.quote(fid, safe='')}?alt=media"
         _, resp_headers, raw_data = self._drive_request("GET", url, timeout=30.0, expect_json=False)
@@ -2989,6 +3929,245 @@ def _parse_multipart_form_data(content_type: str, body: bytes) -> Tuple[Dict[str
     elif files:
         uploaded_file = next(iter(files.values()))
     return fields, uploaded_file
+
+
+def _stream_upload_to_temp_files(
+    rfile: Any,
+    content_type: str,
+    content_length: int,
+    *,
+    max_body_bytes: int,
+    max_file_bytes: int,
+    fallback_filename: str = "upload.bin",
+) -> Tuple[Dict[str, str], Dict[str, Tuple[str, Path, int]]]:
+    """
+    Streams an HTTP upload body directly into `0o600` temporary files in `<= 256 KiB` chunks
+    (peak RAM `<= 2 MiB` even for `250 MiB` `.mp4`/`.mov` uploads, strictly inside the `<= 8 MiB` budget).
+    Supports both `multipart/form-data` and raw binary bodies.
+    Caller is responsible for unlinking all returned temp `Path` objects in a `finally:` block.
+    """
+    if content_length < 0:
+        raise FilmsValidationError("INVALID_CONTENT_LENGTH", "Negative Content-Length header.")
+    if content_length > max_body_bytes:
+        raise FilmsValidationError(
+            "PAYLOAD_TOO_LARGE",
+            f"Request payload ({content_length:,} bytes) exceeds maximum limit ({max_body_bytes:,} bytes).",
+            status_code=413,
+        )
+
+    created_paths: List[Path] = []
+
+    def _new_secure_temp(filename_hint: str) -> Tuple[Any, Path]:
+        ext = os.path.splitext(filename_hint or "")[1].lower()
+        if not re.fullmatch(r"\.[a-z0-9]{1,8}", ext or ""):
+            ext = ".bin"
+        fd, tname = tempfile.mkstemp(prefix="platodoom_up_", suffix=ext)
+        tpath = Path(tname)
+        created_paths.append(tpath)
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        return os.fdopen(fd, "wb"), tpath
+
+    def _cleanup_all() -> None:
+        for p in created_paths:
+            try:
+                if p.exists():
+                    p.unlink()
+            except OSError:
+                pass
+
+    try:
+        # Raw binary upload (non-multipart)
+        if not content_type.lower().startswith("multipart/form-data"):
+            if content_length > max_file_bytes:
+                raise FilmsValidationError(
+                    "FILE_TOO_LARGE",
+                    f"Upload size ({content_length:,} bytes) exceeds maximum file limit ({max_file_bytes:,} bytes).",
+                    status_code=413,
+                )
+            fh, tpath = _new_secure_temp(fallback_filename)
+            written = 0
+            remaining = content_length
+            try:
+                while remaining > 0:
+                    chunk = rfile.read(min(STREAM_IO_CHUNK_BYTES, remaining))
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                    written += len(chunk)
+                    remaining -= len(chunk)
+            finally:
+                fh.close()
+            return {}, {"file": (fallback_filename, tpath, written)}
+
+        # Streaming multipart/form-data parser
+        m = re.search(r'boundary=(?:"([^"]+)"|([^;\s]+))', content_type, flags=re.IGNORECASE)
+        if not m:
+            raise FilmsValidationError("INVALID_MULTIPART", "Missing multipart/form-data boundary.")
+        boundary_str = (m.group(1) or m.group(2) or "").strip()
+        first_delim = b"--" + boundary_str.encode("latin-1")
+        part_delim = b"\r\n--" + boundary_str.encode("latin-1")
+        alt_part_delim = b"\n--" + boundary_str.encode("latin-1")
+        keep_tail = len(part_delim) + 8
+
+        fields: Dict[str, str] = {}
+        files: Dict[str, Tuple[str, Path, int]] = {}
+
+        remaining = content_length
+        buf = bytearray()
+        eof = False
+
+        def _fill_buf(min_bytes: int = STREAM_IO_CHUNK_BYTES) -> None:
+            nonlocal remaining, eof
+            while not eof and len(buf) < min_bytes and remaining > 0:
+                chunk = rfile.read(min(STREAM_IO_CHUNK_BYTES, remaining))
+                if not chunk:
+                    eof = True
+                    break
+                buf.extend(chunk)
+                remaining -= len(chunk)
+            if remaining <= 0:
+                eof = True
+
+        # Advance past preamble to first boundary
+        _fill_buf(STREAM_IO_CHUNK_BYTES)
+        idx0 = buf.find(first_delim)
+        if idx0 < 0:
+            raise FilmsValidationError("INVALID_MULTIPART", "Malformed multipart body: boundary not found.")
+        del buf[: idx0 + len(first_delim)]
+
+        while True:
+            _fill_buf(4096)
+            if buf.startswith(b"--"):
+                break
+            if buf.startswith(b"\r\n"):
+                del buf[:2]
+            elif buf.startswith(b"\n"):
+                del buf[:1]
+            elif not buf and eof:
+                break
+
+            # Read part headers (bounded to 64 KiB)
+            sep_idx = -1
+            sep_len = 0
+            while True:
+                sep_idx = buf.find(b"\r\n\r\n")
+                if sep_idx >= 0:
+                    sep_len = 4
+                    break
+                sep_idx = buf.find(b"\n\n")
+                if sep_idx >= 0:
+                    sep_len = 2
+                    break
+                if eof or len(buf) > 65536:
+                    break
+                _fill_buf(len(buf) + 4096)
+
+            if sep_idx < 0:
+                break
+            header_raw = bytes(buf[:sep_idx]).decode("utf-8", errors="replace")
+            del buf[: sep_idx + sep_len]
+
+            disp_match = re.search(r"Content-Disposition:[^\r\n]*", header_raw, flags=re.IGNORECASE)
+            field_name = ""
+            file_name: Optional[str] = None
+            if disp_match:
+                disp = disp_match.group(0)
+                nm = re.search(r'name="([^"]*)"', disp)
+                if nm:
+                    field_name = nm.group(1)
+                fm = re.search(r'filename="([^"]*)"', disp)
+                if fm:
+                    file_name = fm.group(1)
+
+            if file_name is not None:
+                fh, tpath = _new_secure_temp(file_name)
+                part_size = 0
+                try:
+                    while True:
+                        _fill_buf(STREAM_IO_CHUNK_BYTES)
+                        pos = buf.find(part_delim)
+                        used_delim_len = len(part_delim)
+                        if pos < 0:
+                            pos_alt = buf.find(alt_part_delim)
+                            if pos_alt >= 0:
+                                pos = pos_alt
+                                used_delim_len = len(alt_part_delim)
+                        if pos >= 0:
+                            if pos > 0:
+                                part_size += pos
+                                if part_size > max_file_bytes:
+                                    raise FilmsValidationError(
+                                        "FILE_TOO_LARGE",
+                                        f"Uploaded file '{file_name}' exceeds maximum limit ({max_file_bytes:,} bytes).",
+                                        status_code=413,
+                                    )
+                                fh.write(buf[:pos])
+                            del buf[: pos + used_delim_len]
+                            break
+                        if eof:
+                            if buf:
+                                part_size += len(buf)
+                                if part_size > max_file_bytes:
+                                    raise FilmsValidationError(
+                                        "FILE_TOO_LARGE",
+                                        f"Uploaded file '{file_name}' exceeds maximum limit ({max_file_bytes:,} bytes).",
+                                        status_code=413,
+                                    )
+                                fh.write(buf)
+                                buf.clear()
+                            break
+                        flush_len = len(buf) - keep_tail
+                        if flush_len > 0:
+                            part_size += flush_len
+                            if part_size > max_file_bytes:
+                                raise FilmsValidationError(
+                                    "FILE_TOO_LARGE",
+                                    f"Uploaded file '{file_name}' exceeds maximum limit ({max_file_bytes:,} bytes).",
+                                    status_code=413,
+                                )
+                            fh.write(buf[:flush_len])
+                            del buf[:flush_len]
+                finally:
+                    fh.close()
+                if field_name:
+                    files[field_name] = (file_name, tpath, part_size)
+                else:
+                    files["file"] = (file_name, tpath, part_size)
+            else:
+                val_chunks = bytearray()
+                while True:
+                    _fill_buf(8192)
+                    pos = buf.find(part_delim)
+                    used_delim_len = len(part_delim)
+                    if pos < 0:
+                        pos_alt = buf.find(alt_part_delim)
+                        if pos_alt >= 0:
+                            pos = pos_alt
+                            used_delim_len = len(alt_part_delim)
+                    if pos >= 0:
+                        val_chunks.extend(buf[:pos])
+                        del buf[: pos + used_delim_len]
+                        break
+                    if eof:
+                        val_chunks.extend(buf)
+                        buf.clear()
+                        break
+                    flush_len = len(buf) - keep_tail
+                    if flush_len > 0:
+                        val_chunks.extend(buf[:flush_len])
+                        del buf[:flush_len]
+                        if len(val_chunks) > 65536:
+                            raise FilmsValidationError("INVALID_MULTIPART", f"Form field '{field_name}' exceeded 64 KiB.")
+                if field_name:
+                    fields[field_name] = bytes(val_chunks).decode("utf-8", errors="replace")
+
+        return fields, files
+    except Exception:
+        _cleanup_all()
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -3674,6 +4853,43 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   .music-mix-bar.external-active {{ border-color: rgba(34, 197, 94, 0.38); background: rgba(34, 197, 94, 0.06); color: #86efac; }}
   .music-mix-bar.native-active {{ border-color: rgba(167, 139, 250, 0.42); background: rgba(167, 139, 250, 0.08); color: #ddd6fe; }}
 
+  /* Voice Timbre References (<Audio 1..3>) */
+  .voice-auto-dial-banner {{
+    display: none; align-items: flex-start; gap: 8px; padding: 7px 10px; margin-bottom: 9px; border-radius: 7px;
+    background: rgba(167, 139, 250, 0.1); border: 1px solid rgba(167, 139, 250, 0.42);
+    font-size: 10.5px; color: #ddd6fe; line-height: 1.4;
+  }}
+  .voice-auto-dial-banner.show {{ display: flex; }}
+  .voice-list {{ display: flex; flex-direction: column; gap: 7px; margin-bottom: 10px; }}
+  .voice-row {{
+    display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border-radius: 7px;
+    background: var(--bg-card); border: 1px solid var(--border); cursor: pointer;
+    transition: border-color 0.14s ease, background 0.14s ease;
+  }}
+  .voice-row.active {{ border-color: rgba(167, 139, 250, 0.7); background: rgba(167, 139, 250, 0.09); }}
+  .voice-top-line {{ display: flex; align-items: center; justify-content: space-between; gap: 8px; }}
+  .voice-left {{ display: flex; align-items: center; gap: 8px; min-width: 0; }}
+  .voice-slot-pill {{
+    font-family: var(--mono); font-size: 9.5px; font-weight: 800; padding: 2px 6px; border-radius: 4px;
+    background: var(--bg-inset); border: 1px solid var(--border-strong); color: var(--text-muted); flex-shrink: 0;
+  }}
+  .voice-row.active .voice-slot-pill {{ background: rgba(167, 139, 250, 0.22); border-color: rgba(167, 139, 250, 0.65); color: #ede9fe; }}
+  .voice-controls-row {{
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding-top: 5px;
+    border-top: 1px dashed rgba(167, 139, 250, 0.25);
+  }}
+  .voice-select {{
+    background: var(--bg-inset); border: 1px solid rgba(167, 139, 250, 0.4); color: var(--text);
+    border-radius: 5px; padding: 3px 6px; font-family: var(--mono); font-size: 10px; max-width: 100%;
+  }}
+  .voice-thumb-placeholder {{
+    width: 100%; height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 8px; padding: 10px; background: linear-gradient(145deg, rgba(167, 139, 250, 0.14), rgba(56, 189, 248, 0.08));
+    color: #ddd6fe; font-family: var(--mono); font-size: 11px; font-weight: 700; text-align: center;
+  }}
+  .voice-card-audio {{ width: 100%; height: 30px; margin-top: 2px; }}
+  .kind-voice {{ background: rgba(167, 139, 250, 0.22); border: 1px solid rgba(167, 139, 250, 0.55); color: #ede9fe; }}
+
   .composer-controls {{ display: flex; flex-direction: column; gap: 11px; }}
   .premise-stack {{ display: flex; flex-direction: column; gap: 8px; }}
   .premise-header-row {{ display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }}
@@ -3754,6 +4970,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   .seg-opt {{ padding: 4px 8px; font-size: 11px; font-weight: 600; border-radius: 5px; border: 1px solid transparent; background: transparent; color: var(--text-dim); }}
   .seg-opt.active {{ background: var(--crimson); color: #fff; border-color: var(--crimson-bright); }}
   .seg-opt.active-blue {{ background: var(--blue-soft); color: var(--xenon); border-color: rgba(56, 189, 248, 0.5); }}
+  .seg-opt.active-green {{ background: var(--green-soft); color: #86efac; border-color: rgba(34, 197, 94, 0.5); }}
   .backend-select {{ background: var(--bg-inset); border: 1px solid var(--border-strong); color: var(--text); border-radius: 7px; padding: 6px 9px; font-family: var(--mono); font-size: 11px; }}
   .autopilot-toggle {{
     display: inline-flex; align-items: center; gap: 7px; padding: 4px 9px; border-radius: 7px;
@@ -3826,6 +5043,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   .ref-pill.vehicle strong {{ color: #fed7aa; }}
   .ref-pill.set {{ border-color: rgba(56, 189, 248, 0.5); }}
   .ref-pill.set strong {{ color: #7dd3fc; }}
+  .ref-pill.voice {{ border-color: rgba(167, 139, 250, 0.65); background: rgba(167, 139, 250, 0.1); }}
+  .ref-pill.voice strong {{ color: #ddd6fe; }}
   .ref-pill-rm {{ background: transparent; border: none; color: var(--text-muted); padding: 0 2px; font-size: 11px; line-height: 1; cursor: pointer; }}
   .ref-pill-rm:hover {{ color: #fca5a5; background: transparent; }}
   .clip-attach-bar {{ display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 9px; border-radius: 6px; background: var(--bg-inset); border: 1px solid var(--border-strong); font-size: 11px; }}
@@ -3877,6 +5096,283 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   .preset-row {{ display: flex; flex-wrap: wrap; gap: 6px; margin-top: 3px; }}
   .modal-footer {{ padding: 13px 20px; border-top: 1px solid var(--border); background: rgba(12, 13, 17, 0.5); display: flex; justify-content: flex-end; gap: 8px; }}
 
+  /* Character Swap (Video-to-Video) Studio Workspace */
+  .swap-workspace {{ display: none; flex-direction: column; gap: 16px; }}
+  .swap-workspace.active {{ display: flex; }}
+  .swap-media-grid {{ display: grid; grid-template-columns: 1fr 1fr; gap: 14px; align-items: start; }}
+  @media (max-width: 980px) {{ .swap-media-grid {{ grid-template-columns: 1fr; }} }}
+  .swap-dropzone {{
+    border: 1.5px dashed var(--border-strong); border-radius: 9px; padding: 12px 14px;
+    background: var(--bg-inset); text-align: center; cursor: pointer; transition: border-color 0.15s, background 0.15s;
+    margin-bottom: 10px;
+  }}
+  .swap-dropzone:hover, .swap-dropzone.dragover {{ border-color: var(--crimson-bright); background: rgba(239, 68, 68, 0.08); }}
+  .swap-dropzone-title {{ font-size: 12px; font-weight: 600; color: var(--text); }}
+  .swap-dropzone-sub {{ font-size: 10.5px; color: var(--text-muted); font-family: var(--mono); margin-top: 3px; }}
+  .swap-upload-status {{ display: none; margin: 0 0 9px; padding: 6px 9px; border-radius: 6px; background: var(--bg-inset); border: 1px solid var(--border); font-family: var(--mono); font-size: 10.5px; color: #bae6fd; }}
+  .swap-upload-status.show {{ display: block; }}
+  .swap-upload-status.err {{ color: #fca5a5; border-color: rgba(239, 68, 68, 0.45); }}
+  .swap-upload-status.ok {{ color: #86efac; border-color: rgba(34, 197, 94, 0.45); }}
+  .swap-video-grid {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; max-height: 280px; overflow-y: auto; padding-right: 2px; }}
+  .swap-video-tile {{
+    border: 1.5px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--bg-inset);
+    cursor: pointer; transition: border-color 0.14s, transform 0.1s; display: flex; flex-direction: column;
+  }}
+  .swap-video-tile:hover {{ border-color: var(--border-strong); }}
+  .swap-video-tile.selected {{ border-color: var(--crimson-bright); box-shadow: 0 0 0 1px rgba(239, 68, 68, 0.45); }}
+  .swap-video-thumb {{ position: relative; aspect-ratio: 16 / 9; background: #07080c; overflow: hidden; }}
+  .swap-video-thumb img {{ width: 100%; height: 100%; object-fit: cover; display: block; }}
+  .swap-slot-badge {{
+    position: absolute; top: 5px; left: 5px; padding: 2px 6px; border-radius: 999px;
+    font-family: var(--mono); font-size: 9.5px; font-weight: 700; background: rgba(9, 10, 14, 0.86);
+    color: var(--text-dim); border: 1px solid var(--border-strong);
+  }}
+  .swap-video-tile.selected .swap-slot-badge, .swap-char-tile.selected .swap-slot-badge {{
+    background: var(--crimson); color: #fff; border-color: var(--crimson-bright);
+  }}
+  .swap-dur-badge {{
+    position: absolute; bottom: 5px; right: 5px; padding: 1px 5px; border-radius: 4px;
+    font-family: var(--mono); font-size: 9.5px; background: rgba(9, 10, 14, 0.85); color: #e2e8f0;
+  }}
+  .swap-tile-foot {{ padding: 6px 7px; display: flex; flex-direction: column; gap: 3px; }}
+  .swap-tile-name {{ font-size: 11px; font-weight: 600; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+  .swap-tile-meta {{ font-family: var(--mono); font-size: 9.5px; color: var(--text-muted); display: flex; flex-wrap: wrap; gap: 4px; }}
+  .swap-preview-box {{
+    margin-top: 10px; padding: 10px; border-radius: 8px; background: var(--bg-inset);
+    border: 1px solid var(--border-strong); display: none; flex-direction: column; gap: 8px;
+  }}
+  .swap-preview-box.show {{ display: flex; }}
+  .swap-preview-box video {{ width: 100%; max-height: 240px; border-radius: 6px; background: #000; display: block; }}
+  .swap-geo-bar {{ display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-family: var(--mono); font-size: 10.5px; color: var(--text-dim); }}
+  .swap-advisory-bar {{
+    display: none; padding: 8px 10px; border-radius: 7px; background: var(--amber-soft);
+    border: 1px solid rgba(245, 158, 11, 0.45); color: #fde68a; font-size: 11.5px;
+    align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  }}
+  .swap-advisory-bar.show {{ display: flex; }}
+  .swap-char-grid {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); gap: 8px; max-height: 280px; overflow-y: auto; padding-right: 2px; }}
+  .swap-char-tile {{
+    border: 1.5px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--bg-inset);
+    cursor: pointer; transition: border-color 0.14s; display: flex; flex-direction: column;
+  }}
+  .swap-char-tile.selected {{ border-color: var(--crimson-bright); box-shadow: 0 0 0 1px rgba(239, 68, 68, 0.45); }}
+  .swap-char-thumb {{ position: relative; aspect-ratio: 1 / 1; background: #07080c; overflow: hidden; }}
+  .swap-char-thumb img {{ width: 100%; height: 100%; object-fit: cover; display: block; }}
+  .swap-gemini-opt {{
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+    margin-bottom: 10px; padding: 7px 10px; border-radius: 7px; background: var(--bg-inset);
+    border: 1px solid var(--border); font-size: 11.5px; color: var(--text-dim);
+  }}
+  .swap-gemini-opt label {{ display: inline-flex; align-items: center; gap: 6px; cursor: pointer; color: var(--text); font-weight: 500; }}
+  .swap-ortho-inline {{
+    display: none; margin-bottom: 10px; padding: 10px; border-radius: 8px;
+    background: rgba(56, 189, 248, 0.08); border: 1px solid rgba(56, 189, 248, 0.35);
+    flex-direction: column; gap: 8px;
+  }}
+  .swap-ortho-inline.show {{ display: flex; }}
+  .swap-ortho-compare {{ display: grid; grid-template-columns: 92px 1fr; gap: 10px; align-items: center; }}
+  .swap-ortho-compare img {{ width: 100%; max-height: 150px; object-fit: contain; border-radius: 6px; background: #07080c; border: 1px solid var(--border); }}
+  .swap-settings-grid {{ display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }}
+  @media (max-width: 900px) {{ .swap-settings-grid {{ grid-template-columns: 1fr; }} }}
+  .swap-field-card {{
+    background: var(--bg-inset); border: 1px solid var(--border); border-radius: 8px;
+    padding: 9px 10px; display: flex; flex-direction: column; gap: 6px;
+  }}
+  .swap-field-card label {{ font-size: 11px; font-weight: 600; color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.04em; }}
+  .swap-field-card input, .swap-field-card select {{
+    width: 100%; background: var(--bg-card); border: 1px solid var(--border-strong); border-radius: 6px;
+    padding: 6px 8px; color: var(--text); font-size: 12px; font-family: var(--mono);
+  }}
+  .swap-field-row {{ display: flex; gap: 6px; align-items: center; }}
+  .swap-advanced-details {{
+    margin-top: 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-inset); padding: 8px 10px;
+  }}
+  .swap-advanced-details summary {{ cursor: pointer; font-size: 11.5px; font-weight: 600; color: var(--text-dim); }}
+  .swap-mask-toggle-bar {{
+    margin-top: 10px; padding: 10px 12px; border-radius: 8px; background: rgba(56, 189, 248, 0.08);
+    border: 1px solid rgba(56, 189, 248, 0.35); display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+  }}
+  .swap-mask-toggle-bar label {{ display: inline-flex; align-items: center; gap: 8px; cursor: pointer; font-size: 12.5px; font-weight: 600; color: var(--text); }}
+  .swap-prompt-textarea {{
+    width: 100%; min-height: 220px; resize: vertical; padding: 10px 12px; background: var(--bg-inset);
+    border: 1px solid var(--border); border-radius: 7px; color: var(--text); font-family: var(--mono);
+    font-size: 11px; line-height: 1.48;
+  }}
+  .swap-job-card {{
+    border: 1px solid var(--border-strong); border-radius: 10px; background: var(--bg-inset);
+    overflow: hidden; margin-bottom: 12px;
+  }}
+  .swap-job-head {{
+    padding: 10px 12px; border-bottom: 1px solid var(--border); display: flex; flex-wrap: wrap;
+    align-items: center; justify-content: space-between; gap: 8px; background: rgba(255, 255, 255, 0.02);
+  }}
+  .swap-job-pill {{
+    display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px;
+    font-family: var(--mono); font-size: 10px; font-weight: 700; text-transform: uppercase;
+  }}
+  .swap-job-pill.rendered {{ background: var(--green-soft); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.4); }}
+  .swap-job-pill.mask_preview_ready {{ background: var(--blue-soft); color: #bae6fd; border: 1px solid rgba(56, 189, 248, 0.45); }}
+  .swap-job-pill.failed {{ background: rgba(220, 38, 38, 0.2); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.5); }}
+  .swap-job-pill.draft, .swap-job-pill.published {{ background: var(--amber-soft); color: #fde68a; border: 1px solid rgba(245, 158, 11, 0.45); }}
+  .swap-job-body {{ padding: 12px; display: flex; flex-direction: column; gap: 10px; }}
+  .swap-job-media-row {{ display: grid; grid-template-columns: 1fr 1fr; gap: 12px; align-items: start; }}
+  @media (max-width: 900px) {{ .swap-job-media-row {{ grid-template-columns: 1fr; }} }}
+  .swap-job-media-box {{
+    background: var(--bg-card); border: 1px solid var(--border); border-radius: 8px; padding: 8px;
+    display: flex; flex-direction: column; gap: 6px;
+  }}
+  .swap-job-media-box video {{ width: 100%; max-height: 260px; border-radius: 6px; background: #000; }}
+  .swap-job-media-box img.mask-preview-img {{ width: 100%; max-height: 260px; object-fit: contain; border-radius: 6px; background: #050608; border: 1px solid var(--border); }}
+  .swap-rerun-bar {{
+    padding: 9px 10px; border-radius: 8px; background: var(--bg-card); border: 1px solid var(--border-strong);
+    display: flex; flex-direction: column; gap: 8px;
+  }}
+  .swap-rerun-inputs {{ display: grid; grid-template-columns: 2fr 1fr 0.7fr 0.8fr 0.8fr; gap: 6px; align-items: end; }}
+  @media (max-width: 860px) {{ .swap-rerun-inputs {{ grid-template-columns: 1fr 1fr; }} }}
+  .swap-rerun-inputs label {{ font-size: 9.5px; color: var(--text-muted); font-family: var(--mono); display: block; margin-bottom: 2px; }}
+  .swap-rerun-inputs input, .swap-rerun-inputs select {{
+    width: 100%; background: var(--bg-inset); border: 1px solid var(--border-strong); border-radius: 5px;
+    padding: 4px 6px; color: var(--text); font-size: 11px; font-family: var(--mono);
+  }}
+  .kind-chooser {{ display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }}
+  .kind-opt-btn {{
+    text-align: left; padding: 9px 11px; border-radius: 8px; background: var(--bg-inset);
+    border: 1.5px solid var(--border); cursor: pointer; display: flex; flex-direction: column; gap: 2px;
+  }}
+  .kind-opt-btn.active {{ border-color: var(--crimson-bright); background: rgba(239, 68, 68, 0.1); }}
+  .kind-opt-btn strong {{ font-size: 12px; color: var(--text); }}
+  .kind-opt-btn span {{ font-size: 10.5px; color: var(--text-muted); }}
+  .lib-video-box {{ position: relative; width: 100%; height: 100%; background: #07080c; display: flex; flex-direction: column; }}
+  .lib-video-box video {{ width: 100%; height: 100%; object-fit: cover; background: #000; display: block; }}
+
+  /* PLATODOOM Watermark Post-Processing Controls & On-Demand Panel */
+  .wm-toggle-bar {{
+    margin-top: 9px; padding: 9px 12px; border-radius: 8px;
+    background: rgba(153, 27, 27, 0.14); border: 1px solid rgba(239, 68, 68, 0.34);
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  }}
+  .wm-toggle-bar label {{
+    display: inline-flex; align-items: center; gap: 8px; cursor: pointer;
+    font-size: 12px; font-weight: 600; color: #fecaca;
+  }}
+  .wm-ondemand-panel {{
+    display: none; border-color: rgba(239, 68, 68, 0.38);
+    background: linear-gradient(180deg, rgba(127, 29, 29, 0.12), var(--bg-card));
+  }}
+  .wm-ondemand-panel.open {{ display: block; }}
+  .wm-ondemand-row {{
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+  }}
+  .wm-ondemand-select {{
+    flex: 1; min-width: 260px; padding: 8px 10px; border-radius: 7px;
+    background: var(--bg-inset); border: 1px solid var(--border-strong);
+    color: var(--text); font-family: var(--mono); font-size: 11.5px;
+  }}
+  .wm-progress-wrap {{
+    display: none; margin-top: 10px; padding: 10px 12px; border-radius: 8px;
+    background: var(--bg-inset); border: 1px solid var(--border);
+  }}
+  .wm-progress-wrap.show {{ display: block; }}
+  .wm-progress-track {{
+    width: 100%; height: 6px; border-radius: 99px; background: rgba(255, 255, 255, 0.08);
+    overflow: hidden; margin-top: 7px;
+  }}
+  .wm-progress-fill {{
+    height: 100%; width: 0%; border-radius: 99px;
+    background: linear-gradient(90deg, #dc2626, #f87171); transition: width 0.25s ease;
+  }}
+  .wm-result-box {{
+    display: none; margin-top: 12px; padding: 10px 12px; border-radius: 8px;
+    background: rgba(16, 185, 129, 0.08); border: 1px solid rgba(16, 185, 129, 0.32);
+  }}
+  .wm-result-box.show {{ display: block; }}
+  .wm-result-box video {{
+    width: 100%; max-width: 640px; max-height: 360px; border-radius: 7px;
+    background: #000; margin-top: 8px; display: block;
+  }}
+
+  /* Spec 003: Aspect Ratio Toggle, Custom Clip Builder & Feed Curation */
+  .ar-toggle-bar {{
+    margin-top: 10px; padding: 8px 12px; border-radius: 8px;
+    background: var(--bg-inset); border: 1px solid var(--border-strong);
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+  }}
+  .ar-toggle-group {{ display: inline-flex; gap: 4px; background: var(--bg-card); padding: 3px; border-radius: 7px; border: 1px solid var(--border); }}
+  .ar-btn {{
+    padding: 5px 11px; border-radius: 5px; border: 1px solid transparent; background: transparent;
+    color: var(--text-dim); font-size: 11.5px; font-weight: 600; cursor: pointer; font-family: var(--mono);
+  }}
+  .ar-btn.active {{
+    background: rgba(239, 68, 68, 0.16); color: #fecaca; border-color: rgba(239, 68, 68, 0.5);
+  }}
+  .workspace-mode-bar {{
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+    padding-bottom: 10px; margin-bottom: 10px; border-bottom: 1px solid var(--border);
+  }}
+  .ws-mode-group {{ display: inline-flex; gap: 4px; background: var(--bg-inset); padding: 3px; border-radius: 7px; border: 1px solid var(--border-strong); }}
+  .ws-mode-btn {{
+    padding: 6px 12px; border-radius: 5px; border: 1px solid transparent; background: transparent;
+    color: var(--text-dim); font-size: 12px; font-weight: 600; cursor: pointer;
+  }}
+  .ws-mode-btn.active {{
+    background: rgba(56, 189, 248, 0.16); color: #e0f2fe; border-color: rgba(56, 189, 248, 0.45);
+  }}
+  .custom-clip-card {{
+    display: flex; flex-direction: column; gap: 10px;
+    padding: 12px; border-radius: 9px; background: var(--bg-inset); border: 1px solid var(--border-strong);
+  }}
+  .cc-cap-bar {{ display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }}
+  .cc-cap-pill {{
+    font-family: var(--mono); font-size: 10.5px; padding: 3px 8px; border-radius: 999px;
+    background: var(--bg-card); border: 1px solid var(--border); color: var(--text-dim);
+  }}
+  .cc-cap-pill.at-cap {{ background: var(--amber-soft); border-color: rgba(245, 158, 11, 0.5); color: #fde68a; }}
+  .cc-cap-pill.over-cap {{ background: rgba(220, 38, 38, 0.2); border-color: rgba(239, 68, 68, 0.55); color: #fca5a5; }}
+  .cc-slot-strip {{
+    display: flex; flex-wrap: wrap; gap: 6px; min-height: 32px; align-items: center;
+    padding: 7px 9px; border-radius: 7px; background: var(--bg-card); border: 1px dashed var(--border-strong);
+  }}
+  .cc-ref-tabs {{ display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }}
+  .cc-ref-picker-grid {{
+    display: flex; flex-wrap: wrap; gap: 6px; max-height: 150px; overflow-y: auto;
+    padding: 7px; border-radius: 7px; background: var(--bg-card); border: 1px solid var(--border);
+  }}
+  .cc-ref-chip {{
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px; border-radius: 6px;
+    border: 1px solid var(--border-strong); background: var(--bg-inset); color: var(--text);
+    font-size: 11px; cursor: pointer;
+  }}
+  .cc-ref-chip:hover:not(:disabled) {{ border-color: var(--xenon); }}
+  .cc-ref-chip.selected {{ border-color: rgba(34, 197, 94, 0.6); background: var(--green-soft); color: #dcfce7; }}
+  .cc-ref-chip:disabled {{ opacity: 0.42; cursor: not-allowed; }}
+  .cc-ref-chip img {{ width: 22px; height: 22px; border-radius: 4px; object-fit: cover; background: #000; }}
+  .cc-controls-row {{ display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }}
+  .cc-colab-warn {{
+    margin: 0 14px 10px; padding: 9px 12px; border-radius: 7px;
+    background: var(--amber-soft); border: 1px solid rgba(245, 158, 11, 0.45);
+    color: #fde68a; font-size: 11.5px; font-family: var(--mono);
+  }}
+  .ep-card-wrap {{
+    border: 1px solid var(--border); border-radius: 8px; background: var(--bg-inset);
+    padding: 8px 10px; margin-bottom: 8px; display: flex; flex-direction: column; gap: 7px;
+  }}
+  .ep-card-wrap .ep-row {{ margin: 0; padding: 0; border: none; background: transparent; }}
+  .curation-bar {{
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+    padding-top: 7px; border-top: 1px solid var(--border); font-size: 11px;
+  }}
+  .curation-left {{ display: flex; flex-wrap: wrap; align-items: center; gap: 6px; flex: 1; }}
+  .curation-vis-btn.visible {{ background: var(--green-soft); border-color: rgba(34, 197, 94, 0.45); color: #86efac; }}
+  .curation-vis-btn.hidden {{ background: var(--amber-soft); border-color: rgba(245, 158, 11, 0.45); color: #fde68a; }}
+  .curation-tag-input {{
+    background: var(--bg-card); border: 1px solid var(--border-strong); border-radius: 5px;
+    color: var(--text); font-family: var(--mono); font-size: 11px; padding: 3px 7px; min-width: 150px;
+  }}
+  .curation-tag-chip {{
+    display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 999px;
+    background: var(--blue-soft); color: #bae6fd; font-family: var(--mono); font-size: 10px;
+  }}
+
   /* Footer */
   .footer {{
     padding: 12px 24px; border-top: 1px solid var(--border); background: var(--bg-elev);
@@ -3894,16 +5390,15 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           PLATODOOM // FILMS
           <span class="brand-badge">Multi-Channel Ref2VA Studio</span>
         </div>
-        <div class="brand-sub">Reference Library (people ortho, scenes, assets/{{props,weapons,vehicles}}) &amp; Multi-Channel Episode Engine</div>
+        <div class="brand-sub">Reference Library (people ortho, scenes, assets/{{props,weapons,vehicles}}, voices) &amp; Multi-Channel Episode Engine</div>
       </div>
     </div>
 
     <div class="topbar-controls">
       <div class="root-pill">
-        <label for="refsRootInput">Drive Folder</label>
-        <input id="refsRootInput" type="text" value="{DEFAULT_REFS_ROOT_NAME}" aria-label="Google Drive Reference Library Folder Name">
-        <button id="saveRootBtn" class="btn-sm" type="button">Save</button>
-        <a id="openDriveLink" href="#" target="_blank" rel="noopener noreferrer" style="display:none;">Open in Drive &#8599;</a>
+        <label>GCS Bucket</label>
+        <span id="gcsBucketDisplay" style="font-family:var(--mono);font-size:11.5px;color:var(--text);">gs://&lt;unset&gt;</span>
+        <a id="openDriveLink" href="#" target="_blank" rel="noopener noreferrer" style="display:none;">Open in GCS Console &#8599;</a>
       </div>
 
       <button id="geminiKeyDrawerBtn" class="btn-ghost" type="button" title="Configure Gemini API Key for local people orthographic synthesis">
@@ -3911,15 +5406,17 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         <span id="geminiBtnLabel">Gemini Key</span>
       </button>
 
+      <button id="hfKeyDrawerBtn" class="btn-ghost" type="button" title="Configure Hugging Face Read Token for authenticated Colab model downloads (never hardcoded in notebooks)">
+        <span class="dot" id="hfDot"></span>
+        <span id="hfBtnLabel">HF Key</span>
+      </button>
+
       <div class="auth-box" id="authBox">
         <span class="status-pill" id="authStatusPill">
           <span class="dot" id="authDot"></span>
-          <span id="authStatusText">Checking auth...</span>
+          <span id="authStatusText">Checking GCS...</span>
         </span>
-        <button id="signInBtn" class="btn-primary" type="button" style="display:none;">Sign in with Google</button>
-        <button id="setupClientBtn" class="btn-ghost" type="button">OAuth Client</button>
-        <button id="switchAccountBtn" class="btn-ghost" type="button" style="display:none;">Switch Account</button>
-        <button id="signOutBtn" class="btn-ghost" type="button" style="display:none;">Sign Out</button>
+        <button id="setupClientBtn" class="btn-ghost" type="button">GCS Setup</button>
       </div>
     </div>
   </header>
@@ -3948,14 +5445,12 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       </div>
     </nav>
 
-    <div id="referenceLibraryView">
-
     <section id="geminiKeyDrawer" class="drawer" aria-label="Gemini API Key Configuration">
       <h2>Local Orthographic Person Synthesis — Gemini API Key</h2>
       <p>
         Used strictly locally on <code>127.0.0.1</code> for <strong>people</strong> uploads when
         <em>&ldquo;Just upload this reference as-is&rdquo;</em> is OFF (<code>gemini-3.1-flash-image-preview</code>, single <code>1024&times;1024</code> full-color frontal RGB PNG).
-        Saved to <code>~/.platodoom/config.json</code> with <code>0600</code> permissions — Colab notebooks never require a Gemini key.
+        Saved to <code>config.json</code> with <code>0600</code> permissions — Colab notebooks never require a Gemini key.
       </p>
       <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end;">
         <div class="field" style="flex:1;min-width:260px;margin-bottom:0;">
@@ -3968,14 +5463,36 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       </div>
     </section>
 
+    <section id="hfKeyDrawer" class="drawer" aria-label="Hugging Face Token Configuration">
+      <h2>Hugging Face Read Token — Authenticated Colab Downloads</h2>
+      <p>
+        Prevents Hugging Face <code>429 Too Many Requests</code> rate limits when Colab downloads the 21 GB MiniMax-H3 model.
+        Create a free <strong>Read-only</strong> token at
+        <a href="https://huggingface.co/settings/tokens" target="_blank" rel="noopener noreferrer" style="color:var(--xenon);">huggingface.co/settings/tokens &#8599;</a>.
+        Saved locally (<code>0600</code>) in <code>~/.platodoom/config.json</code> (and set as Colab Secret <code>HF_TOKEN</code> for headless runs) —
+        <strong>never hardcoded inside any Colab notebook</strong>.
+      </p>
+      <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end;">
+        <div class="field" style="flex:1;min-width:260px;margin-bottom:0;">
+          <label for="hfKeyInput">HF_TOKEN (Current: <span id="hfPreviewText">&lt;not set&gt;</span>)</label>
+          <input id="hfKeyInput" type="password" placeholder="hf_...">
+        </div>
+        <button id="saveHfKeyBtn" class="btn-primary" type="button">Save HF Key</button>
+        <button id="clearHfKeyBtn" class="btn-danger" type="button">Clear Key</button>
+        <button id="closeHfDrawerBtn" class="btn-ghost" type="button">Close</button>
+      </div>
+    </section>
+
+    <div id="referenceLibraryView">
+
     <section id="orthoPreviewPanel" class="ortho-preview-card" aria-label="Orthographic Frontal Portrait Preview">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
         <div>
           <strong style="font-size:14px;">Frontal Orthographic Preview (1024&times;1024 #FFFFFF RGB)</strong>
-          <div id="orthoPreviewSub" style="font-size:12px;color:var(--text-dim);margin-top:2px;">Inspect before uploading — only the approved orthographic PNG is uploaded to Drive people/.</div>
+          <div id="orthoPreviewSub" style="font-size:12px;color:var(--text-dim);margin-top:2px;">Inspect before uploading — only the approved orthographic PNG is uploaded to GCS <code>refs/people/</code>.</div>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          <button id="orthoApproveBtn" class="btn-primary" type="button">Approve &amp; Upload to Drive</button>
+          <button id="orthoApproveBtn" class="btn-primary" type="button">Approve &amp; Upload to GCS</button>
           <button id="orthoRetryBtn" class="btn" type="button">Retry</button>
           <button id="orthoCancelBtn" class="btn-ghost" type="button">Cancel</button>
         </div>
@@ -3995,7 +5512,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           </div>
         </div>
         <div>
-          <div style="font-size:11px;color:var(--text-muted);margin-bottom:5px;text-transform:uppercase;">Generated Frontal Ortho (Will Upload to Drive people/)</div>
+          <div style="font-size:11px;color:var(--text-muted);margin-bottom:5px;text-transform:uppercase;">Generated Frontal Ortho (Will Upload to GCS refs/people/)</div>
           <div class="ortho-img-box" style="max-width:360px;">
             <img id="orthoResultImg" alt="Generated 1024x1024 frontal orthographic portrait">
           </div>
@@ -4004,35 +5521,40 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       </div>
     </section>
 
-    <section id="oauthSetupDrawer" class="drawer" aria-label="Connect Google OAuth Client">
-      <h2>Connect Google OAuth Client (Desktop App)</h2>
+    <section id="oauthSetupDrawer" class="drawer" aria-label="Configure Google Cloud Storage Backbone">
+      <h2>Google Cloud Storage (GCS) Backbone Setup</h2>
       <p>
-        Import a Google Cloud <strong>Desktop (<code>installed</code>)</strong> OAuth <code>credentials.json</code> file or enter your Client ID &amp; Client Secret below.
-        Credentials are saved strictly to <code>~/.platodoom/config.json</code> with <code>0600</code> permissions and request only the non-sensitive <code>drive.file</code> scope.
+        PLATODOOM // FILMS stores all reference media, channel packs, episodes, swap jobs, and public <code>feeds/catalog.json</code> directly in a single GCS bucket
+        (GCP Project <code>986841091516</code>). Uses Application Default Credentials (<code>gcloud auth application-default login</code>) or an optional local Service Account JSON (saved <code>0600</code>).
       </p>
+      <div id="gcsSetupStatusLine" style="margin-bottom:10px;font-family:var(--mono);font-size:11px;color:var(--text-dim);">Checking GCS configuration...</div>
       <div class="drawer-grid">
         <div>
           <div class="field">
-            <label for="credsFileInput">Upload credentials.json</label>
-            <input id="credsFileInput" type="file" accept=".json,application/json">
+            <label for="gcsBucketInput">GCS Bucket Name</label>
+            <input id="gcsBucketInput" type="text" placeholder="e.g. platodoom-films-prod" autocomplete="off">
           </div>
           <div class="field">
-            <label for="credsJsonText">Or paste credentials.json contents</label>
-            <textarea id="credsJsonText" placeholder='{{"installed":{{"client_id":"...","client_secret":"..."}}}}'></textarea>
+            <label for="gcsProjectInput">GCP Project ID</label>
+            <input id="gcsProjectInput" type="text" value="986841091516" placeholder="986841091516">
           </div>
-          <button id="importJsonBtn" class="btn-primary" type="button">Save credentials.json</button>
+          <div class="field">
+            <label for="gcsCredsPathInput">Credentials JSON Path (optional — leave blank for ADC)</label>
+            <input id="gcsCredsPathInput" type="text" placeholder="/path/to/service-account.json">
+          </div>
         </div>
         <div>
           <div class="field">
-            <label for="manualClientId">Client ID</label>
-            <input id="manualClientId" type="text" placeholder="1234567890-xxxx.apps.googleusercontent.com">
+            <label for="gcsCredsFileInput">Or upload Service Account / ADC JSON</label>
+            <input id="gcsCredsFileInput" type="file" accept=".json,application/json">
           </div>
           <div class="field">
-            <label for="manualClientSecret">Client Secret (optional for PKCE Desktop)</label>
-            <input id="manualClientSecret" type="password" placeholder="GOCSPX-...">
+            <label for="gcsCredsJsonInput">Or paste Credentials JSON</label>
+            <textarea id="gcsCredsJsonInput" placeholder='{{"type":"service_account","project_id":"986841091516",...}}'></textarea>
           </div>
-          <div style="display:flex;gap:8px;margin-top:8px;">
-            <button id="saveManualClientBtn" class="btn-primary" type="button">Save Client ID</button>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;">
+            <button id="saveGcsConfigBtn" class="btn-primary" type="button">Save GCS Config</button>
+            <button id="initGcsBucketBtn" class="btn-success" type="button">Initialize &amp; Verify Bucket</button>
             <button id="closeDrawerBtn" class="btn-ghost" type="button">Close</button>
           </div>
         </div>
@@ -4052,6 +5574,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             <button type="button" class="seg-btn" data-cat="scenes">Scenes</button>
             <button type="button" class="seg-btn" data-cat="assets">Assets</button>
             <button type="button" class="seg-btn" data-cat="videos">Videos</button>
+            <button type="button" class="seg-btn" data-cat="voices">Voices</button>
           </div>
 
           <div id="peopleOrthoControls" class="ortho-controls">
@@ -4073,7 +5596,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
                 <input id="orthoFaceInput" type="file" accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" style="max-width:190px;font-size:11px;">
               </div>
               <div class="ortho-hint">
-                Orthographic pass active: synthesizes 1 full-color <code>1024&times;1024</code> <code>#FFFFFF</code> RGB frontal portrait locally for inline approval before uploading to Drive <code>people/</code>. Raw photo is never uploaded.
+                Orthographic pass active: synthesizes 1 full-color <code>1024&times;1024</code> <code>#FFFFFF</code> RGB frontal portrait locally for inline approval before uploading to GCS <code>refs/people/</code>. Raw photo is never uploaded.
               </div>
             </div>
           </div>
@@ -4093,7 +5616,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
               <button type="button" class="sub-pill" data-sub="vehicles">vehicles/</button>
             </div>
             <div style="font-family:var(--mono);font-size:10.5px;color:var(--text-dim);">
-              Target Drive Path: <strong id="assetSubfolderTargetPath" style="color:#fde68a;">{DEFAULT_REFS_ROOT_NAME}/assets/props/</strong>
+              Target GCS Path: <strong id="assetSubfolderTargetPath" style="color:#fde68a;">refs/assets/props/</strong>
             </div>
             <div class="ortho-guard-notice">
               <span><strong>Direct Object Upload (Ortho Bypass):</strong> Human orthographic portrait synthesis is restricted strictly to <code>people/</code>. Non-people uploads skip ortho directly (API enforces HTTP 400 <code>ORTHO_FORBIDDEN_CATEGORY</code>).</span>
@@ -4109,7 +5632,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
               </svg>
             </div>
             <div class="dropzone-title" id="dropzoneTitle">Drop images here or click to browse</div>
-            <div class="dropzone-sub">Drag files into <strong id="dropzoneTargetLabel">people</strong>. Scenes, assets (<code>props/weapons/vehicles</code>), and source videos always upload directly without orthographic processing.</div>
+            <div class="dropzone-sub">Drag files into <strong id="dropzoneTargetLabel">people</strong>. Scenes, assets (<code>props/weapons/vehicles</code>), videos, and voice samples (<code>2&ndash;15s</code>) always upload directly without orthographic processing.</div>
             <input id="filePickerInput" type="file" accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" multiple style="display:none;">
           </div>
 
@@ -4135,7 +5658,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       </section>
 
       <!-- Category Library Panel -->
-      <section class="panel" aria-label="Google Drive Reference Library">
+      <section class="panel" aria-label="GCS Reference Library">
         <div class="panel-header">
           <div class="tabs" id="libraryTabs" role="tablist" aria-label="Reference Categories">
             <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="people">
@@ -4149,6 +5672,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             </button>
             <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="videos">
               Videos <span class="tab-count" id="count-videos">0</span>
+            </button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="voices">
+              Voices <span class="tab-count" id="count-voices">0</span>
             </button>
           </div>
           <button id="refreshLibraryBtn" class="btn-sm" type="button">Refresh</button>
@@ -4182,8 +5708,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             <button id="openNewChannelModalBtn" type="button" class="btn-primary btn-sm">+ New Channel</button>
           </div>
           <div class="ctrl-group">
+            <button id="wmOnDemandToggleBtn" type="button" class="btn-sm" title="Apply the 3s PLATODOOM CRT watermark on demand to videos stored in GCS">On-Demand Watermark (GCS)</button>
             <button id="kcToggleBibleBtn" type="button" class="btn-blue btn-sm">Edit Aesthetic &amp; Vibe</button>
-            <button id="kcSyncBtn" type="button" class="btn-sm">Sync Drive Pack</button>
+            <button id="kcSyncBtn" type="button" class="btn-sm">Sync GCS Pack</button>
           </div>
         </div>
 
@@ -4191,7 +5718,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           <div class="channel-id-block">
             <div class="channel-kicker">
               <span class="dot tally"></span>
-              <span id="chHeroKicker">CHANNEL PACK &middot; PLATODOOM_FILMS/channels/knightcore/channel.json</span>
+              <span id="chHeroKicker">CHANNEL PACK &middot; channels/knightcore/channel.json (GCS)</span>
             </div>
             <div class="channel-name">
               <span id="chHeroTitle">knightcore &mdash; Candid Late-Night Physical Comedy</span>
@@ -4205,7 +5732,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           <span class="meta-chip accent-green"><strong>Dialogue:</strong> OFF (Pure Foley)</span>
           <span class="meta-chip accent-blue"><strong>Music:</strong> External Bed (-13 dB &middot; non_diegetic_music: N/A)</span>
           <span class="meta-chip accent-crimson"><strong>Episode:</strong> Multi-Scenario Montage</span>
-          <span class="meta-chip"><strong>Format:</strong> 1344&times;768 &middot; 56/73/90/107/124f @ 24fps &middot; 6-Section Ref2VA</span>
+          <span class="meta-chip"><strong>Format:</strong> 768&times;1344 (9:16) &middot; 56/73/90/107/124f @ 24fps &middot; 6-Section Ref2VA</span>
         </div>
 
         <div id="chAestheticEditorDrawer" class="aesthetic-editor-drawer" aria-label="Editable Channel Aesthetic & Vibe Guide">
@@ -4243,14 +5770,15 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             <div class="toggle-card">
               <label for="chEpisodeModeToggle">Episode Mode</label>
               <select id="chEpisodeModeToggle">
+                <option value="custom_clip_builder">Custom Clip Builder (1&ndash;24 Clips)</option>
                 <option value="multi_scenario_montage" selected>Multi-Scenario Montage</option>
                 <option value="continuous_narrative">Continuous Narrative</option>
               </select>
-              <div class="toggle-hint">Montage draws 1 distinct seed per clip. Continuous builds all clips around one shared premise.</div>
+              <div class="toggle-hint">Custom Builder authors 1&ndash;24 independent clips directly. Montage draws 1 distinct seed per clip. Continuous builds around one shared premise.</div>
             </div>
           </div>
           <div class="editor-footer">
-            <span id="chSettingsPathHint" class="editor-sync-hint">POST /api/channels/knightcore/settings &rarr; ~/.platodoom/config.json + Drive channel.json</span>
+            <span id="chSettingsPathHint" class="editor-sync-hint">POST /api/channels/knightcore/settings &rarr; ~/.platodoom/config.json + GCS channel.json</span>
             <button id="chSaveSettingsBtn" type="button" class="btn-success btn-sm">Save Channel Settings &amp; Guide</button>
           </div>
         </div>
@@ -4277,8 +5805,78 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           <span><strong>Turbo Guard Active:</strong> Using <code>MiniMax_H3_Prompt_Lab_Turbo8.ipynb</code> (8-Step Turbo v1.1 LoRA). Realism LoRA is locked <strong>OFF</strong> and <code>r34l1sm</code> is automatically stripped from prompts.</span>
           <span style="font-family:var(--mono);font-weight:700;">TURBO_8STEP &middot; REALISM OFF</span>
         </div>
+
+        <div id="kcAspectRatioBar" class="ar-toggle-bar" aria-label="Video Aspect Ratio Preset">
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <span class="ctrl-label" style="margin:0;">Aspect Ratio</span>
+            <div id="kcAspectRatioGroup" class="ar-toggle-group" role="radiogroup" aria-label="Aspect Ratio">
+              <button type="button" class="ar-btn active" data-ar="9:16">9:16 Vertical (768&times;1344 &middot; Default)</button>
+              <button type="button" class="ar-btn" data-ar="16:9">16:9 Landscape (1344&times;768)</button>
+            </div>
+          </div>
+          <span id="kcAspectResBadge" class="meta-chip accent-blue">Prod: 768&times;1344 &middot; Turbo Draft: 544&times;960</span>
+        </div>
+
+        <div id="swapProfileGrid" class="profile-grid" role="radiogroup" aria-label="Character Swap Render Profile" style="display:none;">
+          <button type="button" class="profile-card active" data-swap-profile="swap_turbo_8step">
+            <div class="profile-card-head">
+              <span class="profile-card-title">8-Step FL2V Turbo (Relay 2.0 + SAM 3.1)</span>
+              <span class="profile-card-eta">~1-2m/win &middot; Default</span>
+            </div>
+            <div class="profile-card-sub">Runs <code>MiniMax_H3_Character_Swap.ipynb</code> &middot; <code>h3_character_swap_v1.5</code> @ 1.0 + <code>lightx2v/Minimax-h3-Turbo</code> FL2V Turbo @ 1.0 (<code>er_sde/normal</code>, CFG 1.0, <code>r34l1sm</code> OFF).</div>
+          </button>
+
+          <button type="button" class="profile-card" data-swap-profile="swap_hero_30step">
+            <div class="profile-card-head">
+              <span class="profile-card-title">30-Step Un-Distilled Hero (Relay 2.0 + SAM 3.1)</span>
+              <span class="profile-card-eta">~7-9m/win &middot; Zero Turbo</span>
+            </div>
+            <div class="profile-card-sub">Runs <code>MiniMax_H3_Character_Swap.ipynb</code> &middot; <code>h3_character_swap_v1.5</code> @ 1.0 ONLY (<code>res_multistep/beta</code>, CFG 1.0, 30 steps). Zero FL2V Turbo download/adapter, identical SAM 3.1 + Relay 2.0 masking.</div>
+          </button>
+        </div>
       </section>
 
+      <section id="wmOnDemandPanel" class="panel wm-ondemand-panel" aria-label="On-Demand PLATODOOM Watermark for GCS Videos">
+        <div class="panel-header">
+          <div class="panel-title-wrap">
+            <span class="panel-title">On-Demand PLATODOOM Watermark (GCS)</span>
+            <span class="panel-sub-tag">Last 3s Y-Axis CRT Glitch + Full-Frame CRT Shutdown &middot; Non-Destructive &lt;stem&gt;_watermarked.mp4</span>
+          </div>
+          <div class="ctrl-group">
+            <button id="wmRefreshVideosBtn" type="button" class="btn-xs">Refresh GCS Videos</button>
+            <button id="wmClosePanelBtn" type="button" class="btn-xs btn-ghost">Close</button>
+          </div>
+        </div>
+        <div class="panel-body">
+          <div class="wm-ondemand-row">
+            <select id="wmDriveVideoSelect" class="wm-ondemand-select" aria-label="Select GCS Video to Watermark">
+              <option value="">Loading GCS videos...</option>
+            </select>
+            <button id="wmApplyNowBtn" type="button" class="btn-primary btn-sm" disabled>Apply 3s CRT Watermark</button>
+          </div>
+          <div id="wmDriveVideoHint" style="margin-top:7px;font-family:var(--mono);font-size:10.5px;color:var(--text-dim);">
+            Streams the selected GCS video locally, applies the 3.0s centered PLATODOOM Y-axis CRT glitch &amp; shutdown + subtle CRT audio, saves <code>&lt;name&gt;_watermarked.mp4</code> in GCS (original stays untouched), and refreshes the web feed package.
+          </div>
+          <div id="wmProgressWrap" class="wm-progress-wrap">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-family:var(--mono);font-size:11px;">
+              <span id="wmProgressMsg">Preparing...</span>
+              <strong id="wmProgressPct" style="color:#fca5a5;">0%</strong>
+            </div>
+            <div class="wm-progress-track">
+              <div id="wmProgressFill" class="wm-progress-fill"></div>
+            </div>
+          </div>
+          <div id="wmResultBox" class="wm-result-box">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;font-family:var(--mono);font-size:11px;">
+              <strong id="wmResultTitle" style="color:#86efac;">Watermarked MP4 Ready</strong>
+              <a id="wmResultDriveLink" href="#" target="_blank" rel="noopener noreferrer" style="color:#93c5fd;">Open in GCS &#8599;</a>
+            </div>
+            <video id="wmResultVideo" controls playsinline preload="metadata"></video>
+          </div>
+        </div>
+      </section>
+
+      <div id="ref2vaWorkspaceBody">
       <div class="channel-grid">
         <aside class="rail-stack" aria-label="Active Channel Assets">
           <section class="panel">
@@ -4367,9 +5965,32 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           </section>
 
           <section class="panel">
+            <div class="panel-header" style="flex-wrap:nowrap;">
+              <div class="panel-title-wrap">
+                <span class="panel-title">4. Voice References</span>
+                <span class="panel-sub-tag">&lt;Audio 1..3&gt; &middot; voices/</span>
+              </div>
+              <span id="kcVoiceCountBadge" class="meta-chip accent-violet"><strong>0</strong>/3 selected</span>
+            </div>
+            <div class="panel-body">
+              <div id="kcVoiceAutoDialBanner" class="voice-auto-dial-banner">
+                <div><strong>Auto-Dialogue Active:</strong> Selecting a voice reference automatically enables spoken <code>&lt;d&gt;</code> dialogue for this episode without overwriting your channel&rsquo;s saved default.</div>
+              </div>
+              <div id="kcVoiceList" class="voice-list"></div>
+              <audio id="kcVoiceAudioPreview" controls style="display:none;width:100%;height:34px;margin-bottom:9px;"></audio>
+              <div class="mini-drop">
+                <span>Upload voice sample (2&ndash;15s &middot; .wav/.mp3/.m4a/.flac/.ogg)</span>
+                <button id="kcUploadVoiceBtn" type="button" class="btn-sm">+ Upload Voice</button>
+                <input id="kcVoiceFileInput" type="file" accept=".wav,.mp3,.m4a,.flac,.ogg,audio/wav,audio/mpeg,audio/mp4,audio/flac,audio/ogg" style="display:none;">
+              </div>
+              <div id="kcVoiceUploadStatus" style="display:none;margin-top:7px;font-family:var(--mono);font-size:10.5px;color:var(--text-dim);"></div>
+            </div>
+          </section>
+
+          <section class="panel">
             <div class="panel-header">
               <div class="panel-title-wrap">
-                <span class="panel-title">4. Music Bed</span>
+                <span class="panel-title">5. Music Bed</span>
                 <span id="kcMusicSubTag" class="panel-sub-tag">channels/knightcore/music/</span>
               </div>
               <span class="meta-chip accent-green">48 kHz Norm</span>
@@ -4403,6 +6024,73 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
               </label>
             </div>
             <div class="panel-body composer-controls">
+              <div class="workspace-mode-bar" aria-label="Episode Composer Mode">
+                <div id="kcBuilderModeGroup" class="ws-mode-group" role="tablist">
+                  <button id="kcBuilderModeCustomBtn" type="button" class="ws-mode-btn" role="tab" aria-selected="false" data-bmode="custom">Custom Clip Builder (1&ndash;24 Clips)</button>
+                  <button id="kcBuilderModeMontageBtn" type="button" class="ws-mode-btn active" role="tab" aria-selected="true" data-bmode="montage">Seed Bank Montage</button>
+                </div>
+                <span id="kcBuilderModeHint" style="font-size:11px;color:var(--text-dim);font-family:var(--mono);">Choose independent single-clip authoring or Seed Bank montage</span>
+              </div>
+
+              <div id="kcCustomClipComposer" class="custom-clip-card" style="display:none;" aria-label="Single-Clip Custom Builder">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                  <strong style="font-size:12.5px;">Author Independent Clip (1&ndash;9 Visuals, 0&ndash;3 Voices &le; 15s, &le; 12 Total)</strong>
+                  <div id="ccCapBar" class="cc-cap-bar">
+                    <span id="ccVisualCapPill" class="cc-cap-pill">Visual: 0 / 9</span>
+                    <span id="ccVoiceCapPill" class="cc-cap-pill">Voices: 0 / 3 &middot; 0.0s / 15.0s</span>
+                    <span id="ccTotalCapPill" class="cc-cap-pill">Total: 0 / 12</span>
+                  </div>
+                </div>
+
+                <div id="ccSelectedSlotsStrip" class="cc-slot-strip">
+                  <span style="font-size:11px;color:var(--text-muted);">Click GCS references below to assign <code>&lt;Subject 1..K&gt;</code> and optional <code>&lt;Voice 1..3&gt;</code> for this clip.</span>
+                </div>
+
+                <div class="cc-ref-tabs" id="ccRefPickerTabs" role="tablist">
+                  <button type="button" class="btn-xs btn-blue" data-cctab="people">People</button>
+                  <button type="button" class="btn-xs btn-ghost" data-cctab="assets">Assets</button>
+                  <button type="button" class="btn-xs btn-ghost" data-cctab="sets">Sets</button>
+                  <button type="button" class="btn-xs btn-ghost" data-cctab="voices">Voices</button>
+                  <button id="ccClearRefsBtn" type="button" class="btn-xs btn-ghost" style="margin-left:auto;">Clear Clip Refs</button>
+                </div>
+
+                <div id="ccRefPickerGrid" class="cc-ref-picker-grid"></div>
+
+                <div>
+                  <label for="ccSituationInput" class="ctrl-label" style="display:block;margin-bottom:5px;">Clip Situation (Plain English for THIS clip only)</label>
+                  <textarea
+                    id="ccSituationInput"
+                    class="premise-input"
+                    rows="3"
+                    placeholder="Describe what happens in this clip alone (e.g., <Subject 1> accidentally drops <Subject 2> into a neon puddle outside a 24-hour diner)..."
+                  ></textarea>
+                </div>
+
+                <div class="cc-controls-row">
+                  <div class="ctrl-group">
+                    <label for="ccFramesSelect" class="ctrl-label" style="margin:0;">Frames</label>
+                    <select id="ccFramesSelect" class="backend-select" aria-label="Custom Clip Frames">
+                      <option value="56">56f (2.33s)</option>
+                      <option value="73">73f (3.04s)</option>
+                      <option value="90">90f (3.75s)</option>
+                      <option value="107">107f (4.46s)</option>
+                      <option value="124" selected>124f (5.00s)</option>
+                    </select>
+                    <label for="ccCameraStyleSelect" class="ctrl-label" style="margin:0;">Camera</label>
+                    <select id="ccCameraStyleSelect" class="backend-select" aria-label="Custom Clip Camera Style">
+                      <option value="" selected>Auto</option>
+                    </select>
+                    <label class="toggle-pill" for="ccVerbatimCheck" title="Skip LLM compilation and wrap your exact situation into the 6-section Ref2VA envelope">
+                      <input id="ccVerbatimCheck" type="checkbox">
+                      <span>Verbatim (Skip LLM)</span>
+                    </label>
+                  </div>
+                  <button id="ccCompileAddBtn" type="button" class="btn-primary" disabled>Compile &amp; Add Clip</button>
+                </div>
+                <div id="ccTelemetryLine" style="font-family:var(--mono);font-size:11px;color:var(--text-dim);">Ready &middot; Local Headless agy (or Verbatim) &middot; Clips are independent with zero cross-clip carry-over.</div>
+              </div>
+
+              <div id="kcMontageComposerWrap" style="display:flex;flex-direction:column;gap:12px;">
               <div class="premise-stack">
                 <div class="premise-header-row">
                   <span id="kcPremiseLabel" class="ctrl-label">Multi-Scenario Auto-Draw (Leave Blank for N Distinct Seeds, or Uncheck for Continuous Narrative)</span>
@@ -4478,12 +6166,16 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
                     <input id="kcMultiScenarioCheck" type="checkbox" checked>
                     <span>Multi-Scenario (1 Seed/Clip)</span>
                   </label>
+                  <label id="kcWatermarkLabel" class="toggle-pill on-crimson" for="kcWatermarkCheck" title="Apply centered 3.0s PLATODOOM Y-axis CRT glitch watermark + full-frame CRT shutdown to final rendered episodes">
+                    <input id="kcWatermarkCheck" type="checkbox" checked>
+                    <span>PLATODOOM Watermark (3s CRT)</span>
+                  </label>
                   <div class="seg-inline" role="radiogroup" aria-label="Prompt-Refiner Mode">
                     <button id="kcL2OnBtn" type="button" class="seg-opt active-blue">Prompt-Refiner ON</button>
                     <button id="kcL2OffBtn" type="button" class="seg-opt">Verbatim</button>
                   </div>
                   <select id="kcBackendSelect" class="backend-select" aria-label="Compiler Backend">
-                    <option value="agy-local" selected>agy + craft-lookup (Local &middot; Default)</option>
+                    <option value="agy-local" selected>Local Headless agy (Default)</option>
                     <option value="qwen3.8-27b">qwen3.8-27b (Warm Colab Only)</option>
                   </select>
                 </div>
@@ -4491,9 +6183,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
               </div>
 
               <div id="kcCompilerTelemetry" class="compiler-telemetry">
-                <div><strong>Ready</strong> &middot; LLM Prompt-Refiner Node (<code>agy-local</code> + <code>craft-lookup</code> MCP &middot; 0 raw text dumps &middot; 0 word/shot caps)</div>
+                <div><strong>Ready</strong> &middot; Local Headless agy (Plain Ref2VA Prompt Compiler &middot; 0 word/shot caps)</div>
                 <div id="kcTermChips" class="term-chips"></div>
               </div>
+              </div><!-- /#kcMontageComposerWrap -->
             </div>
           </section>
 
@@ -4505,22 +6198,23 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
               </div>
               <span id="kcDraftHealthBadge" class="meta-chip accent-blue">6-Section Ref2VA &middot; 100% Bijection &middot; 0 Ghost Refs</span>
             </div>
+            <div id="kcColabWallClockWarn" class="cc-colab-warn" style="display:none;"></div>
             <div id="kcArcStrip" class="arc-strip"></div>
             <div id="kcFullPremiseStrip" class="full-premise-strip"></div>
             <div id="kcClipList" class="panel-body clip-list">
               <div class="empty-state">
-                <h3>Compile or Author a 3&ndash;8 Clip Ref2VA Episode</h3>
-                <p>Select cast portraits from <code>people/</code> (<code>&lt;Picture 1..K&gt;</code>), upload optional <code>assets/{{props,weapons,vehicles}}</code> or <code>sets/</code>, then click <strong>Generate</strong> to build native 6-section MiniMax-H3 <code>Ref2VA</code> clips.</p>
+                <h3>Compile or Author a 1&ndash;24 Clip Ref2VA Episode</h3>
+                <p>Use <strong>Custom Clip Builder</strong> to author 1&ndash;24 independent clips directly, or <strong>Seed Bank Montage</strong> to generate a multi-clip montage from GCS <code>refs/</code>.</p>
               </div>
             </div>
             <div class="approve-bar">
               <div class="approve-summary">
-                <strong id="kcApprovePath">PLATODOOM_FILMS/channels/knightcore/episodes/&lt;episode_id&gt;/episode.json</strong>
+                <strong id="kcApprovePath">channels/knightcore/episodes/&lt;episode_id&gt;/episode.json</strong>
                 <span id="kcApproveMeta">Profile: realism_30step (Realism LoRA @ 0.75)</span>
               </div>
               <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
                 <button id="kcResetDraftBtn" type="button" class="btn-ghost">Reset Draft</button>
-                <button id="kcPublishBtn" type="button" class="btn-success" disabled>Publish to Drive</button>
+                <button id="kcPublishBtn" type="button" class="btn-success" disabled>Publish to GCS</button>
                 <button id="kcOpenColabTabBtn" type="button" class="btn-colab" disabled>Publish &amp; Open in Colab &#8599;</button>
                 <button id="kcAutorunColabBtn" type="button" class="btn-autorun" disabled>Publish &amp; Auto-Run &#9654;</button>
               </div>
@@ -4539,8 +6233,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
               <div class="colab-runner-row">
                 <div id="kcColabStatusMessage" class="colab-runner-msg">Ready. Select a LoRA profile above and click <strong>Open in Colab &#8599;</strong> or <strong>Auto-Run &#9654;</strong> on your compiled draft or any published episode below.</div>
                 <div class="colab-runner-actions">
-                  <a id="kcColabUrlLink" href="#" target="_blank" rel="noopener noreferrer" class="btn-xs btn-colab" style="display:none;text-decoration:none;">Open Staged Notebook &#8599;</a>
-                  <a id="kcColabDriveLink" href="#" target="_blank" rel="noopener noreferrer" class="btn-xs btn-ghost" style="display:none;text-decoration:none;">Episode Folder &#8599;</a>
+                  <a id="kcColabDownloadLink" href="#" class="btn-xs btn-blue" style="display:none;text-decoration:none;" download>Download .ipynb &#8595;</a>
+                  <a id="kcColabUrlLink" href="#" target="_blank" rel="noopener noreferrer" class="btn-xs btn-colab" style="display:none;text-decoration:none;">Open Colab &#8599;</a>
+                  <a id="kcColabDriveLink" href="#" target="_blank" rel="noopener noreferrer" class="btn-xs btn-ghost" style="display:none;text-decoration:none;">GCS Folder &#8599;</a>
                   <button id="kcStopColabAutorunBtn" type="button" class="btn-xs btn-danger" style="display:none;">Stop Auto-Run</button>
                 </div>
               </div>
@@ -4550,13 +6245,270 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
           <section class="panel" aria-label="Published Channel Episodes">
             <div class="panel-header">
-              <span class="panel-title">Recent Drive Episodes</span>
-              <span id="kcEpisodesSubTag" class="panel-sub-tag">Click Open in Colab or Auto-Run on any episode</span>
+              <span class="panel-title">Recent GCS Episodes &amp; Feed Curation</span>
+              <span id="kcEpisodesSubTag" class="panel-sub-tag">Open Colab, Auto-Run, Watermark, Toggle Visibility, Edit Tags, or Delete</span>
             </div>
             <div id="kcEpisodesList" class="panel-body" style="font-size:12px;color:var(--text-dim);">No published episodes yet.</div>
           </section>
         </div>
       </div>
+      </div><!-- /#ref2vaWorkspaceBody -->
+
+      <div id="characterSwapWorkspaceBody" class="swap-workspace" aria-label="Video-to-Video Character Swap Studio">
+        <div class="swap-media-grid">
+          <section class="panel" aria-label="Source Performance Video">
+            <div class="panel-header">
+              <div class="panel-title-wrap">
+                <span class="panel-title">1. Source Performance Video</span>
+                <span class="panel-sub-tag">&lt;Video 1&gt; &middot; shared videos/ &middot; strictly 1 clip</span>
+              </div>
+              <span id="swapVideoCountBadge" class="meta-chip"><strong>0</strong> videos</span>
+            </div>
+            <div class="panel-body">
+              <div id="swapVideoDropzone" class="swap-dropzone" tabindex="0" role="button" aria-label="Upload source video">
+                <div class="swap-dropzone-title">+ Upload Source Video (.mp4 / .mov &le; 250 MiB)</div>
+                <div class="swap-dropzone-sub">Local ffprobe validation + first-frame thumbnail &middot; Synced with Reference Library &rarr; Videos</div>
+              </div>
+              <input id="swapVideoFileInput" type="file" accept=".mp4,.mov,video/mp4,video/quicktime" style="display:none;">
+              <div id="swapVideoUploadStatus" class="swap-upload-status"></div>
+              <div id="swapVideoGrid" class="swap-video-grid"></div>
+              <div id="swapVideoPreviewWrap" class="swap-preview-box">
+                <video id="swapVideoPlayer" controls playsinline preload="metadata"></video>
+                <div id="swapVideoGeometryNote" class="swap-geo-bar"></div>
+                <div id="swapLongClipWarn" class="swap-advisory-bar">
+                  <span id="swapLongClipWarnText">Long clip advisory: clips &gt; 30s span multiple H3 Relay windows.</span>
+                  <button id="swapWarnSlice5sBtn" type="button" class="btn-xs btn-amber">Use 5s Test Slice</button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="panel" aria-label="Character Reference Image">
+            <div class="panel-header">
+              <div class="panel-title-wrap">
+                <span class="panel-title">2. Character Reference</span>
+                <span class="panel-sub-tag">&lt;Picture 1&gt; &middot; shared people/ &middot; strictly 1 character</span>
+              </div>
+              <span id="swapCharCountBadge" class="meta-chip accent-blue"><strong>0</strong> people</span>
+            </div>
+            <div class="panel-body">
+              <div class="swap-gemini-opt">
+                <label for="swapCharGeminiCheck">
+                  <input id="swapCharGeminiCheck" type="checkbox">
+                  Run Gemini portrait cleanup first
+                </label>
+                <div style="display:flex;align-items:center;gap:6px;">
+                  <span style="font-family:var(--mono);font-size:10px;color:var(--text-muted);">Default: upload as-is</span>
+                  <select id="swapCharOrthoPose" style="display:none;font-family:var(--mono);font-size:10.5px;background:var(--bg-card);color:var(--text);border:1px solid var(--border-strong);border-radius:5px;padding:2px 6px;">
+                    <option value="neutral" selected>Neutral</option>
+                    <option value="apose">A-Pose</option>
+                    <option value="tpose">T-Pose</option>
+                  </select>
+                </div>
+              </div>
+              <div id="swapCharDropzone" class="swap-dropzone" tabindex="0" role="button" aria-label="Upload character reference image">
+                <div class="swap-dropzone-title">+ Upload Character Portrait or Sheet (PNG / JPEG / WebP &le; 25 MiB)</div>
+                <div id="swapCharDropzoneSub" class="swap-dropzone-sub">Uploads as-is to shared people/ (check Gemini cleanup above for messy photos)</div>
+              </div>
+              <input id="swapCharFileInput" type="file" accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" style="display:none;">
+              <div id="swapCharUploadStatus" class="swap-upload-status"></div>
+              <div id="swapOrthoInlineBox" class="swap-ortho-inline">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                  <strong style="font-size:12px;color:#bae6fd;">Gemini Portrait Cleanup Preview</strong>
+                  <span id="swapOrthoInlineDiag" style="font-family:var(--mono);font-size:10px;color:var(--text-dim);"></span>
+                </div>
+                <div class="swap-ortho-compare">
+                  <img id="swapOrthoOrigImg" alt="Original portrait">
+                  <img id="swapOrthoCleanImg" alt="Cleaned orthographic portrait">
+                </div>
+                <div style="display:flex;flex-wrap:wrap;gap:6px;justify-content:flex-end;">
+                  <button id="swapOrthoCancelBtn" type="button" class="btn-xs btn-ghost">Cancel</button>
+                  <button id="swapOrthoRetryBtn" type="button" class="btn-xs">Regenerate</button>
+                  <button id="swapOrthoApproveBtn" type="button" class="btn-xs btn-success">Approve &amp; Bind &lt;Picture 1&gt;</button>
+                </div>
+              </div>
+              <div id="swapCharGrid" class="swap-char-grid"></div>
+              <div id="swapCharBoundInfo" class="swap-geo-bar" style="margin-top:9px;"></div>
+            </div>
+          </section>
+        </div>
+
+        <section class="panel" aria-label="Character Swap Prompt and Refiner">
+          <div class="panel-header">
+            <div class="panel-title-wrap">
+              <span class="panel-title">3. Swap Prompt &amp; Character Swap Refiner</span>
+              <span id="swapPromptSubTag" class="panel-sub-tag">True Replace (Direct 1&ndash;2 Sentences &middot; ref_image_size=max) &middot; Zero r34l1sm</span>
+            </div>
+            <div class="ctrl-group">
+              <div class="seg-inline" role="radiogroup" aria-label="Swap Fidelity Mode">
+                <button id="swapStyleTrueBtn" type="button" class="seg-opt active-green" title="Native Character Swap V1.5 direct 1-2 sentence prompt + ref_image_size=max">True Replace</button>
+                <button id="swapStyleMeldBtn" type="button" class="seg-opt" title="6-section [video editing + reference generation] prompt + ref_image_size=match">Meld</button>
+              </div>
+              <div class="seg-inline" role="radiogroup" aria-label="Character Swap Prompt Mode">
+                <button id="swapRefinerOnBtn" type="button" class="seg-opt active-blue">Prompt-Refiner ON</button>
+                <button id="swapRefinerOffBtn" type="button" class="seg-opt">Verbatim</button>
+              </div>
+              <select id="swapBackendSelect" class="backend-select" aria-label="Character Swap Compiler Backend">
+                <option value="agy-local" selected>agy-local (Local · Default)</option>
+                <option value="qwen3.8-27b">qwen3.8-27b (Warm Colab Only)</option>
+              </select>
+            </div>
+          </div>
+          <div class="panel-body" style="display:flex;flex-direction:column;gap:10px;">
+            <div>
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:5px;flex-wrap:wrap;">
+                <span class="ctrl-label">Swap Instruction (Starter / Verbatim Input)</span>
+                <button id="swapCompileBtn" type="button" class="btn-primary btn-sm">Compile Swap Prompt (True Replace)</button>
+              </div>
+              <textarea id="swapInstructionInput" rows="3" style="width:100%;padding:9px 11px;background:var(--bg-inset);border:1px solid var(--border);border-radius:7px;color:var(--text);font-family:var(--sans);font-size:12.5px;" placeholder="Replace the selected person in &lt;Video 1&gt; with the character in &lt;Picture 1&gt;..."></textarea>
+            </div>
+            <div id="swapCompilerTelemetry" class="compiler-telemetry"></div>
+            <div>
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:5px;flex-wrap:wrap;">
+                <span class="ctrl-label">Editable Final Prompt Sent to Colab (Live Tag &amp; Safety Checks)</span>
+                <div id="swapPromptGuardChips" class="guard-chips"></div>
+              </div>
+              <textarea id="swapCompiledPromptInput" class="swap-prompt-textarea" aria-label="Editable Compiled Character Swap Prompt"></textarea>
+            </div>
+          </div>
+        </section>
+
+        <section class="panel" aria-label="SAM 3.1 Masking, Trim, Resolution and Execution">
+          <div class="panel-header">
+            <div class="panel-title-wrap">
+              <span class="panel-title">4. SAM 3.1 Masking, Slice &amp; Execution Controls</span>
+              <span class="panel-sub-tag">Native SAM 3.1 + H3 Relay 2.0 (Strict Upstream As-Is &middot; Source Audio Preserved)</span>
+            </div>
+            <span id="swapExecModeBadge" class="meta-chip accent-green">Full Character Swap (Hands-Free)</span>
+          </div>
+          <div class="panel-body">
+            <div class="swap-settings-grid">
+              <div class="swap-field-card">
+                <label for="swapSamTargetInput">Target Person Description (SAM 3.1)</label>
+                <input id="swapSamTargetInput" type="text" value="person" placeholder='e.g. "person" or "woman in the red jacket on the left"'>
+              </div>
+              <div class="swap-field-card">
+                <label for="swapSamSelectionSelect">Mask Selection Rule</label>
+                <div class="swap-field-row">
+                  <select id="swapSamSelectionSelect">
+                    <option value="largest" selected>largest (default)</option>
+                    <option value="index">index (explicit target #)</option>
+                  </select>
+                  <input id="swapSamIndexInput" type="number" min="0" max="32" value="0" style="width:74px;display:none;" aria-label="SAM Mask Selection Index">
+                </div>
+              </div>
+              <div class="swap-field-card">
+                <label for="swapSamExpansionInput">Mask Expansion (0&ndash;160 px)</label>
+                <input id="swapSamExpansionInput" type="number" min="0" max="160" value="64">
+              </div>
+
+              <div class="swap-field-card">
+                <label>Slice / Trim (0 = Full Video)</label>
+                <div class="swap-field-row">
+                  <input id="swapStartSecInput" type="number" min="0" step="0.5" value="0" title="Start Time (seconds)" placeholder="Start (s)">
+                  <input id="swapDurationSecInput" type="number" min="0" step="0.5" value="0" title="Duration (0 = full video)" placeholder="Dur (0=Full)">
+                  <button id="swapSlice5sBtn" type="button" class="btn-xs btn-amber" title="Test a cheap 5-second slice">Test 5s</button>
+                  <button id="swapSliceFullBtn" type="button" class="btn-xs btn-ghost" title="Swap full video">Full</button>
+                </div>
+              </div>
+              <div class="swap-field-card">
+                <label for="swapResolutionCapSelect">Resolution Cap (32px-aligned, AR preserved)</label>
+                <select id="swapResolutionCapSelect">
+                  <option value="768" selected>768p (&le; 1.0 MP &middot; Production Default)</option>
+                  <option value="480">480p (&le; 0.5 MP &middot; Fast Preview)</option>
+                </select>
+              </div>
+              <div class="swap-field-card">
+                <label for="swapSeedInput">Seed</label>
+                <div class="swap-field-row">
+                  <input id="swapSeedInput" type="number" min="0" max="2147483647" value="42">
+                  <button id="swapRandomSeedBtn" type="button" class="btn-xs">&#127922; Random</button>
+                </div>
+              </div>
+            </div>
+
+            <details class="swap-advanced-details">
+              <summary>Advanced SAM 3.1 Options (Detection / Tracking Thresholds &amp; Empty-Frame Recovery)</summary>
+              <div class="swap-settings-grid" style="margin-top:9px;">
+                <div class="swap-field-card">
+                  <label for="swapSamDetectInput">Detection Threshold (default 0.35)</label>
+                  <input id="swapSamDetectInput" type="number" min="0.05" max="0.95" step="0.05" value="0.35">
+                </div>
+                <div class="swap-field-card">
+                  <label for="swapSamTrackInput">Tracking Threshold (default 0.50)</label>
+                  <input id="swapSamTrackInput" type="number" min="0.05" max="0.95" step="0.05" value="0.50">
+                </div>
+                <div class="swap-field-card" style="justify-content:center;">
+                  <label style="display:inline-flex;align-items:center;gap:7px;cursor:pointer;text-transform:none;font-size:12px;color:var(--text);">
+                    <input id="swapSamRecoverCheck" type="checkbox" checked style="width:auto;">
+                    Recover Empty Frames (H3RelayRecoverMasks)
+                  </label>
+                </div>
+              </div>
+            </details>
+
+            <div class="swap-mask-toggle-bar">
+              <label for="swapMaskPreviewOnlyCheck">
+                <input id="swapMaskPreviewOnlyCheck" type="checkbox">
+                Mask Preview Only (Skip 44 GB Diffusion Download &mdash; Inspect SAM 3.1 Mask First)
+              </label>
+              <span style="font-family:var(--mono);font-size:10.5px;color:#bae6fd;">Unchecked = Full Character Swap + SAM Preview straight through</span>
+            </div>
+            <div class="wm-toggle-bar">
+              <label for="swapWatermarkCheck">
+                <input id="swapWatermarkCheck" type="checkbox" checked>
+                PLATODOOM Watermark (Last 3s Y-Axis CRT Glitch + Full-Frame CRT Shutdown)
+              </label>
+              <span id="swapWatermarkHint" style="font-family:var(--mono);font-size:10.5px;color:#fca5a5;">ON &middot; Applied automatically on Full Swap export</span>
+            </div>
+          </div>
+
+          <div id="swapApproveBar" class="approve-bar">
+            <div class="approve-summary">
+              <strong id="swapApprovePath">channels/character-swap/jobs/&lt;job_id&gt;/swap_job.json</strong>
+              <span id="swapApproveMeta">Bind &lt;Video 1&gt; and &lt;Picture 1&gt; above to publish or launch Colab.</span>
+            </div>
+            <div class="ctrl-group">
+              <button id="swapPublishBtn" type="button" class="btn-sm" disabled>Publish to GCS</button>
+              <button id="swapOpenColabBtn" type="button" class="btn-colab btn-sm" disabled>Publish &amp; Open in Colab &#8599;</button>
+              <button id="swapAutorunColabBtn" type="button" class="btn-autorun btn-sm" disabled>Publish &amp; Auto-Run &#9654;</button>
+            </div>
+          </div>
+        </section>
+
+        <section id="swapColabRunPanel" class="panel" aria-label="Character Swap Google Colab Runner">
+          <div class="panel-header">
+            <div class="panel-title-wrap">
+              <span class="panel-title">Google Colab Character Swap Runner</span>
+              <span id="swapColabNotebookTag" class="panel-sub-tag">MiniMax_H3_Character_Swap.ipynb (GCS Direct Staging)</span>
+            </div>
+            <span id="swapColabStateBadge" class="colab-status-pill">IDLE</span>
+          </div>
+          <div class="panel-body colab-runner-body">
+            <div class="colab-runner-row">
+              <div id="swapColabStatusMessage" class="colab-runner-msg">Ready. Bind &lt;Video 1&gt; + &lt;Picture 1&gt; and click <strong>Publish &amp; Open in Colab &#8599;</strong> or <strong>Publish &amp; Auto-Run &#9654;</strong>.</div>
+              <div class="colab-runner-actions">
+                <a id="swapColabDownloadLink" href="#" class="btn-xs btn-blue" style="display:none;text-decoration:none;" download>Download .ipynb &#8595;</a>
+                <a id="swapColabUrlLink" href="#" target="_blank" rel="noopener noreferrer" class="btn-xs btn-colab" style="display:none;text-decoration:none;">Open Colab &#8599;</a>
+                <a id="swapColabDriveLink" href="#" target="_blank" rel="noopener noreferrer" class="btn-xs btn-ghost" style="display:none;text-decoration:none;">GCS Job Folder &#8599;</a>
+                <button id="swapStopColabAutorunBtn" type="button" class="btn-xs btn-danger" style="display:none;">Stop Auto-Run</button>
+              </div>
+            </div>
+            <pre id="swapColabOutputTail" class="colab-output-tail"></pre>
+          </div>
+        </section>
+
+        <section class="panel" aria-label="Recent Character Swap Jobs">
+          <div class="panel-header">
+            <div class="panel-title-wrap">
+              <span class="panel-title">Recent Swap Jobs &amp; In-App Review</span>
+              <span id="swapJobsSubTag" class="panel-sub-tag">Built-in Video Player (HTTP 206) &middot; SAM Mask Preview &middot; Re-Run SAM &middot; Reload &amp; Tweak</span>
+            </div>
+            <button id="swapRefreshJobsBtn" type="button" class="btn-xs">Refresh Jobs</button>
+          </div>
+          <div id="swapJobsList" class="panel-body" style="font-size:12px;color:var(--text-dim);">No Character Swap jobs yet.</div>
+        </section>
+      </div><!-- /#characterSwapWorkspaceBody -->
     </section>
   </main>
 
@@ -4567,51 +6519,106 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         <button id="kcCloseNewChannelModalBtn" type="button" class="btn-xs btn-ghost" aria-label="Close Create New Channel Modal">&times;</button>
       </div>
       <div class="modal-body">
+        <div class="field">
+          <label>Channel Kind</label>
+          <div id="newChannelKindChooser" class="kind-chooser" role="radiogroup" aria-label="Channel Kind">
+            <button type="button" class="kind-opt-btn active" data-kind="ref2va">
+              <strong>Ref2VA Episode Channel</strong>
+              <span>1&ndash;24 clip Custom Builder or Seed Bank Montage, 9:16 default, 30-Step Realism / 8-Step Ref2V Turbo</span>
+            </button>
+            <button type="button" class="kind-opt-btn" data-kind="character_swap">
+              <strong>Character Swap (Video-to-Video)</strong>
+              <span>1 source video + 1 character, Character Swap LoRA V1.5 + H3 Relay 2.0 + SAM 3.1</span>
+            </button>
+          </div>
+        </div>
         <div class="modal-row-2">
           <div class="field">
             <label for="newChannelIdInput">Channel Slug (channel_id)</label>
-            <input id="newChannelIdInput" class="mono" type="text" placeholder="e.g. midnight-noir" autocomplete="off">
+            <input id="newChannelIdInput" class="mono" type="text" placeholder="e.g. midnight-noir or dance-swaps" autocomplete="off">
             <div id="newChannelIdHint" class="slug-status invalid">
               <span>Enter 2&ndash;40 lowercase letters, digits, hyphens, or underscores</span>
             </div>
           </div>
           <div class="field">
             <label for="newChannelTitleInput">Display Title</label>
-            <input id="newChannelTitleInput" type="text" placeholder="e.g. Midnight Noir — Rainy 35mm Detective Dialogues">
+            <input id="newChannelTitleInput" type="text" placeholder="e.g. Midnight Noir or Dance Character Swaps">
           </div>
         </div>
         <div class="drive-path-preview">
-          Google Drive Pack Path: <strong id="newChannelDrivePathPreview" style="color:#bae6fd;">PLATODOOM_FILMS/channels/&lt;slug&gt;/channel.json</strong>
+          GCS Channel Pack Path: <strong id="newChannelDrivePathPreview" style="color:#bae6fd;">channels/&lt;slug&gt;/channel.json</strong>
         </div>
-        <div class="field">
-          <label for="newChannelVibeInput">Channel Aesthetic &amp; Vibe Starter Guide</label>
-          <textarea id="newChannelVibeInput" rows="4" placeholder="Describe camera feel, lighting, locations, and tone for this channel's LLM Prompt-Refiner..."></textarea>
-          <div class="preset-row" id="newChannelPresets">
-            <button type="button" class="btn-xs btn-ghost" data-preset="slapstick">Preset: Candid 2000s Slapstick</button>
-            <button type="button" class="btn-xs btn-violet" data-preset="noir">Preset: Neo-Noir Dialogue</button>
-            <button type="button" class="btn-xs btn-ghost" data-preset="product">Preset: Clean Tabletop Product</button>
+
+        <div id="newChannelRef2vaFields" style="display:flex;flex-direction:column;gap:12px;">
+          <div class="field">
+            <label for="newChannelVibeInput">Channel Aesthetic &amp; Vibe Starter Guide</label>
+            <textarea id="newChannelVibeInput" rows="4" placeholder="Describe camera feel, lighting, locations, and tone for this channel's LLM Prompt-Refiner..."></textarea>
+            <div class="preset-row" id="newChannelPresets">
+              <button type="button" class="btn-xs btn-ghost" data-preset="slapstick">Preset: Candid 2000s Slapstick</button>
+              <button type="button" class="btn-xs btn-violet" data-preset="noir">Preset: Neo-Noir Dialogue</button>
+              <button type="button" class="btn-xs btn-ghost" data-preset="product">Preset: Clean Tabletop Product</button>
+            </div>
+          </div>
+          <div class="toggles-grid">
+            <div class="toggle-card">
+              <label for="newChannelDialogueSelect">Dialogue Mode</label>
+              <select id="newChannelDialogueSelect">
+                <option value="non_verbal_only" selected>OFF (Pure Foley)</option>
+                <option value="dialogue_allowed">ON (Dialogue &lt;d&gt;)</option>
+              </select>
+            </div>
+            <div class="toggle-card">
+              <label for="newChannelMusicSelect">Music Mode</label>
+              <select id="newChannelMusicSelect">
+                <option value="external_bed_only" selected>External Bed (N/A)</option>
+                <option value="native_music_allowed">Native Music ON</option>
+              </select>
+            </div>
+            <div class="toggle-card">
+              <label for="newChannelEpisodeModeSelect">Episode Mode</label>
+              <select id="newChannelEpisodeModeSelect">
+                <option value="multi_scenario_montage" selected>Multi-Scenario Montage</option>
+                <option value="continuous_narrative">Continuous Narrative</option>
+              </select>
+            </div>
           </div>
         </div>
-        <div class="toggles-grid">
-          <div class="toggle-card">
-            <label for="newChannelDialogueSelect">Dialogue Mode</label>
-            <select id="newChannelDialogueSelect">
-              <option value="non_verbal_only" selected>OFF (Pure Foley)</option>
-              <option value="dialogue_allowed">ON (Dialogue &lt;d&gt;)</option>
-            </select>
+
+        <div id="newChannelSwapFields" style="display:none;flex-direction:column;gap:12px;">
+          <div class="modal-row-2">
+            <div class="field">
+              <label for="newChannelSwapProfileSelect">Default Sticky Swap Profile</label>
+              <select id="newChannelSwapProfileSelect">
+                <option value="swap_turbo_8step" selected>8-Step FL2V Turbo (Relay 2.0 + SAM 3.1) · Default</option>
+                <option value="swap_hero_30step">30-Step Un-Distilled Hero (Relay 2.0 + SAM 3.1)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="newChannelSwapTargetInput">Default SAM 3.1 Target Description</label>
+              <input id="newChannelSwapTargetInput" type="text" value="person" placeholder="person">
+            </div>
           </div>
-          <div class="toggle-card">
-            <label for="newChannelMusicSelect">Music Mode</label>
-            <select id="newChannelMusicSelect">
-              <option value="external_bed_only" selected>External Bed (N/A)</option>
-              <option value="native_music_allowed">Native Music ON</option>
-            </select>
+          <div class="modal-row-2">
+            <div class="field">
+              <label for="newChannelSwapResSelect">Default Resolution Cap</label>
+              <select id="newChannelSwapResSelect">
+                <option value="768" selected>768p (&le; 1.0 MP · Production Default)</option>
+                <option value="480">480p (&le; 0.5 MP · Fast Preview)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="newChannelSwapStyleSelect">Default Swap Mode</label>
+              <select id="newChannelSwapStyleSelect">
+                <option value="true_replace" selected>True Replace (Direct &middot; ref_image_size=max &middot; Default)</option>
+                <option value="meld">Meld (6-Section Blended &middot; ref_image_size=match)</option>
+              </select>
+            </div>
           </div>
-          <div class="toggle-card">
-            <label for="newChannelEpisodeModeSelect">Episode Mode</label>
-            <select id="newChannelEpisodeModeSelect">
-              <option value="multi_scenario_montage" selected>Multi-Scenario Montage</option>
-              <option value="continuous_narrative">Continuous Narrative</option>
+          <div class="field">
+            <label for="newChannelSwapRefinerSelect">Default Prompt-Refiner Mode</label>
+            <select id="newChannelSwapRefinerSelect">
+              <option value="refined" selected>Prompt-Refiner ON (Default)</option>
+              <option value="verbatim">Verbatim (Pass-Through)</option>
             </select>
           </div>
         </div>
@@ -4624,9 +6631,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   </div>
 
   <footer class="footer">
-    <span>127.0.0.1:{int(port)} &middot; Loopback Isolated &middot; Scope: drive.file &middot; Spec 886 Multi-Channel Ref2VA Studio</span>
+    <span>127.0.0.1:{int(port)} &middot; Loopback Isolated &middot; Storage: Google Cloud Storage (GCS) &middot; PLATODOOM // FILMS Studio</span>
     <div style="display:flex;align-items:center;gap:12px;">
-      <span>Notebook target: <strong id="footerRootName" style="color:var(--text-dim);">{DEFAULT_REFS_ROOT_NAME}</strong>/{{people,scenes,assets/{{props,weapons,vehicles}},videos}}</span>
+      <span>GCS Bucket: <strong id="footerRootName" style="color:var(--text-dim);">gs://&lt;unset&gt;</strong>/refs/{{people,scenes,assets/{{props,weapons,vehicles}},videos,voices}}</span>
       <button id="stopServerBtn" class="btn-sm btn-ghost" type="button">Stop Server</button>
     </div>
   </footer>
@@ -4636,9 +6643,11 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   const CSRF_TOKEN = {csrf_json};
   const MAX_BYTES = {MAX_UPLOAD_FILE_BYTES};
   const MAX_VIDEO_BYTES = {MAX_VIDEO_UPLOAD_FILE_BYTES};
+  const MAX_VOICE_BYTES = {MAX_VOICE_UPLOAD_FILE_BYTES};
   const MAX_CONCURRENCY = {MAX_CONCURRENT_UPLOADS};
-  const CATEGORIES = ["people", "scenes", "assets", "videos"];
+  const CATEGORIES = ["people", "scenes", "assets", "videos", "voices"];
   const IMAGE_CATEGORIES = ["people", "scenes", "assets"];
+  const VOICE_EXTS = [".wav", ".mp3", ".m4a", ".flac", ".ogg"];
   const ASSET_SUBFOLDERS = ["props", "weapons", "vehicles"];
   const ASSET_SUBFOLDER_TO_KIND = {{ props: "prop", weapons: "weapon", vehicles: "vehicle" }};
 
@@ -4648,9 +6657,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     activeUploadSubfolder: "props",
     activeLibraryTab: "people",
     activeLibraryAssetSubfolder: "all",
-    library: {{ people: [], scenes: [], assets: [], videos: [] }},
+    library: {{ people: [], scenes: [], assets: [], videos: [], voices: [] }},
     assetSubfolders: {{ props: [], weapons: [], vehicles: [] }},
-    counts: {{ people: 0, scenes: 0, assets: 0, videos: 0, total: 0 }},
+    counts: {{ people: 0, scenes: 0, assets: 0, videos: 0, voices: 0, total: 0 }},
     queue: [],
     uploading: false,
     pendingTrashId: null,
@@ -4711,53 +6720,68 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     return payload;
   }}
 
+  function isGcsReady() {{
+    return Boolean(state.status && state.status.gcs_ready);
+  }}
+
+  function activeGcsBucketPrefix() {{
+    const b = state.status && state.status.gcs_bucket;
+    return b ? `gs://${{b}}` : "gs://<unset>";
+  }}
+
   function updateAuthUI() {{
     const st = state.status;
     if (!st) return;
-    const auth = st.auth || {{}};
-    const rootName = st.refs_root_name || "{DEFAULT_REFS_ROOT_NAME}";
-    $("refsRootInput").value = rootName;
-    $("footerRootName").textContent = rootName;
+    const gcs = st.gcs_status || {{}};
+    const bucket = st.gcs_bucket || gcs.bucket || "";
+    const project = st.gcs_project_id || gcs.project_id || "986841091516";
+    const bucketLbl = bucket ? `gs://${{bucket}}` : "gs://<unset>";
+    if ($("gcsBucketDisplay")) $("gcsBucketDisplay").textContent = bucketLbl;
+    if ($("footerRootName")) $("footerRootName").textContent = bucketLbl;
+    if ($("gcsBucketInput") && document.activeElement !== $("gcsBucketInput")) {{
+      $("gcsBucketInput").value = bucket;
+    }}
+    if ($("gcsProjectInput") && document.activeElement !== $("gcsProjectInput")) {{
+      $("gcsProjectInput").value = project;
+    }}
+    if ($("gcsCredsPathInput") && document.activeElement !== $("gcsCredsPathInput") && gcs.credentials_path) {{
+      $("gcsCredsPathInput").value = gcs.credentials_path;
+    }}
 
     const driveLink = $("openDriveLink");
-    if (st.root_web_link && auth.authenticated) {{
-      driveLink.href = st.root_web_link;
-      driveLink.style.display = "inline";
-    }} else {{
-      driveLink.style.display = "none";
+    if (driveLink) {{
+      const consoleUrl = st.gcs_console_url || st.root_web_link || "";
+      if (consoleUrl && st.gcs_ready) {{
+        driveLink.href = consoleUrl;
+        driveLink.style.display = "inline";
+      }} else {{
+        driveLink.style.display = "none";
+      }}
     }}
 
     const dot = $("authDot");
     const statusText = $("authStatusText");
-    const signInBtn = $("signInBtn");
-    const switchBtn = $("switchAccountBtn");
-    const signOutBtn = $("signOutBtn");
     const setupBtn = $("setupClientBtn");
     const drawer = $("oauthSetupDrawer");
+    const gcsLine = $("gcsSetupStatusLine");
 
-    if (auth.authenticated) {{
+    if (st.gcs_ready) {{
       dot.className = "dot online";
-      statusText.textContent = auth.user_email || "Signed in to Google Drive";
-      signInBtn.style.display = "none";
-      switchBtn.style.display = "inline-flex";
-      signOutBtn.style.display = "inline-flex";
-      setupBtn.textContent = "OAuth Client";
-      drawer.classList.remove("open");
-    }} else if (auth.oauth_client_configured) {{
-      dot.className = "dot warn";
-      statusText.textContent = "Not signed in";
-      signInBtn.style.display = "inline-flex";
-      switchBtn.style.display = "none";
-      signOutBtn.style.display = "none";
-      setupBtn.textContent = "OAuth Client";
+      statusText.textContent = `GCS Connected · ${{bucketLbl}}`;
+      if (setupBtn) setupBtn.textContent = "GCS Setup";
+      if (drawer) drawer.classList.remove("open");
+      if (gcsLine) {{
+        const corsTag = st.cors_configured ? "CORS OK" : "CORS pending";
+        gcsLine.textContent = `Connected: ${{bucketLbl}} (Project ${{project}} · Auth: ${{gcs.auth_source || "ADC"}} · ${{corsTag}})`;
+      }}
     }} else {{
       dot.className = "dot warn";
-      statusText.textContent = "OAuth client setup required";
-      signInBtn.style.display = "none";
-      switchBtn.style.display = "none";
-      signOutBtn.style.display = "none";
-      setupBtn.textContent = "Connect Google OAuth Client";
-      drawer.classList.add("open");
+      statusText.textContent = bucket ? "GCS Auth / Bucket Check Needed" : "GCS Setup Required";
+      if (setupBtn) setupBtn.textContent = "Configure GCS";
+      if (drawer) drawer.classList.add("open");
+      if (gcsLine) {{
+        gcsLine.textContent = gcs.message || "Enter your GCS bucket name (Project 986841091516) and click Save GCS Config or Initialize & Verify Bucket.";
+      }}
     }}
     updateUploadButtonState();
   }}
@@ -4776,6 +6800,22 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       gemDot.className = "dot warn";
       gemLbl.textContent = "Gemini Key (unset)";
       gemPrev.textContent = "<not set>";
+    }}
+
+    const hf = st.hf || {{}};
+    const hfDot = $("hfDot");
+    const hfLbl = $("hfBtnLabel");
+    const hfPrev = $("hfPreviewText");
+    if (hfDot && hfLbl && hfPrev) {{
+      if (hf.configured) {{
+        hfDot.className = "dot online";
+        hfLbl.textContent = `HF Key (${{hf.source || "ok"}})`;
+        hfPrev.textContent = `${{hf.masked_preview || "***"}} (${{hf.source || "config"}})`;
+      }} else {{
+        hfDot.className = "dot warn";
+        hfLbl.textContent = "HF Key (unset)";
+        hfPrev.textContent = "<not set>";
+      }}
     }}
 
     const strip = $("modesStripItems");
@@ -4798,7 +6838,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       state.status = st;
       updateAuthUI();
       updateGeminiAndModesUI();
-      if (st.auth && st.auth.authenticated) {{
+      if (st.gcs_ready) {{
         await loadLibrary();
       }} else {{
         renderLibrary();
@@ -4833,7 +6873,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   function renderAssetSubfolderFilterBar() {{
     const bar = $("assetSubfolderFilterBar");
     if (!bar) return;
-    const authed = Boolean(state.status && state.status.auth && state.status.auth.authenticated);
+    const authed = isGcsReady();
     const show = authed && state.activeLibraryTab === "assets";
     bar.classList.toggle("show", show);
     const total = (state.library.assets || []).length;
@@ -4853,19 +6893,22 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   }}
 
   async function loadLibrary() {{
-    if (!state.status || !state.status.auth || !state.status.auth.authenticated) {{
+    if (!isGcsReady()) {{
       renderLibrary();
       return;
     }}
     try {{
-      const data = await apiFetch("/api/files?include_videos=1&include_asset_subfolders=1");
-      state.library = Object.assign({{ people: [], scenes: [], assets: [], videos: [] }}, data.categories || {{}});
+      const data = await apiFetch("/api/files?include_videos=1&include_voices=1&include_asset_subfolders=1");
+      state.library = Object.assign({{ people: [], scenes: [], assets: [], videos: [], voices: [] }}, data.categories || {{}});
       state.assetSubfolders = deriveAssetSubfolders(state.library.assets, data.asset_subfolders);
-      state.counts = Object.assign({{ people: 0, scenes: 0, assets: 0, videos: 0, total: 0 }}, data.counts || {{}});
-      if (data.root_web_link && state.status) {{
-        state.status.root_web_link = data.root_web_link;
-        $("openDriveLink").href = data.root_web_link;
-        $("openDriveLink").style.display = "inline";
+      state.counts = Object.assign({{ people: 0, scenes: 0, assets: 0, videos: 0, voices: 0, total: 0 }}, data.counts || {{}});
+      if ((data.gcs_console_url || data.root_web_link) && state.status) {{
+        const linkUrl = data.gcs_console_url || data.root_web_link;
+        state.status.root_web_link = linkUrl;
+        if ($("openDriveLink")) {{
+          $("openDriveLink").href = linkUrl;
+          $("openDriveLink").style.display = "inline";
+        }}
       }}
       for (const cat of CATEGORIES) {{
         const el = $(`count-${{cat}}`);
@@ -4873,8 +6916,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }}
       renderLibrary();
     }} catch (err) {{
-      if (err.status === 401) {{
-        showAlert(err.message || "Google session expired — click Sign in with Google to reconnect.", "warn");
+      if (err.status === 401 || err.code === "GCS_AUTH_REQUIRED" || err.code === "GCS_NOT_CONFIGURED") {{
+        showAlert(err.message || "GCS credentials or bucket setup required.", "warn");
         await loadStatus();
       }} else {{
         showAlert(err.message, "error");
@@ -4885,17 +6928,17 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   function renderLibrary() {{
     const container = $("libraryContainer");
     container.textContent = "";
-    const authed = Boolean(state.status && state.status.auth && state.status.auth.authenticated);
-    const rootName = (state.status && state.status.refs_root_name) || "{DEFAULT_REFS_ROOT_NAME}";
+    const authed = isGcsReady();
+    const rootName = `${{activeGcsBucketPrefix()}}/refs`;
     renderAssetSubfolderFilterBar();
 
     if (!authed) {{
       const box = document.createElement("div");
       box.className = "empty-state";
       const h3 = document.createElement("h3");
-      h3.textContent = "Sign in with Google to browse your Reference Library";
+      h3.textContent = "Configure Google Cloud Storage (GCS) to browse your Reference Library";
       const p = document.createElement("p");
-      p.textContent = `Once connected, /films automatically provisions ${{rootName}}/people, ${{rootName}}/scenes, and ${{rootName}}/assets (plus props/, weapons/, vehicles/ on demand) in Google Drive using the non-sensitive drive.file scope.`;
+      p.textContent = `Enter your GCS bucket name (Project 986841091516) in the GCS Setup drawer above and click Save GCS Config or Initialize & Verify Bucket to provision refs/people, refs/scenes, refs/assets/{{props,weapons,vehicles}}, refs/videos, and refs/voices.`;
       box.appendChild(h3);
       box.appendChild(p);
       container.appendChild(box);
@@ -4915,7 +6958,13 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         : "";
       h3.textContent = `No files in ${{state.activeLibraryTab}}${{subSuffix}} yet`;
       const p = document.createElement("p");
-      p.textContent = `Drag PNG, JPEG, or WebP images into the uploader on the left to add them to ${{rootName}}/${{state.activeLibraryTab}}${{subSuffix}}.`;
+      if (state.activeLibraryTab === "voices") {{
+        p.textContent = `Drag .wav, .mp3, .m4a, .flac, or .ogg voice samples (2–15s, ≤ 25 MiB) into the uploader on the left to add them to ${{rootName}}/voices.`;
+      }} else if (state.activeLibraryTab === "videos") {{
+        p.textContent = `Drag .mp4 or .mov source performance videos into the uploader on the left to add them to ${{rootName}}/videos.`;
+      }} else {{
+        p.textContent = `Drag PNG, JPEG, or WebP images into the uploader on the left to add them to ${{rootName}}/${{state.activeLibraryTab}}${{subSuffix}}.`;
+      }}
       box.appendChild(h3);
       box.appendChild(p);
       container.appendChild(box);
@@ -4928,12 +6977,14 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     for (const item of items) {{
       const card = document.createElement("article");
       card.className = "ref-card";
+      const isVoiceItem = item.category === "voices" || item.media_kind === "audio";
+      const isVideoItem = item.category === "videos" || item.media_kind === "video";
       const itemSub = item.category === "assets"
         ? normalizeAssetSubfolder(item.asset_subfolder || (item.kind === "weapon" ? "weapons" : (item.kind === "vehicle" ? "vehicles" : "props")))
         : null;
       const itemKind = item.category === "assets"
         ? (item.kind || ASSET_SUBFOLDER_TO_KIND[itemSub] || "prop")
-        : null;
+        : (isVoiceItem ? "voice" : null);
 
       const thumbWrap = document.createElement("div");
       thumbWrap.className = "ref-thumb-wrap";
@@ -4943,11 +6994,46 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         kb.textContent = itemKind.toUpperCase();
         thumbWrap.appendChild(kb);
       }}
-      if (item.category === "videos" || item.media_kind === "video") {{
+      if (isVideoItem) {{
+        const vbox = document.createElement("div");
+        vbox.className = "lib-video-box";
+        if (item.media_url) {{
+          const vidEl = document.createElement("video");
+          vidEl.controls = true;
+          vidEl.playsInline = true;
+          vidEl.preload = "metadata";
+          if (item.thumbnail_url) vidEl.poster = item.thumbnail_url;
+          vidEl.src = item.media_url;
+          vbox.appendChild(vidEl);
+        }} else if (item.thumbnail_url) {{
+          const img = document.createElement("img");
+          img.src = item.thumbnail_url;
+          img.alt = item.name;
+          img.loading = "lazy";
+          vbox.appendChild(img);
+        }} else {{
+          const ph = document.createElement("div");
+          ph.className = "video-thumb-placeholder";
+          const extLbl = (item.name.split(".").pop() || "VIDEO").toUpperCase();
+          ph.textContent = `SOURCE VIDEO (${{extLbl}})`;
+          vbox.appendChild(ph);
+        }}
+        thumbWrap.appendChild(vbox);
+      }} else if (isVoiceItem) {{
         const ph = document.createElement("div");
-        ph.className = "video-thumb-placeholder";
-        const extLbl = (item.name.split(".").pop() || "VIDEO").toUpperCase();
-        ph.textContent = `SOURCE VIDEO (${{extLbl}})`;
+        ph.className = "voice-thumb-placeholder";
+        const extLbl = (item.format || item.name.split(".").pop() || "AUDIO").toUpperCase();
+        const titleDiv = document.createElement("div");
+        titleDiv.textContent = `VOICE SAMPLE (${{extLbl}})`;
+        ph.appendChild(titleDiv);
+        if (item.media_url) {{
+          const audioEl = document.createElement("audio");
+          audioEl.className = "voice-card-audio";
+          audioEl.controls = true;
+          audioEl.preload = "none";
+          audioEl.src = item.media_url;
+          ph.appendChild(audioEl);
+        }}
         thumbWrap.appendChild(ph);
       }} else {{
         const img = document.createElement("img");
@@ -4968,10 +7054,16 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       body.appendChild(nameEl);
 
       const dimStr = item.width && item.height ? `${{item.width}}x${{item.height}} · ` : "";
-      const lblStr = item.asset_label ? ` · label: ${{item.asset_label}}` : "";
+      const durStr = (isVoiceItem || isVideoItem) && Number.isFinite(Number(item.duration_sec)) ? `${{Number(item.duration_sec).toFixed(1)}}s · ` : "";
+      const vidExtra = isVideoItem
+        ? `${{item.has_audio === false ? "Silent" : (item.has_audio === true ? "Has Audio" : "")}}${{(item.estimated_window_count || item.estimated_windows) ? ` · ${{item.estimated_window_count || item.estimated_windows}}w` : ""}}`
+        : "";
+      const lblStr = item.asset_label
+        ? ` · label: ${{item.asset_label}}`
+        : (isVoiceItem ? ` · @${{String(item.name || "").replace(/\\.[^.]+$/, "")}}` : (vidExtra ? ` · ${{vidExtra}}` : ""));
       const infoEl = document.createElement("div");
       infoEl.className = "ref-info";
-      infoEl.textContent = `${{dimStr}}${{fmtBytes(item.size_bytes)}}${{lblStr}} · ${{fmtDate(item.modified_time)}}`;
+      infoEl.textContent = `${{dimStr}}${{durStr}}${{fmtBytes(item.size_bytes)}}${{lblStr}} · ${{fmtDate(item.modified_time)}}`;
       body.appendChild(infoEl);
 
       if (item.advisories && item.advisories.length) {{
@@ -4986,7 +7078,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       const actions = document.createElement("div");
       actions.className = "ref-actions";
 
-      if (item.category !== "videos") {{
+      if (!isVideoItem && !isVoiceItem) {{
         const moveSel = document.createElement("select");
         moveSel.setAttribute("aria-label", `Move ${{item.name}} to category`);
         const curKey = item.category === "assets" ? `assets:${{itemSub}}` : item.category;
@@ -5037,7 +7129,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         linkEl.target = "_blank";
         linkEl.rel = "noopener noreferrer";
         linkEl.className = "btn btn-sm btn-ghost";
-        linkEl.textContent = "Drive";
+        linkEl.textContent = "GCS ↗";
         actions.appendChild(linkEl);
       }}
 
@@ -5051,7 +7143,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           try {{
             await apiFetch(`/api/files/${{encodeURIComponent(item.id)}}`, {{ method: "DELETE" }});
             state.pendingTrashId = null;
-            showAlert(`Moved "${{item.name}}" to Google Drive Trash.`, "info");
+            showAlert(`Deleted "${{item.name}}" from GCS.`, "info");
             await loadLibrary();
           }} catch (err) {{
             showAlert(err.message, "error");
@@ -5072,7 +7164,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         const trashBtn = document.createElement("button");
         trashBtn.type = "button";
         trashBtn.className = "btn-sm btn-danger";
-        trashBtn.textContent = "Trash";
+        trashBtn.textContent = "Delete";
         trashBtn.addEventListener("click", () => {{
           state.pendingTrashId = item.id;
           renderLibrary();
@@ -5097,9 +7189,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       const s = btn.dataset.sub;
       btn.className = `sub-pill ${{s === norm ? `active-${{norm}}` : ""}}`.trim();
     }});
-    const rootName = (state.status && state.status.refs_root_name) || "{DEFAULT_REFS_ROOT_NAME}";
     const pathEl = $("assetSubfolderTargetPath");
-    if (pathEl) pathEl.textContent = `${{rootName}}/assets/${{norm}}/`;
+    if (pathEl) pathEl.textContent = `${{activeGcsBucketPrefix()}}/refs/assets/${{norm}}/`;
     if (state.activeUploadCategory === "assets") {{
       $("dropzoneTargetLabel").textContent = `assets/${{norm}}`;
       const kindWord = ASSET_SUBFOLDER_TO_KIND[norm] || "asset";
@@ -5112,6 +7203,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const isPeople = cat === "people";
     const isAssets = cat === "assets";
     const isVideo = cat === "videos";
+    const isVoice = cat === "voices";
     $("dropzoneTargetLabel").textContent = isAssets ? `assets/${{state.activeUploadSubfolder}}` : cat;
     document.querySelectorAll("#uploadCategoryGroup .seg-btn").forEach((btn) => {{
       btn.classList.toggle("active", btn.dataset.cat === cat);
@@ -5122,9 +7214,11 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     if (isAssets) setActiveAssetSubfolder(state.activeUploadSubfolder);
     $("uploadFormatHint").textContent = isVideo
       ? "MP4 · MOV ≤ 250 MiB"
-      : "PNG · JPEG · WebP ≤ 25 MiB";
+      : (isVoice ? "WAV · MP3 · M4A · FLAC · OGG · 2–15s ≤ 25 MiB" : "PNG · JPEG · WebP ≤ 25 MiB");
     if (isVideo) {{
       $("dropzoneTitle").textContent = "Drop source performance videos (.mp4 / .mov) here or click to browse";
+    }} else if (isVoice) {{
+      $("dropzoneTitle").textContent = "Drop voice samples (2–15s .wav / .mp3 / .m4a / .flac / .ogg) here or click to browse";
     }} else if (isAssets) {{
       const kindWord = ASSET_SUBFOLDER_TO_KIND[state.activeUploadSubfolder] || "asset";
       $("dropzoneTitle").textContent = `Drop ${{kindWord}} reference images here or click to browse`;
@@ -5135,7 +7229,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       "accept",
       isVideo
         ? ".mp4,.mov,video/mp4,video/quicktime"
-        : ".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp"
+        : (isVoice
+          ? ".wav,.mp3,.m4a,.flac,.ogg,audio/wav,audio/mpeg,audio/mp4,audio/flac,audio/ogg"
+          : ".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp")
     );
     if (syncLibrary) {{
       setActiveLibraryTab(cat);
@@ -5266,7 +7362,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }} catch (_err) {{}}
     state.activeOrtho = null;
     renderOrthoPreviewPanel();
-    showAlert("Cancelled orthographic preview — zero files written to Google Drive.", "info");
+    showAlert("Cancelled orthographic preview — zero files written to GCS.", "info");
   }}
 
   function addFilesToQueue(fileList) {{
@@ -5274,6 +7370,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     for (const file of files) {{
       const cat = state.activeUploadCategory;
       const isVid = cat === "videos";
+      const isVoice = cat === "voices";
       const item = {{
         id: state.nextQueueId++,
         file,
@@ -5286,6 +7383,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         conflict: false,
         width: null,
         height: null,
+        durationSec: null,
         advisories: [],
         previewUrl: null,
       }};
@@ -5301,6 +7399,35 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         }} else if (!lower.endsWith(".mp4") && !lower.endsWith(".mov")) {{
           item.status = "failed";
           item.error = "Source videos must be .mp4 or .mov.";
+        }}
+      }} else if (isVoice) {{
+        if (file.size > MAX_VOICE_BYTES) {{
+          item.status = "failed";
+          item.error = `Voice sample exceeds 25 MiB limit (${{fmtBytes(file.size)}}).`;
+        }} else if (!VOICE_EXTS.some((ext) => lower.endsWith(ext))) {{
+          item.status = "failed";
+          item.error = "Voice samples must be .wav, .mp3, .m4a, .flac, or .ogg.";
+        }} else {{
+          const audioUrl = URL.createObjectURL(file);
+          const audioProbe = new Audio();
+          audioProbe.preload = "metadata";
+          audioProbe.onloadedmetadata = () => {{
+            const dur = Number(audioProbe.duration);
+            URL.revokeObjectURL(audioUrl);
+            if (Number.isFinite(dur) && dur > 0) {{
+              item.durationSec = dur;
+              if (dur < 1.75 || dur > 15.25) {{
+                item.status = "failed";
+                item.error = `Voice sample must be 2–15 seconds for MiniMax-H3 (detected ${{dur.toFixed(2)}}s).`;
+              }}
+            }}
+            renderQueue();
+          }};
+          audioProbe.onerror = () => {{
+            URL.revokeObjectURL(audioUrl);
+            renderQueue();
+          }};
+          audioProbe.src = audioUrl;
         }}
       }} else if (file.size > MAX_BYTES) {{
         item.status = "failed";
@@ -5335,7 +7462,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   }}
 
   function updateUploadButtonState() {{
-    const authed = Boolean(state.status && state.status.auth && state.status.auth.authenticated);
+    const authed = isGcsReady();
     const pendingCount = state.queue.filter((q) => q.status === "queued").length;
     $("queueSummary").textContent = `${{state.queue.length}} file${{state.queue.length === 1 ? "" : "s"}} (${{pendingCount}} ready)`;
     const btn = $("uploadAllBtn");
@@ -5350,7 +7477,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       const row = document.createElement("div");
       row.className = "q-item";
 
-      if (q.previewUrl) {{
+      if (q.previewUrl && q.category !== "voices" && q.category !== "videos") {{
         const img = document.createElement("img");
         img.className = "q-thumb";
         img.src = q.previewUrl;
@@ -5359,7 +7486,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }} else {{
         const ph = document.createElement("div");
         ph.className = "q-thumb";
-        ph.textContent = "IMG";
+        ph.textContent = q.category === "voices" ? "AUD" : (q.category === "videos" ? "VID" : "IMG");
         row.appendChild(ph);
       }}
 
@@ -5380,9 +7507,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       meta.appendChild(top);
 
       const dim = q.width && q.height ? `${{q.width}}x${{q.height}} · ` : "";
+      const dur = Number.isFinite(Number(q.durationSec)) && q.durationSec > 0 ? `${{Number(q.durationSec).toFixed(1)}}s · ` : "";
       const sub = document.createElement("div");
       sub.className = "q-sub";
-      sub.textContent = `${{dim}}${{fmtBytes(q.size)}}`;
+      sub.textContent = `${{dim}}${{dur}}${{fmtBytes(q.size)}}`;
       meta.appendChild(sub);
 
       if (q.advisories && q.advisories.length) {{
@@ -5610,6 +7738,60 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       showAlert(err.message, "error");
     }}
   }});
+  if ($("hfKeyDrawerBtn")) {{
+    $("hfKeyDrawerBtn").addEventListener("click", () => $("hfKeyDrawer").classList.toggle("open"));
+  }}
+  if ($("closeHfDrawerBtn")) {{
+    $("closeHfDrawerBtn").addEventListener("click", () => $("hfKeyDrawer").classList.remove("open"));
+  }}
+  if ($("saveHfKeyBtn")) {{
+    $("saveHfKeyBtn").addEventListener("click", async () => {{
+      const tok = $("hfKeyInput").value.trim();
+      if (!tok) {{
+        showAlert("Enter a valid Hugging Face read token (hf_...) before saving.", "warn");
+        return;
+      }}
+      const btn = $("saveHfKeyBtn");
+      btn.disabled = true;
+      btn.textContent = "Saving...";
+      try {{
+        const res = await apiFetch("/api/config/hf-token", {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify({{ hf_token: tok }}),
+        }});
+        $("hfKeyInput").value = "";
+        $("hfKeyDrawer").classList.remove("open");
+        showAlert("Hugging Face token saved locally (0600) in ~/.platodoom/config.json. Set HF_TOKEN in Colab Secrets for headless runs.", "success");
+        await loadStatus();
+      }} catch (err) {{
+        showAlert(err.message, "error");
+      }} finally {{
+        btn.disabled = false;
+        btn.textContent = "Save HF Key";
+      }}
+    }});
+  }}
+  if ($("clearHfKeyBtn")) {{
+    $("clearHfKeyBtn").addEventListener("click", async () => {{
+      try {{
+        const res = await apiFetch("/api/config/hf-token", {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify({{ hf_token: "" }}),
+        }});
+        $("hfKeyInput").value = "";
+        if (res && (res.gcs_sync_error || res.drive_sync_error)) {{
+          showAlert(`Cleared local Hugging Face token, but GCS removal failed: ${{res.gcs_sync_error || res.drive_sync_error}}`, "warn");
+        }} else {{
+          showAlert("Cleared saved Hugging Face token locally and from GCS .secrets/.", "info");
+        }}
+        await loadStatus();
+      }} catch (err) {{
+        showAlert(err.message, "error");
+      }}
+    }});
+  }}
   $("uploadAsIsToggle").addEventListener("change", () => {{
     $("orthoOptionsBox").style.opacity = $("uploadAsIsToggle").checked ? "0.45" : "1";
   }});
@@ -5622,96 +7804,92 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }}
   }});
   $("orthoCancelBtn").addEventListener("click", cancelActiveOrtho);
-  $("setupClientBtn").addEventListener("click", () => $("oauthSetupDrawer").classList.toggle("open"));
-  $("closeDrawerBtn").addEventListener("click", () => $("oauthSetupDrawer").classList.remove("open"));
-  $("signInBtn").addEventListener("click", () => beginGoogleSignIn(false));
-  $("switchAccountBtn").addEventListener("click", async () => {{
-    try {{
-      await apiFetch("/api/auth/signout", {{ method: "POST" }});
-      await beginGoogleSignIn(true);
-    }} catch (err) {{
-      showAlert(err.message, "error");
+  if ($("setupClientBtn")) $("setupClientBtn").addEventListener("click", () => $("oauthSetupDrawer").classList.toggle("open"));
+  if ($("closeDrawerBtn")) $("closeDrawerBtn").addEventListener("click", () => $("oauthSetupDrawer").classList.remove("open"));
+  if ($("gcsCredsFileInput")) {{
+    $("gcsCredsFileInput").addEventListener("change", async (ev) => {{
+      const f = ev.target.files && ev.target.files[0];
+      if (!f) return;
+      if ($("gcsCredsJsonInput")) $("gcsCredsJsonInput").value = await f.text();
+    }});
+  }}
+
+  function buildGcsConfigPayload() {{
+    const payload = {{
+      gcs_bucket: ($("gcsBucketInput") ? $("gcsBucketInput").value.trim() : ""),
+      gcs_project_id: ($("gcsProjectInput") ? $("gcsProjectInput").value.trim() : "") || "986841091516",
+    }};
+    const rawJson = $("gcsCredsJsonInput") ? $("gcsCredsJsonInput").value.trim() : "";
+    const rawPath = $("gcsCredsPathInput") ? $("gcsCredsPathInput").value.trim() : "";
+    if (rawJson) {{
+      payload.gcs_credentials_json = rawJson;
+    }} else if ($("gcsCredsPathInput")) {{
+      payload.gcs_credentials_path = rawPath;
     }}
-  }});
-  $("signOutBtn").addEventListener("click", async () => {{
-    try {{
-      await apiFetch("/api/auth/signout", {{ method: "POST" }});
-      state.library = {{ people: [], scenes: [], assets: [], videos: [] }};
-      state.counts = {{ people: 0, scenes: 0, assets: 0, videos: 0, total: 0 }};
-      for (const cat of CATEGORIES) {{
-        const el = $(`count-${{cat}}`);
-        if (el) el.textContent = "0";
+    return payload;
+  }}
+
+  if ($("saveGcsConfigBtn")) {{
+    $("saveGcsConfigBtn").addEventListener("click", async () => {{
+      const payload = buildGcsConfigPayload();
+      if (!payload.gcs_bucket) {{
+        showAlert("Enter a GCS bucket name (e.g. platodoom-films-prod) before saving.", "warn");
+        return;
       }}
-      showAlert("Signed out of Google Drive.", "info");
-      await loadStatus();
-    }} catch (err) {{
-      showAlert(err.message, "error");
-    }}
-  }});
+      const btn = $("saveGcsConfigBtn");
+      btn.disabled = true;
+      btn.textContent = "Saving...";
+      try {{
+        const res = await apiFetch("/api/config/gcs", {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify(payload),
+        }});
+        if ($("gcsCredsJsonInput")) $("gcsCredsJsonInput").value = "";
+        if (res && res.gcs_ready) {{
+          $("oauthSetupDrawer").classList.remove("open");
+          showAlert(`Connected to gs://${{payload.gcs_bucket}} (Project ${{payload.gcs_project_id}}).`, "success");
+        }} else {{
+          showAlert((res && res.gcs_status && res.gcs_status.message) || "GCS config saved. Run Initialize & Verify Bucket or configure ADC.", "warn");
+        }}
+        await loadStatus();
+      }} catch (err) {{
+        showAlert(err.message, "error");
+      }} finally {{
+        btn.disabled = false;
+        btn.textContent = "Save GCS Config";
+      }}
+    }});
+  }}
 
-  $("credsFileInput").addEventListener("change", async (ev) => {{
-    const f = ev.target.files && ev.target.files[0];
-    if (!f) return;
-    $("credsJsonText").value = await f.text();
-  }});
-
-  $("importJsonBtn").addEventListener("click", async () => {{
-    const raw = $("credsJsonText").value.trim();
-    if (!raw) {{
-      showAlert("Select or paste a Google Cloud Desktop credentials.json first.", "warn");
-      return;
-    }}
-    try {{
-      await apiFetch("/api/oauth/client", {{
-        method: "POST",
-        headers: {{ "Content-Type": "application/json" }},
-        body: JSON.stringify({{ credentials_json: raw }}),
-      }});
-      $("credsJsonText").value = "";
-      $("oauthSetupDrawer").classList.remove("open");
-      showAlert("Desktop OAuth client saved (0600). Click Sign in with Google to connect Drive.", "success");
-      await loadStatus();
-    }} catch (err) {{
-      showAlert(err.message, "error");
-    }}
-  }});
-
-  $("saveManualClientBtn").addEventListener("click", async () => {{
-    const client_id = $("manualClientId").value.trim();
-    const client_secret = $("manualClientSecret").value.trim();
-    if (!client_id) {{
-      showAlert("Enter a non-empty Google Desktop OAuth Client ID.", "warn");
-      return;
-    }}
-    try {{
-      await apiFetch("/api/oauth/client", {{
-        method: "POST",
-        headers: {{ "Content-Type": "application/json" }},
-        body: JSON.stringify({{ client_id, client_secret }}),
-      }});
-      $("manualClientSecret").value = "";
-      $("oauthSetupDrawer").classList.remove("open");
-      showAlert("Desktop OAuth client saved (0600). Click Sign in with Google to connect Drive.", "success");
-      await loadStatus();
-    }} catch (err) {{
-      showAlert(err.message, "error");
-    }}
-  }});
-
-  $("saveRootBtn").addEventListener("click", async () => {{
-    const folderName = $("refsRootInput").value.trim();
-    try {{
-      await apiFetch("/api/config/refs-root", {{
-        method: "POST",
-        headers: {{ "Content-Type": "application/json" }},
-        body: JSON.stringify({{ refs_root_name: folderName }}),
-      }});
-      showAlert(`Updated Reference Library Root to "${{folderName}}".`, "success");
-      await loadStatus();
-    }} catch (err) {{
-      showAlert(err.message, "error");
-    }}
-  }});
+  if ($("initGcsBucketBtn")) {{
+    $("initGcsBucketBtn").addEventListener("click", async () => {{
+      const payload = buildGcsConfigPayload();
+      if (!payload.gcs_bucket) {{
+        showAlert("Enter a GCS bucket name before initializing.", "warn");
+        return;
+      }}
+      const btn = $("initGcsBucketBtn");
+      btn.disabled = true;
+      btn.textContent = "Initializing...";
+      try {{
+        const res = await apiFetch("/api/gcs/init", {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify(payload),
+        }});
+        if ($("gcsCredsJsonInput")) $("gcsCredsJsonInput").value = "";
+        $("oauthSetupDrawer").classList.remove("open");
+        showAlert(`Initialized GCS backbone gs://${{res.bucket || payload.gcs_bucket}} (CORS + catalog ready).`, "success");
+        await loadStatus();
+      }} catch (err) {{
+        showAlert(err.message, "error");
+      }} finally {{
+        btn.disabled = false;
+        btn.textContent = "Initialize & Verify Bucket";
+      }}
+    }});
+  }}
 
   document.querySelectorAll("#uploadCategoryGroup .seg-btn").forEach((btn) => {{
     btn.addEventListener("click", () => setActiveCategory(btn.dataset.cat, true));
@@ -5864,17 +8042,76 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     return Number((f / 24.0).toFixed(2));
   }}
 
+  const VOICE_LANGUAGES = [
+    "English",
+    "Spanish",
+    "French",
+    "German",
+    "Japanese",
+    "Mandarin",
+    "Korean",
+    "Italian",
+    "Portuguese",
+  ];
+
+  const SWAP_PROFILES = {{
+    swap_turbo_8step: {{
+      name: "8-Step Swap Turbo · Relay+SAM",
+      shortLabel: "8-Step Swap Turbo",
+      lora: "Swap V1.5 + FL2V Turbo",
+      loraOn: true,
+      badgeCls: "profile-turbo",
+      notebookName: "MiniMax_H3_Character_Swap.ipynb",
+      summary: "swap_turbo_8step (Swap V1.5 @ 1.0 + FL2V Turbo8 @ 1.0 · Relay 2.0 + SAM 3.1)",
+    }},
+    swap_hero_30step: {{
+      name: "30-Step Swap Hero · Relay+SAM",
+      shortLabel: "30-Step Swap Hero",
+      lora: "Swap V1.5 Only (Zero Turbo)",
+      loraOn: true,
+      badgeCls: "profile-hero",
+      notebookName: "MiniMax_H3_Character_Swap.ipynb",
+      summary: "swap_hero_30step (Swap V1.5 @ 1.0 ONLY · 30 steps · Relay 2.0 + SAM 3.1)",
+    }},
+  }};
+
+  const DEFAULT_SWAP_INSTRUCTION = "Replace the selected person in <Video 1> with the character in <Picture 1>. Keep the reference character's face, hair and clothing. Follow the source performance's pose, gaze, expression and movement. Preserve the scene and the other people.";
+
+  function normalizeSwapProfileId(rawId) {{
+    const key = String(rawId || "").trim().toLowerCase();
+    if (SWAP_PROFILES[key]) return key;
+    return "swap_turbo_8step";
+  }}
+
+  const KC_ASPECT_PRESETS = {{
+    "9:16": {{ aspect_ratio: "9:16", width: 768, height: 1344, draft_width: 544, draft_height: 960, label: "9:16 Vertical" }},
+    "16:9": {{ aspect_ratio: "16:9", width: 1344, height: 768, draft_width: 960, draft_height: 544, label: "16:9 Landscape" }},
+  }};
+
+  function normalizeAspectRatioJS(raw) {{
+    return String(raw || "").trim() === "16:9" ? "16:9" : "9:16";
+  }}
+
   const kcState = {{
     activeWorkspace: "refs",
     loaded: false,
     channelId: "knightcore",
+    channelKind: "ref2va",
+    newChannelKind: "ref2va",
     channels: [
       {{
         channel_id: "knightcore",
+        channel_kind: "ref2va",
         display_title: "knightcore — Candid Late-Night Physical Comedy",
         dialogue_mode: "non_verbal_only",
         music_mode: "external_bed_only",
         episode_mode: "multi_scenario_montage",
+        aspect_ratio: "9:16",
+      }},
+      {{
+        channel_id: "character-swap",
+        channel_kind: "character_swap",
+        display_title: "character-swap — Video-to-Video Character Swap (LoRA V1.5)",
       }},
     ],
     channelManifest: null,
@@ -5884,6 +8121,17 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     dialogueMode: "non_verbal_only",
     musicMode: "external_bed_only",
     episodeMode: "multi_scenario_montage",
+    aspectRatio: "9:16",
+    builderMode: "montage",
+    customClip: {{
+      visualRefs: [],
+      voiceRefs: [],
+      pickerTab: "people",
+      frames: 124,
+      cameraStyleId: "",
+      verbatim: false,
+      compiling: false,
+    }},
     profileId: "realism_30step",
     clipCount: 6,
     multiScenario: true,
@@ -5895,11 +8143,13 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     assetSubfolders: {{ props: [], weapons: [], vehicles: [] }},
     assetsFilter: "all",
     sets: [],
+    voices: [],
     music: [],
     episodes: [],
     selectedSubjectIds: [],
     selectedItemIds: [],
     selectedSetIds: [],
+    selectedVoices: [],
     excludedSubjectIds: [],
     excludedSetIds: [],
     excludedItemIds: [],
@@ -5915,12 +8165,70 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     selectedMusicId: null,
     draft: null,
     attachingClipIndex: null,
+    attachingVoiceClipIndex: null,
     compiling: false,
     colabLaunching: false,
     colabStatus: null,
     colabPollTimer: null,
+    watermarkEnabled: true,
     newChannelSlugTouched: false,
   }};
+
+  const wmState = {{
+    open: false,
+    videos: [],
+    loading: false,
+    activeJobId: null,
+    pollTimer: null,
+  }};
+
+  const swapState = {{
+    profileId: "swap_turbo_8step",
+    videos: [],
+    people: [],
+    jobs: [],
+    selectedVideoId: null,
+    selectedCharacterId: null,
+    swapStyle: "true_replace",
+    promptMode: "refined",
+    backend: "agy-local",
+    instruction: DEFAULT_SWAP_INSTRUCTION,
+    compiledPrompt: "",
+    samTarget: "person",
+    samSelectionRule: "largest",
+    samSelectionIndex: 0,
+    samExpansionPx: 64,
+    samDetectThreshold: 0.35,
+    samTrackThreshold: 0.50,
+    samRecoverEmpty: true,
+    startSec: 0,
+    durationSec: 0,
+    resolutionCap: "768",
+    seed: 42,
+    maskPreviewOnly: false,
+    watermarkEnabled: true,
+    channelColabUrl: null,
+    compiling: false,
+    launching: false,
+    activeOrtho: null,
+    lastJobId: "",
+  }};
+
+  function hasAnyBoundVoice() {{
+    if ((kcState.selectedVoices || []).length > 0) return true;
+    if (kcState.draft && Array.isArray(kcState.draft.clips)) {{
+      return kcState.draft.clips.some((c) => Array.isArray(c && c.voice_references) && c.voice_references.length > 0);
+    }}
+    return false;
+  }}
+
+  function effectiveKcDialogueMode(clip = null) {{
+    if (clip && Array.isArray(clip.voice_references) && clip.voice_references.length > 0) {{
+      return "dialogue_allowed";
+    }}
+    if (hasAnyBoundVoice()) return "dialogue_allowed";
+    return kcState.dialogueMode || (kcState.draft && kcState.draft.dialogue_mode) || "non_verbal_only";
+  }}
 
   function chApi(suffix = "") {{
     return `/api/channels/${{encodeURIComponent(kcState.channelId || "knightcore")}}${{suffix}}`;
@@ -5940,23 +8248,44 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }}
   }}
 
+  function syncChannelKindWorkspaceUI() {{
+    const isSwap = kcState.channelKind === "character_swap";
+    if ($("ref2vaWorkspaceBody")) $("ref2vaWorkspaceBody").style.display = isSwap ? "none" : "block";
+    if ($("characterSwapWorkspaceBody")) $("characterSwapWorkspaceBody").classList.toggle("active", isSwap);
+    if ($("kcToggleBibleBtn")) $("kcToggleBibleBtn").style.display = isSwap ? "none" : "inline-flex";
+    if ($("chAestheticEditorDrawer")) {{
+      if (isSwap) $("chAestheticEditorDrawer").classList.remove("open");
+      $("chAestheticEditorDrawer").style.display = isSwap ? "none" : "";
+    }}
+    if ($("kcProfileGrid")) $("kcProfileGrid").style.display = isSwap ? "none" : "grid";
+    if ($("kcTurboGuardNote")) {{
+      if (isSwap) $("kcTurboGuardNote").classList.remove("show");
+      $("kcTurboGuardNote").style.display = isSwap ? "none" : "";
+    }}
+    if ($("kcAspectRatioBar")) $("kcAspectRatioBar").style.display = isSwap ? "none" : "flex";
+    if ($("swapProfileGrid")) $("swapProfileGrid").style.display = isSwap ? "grid" : "none";
+  }}
+
   function renderChannelSwitcher() {{
     const sel = $("channelSwitcherSelect");
     if (!sel) return;
     const list = Array.isArray(kcState.channels) && kcState.channels.length
       ? kcState.channels.slice()
-      : [{{ channel_id: kcState.channelId || "knightcore", display_title: kcState.displayTitle || kcState.channelId }}];
+      : [{{ channel_id: kcState.channelId || "knightcore", channel_kind: kcState.channelKind || "ref2va", display_title: kcState.displayTitle || kcState.channelId }}];
     if (!list.some((c) => c.channel_id === kcState.channelId)) {{
-      list.push({{ channel_id: kcState.channelId, display_title: kcState.displayTitle || kcState.channelId }});
+      list.push({{ channel_id: kcState.channelId, channel_kind: kcState.channelKind || "ref2va", display_title: kcState.displayTitle || kcState.channelId }});
     }}
     sel.textContent = "";
     for (const ch of list) {{
       const opt = document.createElement("option");
       opt.value = ch.channel_id;
+      const kind = String(ch.channel_kind || (ch.channel_id === "character-swap" ? "character_swap" : "ref2va")).toLowerCase();
+      const kindTag = kind === "character_swap" ? "[Character Swap]" : "[Ref2VA]";
       const dt = ch.display_title || ch.channel_id;
-      opt.textContent = dt.toLowerCase().startsWith(String(ch.channel_id || "").toLowerCase())
+      const baseLbl = dt.toLowerCase().startsWith(String(ch.channel_id || "").toLowerCase())
         ? dt
         : `${{ch.channel_id}} — ${{dt}}`;
+      opt.textContent = `${{kindTag}} ${{baseLbl}}`;
       if (ch.channel_id === kcState.channelId) opt.selected = true;
       sel.appendChild(opt);
     }}
@@ -5964,23 +8293,30 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
   function renderChannelIdentityAndSettings() {{
     const cid = kcState.channelId || "knightcore";
+    const isSwap = kcState.channelKind === "character_swap";
     const title = kcState.displayTitle || cid;
-    const ver = kcState.styleBibleVersion || "5.0.0-aesthetic-profile";
+    const ver = isSwap ? "Character Swap · V1.5" : (kcState.styleBibleVersion || "5.0.0-aesthetic-profile");
     if ($("wsActiveChannelSlug")) $("wsActiveChannelSlug").textContent = cid;
     if ($("wsVersionTag")) $("wsVersionTag").textContent = ver;
-    if ($("chHeroKicker")) $("chHeroKicker").textContent = `CHANNEL PACK · PLATODOOM_FILMS/channels/${{cid}}/channel.json`;
+    if ($("chHeroKicker")) {{
+      $("chHeroKicker").textContent = isSwap
+        ? `CHARACTER SWAP CHANNEL · channels/${{cid}}/channel.json (GCS)`
+        : `CHANNEL PACK · channels/${{cid}}/channel.json (GCS)`;
+    }}
     if ($("chHeroTitle")) $("chHeroTitle").textContent = title;
     if ($("chHeroSlug")) $("chHeroSlug").textContent = cid;
-    if ($("chHeroVersion")) $("chHeroVersion").textContent = ver;
-    if ($("chSettingsPathHint")) $("chSettingsPathHint").textContent = `POST /api/channels/${{cid}}/settings → ~/.platodoom/config.json + Drive channel.json`;
+    if ($("chHeroVersion")) $("chHeroVersion").textContent = isSwap ? "V1.5 · Relay 2.0 + SAM 3.1" : ver;
+    if ($("chSettingsPathHint")) $("chSettingsPathHint").textContent = `POST /api/channels/${{cid}}/settings → ~/.platodoom/config.json + GCS channel.json`;
     if ($("kcSetsSubTag")) $("kcSetsSubTag").textContent = `0..M · channels/${{cid}}/sets/`;
     if ($("kcMusicSubTag")) $("kcMusicSubTag").textContent = `channels/${{cid}}/music/`;
 
-    if ($("chDisplayTitleInput")) $("chDisplayTitleInput").value = title;
-    if ($("chAestheticVibeInput")) $("chAestheticVibeInput").value = kcState.aestheticVibe || "";
-    if ($("chDialogueModeToggle")) $("chDialogueModeToggle").value = kcState.dialogueMode;
-    if ($("chMusicModeToggle")) $("chMusicModeToggle").value = kcState.musicMode;
-    if ($("chEpisodeModeToggle")) $("chEpisodeModeToggle").value = kcState.episodeMode;
+    if (!isSwap) {{
+      if ($("chDisplayTitleInput")) $("chDisplayTitleInput").value = title;
+      if ($("chAestheticVibeInput")) $("chAestheticVibeInput").value = kcState.aestheticVibe || "";
+      if ($("chDialogueModeToggle")) $("chDialogueModeToggle").value = kcState.dialogueMode;
+      if ($("chMusicModeToggle")) $("chMusicModeToggle").value = kcState.musicMode;
+      if ($("chEpisodeModeToggle")) $("chEpisodeModeToggle").value = kcState.episodeMode;
+    }}
 
     const strip = $("chHeroMetaStrip");
     if (strip) {{
@@ -5994,29 +8330,39 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         sp.appendChild(document.createTextNode(` ${{restTxt}}`));
         strip.appendChild(sp);
       }};
-      const dialOn = kcState.dialogueMode === "dialogue_allowed";
-      const nativeMusic = kcState.musicMode === "native_music_allowed";
-      const isMontage = kcState.episodeMode === "multi_scenario_montage";
-      addChip(
-        dialOn ? "accent-violet" : "accent-green",
-        "Dialogue:",
-        dialOn ? "ON (<d> Tags Allowed)" : "OFF (Pure Foley)"
-      );
-      addChip(
-        nativeMusic ? "accent-violet" : "accent-blue",
-        "Music:",
-        nativeMusic ? "Native Model Music Allowed" : "External Bed (-13 dB · non_diegetic_music: N/A)"
-      );
-      addChip(
-        isMontage ? "accent-crimson" : "accent-amber",
-        "Episode:",
-        isMontage ? "Multi-Scenario Montage" : "Continuous Narrative"
-      );
-      addChip("", "Format:", "1344×768 · 56/73/90/107/124f @ 24fps · 6-Section Ref2VA");
+      if (isSwap) {{
+        addChip("accent-crimson", "Adapter:", "Character Swap LoRA V1.5 (SHA-256 Verified · Zero r34l1sm)");
+        addChip("accent-blue", "Engine:", "H3 Relay 2.0 + Native SAM 3.1");
+        addChip("accent-green", "Cardinality:", "Strictly 1 Source Video + 1 Character");
+        addChip("", "Notebook:", "MiniMax_H3_Character_Swap.ipynb (Single Warm-VM Runner)");
+      }} else {{
+        const dialOn = kcState.dialogueMode === "dialogue_allowed";
+        const nativeMusic = kcState.musicMode === "native_music_allowed";
+        const isCustom = kcState.builderMode === "custom" || kcState.episodeMode === "custom_clip_builder";
+        const isMontage = kcState.episodeMode === "multi_scenario_montage";
+        const ar = normalizeAspectRatioJS(kcState.aspectRatio);
+        const arp = KC_ASPECT_PRESETS[ar];
+        addChip(
+          dialOn ? "accent-violet" : "accent-green",
+          "Dialogue:",
+          dialOn ? "ON (<d> Tags Allowed)" : "OFF (Pure Foley)"
+        );
+        addChip(
+          nativeMusic ? "accent-violet" : "accent-blue",
+          "Music:",
+          nativeMusic ? "Native Model Music Allowed" : "External Bed (-13 dB · non_diegetic_music: N/A)"
+        );
+        addChip(
+          isCustom ? "accent-blue" : (isMontage ? "accent-crimson" : "accent-amber"),
+          "Episode:",
+          isCustom ? "Custom Clip Builder (1–24 Clips)" : (isMontage ? "Multi-Scenario Montage" : "Continuous Narrative")
+        );
+        addChip("", "Format:", `${{arp.width}}×${{arp.height}} (${{ar}}) · 56/73/90/107/124f @ 24fps · 6-Section Ref2VA`);
+      }}
     }}
 
     const musicBar = $("kcMusicModeBar");
-    if (musicBar) {{
+    if (musicBar && !isSwap) {{
       if (kcState.musicMode === "native_music_allowed") {{
         musicBar.className = "music-mix-bar native-active";
         musicBar.innerHTML = `<span><strong>Native Model Music ON</strong> (External bed optional)</span><span>Cut Xfade: <strong>0.15s</strong></span>`;
@@ -6037,15 +8383,525 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }}
     for (const clip of kcState.draft.clips) {{
       if (!clip || typeof clip.prompt !== "string") continue;
+      const hasVoice = Array.isArray(clip.voice_references) && clip.voice_references.length > 0;
+      const refPrefix = hasVoice ? "[reference generation + audio reference]" : "[reference generation]";
       if (!p.loraOn) {{
-        clip.prompt = clip.prompt.replace(/\\br34l1sm\\b[\\.,:\\s]*/gi, "").trim();
+        clip.prompt = clip.prompt.replace(/\\br34l1sm\\b[\\.,:]*[ \\t]*/gi, "").trim();
       }} else if (!/\\br34l1sm\\b/i.test(clip.prompt)) {{
-        if (/^detailed_description:\\s*$/im.test(clip.prompt)) {{
-          clip.prompt = clip.prompt.replace(/(^detailed_description:\\s*\\n)/im, "$1[reference generation] r34l1sm ");
+        const sections = parseRef2vaSections(clip.prompt);
+        if (sections && typeof sections.summary === "string") {{
+          let sumBody = sections.summary.trim();
+          const bracketMatch = sumBody.match(/^(\\[reference generation[^\\]]*\\])\\s*(.*)$/is);
+          if (bracketMatch) {{
+            sumBody = `${{bracketMatch[1]}} r34l1sm ${{bracketMatch[2]}}`.trim();
+          }} else {{
+            sumBody = `${{refPrefix}} r34l1sm ${{sumBody}}`.trim();
+          }}
+          clip.prompt = [
+            `subject_definitions:\\n${{sections.subject_definitions}}`,
+            `summary:\\n${{sumBody}}`,
+            `retention_analysis:\\n${{sections.retention_analysis}}`,
+            `detailed_description:\\n${{sections.detailed_description}}`,
+            `overall_soundscape:\\n${{sections.overall_soundscape}}`,
+            `non_diegetic_music:\\n${{sections.non_diegetic_music}}`,
+          ].join("\\n\\n");
         }} else {{
-          clip.prompt = `[reference generation] r34l1sm ${{clip.prompt}}`;
+          clip.prompt = `${{refPrefix}} r34l1sm ${{clip.prompt}}`;
         }}
       }}
+    }}
+  }}
+
+  function applyKcAspectRatioUI(rawAr, updateDraftSpec = false) {{
+    const ar = normalizeAspectRatioJS(rawAr);
+    kcState.aspectRatio = ar;
+    const arp = KC_ASPECT_PRESETS[ar];
+    document.querySelectorAll("#kcAspectRatioGroup .ar-btn").forEach((btn) => {{
+      btn.classList.toggle("active", btn.dataset.ar === ar);
+    }});
+    if ($("kcAspectResBadge")) {{
+      $("kcAspectResBadge").textContent = `Prod: ${{arp.width}}×${{arp.height}} · Turbo Draft: ${{arp.draft_width}}×${{arp.draft_height}}`;
+    }}
+    if (updateDraftSpec && kcState.draft && typeof kcState.draft === "object") {{
+      kcState.draft.video_spec = Object.assign({{}}, kcState.draft.video_spec || {{}}, {{
+        aspect_ratio: ar,
+        width: arp.width,
+        height: arp.height,
+        draft_width: arp.draft_width,
+        draft_height: arp.draft_height,
+        fps: 24,
+      }});
+    }}
+    renderChannelIdentityAndSettings();
+    updateKcApproveBar();
+    if (kcState.draft) renderKcDraft();
+  }}
+
+  function setKcBuilderMode(mode, opts = {{}}) {{
+    const nextMode = mode === "custom" ? "custom" : "montage";
+    if (nextMode !== kcState.builderMode && !opts.skipConfirm && kcState.draft && Array.isArray(kcState.draft.clips) && kcState.draft.clips.length > 0) {{
+      const ok = window.confirm(`Switch to ${{nextMode === "custom" ? "Custom Clip Builder" : "Seed Bank Montage"}}? Your current draft has ${{kcState.draft.clips.length}} clip(s) — keep them or cancel to stay.`);
+      if (!ok) return;
+    }}
+    kcState.builderMode = nextMode;
+    const isCustom = nextMode === "custom";
+    if ($("kcBuilderModeCustomBtn")) {{
+      $("kcBuilderModeCustomBtn").classList.toggle("active", isCustom);
+      $("kcBuilderModeCustomBtn").setAttribute("aria-selected", String(isCustom));
+    }}
+    if ($("kcBuilderModeMontageBtn")) {{
+      $("kcBuilderModeMontageBtn").classList.toggle("active", !isCustom);
+      $("kcBuilderModeMontageBtn").setAttribute("aria-selected", String(!isCustom));
+    }}
+    if ($("kcCustomClipComposer")) $("kcCustomClipComposer").style.display = isCustom ? "flex" : "none";
+    if ($("kcMontageComposerWrap")) $("kcMontageComposerWrap").style.display = isCustom ? "none" : "flex";
+    if ($("kcModePill")) {{
+      if (isCustom) {{
+        const cnt = (kcState.draft && Array.isArray(kcState.draft.clips)) ? kcState.draft.clips.length : 0;
+        $("kcModePill").className = "meta-chip accent-blue";
+        $("kcModePill").textContent = `Custom Clip Builder · ${{cnt}}/24 Clips`;
+      }}
+    }}
+    renderChannelIdentityAndSettings();
+    updateKcComposerButtons();
+    if (isCustom) renderCustomClipComposer();
+  }}
+
+  function getCustomClipCounts() {{
+    const cc = kcState.customClip;
+    const visualCount = (cc.visualRefs || []).length;
+    const voiceCount = (cc.voiceRefs || []).length;
+    const voiceDurationSec = (cc.voiceRefs || []).reduce((acc, v) => acc + Math.max(0, Number(v.duration_sec || 0)), 0);
+    const totalCount = visualCount + voiceCount;
+    return {{
+      visualCount,
+      voiceCount,
+      voiceDurationSec,
+      totalCount,
+      visualFull: visualCount >= 9,
+      voiceFull: voiceCount >= 3 || voiceDurationSec >= 15.0,
+      totalFull: totalCount >= 12,
+    }};
+  }}
+
+  function renderCustomClipComposer() {{
+    const cc = kcState.customClip;
+    const counts = getCustomClipCounts();
+    const vPill = $("ccVisualCapPill");
+    const aPill = $("ccVoiceCapPill");
+    const tPill = $("ccTotalCapPill");
+    if (vPill) {{
+      vPill.textContent = `Visual: ${{counts.visualCount}} / 9`;
+      vPill.className = `cc-cap-pill ${{counts.visualCount > 9 ? "over-cap" : (counts.visualCount === 9 ? "at-cap" : "")}}`.trim();
+    }}
+    if (aPill) {{
+      aPill.textContent = `Voices: ${{counts.voiceCount}} / 3 · ${{counts.voiceDurationSec.toFixed(1)}}s / 15.0s`;
+      aPill.className = `cc-cap-pill ${{(counts.voiceCount > 3 || counts.voiceDurationSec > 15.25) ? "over-cap" : (counts.voiceFull ? "at-cap" : "")}}`.trim();
+    }}
+    if (tPill) {{
+      tPill.textContent = `Total: ${{counts.totalCount}} / 12`;
+      tPill.className = `cc-cap-pill ${{counts.totalCount > 12 ? "over-cap" : (counts.totalCount === 12 ? "at-cap" : "")}}`.trim();
+    }}
+
+    const strip = $("ccSelectedSlotsStrip");
+    if (strip) {{
+      strip.textContent = "";
+      if (!cc.visualRefs.length && !cc.voiceRefs.length) {{
+        const hint = document.createElement("span");
+        hint.style.cssText = "font-size:11px;color:var(--text-muted);";
+        hint.textContent = "Click GCS references below to assign <Subject 1..K> (1–9 visuals) and optional <Voice 1..3> for this clip.";
+        strip.appendChild(hint);
+      }} else {{
+        cc.visualRefs.forEach((vr, idx) => {{
+          const pill = document.createElement("span");
+          pill.className = `ref-pill ${{vr.kind || "person"}}`;
+          const st = document.createElement("strong");
+          st.textContent = `<Subject ${{idx + 1}}>`;
+          pill.appendChild(st);
+          pill.appendChild(document.createTextNode(` ${{vr.name || vr.label || ""}}`));
+          const rm = document.createElement("button");
+          rm.type = "button";
+          rm.className = "ref-pill-rm";
+          rm.textContent = "×";
+          rm.title = "Remove visual reference";
+          rm.addEventListener("click", () => {{
+            cc.visualRefs = cc.visualRefs.filter((_, j) => j !== idx);
+            renderCustomClipComposer();
+          }});
+          pill.appendChild(rm);
+          strip.appendChild(pill);
+        }});
+        cc.voiceRefs.forEach((ar, idx) => {{
+          const pill = document.createElement("span");
+          pill.className = "ref-pill voice";
+          const st = document.createElement("strong");
+          st.textContent = `<Voice ${{idx + 1}}>`;
+          pill.appendChild(st);
+          const durStr = ar.duration_sec ? ` (${{Number(ar.duration_sec).toFixed(1)}}s)` : "";
+          pill.appendChild(document.createTextNode(` ${{ar.name || ar.voice_label || ""}}${{durStr}}`));
+          const rm = document.createElement("button");
+          rm.type = "button";
+          rm.className = "ref-pill-rm";
+          rm.textContent = "×";
+          rm.title = "Remove voice reference";
+          rm.addEventListener("click", () => {{
+            cc.voiceRefs = cc.voiceRefs.filter((_, j) => j !== idx);
+            renderCustomClipComposer();
+          }});
+          pill.appendChild(rm);
+          strip.appendChild(pill);
+        }});
+      }}
+    }}
+
+    // Sync camera style dropdown from channel manifest
+    const camSel = $("ccCameraStyleSelect");
+    if (camSel) {{
+      const prevCam = cc.cameraStyleId || "";
+      const styles = (kcState.channelManifest && Array.isArray(kcState.channelManifest.camera_styles))
+        ? kcState.channelManifest.camera_styles
+        : [];
+      camSel.textContent = "";
+      const autoOpt = document.createElement("option");
+      autoOpt.value = "";
+      autoOpt.textContent = "Auto";
+      camSel.appendChild(autoOpt);
+      for (const st of styles) {{
+        const sid = typeof st === "string" ? st : (st.id || st.name || "");
+        const slbl = typeof st === "string" ? st : (st.label || st.name || st.id || "");
+        if (!sid) continue;
+        const opt = document.createElement("option");
+        opt.value = sid;
+        opt.textContent = slbl;
+        if (sid === prevCam) opt.selected = true;
+        camSel.appendChild(opt);
+      }}
+    }}
+
+    // Render picker tabs & chips
+    document.querySelectorAll("#ccRefPickerTabs button[data-cctab]").forEach((btn) => {{
+      const active = (btn.dataset.cctab || "people") === cc.pickerTab;
+      btn.className = active ? "btn-xs btn-blue" : "btn-xs btn-ghost";
+    }});
+
+    const grid = $("ccRefPickerGrid");
+    if (grid) {{
+      grid.textContent = "";
+      const tab = cc.pickerTab || "people";
+      let items = [];
+      if (tab === "people") items = (kcState.people || []).map((x) => Object.assign({{}}, x, {{ _ccKind: "person", _ccCat: "people" }}));
+      else if (tab === "assets") items = (kcState.assets || []).map((x) => Object.assign({{}}, x, {{ _ccKind: x.kind || "prop", _ccCat: "assets" }}));
+      else if (tab === "sets") items = (kcState.sets || []).map((x) => Object.assign({{}}, x, {{ _ccKind: "set", _ccCat: "sets" }}));
+      else if (tab === "voices") items = (kcState.voices || []).map((x) => Object.assign({{}}, x, {{ _ccKind: "voice", _ccCat: "voices" }}));
+
+      if (!items.length) {{
+        const empty = document.createElement("span");
+        empty.style.cssText = "font-size:11px;color:var(--text-muted);padding:4px;";
+        empty.textContent = `No GCS ${{tab}} available yet. Upload in Reference Library or channel rail.`;
+        grid.appendChild(empty);
+      }} else {{
+        const selVisIds = new Set(cc.visualRefs.map((x) => x.id));
+        const selVoiceIds = new Set(cc.voiceRefs.map((x) => x.id));
+        for (const it of items) {{
+          const isVoice = tab === "voices";
+          const already = isVoice ? selVoiceIds.has(it.id) : selVisIds.has(it.id);
+          const itemDur = Math.max(0, Number(it.duration_sec || 0));
+          const voiceWouldExceedDur = isVoice && !already && (counts.voiceDurationSec + itemDur > 15.25);
+          const disabled = already
+            ? false
+            : (isVoice
+              ? (counts.voiceFull || counts.totalFull || voiceWouldExceedDur)
+              : (counts.visualFull || counts.totalFull));
+          const chip = document.createElement("button");
+          chip.type = "button";
+          chip.className = `cc-ref-chip ${{already ? "selected" : ""}}`.trim();
+          chip.disabled = disabled;
+          if (disabled && voiceWouldExceedDur) {{
+            chip.title = `Adding this voice (${{itemDur.toFixed(1)}}s) exceeds the 15.0s total voice budget.`;
+          }} else if (disabled) {{
+            chip.title = isVoice ? "Voice or combined 12-reference cap reached." : "Visual (9) or combined (12) reference cap reached.";
+          }}
+          if (!isVoice && it.thumbnail_url) {{
+            const img = document.createElement("img");
+            img.src = it.thumbnail_url;
+            img.alt = it.name || "";
+            chip.appendChild(img);
+          }}
+          const lblSpan = document.createElement("span");
+          const durSuffix = isVoice && itemDur > 0 ? ` · ${{itemDur.toFixed(1)}}s` : "";
+          lblSpan.textContent = `${{already ? "✓ " : "+ "}}${{it.name || it.label || it.id}}${{durSuffix}}`;
+          chip.appendChild(lblSpan);
+          chip.addEventListener("click", () => {{
+            if (isVoice) {{
+              if (already) {{
+                cc.voiceRefs = cc.voiceRefs.filter((x) => x.id !== it.id);
+              }} else {{
+                cc.voiceRefs = cc.voiceRefs.concat([{{
+                  id: it.id,
+                  name: it.name,
+                  object_path: it.object_path || "",
+                  gcs_uri: it.gcs_uri || "",
+                  generation: it.generation || "",
+                  drive_file_id: it.id,
+                  drive_name: it.name,
+                  drive_rel_path: it.object_path || it.drive_rel_path || "",
+                  voice_label: it.voice_label || String(it.name || "voice").replace(/\\.[^.]+$/, "").replace(/[_-]+/g, " "),
+                  duration_sec: it.duration_sec || null,
+                  language: "English",
+                  target_role: "narrator",
+                }}]);
+              }}
+            }} else {{
+              if (already) {{
+                cc.visualRefs = cc.visualRefs.filter((x) => x.id !== it.id);
+              }} else {{
+                cc.visualRefs = cc.visualRefs.concat([{{
+                  id: it.id,
+                  name: it.name,
+                  label: it.asset_label || it.label || String(it.name || "").replace(/\\.[^.]+$/, "").replace(/[_-]+/g, " "),
+                  kind: it._ccKind || "person",
+                  category: it._ccCat || "people",
+                  asset_subfolder: it.asset_subfolder || null,
+                  object_path: it.object_path || "",
+                  gcs_uri: it.gcs_uri || "",
+                  generation: it.generation || "",
+                  drive_file_id: it.id,
+                  drive_name: it.name,
+                  drive_rel_path: it.object_path || it.drive_rel_path || "",
+                  size_bytes: it.size_bytes || 0,
+                }}]);
+              }}
+            }}
+            renderCustomClipComposer();
+          }});
+          grid.appendChild(chip);
+        }}
+      }}
+    }}
+
+    const sitText = ($("ccSituationInput") ? $("ccSituationInput").value : "").trim();
+    const curDraftLen = (kcState.draft && Array.isArray(kcState.draft.clips)) ? kcState.draft.clips.length : 0;
+    const addBtn = $("ccCompileAddBtn");
+    if (addBtn) {{
+      const atMaxClips = curDraftLen >= 24;
+      addBtn.disabled = cc.compiling || counts.visualCount < 1 || !sitText || atMaxClips;
+      addBtn.textContent = cc.compiling
+        ? "Compiling Clip..."
+        : (atMaxClips ? "Max 24 Clips Reached" : (cc.verbatim ? `Add Verbatim Clip #${{curDraftLen + 1}}` : `Compile & Add Clip #${{curDraftLen + 1}}`));
+    }}
+  }}
+
+  function reindexKcDraftClips() {{
+    if (!kcState.draft || !Array.isArray(kcState.draft.clips)) return;
+    kcState.draft.clips.forEach((clip, idx) => {{
+      clip.clip_index = idx + 1;
+      clip.clip_id = `clip_${{String(idx + 1).padStart(2, "0")}}`;
+    }});
+    kcState.draft.clip_count = kcState.draft.clips.length;
+    if ($("kcModePill") && kcState.builderMode === "custom") {{
+      $("kcModePill").textContent = `Custom Clip Builder · ${{kcState.draft.clips.length}}/24 Clips`;
+    }}
+  }}
+
+  function moveKcDraftClip(idx, delta) {{
+    if (!kcState.draft || !Array.isArray(kcState.draft.clips)) return;
+    const target = idx + delta;
+    if (target < 0 || target >= kcState.draft.clips.length) return;
+    const arr = kcState.draft.clips;
+    const tmp = arr[idx];
+    arr[idx] = arr[target];
+    arr[target] = tmp;
+    reindexKcDraftClips();
+    renderKcDraft();
+  }}
+
+  function syncKcDraftAssetsAndMusic() {{
+    if (!kcState.draft || !Array.isArray(kcState.draft.clips)) return;
+    const mObj = (kcState.music || []).find((m) => m.id === kcState.selectedMusicId) || null;
+    const musicPayload = mObj ? {{
+      id: mObj.id,
+      name: mObj.name,
+      object_path: mObj.object_path || "",
+      gcs_uri: mObj.gcs_uri || "",
+      generation: mObj.generation || "",
+      drive_file_id: mObj.id,
+      drive_name: mObj.name,
+      drive_rel_path: mObj.object_path || mObj.drive_rel_path || "",
+    }} : null;
+    if (!kcState.draft.assets || typeof kcState.draft.assets !== "object") {{
+      kcState.draft.assets = {{ subjects: [], items: [], sets: [], voices: [], music: musicPayload }};
+    }} else {{
+      kcState.draft.assets.music = musicPayload;
+    }}
+    if (kcState.draft.episode_mode === "custom_clip_builder") {{
+      const seenSubj = new Set();
+      const seenItem = new Set();
+      const seenSet = new Set();
+      const seenVoice = new Set();
+      const subjects = [];
+      const items = [];
+      const sets = [];
+      const voices = [];
+      for (const clip of kcState.draft.clips) {{
+        for (const r of (clip && Array.isArray(clip.references) ? clip.references : [])) {{
+          const key = r.object_path || r.id || r.name;
+          if (!key) continue;
+          const k = String(r.kind || "person").toLowerCase();
+          if (k === "person") {{
+            if (!seenSubj.has(key)) {{ seenSubj.add(key); subjects.push(r); }}
+          }} else if (k === "set") {{
+            if (!seenSet.has(key)) {{ seenSet.add(key); sets.push(r); }}
+          }} else {{
+            if (!seenItem.has(key)) {{ seenItem.add(key); items.push(r); }}
+          }}
+        }}
+        for (const vr of (clip && Array.isArray(clip.voice_references) ? clip.voice_references : [])) {{
+          const vkey = vr.object_path || vr.id || vr.name;
+          if (!vkey || seenVoice.has(vkey)) continue;
+          seenVoice.add(vkey);
+          voices.push(vr);
+        }}
+      }}
+      kcState.draft.assets.subjects = subjects;
+      kcState.draft.assets.items = items;
+      kcState.draft.assets.sets = sets;
+      kcState.draft.assets.voices = voices;
+    }}
+  }}
+
+  function removeKcDraftClip(idx) {{
+    if (!kcState.draft || !Array.isArray(kcState.draft.clips)) return;
+    kcState.draft.clips.splice(idx, 1);
+    if (!kcState.draft.clips.length) {{
+      kcState.draft = null;
+    }} else {{
+      reindexKcDraftClips();
+      syncKcDraftAssetsAndMusic();
+    }}
+    renderKcDraft();
+    if (kcState.builderMode === "custom") renderCustomClipComposer();
+  }}
+
+  async function compileAndAddCustomClip() {{
+    const cc = kcState.customClip;
+    const counts = getCustomClipCounts();
+    const sitText = ($("ccSituationInput") ? $("ccSituationInput").value : "").trim();
+    if (counts.visualCount < 1) {{
+      showAlert("Select at least 1 visual reference before compiling a clip.", "error");
+      return;
+    }}
+    if (!sitText) {{
+      showAlert("Describe the clip situation in plain English before compiling.", "error");
+      return;
+    }}
+    const existingClips = (kcState.draft && Array.isArray(kcState.draft.clips)) ? kcState.draft.clips : [];
+    if (existingClips.length >= 24) {{
+      showAlert("Maximum 24 clips per episode reached.", "error");
+      return;
+    }}
+    const nextIdx = existingClips.length + 1;
+    const tel = $("ccTelemetryLine");
+    cc.compiling = true;
+    renderCustomClipComposer();
+    if (tel) {{
+      tel.textContent = cc.verbatim
+        ? `Building Verbatim Clip #${{nextIdx}}...`
+        : `Compiling Clip #${{nextIdx}} via Local Headless agy (${{counts.visualCount}} visual, ${{counts.voiceCount}} voice)...`;
+    }}
+    try {{
+      const res = await apiFetch(chApi("/clips/compile"), {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{
+          visual_references: cc.visualRefs,
+          voice_references: cc.voiceRefs,
+          situation: sitText,
+          verbatim: Boolean(cc.verbatim),
+          num_frames: Number(cc.frames || 124),
+          camera_style_id: cc.cameraStyleId || null,
+          render_profile: kcState.profileId,
+          dialogue_mode: cc.voiceRefs.length > 0 ? "dialogue_allowed" : kcState.dialogueMode,
+          music_mode: kcState.musicMode,
+          clip_index: nextIdx,
+          compiler_backend: kcState.backend || "agy-local",
+        }}),
+      }});
+      const compiledClip = res && res.clip;
+      if (!compiledClip) throw new Error("Server returned no compiled clip.");
+      const ar = normalizeAspectRatioJS(kcState.aspectRatio);
+      const arp = KC_ASPECT_PRESETS[ar];
+      const p = KC_PROFILES[kcState.profileId] || KC_PROFILES.realism_30step;
+      if (!kcState.draft || !Array.isArray(kcState.draft.clips)) {{
+        const ts = new Date().toISOString().replace(/[-:TZ.]/g, "").slice(0, 14);
+        const mObj = (kcState.music || []).find((m) => m.id === kcState.selectedMusicId) || null;
+        kcState.draft = {{
+          episode_id: `ep_${{ts}}`,
+          channel_id: kcState.channelId || "knightcore",
+          episode_mode: "custom_clip_builder",
+          dialogue_mode: cc.voiceRefs.length > 0 ? "dialogue_allowed" : kcState.dialogueMode,
+          music_mode: kcState.musicMode,
+          watermark_enabled: Boolean(kcState.watermarkEnabled),
+          post_processing: {{ watermark: {{ enabled: Boolean(kcState.watermarkEnabled), duration_sec: 3.0 }} }},
+          render_profile: {{
+            profile_id: kcState.profileId,
+            use_realism_lora: p.loraOn,
+            notebook_name: p.notebookName,
+          }},
+          video_spec: {{
+            aspect_ratio: ar,
+            width: arp.width,
+            height: arp.height,
+            draft_width: arp.draft_width,
+            draft_height: arp.draft_height,
+            fps: 24,
+          }},
+          assets: {{
+            subjects: [],
+            items: [],
+            sets: [],
+            voices: [],
+            music: mObj ? {{
+              id: mObj.id,
+              name: mObj.name,
+              object_path: mObj.object_path || "",
+              gcs_uri: mObj.gcs_uri || "",
+              generation: mObj.generation || "",
+              drive_file_id: mObj.id,
+              drive_name: mObj.name,
+              drive_rel_path: mObj.object_path || mObj.drive_rel_path || "",
+            }} : null,
+          }},
+          clips: [],
+          clip_count: 0,
+        }};
+      }} else {{
+        kcState.draft.episode_mode = "custom_clip_builder";
+        if (cc.voiceRefs.length > 0) kcState.draft.dialogue_mode = "dialogue_allowed";
+      }}
+      kcState.draft.clips.push(compiledClip);
+      reindexKcDraftClips();
+      syncKcDraftAssetsAndMusic();
+      // Reset single-clip composer cleanly — ZERO cross-clip carry-over!
+      cc.visualRefs = [];
+      cc.voiceRefs = [];
+      if ($("ccSituationInput")) $("ccSituationInput").value = "";
+      if (tel) {{
+        const ct = res.compiler_telemetry || {{}};
+        const ms = Number(res.latency_ms ?? res.compile_ms ?? ct.latency_ms ?? 0);
+        const isVerb = Boolean(res.verbatim ?? ct.verbatim ?? cc.verbatim);
+        const bName = res.compiler_backend || ct.backend || "agy-local";
+        const modeTxt = isVerb ? `Verbatim (${{ms.toFixed(0)}} ms)` : `${{bName}} (${{(ms / 1000).toFixed(1)}}s)`;
+        tel.textContent = `Added Clip #${{kcState.draft.clips.length}} via ${{modeTxt}} · Composer reset cleanly for next independent clip.`;
+      }}
+      renderKcDraft();
+      renderCustomClipComposer();
+      showAlert(`Added Clip #${{kcState.draft.clips.length}} to custom episode draft.`, "success");
+    }} catch (err) {{
+      if (tel) tel.textContent = `Error (${{err.code || "COMPILE_ERROR"}}): ${{err.message}}`;
+      showAlert(err.message || "Failed to compile custom clip.", "error");
+    }} finally {{
+      cc.compiling = false;
+      renderCustomClipComposer();
     }}
   }}
 
@@ -6072,6 +8928,28 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     if (kcState.draft) renderKcDraft();
   }}
 
+  function applySwapProfileUI(profileId) {{
+    const pid = normalizeSwapProfileId(profileId);
+    swapState.profileId = pid;
+    const p = SWAP_PROFILES[pid] || SWAP_PROFILES.swap_turbo_8step;
+    document.querySelectorAll("#swapProfileGrid .profile-card").forEach((c) => {{
+      c.classList.toggle("active", c.dataset.swapProfile === pid);
+    }});
+    const badge = $("stickyBadgeTop");
+    if (badge) badge.className = `sticky-profile-badge ${{p.badgeCls}}`;
+    if ($("stickyBadgeName")) $("stickyBadgeName").textContent = p.name;
+    const loraEl = $("stickyBadgeLora");
+    if (loraEl) {{
+      loraEl.textContent = p.lora;
+      loraEl.className = `sticky-lora ${{pid === "swap_hero_30step" ? "on" : "off"}}`;
+    }}
+    if ($("swapColabNotebookTag") && (!kcState.colabStatus || !kcState.colabStatus.active)) {{
+      $("swapColabNotebookTag").textContent = `${{p.notebookName}} (Single Live Warm-VM Notebook)`;
+    }}
+    if (typeof updateSwapGeometryAndAdvisory === "function") updateSwapGeometryAndAdvisory();
+    if (typeof updateSwapApproveBar === "function") updateSwapApproveBar();
+  }}
+
   function renderKcKnightCountBtns() {{
     document.querySelectorAll("#kcKnightCountGroup .seg-opt").forEach((btn) => {{
       btn.classList.toggle("active", Number(btn.dataset.kcount) === kcState.targetKnightCount);
@@ -6093,10 +8971,16 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     if (multiCb) multiCb.checked = kcState.multiScenario;
     if (multiLbl) multiLbl.classList.toggle("on-crimson", kcState.multiScenario);
     if ($("chEpisodeModeToggle")) {{
-      $("chEpisodeModeToggle").value = kcState.multiScenario ? "multi_scenario_montage" : "continuous_narrative";
+      $("chEpisodeModeToggle").value = kcState.builderMode === "custom"
+        ? "custom_clip_builder"
+        : (kcState.multiScenario ? "multi_scenario_montage" : "continuous_narrative");
     }}
     if (modePill) {{
-      if (kcState.multiScenario) {{
+      if (kcState.builderMode === "custom") {{
+        const cnt = (kcState.draft && Array.isArray(kcState.draft.clips)) ? kcState.draft.clips.length : 0;
+        modePill.className = "meta-chip accent-blue";
+        modePill.textContent = `Custom Clip Builder · ${{cnt}}/24 Clips`;
+      }} else if (kcState.multiScenario) {{
         modePill.className = "meta-chip accent-crimson";
         modePill.textContent = `Multi-Scenario Montage · ${{kcState.clipCount}} Clips`;
       }} else {{
@@ -6121,13 +9005,27 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const p = KC_PROFILES[kcState.profileId] || KC_PROFILES.realism_30step;
     const cid = kcState.channelId || "knightcore";
     const epId = (kcState.draft && kcState.draft.episode_id) || "<episode_id>";
-    $("kcApprovePath").textContent = `PLATODOOM_FILMS/channels/${{cid}}/episodes/${{epId}}/episode.json`;
+    $("kcApprovePath").textContent = `${{activeGcsBucketPrefix()}}/channels/${{cid}}/episodes/${{epId}}/episode.json`;
     const musicObj = kcState.music.find((m) => m.id === kcState.selectedMusicId);
     const musicLbl = musicObj ? musicObj.name : (kcState.musicMode === "native_music_allowed" ? "Native Music" : "No External Bed");
-    const clipsN = kcState.draft ? kcState.draft.clip_count : kcState.clipCount;
-    const totalRefs = (kcState.selectedSubjectIds || []).length + (kcState.selectedItemIds || []).length + (kcState.selectedSetIds || []).length;
-    const refsLbl = totalRefs > 9 ? `Refs: ${{totalRefs}}/9 (OVER LIMIT)` : `Refs: ${{totalRefs}}/9`;
-    const dialLbl = kcState.dialogueMode === "dialogue_allowed" ? "Dialogue ON" : "Dialogue OFF";
+    const clipsN = (kcState.draft && Array.isArray(kcState.draft.clips)) ? kcState.draft.clips.length : kcState.clipCount;
+    const ar = normalizeAspectRatioJS((kcState.draft && kcState.draft.video_spec && kcState.draft.video_spec.aspect_ratio) || kcState.aspectRatio);
+    const arp = KC_ASPECT_PRESETS[ar];
+    const totalVisualRefs = (kcState.selectedSubjectIds || []).length + (kcState.selectedItemIds || []).length + (kcState.selectedSetIds || []).length;
+    const totalVoiceRefs = (kcState.selectedVoices || []).length;
+    const totalMixedRefs = totalVisualRefs + totalVoiceRefs;
+    let refsLbl = kcState.builderMode === "custom"
+      ? `Format: ${{ar}} (${{arp.width}}×${{arp.height}})`
+      : (totalVisualRefs > 9 ? `Refs: ${{totalVisualRefs}}/9 img (OVER LIMIT)` : `Refs: ${{totalVisualRefs}}/9 img`);
+    if (kcState.builderMode !== "custom" && totalVoiceRefs > 0) {{
+      refsLbl = totalMixedRefs > 12 || totalVoiceRefs > 3
+        ? `Refs: ${{totalVisualRefs}} img + ${{totalVoiceRefs}} voice (${{totalMixedRefs}}/12 OVER LIMIT)`
+        : `Refs: ${{totalVisualRefs}} img + ${{totalVoiceRefs}} voice (${{totalMixedRefs}}/12)`;
+    }}
+    const effDial = effectiveKcDialogueMode();
+    const dialLbl = effDial === "dialogue_allowed"
+      ? (kcState.dialogueMode === "non_verbal_only" ? "Dialogue ON (Auto via Voice)" : "Dialogue ON")
+      : "Dialogue OFF";
     const musModeLbl = kcState.musicMode === "native_music_allowed" ? "Native Music" : "External Bed";
     let durSummary = `~${{(clipsN * 3.5).toFixed(1)}}s est.`;
     if (kcState.draft && Array.isArray(kcState.draft.clips) && kcState.draft.clips.length) {{
@@ -6137,8 +9035,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       );
       durSummary = `${{totalSec.toFixed(1)}}s`;
     }}
-    $("kcApproveMeta").textContent = `Profile: ${{p.summary}} · ${{refsLbl}} · ${{clipsN}} clips (${{durSummary}}) · ${{dialLbl}} · ${{musModeLbl}} (${{musicLbl}})`;
-    const actionDisabled = !kcState.draft || kcState.compiling || kcState.colabLaunching;
+    const wmLbl = kcState.watermarkEnabled ? "Watermark: ON (3s CRT)" : "Watermark: OFF";
+    $("kcApproveMeta").textContent = `Profile: ${{p.summary}} · ${{ar}} · ${{refsLbl}} · ${{clipsN}} clip(s) (${{durSummary}}) · ${{dialLbl}} · ${{musModeLbl}} (${{musicLbl}}) · ${{wmLbl}}`;
+    const hasClips = Boolean(kcState.draft && Array.isArray(kcState.draft.clips) && kcState.draft.clips.length >= 1);
+    const actionDisabled = !hasClips || kcState.compiling || kcState.colabLaunching;
     $("kcPublishBtn").disabled = actionDisabled;
     if ($("kcOpenColabTabBtn")) {{
       $("kcOpenColabTabBtn").disabled = actionDisabled;
@@ -6258,6 +9158,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         else kcState.selectedSubjectIds.push(item.id);
         renderKcCast();
         renderKcSets();
+        renderKcVoices();
         updateKcApproveBar();
       }});
       const pill = document.createElement("span");
@@ -6295,6 +9196,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         }}
         renderKcCast();
         renderKcSets();
+        renderKcVoices();
         persistKcPoolState();
       }});
 
@@ -6512,6 +9414,194 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       tile.appendChild(foot);
       grid.appendChild(tile);
     }});
+    updateKcApproveBar();
+  }}
+
+  function renderKcVoices() {{
+    const list = $("kcVoiceList");
+    if (!list) return;
+    list.textContent = "";
+    const audioEl = $("kcVoiceAudioPreview");
+    const validVoiceIds = new Set((kcState.voices || []).map((v) => v.id));
+    kcState.selectedVoices = (kcState.selectedVoices || []).filter((sv) => sv && validVoiceIds.has(sv.id)).slice(0, 3);
+
+    const selectedSubjects = (kcState.selectedSubjectIds || []).map((sid, idx) => {{
+      const p = (kcState.people || []).find((x) => x.id === sid);
+      return p ? {{ slot: idx + 1, id: p.id, name: p.name }} : null;
+    }}).filter(Boolean);
+    const selectedSubjectIdSet = new Set(selectedSubjects.map((s) => s.id));
+
+    // Reconcile stale subject bindings cleanly if cast selection changed
+    kcState.selectedVoices.forEach((sv, idx) => {{
+      if (sv.targetRole === "subject" && sv.targetSubjectId && !selectedSubjectIdSet.has(sv.targetSubjectId)) {{
+        if (selectedSubjects[idx]) {{
+          sv.targetSubjectId = selectedSubjects[idx].id;
+        }} else {{
+          sv.targetRole = "narrator";
+          sv.targetSubjectId = null;
+        }}
+      }}
+    }});
+
+    const badge = $("kcVoiceCountBadge");
+    if (badge) {{
+      badge.innerHTML = `<strong>${{kcState.selectedVoices.length}}</strong>/3 selected &middot; <strong>${{(kcState.voices || []).length}}</strong> total`;
+    }}
+    const autoBanner = $("kcVoiceAutoDialBanner");
+    if (autoBanner) {{
+      autoBanner.classList.toggle("show", kcState.selectedVoices.length > 0 && kcState.dialogueMode === "non_verbal_only");
+    }}
+
+    if (!(kcState.voices || []).length) {{
+      const empty = document.createElement("div");
+      empty.style.cssText = "font-size:11px;color:var(--text-dim);margin-bottom:4px;";
+      empty.textContent = "No voice samples in voices/ yet. Upload a 2–15s clean spoken clip below or in Reference Library -> Voices.";
+      list.appendChild(empty);
+      updateKcApproveBar();
+      return;
+    }}
+
+    for (const voice of kcState.voices) {{
+      const selIdx = kcState.selectedVoices.findIndex((sv) => sv.id === voice.id);
+      const isSelected = selIdx >= 0;
+      const selEntry = isSelected ? kcState.selectedVoices[selIdx] : null;
+      const row = document.createElement("div");
+      row.className = `voice-row ${{isSelected ? "active" : ""}}`;
+      row.addEventListener("click", () => {{
+        const pos = kcState.selectedVoices.findIndex((sv) => sv.id === voice.id);
+        if (pos >= 0) {{
+          kcState.selectedVoices.splice(pos, 1);
+        }} else {{
+          if (kcState.selectedVoices.length >= 3) {{
+            showAlert("MiniMax-H3 supports at most 3 voice references (<Audio 1..3>) per clip. Deselect a voice first.", "warn");
+            return;
+          }}
+          const usedSubjIds = new Set(kcState.selectedVoices.map((sv) => sv.targetSubjectId).filter(Boolean));
+          const nextFreeSubj = selectedSubjects.find((s) => !usedSubjIds.has(s.id)) || null;
+          kcState.selectedVoices.push({{
+            id: voice.id,
+            targetRole: nextFreeSubj ? "subject" : "narrator",
+            targetSubjectId: nextFreeSubj ? nextFreeSubj.id : null,
+            language: "English",
+          }});
+        }}
+        renderKcVoices();
+        updateKcApproveBar();
+      }});
+
+      const topLine = document.createElement("div");
+      topLine.className = "voice-top-line";
+
+      const left = document.createElement("div");
+      left.className = "voice-left";
+      const slotPill = document.createElement("span");
+      slotPill.className = "voice-slot-pill";
+      slotPill.textContent = isSelected ? `<Audio ${{selIdx + 1}}>` : "VOICE";
+
+      const meta = document.createElement("div");
+      meta.className = "music-meta";
+      const nm = document.createElement("div");
+      nm.className = "music-name";
+      nm.textContent = voice.name;
+      nm.title = `Click to bind/unbind, or mention @${{String(voice.name || "").replace(/\\.[^.]+$/, "")}} in a seed`;
+      const durPart = Number.isFinite(Number(voice.duration_sec)) ? `${{Number(voice.duration_sec).toFixed(1)}}s · ` : "";
+      const sub = document.createElement("div");
+      sub.className = "music-sub";
+      sub.textContent = `${{voice.format || "AUDIO"}} · ${{durPart}}${{fmtBytes(voice.size_bytes || 0)}} · @${{String(voice.name || "").replace(/\\.[^.]+$/, "")}}`;
+      meta.appendChild(nm);
+      meta.appendChild(sub);
+      left.appendChild(slotPill);
+      left.appendChild(meta);
+
+      const actions = document.createElement("div");
+      actions.style.cssText = "display:flex;gap:5px;flex-shrink:0;";
+      const playBtn = document.createElement("button");
+      playBtn.type = "button";
+      playBtn.className = "btn-xs";
+      playBtn.textContent = "▶ Play";
+      playBtn.addEventListener("click", (ev) => {{
+        ev.stopPropagation();
+        if (voice.media_url && audioEl) {{
+          audioEl.src = voice.media_url;
+          audioEl.style.display = "block";
+          audioEl.play().catch(() => {{}});
+        }}
+      }});
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn-xs btn-ghost";
+      delBtn.textContent = "×";
+      delBtn.title = "Trash voice reference from Drive voices/";
+      delBtn.addEventListener("click", async (ev) => {{
+        ev.stopPropagation();
+        try {{
+          await apiFetch(`/api/files/${{encodeURIComponent(voice.id)}}`, {{ method: "DELETE" }});
+          kcState.selectedVoices = kcState.selectedVoices.filter((sv) => sv.id !== voice.id);
+          showAlert(`Removed voice reference "${{voice.name}}".`, "info");
+          await loadKnightcoreChannel(kcState.channelId);
+          loadLibrary();
+        }} catch (err) {{
+          showAlert(err.message, "error");
+        }}
+      }});
+      actions.appendChild(playBtn);
+      actions.appendChild(delBtn);
+
+      topLine.appendChild(left);
+      topLine.appendChild(actions);
+      row.appendChild(topLine);
+
+      if (isSelected && selEntry) {{
+        const ctrlRow = document.createElement("div");
+        ctrlRow.className = "voice-controls-row";
+        ctrlRow.addEventListener("click", (ev) => ev.stopPropagation());
+
+        const targetSel = document.createElement("select");
+        targetSel.className = "voice-select";
+        targetSel.setAttribute("aria-label", `Speaker target for ${{voice.name}}`);
+        for (const s of selectedSubjects) {{
+          const opt = document.createElement("option");
+          opt.value = `subject:${{s.id}}`;
+          opt.textContent = `Person ${{s.slot}} (<Subject ${{s.slot}}>) · ${{s.name}}`;
+          if (selEntry.targetRole === "subject" && selEntry.targetSubjectId === s.id) opt.selected = true;
+          targetSel.appendChild(opt);
+        }}
+        const narrOpt = document.createElement("option");
+        narrOpt.value = "narrator";
+        narrOpt.textContent = "Off-Screen Narrator (Voiceover)";
+        if (selEntry.targetRole !== "subject" || !selEntry.targetSubjectId) narrOpt.selected = true;
+        targetSel.appendChild(narrOpt);
+        targetSel.addEventListener("change", () => {{
+          if (targetSel.value.startsWith("subject:")) {{
+            selEntry.targetRole = "subject";
+            selEntry.targetSubjectId = targetSel.value.slice("subject:".length);
+          }} else {{
+            selEntry.targetRole = "narrator";
+            selEntry.targetSubjectId = null;
+          }}
+        }});
+
+        const langSel = document.createElement("select");
+        langSel.className = "voice-select";
+        langSel.setAttribute("aria-label", `Spoken language for ${{voice.name}}`);
+        for (const lang of VOICE_LANGUAGES) {{
+          const opt = document.createElement("option");
+          opt.value = lang;
+          opt.textContent = lang;
+          if ((selEntry.language || "English") === lang) opt.selected = true;
+          langSel.appendChild(opt);
+        }}
+        langSel.addEventListener("change", () => {{
+          selEntry.language = langSel.value || "English";
+        }});
+
+        ctrlRow.appendChild(targetSel);
+        ctrlRow.appendChild(langSel);
+        row.appendChild(ctrlRow);
+      }}
+
+      list.appendChild(row);
+    }}
     updateKcApproveBar();
   }}
 
@@ -6826,6 +9916,15 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       msgEl.className = `colab-runner-msg ${{state === "failed" ? "err" : (state === "completed" || state === "opened" ? "ok" : "")}}`.trim();
       msgEl.textContent = txt;
     }}
+    const dlLink = $("kcColabDownloadLink");
+    if (dlLink) {{
+      if (s.download_url) {{
+        dlLink.href = s.download_url;
+        dlLink.style.display = "inline-flex";
+      }} else {{
+        dlLink.style.display = "none";
+      }}
+    }}
     if (urlLink) {{
       if (s.colab_url) {{
         urlLink.href = s.colab_url;
@@ -6835,8 +9934,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }}
     }}
     if (driveLink) {{
-      if (s.episode_folder_link) {{
-        driveLink.href = s.episode_folder_link;
+      const folderUrl = s.episode_folder_link || s.gcs_console_url || "";
+      if (folderUrl) {{
+        driveLink.href = folderUrl;
         driveLink.style.display = "inline-flex";
       }} else {{
         driveLink.style.display = "none";
@@ -6855,6 +9955,60 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }} else {{
         tailEl.textContent = "";
         tailEl.classList.remove("show");
+      }}
+    }}
+    // Mirror live Colab runner state into Character Swap runner panel too
+    if ($("swapColabStateBadge")) {{
+      const cellSuffix = s.cell_total > 0 && (state === "running" || state === "completed")
+        ? ` · CELL ${{s.cell_current || 0}}/${{s.cell_total}}`
+        : "";
+      $("swapColabStateBadge").className = `colab-status-pill ${{state}}`;
+      $("swapColabStateBadge").textContent = `${{state.replace(/_/g, " ").toUpperCase()}}${{cellSuffix}}`;
+    }}
+    if ($("swapColabStatusMessage")) {{
+      const txt = s.error || s.message || "Ready. Bind <Video 1> + <Picture 1> and click Publish & Open in Colab or Auto-Run.";
+      $("swapColabStatusMessage").className = `colab-runner-msg ${{state === "failed" ? "err" : (state === "completed" || state === "opened" ? "ok" : "")}}`.trim();
+      $("swapColabStatusMessage").textContent = txt;
+    }}
+    if ($("swapColabDownloadLink")) {{
+      if (s.download_url) {{
+        $("swapColabDownloadLink").href = s.download_url;
+        $("swapColabDownloadLink").style.display = "inline-flex";
+      }} else {{
+        $("swapColabDownloadLink").style.display = "none";
+      }}
+    }}
+    if ($("swapColabUrlLink")) {{
+      const liveUrl = s.colab_url || swapState.channelColabUrl || "";
+      if (liveUrl) {{
+        $("swapColabUrlLink").href = liveUrl;
+        $("swapColabUrlLink").style.display = "inline-flex";
+      }} else {{
+        $("swapColabUrlLink").style.display = "none";
+      }}
+    }}
+    if ($("swapColabDriveLink")) {{
+      const jlink = s.job_folder_link || s.episode_folder_link || "";
+      if (jlink) {{
+        $("swapColabDriveLink").href = jlink;
+        $("swapColabDriveLink").style.display = "inline-flex";
+      }} else {{
+        $("swapColabDriveLink").style.display = "none";
+      }}
+    }}
+    if ($("swapStopColabAutorunBtn")) {{
+      $("swapStopColabAutorunBtn").style.display = s.active ? "inline-flex" : "none";
+      $("swapStopColabAutorunBtn").disabled = state === "stopping";
+    }}
+    if ($("swapColabOutputTail")) {{
+      const out = String(s.output_tail || "").trim();
+      if (out) {{
+        $("swapColabOutputTail").textContent = out;
+        $("swapColabOutputTail").classList.add("show");
+        $("swapColabOutputTail").scrollTop = $("swapColabOutputTail").scrollHeight;
+      }} else {{
+        $("swapColabOutputTail").textContent = "";
+        $("swapColabOutputTail").classList.remove("show");
       }}
     }}
   }}
@@ -6928,7 +10082,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         try {{
           preopenedTab.document.title = `Staging ${{p.notebookName}}...`;
           preopenedTab.document.body.style.cssText = "margin:0;padding:36px;background:#090a0e;color:#e2e8f0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;";
-          preopenedTab.document.body.textContent = `Staging ${{p.notebookName}} (${{p.name}}) for ${{epId || "episode"}} on Google Drive...`;
+          preopenedTab.document.body.textContent = `Staging ${{p.notebookName}} (${{p.name}}) for ${{epId || "episode"}} via GCS...`;
         }} catch (_e) {{}}
       }}
     }}
@@ -6948,8 +10102,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       notebook_name: p.notebookName,
       episode_id: epId,
       message: fromDraft
-        ? `Publishing episode.json and staging ${{p.notebookName}} (${{p.name}}) on Google Drive...`
-        : `Staging ${{p.notebookName}} (${{p.name}}) for ${{epId}} on Google Drive...`,
+        ? `Publishing episode.json to GCS and staging ${{p.notebookName}} (${{p.name}})...`
+        : `Staging ${{p.notebookName}} (${{p.name}}) for ${{epId}} via GCS...`,
     }});
     if (runPanel && typeof runPanel.scrollIntoView === "function") {{
       runPanel.scrollIntoView({{ behavior: "smooth", block: "nearest" }});
@@ -6963,6 +10117,11 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }};
       if (fromDraft) {{
         syncDraftPromptsForProfile(kcState.profileId);
+        syncKcDraftAssetsAndMusic();
+        kcState.draft.watermark_enabled = Boolean(kcState.watermarkEnabled);
+        kcState.draft.post_processing = {{
+          watermark: {{ enabled: Boolean(kcState.watermarkEnabled), duration_sec: 3.0 }},
+        }};
         payload.episode = kcState.draft;
       }} else {{
         payload.episode_id = epId;
@@ -6974,11 +10133,16 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }});
 
       if (res && res.autorun) {{
-        renderKcColabRunner(res.autorun);
+        const runnerPayload = Object.assign({{}}, res.autorun);
+        if (!runnerPayload.download_url && (res.download_url || (res.staged && res.staged.download_url))) {{
+          runnerPayload.download_url = res.download_url || res.staged.download_url;
+        }}
+        renderKcColabRunner(runnerPayload);
       }}
 
       if (effMode === "open_tab") {{
         const colabUrl = (res && res.colab_url) || (res && res.staged && res.staged.colab_url) || "";
+        const dlUrl = (res && res.download_url) || (res && res.staged && res.staged.download_url) || "";
         if (colabUrl) {{
           if (preopenedTab && !preopenedTab.closed) {{
             preopenedTab.location.href = colabUrl;
@@ -6988,7 +10152,12 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         }} else if (preopenedTab && !preopenedTab.closed) {{
           preopenedTab.close();
         }}
-        showAlert(`Opened ${{res.notebook_name || p.notebookName}} (${{p.name}}) for ${{res.episode_id || epId}} in Colab!`, "success");
+        showAlert(
+          dlUrl
+            ? `Staged ${{res.notebook_name || p.notebookName}} for ${{res.episode_id || epId}} and opened Colab! Use "Download .ipynb ↓" to upload locally if needed.`
+            : `Opened ${{res.notebook_name || p.notebookName}} (${{p.name}}) for ${{res.episode_id || epId}} in Colab!`,
+          "success"
+        );
       }} else {{
         showAlert(`Started Colab Auto-Run with ${{res.notebook_name || p.notebookName}} (${{p.name}}) for ${{res.episode_id || epId}}.`, "success");
         pollKcColabStatus();
@@ -7021,16 +10190,137 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }}
   }}
 
+  function buildFeedCurationBar(opts) {{
+    const cid = opts.channelId || kcState.channelId || "knightcore";
+    const vid = opts.videoId || "";
+    const vkind = opts.videoKind || "scene";
+    let isHidden = Boolean(opts.hidden);
+    let curTags = Array.isArray(opts.tags) ? opts.tags.slice() : [];
+
+    const bar = document.createElement("div");
+    bar.className = "curation-bar";
+
+    const left = document.createElement("div");
+    left.className = "curation-left";
+
+    const visBtn = document.createElement("button");
+    visBtn.type = "button";
+    const syncVisBtn = () => {{
+      visBtn.className = `btn-xs curation-vis-btn ${{isHidden ? "hidden" : "visible"}}`;
+      visBtn.textContent = isHidden ? "Hidden (Feed OFF)" : "Visible (Feed ON)";
+      visBtn.title = "Toggle public catalog visibility in feeds/catalog.json";
+    }};
+    syncVisBtn();
+    visBtn.addEventListener("click", async () => {{
+      visBtn.disabled = true;
+      try {{
+        const nextHidden = !isHidden;
+        const res = await apiFetch(`/api/channels/${{encodeURIComponent(cid)}}/videos/${{encodeURIComponent(vid)}}/visibility`, {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify({{ hidden: nextHidden, video_kind: vkind }}),
+        }});
+        isHidden = Boolean(res && res.hidden !== undefined ? res.hidden : nextHidden);
+        syncVisBtn();
+        showAlert(`${{vid}} is now ${{isHidden ? "Hidden from" : "Visible in"}} public catalog.`, "success");
+        if (typeof opts.onMutated === "function") opts.onMutated({{ hidden: isHidden, tags: curTags }});
+      }} catch (err) {{
+        showAlert(err.message || "Failed to update visibility.", "error");
+      }} finally {{
+        visBtn.disabled = false;
+      }}
+    }});
+    left.appendChild(visBtn);
+
+    const chipsWrap = document.createElement("span");
+    chipsWrap.style.cssText = "display:inline-flex;flex-wrap:wrap;gap:4px;align-items:center;";
+    const renderTagChips = () => {{
+      chipsWrap.textContent = "";
+      for (const t of curTags) {{
+        const ch = document.createElement("span");
+        ch.className = "curation-tag-chip";
+        ch.textContent = `#${{t}}`;
+        chipsWrap.appendChild(ch);
+      }}
+    }};
+    renderTagChips();
+    left.appendChild(chipsWrap);
+
+    const tagIn = document.createElement("input");
+    tagIn.type = "text";
+    tagIn.className = "curation-tag-input";
+    tagIn.placeholder = "tags (comma-separated)";
+    tagIn.value = curTags.join(", ");
+    tagIn.setAttribute("aria-label", `Tags for ${{vid}}`);
+    left.appendChild(tagIn);
+
+    const saveTagsBtn = document.createElement("button");
+    saveTagsBtn.type = "button";
+    saveTagsBtn.className = "btn-xs btn-blue";
+    saveTagsBtn.textContent = "Save Tags";
+    saveTagsBtn.addEventListener("click", async () => {{
+      saveTagsBtn.disabled = true;
+      const parsed = tagIn.value
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      try {{
+        const res = await apiFetch(`/api/channels/${{encodeURIComponent(cid)}}/videos/${{encodeURIComponent(vid)}}/tags`, {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify({{ tags: parsed, video_kind: vkind }}),
+        }});
+        curTags = Array.isArray(res && res.tags) ? res.tags : parsed;
+        tagIn.value = curTags.join(", ");
+        renderTagChips();
+        showAlert(`Saved ${{curTags.length}} tag(s) for ${{vid}} in GCS catalog.`, "success");
+        if (typeof opts.onMutated === "function") opts.onMutated({{ hidden: isHidden, tags: curTags }});
+      }} catch (err) {{
+        showAlert(err.message || "Failed to save tags.", "error");
+      }} finally {{
+        saveTagsBtn.disabled = false;
+      }}
+    }});
+    left.appendChild(saveTagsBtn);
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "btn-xs btn-danger";
+    delBtn.textContent = "Delete Video";
+    delBtn.title = "Permanently delete this video from GCS and remove it from feeds/catalog.json";
+    delBtn.addEventListener("click", async () => {{
+      if (!window.confirm(`Permanently delete "${{vid}}" and remove it from feeds/catalog.json?`)) return;
+      delBtn.disabled = true;
+      try {{
+        await apiFetch(`/api/channels/${{encodeURIComponent(cid)}}/videos/${{encodeURIComponent(vid)}}?video_kind=${{encodeURIComponent(vkind)}}`, {{
+          method: "DELETE",
+        }});
+        showAlert(`Deleted "${{vid}}" from GCS and feed catalog.`, "info");
+        await loadKnightcoreChannel(cid);
+      }} catch (err) {{
+        showAlert(err.message || "Failed to delete video.", "error");
+        delBtn.disabled = false;
+      }}
+    }});
+
+    bar.appendChild(left);
+    bar.appendChild(delBtn);
+    return bar;
+  }}
+
   function renderKcEpisodes() {{
     const el = $("kcEpisodesList");
     const cid = kcState.channelId || "knightcore";
     const p = KC_PROFILES[kcState.profileId] || KC_PROFILES.realism_30step;
     if (!kcState.episodes.length) {{
-      el.textContent = `No published ${{cid}} episodes on Drive yet.`;
+      el.textContent = `No published ${{cid}} episodes in GCS yet.`;
       return;
     }}
     el.textContent = "";
-    for (const ep of kcState.episodes.slice(0, 8)) {{
+    for (const ep of kcState.episodes.slice(0, 12)) {{
+      const wrap = document.createElement("div");
+      wrap.className = "ep-card-wrap";
+
       const row = document.createElement("div");
       row.className = "ep-row";
 
@@ -7040,7 +10330,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       info.appendChild(strong);
       const clipsCount = ep.rendered_clip_count || 0;
       const masterLbl = ep.has_master ? "READY" : "pending";
-      info.appendChild(document.createTextNode(` · clips: ${{clipsCount}} · master: ${{masterLbl}}`));
+      const arSuffix = ep.aspect_ratio ? ` · ${{ep.aspect_ratio}}` : "";
+      const webSuffix = ep.has_web_video ? " · Web MP4 OK" : "";
+      info.appendChild(document.createTextNode(` · clips: ${{clipsCount}} · master: ${{masterLbl}}${{arSuffix}}${{webSuffix}}`));
       row.appendChild(info);
 
       const actions = document.createElement("div");
@@ -7066,18 +10358,76 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }});
       actions.appendChild(autoRunBtn);
 
-      if (ep.web_view_link) {{
+      if (ep.notebook_download_url) {{
+        const dlA = document.createElement("a");
+        dlA.href = ep.notebook_download_url;
+        dlA.download = ep.notebook_name || p.notebookName;
+        dlA.className = "btn-xs btn-blue";
+        dlA.style.textDecoration = "none";
+        dlA.textContent = ".ipynb ↓";
+        actions.appendChild(dlA);
+      }}
+
+      if (ep.has_master && (ep.master_object_path || ep.master_file_id)) {{
+        const wmBtn = document.createElement("button");
+        wmBtn.type = "button";
+        wmBtn.className = "btn-xs";
+        wmBtn.textContent = ep.has_watermarked_master ? "Re-Watermark 3s" : "Watermark 3s";
+        wmBtn.title = `Apply 3s PLATODOOM CRT watermark on demand to ${{ep.master_name || "master MP4"}} (saves non-destructive _watermarked.mp4 in GCS)`;
+        wmBtn.addEventListener("click", () => {{
+          triggerQuickOnDemandWatermark({{
+            file_id: ep.master_file_id || ep.master_object_path,
+            object_path: ep.master_object_path || "",
+            name: ep.master_name || `master_${{ep.episode_id}}.mp4`,
+            channel_id: cid,
+            channel_title: kcState.displayTitle || cid,
+            video_id: ep.episode_id,
+            video_kind: "scene",
+            source_kind: "episode",
+          }});
+        }});
+        actions.appendChild(wmBtn);
+      }}
+
+      if (ep.watermarked_web_view_link) {{
+        const wa = document.createElement("a");
+        wa.href = ep.watermarked_web_view_link;
+        wa.target = "_blank";
+        wa.rel = "noopener noreferrer";
+        wa.textContent = "Watermarked ↗";
+        wa.style.cssText = "color:#86efac;margin-left:4px;";
+        actions.appendChild(wa);
+      }}
+
+      if (ep.gcs_console_url || ep.web_view_link) {{
         const a = document.createElement("a");
-        a.href = ep.web_view_link;
+        a.href = ep.gcs_console_url || ep.web_view_link;
         a.target = "_blank";
         a.rel = "noopener noreferrer";
-        a.textContent = "Drive ↗";
+        a.textContent = "GCS ↗";
         a.style.cssText = "color:#fca5a5;margin-left:4px;";
         actions.appendChild(a);
       }}
 
       row.appendChild(actions);
-      el.appendChild(row);
+      wrap.appendChild(row);
+
+      if (ep.has_master || ep.has_web_video || ep.video_meta) {{
+        wrap.appendChild(buildFeedCurationBar({{
+          channelId: cid,
+          videoId: ep.episode_id,
+          videoKind: "scene",
+          hidden: Boolean(ep.hidden),
+          tags: Array.isArray(ep.tags) ? ep.tags : [],
+          hasVideo: Boolean(ep.has_master || ep.has_web_video),
+          onMutated: (patch) => {{
+            ep.hidden = patch.hidden;
+            ep.tags = patch.tags;
+          }},
+        }}));
+      }}
+
+      el.appendChild(wrap);
     }}
   }}
 
@@ -7106,24 +10456,36 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   function checkRef2vaTechnicalGuards(clip) {{
     const promptText = String((clip && clip.prompt) || "");
     const refs = Array.isArray(clip && clip.references) ? clip.references : [];
+    const vrefs = Array.isArray(clip && clip.voice_references) ? clip.voice_references : [];
     const K = refs.length;
+    const M = vrefs.length;
     const isStructured = /^subject_definitions:/i.test(promptText.trim());
     const sections = isStructured ? parseRef2vaSections(promptText) : null;
     const headersOk = !isStructured || Boolean(sections && Object.values(sections).every((v) => v.length > 0));
 
     let outOfRange = 0;
-    const checkRange = (re) => {{
+    const checkRange = (re, maxN) => {{
       let m;
       while ((m = re.exec(promptText)) !== null) {{
         const idx = parseInt(m[1], 10);
-        if (!Number.isFinite(idx) || idx < 1 || idx > K) outOfRange++;
+        if (!Number.isFinite(idx) || idx < 1 || idx > maxN) outOfRange++;
       }}
     }};
-    checkRange(/<Picture\\s+(\\d+)>/g);
-    checkRange(/<Subject\\s+(\\d+)>/g);
+    checkRange(/<Picture\\s+(\\d+)>/g, K);
+    checkRange(/<Subject\\s+(\\d+)>/g, K);
+
+    let audioOutOfRange = 0;
+    let am;
+    const audioRe = /<Audio\\s+(\\d+)>/g;
+    while ((am = audioRe.exec(promptText)) !== null) {{
+      const idx = parseInt(am[1], 10);
+      if (!Number.isFinite(idx) || idx < 1 || idx > M) audioOutOfRange++;
+    }}
 
     let ghostCount = 0;
     const sdText = sections ? sections.subject_definitions : promptText;
+    const sumText = sections ? sections.summary : promptText;
+    const retText = sections ? sections.retention_analysis : promptText;
     const bodyText = sections ? `${{sections.summary}}\\n${{sections.detailed_description}}` : promptText;
     for (let slot = 1; slot <= K; slot++) {{
       const boundInDefs = sdText.includes(`<Picture ${{slot}}>`) && (!sections || sdText.includes(`<Subject ${{slot}}>`));
@@ -7131,20 +10493,42 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       if (!boundInDefs || !citedInBody) ghostCount++;
     }}
 
-    const dialMode = kcState.dialogueMode || (kcState.draft && kcState.draft.dialogue_mode) || "non_verbal_only";
-    const dialogueViolation = dialMode === "non_verbal_only" && DIALOGUE_TAG_RE.test(promptText);
+    let audioGhostCount = 0;
+    for (let aslot = 1; aslot <= M; aslot++) {{
+      const tok = `<Audio ${{aslot}}>`;
+      const inDefs = sdText.includes(tok);
+      const inRet = !sections || retText.includes(tok);
+      const inBody = bodyText.includes(tok);
+      if (!inDefs || !inRet || !inBody) audioGhostCount++;
+    }}
+
+    const audioPrefixMissing = M >= 1 && Boolean(sections) && !/audio\\s+reference/i.test(sumText);
+    const audioRetentionError = M >= 1 && Boolean(sections) && (
+      /<Audio\\s+\\d+>[^\\n]*\\bfully_copy\\b/i.test(retText) ||
+      /\\(S[1-3]\\)/i.test(retText)
+    );
+
+    const effDialMode = effectiveKcDialogueMode(clip);
+    const dialogueViolation = effDialMode === "non_verbal_only" && DIALOGUE_TAG_RE.test(promptText);
     const isTurbo = kcState.profileId === "turbo_8step";
     const turboViolation = isTurbo && REALISM_TOKEN_RE.test(promptText);
-    const refsValid = K >= 1 && K <= 9 && ghostCount === 0 && outOfRange === 0;
+    const refsValid = K >= 1 && K <= 9 && (K + M) <= 12 && ghostCount === 0 && outOfRange === 0;
+    const voicesValid = M <= 3 && (K + M) <= 12 && audioGhostCount === 0 && audioOutOfRange === 0 && !audioPrefixMissing && !audioRetentionError;
     return {{
       headersOk,
       refCount: K,
+      voiceCount: M,
       ghostCount,
       outOfRange,
+      audioGhostCount,
+      audioOutOfRange,
+      audioPrefixMissing,
+      audioRetentionError,
       refsValid,
+      voicesValid,
       dialogueViolation,
       turboViolation,
-      allOk: headersOk && refsValid && !dialogueViolation && !turboViolation,
+      allOk: headersOk && refsValid && voicesValid && !dialogueViolation && !turboViolation,
     }};
   }}
 
@@ -7157,10 +10541,27 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     refChip.className = g.refsValid ? "guard-ok" : "guard-err";
     if (g.outOfRange > 0) {{
       refChip.textContent = `Refs ${{g.refCount}} / 9 · ${{g.outOfRange}} Out-of-Range`;
+    }} else if (g.refCount + g.voiceCount > 12) {{
+      refChip.textContent = `Mixed Refs ${{g.refCount + g.voiceCount}} / 12 OVER LIMIT`;
     }} else {{
       refChip.textContent = `Refs ${{g.refCount}} / 9 · ${{g.ghostCount}} Ghost`;
     }}
     guardsEl.appendChild(refChip);
+
+    if (g.voiceCount > 0 || g.audioOutOfRange > 0) {{
+      const vChip = document.createElement("span");
+      vChip.className = g.voicesValid ? "guard-ok" : "guard-err";
+      if (g.audioOutOfRange > 0) {{
+        vChip.textContent = `Voices ${{g.voiceCount}}/3 · ${{g.audioOutOfRange}} Out-of-Range`;
+      }} else if (g.audioRetentionError) {{
+        vChip.textContent = `Voices ${{g.voiceCount}}/3 · Retention Syntax Error`;
+      }} else if (g.audioPrefixMissing) {{
+        vChip.textContent = `Voices ${{g.voiceCount}}/3 · Missing [audio reference]`;
+      }} else {{
+        vChip.textContent = `Voices ${{g.voiceCount}}/3 · ${{g.audioGhostCount}} Ghost`;
+      }}
+      guardsEl.appendChild(vChip);
+    }}
 
     if (!g.headersOk) {{
       const hdrChip = document.createElement("span");
@@ -7170,14 +10571,17 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }}
 
     const modeChip = document.createElement("span");
-    const dialOn = kcState.dialogueMode === "dialogue_allowed";
+    const dialOn = effectiveKcDialogueMode(clip) === "dialogue_allowed";
     const nativeMusic = kcState.musicMode === "native_music_allowed";
     if (g.dialogueViolation) {{
       modeChip.className = "guard-err";
       modeChip.textContent = "Dialogue <d> Violation (OFF)";
     }} else {{
       modeChip.className = "guard-mode";
-      modeChip.textContent = `${{dialOn ? "Dialogue ON" : "Dialogue OFF"}} · ${{nativeMusic ? "Native Music" : "External Bed"}}`;
+      const dialText = dialOn
+        ? (kcState.dialogueMode === "non_verbal_only" && g.voiceCount > 0 ? "Dialogue ON (Voice)" : "Dialogue ON")
+        : "Dialogue OFF";
+      modeChip.textContent = `${{dialText}} · ${{nativeMusic ? "Native Music" : "External Bed"}}`;
     }}
     guardsEl.appendChild(modeChip);
 
@@ -7191,11 +10595,59 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
   function recompactClipReferencesAndPrompt(clip) {{
     if (!clip || !Array.isArray(clip.references)) return;
+    const oldSlotById = new Map();
+    const oldSlotToId = new Map();
+    clip.references.forEach((r, idx) => {{
+      const oldSlot = Number(r.picture_slot || (idx + 1));
+      if (r.drive_file_id) {{
+        oldSlotById.set(r.drive_file_id, oldSlot);
+        oldSlotToId.set(oldSlot, r.drive_file_id);
+      }}
+    }});
     const rank = (k) => (k === "person" ? 0 : (k === "set" ? 2 : 1));
     clip.references.sort((a, b) => rank(a.kind) - rank(b.kind));
+    const newSlotById = new Map();
+    const newSlotByOldSlot = new Map();
     clip.references.forEach((r, idx) => {{
-      r.picture_slot = idx + 1;
+      const newSlot = idx + 1;
+      if (r.drive_file_id) {{
+        newSlotById.set(r.drive_file_id, newSlot);
+        const prev = oldSlotById.get(r.drive_file_id);
+        if (prev) newSlotByOldSlot.set(prev, newSlot);
+      }}
+      r.picture_slot = newSlot;
     }});
+
+    const vrefs = Array.isArray(clip.voice_references) ? clip.voice_references : [];
+    const personSlotSet = new Set(
+      clip.references.filter((r) => (r.kind || "person") === "person").map((r) => r.picture_slot)
+    );
+    vrefs.forEach((v, idx) => {{
+      v.audio_slot = idx + 1;
+      v.speaker_tag = `S${{idx + 1}}`;
+      v.language = v.language || "English";
+      if (v.target_role === "subject") {{
+        let resolvedSlot = null;
+        if (v.target_subject_id && newSlotById.has(v.target_subject_id)) {{
+          resolvedSlot = newSlotById.get(v.target_subject_id);
+        }} else if (v.target_subject_slot && newSlotByOldSlot.has(Number(v.target_subject_slot))) {{
+          resolvedSlot = newSlotByOldSlot.get(Number(v.target_subject_slot));
+        }} else if (v.target_subject_slot && personSlotSet.has(Number(v.target_subject_slot))) {{
+          resolvedSlot = Number(v.target_subject_slot);
+        }}
+        if (resolvedSlot && personSlotSet.has(resolvedSlot)) {{
+          v.target_subject_slot = resolvedSlot;
+        }} else {{
+          v.target_role = "narrator";
+          v.target_subject_slot = null;
+          v.target_subject_id = null;
+        }}
+      }} else {{
+        v.target_role = "narrator";
+        v.target_subject_slot = null;
+      }}
+    }});
+
     const sections = parseRef2vaSections(clip.prompt || "");
     if (!sections) return;
     const sdLines = [];
@@ -7215,11 +10667,54 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         retLines.push(`<Subject ${{slot}}> (appears in [Shot 1]): fully_preserved.`);
       }}
     }});
+    vrefs.forEach((v, idx) => {{
+      const aslot = idx + 1;
+      const stag = v.speaker_tag || `S${{aslot}}`;
+      const lang = v.language || "English";
+      if (v.target_role === "subject" && v.target_subject_slot) {{
+        sdLines.push(`<Audio ${{aslot}}> is the voice-timbre reference for <Subject ${{v.target_subject_slot}}> (${{stag}}), containing a spoken ${{lang}} vocal layer.`);
+        retLines.push(`<Audio ${{aslot}}>: reference - its vocal timbre and delivery guide the spoken dialogue of <Subject ${{v.target_subject_slot}}> without copying the original signal.`);
+      }} else {{
+        sdLines.push(`<Audio ${{aslot}}> is the voice-timbre reference for the off-screen narrator (${{stag}}), containing a spoken ${{lang}} vocal layer.`);
+        retLines.push(`<Audio ${{aslot}}>: reference - its vocal timbre and delivery guide the off-screen narrator voiceover without copying the original signal.`);
+      }}
+    }});
+
+    // Keep summary [reference generation] / [reference generation + audio reference] prefix synced
+    let summaryText = String(sections.summary || "").trim();
+    const expectedPrefix = vrefs.length > 0 ? "[reference generation + audio reference]" : "[reference generation]";
+    if (/^\\[reference generation[^\\]]*\\]/i.test(summaryText)) {{
+      summaryText = summaryText.replace(/^\\[reference generation[^\\]]*\\]/i, expectedPrefix);
+    }} else {{
+      summaryText = `${{expectedPrefix}} ${{summaryText}}`.trim();
+    }}
+
+    // Ensure every attached <Audio j> is cited in detailed_description or summary so zero ghost audio refs exist
+    let detailText = String(sections.detailed_description || "").trim();
+    const combinedBody = `${{summaryText}}\\n${{detailText}}`;
+    const missingAudioNotes = [];
+    vrefs.forEach((v, idx) => {{
+      const aslot = idx + 1;
+      const stag = v.speaker_tag || `S${{aslot}}`;
+      const lang = v.language || "English";
+      const tok = `<Audio ${{aslot}}>`;
+      if (!combinedBody.includes(tok)) {{
+        if (v.target_role === "subject" && v.target_subject_slot) {{
+          missingAudioNotes.push(`<Subject ${{v.target_subject_slot}}> (${{stag}}), using the voice timbre referenced from ${{tok}}, speaks in ${{lang}}: <d>[${{lang}}] Speak clearly in character here.</d>`);
+        }} else {{
+          missingAudioNotes.push(`The off-screen narrator (${{stag}}), using the voice timbre referenced from ${{tok}}, speaks in an off-screen voiceover: <d>[${{lang}}] Narrate the moment clearly here.</d>`);
+        }}
+      }}
+    }});
+    if (missingAudioNotes.length) {{
+      detailText = `${{detailText}}\\n${{missingAudioNotes.join(" ")}}`.trim();
+    }}
+
     clip.prompt = [
       `subject_definitions:\\n${{sdLines.join("\\n")}}`,
-      `summary:\\n${{sections.summary}}`,
+      `summary:\\n${{summaryText}}`,
       `retention_analysis:\\n${{retLines.join("\\n")}}`,
-      `detailed_description:\\n${{sections.detailed_description}}`,
+      `detailed_description:\\n${{detailText}}`,
       `overall_soundscape:\\n${{sections.overall_soundscape}}`,
       `non_diegetic_music:\\n${{sections.non_diegetic_music}}`,
     ].join("\\n\\n");
@@ -7236,14 +10731,34 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       premStrip.classList.remove("show");
     }}
     const draft = kcState.draft;
+    const warnBanner = $("kcColabWallClockWarn");
     if (!draft || !Array.isArray(draft.clips) || !draft.clips.length) {{
+      if (warnBanner) warnBanner.style.display = "none";
       $("kcDraftEpisodeId").textContent = "No draft compiled yet";
       $("kcDraftHealthBadge").className = "meta-chip accent-blue";
       $("kcDraftHealthBadge").textContent = "6-Section Ref2VA · 100% Bijection · 0 Ghost Refs";
-      list.innerHTML = `<div class="empty-state"><h3>Compile or Author a 3&ndash;8 Clip Ref2VA Episode</h3><p>Select cast portraits from <code>people/</code> (<code>&lt;Picture 1..K&gt;</code>), upload optional <code>assets/{{props,weapons,vehicles}}</code> or <code>sets/</code>, then click <strong>Generate</strong> to build native 6-section MiniMax-H3 <code>Ref2VA</code> clips.</p></div>`;
+      list.innerHTML = `<div class="empty-state"><h3>Compile or Author a 1&ndash;24 Clip Ref2VA Episode</h3><p>Use <strong>Custom Clip Builder</strong> to author 1&ndash;24 independent clips directly, or <strong>Seed Bank Montage</strong> to generate a multi-clip montage from GCS <code>refs/</code>.</p></div>`;
       updateKcApproveBar();
       return;
     }}
+
+    if (warnBanner) {{
+      if (draft.clips.length > 8) {{
+        const estTurboMin = Math.max(1, Math.round(draft.clips.length * 0.85));
+        const estHeroMin = Math.round(draft.clips.length * 11);
+        warnBanner.textContent = `Colab Runtime Advisory (${{draft.clips.length}} clips): Est. ~${{estTurboMin}}m in 8-Step Turbo or ~${{estHeroMin}}m in 30-Step Hero. Resume checkpoints in GCS are enabled automatically per clip.`;
+        warnBanner.style.display = "block";
+      }} else {{
+        warnBanner.style.display = "none";
+      }}
+    }}
+
+    const draftAr = normalizeAspectRatioJS((draft.video_spec && draft.video_spec.aspect_ratio) || kcState.aspectRatio);
+    const draftArp = KC_ASPECT_PRESETS[draftAr];
+    const draftW = (draft.video_spec && Number(draft.video_spec.width)) || draftArp.width;
+    const draftH = (draft.video_spec && Number(draft.video_spec.height)) || draftArp.height;
+    const draftTurboW = (draft.video_spec && Number(draft.video_spec.draft_width)) || draftArp.draft_width;
+    const draftTurboH = (draft.video_spec && Number(draft.video_spec.draft_height)) || draftArp.draft_height;
 
     let totalSec = 0;
     let allClipsHealthy = true;
@@ -7253,7 +10768,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       const cd = Number(c.duration_sec || kcDurationForFrames(cf));
       c.num_frames = cf;
       c.duration_sec = cd;
-      if (kcState.dialogueMode === "non_verbal_only") {{
+      if (effectiveKcDialogueMode(c) === "non_verbal_only") {{
         c.spoken_dialogue = "";
         c.spoken_word_count = 0;
       }}
@@ -7275,13 +10790,14 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }}
 
     let cursorSec = 0;
-    draft.clips.forEach((clip) => {{
+    draft.clips.forEach((clip, clipArrIdx) => {{
       const cFrames = Number(clip.num_frames || 124);
       const cDur = Number(clip.duration_sec || kcDurationForFrames(cFrames));
       const startSec = cursorSec;
       const endSec = startSec + cDur;
       cursorSec = endSec;
       const isExt = cFrames >= 90;
+      const clipNumStr = String(clip.clip_index || (clipArrIdx + 1)).padStart(2, "0");
 
       const seg = document.createElement("div");
       seg.className = "arc-seg";
@@ -7290,7 +10806,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       const segTop = document.createElement("div");
       segTop.className = "arc-seg-top";
       const segLbl = document.createElement("span");
-      segLbl.textContent = `C0${{clip.clip_index}} · ${{cDur.toFixed(1)}}s`;
+      segLbl.textContent = `C${{clipNumStr}} · ${{cDur.toFixed(1)}}s`;
       const segF = document.createElement("span");
       segF.className = `arc-seg-f ${{isExt ? "ext" : ""}}`;
       segF.textContent = `${{cFrames}}f`;
@@ -7302,7 +10818,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       segRole.textContent = clip.seed_id || clip.beat_role || (`Clip ${{clip.clip_index}}`);
       const segSub = document.createElement("div");
       segSub.className = "arc-seg-cam";
-      segSub.textContent = `${{(clip.references || []).length}} ref(s) · 6-Section Ref2VA`;
+      const vCnt = (clip.voice_references || []).length;
+      segSub.textContent = vCnt > 0
+        ? `${{(clip.references || []).length}} img · ${{vCnt}} voice · Ref2VA`
+        : `${{(clip.references || []).length}} ref(s) · 6-Section Ref2VA`;
       const segMeter = document.createElement("div");
       segMeter.className = "arc-meter";
       const segFill = document.createElement("div");
@@ -7325,7 +10844,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       headLeft.className = "clip-head-left";
       const numSpan = document.createElement("span");
       numSpan.className = "clip-num";
-      numSpan.textContent = `CLIP 0${{clip.clip_index}}`;
+      numSpan.textContent = `CLIP ${{clipNumStr}}`;
       const tcSpan = document.createElement("span");
       tcSpan.className = "clip-tc";
       tcSpan.textContent = `${{startSec.toFixed(2)}}s → ${{endSec.toFixed(2)}}s`;
@@ -7370,12 +10889,38 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }});
       seedLbl.appendChild(seedInput);
 
+      const moveUpBtn = document.createElement("button");
+      moveUpBtn.type = "button";
+      moveUpBtn.className = "btn-xs btn-ghost";
+      moveUpBtn.textContent = "↑";
+      moveUpBtn.title = "Move clip up";
+      moveUpBtn.disabled = clipArrIdx === 0;
+      moveUpBtn.addEventListener("click", () => moveKcDraftClip(clipArrIdx, -1));
+
+      const moveDownBtn = document.createElement("button");
+      moveDownBtn.type = "button";
+      moveDownBtn.className = "btn-xs btn-ghost";
+      moveDownBtn.textContent = "↓";
+      moveDownBtn.title = "Move clip down";
+      moveDownBtn.disabled = clipArrIdx >= draft.clips.length - 1;
+      moveDownBtn.addEventListener("click", () => moveKcDraftClip(clipArrIdx, 1));
+
+      const removeClipBtn = document.createElement("button");
+      removeClipBtn.type = "button";
+      removeClipBtn.className = "btn-xs btn-danger";
+      removeClipBtn.textContent = "Remove";
+      removeClipBtn.title = "Remove clip and renumber remaining clips 1..N";
+      removeClipBtn.addEventListener("click", () => removeKcDraftClip(clipArrIdx));
+
       const rerollBtn = document.createElement("button");
       rerollBtn.type = "button";
       rerollBtn.className = "btn-sm";
       rerollBtn.textContent = `Re-Roll Clip ${{clip.clip_index}}`;
       rerollBtn.addEventListener("click", () => rerollKcClip(clip.clip_index, rerollBtn));
       headRight.appendChild(seedLbl);
+      headRight.appendChild(moveUpBtn);
+      headRight.appendChild(moveDownBtn);
+      headRight.appendChild(removeClipBtn);
       headRight.appendChild(rerollBtn);
       head.appendChild(headLeft);
       head.appendChild(headRight);
@@ -7411,15 +10956,53 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         pills.appendChild(rp);
       }});
 
+      (clip.voice_references || []).forEach((vr, vIdx) => {{
+        const aslot = vr.audio_slot || (vIdx + 1);
+        const stag = vr.speaker_tag || `S${{aslot}}`;
+        const targetText = vr.target_role === "subject" && vr.target_subject_slot
+          ? `<Subject ${{vr.target_subject_slot}}>`
+          : "Narrator";
+        const vp = document.createElement("span");
+        vp.className = "ref-pill voice";
+        const vStrong = document.createElement("strong");
+        vStrong.textContent = `<Audio ${{aslot}}>`;
+        vp.appendChild(vStrong);
+        vp.appendChild(document.createTextNode(` → ${{targetText}} (${{stag}}) ${{vr.drive_name || vr.voice_label || ""}}`));
+        const rmVBtn = document.createElement("button");
+        rmVBtn.type = "button";
+        rmVBtn.className = "ref-pill-rm";
+        rmVBtn.title = "Detach voice reference from this clip and re-compact <Audio 1..M>";
+        rmVBtn.textContent = "×";
+        rmVBtn.addEventListener("click", () => {{
+          clip.voice_references = (clip.voice_references || []).filter((_, j) => j !== vIdx);
+          recompactClipReferencesAndPrompt(clip);
+          renderKcDraft();
+        }});
+        vp.appendChild(rmVBtn);
+        pills.appendChild(vp);
+      }});
+
       const attachBtn = document.createElement("button");
       attachBtn.type = "button";
       attachBtn.className = "btn-xs btn-ghost";
       attachBtn.textContent = "+ Attach Asset";
       attachBtn.addEventListener("click", () => {{
+        kcState.attachingVoiceClipIndex = null;
         kcState.attachingClipIndex = kcState.attachingClipIndex === clip.clip_index ? null : clip.clip_index;
         renderKcDraft();
       }});
       pills.appendChild(attachBtn);
+
+      const attachVoiceBtn = document.createElement("button");
+      attachVoiceBtn.type = "button";
+      attachVoiceBtn.className = "btn-xs btn-violet";
+      attachVoiceBtn.textContent = "+ Attach Voice";
+      attachVoiceBtn.addEventListener("click", () => {{
+        kcState.attachingClipIndex = null;
+        kcState.attachingVoiceClipIndex = kcState.attachingVoiceClipIndex === clip.clip_index ? null : clip.clip_index;
+        renderKcDraft();
+      }});
+      pills.appendChild(attachVoiceBtn);
 
       const guards = document.createElement("div");
       guards.className = "guard-chips";
@@ -7482,6 +11065,103 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         body.appendChild(bar);
       }}
 
+      if (kcState.attachingVoiceClipIndex === clip.clip_index) {{
+        const vbar = document.createElement("div");
+        vbar.className = "clip-attach-bar";
+        const existingVIds = new Set((clip.voice_references || []).map((vr) => vr.drive_file_id));
+        const vCandidates = (kcState.voices || []).filter((v) => !existingVIds.has(v.id));
+        const currVLen = (clip.voice_references || []).length;
+        const currTotal = (clip.references || []).length + currVLen;
+        if (vCandidates.length && currVLen < 3 && currTotal < 12) {{
+          const vSel = document.createElement("select");
+          for (const v of vCandidates) {{
+            const opt = document.createElement("option");
+            opt.value = v.id;
+            opt.textContent = `${{v.name}} (${{v.format || "AUDIO"}})`;
+            vSel.appendChild(opt);
+          }}
+          const targetSel = document.createElement("select");
+          const personRefs = (clip.references || []).filter((r) => (r.kind || "person") === "person");
+          for (const pr of personRefs) {{
+            const opt = document.createElement("option");
+            opt.value = `subject:${{pr.picture_slot}}:${{pr.drive_file_id || ""}}`;
+            opt.textContent = `<Subject ${{pr.picture_slot}}> · ${{pr.drive_name || "person"}}`;
+            targetSel.appendChild(opt);
+          }}
+          const narrOpt = document.createElement("option");
+          narrOpt.value = "narrator";
+          narrOpt.textContent = "Off-Screen Narrator";
+          targetSel.appendChild(narrOpt);
+
+          const langSel = document.createElement("select");
+          for (const lang of VOICE_LANGUAGES) {{
+            const opt = document.createElement("option");
+            opt.value = lang;
+            opt.textContent = lang;
+            if (lang === "English") opt.selected = true;
+            langSel.appendChild(opt);
+          }}
+
+          const confirmVBtn = document.createElement("button");
+          confirmVBtn.type = "button";
+          confirmVBtn.className = "btn-xs btn-violet";
+          confirmVBtn.textContent = "Attach Voice & Re-Compact";
+          confirmVBtn.addEventListener("click", () => {{
+            const chosen = vCandidates.find((v) => v.id === vSel.value);
+            if (!chosen) return;
+            const tVal = targetSel.value || "narrator";
+            let tRole = "narrator";
+            let tSlot = null;
+            let tSubjId = null;
+            if (tVal.startsWith("subject:")) {{
+              const parts = tVal.split(":");
+              tRole = "subject";
+              tSlot = parseInt(parts[1], 10) || 1;
+              tSubjId = parts.slice(2).join(":") || null;
+            }}
+            const cleanLbl = chosen.voice_label || String(chosen.name || "voice").replace(/\\.[^.]+$/, "").replace(/[_-]+/g, " ");
+            clip.voice_references = (clip.voice_references || []).slice();
+            clip.voice_references.push({{
+              audio_slot: clip.voice_references.length + 1,
+              speaker_tag: `S${{clip.voice_references.length + 1}}`,
+              kind: "voice",
+              category: "voices",
+              voice_label: cleanLbl,
+              target_role: tRole,
+              target_subject_slot: tSlot,
+              target_subject_id: tSubjId,
+              language: langSel.value || "English",
+              drive_file_id: chosen.id,
+              drive_name: chosen.name,
+              drive_rel_path: chosen.drive_rel_path || `${{(state.status && state.status.refs_root_name) || "{DEFAULT_REFS_ROOT_NAME}"}}/voices/${{chosen.name}}`,
+              duration_sec: chosen.duration_sec || null,
+            }});
+            if (kcState.draft) {{
+              kcState.draft.dialogue_mode = "dialogue_allowed";
+            }}
+            recompactClipReferencesAndPrompt(clip);
+            kcState.attachingVoiceClipIndex = null;
+            renderKcDraft();
+          }});
+          vbar.appendChild(vSel);
+          vbar.appendChild(targetSel);
+          vbar.appendChild(langSel);
+          vbar.appendChild(confirmVBtn);
+        }} else {{
+          const msg = document.createElement("span");
+          msg.style.color = "var(--text-muted)";
+          if (currVLen >= 3) {{
+            msg.textContent = "Max 3 voice references (<Audio 1..3>) reached for this clip.";
+          }} else if (currTotal >= 12) {{
+            msg.textContent = "Max 12 combined visual + audio references reached for this clip.";
+          }} else {{
+            msg.textContent = "No unattached voice samples available. Upload voices in panel 4 or Reference Library -> Voices.";
+          }}
+          vbar.appendChild(msg);
+        }}
+        body.appendChild(vbar);
+      }}
+
       const promptArea = document.createElement("textarea");
       promptArea.className = "clip-prompt";
       promptArea.value = clip.prompt || "";
@@ -7495,11 +11175,12 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       const foot = document.createElement("div");
       foot.className = "clip-card-foot";
       const specSpan = document.createElement("span");
-      specSpan.textContent = `1344×768 16:9 · ${{cFrames}}f @ 24fps · r34l1sm ${{isRealismOn ? "ON" : "OFF"}} · Technical Guards Only`;
+      const effDims = isRealismOn ? `${{draftW}}×${{draftH}}` : `${{draftTurboW}}×${{draftTurboH}} Turbo (Prod ${{draftW}}×${{draftH}})`;
+      specSpan.textContent = `${{effDims}} ${{draftAr}} · ${{cFrames}}f @ 24fps · r34l1sm ${{isRealismOn ? "ON" : "OFF"}} · Technical Guards Only`;
       const termsSpan = document.createElement("span");
-      termsSpan.textContent = (clip.craft_lookup_terms && clip.craft_lookup_terms.length)
-        ? `craft-lookup metadata: ${{clip.craft_lookup_terms.join(" · ")}}`
-        : "craft-lookup metadata: none (optional)";
+      termsSpan.textContent = clip.compiler_backend
+        ? `Compiler: ${{clip.compiler_backend}}`
+        : "Compiler: Local Headless agy";
       foot.appendChild(specSpan);
       foot.appendChild(termsSpan);
 
@@ -7534,6 +11215,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       kcState.activeSeedId = null;
       kcState.pinningSeedId = null;
       kcState.attachingClipIndex = null;
+      kcState.attachingVoiceClipIndex = null;
       if ($("kcPremiseInput")) $("kcPremiseInput").value = "";
     }}
     try {{
@@ -7553,24 +11235,92 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       const manifest = data.channel_manifest || {{}};
       const prefs = data.preferences || {{}};
       kcState.channelManifest = manifest;
+      kcState.channelKind = String(data.channel_kind || manifest.channel_kind || prefs.channel_kind || (kcState.channelId === "character-swap" ? "character_swap" : "ref2va")).toLowerCase();
       kcState.displayTitle = manifest.display_title || prefs.display_title || kcState.channelId;
+      syncChannelKindWorkspaceUI();
+
+      if (kcState.channelKind === "character_swap") {{
+        swapState.videos = Array.isArray(data.videos) ? data.videos : [];
+        swapState.people = Array.isArray(data.people) ? data.people : [];
+        swapState.jobs = Array.isArray(data.swap_jobs) ? data.swap_jobs : [];
+        swapState.channelColabUrl = data.channel_colab_url || null;
+        if (opts.clearDraft) {{
+          swapState.selectedVideoId = null;
+          swapState.selectedCharacterId = null;
+          swapState.compiledPrompt = "";
+          swapState.instruction = data.default_swap_instruction || DEFAULT_SWAP_INSTRUCTION;
+          swapState.lastJobId = "";
+          swapState.activeOrtho = null;
+        }}
+        swapState.samTarget = prefs.default_sam_target || manifest.default_sam_target || swapState.samTarget || "person";
+        const rawCap = String(prefs.default_resolution_cap || manifest.default_resolution_cap || swapState.resolutionCap || "768").replace(/p$/i, "");
+        swapState.resolutionCap = rawCap === "480" ? "480" : "768";
+        const rawStyle = String(prefs.default_swap_style || manifest.default_swap_style || swapState.swapStyle || "true_replace").trim().toLowerCase();
+        swapState.swapStyle = rawStyle === "meld" ? "meld" : "true_replace";
+        const rawRefinerMode = prefs.default_prompt_refiner_mode || manifest.default_prompt_refiner_mode;
+        if (rawRefinerMode) {{
+          swapState.promptMode = rawRefinerMode === "verbatim" ? "verbatim" : "refined";
+        }} else if (typeof prefs.default_prompt_refiner === "boolean") {{
+          swapState.promptMode = prefs.default_prompt_refiner ? "refined" : "verbatim";
+        }} else if (typeof manifest.default_prompt_refiner === "boolean") {{
+          swapState.promptMode = manifest.default_prompt_refiner ? "refined" : "verbatim";
+        }}
+        swapState.backend = prefs.compiler_backend || prefs.default_compiler_backend || manifest.default_compiler_backend || swapState.backend || "agy-local";
+        swapState.samExpansionPx = Number(prefs.default_sam_expansion_px ?? prefs.default_mask_expansion_px ?? manifest.default_mask_expansion_px ?? swapState.samExpansionPx ?? 64);
+        const swapWmRaw = (prefs.watermark_enabled !== undefined)
+          ? prefs.watermark_enabled
+          : ((manifest.post_processing && manifest.post_processing.watermark && manifest.post_processing.watermark.enabled !== undefined)
+            ? manifest.post_processing.watermark.enabled
+            : (manifest.watermark_enabled !== undefined ? manifest.watermark_enabled : true));
+        swapState.watermarkEnabled = Boolean(swapWmRaw);
+
+        const caps = (data.compiler_capabilities && data.compiler_capabilities.backends) || {{}};
+        if ($("swapBackendSelect")) {{
+          $("swapBackendSelect").value = swapState.backend;
+          const qOpt = $("swapBackendSelect").querySelector('option[value="qwen3.8-27b"]');
+          if (qOpt && caps["qwen3.8-27b"]) qOpt.textContent = caps["qwen3.8-27b"].label;
+          const aOpt = $("swapBackendSelect").querySelector('option[value="agy-local"]');
+          if (aOpt && caps["agy-local"]) aOpt.textContent = caps["agy-local"].label;
+        }}
+        const rp = data.sticky_render_profile || manifest.sticky_render_profile || {{}};
+        renderChannelSwitcher();
+        renderChannelIdentityAndSettings();
+        applySwapProfileUI(rp.profile_id || prefs.render_profile || "swap_turbo_8step");
+        if (typeof renderSwapWorkspace === "function") renderSwapWorkspace();
+        pollKcColabStatus();
+        return;
+      }}
+
       kcState.aestheticVibe = manifest.aesthetic_vibe || (manifest.style_bible && manifest.style_bible.aesthetic_vibe) || prefs.aesthetic_vibe || "";
       kcState.styleBibleVersion = (manifest.style_bible && manifest.style_bible.version) || "5.0.0-aesthetic-profile";
       kcState.dialogueMode = manifest.dialogue_mode || prefs.dialogue_mode || "non_verbal_only";
       kcState.musicMode = manifest.music_mode || prefs.music_mode || "external_bed_only";
       kcState.episodeMode = manifest.episode_mode || prefs.episode_mode || "multi_scenario_montage";
       kcState.multiScenario = kcState.episodeMode === "multi_scenario_montage";
+      kcState.aspectRatio = normalizeAspectRatioJS(data.aspect_ratio || manifest.aspect_ratio || prefs.aspect_ratio || "9:16");
+      if (kcState.episodeMode === "custom_clip_builder") {{
+        kcState.builderMode = "custom";
+      }}
 
       kcState.people = data.people || [];
       kcState.assets = Array.isArray(data.assets) ? data.assets : [];
       kcState.assetSubfolders = deriveAssetSubfolders(kcState.assets, data.asset_subfolders);
       kcState.sets = data.sets || [];
+      kcState.voices = Array.isArray(data.voices) ? data.voices : [];
       kcState.music = data.music || [];
       kcState.episodes = data.episodes || [];
       kcState.seedAutoAssetBindingMap = data.seed_auto_asset_binding_map || {{}};
 
       kcState.clipCount = Number(prefs.default_clip_count || manifest.default_clip_count || 6);
       kcState.autopilot = Boolean(prefs.autopilot);
+      const kcWmRaw = (prefs.watermark_enabled !== undefined)
+        ? prefs.watermark_enabled
+        : ((manifest.post_processing && manifest.post_processing.watermark && manifest.post_processing.watermark.enabled !== undefined)
+          ? manifest.post_processing.watermark.enabled
+          : (manifest.watermark_enabled !== undefined ? manifest.watermark_enabled : true));
+      kcState.watermarkEnabled = Boolean(kcWmRaw);
+      if ($("kcWatermarkCheck")) $("kcWatermarkCheck").checked = kcState.watermarkEnabled;
+      if ($("kcWatermarkLabel")) $("kcWatermarkLabel").classList.toggle("on-crimson", kcState.watermarkEnabled);
       kcState.backend = prefs.compiler_backend || "agy-local";
       kcState.targetKnightCount = Math.max(1, Math.min(9, Number(prefs.target_knight_count || 2)));
       kcState.excludedSubjectIds = Array.isArray(prefs.excluded_subject_ids) ? prefs.excluded_subject_ids.slice() : [];
@@ -7585,6 +11335,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       $("kcBackendSelect").value = kcState.backend;
 
       const caps = (data.compiler_capabilities && data.compiler_capabilities.backends) || {{}};
+      const agyOpt = $("kcBackendSelect").querySelector('option[value="agy-local"]');
+      if (agyOpt && caps["agy-local"]) {{
+        agyOpt.textContent = caps["agy-local"].label;
+      }}
       const qwenOpt = $("kcBackendSelect").querySelector('option[value="qwen3.8-27b"]');
       if (qwenOpt && caps["qwen3.8-27b"]) {{
         qwenOpt.textContent = caps["qwen3.8-27b"].label;
@@ -7592,6 +11346,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       const rp = data.sticky_render_profile || manifest.sticky_render_profile || {{}};
       renderChannelSwitcher();
       renderChannelIdentityAndSettings();
+      applyKcAspectRatioUI(kcState.aspectRatio, false);
+      setKcBuilderMode(kcState.builderMode, {{ skipConfirm: true }});
       applyKcProfileUI(rp.profile_id || prefs.render_profile || "realism_30step");
       renderKcKnightCountBtns();
       updateKcComposerButtons();
@@ -7599,9 +11355,11 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       renderKcCast();
       renderKcAssets();
       renderKcSets();
+      renderKcVoices();
       renderKcMusic();
       renderKcEpisodes();
       renderKcDraft();
+      renderCustomClipComposer();
       pollKcColabStatus();
     }} catch (err) {{
       showAlert(err.message || `Failed to load channel pack "${{cid}}".`, "error");
@@ -7626,6 +11384,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           dialogue_mode,
           music_mode,
           episode_mode,
+          aspect_ratio: kcState.aspectRatio,
         }}),
       }});
       kcState.displayTitle = display_title;
@@ -7671,6 +11430,17 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       .slice(0, 40);
   }}
 
+  function setNewChannelKind(kind) {{
+    const norm = kind === "character_swap" ? "character_swap" : "ref2va";
+    kcState.newChannelKind = norm;
+    document.querySelectorAll("#newChannelKindChooser .kind-opt-btn").forEach((btn) => {{
+      btn.classList.toggle("active", btn.dataset.kind === norm);
+    }});
+    if ($("newChannelRef2vaFields")) $("newChannelRef2vaFields").style.display = norm === "ref2va" ? "flex" : "none";
+    if ($("newChannelSwapFields")) $("newChannelSwapFields").style.display = norm === "character_swap" ? "flex" : "none";
+    validateNewChannelSlug();
+  }}
+
   function validateNewChannelSlug() {{
     const raw = ($("newChannelIdInput") ? $("newChannelIdInput").value : "").trim().toLowerCase();
     const ok = CHANNEL_SLUG_RE.test(raw);
@@ -7678,7 +11448,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const pathEl = $("newChannelDrivePathPreview");
     const submitBtn = $("newChannelSubmitBtn");
     if (pathEl) {{
-      pathEl.textContent = `PLATODOOM_FILMS/channels/${{raw || "<slug>"}}/channel.json`;
+      pathEl.textContent = kcState.newChannelKind === "character_swap"
+        ? `channels/${{raw || "<slug>"}}/channel.json (+ jobs/)`
+        : `channels/${{raw || "<slug>"}}/channel.json`;
     }}
     if (hint) {{
       hint.className = `slug-status ${{ok ? "valid" : "invalid"}}`;
@@ -7698,7 +11470,12 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     $("newChannelDialogueSelect").value = "non_verbal_only";
     $("newChannelMusicSelect").value = "external_bed_only";
     $("newChannelEpisodeModeSelect").value = "multi_scenario_montage";
-    validateNewChannelSlug();
+    if ($("newChannelSwapProfileSelect")) $("newChannelSwapProfileSelect").value = "swap_turbo_8step";
+    if ($("newChannelSwapTargetInput")) $("newChannelSwapTargetInput").value = "person";
+    if ($("newChannelSwapResSelect")) $("newChannelSwapResSelect").value = "768";
+    if ($("newChannelSwapStyleSelect")) $("newChannelSwapStyleSelect").value = "true_replace";
+    if ($("newChannelSwapRefinerSelect")) $("newChannelSwapRefinerSelect").value = "refined";
+    setNewChannelKind(kcState.channelKind === "character_swap" ? "character_swap" : "ref2va");
     $("newChannelModal").classList.add("open");
     $("newChannelIdInput").focus();
   }}
@@ -7711,38 +11488,51 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     if (!validateNewChannelSlug()) return;
     const channel_id = $("newChannelIdInput").value.trim().toLowerCase();
     const display_title = $("newChannelTitleInput").value.trim() || channel_id;
-    const aesthetic_vibe = $("newChannelVibeInput").value.trim();
-    const dialogue_mode = $("newChannelDialogueSelect").value;
-    const music_mode = $("newChannelMusicSelect").value;
-    const episode_mode = $("newChannelEpisodeModeSelect").value;
+    const channel_kind = kcState.newChannelKind || "ref2va";
     const btn = $("newChannelSubmitBtn");
     btn.disabled = true;
     btn.textContent = "Creating...";
     try {{
+      let reqPayload;
+      if (channel_kind === "character_swap") {{
+        const refMode = $("newChannelSwapRefinerSelect") ? $("newChannelSwapRefinerSelect").value : "refined";
+        reqPayload = {{
+          channel_id,
+          channel_kind: "character_swap",
+          display_title,
+          render_profile: $("newChannelSwapProfileSelect") ? $("newChannelSwapProfileSelect").value : "swap_turbo_8step",
+          default_sam_target: ($("newChannelSwapTargetInput") ? $("newChannelSwapTargetInput").value.trim() : "") || "person",
+          default_resolution_cap: $("newChannelSwapResSelect") ? $("newChannelSwapResSelect").value : "768",
+          default_swap_style: $("newChannelSwapStyleSelect") ? $("newChannelSwapStyleSelect").value : "true_replace",
+          default_prompt_refiner: refMode !== "verbatim",
+          default_prompt_refiner_mode: refMode,
+        }};
+      }} else {{
+        reqPayload = {{
+          channel_id,
+          channel_kind: "ref2va",
+          display_title,
+          aesthetic_vibe: $("newChannelVibeInput").value.trim(),
+          dialogue_mode: $("newChannelDialogueSelect").value,
+          music_mode: $("newChannelMusicSelect").value,
+          episode_mode: $("newChannelEpisodeModeSelect").value,
+        }};
+      }}
       const res = await apiFetch("/api/channels", {{
         method: "POST",
         headers: {{ "Content-Type": "application/json" }},
-        body: JSON.stringify({{
-          channel_id,
-          display_title,
-          aesthetic_vibe,
-          dialogue_mode,
-          music_mode,
-          episode_mode,
-        }}),
+        body: JSON.stringify(reqPayload),
       }});
       const newCid = (res && res.channel_id) || channel_id;
       if (!kcState.channels.some((c) => c.channel_id === newCid)) {{
         kcState.channels.push({{
           channel_id: newCid,
+          channel_kind,
           display_title,
-          dialogue_mode,
-          music_mode,
-          episode_mode,
         }});
       }}
       closeNewChannelModal();
-      showAlert(`Created channel pack "${{newCid}}" (PLATODOOM_FILMS/channels/${{newCid}}/channel.json).`, "success");
+      showAlert(`Created ${{channel_kind === "character_swap" ? "Character Swap" : "Ref2VA"}} channel "${{newCid}}" (PLATODOOM_FILMS/channels/${{newCid}}/channel.json).`, "success");
       await loadKnightcoreChannel(newCid, {{ clearDraft: true }});
     }} catch (err) {{
       showAlert(err.message || "Failed to create channel.", "error");
@@ -7755,7 +11545,18 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   function buildKcSelectedAssets() {{
     const subjects = kcState.selectedSubjectIds.map((id, i) => {{
       const p = kcState.people.find((x) => x.id === id);
-      return p ? {{ label: `Subject ${{i + 1}}`, drive_file_id: p.id, drive_name: p.name, drive_rel_path: p.drive_rel_path, size_bytes: p.size_bytes || 0 }} : null;
+      return p ? {{
+        label: `Subject ${{i + 1}}`,
+        id: p.id,
+        name: p.name,
+        object_path: p.object_path || "",
+        gcs_uri: p.gcs_uri || "",
+        generation: p.generation || "",
+        drive_file_id: p.id,
+        drive_name: p.name,
+        drive_rel_path: p.object_path || p.drive_rel_path,
+        size_bytes: p.size_bytes || 0,
+      }} : null;
     }}).filter(Boolean);
     const exclItems = new Set(kcState.excludedItemIds || []);
     const selectedItemsSet = new Set(kcState.selectedItemIds || []);
@@ -7767,29 +11568,113 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         const lbl = a.asset_label || String(a.name || "").replace(/\\.[^.]+$/, "").replace(/[_-]+/g, " ");
         return {{
           item_id: `item_${{i + 1}}`,
+          id: a.id,
+          name: a.name,
           label: lbl,
           asset_label: lbl,
           kind,
           asset_subfolder: sub,
           category: "assets",
+          object_path: a.object_path || "",
+          gcs_uri: a.gcs_uri || "",
+          generation: a.generation || "",
           drive_file_id: a.id,
           drive_name: a.name,
-          drive_rel_path: a.drive_rel_path,
+          drive_rel_path: a.object_path || a.drive_rel_path,
           size_bytes: a.size_bytes || 0,
           selected: selectedItemsSet.has(a.id),
         }};
       }});
     const sets = kcState.selectedSetIds.map((id, i) => {{
       const s = kcState.sets.find((x) => x.id === id);
-      return s ? {{ set_id: `set_${{i + 1}}`, label: `Set ${{i + 1}}`, drive_file_id: s.id, drive_name: s.name, drive_rel_path: s.drive_rel_path, size_bytes: s.size_bytes || 0 }} : null;
+      return s ? {{
+        set_id: `set_${{i + 1}}`,
+        id: s.id,
+        name: s.name,
+        label: `Set ${{i + 1}}`,
+        object_path: s.object_path || "",
+        gcs_uri: s.gcs_uri || "",
+        generation: s.generation || "",
+        drive_file_id: s.id,
+        drive_name: s.name,
+        drive_rel_path: s.object_path || s.drive_rel_path,
+        size_bytes: s.size_bytes || 0,
+      }} : null;
     }}).filter(Boolean);
+    const voices = [];
+    const seenVoiceIds = new Set();
+    (kcState.selectedVoices || []).slice(0, 3).forEach((sv, idx) => {{
+      const v = (kcState.voices || []).find((x) => x.id === sv.id);
+      if (!v || seenVoiceIds.has(v.id)) return;
+      seenVoiceIds.add(v.id);
+      const subjIdx = sv.targetRole === "subject" && sv.targetSubjectId
+        ? (kcState.selectedSubjectIds || []).indexOf(sv.targetSubjectId)
+        : -1;
+      const targetRole = subjIdx >= 0 ? "subject" : "narrator";
+      voices.push({{
+        audio_slot: idx + 1,
+        speaker_tag: `S${{idx + 1}}`,
+        id: v.id,
+        name: v.name,
+        kind: "voice",
+        category: "voices",
+        voice_label: v.voice_label || String(v.name || "voice").replace(/\\.[^.]+$/, "").replace(/[_-]+/g, " "),
+        target_role: targetRole,
+        target_subject_slot: subjIdx >= 0 ? (subjIdx + 1) : null,
+        target_subject_id: subjIdx >= 0 ? sv.targetSubjectId : null,
+        language: sv.language || "English",
+        object_path: v.object_path || "",
+        gcs_uri: v.gcs_uri || "",
+        generation: v.generation || "",
+        drive_file_id: v.id,
+        drive_name: v.name,
+        drive_rel_path: v.object_path || v.drive_rel_path,
+        size_bytes: v.size_bytes || 0,
+        duration_sec: v.duration_sec || null,
+        selected: true,
+      }});
+    }});
+    for (const v of (kcState.voices || [])) {{
+      if (seenVoiceIds.has(v.id)) continue;
+      seenVoiceIds.add(v.id);
+      voices.push({{
+        id: v.id,
+        name: v.name,
+        kind: "voice",
+        category: "voices",
+        voice_label: v.voice_label || String(v.name || "voice").replace(/\\.[^.]+$/, "").replace(/[_-]+/g, " "),
+        target_role: "narrator",
+        target_subject_slot: null,
+        language: "English",
+        object_path: v.object_path || "",
+        gcs_uri: v.gcs_uri || "",
+        generation: v.generation || "",
+        drive_file_id: v.id,
+        drive_name: v.name,
+        drive_rel_path: v.object_path || v.drive_rel_path,
+        size_bytes: v.size_bytes || 0,
+        duration_sec: v.duration_sec || null,
+        selected: false,
+      }});
+    }}
     const m = kcState.music.find((x) => x.id === kcState.selectedMusicId);
-    const music = m ? {{ drive_file_id: m.id, drive_name: m.name, drive_rel_path: m.drive_rel_path, size_bytes: m.size_bytes || 0 }} : null;
-    return {{ subjects, items, sets, music }};
+    const music = m ? {{
+      id: m.id,
+      name: m.name,
+      object_path: m.object_path || "",
+      gcs_uri: m.gcs_uri || "",
+      generation: m.generation || "",
+      drive_file_id: m.id,
+      drive_name: m.name,
+      drive_rel_path: m.object_path || m.drive_rel_path,
+      size_bytes: m.size_bytes || 0,
+    }} : null;
+    return {{ subjects, items, sets, voices, music }};
   }}
 
   async function compileKcEpisode() {{
-    const {{ subjects, items, sets, music }} = buildKcSelectedAssets();
+    const {{ subjects, items, sets, voices, music }} = buildKcSelectedAssets();
+    const selectedVoiceCount = voices.filter((v) => v.selected).length;
     if (!subjects.length) {{
       showAlert("Select or randomize at least one cast portrait from people/ (<Picture 1..K>) before compiling.", "error");
       return;
@@ -7798,8 +11683,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     updateKcComposerButtons();
     const tel = $("kcCompilerTelemetry");
     tel.className = "compiler-telemetry";
+    const voiceSummary = selectedVoiceCount > 0 ? `, ${{selectedVoiceCount}} voice(s)` : "";
     tel.innerHTML = kcState.level2Enabled
-      ? `<div><strong>Compiling ${{kcState.clipCount}} Ref2VA clips via ${{kcState.backend}}</strong> &middot; channel: ${{kcState.channelId}} &middot; ${{subjects.length}} cast, ${{items.length}} asset(s), ${{sets.length}} set(s)...</div>`
+      ? `<div><strong>Compiling ${{kcState.clipCount}} Ref2VA clips via ${{kcState.backend}}</strong> &middot; channel: ${{kcState.channelId}} &middot; ${{subjects.length}} cast, ${{items.length}} asset(s), ${{sets.length}} set(s)${{voiceSummary}}...</div>`
       : `<div><strong>Building ${{kcState.clipCount}} verbatim 6-section Ref2VA clip cards...</strong></div>`;
     try {{
       const res = await apiFetch(chApi("/compile"), {{
@@ -7809,6 +11695,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           clip_count: kcState.clipCount,
           multi_scenario: kcState.multiScenario,
           episode_mode: kcState.episodeMode,
+          aspect_ratio: kcState.aspectRatio,
           premise: $("kcPremiseInput").value.trim(),
           level2_enabled: kcState.level2Enabled,
           backend: kcState.backend,
@@ -7817,11 +11704,13 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           subjects,
           items,
           sets,
+          voices,
           music,
         }}),
       }});
       kcState.draft = res.draft;
       kcState.attachingClipIndex = null;
+      kcState.attachingVoiceClipIndex = null;
       renderKcDraft();
       const ct = (res.draft && res.draft.compiler_telemetry) || {{}};
       tel.textContent = "";
@@ -7836,20 +11725,11 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         const b = document.createElement("strong");
         b.textContent = `Compiled via ${{ct.backend || kcState.backend}}`;
         d.appendChild(b);
-        d.appendChild(document.createTextNode(` · ${{(Number(ct.latency_ms || 0) / 1000).toFixed(1)}}s · LLM Prompt-Refiner Node (0 raw text dumps · 0 word/shot caps)`));
-        const chips = document.createElement("div");
-        chips.className = "term-chips";
-        for (const t of (ct.craft_lookup_terms || [])) {{
-          const c = document.createElement("span");
-          c.className = "term-chip";
-          c.textContent = String(t);
-          chips.appendChild(c);
-        }}
+        d.appendChild(document.createTextNode(` · ${{(Number(ct.latency_ms || 0) / 1000).toFixed(1)}}s · Local Headless agy (0 word/shot caps)`));
         tel.appendChild(d);
-        tel.appendChild(chips);
       }}
       if (res.published_episode && res.published_episode.ok) {{
-        showAlert(`Auto-Pilot published ${{res.published_episode.drive_rel_path}} to Google Drive!`, "success");
+        showAlert(`Auto-Pilot published ${{res.published_episode.gcs_uri || res.published_episode.object_path || res.published_episode.drive_rel_path}} to GCS!`, "success");
         await loadKnightcoreChannel(kcState.channelId);
       }}
     }} catch (err) {{
@@ -7861,7 +11741,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       errDiv.appendChild(errCode);
       errDiv.appendChild(document.createTextNode(err.message || "Compilation failed."));
       tel.appendChild(errDiv);
-      const offerVerbatim = err.code === "CRAFT_LOOKUP_UNAVAILABLE" || err.code === "AGY_UNAVAILABLE" || err.code === "AGY_TIMEOUT";
+      const offerVerbatim = err.code === "AGY_UNAVAILABLE" || err.code === "AGY_TIMEOUT";
       if (offerVerbatim) {{
         const qv = document.createElement("button");
         qv.id = "kcQuickVerbatimBtn";
@@ -7999,10 +11879,74 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     $("chEpisodeModeToggle").addEventListener("change", () => {{
       kcState.episodeMode = $("chEpisodeModeToggle").value;
       kcState.multiScenario = kcState.episodeMode === "multi_scenario_montage";
+      if (kcState.episodeMode === "custom_clip_builder") {{
+        setKcBuilderMode("custom", {{ skipConfirm: true }});
+      }} else {{
+        setKcBuilderMode("montage", {{ skipConfirm: true }});
+      }}
       if (kcState.draft) kcState.draft.episode_mode = kcState.episodeMode;
       renderChannelIdentityAndSettings();
       updateKcComposerButtons();
     }});
+  }}
+
+  // Spec 003: Aspect Ratio Toggle & Custom Clip Builder Event Listeners
+  document.querySelectorAll("#kcAspectRatioGroup .ar-btn").forEach((btn) => {{
+    btn.addEventListener("click", async () => {{
+      const nextAr = normalizeAspectRatioJS(btn.dataset.ar);
+      applyKcAspectRatioUI(nextAr, true);
+      try {{
+        await apiFetch(chApi("/settings"), {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify({{ aspect_ratio: nextAr }}),
+        }});
+      }} catch (err) {{
+        showAlert(err.message || "Failed to save aspect ratio.", "error");
+      }}
+    }});
+  }});
+
+  if ($("kcBuilderModeCustomBtn")) {{
+    $("kcBuilderModeCustomBtn").addEventListener("click", () => setKcBuilderMode("custom"));
+  }}
+  if ($("kcBuilderModeMontageBtn")) {{
+    $("kcBuilderModeMontageBtn").addEventListener("click", () => setKcBuilderMode("montage"));
+  }}
+  document.querySelectorAll("#ccRefPickerTabs button[data-cctab]").forEach((btn) => {{
+    btn.addEventListener("click", () => {{
+      kcState.customClip.pickerTab = btn.dataset.cctab || "people";
+      renderCustomClipComposer();
+    }});
+  }});
+  if ($("ccClearRefsBtn")) {{
+    $("ccClearRefsBtn").addEventListener("click", () => {{
+      kcState.customClip.visualRefs = [];
+      kcState.customClip.voiceRefs = [];
+      renderCustomClipComposer();
+    }});
+  }}
+  if ($("ccSituationInput")) {{
+    $("ccSituationInput").addEventListener("input", () => renderCustomClipComposer());
+  }}
+  if ($("ccFramesSelect")) {{
+    $("ccFramesSelect").addEventListener("change", () => {{
+      kcState.customClip.frames = Number($("ccFramesSelect").value || 124);
+    }});
+  }}
+  if ($("ccCameraStyleSelect")) {{
+    $("ccCameraStyleSelect").addEventListener("change", () => {{
+      kcState.customClip.cameraStyleId = $("ccCameraStyleSelect").value || "";
+    }});
+  }}
+  if ($("ccVerbatimCheck")) {{
+    $("ccVerbatimCheck").addEventListener("change", () => {{
+      kcState.customClip.verbatim = Boolean($("ccVerbatimCheck").checked);
+      renderCustomClipComposer();
+    }});
+  }}
+  if ($("ccCompileAddBtn")) {{
+    $("ccCompileAddBtn").addEventListener("click", compileAndAddCustomClip);
   }}
 
   document.querySelectorAll("#kcAssetsFilterBar button[data-kasset]").forEach((btn) => {{
@@ -8042,6 +11986,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     $("kcKnightRandMetric").textContent = `${{dt}} ms · 0 tok`;
     renderKcCast();
     renderKcSets();
+    renderKcVoices();
     updateKcApproveBar();
   }});
 
@@ -8238,10 +12183,258 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }});
     }} catch (_e) {{}}
   }});
+  if ($("kcWatermarkCheck")) {{
+    $("kcWatermarkCheck").addEventListener("change", async () => {{
+      kcState.watermarkEnabled = Boolean($("kcWatermarkCheck").checked);
+      if ($("kcWatermarkLabel")) $("kcWatermarkLabel").classList.toggle("on-crimson", kcState.watermarkEnabled);
+      if (kcState.draft) {{
+        kcState.draft.watermark_enabled = kcState.watermarkEnabled;
+        kcState.draft.post_processing = {{
+          watermark: {{ enabled: kcState.watermarkEnabled, duration_sec: 3.0 }},
+        }};
+      }}
+      updateKcApproveBar();
+      try {{
+        await apiFetch(chApi("/settings"), {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify({{ watermark_enabled: kcState.watermarkEnabled }}),
+        }});
+      }} catch (_e) {{}}
+    }});
+  }}
+  if ($("swapWatermarkCheck")) {{
+    $("swapWatermarkCheck").addEventListener("change", async () => {{
+      swapState.watermarkEnabled = Boolean($("swapWatermarkCheck").checked);
+      if ($("swapWatermarkHint")) {{
+        $("swapWatermarkHint").textContent = swapState.watermarkEnabled
+          ? "ON · Applied automatically on Full Swap export"
+          : "OFF · Raw swapped MP4 exported without watermark";
+      }}
+      updateSwapApproveBar();
+      try {{
+        await apiFetch(chApi("/settings"), {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify({{ watermark_enabled: swapState.watermarkEnabled }}),
+        }});
+      }} catch (_e) {{}}
+    }});
+  }}
+
+  function renderWmDriveVideoSelect(preferredFileId = null) {{
+    const sel = $("wmDriveVideoSelect");
+    const applyBtn = $("wmApplyNowBtn");
+    const hint = $("wmDriveVideoHint");
+    if (!sel) return;
+    const prevVal = preferredFileId || sel.value || "";
+    sel.textContent = "";
+    const videos = Array.isArray(wmState.videos) ? wmState.videos : [];
+    if (!videos.length) {{
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = wmState.loading
+        ? "Loading GCS videos..."
+        : "No videos found in GCS (render an episode/swap or upload to refs/videos/)";
+      sel.appendChild(opt);
+      if (applyBtn) applyBtn.disabled = true;
+      return;
+    }}
+    for (const v of videos) {{
+      const opt = document.createElement("option");
+      opt.value = v.file_id;
+      const sizeTxt = v.size_bytes ? ` · ${{fmtBytes(v.size_bytes)}}` : "";
+      const tag = v.already_watermarked
+        ? " [Already Watermarked]"
+        : (v.has_watermarked_sibling ? " [Has _watermarked sibling]" : "");
+      opt.textContent = `${{v.label || v.name}}${{sizeTxt}}${{tag}}`;
+      sel.appendChild(opt);
+    }}
+    if (prevVal && videos.some((v) => v.file_id === prevVal)) {{
+      sel.value = prevVal;
+    }} else {{
+      const firstClean = videos.find((v) => !v.already_watermarked);
+      sel.value = firstClean ? firstClean.file_id : videos[0].file_id;
+    }}
+    updateWmSelectedVideoUI();
+  }}
+
+  function updateWmSelectedVideoUI() {{
+    const sel = $("wmDriveVideoSelect");
+    const applyBtn = $("wmApplyNowBtn");
+    const hint = $("wmDriveVideoHint");
+    if (!sel || !applyBtn) return;
+    const chosen = (wmState.videos || []).find((v) => v.file_id === sel.value) || null;
+    const busy = Boolean(wmState.activeJobId);
+    if (!chosen) {{
+      applyBtn.disabled = true;
+      return;
+    }}
+    if (chosen.already_watermarked) {{
+      applyBtn.disabled = true;
+      applyBtn.textContent = "Already Watermarked";
+      if (hint) {{
+        hint.textContent = `"${{chosen.name}}" already has the PLATODOOM CRT watermark applied. Pick an unwatermarked source video to avoid double-watermarking.`;
+      }}
+    }} else {{
+      applyBtn.disabled = busy;
+      applyBtn.textContent = busy ? "Processing..." : "Apply 3s CRT Watermark";
+      if (hint) {{
+        const stem = String(chosen.name || "video").replace(/\\.[^.]+$/, "");
+        hint.textContent = `Non-destructive: streams "${{chosen.name}}" from GCS, applies the 3.0s centered PLATODOOM Y-axis CRT glitch + full-frame CRT shutdown + subtle audio, saves "${{stem}}_watermarked.mp4" in GCS, and refreshes the web feed package.`;
+      }}
+    }}
+  }}
+
+  async function loadWmDriveVideos(preferredFileId = null) {{
+    wmState.loading = true;
+    renderWmDriveVideoSelect(preferredFileId);
+    try {{
+      const data = await apiFetch(`/api/watermark/videos?channel_id=${{encodeURIComponent(kcState.channelId || "knightcore")}}`);
+      wmState.videos = Array.isArray(data && data.videos) ? data.videos : [];
+    }} catch (err) {{
+      wmState.videos = [];
+      showAlert(err.message || "Failed to list GCS videos for watermarking.", "error");
+    }} finally {{
+      wmState.loading = false;
+      renderWmDriveVideoSelect(preferredFileId);
+    }}
+  }}
+
+  function setWmOnDemandOpen(open, preferredFileId = null) {{
+    wmState.open = Boolean(open);
+    const panel = $("wmOnDemandPanel");
+    const btn = $("wmOnDemandToggleBtn");
+    if (panel) panel.classList.toggle("open", wmState.open);
+    if (btn) btn.classList.toggle("btn-primary", wmState.open);
+    if (wmState.open) {{
+      loadWmDriveVideos(preferredFileId);
+      if (panel && typeof panel.scrollIntoView === "function") {{
+        panel.scrollIntoView({{ behavior: "smooth", block: "nearest" }});
+      }}
+    }}
+  }}
+
+  function renderWmJobState(job) {{
+    if (!job) return;
+    const pWrap = $("wmProgressWrap");
+    const pMsg = $("wmProgressMsg");
+    const pPct = $("wmProgressPct");
+    const pFill = $("wmProgressFill");
+    const rBox = $("wmResultBox");
+    const rTitle = $("wmResultTitle");
+    const rLink = $("wmResultDriveLink");
+    const rVid = $("wmResultVideo");
+
+    if (pWrap) pWrap.classList.add("show");
+    if (pMsg) pMsg.textContent = job.message || job.stage || "";
+    const pct = Math.max(0, Math.min(100, Number(job.progress_pct || 0)));
+    if (pPct) pPct.textContent = job.state === "failed" ? "FAILED" : `${{pct}}%`;
+    if (pFill) pFill.style.width = `${{pct}}%`;
+
+    if (job.state === "completed" && job.output) {{
+      wmState.activeJobId = null;
+      if (rBox) rBox.classList.add("show");
+      if (rTitle) rTitle.textContent = `Saved ${{job.output.name}} (${{job.output.width}}×${{job.output.height}} · ${{job.output.duration_sec}}s · ${{fmtBytes(job.output.size_bytes || 0)}})`;
+      if (rLink) rLink.href = job.output.web_view_link || "#";
+      if (rVid && job.output.media_url) {{
+        rVid.src = job.output.media_url;
+      }}
+      updateWmSelectedVideoUI();
+    }} else if (job.state === "failed") {{
+      wmState.activeJobId = null;
+      if (rBox) rBox.classList.remove("show");
+      updateWmSelectedVideoUI();
+    }}
+  }}
+
+  async function pollWmJobStatus(jobId) {{
+    if (wmState.pollTimer) {{
+      clearTimeout(wmState.pollTimer);
+      wmState.pollTimer = null;
+    }}
+    if (!jobId) return;
+    try {{
+      const res = await apiFetch(`/api/watermark/jobs/${{encodeURIComponent(jobId)}}`);
+      const job = res && res.job;
+      if (!job) return;
+      renderWmJobState(job);
+      if (job.active) {{
+        wmState.pollTimer = setTimeout(() => pollWmJobStatus(jobId), 1200);
+      }} else if (job.state === "completed") {{
+        showAlert(`Watermarked video "${{job.output && job.output.name}}" saved to GCS!`, "success");
+        await loadWmDriveVideos();
+        if (kcState.loaded) await loadKnightcoreChannel(kcState.channelId);
+      }} else if (job.state === "failed") {{
+        showAlert(job.error || "On-demand watermark failed.", "error");
+      }}
+    }} catch (_err) {{
+      if (wmState.activeJobId === jobId) {{
+        wmState.pollTimer = setTimeout(() => pollWmJobStatus(jobId), 2500);
+      }}
+    }}
+  }}
+
+  async function startOnDemandWatermark(targetOverride = null) {{
+    const sel = $("wmDriveVideoSelect");
+    const chosen = targetOverride || ((wmState.videos || []).find((v) => v.file_id === (sel && sel.value)) || null);
+    if (!chosen || (!chosen.object_path && !chosen.file_id)) {{
+      showAlert("Select a GCS video first.", "error");
+      return;
+    }}
+    if ($("wmResultBox")) $("wmResultBox").classList.remove("show");
+    try {{
+      const res = await apiFetch("/api/watermark/apply", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{
+          file_id: chosen.file_id || "",
+          object_path: chosen.object_path || "",
+          filename: chosen.name || "",
+          source_kind: chosen.source_kind || "gcs",
+          channel_id: chosen.channel_id || null,
+          channel_title: chosen.channel_title || null,
+          video_id: chosen.video_id || null,
+          video_kind: chosen.video_kind || null,
+        }}),
+      }});
+      const job = res && res.job;
+      if (job && job.job_id) {{
+        wmState.activeJobId = job.job_id;
+        renderWmJobState(job);
+        updateWmSelectedVideoUI();
+        pollWmJobStatus(job.job_id);
+      }}
+    }} catch (err) {{
+      showAlert(err.message || "Could not start on-demand watermark job.", "error");
+    }}
+  }}
+
+  function triggerQuickOnDemandWatermark(videoObj) {{
+    setWmOnDemandOpen(true, videoObj && videoObj.file_id ? videoObj.file_id : null);
+    startOnDemandWatermark(videoObj);
+  }}
+
+  if ($("wmOnDemandToggleBtn")) {{
+    $("wmOnDemandToggleBtn").addEventListener("click", () => setWmOnDemandOpen(!wmState.open));
+  }}
+  if ($("wmClosePanelBtn")) {{
+    $("wmClosePanelBtn").addEventListener("click", () => setWmOnDemandOpen(false));
+  }}
+  if ($("wmRefreshVideosBtn")) {{
+    $("wmRefreshVideosBtn").addEventListener("click", () => loadWmDriveVideos());
+  }}
+  if ($("wmDriveVideoSelect")) {{
+    $("wmDriveVideoSelect").addEventListener("change", updateWmSelectedVideoUI);
+  }}
+  if ($("wmApplyNowBtn")) {{
+    $("wmApplyNowBtn").addEventListener("click", () => startOnDemandWatermark(null));
+  }}
   $("kcGenerateBtn").addEventListener("click", compileKcEpisode);
   $("kcResetDraftBtn").addEventListener("click", () => {{
     kcState.draft = null;
     kcState.attachingClipIndex = null;
+    kcState.attachingVoiceClipIndex = null;
     renderKcDraft();
   }});
   $("kcPublishBtn").addEventListener("click", async () => {{
@@ -8249,13 +12442,18 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     $("kcPublishBtn").disabled = true;
     try {{
       syncDraftPromptsForProfile(kcState.profileId);
+      syncKcDraftAssetsAndMusic();
+      kcState.draft.watermark_enabled = Boolean(kcState.watermarkEnabled);
+      kcState.draft.post_processing = {{
+        watermark: {{ enabled: Boolean(kcState.watermarkEnabled), duration_sec: 3.0 }},
+      }};
       const res = await apiFetch(chApi("/episodes/publish"), {{
         method: "POST",
         headers: {{ "Content-Type": "application/json" }},
         body: JSON.stringify({{ episode: kcState.draft }}),
       }});
       const p = KC_PROFILES[kcState.profileId] || KC_PROFILES.realism_30step;
-      showAlert(`Published ${{res.drive_rel_path}} (${{res.verified_assets_count}} Drive assets verified). Ready for ${{p.notebookName}}!`, "success");
+      showAlert(`Published ${{res.gcs_uri || res.object_path || res.drive_rel_path}} (${{res.verified_assets_count}} GCS assets verified). Ready for ${{p.notebookName}}!`, "success");
       await loadKnightcoreChannel(kcState.channelId);
     }} catch (err) {{
       showAlert(err.message, "error");
@@ -8294,6 +12492,63 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     await loadKnightcoreChannel(kcState.channelId);
   }});
 
+  if ($("kcUploadVoiceBtn") && $("kcVoiceFileInput")) {{
+    $("kcUploadVoiceBtn").addEventListener("click", () => $("kcVoiceFileInput").click());
+    $("kcVoiceFileInput").addEventListener("change", async (ev) => {{
+      const f = ev.target.files && ev.target.files[0];
+      ev.target.value = "";
+      if (!f) return;
+      const btn = $("kcUploadVoiceBtn");
+      const statusEl = $("kcVoiceUploadStatus");
+      btn.disabled = true;
+      btn.textContent = "Uploading...";
+      if (statusEl) {{
+        statusEl.style.display = "block";
+        statusEl.style.color = "#bae6fd";
+        statusEl.textContent = `Uploading "${{f.name}}" to Drive voices/...`;
+      }}
+      try {{
+        const fd = new FormData();
+        fd.append("file", f, f.name);
+        const uploaded = await apiFetch(chApi("/voices/upload"), {{ method: "POST", body: fd }});
+        const uploadedId = (uploaded && uploaded.file && uploaded.file.id) || (uploaded && uploaded.id) || null;
+        let autoSelected = false;
+        if (uploadedId && !(kcState.selectedVoices || []).some((sv) => sv.id === uploadedId) && (kcState.selectedVoices || []).length < 3) {{
+          const usedSubjIds = new Set((kcState.selectedVoices || []).map((sv) => sv.targetSubjectId).filter(Boolean));
+          const nextFreeSubjId = (kcState.selectedSubjectIds || []).find((sid) => !usedSubjIds.has(sid)) || null;
+          kcState.selectedVoices = (kcState.selectedVoices || []).slice();
+          kcState.selectedVoices.push({{
+            id: uploadedId,
+            targetRole: nextFreeSubjId ? "subject" : "narrator",
+            targetSubjectId: nextFreeSubjId,
+            language: "English",
+          }});
+          autoSelected = true;
+        }}
+        const durVal = uploaded && uploaded.duration_sec != null ? Number(uploaded.duration_sec) : NaN;
+        const durTxt = Number.isFinite(durVal) ? ` (${{durVal.toFixed(1)}}s)` : "";
+        if (statusEl) {{
+          statusEl.style.color = "#86efac";
+          statusEl.textContent = autoSelected
+            ? `Uploaded & selected "${{f.name}}"${{durTxt}} as voice reference.`
+            : `Uploaded "${{f.name}}"${{durTxt}} to voices/ (3/3 voice slots already selected).`;
+        }}
+        showAlert(`Uploaded voice reference "${{f.name}}"${{durTxt}} to voices/.`, "success");
+        await loadKnightcoreChannel(kcState.channelId);
+        loadLibrary();
+      }} catch (err) {{
+        if (statusEl) {{
+          statusEl.style.color = "#fca5a5";
+          statusEl.textContent = `Upload failed: ${{err.message}}`;
+        }}
+        showAlert(err.message, "error");
+      }} finally {{
+        btn.disabled = false;
+        btn.textContent = "+ Upload Voice";
+      }}
+    }});
+  }}
+
   $("kcUploadMusicBtn").addEventListener("click", () => $("kcMusicFileInput").click());
   $("kcMusicFileInput").addEventListener("change", async (ev) => {{
     const f = ev.target.files && ev.target.files[0];
@@ -8310,10 +12565,1437 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }}
   }});
 
-  // Inspect post-OAuth query notices & optional workspace deep link
+  // -------------------------------------------------------------------------
+  // Video-to-Video Character Swap LoRA V1.5 Controller (H3 Relay 2.0 + SAM 3.1)
+  // -------------------------------------------------------------------------
+  function computeH3CanvasJS(rawW, rawH, cap = "768") {{
+    const w = Math.max(1, Number(rawW || 1344));
+    const h = Math.max(1, Number(rawH || 736));
+    const normCap = String(cap || "768").replace(/p$/i, "");
+    const maxPixels = normCap === "480" ? 500000 : 1000000;
+    const minSide = 256;
+    const scale = Math.sqrt(maxPixels / (w * h));
+    const tw = Math.max(minSide, Math.round((w * scale) / 32) * 32);
+    const th = Math.max(minSide, Math.round((h * scale) / 32) * 32);
+    return {{ width: tw, height: th }};
+  }}
+
+  function estimateRelayWindowsJS(durSec) {{
+    const d = Number(durSec || 0);
+    if (!Number.isFinite(d) || d <= 0) return 0;
+    const totalF = Math.max(1, Math.round(d * 24));
+    if (totalF <= 124) return 1;
+    const stride = 124 - 18; // 106 new frames per continuation window
+    return 1 + Math.ceil((totalF - 124) / stride);
+  }}
+
+  function getSelectedSwapVideo() {{
+    return (swapState.videos || []).find((v) => v.id === swapState.selectedVideoId) || null;
+  }}
+
+  function getSelectedSwapCharacter() {{
+    return (swapState.people || []).find((p) => p.id === swapState.selectedCharacterId) || null;
+  }}
+
+  function updateSwapGeometryAndAdvisory() {{
+    const vid = getSelectedSwapVideo();
+    const geoEl = $("swapVideoGeometryNote");
+    const warnEl = $("swapLongClipWarn");
+    const warnTxt = $("swapLongClipWarnText");
+    if (!vid || !geoEl) {{
+      if (warnEl) warnEl.classList.remove("show");
+      return;
+    }}
+    const totalDur = Number(vid.duration_sec || 0);
+    const startSec = Math.max(0, Number(swapState.startSec || 0));
+    const durInput = Math.max(0, Number(swapState.durationSec || 0));
+    const effDur = durInput > 0
+      ? Math.min(durInput, Math.max(0, totalDur - startSec))
+      : Math.max(0, totalDur - startSec);
+    const canvas = computeH3CanvasJS(vid.width || 1344, vid.height || 736, swapState.resolutionCap);
+    const windows = estimateRelayWindowsJS(effDur || totalDur);
+    const isHero = swapState.profileId === "swap_hero_30step";
+    const etaLo = isHero ? windows * 7 : windows * 1;
+    const etaHi = isHero ? windows * 9 : windows * 2;
+    const audioStr = vid.has_audio === false ? "Silent (auto-padded)" : "Has Audio (preserved)";
+    const sliceStr = durInput > 0
+      ? `Slice: ${{startSec.toFixed(1)}}s → ${{(startSec + effDur).toFixed(1)}}s (${{effDur.toFixed(1)}}s)`
+      : (startSec > 0 ? `Trim from ${{startSec.toFixed(1)}}s (${{effDur.toFixed(1)}}s)` : `Full clip (${{totalDur.toFixed(1)}}s)`);
+    geoEl.textContent = `Output: ${{canvas.width}}×${{canvas.height}} @ 24fps (${{swapState.resolutionCap}}) · ${{sliceStr}} · ${{windows}} Relay window${{windows === 1 ? "" : "s"}} · ${{audioStr}} · Est. ~${{etaLo}}–${{etaHi}}m on A100`;
+
+    if (warnEl && warnTxt) {{
+      if (effDur > 30.0) {{
+        warnTxt.textContent = `Long clip advisory (${{effDur.toFixed(1)}}s, ~${{windows}} windows, est. ~${{etaLo}}–${{etaHi}} min in ${{isHero ? "30-Step Hero" : "8-Step Turbo"}} mode). Consider testing a cheap 5s slice first!`;
+        warnEl.classList.add("show");
+      }} else {{
+        warnEl.classList.remove("show");
+      }}
+    }}
+  }}
+
+  function renderSwapVideos() {{
+    const grid = $("swapVideoGrid");
+    if (!grid) return;
+    grid.textContent = "";
+    const videos = Array.isArray(swapState.videos) ? swapState.videos : [];
+    const validIds = new Set(videos.map((v) => v.id));
+    if (swapState.selectedVideoId && !validIds.has(swapState.selectedVideoId)) {{
+      swapState.selectedVideoId = null;
+    }}
+    if ($("swapVideoCountBadge")) {{
+      $("swapVideoCountBadge").innerHTML = `<strong>${{videos.length}}</strong> video${{videos.length === 1 ? "" : "s"}}`;
+    }}
+    if (!videos.length) {{
+      const empty = document.createElement("div");
+      empty.style.cssText = "grid-column:1/-1;font-size:11.5px;color:var(--text-dim);padding:6px 2px;";
+      empty.textContent = "No source videos in Drive videos/ yet. Drop an .mp4 or .mov above to upload directly.";
+      grid.appendChild(empty);
+    }} else {{
+      for (const v of videos) {{
+        const isSel = v.id === swapState.selectedVideoId;
+        const tile = document.createElement("div");
+        tile.className = `swap-video-tile ${{isSel ? "selected" : ""}}`;
+        tile.addEventListener("click", () => {{
+          swapState.selectedVideoId = isSel ? null : v.id;
+          renderSwapVideos();
+          updateSwapApproveBar();
+        }});
+
+        const thumb = document.createElement("div");
+        thumb.className = "swap-video-thumb";
+        if (v.thumbnail_url) {{
+          const img = document.createElement("img");
+          img.src = v.thumbnail_url;
+          img.alt = v.name;
+          img.loading = "lazy";
+          thumb.appendChild(img);
+        }}
+        const slot = document.createElement("span");
+        slot.className = "swap-slot-badge";
+        slot.textContent = isSel ? "<Video 1>" : "VIDEO";
+        thumb.appendChild(slot);
+        if (Number.isFinite(Number(v.duration_sec)) && Number(v.duration_sec) > 0) {{
+          const db = document.createElement("span");
+          db.className = "swap-dur-badge";
+          db.textContent = `${{Number(v.duration_sec).toFixed(1)}}s`;
+          thumb.appendChild(db);
+        }}
+
+        const foot = document.createElement("div");
+        foot.className = "swap-tile-foot";
+        const nm = document.createElement("div");
+        nm.className = "swap-tile-name";
+        nm.textContent = v.name;
+        nm.title = v.name;
+        const meta = document.createElement("div");
+        meta.className = "swap-tile-meta";
+        const parts = [];
+        if (v.width && v.height) parts.push(`${{v.width}}×${{v.height}}`);
+        if (v.has_audio === false) parts.push("Silent");
+        else if (v.has_audio === true) parts.push("Audio");
+        const wEst = v.estimated_window_count || v.estimated_windows || estimateRelayWindowsJS(v.duration_sec || 0);
+        if (wEst) parts.push(`${{wEst}}w`);
+        meta.textContent = parts.join(" · ") || fmtBytes(v.size_bytes || 0);
+        foot.appendChild(nm);
+        foot.appendChild(meta);
+        tile.appendChild(thumb);
+        tile.appendChild(foot);
+        grid.appendChild(tile);
+      }}
+    }}
+
+    const selVid = getSelectedSwapVideo();
+    const wrap = $("swapVideoPreviewWrap");
+    const player = $("swapVideoPlayer");
+    if (selVid && wrap && player) {{
+      wrap.classList.add("show");
+      const nextSrc = selVid.media_url || "";
+      if (player.dataset.boundSrc !== nextSrc) {{
+        player.dataset.boundSrc = nextSrc;
+        if (selVid.thumbnail_url) player.poster = selVid.thumbnail_url;
+        player.src = nextSrc;
+      }}
+      updateSwapGeometryAndAdvisory();
+    }} else if (wrap && player) {{
+      wrap.classList.remove("show");
+      if (player.dataset.boundSrc) {{
+        player.pause();
+        player.removeAttribute("src");
+        player.dataset.boundSrc = "";
+      }}
+      if ($("swapLongClipWarn")) $("swapLongClipWarn").classList.remove("show");
+    }}
+  }}
+
+  function renderSwapCharacters() {{
+    const grid = $("swapCharGrid");
+    if (!grid) return;
+    grid.textContent = "";
+    const people = Array.isArray(swapState.people) ? swapState.people : [];
+    const validIds = new Set(people.map((p) => p.id));
+    if (swapState.selectedCharacterId && !validIds.has(swapState.selectedCharacterId)) {{
+      swapState.selectedCharacterId = null;
+    }}
+    if ($("swapCharCountBadge")) {{
+      $("swapCharCountBadge").innerHTML = `<strong>${{people.length}}</strong> character${{people.length === 1 ? "" : "s"}}`;
+    }}
+    if (!people.length) {{
+      const empty = document.createElement("div");
+      empty.style.cssText = "grid-column:1/-1;font-size:11.5px;color:var(--text-dim);padding:6px 2px;";
+      empty.textContent = "No portraits in Drive people/ yet. Upload a character portrait or sheet above.";
+      grid.appendChild(empty);
+    }} else {{
+      for (const p of people) {{
+        const isSel = p.id === swapState.selectedCharacterId;
+        const tile = document.createElement("div");
+        tile.className = `swap-char-tile ${{isSel ? "selected" : ""}}`;
+        tile.addEventListener("click", () => {{
+          swapState.selectedCharacterId = isSel ? null : p.id;
+          renderSwapCharacters();
+          updateSwapApproveBar();
+        }});
+        const thumb = document.createElement("div");
+        thumb.className = "swap-char-thumb";
+        if (p.thumbnail_url) {{
+          const img = document.createElement("img");
+          img.src = p.thumbnail_url;
+          img.alt = p.name;
+          img.loading = "lazy";
+          thumb.appendChild(img);
+        }}
+        const slot = document.createElement("span");
+        slot.className = "swap-slot-badge";
+        slot.textContent = isSel ? "<Picture 1>" : "CHAR";
+        thumb.appendChild(slot);
+
+        const foot = document.createElement("div");
+        foot.className = "swap-tile-foot";
+        const nm = document.createElement("div");
+        nm.className = "swap-tile-name";
+        nm.textContent = p.name;
+        nm.title = p.name;
+        const meta = document.createElement("div");
+        meta.className = "swap-tile-meta";
+        const lowRes = p.width && p.height && Math.min(Number(p.width), Number(p.height)) < 768;
+        meta.textContent = (p.width && p.height ? `${{p.width}}×${{p.height}}` : fmtBytes(p.size_bytes || 0)) + (lowRes ? " · ⚠ <768px" : "");
+        foot.appendChild(nm);
+        foot.appendChild(meta);
+        tile.appendChild(thumb);
+        tile.appendChild(foot);
+        grid.appendChild(tile);
+      }}
+    }}
+
+    const boundEl = $("swapCharBoundInfo");
+    const selChar = getSelectedSwapCharacter();
+    if (boundEl) {{
+      if (selChar) {{
+        const lowRes = selChar.width && selChar.height && Math.min(Number(selChar.width), Number(selChar.height)) < 768;
+        boundEl.textContent = `Bound <Picture 1>: ${{selChar.name}}${{selChar.width && selChar.height ? ` (${{selChar.width}}×${{selChar.height}})` : ""}}${{lowRes ? " · Non-blocking advisory: short edge < 768px" : ""}}`;
+      }} else {{
+        boundEl.textContent = "Click one portrait above to bind <Picture 1> (strictly 1 character per swap job).";
+      }}
+    }}
+  }}
+
+  function renderSwapOrthoInline() {{
+    const box = $("swapOrthoInlineBox");
+    if (!box) return;
+    const ao = swapState.activeOrtho;
+    if (!ao) {{
+      box.classList.remove("show");
+      return;
+    }}
+    box.classList.add("show");
+    if ($("swapOrthoOrigImg")) $("swapOrthoOrigImg").src = ao.origUrl || "";
+    if ($("swapOrthoCleanImg")) $("swapOrthoCleanImg").src = `${{ao.preview_url}}?t=${{Date.now()}}`;
+    if ($("swapOrthoInlineDiag")) {{
+      $("swapOrthoInlineDiag").textContent = `${{(ao.resolution || [1024, 1024]).join("x")}} · ${{ao.pose || "neutral"}} · ${{(Number(ao.latency_ms || 0) / 1000).toFixed(1)}}s`;
+    }}
+  }}
+
+  async function uploadSwapVideoFile(file) {{
+    if (!file) return;
+    const st = $("swapVideoUploadStatus");
+    const lower = String(file.name || "").toLowerCase();
+    if (!lower.endsWith(".mp4") && !lower.endsWith(".mov")) {{
+      if (st) {{ st.className = "swap-upload-status show err"; st.textContent = "Only .mp4 and .mov source videos are supported."; }}
+      showAlert("Only .mp4 and .mov source videos are supported.", "error");
+      return;
+    }}
+    if (file.size <= 0 || file.size > MAX_VIDEO_BYTES) {{
+      const msg = file.size <= 0 ? "Video file is empty (0 bytes)." : `Video (${{fmtBytes(file.size)}}) exceeds 250 MiB limit.`;
+      if (st) {{ st.className = "swap-upload-status show err"; st.textContent = msg; }}
+      showAlert(msg, "error");
+      return;
+    }}
+    if (st) {{
+      st.className = "swap-upload-status show";
+      st.textContent = `Validating via local ffprobe & streaming "${{file.name}}" (${{fmtBytes(file.size)}}) to Drive videos/...`;
+    }}
+    try {{
+      const fd = new FormData();
+      fd.append("category", "videos");
+      fd.append("conflict_policy", $("conflictPolicySelect") ? $("conflictPolicySelect").value : "unique_suffix");
+      fd.append("file", file, file.name);
+      const res = await apiFetch("/api/files/upload", {{ method: "POST", body: fd }});
+      const fid = (res && res.file && res.file.id) || (res && res.id) || null;
+      if (fid) swapState.selectedVideoId = fid;
+      if (st) {{
+        const durVal = (res && res.duration_sec) || (res && res.file && res.file.duration_sec);
+        const dur = durVal ? `(${{Number(durVal).toFixed(1)}}s)` : "";
+        st.className = "swap-upload-status show ok";
+        st.textContent = `Uploaded & bound <Video 1>: "${{(res.file && res.file.name) || file.name}}" ${{dur}}`;
+      }}
+      showAlert(`Uploaded source video "${{file.name}}" to shared Drive videos/.`, "success");
+      await loadKnightcoreChannel(kcState.channelId);
+      loadLibrary();
+    }} catch (err) {{
+      if (st) {{ st.className = "swap-upload-status show err"; st.textContent = `Upload failed: ${{err.message}}`; }}
+      showAlert(err.message, "error");
+    }}
+  }}
+
+  async function runSwapInlineOrthoPreview(file, replacePreviewId = null) {{
+    const st = $("swapCharUploadStatus");
+    if (st) {{
+      st.className = "swap-upload-status show";
+      st.textContent = `Running Gemini portrait cleanup on "${{file.name}}"...`;
+    }}
+    try {{
+      const pose = ($("swapCharOrthoPose") && $("swapCharOrthoPose").value) || "neutral";
+      const fd = new FormData();
+      fd.append("category", "people");
+      fd.append("pose", pose);
+      if (replacePreviewId) fd.append("replace_preview_id", replacePreviewId);
+      fd.append("file", file, file.name);
+      const res = await apiFetch("/api/ortho/preview", {{ method: "POST", body: fd }});
+      const origUrl = swapState.activeOrtho && swapState.activeOrtho.origUrl ? swapState.activeOrtho.origUrl : URL.createObjectURL(file);
+      swapState.activeOrtho = Object.assign({{ file, origUrl }}, res);
+      renderSwapOrthoInline();
+      if (st) {{ st.className = "swap-upload-status show ok"; st.textContent = "Gemini cleanup ready — review and click Approve & Bind <Picture 1>."; }}
+    }} catch (err) {{
+      if (st) {{ st.className = "swap-upload-status show err"; st.textContent = err.message; }}
+      showAlert(err.message, "error");
+      if (err.code === "GEMINI_KEY_MISSING") {{
+        $("geminiKeyDrawer").classList.add("open");
+      }}
+    }}
+  }}
+
+  async function uploadSwapCharacterFile(file) {{
+    if (!file) return;
+    const st = $("swapCharUploadStatus");
+    const useGemini = Boolean($("swapCharGeminiCheck") && $("swapCharGeminiCheck").checked);
+    if (useGemini) {{
+      await runSwapInlineOrthoPreview(file, swapState.activeOrtho ? swapState.activeOrtho.preview_id : null);
+      return;
+    }}
+    if (st) {{
+      st.className = "swap-upload-status show";
+      st.textContent = `Uploading "${{file.name}}" as-is to shared Drive people/...`;
+    }}
+    try {{
+      const fd = new FormData();
+      fd.append("category", "people");
+      fd.append("as_is", "true");
+      fd.append("conflict_policy", $("conflictPolicySelect") ? $("conflictPolicySelect").value : "unique_suffix");
+      fd.append("file", file, file.name);
+      const res = await apiFetch("/api/files/upload", {{ method: "POST", body: fd }});
+      const fid = (res && res.file && res.file.id) || (res && res.id) || null;
+      if (fid) swapState.selectedCharacterId = fid;
+      if (st) {{
+        st.className = "swap-upload-status show ok";
+        st.textContent = `Uploaded as-is & bound <Picture 1>: "${{(res.file && res.file.name) || file.name}}"`;
+      }}
+      showAlert(`Uploaded character reference "${{file.name}}" as-is to shared Drive people/.`, "success");
+      await loadKnightcoreChannel(kcState.channelId);
+      loadLibrary();
+    }} catch (err) {{
+      if (st) {{ st.className = "swap-upload-status show err"; st.textContent = `Upload failed: ${{err.message}}`; }}
+      showAlert(err.message, "error");
+    }}
+  }}
+
+  function updateSwapPromptModeUI() {{
+    const isRefiner = swapState.promptMode !== "verbatim";
+    const isTrueReplace = swapState.swapStyle !== "meld";
+    if ($("swapStyleTrueBtn")) $("swapStyleTrueBtn").classList.toggle("active-green", isTrueReplace);
+    if ($("swapStyleMeldBtn")) $("swapStyleMeldBtn").classList.toggle("active-blue", !isTrueReplace);
+    if ($("swapPromptSubTag")) {{
+      $("swapPromptSubTag").textContent = isTrueReplace
+        ? "True Replace (Direct 1–2 Sentences · ref_image_size=max) · Zero r34l1sm"
+        : "Meld (Akatz 6-Section [video editing + reference generation] · ref_image_size=match) · Zero r34l1sm";
+    }}
+    if ($("swapRefinerOnBtn")) $("swapRefinerOnBtn").classList.toggle("active-blue", isRefiner);
+    if ($("swapRefinerOffBtn")) $("swapRefinerOffBtn").classList.toggle("active", !isRefiner);
+    if ($("swapBackendSelect")) $("swapBackendSelect").disabled = !isRefiner;
+    if ($("swapCompileBtn")) {{
+      $("swapCompileBtn").disabled = swapState.compiling;
+      $("swapCompileBtn").textContent = swapState.compiling
+        ? "Compiling..."
+        : (!isRefiner
+          ? "Apply Verbatim Prompt (< 10 ms)"
+          : (isTrueReplace ? "Compile Swap Prompt (True Replace)" : "Compile 6-Section Prompt (Meld)"));
+    }}
+  }}
+
+  function updateSwapPromptGuardChips() {{
+    const chips = $("swapPromptGuardChips");
+    if (!chips) return;
+    const txt = ($("swapCompiledPromptInput") ? $("swapCompiledPromptInput").value : swapState.compiledPrompt) || "";
+    const isTrueReplace = swapState.swapStyle !== "meld";
+    const hasV1 = txt.includes("<Video 1>");
+    const hasP1 = txt.includes("<Picture 1>");
+    const hasTag = /\\[video editing \\+ reference generation\\]/i.test(txt);
+    const hasPartial = /<Video 1>\\s*:\\s*partially_preserved/i.test(txt);
+    const hasRealism = /\\br34l1sm\\b/i.test(txt);
+
+    chips.textContent = "";
+    const add = (cls, label) => {{
+      const sp = document.createElement("span");
+      sp.className = cls;
+      sp.textContent = label;
+      chips.appendChild(sp);
+    }};
+    add(hasV1 ? "guard-ok" : "guard-warn", hasV1 ? "<Video 1> ✓" : "Missing <Video 1>");
+    add(hasP1 ? "guard-ok" : "guard-warn", hasP1 ? "<Picture 1> ✓" : "Missing <Picture 1>");
+    add(isTrueReplace ? "guard-ok" : "guard-mode", isTrueReplace ? "True Replace (ref=max)" : "Meld (ref=match)");
+    if (swapState.promptMode === "verbatim") {{
+      add("guard-mode", "Verbatim Pass-Through");
+    }} else if (!isTrueReplace) {{
+      add(hasTag ? "guard-ok" : "guard-warn", hasTag ? "[video editing + ref gen] ✓" : "6-Section Tag Pending");
+      add(hasPartial ? "guard-ok" : "guard-warn", hasPartial ? "partially_preserved ✓" : "Check retention_analysis");
+    }}
+    add(hasRealism ? "guard-err" : "guard-ok", hasRealism ? "FORBIDDEN r34l1sm!" : "r34l1sm OFF ✓");
+  }}
+
+  async function compileSwapPrompt() {{
+    const instr = ($("swapInstructionInput") ? $("swapInstructionInput").value.trim() : "") || DEFAULT_SWAP_INSTRUCTION;
+    const isTrueReplace = swapState.swapStyle !== "meld";
+    swapState.instruction = instr;
+    swapState.compiling = true;
+    updateSwapPromptModeUI();
+    const tel = $("swapCompilerTelemetry");
+    if (tel) {{
+      tel.className = "compiler-telemetry";
+      tel.textContent = swapState.promptMode === "verbatim"
+        ? "Validating verbatim prompt..."
+        : `Refining ${{isTrueReplace ? "True Replace" : "Meld (6-Section)"}} prompt via ${{swapState.backend}}...`;
+    }}
+    try {{
+      const res = await apiFetch(chApi("/swap/compile"), {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{
+          swap_style: swapState.swapStyle === "meld" ? "meld" : "true_replace",
+          prompt_mode: swapState.promptMode,
+          prompt_refiner_enabled: swapState.promptMode !== "verbatim",
+          backend: swapState.backend,
+          instruction: instr,
+          source_video: getSelectedSwapVideo(),
+          character_image: getSelectedSwapCharacter(),
+          sam_target: swapState.samTarget || "person",
+        }}),
+      }});
+      swapState.compiledPrompt = res.compiled_prompt || instr;
+      if ($("swapCompiledPromptInput")) $("swapCompiledPromptInput").value = swapState.compiledPrompt;
+      updateSwapPromptGuardChips();
+      updateSwapApproveBar();
+      if (tel) {{
+        const ms = Number(res.latency_ms || 0);
+        const latTxt = ms < 1000 ? `${{ms.toFixed(1)}} ms` : `${{(ms / 1000).toFixed(2)}}s`;
+        const effStyle = (res.swap_style || swapState.swapStyle) === "meld" ? "meld" : "true_replace";
+        const effRefSize = res.ref_image_size || (effStyle === "meld" ? "match" : "max");
+        tel.className = swapState.promptMode === "verbatim" ? "compiler-telemetry verbatim" : "compiler-telemetry";
+        tel.textContent = swapState.promptMode === "verbatim"
+          ? `Verbatim Mode · ${{effStyle === "true_replace" ? "True Replace" : "Meld"}} (ref_image_size=${{effRefSize}}) · ${{latTxt}} · 0 LLM calls`
+          : (effStyle === "true_replace"
+            ? `Compiled True Replace prompt (ref_image_size=${{effRefSize}}) via ${{res.backend || swapState.backend}} in ${{latTxt}}`
+            : `Compiled 6-section Meld prompt (ref_image_size=${{effRefSize}}) via ${{res.backend || swapState.backend}} in ${{latTxt}}`);
+      }}
+    }} catch (err) {{
+      if (tel) {{
+        tel.className = "compiler-telemetry error";
+        tel.textContent = "";
+        const msg = document.createElement("span");
+        msg.textContent = `${{err.code || "REFINER_ERROR"}}: ${{err.message}} `;
+        tel.appendChild(msg);
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "btn-xs";
+        btn.textContent = "Switch to Verbatim";
+        btn.addEventListener("click", () => {{
+          swapState.promptMode = "verbatim";
+          updateSwapPromptModeUI();
+          compileSwapPrompt();
+        }});
+        tel.appendChild(btn);
+      }}
+      showAlert(err.message, "error");
+    }} finally {{
+      swapState.compiling = false;
+      updateSwapPromptModeUI();
+    }}
+  }}
+
+  function updateSwapApproveBar() {{
+    const vid = getSelectedSwapVideo();
+    const chr = getSelectedSwapCharacter();
+    const cid = kcState.channelId || "character-swap";
+    const p = SWAP_PROFILES[swapState.profileId] || SWAP_PROFILES.swap_turbo_8step;
+    const isMaskOnly = Boolean(swapState.maskPreviewOnly);
+    const isTrueReplace = swapState.swapStyle !== "meld";
+    if ($("swapExecModeBadge")) {{
+      $("swapExecModeBadge").className = isMaskOnly ? "meta-chip accent-blue" : "meta-chip accent-green";
+      $("swapExecModeBadge").textContent = isMaskOnly ? "Mask Preview Only (Skips 44 GB Diffusion)" : "Full Character Swap (Hands-Free)";
+    }}
+    if ($("swapApprovePath")) {{
+      $("swapApprovePath").textContent = `${{activeGcsBucketPrefix()}}/channels/${{cid}}/jobs/${{swapState.lastJobId || "<new_job_id>"}}/swap_job.json`;
+    }}
+    const ready = Boolean(vid && chr) && !swapState.launching;
+    if ($("swapApproveMeta")) {{
+      if (!vid || !chr) {{
+        $("swapApproveMeta").textContent = `Missing required input: ${{!vid ? "<Video 1>" : ""}}${{(!vid && !chr) ? " and " : ""}}${{!chr ? "<Picture 1>" : ""}}. Bind 1 video + 1 character above.`;
+      }} else {{
+        const modeLbl = isMaskOnly ? "Mask Preview Only (SAM 3.1)" : p.shortLabel;
+        const styleLbl = isTrueReplace ? "True Replace (ref=max)" : "Meld (ref=match)";
+        const wmLbl = isMaskOnly ? "Watermark: skipped (mask preview)" : (swapState.watermarkEnabled ? "Watermark: ON (3s CRT)" : "Watermark: OFF");
+        $("swapApproveMeta").textContent = `${{modeLbl}} · ${{styleLbl}} · <Video 1>: ${{vid.name}} + <Picture 1>: ${{chr.name}} · SAM: "${{swapState.samTarget}}" (${{swapState.samSelectionRule}}, +${{swapState.samExpansionPx}}px) · ${{swapState.resolutionCap}} · ${{wmLbl}}`;
+      }}
+    }}
+    if ($("swapPublishBtn")) $("swapPublishBtn").disabled = !ready;
+    if ($("swapOpenColabBtn")) {{
+      $("swapOpenColabBtn").disabled = !ready;
+      if (!swapState.launching) {{
+        $("swapOpenColabBtn").textContent = isMaskOnly ? "Mask Preview & Open Colab ↗" : `Publish & Open in Colab (${{p.shortLabel}}) ↗`;
+      }}
+    }}
+    if ($("swapAutorunColabBtn")) {{
+      $("swapAutorunColabBtn").disabled = !ready;
+      if (!swapState.launching) {{
+        $("swapAutorunColabBtn").textContent = isMaskOnly ? "Mask Preview & Auto-Run ▶" : `Publish & Auto-Run (${{p.shortLabel}}) ▶`;
+      }}
+    }}
+  }}
+
+  function buildSwapJobPayload() {{
+    const vid = getSelectedSwapVideo();
+    const chr = getSelectedSwapCharacter();
+    if (!vid || !chr) {{
+      throw new Error("Bind both 1 Source Video (<Video 1>) and 1 Character Reference (<Picture 1>) first.");
+    }}
+    const finalPrompt = ($("swapCompiledPromptInput") && $("swapCompiledPromptInput").value.trim())
+      || ($("swapInstructionInput") && $("swapInstructionInput").value.trim())
+      || DEFAULT_SWAP_INSTRUCTION;
+    const rawInstr = ($("swapInstructionInput") && $("swapInstructionInput").value.trim()) || DEFAULT_SWAP_INSTRUCTION;
+    const refsRoot = (state.status && state.status.refs_root_name) || "{DEFAULT_REFS_ROOT_NAME}";
+    const effSwapStyle = swapState.swapStyle === "meld" ? "meld" : "true_replace";
+    return {{
+      channel_id: kcState.channelId || "character-swap",
+      render_profile: swapState.profileId,
+      execution_mode: swapState.maskPreviewOnly ? "mask_preview_only" : "full_swap",
+      swap_style: effSwapStyle,
+      ref_image_size: effSwapStyle === "meld" ? "match" : "max",
+      source_video: {{
+        id: vid.id,
+        name: vid.name,
+        object_path: vid.object_path || `refs/videos/${{vid.name}}`,
+        gcs_uri: vid.gcs_uri || "",
+        generation: vid.generation || "",
+        drive_file_id: vid.id,
+        drive_name: vid.name,
+        drive_rel_path: vid.object_path || vid.drive_rel_path || `refs/videos/${{vid.name}}`,
+        duration_sec: vid.duration_sec || 0,
+        width: vid.width || 0,
+        height: vid.height || 0,
+        fps: vid.fps || 24,
+        has_audio: vid.has_audio !== false,
+        size_bytes: vid.size_bytes || 0,
+      }},
+      character_image: {{
+        id: chr.id,
+        name: chr.name,
+        object_path: chr.object_path || `refs/people/${{chr.name}}`,
+        gcs_uri: chr.gcs_uri || "",
+        generation: chr.generation || "",
+        drive_file_id: chr.id,
+        drive_name: chr.name,
+        drive_rel_path: chr.object_path || chr.drive_rel_path || `refs/people/${{chr.name}}`,
+        width: chr.width || 0,
+        height: chr.height || 0,
+        size_bytes: chr.size_bytes || 0,
+      }},
+      prompt_mode: swapState.promptMode === "verbatim" ? "verbatim" : "refined",
+      compiler_backend: swapState.promptMode === "verbatim" ? "verbatim" : (swapState.backend || "agy-local"),
+      raw_instruction: rawInstr,
+      prompt: finalPrompt,
+      sam_config: {{
+        target_description: swapState.samTarget || "person",
+        selection: swapState.samSelectionRule || "largest",
+        index: Number(swapState.samSelectionIndex || 0),
+        expansion_px: Number(swapState.samExpansionPx ?? 64),
+        detect_threshold: Number(swapState.samDetectThreshold ?? 0.35),
+        track_threshold: Number(swapState.samTrackThreshold ?? 0.50),
+        recover_empty_frames: Boolean(swapState.samRecoverEmpty),
+      }},
+      trim_config: {{
+        start_sec: Number(swapState.startSec || 0),
+        duration_sec: Number(swapState.durationSec || 0),
+      }},
+      resolution_cap: String(swapState.resolutionCap || "768").replace(/p$/i, ""),
+      seed: Number(swapState.seed || 42),
+      watermark_enabled: Boolean(swapState.watermarkEnabled),
+      post_processing: {{
+        watermark: {{ enabled: Boolean(swapState.watermarkEnabled), duration_sec: 3.0 }},
+      }},
+    }};
+  }}
+
+  async function publishSwapJobOnly() {{
+    let jobPayload;
+    try {{
+      jobPayload = buildSwapJobPayload();
+    }} catch (err) {{
+      showAlert(err.message, "error");
+      return;
+    }}
+    swapState.launching = true;
+    updateSwapApproveBar();
+    try {{
+      const res = await apiFetch(chApi("/swap/jobs"), {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ job: jobPayload }}),
+      }});
+      swapState.lastJobId = res.job_id || "";
+      showAlert(`Published swap job "${{res.job_id}}" to ${{res.gcs_uri || res.object_path || res.drive_rel_path}} (${{res.verified_assets_count}} GCS assets verified).`, "success");
+      await loadKnightcoreChannel(kcState.channelId);
+    }} catch (err) {{
+      showAlert(err.message, "error");
+    }} finally {{
+      swapState.launching = false;
+      updateSwapApproveBar();
+    }}
+  }}
+
+  async function launchSwapColab(mode, opts = {{}}) {{
+    const effMode = mode === "autorun" ? "autorun" : "open_tab";
+    const endpoint = opts.endpoint || chApi("/colab/launch");
+    const btnEl = opts.buttonEl || null;
+    const p = SWAP_PROFILES[swapState.profileId] || SWAP_PROFILES.swap_turbo_8step;
+
+    let bodyObj;
+    if (opts.customBody) {{
+      bodyObj = Object.assign({{ mode: effMode }}, opts.customBody);
+    }} else if (opts.jobId) {{
+      bodyObj = {{
+        mode: effMode,
+        job_id: opts.jobId,
+        render_profile: swapState.profileId,
+        publish_first: false,
+      }};
+    }} else {{
+      try {{
+        // Auto-compile prompt if Prompt-Refiner ON and compiled textarea is empty
+        if (swapState.promptMode !== "verbatim" && (!$("swapCompiledPromptInput") || !$("swapCompiledPromptInput").value.trim())) {{
+          await compileSwapPrompt();
+        }}
+        const jobPayload = buildSwapJobPayload();
+        bodyObj = {{
+          mode: effMode,
+          job: jobPayload,
+          render_profile: swapState.profileId,
+          publish_first: true,
+        }};
+      }} catch (err) {{
+        showAlert(err.message, "error");
+        return;
+      }}
+    }}
+
+    let preopenedTab = null;
+    if (effMode === "open_tab") {{
+      preopenedTab = window.open("about:blank", "_blank");
+      if (preopenedTab && preopenedTab.document) {{
+        try {{
+          preopenedTab.document.title = `Staging ${{p.notebookName}}...`;
+          preopenedTab.document.body.style.cssText = "margin:0;padding:36px;background:#090a0e;color:#e2e8f0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;";
+          preopenedTab.document.body.textContent = `Staging ${{p.notebookName}} via GCS...`;
+        }} catch (_e) {{}}
+      }}
+    }}
+
+    const origTxt = btnEl ? btnEl.textContent : "";
+    swapState.launching = true;
+    updateSwapApproveBar();
+    if (btnEl) {{ btnEl.disabled = true; btnEl.textContent = effMode === "autorun" ? "Starting..." : "Staging..."; }}
+
+    try {{
+      const res = await apiFetch(endpoint, {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify(bodyObj),
+      }});
+      if (res && res.job_id) swapState.lastJobId = res.job_id;
+      if (res && res.autorun) {{
+        const runnerPayload = Object.assign({{}}, res.autorun);
+        if (!runnerPayload.download_url && (res.download_url || (res.staged && res.staged.download_url))) {{
+          runnerPayload.download_url = res.download_url || res.staged.download_url;
+        }}
+        renderKcColabRunner(runnerPayload);
+      }}
+      if (effMode === "open_tab") {{
+        const url = (res && res.colab_url) || (res && res.staged && res.staged.colab_url) || "";
+        if (url) {{
+          swapState.channelColabUrl = url;
+          if (preopenedTab && !preopenedTab.closed) preopenedTab.location.href = url;
+          else window.open(url, "_blank", "noopener,noreferrer");
+        }} else if (preopenedTab && !preopenedTab.closed) {{
+          preopenedTab.close();
+        }}
+        showAlert(`Staged ${{p.notebookName}} for job "${{res.job_id || ""}}" and opened Colab!`, "success");
+      }} else {{
+        showAlert(`Started Colab Auto-Run on ${{p.notebookName}} for job "${{res.job_id || ""}}".`, "success");
+        pollKcColabStatus();
+      }}
+      await loadKnightcoreChannel(kcState.channelId);
+    }} catch (err) {{
+      if (preopenedTab && !preopenedTab.closed) preopenedTab.close();
+      showAlert(err.message || "Failed to launch Character Swap on Colab.", "error");
+    }} finally {{
+      swapState.launching = false;
+      if (btnEl) {{ btnEl.disabled = false; btnEl.textContent = origTxt; }}
+      updateSwapApproveBar();
+    }}
+  }}
+
+  function reloadSwapJobIntoComposer(job, freshSeed = false) {{
+    const m = (job && (job.job_manifest || job.manifest)) || {{}};
+    const sv = m.source_video || {{}};
+    const ci = m.character_image || {{}};
+    if (sv.drive_file_id) swapState.selectedVideoId = sv.drive_file_id;
+    if (ci.drive_file_id) swapState.selectedCharacterId = ci.drive_file_id;
+    const loadedStyle = String(m.swap_style || "").trim().toLowerCase();
+    if (loadedStyle === "true_replace" || loadedStyle === "meld") {{
+      swapState.swapStyle = loadedStyle;
+    }} else if (String(m.ref_image_size || "").trim().toLowerCase() === "max") {{
+      swapState.swapStyle = "true_replace";
+    }} else {{
+      swapState.swapStyle = "meld";
+    }}
+    swapState.promptMode = m.prompt_mode === "verbatim" ? "verbatim" : "refined";
+    if (m.compiler_backend && m.compiler_backend !== "verbatim") swapState.backend = m.compiler_backend;
+    swapState.instruction = m.raw_instruction || (typeof m.prompt === "string" ? m.prompt : "") || DEFAULT_SWAP_INSTRUCTION;
+    swapState.compiledPrompt = typeof m.prompt === "string" ? m.prompt : "";
+    const sam = m.sam_config || m.sam || {{}};
+    swapState.samTarget = sam.target_description || "person";
+    swapState.samSelectionRule = (sam.selection || sam.selection_rule) === "index" ? "index" : "largest";
+    swapState.samSelectionIndex = Number(sam.index ?? sam.selection_index ?? 0);
+    swapState.samExpansionPx = Number(sam.expansion_px ?? sam.mask_expansion_px ?? 64);
+    swapState.samDetectThreshold = Number(sam.detect_threshold ?? 0.35);
+    swapState.samTrackThreshold = Number(sam.track_threshold ?? 0.50);
+    swapState.samRecoverEmpty = sam.recover_empty_frames !== false;
+    const trim = m.trim_config || m.trim || {{}};
+    swapState.startSec = Number(trim.start_sec || 0);
+    swapState.durationSec = Number(trim.duration_sec || 0);
+    const rawCap = String(m.resolution_cap || "768").replace(/p$/i, "");
+    swapState.resolutionCap = rawCap === "480" ? "480" : "768";
+    swapState.seed = freshSeed ? Math.floor(Math.random() * 2147483640) + 1 : Number(m.seed || 42);
+    swapState.maskPreviewOnly = m.execution_mode === "mask_preview_only";
+    const jobWmRaw = (m.post_processing && m.post_processing.watermark && m.post_processing.watermark.enabled !== undefined)
+      ? m.post_processing.watermark.enabled
+      : (m.watermark_enabled !== undefined ? m.watermark_enabled : true);
+    swapState.watermarkEnabled = Boolean(jobWmRaw);
+    swapState.lastJobId = "";
+    if (m.render_profile && m.render_profile.profile_id) {{
+      applySwapProfileUI(m.render_profile.profile_id);
+    }}
+    renderSwapWorkspace();
+    showAlert(`Loaded settings from "${{job.job_id}}" into composer${{freshSeed ? " with a fresh random seed" : ""}}. Ready to tweak & run a new job!`, "info");
+    window.scrollTo({{ top: 0, behavior: "smooth" }});
+  }}
+
+  function renderSwapJobs() {{
+    const list = $("swapJobsList");
+    if (!list) return;
+    const jobs = Array.isArray(swapState.jobs) ? swapState.jobs : [];
+    if (!jobs.length) {{
+      list.textContent = `No Character Swap jobs in channels/${{kcState.channelId || "character-swap"}}/jobs/ (GCS) yet.`;
+      return;
+    }}
+    list.textContent = "";
+    for (const job of jobs.slice(0, 15)) {{
+      const card = document.createElement("article");
+      card.className = "swap-job-card";
+      const m = job.job_manifest || job.manifest || {{}};
+      const receipt = job.run_receipt || {{}};
+      const samCfg = m.sam_config || m.sam || {{}};
+      const status = String(job.status || "published");
+      const statusLabels = {{
+        rendered: "Rendered",
+        mask_preview_ready: "Mask Preview Ready",
+        failed: "Failed",
+        published: "Draft / Published",
+        draft: "Draft / Published",
+      }};
+
+      const head = document.createElement("div");
+      head.className = "swap-job-head";
+      const left = document.createElement("div");
+      left.style.cssText = "display:flex;align-items:center;gap:8px;flex-wrap:wrap;";
+      const jidStrong = document.createElement("strong");
+      jidStrong.style.fontFamily = "var(--mono)";
+      jidStrong.textContent = job.job_id || "swap_job";
+      const pill = document.createElement("span");
+      pill.className = `swap-job-pill ${{status}}`;
+      pill.textContent = job.status_label || statusLabels[status] || status;
+      const profChip = document.createElement("span");
+      profChip.className = "meta-chip";
+      const rp = m.render_profile || {{}};
+      profChip.textContent = rp.short_label || rp.profile_id || "swap_turbo_8step";
+      const rawJobStyle = String(m.swap_style || receipt.swap_style || "").trim().toLowerCase();
+      const rawJobRefSize = String(m.ref_image_size || receipt.ref_image_size || "").trim().toLowerCase();
+      const jobIsTrueReplace = rawJobStyle === "true_replace" || (!rawJobStyle && rawJobRefSize === "max");
+      const styleChip = document.createElement("span");
+      styleChip.className = jobIsTrueReplace ? "meta-chip accent-green" : "meta-chip accent-blue";
+      styleChip.textContent = jobIsTrueReplace ? "True Replace · ref=max" : "Meld · ref=match";
+      left.appendChild(jidStrong);
+      left.appendChild(pill);
+      left.appendChild(profChip);
+      left.appendChild(styleChip);
+
+      const right = document.createElement("div");
+      right.style.cssText = "display:flex;align-items:center;gap:6px;flex-wrap:wrap;";
+      const reloadBtn = document.createElement("button");
+      reloadBtn.type = "button";
+      reloadBtn.className = "btn-xs";
+      reloadBtn.textContent = "Reload & Tweak";
+      reloadBtn.addEventListener("click", () => reloadSwapJobIntoComposer(job, false));
+      const reloadSeedBtn = document.createElement("button");
+      reloadSeedBtn.type = "button";
+      reloadSeedBtn.className = "btn-xs btn-ghost";
+      reloadSeedBtn.textContent = "Reload (New Seed)";
+      reloadSeedBtn.addEventListener("click", () => reloadSwapJobIntoComposer(job, true));
+      right.appendChild(reloadBtn);
+      right.appendChild(reloadSeedBtn);
+      if (job.has_video && (job.video_object_path || job.video_file_id)) {{
+        if (job.watermark_applied) {{
+          const wmDoneChip = document.createElement("span");
+          wmDoneChip.className = "meta-chip accent-green";
+          wmDoneChip.textContent = "CRT Watermarked";
+          right.appendChild(wmDoneChip);
+        }} else {{
+          const wmJobBtn = document.createElement("button");
+          wmJobBtn.type = "button";
+          wmJobBtn.className = "btn-xs";
+          wmJobBtn.textContent = job.has_watermarked_video ? "Re-Watermark 3s" : "Watermark 3s";
+          wmJobBtn.title = `Apply 3s PLATODOOM CRT watermark on demand to ${{job.video_name || "swap MP4"}} (saves non-destructive _watermarked.mp4 in GCS)`;
+          wmJobBtn.addEventListener("click", () => {{
+            triggerQuickOnDemandWatermark({{
+              file_id: job.video_file_id || job.video_object_path,
+              object_path: job.video_object_path || "",
+              name: job.video_name || `swap_${{job.job_id}}.mp4`,
+              channel_id: kcState.channelId || "character-swap",
+              channel_title: kcState.displayTitle || (kcState.channelId || "character-swap"),
+              video_id: job.job_id,
+              video_kind: "swap",
+              source_kind: "swap_job",
+            }});
+          }});
+          right.appendChild(wmJobBtn);
+        }}
+      }}
+      if (job.watermarked_web_view_link) {{
+        const wa = document.createElement("a");
+        wa.href = job.watermarked_web_view_link;
+        wa.target = "_blank";
+        wa.rel = "noopener noreferrer";
+        wa.className = "btn-xs btn-ghost";
+        wa.style.cssText = "text-decoration:none;color:#86efac;";
+        wa.textContent = "Watermarked ↗";
+        right.appendChild(wa);
+      }}
+      if (job.gcs_console_url || job.web_view_link) {{
+        const da = document.createElement("a");
+        da.href = job.gcs_console_url || job.web_view_link;
+        da.target = "_blank";
+        da.rel = "noopener noreferrer";
+        da.className = "btn-xs btn-ghost";
+        da.style.textDecoration = "none";
+        da.textContent = "GCS Folder ↗";
+        right.appendChild(da);
+      }}
+      const jobColabUrl = job.colab_url || swapState.channelColabUrl;
+      if (jobColabUrl) {{
+        const ca = document.createElement("a");
+        ca.href = jobColabUrl;
+        ca.target = "_blank";
+        ca.rel = "noopener noreferrer";
+        ca.className = "btn-xs btn-colab";
+        ca.style.textDecoration = "none";
+        ca.textContent = "Colab ↗";
+        right.appendChild(ca);
+      }}
+      head.appendChild(left);
+      head.appendChild(right);
+      card.appendChild(head);
+
+      const body = document.createElement("div");
+      body.className = "swap-job-body";
+
+      const metaLine = document.createElement("div");
+      metaLine.className = "swap-geo-bar";
+      const svName = (m.source_video && m.source_video.drive_name) || "-";
+      const ciName = (m.character_image && m.character_image.drive_name) || "-";
+      const selRule = samCfg.selection || samCfg.selection_rule || "largest";
+      const expPx = samCfg.expansion_px ?? samCfg.mask_expansion_px ?? 64;
+      metaLine.textContent = `<Video 1>: ${{svName}} · <Picture 1>: ${{ciName}} · SAM: "${{samCfg.target_description || "person"}}" (${{selRule}}, +${{expPx}}px) · ${{m.resolution_cap || "768"}}p · Seed ${{m.seed ?? "-"}}`;
+      body.appendChild(metaLine);
+
+      // Native SAM error / failure box
+      const samErr = receipt.sam_error || receipt.error || null;
+      if (status === "failed" || samErr) {{
+        const errBox = document.createElement("div");
+        errBox.style.cssText = "padding:8px 10px;border-radius:7px;background:rgba(220,38,38,0.16);border:1px solid rgba(239,68,68,0.5);color:#fecaca;font-family:var(--mono);font-size:11px;white-space:pre-wrap;";
+        errBox.textContent = `Colab / Native SAM Error: ${{samErr || "Job failed — inspect GCS run_receipt.json or adjust SAM parameters below."}}`;
+        body.appendChild(errBox);
+      }}
+
+      // Built-in media review row (Rendered MP4 + SAM Mask Preview PNG)
+      const vidMediaUrl = job.video_media_url || job.output_video_media_url || null;
+      const vidDriveLink = job.video_web_view_link || job.output_video_web_view_link || null;
+      if (vidMediaUrl || job.mask_preview_url) {{
+        const mediaRow = document.createElement("div");
+        mediaRow.className = "swap-job-media-row";
+
+        if (vidMediaUrl) {{
+          const vbox = document.createElement("div");
+          vbox.className = "swap-job-media-box";
+          const lbl = document.createElement("div");
+          lbl.style.cssText = "display:flex;justify-content:space-between;align-items:center;font-family:var(--mono);font-size:10.5px;color:var(--text-dim);";
+          lbl.innerHTML = `<span>Swapped Output (HTTP 206 Seekable)</span>`;
+          if (vidDriveLink) {{
+            const vl = document.createElement("a");
+            vl.href = vidDriveLink;
+            vl.target = "_blank";
+            vl.rel = "noopener noreferrer";
+            vl.textContent = "GCS MP4 ↗";
+            vl.style.color = "#93c5fd";
+            lbl.appendChild(vl);
+          }}
+          const vid = document.createElement("video");
+          vid.controls = true;
+          vid.playsInline = true;
+          vid.preload = "metadata";
+          if (job.poster_url) vid.poster = job.poster_url;
+          vid.src = vidMediaUrl;
+          vbox.appendChild(lbl);
+          vbox.appendChild(vid);
+          mediaRow.appendChild(vbox);
+        }}
+
+        if (job.mask_preview_url) {{
+          const mbox = document.createElement("div");
+          mbox.className = "swap-job-media-box";
+          const mlbl = document.createElement("div");
+          mlbl.style.cssText = "display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;font-family:var(--mono);font-size:10.5px;color:var(--text-dim);";
+          const cov = receipt.sam_coverage || {{}};
+          const minP = cov.min_coverage_pct ?? cov.min_pct;
+          const avgP = cov.avg_coverage_pct ?? cov.avg_pct;
+          const maxP = cov.max_coverage_pct ?? cov.max_pct;
+          const recCnt = Array.isArray(cov.recovered_frames) ? cov.recovered_frames.length : Number(cov.recovered_frames || 0);
+          const covText = (avgP != null)
+            ? `SAM Mask Preview · min ${{minP}}% / avg ${{avgP}}% / max ${{maxP}}%${{recCnt ? ` · recovered ${{recCnt}}f` : ""}}`
+            : "SAM 3.1 Mask Overlay Preview";
+          mlbl.textContent = covText;
+          mbox.appendChild(mlbl);
+          if (cov.coverage_warning) {{
+            const wb = document.createElement("span");
+            wb.className = "badge badge-warn";
+            wb.textContent = `Coverage Advisory: ${{cov.coverage_warning}}`;
+            mbox.appendChild(wb);
+          }}
+          if (job.mask_preview_is_video) {{
+            const mvid = document.createElement("video");
+            mvid.controls = true;
+            mvid.playsInline = true;
+            mvid.preload = "metadata";
+            mvid.src = job.mask_preview_media_url || job.mask_preview_url;
+            mbox.appendChild(mvid);
+          }} else {{
+            const img = document.createElement("img");
+            img.className = "mask-preview-img";
+            img.src = job.mask_preview_url;
+            img.alt = `SAM 3.1 mask preview for ${{job.job_id}}`;
+            img.loading = "lazy";
+            mbox.appendChild(img);
+          }}
+          mediaRow.appendChild(mbox);
+        }}
+        body.appendChild(mediaRow);
+      }}
+
+      if (job.has_video || job.has_web_video || job.video_meta) {{
+        body.appendChild(buildFeedCurationBar({{
+          channelId: kcState.channelId || "character-swap",
+          videoId: job.job_id,
+          videoKind: "swap",
+          hidden: Boolean(job.hidden),
+          tags: Array.isArray(job.tags) ? job.tags : [],
+          hasVideo: Boolean(job.has_video || job.has_web_video),
+          onMutated: (patch) => {{
+            job.hidden = patch.hidden;
+            job.tags = patch.tags;
+          }},
+        }}));
+      }}
+
+      // Inline Re-Run SAM & Proceed to Full Swap controls (in-place job update!)
+      const rerunBar = document.createElement("div");
+      rerunBar.className = "swap-rerun-bar";
+      const rInputs = document.createElement("div");
+      rInputs.className = "swap-rerun-inputs";
+
+      const fTarget = document.createElement("div");
+      fTarget.innerHTML = `<label>SAM Target</label>`;
+      const tIn = document.createElement("input");
+      tIn.type = "text";
+      tIn.value = samCfg.target_description || "person";
+      fTarget.appendChild(tIn);
+
+      const fRule = document.createElement("div");
+      fRule.innerHTML = `<label>Selection</label>`;
+      const rSel = document.createElement("select");
+      rSel.innerHTML = `<option value="largest">largest</option><option value="index">index</option>`;
+      rSel.value = selRule === "index" ? "index" : "largest";
+      fRule.appendChild(rSel);
+
+      const fIdx = document.createElement("div");
+      fIdx.innerHTML = `<label>Index</label>`;
+      const iIn = document.createElement("input");
+      iIn.type = "number";
+      iIn.min = "0";
+      iIn.max = "32";
+      iIn.value = String(samCfg.index ?? samCfg.selection_index ?? 0);
+      fIdx.appendChild(iIn);
+
+      const fExp = document.createElement("div");
+      fExp.innerHTML = `<label>Expand (px)</label>`;
+      const eIn = document.createElement("input");
+      eIn.type = "number";
+      eIn.min = "0";
+      eIn.max = "160";
+      eIn.value = String(expPx);
+      fExp.appendChild(eIn);
+
+      const fDet = document.createElement("div");
+      fDet.innerHTML = `<label>Detect Thr</label>`;
+      const dIn = document.createElement("input");
+      dIn.type = "number";
+      dIn.min = "0.05";
+      dIn.max = "0.95";
+      dIn.step = "0.05";
+      dIn.value = String(samCfg.detect_threshold ?? 0.35);
+      fDet.appendChild(dIn);
+
+      rInputs.appendChild(fTarget);
+      rInputs.appendChild(fRule);
+      rInputs.appendChild(fIdx);
+      rInputs.appendChild(fExp);
+      rInputs.appendChild(fDet);
+      rerunBar.appendChild(rInputs);
+
+      const btnRow = document.createElement("div");
+      btnRow.style.cssText = "display:flex;flex-wrap:wrap;gap:6px;justify-content:space-between;align-items:center;";
+      const samBtns = document.createElement("div");
+      samBtns.style.cssText = "display:flex;flex-wrap:wrap;gap:6px;";
+      const readSamPatch = () => ({{
+        sam_config: {{
+          target_description: tIn.value.trim() || "person",
+          selection: rSel.value || "largest",
+          index: Number(iIn.value || 0),
+          expansion_px: Number(eIn.value ?? 64),
+          detect_threshold: Number(dIn.value ?? 0.35),
+        }},
+      }});
+      const rerunOpen = document.createElement("button");
+      rerunOpen.type = "button";
+      rerunOpen.className = "btn-xs btn-blue";
+      rerunOpen.textContent = "Re-Run SAM (Open ↗)";
+      rerunOpen.addEventListener("click", () => launchSwapColab("open_tab", {{
+        endpoint: chApi(`/swap/jobs/${{encodeURIComponent(job.job_id)}}/rerun-sam`),
+        customBody: readSamPatch(),
+        buttonEl: rerunOpen,
+      }}));
+      const rerunAuto = document.createElement("button");
+      rerunAuto.type = "button";
+      rerunAuto.className = "btn-xs";
+      rerunAuto.textContent = "Re-Run SAM (Auto-Run ▶)";
+      rerunAuto.addEventListener("click", () => launchSwapColab("autorun", {{
+        endpoint: chApi(`/swap/jobs/${{encodeURIComponent(job.job_id)}}/rerun-sam`),
+        customBody: readSamPatch(),
+        buttonEl: rerunAuto,
+      }}));
+      samBtns.appendChild(rerunOpen);
+      samBtns.appendChild(rerunAuto);
+
+      const fullBtns = document.createElement("div");
+      fullBtns.style.cssText = "display:flex;flex-wrap:wrap;gap:6px;";
+      const actProf = SWAP_PROFILES[swapState.profileId] || SWAP_PROFILES.swap_turbo_8step;
+      const procOpen = document.createElement("button");
+      procOpen.type = "button";
+      procOpen.className = "btn-xs btn-colab";
+      procOpen.textContent = `Proceed to Full Swap (${{actProf.shortLabel}}) ↗`;
+      const proceedStyle = (m.swap_style === "true_replace" || m.swap_style === "meld") ? m.swap_style : swapState.swapStyle;
+      procOpen.addEventListener("click", () => launchSwapColab("open_tab", {{
+        endpoint: chApi(`/swap/jobs/${{encodeURIComponent(job.job_id)}}/proceed-full-swap`),
+        customBody: Object.assign({{ render_profile: swapState.profileId, swap_style: proceedStyle }}, readSamPatch()),
+        buttonEl: procOpen,
+      }}));
+      const procAuto = document.createElement("button");
+      procAuto.type = "button";
+      procAuto.className = "btn-xs btn-autorun";
+      procAuto.textContent = "Proceed Full Swap (Auto-Run ▶)";
+      procAuto.addEventListener("click", () => launchSwapColab("autorun", {{
+        endpoint: chApi(`/swap/jobs/${{encodeURIComponent(job.job_id)}}/proceed-full-swap`),
+        customBody: Object.assign({{ render_profile: swapState.profileId, swap_style: proceedStyle }}, readSamPatch()),
+        buttonEl: procAuto,
+      }}));
+      fullBtns.appendChild(procOpen);
+      fullBtns.appendChild(procAuto);
+
+      btnRow.appendChild(samBtns);
+      btnRow.appendChild(fullBtns);
+      rerunBar.appendChild(btnRow);
+      body.appendChild(rerunBar);
+
+      card.appendChild(body);
+      list.appendChild(card);
+    }}
+  }}
+
+  function renderSwapWorkspace() {{
+    if ($("swapInstructionInput") && !$("swapInstructionInput").value.trim()) {{
+      $("swapInstructionInput").value = swapState.instruction || DEFAULT_SWAP_INSTRUCTION;
+    }} else if ($("swapInstructionInput")) {{
+      $("swapInstructionInput").value = swapState.instruction || DEFAULT_SWAP_INSTRUCTION;
+    }}
+    if ($("swapCompiledPromptInput")) $("swapCompiledPromptInput").value = swapState.compiledPrompt || "";
+    if ($("swapSamTargetInput")) $("swapSamTargetInput").value = swapState.samTarget || "person";
+    if ($("swapSamSelectionSelect")) $("swapSamSelectionSelect").value = swapState.samSelectionRule || "largest";
+    if ($("swapSamIndexInput")) {{
+      $("swapSamIndexInput").value = String(swapState.samSelectionIndex ?? 0);
+      $("swapSamIndexInput").style.display = swapState.samSelectionRule === "index" ? "block" : "none";
+    }}
+    if ($("swapSamExpansionInput")) $("swapSamExpansionInput").value = String(swapState.samExpansionPx ?? 64);
+    if ($("swapSamDetectInput")) $("swapSamDetectInput").value = String(swapState.samDetectThreshold ?? 0.35);
+    if ($("swapSamTrackInput")) $("swapSamTrackInput").value = String(swapState.samTrackThreshold ?? 0.50);
+    if ($("swapSamRecoverCheck")) $("swapSamRecoverCheck").checked = Boolean(swapState.samRecoverEmpty);
+    if ($("swapStartSecInput")) $("swapStartSecInput").value = String(swapState.startSec ?? 0);
+    if ($("swapDurationSecInput")) $("swapDurationSecInput").value = String(swapState.durationSec ?? 0);
+    if ($("swapResolutionCapSelect")) $("swapResolutionCapSelect").value = swapState.resolutionCap || "768";
+    if ($("swapSeedInput")) $("swapSeedInput").value = String(swapState.seed ?? 42);
+    if ($("swapMaskPreviewOnlyCheck")) $("swapMaskPreviewOnlyCheck").checked = Boolean(swapState.maskPreviewOnly);
+    if ($("swapWatermarkCheck")) $("swapWatermarkCheck").checked = Boolean(swapState.watermarkEnabled);
+    if ($("swapWatermarkHint")) {{
+      $("swapWatermarkHint").textContent = swapState.watermarkEnabled
+        ? "ON · Applied automatically on Full Swap export"
+        : "OFF · Raw swapped MP4 exported without watermark";
+    }}
+    updateSwapPromptModeUI();
+    updateSwapPromptGuardChips();
+    renderSwapVideos();
+    renderSwapCharacters();
+    renderSwapOrthoInline();
+    renderSwapJobs();
+    updateSwapApproveBar();
+  }}
+
+  // Event Listeners — New Channel Kind Chooser & Character Swap Controls
+  document.querySelectorAll("#newChannelKindChooser .kind-opt-btn").forEach((btn) => {{
+    btn.addEventListener("click", () => setNewChannelKind(btn.dataset.kind));
+  }});
+
+  document.querySelectorAll("#swapProfileGrid .profile-card").forEach((card) => {{
+    card.addEventListener("click", async () => {{
+      const pid = card.dataset.swapProfile;
+      applySwapProfileUI(pid);
+      try {{
+        await apiFetch(chApi("/settings"), {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify({{ profile_id: pid }}),
+        }});
+      }} catch (err) {{
+        showAlert(err.message, "error");
+      }}
+    }});
+  }});
+
+  if ($("swapVideoDropzone") && $("swapVideoFileInput")) {{
+    const dz = $("swapVideoDropzone");
+    const inp = $("swapVideoFileInput");
+    dz.addEventListener("click", () => inp.click());
+    dz.addEventListener("keydown", (ev) => {{ if (ev.key === "Enter" || ev.key === " ") {{ ev.preventDefault(); inp.click(); }} }});
+    dz.addEventListener("dragover", (ev) => {{ ev.preventDefault(); dz.classList.add("dragover"); }});
+    dz.addEventListener("dragleave", () => dz.classList.remove("dragover"));
+    dz.addEventListener("drop", (ev) => {{
+      ev.preventDefault();
+      dz.classList.remove("dragover");
+      const f = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+      if (f) uploadSwapVideoFile(f);
+    }});
+    inp.addEventListener("change", (ev) => {{
+      const f = ev.target.files && ev.target.files[0];
+      inp.value = "";
+      if (f) uploadSwapVideoFile(f);
+    }});
+  }}
+
+  if ($("swapCharGeminiCheck")) {{
+    $("swapCharGeminiCheck").addEventListener("change", () => {{
+      const on = $("swapCharGeminiCheck").checked;
+      if ($("swapCharOrthoPose")) $("swapCharOrthoPose").style.display = on ? "inline-block" : "none";
+      if ($("swapCharDropzoneSub")) {{
+        $("swapCharDropzoneSub").textContent = on
+          ? "Gemini cleanup ON: generates a frontal orthographic preview to approve before saving to people/"
+          : "Uploads as-is to shared people/ (check Gemini cleanup above for messy photos)";
+      }}
+    }});
+  }}
+
+  if ($("swapCharDropzone") && $("swapCharFileInput")) {{
+    const dz = $("swapCharDropzone");
+    const inp = $("swapCharFileInput");
+    dz.addEventListener("click", () => inp.click());
+    dz.addEventListener("keydown", (ev) => {{ if (ev.key === "Enter" || ev.key === " ") {{ ev.preventDefault(); inp.click(); }} }});
+    dz.addEventListener("dragover", (ev) => {{ ev.preventDefault(); dz.classList.add("dragover"); }});
+    dz.addEventListener("dragleave", () => dz.classList.remove("dragover"));
+    dz.addEventListener("drop", (ev) => {{
+      ev.preventDefault();
+      dz.classList.remove("dragover");
+      const f = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+      if (f) uploadSwapCharacterFile(f);
+    }});
+    inp.addEventListener("change", (ev) => {{
+      const f = ev.target.files && ev.target.files[0];
+      inp.value = "";
+      if (f) uploadSwapCharacterFile(f);
+    }});
+  }}
+
+  if ($("swapOrthoApproveBtn")) {{
+    $("swapOrthoApproveBtn").addEventListener("click", async () => {{
+      const ao = swapState.activeOrtho;
+      if (!ao) return;
+      $("swapOrthoApproveBtn").disabled = true;
+      try {{
+        const res = await apiFetch("/api/ortho/approve", {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify({{
+            preview_id: ao.preview_id,
+            conflict_policy: $("conflictPolicySelect") ? $("conflictPolicySelect").value : "unique_suffix",
+          }}),
+        }});
+        const fid = (res && res.file && res.file.id) || (res && res.id) || null;
+        if (fid) swapState.selectedCharacterId = fid;
+        swapState.activeOrtho = null;
+        renderSwapOrthoInline();
+        showAlert(`Approved & bound <Picture 1>: people/${{(res.file && res.file.name) || ao.target_filename}}.`, "success");
+        await loadKnightcoreChannel(kcState.channelId);
+        loadLibrary();
+      }} catch (err) {{
+        showAlert(err.message, "error");
+      }} finally {{
+        $("swapOrthoApproveBtn").disabled = false;
+      }}
+    }});
+  }}
+  if ($("swapOrthoRetryBtn")) {{
+    $("swapOrthoRetryBtn").addEventListener("click", () => {{
+      if (swapState.activeOrtho && swapState.activeOrtho.file) {{
+        runSwapInlineOrthoPreview(swapState.activeOrtho.file, swapState.activeOrtho.preview_id);
+      }}
+    }});
+  }}
+  if ($("swapOrthoCancelBtn")) {{
+    $("swapOrthoCancelBtn").addEventListener("click", async () => {{
+      const ao = swapState.activeOrtho;
+      if (!ao) return;
+      try {{
+        await apiFetch("/api/ortho/cancel", {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify({{ preview_id: ao.preview_id }}),
+        }});
+      }} catch (_e) {{}}
+      swapState.activeOrtho = null;
+      renderSwapOrthoInline();
+      showAlert("Cancelled Gemini cleanup preview.", "info");
+    }});
+  }}
+
+  const persistSwapStyleChoice = async (styleVal) => {{
+    swapState.swapStyle = styleVal === "meld" ? "meld" : "true_replace";
+    updateSwapPromptModeUI();
+    updateSwapPromptGuardChips();
+    updateSwapApproveBar();
+    try {{
+      await apiFetch(chApi("/settings"), {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ default_swap_style: swapState.swapStyle }}),
+      }});
+    }} catch (_e) {{}}
+  }};
+  if ($("swapStyleTrueBtn")) {{
+    $("swapStyleTrueBtn").addEventListener("click", () => persistSwapStyleChoice("true_replace"));
+  }}
+  if ($("swapStyleMeldBtn")) {{
+    $("swapStyleMeldBtn").addEventListener("click", () => persistSwapStyleChoice("meld"));
+  }}
+  if ($("swapRefinerOnBtn")) {{
+    $("swapRefinerOnBtn").addEventListener("click", () => {{
+      swapState.promptMode = "refined";
+      updateSwapPromptModeUI();
+      updateSwapPromptGuardChips();
+    }});
+  }}
+  if ($("swapRefinerOffBtn")) {{
+    $("swapRefinerOffBtn").addEventListener("click", () => {{
+      swapState.promptMode = "verbatim";
+      updateSwapPromptModeUI();
+      updateSwapPromptGuardChips();
+      compileSwapPrompt();
+    }});
+  }}
+  if ($("swapBackendSelect")) {{
+    $("swapBackendSelect").addEventListener("change", () => {{
+      swapState.backend = $("swapBackendSelect").value;
+    }});
+  }}
+  if ($("swapInstructionInput")) {{
+    $("swapInstructionInput").addEventListener("input", () => {{
+      swapState.instruction = $("swapInstructionInput").value;
+    }});
+  }}
+  if ($("swapCompiledPromptInput")) {{
+    $("swapCompiledPromptInput").addEventListener("input", () => {{
+      swapState.compiledPrompt = $("swapCompiledPromptInput").value;
+      updateSwapPromptGuardChips();
+    }});
+  }}
+  if ($("swapCompileBtn")) $("swapCompileBtn").addEventListener("click", compileSwapPrompt);
+
+  if ($("swapSamTargetInput")) {{
+    $("swapSamTargetInput").addEventListener("input", () => {{
+      swapState.samTarget = $("swapSamTargetInput").value;
+      updateSwapApproveBar();
+    }});
+  }}
+  if ($("swapSamSelectionSelect")) {{
+    $("swapSamSelectionSelect").addEventListener("change", () => {{
+      swapState.samSelectionRule = $("swapSamSelectionSelect").value;
+      if ($("swapSamIndexInput")) $("swapSamIndexInput").style.display = swapState.samSelectionRule === "index" ? "block" : "none";
+      updateSwapApproveBar();
+    }});
+  }}
+  if ($("swapSamIndexInput")) {{
+    $("swapSamIndexInput").addEventListener("input", () => {{
+      swapState.samSelectionIndex = Number($("swapSamIndexInput").value || 0);
+    }});
+  }}
+  if ($("swapSamExpansionInput")) {{
+    $("swapSamExpansionInput").addEventListener("input", () => {{
+      swapState.samExpansionPx = Number($("swapSamExpansionInput").value ?? 64);
+      updateSwapApproveBar();
+    }});
+  }}
+  if ($("swapSamDetectInput")) {{
+    $("swapSamDetectInput").addEventListener("input", () => {{
+      swapState.samDetectThreshold = Number($("swapSamDetectInput").value ?? 0.35);
+    }});
+  }}
+  if ($("swapSamTrackInput")) {{
+    $("swapSamTrackInput").addEventListener("input", () => {{
+      swapState.samTrackThreshold = Number($("swapSamTrackInput").value ?? 0.50);
+    }});
+  }}
+  if ($("swapSamRecoverCheck")) {{
+    $("swapSamRecoverCheck").addEventListener("change", () => {{
+      swapState.samRecoverEmpty = $("swapSamRecoverCheck").checked;
+    }});
+  }}
+  const applySlice5s = () => {{
+    swapState.durationSec = 5.0;
+    if ($("swapDurationSecInput")) $("swapDurationSecInput").value = "5";
+    updateSwapGeometryAndAdvisory();
+    updateSwapApproveBar();
+  }};
+  if ($("swapSlice5sBtn")) $("swapSlice5sBtn").addEventListener("click", applySlice5s);
+  if ($("swapWarnSlice5sBtn")) $("swapWarnSlice5sBtn").addEventListener("click", applySlice5s);
+  if ($("swapSliceFullBtn")) {{
+    $("swapSliceFullBtn").addEventListener("click", () => {{
+      swapState.startSec = 0;
+      swapState.durationSec = 0;
+      if ($("swapStartSecInput")) $("swapStartSecInput").value = "0";
+      if ($("swapDurationSecInput")) $("swapDurationSecInput").value = "0";
+      updateSwapGeometryAndAdvisory();
+      updateSwapApproveBar();
+    }});
+  }}
+  if ($("swapStartSecInput")) {{
+    $("swapStartSecInput").addEventListener("input", () => {{
+      swapState.startSec = Math.max(0, Number($("swapStartSecInput").value || 0));
+      updateSwapGeometryAndAdvisory();
+    }});
+  }}
+  if ($("swapDurationSecInput")) {{
+    $("swapDurationSecInput").addEventListener("input", () => {{
+      swapState.durationSec = Math.max(0, Number($("swapDurationSecInput").value || 0));
+      updateSwapGeometryAndAdvisory();
+    }});
+  }}
+  if ($("swapResolutionCapSelect")) {{
+    $("swapResolutionCapSelect").addEventListener("change", () => {{
+      swapState.resolutionCap = $("swapResolutionCapSelect").value || "768";
+      updateSwapGeometryAndAdvisory();
+      updateSwapApproveBar();
+    }});
+  }}
+  if ($("swapSeedInput")) {{
+    $("swapSeedInput").addEventListener("input", () => {{
+      swapState.seed = Math.max(0, Number($("swapSeedInput").value || 42));
+    }});
+  }}
+  if ($("swapRandomSeedBtn")) {{
+    $("swapRandomSeedBtn").addEventListener("click", () => {{
+      swapState.seed = Math.floor(Math.random() * 2147483640) + 1;
+      if ($("swapSeedInput")) $("swapSeedInput").value = String(swapState.seed);
+    }});
+  }}
+  if ($("swapMaskPreviewOnlyCheck")) {{
+    $("swapMaskPreviewOnlyCheck").addEventListener("change", () => {{
+      swapState.maskPreviewOnly = $("swapMaskPreviewOnlyCheck").checked;
+      updateSwapApproveBar();
+    }});
+  }}
+  if ($("swapPublishBtn")) $("swapPublishBtn").addEventListener("click", publishSwapJobOnly);
+  if ($("swapOpenColabBtn")) {{
+    $("swapOpenColabBtn").addEventListener("click", () => launchSwapColab("open_tab", {{ buttonEl: $("swapOpenColabBtn") }}));
+  }}
+  if ($("swapAutorunColabBtn")) {{
+    $("swapAutorunColabBtn").addEventListener("click", () => launchSwapColab("autorun", {{ buttonEl: $("swapAutorunColabBtn") }}));
+  }}
+  if ($("swapStopColabAutorunBtn")) $("swapStopColabAutorunBtn").addEventListener("click", stopKcColabAutorun);
+  if ($("swapRefreshJobsBtn")) $("swapRefreshJobsBtn").addEventListener("click", () => loadKnightcoreChannel(kcState.channelId));
+
+  // Inspect post-OAuth query notices & optional workspace/channel deep link
   const qs = new URLSearchParams(window.location.search);
   if (qs.get("auth_notice") === "connected") {{
-    showAlert("Connected to Google Drive successfully.", "success");
+    showAlert("Studio credentials updated successfully.", "success");
     window.history.replaceState({{}}, "", "/");
   }} else if (qs.get("auth_notice") === "cancelled") {{
     showAlert("Google sign-in was cancelled or denied. Click Sign in with Google to try again.", "warn");
@@ -8326,19 +14008,31 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   loadStatus();
   loadChannelList().then(() => {{
     const wsParam = qs.get("ws");
-    if (wsParam === "channels" || wsParam === "knightcore") {{
+    const channelParam = (qs.get("channel") || "").trim().toLowerCase();
+    if (channelParam) {{
+      kcState.channelId = channelParam;
+      const foundCh = (kcState.channels || []).find((c) => c.channel_id === channelParam);
+      if (foundCh && foundCh.channel_kind) kcState.channelKind = foundCh.channel_kind;
+    }}
+    if (wsParam === "channels" || wsParam === "knightcore" || channelParam) {{
       setStudioWorkspace("knightcore");
       return;
     }}
     apiFetch(chApi("")).then((ch) => {{
       if (ch && ch.channel_id) kcState.channelId = ch.channel_id;
+      if (ch && ch.channel_kind) kcState.channelKind = ch.channel_kind;
+      syncChannelKindWorkspaceUI();
       if (ch && ch.channel_manifest) {{
         kcState.displayTitle = ch.channel_manifest.display_title || kcState.displayTitle;
         kcState.styleBibleVersion = (ch.channel_manifest.style_bible && ch.channel_manifest.style_bible.version) || "5.0.0-aesthetic-profile";
         renderChannelIdentityAndSettings();
       }}
       if (ch && ch.sticky_render_profile && ch.sticky_render_profile.profile_id) {{
-        applyKcProfileUI(ch.sticky_render_profile.profile_id);
+        if (kcState.channelKind === "character_swap") {{
+          applySwapProfileUI(ch.sticky_render_profile.profile_id);
+        }} else {{
+          applyKcProfileUI(ch.sticky_render_profile.profile_id);
+        }}
       }}
     }}).catch(() => {{}});
   }});
@@ -8356,13 +14050,332 @@ class _QuietThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
 
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError)):
+            logger.debug("Ignoring client socket disconnect from %s: %s", client_address, exc)
+            return
+        super().handle_error(request, client_address)
+
+
+class WatermarkJobManager:
+    """
+    Bounded asynchronous manager (max 2 concurrent jobs) for on-demand PLATODOOM 3.0s CRT
+    watermark post-processing on Google Cloud Storage (GCS) videos:
+      1. Fail-fast preflight (local deps, logo asset, GCS head_object, size, double-watermark guard)
+      2. Delegates bounded streaming + CRT render + non-destructive `<stem>_watermarked.mp4` upload
+         + `{Web Delivery Packaging}` refresh (`web_*`, non-black `poster_*`, `video_meta.json`,
+         `feeds/catalog.json`) to `platodoom.watermark.apply_watermark_on_gcs_object`
+      3. Guarantees temp cleanup and active slot release on completion, error, or cancellation.
+    """
+
+    MAX_CONCURRENT_JOBS: int = 2
+    MAX_HISTORY: int = 40
+
+    def __init__(self, server: "FilmsLocalServer") -> None:
+        self._server = server
+        self._lock = threading.Lock()
+        self._jobs: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+        self._active_count: int = 0
+        self._cancel_events: Dict[str, threading.Event] = {}
+
+    def _snapshot(self, job: Mapping[str, Any]) -> Dict[str, Any]:
+        return json.loads(json.dumps(dict(job)))
+
+    def list_jobs(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return [self._snapshot(j) for j in reversed(list(self._jobs.values()))]
+
+    def get_job(self, job_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            job = self._jobs.get(str(job_id or "").strip())
+            return self._snapshot(job) if job else None
+
+    def cancel_all(self) -> None:
+        with self._lock:
+            for ev in self._cancel_events.values():
+                ev.set()
+
+    def _update(self, job_id: str, **fields: Any) -> None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if not job:
+                return
+            job.update(fields)
+            job["updated_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def start_job(
+        self,
+        *,
+        object_path: Optional[str] = None,
+        file_id: Optional[str] = None,
+        filename: Optional[str] = None,
+        conflict_policy: str = "unique_suffix",
+        source_kind: str = "gcs",
+        channel_id: Optional[str] = None,
+        channel_title: Optional[str] = None,
+        video_id: Optional[str] = None,
+        video_kind: Optional[str] = None,
+        force: bool = False,
+    ) -> Dict[str, Any]:
+        from platodoom.gcs_storage import decode_object_id, validate_gcs_object_path
+        from platodoom.watermark import (
+            DEFAULT_WATERMARK_DURATION_SEC,
+            WatermarkError,
+            build_watermarked_sibling_filename,
+            check_watermark_runtime_dependencies,
+            is_watermarked_filename,
+            resolve_logo_asset_path,
+        )
+
+        raw_target = str(object_path or "").strip()
+        if not raw_target and file_id:
+            raw_target = decode_object_id(str(file_id).strip())
+        if not raw_target:
+            raise FilmsValidationError("INVALID_FILE_ID", "Select a GCS video (object_path) to watermark.")
+        resolved_obj_path = validate_gcs_object_path(raw_target)
+
+        # Synchronous fail-fast dependency & logo checks before spawning background thread
+        try:
+            check_watermark_runtime_dependencies()
+            resolve_logo_asset_path(env=self._server.env)
+        except WatermarkError as exc:
+            raise FilmsError(exc.code, exc.message, status_code=exc.status_code, details=exc.details) from exc
+
+        gcs = self._server._get_gcs_store()
+        meta = gcs.head_object(resolved_obj_path)
+        if not meta:
+            raise FilmsError(
+                "GCS_NOT_FOUND",
+                f"GCS video '{resolved_obj_path}' was not found in bucket '{gcs.bucket}'.",
+                status_code=404,
+            )
+
+        eff_name = str(meta.get("name") or Path(resolved_obj_path).name or filename or "video.mp4").strip()
+        size_bytes = int(meta.get("size_bytes") or meta.get("size") or 0)
+        if size_bytes > MAX_VIDEO_UPLOAD_FILE_BYTES:
+            raise FilmsValidationError(
+                "FILE_TOO_LARGE",
+                f"GCS video '{eff_name}' ({size_bytes / (1024 * 1024):.1f} MiB) exceeds {MAX_VIDEO_UPLOAD_FILE_BYTES // (1024 * 1024)} MiB maximum.",
+                status_code=413,
+            )
+        ext_lower = os.path.splitext(eff_name)[1].lower()
+        mime_lower = str(meta.get("content_type") or meta.get("mime_type") or "").lower()
+        if ext_lower not in (".mp4", ".mov") and not mime_lower.startswith("video/"):
+            raise FilmsValidationError(
+                "UNSUPPORTED_VIDEO_TYPE",
+                f"File '{eff_name}' is not a supported .mp4 or .mov video.",
+                status_code=400,
+            )
+        custom_md = meta.get("metadata") if isinstance(meta.get("metadata"), Mapping) else {}
+        already_marked = is_watermarked_filename(eff_name) or str(custom_md.get("watermark_marker") or "") == "platodoom_watermark_v1"
+        if already_marked and not force:
+            raise FilmsValidationError(
+                "WATERMARK_ALREADY_APPLIED",
+                f"'{eff_name}' is already watermarked. Select the original unwatermarked video instead.",
+                status_code=409,
+            )
+
+        # Infer channel_id / video_id / video_kind from canonical path when omitted
+        eff_cid = str(channel_id or "").strip() or None
+        eff_vid = str(video_id or "").strip() or None
+        eff_vkind = str(video_kind or "").strip().lower() or None
+        m_ep = re.fullmatch(r"channels/([^/]+)/episodes/([^/]+)/[^/]+", resolved_obj_path)
+        m_sw = re.fullmatch(r"channels/([^/]+)/jobs/([^/]+)/[^/]+", resolved_obj_path)
+        if m_ep:
+            eff_cid = eff_cid or m_ep.group(1)
+            eff_vid = eff_vid or m_ep.group(2)
+            eff_vkind = eff_vkind or "scene"
+        elif m_sw:
+            eff_cid = eff_cid or m_sw.group(1)
+            eff_vid = eff_vid or m_sw.group(2)
+            eff_vkind = eff_vkind or "swap"
+
+        target_name = build_watermarked_sibling_filename(eff_name)
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        cancel_ev = threading.Event()
+
+        with self._lock:
+            if self._active_count >= self.MAX_CONCURRENT_JOBS:
+                raise FilmsError(
+                    "WATERMARK_BUSY",
+                    f"Maximum {self.MAX_CONCURRENT_JOBS} concurrent local watermark jobs are already running. Wait for one to finish.",
+                    status_code=429,
+                )
+            self._active_count += 1
+            job_id = f"wm_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{secrets.token_hex(4)}"
+            self._cancel_events[job_id] = cancel_ev
+            job_obj: Dict[str, Any] = {
+                "job_id": job_id,
+                "active": True,
+                "state": "queued",
+                "stage": "queued",
+                "progress_pct": 5,
+                "message": f"Starting 3s CRT watermark for {eff_name}...",
+                "source_object_path": resolved_obj_path,
+                "source_file_id": str(meta.get("id") or resolved_obj_path),
+                "source_name": eff_name,
+                "source_kind": str(source_kind or eff_vkind or "gcs"),
+                "source_size_bytes": size_bytes,
+                "channel_id": eff_cid,
+                "video_id": eff_vid,
+                "video_kind": eff_vkind,
+                "target_name": target_name,
+                "duration_sec": DEFAULT_WATERMARK_DURATION_SEC,
+                "output": None,
+                "error": None,
+                "error_code": None,
+                "created_at": now_iso,
+                "updated_at": now_iso,
+            }
+            self._jobs[job_id] = job_obj
+            while len(self._jobs) > self.MAX_HISTORY:
+                old_jid, _ = self._jobs.popitem(last=False)
+                self._cancel_events.pop(old_jid, None)
+            snap = self._snapshot(job_obj)
+
+        t = threading.Thread(
+            target=self._run_job,
+            kwargs={
+                "job_id": job_id,
+                "object_path": resolved_obj_path,
+                "source_name": eff_name,
+                "conflict_policy": str(conflict_policy or "unique_suffix"),
+                "channel_id": eff_cid,
+                "channel_title": channel_title,
+                "video_id": eff_vid,
+                "video_kind": eff_vkind,
+                "cancel_event": cancel_ev,
+            },
+            name=f"platodoom-wm-{job_id}",
+            daemon=True,
+        )
+        t.start()
+        return snap
+
+    def _run_job(
+        self,
+        *,
+        job_id: str,
+        object_path: str,
+        source_name: str,
+        conflict_policy: str,
+        channel_id: Optional[str],
+        channel_title: Optional[str],
+        video_id: Optional[str],
+        video_kind: Optional[str],
+        cancel_event: threading.Event,
+    ) -> None:
+        from platodoom.gcs_storage import GCSStorageError, encode_object_id
+        from platodoom.watermark import WatermarkError, apply_watermark_on_gcs_object
+
+        try:
+            self._update(
+                job_id,
+                state="running",
+                stage="downloading",
+                progress_pct=15,
+                message=f"Streaming {source_name} from GCS...",
+            )
+
+            def _wm_prog(stage_key: str, msg: str) -> None:
+                pct_map = {
+                    "downloading": 22,
+                    "probing": 40,
+                    "rendering": 58,
+                    "encoding": 72,
+                    "uploading": 85,
+                    "packaging": 94,
+                }
+                self._update(
+                    job_id,
+                    stage=str(stage_key or "processing"),
+                    progress_pct=pct_map.get(str(stage_key or ""), 60),
+                    message=str(msg or f"Processing {source_name}..."),
+                )
+
+            gcs = self._server._get_gcs_store()
+            wm_res = apply_watermark_on_gcs_object(
+                gcs,
+                source_object_path=object_path,
+                conflict_policy=conflict_policy,
+                channel_id=channel_id,
+                channel_title=channel_title,
+                video_id=video_id,
+                video_kind=video_kind,
+                progress_cb=_wm_prog,
+                cancel_event=cancel_event,
+            )
+            out_obj_path = str(wm_res.get("output_object_path") or "")
+            out_id = str(wm_res.get("output_id") or encode_object_id(out_obj_path))
+            out_gen = str(wm_res.get("generation") or "")
+            enc_id = urllib.parse.quote(out_id, safe="")
+            media_url = f"/api/files/{enc_id}/media?v={urllib.parse.quote(out_gen, safe='')}"
+            console_url = self._server._get_channel_store().gcs_console_object_url(out_obj_path)
+            out_payload = {
+                "file_id": out_id,
+                "object_path": out_obj_path,
+                "gcs_uri": wm_res.get("output_gcs_uri"),
+                "name": wm_res.get("output_name") or Path(out_obj_path).name,
+                "size_bytes": int(wm_res.get("size_bytes") or 0),
+                "media_url": media_url,
+                "web_view_link": console_url,
+                "width": wm_res.get("width"),
+                "height": wm_res.get("height"),
+                "fps": wm_res.get("fps"),
+                "duration_sec": wm_res.get("duration_sec"),
+                "watermark_window_sec": wm_res.get("watermark_window_sec"),
+                "elapsed_sec": wm_res.get("elapsed_sec"),
+                "web_package": wm_res.get("web_package"),
+            }
+            self._update(
+                job_id,
+                active=False,
+                state="completed",
+                stage="completed",
+                progress_pct=100,
+                message=(
+                    f"Saved {out_payload['name']} to GCS"
+                    f" ({out_payload['duration_sec']}s, processed in {out_payload['elapsed_sec']}s)."
+                ),
+                output=out_payload,
+                error=None,
+                error_code=None,
+            )
+        except (WatermarkError, GCSStorageError, FilmsError) as exc:
+            self._update(
+                job_id,
+                active=False,
+                state="failed",
+                stage="failed",
+                message=f"Watermark failed: {exc.message}",
+                error=exc.message,
+                error_code=exc.code,
+            )
+        except Exception as exc:
+            logger.exception("Unexpected error in WatermarkJobManager job %s", job_id)
+            self._update(
+                job_id,
+                active=False,
+                state="failed",
+                stage="failed",
+                message=f"Watermark failed: {exc}",
+                error=str(exc),
+                error_code="WATERMARK_UNEXPECTED_ERROR",
+            )
+        finally:
+            with self._lock:
+                self._cancel_events.pop(job_id, None)
+                self._active_count = max(0, self._active_count - 1)
+
 
 class FilmsLocalServer:
     """
-    Loopback-only (`127.0.0.1`) multi-threaded HTTP server enforcing:
+    Loopback-only (`127.0.0.1`) multi-threaded HTTP server backed by GCS Single Source of Truth:
       - Strict `Host` & `Origin` validation (`HTTP 403` on cross-origin)
       - 256-bit bootstrap token -> `HttpOnly; SameSite=Strict` session cookie + CSRF header
-      - Zero wildcard CORS, zero OAuth secret leakage
+      - Zero eager cloud SDK imports at server boot (`<= 500 ms` cold boot)
+      - Zero Google Drive runtime API calls; HTTP `206 Partial Content` GCS streaming
       - Clean `<= 1.0 s` socket teardown
     """
 
@@ -8374,20 +14387,26 @@ class FilmsLocalServer:
         env: Optional[Mapping[str, str]] = None,
         auth_manager: Optional[FilmsAuthManager] = None,
         drive_client: Optional[FilmsDriveClient] = None,
+        gcs_store: Optional[Any] = None,
         ortho_generator_fn: Optional[Callable[[str, Sequence[str], str], bytes]] = None,
         agy_runner_fn: Optional[Callable[..., Any]] = None,
         qwen_client_fn: Optional[Callable[..., Any]] = None,
         colab_worker_fn: Optional[Callable[..., None]] = None,
     ) -> None:
         self.env: Optional[Dict[str, str]] = dict(env) if env is not None else None
+        self._config_override: Optional[Dict[str, Any]] = dict(config) if isinstance(config, Mapping) else None
         self.auth_manager = auth_manager or FilmsAuthManager(config=config, env=self.env)
-        self.drive_client = drive_client or FilmsDriveClient(self.auth_manager, env=self.env)
+        self.drive_client = drive_client  # Lazy/None at runtime — zero Drive API calls (GCS Single Source of Truth)
+        self.thumbnail_cache = ThumbnailLRUCache()
         self.ortho_store = OrthoPreviewStagingStore()
+        self.watermark_jobs = WatermarkJobManager(self)
         self._ortho_generator_fn = ortho_generator_fn
         self._agy_runner_fn = agy_runner_fn
         self._qwen_client_fn = qwen_client_fn
         self._colab_worker_fn = colab_worker_fn
+        self._gcs_store: Any = gcs_store
         self._channel_store: Any = None
+        self._upload_semaphore = threading.BoundedSemaphore(MAX_CONCURRENT_UPLOADS)
 
         self.bootstrap_token: str = secrets.token_urlsafe(32)
         self.session_cookie_token: str = secrets.token_urlsafe(32)
@@ -8430,6 +14449,10 @@ class FilmsLocalServer:
         with self._shutdown_lock:
             self.stop_requested.set()
             try:
+                self.watermark_jobs.cancel_all()
+            except Exception:
+                pass
+            try:
                 from platodoom.films_colab import stop_episode_colab_autorun
 
                 stop_episode_colab_autorun(wait_sec=0.5)
@@ -8452,37 +14475,582 @@ class FilmsLocalServer:
             if self._thread.is_alive() and threading.current_thread() is not self._thread:
                 self._thread.join(timeout=0.8)
 
+    def _get_gcs_store(self) -> Any:
+        if self._gcs_store is None:
+            from platodoom.gcs_storage import FilmsGCSStore
+
+            cfg_storage = (
+                self._config_override.get("storage")
+                if isinstance(self._config_override, Mapping) and isinstance(self._config_override.get("storage"), Mapping)
+                else {}
+            )
+            self._gcs_store = FilmsGCSStore(
+                bucket=cfg_storage.get("gcs_bucket"),
+                project_id=cfg_storage.get("gcs_project_id"),
+                credentials_path=cfg_storage.get("gcs_credentials_path"),
+                env=self.env,
+            )
+        return self._gcs_store
+
+    def _reset_gcs_clients(self) -> None:
+        self._gcs_store = None
+        self._channel_store = None
+        self.thumbnail_cache.clear()
+
     def _get_channel_store(self) -> Any:
         if self._channel_store is None:
-            from platodoom.channels import ChannelDriveStore
+            from platodoom.channels import ChannelGCSStore
 
-            self._channel_store = ChannelDriveStore(self.drive_client)
+            self._channel_store = ChannelGCSStore(
+                self._get_gcs_store(),
+                thumbnail_cache=self.thumbnail_cache,
+                env=self.env,
+            )
         return self._channel_store
 
-    def get_status_payload(self, *, reused: bool = False, browser_opened: bool = False) -> Dict[str, Any]:
-        refs_root_name = self.drive_client.get_configured_refs_root_name()
-        cached_folders = self.drive_client.get_cached_folders_summary(refs_root_name)
-        headless = is_headless_environment(self.env)
+    def _get_default_conflict_policy(self) -> str:
+        cfg = _load_user_cfg(env=self.env)
+        films_block = cfg.get("films") if isinstance(cfg.get("films"), Mapping) else {}
+        pol = str(films_block.get("default_conflict_policy") or DEFAULT_CONFLICT_POLICY).strip().lower()
+        return pol if pol in VALID_CONFLICT_POLICIES else DEFAULT_CONFLICT_POLICY
+
+    def _get_gcs_status(self, *, probe_remote: bool = False) -> Dict[str, Any]:
+        try:
+            gcs = self._get_gcs_store()
+            st = dict(gcs.get_status(probe_remote=probe_remote))
+            st.setdefault("bucket", getattr(gcs, "bucket", None))
+            st.setdefault("project_id", getattr(gcs, "project_id", "986841091516"))
+            st.setdefault("configured", bool(getattr(gcs, "configured", False)))
+            st.setdefault("ready", bool(st.get("configured")))
+            st.setdefault("cors_configured", False)
+            return st
+        except Exception as exc:
+            return {
+                "configured": False,
+                "ready": False,
+                "bucket": None,
+                "project_id": "986841091516",
+                "auth_source": None,
+                "cors_configured": False,
+                "error_code": getattr(exc, "code", "GCS_UNREACHABLE"),
+                "message": str(getattr(exc, "message", exc)),
+            }
+
+    def _save_gcs_config(self, body: Mapping[str, Any]) -> Dict[str, Any]:
+        from platodoom.gcs_storage import DEFAULT_GCP_PROJECT_ID
+
+        bucket_raw = str(body.get("gcs_bucket") or body.get("bucket") or "").strip()
+        if bucket_raw.startswith("gs://"):
+            bucket_raw = bucket_raw[5:].split("/", 1)[0].strip()
+        if bucket_raw and not re.fullmatch(r"[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]", bucket_raw):
+            raise FilmsValidationError(
+                "INVALID_GCS_BUCKET",
+                f"Invalid GCS bucket name '{bucket_raw}'. Use lowercase letters, digits, hyphens, dots, or underscores.",
+                status_code=400,
+            )
+
+        project_raw = str(body.get("gcs_project_id") or body.get("project_id") or DEFAULT_GCP_PROJECT_ID).strip() or DEFAULT_GCP_PROJECT_ID
+        creds_path_raw = body.get("gcs_credentials_path")
+        creds_json_raw = body.get("gcs_credentials_json")
+        saved_creds_path: Optional[str] = None
+
+        if creds_json_raw is not None and str(creds_json_raw).strip():
+            try:
+                parsed_creds = json.loads(str(creds_json_raw)) if isinstance(creds_json_raw, str) else dict(creds_json_raw)
+                if not isinstance(parsed_creds, dict):
+                    raise ValueError("Credentials JSON must be an object.")
+            except Exception as exc:
+                raise FilmsValidationError(
+                    "INVALID_GCS_CREDENTIALS",
+                    f"GCS credentials JSON is invalid: {exc}",
+                    status_code=400,
+                ) from exc
+            creds_dest = _resolve_plato_home(self.env) / "gcs_credentials.json"
+            _atomic_write_json_0600(creds_dest, parsed_creds)
+            saved_creds_path = str(creds_dest)
+        elif creds_path_raw is not None:
+            cp_str = str(creds_path_raw).strip()
+            if cp_str:
+                expanded = Path(cp_str).expanduser().resolve()
+                if not expanded.is_file():
+                    raise FilmsValidationError(
+                        "INVALID_GCS_CREDENTIALS",
+                        f"GCS credentials file not found: {expanded}",
+                        status_code=400,
+                    )
+                saved_creds_path = str(expanded)
+            else:
+                saved_creds_path = None
+
+        cfg = _load_user_cfg(env=self.env)
+        storage_block = dict(cfg.get("storage")) if isinstance(cfg.get("storage"), Mapping) else {}
+        if "gcs_bucket" in body or "bucket" in body:
+            storage_block["gcs_bucket"] = bucket_raw or None
+        storage_block["gcs_project_id"] = project_raw
+        if creds_json_raw is not None or "gcs_credentials_path" in body:
+            storage_block["gcs_credentials_path"] = saved_creds_path
+        cfg["storage"] = storage_block
+        _save_user_cfg(cfg, env=self.env)
+        if isinstance(self._config_override, dict):
+            self._config_override["storage"] = dict(storage_block)
+
+        self._reset_gcs_clients()
+        probe_remote = bool(body.get("probe_remote", True))
+        gcs_status = self._get_gcs_status(probe_remote=probe_remote)
         return {
+            "ok": True,
+            "storage": {
+                "gcs_bucket": storage_block.get("gcs_bucket"),
+                "gcs_project_id": storage_block.get("gcs_project_id"),
+                "gcs_credentials_path": storage_block.get("gcs_credentials_path"),
+            },
+            "gcs_configured": bool(gcs_status.get("configured")),
+            "gcs_ready": bool(gcs_status.get("ready")),
+            "gcs_status": gcs_status,
+        }
+
+    def _upload_reference_to_gcs(
+        self,
+        *,
+        category: str,
+        filename: str,
+        temp_path: Path,
+        file_size: int,
+        conflict_policy: str,
+        subfolder: Optional[str] = None,
+        as_is_raw: Any = None,
+    ) -> Dict[str, Any]:
+        from platodoom.channels import (
+            ASSET_SUBFOLDER_TO_KIND,
+            VALID_ASSET_SUBFOLDERS,
+            clean_asset_label,
+            clean_voice_label,
+            inspect_voice_audio_payload,
+        )
+        from platodoom.gcs_storage import encode_object_id
+
+        cat = str(category or "").strip().lower()
+        if cat not in ("people", "scenes", "assets", "videos", "voices"):
+            raise FilmsValidationError(
+                "INVALID_CATEGORY",
+                f"Unsupported reference category '{cat}'. Expected one of: people, scenes, assets, videos, voices.",
+                status_code=400,
+            )
+        pol = str(conflict_policy or self._get_default_conflict_policy()).strip().lower()
+        if pol not in VALID_CONFLICT_POLICIES:
+            pol = DEFAULT_CONFLICT_POLICY
+
+        gcs = self._get_gcs_store()
+        bucket = gcs.require_bucket()
+        custom_md: Dict[str, str] = {"category": cat}
+        extra_item_fields: Dict[str, Any] = {}
+        thumb_bytes_to_cache: Optional[Tuple[bytes, str]] = None
+
+        with self._upload_semaphore:
+            if cat == "videos":
+                if file_size > MAX_VIDEO_UPLOAD_FILE_BYTES:
+                    raise FilmsValidationError(
+                        "FILE_TOO_LARGE",
+                        f"Video size ({file_size:,} bytes) exceeds {MAX_VIDEO_UPLOAD_FILE_BYTES // (1024 * 1024)} MiB limit.",
+                        status_code=413,
+                    )
+                from platodoom.character_swap import inspect_video_file_with_ffprobe
+
+                vmeta = inspect_video_file_with_ffprobe(
+                    temp_path,
+                    raw_filename=filename,
+                    extract_first_frame_jpeg=True,
+                )
+                clean_name = str(vmeta["filename"])
+                mime_type = str(vmeta["mime_type"])
+                obj_path = f"refs/videos/{clean_name}"
+                for k in ("width", "height", "duration_sec", "fps", "aspect_ratio"):
+                    if vmeta.get(k) is not None:
+                        custom_md[k] = str(vmeta[k])
+                if vmeta.get("has_audio") is not None:
+                    custom_md["has_audio"] = "true" if vmeta["has_audio"] else "false"
+                if vmeta.get("first_frame_jpeg"):
+                    thumb_bytes_to_cache = (bytes(vmeta["first_frame_jpeg"]), "image/jpeg")
+                extra_item_fields.update(
+                    {
+                        "media_kind": "video",
+                        "kind": "video",
+                        "width": vmeta.get("width"),
+                        "height": vmeta.get("height"),
+                        "duration_sec": vmeta.get("duration_sec"),
+                        "fps": vmeta.get("fps"),
+                        "has_audio": vmeta.get("has_audio"),
+                        "aspect_ratio": vmeta.get("aspect_ratio"),
+                        "advisories": list(vmeta.get("advisories") or []),
+                        "estimates": vmeta.get("estimates"),
+                    }
+                )
+                uploaded = gcs.put_file_streaming(
+                    obj_path,
+                    temp_path,
+                    content_type=mime_type,
+                    conflict_policy=pol,
+                    custom_metadata=custom_md,
+                )
+            elif cat == "voices":
+                if file_size > MAX_VOICE_UPLOAD_FILE_BYTES:
+                    raise FilmsValidationError(
+                        "FILE_TOO_LARGE",
+                        f"Voice audio size ({file_size:,} bytes) exceeds 25 MiB limit.",
+                        status_code=413,
+                    )
+                raw_audio = temp_path.read_bytes()
+                ameta = inspect_voice_audio_payload(raw_audio, filename)
+                clean_name = str(ameta["filename"])
+                mime_type = str(ameta["mime_type"])
+                obj_path = f"refs/voices/{clean_name}"
+                for k in ("format", "sample_rate", "channels", "duration_sec"):
+                    if ameta.get(k) is not None:
+                        custom_md[k] = str(ameta[k])
+                extra_item_fields.update(
+                    {
+                        "media_kind": "audio",
+                        "kind": "voice",
+                        "voice_label": clean_voice_label({"name": clean_name}),
+                        "format": ameta["format"],
+                        "sample_rate": ameta.get("sample_rate"),
+                        "channels": ameta.get("channels"),
+                        "duration_sec": ameta.get("duration_sec"),
+                    }
+                )
+                uploaded = gcs.put_file_streaming(
+                    obj_path,
+                    temp_path,
+                    content_type=mime_type,
+                    conflict_policy=pol,
+                    custom_metadata=custom_md,
+                )
+            else:
+                if file_size > MAX_UPLOAD_FILE_BYTES:
+                    raise FilmsValidationError(
+                        "FILE_TOO_LARGE",
+                        f"Image size ({file_size:,} bytes) exceeds 25 MiB limit.",
+                        status_code=413,
+                    )
+                if cat == "people" and as_is_raw is not None and str(as_is_raw).strip().lower() in ("false", "0", "no"):
+                    raise FilmsValidationError(
+                        "ORTHO_APPROVAL_REQUIRED",
+                        "Raw people upload blocked when 'Just upload this reference as-is' is OFF. "
+                        "Use /api/ortho/preview and /api/ortho/approve, or enable 'Just upload this reference as-is'.",
+                        status_code=400,
+                    )
+                raw_img = temp_path.read_bytes()
+                imeta = inspect_image_payload(raw_img, filename)
+                clean_name = str(imeta["filename"])
+                mime_type = str(imeta["mime_type"])
+                custom_md["width"] = str(imeta["width"])
+                custom_md["height"] = str(imeta["height"])
+                thumb_bytes_to_cache = (raw_img, mime_type)
+
+                if cat == "assets":
+                    sub = str(subfolder or "props").strip().lower()
+                    if sub not in VALID_ASSET_SUBFOLDERS:
+                        sub = "props"
+                    obj_path = f"refs/assets/{sub}/{clean_name}"
+                    custom_md["asset_subfolder"] = sub
+                    akind = ASSET_SUBFOLDER_TO_KIND.get(sub, "prop")
+                    extra_item_fields.update(
+                        {
+                            "asset_subfolder": sub,
+                            "kind": akind,
+                            "asset_label": clean_asset_label({"name": clean_name}, fallback_kind=akind),
+                        }
+                    )
+                else:
+                    obj_path = f"refs/{cat}/{clean_name}"
+                    extra_item_fields["kind"] = "person" if cat == "people" else "scene"
+
+                extra_item_fields.update(
+                    {
+                        "media_kind": "image",
+                        "width": imeta["width"],
+                        "height": imeta["height"],
+                        "short_edge_warning": imeta["short_edge_warning"],
+                        "advisories": list(imeta["advisories"]),
+                    }
+                )
+                uploaded = gcs.put_file_streaming(
+                    obj_path,
+                    temp_path,
+                    content_type=mime_type,
+                    conflict_policy=pol,
+                    custom_metadata=custom_md,
+                )
+
+        final_path = str(uploaded.get("object_path") or obj_path)
+        enc_id = str(uploaded.get("id") or encode_object_id(final_path))
+        gen = str(uploaded.get("generation") or "")
+        final_name = str(uploaded.get("name") or Path(final_path).name)
+        ch_store = self._get_channel_store()
+        item: Dict[str, Any] = {
+            "id": enc_id,
+            "object_path": final_path,
+            "gcs_uri": str(uploaded.get("gcs_uri") or f"gs://{bucket}/{final_path}"),
+            "generation": gen,
+            "name": final_name,
+            "category": cat,
+            "size_bytes": int(uploaded.get("size_bytes") or uploaded.get("size") or file_size),
+            "mime_type": str(uploaded.get("mime_type") or uploaded.get("content_type") or mime_type),
+            "modified_time": str(uploaded.get("modified_time") or uploaded.get("updated_at") or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")),
+            "web_view_link": str(uploaded.get("console_url") or ch_store.gcs_console_object_url(final_path) or ""),
+            "console_url": str(uploaded.get("console_url") or ch_store.gcs_console_object_url(final_path) or ""),
+            "drive_rel_path": final_path,
+            "conflict_resolution_mode": str(uploaded.get("mode") or pol),
+            "collision_detected": str(uploaded.get("mode") or "") == "unique_suffix" and final_name != clean_name,
+            **extra_item_fields,
+        }
+        if item.get("media_kind") in ("image", "video"):
+            item["thumbnail_url"] = f"/api/files/{urllib.parse.quote(enc_id, safe='')}/thumbnail?v={urllib.parse.quote(gen, safe='')}"
+        if item.get("media_kind") in ("video", "audio"):
+            item["media_url"] = f"/api/files/{urllib.parse.quote(enc_id, safe='')}/media?v={urllib.parse.quote(gen, safe='')}"
+
+        self.thumbnail_cache.invalidate_file(final_path)
+        self.thumbnail_cache.invalidate_file(enc_id)
+        if thumb_bytes_to_cache is not None:
+            self.thumbnail_cache.put((bucket, final_path, gen), thumb_bytes_to_cache[0], thumb_bytes_to_cache[1])
+
+        return {"ok": True, "file": item, **item}
+
+    def _get_gcs_thumbnail(self, encoded_id: str, *, version_hint: str = "") -> Tuple[bytes, str]:
+        from platodoom.gcs_storage import decode_object_id, extract_non_black_poster_jpeg
+
+        gcs = self._get_gcs_store()
+        bucket = gcs.require_bucket()
+        obj_path = decode_object_id(encoded_id)
+
+        if version_hint:
+            cached = self.thumbnail_cache.get((bucket, obj_path, str(version_hint)))
+            if cached is not None:
+                return cached
+
+        meta = gcs.head_object(obj_path)
+        if not meta:
+            raise FilmsError("GCS_NOT_FOUND", f"Object '{obj_path}' not found in GCS.", status_code=404)
+        gen = str(meta.get("generation") or version_hint or "")
+        cached = self.thumbnail_cache.get((bucket, obj_path, gen))
+        if cached is not None:
+            return cached
+
+        mime = str(meta.get("content_type") or meta.get("mime_type") or "").lower()
+        name_low = obj_path.lower()
+        if mime.startswith("video/") or name_low.endswith((".mp4", ".mov")):
+            tmp_dir = Path(tempfile.mkdtemp(prefix="platodoom_thumb_"))
+            try:
+                os.chmod(str(tmp_dir), 0o700)
+                vid_tmp = tmp_dir / Path(obj_path).name
+                jpg_tmp = tmp_dir / "thumb.jpg"
+                gcs.download_to_path(obj_path, vid_tmp)
+                dur = 5.0
+                try:
+                    raw_d = (meta.get("metadata") or {}).get("duration_sec")
+                    if raw_d:
+                        dur = float(raw_d)
+                except Exception:
+                    dur = 5.0
+                extract_non_black_poster_jpeg(vid_tmp, jpg_tmp, duration_sec=dur, watermarked=False)
+                raw_jpg = jpg_tmp.read_bytes()
+                self.thumbnail_cache.put((bucket, obj_path, gen), raw_jpg, "image/jpeg")
+                return raw_jpg, "image/jpeg"
+            finally:
+                shutil.rmtree(str(tmp_dir), ignore_errors=True)
+
+        raw_data, _ = gcs.get_bytes(obj_path)
+        eff_mime = mime if mime.startswith("image/") else _infer_mime_from_bytes(raw_data, "image/png")
+        self.thumbnail_cache.put((bucket, obj_path, gen), raw_data, eff_mime)
+        return raw_data, eff_mime
+
+    def _stream_gcs_media_to_handler(
+        self,
+        encoded_id: str,
+        handler: BaseHTTPRequestHandler,
+        *,
+        method: str = "GET",
+        range_header: Optional[str] = None,
+        if_range: Optional[str] = None,
+    ) -> None:
+        from platodoom.gcs_storage import GCSStorageError, decode_object_id
+
+        gcs = self._get_gcs_store()
+        obj_path = decode_object_id(encoded_id)
+        try:
+            opened = gcs.open_range_stream(obj_path, range_header=range_header, if_range=if_range)
+        except GCSStorageError as exc:
+            if exc.status_code == 416:
+                cr = str((exc.details or {}).get("content_range") or "bytes */*")
+                body = json.dumps({**exc.to_payload(), "code": exc.code}).encode("utf-8")
+                handler.send_response(416)
+                handler.send_header("Content-Type", "application/json; charset=utf-8")
+                handler.send_header("Content-Length", str(len(body)))
+                handler.send_header("Content-Range", cr)
+                handler.send_header("Accept-Ranges", "bytes")
+                handler.send_header("X-Content-Type-Options", "nosniff")
+                handler.send_header("Cache-Control", "no-store")
+                handler.end_headers()
+                if method != "HEAD":
+                    handler.wfile.write(body)
+                return
+            raise
+        close_fn = opened.get("close")
+        try:
+            status_code = int(opened.get("status_code") or 200)
+            resp_headers = dict(opened.get("headers") or {})
+            handler.send_response(status_code)
+            handler.send_header("X-Content-Type-Options", "nosniff")
+            handler.send_header("X-Frame-Options", "DENY")
+            handler.send_header("Referrer-Policy", "no-referrer")
+            if "Accept-Ranges" not in resp_headers and "accept-ranges" not in {k.lower() for k in resp_headers}:
+                handler.send_header("Accept-Ranges", "bytes")
+            if "Cache-Control" not in resp_headers and "cache-control" not in {k.lower() for k in resp_headers}:
+                handler.send_header("Cache-Control", "private, max-age=60")
+            for k, v in resp_headers.items():
+                handler.send_header(str(k), str(v))
+            handler.end_headers()
+            if method != "HEAD":
+                stream_iter = opened.get("stream")
+                if stream_iter is not None:
+                    for chunk in stream_iter:
+                        if chunk:
+                            try:
+                                handler.wfile.write(chunk)
+                            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                                break
+        finally:
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
+    def _move_gcs_reference(
+        self,
+        encoded_id: str,
+        target_category: str,
+        *,
+        conflict_policy: str,
+        target_subfolder: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        from platodoom.channels import VALID_ASSET_SUBFOLDERS
+        from platodoom.gcs_storage import decode_object_id
+
+        src_path = decode_object_id(encoded_id)
+        cat = str(target_category or "").strip().lower()
+        if cat not in ("people", "scenes", "assets", "videos", "voices"):
+            raise FilmsValidationError("INVALID_CATEGORY", f"Invalid target category '{cat}'.", status_code=400)
+        fname = Path(src_path).name
+        if cat == "assets":
+            sub = str(target_subfolder or "props").strip().lower()
+            if sub not in VALID_ASSET_SUBFOLDERS:
+                sub = "props"
+            dst_path = f"refs/assets/{sub}/{fname}"
+        else:
+            dst_path = f"refs/{cat}/{fname}"
+        moved = self._get_gcs_store().copy_or_move_object(
+            src_path,
+            dst_path,
+            delete_source=True,
+            conflict_policy=conflict_policy,
+        )
+        self.thumbnail_cache.invalidate_file(src_path)
+        self.thumbnail_cache.invalidate_file(encoded_id)
+        return {"ok": True, "moved": True, "file": moved, **moved}
+
+    def _delete_gcs_reference(self, encoded_id: str) -> Dict[str, Any]:
+        from platodoom.gcs_storage import decode_object_id
+
+        obj_path = decode_object_id(encoded_id)
+        deleted = self._get_gcs_store().delete_object(obj_path, ignore_missing=True)
+        self.thumbnail_cache.invalidate_file(obj_path)
+        self.thumbnail_cache.invalidate_file(encoded_id)
+        return {"ok": True, "deleted": bool(deleted), "object_path": obj_path, "id": encoded_id}
+
+    def build_launch_url(
+        self,
+        *,
+        workspace: Optional[str] = None,
+        channel_id: Optional[str] = None,
+    ) -> str:
+        params: List[Tuple[str, str]] = [("token", self.bootstrap_token)]
+        if workspace:
+            ws = str(workspace).strip().lower()
+            if ws in ("channels", "knightcore", "library"):
+                params.append(("ws", ws))
+        if channel_id:
+            params.append(("channel", str(channel_id).strip().lower()))
+        return f"http://127.0.0.1:{self.port}/launch?{urllib.parse.urlencode(params)}"
+
+    def get_status_payload(
+        self,
+        *,
+        reused: bool = False,
+        browser_opened: bool = False,
+        workspace: Optional[str] = None,
+        channel_id: Optional[str] = None,
+        probe_gcs: bool = False,
+    ) -> Dict[str, Any]:
+        headless = is_headless_environment(self.env)
+        launch_url = self.build_launch_url(workspace=workspace, channel_id=channel_id)
+        gcs_status = self._get_gcs_status(probe_remote=probe_gcs)
+        gcs_bucket = gcs_status.get("bucket")
+        gcs_project_id = str(gcs_status.get("project_id") or "986841091516")
+        gcs_console_url = (
+            f"https://console.cloud.google.com/storage/browser/{urllib.parse.quote(str(gcs_bucket), safe='')}?project={urllib.parse.quote(gcs_project_id, safe='')}"
+            if gcs_bucket
+            else None
+        )
+        try:
+            ch_list = [c["channel_id"] for c in self._get_channel_store().list_channels(env=self.env).get("channels") or []]
+        except Exception:
+            ch_list = ["knightcore", "character-swap"]
+        try:
+            from platodoom.episode_compiler import get_compiler_capabilities
+
+            compiler_caps = get_compiler_capabilities(env=self.env)
+        except Exception:
+            compiler_caps = {"default_backend": "agy-local", "backends": {"agy-local": {"available": False, "label": "Local Headless agy"}}}
+
+        gem_st = get_public_gemini_status(config=self._config_override, env=self.env)
+        hf_st = get_public_hf_status(config=self._config_override, env=self.env)
+        payload: Dict[str, Any] = {
             "ok": True,
             "running": self.is_running,
             "reused": bool(reused),
             "host": "127.0.0.1",
             "port": int(self.port),
             "base_url": self.base_url,
-            "launch_url": self.launch_url,
+            "launch_url": launch_url,
             "browser_opened": bool(browser_opened),
             "headless": bool(headless),
             "ssh_forwarding_hint": f"ssh -L {int(self.port)}:127.0.0.1:{int(self.port)} <user@host>",
-            "auth": self.auth_manager.get_public_auth_status(),
-            "gemini": get_public_gemini_status(config=self.auth_manager._config_override, env=self.env),
+            "storage_backend": "gcs",
+            "gcs_configured": bool(gcs_status.get("configured")),
+            "gcs_ready": bool(gcs_status.get("ready")),
+            "gcs_bucket": gcs_bucket,
+            "gcs_project_id": gcs_project_id,
+            "gcs_console_url": gcs_console_url,
+            "cors_configured": bool(gcs_status.get("cors_configured", False)),
+            "gcs_status": gcs_status,
+            "compiler_capabilities": compiler_caps,
+            "gemini_configured": bool(gem_st.get("configured")),
+            "hf_token_configured": bool(hf_st.get("configured")),
+            "gemini": gem_st,
+            "hf": hf_st,
             "modes": list_films_modes(env=self.env),
-            "channels": ["knightcore"],
+            "channels": ch_list,
             "episode_engine_notebook": "notebooks/MiniMax_H3_Episode_Engine.ipynb",
-            "refs_root_name": refs_root_name,
-            "root_web_link": (cached_folders or {}).get("root_web_link"),
-            "default_conflict_policy": self.drive_client.get_default_conflict_policy(),
+            "character_swap_notebook": "notebooks/MiniMax_H3_Character_Swap.ipynb",
+            "root_web_link": gcs_console_url,
+            "default_conflict_policy": self._get_default_conflict_policy(),
         }
+        if workspace:
+            payload["workspace"] = str(workspace).strip().lower()
+        if channel_id:
+            payload["target_channel_id"] = str(channel_id).strip().lower()
+        return payload
 
     def _is_allowed_host(self, host_header: Optional[str]) -> bool:
         if not host_header:
@@ -8666,7 +15234,20 @@ class FilmsLocalServer:
                                 {"ok": False, "code": "INVALID_BOOTSTRAP_TOKEN", "message": "Invalid or missing launch token."},
                             )
                             return
-                        self._send_redirect("/", set_cookie=True)
+                        redir_params: List[Tuple[str, str]] = []
+                        ws_q = str(query.get("ws") or "").strip().lower()
+                        if ws_q in ("channels", "knightcore", "library"):
+                            redir_params.append(("ws", ws_q))
+                        ch_q = str(query.get("channel") or "").strip().lower()
+                        if ch_q:
+                            try:
+                                from platodoom.channels import validate_channel_id
+
+                                redir_params.append(("channel", validate_channel_id(ch_q)))
+                            except Exception:
+                                pass
+                        redir_target = f"/?{urllib.parse.urlencode(redir_params)}" if redir_params else "/"
+                        self._send_redirect(redir_target, set_cookie=True)
                         return
 
                     # 2. OAuth 2.0 RFC 8252 Loopback Callback
@@ -8677,11 +15258,6 @@ class FilmsLocalServer:
                         if res.get("cancelled"):
                             self._send_redirect("/?auth_notice=cancelled", set_cookie=owner._has_valid_session_cookie(self.headers.get("Cookie")))
                             return
-                        # Ensure folders are ready immediately post-consent (<= 5 HTTPS roundtrips total)
-                        try:
-                            owner.drive_client.ensure_reference_folders()
-                        except Exception:
-                            pass
                         self._send_redirect("/?auth_notice=connected", set_cookie=True)
                         return
 
@@ -8706,7 +15282,62 @@ class FilmsLocalServer:
                             return
 
                         if method == "GET" and route == "/api/status":
-                            self._send_json(200, owner.get_status_payload())
+                            probe_gcs = str(query.get("probe") or "").strip().lower() in ("1", "true", "yes")
+                            self._send_json(200, owner.get_status_payload(probe_gcs=probe_gcs))
+                            return
+
+                        if method == "POST" and route == "/api/config/gcs":
+                            body = self._read_json_body()
+                            res = owner._save_gcs_config(body)
+                            self._send_json(200, res)
+                            return
+
+                        if method == "POST" and route == "/api/gcs/init":
+                            body = self._read_json_body()
+                            if any(k in body for k in ("gcs_bucket", "bucket", "gcs_project_id", "project_id", "gcs_credentials_path", "gcs_credentials_json")):
+                                owner._save_gcs_config({**body, "probe_remote": False})
+                            logo_path: Optional[Path] = None
+                            try:
+                                from platodoom.watermark import resolve_logo_asset_path
+
+                                logo_path = resolve_logo_asset_path(env=owner.env)
+                            except Exception:
+                                logo_path = None
+                            gcs = owner._get_gcs_store()
+                            init_res = gcs.initialize_bucket_backbone(
+                                logo_local_path=logo_path,
+                                configure_cors=bool(body.get("configure_cors", True)),
+                            )
+                            self._send_json(
+                                200,
+                                {
+                                    "ok": True,
+                                    **init_res,
+                                    "gcs_status": owner._get_gcs_status(probe_remote=True),
+                                },
+                            )
+                            return
+
+                        if method == "GET" and route == "/api/feeds/catalog":
+                            catalog = owner._get_channel_store().read_catalog()
+                            ch_filter = str(query.get("channel_id") or "").strip().lower()
+                            inc_hidden = str(query.get("include_hidden") or "1").strip().lower() not in ("0", "false", "no")
+                            entries = list(catalog.get("entries") or [])
+                            if ch_filter:
+                                entries = [e for e in entries if isinstance(e, Mapping) and str(e.get("channel_id") or "").lower() == ch_filter]
+                            if not inc_hidden:
+                                entries = [e for e in entries if isinstance(e, Mapping) and not bool(e.get("hidden", False))]
+                            self._send_json(
+                                200,
+                                {
+                                    "ok": True,
+                                    "schema_version": catalog.get("schema_version", 1),
+                                    "updated_at": catalog.get("updated_at"),
+                                    "channels": catalog.get("channels") or {},
+                                    "entries": entries,
+                                    "count": len(entries),
+                                },
+                            )
                             return
 
                         if method == "GET" and route == "/api/modes":
@@ -8724,6 +15355,24 @@ class FilmsLocalServer:
                                 None if raw_key is None else str(raw_key),
                                 env=owner.env,
                             )
+                            self._send_json(200, res)
+                            return
+
+                        if method == "POST" and route == "/api/config/hf-token":
+                            body = self._read_json_body()
+                            raw_tok = body.get("hf_token")
+                            cleaned_tok = str(raw_tok or "").strip()
+                            res = save_hf_token(
+                                None if raw_tok is None else cleaned_tok,
+                                env=owner.env,
+                            )
+                            if isinstance(owner._config_override, dict):
+                                ab = owner._config_override.setdefault("auth", {})
+                                if isinstance(ab, dict):
+                                    ab["hf_token"] = cleaned_tok or None
+                                fb = owner._config_override.get("films")
+                                if isinstance(fb, dict) and "hf_token" in fb:
+                                    fb.pop("hf_token", None)
                             self._send_json(200, res)
                             return
 
@@ -8811,7 +15460,7 @@ class FilmsLocalServer:
                             if not pid:
                                 raise FilmsValidationError("MISSING_PREVIEW_ID", "preview_id is required to approve an orthographic preview.")
                             conflict_policy = str(
-                                body.get("conflict_policy") or owner.drive_client.get_default_conflict_policy()
+                                body.get("conflict_policy") or owner._get_default_conflict_policy()
                             )
                             png_bytes, meta = owner.ortho_store.get_preview_bytes(pid)
                             override_fname = str(body.get("filename") or "").strip()
@@ -8822,14 +15471,28 @@ class FilmsLocalServer:
                             )
                             if not target_filename.lower().endswith(".png"):
                                 target_filename = f"{os.path.splitext(target_filename)[0]}.png"
-                            # Upload ONLY the generated 1024x1024 frontal PNG to Drive `people/`.
+                            # Upload ONLY the generated 1024x1024 frontal PNG to GCS `refs/people/`.
                             # If conflict_policy=="ask" raises 409 DUPLICATE_CONFLICT, staged preview stays intact!
-                            upload_res = owner.drive_client.upload_reference_image(
-                                category="people",
-                                filename=target_filename,
-                                data=png_bytes,
-                                conflict_policy=conflict_policy,
-                            )
+                            fd, tmp_name = tempfile.mkstemp(prefix="platodoom_ortho_up_", suffix=".png")
+                            tmp_p = Path(tmp_name)
+                            try:
+                                os.fchmod(fd, 0o600)
+                                with os.fdopen(fd, "wb") as fh:
+                                    fh.write(png_bytes)
+                                    fh.flush()
+                                upload_res = owner._upload_reference_to_gcs(
+                                    category="people",
+                                    filename=target_filename,
+                                    temp_path=tmp_p,
+                                    file_size=len(png_bytes),
+                                    conflict_policy=conflict_policy,
+                                    as_is_raw="true",
+                                )
+                            finally:
+                                try:
+                                    tmp_p.unlink(missing_ok=True)
+                                except OSError:
+                                    pass
                             owner.ortho_store.discard(pid)
                             self._send_json(
                                 200,
@@ -8868,36 +15531,27 @@ class FilmsLocalServer:
 
                         if method == "POST" and route == "/api/auth/signout":
                             body = self._read_json_body()
-                            owner.drive_client.thumbnail_cache.clear()
+                            owner.thumbnail_cache.clear()
                             res = owner.auth_manager.sign_out(revoke_remote=bool(body.get("revoke_remote", False)))
                             self._send_json(200, res)
                             return
 
                         if method == "POST" and route == "/api/config/refs-root":
-                            body = self._read_json_body()
-                            new_name = owner.drive_client.set_configured_refs_root_name(
-                                str(body.get("refs_root_name") or "")
+                            raise FilmsError(
+                                "GCS_STORAGE_ACTIVE",
+                                "Google Drive refs-root configuration is retired. PLATODOOM // FILMS uses GCS Single Source of Truth (`POST /api/config/gcs`).",
+                                status_code=410,
                             )
-                            folders = None
-                            if owner.auth_manager.get_public_auth_status().get("authenticated"):
-                                folders = owner.drive_client.ensure_reference_folders(new_name)
-                            self._send_json(
-                                200,
-                                {
-                                    "ok": True,
-                                    "refs_root_name": new_name,
-                                    "root_web_link": (folders or {}).get("root_web_link"),
-                                },
-                            )
-                            return
 
                         if method == "GET" and route == "/api/files":
                             cat_q = query.get("category") or None
                             inc_vids = str(query.get("include_videos") or "").strip().lower() in ("1", "true", "yes")
-                            inc_subs = str(query.get("include_asset_subfolders") or "").strip().lower() in ("1", "true", "yes")
-                            res = owner.drive_client.list_category_references(
+                            inc_voices = str(query.get("include_voices") or "").strip().lower() in ("1", "true", "yes")
+                            inc_subs = str(query.get("include_asset_subfolders") or "1").strip().lower() not in ("0", "false", "no")
+                            res = owner._get_channel_store().list_reference_files(
                                 category=cat_q,
                                 include_videos=inc_vids,
+                                include_voices=inc_voices,
                                 include_asset_subfolders=inc_subs,
                             )
                             self._send_json(200, res)
@@ -8906,69 +15560,81 @@ class FilmsLocalServer:
                         if method == "POST" and route in ("/api/files/upload", "/api/references/upload"):
                             ctype = str(self.headers.get("Content-Type") or "")
                             hdr_cat = str(self.headers.get("X-Platodoom-Category") or query.get("category") or "").strip().lower()
-                            max_body = (
-                                MAX_VIDEO_UPLOAD_BODY_BYTES
-                                if (hdr_cat == "videos" or ctype.lower().startswith("multipart/form-data"))
-                                else MAX_UPLOAD_BODY_BYTES
-                            )
-                            raw_body = self._read_bounded_body(max_body)
-                            as_is_raw: Optional[str] = None
-                            subfolder_raw: Optional[str] = None
-                            if ctype.lower().startswith("multipart/form-data"):
-                                fields, uploaded = _parse_multipart_form_data(ctype, raw_body)
-                                if uploaded is None:
-                                    raise FilmsValidationError("MISSING_FILE", "No file part provided in multipart upload.")
-                                filename, file_bytes = uploaded
-                                category = str(fields.get("category") or "people").strip().lower()
-                                conflict_policy = fields.get("conflict_policy") or owner.drive_client.get_default_conflict_policy()
-                                as_is_raw = fields.get("as_is") or fields.get("upload_as_is")
-                                subfolder_raw = (
-                                    fields.get("subfolder")
-                                    or fields.get("asset_subfolder")
-                                    or self.headers.get("X-Platodoom-Subfolder")
-                                    or query.get("subfolder")
-                                )
-                            else:
-                                category = str(self.headers.get("X-Platodoom-Category") or query.get("category") or "people").strip().lower()
-                                raw_fname = str(self.headers.get("X-Platodoom-Filename") or query.get("filename") or "upload.png")
-                                filename = urllib.parse.unquote(raw_fname)
-                                conflict_policy = str(
-                                    self.headers.get("X-Platodoom-Conflict-Policy")
-                                    or query.get("conflict_policy")
-                                    or owner.drive_client.get_default_conflict_policy()
-                                )
-                                as_is_raw = self.headers.get("X-Platodoom-Upload-As-Is") or query.get("as_is")
-                                subfolder_raw = self.headers.get("X-Platodoom-Subfolder") or query.get("subfolder")
-                                file_bytes = raw_body
+                            cl_raw = self.headers.get("Content-Length")
+                            try:
+                                content_len = int(cl_raw) if cl_raw is not None else 0
+                            except ValueError as exc:
+                                raise FilmsValidationError("INVALID_CONTENT_LENGTH", "Malformed Content-Length header.") from exc
 
-                            if category == "videos":
-                                res = owner.drive_client.upload_reference_video(
-                                    filename=filename,
-                                    data=file_bytes,
-                                    conflict_policy=conflict_policy,
-                                )
+                            if hdr_cat == "videos" or ctype.lower().startswith("multipart/form-data"):
+                                max_body = MAX_VIDEO_UPLOAD_BODY_BYTES
+                                max_file = MAX_VIDEO_UPLOAD_FILE_BYTES
+                            elif hdr_cat == "voices":
+                                max_body = MAX_VOICE_UPLOAD_BODY_BYTES
+                                max_file = MAX_VOICE_UPLOAD_FILE_BYTES
                             else:
-                                if category == "people" and as_is_raw is not None and str(as_is_raw).strip().lower() in ("false", "0", "no"):
-                                    raise FilmsValidationError(
-                                        "ORTHO_APPROVAL_REQUIRED",
-                                        "Raw people upload blocked when 'Just upload this reference as-is' is OFF. "
-                                        "Use /api/ortho/preview and /api/ortho/approve, or enable 'Just upload this reference as-is'.",
-                                        status_code=400,
+                                max_body = MAX_UPLOAD_BODY_BYTES
+                                max_file = MAX_UPLOAD_FILE_BYTES
+
+                            raw_hdr_fname = str(self.headers.get("X-Platodoom-Filename") or query.get("filename") or "upload.bin")
+                            fallback_fname = urllib.parse.unquote(raw_hdr_fname)
+                            fields, streamed_files = _stream_upload_to_temp_files(
+                                self.rfile,
+                                ctype,
+                                content_len,
+                                max_body_bytes=max_body,
+                                max_file_bytes=max_file,
+                                fallback_filename=fallback_fname,
+                            )
+                            try:
+                                uploaded_entry = streamed_files.get("file") or (next(iter(streamed_files.values())) if streamed_files else None)
+                                if uploaded_entry is None:
+                                    raise FilmsValidationError("MISSING_FILE", "No file part provided in upload.")
+                                filename, temp_path, file_size = uploaded_entry
+
+                                if ctype.lower().startswith("multipart/form-data"):
+                                    category = str(fields.get("category") or hdr_cat or "people").strip().lower()
+                                    conflict_policy = fields.get("conflict_policy") or owner._get_default_conflict_policy()
+                                    as_is_raw = fields.get("as_is") or fields.get("upload_as_is")
+                                    subfolder_raw = (
+                                        fields.get("subfolder")
+                                        or fields.get("asset_subfolder")
+                                        or self.headers.get("X-Platodoom-Subfolder")
+                                        or query.get("subfolder")
                                     )
-                                res = owner.drive_client.upload_reference_image(
+                                else:
+                                    category = str(hdr_cat or "people").strip().lower()
+                                    conflict_policy = str(
+                                        self.headers.get("X-Platodoom-Conflict-Policy")
+                                        or query.get("conflict_policy")
+                                        or owner._get_default_conflict_policy()
+                                    )
+                                    as_is_raw = self.headers.get("X-Platodoom-Upload-As-Is") or query.get("as_is")
+                                    subfolder_raw = self.headers.get("X-Platodoom-Subfolder") or query.get("subfolder")
+
+                                res = owner._upload_reference_to_gcs(
                                     category=category,
                                     filename=filename,
-                                    data=file_bytes,
+                                    temp_path=temp_path,
+                                    file_size=file_size,
                                     conflict_policy=conflict_policy,
                                     subfolder=subfolder_raw,
+                                    as_is_raw=as_is_raw,
                                 )
+                            finally:
+                                for _fn, tp, _sz in streamed_files.values():
+                                    try:
+                                        if tp.exists():
+                                            tp.unlink()
+                                    except OSError:
+                                        pass
                             self._send_json(200, res)
                             return
 
                         thumb_m = re.fullmatch(r"/api/files/([^/]+)/thumbnail", route)
                         if method == "GET" and thumb_m:
                             fid = urllib.parse.unquote(thumb_m.group(1))
-                            raw_img, mime = owner.drive_client.get_file_thumbnail(fid, modified_time=query.get("v", ""))
+                            raw_img, mime = owner._get_gcs_thumbnail(fid, version_hint=query.get("v", ""))
                             self._send_bytes(
                                 200,
                                 raw_img,
@@ -8977,14 +15643,26 @@ class FilmsLocalServer:
                             )
                             return
 
+                        media_m = re.fullmatch(r"/api/files/([^/]+)/media", route)
+                        if method in ("GET", "HEAD") and media_m:
+                            fid = urllib.parse.unquote(media_m.group(1))
+                            owner._stream_gcs_media_to_handler(
+                                fid,
+                                self,
+                                method=method,
+                                range_header=self.headers.get("Range"),
+                                if_range=self.headers.get("If-Range"),
+                            )
+                            return
+
                         move_m = re.fullmatch(r"/api/files/([^/]+)/move", route)
                         if method == "POST" and move_m:
                             fid = urllib.parse.unquote(move_m.group(1))
                             body = self._read_json_body()
-                            res = owner.drive_client.move_reference_category(
+                            res = owner._move_gcs_reference(
                                 fid,
                                 str(body.get("target_category") or ""),
-                                conflict_policy=str(body.get("conflict_policy") or owner.drive_client.get_default_conflict_policy()),
+                                conflict_policy=str(body.get("conflict_policy") or owner._get_default_conflict_policy()),
                                 target_subfolder=body.get("target_subfolder") or body.get("subfolder"),
                             )
                             self._send_json(200, res)
@@ -8993,7 +15671,7 @@ class FilmsLocalServer:
                         del_m = re.fullmatch(r"/api/files/([^/]+)(?:/trash)?", route)
                         if (method == "DELETE" or (method == "POST" and route.endswith("/trash"))) and del_m:
                             fid = urllib.parse.unquote(del_m.group(1))
-                            res = owner.drive_client.trash_reference_file(fid)
+                            res = owner._delete_gcs_reference(fid)
                             self._send_json(200, res)
                             return
 
@@ -9012,12 +15690,15 @@ class FilmsLocalServer:
                         ch_route_m = re.fullmatch(r"/api/channels/([^/]+)(?:/(.*))?", route)
                         if ch_route_m:
                             from platodoom.channels import (
+                                CHANNEL_KIND_CHARACTER_SWAP,
+                                CHANNEL_KIND_REF2VA,
                                 MAX_AUDIO_UPLOAD_BODY_BYTES,
                                 SEED_AUTO_ASSET_BINDING_MAP,
                                 apply_seed_bank_action,
                                 build_default_channel_manifest,
                                 draw_random_seed,
                                 get_active_channel_id,
+                                get_channel_kind,
                                 get_channel_preferences,
                                 list_render_profiles,
                                 randomize_pool_subset,
@@ -9028,54 +15709,101 @@ class FilmsLocalServer:
 
                             cid = validate_channel_id(urllib.parse.unquote(ch_route_m.group(1)))
                             subpath = (ch_route_m.group(2) or "").strip("/")
+                            ch_kind = get_channel_kind(cid, env=owner.env)
 
                             if method == "GET" and subpath == "":
                                 from platodoom.episode_compiler import get_compiler_capabilities
 
                                 set_active_channel_id(cid, env=owner.env)
                                 caps = get_compiler_capabilities(env=owner.env)
-                                authed = bool(owner.auth_manager.get_public_auth_status().get("authenticated"))
-                                if authed:
+                                gcs_st = owner._get_gcs_status(probe_remote=False)
+                                gcs_ready = bool(gcs_st.get("ready"))
+                                if gcs_ready:
                                     store = owner._get_channel_store()
                                     payload = store.list_channel_assets(cid, env=owner.env)
                                     payload["authenticated"] = True
+                                    payload["gcs_ready"] = True
+                                    payload["gcs_status"] = gcs_st
                                     payload["compiler_capabilities"] = caps
                                     self._send_json(200, payload)
                                 else:
                                     prefs = get_channel_preferences(cid, env=owner.env)
                                     default_manifest = build_default_channel_manifest(cid, env=owner.env)
                                     listing = owner._get_channel_store().list_channels(env=owner.env)
-                                    self._send_json(
-                                        200,
-                                        {
-                                            "ok": True,
-                                            "authenticated": False,
-                                            "channel_id": cid,
-                                            "active_channel_id": listing["active_channel_id"],
-                                            "channels": listing["channels"],
-                                            "channel_manifest": default_manifest,
-                                            "seed_bank": prefs["seed_bank"],
-                                            "sticky_render_profile": prefs["sticky_render_profile"],
-                                            "render_profiles": list_render_profiles(),
-                                            "preferences": prefs,
-                                            "people": [],
-                                            "assets": [],
-                                            "asset_subfolders": {"props": [], "weapons": [], "vehicles": []},
-                                            "seed_auto_asset_binding_map": dict(SEED_AUTO_ASSET_BINDING_MAP),
-                                            "sets": [],
-                                            "music": [],
-                                            "episodes": [],
-                                            "compiler_capabilities": caps,
-                                        },
-                                    )
+                                    if ch_kind == CHANNEL_KIND_CHARACTER_SWAP:
+                                        from platodoom.character_swap import (
+                                            CHARACTER_SWAP_NOTEBOOK_NAME,
+                                            DEFAULT_SWAP_INSTRUCTION,
+                                            list_character_swap_render_profiles,
+                                        )
+
+                                        self._send_json(
+                                            200,
+                                            {
+                                                "ok": True,
+                                                "authenticated": False,
+                                                "gcs_ready": False,
+                                                "gcs_status": gcs_st,
+                                                "channel_id": cid,
+                                                "channel_kind": CHANNEL_KIND_CHARACTER_SWAP,
+                                                "active_channel_id": listing["active_channel_id"],
+                                                "channels": listing["channels"],
+                                                "channel_manifest": default_manifest,
+                                                "sticky_render_profile": prefs["sticky_render_profile"],
+                                                "render_profiles": list_character_swap_render_profiles(),
+                                                "preferences": prefs,
+                                                "default_swap_instruction": DEFAULT_SWAP_INSTRUCTION,
+                                                "notebook_name": CHARACTER_SWAP_NOTEBOOK_NAME,
+                                                "channel_colab_url": None,
+                                                "videos": [],
+                                                "people": [],
+                                                "swap_jobs": [],
+                                                "compiler_capabilities": caps,
+                                            },
+                                        )
+                                    else:
+                                        self._send_json(
+                                            200,
+                                            {
+                                                "ok": True,
+                                                "authenticated": False,
+                                                "gcs_ready": False,
+                                                "gcs_status": gcs_st,
+                                                "channel_id": cid,
+                                                "channel_kind": CHANNEL_KIND_REF2VA,
+                                                "active_channel_id": listing["active_channel_id"],
+                                                "channels": listing["channels"],
+                                                "channel_manifest": default_manifest,
+                                                "seed_bank": prefs["seed_bank"],
+                                                "aspect_ratio": prefs.get("aspect_ratio", "9:16"),
+                                                "sticky_render_profile": prefs["sticky_render_profile"],
+                                                "render_profiles": list_render_profiles(channel_kind=CHANNEL_KIND_REF2VA),
+                                                "preferences": prefs,
+                                                "people": [],
+                                                "assets": [],
+                                                "asset_subfolders": {"props": [], "weapons": [], "vehicles": []},
+                                                "seed_auto_asset_binding_map": dict(SEED_AUTO_ASSET_BINDING_MAP),
+                                                "sets": [],
+                                                "voices": [],
+                                                "music": [],
+                                                "episodes": [],
+                                                "compiler_capabilities": caps,
+                                            },
+                                        )
                                 return
 
                             if method == "POST" and subpath == "seeds":
+                                if ch_kind == CHANNEL_KIND_CHARACTER_SWAP:
+                                    raise FilmsValidationError(
+                                        "CHANNEL_KIND_MISMATCH",
+                                        f"Seed banks are only supported on Ref2VA Episode channels (channel '{cid}' is a Character Swap channel).",
+                                        status_code=400,
+                                    )
                                 body = self._read_json_body()
                                 action = str(body.get("action") or "").strip().lower()
-                                authed = bool(owner.auth_manager.get_public_auth_status().get("authenticated"))
+                                gcs_ready = bool(owner._get_gcs_status(probe_remote=False).get("ready"))
                                 ch_manifest = None
-                                if authed:
+                                if gcs_ready:
                                     store = owner._get_channel_store()
                                     ch_bundle = store.read_or_init_channel_manifest(cid, env=owner.env)
                                     ch_manifest = dict(ch_bundle["manifest"])
@@ -9093,18 +15821,18 @@ class FilmsLocalServer:
                                     channel_id=cid,
                                     env=owner.env,
                                 )
-                                drive_synced = False
-                                if authed and ch_manifest is not None:
+                                gcs_synced = False
+                                if gcs_ready and ch_manifest is not None:
                                     ch_manifest["seed_bank"] = updated_seeds
                                     owner._get_channel_store().write_channel_manifest(cid, ch_manifest)
-                                    drive_synced = True
+                                    gcs_synced = True
                                 self._send_json(
                                     200,
                                     {
                                         "ok": True,
                                         "channel_id": cid,
                                         "seed_bank": updated_seeds,
-                                        "drive_synced": drive_synced,
+                                        "gcs_synced": gcs_synced,
                                     },
                                 )
                                 return
@@ -9176,16 +15904,14 @@ class FilmsLocalServer:
                                 prefs = get_channel_preferences(cid, env=owner.env)
                                 if isinstance(body.get("items"), list):
                                     items_pool = list(body["items"])
-                                elif owner.auth_manager.get_public_auth_status().get("authenticated"):
+                                elif owner._get_gcs_status(probe_remote=False).get("ready"):
+                                    store = owner._get_channel_store()
                                     if kind == "knight":
-                                        people_res = owner.drive_client.list_category_references(category="people")
+                                        people_res = store.list_reference_files(category="people")
                                         items_pool = list((people_res.get("categories") or {}).get("people") or [])
                                     else:
                                         items_pool = list(
-                                            owner._get_channel_store()
-                                            .list_channel_assets(cid, env=owner.env)
-                                            .get("sets")
-                                            or []
+                                            store.list_channel_assets(cid, env=owner.env).get("sets") or []
                                         )
                                 else:
                                     items_pool = []
@@ -9240,49 +15966,128 @@ class FilmsLocalServer:
                             if method == "POST" and subpath in ("profile", "settings"):
                                 body = self._read_json_body()
                                 prefs = save_channel_preferences(body, channel_id=cid, env=owner.env)
-                                drive_synced = False
+                                gcs_synced = False
                                 ch_manifest = build_default_channel_manifest(cid, env=owner.env)
-                                if owner.auth_manager.get_public_auth_status().get("authenticated"):
+                                if owner._get_gcs_status(probe_remote=False).get("ready"):
                                     store = owner._get_channel_store()
                                     ch_bundle = store.read_or_init_channel_manifest(cid, env=owner.env)
                                     ch_manifest = dict(ch_bundle["manifest"])
                                     srp = prefs["sticky_render_profile"]
+                                    ch_manifest["channel_kind"] = ch_kind
                                     ch_manifest["display_title"] = prefs["display_title"]
-                                    ch_manifest["aesthetic_vibe"] = prefs["aesthetic_vibe"]
-                                    ch_manifest["dialogue_mode"] = prefs["dialogue_mode"]
-                                    ch_manifest["music_mode"] = prefs["music_mode"]
-                                    ch_manifest["episode_mode"] = prefs["episode_mode"]
-                                    sb = dict(ch_manifest.get("style_bible") or {})
-                                    sb["aesthetic_vibe"] = prefs["aesthetic_vibe"]
-                                    sb["dialogue_mode"] = prefs["dialogue_mode"]
-                                    sb["music_mode"] = prefs["music_mode"]
-                                    sb["episode_mode"] = prefs["episode_mode"]
-                                    ch_manifest["style_bible"] = sb
-                                    ch_manifest["sticky_render_profile"] = {
-                                        "profile_id": srp["profile_id"],
-                                        "workflow_mode": srp["workflow_mode"],
-                                        "use_realism_lora": srp["use_realism_lora"],
-                                        "realism_lora_strength": srp["realism_lora_strength"],
-                                        "realism_trigger_token": srp.get("realism_trigger_token", ""),
-                                    }
-                                    ch_manifest["default_clip_count"] = prefs["default_clip_count"]
+                                    if ch_kind == CHANNEL_KIND_CHARACTER_SWAP:
+                                        ch_manifest["sticky_render_profile"] = dict(srp)
+                                        ch_manifest["default_swap_style"] = prefs.get("default_swap_style", "true_replace")
+                                        ch_manifest["default_sam_target"] = prefs.get("default_sam_target", "person")
+                                        ch_manifest["default_resolution_cap"] = prefs.get("default_resolution_cap", "768")
+                                        ch_manifest["default_prompt_refiner"] = bool(prefs.get("default_prompt_refiner", True))
+                                        ch_manifest["default_prompt_refiner_mode"] = (
+                                            "refined" if prefs.get("default_prompt_refiner", True) else "verbatim"
+                                        )
+                                        ch_manifest["default_compiler_backend"] = prefs.get("compiler_backend", "agy-local")
+                                        ch_manifest["default_mask_expansion_px"] = int(prefs.get("default_sam_expansion_px", 64))
+                                    else:
+                                        ch_manifest["aesthetic_vibe"] = prefs["aesthetic_vibe"]
+                                        ch_manifest["dialogue_mode"] = prefs["dialogue_mode"]
+                                        ch_manifest["music_mode"] = prefs["music_mode"]
+                                        ch_manifest["episode_mode"] = prefs["episode_mode"]
+                                        ch_manifest["aspect_ratio"] = prefs.get("aspect_ratio", "9:16")
+                                        ch_manifest["width"] = prefs.get("width", 768)
+                                        ch_manifest["height"] = prefs.get("height", 1344)
+                                        ch_manifest["draft_width"] = prefs.get("draft_width", 544)
+                                        ch_manifest["draft_height"] = prefs.get("draft_height", 960)
+                                        sb = dict(ch_manifest.get("style_bible") or {})
+                                        sb["aesthetic_vibe"] = prefs["aesthetic_vibe"]
+                                        sb["dialogue_mode"] = prefs["dialogue_mode"]
+                                        sb["music_mode"] = prefs["music_mode"]
+                                        sb["episode_mode"] = prefs["episode_mode"]
+                                        sb["aspect_ratio"] = prefs.get("aspect_ratio", "9:16")
+                                        sb["resolution"] = f"{prefs.get('width', 768)}x{prefs.get('height', 1344)}"
+                                        sb["draft_resolution"] = f"{prefs.get('draft_width', 544)}x{prefs.get('draft_height', 960)}"
+                                        ch_manifest["style_bible"] = sb
+                                        ch_manifest["sticky_render_profile"] = {
+                                            "profile_id": srp["profile_id"],
+                                            "workflow_mode": srp["workflow_mode"],
+                                            "use_realism_lora": srp["use_realism_lora"],
+                                            "realism_lora_strength": srp["realism_lora_strength"],
+                                            "realism_trigger_token": srp.get("realism_trigger_token", ""),
+                                        }
+                                        ch_manifest["default_clip_count"] = prefs["default_clip_count"]
+                                    from platodoom.watermark import normalize_watermark_config
+
+                                    wm_cfg = normalize_watermark_config(prefs.get("watermark_enabled", True))
+                                    ch_manifest["watermark_enabled"] = wm_cfg["enabled"]
+                                    ch_manifest["post_processing"] = {"watermark": wm_cfg}
                                     store.write_channel_manifest(cid, ch_manifest)
-                                    drive_synced = True
+                                    gcs_synced = True
                                 self._send_json(
                                     200,
                                     {
                                         "ok": True,
                                         "channel_id": cid,
+                                        "channel_kind": ch_kind,
                                         "active_channel_id": get_active_channel_id(env=owner.env),
                                         "channel_manifest": ch_manifest,
+                                        "aspect_ratio": prefs.get("aspect_ratio", "9:16"),
                                         "sticky_render_profile": prefs["sticky_render_profile"],
                                         "preferences": prefs,
-                                        "drive_synced": drive_synced,
+                                        "gcs_synced": gcs_synced,
                                     },
                                 )
                                 return
 
+                            if method == "POST" and subpath == "clips/compile":
+                                if ch_kind == CHANNEL_KIND_CHARACTER_SWAP:
+                                    raise FilmsValidationError(
+                                        "CHANNEL_KIND_MISMATCH",
+                                        f"Custom Clip Builder is only supported on Ref2VA Episode channels (channel '{cid}' is a Character Swap channel).",
+                                        status_code=400,
+                                    )
+                                from platodoom.episode_compiler import compile_single_custom_clip
+
+                                body = dict(self._read_json_body())
+                                prefs_curr = get_channel_preferences(cid, env=owner.env)
+                                ch_manifest = build_default_channel_manifest(cid, env=owner.env)
+                                if owner._get_gcs_status(probe_remote=False).get("ready"):
+                                    try:
+                                        ch_manifest = owner._get_channel_store().read_or_init_channel_manifest(
+                                            cid, env=owner.env
+                                        )["manifest"]
+                                    except Exception:
+                                        pass
+                                res = compile_single_custom_clip(
+                                    channel_id=cid,
+                                    visual_references=body.get("visual_references") or body.get("references") or [],
+                                    voice_references=body.get("voice_references") or [],
+                                    situation=str(body.get("situation") or ""),
+                                    raw_prompt=str(body.get("raw_prompt") or body.get("prompt") or ""),
+                                    verbatim=bool(body.get("verbatim", False)),
+                                    num_frames=int(body.get("num_frames") or 124),
+                                    camera_style_id=body.get("camera_style_id"),
+                                    camera_styles_bank=ch_manifest.get("camera_styles"),
+                                    render_profile=body.get("render_profile") or prefs_curr.get("sticky_render_profile"),
+                                    dialogue_mode=str(body.get("dialogue_mode") or prefs_curr.get("dialogue_mode") or "non_verbal_only"),
+                                    music_mode=str(body.get("music_mode") or prefs_curr.get("music_mode") or "external_bed_only"),
+                                    aesthetic_vibe=body.get("aesthetic_vibe") or ch_manifest.get("aesthetics_markdown") or ch_manifest.get("aesthetic_vibe"),
+                                    clip_index=int(body.get("clip_index") or 1),
+                                    seed=body.get("seed"),
+                                    compiler_backend=str(body.get("compiler_backend") or body.get("backend") or prefs_curr.get("compiler_backend") or "agy-local"),
+                                    timeout_sec=float(body.get("timeout_sec") or 55.0),
+                                    env=owner.env,
+                                    agy_runner_fn=owner._agy_runner_fn,
+                                    qwen_client_fn=owner._qwen_client_fn,
+                                    channel_manifest=ch_manifest,
+                                )
+                                self._send_json(200, res)
+                                return
+
                             if method == "POST" and subpath == "sets/upload":
+                                if ch_kind == CHANNEL_KIND_CHARACTER_SWAP:
+                                    raise FilmsValidationError(
+                                        "CHANNEL_KIND_MISMATCH",
+                                        f"Sets are only supported on Ref2VA Episode channels (channel '{cid}' is a Character Swap channel).",
+                                        status_code=400,
+                                    )
                                 ctype = str(self.headers.get("Content-Type") or "")
                                 raw_body = self._read_bounded_body(MAX_UPLOAD_BODY_BYTES)
                                 if ctype.lower().startswith("multipart/form-data"):
@@ -9290,14 +16095,14 @@ class FilmsLocalServer:
                                     if uploaded is None:
                                         raise FilmsValidationError("MISSING_FILE", "No set image file provided.")
                                     filename, file_bytes = uploaded
-                                    conflict_policy = fields.get("conflict_policy") or owner.drive_client.get_default_conflict_policy()
+                                    conflict_policy = fields.get("conflict_policy") or owner._get_default_conflict_policy()
                                 else:
                                     raw_fname = str(self.headers.get("X-Platodoom-Filename") or query.get("filename") or "set.png")
                                     filename = urllib.parse.unquote(raw_fname)
                                     conflict_policy = str(
                                         self.headers.get("X-Platodoom-Conflict-Policy")
                                         or query.get("conflict_policy")
-                                        or owner.drive_client.get_default_conflict_policy()
+                                        or owner._get_default_conflict_policy()
                                     )
                                     file_bytes = raw_body
                                 res = owner._get_channel_store().upload_channel_set_image(
@@ -9309,7 +16114,53 @@ class FilmsLocalServer:
                                 self._send_json(200, res)
                                 return
 
+                            if method == "POST" and subpath == "voices/upload":
+                                ctype = str(self.headers.get("Content-Type") or "")
+                                raw_body = self._read_bounded_body(MAX_VOICE_UPLOAD_BODY_BYTES)
+                                if ctype.lower().startswith("multipart/form-data"):
+                                    fields, uploaded = _parse_multipart_form_data(ctype, raw_body)
+                                    if uploaded is None:
+                                        raise FilmsValidationError("INVALID_AUDIO_FORMAT", "No voice audio file provided.")
+                                    filename, file_bytes = uploaded
+                                    conflict_policy = fields.get("conflict_policy") or owner._get_default_conflict_policy()
+                                else:
+                                    raw_fname = str(self.headers.get("X-Platodoom-Filename") or query.get("filename") or "voice.wav")
+                                    filename = urllib.parse.unquote(raw_fname)
+                                    conflict_policy = str(
+                                        self.headers.get("X-Platodoom-Conflict-Policy")
+                                        or query.get("conflict_policy")
+                                        or owner._get_default_conflict_policy()
+                                    )
+                                    file_bytes = raw_body
+                                fd, tmp_name = tempfile.mkstemp(prefix="platodoom_voice_up_", suffix=".audio")
+                                tmp_p = Path(tmp_name)
+                                try:
+                                    os.fchmod(fd, 0o600)
+                                    with os.fdopen(fd, "wb") as fh:
+                                        fh.write(file_bytes)
+                                        fh.flush()
+                                    res = owner._upload_reference_to_gcs(
+                                        category="voices",
+                                        filename=filename,
+                                        temp_path=tmp_p,
+                                        file_size=len(file_bytes),
+                                        conflict_policy=conflict_policy,
+                                    )
+                                finally:
+                                    try:
+                                        tmp_p.unlink(missing_ok=True)
+                                    except OSError:
+                                        pass
+                                self._send_json(200, res)
+                                return
+
                             if method == "POST" and subpath == "music/upload":
+                                if ch_kind == CHANNEL_KIND_CHARACTER_SWAP:
+                                    raise FilmsValidationError(
+                                        "CHANNEL_KIND_MISMATCH",
+                                        f"Music beds are only supported on Ref2VA Episode channels (channel '{cid}' is a Character Swap channel).",
+                                        status_code=400,
+                                    )
                                 ctype = str(self.headers.get("Content-Type") or "")
                                 raw_body = self._read_bounded_body(MAX_AUDIO_UPLOAD_BODY_BYTES)
                                 if ctype.lower().startswith("multipart/form-data"):
@@ -9317,14 +16168,14 @@ class FilmsLocalServer:
                                     if uploaded is None:
                                         raise FilmsValidationError("INVALID_AUDIO_FORMAT", "No audio file provided.")
                                     filename, file_bytes = uploaded
-                                    conflict_policy = fields.get("conflict_policy") or owner.drive_client.get_default_conflict_policy()
+                                    conflict_policy = fields.get("conflict_policy") or owner._get_default_conflict_policy()
                                 else:
                                     raw_fname = str(self.headers.get("X-Platodoom-Filename") or query.get("filename") or "track.mp3")
                                     filename = urllib.parse.unquote(raw_fname)
                                     conflict_policy = str(
                                         self.headers.get("X-Platodoom-Conflict-Policy")
                                         or query.get("conflict_policy")
-                                        or owner.drive_client.get_default_conflict_policy()
+                                        or owner._get_default_conflict_policy()
                                     )
                                     file_bytes = raw_body
                                 res = owner._get_channel_store().upload_channel_music_track(
@@ -9337,15 +16188,96 @@ class FilmsLocalServer:
                                 return
 
                             ch_media_m = re.fullmatch(r"assets/([^/]+)/media", subpath)
-                            if method == "GET" and ch_media_m:
+                            if method in ("GET", "HEAD") and ch_media_m:
                                 fid = urllib.parse.unquote(ch_media_m.group(1))
-                                raw_media, mime = owner._get_channel_store().get_media_bytes(fid)
+                                owner._stream_gcs_media_to_handler(
+                                    fid,
+                                    self,
+                                    method=method,
+                                    range_header=self.headers.get("Range"),
+                                    if_range=self.headers.get("If-Range"),
+                                )
+                                return
+
+                            ch_nb_dl_m = re.fullmatch(r"notebooks/([^/]+)/([^/]+)", subpath)
+                            if method == "GET" and ch_nb_dl_m:
+                                from platodoom.films_colab import resolve_staged_local_notebook_path
+
+                                target_id = urllib.parse.unquote(ch_nb_dl_m.group(1))
+                                nb_name = urllib.parse.unquote(ch_nb_dl_m.group(2))
+                                if not nb_name.endswith(".ipynb") or "/" in nb_name or "\\" in nb_name or ".." in nb_name:
+                                    raise FilmsValidationError("INVALID_NOTEBOOK_NAME", "Invalid notebook filename.", status_code=400)
+                                local_p = resolve_staged_local_notebook_path(cid, target_id, nb_name, env=owner.env)
+                                if not local_p.is_file():
+                                    raise FilmsError("NOTEBOOK_NOT_FOUND", f"Staged notebook '{nb_name}' not found locally. Stage/launch first.", status_code=404)
+                                raw_nb_bytes = local_p.read_bytes()
+                                safe_dl_name = re.sub(r"[^A-Za-z0-9._-]+", "_", local_p.name)
                                 self._send_bytes(
                                     200,
-                                    raw_media,
-                                    content_type=mime,
-                                    extra_headers={"Cache-Control": "private, max-age=300"},
+                                    raw_nb_bytes,
+                                    content_type="application/x-ipynb+json",
+                                    extra_headers={
+                                        "Cache-Control": "no-store",
+                                        "Content-Disposition": f'attachment; filename="{safe_dl_name}"',
+                                    },
                                 )
+                                return
+
+                            ch_vid_vis_m = re.fullmatch(r"videos/([^/]+)/visibility", subpath)
+                            if method == "POST" and ch_vid_vis_m:
+                                from platodoom.gcs_storage import curate_catalog_video
+
+                                vid = urllib.parse.unquote(ch_vid_vis_m.group(1))
+                                body = self._read_json_body()
+                                vkind = str(body.get("video_kind") or ("swap" if ch_kind == CHANNEL_KIND_CHARACTER_SWAP else "scene")).strip().lower()
+                                if "hidden" not in body:
+                                    raise FilmsValidationError("MISSING_HIDDEN_FLAG", "Boolean 'hidden' field is required.", status_code=400)
+                                res = curate_catalog_video(
+                                    owner._get_gcs_store(),
+                                    channel_id=cid,
+                                    video_id=vid,
+                                    video_kind=vkind,
+                                    action="set_visibility",
+                                    hidden=bool(body.get("hidden")),
+                                )
+                                self._send_json(200, res)
+                                return
+
+                            ch_vid_tags_m = re.fullmatch(r"videos/([^/]+)/tags", subpath)
+                            if method == "POST" and ch_vid_tags_m:
+                                from platodoom.gcs_storage import curate_catalog_video
+
+                                vid = urllib.parse.unquote(ch_vid_tags_m.group(1))
+                                body = self._read_json_body()
+                                vkind = str(body.get("video_kind") or ("swap" if ch_kind == CHANNEL_KIND_CHARACTER_SWAP else "scene")).strip().lower()
+                                raw_tags = body.get("tags")
+                                if not isinstance(raw_tags, list):
+                                    raise FilmsValidationError("INVALID_TAGS", "'tags' must be a list of strings.", status_code=400)
+                                res = curate_catalog_video(
+                                    owner._get_gcs_store(),
+                                    channel_id=cid,
+                                    video_id=vid,
+                                    video_kind=vkind,
+                                    action="set_tags",
+                                    tags=[str(t) for t in raw_tags],
+                                )
+                                self._send_json(200, res)
+                                return
+
+                            ch_vid_del_m = re.fullmatch(r"videos/([^/]+)", subpath)
+                            if method == "DELETE" and ch_vid_del_m:
+                                from platodoom.gcs_storage import curate_catalog_video
+
+                                vid = urllib.parse.unquote(ch_vid_del_m.group(1))
+                                vkind = str(query.get("video_kind") or ("swap" if ch_kind == CHANNEL_KIND_CHARACTER_SWAP else "scene")).strip().lower()
+                                res = curate_catalog_video(
+                                    owner._get_gcs_store(),
+                                    channel_id=cid,
+                                    video_id=vid,
+                                    video_kind=vkind,
+                                    action="delete",
+                                )
+                                self._send_json(200, res)
                                 return
 
                             ch_del_m = re.fullmatch(r"assets/([^/]+)(?:/trash)?", subpath)
@@ -9356,15 +16288,22 @@ class FilmsLocalServer:
                                 return
 
                             if method == "POST" and subpath == "compile":
+                                if ch_kind == CHANNEL_KIND_CHARACTER_SWAP:
+                                    raise FilmsValidationError(
+                                        "CHANNEL_KIND_MISMATCH",
+                                        f"Ref2VA episode compiler is forbidden on Character Swap channel '{cid}'. Use /api/channels/{cid}/swap/compile.",
+                                        status_code=400,
+                                    )
                                 from platodoom.episode_compiler import compile_episode_prompts
 
                                 body = dict(self._read_json_body())
                                 body["channel_id"] = cid
-                                authed = bool(owner.auth_manager.get_public_auth_status().get("authenticated"))
+                                gcs_ready = bool(owner._get_gcs_status(probe_remote=False).get("ready"))
                                 ch_manifest = build_default_channel_manifest(cid, env=owner.env)
-                                if authed:
+                                if gcs_ready:
+                                    store = owner._get_channel_store()
                                     try:
-                                        ch_manifest = owner._get_channel_store().read_or_init_channel_manifest(
+                                        ch_manifest = store.read_or_init_channel_manifest(
                                             cid, env=owner.env
                                         )["manifest"]
                                     except Exception:
@@ -9373,24 +16312,32 @@ class FilmsLocalServer:
                                         try:
                                             prefs_curr = get_channel_preferences(cid, env=owner.env)
                                             excl_items = set(prefs_curr.get("excluded_item_ids") or [])
-                                            alist = owner.drive_client.list_category_references(
+                                            alist = store.list_reference_files(
                                                 category="assets",
                                                 include_asset_subfolders=True,
                                             )
                                             raw_assets = list((alist.get("categories") or {}).get("assets") or [])
-                                            sub_map = alist.get("asset_subfolders") if isinstance(alist.get("asset_subfolders"), dict) else {}
-                                            seen_aids = {str(a.get("id") or "") for a in raw_assets if isinstance(a, dict)}
-                                            for sub_list in sub_map.values():
-                                                for a in (sub_list or []):
-                                                    aid = str(a.get("id") or "") if isinstance(a, dict) else ""
-                                                    if aid and aid not in seen_aids:
-                                                        seen_aids.add(aid)
-                                                        raw_assets.append(a)
-                                            # Catalog items default to selected=False so they only attach when explicitly @mentioned or pinned
                                             body["items"] = [
                                                 {**a, "selected": False}
                                                 for a in raw_assets
                                                 if isinstance(a, dict) and str(a.get("id") or "") not in excl_items
+                                            ]
+                                        except Exception:
+                                            pass
+                                    if "voices" not in body and not (
+                                        isinstance(body.get("assets"), Mapping)
+                                        and "voices" in (body.get("assets") or {})
+                                    ):
+                                        try:
+                                            vlist = store.list_reference_files(
+                                                category="voices",
+                                                include_voices=True,
+                                            )
+                                            raw_voices = list((vlist.get("categories") or {}).get("voices") or [])
+                                            body["voices"] = [
+                                                {**v, "selected": False}
+                                                for v in raw_voices
+                                                if isinstance(v, dict)
                                             ]
                                         except Exception:
                                             pass
@@ -9434,13 +16381,20 @@ class FilmsLocalServer:
                                 return
 
                             if method == "POST" and subpath == "reroll-clip":
+                                if ch_kind == CHANNEL_KIND_CHARACTER_SWAP:
+                                    raise FilmsValidationError(
+                                        "CHANNEL_KIND_MISMATCH",
+                                        f"Ref2VA clip reroll is not supported on Character Swap channel '{cid}'.",
+                                        status_code=400,
+                                    )
                                 from platodoom.episode_compiler import reroll_single_clip
 
                                 body = dict(self._read_json_body())
                                 ch_manifest = build_default_channel_manifest(cid, env=owner.env)
-                                if owner.auth_manager.get_public_auth_status().get("authenticated"):
+                                if owner._get_gcs_status(probe_remote=False).get("ready"):
+                                    store = owner._get_channel_store()
                                     try:
-                                        ch_manifest = owner._get_channel_store().read_or_init_channel_manifest(
+                                        ch_manifest = store.read_or_init_channel_manifest(
                                             cid, env=owner.env
                                         )["manifest"]
                                     except Exception:
@@ -9457,12 +16411,29 @@ class FilmsLocalServer:
                                         try:
                                             prefs_curr = get_channel_preferences(cid, env=owner.env)
                                             excl_items = set(prefs_curr.get("excluded_item_ids") or [])
-                                            alist = owner.drive_client.list_category_references(category="assets")
+                                            alist = store.list_reference_files(category="assets")
                                             raw_assets = list((alist.get("categories") or {}).get("assets") or [])
                                             body["items"] = [
                                                 {**a, "selected": False}
                                                 for a in raw_assets
                                                 if isinstance(a, dict) and str(a.get("id") or "") not in excl_items
+                                            ]
+                                        except Exception:
+                                            pass
+                                    has_draft_voices = bool(
+                                        isinstance(draft_assets, Mapping) and (draft_assets.get("voices") or [])
+                                    )
+                                    if "voices" not in body and not has_draft_voices:
+                                        try:
+                                            vlist = store.list_reference_files(
+                                                category="voices",
+                                                include_voices=True,
+                                            )
+                                            raw_voices = list((vlist.get("categories") or {}).get("voices") or [])
+                                            body["voices"] = [
+                                                {**v, "selected": False}
+                                                for v in raw_voices
+                                                if isinstance(v, dict)
                                             ]
                                         except Exception:
                                             pass
@@ -9477,13 +16448,25 @@ class FilmsLocalServer:
                                 return
 
                             if method == "POST" and subpath == "episodes/publish":
+                                if ch_kind == CHANNEL_KIND_CHARACTER_SWAP:
+                                    raise FilmsValidationError(
+                                        "CHANNEL_KIND_MISMATCH",
+                                        f"Ref2VA episode publish is forbidden on Character Swap channel '{cid}'. Use /api/channels/{cid}/swap/jobs.",
+                                        status_code=400,
+                                    )
                                 body = self._read_json_body()
-                                manifest_obj = body.get("episode") or body.get("draft") or body
+                                manifest_obj = body.get("episode") or body.get("draft") or body.get("manifest") or body
                                 res = owner._get_channel_store().publish_episode_manifest(cid, manifest_obj)
                                 self._send_json(200, res)
                                 return
 
                             if method == "GET" and subpath == "episodes":
+                                if ch_kind == CHANNEL_KIND_CHARACTER_SWAP:
+                                    raise FilmsValidationError(
+                                        "CHANNEL_KIND_MISMATCH",
+                                        f"Ref2VA episodes listing is not supported on Character Swap channel '{cid}'. Use /api/channels/{cid}/swap/jobs.",
+                                        status_code=400,
+                                    )
                                 episodes = owner._get_channel_store().list_episodes(cid)
                                 self._send_json(
                                     200,
@@ -9491,23 +16474,244 @@ class FilmsLocalServer:
                                 )
                                 return
 
-                            if method == "POST" and subpath == "colab/launch":
-                                from platodoom.films_colab import launch_episode_on_colab
+                            # 5b. Character Swap (Video-to-Video) Channel Endpoints
+                            if method == "POST" and subpath == "swap/compile":
+                                if ch_kind != CHANNEL_KIND_CHARACTER_SWAP:
+                                    raise FilmsValidationError(
+                                        "CHANNEL_KIND_MISMATCH",
+                                        f"Character Swap prompt compilation requires a Character Swap channel (channel '{cid}' is '{ch_kind}').",
+                                        status_code=400,
+                                    )
+                                from platodoom.character_swap import compile_character_swap_prompt
 
                                 body = dict(self._read_json_body())
-                                res = launch_episode_on_colab(
-                                    owner._get_channel_store(),
+                                body["channel_id"] = cid
+                                compiled = compile_character_swap_prompt(
+                                    body,
+                                    env=owner.env,
+                                    agy_runner_fn=owner._agy_runner_fn,
+                                    qwen_client_fn=owner._qwen_client_fn,
+                                )
+                                self._send_json(200, compiled)
+                                return
+
+                            if method == "GET" and subpath == "swap/jobs":
+                                if ch_kind != CHANNEL_KIND_CHARACTER_SWAP:
+                                    raise FilmsValidationError(
+                                        "CHANNEL_KIND_MISMATCH",
+                                        f"Character Swap jobs listing requires a Character Swap channel (channel '{cid}' is '{ch_kind}').",
+                                        status_code=400,
+                                    )
+                                jobs = owner._get_channel_store().list_swap_jobs(cid)
+                                self._send_json(
+                                    200,
+                                    {"ok": True, "channel_id": cid, "swap_jobs": jobs},
+                                )
+                                return
+
+                            if method == "POST" and subpath == "swap/jobs":
+                                if ch_kind != CHANNEL_KIND_CHARACTER_SWAP:
+                                    raise FilmsValidationError(
+                                        "CHANNEL_KIND_MISMATCH",
+                                        f"Character Swap job publishing requires a Character Swap channel (channel '{cid}' is '{ch_kind}').",
+                                        status_code=400,
+                                    )
+                                body = dict(self._read_json_body())
+                                job_obj = body.get("job") if isinstance(body.get("job"), Mapping) else body
+                                res = owner._get_channel_store().publish_swap_job_manifest(cid, job_obj)
+                                self._send_json(200, res)
+                                return
+
+                            swap_rerun_m = re.fullmatch(r"swap/jobs/([^/]+)/rerun-sam", subpath)
+                            if method == "POST" and swap_rerun_m:
+                                if ch_kind != CHANNEL_KIND_CHARACTER_SWAP:
+                                    raise FilmsValidationError(
+                                        "CHANNEL_KIND_MISMATCH",
+                                        f"Re-Run SAM requires a Character Swap channel (channel '{cid}' is '{ch_kind}').",
+                                        status_code=400,
+                                    )
+                                from platodoom.character_swap import normalize_sam_config
+                                from platodoom.films_colab import launch_swap_on_colab
+
+                                jid = urllib.parse.unquote(swap_rerun_m.group(1))
+                                body = dict(self._read_json_body())
+                                store = owner._get_channel_store()
+                                existing_job, _jfid, _jlink = store.read_swap_job_manifest(cid, jid)
+                                merged_job = copy.deepcopy(existing_job)
+                                merged_sam = dict(merged_job.get("sam_config") or {})
+                                raw_sam_override = (
+                                    body.get("sam_config")
+                                    if isinstance(body.get("sam_config"), Mapping)
+                                    else (body.get("sam") if isinstance(body.get("sam"), Mapping) else {})
+                                )
+                                for canonical_k, alias_k in (
+                                    ("target_description", "target_description"),
+                                    ("selection", "selection_rule"),
+                                    ("index", "selection_index"),
+                                    ("expansion_px", "mask_expansion_px"),
+                                    ("detect_threshold", "detect_threshold"),
+                                    ("track_threshold", "track_threshold"),
+                                    ("recover_empty_frames", "recover_empty_frames"),
+                                ):
+                                    if canonical_k in raw_sam_override:
+                                        merged_sam[canonical_k] = raw_sam_override[canonical_k]
+                                    elif alias_k in raw_sam_override:
+                                        merged_sam[canonical_k] = raw_sam_override[alias_k]
+                                    elif canonical_k in body:
+                                        merged_sam[canonical_k] = body[canonical_k]
+                                    elif alias_k in body:
+                                        merged_sam[canonical_k] = body[alias_k]
+                                merged_job["sam_config"] = normalize_sam_config(merged_sam)
+                                merged_job["execution_mode"] = "mask_preview_only"
+                                merged_job["job_id"] = jid
+                                merged_job["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                                pub_res = store.publish_swap_job_manifest(cid, merged_job)
+                                launch_res = launch_swap_on_colab(
+                                    store,
                                     cid,
                                     mode=str(body.get("mode") or "open_tab"),
-                                    episode_id=body.get("episode_id"),
-                                    manifest=body.get("episode") or body.get("draft"),
-                                    render_profile=body.get("render_profile") or body.get("profile_id"),
-                                    reroll_clip=int(body.get("reroll_clip") or 0),
-                                    publish_first=bool(body.get("publish_first", True)),
+                                    job_id=jid,
+                                    render_profile=body.get("render_profile") or body.get("profile_id") or merged_job.get("render_profile"),
+                                    precision=str(body.get("precision") or "auto"),
+                                    hero_steps_override=int(body.get("hero_steps_override") or 0),
+                                    publish_first=False,
                                     headless=bool(body.get("headless", False)),
                                     env=owner.env,
                                     worker_fn=owner._colab_worker_fn,
                                 )
+                                launch_res["job"] = pub_res["job"]
+                                launch_res["updated_in_place"] = True
+                                self._send_json(200, launch_res)
+                                return
+
+                            swap_proceed_m = re.fullmatch(r"swap/jobs/([^/]+)/proceed-full-swap", subpath)
+                            if method == "POST" and swap_proceed_m:
+                                if ch_kind != CHANNEL_KIND_CHARACTER_SWAP:
+                                    raise FilmsValidationError(
+                                        "CHANNEL_KIND_MISMATCH",
+                                        f"Proceed to Full Swap requires a Character Swap channel (channel '{cid}' is '{ch_kind}').",
+                                        status_code=400,
+                                    )
+                                from platodoom.character_swap import (
+                                    DEFAULT_SWAP_STYLE,
+                                    normalize_ref_image_size,
+                                    normalize_sam_config,
+                                    normalize_swap_style,
+                                    ref_image_size_for_swap_style,
+                                    resolve_character_swap_profile,
+                                )
+                                from platodoom.films_colab import launch_swap_on_colab
+
+                                jid = urllib.parse.unquote(swap_proceed_m.group(1))
+                                body = dict(self._read_json_body())
+                                store = owner._get_channel_store()
+                                existing_job, _jfid, _jlink = store.read_swap_job_manifest(cid, jid)
+                                merged_job = copy.deepcopy(existing_job)
+                                raw_sam_override = (
+                                    body.get("sam_config")
+                                    if isinstance(body.get("sam_config"), Mapping)
+                                    else (body.get("sam") if isinstance(body.get("sam"), Mapping) else None)
+                                )
+                                if isinstance(raw_sam_override, Mapping):
+                                    merged_sam = dict(merged_job.get("sam_config") or {})
+                                    for canonical_k, alias_k in (
+                                        ("target_description", "target_description"),
+                                        ("selection", "selection_rule"),
+                                        ("index", "selection_index"),
+                                        ("expansion_px", "mask_expansion_px"),
+                                        ("detect_threshold", "detect_threshold"),
+                                        ("track_threshold", "track_threshold"),
+                                        ("recover_empty_frames", "recover_empty_frames"),
+                                    ):
+                                        if canonical_k in raw_sam_override:
+                                            merged_sam[canonical_k] = raw_sam_override[canonical_k]
+                                        elif alias_k in raw_sam_override:
+                                            merged_sam[canonical_k] = raw_sam_override[alias_k]
+                                    merged_job["sam_config"] = normalize_sam_config(merged_sam)
+                                if body.get("render_profile") or body.get("profile_id"):
+                                    merged_job["render_profile"] = resolve_character_swap_profile(
+                                        body.get("render_profile") or body.get("profile_id"),
+                                        strict=True,
+                                    )
+                                if body.get("swap_style"):
+                                    merged_job["swap_style"] = normalize_swap_style(
+                                        body["swap_style"],
+                                        default=DEFAULT_SWAP_STYLE,
+                                        strict=True,
+                                    )
+                                    if not body.get("ref_image_size"):
+                                        merged_job["ref_image_size"] = ref_image_size_for_swap_style(merged_job["swap_style"])
+                                if body.get("ref_image_size"):
+                                    merged_job["ref_image_size"] = normalize_ref_image_size(
+                                        body["ref_image_size"],
+                                        swap_style=str(merged_job.get("swap_style") or DEFAULT_SWAP_STYLE),
+                                        strict=True,
+                                    )
+                                if isinstance(body.get("prompt"), str) and body["prompt"].strip():
+                                    merged_job["prompt"] = body["prompt"].strip()
+                                elif body.get("prompt_text"):
+                                    merged_job["prompt"] = str(body["prompt_text"]).strip()
+                                if body.get("resolution_cap"):
+                                    merged_job["resolution_cap"] = str(body["resolution_cap"])
+                                if body.get("seed") is not None:
+                                    merged_job["seed"] = int(body["seed"])
+                                merged_job["execution_mode"] = "full_swap"
+                                merged_job["job_id"] = jid
+                                merged_job["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                                pub_res = store.publish_swap_job_manifest(cid, merged_job)
+                                launch_res = launch_swap_on_colab(
+                                    store,
+                                    cid,
+                                    mode=str(body.get("mode") or "open_tab"),
+                                    job_id=jid,
+                                    render_profile=merged_job.get("render_profile"),
+                                    precision=str(body.get("precision") or "auto"),
+                                    hero_steps_override=int(body.get("hero_steps_override") or 0),
+                                    publish_first=False,
+                                    headless=bool(body.get("headless", False)),
+                                    env=owner.env,
+                                    worker_fn=owner._colab_worker_fn,
+                                )
+                                launch_res["job"] = pub_res["job"]
+                                launch_res["updated_in_place"] = True
+                                self._send_json(200, launch_res)
+                                return
+
+                            if method == "POST" and subpath == "colab/launch":
+                                body = dict(self._read_json_body())
+                                if ch_kind == CHANNEL_KIND_CHARACTER_SWAP:
+                                    from platodoom.films_colab import launch_swap_on_colab
+
+                                    res = launch_swap_on_colab(
+                                        owner._get_channel_store(),
+                                        cid,
+                                        mode=str(body.get("mode") or "open_tab"),
+                                        job_id=body.get("job_id"),
+                                        manifest=body.get("job") or body.get("manifest") or body.get("draft"),
+                                        render_profile=body.get("render_profile") or body.get("profile_id"),
+                                        precision=str(body.get("precision") or "auto"),
+                                        hero_steps_override=int(body.get("hero_steps_override") or 0),
+                                        publish_first=bool(body.get("publish_first", True)),
+                                        headless=bool(body.get("headless", False)),
+                                        env=owner.env,
+                                        worker_fn=owner._colab_worker_fn,
+                                    )
+                                else:
+                                    from platodoom.films_colab import launch_episode_on_colab
+
+                                    res = launch_episode_on_colab(
+                                        owner._get_channel_store(),
+                                        cid,
+                                        mode=str(body.get("mode") or "open_tab"),
+                                        episode_id=body.get("episode_id"),
+                                        manifest=body.get("episode") or body.get("draft"),
+                                        render_profile=body.get("render_profile") or body.get("profile_id"),
+                                        reroll_clip=int(body.get("reroll_clip") or 0),
+                                        publish_first=bool(body.get("publish_first", True)),
+                                        headless=bool(body.get("headless", False)),
+                                        env=owner.env,
+                                        worker_fn=owner._colab_worker_fn,
+                                    )
                                 self._send_json(200, res)
                                 return
 
@@ -9534,6 +16738,185 @@ class FilmsLocalServer:
                                 )
                                 return
 
+                        if method == "GET" and route == "/api/watermark/videos":
+                            from platodoom.watermark import is_watermarked_filename
+
+                            gcs_ready = bool(owner._get_gcs_status(probe_remote=False).get("ready"))
+                            if not gcs_ready:
+                                self._send_json(200, {"ok": True, "authenticated": False, "gcs_ready": False, "videos": [], "jobs": owner.watermark_jobs.list_jobs()})
+                                return
+
+                            req_cid = str(query_multi.get("channel_id", [""])[0] or "").strip().lower()
+                            store = owner._get_channel_store()
+                            listing = store.list_channels(env=owner.env)
+                            active_cid = req_cid or str(listing.get("active_channel_id") or "knightcore")
+                            ch_entries = list(listing.get("channels") or [])
+                            ordered_chs = sorted(
+                                ch_entries,
+                                key=lambda c: (0 if str(c.get("channel_id") or "") == active_cid else 1, str(c.get("channel_id") or "")),
+                            )
+
+                            items_out: List[Dict[str, Any]] = []
+                            seen_paths: set[str] = set()
+
+                            for ch in ordered_chs[:8]:
+                                cid_i = str(ch.get("channel_id") or "").strip()
+                                ctitle_i = str(ch.get("display_title") or cid_i)
+                                ckind_i = str(ch.get("channel_kind") or "ref2va").strip().lower()
+                                if not cid_i:
+                                    continue
+                                if ckind_i == "character_swap":
+                                    try:
+                                        sjobs = store.list_swap_jobs(cid_i)
+                                    except Exception:
+                                        sjobs = []
+                                    for j in sjobs:
+                                        v_obj = str(j.get("video_object_path") or "").strip()
+                                        if v_obj and v_obj not in seen_paths:
+                                            seen_paths.add(v_obj)
+                                            vname = str(j.get("video_name") or f"swap_{j.get('job_id', 'job')}.mp4")
+                                            items_out.append(
+                                                {
+                                                    "file_id": str(j.get("video_file_id") or v_obj),
+                                                    "object_path": v_obj,
+                                                    "gcs_uri": j.get("video_gcs_uri"),
+                                                    "name": vname,
+                                                    "label": f"[{cid_i} · Swap] {vname}",
+                                                    "source_kind": "swap_job",
+                                                    "channel_id": cid_i,
+                                                    "channel_title": ctitle_i,
+                                                    "video_id": j.get("job_id"),
+                                                    "video_kind": "swap",
+                                                    "size_bytes": int(j.get("video_size_bytes") or 0),
+                                                    "media_url": j.get("video_media_url"),
+                                                    "web_view_link": j.get("video_web_view_link"),
+                                                    "already_watermarked": bool(j.get("watermark_applied") or is_watermarked_filename(vname)),
+                                                    "has_watermarked_sibling": bool(j.get("has_watermarked_video")),
+                                                    "watermarked_name": j.get("watermarked_name"),
+                                                    "watermarked_media_url": j.get("watermarked_media_url"),
+                                                    "watermarked_web_view_link": j.get("watermarked_web_view_link"),
+                                                }
+                                            )
+                                else:
+                                    try:
+                                        eps = store.list_episodes(cid_i)
+                                    except Exception:
+                                        eps = []
+                                    for ep in eps:
+                                        m_obj = str(ep.get("master_object_path") or "").strip()
+                                        if m_obj and m_obj not in seen_paths:
+                                            seen_paths.add(m_obj)
+                                            mname = str(ep.get("master_name") or f"master_{ep.get('episode_id', 'ep')}.mp4")
+                                            items_out.append(
+                                                {
+                                                    "file_id": str(ep.get("master_file_id") or m_obj),
+                                                    "object_path": m_obj,
+                                                    "gcs_uri": ep.get("master_gcs_uri"),
+                                                    "name": mname,
+                                                    "label": f"[{cid_i} · Episode] {mname}",
+                                                    "source_kind": "episode",
+                                                    "channel_id": cid_i,
+                                                    "channel_title": ctitle_i,
+                                                    "video_id": ep.get("episode_id"),
+                                                    "video_kind": "scene",
+                                                    "size_bytes": int(ep.get("master_size_bytes") or 0),
+                                                    "media_url": ep.get("master_media_url"),
+                                                    "web_view_link": ep.get("master_web_view_link"),
+                                                    "already_watermarked": bool(ep.get("watermarked") or is_watermarked_filename(mname)),
+                                                    "has_watermarked_sibling": bool(ep.get("has_watermarked_master")),
+                                                    "watermarked_name": ep.get("watermarked_name"),
+                                                    "watermarked_media_url": ep.get("watermarked_media_url"),
+                                                    "watermarked_web_view_link": ep.get("watermarked_web_view_link"),
+                                                }
+                                            )
+
+                            try:
+                                lib_v = store.list_reference_files(category="videos", include_videos=True)
+                                v_list = list((lib_v.get("categories") or {}).get("videos") or [])
+                            except Exception:
+                                v_list = []
+                            for lv in v_list:
+                                obj_l = str(lv.get("object_path") or "").strip()
+                                if not obj_l or obj_l in seen_paths:
+                                    continue
+                                seen_paths.add(obj_l)
+                                lname = str(lv.get("name") or "video.mp4")
+                                items_out.append(
+                                    {
+                                        "file_id": str(lv.get("id") or obj_l),
+                                        "object_path": obj_l,
+                                        "gcs_uri": lv.get("gcs_uri"),
+                                        "name": lname,
+                                        "label": f"[GCS refs/videos/] {lname}",
+                                        "source_kind": "library",
+                                        "channel_id": None,
+                                        "channel_title": None,
+                                        "video_id": None,
+                                        "video_kind": None,
+                                        "size_bytes": int(lv.get("size_bytes") or 0),
+                                        "duration_sec": lv.get("duration_sec"),
+                                        "width": lv.get("width"),
+                                        "height": lv.get("height"),
+                                        "media_url": lv.get("media_url"),
+                                        "web_view_link": lv.get("web_view_link"),
+                                        "already_watermarked": bool(is_watermarked_filename(lname)),
+                                        "has_watermarked_sibling": False,
+                                        "watermarked_name": None,
+                                        "watermarked_media_url": None,
+                                        "watermarked_web_view_link": None,
+                                    }
+                                )
+
+                            self._send_json(
+                                200,
+                                {
+                                    "ok": True,
+                                    "authenticated": True,
+                                    "gcs_ready": True,
+                                    "videos": items_out,
+                                    "jobs": owner.watermark_jobs.list_jobs(),
+                                },
+                            )
+                            return
+
+                        if method == "POST" and route == "/api/watermark/apply":
+                            gcs_st = owner._get_gcs_status(probe_remote=False)
+                            if not gcs_st.get("ready"):
+                                raise FilmsError(
+                                    str(gcs_st.get("error_code") or "GCS_NOT_CONFIGURED"),
+                                    str(gcs_st.get("message") or "Configure GCS bucket & credentials before applying watermark post-processing."),
+                                    status_code=400,
+                                )
+                            body = self._read_json_body()
+                            job = owner.watermark_jobs.start_job(
+                                object_path=str(body.get("object_path") or "").strip() or None,
+                                file_id=str(body.get("file_id") or "").strip() or None,
+                                filename=str(body.get("filename") or "").strip() or None,
+                                conflict_policy=str(body.get("conflict_policy") or owner._get_default_conflict_policy()),
+                                source_kind=str(body.get("source_kind") or "gcs").strip(),
+                                channel_id=str(body.get("channel_id") or "").strip() or None,
+                                channel_title=str(body.get("channel_title") or "").strip() or None,
+                                video_id=str(body.get("video_id") or "").strip() or None,
+                                video_kind=str(body.get("video_kind") or "").strip() or None,
+                                force=bool(body.get("force", False)),
+                            )
+                            self._send_json(202, {"ok": True, "job": job})
+                            return
+
+                        if method == "GET" and route == "/api/watermark/jobs":
+                            self._send_json(200, {"ok": True, "jobs": owner.watermark_jobs.list_jobs()})
+                            return
+
+                        wm_job_m = re.fullmatch(r"/api/watermark/jobs/([^/]+)", route)
+                        if method == "GET" and wm_job_m:
+                            jid = urllib.parse.unquote(wm_job_m.group(1))
+                            job = owner.watermark_jobs.get_job(jid)
+                            if not job:
+                                self._send_json(404, {"ok": False, "code": "WATERMARK_JOB_NOT_FOUND", "message": f"Watermark job '{jid}' not found."})
+                                return
+                            self._send_json(200, {"ok": True, "job": job})
+                            return
+
                         if method == "POST" and route == "/api/server/stop":
                             self._send_json(200, {"ok": True, "stopping": True})
                             threading.Thread(target=owner.stop, name="platodoom-films-stop", daemon=True).start()
@@ -9544,11 +16927,16 @@ class FilmsLocalServer:
 
                     self._send_json(404, {"ok": False, "code": "NOT_FOUND", "message": f"Not found: {route}"})
                 except FilmsError as exc:
-                    if route == "/auth/callback":
-                        self._send_json(exc.status_code, exc.to_payload())
-                    else:
-                        self._send_json(exc.status_code, exc.to_payload())
+                    self._send_json(exc.status_code, exc.to_payload())
                 except Exception as exc:
+                    if hasattr(exc, "to_payload") and hasattr(exc, "status_code"):
+                        try:
+                            err_body = dict(exc.to_payload())
+                            err_body.setdefault("code", err_body.get("error_code") or err_body.get("error") or getattr(exc, "code", "ERROR"))
+                            self._send_json(int(getattr(exc, "status_code", 500)), err_body)
+                            return
+                        except Exception:
+                            pass
                     logger.exception("Unhandled /films request error on %s %s", method, route)
                     self._send_json(
                         500,
@@ -9557,6 +16945,9 @@ class FilmsLocalServer:
 
             def do_GET(self) -> None:
                 self._dispatch("GET")
+
+            def do_HEAD(self) -> None:
+                self._dispatch("HEAD")
 
             def do_POST(self) -> None:
                 self._dispatch("POST")
@@ -9675,17 +17066,26 @@ def ensure_films_server(
     open_browser: bool = True,
     config: Optional[Dict[str, Any]] = None,
     env: Optional[Mapping[str, str]] = None,
+    workspace: Optional[str] = None,
+    channel_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Idempotently starts (or reuses) the per-process loopback `/films` GUI server
-    on `127.0.0.1:<port>` and optionally launches the system browser.
+    on `127.0.0.1:<port>` and optionally launches the system browser directly onto
+    the requested workspace/channel (e.g. `workspace="channels", channel_id="character-swap"`).
     """
     global _ACTIVE_SERVER
     with _SERVER_LOCK:
         if _ACTIVE_SERVER is not None and _ACTIVE_SERVER.is_running:
             if port == 0 or int(port) == int(_ACTIVE_SERVER.port):
-                opened = open_browser_non_blocking(_ACTIVE_SERVER.launch_url, env=env) if open_browser else False
-                return _ACTIVE_SERVER.get_status_payload(reused=True, browser_opened=opened)
+                target_url = _ACTIVE_SERVER.build_launch_url(workspace=workspace, channel_id=channel_id)
+                opened = open_browser_non_blocking(target_url, env=env) if open_browser else False
+                return _ACTIVE_SERVER.get_status_payload(
+                    reused=True,
+                    browser_opened=opened,
+                    workspace=workspace,
+                    channel_id=channel_id,
+                )
             # Explicit different port requested: cleanly replace running server
             _ACTIVE_SERVER.stop()
             _ACTIVE_SERVER = None
@@ -9693,8 +17093,14 @@ def ensure_films_server(
         srv = FilmsLocalServer(port=port, config=config, env=env)
         srv.start()
         _ACTIVE_SERVER = srv
-        opened = open_browser_non_blocking(srv.launch_url, env=env) if open_browser else False
-        return srv.get_status_payload(reused=False, browser_opened=opened)
+        target_url = srv.build_launch_url(workspace=workspace, channel_id=channel_id)
+        opened = open_browser_non_blocking(target_url, env=env) if open_browser else False
+        return srv.get_status_payload(
+            reused=False,
+            browser_opened=opened,
+            workspace=workspace,
+            channel_id=channel_id,
+        )
 
 
 def get_films_status(
@@ -9702,15 +17108,47 @@ def get_films_status(
     config: Optional[Dict[str, Any]] = None,
     env: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
-    """Returns live `/films` server status, redacted Google Auth state, and Drive folder info."""
+    """Returns live `/films` server status and GCS Single Source of Truth configuration."""
     with _SERVER_LOCK:
         if _ACTIVE_SERVER is not None and _ACTIVE_SERVER.is_running:
             return _ACTIVE_SERVER.get_status_payload(reused=True, browser_opened=False)
 
-    auth_mgr = FilmsAuthManager(config=config, env=env)
-    drive_cli = FilmsDriveClient(auth_mgr, env=env)
-    refs_root_name = drive_cli.get_configured_refs_root_name()
-    cached = drive_cli.get_cached_folders_summary(refs_root_name)
+    gcs_status: Dict[str, Any]
+    try:
+        from platodoom.gcs_storage import FilmsGCSStore
+
+        cfg_storage = (
+            config.get("storage")
+            if isinstance(config, Mapping) and isinstance(config.get("storage"), Mapping)
+            else {}
+        )
+        gcs = FilmsGCSStore(
+            bucket=cfg_storage.get("gcs_bucket"),
+            project_id=cfg_storage.get("gcs_project_id"),
+            credentials_path=cfg_storage.get("gcs_credentials_path"),
+            env=env,
+        )
+        gcs_status = dict(gcs.get_status(probe_remote=False))
+    except Exception as exc:
+        gcs_status = {
+            "configured": False,
+            "ready": False,
+            "bucket": None,
+            "project_id": "986841091516",
+            "auth_source": None,
+            "cors_configured": False,
+            "error_code": getattr(exc, "code", "GCS_NOT_CONFIGURED"),
+            "message": str(exc),
+        }
+    gcs_bucket = gcs_status.get("bucket")
+    gcs_project_id = str(gcs_status.get("project_id") or "986841091516")
+    gcs_console_url = (
+        f"https://console.cloud.google.com/storage/browser/{urllib.parse.quote(str(gcs_bucket), safe='')}?project={urllib.parse.quote(gcs_project_id, safe='')}"
+        if gcs_bucket
+        else None
+    )
+    gem_st = get_public_gemini_status(config=config, env=env)
+    hf_st = get_public_hf_status(config=config, env=env)
     return {
         "ok": True,
         "running": False,
@@ -9722,12 +17160,21 @@ def get_films_status(
         "browser_opened": False,
         "headless": is_headless_environment(env),
         "ssh_forwarding_hint": None,
-        "auth": auth_mgr.get_public_auth_status(),
-        "gemini": get_public_gemini_status(config=config, env=env),
+        "storage_backend": "gcs",
+        "gcs_configured": bool(gcs_status.get("configured")),
+        "gcs_ready": bool(gcs_status.get("ready")),
+        "gcs_bucket": gcs_bucket,
+        "gcs_project_id": gcs_project_id,
+        "gcs_console_url": gcs_console_url,
+        "cors_configured": bool(gcs_status.get("cors_configured", False)),
+        "gcs_status": gcs_status,
+        "gemini_configured": bool(gem_st.get("configured")),
+        "hf_token_configured": bool(hf_st.get("configured")),
+        "gemini": gem_st,
+        "hf": hf_st,
         "modes": list_films_modes(env=env),
-        "refs_root_name": refs_root_name,
-        "root_web_link": (cached or {}).get("root_web_link"),
-        "default_conflict_policy": drive_cli.get_default_conflict_policy(),
+        "root_web_link": gcs_console_url,
+        "default_conflict_policy": DEFAULT_CONFLICT_POLICY,
     }
 
 
@@ -9768,29 +17215,33 @@ atexit.register(stop_films_server)
 
 
 def format_films_status_text(status: Mapping[str, Any]) -> str:
-    """Formats a crisp terminal summary of `/films` server & Google Auth state."""
-    auth = status.get("auth") if isinstance(status.get("auth"), Mapping) else {}
+    """Formats a crisp terminal summary of `/films` server & GCS Single Source of Truth state."""
     running = bool(status.get("running"))
-    auth_line = (
-        f"Signed in as {auth.get('user_email') or 'Google Drive user'}"
-        if auth.get("authenticated")
+    gcs_bucket = status.get("gcs_bucket")
+    gcs_project = str(status.get("gcs_project_id") or "986841091516")
+    gcs_ready = bool(status.get("gcs_ready"))
+    gcs_line = (
+        f"Connected -> gs://{gcs_bucket} (project {gcs_project})"
+        if gcs_ready and gcs_bucket
         else (
-            "Not signed in (click Sign in with Google in GUI)"
-            if auth.get("oauth_client_configured")
-            else "OAuth client setup required (guided drawer in GUI)"
+            f"Configured gs://{gcs_bucket} (project {gcs_project}) — credentials/probe required"
+            if gcs_bucket
+            else f"Not configured (run `platodoom films init-gcs --bucket <name> --project {gcs_project}` or configure in GUI)"
         )
     )
-    lines = ["PLATODOOM // FILMS Reference Studio:"]
+    lines = ["PLATODOOM // FILMS Studio (GCS Single Source of Truth):"]
     if running:
         state_lbl = "Running (reused)" if status.get("reused") else "Running"
         lines.append(f"  Server      : {state_lbl} on 127.0.0.1:{status.get('port')}")
         lines.append(f"  Studio URL  : {status.get('launch_url')}")
+        if status.get("target_channel_id"):
+            lines.append(f"  Channel     : {status.get('target_channel_id')} (Character Swap V1.5 Studio)")
         if status.get("headless") or not status.get("browser_opened"):
             if status.get("ssh_forwarding_hint"):
                 lines.append(f"  SSH Forward : {status.get('ssh_forwarding_hint')}")
     else:
         lines.append("  Server      : Stopped (run `/films` or `platodoom films` to launch)")
-    lines.append(f"  Google Auth : {auth_line}")
+    lines.append(f"  GCS Backbone: {gcs_line}")
     gemini = status.get("gemini") if isinstance(status.get("gemini"), Mapping) else {}
     if gemini:
         gem_line = (
@@ -9799,10 +17250,6 @@ def format_films_status_text(status: Mapping[str, Any]) -> str:
             else "Not configured (set GEMINI_API_KEY or use 'Just upload this reference as-is')"
         )
         lines.append(f"  Gemini Ortho: {gem_line}")
-    root_desc = str(status.get("refs_root_name") or DEFAULT_REFS_ROOT_NAME)
-    if status.get("root_web_link"):
-        root_desc = f"{root_desc} ({status.get('root_web_link')})"
-    lines.append(f"  Drive Refs  : {root_desc} [people / scenes / assets / videos]")
     return "\n".join(lines)
 
 
@@ -9816,28 +17263,69 @@ def run_films_cli(
     env: Optional[Mapping[str, str]] = None,
 ) -> int:
     """
-    Top-level `platodoom films [open|status|stop|modes|swap <mode>] [--port <n>] [--no-open] [--json]` entrypoint.
+    Top-level CLI entrypoint:
+      - `platodoom films [open|swap|status|stop|modes] [--channel <cid>] [--port <n>] [--no-open] [--json]`
+      - `platodoom films init-gcs [--bucket <name>] [--project <id>] [--credentials <path>] [--no-cors] [--json]`
+      - `platodoom films migrate-gcs [--bucket <name>] [--project <id>] [--dry-run] [--skip-web-backfill] [--receipt-out <path>] [--json]`
     """
     tokens = list(argv or [])
     action = "open"
-    swap_mode_arg: Optional[str] = None
+    requested_channel: Optional[str] = None
+    unexpected_swap_arg: Optional[str] = None
     eff_port = int(port or 0)
     eff_no_open = bool(no_open)
     eff_json = bool(as_json)
+    gcs_bucket_arg: Optional[str] = None
+    gcs_project_arg: Optional[str] = None
+    gcs_creds_arg: Optional[str] = None
+    configure_cors_flag: bool = True
+    dry_run_flag: bool = False
+    skip_web_backfill_flag: bool = False
+    receipt_out_arg: Optional[str] = None
 
     idx = 0
     while idx < len(tokens):
         tok = str(tokens[idx]).strip()
         low = tok.lower()
-        if low in ("open", "status", "stop"):
+        if low in ("open", "status", "stop", "init-gcs", "migrate-gcs"):
             action = low
         elif low in ("modes", "list"):
             action = "modes"
         elif low == "swap":
             action = "swap"
-            if idx + 1 < len(tokens) and not str(tokens[idx + 1]).strip().startswith("-"):
-                swap_mode_arg = str(tokens[idx + 1]).strip()
-                idx += 1
+        elif low == "--channel" and idx + 1 < len(tokens):
+            requested_channel = str(tokens[idx + 1]).strip()
+            idx += 1
+        elif low.startswith("--channel="):
+            requested_channel = tok.split("=", 1)[1].strip()
+        elif low == "--bucket" and idx + 1 < len(tokens):
+            gcs_bucket_arg = str(tokens[idx + 1]).strip()
+            idx += 1
+        elif low.startswith("--bucket="):
+            gcs_bucket_arg = tok.split("=", 1)[1].strip()
+        elif low in ("--project", "--project-id") and idx + 1 < len(tokens):
+            gcs_project_arg = str(tokens[idx + 1]).strip()
+            idx += 1
+        elif low.startswith("--project="):
+            gcs_project_arg = tok.split("=", 1)[1].strip()
+        elif low.startswith("--project-id="):
+            gcs_project_arg = tok.split("=", 1)[1].strip()
+        elif low == "--credentials" and idx + 1 < len(tokens):
+            gcs_creds_arg = str(tokens[idx + 1]).strip()
+            idx += 1
+        elif low.startswith("--credentials="):
+            gcs_creds_arg = tok.split("=", 1)[1].strip()
+        elif low == "--receipt-out" and idx + 1 < len(tokens):
+            receipt_out_arg = str(tokens[idx + 1]).strip()
+            idx += 1
+        elif low.startswith("--receipt-out="):
+            receipt_out_arg = tok.split("=", 1)[1].strip()
+        elif low == "--no-cors":
+            configure_cors_flag = False
+        elif low == "--dry-run":
+            dry_run_flag = True
+        elif low == "--skip-web-backfill":
+            skip_web_backfill_flag = True
         elif low == "--no-open":
             eff_no_open = True
         elif low == "--open":
@@ -9849,9 +17337,97 @@ def run_films_cli(
             idx += 1
         elif low.startswith("--port="):
             eff_port = int(tok.split("=", 1)[1])
-        elif action == "swap" and swap_mode_arg is None and not tok.startswith("-"):
-            swap_mode_arg = tok
+        elif action == "swap" and not tok.startswith("-"):
+            unexpected_swap_arg = tok
         idx += 1
+
+    if action == "init-gcs":
+        try:
+            from platodoom.gcs_storage import DEFAULT_GCP_PROJECT_ID, FilmsGCSStore
+
+            cfg = _load_user_cfg(env=env)
+            storage_block = dict(cfg.get("storage")) if isinstance(cfg.get("storage"), Mapping) else {}
+            if gcs_bucket_arg:
+                clean_b = gcs_bucket_arg[5:].split("/", 1)[0].strip() if gcs_bucket_arg.startswith("gs://") else gcs_bucket_arg
+                storage_block["gcs_bucket"] = clean_b
+            if gcs_project_arg:
+                storage_block["gcs_project_id"] = gcs_project_arg
+            elif not storage_block.get("gcs_project_id"):
+                storage_block["gcs_project_id"] = DEFAULT_GCP_PROJECT_ID
+            if gcs_creds_arg:
+                storage_block["gcs_credentials_path"] = str(Path(gcs_creds_arg).expanduser().resolve())
+            if gcs_bucket_arg or gcs_project_arg or gcs_creds_arg:
+                cfg["storage"] = storage_block
+                _save_user_cfg(cfg, env=env)
+
+            logo_p: Optional[Path] = None
+            try:
+                from platodoom.watermark import resolve_logo_asset_path
+
+                logo_p = resolve_logo_asset_path(env=env)
+            except Exception:
+                logo_p = None
+
+            gcs = FilmsGCSStore(
+                bucket=storage_block.get("gcs_bucket"),
+                project_id=storage_block.get("gcs_project_id"),
+                credentials_path=storage_block.get("gcs_credentials_path"),
+                env=env,
+            )
+            init_res = gcs.initialize_bucket_backbone(
+                logo_local_path=logo_p,
+                configure_cors=configure_cors_flag,
+            )
+            out_res = {"ok": True, **init_res}
+            if eff_json:
+                print(json.dumps(out_res, indent=2))
+            else:
+                print(f"[platodoom films init-gcs] Ready: gs://{gcs.bucket} (project {gcs.project_id})")
+                print(f"  CORS configured : {bool(init_res.get('cors_configured', configure_cors_flag))}")
+                print(f"  Logo synced     : {init_res.get('logo_status') or init_res.get('logo_synced', True)}")
+                print(f"  Catalog ready   : {init_res.get('catalog_status') or init_res.get('catalog_initialized', True)}")
+            return 0
+        except Exception as exc:
+            err_payload = exc.to_payload() if hasattr(exc, "to_payload") else {"ok": False, "code": "GCS_INIT_FAILED", "message": str(exc)}
+            if eff_json:
+                print(json.dumps(err_payload, indent=2))
+            else:
+                print(f"[platodoom films init-gcs error] {err_payload.get('message', exc)}", file=sys.stderr)
+            return 1
+
+    if action == "migrate-gcs":
+        try:
+            from scripts.migrate_drive_to_gcs import run_drive_to_gcs_migration
+
+            receipt = run_drive_to_gcs_migration(
+                bucket=gcs_bucket_arg,
+                project_id=gcs_project_arg,
+                dry_run=dry_run_flag,
+                skip_web_backfill=skip_web_backfill_flag,
+                receipt_path=Path(receipt_out_arg).expanduser().resolve() if receipt_out_arg else None,
+                env=env,
+            )
+            if eff_json:
+                print(json.dumps(receipt, indent=2))
+            else:
+                mode_lbl = "DRY-RUN" if dry_run_flag else "COMPLETE"
+                print(f"[platodoom films migrate-gcs] {mode_lbl} -> gs://{receipt.get('bucket')} (project {receipt.get('project_id')})")
+                print(f"  Migrated objects     : {receipt.get('migrated_objects', 0)}")
+                print(f"  Skipped identical    : {receipt.get('skipped_identical_objects', 0)}")
+                print(f"  Rewritten manifests  : {receipt.get('rewritten_manifests', 0)}")
+                print(f"  Backfilled web pkgs  : {receipt.get('backfilled_web_packages', 0)}")
+                print(f"  Unresolvable refs    : {len(receipt.get('unresolvable_references') or [])}")
+                print(f"  Errors               : {len(receipt.get('errors') or [])}")
+                if receipt.get("receipt_path"):
+                    print(f"  Receipt              : {receipt['receipt_path']}")
+            return 0 if bool(receipt.get("ok")) else 1
+        except Exception as exc:
+            err_payload = exc.to_payload() if hasattr(exc, "to_payload") else {"ok": False, "code": "MIGRATION_FAILED", "message": str(exc)}
+            if eff_json:
+                print(json.dumps(err_payload, indent=2))
+            else:
+                print(f"[platodoom films migrate-gcs error] {err_payload.get('message', exc)}", file=sys.stderr)
+            return 1
 
     if action == "modes":
         modes = list_films_modes(env=env)
@@ -9859,27 +17435,6 @@ def run_films_cli(
             print(json.dumps({"ok": True, "modes": modes}, indent=2))
         else:
             print(format_films_modes_text(modes))
-        return 0
-
-    if action == "swap":
-        try:
-            resolved = resolve_films_swap_mode(swap_mode_arg or "", env=env)
-        except FilmsError as exc:
-            if eff_json:
-                print(json.dumps(exc.to_payload(), indent=2))
-            else:
-                print(f"[platodoom films error] {exc.message}", file=sys.stderr)
-            return 1
-        opened = (
-            open_browser_non_blocking(str(resolved["open_target"]), env=env)
-            if not eff_no_open
-            else False
-        )
-        resolved["browser_opened"] = bool(opened)
-        if eff_json:
-            print(json.dumps(resolved, indent=2))
-        else:
-            print(format_films_swap_dispatch_text(resolved))
         return 0
 
     if action == "status":
@@ -9898,8 +17453,47 @@ def run_films_cli(
             print(res["message"])
         return 0
 
+    target_workspace: Optional[str] = None
+    target_channel: Optional[str] = None
+    if action == "swap":
+        if unexpected_swap_arg:
+            err = FilmsValidationError(
+                "RETIRED_SWAP_MODE",
+                (
+                    f"Legacy `/films swap {unexpected_swap_arg}` submodes have been retired. "
+                    "Run `platodoom films swap` (or `/films swap`) to launch the Character Swap channel directly in the Studio UI."
+                ),
+                status_code=400,
+                details={"retired_arg": unexpected_swap_arg},
+            )
+            if eff_json:
+                print(json.dumps(err.to_payload(), indent=2))
+            else:
+                print(f"[platodoom films error] {err.message}", file=sys.stderr)
+            return 1
+        try:
+            target_channel = resolve_active_swap_channel_id(
+                requested_channel=requested_channel,
+                config=config,
+                env=env,
+            )
+        except FilmsError as exc:
+            if eff_json:
+                print(json.dumps(exc.to_payload(), indent=2))
+            else:
+                print(f"[platodoom films error] {exc.message}", file=sys.stderr)
+            return 1
+        target_workspace = "channels"
+
     try:
-        st = ensure_films_server(port=eff_port, open_browser=not eff_no_open, config=config, env=env)
+        st = ensure_films_server(
+            port=eff_port,
+            open_browser=not eff_no_open,
+            config=config,
+            env=env,
+            workspace=target_workspace,
+            channel_id=target_channel,
+        )
     except FilmsError as exc:
         if eff_json:
             print(json.dumps(exc.to_payload(), indent=2))
