@@ -20,6 +20,8 @@ from typing import Any, Dict, List, Mapping, Optional
 
 logger = logging.getLogger("platodoom.config")
 
+DEFAULT_GCP_PROJECT_ID: str = "986841091516"
+
 DEFAULT_USER_CONFIG_SCHEMA: Dict[str, Any] = {
     "version": 1,
     "default_model": "qwen3.8-27b",
@@ -35,7 +37,8 @@ DEFAULT_USER_CONFIG_SCHEMA: Dict[str, Any] = {
     "storage": {
         "cache_backend": "hf_hub",
         "gcs_bucket": None,
-        "gcs_project_id": None,
+        "gcs_project_id": DEFAULT_GCP_PROJECT_ID,
+        "gcs_credentials_path": None,
         "gcs_models_prefix": "models/",
         "gdrive_models_dir": "/content/drive/MyDrive/platodoom_models",
     },
@@ -66,14 +69,17 @@ DEFAULT_USER_CONFIG_SCHEMA: Dict[str, Any] = {
         "active_channel_id": "knightcore",
         "channels": {
             "knightcore": {
+                "channel_kind": "ref2va",
                 "display_title": "knightcore — Candid Late-Night Physical Comedy",
                 "aesthetic_vibe": None,
+                "aspect_ratio": "9:16",
                 "dialogue_mode": "non_verbal_only",
                 "music_mode": "external_bed_only",
                 "episode_mode": "multi_scenario_montage",
                 "render_profile": "realism_30step",
                 "compiler_backend": "agy-local",
                 "default_clip_count": 6,
+                "watermark_enabled": True,
                 "autopilot": False,
                 "target_knight_count": 2,
                 "excluded_subject_ids": [],
@@ -81,6 +87,23 @@ DEFAULT_USER_CONFIG_SCHEMA: Dict[str, Any] = {
                 "excluded_item_ids": [],
                 "last_random_seed_id": None,
                 "seed_bank": None,
+            },
+            "character-swap": {
+                "channel_kind": "character_swap",
+                "display_title": "character-swap — Video-to-Video Character Swap (V1.5)",
+                "render_profile": "swap_turbo_8step",
+                "compiler_backend": "agy-local",
+                "default_swap_style": "true_replace",
+                "default_prompt_refiner": True,
+                "default_sam_target": "person",
+                "default_sam_selection": "largest",
+                "default_sam_index": 0,
+                "default_sam_expansion_px": 64,
+                "default_sam_detect_threshold": 0.35,
+                "default_sam_track_threshold": 0.50,
+                "default_sam_recover_empty_frames": True,
+                "default_resolution_cap": "768",
+                "watermark_enabled": True,
             },
         },
     },
@@ -123,6 +146,10 @@ _FORBIDDEN_PROJECT_SECRET_KEYS = {
     "refresh_token",
     "films_google_token_path",
     "gemini_api_key",
+    "gcs_credentials_path",
+    "gcs_service_account_json",
+    "gcs_access_token",
+    "private_key",
 }
 
 
@@ -167,6 +194,7 @@ def atomic_write_json(
             "audit.jsonl",
             "films_google_token.json",
             "films_drive_folders.json",
+            "gcs_credentials.json",
         )
         or (
             isinstance(data, dict)
@@ -177,6 +205,9 @@ def atomic_write_json(
                 or bool(data.get("refresh_token"))
                 or bool(data.get("oauth_client_secret"))
                 or bool(data.get("gemini_api_key"))
+                or bool(data.get("private_key"))
+                or bool(data.get("gcs_service_account_json"))
+                or bool(data.get("gcs_access_token"))
             )
         )
     ):
@@ -365,7 +396,10 @@ def load_user_config(
     try:
         loaded = json.loads(target.read_text(encoding="utf-8"))
         if isinstance(loaded, dict):
-            return _deep_merge_dicts(base, loaded)
+            merged = _deep_merge_dicts(base, loaded)
+            if isinstance(merged.get("storage"), dict) and not str(merged["storage"].get("gcs_project_id") or "").strip():
+                merged["storage"]["gcs_project_id"] = DEFAULT_GCP_PROJECT_ID
+            return merged
     except Exception as exc:
         logger.warning("Failed to parse user config at %s: %s", target, exc)
     return base
@@ -433,6 +467,8 @@ _CONFIG_KEY_ALIASES: Dict[str, str] = {
     "gcs_bucket": "storage.gcs_bucket",
     "gcs_project_id": "storage.gcs_project_id",
     "gcs_project": "storage.gcs_project_id",
+    "gcs_credentials_path": "storage.gcs_credentials_path",
+    "gcs_credentials": "storage.gcs_credentials_path",
     "cache_backend": "storage.cache_backend",
     "max_concurrent_sessions": "colab.max_concurrent_sessions",
 }
@@ -522,6 +558,12 @@ def load_project_config(cwd: Optional[Path | str] = None) -> Dict[str, Any]:
             if k.lower() in _FORBIDDEN_PROJECT_SECRET_KEYS:
                 logger.warning("Ignoring secret key '%s' in project config %s", k, cfg_file)
                 continue
+            if isinstance(v, dict):
+                v = {
+                    sk: sv
+                    for sk, sv in v.items()
+                    if str(sk).lower() not in _FORBIDDEN_PROJECT_SECRET_KEYS
+                }
             sanitized[k] = v
         sanitized["_project_config_path"] = str(cfg_file)
         return sanitized
@@ -546,6 +588,12 @@ def init_project_config(
         for k, v in overrides.items():
             if k.lower() in _FORBIDDEN_PROJECT_SECRET_KEYS or k.startswith("_"):
                 continue
+            if isinstance(v, dict):
+                v = {
+                    sk: sv
+                    for sk, sv in v.items()
+                    if str(sk).lower() not in _FORBIDDEN_PROJECT_SECRET_KEYS
+                }
             payload[k] = v
 
     atomic_write_json(target, payload, mode=0o644)
@@ -642,6 +690,12 @@ def resolve_platodoom_config(
     env_gcs_project = eff_env.get("PLATODOOM_GCS_PROJECT") or eff_env.get("GCP_PROJECT_ID")
     if env_gcs_project and str(env_gcs_project).strip():
         resolved["storage"]["gcs_project_id"] = str(env_gcs_project).strip()
+    elif not str(resolved.get("storage", {}).get("gcs_project_id") or "").strip():
+        resolved["storage"]["gcs_project_id"] = DEFAULT_GCP_PROJECT_ID
+
+    env_gcs_creds = eff_env.get("PLATODOOM_GCS_CREDENTIALS") or eff_env.get("GOOGLE_APPLICATION_CREDENTIALS")
+    if env_gcs_creds and str(env_gcs_creds).strip():
+        resolved["storage"]["gcs_credentials_path"] = str(env_gcs_creds).strip()
 
     env_max_sessions = eff_env.get("PLATODOOM_MAX_CONCURRENT_SESSIONS")
     if env_max_sessions and str(env_max_sessions).strip().isdigit():
@@ -703,6 +757,8 @@ def resolve_platodoom_config(
                 resolved["storage"]["cache_backend"] = "gcs"
             elif k in ("gcs_project_id", "gcs_project"):
                 resolved["storage"]["gcs_project_id"] = str(v).strip()
+            elif k in ("gcs_credentials_path", "gcs_credentials"):
+                resolved["storage"]["gcs_credentials_path"] = str(v).strip()
             elif k in ("endpoint", "endpoint_url"):
                 resolved["endpoint_url"] = str(v).strip()
             elif k in ("bearer_token", "tunnel_token", "api_key"):
