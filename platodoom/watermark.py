@@ -59,7 +59,9 @@ class WatermarkError(RuntimeError):
         out: Dict[str, Any] = {
             "ok": False,
             "error": self.code,
+            "error_code": self.code,
             "code": self.code,
+            "status_code": self.status_code,
             "message": self.message,
         }
         if self.details:

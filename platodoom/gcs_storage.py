@@ -130,6 +130,24 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _fsync_parent_dir(path_obj: Path) -> None:
+    """Flushes the parent directory entry after `os.replace` for POSIX crash durability."""
+    if not hasattr(os, "O_RDONLY"):
+        return
+    dir_fd: Optional[int] = None
+    try:
+        dir_fd = os.open(str(path_obj.parent), os.O_RDONLY)
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        if dir_fd is not None:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
+
+
 class GCSStorageError(RuntimeError):
     """Structured fail-fast storage error with HTTP status and machine-readable error code."""
 
@@ -151,7 +169,9 @@ class GCSStorageError(RuntimeError):
         payload: Dict[str, Any] = {
             "ok": False,
             "error": self.code,
+            "error_code": self.code,
             "code": self.code,
+            "status_code": self.status_code,
             "message": self.message,
         }
         if self.details:
@@ -1444,6 +1464,7 @@ class FilmsGCSStore:
                     status_code=502,
                 )
             os.replace(str(tmp_path), str(resolved_dest))
+            _fsync_parent_dir(resolved_dest)
             with _ACTIVE_TEMP_LOCK:
                 _ACTIVE_TEMP_PATHS.discard(str(tmp_path))
             return meta
@@ -2276,6 +2297,7 @@ def extract_non_black_poster_jpeg(
         except OSError:
             pass
         os.replace(str(tmp_jpg), str(dst))
+        _fsync_parent_dir(dst)
         with _ACTIVE_TEMP_LOCK:
             _ACTIVE_TEMP_PATHS.discard(str(tmp_jpg))
         return {
@@ -2439,6 +2461,7 @@ def transcode_web_faststart_mp4(
         except OSError:
             pass
         os.replace(str(tmp_mp4), str(dst))
+        _fsync_parent_dir(dst)
         with _ACTIVE_TEMP_LOCK:
             _ACTIVE_TEMP_PATHS.discard(str(tmp_mp4))
         return {

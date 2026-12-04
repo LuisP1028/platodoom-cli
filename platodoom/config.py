@@ -235,6 +235,19 @@ def atomic_write_json(
             os.chmod(str(resolved_target), effective_mode)
         except OSError:
             pass
+        if hasattr(os, "O_RDONLY"):
+            dir_fd: Optional[int] = None
+            try:
+                dir_fd = os.open(str(resolved_target.parent), os.O_RDONLY)
+                os.fsync(dir_fd)
+            except OSError:
+                pass
+            finally:
+                if dir_fd is not None:
+                    try:
+                        os.close(dir_fd)
+                    except OSError:
+                        pass
     except Exception:
         try:
             if tmp_path.exists():
