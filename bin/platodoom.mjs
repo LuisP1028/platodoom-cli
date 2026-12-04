@@ -18,6 +18,8 @@ const RUNTIME_BUNDLE_MANIFEST = [
   "requirements.txt",
   "scripts/postinstall.mjs",
   "platodoom/__init__.py",
+  "platodoom/batch_orchestrator.py",
+  "platodoom/batch_queue.py",
   "platodoom/bundle.py",
   "platodoom/cache_model.py",
   "platodoom/catalog.py",
@@ -30,6 +32,7 @@ const RUNTIME_BUNDLE_MANIFEST = [
   "platodoom/films.py",
   "platodoom/films_colab.py",
   "platodoom/gcs_storage.py",
+  "platodoom/gemini_compiler.py",
   "platodoom/leases.py",
   "platodoom/mcp_bridge.py",
   "platodoom/onboarding.py",
@@ -49,10 +52,13 @@ const RUNTIME_BUNDLE_MANIFEST = [
   "curation/colab_server.py",
   "channels/knightcore/aesthetics.md",
   "notebooks/MiniMax_H3_Character_Swap.ipynb",
+  "notebooks/MiniMax_H3_Character_Swap_Batch.ipynb",
+  "notebooks/MiniMax_H3_Episode_Batch.ipynb",
   "notebooks/MiniMax_H3_Episode_Engine.ipynb",
   "notebooks/MiniMax_H3_Prompt_Lab_Turbo8.ipynb",
   "notebooks/serve_sandcastle_vllm.ipynb",
   "scripts/__init__.py",
+  "scripts/batch_cron_orchestrator.py",
   "scripts/migrate_drive_to_gcs.py",
   "scripts/omp_qwen_adapter.py",
   "scripts/overnight_pipeline_watchdog.py",
@@ -136,7 +142,7 @@ function bootstrapLocalPlatodoomRuntime(cwd, sourceRoot) {
         writeFileSync(dstFp, SYNTHETIC_INITS[rel], "utf8");
       }
     }
-    for (const execRel of ["bin/platodoom.mjs", "platodoom/cli.py"]) {
+    for (const execRel of ["bin/platodoom.mjs", "platodoom/cli.py", "scripts/batch_cron_orchestrator.py"]) {
       const execFp = join(runtimeDir, execRel);
       if (existsSync(execFp)) {
         try {
@@ -160,6 +166,19 @@ function bootstrapLocalPlatodoomRuntime(cwd, sourceRoot) {
         max_concurrent_sessions: 3,
         subscription_tier: "pro_plus",
         keepalive_interval_sec: 20,
+      },
+      batch: {
+        lease_ttl_sec: 900,
+        heartbeat_interval_sec: 60,
+        max_transient_retries: 2,
+        session_soft_limit_sec: 36000,
+        nvme_min_free_gb: 15.0,
+        compile_timeout_sec: 45.0,
+        gemini_compiler_model: "gemini-2.5-flash",
+        archive_completed_after_hours: 48,
+        cron_headless: true,
+        cron_lock_path: "~/.platodoom/locks/batch_orchestrator.lock",
+        cron_log_dir: "~/.platodoom/logs/batch_runs",
       },
       storage: {
         cache_backend: "hf_hub",

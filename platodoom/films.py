@@ -5373,6 +5373,69 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     background: var(--blue-soft); color: #bae6fd; font-family: var(--mono); font-size: 10px;
   }}
 
+  /* Automated Warm FIFO Batch Queue Panel & Controls */
+  .btn-batch-queue {{
+    background: rgba(168, 85, 247, 0.16); color: #e9d5ff; border: 1px solid rgba(168, 85, 247, 0.5);
+  }}
+  .btn-batch-queue:hover:not(:disabled) {{
+    background: rgba(168, 85, 247, 0.28); border-color: #c084fc; color: #faf5ff;
+  }}
+  .batch-queue-panel {{
+    display: none; margin-bottom: 16px; border-color: rgba(168, 85, 247, 0.45);
+  }}
+  .batch-queue-panel.show {{ display: block; }}
+  .batch-runner-strip {{
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 9px 12px; margin-bottom: 12px; border-radius: 8px;
+    background: var(--bg-inset); border: 1px solid var(--border-strong); font-size: 12px;
+  }}
+  .batch-queue-grid {{
+    display: grid; grid-template-columns: 1fr 1fr; gap: 14px; align-items: start;
+  }}
+  @media (max-width: 1080px) {{ .batch-queue-grid {{ grid-template-columns: 1fr; }} }}
+  .batch-q-col {{
+    border: 1px solid var(--border); border-radius: 8px; background: var(--bg-inset); overflow: hidden;
+  }}
+  .batch-q-head {{
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 8px 11px; border-bottom: 1px solid var(--border); background: rgba(255, 255, 255, 0.02);
+    font-size: 12px; font-weight: 600;
+  }}
+  .batch-q-body {{
+    padding: 8px 10px; max-height: 360px; overflow-y: auto; display: flex; flex-direction: column; gap: 7px;
+  }}
+  .batch-job-row {{
+    padding: 8px 10px; border-radius: 7px; background: var(--bg-card); border: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 5px; font-size: 11.5px;
+  }}
+  .batch-job-top {{
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px;
+  }}
+  .batch-job-meta {{
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-family: var(--mono); font-size: 10.5px; color: var(--text-dim);
+  }}
+  .batch-rank-pill {{
+    font-family: var(--mono); font-weight: 700; font-size: 10.5px; padding: 1px 6px; border-radius: 4px;
+    background: rgba(168, 85, 247, 0.2); color: #e9d5ff; border: 1px solid rgba(168, 85, 247, 0.45);
+  }}
+  .batch-source-badge {{
+    font-family: var(--mono); font-size: 10px; font-weight: 600; padding: 1px 6px; border-radius: 4px; text-transform: uppercase;
+  }}
+  .batch-source-badge.studio {{ background: rgba(56, 189, 248, 0.16); color: #bae6fd; border: 1px solid rgba(56, 189, 248, 0.4); }}
+  .batch-source-badge.website {{ background: rgba(245, 158, 11, 0.18); color: #fde68a; border: 1px solid rgba(245, 158, 11, 0.45); }}
+  .batch-state-pill {{
+    font-family: var(--mono); font-size: 10px; font-weight: 700; padding: 2px 7px; border-radius: 999px;
+    background: rgba(148, 163, 184, 0.15); color: #cbd5e1; border: 1px solid rgba(148, 163, 184, 0.35);
+  }}
+  .batch-state-pill.queued {{ background: rgba(56, 189, 248, 0.16); color: #bae6fd; border-color: rgba(56, 189, 248, 0.45); }}
+  .batch-state-pill.active {{ background: rgba(245, 158, 11, 0.2); color: #fde68a; border-color: rgba(245, 158, 11, 0.5); }}
+  .batch-state-pill.completed {{ background: rgba(34, 197, 94, 0.18); color: #86efac; border-color: rgba(34, 197, 94, 0.45); }}
+  .batch-state-pill.failed {{ background: rgba(239, 68, 68, 0.2); color: #fca5a5; border-color: rgba(239, 68, 68, 0.5); }}
+  .batch-err-line {{
+    font-family: var(--mono); font-size: 10.5px; color: #fecaca; background: rgba(220, 38, 38, 0.14);
+    border: 1px solid rgba(239, 68, 68, 0.38); border-radius: 5px; padding: 4px 7px; line-height: 1.35;
+  }}
+
   /* Footer */
   .footer {{
     padding: 12px 24px; border-top: 1px solid var(--border); background: var(--bg-elev);
@@ -5435,6 +5498,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           Channels Studio &middot; <span id="wsActiveChannelSlug">knightcore</span>
           <span id="wsVersionTag" class="ws-pill-tag">5.0.0-aesthetic-profile</span>
         </button>
+        <button id="batchQueueTopBtn" type="button" class="btn-sm btn-batch-queue" title="Inspect FIFO Batch Queues, Cancel/Retry jobs, or conditionally launch Warm Colab Batch Notebooks">
+          Batch Queue (E: 0 | S: 0)
+        </button>
       </div>
       <div id="stickyBadgeTop" class="sticky-profile-badge profile-hero" title="Persisted across restarts in ~/.platodoom/config.json">
         <div>
@@ -5444,6 +5510,55 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         <span id="stickyBadgeLora" class="sticky-lora on">Realism LoRA @ 0.75</span>
       </div>
     </nav>
+
+    <section id="batchQueuePanel" class="panel batch-queue-panel" aria-label="Live FIFO Batch Queue and Conditional Colab Launcher">
+      <div class="panel-header">
+        <div class="panel-title-wrap">
+          <span class="panel-title">FIFO Batch Rendering Queues (Warm Google Colab Pro+)</span>
+          <span id="batchSummaryChip" class="meta-chip accent-blue">Episodes: 0 waiting &middot; Swaps: 0 waiting</span>
+        </div>
+        <div class="ctrl-group" style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
+          <select id="batchQueueTargetSelect" aria-label="Target Batch Queue Filter" style="font-family:var(--mono);font-size:11px;background:var(--bg-card);color:var(--text);border:1px solid var(--border-strong);border-radius:6px;padding:4px 8px;">
+            <option value="all" selected>Run Non-Empty (Both)</option>
+            <option value="episodes">Episodes Queue Only</option>
+            <option value="swap">Character Swap Queue Only</option>
+          </select>
+          <button id="batchOpenColabBtn" type="button" class="btn-colab btn-sm" title="Inspect queues (&le; 3s) and open ONLY non-empty Batch Notebook(s) in Colab">Open Batch in Colab &#8599;</button>
+          <button id="batchAutorunColabBtn" type="button" class="btn-autorun btn-sm" title="Inspect queues (&le; 3s) and Auto-Run ONLY non-empty Batch Notebook(s) via Selenium">Auto-Run Batch &#9654;</button>
+          <button id="batchStopAutorunBtn" type="button" class="btn-danger btn-xs" style="display:none;">Stop Batch</button>
+          <button id="batchRefreshBtn" type="button" class="btn-xs">Refresh</button>
+          <button id="batchClosePanelBtn" type="button" class="btn-xs btn-ghost">Close</button>
+        </div>
+      </div>
+      <div class="panel-body">
+        <div id="batchRunnerStrip" class="batch-runner-strip">
+          <div id="batchRunnerMessage" style="color:var(--text-dim);line-height:1.4;">
+            Direct Studio runs (<strong>Open in Colab &#8599;</strong> / <strong>Auto-Run &#9654;</strong>) never wait behind batch queues. Click <strong>Open Batch in Colab &#8599;</strong> or <strong>Auto-Run Batch &#9654;</strong> to boot warm Colab workers ONLY for non-empty queues (auto-disconnects via <code>runtime.unassign()</code> upon drain).
+          </div>
+          <div id="batchRunnerLinks" style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;"></div>
+        </div>
+        <div class="batch-queue-grid">
+          <div class="batch-q-col">
+            <div class="batch-q-head">
+              <span>Episodes &amp; Custom Scenes (<code>queue/episodes/</code>)</span>
+              <span id="batchEpisodesCountChip" class="meta-chip">0 queued</span>
+            </div>
+            <div id="batchEpisodesList" class="batch-q-body">
+              <div style="font-size:11.5px;color:var(--text-muted);">No jobs in Episode FIFO queue.</div>
+            </div>
+          </div>
+          <div class="batch-q-col">
+            <div class="batch-q-head">
+              <span>Character Swaps (<code>queue/swap/</code>)</span>
+              <span id="batchSwapCountChip" class="meta-chip">0 queued</span>
+            </div>
+            <div id="batchSwapList" class="batch-q-body">
+              <div style="font-size:11.5px;color:var(--text-muted);">No jobs in Character Swap FIFO queue.</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
 
     <section id="geminiKeyDrawer" class="drawer" aria-label="Gemini API Key Configuration">
       <h2>Local Orthographic Person Synthesis — Gemini API Key</h2>
@@ -5708,6 +5823,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             <button id="openNewChannelModalBtn" type="button" class="btn-primary btn-sm">+ New Channel</button>
           </div>
           <div class="ctrl-group">
+            <button id="batchQueueHeroBtn" type="button" class="btn-sm btn-batch-queue" title="Open Live FIFO Batch Queue Panel">Batch Queue (E: 0 | S: 0)</button>
             <button id="wmOnDemandToggleBtn" type="button" class="btn-sm" title="Apply the 3s PLATODOOM CRT watermark on demand to videos stored in GCS">On-Demand Watermark (GCS)</button>
             <button id="kcToggleBibleBtn" type="button" class="btn-blue btn-sm">Edit Aesthetic &amp; Vibe</button>
             <button id="kcSyncBtn" type="button" class="btn-sm">Sync GCS Pack</button>
@@ -6215,6 +6331,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
               <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
                 <button id="kcResetDraftBtn" type="button" class="btn-ghost">Reset Draft</button>
                 <button id="kcPublishBtn" type="button" class="btn-success" disabled>Publish to GCS</button>
+                <button id="kcAddToBatchBtn" type="button" class="btn-batch-queue" disabled title="Publish &amp; append this episode to gs://&lt;bucket&gt;/queue/episodes/ (FIFO)">Add to Batch Queue</button>
                 <button id="kcOpenColabTabBtn" type="button" class="btn-colab" disabled>Publish &amp; Open in Colab &#8599;</button>
                 <button id="kcAutorunColabBtn" type="button" class="btn-autorun" disabled>Publish &amp; Auto-Run &#9654;</button>
               </div>
@@ -6470,6 +6587,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             </div>
             <div class="ctrl-group">
               <button id="swapPublishBtn" type="button" class="btn-sm" disabled>Publish to GCS</button>
+              <button id="swapAddToBatchBtn" type="button" class="btn-batch-queue btn-sm" disabled title="Publish &amp; append this swap job to gs://&lt;bucket&gt;/queue/swap/ (FIFO)">Add to Batch Queue</button>
               <button id="swapOpenColabBtn" type="button" class="btn-colab btn-sm" disabled>Publish &amp; Open in Colab &#8599;</button>
               <button id="swapAutorunColabBtn" type="button" class="btn-autorun btn-sm" disabled>Publish &amp; Auto-Run &#9654;</button>
             </div>
@@ -9040,6 +9158,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const hasClips = Boolean(kcState.draft && Array.isArray(kcState.draft.clips) && kcState.draft.clips.length >= 1);
     const actionDisabled = !hasClips || kcState.compiling || kcState.colabLaunching;
     $("kcPublishBtn").disabled = actionDisabled;
+    if ($("kcAddToBatchBtn")) {{
+      $("kcAddToBatchBtn").disabled = actionDisabled;
+    }}
     if ($("kcOpenColabTabBtn")) {{
       $("kcOpenColabTabBtn").disabled = actionDisabled;
       if (!kcState.colabLaunching) $("kcOpenColabTabBtn").textContent = `Publish & Open in Colab (${{p.shortLabel}}) ↗`;
@@ -10357,6 +10478,16 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         launchKcColabRun("autorun", {{ episodeId: ep.episode_id, fromDraft: false, buttonEl: autoRunBtn }});
       }});
       actions.appendChild(autoRunBtn);
+
+      const qEpBtn = document.createElement("button");
+      qEpBtn.type = "button";
+      qEpBtn.className = "btn-xs btn-batch-queue";
+      qEpBtn.textContent = "+ Queue";
+      qEpBtn.title = `Add published episode ${{ep.episode_id}} to FIFO Batch Queue`;
+      qEpBtn.addEventListener("click", () => {{
+        enqueueKcEpisodeToBatch({{ episodeId: ep.episode_id, fromDraft: false, buttonEl: qEpBtn }});
+      }});
+      actions.appendChild(qEpBtn);
 
       if (ep.notebook_download_url) {{
         const dlA = document.createElement("a");
@@ -13065,6 +13196,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }}
     }}
     if ($("swapPublishBtn")) $("swapPublishBtn").disabled = !ready;
+    if ($("swapAddToBatchBtn")) $("swapAddToBatchBtn").disabled = !ready;
     if ($("swapOpenColabBtn")) {{
       $("swapOpenColabBtn").disabled = !ready;
       if (!swapState.launching) {{
@@ -13992,6 +14124,440 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   if ($("swapStopColabAutorunBtn")) $("swapStopColabAutorunBtn").addEventListener("click", stopKcColabAutorun);
   if ($("swapRefreshJobsBtn")) $("swapRefreshJobsBtn").addEventListener("click", () => loadKnightcoreChannel(kcState.channelId));
 
+  // -------------------------------------------------------------------------
+  // Automated Warm FIFO Batch Queue Controls & Live Status Panel (Spec 004 §5)
+  // -------------------------------------------------------------------------
+  const batchUiState = {{
+    open: false,
+    loading: false,
+    launching: false,
+    pollTimer: null,
+    data: null,
+  }};
+
+  function updateBatchQueueHeaderBadges(demandObj) {{
+    const epD = (demandObj && demandObj.episodes) || {{}};
+    const swD = (demandObj && demandObj.swap) || {{}};
+    const epCount = Number(epD.eligible_gpu_count || 0) + Number(epD.active_leased_count || 0) + Number(epD.pending_compile_count || 0);
+    const swCount = Number(swD.eligible_gpu_count || 0) + Number(swD.active_leased_count || 0) + Number(swD.pending_compile_count || 0);
+    const labelTxt = `Batch Queue (E: ${{epCount}} | S: ${{swCount}})`;
+    if ($("batchQueueTopBtn")) $("batchQueueTopBtn").textContent = labelTxt;
+    if ($("batchQueueHeroBtn")) $("batchQueueHeroBtn").textContent = labelTxt;
+    if ($("batchSummaryChip")) {{
+      const pendTotal = Number(epD.pending_compile_count || 0) + Number(swD.pending_compile_count || 0);
+      const pendPart = pendTotal > 0 ? ` · ${{pendTotal}} compiling` : "";
+      $("batchSummaryChip").textContent = `Episodes: ${{Number(epD.eligible_gpu_count || 0)}} queued (${{Number(epD.active_leased_count || 0)}} active) · Swaps: ${{Number(swD.eligible_gpu_count || 0)}} queued (${{Number(swD.active_leased_count || 0)}} active)${{pendPart}}`;
+    }}
+    if ($("batchEpisodesCountChip")) {{
+      $("batchEpisodesCountChip").textContent = `${{Number(epD.eligible_gpu_count || 0)}} waiting · ${{Number(epD.active_leased_count || 0)}} active`;
+    }}
+    if ($("batchSwapCountChip")) {{
+      $("batchSwapCountChip").textContent = `${{Number(swD.eligible_gpu_count || 0)}} waiting · ${{Number(swD.active_leased_count || 0)}} active`;
+    }}
+  }}
+
+  function formatBatchJobStateLabel(job) {{
+    const st = String(job.state || "QUEUED").toUpperCase();
+    const prog = job.progress || {{}};
+    if (st === "RENDERING") {{
+      if (prog.label) return String(prog.label);
+      const curC = Number(prog.clip_current || prog.current_clip || prog.completed_clips || 0);
+      const totC = Number(prog.clip_total || prog.total_clips || job.clip_count || 0);
+      if (totC > 0 && curC > 0) return `RENDERING clip ${{curC}}/${{totC}}`;
+      if (prog.detail) return `RENDERING · ${{prog.detail}}`;
+    }}
+    return st;
+  }}
+
+  function batchStatePillClass(stateStr) {{
+    const st = String(stateStr || "").toUpperCase();
+    if (st === "QUEUED" || st === "PENDING_COMPILE") return "batch-state-pill queued";
+    if (st === "CLAIMED" || st === "RENDERING" || st === "POST_PROCESSING") return "batch-state-pill active";
+    if (st === "COMPLETED") return "batch-state-pill completed";
+    if (st === "FAILED" || st === "CANCELLED") return "batch-state-pill failed";
+    return "batch-state-pill";
+  }}
+
+  function renderSingleBatchQueueColumn(containerEl, jobs, queueKind) {{
+    if (!containerEl) return;
+    containerEl.textContent = "";
+    if (!Array.isArray(jobs) || !jobs.length) {{
+      const empty = document.createElement("div");
+      empty.style.cssText = "font-size:11.5px;color:var(--text-muted);padding:4px 2px;";
+      empty.textContent = queueKind === "swap"
+        ? "No Character Swap jobs in FIFO queue."
+        : "No Episode / Custom Scene jobs in FIFO queue.";
+      containerEl.appendChild(empty);
+      return;
+    }}
+
+    let fifoRank = 0;
+    for (const job of jobs) {{
+      const st = String(job.state || "QUEUED").toUpperCase();
+      const isTerminal = st === "COMPLETED" || st === "FAILED" || st === "CANCELLED";
+      if (!isTerminal) fifoRank += 1;
+
+      const row = document.createElement("div");
+      row.className = "batch-job-row";
+
+      const top = document.createElement("div");
+      top.className = "batch-job-top";
+
+      const leftWrap = document.createElement("div");
+      leftWrap.style.cssText = "display:flex;flex-wrap:wrap;align-items:center;gap:6px;";
+
+      const rankSpan = document.createElement("span");
+      rankSpan.className = "batch-rank-pill";
+      rankSpan.textContent = isTerminal ? "—" : `#${{fifoRank}}`;
+      leftWrap.appendChild(rankSpan);
+
+      const srcStr = String(job.source || "studio").toLowerCase() === "website" ? "website" : "studio";
+      const srcBadge = document.createElement("span");
+      srcBadge.className = `batch-source-badge ${{srcStr}}`;
+      srcBadge.textContent = srcStr === "website" ? "Website" : "Studio";
+      leftWrap.appendChild(srcBadge);
+
+      const titleStrong = document.createElement("strong");
+      titleStrong.style.fontFamily = "var(--mono)";
+      titleStrong.textContent = job.target_id || job.batch_job_id || "job";
+      leftWrap.appendChild(titleStrong);
+
+      const statePill = document.createElement("span");
+      statePill.className = batchStatePillClass(st);
+      statePill.textContent = formatBatchJobStateLabel(job);
+      leftWrap.appendChild(statePill);
+
+      top.appendChild(leftWrap);
+
+      const actWrap = document.createElement("div");
+      actWrap.style.cssText = "display:flex;gap:5px;align-items:center;";
+      const bjId = String(job.batch_job_id || "");
+
+      if (bjId && (st === "PENDING_COMPILE" || st === "QUEUED" || st === "CLAIMED" || st === "RENDERING")) {{
+        const cancelBtn = document.createElement("button");
+        cancelBtn.type = "button";
+        cancelBtn.className = "btn-xs btn-danger";
+        cancelBtn.textContent = "Cancel";
+        cancelBtn.addEventListener("click", async () => {{
+          cancelBtn.disabled = true;
+          try {{
+            const res = await apiFetch(`/api/batch/jobs/${{encodeURIComponent(bjId)}}/cancel`, {{
+              method: "POST",
+              headers: {{ "Content-Type": "application/json" }},
+              body: JSON.stringify({{ queue_kind: queueKind }}),
+            }});
+            if (res && res.demand) updateBatchQueueHeaderBadges(res.demand);
+            showAlert(`Cancelled batch job "${{bjId}}".`, "info");
+            await refreshBatchQueue(true);
+          }} catch (err) {{
+            showAlert(err.message || "Failed to cancel batch job.", "error");
+            cancelBtn.disabled = false;
+          }}
+        }});
+        actWrap.appendChild(cancelBtn);
+      }}
+
+      if (bjId && (st === "FAILED" || st === "CANCELLED")) {{
+        const retryBtn = document.createElement("button");
+        retryBtn.type = "button";
+        retryBtn.className = "btn-xs btn-blue";
+        retryBtn.textContent = "Retry";
+        retryBtn.addEventListener("click", async () => {{
+          retryBtn.disabled = true;
+          try {{
+            const res = await apiFetch(`/api/batch/jobs/${{encodeURIComponent(bjId)}}/retry`, {{
+              method: "POST",
+              headers: {{ "Content-Type": "application/json" }},
+              body: JSON.stringify({{ queue_kind: queueKind }}),
+            }});
+            if (res && res.demand) updateBatchQueueHeaderBadges(res.demand);
+            showAlert(`Re-queued batch job "${{bjId}}" to tail of FIFO queue.`, "success");
+            await refreshBatchQueue(true);
+          }} catch (err) {{
+            showAlert(err.message || "Failed to retry batch job.", "error");
+            retryBtn.disabled = false;
+          }}
+        }});
+        actWrap.appendChild(retryBtn);
+      }}
+
+      top.appendChild(actWrap);
+      row.appendChild(top);
+
+      const meta = document.createElement("div");
+      meta.className = "batch-job-meta";
+      const chLbl = job.channel_id || "knightcore";
+      const arLbl = job.aspect_ratio || "9:16";
+      const profLbl = job.render_profile_id || job.render_profile || "";
+      const clipsN = Number(job.clip_count || 1);
+      const qTime = job.queued_at || job.created_at || "";
+      meta.textContent = `channel: ${{chLbl}} · ${{arLbl}}${{profLbl ? " · " + profLbl : ""}}${{queueKind === "episodes" ? " · " + clipsN + " clip(s)" : ""}}${{qTime ? " · queued: " + qTime : ""}}`;
+      row.appendChild(meta);
+
+      const errObj = job.error || job.last_error;
+      if (errObj && (st === "FAILED" || errObj.message)) {{
+        const errDiv = document.createElement("div");
+        errDiv.className = "batch-err-line";
+        const eCode = errObj.code ? `[${{errObj.code}}] ` : "";
+        errDiv.textContent = `${{eCode}}${{errObj.message || String(errObj)}}`;
+        row.appendChild(errDiv);
+      }}
+
+      containerEl.appendChild(row);
+    }}
+  }}
+
+  function renderBatchRunnerStrip(batchAutorun) {{
+    const msgEl = $("batchRunnerMessage");
+    const linksEl = $("batchRunnerLinks");
+    const stopBtn = $("batchStopAutorunBtn");
+    if (!batchAutorun || !msgEl || !linksEl) return;
+
+    const isActive = Boolean(batchAutorun.active);
+    if (stopBtn) stopBtn.style.display = isActive ? "inline-flex" : "none";
+    if (batchAutorun.message) {{
+      msgEl.textContent = batchAutorun.message;
+      msgEl.style.color = batchAutorun.state === "failed"
+        ? "#fca5a5"
+        : (batchAutorun.noop ? "#fde68a" : (isActive ? "#bae6fd" : "var(--text-dim)"));
+    }}
+
+    linksEl.textContent = "";
+    const workers = batchAutorun.workers || {{}};
+    for (const qk of ["episodes", "swap"]) {{
+      const w = workers[qk];
+      if (!w) continue;
+      if (w.download_url) {{
+        const dlA = document.createElement("a");
+        dlA.href = w.download_url;
+        dlA.download = w.notebook_name || `${{qk}}_batch.ipynb`;
+        dlA.className = "btn-xs btn-blue";
+        dlA.style.textDecoration = "none";
+        dlA.textContent = `${{qk === "swap" ? "Swap" : "Episode"}} Batch .ipynb ↓`;
+        linksEl.appendChild(dlA);
+      }}
+      if (w.colab_url && (w.active || w.state === "opened")) {{
+        const cA = document.createElement("a");
+        cA.href = w.colab_url;
+        cA.target = "_blank";
+        cA.rel = "noopener noreferrer";
+        cA.className = "btn-xs btn-colab";
+        cA.style.textDecoration = "none";
+        cA.textContent = `Colab (${{qk}}) ↗`;
+        linksEl.appendChild(cA);
+      }}
+    }}
+  }}
+
+  function scheduleNextBatchPoll() {{
+    if (batchUiState.pollTimer) {{
+      clearTimeout(batchUiState.pollTimer);
+      batchUiState.pollTimer = null;
+    }}
+    const activeWorker = Boolean(batchUiState.data && batchUiState.data.batch_autorun && batchUiState.data.batch_autorun.active);
+    if (batchUiState.open || activeWorker) {{
+      batchUiState.pollTimer = setTimeout(() => refreshBatchQueue(true), activeWorker ? 3500 : 6000);
+    }}
+  }}
+
+  async function refreshBatchQueue(silent = false) {{
+    if (batchUiState.loading) return;
+    batchUiState.loading = true;
+    try {{
+      const res = await apiFetch("/api/batch/queue");
+      batchUiState.data = res;
+      if (res && res.demand) updateBatchQueueHeaderBadges(res.demand);
+      if (res && res.batch_autorun) renderBatchRunnerStrip(res.batch_autorun);
+      renderSingleBatchQueueColumn($("batchEpisodesList"), (res && res.episodes) || [], "episodes");
+      renderSingleBatchQueueColumn($("batchSwapList"), (res && res.swap) || [], "swap");
+    }} catch (err) {{
+      if (!silent) showAlert(err.message || "Failed to load FIFO batch queues.", "error");
+    }} finally {{
+      batchUiState.loading = false;
+      scheduleNextBatchPoll();
+    }}
+  }}
+
+  function toggleBatchQueuePanel(forceOpen = null) {{
+    const panel = $("batchQueuePanel");
+    if (!panel) return;
+    const nextOpen = forceOpen === null ? !batchUiState.open : Boolean(forceOpen);
+    batchUiState.open = nextOpen;
+    panel.classList.toggle("show", nextOpen);
+    if (nextOpen) {{
+      refreshBatchQueue(true);
+      if (typeof panel.scrollIntoView === "function") {{
+        panel.scrollIntoView({{ behavior: "smooth", block: "nearest" }});
+      }}
+    }} else {{
+      scheduleNextBatchPoll();
+    }}
+  }}
+
+  async function enqueueKcEpisodeToBatch(opts = {{}}) {{
+    const fromDraft = opts.fromDraft !== false;
+    const epId = opts.episodeId || "";
+    const btnEl = opts.buttonEl || $("kcAddToBatchBtn");
+    if (fromDraft && !kcState.draft) {{
+      showAlert("Compile or author at least 1 clip before adding to the Batch Queue.", "error");
+      return;
+    }}
+    const origTxt = btnEl ? btnEl.textContent : "";
+    if (btnEl) {{ btnEl.disabled = true; btnEl.textContent = "Queueing..."; }}
+    try {{
+      const payload = {{ render_profile: kcState.profileId }};
+      if (fromDraft) {{
+        syncDraftPromptsForProfile(kcState.profileId);
+        syncKcDraftAssetsAndMusic();
+        kcState.draft.watermark_enabled = Boolean(kcState.watermarkEnabled);
+        kcState.draft.post_processing = {{
+          watermark: {{ enabled: Boolean(kcState.watermarkEnabled), duration_sec: 3.0 }},
+        }};
+        payload.episode = kcState.draft;
+      }} else {{
+        payload.episode_id = epId;
+      }}
+      const res = await apiFetch(chApi("/batch/enqueue"), {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify(payload),
+      }});
+      if (res && res.demand) updateBatchQueueHeaderBadges(res.demand);
+      showAlert(`Added episode to FIFO Batch Queue (${{res.batch_job_id || "queued"}}). Direct Colab runs remain instant!`, "success");
+      toggleBatchQueuePanel(true);
+      if (fromDraft) await loadKnightcoreChannel(kcState.channelId);
+    }} catch (err) {{
+      showAlert(err.message || "Failed to add episode to Batch Queue.", "error");
+    }} finally {{
+      if (btnEl) {{ btnEl.disabled = false; btnEl.textContent = origTxt; }}
+      updateKcApproveBar();
+    }}
+  }}
+
+  async function enqueueSwapJobToBatch(opts = {{}}) {{
+    const btnEl = opts.buttonEl || $("swapAddToBatchBtn");
+    const origTxt = btnEl ? btnEl.textContent : "";
+    swapState.launching = true;
+    updateSwapApproveBar();
+    if (btnEl) {{ btnEl.disabled = true; btnEl.textContent = "Queueing..."; }}
+    try {{
+      if (swapState.promptMode !== "verbatim" && (!$("swapCompiledPromptInput") || !$("swapCompiledPromptInput").value.trim())) {{
+        await compileSwapPrompt();
+      }}
+      const jobPayload = buildSwapJobPayload();
+      const res = await apiFetch(chApi("/batch/enqueue"), {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ job: jobPayload, render_profile: swapState.profileId }}),
+      }});
+      if (res && res.job && res.job.target_id) swapState.lastJobId = res.job.target_id;
+      if (res && res.demand) updateBatchQueueHeaderBadges(res.demand);
+      showAlert(`Added Character Swap job to FIFO Batch Queue (${{res.batch_job_id || "queued"}}).`, "success");
+      toggleBatchQueuePanel(true);
+      await loadKnightcoreChannel(kcState.channelId);
+    }} catch (err) {{
+      showAlert(err.message || "Failed to add Character Swap job to Batch Queue.", "error");
+    }} finally {{
+      swapState.launching = false;
+      if (btnEl) {{ btnEl.disabled = false; btnEl.textContent = origTxt; }}
+      updateSwapApproveBar();
+    }}
+  }}
+
+  async function launchBatchColabFromStudio(mode) {{
+    if (batchUiState.launching) return;
+    const effMode = mode === "open_tab" ? "open_tab" : "autorun";
+    const qTarget = ($("batchQueueTargetSelect") && $("batchQueueTargetSelect").value) || "all";
+    const btnEl = effMode === "open_tab" ? $("batchOpenColabBtn") : $("batchAutorunColabBtn");
+    const origTxt = btnEl ? btnEl.textContent : "";
+
+    let preopenedTab = null;
+    if (effMode === "open_tab") {{
+      preopenedTab = window.open("about:blank", "_blank");
+      if (preopenedTab && preopenedTab.document) {{
+        try {{
+          preopenedTab.document.title = "Checking FIFO Batch Queues...";
+          preopenedTab.document.body.style.cssText = "margin:0;padding:36px;background:#090a0e;color:#e2e8f0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;";
+          preopenedTab.document.body.textContent = "Inspecting GCS FIFO Batch Queues (<= 3s pre-check)...";
+        }} catch (_e) {{}}
+      }}
+    }}
+
+    batchUiState.launching = true;
+    if (btnEl) {{ btnEl.disabled = true; btnEl.textContent = "Checking Queues..."; }}
+
+    try {{
+      const res = await apiFetch("/api/batch/launch", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ mode: effMode, queue_kind: qTarget }}),
+      }});
+
+      if (res && res.demand) updateBatchQueueHeaderBadges(res.demand);
+      if (res && res.batch_autorun) renderBatchRunnerStrip(res.batch_autorun);
+
+      if (res && res.noop) {{
+        if (preopenedTab && !preopenedTab.closed) preopenedTab.close();
+        showAlert(res.message || "Both batch queues are empty — no Colab GPU launched", "info");
+        await refreshBatchQueue(true);
+        return;
+      }}
+
+      if (effMode === "open_tab") {{
+        const stagedArr = Array.isArray(res && res.staged) ? res.staged : [];
+        const firstUrl = (stagedArr[0] && stagedArr[0].colab_url) || (res && res.colab_url) || "";
+        if (firstUrl) {{
+          if (preopenedTab && !preopenedTab.closed) preopenedTab.location.href = firstUrl;
+          else window.open(firstUrl, "_blank", "noopener,noreferrer");
+        }} else if (preopenedTab && !preopenedTab.closed) {{
+          preopenedTab.close();
+        }}
+        if (stagedArr.length > 1 && stagedArr[1] && stagedArr[1].colab_url) {{
+          window.open(stagedArr[1].colab_url, "_blank", "noopener,noreferrer");
+        }}
+        showAlert(res.message || "Staged warm FIFO Batch Notebook(s) and opened Google Colab!", "success");
+      }} else {{
+        showAlert(res.message || "Started Google Colab FIFO Batch Auto-Run!", "success");
+      }}
+      await refreshBatchQueue(true);
+    }} catch (err) {{
+      if (preopenedTab && !preopenedTab.closed) preopenedTab.close();
+      showAlert(err.message || "Failed to launch FIFO Batch on Google Colab.", "error");
+    }} finally {{
+      batchUiState.launching = false;
+      if (btnEl) {{ btnEl.disabled = false; btnEl.textContent = origTxt; }}
+    }}
+  }}
+
+  if ($("batchQueueTopBtn")) $("batchQueueTopBtn").addEventListener("click", () => toggleBatchQueuePanel());
+  if ($("batchQueueHeroBtn")) $("batchQueueHeroBtn").addEventListener("click", () => toggleBatchQueuePanel());
+  if ($("batchClosePanelBtn")) $("batchClosePanelBtn").addEventListener("click", () => toggleBatchQueuePanel(false));
+  if ($("batchRefreshBtn")) $("batchRefreshBtn").addEventListener("click", () => refreshBatchQueue(false));
+  if ($("batchOpenColabBtn")) $("batchOpenColabBtn").addEventListener("click", () => launchBatchColabFromStudio("open_tab"));
+  if ($("batchAutorunColabBtn")) $("batchAutorunColabBtn").addEventListener("click", () => launchBatchColabFromStudio("autorun"));
+  if ($("batchStopAutorunBtn")) {{
+    $("batchStopAutorunBtn").addEventListener("click", async () => {{
+      $("batchStopAutorunBtn").disabled = true;
+      try {{
+        const res = await apiFetch("/api/batch/stop", {{ method: "POST" }});
+        if (res && res.batch_autorun) renderBatchRunnerStrip(res.batch_autorun);
+        showAlert("Stopping active Batch Colab Auto-Run session(s)...", "info");
+        await refreshBatchQueue(true);
+      }} catch (err) {{
+        showAlert(err.message || "Failed to stop Batch Auto-Run.", "error");
+      }} finally {{
+        $("batchStopAutorunBtn").disabled = false;
+      }}
+    }});
+  }}
+  if ($("kcAddToBatchBtn")) {{
+    $("kcAddToBatchBtn").addEventListener("click", () => enqueueKcEpisodeToBatch({{ fromDraft: true, buttonEl: $("kcAddToBatchBtn") }}));
+  }}
+  if ($("swapAddToBatchBtn")) {{
+    $("swapAddToBatchBtn").addEventListener("click", () => enqueueSwapJobToBatch({{ buttonEl: $("swapAddToBatchBtn") }}));
+  }}
+  refreshBatchQueue(true);
+
   // Inspect post-OAuth query notices & optional workspace/channel deep link
   const qs = new URLSearchParams(window.location.search);
   if (qs.get("auth_notice") === "connected") {{
@@ -14392,6 +14958,7 @@ class FilmsLocalServer:
         agy_runner_fn: Optional[Callable[..., Any]] = None,
         qwen_client_fn: Optional[Callable[..., Any]] = None,
         colab_worker_fn: Optional[Callable[..., None]] = None,
+        batch_worker_fn: Optional[Callable[..., Any]] = None,
     ) -> None:
         self.env: Optional[Dict[str, str]] = dict(env) if env is not None else None
         self._config_override: Optional[Dict[str, Any]] = dict(config) if isinstance(config, Mapping) else None
@@ -14404,6 +14971,7 @@ class FilmsLocalServer:
         self._agy_runner_fn = agy_runner_fn
         self._qwen_client_fn = qwen_client_fn
         self._colab_worker_fn = colab_worker_fn
+        self._batch_worker_fn = batch_worker_fn
         self._gcs_store: Any = gcs_store
         self._channel_store: Any = None
         self._upload_semaphore = threading.BoundedSemaphore(MAX_CONCURRENT_UPLOADS)
@@ -15043,6 +15611,8 @@ class FilmsLocalServer:
             "channels": ch_list,
             "episode_engine_notebook": "notebooks/MiniMax_H3_Episode_Engine.ipynb",
             "character_swap_notebook": "notebooks/MiniMax_H3_Character_Swap.ipynb",
+            "episode_batch_notebook": "notebooks/MiniMax_H3_Episode_Batch.ipynb",
+            "character_swap_batch_notebook": "notebooks/MiniMax_H3_Character_Swap_Batch.ipynb",
             "root_web_link": gcs_console_url,
             "default_conflict_policy": self._get_default_conflict_policy(),
         }
@@ -16738,6 +17308,72 @@ class FilmsLocalServer:
                                 )
                                 return
 
+                            if method == "POST" and subpath == "batch/enqueue":
+                                from platodoom.batch_queue import (
+                                    enqueue_studio_episode_job,
+                                    enqueue_studio_swap_job,
+                                    inspect_queues_demand,
+                                )
+
+                                body = dict(self._read_json_body())
+                                store = owner._get_channel_store()
+                                gcs = store._gcs()
+                                gcs_bucket = gcs.require_bucket()
+
+                                if ch_kind == CHANNEL_KIND_CHARACTER_SWAP:
+                                    raw_job = body.get("job") or body.get("manifest") or body.get("draft")
+                                    if isinstance(raw_job, Mapping) and raw_job:
+                                        job_manifest = copy.deepcopy(dict(raw_job))
+                                    elif body.get("job_id"):
+                                        loaded_job, _, _ = store.read_swap_job_manifest(cid, str(body["job_id"]).strip())
+                                        job_manifest = copy.deepcopy(dict(loaded_job))
+                                    else:
+                                        job_manifest = copy.deepcopy(body)
+                                    job_manifest["channel_id"] = cid
+                                    if body.get("render_profile") or body.get("profile_id"):
+                                        from platodoom.character_swap import resolve_character_swap_profile
+
+                                        job_manifest["render_profile"] = resolve_character_swap_profile(
+                                            body.get("render_profile") or body.get("profile_id"),
+                                            strict=True,
+                                        )
+                                    enq = enqueue_studio_swap_job(store, cid, job_manifest, source="studio")
+                                else:
+                                    raw_ep = body.get("episode") or body.get("draft") or body.get("manifest")
+                                    if isinstance(raw_ep, Mapping) and raw_ep:
+                                        ep_manifest = copy.deepcopy(dict(raw_ep))
+                                    elif body.get("episode_id"):
+                                        ep_id_req = str(body["episode_id"]).strip()
+                                        ep_obj_path = f"channels/{cid}/episodes/{ep_id_req}/episode.json"
+                                        loaded_ep, _ = gcs.get_json(ep_obj_path, default=None)
+                                        if not isinstance(loaded_ep, Mapping):
+                                            raise FilmsError(
+                                                "EPISODE_NOT_FOUND",
+                                                f"Episode '{ep_id_req}' was not found in GCS at gs://{gcs_bucket}/{ep_obj_path}.",
+                                                status_code=404,
+                                            )
+                                        ep_manifest = copy.deepcopy(dict(loaded_ep))
+                                    else:
+                                        ep_manifest = copy.deepcopy(body)
+                                    ep_manifest["channel_id"] = cid
+                                    if body.get("render_profile") or body.get("profile_id"):
+                                        from platodoom.channels import resolve_render_profile
+                                        from platodoom.films_colab import _align_manifest_for_target_profile
+
+                                        req_prof = resolve_render_profile(
+                                            body.get("render_profile") or body.get("profile_id"),
+                                            channel_kind=CHANNEL_KIND_REF2VA,
+                                            strict=True,
+                                        )
+                                        ep_manifest = _align_manifest_for_target_profile(ep_manifest, req_prof)
+                                    enq = enqueue_studio_episode_job(store, cid, ep_manifest, source="studio")
+
+                                demand = inspect_queues_demand(gcs)
+                                resp_payload = dict(enq)
+                                resp_payload["demand"] = demand
+                                self._send_json(200, resp_payload)
+                                return
+
                         if method == "GET" and route == "/api/watermark/videos":
                             from platodoom.watermark import is_watermarked_filename
 
@@ -16915,6 +17551,192 @@ class FilmsLocalServer:
                                 self._send_json(404, {"ok": False, "code": "WATERMARK_JOB_NOT_FOUND", "message": f"Watermark job '{jid}' not found."})
                                 return
                             self._send_json(200, {"ok": True, "job": job})
+                            return
+
+                        # ------------------------------------------------------------------
+                        # 6. Automated Warm FIFO Batch Queue Endpoints (Spec 004 §5)
+                        # ------------------------------------------------------------------
+                        if method == "GET" and route in ("/api/batch/queue", "/api/batch/status"):
+                            from platodoom.films_colab import get_batch_colab_autorun_status
+
+                            gcs_ready = bool(owner._get_gcs_status(probe_remote=False).get("ready"))
+                            batch_autorun = get_batch_colab_autorun_status()
+                            if not gcs_ready:
+                                empty_counts = {
+                                    "pending_compile_count": 0,
+                                    "queued_count": 0,
+                                    "stale_reclaimable_count": 0,
+                                    "active_leased_count": 0,
+                                    "failed_count": 0,
+                                    "completed_count": 0,
+                                    "cancelled_count": 0,
+                                    "eligible_gpu_count": 0,
+                                    "required_profiles": [],
+                                }
+                                self._send_json(
+                                    200,
+                                    {
+                                        "ok": True,
+                                        "gcs_ready": False,
+                                        "episodes": [],
+                                        "swap": [],
+                                        "counts": {
+                                            "episodes": dict(empty_counts),
+                                            "swap": dict(empty_counts),
+                                        },
+                                        "demand": {
+                                            "ok": True,
+                                            "elapsed_ms": 0.0,
+                                            "episodes": dict(empty_counts),
+                                            "swap": dict(empty_counts),
+                                            "any_pending_compile": False,
+                                            "any_gpu_demand": False,
+                                        },
+                                        "batch_autorun": batch_autorun,
+                                    },
+                                )
+                                return
+
+                            from platodoom.batch_queue import inspect_queues_demand, list_batch_queue_jobs
+
+                            qkind_param = str(query_multi.get("queue_kind", [""])[0] or "").strip().lower() or None
+                            inc_comp_raw = str(query_multi.get("include_completed", ["true"])[0] or "true").strip().lower()
+                            inc_completed = inc_comp_raw not in ("0", "false", "no")
+                            try:
+                                limit_int = max(1, min(500, int(query_multi.get("limit", ["200"])[0] or 200)))
+                            except (TypeError, ValueError):
+                                limit_int = 200
+
+                            gcs = owner._get_gcs_store()
+                            demand = inspect_queues_demand(gcs)
+                            listing = list_batch_queue_jobs(
+                                gcs,
+                                queue_kind=qkind_param,
+                                include_completed=inc_completed,
+                                limit=limit_int,
+                            )
+                            self._send_json(
+                                200,
+                                {
+                                    "ok": True,
+                                    "gcs_ready": True,
+                                    "episodes": list(listing.get("episodes") or []),
+                                    "swap": list(listing.get("swap") or []),
+                                    "counts": listing.get("counts")
+                                    or {
+                                        "episodes": demand.get("episodes") or {},
+                                        "swap": demand.get("swap") or {},
+                                    },
+                                    "demand": demand,
+                                    "batch_autorun": batch_autorun,
+                                },
+                            )
+                            return
+
+                        if method == "POST" and route == "/api/batch/enqueue":
+                            from platodoom.batch_queue import (
+                                enqueue_studio_episode_job,
+                                enqueue_studio_swap_job,
+                                inspect_queues_demand,
+                            )
+                            from platodoom.channels import (
+                                CHANNEL_KIND_CHARACTER_SWAP,
+                                get_channel_kind,
+                                validate_channel_id,
+                            )
+
+                            body = dict(self._read_json_body())
+                            cid_req = validate_channel_id(str(body.get("channel_id") or "knightcore"))
+                            ch_kind_req = get_channel_kind(cid_req, env=owner.env)
+                            store = owner._get_channel_store()
+                            if ch_kind_req == CHANNEL_KIND_CHARACTER_SWAP or str(body.get("queue_kind") or "").lower() == "swap":
+                                manifest_obj = body.get("job") or body.get("manifest") or body.get("draft") or body
+                                enq = enqueue_studio_swap_job(store, cid_req, manifest_obj, source="studio")
+                            else:
+                                manifest_obj = body.get("episode") or body.get("draft") or body.get("manifest") or body
+                                enq = enqueue_studio_episode_job(store, cid_req, manifest_obj, source="studio")
+                            resp_payload = dict(enq)
+                            resp_payload["demand"] = inspect_queues_demand(store._gcs())
+                            self._send_json(200, resp_payload)
+                            return
+
+                        batch_job_act_m = re.fullmatch(r"/api/batch/jobs/([^/]+)/(cancel|retry)", route)
+                        if method == "POST" and batch_job_act_m:
+                            from platodoom.batch_queue import (
+                                cancel_batch_job,
+                                inspect_queues_demand,
+                                retry_batch_job,
+                            )
+
+                            bj_id = urllib.parse.unquote(batch_job_act_m.group(1)).strip()
+                            act_name = batch_job_act_m.group(2)
+                            body = dict(self._read_json_body()) if int(self.headers.get("Content-Length") or 0) > 0 else {}
+                            qkind_hint = (
+                                str(body.get("queue_kind") or query_multi.get("queue_kind", [""])[0] or "").strip().lower()
+                                or None
+                            )
+                            gcs = owner._get_gcs_store()
+                            if act_name == "cancel":
+                                res = cancel_batch_job(gcs, bj_id, queue_kind=qkind_hint)
+                            else:
+                                res = retry_batch_job(gcs, bj_id, queue_kind=qkind_hint)
+                            out = dict(res)
+                            out["demand"] = inspect_queues_demand(gcs)
+                            self._send_json(200, out)
+                            return
+
+                        if method == "POST" and route == "/api/batch/launch":
+                            from platodoom.films_colab import launch_conditional_batch_on_colab
+
+                            body = dict(self._read_json_body()) if int(self.headers.get("Content-Length") or 0) > 0 else {}
+                            launch_res = launch_conditional_batch_on_colab(
+                                owner._get_channel_store(),
+                                mode=str(body.get("mode") or "autorun"),
+                                queue_filter=str(body.get("queue_kind") or body.get("queue_filter") or "all"),
+                                headless=bool(body.get("headless", False)),
+                                config=owner._config_override,
+                                env=owner.env,
+                                worker_fn=owner._batch_worker_fn,
+                            )
+                            self._send_json(200, launch_res)
+                            return
+
+                        if method == "POST" and route == "/api/batch/stop":
+                            from platodoom.films_colab import stop_batch_colab_autorun
+
+                            body = dict(self._read_json_body()) if int(self.headers.get("Content-Length") or 0) > 0 else {}
+                            qkind_stop = str(body.get("queue_kind") or "").strip().lower() or None
+                            stopped = stop_batch_colab_autorun(queue_kind=qkind_stop, wait_sec=1.0)
+                            self._send_json(200, {"ok": True, "batch_autorun": stopped})
+                            return
+
+                        batch_nb_dl_m = re.fullmatch(r"/api/batch/notebooks/(episodes|swap)/([^/]+)/([^/]+)", route)
+                        if method == "GET" and batch_nb_dl_m:
+                            from platodoom.films_colab import resolve_staged_batch_notebook_path
+
+                            qk_dl = batch_nb_dl_m.group(1)
+                            wid_dl = urllib.parse.unquote(batch_nb_dl_m.group(2))
+                            nb_dl = urllib.parse.unquote(batch_nb_dl_m.group(3))
+                            if not nb_dl.endswith(".ipynb") or "/" in nb_dl or "\\" in nb_dl or ".." in nb_dl:
+                                raise FilmsValidationError("INVALID_NOTEBOOK_NAME", "Invalid batch notebook filename.", status_code=400)
+                            local_p = resolve_staged_batch_notebook_path(qk_dl, wid_dl, nb_dl, env=owner.env)
+                            if not local_p.is_file():
+                                raise FilmsError(
+                                    "NOTEBOOK_NOT_FOUND",
+                                    f"Staged batch notebook '{nb_dl}' not found locally. Click 'Open Batch in Colab' first.",
+                                    status_code=404,
+                                )
+                            raw_nb_bytes = local_p.read_bytes()
+                            safe_dl_name = re.sub(r"[^A-Za-z0-9._-]+", "_", local_p.name)
+                            self._send_bytes(
+                                200,
+                                raw_nb_bytes,
+                                content_type="application/x-ipynb+json",
+                                extra_headers={
+                                    "Cache-Control": "no-store",
+                                    "Content-Disposition": f'attachment; filename="{safe_dl_name}"',
+                                },
+                            )
                             return
 
                         if method == "POST" and route == "/api/server/stop":
