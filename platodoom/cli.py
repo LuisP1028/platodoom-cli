@@ -734,6 +734,11 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         return standby_main(raw_argv[1:])
 
+    if raw_argv and raw_argv[0].lower() == "films":
+        from platodoom.films import run_films_cli
+
+        return run_films_cli(raw_argv[1:])
+
     if raw_argv and raw_argv[0].lower() == "watchdog":
         rest_args = raw_argv[1:]
         is_pipeline_mode = any(
