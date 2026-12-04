@@ -5114,15 +5114,12 @@ class PlatoSession:
         if cmd == "/films":
             from platodoom.films import (
                 FilmsError,
-                VALID_SWAP_MODES,
                 ensure_films_server,
                 format_films_modes_text,
                 format_films_status_text,
-                format_films_swap_dispatch_text,
                 get_films_status,
                 list_films_modes,
-                open_browser_non_blocking,
-                resolve_films_swap_mode,
+                resolve_active_swap_channel_id,
                 stop_films_server,
             )
 
@@ -5130,7 +5127,8 @@ class PlatoSession:
             films_action = "open"
             films_port = 0
             films_no_open = False
-            swap_mode_arg: Optional[str] = None
+            requested_channel: Optional[str] = None
+            unexpected_swap_arg: Optional[str] = None
             tok_i = 0
             while tok_i < len(sub_tokens):
                 t = sub_tokens[tok_i].strip()
@@ -5141,9 +5139,11 @@ class PlatoSession:
                     films_action = "modes"
                 elif low_t == "swap":
                     films_action = "swap"
-                    if tok_i + 1 < len(sub_tokens) and not sub_tokens[tok_i + 1].startswith("-"):
-                        swap_mode_arg = sub_tokens[tok_i + 1].strip()
-                        tok_i += 1
+                elif low_t == "--channel" and tok_i + 1 < len(sub_tokens):
+                    requested_channel = sub_tokens[tok_i + 1].strip()
+                    tok_i += 1
+                elif low_t.startswith("--channel="):
+                    requested_channel = t.split("=", 1)[1].strip()
                 elif low_t == "--no-open":
                     films_no_open = True
                 elif low_t == "--open":
@@ -5171,8 +5171,8 @@ class PlatoSession:
                             "error": f"Invalid --port value: {t!r}",
                             "output": f"Invalid --port value: {t!r}",
                         }
-                elif films_action == "swap" and swap_mode_arg is None and not t.startswith("-"):
-                    swap_mode_arg = t
+                elif films_action == "swap" and not t.startswith("-"):
+                    unexpected_swap_arg = t
                 tok_i += 1
 
             if films_action == "modes":
@@ -5184,35 +5184,6 @@ class PlatoSession:
                     "action": "modes",
                     "modes": modes_list,
                     "output": format_films_modes_text(modes_list),
-                }
-
-            if films_action == "swap":
-                try:
-                    resolved = resolve_films_swap_mode(swap_mode_arg or "")
-                except FilmsError as exc:
-                    return {
-                        "ok": False,
-                        "handled": True,
-                        "command": "/films",
-                        "action": "swap",
-                        "error": exc.message,
-                        "valid_modes": list(VALID_SWAP_MODES),
-                        "output": f"[platodoom /films error] {exc.message}",
-                    }
-                opened = (
-                    open_browser_non_blocking(str(resolved["open_target"]))
-                    if not films_no_open
-                    else False
-                )
-                resolved["browser_opened"] = bool(opened)
-                return {
-                    "ok": True,
-                    "handled": True,
-                    "command": "/films",
-                    "action": "swap",
-                    "mode": resolved["mode"],
-                    "swap": resolved,
-                    "output": format_films_swap_dispatch_text(resolved),
                 }
 
             if films_action == "status":
@@ -5237,18 +5208,52 @@ class PlatoSession:
                     "output": stop_res["message"],
                 }
 
+            target_workspace: Optional[str] = None
+            target_channel: Optional[str] = None
+            if films_action == "swap":
+                if unexpected_swap_arg:
+                    msg = (
+                        f"Legacy `/films swap {unexpected_swap_arg}` submodes have been retired. "
+                        "Run `/films swap` to open the active Character Swap channel directly in the Studio UI."
+                    )
+                    return {
+                        "ok": False,
+                        "handled": True,
+                        "command": "/films",
+                        "action": "swap",
+                        "error": msg,
+                        "output": f"[platodoom /films error] {msg}",
+                    }
+                try:
+                    target_channel = resolve_active_swap_channel_id(
+                        requested_channel=requested_channel,
+                        config=self.config,
+                    )
+                except FilmsError as exc:
+                    return {
+                        "ok": False,
+                        "handled": True,
+                        "command": "/films",
+                        "action": "swap",
+                        "error": exc.message,
+                        "output": f"[platodoom /films error] {exc.message}",
+                    }
+                target_workspace = "channels"
+
             try:
                 st = ensure_films_server(
                     port=films_port,
                     open_browser=not films_no_open,
                     config=self.config,
+                    workspace=target_workspace,
+                    channel_id=target_channel,
                 )
             except FilmsError as exc:
                 return {
                     "ok": False,
                     "handled": True,
                     "command": "/films",
-                    "action": "open",
+                    "action": films_action,
                     "error": exc.message,
                     "output": f"[platodoom /films error] {exc.message}",
                 }
@@ -5257,7 +5262,8 @@ class PlatoSession:
                 "ok": True,
                 "handled": True,
                 "command": "/films",
-                "action": "open",
+                "action": films_action,
+                "channel_id": target_channel,
                 "films": st,
                 "output": format_films_status_text(st),
             }
@@ -5266,7 +5272,7 @@ class PlatoSession:
             help_text = (
                 "Built-in slash commands:\n"
                 "  /auth [status|reset]                          Sign into Google Colab in browser or configure HF / tunnel tokens\n"
-                "  /films [open|status|stop|modes|swap <mode>]   Launch /films reference uploader GUI, list modes, or dispatch Character Swap\n"
+                "  /films [open|swap|status|stop|modes]          Launch /films Studio GUI (or jump straight to Character Swap channel)\n"
                 "  /plan [<prompt>]           Switch to read-only Plan Mode (inspect & design without modifying files)\n"
                 "  /build [<prompt>]          Switch to Build Mode (enable write_file, edit_file, and shell commands)\n"
                 "  /model [<alias>]           Show or switch the active model across all 14 priority Qwen/DeepSeek models\n"
