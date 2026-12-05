@@ -1006,7 +1006,13 @@ class FilmsGCSStore:
             except urllib.error.HTTPError as err:
                 status = int(err.code)
                 resp_headers = {str(k).lower(): str(v) for k, v in getattr(err, "headers", {}).items()}
-                err_bytes = err.read() if hasattr(err, "read") else b""
+                try:
+                    err_bytes = err.read() if hasattr(err, "read") else b""
+                finally:
+                    try:
+                        err.close()
+                    except Exception:
+                        pass
 
                 if allow_308 and status == 308:
                     return 308, resp_headers, None
@@ -1930,8 +1936,9 @@ class FilmsGCSStore:
         payload: Mapping[str, Any],
         *,
         if_generation_match: Optional[Union[int, str]] = None,
+        custom_metadata: Optional[Mapping[str, str]] = None,
     ) -> Dict[str, Any]:
-        """Serializes and uploads a UTF-8 JSON object with optional `ifGenerationMatch` precondition."""
+        """Serializes and uploads a UTF-8 JSON object with optional `ifGenerationMatch` precondition and inline `custom_metadata`."""
         if not isinstance(payload, Mapping):
             raise GCSStorageError("INVALID_JSON_PAYLOAD", "JSON payload must be a mapping.", status_code=400)
         serialized = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
@@ -1940,6 +1947,7 @@ class FilmsGCSStore:
             serialized,
             content_type="application/json",
             if_generation_match=if_generation_match,
+            custom_metadata=custom_metadata,
             conflict_policy="replace",
         )
 
@@ -1949,12 +1957,14 @@ class FilmsGCSStore:
         mutator_fn: Callable[[Optional[Dict[str, Any]]], Dict[str, Any]],
         *,
         max_retries: int = MAX_CAS_RETRIES,
+        custom_metadata: Optional[Union[Mapping[str, str], Callable[[Dict[str, Any]], Mapping[str, str]]]] = None,
+        metadata_fn: Optional[Callable[[Dict[str, Any]], Mapping[str, str]]] = None,
     ) -> Tuple[Dict[str, Any], str]:
         """
         Optimistic Concurrency Control (OCC) Compare-And-Swap loop using GCS `generation` +
         `ifGenerationMatch` (`0` when absent). Retries up to `max_retries` (`5` -> `6` total attempts)
         with truncated exponential backoff + jitter on HTTP `412`, raising `CATALOG_CONCURRENCY_CONFLICT` (`409`)
-        if contention persists.
+        if contention persists. Supports atomic covering-index `custom_metadata` / `metadata_fn`.
         """
         valid_path = validate_gcs_object_path(object_path)
         eff_retries = max(0, int(max_retries))
@@ -1977,8 +1987,21 @@ class FilmsGCSStore:
                     status_code=500,
                 )
 
+            resolved_meta: Optional[Mapping[str, str]] = None
+            if metadata_fn is not None:
+                resolved_meta = metadata_fn(next_doc)
+            elif callable(custom_metadata):
+                resolved_meta = custom_metadata(next_doc)
+            elif isinstance(custom_metadata, Mapping):
+                resolved_meta = custom_metadata
+
             try:
-                written_meta = self.put_json(valid_path, next_doc, if_generation_match=generation)
+                written_meta = self.put_json(
+                    valid_path,
+                    next_doc,
+                    if_generation_match=generation,
+                    custom_metadata=resolved_meta,
+                )
                 return next_doc, str(written_meta["generation"])
             except GCSStorageError as exc:
                 if exc.status_code == 412:

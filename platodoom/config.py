@@ -110,6 +110,21 @@ DEFAULT_USER_CONFIG_SCHEMA: Dict[str, Any] = {
     "models": {
         "custom": {},
     },
+    "batch": {
+        "lease_ttl_sec": 900,
+        "stale_lease_sec": 900,
+        "heartbeat_interval_sec": 60,
+        "max_transient_retries": 2,
+        "session_soft_limit_sec": 36000,
+        "nvme_min_free_gb": 15.0,
+        "compile_timeout_sec": 45.0,
+        "gemini_compiler_model": "gemini-2.5-flash",
+        "archive_completed_after_hours": 48,
+        "archive_retention_days": 30,
+        "cron_headless": True,
+        "cron_lock_path": "~/.platodoom/locks/batch_orchestrator.lock",
+        "cron_log_dir": "~/.platodoom/logs/batch_runs",
+    },
     "security": {
         "extra_denylist_globs": [],
         "redact_env_secrets": True,
@@ -484,6 +499,11 @@ _CONFIG_KEY_ALIASES: Dict[str, str] = {
     "gcs_credentials": "storage.gcs_credentials_path",
     "cache_backend": "storage.cache_backend",
     "max_concurrent_sessions": "colab.max_concurrent_sessions",
+    "lease_ttl_sec": "batch.lease_ttl_sec",
+    "stale_lease_sec": "batch.stale_lease_sec",
+    "heartbeat_interval_sec": "batch.heartbeat_interval_sec",
+    "session_soft_limit_sec": "batch.session_soft_limit_sec",
+    "gemini_compiler_model": "batch.gemini_compiler_model",
 }
 
 
@@ -665,6 +685,8 @@ def resolve_platodoom_config(
             resolved["storage"] = _deep_merge_dicts(resolved.get("storage", {}), proj_cfg["storage"])
         if isinstance(proj_cfg.get("models"), dict):
             resolved["models"] = _deep_merge_dicts(resolved.get("models", {}), proj_cfg["models"])
+        if isinstance(proj_cfg.get("batch"), dict):
+            resolved["batch"] = _deep_merge_dicts(resolved.get("batch", {}), proj_cfg["batch"])
         if proj_cfg.get("_project_config_path"):
             resolved["project_config_path"] = proj_cfg["_project_config_path"]
 
@@ -713,6 +735,44 @@ def resolve_platodoom_config(
     env_max_sessions = eff_env.get("PLATODOOM_MAX_CONCURRENT_SESSIONS")
     if env_max_sessions and str(env_max_sessions).strip().isdigit():
         resolved["colab"]["max_concurrent_sessions"] = int(str(env_max_sessions).strip())
+
+    batch_cfg = resolved.setdefault("batch", {})
+    for env_key, batch_field, cast_fn in (
+        ("PLATODOOM_BATCH_LEASE_TTL_SEC", "lease_ttl_sec", int),
+        ("PLATODOOM_BATCH_STALE_LEASE_SEC", "stale_lease_sec", int),
+        ("PLATODOOM_BATCH_HEARTBEAT_INTERVAL_SEC", "heartbeat_interval_sec", int),
+        ("PLATODOOM_BATCH_MAX_TRANSIENT_RETRIES", "max_transient_retries", int),
+        ("PLATODOOM_BATCH_SESSION_SOFT_LIMIT_SEC", "session_soft_limit_sec", int),
+        ("PLATODOOM_BATCH_NVME_MIN_FREE_GB", "nvme_min_free_gb", float),
+        ("PLATODOOM_BATCH_COMPILE_TIMEOUT_SEC", "compile_timeout_sec", float),
+        ("PLATODOOM_BATCH_ARCHIVE_AFTER_HOURS", "archive_completed_after_hours", float),
+    ):
+        raw_bval = eff_env.get(env_key)
+        if raw_bval is not None and str(raw_bval).strip() != "":
+            try:
+                batch_cfg[batch_field] = cast_fn(str(raw_bval).strip())
+            except ValueError:
+                pass
+    if "PLATODOOM_BATCH_LEASE_TTL_SEC" in eff_env and "PLATODOOM_BATCH_STALE_LEASE_SEC" not in eff_env:
+        batch_cfg["stale_lease_sec"] = batch_cfg["lease_ttl_sec"]
+    elif "PLATODOOM_BATCH_STALE_LEASE_SEC" in eff_env and "PLATODOOM_BATCH_LEASE_TTL_SEC" not in eff_env:
+        batch_cfg["lease_ttl_sec"] = batch_cfg["stale_lease_sec"]
+
+    env_gemini_comp_model = eff_env.get("PLATODOOM_GEMINI_COMPILER_MODEL")
+    if env_gemini_comp_model and str(env_gemini_comp_model).strip():
+        batch_cfg["gemini_compiler_model"] = str(env_gemini_comp_model).strip()
+
+    env_cron_headless = eff_env.get("PLATODOOM_BATCH_CRON_HEADLESS")
+    if env_cron_headless is not None and str(env_cron_headless).strip().lower() in ("true", "false", "1", "0", "yes", "no"):
+        batch_cfg["cron_headless"] = str(env_cron_headless).strip().lower() in ("true", "1", "yes")
+
+    env_cron_lock = eff_env.get("PLATODOOM_BATCH_CRON_LOCK_PATH")
+    if env_cron_lock and str(env_cron_lock).strip():
+        batch_cfg["cron_lock_path"] = str(env_cron_lock).strip()
+
+    env_cron_log_dir = eff_env.get("PLATODOOM_BATCH_CRON_LOG_DIR")
+    if env_cron_log_dir and str(env_cron_log_dir).strip():
+        batch_cfg["cron_log_dir"] = str(env_cron_log_dir).strip()
 
     hf_token_env_name = str(resolved.get("auth", {}).get("hf_token_env") or "PLATODOOM_HF_TOKEN")
     saved_hf_token = str(resolved.get("auth", {}).get("hf_token") or "").strip() or None
