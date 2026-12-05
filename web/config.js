@@ -6,7 +6,7 @@
  */
 
 const DEFAULT_GCS_PUBLIC_HOST = 'https://storage.googleapis.com';
-const DEFAULT_GCS_BUCKET = 'platodoom-films-media';
+const DEFAULT_GCS_BUCKET = 'platodoom-films';
 const DEFAULT_DEV_API_BASE = 'http://127.0.0.1:8787';
 
 function readMeta(name) {

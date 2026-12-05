@@ -30,6 +30,10 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 import urllib.parse
 import urllib.request
 
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
 from platodoom.config import (
     DEFAULT_GCP_PROJECT_ID,
     atomic_write_json,
@@ -192,7 +196,7 @@ def _build_default_drive_client(env: Mapping[str, str]) -> Any:
 
     cfg = resolve_platodoom_config(env=dict(env))
     auth_mgr = FilmsAuthManager(config=cfg, env=env)
-    return FilmsDriveClient(auth_manager=auth_mgr, config=cfg, env=env)
+    return FilmsDriveClient(auth_manager=auth_mgr, env=env)
 
 
 def _map_drive_rel_path_to_canonical_gcs(
