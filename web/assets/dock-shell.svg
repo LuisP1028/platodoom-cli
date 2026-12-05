@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 92" preserveAspectRatio="none" fill="none">
+  <defs>
+    <linearGradient id="dockMetal" x1="210" y1="6" x2="210" y2="92" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8A989C"/>
+      <stop offset="18%" stop-color="#5B676C"/>
+      <stop offset="56%" stop-color="#353E43"/>
+      <stop offset="100%" stop-color="#191F22"/>
+    </linearGradient>
+    <linearGradient id="dockBevel" x1="210" y1="6" x2="210" y2="92" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#C8D6DA" stop-opacity="0.75"/>
+      <stop offset="50%" stop-color="#606E73" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#0B0F11" stop-opacity="0.9"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Sculpted asymmetrical Y2K Headspace silhouette -->
+  <path d="M0 32 C22 14 54 14 88 22 C116 28 134 24 156 13 C176 3 244 3 264 13 C286 24 304 28 332 22 C366 14 398 14 420 32 L420 92 L0 92 Z" fill="url(#dockMetal)"/>
+  <!-- Outer metallic rim stroke -->
+  <path d="M1 32.5 C22 14.5 54 14.5 88 22.5 C116 28.5 134 24.5 156 13.5 C176 3.5 244 3.5 264 13.5 C286 24.5 304 28.5 332 22.5 C366 14.5 398 14.5 419 32.5" stroke="url(#dockBevel)" stroke-width="2"/>
+
+  <!-- Recessed inner chassis seam -->
+  <path d="M8 38 C28 24 56 23 90 30 C118 36 136 32 160 22 C178 14 242 14 260 22 C284 32 302 36 330 30 C364 23 392 24 412 38 L412 86 L8 86 Z" stroke="#141A1D" stroke-width="1.6" stroke-opacity="0.85"/>
+  <path d="M9 39.2 C28 25.2 56 24.2 90 31.2 C118 37.2 136 33.2 160 23.2 C178 15.2 242 15.2 260 23.2 C284 33.2 302 37.2 330 31.2 C364 24.2 392 25.2 411 39.2" stroke="#9DB0B5" stroke-width="0.9" stroke-opacity="0.35"/>
+
+  <!-- Left & right vertical hardware louver ribs -->
+  <g fill="#12181B" stroke="#758489" stroke-opacity="0.25" stroke-width="0.7">
+    <rect x="20" y="72" width="3.5" height="14" rx="1.5"/>
+    <rect x="28" y="72" width="3.5" height="14" rx="1.5"/>
+    <rect x="36" y="72" width="3.5" height="14" rx="1.5"/>
+    <rect x="44" y="72" width="3.5" height="14" rx="1.5"/>
+    <rect x="372.5" y="72" width="3.5" height="14" rx="1.5"/>
+    <rect x="380.5" y="72" width="3.5" height="14" rx="1.5"/>
+    <rect x="388.5" y="72" width="3.5" height="14" rx="1.5"/>
+    <rect x="396.5" y="72" width="3.5" height="14" rx="1.5"/>
+  </g>
+
+  <!-- Corner hardware rivets -->
+  <g>
+    <circle cx="15" cy="40" r="3" fill="#232C30" stroke="#99AAB0" stroke-opacity="0.45" stroke-width="0.8"/>
+    <circle cx="405" cy="40" r="3" fill="#232C30" stroke="#99AAB0" stroke-opacity="0.45" stroke-width="0.8"/>
+    <circle cx="144" cy="28" r="2.3" fill="#20282C" stroke="#8EA0A6" stroke-opacity="0.4" stroke-width="0.7"/>
+    <circle cx="276" cy="28" r="2.3" fill="#20282C" stroke="#8EA0A6" stroke-opacity="0.4" stroke-width="0.7"/>
+  </g>
+
+  <!-- Subtle crimson graffiti tag on bottom-right pewter bevel -->
+  <path d="M312 80 C324 73 332 86 340 77 C348 70 354 84 362 76 M326 82 L326 90 M349 80 L349 90" stroke="#A61926" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" opacity="0.82"/>
+</svg>

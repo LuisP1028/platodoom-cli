@@ -1,0 +1,113 @@
+name: Deploy PLATODOOM Public Web App (GitHub Pages)
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'web/**'
+      - '.github/workflows/deploy-web.yml'
+  workflow_dispatch:
+    inputs:
+      gcs_bucket:
+        description: 'Optional public GCS bucket name override (non-secret)'
+        required: false
+        type: string
+      api_base_url:
+        description: 'Optional public Cloudflare Tunnel HTTPS API base URL (non-secret)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages-web-deploy
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Inject optional non-secret public endpoints into web/index.html
+        env:
+          PUBLIC_GCS_BUCKET: ${{ inputs.gcs_bucket || vars.PLATODOOM_GCS_BUCKET || '' }}
+          PUBLIC_API_BASE_URL: ${{ inputs.api_base_url || vars.PLATODOOM_WEB_API_URL || '' }}
+        run: |
+          python3 - <<'PY'
+          import html, os, re
+          from pathlib import Path
+
+          index_path = Path("web/index.html")
+          content = index_path.read_text(encoding="utf-8")
+
+          bucket = os.environ.get("PUBLIC_GCS_BUCKET", "").strip()
+          api_url = os.environ.get("PUBLIC_API_BASE_URL", "").strip().rstrip("/")
+
+          if bucket:
+              content = re.sub(
+                  r'(<meta\s+name="platodoom-gcs-bucket"\s+content=")[^"]*(")',
+                  lambda m: f'{m.group(1)}{html.escape(bucket, quote=True)}{m.group(2)}',
+                  content,
+              )
+          if api_url:
+              content = re.sub(
+                  r'(<meta\s+name="platodoom-api-base"\s+content=")[^"]*(")',
+                  lambda m: f'{m.group(1)}{html.escape(api_url, quote=True)}{m.group(2)}',
+                  content,
+              )
+
+          index_path.write_text(content, encoding="utf-8")
+          print(f"Configured public endpoints: bucket={bucket or '(default)'}, api={api_url or '(default)'}")
+          PY
+
+      - name: Verify zero secrets in static web/ bundle
+        run: |
+          python3 - <<'PY'
+          import re, sys
+          from pathlib import Path
+
+          patterns = [
+              ("Google API Key", re.compile(r"AIza[0-9A-Za-z\-_]{35}")),
+              ("Private Key PEM", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+              ("GCP Service Account JSON", re.compile(r'"type"\s*:\s*"service_account"')),
+              ("Bearer Secret Token", re.compile(r"Bearer\s+[A-Za-z0-9._\-]{24,}")),
+          ]
+          violations = []
+          for p in Path("web").rglob("*"):
+              if not p.is_file():
+                  continue
+              if p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".mp4", ".mov", ".woff2"}:
+                  continue
+              text = p.read_text(encoding="utf-8", errors="ignore")
+              for label, rx in patterns:
+                  if rx.search(text):
+                      violations.append(f"{p}: matched {label}")
+
+          if violations:
+              print("FATAL: Secret pattern detected in static web/ bundle:", file=sys.stderr)
+              for v in violations:
+                  print("  -", v, file=sys.stderr)
+              sys.exit(1)
+          print("Zero-secret static bundle audit PASSED.")
+          PY
+
+      - name: Setup GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload static web/ artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: web
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
