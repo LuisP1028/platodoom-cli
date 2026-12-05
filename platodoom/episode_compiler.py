@@ -85,7 +85,7 @@ from platodoom.films import FilmsError, FilmsValidationError
 # ---------------------------------------------------------------------------
 # Public Constants, Prompt-Refiner System Prompt & JSON Schemas
 # ---------------------------------------------------------------------------
-COMPILER_BACKENDS: Tuple[str, ...] = ("agy-local", "qwen3.8-27b")
+COMPILER_BACKENDS: Tuple[str, ...] = ("agy-local", "qwen3.8-27b", "gemini")
 DEFAULT_AGY_COMPILER_MODEL: str = "gemini-4-hydrogen-high"
 DEFAULT_AGY_COMPILER_EFFORT: str = "high"
 FULL_COMPILE_TIMEOUT_SEC: float = 95.0
@@ -250,6 +250,17 @@ def get_compiler_capabilities(*, env: Optional[Mapping[str, str]] = None) -> Dic
     eff_env = dict(env) if env is not None else dict(os.environ)
     agy_bin = _resolve_agy_binary(eff_env)
     warm_qwen = probe_warm_qwen_endpoint(env=eff_env, timeout_sec=0.45)
+    gemini_key_present = bool(
+        str(eff_env.get("PLATODOOM_GEMINI_API_KEY") or eff_env.get("GEMINI_API_KEY") or "").strip()
+    )
+    if not gemini_key_present:
+        try:
+            from platodoom.config import load_user_config
+
+            cfg = load_user_config(env=eff_env)
+            gemini_key_present = bool(str((cfg.get("films") or {}).get("gemini_api_key") or "").strip())
+        except Exception:
+            gemini_key_present = False
 
     return {
         "default_backend": "agy-local",
@@ -259,6 +270,11 @@ def get_compiler_capabilities(*, env: Optional[Mapping[str, str]] = None) -> Dic
                 "agy_bin_found": bool(agy_bin),
                 "requires_colab_gpu": False,
                 "label": "Local Headless agy",
+            },
+            "gemini": {
+                "available": gemini_key_present,
+                "requires_colab_gpu": False,
+                "label": "Gemini API (Direct · Zero agy)",
             },
             "qwen3.8-27b": {
                 "available": warm_qwen is not None,
@@ -2508,6 +2524,17 @@ def compile_episode_prompts(
                 env=env,
                 agy_bin=agy_bin,
             )
+    elif backend == "gemini":
+        from platodoom.gemini_compiler import invoke_gemini_structured_json
+
+        raw_payload, elapsed_ms = invoke_gemini_structured_json(
+            system_prompt=MINIMAX_H3_REF2VA_SYSTEM_PROMPT,
+            user_prompt=prompt_text,
+            response_schema=EPISODE_COMPILE_JSON_SCHEMA,
+            timeout_sec=min(45.0, float(request.get("timeout_sec") or 45.0)),
+            env=env,
+            genai_client_fn=request.get("genai_client_fn") if callable(request.get("genai_client_fn")) else None,
+        )
     else:
         raw_payload, elapsed_ms = _compile_via_warm_qwen(
             prompt=prompt_text,
@@ -2700,6 +2727,17 @@ def reroll_single_clip(
                     env=env,
                     agy_bin=agy_bin,
                 )
+        elif backend == "gemini":
+            from platodoom.gemini_compiler import invoke_gemini_structured_json
+
+            raw_payload, elapsed_ms = invoke_gemini_structured_json(
+                system_prompt=MINIMAX_H3_REF2VA_SYSTEM_PROMPT,
+                user_prompt=reroll_prompt,
+                response_schema=CLIP_REROLL_JSON_SCHEMA,
+                timeout_sec=min(45.0, float(request.get("timeout_sec") or 45.0)),
+                env=env,
+                genai_client_fn=request.get("genai_client_fn") if callable(request.get("genai_client_fn")) else None,
+            )
         else:
             raw_payload, elapsed_ms = _compile_via_warm_qwen(
                 prompt=reroll_prompt,
@@ -2950,6 +2988,8 @@ def compile_single_custom_clip(
     env: Optional[Mapping[str, str]] = None,
     agy_runner_fn: Optional[Callable[..., Any]] = None,
     qwen_client_fn: Optional[Callable[..., Any]] = None,
+    genai_client_fn: Optional[Callable[..., Any]] = None,
+    config: Optional[Mapping[str, Any]] = None,
     channel_manifest: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
@@ -3184,6 +3224,18 @@ def compile_single_custom_clip(
                 env=eff_env,
                 agy_bin=pf["agy_bin"],
             )
+    elif backend == "gemini":
+        from platodoom.gemini_compiler import invoke_gemini_structured_json
+
+        raw_payload, elapsed_ms = invoke_gemini_structured_json(
+            system_prompt=MINIMAX_H3_REF2VA_SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+            response_schema=SINGLE_CLIP_COMPILE_JSON_SCHEMA,
+            timeout_sec=min(45.0, float(timeout_sec or 45.0)),
+            config=config,
+            env=eff_env,
+            genai_client_fn=genai_client_fn,
+        )
     else:
         raw_payload, elapsed_ms = _compile_via_warm_qwen(
             prompt=user_prompt,

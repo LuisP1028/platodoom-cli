@@ -1116,8 +1116,11 @@ def compile_character_swap_prompt(
     request: Mapping[str, Any],
     *,
     env: Optional[Mapping[str, str]] = None,
+    config: Optional[Mapping[str, Any]] = None,
+    timeout_sec: Optional[float] = None,
     agy_runner_fn: Optional[Callable[..., Any]] = None,
     qwen_client_fn: Optional[Callable[..., Any]] = None,
+    genai_client_fn: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
     """
     Compiles a Character Swap prompt in either `true_replace` (default: 1-2 direct sentences +
@@ -1148,10 +1151,10 @@ def compile_character_swap_prompt(
     else:
         refiner_on = True
     backend = str(request.get("backend") or request.get("compiler_backend") or "agy-local").strip().lower()
-    if backend not in ("agy-local", "qwen3.8-27b"):
+    if backend not in ("agy-local", "qwen3.8-27b", "gemini"):
         raise FilmsValidationError(
             "INVALID_COMPILER_BACKEND",
-            f"Unsupported compiler backend '{backend}'. Choose 'agy-local' or 'qwen3.8-27b'.",
+            f"Unsupported compiler backend '{backend}'. Choose 'agy-local', 'gemini', or 'qwen3.8-27b'.",
             status_code=400,
         )
 
@@ -1257,6 +1260,22 @@ def compile_character_swap_prompt(
             env=swap_agy_env,
             subprocess_fn=agy_runner_fn,
             agy_bin=agy_bin,
+        )
+    elif backend == "gemini":
+        from platodoom.gemini_compiler import invoke_gemini_structured_json
+
+        eff_gemini_timeout = min(
+            45.0,
+            float(timeout_sec if timeout_sec is not None else (request.get("timeout_sec") or 45.0)),
+        )
+        payload, latency_ms = invoke_gemini_structured_json(
+            system_prompt=system_prompt,
+            user_prompt=qwen_user_prompt,
+            response_schema=compile_schema,
+            timeout_sec=eff_gemini_timeout,
+            config=config,
+            env=eff_env,
+            genai_client_fn=genai_client_fn,
         )
     else:
         warm = (

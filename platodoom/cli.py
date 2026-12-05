@@ -714,7 +714,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--local-source-dir", type=str, default=None, help="Optional local model directory for cache-model")
     parser.add_argument("--port", type=int, default=0, help="Explicit loopback port for `platodoom films` (default: 0 = automatic ephemeral port)")
     parser.add_argument("--no-open", action="store_true", help="Do not automatically open the system browser for `platodoom films`")
-    parser.add_argument("positional", nargs="*", help="Subcommand (auth, films, models, config, init, sessions, history, swarm, cache-model, standby, watchdog) and arguments")
+    parser.add_argument("positional", nargs="*", help="Subcommand (auth, films, batch, models, config, init, sessions, history, swarm, cache-model, standby, watchdog) and arguments")
     return parser
 
 
@@ -738,6 +738,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         from platodoom.films import run_films_cli
 
         return run_films_cli(raw_argv[1:])
+
+    if raw_argv and raw_argv[0].lower() in ("batch", "batch-run"):
+        from platodoom.batch_orchestrator import run_batch_cli
+
+        tail = list(raw_argv[1:])
+        if raw_argv[0].lower() == "batch-run" and (not tail or tail[0].startswith("-")):
+            tail = ["run", *tail]
+        return run_batch_cli(tail)
 
     if raw_argv and raw_argv[0].lower() == "watchdog":
         rest_args = raw_argv[1:]
@@ -798,6 +806,18 @@ def main(argv: Optional[List[str]] = None) -> int:
             no_open=bool(args.no_open),
             as_json=bool(args.json),
         )
+
+    if subcmd in ("batch", "batch-run"):
+        from platodoom.batch_orchestrator import run_batch_cli
+
+        batch_argv = list(pos[1:])
+        if subcmd == "batch-run" and not batch_argv:
+            batch_argv = ["run"]
+        if args.dry_run and "--dry-run" not in batch_argv:
+            batch_argv.append("--dry-run")
+        if args.json and "--json" not in batch_argv:
+            batch_argv.append("--json")
+        return run_batch_cli(batch_argv)
 
     if subcmd == "models":
         return _cmd_models(as_json=args.json, tier_filter=args.tier, show_stacks=args.stacks)

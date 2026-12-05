@@ -1,0 +1,10 @@
+bin/platodoom.mjs
+package.json
+platodoom/batch_orchestrator.py
+platodoom/bundle.py
+platodoom/cli.py
+platodoom/films.py
+platodoom/films_colab.py
+scripts/batch_cron_orchestrator.py
+tests/test_batch_architecture_and_ui.py
+handoff/20261204T232705-789-ylm1/architecture-implementer.txt
