@@ -1,0 +1,8 @@
+wayfinder/20261205T005125-926-f9wu/visual-taste-direction.md
+assets/20261205T005125-926-f9wu/visual-planner-column-rail.svg
+assets/20261205T005125-926-f9wu/visual-planner-create-lintel.svg
+assets/20261205T005125-926-f9wu/visual-planner-dock-shell.svg
+assets/20261205T005125-926-f9wu/visual-planner-pediment-header.svg
+assets/20261205T005125-926-f9wu/visual-planner-pewter-grain.webp
+assets/20261205T005125-926-f9wu/visual-planner-stone-patina.webp
+assets/20261205T005125-926-f9wu/visual-planner-temple-backdrop.webp
