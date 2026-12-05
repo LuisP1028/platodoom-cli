@@ -714,7 +714,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--local-source-dir", type=str, default=None, help="Optional local model directory for cache-model")
     parser.add_argument("--port", type=int, default=0, help="Explicit loopback port for `platodoom films` (default: 0 = automatic ephemeral port)")
     parser.add_argument("--no-open", action="store_true", help="Do not automatically open the system browser for `platodoom films`")
-    parser.add_argument("positional", nargs="*", help="Subcommand (auth, films, batch, models, config, init, sessions, history, swarm, cache-model, standby, watchdog) and arguments")
+    parser.add_argument("positional", nargs="*", help="Subcommand (auth, films, web-api, batch, models, config, init, sessions, history, swarm, cache-model, standby, watchdog) and arguments")
     return parser
 
 
@@ -738,6 +738,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         from platodoom.films import run_films_cli
 
         return run_films_cli(raw_argv[1:])
+
+    if raw_argv and raw_argv[0].lower() in ("web-api", "web_api"):
+        from platodoom.web_api import run_web_api_cli
+
+        return run_web_api_cli(raw_argv[1:])
 
     if raw_argv and raw_argv[0].lower() in ("batch", "batch-run"):
         from platodoom.batch_orchestrator import run_batch_cli
@@ -806,6 +811,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             no_open=bool(args.no_open),
             as_json=bool(args.json),
         )
+
+    if subcmd in ("web-api", "web_api"):
+        from platodoom.web_api import run_web_api_cli
+
+        web_argv = list(pos[1:])
+        if args.port and "--port" not in web_argv:
+            web_argv.extend(["--port", str(args.port)])
+        if args.json and "--json" not in web_argv:
+            web_argv.append("--json")
+        return run_web_api_cli(web_argv)
 
     if subcmd in ("batch", "batch-run"):
         from platodoom.batch_orchestrator import run_batch_cli

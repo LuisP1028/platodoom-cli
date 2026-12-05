@@ -305,7 +305,8 @@ def invoke_gemini_structured_json(
                 except ImportError:
                     has_sdk = False
 
-                if has_sdk:
+                default_rest_base = "https://generativelanguage.googleapis.com/v1beta/models"
+                if has_sdk and GEMINI_REST_API_BASE == default_rest_base:
                     client = genai.Client(api_key=resolved_key, vertexai=False)
                     timeout_ms = max(1000, int(min(HARD_COMPILE_TIMEOUT_SEC, remaining_sec) * 1000))
                     cfg_kwargs: Dict[str, Any] = {

@@ -45,6 +45,7 @@ const RUNTIME_BUNDLE_MANIFEST = [
   "platodoom/swarm.py",
   "platodoom/tools.py",
   "platodoom/watermark.py",
+  "platodoom/web_api.py",
   "platodoom/assets/platodoom_logo.png",
   "platodoom/assets/platodoom_utf8_blocks_truecolor.ansi",
   "curation/__init__.py",
@@ -64,6 +65,11 @@ const RUNTIME_BUNDLE_MANIFEST = [
   "scripts/overnight_pipeline_watchdog.py",
   "scripts/provision_colab_serving.py",
   "scripts/qwen_worktree_agent.py",
+  "scripts/web_api_server.py",
+  "server/__init__.py",
+  "server/app.py",
+  "server/cloudflare_tunnel.py",
+  "server/seed_starter_assets.py",
 ];
 
 const SYNTHETIC_INITS = {
@@ -142,7 +148,13 @@ function bootstrapLocalPlatodoomRuntime(cwd, sourceRoot) {
         writeFileSync(dstFp, SYNTHETIC_INITS[rel], "utf8");
       }
     }
-    for (const execRel of ["bin/platodoom.mjs", "platodoom/cli.py", "scripts/batch_cron_orchestrator.py"]) {
+    for (const execRel of [
+      "bin/platodoom.mjs",
+      "platodoom/cli.py",
+      "scripts/batch_cron_orchestrator.py",
+      "scripts/web_api_server.py",
+      "server/app.py",
+    ]) {
       const execFp = join(runtimeDir, execRel);
       if (existsSync(execFp)) {
         try {

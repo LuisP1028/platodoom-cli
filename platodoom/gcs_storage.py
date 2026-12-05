@@ -1173,16 +1173,116 @@ class FilmsGCSStore:
                 "message": exc.message,
             }
 
+    def ensure_public_read_iam(self) -> Dict[str, Any]:
+        """
+        Ensures `allUsers` holds `roles/storage.objectViewer` on the bucket IAM policy so
+        `{Public TikTok-Style Website}` viewers stream `feeds/catalog.json`, `web_*.mp4`,
+        `poster_*.jpg`, and `refs/` directly from `https://storage.googleapis.com/<bucket>/`
+        with zero dependency on the SSH Server Mac's home internet upload bandwidth.
+        """
+        bucket = self.require_bucket()
+        b_enc = urllib.parse.quote(bucket, safe="")
+        b_url = f"{self.api_base}/b/{b_enc}"
+        iam_url = f"{b_url}/iam?optionsRequestedPolicyVersion=3"
+
+        _, _, policy_raw = self._gcs_request("GET", iam_url, timeout=15.0)
+        policy: Dict[str, Any] = copy.deepcopy(dict(policy_raw)) if isinstance(policy_raw, Mapping) else {}
+        bindings = list(policy.get("bindings") or [])
+
+        for b in bindings:
+            if (
+                isinstance(b, Mapping)
+                and str(b.get("role") or "") in ("roles/storage.objectViewer", "roles/storage.legacyObjectReader")
+                and not b.get("condition")
+                and "allUsers" in (b.get("members") or [])
+            ):
+                return {
+                    "ok": True,
+                    "configured": True,
+                    "already_public": True,
+                    "bucket": bucket,
+                    "role": str(b.get("role")),
+                }
+
+        # Clear bucket-level publicAccessPrevention=="enforced" if set before applying IAM policy
+        try:
+            _, _, b_meta = self._gcs_request("GET", b_url, timeout=12.0)
+            iam_cfg = (b_meta.get("iamConfiguration") if isinstance(b_meta, Mapping) else None) or {}
+            if isinstance(iam_cfg, Mapping) and str(iam_cfg.get("publicAccessPrevention") or "").lower() == "enforced":
+                patch_pap = json.dumps(
+                    {"iamConfiguration": {"publicAccessPrevention": "inherited"}}
+                ).encode("utf-8")
+                self._gcs_request(
+                    "PATCH",
+                    b_url,
+                    data=patch_pap,
+                    headers={"Content-Type": "application/json"},
+                    timeout=15.0,
+                )
+        except GCSStorageError:
+            pass
+
+        updated_bindings: List[Dict[str, Any]] = []
+        attached = False
+        for b in bindings:
+            if not isinstance(b, Mapping):
+                continue
+            b_copy = copy.deepcopy(dict(b))
+            if b_copy.get("role") == "roles/storage.objectViewer" and not b_copy.get("condition") and not attached:
+                members = list(b_copy.get("members") or [])
+                if "allUsers" not in members:
+                    members.append("allUsers")
+                b_copy["members"] = members
+                attached = True
+            updated_bindings.append(b_copy)
+
+        if not attached:
+            updated_bindings.append(
+                {
+                    "role": "roles/storage.objectViewer",
+                    "members": ["allUsers"],
+                }
+            )
+
+        put_payload: Dict[str, Any] = {
+            **policy,
+            "bindings": updated_bindings,
+        }
+        put_payload.setdefault("version", int(policy.get("version") or 1))
+        _, _, saved_policy = self._gcs_request(
+            "PUT",
+            f"{b_url}/iam",
+            data=json.dumps(put_payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            timeout=15.0,
+        )
+        saved_bindings = (saved_policy.get("bindings") if isinstance(saved_policy, Mapping) else None) or updated_bindings
+        verified = any(
+            isinstance(b, Mapping)
+            and str(b.get("role") or "") == "roles/storage.objectViewer"
+            and "allUsers" in (b.get("members") or [])
+            for b in saved_bindings
+        )
+        return {
+            "ok": verified,
+            "configured": verified,
+            "already_public": False,
+            "bucket": bucket,
+            "role": "roles/storage.objectViewer",
+        }
+
     def initialize_bucket_backbone(
         self,
         *,
         logo_local_path: Optional[Path] = None,
         configure_cors: bool = True,
+        ensure_public_read: bool = False,
     ) -> Dict[str, Any]:
         """
         Verifies bucket existence & access in `project_id`, configures browser CORS for HTML5 byte-range
-        media streaming, ensures `studio_assets/platodoom_logo.png` is uploaded, and initializes an
-        empty `feeds/catalog.json` (`ifGenerationMatch=0`) if absent.
+        media streaming, optionally binds public-read IAM (`allUsers` `objectViewer`), ensures
+        `studio_assets/platodoom_logo.png` is uploaded, and initializes an empty `feeds/catalog.json`
+        (`ifGenerationMatch=0`) if absent.
         """
         bucket = self.require_bucket()
         b_url = f"{self.api_base}/b/{urllib.parse.quote(bucket, safe='')}"
@@ -1275,7 +1375,11 @@ class FilmsGCSStore:
                 if exc.status_code != 412:
                     raise
 
-        return {
+        public_read_iam: Optional[Dict[str, Any]] = None
+        if ensure_public_read:
+            public_read_iam = self.ensure_public_read_iam()
+
+        result: Dict[str, Any] = {
             "ok": True,
             "bucket": bucket,
             "gcs_uri": f"gs://{bucket}/",
@@ -1287,6 +1391,10 @@ class FilmsGCSStore:
             "catalog_object_path": CATALOG_OBJECT_PATH,
             "catalog_initialized": catalog_created or (existing_cat is not None),
         }
+        if public_read_iam is not None:
+            result["public_read_configured"] = bool(public_read_iam.get("configured"))
+            result["public_read_iam"] = public_read_iam
+        return result
 
     def head_object(self, object_path: str) -> Optional[Dict[str, Any]]:
         """Fetches GCS object metadata (`generation`, `size`, `md5_hash`, `crc32c`, `etag`), or `None` on 404."""
