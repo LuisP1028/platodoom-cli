@@ -1,0 +1,71 @@
+/* PLATODOOM Spec 005 — Design System Tokens
+ * Y2K Media-Deck Hardware (Winamp / Headspace) x Graffiti-Tagged Greco-Roman Ruins
+ */
+
+:root {
+  /* Nocturnal Forest & Moonlight Mist */
+  --pd-abyss: #070d10;
+  --pd-void: #0d181c;
+  --pd-mist-dark: #172c33;
+  --pd-mist-mid: #284954;
+  --pd-mist-glow: #3a6470;
+
+  /* Weathered Greco-Roman Stone & Olive Moss */
+  --pd-stone-dark: #252e2f;
+  --pd-stone-mid: #3e4c4e;
+  --pd-stone-light: #6b7b78;
+  --pd-stone-rim: #9ba8a2;
+  --pd-moss: #4b5f35;
+  --pd-moss-bright: #657d46;
+
+  /* Y2K Brushed Pewter Hardware */
+  --pd-pewter-hi: #94a3a8;
+  --pd-pewter-mid: #576469;
+  --pd-pewter-lo: #2c3438;
+  --pd-pewter-shadow: #14191c;
+
+  /* Arterial Crimson & Graffiti Accents */
+  --pd-crimson-dark: #4c0b13;
+  --pd-crimson: #6e0f1a;
+  --pd-crimson-bright: #9e1b2a;
+  --pd-spray-red: #c92832;
+  --pd-cobalt: #2658b8;
+
+  /* Phosphor Cyan LCD & Active LEDs */
+  --pd-cyan: #7bd8e6;
+  --pd-cyan-hot: #b8f5ff;
+  --pd-cyan-glow: rgba(94, 224, 245, 0.72);
+  --pd-lcd-bg: #060e12;
+  --pd-amber: #f2b84b;
+  --pd-amber-bg: #261607;
+
+  /* Typography (Google Fonts swap + fast local fallbacks) */
+  --font-arch: 'Cinzel', Georgia, 'Times New Roman', serif;
+  --font-ui: 'Chakra Petch', system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-lcd: 'Share Tech Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Hardware Surfaces & Bevels */
+  --bevel-raised:
+    inset 0 1px 1px rgba(255, 255, 255, 0.45),
+    inset 0 -2px 3px rgba(6, 10, 12, 0.72),
+    0 3px 6px rgba(0, 0, 0, 0.65);
+  --bevel-recessed:
+    inset 0 2px 6px rgba(0, 0, 0, 0.88),
+    inset 0 -1px 0 rgba(168, 194, 200, 0.16);
+  --cyan-pod-shadow:
+    inset 0 1px 1px rgba(255, 255, 255, 0.85),
+    inset 0 -2px 4px rgba(10, 82, 98, 0.65),
+    0 0 16px rgba(94, 224, 245, 0.66),
+    0 2px 6px rgba(0, 0, 0, 0.7);
+  --crimson-pod-shadow:
+    inset 0 1px 1px rgba(255, 198, 205, 0.42),
+    inset 0 -2px 5px rgba(34, 3, 7, 0.88),
+    0 0 14px rgba(158, 27, 42, 0.56),
+    0 4px 8px rgba(0, 0, 0, 0.78);
+
+  /* Shell Geometry */
+  --dock-h: 80px;
+  --rail-w: 20px;
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+}

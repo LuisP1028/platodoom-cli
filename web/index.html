@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#070d10" />
+  <meta name="description" content="PLATODOOM — Public vertical video showcase, channel cartridges, and instant AI scene & character-swap creation deck." />
+  <!-- Zero-secret public endpoints (can be overridden by deployment or query params ?bucket=...&api=...) -->
+  <meta name="platodoom-gcs-bucket" content="platodoom-films-media" />
+  <meta name="platodoom-gcs-host" content="https://storage.googleapis.com" />
+  <meta name="platodoom-api-base" content="" />
+  <title>PLATODOOM // Vertical Video Showcase & Creation Deck</title>
+  <link rel="icon" type="image/png" href="./assets/platodoom_logo.png" />
+
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    rel="stylesheet"
+    href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@600;700&family=Cinzel:wght@700;800&family=Share+Tech+Mono&display=swap"
+  />
+
+  <link rel="stylesheet" href="./css/tokens.css" />
+  <link rel="stylesheet" href="./css/shell.css" />
+  <link rel="stylesheet" href="./css/feed.css" />
+  <link rel="stylesheet" href="./css/create.css" />
+  <link rel="stylesheet" href="./css/channels.css" />
+</head>
+<body>
+  <div class="theater-root">
+    <main class="deck-shell" id="deck-shell" aria-label="PLATODOOM Media Deck">
+      <!-- Global LCD Toast -->
+      <div class="lcd-toast" id="lcd-toast" role="status" aria-live="polite"></div>
+
+      <!-- Initial Boot Splash -->
+      <div class="splash-overlay" id="splash-overlay" aria-label="Loading PLATODOOM">
+        <img
+          src="./assets/platodoom_logo.png"
+          alt="PLATODOOM"
+          class="splash-logo"
+          width="944"
+          height="355"
+        />
+        <div class="splash-lcd" id="splash-lcd">SYNCING CLOUD FEED CATALOG...</div>
+      </div>
+
+      <!-- Primary View Stack -->
+      <div class="deck-views">
+        <!-- LEFT TAB: Random Feed -->
+        <section
+          class="deck-view"
+          id="view-feed"
+          data-view="feed"
+          aria-label="Random Vertical Video Feed"
+        >
+          <div class="feed-stage" id="random-feed-stage"></div>
+        </section>
+
+        <!-- MIDDLE TAB: + Create Console -->
+        <section
+          class="deck-view"
+          id="view-create"
+          data-view="create"
+          aria-label="Create Custom Scene or Character Swap"
+          hidden
+        >
+          <header class="create-lintel" aria-hidden="true"></header>
+          <div class="temple-body-frame">
+            <div class="column-rail left" aria-hidden="true"></div>
+            <div class="temple-scroll-well" id="create-deck-root"></div>
+            <div class="column-rail right" aria-hidden="true"></div>
+          </div>
+        </section>
+
+        <!-- RIGHT TAB: Channels Directory & Dedicated Channel Feed -->
+        <section
+          class="deck-view"
+          id="view-channels"
+          data-view="channels"
+          aria-label="Channels Directory"
+          hidden
+        >
+          <!-- Directory Mode -->
+          <div id="channels-directory-panel" class="deck-view">
+            <header class="channels-pediment">
+              <img
+                src="./assets/platodoom_logo.png"
+                alt="PLATODOOM"
+                class="channels-pediment-logo"
+                width="944"
+                height="355"
+              />
+            </header>
+            <div class="temple-body-frame">
+              <div class="column-rail left" aria-hidden="true"></div>
+              <div class="temple-scroll-well" id="channels-directory-root"></div>
+              <div class="column-rail right" aria-hidden="true"></div>
+            </div>
+          </div>
+
+          <!-- Dedicated Channel Vertical Feed Mode -->
+          <div id="channel-feed-panel" class="deck-view" hidden>
+            <button
+              type="button"
+              class="back-channels-btn"
+              id="btn-back-channels"
+              aria-label="Back to Channels"
+            >
+              <span class="back-channels-dot" aria-hidden="true"></span>
+              <span>BACK TO CHANNELS</span>
+            </button>
+            <div class="feed-stage" id="channel-feed-stage"></div>
+          </div>
+        </section>
+      </div>
+
+      <!-- Persistent 3-Tab Sculpted Hardware Bottom Dock -->
+      <nav class="hw-dock" aria-label="Primary Navigation">
+        <button
+          type="button"
+          class="dock-btn is-active"
+          id="dock-btn-feed"
+          data-tab="feed"
+          aria-pressed="true"
+        >
+          FEED
+        </button>
+        <button
+          type="button"
+          class="dock-btn dock-btn-create"
+          id="dock-btn-create"
+          data-tab="create"
+          aria-pressed="false"
+        >
+          + CREATE
+        </button>
+        <button
+          type="button"
+          class="dock-btn"
+          id="dock-btn-channels"
+          data-tab="channels"
+          aria-pressed="false"
+        >
+          CHANNELS
+        </button>
+      </nav>
+    </main>
+  </div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>
