@@ -1658,3 +1658,1461 @@ def launch_swap_on_colab(
         "render_profile": rp,
         "autorun": get_episode_colab_autorun_status(),
     }
+
+
+# ---------------------------------------------------------------------------
+# Dedicated Warm FIFO Batch Notebook Staging, Receipt-First Selenium Monitor
+# & Smart Conditional Launcher (Strictly Isolated from Direct Studio Runs)
+# ---------------------------------------------------------------------------
+EPISODE_BATCH_NOTEBOOK_NAME: str = "MiniMax_H3_Episode_Batch.ipynb"
+EPISODE_BATCH_BACKING_NOTEBOOK: str = "notebooks/MiniMax_H3_Episode_Batch.ipynb"
+CHARACTER_SWAP_BATCH_NOTEBOOK_NAME: str = "MiniMax_H3_Character_Swap_Batch.ipynb"
+CHARACTER_SWAP_BATCH_BACKING_NOTEBOOK: str = "notebooks/MiniMax_H3_Character_Swap_Batch.ipynb"
+VALID_BATCH_QUEUE_KINDS: Tuple[str, ...] = ("episodes", "swap")
+
+BATCH_RECEIPT_SENTINEL_RE = re.compile(r"PLATODOOM_BATCH_RECEIPT_JSON:(\{[^\r\n]+\})")
+
+_BATCH_AUTORUN_LOCK = threading.Lock()
+_BATCH_CANCEL_EVENTS: Dict[str, threading.Event] = {}
+_BATCH_WORKER_THREADS: Dict[str, threading.Thread] = {}
+_BATCH_SEQUENCE_CANCEL_EVENT: Optional[threading.Event] = None
+_BATCH_SEQUENCE_THREAD: Optional[threading.Thread] = None
+
+
+def _new_batch_worker_slot(queue_kind: str) -> Dict[str, Any]:
+    nb_name = (
+        EPISODE_BATCH_NOTEBOOK_NAME
+        if queue_kind == "episodes"
+        else CHARACTER_SWAP_BATCH_NOTEBOOK_NAME
+    )
+    return {
+        "run_id": "",
+        "queue_kind": queue_kind,
+        "worker_id": "",
+        "active": False,
+        "state": "idle",
+        "mode": "",
+        "notebook_name": nb_name,
+        "colab_url": "",
+        "download_url": "",
+        "preload_turbo_lora": False,
+        "cell_current": 0,
+        "cell_total": 0,
+        "kernel_state": "",
+        "message": "Idle",
+        "error": None,
+        "error_code": None,
+        "output_tail": "",
+        "receipt": None,
+        "started_at": "",
+        "updated_at": "",
+        "finished_at": "",
+    }
+
+
+_BATCH_AUTORUN_STATE: Dict[str, Any] = {
+    "active": False,
+    "state": "idle",
+    "mode": "",
+    "noop": False,
+    "message": "Idle — click Open Batch in Colab or Auto-Run Batch to drain waiting FIFO queues.",
+    "last_demand_ms": 0.0,
+    "updated_at": "",
+    "workers": {
+        "episodes": _new_batch_worker_slot("episodes"),
+        "swap": _new_batch_worker_slot("swap"),
+    },
+}
+
+
+def _resolve_batch_colab_settings(
+    config: Optional[Mapping[str, Any]] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    eff_env = env if env is not None else os.environ
+    resolved_cfg: Mapping[str, Any] = {}
+    if isinstance(config, Mapping):
+        resolved_cfg = config
+    else:
+        try:
+            from platodoom.config import resolve_platodoom_config
+
+            resolved_cfg = resolve_platodoom_config(env=eff_env)
+        except Exception:
+            resolved_cfg = {}
+
+    colab_cfg = resolved_cfg.get("colab") if isinstance(resolved_cfg.get("colab"), Mapping) else {}
+    batch_cfg = resolved_cfg.get("batch") if isinstance(resolved_cfg.get("batch"), Mapping) else {}
+
+    def _int_opt(env_key: str, cfg_val: Any, default: int, minimum: int = 1) -> int:
+        raw = str(eff_env.get(env_key) or "").strip()
+        val = raw if raw else cfg_val
+        try:
+            return max(minimum, int(val))
+        except (TypeError, ValueError):
+            return default
+
+    def _float_opt(env_key: str, cfg_val: Any, default: float, minimum: float = 0.5) -> float:
+        raw = str(eff_env.get(env_key) or "").strip()
+        val = raw if raw else cfg_val
+        try:
+            return max(minimum, float(val))
+        except (TypeError, ValueError):
+            return default
+
+    return {
+        "lease_ttl_sec": _int_opt(
+            "PLATODOOM_BATCH_LEASE_TTL_SEC",
+            batch_cfg.get("lease_ttl_sec", batch_cfg.get("stale_lease_sec", 900)),
+            900,
+            minimum=60,
+        ),
+        "heartbeat_interval_sec": _int_opt(
+            "PLATODOOM_BATCH_HEARTBEAT_INTERVAL_SEC",
+            batch_cfg.get("heartbeat_interval_sec", 60),
+            60,
+            minimum=5,
+        ),
+        "session_soft_limit_sec": _int_opt(
+            "PLATODOOM_BATCH_SESSION_SOFT_LIMIT_SEC",
+            batch_cfg.get("session_soft_limit_sec", 36000),
+            36000,
+            minimum=60,
+        ),
+        "nvme_min_free_gb": _float_opt(
+            "PLATODOOM_BATCH_NVME_MIN_FREE_GB",
+            batch_cfg.get("nvme_min_free_gb", 15.0),
+            15.0,
+            minimum=1.0,
+        ),
+        "max_concurrent_sessions": _int_opt(
+            "PLATODOOM_COLAB_MAX_SESSIONS",
+            colab_cfg.get("max_concurrent_sessions", 3),
+            3,
+            minimum=1,
+        ),
+        "keepalive_interval_sec": _float_opt(
+            "PLATODOOM_COLAB_KEEPALIVE_SEC",
+            colab_cfg.get("keepalive_interval_sec", 20.0),
+            20.0,
+            minimum=5.0,
+        ),
+    }
+
+
+def _recompute_aggregate_batch_state_locked() -> None:
+    workers = _BATCH_AUTORUN_STATE["workers"]
+    ep_w = workers["episodes"]
+    sw_w = workers["swap"]
+    any_active = bool(ep_w.get("active") or sw_w.get("active"))
+    _BATCH_AUTORUN_STATE["active"] = any_active
+    _BATCH_AUTORUN_STATE["updated_at"] = _utc_now_iso()
+    if any_active:
+        active_labels = []
+        for qk in ("episodes", "swap"):
+            w = workers[qk]
+            if w.get("active"):
+                active_labels.append(f"{qk}: {w.get('message') or w.get('state')}")
+        _BATCH_AUTORUN_STATE["state"] = "running"
+        _BATCH_AUTORUN_STATE["noop"] = False
+        _BATCH_AUTORUN_STATE["message"] = " | ".join(active_labels)
+    else:
+        states = {str(ep_w.get("state") or "idle"), str(sw_w.get("state") or "idle")}
+        if "failed" in states:
+            _BATCH_AUTORUN_STATE["state"] = "failed"
+            errs = [
+                f"{qk}: {workers[qk].get('error') or workers[qk].get('message')}"
+                for qk in ("episodes", "swap")
+                if workers[qk].get("state") == "failed"
+            ]
+            if errs:
+                _BATCH_AUTORUN_STATE["message"] = " | ".join(errs)
+        elif "completed" in states:
+            _BATCH_AUTORUN_STATE["state"] = "completed"
+            done_msgs = [
+                f"{qk}: {workers[qk].get('message')}"
+                for qk in ("episodes", "swap")
+                if workers[qk].get("state") == "completed"
+            ]
+            if done_msgs:
+                _BATCH_AUTORUN_STATE["message"] = " | ".join(done_msgs)
+        elif "stopped" in states:
+            _BATCH_AUTORUN_STATE["state"] = "stopped"
+        elif "opened" in states:
+            _BATCH_AUTORUN_STATE["state"] = "opened"
+
+
+def get_batch_colab_autorun_status() -> Dict[str, Any]:
+    with _BATCH_AUTORUN_LOCK:
+        return copy.deepcopy(_BATCH_AUTORUN_STATE)
+
+
+def _update_batch_worker_state(queue_kind: str, run_id: str, **updates: Any) -> bool:
+    with _BATCH_AUTORUN_LOCK:
+        slot = _BATCH_AUTORUN_STATE["workers"].get(queue_kind)
+        if not isinstance(slot, dict):
+            return False
+        if run_id and slot.get("run_id") and slot.get("run_id") != run_id:
+            return False
+        slot.update(updates)
+        slot["updated_at"] = _utc_now_iso()
+        _recompute_aggregate_batch_state_locked()
+        return True
+
+
+def stop_batch_colab_autorun(
+    *,
+    queue_kind: Optional[str] = None,
+    wait_sec: float = 0.0,
+) -> Dict[str, Any]:
+    target_kinds: Tuple[str, ...]
+    if queue_kind and str(queue_kind).strip().lower() in VALID_BATCH_QUEUE_KINDS:
+        target_kinds = (str(queue_kind).strip().lower(),)
+    else:
+        target_kinds = VALID_BATCH_QUEUE_KINDS
+
+    threads_to_join = []
+    with _BATCH_AUTORUN_LOCK:
+        if len(target_kinds) == 2 and _BATCH_SEQUENCE_CANCEL_EVENT is not None:
+            _BATCH_SEQUENCE_CANCEL_EVENT.set()
+            if _BATCH_SEQUENCE_THREAD is not None:
+                threads_to_join.append(_BATCH_SEQUENCE_THREAD)
+        for qk in target_kinds:
+            ev = _BATCH_CANCEL_EVENTS.get(qk)
+            th = _BATCH_WORKER_THREADS.get(qk)
+            if ev is not None:
+                ev.set()
+            if th is not None:
+                threads_to_join.append(th)
+            slot = _BATCH_AUTORUN_STATE["workers"].get(qk)
+            if isinstance(slot, dict) and slot.get("active"):
+                slot["state"] = "stopping"
+                slot["message"] = f"Stopping {qk} batch Auto-Run and closing browser session..."
+                slot["updated_at"] = _utc_now_iso()
+        _recompute_aggregate_batch_state_locked()
+
+    if wait_sec > 0:
+        deadline = time.time() + float(wait_sec)
+        for th in threads_to_join:
+            rem = max(0.0, deadline - time.time())
+            if rem > 0 and th.is_alive():
+                th.join(timeout=rem)
+
+    return get_batch_colab_autorun_status()
+
+
+def build_configured_batch_notebook_dict(
+    *,
+    queue_kind: str,
+    gcs_bucket: str,
+    gcs_project_id: str = DEFAULT_GCS_PROJECT_ID,
+    worker_id: str,
+    preload_turbo_lora: bool = False,
+    lease_ttl_sec: int = 900,
+    heartbeat_interval_sec: int = 60,
+    session_soft_limit_sec: int = 36000,
+    nvme_min_free_gb: float = 15.0,
+    precision: str = "bf16",
+    repo_dir: Optional[Path | str] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Tuple[Dict[str, Any], str, str]:
+    """
+    Loads the dedicated warm FIFO Batch Colab notebook (`MiniMax_H3_Episode_Batch.ipynb`
+    or `MiniMax_H3_Character_Swap_Batch.ipynb`) and stamps operational `@param` fields
+    without mutating tracked disk templates or embedding credentials.
+
+    Returns `(notebook_dict, notebook_filename, template_path_str)`.
+    """
+    qkind = str(queue_kind or "").strip().lower()
+    if qkind not in VALID_BATCH_QUEUE_KINDS:
+        raise FilmsValidationError(
+            "INVALID_QUEUE_KIND",
+            f"Unsupported batch queue_kind '{queue_kind}'. Expected 'episodes' or 'swap'.",
+            status_code=400,
+        )
+    bucket = str(gcs_bucket or "").strip()
+    if not bucket:
+        raise FilmsValidationError(
+            "GCS_NOT_CONFIGURED",
+            "A configured GCS bucket is required to stage a FIFO Batch Colab notebook.",
+            status_code=400,
+        )
+    wid = str(worker_id or "").strip()
+    if not wid:
+        raise FilmsValidationError(
+            "MISSING_WORKER_ID",
+            "worker_id is required to configure a FIFO Batch Colab notebook.",
+            status_code=400,
+        )
+    project_id = str(gcs_project_id or DEFAULT_GCS_PROJECT_ID).strip() or DEFAULT_GCS_PROJECT_ID
+    prec = str(precision or "bf16").strip().lower()
+    if prec not in ("auto", "int8_convrot", "fp8_scaled", "bf16"):
+        raise FilmsValidationError(
+            "INVALID_PRECISION",
+            f"Unsupported precision '{precision}'. Allowed: auto, int8_convrot, fp8_scaled, bf16.",
+            status_code=400,
+        )
+
+    backing_nb = (
+        EPISODE_BATCH_BACKING_NOTEBOOK
+        if qkind == "episodes"
+        else CHARACTER_SWAP_BATCH_BACKING_NOTEBOOK
+    )
+    nb_name = (
+        EPISODE_BATCH_NOTEBOOK_NAME
+        if qkind == "episodes"
+        else CHARACTER_SWAP_BATCH_NOTEBOOK_NAME
+    )
+    template_path = _resolve_notebook_template_path(backing_nb, repo_dir=repo_dir, env=env)
+
+    try:
+        raw_nb = json.loads(template_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise FilmsError(
+            "NOTEBOOK_PARSE_ERROR",
+            f"Failed to parse tracked batch notebook template {template_path.name}: {exc}",
+            status_code=500,
+        ) from exc
+
+    if not isinstance(raw_nb, dict) or not isinstance(raw_nb.get("cells"), list):
+        raise FilmsError(
+            "NOTEBOOK_INVALID",
+            f"Batch notebook template {template_path.name} is missing a valid 'cells' array.",
+            status_code=500,
+        )
+
+    nb = copy.deepcopy(raw_nb)
+    nvme_gb = max(1.0, float(nvme_min_free_gb))
+    nvme_lit = f"{nvme_gb:.1f}"
+
+    replacements: Dict[str, str] = {
+        "GCS_BUCKET": json.dumps(bucket),
+        "GCS_PROJECT_ID": json.dumps(project_id),
+        "WORKER_ID": json.dumps(wid),
+        "PRELOAD_TURBO_LORA": "True" if bool(preload_turbo_lora) else "False",
+        "LEASE_TTL_SEC": str(max(60, int(lease_ttl_sec))),
+        "HEARTBEAT_INTERVAL_SEC": str(max(5, int(heartbeat_interval_sec))),
+        "SESSION_SOFT_LIMIT_SEC": str(max(60, int(session_soft_limit_sec))),
+        "NVME_MIN_FREE_GB": nvme_lit,
+        "PRECISION": json.dumps(prec),
+    }
+
+    stamped_keys: set[str] = set()
+    for cell in nb.get("cells") or []:
+        if not isinstance(cell, dict) or cell.get("cell_type") != "code":
+            continue
+        src = cell.get("source")
+        if isinstance(src, str):
+            lines = src.splitlines(keepends=True)
+            as_str = True
+        elif isinstance(src, list):
+            lines = list(src)
+            as_str = False
+        else:
+            continue
+
+        new_lines = []
+        for line in lines:
+            updated = str(line)
+            if "#@param" in updated:
+                for key, py_lit in replacements.items():
+                    cand, matched = _stamp_param_line(updated, key, py_lit)
+                    if matched:
+                        updated = cand
+                        stamped_keys.add(key)
+                        break
+            new_lines.append(updated)
+
+        cell["source"] = "".join(new_lines) if as_str else new_lines
+
+    required_keys = {
+        "GCS_BUCKET",
+        "GCS_PROJECT_ID",
+        "WORKER_ID",
+        "PRELOAD_TURBO_LORA",
+        "LEASE_TTL_SEC",
+        "HEARTBEAT_INTERVAL_SEC",
+        "SESSION_SOFT_LIMIT_SEC",
+        "NVME_MIN_FREE_GB",
+        "PRECISION",
+    }
+    missing_keys = sorted(required_keys - stamped_keys)
+    if missing_keys:
+        raise FilmsError(
+            "NOTEBOOK_STAMP_FAILED",
+            f"Tracked batch notebook '{nb_name}' is missing expected @param field(s): {', '.join(missing_keys)}.",
+            status_code=500,
+        )
+
+    _assert_notebook_has_no_hardcoded_secrets(nb, nb_name)
+    nb.setdefault("metadata", {}).setdefault("colab", {})["name"] = nb_name
+    return nb, nb_name, str(template_path)
+
+
+def resolve_staged_batch_notebook_path(
+    queue_kind: str,
+    worker_id: str,
+    notebook_name: str,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> Path:
+    """Resolves the canonical `0o600` local staged `.ipynb` path under `<PLATODOOM_HOME>/staged_notebooks/`."""
+    home = _resolve_platodoom_home(env=env)
+    safe_q = re.sub(r"[^a-zA-Z0-9_.-]+", "_", str(queue_kind or "episodes"))
+    safe_w = re.sub(r"[^a-zA-Z0-9_.-]+", "_", str(worker_id or "worker"))
+    safe_nb = re.sub(r"[^a-zA-Z0-9_.-]+", "_", Path(notebook_name or "batch.ipynb").name)
+    return (home / "staged_notebooks" / f"batch_{safe_q}_{safe_w}" / safe_nb).resolve()
+
+
+def _write_local_configured_batch_notebook(
+    notebook_obj: Mapping[str, Any],
+    *,
+    queue_kind: str,
+    worker_id: str,
+    notebook_name: str,
+    env: Optional[Mapping[str, str]] = None,
+) -> Path:
+    out_path = resolve_staged_batch_notebook_path(
+        queue_kind,
+        worker_id,
+        notebook_name,
+        env=env,
+    )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(str(out_path.parent.parent), 0o700)
+        os.chmod(str(out_path.parent), 0o700)
+    except OSError:
+        pass
+
+    payload = json.dumps(notebook_obj, indent=1, ensure_ascii=False)
+    tmp_path = out_path.parent / f".{out_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+        except (AttributeError, OSError):
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(str(tmp_path), str(out_path))
+        try:
+            os.chmod(str(out_path), 0o600)
+        except OSError:
+            pass
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+    return out_path
+
+
+def stage_batch_colab_notebook(
+    store: ChannelGCSStore,
+    queue_kind: str,
+    *,
+    preload_turbo_lora: bool = False,
+    worker_id: Optional[str] = None,
+    lease_ttl_sec: Optional[int] = None,
+    heartbeat_interval_sec: Optional[int] = None,
+    session_soft_limit_sec: Optional[int] = None,
+    nvme_min_free_gb: Optional[float] = None,
+    precision: str = "bf16",
+    config: Optional[Mapping[str, Any]] = None,
+    repo_dir: Optional[Path | str] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """
+    Stages `MiniMax_H3_Episode_Batch.ipynb` or `MiniMax_H3_Character_Swap_Batch.ipynb`
+    for FIFO queue draining with `0o600` local permissions, zero hardcoded secrets,
+    and idempotent `studio_assets/platodoom_logo.png` synchronization.
+    """
+    qkind = str(queue_kind or "").strip().lower()
+    if qkind not in VALID_BATCH_QUEUE_KINDS:
+        raise FilmsValidationError(
+            "INVALID_QUEUE_KIND",
+            f"Unsupported batch queue_kind '{queue_kind}'. Expected 'episodes' or 'swap'.",
+            status_code=400,
+        )
+    eff_env = dict(env) if env is not None else store._eff_env()
+    settings = _resolve_batch_colab_settings(config=config, env=eff_env)
+
+    gcs = store._gcs()
+    gcs_bucket = gcs.require_bucket()
+    gcs_project_id = str(getattr(gcs, "project_id", DEFAULT_GCS_PROJECT_ID) or DEFAULT_GCS_PROJECT_ID)
+
+    ts_slug = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    wid = str(worker_id or "").strip() or f"w_{qkind[:2]}_{ts_slug}_{secrets.token_hex(3)}"
+
+    eff_lease_ttl = int(lease_ttl_sec if lease_ttl_sec is not None else settings["lease_ttl_sec"])
+    eff_hb_sec = int(
+        heartbeat_interval_sec if heartbeat_interval_sec is not None else settings["heartbeat_interval_sec"]
+    )
+    eff_soft_sec = int(
+        session_soft_limit_sec if session_soft_limit_sec is not None else settings["session_soft_limit_sec"]
+    )
+    eff_nvme_gb = float(nvme_min_free_gb if nvme_min_free_gb is not None else settings["nvme_min_free_gb"])
+
+    nb_dict, nb_name, template_path = build_configured_batch_notebook_dict(
+        queue_kind=qkind,
+        gcs_bucket=gcs_bucket,
+        gcs_project_id=gcs_project_id,
+        worker_id=wid,
+        preload_turbo_lora=bool(preload_turbo_lora),
+        lease_ttl_sec=eff_lease_ttl,
+        heartbeat_interval_sec=eff_hb_sec,
+        session_soft_limit_sec=eff_soft_sec,
+        nvme_min_free_gb=eff_nvme_gb,
+        precision=precision,
+        repo_dir=repo_dir,
+        env=eff_env,
+    )
+
+    local_nb_path = _write_local_configured_batch_notebook(
+        nb_dict,
+        queue_kind=qkind,
+        worker_id=wid,
+        notebook_name=nb_name,
+        env=eff_env,
+    )
+
+    # Stored under `queue/<qkind>/staged/` so `delimiter="/"` hot queue scans ignore it cleanly.
+    nb_bytes = json.dumps(nb_dict, indent=1, ensure_ascii=False).encode("utf-8")
+    gcs_nb_path = f"queue/{qkind}/staged/{wid}/{nb_name}"
+    uploaded_nb = gcs.put_bytes(
+        gcs_nb_path,
+        nb_bytes,
+        content_type="application/x-ipynb+json",
+        conflict_policy="replace",
+    )
+
+    watermark_logo_synced = False
+    watermark_logo_sync_error: Optional[str] = None
+    try:
+        wm_sync = store.sync_watermark_logo_to_gcs(repo_dir=repo_dir, env=eff_env)
+        watermark_logo_synced = bool(wm_sync.get("synced"))
+    except Exception as exc:
+        watermark_logo_sync_error = str(exc)
+        print(
+            f"[platodoom] Warning: failed to sync watermark logo to GCS studio_assets/platodoom_logo.png: {exc}",
+            file=sys.stderr,
+        )
+
+    download_url = (
+        f"/api/batch/notebooks/{urllib.parse.quote(qkind, safe='')}"
+        f"/{urllib.parse.quote(wid, safe='')}"
+        f"/{urllib.parse.quote(nb_name, safe='')}"
+    )
+    backing_nb = (
+        EPISODE_BATCH_BACKING_NOTEBOOK
+        if qkind == "episodes"
+        else CHARACTER_SWAP_BATCH_BACKING_NOTEBOOK
+    )
+
+    return {
+        "ok": True,
+        "storage_backend": "gcs",
+        "queue_kind": qkind,
+        "worker_id": wid,
+        "gcs_bucket": gcs_bucket,
+        "gcs_project_id": gcs_project_id,
+        "preload_turbo_lora": bool(preload_turbo_lora),
+        "lease_ttl_sec": eff_lease_ttl,
+        "heartbeat_interval_sec": eff_hb_sec,
+        "session_soft_limit_sec": eff_soft_sec,
+        "nvme_min_free_gb": eff_nvme_gb,
+        "precision": precision,
+        "notebook_name": nb_name,
+        "backing_notebook": backing_nb,
+        "template_path": template_path,
+        "local_notebook_path": str(local_nb_path),
+        "gcs_notebook_object_path": gcs_nb_path,
+        "gcs_notebook_uri": str(uploaded_nb.get("gcs_uri") or f"gs://{gcs_bucket}/{gcs_nb_path}"),
+        "colab_url": COLAB_CREATE_UPLOAD_URL,
+        "download_url": download_url,
+        "web_view_link": store.gcs_console_object_url(gcs_nb_path),
+        "watermark_logo_synced": watermark_logo_synced,
+        "watermark_logo_sync_error": watermark_logo_sync_error,
+    }
+
+
+def parse_batch_receipt_from_output(combined_output: str) -> Optional[Dict[str, Any]]:
+    """
+    Extracts the structured JSON payload from `PLATODOOM_BATCH_RECEIPT_JSON:<json>`
+    emitted by a FIFO Batch Notebook immediately before `runtime.unassign()`.
+    """
+    if not combined_output:
+        return None
+    matches = BATCH_RECEIPT_SENTINEL_RE.findall(combined_output)
+    for raw_json in reversed(matches):
+        try:
+            parsed = json.loads(raw_json)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            continue
+    return None
+
+
+def run_selenium_colab_batch_worker(
+    run_id: str,
+    cancel_event: threading.Event,
+    staged: Mapping[str, Any],
+    *,
+    headless: bool = True,
+    repo_dir: Optional[Path | str] = None,
+    max_runtime_sec: float = 39600.0,
+    keepalive_interval_sec: float = 20.0,
+    state_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+) -> Dict[str, Any]:
+    """
+    Executes a staged FIFO Batch Notebook inside an isolated per-queue Chromium/Brave
+    Selenium session (`films_batch_<queue_kind>`) and monitors until `runtime.unassign()`
+    receipt completion, session error, or operator cancellation.
+
+    Root-Cause Unassign Handling:
+      Checks `combinedOutput` for `PLATODOOM_BATCH_RECEIPT_JSON:<json>` BEFORE evaluating
+      `dialogErrors` so Colab's `"Runtime disconnected"` modal triggered by
+      `google.colab.runtime.unassign()` is recognized deterministically as clean zero-idle
+      completion (`state="completed"`).
+    """
+    driver = None
+    qkind = str(staged.get("queue_kind") or "episodes").strip().lower()
+    worker_id = str(staged.get("worker_id") or "")
+    nb_name = str(staged.get("notebook_name") or EPISODE_BATCH_NOTEBOOK_NAME)
+    local_nb = Path(str(staged.get("local_notebook_path") or ""))
+    started_iso = _utc_now_iso()
+    run_started_mono = time.time()
+    observed_receipt: Optional[Dict[str, Any]] = None
+    receipt_first_seen_mono: Optional[float] = None
+    last_output_tail = ""
+    last_colab_url = str(staged.get("colab_url") or COLAB_CREATE_UPLOAD_URL)
+    final_state = "failed"
+
+    def _emit_state(**fields: Any) -> None:
+        _update_batch_worker_state(qkind, run_id, **fields)
+        if callable(state_callback):
+            try:
+                state_callback({"run_id": run_id, "queue_kind": qkind, "worker_id": worker_id, **fields})
+            except Exception:
+                pass
+
+    try:
+        from selenium import webdriver
+        from selenium.webdriver.chrome.service import Service as ChromeService
+
+        pcs = _import_provision_colab_helpers()
+        _emit_state(
+            active=True,
+            state="launching",
+            worker_id=worker_id,
+            notebook_name=nb_name,
+            message=f"Starting isolated Brave/Chrome session for {nb_name} ({qkind})...",
+            started_at=started_iso,
+        )
+
+        project_root = Path(repo_dir).resolve() if repo_dir else Path.cwd().resolve()
+        # Distinct session_slug per queue prevents Chrome SingletonLock collisions across parallel queues & studio runs
+        profile_dir = pcs._sync_headless_browser_profile(project_root, session_slug=f"films_batch_{qkind}")
+
+        options = webdriver.ChromeOptions()
+        detected_browser = pcs._detect_chromium_browser_binary()
+        if detected_browser:
+            options.binary_location = detected_browser
+        if headless:
+            options.add_argument("--headless=new")
+            options.add_argument("--disable-gpu")
+        options.add_argument("--no-sandbox")
+        options.add_argument("--disable-dev-shm-usage")
+        options.add_argument("--window-size=1440,960")
+        options.add_argument(f"--user-data-dir={profile_dir}")
+        options.add_argument("--profile-directory=Default")
+        options.add_argument("--disable-blink-features=AutomationControlled")
+        options.add_argument("--use-mock-keychain")
+        options.add_argument("--password-store=basic")
+        options.add_experimental_option("excludeSwitches", ["enable-automation"])
+
+        cd_bin = pcs._resolve_chromedriver_executable()
+        if cd_bin:
+            driver = webdriver.Chrome(service=ChromeService(executable_path=cd_bin), options=options)
+        else:
+            driver = webdriver.Chrome(options=options)
+
+        if cancel_event.is_set():
+            final_state = "stopped"
+            return {
+                "ok": False,
+                "run_id": run_id,
+                "queue_kind": qkind,
+                "worker_id": worker_id,
+                "notebook_name": nb_name,
+                "state": "stopped",
+                "error_code": "CANCELLED",
+                "error": "Batch worker cancelled before notebook upload.",
+                "receipt": None,
+                "elapsed_sec": round(time.time() - run_started_mono, 2),
+            }
+
+        if not local_nb.is_file():
+            raise FilmsError(
+                "STAGED_NOTEBOOK_MISSING",
+                f"Locally staged batch notebook '{local_nb}' is missing.",
+                status_code=500,
+            )
+
+        _emit_state(
+            state="opening",
+            message=f"Uploading stamped {nb_name} into Google Colab (zero Drive OAuth)...",
+        )
+
+        code_cell_count = 0
+        uploaded_ok = bool(pcs._upload_local_notebook_in_colab_browser(driver, local_nb, timeout_sec=35.0))
+        if uploaded_ok:
+            hydrate_deadline = time.time() + 30.0
+            while time.time() < hydrate_deadline:
+                if cancel_event.is_set():
+                    final_state = "stopped"
+                    return {
+                        "ok": False,
+                        "run_id": run_id,
+                        "queue_kind": qkind,
+                        "worker_id": worker_id,
+                        "notebook_name": nb_name,
+                        "state": "stopped",
+                        "error_code": "CANCELLED",
+                        "error": "Batch worker stopped during notebook hydration.",
+                        "receipt": None,
+                        "elapsed_sec": round(time.time() - run_started_mono, 2),
+                    }
+                cur_url = str(driver.current_url or "")
+                if "accounts.google.com" in cur_url:
+                    raise FilmsError(
+                        "COLAB_AUTH_EXPIRED",
+                        "Google Colab redirected to sign-in (accounts.google.com). Run `platodoom auth` to refresh your Colab browser session.",
+                        status_code=503,
+                    )
+                try:
+                    info = driver.execute_script(COLAB_CELL_COUNT_JS) or {}
+                    code_cell_count = int(info.get("codeCells") or 0)
+                    if code_cell_count >= 3:
+                        cur_u = str(info.get("url") or cur_url)
+                        if cur_u:
+                            last_colab_url = cur_u
+                            _emit_state(colab_url=cur_u)
+                        break
+                except Exception:
+                    pass
+                cancel_event.wait(1.0)
+
+        if code_cell_count < 3:
+            cur_url = ""
+            try:
+                cur_url = str(driver.current_url or "")
+            except Exception:
+                pass
+            if "accounts.google.com" in cur_url:
+                raise FilmsError(
+                    "COLAB_AUTH_EXPIRED",
+                    "Google Colab redirected to sign-in (accounts.google.com). Run `platodoom auth` to refresh your Colab browser session.",
+                    status_code=503,
+                )
+            raise FilmsError(
+                "COLAB_HYDRATION_FAILED",
+                f"Colab did not finish loading '{nb_name}' code cells (detected {code_cell_count} code cells). Verify Colab login via `platodoom auth`.",
+                status_code=503,
+            )
+
+        _emit_state(
+            state="triggering",
+            cell_total=code_cell_count,
+            message=f"Loaded {code_cell_count} code cells in {nb_name}. Triggering Run All...",
+        )
+
+        triggered = False
+        for _attempt in range(1, 4):
+            if cancel_event.is_set():
+                final_state = "stopped"
+                return {
+                    "ok": False,
+                    "run_id": run_id,
+                    "queue_kind": qkind,
+                    "worker_id": worker_id,
+                    "notebook_name": nb_name,
+                    "state": "stopped",
+                    "error_code": "CANCELLED",
+                    "error": "Batch worker stopped while triggering Run All.",
+                    "receipt": None,
+                    "elapsed_sec": round(time.time() - run_started_mono, 2),
+                }
+            try:
+                if bool(driver.execute_script(pcs.COLAB_RUN_ALL_JS)):
+                    triggered = True
+                    break
+            except Exception:
+                pass
+            cancel_event.wait(2.0)
+
+        if not triggered:
+            raise FilmsError(
+                "COLAB_RUN_ALL_FAILED",
+                f"Opened '{nb_name}' in Colab, but Run All could not be triggered automatically.",
+                status_code=502,
+            )
+
+        exec_started_mono = time.time()
+        last_keepalive_mono = exec_started_mono
+        eff_keepalive = max(5.0, float(keepalive_interval_sec or 20.0))
+
+        _emit_state(
+            state="running",
+            cell_current=1,
+            cell_total=code_cell_count,
+            message=f"Draining '{qkind}' FIFO queue on {nb_name} (Cell 1/{code_cell_count})...",
+        )
+
+        while time.time() - exec_started_mono < float(max_runtime_sec):
+            if cancel_event.wait(2.5):
+                final_state = "stopped"
+                return {
+                    "ok": False,
+                    "run_id": run_id,
+                    "queue_kind": qkind,
+                    "worker_id": worker_id,
+                    "notebook_name": nb_name,
+                    "state": "stopped",
+                    "error_code": "CANCELLED",
+                    "error": "Batch worker stopped by operator.",
+                    "receipt": observed_receipt,
+                    "elapsed_sec": round(time.time() - run_started_mono, 2),
+                }
+
+            try:
+                cur_url = str(driver.current_url or "")
+                if "accounts.google.com" in cur_url and observed_receipt is None:
+                    raise FilmsError(
+                        "COLAB_AUTH_EXPIRED",
+                        "Google Colab session redirected to accounts.google.com mid-run. Run `platodoom auth`.",
+                        status_code=503,
+                    )
+            except FilmsError:
+                raise
+            except Exception:
+                if observed_receipt is not None:
+                    break
+
+            try:
+                clicked = driver.execute_script(COLAB_AUTO_CONFIRM_DIALOGS_JS)
+                if clicked:
+                    _emit_state(message=f"Auto-confirmed Colab trust dialog ('{clicked}')...")
+            except Exception:
+                pass
+
+            try:
+                dom = driver.execute_script(pcs.COLAB_DOM_INSPECT_JS) or {}
+            except Exception as exc:
+                if observed_receipt is not None:
+                    # `runtime.unassign()` tore down the frontend context after emitting the receipt
+                    break
+                raise FilmsError(
+                    "COLAB_BROWSER_DISCONNECTED",
+                    f"Lost connection to Colab browser window: {exc}",
+                    status_code=502,
+                ) from exc
+
+            kernel_state = str(dom.get("kernelState") or "")
+            active_idx = int(dom.get("activeIdx") if dom.get("activeIdx") is not None else -1)
+            completed_count = int(dom.get("completedCount") or 0)
+            cell_errors = [str(e) for e in (dom.get("cellErrors") or []) if str(e).strip()]
+            dialog_errors = [str(e) for e in (dom.get("dialogErrors") or []) if str(e).strip()]
+            outage_banners = [str(e) for e in (dom.get("outageBanners") or []) if str(e).strip()]
+            session_limit_dialogs = [str(e) for e in (dom.get("sessionLimitDialogs") or []) if str(e).strip()]
+            combined_out = str(dom.get("combinedOutput") or "")
+            if combined_out:
+                last_output_tail = combined_out[-2000:]
+
+            try:
+                cinfo = driver.execute_script(COLAB_CELL_COUNT_JS) or {}
+                detected_total = int(cinfo.get("codeCells") or 0)
+                if detected_total >= 3:
+                    code_cell_count = detected_total
+            except Exception:
+                pass
+
+            # 1. Receipt-First Unassign Check (MUST run BEFORE dialogErrors check!)
+            parsed_receipt = parse_batch_receipt_from_output(combined_out)
+            if parsed_receipt is not None:
+                observed_receipt = parsed_receipt
+                if receipt_first_seen_mono is None:
+                    receipt_first_seen_mono = time.time()
+
+            if observed_receipt is not None:
+                disconnected_signal = (
+                    kernel_state.lower() in ("disconnected", "dead", "not_connected")
+                    or any("disconnected" in d.lower() for d in dialog_errors)
+                    or (completed_count >= code_cell_count and active_idx == -1)
+                    or (
+                        bool(observed_receipt.get("unassign_invoked"))
+                        and receipt_first_seen_mono is not None
+                        and (time.time() - receipt_first_seen_mono) >= 3.0
+                    )
+                )
+                if disconnected_signal:
+                    final_state = "completed"
+                    jobs_done = int(observed_receipt.get("jobs_completed") or 0)
+                    jobs_failed = int(observed_receipt.get("jobs_failed") or 0)
+                    stop_reason = str(observed_receipt.get("stop_reason") or "queue_empty")
+                    done_msg = (
+                        f"Batch '{qkind}' completed ({jobs_done} rendered, {jobs_failed} failed, "
+                        f"stop={stop_reason}; runtime.unassign() verified)."
+                    )
+                    _emit_state(
+                        active=False,
+                        state="completed",
+                        cell_current=code_cell_count,
+                        cell_total=code_cell_count,
+                        kernel_state=kernel_state or "disconnected",
+                        output_tail=last_output_tail,
+                        receipt=observed_receipt,
+                        error=None,
+                        error_code=None,
+                        message=done_msg,
+                        finished_at=_utc_now_iso(),
+                    )
+                    return {
+                        "ok": True,
+                        "run_id": run_id,
+                        "queue_kind": qkind,
+                        "worker_id": worker_id,
+                        "notebook_name": nb_name,
+                        "colab_url": last_colab_url,
+                        "state": "completed",
+                        "error_code": None,
+                        "error": None,
+                        "receipt": observed_receipt,
+                        "output_tail": last_output_tail,
+                        "elapsed_sec": round(time.time() - run_started_mono, 2),
+                    }
+
+            # 2. Genuine Pre-Receipt Error Classification
+            if cell_errors:
+                raise FilmsError(
+                    "COLAB_CELL_ERROR",
+                    f"Colab batch notebook cell error ({nb_name}): {cell_errors[0][:360]}",
+                    status_code=502,
+                )
+            if session_limit_dialogs:
+                raise FilmsError(
+                    "COLAB_SESSION_LIMIT",
+                    f"Colab session limit reached while running {nb_name}: {session_limit_dialogs[0][:280]}",
+                    status_code=503,
+                )
+            if outage_banners:
+                raise FilmsError(
+                    "COLAB_RUNTIME_OUTAGE",
+                    f"Colab GPU provisioning outage ({nb_name}): {outage_banners[0][:280]}",
+                    status_code=503,
+                )
+            if dialog_errors:
+                raise FilmsError(
+                    "COLAB_RUNTIME_ERROR",
+                    f"Colab runtime error ({nb_name}): {dialog_errors[0][:280]}",
+                    status_code=502,
+                )
+
+            elapsed = time.time() - exec_started_mono
+            if (
+                elapsed >= 15.0
+                and code_cell_count >= 3
+                and completed_count >= code_cell_count
+                and active_idx == -1
+            ):
+                final_state = "completed"
+                done_msg = (
+                    f"Batch '{qkind}' finished all {code_cell_count}/{code_cell_count} cells on {nb_name}."
+                )
+                _emit_state(
+                    active=False,
+                    state="completed",
+                    cell_current=code_cell_count,
+                    cell_total=code_cell_count,
+                    kernel_state=kernel_state,
+                    output_tail=last_output_tail,
+                    receipt=observed_receipt,
+                    error=None,
+                    error_code=None,
+                    message=done_msg,
+                    finished_at=_utc_now_iso(),
+                )
+                return {
+                    "ok": True,
+                    "run_id": run_id,
+                    "queue_kind": qkind,
+                    "worker_id": worker_id,
+                    "notebook_name": nb_name,
+                    "colab_url": last_colab_url,
+                    "state": "completed",
+                    "error_code": None,
+                    "error": None,
+                    "receipt": observed_receipt,
+                    "output_tail": last_output_tail,
+                    "elapsed_sec": round(time.time() - run_started_mono, 2),
+                }
+
+            display_cell = (active_idx + 1) if active_idx >= 0 else max(1, min(completed_count + 1, code_cell_count))
+            k_suffix = f" | kernel: {kernel_state}" if kernel_state else ""
+            _emit_state(
+                state="running",
+                cell_current=display_cell,
+                cell_total=code_cell_count,
+                kernel_state=kernel_state,
+                output_tail=last_output_tail,
+                message=f"Draining '{qkind}' queue — Cell {display_cell}/{code_cell_count} ({completed_count} done{k_suffix})...",
+            )
+
+            if time.time() - last_keepalive_mono >= eff_keepalive:
+                try:
+                    driver.execute_script(pcs.COLAB_KEEPALIVE_PING_JS)
+                except Exception:
+                    pass
+                last_keepalive_mono = time.time()
+
+        # If we broke out after already capturing a receipt right as unassign tore down the tab:
+        if observed_receipt is not None:
+            final_state = "completed"
+            done_msg = f"Batch '{qkind}' completed with verified unassign receipt."
+            _emit_state(
+                active=False,
+                state="completed",
+                output_tail=last_output_tail,
+                receipt=observed_receipt,
+                error=None,
+                error_code=None,
+                message=done_msg,
+                finished_at=_utc_now_iso(),
+            )
+            return {
+                "ok": True,
+                "run_id": run_id,
+                "queue_kind": qkind,
+                "worker_id": worker_id,
+                "notebook_name": nb_name,
+                "colab_url": last_colab_url,
+                "state": "completed",
+                "error_code": None,
+                "error": None,
+                "receipt": observed_receipt,
+                "output_tail": last_output_tail,
+                "elapsed_sec": round(time.time() - run_started_mono, 2),
+            }
+
+        raise FilmsError(
+            "COLAB_MONITOR_TIMEOUT",
+            f"Colab Batch Auto-Run ({nb_name}) exceeded the {int(max_runtime_sec // 60)}-minute monitor ceiling.",
+            status_code=504,
+        )
+
+    except FilmsError as exc:
+        final_state = "failed"
+        _emit_state(
+            active=False,
+            state="failed",
+            error=exc.message,
+            error_code=exc.code,
+            output_tail=last_output_tail,
+            message=f"Batch Auto-Run failed ({exc.code}): {exc.message}",
+            finished_at=_utc_now_iso(),
+        )
+        return {
+            "ok": False,
+            "run_id": run_id,
+            "queue_kind": qkind,
+            "worker_id": worker_id,
+            "notebook_name": nb_name,
+            "colab_url": last_colab_url,
+            "state": "failed",
+            "error_code": exc.code,
+            "error": exc.message,
+            "receipt": observed_receipt,
+            "output_tail": last_output_tail,
+            "elapsed_sec": round(time.time() - run_started_mono, 2),
+        }
+    except Exception as exc:
+        final_state = "failed"
+        err_str = str(exc)
+        _emit_state(
+            active=False,
+            state="failed",
+            error=err_str,
+            error_code="COLAB_WORKER_EXCEPTION",
+            output_tail=last_output_tail,
+            message=f"Batch Auto-Run failed: {err_str}",
+            finished_at=_utc_now_iso(),
+        )
+        return {
+            "ok": False,
+            "run_id": run_id,
+            "queue_kind": qkind,
+            "worker_id": worker_id,
+            "notebook_name": nb_name,
+            "colab_url": last_colab_url,
+            "state": "failed",
+            "error_code": "COLAB_WORKER_EXCEPTION",
+            "error": err_str,
+            "receipt": observed_receipt,
+            "output_tail": last_output_tail,
+            "elapsed_sec": round(time.time() - run_started_mono, 2),
+        }
+    finally:
+        if driver is not None:
+            try:
+                driver.quit()
+            except Exception:
+                pass
+        if final_state == "stopped":
+            _emit_state(
+                active=False,
+                state="stopped",
+                error=None,
+                error_code="CANCELLED",
+                message=f"Batch '{qkind}' Auto-Run stopped by operator.",
+                finished_at=_utc_now_iso(),
+            )
+
+
+def _queue_requires_turbo_preload(queue_kind: str, queue_demand_info: Mapping[str, Any]) -> bool:
+    raw_profiles = queue_demand_info.get("required_profiles") or []
+    profiles = {str(p).strip().lower() for p in raw_profiles if str(p).strip()}
+    if queue_kind == "episodes":
+        return "turbo_8step" in profiles
+    return "swap_turbo_8step" in profiles
+
+
+def launch_conditional_batch_on_colab(
+    store: ChannelGCSStore,
+    *,
+    mode: str = "autorun",
+    queue_filter: Optional[str] = None,
+    headless: bool = False,
+    config: Optional[Mapping[str, Any]] = None,
+    repo_dir: Optional[Path | str] = None,
+    env: Optional[Mapping[str, str]] = None,
+    worker_fn: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Smart Conditional Batch Launcher for `platodoom films` ("Open Batch in Colab ↗" / "Auto-Run Batch ▶").
+
+    1. Executes `inspect_queues_demand(gcs)` (`<= 3 s`, metadata-only covering index).
+    2. If zero eligible GPU jobs exist in the requested queue(s), returns immediately with
+       `noop=True` and `"Both batch queues are empty — no Colab GPU launched"` (`0` browser/GPU boots).
+    3. Stages and launches ONLY the `{FIFO Batch Notebook}`(s) whose queue has waiting jobs,
+       honoring `colab.max_concurrent_sessions` while keeping Direct Studio Runs 100% isolated.
+    """
+    global _BATCH_SEQUENCE_CANCEL_EVENT, _BATCH_SEQUENCE_THREAD
+
+    eff_mode = str(mode or "autorun").strip().lower()
+    if eff_mode not in ("open_tab", "autorun"):
+        raise FilmsValidationError(
+            "INVALID_COLAB_MODE",
+            f"Unsupported batch Colab launch mode '{mode}'. Use 'open_tab' or 'autorun'.",
+            status_code=400,
+        )
+
+    qfilter = str(queue_filter or "all").strip().lower()
+    if qfilter in ("", "both"):
+        qfilter = "all"
+    if qfilter not in ("all", "episodes", "swap"):
+        raise FilmsValidationError(
+            "INVALID_QUEUE_KIND",
+            f"Unsupported queue_filter '{queue_filter}'. Expected 'all', 'episodes', or 'swap'.",
+            status_code=400,
+        )
+
+    from platodoom.batch_queue import inspect_queues_demand
+
+    eff_env = dict(env) if env is not None else store._eff_env()
+    settings = _resolve_batch_colab_settings(config=config, env=eff_env)
+    gcs = store._gcs()
+    gcs.require_bucket()
+
+    demand = inspect_queues_demand(gcs)
+    candidate_kinds: Tuple[str, ...] = (
+        ("episodes", "swap") if qfilter == "all" else (qfilter,)
+    )
+
+    eligible_targets = []
+    for qk in candidate_kinds:
+        q_info = demand.get(qk) if isinstance(demand.get(qk), Mapping) else {}
+        if int(q_info.get("eligible_gpu_count") or 0) > 0:
+            eligible_targets.append((qk, q_info))
+
+    if not eligible_targets:
+        noop_msg = (
+            "Both batch queues are empty — no Colab GPU launched"
+            if qfilter == "all"
+            else f"Batch queue '{qfilter}' is empty — no Colab GPU launched"
+        )
+        with _BATCH_AUTORUN_LOCK:
+            _BATCH_AUTORUN_STATE["noop"] = True
+            _BATCH_AUTORUN_STATE["last_demand_ms"] = float(demand.get("elapsed_ms") or 0.0)
+            if not _BATCH_AUTORUN_STATE.get("active"):
+                _BATCH_AUTORUN_STATE["state"] = "idle"
+                _BATCH_AUTORUN_STATE["message"] = noop_msg
+                _BATCH_AUTORUN_STATE["updated_at"] = _utc_now_iso()
+        return {
+            "ok": True,
+            "mode": eff_mode,
+            "noop": True,
+            "launched": [],
+            "staged": [],
+            "demand": demand,
+            "message": noop_msg,
+            "batch_autorun": get_batch_colab_autorun_status(),
+        }
+
+    # Only check Selenium/Brave/Auth AFTER confirming non-empty GPU demand!
+    if eff_mode == "autorun" and worker_fn is None:
+        _preflight_autorun_environment()
+
+    staged_list = []
+    for qk, q_info in eligible_targets:
+        preload_turbo = _queue_requires_turbo_preload(qk, q_info)
+        staged_item = stage_batch_colab_notebook(
+            store,
+            qk,
+            preload_turbo_lora=preload_turbo,
+            config=config,
+            repo_dir=repo_dir,
+            env=eff_env,
+        )
+        staged_list.append(staged_item)
+
+    launched_kinds = [s["queue_kind"] for s in staged_list]
+    now_iso = _utc_now_iso()
+
+    if eff_mode == "open_tab":
+        with _BATCH_AUTORUN_LOCK:
+            _BATCH_AUTORUN_STATE["noop"] = False
+            _BATCH_AUTORUN_STATE["mode"] = "open_tab"
+            _BATCH_AUTORUN_STATE["last_demand_ms"] = float(demand.get("elapsed_ms") or 0.0)
+            for st_item in staged_list:
+                qk = st_item["queue_kind"]
+                slot = _BATCH_AUTORUN_STATE["workers"][qk]
+                if not slot.get("active"):
+                    slot.update(
+                        {
+                            "run_id": f"btab_{secrets.token_hex(4)}",
+                            "worker_id": st_item["worker_id"],
+                            "active": False,
+                            "state": "opened",
+                            "mode": "open_tab",
+                            "notebook_name": st_item["notebook_name"],
+                            "colab_url": st_item["colab_url"],
+                            "download_url": st_item["download_url"],
+                            "preload_turbo_lora": st_item["preload_turbo_lora"],
+                            "message": (
+                                f"Staged {st_item['notebook_name']} for '{qk}' queue. "
+                                "Opened in Colab — upload .ipynb and click Runtime -> Run all."
+                            ),
+                            "error": None,
+                            "error_code": None,
+                            "started_at": now_iso,
+                            "updated_at": now_iso,
+                            "finished_at": now_iso,
+                        }
+                    )
+            _recompute_aggregate_batch_state_locked()
+
+        nb_names = ", ".join(s["notebook_name"] for s in staged_list)
+        return {
+            "ok": True,
+            "mode": "open_tab",
+            "noop": False,
+            "launched": launched_kinds,
+            "staged": staged_list,
+            "colab_url": staged_list[0]["colab_url"],
+            "download_url": staged_list[0]["download_url"],
+            "demand": demand,
+            "message": f"Staged {nb_names} for non-empty queue(s): {', '.join(launched_kinds)}.",
+            "batch_autorun": get_batch_colab_autorun_status(),
+        }
+
+    # Stop any prior finished/active worker for the targeted queue(s) before starting fresh drain
+    stop_batch_colab_autorun(
+        queue_kind=launched_kinds[0] if len(launched_kinds) == 1 else None,
+        wait_sec=2.0,
+    )
+
+    target_runner = worker_fn if worker_fn is not None else run_selenium_colab_batch_worker
+    max_sessions = max(1, int(settings["max_concurrent_sessions"]))
+    max_runtime_sec = float(settings["session_soft_limit_sec"]) + 3600.0
+    keepalive_sec = float(settings["keepalive_interval_sec"])
+
+    def _invoke_runner(r_id: str, c_ev: threading.Event, st_obj: Mapping[str, Any]) -> None:
+        res = target_runner(
+            r_id,
+            c_ev,
+            st_obj,
+            headless=bool(headless),
+            repo_dir=repo_dir,
+            max_runtime_sec=max_runtime_sec,
+            keepalive_interval_sec=keepalive_sec,
+        )
+        # If a custom test `worker_fn` did not mutate `_BATCH_AUTORUN_STATE`, finalize slot cleanly
+        with _BATCH_AUTORUN_LOCK:
+            slot = _BATCH_AUTORUN_STATE["workers"].get(str(st_obj["queue_kind"]))
+            if isinstance(slot, dict) and slot.get("run_id") == r_id and slot.get("active"):
+                ok_flag = True if not isinstance(res, Mapping) else bool(res.get("ok", True))
+                slot["active"] = False
+                slot["state"] = "completed" if ok_flag else "failed"
+                if isinstance(res, Mapping):
+                    if res.get("receipt") is not None:
+                        slot["receipt"] = res.get("receipt")
+                    if res.get("error"):
+                        slot["error"] = str(res["error"])
+                    if res.get("error_code"):
+                        slot["error_code"] = str(res["error_code"])
+                    slot["message"] = str(
+                        res.get("message")
+                        or (f"Batch '{st_obj['queue_kind']}' completed." if ok_flag else f"Batch failed: {res.get('error')}")
+                    )
+                else:
+                    slot["message"] = f"Batch '{st_obj['queue_kind']}' completed."
+                slot["finished_at"] = _utc_now_iso()
+                slot["updated_at"] = _utc_now_iso()
+                _recompute_aggregate_batch_state_locked()
+
+    if len(staged_list) == 2 and max_sessions == 1:
+        seq_cancel = threading.Event()
+        run_Specs = []
+        with _BATCH_AUTORUN_LOCK:
+            _BATCH_AUTORUN_STATE["noop"] = False
+            _BATCH_AUTORUN_STATE["mode"] = "autorun"
+            _BATCH_AUTORUN_STATE["last_demand_ms"] = float(demand.get("elapsed_ms") or 0.0)
+            _BATCH_SEQUENCE_CANCEL_EVENT = seq_cancel
+            for idx, st_item in enumerate(staged_list):
+                qk = st_item["queue_kind"]
+                r_id = f"brun_{qk[:2]}_{secrets.token_hex(5)}"
+                q_ev = threading.Event()
+                _BATCH_CANCEL_EVENTS[qk] = q_ev
+                slot = _BATCH_AUTORUN_STATE["workers"][qk]
+                slot.update(
+                    {
+                        "run_id": r_id,
+                        "worker_id": st_item["worker_id"],
+                        "active": True,
+                        "state": "launching" if idx == 0 else "queued_local",
+                        "mode": "autorun",
+                        "notebook_name": st_item["notebook_name"],
+                        "colab_url": st_item["colab_url"],
+                        "download_url": st_item["download_url"],
+                        "preload_turbo_lora": st_item["preload_turbo_lora"],
+                        "cell_current": 0,
+                        "cell_total": 0,
+                        "kernel_state": "",
+                        "message": (
+                            f"Launching {st_item['notebook_name']}..."
+                            if idx == 0
+                            else f"Queued behind episodes session (max_concurrent_sessions=1)..."
+                        ),
+                        "error": None,
+                        "error_code": None,
+                        "output_tail": "",
+                        "receipt": None,
+                        "started_at": now_iso,
+                        "updated_at": now_iso,
+                        "finished_at": "",
+                    }
+                )
+                run_Specs.append((r_id, q_ev, st_item))
+            _recompute_aggregate_batch_state_locked()
+
+        def _run_sequential_pair() -> None:
+            for r_id, q_ev, st_item in run_Specs:
+                if seq_cancel.is_set() or q_ev.is_set():
+                    _update_batch_worker_state(
+                        st_item["queue_kind"],
+                        r_id,
+                        active=False,
+                        state="stopped",
+                        error=None,
+                        error_code="CANCELLED",
+                        message="Sequential batch launch cancelled before start.",
+                        finished_at=_utc_now_iso(),
+                    )
+                    continue
+                _invoke_runner(r_id, q_ev, st_item)
+
+        seq_thread = threading.Thread(
+            target=_run_sequential_pair,
+            name="films-batch-seq-coordinator",
+            daemon=True,
+        )
+        with _BATCH_AUTORUN_LOCK:
+            _BATCH_SEQUENCE_THREAD = seq_thread
+        seq_thread.start()
+        exec_plan = "sequential"
+    else:
+        with _BATCH_AUTORUN_LOCK:
+            _BATCH_AUTORUN_STATE["noop"] = False
+            _BATCH_AUTORUN_STATE["mode"] = "autorun"
+            _BATCH_AUTORUN_STATE["last_demand_ms"] = float(demand.get("elapsed_ms") or 0.0)
+            for st_item in staged_list:
+                qk = st_item["queue_kind"]
+                r_id = f"brun_{qk[:2]}_{secrets.token_hex(5)}"
+                q_ev = threading.Event()
+                _BATCH_CANCEL_EVENTS[qk] = q_ev
+                slot = _BATCH_AUTORUN_STATE["workers"][qk]
+                slot.update(
+                    {
+                        "run_id": r_id,
+                        "worker_id": st_item["worker_id"],
+                        "active": True,
+                        "state": "launching",
+                        "mode": "autorun",
+                        "notebook_name": st_item["notebook_name"],
+                        "colab_url": st_item["colab_url"],
+                        "download_url": st_item["download_url"],
+                        "preload_turbo_lora": st_item["preload_turbo_lora"],
+                        "cell_current": 0,
+                        "cell_total": 0,
+                        "kernel_state": "",
+                        "message": f"Staged {st_item['notebook_name']}. Launching Colab Batch Auto-Run...",
+                        "error": None,
+                        "error_code": None,
+                        "output_tail": "",
+                        "receipt": None,
+                        "started_at": now_iso,
+                        "updated_at": now_iso,
+                        "finished_at": "",
+                    }
+                )
+                w_thread = threading.Thread(
+                    target=_invoke_runner,
+                    args=(r_id, q_ev, st_item),
+                    name=f"films-batch-{qk}-{r_id}",
+                    daemon=True,
+                )
+                _BATCH_WORKER_THREADS[qk] = w_thread
+                w_thread.start()
+            _recompute_aggregate_batch_state_locked()
+        exec_plan = "parallel" if len(staged_list) > 1 else "single"
+
+    nb_names = ", ".join(s["notebook_name"] for s in staged_list)
+    return {
+        "ok": True,
+        "mode": "autorun",
+        "noop": False,
+        "execution_plan": exec_plan,
+        "launched": launched_kinds,
+        "staged": staged_list,
+        "colab_url": staged_list[0]["colab_url"],
+        "download_url": staged_list[0]["download_url"],
+        "demand": demand,
+        "message": f"Started Colab Batch Auto-Run ({nb_names}) for queue(s): {', '.join(launched_kinds)}.",
+        "batch_autorun": get_batch_colab_autorun_status(),
+    }
+

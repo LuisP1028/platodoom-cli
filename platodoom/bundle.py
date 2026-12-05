@@ -30,6 +30,8 @@ RUNTIME_BUNDLE_MANIFEST: Tuple[str, ...] = (
     "requirements.txt",
     "scripts/postinstall.mjs",
     "platodoom/__init__.py",
+    "platodoom/batch_orchestrator.py",
+    "platodoom/batch_queue.py",
     "platodoom/bundle.py",
     "platodoom/cache_model.py",
     "platodoom/catalog.py",
@@ -42,6 +44,7 @@ RUNTIME_BUNDLE_MANIFEST: Tuple[str, ...] = (
     "platodoom/films.py",
     "platodoom/films_colab.py",
     "platodoom/gcs_storage.py",
+    "platodoom/gemini_compiler.py",
     "platodoom/leases.py",
     "platodoom/mcp_bridge.py",
     "platodoom/onboarding.py",
@@ -61,10 +64,13 @@ RUNTIME_BUNDLE_MANIFEST: Tuple[str, ...] = (
     "curation/colab_server.py",
     "channels/knightcore/aesthetics.md",
     "notebooks/MiniMax_H3_Character_Swap.ipynb",
+    "notebooks/MiniMax_H3_Character_Swap_Batch.ipynb",
+    "notebooks/MiniMax_H3_Episode_Batch.ipynb",
     "notebooks/MiniMax_H3_Episode_Engine.ipynb",
     "notebooks/MiniMax_H3_Prompt_Lab_Turbo8.ipynb",
     "notebooks/serve_sandcastle_vllm.ipynb",
     "scripts/__init__.py",
+    "scripts/batch_cron_orchestrator.py",
     "scripts/migrate_drive_to_gcs.py",
     "scripts/omp_qwen_adapter.py",
     "scripts/overnight_pipeline_watchdog.py",
@@ -80,6 +86,7 @@ _SYNTHETIC_PACKAGE_INITS: Dict[str, str] = {
 _EXECUTABLE_REL_PATHS: Tuple[str, ...] = (
     "bin/platodoom.mjs",
     "platodoom/cli.py",
+    "scripts/batch_cron_orchestrator.py",
 )
 
 
