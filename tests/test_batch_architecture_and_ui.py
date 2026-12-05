@@ -183,21 +183,23 @@ class LinearizableFakeGCSStore:
         *,
         delimiter: Optional[str] = None,
         max_results: int = 1000,
-    ) -> List[Dict[str, Any]]:
+    ) -> Dict[str, Any]:
         clean_p = prefix.lstrip("/")
         out: List[Dict[str, Any]] = []
+        prefixes_seen: set[str] = set()
         with self._lock:
             for key in sorted(self._objects.keys()):
                 if not key.startswith(clean_p):
                     continue
                 rest = key[len(clean_p) :]
                 if delimiter and delimiter in rest:
+                    prefixes_seen.add(clean_p + rest.split(delimiter, 1)[0] + delimiter)
                     continue
                 rec = self._objects[key]
                 out.append({k: copy.deepcopy(v) for k, v in rec.items() if k != "data"})
                 if len(out) >= max_results:
                     break
-        return out
+        return {"items": out, "prefixes": sorted(prefixes_seen)}
 
 
 # ---------------------------------------------------------------------------
@@ -591,6 +593,7 @@ class FakeChannelStore:
         self._gcs_inst.put_json(obj_path, ep_copy)
         return {
             "ok": True,
+            "channel_id": channel_id,
             "episode_id": ep_id,
             "object_path": obj_path,
             "gcs_uri": f"gs://{self._gcs_inst.bucket}/{obj_path}",
@@ -609,6 +612,7 @@ class FakeChannelStore:
         self._gcs_inst.put_json(obj_path, jcopy)
         return {
             "ok": True,
+            "channel_id": channel_id,
             "job_id": jid,
             "object_path": obj_path,
             "gcs_uri": f"gs://{self._gcs_inst.bucket}/{obj_path}",
@@ -719,7 +723,7 @@ class BatchArchitectureAndStudioUITests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(local_p.stat().st_mode), 0o600)
 
         # Backup object under `queue/episodes/staged/` is excluded from `delimiter="/"` hot scans
-        self.assertEqual(gcs.list_objects("queue/episodes/", delimiter="/"), [])
+        self.assertEqual(gcs.list_objects("queue/episodes/", delimiter="/")["items"], [])
         self.assertIsNotNone(gcs.head_object(staged_ep["gcs_notebook_object_path"]))
 
         stamped_text = local_p.read_text(encoding="utf-8")
