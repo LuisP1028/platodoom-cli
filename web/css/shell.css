@@ -1,0 +1,378 @@
+/* PLATODOOM Spec 005 — Theater Shell, Responsive Frame & Sculpted Hardware Dock */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background-color: var(--pd-abyss);
+  color: #dbe8eb;
+  font-family: var(--font-ui);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  touch-action: manipulation;
+  overscroll-behavior: none;
+}
+
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+  border: 0;
+  background: none;
+  padding: 0;
+  -webkit-tap-highlight-color: transparent;
+}
+
+button:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+input:focus-visible {
+  outline: 2px solid var(--pd-cyan-hot);
+  outline-offset: 2px;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* Outer Theater Wrapper — Mobile First Full Bleed (<768px does NOT fetch temple-backdrop.webp) */
+.theater-root {
+  position: relative;
+  width: 100%;
+  height: 100dvh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: radial-gradient(circle at 50% 20%, var(--pd-mist-dark) 0%, var(--pd-abyss) 76%);
+  overflow: hidden;
+}
+
+/* Primary Media Deck Shell */
+.deck-shell {
+  position: relative;
+  width: 100%;
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  background-color: var(--pd-abyss);
+  overflow: hidden;
+  isolation: isolate;
+}
+
+/* Desktop Atmospheric Ruined-Temple Theater (>=768px ONLY fetches temple-backdrop.webp) */
+@media (min-width: 768px) {
+  .theater-root {
+    padding: 14px 20px;
+    background-color: var(--pd-abyss);
+    background-image:
+      radial-gradient(ellipse 56% 74% at 50% 48%, rgba(16, 36, 44, 0.22) 0%, rgba(4, 8, 10, 0.72) 82%, rgba(2, 5, 7, 0.92) 100%),
+      url('../assets/temple-backdrop.webp');
+    background-size: cover;
+    background-position: center center;
+    background-repeat: no-repeat;
+  }
+
+  .deck-shell {
+    width: 416px;
+    max-width: 100%;
+    height: min(856px, calc(100dvh - 28px));
+    border-radius: 24px;
+    border: 2px solid rgba(155, 168, 162, 0.28);
+    box-shadow:
+      0 26px 70px rgba(0, 0, 0, 0.88),
+      0 0 0 1px rgba(6, 12, 14, 0.95),
+      0 0 42px rgba(40, 73, 84, 0.34);
+  }
+}
+
+/* View Stack Container */
+.deck-views {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
+.deck-view {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* Shared Temple Column Framing (used by + Create and Channels) */
+.temple-body-frame {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  width: 100%;
+  background:
+    linear-gradient(180deg, rgba(16, 28, 32, 0.95) 0%, rgba(8, 14, 17, 0.98) 100%);
+  overflow: hidden;
+}
+
+.column-rail {
+  flex: 0 0 var(--rail-w);
+  width: var(--rail-w);
+  background-color: var(--pd-stone-dark);
+  background-image:
+    url('../assets/column-rail.svg'),
+    url('../assets/stone-patina.webp');
+  background-size: 100% 220px, 128px 128px;
+  background-repeat: repeat-y, repeat;
+  background-blend-mode: normal, multiply;
+  box-shadow:
+    inset -2px 0 4px rgba(0, 0, 0, 0.65),
+    inset 1px 0 1px rgba(186, 200, 194, 0.25);
+  pointer-events: none;
+  z-index: 2;
+}
+
+.column-rail.right {
+  transform: scaleX(-1);
+}
+
+.temple-scroll-well {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  padding: 10px 10px calc(var(--dock-h) + var(--safe-bottom) + 18px);
+  scrollbar-width: thin;
+  scrollbar-color: var(--pd-pewter-mid) var(--pd-abyss);
+}
+
+.temple-scroll-well::-webkit-scrollbar {
+  width: 5px;
+}
+
+.temple-scroll-well::-webkit-scrollbar-track {
+  background: var(--pd-abyss);
+}
+
+.temple-scroll-well::-webkit-scrollbar-thumb {
+  background: var(--pd-pewter-mid);
+  border-radius: 3px;
+}
+
+/* Persistent Sculpted Y2K Bottom Hardware Dock */
+.hw-dock {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: calc(var(--dock-h) + var(--safe-bottom));
+  padding: 18px 12px calc(12px + var(--safe-bottom));
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  z-index: 20;
+  background-color: transparent;
+  background-image:
+    url('../assets/dock-shell.svg'),
+    url('../assets/pewter-grain.webp');
+  background-size: 100% 100%, 128px 128px;
+  background-repeat: no-repeat, repeat;
+  background-position: bottom center, center center;
+  background-blend-mode: normal, soft-light;
+  filter: drop-shadow(0 -6px 14px rgba(0, 0, 0, 0.72));
+}
+
+.dock-btn {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  height: 37px;
+  padding: 0 6px;
+  border-radius: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  font-family: var(--font-ui);
+  font-weight: 700;
+  font-size: clamp(10.5px, 2.9vw, 12px);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  color: #10171a;
+  text-shadow: 0 1px 0 rgba(214, 232, 236, 0.42);
+  background:
+    linear-gradient(180deg, #98a8ad 0%, #6c7a80 46%, #455055 100%);
+  border: 1px solid #182024;
+  box-shadow: var(--bevel-raised);
+  transition: transform 90ms ease, box-shadow 140ms ease, filter 140ms ease;
+}
+
+.dock-btn::before {
+  content: '';
+  position: absolute;
+  inset: 2px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  pointer-events: none;
+}
+
+.dock-btn:active {
+  transform: translateY(1px);
+  box-shadow: var(--bevel-recessed);
+}
+
+.dock-btn.is-active {
+  color: #04151a;
+  text-shadow: 0 1px 0 rgba(255, 255, 255, 0.6);
+  background:
+    linear-gradient(180deg, #d6feff 0%, #7be3f2 45%, #3ab5cb 100%);
+  border-color: #145b6b;
+  box-shadow: var(--cyan-pod-shadow);
+}
+
+.dock-btn-create {
+  flex: 1.15;
+  height: 41px;
+  margin-top: -5px;
+  border-radius: 14px;
+  color: #f9ecee;
+  text-shadow: 0 1px 2px rgba(24, 2, 5, 0.9);
+  background:
+    linear-gradient(180deg, #a62030 0%, #74111d 52%, #4a0a12 100%);
+  border: 1px solid #2b060b;
+  box-shadow: var(--crimson-pod-shadow);
+}
+
+.dock-btn-create::before {
+  border-radius: 11px;
+  border-color: rgba(255, 198, 206, 0.24);
+}
+
+.dock-btn-create.is-active {
+  color: #ffffff;
+  text-shadow: 0 0 8px rgba(255, 210, 216, 0.72), 0 1px 2px rgba(24, 2, 5, 0.9);
+  background:
+    linear-gradient(180deg, #cb2c3e 0%, #8f1625 50%, #5b0c16 100%);
+  border-color: #f48b97;
+  box-shadow:
+    inset 0 1px 2px rgba(255, 224, 228, 0.65),
+    inset 0 -2px 5px rgba(38, 4, 9, 0.86),
+    0 0 22px rgba(201, 40, 50, 0.85),
+    0 4px 10px rgba(0, 0, 0, 0.82);
+}
+
+/* Global LCD Toast Notification */
+.lcd-toast {
+  position: absolute;
+  top: max(14px, calc(var(--safe-top) + 10px));
+  left: 50%;
+  transform: translateX(-50%) translateY(-14px);
+  z-index: 45;
+  max-width: calc(100% - 28px);
+  padding: 8px 14px;
+  border-radius: 8px;
+  background: rgba(6, 14, 18, 0.95);
+  border: 1px solid rgba(123, 216, 230, 0.62);
+  box-shadow:
+    0 8px 24px rgba(0, 0, 0, 0.78),
+    0 0 14px rgba(94, 224, 245, 0.34);
+  font-family: var(--font-lcd);
+  font-size: 12px;
+  letter-spacing: 0.06em;
+  color: var(--pd-cyan-hot);
+  text-transform: uppercase;
+  text-align: center;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 160ms ease, transform 160ms ease;
+}
+
+.lcd-toast.is-visible {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0);
+}
+
+.lcd-toast.is-error {
+  border-color: rgba(201, 40, 50, 0.85);
+  color: #ffd0d5;
+  box-shadow:
+    0 8px 24px rgba(0, 0, 0, 0.8),
+    0 0 14px rgba(201, 40, 50, 0.45);
+}
+
+/* Initial Splash / Loading Overlay with Canonical PLATODOOM Wordmark */
+.splash-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 35;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  padding: 24px;
+  background: radial-gradient(circle at 50% 42%, var(--pd-mist-dark) 0%, var(--pd-abyss) 78%);
+  transition: opacity 260ms ease;
+}
+
+.splash-overlay.is-hidden {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.splash-logo {
+  width: min(240px, 66vw);
+  height: auto;
+  filter:
+    drop-shadow(0 0 14px rgba(123, 216, 230, 0.42))
+    drop-shadow(0 6px 14px rgba(0, 0, 0, 0.9));
+}
+
+.splash-lcd {
+  padding: 6px 14px;
+  border-radius: 6px;
+  background: var(--pd-lcd-bg);
+  border: 1px solid rgba(123, 216, 230, 0.35);
+  box-shadow: var(--bevel-recessed);
+  font-family: var(--font-lcd);
+  font-size: 12px;
+  letter-spacing: 0.1em;
+  color: var(--pd-cyan);
+  text-transform: uppercase;
+}
