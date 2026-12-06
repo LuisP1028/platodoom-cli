@@ -6971,6 +6971,8 @@ class ChannelGCSStore:
             item["format"] = str(custom_md.get("format") or Path(name).suffix.lstrip(".").upper() or "AUDIO")
         elif category == "videos":
             item["kind"] = "video"
+            if custom_md.get("default_target_description"):
+                item["default_target_description"] = str(custom_md.get("default_target_description")).strip()
         return item
 
     def list_reference_files(
@@ -7806,6 +7808,55 @@ class ChannelGCSStore:
             "job": normalized,
         }
 
+    def list_channel_sets_and_music(
+        self,
+        channel_id: str = KNIGHTCORE_CHANNEL_ID,
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        """
+        Lean O(1) listing of channel-scoped `sets/` and `music/` prefixes only, without
+        loading episodes, channel manifests, or shared `refs/`.
+        """
+        from concurrent.futures import ThreadPoolExecutor
+
+        cid = validate_channel_id(channel_id)
+        gcs = self._gcs()
+        sets_prefix = f"channels/{cid}/sets/"
+        music_prefix = f"channels/{cid}/music/"
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            sets_fut = pool.submit(gcs.list_objects, sets_prefix, max_results=500)
+            music_fut = pool.submit(gcs.list_objects, music_prefix, max_results=500)
+            raw_sets = sets_fut.result().get("items") or []
+            raw_music = music_fut.result().get("items") or []
+
+        sets_list: List[Dict[str, Any]] = []
+        for meta in raw_sets:
+            obj_path = str(meta.get("object_path") or "")
+            name = str(meta.get("name") or Path(obj_path).name)
+            mime = str(meta.get("mime_type") or meta.get("content_type") or "image/png")
+            if not (mime.startswith("image/") or name.lower().endswith((".png", ".jpg", ".jpeg", ".webp"))):
+                continue
+            item = self._item_from_gcs_ref_meta(meta, category="sets")
+            item["channel_id"] = cid
+            item["kind"] = "set"
+            sets_list.append(item)
+        sets_list.sort(key=lambda x: str(x.get("modified_time") or ""), reverse=True)
+
+        music_list: List[Dict[str, Any]] = []
+        for meta in raw_music:
+            obj_path = str(meta.get("object_path") or "")
+            name = str(meta.get("name") or Path(obj_path).name)
+            mime = str(meta.get("mime_type") or meta.get("content_type") or "")
+            if not (mime.startswith("audio/") or name.lower().endswith((".mp3", ".wav"))):
+                continue
+            item = self._item_from_gcs_ref_meta(meta, category="music")
+            item["channel_id"] = cid
+            item["format"] = "WAV" if name.lower().endswith(".wav") or "wav" in mime.lower() else "MP3"
+            music_list.append(item)
+        music_list.sort(key=lambda x: str(x.get("modified_time") or ""), reverse=True)
+
+        return {"sets": sets_list, "music": music_list}
+
     def list_channel_assets(
         self,
         channel_id: str = KNIGHTCORE_CHANNEL_ID,
@@ -7861,34 +7912,10 @@ class ChannelGCSStore:
                 "swap_jobs": swap_jobs,
             }
 
-        # Single prefix list for sets + music under channels/<cid>/
-        sets_list: List[Dict[str, Any]] = []
-        music_list: List[Dict[str, Any]] = []
-        sets_prefix = f"channels/{cid}/sets/"
-        music_prefix = f"channels/{cid}/music/"
-        for meta in (gcs.list_objects(sets_prefix, max_results=500).get("items") or []):
-            obj_path = str(meta.get("object_path") or "")
-            name = str(meta.get("name") or Path(obj_path).name)
-            mime = str(meta.get("mime_type") or meta.get("content_type") or "image/png")
-            if not (mime.startswith("image/") or name.lower().endswith((".png", ".jpg", ".jpeg", ".webp"))):
-                continue
-            item = self._item_from_gcs_ref_meta(meta, category="sets")
-            item["channel_id"] = cid
-            item["kind"] = "set"
-            sets_list.append(item)
-        sets_list.sort(key=lambda x: str(x.get("modified_time") or ""), reverse=True)
-
-        for meta in (gcs.list_objects(music_prefix, max_results=500).get("items") or []):
-            obj_path = str(meta.get("object_path") or "")
-            name = str(meta.get("name") or Path(obj_path).name)
-            mime = str(meta.get("mime_type") or meta.get("content_type") or "")
-            if not (mime.startswith("audio/") or name.lower().endswith((".mp3", ".wav"))):
-                continue
-            item = self._item_from_gcs_ref_meta(meta, category="music")
-            item["channel_id"] = cid
-            item["format"] = "WAV" if name.lower().endswith(".wav") or "wav" in mime.lower() else "MP3"
-            music_list.append(item)
-        music_list.sort(key=lambda x: str(x.get("modified_time") or ""), reverse=True)
+        # Parallel O(1) prefix listing for sets + music under channels/<cid>/
+        sets_and_music = self.list_channel_sets_and_music(cid)
+        sets_list = sets_and_music["sets"]
+        music_list = sets_and_music["music"]
 
         refs = self.list_reference_files(include_videos=False, include_voices=True, include_asset_subfolders=True)
         people_items = list((refs.get("categories") or {}).get("people") or [])

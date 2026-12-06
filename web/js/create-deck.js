@@ -223,19 +223,30 @@ export class CreateDeckController {
     this.libraryLoading = true;
     this.render();
     try {
-      const chRes = await this.apiClient.fetchChannels();
+      const targetChannelId = forceChannelId || this.selectedChannelId || 'knightcore';
+      const [chRes, initialLibRes] = await Promise.all([
+        this.apiClient.fetchChannels(),
+        this.apiClient.fetchLibrary(targetChannelId),
+      ]);
       const rawChannels = Array.isArray(chRes?.channels) ? chRes.channels : [];
       this.channels = rawChannels;
       this.store.setState({ backendChannels: rawChannels });
 
       const ref2vaChannels = rawChannels.filter((c) => c.channel_kind !== 'character_swap');
-      if (forceChannelId) {
-        this.selectedChannelId = forceChannelId;
-      } else if (ref2vaChannels.length > 0 && !ref2vaChannels.some((c) => c.channel_id === this.selectedChannelId)) {
-        this.selectedChannelId = ref2vaChannels[0].channel_id;
+      let resolvedChannelId = targetChannelId;
+      if (
+        !forceChannelId &&
+        ref2vaChannels.length > 0 &&
+        !ref2vaChannels.some((c) => c.channel_id === resolvedChannelId)
+      ) {
+        resolvedChannelId = ref2vaChannels[0].channel_id;
       }
+      this.selectedChannelId = resolvedChannelId;
 
-      const libRes = await this.apiClient.fetchLibrary(this.selectedChannelId);
+      const libRes =
+        resolvedChannelId === targetChannelId
+          ? initialLibRes
+          : await this.apiClient.fetchLibrary(resolvedChannelId);
       this._applyLibraryResponse(libRes);
       this.libraryLoaded = true;
     } catch (err) {

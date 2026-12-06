@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import collections
+from concurrent.futures import ThreadPoolExecutor
 import copy
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1107,8 +1108,11 @@ class WebApiService:
 
     def list_channels(self) -> Dict[str, Any]:
         ch_store = self._ch_store()
-        listing = ch_store.list_channels(env=self._env)
-        catalog = ch_store.read_catalog()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            listing_fut = pool.submit(ch_store.list_channels, env=self._env)
+            catalog_fut = pool.submit(ch_store.read_catalog)
+            listing = listing_fut.result()
+            catalog = catalog_fut.result()
         cat_channels = catalog.get("channels") if isinstance(catalog.get("channels"), Mapping) else {}
         entries = catalog.get("entries") if isinstance(catalog.get("entries"), list) else []
 
@@ -1171,26 +1175,25 @@ class WebApiService:
         ch_store = self._ch_store()
         bucket = self.gcs.require_bucket()
         cid = validate_channel_id(str(channel_id or KNIGHTCORE_CHANNEL_ID))
+        ch_kind = get_channel_kind(cid, env=self._env)
+        want_channel_media = cid != CHARACTER_SWAP_CHANNEL_ID and ch_kind != "character_swap"
 
-        refs = ch_store.list_reference_files(
-            include_videos=True,
-            include_voices=True,
-            include_asset_subfolders=True,
-        )
-
-        # Read custom metadata on `refs/videos/` so starter `default_target_description` flows to UI
-        video_target_map: Dict[str, str] = {}
-        try:
-            raw_vids = self.gcs.list_objects("refs/videos/", max_results=300).get("items") or []
-            for vmeta in raw_vids:
-                if isinstance(vmeta, Mapping):
-                    opath = str(vmeta.get("object_path") or "")
-                    md = vmeta.get("metadata") if isinstance(vmeta.get("metadata"), Mapping) else {}
-                    desc = str(md.get("default_target_description") or "").strip()
-                    if opath and desc:
-                        video_target_map[opath] = desc
-        except Exception:
-            pass
+        # Execute O(1) prefix listings concurrently (refs/ + channel sets/ + channel music/),
+        # avoiding O(N_episodes) episode/manifest downloads in `list_channel_assets()`.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            refs_fut = pool.submit(
+                ch_store.list_reference_files,
+                include_videos=True,
+                include_voices=True,
+                include_asset_subfolders=True,
+            )
+            ch_media_fut = (
+                pool.submit(ch_store.list_channel_sets_and_music, cid)
+                if want_channel_media
+                else None
+            )
+            refs = refs_fut.result()
+            ch_media = ch_media_fut.result() if ch_media_fut is not None else {"sets": [], "music": []}
 
         categories = refs.get("categories") or {}
         subfolders = refs.get("asset_subfolders") or {}
@@ -1233,24 +1236,16 @@ class WebApiService:
                 except (TypeError, ValueError):
                     pass
             vid_copy = copy.deepcopy(dict(raw_vid))
-            opath = str(vid_copy.get("object_path") or "")
-            if opath in video_target_map and not vid_copy.get("default_target_description"):
-                vid_copy["default_target_description"] = video_target_map[opath]
             videos.append(enrich_public_gcs_item(vid_copy, bucket, gcs_public_host=self.gcs_public_host))
 
-        sets_out: List[Dict[str, Any]] = []
-        music_out: List[Dict[str, Any]] = []
-        ch_kind = get_channel_kind(cid, env=self._env)
-        if cid != CHARACTER_SWAP_CHANNEL_ID and ch_kind != "character_swap":
-            ch_assets = ch_store.list_channel_assets(cid, env=self._env)
-            sets_out = [
-                enrich_public_gcs_item(it, bucket, gcs_public_host=self.gcs_public_host)
-                for it in (ch_assets.get("sets") or [])
-            ]
-            music_out = [
-                enrich_public_gcs_item(it, bucket, gcs_public_host=self.gcs_public_host)
-                for it in (ch_assets.get("music") or [])
-            ]
+        sets_out = [
+            enrich_public_gcs_item(it, bucket, gcs_public_host=self.gcs_public_host)
+            for it in (ch_media.get("sets") or [])
+        ]
+        music_out = [
+            enrich_public_gcs_item(it, bucket, gcs_public_host=self.gcs_public_host)
+            for it in (ch_media.get("music") or [])
+        ]
 
         return {
             "ok": True,

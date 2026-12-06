@@ -1482,8 +1482,17 @@ class FilmsGCSStore:
             )
         bucket = self.require_bucket()
         encoded = urllib.parse.quote(meta["object_path"], safe="")
-        url = f"{self.api_base}/b/{urllib.parse.quote(bucket, safe='')}/o/{encoded}?alt=media"
-        _, _, raw_bytes = self._gcs_request("GET", url, expect_json=False, timeout=30.0)
+        gen_q = ""
+        if meta.get("generation"):
+            gen_q = f"&generation={urllib.parse.quote(str(meta['generation']), safe='')}"
+        url = f"{self.api_base}/b/{urllib.parse.quote(bucket, safe='')}/o/{encoded}?alt=media{gen_q}"
+        _, _, raw_bytes = self._gcs_request(
+            "GET",
+            url,
+            headers={"Cache-Control": "no-cache, no-store"},
+            expect_json=False,
+            timeout=30.0,
+        )
         return bytes(raw_bytes), meta
 
     def get_json(
@@ -1760,6 +1769,7 @@ class FilmsGCSStore:
         content_type: str,
         if_generation_match: Optional[Union[int, str]] = None,
         custom_metadata: Optional[Mapping[str, str]] = None,
+        cache_control: Optional[str] = None,
     ) -> Dict[str, Any]:
         bucket = self.require_bucket()
         boundary = f"platodoom_gcs_{secrets.token_hex(12)}"
@@ -1767,6 +1777,8 @@ class FilmsGCSStore:
             "name": object_path,
             "contentType": content_type,
         }
+        if cache_control:
+            meta_obj["cacheControl"] = str(cache_control)
         if custom_metadata:
             meta_obj["metadata"] = {str(k): str(v) for k, v in custom_metadata.items() if v is not None}
         meta_bytes = json.dumps(meta_obj, ensure_ascii=False).encode("utf-8")
@@ -1979,6 +1991,7 @@ class FilmsGCSStore:
         content_type: str = "",
         if_generation_match: Optional[Union[int, str]] = None,
         custom_metadata: Optional[Mapping[str, str]] = None,
+        cache_control: Optional[str] = None,
         conflict_policy: str = "replace",
     ) -> Dict[str, Any]:
         """Atomically uploads in-memory bytes with optional `ifGenerationMatch` or `conflict_policy`."""
@@ -1995,6 +2008,7 @@ class FilmsGCSStore:
                     content_type=eff_ctype,
                     if_generation_match=gen_match,
                     custom_metadata=custom_metadata,
+                    cache_control=cache_control,
                 ),
                 conflict_policy=conflict_policy,
                 if_generation_match=if_generation_match,
@@ -2045,8 +2059,9 @@ class FilmsGCSStore:
         *,
         if_generation_match: Optional[Union[int, str]] = None,
         custom_metadata: Optional[Mapping[str, str]] = None,
+        cache_control: Optional[str] = "no-cache, max-age=0",
     ) -> Dict[str, Any]:
-        """Serializes and uploads a UTF-8 JSON object with optional `ifGenerationMatch` precondition and inline `custom_metadata`."""
+        """Serializes and uploads a UTF-8 JSON object with optional `ifGenerationMatch` precondition, inline `custom_metadata`, and no-cache edge-bypass defaults."""
         if not isinstance(payload, Mapping):
             raise GCSStorageError("INVALID_JSON_PAYLOAD", "JSON payload must be a mapping.", status_code=400)
         serialized = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
@@ -2056,6 +2071,7 @@ class FilmsGCSStore:
             content_type="application/json",
             if_generation_match=if_generation_match,
             custom_metadata=custom_metadata,
+            cache_control=cache_control,
             conflict_policy="replace",
         )
 
