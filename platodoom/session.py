@@ -86,6 +86,10 @@ VALID_ACCESS_MODES: Tuple[str, ...] = (
 VALID_WORKFLOW_MODES: Tuple[str, ...] = ("plan", "build")
 
 
+class WarmVisionMismatchError(RuntimeError):
+    """Raised when --vision is explicitly requested against a warm text-only (--language-model-only) endpoint."""
+
+
 FALLBACK_MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
     "qwen-9b": {
         "alias": "qwen-9b",
@@ -213,6 +217,93 @@ FALLBACK_MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
         "template_family": "deepseek_r1_distill",
         "description": "Heavy architectural planning & deep mathematical reasoning (A100 40GB/80GB)",
     },
+    "qwen4-35b-official": {
+        "alias": "qwen4-35b-official",
+        "source": "hf_hub",
+        "hf_repo_id": "Qwen/Qwen4-35B-A3B-FP8",
+        "fallback_hf_repo_id": "Qwen/Qwen4-35B-A3B-FP8",
+        "quantized_hf_repo_id": "Qwen/Qwen4-35B-A3B-FP8",
+        "architecture": "Qwen4MoeForConditionalGeneration",
+        "model_type": "qwen4_moe",
+        "preferred_gpu": "H100",
+        "min_gpu_tier": "A100-80GB",
+        "recommended_gpu_tier": "H100",
+        "compatible_gpus": ["G4", "H100", "A100-80GB"],
+        "supported_hardware_tiers": ["G4", "H100", "A100-80GB"],
+        "min_vram_gb": 44.0,
+        "weights_gb": 39.7,
+        "ple_host_ram_gb": 20.5,
+        "ple_offload": True,
+        "vision_capable": True,
+        "supports_vision": True,
+        "cuda_only": True,
+        "strict_precision_variants": True,
+        "stop_token_ids": [248046, 248044],
+        "default_precision_by_gpu": {"G4": "FP8", "H100": "FP8", "A100-80GB": "FP8"},
+        "max_model_len": 1048576,
+        "max_model_len_a100": 1048576,
+        "max_num_seqs": 32,
+        "template_family": "qwen3_chatml",
+        "description": "Official Qwen4-35B-A3B MoE (1M ctx, PLE CPU-offload, vision; A100-80GB/H100/G4)",
+    },
+    "qwen4-cyberfrost-35b": {
+        "alias": "qwen4-cyberfrost-35b",
+        "source": "hf_hub",
+        "hf_repo_id": "Blackfrost-AI/Cyber-Frost-35B-FP8",
+        "fallback_hf_repo_id": "Blackfrost-AI/Cyber-Frost-35B-FP8",
+        "quantized_hf_repo_id": "Blackfrost-AI/Cyber-Frost-35B-NVFP4",
+        "architecture": "Qwen4MoeForConditionalGeneration",
+        "model_type": "qwen4_moe",
+        "preferred_gpu": "H100",
+        "min_gpu_tier": "A100-80GB",
+        "recommended_gpu_tier": "H100",
+        "compatible_gpus": ["G4", "H100", "A100-80GB"],
+        "supported_hardware_tiers": ["G4", "H100", "A100-80GB"],
+        "min_vram_gb": 40.5,
+        "weights_gb": 36.0,
+        "ple_host_ram_gb": 20.5,
+        "ple_offload": True,
+        "vision_capable": True,
+        "supports_vision": True,
+        "cuda_only": True,
+        "strict_precision_variants": True,
+        "stop_token_ids": [248046, 248044],
+        "default_precision_by_gpu": {"G4": "FP8", "H100": "FP8", "A100-80GB": "FP8"},
+        "max_model_len": 1048576,
+        "max_model_len_a100": 1048576,
+        "max_num_seqs": 32,
+        "template_family": "qwen3_chatml",
+        "description": "Blackfrost-AI Cyber-Frost-35B Qwen4 MoE (FP8/NVFP4/BF16, 1M ctx, vision; A100-80GB/H100/G4)",
+    },
+    "qwen4-obliteratus-35b": {
+        "alias": "qwen4-obliteratus-35b",
+        "source": "hf_hub",
+        "hf_repo_id": "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED",
+        "fallback_hf_repo_id": "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED",
+        "quantized_hf_repo_id": "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED",
+        "architecture": "Qwen4MoeForConditionalGeneration",
+        "model_type": "qwen4_moe",
+        "preferred_gpu": "G4",
+        "min_gpu_tier": "G4",
+        "recommended_gpu_tier": "G4",
+        "compatible_gpus": ["G4"],
+        "supported_hardware_tiers": ["G4"],
+        "min_vram_gb": 78.5,
+        "weights_gb": 72.0,
+        "ple_host_ram_gb": 41.0,
+        "ple_offload": True,
+        "vision_capable": True,
+        "supports_vision": True,
+        "cuda_only": True,
+        "strict_precision_variants": True,
+        "stop_token_ids": [248046, 248044],
+        "default_precision_by_gpu": {"G4": "BF16"},
+        "max_model_len": 1048576,
+        "max_model_len_a100": 1048576,
+        "max_num_seqs": 32,
+        "template_family": "qwen3_chatml",
+        "description": "OBLITERATUS Qwen4-35B-A3B BF16 uncensored MoE (1M ctx, vision; G4 96GB only)",
+    },
 }
 
 try:
@@ -335,8 +426,41 @@ def _resolve_config(
 def _fallback_classify_family(identifier: str, override: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Offline neutral family classifier when platodoom.catalog is unavailable (Spec 862)."""
     res = _fallback_classify_family_core(identifier, override)
+    res.setdefault("is_qwen4_family", res.get("architecture_family") == "qwen4_moe")
     res["stop_token_ids"] = list(res.get("eos_token_ids") or [])
     return res
+
+
+def classify_model_family(
+    identifier: str,
+    override: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Classifies model architecture family across Qwen4 MoE, Qwen3.5, Qwen3, DeepSeek, and generic CausalLM."""
+    try:
+        from platodoom.catalog import classify_model_family_neutral
+
+        ovr = override or {}
+        res = classify_model_family_neutral(
+            identifier,
+            model_config=ovr if ovr else None,
+        )
+        fam_name = str(res.get("architecture_family") or "").lower()
+        mt_name = str(res.get("model_type") or "").lower()
+        arch_name = str(res.get("architecture") or "")
+        is_qwen4 = (
+            fam_name == "qwen4_moe"
+            or mt_name in ("qwen4_moe", "qwen4_moe_text", "qwen4")
+            or arch_name == "Qwen4MoeForConditionalGeneration"
+        )
+        out = dict(res)
+        out["is_qwen4_family"] = is_qwen4
+        if is_qwen4:
+            out["is_qwen35_family"] = False
+            out["architecture_family"] = "qwen4_moe"
+            out["vocab_size"] = int(out.get("vocab_size") or 248320)
+        return out
+    except ImportError:
+        return _fallback_classify_family(identifier, override)
 
 
 def _fallback_classify_family_core(identifier: str, override: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -355,6 +479,37 @@ def _fallback_classify_family_core(identifier: str, override: Optional[Dict[str,
     archs = mod_cfg.get("architectures") or ([ovr["architecture"]] if ovr.get("architecture") else [])
     arch_str = str(archs[0]) if archs else ""
     ident_low = str(identifier or "").strip().lower()
+
+    if (
+        mt in ("qwen4_moe", "qwen4_moe_text", "qwen4")
+        or arch_str == "Qwen4MoeForConditionalGeneration"
+        or any(
+            tag in ident_low
+            for tag in (
+                "qwen4",
+                "qwen4-35b",
+                "qwen4_35b",
+                "cyber-frost-35b",
+                "cyberfrost-35b",
+                "obliteratus/qwen4",
+                "qwen4-35b-a3b",
+            )
+        )
+    ):
+        return {
+            "architecture_family": "qwen4_moe",
+            "architecture": arch_str or "Qwen4MoeForConditionalGeneration",
+            "model_type": mt or "qwen4_moe",
+            "loader_kind": "qwen4_moe_conditional_generation",
+            "loader_class_name": "Qwen4MoeForConditionalGeneration",
+            "is_qwen35_family": False,
+            "is_qwen4_family": True,
+            "vocab_size": int(mod_cfg.get("vocab_size") or 248320),
+            "template_family": "qwen3_chatml",
+            "eos_token_ids": [248046, 248044],
+            "eos_token": "<|im_end|>",
+            "bos_token": None,
+        }
 
     if mt in ("qwen3_5_moe", "qwen3_5_moe_text") or arch_str == "Qwen3_5MoeForConditionalGeneration" or (
         ("qwen3.5" in ident_low or "qwen3_5" in ident_low) and ("moe" in ident_low or "35b" in ident_low or "a3b" in ident_low)
@@ -580,6 +735,7 @@ def _resolve_model_profile(alias_or_hf_id: str, config: Optional[Dict[str, Any]]
             if prof.get("hf_repo_id") == key or prof.get("quantized_hf_repo_id") == key:
                 return dict(prof)
         fam = _fallback_classify_family(key)
+        is_q4 = bool(fam.get("is_qwen4_family") or fam.get("architecture_family") == "qwen4_moe")
         return {
             "alias": key,
             "hf_repo_id": key,
@@ -590,15 +746,23 @@ def _resolve_model_profile(alias_or_hf_id: str, config: Optional[Dict[str, Any]]
             "loader_kind": fam["loader_kind"],
             "loader_class_name": fam["loader_class_name"],
             "is_qwen35_family": fam["is_qwen35_family"],
+            "is_qwen4_family": is_q4,
             "vocab_size": fam["vocab_size"],
-            "preferred_gpu": "T4",
-            "compatible_gpus": ["T4", "L4", "A100", "A100-80GB"],
-            "min_vram_gb": 13.5,
+            "preferred_gpu": "H100" if is_q4 else "T4",
+            "compatible_gpus": ["G4", "H100", "A100-80GB"] if is_q4 else ["T4", "L4", "A100", "A100-80GB"],
+            "min_vram_gb": 40.5 if is_q4 else 13.5,
             "stop_token_ids": list(fam["eos_token_ids"]),
-            "precision_by_gpu": {"T4": "gptq_4bit", "L4": "gptq_4bit", "A100": "bfloat16", "A100-80GB": "bfloat16"},
-            "max_model_len": 16384,
+            "precision_by_gpu": (
+                {"G4": "fp8", "H100": "fp8", "A100-80GB": "fp8"}
+                if is_q4
+                else {"T4": "gptq_4bit", "L4": "gptq_4bit", "A100": "bfloat16", "A100-80GB": "bfloat16"}
+            ),
+            "max_model_len": 1048576 if is_q4 else 16384,
+            "max_model_len_a100": 1048576 if is_q4 else None,
             "max_num_seqs": 32,
             "template_family": fam["template_family"],
+            "vision_capable": is_q4,
+            "supports_vision": is_q4,
             "description": f"Custom model checkpoint ({key})",
         }
 
@@ -691,6 +855,7 @@ def _introspect_model_protocol(hf_repo_id_or_alias: str, config: Optional[Dict[s
             "loader_kind": fam_info["loader_kind"],
             "loader_class_name": fam_info["loader_class_name"],
             "is_qwen35_family": bool(fam_info["is_qwen35_family"]),
+            "is_qwen4_family": bool(fam_info.get("is_qwen4_family", False)),
             "vocab_size": fam_info["vocab_size"],
             "template_family": fam,
             "native_jinja_tools": is_qwen_chatml,
@@ -874,7 +1039,94 @@ def _resolve_effective_max_model_len(profile: Mapping[str, Any], gpu_tier: str) 
     tier_norm = str(gpu_tier or "").strip().upper()
     if tier_norm in ("A100", "A100-80GB", "H100", "G4") and profile.get("max_model_len_a100"):
         return int(profile["max_model_len_a100"])
-    return int(profile.get("max_model_len", 16384))
+    if profile.get("max_model_len"):
+        return int(profile["max_model_len"])
+    mt = str(profile.get("model_type") or "").strip().lower()
+    arch = str(profile.get("architecture") or "").strip()
+    if mt in ("qwen4_moe", "qwen4_moe_text") or arch == "Qwen4MoeForConditionalGeneration":
+        return 1048576
+    return 16384
+
+
+def _session_is_vision_capable(model_alias: str, config: Optional[Dict[str, Any]] = None) -> bool:
+    try:
+        from platodoom.catalog import is_vision_capable_model
+
+        return bool(is_vision_capable_model(model_alias, config=config))
+    except ImportError:
+        from platodoom.repl import _is_vision_capable_model
+
+        return bool(_is_vision_capable_model(model_alias, config=config))
+
+
+def _extract_probe_model_vision_and_context(
+    probe: Optional[Mapping[str, Any]],
+    *,
+    record: Optional[Mapping[str, Any]] = None,
+    target_model: Optional[str] = None,
+) -> Tuple[Optional[bool], Optional[int]]:
+    """Extracts live `(vision_enabled, max_model_len)` from `/v1/models` probe `model_details` and registry record."""
+    vision_val: Optional[bool] = None
+    ctx_val: Optional[int] = None
+
+    details = (probe or {}).get("model_details") if isinstance(probe, Mapping) else None
+    matched_rec: Optional[Mapping[str, Any]] = None
+    if isinstance(details, Mapping) and details:
+        clean_target = str(target_model or "").split("@", 1)[0].strip().lower()
+        if clean_target:
+            for k, v in details.items():
+                if not isinstance(v, Mapping):
+                    continue
+                k_low = str(k).strip().lower()
+                root_low = str(v.get("root") or "").strip().lower()
+                if k_low == clean_target or root_low == clean_target or clean_target in k_low:
+                    matched_rec = v
+                    break
+        if matched_rec is None:
+            for v in details.values():
+                if isinstance(v, Mapping):
+                    matched_rec = v
+                    break
+
+    if isinstance(matched_rec, Mapping):
+        if isinstance(matched_rec.get("vision"), bool):
+            vision_val = bool(matched_rec["vision"])
+        else:
+            in_mods = matched_rec.get("input_modalities") or matched_rec.get("input")
+            if isinstance(in_mods, (list, tuple)) and len(in_mods) > 0:
+                vision_val = "image" in [str(m).strip().lower() for m in in_mods]
+            elif str(matched_rec.get("modality") or "").strip().lower() in ("multimodal", "vision", "vlm"):
+                vision_val = True
+        for len_key in ("max_model_len", "context_length", "contextWindow"):
+            raw_len = matched_rec.get(len_key)
+            if isinstance(raw_len, (int, float)) and not isinstance(raw_len, bool) and int(raw_len) > 0:
+                ctx_val = int(raw_len)
+                break
+
+    if isinstance(probe, Mapping):
+        if vision_val is None and isinstance(probe.get("vision"), bool):
+            vision_val = bool(probe["vision"])
+        if ctx_val is None:
+            raw_p_len = probe.get("max_model_len")
+            if isinstance(raw_p_len, (int, float)) and not isinstance(raw_p_len, bool) and int(raw_p_len) > 0:
+                ctx_val = int(raw_p_len)
+
+    if isinstance(record, Mapping):
+        if vision_val is None:
+            for rk in ("vision", "warm_vision_enabled", "enable_vision"):
+                if isinstance(record.get(rk), bool):
+                    vision_val = bool(record[rk])
+                    break
+            if vision_val is None:
+                rec_mods = record.get("input_modalities") or record.get("input")
+                if isinstance(rec_mods, (list, tuple)) and len(rec_mods) > 0:
+                    vision_val = "image" in [str(m).strip().lower() for m in rec_mods]
+        if ctx_val is None:
+            raw_r_len = record.get("max_model_len")
+            if isinstance(raw_r_len, (int, float)) and not isinstance(raw_r_len, bool) and int(raw_r_len) > 0:
+                ctx_val = int(raw_r_len)
+
+    return vision_val, ctx_val
 
 
 def _compact_messages(messages: List[Dict[str, Any]], max_model_len: int = 16384, threshold_ratio: float = 0.80) -> List[Dict[str, Any]]:
@@ -1822,6 +2074,7 @@ class PlatoSession:
         dedicated_gpu: bool = False,
         force_switch: bool = False,
         consumer_type: Optional[str] = None,
+        enable_vision: Optional[bool] = None,
         **kwargs: Any,
     ) -> None:
         self.env: Dict[str, str] = dict(os.environ) if env is None else dict(env)
@@ -1929,6 +2182,10 @@ class PlatoSession:
         self._no_colab: bool = bool(kwargs.get("no_colab", False))
         self._new_gpu: bool = bool(new_gpu or dedicated_gpu)
         self._force_switch: bool = bool(force_switch)
+        self.enable_vision: Optional[bool] = (
+            bool(enable_vision) if enable_vision is not None else None
+        )
+        self.warm_vision_enabled: Optional[bool] = None
         self._consumer_type: str = str(
             consumer_type
             or (
@@ -2237,6 +2494,8 @@ class PlatoSession:
             "active_stack": getattr(self, "active_stack", None),
             "max_model_len": self.max_model_len,
             "max_num_seqs": self.max_num_seqs,
+            "enable_vision": self.enable_vision,
+            "warm_vision_enabled": self.warm_vision_enabled,
             "gpu_role": self.gpu_role,
             "owner_session_slug": self.owner_session_slug,
             "owned_daemon_pid": self.owned_daemon_pid,
@@ -2399,6 +2658,7 @@ class PlatoSession:
         warm_owned_daemon_pid = self.owned_daemon_pid
         warm_adopted_daemon_pid = self.adopted_daemon_pid
         warm_daemon_session_slug = self.daemon_session_slug
+        warm_vision_state = self.warm_vision_enabled
 
         self.session_dir = state_dir
         self.state_dir = state_dir
@@ -2477,6 +2737,8 @@ class PlatoSession:
             self.adopted_daemon_pid = warm_adopted_daemon_pid
             self.daemon_session_slug = warm_daemon_session_slug
             self.owner_session_slug = self.session_slug if warm_gpu_role == "owner" else warm_owner_slug
+            if warm_vision_state is not None:
+                self.warm_vision_enabled = warm_vision_state
             if old_slug != self.session_slug:
                 try:
                     rebind_session_lease(
@@ -2503,6 +2765,10 @@ class PlatoSession:
                             self.owned_daemon_pid = ep_data.get("owned_daemon_pid")
                             self.adopted_daemon_pid = ep_data.get("adopted_daemon_pid")
                             self.daemon_session_slug = ep_data.get("daemon_session_slug")
+                            if isinstance(ep_data.get("warm_vision_enabled"), bool):
+                                self.warm_vision_enabled = bool(ep_data["warm_vision_enabled"])
+                        if self.enable_vision is None and isinstance(ep_data.get("enable_vision"), bool):
+                            self.enable_vision = bool(ep_data["enable_vision"])
                         if ep_data.get("bearer_token") and ep_data["bearer_token"] != "[REDACTED]":
                             self.bearer_token = str(ep_data["bearer_token"])
                 except Exception:
@@ -2758,6 +3024,7 @@ class PlatoSession:
         save: bool = True,
         role: str = "borrower",
         acquire: bool = True,
+        check_vision_mismatch: bool = True,
     ) -> Dict[str, Any]:
         """
         Adopts a verified warm Colab endpoint record (`endpoint_url`, `bearer_token`, `gpu_tier`, `vram_total_gb`)
@@ -2766,6 +3033,20 @@ class PlatoSession:
         norm_url = normalize_colab_endpoint_url(str(record.get("endpoint_url") or ""))
         if not norm_url:
             raise ValueError("Cannot adopt a warm endpoint record with an empty endpoint_url.")
+
+        probe_vision, probe_max_len = _extract_probe_model_vision_and_context(
+            probe,
+            record=record,
+            target_model=self.active_model,
+        )
+        if probe_vision is not None:
+            self.warm_vision_enabled = probe_vision
+        if check_vision_mismatch and self.enable_vision is True and self.warm_vision_enabled is False:
+            raise WarmVisionMismatchError(
+                f"Vision mode was explicitly requested (--vision), but warm GPU endpoint {norm_url} "
+                f"is running text-only (vision=False / --language-model-only) for '{self.active_model}'. "
+                "Use `--new-gpu --vision` to boot a fresh multimodal GPU or reload the model with vision enabled."
+            )
 
         lease_info = (
             dict(record["_lease_info"])
@@ -2846,6 +3127,8 @@ class PlatoSession:
             if isinstance(served, list) and served
             else [self.active_model]
         )
+        if probe_max_len is not None and probe_max_len > 0:
+            self.max_model_len = probe_max_len
 
         if acquire:
             acq = acquire_lease(
@@ -2956,6 +3239,8 @@ class PlatoSession:
                 self._refresh_system_prompt()
             try:
                 adopted = self._adopt_warm_endpoint_record(cand, probe, save=True, role="borrower", acquire=True)
+            except WarmVisionMismatchError:
+                raise
             except Exception:
                 return None
             return {
@@ -3012,11 +3297,12 @@ class PlatoSession:
                     save=False,
                     role=claimed_role,
                     acquire=not claimed_by_us,
+                    check_vision_mismatch=False,
                 )
                 if stack_specs and self.stack_preset:
                     self.configure_stack(self.stack_preset)
                 else:
-                    self.switch_model(eff_model, force_switch=eff_force)
+                    self.switch_model(eff_model, force_switch=eff_force, enable_vision=self.enable_vision)
                 self.save_state()
                 self._sync_standby_if_small()
                 return {
@@ -3147,6 +3433,20 @@ class PlatoSession:
             if probe.get("online"):
                 if probe.get("models"):
                     self.resident_models = [str(m) for m in probe["models"] if str(m).strip()]
+                probe_vision, probe_max_len = _extract_probe_model_vision_and_context(
+                    probe,
+                    target_model=self.active_model,
+                )
+                if probe_vision is not None:
+                    self.warm_vision_enabled = probe_vision
+                if probe_max_len is not None and probe_max_len > 0:
+                    self.max_model_len = probe_max_len
+                if self.enable_vision is True and self.warm_vision_enabled is False:
+                    raise WarmVisionMismatchError(
+                        f"Vision mode was explicitly requested (--vision), but warm GPU endpoint {self.endpoint_url} "
+                        f"is running text-only (vision=False / --language-model-only) for '{self.active_model}'. "
+                        "Use `--new-gpu --vision` to boot a fresh multimodal GPU or reload the model with vision enabled."
+                    )
                 try:
                     heartbeat_lease(
                         self.endpoint_url,
@@ -3175,7 +3475,7 @@ class PlatoSession:
                     if isinstance(self.active_stack, dict) and int(self.active_stack.get("model_count", 1)) > 1 and self.stack_preset:
                         self.configure_stack(self.stack_preset)
                     else:
-                        self.switch_model(self.active_model, force_switch=self._force_switch)
+                        self.switch_model(self.active_model, force_switch=self._force_switch, enable_vision=self.enable_vision)
                     self.save_state()
                     self._sync_standby_if_small()
                     return {
@@ -3248,6 +3548,7 @@ class PlatoSession:
             "force_switch": self._force_switch,
             "allow_cross_registry_warm": not self._new_gpu,
             "consumer_type": self._consumer_type,
+            "enable_vision": self.enable_vision,
         }
         try:
             sig = inspect.signature(ensure_colab_serving_endpoint)
@@ -3276,6 +3577,17 @@ class PlatoSession:
                 pass
         if rec.get("served_models"):
             self.resident_models = [str(m) for m in rec["served_models"] if str(m).strip()]
+        if isinstance(rec.get("vision"), bool):
+            self.warm_vision_enabled = bool(rec["vision"])
+        elif self.enable_vision is not None:
+            self.warm_vision_enabled = bool(self.enable_vision)
+        if isinstance(rec.get("max_model_len"), (int, float)) and not isinstance(rec.get("max_model_len"), bool) and int(rec["max_model_len"]) > 0:
+            self.max_model_len = int(rec["max_model_len"])
+        if self.enable_vision is True and self.warm_vision_enabled is False:
+            raise WarmVisionMismatchError(
+                f"Vision mode was explicitly requested (--vision), but endpoint {self.endpoint_url} "
+                f"reported vision=False for '{self.active_model}'."
+            )
 
         rec_role = str(rec.get("gpu_role") or "").strip().lower()
         is_borrowed_rec = (
@@ -3662,6 +3974,36 @@ class PlatoSession:
             "remote_load": remote_resp,
         }
 
+    def will_model_switch_require_boot_or_reload(self, target_alias: str) -> bool:
+        """Returns True iff switching to `target_alias` will boot a new GPU or reload the active GPU model."""
+        raw = str(target_alias or "").strip()
+        if not raw:
+            return False
+        if not self.endpoint_url:
+            return True
+        try:
+            prof = _resolve_model_profile(raw, self.config)
+            resolved_target = str(prof.get("alias") or raw)
+        except Exception:
+            resolved_target = raw.split("@", 1)[0].strip()
+
+        co_resident_aliases = [
+            str(m.get("alias"))
+            for m in ((self.active_stack or {}).get("models") or [])
+            if isinstance(m, dict) and m.get("alias")
+        ]
+        if (
+            isinstance(self.active_stack, dict)
+            and int(self.active_stack.get("model_count", 1)) > 1
+            and resolved_target in co_resident_aliases
+        ):
+            return False
+
+        resident = list(getattr(self, "resident_models", None) or [self.active_model])
+        if resolved_target == self.active_model and resolved_target in resident:
+            return False
+        return True
+
     def switch_model(
         self,
         new_alias: str,
@@ -3669,6 +4011,7 @@ class PlatoSession:
         provisioner_callback: Optional[Callable[[str, str, Dict[str, Any]], Optional[Dict[str, Any]]]] = None,
         *,
         force_switch: Optional[bool] = None,
+        enable_vision: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """
         Switches the active model mid-session (`/model <alias>`, FR-2.1.4, FR-3.2, AC-4)
@@ -3687,6 +4030,14 @@ class PlatoSession:
             raise ValueError(syntax_err or f"Invalid model identifier '{target_alias}'.")
 
         eff_force = self._force_switch if force_switch is None else bool(force_switch)
+        if enable_vision is not None:
+            eff_vision: Optional[bool] = bool(enable_vision)
+        elif not _session_is_vision_capable(target_alias, config=self.config):
+            eff_vision = False
+        else:
+            eff_vision = self.enable_vision
+        post_vision: Optional[bool] = None
+        post_max_len: Optional[int] = None
         previous_model = self.active_model
         previous_gpu = self.gpu_tier
         prev_ep = self.endpoint_url
@@ -3773,7 +4124,17 @@ class PlatoSession:
             )
             warm_match = warm_res.get("match_type")
             warm_cand = warm_res.get("candidate")
-            if warm_match == "exact_model_loaded" and isinstance(warm_cand, dict) and warm_cand.get("endpoint_url"):
+            warm_probe_v, _ = _extract_probe_model_vision_and_context(
+                warm_res.get("probe"),
+                record=warm_cand if isinstance(warm_cand, Mapping) else None,
+                target_model=resolved_candidate_alias,
+            )
+            if (
+                warm_match == "exact_model_loaded"
+                and isinstance(warm_cand, dict)
+                and warm_cand.get("endpoint_url")
+                and not (eff_vision is True and warm_probe_v is False)
+            ):
                 next_endpoint_url = normalize_colab_endpoint_url(str(warm_cand["endpoint_url"]))
                 cand_tok = resolve_serving_bearer_token(record=warm_cand)
                 if cand_tok and cand_tok != "EMPTY":
@@ -3905,6 +4266,8 @@ class PlatoSession:
                     "precision": vram_check.get("selected_precision", "gptq_4bit"),
                     "max_model_len": _resolve_effective_max_model_len(new_profile, next_gpu_tier),
                 }
+                if eff_vision is not None:
+                    req_body["enable_vision"] = bool(eff_vision)
                 req = urllib.request.Request(
                     switch_url,
                     data=json.dumps(req_body).encode("utf-8"),
@@ -4010,19 +4373,27 @@ class PlatoSession:
                         next_daemon_session_slug = str(cb_res.get("daemon_session_slug") or self.session_slug)
                 elif transition_mode == "isolated_gpu" and not self._no_colab and not self._explicit_endpoint_requested:
                     iso_token = _generate_bearer_token()
-                    iso_rec = ensure_colab_serving_endpoint(
-                        repo_dir=self.workspace_dir,
-                        auto_provision=True,
-                        include_global=False,
-                        headless_launch=True,
-                        session_slug=self.session_slug,
-                        model_alias=target_alias,
-                        bearer_token=iso_token,
-                        gpu_override=norm_pref_gpu,
-                        new_gpu=True,
-                        allow_cross_registry_warm=False,
-                        consumer_type=self._consumer_type,
-                    )
+                    iso_kwargs: Dict[str, Any] = {
+                        "repo_dir": self.workspace_dir,
+                        "auto_provision": True,
+                        "include_global": False,
+                        "headless_launch": True,
+                        "session_slug": self.session_slug,
+                        "model_alias": target_alias,
+                        "bearer_token": iso_token,
+                        "gpu_override": norm_pref_gpu,
+                        "new_gpu": True,
+                        "allow_cross_registry_warm": False,
+                        "consumer_type": self._consumer_type,
+                        "enable_vision": eff_vision,
+                    }
+                    try:
+                        iso_sig = inspect.signature(ensure_colab_serving_endpoint)
+                        if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in iso_sig.parameters.values()):
+                            iso_kwargs = {k: v for k, v in iso_kwargs.items() if k in iso_sig.parameters}
+                    except (ValueError, TypeError):
+                        pass
+                    iso_rec = ensure_colab_serving_endpoint(**iso_kwargs)
                     next_endpoint_url = normalize_colab_endpoint_url(str(iso_rec.get("endpoint_url") or ""))
                     iso_tok = str(iso_rec.get("bearer_token") or iso_rec.get("auth_token") or iso_token).strip()
                     if iso_tok and iso_tok != "EMPTY":
@@ -4069,6 +4440,15 @@ class PlatoSession:
                     )
                 if post_probe.get("models"):
                     self.resident_models = [str(m) for m in post_probe["models"] if str(m).strip()]
+                post_vision, post_max_len = _extract_probe_model_vision_and_context(
+                    post_probe,
+                    target_model=resolved_target_alias,
+                )
+                if eff_vision is True and post_vision is False:
+                    raise WarmVisionMismatchError(
+                        f"Post-switch verification failed: vision mode was requested for '{resolved_target_alias}', "
+                        f"but endpoint '{next_endpoint_url}' reported vision=False."
+                    )
         except Exception:
             if claimed_switch_url:
                 try:
@@ -4113,6 +4493,16 @@ class PlatoSession:
         self.model_id = self.hf_repo_id
         self.storage_uri = new_storage_uri
         self.max_model_len = _resolve_effective_max_model_len(new_profile, self.gpu_tier)
+        if post_max_len is not None and post_max_len > 0:
+            self.max_model_len = post_max_len
+        if post_vision is not None:
+            self.warm_vision_enabled = post_vision
+        elif next_endpoint_url and eff_vision is not None:
+            self.warm_vision_enabled = eff_vision
+        if enable_vision is not None:
+            self.enable_vision = bool(enable_vision)
+        elif not _session_is_vision_capable(resolved_target_alias, config=self.config):
+            self.enable_vision = False
         next_prof_seqs = int(new_profile.get("max_num_seqs", next_tier_seqs))
         self.max_num_seqs = max(int(next_tier_seqs), next_prof_seqs) if not self.gpu_tier.lower().startswith("v") else next_prof_seqs
         self.protocol_profile = _introspect_model_protocol(self.hf_repo_id, self.config)
@@ -4166,6 +4556,9 @@ class PlatoSession:
             "owner_session_slug": self.owner_session_slug,
             "transition_mode": transition_mode,
             "transition_type": transition_type,
+            "enable_vision": self.enable_vision,
+            "warm_vision_enabled": self.warm_vision_enabled,
+            "max_model_len": self.max_model_len,
             "vram_check": vram_check,
             "protocol_profile": self.protocol_profile,
             "remote_switch": remote_switch_response,
@@ -4485,7 +4878,12 @@ class PlatoSession:
             "output": msg,
         }
 
-    def handle_slash_command(self, raw_line: str) -> Dict[str, Any]:
+    def handle_slash_command(
+        self,
+        raw_line: str,
+        *,
+        enable_vision: Optional[bool] = None,
+    ) -> Dict[str, Any]:
         """
         Executes built-in interactive slash commands (`/plan`, `/build`, `/mode`, `/model`, `/access`,
         `/history`, `/sessions`, `/resume`, `/new`, `/rename`, `/delete-session`, `/status`, `/skills`,
@@ -4608,14 +5006,26 @@ class PlatoSession:
                 }
             arg_tokens = [t.strip() for t in arg.split() if t.strip()]
             cmd_force_switch = any(t.lower() in ("--force-switch", "--force") for t in arg_tokens)
-            model_tokens = [t for t in arg_tokens if t.lower() not in ("--force-switch", "--force")]
+            cmd_vision: Optional[bool] = enable_vision
+            if any(t.lower() == "--vision" for t in arg_tokens):
+                cmd_vision = True
+            elif any(t.lower() == "--no-vision" for t in arg_tokens):
+                cmd_vision = False
+            model_tokens = [
+                t for t in arg_tokens
+                if t.lower() not in ("--force-switch", "--force", "--vision", "--no-vision")
+            ]
             target_arg = (model_tokens[0] if model_tokens else "").strip().strip("[]")
             if target_arg.isdigit():
                 pick_idx = int(target_arg) - 1
                 if 0 <= pick_idx < len(ordered_aliases):
                     target_arg = ordered_aliases[pick_idx]
             try:
-                sw = self.switch_model(target_arg, force_switch=(True if cmd_force_switch else None))
+                sw = self.switch_model(
+                    target_arg,
+                    force_switch=(True if cmd_force_switch else None),
+                    enable_vision=cmd_vision,
+                )
             except (ValueError, RuntimeError) as exc:
                 return {
                     "ok": False,
@@ -4844,6 +5254,9 @@ class PlatoSession:
                 "vram_total_gb": self.vram_total_gb,
                 "stack_preset": getattr(self, "stack_preset", None),
                 "active_stack": getattr(self, "active_stack", None),
+                "max_model_len": self.max_model_len,
+                "enable_vision": self.enable_vision,
+                "warm_vision_enabled": self.warm_vision_enabled,
                 "workflow_mode": self.workflow_mode,
                 "access_mode": self.access_mode,
                 "endpoint_url": self.endpoint_url,
@@ -4877,9 +5290,14 @@ class PlatoSession:
                     else str(eff_gpu_role)
                 )
             )
+            vision_summary = ""
+            if self.warm_vision_enabled is not None:
+                vision_summary = f" | Vision: {'ON' if self.warm_vision_enabled else 'OFF (text-only)'}"
+            elif self.enable_vision is not None:
+                vision_summary = f" | Vision: {'ON' if self.enable_vision else 'OFF (text-only)'}"
             status_info["output"] = (
                 f"Session: {self.session_slug} ('{self.title}') | Model: {self.active_model} ({self.hf_repo_id}) | "
-                f"GPU: {self.gpu_tier} ({self.vram_total_gb:.0f}GB {mem_type}){stack_summary} | Role: {role_summary} | "
+                f"GPU: {self.gpu_tier} ({self.vram_total_gb:.0f}GB {mem_type}){stack_summary}{vision_summary} | Role: {role_summary} | "
                 f"Mode: {self.workflow_mode} ({self.access_mode}) | "
                 f"Messages: {len(self.messages)} | Skills: {status_info['skills_count']} | MCP: {status_info['mcp_servers_count']}"
             )
@@ -5618,6 +6036,12 @@ class PlatoSession:
                 ctk = sampling_kwargs["chat_template_kwargs"]
                 if "enable_thinking" in ctk and ctk["enable_thinking"] is not None:
                     caller_thinking = bool(ctk["enable_thinking"])
+            if caller_thinking is None and sampling_kwargs.get("reasoning_effort") is not None:
+                eff_raw = str(sampling_kwargs["reasoning_effort"]).strip().lower()
+                if eff_raw in ("none", "off", "disabled", "false", "0"):
+                    caller_thinking = False
+                elif eff_raw in ("low", "medium", "high", "xhigh", "on", "enabled", "true", "1"):
+                    caller_thinking = True
 
         use_omp_harness = (
             os.environ.get("PLATODOOM_USE_OMP") == "1"

@@ -9,6 +9,7 @@ visual_taste_direction_859_v1, LANGUAGE.md, RULE[user_global]
 from __future__ import annotations
 
 import functools
+import inspect
 import json
 import os
 from pathlib import Path
@@ -527,6 +528,24 @@ MODEL_ROW_SPECS: Dict[str, Dict[str, str]] = {
         "quant": "AWQ 4-bit",
         "desc": "Qwen3.8 27B frontier coding, reasoning & vision",
     },
+    "qwen4-35b-official": {
+        "source": "HF Hub",
+        "gpu": "H100/G4",
+        "quant": "FP8 / BF16",
+        "desc": "Qwen/Qwen4-35B-A3B-FP8 (39.7G GPU + 20.5G PLE RAM; 1M ctx, vision)",
+    },
+    "qwen4-cyberfrost-35b": {
+        "source": "HF Hub",
+        "gpu": "H100/G4",
+        "quant": "FP8/NVFP4",
+        "desc": "Blackfrost-AI/Cyber-Frost-35B-FP8 (36.0G GPU + 20.5G PLE RAM; NVFP4 27.9G G4)",
+    },
+    "qwen4-obliteratus-35b": {
+        "source": "HF Hub",
+        "gpu": "G4   96GB",
+        "quant": "BF16",
+        "desc": "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED (72.0G GPU + 41.0G PLE RAM; G4 only)",
+    },
     "qwen-9b": {
         "source": "HF Hub",
         "gpu": "T4  16GB",
@@ -658,15 +677,21 @@ def render_startup_model_table(
     image_heading_shown = False
     for idx, alias in enumerate(ordered, start=1):
         prof = catalog.get(alias, {})
-        spec = MODEL_ROW_SPECS.get(
-            alias,
-            {
+        if alias in MODEL_ROW_SPECS:
+            spec = MODEL_ROW_SPECS[alias]
+        else:
+            ple_ram = prof.get("ple_host_ram_gb") or prof.get("host_ram_ple_gb")
+            w_gb = prof.get("gpu_resident_weights_gb") or prof.get("weights_gb")
+            repo_lbl = str(prof.get("hf_repo_id") or alias)
+            desc_fallback = prof.get("description", alias)
+            if ple_ram and w_gb:
+                desc_fallback = f"{repo_lbl} ({float(w_gb):.1f}G GPU + {float(ple_ram):.1f}G PLE RAM)"
+            spec = {
                 "source": "HF Hub" if not prof.get("storage_uri") else "GCS",
                 "gpu": f"{prof.get('preferred_gpu', 'T4')} 16GB",
                 "quant": "Default",
-                "desc": prof.get("description", alias),
-            },
-        )
+                "desc": desc_fallback,
+            }
 
         if prof.get("modality") == "image" and not image_heading_shown:
             lines.append(dim(f"  {BOX_HORIZONTAL * (w - 6)}"))
@@ -747,8 +772,169 @@ def render_hardware_stack_table(tier_filter: Optional[str] = None) -> List[str]:
 
 
 # ---------------------------------------------------------------------------
-# 2. Interactive Startup Model & Access Mode Selector (FR-1.1, FR-3.1, AC-2)
+# 2. Interactive Startup Model & Access Mode Selector + Pre-Boot Vision Prompt
 # ---------------------------------------------------------------------------
+
+_VISION_CAPABLE_ALIASES = frozenset(
+    {
+        "qwen-9b",
+        "qwen-27b",
+        "qwen-27b-36",
+        "qwen3.8-27b",
+        "qwen-27b-38",
+        "qwen-35b-moe",
+        "qwen-122b-moe",
+        "qwen4-35b-official",
+        "qwen4-cyberfrost-35b",
+        "qwen4-obliteratus-35b",
+    }
+)
+_TEXT_ONLY_ALIASES = frozenset(
+    {
+        "r1-7b",
+        "r1-14b",
+        "r1-32b",
+        "qwen-4b",
+        "qwen-8b",
+        "qwen-14b",
+        "qwen-30b-moe",
+        "qwen-coder-30b-moe",
+        "deepseek-v2-lite",
+    }
+)
+
+
+def _is_vision_capable_model(
+    model_alias: str,
+    *,
+    config: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Checks whether `model_alias` supports multimodal image inputs via `platodoom.catalog` with safe fallback."""
+    try:
+        from platodoom.catalog import is_vision_capable_model
+
+        return bool(is_vision_capable_model(model_alias, config=config))
+    except ImportError:
+        pass
+
+    raw = str(model_alias or "").strip()
+    if not raw:
+        return False
+    clean = raw.split("@", 1)[0].strip() if ("@" in raw and not Path(raw).expanduser().exists()) else raw
+    low = clean.lower()
+
+    if low in _TEXT_ONLY_ALIASES:
+        return False
+    if low in _VISION_CAPABLE_ALIASES:
+        return True
+
+    try:
+        catalog = _get_catalog(config)
+    except Exception:
+        catalog = {}
+    prof: Dict[str, Any] = {}
+    if clean in catalog:
+        prof = catalog[clean]
+    elif low in catalog:
+        prof = catalog[low]
+    else:
+        for entry in catalog.values():
+            if not isinstance(entry, dict):
+                continue
+            cand_repos = [
+                str(entry.get("hf_repo_id") or "").lower(),
+                str(entry.get("quantized_hf_repo_id") or "").lower(),
+                str(entry.get("fallback_hf_repo_id") or "").lower(),
+            ]
+            for pv in (entry.get("precision_variants") or {}).values():
+                if isinstance(pv, dict) and pv.get("hf_repo_id"):
+                    cand_repos.append(str(pv["hf_repo_id"]).lower())
+            if low in cand_repos:
+                prof = entry
+                break
+
+    if prof:
+        if str(prof.get("modality") or "").lower() == "image" or str(prof.get("model_type") or "").lower() == "diffusion_image":
+            return False
+        for key in ("supports_vision", "vision_capable"):
+            if isinstance(prof.get(key), bool):
+                return bool(prof[key])
+        prof_alias = str(prof.get("alias") or "").lower()
+        if prof_alias in _TEXT_ONLY_ALIASES:
+            return False
+        if prof_alias in _VISION_CAPABLE_ALIASES:
+            return True
+        arch = str(prof.get("architecture") or "")
+        if any(arch.endswith(sfx) for sfx in ("ForConditionalGeneration", "ForVision2Seq", "ImageTextToText")):
+            return True
+
+    if any(tok in low for tok in ("flux-klein", "flux.2-klein", "z-image-turbo")):
+        return False
+    if any(
+        tok in low
+        for tok in (
+            "qwen4",
+            "cyber-frost-35b",
+            "cyberfrost-35b",
+            "obliteratus/qwen4",
+            "qwen3.5",
+            "qwen3_5",
+            "qwen3.8",
+            "qwen3_8",
+        )
+    ):
+        return True
+    return False
+
+
+def should_prompt_preboot_vision(
+    *,
+    model_alias: str,
+    explicit_vision: Optional[bool],
+    is_tty: Optional[bool] = None,
+    non_interactive: bool = False,
+    as_json: bool = False,
+    dry_run: bool = False,
+    no_colab: bool = False,
+    has_explicit_endpoint: bool = False,
+    warm_attached: bool = False,
+    config: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Returns True iff the CLI/REPL should ask `Vision? [y/N]:` before booting or reloading a GPU."""
+    if explicit_vision is not None:
+        return False
+    if non_interactive or as_json or dry_run or no_colab or has_explicit_endpoint or warm_attached:
+        return False
+    tty_ok = sys.stdin.isatty() if is_tty is None else bool(is_tty)
+    if not tty_ok:
+        return False
+    return _is_vision_capable_model(model_alias, config=config)
+
+
+def prompt_preboot_vision_choice(
+    *,
+    model_alias: str,
+    input_fn: Optional[Callable[[str], str]] = None,
+    output_fn: Callable[[str], None] = print,
+) -> bool:
+    """Prompts `Vision? [y/N]:` interactively, defaulting to False (text-only) and re-prompting on invalid input."""
+    _ = model_alias
+    reader = input_fn or input
+    while True:
+        raw = reader("Vision? [y/N]: ")
+        if raw is None:
+            raise EOFError
+        if "\x03" in raw:
+            raise KeyboardInterrupt
+        if "\x04" in raw:
+            raise EOFError
+        ans = raw.strip().lower()
+        if ans in ("", "n", "no"):
+            return False
+        if ans in ("y", "yes"):
+            return True
+        output_fn("Please enter y or n (Enter for No)")
+
 
 def prompt_startup_model_and_access(
     config: Optional[Dict[str, Any]] = None,
@@ -1246,9 +1432,18 @@ def render_compact_top_left_welcome(session: Any) -> str:
         elif g_role == "borrower":
             owner_lbl = o_slug or "unknown"
             role_badge = f" · {cyan(f'borrower (owner: {owner_lbl})')}"
+    vision_badge = ""
+    warm_v = getattr(session, "warm_vision_enabled", None)
+    req_v = getattr(session, "enable_vision", None)
+    if warm_v is not None:
+        vision_badge = f" · {b_green('Vision: ON') if warm_v else dim('Vision: OFF (text-only)')}"
+    elif req_v is not None:
+        vision_badge = f" · {b_green('Vision: ON') if req_v else dim('Vision: OFF (text-only)')}"
+    elif getattr(session, "endpoint_url", None) and _is_vision_capable_model(model, config=getattr(session, "config", None)):
+        vision_badge = f" · {dim('Vision: OFF (text-only)')}"
     return "\n".join(
         [
-            f"{b_cyan('platodoom v1.0.1')} {dim(f'· {model} ({gpu})')}{role_badge}",
+            f"{b_cyan('platodoom v1.0.1')} {dim(f'· {model} ({gpu})')}{role_badge}{vision_badge}",
             dim(ws_display),
             "",
             f"{bar} {mode_label} {bold('is the active agent mode')}",
@@ -1319,6 +1514,30 @@ def run_interactive_repl(
                 output_fn(dim(notice))
 
         if auto_provision_on_start and not getattr(session, "endpoint_url", None):
+            if should_prompt_preboot_vision(
+                model_alias=getattr(session, "active_model", "qwen3.8-27b"),
+                explicit_vision=getattr(session, "enable_vision", None),
+                is_tty=(sys.stdin.isatty() if input_fn is None else False),
+                non_interactive=False,
+                as_json=False,
+                dry_run=False,
+                no_colab=bool(getattr(session, "_no_colab", False)),
+                has_explicit_endpoint=bool(getattr(session, "_explicit_endpoint_requested", False)),
+                warm_attached=False,
+                config=getattr(session, "config", None),
+            ):
+                try:
+                    session.enable_vision = prompt_preboot_vision_choice(
+                        model_alias=getattr(session, "active_model", "qwen3.8-27b"),
+                        input_fn=read_line,
+                        output_fn=output_fn,
+                    )
+                except (EOFError, KeyboardInterrupt):
+                    output_fn(f"\nExiting platodoom REPL. Session '{getattr(session, 'session_slug', 'unknown')}' state saved.")
+                    if callable(getattr(session, "release_lease", None)):
+                        session.release_lease()
+                    session.save_state()
+                    return 0
             output_fn(format_provisioning_stage_banner(0, None, session.active_model, session.gpu_tier))
             session.ensure_endpoint(auto_provision=True, headless_launch=True)
             output_fn(format_provisioning_stage_banner(6, None, session.active_model, session.gpu_tier))
@@ -1526,13 +1745,80 @@ def run_interactive_repl(
                             output_fn(dim(f"[platodoom] Active model unchanged: {cur_model}"))
                             continue
 
-                    if chosen_arg.isdigit():
-                        pick_idx = int(chosen_arg) - 1
+                    raw_tokens = [t.strip() for t in chosen_arg.split() if t.strip()]
+                    explicit_switch_vision: Optional[bool] = None
+                    if any(t.lower() == "--vision" for t in raw_tokens):
+                        explicit_switch_vision = True
+                    elif any(t.lower() == "--no-vision" for t in raw_tokens):
+                        explicit_switch_vision = False
+                    model_only_tokens = [
+                        t for t in raw_tokens
+                        if t.lower() not in ("--force-switch", "--force", "--vision", "--no-vision")
+                    ]
+                    target_tok = (model_only_tokens[0] if model_only_tokens else "").strip().strip("[]")
+                    if target_tok.isdigit():
+                        raw_model_tok = model_only_tokens[0]
+                        pick_idx = int(target_tok) - 1
                         if 0 <= pick_idx < len(ordered_aliases):
-                            chosen_arg = ordered_aliases[pick_idx]
+                            target_tok = ordered_aliases[pick_idx]
+                            new_tokens = [
+                                target_tok if t == raw_model_tok else t
+                                for t in raw_tokens
+                            ]
+                            chosen_arg = " ".join(new_tokens)
+
+                    eff_switch_vision = explicit_switch_vision
+                    if target_tok:
+                        needs_boot_or_reload = (
+                            bool(session.will_model_switch_require_boot_or_reload(target_tok))
+                            if callable(getattr(session, "will_model_switch_require_boot_or_reload", None))
+                            else True
+                        )
+                        if should_prompt_preboot_vision(
+                            model_alias=target_tok,
+                            explicit_vision=explicit_switch_vision,
+                            is_tty=(True if input_fn is not None else sys.stdin.isatty()),
+                            non_interactive=False,
+                            as_json=False,
+                            dry_run=False,
+                            no_colab=bool(getattr(session, "_no_colab", False)),
+                            has_explicit_endpoint=bool(getattr(session, "_explicit_endpoint_requested", False)),
+                            warm_attached=not needs_boot_or_reload,
+                            config=getattr(session, "config", None),
+                        ):
+                            try:
+                                eff_switch_vision = prompt_preboot_vision_choice(
+                                    model_alias=target_tok,
+                                    input_fn=read_line,
+                                    output_fn=output_fn,
+                                )
+                            except (EOFError, KeyboardInterrupt):
+                                output_fn(
+                                    dim(
+                                        f"[platodoom] Model switch to '{target_tok}' cancelled; "
+                                        f"active model unchanged ({getattr(session, 'active_model', 'unknown')})."
+                                    )
+                                )
+                                continue
 
                     try:
-                        slash_res = session.handle_slash_command(f"/model {chosen_arg}")
+                        slash_cmd_str = f"/model {chosen_arg}"
+                        slash_kwargs: Dict[str, Any] = {}
+                        if eff_switch_vision is not None:
+                            accepts_vision_kw = False
+                            try:
+                                ssig = inspect.signature(session.handle_slash_command)
+                                accepts_vision_kw = (
+                                    "enable_vision" in ssig.parameters
+                                    or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ssig.parameters.values())
+                                )
+                            except (ValueError, TypeError):
+                                accepts_vision_kw = False
+                            if accepts_vision_kw:
+                                slash_kwargs["enable_vision"] = eff_switch_vision
+                            elif explicit_switch_vision is None:
+                                slash_cmd_str += " --vision" if eff_switch_vision else " --no-vision"
+                        slash_res = session.handle_slash_command(slash_cmd_str, **slash_kwargs)
                         if slash_res.get("output"):
                             output_fn(str(slash_res["output"]))
                     except Exception as exc:
