@@ -513,6 +513,78 @@ except ImportError:
     _resolve_ssot_stack = None
     _resolve_ssot_multi_model_agents = None
 
+DEFAULT_VLLM_VENV_DIR: str = "/opt/vllm-venv"
+DEFAULT_VLLM_BIN: str = "/opt/vllm-venv/bin/vllm"
+QWEN4_VLLM_VENV_DIR: str = "/opt/vllm-qwen4-venv"
+QWEN4_VLLM_BIN: str = "/opt/vllm-qwen4-venv/bin/vllm"
+QWEN4_VLLM_SENTINEL_PATH: str = "/opt/vllm-qwen4-venv/.platodoom_qwen4_ready.json"
+QWEN4_VLLM_WHEEL_INDEX_URL: str = "https://wheels.vllm.ai/nightly"
+try:
+    from platodoom.catalog import (
+        QWEN4_RUNTIME_PACKAGES as _SSOT_QWEN4_RUNTIME_PACKAGES,
+        QWEN4_VLLM_WHEEL_SPEC as _SSOT_QWEN4_VLLM_WHEEL_SPEC,
+        is_qwen4_model as _ssot_is_qwen4_model,
+    )
+    QWEN4_VLLM_WHEEL_SPEC: str = _SSOT_QWEN4_VLLM_WHEEL_SPEC
+    QWEN4_RUNTIME_PACKAGES: Tuple[str, ...] = tuple(_SSOT_QWEN4_RUNTIME_PACKAGES)
+except ImportError:
+    _ssot_is_qwen4_model = None
+    QWEN4_VLLM_WHEEL_SPEC = (
+        "https://wheels.vllm.ai/54d590dfea08569e5b366ac52fa78aea37015697/"
+        "vllm-0.35.0rc1.dev448%2Bg54d590dfe-cp38-abi3-manylinux_2_28_x86_64.whl"
+    )
+    QWEN4_RUNTIME_PACKAGES = (
+        "transformers>=5.27.0",
+        "tiktoken",
+        "ninja",
+        "pillow",
+        "hf_transfer",
+        "fastsafetensors",
+    )
+
+
+def _requires_qwen4_vllm_engine(
+    model_alias: Optional[str] = None,
+    stack_models: Optional[Any] = None,
+) -> bool:
+    """Returns True iff the primary model or any active model in stack_models requires the isolated Qwen4 vLLM engine."""
+    def _is_q4(item: Any) -> bool:
+        if item is None:
+            return False
+        if callable(_ssot_is_qwen4_model):
+            try:
+                if _ssot_is_qwen4_model(item):
+                    return True
+            except Exception:
+                pass
+        if isinstance(item, Mapping):
+            raw = str(item.get("alias") or item.get("model_alias") or item.get("model") or item.get("hf_repo_id") or "")
+            mt = str(item.get("model_type") or "").lower()
+            if mt in ("qwen4_moe", "qwen4_moe_text", "qwen4"):
+                return True
+        else:
+            raw = str(item or "")
+        low = raw.split("@", 1)[0].strip().lower()
+        return any(tok in low for tok in ("qwen4", "cyber-frost-35b", "cyberfrost-35b"))
+
+    if _is_q4(model_alias):
+        return True
+    parsed_stack = stack_models
+    if isinstance(stack_models, str) and stack_models.strip():
+        try:
+            parsed_stack = json.loads(stack_models)
+        except Exception:
+            parsed_stack = [stack_models]
+    if isinstance(parsed_stack, (list, tuple)):
+        for entry in parsed_stack:
+            if isinstance(entry, Mapping):
+                ag = entry.get("agent_count")
+                if ag is not None and int(ag) <= 0:
+                    continue
+            if _is_q4(entry):
+                return True
+    return False
+
 
 class ColabStageLabelMap(dict):
     """Hybrid dict + sequence of dynamic Colab stage labels supporting both key and index lookups."""
@@ -549,9 +621,14 @@ def get_colab_stage_labels(
             f"Cell 3/6: Downloading {effective_model} ({repo_label}) weights from HuggingFace Hub"
         )
 
+    cell1_label = (
+        "Cell 1/6: Provisioning isolated /opt/vllm-qwen4-venv (pinned Qwen4 vLLM wheel, transformers>=5.27.0, tiktoken)"
+        if _requires_qwen4_vllm_engine(effective_model)
+        else "Cell 1/6: Provisioning isolated /opt/vllm-venv (vllm==0.33.0, fastsafetensors, hf_transfer, kernel cache)"
+    )
     ordered = [
         f"Stage 0: Allocating Google Colab {effective_gpu} GPU VM for {effective_model}",
-        "Cell 1/6: Provisioning isolated /opt/vllm-venv (vllm==0.33.0, fastsafetensors, hf_transfer, kernel cache)",
+        cell1_label,
         f"Cell 2/6: Verifying physical {effective_gpu} GPU VRAM & concurrency parameters",
         cell3_label,
         f"Cell 4/6: Booting Port-8000 Supervisor & native vLLM continuous batching engine for {effective_model} on {effective_gpu}",
@@ -1902,12 +1979,12 @@ def _build_cell3_dual_source_code(effective_slug: str, adc_b64: str) -> str:
         "    else:\n"
         "        _tk = 'T4'\n"
         "    _dp = str((_def_prec_map.get(model_alias) or {}).get(_tk) or '').strip().upper()\n"
+        "    if _dp and model_alias in CATALOG_PRECISION_REPOS and _dp in CATALOG_PRECISION_REPOS[model_alias]:\n"
+        "        return CATALOG_PRECISION_REPOS[model_alias][_dp]\n"
         "    if _dp in ('Q4', 'AWQ_4BIT', 'GPTQ_4BIT') or _dp.endswith('_4BIT'):\n"
         "        return CATALOG_QUANTIZED_REPOS.get(model_alias, CATALOG_REPOS.get(model_alias, model_alias))\n"
         "    if _dp in ('BF16', 'BFLOAT16', 'FP16'):\n"
         "        return CATALOG_REPOS.get(model_alias, model_alias)\n"
-        "    if _dp and model_alias in CATALOG_PRECISION_REPOS and _dp in CATALOG_PRECISION_REPOS[model_alias]:\n"
-        "        return CATALOG_PRECISION_REPOS[model_alias][_dp]\n"
         "    _bf16_req = float(_bf16_min_map.get(model_alias, 65.0))\n"
         "    return CATALOG_QUANTIZED_REPOS.get(model_alias, CATALOG_REPOS.get(model_alias, model_alias)) if _v < _bf16_req else CATALOG_REPOS.get(model_alias, model_alias)\n"
         "\n"
@@ -2033,12 +2110,12 @@ def _build_cell3_dual_source_code(effective_slug: str, adc_b64: str) -> str:
         "        _def_prec_up = _def_prec.upper()\n"
         "        if _def_prec and _def_prec in q_repos and q_repos[_def_prec]:\n"
         "            target_repo = str(q_repos[_def_prec])\n"
+        "        elif _def_prec_up and _def_prec_up in variants and variants[_def_prec_up].get('hf_repo_id'):\n"
+        "            target_repo = str(variants[_def_prec_up]['hf_repo_id'])\n"
         "        elif _def_prec_up in ('Q4', 'AWQ_4BIT', 'GPTQ_4BIT') or _def_prec_up.endswith('_4BIT'):\n"
         "            target_repo = str(entry.get('quantized_hf_repo_id') or entry.get('hf_repo_id', model_alias))\n"
         "        elif _def_prec_up in ('BF16', 'BFLOAT16', 'FP16'):\n"
         "            target_repo = str(entry.get('hf_repo_id', model_alias))\n"
-        "        elif _def_prec_up and _def_prec_up in variants and variants[_def_prec_up].get('hf_repo_id'):\n"
-        "            target_repo = str(variants[_def_prec_up]['hf_repo_id'])\n"
         "        elif 'Q4' in variants and 'BF16' in variants:\n"
         "            _bf16_floor = float((variants.get('BF16') or {}).get('min_vram_gb', 65.0))\n"
         "            target_repo = str(entry.get('quantized_hf_repo_id') if vram_gb < _bf16_floor else entry.get('hf_repo_id', model_alias))\n"
@@ -2073,20 +2150,24 @@ def _build_cell3_dual_source_code(effective_slug: str, adc_b64: str) -> str:
         "            snapshot_download_fn(\n"
         "                repo_id=fallback_repo,\n"
         "                local_dir=str(local_dir),\n"
-        "                ignore_patterns=['*.gguf', '*.bin', 'original/*'],\n"
-        "                max_workers=8,\n"
+        "                ignore_patterns=['*.gguf', 'gguf/*', '*.bin', 'original/*', '*.msgpack', '*.h5', '*.pth', 'consolidated*'],\n"
+        "                max_workers=12,\n"
         "            )\n"
         "            if not _verify_colab_checkpoint_fast(local_dir):\n"
         "                raise RuntimeError(f'Fallback checkpoint verification failed at {local_dir}')\n"
         "            return str(local_dir)\n"
-        "    _ignore_pats = ['*.bin', 'original/*'] if ('gguf' in str(target_repo).lower() or 'gguf' in str(precision).lower()) else ['*.gguf', '*.bin', 'original/*']\n"
+        "    _ignore_pats = (\n"
+        "        ['*.bin', 'original/*', '*.msgpack', '*.h5', '*.pth', 'consolidated*']\n"
+        "        if ('gguf' in str(target_repo).lower() or 'gguf' in str(precision).lower())\n"
+        "        else ['*.gguf', 'gguf/*', '*.bin', 'original/*', '*.msgpack', '*.h5', '*.pth', 'consolidated*']\n"
+        "    )\n"
         "    print(f\"Downloading '{model_alias}' ({target_repo}) from HuggingFace Hub into {local_dir}...\")\n"
         "    snapshot_download_fn(\n"
         "        repo_id=target_repo,\n"
         "        local_dir=str(local_dir),\n"
         "        token=os.environ.get('PLATODOOM_HF_TOKEN') or os.environ.get('HF_TOKEN') or None,\n"
         "        ignore_patterns=_ignore_pats,\n"
-        "        max_workers=8,\n"
+        "        max_workers=12,\n"
         "    )\n"
         "    if not _verify_colab_checkpoint_fast(local_dir):\n"
         "        raise RuntimeError(f'Downloaded checkpoint verification failed at {local_dir}')\n"
@@ -2150,7 +2231,134 @@ def _build_cell1_setup_code(
     effective_bearer: str = "",
     enable_vision: Optional[bool] = None,
 ) -> List[str]:
-    """Builds Cell 1 provisioning isolated `/opt/vllm-venv` (`vllm==0.33.0`) on CUDA while preserving `TPU_SAFE_SERVING_PACKAGES` on TPU."""
+    """Builds Cell 1 with strict runtime separation:
+    - Non-Qwen4 CUDA models: preserves `/opt/vllm-venv` (`vllm==0.33.0`) 100% untouched (`0 s` overhead).
+    - Qwen4 CUDA models: provisions ONLY isolated `/opt/vllm-qwen4-venv` (pinned Qwen4 vLLM wheel,
+      `transformers>=5.27.0`, `tiktoken`, `ninja`, `pillow`, `hf_transfer`, `fastsafetensors`) with an
+      O(1) sentinel stamp and fail-fast import gate prior to Cell 3 checkpoint download.
+    - TPU runtimes: preserves `TPU_SAFE_SERVING_PACKAGES`.
+    """
+    use_qwen4_venv = _requires_qwen4_vllm_engine(effective_model, stack_json_env)
+    if use_qwen4_venv:
+        pinned_wheel = os.environ.get("PLATODOOM_QWEN4_VLLM_WHEEL") or QWEN4_VLLM_WHEEL_SPEC
+        return [
+            "# Cell 1: Environment Setup, Isolated /opt/vllm-qwen4-venv (Qwen4 vLLM Engine) & Import Gate\n",
+            "import importlib, importlib.metadata, importlib.util, json, os, subprocess, sys, time\n",
+            f"os.environ['SANDCASTLE_DIR_SLUG'] = {json.dumps(effective_slug)}\n",
+            "os.environ['SANDCASTLE_HEADLESS_SERVING'] = '1'\n",
+            "os.environ['HF_HUB_ENABLE_HF_TRANSFER'] = '1'\n",
+            "os.environ['HF_XET_HIGH_PERFORMANCE'] = '1'\n",
+            "os.environ['VLLM_CACHE_ROOT'] = '/content/.cache/vllm'\n",
+            "os.environ['TORCHINDUCTOR_CACHE_DIR'] = '/content/.cache/inductor'\n",
+            "os.environ['FLASHINFER_WORKSPACE_BASE'] = '/content/.cache/flashinfer'\n",
+            "os.environ['PLATODOOM_MODEL_CACHE_DIR'] = '/content/models'\n",
+            f"os.environ['PLATODOOM_VLLM_BIN'] = {json.dumps(QWEN4_VLLM_BIN)}\n",
+            f"os.environ['PLATODOOM_QWEN4_VENV'] = {json.dumps(QWEN4_VLLM_VENV_DIR)}\n",
+            f"os.environ['PLATODOOM_QWEN4_VLLM_WHEEL'] = {json.dumps(pinned_wheel)}\n",
+            f"os.environ['PLATODOOM_QWEN4_VLLM_INDEX'] = {json.dumps(QWEN4_VLLM_WHEEL_INDEX_URL)}\n",
+            "os.environ.setdefault('MAX_JOBS', '8')\n",
+            f"os.environ['PLATODOOM_MODEL'] = {json.dumps(effective_model)}\n",
+            f"os.environ['PLATODOOM_GPU'] = {json.dumps(resolved_gpu_tier)}\n",
+            f"os.environ['PLATODOOM_EXPECTED_MEMORY_GB'] = {json.dumps(str(routed_mem_gb))}\n",
+            f"os.environ['SANDCASTLE_MAX_PARALLEL_AGENTS'] = {json.dumps(str(max_seqs))}\n",
+            *([f"os.environ['SANDCASTLE_VLLM_ENABLE_VISION'] = {'1' if enable_vision else '0'!r}\n"] if enable_vision is not None else []),
+            *([f"os.environ['PLATODOOM_STACK'] = {json.dumps(str(effective_stack_preset))}\n"] if effective_stack_preset else []),
+            *([f"os.environ['PLATODOOM_MODEL_STACK'] = {json.dumps(stack_json_env)}\n"] if stack_json_env else []),
+            *([f"os.environ['PLATODOOM_AGENT_COUNTS'] = {json.dumps(agent_counts_json_env)}\n"] if agent_counts_json_env else []),
+            *(
+                [
+                    f"os.environ['PLATODOOM_TUNNEL_TOKEN'] = {json.dumps(effective_bearer)}\n",
+                    f"os.environ['SANDCASTLE_VLLM_API_KEY'] = {json.dumps(effective_bearer)}\n",
+                ]
+                if effective_bearer
+                else []
+            ),
+            "def _pip_install(*pip_args):\n",
+            "    proc = subprocess.run(\n",
+            "        [sys.executable, '-m', 'pip', 'install', '-q', *pip_args],\n",
+            "        capture_output=True,\n",
+            "        text=True,\n",
+            "    )\n",
+            "    if proc.returncode != 0:\n",
+            "        tail = ((proc.stdout or '') + '\\n' + (proc.stderr or '')).strip()[-1600:]\n",
+            "        raise RuntimeError(f'pip install failed (exit {proc.returncode}) for {pip_args}:\\n{tail}')\n",
+            "def _run_checked(cmd):\n",
+            "    proc = subprocess.run(cmd, capture_output=True, text=True)\n",
+            "    if proc.returncode != 0:\n",
+            "        tail = ((proc.stdout or '') + '\\n' + (proc.stderr or '')).strip()[-1600:]\n",
+            "        raise RuntimeError(f'Command failed (exit {proc.returncode}) for {cmd}:\\n{tail}')\n",
+            "    return (proc.stdout or '').strip()\n",
+            "t0 = time.perf_counter()\n",
+            "if 'google.colab' in sys.modules or os.environ.get('COLAB_GPU') or os.environ.get('COLAB_TPU_ADDR'):\n",
+            "    _is_tpu_runtime = bool(os.environ.get('COLAB_TPU_ADDR') or os.environ.get('TPU_NAME')) or os.environ.get('PLATODOOM_GPU', '') in ('v5e-1', 'v6e-1')\n",
+            "    if _is_tpu_runtime:\n",
+            "        raise RuntimeError('Qwen4 models require an eligible 80 GB+ NVIDIA CUDA GPU (G4, H100, or A100-80GB); Colab TPU runtimes are unsupported.')\n",
+            "    for _d in ('/content/models', '/content/.cache/vllm', '/content/.cache/inductor', '/content/.cache/flashinfer'):\n",
+            "        os.makedirs(_d, exist_ok=True)\n",
+            "    _base_host_pkgs = [\n",
+            "        'uv',\n",
+            "        'huggingface_hub[hf_transfer]',\n",
+            "        'hf_transfer',\n",
+            "        'google-cloud-storage',\n",
+            "        'requests',\n",
+            "        'pyngrok',\n",
+            "    ]\n",
+            "    _pip_install(*_base_host_pkgs)\n",
+            f"    _q4_venv = {json.dumps(QWEN4_VLLM_VENV_DIR)}\n",
+            f"    _q4_py = {json.dumps(QWEN4_VLLM_VENV_DIR + '/bin/python')}\n",
+            f"    _q4_bin = {json.dumps(QWEN4_VLLM_BIN)}\n",
+            f"    _q4_sentinel = {json.dumps(QWEN4_VLLM_SENTINEL_PATH)}\n",
+            "    _q4_wheel = os.environ.get('PLATODOOM_QWEN4_VLLM_WHEEL') or ''\n",
+            "    _q4_index = os.environ.get('PLATODOOM_QWEN4_VLLM_INDEX') or 'https://wheels.vllm.ai/nightly'\n",
+            "    _sentinel_ok = False\n",
+            "    if os.path.isfile(_q4_sentinel) and os.path.isfile(_q4_bin) and os.path.isfile(_q4_py):\n",
+            "        try:\n",
+            "            with open(_q4_sentinel, 'r', encoding='utf-8') as _sf:\n",
+            "                _sdata = json.load(_sf)\n",
+            "            if isinstance(_sdata, dict) and _sdata.get('wheel_spec') == _q4_wheel:\n",
+            "                _sentinel_ok = True\n",
+            "        except Exception:\n",
+            "            _sentinel_ok = False\n",
+            "    if not _sentinel_ok:\n",
+            "        if not os.path.isfile(_q4_py):\n",
+            "            _run_checked(['uv', 'venv', '--python', '3.12', _q4_venv])\n",
+            "        _install_cmd = [\n",
+            "            'uv', 'pip', 'install',\n",
+            "            '--python', _q4_py,\n",
+            "            '--torch-backend=auto',\n",
+            "            '--prerelease=allow',\n",
+            "            '--extra-index-url', _q4_index,\n",
+            "            _q4_wheel,\n",
+            "            'transformers>=5.27.0',\n",
+            "            'tiktoken',\n",
+            "            'ninja',\n",
+            "            'pillow',\n",
+            "            'hf_transfer',\n",
+            "            'fastsafetensors',\n",
+            "            'packaging',\n",
+            "        ]\n",
+            "        _run_checked(_install_cmd)\n",
+            "        if not os.path.isfile(_q4_bin):\n",
+            "            raise RuntimeError(f'Missing isolated Qwen4 vLLM binary at {_q4_bin} after installation (refusing fallback to /opt/vllm-venv).')\n",
+            "        if not os.path.isfile(os.path.join(_q4_venv, 'bin', 'ninja')):\n",
+            "            raise RuntimeError(f'Missing {_q4_venv}/bin/ninja required by FlashInfer JIT on sm_90/sm_120')\n",
+            "        # Early fail-fast import & ABI gate BEFORE Cell 3 downloads 60-114 GB of weights\n",
+            "        _gate_code = (\n",
+            "            \"import vllm, transformers, tiktoken; \"\n",
+            "            \"from packaging.version import Version; \"\n",
+            "            \"assert Version(transformers.__version__) >= Version('5.27.0'), \"\n",
+            "            \"f'transformers>=5.27.0 required for Qwen4, got {transformers.__version__}'; \"\n",
+            "            \"print(f'QWEN4_ENGINE_VERIFIED vllm={vllm.__version__} transformers={transformers.__version__}')\"\n",
+            "        )\n",
+            "        _gate_out = _run_checked([_q4_py, '-c', _gate_code])\n",
+            "        print(_gate_out)\n",
+            "        with open(_q4_sentinel, 'w', encoding='utf-8') as _sf:\n",
+            "            json.dump({'wheel_spec': _q4_wheel, 'index_url': _q4_index, 'verified_out': _gate_out, 'ts': time.time()}, _sf)\n",
+            "    if os.path.join(_q4_venv, 'bin') not in os.environ.get('PATH', '').split(os.pathsep):\n",
+            "        os.environ['PATH'] = os.path.join(_q4_venv, 'bin') + os.pathsep + os.environ.get('PATH', '')\n",
+            "print(f'Isolated Qwen4 serving engine (/opt/vllm-qwen4-venv) verified in {time.perf_counter() - t0:.1f}s.')\n",
+        ]
+
     return [
         "# Cell 1: Environment Setup, Isolated /opt/vllm-venv (vllm==0.33.0) & Kernel Cache Provisioning\n",
         "import importlib, importlib.metadata, importlib.util, os, subprocess, sys, time\n",
@@ -2340,6 +2548,8 @@ _c5_raw_prec = str(
 ).strip().upper()
 if _c5_raw_prec in ("Q4", "INT4", "GGUF", "GGUF_Q4") or _c5_raw_prec.endswith("_4BIT"):
     _c5_live_prec = "Q4"
+elif "NVFP4" in _c5_raw_prec or _c5_raw_prec == "FP4":
+    _c5_live_prec = "NVFP4"
 elif "FP8" in _c5_raw_prec:
     _c5_live_prec = "FP8"
 elif _c5_raw_prec in ("FP16", "FLOAT16"):
@@ -2398,8 +2608,13 @@ endpoint_meta = {
 if _c5_vslot is not None:
     endpoint_meta["gpu_memory_utilization"] = float(getattr(_c5_vslot, "gpu_memory_utilization", 0.90))
     _c5_rflags = getattr(_c5_vslot, "resolved_flags", None)
-    if isinstance(_c5_rflags, dict) and "enforce_eager" in _c5_rflags:
-        endpoint_meta["enforce_eager"] = bool(_c5_rflags["enforce_eager"])
+    if isinstance(_c5_rflags, dict):
+        if "enforce_eager" in _c5_rflags:
+            endpoint_meta["enforce_eager"] = bool(_c5_rflags["enforce_eager"])
+        if "enable_vlm" in _c5_rflags:
+            endpoint_meta["vision"] = bool(_c5_rflags["enable_vlm"])
+        elif "language_model_only" in _c5_rflags:
+            endpoint_meta["vision"] = not bool(_c5_rflags["language_model_only"])
 if _c5_bearer_token and _c5_bearer_token != "EMPTY":
     endpoint_meta["auth_required"] = True
 if DIR_SLUG:
@@ -3458,6 +3673,7 @@ def spawn_directory_keepalive_daemon(
     stack_models: Optional[List[Any]] = None,
     agent_counts: Optional[Mapping[str, int]] = None,
     model_allocations: Optional[Any] = None,
+    enable_vision: Optional[bool] = None,
 ) -> int:
     """Spawns the persistent per-directory or interactive-session Keep-Alive Daemon in a detached session and returns its PID."""
     project_root = resolve_project_root(repo_dir)
@@ -3500,6 +3716,10 @@ def spawn_directory_keepalive_daemon(
         cmd.append(f"--peak-stage-models={gpu_profile.get('peak_stage_qwen_models', 1)}")
     if effective_gpu:
         cmd.append(f"--gpu-override={effective_gpu}")
+    if enable_vision is True:
+        cmd.append("--vision")
+    elif enable_vision is False:
+        cmd.append("--no-vision")
 
     gpu_label = (gpu_profile or {}).get("gpu_label", f"NVIDIA {effective_gpu}" if effective_gpu else "NVIDIA GPU")
     lock_meta = resolve_directory_lock_paths(project_root, session_slug=session_slug)
@@ -3512,6 +3732,8 @@ def spawn_directory_keepalive_daemon(
         or ""
     ).strip() or None
     daemon_env = dict(os.environ)
+    if enable_vision is not None:
+        daemon_env["SANDCASTLE_VLLM_ENABLE_VISION"] = "1" if enable_vision else "0"
     if effective_bearer:
         daemon_env["PLATODOOM_TUNNEL_TOKEN"] = effective_bearer
         daemon_env["SANDCASTLE_VLLM_API_KEY"] = effective_bearer
@@ -3888,6 +4110,7 @@ def run_headless_colab_session(
     model_alias: Optional[str] = None,
     bearer_token: Optional[str] = None,
     local_notebook_path: Optional[Path | str] = None,
+    enable_vision: Optional[bool] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Executes `colab_url` in an isolated headless background browser (`headless_<slug>`),
@@ -3921,6 +4144,7 @@ def run_headless_colab_session(
                 session_slug=session_slug,
                 model_alias=model_alias,
                 bearer_token=effective_bearer,
+                enable_vision=enable_vision,
             )
             return wait_for_directory_daemon_endpoint(
                 repo_dir=project_root,
@@ -5168,6 +5392,15 @@ def _attempt_inplace_endpoint_model_switch(
             vcheck = verify_vram_compatibility(target_model, float(available_vram_gb), config=config)
             if vcheck.get("selected_precision"):
                 req_body["precision"] = vcheck["selected_precision"]
+            if vcheck.get("resolved_checkpoint_repo_id"):
+                req_body["hf_repo_id"] = str(vcheck["resolved_checkpoint_repo_id"])
+        elif "@" in str(target_model):
+            from platodoom.catalog import resolve_model_precision_variant
+            vinfo = resolve_model_precision_variant(target_model, config=config)
+            if vinfo.get("precision"):
+                req_body["precision"] = str(vinfo["precision"])
+            if vinfo.get("hf_repo_id"):
+                req_body["hf_repo_id"] = str(vinfo["hf_repo_id"])
     except Exception:
         pass
 
@@ -5266,6 +5499,7 @@ def ensure_colab_serving_endpoint(
     new_gpu: bool = False,
     force_switch: bool = False,
     consumer_type: str = "cli",
+    enable_vision: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Discovers and verifies a per-directory or interactive-session Colab serving endpoint or provisions one via Keep-Alive Daemon."""
     project_root = resolve_project_root(repo_dir)
@@ -5426,10 +5660,11 @@ def ensure_colab_serving_endpoint(
                     stack_preset=eff_stack_preset,
                     bearer_token=effective_bearer,
                     agent_counts=resolved_ag_counts,
+                    enable_vision=enable_vision,
                 )
             else:
                 sw_ok, sw_err = _attempt_inplace_endpoint_model_switch(
-                    explicit_url, str(model_alias), bearer_token=effective_bearer
+                    explicit_url, str(model_alias), bearer_token=effective_bearer, enable_vision=enable_vision
                 )
             if sw_ok:
                 probe = probe_colab_qwen_endpoint(
@@ -5546,12 +5781,14 @@ def ensure_colab_serving_endpoint(
                             stack_preset=eff_stack_preset,
                             bearer_token=str(tok) if tok else None,
                             agent_counts=resolved_ag_counts,
+                            enable_vision=enable_vision,
                         )
                     else:
                         sw_ok, sw_err = _attempt_inplace_endpoint_model_switch(
                             cand_url,
                             str(model_alias),
                             bearer_token=str(tok) if tok else None,
+                            enable_vision=enable_vision,
                         )
                     if sw_ok:
                         probe = probe_colab_qwen_endpoint(
@@ -5758,6 +5995,7 @@ def ensure_colab_serving_endpoint(
                         stack_preset=eff_stack_preset,
                         bearer_token=eff_adopted_tok,
                         agent_counts=resolved_ag_counts,
+                        enable_vision=enable_vision,
                     )
                 else:
                     sw_ok, _sw_err = _attempt_inplace_endpoint_model_switch(
@@ -5765,6 +6003,7 @@ def ensure_colab_serving_endpoint(
                         target_model,
                         bearer_token=eff_adopted_tok,
                         available_vram_gb=float(cand_vram) if cand_vram is not None else None,
+                        enable_vision=enable_vision,
                     )
                 post_sw_online = False
                 post_sw_probe: Dict[str, Any] = {}
@@ -6008,6 +6247,7 @@ def ensure_colab_serving_endpoint(
                 stack_models=resolved_all_specs or resolved_stack_specs,
                 agent_counts=resolved_ag_counts,
                 model_allocations=model_allocations,
+                enable_vision=enable_vision,
             )
             local_nb_fallback: Optional[Path] = None
             if not colab_url and _has_colab_auth_mock_profile():
@@ -6022,6 +6262,7 @@ def ensure_colab_serving_endpoint(
                     stack_models=resolved_all_specs or resolved_stack_specs,
                     agent_counts=resolved_ag_counts,
                     model_allocations=model_allocations,
+                    enable_vision=enable_vision,
                 )
             if colab_url or local_nb_fallback is not None:
                 headless_kwargs: Dict[str, Any] = {
@@ -6061,6 +6302,7 @@ def ensure_colab_serving_endpoint(
                 stack_models=resolved_all_specs or resolved_stack_specs,
                 agent_counts=resolved_ag_counts,
                 model_allocations=model_allocations,
+                enable_vision=enable_vision,
             )
             waited_rec = wait_for_directory_daemon_endpoint(
                 repo_dir=project_root,
@@ -6350,6 +6592,7 @@ def main() -> int:
                 stack_models=gpu_profile.get("stack_models") if isinstance(gpu_profile.get("stack_models"), list) else None,
                 agent_counts=parsed_agent_counts or (gpu_profile.get("agent_counts") if isinstance(gpu_profile.get("agent_counts"), dict) else None),
                 model_allocations=parsed_models_agents,
+                enable_vision=args.enable_vision,
             )
             local_nb_path: Optional[Path] = None
             if not colab_url and _has_colab_auth_mock_profile():
@@ -6364,6 +6607,7 @@ def main() -> int:
                     stack_models=gpu_profile.get("stack_models") if isinstance(gpu_profile.get("stack_models"), list) else None,
                     agent_counts=parsed_agent_counts or (gpu_profile.get("agent_counts") if isinstance(gpu_profile.get("agent_counts"), dict) else None),
                     model_allocations=parsed_models_agents,
+                    enable_vision=args.enable_vision,
                 )
             if not colab_url and local_nb_path is None:
                 reason = (
@@ -6409,6 +6653,7 @@ def main() -> int:
             model_allocations=parsed_models_agents,
             new_gpu=bool(args.new_gpu),
             force_switch=bool(args.force_switch),
+            enable_vision=args.enable_vision,
         )
         print(json.dumps({"ok": True, "endpoint": rec, "gpu_routing": gpu_profile}))
         return 0
