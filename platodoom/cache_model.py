@@ -115,6 +115,21 @@ _FALLBACK_CATALOG_REPOS: Dict[str, Dict[str, Any]] = {
         "hf_repo_id": "Tongyi-MAI/Z-Image-Turbo",
         "quantized_repo_id": "unsloth/Z-Image-Turbo-FP8",
     },
+    "qwen4-35b-official": {
+        "alias": "qwen4-35b-official",
+        "hf_repo_id": "Qwen/Qwen4-35B-A3B-FP8",
+        "quantized_repo_id": "Qwen/Qwen4-35B-A3B-FP8",
+    },
+    "qwen4-cyberfrost-35b": {
+        "alias": "qwen4-cyberfrost-35b",
+        "hf_repo_id": "Blackfrost-AI/Cyber-Frost-35B-FP8",
+        "quantized_repo_id": "Blackfrost-AI/Cyber-Frost-35B-FP8",
+    },
+    "qwen4-obliteratus-35b": {
+        "alias": "qwen4-obliteratus-35b",
+        "hf_repo_id": "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED",
+        "quantized_repo_id": "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED",
+    },
 }
 
 
