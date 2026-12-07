@@ -544,6 +544,48 @@ def find_platodoom_cli_selection(
     return {}
 
 
+def _is_qwen4_omp_metadata(
+    model_id: str,
+    profile: Optional[Mapping[str, Any]] = None,
+    live_model_record: Optional[Mapping[str, Any]] = None,
+) -> bool:
+    """Returns True when model ID, catalog profile, or live `/v1/models` metadata identifies a `qwen4_moe` model."""
+    prof = profile or {}
+    live = live_model_record or {}
+    if str(prof.get("model_type") or "").strip().lower() in ("qwen4_moe", "qwen4_moe_text", "qwen4"):
+        return True
+    if str(prof.get("architecture") or "").strip() == "Qwen4MoeForConditionalGeneration":
+        return True
+    if str(live.get("model_type") or "").strip().lower() in ("qwen4_moe", "qwen4_moe_text", "qwen4"):
+        return True
+    live_archs = live.get("architectures") if isinstance(live.get("architectures"), (list, tuple)) else []
+    if any(str(a).strip() == "Qwen4MoeForConditionalGeneration" for a in live_archs):
+        return True
+    if str(live.get("architecture") or "").strip() == "Qwen4MoeForConditionalGeneration":
+        return True
+    candidates = " ".join(
+        str(x or "").lower()
+        for x in (
+            model_id,
+            prof.get("alias"),
+            prof.get("hf_repo_id"),
+            live.get("id"),
+            live.get("root"),
+        )
+    )
+    return any(
+        tok in candidates
+        for tok in (
+            "qwen4",
+            "qwen4-35b",
+            "qwen4_35b",
+            "cyber-frost-35b",
+            "cyberfrost-35b",
+            "obliteratus/qwen4",
+        )
+    )
+
+
 def resolve_omp_model_registration(
     model_id: str,
     *,
@@ -574,6 +616,21 @@ def resolve_omp_model_registration(
         profile = {}
 
     compat_info = resolve_omp_model_compat(canonical_alias)
+    is_qwen4_meta = _is_qwen4_omp_metadata(clean_id, profile=profile, live_model_record=live_model_record)
+    if is_qwen4_meta:
+        compat_info = dict(compat_info)
+        compat_dict = dict(compat_info.get("compat") or {})
+        compat_dict.pop("supportsReasoningParams", None)
+        compat_dict.setdefault("supportsStore", False)
+        compat_dict.setdefault("supportsDeveloperRole", False)
+        compat_dict.setdefault("maxTokensField", "max_tokens")
+        compat_dict.setdefault("reasoningContentField", "reasoning_content")
+        compat_dict["streamMarkupHealingPattern"] = "qwen"
+        compat_dict["thinkingFormat"] = "qwen-chat-template"
+        compat_info["family"] = "qwen4_moe"
+        compat_info["reasoning"] = True
+        compat_info["compat"] = compat_dict
+
     reasoning_flag = bool(compat_info.get("reasoning", False))
     if not profile and isinstance(live_model_record, Mapping) and isinstance(live_model_record.get("reasoning"), bool):
         reasoning_flag = bool(live_model_record.get("reasoning"))
@@ -605,12 +662,23 @@ def resolve_omp_model_registration(
             or (registry_record or {}).get("gpu_type")
             or ""
         ).strip().upper()
-        if eff_tier in ("A100", "A100-80GB", "H100", "G4") and profile.get("max_model_len_a100"):
+        if eff_tier in ("A100", "A100-80GB", "H100", "G4") and profile.get("max_model_len_a100") and not (
+            is_qwen4_meta
+            and int(profile["max_model_len_a100"]) <= 32768
+            and str(profile.get("model_type") or "").lower() != "qwen4_moe"
+        ):
             resolved_ctx = int(profile["max_model_len_a100"])
             ctx_source = "catalog_a100"
-        elif profile.get("max_model_len"):
+        elif profile.get("max_model_len") and not (
+            is_qwen4_meta
+            and int(profile["max_model_len"]) <= 32768
+            and str(profile.get("model_type") or "").lower() != "qwen4_moe"
+        ):
             resolved_ctx = int(profile["max_model_len"])
             ctx_source = "catalog"
+    if resolved_ctx is None and is_qwen4_meta:
+        resolved_ctx = 1048576
+        ctx_source = "qwen4_default"
     if resolved_ctx is None or resolved_ctx <= 0:
         resolved_ctx = 16384
         ctx_source = "conservative_fallback"
@@ -706,6 +774,7 @@ def resolve_omp_model_registration(
         "id": served_id,
         "name": display_name,
         "canonical_alias": canonical_alias,
+        "family": compat_info.get("family"),
         "api": "openai-completions",
         "baseUrl": norm_base,
         "reasoning": reasoning_flag,
@@ -1821,6 +1890,11 @@ def run_omp_turn(
             requested_max_tokens=int(reg["maxTokens"]),
             config=eff_config,
         )
+        if reg.get("family") == "qwen4_moe" and not prof.get("reasoning"):
+            prof = dict(prof)
+            prof["reasoning"] = True
+            if int(reg["contextWindow"]) >= 24576:
+                prof["profile_class"] = "class_c_large_reasoning"
         return reg, prof
 
     try:

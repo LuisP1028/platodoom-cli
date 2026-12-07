@@ -692,6 +692,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-colab", action="store_true", help="Disable automated Colab provisioning")
     parser.add_argument("--new-gpu", "--dedicated-gpu", dest="new_gpu", action="store_true", help="Skip warm GPU adoption/switching and provision a brand-new isolated GPU session")
     parser.add_argument("--force-switch", dest="force_switch", action="store_true", help="Explicitly override active-lease model switch protection")
+    vision_group = parser.add_mutually_exclusive_group()
+    vision_group.add_argument(
+        "--vision",
+        dest="enable_vision",
+        action="store_true",
+        default=None,
+        help="Explicitly enable multimodal Vision (VLM) mode on Colab vLLM",
+    )
+    vision_group.add_argument(
+        "--no-vision",
+        dest="enable_vision",
+        action="store_false",
+        help="Explicitly disable multimodal Vision (force text-only --language-model-only)",
+    )
     parser.add_argument("--access", type=str, default=None, help="Operator access mode (read-only, confirm-writes, workspace-write, full-access)")
     parser.add_argument("--plan", action="store_true", help="Start session in Plan Mode (read-only architectural investigation)")
     parser.add_argument("--build", action="store_true", help="Start session in Build Mode (confirm-writes file modification)")
@@ -888,10 +902,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     from platodoom.repl import (
         begin_interactive_terminal_session,
         emit_terminal_goodbye,
+        prompt_preboot_vision_choice,
         prompt_startup_model_and_access,
         run_interactive_repl,
+        should_prompt_preboot_vision,
     )
-    from platodoom.session import PlatoSession, _resolve_config
+    from platodoom.session import PlatoSession, WarmVisionMismatchError, _resolve_config
 
     cli_overrides: Dict[str, Any] = {}
     if args.model:
@@ -1008,6 +1024,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "no_colab": bool(args.no_colab),
         "new_gpu": bool(args.new_gpu),
         "force_switch": bool(args.force_switch),
+        "enable_vision": args.enable_vision,
         "consumer_type": "oneshot" if is_oneshot else "cli",
     }
     if workflow_mode:
@@ -1015,7 +1032,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     if target_resume:
         session_kwargs["resume_target"] = target_resume
 
-    session = PlatoSession(**session_kwargs)
+    try:
+        session = PlatoSession(**session_kwargs)
+    except WarmVisionMismatchError as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"[platodoom error] {exc}", file=sys.stderr)
+        return 1
     if args.models_agents:
         session.configure_multi_model_agents(
             args.models_agents,
@@ -1030,11 +1054,55 @@ def main(argv: Optional[List[str]] = None) -> int:
         and str(cfg.get("default_backend", "colab")).lower() == "colab"
         and not (args.prompt and args.prompt.strip().startswith("/"))
     ):
-        session.try_attach_warm_endpoint(
-            allow_inplace_switch=True,
-            probe_timeout_sec=0.65,
-            force_switch=bool(args.force_switch),
+        try:
+            session.try_attach_warm_endpoint(
+                allow_inplace_switch=True,
+                probe_timeout_sec=0.65,
+                force_switch=bool(args.force_switch),
+            )
+        except WarmVisionMismatchError as exc:
+            if args.json:
+                print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+            else:
+                print(f"[platodoom error] {exc}", file=sys.stderr)
+            return 1
+
+    if session.endpoint_url is not None and args.enable_vision is True and session.warm_vision_enabled is False:
+        err_msg = (
+            f"Vision mode was explicitly requested (--vision), but warm GPU endpoint {session.endpoint_url} "
+            f"is running text-only (vision=False / --language-model-only) for '{session.active_model}'. "
+            "Use `--new-gpu --vision` to boot a fresh multimodal GPU or reload the model with vision enabled."
         )
+        if args.json:
+            print(json.dumps({"ok": False, "error": err_msg}, indent=2))
+        else:
+            print(f"[platodoom error] {err_msg}", file=sys.stderr)
+        return 1
+
+    if args.prompt is None and should_prompt_preboot_vision(
+        model_alias=session.active_model,
+        explicit_vision=args.enable_vision,
+        is_tty=sys.stdin.isatty(),
+        non_interactive=bool(args.non_interactive),
+        as_json=bool(args.json),
+        dry_run=bool(args.dry_run),
+        no_colab=bool(args.no_colab),
+        has_explicit_endpoint=bool(args.endpoint),
+        warm_attached=bool(session.endpoint_url),
+        config=cfg,
+    ):
+        try:
+            session.enable_vision = prompt_preboot_vision_choice(
+                model_alias=session.active_model,
+            )
+            if callable(getattr(session, "save_state", None)):
+                session.save_state()
+        except KeyboardInterrupt:
+            emit_terminal_goodbye(force=True)
+            return 130
+        except EOFError:
+            emit_terminal_goodbye(force=True)
+            return 0
 
     # One-shot command execution (always releases its lease on completion without terminating warm GPUs)
     if args.prompt is not None:
