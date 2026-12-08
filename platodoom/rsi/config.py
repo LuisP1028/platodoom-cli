@@ -28,6 +28,15 @@ _TEST_FILE_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _QWEN_PROMPT_REL_RE = re.compile(r"^qwen/[A-Za-z0-9._-]+\.md$", re.IGNORECASE)
+_REMOTE_ORIGIN_SECTION_RE = re.compile(r'^\s*\[remote\s+"origin"\]\s*$', re.IGNORECASE)
+_GIT_CONFIG_SECTION_RE = re.compile(r"^\s*\[.+\]\s*$")
+_GIT_URL_LINE_RE = re.compile(r"^\s*url\s*=\s*(.+?)\s*$", re.IGNORECASE)
+_GITHUB_HTTPS_SLUG_RE = re.compile(
+    r"^https?://(?:[^@\s/]+@)?[^/\s]+/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+?)(?:\.git)?/?$"
+)
+_GITHUB_SSH_SLUG_RE = re.compile(
+    r"^(?:ssh://)?[^@\s/]+@[^:/\s]+[:/]([A-Za-z0-9._-]+/[A-Za-z0-9._-]+?)(?:\.git)?/?$"
+)
 
 
 @dataclass(frozen=True)
@@ -296,6 +305,75 @@ def _clean_opt_str(val: Any) -> Optional[str]:
     return None
 
 
+def _parse_github_slug_from_url(raw_url: str) -> Optional[str]:
+    """Extracts `'owner/repo'` from an HTTPS or SSH git remote URL."""
+    url = str(raw_url or "").strip()
+    if not url:
+        return None
+    for pattern in (_GITHUB_HTTPS_SLUG_RE, _GITHUB_SSH_SLUG_RE):
+        match = pattern.match(url)
+        if match:
+            slug = match.group(1).strip().strip("/")
+            if "/" in slug:
+                return slug
+    return None
+
+
+def _resolve_git_config_file(repo_path: Path) -> Optional[Path]:
+    """Locates `<repo>/.git/config` (handling both normal checkouts and git worktrees) without spawning git."""
+    dot_git = repo_path / ".git"
+    try:
+        if dot_git.is_dir():
+            cfg = dot_git / "config"
+            return cfg if cfg.is_file() else None
+        if dot_git.is_file():
+            raw = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+            if raw.lower().startswith("gitdir:"):
+                gitdir_raw = raw.split(":", 1)[1].strip()
+                gitdir = Path(gitdir_raw)
+                if not gitdir.is_absolute():
+                    gitdir = (repo_path / gitdir).resolve()
+                commondir_file = gitdir / "commondir"
+                if commondir_file.is_file():
+                    cd_raw = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
+                    if cd_raw:
+                        common_dir = Path(cd_raw)
+                        if not common_dir.is_absolute():
+                            common_dir = (gitdir / common_dir).resolve()
+                        cfg = common_dir / "config"
+                        if cfg.is_file():
+                            return cfg
+                cfg = gitdir / "config"
+                return cfg if cfg.is_file() else None
+    except OSError:
+        return None
+    return None
+
+
+def derive_github_repo_slug(repo_path: Path) -> Optional[str]:
+    """Reads `[remote "origin"] url` from git config and parses `'owner/repo'` in <0.1ms (0 subprocesses)."""
+    cfg_path = _resolve_git_config_file(repo_path)
+    if cfg_path is None:
+        return None
+    try:
+        lines = cfg_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+
+    in_origin = False
+    for line in lines:
+        if _REMOTE_ORIGIN_SECTION_RE.match(line):
+            in_origin = True
+            continue
+        if in_origin and _GIT_CONFIG_SECTION_RE.match(line):
+            break
+        if in_origin:
+            m = _GIT_URL_LINE_RE.match(line)
+            if m:
+                return _parse_github_slug_from_url(m.group(1))
+    return None
+
+
 def _resolve_default_mycastle_repo(home: Path) -> Path:
     pkg_root = Path(__file__).resolve().parents[2]
     candidates = (
@@ -379,8 +457,8 @@ def resolve_rsi_paths(env: Optional[Mapping[str, str]] = None) -> RsiPaths:
         else:
             gh_bin = shutil.which("gh", path=env_map.get("PATH")) or "gh"
 
-    skills_slug = _clean_opt_str(env_map.get("RSI_SKILLS_SLUG")) or "LuisP1028/agy-skills"
-    mycastle_slug = _clean_opt_str(env_map.get("RSI_MYCASTLE_SLUG")) or "LuisP1028/myCastle"
+    skills_slug = _clean_opt_str(env_map.get("RSI_SKILLS_SLUG")) or derive_github_repo_slug(skills_repo) or ""
+    mycastle_slug = _clean_opt_str(env_map.get("RSI_MYCASTLE_SLUG")) or derive_github_repo_slug(mycastle_repo) or ""
 
     state_dir = rsi_home / "state"
     return RsiPaths(

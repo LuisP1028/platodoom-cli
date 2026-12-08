@@ -264,6 +264,10 @@ def run_improve_stage(
                 endpoint = endpoint_mgr.acquire(cancel_event=cancel_event)
                 session_dir = run_dir / "internal-transcripts" / "self-improvement-agent"
                 agent_dir = run_dir / "internal-transcripts" / ".omp-agent"
+                def _record_omp_improve_session_id(omp_sid: str) -> None:
+                    if omp_sid:
+                        register_rsi_internal_id(omp_sid, paths=eff_paths)
+
                 omp_res = run_omp_rsi_turn(
                     endpoint=endpoint,
                     prompt=rendered_prompt,
@@ -275,7 +279,10 @@ def run_improve_stage(
                     cancel_event=cancel_event,
                     endpoint_mgr=endpoint_mgr,
                     agent_dir=agent_dir,
+                    on_session_id=_record_omp_improve_session_id,
                 )
+                if omp_res.session_id:
+                    _record_omp_improve_session_id(omp_res.session_id)
             except EndpointUnreachableError as exc:
                 resume_cmd = _build_improve_resume_command(run_id, fleet, dry_run)
                 if logger is not None:
@@ -461,7 +468,7 @@ def run_improve_stage(
                 patch_file = dry_run_dir / f"{repo.dir_name}.patch"
                 pr_meta_file = dry_run_dir / f"{repo.dir_name}-pr.json"
                 pr_meta = {
-                    "repo": repo.slug,
+                    "repo": repo.slug or repo.dir_name,
                     "head": branch_name,
                     "base": "main",
                     "draft": is_draft,

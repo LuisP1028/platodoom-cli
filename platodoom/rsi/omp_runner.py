@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 import threading
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from curation.api_client import (
     normalize_colab_endpoint_url,
@@ -341,6 +341,7 @@ def run_omp_rsi_turn(
     cancel_event: Optional[threading.Event] = None,
     endpoint_mgr: Optional[ColabEndpointManager] = None,
     agent_dir: Optional[Path | str] = None,
+    on_session_id: Optional[Callable[[str], None]] = None,
 ) -> OmpTurnResult:
     """
     Executes one isolated RSI turn via `scripts/omp_qwen_adapter.py:run_omp_turn()`.
@@ -407,11 +408,14 @@ def run_omp_rsi_turn(
         no_extensions=True,
         no_lsp=True,
         max_time_sec=eff_max_time,
+        cancel_event=cancel_event,
     )
 
     ok = bool(res.get("ok"))
     session_id_raw = res.get("session_id")
     session_id = str(session_id_raw).strip() if session_id_raw else resume_session_id
+    if session_id and on_session_id is not None:
+        on_session_id(session_id)
     response = str(res.get("response") or "")
     reasoning = res.get("reasoning") if isinstance(res.get("reasoning"), str) else None
     error = str(res.get("error")).strip() if res.get("error") else None
@@ -419,7 +423,7 @@ def run_omp_rsi_turn(
     files_modified = list(res.get("files_modified") or [])
     steps = int(res.get("steps") or 0)
 
-    if not ok:
+    if not ok and not (cancel_event is not None and cancel_event.is_set()):
         should_probe = _looks_like_transport_error(error) or (not tool_events and not response.strip())
         if should_probe:
             alive = (

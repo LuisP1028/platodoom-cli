@@ -71,21 +71,53 @@ def _mp_register_worker(env_dict: Dict[str, str], ids: List[str]) -> None:
         state.register_rsi_internal_id(cid, paths=paths)
 
 
-def test_config_user_agnostic_and_no_hardcoded_user_paths() -> None:
+def test_config_user_agnostic_and_no_hardcoded_user_paths(tmp_path: Path) -> None:
     rsi_dir = Path(rsi_config.__file__).resolve().parent
     for py_file in rsi_dir.glob("*.py"):
         content = py_file.read_text(encoding="utf-8")
         assert "/Users/diesel" not in content, f"Hardcoded user path in {py_file.name}"
+        assert "LuisP1028" not in content, f"Hardcoded GitHub username in {py_file.name}"
 
-    env = {"HOME": "/tmp/custom-rsi-user"}
+    env = {
+        "HOME": "/tmp/custom-rsi-user",
+        "RSI_MYCASTLE_REPO": "/tmp/custom-rsi-user/nonexistent-myCastle",
+    }
     paths = rsi_config.resolve_rsi_paths(env=env)
     assert paths.rsi_home == Path("/tmp/custom-rsi-user/.rsi").resolve()
     assert paths.skills_repo == Path("/tmp/custom-rsi-user/.gemini/agy-skills").resolve()
     assert paths.watermark_lock_path == Path("/tmp/custom-rsi-user/.rsi/state/.watermark.lock").resolve()
+    assert paths.skills_slug == ""
+    assert paths.mycastle_slug == ""
 
-    repos = rsi_config.resolve_rsi_repos(paths=paths, env=env)
+    # Dynamic origin remote slug derivation (HTTPS, SSH, and git worktree)
+    repo_https = tmp_path / "repo-https"
+    _init_git_repo(repo_https)
+    _git(repo_https, "remote", "add", "origin", "https://github.com/acme-org/myCastle.git")
+    assert rsi_config.derive_github_repo_slug(repo_https) == "acme-org/myCastle"
+
+    repo_ssh = tmp_path / "repo-ssh"
+    _init_git_repo(repo_ssh)
+    _git(repo_ssh, "remote", "add", "origin", "git@github.com:acme-org/agy-skills.git")
+    assert rsi_config.derive_github_repo_slug(repo_ssh) == "acme-org/agy-skills"
+
+    wt_dir = tmp_path / "repo-ssh-wt"
+    _git(repo_ssh, "worktree", "add", "-b", "wt-slug-test", str(wt_dir), "HEAD")
+    assert rsi_config.derive_github_repo_slug(wt_dir) == "acme-org/agy-skills"
+
+    env_derived = {
+        "HOME": str(tmp_path / "h"),
+        "RSI_SKILLS_REPO": str(repo_ssh),
+        "RSI_MYCASTLE_REPO": str(repo_https),
+    }
+    derived_paths = rsi_config.resolve_rsi_paths(env=env_derived)
+    assert derived_paths.skills_slug == "acme-org/agy-skills"
+    assert derived_paths.mycastle_slug == "acme-org/myCastle"
+
+    repos = rsi_config.resolve_rsi_repos(paths=derived_paths, env=env_derived)
     assert repos.agy_skills.key == "agySkills"
+    assert repos.agy_skills.slug == "acme-org/agy-skills"
     assert repos.my_castle.key == "myCastle"
+    assert repos.my_castle.slug == "acme-org/myCastle"
 
 
 def test_config_scorers_schemas_labels_and_guardrails() -> None:

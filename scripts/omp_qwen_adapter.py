@@ -1744,6 +1744,7 @@ def run_omp_turn(
     no_extensions: bool = False,
     no_lsp: bool = False,
     max_time_sec: Optional[float] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> Dict[str, Any]:
     """Executes one agent turn through the native `omp` harness with model-aware context budgeting & compaction overlays."""
     norm_url = normalize_colab_endpoint_url(endpoint_url)
@@ -2026,7 +2027,22 @@ def run_omp_turn(
         overlay_path: Optional[Path] = None
         mcp_json_path: Optional[Path] = None
         cleanup_mcp_json = False
+        done_event = threading.Event()
+        cancel_watchdog_thread: Optional[threading.Thread] = None
+        cancelled_by_signal = False
         try:
+            if cancel_event is not None and cancel_event.is_set():
+                return {
+                    "failed": True,
+                    "rc": -15,
+                    "error": "omp turn aborted by cancel signal",
+                    "response": "",
+                    "reasoning": None,
+                    "tool_events": [],
+                    "files_modified": [],
+                    "steps": int(step_index_offset),
+                    "session_id": None,
+                }
             overlay_extra: Dict[str, Any] = {}
             if mcp_allowlist["servers"]:
                 # Wait for scoped MCP servers to finish connecting before omp validates `--tools`
@@ -2156,6 +2172,33 @@ def run_omp_turn(
 
             stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
             stderr_thread.start()
+
+            if cancel_event is not None:
+                def _cancel_watchdog() -> None:
+                    nonlocal cancelled_by_signal
+                    while not done_event.is_set():
+                        if cancel_event.is_set():
+                            cancelled_by_signal = True
+                            try:
+                                if proc.poll() is None:
+                                    proc.terminate()
+                            except OSError:
+                                return
+                            term_deadline = time.monotonic() + 3.0
+                            while time.monotonic() < term_deadline:
+                                if proc.poll() is not None:
+                                    return
+                                time.sleep(0.05)
+                            try:
+                                if proc.poll() is None:
+                                    proc.kill()
+                            except OSError:
+                                pass
+                            return
+                        done_event.wait(timeout=0.1)
+
+                cancel_watchdog_thread = threading.Thread(target=_cancel_watchdog, daemon=True)
+                cancel_watchdog_thread.start()
 
             step_index = int(step_index_offset)
             omp_session_id: Optional[str] = None
@@ -2324,11 +2367,27 @@ def run_omp_turn(
                                 final_reasoning = joined_think
 
             rc = proc.wait()
+            done_event.set()
+            if cancel_watchdog_thread is not None:
+                cancel_watchdog_thread.join(timeout=2.0)
             stderr_thread.join(timeout=2.0)
             stderr_txt = "".join(stderr_chunks).strip()
 
             if not final_text and streamed_text_chunks:
                 final_text = "".join(streamed_text_chunks).strip()
+
+            if cancelled_by_signal:
+                return {
+                    "failed": True,
+                    "rc": rc if rc != 0 else -15,
+                    "error": "omp turn aborted by cancel signal",
+                    "response": final_text,
+                    "reasoning": final_reasoning or None,
+                    "tool_events": tool_events,
+                    "files_modified": files_modified,
+                    "steps": step_index,
+                    "session_id": omp_session_id,
+                }
 
             empty_without_tools = not final_text.strip() and not tool_events
             failed = (rc != 0) or bool(stream_error_msg) or empty_without_tools
@@ -2355,6 +2414,9 @@ def run_omp_turn(
                 "session_id": omp_session_id,
             }
         finally:
+            done_event.set()
+            if cancel_watchdog_thread is not None and cancel_watchdog_thread.is_alive():
+                cancel_watchdog_thread.join(timeout=2.0)
             _unlink_ephemeral_overlay(overlay_path)
             if cleanup_mcp_json and mcp_json_path is not None and mcp_json_path.is_file():
                 try:
@@ -2370,7 +2432,12 @@ def run_omp_turn(
     attempt_res = _execute_omp_attempt(active_preflight["effective_prompt"], active_reg, active_profile)
 
     # Strictly bounded Turn-0 recovery retry (max 1) when zero tool calls executed and server reports exact max_model_len
-    if attempt_res["failed"] and not attempt_res["tool_events"] and enable_preflight_offload:
+    if (
+        attempt_res["failed"]
+        and not attempt_res["tool_events"]
+        and enable_preflight_offload
+        and not (cancel_event is not None and cancel_event.is_set())
+    ):
         overflow = parse_vllm_context_overflow_error(str(attempt_res["error"] or ""))
         if overflow is not None and overflow["max_model_len"] > 0:
             server_w = int(overflow["max_model_len"])
@@ -2414,6 +2481,7 @@ def run_omp_turn(
         not attempt_res["failed"]
         and completion_contract is not None
         and enable_completion_closeout
+        and not (cancel_event is not None and cancel_event.is_set())
     ):
         eval_before = evaluate_sandcastle_completion(work_dir, attempt_res["response"], completion_contract)
         if not eval_before["satisfied"]:

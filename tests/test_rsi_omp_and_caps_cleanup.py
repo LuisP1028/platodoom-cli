@@ -321,6 +321,85 @@ class TestOmpQwendapterExtensions(unittest.TestCase):
             add_dir_vals = [cmd[i + 1] for i, tok in enumerate(cmd) if tok == "--add-dir"]
             self.assertEqual(add_dir_vals, [str(extra_a.resolve()), str(extra_b.resolve())])
 
+    def test_run_omp_turn_cancel_event_terminates_active_subprocess(self) -> None:
+        import sys
+        import threading
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work_dir = root / "work"
+            work_dir.mkdir()
+            agent_dir = root / "agent"
+            session_dir = root / "sess"
+            ready_marker = root / "omp_started.flag"
+            fake_omp = root / "fake_omp.py"
+            fake_omp.write_text(
+                f"#!{sys.executable}\n"
+                "import json, pathlib, time\n"
+                "print(json.dumps({'type': 'session', 'id': 'omp-cancel-sess'}), flush=True)\n"
+                f"pathlib.Path({str(ready_marker)!r}).write_text('ready', encoding='utf-8')\n"
+                "time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            fake_omp.chmod(0o755)
+
+            cancel_ev = threading.Event()
+            stop_watcher = threading.Event()
+
+            def _trigger_after_session_emitted() -> None:
+                deadline = time.monotonic() + 10.0
+                while not stop_watcher.is_set() and time.monotonic() < deadline:
+                    if ready_marker.is_file():
+                        # Allow parent stdout reader to consume the flushed session line
+                        time.sleep(0.05)
+                        cancel_ev.set()
+                        return
+                    time.sleep(0.02)
+
+            watcher = threading.Thread(target=_trigger_after_session_emitted, daemon=True)
+            watcher.start()
+            t0 = time.monotonic()
+            try:
+                with (
+                    mock.patch.object(
+                        omp_adapter,
+                        "resolve_omp_runtime_env",
+                        return_value=(str(fake_omp), sys.executable, dict(os.environ)),
+                    ),
+                    mock.patch.object(omp_adapter, "sync_omp_models_yml", return_value=agent_dir / "models.yml"),
+                ):
+                    res = omp_adapter.run_omp_turn(
+                        prompt="long turn",
+                        cwd=work_dir,
+                        endpoint_url="https://qwen4-live.ngrok.io/v1",
+                        api_key="EMPTY",
+                        model_id="qwen4-35b-official",
+                        context_window=1048576,
+                        session_dir=session_dir,
+                        tools="read,grep,glob",
+                        auto_approve=True,
+                        agent_dir=agent_dir,
+                        verify_endpoint=False,
+                        live_model_record={"id": "qwen4-35b-official", "max_model_len": 1048576, "reasoning": True},
+                        enable_preflight_offload=False,
+                        enable_completion_closeout=False,
+                        no_skills=True,
+                        no_rules=True,
+                        no_context_files=True,
+                        no_extensions=True,
+                        no_lsp=True,
+                        cancel_event=cancel_ev,
+                    )
+            finally:
+                stop_watcher.set()
+                watcher.join(timeout=2.0)
+            elapsed = time.monotonic() - t0
+            self.assertFalse(res["ok"])
+            self.assertIn("cancel", str(res.get("error") or "").lower())
+            self.assertEqual(res.get("session_id"), "omp-cancel-sess")
+            self.assertLess(elapsed, 5.0)
+
 
 if __name__ == "__main__":
     unittest.main()

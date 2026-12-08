@@ -776,9 +776,7 @@ def run_score_stage(
         per_call_timeout_sec = None
     force_rescore = bool(getattr(opts, "force_rescore", False))
     no_watermark = bool(
-        getattr(opts, "no_watermark", False)
-        if getattr(opts, "no_watermark", None) is not None
-        else manifest.get("no_watermark", False)
+        getattr(opts, "no_watermark", False) or manifest.get("no_watermark", False)
     )
     wait_for_quota = bool(getattr(opts, "wait_for_quota", False))
 
@@ -1219,6 +1217,10 @@ def run_score_stage(
         add_dirs = session_add_dirs.get(sid) or [run_dir]
         session_dir = internal_transcripts_dir / f"{_sanitize_seg(sid)}__{_sanitize_seg(task.spec.name)}"
 
+        def _record_omp_session_id(omp_sid: str) -> None:
+            if omp_sid:
+                register_rsi_internal_id(omp_sid, paths=eff_paths)
+
         res = run_omp_rsi_turn(
             endpoint=endpoint,
             prompt=omp_prompt,
@@ -1230,7 +1232,10 @@ def run_score_stage(
             cancel_event=cancel_event,
             endpoint_mgr=endpoint_mgr,
             agent_dir=omp_agent_dir,
+            on_session_id=_record_omp_session_id,
         )
+        if res.session_id:
+            _record_omp_session_id(res.session_id)
 
         if not res.ok:
             if cancel_event.is_set():
@@ -1274,7 +1279,10 @@ def run_score_stage(
                 cancel_event=cancel_event,
                 endpoint_mgr=endpoint_mgr,
                 agent_dir=omp_agent_dir,
+                on_session_id=_record_omp_session_id,
             )
+            if follow_res.session_id:
+                _record_omp_session_id(follow_res.session_id)
             if not follow_res.ok:
                 if cancel_event.is_set():
                     return
@@ -1318,6 +1326,10 @@ def run_score_stage(
         session_dir = internal_transcripts_dir / f"{_sanitize_seg(sid)}__all-scorers"
         cwd = group.tasks[0].session_score_dir
 
+        def _record_omp_group_session_id(omp_sid: str) -> None:
+            if omp_sid:
+                register_rsi_internal_id(omp_sid, paths=eff_paths)
+
         res = run_omp_rsi_turn(
             endpoint=endpoint,
             prompt=omp_prompt,
@@ -1329,7 +1341,10 @@ def run_score_stage(
             cancel_event=cancel_event,
             endpoint_mgr=endpoint_mgr,
             agent_dir=omp_agent_dir,
+            on_session_id=_record_omp_group_session_id,
         )
+        if res.session_id:
+            _record_omp_group_session_id(res.session_id)
         if not res.ok:
             if cancel_event.is_set():
                 return
@@ -1369,7 +1384,10 @@ def run_score_stage(
                 cancel_event=cancel_event,
                 endpoint_mgr=endpoint_mgr,
                 agent_dir=omp_agent_dir,
+                on_session_id=_record_omp_group_session_id,
             )
+            if follow_res.session_id:
+                _record_omp_group_session_id(follow_res.session_id)
             if follow_res.ok:
                 retry_valid, remaining_invalid = _validate_group_payload(follow_res.response, retry_tasks)
                 valid_map.update(retry_valid)

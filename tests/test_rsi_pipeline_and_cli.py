@@ -923,7 +923,55 @@ def test_score_stage_auto_na_retry_error_resume_and_lazy_gpu(tmp_path: Path) -> 
     assert call_counts == {"verbosity-scorer": 1}
     assert not (paths.runs_dir / run_id / "scores" / "sess-no-diff" / "verbosity-scorer.error.json").exists()
     wm2 = load_watermark(paths=paths)
-    assert "sess-no-diff" in wm2["scored_set"]
+    assert wm2["scored_set"] == {"sess-no-diff"}
+    # All omp session IDs spawned during Step 2 MUST be recorded in rsi_internal_ids
+    assert "omp-s-tc" in wm2["internal_set"]
+    assert "omp-fix" in wm2["internal_set"]
+
+    # Manifest no_watermark=True MUST be preserved even when opts.no_watermark=False on Stage 2 resume
+    cal_run_id = "20261208T020500-001-cal"
+    cal_manifest = {
+        **manifest,
+        "run_id": cal_run_id,
+        "no_watermark": True,
+        "sessions": [manifest["sessions"][0]],
+    }
+    cal_opts = RsiCliOptions(
+        subcommand="run",
+        run_id=cal_run_id,
+        fleet="colab",
+        no_watermark=False,
+    )
+
+    def _cal_ok(**kwargs: Any) -> omp_runner.OmpTurnResult:
+        sdir_name = Path(kwargs["session_dir"]).name
+        scorer_name = sdir_name.split("__", 1)[1]
+        return omp_runner.OmpTurnResult(
+            ok=True,
+            session_id=f"omp-cal-{scorer_name}",
+            response=_make_valid_verdict_json(scorer_name, fail=False),
+            reasoning=None,
+            error=None,
+            tool_events=[],
+            files_modified=[],
+            steps=1,
+            is_endpoint_drop=False,
+        )
+
+    wm_before_cal = load_watermark(paths=paths)["raw"]
+    with mock.patch.object(score, "run_omp_rsi_turn", side_effect=_cal_ok):
+        cal_idx = score.run_score_stage(
+            cal_opts,
+            cal_manifest,
+            _FakeMgr(),  # type: ignore[arg-type]
+            None,
+            threading.Event(),
+            paths=paths,
+        )
+    assert cal_idx["no_watermark"] is True
+    wm_after_cal = load_watermark(paths=paths)
+    assert wm_after_cal["raw"]["last_run_id"] == wm_before_cal["last_run_id"]
+    assert "omp-cal-task-compliance-scorer" in wm_after_cal["internal_set"]
 
     # Lazy GPU gate: running again when everything for sess-no-diff is cached acquires 0 GPUs!
     acquire_count = 0
@@ -1191,5 +1239,8 @@ def test_step3_zero_fail_short_circuit_guardrail_block_and_dry_run(tmp_path: Pat
     pr_meta = json.loads((paths.runs_dir / run_ok / "dry-run-prs" / "agy-skills-pr.json").read_text(encoding="utf-8"))
     assert pr_meta["draft"] is True
     assert pr_meta["head"] == f"rsi/{run_ok}"
-    # Worktree cleaned up on success
+    # Worktree cleaned up on success and Step 3 omp session IDs recorded in rsi_internal_ids
     assert not (paths.worktrees_dir / run_ok).exists()
+    wm_imp = load_watermark(paths=paths)
+    assert "imp-bad" in wm_imp["internal_set"]
+    assert "imp-good" in wm_imp["internal_set"]

@@ -650,7 +650,12 @@ def list_recent_rsi_prs(repo_slug: str, gh_bin: Optional[str] = None) -> List[Di
     """Lists up to 20 recent PRs from repo_slug, prioritizing headRefName starting with 'rsi/'."""
     paths = resolve_rsi_paths()
     repos = resolve_rsi_repos(paths)
-    target_slug = repo_slug or repos.my_castle.slug
+    target_slug = str(repo_slug or repos.my_castle.slug or "").strip()
+    if not target_slug:
+        raise ValueError(
+            "Unable to resolve GitHub repository slug (owner/repo). Configure `git remote origin` "
+            "or set RSI_SKILLS_SLUG / RSI_MYCASTLE_SLUG."
+        )
     bin_path = gh_bin or str(paths.gh_bin)
 
     res = exec_cmd(
@@ -700,13 +705,19 @@ def create_batch_pr(
     gh_bin: Optional[str] = None,
 ) -> str:
     """Opens a single GitHub PR (Draft by default) for head_branch against main."""
+    clean_slug = str(repo_slug or "").strip()
+    if not clean_slug:
+        raise ValueError(
+            "Unable to open GitHub Draft PR: missing GitHub repository slug (owner/repo). "
+            "Configure `git remote origin` or set RSI_SKILLS_SLUG / RSI_MYCASTLE_SLUG."
+        )
     bin_path = gh_bin or str(resolve_rsi_paths().gh_bin)
     args = [
         bin_path,
         "pr",
         "create",
         "--repo",
-        repo_slug,
+        clean_slug,
         "--base",
         "main",
         "--head",
