@@ -337,6 +337,7 @@ class TestColabProvisioningAndSupervisorSynthesis(unittest.TestCase):
             self.assertIn("/opt/vllm-venv/bin/vllm", c1_legacy)
             self.assertIn("vllm==0.33.0", c1_legacy)
             self.assertNotIn("/opt/vllm-qwen4-venv", c1_legacy)
+            self.assertNotIn("transformers>=5.25.0,<5.26.0", c1_legacy)
             self.assertNotIn("transformers>=5.27.0", c1_legacy)
             self.assertNotIn("tiktoken", c1_legacy)
             pkgs = catalog.resolve_required_runtime_packages(legacy_alias, gpu_tier="A100")
@@ -351,7 +352,12 @@ class TestColabProvisioningAndSupervisorSynthesis(unittest.TestCase):
         ):
             c1_q4 = "".join(pcs._build_cell1_setup_code("test-slug", q4_alias, tier, 95.0, 64, enable_vision=True))
             self.assertIn("/opt/vllm-qwen4-venv/bin/vllm", c1_q4)
-            self.assertIn("transformers>=5.27.0", c1_q4)
+            self.assertIn("transformers>=5.25.0,<5.26.0", c1_q4)
+            self.assertNotIn("transformers>=5.27.0", c1_q4)
+            self.assertIn("--index-strategy", c1_q4)
+            self.assertIn("unsafe-best-match", c1_q4)
+            self.assertIn("Qwen4ExpConfig", c1_q4)
+            self.assertIn("vllm.models.qwen4_exp", c1_q4)
             self.assertIn("tiktoken", c1_q4)
             self.assertIn(".platodoom_qwen4_ready.json", c1_q4)
             self.assertIn("SANDCASTLE_VLLM_ENABLE_VISION", c1_q4)
@@ -360,7 +366,7 @@ class TestColabProvisioningAndSupervisorSynthesis(unittest.TestCase):
             ast.parse(c1_q4, filename=f"cell1_{q4_alias}.py")
 
             pkgs_q4 = catalog.resolve_required_runtime_packages(q4_alias, gpu_tier=tier)
-            self.assertIn("transformers>=5.27.0", pkgs_q4)
+            self.assertIn("transformers>=5.25.0,<5.26.0", pkgs_q4)
             self.assertIn("tiktoken", pkgs_q4)
             self.assertNotIn("vllm==0.33.0", pkgs_q4)
 
@@ -781,6 +787,307 @@ class TestColabProvisioningAndSupervisorSynthesis(unittest.TestCase):
         self.assertIs(captured_req["body"].get("enable_vision"), True)
         self.assertEqual(captured_req["body"].get("precision"), "NVFP4")
         self.assertEqual(captured_req["body"].get("hf_repo_id"), "Blackfrost-AI/Cyber-Frost-35B-NVFP4")
+
+    def test_14_headless_colab_upload_supports_material3_shadow_dom(self) -> None:
+        from scripts import provision_colab_serving as pcs
+
+        sent_paths = []
+        visited_urls = []
+        executed_scripts = []
+
+        class _FakeFileInput:
+            def send_keys(self, path_str: str) -> None:
+                sent_paths.append(path_str)
+
+        class _FakeDriver:
+            def __init__(self) -> None:
+                self.current_url = "https://colab.research.google.com/"
+                self._clicked_upload = False
+
+            def get(self, url: str) -> None:
+                visited_urls.append(url)
+                self.current_url = url
+
+            def find_elements(self, _by: object, _selector: str):
+                return []
+
+            def execute_script(self, script: str):
+                executed_scripts.append(script)
+                if "MD-OUTLINED-BUTTON" in script:
+                    self._clicked_upload = True
+                    return "clicked:MD-OUTLINED-BUTTON"
+                if "upload-notebook" in script and "INPUT" in script:
+                    return _FakeFileInput() if self._clicked_upload else None
+                if "getCells" in script:
+                    return 6 if sent_paths else 0
+                return None
+
+        with tempfile.TemporaryDirectory() as td:
+            nb_path = Path(td) / "serve_test.ipynb"
+            nb_path.write_text("{}", encoding="utf-8")
+            fake_driver = _FakeDriver()
+            with mock.patch.object(pcs.time, "sleep", return_value=None):
+                ok = pcs._upload_local_notebook_in_colab_browser(fake_driver, nb_path, timeout_sec=5.0)
+            self.assertTrue(ok)
+            self.assertEqual(visited_urls, ["https://colab.research.google.com/"])
+            self.assertEqual(sent_paths, [str(nb_path.resolve())])
+            self.assertTrue(any("shadowRoot" in s for s in executed_scripts))
+
+    def test_15_cell2_qwen4_fp8_nvfp4_headroom_and_cell4_local_stage_no_self_evict(self) -> None:
+        import sys
+
+        # 1. Execute generated Cell 2 under mocked H100 (FP8) and G4 (NVFP4) to prove MAX_MODEL_LEN=1048576 (no 16K clamp)
+        class _FakeProps:
+            def __init__(self, gb: float) -> None:
+                self.total_memory = int(gb * (1024 ** 3))
+
+        class _FakeCuda:
+            def __init__(self, name: str, gb: float, cc: tuple[int, int]) -> None:
+                self._name = name
+                self._gb = gb
+                self._cc = cc
+            def is_available(self) -> bool:
+                return True
+            def get_device_name(self, _idx: int) -> str:
+                return self._name
+            def get_device_properties(self, _idx: int) -> _FakeProps:
+                return _FakeProps(self._gb)
+            def mem_get_info(self, _idx: int) -> tuple[int, int]:
+                b = int((self._gb - 0.5) * (1024 ** 3))
+                return (b, int(self._gb * (1024 ** 3)))
+            def get_device_capability(self, _idx: int) -> tuple[int, int]:
+                return self._cc
+
+        class _FakeTorch:
+            float16 = "torch.float16"
+            bfloat16 = "torch.bfloat16"
+            def __init__(self, name: str, gb: float, cc: tuple[int, int]) -> None:
+                self.cuda = _FakeCuda(name, gb, cc)
+
+        for alias, gpu, dev_name, gb, cc, exp_prec in [
+            ("qwen4-35b-official", "H100", "NVIDIA H100 80GB HBM3", 79.2, (9, 0), "FP8"),
+            ("qwen4-cyberfrost-35b@NVFP4", "G4", "NVIDIA RTX PRO 6000 Blackwell", 95.0, (12, 0), "NVFP4"),
+        ]:
+            with mock.patch.object(pcs, "_resolve_local_hf_token", return_value=""), \
+                 mock.patch.object(pcs, "_resolve_local_ngrok_authtoken", return_value=""):
+                raw_nb = pcs._build_headless_drive_notebook_bytes(
+                    repo_dir=Path.cwd(),
+                    session_slug="test-c2",
+                    model_alias=alias,
+                    gpu_override=gpu,
+                    enable_vision=False,
+                )
+            nb = json.loads(raw_nb.decode("utf-8"))
+            c2_src = "".join(nb["cells"][2]["source"])
+            ns: dict = {}
+            fake_torch = _FakeTorch(dev_name, gb, cc)
+            with mock.patch.dict(sys.modules, {"torch": fake_torch}), \
+                 mock.patch.dict(os.environ, {}, clear=False):
+                exec(compile(c2_src, f"cell2_{alias}.py", "exec"), ns)
+            self.assertEqual(ns["SELECTED_MODEL_PRECISION"], exp_prec)
+            self.assertEqual(ns["MAX_MODEL_LEN"], 1048576)
+            self.assertGreaterEqual(ns["ACTIVE_GPU_SEQS"], 16)
+
+        # 2. Verify load_model_stack does NOT call _prune_model_cache_lru when Cell 3 already staged checkpoint locally
+        with tempfile.TemporaryDirectory() as td:
+            ckpt = Path(td) / "OBLITERATUS--Qwen4-35B-A3B-OBLITERATED"
+            ckpt.mkdir(parents=True)
+            (ckpt / "config.json").write_text(json.dumps({
+                "model_type": "qwen4_moe",
+                "architectures": ["Qwen4MoeForConditionalGeneration"],
+                "text_config": {"max_position_embeddings": 1048576},
+            }))
+            (ckpt / "tokenizer_config.json").write_text("{}")
+            (ckpt / "model.safetensors").write_bytes(b"x" * 64)
+
+            eng = colab_server.BatchedQwen35ServingEngine(
+                model=None,
+                tokenizer=None,
+                total_vram_gb=95.0,
+                free_vram_gb=94.5,
+                max_num_seqs=256,
+                max_model_len=1048576,
+                use_vllm_subprocess=True,
+                gpu_tier="G4",
+                compute_capability=(12, 0),
+            )
+            fake_slot = colab_server.VLLMProcessSlot(
+                alias="qwen4-obliteratus-35b",
+                hf_repo_id=str(ckpt),
+                checkpoint_target=str(ckpt),
+                port=8001,
+                host="127.0.0.1",
+                precision="BF16",
+                weights_gb=72.0,
+                max_model_len=1048576,
+                max_num_seqs=16,
+                max_num_batched_tokens=16384,
+                resolved_flags={"vision": False},
+                healthy=True,
+            )
+            with mock.patch.object(colab_server, "_prune_model_cache_lru") as prune_mock, \
+                 mock.patch.object(colab_server, "_default_spawn_vllm_process_slot", return_value=fake_slot):
+                eng._vllm_spawner = colab_server._default_spawn_vllm_process_slot
+                res = eng.load_model_stack(
+                    [{"alias": "qwen4-obliteratus-35b", "hf_repo_id": str(ckpt), "precision": "BF16", "agent_count": 1}],
+                    hardware_tier="G4",
+                    agent_counts={"qwen4-obliteratus-35b": 1},
+                    cache_root=td,
+                    enable_vision=False,
+                )
+            self.assertTrue(res.get("ok"), res)
+            prune_mock.assert_not_called()
+
+    def test_16_qwen4_flashinfer_kernels_activity_waiter_and_diagnostic_timeline(self) -> None:
+        """Verifies precompiled FlashInfer kernel provisioning, sentinel upgrade, false-OOM fix, timeout timeline, and stall detection."""
+        import http.server
+        import io
+        import threading
+
+        # 1. Qwen4 Cell 1 provisions precompiled FlashInfer kernels (--mode minimal on GPU) & verifies cubin/jit-cache parity
+        c1_q4 = "".join(pcs._build_cell1_setup_code("test-slug", "qwen4-cyberfrost-35b", "G4", 95.0, 64))
+        ast.parse(c1_q4, filename="cell1_qwen4_kernels.py")
+        self.assertIn("'--seed'", c1_q4)
+        self.assertIn("'pip'", c1_q4)
+        self.assertIn("download-kernels", c1_q4)
+        self.assertIn("--mode", c1_q4)
+        self.assertIn("install-cubin-wheel", c1_q4)
+        self.assertIn("flashinfer-cubin", c1_q4)
+        self.assertIn("flashinfer-jit-cache", c1_q4)
+        self.assertIn("kernels_verified", c1_q4)
+        self.assertNotIn("vllm==0.33.0", c1_q4)
+
+        # 2. Sentinel requires kernels_verified=True (stale sentinels without kernels_verified fail readiness check)
+        with tempfile.TemporaryDirectory() as td:
+            vdir = Path(td) / "vllm-qwen4-venv"
+            (vdir / "bin").mkdir(parents=True)
+            (vdir / "bin" / "vllm").write_text("#!/bin/sh\n", encoding="utf-8")
+            (vdir / "bin" / "python").write_text("#!/bin/sh\n", encoding="utf-8")
+            sentinel = vdir / ".platodoom_qwen4_ready.json"
+            sentinel.write_text(json.dumps({
+                "wheel_spec": colab_server.QWEN4_VLLM_WHEEL_SPEC,
+                "transformers_spec": "transformers>=5.25.0,<5.26.0",
+            }), encoding="utf-8")
+            self.assertFalse(colab_server._is_qwen4_venv_sentinel_ready(vdir))
+
+            sentinel.write_text(json.dumps({
+                "wheel_spec": colab_server.QWEN4_VLLM_WHEEL_SPEC,
+                "transformers_spec": "transformers>=5.25.0,<5.26.0",
+                "kernels_verified": True,
+            }), encoding="utf-8")
+            self.assertTrue(colab_server._is_qwen4_venv_sentinel_ready(vdir))
+            with mock.patch.dict(os.environ, {"PLATODOOM_QWEN4_VENV": str(vdir)}, clear=False), \
+                 mock.patch.object(colab_server.subprocess, "run") as run_mock:
+                resolved = colab_server._ensure_target_vllm_venv_installed(is_qwen4=True)
+            self.assertEqual(resolved, str(vdir / "bin" / "vllm"))
+            run_mock.assert_not_called()
+
+        # 3. Healthy gpu_worker startup memory summary must NOT trigger false OOM; timeout preserves early milestones + tail
+        early_boot_lines = [
+            "INFO 12-07 23:12:02 [api_server.py:100] vLLM API server version 0.35.0rc1",
+            "WARNING 12-07 23:12:05 [flashinfer.py:151] FlashInfer's precompiled kernels are missing. Run `vllm download-kernels`.",
+            "INFO 12-07 23:12:40 [weight_utils.py:220] Loading model weights took 38.4s",
+            "INFO 12-07 23:14:10 [core.py:638] flashinfer.jit: Building JIT module fp8_gemm; this can take several minutes.",
+        ] + [f"INFO 12-07 23:15:{i:02d} [misc.py:10] noise line {i}" for i in range(40)] + [
+            "(EngineCore pid=3508) INFO 12-07 23:21:06 [gpu_worker.py:838] Available KV cache memory: 44.17 GiB",
+            "(EngineCore pid=3508) INFO 12-07 23:21:27 [cutedsl_warmup.py:107] Warming up CuTeDSL compile_units=52",
+            "(APIServer pid=2956) INFO 12-07 23:22:01 [utils.py:740] [shutdown] Process manager: send sigterm to process EngineCore",
+            "(EngineCore pid=3508) INFO 12-07 23:22:05 [model_runner.py:1244] Graph capturing finished in 4 secs, took 0.72 GiB",
+            "(EngineCore pid=3508) INFO 12-07 23:22:05 [gpu_worker.py:1209] Free memory on device (93.7/94.97 GiB) on startup. Desired GPU memory utilization is (0.9, 85.47 GiB). Actual usage is 40.28 GiB.",
+        ]
+        timeout_diag = colab_server.extract_vllm_root_cause_diagnostic("\n".join(early_boot_lines), is_timeout=True)
+        self.assertFalse(timeout_diag["is_oom"])
+        self.assertEqual(timeout_diag["error_code"], "startup_timeout")
+        self.assertEqual(timeout_diag["http_status"], 504)
+        self.assertIn("download-kernels", timeout_diag["diagnostic_excerpt"])
+        self.assertIn("flashinfer.jit: Building JIT module fp8_gemm", timeout_diag["diagnostic_excerpt"])
+        self.assertIn("Graph capturing finished in 4 secs", timeout_diag["diagnostic_excerpt"])
+
+        # True free-memory-less-than-desired OOM is still classified as 507 / cuda_oom
+        real_oom_log = (
+            "ValueError: Free memory on device (11.2/15.8 GiB) on startup is less than desired GPU memory utilization (0.9, 14.22 GiB).\n"
+            "RuntimeError: Engine core initialization failed. See root cause above."
+        )
+        oom_diag = colab_server.extract_vllm_root_cause_diagnostic(real_oom_log)
+        self.assertTrue(oom_diag["is_oom"])
+        self.assertEqual(oom_diag["error_code"], "cuda_oom")
+        self.assertEqual(oom_diag["http_status"], 507)
+
+        # 4. Activity-aware _wait_for_vllm_slot_health: fails fast on stalled log, succeeds when actively progressing
+        class _AliveProc:
+            returncode = None
+            def poll(self):
+                return None
+
+        with tempfile.TemporaryDirectory() as td:
+            stalled_log = Path(td) / "stalled.log"
+            stalled_log.write_text("INFO starting vllm...\n", encoding="utf-8")
+            t0 = time.monotonic()
+            with self.assertRaises(TimeoutError) as ctx:
+                colab_server._wait_for_vllm_slot_health(
+                    host="127.0.0.1",
+                    port=1,
+                    process=_AliveProc(),
+                    timeout_sec=5.0,
+                    poll_interval_sec=0.05,
+                    log_path=str(stalled_log),
+                    stall_timeout_sec=0.35,
+                )
+            elapsed = time.monotonic() - t0
+            self.assertIn("stalled with no log activity", str(ctx.exception))
+            self.assertLess(elapsed, 2.0)
+
+            # Actively growing log keeps liveness alive past stall_timeout_sec until /health returns 200
+            active_log = Path(td) / "active.log"
+            active_log.write_text("INFO phase 0 boot\n", encoding="utf-8")
+            ready_flag = {"ok": False}
+
+            class _HealthHandler(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    if ready_flag["ok"]:
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(b"ok")
+                    else:
+                        self.send_response(503)
+                        self.end_headers()
+                def log_message(self, format, *args):
+                    pass
+
+            srv = http.server.HTTPServer(("127.0.0.1", 0), _HealthHandler)
+            srv_port = srv.server_address[1]
+            srv_thr = threading.Thread(target=srv.serve_forever, daemon=True)
+            srv_thr.start()
+
+            def _writer():
+                for step in range(1, 5):
+                    time.sleep(0.14)
+                    with active_log.open("a", encoding="utf-8") as fh:
+                        fh.write(f"INFO phase {step} compiling kernels...\n")
+                ready_flag["ok"] = True
+
+            wr_thr = threading.Thread(target=_writer, daemon=True)
+            wr_thr.start()
+            stdout_buf = io.StringIO()
+            try:
+                with mock.patch("sys.stdout", stdout_buf):
+                    ok = colab_server._wait_for_vllm_slot_health(
+                        host="127.0.0.1",
+                        port=srv_port,
+                        process=_AliveProc(),
+                        timeout_sec=4.0,
+                        poll_interval_sec=0.05,
+                        log_path=str(active_log),
+                        stall_timeout_sec=0.35,
+                        emit_progress=True,
+                        progress_interval_sec=1.0,
+                    )
+                self.assertTrue(ok)
+                self.assertIn(f"[vllm-boot :{srv_port}] ready in", stdout_buf.getvalue())
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                wr_thr.join(timeout=2.0)
 
 
 if __name__ == "__main__":

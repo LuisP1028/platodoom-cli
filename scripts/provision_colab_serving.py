@@ -534,7 +534,7 @@ except ImportError:
         "vllm-0.35.0rc1.dev448%2Bg54d590dfe-cp38-abi3-manylinux_2_28_x86_64.whl"
     )
     QWEN4_RUNTIME_PACKAGES = (
-        "transformers>=5.27.0",
+        "transformers>=5.25.0,<5.26.0",
         "tiktoken",
         "ninja",
         "pillow",
@@ -622,7 +622,7 @@ def get_colab_stage_labels(
         )
 
     cell1_label = (
-        "Cell 1/6: Provisioning isolated /opt/vllm-qwen4-venv (pinned Qwen4 vLLM wheel, transformers>=5.27.0, tiktoken)"
+        "Cell 1/6: Provisioning isolated /opt/vllm-qwen4-venv (pinned Qwen4 vLLM wheel, transformers 5.25.x, tiktoken, FlashInfer kernels)"
         if _requires_qwen4_vllm_engine(effective_model)
         else "Cell 1/6: Provisioning isolated /opt/vllm-venv (vllm==0.33.0, fastsafetensors, hf_transfer, kernel cache)"
     )
@@ -2234,7 +2234,7 @@ def _build_cell1_setup_code(
     """Builds Cell 1 with strict runtime separation:
     - Non-Qwen4 CUDA models: preserves `/opt/vllm-venv` (`vllm==0.33.0`) 100% untouched (`0 s` overhead).
     - Qwen4 CUDA models: provisions ONLY isolated `/opt/vllm-qwen4-venv` (pinned Qwen4 vLLM wheel,
-      `transformers>=5.27.0`, `tiktoken`, `ninja`, `pillow`, `hf_transfer`, `fastsafetensors`) with an
+      `transformers>=5.25.0,<5.26.0`, `tiktoken`, `ninja`, `pillow`, `hf_transfer`, `fastsafetensors`) with an
       O(1) sentinel stamp and fail-fast import gate prior to Cell 3 checkpoint download.
     - TPU runtimes: preserves `TPU_SAFE_SERVING_PACKAGES`.
     """
@@ -2310,50 +2310,97 @@ def _build_cell1_setup_code(
             f"    _q4_sentinel = {json.dumps(QWEN4_VLLM_SENTINEL_PATH)}\n",
             "    _q4_wheel = os.environ.get('PLATODOOM_QWEN4_VLLM_WHEEL') or ''\n",
             "    _q4_index = os.environ.get('PLATODOOM_QWEN4_VLLM_INDEX') or 'https://wheels.vllm.ai/nightly'\n",
+            "    _q4_tf_spec = 'transformers>=5.25.0,<5.26.0'\n",
             "    _sentinel_ok = False\n",
             "    if os.path.isfile(_q4_sentinel) and os.path.isfile(_q4_bin) and os.path.isfile(_q4_py):\n",
             "        try:\n",
             "            with open(_q4_sentinel, 'r', encoding='utf-8') as _sf:\n",
             "                _sdata = json.load(_sf)\n",
-            "            if isinstance(_sdata, dict) and _sdata.get('wheel_spec') == _q4_wheel:\n",
+            "            if (\n",
+            "                isinstance(_sdata, dict)\n",
+            "                and _sdata.get('wheel_spec') == _q4_wheel\n",
+            "                and _sdata.get('transformers_spec') == _q4_tf_spec\n",
+            "                and _sdata.get('kernels_verified') is True\n",
+            "            ):\n",
             "                _sentinel_ok = True\n",
             "        except Exception:\n",
             "            _sentinel_ok = False\n",
             "    if not _sentinel_ok:\n",
             "        if not os.path.isfile(_q4_py):\n",
-            "            _run_checked(['uv', 'venv', '--python', '3.12', _q4_venv])\n",
+            "            _run_checked(['uv', 'venv', '--python', '3.12', '--seed', _q4_venv])\n",
             "        _install_cmd = [\n",
             "            'uv', 'pip', 'install',\n",
             "            '--python', _q4_py,\n",
             "            '--torch-backend=auto',\n",
+            "            '--index-strategy', 'unsafe-best-match',\n",
             "            '--prerelease=allow',\n",
             "            '--extra-index-url', _q4_index,\n",
             "            _q4_wheel,\n",
-            "            'transformers>=5.27.0',\n",
+            "            _q4_tf_spec,\n",
             "            'tiktoken',\n",
             "            'ninja',\n",
+            "            'pip',\n",
             "            'pillow',\n",
             "            'hf_transfer',\n",
             "            'fastsafetensors',\n",
             "            'packaging',\n",
             "        ]\n",
             "        _run_checked(_install_cmd)\n",
+            "        if os.path.join(_q4_venv, 'bin') not in os.environ.get('PATH', '').split(os.pathsep):\n",
+            "            os.environ['PATH'] = os.path.join(_q4_venv, 'bin') + os.pathsep + os.environ.get('PATH', '')\n",
             "        if not os.path.isfile(_q4_bin):\n",
             "            raise RuntimeError(f'Missing isolated Qwen4 vLLM binary at {_q4_bin} after installation (refusing fallback to /opt/vllm-venv).')\n",
             "        if not os.path.isfile(os.path.join(_q4_venv, 'bin', 'ninja')):\n",
             "            raise RuntimeError(f'Missing {_q4_venv}/bin/ninja required by FlashInfer JIT on sm_90/sm_120')\n",
-            "        # Early fail-fast import & ABI gate BEFORE Cell 3 downloads 60-114 GB of weights\n",
-            "        _gate_code = (\n",
-            "            \"import vllm, transformers, tiktoken; \"\n",
-            "            \"from packaging.version import Version; \"\n",
-            "            \"assert Version(transformers.__version__) >= Version('5.27.0'), \"\n",
-            "            \"f'transformers>=5.27.0 required for Qwen4, got {transformers.__version__}'; \"\n",
-            "            \"print(f'QWEN4_ENGINE_VERIFIED vllm={vllm.__version__} transformers={transformers.__version__}')\"\n",
-            "        )\n",
+            "        # Pre-install precompiled FlashInfer cubin + active-GPU jit-cache wheels (mirrors `vllm download-kernels`)\n",
+            "        # Eliminates 5-8 min cold CUDA C++ nvcc/ninja JIT compilation on Hopper/Blackwell (sm_90/sm_120).\n",
+            "        _fi_dl_code = '\\n'.join([\n",
+            "            'import importlib.metadata, importlib.util, os, subprocess, sys, torch',\n",
+            "            'from packaging.version import Version',\n",
+            "            'from vllm.utils.flashinfer import has_flashinfer_jit_cache_wheels',\n",
+            "            \"if importlib.util.find_spec('flashinfer') is None:\",\n",
+            "            '    sys.exit(0)',\n",
+            "            \"fi_ver = Version(importlib.metadata.version('flashinfer-python')).public\",\n",
+            "            'def _pub(dist):',\n",
+            "            '    try:',\n",
+            "            '        return Version(importlib.metadata.version(dist)).public',\n",
+            "            '    except importlib.metadata.PackageNotFoundError:',\n",
+            "            '        return None',\n",
+            "            'need_jit = has_flashinfer_jit_cache_wheels()',\n",
+            "            \"if _pub('flashinfer-cubin') == fi_ver and ((not need_jit) or _pub('flashinfer-jit-cache') == fi_ver):\",\n",
+            "            \"    print(f'FLASHINFER_KERNELS_CACHED version={fi_ver}')\",\n",
+            "            '    sys.exit(0)',\n",
+            "            \"env = {**os.environ, 'FLASHINFER_DISABLE_VERSION_CHECK': '1'}\",\n",
+            "            'if need_jit:',\n",
+            "            \"    cmd = [sys.executable, '-m', 'flashinfer', 'download-kernels']\",\n",
+            "            '    if torch.cuda.is_available():',\n",
+            "            \"        cmd.extend(['--mode', 'minimal'])\",\n",
+            "            'else:',\n",
+            "            \"    cmd = [sys.executable, '-m', 'flashinfer', 'install-cubin-wheel']\",\n",
+            "            'sys.exit(subprocess.run(cmd, env=env, check=False).returncode)',\n",
+            "        ])\n",
+            "        _run_checked([_q4_py, '-c', _fi_dl_code])\n",
+            "        # Early fail-fast import, ABI, and precompiled FlashInfer kernel gate BEFORE Cell 3 downloads 60-114 GB of weights\n",
+            "        _gate_code = '\\n'.join([\n",
+            "            'import importlib.metadata, importlib.util, vllm, transformers, tiktoken, vllm.models.qwen4_exp, vllm.parser.qwen4',\n",
+            "            'from packaging.version import Version',\n",
+            "            'from vllm.utils.flashinfer import has_flashinfer_jit_cache_wheels',\n",
+            "            \"assert Version(transformers.__version__) >= Version('5.25.0'), f'transformers>=5.25.0 required for Qwen4, got {transformers.__version__}'\",\n",
+            "            \"assert hasattr(transformers, 'Qwen4ExpConfig') or hasattr(transformers, 'Qwen4MoeConfig'), f'transformers {transformers.__version__} missing Qwen4ExpConfig/Qwen4MoeConfig'\",\n",
+            "            'fi_ver = cubin_ver = jit_ver = None',\n",
+            "            \"if importlib.util.find_spec('flashinfer') is not None:\",\n",
+            "            \"    fi_ver = Version(importlib.metadata.version('flashinfer-python')).public\",\n",
+            "            \"    cubin_ver = Version(importlib.metadata.version('flashinfer-cubin')).public\",\n",
+            "            \"    assert cubin_ver == fi_ver, f'flashinfer-cubin {cubin_ver} != flashinfer-python {fi_ver}'\",\n",
+            "            '    if has_flashinfer_jit_cache_wheels():',\n",
+            "            \"        jit_ver = Version(importlib.metadata.version('flashinfer-jit-cache')).public\",\n",
+            "            \"        assert jit_ver == fi_ver, f'flashinfer-jit-cache {jit_ver} != flashinfer-python {fi_ver}'\",\n",
+            "            \"print(f'QWEN4_ENGINE_VERIFIED vllm={vllm.__version__} transformers={transformers.__version__} flashinfer={fi_ver} cubin={cubin_ver} jit_cache={jit_ver}')\",\n",
+            "        ])\n",
             "        _gate_out = _run_checked([_q4_py, '-c', _gate_code])\n",
             "        print(_gate_out)\n",
             "        with open(_q4_sentinel, 'w', encoding='utf-8') as _sf:\n",
-            "            json.dump({'wheel_spec': _q4_wheel, 'index_url': _q4_index, 'verified_out': _gate_out, 'ts': time.time()}, _sf)\n",
+            "            json.dump({'wheel_spec': _q4_wheel, 'index_url': _q4_index, 'transformers_spec': _q4_tf_spec, 'kernels_verified': True, 'verified_out': _gate_out, 'ts': time.time()}, _sf)\n",
             "    if os.path.join(_q4_venv, 'bin') not in os.environ.get('PATH', '').split(os.pathsep):\n",
             "        os.environ['PATH'] = os.path.join(_q4_venv, 'bin') + os.pathsep + os.environ.get('PATH', '')\n",
             "print(f'Isolated Qwen4 serving engine (/opt/vllm-qwen4-venv) verified in {time.perf_counter() - t0:.1f}s.')\n",
@@ -2893,11 +2940,21 @@ def _build_cell2_hardware_code(env_bootstrap: str, expected_tier: str, expected_
                     _per_seq_gib_32k = max(_per_seq_gib_32k, 3.0 * float(_fp_c2_32["unified_aligned_block_gib"]))
             except Exception:
                 pass
+        _fp8_w = float(
+            ((_pv.get("FP8") or {}).get("weights_gb") if isinstance(_pv.get("FP8"), Mapping) else 0.0)
+            or (_bf16_w * 0.55)
+        )
+        _nvfp4_w = float(
+            ((_pv.get("NVFP4") or {}).get("weights_gb") if isinstance(_pv.get("NVFP4"), Mapping) else 0.0)
+            or _q4_w
+        )
         _cat_max_len = int(_ssot_entry.get("max_model_len") or _m_info.get("max_model_len") or 16384)
         _cat_max_len_a100 = int(_ssot_entry.get("max_model_len_a100") or _cat_max_len or 32768)
         c2_model_specs[_m_alias] = {
             "min_vram_gb": float(_m_info.get("min_vram_gb", _q4_w + 2.0)),
             "q4_weights_gb": round(_q4_w, 2),
+            "fp8_weights_gb": round(_fp8_w, 2),
+            "nvfp4_weights_gb": round(_nvfp4_w, 2),
             "bf16_weights_gb": round(_bf16_w, 2),
             "bf16_min_vram_gb": round(_bf16_min, 2),
             "per_seq_gib": round(_per_seq_gib, 4),
@@ -2967,9 +3024,10 @@ def _build_cell2_hardware_code(env_bootstrap: str, expected_tier: str, expected_
         "\n"
         "_c2_spec = _CELL2_MODEL_SPECS.get(_c2_target_model) or {}\n"
         "_c2_stack_raw = os.environ.get('PLATODOOM_MODEL_STACK', '').strip()\n"
+        "_c2_stack_items = []\n"
         "if _c2_stack_raw:\n"
         "    _c2_stack_items = [s for s in json.loads(_c2_stack_raw) if int(s.get('agent_count', 1)) > 0]\n"
-        "    _c2_req_gib = sum(float((_CELL2_MODEL_SPECS.get(str(s.get('alias') or s.get('model_alias') or '').split('@', 1)[0]) or {}).get('q4_weights_gb', 4.0)) for s in _c2_stack_items) + 2.0 * max(1, len(_c2_stack_items))\n"
+        "    _c2_req_gib = sum(float(s.get('gpu_resident_weights_gb') or s.get('weights_gb') or (_CELL2_MODEL_SPECS.get(str(s.get('alias') or s.get('model_alias') or '').split('@', 1)[0]) or {}).get('q4_weights_gb', 4.0)) for s in _c2_stack_items) + 2.0 * max(1, len(_c2_stack_items))\n"
         "    if vram_gb > 0 and vram_gb < _c2_req_gib:\n"
         "        raise RuntimeError(\n"
         "            f'VRAM mismatch on allocated {accelerator_kind} {gpu_name} ({vram_gb:.2f} GiB {memory_type}, tier={detected_tier}, sm={_sm_label}): '\n"
@@ -2985,11 +3043,14 @@ def _build_cell2_hardware_code(env_bootstrap: str, expected_tier: str, expected_
         "            f'Retry {_expected_tier} allocation or switch to a smaller model (e.g. `/model qwen-14b`, `/model r1-14b`, or `/model qwen-9b`).'\n"
         "        )\n"
         "\n"
-        "_c2_raw_prec = str((_c2_spec.get('default_precision_by_gpu') or {}).get(detected_tier) or '').strip().upper()\n"
+        "_c2_primary_slot = _c2_stack_items[0] if _c2_stack_items else {}\n"
+        "_c2_raw_prec = str(_c2_primary_slot.get('precision') or (_c2_spec.get('default_precision_by_gpu') or {}).get(detected_tier) or '').strip().upper()\n"
         "if not _c2_raw_prec:\n"
         "    _c2_raw_prec = 'Q4' if vram_gb < float(_c2_spec.get('bf16_min_vram_gb', 65.0)) else 'BF16'\n"
         "if _c2_raw_prec in ('Q4', 'INT4', 'GGUF', 'GGUF_Q4') or _c2_raw_prec.endswith('_4BIT'):\n"
         "    SELECTED_MODEL_PRECISION = 'Q4'\n"
+        "elif 'NVFP4' in _c2_raw_prec or _c2_raw_prec == 'FP4':\n"
+        "    SELECTED_MODEL_PRECISION = 'NVFP4'\n"
         "elif 'FP8' in _c2_raw_prec:\n"
         "    SELECTED_MODEL_PRECISION = 'FP8'\n"
         "elif _c2_raw_prec in ('Q8', 'INT8', 'Q6', 'Q5'):\n"
@@ -2998,7 +3059,16 @@ def _build_cell2_hardware_code(env_bootstrap: str, expected_tier: str, expected_
         "    SELECTED_MODEL_PRECISION = 'BF16'\n"
         "USE_4BIT_SERVING = bool(accelerator_kind == 'GPU' and SELECTED_MODEL_PRECISION == 'Q4')\n"
         "if accelerator_kind == 'GPU':\n"
-        "    _c2_w = float(_c2_spec.get('q4_weights_gb', 6.0) if SELECTED_MODEL_PRECISION == 'Q4' else _c2_spec.get('bf16_weights_gb', 18.0))\n"
+        "    if _c2_primary_slot.get('gpu_resident_weights_gb') or _c2_primary_slot.get('weights_gb'):\n"
+        "        _c2_w = float(_c2_primary_slot.get('gpu_resident_weights_gb') or _c2_primary_slot.get('weights_gb'))\n"
+        "    elif SELECTED_MODEL_PRECISION == 'Q4':\n"
+        "        _c2_w = float(_c2_spec.get('q4_weights_gb', 6.0))\n"
+        "    elif SELECTED_MODEL_PRECISION == 'NVFP4':\n"
+        "        _c2_w = float(_c2_spec.get('nvfp4_weights_gb', _c2_spec.get('q4_weights_gb', 28.0)))\n"
+        "    elif SELECTED_MODEL_PRECISION == 'FP8':\n"
+        "        _c2_w = float(_c2_spec.get('fp8_weights_gb', _c2_spec.get('q4_weights_gb', 39.7)))\n"
+        "    else:\n"
+        "        _c2_w = float(_c2_spec.get('bf16_weights_gb', 18.0))\n"
         "    _c2_w_ratio = _c2_w / max(1.0, vram_gb)\n"
         "    _c2_util = min(0.94, 0.90 + 0.04 * min(1.0, max(0.0, (_c2_w_ratio - 0.60) / 0.25)))\n"
         "    _c2_headroom = max(0.0, free_vram_gb * _c2_util - _c2_w - 2.2)\n"
@@ -4020,62 +4090,115 @@ def _write_ephemeral_local_notebook(
 def _upload_local_notebook_in_colab_browser(driver: Any, local_notebook_path: Path, timeout_sec: float = 25.0) -> bool:
     """
     Uploads a local `.ipynb` file into an authenticated Google Colab browser session
-    via Colab's Upload tab (`<input type="file">`) without needing Drive OAuth `token.json`.
+    via Colab's Material 3 landing page (`Upload notebook` -> `<input id="upload-notebook" type="file">`)
+    with Shadow DOM traversal and File-menu fallback, without needing Drive OAuth `token.json`.
     """
-    from selenium.webdriver.common.by import By
+    try:
+        from selenium.webdriver.common.by import By
 
-    driver.get("https://colab.research.google.com/#create=true")
-    time.sleep(4.0)
+        css_selector_by = By.CSS_SELECTOR
+    except ImportError:
+        css_selector_by = "css selector"
+
+    driver.get("https://colab.research.google.com/")
+    time.sleep(3.5)
     if "accounts.google.com" in str(driver.current_url):
         return False
 
-    # Open File -> Upload notebook dialog (or Upload tab if Open Notebook modal is visible)
+    # Pierces Shadow DOM (Colab's Material 3 web components live inside shadow roots) to click "Upload notebook"
     open_upload_js = """
-    const tryClick = (selectors) => {
-        for (const sel of selectors) {
-            const el = document.querySelector(sel);
-            if (el) { el.click(); return true; }
+    const deepFind = (root, pred, out = []) => {
+        if (!root) return out;
+        const els = root.querySelectorAll ? root.querySelectorAll('*') : [];
+        for (const el of els) {
+            if (pred(el)) out.push(el);
+            if (el.shadowRoot) deepFind(el.shadowRoot, pred, out);
         }
-        return false;
+        return out;
     };
-    if (!tryClick(['#upload-tab', 'paper-tab[data-tab="upload"]', '[aria-label*="Upload"]'])) {
-        const nb = window.colab && window.colab.global && window.colab.global.notebook;
-        if (nb && typeof nb.openUploadDialog === 'function') {
-            nb.openUploadDialog();
-            return true;
-        }
-        tryClick(['colab-file-menu', '#file-menu-button', '[command="upload-notebook"]']);
-    }
-    return true;
-    """
-    try:
-        driver.execute_script(open_upload_js)
-        time.sleep(1.5)
-        driver.execute_script(
-            """
-            const items = Array.from(document.querySelectorAll('div, span, button, paper-tab, mwc-tab, md-secondary-tab'));
-            for (const el of items) {
-                const txt = (el.textContent || '').trim().toLowerCase();
-                if (txt === 'upload' || txt === 'upload notebook') {
-                    el.click();
-                    break;
-                }
-            }
-            """
-        )
-        time.sleep(1.5)
-    except Exception:
-        pass
+    const existingInput = deepFind(document, (el) => el.tagName === 'INPUT' && el.type === 'file')[0];
+    if (existingInput) return 'already-open';
 
-    deadline = time.time() + max(10.0, float(timeout_sec))
+    const buttonTags = new Set([
+        'MD-OUTLINED-BUTTON', 'MD-FILLED-BUTTON', 'MD-TEXT-BUTTON', 'MD-ELEVATED-BUTTON',
+        'MD-PRIMARY-TAB', 'MD-SECONDARY-TAB', 'PAPER-TAB', 'BUTTON', 'A', 'DIV'
+    ]);
+    const candidates = deepFind(document, (el) => {
+        const tag = (el.tagName || '').toUpperCase();
+        if (!buttonTags.has(tag)) return false;
+        const txt = (el.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+        const aria = ((el.getAttribute && el.getAttribute('aria-label')) || '').trim().toLowerCase();
+        const id = (el.id || '').toLowerCase();
+        const cmd = ((el.getAttribute && el.getAttribute('command')) || '').toLowerCase();
+        if (id === 'upload-tab' || cmd === 'import-notebook' || cmd === 'upload-notebook') return true;
+        if (tag !== 'DIV' && (txt === 'upload' || txt.includes('upload notebook') || aria.includes('upload notebook'))) return true;
+        if (tag === 'DIV' && (txt === 'upload' || txt === 'upload notebook')) return true;
+        return false;
+    });
+    // Prefer Material 3 homepage button / explicit tab / command over generic containers
+    const preferred =
+        candidates.find((el) => ['MD-OUTLINED-BUTTON', 'MD-FILLED-BUTTON', 'MD-TEXT-BUTTON'].includes((el.tagName || '').toUpperCase())) ||
+        candidates.find((el) => ['MD-PRIMARY-TAB', 'MD-SECONDARY-TAB', 'PAPER-TAB', 'BUTTON'].includes((el.tagName || '').toUpperCase())) ||
+        candidates.find((el) => el.id === 'upload-tab' || (el.getAttribute && ['import-notebook', 'upload-notebook'].includes((el.getAttribute('command') || '').toLowerCase()))) ||
+        candidates[0];
+    if (preferred) {
+        preferred.click();
+        return 'clicked:' + preferred.tagName;
+    }
+
+    const nb = window.colab && window.colab.global && window.colab.global.notebook;
+    if (nb && typeof nb.openUploadDialog === 'function') {
+        nb.openUploadDialog();
+        return 'nb-dialog';
+    }
+    return '';
+    """
+
+    find_file_input_js = """
+    const deepFind = (root, pred, out = []) => {
+        if (!root) return out;
+        const els = root.querySelectorAll ? root.querySelectorAll('*') : [];
+        for (const el of els) {
+            if (pred(el)) out.push(el);
+            if (el.shadowRoot) deepFind(el.shadowRoot, pred, out);
+        }
+        return out;
+    };
+    const inputs = deepFind(document, (el) => el.tagName === 'INPUT' && el.type === 'file');
+    return (
+        inputs.find((el) => el.id === 'upload-notebook') ||
+        inputs.find((el) => String(el.accept || '').toLowerCase().includes('.ipynb')) ||
+        inputs[0] ||
+        null
+    );
+    """
+
+    deadline = time.time() + max(12.0, float(timeout_sec))
     uploaded = False
     while time.time() < deadline:
-        file_inputs = driver.find_elements(By.CSS_SELECTOR, "input[type='file']")
-        if file_inputs:
-            file_inputs[0].send_keys(str(Path(local_notebook_path).resolve()))
+        if "accounts.google.com" in str(driver.current_url):
+            return False
+        file_input = None
+        try:
+            file_inputs = driver.find_elements(css_selector_by, "input#upload-notebook[type='file'], input[type='file']")
+            if file_inputs:
+                file_input = file_inputs[0]
+        except Exception:
+            file_input = None
+        if file_input is None:
+            try:
+                file_input = driver.execute_script(find_file_input_js)
+            except Exception:
+                file_input = None
+        if file_input is not None:
+            file_input.send_keys(str(Path(local_notebook_path).resolve()))
             uploaded = True
             break
-        time.sleep(0.75)
+        try:
+            driver.execute_script(open_upload_js)
+        except Exception:
+            pass
+        time.sleep(1.0)
 
     if not uploaded:
         return False

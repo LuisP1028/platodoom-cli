@@ -514,12 +514,58 @@ def _pad_visible(text: str, width: int) -> str:
 
 PRIMARY_MENU_MODELS: Tuple[str, ...] = (
     "qwen3.8-27b",
+    "qwen4-35b-official",
+    "qwen4-cyberfrost-35b",
+    "qwen4-obliteratus-35b",
     "qwen-9b",
-    "r1-14b",
     "qwen-27b",
     "qwen-35b-moe",
-    "r1-32b",
 )
+
+
+def is_qwen_family_menu_model(alias: str, prof: Optional[Dict[str, Any]] = None) -> bool:
+    """Returns True iff `alias` belongs to the Qwen LLM family (excludes non-Qwen & image models from selection menus)."""
+    p = prof if isinstance(prof, dict) else {}
+    modality = str(p.get("modality") or "").strip().lower()
+    model_type = str(p.get("model_type") or "").strip().lower()
+    if modality == "image" or model_type == "diffusion_image":
+        return False
+    family = str(p.get("family") or "").strip().lower()
+    if family == "qwen":
+        return True
+    if family:
+        return False
+    low_alias = str(alias or "").strip().lower()
+    low_repo = str(p.get("hf_repo_id") or "").strip().lower()
+    if "deepseek" in low_alias or "deepseek" in low_repo or low_alias.startswith("r1-"):
+        return False
+    return (
+        "qwen" in low_alias
+        or "qwen" in model_type
+        or "qwen" in low_repo
+        or "cyber-frost" in low_repo
+        or "cyberfrost" in low_alias
+    )
+
+
+def get_model_selection_aliases(
+    catalog: Dict[str, Any],
+    ordered_aliases: Optional[List[str]] = None,
+) -> List[str]:
+    """Builds the ordered Qwen-only alias list for model selection screens (`/model` and `platodoom models`)."""
+    if ordered_aliases is None:
+        base_order = [k for k in PRIMARY_MENU_MODELS if k in catalog]
+        for k in catalog:
+            if k not in base_order:
+                base_order.append(k)
+    else:
+        base_order = list(ordered_aliases)
+
+    return [
+        alias
+        for alias in base_order
+        if alias in catalog and is_qwen_family_menu_model(alias, catalog.get(alias))
+    ]
 
 MODEL_ROW_SPECS: Dict[str, Dict[str, str]] = {
     "qwen3.8-27b": {
@@ -666,15 +712,8 @@ def render_startup_model_table(
     lines.append(dim(hdr))
     lines.append(dim(f"  {BOX_HORIZONTAL * (w - 6)}"))
 
-    if ordered_aliases is None:
-        ordered = [k for k in PRIMARY_MENU_MODELS if k in catalog]
-        for k in catalog:
-            if k not in ordered:
-                ordered.append(k)
-    else:
-        ordered = ordered_aliases
+    ordered = get_model_selection_aliases(catalog, ordered_aliases=ordered_aliases)
 
-    image_heading_shown = False
     for idx, alias in enumerate(ordered, start=1):
         prof = catalog.get(alias, {})
         if alias in MODEL_ROW_SPECS:
@@ -692,11 +731,6 @@ def render_startup_model_table(
                 "quant": "Default",
                 "desc": desc_fallback,
             }
-
-        if prof.get("modality") == "image" and not image_heading_shown:
-            lines.append(dim(f"  {BOX_HORIZONTAL * (w - 6)}"))
-            lines.append(dim("  Auxiliary Image Models (optional):"))
-            image_heading_shown = True
 
         src_badge = magenta(_pad_visible(spec["source"], 9)) if spec["source"] == "GCS" else blue(_pad_visible(spec["source"], 9))
         gpu_badge = (
@@ -975,10 +1009,7 @@ def prompt_startup_model_and_access(
             marker = " (default)" if alias == default_model else ""
             output_fn(f"  [{idx}] {alias:<14} · {hf_id:<42} · {gpu:<5} (>={vram:.0f}GB VRAM){marker}")
     else:
-        ordered_aliases = [k for k in PRIMARY_MENU_MODELS if k in catalog]
-        for alias in catalog:
-            if alias not in ordered_aliases:
-                ordered_aliases.append(alias)
+        ordered_aliases = get_model_selection_aliases(catalog)
 
         table_lines = render_startup_model_table(catalog, default_model=default_model, ordered_aliases=ordered_aliases)
         for line in table_lines:
@@ -1514,30 +1545,6 @@ def run_interactive_repl(
                 output_fn(dim(notice))
 
         if auto_provision_on_start and not getattr(session, "endpoint_url", None):
-            if should_prompt_preboot_vision(
-                model_alias=getattr(session, "active_model", "qwen3.8-27b"),
-                explicit_vision=getattr(session, "enable_vision", None),
-                is_tty=(sys.stdin.isatty() if input_fn is None else False),
-                non_interactive=False,
-                as_json=False,
-                dry_run=False,
-                no_colab=bool(getattr(session, "_no_colab", False)),
-                has_explicit_endpoint=bool(getattr(session, "_explicit_endpoint_requested", False)),
-                warm_attached=False,
-                config=getattr(session, "config", None),
-            ):
-                try:
-                    session.enable_vision = prompt_preboot_vision_choice(
-                        model_alias=getattr(session, "active_model", "qwen3.8-27b"),
-                        input_fn=read_line,
-                        output_fn=output_fn,
-                    )
-                except (EOFError, KeyboardInterrupt):
-                    output_fn(f"\nExiting platodoom REPL. Session '{getattr(session, 'session_slug', 'unknown')}' state saved.")
-                    if callable(getattr(session, "release_lease", None)):
-                        session.release_lease()
-                    session.save_state()
-                    return 0
             output_fn(format_provisioning_stage_banner(0, None, session.active_model, session.gpu_tier))
             session.ensure_endpoint(auto_provision=True, headless_launch=True)
             output_fn(format_provisioning_stage_banner(6, None, session.active_model, session.gpu_tier))
@@ -1711,10 +1718,7 @@ def run_interactive_repl(
                         continue
                 elif cmd_root == "/model":
                     cat = _get_catalog(getattr(session, "config", None))
-                    ordered_aliases = [k for k in PRIMARY_MENU_MODELS if k in cat]
-                    for alias in cat:
-                        if alias not in ordered_aliases:
-                            ordered_aliases.append(alias)
+                    ordered_aliases = get_model_selection_aliases(cat)
 
                     chosen_arg = cmd_arg.strip("[]")
                     if not chosen_arg:

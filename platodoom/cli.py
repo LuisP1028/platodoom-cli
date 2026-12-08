@@ -150,10 +150,14 @@ def _cmd_models(
         print(json.dumps(payload, indent=2))
         return 0
 
-    from platodoom.repl import render_hardware_stack_table, render_startup_model_table
+    from platodoom.repl import get_model_selection_aliases, render_hardware_stack_table, render_startup_model_table
 
     if not show_stacks:
-        for line in render_startup_model_table(catalog, default_model=default_model, ordered_aliases=display_keys):
+        menu_keys = get_model_selection_aliases(catalog)
+        if norm_tier:
+            allowed_tier_keys = set(display_keys)
+            menu_keys = [k for k in menu_keys if k in allowed_tier_keys]
+        for line in render_startup_model_table(catalog, default_model=default_model, ordered_aliases=menu_keys):
             print(line)
     if show_stacks or norm_tier:
         for line in render_hardware_stack_table(tier_filter=norm_tier):
@@ -907,10 +911,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     from platodoom.repl import (
         begin_interactive_terminal_session,
         emit_terminal_goodbye,
-        prompt_preboot_vision_choice,
         prompt_startup_model_and_access,
         run_interactive_repl,
-        should_prompt_preboot_vision,
     )
     from platodoom.session import PlatoSession, WarmVisionMismatchError, _resolve_config
 
@@ -1083,31 +1085,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         else:
             print(f"[platodoom error] {err_msg}", file=sys.stderr)
         return 1
-
-    if args.prompt is None and should_prompt_preboot_vision(
-        model_alias=session.active_model,
-        explicit_vision=args.enable_vision,
-        is_tty=sys.stdin.isatty(),
-        non_interactive=bool(args.non_interactive),
-        as_json=bool(args.json),
-        dry_run=bool(args.dry_run),
-        no_colab=bool(args.no_colab),
-        has_explicit_endpoint=bool(args.endpoint),
-        warm_attached=bool(session.endpoint_url),
-        config=cfg,
-    ):
-        try:
-            session.enable_vision = prompt_preboot_vision_choice(
-                model_alias=session.active_model,
-            )
-            if callable(getattr(session, "save_state", None)):
-                session.save_state()
-        except KeyboardInterrupt:
-            emit_terminal_goodbye(force=True)
-            return 130
-        except EOFError:
-            emit_terminal_goodbye(force=True)
-            return 0
 
     # One-shot command execution (always releases its lease on completion without terminating warm GPUs)
     if args.prompt is not None:
