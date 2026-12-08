@@ -728,7 +728,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--local-source-dir", type=str, default=None, help="Optional local model directory for cache-model")
     parser.add_argument("--port", type=int, default=0, help="Explicit loopback port for `platodoom films` (default: 0 = automatic ephemeral port)")
     parser.add_argument("--no-open", action="store_true", help="Do not automatically open the system browser for `platodoom films`")
-    parser.add_argument("positional", nargs="*", help="Subcommand (auth, films, web-api, batch, models, config, init, sessions, history, swarm, cache-model, standby, watchdog) and arguments")
+    parser.add_argument("positional", nargs="*", help="Subcommand (auth, films, web-api, batch, models, config, init, sessions, history, swarm, cache-model, standby, watchdog, rsi) and arguments")
     return parser
 
 
@@ -743,6 +743,11 @@ _PIPELINE_WATCHDOG_FLAGS = (
 
 def main(argv: Optional[List[str]] = None) -> int:
     raw_argv = list(argv if argv is not None else sys.argv[1:])
+    if raw_argv and raw_argv[0].lower() == "rsi":
+        from platodoom.rsi.cli import run_rsi_cli
+
+        return run_rsi_cli(raw_argv[1:])
+
     if raw_argv and raw_argv[0].lower() == "standby":
         from platodoom.standby import main as standby_main
 
