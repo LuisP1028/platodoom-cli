@@ -6708,21 +6708,27 @@ def resolve_model_context_profile(
 
     # Window-tiered target output reserve (R_out) and class Turn-0 prompt ceiling
     if profile_class == "class_d_heavy_reasoning":
-        if eff_window >= 65536:
+        if eff_window >= 262144:
+            baseline_r_out, class_cap = 12288, int(eff_window * 0.50)
+        elif eff_window >= 65536:
             baseline_r_out, class_cap = 12288, 16000
         elif eff_window >= 24576:
             baseline_r_out, class_cap = 8192, 5500
         else:
             baseline_r_out, class_cap = 8192, 2048
     elif profile_class == "class_b_non_reasoning":
-        if eff_window >= 65536:
+        if eff_window >= 262144:
+            baseline_r_out, class_cap = 8192, int(eff_window * 0.50)
+        elif eff_window >= 65536:
             baseline_r_out, class_cap = 8192, 20000
         elif eff_window >= 24576:
             baseline_r_out, class_cap = 4096, 8000
         else:
             baseline_r_out, class_cap = 3072, 3500
     else:
-        if eff_window >= 65536:
+        if eff_window >= 262144:
+            baseline_r_out, class_cap = 8192, int(eff_window * 0.50)
+        elif eff_window >= 65536:
             baseline_r_out, class_cap = 8192, 18000
         elif eff_window >= 24576:
             baseline_r_out, class_cap = 6144, 6500

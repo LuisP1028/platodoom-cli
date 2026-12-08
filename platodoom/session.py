@@ -62,9 +62,9 @@ from scripts.provision_colab_serving import (
 _ORIG_SESSION_URLOPEN = urllib.request.urlopen
 
 
-def _open_session_http_request(req: urllib.request.Request, timeout: float = 30.0) -> Any:
-    """Uses keep-alive pooled HTTP client unless urllib.request.urlopen is monkeypatched by a test."""
-    if urllib.request.urlopen is not _ORIG_SESSION_URLOPEN:
+def _open_session_http_request(req: urllib.request.Request, timeout: Optional[float] = 30.0) -> Any:
+    """Uses keep-alive pooled HTTP client unless urllib.request.urlopen is monkeypatched or timeout is None."""
+    if timeout is None or urllib.request.urlopen is not _ORIG_SESSION_URLOPEN:
         return urllib.request.urlopen(req, timeout=timeout)
     return _open_http_request(req, timeout=timeout)
 
@@ -1858,7 +1858,7 @@ def delete_saved_session(
 
 def _consume_chat_completion_stream(
     req: urllib.request.Request,
-    timeout_sec: float = 300.0,
+    timeout_sec: Optional[float] = None,
     on_token_delta: Optional[Callable[[str], None]] = None,
     on_reasoning_delta: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
@@ -5954,7 +5954,7 @@ class PlatoSession:
     def run_turn(
         self,
         user_prompt: str,
-        max_tool_steps: int = 16,
+        max_tool_steps: Optional[int] = None,
         interactive_confirm_fn: Optional[Callable[[str], bool]] = None,
         stream_callback: Optional[Callable[[Any], None]] = None,
         reasoning_callback: Optional[Callable[[str], None]] = None,
@@ -5968,7 +5968,7 @@ class PlatoSession:
         """
         Executes a full multi-turn reasoning + local tool/skill/MCP/subagent loop against the active endpoint
         with local-disk response caching (`~/.platodoom/cache/responses/`), real-time SSE token streaming
-        (`stream=True`, `max_tokens=2048`), and incremental local-disk session persistence (FR-2.1, FR-3.1, FR-4.1, Spec 867).
+        (`stream=True`), and incremental local-disk session persistence (FR-2.1, FR-3.1, FR-4.1, Spec 867).
         """
         if user_prompt.strip().startswith("/"):
             slash_res = self.handle_slash_command(user_prompt.strip())
@@ -6014,11 +6014,14 @@ class PlatoSession:
         self.append_transcript_event({"event": "user_message", "role": "user", "content": user_prompt})
         self.save_state()
 
-        effective_max_steps = (
-            int(max_hops)
-            if max_hops is not None
-            else (int(max_steps) if max_steps is not None else int(max_tool_steps))
-        )
+        if max_hops is not None:
+            effective_max_steps: Optional[int] = int(max_hops)
+        elif max_steps is not None:
+            effective_max_steps = int(max_steps)
+        elif max_tool_steps is not None:
+            effective_max_steps = int(max_tool_steps)
+        else:
+            effective_max_steps = None
         eff_use_cache = self.response_cache.enabled if use_cache is None else bool(use_cache)
         tools_schema = self._get_tools_schema()
         tool_events: List[Dict[str, Any]] = []
@@ -6159,7 +6162,9 @@ class PlatoSession:
                     "batch_meta": self.last_batch_meta,
                 }
 
-        for step in range(1, effective_max_steps + 1):
+        step = 0
+        while effective_max_steps is None or step < effective_max_steps:
+            step += 1
             tools_schema = self._get_tools_schema()
             self.messages = _compact_messages(self.messages, max_model_len=self.max_model_len, threshold_ratio=0.80)
             compiled_msgs, compiled_sampling = _compile_model_chat_messages(
@@ -6178,7 +6183,12 @@ class PlatoSession:
                     ctk_merged["enable_thinking"] = bool(et_top)
                     merged_sampling["chat_template_kwargs"] = ctk_merged
 
-            max_new_tokens = int(merged_sampling.pop("max_tokens", 2048))
+            raw_max_tokens = merged_sampling.pop("max_tokens", None)
+            explicit_max_tokens: Optional[int] = (
+                int(raw_max_tokens)
+                if (isinstance(raw_max_tokens, (int, float)) and not isinstance(raw_max_tokens, bool) and int(raw_max_tokens) > 0)
+                else None
+            )
             stop_arg = merged_sampling.get("stop")
             norm_stop_list = (
                 [stop_arg] if isinstance(stop_arg, str) else ([str(s) for s in stop_arg] if isinstance(stop_arg, (list, tuple)) else None)
@@ -6197,7 +6207,7 @@ class PlatoSession:
                 model=self.active_model,
                 messages=compiled_msgs,
                 tools=tools_schema,
-                max_tokens=max_new_tokens,
+                max_tokens=explicit_max_tokens if explicit_max_tokens is not None else 0,
                 temperature=merged_sampling.get("temperature", 0.0),
                 top_p=merged_sampling.get("top_p"),
                 top_k=merged_sampling.get("top_k"),
@@ -6253,10 +6263,11 @@ class PlatoSession:
                     "model": self.active_model,
                     "messages": compiled_msgs,
                     "tools": tools_schema,
-                    "max_tokens": max_new_tokens,
                     "stream": bool(stream),
                     **merged_sampling,
                 }
+                if explicit_max_tokens is not None:
+                    req_payload["max_tokens"] = explicit_max_tokens
                 req = urllib.request.Request(
                     f"{base_url}/chat/completions",
                     data=json.dumps(req_payload).encode("utf-8"),
@@ -6271,7 +6282,7 @@ class PlatoSession:
 
                 resp_data = _consume_chat_completion_stream(
                     req,
-                    timeout_sec=300.0,
+                    timeout_sec=None,
                     on_token_delta=_on_token_delta,
                     on_reasoning_delta=_on_reasoning_delta,
                 )
@@ -6734,3 +6745,6 @@ def invoke_parallel_subagents(
             ordered_results[idx] = res
 
     return [r for r in ordered_results if r is not None]
+
+
+PlatodoomSession = PlatoSession
