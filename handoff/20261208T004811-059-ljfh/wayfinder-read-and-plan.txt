@@ -1,0 +1,5 @@
+wayfinder/20261208T004811-059-ljfh/refined-specification.md
+wayfinder/20261208T004811-059-ljfh/codebase-map.md
+wayfinder/20261208T004811-059-ljfh/architecture-and-dag.md
+wayfinder/20261208T004811-059-ljfh/storage-architecture.md
+wayfinder/20261208T004811-059-ljfh/suggested-optimizations.md
