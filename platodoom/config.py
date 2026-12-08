@@ -51,7 +51,7 @@ DEFAULT_USER_CONFIG_SCHEMA: Dict[str, Any] = {
         "hf_token_env": "PLATODOOM_HF_TOKEN",
         "hf_token": None,
         "ngrok_authtoken": None,
-        "tunnel_provider": "cloudflare",
+        "tunnel_provider": "ngrok",
         "google_token_path": "~/.mcp-colab/token.json",
         "google_credentials_path": "~/.mcp-colab/credentials.json",
     },
@@ -124,6 +124,11 @@ DEFAULT_USER_CONFIG_SCHEMA: Dict[str, Any] = {
         "cron_headless": True,
         "cron_lock_path": "~/.platodoom/locks/batch_orchestrator.lock",
         "cron_log_dir": "~/.platodoom/logs/batch_runs",
+    },
+    "rsi": {
+        "home": None,
+        "mycastle_repo": None,
+        "skills_repo": None,
     },
     "security": {
         "extra_denylist_globs": [],

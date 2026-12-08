@@ -1737,6 +1737,13 @@ def run_omp_turn(
     vision: Optional[bool] = None,
     enable_preflight_offload: bool = True,
     enable_completion_closeout: bool = True,
+    add_dirs: Optional[Sequence[Path | str] | Path | str] = None,
+    no_skills: bool = False,
+    no_rules: bool = False,
+    no_context_files: bool = False,
+    no_extensions: bool = False,
+    no_lsp: bool = False,
+    max_time_sec: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Executes one agent turn through the native `omp` harness with model-aware context budgeting & compaction overlays."""
     norm_url = normalize_colab_endpoint_url(endpoint_url)
@@ -1821,14 +1828,23 @@ def run_omp_turn(
         )
 
     work_dir = Path(cwd).resolve()
-    mcp_allowlist = resolve_scoped_mcp_allowlist(
-        work_dir,
-        explicit_builtin_tools=builtin_tools,
-        explicit_servers=mcp_servers,
-        explicit_pinned_tools=mcp_pinned_tools,
-        explicit_vision=vision,
-        env=os.environ,
-    )
+    if no_extensions and builtin_tools is None and mcp_servers is None and mcp_pinned_tools is None:
+        mcp_allowlist: Dict[str, Any] = {
+            "agent_name": None,
+            "builtin_tools": [],
+            "servers": [],
+            "pinned_tools": [],
+            "vision": vision,
+        }
+    else:
+        mcp_allowlist = resolve_scoped_mcp_allowlist(
+            work_dir,
+            explicit_builtin_tools=builtin_tools,
+            explicit_servers=mcp_servers,
+            explicit_pinned_tools=mcp_pinned_tools,
+            explicit_vision=vision,
+            env=os.environ,
+        )
     if eff_tools_list is None and mcp_allowlist["builtin_tools"]:
         eff_tools_list = list(mcp_allowlist["builtin_tools"])
         print(
@@ -2043,6 +2059,22 @@ def run_omp_turn(
                 "--no-judge",
                 "--no-spotlight",
             ]
+            if add_dirs:
+                raw_add_dirs: Sequence[Path | str] = (
+                    [add_dirs] if isinstance(add_dirs, (str, Path)) else add_dirs
+                )
+                seen_add_dirs: set[str] = set()
+                for raw_dir in raw_add_dirs:
+                    raw_s = str(raw_dir or "").strip()
+                    if not raw_s:
+                        continue
+                    resolved_dir = Path(raw_s).expanduser().resolve()
+                    if not resolved_dir.is_dir():
+                        continue
+                    dir_str = str(resolved_dir)
+                    if dir_str not in seen_add_dirs:
+                        seen_add_dirs.add(dir_str)
+                        cmd.extend(["--add-dir", dir_str])
             addendum_parts: List[str] = []
             base_addendum = active_profile.get("append_system_prompt")
             if isinstance(base_addendum, str) and base_addendum.strip():
@@ -2063,16 +2095,31 @@ def run_omp_turn(
                 cmd.extend(["--resume", str(eff_resume)])
             elif eff_continue:
                 cmd.append("--continue")
+            if no_skills:
+                cmd.append("--no-skills")
+            if no_rules:
+                cmd.append("--no-rules")
+            if no_context_files:
+                cmd.append("--no-context-files")
+            if no_extensions:
+                cmd.append("--no-extensions")
             if eff_tools_list is not None:
                 cmd.extend(["--tools", ",".join(eff_tools_list)])
                 if "lsp" not in eff_tools_list:
                     cmd.append("--no-lsp")
+            if no_lsp and "--no-lsp" not in cmd:
+                cmd.append("--no-lsp")
             if thinking:
                 cmd.extend(["--thinking", str(thinking).strip()])
             if auto_approve:
                 cmd.append("--auto-approve")
             if approval_mode:
                 cmd.extend(["--approval-mode", str(approval_mode).strip()])
+            if max_time_sec is not None and not isinstance(max_time_sec, bool):
+                eff_max_time = float(max_time_sec)
+                if eff_max_time > 0:
+                    fmt_max_time = str(int(eff_max_time)) if eff_max_time.is_integer() else str(eff_max_time)
+                    cmd.extend(["--max-time", fmt_max_time])
 
             proc = subprocess.Popen(
                 cmd,

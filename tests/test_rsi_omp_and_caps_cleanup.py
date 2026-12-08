@@ -1,0 +1,326 @@
+"""Tests for FS-007 Wave 1 root-cause cap cleanups, config/onboarding alignment, and omp adapter extensions."""
+
+from __future__ import annotations
+
+import inspect
+import io
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any, Dict, List
+from unittest import mock
+
+import platodoom.catalog as catalog
+import platodoom.config as config
+import platodoom.onboarding as onboarding
+import platodoom.session as plato_session
+import platodoom.tools as tools
+import scripts.omp_qwen_adapter as omp_adapter
+
+
+def _make_fake_http_response(body: str, content_type: str = "application/json") -> Any:
+    raw = body.encode("utf-8")
+
+    class _FakeResp:
+        def __init__(self) -> None:
+            self.status = 200
+            self.headers = {"Content-Type": content_type}
+            self._bio = io.BytesIO(raw)
+
+        def read(self, n: int = -1) -> bytes:
+            return self._bio.read(n)
+
+        def readline(self, limit: int = -1) -> bytes:
+            return self._bio.readline(limit)
+
+        def close(self) -> None:
+            self._bio.close()
+
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            self.close()
+
+    return _FakeResp()
+
+
+class TestToolReadFileUncapped(unittest.TestCase):
+    def test_reads_over_400_lines_and_24kb_without_truncation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "large_trace.jsonl"
+            line_payload = "x" * 70
+            total_lines = 750
+            content = "\n".join(f"line-{i:04d}-{line_payload}" for i in range(1, total_lines + 1)) + "\n"
+            self.assertGreater(len(content.encode("utf-8")), 40_000)
+            target.write_text(content, encoding="utf-8")
+
+            out = tools.tool_read_file(str(target), cwd=tmp)
+            self.assertIn(f"showing lines 1-{total_lines} of {total_lines}]", out)
+            self.assertNotIn("truncated at", out)
+            self.assertIn(" 750: line-0750-", out)
+
+    def test_explicit_line_slicing_binary_rejection_and_env_redaction(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            txt = Path(tmp) / "sliced.txt"
+            txt.write_text("\n".join(f"row-{i}" for i in range(1, 21)), encoding="utf-8")
+            sliced = tools.tool_read_file(str(txt), start_line=5, end_line=8, cwd=tmp)
+            self.assertIn("showing lines 5-8 of 20]", sliced)
+            self.assertIn("   5: row-5", sliced)
+            self.assertIn("   8: row-8", sliced)
+            self.assertNotIn("row-4", sliced)
+            self.assertNotIn("row-9", sliced)
+
+            binary_file = Path(tmp) / "bin.dat"
+            binary_file.write_bytes(b"ELF\x00\x01\x02\x03")
+            bin_res = tools.tool_read_file(str(binary_file), cwd=tmp)
+            self.assertIn("BINARY FILE REJECTED", bin_res)
+
+            env_file = Path(tmp) / ".env"
+            env_file.write_text("SECRET_TOKEN=supersecretvalue123\n", encoding="utf-8")
+            env_res = tools.tool_read_file(str(env_file), cwd=tmp)
+            self.assertNotIn("supersecretvalue123", env_res)
+
+
+class TestSessionCapsAndTimeoutCleanup(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.home_dir = Path(self._tmp.name) / "home"
+        self.ws_dir = Path(self._tmp.name) / "ws"
+        self.home_dir.mkdir(parents=True, exist_ok=True)
+        self.ws_dir.mkdir(parents=True, exist_ok=True)
+        self._env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "PLATODOOM_HOME": str(self.home_dir),
+                "PLATODOOM_CONFIG_DIR": str(self.home_dir),
+                "PLATODOOM_USE_OMP": "0",
+            },
+        )
+        self._env_patch.start()
+        self.addCleanup(self._env_patch.stop)
+
+    def test_platodoom_session_alias_and_signatures(self) -> None:
+        self.assertIs(plato_session.PlatodoomSession, plato_session.PlatoSession)
+        sig_turn = inspect.signature(plato_session.PlatoSession.run_turn)
+        self.assertIsNone(sig_turn.parameters["max_tool_steps"].default)
+        sig_stream = inspect.signature(plato_session._consume_chat_completion_stream)
+        self.assertIsNone(sig_stream.parameters["timeout_sec"].default)
+
+    def test_open_session_http_request_guards_timeout_none(self) -> None:
+        import urllib.request
+
+        req = urllib.request.Request("http://127.0.0.1:9999/v1/chat/completions", method="POST")
+        sentinel = object()
+        with (
+            mock.patch.object(plato_session, "_open_http_request", side_effect=AssertionError("must not call _open_http_request when timeout is None")),
+            mock.patch.object(urllib.request, "urlopen", return_value=sentinel) as mock_urlopen,
+        ):
+            res = plato_session._open_session_http_request(req, timeout=None)
+            self.assertIs(res, sentinel)
+            mock_urlopen.assert_called_once_with(req, timeout=None)
+
+    def test_run_turn_unbounded_steps_omits_max_tokens_and_uses_none_timeout(self) -> None:
+        target_file = self.ws_dir / "note.txt"
+        target_file.write_text("hello world\n", encoding="utf-8")
+
+        sess = plato_session.PlatodoomSession(
+            model_alias="qwen4-35b-official",
+            access_mode="workspace-write",
+            workspace_dir=self.ws_dir,
+            endpoint_url="https://qwen4-live.tryngrok.dev/v1",
+            auto_attach_warm=False,
+            no_colab=True,
+        )
+
+        call_count = 0
+        seen_payloads: List[Dict[str, Any]] = []
+        seen_timeouts: List[Any] = []
+
+        def _fake_http(req: Any, timeout: Any = "SENTINEL") -> Any:
+            nonlocal call_count
+            call_count += 1
+            seen_timeouts.append(timeout)
+            seen_payloads.append(json.loads(req.data.decode("utf-8")))
+            if call_count <= 20:
+                msg = {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": f"tc_{call_count}",
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": json.dumps({"path": str(target_file)}),
+                            },
+                        }
+                    ],
+                }
+            else:
+                msg = {"role": "assistant", "content": "Completed 20 tool steps cleanly."}
+            return _make_fake_http_response(json.dumps({"choices": [{"message": msg}]}))
+
+        with mock.patch.object(plato_session, "_open_session_http_request", side_effect=_fake_http):
+            res = sess.run_turn("Read note 20 times", use_cache=False)
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(call_count, 21)
+        self.assertEqual(len(res["tool_events"]), 20)
+        self.assertEqual(res["response"], "Completed 20 tool steps cleanly.")
+        self.assertTrue(all(t is None for t in seen_timeouts))
+        self.assertTrue(all("max_tokens" not in p for p in seen_payloads))
+
+
+class TestCatalogContextScaling(unittest.TestCase):
+    def test_qwen4_1m_turn0_budget_scales_above_18k_while_64k_stays_conservative(self) -> None:
+        prof_1m = catalog.resolve_model_context_profile(
+            "qwen4-35b-official",
+            context_window=1048576,
+            active_tools=["read", "grep", "glob"],
+        )
+        self.assertTrue(prof_1m["feasible"])
+        self.assertGreater(prof_1m["max_turn0_prompt_tokens"], 450_000)
+
+        prof_d_1m = catalog.resolve_model_context_profile(
+            "r1-32b",
+            context_window=262144,
+        )
+        self.assertGreater(prof_d_1m["max_turn0_prompt_tokens"], 100_000)
+
+        prof_128k = catalog.resolve_model_context_profile(
+            "qwen3.8-27b",
+            context_window=131072,
+        )
+        self.assertEqual(prof_128k["max_turn0_prompt_tokens"], 18000)
+
+
+class TestConfigAndOnboardingAlignment(unittest.TestCase):
+    def test_schema_defaults_and_auth_status_tunnel_provider(self) -> None:
+        self.assertEqual(config.DEFAULT_USER_CONFIG_SCHEMA["auth"]["tunnel_provider"], "ngrok")
+        self.assertEqual(
+            config.DEFAULT_USER_CONFIG_SCHEMA["rsi"],
+            {"home": None, "mycastle_repo": None, "skills_repo": None},
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env_base = {"PLATODOOM_HOME": tmp, "PLATODOOM_CONFIG_DIR": tmp, "HOME": tmp}
+            self.assertIsNone(config.get_user_config_value("rsi.home", env=env_base))
+            config.set_user_config_value("rsi.home", "/tmp/custom-rsi", env=env_base)
+            self.assertEqual(config.get_user_config_value("rsi.home", env=env_base), "/tmp/custom-rsi")
+
+            status_no_token = onboarding.get_auth_status(env=env_base)
+            self.assertEqual(status_no_token["tunnel_provider"], "cloudflare")
+
+            status_with_ngrok = onboarding.get_auth_status(env={**env_base, "NGROK_AUTHTOKEN": "tok_test_123456"})
+            self.assertEqual(status_with_ngrok["tunnel_provider"], "ngrok")
+
+            config.set_user_config_value("auth.tunnel_provider", "cloudflare", env=env_base)
+            status_explicit_cf = onboarding.get_auth_status(env={**env_base, "NGROK_AUTHTOKEN": "tok_test_123456"})
+            self.assertEqual(status_explicit_cf["tunnel_provider"], "cloudflare")
+
+
+class TestOmpQwendapterExtensions(unittest.TestCase):
+    def test_run_omp_turn_isolation_add_dirs_max_time_no_offload_and_no_probe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work_dir = root / "worktree"
+            extra_a = root / "skills"
+            extra_b = root / "myCastle"
+            missing_dir = root / "does_not_exist"
+            agent_dir = root / "agent"
+            session_dir = root / "internal-transcripts"
+            for d in (work_dir, extra_a, extra_b, agent_dir):
+                d.mkdir(parents=True, exist_ok=True)
+
+            captured_cmds: List[List[str]] = []
+            captured_prompts: List[str] = []
+
+            class _FakeProc:
+                def __init__(self, cmd: List[str]) -> None:
+                    captured_cmds.append(cmd)
+                    self.stdin = io.StringIO()
+                    orig_close = self.stdin.close
+
+                    def _capture_close() -> None:
+                        captured_prompts.append(self.stdin.getvalue())
+                        orig_close()
+
+                    self.stdin.close = _capture_close  # type: ignore[method-assign]
+                    events = [
+                        json.dumps({"type": "session", "id": "omp-sess-xyz"}),
+                        json.dumps(
+                            {
+                                "type": "agent_end",
+                                "messages": [
+                                    {
+                                        "role": "assistant",
+                                        "content": [{"type": "text", "text": '{"verdict":"PASS"}'}],
+                                    }
+                                ],
+                            }
+                        ),
+                    ]
+                    self.stdout = io.StringIO("\n".join(events) + "\n")
+                    self.stderr = io.StringIO("")
+
+                def wait(self) -> int:
+                    return 0
+
+            large_prompt = "Evaluate session\n" + ("A" * 60_000)
+
+            with (
+                mock.patch.dict(os.environ, {"SANDCASTLE_MCP_SERVERS": "playwright"}, clear=False),
+                mock.patch.object(omp_adapter, "resolve_omp_runtime_env", return_value=("/usr/local/bin/omp", "/usr/local/bin/bun", dict(os.environ))),
+                mock.patch.object(omp_adapter, "probe_colab_qwen_endpoint", side_effect=AssertionError("must not probe when verify_endpoint=False")),
+                mock.patch.object(omp_adapter.subprocess, "Popen", side_effect=lambda cmd, **kw: _FakeProc(cmd)),
+            ):
+                res = omp_adapter.run_omp_turn(
+                    prompt=large_prompt,
+                    cwd=work_dir,
+                    endpoint_url="https://qwen4-live.ngrok.io/v1",
+                    api_key="EMPTY",
+                    model_id="qwen4-35b-official",
+                    context_window=1048576,
+                    session_dir=session_dir,
+                    tools="read,grep,glob",
+                    auto_approve=True,
+                    agent_dir=agent_dir,
+                    verify_endpoint=False,
+                    live_model_record={"id": "qwen4-35b-official", "max_model_len": 1048576, "reasoning": True},
+                    enable_preflight_offload=False,
+                    enable_completion_closeout=False,
+                    add_dirs=[extra_a, extra_b, extra_a, missing_dir],
+                    no_skills=True,
+                    no_rules=True,
+                    no_context_files=True,
+                    no_extensions=True,
+                    no_lsp=True,
+                    max_time_sec=180.0,
+                )
+
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["session_id"], "omp-sess-xyz")
+            self.assertEqual(res["response"], '{"verdict":"PASS"}')
+            self.assertFalse(res["preflight"]["offloaded"])
+            self.assertFalse((work_dir / ".sandcastle" / "tmp").exists())
+            self.assertFalse((work_dir / ".mcp.json").exists())
+            self.assertEqual(captured_prompts[0], large_prompt)
+
+            cmd = captured_cmds[0]
+            self.assertIn("--no-skills", cmd)
+            self.assertIn("--no-rules", cmd)
+            self.assertIn("--no-context-files", cmd)
+            self.assertIn("--no-extensions", cmd)
+            self.assertEqual(cmd.count("--no-lsp"), 1)
+            self.assertIn("--auto-approve", cmd)
+            self.assertEqual(cmd[cmd.index("--max-time") + 1], "180")
+            add_dir_vals = [cmd[i + 1] for i, tok in enumerate(cmd) if tok == "--add-dir"]
+            self.assertEqual(add_dir_vals, [str(extra_a.resolve()), str(extra_b.resolve())])
+
+
+if __name__ == "__main__":
+    unittest.main()
