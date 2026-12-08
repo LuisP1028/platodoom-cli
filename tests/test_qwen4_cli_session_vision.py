@@ -183,9 +183,23 @@ class TestCliFlagsAndModelsOutput(unittest.TestCase):
             self.assertIn("72.0G", tbl_txt)
             self.assertIn("41.0G PLE", tbl_txt)
 
-        # Primary menu ordering untouched
+            # Model selection screen shows only Qwen family models with no Auxiliary Image Models divider
+            self.assertNotIn("Auxiliary Image Models", tbl_txt)
+            for excluded in (
+                "r1-14b",
+                "r1-32b",
+                "r1-7b",
+                "deepseek-v2-lite",
+                "flux-klein-4b",
+                "flux-klein-9b",
+                "z-image-turbo",
+            ):
+                self.assertNotIn(excluded, tbl_txt)
+
+        # Primary menu is Qwen-only with qwen3.8-27b as [1] default
         self.assertEqual(plato_repl.PRIMARY_MENU_MODELS[0], "qwen3.8-27b")
-        self.assertEqual(len(plato_repl.PRIMARY_MENU_MODELS), 6)
+        for alias in plato_repl.PRIMARY_MENU_MODELS:
+            self.assertTrue(alias.startswith("qwen"), f"Unexpected non-Qwen primary menu alias: {alias}")
 
 
 class TestPrebootVisionPromptLogic(unittest.TestCase):
@@ -323,74 +337,88 @@ class TestCliAndReplEndToEndVisionFlow(unittest.TestCase):
         self.env_patch.stop()
         self.tmp_dir.cleanup()
 
-    def test_cli_main_prompts_before_repl_and_propagates_vision_choice(self) -> None:
+    def test_cli_main_does_not_prompt_vision_on_bootup_and_respects_explicit_flags(self) -> None:
         captured_sessions: List[plato_session.PlatoSession] = []
 
         def _fake_repl(sess: plato_session.PlatoSession, **_kw: Any) -> int:
             captured_sessions.append(sess)
             return 0
 
-        with (
-            mock.patch.object(Path, "cwd", return_value=self.ws_dir),
-            mock.patch("sys.stdin.isatty", return_value=True),
-            mock.patch("platodoom.onboarding.should_run_first_run_onboarding", return_value=False),
-            mock.patch.object(plato_session.PlatoSession, "try_attach_warm_endpoint", return_value=None),
-            mock.patch("builtins.input", side_effect=["y"]),
-            mock.patch("platodoom.repl.run_interactive_repl", side_effect=_fake_repl),
-        ):
-            rc = plato_cli.main(["-m", "qwen4-35b-official"])
+        # Bare boot (`platodoom`) and explicit model boot (`platodoom -m ...`) must NOT prompt Vision? on startup
+        for argv_case in ([], ["-m", "qwen4-35b-official"], ["-m", "qwen3.8-27b"]):
+            captured_sessions.clear()
+            with (
+                mock.patch.object(Path, "cwd", return_value=self.ws_dir),
+                mock.patch("sys.stdin.isatty", return_value=True),
+                mock.patch("platodoom.onboarding.should_run_first_run_onboarding", return_value=False),
+                mock.patch.object(plato_session.PlatoSession, "try_attach_warm_endpoint", return_value=None),
+                mock.patch("platodoom.repl.prompt_preboot_vision_choice") as prompt_mock,
+                mock.patch("platodoom.repl.run_interactive_repl", side_effect=_fake_repl),
+            ):
+                rc = plato_cli.main(argv_case)
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(captured_sessions), 1)
+            self.assertIsNone(captured_sessions[0].enable_vision)
+            prompt_mock.assert_not_called()
+
+        # Explicit --vision / --no-vision CLI flags still propagate without prompting
+        for flag, expected in (("--vision", True), ("--no-vision", False)):
+            captured_sessions.clear()
+            with (
+                mock.patch.object(Path, "cwd", return_value=self.ws_dir),
+                mock.patch("sys.stdin.isatty", return_value=True),
+                mock.patch("platodoom.onboarding.should_run_first_run_onboarding", return_value=False),
+                mock.patch.object(plato_session.PlatoSession, "try_attach_warm_endpoint", return_value=None),
+                mock.patch("platodoom.repl.prompt_preboot_vision_choice") as prompt_mock,
+                mock.patch("platodoom.repl.run_interactive_repl", side_effect=_fake_repl),
+            ):
+                rc = plato_cli.main(["-m", "qwen4-35b-official", flag])
+            self.assertEqual(rc, 0)
+            self.assertIs(captured_sessions[0].enable_vision, expected)
+            prompt_mock.assert_not_called()
+
+    def test_repl_interactive_model_menu_shows_only_qwen_and_prompts_vision_on_selection(self) -> None:
+        sess = plato_session.PlatoSession(
+            model_alias="qwen3.8-27b",
+            workspace_dir=self.ws_dir,
+            auto_attach_warm=False,
+            no_colab=False,
+        )
+        # Interactive `/model` menu -> pick `[2]` (qwen4-35b-official) -> Vision? [y/N]: y -> /exit
+        inputs_menu = iter(["/model", "2", "y", "/exit"])
+        out_menu: List[str] = []
+        switch_calls: List[Dict[str, Any]] = []
+
+        def _fake_switch(new_alias: str, **kwargs: Any) -> Dict[str, Any]:
+            switch_calls.append({"new_alias": new_alias, **kwargs})
+            sess.active_model = new_alias
+            sess.enable_vision = kwargs.get("enable_vision")
+            return {
+                "ok": True,
+                "previous_model": "qwen3.8-27b",
+                "active_model": new_alias,
+                "hf_repo_id": "Qwen/Qwen4-35B-A3B-FP8",
+                "transition_mode": "tier_transition",
+                "gpu_tier": "H100",
+                "messages_preserved": len(sess.messages),
+                "enable_vision": sess.enable_vision,
+            }
+
+        with mock.patch.object(sess, "switch_model", side_effect=_fake_switch):
+            rc = plato_repl.run_interactive_repl(
+                sess,
+                input_fn=lambda _p: next(inputs_menu),
+                output_fn=out_menu.append,
+            )
         self.assertEqual(rc, 0)
-        self.assertEqual(len(captured_sessions), 1)
-        self.assertIs(captured_sessions[0].enable_vision, True)
-
-        # Answering Enter (empty) selects Vision OFF (False)
-        captured_sessions.clear()
-        with (
-            mock.patch.object(Path, "cwd", return_value=self.ws_dir),
-            mock.patch("sys.stdin.isatty", return_value=True),
-            mock.patch("platodoom.onboarding.should_run_first_run_onboarding", return_value=False),
-            mock.patch.object(plato_session.PlatoSession, "try_attach_warm_endpoint", return_value=None),
-            mock.patch("builtins.input", side_effect=[""]),
-            mock.patch("platodoom.repl.run_interactive_repl", side_effect=_fake_repl),
-        ):
-            rc2 = plato_cli.main(["-m", "qwen3.8-27b"])
-        self.assertEqual(rc2, 0)
-        self.assertIs(captured_sessions[0].enable_vision, False)
-
-    def test_cli_main_cancel_at_vision_prompt_exits_without_colab_or_leases(self) -> None:
-        with (
-            mock.patch.object(Path, "cwd", return_value=self.ws_dir),
-            mock.patch("sys.stdin.isatty", return_value=True),
-            mock.patch("platodoom.onboarding.should_run_first_run_onboarding", return_value=False),
-            mock.patch.object(plato_session.PlatoSession, "try_attach_warm_endpoint", return_value=None),
-            mock.patch.object(plato_session, "ensure_colab_serving_endpoint") as ensure_mock,
-            mock.patch.object(plato_session, "acquire_lease") as lease_mock,
-            mock.patch("builtins.input", side_effect=KeyboardInterrupt),
-            mock.patch("platodoom.repl.run_interactive_repl") as repl_mock,
-            contextlib.redirect_stdout(io.StringIO()),
-        ):
-            rc_int = plato_cli.main(["-m", "qwen4-35b-official"])
-        self.assertEqual(rc_int, 130)
-        ensure_mock.assert_not_called()
-        lease_mock.assert_not_called()
-        repl_mock.assert_not_called()
-
-        with (
-            mock.patch.object(Path, "cwd", return_value=self.ws_dir),
-            mock.patch("sys.stdin.isatty", return_value=True),
-            mock.patch("platodoom.onboarding.should_run_first_run_onboarding", return_value=False),
-            mock.patch.object(plato_session.PlatoSession, "try_attach_warm_endpoint", return_value=None),
-            mock.patch.object(plato_session, "ensure_colab_serving_endpoint") as ensure_mock2,
-            mock.patch.object(plato_session, "acquire_lease") as lease_mock2,
-            mock.patch("builtins.input", side_effect=EOFError),
-            mock.patch("platodoom.repl.run_interactive_repl") as repl_mock2,
-            contextlib.redirect_stdout(io.StringIO()),
-        ):
-            rc_eof = plato_cli.main(["-m", "qwen3.8-27b"])
-        self.assertEqual(rc_eof, 0)
-        ensure_mock2.assert_not_called()
-        lease_mock2.assert_not_called()
-        repl_mock2.assert_not_called()
+        rendered = "\n".join(out_menu)
+        self.assertIn("qwen4-35b-official", rendered)
+        self.assertNotIn("Auxiliary Image Models", rendered)
+        for excluded in ("r1-14b", "r1-32b", "r1-7b", "deepseek-v2-lite", "flux-klein-4b", "z-image-turbo"):
+            self.assertNotIn(excluded, rendered)
+        self.assertEqual(len(switch_calls), 1)
+        self.assertEqual(switch_calls[0]["new_alias"], "qwen4-35b-official")
+        self.assertIs(switch_calls[0]["enable_vision"], True)
 
     def test_cli_main_skips_prompt_for_non_tty_oneshot_flags_and_warm_attach(self) -> None:
         # 1. Explicit --no-vision skips prompt

@@ -4970,12 +4970,9 @@ class PlatoSession:
         if cmd == "/model":
             cat = _get_catalog(self.config)
             try:
-                from platodoom.repl import PRIMARY_MENU_MODELS, render_startup_model_table
+                from platodoom.repl import get_model_selection_aliases, render_startup_model_table
 
-                ordered_aliases = [k for k in PRIMARY_MENU_MODELS if k in cat]
-                for alias in cat:
-                    if alias not in ordered_aliases:
-                        ordered_aliases.append(alias)
+                ordered_aliases = get_model_selection_aliases(cat)
             except Exception:
                 ordered_aliases = list(cat.keys())
                 render_startup_model_table = None  # type: ignore[assignment]

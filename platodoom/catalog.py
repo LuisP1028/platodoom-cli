@@ -271,7 +271,7 @@ QWEN4_VLLM_WHEEL_SPEC: str = (
     "vllm-0.35.0rc1.dev448%2Bg54d590dfe-cp38-abi3-manylinux_2_28_x86_64.whl"
 )
 QWEN4_RUNTIME_PACKAGES: Tuple[str, ...] = (
-    "transformers>=5.27.0",
+    "transformers>=5.25.0,<5.26.0",
     "tiktoken",
     "ninja",
     "pillow",

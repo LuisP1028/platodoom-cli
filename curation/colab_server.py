@@ -4129,15 +4129,20 @@ def _ensure_target_vllm_venv_installed(*, is_qwen4: bool) -> str:
         sentinel_path = os.path.join(venv_dir, ".platodoom_qwen4_ready.json")
         wheel_spec = os.environ.get("PLATODOOM_QWEN4_VLLM_WHEEL") or QWEN4_VLLM_WHEEL_SPEC
         index_url = os.environ.get("PLATODOOM_QWEN4_VLLM_INDEX") or QWEN4_VLLM_WHEEL_INDEX_URL
+        tf_spec = "transformers>=5.25.0,<5.26.0"
         if os.path.isfile(vllm_bin) and os.path.isfile(py_bin):
-            if not os.path.isfile(sentinel_path):
-                return vllm_bin
-            try:
-                sdata = json.loads(Path(sentinel_path).read_text(encoding="utf-8"))
-                if isinstance(sdata, dict) and sdata.get("wheel_spec") == wheel_spec:
-                    return vllm_bin
-            except Exception:
-                return vllm_bin
+            if os.path.isfile(sentinel_path):
+                try:
+                    sdata = json.loads(Path(sentinel_path).read_text(encoding="utf-8"))
+                    if (
+                        isinstance(sdata, dict)
+                        and sdata.get("wheel_spec") == wheel_spec
+                        and sdata.get("transformers_spec", tf_spec) == tf_spec
+                        and sdata.get("kernels_verified") is True
+                    ):
+                        return vllm_bin
+                except Exception:
+                    pass
         def _run_install_checked(cmd: List[str]) -> str:
             proc = subprocess.run(cmd, capture_output=True, text=True)
             if proc.returncode != 0:
@@ -4149,17 +4154,19 @@ def _ensure_target_vllm_venv_installed(*, is_qwen4: bool) -> str:
             return (proc.stdout or "").strip()
 
         if not os.path.isfile(py_bin):
-            _run_install_checked(["uv", "venv", "--python", "3.12", venv_dir])
+            _run_install_checked(["uv", "venv", "--python", "3.12", "--seed", venv_dir])
         _run_install_checked([
             "uv", "pip", "install",
             "--python", py_bin,
             "--torch-backend=auto",
+            "--index-strategy", "unsafe-best-match",
             "--prerelease=allow",
             "--extra-index-url", index_url,
             wheel_spec,
-            "transformers>=5.27.0",
+            tf_spec,
             "tiktoken",
             "ninja",
+            "pip",
             "pillow",
             "hf_transfer",
             "fastsafetensors",
@@ -4167,15 +4174,59 @@ def _ensure_target_vllm_venv_installed(*, is_qwen4: bool) -> str:
         ])
         if not os.path.isfile(vllm_bin):
             raise RuntimeError(f"Missing isolated Qwen4 vLLM binary '{vllm_bin}' after installation.")
-        gate_out = _run_install_checked([
-            py_bin, "-c",
-            "import vllm, transformers, tiktoken; from packaging.version import Version; "
-            "assert Version(transformers.__version__) >= Version('5.27.0'), f'transformers too old: {transformers.__version__}'; "
-            "print(f'QWEN4_ENGINE_VERIFIED vllm={vllm.__version__} transformers={transformers.__version__}')",
+        fi_dl_code = "\n".join([
+            "import importlib.metadata, importlib.util, os, subprocess, sys, torch",
+            "from packaging.version import Version",
+            "from vllm.utils.flashinfer import has_flashinfer_jit_cache_wheels",
+            "if importlib.util.find_spec('flashinfer') is None:",
+            "    sys.exit(0)",
+            "fi_ver = Version(importlib.metadata.version('flashinfer-python')).public",
+            "def _pub(dist):",
+            "    try:",
+            "        return Version(importlib.metadata.version(dist)).public",
+            "    except importlib.metadata.PackageNotFoundError:",
+            "        return None",
+            "need_jit = has_flashinfer_jit_cache_wheels()",
+            "if _pub('flashinfer-cubin') == fi_ver and ((not need_jit) or _pub('flashinfer-jit-cache') == fi_ver):",
+            "    sys.exit(0)",
+            "env = {**os.environ, 'FLASHINFER_DISABLE_VERSION_CHECK': '1'}",
+            "if need_jit:",
+            "    cmd = [sys.executable, '-m', 'flashinfer', 'download-kernels']",
+            "    if torch.cuda.is_available():",
+            "        cmd.extend(['--mode', 'minimal'])",
+            "else:",
+            "    cmd = [sys.executable, '-m', 'flashinfer', 'install-cubin-wheel']",
+            "sys.exit(subprocess.run(cmd, env=env, check=False).returncode)",
         ])
+        _run_install_checked([py_bin, "-c", fi_dl_code])
+        gate_code = "\n".join([
+            "import importlib.metadata, importlib.util, vllm, transformers, tiktoken, vllm.models.qwen4_exp, vllm.parser.qwen4",
+            "from packaging.version import Version",
+            "from vllm.utils.flashinfer import has_flashinfer_jit_cache_wheels",
+            "assert Version(transformers.__version__) >= Version('5.25.0'), f'transformers too old: {transformers.__version__}'",
+            "assert hasattr(transformers, 'Qwen4ExpConfig') or hasattr(transformers, 'Qwen4MoeConfig'), "
+            "f'transformers {transformers.__version__} missing Qwen4ExpConfig/Qwen4MoeConfig'",
+            "fi_ver = cubin_ver = jit_ver = None",
+            "if importlib.util.find_spec('flashinfer') is not None:",
+            "    fi_ver = Version(importlib.metadata.version('flashinfer-python')).public",
+            "    cubin_ver = Version(importlib.metadata.version('flashinfer-cubin')).public",
+            "    assert cubin_ver == fi_ver, f'flashinfer-cubin {cubin_ver} != flashinfer-python {fi_ver}'",
+            "    if has_flashinfer_jit_cache_wheels():",
+            "        jit_ver = Version(importlib.metadata.version('flashinfer-jit-cache')).public",
+            "        assert jit_ver == fi_ver, f'flashinfer-jit-cache {jit_ver} != flashinfer-python {fi_ver}'",
+            "print(f'QWEN4_ENGINE_VERIFIED vllm={vllm.__version__} transformers={transformers.__version__} flashinfer={fi_ver} cubin={cubin_ver} jit_cache={jit_ver}')",
+        ])
+        gate_out = _run_install_checked([py_bin, "-c", gate_code])
         try:
             Path(sentinel_path).write_text(
-                json.dumps({"wheel_spec": wheel_spec, "index_url": index_url, "verified_out": gate_out, "ts": time.time()}),
+                json.dumps({
+                    "wheel_spec": wheel_spec,
+                    "index_url": index_url,
+                    "transformers_spec": tf_spec,
+                    "kernels_verified": True,
+                    "verified_out": gate_out,
+                    "ts": time.time(),
+                }),
                 encoding="utf-8",
             )
         except OSError:
@@ -4937,13 +4988,70 @@ class VLLMStartupError(RuntimeError):
         self.returncode = returncode
 
 
-def extract_vllm_root_cause_diagnostic(log_text: str, max_chars: int = 6000) -> Dict[str, Any]:
+def _is_qwen4_venv_sentinel_ready(
+    venv_dir: Path | str,
+    *,
+    wheel_spec: Optional[str] = None,
+    tf_spec: str = "transformers>=5.25.0,<5.26.0",
+) -> bool:
+    """Returns True iff an isolated Qwen4 venv exists with matching wheel, transformers, and verified FlashInfer kernels."""
+    vdir = Path(venv_dir)
+    vllm_bin = vdir / "bin" / "vllm"
+    py_bin = vdir / "bin" / "python"
+    sentinel_path = vdir / ".platodoom_qwen4_ready.json"
+    if not (vllm_bin.is_file() and py_bin.is_file() and sentinel_path.is_file()):
+        return False
+    expected_wheel = wheel_spec or os.environ.get("PLATODOOM_QWEN4_VLLM_WHEEL") or QWEN4_VLLM_WHEEL_SPEC
+    try:
+        sdata = json.loads(sentinel_path.read_text(encoding="utf-8"))
+        return bool(
+            isinstance(sdata, dict)
+            and sdata.get("wheel_spec") == expected_wheel
+            and sdata.get("transformers_spec", tf_spec) == tf_spec
+            and sdata.get("kernels_verified") is True
+        )
+    except Exception:
+        return False
+
+
+def _read_vllm_log_tail_milestone(log_path: str, max_bytes: int = 4096) -> str:
+    """O(1) tail reader returning the most recent non-progress-bar milestone line from a `vllm serve` log."""
+    try:
+        p = Path(log_path)
+        if not p.is_file():
+            return ""
+        sz = p.stat().st_size
+        if sz <= 0:
+            return ""
+        with p.open("rb") as fh:
+            if sz > max_bytes:
+                fh.seek(sz - max_bytes)
+            chunk = fh.read().decode("utf-8", errors="replace")
+        for raw_ln in reversed(chunk.splitlines()):
+            s = raw_ln.strip()
+            if not s:
+                continue
+            if "Loading safetensors checkpoint shards:" in s or re.search(r"\b\d+%\|[█▏▎▍▌▋▊▉\s]+\|", s):
+                continue
+            return s[:160]
+    except Exception:
+        return ""
+    return ""
+
+
+def extract_vllm_root_cause_diagnostic(
+    log_text: str,
+    max_chars: int = 6000,
+    *,
+    is_timeout: bool = False,
+) -> Dict[str, Any]:
     """Scans the full multi-process `vllm serve` log to isolate the primary causal failure block (Spec 871 §3.3).
 
     Filters out shard-loading progress bar noise and repetitive weight-dtype warning floods, prioritizes
     inner `EngineCore` / worker tracebacks (`torch.OutOfMemoryError`, `CUDACachingAllocator` OOM, KV cache
-    starvation, config/CLI errors) over outer `APIServer` `wait_for_engine_startup` wrappers, and classifies
-    OOM deterministically as `507` / `cuda_oom`.
+    starvation, config/CLI errors) over outer `APIServer` `wait_for_engine_startup` wrappers, avoids
+    misclassifying healthy `gpu_worker.py` startup memory summaries as OOM, and emits a chronological
+    phase timeline when `is_timeout=True`.
     """
     raw_lines = str(log_text or "").splitlines()
     filtered: List[str] = []
@@ -4973,7 +5081,7 @@ def extract_vllm_root_cause_diagnostic(log_text: str, max_chars: int = 6000) -> 
         "memory allocation failed with oom",
         "no available memory for the cache blocks",
         "larger than the available kv cache memory",
-        "free memory on device",
+        "is less than desired gpu memory utilization",
     )
     invalid_patterns = (
         "unrecognized arguments:",
@@ -5000,9 +5108,15 @@ def extract_vllm_root_cause_diagnostic(log_text: str, max_chars: int = 6000) -> 
             is_oom = True
             if ln not in allocator_oom_lines:
                 allocator_oom_lines.append(ln)
-        if any(pat in low for pat in oom_patterns):
+        is_free_mem_oom = "free memory on device" in low and "is less than desired" in low
+        if is_free_mem_oom or any(pat in low for pat in oom_patterns):
             is_oom = True
-            if "outofmemoryerror" in low or "cuda out of memory" in low or "no available memory" in low or "free memory on device" in low:
+            if (
+                "outofmemoryerror" in low
+                or "cuda out of memory" in low
+                or "no available memory" in low
+                or is_free_mem_oom
+            ):
                 # Prefer the first inner EngineCore / worker OOM exception line
                 if primary_idx is None or "outofmemoryerror" not in primary_line.lower():
                     primary_idx = idx
@@ -5012,6 +5126,69 @@ def extract_vllm_root_cause_diagnostic(log_text: str, max_chars: int = 6000) -> 
             if primary_idx is None:
                 primary_idx = idx
                 primary_line = ln.strip()
+
+    if is_timeout and not is_oom and not is_invalid and filtered:
+        milestone_tokens = (
+            "flashinfer",
+            "download-kernels",
+            "loading",
+            "weight",
+            "safetensors",
+            "torch.compile",
+            "inductor",
+            "dynamo",
+            "available kv cache",
+            "jit kernel warmup",
+            "triton",
+            "qsa",
+            "cutedsl",
+            "cudagraph",
+            "graph capturing",
+            "speculator",
+            "warning",
+            "error",
+            "sigterm",
+            "shutdown",
+            "free memory on device",
+        )
+        timeline_lines: List[str] = []
+        seen: set[str] = set()
+
+        def _push(line: str) -> None:
+            if line not in seen:
+                seen.add(line)
+                timeline_lines.append(line)
+
+        for ln in filtered[:4]:
+            _push(ln)
+        milestone_hits = [
+            ln for ln in filtered[4:-14] if any(tok in ln.lower() for tok in milestone_tokens)
+        ] if len(filtered) > 18 else []
+        for ln in milestone_hits[:32]:
+            _push(ln)
+        if len(milestone_hits) > 32:
+            timeline_lines.append(f"... [{len(milestone_hits) - 32} earlier milestone lines omitted] ...")
+        tail_slice = filtered[-14:]
+        if len(filtered) > 18 and tail_slice and tail_slice[0] not in seen:
+            timeline_lines.append("--- [tail at timeout] ---")
+        for ln in tail_slice:
+            _push(ln)
+
+        excerpt = "\n".join(timeline_lines).strip()
+        if len(excerpt) > max_chars:
+            head_budget = max(800, max_chars // 2 - 20)
+            tail_budget = max(800, max_chars - head_budget - 32)
+            excerpt = f"{excerpt[:head_budget].rstrip()}\n...[middle omitted]...\n{excerpt[-tail_budget:].lstrip()}"
+        primary_line = filtered[-1].strip()
+        return {
+            "is_oom": False,
+            "error_code": "startup_timeout",
+            "http_status": 504,
+            "root_cause_line": primary_line,
+            "summary": primary_line,
+            "diagnostic_excerpt": excerpt,
+            "diagnostic": excerpt,
+        }
 
     if primary_idx is None:
         # Locate the last meaningful inner exception/ERROR line before the outer APIServer wrapper
@@ -5082,10 +5259,26 @@ def _wait_for_vllm_slot_health(
     timeout_sec: float = 300.0,
     poll_interval_sec: float = 0.15,
     log_path: Optional[str] = None,
+    *,
+    stall_timeout_sec: Optional[float] = None,
+    emit_progress: bool = False,
+    progress_interval_sec: float = 15.0,
 ) -> bool:
-    """Polls `GET http://<host>:<port>/health` until HTTP 200 or fails fast (`<= 250 ms`) if the child process exits."""
-    deadline = time.monotonic() + max(0.5, float(timeout_sec))
+    """Polls `GET http://<host>:<port>/health` until HTTP 200 with crash detection, log-activity stall detection, and live milestone heartbeats."""
+    start_mono = time.monotonic()
+    deadline = start_mono + max(0.5, float(timeout_sec))
     last_err = "health endpoint did not return HTTP 200"
+    last_log_size = -1
+    last_log_mtime = 0.0
+    last_activity_mono = start_mono
+    last_stat_mono = 0.0
+    last_milestone = ""
+    last_emitted_milestone = ""
+    last_progress_emit_mono = start_mono
+    eff_stall_sec = float(stall_timeout_sec) if (stall_timeout_sec is not None and float(stall_timeout_sec) > 0.0) else None
+    stat_interval = min(1.0, max(0.05, eff_stall_sec / 4.0)) if eff_stall_sec is not None else 1.0
+    eff_progress_interval = max(1.0, float(progress_interval_sec))
+
     while time.monotonic() < deadline:
         if process is not None and process.poll() is not None:
             rc = process.returncode
@@ -5118,6 +5311,11 @@ def _wait_for_vllm_slot_health(
             resp = conn.getresponse()
             resp.read()
             if resp.status == 200:
+                if emit_progress:
+                    print(
+                        f"[vllm-boot :{int(port)}] ready in {time.monotonic() - start_mono:.1f}s",
+                        flush=True,
+                    )
                 return True
             last_err = f"HTTP {resp.status}"
         except Exception as exc:
@@ -5130,9 +5328,46 @@ def _wait_for_vllm_slot_health(
                     pass
         if process is not None and process.poll() is not None:
             continue
+
+        now = time.monotonic()
+        if log_path and (now - last_stat_mono) >= stat_interval:
+            last_stat_mono = now
+            try:
+                st = os.stat(log_path)
+                if st.st_size != last_log_size or st.st_mtime > last_log_mtime:
+                    last_log_size = st.st_size
+                    last_log_mtime = st.st_mtime
+                    last_activity_mono = now
+                    ms = _read_vllm_log_tail_milestone(log_path)
+                    if ms:
+                        last_milestone = ms
+            except OSError:
+                pass
+
+            if emit_progress:
+                new_phase = bool(last_milestone and last_milestone != last_emitted_milestone and (now - last_progress_emit_mono) >= 5.0)
+                if new_phase or (now - last_progress_emit_mono) >= eff_progress_interval:
+                    elapsed = now - start_mono
+                    print(
+                        f"[vllm-boot :{int(port)}] {elapsed:.0f}s elapsed | {last_milestone or 'initializing...'}",
+                        flush=True,
+                    )
+                    last_progress_emit_mono = now
+                    last_emitted_milestone = last_milestone
+
+            if eff_stall_sec is not None and (now - last_activity_mono) >= eff_stall_sec:
+                raise TimeoutError(
+                    f"vllm serve on {host}:{port} stalled with no log activity for "
+                    f"{now - last_activity_mono:.1f}s (total elapsed {now - start_mono:.1f}s; "
+                    f"last_err={last_err}; last_milestone={last_milestone or 'none'})."
+                )
+
         time.sleep(min(float(poll_interval_sec), max(0.02, deadline - time.monotonic())))
 
-    raise TimeoutError(f"Timed out waiting {timeout_sec:.1f}s for vllm serve health on {host}:{port} ({last_err}).")
+    raise TimeoutError(
+        f"Timed out waiting {timeout_sec:.1f}s for vllm serve health on {host}:{port} "
+        f"({last_err}; last_milestone={last_milestone or 'none'})."
+    )
 
 
 def _default_spawn_vllm_process_slot(
@@ -5181,15 +5416,23 @@ def _default_spawn_vllm_process_slot(
     )
     flags = built["resolved_flags"]
     resolved_bin_path = str(flags.get("vllm_bin") or built["argv"][0])
-    if (
+    needs_auto_venv = (
         resolved_bin_path.startswith((DEFAULT_VLLM_VENV_DIR + "/", QWEN4_VLLM_VENV_DIR + "/"))
-        and not os.path.isfile(resolved_bin_path)
+        and (
+            not os.path.isfile(resolved_bin_path)
+            or (
+                bool(flags.get("is_qwen4"))
+                and resolved_bin_path.startswith(QWEN4_VLLM_VENV_DIR + "/")
+                and not _is_qwen4_venv_sentinel_ready(Path(resolved_bin_path).parent.parent)
+            )
+        )
         and (
             "google.colab" in sys.modules
             or bool(os.environ.get("COLAB_GPU"))
             or os.environ.get("PLATODOOM_AUTO_PROVISION_VENV") == "1"
         )
-    ):
+    )
+    if needs_auto_venv:
         provisioned_bin = _ensure_target_vllm_venv_installed(is_qwen4=bool(flags.get("is_qwen4")))
         built["argv"][0] = provisioned_bin
         flags["vllm_bin"] = provisioned_bin
@@ -5263,13 +5506,23 @@ def _default_spawn_vllm_process_slot(
         log_path=str(log_file),
         healthy=False,
     )
+    is_q4_slot = bool(flags.get("is_qwen4"))
+    eff_health_timeout = max(float(health_timeout_sec), 900.0) if is_q4_slot else float(health_timeout_sec)
+    eff_stall_timeout = (
+        min(240.0, max(60.0, eff_health_timeout * 0.5))
+        if is_q4_slot
+        else (min(240.0, eff_health_timeout * 0.8) if eff_health_timeout >= 150.0 else None)
+    )
+    eff_emit_progress = bool(is_q4_slot or eff_health_timeout >= 60.0)
     try:
         _wait_for_vllm_slot_health(
             host=host,
             port=port,
             process=proc,
-            timeout_sec=health_timeout_sec,
+            timeout_sec=eff_health_timeout,
             log_path=str(log_file),
+            stall_timeout_sec=eff_stall_timeout,
+            emit_progress=eff_emit_progress,
         )
         v_slot.healthy = True
     except Exception as first_exc:
@@ -5280,7 +5533,8 @@ def _default_spawn_vllm_process_slot(
             if log_file.is_file():
                 diag_excerpt = str(
                     extract_vllm_root_cause_diagnostic(
-                        log_file.read_text(encoding="utf-8", errors="replace")
+                        log_file.read_text(encoding="utf-8", errors="replace"),
+                        is_timeout=isinstance(first_exc, TimeoutError),
                     ).get("diagnostic_excerpt")
                     or ""
                 ).strip()
@@ -6604,13 +6858,23 @@ class BatchedQwen35ServingEngine:
                     and (not self._should_use_vllm_for_alias(s_alias) or getattr(self, "_vllm_spawner", None) is _default_spawn_vllm_process_slot)
                 )
                 if needs_disk_stage:
-                    is_already_local = bool(s_repo and os.path.exists(s_repo))
-                    if not is_already_local or cache_root is not None:
-                        req_disk_gb = float(slot_meta.get("weights_gb", 6.0))
+                    is_already_local = bool(s_repo and _is_valid_local_checkpoint_dir(s_repo))
+                    if not is_already_local:
+                        req_disk_gb = max(
+                            float(slot_meta.get("weights_gb", 6.0)),
+                            _estimate_required_disk_gb_for_model(s_alias, s_prec),
+                        )
+                        protected_stage_dirs = [
+                            sl.checkpoint_id for sl in self.loaded_models.values() if sl.checkpoint_id
+                        ] + [
+                            str(m.get("hf_repo_id"))
+                            for m in resolved_slots_meta
+                            if m.get("hf_repo_id") and os.path.exists(str(m.get("hf_repo_id")))
+                        ]
                         prune_res = _prune_model_cache_lru(
                             eff_cache_root,
                             required_free_gb=req_disk_gb,
-                            protected_dirs=[sl.checkpoint_id for sl in self.loaded_models.values() if sl.checkpoint_id],
+                            protected_dirs=protected_stage_dirs,
                         )
                         if not prune_res["ok"]:
                             msg = f"Insufficient disk space in '{eff_cache_root}' ({prune_res['free_gb']} GB free < {req_disk_gb} GB required)."
