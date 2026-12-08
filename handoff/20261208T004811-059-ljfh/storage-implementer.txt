@@ -1,0 +1,8 @@
+platodoom/rsi/config.py
+platodoom/rsi/fs_utils.py
+platodoom/rsi/state.py
+platodoom/rsi/qwen_coalesce.py
+platodoom/rsi/diff_gen.py
+platodoom/rsi/extract.py
+platodoom/rsi/report.py
+tests/test_rsi_extract_state_report.py
