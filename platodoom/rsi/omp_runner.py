@@ -89,7 +89,8 @@ def resolve_gpu_concurrency(
     """
     Resolves remote Colab `omp` concurrency based on GPU KV/GDN headroom:
     - Honors any explicit positive integer override (`>= 1`).
-    - Otherwise defaults to `2` on `H100` / `G4` (`nvfp4` KV) and `1` on `A100-80GB` (`bf16` KV).
+    - Otherwise auto-scales by physical GPU: `6` on `G4` (96 GB, nvfp4 KV),
+      `4` on `H100` (80 GB, nvfp4 KV), and `2` on `A100-80GB` (80 GB, bf16 KV).
     """
     if explicit_concurrency is not None:
         val = int(explicit_concurrency)
@@ -98,10 +99,12 @@ def resolve_gpu_concurrency(
         return val
 
     norm = str(gpu_tier or "").strip().upper()
-    if norm in ("H100", "G4"):
-        return 2
+    if norm == "G4":
+        return 6
+    if norm == "H100":
+        return 4
     if norm in ("A100-80GB", "A100_80GB"):
-        return 1
+        return 2
     return 1
 
 

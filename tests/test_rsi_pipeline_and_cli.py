@@ -496,11 +496,11 @@ def test_preflight_positive_and_negative_gates(tmp_path: Path) -> None:
 
 
 def test_gpu_concurrency_and_colab_endpoint_manager(tmp_path: Path) -> None:
-    assert omp_runner.resolve_gpu_concurrency("H100", None) == 2
-    assert omp_runner.resolve_gpu_concurrency("G4", None) == 2
-    assert omp_runner.resolve_gpu_concurrency("A100-80GB", None) == 1
+    assert omp_runner.resolve_gpu_concurrency("G4", None) == 6
+    assert omp_runner.resolve_gpu_concurrency("H100", None) == 4
+    assert omp_runner.resolve_gpu_concurrency("A100-80GB", None) == 2
     assert omp_runner.resolve_gpu_concurrency("unknown", None) == 1
-    assert omp_runner.resolve_gpu_concurrency("A100-80GB", 4) == 4
+    assert omp_runner.resolve_gpu_concurrency("A100-80GB", 5) == 5
     with pytest.raises(ValueError):
         omp_runner.resolve_gpu_concurrency("H100", 0)
 

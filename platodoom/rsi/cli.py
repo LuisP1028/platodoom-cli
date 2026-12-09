@@ -133,7 +133,7 @@ def get_cli_help_text() -> str:
             "  --run-id <id>                 Target/resume an explicit run ID",
             "  --single-chat                 Run 1 chat/session instead of default separate scorers",
             "  --separate-scorers            Explicitly run separate per-scorer chats (default)",
-            "  --concurrency <n>             Remote Colab omp worker count (default: 2 on H100/G4, 1 on A100-80GB)",
+            "  --concurrency <n>             Remote Colab omp worker count (default: 6 on G4, 4 on H100, 2 on A100-80GB)",
             "  --agy-concurrency <n>         Local agy worker count in colab-agy (default: 1 for 8 GiB RAM host)",
             "  --dry-run                     Skip git push & gh pr create; write dry-run-prs/ locally",
             "  --no-watermark                Do not advance scored_ids/last_run_at (calibration mode)",
