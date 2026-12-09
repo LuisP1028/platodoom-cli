@@ -6100,6 +6100,7 @@ class PlatoSession:
                     approval_mode=eff_approval_mode,
                     gpu_tier=self.gpu_tier,
                     verify_endpoint=True,
+                    enable_completion_closeout=False,
                 )
                 resp_txt = str(omp_res.get("response") or "")
                 reas_txt = omp_res.get("reasoning")

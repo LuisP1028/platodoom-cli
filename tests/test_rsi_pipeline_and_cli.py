@@ -1162,6 +1162,42 @@ def test_git_gh_locked_patch_exports_and_harness_versions(tmp_path: Path) -> Non
     assert res_merge == {"written": True, "has_test_diff": True}
 
 
+def test_commit_and_push_worktree_handles_dirty_precommitted_and_empty(tmp_path: Path) -> None:
+    bare_origin = tmp_path / "origin.git"
+    bare_origin.mkdir()
+    _run_git(bare_origin, "init", "--bare")
+
+    repo = tmp_path / "local_repo"
+    _init_git_repo(repo, {"agent.md": "# v1\n"})
+    _run_git(repo, "remote", "add", "origin", str(bare_origin))
+    _run_git(repo, "push", "-u", "origin", "main")
+
+    # 1. Standard dirty worktree -> stages, commits, and pushes
+    wt_dirty = tmp_path / "wt_dirty"
+    base_sha = git_gh.provision_isolated_worktree(repo, wt_dirty, "rsi/test-dirty", offline=True)
+    (wt_dirty / "agent.md").write_text("# v2 dirty\n", encoding="utf-8")
+    pushed_sha = git_gh.commit_and_push_worktree(wt_dirty, "rsi/test-dirty", "rsi: update dirty", base_sha=base_sha)
+    assert pushed_sha != base_sha
+    assert _run_git(bare_origin, "rev-parse", "refs/heads/rsi/test-dirty") == pushed_sha
+
+    # 2. Pre-committed clean worktree ahead of base_sha -> skips git commit and pushes cleanly
+    wt_pre = tmp_path / "wt_pre"
+    base_sha_pre = git_gh.provision_isolated_worktree(repo, wt_pre, "rsi/test-pre", offline=True)
+    (wt_pre / "agent.md").write_text("# v3 precommitted\n", encoding="utf-8")
+    _run_git(wt_pre, "add", "-A")
+    _run_git(wt_pre, "commit", "-m", "agent self-committed")
+    agent_sha = _run_git(wt_pre, "rev-parse", "HEAD")
+    pushed_pre_sha = git_gh.commit_and_push_worktree(wt_pre, "rsi/test-pre", "rsi: update pre", base_sha=base_sha_pre)
+    assert pushed_pre_sha == agent_sha
+    assert _run_git(bare_origin, "rev-parse", "refs/heads/rsi/test-pre") == agent_sha
+
+    # 3. Clean worktree with 0 commits ahead of base_sha -> fails fast
+    wt_empty = tmp_path / "wt_empty"
+    base_sha_empty = git_gh.provision_isolated_worktree(repo, wt_empty, "rsi/test-empty", offline=True)
+    with pytest.raises(RuntimeError, match="nothing to commit"):
+        git_gh.commit_and_push_worktree(wt_empty, "rsi/test-empty", "rsi: empty", base_sha=base_sha_empty)
+
+
 def test_step3_zero_fail_short_circuit_guardrail_block_and_dry_run(tmp_path: Path) -> None:
     paths = _make_test_env_paths(tmp_path)
     repos = resolve_rsi_repos(paths)

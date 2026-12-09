@@ -1716,8 +1716,13 @@ def extract_sandcastle_completion_contract(
     Returns `None` for non-Sandcastle interactive/ad-hoc prompts so ordinary `omp`/`platodoom` turns are untouched.
     """
     raw = str(prompt_text or "")
-    has_promise_directive = SANDCASTLE_PROMISE_COMPLETE in raw
     eff_env = env if env is not None else os.environ
+
+    # Explicit non-Sandcastle internal RSI prompts must never be hijacked by Sandcastle close-out rules.
+    if "<!-- RSI_INTERNAL_AGENT:" in raw[:500] and not str(eff_env.get("SANDCASTLE_AGENT_ID") or "").strip():
+        return None
+
+    has_promise_directive = SANDCASTLE_PROMISE_COMPLETE in raw
 
     agent_id = ""
     m_name = _YAML_FRONTMATTER_NAME_RE.search(raw[:1200])
@@ -1754,6 +1759,15 @@ def extract_sandcastle_completion_contract(
             if rel not in seen_handoffs:
                 seen_handoffs.add(rel)
                 handoff_paths.append(rel)
+
+    has_sandcastle_identity = bool(
+        agent_id
+        or run_id
+        or branch
+        or str(eff_env.get("SANDCASTLE_BLACKBOARD_URL") or "").strip()
+    )
+    if not has_sandcastle_identity:
+        return None
 
     if not has_promise_directive and not (agent_id and run_id and handoff_paths):
         return None
@@ -2204,7 +2218,11 @@ def run_omp_turn(
         return pf
 
     preflight_info = _run_preflight(context_profile)
-    completion_contract = extract_sandcastle_completion_contract(prompt_text, env=env)
+    completion_contract = (
+        extract_sandcastle_completion_contract(prompt_text, env=env)
+        if enable_completion_closeout
+        else None
+    )
     pinned_completion_addendum = (
         build_pinned_completion_system_addendum(completion_contract)
         if completion_contract is not None

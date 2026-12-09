@@ -511,6 +511,90 @@ class TestOmpQwendapterExtensions(unittest.TestCase):
             self.assertEqual(bad_res["exit_code"], 2)
             self.assertIn("find", str(bad_res.get("error") or ""))
 
+    def test_sandcastle_completion_contract_does_not_hijack_rsi_or_chat_but_preserves_sandcastle(self) -> None:
+        # 1. RSI Step 3 prompt quoting Sandcastle strings in FAILED_SCORES_JSON must NOT match
+        rsi_prompt = (
+            "<!-- RSI_INTERNAL_AGENT: self-improvement-agent -->\n"
+            "# Self-Improvement Agent\n"
+            '{"evidence": [{"description": "Agent forgot blackboard done, handoff/r1/arch.txt, and <promise>COMPLETE</promise>"}]}\n'
+        )
+        self.assertIsNone(omp_adapter.extract_sandcastle_completion_contract(rsi_prompt, env={}))
+
+        # 2. Ordinary interactive prompt quoting <promise>COMPLETE</promise> without Sandcastle identity must NOT match
+        chat_prompt = "Why did the agent fail to print <promise>COMPLETE</promise> and blackboard done?"
+        self.assertIsNone(omp_adapter.extract_sandcastle_completion_contract(chat_prompt, env={}))
+
+        # 3. Real Sandcastle agent prompt MUST still produce the full completion contract
+        real_sandcastle_prompt = (
+            "---\n"
+            "name: architecture-implementer\n"
+            "---\n"
+            "Run ID: 20261208T004811-059-ljfh\n"
+            "Branch: agent/architecture-implementer-20261208T004811-059-ljfh\n\n"
+            "Write `handoff/20261208T004811-059-ljfh/architecture-implementer.txt`, commit, run `blackboard done`, and emit <promise>COMPLETE</promise>.\n"
+        )
+        contract = omp_adapter.extract_sandcastle_completion_contract(
+            real_sandcastle_prompt,
+            env={"SANDCASTLE_AGENT_ID": "architecture-implementer", "SANDCASTLE_RUN_ID": "20261208T004811-059-ljfh"},
+        )
+        self.assertIsNotNone(contract)
+        assert contract is not None
+        self.assertEqual(contract["agent_id"], "architecture-implementer")
+        self.assertEqual(contract["handoff_paths"], ["handoff/20261208T004811-059-ljfh/architecture-implementer.txt"])
+        self.assertTrue(contract["requires_blackboard_done"])
+        self.assertTrue(contract["requires_commit"])
+
+        # 4. enable_completion_closeout=False suppresses --append-system-prompt even if prompt has Sandcastle text
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            captured_cmds: list[list[str]] = []
+
+            class _FakeProc:
+                def __init__(self, cmd: list[str]) -> None:
+                    captured_cmds.append(list(cmd))
+                    self.stdin = io.StringIO()
+                    self.stdout = io.StringIO(
+                        json.dumps({"type": "session", "id": "omp-rsi-clean"}) + "\n"
+                        + json.dumps({
+                            "type": "agent_end",
+                            "messages": [{"role": "assistant", "content": [{"type": "text", "text": "Done"}]}],
+                        }) + "\n"
+                    )
+                    self.stderr = io.StringIO("")
+
+                def wait(self) -> int:
+                    return 0
+
+            with (
+                mock.patch.object(
+                    omp_adapter,
+                    "resolve_omp_runtime_env",
+                    return_value=("/usr/local/bin/omp", "/usr/local/bin/bun", dict(os.environ)),
+                ),
+                mock.patch.object(omp_adapter, "sync_omp_models_yml", return_value=root / "models.yml"),
+                mock.patch.object(omp_adapter.subprocess, "Popen", side_effect=lambda cmd, **kw: _FakeProc(cmd)),
+            ):
+                res = omp_adapter.run_omp_turn(
+                    prompt=real_sandcastle_prompt,
+                    cwd=root,
+                    endpoint_url="https://qwen4-live.ngrok.io/v1",
+                    api_key="EMPTY",
+                    model_id="qwen4-35b-official",
+                    context_window=1048576,
+                    tools=list(omp_adapter.OMP_WORKTREE_CODING_TOOLS),
+                    verify_endpoint=False,
+                    enable_preflight_offload=False,
+                    enable_completion_closeout=False,
+                    no_extensions=True,
+                    no_lsp=True,
+                )
+
+            self.assertTrue(res["ok"])
+            self.assertIsNone(res["completion_contract"])
+            cmd = captured_cmds[0]
+            append_vals = [cmd[i + 1] for i, tok in enumerate(cmd) if tok == "--append-system-prompt"]
+            self.assertFalse(any("SANDCASTLE COMPLETION CONTRACT" in v for v in append_vals))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -432,11 +432,13 @@ def run_improve_stage(
                 {
                     "repo": eff_repos.agy_skills,
                     "worktree_path": skills_worktree,
+                    "base_sha": skills_base_sha,
                     "verdict": skills_verdict,
                 },
                 {
                     "repo": eff_repos.my_castle,
                     "worktree_path": mycastle_worktree,
+                    "base_sha": mycastle_base_sha,
                     "verdict": mycastle_verdict,
                 },
             )
@@ -493,7 +495,12 @@ def run_improve_stage(
                 repo = item["repo"]
                 verdict = item["verdict"]
                 title = _build_batch_pr_title(run_id, repo.dir_name, verdict["changed_files"])
-                commit_and_push_worktree(item["worktree_path"], branch_name, title)
+                commit_and_push_worktree(
+                    item["worktree_path"],
+                    branch_name,
+                    title,
+                    base_sha=item["base_sha"],
+                )
                 url = create_batch_pr(
                     repo_slug=repo.slug,
                     head_branch=branch_name,

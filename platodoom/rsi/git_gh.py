@@ -624,17 +624,43 @@ def read_base_file_from_git(worktree_path: Path | str, base_sha: str, rel_path: 
     return res["stdout"]
 
 
-def commit_and_push_worktree(worktree_path: Path | str, branch_name: str, commit_msg: str) -> str:
-    """Stages all changes, commits onto branch_name, pushes to origin, and returns HEAD SHA."""
+def commit_and_push_worktree(
+    worktree_path: Path | str,
+    branch_name: str,
+    commit_msg: str,
+    *,
+    base_sha: Optional[str] = None,
+) -> str:
+    """Stages and commits any uncommitted edits onto branch_name (or reuses existing commits ahead of base_sha), pushes to origin, and returns HEAD SHA."""
     wt_str = str(Path(worktree_path))
-    add_res = exec_cmd(["git", "-C", wt_str, "add", "-A"])
-    if add_res["code"] != 0:
-        raise RuntimeError(f"git add -A failed in {wt_str}: {add_res['stderr'].strip()}")
+    status_res = exec_cmd(["git", "-C", wt_str, "status", "--porcelain"])
+    if status_res["code"] != 0:
+        raise RuntimeError(f"git status failed in {wt_str}: {status_res['stderr'].strip()}")
 
-    commit_res = exec_cmd(["git", "-C", wt_str, "commit", "-m", commit_msg])
-    if commit_res["code"] != 0:
-        detail = commit_res["stderr"].strip() or commit_res["stdout"].strip()
-        raise RuntimeError(f"git commit failed in {wt_str}: {detail}")
+    if status_res["stdout"].strip():
+        add_res = exec_cmd(["git", "-C", wt_str, "add", "-A"])
+        if add_res["code"] != 0:
+            raise RuntimeError(f"git add -A failed in {wt_str}: {add_res['stderr'].strip()}")
+
+        commit_res = exec_cmd(["git", "-C", wt_str, "commit", "-m", commit_msg])
+        if commit_res["code"] != 0:
+            detail = commit_res["stderr"].strip() or commit_res["stdout"].strip()
+            raise RuntimeError(f"git commit failed in {wt_str}: {detail}")
+    else:
+        compare_base = (
+            base_sha
+            or _verify_commitish(wt_str, "origin/main")
+            or _verify_commitish(wt_str, "main")
+        )
+        ahead_count = 0
+        if compare_base:
+            cnt_res = exec_cmd(["git", "-C", wt_str, "rev-list", "--count", f"{compare_base}..HEAD"])
+            if cnt_res["code"] == 0 and cnt_res["stdout"].strip().isdigit():
+                ahead_count = int(cnt_res["stdout"].strip())
+        if ahead_count <= 0:
+            raise RuntimeError(
+                f"git commit failed in {wt_str}: nothing to commit and no commits ahead of {compare_base or 'base'}"
+            )
 
     push_res = exec_cmd(["git", "-C", wt_str, "push", "-u", "origin", branch_name])
     if push_res["code"] != 0:
