@@ -49,12 +49,13 @@ from platodoom.rsi.omp_runner import (
     run_omp_rsi_turn,
 )
 from platodoom.rsi.state import commit_scored_sessions, register_rsi_internal_id
+from scripts.omp_qwen_adapter import OMP_READ_ONLY_AUDIT_TOOLS
 
 GLOBAL_DEADLINE_GUARD_SEC = 15.0
 QUOTA_WAIT_BUFFER_SEC = 15.0
 DEFAULT_QUOTA_FALLBACK_WAIT_SEC = 15 * 60.0
 SCORE_INDEX_FLUSH_INTERVAL_SEC = 2.0
-OMP_SCORER_TOOLS: Tuple[str, ...] = ("read", "grep", "glob")
+OMP_SCORER_TOOLS: Tuple[str, ...] = OMP_READ_ONLY_AUDIT_TOOLS
 
 _PLACEHOLDER_RE = re.compile(r"\{\{([A-Z0-9_]+)\}\}")
 _RETURN_JSON_SECTION_RE = re.compile(r"\n3\.\s+\*\*Return Structured JSON Verdict", re.IGNORECASE)

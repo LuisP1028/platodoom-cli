@@ -45,10 +45,11 @@ from platodoom.rsi.omp_runner import (
     run_omp_rsi_turn,
 )
 from platodoom.rsi.state import register_rsi_internal_id
+from scripts.omp_qwen_adapter import OMP_WORKTREE_CODING_TOOLS
 
 QUOTA_WAIT_BUFFER_SEC = 15.0
 DEFAULT_QUOTA_FALLBACK_WAIT_SEC = 15 * 60.0
-OMP_IMPROVE_TOOLS: Tuple[str, ...] = ("read", "edit", "write", "bash", "grep", "glob", "find")
+OMP_IMPROVE_TOOLS: Tuple[str, ...] = OMP_WORKTREE_CODING_TOOLS
 
 
 def _to_compact_failed_entry(entry: Mapping[str, Any]) -> Dict[str, Any]:

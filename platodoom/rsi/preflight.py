@@ -28,7 +28,13 @@ from platodoom.rsi.config import (
 )
 from platodoom.rsi.fs_utils import file_exists, parse_frontmatter
 from platodoom.rsi.git_gh import check_gh_auth, exec_cmd, verify_repo_and_remote
-from scripts.omp_qwen_adapter import resolve_omp_runtime_env
+from scripts.omp_qwen_adapter import (
+    OMP_READ_ONLY_AUDIT_TOOLS,
+    OMP_WORKTREE_CODING_TOOLS,
+    parse_omp_help_builtin_tools,
+    resolve_omp_runtime_env,
+    validate_omp_session_tools,
+)
 
 VALID_FLEETS = frozenset({"colab", "colab-agy"})
 VALID_QWEN4_GPU_TIERS = ("G4", "H100", "A100-80GB")
@@ -336,6 +342,27 @@ def run_preflight(
             omp_ver = ""
         else:
             omp_ver = ((omp_res["stdout"] or omp_res["stderr"]).strip().splitlines() or ["unknown"])[0]
+            help_res = exec_cmd([omp_bin, "--help"], env=runtime_env)
+            if help_res["code"] != 0:
+                errs.append(
+                    f"omp capability probe failed ('{omp_bin} --help'): {help_res['stderr'].strip() or help_res['code']}"
+                )
+            else:
+                omp_caps = parse_omp_help_builtin_tools(help_res["stdout"] or help_res["stderr"])
+                for stage_lbl, tool_profile in (
+                    ("Step 2 score", OMP_READ_ONLY_AUDIT_TOOLS),
+                    ("Step 3 improve", OMP_WORKTREE_CODING_TOOLS),
+                ):
+                    _, profile_errs = validate_omp_session_tools(
+                        tool_profile,
+                        headless=True,
+                        no_judge=True,
+                        no_lsp=True,
+                        no_extensions=True,
+                        capabilities=omp_caps,
+                    )
+                    for perr in profile_errs:
+                        errs.append(f"omp {stage_lbl} tool profile invalid: {perr}")
 
         bun_res = exec_cmd([bun_bin, "--version"], env=runtime_env)
         if bun_res["code"] != 0:

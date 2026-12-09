@@ -423,7 +423,8 @@ def run_omp_rsi_turn(
     files_modified = list(res.get("files_modified") or [])
     steps = int(res.get("steps") or 0)
 
-    if not ok and not (cancel_event is not None and cancel_event.is_set()):
+    exit_code = int(res.get("exit_code") or 0)
+    if not ok and exit_code != 2 and not (cancel_event is not None and cancel_event.is_set()):
         should_probe = _looks_like_transport_error(error) or (not tool_events and not response.strip())
         if should_probe:
             alive = (

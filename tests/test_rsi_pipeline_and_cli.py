@@ -441,6 +441,54 @@ def test_preflight_positive_and_negative_gates(tmp_path: Path) -> None:
         assert "platodoom config set rsi.mycastle_repo" in joined
         assert "platodoom config set rsi.skills_repo" in joined
 
+    # Negative: omp --help reports a required Step 2 / Step 3 tool removed or judge-gated -> preflight fails fast!
+    drifted_help = (
+        "Built-in Tools (names accepted by --tools):\n"
+        "  # Enabled by default\n"
+        "  read          - Read files\n"
+        "  edit          - Edit files\n"
+        "  write         - Write files\n"
+        "  bash          - Run shell\n"
+        "  grep          - Search contents\n"
+        "  glob          - Find files (when a native judge model is available)\n"
+        "Plugin Options:\n"
+    )
+
+    def _fake_exec_drifted_omp(cmd: List[str], **kwargs: Any) -> Dict[str, Any]:
+        if cmd[0] == "git":
+            return git_gh.exec_cmd(cmd, **kwargs)
+        if "--version" in cmd:
+            return {"code": 0, "stdout": "19.0.0\n", "stderr": ""}
+        if "--help" in cmd:
+            return {"code": 0, "stdout": drifted_help, "stderr": ""}
+        return {"code": 0, "stdout": "", "stderr": ""}
+
+    with (
+        mock.patch.object(preflight, "get_auth_status", return_value=valid_auth),
+        mock.patch.object(preflight, "resolve_omp_runtime_env", return_value=("/usr/bin/omp", "/usr/bin/bun", {})),
+        mock.patch.object(preflight, "exec_cmd", side_effect=_fake_exec_drifted_omp),
+    ):
+        with pytest.raises(preflight.PreflightError) as drift_exc:
+            preflight.run_preflight(
+                fleet="colab",
+                model="qwen4-35b-official",
+                gpu_tier="H100",
+                full_remote_check=False,
+                require_colab=True,
+                paths=paths,
+                repos=repos,
+            )
+        drift_joined = "\n".join(drift_exc.value.failures)
+        assert "omp Step 2 score tool profile invalid" in drift_joined
+        assert "omp Step 3 improve tool profile invalid" in drift_joined
+        assert "glob" in drift_joined
+
+    # Single source of truth: RSI Step 2 & Step 3 tool profiles must match omp_qwen_adapter profiles
+    from scripts.omp_qwen_adapter import OMP_READ_ONLY_AUDIT_TOOLS, OMP_WORKTREE_CODING_TOOLS
+
+    assert score.OMP_SCORER_TOOLS == OMP_READ_ONLY_AUDIT_TOOLS
+    assert improve.OMP_IMPROVE_TOOLS == OMP_WORKTREE_CODING_TOOLS
+
 
 # ---------------------------------------------------------------------------
 # 3. GPU KV-aware concurrency, ColabEndpointManager & omp_runner

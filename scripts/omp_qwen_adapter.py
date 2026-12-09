@@ -46,6 +46,19 @@ from platodoom.config import resolve_platodoom_config, resolve_platodoom_home
 from scripts.provision_colab_serving import compute_dir_slug, resolve_project_root
 
 MAX_ARGV_PROMPT_BYTES = 65536
+OMP_READ_ONLY_AUDIT_TOOLS: Tuple[str, ...] = (
+    "read",
+    "grep",
+    "glob",
+)
+OMP_WORKTREE_CODING_TOOLS: Tuple[str, ...] = (
+    "read",
+    "edit",
+    "write",
+    "bash",
+    "grep",
+    "glob",
+)
 OMP_DEFAULT_BUILTIN_TOOLS: Tuple[str, ...] = (
     "read",
     "edit",
@@ -53,7 +66,6 @@ OMP_DEFAULT_BUILTIN_TOOLS: Tuple[str, ...] = (
     "bash",
     "grep",
     "glob",
-    "find",
     "eval",
     "task",
     "wait",
@@ -61,7 +73,182 @@ OMP_DEFAULT_BUILTIN_TOOLS: Tuple[str, ...] = (
     "web_search",
     "lsp",
     "ast_edit",
+    "debug",
 )
+OMP_JUDGE_GATED_TOOLS: frozenset[str] = frozenset({"find"})
+OMP_INTERACTIVE_ONLY_TOOLS: frozenset[str] = frozenset({"ask"})
+OMP_LSP_GATED_TOOLS: frozenset[str] = frozenset({"lsp"})
+OMP_OPTIONAL_DISABLED_TOOLS: frozenset[str] = frozenset(
+    {
+        "ast_grep",
+        "github",
+        "checkpoint",
+        "rewind",
+        "context_notes",
+        "new_context",
+        "retain",
+        "recall",
+        "reflect",
+        "memory_edit",
+        "learn",
+        "manage_skill",
+        "security_scan",
+    }
+)
+OMP_ALL_KNOWN_BUILTIN_TOOLS: frozenset[str] = (
+    frozenset(OMP_DEFAULT_BUILTIN_TOOLS)
+    | OMP_JUDGE_GATED_TOOLS
+    | OMP_INTERACTIVE_ONLY_TOOLS
+    | OMP_OPTIONAL_DISABLED_TOOLS
+)
+
+_OMP_HELP_TOOL_LINE_RE = re.compile(r"^\s{2,}([a-z][a-z0-9_]*)\s+-\s+(.*)$")
+
+
+def parse_omp_help_builtin_tools(help_text: str) -> Dict[str, Any]:
+    """
+    Parses the `Built-in Tools (names accepted by --tools):` section from `omp --help`
+    to discover the installed `omp` binary's live built-in tool catalog and session gates.
+    Falls back to the empirically verified static catalog when `help_text` lacks that section.
+    """
+    default_enabled: set[str] = set()
+    optional_disabled: set[str] = set()
+    judge_gated: set[str] = set(OMP_JUDGE_GATED_TOOLS)
+    interactive_only: set[str] = set(OMP_INTERACTIVE_ONLY_TOOLS)
+    lsp_gated: set[str] = set(OMP_LSP_GATED_TOOLS)
+
+    in_builtin_section = False
+    section_mode = "default"
+    for raw_line in str(help_text or "").splitlines():
+        stripped = raw_line.strip()
+        if not in_builtin_section:
+            if stripped.lower().startswith("built-in tools"):
+                in_builtin_section = True
+                section_mode = "default"
+            continue
+
+        # A non-indented non-empty line marks the start of the next top-level help section.
+        if stripped and not raw_line[0].isspace():
+            break
+        if not stripped:
+            continue
+        if stripped.startswith("#"):
+            low_hdr = stripped.lower()
+            if "optional" in low_hdr or "off by default" in low_hdr:
+                section_mode = "optional"
+            elif "enabled by default" in low_hdr:
+                section_mode = "default"
+            continue
+
+        match = _OMP_HELP_TOOL_LINE_RE.match(raw_line)
+        if not match:
+            continue
+        tool_name = match.group(1).strip()
+        desc_low = match.group(2).strip().lower()
+        if section_mode == "optional":
+            optional_disabled.add(tool_name)
+        else:
+            default_enabled.add(tool_name)
+        if "native judge" in desc_low or "judge model" in desc_low:
+            judge_gated.add(tool_name)
+        if "interactive mode only" in desc_low:
+            interactive_only.add(tool_name)
+        if tool_name == "lsp":
+            lsp_gated.add(tool_name)
+
+    parsed_from_help = bool(default_enabled or optional_disabled)
+    if not parsed_from_help:
+        default_enabled = set(OMP_DEFAULT_BUILTIN_TOOLS) | set(OMP_JUDGE_GATED_TOOLS) | set(OMP_INTERACTIVE_ONLY_TOOLS)
+        optional_disabled = set(OMP_OPTIONAL_DISABLED_TOOLS)
+
+    all_builtins = frozenset(default_enabled | optional_disabled)
+    return {
+        "parsed_from_help": parsed_from_help,
+        "default_enabled": frozenset(default_enabled),
+        "optional_disabled": frozenset(optional_disabled),
+        "judge_gated": frozenset(judge_gated),
+        "interactive_only": frozenset(interactive_only),
+        "lsp_gated": frozenset(lsp_gated),
+        "all_builtins": all_builtins,
+    }
+
+
+def validate_omp_session_tools(
+    tools: Optional[Sequence[str]],
+    *,
+    headless: bool = True,
+    no_judge: bool = True,
+    no_lsp: bool = False,
+    no_extensions: bool = False,
+    allow_optional: bool = False,
+    capabilities: Optional[Mapping[str, Any]] = None,
+) -> Tuple[List[str], List[str]]:
+    """
+    Validates and deduplicates an `omp --tools` list against active session flags and the
+    installed `omp` built-in capability contract. Never silently drops incompatible tools;
+    returns `(deduped_tools, validation_errors)` so callers can fail fast deterministically.
+    """
+    if tools is None:
+        return [], []
+
+    caps = dict(capabilities) if isinstance(capabilities, Mapping) else parse_omp_help_builtin_tools("")
+    all_builtins = set(caps.get("all_builtins") or OMP_ALL_KNOWN_BUILTIN_TOOLS)
+    optional_disabled = set(caps.get("optional_disabled") or OMP_OPTIONAL_DISABLED_TOOLS)
+    judge_gated = set(caps.get("judge_gated") or OMP_JUDGE_GATED_TOOLS)
+    interactive_only = set(caps.get("interactive_only") or OMP_INTERACTIVE_ONLY_TOOLS)
+    lsp_gated = set(caps.get("lsp_gated") or OMP_LSP_GATED_TOOLS)
+    parsed_from_help = bool(caps.get("parsed_from_help", False))
+
+    deduped: List[str] = []
+    seen: set[str] = set()
+    errors: List[str] = []
+
+    for raw in tools:
+        t = str(raw or "").strip()
+        if not t or t in seen:
+            continue
+        seen.add(t)
+        deduped.append(t)
+
+        if t.startswith("mcp__"):
+            if no_extensions:
+                errors.append(
+                    f"MCP tool '{t}' cannot be enabled when --no-extensions is set."
+                )
+            continue
+
+        if headless and t in interactive_only:
+            errors.append(
+                f"Built-in omp tool '{t}' is interactive-only and unavailable in headless (-p) sessions."
+            )
+            continue
+
+        if no_judge and t in judge_gated:
+            hint = " (use 'glob' for file patterns and 'grep' for content search)" if t == "find" else ""
+            errors.append(
+                f"Built-in omp tool '{t}' requires a native judge model and is unavailable under --no-judge{hint}."
+            )
+            continue
+
+        if no_lsp and t in lsp_gated:
+            errors.append(
+                f"Built-in omp tool '{t}' is unavailable when --no-lsp is set."
+            )
+            continue
+
+        if not allow_optional and t in optional_disabled:
+            errors.append(
+                f"Built-in omp tool '{t}' is an optional omp tool disabled by default in isolated sessions."
+            )
+            continue
+
+        if t not in all_builtins:
+            src_label = "installed `omp --help`" if parsed_from_help else "supported omp built-ins"
+            errors.append(
+                f"Unknown or unavailable omp tool '{t}' (not present in {src_label})."
+            )
+
+    return deduped, errors
 
 
 def _sanitize_omp_mcp_part(value: str, fallback: str) -> str:
@@ -1854,13 +2041,16 @@ def run_omp_turn(
             flush=True,
         )
     if mcp_allowlist["pinned_tools"]:
+        default_builtins = [
+            t for t in OMP_DEFAULT_BUILTIN_TOOLS if not (no_lsp and t in OMP_LSP_GATED_TOOLS)
+        ]
         base_tools = (
             list(eff_tools_list)
             if eff_tools_list is not None
             else (
                 list(mcp_allowlist["builtin_tools"])
                 if mcp_allowlist.get("builtin_tools")
-                else (list(OMP_COMPACT_CODING_TOOLS) if eff_compact_tools else list(OMP_DEFAULT_BUILTIN_TOOLS))
+                else (list(OMP_COMPACT_CODING_TOOLS) if eff_compact_tools else default_builtins)
             )
         )
         for pt in mcp_allowlist["pinned_tools"]:
@@ -1879,6 +2069,27 @@ def run_omp_turn(
             file=sys.stderr,
             flush=True,
         )
+    if eff_tools_list is not None:
+        eff_no_lsp_check = bool(no_lsp or ("lsp" not in eff_tools_list))
+        eff_tools_list, tool_validation_errors = validate_omp_session_tools(
+            eff_tools_list,
+            headless=True,
+            no_judge=True,
+            no_lsp=eff_no_lsp_check,
+            no_extensions=no_extensions,
+        )
+        if tool_validation_errors:
+            err = "Invalid omp --tools configuration for headless session: " + " ; ".join(tool_validation_errors)
+            if emit_ndjson:
+                _emit({"event": "result", "result": {"error": err}})
+            return {
+                "ok": False,
+                "exit_code": 2,
+                "error": err,
+                "response": "",
+                "tool_events": [],
+                "files_modified": [],
+            }
     eff_config = config if config is not None else resolve_platodoom_config(cwd=resolve_project_root(work_dir))
 
     def _build_reg_and_profile(

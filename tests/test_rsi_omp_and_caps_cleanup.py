@@ -400,6 +400,117 @@ class TestOmpQwendapterExtensions(unittest.TestCase):
             self.assertEqual(res.get("session_id"), "omp-cancel-sess")
             self.assertLess(elapsed, 5.0)
 
+    def test_omp_tool_contract_help_parsing_and_fail_fast_validation(self) -> None:
+        # Centralized defaults must never contain judge-gated or interactive-only tools
+        self.assertNotIn("find", omp_adapter.OMP_DEFAULT_BUILTIN_TOOLS)
+        self.assertNotIn("ask", omp_adapter.OMP_DEFAULT_BUILTIN_TOOLS)
+        self.assertNotIn("find", omp_adapter.OMP_WORKTREE_CODING_TOOLS)
+        self.assertEqual(omp_adapter.OMP_READ_ONLY_AUDIT_TOOLS, ("read", "grep", "glob"))
+        self.assertEqual(omp_adapter.OMP_WORKTREE_CODING_TOOLS, ("read", "edit", "write", "bash", "grep", "glob"))
+
+        sample_help = (
+            "Built-in Tools (names accepted by --tools):\n"
+            "  # Enabled by default\n"
+            "  read          - Read files, directories, URLs, archives, and databases\n"
+            "  edit          - Edit files in place\n"
+            "  write         - Create or overwrite files\n"
+            "  bash          - Execute shell commands\n"
+            "  grep          - Search file contents by regex\n"
+            "  glob          - Find files by glob pattern\n"
+            "  find          - Find code by describing what it does (when a native judge model is available)\n"
+            "  ask           - Ask the user questions (interactive mode only)\n"
+            "  lsp           - Language server queries (code intelligence)\n"
+            "\n"
+            "  # Optional (off by default; enable in settings)\n"
+            "  github        - Query and act on GitHub repositories, issues, and PRs\n"
+            "  ast_grep      - Search code with AST patterns\n"
+            "\n"
+            "Plugin Options:\n"
+            "  --plugin-dir <path>        Load plugin from directory\n"
+        )
+        caps = omp_adapter.parse_omp_help_builtin_tools(sample_help)
+        self.assertTrue(caps["parsed_from_help"])
+        self.assertIn("find", caps["judge_gated"])
+        self.assertIn("ask", caps["interactive_only"])
+        self.assertIn("github", caps["optional_disabled"])
+        self.assertIn("glob", caps["default_enabled"])
+
+        # Valid Step 2 & Step 3 profiles pass cleanly
+        for profile in (omp_adapter.OMP_READ_ONLY_AUDIT_TOOLS, omp_adapter.OMP_WORKTREE_CODING_TOOLS):
+            clean, errs = omp_adapter.validate_omp_session_tools(
+                profile,
+                headless=True,
+                no_judge=True,
+                no_lsp=True,
+                no_extensions=True,
+                capabilities=caps,
+            )
+            self.assertEqual(errs, [])
+            self.assertEqual(tuple(clean), profile)
+
+        # Incompatible tools fail fast with actionable diagnostics
+        _, find_errs = omp_adapter.validate_omp_session_tools(
+            ("read", "find"), headless=True, no_judge=True, capabilities=caps
+        )
+        self.assertTrue(any("find" in e and "glob" in e for e in find_errs))
+
+        _, ask_errs = omp_adapter.validate_omp_session_tools(
+            ("read", "ask"), headless=True, no_judge=True, capabilities=caps
+        )
+        self.assertTrue(any("ask" in e and "interactive-only" in e for e in ask_errs))
+
+        _, lsp_errs = omp_adapter.validate_omp_session_tools(
+            ("read", "lsp"), headless=True, no_judge=True, no_lsp=True, capabilities=caps
+        )
+        self.assertTrue(any("lsp" in e and "--no-lsp" in e for e in lsp_errs))
+
+        _, opt_errs = omp_adapter.validate_omp_session_tools(
+            ("read", "github"), headless=True, no_judge=True, capabilities=caps
+        )
+        self.assertTrue(any("github" in e and "optional" in e for e in opt_errs))
+
+        _, mcp_errs = omp_adapter.validate_omp_session_tools(
+            ("read", "mcp__context7_query_docs"), headless=True, no_judge=True, no_extensions=True, capabilities=caps
+        )
+        self.assertTrue(any("--no-extensions" in e for e in mcp_errs))
+        _, mcp_ok = omp_adapter.validate_omp_session_tools(
+            ("read", "mcp__context7_query_docs"), headless=True, no_judge=True, no_extensions=False, capabilities=caps
+        )
+        self.assertEqual(mcp_ok, [])
+
+        # run_omp_turn fails fast (exit_code=2, zero subprocess spawns) on incompatible tools
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            with (
+                mock.patch.object(
+                    omp_adapter,
+                    "resolve_omp_runtime_env",
+                    return_value=("/usr/local/bin/omp", "/usr/local/bin/bun", dict(os.environ)),
+                ),
+                mock.patch.object(
+                    omp_adapter.subprocess,
+                    "Popen",
+                    side_effect=AssertionError("must fail fast before spawning omp on invalid --tools"),
+                ),
+            ):
+                bad_res = omp_adapter.run_omp_turn(
+                    prompt="test",
+                    cwd=root,
+                    endpoint_url="https://qwen4-live.ngrok.io/v1",
+                    api_key="EMPTY",
+                    model_id="qwen4-35b-official",
+                    context_window=1048576,
+                    tools=["read", "edit", "find"],
+                    verify_endpoint=False,
+                    enable_preflight_offload=False,
+                    enable_completion_closeout=False,
+                    no_extensions=True,
+                    no_lsp=True,
+                )
+            self.assertFalse(bad_res["ok"])
+            self.assertEqual(bad_res["exit_code"], 2)
+            self.assertIn("find", str(bad_res.get("error") or ""))
+
 
 if __name__ == "__main__":
     unittest.main()
