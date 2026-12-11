@@ -69,13 +69,6 @@ def _open_session_http_request(req: urllib.request.Request, timeout: Optional[fl
     return _open_http_request(req, timeout=timeout)
 
 THINK_TAG_RE = re.compile(r"<think>([\s\S]*?)</think>\s*", re.DOTALL)
-TOOL_CALL_BLOCK_RE = re.compile(r"<tool_call>\s*([\s\S]*?)\s*</tool_call>", re.DOTALL)
-QWEN_XML_FN_RE = re.compile(r"<function=([^>\n]+)>\s*([\s\S]*?)\s*</function>", re.DOTALL)
-QWEN_XML_PARAM_RE = re.compile(r"<parameter=([^>\n]+)>\n?([\s\S]*?)\n?</parameter>", re.DOTALL)
-DEEPSEEK_TOOL_RE = re.compile(
-    r"<｜tool▁call▁begin｜>(?:function<｜tool▁sep｜>)?([^\n<]+)\n```json\n([\s\S]*?)\n```<｜tool▁call▁end｜>",
-    re.DOTALL,
-)
 
 VALID_ACCESS_MODES: Tuple[str, ...] = (
     "read-only",
@@ -375,7 +368,7 @@ def _resolve_config(
             "version": 1,
             "default_model": "qwen3.8-27b",
             "default_gpu": "auto",
-            "default_access": "workspace-write",
+            "default_access": "confirm-writes",
             "default_backend": "colab",
             "colab": {
                 "max_concurrent_sessions": 3,
@@ -1856,190 +1849,6 @@ def delete_saved_session(
     }
 
 
-def _consume_chat_completion_stream(
-    req: urllib.request.Request,
-    timeout_sec: Optional[float] = None,
-    on_token_delta: Optional[Callable[[str], None]] = None,
-    on_reasoning_delta: Optional[Callable[[str], None]] = None,
-) -> Dict[str, Any]:
-    """
-    Consumes an OpenAI-compatible Server-Sent Events (`text/event-stream`) or JSON response from
-    `/v1/chat/completions`, invoking `on_reasoning_delta` and `on_token_delta` in real time as tokens
-    arrive and returning a synthesized OpenAI ChatCompletion dict (FR-2.1).
-    """
-    resp = _open_session_http_request(req, timeout=timeout_sec)
-    try:
-        headers = getattr(resp, "headers", None) or {}
-        content_type = ""
-        if hasattr(headers, "get"):
-            content_type = str(headers.get("Content-Type") or headers.get("content-type") or "")
-
-        content_parts: List[str] = []
-        reasoning_parts: List[str] = []
-        tool_calls_by_index: Dict[int, Dict[str, Any]] = {}
-        finish_reason: str = "stop"
-        model_name: str = ""
-        chunk_id: str = f"chatcmpl-{uuid.uuid4().hex[:10]}"
-        usage: Dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
-        batch_meta: Optional[Dict[str, Any]] = None
-
-        def _normalize_parsed_json_response(parsed_obj: Dict[str, Any]) -> Dict[str, Any]:
-            if not isinstance(parsed_obj, dict):
-                return {}
-            for ch in parsed_obj.get("choices") or []:
-                if isinstance(ch, dict) and isinstance(ch.get("message"), dict):
-                    m_obj = ch["message"]
-                    if not m_obj.get("reasoning_content") and m_obj.get("reasoning") is not None:
-                        m_obj["reasoning_content"] = m_obj.get("reasoning")
-            return parsed_obj
-
-        if "text/event-stream" not in content_type.lower():
-            raw_body = resp.read().decode("utf-8", errors="replace")
-            stripped_body = raw_body.lstrip()
-            if not (stripped_body.startswith("data:") or stripped_body.startswith(":")):
-                parsed = json.loads(raw_body) if stripped_body else {}
-                return _normalize_parsed_json_response(parsed)
-            lines_iter = stripped_body.splitlines()
-        else:
-            lines_iter = None
-
-        def _process_sse_line(raw_line_str: str) -> bool:
-            nonlocal finish_reason, model_name, chunk_id, usage, batch_meta
-            line = raw_line_str.strip()
-            if not line or line.startswith(":"):
-                return False
-            if not line.startswith("data:"):
-                return False
-            data_str = line[5:].strip()
-            if data_str == "[DONE]":
-                return True
-            try:
-                chunk = json.loads(data_str)
-            except Exception:
-                return False
-            if not isinstance(chunk, dict):
-                return False
-            if "error" in chunk and chunk["error"]:
-                err_val = chunk["error"]
-                err_msg = err_val.get("message", str(err_val)) if isinstance(err_val, dict) else str(err_val)
-                raise RuntimeError(f"Colab SSE stream error: {err_msg}")
-            if chunk.get("id"):
-                chunk_id = str(chunk["id"])
-            if chunk.get("model"):
-                model_name = str(chunk["model"])
-            if isinstance(chunk.get("usage"), dict):
-                usage = chunk["usage"]
-            if isinstance(chunk.get("sandcastle_batch_meta"), dict):
-                batch_meta = dict(chunk["sandcastle_batch_meta"])
-            for choice in chunk.get("choices") or []:
-                if not isinstance(choice, dict):
-                    continue
-                if choice.get("finish_reason"):
-                    finish_reason = str(choice["finish_reason"])
-                delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else (choice.get("message") or {})
-                if not isinstance(delta, dict):
-                    continue
-                r_delta = (
-                    delta.get("reasoning_content")
-                    if delta.get("reasoning_content") is not None
-                    else delta.get("reasoning")
-                )
-                if r_delta:
-                    r_str = str(r_delta)
-                    reasoning_parts.append(r_str)
-                    if on_reasoning_delta is not None:
-                        on_reasoning_delta(r_str)
-                c_delta = delta.get("content")
-                if c_delta:
-                    c_str = str(c_delta)
-                    content_parts.append(c_str)
-                    if on_token_delta is not None:
-                        on_token_delta(c_str)
-                tc_deltas = delta.get("tool_calls")
-                if isinstance(tc_deltas, list):
-                    for idx_pos, tc in enumerate(tc_deltas):
-                        if not isinstance(tc, dict):
-                            continue
-                        tc_idx = int(tc.get("index", idx_pos))
-                        entry = tool_calls_by_index.setdefault(
-                            tc_idx,
-                            {
-                                "id": str(tc.get("id") or f"call_{uuid.uuid4().hex[:8]}"),
-                                "type": "function",
-                                "function": {"name": "", "arguments": ""},
-                            },
-                        )
-                        if tc.get("id"):
-                            entry["id"] = str(tc["id"])
-                        fn = tc.get("function") or {}
-                        if isinstance(fn, dict):
-                            if fn.get("name"):
-                                fn_name = str(fn["name"])
-                                if not entry["function"]["name"]:
-                                    entry["function"]["name"] = fn_name
-                                elif entry["function"]["name"] != fn_name:
-                                    entry["function"]["name"] += fn_name
-                            if fn.get("arguments") is not None:
-                                arg_val = fn["arguments"]
-                                if isinstance(arg_val, dict):
-                                    entry["function"]["arguments"] = json.dumps(arg_val, ensure_ascii=False)
-                                else:
-                                    entry["function"]["arguments"] += str(arg_val)
-            return False
-
-        if lines_iter is not None:
-            for l_str in lines_iter:
-                if _process_sse_line(l_str):
-                    break
-        else:
-            first_bytes = resp.readline()
-            if first_bytes:
-                first_str = first_bytes.decode("utf-8", errors="replace")
-                if first_str.lstrip().startswith("{"):
-                    rest_str = resp.read().decode("utf-8", errors="replace")
-                    parsed = json.loads(first_str + rest_str)
-                    return _normalize_parsed_json_response(parsed)
-                if not _process_sse_line(first_str):
-                    while True:
-                        raw_line = resp.readline()
-                        if not raw_line:
-                            break
-                        if _process_sse_line(raw_line.decode("utf-8", errors="replace")):
-                            break
-
-        assembled_message: Dict[str, Any] = {
-            "role": "assistant",
-            "content": "".join(content_parts),
-            "reasoning_content": "".join(reasoning_parts) if reasoning_parts else None,
-            "reasoning": "".join(reasoning_parts) if reasoning_parts else None,
-        }
-        if tool_calls_by_index:
-            assembled_message["tool_calls"] = [
-                tool_calls_by_index[k] for k in sorted(tool_calls_by_index.keys())
-            ]
-        out_completion: Dict[str, Any] = {
-            "id": chunk_id,
-            "object": "chat.completion",
-            "model": model_name,
-            "choices": [
-                {
-                    "index": 0,
-                    "message": assembled_message,
-                    "finish_reason": finish_reason,
-                }
-            ],
-            "usage": usage,
-        }
-        if batch_meta is not None:
-            out_completion["sandcastle_batch_meta"] = batch_meta
-        return out_completion
-    finally:
-        try:
-            resp.close()
-        except Exception:
-            pass
-
-
 class PlatoSession:
     """
     Stateful interactive or one-shot platodoom session managing isolated `platodoom-chat-<id>`
@@ -2077,7 +1886,9 @@ class PlatoSession:
         enable_vision: Optional[bool] = None,
         **kwargs: Any,
     ) -> None:
+        self._explicit_env: bool = env is not None
         self.env: Dict[str, str] = dict(os.environ) if env is None else dict(env)
+        self._omp_session_approved_tools: set[str] = set()
         self.workspace_dir: Path = Path(workspace_dir).expanduser().resolve() if workspace_dir else Path.cwd().resolve()
         self.project_root: Path = resolve_project_root(self.workspace_dir)
         self.dir_slug: str = compute_dir_slug(self.project_root)
@@ -2124,7 +1935,7 @@ class PlatoSession:
             access_mode
             or self.env.get("PLATODOOM_ACCESS")
             or self.config.get("default_access")
-            or "workspace-write"
+            or "confirm-writes"
         ).strip().lower()
         if raw_access in ("yolo", "--yolo", "full"):
             raw_access = "full-access"
@@ -2133,7 +1944,7 @@ class PlatoSession:
         elif raw_access in ("build", "confirm", "confirm_writes"):
             raw_access = "confirm-writes"
         if raw_access not in VALID_ACCESS_MODES:
-            raw_access = "workspace-write"
+            raw_access = "confirm-writes"
 
         raw_wf = str(workflow_mode or "").strip().lower()
         if read_only or raw_wf == "plan" or raw_access == "read-only":
@@ -2612,6 +2423,7 @@ class PlatoSession:
                     restored = "confirm-writes"
                 self.access_mode = restored
 
+        self._omp_session_approved_tools.clear()
         self.tool_state["workflow_mode"] = self.workflow_mode
         self.tool_state["access_mode"] = self.access_mode
         self._refresh_system_prompt()
@@ -2716,6 +2528,7 @@ class PlatoSession:
             or (restored_access if restored_access != "read-only" else "confirm-writes")
         )
 
+        self._omp_session_approved_tools.clear()
         self.tool_state["session_slug"] = self.session_slug
         self.tool_state["workflow_mode"] = self.workflow_mode
         self.tool_state["access_mode"] = self.access_mode
@@ -2842,6 +2655,7 @@ class PlatoSession:
         self.turn_count = 0
         self.total_prompt_tokens = 0
         self.total_completion_tokens = 0
+        self._omp_session_approved_tools.clear()
         self.tool_state["session_slug"] = self.session_slug
         self.messages = [{"role": "system", "content": self._build_system_prompt()}]
         self.save_state()
@@ -4595,6 +4409,7 @@ class PlatoSession:
             self.previous_write_access_mode = norm
             self.workflow_mode = "build"
 
+        self._omp_session_approved_tools.clear()
         self.tool_state["access_mode"] = self.access_mode
         self.tool_state["workflow_mode"] = self.workflow_mode
         self._refresh_system_prompt()
@@ -5734,225 +5549,71 @@ class PlatoSession:
             "output": f"Unknown slash command '{cmd}'. Type /help for available commands.",
         }
 
-    def _get_tools_schema(self) -> List[Dict[str, Any]]:
-        """
-        Returns the active OpenAI tool schemas, excluding `write_file` and `edit_file`
-        when `self.workflow_mode == 'plan'` or `self.access_mode == 'read-only'` (FR-3.1).
-        """
-        try:
-            from platodoom.tools import get_local_tools_schema
-
-            return get_local_tools_schema(
-                workflow_mode=self.workflow_mode,
-                access_mode=self.access_mode,
-            )
-        except ImportError:
-            from scripts.qwen_worktree_agent import WORKSPACE_TOOLS_SCHEMA
-
-            if self.workflow_mode == "plan" or self.access_mode == "read-only":
-                return [
-                    t
-                    for t in WORKSPACE_TOOLS_SCHEMA
-                    if (t.get("function") or {}).get("name") not in ("write_file", "edit_file")
-                ]
-            return list(WORKSPACE_TOOLS_SCHEMA)
-
-    def _execute_tool_call(
+    def _resolve_omp_turn_policy(
         self,
-        tool_name: str,
-        arguments: Dict[str, Any],
-        interactive_confirm_fn: Optional[Callable[[str], bool]] = None,
-    ) -> str:
-        if (self.workflow_mode == "plan" or self.access_mode == "read-only") and tool_name in ("write_file", "edit_file"):
-            denied = {
-                "ok": False,
-                "status": "error",
-                "error_code": "PERMISSION_DENIED_READ_ONLY",
-                "code": "PERMISSION_DENIED_READ_ONLY",
-                "tool": tool_name,
-                "workflow_mode": self.workflow_mode,
-                "access_mode": self.access_mode,
-                "error": (
-                    f"PERMISSION_DENIED_READ_ONLY: Tool '{tool_name}' is blocked in Plan Mode (`read-only`). "
-                    "Use `/build` to switch to Build Mode when ready to modify files."
-                ),
+        *,
+        approval_handler: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+        interactive_confirm_fn: Optional[Callable[..., Any]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Computes the authoritative native `omp` tool surface, approval mode, MCP isolation, and
+        interactive RPC approval handler for the session's active workflow/access mode (Spec 009 §3.2).
+        """
+        is_plan = (self.workflow_mode == "plan") or (self.access_mode == "read-only")
+        if is_plan:
+            return {
+                "tools": "read,grep,glob",
+                "auto_approve": True,
+                "approval_mode": None,
+                "disable_mcp": True,
+                "no_extensions": True,
+                "approval_handler": None,
+                "interactive_confirm_fn": None,
+                "session_approved_tools": None,
             }
-            return json.dumps(denied, ensure_ascii=False)
 
-        if tool_name == "use_skill":
-            skill_name = str(arguments.get("name") or arguments.get("skill_name") or "").strip()
-            try:
-                from platodoom.discovery import use_skill
+        eff_confirm_fn = interactive_confirm_fn if interactive_confirm_fn is not None else self.confirm_callback
+        if self.access_mode == "full-access":
+            return {
+                "tools": None,
+                "auto_approve": True,
+                "approval_mode": None,
+                "disable_mcp": False,
+                "no_extensions": False,
+                "approval_handler": None,
+                "interactive_confirm_fn": None,
+                "session_approved_tools": None,
+            }
 
-                res = use_skill(
-                    skill_name,
-                    self.capabilities,
-                    workspace_dir=self.workspace_dir,
-                    home_dir=self.home_dir,
-                )
-                return json.dumps(res, ensure_ascii=False)
-            except ImportError:
-                return json.dumps({"ok": False, "error": f"Skill '{skill_name}' not found."})
+        if self.access_mode == "workspace-write":
+            return {
+                "tools": None,
+                "auto_approve": False,
+                "approval_mode": "write",
+                "disable_mcp": False,
+                "no_extensions": False,
+                "approval_handler": approval_handler,
+                "interactive_confirm_fn": None if approval_handler is not None else eff_confirm_fn,
+                "session_approved_tools": sorted(self._omp_session_approved_tools),
+            }
 
-        if tool_name == "list_mcp_tools":
-            srv = arguments.get("server_name")
-            from platodoom.mcp_bridge import list_mcp_tools
-
-            return json.dumps(
-                list_mcp_tools(
-                    srv,
-                    self.capabilities,
-                    require_project_trust=bool(interactive_confirm_fn or self.confirm_callback),
-                    interactive_confirm_fn=interactive_confirm_fn or self.confirm_callback,
-                ),
-                ensure_ascii=False,
-            )
-
-        if tool_name == "inspect_mcp_tool":
-            srv = str(arguments.get("server_name") or "")
-            tname = str(arguments.get("tool_name") or "")
-            from platodoom.mcp_bridge import inspect_mcp_tool
-
-            return json.dumps(inspect_mcp_tool(srv, tname, self.capabilities), ensure_ascii=False)
-
-        if tool_name == "call_mcp_tool":
-            srv = str(arguments.get("server_name") or "")
-            tname = str(arguments.get("tool_name") or "")
-            targs = arguments.get("arguments") or {}
-            if isinstance(targs, str):
-                try:
-                    targs = json.loads(targs)
-                except Exception:
-                    targs = {}
-            from platodoom.security import check_tool_permission
-
-            eff_confirm = interactive_confirm_fn or self.confirm_callback
-            allowed_mcp, mcp_diag = check_tool_permission(
-                tool_name="call_mcp_tool",
-                args={"server_name": srv, "tool_name": tname, "arguments": targs},
-                access_mode=self.access_mode,
-                workspace_roots=self.workspace_roots,
-                cwd=self.stateful_cwd,
-                interactive_confirm_fn=eff_confirm,
-                workflow_mode=self.workflow_mode,
-            )
-            if not allowed_mcp:
-                return json.dumps(
-                    {
-                        "ok": False,
-                        "status": "error",
-                        "error_code": "PERMISSION_DENIED_READ_ONLY",
-                        "error": mcp_diag,
-                    },
-                    ensure_ascii=False,
-                )
-            from platodoom.mcp_bridge import call_mcp_tool
-
-            return json.dumps(
-                call_mcp_tool(
-                    srv,
-                    tname,
-                    targs,
-                    self.capabilities,
-                    require_project_trust=True,
-                    interactive_confirm_fn=eff_confirm,
-                ),
-                ensure_ascii=False,
-            )
-
-        if tool_name == "invoke_subagent":
-            force_ro = bool(arguments.get("read_only", False)) or self.workflow_mode == "plan" or self.access_mode == "read-only"
-            sub_res = invoke_subagent(
-                role=str(arguments.get("role") or "subagent"),
-                prompt=str(arguments.get("prompt") or ""),
-                model_alias=arguments.get("model_alias"),
-                workspace_dir=arguments.get("workspace_dir") or self.stateful_cwd,
-                read_only=force_ro,
-                parent_session=self,
-            )
-            return json.dumps(sub_res, ensure_ascii=False)
-
-        if tool_name == "invoke_parallel_subagents":
-            tasks = arguments.get("tasks") or []
-            sub_results = invoke_parallel_subagents(tasks=tasks, parent_session=self)
-            return json.dumps(sub_results, ensure_ascii=False)
-
-        try:
-            from platodoom.tools import execute_local_tool
-
-            self.tool_state["access_mode"] = self.access_mode
-            self.tool_state["workflow_mode"] = self.workflow_mode
-            self.tool_state["workspace_roots"] = self.workspace_roots
-            confirm_fn = interactive_confirm_fn or self.confirm_callback
-            out = execute_local_tool(
-                tool_name=tool_name,
-                args=arguments,
-                session_state=self.tool_state,
-                interactive_confirm_fn=confirm_fn,
-            )
-            if self.tool_state.get("cwd"):
-                self.stateful_cwd = Path(self.tool_state["cwd"]).resolve()
-            if (
-                (self.workflow_mode == "plan" or self.access_mode == "read-only")
-                and isinstance(out, str)
-                and "PERMISSION_DENIED_READ_ONLY" in out
-                and not out.lstrip().startswith("{")
-            ):
-                return json.dumps(
-                    {
-                        "ok": False,
-                        "status": "error",
-                        "error_code": "PERMISSION_DENIED_READ_ONLY",
-                        "code": "PERMISSION_DENIED_READ_ONLY",
-                        "tool": tool_name,
-                        "workflow_mode": self.workflow_mode,
-                        "access_mode": self.access_mode,
-                        "error": out,
-                        "message": out,
-                    },
-                    ensure_ascii=False,
-                )
-            return out
-        except ImportError:
-            from scripts.qwen_worktree_agent import execute_worktree_tool
-
-            return execute_worktree_tool(
-                tool_name=tool_name,
-                arguments=arguments,
-                worktree_dir=self.stateful_cwd,
-                env=dict(os.environ),
-            )
-
-    def _parse_response_tool_calls(self, assistant_msg: Dict[str, Any]) -> Tuple[Optional[str], str, List[Dict[str, Any]]]:
-        raw_content = str(assistant_msg.get("content") or "")
-        reasoning_content = assistant_msg.get("reasoning_content") or assistant_msg.get("reasoning")
-        openai_tcs = assistant_msg.get("tool_calls")
-        try:
-            from platodoom.catalog import parse_universal_tool_calls, split_thinking_and_content
-
-            think_extracted, without_think = split_thinking_and_content(
-                raw_content,
-                forces_think_prefix=bool(self.protocol_profile.get("forces_think_prefix", False)),
-            )
-            if think_extracted and not reasoning_content:
-                reasoning_content = think_extracted
-            cleaned_text, calls = parse_universal_tool_calls(without_think, openai_tool_calls=openai_tcs)
-            return reasoning_content, cleaned_text, calls
-        except ImportError:
-            from scripts.qwen_worktree_agent import parse_assistant_tool_calls
-
-            if "<think>" in raw_content and not reasoning_content:
-                m = THINK_TAG_RE.search(raw_content)
-                if m:
-                    reasoning_content = m.group(1).strip()
-            cleaned_text, calls = parse_assistant_tool_calls(assistant_msg)
-            return reasoning_content, cleaned_text, calls
+        # Default Build Mode: confirm-writes -> omp --approval-mode always-ask
+        return {
+            "tools": None,
+            "auto_approve": False,
+            "approval_mode": "always-ask",
+            "disable_mcp": False,
+            "no_extensions": False,
+            "approval_handler": approval_handler,
+            "interactive_confirm_fn": None if approval_handler is not None else eff_confirm_fn,
+            "session_approved_tools": sorted(self._omp_session_approved_tools),
+        }
 
     def run_turn(
         self,
         user_prompt: str,
         max_tool_steps: Optional[int] = None,
-        interactive_confirm_fn: Optional[Callable[[str], bool]] = None,
+        interactive_confirm_fn: Optional[Callable[..., Any]] = None,
         stream_callback: Optional[Callable[[Any], None]] = None,
         reasoning_callback: Optional[Callable[[str], None]] = None,
         sampling_kwargs: Optional[Dict[str, Any]] = None,
@@ -5961,11 +5622,15 @@ class PlatoSession:
         max_hops: Optional[int] = None,
         use_cache: Optional[bool] = None,
         force_refresh: bool = False,
+        *,
+        approval_handler: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+        cancel_event: Optional[threading.Event] = None,
+        max_time_sec: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
-        Executes a full multi-turn reasoning + local tool/skill/MCP/subagent loop against the active endpoint
-        with local-disk response caching (`~/.platodoom/cache/responses/`), real-time SSE token streaming
-        (`stream=True`), and incremental local-disk session persistence (FR-2.1, FR-3.1, FR-4.1, Spec 867).
+        Unconditionally executes a conversational turn through the native `omp` coding-agent harness
+        (with bidirectional JSON-Lines RPC approval when interactive confirmation is active) and
+        synchronizes local session persistence (`messages.json`, `session.json`, `transcript.jsonl`).
         """
         if user_prompt.strip().startswith("/"):
             slash_res = self.handle_slash_command(user_prompt.strip())
@@ -5998,6 +5663,7 @@ class PlatoSession:
                     self.save_state()
                     return {
                         "ok": False,
+                        "exit_code": 1,
                         "error_code": "ENDPOINT_FORCED_OFFLINE",
                         "error": f"Attached GPU endpoint is Offline: {off_reason}",
                         "output": f"Attached GPU endpoint is Offline: {off_reason}",
@@ -6006,427 +5672,180 @@ class PlatoSession:
             except Exception:
                 pass
 
+        eff_thinking: Optional[str] = None
+        if sampling_kwargs and isinstance(sampling_kwargs, dict):
+            raw_effort = sampling_kwargs.get("reasoning_effort")
+            if raw_effort is not None and str(raw_effort).strip():
+                eff_raw = str(raw_effort).strip().lower()
+                if eff_raw in ("none", "off", "disabled", "false", "0"):
+                    eff_thinking = "off"
+                elif eff_raw in ("minimal", "low", "medium", "high", "xhigh", "max", "auto"):
+                    eff_thinking = eff_raw
+                elif eff_raw in ("on", "enabled", "true", "1"):
+                    eff_thinking = "high"
+            if eff_thinking is None:
+                et_val: Optional[bool] = None
+                if "enable_thinking" in sampling_kwargs and sampling_kwargs["enable_thinking"] is not None:
+                    et_val = bool(sampling_kwargs["enable_thinking"])
+                elif isinstance(sampling_kwargs.get("chat_template_kwargs"), dict):
+                    ctk = sampling_kwargs["chat_template_kwargs"]
+                    if "enable_thinking" in ctk and ctk["enable_thinking"] is not None:
+                        et_val = bool(ctk["enable_thinking"])
+                if et_val is False:
+                    eff_thinking = "off"
+                elif et_val is True:
+                    eff_thinking = "high"
+
+        if not self.endpoint_url:
+            self.ensure_endpoint(auto_provision=not self._no_colab, headless_launch=True)
+        if not self.endpoint_url:
+            err_msg = f"No active OpenAI-compatible serving endpoint configured for session '{self.session_slug}'."
+            self.append_transcript_event({"event": "turn_error", "error": err_msg})
+            self.save_state()
+            return {
+                "ok": False,
+                "exit_code": 1,
+                "error": err_msg,
+                "response": "",
+                "output": "",
+                "reply": "",
+                "content": "",
+                "reasoning_content": None,
+                "reasoning": None,
+                "tool_events": [],
+                "files_modified": [],
+                "session_slug": self.session_slug,
+                "session_dir": str(self.session_dir),
+            }
+
         self.messages.append({"role": "user", "content": user_prompt})
         self.turn_count = sum(1 for m in self.messages if m.get("role") == "user")
         self.append_transcript_event({"event": "user_message", "role": "user", "content": user_prompt})
         self.save_state()
 
-        if max_hops is not None:
-            effective_max_steps: Optional[int] = int(max_hops)
-        elif max_steps is not None:
-            effective_max_steps = int(max_steps)
-        elif max_tool_steps is not None:
-            effective_max_steps = int(max_tool_steps)
-        else:
-            effective_max_steps = None
-        eff_use_cache = self.response_cache.enabled if use_cache is None else bool(use_cache)
-        tools_schema = self._get_tools_schema()
-        tool_events: List[Dict[str, Any]] = []
-        final_text = ""
-        final_reasoning: Optional[str] = None
-        files_modified: List[str] = []
-        turn_cache_hits = 0
-        turn_cache_misses = 0
+        from scripts.omp_qwen_adapter import run_omp_turn
 
-        caller_thinking: Optional[bool] = None
-        if sampling_kwargs and isinstance(sampling_kwargs, dict):
-            if "enable_thinking" in sampling_kwargs and sampling_kwargs["enable_thinking"] is not None:
-                caller_thinking = bool(sampling_kwargs["enable_thinking"])
-            elif isinstance(sampling_kwargs.get("chat_template_kwargs"), dict):
-                ctk = sampling_kwargs["chat_template_kwargs"]
-                if "enable_thinking" in ctk and ctk["enable_thinking"] is not None:
-                    caller_thinking = bool(ctk["enable_thinking"])
-            if caller_thinking is None and sampling_kwargs.get("reasoning_effort") is not None:
-                eff_raw = str(sampling_kwargs["reasoning_effort"]).strip().lower()
-                if eff_raw in ("none", "off", "disabled", "false", "0"):
-                    caller_thinking = False
-                elif eff_raw in ("low", "medium", "high", "xhigh", "on", "enabled", "true", "1"):
-                    caller_thinking = True
+        omp_session_dir = self.session_dir / "omp"
+        _ensure_dir_0700(omp_session_dir)
+        has_prior_omp_session = omp_session_dir.is_dir() and any(omp_session_dir.glob("**/*.jsonl"))
 
-        use_omp_harness = (
-            os.environ.get("PLATODOOM_USE_OMP") == "1"
-            or (
-                "PYTEST_CURRENT_TEST" not in os.environ
-                and os.environ.get("PLATODOOM_USE_OMP", "1") != "0"
-                and interactive_confirm_fn is None
-            )
+        policy = self._resolve_omp_turn_policy(
+            approval_handler=approval_handler,
+            interactive_confirm_fn=interactive_confirm_fn,
         )
-        if use_omp_harness and self.session_type in ("interactive", "subagent"):
-            if not self.endpoint_url:
-                self.ensure_endpoint(auto_provision=not self._no_colab, headless_launch=True)
-            if self.endpoint_url:
-                from scripts.omp_qwen_adapter import run_omp_turn
 
-                omp_session_dir = self.session_dir / "omp"
-                has_prior_omp_session = omp_session_dir.is_dir() and any(omp_session_dir.glob("**/*.jsonl"))
-                eff_tools = "read,grep,glob" if self.access_mode == "read-only" else None
-                eff_auto_approve = self.access_mode == "full-access"
-                eff_approval_mode = "write" if self.access_mode == "confirm-writes" else None
-                eff_thinking = (
-                    "off"
-                    if caller_thinking is False
-                    else ("high" if caller_thinking is True else None)
-                )
-                eff_prompt = user_prompt
-                if not has_prior_omp_session and len(self.messages) > 1:
-                    prior_lines = []
-                    for pm in self.messages[:-1]:
-                        p_role = str(pm.get("role") or "user")
-                        p_content = str(pm.get("content") or "").strip()
-                        if p_content and p_role in ("user", "assistant"):
-                            prior_lines.append(f"[{p_role}]: {p_content[:2000]}")
-                    if prior_lines:
-                        eff_prompt = (
-                            "Prior conversation context:\n"
-                            + "\n".join(prior_lines[-8:])
-                            + f"\n\nCurrent user request:\n{user_prompt}"
-                        )
-
-                omp_res = run_omp_turn(
-                    prompt=eff_prompt,
-                    cwd=self.stateful_cwd or self.workspace_dir,
-                    endpoint_url=self.endpoint_url,
-                    api_key=self.bearer_token or "EMPTY",
-                    model_id=self.active_model,
-                    context_window=self.max_model_len,
-                    emit_ndjson=False,
-                    event_callback=stream_callback,
-                    reasoning_callback=reasoning_callback,
-                    session_dir=omp_session_dir,
-                    continue_session=has_prior_omp_session,
-                    tools=eff_tools,
-                    thinking=eff_thinking,
-                    auto_approve=eff_auto_approve,
-                    approval_mode=eff_approval_mode,
-                    gpu_tier=self.gpu_tier,
-                    verify_endpoint=True,
-                    enable_completion_closeout=False,
-                )
-                resp_txt = str(omp_res.get("response") or "")
-                reas_txt = omp_res.get("reasoning")
-                t_events = list(omp_res.get("tool_events") or [])
-                omp_files_modified = list(omp_res.get("files_modified") or [])
-                omp_ok = bool(omp_res.get("ok", False))
-                omp_err = omp_res.get("error")
-                if omp_res.get("context_window"):
-                    self.max_model_len = int(omp_res["context_window"])
-                if omp_ok:
-                    assistant_entry: Dict[str, Any] = {"role": "assistant", "content": resp_txt}
-                    if reas_txt:
-                        assistant_entry["reasoning_content"] = reas_txt
-                    self.messages.append(assistant_entry)
-                    self.append_transcript_event(
-                        {
-                            "event": "assistant_message",
-                            "role": "assistant",
-                            "content": resp_txt,
-                            "reasoning_content": reas_txt,
-                        }
-                    )
-                else:
-                    self.append_transcript_event(
-                        {
-                            "event": "turn_error",
-                            "error": omp_err or "omp turn failed",
-                        }
-                    )
-                self.save_state()
-                return {
-                    "ok": omp_ok,
-                    "error": omp_err,
-                    "session_slug": self.session_slug,
-                    "session_dir": str(self.session_dir),
-                    "title": self.title,
-                    "reply": resp_txt,
-                    "response": resp_txt,
-                    "output": resp_txt,
-                    "content": resp_txt,
-                    "reasoning_content": reas_txt,
-                    "reasoning": reas_txt,
-                    "tool_events": t_events,
-                    "files_modified": omp_files_modified,
-                    "steps": int(omp_res.get("steps") or 1),
-                    "active_model": self.active_model,
-                    "hf_repo_id": self.hf_repo_id,
-                    "gpu_tier": self.gpu_tier,
-                    "workflow_mode": self.workflow_mode,
-                    "access_mode": self.access_mode,
-                    "turn_count": self.turn_count,
-                    "message_count": len(self.messages),
-                    "cache_hit": False,
-                    "cache_hits": 0,
-                    "cache_misses": 1,
-                    "cache_stats": self.response_cache.stats(),
-                    "batch_meta": self.last_batch_meta,
-                }
-
-        step = 0
-        while effective_max_steps is None or step < effective_max_steps:
-            step += 1
-            tools_schema = self._get_tools_schema()
-            self.messages = _compact_messages(self.messages, max_model_len=self.max_model_len, threshold_ratio=0.80)
-            compiled_msgs, compiled_sampling = _compile_model_chat_messages(
-                messages=self.messages,
-                tools=tools_schema,
-                protocol_profile=self.protocol_profile,
-                enable_thinking=caller_thinking,
-            )
-            merged_sampling = dict(compiled_sampling)
-            if sampling_kwargs and isinstance(sampling_kwargs, dict):
-                merged_sampling.update(sampling_kwargs)
-            if "enable_thinking" in merged_sampling:
-                et_top = merged_sampling.pop("enable_thinking")
-                if et_top is not None:
-                    ctk_merged = dict(merged_sampling.get("chat_template_kwargs") or {})
-                    ctk_merged["enable_thinking"] = bool(et_top)
-                    merged_sampling["chat_template_kwargs"] = ctk_merged
-
-            raw_max_tokens = merged_sampling.pop("max_tokens", None)
-            explicit_max_tokens: Optional[int] = (
-                int(raw_max_tokens)
-                if (isinstance(raw_max_tokens, (int, float)) and not isinstance(raw_max_tokens, bool) and int(raw_max_tokens) > 0)
-                else None
-            )
-            stop_arg = merged_sampling.get("stop")
-            norm_stop_list = (
-                [stop_arg] if isinstance(stop_arg, str) else ([str(s) for s in stop_arg] if isinstance(stop_arg, (list, tuple)) else None)
-            )
-            extra_cache_params = {
-                k: v
-                for k, v in merged_sampling.items()
-                if k not in ("temperature", "top_p", "top_k", "stop", "enable_thinking", "chat_template_kwargs")
-            }
-            eff_thinking = (
-                merged_sampling.get("chat_template_kwargs", {}).get("enable_thinking", caller_thinking)
-                if isinstance(merged_sampling.get("chat_template_kwargs"), dict)
-                else caller_thinking
-            )
-            cache_key = compute_response_cache_key(
-                model=self.active_model,
-                messages=compiled_msgs,
-                tools=tools_schema,
-                max_tokens=explicit_max_tokens if explicit_max_tokens is not None else 0,
-                temperature=merged_sampling.get("temperature", 0.0),
-                top_p=merged_sampling.get("top_p"),
-                top_k=merged_sampling.get("top_k"),
-                stop=norm_stop_list,
-                enable_thinking=eff_thinking,
-                chat_template_kwargs=merged_sampling.get("chat_template_kwargs")
-                if isinstance(merged_sampling.get("chat_template_kwargs"), dict)
-                else None,
-                extra_params=extra_cache_params or None,
-            )
-
-            streamed_reasoning_deltas: List[str] = []
-            streamed_token_deltas: List[str] = []
-
-            def _on_reasoning_delta(r_delta: str) -> None:
-                streamed_reasoning_deltas.append(r_delta)
-                if reasoning_callback is not None:
-                    reasoning_callback(r_delta)
-                if stream_callback is not None:
-                    stream_callback({"type": "reasoning_delta", "step": step, "delta": r_delta, "content": r_delta})
-
-            def _on_token_delta(c_delta: str) -> None:
-                streamed_token_deltas.append(c_delta)
-                if stream_callback is not None:
-                    stream_callback({"type": "token_delta", "step": step, "delta": c_delta, "content": c_delta})
-
-            cached_resp = (
-                self.response_cache.get(cache_key)
-                if (eff_use_cache and not force_refresh)
-                else None
-            )
-
-            if cached_resp is not None:
-                turn_cache_hits += 1
-                resp_data = cached_resp
-                c_ch0 = (resp_data.get("choices") or [{}])[0]
-                c_msg = c_ch0.get("message") or {}
-                r_cached = c_msg.get("reasoning_content") or c_msg.get("reasoning")
-                if r_cached:
-                    _on_reasoning_delta(str(r_cached))
-                if c_msg.get("content"):
-                    _on_token_delta(str(c_msg["content"]))
-            else:
-                turn_cache_misses += 1
-                if not self.endpoint_url:
-                    self.ensure_endpoint(auto_provision=not self._no_colab, headless_launch=True)
-
-                base_url = normalize_colab_endpoint_url(str(self.endpoint_url or ""))
-                if not base_url:
-                    raise RuntimeError(f"No active endpoint URL configured for session '{self.session_slug}'.")
-
-                req_payload: Dict[str, Any] = {
-                    "model": self.active_model,
-                    "messages": compiled_msgs,
-                    "tools": tools_schema,
-                    "stream": bool(stream),
-                    **merged_sampling,
-                }
-                if explicit_max_tokens is not None:
-                    req_payload["max_tokens"] = explicit_max_tokens
-                req = urllib.request.Request(
-                    f"{base_url}/chat/completions",
-                    data=json.dumps(req_payload).encode("utf-8"),
-                    headers={
-                        "Content-Type": "application/json",
-                        "Accept": "text/event-stream, application/json",
-                        "Authorization": f"Bearer {self.bearer_token}",
-                        "ngrok-skip-browser-warning": "true",
-                    },
-                    method="POST",
+        eff_prompt = user_prompt
+        if not has_prior_omp_session and len(self.messages) > 1:
+            prior_lines = []
+            for pm in self.messages[:-1]:
+                p_role = str(pm.get("role") or "user")
+                p_content = str(pm.get("content") or "").strip()
+                if p_content and p_role in ("user", "assistant"):
+                    prior_lines.append(f"[{p_role}]: {p_content[:2000]}")
+            if prior_lines:
+                eff_prompt = (
+                    "Prior conversation context:\n"
+                    + "\n".join(prior_lines[-8:])
+                    + f"\n\nCurrent user request:\n{user_prompt}"
                 )
 
-                resp_data = _consume_chat_completion_stream(
-                    req,
-                    timeout_sec=None,
-                    on_token_delta=_on_token_delta,
-                    on_reasoning_delta=_on_reasoning_delta,
-                )
+        eff_cwd = (self.stateful_cwd or self.workspace_dir).resolve()
+        extra_add_dirs = [
+            root
+            for root in (self.workspace_roots or [])
+            if Path(root).expanduser().resolve() != eff_cwd and Path(root).expanduser().resolve().is_dir()
+        ]
 
-                if isinstance(resp_data.get("sandcastle_batch_meta"), dict):
-                    self.last_batch_meta = dict(resp_data["sandcastle_batch_meta"])
+        omp_res = run_omp_turn(
+            prompt=eff_prompt,
+            cwd=eff_cwd,
+            endpoint_url=self.endpoint_url,
+            api_key=self.bearer_token or "EMPTY",
+            model_id=self.active_model,
+            context_window=self.max_model_len,
+            emit_ndjson=False,
+            event_callback=stream_callback,
+            reasoning_callback=reasoning_callback,
+            session_dir=omp_session_dir,
+            continue_session=has_prior_omp_session,
+            tools=policy["tools"],
+            thinking=eff_thinking,
+            auto_approve=bool(policy["auto_approve"]),
+            approval_mode=policy["approval_mode"],
+            approval_handler=policy["approval_handler"],
+            interactive_confirm_fn=policy["interactive_confirm_fn"],
+            session_approved_tools=policy["session_approved_tools"],
+            disable_mcp=bool(policy["disable_mcp"]),
+            no_extensions=bool(policy["no_extensions"]),
+            add_dirs=extra_add_dirs or None,
+            gpu_tier=self.gpu_tier,
+            config=self.config,
+            verify_endpoint=True,
+            enable_completion_closeout=False,
+            max_time_sec=max_time_sec,
+            cancel_event=cancel_event,
+            base_env=self.env if self._explicit_env else None,
+        )
 
-                if eff_use_cache and resp_data.get("choices"):
-                    prev_enabled = self.response_cache.enabled
-                    try:
-                        if use_cache is True and not prev_enabled:
-                            self.response_cache.enabled = True
-                        self.response_cache.put(
-                            cache_key,
-                            resp_data,
-                            request_fingerprint_meta={
-                                "session_slug": self.session_slug,
-                                "model": self.active_model,
-                                "step": step,
-                            },
-                        )
-                    finally:
-                        self.response_cache.enabled = prev_enabled
+        resp_txt = str(omp_res.get("response") or "")
+        reas_txt = omp_res.get("reasoning")
+        t_events = list(omp_res.get("tool_events") or [])
+        omp_files_modified = list(omp_res.get("files_modified") or [])
+        omp_ok = bool(omp_res.get("ok", False))
+        omp_cancelled = bool(omp_res.get("cancelled", False))
+        omp_err = omp_res.get("error")
+        omp_exit_code = int(omp_res.get("exit_code") or (0 if omp_ok else 1))
 
-            choices = resp_data.get("choices") or []
-            if not choices:
-                raise RuntimeError(f"Empty choices returned from {self.endpoint_url or 'cache'}/chat/completions")
+        for granted_tool in omp_res.get("session_approved_tools") or []:
+            gt = str(granted_tool).strip()
+            if gt:
+                self._omp_session_approved_tools.add(gt)
 
-            if isinstance(resp_data.get("sandcastle_batch_meta"), dict):
-                self.last_batch_meta = dict(resp_data["sandcastle_batch_meta"])
+        if omp_res.get("context_window"):
+            self.max_model_len = int(omp_res["context_window"])
 
-            assistant_msg = choices[0].get("message") or {}
-            reasoning_text, cleaned_text, tool_calls = self._parse_response_tool_calls(assistant_msg)
-            if reasoning_text:
-                final_reasoning = reasoning_text
-                if stream_callback and not streamed_reasoning_deltas:
-                    stream_callback({"type": "thinking", "step": step, "content": reasoning_text})
-            if cleaned_text:
-                final_text = cleaned_text
-                if stream_callback:
-                    stream_callback({"type": "assistant_text", "step": step, "content": cleaned_text})
-
-            if not tool_calls:
-                assistant_entry: Dict[str, Any] = {"role": "assistant", "content": cleaned_text}
-                if reasoning_text:
-                    assistant_entry["reasoning_content"] = reasoning_text
-                self.messages.append(assistant_entry)
-                self.append_transcript_event(
-                    {
-                        "event": "assistant_message",
-                        "role": "assistant",
-                        "content": cleaned_text,
-                        "reasoning_content": reasoning_text,
-                    }
-                )
-                break
-
-            formatted_tcs = [
+        for te in t_events:
+            self.append_transcript_event(
                 {
-                    "id": tc["id"],
-                    "type": "function",
-                    "function": {
-                        "name": tc["name"],
-                        "arguments": (
-                            json.dumps(tc["arguments"], ensure_ascii=False)
-                            if isinstance(tc.get("arguments"), (dict, list))
-                            else str(tc.get("arguments") or "{}")
-                        ),
-                    },
-                }
-                for tc in tool_calls
-            ]
-            self.messages.append(
-                {
-                    "role": "assistant",
-                    "content": cleaned_text,
-                    "tool_calls": formatted_tcs,
+                    "event": "tool_event",
+                    "tool": te.get("tool") or te.get("name"),
+                    "arguments": te.get("arguments"),
+                    "output": te.get("output"),
+                    "is_error": bool(te.get("is_error", False)),
                 }
             )
+
+        if omp_ok:
+            assistant_entry: Dict[str, Any] = {"role": "assistant", "content": resp_txt}
+            if reas_txt:
+                assistant_entry["reasoning_content"] = reas_txt
+            self.messages.append(assistant_entry)
             self.append_transcript_event(
                 {
                     "event": "assistant_message",
                     "role": "assistant",
-                    "content": cleaned_text,
-                    "reasoning_content": reasoning_text,
-                    "tool_calls": formatted_tcs,
+                    "content": resp_txt,
+                    "reasoning_content": reas_txt,
+                    "files_modified": omp_files_modified,
                 }
             )
-
-            for tc in tool_calls:
-                t_name = str(tc.get("name") or "")
-                t_args = tc.get("arguments") if isinstance(tc.get("arguments"), dict) else {}
-                if stream_callback:
-                    stream_callback({"type": "tool_call", "step": step, "name": t_name, "arguments": t_args})
-
-                if tc.get("malformed_error"):
-                    t_out = f"ERROR: {tc['malformed_error']}"
-                else:
-                    t_out = self._execute_tool_call(
-                        tool_name=t_name,
-                        arguments=t_args,
-                        interactive_confirm_fn=interactive_confirm_fn,
-                    )
-                    if t_name in ("write_file", "edit_file") and "PERMISSION_DENIED_READ_ONLY" not in str(t_out):
-                        p_arg = t_args.get("path") or t_args.get("Path")
-                        if p_arg and str(p_arg) not in files_modified:
-                            files_modified.append(str(p_arg))
-
-                tool_events.append(
-                    {
-                        "step": step,
-                        "id": tc["id"],
-                        "name": t_name,
-                        "arguments": t_args,
-                        "output": t_out,
-                    }
-                )
-                if stream_callback:
-                    stream_callback(
-                        {
-                            "type": "tool_result",
-                            "step": step,
-                            "name": t_name,
-                            "output": t_out,
-                            "result": t_out,
-                        }
-                    )
-
-                self.messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tc["id"],
-                        "name": t_name,
-                        "content": t_out,
-                    }
-                )
-                self.append_transcript_event(
-                    {
-                        "event": "tool_result",
-                        "role": "tool",
-                        "tool_call_id": tc["id"],
-                        "name": t_name,
-                        "content": t_out,
-                    }
-                )
-            self.save_state()
+        elif omp_cancelled:
+            self.append_transcript_event(
+                {
+                    "event": "turn_cancelled",
+                    "error": omp_err or "omp turn cancelled",
+                    "files_modified": omp_files_modified,
+                }
+            )
+        else:
+            self.append_transcript_event(
+                {
+                    "event": "turn_error",
+                    "error": omp_err or "omp turn failed",
+                    "exit_code": omp_exit_code,
+                    "files_modified": omp_files_modified,
+                }
+            )
 
         self.save_state()
         if self.endpoint_url:
@@ -6440,26 +5859,35 @@ class PlatoSession:
                 )
             except Exception:
                 pass
+
         return {
-            "ok": True,
+            "ok": omp_ok,
+            "cancelled": omp_cancelled,
+            "exit_code": omp_exit_code,
+            "error": omp_err,
             "session_slug": self.session_slug,
             "session_dir": str(self.session_dir),
+            "omp_session_id": omp_res.get("session_id"),
             "title": self.title,
+            "reply": resp_txt,
+            "response": resp_txt,
+            "output": resp_txt,
+            "content": resp_txt,
+            "reasoning_content": reas_txt,
+            "reasoning": reas_txt,
+            "tool_events": t_events,
+            "files_modified": omp_files_modified,
+            "steps": int(omp_res.get("steps") or max(1, len(t_events))),
             "active_model": self.active_model,
             "hf_repo_id": self.hf_repo_id,
             "gpu_tier": self.gpu_tier,
             "workflow_mode": self.workflow_mode,
             "access_mode": self.access_mode,
-            "reply": final_text,
-            "response": final_text,
-            "output": final_text,
-            "reasoning_content": final_reasoning,
-            "tool_events": tool_events,
-            "files_modified": files_modified,
+            "turn_count": self.turn_count,
             "message_count": len(self.messages),
-            "cache_hit": turn_cache_hits > 0,
-            "cache_hits": turn_cache_hits,
-            "cache_misses": turn_cache_misses,
+            "cache_hit": False,
+            "cache_hits": 0,
+            "cache_misses": 1,
             "cache_stats": self.response_cache.stats(),
             "batch_meta": self.last_batch_meta,
         }
@@ -6515,8 +5943,8 @@ def invoke_subagent(
         if workspace_dir
         else (parent_session.stateful_cwd if parent_session else Path.cwd().resolve())
     )
-    access_ranks = {"read-only": 0, "confirm-writes": 1, "workspace-write": 1, "full-access": 2}
-    parent_access = parent_session.access_mode if parent_session else "workspace-write"
+    access_ranks = {"read-only": 0, "confirm-writes": 1, "workspace-write": 2, "full-access": 3}
+    parent_access = parent_session.access_mode if parent_session else "confirm-writes"
     parent_wf = getattr(parent_session, "workflow_mode", "build") if parent_session else "build"
 
     if parent_wf == "plan" or parent_access == "read-only":
@@ -6636,9 +6064,12 @@ def invoke_subagent(
         turns_used_count = max(1, tool_steps_count + (1 if turn_res.get("response") else 0))
         if turns_used_count > max_turns:
             turns_used_count = max_turns
+        sub_ok = bool(turn_res.get("ok", False))
+        sub_err = turn_res.get("error")
         result = {
-            "status": "completed",
-            "ok": True,
+            "status": "completed" if sub_ok else "failed",
+            "ok": sub_ok,
+            "error": sub_err,
             "role": role,
             "subagent_slug": child_slug,
             "session_dir": str(child_session.session_dir),
@@ -6652,14 +6083,14 @@ def invoke_subagent(
             "gpu_mode_used": gpu_mode_used,
             "extra_colab_vms_spawned": extra_colab_vms_spawned,
             "extra_vms_spawned": extra_colab_vms_spawned,
-            "summary": turn_res.get("response", ""),
+            "summary": turn_res.get("response", "") if sub_ok else (sub_err or f"Subagent '{role}' failed"),
             "response": turn_res.get("response", ""),
             "files_modified": turn_res.get("files_modified", []),
             "tool_steps": tool_steps_count,
             "turns_used": turns_used_count,
             "cache_hit": bool(turn_res.get("cache_hit", False)),
             "batch_meta": turn_res.get("batch_meta"),
-            "verification_results": "Verified via live subagent tool execution.",
+            "verification_results": "Verified via live omp subagent turn execution." if sub_ok else str(sub_err or "Subagent turn failed"),
         }
     except Exception as exc:
         result = {

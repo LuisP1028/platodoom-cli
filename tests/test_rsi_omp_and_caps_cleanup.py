@@ -90,25 +90,30 @@ class TestSessionCapsAndTimeoutCleanup(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.home_dir = Path(self._tmp.name) / "home"
         self.ws_dir = Path(self._tmp.name) / "ws"
+        self.agent_dir = Path(self._tmp.name) / "omp_agent"
         self.home_dir.mkdir(parents=True, exist_ok=True)
         self.ws_dir.mkdir(parents=True, exist_ok=True)
+        self.agent_dir.mkdir(parents=True, exist_ok=True)
         self._env_patch = mock.patch.dict(
             os.environ,
             {
                 "PLATODOOM_HOME": str(self.home_dir),
                 "PLATODOOM_CONFIG_DIR": str(self.home_dir),
-                "PLATODOOM_USE_OMP": "0",
+                "PI_CODING_AGENT_DIR": str(self.agent_dir),
             },
         )
         self._env_patch.start()
         self.addCleanup(self._env_patch.stop)
 
-    def test_platodoom_session_alias_and_signatures(self) -> None:
+    def test_platodoom_session_alias_and_legacy_loop_retired(self) -> None:
         self.assertIs(plato_session.PlatodoomSession, plato_session.PlatoSession)
         sig_turn = inspect.signature(plato_session.PlatoSession.run_turn)
         self.assertIsNone(sig_turn.parameters["max_tool_steps"].default)
-        sig_stream = inspect.signature(plato_session._consume_chat_completion_stream)
-        self.assertIsNone(sig_stream.parameters["timeout_sec"].default)
+        self.assertIn("approval_handler", sig_turn.parameters)
+        # Legacy Python tool-calling loop and direct SSE consumer must be permanently retired
+        self.assertFalse(hasattr(plato_session, "_consume_chat_completion_stream"))
+        self.assertFalse(hasattr(plato_session.PlatoSession, "_execute_tool_call"))
+        self.assertFalse(hasattr(plato_session.PlatoSession, "_parse_response_tool_calls"))
 
     def test_open_session_http_request_guards_timeout_none(self) -> None:
         import urllib.request
@@ -123,56 +128,107 @@ class TestSessionCapsAndTimeoutCleanup(unittest.TestCase):
             self.assertIs(res, sentinel)
             mock_urlopen.assert_called_once_with(req, timeout=None)
 
-    def test_run_turn_unbounded_steps_omits_max_tokens_and_uses_none_timeout(self) -> None:
+    def test_run_turn_multi_step_live_omp_and_remote_stream_timeouts_disabled(self) -> None:
+        import http.server
+        import socketserver
+        import threading
+
         target_file = self.ws_dir / "note.txt"
         target_file.write_text("hello world\n", encoding="utf-8")
 
-        sess = plato_session.PlatodoomSession(
-            model_alias="qwen4-35b-official",
-            access_mode="workspace-write",
-            workspace_dir=self.ws_dir,
-            endpoint_url="https://qwen4-live.tryngrok.dev/v1",
-            auto_attach_warm=False,
-            no_colab=True,
-        )
-
         call_count = 0
-        seen_payloads: List[Dict[str, Any]] = []
-        seen_timeouts: List[Any] = []
 
-        def _fake_http(req: Any, timeout: Any = "SENTINEL") -> Any:
-            nonlocal call_count
-            call_count += 1
-            seen_timeouts.append(timeout)
-            seen_payloads.append(json.loads(req.data.decode("utf-8")))
-            if call_count <= 20:
-                msg = {
-                    "role": "assistant",
-                    "content": "",
-                    "tool_calls": [
+        class _MultiStepHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args: Any) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                if self.path.endswith("/models"):
+                    body = json.dumps(
                         {
-                            "id": f"tc_{call_count}",
-                            "type": "function",
-                            "function": {
-                                "name": "read_file",
-                                "arguments": json.dumps({"path": str(target_file)}),
-                            },
+                            "object": "list",
+                            "data": [{"id": "qwen4-35b-official", "object": "model", "model_type": "qwen4_moe", "max_model_len": 1048576}],
                         }
-                    ],
-                }
-            else:
-                msg = {"role": "assistant", "content": "Completed 20 tool steps cleanly."}
-            return _make_fake_http_response(json.dumps({"choices": [{"message": msg}]}))
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
 
-        with mock.patch.object(plato_session, "_open_session_http_request", side_effect=_fake_http):
-            res = sess.run_turn("Read note 20 times", use_cache=False)
+            def do_POST(self) -> None:
+                nonlocal call_count
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                call_count += 1
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
 
-        self.assertTrue(res["ok"])
-        self.assertEqual(call_count, 21)
-        self.assertEqual(len(res["tool_events"]), 20)
-        self.assertEqual(res["response"], "Completed 20 tool steps cleanly.")
-        self.assertTrue(all(t is None for t in seen_timeouts))
-        self.assertTrue(all("max_tokens" not in p for p in seen_payloads))
+                def _emit_chunk(delta: Dict[str, Any], fr: Any = None) -> None:
+                    obj = {
+                        "id": f"cmpl-{call_count}",
+                        "object": "chat.completion.chunk",
+                        "model": "qwen4-35b-official",
+                        "choices": [{"index": 0, "delta": delta, "finish_reason": fr}],
+                    }
+                    self.wfile.write(f"data: {json.dumps(obj)}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+
+                if call_count <= 5:
+                    _emit_chunk(
+                        {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": f"tc_{call_count}",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "read",
+                                        "arguments": json.dumps({"path": "note.txt"}),
+                                    },
+                                }
+                            ],
+                        }
+                    )
+                    _emit_chunk({}, "tool_calls")
+                else:
+                    _emit_chunk({"role": "assistant", "content": "Completed 5 live omp read steps cleanly."})
+                    _emit_chunk({}, "stop")
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+
+        httpd = socketserver.TCPServer(("127.0.0.1", 0), _MultiStepHandler)
+        port = httpd.server_address[1]
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.shutdown)
+        self.addCleanup(httpd.server_close)
+
+        # Even if legacy env var PLATODOOM_USE_OMP=0 is set, PlatoSession MUST still route through omp
+        with mock.patch.dict(os.environ, {"PLATODOOM_USE_OMP": "0"}, clear=False):
+            sess = plato_session.PlatodoomSession(
+                model_alias="qwen4-35b-official",
+                access_mode="workspace-write",
+                workspace_dir=self.ws_dir,
+                endpoint_url=f"http://127.0.0.1:{port}/v1",
+                auto_attach_warm=False,
+                no_colab=True,
+            )
+            res = sess.run_turn("Read note 5 times", use_cache=False)
+
+        self.assertTrue(res["ok"], res.get("error"))
+        self.assertEqual(call_count, 6)
+        self.assertEqual(len(res["tool_events"]), 5)
+        self.assertEqual(res["response"], "Completed 5 live omp read steps cleanly.")
+
+        # Verify remote stream timeouts are explicitly disabled in models.yml compat
+        models_yml_txt = (self.agent_dir / "models.yml").read_text(encoding="utf-8")
+        self.assertIn("streamFirstEventTimeoutMs: 0", models_yml_txt)
+        self.assertIn("streamIdleTimeoutMs: 0", models_yml_txt)
 
 
 class TestCatalogContextScaling(unittest.TestCase):

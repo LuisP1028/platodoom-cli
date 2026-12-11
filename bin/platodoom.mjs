@@ -188,7 +188,7 @@ function bootstrapLocalPlatodoomRuntime(cwd, sourceRoot) {
       default_model: "qwen3.8-27b",
       default_gpu: "auto",
       default_stack: null,
-      default_access: "workspace-write",
+      default_access: "confirm-writes",
       default_backend: "colab",
       colab: {
         max_concurrent_sessions: 3,

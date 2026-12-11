@@ -27,7 +27,7 @@ DEFAULT_USER_CONFIG_SCHEMA: Dict[str, Any] = {
     "default_model": "qwen3.8-27b",
     "default_gpu": "auto",
     "default_stack": None,
-    "default_access": "workspace-write",
+    "default_access": "confirm-writes",
     "default_backend": "colab",
     "colab": {
         "max_concurrent_sessions": 3,
@@ -140,7 +140,7 @@ DEFAULT_PROJECT_CONFIG_TEMPLATE: Dict[str, Any] = {
     "model": "qwen3.8-27b",
     "gpu": "auto",
     "stack": None,
-    "access": "workspace-write",
+    "access": "confirm-writes",
     "workspace_roots": ["."],
     "skill_paths": [".platodoom/skills", ".agents/skills"],
     "mcp_config_paths": [".platodoom/mcp.json"],

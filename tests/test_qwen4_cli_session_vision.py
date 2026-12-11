@@ -728,30 +728,78 @@ class TestSessionQwen4LifecycleAndOmpContext(unittest.TestCase):
         self.assertEqual(sw["max_model_len"], 1048576)
 
     def test_run_turn_handles_reasoning_effort_and_streaming_deltas(self) -> None:
-        sess = plato_session.PlatoSession(
-            model_alias="qwen4-35b-official",
-            gpu_tier="H100",
-            workspace_dir=self.ws_dir,
-            endpoint_url="https://qwen4-live.trycloudflare.com/v1",
-            auto_attach_warm=False,
-            no_colab=True,
-        )
-        sse_body = "\n".join(
-            [
-                'data: {"id":"c1","model":"qwen4-35b-official","choices":[{"delta":{"reasoning_content":"Thinking..."}}]}',
-                'data: {"id":"c1","model":"qwen4-35b-official","choices":[{"delta":{"content":"Answer ready."},"finish_reason":"stop"}]}',
-                "data: [DONE]",
-                "",
-            ]
-        )
+        import http.server
+        import socketserver
+        import threading
+
         seen_payloads: List[Dict[str, Any]] = []
 
-        def _fake_http(req: Any, timeout: float = 300.0) -> Any:
-            seen_payloads.append(json.loads(req.data.decode("utf-8")))
-            return _make_fake_http_response(sse_body, content_type="text/event-stream")
+        class _MockOaiHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args: Any) -> None:
+                pass
 
-        events: List[Dict[str, Any]] = []
-        with mock.patch.object(plato_session, "_open_session_http_request", side_effect=_fake_http):
+            def do_GET(self) -> None:
+                if self.path.endswith("/models"):
+                    body = json.dumps(
+                        {
+                            "object": "list",
+                            "data": [
+                                {
+                                    "id": "qwen4-35b-official",
+                                    "object": "model",
+                                    "model_type": "qwen4_moe",
+                                    "max_model_len": 1048576,
+                                    "reasoning": True,
+                                }
+                            ],
+                        }
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                seen_payloads.append(payload)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                chunks = [
+                    'data: {"id":"c1","object":"chat.completion.chunk","model":"qwen4-35b-official","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"Thinking..."}}]}\n\n',
+                    'data: {"id":"c1","object":"chat.completion.chunk","model":"qwen4-35b-official","choices":[{"index":0,"delta":{"content":"Answer ready."},"finish_reason":"stop"}]}\n\n',
+                    "data: [DONE]\n\n",
+                ]
+                for c in chunks:
+                    self.wfile.write(c.encode("utf-8"))
+                    self.wfile.flush()
+
+        httpd = socketserver.TCPServer(("127.0.0.1", 0), _MockOaiHandler)
+        port = httpd.server_address[1]
+        srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        srv_thread.start()
+        self.addCleanup(httpd.shutdown)
+        self.addCleanup(httpd.server_close)
+
+        agent_dir = Path(self.tmp_dir.name) / "omp_agent"
+        agent_dir.mkdir(parents=True, exist_ok=True)
+        with mock.patch.dict(os.environ, {"PI_CODING_AGENT_DIR": str(agent_dir)}, clear=False):
+            sess = plato_session.PlatoSession(
+                model_alias="qwen4-35b-official",
+                gpu_tier="H100",
+                access_mode="full-access",
+                workspace_dir=self.ws_dir,
+                endpoint_url=f"http://127.0.0.1:{port}/v1",
+                auto_attach_warm=False,
+                no_colab=True,
+            )
+            events: List[Dict[str, Any]] = []
             res = sess.run_turn(
                 "Explain Qwen4 hybrid attention.",
                 stream_callback=events.append,
@@ -759,12 +807,13 @@ class TestSessionQwen4LifecycleAndOmpContext(unittest.TestCase):
                 use_cache=False,
             )
 
-        self.assertTrue(res["ok"])
+        self.assertTrue(res["ok"], res.get("error"))
         self.assertEqual(res["response"], "Answer ready.")
         self.assertEqual(res["reasoning_content"], "Thinking...")
-        self.assertEqual(seen_payloads[0]["chat_template_kwargs"]["enable_thinking"], True)
-        self.assertTrue(any(ev.get("type") == "reasoning_delta" and ev.get("content") == "Thinking..." for ev in events))
-        self.assertTrue(any(ev.get("type") == "token_delta" and ev.get("content") == "Answer ready." for ev in events))
+        self.assertGreaterEqual(len(seen_payloads), 1)
+        self.assertEqual(seen_payloads[0].get("chat_template_kwargs", {}).get("enable_thinking"), True)
+        self.assertTrue(any(ev.get("type") == "reasoning_delta" and "Thinking..." in str(ev.get("content")) for ev in events))
+        self.assertTrue(any(ev.get("type") == "token_delta" and "Answer ready." in str(ev.get("content")) for ev in events))
 
     def test_omp_adapter_propagates_1m_context_and_qwen4_compat(self) -> None:
         reg = omp_qwen_adapter.resolve_omp_model_registration(

@@ -1040,13 +1040,14 @@ def prompt_startup_model_and_access(
     # Stage 2: Access & Workflow Mode Selector
     output_fn("\nSelect initial workflow & local filesystem access mode (switch anytime with `/plan` or `/build`):")
     access_display_options = [
-        ("confirm-writes", "Build Mode: inspect freely, prompt before writing/editing files"),
+        ("confirm-writes", "Build Mode: inspect freely, prompt before writing/editing files or running shell commands"),
+        ("workspace-write", "Workspace-Write: auto-approve file edits/writes, prompt before shell/exec commands"),
         ("read-only", "Plan Mode: strict investigation only, all mutating tools disabled"),
         ("full-access", "Build Mode YOLO: execute workspace writes/commands without prompt"),
     ]
 
     for idx, (mode, desc) in enumerate(access_display_options, start=1):
-        marker = " (default)" if (mode == default_access or (mode == "confirm-writes" and default_access == "workspace-write")) else ""
+        marker = " (default)" if mode == default_access else ""
         output_fn(f"  [{idx}] {b_cyan(mode):<25} ({desc}){marker}")
 
     try:
@@ -1483,6 +1484,103 @@ def render_compact_top_left_welcome(session: Any) -> str:
     )
 
 
+def build_interactive_omp_approval_handler(
+    read_line: Callable[[str], str],
+    output_fn: Callable[[str], None] = print,
+    *,
+    on_before_prompt: Optional[Callable[[], None]] = None,
+) -> Callable[[Dict[str, Any]], Dict[str, Any]]:
+    """
+    Creates an interactive terminal approval handler for `omp --mode rpc` `extension_ui_request` frames
+    (`select` and `confirm`), supporting `y` (approve once), `a` (approve for this session when offered),
+    `n` / empty Enter / EOF (deny), and `Ctrl-C` (graceful turn cancellation) per Spec 009 §3.3.
+    """
+    from scripts.omp_qwen_adapter import classify_omp_select_options
+
+    def _handler(req: Dict[str, Any]) -> Dict[str, Any]:
+        if on_before_prompt is not None:
+            on_before_prompt()
+
+        method = str(req.get("method") or "")
+        if method == "select":
+            title = str(req.get("title") or "Approve tool call").strip()
+            options = [str(o) for o in (req.get("options") or []) if str(o).strip()]
+            classified = classify_omp_select_options(options)
+            approve_once = classified["approve_once"]
+            approve_session = classified["approve_session"]
+            deny_opt = classified["deny"]
+
+            output_fn(f"\n{b_yellow('[platodoom approval required]')}")
+            if title:
+                for line in title.splitlines():
+                    output_fn(f"  {line}")
+
+            if approve_session:
+                prompt_str = (
+                    f"{b_yellow('[approve]')} "
+                    f"[y={approve_once or 'Approve'} / a={approve_session} / n={deny_opt or 'Deny'}] (Enter=Deny): "
+                )
+            else:
+                prompt_str = (
+                    f"{b_yellow('[approve]')} "
+                    f"[y={approve_once or 'Approve'} / n={deny_opt or 'Deny'}] (Enter=Deny): "
+                )
+
+            try:
+                raw_ans = read_line(prompt_str)
+            except EOFError:
+                return {"value": deny_opt} if deny_opt else {"cancelled": True}
+
+            if raw_ans is None:
+                return {"value": deny_opt} if deny_opt else {"cancelled": True}
+            if "\x03" in raw_ans:
+                raise KeyboardInterrupt
+            if "\x04" in raw_ans:
+                return {"value": deny_opt} if deny_opt else {"cancelled": True}
+
+            cleaned = raw_ans.strip()
+            low = cleaned.lower()
+            if not cleaned or low in ("n", "no", "deny", "reject", "cancel"):
+                return {"value": deny_opt} if deny_opt else {"cancelled": True}
+            if low in ("y", "yes", "approve"):
+                return {"value": approve_once} if approve_once else {"cancelled": True}
+            if low in ("a", "always"):
+                chosen = approve_session or approve_once
+                return {"value": chosen} if chosen else {"cancelled": True}
+            if cleaned in options:
+                return {"value": cleaned}
+            if cleaned.isdigit():
+                idx = int(cleaned) - 1
+                if 0 <= idx < len(options):
+                    return {"value": options[idx]}
+            return {"value": deny_opt} if deny_opt else {"cancelled": True}
+
+        if method == "confirm":
+            title = str(req.get("title") or "").strip()
+            message = str(req.get("message") or "").strip()
+            output_fn(f"\n{b_yellow('[platodoom confirm]')}")
+            if title:
+                output_fn(f"  {title}")
+            if message:
+                for line in message.splitlines():
+                    output_fn(f"  {line}")
+            try:
+                raw_ans = read_line(f"{b_yellow('[confirm]')} [y/N]: ")
+            except EOFError:
+                return {"confirmed": False}
+            if raw_ans is None:
+                return {"confirmed": False}
+            if "\x03" in raw_ans:
+                raise KeyboardInterrupt
+            if "\x04" in raw_ans:
+                return {"confirmed": False}
+            return {"confirmed": raw_ans.strip().lower() in ("y", "yes")}
+
+        return {"cancelled": True}
+
+    return _handler
+
+
 def run_interactive_repl(
     session: PlatoSession,
     input_fn: Optional[Callable[[str], str]] = None,
@@ -1649,13 +1747,18 @@ def run_interactive_repl(
             elif ev_type == "tool_result":
                 t_name = event_or_delta.get("name", "unknown")
                 t_out = str(event_or_delta.get("output") or "")
+                is_err = bool(event_or_delta.get("is_error", False))
                 if "PERMISSION_DENIED_READ_ONLY" in t_out:
                     output_fn(format_permission_denied_banner(tool_name=t_name, target="", command=None, workflow_mode=session.workflow_mode))
                 else:
                     lines_count = len(t_out.splitlines())
                     chars_count = len(t_out)
                     summary = f"{lines_count} lines returned ({chars_count:,} chars)"
-                    output_fn(f"  {green(GLYPH_CHECK)} {b_green(f'[result:{t_name}]')} {dim(summary)}")
+                    if is_err:
+                        first_err_line = next((ln.strip() for ln in t_out.splitlines() if ln.strip()), "error")
+                        output_fn(f"  {red(GLYPH_CROSS)} {red(f'[result:{t_name} ERROR]')} {dim(summary)} — {red(first_err_line[:160])}")
+                    else:
+                        output_fn(f"  {green(GLYPH_CHECK)} {b_green(f'[result:{t_name}]')} {dim(summary)}")
 
             elif ev_type == "assistant_text":
                 if stream_state["in_thinking"]:
@@ -1887,42 +1990,67 @@ def run_interactive_repl(
                         output_fn(str(slash_res["output"]))
                     if slash_res.get("exit_repl"):
                         return 0
-                    if slash_res.get("custom_command_prompt"):
-                        stripped = str(slash_res["custom_command_prompt"])
+                    follow_up = slash_res.get("custom_command_prompt") or slash_res.get("follow_up_prompt")
+                    if follow_up:
+                        stripped = str(follow_up)
                     else:
                         continue
 
-            # Execute interactive turn with streaming callback
+            # Execute interactive turn with streaming callback & native omp RPC approval bridge
             stream_state["tokens_streamed"] = 0
             stream_state["in_thinking"] = False
             stream_state["thinking_buffer"].clear()
 
-            def _confirm_operator_action(prompt_msg: str) -> bool:
-                try:
-                    ans = read_line(f"\n{b_yellow('[platodoom confirm]')} {prompt_msg} [y/N]: ")
-                    return str(ans or "").strip().lower() in ("y", "yes")
-                except (EOFError, KeyboardInterrupt):
-                    return False
+            def _flush_thinking_box() -> None:
+                if stream_state["in_thinking"]:
+                    w = get_term_width()
+                    sys.stdout.write(f"\n{dim(f'{BOX_BOTTOM_LEFT}{BOX_HORIZONTAL * (w - 4)}')}\n")
+                    sys.stdout.flush()
+                    stream_state["in_thinking"] = False
 
-            eff_confirm_cb = (
-                _confirm_operator_action
-                if str(getattr(session, "access_mode", "confirm-writes")).lower() != "full-access"
+            cur_access = str(getattr(session, "access_mode", "confirm-writes")).lower()
+            cur_wf = str(getattr(session, "workflow_mode", "build")).lower()
+            needs_interactive_approval = (
+                cur_wf != "plan"
+                and cur_access in ("confirm-writes", "workspace-write")
+            )
+            eff_approval_handler = (
+                build_interactive_omp_approval_handler(
+                    read_line=read_line,
+                    output_fn=output_fn,
+                    on_before_prompt=_flush_thinking_box,
+                )
+                if needs_interactive_approval
                 else None
             )
 
             try:
-                turn_res = session.run_turn(
-                    user_prompt=stripped,
-                    interactive_confirm_fn=eff_confirm_cb,
-                    stream_callback=_stream_printer,
-                )
-                if stream_state["in_thinking"]:
-                    w = get_term_width()
-                    sys.stdout.write(f"\n{dim(f'{BOX_BOTTOM_LEFT}{BOX_HORIZONTAL * (w - 4)}')}\n\n")
-                    sys.stdout.flush()
-                    stream_state["in_thinking"] = False
-                # If nothing was streamed (e.g. non-streaming endpoint or error), print output
-                if not turn_res.get("ok", True) and turn_res.get("error"):
+                turn_kwargs: Dict[str, Any] = {
+                    "user_prompt": stripped,
+                    "stream_callback": _stream_printer,
+                }
+                if eff_approval_handler is not None:
+                    try:
+                        run_sig = inspect.signature(session.run_turn)
+                        accepts_approval_handler = (
+                            "approval_handler" in run_sig.parameters
+                            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in run_sig.parameters.values())
+                        )
+                    except (ValueError, TypeError):
+                        accepts_approval_handler = True
+                    if accepts_approval_handler:
+                        turn_kwargs["approval_handler"] = eff_approval_handler
+                    else:
+                        turn_kwargs["interactive_confirm_fn"] = lambda msg: bool(
+                            eff_approval_handler({"method": "confirm", "title": msg, "message": ""}).get("confirmed")
+                        )
+
+                turn_res = session.run_turn(**turn_kwargs)
+                _flush_thinking_box()
+                # If nothing was streamed (e.g. non-streaming endpoint, cancellation, or error), print output
+                if turn_res.get("cancelled"):
+                    output_fn(dim("\n[platodoom] Turn cancelled. Returning to REPL prompt."))
+                elif not turn_res.get("ok", True) and turn_res.get("error"):
                     output_fn(red(f"\n[platodoom error] {turn_res['error']}"))
                 elif stream_state["tokens_streamed"] == 0:
                     if turn_res.get("response"):
@@ -1932,7 +2060,11 @@ def run_interactive_repl(
                 else:
                     sys.stdout.write("\n")
                     sys.stdout.flush()
+            except KeyboardInterrupt:
+                _flush_thinking_box()
+                output_fn(dim("\n[platodoom] Turn cancelled. Returning to REPL prompt."))
             except Exception as exc:
+                _flush_thinking_box()
                 output_fn(red(f"\n[platodoom error] {exc}"))
 
         return 0

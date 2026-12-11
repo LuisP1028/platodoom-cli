@@ -1089,15 +1089,27 @@ def main(argv: Optional[List[str]] = None) -> int:
     # One-shot command execution (always releases its lease on completion without terminating warm GPUs)
     if args.prompt is not None:
         try:
-            if args.prompt.strip().startswith("/"):
-                slash_res = session.handle_slash_command(args.prompt.strip())
-                if args.json:
-                    print(json.dumps(slash_res, indent=2))
-                else:
-                    print(str(slash_res.get("output") or json.dumps(slash_res)))
-                return 0 if slash_res.get("ok", True) else 1
+            prompt_to_execute = args.prompt
+            if prompt_to_execute.strip().startswith("/"):
+                slash_res = session.handle_slash_command(prompt_to_execute.strip())
+                follow_up = slash_res.get("custom_command_prompt") or slash_res.get("follow_up_prompt")
+                if not follow_up:
+                    if args.json:
+                        print(json.dumps(slash_res, indent=2))
+                    else:
+                        print(str(slash_res.get("output") or json.dumps(slash_res)))
+                    return 0 if slash_res.get("ok", True) else 1
+                if not args.json and slash_res.get("output"):
+                    print(str(slash_res["output"]), file=sys.stderr)
+                prompt_to_execute = str(follow_up)
 
             stream_state = {"tokens": 0, "in_reasoning": False}
+
+            def _flush_cli_reasoning() -> None:
+                if not args.json and stream_state["in_reasoning"]:
+                    sys.stdout.write("\n")
+                    sys.stdout.flush()
+                    stream_state["in_reasoning"] = False
 
             def _cli_stream_cb(event_or_delta: Any) -> None:
                 if isinstance(event_or_delta, str):
@@ -1150,6 +1162,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 elif ev_type == "tool_result":
                     t_name = event_or_delta.get("name", "unknown")
                     t_out = str(event_or_delta.get("output") or "")
+                    is_err = bool(event_or_delta.get("is_error", False))
                     if "PERMISSION_DENIED_READ_ONLY" in t_out:
                         from platodoom.repl import format_permission_denied_banner
 
@@ -1158,30 +1171,55 @@ def main(argv: Optional[List[str]] = None) -> int:
                     else:
                         lines_count = len(t_out.splitlines())
                         chars_count = len(t_out)
-                        sys.stdout.write(f"  ✔ [result:{t_name}] {lines_count} lines ({chars_count:,} chars)\n")
+                        if is_err:
+                            first_err = next((ln.strip() for ln in t_out.splitlines() if ln.strip()), "error")
+                            sys.stdout.write(f"  ✖ [result:{t_name} ERROR] {lines_count} lines ({chars_count:,} chars) — {first_err[:160]}\n")
+                        else:
+                            sys.stdout.write(f"  ✔ [result:{t_name}] {lines_count} lines ({chars_count:,} chars)\n")
                         sys.stdout.flush()
 
+            oneshot_approval_handler = None
+            can_prompt_tty = (
+                bool(sys.stdin.isatty())
+                and not args.non_interactive
+                and not args.json
+                and getattr(session, "workflow_mode", "build") != "plan"
+                and getattr(session, "access_mode", "confirm-writes") in ("confirm-writes", "workspace-write")
+            )
+            if can_prompt_tty:
+                from platodoom.repl import build_interactive_omp_approval_handler
+
+                oneshot_approval_handler = build_interactive_omp_approval_handler(
+                    read_line=input,
+                    output_fn=lambda msg: print(msg, file=sys.stderr, flush=True),
+                    on_before_prompt=_flush_cli_reasoning,
+                )
+
             turn_res = session.run_turn(
-                user_prompt=args.prompt,
+                user_prompt=prompt_to_execute,
                 stream_callback=_cli_stream_cb,
                 use_cache=False if args.no_cache else None,
                 force_refresh=bool(args.force_refresh),
+                approval_handler=oneshot_approval_handler,
             )
-            if not args.json and stream_state["in_reasoning"]:
-                sys.stdout.write("\n")
-                sys.stdout.flush()
-                stream_state["in_reasoning"] = False
+            _flush_cli_reasoning()
             if args.json:
                 print(json.dumps(turn_res, indent=2))
             else:
-                if not turn_res.get("ok", True) and turn_res.get("error"):
+                if turn_res.get("cancelled"):
+                    print("[platodoom] Turn cancelled.", file=sys.stderr)
+                elif not turn_res.get("ok", True) and turn_res.get("error"):
                     print(str(turn_res["error"]), file=sys.stderr)
                 elif stream_state["tokens"] == 0:
                     print(str(turn_res.get("response") or turn_res.get("output") or ""))
                 else:
                     sys.stdout.write("\n")
                     sys.stdout.flush()
-            return 0 if turn_res.get("ok", True) else 1
+            if turn_res.get("cancelled"):
+                return 130
+            if turn_res.get("ok", True):
+                return 0
+            return int(turn_res.get("exit_code") or 1)
         finally:
             try:
                 if callable(getattr(session, "release_lease", None)):
