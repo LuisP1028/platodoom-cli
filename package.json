@@ -18,6 +18,7 @@
     "platodoom/",
     "curation/",
     "channels/",
+    "styles/",
     "scripts/",
     "server/",
     "notebooks/MiniMax_H3_Character_Swap.ipynb",

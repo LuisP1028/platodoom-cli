@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import random
 import re
 import secrets
 import shutil
@@ -21,6 +22,7 @@ import tempfile
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
+import platodoom.channels as _channels
 from platodoom.channels import (
     ASSET_SUBFOLDER_TO_KIND,
     CANNED_SOUNDSCAPE_SPEECH_SUFFIX,
@@ -224,7 +226,7 @@ def probe_warm_qwen_endpoint(
         disc = discover_warm_colab_endpoints(
             repo_dir=Path.cwd(),
             target_model="qwen3.8-27b",
-            probe_timeout_sec=min(0.8, max(0.15, float(timeout_sec))),
+            probe_timeout_sec=min(5.0, max(0.15, float(timeout_sec))),
             env=eff_env,
             allow_leased_switch=False,
         )
@@ -1078,7 +1080,7 @@ def _build_episode_compiler_prompt(
     include_system_prompt: bool = True,
 ) -> str:
     cid = str(channel_manifest.get("channel_id") or KNIGHTCORE_CHANNEL_ID)
-    aesthetics_md = load_channel_aesthetics_markdown(cid, channel_manifest=channel_manifest)
+    theatrics_md = _channels.load_channel_theatrics_markdown(cid, channel_manifest=channel_manifest)
     dialogue_mode, music_mode, episode_mode = _extract_channel_toggles(channel_manifest)
 
     planned_voice_items: List[Mapping[str, Any]] = []
@@ -1168,8 +1170,8 @@ def _build_episode_compiler_prompt(
 
     return f"""{sys_prefix}{dialogue_block}Channel: `{cid}` (Mode: {episode_mode})
 
-Channel Aesthetics (channels/{cid}/aesthetics.md):
-{aesthetics_md}
+Channel Theatrics (channels/{cid}/theatrics.md):
+{theatrics_md}
 
 {clips_section}
 {global_refs_section}
@@ -1193,7 +1195,7 @@ def _build_reroll_compiler_prompt(
     include_system_prompt: bool = True,
 ) -> str:
     cid = str(channel_manifest.get("channel_id") or draft.get("channel_id") or KNIGHTCORE_CHANNEL_ID)
-    aesthetics_md = load_channel_aesthetics_markdown(cid, channel_manifest=channel_manifest)
+    theatrics_md = _channels.load_channel_theatrics_markdown(cid, channel_manifest=channel_manifest)
     dialogue_mode, music_mode, episode_mode = _extract_channel_toggles(channel_manifest, draft)
 
     target_prev = None
@@ -1260,12 +1262,12 @@ def _build_reroll_compiler_prompt(
 
     return f"""{sys_prefix}{dialogue_block}Re-rolling Clip {target_clip_index} of `{cid}` (Mode: {episode_mode}).
 
-Channel Aesthetics (channels/{cid}/aesthetics.md):
-{aesthetics_md}
+Channel Theatrics (channels/{cid}/theatrics.md):
+{theatrics_md}
 
 Clip {target_clip_index} ({prev_frames}f / {clip_duration_for_frames(prev_frames):.2f}s @ {CLIP_FPS}fps):
 - Scenario / Premise: {scenario_text}
-{cam_line}- Direction: {instruction or 'Write fresh `summary`, `detailed_description` (starting directly with `[Shot 1]`), and `overall_soundscape` in plain script language matching the Camera Style and aesthetics.md.'}
+{cam_line}- Direction: {instruction or 'Write fresh `summary`, `detailed_description` (starting directly with `[Shot 1]`), and `overall_soundscape` in plain script language matching the Camera Style and theatrics.md.'}
 - Attached References:
 {chr(10).join(ref_lines)}{voice_block}
 
@@ -1682,13 +1684,15 @@ def _build_clip_ref2va_prompt(
     dialogue_mode: str,
     music_mode: str,
     prune_unused_voices: bool = True,
+    style_spec: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[str, str, str, int, List[Dict[str, Any]]]:
     """
     Step 4: Deterministically assembles the canonical 6-section MiniMax-H3 `Ref2VA` prompt
     (`subject_definitions:`, `summary:`, `retention_analysis:`, `detailed_description:`,
     `overall_soundscape:`, `non_diegetic_music:`) from the LLM's structured creative fields
     (`summary`, `detailed_description`, `overall_soundscape`), visual `<Picture 1..K>` /
-    `<Subject 1..K>` references, and optional standalone `<Audio 1..M>` voice references.
+    `<Subject 1..K>` references, optional standalone `<Audio 1..M>` voice references, and
+    optional `style_spec` (`style_opening`, `person_retention_marker`).
     """
     raw_prompt = str(rc.get("prompt") or "").strip()
     raw_desc = str(rc.get("detailed_description") or "").strip()
@@ -1696,7 +1700,22 @@ def _build_clip_ref2va_prompt(
     raw_soundscape = str(rc.get("overall_soundscape") or rc.get("sfx_notes") or "").strip()
     raw_music = str(rc.get("non_diegetic_music") or "N/A").strip() or "N/A"
     wf = str((render_profile or {}).get("workflow_mode") or "").strip().lower()
-    use_realism = False if wf in ("draft_turbo_8step", "draft_turbo_4step") else bool((render_profile or {}).get("use_realism_lora", True))
+    rp_id = str((render_profile or {}).get("profile_id") or "").strip().lower()
+    use_realism = (
+        False
+        if (wf in ("draft_turbo_8step", "draft_turbo_4step", "final_30step_base") or rp_id in ("turbo_8step", "base_30step"))
+        else bool((render_profile or {}).get("use_realism_lora", True))
+    )
+    style_opening = (
+        str(style_spec.get("style_opening") or "").strip()
+        if isinstance(style_spec, Mapping)
+        else ""
+    )
+    person_retention_marker = (
+        str(style_spec.get("person_retention_marker") or "fully_preserved").strip()
+        if isinstance(style_spec, Mapping)
+        else "fully_preserved"
+    ) or "fully_preserved"
     norm_voices = normalize_voice_references(voice_refs, visual_references=refs) if voice_refs else []
     eff_dialogue_mode = "dialogue_allowed" if norm_voices else dialogue_mode
 
@@ -1706,6 +1725,13 @@ def _build_clip_ref2va_prompt(
         if not use_realism:
             for k in list(sec.keys()):
                 sec[k] = re.sub(r"\br34l1sm\b[\.,:\s]*", "", sec[k], flags=re.IGNORECASE).strip()
+        if style_opening:
+            desc_cur = sec.get("detailed_description") or ""
+            if style_opening.rstrip(".").lower() not in desc_cur.lower():
+                if "[Shot 1]" in desc_cur:
+                    sec["detailed_description"] = desc_cur.replace("[Shot 1]", f"{style_opening} [Shot 1]", 1)
+                else:
+                    sec["detailed_description"] = f"{style_opening} {desc_cur}".strip()
         if str(music_mode or "external_bed_only").strip().lower() == "external_bed_only":
             sec["non_diegetic_music"] = "N/A"
         if eff_dialogue_mode == "non_verbal_only" and not norm_voices:
@@ -1798,6 +1824,8 @@ def _build_clip_ref2va_prompt(
         render_profile=render_profile,
         music_mode=music_mode,
         non_diegetic_music=raw_music,
+        style_opening=style_opening,
+        person_retention_marker=person_retention_marker,
     )
     validated_sec = validate_ref2va_prompt(
         assembled,
@@ -1836,6 +1864,9 @@ def _validate_and_hydrate_compiled_clips(
     clip_camera_styles: Optional[Sequence[Mapping[str, Any]]] = None,
     clip_refs_plan: Optional[Sequence[Sequence[Mapping[str, Any]]]] = None,
     clip_voices_plan: Optional[Sequence[Sequence[Mapping[str, Any]]]] = None,
+    clip_styles: Optional[Sequence[Mapping[str, Any]]] = None,
+    clip_provenance: Optional[Sequence[Mapping[str, Any]]] = None,
+    extra_telemetry: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Validates raw compiler JSON output, compacts per-clip `1..K` visual references and `0..3`
@@ -1941,6 +1972,17 @@ def _validate_and_hydrate_compiled_clips(
             planned_clip_voices = []
             prune_flag = False
 
+        c_style = (
+            clip_styles[idx - 1]
+            if (clip_styles and idx - 1 < len(clip_styles) and isinstance(clip_styles[idx - 1], Mapping))
+            else None
+        )
+        c_prov = (
+            clip_provenance[idx - 1]
+            if (clip_provenance and idx - 1 < len(clip_provenance) and isinstance(clip_provenance[idx - 1], Mapping))
+            else None
+        )
+
         prompt_text, soundscape_out, spoken, words, active_voice_refs = _build_clip_ref2va_prompt(
             rc,
             refs=refs,
@@ -1952,6 +1994,7 @@ def _validate_and_hydrate_compiled_clips(
             dialogue_mode=dialogue_mode,
             music_mode=music_mode,
             prune_unused_voices=prune_flag,
+            style_spec=c_style,
         )
         if active_voice_refs:
             any_voices_used = True
@@ -2002,6 +2045,27 @@ def _validate_and_hydrate_compiled_clips(
         if c_cam_style:
             clip_entry["camera_style_id"] = str(c_cam_style.get("id") or "")
             clip_entry["camera_style_label"] = str(c_cam_style.get("label") or "")
+        if c_style:
+            clip_entry["style_id"] = str(c_style.get("id") or "")
+            clip_entry["style_label"] = str(c_style.get("label") or "")
+            clip_entry["style_opening"] = str(c_style.get("style_opening") or "")
+            clip_entry["person_retention_marker"] = str(c_style.get("person_retention_marker") or "fully_preserved")
+        if c_prov:
+            for pk in (
+                "action_source",
+                "source_seed_id",
+                "action_tag",
+                "location_source",
+                "source_location_id",
+                "location_tag",
+                "location_locked_by_set_ref",
+                "resolved_render_profile",
+                "writer_backend",
+                "action_writer_latency_ms",
+                "location_writer_latency_ms",
+            ):
+                if pk in c_prov:
+                    clip_entry[pk] = c_prov[pk]
         hydrated_clips.append(clip_entry)
 
     manifest_items = list(used_items_by_key.values()) if used_items_by_key else []
@@ -2047,6 +2111,7 @@ def _validate_and_hydrate_compiled_clips(
             "backend": backend,
             "latency_ms": round(float(latency_ms), 2),
             "reroll_history": [],
+            **(dict(extra_telemetry) if isinstance(extra_telemetry, Mapping) else {}),
         },
     }
     return validate_episode_manifest(manifest, strict_profile=True)
@@ -2249,6 +2314,9 @@ def _compile_via_warm_qwen(
     *,
     prompt: str,
     craft_question: str = "",
+    system_prompt: str = MINIMAX_H3_REF2VA_SYSTEM_PROMPT,
+    timeout_sec: float = 55.0,
+    probe_timeout_sec: float = 5.0,
     env: Optional[Mapping[str, str]] = None,
     qwen_client_fn: Optional[Callable[..., Any]] = None,
     mcp_call_fn: Optional[Callable[..., Any]] = None,
@@ -2257,7 +2325,8 @@ def _compile_via_warm_qwen(
     t0 = time.perf_counter()
     eff_env = dict(env) if env is not None else dict(os.environ)
 
-    warm = probe_warm_qwen_endpoint(env=eff_env, timeout_sec=0.65) if qwen_client_fn is None else {
+    eff_probe_timeout = min(5.0, max(0.25, float(probe_timeout_sec or 5.0)))
+    warm = probe_warm_qwen_endpoint(env=eff_env, timeout_sec=eff_probe_timeout) if qwen_client_fn is None else {
         "endpoint_url": "http://127.0.0.1:8000/v1",
         "bearer_token": "EMPTY",
         "model_alias": "qwen3.8-27b",
@@ -2288,7 +2357,7 @@ def _compile_via_warm_qwen(
         messages = [
             {
                 "role": "system",
-                "content": MINIMAX_H3_REF2VA_SYSTEM_PROMPT,
+                "content": str(system_prompt or MINIMAX_H3_REF2VA_SYSTEM_PROMPT),
             },
             {"role": "user", "content": prompt},
         ]
@@ -2304,7 +2373,7 @@ def _compile_via_warm_qwen(
             client = ColabClient(
                 base_url=endpoint_url,
                 api_key=str(warm.get("bearer_token") or "EMPTY"),
-                timeout=40,
+                timeout=max(5, int(round(float(timeout_sec or 55.0)))),
                 max_retries=1,
             )
             resp = client.chat_completion(
@@ -2390,24 +2459,19 @@ def compile_episode_prompts(
         )
 
     raw_rp = request.get("render_profile")
-    if isinstance(raw_rp, Mapping):
-        render_profile = resolve_render_profile(
-            profile_id=raw_rp.get("profile_id") or raw_rp.get("render_profile_id"),
-            workflow_mode=raw_rp.get("workflow_mode"),
-            use_realism_lora=raw_rp.get("use_realism_lora"),
-            realism_lora_strength=raw_rp.get("realism_lora_strength"),
-            strict=True,
-        )
-    elif isinstance(raw_rp, str) and raw_rp.strip():
-        render_profile = resolve_render_profile(raw_rp.strip(), strict=True)
-    else:
-        render_profile = get_sticky_render_profile(cid, env=env)
+    req_style_id = str(request.get("style_id") or "").strip() or None
+    auto_profile = bool(request.get("auto_profile", False)) or (
+        isinstance(raw_rp, str) and raw_rp.strip().lower() == "auto"
+    )
+    if raw_rp is None and req_style_id and req_style_id.lower() != "photorealistic":
+        auto_profile = True
 
     eff_manifest = (
         dict(channel_manifest)
         if isinstance(channel_manifest, Mapping)
         else build_default_channel_manifest(cid, env=env)
     )
+    prefs = get_channel_preferences(cid, env=env)
     dialogue_mode, music_mode, episode_mode = _extract_channel_toggles(eff_manifest, request)
     eff_manifest["dialogue_mode"] = dialogue_mode
     eff_manifest["music_mode"] = music_mode
@@ -2425,40 +2489,18 @@ def compile_episode_prompts(
         multi_scenario = not bool(premise)
 
     fast_cuts = bool(request.get("fast_cuts", False)) or multi_scenario
-    clip_seeds: Optional[List[Dict[str, Any]]] = None
+    pre_clip_seeds: Optional[List[Dict[str, Any]]] = None
     if isinstance(raw_clip_seeds, list) and len(raw_clip_seeds) > 0:
-        clip_seeds = [
+        pre_clip_seeds = [
             dict(s) if isinstance(s, Mapping) else {"id": f"seed_{i + 1}", "text": str(s)}
             for i, s in enumerate(raw_clip_seeds)
         ]
-    elif multi_scenario:
-        sb = eff_manifest.get("seed_bank")
-        if isinstance(sb, list) and len(sb) > 0:
-            clip_seeds = draw_distinct_seeds(sb, clip_count)
-        elif explicit_multi is True:
-            clip_seeds = draw_distinct_seeds(sb or [], clip_count)
-    elif not premise:
-        sb = eff_manifest.get("seed_bank")
-        if isinstance(sb, list) and len(sb) > 0:
-            drawn = draw_random_seed(sb)
-            premise = str(drawn["seed"]["text"]).strip()
 
-    if clip_seeds:
-        full_joined = " | ".join(
-            f"[{i + 1}] {s.get('id', f'seed_{i + 1}')}: {str(s.get('text', '')).strip()}"
-            for i, s in enumerate(clip_seeds)
-        )
-        if not premise or explicit_multi is True:
-            premise = full_joined
-
-    raw_cam_bank = eff_manifest.get("camera_styles")
-    if not isinstance(raw_cam_bank, list) or not raw_cam_bank:
-        raw_cam_bank = get_default_knightcore_camera_styles()
-    clip_camera_styles = draw_distinct_camera_styles(raw_cam_bank or [], clip_count)
-
+    # Pre-assign per-clip visual & voice refs BEFORE Stage 0 so Stage 0 knows exact
+    # `<Subject 1..K>` slot counts and whether any clip is `Set`-locked (`location_locked_by_set_ref`).
     clip_refs_plan = _preassign_clip_references(
         clip_count=clip_count,
-        clip_seeds=clip_seeds,
+        clip_seeds=pre_clip_seeds,
         premise=premise,
         subjects=subjects,
         items=items,
@@ -2466,7 +2508,7 @@ def compile_episode_prompts(
     )
     clip_voices_plan = _preassign_clip_voice_references(
         clip_count=clip_count,
-        clip_seeds=clip_seeds,
+        clip_seeds=pre_clip_seeds,
         premise=premise,
         voices=voices,
         clip_refs_plan=clip_refs_plan,
@@ -2474,6 +2516,159 @@ def compile_episode_prompts(
     if any(bool(cv) for cv in clip_voices_plan) and dialogue_mode == "non_verbal_only":
         dialogue_mode = "dialogue_allowed"
         eff_manifest["dialogue_mode"] = dialogue_mode
+
+    # -----------------------------------------------------------------------
+    # Order A Upstream Pipeline: Stage 0 -> Stage 1 (Action) -> Stage 2 (Location)
+    # -----------------------------------------------------------------------
+    from platodoom.channel_writers import (
+        combine_action_and_location,
+        run_stage0_draw,
+        run_stage1_action_writer,
+        run_stage2_location_writer,
+    )
+
+    rng_seed_val = request.get("rng_seed")
+    rng = random.Random(int(rng_seed_val)) if rng_seed_val is not None else None
+    repo_dir = request.get("repo_dir")
+    genai_client_fn = request.get("genai_client_fn") if callable(request.get("genai_client_fn")) else None
+    req_config = request.get("config") if isinstance(request.get("config"), Mapping) else None
+
+    stage0 = run_stage0_draw(
+        channel_id=cid,
+        channel_manifest=eff_manifest,
+        preferences=prefs,
+        clip_count=clip_count,
+        render_profile_req=raw_rp,
+        auto_profile=auto_profile,
+        requested_style_id=req_style_id,
+        same_style_per_episode=bool(request.get("same_style_per_episode", False)),
+        camera_styles_bank=eff_manifest.get("camera_styles"),
+        requested_camera_style_id=request.get("camera_style_id"),
+        clip_refs_plan=clip_refs_plan,
+        clip_voices_plan=clip_voices_plan,
+        dialogue_mode=dialogue_mode,
+        env=env,
+        repo_dir=repo_dir,
+        rng=rng,
+    )
+    render_profile = stage0["render_profile"]
+    clip_styles = stage0["clip_styles"]
+    clip_camera_styles = stage0["clip_camera_styles"]
+
+    req_action_source = str(request.get("action_source") or "").strip().lower() or None
+    req_seed_id = str(request.get("seed_id") or "").strip() or None
+    req_location_source = str(request.get("location_source") or "").strip().lower() or None
+    req_location_id = str(request.get("location_id") or "").strip() or None
+    update_history = bool(request.get("update_history", True))
+
+    seed_bank = (
+        eff_manifest["seed_bank"]
+        if isinstance(eff_manifest.get("seed_bank"), list)
+        else (prefs.get("seed_bank") if isinstance(prefs.get("seed_bank"), list) else [])
+    )
+    locations_bank = (
+        eff_manifest["locations"]
+        if isinstance(eff_manifest.get("locations"), list)
+        else (
+            prefs["locations"]
+            if isinstance(prefs.get("locations"), list)
+            else (_channels.get_default_knightcore_locations() if cid == KNIGHTCORE_CHANNEL_ID else [])
+        )
+    )
+
+    explicit_scenarios: List[Any] = []
+    if pre_clip_seeds:
+        explicit_scenarios = list(pre_clip_seeds)
+        eff_action_source = "explicit"
+    elif premise and req_action_source is None and req_seed_id is None:
+        explicit_scenarios = [premise for _ in range(clip_count)]
+        eff_action_source = "explicit"
+    else:
+        eff_action_source = req_action_source or ("seed_bank" if req_seed_id else str(prefs.get("action_source") or "writer"))
+
+    stage1_res = run_stage1_action_writer(
+        stage0=stage0,
+        clip_count=clip_count,
+        action_source=eff_action_source,
+        seed_id=req_seed_id,
+        explicit_scenarios=explicit_scenarios,
+        seed_bank=seed_bank,
+        dialogue_mode=dialogue_mode,
+        backend=backend,
+        timeout_sec=request.get("writer_timeout_sec"),
+        env=env,
+        config=req_config,
+        agy_runner_fn=agy_runner_fn,
+        qwen_client_fn=qwen_client_fn,
+        genai_client_fn=genai_client_fn,
+        rng=rng,
+    )
+
+    eff_location_source = req_location_source or (
+        "location_bank" if req_location_id else str(prefs.get("location_source") or "writer")
+    )
+    stage2_res = run_stage2_location_writer(
+        stage0=stage0,
+        stage1_result=stage1_res,
+        clip_count=clip_count,
+        location_source=eff_location_source,
+        location_id=req_location_id,
+        locations_bank=locations_bank,
+        backend=backend,
+        timeout_sec=request.get("writer_timeout_sec"),
+        env=env,
+        config=req_config,
+        agy_runner_fn=agy_runner_fn,
+        qwen_client_fn=qwen_client_fn,
+        genai_client_fn=genai_client_fn,
+        rng=rng,
+    )
+
+    stage1_by_idx = {int(c["clip_index"]): c for c in (stage1_res.get("clips") or [])}
+    stage2_by_idx = {int(c["clip_index"]): c for c in (stage2_res.get("clips") or [])}
+    action_latency_ms = round(float(stage1_res.get("latency_ms") or 0.0), 2)
+    location_latency_ms = round(float(stage2_res.get("latency_ms") or 0.0), 2)
+    writer_retries = int(stage1_res.get("retries") or 0) + int(stage2_res.get("retries") or 0)
+
+    clip_seeds: List[Dict[str, Any]] = []
+    clip_provenance: List[Dict[str, Any]] = []
+    for idx in range(1, clip_count + 1):
+        s1 = stage1_by_idx[idx]
+        s2 = stage2_by_idx[idx]
+        combined_scenario = combine_action_and_location(
+            str(s1.get("action_text") or ""),
+            str(s2.get("location_text") or ""),
+            location_locked_by_set_ref=bool(s2.get("location_locked_by_set_ref", False)),
+        )
+        clip_seeds.append(
+            {
+                "id": str(s1.get("source_seed_id") or s1.get("action_tag") or f"clip_{idx}"),
+                "text": combined_scenario,
+            }
+        )
+        clip_provenance.append(
+            {
+                "action_source": str(s1.get("action_source") or eff_action_source),
+                "source_seed_id": s1.get("source_seed_id"),
+                "action_tag": str(s1.get("action_tag") or ""),
+                "location_source": str(s2.get("location_source") or eff_location_source),
+                "source_location_id": s2.get("source_location_id"),
+                "location_tag": str(s2.get("location_tag") or ""),
+                "location_locked_by_set_ref": bool(s2.get("location_locked_by_set_ref", False)),
+                "resolved_render_profile": str(render_profile.get("profile_id") or ""),
+                "writer_backend": backend,
+                "action_writer_latency_ms": action_latency_ms,
+                "location_writer_latency_ms": location_latency_ms,
+            }
+        )
+
+    if clip_seeds:
+        full_joined = " | ".join(
+            f"[{i + 1}] {s.get('id', f'clip_{i + 1}')}: {str(s.get('text', '')).strip()}"
+            for i, s in enumerate(clip_seeds)
+        )
+        if not premise or explicit_multi is True:
+            premise = full_joined
 
     clip_frame_targets = [
         FAST_MONTAGE_NUM_FRAMES[(i - 1) % len(FAST_MONTAGE_NUM_FRAMES)] if fast_cuts else CLIP_NUM_FRAMES
@@ -2532,8 +2727,9 @@ def compile_episode_prompts(
             user_prompt=prompt_text,
             response_schema=EPISODE_COMPILE_JSON_SCHEMA,
             timeout_sec=min(45.0, float(request.get("timeout_sec") or 45.0)),
+            config=req_config,
             env=env,
-            genai_client_fn=request.get("genai_client_fn") if callable(request.get("genai_client_fn")) else None,
+            genai_client_fn=genai_client_fn,
         )
     else:
         raw_payload, elapsed_ms = _compile_via_warm_qwen(
@@ -2544,8 +2740,17 @@ def compile_episode_prompts(
             mcp_call_fn=mcp_probe_fn,
         )
 
+    extra_telemetry: Dict[str, Any] = {
+        "writer_backend": backend,
+        "action_writer_latency_ms": action_latency_ms,
+        "location_writer_latency_ms": location_latency_ms,
+        "resolved_render_profile": str(render_profile.get("profile_id") or ""),
+        "style_ids": [str(st.get("id") or "") for st in clip_styles if isinstance(st, Mapping)],
+        "history_corrupt_warning": stage0.get("history_corrupt_warning"),
+        "writer_retries": writer_retries,
+    }
     req_aspect = request.get("aspect_ratio") or eff_manifest.get("aspect_ratio") or DEFAULT_ASPECT_RATIO
-    return _validate_and_hydrate_compiled_clips(
+    validated_manifest = _validate_and_hydrate_compiled_clips(
         raw_payload,
         subjects=[{k: v for k, v in s.items() if k != "local_path"} for s in subjects],
         sets=[{k: v for k, v in s.items() if k != "local_path"} for s in sets],
@@ -2570,7 +2775,49 @@ def compile_episode_prompts(
         clip_camera_styles=clip_camera_styles,
         clip_refs_plan=clip_refs_plan,
         clip_voices_plan=clip_voices_plan,
+        clip_styles=clip_styles,
+        clip_provenance=clip_provenance,
+        extra_telemetry=extra_telemetry,
     )
+
+    # Post-Stage-3 Atomic Rolling History Commit (ONLY after Stage 3 validation succeeds!)
+    if update_history:
+        now_iso = _utc_now_iso()
+        action_entries: List[Dict[str, Any]] = []
+        location_entries: List[Dict[str, Any]] = []
+        for idx in range(1, clip_count + 1):
+            s1 = stage1_by_idx[idx]
+            s2 = stage2_by_idx[idx]
+            if str(s1.get("action_source") or "") in ("writer", "seed_bank"):
+                action_entries.append(
+                    {
+                        "summary": str(s1.get("action_text") or "")[:450],
+                        "action_tag": str(s1.get("action_tag") or ""),
+                        "props_used": list(s1.get("props_used") or []),
+                        "source": str(s1.get("action_source") or "writer"),
+                        "seed_id": s1.get("source_seed_id"),
+                        "created_at": now_iso,
+                    }
+                )
+            if not bool(s2.get("location_locked_by_set_ref", False)) and str(s2.get("location_source") or "") in ("writer", "location_bank"):
+                location_entries.append(
+                    {
+                        "summary": str(s2.get("location_text") or "")[:350],
+                        "location_tag": str(s2.get("location_tag") or ""),
+                        "source": str(s2.get("location_source") or "writer"),
+                        "location_id": s2.get("source_location_id"),
+                        "created_at": now_iso,
+                    }
+                )
+        if action_entries or location_entries:
+            _channels.append_channel_rolling_history(
+                cid,
+                action_entries=action_entries,
+                location_entries=location_entries,
+                env=env,
+            )
+
+    return validated_manifest
 
 
 def reroll_single_clip(
@@ -2778,6 +3025,16 @@ def reroll_single_clip(
             if isinstance(rc.get("voice_references"), list)
             else copy.deepcopy(existing_clip_voices)
         )
+        existing_style_spec = (
+            {
+                "id": existing_clip.get("style_id"),
+                "label": existing_clip.get("style_label"),
+                "style_opening": existing_clip.get("style_opening"),
+                "person_retention_marker": existing_clip.get("person_retention_marker") or "fully_preserved",
+            }
+            if (existing_clip.get("style_opening") or existing_clip.get("style_id"))
+            else None
+        )
         hydrated_prompt, soundscape_out, spoken, words, active_voices = _build_clip_ref2va_prompt(
             rc,
             refs=refs,
@@ -2789,6 +3046,7 @@ def reroll_single_clip(
             dialogue_mode=dialogue_mode,
             music_mode=music_mode,
             prune_unused_voices=True,
+            style_spec=existing_style_spec,
         )
 
         new_seed = secrets.randbelow(2**31 - 1) + 1
@@ -2821,6 +3079,28 @@ def reroll_single_clip(
             "references": refs,
             "voice_references": active_voices,
         }
+        for pk in (
+            "style_id",
+            "style_label",
+            "style_opening",
+            "person_retention_marker",
+            "action_source",
+            "source_seed_id",
+            "action_tag",
+            "location_source",
+            "source_location_id",
+            "location_tag",
+            "location_locked_by_set_ref",
+            "resolved_render_profile",
+            "writer_backend",
+            "action_writer_latency_ms",
+            "location_writer_latency_ms",
+        ):
+            if pk in existing_clip:
+                new_clip[pk] = existing_clip[pk]
+        if reroll_cam_style:
+            new_clip["camera_style_id"] = str(reroll_cam_style.get("id") or "")
+            new_clip["camera_style_label"] = str(reroll_cam_style.get("label") or "")
         used_backend = backend
 
     # Replace ONLY clips[target_idx - 1], preserving every other clip verbatim!
@@ -2991,16 +3271,24 @@ def compile_single_custom_clip(
     genai_client_fn: Optional[Callable[..., Any]] = None,
     config: Optional[Mapping[str, Any]] = None,
     channel_manifest: Optional[Mapping[str, Any]] = None,
+    action_source: Optional[str] = None,
+    seed_id: Optional[str] = None,
+    location_source: Optional[str] = None,
+    location_id: Optional[str] = None,
+    style_id: Optional[str] = None,
+    auto_profile: bool = False,
+    update_history: bool = True,
+    rng: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
-    Compiles a single completely independent clip for the Seed-Bank-Free Custom Clip Builder:
+    Compiles a single completely independent clip for the Custom Clip Builder or headless
+    single-clip jobs:
       - Enforces MiniMax-H3 caps via `validate_clip_reference_caps` (`1..9` visual, `0..3` voice <= 15s, <= 12 total).
       - Binds visual refs in exact selection order to `<Subject 1..K>` and voice refs to `<Audio 1..M>`.
-      - Zero Seed Bank fallback, zero cross-clip narrative continuity injection, zero `craft-lookup` MCP probing.
-      - Verbatim mode (`verbatim=True`): `<= 200 ms`, 0 LLM calls.
-      - Plain headless `agy` mode (`verbatim=False`): target `<= 25 s`, hard cap `timeout_sec <= 55.0`.
+      - Supports Order A (`Stage 0 -> Stage 1 Action Writer -> Stage 2 Location Writer -> Stage 3 Ref2VA`)
+        when `action_source in ("writer", "seed_bank")` or `seed_id` is supplied, while preserving
+        operator-authored `situation` / `verbatim` text untouched when no writer is requested.
     """
-    _ = repo_dir
     t0 = time.perf_counter()
     eff_env = dict(env) if env is not None else dict(os.environ)
     cid = validate_channel_id(channel_id)
@@ -3010,6 +3298,13 @@ def compile_single_custom_clip(
 
     situation_text = str(situation or "").strip()
     raw_prompt_text = str(raw_prompt or "").strip()
+    req_action_source = str(action_source or "").strip().lower() or None
+    req_seed_id = str(seed_id or "").strip() or None
+    req_location_source = str(location_source or "").strip().lower() or None
+    req_location_id = str(location_id or "").strip() or None
+    req_style_id = str(style_id or "").strip() or None
+    has_writer_or_seed_action = (req_action_source in ("writer", "seed_bank")) or bool(req_seed_id)
+
     if verbatim:
         if not raw_prompt_text and not situation_text:
             raise FilmsValidationError(
@@ -3018,7 +3313,7 @@ def compile_single_custom_clip(
                 status_code=400,
             )
     else:
-        if not situation_text and not raw_prompt_text:
+        if not situation_text and not raw_prompt_text and not has_writer_or_seed_action:
             raise FilmsValidationError(
                 "EMPTY_SITUATION",
                 "Describe this clip's situation in plain English before compiling (or switch to Verbatim mode).",
@@ -3032,20 +3327,6 @@ def compile_single_custom_clip(
         if voice_references
         else []
     )
-
-    # 3. Resolve render profile, toggles, frames, camera style, and seed
-    if isinstance(render_profile, Mapping):
-        resolved_rp = resolve_render_profile(
-            profile_id=render_profile.get("profile_id") or render_profile.get("render_profile_id"),
-            workflow_mode=render_profile.get("workflow_mode"),
-            use_realism_lora=render_profile.get("use_realism_lora"),
-            realism_lora_strength=render_profile.get("realism_lora_strength"),
-            strict=True,
-        )
-    elif isinstance(render_profile, str) and render_profile.strip():
-        resolved_rp = resolve_render_profile(render_profile.strip(), strict=True)
-    else:
-        resolved_rp = get_sticky_render_profile(cid, env=eff_env)
 
     eff_dialogue = str(dialogue_mode or "non_verbal_only").strip().lower()
     if eff_dialogue not in VALID_DIALOGUE_MODES:
@@ -3073,23 +3354,72 @@ def compile_single_custom_clip(
     if not cam_bank:
         cam_bank = get_default_knightcore_camera_styles()
 
-    selected_cam: Optional[Dict[str, Any]] = None
-    req_cam_id = str(camera_style_id or "").strip()
-    if req_cam_id and req_cam_id.lower() != "auto":
-        selected_cam = next((dict(c) for c in cam_bank if isinstance(c, Mapping) and str(c.get("id") or "") == req_cam_id), None)
-    if selected_cam is None and cam_bank:
-        drawn = draw_distinct_camera_styles(cam_bank, 1)
-        selected_cam = drawn[0] if drawn else None
-
     subjects_only = [r for r in bound_refs if r.get("kind") == "person"]
     items_only = [r for r in bound_refs if r.get("kind") in ("prop", "weapon", "vehicle")]
     sets_only = [r for r in bound_refs if r.get("kind") == "set"]
 
-    # 4. Fast Path: Verbatim Mode (<= 200 ms, 0 LLM calls)
+    eff_auto_profile = bool(auto_profile) or (
+        isinstance(render_profile, str) and render_profile.strip().lower() == "auto"
+    )
+    if render_profile is None and req_style_id and req_style_id.lower() != "photorealistic":
+        eff_auto_profile = True
+
+    prefs = get_channel_preferences(cid, config=config, env=eff_env)
+    eff_ch_manifest = (
+        dict(channel_manifest)
+        if isinstance(channel_manifest, Mapping)
+        else build_default_channel_manifest(cid, env=eff_env)
+    )
+
+    # 3. Fast Path: Verbatim Mode (<= 200 ms, 0 LLM calls)
     if verbatim:
+        selected_style_verb: Optional[Dict[str, Any]] = None
+        if req_style_id or eff_auto_profile:
+            from platodoom.channel_writers import run_stage0_draw
+
+            st0_verb = run_stage0_draw(
+                channel_id=cid,
+                channel_manifest=eff_ch_manifest,
+                preferences=prefs,
+                clip_count=1,
+                render_profile_req=render_profile,
+                auto_profile=eff_auto_profile,
+                requested_style_id=req_style_id,
+                camera_styles_bank=cam_bank,
+                requested_camera_style_id=camera_style_id,
+                clip_refs_plan=[bound_refs],
+                clip_voices_plan=[bound_voices],
+                dialogue_mode=eff_dialogue,
+                env=eff_env,
+                repo_dir=repo_dir,
+                rng=rng,
+            )
+            resolved_rp = st0_verb["render_profile"]
+            selected_style_verb = st0_verb["clip_styles"][0] if st0_verb.get("clip_styles") else None
+            selected_cam = st0_verb["clip_camera_styles"][0] if st0_verb.get("clip_camera_styles") else None
+        else:
+            if isinstance(render_profile, Mapping):
+                resolved_rp = resolve_render_profile(
+                    profile_id=render_profile.get("profile_id") or render_profile.get("render_profile_id"),
+                    workflow_mode=render_profile.get("workflow_mode"),
+                    use_realism_lora=render_profile.get("use_realism_lora"),
+                    realism_lora_strength=render_profile.get("realism_lora_strength"),
+                    strict=True,
+                )
+            elif isinstance(render_profile, str) and render_profile.strip():
+                resolved_rp = resolve_render_profile(render_profile.strip(), strict=True)
+            else:
+                resolved_rp = get_sticky_render_profile(cid, env=eff_env)
+            selected_cam = None
+            req_cam_id = str(camera_style_id or "").strip()
+            if req_cam_id and req_cam_id.lower() != "auto":
+                selected_cam = next((dict(c) for c in cam_bank if isinstance(c, Mapping) and str(c.get("id") or "") == req_cam_id), None)
+            if selected_cam is None and cam_bank:
+                drawn = draw_distinct_camera_styles(cam_bank, 1, rng=rng)
+                selected_cam = drawn[0] if drawn else None
+
         verbatim_body = raw_prompt_text or situation_text
         if not is_ref2va_prompt(verbatim_body):
-            # Ensure all bound <Subject 1..K> tokens appear cleanly in detailed_description
             missing_tags = [
                 f"<Subject {slot}>"
                 for slot in range(1, len(bound_refs) + 1)
@@ -3115,6 +3445,7 @@ def compile_single_custom_clip(
             dialogue_mode=eff_dialogue,
             music_mode=eff_music,
             prune_unused_voices=False,
+            style_spec=selected_style_verb,
         )
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         clip_dict: Dict[str, Any] = {
@@ -3133,13 +3464,20 @@ def compile_single_custom_clip(
             "spoken_word_count": words,
             "references": bound_refs,
             "voice_references": active_voices,
+            "resolved_render_profile": str(resolved_rp.get("profile_id") or ""),
         }
         if selected_cam:
             clip_dict["camera_style_id"] = str(selected_cam.get("id") or "")
             clip_dict["camera_style_label"] = str(selected_cam.get("label") or "")
+        if selected_style_verb:
+            clip_dict["style_id"] = str(selected_style_verb.get("id") or "")
+            clip_dict["style_label"] = str(selected_style_verb.get("label") or "")
+            clip_dict["style_opening"] = str(selected_style_verb.get("style_opening") or "")
+            clip_dict["person_retention_marker"] = str(selected_style_verb.get("person_retention_marker") or "fully_preserved")
         return {
             "ok": True,
             "clip": clip_dict,
+            "render_profile": resolved_rp,
             "compile_ms": int(round(elapsed_ms)),
             "latency_ms": elapsed_ms,
             "compiler_backend": "verbatim",
@@ -3149,10 +3487,11 @@ def compile_single_custom_clip(
                 "latency_ms": elapsed_ms,
                 "verbatim": True,
                 "level2_enabled": False,
+                "resolved_render_profile": str(resolved_rp.get("profile_id") or ""),
             },
         }
 
-    # 5. Plain Headless `agy` (or Warm Qwen) Single-Clip Mode (Zero craft-lookup, Zero prior-clip context)
+    # 4. Non-Verbatim Mode: Stage 0 -> Optional Stage 1 & Stage 2 -> Untouched Stage 3 Ref2VA
     backend = str(compiler_backend or "agy-local").strip().lower()
     if backend not in COMPILER_BACKENDS:
         raise FilmsValidationError(
@@ -3161,10 +3500,134 @@ def compile_single_custom_clip(
             status_code=400,
         )
 
-    eff_aesthetics = (
+    from platodoom.channel_writers import (
+        combine_action_and_location,
+        run_stage0_draw,
+        run_stage1_action_writer,
+        run_stage2_location_writer,
+    )
+
+    stage0 = run_stage0_draw(
+        channel_id=cid,
+        channel_manifest=eff_ch_manifest,
+        preferences=prefs,
+        clip_count=1,
+        render_profile_req=render_profile,
+        auto_profile=eff_auto_profile,
+        requested_style_id=req_style_id,
+        camera_styles_bank=cam_bank,
+        requested_camera_style_id=camera_style_id,
+        clip_refs_plan=[bound_refs],
+        clip_voices_plan=[bound_voices],
+        dialogue_mode=eff_dialogue,
+        env=eff_env,
+        repo_dir=repo_dir,
+        rng=rng,
+    )
+    resolved_rp = stage0["render_profile"]
+    selected_style = stage0["clip_styles"][0] if stage0.get("clip_styles") else None
+    selected_cam = stage0["clip_camera_styles"][0] if stage0.get("clip_camera_styles") else None
+
+    seed_bank = (
+        eff_ch_manifest["seed_bank"]
+        if isinstance(eff_ch_manifest.get("seed_bank"), list)
+        else (prefs.get("seed_bank") if isinstance(prefs.get("seed_bank"), list) else [])
+    )
+    locations_bank = (
+        eff_ch_manifest["locations"]
+        if isinstance(eff_ch_manifest.get("locations"), list)
+        else (
+            prefs["locations"]
+            if isinstance(prefs.get("locations"), list)
+            else (_channels.get_default_knightcore_locations() if cid == KNIGHTCORE_CHANNEL_ID else [])
+        )
+    )
+
+    operator_text = situation_text or raw_prompt_text
+    if operator_text and not has_writer_or_seed_action:
+        # Operator explicitly typed a scenario -> preserve verbatim (0 Stage 1 calls);
+        # only invoke Stage 2 if caller explicitly asked for location_source/location_id.
+        stage1_res = run_stage1_action_writer(
+            stage0=stage0,
+            clip_count=1,
+            action_source="explicit",
+            explicit_scenarios=[operator_text],
+            seed_bank=seed_bank,
+            dialogue_mode=eff_dialogue,
+            backend=backend,
+            env=eff_env,
+            config=config,
+            rng=rng,
+        )
+        eff_loc_source = req_location_source or ("location_bank" if req_location_id else "bypass")
+        stage2_res = run_stage2_location_writer(
+            stage0=stage0,
+            stage1_result=stage1_res,
+            clip_count=1,
+            location_source=eff_loc_source,
+            location_id=req_location_id,
+            locations_bank=locations_bank,
+            backend=backend,
+            timeout_sec=min(40.0, float(timeout_sec or 40.0)) if backend == "gemini" else float(timeout_sec or 55.0),
+            env=eff_env,
+            config=config,
+            agy_runner_fn=agy_runner_fn,
+            qwen_client_fn=qwen_client_fn,
+            genai_client_fn=genai_client_fn,
+            rng=rng,
+        )
+    else:
+        eff_act_source = req_action_source or ("seed_bank" if req_seed_id else "writer")
+        stage1_res = run_stage1_action_writer(
+            stage0=stage0,
+            clip_count=1,
+            action_source=eff_act_source,
+            seed_id=req_seed_id,
+            seed_bank=seed_bank,
+            dialogue_mode=eff_dialogue,
+            backend=backend,
+            timeout_sec=None,
+            env=eff_env,
+            config=config,
+            agy_runner_fn=agy_runner_fn,
+            qwen_client_fn=qwen_client_fn,
+            genai_client_fn=genai_client_fn,
+            rng=rng,
+        )
+        eff_loc_source = req_location_source or ("location_bank" if req_location_id else "writer")
+        stage2_res = run_stage2_location_writer(
+            stage0=stage0,
+            stage1_result=stage1_res,
+            clip_count=1,
+            location_source=eff_loc_source,
+            location_id=req_location_id,
+            locations_bank=locations_bank,
+            backend=backend,
+            timeout_sec=None,
+            env=eff_env,
+            config=config,
+            agy_runner_fn=agy_runner_fn,
+            qwen_client_fn=qwen_client_fn,
+            genai_client_fn=genai_client_fn,
+            rng=rng,
+        )
+
+    s1_clip = stage1_res["clips"][0]
+    s2_clip = stage2_res["clips"][0]
+    action_latency_ms = round(float(stage1_res.get("latency_ms") or 0.0), 2)
+    location_latency_ms = round(float(stage2_res.get("latency_ms") or 0.0), 2)
+    writer_retries = int(stage1_res.get("retries") or 0) + int(stage2_res.get("retries") or 0)
+
+    effective_scenario = combine_action_and_location(
+        str(s1_clip.get("action_text") or ""),
+        str(s2_clip.get("location_text") or ""),
+        location_locked_by_set_ref=bool(s2_clip.get("location_locked_by_set_ref", False)),
+    )
+
+    eff_theatrics = (
         str(aesthetic_vibe).strip()
         if aesthetic_vibe is not None and str(aesthetic_vibe).strip()
-        else load_channel_aesthetics_markdown(cid, channel_manifest=channel_manifest)
+        else str(stage0.get("theatrics_markdown") or _channels.load_channel_theatrics_markdown(cid, channel_manifest=eff_ch_manifest, repo_dir=repo_dir))
     )
     ref_lines = [_format_ref_slot_for_llm(slot_i, r) for slot_i, r in enumerate(bound_refs, start=1)]
     voice_block = _build_voice_reference_instructions(bound_voices) if bound_voices else ""
@@ -3186,7 +3649,7 @@ def compile_single_custom_clip(
 
     user_prompt = (
         f"CHANNEL: {cid}\n"
-        f"AESTHETICS (`aesthetics.md`):\n{eff_aesthetics}\n\n"
+        f"THEATRICS (`channels/{cid}/theatrics.md`):\n{eff_theatrics}\n\n"
         f"CLIP SPECIFICATION (INDEPENDENT SINGLE CLIP #{c_idx}):\n"
         f"- Target frames: {c_frames} ({c_dur}s @ {CLIP_FPS}fps)\n"
         f"{cam_line}\n"
@@ -3195,7 +3658,7 @@ def compile_single_custom_clip(
         "ATTACHED VISUAL REFERENCES (EXACT SLOT ORDER — USE EVERY TAG `<Subject 1..K>`):\n"
         + "\n".join(ref_lines)
         + (f"\n\n{voice_block}" if voice_block else "")
-        + f"\n\nSITUATION FOR THIS CLIP:\n{situation_text or raw_prompt_text}\n\n"
+        + f"\n\nSITUATION FOR THIS CLIP:\n{effective_scenario}\n\n"
         "Return strict JSON matching the schema: "
         '{"clip": {"clip_index": '
         f"{c_idx}, \"num_frames\": {c_frames}, \"summary\": \"...\", "
@@ -3262,6 +3725,7 @@ def compile_single_custom_clip(
         dialogue_mode=eff_dialogue,
         music_mode=eff_music,
         prune_unused_voices=False,
+        style_spec=selected_style,
     )
 
     clip_dict = {
@@ -3275,26 +3739,84 @@ def compile_single_custom_clip(
         "fps": CLIP_FPS,
         "seed": c_seed,
         "prompt": hydrated_prompt,
-        "situation": situation_text or raw_prompt_text,
+        "situation": effective_scenario,
         "spoken_dialogue": spoken,
         "spoken_word_count": words,
         "references": bound_refs,
         "voice_references": active_voices,
+        "action_source": str(s1_clip.get("action_source") or ""),
+        "source_seed_id": s1_clip.get("source_seed_id"),
+        "action_tag": str(s1_clip.get("action_tag") or ""),
+        "location_source": str(s2_clip.get("location_source") or ""),
+        "source_location_id": s2_clip.get("source_location_id"),
+        "location_tag": str(s2_clip.get("location_tag") or ""),
+        "location_locked_by_set_ref": bool(s2_clip.get("location_locked_by_set_ref", False)),
+        "resolved_render_profile": str(resolved_rp.get("profile_id") or ""),
+        "writer_backend": backend,
+        "action_writer_latency_ms": action_latency_ms,
+        "location_writer_latency_ms": location_latency_ms,
     }
     if selected_cam:
         clip_dict["camera_style_id"] = str(selected_cam.get("id") or "")
         clip_dict["camera_style_label"] = str(selected_cam.get("label") or "")
+    if selected_style:
+        clip_dict["style_id"] = str(selected_style.get("id") or "")
+        clip_dict["style_label"] = str(selected_style.get("label") or "")
+        clip_dict["style_opening"] = str(selected_style.get("style_opening") or "")
+        clip_dict["person_retention_marker"] = str(selected_style.get("person_retention_marker") or "fully_preserved")
+
+    # Post-Stage-3 Atomic Rolling History Commit (ONLY after Stage 3 validation succeeds!)
+    if update_history:
+        now_iso = _utc_now_iso()
+        act_entries: List[Dict[str, Any]] = []
+        loc_entries: List[Dict[str, Any]] = []
+        if str(s1_clip.get("action_source") or "") in ("writer", "seed_bank"):
+            act_entries.append(
+                {
+                    "summary": str(s1_clip.get("action_text") or "")[:450],
+                    "action_tag": str(s1_clip.get("action_tag") or ""),
+                    "props_used": list(s1_clip.get("props_used") or []),
+                    "source": str(s1_clip.get("action_source") or "writer"),
+                    "seed_id": s1_clip.get("source_seed_id"),
+                    "created_at": now_iso,
+                }
+            )
+        if not bool(s2_clip.get("location_locked_by_set_ref", False)) and str(s2_clip.get("location_source") or "") in ("writer", "location_bank"):
+            loc_entries.append(
+                {
+                    "summary": str(s2_clip.get("location_text") or "")[:350],
+                    "location_tag": str(s2_clip.get("location_tag") or ""),
+                    "source": str(s2_clip.get("location_source") or "writer"),
+                    "location_id": s2_clip.get("source_location_id"),
+                    "created_at": now_iso,
+                }
+            )
+        if act_entries or loc_entries:
+            _channels.append_channel_rolling_history(
+                cid,
+                action_entries=act_entries,
+                location_entries=loc_entries,
+                env=eff_env,
+            )
 
     return {
         "ok": True,
         "clip": clip_dict,
+        "render_profile": resolved_rp,
         "compile_ms": int(round(elapsed_ms)),
         "latency_ms": round(float(elapsed_ms), 2),
         "compiler_backend": backend,
         "verbatim": False,
         "compiler_telemetry": {
             "backend": backend,
+            "writer_backend": backend,
             "latency_ms": round(float(elapsed_ms), 2),
+            "action_writer_latency_ms": action_latency_ms,
+            "location_writer_latency_ms": location_latency_ms,
+            "resolved_render_profile": str(resolved_rp.get("profile_id") or ""),
+            "style_ids": [str(selected_style.get("id") or "")] if selected_style else [],
+            "history_corrupt_warning": stage0.get("history_corrupt_warning"),
+            "writer_retries": writer_retries,
             "verbatim": False,
             "level2_enabled": True,
         },
