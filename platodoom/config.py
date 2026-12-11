@@ -72,6 +72,7 @@ DEFAULT_USER_CONFIG_SCHEMA: Dict[str, Any] = {
                 "channel_kind": "ref2va",
                 "display_title": "knightcore — Candid Late-Night Physical Comedy",
                 "aesthetic_vibe": None,
+                "theatrics_markdown": None,
                 "aspect_ratio": "9:16",
                 "dialogue_mode": "non_verbal_only",
                 "music_mode": "external_bed_only",
@@ -85,8 +86,13 @@ DEFAULT_USER_CONFIG_SCHEMA: Dict[str, Any] = {
                 "excluded_subject_ids": [],
                 "excluded_set_ids": [],
                 "excluded_item_ids": [],
+                "action_source": "writer",
+                "location_source": "writer",
                 "last_random_seed_id": None,
+                "last_random_location_id": None,
                 "seed_bank": None,
+                "locations": None,
+                "styles": None,
             },
             "character-swap": {
                 "channel_kind": "character_swap",
@@ -186,8 +192,8 @@ def atomic_write_json(
     resolved_target = Path(target_path).expanduser().resolve()
     resolved_target.parent.mkdir(parents=True, exist_ok=True)
     if (
-        resolved_target.parent.name in (".platodoom", "sessions", "cache", "responses")
-        or resolved_target.parent.parent.name in ("sessions", "responses", "cache")
+        resolved_target.parent.name in (".platodoom", "sessions", "cache", "responses", "channel_history")
+        or resolved_target.parent.parent.name in ("sessions", "responses", "cache", "channel_history")
     ):
         try:
             os.chmod(str(resolved_target.parent), 0o700)
