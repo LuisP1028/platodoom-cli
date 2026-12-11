@@ -605,8 +605,37 @@ def compile_website_custom_scene_submission(
     width = aspect_info["width"]
     height = aspect_info["height"]
 
-    # Strictly 1 clip & highest quality realism_30step on website Custom Scenes
-    render_profile = resolve_render_profile("realism_30step", strict=True)
+    # Public website Custom Scenes NEVER run turbo_8step; allow production profiles
+    # (`realism_30step` default, `base_30step`, or `auto` when requested / stylized).
+    raw_req_rp = submission.get("render_profile")
+    if isinstance(raw_req_rp, Mapping):
+        raw_rp_str = str(raw_req_rp.get("profile_id") or raw_req_rp.get("render_profile_id") or "").strip().lower()
+    else:
+        raw_rp_str = str(raw_req_rp or "").strip().lower()
+
+    req_style_id = str(submission.get("style_id") or "").strip() or None
+    req_action_source = str(submission.get("action_source") or "").strip().lower() or None
+    req_seed_id = str(submission.get("seed_id") or "").strip() or None
+    req_location_source = str(submission.get("location_source") or "").strip().lower() or None
+    req_location_id = str(submission.get("location_id") or "").strip() or None
+
+    eff_auto_profile = bool(submission.get("auto_profile", False)) or raw_rp_str == "auto"
+    if raw_rp_str in ("turbo_8step", "draft_turbo_8step", "draft_turbo_4step", "turbo_4step"):
+        # Public website submissions ignore client-tampered turbo_8step requests -> lock to realism_30step
+        eff_rp_arg: Optional[str] = "realism_30step"
+        eff_auto_profile = False
+    elif raw_rp_str in ("base_30step", "final_30step_base", "base"):
+        eff_rp_arg = "base_30step"
+    elif raw_rp_str in ("realism_30step", "final_30step_realism", "realism"):
+        eff_rp_arg = "realism_30step"
+    elif eff_auto_profile:
+        eff_rp_arg = "auto"
+    elif req_style_id and req_style_id.lower() != "photorealistic":
+        eff_rp_arg = "auto"
+        eff_auto_profile = True
+    else:
+        eff_rp_arg = "realism_30step"
+
     num_frames = snap_clip_num_frames(submission.get("num_frames"), default=CLIP_NUM_FRAMES)
 
     visual_refs = _extract_visual_refs_from_submission(submission)
@@ -624,18 +653,28 @@ def compile_website_custom_scene_submission(
         or ""
     ).strip()
 
+    rng_seed_val = submission.get("rng_seed")
+    rng_obj = random.Random(int(rng_seed_val)) if rng_seed_val is not None else None
+
     drawn_seed: Optional[Dict[str, Any]] = None
+    compile_action_source: Optional[str] = None
+    compile_location_source: Optional[str] = req_location_source
     if not custom_scenario:
-        rng_seed_val = submission.get("rng_seed")
-        drawn_seed, visual_refs = select_website_auto_seed_and_costar(
-            store,
-            cid,
-            attached_visual_refs=visual_refs,
-            channel_manifest=ch_manifest,
-            rng_seed=int(rng_seed_val) if rng_seed_val is not None else None,
-        )
-        custom_scenario = str(drawn_seed.get("text") or "").strip()
-        validate_clip_reference_caps(visual_refs, voice_refs)
+        if req_action_source == "writer":
+            # Explicit FS-010 Order A Per-Channel Writer opt-in (Stage 0 -> Stage 1 -> Stage 2 -> Stage 3)
+            compile_action_source = "writer"
+            compile_location_source = req_location_source or ("location_bank" if req_location_id else "writer")
+        else:
+            # Backward-compatible website blank-scenario auto-seed + co-star fill (0 extra LLM calls)
+            drawn_seed, visual_refs = select_website_auto_seed_and_costar(
+                store,
+                cid,
+                attached_visual_refs=visual_refs,
+                channel_manifest=ch_manifest,
+                rng_seed=int(rng_seed_val) if rng_seed_val is not None else None,
+            )
+            custom_scenario = str(drawn_seed.get("text") or "").strip()
+            validate_clip_reference_caps(visual_refs, voice_refs)
 
     dialogue_mode = str(
         submission.get("dialogue_mode")
@@ -658,7 +697,7 @@ def compile_website_custom_scene_submission(
         verbatim=False,
         num_frames=num_frames,
         camera_style_id=submission.get("camera_style_id"),
-        render_profile="realism_30step",
+        render_profile=eff_rp_arg,
         dialogue_mode=dialogue_mode,
         music_mode=music_mode,
         clip_index=1,
@@ -669,8 +708,19 @@ def compile_website_custom_scene_submission(
         config=config,
         genai_client_fn=genai_client_fn,
         channel_manifest=ch_manifest,
+        action_source=compile_action_source,
+        seed_id=req_seed_id,
+        location_source=compile_location_source,
+        location_id=req_location_id,
+        style_id=req_style_id,
+        auto_profile=eff_auto_profile,
+        update_history=bool(submission.get("update_history", compile_action_source == "writer" or compile_location_source == "writer")),
+        rng=rng_obj,
     )
+    render_profile = dict(compiled_res.get("render_profile") or resolve_render_profile("realism_30step", strict=True))
     clip_obj = compiled_res["clip"]
+    if not custom_scenario and clip_obj.get("situation"):
+        custom_scenario = str(clip_obj["situation"])
     bound_refs = list(clip_obj.get("references") or [])
     bound_voices = list(clip_obj.get("voice_references") or [])
 
@@ -724,8 +774,15 @@ def compile_website_custom_scene_submission(
         "clips": [clip_obj],
         "compiler_telemetry": {
             "backend": "gemini",
+            "writer_backend": "gemini",
             "source": "website",
             "latency_ms": compiled_res["latency_ms"],
+            "action_writer_latency_ms": (compiled_res.get("compiler_telemetry") or {}).get("action_writer_latency_ms", 0.0),
+            "location_writer_latency_ms": (compiled_res.get("compiler_telemetry") or {}).get("location_writer_latency_ms", 0.0),
+            "resolved_render_profile": str(render_profile.get("profile_id") or "realism_30step"),
+            "style_ids": list((compiled_res.get("compiler_telemetry") or {}).get("style_ids") or []),
+            "history_corrupt_warning": (compiled_res.get("compiler_telemetry") or {}).get("history_corrupt_warning"),
+            "writer_retries": int((compiled_res.get("compiler_telemetry") or {}).get("writer_retries") or 0),
             "level2_enabled": True,
             "auto_seed_id": str(drawn_seed.get("id") or "") if drawn_seed else None,
             "auto_costar_filled": any(bool(r.get("auto_filled_costar")) for r in visual_refs),

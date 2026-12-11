@@ -513,6 +513,78 @@ except ImportError:
     _resolve_ssot_stack = None
     _resolve_ssot_multi_model_agents = None
 
+DEFAULT_VLLM_VENV_DIR: str = "/opt/vllm-venv"
+DEFAULT_VLLM_BIN: str = "/opt/vllm-venv/bin/vllm"
+QWEN4_VLLM_VENV_DIR: str = "/opt/vllm-qwen4-venv"
+QWEN4_VLLM_BIN: str = "/opt/vllm-qwen4-venv/bin/vllm"
+QWEN4_VLLM_SENTINEL_PATH: str = "/opt/vllm-qwen4-venv/.platodoom_qwen4_ready.json"
+QWEN4_VLLM_WHEEL_INDEX_URL: str = "https://wheels.vllm.ai/nightly"
+try:
+    from platodoom.catalog import (
+        QWEN4_RUNTIME_PACKAGES as _SSOT_QWEN4_RUNTIME_PACKAGES,
+        QWEN4_VLLM_WHEEL_SPEC as _SSOT_QWEN4_VLLM_WHEEL_SPEC,
+        is_qwen4_model as _ssot_is_qwen4_model,
+    )
+    QWEN4_VLLM_WHEEL_SPEC: str = _SSOT_QWEN4_VLLM_WHEEL_SPEC
+    QWEN4_RUNTIME_PACKAGES: Tuple[str, ...] = tuple(_SSOT_QWEN4_RUNTIME_PACKAGES)
+except ImportError:
+    _ssot_is_qwen4_model = None
+    QWEN4_VLLM_WHEEL_SPEC = (
+        "https://wheels.vllm.ai/54d590dfea08569e5b366ac52fa78aea37015697/"
+        "vllm-0.35.0rc1.dev448%2Bg54d590dfe-cp38-abi3-manylinux_2_28_x86_64.whl"
+    )
+    QWEN4_RUNTIME_PACKAGES = (
+        "transformers>=5.25.0,<5.26.0",
+        "tiktoken",
+        "ninja",
+        "pillow",
+        "hf_transfer",
+        "fastsafetensors",
+    )
+
+
+def _requires_qwen4_vllm_engine(
+    model_alias: Optional[str] = None,
+    stack_models: Optional[Any] = None,
+) -> bool:
+    """Returns True iff the primary model or any active model in stack_models requires the isolated Qwen4 vLLM engine."""
+    def _is_q4(item: Any) -> bool:
+        if item is None:
+            return False
+        if callable(_ssot_is_qwen4_model):
+            try:
+                if _ssot_is_qwen4_model(item):
+                    return True
+            except Exception:
+                pass
+        if isinstance(item, Mapping):
+            raw = str(item.get("alias") or item.get("model_alias") or item.get("model") or item.get("hf_repo_id") or "")
+            mt = str(item.get("model_type") or "").lower()
+            if mt in ("qwen4_moe", "qwen4_moe_text", "qwen4"):
+                return True
+        else:
+            raw = str(item or "")
+        low = raw.split("@", 1)[0].strip().lower()
+        return any(tok in low for tok in ("qwen4", "cyber-frost-35b", "cyberfrost-35b"))
+
+    if _is_q4(model_alias):
+        return True
+    parsed_stack = stack_models
+    if isinstance(stack_models, str) and stack_models.strip():
+        try:
+            parsed_stack = json.loads(stack_models)
+        except Exception:
+            parsed_stack = [stack_models]
+    if isinstance(parsed_stack, (list, tuple)):
+        for entry in parsed_stack:
+            if isinstance(entry, Mapping):
+                ag = entry.get("agent_count")
+                if ag is not None and int(ag) <= 0:
+                    continue
+            if _is_q4(entry):
+                return True
+    return False
+
 
 class ColabStageLabelMap(dict):
     """Hybrid dict + sequence of dynamic Colab stage labels supporting both key and index lookups."""
@@ -549,9 +621,14 @@ def get_colab_stage_labels(
             f"Cell 3/6: Downloading {effective_model} ({repo_label}) weights from HuggingFace Hub"
         )
 
+    cell1_label = (
+        "Cell 1/6: Provisioning isolated /opt/vllm-qwen4-venv (pinned Qwen4 vLLM wheel, transformers 5.25.x, tiktoken, FlashInfer kernels)"
+        if _requires_qwen4_vllm_engine(effective_model)
+        else "Cell 1/6: Provisioning isolated /opt/vllm-venv (vllm==0.33.0, fastsafetensors, hf_transfer, kernel cache)"
+    )
     ordered = [
         f"Stage 0: Allocating Google Colab {effective_gpu} GPU VM for {effective_model}",
-        "Cell 1/6: Provisioning isolated /opt/vllm-venv (vllm==0.33.0, fastsafetensors, hf_transfer, kernel cache)",
+        cell1_label,
         f"Cell 2/6: Verifying physical {effective_gpu} GPU VRAM & concurrency parameters",
         cell3_label,
         f"Cell 4/6: Booting Port-8000 Supervisor & native vLLM continuous batching engine for {effective_model} on {effective_gpu}",
@@ -1902,12 +1979,12 @@ def _build_cell3_dual_source_code(effective_slug: str, adc_b64: str) -> str:
         "    else:\n"
         "        _tk = 'T4'\n"
         "    _dp = str((_def_prec_map.get(model_alias) or {}).get(_tk) or '').strip().upper()\n"
+        "    if _dp and model_alias in CATALOG_PRECISION_REPOS and _dp in CATALOG_PRECISION_REPOS[model_alias]:\n"
+        "        return CATALOG_PRECISION_REPOS[model_alias][_dp]\n"
         "    if _dp in ('Q4', 'AWQ_4BIT', 'GPTQ_4BIT') or _dp.endswith('_4BIT'):\n"
         "        return CATALOG_QUANTIZED_REPOS.get(model_alias, CATALOG_REPOS.get(model_alias, model_alias))\n"
         "    if _dp in ('BF16', 'BFLOAT16', 'FP16'):\n"
         "        return CATALOG_REPOS.get(model_alias, model_alias)\n"
-        "    if _dp and model_alias in CATALOG_PRECISION_REPOS and _dp in CATALOG_PRECISION_REPOS[model_alias]:\n"
-        "        return CATALOG_PRECISION_REPOS[model_alias][_dp]\n"
         "    _bf16_req = float(_bf16_min_map.get(model_alias, 65.0))\n"
         "    return CATALOG_QUANTIZED_REPOS.get(model_alias, CATALOG_REPOS.get(model_alias, model_alias)) if _v < _bf16_req else CATALOG_REPOS.get(model_alias, model_alias)\n"
         "\n"
@@ -2033,12 +2110,12 @@ def _build_cell3_dual_source_code(effective_slug: str, adc_b64: str) -> str:
         "        _def_prec_up = _def_prec.upper()\n"
         "        if _def_prec and _def_prec in q_repos and q_repos[_def_prec]:\n"
         "            target_repo = str(q_repos[_def_prec])\n"
+        "        elif _def_prec_up and _def_prec_up in variants and variants[_def_prec_up].get('hf_repo_id'):\n"
+        "            target_repo = str(variants[_def_prec_up]['hf_repo_id'])\n"
         "        elif _def_prec_up in ('Q4', 'AWQ_4BIT', 'GPTQ_4BIT') or _def_prec_up.endswith('_4BIT'):\n"
         "            target_repo = str(entry.get('quantized_hf_repo_id') or entry.get('hf_repo_id', model_alias))\n"
         "        elif _def_prec_up in ('BF16', 'BFLOAT16', 'FP16'):\n"
         "            target_repo = str(entry.get('hf_repo_id', model_alias))\n"
-        "        elif _def_prec_up and _def_prec_up in variants and variants[_def_prec_up].get('hf_repo_id'):\n"
-        "            target_repo = str(variants[_def_prec_up]['hf_repo_id'])\n"
         "        elif 'Q4' in variants and 'BF16' in variants:\n"
         "            _bf16_floor = float((variants.get('BF16') or {}).get('min_vram_gb', 65.0))\n"
         "            target_repo = str(entry.get('quantized_hf_repo_id') if vram_gb < _bf16_floor else entry.get('hf_repo_id', model_alias))\n"
@@ -2073,20 +2150,24 @@ def _build_cell3_dual_source_code(effective_slug: str, adc_b64: str) -> str:
         "            snapshot_download_fn(\n"
         "                repo_id=fallback_repo,\n"
         "                local_dir=str(local_dir),\n"
-        "                ignore_patterns=['*.gguf', '*.bin', 'original/*'],\n"
-        "                max_workers=8,\n"
+        "                ignore_patterns=['*.gguf', 'gguf/*', '*.bin', 'original/*', '*.msgpack', '*.h5', '*.pth', 'consolidated*'],\n"
+        "                max_workers=12,\n"
         "            )\n"
         "            if not _verify_colab_checkpoint_fast(local_dir):\n"
         "                raise RuntimeError(f'Fallback checkpoint verification failed at {local_dir}')\n"
         "            return str(local_dir)\n"
-        "    _ignore_pats = ['*.bin', 'original/*'] if ('gguf' in str(target_repo).lower() or 'gguf' in str(precision).lower()) else ['*.gguf', '*.bin', 'original/*']\n"
+        "    _ignore_pats = (\n"
+        "        ['*.bin', 'original/*', '*.msgpack', '*.h5', '*.pth', 'consolidated*']\n"
+        "        if ('gguf' in str(target_repo).lower() or 'gguf' in str(precision).lower())\n"
+        "        else ['*.gguf', 'gguf/*', '*.bin', 'original/*', '*.msgpack', '*.h5', '*.pth', 'consolidated*']\n"
+        "    )\n"
         "    print(f\"Downloading '{model_alias}' ({target_repo}) from HuggingFace Hub into {local_dir}...\")\n"
         "    snapshot_download_fn(\n"
         "        repo_id=target_repo,\n"
         "        local_dir=str(local_dir),\n"
         "        token=os.environ.get('PLATODOOM_HF_TOKEN') or os.environ.get('HF_TOKEN') or None,\n"
         "        ignore_patterns=_ignore_pats,\n"
-        "        max_workers=8,\n"
+        "        max_workers=12,\n"
         "    )\n"
         "    if not _verify_colab_checkpoint_fast(local_dir):\n"
         "        raise RuntimeError(f'Downloaded checkpoint verification failed at {local_dir}')\n"
@@ -2150,7 +2231,181 @@ def _build_cell1_setup_code(
     effective_bearer: str = "",
     enable_vision: Optional[bool] = None,
 ) -> List[str]:
-    """Builds Cell 1 provisioning isolated `/opt/vllm-venv` (`vllm==0.33.0`) on CUDA while preserving `TPU_SAFE_SERVING_PACKAGES` on TPU."""
+    """Builds Cell 1 with strict runtime separation:
+    - Non-Qwen4 CUDA models: preserves `/opt/vllm-venv` (`vllm==0.33.0`) 100% untouched (`0 s` overhead).
+    - Qwen4 CUDA models: provisions ONLY isolated `/opt/vllm-qwen4-venv` (pinned Qwen4 vLLM wheel,
+      `transformers>=5.25.0,<5.26.0`, `tiktoken`, `ninja`, `pillow`, `hf_transfer`, `fastsafetensors`) with an
+      O(1) sentinel stamp and fail-fast import gate prior to Cell 3 checkpoint download.
+    - TPU runtimes: preserves `TPU_SAFE_SERVING_PACKAGES`.
+    """
+    use_qwen4_venv = _requires_qwen4_vllm_engine(effective_model, stack_json_env)
+    if use_qwen4_venv:
+        pinned_wheel = os.environ.get("PLATODOOM_QWEN4_VLLM_WHEEL") or QWEN4_VLLM_WHEEL_SPEC
+        return [
+            "# Cell 1: Environment Setup, Isolated /opt/vllm-qwen4-venv (Qwen4 vLLM Engine) & Import Gate\n",
+            "import importlib, importlib.metadata, importlib.util, json, os, subprocess, sys, time\n",
+            f"os.environ['SANDCASTLE_DIR_SLUG'] = {json.dumps(effective_slug)}\n",
+            "os.environ['SANDCASTLE_HEADLESS_SERVING'] = '1'\n",
+            "os.environ['HF_HUB_ENABLE_HF_TRANSFER'] = '1'\n",
+            "os.environ['HF_XET_HIGH_PERFORMANCE'] = '1'\n",
+            "os.environ['VLLM_CACHE_ROOT'] = '/content/.cache/vllm'\n",
+            "os.environ['TORCHINDUCTOR_CACHE_DIR'] = '/content/.cache/inductor'\n",
+            "os.environ['FLASHINFER_WORKSPACE_BASE'] = '/content/.cache/flashinfer'\n",
+            "os.environ['PLATODOOM_MODEL_CACHE_DIR'] = '/content/models'\n",
+            f"os.environ['PLATODOOM_VLLM_BIN'] = {json.dumps(QWEN4_VLLM_BIN)}\n",
+            f"os.environ['PLATODOOM_QWEN4_VENV'] = {json.dumps(QWEN4_VLLM_VENV_DIR)}\n",
+            f"os.environ['PLATODOOM_QWEN4_VLLM_WHEEL'] = {json.dumps(pinned_wheel)}\n",
+            f"os.environ['PLATODOOM_QWEN4_VLLM_INDEX'] = {json.dumps(QWEN4_VLLM_WHEEL_INDEX_URL)}\n",
+            "os.environ.setdefault('MAX_JOBS', '8')\n",
+            f"os.environ['PLATODOOM_MODEL'] = {json.dumps(effective_model)}\n",
+            f"os.environ['PLATODOOM_GPU'] = {json.dumps(resolved_gpu_tier)}\n",
+            f"os.environ['PLATODOOM_EXPECTED_MEMORY_GB'] = {json.dumps(str(routed_mem_gb))}\n",
+            f"os.environ['SANDCASTLE_MAX_PARALLEL_AGENTS'] = {json.dumps(str(max_seqs))}\n",
+            *([f"os.environ['SANDCASTLE_VLLM_ENABLE_VISION'] = {'1' if enable_vision else '0'!r}\n"] if enable_vision is not None else []),
+            *([f"os.environ['PLATODOOM_STACK'] = {json.dumps(str(effective_stack_preset))}\n"] if effective_stack_preset else []),
+            *([f"os.environ['PLATODOOM_MODEL_STACK'] = {json.dumps(stack_json_env)}\n"] if stack_json_env else []),
+            *([f"os.environ['PLATODOOM_AGENT_COUNTS'] = {json.dumps(agent_counts_json_env)}\n"] if agent_counts_json_env else []),
+            *(
+                [
+                    f"os.environ['PLATODOOM_TUNNEL_TOKEN'] = {json.dumps(effective_bearer)}\n",
+                    f"os.environ['SANDCASTLE_VLLM_API_KEY'] = {json.dumps(effective_bearer)}\n",
+                ]
+                if effective_bearer
+                else []
+            ),
+            "def _pip_install(*pip_args):\n",
+            "    proc = subprocess.run(\n",
+            "        [sys.executable, '-m', 'pip', 'install', '-q', *pip_args],\n",
+            "        capture_output=True,\n",
+            "        text=True,\n",
+            "    )\n",
+            "    if proc.returncode != 0:\n",
+            "        tail = ((proc.stdout or '') + '\\n' + (proc.stderr or '')).strip()[-1600:]\n",
+            "        raise RuntimeError(f'pip install failed (exit {proc.returncode}) for {pip_args}:\\n{tail}')\n",
+            "def _run_checked(cmd):\n",
+            "    proc = subprocess.run(cmd, capture_output=True, text=True)\n",
+            "    if proc.returncode != 0:\n",
+            "        tail = ((proc.stdout or '') + '\\n' + (proc.stderr or '')).strip()[-1600:]\n",
+            "        raise RuntimeError(f'Command failed (exit {proc.returncode}) for {cmd}:\\n{tail}')\n",
+            "    return (proc.stdout or '').strip()\n",
+            "t0 = time.perf_counter()\n",
+            "if 'google.colab' in sys.modules or os.environ.get('COLAB_GPU') or os.environ.get('COLAB_TPU_ADDR'):\n",
+            "    _is_tpu_runtime = bool(os.environ.get('COLAB_TPU_ADDR') or os.environ.get('TPU_NAME')) or os.environ.get('PLATODOOM_GPU', '') in ('v5e-1', 'v6e-1')\n",
+            "    if _is_tpu_runtime:\n",
+            "        raise RuntimeError('Qwen4 models require an eligible 80 GB+ NVIDIA CUDA GPU (G4, H100, or A100-80GB); Colab TPU runtimes are unsupported.')\n",
+            "    for _d in ('/content/models', '/content/.cache/vllm', '/content/.cache/inductor', '/content/.cache/flashinfer'):\n",
+            "        os.makedirs(_d, exist_ok=True)\n",
+            "    _base_host_pkgs = [\n",
+            "        'uv',\n",
+            "        'huggingface_hub[hf_transfer]',\n",
+            "        'hf_transfer',\n",
+            "        'google-cloud-storage',\n",
+            "        'requests',\n",
+            "        'pyngrok',\n",
+            "    ]\n",
+            "    _pip_install(*_base_host_pkgs)\n",
+            f"    _q4_venv = {json.dumps(QWEN4_VLLM_VENV_DIR)}\n",
+            f"    _q4_py = {json.dumps(QWEN4_VLLM_VENV_DIR + '/bin/python')}\n",
+            f"    _q4_bin = {json.dumps(QWEN4_VLLM_BIN)}\n",
+            f"    _q4_sentinel = {json.dumps(QWEN4_VLLM_SENTINEL_PATH)}\n",
+            "    _q4_wheel = os.environ.get('PLATODOOM_QWEN4_VLLM_WHEEL') or ''\n",
+            "    _q4_index = os.environ.get('PLATODOOM_QWEN4_VLLM_INDEX') or 'https://wheels.vllm.ai/nightly'\n",
+            "    _q4_tf_spec = 'transformers>=5.25.0,<5.26.0'\n",
+            "    _sentinel_ok = False\n",
+            "    if os.path.isfile(_q4_sentinel) and os.path.isfile(_q4_bin) and os.path.isfile(_q4_py):\n",
+            "        try:\n",
+            "            with open(_q4_sentinel, 'r', encoding='utf-8') as _sf:\n",
+            "                _sdata = json.load(_sf)\n",
+            "            if (\n",
+            "                isinstance(_sdata, dict)\n",
+            "                and _sdata.get('wheel_spec') == _q4_wheel\n",
+            "                and _sdata.get('transformers_spec') == _q4_tf_spec\n",
+            "                and _sdata.get('kernels_verified') is True\n",
+            "            ):\n",
+            "                _sentinel_ok = True\n",
+            "        except Exception:\n",
+            "            _sentinel_ok = False\n",
+            "    if not _sentinel_ok:\n",
+            "        if not os.path.isfile(_q4_py):\n",
+            "            _run_checked(['uv', 'venv', '--python', '3.12', '--seed', _q4_venv])\n",
+            "        _install_cmd = [\n",
+            "            'uv', 'pip', 'install',\n",
+            "            '--python', _q4_py,\n",
+            "            '--torch-backend=auto',\n",
+            "            '--index-strategy', 'unsafe-best-match',\n",
+            "            '--prerelease=allow',\n",
+            "            '--extra-index-url', _q4_index,\n",
+            "            _q4_wheel,\n",
+            "            _q4_tf_spec,\n",
+            "            'tiktoken',\n",
+            "            'ninja',\n",
+            "            'pip',\n",
+            "            'pillow',\n",
+            "            'hf_transfer',\n",
+            "            'fastsafetensors',\n",
+            "            'packaging',\n",
+            "        ]\n",
+            "        _run_checked(_install_cmd)\n",
+            "        if os.path.join(_q4_venv, 'bin') not in os.environ.get('PATH', '').split(os.pathsep):\n",
+            "            os.environ['PATH'] = os.path.join(_q4_venv, 'bin') + os.pathsep + os.environ.get('PATH', '')\n",
+            "        if not os.path.isfile(_q4_bin):\n",
+            "            raise RuntimeError(f'Missing isolated Qwen4 vLLM binary at {_q4_bin} after installation (refusing fallback to /opt/vllm-venv).')\n",
+            "        if not os.path.isfile(os.path.join(_q4_venv, 'bin', 'ninja')):\n",
+            "            raise RuntimeError(f'Missing {_q4_venv}/bin/ninja required by FlashInfer JIT on sm_90/sm_120')\n",
+            "        # Pre-install precompiled FlashInfer cubin + active-GPU jit-cache wheels (mirrors `vllm download-kernels`)\n",
+            "        # Eliminates 5-8 min cold CUDA C++ nvcc/ninja JIT compilation on Hopper/Blackwell (sm_90/sm_120).\n",
+            "        _fi_dl_code = '\\n'.join([\n",
+            "            'import importlib.metadata, importlib.util, os, subprocess, sys, torch',\n",
+            "            'from packaging.version import Version',\n",
+            "            'from vllm.utils.flashinfer import has_flashinfer_jit_cache_wheels',\n",
+            "            \"if importlib.util.find_spec('flashinfer') is None:\",\n",
+            "            '    sys.exit(0)',\n",
+            "            \"fi_ver = Version(importlib.metadata.version('flashinfer-python')).public\",\n",
+            "            'def _pub(dist):',\n",
+            "            '    try:',\n",
+            "            '        return Version(importlib.metadata.version(dist)).public',\n",
+            "            '    except importlib.metadata.PackageNotFoundError:',\n",
+            "            '        return None',\n",
+            "            'need_jit = has_flashinfer_jit_cache_wheels()',\n",
+            "            \"if _pub('flashinfer-cubin') == fi_ver and ((not need_jit) or _pub('flashinfer-jit-cache') == fi_ver):\",\n",
+            "            \"    print(f'FLASHINFER_KERNELS_CACHED version={fi_ver}')\",\n",
+            "            '    sys.exit(0)',\n",
+            "            \"env = {**os.environ, 'FLASHINFER_DISABLE_VERSION_CHECK': '1'}\",\n",
+            "            'if need_jit:',\n",
+            "            \"    cmd = [sys.executable, '-m', 'flashinfer', 'download-kernels']\",\n",
+            "            '    if torch.cuda.is_available():',\n",
+            "            \"        cmd.extend(['--mode', 'minimal'])\",\n",
+            "            'else:',\n",
+            "            \"    cmd = [sys.executable, '-m', 'flashinfer', 'install-cubin-wheel']\",\n",
+            "            'sys.exit(subprocess.run(cmd, env=env, check=False).returncode)',\n",
+            "        ])\n",
+            "        _run_checked([_q4_py, '-c', _fi_dl_code])\n",
+            "        # Early fail-fast import, ABI, and precompiled FlashInfer kernel gate BEFORE Cell 3 downloads 60-114 GB of weights\n",
+            "        _gate_code = '\\n'.join([\n",
+            "            'import importlib.metadata, importlib.util, vllm, transformers, tiktoken, vllm.models.qwen4_exp, vllm.parser.qwen4',\n",
+            "            'from packaging.version import Version',\n",
+            "            'from vllm.utils.flashinfer import has_flashinfer_jit_cache_wheels',\n",
+            "            \"assert Version(transformers.__version__) >= Version('5.25.0'), f'transformers>=5.25.0 required for Qwen4, got {transformers.__version__}'\",\n",
+            "            \"assert hasattr(transformers, 'Qwen4ExpConfig') or hasattr(transformers, 'Qwen4MoeConfig'), f'transformers {transformers.__version__} missing Qwen4ExpConfig/Qwen4MoeConfig'\",\n",
+            "            'fi_ver = cubin_ver = jit_ver = None',\n",
+            "            \"if importlib.util.find_spec('flashinfer') is not None:\",\n",
+            "            \"    fi_ver = Version(importlib.metadata.version('flashinfer-python')).public\",\n",
+            "            \"    cubin_ver = Version(importlib.metadata.version('flashinfer-cubin')).public\",\n",
+            "            \"    assert cubin_ver == fi_ver, f'flashinfer-cubin {cubin_ver} != flashinfer-python {fi_ver}'\",\n",
+            "            '    if has_flashinfer_jit_cache_wheels():',\n",
+            "            \"        jit_ver = Version(importlib.metadata.version('flashinfer-jit-cache')).public\",\n",
+            "            \"        assert jit_ver == fi_ver, f'flashinfer-jit-cache {jit_ver} != flashinfer-python {fi_ver}'\",\n",
+            "            \"print(f'QWEN4_ENGINE_VERIFIED vllm={vllm.__version__} transformers={transformers.__version__} flashinfer={fi_ver} cubin={cubin_ver} jit_cache={jit_ver}')\",\n",
+            "        ])\n",
+            "        _gate_out = _run_checked([_q4_py, '-c', _gate_code])\n",
+            "        print(_gate_out)\n",
+            "        with open(_q4_sentinel, 'w', encoding='utf-8') as _sf:\n",
+            "            json.dump({'wheel_spec': _q4_wheel, 'index_url': _q4_index, 'transformers_spec': _q4_tf_spec, 'kernels_verified': True, 'verified_out': _gate_out, 'ts': time.time()}, _sf)\n",
+            "    if os.path.join(_q4_venv, 'bin') not in os.environ.get('PATH', '').split(os.pathsep):\n",
+            "        os.environ['PATH'] = os.path.join(_q4_venv, 'bin') + os.pathsep + os.environ.get('PATH', '')\n",
+            "print(f'Isolated Qwen4 serving engine (/opt/vllm-qwen4-venv) verified in {time.perf_counter() - t0:.1f}s.')\n",
+        ]
+
     return [
         "# Cell 1: Environment Setup, Isolated /opt/vllm-venv (vllm==0.33.0) & Kernel Cache Provisioning\n",
         "import importlib, importlib.metadata, importlib.util, os, subprocess, sys, time\n",
@@ -2340,6 +2595,8 @@ _c5_raw_prec = str(
 ).strip().upper()
 if _c5_raw_prec in ("Q4", "INT4", "GGUF", "GGUF_Q4") or _c5_raw_prec.endswith("_4BIT"):
     _c5_live_prec = "Q4"
+elif "NVFP4" in _c5_raw_prec or _c5_raw_prec == "FP4":
+    _c5_live_prec = "NVFP4"
 elif "FP8" in _c5_raw_prec:
     _c5_live_prec = "FP8"
 elif _c5_raw_prec in ("FP16", "FLOAT16"):
@@ -2398,8 +2655,13 @@ endpoint_meta = {
 if _c5_vslot is not None:
     endpoint_meta["gpu_memory_utilization"] = float(getattr(_c5_vslot, "gpu_memory_utilization", 0.90))
     _c5_rflags = getattr(_c5_vslot, "resolved_flags", None)
-    if isinstance(_c5_rflags, dict) and "enforce_eager" in _c5_rflags:
-        endpoint_meta["enforce_eager"] = bool(_c5_rflags["enforce_eager"])
+    if isinstance(_c5_rflags, dict):
+        if "enforce_eager" in _c5_rflags:
+            endpoint_meta["enforce_eager"] = bool(_c5_rflags["enforce_eager"])
+        if "enable_vlm" in _c5_rflags:
+            endpoint_meta["vision"] = bool(_c5_rflags["enable_vlm"])
+        elif "language_model_only" in _c5_rflags:
+            endpoint_meta["vision"] = not bool(_c5_rflags["language_model_only"])
 if _c5_bearer_token and _c5_bearer_token != "EMPTY":
     endpoint_meta["auth_required"] = True
 if DIR_SLUG:
@@ -2678,11 +2940,21 @@ def _build_cell2_hardware_code(env_bootstrap: str, expected_tier: str, expected_
                     _per_seq_gib_32k = max(_per_seq_gib_32k, 3.0 * float(_fp_c2_32["unified_aligned_block_gib"]))
             except Exception:
                 pass
+        _fp8_w = float(
+            ((_pv.get("FP8") or {}).get("weights_gb") if isinstance(_pv.get("FP8"), Mapping) else 0.0)
+            or (_bf16_w * 0.55)
+        )
+        _nvfp4_w = float(
+            ((_pv.get("NVFP4") or {}).get("weights_gb") if isinstance(_pv.get("NVFP4"), Mapping) else 0.0)
+            or _q4_w
+        )
         _cat_max_len = int(_ssot_entry.get("max_model_len") or _m_info.get("max_model_len") or 16384)
         _cat_max_len_a100 = int(_ssot_entry.get("max_model_len_a100") or _cat_max_len or 32768)
         c2_model_specs[_m_alias] = {
             "min_vram_gb": float(_m_info.get("min_vram_gb", _q4_w + 2.0)),
             "q4_weights_gb": round(_q4_w, 2),
+            "fp8_weights_gb": round(_fp8_w, 2),
+            "nvfp4_weights_gb": round(_nvfp4_w, 2),
             "bf16_weights_gb": round(_bf16_w, 2),
             "bf16_min_vram_gb": round(_bf16_min, 2),
             "per_seq_gib": round(_per_seq_gib, 4),
@@ -2752,9 +3024,10 @@ def _build_cell2_hardware_code(env_bootstrap: str, expected_tier: str, expected_
         "\n"
         "_c2_spec = _CELL2_MODEL_SPECS.get(_c2_target_model) or {}\n"
         "_c2_stack_raw = os.environ.get('PLATODOOM_MODEL_STACK', '').strip()\n"
+        "_c2_stack_items = []\n"
         "if _c2_stack_raw:\n"
         "    _c2_stack_items = [s for s in json.loads(_c2_stack_raw) if int(s.get('agent_count', 1)) > 0]\n"
-        "    _c2_req_gib = sum(float((_CELL2_MODEL_SPECS.get(str(s.get('alias') or s.get('model_alias') or '').split('@', 1)[0]) or {}).get('q4_weights_gb', 4.0)) for s in _c2_stack_items) + 2.0 * max(1, len(_c2_stack_items))\n"
+        "    _c2_req_gib = sum(float(s.get('gpu_resident_weights_gb') or s.get('weights_gb') or (_CELL2_MODEL_SPECS.get(str(s.get('alias') or s.get('model_alias') or '').split('@', 1)[0]) or {}).get('q4_weights_gb', 4.0)) for s in _c2_stack_items) + 2.0 * max(1, len(_c2_stack_items))\n"
         "    if vram_gb > 0 and vram_gb < _c2_req_gib:\n"
         "        raise RuntimeError(\n"
         "            f'VRAM mismatch on allocated {accelerator_kind} {gpu_name} ({vram_gb:.2f} GiB {memory_type}, tier={detected_tier}, sm={_sm_label}): '\n"
@@ -2770,11 +3043,14 @@ def _build_cell2_hardware_code(env_bootstrap: str, expected_tier: str, expected_
         "            f'Retry {_expected_tier} allocation or switch to a smaller model (e.g. `/model qwen-14b`, `/model r1-14b`, or `/model qwen-9b`).'\n"
         "        )\n"
         "\n"
-        "_c2_raw_prec = str((_c2_spec.get('default_precision_by_gpu') or {}).get(detected_tier) or '').strip().upper()\n"
+        "_c2_primary_slot = _c2_stack_items[0] if _c2_stack_items else {}\n"
+        "_c2_raw_prec = str(_c2_primary_slot.get('precision') or (_c2_spec.get('default_precision_by_gpu') or {}).get(detected_tier) or '').strip().upper()\n"
         "if not _c2_raw_prec:\n"
         "    _c2_raw_prec = 'Q4' if vram_gb < float(_c2_spec.get('bf16_min_vram_gb', 65.0)) else 'BF16'\n"
         "if _c2_raw_prec in ('Q4', 'INT4', 'GGUF', 'GGUF_Q4') or _c2_raw_prec.endswith('_4BIT'):\n"
         "    SELECTED_MODEL_PRECISION = 'Q4'\n"
+        "elif 'NVFP4' in _c2_raw_prec or _c2_raw_prec == 'FP4':\n"
+        "    SELECTED_MODEL_PRECISION = 'NVFP4'\n"
         "elif 'FP8' in _c2_raw_prec:\n"
         "    SELECTED_MODEL_PRECISION = 'FP8'\n"
         "elif _c2_raw_prec in ('Q8', 'INT8', 'Q6', 'Q5'):\n"
@@ -2783,7 +3059,16 @@ def _build_cell2_hardware_code(env_bootstrap: str, expected_tier: str, expected_
         "    SELECTED_MODEL_PRECISION = 'BF16'\n"
         "USE_4BIT_SERVING = bool(accelerator_kind == 'GPU' and SELECTED_MODEL_PRECISION == 'Q4')\n"
         "if accelerator_kind == 'GPU':\n"
-        "    _c2_w = float(_c2_spec.get('q4_weights_gb', 6.0) if SELECTED_MODEL_PRECISION == 'Q4' else _c2_spec.get('bf16_weights_gb', 18.0))\n"
+        "    if _c2_primary_slot.get('gpu_resident_weights_gb') or _c2_primary_slot.get('weights_gb'):\n"
+        "        _c2_w = float(_c2_primary_slot.get('gpu_resident_weights_gb') or _c2_primary_slot.get('weights_gb'))\n"
+        "    elif SELECTED_MODEL_PRECISION == 'Q4':\n"
+        "        _c2_w = float(_c2_spec.get('q4_weights_gb', 6.0))\n"
+        "    elif SELECTED_MODEL_PRECISION == 'NVFP4':\n"
+        "        _c2_w = float(_c2_spec.get('nvfp4_weights_gb', _c2_spec.get('q4_weights_gb', 28.0)))\n"
+        "    elif SELECTED_MODEL_PRECISION == 'FP8':\n"
+        "        _c2_w = float(_c2_spec.get('fp8_weights_gb', _c2_spec.get('q4_weights_gb', 39.7)))\n"
+        "    else:\n"
+        "        _c2_w = float(_c2_spec.get('bf16_weights_gb', 18.0))\n"
         "    _c2_w_ratio = _c2_w / max(1.0, vram_gb)\n"
         "    _c2_util = min(0.94, 0.90 + 0.04 * min(1.0, max(0.0, (_c2_w_ratio - 0.60) / 0.25)))\n"
         "    _c2_headroom = max(0.0, free_vram_gb * _c2_util - _c2_w - 2.2)\n"
@@ -3458,6 +3743,7 @@ def spawn_directory_keepalive_daemon(
     stack_models: Optional[List[Any]] = None,
     agent_counts: Optional[Mapping[str, int]] = None,
     model_allocations: Optional[Any] = None,
+    enable_vision: Optional[bool] = None,
 ) -> int:
     """Spawns the persistent per-directory or interactive-session Keep-Alive Daemon in a detached session and returns its PID."""
     project_root = resolve_project_root(repo_dir)
@@ -3500,6 +3786,10 @@ def spawn_directory_keepalive_daemon(
         cmd.append(f"--peak-stage-models={gpu_profile.get('peak_stage_qwen_models', 1)}")
     if effective_gpu:
         cmd.append(f"--gpu-override={effective_gpu}")
+    if enable_vision is True:
+        cmd.append("--vision")
+    elif enable_vision is False:
+        cmd.append("--no-vision")
 
     gpu_label = (gpu_profile or {}).get("gpu_label", f"NVIDIA {effective_gpu}" if effective_gpu else "NVIDIA GPU")
     lock_meta = resolve_directory_lock_paths(project_root, session_slug=session_slug)
@@ -3512,6 +3802,8 @@ def spawn_directory_keepalive_daemon(
         or ""
     ).strip() or None
     daemon_env = dict(os.environ)
+    if enable_vision is not None:
+        daemon_env["SANDCASTLE_VLLM_ENABLE_VISION"] = "1" if enable_vision else "0"
     if effective_bearer:
         daemon_env["PLATODOOM_TUNNEL_TOKEN"] = effective_bearer
         daemon_env["SANDCASTLE_VLLM_API_KEY"] = effective_bearer
@@ -3798,62 +4090,115 @@ def _write_ephemeral_local_notebook(
 def _upload_local_notebook_in_colab_browser(driver: Any, local_notebook_path: Path, timeout_sec: float = 25.0) -> bool:
     """
     Uploads a local `.ipynb` file into an authenticated Google Colab browser session
-    via Colab's Upload tab (`<input type="file">`) without needing Drive OAuth `token.json`.
+    via Colab's Material 3 landing page (`Upload notebook` -> `<input id="upload-notebook" type="file">`)
+    with Shadow DOM traversal and File-menu fallback, without needing Drive OAuth `token.json`.
     """
-    from selenium.webdriver.common.by import By
+    try:
+        from selenium.webdriver.common.by import By
 
-    driver.get("https://colab.research.google.com/#create=true")
-    time.sleep(4.0)
+        css_selector_by = By.CSS_SELECTOR
+    except ImportError:
+        css_selector_by = "css selector"
+
+    driver.get("https://colab.research.google.com/")
+    time.sleep(3.5)
     if "accounts.google.com" in str(driver.current_url):
         return False
 
-    # Open File -> Upload notebook dialog (or Upload tab if Open Notebook modal is visible)
+    # Pierces Shadow DOM (Colab's Material 3 web components live inside shadow roots) to click "Upload notebook"
     open_upload_js = """
-    const tryClick = (selectors) => {
-        for (const sel of selectors) {
-            const el = document.querySelector(sel);
-            if (el) { el.click(); return true; }
+    const deepFind = (root, pred, out = []) => {
+        if (!root) return out;
+        const els = root.querySelectorAll ? root.querySelectorAll('*') : [];
+        for (const el of els) {
+            if (pred(el)) out.push(el);
+            if (el.shadowRoot) deepFind(el.shadowRoot, pred, out);
         }
-        return false;
+        return out;
     };
-    if (!tryClick(['#upload-tab', 'paper-tab[data-tab="upload"]', '[aria-label*="Upload"]'])) {
-        const nb = window.colab && window.colab.global && window.colab.global.notebook;
-        if (nb && typeof nb.openUploadDialog === 'function') {
-            nb.openUploadDialog();
-            return true;
-        }
-        tryClick(['colab-file-menu', '#file-menu-button', '[command="upload-notebook"]']);
-    }
-    return true;
-    """
-    try:
-        driver.execute_script(open_upload_js)
-        time.sleep(1.5)
-        driver.execute_script(
-            """
-            const items = Array.from(document.querySelectorAll('div, span, button, paper-tab, mwc-tab, md-secondary-tab'));
-            for (const el of items) {
-                const txt = (el.textContent || '').trim().toLowerCase();
-                if (txt === 'upload' || txt === 'upload notebook') {
-                    el.click();
-                    break;
-                }
-            }
-            """
-        )
-        time.sleep(1.5)
-    except Exception:
-        pass
+    const existingInput = deepFind(document, (el) => el.tagName === 'INPUT' && el.type === 'file')[0];
+    if (existingInput) return 'already-open';
 
-    deadline = time.time() + max(10.0, float(timeout_sec))
+    const buttonTags = new Set([
+        'MD-OUTLINED-BUTTON', 'MD-FILLED-BUTTON', 'MD-TEXT-BUTTON', 'MD-ELEVATED-BUTTON',
+        'MD-PRIMARY-TAB', 'MD-SECONDARY-TAB', 'PAPER-TAB', 'BUTTON', 'A', 'DIV'
+    ]);
+    const candidates = deepFind(document, (el) => {
+        const tag = (el.tagName || '').toUpperCase();
+        if (!buttonTags.has(tag)) return false;
+        const txt = (el.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+        const aria = ((el.getAttribute && el.getAttribute('aria-label')) || '').trim().toLowerCase();
+        const id = (el.id || '').toLowerCase();
+        const cmd = ((el.getAttribute && el.getAttribute('command')) || '').toLowerCase();
+        if (id === 'upload-tab' || cmd === 'import-notebook' || cmd === 'upload-notebook') return true;
+        if (tag !== 'DIV' && (txt === 'upload' || txt.includes('upload notebook') || aria.includes('upload notebook'))) return true;
+        if (tag === 'DIV' && (txt === 'upload' || txt === 'upload notebook')) return true;
+        return false;
+    });
+    // Prefer Material 3 homepage button / explicit tab / command over generic containers
+    const preferred =
+        candidates.find((el) => ['MD-OUTLINED-BUTTON', 'MD-FILLED-BUTTON', 'MD-TEXT-BUTTON'].includes((el.tagName || '').toUpperCase())) ||
+        candidates.find((el) => ['MD-PRIMARY-TAB', 'MD-SECONDARY-TAB', 'PAPER-TAB', 'BUTTON'].includes((el.tagName || '').toUpperCase())) ||
+        candidates.find((el) => el.id === 'upload-tab' || (el.getAttribute && ['import-notebook', 'upload-notebook'].includes((el.getAttribute('command') || '').toLowerCase()))) ||
+        candidates[0];
+    if (preferred) {
+        preferred.click();
+        return 'clicked:' + preferred.tagName;
+    }
+
+    const nb = window.colab && window.colab.global && window.colab.global.notebook;
+    if (nb && typeof nb.openUploadDialog === 'function') {
+        nb.openUploadDialog();
+        return 'nb-dialog';
+    }
+    return '';
+    """
+
+    find_file_input_js = """
+    const deepFind = (root, pred, out = []) => {
+        if (!root) return out;
+        const els = root.querySelectorAll ? root.querySelectorAll('*') : [];
+        for (const el of els) {
+            if (pred(el)) out.push(el);
+            if (el.shadowRoot) deepFind(el.shadowRoot, pred, out);
+        }
+        return out;
+    };
+    const inputs = deepFind(document, (el) => el.tagName === 'INPUT' && el.type === 'file');
+    return (
+        inputs.find((el) => el.id === 'upload-notebook') ||
+        inputs.find((el) => String(el.accept || '').toLowerCase().includes('.ipynb')) ||
+        inputs[0] ||
+        null
+    );
+    """
+
+    deadline = time.time() + max(12.0, float(timeout_sec))
     uploaded = False
     while time.time() < deadline:
-        file_inputs = driver.find_elements(By.CSS_SELECTOR, "input[type='file']")
-        if file_inputs:
-            file_inputs[0].send_keys(str(Path(local_notebook_path).resolve()))
+        if "accounts.google.com" in str(driver.current_url):
+            return False
+        file_input = None
+        try:
+            file_inputs = driver.find_elements(css_selector_by, "input#upload-notebook[type='file'], input[type='file']")
+            if file_inputs:
+                file_input = file_inputs[0]
+        except Exception:
+            file_input = None
+        if file_input is None:
+            try:
+                file_input = driver.execute_script(find_file_input_js)
+            except Exception:
+                file_input = None
+        if file_input is not None:
+            file_input.send_keys(str(Path(local_notebook_path).resolve()))
             uploaded = True
             break
-        time.sleep(0.75)
+        try:
+            driver.execute_script(open_upload_js)
+        except Exception:
+            pass
+        time.sleep(1.0)
 
     if not uploaded:
         return False
@@ -3888,6 +4233,7 @@ def run_headless_colab_session(
     model_alias: Optional[str] = None,
     bearer_token: Optional[str] = None,
     local_notebook_path: Optional[Path | str] = None,
+    enable_vision: Optional[bool] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Executes `colab_url` in an isolated headless background browser (`headless_<slug>`),
@@ -3921,6 +4267,7 @@ def run_headless_colab_session(
                 session_slug=session_slug,
                 model_alias=model_alias,
                 bearer_token=effective_bearer,
+                enable_vision=enable_vision,
             )
             return wait_for_directory_daemon_endpoint(
                 repo_dir=project_root,
@@ -5168,6 +5515,15 @@ def _attempt_inplace_endpoint_model_switch(
             vcheck = verify_vram_compatibility(target_model, float(available_vram_gb), config=config)
             if vcheck.get("selected_precision"):
                 req_body["precision"] = vcheck["selected_precision"]
+            if vcheck.get("resolved_checkpoint_repo_id"):
+                req_body["hf_repo_id"] = str(vcheck["resolved_checkpoint_repo_id"])
+        elif "@" in str(target_model):
+            from platodoom.catalog import resolve_model_precision_variant
+            vinfo = resolve_model_precision_variant(target_model, config=config)
+            if vinfo.get("precision"):
+                req_body["precision"] = str(vinfo["precision"])
+            if vinfo.get("hf_repo_id"):
+                req_body["hf_repo_id"] = str(vinfo["hf_repo_id"])
     except Exception:
         pass
 
@@ -5266,6 +5622,7 @@ def ensure_colab_serving_endpoint(
     new_gpu: bool = False,
     force_switch: bool = False,
     consumer_type: str = "cli",
+    enable_vision: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Discovers and verifies a per-directory or interactive-session Colab serving endpoint or provisions one via Keep-Alive Daemon."""
     project_root = resolve_project_root(repo_dir)
@@ -5426,10 +5783,11 @@ def ensure_colab_serving_endpoint(
                     stack_preset=eff_stack_preset,
                     bearer_token=effective_bearer,
                     agent_counts=resolved_ag_counts,
+                    enable_vision=enable_vision,
                 )
             else:
                 sw_ok, sw_err = _attempt_inplace_endpoint_model_switch(
-                    explicit_url, str(model_alias), bearer_token=effective_bearer
+                    explicit_url, str(model_alias), bearer_token=effective_bearer, enable_vision=enable_vision
                 )
             if sw_ok:
                 probe = probe_colab_qwen_endpoint(
@@ -5546,12 +5904,14 @@ def ensure_colab_serving_endpoint(
                             stack_preset=eff_stack_preset,
                             bearer_token=str(tok) if tok else None,
                             agent_counts=resolved_ag_counts,
+                            enable_vision=enable_vision,
                         )
                     else:
                         sw_ok, sw_err = _attempt_inplace_endpoint_model_switch(
                             cand_url,
                             str(model_alias),
                             bearer_token=str(tok) if tok else None,
+                            enable_vision=enable_vision,
                         )
                     if sw_ok:
                         probe = probe_colab_qwen_endpoint(
@@ -5758,6 +6118,7 @@ def ensure_colab_serving_endpoint(
                         stack_preset=eff_stack_preset,
                         bearer_token=eff_adopted_tok,
                         agent_counts=resolved_ag_counts,
+                        enable_vision=enable_vision,
                     )
                 else:
                     sw_ok, _sw_err = _attempt_inplace_endpoint_model_switch(
@@ -5765,6 +6126,7 @@ def ensure_colab_serving_endpoint(
                         target_model,
                         bearer_token=eff_adopted_tok,
                         available_vram_gb=float(cand_vram) if cand_vram is not None else None,
+                        enable_vision=enable_vision,
                     )
                 post_sw_online = False
                 post_sw_probe: Dict[str, Any] = {}
@@ -6008,6 +6370,7 @@ def ensure_colab_serving_endpoint(
                 stack_models=resolved_all_specs or resolved_stack_specs,
                 agent_counts=resolved_ag_counts,
                 model_allocations=model_allocations,
+                enable_vision=enable_vision,
             )
             local_nb_fallback: Optional[Path] = None
             if not colab_url and _has_colab_auth_mock_profile():
@@ -6022,6 +6385,7 @@ def ensure_colab_serving_endpoint(
                     stack_models=resolved_all_specs or resolved_stack_specs,
                     agent_counts=resolved_ag_counts,
                     model_allocations=model_allocations,
+                    enable_vision=enable_vision,
                 )
             if colab_url or local_nb_fallback is not None:
                 headless_kwargs: Dict[str, Any] = {
@@ -6061,6 +6425,7 @@ def ensure_colab_serving_endpoint(
                 stack_models=resolved_all_specs or resolved_stack_specs,
                 agent_counts=resolved_ag_counts,
                 model_allocations=model_allocations,
+                enable_vision=enable_vision,
             )
             waited_rec = wait_for_directory_daemon_endpoint(
                 repo_dir=project_root,
@@ -6350,6 +6715,7 @@ def main() -> int:
                 stack_models=gpu_profile.get("stack_models") if isinstance(gpu_profile.get("stack_models"), list) else None,
                 agent_counts=parsed_agent_counts or (gpu_profile.get("agent_counts") if isinstance(gpu_profile.get("agent_counts"), dict) else None),
                 model_allocations=parsed_models_agents,
+                enable_vision=args.enable_vision,
             )
             local_nb_path: Optional[Path] = None
             if not colab_url and _has_colab_auth_mock_profile():
@@ -6364,6 +6730,7 @@ def main() -> int:
                     stack_models=gpu_profile.get("stack_models") if isinstance(gpu_profile.get("stack_models"), list) else None,
                     agent_counts=parsed_agent_counts or (gpu_profile.get("agent_counts") if isinstance(gpu_profile.get("agent_counts"), dict) else None),
                     model_allocations=parsed_models_agents,
+                    enable_vision=args.enable_vision,
                 )
             if not colab_url and local_nb_path is None:
                 reason = (
@@ -6409,6 +6776,7 @@ def main() -> int:
             model_allocations=parsed_models_agents,
             new_gpu=bool(args.new_gpu),
             force_switch=bool(args.force_switch),
+            enable_vision=args.enable_vision,
         )
         print(json.dumps({"ok": True, "endpoint": rec, "gpu_routing": gpu_profile}))
         return 0

@@ -1,0 +1,7 @@
+platodoom/tools.py
+platodoom/session.py
+platodoom/catalog.py
+platodoom/config.py
+platodoom/onboarding.py
+scripts/omp_qwen_adapter.py
+tests/test_rsi_omp_and_caps_cleanup.py

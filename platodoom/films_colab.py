@@ -7,6 +7,7 @@ with ZERO Google Drive API calls or interactive Drive mount OAuth popups:
 
   Ref2VA Episode Channels:
   - `realism_30step`   -> `notebooks/MiniMax_H3_Episode_Engine.ipynb`
+  - `base_30step`      -> `notebooks/MiniMax_H3_Episode_Engine.ipynb` (zero LoRA / stylized base)
   - `turbo_8step`      -> `notebooks/MiniMax_H3_Prompt_Lab_Turbo8.ipynb`
 
   Character Swap (Video-to-Video) Channels:
@@ -222,7 +223,7 @@ def build_configured_episode_notebook_dict(
     refs_root_name: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any], str, str]:
     """
-    Loads the tracked notebook matching `render_profile` (`realism_30step` or `turbo_8step`)
+    Loads the tracked notebook matching `render_profile` (`realism_30step`, `base_30step`, or `turbo_8step`)
     into memory and stamps the exact GCS/episode `@param` values without mutating disk files.
 
     Returns `(notebook_dict, resolved_profile, notebook_filename, template_path_str)`.
@@ -293,7 +294,24 @@ def build_configured_episode_notebook_dict(
         reroll_int = 0
 
     steps_int = int(resolved_profile.get("steps") or (8 if resolved_profile["profile_id"] == "turbo_8step" else 30))
-    realism_strength = float(resolved_profile.get("realism_lora_strength") or 0.75)
+    rp_id = str(resolved_profile.get("profile_id") or "").strip().lower()
+    use_realism_lora = (
+        False
+        if rp_id in ("base_30step", "turbo_8step")
+        else bool(resolved_profile.get("use_realism_lora", True))
+    )
+    raw_strength = resolved_profile.get("realism_lora_strength")
+    if not use_realism_lora:
+        realism_strength = 0.0
+    elif raw_strength is not None:
+        realism_strength = float(raw_strength)
+    else:
+        realism_strength = 0.75
+    realism_lit = (
+        "0.0"
+        if realism_strength <= 0.0
+        else (f"{realism_strength:.2f}".rstrip("0").rstrip(".") or "0.0")
+    )
 
     replacements: Dict[str, str] = {
         "GCS_BUCKET": json.dumps(bucket),
@@ -303,7 +321,7 @@ def build_configured_episode_notebook_dict(
         "REROLL_CLIP": str(reroll_int),
         "PRODUCTION_STEPS": str(steps_int),
         "STEPS": str(steps_int),
-        "REALISM_LORA_STRENGTH": f"{realism_strength:.2f}".rstrip("0").rstrip(".") if "." in f"{realism_strength:.2f}" else str(realism_strength),
+        "REALISM_LORA_STRENGTH": realism_lit,
         "DRAFT_RESOLUTION": json.dumps(ar_info["draft_resolution"]),
         "ASPECT_RATIO": json.dumps(ar_info["aspect_ratio"]),
     }
@@ -405,7 +423,12 @@ def _align_manifest_for_target_profile(
     """
     aligned = copy.deepcopy(dict(manifest))
     aligned["render_profile"] = dict(target_profile)
-    use_realism = bool(target_profile.get("use_realism_lora", True))
+    target_rp_id = str(target_profile.get("profile_id") or "").strip().lower()
+    use_realism = (
+        False
+        if target_rp_id in ("base_30step", "turbo_8step")
+        else bool(target_profile.get("use_realism_lora", True))
+    )
     clips = aligned.get("clips")
     if isinstance(clips, list):
         for clip in clips:

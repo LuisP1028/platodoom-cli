@@ -2,8 +2,8 @@
 User-Agnostic, Skippable First-Run Onboarding & Credential Management for platodoom.
 
 Provides a seamless single-browser Google Colab sign-in plus clean terminal prompts
-for optional HuggingFace and ngrok tokens (defaulting to free, zero-account Cloudflare
-Quick Tunnels). Every step is skippable on first launch and revisitable anytime via
+for optional HuggingFace and ngrok tokens (using ngrok primary when configured, with
+free zero-account Cloudflare Quick Tunnels as automatic fallback). Every step is skippable on first launch and revisitable anytime via
 `platodoom auth` or `/auth` inside the REPL.
 """
 
@@ -103,12 +103,12 @@ def get_auth_status(
     ngrok_source: Optional[str] = "env" if ngrok_from_env else ("config" if ngrok_from_cfg else None)
 
     saved_tunnel = str(auth_user.get("tunnel_provider") or "").strip().lower()
-    if ngrok_effective and saved_tunnel != "cloudflare":
+    if saved_tunnel == "cloudflare":
+        tunnel_provider = "cloudflare"
+    elif ngrok_effective:
         tunnel_provider = "ngrok"
-    elif saved_tunnel in ("cloudflare", "ngrok"):
-        tunnel_provider = saved_tunnel if (saved_tunnel == "cloudflare" or ngrok_effective) else "cloudflare"
     else:
-        tunnel_provider = "ngrok" if ngrok_effective else "cloudflare"
+        tunnel_provider = "cloudflare"
 
     colab_logged_in = _has_colab_browser_session(env=eff_env)
     drive_oauth_configured = _has_google_drive_oauth_token(config=user_cfg, env=eff_env)
@@ -145,7 +145,7 @@ def format_auth_status(status: Mapping[str, Any]) -> str:
     if status.get("ngrok_token_configured") and status.get("tunnel_provider") == "ngrok":
         tunnel_mark = f"✓ ngrok ({status.get('ngrok_token_preview')}, via {status.get('ngrok_token_source') or 'config'})"
     else:
-        tunnel_mark = "✓ Cloudflare Quick Tunnel (free default, no account required)"
+        tunnel_mark = "✓ Cloudflare Quick Tunnel (automatic fallback, no account required)"
 
     lines = [
         "platodoom Authentication & Setup Status:",
@@ -383,11 +383,11 @@ def run_interactive_onboarding(
                 continue
             if low_ng in ("", "s", "skip"):
                 if not user_cfg["auth"].get("tunnel_provider"):
-                    user_cfg["auth"]["tunnel_provider"] = "ngrok" if initial_status.get("ngrok_token_configured") else "cloudflare"
+                    user_cfg["auth"]["tunnel_provider"] = "ngrok"
                 output_fn(
                     "  Kept existing tunnel configuration."
                     if initial_status.get("ngrok_token_configured")
-                    else "  Using free Cloudflare Quick Tunnel (no token needed)."
+                    else "  Using free Cloudflare Quick Tunnel fallback (no ngrok token configured)."
                 )
                 break
             if low_ng in ("c", "clear", "cloudflare"):

@@ -6,7 +6,7 @@ Governing Standards: platodoom specification, LANGUAGE.md, RULE[user_global]
 Operational Budgets & Invariants:
 1. <= 250ms p95 latency on repositories up to 50,000 files using ripgrep.
 2. Strict payload caps:
-   - <= 24 KB (24,576 bytes) for read_file, find_files, list_dir.
+   - <= 24 KB (24,576 bytes) for find_files, list_dir (read_file is uncapped).
    - <= 16 KB (16,384 bytes) for grep_search, run_command.
 3. Fast binary file rejection (< 1ms): reads first 8KB; if null byte (b'\\x00') present, rejects immediately.
 4. Atomic file operations: temp file + fsync + os.replace pattern for zero file corruption.
@@ -196,8 +196,6 @@ except ImportError:
 # Path to ripgrep binary
 RG_PATH = shutil.which("rg") or ("/opt/homebrew/bin/rg" if Path("/opt/homebrew/bin/rg").is_file() else None)
 
-MAX_READ_FILE_LINES = 400
-MAX_READ_FILE_BYTES = 24576    # 24 KB
 MAX_FIND_FILES_COUNT = 200
 MAX_FIND_FILES_BYTES = 24576   # 24 KB
 MAX_LIST_DIR_BYTES = 24576     # 24 KB
@@ -215,7 +213,7 @@ PLATODOOM_TOOLS_SCHEMA: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "read_file",
-            "description": "Reads contents of a file on the host machine with optional line slicing. Returns 1-indexed lines formatted as 'NNN: <line>'. Fast binary file check rejects non-text files. Capped at 400 lines and 24 KB.",
+            "description": "Reads contents of a file on the host machine with optional line slicing. Returns 1-indexed lines formatted as 'NNN: <line>'. Fast binary file check rejects non-text files.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -479,7 +477,6 @@ def tool_read_file(
     - Resolves relative paths against cwd; allows absolute paths anywhere on host.
     - Enforces check_secret_path_and_redact (blocks ~/.ssh, ~/.aws, redacts .env).
     - Fast binary file check: inspects first 8KB for null byte (b'\\x00') in < 1ms.
-    - Capped at max 400 lines and 24 KB (24,576 bytes).
     """
     resolved = _resolve_active_path(path, cwd)
 
@@ -527,32 +524,15 @@ def tool_read_file(
         return f"[{resolved.name} — empty file, 0 lines]"
     if start > total_lines:
         return f"[{resolved.name} — start_line {start} exceeds total lines ({total_lines})]"
+    if end < start:
+        return f"[{resolved.name} — empty slice {start}-{end} of {total_lines}]"
 
-    # Cap line window at 400 lines
-    if end - start + 1 > MAX_READ_FILE_LINES:
-        end = start + MAX_READ_FILE_LINES - 1
+    formatted_lines = [
+        f"{line_idx:4d}: {lines[line_idx - 1]}"
+        for line_idx in range(start, end + 1)
+    ]
 
-    formatted_lines: List[str] = []
-    accum_bytes = 0
-    truncated = False
-    actual_end = start - 1
-
-    for line_idx in range(start, end + 1):
-        line_text = lines[line_idx - 1]
-        formatted = f"{line_idx:4d}: {line_text}"
-        line_bytes = len(formatted.encode("utf-8")) + 1
-        if accum_bytes + line_bytes > MAX_READ_FILE_BYTES:
-            truncated = True
-            break
-        formatted_lines.append(formatted)
-        accum_bytes += line_bytes
-        actual_end = line_idx
-
-    header = f"[{resolved.name} — showing lines {start}-{actual_end} of {total_lines}"
-    if truncated:
-        header += f" (truncated at {MAX_READ_FILE_BYTES} bytes, next_start_line={actual_end + 1})]"
-    else:
-        header += "]"
+    header = f"[{resolved.name} — showing lines {start}-{end} of {total_lines}]"
 
     return header + "\n" + "\n".join(formatted_lines)
 

@@ -1,0 +1,14 @@
+functional_specification_006.md
+LANGUAGE.md
+platodoom/catalog.py
+platodoom/cli.py
+platodoom/repl.py
+platodoom/session.py
+platodoom/config.py
+platodoom/onboarding.py
+platodoom/standby.py
+scripts/provision_colab_serving.py
+scripts/omp_qwen_adapter.py
+curation/colab_server.py
+notebooks/serve_sandcastle_vllm.ipynb
+wayfinder/20261207T203601-005-c2mz/codebase-map.md

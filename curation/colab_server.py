@@ -855,7 +855,149 @@ _SUPERVISOR_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
         "reasoning_parser": None,
         "modality": "image",
     },
+    "qwen4-35b-official": {
+        "hf_repo_id": "Qwen/Qwen4-35B-A3B-FP8",
+        "base_hf_repo_id": "Qwen/Qwen4-35B-A3B",
+        "quantized_hf_repo_id": "Qwen/Qwen4-35B-A3B-FP8",
+        "source": "huggingface",
+        "total_params_b": 35.0,
+        "active_params_b": 3.8,
+        "is_moe": True,
+        "min_vram_gb": 44.0,
+        "weights_q4_gb": 39.7,
+        "weights_fp8_gb": 39.7,
+        "weights_bf16_gb": 72.7,
+        "disk_fp8_gb": 60.2,
+        "disk_bf16_gb": 113.7,
+        "ple_host_ram_fp8_gb": 20.5,
+        "ple_host_ram_bf16_gb": 41.0,
+        "model_type": "qwen4_moe",
+        "architecture": "Qwen4MoeForConditionalGeneration",
+        "quant_method": "fp8",
+        "torch_dtype": "bfloat16",
+        "max_pos": 1048576,
+        "vocab_size": 248320,
+        "kv_bytes_nvfp4": 6080.0,
+        "kv_bytes_fp8": 10560.0,
+        "kv_bytes_bf16": 21120.0,
+        "state_bytes": 64389120,
+        "tool_parser": "qwen4",
+        "reasoning_parser": "qwen4",
+        "max_model_len": 1048576,
+        "max_model_len_a100": 1048576,
+        "trust_remote_code": True,
+        "ple_offload": True,
+        "has_mtp": True,
+        "supports_vision": True,
+        "vision_capable": True,
+        "supported_hardware_tiers": ["G4", "H100", "A100-80GB"],
+        "precision_variants": {
+            "FP8": {"hf_repo_id": "Qwen/Qwen4-35B-A3B-FP8", "weights_gb": 39.7, "min_vram_gb": 44.0, "ple_host_ram_gb": 20.5, "disk_gb": 60.2, "allowed_gpus": ["G4", "H100", "A100-80GB"], "has_mtp": True},
+            "BF16": {"hf_repo_id": "Qwen/Qwen4-35B-A3B", "weights_gb": 72.7, "min_vram_gb": 79.5, "ple_host_ram_gb": 41.0, "disk_gb": 113.7, "allowed_gpus": ["G4"], "has_mtp": True},
+        },
+        "modality": "text",
+    },
+    "qwen4-cyberfrost-35b": {
+        "hf_repo_id": "Blackfrost-AI/Cyber-Frost-35B-FP8",
+        "base_hf_repo_id": "Blackfrost-AI/Cyber-Frost-35B",
+        "quantized_hf_repo_id": "Blackfrost-AI/Cyber-Frost-35B-FP8",
+        "source": "huggingface",
+        "total_params_b": 35.0,
+        "active_params_b": 3.8,
+        "is_moe": True,
+        "min_vram_gb": 40.5,
+        "weights_q4_gb": 36.0,
+        "weights_fp8_gb": 36.0,
+        "weights_nvfp4_gb": 27.9,
+        "weights_bf16_gb": 67.0,
+        "disk_fp8_gb": 61.4,
+        "disk_nvfp4_gb": 47.3,
+        "disk_bf16_gb": 114.0,
+        "ple_host_ram_fp8_gb": 20.5,
+        "ple_host_ram_nvfp4_gb": 20.5,
+        "ple_host_ram_bf16_gb": 41.0,
+        "model_type": "qwen4_moe",
+        "architecture": "Qwen4MoeForConditionalGeneration",
+        "quant_method": "fp8",
+        "torch_dtype": "bfloat16",
+        "max_pos": 1048576,
+        "vocab_size": 248320,
+        "kv_bytes_nvfp4": 6080.0,
+        "kv_bytes_fp8": 10560.0,
+        "kv_bytes_bf16": 21120.0,
+        "state_bytes": 64389120,
+        "tool_parser": "qwen4",
+        "reasoning_parser": "qwen4",
+        "max_model_len": 1048576,
+        "max_model_len_a100": 1048576,
+        "trust_remote_code": True,
+        "ple_offload": True,
+        "has_mtp": True,
+        "supports_vision": True,
+        "vision_capable": True,
+        "supported_hardware_tiers": ["G4", "H100", "A100-80GB"],
+        "precision_variants": {
+            "FP8": {"hf_repo_id": "Blackfrost-AI/Cyber-Frost-35B-FP8", "weights_gb": 36.0, "min_vram_gb": 40.5, "ple_host_ram_gb": 20.5, "disk_gb": 61.4, "allowed_gpus": ["G4", "H100", "A100-80GB"], "has_mtp": True},
+            "NVFP4": {"hf_repo_id": "Blackfrost-AI/Cyber-Frost-35B-NVFP4", "weights_gb": 27.9, "min_vram_gb": 32.5, "ple_host_ram_gb": 20.5, "disk_gb": 47.3, "allowed_gpus": ["G4"], "has_mtp": True},
+            "BF16": {"hf_repo_id": "Blackfrost-AI/Cyber-Frost-35B", "weights_gb": 67.0, "min_vram_gb": 73.5, "ple_host_ram_gb": 41.0, "disk_gb": 114.0, "allowed_gpus": ["G4"], "has_mtp": True},
+        },
+        "modality": "text",
+    },
+    "qwen4-obliteratus-35b": {
+        "hf_repo_id": "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED",
+        "base_hf_repo_id": "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED",
+        "quantized_hf_repo_id": "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED",
+        "source": "huggingface",
+        "total_params_b": 35.0,
+        "active_params_b": 3.8,
+        "is_moe": True,
+        "min_vram_gb": 78.5,
+        "weights_q4_gb": 72.0,
+        "weights_bf16_gb": 72.0,
+        "disk_bf16_gb": 111.9,
+        "ple_host_ram_bf16_gb": 41.0,
+        "model_type": "qwen4_moe",
+        "architecture": "Qwen4MoeForConditionalGeneration",
+        "quant_method": None,
+        "torch_dtype": "bfloat16",
+        "max_pos": 1048576,
+        "vocab_size": 248320,
+        "kv_bytes_nvfp4": 6080.0,
+        "kv_bytes_fp8": 10560.0,
+        "kv_bytes_bf16": 21120.0,
+        "state_bytes": 64389120,
+        "tool_parser": "qwen4",
+        "reasoning_parser": "qwen4",
+        "max_model_len": 1048576,
+        "max_model_len_a100": 1048576,
+        "trust_remote_code": True,
+        "ple_offload": True,
+        "has_mtp": False,
+        "supports_vision": True,
+        "vision_capable": True,
+        "supported_hardware_tiers": ["G4"],
+        "precision_variants": {
+            "BF16": {"hf_repo_id": "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED", "weights_gb": 72.0, "min_vram_gb": 78.5, "ple_host_ram_gb": 41.0, "disk_gb": 111.9, "allowed_gpus": ["G4"], "has_mtp": False},
+        },
+        "modality": "text",
+    },
 }
+
+QWEN4_MODEL_ALIASES: Tuple[str, ...] = (
+    "qwen4-35b-official",
+    "qwen4-cyberfrost-35b",
+    "qwen4-obliteratus-35b",
+)
+DEFAULT_VLLM_VENV_DIR: str = "/opt/vllm-venv"
+DEFAULT_VLLM_BIN: str = "/opt/vllm-venv/bin/vllm"
+QWEN4_VLLM_VENV_DIR: str = "/opt/vllm-qwen4-venv"
+QWEN4_VLLM_BIN: str = "/opt/vllm-qwen4-venv/bin/vllm"
+QWEN4_VLLM_SENTINEL_PATH: str = "/opt/vllm-qwen4-venv/.platodoom_qwen4_ready.json"
+QWEN4_VLLM_WHEEL_INDEX_URL: str = "https://wheels.vllm.ai/nightly"
+QWEN4_VLLM_WHEEL_SPEC: str = (
+    "https://wheels.vllm.ai/54d590dfea08569e5b366ac52fa78aea37015697/"
+    "vllm-0.35.0rc1.dev448%2Bg54d590dfe-cp38-abi3-manylinux_2_28_x86_64.whl"
+)
 
 _SUPERVISOR_FLOAT16_REPOS = frozenset(
     {
@@ -955,8 +1097,10 @@ except ImportError:
         p = str(precision or "Q4").strip().upper()
         if p in ("BF16", "BFLOAT16", "FP16", "FLOAT16"):
             return "BF16"
-        if p in ("FP8",):
+        if p in ("FP8", "FLOAT8"):
             return "FP8"
+        if p in ("NVFP4", "FP4", "W4A4", "MODELOPT", "MODELOPT_FP4"):
+            return "NVFP4"
         if p in ("Q8", "INT8", "8BIT"):
             return "Q8"
         return "Q4"
@@ -966,6 +1110,7 @@ except ImportError:
         *,
         language_model_only: bool = False,
         quant_method: Optional[str] = None,
+        parsed_config: Optional[Mapping[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
         if not checkpoint_dir:
             return None
@@ -986,20 +1131,51 @@ except ImportError:
             "model.mtp.",
         )
         det_q = str(quant_method or "").strip().lower() or None
-        cfg_f = cp / "config.json"
-        if cfg_f.is_file() and not det_q:
+        cfg_obj = parsed_config if isinstance(parsed_config, Mapping) else None
+        if cfg_obj is None and not det_q:
+            cfg_f = cp / "config.json"
+            if cfg_f.is_file():
+                try:
+                    loaded_c = json.loads(cfg_f.read_text(encoding="utf-8"))
+                    if isinstance(loaded_c, Mapping):
+                        cfg_obj = loaded_c
+                except Exception:
+                    pass
+        if isinstance(cfg_obj, Mapping) and not det_q:
+            qc = cfg_obj.get("quantization_config") or {}
+            if isinstance(qc, Mapping) and qc.get("quant_method"):
+                det_q = str(qc["quant_method"]).strip().lower()
+
+        idx_file = cp / "model.safetensors.index.json"
+        has_mtp_from_index: Optional[bool] = None
+        st_list: List[Path] = []
+        if idx_file.is_file():
             try:
-                qc = (json.loads(cfg_f.read_text(encoding="utf-8")) or {}).get("quantization_config") or {}
-                if isinstance(qc, Mapping) and qc.get("quant_method"):
-                    det_q = str(qc["quant_method"]).strip().lower()
+                idx_obj = json.loads(idx_file.read_text(encoding="utf-8"))
+                wmap = idx_obj.get("weight_map") if isinstance(idx_obj, Mapping) else None
+                if isinstance(wmap, Mapping) and wmap:
+                    has_mtp_from_index = any(str(k).strip().lower().startswith(("mtp.", "model.mtp.")) for k in wmap)
+                    seen_s: set[str] = set()
+                    for sh in wmap.values():
+                        sh_s = str(sh)
+                        if sh_s not in seen_s:
+                            seen_s.add(sh_s)
+                            cand_p = cp / sh_s
+                            if cand_p.is_file():
+                                st_list.append(cand_p)
             except Exception:
                 pass
-        st_list = sorted(p for p in cp.glob("*.safetensors") if p.is_file())
+        if not st_list:
+            st_list = sorted(p for p in cp.glob("*.safetensors") if p.is_file())
         if not st_list:
             return None
+
         disk_b = 0
         tot_b = 0
         nlm_b = 0
+        ple_b = 0
+        mtp_b = 0
+        mtp_cnt = 0
         for sp in st_list:
             fsz = sp.stat().st_size
             disk_b += fsz
@@ -1013,25 +1189,44 @@ except ImportError:
                             if isinstance(ho, Mapping):
                                 sb = 0
                                 sn = 0
+                                sple = 0
+                                smtp = 0
+                                smtpc = 0
                                 for tn, tm in ho.items():
                                     if tn != "__metadata__" and isinstance(tm, Mapping):
                                         offs = tm.get("data_offsets")
                                         if isinstance(offs, Sequence) and len(offs) == 2:
                                             spn = max(0, int(offs[1]) - int(offs[0]))
                                             sb += spn
-                                            if any(str(tn).lower().startswith(px) for px in non_lm_pfx):
+                                            t_low = str(tn).strip().lower()
+                                            if "ple_embedding.ngram_embedding" in t_low:
+                                                sple += spn
+                                            elif t_low.startswith(("mtp.", "model.mtp.")):
+                                                smtp += spn
+                                                smtpc += 1
+                                                sn += spn
+                                            elif any(t_low.startswith(px) for px in non_lm_pfx):
                                                 sn += spn
                                 if sb > 0:
                                     tot_b += sb
                                     nlm_b += sn
+                                    ple_b += sple
+                                    mtp_b += smtp
+                                    mtp_cnt += smtpc
                                     continue
             except Exception:
                 pass
             tot_b += fsz
         excl_b = nlm_b if language_model_only else 0
-        lm_b = max(1, tot_b - excl_b)
+        lm_b = max(1, tot_b - ple_b - excl_b)
         lm_gib = lm_b / float(1024 ** 3)
+        ple_gib = ple_b / float(1024 ** 3)
         repack = 1.025 if det_q in ("gptq", "auto_gptq", "awq", "compressed-tensors") else 1.005
+        has_mtp_w = (
+            bool(mtp_cnt > 0 or mtp_b > 0)
+            if (mtp_cnt > 0 or has_mtp_from_index is None)
+            else bool(has_mtp_from_index)
+        )
         return {
             "disk_checkpoint_bytes": int(disk_b),
             "disk_checkpoint_gib": round(disk_b / float(1024 ** 3), 4),
@@ -1039,10 +1234,16 @@ except ImportError:
             "total_tensor_gib": round(tot_b / float(1024 ** 3), 4),
             "lm_tensor_bytes": int(lm_b),
             "lm_tensor_gib": round(lm_gib, 4),
+            "gpu_resident_tensor_gib": round(lm_gib, 4),
             "active_tensor_gib": round(lm_gib, 4),
             "excluded_non_lm_bytes": int(excl_b),
             "excluded_non_lm_gib": round(excl_b / float(1024 ** 3), 4),
             "excluded_multimodal_or_mtp_gib": round(excl_b / float(1024 ** 3), 4),
+            "offloaded_ple_host_ram_bytes": int(ple_b),
+            "offloaded_ple_host_ram_gib": round(ple_gib, 4),
+            "has_ple_offload": bool(ple_b > 0),
+            "has_mtp_weights": bool(has_mtp_w),
+            "mtp_tensor_bytes": int(mtp_b),
             "estimated_gpu_weights_gib": round(lm_gib * repack, 4),
             "shard_count": len(st_list),
             "quant_method": det_q,
@@ -1056,7 +1257,16 @@ except ImportError:
             d["model_alias"] = clean
             return d
         for k, v in _SUPERVISOR_MODEL_SPECS.items():
-            if clean.lower() in (k.lower(), str(v.get("hf_repo_id") or "").lower(), str(v.get("quantized_hf_repo_id") or "").lower()):
+            cand_repos = {
+                k.lower(),
+                str(v.get("hf_repo_id") or "").lower(),
+                str(v.get("base_hf_repo_id") or "").lower(),
+                str(v.get("quantized_hf_repo_id") or "").lower(),
+            }
+            for pv in (v.get("precision_variants") or {}).values():
+                if isinstance(pv, Mapping) and pv.get("hf_repo_id"):
+                    cand_repos.add(str(pv["hf_repo_id"]).lower())
+            if clean.lower() in cand_repos:
                 d = dict(v)
                 d["model_alias"] = k
                 return d
@@ -1064,7 +1274,14 @@ except ImportError:
 
     def resolve_model_precision_variant(model_alias: str, precision: Optional[str] = None, config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         prof = resolve_model_profile(model_alias)
-        norm = normalize_precision_code(precision)
+        pvars = prof.get("precision_variants") if isinstance(prof.get("precision_variants"), Mapping) else {}
+        norm = normalize_precision_code(precision) if precision else (next(iter(pvars.keys()), "Q4") if pvars else "Q4")
+        if pvars:
+            if norm not in pvars:
+                raise ValueError(f"Precision '{precision}' ({norm}) not allowed for '{model_alias}'. Allowed: {list(pvars.keys())}")
+            pv = dict(pvars[norm])
+            pv["precision"] = norm
+            return pv
         if norm == "BF16":
             return {"hf_repo_id": prof["hf_repo_id"], "precision": "BF16", "weights_gb": prof["weights_bf16_gb"]}
         return {
@@ -1074,7 +1291,9 @@ except ImportError:
         }
 
     def resolve_download_ignore_patterns(repo_id: str, precision: str = "") -> List[str]:
-        return ["*.msgpack", "*.h5", "consolidated*", "*.pth", "*.gguf"]
+        if "gguf" in str(repo_id or "").lower() or "gguf" in str(precision or "").lower():
+            return ["*.bin", "original/*", "*.msgpack", "*.h5", "*.pth", "consolidated*"]
+        return ["*.gguf", "gguf/*", "*.bin", "original/*", "*.msgpack", "*.h5", "*.pth", "consolidated*"]
 
     def verify_vram_compatibility(
         model_alias: str,
@@ -1082,16 +1301,54 @@ except ImportError:
         config: Optional[Dict[str, Any]] = None,
         precision: Optional[str] = None,
     ) -> Dict[str, Any]:
-        clean = str(model_alias or "").strip().split("@", 1)[0].strip()
-        prof = _SUPERVISOR_MODEL_SPECS.get(clean)
+        raw_al = str(model_alias or "").strip()
+        inline_p = None
+        if "@" in raw_al and not _is_valid_local_checkpoint_dir(raw_al):
+            raw_al, inline_p = raw_al.split("@", 1)
+            raw_al = raw_al.strip()
+            inline_p = inline_p.strip() or None
+        eff_p = precision or inline_p
+        prof = _SUPERVISOR_MODEL_SPECS.get(raw_al)
+        avail = float(available_vram_gb)
+        inferred_t = "G4" if avail >= 88.0 else ("H100" if avail >= 74.0 else ("A100" if avail >= 35.0 else ("L4" if avail >= 21.0 else "T4")))
+        if prof and str(prof.get("model_type") or "") == "qwen4_moe":
+            pvars = prof.get("precision_variants") or {}
+            norm_p = normalize_precision_code(eff_p) if eff_p else next(iter(pvars.keys()), "FP8")
+            if norm_p not in pvars:
+                return {
+                    "compatible": False,
+                    "requested_model": raw_al,
+                    "available_vram_gb": avail,
+                    "diagnostic": f"Precision '{norm_p}' is not published for '{raw_al}'. Allowed: {list(pvars.keys())}.",
+                }
+            pv = pvars[norm_p]
+            allowed_g = pv.get("allowed_gpus") or prof.get("supported_hardware_tiers") or ["G4"]
+            if inferred_t not in allowed_g and not (inferred_t == "H100" and "A100-80GB" in allowed_g):
+                return {
+                    "compatible": False,
+                    "requested_model": raw_al,
+                    "required_min_vram_gb": float(pv.get("min_vram_gb", prof["min_vram_gb"])),
+                    "available_vram_gb": avail,
+                    "diagnostic": f"'{raw_al}' ({norm_p}) requires GPU tier in {allowed_g}; current {inferred_t} ({avail:.1f} GB) is incompatible.",
+                }
+            return {
+                "compatible": True,
+                "active_model": raw_al,
+                "available_vram_gb": avail,
+                "active_precision": norm_p,
+                "selected_precision": norm_p,
+                "normalized_precision": norm_p,
+                "resolved_checkpoint_repo_id": pv.get("hf_repo_id"),
+                "quantized_hf_repo_id": pv.get("hf_repo_id"),
+            }
         min_vram = float(prof["min_vram_gb"]) if prof else 7.5
-        if float(available_vram_gb) >= min_vram:
+        if avail >= min_vram:
             res: Dict[str, Any] = {
                 "compatible": True,
-                "active_model": clean,
-                "available_vram_gb": float(available_vram_gb),
+                "active_model": raw_al,
+                "available_vram_gb": avail,
             }
-            norm_p = normalize_precision_code(precision) if precision else ("BF16" if prof and float(available_vram_gb) >= float(prof["weights_bf16_gb"]) + 6.0 else "Q4")
+            norm_p = normalize_precision_code(eff_p) if eff_p else ("BF16" if prof and avail >= float(prof["weights_bf16_gb"]) + 6.0 else "Q4")
             res["active_precision"] = norm_p
             res["selected_precision"] = norm_p
             res["normalized_precision"] = norm_p
@@ -1100,12 +1357,12 @@ except ImportError:
             return res
         return {
             "compatible": False,
-            "requested_model": clean,
+            "requested_model": raw_al,
             "required_min_vram_gb": min_vram,
-            "available_vram_gb": float(available_vram_gb),
+            "available_vram_gb": avail,
             "fallback_alias": "qwen-9b",
             "diagnostic": (
-                f"Physical VRAM {available_vram_gb:.1f} GB is below {clean} floor ({min_vram:.1f} GB). "
+                f"Physical VRAM {avail:.1f} GB is below {raw_al} floor ({min_vram:.1f} GB). "
                 f"Switch rejected without silent fallback."
             ),
         }
@@ -1209,7 +1466,12 @@ except ImportError:
         rp = prof.get("reasoning_parser")
         mtype = str(prof.get("model_type") or "")
         low = clean.lower()
-        if rp == "deepseek_r1" or "r1-" in low:
+        is_q4 = mtype in ("qwen4_moe", "qwen4_moe_text", "qwen4") or clean in QWEN4_MODEL_ALIASES or any(t in low for t in ("qwen4", "cyber-frost-35b", "cyberfrost-35b"))
+        if is_q4:
+            family = "qwen4_moe"
+            tp = tp or "qwen4"
+            rp = rp or "qwen4"
+        elif rp == "deepseek_r1" or "r1-" in low:
             family = "deepseek_r1_distill"
         elif mtype == "deepseek_v2" or "deepseek-v2" in low:
             family = "deepseek_v2_lite"
@@ -1227,11 +1489,11 @@ except ImportError:
             "tool_call_parser": tp,
             "reasoning_parser": rp,
             "enable_auto_tool_choice": bool(tp),
-            "supports_thinking_toggle": bool(rp == "qwen3"),
-            "supports_enable_thinking": bool(rp == "qwen3"),
+            "supports_thinking_toggle": bool(rp in ("qwen3", "qwen4")),
+            "supports_enable_thinking": bool(rp in ("qwen3", "qwen4")),
             "client_prompt_tool_fallback": bool(tp is None),
-            "mamba_hybrid": mtype in ("qwen3_5", "qwen3_5_moe"),
-            "language_model_only": mtype in ("qwen3_5", "qwen3_5_moe"),
+            "mamba_hybrid": bool(is_q4 or mtype in ("qwen3_5", "qwen3_5_moe")),
+            "language_model_only": bool(is_q4 or mtype in ("qwen3_5", "qwen3_5_moe")),
         }
 
     def estimate_model_kv_and_state_footprint(
@@ -1243,11 +1505,39 @@ except ImportError:
     ) -> Dict[str, Any]:
         clean = str(model_alias or "").strip().split("@", 1)[0].strip()
         prof = _SUPERVISOR_MODEL_SPECS.get(clean, {})
-        use_fp8 = str(kv_cache_dtype).lower().startswith("fp8") and str(prof.get("model_type") or "") != "deepseek_v2"
+        mt = str(prof.get("model_type") or "").lower()
+        is_q4 = mt in ("qwen4_moe", "qwen4_moe_text", "qwen4") or clean in QWEN4_MODEL_ALIASES or any(t in clean.lower() for t in ("qwen4", "cyber-frost-35b", "cyberfrost-35b"))
+        kv_norm = str(kv_cache_dtype or "auto").strip().lower()
+        use_nvfp4 = is_q4 and kv_norm in ("nvfp4", "fp4")
+        use_fp8 = kv_norm.startswith("fp8") and mt != "deepseek_v2"
+        if is_q4:
+            if use_nvfp4:
+                kv_b = float(prof.get("kv_bytes_nvfp4", 6080.0))
+            elif use_fp8:
+                kv_b = float(prof.get("kv_bytes_fp8", 10560.0))
+            else:
+                kv_b = float(prof.get("kv_bytes_bf16", 21120.0))
+            st_b = int(prof.get("state_bytes", 64389120))
+            aligned_tok = 64
+            aligned_b = int(round(aligned_tok * kv_b))
+            seq_b = kv_b * int(max_model_len) + st_b
+            return {
+                "kv_bytes_per_token": kv_b,
+                "kv_gb_per_seq_at_max_len": round((kv_b * int(max_model_len)) / float(1024 ** 3), 6),
+                "gdn_bytes_per_seq": float(st_b),
+                "gdn_gb_per_seq": round(st_b / float(1024 ** 3), 6),
+                "total_gb_per_seq_at_max_len": round(seq_b / float(1024 ** 3), 6),
+                "aligned_block_tokens": aligned_tok,
+                "unified_aligned_block_bytes": aligned_b,
+                "unified_aligned_block_gib": round(aligned_b / float(1024 ** 3), 6),
+                "is_hybrid_gdn": True,
+                "is_qwen4": True,
+                "is_mla": False,
+            }
         kv_b = float(prof.get("kv_bytes_fp8" if use_fp8 else "kv_bytes_bf16", 65536.0))
         st_b = int(prof.get("state_bytes", 0))
-        is_hyb = str(prof.get("model_type") or "") in ("qwen3_5", "qwen3_5_moe")
-        is_mla = str(prof.get("model_type") or "") == "deepseek_v2"
+        is_hyb = mt in ("qwen3_5", "qwen3_5_moe")
+        is_mla = mt == "deepseek_v2"
         aligned_tok = int(prof.get("aligned_block_tokens_fp8") or 16) if is_hyb else 16
         aligned_b = int(prof.get("aligned_block_bytes_fp8") or int(aligned_tok * kv_b)) if is_hyb else int(16 * kv_b)
         if is_hyb and not use_fp8:
@@ -1263,6 +1553,7 @@ except ImportError:
             "unified_aligned_block_bytes": aligned_b,
             "unified_aligned_block_gib": round(aligned_b / float(1024 ** 3), 6),
             "is_hybrid_gdn": is_hyb,
+            "is_qwen4": False,
             "is_mla": is_mla,
         }
 
@@ -1284,7 +1575,7 @@ except ImportError:
         work_tok = min(max(512, int(max_model_len or 16384)), 2048)
         work_kv = (float(fp["kv_bytes_per_token"]) * work_tok) / float(1024 ** 3)
         per_seq = max(0.02, work_kv + float(fp["gdn_gb_per_seq"]))
-        if fp.get("is_hybrid_gdn") and float(fp.get("unified_aligned_block_gib", 0.0)) > 0.0:
+        if fp.get("is_hybrid_gdn") and not fp.get("is_qwen4") and float(fp.get("unified_aligned_block_gib", 0.0)) > 0.0:
             per_seq = max(per_seq, 2.0 * float(fp["unified_aligned_block_gib"]))
         raw_s = max(1, int(usable // per_seq))
         if raw_s < 16:
@@ -2908,19 +3199,29 @@ def stage_checkpoint_to_disk(
 
         if importlib.util.find_spec("hf_transfer") is not None:
             os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
+        os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
         try:
             ignore_pats = resolve_download_ignore_patterns(
                 repo_id,
                 precision=str(resolved_spec.get("precision") or ""),
             )
         except Exception:
-            ignore_pats = ["*.msgpack", "*.h5", "consolidated*"]
-        snapshot_download(
-            repo_id=repo_id,
-            local_dir=str(target_dir),
-            ignore_patterns=ignore_pats,
-            token=hf_token,
-        )
+            ignore_pats = ["*.gguf", "gguf/*", "*.bin", "original/*", "*.msgpack", "*.h5", "*.pth", "consolidated*"]
+        dl_kwargs: Dict[str, Any] = {
+            "repo_id": repo_id,
+            "local_dir": str(target_dir),
+            "ignore_patterns": ignore_pats,
+            "token": hf_token,
+        }
+        try:
+            dl_sig = inspect.signature(snapshot_download)
+            if "max_workers" in dl_sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in dl_sig.parameters.values()
+            ):
+                dl_kwargs["max_workers"] = 12
+        except Exception:
+            pass
+        snapshot_download(**dl_kwargs)
     except Exception as exc:
         exc_cls = exc.__class__.__name__
         exc_msg = str(exc)
@@ -3342,7 +3643,7 @@ def resolve_target_catalog_max_model_len(
         req = int(requested_max_model_len)
         if tier_up == "T4":
             eff_target = min(req, 16384)
-        elif req == 16384 and cat_target > 16384:
+        elif (req == 16384 and cat_target > 16384) or (req == 32768 and cat_target >= 131072):
             eff_target = cat_target
         else:
             eff_target = req
@@ -3366,11 +3667,12 @@ def compute_physical_vllm_memory_budget(
     active_slot_count: int = 1,
     compute_capability: Tuple[int, int] = (8, 9),
     is_q35_hybrid: bool = False,
+    is_qwen4: Optional[bool] = None,
     is_quantized_marlin: bool = False,
     tier_seq_cap: int = 256,
     agent_count: int = 1,
 ) -> Dict[str, Any]:
-    """First-principles physical GPU memory budget & parameter solver for `vllm serve` (Spec 871 §3.1–§3.2 & Spec 874 §4.5).
+    """First-principles physical GPU memory budget & parameter solver for `vllm serve` (Spec 871 §3.1–§3.2, Spec 874 §4.5, Spec 006 §4.2).
 
     Prioritizes reaching the target `max_model_len` for active agent concurrency (`target_seqs`) before scaling
     unused `max_num_seqs` slots, while safely clamping context length on tight-VRAM tiers to prevent CUDA OOM.
@@ -3411,19 +3713,29 @@ def compute_physical_vllm_memory_budget(
     post_weight_budget_gib = slot_budget_gib - weights
     raw_post_weight_feasible = post_weight_budget_gib >= 1.5
 
-    # 2. Exact KV + Mamba `'align'` block footprint
+    # 2. Exact KV + Mamba/GDN footprint
     req_len_clamped = max(1024, min(int(requested_max_model_len or 16384), int(native_max_pos or 32768)))
     fp = estimate_model_kv_and_state_footprint(
         clean_alias or "qwen-9b",
         max_model_len=req_len_clamped,
         kv_cache_dtype=kv_cache_dtype,
     )
+    eff_is_qwen4 = bool(
+        is_qwen4
+        if is_qwen4 is not None
+        else (
+            fp.get("is_qwen4")
+            or str(spec_entry.get("model_type") or "").lower() == "qwen4_moe"
+            or clean_alias in QWEN4_MODEL_ALIASES
+        )
+    )
+    use_q35_aligned_blocks = bool(is_q35_hybrid and not eff_is_qwen4)
     aligned_block_tokens = max(16, int(fp.get("aligned_block_tokens") or 16))
     aligned_block_gib = float(fp.get("unified_aligned_block_gib") or 0.0)
     if aligned_block_gib <= 0.0:
         aligned_block_gib = max(1e-4, (float(fp["kv_bytes_per_token"]) * aligned_block_tokens) / float(1024 ** 3))
 
-    # 3. Physical startup memory equation: forward workspace + inductor/CUDAGraph pool + 64 minimal profiling blocks
+    # 3. Physical startup memory equation: forward workspace + inductor/CUDAGraph pool + minimal profiling blocks
     eager_workspace_gib = (
         1.20
         + 0.035 * active_params_b
@@ -3431,7 +3743,7 @@ def compute_physical_vllm_memory_budget(
         + (0.40 if is_quantized_marlin else 0.0)
     )
     compile_cudagraph_overhead_gib = 1.50 + 0.05 * total_params_b
-    profiling_kv_gib = max(1.20, 64.0 * aligned_block_gib)
+    profiling_kv_gib = 1.80 if eff_is_qwen4 else max(1.20, 64.0 * aligned_block_gib)
     compile_required_headroom_gib = (
         eager_workspace_gib + compile_cudagraph_overhead_gib + profiling_kv_gib
     )
@@ -3447,11 +3759,11 @@ def compute_physical_vllm_memory_budget(
         else (eager_workspace_gib + 0.55 * compile_cudagraph_overhead_gib)
     )
     net_kv_pool_gib = max(0.0, post_weight_budget_gib - active_runtime_workspace_gib)
-    min_4k_blocks = max(2, math.ceil(4096 / float(aligned_block_tokens))) if is_q35_hybrid else 0
+    min_4k_blocks = max(2, math.ceil(4096 / float(aligned_block_tokens))) if use_q35_aligned_blocks else 0
     min_4k_kv_gib = (
         (min_4k_blocks * aligned_block_gib)
-        if is_q35_hybrid
-        else ((float(fp["kv_bytes_per_token"]) * 4096) / float(1024 ** 3))
+        if use_q35_aligned_blocks
+        else (((float(fp["kv_bytes_per_token"]) * 4096) / float(1024 ** 3)) + float(fp.get("gdn_gb_per_seq") or 0.0))
     )
     min_required_kv_gib = max(1.0, min_4k_kv_gib)
     vram_feasible = bool(raw_post_weight_feasible and net_kv_pool_gib >= min_required_kv_gib)
@@ -3464,23 +3776,23 @@ def compute_physical_vllm_memory_budget(
     else:
         clamped_max_len = req_len_clamped
         single_seq_full_gib = float(fp.get("total_gb_per_seq_at_max_len") or 0.0)
-        if is_q35_hybrid:
+        if use_q35_aligned_blocks:
             blocks_for_req_len = max(2, math.ceil(req_len_clamped / float(aligned_block_tokens)))
             single_seq_full_gib = max(single_seq_full_gib, blocks_for_req_len * aligned_block_gib)
 
-        # Context-first KV policy (Spec 874 §4.5 & §5.5): prioritize reaching the model's catalog
-        # max_model_len whenever a single max-length sequence fits safely within 75% of the KV pool
-        # (leaving >= 25% headroom for concurrent peer blocks & prefix cache while vLLM PagedAttention
-        # queues excess concurrency cleanly instead of starving max_model_len to 4K-8K at high agent_count).
+        # Context-first KV policy (Spec 874 §4.5 & Spec 006 §4.2): prioritize reaching the model's catalog
+        # max_model_len whenever a single max-length sequence fits safely within 75% of the KV pool.
         max_single_seq_share_gib = max(aligned_block_gib * 3.0, net_kv_pool_gib * 0.75)
 
         if single_seq_full_gib > max_single_seq_share_gib:
-            if is_q35_hybrid:
+            if use_q35_aligned_blocks:
                 safe_blocks = max(2, int(max_single_seq_share_gib // aligned_block_gib))
                 raw_safe_tokens = safe_blocks * aligned_block_tokens
             else:
                 kv_bpt = max(1.0, float(fp["kv_bytes_per_token"]))
-                raw_safe_tokens = int((max_single_seq_share_gib * (1024 ** 3)) // kv_bpt)
+                gdn_gib = float(fp.get("gdn_gb_per_seq") or 0.0) if eff_is_qwen4 else 0.0
+                avail_kv_gib = max(0.05, max_single_seq_share_gib - gdn_gib)
+                raw_safe_tokens = int((avail_kv_gib * (1024 ** 3)) // kv_bpt)
             snapped_len = max(4096, (raw_safe_tokens // 2048) * 2048)
             clamped_max_len = min(req_len_clamped, snapped_len)
 
@@ -3504,7 +3816,7 @@ def compute_physical_vllm_memory_budget(
         working_tokens = min(max(512, clamped_max_len), 4096 if clamped_max_len >= 32768 else 2048)
         working_kv_gib = (float(fp["kv_bytes_per_token"]) * working_tokens) / float(1024 ** 3)
         per_seq_working_gib = max(0.02, working_kv_gib + float(fp.get("gdn_gb_per_seq") or 0.0))
-        if is_q35_hybrid:
+        if use_q35_aligned_blocks:
             per_seq_working_gib = max(per_seq_working_gib, 3.0 * aligned_block_gib)
         physical_seq_cap = max(1, min(256, int(net_kv_pool_gib // per_seq_working_gib)))
 
@@ -3578,6 +3890,382 @@ def _resolve_env_vision_toggle() -> Optional[bool]:
     return None
 
 
+_VENV_FST_CACHE: Dict[str, bool] = {}
+
+
+def _is_qwen4_model_target(
+    model_alias: str = "",
+    model_type: str = "",
+    meta: Optional[Mapping[str, Any]] = None,
+    ckpt_str: str = "",
+) -> bool:
+    """Deterministic predicate returning True iff target model/checkpoint is Qwen4 (`qwen4_moe`)."""
+    clean = str(model_alias or "").strip().split("@", 1)[0].strip().lower()
+    mt = str(model_type or "").strip().lower()
+    if mt in ("qwen4_moe", "qwen4_moe_text", "qwen4"):
+        return True
+    if clean in QWEN4_MODEL_ALIASES:
+        return True
+    if any(tok in clean for tok in ("qwen4", "qwen4_moe", "cyber-frost-35b", "cyberfrost-35b")):
+        return True
+    if isinstance(meta, Mapping):
+        mmt = str(meta.get("model_type") or "").strip().lower()
+        tcfg = meta.get("text_config") if isinstance(meta.get("text_config"), Mapping) else {}
+        tmt = str(tcfg.get("model_type") or "").strip().lower()
+        if mmt in ("qwen4_moe", "qwen4_moe_text", "qwen4") or tmt in ("qwen4_moe", "qwen4_moe_text", "qwen4"):
+            return True
+        archs = meta.get("architectures") or []
+        if isinstance(archs, (list, tuple)) and any("Qwen4Moe" in str(a) for a in archs):
+            return True
+    ckpt_low = str(ckpt_str or "").strip().lower()
+    if any(tok in ckpt_low for tok in ("qwen4-35b", "qwen4_moe", "cyber-frost-35b", "cyberfrost-35b")):
+        return True
+    return False
+
+
+def _resolve_vllm_bin_for_model(
+    model_alias: str,
+    model_type: str = "",
+    explicit_vllm_bin: Optional[str] = None,
+    meta: Optional[Mapping[str, Any]] = None,
+    ckpt_str: str = "",
+) -> str:
+    """Routes Qwen4 models strictly to `/opt/vllm-qwen4-venv/bin/vllm` and non-Qwen4 models to `/opt/vllm-venv/bin/vllm`."""
+    if explicit_vllm_bin and str(explicit_vllm_bin).strip():
+        return str(explicit_vllm_bin).strip()
+    if _is_qwen4_model_target(model_alias, model_type=model_type, meta=meta, ckpt_str=ckpt_str):
+        env_q4 = os.environ.get("PLATODOOM_QWEN4_VLLM_BIN", "").strip()
+        if env_q4:
+            return env_q4
+        return QWEN4_VLLM_BIN
+    env_bin = os.environ.get("PLATODOOM_VLLM_BIN", "").strip()
+    if env_bin and QWEN4_VLLM_VENV_DIR not in env_bin:
+        return env_bin
+    if Path(DEFAULT_VLLM_BIN).exists():
+        return DEFAULT_VLLM_BIN
+    return "vllm"
+
+
+def _detect_target_venv_fastsafetensors(resolved_bin: str) -> bool:
+    """Detects `fastsafetensors` inside the TARGET vLLM venv (O(1) site-packages check, cached per binary path; O5)."""
+    if os.environ.get("PLATODOOM_ENABLE_FASTSAFETENSORS") == "1":
+        return True
+    key = str(resolved_bin or "").strip()
+    if key in _VENV_FST_CACHE:
+        return _VENV_FST_CACHE[key]
+    found = False
+    bin_path = Path(key)
+    if key and (bin_path.is_absolute() or os.sep in key):
+        venv_root = bin_path.parent.parent
+        lib_dir = venv_root / "lib"
+        if lib_dir.is_dir():
+            for sp_dir in lib_dir.glob("python*/site-packages"):
+                if (sp_dir / "fastsafetensors").exists() or any(sp_dir.glob("fastsafetensors-*.dist-info")):
+                    found = True
+                    break
+    else:
+        found = importlib.util.find_spec("fastsafetensors") is not None
+    _VENV_FST_CACHE[key] = found
+    return found
+
+
+def _read_host_ram_gib() -> Tuple[Optional[float], Optional[float]]:
+    """O(1) (< 1 ms) host RAM reader returning `(total_gib, available_gib)` from `/proc/meminfo` (using `MemAvailable`, never `MemFree`)."""
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        try:
+            total_kib: Optional[int] = None
+            avail_kib: Optional[int] = None
+            with meminfo.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if line.startswith("MemTotal:"):
+                        parts = line.split()
+                        if len(parts) >= 2:
+                            total_kib = int(parts[1])
+                    elif line.startswith("MemAvailable:"):
+                        parts = line.split()
+                        if len(parts) >= 2:
+                            avail_kib = int(parts[1])
+                    if total_kib is not None and avail_kib is not None:
+                        break
+            tot_gib = (total_kib / (1024.0 * 1024.0)) if total_kib is not None else None
+            av_gib = (avail_kib / (1024.0 * 1024.0)) if avail_kib is not None else None
+            return tot_gib, av_gib
+        except Exception:
+            pass
+    try:
+        if hasattr(os, "sysconf"):
+            pages = os.sysconf("SC_PHYS_PAGES")
+            page_sz = os.sysconf("SC_PAGE_SIZE")
+            if isinstance(pages, int) and isinstance(page_sz, int) and pages > 0 and page_sz > 0:
+                tot = (pages * page_sz) / float(1024 ** 3)
+                return tot, None
+    except Exception:
+        pass
+    return None, None
+
+
+def _check_host_ram_for_ple_offload(
+    *,
+    model_alias: str,
+    resolved_precision: str,
+    ple_host_ram_gib: float,
+    host_ram_gb: Optional[float] = None,
+    host_available_ram_gb: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Fail-fast Colab host system RAM pre-flight for Qwen4 CPU-offloaded PLE N-gram tables (Spec 006 §7.9, O3)."""
+    prec_up = str(resolved_precision or "FP8").strip().upper()
+    is_bf16 = prec_up == "BF16"
+    eff_ple_gib = float(ple_host_ram_gib) if float(ple_host_ram_gib or 0.0) > 0.0 else (41.0 if is_bf16 else 20.5)
+    required_total_gib = 48.0 if (is_bf16 or eff_ple_gib >= 32.0) else 28.0
+    required_avail_gib = eff_ple_gib + 6.0
+
+    det_total, det_avail = _read_host_ram_gib()
+    eff_total = float(host_ram_gb) if host_ram_gb is not None else det_total
+    eff_avail = float(host_available_ram_gb) if host_available_ram_gb is not None else det_avail
+
+    if eff_total is not None and eff_total < required_total_gib:
+        raise RuntimeError(
+            f"Insufficient Colab host system RAM for '{model_alias}' ({prec_up}) PLE CPU offload: "
+            f"MemTotal={eff_total:.1f} GiB < {required_total_gib:.1f} GiB required "
+            f"(PLE table={eff_ple_gib:.1f} GiB + OS/vLLM runtime headroom). "
+            f"Halting before vLLM triggers Linux OOM-killer during weight loading."
+        )
+    if eff_avail is not None and eff_avail < required_avail_gib:
+        raise RuntimeError(
+            f"Insufficient available host system RAM for '{model_alias}' ({prec_up}) PLE CPU offload: "
+            f"MemAvailable={eff_avail:.1f} GiB < {required_avail_gib:.1f} GiB required "
+            f"(PLE table={eff_ple_gib:.1f} GiB + 6.0 GiB runtime headroom). "
+            f"Halting before vLLM triggers Linux OOM-killer during weight loading."
+        )
+    return {
+        "ok": True,
+        "ple_host_ram_gib": round(eff_ple_gib, 3),
+        "required_total_gib": required_total_gib,
+        "required_available_gib": round(required_avail_gib, 3),
+        "detected_total_gib": round(eff_total, 2) if eff_total is not None else None,
+        "detected_available_gib": round(eff_avail, 2) if eff_avail is not None else None,
+    }
+
+
+def _checkpoint_has_mtp_weights(
+    ckpt_path: Path,
+    local_fp: Optional[Mapping[str, Any]],
+    spec_entry: Mapping[str, Any],
+) -> bool:
+    """Determines whether actual `mtp.*` / `model.mtp.*` weight tensors exist on disk (or in catalog metadata).
+
+    Critical safety gate for `qwen4-obliteratus-35b`, which sets `mtp_num_hidden_layers: 1` in `config.json`
+    while shipping 0 `mtp.*` tensors (Spec 006 §4.1 & §7.3).
+    """
+    if isinstance(local_fp, Mapping) and "has_mtp_weights" in local_fp:
+        return bool(local_fp["has_mtp_weights"])
+    if ckpt_path.is_dir():
+        idx_file = ckpt_path / "model.safetensors.index.json"
+        if idx_file.is_file():
+            try:
+                idx_obj = json.loads(idx_file.read_text(encoding="utf-8"))
+                wmap = idx_obj.get("weight_map") if isinstance(idx_obj, Mapping) else None
+                if isinstance(wmap, Mapping) and wmap:
+                    return any(str(k).strip().lower().startswith(("mtp.", "model.mtp.")) for k in wmap)
+            except Exception:
+                pass
+    if "has_mtp" in spec_entry and spec_entry["has_mtp"] is not None:
+        return bool(spec_entry["has_mtp"])
+    return True
+
+
+def _estimate_required_disk_gb_for_model(
+    model_alias: str,
+    precision: Optional[str] = None,
+) -> float:
+    """Resolves precision-aware disk staging space requirement (safetensors disk footprint + 8.0 GB headroom; O4)."""
+    raw_al = str(model_alias or "").strip()
+    inline_p = None
+    if "@" in raw_al and not _is_valid_local_checkpoint_dir(raw_al):
+        raw_al, inline_p = raw_al.split("@", 1)
+        raw_al = raw_al.strip()
+        inline_p = inline_p.strip() or None
+    eff_p = precision or inline_p
+    spec_entry = _SUPERVISOR_MODEL_SPECS.get(raw_al) or {}
+    cat_entry = BUILTIN_MODEL_CATALOG.get(raw_al) or {}
+    norm_p = normalize_precision_code(eff_p) if eff_p else None
+
+    # Check precision_variants disk_gb first (authoritative for Qwen4 FP8/NVFP4/BF16)
+    for src_d in (cat_entry, spec_entry):
+        pvars = src_d.get("precision_variants") if isinstance(src_d.get("precision_variants"), Mapping) else {}
+        if pvars:
+            target_var = pvars.get(norm_p) if norm_p else next(iter(pvars.values()), None)
+            if isinstance(target_var, Mapping):
+                if target_var.get("disk_gb"):
+                    return round(float(target_var["disk_gb"]) + 8.0, 2)
+                if target_var.get("weights_gb"):
+                    ple = float(target_var.get("ple_host_ram_gb") or 0.0)
+                    return round(float(target_var["weights_gb"]) + ple + 8.0, 2)
+
+    if norm_p == "BF16":
+        base_d = float(spec_entry.get("disk_bf16_gb") or spec_entry.get("weights_bf16_gb") or 18.0)
+        return round(base_d + 8.0, 2)
+    if norm_p == "NVFP4":
+        base_d = float(spec_entry.get("disk_nvfp4_gb") or spec_entry.get("weights_nvfp4_gb") or 48.0)
+        return round(base_d + 8.0, 2)
+    if norm_p == "FP8":
+        base_d = float(spec_entry.get("disk_fp8_gb") or spec_entry.get("weights_fp8_gb") or (float(spec_entry.get("weights_bf16_gb") or 18.0) * 0.55))
+        return round(base_d + 8.0, 2)
+    return round(float(spec_entry.get("disk_fp8_gb") or spec_entry.get("disk_bf16_gb") or spec_entry.get("weights_q4_gb", 6.0)) + 4.0, 2)
+
+
+def _ensure_target_vllm_venv_installed(*, is_qwen4: bool) -> str:
+    """Provisions the target isolated vLLM venv on demand during cross-generation hot-swaps (`0.33.0 <-> Qwen4`; O9/O12).
+
+    - Checks O(1) sentinel stamp and binary existence (`< 5 ms`) when already installed.
+    - Never cross-contaminates `/opt/vllm-venv` and `/opt/vllm-qwen4-venv`.
+    - Fails fast with full command & stderr tail on any install/ABI error (zero fallback to `vllm==0.33.0` for Qwen4).
+    """
+    if is_qwen4:
+        venv_dir = os.environ.get("PLATODOOM_QWEN4_VENV") or QWEN4_VLLM_VENV_DIR
+        vllm_bin = os.path.join(venv_dir, "bin", "vllm")
+        py_bin = os.path.join(venv_dir, "bin", "python")
+        sentinel_path = os.path.join(venv_dir, ".platodoom_qwen4_ready.json")
+        wheel_spec = os.environ.get("PLATODOOM_QWEN4_VLLM_WHEEL") or QWEN4_VLLM_WHEEL_SPEC
+        index_url = os.environ.get("PLATODOOM_QWEN4_VLLM_INDEX") or QWEN4_VLLM_WHEEL_INDEX_URL
+        tf_spec = "transformers>=5.25.0,<5.26.0"
+        if os.path.isfile(vllm_bin) and os.path.isfile(py_bin):
+            if os.path.isfile(sentinel_path):
+                try:
+                    sdata = json.loads(Path(sentinel_path).read_text(encoding="utf-8"))
+                    if (
+                        isinstance(sdata, dict)
+                        and sdata.get("wheel_spec") == wheel_spec
+                        and sdata.get("transformers_spec", tf_spec) == tf_spec
+                        and sdata.get("kernels_verified") is True
+                    ):
+                        return vllm_bin
+                except Exception:
+                    pass
+        def _run_install_checked(cmd: List[str]) -> str:
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+            if proc.returncode != 0:
+                tail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-1600:]
+                raise RuntimeError(
+                    f"Isolated Qwen4 vLLM venv setup failed (exit {proc.returncode}) for {cmd} "
+                    f"(refusing fallback to vLLM 0.33.0):\n{tail}"
+                )
+            return (proc.stdout or "").strip()
+
+        if not os.path.isfile(py_bin):
+            _run_install_checked(["uv", "venv", "--python", "3.12", "--seed", venv_dir])
+        _run_install_checked([
+            "uv", "pip", "install",
+            "--python", py_bin,
+            "--torch-backend=auto",
+            "--index-strategy", "unsafe-best-match",
+            "--prerelease=allow",
+            "--extra-index-url", index_url,
+            wheel_spec,
+            tf_spec,
+            "tiktoken",
+            "ninja",
+            "pip",
+            "pillow",
+            "hf_transfer",
+            "fastsafetensors",
+            "packaging",
+        ])
+        if not os.path.isfile(vllm_bin):
+            raise RuntimeError(f"Missing isolated Qwen4 vLLM binary '{vllm_bin}' after installation.")
+        fi_dl_code = "\n".join([
+            "import importlib.metadata, importlib.util, os, subprocess, sys, torch",
+            "from packaging.version import Version",
+            "from vllm.utils.flashinfer import has_flashinfer_jit_cache_wheels",
+            "if importlib.util.find_spec('flashinfer') is None:",
+            "    sys.exit(0)",
+            "fi_ver = Version(importlib.metadata.version('flashinfer-python')).public",
+            "def _pub(dist):",
+            "    try:",
+            "        return Version(importlib.metadata.version(dist)).public",
+            "    except importlib.metadata.PackageNotFoundError:",
+            "        return None",
+            "need_jit = has_flashinfer_jit_cache_wheels()",
+            "if _pub('flashinfer-cubin') == fi_ver and ((not need_jit) or _pub('flashinfer-jit-cache') == fi_ver):",
+            "    sys.exit(0)",
+            "env = {**os.environ, 'FLASHINFER_DISABLE_VERSION_CHECK': '1'}",
+            "if need_jit:",
+            "    cmd = [sys.executable, '-m', 'flashinfer', 'download-kernels']",
+            "    if torch.cuda.is_available():",
+            "        cmd.extend(['--mode', 'minimal'])",
+            "else:",
+            "    cmd = [sys.executable, '-m', 'flashinfer', 'install-cubin-wheel']",
+            "sys.exit(subprocess.run(cmd, env=env, check=False).returncode)",
+        ])
+        _run_install_checked([py_bin, "-c", fi_dl_code])
+        gate_code = "\n".join([
+            "import importlib.metadata, importlib.util, vllm, transformers, tiktoken, vllm.models.qwen4_exp, vllm.parser.qwen4",
+            "from packaging.version import Version",
+            "from vllm.utils.flashinfer import has_flashinfer_jit_cache_wheels",
+            "assert Version(transformers.__version__) >= Version('5.25.0'), f'transformers too old: {transformers.__version__}'",
+            "assert hasattr(transformers, 'Qwen4ExpConfig') or hasattr(transformers, 'Qwen4MoeConfig'), "
+            "f'transformers {transformers.__version__} missing Qwen4ExpConfig/Qwen4MoeConfig'",
+            "fi_ver = cubin_ver = jit_ver = None",
+            "if importlib.util.find_spec('flashinfer') is not None:",
+            "    fi_ver = Version(importlib.metadata.version('flashinfer-python')).public",
+            "    cubin_ver = Version(importlib.metadata.version('flashinfer-cubin')).public",
+            "    assert cubin_ver == fi_ver, f'flashinfer-cubin {cubin_ver} != flashinfer-python {fi_ver}'",
+            "    if has_flashinfer_jit_cache_wheels():",
+            "        jit_ver = Version(importlib.metadata.version('flashinfer-jit-cache')).public",
+            "        assert jit_ver == fi_ver, f'flashinfer-jit-cache {jit_ver} != flashinfer-python {fi_ver}'",
+            "print(f'QWEN4_ENGINE_VERIFIED vllm={vllm.__version__} transformers={transformers.__version__} flashinfer={fi_ver} cubin={cubin_ver} jit_cache={jit_ver}')",
+        ])
+        gate_out = _run_install_checked([py_bin, "-c", gate_code])
+        try:
+            Path(sentinel_path).write_text(
+                json.dumps({
+                    "wheel_spec": wheel_spec,
+                    "index_url": index_url,
+                    "transformers_spec": tf_spec,
+                    "kernels_verified": True,
+                    "verified_out": gate_out,
+                    "ts": time.time(),
+                }),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+        _VENV_FST_CACHE.pop(vllm_bin, None)
+        return vllm_bin
+
+    venv_dir = DEFAULT_VLLM_VENV_DIR
+    vllm_bin = DEFAULT_VLLM_BIN
+    py_bin = os.path.join(venv_dir, "bin", "python")
+    if os.path.isfile(vllm_bin) and os.path.isfile(py_bin):
+        return vllm_bin
+
+    def _run_legacy_checked(cmd: List[str]) -> str:
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0:
+            tail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-1600:]
+            raise RuntimeError(f"Isolated legacy /opt/vllm-venv setup failed (exit {proc.returncode}) for {cmd}:\n{tail}")
+        return (proc.stdout or "").strip()
+
+    if not os.path.isfile(py_bin):
+        _run_legacy_checked(["uv", "venv", "--python", "3.12", venv_dir])
+    _run_legacy_checked([
+        "uv", "pip", "install",
+        "--python", py_bin,
+        "--torch-backend=auto",
+        "vllm==0.33.0",
+        "ninja",
+        "pillow",
+        "hf_transfer",
+        "fastsafetensors",
+        "bitsandbytes>=0.43.0",
+        "compressed-tensors==0.17.0",
+    ])
+    _run_legacy_checked([vllm_bin, "download-kernels"])
+    _VENV_FST_CACHE.pop(vllm_bin, None)
+    return vllm_bin
+
+
 def build_vllm_serve_args(
     *,
     model_alias: str,
@@ -3596,13 +4284,15 @@ def build_vllm_serve_args(
     agent_count: int = 1,
     arch_meta: Optional[Mapping[str, Any]] = None,
     precision: Optional[str] = None,
-    enable_speculative: bool = False,
+    enable_speculative: Optional[bool] = None,
     draft_checkpoint_target: Optional[str] = None,
     vllm_bin: Optional[str] = None,
     has_fastsafetensors: Optional[bool] = None,
     enable_vision: Optional[bool] = None,
+    host_ram_gb: Optional[float] = None,
+    host_available_ram_gb: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Synthesizes deterministic `vllm serve` CLI argv + environment from hardware and checkpoint metadata (Spec 869 & Spec 871)."""
+    """Synthesizes deterministic `vllm serve` CLI argv + environment from hardware and checkpoint metadata (Spec 869, Spec 871, Spec 006)."""
     clean_alias = str(model_alias or "").strip().split("@", 1)[0].strip()
     spec_entry = dict(_SUPERVISOR_MODEL_SPECS.get(clean_alias) or {})
     meta: Dict[str, Any] = dict(arch_meta or {})
@@ -3636,8 +4326,10 @@ def build_vllm_serve_args(
     lower_ckpt = ckpt_str.lower()
 
     if not raw_q_method and clean_alias != UNIFIED_MODEL_ALIAS:
-        if norm_prec == "BF16" and not any(t in lower_ckpt for t in ("-awq", "-gptq", "-fp8", "int4", "4bit")):
+        if norm_prec == "BF16" and not any(t in lower_ckpt for t in ("-awq", "-gptq", "-fp8", "nvfp4", "int4", "4bit")):
             raw_q_method = ""
+        elif norm_prec == "NVFP4" or "nvfp4" in lower_ckpt:
+            raw_q_method = "nvfp4"
         else:
             raw_q_method = str(spec_entry.get("quant_method") or "").strip().lower()
             if not raw_q_method:
@@ -3645,10 +4337,16 @@ def build_vllm_serve_args(
                     raw_q_method = "gptq"
                 elif "awq" in lower_ckpt:
                     raw_q_method = "awq"
+                elif "nvfp4" in lower_ckpt:
+                    raw_q_method = "nvfp4"
                 elif "fp8" in lower_ckpt:
                     raw_q_method = "fp8"
 
     model_type = str(meta.get("model_type") or spec_entry.get("model_type") or "causal_lm").strip().lower()
+    is_qwen4 = _is_qwen4_model_target(clean_alias, model_type=model_type, meta=meta, ckpt_str=ckpt_str)
+    if is_qwen4 and model_type == "causal_lm":
+        model_type = "qwen4_moe"
+
     ckpt_dtype = str(meta.get("torch_dtype") or "").strip().lower()
     if not ckpt_dtype:
         if ckpt_str in _SUPERVISOR_FLOAT16_REPOS:
@@ -3663,11 +4361,15 @@ def build_vllm_serve_args(
     else:
         resolved_dtype = "bfloat16"
 
+    resolved_bin = _resolve_vllm_bin_for_model(
+        clean_alias,
+        model_type=model_type,
+        explicit_vllm_bin=vllm_bin,
+        meta=meta,
+        ckpt_str=ckpt_str,
+    )
     if has_fastsafetensors is None:
-        has_fst = (
-            os.environ.get("PLATODOOM_ENABLE_FASTSAFETENSORS") == "1"
-            or importlib.util.find_spec("fastsafetensors") is not None
-        )
+        has_fst = _detect_target_venv_fastsafetensors(resolved_bin)
     else:
         has_fst = bool(has_fastsafetensors)
 
@@ -3680,7 +4382,18 @@ def build_vllm_serve_args(
     quantization_flag: Optional[str] = None
     load_format_flag: Optional[str] = None
 
-    is_prequant = raw_q_method in (
+    is_nvfp4_ckpt = (
+        raw_q_method in ("nvfp4", "fp4", "modelopt", "modelopt_fp4")
+        or norm_prec == "NVFP4"
+        or "nvfp4" in lower_ckpt
+    )
+    if is_nvfp4_ckpt and cc_int < 120:
+        raise ValueError(
+            f"NVFP4 checkpoint '{clean_alias}' ('{ckpt_str}') requires NVIDIA Blackwell sm_120 (Colab G4 96GB); "
+            f"current GPU {gpu_tier} (sm_{cc_maj}{cc_min}) does not support native NVFP4 weights."
+        )
+
+    is_prequant = is_nvfp4_ckpt or raw_q_method in (
         "gptq",
         "auto_gptq",
         "awq",
@@ -3691,9 +4404,16 @@ def build_vllm_serve_args(
         "gptq_marlin",
         "awq_marlin",
     )
+    # Qwen4 PLE CPU-offload uses vLLM's native auto loader unless caller explicitly forces fastsafetensors=True
+    allow_fst_for_model = (not is_qwen4) or (has_fastsafetensors is True)
     if is_prequant:
         quantization_flag = None
-        if has_fst and (has_local_safetensors or has_fastsafetensors is True):
+        if allow_fst_for_model and has_fst and (has_local_safetensors or has_fastsafetensors is True):
+            load_format_flag = "fastsafetensors"
+    elif is_qwen4:
+        # Qwen4 BF16 checkpoints run natively in bfloat16 on G4 — never apply off-label bitsandbytes/fp8 hacks!
+        quantization_flag = None
+        if allow_fst_for_model and has_fst and (has_local_safetensors or has_fastsafetensors is True):
             load_format_flag = "fastsafetensors"
     else:
         bf16_w = float(spec_entry.get("weights_bf16_gb", 18.0))
@@ -3715,24 +4435,53 @@ def build_vllm_serve_args(
             if has_fst and (has_local_safetensors or has_fastsafetensors is True):
                 load_format_flag = "fastsafetensors"
 
-    if quantization_flag == "fp8" or raw_q_method == "fp8":
+    if is_nvfp4_ckpt:
+        resolved_precision = "NVFP4"
+    elif quantization_flag == "fp8" or raw_q_method == "fp8":
         resolved_precision = "FP8"
     elif quantization_flag == "bitsandbytes" or is_prequant:
         resolved_precision = norm_prec if norm_prec in ("Q4", "Q5", "Q6", "Q8", "INT8") else "Q4"
     else:
         resolved_precision = norm_prec or "BF16"
 
-    if cc_int >= 89 and model_type != "deepseek_v2":
+    # Strict Qwen4 hardware-tier guard (Spec 006 §1.2 & §7.1-7.2: fail fast, zero underpowered GPU hacks)
+    if is_qwen4:
+        if eff_total_vram < 70.0:
+            raise ValueError(
+                f"Qwen4 model '{clean_alias}' requires an 80 GB+ Colab GPU (G4, H100, or A100-80GB); "
+                f"'{gpu_tier}' ({eff_total_vram:.1f} GiB) is unsupported."
+            )
+        if (resolved_precision == "BF16" or clean_alias == "qwen4-obliteratus-35b") and eff_total_vram < 88.0:
+            raise ValueError(
+                f"'{clean_alias}' ({resolved_precision}) requires Colab G4 (96 GB Blackwell); "
+                f"'{gpu_tier}' ({eff_total_vram:.1f} GiB) is insufficient for Qwen4 BF16."
+            )
+
+    indexer_kv_dtype: Optional[str] = None
+    if is_qwen4:
+        if cc_int >= 89:
+            # Hopper H100 (sm_90) and Blackwell G4 (sm_120): native NVFP4 main KV + FP8 QSA indexer KV (~3.6x savings)
+            kv_cache_dtype = "nvfp4"
+            indexer_kv_dtype = "fp8"
+        else:
+            # Ampere A100-80GB (sm_80): QSA NVFP4 KV requires sm >= 8.9; fall back cleanly to auto (bfloat16)
+            kv_cache_dtype = "auto"
+            indexer_kv_dtype = None
+    elif cc_int >= 89 and model_type != "deepseek_v2":
         kv_cache_dtype = "fp8"
     else:
         kv_cache_dtype = "auto"
 
     parser_spec = resolve_vllm_model_parser_spec(clean_alias)
     is_q35_hybrid = bool(
-        parser_spec.get("mamba_hybrid")
-        or parser_spec.get("language_model_only")
-        or model_type in ("qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text")
+        (not is_qwen4)
+        and (
+            parser_spec.get("mamba_hybrid")
+            or parser_spec.get("language_model_only")
+            or model_type in ("qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text")
+        )
     )
+    is_hybrid_vlm = bool(is_q35_hybrid or is_qwen4)
 
     explicit_vision = (
         _parse_optional_bool_flag(enable_vision, field_name="enable_vision")
@@ -3741,7 +4490,7 @@ def build_vllm_serve_args(
     )
     enable_vlm = False
     if explicit_vision is True:
-        if not is_q35_hybrid:
+        if not is_hybrid_vlm:
             raise ValueError(
                 f"Vision mode requested for '{clean_alias}', which is not a vision-capable model (model_type={model_type!r})."
             )
@@ -3757,23 +4506,64 @@ def build_vllm_serve_args(
             )
         enable_vlm = True
 
-    # Inspect actual local safetensors footprint (`<= 50 ms`, zero network I/O) when staged on disk (Spec 871 §3.1).
-    # Only exclude visual.* weights when actually booting with `--language-model-only`.
-    use_language_model_only = bool(is_q35_hybrid and not enable_vlm)
-    local_fp = (
-        inspect_local_checkpoint_footprint_gib(
-            ckpt_path,
-            language_model_only=use_language_model_only,
-            quant_method=raw_q_method or quantization_flag,
+    # Single-pass local safetensors header scan (<= 15-50 ms, zero network I/O; O1):
+    # Always excludes Qwen4 CPU-offloaded PLE N-gram tensors from GPU VRAM and detects mtp.* presence.
+    use_language_model_only = bool(is_hybrid_vlm and not enable_vlm)
+    local_fp: Optional[Dict[str, Any]] = None
+    if has_local_safetensors:
+        try:
+            fp_sig = inspect.signature(inspect_local_checkpoint_footprint_gib)
+            if "parsed_config" in fp_sig.parameters:
+                local_fp = inspect_local_checkpoint_footprint_gib(
+                    ckpt_path,
+                    language_model_only=use_language_model_only,
+                    quant_method=raw_q_method or quantization_flag,
+                    parsed_config=meta,
+                )
+            else:
+                local_fp = inspect_local_checkpoint_footprint_gib(
+                    ckpt_path,
+                    language_model_only=use_language_model_only,
+                    quant_method=raw_q_method or quantization_flag,
+                )
+        except Exception:
+            local_fp = inspect_local_checkpoint_footprint_gib(
+                ckpt_path,
+                language_model_only=use_language_model_only,
+                quant_method=raw_q_method or quantization_flag,
+            )
+
+    # Host-RAM fail-fast pre-flight for Qwen4 PLE CPU offload (Spec 006 §7.9, O3)
+    ple_host_ram_gib = 0.0
+    host_ram_check: Optional[Dict[str, Any]] = None
+    if is_qwen4:
+        if isinstance(local_fp, Mapping) and float(local_fp.get("offloaded_ple_host_ram_gib") or 0.0) > 0.0:
+            ple_host_ram_gib = float(local_fp["offloaded_ple_host_ram_gib"])
+        elif resolved_precision == "BF16":
+            ple_host_ram_gib = float(spec_entry.get("ple_host_ram_bf16_gb", 41.0))
+        elif resolved_precision == "NVFP4":
+            ple_host_ram_gib = float(spec_entry.get("ple_host_ram_nvfp4_gb", 20.5))
+        else:
+            ple_host_ram_gib = float(spec_entry.get("ple_host_ram_fp8_gb", 20.5))
+        host_ram_check = _check_host_ram_for_ple_offload(
+            model_alias=clean_alias,
+            resolved_precision=resolved_precision,
+            ple_host_ram_gib=ple_host_ram_gib,
+            host_ram_gb=host_ram_gb,
+            host_available_ram_gb=host_available_ram_gb,
         )
-        if has_local_safetensors
-        else None
-    )
+
     if local_fp is not None and float(local_fp.get("estimated_gpu_weights_gib", 0.0)) > 0.0:
         eff_weights_gb = round(float(local_fp["estimated_gpu_weights_gib"]), 3)
         if enable_vlm:
-            # Reserve modest activation scratch for ViT image encoder forward passes.
             eff_weights_gb = round(eff_weights_gb + 0.8, 3)
+    elif is_qwen4:
+        if resolved_precision == "NVFP4":
+            eff_weights_gb = float(spec_entry.get("weights_nvfp4_gb", 27.9)) + (1.2 if enable_vlm else 0.0)
+        elif resolved_precision == "BF16":
+            eff_weights_gb = float(spec_entry.get("weights_bf16_gb", 72.7)) + (1.2 if enable_vlm else 0.0)
+        else:
+            eff_weights_gb = float(spec_entry.get("weights_fp8_gb", 39.7)) + (1.2 if enable_vlm else 0.0)
     elif quantization_flag == "bitsandbytes" or is_prequant:
         eff_weights_gb = float(spec_entry.get("weights_q4_gb", 5.2)) + (1.2 if enable_vlm else 0.0)
     elif quantization_flag == "fp8":
@@ -3781,7 +4571,13 @@ def build_vllm_serve_args(
     else:
         eff_weights_gb = float(spec_entry.get("weights_bf16_gb", 18.0)) + (1.2 if enable_vlm else 0.0)
 
-    native_max_pos = int(meta.get("max_position_embeddings") or spec_entry.get("max_pos") or 32768)
+    text_meta = meta.get("text_config") if isinstance(meta.get("text_config"), Mapping) else meta
+    native_max_pos = int(
+        text_meta.get("max_position_embeddings")
+        or meta.get("max_position_embeddings")
+        or spec_entry.get("max_pos")
+        or (1048576 if is_qwen4 else 32768)
+    )
     tier_cap = int((_SUPERVISOR_GPU_TIERS.get(str(gpu_tier or ""), {})).get("max_num_seqs", 256))
     target_max_model_len = resolve_target_catalog_max_model_len(
         clean_alias,
@@ -3804,7 +4600,8 @@ def build_vllm_serve_args(
         active_slot_count=active_slots,
         compute_capability=(cc_maj, cc_min),
         is_q35_hybrid=is_q35_hybrid,
-        is_quantized_marlin=bool(is_prequant and raw_q_method != "fp8"),
+        is_qwen4=is_qwen4,
+        is_quantized_marlin=bool(is_prequant and raw_q_method not in ("fp8", "nvfp4", "fp4", "modelopt", "modelopt_fp4")),
         tier_seq_cap=tier_cap,
         agent_count=agent_count,
     )
@@ -3815,12 +4612,6 @@ def build_vllm_serve_args(
     resolved_batched_tokens = int(mem_budget["max_num_batched_tokens"])
     cli_batched_tokens = mem_budget.get("cli_max_num_batched_tokens")
     enforce_eager = bool(mem_budget["enforce_eager"])
-
-    resolved_bin = (
-        vllm_bin
-        or os.environ.get("PLATODOOM_VLLM_BIN")
-        or ("/opt/vllm-venv/bin/vllm" if Path("/opt/vllm-venv/bin/vllm").exists() else "vllm")
-    )
 
     argv: List[str] = [
         str(resolved_bin),
@@ -3845,6 +4636,8 @@ def build_vllm_serve_args(
         "--enable-prefix-caching",
         "--enable-chunked-prefill",
     ]
+    if indexer_kv_dtype:
+        argv.extend(["--attention-config.indexer_kv_dtype", str(indexer_kv_dtype)])
     if cli_batched_tokens is not None:
         argv.extend(["--max-num-batched-tokens", str(int(cli_batched_tokens))])
 
@@ -3852,7 +4645,7 @@ def build_vllm_serve_args(
         argv.extend(["--quantization", quantization_flag])
     if load_format_flag:
         argv.extend(["--load-format", load_format_flag])
-    if is_q35_hybrid:
+    if is_hybrid_vlm:
         argv.extend(["--mamba-ssm-cache-dtype", "auto"])
         if enable_vlm:
             net_kv_gib = float(mem_budget.get("net_kv_pool_gib") or 0.0)
@@ -3867,7 +4660,9 @@ def build_vllm_serve_args(
             argv.append("--language-model-only")
     if enforce_eager:
         argv.append("--enforce-eager")
-    if model_type == "deepseek_v2" or bool(meta.get("trust_remote_code")):
+    if is_qwen4:
+        argv.append("--disable-flashinfer-autotune")
+    if is_qwen4 or model_type == "deepseek_v2" or bool(meta.get("trust_remote_code")):
         argv.append("--trust-remote-code")
 
     tool_parser = parser_spec.get("tool_call_parser")
@@ -3877,9 +4672,24 @@ def build_vllm_serve_args(
     if reasoning_parser:
         argv.extend(["--reasoning-parser", str(reasoning_parser)])
 
+    has_mtp_weights = _checkpoint_has_mtp_weights(ckpt_path, local_fp, spec_entry) if is_qwen4 else False
+    eff_enable_speculative = (
+        (enable_speculative is not False)
+        if is_qwen4
+        else bool(enable_speculative)
+    )
     spec_cfg: Optional[Dict[str, Any]] = None
-    if enable_speculative and int(agent_count) <= 8 and not enable_vlm:
-        if is_q35_hybrid:
+    if eff_enable_speculative and int(agent_count) <= 8 and not enable_vlm:
+        if is_qwen4:
+            # Checkpoint-aware MTP speculative decoding (O6 & Spec 006 §4.1/§7.3):
+            # Emit ONLY when actual mtp.* tensors exist (automatically omitted for qwen4-obliteratus-35b).
+            if has_mtp_weights and float(mem_budget["net_kv_pool_gib"]) >= 8.0:
+                spec_cfg = {
+                    "method": "mtp",
+                    "num_speculative_tokens": 3,
+                    "index_share_for_mtp_iteration": True,
+                }
+        elif is_q35_hybrid:
             if quantization_flag != "bitsandbytes":
                 spec_cfg = {"method": "mtp", "num_speculative_tokens": 1}
             else:
@@ -3895,7 +4705,8 @@ def build_vllm_serve_args(
                 spec_cfg = {"method": "ngram", "num_speculative_tokens": 3, "prompt_lookup_max": 4}
         else:
             spec_cfg = {"method": "ngram", "num_speculative_tokens": 3, "prompt_lookup_max": 4}
-        argv.extend(["--speculative-config", json.dumps(spec_cfg, separators=(",", ":"))])
+        if spec_cfg is not None:
+            argv.extend(["--speculative-config", json.dumps(spec_cfg, separators=(",", ":"))])
 
     child_env = dict(os.environ)
     resolved_bin_str = str(resolved_bin)
@@ -3908,6 +4719,7 @@ def build_vllm_serve_args(
     child_env.setdefault("TORCHINDUCTOR_CACHE_DIR", "/content/.cache/inductor")
     child_env.setdefault("FLASHINFER_WORKSPACE_BASE", "/content/.cache/flashinfer")
     child_env.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
+    child_env.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
     child_env["PYTHONUNBUFFERED"] = "1"
 
     return {
@@ -3916,26 +4728,35 @@ def build_vllm_serve_args(
         "resolved_flags": {
             "model_alias": clean_alias,
             "checkpoint_target": ckpt_str,
+            "vllm_bin": resolved_bin_str,
+            "is_qwen4": bool(is_qwen4),
             "host": str(host),
             "port": int(port),
             "dtype": resolved_dtype,
             "resolved_precision": resolved_precision,
             "kv_cache_dtype": kv_cache_dtype,
+            "indexer_kv_dtype": indexer_kv_dtype,
             "quantization": quantization_flag,
             "load_format": load_format_flag,
             "gpu_memory_utilization": gpu_util,
             "max_model_len": clamped_max_len,
             "max_num_seqs": resolved_seqs,
             "max_num_batched_tokens": resolved_batched_tokens,
-            "mamba_ssm_cache_dtype": "auto" if is_q35_hybrid else None,
-            "language_model_only": bool(is_q35_hybrid and not enable_vlm),
-            "vision": bool(is_q35_hybrid and enable_vlm),
-            "max_images_per_prompt": 8 if (is_q35_hybrid and enable_vlm) else 0,
+            "mamba_ssm_cache_dtype": "auto" if is_hybrid_vlm else None,
+            "language_model_only": bool(is_hybrid_vlm and not enable_vlm),
+            "vision": bool(is_hybrid_vlm and enable_vlm),
+            "enable_vlm": bool(is_hybrid_vlm and enable_vlm),
+            "max_images_per_prompt": 8 if (is_hybrid_vlm and enable_vlm) else 0,
             "enforce_eager": enforce_eager,
+            "disable_flashinfer_autotune": bool(is_qwen4),
+            "trust_remote_code": bool(is_qwen4 or model_type == "deepseek_v2" or bool(meta.get("trust_remote_code"))),
             "tool_call_parser": tool_parser,
             "reasoning_parser": reasoning_parser,
             "enable_auto_tool_choice": bool(parser_spec.get("enable_auto_tool_choice") and tool_parser),
             "speculative_config": spec_cfg,
+            "has_mtp_weights": bool(has_mtp_weights),
+            "offloaded_ple_host_ram_gib": round(ple_host_ram_gib, 4),
+            "host_ram_check": host_ram_check,
             "weights_gb": eff_weights_gb,
             "memory_budget": mem_budget,
             "local_checkpoint_footprint": local_fp,
@@ -4098,6 +4919,15 @@ def _prune_model_cache_lru(
     target_bytes = int(max(0.0, float(required_free_gb) + float(headroom_gb)) * (1024 ** 3))
     evicted: List[str] = []
 
+    # Prune stale incomplete HuggingFace download temp files before measuring disk headroom (O4)
+    if root.is_dir():
+        for dl_cache in root.glob("*/.cache/huggingface/download"):
+            if dl_cache.is_dir():
+                try:
+                    shutil.rmtree(dl_cache)
+                except Exception:
+                    pass
+
     usage = shutil.disk_usage(str(probe_dir))
     if usage.free < target_bytes and root.is_dir():
         candidates: List[Tuple[float, Path]] = []
@@ -4158,13 +4988,70 @@ class VLLMStartupError(RuntimeError):
         self.returncode = returncode
 
 
-def extract_vllm_root_cause_diagnostic(log_text: str, max_chars: int = 6000) -> Dict[str, Any]:
+def _is_qwen4_venv_sentinel_ready(
+    venv_dir: Path | str,
+    *,
+    wheel_spec: Optional[str] = None,
+    tf_spec: str = "transformers>=5.25.0,<5.26.0",
+) -> bool:
+    """Returns True iff an isolated Qwen4 venv exists with matching wheel, transformers, and verified FlashInfer kernels."""
+    vdir = Path(venv_dir)
+    vllm_bin = vdir / "bin" / "vllm"
+    py_bin = vdir / "bin" / "python"
+    sentinel_path = vdir / ".platodoom_qwen4_ready.json"
+    if not (vllm_bin.is_file() and py_bin.is_file() and sentinel_path.is_file()):
+        return False
+    expected_wheel = wheel_spec or os.environ.get("PLATODOOM_QWEN4_VLLM_WHEEL") or QWEN4_VLLM_WHEEL_SPEC
+    try:
+        sdata = json.loads(sentinel_path.read_text(encoding="utf-8"))
+        return bool(
+            isinstance(sdata, dict)
+            and sdata.get("wheel_spec") == expected_wheel
+            and sdata.get("transformers_spec", tf_spec) == tf_spec
+            and sdata.get("kernels_verified") is True
+        )
+    except Exception:
+        return False
+
+
+def _read_vllm_log_tail_milestone(log_path: str, max_bytes: int = 4096) -> str:
+    """O(1) tail reader returning the most recent non-progress-bar milestone line from a `vllm serve` log."""
+    try:
+        p = Path(log_path)
+        if not p.is_file():
+            return ""
+        sz = p.stat().st_size
+        if sz <= 0:
+            return ""
+        with p.open("rb") as fh:
+            if sz > max_bytes:
+                fh.seek(sz - max_bytes)
+            chunk = fh.read().decode("utf-8", errors="replace")
+        for raw_ln in reversed(chunk.splitlines()):
+            s = raw_ln.strip()
+            if not s:
+                continue
+            if "Loading safetensors checkpoint shards:" in s or re.search(r"\b\d+%\|[█▏▎▍▌▋▊▉\s]+\|", s):
+                continue
+            return s[:160]
+    except Exception:
+        return ""
+    return ""
+
+
+def extract_vllm_root_cause_diagnostic(
+    log_text: str,
+    max_chars: int = 6000,
+    *,
+    is_timeout: bool = False,
+) -> Dict[str, Any]:
     """Scans the full multi-process `vllm serve` log to isolate the primary causal failure block (Spec 871 §3.3).
 
     Filters out shard-loading progress bar noise and repetitive weight-dtype warning floods, prioritizes
     inner `EngineCore` / worker tracebacks (`torch.OutOfMemoryError`, `CUDACachingAllocator` OOM, KV cache
-    starvation, config/CLI errors) over outer `APIServer` `wait_for_engine_startup` wrappers, and classifies
-    OOM deterministically as `507` / `cuda_oom`.
+    starvation, config/CLI errors) over outer `APIServer` `wait_for_engine_startup` wrappers, avoids
+    misclassifying healthy `gpu_worker.py` startup memory summaries as OOM, and emits a chronological
+    phase timeline when `is_timeout=True`.
     """
     raw_lines = str(log_text or "").splitlines()
     filtered: List[str] = []
@@ -4194,7 +5081,7 @@ def extract_vllm_root_cause_diagnostic(log_text: str, max_chars: int = 6000) -> 
         "memory allocation failed with oom",
         "no available memory for the cache blocks",
         "larger than the available kv cache memory",
-        "free memory on device",
+        "is less than desired gpu memory utilization",
     )
     invalid_patterns = (
         "unrecognized arguments:",
@@ -4221,9 +5108,15 @@ def extract_vllm_root_cause_diagnostic(log_text: str, max_chars: int = 6000) -> 
             is_oom = True
             if ln not in allocator_oom_lines:
                 allocator_oom_lines.append(ln)
-        if any(pat in low for pat in oom_patterns):
+        is_free_mem_oom = "free memory on device" in low and "is less than desired" in low
+        if is_free_mem_oom or any(pat in low for pat in oom_patterns):
             is_oom = True
-            if "outofmemoryerror" in low or "cuda out of memory" in low or "no available memory" in low or "free memory on device" in low:
+            if (
+                "outofmemoryerror" in low
+                or "cuda out of memory" in low
+                or "no available memory" in low
+                or is_free_mem_oom
+            ):
                 # Prefer the first inner EngineCore / worker OOM exception line
                 if primary_idx is None or "outofmemoryerror" not in primary_line.lower():
                     primary_idx = idx
@@ -4233,6 +5126,69 @@ def extract_vllm_root_cause_diagnostic(log_text: str, max_chars: int = 6000) -> 
             if primary_idx is None:
                 primary_idx = idx
                 primary_line = ln.strip()
+
+    if is_timeout and not is_oom and not is_invalid and filtered:
+        milestone_tokens = (
+            "flashinfer",
+            "download-kernels",
+            "loading",
+            "weight",
+            "safetensors",
+            "torch.compile",
+            "inductor",
+            "dynamo",
+            "available kv cache",
+            "jit kernel warmup",
+            "triton",
+            "qsa",
+            "cutedsl",
+            "cudagraph",
+            "graph capturing",
+            "speculator",
+            "warning",
+            "error",
+            "sigterm",
+            "shutdown",
+            "free memory on device",
+        )
+        timeline_lines: List[str] = []
+        seen: set[str] = set()
+
+        def _push(line: str) -> None:
+            if line not in seen:
+                seen.add(line)
+                timeline_lines.append(line)
+
+        for ln in filtered[:4]:
+            _push(ln)
+        milestone_hits = [
+            ln for ln in filtered[4:-14] if any(tok in ln.lower() for tok in milestone_tokens)
+        ] if len(filtered) > 18 else []
+        for ln in milestone_hits[:32]:
+            _push(ln)
+        if len(milestone_hits) > 32:
+            timeline_lines.append(f"... [{len(milestone_hits) - 32} earlier milestone lines omitted] ...")
+        tail_slice = filtered[-14:]
+        if len(filtered) > 18 and tail_slice and tail_slice[0] not in seen:
+            timeline_lines.append("--- [tail at timeout] ---")
+        for ln in tail_slice:
+            _push(ln)
+
+        excerpt = "\n".join(timeline_lines).strip()
+        if len(excerpt) > max_chars:
+            head_budget = max(800, max_chars // 2 - 20)
+            tail_budget = max(800, max_chars - head_budget - 32)
+            excerpt = f"{excerpt[:head_budget].rstrip()}\n...[middle omitted]...\n{excerpt[-tail_budget:].lstrip()}"
+        primary_line = filtered[-1].strip()
+        return {
+            "is_oom": False,
+            "error_code": "startup_timeout",
+            "http_status": 504,
+            "root_cause_line": primary_line,
+            "summary": primary_line,
+            "diagnostic_excerpt": excerpt,
+            "diagnostic": excerpt,
+        }
 
     if primary_idx is None:
         # Locate the last meaningful inner exception/ERROR line before the outer APIServer wrapper
@@ -4303,10 +5259,26 @@ def _wait_for_vllm_slot_health(
     timeout_sec: float = 300.0,
     poll_interval_sec: float = 0.15,
     log_path: Optional[str] = None,
+    *,
+    stall_timeout_sec: Optional[float] = None,
+    emit_progress: bool = False,
+    progress_interval_sec: float = 15.0,
 ) -> bool:
-    """Polls `GET http://<host>:<port>/health` until HTTP 200 or fails fast (`<= 250 ms`) if the child process exits."""
-    deadline = time.monotonic() + max(0.5, float(timeout_sec))
+    """Polls `GET http://<host>:<port>/health` until HTTP 200 with crash detection, log-activity stall detection, and live milestone heartbeats."""
+    start_mono = time.monotonic()
+    deadline = start_mono + max(0.5, float(timeout_sec))
     last_err = "health endpoint did not return HTTP 200"
+    last_log_size = -1
+    last_log_mtime = 0.0
+    last_activity_mono = start_mono
+    last_stat_mono = 0.0
+    last_milestone = ""
+    last_emitted_milestone = ""
+    last_progress_emit_mono = start_mono
+    eff_stall_sec = float(stall_timeout_sec) if (stall_timeout_sec is not None and float(stall_timeout_sec) > 0.0) else None
+    stat_interval = min(1.0, max(0.05, eff_stall_sec / 4.0)) if eff_stall_sec is not None else 1.0
+    eff_progress_interval = max(1.0, float(progress_interval_sec))
+
     while time.monotonic() < deadline:
         if process is not None and process.poll() is not None:
             rc = process.returncode
@@ -4339,6 +5311,11 @@ def _wait_for_vllm_slot_health(
             resp = conn.getresponse()
             resp.read()
             if resp.status == 200:
+                if emit_progress:
+                    print(
+                        f"[vllm-boot :{int(port)}] ready in {time.monotonic() - start_mono:.1f}s",
+                        flush=True,
+                    )
                 return True
             last_err = f"HTTP {resp.status}"
         except Exception as exc:
@@ -4351,9 +5328,46 @@ def _wait_for_vllm_slot_health(
                     pass
         if process is not None and process.poll() is not None:
             continue
+
+        now = time.monotonic()
+        if log_path and (now - last_stat_mono) >= stat_interval:
+            last_stat_mono = now
+            try:
+                st = os.stat(log_path)
+                if st.st_size != last_log_size or st.st_mtime > last_log_mtime:
+                    last_log_size = st.st_size
+                    last_log_mtime = st.st_mtime
+                    last_activity_mono = now
+                    ms = _read_vllm_log_tail_milestone(log_path)
+                    if ms:
+                        last_milestone = ms
+            except OSError:
+                pass
+
+            if emit_progress:
+                new_phase = bool(last_milestone and last_milestone != last_emitted_milestone and (now - last_progress_emit_mono) >= 5.0)
+                if new_phase or (now - last_progress_emit_mono) >= eff_progress_interval:
+                    elapsed = now - start_mono
+                    print(
+                        f"[vllm-boot :{int(port)}] {elapsed:.0f}s elapsed | {last_milestone or 'initializing...'}",
+                        flush=True,
+                    )
+                    last_progress_emit_mono = now
+                    last_emitted_milestone = last_milestone
+
+            if eff_stall_sec is not None and (now - last_activity_mono) >= eff_stall_sec:
+                raise TimeoutError(
+                    f"vllm serve on {host}:{port} stalled with no log activity for "
+                    f"{now - last_activity_mono:.1f}s (total elapsed {now - start_mono:.1f}s; "
+                    f"last_err={last_err}; last_milestone={last_milestone or 'none'})."
+                )
+
         time.sleep(min(float(poll_interval_sec), max(0.02, deadline - time.monotonic())))
 
-    raise TimeoutError(f"Timed out waiting {timeout_sec:.1f}s for vllm serve health on {host}:{port} ({last_err}).")
+    raise TimeoutError(
+        f"Timed out waiting {timeout_sec:.1f}s for vllm serve health on {host}:{port} "
+        f"({last_err}; last_milestone={last_milestone or 'none'})."
+    )
 
 
 def _default_spawn_vllm_process_slot(
@@ -4401,6 +5415,27 @@ def _default_spawn_vllm_process_slot(
         enable_vision=enable_vision,
     )
     flags = built["resolved_flags"]
+    resolved_bin_path = str(flags.get("vllm_bin") or built["argv"][0])
+    needs_auto_venv = (
+        resolved_bin_path.startswith((DEFAULT_VLLM_VENV_DIR + "/", QWEN4_VLLM_VENV_DIR + "/"))
+        and (
+            not os.path.isfile(resolved_bin_path)
+            or (
+                bool(flags.get("is_qwen4"))
+                and resolved_bin_path.startswith(QWEN4_VLLM_VENV_DIR + "/")
+                and not _is_qwen4_venv_sentinel_ready(Path(resolved_bin_path).parent.parent)
+            )
+        )
+        and (
+            "google.colab" in sys.modules
+            or bool(os.environ.get("COLAB_GPU"))
+            or os.environ.get("PLATODOOM_AUTO_PROVISION_VENV") == "1"
+        )
+    )
+    if needs_auto_venv:
+        provisioned_bin = _ensure_target_vllm_venv_installed(is_qwen4=bool(flags.get("is_qwen4")))
+        built["argv"][0] = provisioned_bin
+        flags["vllm_bin"] = provisioned_bin
     mem_budget = flags.get("memory_budget") if isinstance(flags.get("memory_budget"), Mapping) else {}
     if not bool(mem_budget.get("vram_feasible", True)):
         slot_b = float(mem_budget.get("slot_budget_gib", 0.0))
@@ -4471,13 +5506,23 @@ def _default_spawn_vllm_process_slot(
         log_path=str(log_file),
         healthy=False,
     )
+    is_q4_slot = bool(flags.get("is_qwen4"))
+    eff_health_timeout = max(float(health_timeout_sec), 900.0) if is_q4_slot else float(health_timeout_sec)
+    eff_stall_timeout = (
+        min(240.0, max(60.0, eff_health_timeout * 0.5))
+        if is_q4_slot
+        else (min(240.0, eff_health_timeout * 0.8) if eff_health_timeout >= 150.0 else None)
+    )
+    eff_emit_progress = bool(is_q4_slot or eff_health_timeout >= 60.0)
     try:
         _wait_for_vllm_slot_health(
             host=host,
             port=port,
             process=proc,
-            timeout_sec=health_timeout_sec,
+            timeout_sec=eff_health_timeout,
             log_path=str(log_file),
+            stall_timeout_sec=eff_stall_timeout,
+            emit_progress=eff_emit_progress,
         )
         v_slot.healthy = True
     except Exception as first_exc:
@@ -4488,7 +5533,8 @@ def _default_spawn_vllm_process_slot(
             if log_file.is_file():
                 diag_excerpt = str(
                     extract_vllm_root_cause_diagnostic(
-                        log_file.read_text(encoding="utf-8", errors="replace")
+                        log_file.read_text(encoding="utf-8", errors="replace"),
+                        is_timeout=isinstance(first_exc, TimeoutError),
                     ).get("diagnostic_excerpt")
                     or ""
                 ).strip()
@@ -5812,13 +6858,23 @@ class BatchedQwen35ServingEngine:
                     and (not self._should_use_vllm_for_alias(s_alias) or getattr(self, "_vllm_spawner", None) is _default_spawn_vllm_process_slot)
                 )
                 if needs_disk_stage:
-                    is_already_local = bool(s_repo and os.path.exists(s_repo))
-                    if not is_already_local or cache_root is not None:
-                        req_disk_gb = float(slot_meta.get("weights_gb", 6.0))
+                    is_already_local = bool(s_repo and _is_valid_local_checkpoint_dir(s_repo))
+                    if not is_already_local:
+                        req_disk_gb = max(
+                            float(slot_meta.get("weights_gb", 6.0)),
+                            _estimate_required_disk_gb_for_model(s_alias, s_prec),
+                        )
+                        protected_stage_dirs = [
+                            sl.checkpoint_id for sl in self.loaded_models.values() if sl.checkpoint_id
+                        ] + [
+                            str(m.get("hf_repo_id"))
+                            for m in resolved_slots_meta
+                            if m.get("hf_repo_id") and os.path.exists(str(m.get("hf_repo_id")))
+                        ]
                         prune_res = _prune_model_cache_lru(
                             eff_cache_root,
                             required_free_gb=req_disk_gb,
-                            protected_dirs=[sl.checkpoint_id for sl in self.loaded_models.values() if sl.checkpoint_id],
+                            protected_dirs=protected_stage_dirs,
                         )
                         if not prune_res["ok"]:
                             msg = f"Insufficient disk space in '{eff_cache_root}' ({prune_res['free_gb']} GB free < {req_disk_gb} GB required)."
@@ -6278,12 +7334,23 @@ class BatchedQwen35ServingEngine:
                     or os.path.exists(str(model_alias))
                 )
                 if not is_already_local_target or cache_root is not None:
-                    req_gb = float((_SUPERVISOR_MODEL_SPECS.get(str(model_alias).split("@", 1)[0]) or {}).get("weights_q4_gb", 6.0))
+                    req_gb = _estimate_required_disk_gb_for_model(model_alias, precision=precision)
+                    active_protected = [sl.checkpoint_id for sl in self.loaded_models.values() if sl.checkpoint_id]
                     prune_res = _prune_model_cache_lru(
                         eff_cache_root,
                         required_free_gb=req_gb,
-                        protected_dirs=[sl.checkpoint_id for sl in self.loaded_models.values() if sl.checkpoint_id],
+                        protected_dirs=active_protected,
                     )
+                    if not prune_res["ok"] and active_protected:
+                        # Evict-before-download fallback (O4): when Colab's 200-235 GB volume cannot hold
+                        # both active checkpoint (e.g. 60 GB FP8) and incoming BF16 (112-114 GB), evict the
+                        # active vllm serve process group and delete the old cache dir before staging.
+                        self._evict_loaded_model()
+                        prune_res = _prune_model_cache_lru(
+                            eff_cache_root,
+                            required_free_gb=req_gb,
+                            protected_dirs=[],
+                        )
                     if not prune_res["ok"]:
                         msg = f"Insufficient disk space in '{eff_cache_root}' ({prune_res['free_gb']} GB free < {req_gb} GB required)."
                         self.last_switch_error = msg
@@ -6373,7 +7440,7 @@ class BatchedQwen35ServingEngine:
                     sw_target_max_len = resolve_target_catalog_max_model_len(
                         model_alias,
                         gpu_tier=eff_sw_tier,
-                        requested_max_model_len=int(max_model_len or self.config["max_model_len"]),
+                        requested_max_model_len=int(max_model_len) if max_model_len else None,
                         native_max_pos=int((_SUPERVISOR_MODEL_SPECS.get(str(model_alias).split("@", 1)[0]) or {}).get("max_pos") or 32768),
                     )
                     sw_spawner_kwargs: Dict[str, Any] = {
@@ -7639,6 +8706,8 @@ def build_openai_request_handler(
                                 "context_length": eff_len,
                                 "max_output_tokens": slot_max_out,
                                 "reasoning": slot_reas,
+                                "vision": False,
+                                "input_modalities": ["text"],
                                 "max_num_seqs": engine.config["max_num_seqs"],
                             }
                         )

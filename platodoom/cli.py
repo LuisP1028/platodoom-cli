@@ -150,10 +150,14 @@ def _cmd_models(
         print(json.dumps(payload, indent=2))
         return 0
 
-    from platodoom.repl import render_hardware_stack_table, render_startup_model_table
+    from platodoom.repl import get_model_selection_aliases, render_hardware_stack_table, render_startup_model_table
 
     if not show_stacks:
-        for line in render_startup_model_table(catalog, default_model=default_model, ordered_aliases=display_keys):
+        menu_keys = get_model_selection_aliases(catalog)
+        if norm_tier:
+            allowed_tier_keys = set(display_keys)
+            menu_keys = [k for k in menu_keys if k in allowed_tier_keys]
+        for line in render_startup_model_table(catalog, default_model=default_model, ordered_aliases=menu_keys):
             print(line)
     if show_stacks or norm_tier:
         for line in render_hardware_stack_table(tier_filter=norm_tier):
@@ -692,6 +696,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-colab", action="store_true", help="Disable automated Colab provisioning")
     parser.add_argument("--new-gpu", "--dedicated-gpu", dest="new_gpu", action="store_true", help="Skip warm GPU adoption/switching and provision a brand-new isolated GPU session")
     parser.add_argument("--force-switch", dest="force_switch", action="store_true", help="Explicitly override active-lease model switch protection")
+    vision_group = parser.add_mutually_exclusive_group()
+    vision_group.add_argument(
+        "--vision",
+        dest="enable_vision",
+        action="store_true",
+        default=None,
+        help="Explicitly enable multimodal Vision (VLM) mode on Colab vLLM",
+    )
+    vision_group.add_argument(
+        "--no-vision",
+        dest="enable_vision",
+        action="store_false",
+        help="Explicitly disable multimodal Vision (force text-only --language-model-only)",
+    )
     parser.add_argument("--access", type=str, default=None, help="Operator access mode (read-only, confirm-writes, workspace-write, full-access)")
     parser.add_argument("--plan", action="store_true", help="Start session in Plan Mode (read-only architectural investigation)")
     parser.add_argument("--build", action="store_true", help="Start session in Build Mode (confirm-writes file modification)")
@@ -714,7 +732,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--local-source-dir", type=str, default=None, help="Optional local model directory for cache-model")
     parser.add_argument("--port", type=int, default=0, help="Explicit loopback port for `platodoom films` (default: 0 = automatic ephemeral port)")
     parser.add_argument("--no-open", action="store_true", help="Do not automatically open the system browser for `platodoom films`")
-    parser.add_argument("positional", nargs="*", help="Subcommand (auth, films, web-api, batch, models, config, init, sessions, history, swarm, cache-model, standby, watchdog) and arguments")
+    parser.add_argument("positional", nargs="*", help="Subcommand (auth, films, web-api, batch, models, config, init, sessions, history, swarm, cache-model, standby, watchdog, rsi) and arguments")
     return parser
 
 
@@ -729,6 +747,11 @@ _PIPELINE_WATCHDOG_FLAGS = (
 
 def main(argv: Optional[List[str]] = None) -> int:
     raw_argv = list(argv if argv is not None else sys.argv[1:])
+    if raw_argv and raw_argv[0].lower() == "rsi":
+        from platodoom.rsi.cli import run_rsi_cli
+
+        return run_rsi_cli(raw_argv[1:])
+
     if raw_argv and raw_argv[0].lower() == "standby":
         from platodoom.standby import main as standby_main
 
@@ -891,7 +914,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         prompt_startup_model_and_access,
         run_interactive_repl,
     )
-    from platodoom.session import PlatoSession, _resolve_config
+    from platodoom.session import PlatoSession, WarmVisionMismatchError, _resolve_config
 
     cli_overrides: Dict[str, Any] = {}
     if args.model:
@@ -1008,6 +1031,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "no_colab": bool(args.no_colab),
         "new_gpu": bool(args.new_gpu),
         "force_switch": bool(args.force_switch),
+        "enable_vision": args.enable_vision,
         "consumer_type": "oneshot" if is_oneshot else "cli",
     }
     if workflow_mode:
@@ -1015,7 +1039,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     if target_resume:
         session_kwargs["resume_target"] = target_resume
 
-    session = PlatoSession(**session_kwargs)
+    try:
+        session = PlatoSession(**session_kwargs)
+    except WarmVisionMismatchError as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"[platodoom error] {exc}", file=sys.stderr)
+        return 1
     if args.models_agents:
         session.configure_multi_model_agents(
             args.models_agents,
@@ -1030,24 +1061,55 @@ def main(argv: Optional[List[str]] = None) -> int:
         and str(cfg.get("default_backend", "colab")).lower() == "colab"
         and not (args.prompt and args.prompt.strip().startswith("/"))
     ):
-        session.try_attach_warm_endpoint(
-            allow_inplace_switch=True,
-            probe_timeout_sec=0.65,
-            force_switch=bool(args.force_switch),
+        try:
+            session.try_attach_warm_endpoint(
+                allow_inplace_switch=True,
+                probe_timeout_sec=0.65,
+                force_switch=bool(args.force_switch),
+            )
+        except WarmVisionMismatchError as exc:
+            if args.json:
+                print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+            else:
+                print(f"[platodoom error] {exc}", file=sys.stderr)
+            return 1
+
+    if session.endpoint_url is not None and args.enable_vision is True and session.warm_vision_enabled is False:
+        err_msg = (
+            f"Vision mode was explicitly requested (--vision), but warm GPU endpoint {session.endpoint_url} "
+            f"is running text-only (vision=False / --language-model-only) for '{session.active_model}'. "
+            "Use `--new-gpu --vision` to boot a fresh multimodal GPU or reload the model with vision enabled."
         )
+        if args.json:
+            print(json.dumps({"ok": False, "error": err_msg}, indent=2))
+        else:
+            print(f"[platodoom error] {err_msg}", file=sys.stderr)
+        return 1
 
     # One-shot command execution (always releases its lease on completion without terminating warm GPUs)
     if args.prompt is not None:
         try:
-            if args.prompt.strip().startswith("/"):
-                slash_res = session.handle_slash_command(args.prompt.strip())
-                if args.json:
-                    print(json.dumps(slash_res, indent=2))
-                else:
-                    print(str(slash_res.get("output") or json.dumps(slash_res)))
-                return 0 if slash_res.get("ok", True) else 1
+            prompt_to_execute = args.prompt
+            if prompt_to_execute.strip().startswith("/"):
+                slash_res = session.handle_slash_command(prompt_to_execute.strip())
+                follow_up = slash_res.get("custom_command_prompt") or slash_res.get("follow_up_prompt")
+                if not follow_up:
+                    if args.json:
+                        print(json.dumps(slash_res, indent=2))
+                    else:
+                        print(str(slash_res.get("output") or json.dumps(slash_res)))
+                    return 0 if slash_res.get("ok", True) else 1
+                if not args.json and slash_res.get("output"):
+                    print(str(slash_res["output"]), file=sys.stderr)
+                prompt_to_execute = str(follow_up)
 
             stream_state = {"tokens": 0, "in_reasoning": False}
+
+            def _flush_cli_reasoning() -> None:
+                if not args.json and stream_state["in_reasoning"]:
+                    sys.stdout.write("\n")
+                    sys.stdout.flush()
+                    stream_state["in_reasoning"] = False
 
             def _cli_stream_cb(event_or_delta: Any) -> None:
                 if isinstance(event_or_delta, str):
@@ -1100,6 +1162,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 elif ev_type == "tool_result":
                     t_name = event_or_delta.get("name", "unknown")
                     t_out = str(event_or_delta.get("output") or "")
+                    is_err = bool(event_or_delta.get("is_error", False))
                     if "PERMISSION_DENIED_READ_ONLY" in t_out:
                         from platodoom.repl import format_permission_denied_banner
 
@@ -1108,30 +1171,55 @@ def main(argv: Optional[List[str]] = None) -> int:
                     else:
                         lines_count = len(t_out.splitlines())
                         chars_count = len(t_out)
-                        sys.stdout.write(f"  ✔ [result:{t_name}] {lines_count} lines ({chars_count:,} chars)\n")
+                        if is_err:
+                            first_err = next((ln.strip() for ln in t_out.splitlines() if ln.strip()), "error")
+                            sys.stdout.write(f"  ✖ [result:{t_name} ERROR] {lines_count} lines ({chars_count:,} chars) — {first_err[:160]}\n")
+                        else:
+                            sys.stdout.write(f"  ✔ [result:{t_name}] {lines_count} lines ({chars_count:,} chars)\n")
                         sys.stdout.flush()
 
+            oneshot_approval_handler = None
+            can_prompt_tty = (
+                bool(sys.stdin.isatty())
+                and not args.non_interactive
+                and not args.json
+                and getattr(session, "workflow_mode", "build") != "plan"
+                and getattr(session, "access_mode", "confirm-writes") in ("confirm-writes", "workspace-write")
+            )
+            if can_prompt_tty:
+                from platodoom.repl import build_interactive_omp_approval_handler
+
+                oneshot_approval_handler = build_interactive_omp_approval_handler(
+                    read_line=input,
+                    output_fn=lambda msg: print(msg, file=sys.stderr, flush=True),
+                    on_before_prompt=_flush_cli_reasoning,
+                )
+
             turn_res = session.run_turn(
-                user_prompt=args.prompt,
+                user_prompt=prompt_to_execute,
                 stream_callback=_cli_stream_cb,
                 use_cache=False if args.no_cache else None,
                 force_refresh=bool(args.force_refresh),
+                approval_handler=oneshot_approval_handler,
             )
-            if not args.json and stream_state["in_reasoning"]:
-                sys.stdout.write("\n")
-                sys.stdout.flush()
-                stream_state["in_reasoning"] = False
+            _flush_cli_reasoning()
             if args.json:
                 print(json.dumps(turn_res, indent=2))
             else:
-                if not turn_res.get("ok", True) and turn_res.get("error"):
+                if turn_res.get("cancelled"):
+                    print("[platodoom] Turn cancelled.", file=sys.stderr)
+                elif not turn_res.get("ok", True) and turn_res.get("error"):
                     print(str(turn_res["error"]), file=sys.stderr)
                 elif stream_state["tokens"] == 0:
                     print(str(turn_res.get("response") or turn_res.get("output") or ""))
                 else:
                     sys.stdout.write("\n")
                     sys.stdout.flush()
-            return 0 if turn_res.get("ok", True) else 1
+            if turn_res.get("cancelled"):
+                return 130
+            if turn_res.get("ok", True):
+                return 0
+            return int(turn_res.get("exit_code") or 1)
         finally:
             try:
                 if callable(getattr(session, "release_lease", None)):

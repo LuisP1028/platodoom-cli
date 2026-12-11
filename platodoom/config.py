@@ -27,7 +27,7 @@ DEFAULT_USER_CONFIG_SCHEMA: Dict[str, Any] = {
     "default_model": "qwen3.8-27b",
     "default_gpu": "auto",
     "default_stack": None,
-    "default_access": "workspace-write",
+    "default_access": "confirm-writes",
     "default_backend": "colab",
     "colab": {
         "max_concurrent_sessions": 3,
@@ -51,7 +51,7 @@ DEFAULT_USER_CONFIG_SCHEMA: Dict[str, Any] = {
         "hf_token_env": "PLATODOOM_HF_TOKEN",
         "hf_token": None,
         "ngrok_authtoken": None,
-        "tunnel_provider": "cloudflare",
+        "tunnel_provider": "ngrok",
         "google_token_path": "~/.mcp-colab/token.json",
         "google_credentials_path": "~/.mcp-colab/credentials.json",
     },
@@ -72,6 +72,7 @@ DEFAULT_USER_CONFIG_SCHEMA: Dict[str, Any] = {
                 "channel_kind": "ref2va",
                 "display_title": "knightcore — Candid Late-Night Physical Comedy",
                 "aesthetic_vibe": None,
+                "theatrics_markdown": None,
                 "aspect_ratio": "9:16",
                 "dialogue_mode": "non_verbal_only",
                 "music_mode": "external_bed_only",
@@ -85,8 +86,13 @@ DEFAULT_USER_CONFIG_SCHEMA: Dict[str, Any] = {
                 "excluded_subject_ids": [],
                 "excluded_set_ids": [],
                 "excluded_item_ids": [],
+                "action_source": "writer",
+                "location_source": "writer",
                 "last_random_seed_id": None,
+                "last_random_location_id": None,
                 "seed_bank": None,
+                "locations": None,
+                "styles": None,
             },
             "character-swap": {
                 "channel_kind": "character_swap",
@@ -125,6 +131,11 @@ DEFAULT_USER_CONFIG_SCHEMA: Dict[str, Any] = {
         "cron_lock_path": "~/.platodoom/locks/batch_orchestrator.lock",
         "cron_log_dir": "~/.platodoom/logs/batch_runs",
     },
+    "rsi": {
+        "home": None,
+        "mycastle_repo": None,
+        "skills_repo": None,
+    },
     "security": {
         "extra_denylist_globs": [],
         "redact_env_secrets": True,
@@ -135,7 +146,7 @@ DEFAULT_PROJECT_CONFIG_TEMPLATE: Dict[str, Any] = {
     "model": "qwen3.8-27b",
     "gpu": "auto",
     "stack": None,
-    "access": "workspace-write",
+    "access": "confirm-writes",
     "workspace_roots": ["."],
     "skill_paths": [".platodoom/skills", ".agents/skills"],
     "mcp_config_paths": [".platodoom/mcp.json"],
@@ -181,8 +192,8 @@ def atomic_write_json(
     resolved_target = Path(target_path).expanduser().resolve()
     resolved_target.parent.mkdir(parents=True, exist_ok=True)
     if (
-        resolved_target.parent.name in (".platodoom", "sessions", "cache", "responses")
-        or resolved_target.parent.parent.name in ("sessions", "responses", "cache")
+        resolved_target.parent.name in (".platodoom", "sessions", "cache", "responses", "channel_history")
+        or resolved_target.parent.parent.name in ("sessions", "responses", "cache", "channel_history")
     ):
         try:
             os.chmod(str(resolved_target.parent), 0o700)
