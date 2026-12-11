@@ -2604,9 +2604,14 @@ def compile_episode_prompts(
         rng=rng,
     )
 
-    eff_location_source = req_location_source or (
-        "location_bank" if req_location_id else str(prefs.get("location_source") or "writer")
-    )
+    if eff_action_source == "explicit":
+        eff_location_source = req_location_source or (
+            "location_bank" if req_location_id else "bypass"
+        )
+    else:
+        eff_location_source = req_location_source or (
+            "location_bank" if req_location_id else str(prefs.get("location_source") or "writer")
+        )
     stage2_res = run_stage2_location_writer(
         stage0=stage0,
         stage1_result=stage1_res,

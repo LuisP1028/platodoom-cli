@@ -6257,7 +6257,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
                   <span id="kcPremiseLabel" class="ctrl-label">Multi-Scenario Auto-Draw (Leave Blank for N Distinct Seeds, or Uncheck for Continuous Narrative)</span>
                   <div class="ctrl-group">
                     <button id="kcRandomSeedBtn" type="button" class="btn-amber btn-sm">&#127922; Random Seed</button>
-                    <button id="kcToggleSeedBankBtn" type="button" class="btn-sm">Show Seed Bank (18/18)</button>
+                    <button id="kcToggleSeedBankBtn" type="button" class="btn-sm">Show Seed Bank (10/10)</button>
                     <span id="kcSeedRandMetric" class="rand-metric">&lt; 10 ms &middot; 0 tok</span>
                   </div>
                 </div>
@@ -12050,28 +12050,41 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       ? `<div><strong>Compiling ${{kcState.clipCount}} Ref2VA clips via ${{kcState.backend}}</strong> &middot; channel: ${{kcState.channelId}} &middot; ${{subjects.length}} cast, ${{items.length}} asset(s), ${{sets.length}} set(s)${{voiceSummary}}...</div>`
       : `<div><strong>Building ${{kcState.clipCount}} verbatim 6-section Ref2VA clip cards...</strong></div>`;
     try {{
+      const premiseVal = $("kcPremiseInput").value.trim();
+      const matchedSeed = premiseVal && kcState.activeSeedId
+        ? (kcState.seedBank || []).find(
+            (s) => s.id === kcState.activeSeedId && String(s.text || "").trim() === premiseVal
+          )
+        : null;
+      const compilePayload = {{
+        clip_count: kcState.clipCount,
+        multi_scenario: kcState.multiScenario,
+        episode_mode: kcState.episodeMode,
+        aspect_ratio: kcState.aspectRatio,
+        premise: premiseVal,
+        level2_enabled: kcState.level2Enabled,
+        backend: kcState.backend,
+        render_profile: kcState.profileId,
+        style_id: kcState.selectedStyleId || null,
+        autopilot: kcState.autopilot,
+        subjects,
+        items,
+        sets,
+        voices,
+        music,
+      }};
+      if (matchedSeed) {{
+        compilePayload.action_source = "seed_bank";
+        compilePayload.seed_id = matchedSeed.id;
+        compilePayload.location_source = kcState.locationSource || "writer";
+      }} else if (!premiseVal) {{
+        compilePayload.action_source = kcState.actionSource || "writer";
+        compilePayload.location_source = kcState.locationSource || "writer";
+      }}
       const res = await apiFetch(chApi("/compile"), {{
         method: "POST",
         headers: {{ "Content-Type": "application/json" }},
-        body: JSON.stringify({{
-          clip_count: kcState.clipCount,
-          multi_scenario: kcState.multiScenario,
-          episode_mode: kcState.episodeMode,
-          aspect_ratio: kcState.aspectRatio,
-          premise: $("kcPremiseInput").value.trim(),
-          level2_enabled: kcState.level2Enabled,
-          backend: kcState.backend,
-          render_profile: kcState.profileId,
-          action_source: kcState.actionSource || "writer",
-          location_source: kcState.locationSource || "writer",
-          style_id: kcState.selectedStyleId || null,
-          autopilot: kcState.autopilot,
-          subjects,
-          items,
-          sets,
-          voices,
-          music,
-        }}),
+        body: JSON.stringify(compilePayload),
       }});
       kcState.draft = res.draft;
       kcState.attachingClipIndex = null;
@@ -17490,6 +17503,8 @@ class FilmsLocalServer:
                                         last_seed_id=prefs.get("last_random_seed_id"),
                                     )
                                     body["premise"] = drawn["seed"]["text"]
+                                    body.setdefault("seed_id", drawn["seed"]["id"])
+                                    body.setdefault("action_source", "seed_bank")
                                     save_channel_preferences(
                                         {"last_random_seed_id": drawn["seed"]["id"]},
                                         channel_id=cid,

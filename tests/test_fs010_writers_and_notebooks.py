@@ -1160,6 +1160,63 @@ class FS010WritersAndNotebooksTests(unittest.TestCase):
         finally:
             server.stop()
 
+    def test_07_explicit_premise_bypasses_stage1_and_stage2_while_preserving_style_and_seed_remix(self) -> None:
+        manifest = ch.build_default_channel_manifest("knightcore", env=self.env)
+        explicit_calls: List[str] = []
+
+        def _fake_stage3_only(system_prompt: str = "", user_prompt: str = "", **_kw: Any) -> Dict[str, Any]:
+            sys_l = str(system_prompt or "").lower()
+            if "action writer" in sys_l:
+                explicit_calls.append("stage1_action")
+                raise AssertionError("Stage 1 Action Writer MUST NOT run for an explicit operator premise")
+            if "location writer" in sys_l:
+                explicit_calls.append("stage2_location")
+                raise AssertionError("Stage 2 Location Writer MUST NOT run for an explicit operator premise")
+            explicit_calls.append("stage3_ref2va")
+            self.assertIn("build an IKEA desk", user_prompt)
+            self.assertNotIn("Setting:", user_prompt)
+            return {
+                "clips": [
+                    {
+                        "clip_index": 1,
+                        "beat_role": "clip_1",
+                        "summary": "<Subject 1> and <Subject 2> frantically assemble a flat-pack desk.",
+                        "detailed_description": "[Shot 1] <Subject 1> and <Subject 2> frantically try to build an IKEA desk as wooden dowels fly everywhere.",
+                        "overall_soundscape": "Clattering particle board, frantic shuffling, and rattling Allen wrench.",
+                    }
+                ]
+            }
+
+        ep = compile_episode_prompts(
+            {
+                "channel_id": "knightcore",
+                "clip_count": 1,
+                "backend": "gemini",
+                "render_profile": "base_30step",
+                "style_id": "ps2",
+                "premise": "<Subject 1> and <Subject 2> try to build an IKEA desk in a tiny kitchen.",
+                "subjects": [_sample_person_ref(1, "alex.png"), _sample_person_ref(2, "sam.png")],
+                "repo_dir": str(REPO_ROOT),
+                "genai_client_fn": _fake_stage3_only,
+            },
+            channel_manifest=manifest,
+            env=self.env,
+        )
+        self.assertEqual(explicit_calls, ["stage3_ref2va"])
+        clip = ep["clips"][0]
+        self.assertEqual(clip["action_source"], "explicit")
+        self.assertEqual(clip["location_source"], "bypass")
+        self.assertEqual(clip["style_id"], "ps2")
+        self.assertIn("PlayStation 2 3D CG", clip["prompt"])
+        self.assertIn("partially_preserved", clip["prompt"])
+        self.assertNotIn("r34l1sm", clip["prompt"].lower())
+
+        # Verify Studio UI HTML distinguishes picked Golden Seed vs custom typed premise
+        html = _render_studio_html("tok123", 8765)
+        self.assertIn("const matchedSeed = premiseVal && kcState.activeSeedId", html)
+        self.assertIn("compilePayload.seed_id = matchedSeed.id;", html)
+        self.assertIn("else if (!premiseVal)", html)
+
 
 if __name__ == "__main__":
     unittest.main()
