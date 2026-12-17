@@ -26,6 +26,7 @@ DEFAULT_USER_CONFIG_SCHEMA: Dict[str, Any] = {
     "version": 1,
     "default_model": "qwen3.8-27b",
     "default_gpu": "auto",
+    "default_engine": "auto",
     "default_stack": None,
     "default_access": "confirm-writes",
     "default_backend": "colab",
@@ -676,6 +677,19 @@ def resolve_platodoom_config(
             resolved["default_gpu"] = str(proj_cfg["gpu"])
         if proj_cfg.get("default_gpu"):
             resolved["default_gpu"] = str(proj_cfg["default_gpu"])
+        if proj_cfg.get("engine"):
+            resolved["default_engine"] = str(proj_cfg["engine"])
+        if proj_cfg.get("default_engine"):
+            resolved["default_engine"] = str(proj_cfg["default_engine"])
+        if proj_cfg.get("gguf_repo") or proj_cfg.get("gguf_repo_id"):
+            resolved["gguf_repo_id"] = str(proj_cfg.get("gguf_repo_id") or proj_cfg.get("gguf_repo")).strip() or None
+        if proj_cfg.get("gguf_file"):
+            resolved["gguf_file"] = str(proj_cfg["gguf_file"]).strip() or None
+        if proj_cfg.get("max_model_len") is not None:
+            try:
+                resolved["max_model_len"] = int(proj_cfg["max_model_len"])
+            except (TypeError, ValueError):
+                pass
         if proj_cfg.get("stack") is not None:
             resolved["default_stack"] = str(proj_cfg["stack"]).strip() or None
         if proj_cfg.get("default_stack") is not None:
@@ -709,6 +723,33 @@ def resolve_platodoom_config(
     env_gpu = eff_env.get("PLATODOOM_GPU")
     if env_gpu and str(env_gpu).strip():
         resolved["default_gpu"] = str(env_gpu).strip()
+
+    env_engine = eff_env.get("PLATODOOM_ENGINE")
+    if env_engine and str(env_engine).strip():
+        resolved["default_engine"] = str(env_engine).strip()
+
+    env_gguf_repo = eff_env.get("PLATODOOM_GGUF_REPO")
+    if env_gguf_repo and str(env_gguf_repo).strip():
+        resolved["gguf_repo_id"] = str(env_gguf_repo).strip()
+
+    env_gguf_file = eff_env.get("PLATODOOM_GGUF_FILE")
+    if env_gguf_file and str(env_gguf_file).strip():
+        resolved["gguf_file"] = str(env_gguf_file).strip()
+
+    env_max_model_len = eff_env.get("PLATODOOM_MAX_MODEL_LEN")
+    if env_max_model_len is not None and str(env_max_model_len).strip():
+        try:
+            parsed_mml = int(str(env_max_model_len).strip())
+            if parsed_mml > 0:
+                resolved["max_model_len"] = parsed_mml
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid PLATODOOM_MAX_MODEL_LEN='{env_max_model_len}': must be a positive integer."
+            ) from exc
+
+    env_gdrive_dir = eff_env.get("PLATODOOM_GDRIVE_MODELS_DIR")
+    if env_gdrive_dir and str(env_gdrive_dir).strip():
+        resolved.setdefault("storage", {})["gdrive_models_dir"] = str(env_gdrive_dir).strip()
 
     env_stack = eff_env.get("PLATODOOM_STACK")
     if env_stack and str(env_stack).strip():
@@ -825,6 +866,19 @@ def resolve_platodoom_config(
                 resolved["default_model"] = str(v).strip()
             elif k in ("gpu", "default_gpu", "gpu_tier"):
                 resolved["default_gpu"] = str(v).strip()
+            elif k in ("engine", "default_engine", "engine_preference"):
+                resolved["default_engine"] = str(v).strip()
+            elif k in ("gguf_repo", "gguf_repo_id"):
+                resolved["gguf_repo_id"] = str(v).strip() or None
+            elif k == "gguf_file":
+                resolved["gguf_file"] = str(v).strip() or None
+            elif k == "max_model_len":
+                parsed_mml = int(v)
+                if parsed_mml <= 0:
+                    raise ValueError(f"Invalid max_model_len={v}: must be a positive integer.")
+                resolved["max_model_len"] = parsed_mml
+            elif k == "gdrive_models_dir":
+                resolved.setdefault("storage", {})["gdrive_models_dir"] = str(v).strip()
             elif k in ("stack", "default_stack", "stack_preset"):
                 resolved["default_stack"] = str(v).strip() or None
             elif k in ("access", "access_mode", "default_access"):
@@ -852,17 +906,20 @@ def resolve_platodoom_config(
             else:
                 resolved[k] = v
 
-    # Normalize hardware tier across all 8 Colab GPU/TPU tiers (or "auto")
-    try:
-        from platodoom.catalog import normalize_hardware_tier
+    # Normalize hardware tier & serving engine preference via SSOT catalog
+    from platodoom.catalog import normalize_engine_preference, normalize_hardware_tier
 
-        resolved["default_gpu"] = normalize_hardware_tier(resolved.get("default_gpu"), allow_auto=True)
-    except ImportError:
-        pass
+    resolved["default_gpu"] = normalize_hardware_tier(resolved.get("default_gpu"), allow_auto=True)
+    resolved["default_engine"] = normalize_engine_preference(resolved.get("default_engine") or "auto")
+    resolved.setdefault("gguf_repo_id", None)
+    resolved.setdefault("gguf_file", None)
+    resolved.setdefault("max_model_len", None)
 
     # Convenience top-level aliases
     resolved["model"] = resolved["default_model"]
     resolved["gpu"] = resolved["default_gpu"]
+    resolved["engine"] = resolved["default_engine"]
+    resolved["engine_preference"] = resolved["default_engine"]
     resolved["stack"] = resolved.get("default_stack")
     resolved["access"] = resolved["default_access"]
     resolved["backend"] = resolved["default_backend"]

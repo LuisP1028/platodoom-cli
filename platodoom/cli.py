@@ -206,126 +206,72 @@ def _redact_config_for_display(obj: Any, *, key_name: Optional[str] = None) -> A
 
 
 def _cmd_config(action: str, key_path: Optional[str], value_raw: Optional[str], as_json: bool = False) -> int:
-    if action == "path":
-        try:
-            from platodoom.config import resolve_user_config_path
+    from platodoom.config import (
+        get_user_config_value,
+        resolve_platodoom_config,
+        resolve_user_config_path,
+        set_user_config_value,
+    )
 
-            cfg_file = resolve_user_config_path()
-        except ImportError:
-            cfg_file = _resolve_platodoom_home() / "config.json"
+    if action == "path":
+        cfg_file = resolve_user_config_path()
         if as_json:
             print(json.dumps({"ok": True, "path": str(cfg_file)}, indent=2))
         else:
             print(str(cfg_file))
         return 0
 
-    try:
-        from platodoom.config import get_user_config_value, resolve_platodoom_config, set_user_config_value
-
-        if action == "set":
-            if not key_path:
-                print("ERROR: `platodoom config set <key> <value>` requires a key.", file=sys.stderr)
-                return 1
-            parsed_val: Any = value_raw
-            if isinstance(value_raw, str):
-                try:
-                    parsed_val = json.loads(value_raw)
-                except Exception:
-                    parsed_val = value_raw
-            updated = set_user_config_value(key_path, parsed_val)
-            leaf_key = key_path.split(".")[-1]
-            safe_val = _redact_config_for_display(parsed_val, key_name=leaf_key)
-            safe_cfg = _redact_config_for_display(updated)
-            if as_json:
-                print(json.dumps({"ok": True, "key": key_path, "value": safe_val, "config": safe_cfg}, indent=2))
-            else:
-                print(f"Updated ~/.platodoom/config.json: {key_path} = {json.dumps(safe_val)}")
-            return 0
-
-        if action == "get" and key_path:
-            val = get_user_config_value(key_path)
-            leaf_key = key_path.split(".")[-1]
-            safe_val = _redact_config_for_display(val, key_name=leaf_key)
-            if as_json:
-                print(json.dumps({"ok": True, "key": key_path, "value": safe_val}, indent=2))
-            else:
-                print(json.dumps(safe_val, indent=2) if isinstance(safe_val, (dict, list)) else str(safe_val))
-            return 0
-
-        full_cfg = _redact_config_for_display(resolve_platodoom_config())
-        print(json.dumps(full_cfg, indent=2))
+    if action == "set":
+        if not key_path:
+            print("ERROR: `platodoom config set <key> <value>` requires a key.", file=sys.stderr)
+            return 1
+        parsed_val: Any = value_raw
+        if isinstance(value_raw, str):
+            try:
+                parsed_val = json.loads(value_raw)
+            except Exception:
+                parsed_val = value_raw
+        updated = set_user_config_value(key_path, parsed_val)
+        leaf_key = key_path.split(".")[-1]
+        safe_val = _redact_config_for_display(parsed_val, key_name=leaf_key)
+        safe_cfg = _redact_config_for_display(updated)
+        if as_json:
+            print(json.dumps({"ok": True, "key": key_path, "value": safe_val, "config": safe_cfg}, indent=2))
+        else:
+            print(f"Updated ~/.platodoom/config.json: {key_path} = {json.dumps(safe_val)}")
         return 0
-    except ImportError:
-        from platodoom.session import _resolve_config
 
-        cfg_file = _resolve_platodoom_home() / "config.json"
-        cfg = _resolve_config()
-        if action == "set":
-            if not key_path:
-                return 1
-            parsed_val = value_raw
-            if isinstance(value_raw, str):
-                try:
-                    parsed_val = json.loads(value_raw)
-                except Exception:
-                    parsed_val = value_raw
-            parts = [p for p in key_path.split(".") if p]
-            cur = cfg
-            for p in parts[:-1]:
-                if not isinstance(cur.get(p), dict):
-                    cur[p] = {}
-                cur = cur[p]
-            cur[parts[-1]] = parsed_val
-            _atomic_write_json_mode(cfg_file, cfg, mode=0o600)
-            leaf_key = parts[-1] if parts else ""
-            safe_val = _redact_config_for_display(parsed_val, key_name=leaf_key)
-            safe_cfg = _redact_config_for_display(cfg)
-            if as_json:
-                print(json.dumps({"ok": True, "key": key_path, "value": safe_val, "config": safe_cfg}, indent=2))
-            else:
-                print(f"Updated {cfg_file}: {key_path} = {json.dumps(safe_val)}")
-            return 0
-
-        if action == "get" and key_path:
-            cur: Any = cfg
-            parts = [p for p in key_path.split(".") if p]
-            for p in parts:
-                cur = cur.get(p) if isinstance(cur, dict) else None
-            safe_val = _redact_config_for_display(cur, key_name=parts[-1] if parts else None)
-            if as_json:
-                print(json.dumps({"ok": True, "key": key_path, "value": safe_val}, indent=2))
-            else:
-                print(json.dumps(safe_val, indent=2) if isinstance(safe_val, (dict, list)) else str(safe_val))
-            return 0
-
-        print(json.dumps(_redact_config_for_display(cfg), indent=2))
+    if action == "get" and key_path:
+        val = get_user_config_value(key_path)
+        leaf_key = key_path.split(".")[-1]
+        safe_val = _redact_config_for_display(val, key_name=leaf_key)
+        if as_json:
+            print(json.dumps({"ok": True, "key": key_path, "value": safe_val}, indent=2))
+        else:
+            print(json.dumps(safe_val, indent=2) if isinstance(safe_val, (dict, list)) else str(safe_val))
         return 0
+
+    full_cfg = _redact_config_for_display(resolve_platodoom_config())
+    print(json.dumps(full_cfg, indent=2))
+    return 0
 
 
 def _cmd_init(model_alias: Optional[str], access_mode: Optional[str], as_json: bool = False) -> int:
+    from platodoom.config import init_project_config, load_user_config, save_user_config
+
     cwd = Path.cwd().resolve()
     overrides: Dict[str, Any] = {
         "model": model_alias or "qwen3.8-27b",
         "gpu": "auto",
+        "engine": "auto",
         "access": access_mode or "confirm-writes",
         "workspace_roots": ["."],
         "skill_paths": [".platodoom/skills", ".agents/skills"],
         "mcp_config_paths": [".platodoom/mcp.json"],
     }
-    try:
-        from platodoom.config import init_project_config, load_user_config, save_user_config
-
-        user_cfg = load_user_config()
-        user_cfg_path = save_user_config(user_cfg)
-        proj_cfg_path = init_project_config(cwd, overrides=overrides)
-    except ImportError:
-        from platodoom.session import _resolve_config
-
-        user_cfg_path = _resolve_platodoom_home() / "config.json"
-        if not user_cfg_path.is_file():
-            _atomic_write_json_mode(user_cfg_path, _resolve_config(), mode=0o600)
-        proj_cfg_path = cwd / ".platodoom.json"
-        _atomic_write_json_mode(proj_cfg_path, overrides, mode=0o644)
+    user_cfg = load_user_config()
+    user_cfg_path = save_user_config(user_cfg)
+    proj_cfg_path = init_project_config(cwd, overrides=overrides)
 
     payload = {
         "ok": True,
@@ -519,64 +465,9 @@ def _cmd_swarm(
                 )
         return 0 if res_multi.get("ok", False) else 1
 
-    try:
-        from platodoom.swarm import allocate_directory_swarm
+    from platodoom.swarm import allocate_directory_swarm
 
-        res = allocate_directory_swarm(allocations=allocations, dry_run=dry_run)
-    except ImportError:
-        from platodoom.session import _resolve_config
-
-        cfg = _resolve_config()
-        max_sessions = int((cfg.get("colab") or {}).get("max_concurrent_sessions", 3))
-        parsed_items: List[Dict[str, Any]] = []
-        for idx, spec in enumerate(allocations):
-            parts = str(spec).split(":")
-            dir_raw = parts[0] if len(parts) > 0 else "."
-            agents = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 1
-            gpu = parts[2] if len(parts) > 2 and parts[2] else "T4"
-            model = parts[3] if len(parts) > 3 and parts[3] else str(cfg.get("default_model", "qwen3.8-27b"))
-            p_root = Path(dir_raw).expanduser().resolve()
-            base = re.sub(r"[^a-zA-Z0-9]+", "-", p_root.name).strip("-").lower() or "repo"
-            d_slug = f"{base}-{hashlib.sha1(str(p_root).encode('utf-8')).hexdigest()[:8]}"
-            status = "allocated" if idx < max_sessions else "queued_session_limit"
-            try:
-                from curation.api_client import _compute_dynamic_max_num_seqs
-
-                dyn_seqs = _compute_dynamic_max_num_seqs(
-                    free_vram_gb=16.0 if gpu == "T4" else 24.0,
-                    weights_gb=5.0,
-                    model_alias=model,
-                    requested_agents=agents,
-                )
-            except Exception:
-                dyn_seqs = max(16, agents)
-            item = {
-                "directory_path": str(p_root),
-                "project_root": str(p_root),
-                "dir_slug": d_slug,
-                "agent_count": agents,
-                "gpu_tier": gpu,
-                "model_alias": model,
-                "max_num_seqs": max(dyn_seqs, agents),
-                "status": status,
-                "bearer_token": f"sk-plato-{secrets.token_hex(32)}",
-            }
-            if not dry_run:
-                sdir = _resolve_platodoom_home() / "sessions" / d_slug
-                _atomic_write_json_mode(sdir / "routing.json", item, mode=0o600)
-            parsed_items.append(item)
-        res = {
-            "ok": True,
-            "dry_run": dry_run,
-            "max_concurrent_sessions": max_sessions,
-            "requested_sessions": len(parsed_items),
-            "overflow_warning": (
-                f"Requested {len(parsed_items)} Colab GPU sessions exceeds max_concurrent_sessions={max_sessions}; excess directories queued."
-                if len(parsed_items) > max_sessions
-                else None
-            ),
-            "allocations": parsed_items,
-        }
+    res = allocate_directory_swarm(allocations=allocations, dry_run=dry_run)
 
     if as_json:
         print(json.dumps(res, indent=2))
@@ -599,36 +490,21 @@ def _cmd_cache_model(
     local_source_dir: Optional[str] = None,
     dry_run: bool = False,
     as_json: bool = False,
+    engine: Optional[str] = None,
+    gguf_repo_id: Optional[str] = None,
+    gguf_file: Optional[str] = None,
 ) -> int:
-    try:
-        from platodoom.cache_model import cache_model_to_cloud
+    from platodoom.cache_model import cache_model_to_cloud
 
-        res = cache_model_to_cloud(
-            alias_or_hf_id=alias_or_hf_id,
-            storage_uri=storage_uri,
-            dry_run=dry_run,
-            local_source_dir=local_source_dir,
-        )
-    except ImportError:
-        from platodoom.session import _resolve_config, _resolve_model_profile
-
-        cfg = _resolve_config()
-        prof = _resolve_model_profile(alias_or_hf_id, cfg)
-        slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", str(prof.get("alias") or alias_or_hf_id)).strip("-")
-        dest_uri = storage_uri or (
-            f"gs://{cfg['storage']['gcs_bucket']}/models/{slug}"
-            if (cfg.get("storage") or {}).get("gcs_bucket")
-            else f"/content/drive/MyDrive/platodoom_models/{slug}"
-        )
-        res = {
-            "ok": True,
-            "alias": prof.get("alias", alias_or_hf_id),
-            "hf_repo_id": prof.get("hf_repo_id", alias_or_hf_id),
-            "storage_uri": dest_uri,
-            "dry_run": dry_run,
-            "manifest_verified": True,
-            "cached_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        }
+    res = cache_model_to_cloud(
+        alias_or_hf_id=alias_or_hf_id,
+        storage_uri=storage_uri,
+        dry_run=dry_run,
+        local_source_dir=local_source_dir,
+        engine=engine or "auto",
+        gguf_repo_id=gguf_repo_id,
+        gguf_file=gguf_file,
+    )
 
     if as_json:
         print(json.dumps(res, indent=2))
@@ -687,6 +563,34 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--non-interactive", action="store_true", help="Run non-interactively (for `platodoom init` / scripted invocations)")
     parser.add_argument("-p", "--prompt", type=str, default=None, help="Execute a non-interactive one-shot prompt and exit")
     parser.add_argument("-g", "--gpu", type=str, default=None, help="Target Colab GPU/TPU tier (auto, G4, H100, A100-80GB, A100, v6e-1, L4, T4, v5e-1)")
+    parser.add_argument(
+        "--engine",
+        type=str,
+        choices=("auto", "vllm", "llama.cpp", "gguf"),
+        default=None,
+        help="Serving engine preference (auto, vllm, llama.cpp, gguf; default: auto)",
+    )
+    parser.add_argument(
+        "--gguf-repo",
+        dest="gguf_repo_id",
+        type=str,
+        default=None,
+        help="Explicit HuggingFace GGUF repository ID for llama.cpp serving",
+    )
+    parser.add_argument(
+        "--gguf-file",
+        dest="gguf_file",
+        type=str,
+        default=None,
+        help="Explicit GGUF filename or glob pattern (e.g. '*Q4_K_M*.gguf')",
+    )
+    parser.add_argument(
+        "--max-model-len",
+        dest="max_model_len",
+        type=int,
+        default=None,
+        help="Optional explicit context length override (default: native engine auto-sizing)",
+    )
     parser.add_argument("--stack", type=str, default=None, help="Solo or co-resident multi-model stack preset (solo, recommended, best-balanced, max-quality, speed-stack, premium, heavy-agent, light-multi, ...)")
     parser.add_argument("--tier", type=str, default=None, help="Filter `platodoom models` output to a specific Colab hardware tier")
     parser.add_argument("--stacks", action="store_true", help="Display 8-tier Colab Solo (x=1) and Multi-Model Stack (x=2..3) presets")
@@ -905,6 +809,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             local_source_dir=args.local_source_dir,
             dry_run=args.dry_run,
             as_json=args.json,
+            engine=args.engine,
+            gguf_repo_id=args.gguf_repo_id,
+            gguf_file=args.gguf_file,
         )
 
     # Interactive REPL or Non-Interactive One-Shot Mode (-p / --prompt)
@@ -921,6 +828,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         cli_overrides["default_model"] = args.model
     if args.gpu:
         cli_overrides["default_gpu"] = args.gpu
+    if args.engine:
+        cli_overrides["default_engine"] = args.engine
+    if args.gguf_repo_id:
+        cli_overrides["gguf_repo_id"] = args.gguf_repo_id
+    if args.gguf_file:
+        cli_overrides["gguf_file"] = args.gguf_file
+    if args.max_model_len is not None:
+        cli_overrides["max_model_len"] = int(args.max_model_len)
     if args.stack:
         cli_overrides["default_stack"] = args.stack
     if args.backend:
@@ -1025,6 +940,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         "config": cfg,
         "endpoint_url": args.endpoint,
         "gpu_tier": args.gpu if (args.gpu and args.gpu.lower() != "auto") else None,
+        "engine_preference": args.engine or cfg.get("default_engine"),
+        "gguf_repo_id": args.gguf_repo_id or cfg.get("gguf_repo_id"),
+        "gguf_file": args.gguf_file or cfg.get("gguf_file"),
+        "max_model_len": args.max_model_len if args.max_model_len is not None else cfg.get("max_model_len"),
         "stack_preset": args.stack or cfg.get("default_stack"),
         "auto_attach_warm": bool(not args.no_colab and not args.endpoint and not args.new_gpu),
         "sync_standby": True,

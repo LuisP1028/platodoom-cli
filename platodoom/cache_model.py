@@ -17,6 +17,12 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from platodoom.catalog import (
+    get_model_catalog,
+    normalize_engine_preference,
+    resolve_download_ignore_patterns,
+    resolve_model_precision_variant,
+)
 from platodoom.config import (
     atomic_write_json,
     load_user_config,
@@ -28,115 +34,16 @@ from platodoom.config import (
 logger = logging.getLogger("platodoom.cache_model")
 
 CACHE_MANIFEST_FILENAME = "platodoom_cache_manifest.json"
-
-_FALLBACK_CATALOG_REPOS: Dict[str, Dict[str, Any]] = {
-    "qwen-9b": {
-        "alias": "qwen-9b",
-        "hf_repo_id": "Qwen/Qwen3.5-9B",
-        "quantized_repo_id": "cyankiwi/Qwen3.5-9B-AWQ-4bit",
-    },
-    "r1-14b": {
-        "alias": "r1-14b",
-        "hf_repo_id": "deepseek-ai/DeepSeek-R1-Distill-Qwen-14B",
-        "quantized_repo_id": "casperhansen/deepseek-r1-distill-qwen-14b-awq",
-    },
-    "qwen-27b": {
-        "alias": "qwen-27b",
-        "hf_repo_id": "Qwen/Qwen3.5-27B",
-        "quantized_repo_id": "cyankiwi/Qwen3.5-27B-AWQ-4bit",
-    },
-    "qwen3.8-27b": {
-        "alias": "qwen3.8-27b",
-        "hf_repo_id": "Qwen/Qwen3.8-27B",
-        "quantized_repo_id": "cyankiwi/Qwen3.8-27B-AWQ-INT4",
-    },
-    "qwen-35b-moe": {
-        "alias": "qwen-35b-moe",
-        "hf_repo_id": "Qwen/Qwen3.5-35B-A3B",
-        "quantized_repo_id": "Qwen/Qwen3.5-35B-A3B-GPTQ-Int4",
-    },
-    "r1-32b": {
-        "alias": "r1-32b",
-        "hf_repo_id": "deepseek-ai/DeepSeek-R1-Distill-Qwen-32B",
-        "quantized_repo_id": "casperhansen/deepseek-r1-distill-qwen-32b-awq",
-    },
-    "qwen-30b-moe": {
-        "alias": "qwen-30b-moe",
-        "hf_repo_id": "Qwen/Qwen3-30B-A3B",
-        "quantized_repo_id": "Qwen/Qwen3-30B-A3B-GPTQ-Int4",
-    },
-    "qwen-coder-30b-moe": {
-        "alias": "qwen-coder-30b-moe",
-        "hf_repo_id": "Qwen/Qwen3-Coder-30B-A3B-Instruct",
-        "quantized_repo_id": "cyankiwi/Qwen3-Coder-30B-A3B-Instruct-AWQ-4bit",
-    },
-    "qwen-14b": {
-        "alias": "qwen-14b",
-        "hf_repo_id": "Qwen/Qwen3-14B",
-        "quantized_repo_id": "Qwen/Qwen3-14B-AWQ",
-    },
-    "qwen-8b": {
-        "alias": "qwen-8b",
-        "hf_repo_id": "Qwen/Qwen3-8B",
-        "quantized_repo_id": "Qwen/Qwen3-8B-AWQ",
-    },
-    "qwen-4b": {
-        "alias": "qwen-4b",
-        "hf_repo_id": "Qwen/Qwen3-4B",
-        "quantized_repo_id": "Qwen/Qwen3-4B-AWQ",
-    },
-    "qwen-122b-moe": {
-        "alias": "qwen-122b-moe",
-        "hf_repo_id": "Qwen/Qwen3.5-122B-A10B",
-        "quantized_repo_id": "Qwen/Qwen3.5-122B-A10B-GPTQ-Int4",
-    },
-    "r1-7b": {
-        "alias": "r1-7b",
-        "hf_repo_id": "deepseek-ai/DeepSeek-R1-Distill-Qwen-7B",
-        "quantized_repo_id": "casperhansen/deepseek-r1-distill-qwen-7b-awq",
-    },
-    "deepseek-v2-lite": {
-        "alias": "deepseek-v2-lite",
-        "hf_repo_id": "deepseek-ai/DeepSeek-V2-Lite-Chat",
-        "quantized_repo_id": "TechxGenus/DeepSeek-V2-Lite-Chat-AWQ",
-    },
-    "flux-klein-4b": {
-        "alias": "flux-klein-4b",
-        "hf_repo_id": "black-forest-labs/FLUX.2-klein-base-4B",
-        "quantized_repo_id": "black-forest-labs/FLUX.2-klein-4b-fp8",
-    },
-    "flux-klein-9b": {
-        "alias": "flux-klein-9b",
-        "hf_repo_id": "black-forest-labs/FLUX.2-klein-9B",
-        "quantized_repo_id": "black-forest-labs/FLUX.2-klein-9B",
-    },
-    "z-image-turbo": {
-        "alias": "z-image-turbo",
-        "hf_repo_id": "Tongyi-MAI/Z-Image-Turbo",
-        "quantized_repo_id": "unsloth/Z-Image-Turbo-FP8",
-    },
-    "qwen4-35b-official": {
-        "alias": "qwen4-35b-official",
-        "hf_repo_id": "Qwen/Qwen4-35B-A3B-FP8",
-        "quantized_repo_id": "Qwen/Qwen4-35B-A3B-FP8",
-    },
-    "qwen4-cyberfrost-35b": {
-        "alias": "qwen4-cyberfrost-35b",
-        "hf_repo_id": "Blackfrost-AI/Cyber-Frost-35B-FP8",
-        "quantized_repo_id": "Blackfrost-AI/Cyber-Frost-35B-FP8",
-    },
-    "qwen4-obliteratus-35b": {
-        "alias": "qwen4-obliteratus-35b",
-        "hf_repo_id": "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED",
-        "quantized_repo_id": "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED",
-    },
-}
+_GGUF_SHARD_RE = re.compile(r"^(?P<stem>.+)-(?P<idx>\d{5})-of-(?P<total>\d{5})\.gguf$", re.IGNORECASE)
 
 
 def _resolve_alias_and_hf_repo(
     alias_or_hf_id: str,
     config: Dict[str, Any],
     precision: Optional[str] = None,
+    *,
+    engine: Optional[str] = None,
+    gguf_repo_id: Optional[str] = None,
 ) -> Dict[str, str]:
     cleaned = (alias_or_hf_id or "").strip()
     if not cleaned:
@@ -145,27 +52,23 @@ def _resolve_alias_and_hf_repo(
     if "@" in cleaned and precision is None:
         cleaned, precision = [p.strip() for p in cleaned.split("@", 1)]
 
-    try:
-        from platodoom.catalog import get_model_catalog, resolve_model_precision_variant  # type: ignore
-        catalog = get_model_catalog(config)
-    except Exception:
-        resolve_model_precision_variant = None  # type: ignore
-        catalog = dict(_FALLBACK_CATALOG_REPOS)
-        custom = config.get("models", {}).get("custom", {})
-        if isinstance(custom, dict):
-            for k, v in custom.items():
-                if isinstance(v, dict):
-                    catalog[k] = v
+    norm_engine = normalize_engine_preference(engine)
+    catalog = get_model_catalog(config)
 
     if cleaned in catalog:
         entry = catalog[cleaned]
         hf_repo = str(
-            entry.get("hf_repo_id")
-            or entry.get("quantized_repo_id")
+            gguf_repo_id
+            or entry.get("hf_repo_id")
+            or entry.get("quantized_hf_repo_id")
             or entry.get("repo_id")
             or cleaned
         )
-        if precision and callable(resolve_model_precision_variant):
+        if norm_engine == "llama.cpp" and not gguf_repo_id:
+            gguf_list = list(entry.get("gguf_artifacts") or [])
+            if gguf_list:
+                hf_repo = str(gguf_list[0].get("hf_repo_id") or hf_repo)
+        elif precision and norm_engine != "llama.cpp":
             var = resolve_model_precision_variant(cleaned, precision=precision, config=config)
             hf_repo = str(var.get("hf_repo_id") or hf_repo)
         return {
@@ -174,22 +77,34 @@ def _resolve_alias_and_hf_repo(
             "hf_repo_id": hf_repo,
         }
 
-    # Check if cleaned matches any hf_repo_id in catalog
+    # Check if cleaned matches any hf_repo_id, precision variant, or gguf_artifacts repo in SSOT catalog
+    cleaned_low = cleaned.lower()
     for alias, entry in catalog.items():
         if not isinstance(entry, dict):
             continue
-        if cleaned in (entry.get("hf_repo_id"), entry.get("quantized_repo_id")):
+        candidate_repos = {
+            str(entry.get("hf_repo_id") or "").lower(),
+            str(entry.get("quantized_hf_repo_id") or "").lower(),
+            str(entry.get("base_hf_repo_id") or "").lower(),
+        }
+        for v_meta in (entry.get("precision_variants") or {}).values():
+            if isinstance(v_meta, dict) and v_meta.get("hf_repo_id"):
+                candidate_repos.add(str(v_meta["hf_repo_id"]).lower())
+        for g_meta in (entry.get("gguf_artifacts") or []):
+            if isinstance(g_meta, dict) and g_meta.get("hf_repo_id"):
+                candidate_repos.add(str(g_meta["hf_repo_id"]).lower())
+        if cleaned_low in candidate_repos:
             return {
                 "model_alias": alias,
                 "model_slug": re.sub(r"[^a-zA-Z0-9._-]+", "-", alias).strip("-").lower(),
-                "hf_repo_id": cleaned,
+                "hf_repo_id": str(gguf_repo_id or cleaned),
             }
 
     slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", cleaned.split("/")[-1]).strip("-").lower() or "custom-model"
     return {
         "model_alias": slug,
         "model_slug": slug,
-        "hf_repo_id": cleaned,
+        "hf_repo_id": str(gguf_repo_id or cleaned),
     }
 
 
@@ -206,36 +121,75 @@ def _compute_file_sha256(path: Path) -> str:
 
 def verify_local_checkpoint_shards(checkpoint_dir: Path | str) -> Dict[str, Any]:
     """
-    Verifies shard completeness for a local model directory:
-    - Requires config.json, tokenizer_config.json (or tokenizer.json), and at least one .safetensors shard.
-    - If model.safetensors.index.json is present, verifies every shard listed in weight_map exists and is > 0 bytes.
+    Verifies shard completeness for a local model directory (safetensors OR GGUF):
+    - GGUF mode: detects `*.gguf` (top-level or under `gguf/`), verifies every `.gguf` is > 0 bytes,
+      verifies multi-shard `-00001-of-0000N.gguf` continuity, and reports optional `mmproj*.gguf` files.
+    - Safetensors mode: requires config.json, tokenizer_config.json (or tokenizer.json), at least one
+      .safetensors shard, and every shard listed in model.safetensors.index.json weight_map (> 0 bytes).
     """
     root = Path(checkpoint_dir).expanduser().resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"Checkpoint source directory does not exist: {root}")
 
+    safetensor_files = sorted(p for p in root.glob("*.safetensors") if p.is_file())
+    gguf_files = sorted(
+        p for p in list(root.glob("*.gguf")) + list((root / "gguf").glob("*.gguf") if (root / "gguf").is_dir() else [])
+        if p.is_file()
+    )
+
     missing_required: List[str] = []
-    if not (root / "config.json").is_file():
-        missing_required.append("config.json")
-    if not (root / "tokenizer_config.json").is_file() and not (root / "tokenizer.json").is_file():
-        missing_required.append("tokenizer_config.json")
+    checkpoint_format = "safetensors"
+    mmproj_files: List[str] = []
+    model_gguf_files: List[str] = []
 
-    safetensor_files = sorted(root.glob("*.safetensors"))
-    if not safetensor_files:
-        missing_required.append("*.safetensors")
+    if gguf_files and not safetensor_files:
+        checkpoint_format = "gguf"
+        shard_groups: Dict[tuple[Path, str, int], set[int]] = {}
+        for gf in gguf_files:
+            rel_g = gf.relative_to(root).as_posix()
+            if gf.stat().st_size == 0:
+                missing_required.append(f"{rel_g} (0 bytes)")
+                continue
+            if "mmproj" in gf.name.lower():
+                mmproj_files.append(rel_g)
+                continue
+            model_gguf_files.append(rel_g)
+            m_sh = _GGUF_SHARD_RE.match(gf.name)
+            if m_sh:
+                stem = m_sh.group("stem")
+                idx_n = int(m_sh.group("idx"))
+                tot_n = int(m_sh.group("total"))
+                shard_groups.setdefault((gf.parent, stem, tot_n), set()).add(idx_n)
+        if not model_gguf_files:
+            missing_required.append("*.gguf (non-mmproj model weights)")
+        for (parent_dir, stem, tot_n), present_indices in shard_groups.items():
+            for expected_idx in range(1, tot_n + 1):
+                if expected_idx not in present_indices:
+                    expected_name = f"{stem}-{expected_idx:05d}-of-{tot_n:05d}.gguf"
+                    rel_parent = parent_dir.relative_to(root).as_posix()
+                    missing_required.append(
+                        f"{rel_parent}/{expected_name}" if rel_parent != "." else expected_name
+                    )
+    else:
+        if not (root / "config.json").is_file():
+            missing_required.append("config.json")
+        if not (root / "tokenizer_config.json").is_file() and not (root / "tokenizer.json").is_file():
+            missing_required.append("tokenizer_config.json")
+        if not safetensor_files:
+            missing_required.append("*.safetensors")
 
-    index_file = root / "model.safetensors.index.json"
-    if index_file.is_file():
-        try:
-            index_data = json.loads(index_file.read_text(encoding="utf-8"))
-            weight_map = index_data.get("weight_map", {}) if isinstance(index_data, dict) else {}
-            expected_shards = sorted({str(v) for v in weight_map.values() if v})
-            for shard_name in expected_shards:
-                shard_path = root / shard_name
-                if not shard_path.is_file() or shard_path.stat().st_size == 0:
-                    missing_required.append(shard_name)
-        except Exception as exc:
-            raise ValueError(f"Corrupted model.safetensors.index.json in {root}: {exc}") from exc
+        index_file = root / "model.safetensors.index.json"
+        if index_file.is_file():
+            try:
+                index_data = json.loads(index_file.read_text(encoding="utf-8"))
+                weight_map = index_data.get("weight_map", {}) if isinstance(index_data, dict) else {}
+                expected_shards = sorted({str(v) for v in weight_map.values() if v})
+                for shard_name in expected_shards:
+                    shard_path = root / shard_name
+                    if not shard_path.is_file() or shard_path.stat().st_size == 0:
+                        missing_required.append(shard_name)
+            except Exception as exc:
+                raise ValueError(f"Corrupted model.safetensors.index.json in {root}: {exc}") from exc
 
     if missing_required:
         raise ValueError(
@@ -262,6 +216,9 @@ def verify_local_checkpoint_shards(checkpoint_dir: Path | str) -> Dict[str, Any]
 
     return {
         "verified": True,
+        "format": checkpoint_format,
+        "gguf_files": model_gguf_files,
+        "mmproj_files": mmproj_files,
         "total_files": len(files_manifest),
         "total_size_bytes": total_bytes,
         "files": files_manifest,
@@ -302,19 +259,35 @@ def cache_model_to_cloud(
     local_source_dir: Optional[Path | str] = None,
     to_uri: Optional[str] = None,
     precision: Optional[str] = None,
+    engine: Optional[str] = None,
+    gguf_repo_id: Optional[str] = None,
+    gguf_file: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Enforces FR-2.4 & AC-4:
-    - Resolves alias_or_hf_id via get_model_catalog(config).
-    - Determines destination cache URI from storage_uri (or to_uri), config['storage']['gcs_bucket'], or config['storage']['gdrive_models_dir'].
-    - Verifies shard completeness (config.json, tokenizer_config.json, *.safetensors), writes platodoom_cache_manifest.json,
-      and updates ~/.platodoom/config.json (models.custom.<alias>.storage_uri) with 0o600 permissions.
+    Resolves alias_or_hf_id via SSOT `platodoom.catalog`, applies single-format ignore filters
+    (`vllm` vs `llama.cpp`), verifies shard completeness (safetensors or multi-shard GGUF + mmproj),
+    writes `platodoom_cache_manifest.json`, and updates `~/.platodoom/config.json`.
     """
     cfg = config if isinstance(config, dict) else resolve_platodoom_config()
-    resolved_model = _resolve_alias_and_hf_id(alias_or_hf_id, cfg, precision=precision)
+    eff_engine = normalize_engine_preference(
+        engine or ("llama.cpp" if (gguf_repo_id or gguf_file) else cfg.get("default_engine") or "auto")
+    )
+    resolved_model = _resolve_alias_and_hf_id(
+        alias_or_hf_id,
+        cfg,
+        precision=precision,
+        engine=eff_engine,
+        gguf_repo_id=gguf_repo_id,
+    )
     model_alias = resolved_model["model_alias"]
     model_slug = resolved_model["model_slug"]
     hf_repo_id = resolved_model["hf_repo_id"]
+    ignore_patterns = resolve_download_ignore_patterns(
+        hf_repo_id or model_alias,
+        precision=precision,
+        engine=eff_engine if eff_engine in ("vllm", "llama.cpp") else None,
+        config=cfg,
+    )
 
     eff_storage_uri = storage_uri if storage_uri is not None else to_uri
     target_uri = _resolve_destination_storage_uri(
@@ -326,6 +299,9 @@ def cache_model_to_cloud(
 
     verification: Dict[str, Any] = {
         "verified": True,
+        "format": "gguf" if eff_engine == "llama.cpp" else "safetensors",
+        "gguf_files": [],
+        "mmproj_files": [],
         "total_files": 0,
         "total_size_bytes": 0,
         "files": [],
@@ -334,10 +310,14 @@ def cache_model_to_cloud(
         verification = verify_local_checkpoint_shards(local_source_dir)
 
     manifest: Dict[str, Any] = {
-        "schema_version": 1,
+        "schema_version": 2,
         "model_alias": model_alias,
         "model_slug": model_slug,
         "hf_repo_id": hf_repo_id,
+        "engine": eff_engine,
+        "gguf_file": gguf_file,
+        "format": verification.get("format", "safetensors"),
+        "ignore_patterns": ignore_patterns,
         "revision": "main",
         "storage_uri": target_uri,
         "total_files": verification["total_files"],
@@ -398,6 +378,10 @@ def cache_model_to_cloud(
         "model_alias": model_alias,
         "model_slug": model_slug,
         "hf_repo_id": hf_repo_id,
+        "engine": eff_engine,
+        "gguf_file": gguf_file,
+        "format": verification.get("format", "safetensors"),
+        "ignore_patterns": ignore_patterns,
         "storage_uri": target_uri,
         "verified": verification["verified"],
         "total_files": verification["total_files"],

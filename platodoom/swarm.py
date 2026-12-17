@@ -32,8 +32,12 @@ from curation.api_client import (
     write_gpu_routing_profile,
 )
 from platodoom.catalog import (
+    GPU_TIER_SPECS,
+    normalize_hardware_tier,
     parse_multi_model_agent_spec,
+    resolve_model_profile,
     resolve_multi_model_agent_allocation,
+    verify_vram_compatibility,
 )
 from platodoom.config import (
     resolve_platodoom_config,
@@ -59,34 +63,9 @@ def _open_swarm_http_request(req: urllib.request.Request, timeout: float = 30.0)
     return _open_http_request(req, timeout=timeout)
 
 
-_MODEL_MIN_GPU_TIER: Dict[str, Tuple[str, str, float]] = {
-    "qwen-9b": ("T4", "cyankiwi/Qwen3.5-9B-AWQ-4bit", 16.0),
-    "r1-14b": ("L4", "casperhansen/deepseek-r1-distill-qwen-14b-awq", 24.0),
-    "qwen-27b": ("A100", "cyankiwi/Qwen3.5-27B-AWQ-4bit", 40.0),
-    "qwen3.8-27b": ("A100", "cyankiwi/Qwen3.8-27B-AWQ-INT4", 40.0),
-    "qwen-35b-moe": ("A100", "Qwen/Qwen3.5-35B-A3B-GPTQ-Int4", 40.0),
-    "r1-32b": ("A100", "casperhansen/deepseek-r1-distill-qwen-32b-awq", 40.0),
-    "qwen-30b-moe": ("A100", "Qwen/Qwen3-30B-A3B-GPTQ-Int4", 40.0),
-    "qwen-coder-30b-moe": ("A100", "cyankiwi/Qwen3-Coder-30B-A3B-Instruct-AWQ-4bit", 40.0),
-    "qwen-14b": ("L4", "Qwen/Qwen3-14B-AWQ", 24.0),
-    "qwen-8b": ("T4", "Qwen/Qwen3-8B-AWQ", 16.0),
-    "qwen-4b": ("T4", "Qwen/Qwen3-4B-AWQ", 16.0),
-    "qwen-122b-moe": ("A100-80GB", "Qwen/Qwen3.5-122B-A10B-GPTQ-Int4", 80.0),
-    "r1-7b": ("T4", "casperhansen/deepseek-r1-distill-qwen-7b-awq", 16.0),
-    "deepseek-v2-lite": ("T4", "TechxGenus/DeepSeek-V2-Lite-Chat-AWQ", 16.0),
-}
-
-_GPU_TIER_RANK: Dict[str, int] = {
-    "None": 0,
-    "v5e-1": 1,
-    "T4": 2,
-    "L4": 3,
-    "v6e-1": 4,
-    "A100": 5,
-    "A100-80GB": 6,
-    "H100": 7,
-    "G4": 8,
-}
+def _tier_rank(tier: str) -> int:
+    spec = GPU_TIER_SPECS.get(tier)
+    return int(spec["rank"]) if isinstance(spec, dict) else 0
 
 
 def _is_pid_alive(pid: Optional[int]) -> bool:
@@ -99,33 +78,7 @@ def _is_pid_alive(pid: Optional[int]) -> bool:
 
 
 def _normalize_gpu_tier(raw_tier: str) -> str:
-    try:
-        from platodoom.catalog import normalize_hardware_tier
-
-        return normalize_hardware_tier(raw_tier, allow_auto=True)
-    except ImportError:
-        cleaned = (raw_tier or "auto").strip()
-        upper = cleaned.upper()
-        if upper in ("AUTO", ""):
-            return "auto"
-        mapping = {
-            "V5E-1": "v5e-1",
-            "T4": "T4",
-            "L4": "L4",
-            "V6E-1": "v6e-1",
-            "A100": "A100",
-            "A100-40GB": "A100",
-            "A100_40GB": "A100",
-            "A100-80GB": "A100-80GB",
-            "A100_80GB": "A100-80GB",
-            "H100": "H100",
-            "G4": "G4",
-        }
-        if upper in mapping:
-            return mapping[upper]
-        raise ValueError(
-            f"Invalid GPU/TPU tier '{raw_tier}'. Expected one of: auto, v5e-1, T4, L4, v6e-1, A100, A100-80GB, H100, G4."
-        )
+    return normalize_hardware_tier(raw_tier, allow_auto=True)
 
 
 def _parse_single_swarm_allocation_spec(
@@ -326,44 +279,30 @@ def _select_effective_gpu_tier(
     model_alias: str,
     stack_preset: Optional[str] = None,
 ) -> Tuple[str, str]:
-    min_tier, hf_repo_id, _ = _MODEL_MIN_GPU_TIER.get(
-        model_alias,
-        ("T4", model_alias, 16.0),
-    )
-    if model_alias not in _MODEL_MIN_GPU_TIER:
-        try:
-            from platodoom.catalog import resolve_model_profile
-
-            prof = resolve_model_profile(model_alias)
-            min_tier = str(prof.get("min_gpu_tier") or prof.get("preferred_gpu") or "T4")
-            hf_repo_id = str(prof.get("quantized_hf_repo_id") or prof.get("hf_repo_id") or model_alias)
-        except Exception:
-            pass
+    prof = resolve_model_profile(model_alias)
+    pref_tier = str(prof.get("preferred_gpu") or prof.get("min_gpu_tier") or "T4")
+    hf_repo_id = str(prof.get("quantized_hf_repo_id") or prof.get("hf_repo_id") or model_alias)
 
     count_routed = route_gpu_for_model_count(
         num_models=agent_count,
         peak_stage_models=agent_count,
         gpu_override="auto" if requested_gpu_tier == "auto" else requested_gpu_tier,
+        model_alias=model_alias,
     )
-    count_tier = str(count_routed.get("gpu_type") or "T4")
+    count_tier = str(count_routed.get("gpu_type") or pref_tier)
     if requested_gpu_tier != "auto":
         if stack_preset:
             return requested_gpu_tier, hf_repo_id
-        try:
-            from platodoom.catalog import verify_vram_compatibility
-
-            vram_res = verify_vram_compatibility(model_alias, requested_gpu_tier)
-            if vram_res.get("compatible"):
-                return requested_gpu_tier, str(vram_res.get("resolved_checkpoint_repo_id") or hf_repo_id)
-        except Exception:
-            pass
-        if _GPU_TIER_RANK.get(requested_gpu_tier, 2) < _GPU_TIER_RANK.get(min_tier, 2):
-            return min_tier, hf_repo_id
+        vram_res = verify_vram_compatibility(model_alias, requested_gpu_tier)
+        if vram_res.get("compatible"):
+            return requested_gpu_tier, str(vram_res.get("resolved_checkpoint_repo_id") or hf_repo_id)
+        if _tier_rank(requested_gpu_tier) < _tier_rank(pref_tier):
+            return pref_tier, hf_repo_id
         return requested_gpu_tier, hf_repo_id
 
     effective_tier = (
-        min_tier
-        if _GPU_TIER_RANK.get(min_tier, 2) >= _GPU_TIER_RANK.get(count_tier, 2)
+        pref_tier
+        if _tier_rank(pref_tier) >= _tier_rank(count_tier)
         else count_tier
     )
     return effective_tier, hf_repo_id
@@ -443,10 +382,8 @@ def allocate_directory_swarm(
         routing_profile["hf_repo_id"] = hf_repo_id
         routing_profile["agent_count"] = agent_count
         routing_profile["requested_gpu_tier"] = requested_gpu
-        routing_profile["max_num_seqs"] = max(int(routing_profile.get("max_num_seqs", 16)), agent_count)
-        routing_profile["maxNumSeqs"] = routing_profile["max_num_seqs"]
         routing_profile["max_parallel_agents"] = max(
-            int(routing_profile.get("max_parallel_agents", 12)),
+            int(routing_profile.get("max_parallel_agents") or 1),
             agent_count,
         )
         routing_profile["maxParallelAgents"] = routing_profile["max_parallel_agents"]
@@ -506,9 +443,8 @@ def allocate_directory_swarm(
             "stack_mode": routing_profile.get("stack_mode"),
             "model_count": routing_profile.get("model_count", 1),
             "stack_models": routing_profile.get("stack_models", []),
-            "precision_tier": routing_profile["precision_tier"],
-            "max_num_seqs": routing_profile["max_num_seqs"],
-            "max_model_len": routing_profile["max_model_len"],
+            "precision_tier": routing_profile.get("precision_tier"),
+            "max_model_len": routing_profile.get("max_model_len"),
             "allocation_status": allocation_status,
             "status": "Allocated" if allocation_status == "allocated" else "QueuedSessionLimit",
             "error_code": entry_error_code,

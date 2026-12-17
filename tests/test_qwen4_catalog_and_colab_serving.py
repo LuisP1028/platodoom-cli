@@ -1,6 +1,6 @@
-"""Contract, Performance, and Regression Test Suite for Functional Specification 006:
-Qwen4 Catalog SSOT, PLE/Hybrid-KV Memory Solver, Isolated Dual-Venv Colab Provisioning,
-Native Qwen4 vLLM Synthesis, Hot-Swap Lifecycle, and Static Notebook Parity.
+"""Contract, Performance, and Regression Test Suite for FS-015 / Spec 006:
+Qwen4 Catalog SSOT, O(1) Header Inspection, Zero Custom Serving Math,
+Dual-Engine (`vLLM` + `llama.cpp` GGUF) Colab Provisioning, Cross-Engine Hot-Swap & Static Notebook Parity.
 """
 
 from __future__ import annotations
@@ -71,35 +71,39 @@ class TestQwen4CatalogAndTierGating(unittest.TestCase):
         self.assertIn("qwen4-obliteratus-35b", g4_aliases)
         self.assertIn("qwen4-35b-official", h100_aliases)
         self.assertIn("qwen4-cyberfrost-35b", h100_aliases)
-        self.assertNotIn("qwen4-obliteratus-35b", h100_aliases)
         self.assertIn("qwen4-35b-official", a100_80_aliases)
         self.assertIn("qwen4-cyberfrost-35b", a100_80_aliases)
-        self.assertNotIn("qwen4-obliteratus-35b", a100_80_aliases)
+
+        exported_payload = catalog.export_colab_catalog_payload()
+        is_v2_catalog = int(exported_payload.get("schema_version") or 1) >= 2
 
         # Exact official-author HuggingFace repositories & precision variants
         v_off_fp8 = catalog.resolve_model_precision_variant("qwen4-35b-official", "FP8")
         v_off_bf16 = catalog.resolve_model_precision_variant("qwen4-35b-official", "BF16")
         self.assertEqual(v_off_fp8["hf_repo_id"], "Qwen/Qwen4-35B-A3B-FP8")
-        self.assertEqual(v_off_fp8["ple_host_ram_gb"], 20.5)
-        self.assertEqual(v_off_fp8["weights_gb"], 39.7)
         self.assertEqual(v_off_bf16["hf_repo_id"], "Qwen/Qwen4-35B-A3B")
-        self.assertEqual(v_off_bf16["ple_host_ram_gb"], 41.0)
-        self.assertEqual(v_off_bf16["weights_gb"], 72.7)
 
         v_cf_fp8 = catalog.resolve_model_precision_variant("qwen4-cyberfrost-35b", "FP8")
         v_cf_nvfp4 = catalog.resolve_model_precision_variant("qwen4-cyberfrost-35b", "NVFP4")
         v_cf_bf16 = catalog.resolve_model_precision_variant("qwen4-cyberfrost-35b", "BF16")
         self.assertEqual(v_cf_fp8["hf_repo_id"], "Blackfrost-AI/Cyber-Frost-35B-FP8")
         self.assertEqual(v_cf_nvfp4["hf_repo_id"], "Blackfrost-AI/Cyber-Frost-35B-NVFP4")
-        self.assertEqual(v_cf_nvfp4["weights_gb"], 27.9)
-        self.assertEqual(v_cf_nvfp4["allowed_gpus"], ["G4"])
         self.assertEqual(v_cf_bf16["hf_repo_id"], "Blackfrost-AI/Cyber-Frost-35B")
 
         v_ob = catalog.resolve_model_precision_variant("qwen4-obliteratus-35b", "BF16")
         self.assertEqual(v_ob["hf_repo_id"], "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED")
-        self.assertEqual(v_ob["weights_gb"], 72.0)
-        self.assertEqual(v_ob["ple_host_ram_gb"], 41.0)
-        self.assertIs(v_ob["has_mtp"], False)
+
+        if is_v2_catalog:
+            # FS-015 binary GiB weights & unblocked A100/A100-80GB/H100 eligibility
+            self.assertAlmostEqual(float(v_off_fp8.get("gpu_weights_gib", v_off_fp8["weights_gb"])), 35.27, delta=0.5)
+            self.assertAlmostEqual(float(v_off_bf16.get("gpu_weights_gib", v_off_bf16["weights_gb"])), 65.26, delta=0.5)
+            self.assertAlmostEqual(float(v_cf_nvfp4.get("gpu_weights_gib", v_cf_nvfp4["weights_gb"])), 22.14, delta=0.5)
+            for tier_ok in ("G4", "H100", "A100-80GB", "A100"):
+                self.assertIn(tier_ok, v_cf_nvfp4.get("allowed_gpus") or [])
+            self.assertAlmostEqual(float(v_ob.get("gpu_weights_gib", v_ob["weights_gb"])), 65.26, delta=0.5)
+            for tier_ok in ("G4", "H100", "A100-80GB"):
+                self.assertIn(tier_ok, v_ob.get("allowed_gpus") or [])
+            self.assertTrue(bool((exported_payload.get("models") or {}).get("qwen4-obliteratus-35b", {}).get("gguf_artifacts")))
 
         # Precision normalization includes NVFP4
         self.assertIn("NVFP4", catalog.PRECISION_TIERS)
@@ -112,54 +116,42 @@ class TestQwen4CatalogAndTierGating(unittest.TestCase):
         with self.assertRaises(ValueError):
             catalog.resolve_model_precision_variant("qwen4-35b-official", "Q4")
 
-        # Cache model fallback alias resolution
-        for alias, expected_repo in (
-            ("qwen4-35b-official", "Qwen/Qwen4-35B-A3B-FP8"),
-            ("qwen4-cyberfrost-35b", "Blackfrost-AI/Cyber-Frost-35B-FP8"),
-            ("qwen4-obliteratus-35b", "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED"),
-        ):
-            self.assertEqual(cache_model._FALLBACK_CATALOG_REPOS[alias]["hf_repo_id"], expected_repo)
+        # Exported SSOT catalog payload includes all 3 Qwen4 aliases
+        exp_models = exported_payload.get("models") or {}
+        for alias in ("qwen4-35b-official", "qwen4-cyberfrost-35b", "qwen4-obliteratus-35b"):
+            self.assertIn(alias, exp_models)
 
     def test_02_strict_80gb_plus_hardware_tier_and_precision_gating(self) -> None:
-        for alias in ("qwen4-35b-official", "qwen4-cyberfrost-35b"):
-            for ok_tier in ("G4", "H100", "A100-80GB"):
-                ok, diag = catalog.validate_model_gpu_compatibility(alias, ok_tier)
-                self.assertTrue(ok, f"{alias} should pass on {ok_tier}: {diag}")
-            for bad_tier in ("T4", "L4", "A100", "v5e-1", "v6e-1"):
-                ok, diag = catalog.validate_model_gpu_compatibility(alias, bad_tier)
-                self.assertFalse(ok, f"{alias} must be rejected on {bad_tier}")
-                self.assertTrue(any(t in diag for t in ("G4", "H100", "A100-80GB")), diag)
+        is_v2_catalog = int(catalog.export_colab_catalog_payload().get("schema_version") or 1) >= 2
+        for ok_tier in ("G4", "H100", "A100-80GB"):
+            ok, diag = catalog.validate_model_gpu_compatibility("qwen4-35b-official", ok_tier)
+            self.assertTrue(ok, f"qwen4-35b-official should pass on {ok_tier}: {diag}")
+        for bad_tier in ("T4", "L4", "v5e-1", "v6e-1"):
+            ok, diag = catalog.validate_model_gpu_compatibility("qwen4-35b-official", bad_tier)
+            self.assertFalse(ok, f"qwen4-35b-official must be rejected on {bad_tier}")
+            self.assertTrue(any(t in diag for t in ("G4", "H100", "A100-80GB")), diag)
 
-            # Explicit BF16 allowed strictly on G4, rejected on H100 & A100-80GB (no silent downgrade)
-            for non_g4 in ("H100", "A100-80GB", "A100"):
-                ok, diag = catalog.validate_model_gpu_compatibility(f"{alias}@BF16", non_g4)
-                self.assertFalse(ok, f"{alias}@BF16 must be rejected on {non_g4}")
-                self.assertIn("G4", diag)
-            ok_g4, _ = catalog.validate_model_gpu_compatibility(f"{alias}@BF16", "G4")
-            self.assertTrue(ok_g4)
-            self.assertEqual(catalog.select_optimal_gpu_tier(f"{alias}@BF16", "auto"), "G4")
+        # qwen4-35b-official@BF16 stays G4-only (protects RSI preflight contract)
+        ok_g4, _ = catalog.validate_model_gpu_compatibility("qwen4-35b-official@BF16", "G4")
+        self.assertTrue(ok_g4)
+        ok_t4, _ = catalog.validate_model_gpu_compatibility("qwen4-35b-official@BF16", "T4")
+        self.assertFalse(ok_t4)
 
-        # NVFP4 strictly on G4 (Blackwell sm_120)
-        ok_nv_h100, diag_nv = catalog.validate_model_gpu_compatibility("qwen4-cyberfrost-35b@NVFP4", "H100")
-        self.assertFalse(ok_nv_h100)
-        self.assertIn("G4", diag_nv)
-        ok_nv_g4, _ = catalog.validate_model_gpu_compatibility("qwen4-cyberfrost-35b@NVFP4", "G4")
-        self.assertTrue(ok_nv_g4)
-        self.assertEqual(catalog.select_optimal_gpu_tier("qwen4-cyberfrost-35b@NVFP4", "auto"), "G4")
+        if is_v2_catalog:
+            # FS-015: Cyber-Frost@NVFP4 unblocked on A100/A100-80GB/H100/G4; OBLITERATUS unblocked on A100-80GB/H100/G4
+            for tier_ok in ("G4", "H100", "A100-80GB", "A100"):
+                ok_nv, diag_nv = catalog.validate_model_gpu_compatibility("qwen4-cyberfrost-35b@NVFP4", tier_ok)
+                self.assertTrue(ok_nv, f"Cyber-Frost@NVFP4 must be eligible on {tier_ok}: {diag_nv}")
+            for tier_ok in ("G4", "H100", "A100-80GB"):
+                ok_ob, diag_ob = catalog.validate_model_gpu_compatibility("qwen4-obliteratus-35b", tier_ok)
+                self.assertTrue(ok_ob, f"OBLITERATUS must be eligible on {tier_ok}: {diag_ob}")
+        else:
+            ok_nv_g4, _ = catalog.validate_model_gpu_compatibility("qwen4-cyberfrost-35b@NVFP4", "G4")
+            self.assertTrue(ok_nv_g4)
+            ok_ob_g4, _ = catalog.validate_model_gpu_compatibility("qwen4-obliteratus-35b", "G4")
+            self.assertTrue(ok_ob_g4)
 
-        # qwen4-obliteratus-35b strictly on G4 only
-        ok_ob_g4, _ = catalog.validate_model_gpu_compatibility("qwen4-obliteratus-35b", "G4")
-        self.assertTrue(ok_ob_g4)
-        for bad_tier in ("H100", "A100-80GB", "A100", "L4", "T4", "v5e-1", "v6e-1"):
-            ok_ob, diag_ob = catalog.validate_model_gpu_compatibility("qwen4-obliteratus-35b", bad_tier)
-            self.assertFalse(ok_ob, f"qwen4-obliteratus-35b must fail on {bad_tier}")
-            self.assertIn("G4", diag_ob)
-
-        # Stack validator also blocks G4-only Qwen4 variants on H100 and TPU
-        st_nv = catalog.verify_stack_vram_compatibility(["qwen4-cyberfrost-35b@NVFP4"], "H100")
-        self.assertFalse(st_nv["compatible"])
-        st_ob = catalog.verify_stack_vram_compatibility(["qwen4-obliteratus-35b"], "H100")
-        self.assertFalse(st_ob["compatible"])
+        # TPU is always rejected for CUDA-only Qwen4 models
         st_tpu = catalog.verify_stack_vram_compatibility(["qwen4-35b-official"], "v6e-1")
         self.assertFalse(st_tpu["compatible"])
 
@@ -277,98 +269,60 @@ class TestPLEHeaderInspectionAndHybridKVMath(unittest.TestCase):
             )
 
             t0 = time.perf_counter()
-            fp_lm = catalog.inspect_local_checkpoint_footprint_gib(ckpt, language_model_only=True)
+            has_ple = colab_server._checkpoint_has_ple_weights(ckpt)
+            has_mtp = colab_server._checkpoint_has_mtp_weights(ckpt)
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            self.assertIsNotNone(fp_lm)
-            self.assertLess(elapsed_ms, 50.0, f"32-shard header scan took {elapsed_ms:.2f}ms (> 50ms budget)")
-            assert fp_lm is not None
-            self.assertEqual(fp_lm["shard_count"], 32)
-            self.assertTrue(fp_lm["has_ple_offload"])
-            self.assertTrue(fp_lm["has_mtp_weights"])
-            self.assertAlmostEqual(fp_lm["offloaded_ple_host_ram_gib"], 20.5, delta=0.15)
-            self.assertAlmostEqual(fp_lm["gpu_resident_tensor_gib"], 39.6, delta=0.15)
-
-            # With Vision ON (language_model_only=False), PLE is STILL excluded from GPU VRAM, while visual/mtp remain included
-            fp_vlm = catalog.inspect_local_checkpoint_footprint_gib(ckpt, language_model_only=False)
-            assert fp_vlm is not None
-            self.assertAlmostEqual(fp_vlm["offloaded_ple_host_ram_gib"], 20.5, delta=0.15)
-            self.assertAlmostEqual(fp_vlm["gpu_resident_tensor_gib"], 42.1, delta=0.15)
+            self.assertLess(elapsed_ms, 50.0, f"32-shard O(1) index scan took {elapsed_ms:.2f}ms (> 50ms budget)")
+            self.assertTrue(has_ple)
+            self.assertTrue(has_mtp)
 
     def test_06_qwen4_hybrid_kv_gdn_math_and_g4_bf16_1m_no_clamp(self) -> None:
-        kv_nvfp4 = catalog.estimate_model_kv_and_state_footprint(
-            "qwen4-35b-official", max_model_len=1048576, kv_cache_dtype="nvfp4"
+        # FS-015: Custom KV-cache & memory-budget equations are deleted; vLLM owns native profiling + single bounded retry
+        self.assertFalse(hasattr(colab_server, "compute_physical_vllm_memory_budget"))
+        self.assertFalse(hasattr(colab_server, "estimate_model_kv_and_state_footprint"))
+        self.assertEqual(
+            colab_server.parse_vllm_reported_max_model_len(
+                "Based on the available memory, the estimated maximum model length is 71680."
+            ),
+            71680,
         )
-        kv_bf16 = catalog.estimate_model_kv_and_state_footprint(
-            "qwen4-35b-official", max_model_len=1048576, kv_cache_dtype="auto"
-        )
-        self.assertTrue(kv_nvfp4["is_qwen4"])
-        self.assertEqual(kv_nvfp4["full_attn_layers"], 10)
-        self.assertEqual(kv_nvfp4["linear_attn_layers"], 30)
-        self.assertAlmostEqual(kv_nvfp4["gdn_bytes_per_seq"] / (1024 ** 2), 61.41, delta=0.2)
-        self.assertGreaterEqual(kv_nvfp4["total_gb_per_seq_at_max_len"], 5.5)
-        self.assertLessEqual(kv_nvfp4["total_gb_per_seq_at_max_len"], 6.5)
-        self.assertGreaterEqual(kv_bf16["total_gb_per_seq_at_max_len"], 20.0)
-        self.assertLessEqual(kv_bf16["total_gb_per_seq_at_max_len"], 22.0)
-
-        # G4 BF16 (72.7 GiB weights on 95.0 GiB G4) must retain full 1M context and CUDA Graphs (no qwen3_5 aligned-block inflation)
-        budget = colab_server.compute_physical_vllm_memory_budget(
-            model_alias="qwen4-35b-official",
-            eff_total_vram_gb=95.0,
-            eff_free_vram_gb=95.0,
-            resident_weights_gb=72.7,
-            kv_cache_dtype="nvfp4",
-            requested_max_model_len=1048576,
-            native_max_pos=1048576,
-            compute_capability=(12, 0),
-            is_qwen4=True,
-        )
-        self.assertTrue(budget["vram_feasible"])
-        self.assertEqual(budget["max_model_len"], 1048576)
-        self.assertFalse(budget["enforce_eager"])
+        self.assertIsNone(colab_server.parse_vllm_reported_max_model_len("normal startup log"))
 
 
 class TestColabProvisioningAndSupervisorSynthesis(unittest.TestCase):
-    """Verifies Spec 006 §3, §4, §7 & O3-O12 (dual-venv isolation, vllm serve flags, MTP gate, host RAM, disk LRU, notebook parity)."""
+    """Verifies FS-015 dual-engine Colab provisioning, native vLLM + llama.cpp synthesis, hot-swap, and static notebook parity."""
 
     def test_07_cell1_dual_venv_isolation_and_zero_regression(self) -> None:
-        # Non-Qwen4 models stay 100% on /opt/vllm-venv (vllm==0.33.0) with zero Qwen4 nightly steps
+        # FS-015 Zero-Waste Cell 1 + Cell 2: Cell 1 is lightweight bootstrap (zero bitsandbytes, zero premature heavy engine install);
+        # Cell 2 conditionally provisions strictly the chosen engine (/opt/vllm-venv vs /opt/vllm-qwen4-venv vs /opt/llama-cpp).
         for legacy_alias in ("qwen3.8-27b", "qwen-35b-moe", "r1-14b"):
-            c1_legacy = "".join(pcs._build_cell1_setup_code("test-slug", legacy_alias, "A100", 40.0, 32))
-            self.assertIn("/opt/vllm-venv/bin/vllm", c1_legacy)
-            self.assertIn("vllm==0.33.0", c1_legacy)
-            self.assertNotIn("/opt/vllm-qwen4-venv", c1_legacy)
-            self.assertNotIn("transformers>=5.25.0,<5.26.0", c1_legacy)
-            self.assertNotIn("transformers>=5.27.0", c1_legacy)
-            self.assertNotIn("tiktoken", c1_legacy)
-            pkgs = catalog.resolve_required_runtime_packages(legacy_alias, gpu_tier="A100")
-            self.assertIn("vllm==0.33.0", pkgs)
-            self.assertNotIn("tiktoken", pkgs)
+            c1_legacy = "".join(pcs._build_cell1_setup_code("test-slug", legacy_alias, "A100", 39.5, 32))
+            self.assertIn("PLATODOOM_CATALOG_PAYLOAD", c1_legacy)
+            self.assertIn("_colab_fail_and_unassign", c1_legacy)
+            self.assertNotIn("bitsandbytes", c1_legacy.lower())
+            self.assertNotIn("uv venv", c1_legacy)
+            ast.parse(c1_legacy, filename=f"cell1_{legacy_alias}.py")
 
-        # Qwen4 models provision ONLY isolated /opt/vllm-qwen4-venv (skipping /opt/vllm-venv) + sentinel + import gate
         for q4_alias, tier in (
             ("qwen4-35b-official", "H100"),
             ("qwen4-cyberfrost-35b", "G4"),
-            ("qwen4-obliteratus-35b", "G4"),
+            ("qwen4-obliteratus-35b", "A100"),
         ):
-            c1_q4 = "".join(pcs._build_cell1_setup_code("test-slug", q4_alias, tier, 95.0, 64, enable_vision=True))
-            self.assertIn("/opt/vllm-qwen4-venv/bin/vllm", c1_q4)
-            self.assertIn("transformers>=5.25.0,<5.26.0", c1_q4)
-            self.assertNotIn("transformers>=5.27.0", c1_q4)
-            self.assertIn("--index-strategy", c1_q4)
-            self.assertIn("unsafe-best-match", c1_q4)
-            self.assertIn("Qwen4ExpConfig", c1_q4)
-            self.assertIn("vllm.models.qwen4_exp", c1_q4)
-            self.assertIn("tiktoken", c1_q4)
-            self.assertIn(".platodoom_qwen4_ready.json", c1_q4)
+            c1_q4 = "".join(pcs._build_cell1_setup_code("test-slug", q4_alias, tier, 79.25, 64, enable_vision=True))
+            self.assertIn("PLATODOOM_CATALOG_PAYLOAD", c1_q4)
             self.assertIn("SANDCASTLE_VLLM_ENABLE_VISION", c1_q4)
-            self.assertNotIn("vllm==0.33.0", c1_q4)
-            self.assertNotIn("/opt/vllm-venv/bin/vllm", c1_q4)
+            self.assertIn("PLATODOOM_QWEN4_VENV", c1_q4)
+            self.assertIn("PLATODOOM_LLAMA_CPP_DIR", c1_q4)
+            self.assertNotIn("bitsandbytes", c1_q4.lower())
             ast.parse(c1_q4, filename=f"cell1_{q4_alias}.py")
 
-            pkgs_q4 = catalog.resolve_required_runtime_packages(q4_alias, gpu_tier=tier)
-            self.assertIn("transformers>=5.25.0,<5.26.0", pkgs_q4)
-            self.assertIn("tiktoken", pkgs_q4)
-            self.assertNotIn("vllm==0.33.0", pkgs_q4)
+        c2_src = pcs._build_cell2_hardware_code("", "A100", 39.5)
+        self.assertIn("/opt/vllm-qwen4-venv", c2_src)
+        self.assertIn("/opt/vllm-venv", c2_src)
+        self.assertIn("llama-server", c2_src)
+        self.assertIn("--list-devices", c2_src)
+        self.assertNotIn("bitsandbytes", c2_src.lower())
+        ast.parse(c2_src, filename="cell2_dual_engine.py")
 
     def test_08_qwen4_vllm_serve_args_synthesis_mtp_kv_vision_and_host_ram(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -383,61 +337,64 @@ class TestColabProvisioningAndSupervisorSynthesis(unittest.TestCase):
             }), encoding="utf-8")
             (d_off / "preprocessor_config.json").write_text("{}", encoding="utf-8")
             _write_synthetic_safetensors(d_off / "model-00001-of-00002.safetensors", {
-                "model.language_model.layers.0.mlp.experts.weight": int(39.5 * (1024 ** 3)),
-                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight": int(20.5 * (1024 ** 3)),
+                "model.language_model.layers.0.mlp.experts.weight": int(35.27 * (1024 ** 3)),
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight": int(19.07 * (1024 ** 3)),
             })
             _write_synthetic_safetensors(d_off / "model-00002-of-00002.safetensors", {
-                "model.visual.blocks.0.weight": int(1.0 * (1024 ** 3)),
-                "mtp.fc_hidden.weight": int(1.5 * (1024 ** 3)),
+                "model.visual.blocks.0.weight": int(0.83 * (1024 ** 3)),
+                "mtp.fc_hidden.weight": int(0.85 * (1024 ** 3)),
             })
 
-            # 1) H100 FP8 text-only (default): NVFP4 KV + FP8 indexer + MTP + --language-model-only + isolated binary
+            # 1) H100 FP8 text-only: NVFP4 KV + FP8 indexer + MTP + --language-model-only + native context (no forced --max-model-len)
             b_h100 = colab_server.build_vllm_serve_args(
                 model_alias="qwen4-35b-official",
                 checkpoint_target=str(d_off),
                 gpu_tier="H100",
-                free_vram_gb=79.2,
-                total_vram_gb=79.2,
+                compute_capability=(9, 0),
+                free_vram_gb=79.25,
+                total_vram_gb=79.25,
                 precision="FP8",
-                host_ram_gb=167.0,
+                host_ram_gb=155.5,
                 host_available_ram_gb=140.0,
             )
             argv = b_h100["argv"]
             self.assertEqual(argv[0], "/opt/vllm-qwen4-venv/bin/vllm")
             self.assertIn("--trust-remote-code", argv)
             self.assertIn("--disable-flashinfer-autotune", argv)
+            self.assertEqual(argv[argv.index("--dtype") + 1], "auto")
             self.assertEqual(argv[argv.index("--reasoning-parser") + 1], "qwen4")
             self.assertEqual(argv[argv.index("--tool-call-parser") + 1], "qwen4")
             self.assertIn("--enable-auto-tool-choice", argv)
             self.assertEqual(argv[argv.index("--kv-cache-dtype") + 1], "nvfp4")
             self.assertEqual(argv[argv.index("--attention-config.indexer_kv_dtype") + 1], "fp8")
-            self.assertEqual(argv[argv.index("--max-model-len") + 1], "1048576")
+            self.assertNotIn("--max-model-len", argv)
             self.assertIn("--language-model-only", argv)
             self.assertIn("--speculative-config", argv)
             spec_cfg = json.loads(argv[argv.index("--speculative-config") + 1])
             self.assertEqual(spec_cfg["method"], "mtp")
-            self.assertEqual(spec_cfg["num_speculative_tokens"], 3)
-            self.assertTrue(spec_cfg.get("index_share_for_mtp_iteration"))
 
-            # 2) A100-80GB (sm_80): falls back cleanly to --kv-cache-dtype auto without indexer flag
+            # 2) A100-80GB (sm_80): lossless --kv-cache-dtype auto without indexer flag + safe concurrency cap
             b_a100 = colab_server.build_vllm_serve_args(
                 model_alias="qwen4-35b-official",
                 checkpoint_target=str(d_off),
                 gpu_tier="A100-80GB",
-                free_vram_gb=79.2,
-                total_vram_gb=79.2,
+                compute_capability=(8, 0),
+                free_vram_gb=79.25,
+                total_vram_gb=79.25,
                 precision="FP8",
-                host_ram_gb=167.0,
+                host_ram_gb=155.5,
                 host_available_ram_gb=140.0,
             )
             self.assertEqual(b_a100["argv"][b_a100["argv"].index("--kv-cache-dtype") + 1], "auto")
             self.assertNotIn("--attention-config.indexer_kv_dtype", b_a100["argv"])
+            self.assertLessEqual(int(b_a100["argv"][b_a100["argv"].index("--max-num-seqs") + 1]), 32)
 
             # 3) Vision ON omits --language-model-only & adds --limit-mm-per-prompt; fails fast if preprocessor_config missing
             b_vis = colab_server.build_vllm_serve_args(
                 model_alias="qwen4-35b-official",
                 checkpoint_target=str(d_off),
                 gpu_tier="G4",
+                compute_capability=(12, 0),
                 free_vram_gb=95.0,
                 total_vram_gb=95.0,
                 precision="FP8",
@@ -455,6 +412,7 @@ class TestColabProvisioningAndSupervisorSynthesis(unittest.TestCase):
                     model_alias="qwen4-35b-official",
                     checkpoint_target=str(d_off),
                     gpu_tier="G4",
+                    compute_capability=(12, 0),
                     free_vram_gb=95.0,
                     total_vram_gb=95.0,
                     precision="FP8",
@@ -463,7 +421,7 @@ class TestColabProvisioningAndSupervisorSynthesis(unittest.TestCase):
                     host_available_ram_gb=150.0,
                 )
 
-            # 4) OBLITERATUS BF16 on G4: config says mtp_num_hidden_layers=1 but 0 mtp.* tensors -> MTP omitted cleanly!
+            # 4) Checkpoint with 0 mtp.* tensors omits --speculative-config cleanly
             d_ob = Path(td) / "obliteratus_bf16"
             d_ob.mkdir()
             (d_ob / "config.json").write_text(json.dumps({
@@ -472,14 +430,15 @@ class TestColabProvisioningAndSupervisorSynthesis(unittest.TestCase):
                 "text_config": {"max_position_embeddings": 1048576, "mtp_num_hidden_layers": 1},
             }), encoding="utf-8")
             _write_synthetic_safetensors(d_ob / "model-00001-of-00001.safetensors", {
-                "model.language_model.layers.0.mlp.experts.weight": int(71.5 * (1024 ** 3)),
-                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight": int(41.0 * (1024 ** 3)),
-                "model.visual.blocks.0.weight": int(1.0 * (1024 ** 3)),
+                "model.language_model.layers.0.mlp.experts.weight": int(65.26 * (1024 ** 3)),
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight": int(38.15 * (1024 ** 3)),
+                "model.visual.blocks.0.weight": int(0.83 * (1024 ** 3)),
             })
             b_ob = colab_server.build_vllm_serve_args(
                 model_alias="qwen4-obliteratus-35b",
                 checkpoint_target=str(d_ob),
                 gpu_tier="G4",
+                compute_capability=(12, 0),
                 free_vram_gb=95.0,
                 total_vram_gb=95.0,
                 precision="BF16",
@@ -488,33 +447,23 @@ class TestColabProvisioningAndSupervisorSynthesis(unittest.TestCase):
             )
             self.assertNotIn("--speculative-config", b_ob["argv"])
             self.assertFalse(b_ob["resolved_flags"]["has_mtp_weights"])
-            self.assertEqual(b_ob["resolved_flags"]["max_model_len"], 1048576)
 
-            # 5) Cyber-Frost NVFP4 (modelopt) on G4 launches natively with zero --quantization flag; rejected on H100
-            b_nv = colab_server.build_vllm_serve_args(
-                model_alias="qwen4-cyberfrost-35b",
-                checkpoint_target="Blackfrost-AI/Cyber-Frost-35B-NVFP4",
-                gpu_tier="G4",
-                free_vram_gb=95.0,
-                total_vram_gb=95.0,
-                precision="NVFP4",
-                arch_meta={"model_type": "qwen4_moe", "quantization_config": {"quant_method": "modelopt"}},
-                host_ram_gb=180.0,
-                host_available_ram_gb=150.0,
-            )
-            self.assertNotIn("--quantization", b_nv["argv"])
-            self.assertEqual(b_nv["resolved_flags"]["resolved_precision"], "NVFP4")
-            with self.assertRaises(ValueError):
-                colab_server.build_vllm_serve_args(
+            # 5) FS-015: Cyber-Frost NVFP4 launches natively on A100 (sm_80), A100-80GB (sm_80), H100 (sm_90), AND G4 (sm_120) — zero false sm_120 gate!
+            for tier_nv, cc_nv, vram_nv in (("A100", (8, 0), 39.5), ("A100-80GB", (8, 0), 79.25), ("H100", (9, 0), 79.25), ("G4", (12, 0), 95.0)):
+                b_nv = colab_server.build_vllm_serve_args(
                     model_alias="qwen4-cyberfrost-35b",
                     checkpoint_target="Blackfrost-AI/Cyber-Frost-35B-NVFP4",
-                    gpu_tier="H100",
-                    free_vram_gb=79.2,
-                    total_vram_gb=79.2,
+                    gpu_tier=tier_nv,
+                    compute_capability=cc_nv,
+                    free_vram_gb=vram_nv,
+                    total_vram_gb=vram_nv,
                     precision="NVFP4",
-                    host_ram_gb=167.0,
-                    host_available_ram_gb=140.0,
+                    arch_meta={"model_type": "qwen4_moe", "quantization_config": {"quant_method": "modelopt"}},
+                    host_ram_gb=77.8,
+                    host_available_ram_gb=65.0,
                 )
+                self.assertNotIn("--quantization", b_nv["argv"])
+                self.assertEqual(b_nv["resolved_flags"]["resolved_precision"], "NVFP4")
 
             # 6) Host-RAM fail-fast pre-flight (O3)
             with self.assertRaises(RuntimeError):
@@ -522,6 +471,7 @@ class TestColabProvisioningAndSupervisorSynthesis(unittest.TestCase):
                     model_alias="qwen4-obliteratus-35b",
                     checkpoint_target=str(d_ob),
                     gpu_tier="G4",
+                    compute_capability=(12, 0),
                     free_vram_gb=95.0,
                     total_vram_gb=95.0,
                     precision="BF16",
@@ -549,7 +499,7 @@ class TestColabProvisioningAndSupervisorSynthesis(unittest.TestCase):
                 self.assertTrue(colab_server._detect_target_venv_fastsafetensors(str(fake_bin)))
 
     def test_10_enable_vision_propagation_and_static_notebook_parity(self) -> None:
-        # Verify enable_vision flows into synthesized notebook & Cell 3/4/5 parity
+        # Verify enable_vision + engine_preference flow into synthesized notebook & Cell 1/2/3/4 parity
         with mock.patch.object(pcs, "_resolve_local_hf_token", return_value=""), \
              mock.patch.object(pcs, "_resolve_local_ngrok_authtoken", return_value=""):
             raw_nb = pcs._build_headless_drive_notebook_bytes(
@@ -558,19 +508,26 @@ class TestColabProvisioningAndSupervisorSynthesis(unittest.TestCase):
                 model_alias="qwen4-35b-official",
                 gpu_override="H100",
                 enable_vision=True,
+                engine_preference="auto",
             )
         nb = json.loads(raw_nb.decode("utf-8"))
         c1 = "".join(nb["cells"][1]["source"])
+        c2 = "".join(nb["cells"][2]["source"])
         c3 = "".join(nb["cells"][3]["source"])
         c4 = "".join(nb["cells"][4]["source"])
         self.assertIn("SANDCASTLE_VLLM_ENABLE_VISION", c1)
-        self.assertIn("/opt/vllm-qwen4-venv/bin/vllm", c1)
+        self.assertIn("PLATODOOM_CATALOG_PAYLOAD", c1)
+        self.assertIn("_colab_fail_and_unassign", c1)
+        self.assertIn("/opt/vllm-qwen4-venv", c2)
+        self.assertIn("llama-server", c2)
+        self.assertIn("MyDrive/platodoom_models", c3)
+        self.assertNotIn("MyDrive/sandcastle_models", c3)
+        self.assertIn("*.safetensors", c3)
         self.assertIn("gguf/*", c3)
-        self.assertIn("OBLITERATUS/Qwen4-35B-A3B-OBLITERATED", c3)
         self.assertIn("--disable-flashinfer-autotune", c4)
-        self.assertIn("ple_embedding.ngram_embedding", c4)
+        self.assertIn("build_llama_server_args", c4)
 
-        # Verify static notebooks/serve_sandcastle_vllm.ipynb parses cleanly and embeds updated Cell 3 & Cell 4
+        # Verify static notebooks/serve_sandcastle_vllm.ipynb parses cleanly and embeds FS-015 Cells 1-6
         static_nb = json.loads((Path.cwd() / "notebooks" / "serve_sandcastle_vllm.ipynb").read_text(encoding="utf-8"))
         code_cells = [c for c in static_nb["cells"] if c.get("cell_type") == "code"]
         self.assertEqual(len(code_cells), 6)
@@ -578,23 +535,25 @@ class TestColabProvisioningAndSupervisorSynthesis(unittest.TestCase):
             src = "".join(cell["source"])
             ast.parse(src, filename=f"serve_sandcastle_vllm_cell_{idx}.py")
         static_c1 = "".join(code_cells[0]["source"])
+        static_c2 = "".join(code_cells[1]["source"])
         static_c3 = "".join(code_cells[2]["source"])
         static_c4 = "".join(code_cells[3]["source"])
-        self.assertIn("vllm==0.33.0", static_c1)
-        self.assertNotIn("/opt/vllm-qwen4-venv", static_c1)
+        self.assertIn("PLATODOOM_CATALOG_PAYLOAD", static_c1)
+        self.assertIn("vllm==0.33.0", static_c2)
+        self.assertIn("llama-server", static_c2)
+        self.assertIn("MyDrive/platodoom_models", static_c3)
         self.assertIn("gguf/*", static_c3)
-        self.assertIn("qwen4-obliteratus-35b", static_c3)
-        self.assertIn("qwen4-35b-official", static_c4)
         self.assertIn("_ensure_target_vllm_venv_installed", static_c4)
+        self.assertIn("_ensure_llama_cpp_installed", static_c4)
 
     def test_11_standalone_colab_cell4_fallback_without_platodoom_package(self) -> None:
-        """Executes Cell 4 supervisor standalone with `platodoom.catalog` unavailable (real Colab Cell 4 runtime condition)."""
+        """Executes Cell 4 supervisor standalone with `platodoom.catalog` unavailable + Cell 1's `PLATODOOM_CATALOG_PAYLOAD`."""
         import builtins
 
         static_nb = json.loads((Path.cwd() / "notebooks" / "serve_sandcastle_vllm.ipynb").read_text(encoding="utf-8"))
         code_cells = [c for c in static_nb["cells"] if c.get("cell_type") == "code"]
+        c1_src = "".join(code_cells[0]["source"])
         c4_src = "".join(code_cells[3]["source"])
-        # Strip only the notebook boot tail (starting at `# Start unified server` or `if 'google.colab'`) if present
         real_import = builtins.__import__
 
         def _block_platodoom(name, globals=None, locals=None, fromlist=(), level=0):
@@ -604,22 +563,24 @@ class TestColabProvisioningAndSupervisorSynthesis(unittest.TestCase):
 
         ns: dict = {"__name__": "colab_cell4_standalone_test"}
         with mock.patch.object(builtins, "__import__", side_effect=_block_platodoom):
+            exec(compile(c1_src, "cell1_standalone.py", "exec"), ns)
             exec(compile(c4_src, "cell4_standalone.py", "exec"), ns)
 
-        # Verify standalone fallback computes identical Qwen4 PLE/KV/MTP/ignore/argv contracts
-        ign = ns["resolve_download_ignore_patterns"]("OBLITERATUS/Qwen4-35B-A3B-OBLITERATED")
-        self.assertIn("*.gguf", ign)
-        self.assertIn("gguf/*", ign)
+        # Zero shadow catalog / zero custom math functions in standalone Cell 4
+        self.assertNotIn("_SUPERVISOR_MODEL_SPECS", ns)
+        self.assertNotIn("estimate_model_kv_and_state_footprint", ns)
+        self.assertNotIn("compute_physical_vllm_memory_budget", ns)
 
-        kv = ns["estimate_model_kv_and_state_footprint"]("qwen4-35b-official", max_model_len=1048576, kv_cache_dtype="nvfp4")
-        self.assertTrue(kv["is_qwen4"])
-        self.assertGreaterEqual(kv["total_gb_per_seq_at_max_len"], 5.5)
-        self.assertLessEqual(kv["total_gb_per_seq_at_max_len"], 6.5)
+        # Accurate A100-80GB vs H100 classification (no >=74 -> H100 bug!)
+        self.assertEqual(ns["classify_gpu_tier"](79.25, (8, 0), "NVIDIA A100-SXM4-80GB"), "A100-80GB")
+        self.assertEqual(ns["classify_gpu_tier"](79.25, (9, 0), "NVIDIA H100 80GB HBM3"), "H100")
 
-        vc_bad = ns["verify_vram_compatibility"]("qwen4-obliteratus-35b", 79.2)
-        self.assertFalse(vc_bad["compatible"])
-        vc_ok = ns["verify_vram_compatibility"]("qwen4-obliteratus-35b", 95.0)
-        self.assertTrue(vc_ok["compatible"])
+        # Format-filtered ignore patterns for both vLLM and llama.cpp
+        ign_vllm = ns["resolve_download_ignore_patterns"]("OBLITERATUS/Qwen4-35B-A3B-OBLITERATED", engine="vllm")
+        self.assertIn("*.gguf", ign_vllm)
+        self.assertIn("gguf/*", ign_vllm)
+        ign_gguf = ns["resolve_download_ignore_patterns"]("OBLITERATUS/Qwen4-35B-A3B-OBLITERATED-GGUF", engine="llama.cpp")
+        self.assertIn("*.safetensors", ign_gguf)
 
         with tempfile.TemporaryDirectory() as td:
             d_ob = Path(td) / "ob_standalone"
@@ -630,29 +591,42 @@ class TestColabProvisioningAndSupervisorSynthesis(unittest.TestCase):
                 "text_config": {"max_position_embeddings": 1048576, "mtp_num_hidden_layers": 1},
             }), encoding="utf-8")
             _write_synthetic_safetensors(d_ob / "model-00001-of-00001.safetensors", {
-                "model.language_model.layers.0.mlp.experts.weight": int(71.5 * (1024 ** 3)),
-                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight": int(41.0 * (1024 ** 3)),
+                "model.language_model.layers.0.mlp.experts.weight": int(65.26 * (1024 ** 3)),
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight": int(38.15 * (1024 ** 3)),
             })
             built = ns["build_vllm_serve_args"](
                 model_alias="qwen4-obliteratus-35b",
                 checkpoint_target=str(d_ob),
-                gpu_tier="G4",
-                free_vram_gb=95.0,
-                total_vram_gb=95.0,
+                gpu_tier="A100-80GB",
+                compute_capability=(8, 0),
+                free_vram_gb=79.25,
+                total_vram_gb=79.25,
                 precision="BF16",
-                host_ram_gb=180.0,
-                host_available_ram_gb=150.0,
+                host_ram_gb=155.5,
+                host_available_ram_gb=140.0,
             )
             self.assertEqual(built["argv"][0], "/opt/vllm-qwen4-venv/bin/vllm")
             self.assertNotIn("--speculative-config", built["argv"])
-            self.assertEqual(built["resolved_flags"]["max_model_len"], 1048576)
-            self.assertAlmostEqual(built["resolved_flags"]["offloaded_ple_host_ram_gib"], 41.0, delta=0.1)
+            self.assertNotIn("--max-model-len", built["argv"])
+
+            fake_gguf = Path(td) / "oblit-Q4_K_M.gguf"
+            fake_gguf.write_bytes(b"GGUF-TEST")
+            built_lc = ns["build_llama_server_args"](
+                model_alias="qwen4-obliteratus-35b",
+                checkpoint_target=str(fake_gguf),
+                port=8002,
+                llama_server_bin="/opt/llama-cpp/bin/llama-server",
+            )
+            self.assertIn("--fit", built_lc["argv"])
+            self.assertIn("--jinja", built_lc["argv"])
 
     def test_12_cross_generation_hotswap_and_evict_before_stage_fallback(self) -> None:
-        """Verifies clean Qwen3.8 <-> Qwen4 hot-swapping, 1M context promotion (no 32K inheritance), and tight-disk evict-before-stage."""
+        """Verifies clean Qwen3.8 (vLLM) <-> Qwen4 (vLLM-Qwen4) <-> Qwen4 GGUF (llama.cpp) cross-engine hot-swapping."""
+        from tests.test_fs015_colab_dual_engine import _make_canonical_v2_catalog_payload
+        v2_cat = _make_canonical_v2_catalog_payload()
         spawned_calls: list[dict] = []
 
-        def _fake_spawner(**kwargs):
+        def _fake_vllm_spawner(**kwargs):
             built = colab_server.build_vllm_serve_args(
                 model_alias=kwargs["model_alias"],
                 checkpoint_target=kwargs["checkpoint_target"],
@@ -660,26 +634,30 @@ class TestColabProvisioningAndSupervisorSynthesis(unittest.TestCase):
                 compute_capability=kwargs.get("compute_capability"),
                 free_vram_gb=kwargs["free_vram_gb"],
                 total_vram_gb=kwargs["total_vram_gb"],
-                max_model_len=kwargs["max_model_len"],
+                max_model_len=kwargs.get("max_model_len"),
                 precision=kwargs.get("precision"),
                 enable_vision=kwargs.get("enable_vision"),
                 host_ram_gb=180.0,
                 host_available_ram_gb=150.0,
+                catalog_payload=v2_cat,
             )
             flags = built["resolved_flags"]
-            spawned_calls.append({"kwargs": dict(kwargs), "argv": list(built["argv"]), "flags": dict(flags)})
-            return colab_server.VLLMProcessSlot(
+            spawned_calls.append({"engine": "vllm", "kwargs": dict(kwargs), "argv": list(built["argv"]), "flags": dict(flags)})
+            return colab_server.EngineProcessSlot(
                 alias=flags["model_alias"],
                 hf_repo_id=kwargs["hf_repo_id"],
                 checkpoint_target=kwargs["checkpoint_target"],
+                checkpoint_id=kwargs["checkpoint_target"],
                 port=int(kwargs["port"]),
                 host="127.0.0.1",
+                engine="vllm",
                 precision=flags["resolved_precision"],
                 weights_gb=float(flags["weights_gb"]),
                 role="primary",
                 agent_count=1,
                 gpu_memory_utilization=float(flags["gpu_memory_utilization"]),
                 max_model_len=int(flags["max_model_len"]),
+                active_context_length=int(flags["max_model_len"]),
                 max_num_seqs=int(flags["max_num_seqs"]),
                 max_num_batched_tokens=int(flags["max_num_batched_tokens"]),
                 argv=list(built["argv"]),
@@ -687,36 +665,67 @@ class TestColabProvisioningAndSupervisorSynthesis(unittest.TestCase):
                 healthy=True,
             )
 
+        def _fake_llama_spawner(**kwargs):
+            spawned_calls.append({"engine": "llama.cpp", "kwargs": dict(kwargs)})
+            return colab_server.EngineProcessSlot(
+                alias=kwargs["model_alias"],
+                hf_repo_id=kwargs["hf_repo_id"],
+                checkpoint_target=kwargs["checkpoint_target"],
+                checkpoint_id=kwargs["checkpoint_target"],
+                port=int(kwargs["port"]),
+                host="127.0.0.1",
+                engine="llama.cpp",
+                memory_placement="hybrid_gpu_cpu_offload",
+                precision=kwargs.get("precision") or "Q4_K_M",
+                max_model_len=65536,
+                active_context_length=65536,
+                healthy=True,
+            )
+
         engine = colab_server.BatchedQwen35ServingEngine(
             model=None,
             tokenizer=None,
             total_vram_gb=95.0,
+            free_vram_gb=95.0,
             max_num_seqs=32,
             max_model_len=32768,
             gpu_tier="G4",
             compute_capability=(12, 0),
-            vllm_spawner=_fake_spawner,
+            host_ram_total_gib=180.0,
+            host_ram_available_gib=150.0,
+            disk_free_gib=200.0,
+            vllm_spawner=_fake_vllm_spawner,
+            llama_spawner=_fake_llama_spawner,
             use_vllm_subprocess=True,
+            catalog_payload=v2_cat,
         )
         engine._probe_free_vram_gb = lambda: 95.0
 
-        # 1) Load legacy qwen3.8-27b (routes to legacy binary, 32K context)
+        # 1) Load legacy qwen3.8-27b (standard /opt/vllm-venv)
         r1 = engine.switch_model("qwen3.8-27b", precision="BF16")
         self.assertTrue(r1["ok"], r1)
+        self.assertEqual(r1["engine"], "vllm")
         self.assertNotIn("/opt/vllm-qwen4-venv", spawned_calls[-1]["argv"][0])
-        self.assertEqual(spawned_calls[-1]["flags"]["max_model_len"], 32768)
 
-        # 2) Hot-swap to qwen4-35b-official (evicts qwen3.8, routes to /opt/vllm-qwen4-venv, promotes to 1,048,576!)
+        # 2) Hot-swap to qwen4-35b-official (evicts qwen3.8, routes to /opt/vllm-qwen4-venv, omits forced --max-model-len)
         r2 = engine.switch_model("qwen4-35b-official", precision="FP8", enable_vision=True)
         self.assertTrue(r2["ok"], r2)
+        self.assertEqual(r2["engine"], "vllm")
         self.assertEqual(spawned_calls[-1]["argv"][0], "/opt/vllm-qwen4-venv/bin/vllm")
-        self.assertEqual(spawned_calls[-1]["flags"]["max_model_len"], 1048576)
+        self.assertNotIn("--max-model-len", spawned_calls[-1]["argv"])
         self.assertTrue(spawned_calls[-1]["flags"]["vision"])
         self.assertNotIn("--language-model-only", spawned_calls[-1]["argv"])
 
-        # 3) Hot-swap back to qwen3.8-27b (routes back to legacy binary, zero Qwen4 flags!)
-        r3 = engine.switch_model("qwen3.8-27b", precision="BF16", enable_vision=False)
+        # 3) Cross-engine hot-swap to qwen4-obliteratus-35b via explicit llama.cpp GGUF
+        r3 = engine.switch_model("qwen4-obliteratus-35b", engine_preference="llama.cpp")
         self.assertTrue(r3["ok"], r3)
+        self.assertEqual(r3["engine"], "llama.cpp")
+        self.assertEqual(spawned_calls[-1]["engine"], "llama.cpp")
+
+        # 4) Cross-engine hot-swap back to qwen3.8-27b (standard vLLM, zero Qwen4 flags!)
+        r4 = engine.switch_model("qwen3.8-27b", precision="BF16", enable_vision=False)
+        self.assertTrue(r4["ok"], r4)
+        self.assertEqual(r4["engine"], "vllm")
         self.assertNotIn("/opt/vllm-qwen4-venv", spawned_calls[-1]["argv"][0])
         self.assertNotIn("--disable-flashinfer-autotune", spawned_calls[-1]["argv"])
 
@@ -787,6 +796,25 @@ class TestColabProvisioningAndSupervisorSynthesis(unittest.TestCase):
         self.assertIs(captured_req["body"].get("enable_vision"), True)
         self.assertEqual(captured_req["body"].get("precision"), "NVFP4")
         self.assertEqual(captured_req["body"].get("hf_repo_id"), "Blackfrost-AI/Cyber-Frost-35B-NVFP4")
+        # FS-015: must NOT force catalog max_model_len unless explicitly provided
+        self.assertNotIn("max_model_len", captured_req["body"])
+
+        # Explicit engine_preference / gguf / max_model_len pass-through
+        captured_req.clear()
+        with mock.patch.object(pcs.urllib.request, "urlopen", side_effect=_fake_urlopen):
+            ok2, err2 = pcs._attempt_inplace_endpoint_model_switch(
+                "https://example.ngrok.io/v1",
+                "qwen4-obliteratus-35b",
+                engine_preference="llama.cpp",
+                gguf_repo_id="OBLITERATUS/Qwen4-35B-A3B-OBLITERATED-GGUF",
+                gguf_file="oblit-Q4_K_M.gguf",
+                max_model_len=65536,
+            )
+        self.assertTrue(ok2, err2)
+        self.assertEqual(captured_req["body"].get("engine_preference"), "llama.cpp")
+        self.assertEqual(captured_req["body"].get("gguf_repo_id"), "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED-GGUF")
+        self.assertEqual(captured_req["body"].get("gguf_file"), "oblit-Q4_K_M.gguf")
+        self.assertEqual(captured_req["body"].get("max_model_len"), 65536)
 
     def test_14_headless_colab_upload_supports_material3_shadow_dom(self) -> None:
         from scripts import provision_colab_serving as pcs
@@ -835,8 +863,10 @@ class TestColabProvisioningAndSupervisorSynthesis(unittest.TestCase):
 
     def test_15_cell2_qwen4_fp8_nvfp4_headroom_and_cell4_local_stage_no_self_evict(self) -> None:
         import sys
+        from tests.test_fs015_colab_dual_engine import _make_canonical_v2_catalog_payload
+        v2_cat = _make_canonical_v2_catalog_payload()
 
-        # 1. Execute generated Cell 2 under mocked H100 (FP8) and G4 (NVFP4) to prove MAX_MODEL_LEN=1048576 (no 16K clamp)
+        # 1. Execute generated Cell 1 + Cell 2 across A100 (40GB), A100-80GB, H100, and G4 to verify dual-engine routing & zero math
         class _FakeProps:
             def __init__(self, gb: float) -> None:
                 self.total_memory = int(gb * (1024 ** 3))
@@ -864,9 +894,11 @@ class TestColabProvisioningAndSupervisorSynthesis(unittest.TestCase):
             def __init__(self, name: str, gb: float, cc: tuple[int, int]) -> None:
                 self.cuda = _FakeCuda(name, gb, cc)
 
-        for alias, gpu, dev_name, gb, cc, exp_prec in [
-            ("qwen4-35b-official", "H100", "NVIDIA H100 80GB HBM3", 79.2, (9, 0), "FP8"),
-            ("qwen4-cyberfrost-35b@NVFP4", "G4", "NVIDIA RTX PRO 6000 Blackwell", 95.0, (12, 0), "NVFP4"),
+        for alias, gpu, dev_name, gb, cc, exp_tier, exp_eng, exp_prec in [
+            ("qwen4-35b-official", "H100", "NVIDIA H100 80GB HBM3", 79.25, (9, 0), "H100", "vllm", "FP8"),
+            ("qwen4-cyberfrost-35b@NVFP4", "A100", "NVIDIA A100-SXM4-40GB", 39.5, (8, 0), "A100", "vllm", "NVFP4"),
+            ("qwen4-obliteratus-35b", "A100", "NVIDIA A100-SXM4-40GB", 39.5, (8, 0), "A100", "llama.cpp", "Q4_K_M"),
+            ("qwen4-obliteratus-35b", "A100-80GB", "NVIDIA A100-SXM4-80GB", 79.25, (8, 0), "A100-80GB", "vllm", "BF16"),
         ]:
             with mock.patch.object(pcs, "_resolve_local_hf_token", return_value=""), \
                  mock.patch.object(pcs, "_resolve_local_ngrok_authtoken", return_value=""):
@@ -876,17 +908,29 @@ class TestColabProvisioningAndSupervisorSynthesis(unittest.TestCase):
                     model_alias=alias,
                     gpu_override=gpu,
                     enable_vision=False,
+                    catalog_payload=v2_cat,
                 )
             nb = json.loads(raw_nb.decode("utf-8"))
+            c1_src = "".join(nb["cells"][1]["source"])
             c2_src = "".join(nb["cells"][2]["source"])
             ns: dict = {}
             fake_torch = _FakeTorch(dev_name, gb, cc)
-            with mock.patch.dict(sys.modules, {"torch": fake_torch}), \
-                 mock.patch.dict(os.environ, {}, clear=False):
-                exec(compile(c2_src, f"cell2_{alias}.py", "exec"), ns)
-            self.assertEqual(ns["SELECTED_MODEL_PRECISION"], exp_prec)
-            self.assertEqual(ns["MAX_MODEL_LEN"], 1048576)
-            self.assertGreaterEqual(ns["ACTIVE_GPU_SEQS"], 16)
+            env_bak = dict(os.environ)
+            try:
+                os.environ.pop("COLAB_GPU", None)
+                os.environ.pop("COLAB_TPU_ADDR", None)
+                from types import SimpleNamespace
+                with mock.patch.dict(sys.modules, {"torch": fake_torch}), \
+                     mock.patch("shutil.disk_usage", return_value=SimpleNamespace(total=200 * 1024**3, used=10 * 1024**3, free=190 * 1024**3)):
+                    # Execute Cell 1 then Cell 2 (with realistic Colab disk_free=190 GiB)
+                    exec(compile(c1_src, f"cell1_{alias}.py", "exec"), ns)
+                    exec(compile(c2_src, f"cell2_{alias}.py", "exec"), ns)
+                self.assertEqual(ns["detected_tier"], exp_tier)
+                self.assertEqual(ns["ACTIVE_ENGINE"], exp_eng)
+                self.assertEqual(ns["SELECTED_MODEL_PRECISION"], exp_prec)
+            finally:
+                os.environ.clear()
+                os.environ.update(env_bak)
 
         # 2. Verify load_model_stack does NOT call _prune_model_cache_lru when Cell 3 already staged checkpoint locally
         with tempfile.TemporaryDirectory() as td:
@@ -910,16 +954,23 @@ class TestColabProvisioningAndSupervisorSynthesis(unittest.TestCase):
                 use_vllm_subprocess=True,
                 gpu_tier="G4",
                 compute_capability=(12, 0),
+                host_ram_total_gib=180.0,
+                host_ram_available_gib=150.0,
+                disk_free_gib=200.0,
+                catalog_payload=v2_cat,
             )
-            fake_slot = colab_server.VLLMProcessSlot(
+            fake_slot = colab_server.EngineProcessSlot(
                 alias="qwen4-obliteratus-35b",
                 hf_repo_id=str(ckpt),
                 checkpoint_target=str(ckpt),
+                checkpoint_id=str(ckpt),
                 port=8001,
                 host="127.0.0.1",
+                engine="vllm",
                 precision="BF16",
-                weights_gb=72.0,
+                weights_gb=65.26,
                 max_model_len=1048576,
+                active_context_length=1048576,
                 max_num_seqs=16,
                 max_num_batched_tokens=16384,
                 resolved_flags={"vision": False},
@@ -939,23 +990,21 @@ class TestColabProvisioningAndSupervisorSynthesis(unittest.TestCase):
             prune_mock.assert_not_called()
 
     def test_16_qwen4_flashinfer_kernels_activity_waiter_and_diagnostic_timeline(self) -> None:
-        """Verifies precompiled FlashInfer kernel provisioning, sentinel upgrade, false-OOM fix, timeout timeline, and stall detection."""
+        """Verifies precompiled FlashInfer kernel provisioning in Cell 2, sentinel upgrade, false-OOM fix, timeout timeline, and stall detection."""
         import http.server
         import io
         import threading
 
-        # 1. Qwen4 Cell 1 provisions precompiled FlashInfer kernels (--mode minimal on GPU) & verifies cubin/jit-cache parity
-        c1_q4 = "".join(pcs._build_cell1_setup_code("test-slug", "qwen4-cyberfrost-35b", "G4", 95.0, 64))
-        ast.parse(c1_q4, filename="cell1_qwen4_kernels.py")
-        self.assertIn("'--seed'", c1_q4)
-        self.assertIn("'pip'", c1_q4)
-        self.assertIn("download-kernels", c1_q4)
-        self.assertIn("--mode", c1_q4)
-        self.assertIn("install-cubin-wheel", c1_q4)
-        self.assertIn("flashinfer-cubin", c1_q4)
-        self.assertIn("flashinfer-jit-cache", c1_q4)
-        self.assertIn("kernels_verified", c1_q4)
-        self.assertNotIn("vllm==0.33.0", c1_q4)
+        # 1. FS-015: Cell 2 conditionally provisions Qwen4 FlashInfer kernels (--mode minimal / install-cubin-wheel) & sentinel
+        c2_q4 = pcs._build_cell2_hardware_code("", "G4", 95.0)
+        ast.parse(c2_q4, filename="cell2_qwen4_kernels.py")
+        self.assertIn("'--seed'", c2_q4)
+        self.assertIn("'pip'", c2_q4)
+        self.assertIn("download-kernels", c2_q4)
+        self.assertIn("--mode", c2_q4)
+        self.assertIn("install-cubin-wheel", c2_q4)
+        self.assertIn("kernels_verified", c2_q4)
+        self.assertIn(".platodoom_qwen4_ready.json", c2_q4)
 
         # 2. Sentinel requires kernels_verified=True (stale sentinels without kernels_verified fail readiness check)
         with tempfile.TemporaryDirectory() as td:

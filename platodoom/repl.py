@@ -567,128 +567,90 @@ def get_model_selection_aliases(
         if alias in catalog and is_qwen_family_menu_model(alias, catalog.get(alias))
     ]
 
-MODEL_ROW_SPECS: Dict[str, Dict[str, str]] = {
-    "qwen3.8-27b": {
-        "source": "HF Hub",
-        "gpu": "A100 40G",
-        "quant": "AWQ 4-bit",
-        "desc": "Qwen3.8 27B frontier coding, reasoning & vision",
-    },
-    "qwen4-35b-official": {
-        "source": "HF Hub",
-        "gpu": "H100/G4",
-        "quant": "FP8 / BF16",
-        "desc": "Qwen/Qwen4-35B-A3B-FP8 (39.7G GPU + 20.5G PLE RAM; 1M ctx, vision)",
-    },
-    "qwen4-cyberfrost-35b": {
-        "source": "HF Hub",
-        "gpu": "H100/G4",
-        "quant": "FP8/NVFP4",
-        "desc": "Blackfrost-AI/Cyber-Frost-35B-FP8 (36.0G GPU + 20.5G PLE RAM; NVFP4 27.9G G4)",
-    },
-    "qwen4-obliteratus-35b": {
-        "source": "HF Hub",
-        "gpu": "G4   96GB",
-        "quant": "BF16",
-        "desc": "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED (72.0G GPU + 41.0G PLE RAM; G4 only)",
-    },
-    "qwen-9b": {
-        "source": "HF Hub",
-        "gpu": "T4  16GB",
-        "quant": "4-bit Q4",
-        "desc": "Qwen/Qwen3.5-9B generalist coding model",
-    },
-    "r1-14b": {
-        "source": "HF Hub",
-        "gpu": "L4  24GB",
-        "quant": "AWQ 4-bit",
-        "desc": "DeepSeek-R1 distilled reasoning specialist",
-    },
-    "qwen-27b": {
-        "source": "HF Hub",
-        "gpu": "A100 40G",
-        "quant": "AWQ 4-bit",
-        "desc": "Qwen3.5 27B high-capacity code intelligence",
-    },
-    "qwen-35b-moe": {
-        "source": "HF Hub",
-        "gpu": "A100 40G",
-        "quant": "GPTQ 4-bit",
-        "desc": "Qwen3.5 MoE fast-activation sparse model",
-    },
-    "r1-32b": {
-        "source": "HF Hub",
-        "gpu": "A100 80G",
-        "quant": "AWQ 4-bit",
-        "desc": "DeepSeek-R1 32B frontier mathematical reasoning",
-    },
-    "qwen-30b-moe": {
-        "source": "HF Hub",
-        "gpu": "A100 40G",
-        "quant": "GPTQ 4-bit",
-        "desc": "Qwen3-30B-A3B MoE fast parallel-agent workhorse",
-    },
-    "qwen-coder-30b-moe": {
-        "source": "HF Hub",
-        "gpu": "A100 40G",
-        "quant": "AWQ 4-bit",
-        "desc": "Qwen3-Coder-30B-A3B repository coding specialist",
-    },
-    "qwen-14b": {
-        "source": "HF Hub",
-        "gpu": "L4  24GB",
-        "quant": "AWQ 4-bit",
-        "desc": "Qwen3-14B balanced coding & tool-use model",
-    },
-    "qwen-8b": {
-        "source": "HF Hub",
-        "gpu": "T4  16GB",
-        "quant": "AWQ 4-bit",
-        "desc": "Qwen3-8B compact tool-execution & triage model",
-    },
-    "qwen-4b": {
-        "source": "HF Hub",
-        "gpu": "T4  16GB",
-        "quant": "AWQ 4-bit",
-        "desc": "Qwen3-4B ultra-lightweight co-resident helper",
-    },
-    "qwen-122b-moe": {
-        "source": "HF Hub",
-        "gpu": "H100 80G",
-        "quant": "GPTQ 4-bit",
-        "desc": "Qwen3.5-122B-A10B frontier sparse architecture",
-    },
-    "r1-7b": {
-        "source": "HF Hub",
-        "gpu": "T4  16GB",
-        "quant": "AWQ 4-bit",
-        "desc": "DeepSeek-R1-Distill-Qwen-7B compact verifier",
-    },
-    "deepseek-v2-lite": {
-        "source": "HF Hub",
-        "gpu": "L4  24GB",
-        "quant": "AWQ 4-bit",
-        "desc": "DeepSeek-V2-Lite 16B MoE (2.4B active/token)",
-    },
-    "flux-klein-4b": {
-        "source": "HF Hub",
-        "gpu": "T4  16GB",
-        "quant": "FP8 / Schnell",
-        "desc": "Fast 4B diffusion image generator",
-    },
-    "flux-klein-9b": {
-        "source": "HF Hub",
-        "gpu": "L4  24GB",
-        "quant": "GGUF",
-        "desc": "9B high-detail creative rendering",
-    },
-    "z-image-turbo": {
-        "source": "HF Hub",
-        "gpu": "T4  16GB",
-        "quant": "FP8 / Turbo",
-        "desc": "Ultra-fast 1-step latent image generation",
-    },
-}
+def _derive_model_row_spec(alias: str, prof: Dict[str, Any]) -> Dict[str, str]:
+    """Derives startup table row display metadata strictly from SSOT `platodoom.catalog` entries (binary GiB)."""
+    from platodoom.catalog import GPU_TIER_SPECS
+
+    source = "GCS" if prof.get("storage_uri") else "HF Hub"
+    tiers = list(prof.get("supported_hardware_tiers") or prof.get("compatible_gpus") or [])
+    pref_gpu = str(prof.get("preferred_gpu") or (tiers[-1] if tiers else "A100"))
+    pref_meta = GPU_TIER_SPECS.get(pref_gpu, {})
+    nom_gb = int(round(float(pref_meta.get("nominal_vram_gb", 40.0))))
+
+    if "A100" in tiers and any(t in tiers for t in ("H100", "G4")) and pref_gpu in ("H100", "G4"):
+        gpu_label = "A100..G4"
+    elif "A100-80GB" in tiers and "G4" in tiers and "A100" not in tiers:
+        gpu_label = "A100-80/G4"
+    else:
+        gpu_label = f"{pref_gpu} {nom_gb}G"
+
+    variants = prof.get("precision_variants") if isinstance(prof.get("precision_variants"), dict) else {}
+    ggufs = prof.get("gguf_artifacts") if isinstance(prof.get("gguf_artifacts"), list) else []
+    prec_keys = [str(k) for k in variants.keys()]
+    has_gguf = bool(ggufs)
+
+    engine_badges: List[str] = []
+    if variants or str(prof.get("modality") or "text") == "text":
+        engine_badges.append("vLLM")
+    if has_gguf:
+        engine_badges.append("llama.cpp GGUF")
+
+    if prec_keys:
+        display_precs = [p for p in prec_keys if p != "MXFP4_ONLINE"][:2]
+        if has_gguf:
+            quant_label = "/".join(display_precs) + "+GGUF" if display_precs else "GGUF"
+        else:
+            quant_label = "/".join(display_precs) if display_precs else "Default"
+    elif has_gguf:
+        quant_label = "GGUF"
+    else:
+        quant_label = "Default"
+    if len(quant_label) > 13:
+        quant_label = quant_label[:13]
+
+    repo_lbl = str(prof.get("hf_repo_id") or alias)
+    ple_ram = prof.get("ple_host_ram_gib")
+    if ple_ram is None:
+        ple_ram = prof.get("ple_host_ram_gb")
+    if ple_ram is None:
+        ple_ram = prof.get("host_ram_ple_gb")
+    w_gib = prof.get("gpu_weights_gib")
+    if w_gib is None:
+        w_gib = prof.get("gpu_resident_weights_gb")
+    if w_gib is None:
+        w_gib = prof.get("weights_gb")
+
+    if ple_ram and w_gib:
+        parts = [f"{float(w_gib):.1f} GiB GPU + {float(ple_ram):.1f} GiB PLE RAM"]
+        nvfp4_v = variants.get("NVFP4") if isinstance(variants.get("NVFP4"), dict) else None
+        if nvfp4_v and nvfp4_v.get("gpu_weights_gib"):
+            parts.append(f"NVFP4 {float(nvfp4_v['gpu_weights_gib']):.1f} GiB A100+")
+        if has_gguf:
+            gguf_q = str(ggufs[0].get("quant") or "GGUF")
+            gguf_disk = ggufs[0].get("disk_gib")
+            if gguf_disk:
+                parts.append(f"GGUF {gguf_q} {float(gguf_disk):.1f} GiB")
+            else:
+                parts.append(f"GGUF {gguf_q}")
+        if engine_badges:
+            parts.append(" / ".join(engine_badges))
+        if prof.get("vision_capable") or prof.get("supports_vision"):
+            parts.append("vision")
+        desc = f"{repo_lbl} ({'; '.join(parts)})"
+    else:
+        base_desc = str(prof.get("description") or repo_lbl)
+        if w_gib and "GiB" not in base_desc:
+            eng_suffix = f" · {' / '.join(engine_badges)}" if engine_badges else ""
+            desc = f"{base_desc} ({float(w_gib):.1f} GiB{eng_suffix})"
+        else:
+            desc = base_desc
+
+    return {
+        "source": source,
+        "gpu": gpu_label,
+        "quant": quant_label,
+        "desc": desc,
+    }
 
 
 def render_startup_model_table(
@@ -696,7 +658,7 @@ def render_startup_model_table(
     default_model: str = "qwen3.8-27b",
     ordered_aliases: Optional[List[str]] = None,
 ) -> List[str]:
-    """Renders the boxed developer-grade model catalog table matching visual taste direction."""
+    """Renders the boxed developer-grade model catalog table strictly from SSOT `platodoom.catalog`."""
     lines: List[str] = []
     w = get_term_width()
     inner_w = w - 4
@@ -708,29 +670,15 @@ def render_startup_model_table(
     lines.append("Select a model to run on Google Colab GPU (switch anytime with `/model <alias>`):\n")
 
     # Column header
-    hdr = f"  {'#':<3} {'Model Alias':<31} {'Source':<9} {'GPU Tier':<10} {'Quantization':<13} {'Description'}"
+    hdr = f"  {'#':<3} {'Model Alias':<31} {'Source':<9} {'GPU Tier':<10} {'Quant/Engine':<13} {'Description'}"
     lines.append(dim(hdr))
     lines.append(dim(f"  {BOX_HORIZONTAL * (w - 6)}"))
 
     ordered = get_model_selection_aliases(catalog, ordered_aliases=ordered_aliases)
 
     for idx, alias in enumerate(ordered, start=1):
-        prof = catalog.get(alias, {})
-        if alias in MODEL_ROW_SPECS:
-            spec = MODEL_ROW_SPECS[alias]
-        else:
-            ple_ram = prof.get("ple_host_ram_gb") or prof.get("host_ram_ple_gb")
-            w_gb = prof.get("gpu_resident_weights_gb") or prof.get("weights_gb")
-            repo_lbl = str(prof.get("hf_repo_id") or alias)
-            desc_fallback = prof.get("description", alias)
-            if ple_ram and w_gb:
-                desc_fallback = f"{repo_lbl} ({float(w_gb):.1f}G GPU + {float(ple_ram):.1f}G PLE RAM)"
-            spec = {
-                "source": "HF Hub" if not prof.get("storage_uri") else "GCS",
-                "gpu": f"{prof.get('preferred_gpu', 'T4')} 16GB",
-                "quant": "Default",
-                "desc": desc_fallback,
-            }
+        prof = catalog.get(alias, {}) if isinstance(catalog.get(alias), dict) else {}
+        spec = _derive_model_row_spec(alias, prof)
 
         src_badge = magenta(_pad_visible(spec["source"], 9)) if spec["source"] == "GCS" else blue(_pad_visible(spec["source"], 9))
         gpu_badge = (
@@ -755,7 +703,7 @@ def render_startup_model_table(
 
 
 def render_hardware_stack_table(tier_filter: Optional[str] = None) -> List[str]:
-    """Renders 8-tier Colab GPU/TPU capacity and Solo (x=1) / Multi-Model Stack (x=2..3) presets."""
+    """Renders 8-tier Colab GPU/TPU capacity and Solo (x=1) / Multi-Model Stack (x=2..3) presets in binary GiB."""
     from platodoom.catalog import (
         ALL_HARDWARE_TIERS,
         GPU_TIER_SPECS,
@@ -780,27 +728,28 @@ def render_hardware_stack_table(tier_filter: Optional[str] = None) -> List[str]:
     for tier in tiers:
         spec = GPU_TIER_SPECS[tier]
         preset_info = get_stack_presets_for_tier(tier)
-        nom_gb = int(round(float(spec["nominal_vram_gb"])))
-        phys_gb = float(spec["vram_gb"])
+        display_lbl = str(spec.get("display_label") or tier)
+        usable_vram = float(spec.get("usable_vram_gib", spec.get("vram_gb", 0.0)))
+        usable_ram = float(spec.get("usable_host_ram_gib", spec.get("system_ram_gb", 0.0)))
         mem_type = str(spec["memory_type"])
         accel_type = str(spec["accelerator_type"])
         lines.append(
-            f"\n{b_magenta(tier)} · {bold(f'{nom_gb} GB {mem_type}')} "
-            f"{dim(f'({phys_gb:.1f} GB usable · {accel_type} · >=4.0 GB KV floor)')}"
+            f"\n{b_magenta(tier)} · {bold(display_lbl)} "
+            f"{dim(f'({usable_vram:.1f} GiB usable {mem_type} · {usable_ram:.1f} GiB host RAM · {accel_type} · engine-managed KV)')}"
         )
         solo_items = [
-            f"{s['alias']}@{s['precision']} ({s['weights_gb']:.1f}G)"
+            f"{s['alias']}@{s['precision']} ({float(s.get('gpu_weights_gib', s.get('weights_gb', 0.0))):.1f} GiB)"
             for s in preset_info.get("solo_options", [])
         ]
         lines.append(f"  {b_cyan('solo (x=1):')} {', '.join(solo_items)}")
         for pname, pentry in (preset_info.get("presets") or {}).items():
             m_parts = [f"{m['alias']}@{m['precision']}" for m in pentry.get("models", [])]
             x_cnt = int(pentry.get("model_count", len(m_parts)))
-            tot_w = float(pentry.get("total_weights_gb", 0.0))
-            free_kv = float(pentry.get("free_kv_gb", 0.0))
+            tot_w = float(pentry.get("total_weights_gib", pentry.get("total_weights_gb", 0.0)))
+            rem_vram = float(pentry.get("remaining_vram_gib", max(0.0, usable_vram - tot_w)))
             lines.append(
                 f"  {b_green(f'{pname} (x={x_cnt}):')} {' + '.join(m_parts)} "
-                f"{dim(f'[{tot_w:.1f} GB weights · {free_kv:.1f} GB free KV]')}"
+                f"{dim(f'[{tot_w:.1f} GiB weights · {rem_vram:.1f} GiB remaining {mem_type}]')}"
             )
     return lines
 
@@ -809,116 +758,15 @@ def render_hardware_stack_table(tier_filter: Optional[str] = None) -> List[str]:
 # 2. Interactive Startup Model & Access Mode Selector + Pre-Boot Vision Prompt
 # ---------------------------------------------------------------------------
 
-_VISION_CAPABLE_ALIASES = frozenset(
-    {
-        "qwen-9b",
-        "qwen-27b",
-        "qwen-27b-36",
-        "qwen3.8-27b",
-        "qwen-27b-38",
-        "qwen-35b-moe",
-        "qwen-122b-moe",
-        "qwen4-35b-official",
-        "qwen4-cyberfrost-35b",
-        "qwen4-obliteratus-35b",
-    }
-)
-_TEXT_ONLY_ALIASES = frozenset(
-    {
-        "r1-7b",
-        "r1-14b",
-        "r1-32b",
-        "qwen-4b",
-        "qwen-8b",
-        "qwen-14b",
-        "qwen-30b-moe",
-        "qwen-coder-30b-moe",
-        "deepseek-v2-lite",
-    }
-)
-
-
 def _is_vision_capable_model(
     model_alias: str,
     *,
     config: Optional[Dict[str, Any]] = None,
 ) -> bool:
-    """Checks whether `model_alias` supports multimodal image inputs via `platodoom.catalog` with safe fallback."""
-    try:
-        from platodoom.catalog import is_vision_capable_model
+    """Checks whether `model_alias` supports multimodal image inputs via SSOT `platodoom.catalog`."""
+    from platodoom.catalog import is_vision_capable_model
 
-        return bool(is_vision_capable_model(model_alias, config=config))
-    except ImportError:
-        pass
-
-    raw = str(model_alias or "").strip()
-    if not raw:
-        return False
-    clean = raw.split("@", 1)[0].strip() if ("@" in raw and not Path(raw).expanduser().exists()) else raw
-    low = clean.lower()
-
-    if low in _TEXT_ONLY_ALIASES:
-        return False
-    if low in _VISION_CAPABLE_ALIASES:
-        return True
-
-    try:
-        catalog = _get_catalog(config)
-    except Exception:
-        catalog = {}
-    prof: Dict[str, Any] = {}
-    if clean in catalog:
-        prof = catalog[clean]
-    elif low in catalog:
-        prof = catalog[low]
-    else:
-        for entry in catalog.values():
-            if not isinstance(entry, dict):
-                continue
-            cand_repos = [
-                str(entry.get("hf_repo_id") or "").lower(),
-                str(entry.get("quantized_hf_repo_id") or "").lower(),
-                str(entry.get("fallback_hf_repo_id") or "").lower(),
-            ]
-            for pv in (entry.get("precision_variants") or {}).values():
-                if isinstance(pv, dict) and pv.get("hf_repo_id"):
-                    cand_repos.append(str(pv["hf_repo_id"]).lower())
-            if low in cand_repos:
-                prof = entry
-                break
-
-    if prof:
-        if str(prof.get("modality") or "").lower() == "image" or str(prof.get("model_type") or "").lower() == "diffusion_image":
-            return False
-        for key in ("supports_vision", "vision_capable"):
-            if isinstance(prof.get(key), bool):
-                return bool(prof[key])
-        prof_alias = str(prof.get("alias") or "").lower()
-        if prof_alias in _TEXT_ONLY_ALIASES:
-            return False
-        if prof_alias in _VISION_CAPABLE_ALIASES:
-            return True
-        arch = str(prof.get("architecture") or "")
-        if any(arch.endswith(sfx) for sfx in ("ForConditionalGeneration", "ForVision2Seq", "ImageTextToText")):
-            return True
-
-    if any(tok in low for tok in ("flux-klein", "flux.2-klein", "z-image-turbo")):
-        return False
-    if any(
-        tok in low
-        for tok in (
-            "qwen4",
-            "cyber-frost-35b",
-            "cyberfrost-35b",
-            "obliteratus/qwen4",
-            "qwen3.5",
-            "qwen3_5",
-            "qwen3.8",
-            "qwen3_8",
-        )
-    ):
-        return True
-    return False
+    return bool(is_vision_capable_model(model_alias, config=config))
 
 
 def should_prompt_preboot_vision(
@@ -1107,30 +955,50 @@ def render_session_banner(session: Any) -> str:
 
     gpu = getattr(session, "gpu_tier", "T4")
     active_stack = getattr(session, "active_stack", None)
-    try:
-        from platodoom.catalog import GPU_TIER_SPECS, normalize_hardware_tier
+    from platodoom.catalog import GPU_TIER_SPECS, normalize_hardware_tier
 
+    try:
         norm_gpu = normalize_hardware_tier(gpu)
-        tier_meta = GPU_TIER_SPECS.get(norm_gpu, {})
-        nom_gb = int(round(float(tier_meta.get("nominal_vram_gb", getattr(session, "vram_total_gb", 16.0)))))
-        mem_type = str(tier_meta.get("memory_type", "VRAM"))
-        concurrency = int(getattr(session, "max_num_seqs", tier_meta.get("max_num_seqs", 32)) or 32)
-    except Exception:
+    except ValueError:
         norm_gpu = str(gpu)
-        nom_gb = int(round(float(getattr(session, "vram_total_gb", 16.0))))
-        mem_type = "HBM" if str(gpu).lower().startswith(("v5e", "v6e")) else "VRAM"
-        concurrency = int(getattr(session, "max_num_seqs", 32) or 32)
+    tier_meta = GPU_TIER_SPECS.get(norm_gpu, {})
+    display_lbl = str(tier_meta.get("display_label") or norm_gpu)
+    usable_vram = float(getattr(session, "vram_total_gb", tier_meta.get("usable_vram_gib", 15.0)) or 15.0)
+    mem_type = str(tier_meta.get("memory_type", "VRAM"))
+    vram_free = getattr(session, "vram_free_gib", None)
+    host_ram_tot = getattr(session, "host_ram_total_gib", None)
+    if host_ram_tot is None and tier_meta.get("usable_host_ram_gib") is not None:
+        host_ram_tot = float(tier_meta["usable_host_ram_gib"])
+    host_ram_avail = getattr(session, "host_ram_available_gib", None)
+
+    vram_part = f"{usable_vram:.1f} GiB {mem_type}"
+    if isinstance(vram_free, (int, float)):
+        vram_part += f" ({float(vram_free):.1f} GiB free)"
+    ram_part = ""
+    if isinstance(host_ram_tot, (int, float)):
+        ram_part = f" · {float(host_ram_tot):.1f} GiB RAM"
+        if isinstance(host_ram_avail, (int, float)):
+            ram_part += f" ({float(host_ram_avail):.1f} GiB avail)"
 
     if isinstance(active_stack, dict) and int(active_stack.get("model_count", 1)) > 1:
         preset_lbl = active_stack.get("stack_preset") or "multi"
         x_cnt = int(active_stack.get("model_count", 2))
-        gpu_spec = f"{norm_gpu} ({nom_gb} GB {mem_type} · stack={preset_lbl} x={x_cnt}) · Concurrency: {concurrency}"
-    elif norm_gpu == "T4":
-        gpu_spec = f"{norm_gpu} (16 GB VRAM · 4-bit Q4) · Interactive Concurrency: {concurrency}"
+        gpu_spec = f"{display_lbl} ({vram_part} · stack={preset_lbl} x={x_cnt})"
     else:
-        gpu_spec = f"{norm_gpu} ({nom_gb} GB {mem_type}) · Interactive Concurrency: {concurrency}"
+        gpu_spec = f"{display_lbl} ({vram_part}{ram_part})"
     if _visible_len(gpu_spec) > interior_w - 12:
-        gpu_spec = f"{norm_gpu} · Concurrency: {concurrency}"
+        gpu_spec = f"{display_lbl} ({usable_vram:.1f} GiB {mem_type})"
+
+    active_eng = getattr(session, "active_engine", None)
+    eng_pref = getattr(session, "engine_preference", "auto") or "auto"
+    placement = getattr(session, "memory_placement", None)
+    live_ctx = getattr(session, "active_context_length", None)
+    engine_parts: List[str] = [str(active_eng or f"{eng_pref} (engine-delegated)")]
+    if placement:
+        engine_parts.append(str(placement))
+    if isinstance(live_ctx, int) and live_ctx > 0:
+        engine_parts.append(f"ctx={live_ctx:,}")
+    engine_display = " · ".join(engine_parts)
 
     ep = getattr(session, "endpoint_url", "") or "Provisioning in progress..."
     if "trycloudflare.com" in str(ep):
@@ -1195,6 +1063,7 @@ def render_session_banner(session: Any) -> str:
         _field("Workspace: ", dim(ws)),
         _field("Model:     ", model_line),
         _field("GPU Tier:  ", yellow(gpu_spec)),
+        _field("Engine:    ", cyan(engine_display)),
         _field("GPU Role:  ", role_display),
         _field("Endpoint:  ", dim(ep_display)),
         _field("Workflow:  ", mode_text),
@@ -1431,6 +1300,24 @@ def render_compact_top_left_welcome(session: Any) -> str:
     """Renders the compact agy-style top-left session summary beneath the logo and 'Welcome!'."""
     model = getattr(session, "active_model", "qwen3.8-27b")
     gpu = getattr(session, "gpu_tier", "T4")
+    from platodoom.catalog import GPU_TIER_SPECS, normalize_hardware_tier
+
+    try:
+        norm_gpu = normalize_hardware_tier(gpu)
+    except ValueError:
+        norm_gpu = str(gpu)
+    gpu_display = str((GPU_TIER_SPECS.get(norm_gpu) or {}).get("display_label") or norm_gpu)
+    engine_badge = ""
+    active_eng = getattr(session, "active_engine", None)
+    placement = getattr(session, "memory_placement", None)
+    live_ctx = getattr(session, "active_context_length", None)
+    if active_eng:
+        eng_str = str(active_eng)
+        if placement == "hybrid_gpu_cpu_offload":
+            eng_str += "/hybrid"
+        if isinstance(live_ctx, int) and live_ctx > 0:
+            eng_str += f" · ctx={live_ctx:,}"
+        engine_badge = f" · {cyan(eng_str)}"
     wf_mode = getattr(session, "workflow_mode", "build").lower()
     acc_mode = getattr(session, "access_mode", "confirm-writes").lower()
     raw_ws = str(getattr(session, "workspace_dir", os.getcwd()))
@@ -1475,7 +1362,7 @@ def render_compact_top_left_welcome(session: Any) -> str:
         vision_badge = f" · {dim('Vision: OFF (text-only)')}"
     return "\n".join(
         [
-            f"{b_cyan('platodoom v1.0.1')} {dim(f'· {model} ({gpu})')}{role_badge}{vision_badge}",
+            f"{b_cyan('platodoom v1.0.1')} {dim(f'· {model} ({gpu_display})')}{engine_badge}{role_badge}{vision_badge}",
             dim(ws_display),
             "",
             f"{bar} {mode_label} {bold('is the active agent mode')}",
@@ -1854,14 +1741,27 @@ def run_interactive_repl(
 
                     raw_tokens = [t.strip() for t in chosen_arg.split() if t.strip()]
                     explicit_switch_vision: Optional[bool] = None
-                    if any(t.lower() == "--vision" for t in raw_tokens):
-                        explicit_switch_vision = True
-                    elif any(t.lower() == "--no-vision" for t in raw_tokens):
-                        explicit_switch_vision = False
-                    model_only_tokens = [
-                        t for t in raw_tokens
-                        if t.lower() not in ("--force-switch", "--force", "--vision", "--no-vision")
-                    ]
+                    model_only_tokens: List[str] = []
+                    _tok_i = 0
+                    while _tok_i < len(raw_tokens):
+                        _t = raw_tokens[_tok_i]
+                        _t_low = _t.lower()
+                        if _t_low == "--vision":
+                            explicit_switch_vision = True
+                        elif _t_low == "--no-vision":
+                            explicit_switch_vision = False
+                        elif _t_low in ("--force-switch", "--force"):
+                            pass
+                        elif _t_low in ("--engine", "--gguf-repo", "--gguf-file", "--max-model-len"):
+                            _tok_i += 1
+                        elif any(
+                            _t_low.startswith(pfx)
+                            for pfx in ("--engine=", "--gguf-repo=", "--gguf-file=", "--max-model-len=")
+                        ):
+                            pass
+                        else:
+                            model_only_tokens.append(_t)
+                        _tok_i += 1
                     target_tok = (model_only_tokens[0] if model_only_tokens else "").strip().strip("[]")
                     if target_tok.isdigit():
                         raw_model_tok = model_only_tokens[0]

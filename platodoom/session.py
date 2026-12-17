@@ -31,11 +31,26 @@ from curation.api_client import (
     atomic_write_json,
     compute_dir_slug,
     normalize_colab_endpoint_url,
+    probe_colab_health,
     resolve_project_root,
     resolve_serving_bearer_token,
 )
 from curation.colab_server import validate_model_identifier_syntax
-from platodoom.config import resolve_response_cache_dir
+from platodoom.catalog import (
+    BUILTIN_MODEL_CATALOG,
+    GPU_TIER_SPECS,
+    classify_model_family_neutral,
+    compact_conversation_messages,
+    compile_model_chat_messages,
+    get_model_catalog,
+    introspect_model_protocol,
+    is_vision_capable_model,
+    normalize_engine_preference,
+    normalize_hardware_tier,
+    resolve_model_profile,
+    verify_vram_compatibility,
+)
+from platodoom.config import resolve_platodoom_config, resolve_response_cache_dir
 from platodoom.leases import (
     acquire_lease,
     heartbeat_lease,
@@ -83,272 +98,23 @@ class WarmVisionMismatchError(RuntimeError):
     """Raised when --vision is explicitly requested against a warm text-only (--language-model-only) endpoint."""
 
 
-FALLBACK_MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
-    "qwen-9b": {
-        "alias": "qwen-9b",
-        "source": "hf_hub",
-        "hf_repo_id": "Qwen/Qwen3.5-9B",
-        "fallback_hf_repo_id": "Qwen/Qwen3.5-9B",
-        "quantized_hf_repo_id": "cyankiwi/Qwen3.5-9B-AWQ-4bit",
-        "architecture": "Qwen3_5ForConditionalGeneration",
-        "model_type": "qwen3_5_text",
-        "preferred_gpu": "T4",
-        "min_gpu_tier": "T4",
-        "recommended_gpu_tier": "T4",
-        "compatible_gpus": ["T4", "L4", "A100", "A100-80GB"],
-        "compatible_gpu_tiers": ["T4", "L4", "A100"],
-        "min_vram_gb": 13.5,
-        "stop_token_ids": [248046, 248044],
-        "precision_by_gpu": {"T4": "gptq_4bit", "L4": "gptq_4bit", "A100": "bfloat16", "A100-80GB": "bfloat16", "H100": "bfloat16", "G4": "bfloat16"},
-        "max_model_len": 16384,
-        "max_num_seqs": 32,
-        "template_family": "qwen3_chatml",
-        "description": "Fast daily coding & tool execution (T4 16GB / L4 24GB / A100)",
-    },
-    "r1-14b": {
-        "alias": "r1-14b",
-        "source": "hf_hub",
-        "hf_repo_id": "deepseek-ai/DeepSeek-R1-Distill-Qwen-14B",
-        "fallback_hf_repo_id": "deepseek-ai/DeepSeek-R1-Distill-Qwen-14B",
-        "quantized_hf_repo_id": "casperhansen/deepseek-r1-distill-qwen-14b-awq",
-        "architecture": "Qwen2ForCausalLM",
-        "model_type": "qwen2",
-        "preferred_gpu": "L4",
-        "min_gpu_tier": "T4",
-        "recommended_gpu_tier": "L4",
-        "compatible_gpus": ["L4", "A100", "A100-80GB"],
-        "compatible_gpu_tiers": ["T4", "L4", "A100"],
-        "min_vram_gb": 20.0,
-        "stop_token_ids": [151643, 151645],
-        "precision_by_gpu": {"T4": "awq_4bit", "L4": "awq_4bit", "A100": "awq_4bit", "A100-80GB": "bfloat16"},
-        "max_model_len": 16384,
-        "max_num_seqs": 4,
-        "template_family": "deepseek_r1_distill",
-        "description": "Medium reasoning & debugging specialist (L4 24GB / A100)",
-    },
-    "qwen-27b": {
-        "alias": "qwen-27b",
-        "source": "hf_hub",
-        "hf_repo_id": "Qwen/Qwen3.5-27B",
-        "fallback_hf_repo_id": "Qwen/Qwen3.5-27B",
-        "quantized_hf_repo_id": "cyankiwi/Qwen3.5-27B-AWQ-4bit",
-        "architecture": "Qwen3_5ForConditionalGeneration",
-        "model_type": "qwen3_5_text",
-        "preferred_gpu": "A100",
-        "min_gpu_tier": "A100",
-        "recommended_gpu_tier": "A100",
-        "compatible_gpus": ["v6e-1", "A100", "A100-80GB", "H100", "G4"],
-        "compatible_gpu_tiers": ["A100"],
-        "min_vram_gb": 28.0,
-        "stop_token_ids": [248046, 248044],
-        "precision_by_gpu": {"v6e-1": "awq_4bit", "A100": "awq_4bit", "A100-80GB": "bfloat16"},
-        "max_model_len": 32768,
-        "max_num_seqs": 6,
-        "template_family": "qwen3_chatml",
-        "description": "High-capability dense coding workhorse (A100 40GB/80GB)",
-    },
-    "qwen3.8-27b": {
-        "alias": "qwen3.8-27b",
-        "source": "hf_hub",
-        "hf_repo_id": "Qwen/Qwen3.8-27B",
-        "fallback_hf_repo_id": "Qwen/Qwen3.8-27B",
-        "quantized_hf_repo_id": "cyankiwi/Qwen3.8-27B-AWQ-INT4",
-        "architecture": "Qwen3_5ForConditionalGeneration",
-        "model_type": "qwen3_5_text",
-        "preferred_gpu": "A100",
-        "min_gpu_tier": "A100",
-        "recommended_gpu_tier": "A100",
-        "compatible_gpus": ["v6e-1", "A100", "A100-80GB", "H100", "G4"],
-        "compatible_gpu_tiers": ["A100"],
-        "min_vram_gb": 28.0,
-        "stop_token_ids": [248046, 248044],
-        "precision_by_gpu": {"v6e-1": "awq_4bit", "A100": "awq_4bit", "A100-80GB": "bfloat16"},
-        "max_model_len": 32768,
-        "max_num_seqs": 6,
-        "template_family": "qwen3_chatml",
-        "description": "Default platodoom 27B dense coding, reasoning & vision model (A100 40GB/80GB/G4)",
-    },
-    "qwen-35b-moe": {
-        "alias": "qwen-35b-moe",
-        "source": "hf_hub",
-        "hf_repo_id": "Qwen/Qwen3.5-35B-A3B",
-        "fallback_hf_repo_id": "Qwen/Qwen3.5-35B-A3B",
-        "quantized_hf_repo_id": "Qwen/Qwen3.5-35B-A3B-GPTQ-Int4",
-        "architecture": "Qwen3_5MoeForConditionalGeneration",
-        "model_type": "qwen3_5_moe_text",
-        "preferred_gpu": "A100",
-        "min_gpu_tier": "L4",
-        "recommended_gpu_tier": "A100",
-        "compatible_gpus": ["A100", "A100-80GB"],
-        "compatible_gpu_tiers": ["L4", "A100"],
-        "min_vram_gb": 34.0,
-        "stop_token_ids": [248046, 248044],
-        "precision_by_gpu": {"L4": "gptq_4bit", "A100": "gptq_4bit", "A100-80GB": "bfloat16"},
-        "max_model_len": 32768,
-        "max_num_seqs": 8,
-        "template_family": "qwen3_chatml",
-        "description": "High-speed 35B MoE with 3B active parameters per token (A100 40GB/80GB)",
-    },
-    "r1-32b": {
-        "alias": "r1-32b",
-        "source": "hf_hub",
-        "hf_repo_id": "deepseek-ai/DeepSeek-R1-Distill-Qwen-32B",
-        "fallback_hf_repo_id": "deepseek-ai/DeepSeek-R1-Distill-Qwen-32B",
-        "quantized_hf_repo_id": "casperhansen/deepseek-r1-distill-qwen-32b-awq",
-        "architecture": "Qwen2ForCausalLM",
-        "model_type": "qwen2",
-        "preferred_gpu": "A100",
-        "min_gpu_tier": "A100",
-        "recommended_gpu_tier": "A100",
-        "compatible_gpus": ["v6e-1", "A100", "A100-80GB"],
-        "compatible_gpu_tiers": ["A100"],
-        "min_vram_gb": 30.0,
-        "stop_token_ids": [151643, 151645],
-        "precision_by_gpu": {"v6e-1": "awq_4bit", "A100": "awq_4bit", "A100-80GB": "bfloat16"},
-        "max_model_len": 32768,
-        "max_num_seqs": 6,
-        "template_family": "deepseek_r1_distill",
-        "description": "Heavy architectural planning & deep mathematical reasoning (A100 40GB/80GB)",
-    },
-    "qwen4-35b-official": {
-        "alias": "qwen4-35b-official",
-        "source": "hf_hub",
-        "hf_repo_id": "Qwen/Qwen4-35B-A3B-FP8",
-        "fallback_hf_repo_id": "Qwen/Qwen4-35B-A3B-FP8",
-        "quantized_hf_repo_id": "Qwen/Qwen4-35B-A3B-FP8",
-        "architecture": "Qwen4MoeForConditionalGeneration",
-        "model_type": "qwen4_moe",
-        "preferred_gpu": "H100",
-        "min_gpu_tier": "A100-80GB",
-        "recommended_gpu_tier": "H100",
-        "compatible_gpus": ["G4", "H100", "A100-80GB"],
-        "supported_hardware_tiers": ["G4", "H100", "A100-80GB"],
-        "min_vram_gb": 44.0,
-        "weights_gb": 39.7,
-        "ple_host_ram_gb": 20.5,
-        "ple_offload": True,
-        "vision_capable": True,
-        "supports_vision": True,
-        "cuda_only": True,
-        "strict_precision_variants": True,
-        "stop_token_ids": [248046, 248044],
-        "default_precision_by_gpu": {"G4": "FP8", "H100": "FP8", "A100-80GB": "FP8"},
-        "max_model_len": 1048576,
-        "max_model_len_a100": 1048576,
-        "max_num_seqs": 32,
-        "template_family": "qwen3_chatml",
-        "description": "Official Qwen4-35B-A3B MoE (1M ctx, PLE CPU-offload, vision; A100-80GB/H100/G4)",
-    },
-    "qwen4-cyberfrost-35b": {
-        "alias": "qwen4-cyberfrost-35b",
-        "source": "hf_hub",
-        "hf_repo_id": "Blackfrost-AI/Cyber-Frost-35B-FP8",
-        "fallback_hf_repo_id": "Blackfrost-AI/Cyber-Frost-35B-FP8",
-        "quantized_hf_repo_id": "Blackfrost-AI/Cyber-Frost-35B-NVFP4",
-        "architecture": "Qwen4MoeForConditionalGeneration",
-        "model_type": "qwen4_moe",
-        "preferred_gpu": "H100",
-        "min_gpu_tier": "A100-80GB",
-        "recommended_gpu_tier": "H100",
-        "compatible_gpus": ["G4", "H100", "A100-80GB"],
-        "supported_hardware_tiers": ["G4", "H100", "A100-80GB"],
-        "min_vram_gb": 40.5,
-        "weights_gb": 36.0,
-        "ple_host_ram_gb": 20.5,
-        "ple_offload": True,
-        "vision_capable": True,
-        "supports_vision": True,
-        "cuda_only": True,
-        "strict_precision_variants": True,
-        "stop_token_ids": [248046, 248044],
-        "default_precision_by_gpu": {"G4": "FP8", "H100": "FP8", "A100-80GB": "FP8"},
-        "max_model_len": 1048576,
-        "max_model_len_a100": 1048576,
-        "max_num_seqs": 32,
-        "template_family": "qwen3_chatml",
-        "description": "Blackfrost-AI Cyber-Frost-35B Qwen4 MoE (FP8/NVFP4/BF16, 1M ctx, vision; A100-80GB/H100/G4)",
-    },
-    "qwen4-obliteratus-35b": {
-        "alias": "qwen4-obliteratus-35b",
-        "source": "hf_hub",
-        "hf_repo_id": "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED",
-        "fallback_hf_repo_id": "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED",
-        "quantized_hf_repo_id": "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED",
-        "architecture": "Qwen4MoeForConditionalGeneration",
-        "model_type": "qwen4_moe",
-        "preferred_gpu": "G4",
-        "min_gpu_tier": "G4",
-        "recommended_gpu_tier": "G4",
-        "compatible_gpus": ["G4"],
-        "supported_hardware_tiers": ["G4"],
-        "min_vram_gb": 78.5,
-        "weights_gb": 72.0,
-        "ple_host_ram_gb": 41.0,
-        "ple_offload": True,
-        "vision_capable": True,
-        "supports_vision": True,
-        "cuda_only": True,
-        "strict_precision_variants": True,
-        "stop_token_ids": [248046, 248044],
-        "default_precision_by_gpu": {"G4": "BF16"},
-        "max_model_len": 1048576,
-        "max_model_len_a100": 1048576,
-        "max_num_seqs": 32,
-        "template_family": "qwen3_chatml",
-        "description": "OBLITERATUS Qwen4-35B-A3B BF16 uncensored MoE (1M ctx, vision; G4 96GB only)",
-    },
-}
-
-try:
-    from platodoom.catalog import BUILTIN_MODEL_CATALOG as _CATALOG_BUILTIN_MODELS
-
-    FALLBACK_MODEL_CATALOG.update({k: dict(v) for k, v in _CATALOG_BUILTIN_MODELS.items()})
-except ImportError:
-    pass
-
-BUILTIN_MODEL_CATALOG = FALLBACK_MODEL_CATALOG
-
-
 def _resolve_hardware_tier_info(raw_tier: Optional[str]) -> Tuple[str, float, str, int]:
-    """Resolves `(canonical_tier, nominal_memory_gb, memory_type, max_num_seqs)` across all 8 Colab GPU/TPU tiers."""
-    try:
-        from platodoom.catalog import GPU_TIER_SPECS, normalize_hardware_tier
-
-        norm = normalize_hardware_tier(raw_tier or "T4")
-        spec = GPU_TIER_SPECS[norm]
-        cuda_floor = {"T4": 32, "L4": 64, "A100": 96, "A100-80GB": 128, "H100": 160, "G4": 192}.get(norm, 4)
-        return (
-            norm,
-            float(spec.get("nominal_vram_gb", spec.get("vram_gb", 16.0))),
-            str(spec.get("memory_type", "VRAM")),
-            max(cuda_floor, int(spec.get("max_num_seqs", cuda_floor))),
-        )
-    except ImportError:
-        key = str(raw_tier or "T4").strip()
-        table = {
-            "V5E-1": ("v5e-1", 16.0, "HBM", 4),
-            "T4": ("T4", 16.0, "VRAM", 32),
-            "L4": ("L4", 24.0, "VRAM", 64),
-            "V6E-1": ("v6e-1", 32.0, "HBM", 8),
-            "A100": ("A100", 40.0, "VRAM", 96),
-            "A100-80GB": ("A100-80GB", 80.0, "VRAM", 128),
-            "H100": ("H100", 80.0, "VRAM", 160),
-            "G4": ("G4", 96.0, "VRAM", 192),
-        }
-        if key.upper() not in table:
-            raise ValueError(
-                f"Unsupported Colab hardware tier {raw_tier!r}. Valid tiers: v5e-1, T4, L4, v6e-1, A100, A100-80GB, H100, G4."
-            )
-        return table[key.upper()]
+    """Resolves `(canonical_tier, usable_vram_gib, memory_type, 0)` directly from SSOT `platodoom.catalog.GPU_TIER_SPECS`."""
+    norm = normalize_hardware_tier(raw_tier or "T4")
+    spec = GPU_TIER_SPECS[norm]
+    usable_vram = float(spec.get("usable_vram_gib", spec.get("vram_gb", 15.0)))
+    return (
+        norm,
+        usable_vram,
+        str(spec.get("memory_type", "VRAM")),
+        0,
+    )
 
 
 def _generate_bearer_token() -> str:
-    try:
-        from platodoom.security import generate_ephemeral_tunnel_token
+    from platodoom.security import generate_ephemeral_tunnel_token
 
-        return generate_ephemeral_tunnel_token()
-    except ImportError:
-        return f"sk-plato-{secrets.token_hex(32)}"
+    return generate_ephemeral_tunnel_token()
 
 
 def _resolve_config(
@@ -356,72 +122,7 @@ def _resolve_config(
     cwd: Optional[Path | str] = None,
     env: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
-    try:
-        from platodoom.config import resolve_platodoom_config
-
-        return resolve_platodoom_config(cli_overrides=cli_overrides, cwd=cwd, env=env)
-    except ImportError:
-        eff_env = dict(os.environ) if env is None else dict(env)
-        home_raw = eff_env.get("PLATODOOM_CONFIG_DIR") or eff_env.get("PLATODOOM_HOME")
-        plato_home = Path(home_raw).expanduser().resolve() if home_raw else (Path.home() / ".platodoom").resolve()
-        cfg: Dict[str, Any] = {
-            "version": 1,
-            "default_model": "qwen3.8-27b",
-            "default_gpu": "auto",
-            "default_access": "confirm-writes",
-            "default_backend": "colab",
-            "colab": {
-                "max_concurrent_sessions": 3,
-                "subscription_tier": "pro_plus",
-                "keepalive_interval_sec": 20,
-            },
-            "storage": {
-                "cache_backend": "hf_hub",
-                "gcs_bucket": None,
-                "gcs_project_id": None,
-                "gcs_models_prefix": "models/",
-                "gdrive_models_dir": "/content/drive/MyDrive/platodoom_models",
-            },
-            "auth": {
-                "hf_token_env": "PLATODOOM_HF_TOKEN",
-                "google_token_path": "~/.mcp-colab/token.json",
-                "google_credentials_path": "~/.mcp-colab/credentials.json",
-            },
-            "films": {
-                "refs_root_name": "PLATODOOM_FILMS_REFS",
-                "default_conflict_policy": "unique_suffix",
-                "oauth_client_id": None,
-                "oauth_client_secret": None,
-                "oauth_credentials_path": None,
-            },
-            "models": {"custom": {}},
-            "security": {"extra_denylist_globs": [], "redact_env_secrets": True},
-        }
-        user_cfg_file = plato_home / "config.json"
-        if user_cfg_file.is_file():
-            try:
-                loaded = json.loads(user_cfg_file.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    for k, v in loaded.items():
-                        if isinstance(v, dict) and isinstance(cfg.get(k), dict):
-                            cfg[k].update(v)
-                        else:
-                            cfg[k] = v
-            except Exception:
-                pass
-        if cli_overrides:
-            for k, v in cli_overrides.items():
-                if v is not None:
-                    cfg[k] = v
-        return cfg
-
-
-def _fallback_classify_family(identifier: str, override: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Offline neutral family classifier when platodoom.catalog is unavailable (Spec 862)."""
-    res = _fallback_classify_family_core(identifier, override)
-    res.setdefault("is_qwen4_family", res.get("architecture_family") == "qwen4_moe")
-    res["stop_token_ids"] = list(res.get("eos_token_ids") or [])
-    return res
+    return resolve_platodoom_config(cli_overrides=cli_overrides, cwd=cwd, env=env)
 
 
 def classify_model_family(
@@ -429,444 +130,71 @@ def classify_model_family(
     override: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Classifies model architecture family across Qwen4 MoE, Qwen3.5, Qwen3, DeepSeek, and generic CausalLM."""
-    try:
-        from platodoom.catalog import classify_model_family_neutral
-
-        ovr = override or {}
-        res = classify_model_family_neutral(
-            identifier,
-            model_config=ovr if ovr else None,
-        )
-        fam_name = str(res.get("architecture_family") or "").lower()
-        mt_name = str(res.get("model_type") or "").lower()
-        arch_name = str(res.get("architecture") or "")
-        is_qwen4 = (
-            fam_name == "qwen4_moe"
-            or mt_name in ("qwen4_moe", "qwen4_moe_text", "qwen4")
-            or arch_name == "Qwen4MoeForConditionalGeneration"
-        )
-        out = dict(res)
-        out["is_qwen4_family"] = is_qwen4
-        if is_qwen4:
-            out["is_qwen35_family"] = False
-            out["architecture_family"] = "qwen4_moe"
-            out["vocab_size"] = int(out.get("vocab_size") or 248320)
-        return out
-    except ImportError:
-        return _fallback_classify_family(identifier, override)
-
-
-def _fallback_classify_family_core(identifier: str, override: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     ovr = override or {}
-    mod_cfg: Dict[str, Any] = {}
-    local_dir = Path(str(ovr.get("local_dir") or identifier)).expanduser()
-    if local_dir.is_dir() and (local_dir / "config.json").is_file():
-        try:
-            loaded = json.loads((local_dir / "config.json").read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                mod_cfg = loaded
-        except Exception:
-            mod_cfg = {}
+    res = classify_model_family_neutral(
+        identifier,
+        model_config=ovr if ovr else None,
+    )
+    fam_name = str(res.get("architecture_family") or "").lower()
+    mt_name = str(res.get("model_type") or "").lower()
+    arch_name = str(res.get("architecture") or "")
+    is_qwen4 = (
+        fam_name == "qwen4_moe"
+        or mt_name in ("qwen4_moe", "qwen4_moe_text", "qwen4")
+        or arch_name == "Qwen4MoeForConditionalGeneration"
+    )
+    out = dict(res)
+    out["is_qwen4_family"] = is_qwen4
+    if is_qwen4:
+        out["is_qwen35_family"] = False
+        out["architecture_family"] = "qwen4_moe"
+        out["vocab_size"] = int(out.get("vocab_size") or 248320)
+    out["stop_token_ids"] = list(out.get("eos_token_ids") or [])
+    return out
 
-    mt = str(ovr.get("model_type") or mod_cfg.get("model_type") or "").strip().lower()
-    archs = mod_cfg.get("architectures") or ([ovr["architecture"]] if ovr.get("architecture") else [])
-    arch_str = str(archs[0]) if archs else ""
-    ident_low = str(identifier or "").strip().lower()
 
-    if (
-        mt in ("qwen4_moe", "qwen4_moe_text", "qwen4")
-        or arch_str == "Qwen4MoeForConditionalGeneration"
-        or any(
-            tag in ident_low
-            for tag in (
-                "qwen4",
-                "qwen4-35b",
-                "qwen4_35b",
-                "cyber-frost-35b",
-                "cyberfrost-35b",
-                "obliteratus/qwen4",
-                "qwen4-35b-a3b",
-            )
-        )
-    ):
-        return {
-            "architecture_family": "qwen4_moe",
-            "architecture": arch_str or "Qwen4MoeForConditionalGeneration",
-            "model_type": mt or "qwen4_moe",
-            "loader_kind": "qwen4_moe_conditional_generation",
-            "loader_class_name": "Qwen4MoeForConditionalGeneration",
-            "is_qwen35_family": False,
-            "is_qwen4_family": True,
-            "vocab_size": int(mod_cfg.get("vocab_size") or 248320),
-            "template_family": "qwen3_chatml",
-            "eos_token_ids": [248046, 248044],
-            "eos_token": "<|im_end|>",
-            "bos_token": None,
-        }
-
-    if mt in ("qwen3_5_moe", "qwen3_5_moe_text") or arch_str == "Qwen3_5MoeForConditionalGeneration" or (
-        ("qwen3.5" in ident_low or "qwen3_5" in ident_low) and ("moe" in ident_low or "35b" in ident_low or "a3b" in ident_low)
-    ):
-        return {
-            "architecture_family": "qwen3_5_moe",
-            "architecture": arch_str or "Qwen3_5MoeForConditionalGeneration",
-            "model_type": mt or "qwen3_5_moe",
-            "loader_kind": "qwen3_5_moe_conditional_generation",
-            "loader_class_name": "Qwen3_5MoeForConditionalGeneration",
-            "is_qwen35_family": True,
-            "vocab_size": int(mod_cfg.get("vocab_size") or 248320),
-            "template_family": "qwen3_chatml",
-            "eos_token_ids": [248046, 248044],
-            "eos_token": "<|im_end|>",
-            "bos_token": None,
-        }
-    if mt in ("qwen3_5", "qwen3_5_text") or arch_str == "Qwen3_5ForConditionalGeneration" or any(
-        tag in ident_low for tag in ("qwen3.5", "qwen3_5", "qwen3.6", "qwen3.8", "qwen3_8", "qwen-9b", "qwen-27b", "qwen3.8-27b")
-    ):
-        return {
-            "architecture_family": "qwen3_5",
-            "architecture": arch_str or "Qwen3_5ForConditionalGeneration",
-            "model_type": mt or "qwen3_5",
-            "loader_kind": "qwen3_5_conditional_generation",
-            "loader_class_name": "Qwen3_5ForConditionalGeneration",
-            "is_qwen35_family": True,
-            "vocab_size": int(mod_cfg.get("vocab_size") or 248320),
-            "template_family": "qwen3_chatml",
-            "eos_token_ids": [248046, 248044],
-            "eos_token": "<|im_end|>",
-            "bos_token": None,
-        }
-    if "deepseek-r1" in ident_low or "r1-distill" in ident_low or ident_low in ("r1-14b", "r1-32b"):
-        return {
-            "architecture_family": "deepseek_r1",
-            "architecture": arch_str or "Qwen2ForCausalLM",
-            "model_type": mt or "qwen2",
-            "loader_kind": "causal_lm",
-            "loader_class_name": "AutoModelForCausalLM",
-            "is_qwen35_family": False,
-            "vocab_size": int(mod_cfg.get("vocab_size") or 152064),
-            "template_family": "deepseek_r1_distill",
-            "eos_token_ids": [151643],
-            "eos_token": "<｜end▁of▁sentence｜>",
-            "bos_token": "<｜begin▁of▁sentence｜>",
-        }
-    if mt == "deepseek_v2" or arch_str == "DeepseekV2ForCausalLM" or "deepseek-v2" in ident_low:
-        return {
-            "architecture_family": "deepseek_v2",
-            "architecture": arch_str or "DeepseekV2ForCausalLM",
-            "model_type": "deepseek_v2",
-            "loader_kind": "causal_lm",
-            "loader_class_name": "AutoModelForCausalLM",
-            "is_qwen35_family": False,
-            "vocab_size": int(mod_cfg.get("vocab_size") or 102400),
-            "template_family": "deepseek_v2_chat",
-            "eos_token_ids": [100001],
-            "eos_token": "<｜end▁of▁sentence｜>",
-            "bos_token": "<｜begin▁of▁sentence｜>",
-        }
-    if mt == "deepseek_v3" or arch_str == "DeepseekV3ForCausalLM" or "deepseek-v3" in ident_low:
-        return {
-            "architecture_family": "deepseek_v3",
-            "architecture": arch_str or "DeepseekV3ForCausalLM",
-            "model_type": "deepseek_v3",
-            "loader_kind": "causal_lm",
-            "loader_class_name": "AutoModelForCausalLM",
-            "is_qwen35_family": False,
-            "vocab_size": int(mod_cfg.get("vocab_size") or 129280),
-            "template_family": "deepseek_v2_chat",
-            "eos_token_ids": [1],
-            "eos_token": "<｜end▁of▁sentence｜>",
-            "bos_token": "<｜begin▁of▁sentence｜>",
-        }
-    if mt == "qwen3_moe" or arch_str == "Qwen3MoeForCausalLM" or ("qwen3" in ident_low and ("moe" in ident_low or "a3b" in ident_low)):
-        return {
-            "architecture_family": "qwen3_moe",
-            "architecture": arch_str or "Qwen3MoeForCausalLM",
-            "model_type": "qwen3_moe",
-            "loader_kind": "causal_lm",
-            "loader_class_name": "AutoModelForCausalLM",
-            "is_qwen35_family": False,
-            "vocab_size": int(mod_cfg.get("vocab_size") or 151936),
-            "template_family": "qwen3_chatml",
-            "eos_token_ids": [151645, 151643],
-            "eos_token": "<|im_end|>",
-            "bos_token": None,
-        }
-    if mt == "qwen3" or arch_str == "Qwen3ForCausalLM" or "qwen3-" in ident_low or "/qwen3" in ident_low:
-        return {
-            "architecture_family": "qwen3",
-            "architecture": arch_str or "Qwen3ForCausalLM",
-            "model_type": "qwen3",
-            "loader_kind": "causal_lm",
-            "loader_class_name": "AutoModelForCausalLM",
-            "is_qwen35_family": False,
-            "vocab_size": int(mod_cfg.get("vocab_size") or 151936),
-            "template_family": "qwen3_chatml",
-            "eos_token_ids": [151645, 151643],
-            "eos_token": "<|im_end|>",
-            "bos_token": None,
-        }
-    if mt in ("qwen2", "qwen2_moe") or arch_str == "Qwen2ForCausalLM" or "qwen2.5" in ident_low or "qwen2-" in ident_low:
-        return {
-            "architecture_family": "qwen2",
-            "architecture": arch_str or "Qwen2ForCausalLM",
-            "model_type": "qwen2",
-            "loader_kind": "causal_lm",
-            "loader_class_name": "AutoModelForCausalLM",
-            "is_qwen35_family": False,
-            "vocab_size": int(mod_cfg.get("vocab_size") or 152064),
-            "template_family": "qwen2_chatml",
-            "eos_token_ids": [151645, 151643],
-            "eos_token": "<|im_end|>",
-            "bos_token": None,
-        }
-    if mt == "llama" or arch_str == "LlamaForCausalLM" or "llama" in ident_low:
-        return {
-            "architecture_family": "llama",
-            "architecture": arch_str or "LlamaForCausalLM",
-            "model_type": "llama",
-            "loader_kind": "causal_lm",
-            "loader_class_name": "AutoModelForCausalLM",
-            "is_qwen35_family": False,
-            "vocab_size": int(mod_cfg.get("vocab_size") or 128256),
-            "template_family": "generic_chat",
-            "eos_token_ids": [128009, 128001],
-            "eos_token": "<|eot_id|>",
-            "bos_token": "<|begin_of_text|>",
-        }
-    if mt == "mistral" or arch_str == "MistralForCausalLM" or "mistral" in ident_low:
-        return {
-            "architecture_family": "mistral",
-            "architecture": arch_str or "MistralForCausalLM",
-            "model_type": "mistral",
-            "loader_kind": "causal_lm",
-            "loader_class_name": "AutoModelForCausalLM",
-            "is_qwen35_family": False,
-            "vocab_size": int(mod_cfg.get("vocab_size") or 32768),
-            "template_family": "generic_chat",
-            "eos_token_ids": [2],
-            "eos_token": "</s>",
-            "bos_token": "<s>",
-        }
-    return {
-        "architecture_family": "causal_lm",
-        "architecture": arch_str or "AutoModelForCausalLM",
-        "model_type": mt or "causal_lm",
-        "loader_kind": "causal_lm",
-        "loader_class_name": "AutoModelForCausalLM",
-        "is_qwen35_family": False,
-        "vocab_size": mod_cfg.get("vocab_size"),
-        "template_family": "generic_chat",
-        "eos_token_ids": [],
-        "eos_token": None,
-        "bos_token": None,
-    }
+def _fallback_classify_family(identifier: str, override: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Backward-compatible wrapper delegating strictly to SSOT `platodoom.catalog.classify_model_family_neutral`."""
+    return classify_model_family(identifier, override)
 
 
 def _get_catalog(config: Optional[Dict[str, Any]] = None) -> Dict[str, Dict[str, Any]]:
-    try:
-        from platodoom.catalog import get_model_catalog
-
-        return get_model_catalog(config)
-    except ImportError:
-        cat = {k: dict(v) for k, v in FALLBACK_MODEL_CATALOG.items()}
-        custom = ((config or {}).get("models") or {}).get("custom") or {}
-        if isinstance(custom, dict):
-            for alias, prof in custom.items():
-                if isinstance(prof, dict):
-                    base_alias = prof.get("base_alias")
-                    if base_alias and str(base_alias) in cat:
-                        merged = dict(cat[str(base_alias)])
-                        merged.update(prof)
-                        merged["alias"] = str(alias)
-                    else:
-                        repo_id = str(prof.get("hf_repo_id") or alias)
-                        fam = _fallback_classify_family(repo_id, prof)
-                        merged = {
-                            "alias": str(alias),
-                            "source": "custom",
-                            "hf_repo_id": repo_id,
-                            "quantized_hf_repo_id": str(prof.get("quantized_hf_repo_id") or repo_id),
-                            "architecture": fam["architecture"],
-                            "model_type": fam["model_type"],
-                            "architecture_family": fam["architecture_family"],
-                            "loader_kind": fam["loader_kind"],
-                            "loader_class_name": fam["loader_class_name"],
-                            "is_qwen35_family": fam["is_qwen35_family"],
-                            "vocab_size": fam["vocab_size"],
-                            "preferred_gpu": "T4",
-                            "compatible_gpus": ["T4", "L4", "A100", "A100-80GB"],
-                            "min_vram_gb": 13.5,
-                            "stop_token_ids": list(fam["eos_token_ids"]),
-                            "precision_by_gpu": {
-                                "T4": "gptq_4bit",
-                                "L4": "gptq_4bit",
-                                "A100": "bfloat16",
-                                "A100-80GB": "bfloat16",
-                            },
-                            "max_model_len": 16384,
-                            "max_num_seqs": 32,
-                            "template_family": fam["template_family"],
-                        }
-                        merged.update(prof)
-                        merged["alias"] = str(alias)
-                    cat[str(alias)] = merged
-        return cat
+    return get_model_catalog(config)
 
 
 def _resolve_model_profile(alias_or_hf_id: str, config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    try:
-        from platodoom.catalog import resolve_model_profile
-
-        return resolve_model_profile(alias_or_hf_id, config)
-    except ImportError:
-        cat = _get_catalog(config)
-        key = str(alias_or_hf_id or "qwen-9b").strip()
-        if key in cat:
-            return dict(cat[key])
-        for prof in cat.values():
-            if prof.get("hf_repo_id") == key or prof.get("quantized_hf_repo_id") == key:
-                return dict(prof)
-        fam = _fallback_classify_family(key)
-        is_q4 = bool(fam.get("is_qwen4_family") or fam.get("architecture_family") == "qwen4_moe")
-        return {
-            "alias": key,
-            "hf_repo_id": key,
-            "quantized_hf_repo_id": key,
-            "architecture": fam["architecture"],
-            "model_type": fam["model_type"],
-            "architecture_family": fam["architecture_family"],
-            "loader_kind": fam["loader_kind"],
-            "loader_class_name": fam["loader_class_name"],
-            "is_qwen35_family": fam["is_qwen35_family"],
-            "is_qwen4_family": is_q4,
-            "vocab_size": fam["vocab_size"],
-            "preferred_gpu": "H100" if is_q4 else "T4",
-            "compatible_gpus": ["G4", "H100", "A100-80GB"] if is_q4 else ["T4", "L4", "A100", "A100-80GB"],
-            "min_vram_gb": 40.5 if is_q4 else 13.5,
-            "stop_token_ids": list(fam["eos_token_ids"]),
-            "precision_by_gpu": (
-                {"G4": "fp8", "H100": "fp8", "A100-80GB": "fp8"}
-                if is_q4
-                else {"T4": "gptq_4bit", "L4": "gptq_4bit", "A100": "bfloat16", "A100-80GB": "bfloat16"}
-            ),
-            "max_model_len": 1048576 if is_q4 else 16384,
-            "max_model_len_a100": 1048576 if is_q4 else None,
-            "max_num_seqs": 32,
-            "template_family": fam["template_family"],
-            "vision_capable": is_q4,
-            "supports_vision": is_q4,
-            "description": f"Custom model checkpoint ({key})",
-        }
+    return resolve_model_profile(alias_or_hf_id, config)
 
 
 def _verify_vram_compatibility(
     model_alias: str,
     available_vram_gb: float,
     config: Optional[Dict[str, Any]] = None,
+    *,
+    active_gpu_tier: Optional[str] = None,
+    engine_preference: Optional[str] = None,
+    gguf_repo_id: Optional[str] = None,
+    gguf_file: Optional[str] = None,
+    host_ram_avail_gib: Optional[float] = None,
+    disk_free_gib: Optional[float] = None,
+    enable_vision: bool = False,
 ) -> Dict[str, Any]:
-    try:
-        from platodoom.catalog import verify_vram_compatibility
-
-        return verify_vram_compatibility(model_alias, available_vram_gb, config)
-    except ImportError:
-        prof = _resolve_model_profile(model_alias, config)
-        req_vram = float(prof.get("min_vram_gb", 13.5))
-        avail = float(available_vram_gb)
-        compatible = avail >= req_vram
-        fallback_alias: Optional[str] = None
-        if not compatible:
-            fallback_alias = "r1-14b" if avail >= 20.0 else "qwen-9b"
-        gpu_bucket = (
-            "G4"
-            if avail >= 88.0
-            else ("A100-80GB" if avail >= 70.0 else ("A100" if avail >= 36.0 else ("L4" if avail >= 20.0 else "T4")))
-        )
-        prec_map = prof.get("default_precision_by_gpu") or prof.get("precision_by_gpu") or {}
-        selected_precision = str(prec_map.get(gpu_bucket) or next(iter(prec_map.values()), "Q4"))
-        diag = (
-            f"Model '{model_alias}' fits available VRAM ({avail:.1f} GB >= {req_vram:.1f} GB) using {selected_precision}."
-            if compatible
-            else (
-                f"Model '{model_alias}' requires >= {req_vram:.1f} GB VRAM ({prof.get('preferred_gpu', 'A100')}), "
-                f"but only {avail:.1f} GB is available. Recommended fallback: '{fallback_alias}' or upgrade GPU tier to {prof.get('preferred_gpu', 'A100')}."
-            )
-        )
-        return {
-            "compatible": compatible,
-            "requested_alias": model_alias,
-            "available_vram_gb": avail,
-            "required_min_vram_gb": req_vram,
-            "preferred_gpu": prof.get("preferred_gpu", "T4"),
-            "selected_precision": selected_precision,
-            "fallback_alias": fallback_alias,
-            "diagnostic": diag,
-        }
+    return verify_vram_compatibility(
+        model_alias,
+        available_vram_gb,
+        config,
+        active_gpu_tier=active_gpu_tier,
+        engine_preference=engine_preference,
+        gguf_repo_id=gguf_repo_id,
+        gguf_file=gguf_file,
+        host_ram_avail_gib=host_ram_avail_gib,
+        disk_free_gib=disk_free_gib,
+        enable_vision=enable_vision,
+    )
 
 
 def _introspect_model_protocol(hf_repo_id_or_alias: str, config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    try:
-        from platodoom.catalog import introspect_model_protocol
-
-        return introspect_model_protocol(hf_repo_id_or_alias, config=config)
-    except ImportError:
-        prof = _resolve_model_profile(hf_repo_id_or_alias, config)
-        fam_info = _fallback_classify_family(
-            str(prof.get("hf_repo_id") or hf_repo_id_or_alias),
-            prof,
-        )
-        fam = str(prof.get("template_family") or fam_info["template_family"])
-        if fam == "deepseek_r1_distill":
-            return {
-                "model_id": prof.get("hf_repo_id", hf_repo_id_or_alias),
-                "architecture": fam_info["architecture"],
-                "model_type": fam_info["model_type"],
-                "architecture_family": fam_info["architecture_family"],
-                "loader_kind": fam_info["loader_kind"],
-                "loader_class_name": fam_info["loader_class_name"],
-                "is_qwen35_family": False,
-                "vocab_size": fam_info["vocab_size"],
-                "template_family": "deepseek_r1_distill",
-                "native_jinja_tools": False,
-                "requires_dict_tool_arguments": False,
-                "serialize_tools_in_system_prompt": True,
-                "serialize_tool_role_as_user_xml": True,
-                "supports_enable_thinking_kwarg": False,
-                "forces_think_prefix": True,
-                "emitted_tool_formats": ["qwen_json_tool_call", "deepseek_native_tool_call"],
-                "bos_token": fam_info["bos_token"] or "<｜begin▁of▁sentence｜>",
-                "eos_token": fam_info["eos_token"] or "<｜end▁of▁sentence｜>",
-                "eos_token_ids": list(prof.get("stop_token_ids") or fam_info["eos_token_ids"]),
-                "recommended_sampling": {"temperature": 0.6, "top_p": 0.95, "do_sample": True},
-            }
-        is_qwen_chatml = fam in ("qwen3_chatml", "qwen2_chatml")
-        return {
-            "model_id": prof.get("hf_repo_id", hf_repo_id_or_alias),
-            "architecture": prof.get("architecture") or fam_info["architecture"],
-            "model_type": prof.get("model_type") or fam_info["model_type"],
-            "architecture_family": fam_info["architecture_family"],
-            "loader_kind": fam_info["loader_kind"],
-            "loader_class_name": fam_info["loader_class_name"],
-            "is_qwen35_family": bool(fam_info["is_qwen35_family"]),
-            "is_qwen4_family": bool(fam_info.get("is_qwen4_family", False)),
-            "vocab_size": fam_info["vocab_size"],
-            "template_family": fam,
-            "native_jinja_tools": is_qwen_chatml,
-            "requires_dict_tool_arguments": False,
-            "serialize_tools_in_system_prompt": not is_qwen_chatml,
-            "serialize_tool_role_as_user_xml": not is_qwen_chatml,
-            "supports_enable_thinking_kwarg": fam == "qwen3_chatml",
-            "forces_think_prefix": False,
-            "emitted_tool_formats": (
-                ["qwen3_xml_function", "qwen_json_tool_call", "openai_tool_calls"]
-                if is_qwen_chatml
-                else ["qwen_json_tool_call", "openai_tool_calls"]
-            ),
-            "bos_token": fam_info["bos_token"],
-            "eos_token": fam_info["eos_token"],
-            "eos_token_ids": list(prof.get("stop_token_ids") if prof.get("stop_token_ids") is not None else fam_info["eos_token_ids"]),
-            "recommended_sampling": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
-        }
+    return introspect_model_protocol(hf_repo_id_or_alias, config=config)
 
 
 def _normalize_openai_http_tool_calls(
@@ -916,140 +244,57 @@ def _compile_model_chat_messages(
     output_format: str = "openai_http",
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     try:
-        from platodoom.catalog import compile_model_chat_messages
-
-        try:
-            comp_msgs, comp_kwargs = compile_model_chat_messages(
-                messages=messages,
-                tools=tools,
-                protocol_profile=protocol_profile,
-                enable_thinking=enable_thinking,
-                output_format=output_format,
-            )
-        except TypeError:
-            comp_msgs, comp_kwargs = compile_model_chat_messages(
-                messages=messages,
-                tools=tools,
-                protocol_profile=protocol_profile,
-                enable_thinking=enable_thinking,
-            )
-        comp_kwargs = dict(comp_kwargs)
-        if "enable_thinking" in comp_kwargs:
-            et_val = comp_kwargs.pop("enable_thinking")
-            if et_val is not None:
-                ctk = dict(comp_kwargs.get("chat_template_kwargs") or {})
-                ctk.setdefault("enable_thinking", bool(et_val))
-                comp_kwargs["chat_template_kwargs"] = ctk
-        return _normalize_openai_http_tool_calls(comp_msgs, output_format=output_format), comp_kwargs
-    except ImportError:
-        fam = protocol_profile.get("template_family", "qwen3_chatml")
-        cleaned: List[Dict[str, Any]] = []
-        for m in messages:
-            msg = dict(m)
-            if msg.get("role") == "assistant" and isinstance(msg.get("content"), str) and "<think>" in msg["content"]:
-                msg["content"] = THINK_TAG_RE.sub("", msg["content"]).strip()
-            cleaned.append(msg)
-
-        if fam == "deepseek_r1_distill":
-            out_msgs: List[Dict[str, Any]] = []
-            tools_xml = ""
-            if tools:
-                tool_lines = [json.dumps(t.get("function", t), ensure_ascii=False) for t in tools]
-                tools_xml = (
-                    "\n\n# Tools\nYou may call one or more functions to assist with the user query.\n"
-                    "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
-                    + "\n".join(tool_lines)
-                    + "\n</tools>\n"
-                    'For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n'
-                    '<tool_call>\n{"name": "<function-name>", "arguments": <args-json-object>}\n</tool_call>'
-                )
-            injected_tools = False
-            for msg in cleaned:
-                role = msg.get("role")
-                if role == "system" and not injected_tools:
-                    out_msgs.append({"role": "system", "content": str(msg.get("content", "")) + tools_xml})
-                    injected_tools = True
-                elif role == "assistant" and msg.get("tool_calls"):
-                    tc_blocks = []
-                    for tc in msg["tool_calls"]:
-                        fn = tc.get("function") or {}
-                        name = fn.get("name") or tc.get("name")
-                        args_val = fn.get("arguments", tc.get("arguments", {}))
-                        if isinstance(args_val, str):
-                            try:
-                                args_val = json.loads(args_val)
-                            except Exception:
-                                args_val = {}
-                        tc_blocks.append(f'<tool_call>\n{json.dumps({"name": name, "arguments": args_val})}\n</tool_call>')
-                    base_c = str(msg.get("content") or "").strip()
-                    combined_c = (base_c + "\n" + "\n".join(tc_blocks)).strip()
-                    out_msgs.append({"role": "assistant", "content": combined_c})
-                elif role == "tool":
-                    wrapped = f"<tool_response>\n{msg.get('content', '')}\n</tool_response>"
-                    if out_msgs and out_msgs[-1].get("role") == "user" and "<tool_response>" in str(out_msgs[-1].get("content", "")):
-                        out_msgs[-1]["content"] = str(out_msgs[-1]["content"]) + "\n" + wrapped
-                    else:
-                        out_msgs.append({"role": "user", "content": wrapped})
-                else:
-                    out_msgs.append(msg)
-            if tools_xml and not injected_tools:
-                if out_msgs and out_msgs[0].get("role") == "user":
-                    out_msgs[0]["content"] = tools_xml.lstrip() + "\n\n" + str(out_msgs[0].get("content", ""))
-                else:
-                    out_msgs.insert(0, {"role": "system", "content": tools_xml.lstrip()})
-            r1_stops = list(protocol_profile.get("eos_token_ids") or [])
-            return out_msgs, {"temperature": 0.6, "top_p": 0.95, "do_sample": True, "stop_token_ids": r1_stops}
-
-        if output_format == "openai_http":
-            cleaned = _normalize_openai_http_tool_calls(cleaned, output_format="openai_http")
-        else:
-            for msg in cleaned:
-                if msg.get("role") == "assistant" and isinstance(msg.get("tool_calls"), list):
-                    norm_tcs = []
-                    for tc in msg["tool_calls"]:
-                        tc_copy = dict(tc)
-                        fn = dict(tc_copy.get("function") or {})
-                        raw_a = fn.get("arguments", tc_copy.get("arguments", {}))
-                        if isinstance(raw_a, str):
-                            try:
-                                raw_a = json.loads(raw_a) if raw_a.strip() else {}
-                            except Exception:
-                                raw_a = {}
-                        fn["arguments"] = raw_a
-                        tc_copy["function"] = fn
-                        tc_copy["arguments"] = raw_a
-                        norm_tcs.append(tc_copy)
-                    msg["tool_calls"] = norm_tcs
-        req_kwargs: Dict[str, Any] = {
-            "temperature": 0.6 if enable_thinking else 0.0,
-            "top_p": 0.95,
-            "chat_template_kwargs": {"enable_thinking": bool(enable_thinking)},
-        }
-        return cleaned, req_kwargs
+        comp_msgs, comp_kwargs = compile_model_chat_messages(
+            messages=messages,
+            tools=tools,
+            protocol_profile=protocol_profile,
+            enable_thinking=enable_thinking,
+            output_format=output_format,
+        )
+    except TypeError:
+        comp_msgs, comp_kwargs = compile_model_chat_messages(
+            messages=messages,
+            tools=tools,
+            protocol_profile=protocol_profile,
+            enable_thinking=enable_thinking,
+        )
+    comp_kwargs = dict(comp_kwargs)
+    if "enable_thinking" in comp_kwargs:
+        et_val = comp_kwargs.pop("enable_thinking")
+        if et_val is not None:
+            ctk = dict(comp_kwargs.get("chat_template_kwargs") or {})
+            ctk.setdefault("enable_thinking", bool(et_val))
+            comp_kwargs["chat_template_kwargs"] = ctk
+    return _normalize_openai_http_tool_calls(comp_msgs, output_format=output_format), comp_kwargs
 
 
-def _resolve_effective_max_model_len(profile: Mapping[str, Any], gpu_tier: str) -> int:
-    tier_norm = str(gpu_tier or "").strip().upper()
-    if tier_norm in ("A100", "A100-80GB", "H100", "G4") and profile.get("max_model_len_a100"):
-        return int(profile["max_model_len_a100"])
-    if profile.get("max_model_len"):
-        return int(profile["max_model_len"])
+def _resolve_effective_max_model_len(
+    profile: Mapping[str, Any],
+    gpu_tier: Optional[str] = None,
+    *,
+    explicit_max_model_len: Optional[int] = None,
+) -> int:
+    """
+    Returns an informational local context window for conversation compaction before live `/v1/models`
+    telemetry arrives, never imposing a GPU-tier clamp. Outbound engine launch/switch requests pass
+    `max_model_len` ONLY when explicitly requested by the operator (`explicit_max_model_len`).
+    """
+    _ = gpu_tier
+    if explicit_max_model_len is not None and int(explicit_max_model_len) > 0:
+        return int(explicit_max_model_len)
+    for key in ("native_max_position_embeddings", "max_model_len"):
+        raw = profile.get(key)
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and int(raw) > 0:
+            return int(raw)
     mt = str(profile.get("model_type") or "").strip().lower()
     arch = str(profile.get("architecture") or "").strip()
     if mt in ("qwen4_moe", "qwen4_moe_text") or arch == "Qwen4MoeForConditionalGeneration":
         return 1048576
-    return 16384
+    return 32768
 
 
 def _session_is_vision_capable(model_alias: str, config: Optional[Dict[str, Any]] = None) -> bool:
-    try:
-        from platodoom.catalog import is_vision_capable_model
-
-        return bool(is_vision_capable_model(model_alias, config=config))
-    except ImportError:
-        from platodoom.repl import _is_vision_capable_model
-
-        return bool(_is_vision_capable_model(model_alias, config=config))
+    return bool(is_vision_capable_model(model_alias, config=config))
 
 
 def _extract_probe_model_vision_and_context(
@@ -1058,7 +303,7 @@ def _extract_probe_model_vision_and_context(
     record: Optional[Mapping[str, Any]] = None,
     target_model: Optional[str] = None,
 ) -> Tuple[Optional[bool], Optional[int]]:
-    """Extracts live `(vision_enabled, max_model_len)` from `/v1/models` probe `model_details` and registry record."""
+    """Extracts live `(vision_enabled, active_context_length)` from `/v1/models` & `/health` probe metadata."""
     vision_val: Optional[bool] = None
     ctx_val: Optional[int] = None
 
@@ -1090,7 +335,7 @@ def _extract_probe_model_vision_and_context(
                 vision_val = "image" in [str(m).strip().lower() for m in in_mods]
             elif str(matched_rec.get("modality") or "").strip().lower() in ("multimodal", "vision", "vlm"):
                 vision_val = True
-        for len_key in ("max_model_len", "context_length", "contextWindow"):
+        for len_key in ("active_context_length", "max_model_len", "context_length", "contextWindow"):
             raw_len = matched_rec.get(len_key)
             if isinstance(raw_len, (int, float)) and not isinstance(raw_len, bool) and int(raw_len) > 0:
                 ctx_val = int(raw_len)
@@ -1100,9 +345,11 @@ def _extract_probe_model_vision_and_context(
         if vision_val is None and isinstance(probe.get("vision"), bool):
             vision_val = bool(probe["vision"])
         if ctx_val is None:
-            raw_p_len = probe.get("max_model_len")
-            if isinstance(raw_p_len, (int, float)) and not isinstance(raw_p_len, bool) and int(raw_p_len) > 0:
-                ctx_val = int(raw_p_len)
+            for len_key in ("active_context_length", "max_model_len"):
+                raw_p_len = probe.get(len_key)
+                if isinstance(raw_p_len, (int, float)) and not isinstance(raw_p_len, bool) and int(raw_p_len) > 0:
+                    ctx_val = int(raw_p_len)
+                    break
 
     if isinstance(record, Mapping):
         if vision_val is None:
@@ -1115,23 +362,17 @@ def _extract_probe_model_vision_and_context(
                 if isinstance(rec_mods, (list, tuple)) and len(rec_mods) > 0:
                     vision_val = "image" in [str(m).strip().lower() for m in rec_mods]
         if ctx_val is None:
-            raw_r_len = record.get("max_model_len")
-            if isinstance(raw_r_len, (int, float)) and not isinstance(raw_r_len, bool) and int(raw_r_len) > 0:
-                ctx_val = int(raw_r_len)
+            for len_key in ("active_context_length", "max_model_len"):
+                raw_r_len = record.get(len_key)
+                if isinstance(raw_r_len, (int, float)) and not isinstance(raw_r_len, bool) and int(raw_r_len) > 0:
+                    ctx_val = int(raw_r_len)
+                    break
 
     return vision_val, ctx_val
 
 
-def _compact_messages(messages: List[Dict[str, Any]], max_model_len: int = 16384, threshold_ratio: float = 0.80) -> List[Dict[str, Any]]:
-    try:
-        from platodoom.catalog import compact_conversation_messages
-
-        return compact_conversation_messages(messages, max_model_len=max_model_len, threshold_ratio=threshold_ratio)
-    except ImportError:
-        from scripts.qwen_worktree_agent import compact_messages_for_16k_window
-
-        reserve = max(1024, int(max_model_len * (1.0 - threshold_ratio)))
-        return compact_messages_for_16k_window(messages, max_model_len=max_model_len, reserve_completion_tokens=reserve)
+def _compact_messages(messages: List[Dict[str, Any]], max_model_len: int = 32768, threshold_ratio: float = 0.80) -> List[Dict[str, Any]]:
+    return compact_conversation_messages(messages, max_model_len=max_model_len, threshold_ratio=threshold_ratio)
 
 
 def _discover_capabilities(
@@ -1884,6 +1125,10 @@ class PlatoSession:
         force_switch: bool = False,
         consumer_type: Optional[str] = None,
         enable_vision: Optional[bool] = None,
+        engine_preference: Optional[str] = None,
+        gguf_repo_id: Optional[str] = None,
+        gguf_file: Optional[str] = None,
+        max_model_len: Optional[int] = None,
         **kwargs: Any,
     ) -> None:
         self._explicit_env: bool = env is not None
@@ -1997,6 +1242,36 @@ class PlatoSession:
             bool(enable_vision) if enable_vision is not None else None
         )
         self.warm_vision_enabled: Optional[bool] = None
+        raw_eng = (
+            engine_preference
+            or self.env.get("PLATODOOM_ENGINE")
+            or self.config.get("default_engine")
+            or "auto"
+        )
+        self.engine_preference: str = normalize_engine_preference(raw_eng)
+        raw_gguf_repo = gguf_repo_id or self.env.get("PLATODOOM_GGUF_REPO") or self.config.get("gguf_repo_id")
+        self.gguf_repo_id: Optional[str] = str(raw_gguf_repo).strip() if (raw_gguf_repo and str(raw_gguf_repo).strip()) else None
+        raw_gguf_file = gguf_file or self.env.get("PLATODOOM_GGUF_FILE") or self.config.get("gguf_file")
+        self.gguf_file: Optional[str] = str(raw_gguf_file).strip() if (raw_gguf_file and str(raw_gguf_file).strip()) else None
+        raw_explicit_ctx = (
+            max_model_len
+            if max_model_len is not None
+            else (self.env.get("PLATODOOM_MAX_MODEL_LEN") or self.config.get("max_model_len"))
+        )
+        self.explicit_max_model_len: Optional[int] = None
+        if raw_explicit_ctx is not None and str(raw_explicit_ctx).strip():
+            parsed_ctx = int(str(raw_explicit_ctx).strip())
+            if parsed_ctx > 0:
+                self.explicit_max_model_len = parsed_ctx
+        self.active_engine: Optional[str] = None
+        self.checkpoint_id: Optional[str] = None
+        self.memory_placement: Optional[str] = None
+        self.accelerator_name: Optional[str] = None
+        self.compute_capability: Optional[str] = None
+        self.vram_free_gib: Optional[float] = None
+        self.host_ram_total_gib: Optional[float] = None
+        self.host_ram_available_gib: Optional[float] = None
+        self.active_context_length: Optional[int] = None
         self._consumer_type: str = str(
             consumer_type
             or (
@@ -2054,13 +1329,16 @@ class PlatoSession:
         ).strip()
         if preferred_gpu_raw.lower() == "auto":
             preferred_gpu_raw = str(self.model_profile.get("preferred_gpu") or "T4")
-        norm_gpu_tier, default_vram, mem_type, tier_max_seqs = _resolve_hardware_tier_info(preferred_gpu_raw)
+        norm_gpu_tier, default_vram, mem_type, _ = _resolve_hardware_tier_info(preferred_gpu_raw)
         self.gpu_tier: str = norm_gpu_tier
         self.memory_type: str = mem_type
         self.vram_total_gb: float = float(vram_total_gb) if vram_total_gb is not None else default_vram
-        self.max_model_len: int = _resolve_effective_max_model_len(self.model_profile, self.gpu_tier)
-        prof_seqs = int(self.model_profile.get("max_num_seqs", tier_max_seqs))
-        self.max_num_seqs: int = max(int(tier_max_seqs), prof_seqs) if not self.gpu_tier.lower().startswith("v") else prof_seqs
+        self.max_model_len: int = _resolve_effective_max_model_len(
+            self.model_profile,
+            self.gpu_tier,
+            explicit_max_model_len=self.explicit_max_model_len,
+        )
+        self.max_num_seqs: Optional[int] = None
         self.daemon_pid: Optional[int] = None
         if self.endpoint_url:
             explicit_role = str(kwargs.get("gpu_role") or "").strip().lower() or None
@@ -2301,10 +1579,22 @@ class PlatoSession:
             "gpu_tier": self.gpu_tier,
             "memory_type": getattr(self, "memory_type", "VRAM"),
             "vram_total_gb": self.vram_total_gb,
+            "vram_free_gib": getattr(self, "vram_free_gib", None),
+            "host_ram_total_gib": getattr(self, "host_ram_total_gib", None),
+            "host_ram_available_gib": getattr(self, "host_ram_available_gib", None),
+            "accelerator_name": getattr(self, "accelerator_name", None),
+            "compute_capability": getattr(self, "compute_capability", None),
+            "engine_preference": getattr(self, "engine_preference", "auto"),
+            "active_engine": getattr(self, "active_engine", None),
+            "checkpoint_id": getattr(self, "checkpoint_id", None),
+            "memory_placement": getattr(self, "memory_placement", None),
+            "gguf_repo_id": getattr(self, "gguf_repo_id", None),
+            "gguf_file": getattr(self, "gguf_file", None),
+            "explicit_max_model_len": getattr(self, "explicit_max_model_len", None),
+            "active_context_length": getattr(self, "active_context_length", None),
             "stack_preset": getattr(self, "stack_preset", None),
             "active_stack": getattr(self, "active_stack", None),
             "max_model_len": self.max_model_len,
-            "max_num_seqs": self.max_num_seqs,
             "enable_vision": self.enable_vision,
             "warm_vision_enabled": self.warm_vision_enabled,
             "gpu_role": self.gpu_role,
@@ -2830,6 +2120,96 @@ class PlatoSession:
         except Exception:
             pass
 
+    def _ingest_live_telemetry(self, payload: Optional[Mapping[str, Any]]) -> None:
+        """Ingests authoritative live `/health`, `/v1/models`, or switch/provision telemetry without guessing."""
+        if not isinstance(payload, Mapping):
+            return
+        raw_eng = payload.get("engine") or payload.get("backend")
+        if isinstance(raw_eng, str) and raw_eng.strip():
+            self.active_engine = raw_eng.strip()
+        raw_ckpt = payload.get("checkpoint_id")
+        if isinstance(raw_ckpt, str) and raw_ckpt.strip():
+            self.checkpoint_id = raw_ckpt.strip()
+        raw_place = payload.get("memory_placement")
+        if isinstance(raw_place, str) and raw_place.strip():
+            self.memory_placement = raw_place.strip()
+        raw_accel = payload.get("accelerator_name")
+        if isinstance(raw_accel, str) and raw_accel.strip():
+            self.accelerator_name = raw_accel.strip()
+        raw_cc = payload.get("compute_capability")
+        if isinstance(raw_cc, str) and raw_cc.strip():
+            self.compute_capability = raw_cc.strip()
+        raw_tier = payload.get("gpu_tier") or payload.get("gpu_type") or payload.get("colab_gpu_type")
+        if isinstance(raw_tier, str) and raw_tier.strip():
+            try:
+                norm_t, _, mem_t, _ = _resolve_hardware_tier_info(raw_tier.strip())
+                self.gpu_tier = norm_t
+                self.memory_type = mem_t
+            except ValueError:
+                pass
+        for vkey in ("vram_total_gib", "vram_total_gb", "total_vram_gb"):
+            val = payload.get(vkey)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and float(val) > 0:
+                self.vram_total_gb = float(val)
+                break
+        if isinstance(payload.get("vram_free_gib"), (int, float)) and not isinstance(payload.get("vram_free_gib"), bool):
+            self.vram_free_gib = float(payload["vram_free_gib"])
+        if isinstance(payload.get("host_ram_total_gib"), (int, float)) and not isinstance(payload.get("host_ram_total_gib"), bool):
+            self.host_ram_total_gib = float(payload["host_ram_total_gib"])
+        if isinstance(payload.get("host_ram_available_gib"), (int, float)) and not isinstance(payload.get("host_ram_available_gib"), bool):
+            self.host_ram_available_gib = float(payload["host_ram_available_gib"])
+        for ckey in ("active_context_length", "max_model_len"):
+            cval = payload.get(ckey)
+            if isinstance(cval, (int, float)) and not isinstance(cval, bool) and int(cval) > 0:
+                self.active_context_length = int(cval)
+                self.max_model_len = int(cval)
+                break
+        if isinstance(payload.get("vision"), bool):
+            self.warm_vision_enabled = bool(payload["vision"])
+
+    def _request_remote_colab_shutdown(
+        self,
+        endpoint_url: str,
+        *,
+        reason: str,
+        timeout_sec: float = 6.0,
+    ) -> Dict[str, Any]:
+        """Issues authenticated `POST <origin>/v1/internal/shutdown` to stop serving and unassign Colab runtime."""
+        norm_ep = normalize_colab_endpoint_url(endpoint_url)
+        if not norm_ep:
+            return {"ok": False, "attempted": False, "error": "empty endpoint_url"}
+        origin = norm_ep[:-3] if norm_ep.endswith("/v1") else norm_ep
+        shutdown_url = f"{origin}/v1/internal/shutdown"
+        headers: Dict[str, str] = {
+            "Content-Type": "application/json",
+            "User-Agent": "Platodoom-Session-Shutdown/1.0",
+        }
+        tok = str(self.bearer_token or "").strip()
+        if tok and tok != "EMPTY":
+            headers["Authorization"] = f"Bearer {tok}"
+        body = json.dumps({"unassign_runtime": True, "reason": str(reason or "operator shutdown")}).encode("utf-8")
+        req = urllib.request.Request(shutdown_url, data=body, headers=headers, method="POST")
+        try:
+            with _open_session_http_request(req, timeout=min(6.0, max(1.0, float(timeout_sec)))) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                try:
+                    parsed = json.loads(raw) if raw.strip() else {}
+                except Exception:
+                    parsed = {"raw": raw}
+                return {
+                    "ok": True,
+                    "attempted": True,
+                    "url": shutdown_url,
+                    "response": parsed,
+                }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "attempted": True,
+                "url": shutdown_url,
+                "error": str(exc),
+            }
+
     def _adopt_warm_endpoint_record(
         self,
         record: Dict[str, Any],
@@ -2943,6 +2323,9 @@ class PlatoSession:
         )
         if probe_max_len is not None and probe_max_len > 0:
             self.max_model_len = probe_max_len
+            self.active_context_length = probe_max_len
+        self._ingest_live_telemetry(record)
+        self._ingest_live_telemetry(probe)
 
         if acquire:
             acq = acquire_lease(
@@ -3255,6 +2638,8 @@ class PlatoSession:
                     self.warm_vision_enabled = probe_vision
                 if probe_max_len is not None and probe_max_len > 0:
                     self.max_model_len = probe_max_len
+                    self.active_context_length = probe_max_len
+                self._ingest_live_telemetry(probe)
                 if self.enable_vision is True and self.warm_vision_enabled is False:
                     raise WarmVisionMismatchError(
                         f"Vision mode was explicitly requested (--vision), but warm GPU endpoint {self.endpoint_url} "
@@ -3346,7 +2731,9 @@ class PlatoSession:
             "model_alias": self.active_model,
             "bearer_token": self.bearer_token,
             "gpu_override": self.gpu_tier,
-            "max_parallel_agents": max(4, sum(self.model_agent_counts.values()) if self.model_agent_counts else 4),
+            "max_parallel_agents": (
+                sum(self.model_agent_counts.values()) if self.model_agent_counts else None
+            ),
             "storage_uri": self.storage_uri,
             "stack_preset": self.stack_preset,
             "stack_models": (
@@ -3363,6 +2750,10 @@ class PlatoSession:
             "allow_cross_registry_warm": not self._new_gpu,
             "consumer_type": self._consumer_type,
             "enable_vision": self.enable_vision,
+            "engine_preference": self.engine_preference,
+            "gguf_repo_id": self.gguf_repo_id,
+            "gguf_file": self.gguf_file,
+            "max_model_len": self.explicit_max_model_len,
         }
         try:
             sig = inspect.signature(ensure_colab_serving_endpoint)
@@ -3395,8 +2786,7 @@ class PlatoSession:
             self.warm_vision_enabled = bool(rec["vision"])
         elif self.enable_vision is not None:
             self.warm_vision_enabled = bool(self.enable_vision)
-        if isinstance(rec.get("max_model_len"), (int, float)) and not isinstance(rec.get("max_model_len"), bool) and int(rec["max_model_len"]) > 0:
-            self.max_model_len = int(rec["max_model_len"])
+        self._ingest_live_telemetry(rec)
         if self.enable_vision is True and self.warm_vision_enabled is False:
             raise WarmVisionMismatchError(
                 f"Vision mode was explicitly requested (--vision), but endpoint {self.endpoint_url} "
@@ -3469,15 +2859,40 @@ class PlatoSession:
         base_url: str,
         target_alias: str,
         deadline: float,
+        bearer_token: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Polls /health and /models when a tunnel proxy (e.g. HTTP 524) times out during multi-GB checkpoint loading."""
+        """Polls `/v1/internal/switch-status` (falling back to `/health` + `/v1/models`) during async or tunnel-timeout model switches."""
         server_root_url = base_url[:-3] if base_url.endswith("/v1") else base_url
+        status_url = f"{server_root_url}/v1/internal/switch-status"
         health_url = f"{server_root_url}/health"
+        tok = str(bearer_token or self.bearer_token or "").strip()
         headers = {
-            "Authorization": f"Bearer {self.bearer_token}",
+            "Authorization": f"Bearer {tok}",
+            "ngrok-skip-browser-warning": "true",
             "User-Agent": "Platodoom-Session-Switch/1.0",
         }
         while time.perf_counter() < deadline:
+            try:
+                sreq = urllib.request.Request(status_url, headers=headers, method="GET")
+                with _open_session_http_request(sreq, timeout=8.0) as sresp:
+                    sdata = json.loads(sresp.read().decode("utf-8"))
+                    if isinstance(sdata, dict):
+                        j_status = str(sdata.get("status") or "").lower()
+                        if j_status == "succeeded" and isinstance(sdata.get("result"), dict):
+                            return dict(sdata["result"])
+                        if j_status == "failed":
+                            res_err = sdata.get("result") if isinstance(sdata.get("result"), dict) else {}
+                            return {
+                                "ok": False,
+                                **res_err,
+                                "http_status": int(res_err.get("http_status") or sdata.get("http_status") or 500),
+                            }
+                        if j_status == "running":
+                            time.sleep(min(3.0, max(0.1, deadline - time.perf_counter())))
+                            continue
+            except Exception:
+                pass
+
             status_str = ""
             last_err = None
             try:
@@ -3501,11 +2916,11 @@ class PlatoSession:
             if status_str != "switching":
                 probe = probe_colab_qwen_endpoint(
                     base_url,
-                    api_key=self.bearer_token,
+                    api_key=tok,
                     timeout_sec=5.0,
                     verify_inference=False,
                     expected_model=target_alias,
-                    bearer_token=self.bearer_token,
+                    bearer_token=tok,
                 )
                 if probe.get("online"):
                     return {"ok": True, "active_model": target_alias, "recovered_after_proxy_timeout": True}
@@ -3521,8 +2936,8 @@ class PlatoSession:
     ) -> Dict[str, Any]:
         """
         Configures Solo (`x = 1`) or Co-Resident Multi-Model Stack (`x = 2..3`) preset on `self.gpu_tier`.
-        Validates physical VRAM/HBM (`free_kv_gb >= 4.0`) before mutating state and loads all active (`n_i > 0`)
-        stack models onto the bound serving endpoint when connected while leaving `n_i == 0` models unloaded.
+        Validates coarse declarative VRAM capacity (`sum(gpu_weights_gib) < usable_vram_gib`) before mutating state
+        and loads all active (`n_i > 0`) stack models onto the bound serving endpoint while leaving `n_i == 0` models unloaded.
         """
         from platodoom.catalog import resolve_hardware_stack
 
@@ -3634,8 +3049,9 @@ class PlatoSession:
             "models": stack_models,
             "resident_models": list(self.resident_models),
             "inactive_unloaded_models": [],
-            "total_weights_gb": resolved_stack.get("total_weights_gb"),
-            "free_kv_gb": resolved_stack.get("free_kv_gb"),
+            "total_weights_gb": resolved_stack.get("total_weights_gib", resolved_stack.get("total_weights_gb")),
+            "total_weights_gib": resolved_stack.get("total_weights_gib", resolved_stack.get("total_weights_gb")),
+            "remaining_vram_gib": resolved_stack.get("remaining_vram_gib"),
             "remote_load": remote_resp,
         }
 
@@ -3733,7 +3149,6 @@ class PlatoSession:
         self.memory_type = mem_t
         if not self.endpoint_url:
             self.vram_total_gb = nom_vram
-        self.max_num_seqs = max(tier_seqs, int(alloc.get("max_parallel_agents_per_model") or 0), 1)
         self.stack_preset = stack_preset or "multi_model_agents"
         self.active_stack = {
             "hardware_tier": norm_t,
@@ -3747,8 +3162,9 @@ class PlatoSession:
             "all_models": list(alloc["all_models"]),
             "agent_counts": dict(alloc["agent_counts"]),
             "vram_allocated_by_model": dict(alloc["vram_allocated_by_model"]),
-            "total_weights_gb": float(alloc["total_weights_gb"]),
-            "free_kv_gb": float(alloc["free_kv_gb"]),
+            "total_weights_gb": float(alloc.get("total_weights_gib", alloc.get("total_weights_gb", 0.0))),
+            "total_weights_gib": float(alloc.get("total_weights_gib", alloc.get("total_weights_gb", 0.0))),
+            "remaining_vram_gib": float(alloc.get("remaining_vram_gib", 0.0)),
         }
         self.resident_models = loaded_aliases
         self.inactive_models = inactive_aliases
@@ -3826,14 +3242,18 @@ class PlatoSession:
         *,
         force_switch: Optional[bool] = None,
         enable_vision: Optional[bool] = None,
+        engine_preference: Optional[str] = None,
+        gguf_repo_id: Optional[str] = None,
+        gguf_file: Optional[str] = None,
+        max_model_len: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
         Switches the active model mid-session (`/model <alias>`, FR-2.1.4, FR-3.2, AC-4)
         while preserving 100% of `self.messages`, workspace state, and tool trajectory.
         - Protects active leases: NEVER issues `POST /v1/internal/switch-model` on an endpoint with
           other live leases unless `force_switch=True`, routing to an isolated GPU instead.
-        - Physically switches weights & tokenizer on an unleased/owned serving endpoint and verifies
-          `GET /v1/models` reports `new_alias` before updating session state.
+        - Physically switches weights & tokenizer on an unleased/owned serving endpoint (supporting both
+          vLLM and llama.cpp engines) and verifies `GET /v1/models` reports `new_alias` before updating session state.
         """
         target_alias = str(new_alias or "").strip()
         if not target_alias:
@@ -3844,6 +3264,18 @@ class PlatoSession:
             raise ValueError(syntax_err or f"Invalid model identifier '{target_alias}'.")
 
         eff_force = self._force_switch if force_switch is None else bool(force_switch)
+        eff_engine = (
+            normalize_engine_preference(engine_preference)
+            if engine_preference is not None
+            else self.engine_preference
+        )
+        eff_gguf_repo = gguf_repo_id.strip() if isinstance(gguf_repo_id, str) and gguf_repo_id.strip() else self.gguf_repo_id
+        eff_gguf_file = gguf_file.strip() if isinstance(gguf_file, str) and gguf_file.strip() else self.gguf_file
+        eff_explicit_max_len: Optional[int] = (
+            int(max_model_len)
+            if (max_model_len is not None and int(max_model_len) > 0)
+            else self.explicit_max_model_len
+        )
         if enable_vision is not None:
             eff_vision: Optional[bool] = bool(enable_vision)
         elif not _session_is_vision_capable(target_alias, config=self.config):
@@ -3852,12 +3284,23 @@ class PlatoSession:
             eff_vision = self.enable_vision
         post_vision: Optional[bool] = None
         post_max_len: Optional[int] = None
+        post_probe_payload: Optional[Dict[str, Any]] = None
         previous_model = self.active_model
         previous_gpu = self.gpu_tier
         prev_ep = self.endpoint_url
         new_profile = _resolve_model_profile(target_alias, self.config)
         effective_vram = float(target_vram_gb) if target_vram_gb is not None else float(self.vram_total_gb)
-        vram_check = _verify_vram_compatibility(target_alias, effective_vram, self.config)
+        vram_check = _verify_vram_compatibility(
+            target_alias,
+            effective_vram,
+            self.config,
+            active_gpu_tier=self.gpu_tier,
+            engine_preference=eff_engine,
+            gguf_repo_id=eff_gguf_repo,
+            gguf_file=eff_gguf_file,
+            host_ram_avail_gib=self.host_ram_available_gib,
+            enable_vision=bool(eff_vision),
+        )
 
         remote_switch_response: Optional[Dict[str, Any]] = None
         transition_mode = "hot_swap"
@@ -4069,7 +3512,7 @@ class PlatoSession:
             ):
                 norm_ep = normalize_colab_endpoint_url(switch_target_ep)
                 switch_url = f"{norm_ep}/internal/switch-model"
-                req_body = {
+                req_body: Dict[str, Any] = {
                     "model_alias": target_alias,
                     "hf_repo_id": new_profile.get("hf_repo_id", target_alias),
                     "source": new_source,
@@ -4077,9 +3520,18 @@ class PlatoSession:
                     "gcs_bucket": new_profile.get("gcs_bucket"),
                     "gcs_prefix": new_profile.get("gcs_prefix"),
                     "fallback_hf_repo_id": new_profile.get("fallback_hf_repo_id"),
-                    "precision": vram_check.get("selected_precision", "gptq_4bit"),
-                    "max_model_len": _resolve_effective_max_model_len(new_profile, next_gpu_tier),
+                    "engine_preference": eff_engine,
+                    "engine": eff_engine,
+                    "async": True,
                 }
+                if vram_check.get("selected_precision"):
+                    req_body["precision"] = str(vram_check["selected_precision"])
+                if eff_gguf_repo:
+                    req_body["gguf_repo_id"] = eff_gguf_repo
+                if eff_gguf_file:
+                    req_body["gguf_file"] = eff_gguf_file
+                if eff_explicit_max_len is not None:
+                    req_body["max_model_len"] = eff_explicit_max_len
                 if eff_vision is not None:
                     req_body["enable_vision"] = bool(eff_vision)
                 req = urllib.request.Request(
@@ -4094,6 +3546,12 @@ class PlatoSession:
                 try:
                     with _open_session_http_request(req, timeout=switch_timeout) as resp:
                         remote_switch_response = json.loads(resp.read().decode("utf-8"))
+                        if isinstance(remote_switch_response, dict) and (
+                            getattr(resp, "status", 200) == 202 or remote_switch_response.get("accepted") is True
+                        ):
+                            remote_switch_response = self._poll_inflight_model_switch(
+                                norm_ep, target_alias, deadline, bearer_token=next_bearer_token
+                            )
                         if isinstance(remote_switch_response, dict) and remote_switch_response.get("ok") is False:
                             err_code = str(
                                 remote_switch_response.get("code")
@@ -4105,7 +3563,10 @@ class PlatoSession:
                                 or remote_switch_response.get("error")
                                 or f"Switch to '{target_alias}' rejected."
                             )
-                            if err_code in ("insufficient_vram", "MODEL_SWITCH_VRAM_EXCEEDED") and callable(cb):
+                            if (
+                                err_code in ("insufficient_vram", "MODEL_SWITCH_VRAM_EXCEEDED", "insufficient_resources", "gpu_vram_reclamation_failed")
+                                and callable(cb)
+                            ):
                                 transition_mode = "tier_transition"
                                 transition_type = "tier_upgrade"
                             else:
@@ -4131,19 +3592,34 @@ class PlatoSession:
                         or raw_err
                         or str(http_err)
                     )
-                    if http_err.code in (409, 507) and err_code in ("insufficient_vram", "MODEL_SWITCH_VRAM_EXCEEDED", ""):
+                    _vram_codes = (
+                        "insufficient_vram",
+                        "MODEL_SWITCH_VRAM_EXCEEDED",
+                        "insufficient_resources",
+                        "gpu_vram_reclamation_failed",
+                    )
+                    if http_err.code == 409 and err_code == "switch_in_progress":
+                        raise RuntimeError(
+                            f"Model switch to '{target_alias}' rejected with HTTP 409 (switch_in_progress): {diag}"
+                        ) from http_err
+                    if (http_err.code == 507 and err_code in (*_vram_codes, "")) or (
+                        http_err.code == 409 and err_code in _vram_codes
+                    ):
                         if callable(cb):
                             transition_mode = "tier_transition"
                             transition_type = "tier_upgrade"
                         else:
                             raise RuntimeError(
-                                f"Model switch to '{target_alias}' rejected with HTTP {http_err.code} (insufficient VRAM): {diag}"
+                                f"Model switch to '{target_alias}' rejected with HTTP {http_err.code} ({err_code or 'insufficient_vram'}): {diag}"
                             ) from http_err
-                    elif http_err.code == 524:
-                        remote_switch_response = self._poll_inflight_model_switch(norm_ep, target_alias, deadline)
+                    elif http_err.code == 524 or (http_err.code == 503 and "ERR_NGROK_3004" in raw_err):
+                        remote_switch_response = self._poll_inflight_model_switch(
+                            norm_ep, target_alias, deadline, bearer_token=next_bearer_token
+                        )
                     else:
                         raise RuntimeError(
-                            f"Model switch to '{target_alias}' failed with HTTP {http_err.code}: {diag}"
+                            f"Model switch to '{target_alias}' failed with HTTP {http_err.code}"
+                            f"{f' ({err_code})' if err_code else ''}: {diag}"
                         ) from http_err
                 except TimeoutError:
                     remote_switch_response = self._poll_inflight_model_switch(norm_ep, target_alias, deadline)
@@ -4200,6 +3676,10 @@ class PlatoSession:
                         "allow_cross_registry_warm": False,
                         "consumer_type": self._consumer_type,
                         "enable_vision": eff_vision,
+                        "engine_preference": eff_engine,
+                        "gguf_repo_id": eff_gguf_repo,
+                        "gguf_file": eff_gguf_file,
+                        "max_model_len": eff_explicit_max_len,
                     }
                     try:
                         iso_sig = inspect.signature(ensure_colab_serving_endpoint)
@@ -4252,6 +3732,7 @@ class PlatoSession:
                     raise RuntimeError(
                         f"Post-switch verification failed: endpoint '{next_endpoint_url}' did not report '{resolved_target_alias}' as loaded ({post_probe.get('error')})."
                     )
+                post_probe_payload = dict(post_probe) if isinstance(post_probe, Mapping) else None
                 if post_probe.get("models"):
                     self.resident_models = [str(m) for m in post_probe["models"] if str(m).strip()]
                 post_vision, post_max_len = _extract_probe_model_vision_and_context(
@@ -4292,9 +3773,13 @@ class PlatoSession:
         self.daemon_session_slug = next_daemon_session_slug
         self.daemon_pid = None if self.gpu_role == "borrower" else self.owned_daemon_pid
         self.gpu_tier = next_gpu_tier
-        _, _, next_mem_type, next_tier_seqs = _resolve_hardware_tier_info(self.gpu_tier)
+        _, _, next_mem_type, _ = _resolve_hardware_tier_info(self.gpu_tier)
         self.memory_type = next_mem_type
         self.vram_total_gb = next_vram_gb
+        self.engine_preference = eff_engine
+        self.gguf_repo_id = eff_gguf_repo
+        self.gguf_file = eff_gguf_file
+        self.explicit_max_model_len = eff_explicit_max_len
         if not co_resident_fast_switched and isinstance(self.active_stack, dict) and int(self.active_stack.get("model_count", 1)) > 1:
             self.active_stack = None
             self.stack_preset = None
@@ -4306,9 +3791,16 @@ class PlatoSession:
         self.hf_repo_id = str(new_profile.get("hf_repo_id", target_alias))
         self.model_id = self.hf_repo_id
         self.storage_uri = new_storage_uri
-        self.max_model_len = _resolve_effective_max_model_len(new_profile, self.gpu_tier)
+        self.max_model_len = _resolve_effective_max_model_len(
+            new_profile,
+            self.gpu_tier,
+            explicit_max_model_len=self.explicit_max_model_len,
+        )
+        self._ingest_live_telemetry(remote_switch_response)
+        self._ingest_live_telemetry(post_probe_payload)
         if post_max_len is not None and post_max_len > 0:
             self.max_model_len = post_max_len
+            self.active_context_length = post_max_len
         if post_vision is not None:
             self.warm_vision_enabled = post_vision
         elif next_endpoint_url and eff_vision is not None:
@@ -4317,8 +3809,6 @@ class PlatoSession:
             self.enable_vision = bool(enable_vision)
         elif not _session_is_vision_capable(resolved_target_alias, config=self.config):
             self.enable_vision = False
-        next_prof_seqs = int(new_profile.get("max_num_seqs", next_tier_seqs))
-        self.max_num_seqs = max(int(next_tier_seqs), next_prof_seqs) if not self.gpu_tier.lower().startswith("v") else next_prof_seqs
         self.protocol_profile = _introspect_model_protocol(self.hf_repo_id, self.config)
 
         if self.endpoint_url:
@@ -4372,6 +3862,11 @@ class PlatoSession:
             "transition_type": transition_type,
             "enable_vision": self.enable_vision,
             "warm_vision_enabled": self.warm_vision_enabled,
+            "engine": self.active_engine,
+            "engine_preference": self.engine_preference,
+            "checkpoint_id": self.checkpoint_id,
+            "memory_placement": self.memory_placement,
+            "active_context_length": self.active_context_length,
             "max_model_len": self.max_model_len,
             "vram_check": vram_check,
             "protocol_profile": self.protocol_profile,
@@ -4519,20 +4014,25 @@ class PlatoSession:
                 and (orphan_daemon_slug or isinstance(orphan_daemon_pid, int))
             ):
                 orphan_ws = lease_info.get("owner_workspace_dir") or self.workspace_dir
-                term_kwargs: Dict[str, Any] = {"session_slug": orphan_daemon_slug or self.session_slug}
-                if isinstance(orphan_daemon_pid, int) and orphan_daemon_pid > 1:
-                    term_kwargs["daemon_pid_override"] = orphan_daemon_pid
-                try:
-                    tsig = inspect.signature(terminate_directory_daemon)
-                    if "daemon_pid_override" not in tsig.parameters:
-                        term_kwargs.pop("daemon_pid_override", None)
-                except (ValueError, TypeError):
-                    pass
-                term_res = terminate_directory_daemon(orphan_ws, **term_kwargs)
                 reason = (
                     f"Orphaned GPU reclaimed and shut down by borrower {self.session_slug} "
                     f"(/shutdown --force; owner '{owner_in_lease or 'unknown'}' was dead)."
                 )
+                remote_shutdown_res = self._request_remote_colab_shutdown(ep_url, reason=reason, timeout_sec=6.0)
+                term_kwargs: Dict[str, Any] = {
+                    "session_slug": orphan_daemon_slug or self.session_slug,
+                    "skip_remote_shutdown": True,
+                }
+                if isinstance(orphan_daemon_pid, int) and orphan_daemon_pid > 1:
+                    term_kwargs["daemon_pid_override"] = orphan_daemon_pid
+                try:
+                    tsig = inspect.signature(terminate_directory_daemon)
+                    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in tsig.parameters.values())
+                    if not has_var_kw:
+                        term_kwargs = {k: v for k, v in term_kwargs.items() if k in tsig.parameters}
+                except (ValueError, TypeError):
+                    pass
+                term_res = terminate_directory_daemon(orphan_ws, **term_kwargs)
                 mark_endpoint_forced_offline(
                     ep_url,
                     actor_session_slug=self.session_slug,
@@ -4560,6 +4060,7 @@ class PlatoSession:
                     "forced": True,
                     "session_slug": self.session_slug,
                     "owner_session_slug": owner_in_lease,
+                    "remote_shutdown": remote_shutdown_res,
                     "daemon_terminated": term_res,
                     "exit": True,
                     "exit_repl": True,
@@ -4629,23 +4130,31 @@ class PlatoSession:
             }
 
         # Authorized owner teardown (0 live borrowers or explicit --force)
-        target_daemon_slug = self.daemon_session_slug or self.session_slug
-        term_kwargs = {"session_slug": target_daemon_slug}
-        if isinstance(self.owned_daemon_pid, int) and self.owned_daemon_pid > 1:
-            term_kwargs["daemon_pid_override"] = self.owned_daemon_pid
-        try:
-            tsig = inspect.signature(terminate_directory_daemon)
-            if "daemon_pid_override" not in tsig.parameters:
-                term_kwargs.pop("daemon_pid_override", None)
-        except (ValueError, TypeError):
-            pass
-        res = terminate_directory_daemon(self.workspace_dir, **term_kwargs)
-
         reason = (
             f"Operator forced shutdown by owner {self.session_slug} (/shutdown --force)."
             if force
             else f"Session {self.session_slug} shut down by operator."
         )
+        remote_shutdown_res: Optional[Dict[str, Any]] = None
+        if ep_url:
+            remote_shutdown_res = self._request_remote_colab_shutdown(ep_url, reason=reason, timeout_sec=6.0)
+
+        target_daemon_slug = self.daemon_session_slug or self.session_slug
+        term_kwargs = {
+            "session_slug": target_daemon_slug,
+            "skip_remote_shutdown": True,
+        }
+        if isinstance(self.owned_daemon_pid, int) and self.owned_daemon_pid > 1:
+            term_kwargs["daemon_pid_override"] = self.owned_daemon_pid
+        try:
+            tsig = inspect.signature(terminate_directory_daemon)
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in tsig.parameters.values())
+            if not has_var_kw:
+                term_kwargs = {k: v for k, v in term_kwargs.items() if k in tsig.parameters}
+        except (ValueError, TypeError):
+            pass
+        res = terminate_directory_daemon(self.workspace_dir, **term_kwargs)
+
         propagated_info: Dict[str, Any] = {}
         if ep_url:
             try:
@@ -4685,6 +4194,7 @@ class PlatoSession:
             "role": "owner",
             "forced": bool(force),
             "session_slug": self.session_slug,
+            "remote_shutdown": remote_shutdown_res,
             "daemon_terminated": res,
             "propagated_offline": propagated_info,
             "exit": True,
@@ -4817,27 +4327,87 @@ class PlatoSession:
                     ),
                 }
             arg_tokens = [t.strip() for t in arg.split() if t.strip()]
-            cmd_force_switch = any(t.lower() in ("--force-switch", "--force") for t in arg_tokens)
+            cmd_force_switch = False
             cmd_vision: Optional[bool] = enable_vision
-            if any(t.lower() == "--vision" for t in arg_tokens):
-                cmd_vision = True
-            elif any(t.lower() == "--no-vision" for t in arg_tokens):
-                cmd_vision = False
-            model_tokens = [
-                t for t in arg_tokens
-                if t.lower() not in ("--force-switch", "--force", "--vision", "--no-vision")
-            ]
-            target_arg = (model_tokens[0] if model_tokens else "").strip().strip("[]")
+            cmd_engine: Optional[str] = None
+            cmd_gguf_repo: Optional[str] = None
+            cmd_gguf_file: Optional[str] = None
+            cmd_max_model_len: Optional[int] = None
+            model_tokens: List[str] = []
+            tok_i = 0
+            while tok_i < len(arg_tokens):
+                t = arg_tokens[tok_i]
+                low_t = t.lower()
+                if low_t in ("--force-switch", "--force"):
+                    cmd_force_switch = True
+                elif low_t == "--vision":
+                    cmd_vision = True
+                elif low_t == "--no-vision":
+                    cmd_vision = False
+                elif low_t == "--engine" and tok_i + 1 < len(arg_tokens):
+                    cmd_engine = arg_tokens[tok_i + 1]
+                    tok_i += 1
+                elif low_t.startswith("--engine="):
+                    cmd_engine = t.split("=", 1)[1].strip()
+                elif low_t == "--gguf-repo" and tok_i + 1 < len(arg_tokens):
+                    cmd_gguf_repo = arg_tokens[tok_i + 1]
+                    tok_i += 1
+                elif low_t.startswith("--gguf-repo="):
+                    cmd_gguf_repo = t.split("=", 1)[1].strip()
+                elif low_t == "--gguf-file" and tok_i + 1 < len(arg_tokens):
+                    cmd_gguf_file = arg_tokens[tok_i + 1]
+                    tok_i += 1
+                elif low_t.startswith("--gguf-file="):
+                    cmd_gguf_file = t.split("=", 1)[1].strip()
+                elif low_t == "--max-model-len" and tok_i + 1 < len(arg_tokens):
+                    try:
+                        cmd_max_model_len = int(arg_tokens[tok_i + 1])
+                    except ValueError as exc:
+                        return {
+                            "ok": False,
+                            "handled": True,
+                            "command": "/model",
+                            "active_model": self.active_model,
+                            "error": f"Invalid --max-model-len value: {arg_tokens[tok_i + 1]!r}",
+                            "output": f"Error switching model: invalid --max-model-len value {arg_tokens[tok_i + 1]!r} ({exc})",
+                        }
+                    tok_i += 1
+                elif low_t.startswith("--max-model-len="):
+                    raw_ml = t.split("=", 1)[1].strip()
+                    try:
+                        cmd_max_model_len = int(raw_ml)
+                    except ValueError as exc:
+                        return {
+                            "ok": False,
+                            "handled": True,
+                            "command": "/model",
+                            "active_model": self.active_model,
+                            "error": f"Invalid --max-model-len value: {raw_ml!r}",
+                            "output": f"Error switching model: invalid --max-model-len value {raw_ml!r} ({exc})",
+                        }
+                else:
+                    model_tokens.append(t)
+                tok_i += 1
+
+            target_arg = (model_tokens[0] if model_tokens else self.active_model).strip().strip("[]")
             if target_arg.isdigit():
                 pick_idx = int(target_arg) - 1
                 if 0 <= pick_idx < len(ordered_aliases):
                     target_arg = ordered_aliases[pick_idx]
             try:
-                sw = self.switch_model(
-                    target_arg,
-                    force_switch=(True if cmd_force_switch else None),
-                    enable_vision=cmd_vision,
-                )
+                switch_call_kwargs: Dict[str, Any] = {
+                    "force_switch": (True if cmd_force_switch else None),
+                    "enable_vision": cmd_vision,
+                }
+                if cmd_engine is not None:
+                    switch_call_kwargs["engine_preference"] = cmd_engine
+                if cmd_gguf_repo is not None:
+                    switch_call_kwargs["gguf_repo_id"] = cmd_gguf_repo
+                if cmd_gguf_file is not None:
+                    switch_call_kwargs["gguf_file"] = cmd_gguf_file
+                if cmd_max_model_len is not None:
+                    switch_call_kwargs["max_model_len"] = cmd_max_model_len
+                sw = self.switch_model(target_arg, **switch_call_kwargs)
             except (ValueError, RuntimeError) as exc:
                 return {
                     "ok": False,
@@ -5045,8 +4615,23 @@ class PlatoSession:
                 self.workspace_dir,
                 session_slug=self.daemon_session_slug or self.session_slug,
             )
+            live_health: Optional[Dict[str, Any]] = None
+            if self.endpoint_url:
+                try:
+                    h_res = probe_colab_health(
+                        self.endpoint_url,
+                        bearer_token=self.bearer_token,
+                        timeout_sec=2.0,
+                    )
+                    if isinstance(h_res, dict) and h_res.get("ok"):
+                        live_health = h_res
+                        self._ingest_live_telemetry(h_res)
+                except Exception:
+                    live_health = None
             lease_status = self.get_lease_status()
             mem_type = getattr(self, "memory_type", "VRAM")
+            tier_meta = GPU_TIER_SPECS.get(self.gpu_tier, {})
+            gpu_display_label = str(tier_meta.get("display_label") or self.gpu_tier)
             eff_gpu_role = lease_status.get("gpu_role") or self.gpu_role or ("owner" if self.endpoint_url else "detached")
             eff_owner_slug = lease_status.get("owner_session_slug") or self.owner_session_slug
             active_borrowers = list(lease_status.get("active_borrowers") or [])
@@ -5062,8 +4647,22 @@ class PlatoSession:
                 "hf_repo_id": self.hf_repo_id,
                 "template_family": self.protocol_profile.get("template_family"),
                 "gpu_tier": self.gpu_tier,
+                "gpu_display_label": gpu_display_label,
+                "accelerator_name": getattr(self, "accelerator_name", None),
+                "compute_capability": getattr(self, "compute_capability", None),
                 "memory_type": mem_type,
                 "vram_total_gb": self.vram_total_gb,
+                "vram_total_gib": self.vram_total_gb,
+                "vram_free_gib": getattr(self, "vram_free_gib", None),
+                "host_ram_total_gib": getattr(self, "host_ram_total_gib", None),
+                "host_ram_available_gib": getattr(self, "host_ram_available_gib", None),
+                "engine": getattr(self, "active_engine", None),
+                "active_engine": getattr(self, "active_engine", None),
+                "engine_preference": getattr(self, "engine_preference", "auto"),
+                "checkpoint_id": getattr(self, "checkpoint_id", None),
+                "memory_placement": getattr(self, "memory_placement", None),
+                "active_context_length": getattr(self, "active_context_length", None),
+                "live_health": live_health,
                 "stack_preset": getattr(self, "stack_preset", None),
                 "active_stack": getattr(self, "active_stack", None),
                 "max_model_len": self.max_model_len,
@@ -5107,9 +4706,27 @@ class PlatoSession:
                 vision_summary = f" | Vision: {'ON' if self.warm_vision_enabled else 'OFF (text-only)'}"
             elif self.enable_vision is not None:
                 vision_summary = f" | Vision: {'ON' if self.enable_vision else 'OFF (text-only)'}"
+            vram_txt = f"{self.vram_total_gb:.1f} GiB {mem_type}"
+            if self.vram_free_gib is not None:
+                vram_txt += f", {self.vram_free_gib:.1f} GiB free"
+            ram_txt = ""
+            if self.host_ram_total_gib is not None:
+                ram_txt = f", RAM {self.host_ram_total_gib:.1f} GiB"
+                if self.host_ram_available_gib is not None:
+                    ram_txt += f" ({self.host_ram_available_gib:.1f} GiB avail)"
+            engine_txt = ""
+            if self.active_engine:
+                engine_txt = f" | Engine: {self.active_engine}"
+                if self.memory_placement:
+                    engine_txt += f" ({self.memory_placement})"
+            elif self.engine_preference and self.engine_preference != "auto":
+                engine_txt = f" | Engine: {self.engine_preference}"
+            ctx_txt = ""
+            if self.active_context_length:
+                ctx_txt = f" | Context: {self.active_context_length:,}"
             status_info["output"] = (
                 f"Session: {self.session_slug} ('{self.title}') | Model: {self.active_model} ({self.hf_repo_id}) | "
-                f"GPU: {self.gpu_tier} ({self.vram_total_gb:.0f}GB {mem_type}){stack_summary}{vision_summary} | Role: {role_summary} | "
+                f"GPU: {gpu_display_label} ({vram_txt}{ram_txt}){engine_txt}{ctx_txt}{stack_summary}{vision_summary} | Role: {role_summary} | "
                 f"Mode: {self.workflow_mode} ({self.access_mode}) | "
                 f"Messages: {len(self.messages)} | Skills: {status_info['skills_count']} | MCP: {status_info['mcp_servers_count']}"
             )
@@ -5268,6 +4885,8 @@ class PlatoSession:
                     "output": f"Error configuring stack '{arg}' on {self.gpu_tier}: {exc}",
                 }
             summary_models = " + ".join(f"{m['alias']}@{m['precision']}" for m in st_res.get("models", []))
+            tot_w = float(st_res.get("total_weights_gib", st_res.get("total_weights_gb", 0.0)) or 0.0)
+            rem_vram = float(st_res.get("remaining_vram_gib", 0.0) or 0.0)
             return {
                 "ok": True,
                 "handled": True,
@@ -5275,7 +4894,7 @@ class PlatoSession:
                 **st_res,
                 "output": (
                     f"Configured stack '{st_res['stack_preset']}' (x={st_res['model_count']}) on {self.gpu_tier}: "
-                    f"{summary_models} [{st_res['total_weights_gb']:.1f}GB weights, {st_res['free_kv_gb']:.1f}GB free KV]."
+                    f"{summary_models} [{tot_w:.1f} GiB weights, {rem_vram:.1f} GiB remaining VRAM]."
                 ),
             }
 

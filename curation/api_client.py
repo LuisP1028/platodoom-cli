@@ -300,51 +300,6 @@ def discover_qlora_linear_modules(
     return sorted(discovered) if discovered else default_fallback
 
 
-def select_qwen35_precision_tier(
-    total_vram_gb: float,
-    force_4bit: Optional[bool] = None,
-) -> Dict[str, Any]:
-    """Selects hardware-aware precision tier for Qwen/Qwen3.5-9B fine-tuning (Spec 852 FR-2.1).
-
-    - High-VRAM Tier (>= 38.0 GB, e.g., A100 40GB/80GB, H100): Native bfloat16 (load_in_4bit=False)
-      to eliminate 100% of 4-bit NF4 dequantization overhead.
-    - Constrained-VRAM Tier (15.0 <= VRAM < 38.0 GB, e.g., L4 24GB, V100/T4 16GB): 4-bit NF4
-      quantization with double quant and bfloat16 compute dtype.
-    - < 15.0 GB: Fails fast with RuntimeError per RULE[user_global].
-    """
-    if total_vram_gb < 14.0:
-        raise RuntimeError(
-            f"Insufficient GPU VRAM ({total_vram_gb:.2f} GB < 14.0 GB minimum) for Qwen/Qwen3.5-9B fine-tuning."
-        )
-
-    if force_4bit is None:
-        env_force_4bit = os.environ.get("SANDCASTLE_FORCE_4BIT", "").strip().lower()
-        env_force_bf16 = os.environ.get("SANDCASTLE_FORCE_BF16", "").strip().lower()
-        if env_force_4bit in ("1", "true", "yes"):
-            force_4bit = True
-        elif env_force_bf16 in ("1", "true", "yes"):
-            force_4bit = False
-        else:
-            force_4bit = total_vram_gb < 38.0
-
-    if not force_4bit and total_vram_gb >= 38.0:
-        return {
-            "precision_tier": "bfloat16_native",
-            "load_in_4bit": False,
-            "per_device_train_batch_size": 2,
-            "gradient_accumulation_steps": 4,
-            "total_vram_gb": float(total_vram_gb),
-        }
-
-    return {
-        "precision_tier": "nf4_4bit",
-        "load_in_4bit": True,
-        "per_device_train_batch_size": 1,
-        "gradient_accumulation_steps": 8,
-        "total_vram_gb": float(total_vram_gb),
-    }
-
-
 MAX_PARALLEL_AGENTS: int = 12
 MAX_MODEL_LEN: int = 16384
 MAX_NUM_BATCHED_TOKENS: int = 16384
@@ -389,172 +344,35 @@ PIPELINE_STAGE_AGENT_GROUPS: Dict[str, List[str]] = {
 }
 
 
-def _estimate_model_kv_and_state_footprint(
-    model_alias_or_config: Any,
-    *,
-    max_model_len: int = MAX_MODEL_LEN,
-    kv_cache_dtype: str = "auto",
-) -> Dict[str, Any]:
-    """Computes exact first-principles KV-cache and GDN/MLA recurrent state footprint.
-
-    Delegates to platodoom.catalog.estimate_model_kv_and_state_footprint when present,
-    with a deterministic first-principles fallback matching Qwen3.5 (head_dim=256,
-    float32 SSM recurrent state + fp16/bf16 conv state), Qwen3/Qwen2 (head_dim=128),
-    and DeepSeek-V2-Lite MLA (kv_lora_rank=512, qk_rope_head_dim=64).
-    """
-    try:
-        from platodoom.catalog import estimate_model_kv_and_state_footprint as _cat_est  # type: ignore[attr-defined]
-
-        return _cat_est(
-            model_alias_or_config,
-            max_model_len=max_model_len,
-            kv_cache_dtype=kv_cache_dtype,
-        )
-    except Exception:
-        pass
-
-    alias = (
-        str(model_alias_or_config.get("model_alias") or model_alias_or_config.get("alias") or "")
-        if isinstance(model_alias_or_config, dict)
-        else str(model_alias_or_config or "")
-    ).strip().lower()
-
-    elem_bytes = 1 if str(kv_cache_dtype or "auto").strip().lower().startswith("fp8") else 2
-    seq_len = max(1, int(max_model_len))
-
-    # DeepSeek-V2-Lite MLA: 27 layers * (512 + 64) * elem_bytes
-    if "deepseek-v2-lite" in alias:
-        kv_bpt = float(27 * (512 + 64) * elem_bytes)
-        kv_gb = (kv_bpt * seq_len) / float(1024 ** 3)
-        return {
-            "kv_bytes_per_token": kv_bpt,
-            "kv_gb_per_seq_at_max_len": round(kv_gb, 6),
-            "gdn_bytes_per_seq": 0.0,
-            "gdn_gb_per_seq": 0.0,
-            "is_hybrid_gdn": False,
-            "is_mla": True,
-        }
-
-    # Qwen3.5 / Qwen3.6 / Qwen3.8 hybrid GatedDeltaNet + full-attention (head_dim=256)
-    gdn_profiles: Dict[str, Tuple[int, int, int, int, int, int, int]] = {
-        # (full_attn_layers, kv_heads, head_dim, gdn_layers, v_heads, k_dim, v_dim)
-        "qwen-9b": (8, 4, 256, 24, 32, 128, 128),
-        "qwen-27b": (16, 4, 256, 48, 48, 128, 128),
-        "qwen3.8-27b": (16, 4, 256, 48, 48, 128, 128),
-        "qwen-27b-38": (16, 4, 256, 48, 48, 128, 128),
-        "qwen-35b-moe": (10, 2, 256, 30, 32, 128, 128),
-        "qwen-122b-moe": (12, 2, 256, 36, 64, 128, 128),
-    }
-    for key, (l_full, n_kv, d_head, l_gdn, n_v, d_k, d_v) in gdn_profiles.items():
-        if alias == key or key in alias:
-            kv_bpt = float(l_full * 2 * n_kv * d_head * elem_bytes)
-            kv_gb = (kv_bpt * seq_len) / float(1024 ** 3)
-            conv_dim = 2 * (16 * d_k) + (n_v * d_v)
-            gdn_bps = float(l_gdn * ((n_v * d_k * d_v * 4) + (conv_dim * 3 * 2)))
-            gdn_gb = gdn_bps / float(1024 ** 3)
-            return {
-                "kv_bytes_per_token": kv_bpt,
-                "kv_gb_per_seq_at_max_len": round(kv_gb, 6),
-                "gdn_bytes_per_seq": gdn_bps,
-                "gdn_gb_per_seq": round(gdn_gb, 6),
-                "is_hybrid_gdn": True,
-                "is_mla": False,
-            }
-
-    # Standard GQA models (head_dim=128)
-    gqa_profiles: Dict[str, Tuple[int, int, int]] = {
-        "r1-7b": (28, 4, 128),
-        "qwen-4b": (36, 8, 128),
-        "qwen-8b": (36, 8, 128),
-        "r1-14b": (48, 8, 128),
-        "qwen-14b": (40, 8, 128),
-        "r1-32b": (64, 8, 128),
-        "qwen-30b-moe": (48, 4, 128),
-        "qwen-coder-30b-moe": (48, 4, 128),
-    }
-    l_full, n_kv, d_head = gqa_profiles.get(alias, (36, 8, 128))
-    kv_bpt = float(l_full * 2 * n_kv * d_head * elem_bytes)
-    kv_gb = (kv_bpt * seq_len) / float(1024 ** 3)
-    return {
-        "kv_bytes_per_token": kv_bpt,
-        "kv_gb_per_seq_at_max_len": round(kv_gb, 6),
-        "gdn_bytes_per_seq": 0.0,
-        "gdn_gb_per_seq": 0.0,
-        "is_hybrid_gdn": False,
-        "is_mla": False,
-    }
-
-
-def _compute_dynamic_max_num_seqs(
-    free_vram_gb: float,
-    weights_gb: float,
-    *,
-    model_alias: str = "",
-    max_model_len: int = MAX_MODEL_LEN,
-    kv_cache_dtype: str = "auto",
-    requested_agents: int = 1,
-    active_slot_count: int = 1,
-) -> int:
-    """Computes dynamic vLLM continuous-batching max_num_seqs from live KV + GDN/MLA headroom."""
-    try:
-        from platodoom.catalog import compute_dynamic_max_num_seqs as _cat_dyn  # type: ignore[attr-defined]
-
-        return int(
-            _cat_dyn(
-                free_vram_gb,
-                weights_gb,
-                model_alias=model_alias,
-                max_model_len=max_model_len,
-                kv_cache_dtype=kv_cache_dtype,
-                requested_agents=requested_agents,
-                active_slot_count=active_slot_count,
-            )
-        )
-    except Exception:
-        pass
-
-    footprint = _estimate_model_kv_and_state_footprint(
-        model_alias or UNIFIED_MODEL_ALIAS,
-        max_model_len=max_model_len,
-        kv_cache_dtype=kv_cache_dtype,
-    )
-    slots = max(1, int(active_slot_count))
-    slot_vram_budget = (float(free_vram_gb) * (0.88 if slots == 1 else 0.90)) / float(slots)
-    kv_pool_gb = max(0.5, slot_vram_budget - float(weights_gb) / float(slots) - 1.50) if slot_vram_budget > float(weights_gb) / float(slots) + 1.50 else max(0.5, float(free_vram_gb) / float(slots) - 1.20)
-    # Average active sequence length under prefix caching (~4096 tokens) + full per-seq GDN state
-    avg_seq_Ratio = min(1.0, 4096.0 / float(max(1, int(max_model_len))))
-    per_seq_gb = max(
-        0.02,
-        float(footprint["kv_gb_per_seq_at_max_len"]) * avg_seq_Ratio + float(footprint["gdn_gb_per_seq"]),
-    )
-    computed = max(1, int(kv_pool_gb // per_seq_gb))
-    if computed < 16:
-        return max(1, min(256, computed))
-    floor_seqs = min(256, max(16, int(requested_agents)))
-    return min(256, max(floor_seqs, computed))
-
-
 def is_platodoom_model_id(
     model_id: Optional[str],
     config: Optional[Dict[str, Any]] = None,
 ) -> bool:
-    """Returns True if `model_id` is any platodoom-hosted model alias (catalog, unified, or custom), not a cloud agy model."""
+    """Returns True if `model_id` is any platodoom-hosted model alias (SSOT catalog or custom), not a cloud agy model."""
     raw = str(model_id or "").strip()
     if not raw:
         return False
     base = raw.split("@", 1)[0].strip() if ("@" in raw and not Path(raw).expanduser().exists()) else raw
     lower = base.lower()
-    try:
-        from platodoom.catalog import get_model_catalog
+    from platodoom.catalog import get_model_catalog
 
-        catalog = get_model_catalog(config)
-        if base in catalog:
-            return True
-        if any(k.lower() == lower for k in catalog):
-            return True
-    except Exception:
-        pass
-    return lower in _KNOWN_DISTINCT_ALIASES
+    catalog = get_model_catalog(config)
+    if base in catalog or any(k.lower() == lower for k in catalog):
+        return True
+    return lower in _get_known_distinct_aliases()
+
+
+def _tier_id_for_canonical(tier: str) -> str:
+    return {
+        "v5e-1": "tier1_v5e_1_16gb",
+        "T4": "tier1_t4_16gb",
+        "L4": "tier2_l4_24gb",
+        "v6e-1": "tier2b_v6e_1_32gb",
+        "A100": "tier3_a100_40gb",
+        "A100-80GB": "tier4_a100_80gb",
+        "H100": "tier5_h100_80gb",
+        "G4": "tier6_g4_96gb",
+    }.get(tier, f"tier_{tier.lower().replace('-', '_')}")
 
 
 def route_gpu_for_model_count(
@@ -568,51 +386,36 @@ def route_gpu_for_model_count(
     model_alias: Optional[str] = None,
     stack_models: Optional[Sequence[Any]] = None,
 ) -> Dict[str, Any]:
-    """Routes GPU type, GPU VRAM (GB), System RAM (GB), precision tier, and parallel batch slots based on enabled platodoom/Colab models (Spec 854, Spec 856, Spec 872)."""
+    """Coarse pre-boot hardware tier router sourced strictly from `platodoom.catalog.GPU_TIER_SPECS` (zero custom serving math)."""
+    from platodoom.catalog import (
+        GPU_TIER_SPECS,
+        normalize_hardware_tier,
+        resolve_hardware_stack,
+        resolve_model_profile,
+        resolve_multi_model_agent_allocation,
+    )
+
     per_stage_counts: Dict[str, int] = {}
     stage_agent_counts: Dict[str, int] = {}
     enabled_set = set(enabled_agents) if enabled_agents is not None else None
-
-    try:
-        from platodoom.catalog import (
-            GPU_TIER_SPECS as _SSOT_GPU_TIER_SPECS,
-            get_model_catalog as _get_ssot_catalog,
-            normalize_hardware_tier,
-            resolve_hardware_stack,
-            resolve_model_profile,
-            resolve_multi_model_agent_allocation,
-        )
-    except ImportError:
-        _SSOT_GPU_TIER_SPECS = None  # type: ignore
-        _get_ssot_catalog = None  # type: ignore
-        normalize_hardware_tier = None  # type: ignore
-        resolve_hardware_stack = None  # type: ignore
-        resolve_model_profile = None  # type: ignore
-        resolve_multi_model_agent_allocation = None  # type: ignore
 
     def _record_stage_platodoom_model(agent_name: str, raw_val: str) -> bool:
         if not is_platodoom_model_id(raw_val):
             return False
         base_name = raw_val.split("@", 1)[0].strip() if "@" in raw_val else raw_val.strip()
         canonical_key = raw_val.strip()
-        if callable(resolve_model_profile):
-            try:
-                prof = resolve_model_profile(base_name)
-                if str(prof.get("modality") or "text").lower() == "image":
-                    raise ValueError(
-                        f"Auxiliary image model '{raw_val}' assigned to text Blackboard agent '{agent_name}' "
-                        f"cannot execute Blackboard coding tool loops."
-                    )
-                prof_alias = str(prof.get("alias") or base_name)
-                if "@" in raw_val:
-                    _, prec_part = raw_val.split("@", 1)
-                    canonical_key = f"{prof_alias}@{prec_part.strip()}"
-                else:
-                    canonical_key = prof_alias
-            except ValueError:
-                raise
-            except Exception:
-                pass
+        prof = resolve_model_profile(base_name)
+        if str(prof.get("modality") or "text").lower() == "image":
+            raise ValueError(
+                f"Auxiliary image model '{raw_val}' assigned to text Blackboard agent '{agent_name}' "
+                f"cannot execute Blackboard coding tool loops."
+            )
+        prof_alias = str(prof.get("alias") or base_name)
+        if "@" in raw_val:
+            _, prec_part = raw_val.split("@", 1)
+            canonical_key = f"{prof_alias}@{prec_part.strip()}"
+        else:
+            canonical_key = prof_alias
         stage_agent_counts[canonical_key] = stage_agent_counts.get(canonical_key, 0) + 1
         return True
 
@@ -646,36 +449,17 @@ def route_gpu_for_model_count(
         n_peak = peak_stage if peak_stage_models is None else max(0, int(peak_stage_models))
     else:
         n_total = max(0, int(num_models or 0))
-        if peak_stage_models is not None:
-            n_peak = max(0, int(peak_stage_models))
-        else:
-            n_peak = min(n_total, 7)
+        n_peak = max(0, int(peak_stage_models)) if peak_stage_models is not None else min(n_total, 7)
 
-    if model_alias and callable(resolve_model_profile):
+    if model_alias:
         base_ma = str(model_alias).split("@", 1)[0].strip() if "@" in str(model_alias) else str(model_alias).strip()
-        try:
-            ma_prof = resolve_model_profile(base_ma)
-            if str(ma_prof.get("modality") or "text").lower() == "image":
-                raise ValueError(
-                    f"Auxiliary image model '{model_alias}' cannot execute text/coding Blackboard tool loops."
-                )
-        except ValueError:
-            raise
-        except Exception:
-            pass
-
-    if callable(normalize_hardware_tier):
-        norm_override = normalize_hardware_tier(gpu_override, allow_auto=True)
-    else:
-        raw_ovr = str(gpu_override or "auto").strip()
-        if raw_ovr.lower() in ("", "auto"):
-            norm_override = "auto"
-        elif raw_ovr in ("G4", "H100", "A100-80GB", "A100", "v6e-1", "L4", "T4", "v5e-1"):
-            norm_override = raw_ovr
-        else:
+        ma_prof = resolve_model_profile(base_ma)
+        if str(ma_prof.get("modality") or "text").lower() == "image":
             raise ValueError(
-                f"Unsupported Colab hardware tier {gpu_override!r}. Valid tiers: G4, H100, A100-80GB, A100, v6e-1, L4, T4, v5e-1."
+                f"Auxiliary image model '{model_alias}' cannot execute text/coding Blackboard tool loops."
             )
+
+    norm_override = normalize_hardware_tier(gpu_override, allow_auto=True)
 
     active_alloc_res: Optional[Dict[str, Any]] = None
     active_model_aliases: List[str] = []
@@ -688,16 +472,12 @@ def route_gpu_for_model_count(
         elif model_alias and str(model_alias).strip():
             alloc_input = {str(model_alias).strip(): max(1, n_total)}
 
-        if alloc_input is not None and callable(resolve_multi_model_agent_allocation):
+        if alloc_input is not None:
             active_alloc_res = resolve_multi_model_agent_allocation(
                 alloc_input,
                 gpu_tier=norm_override,
             )
             active_model_aliases = [str(m["alias"]) for m in active_alloc_res.get("active_models", [])]
-
-    norm_alias = str(model_alias or (active_model_aliases[0] if active_model_aliases else "") or "").strip().lower()
-    use_prequant_tier = bool(norm_alias)
-    low_vram_precision_tier = "gptq_4bit" if use_prequant_tier else "nf4_4bit"
 
     def _enrich_dual_schema(base_profile: Dict[str, Any]) -> Dict[str, Any]:
         accel_type = str(base_profile.setdefault("accelerator_type", "GPU" if base_profile["gpu_type"] != "None" else "None"))
@@ -711,14 +491,12 @@ def route_gpu_for_model_count(
             base_profile["model_count"] = active_alloc_res["active_model_count"]
             base_profile["stack_models"] = active_alloc_res["active_models"]
             base_profile["estimated_weights_gb"] = active_alloc_res["estimated_weights_gb"]
-            base_profile["kv_headroom_gb"] = active_alloc_res["free_kv_gb"]
+            base_profile["remaining_vram_gib"] = active_alloc_res["remaining_vram_gib"]
             base_profile["agent_counts"] = active_alloc_res["agent_counts"]
             base_profile["active_models"] = active_model_aliases
             base_profile["model"] = active_model_aliases[0] if active_model_aliases else UNIFIED_MODEL_ALIAS
             base_profile["model_alias"] = base_profile["model"]
-        elif base_profile["gpu_type"] != "None" and callable(resolve_hardware_stack) and (
-            stack_preset or stack_models or model_alias
-        ):
+        elif base_profile["gpu_type"] != "None" and (stack_preset or stack_models or model_alias):
             resolved_st = resolve_hardware_stack(
                 base_profile["gpu_type"],
                 stack_preset=stack_preset,
@@ -730,7 +508,8 @@ def route_gpu_for_model_count(
             base_profile["model_count"] = resolved_st["model_count"]
             base_profile["stack_models"] = resolved_st["models"]
             base_profile["estimated_weights_gb"] = resolved_st["total_weights_gb"]
-            base_profile["kv_headroom_gb"] = resolved_st["free_kv_gb"]
+            base_profile["remaining_vram_gib"] = resolved_st["remaining_vram_gib"]
+            base_profile["agent_counts"] = dict(stage_agent_counts)
             base_profile["active_models"] = [str(m.get("alias", "")) for m in resolved_st["models"] if m.get("alias")]
             base_profile["model"] = model_alias or (base_profile["active_models"][0] if base_profile["active_models"] else UNIFIED_MODEL_ALIAS)
             base_profile["model_alias"] = base_profile["model"]
@@ -739,29 +518,12 @@ def route_gpu_for_model_count(
             base_profile.setdefault("stack_preset", None if base_profile["gpu_type"] == "None" else stack_preset)
             base_profile.setdefault("model_count", 0 if base_profile["gpu_type"] == "None" else 1)
             base_profile.setdefault("stack_models", [])
-            base_profile.setdefault("estimated_weights_gb", 0.0 if base_profile["gpu_type"] == "None" else 5.0)
-            base_profile.setdefault(
-                "kv_headroom_gb",
-                0.0 if base_profile["gpu_type"] == "None" else round(max(4.0, float(base_profile["vram_gb"]) - 5.0), 2),
-            )
+            base_profile.setdefault("estimated_weights_gb", 0.0)
+            base_profile.setdefault("remaining_vram_gib", float(base_profile["vram_gb"]))
             base_profile.setdefault("agent_counts", dict(stage_agent_counts))
             base_profile.setdefault("active_models", [] if base_profile["gpu_type"] == "None" else [model_alias or UNIFIED_MODEL_ALIAS])
             base_profile.setdefault("model", None if base_profile["gpu_type"] == "None" else (model_alias or UNIFIED_MODEL_ALIAS))
             base_profile.setdefault("model_alias", base_profile["model"])
-
-        if active_model_aliases and callable(resolve_model_profile):
-            try:
-                lens: List[int] = []
-                for a in active_model_aliases:
-                    p = resolve_model_profile(a)
-                    if base_profile["gpu_type"] in ("A100", "A100-80GB", "H100", "G4", "v6e-1"):
-                        lens.append(int(p.get("max_model_len_a100", p.get("max_model_len", MAX_MODEL_LEN))))
-                    else:
-                        lens.append(int(p.get("max_model_len", MAX_MODEL_LEN)))
-                if lens:
-                    base_profile["max_model_len"] = min(lens)
-            except Exception:
-                pass
 
         base_profile.setdefault("total_platodoom_models", base_profile["total_qwen_models"])
         base_profile.update(
@@ -777,13 +539,7 @@ def route_gpu_for_model_count(
                 "vramGb": base_profile["vram_gb"],
                 "systemRamGb": base_profile["system_ram_gb"],
                 "colabMachineShape": base_profile["colab_machine_shape"],
-                "precisionTier": base_profile["precision_tier"],
-                "loadIn4Bit": base_profile["load_in_4bit"],
-                "maxNumSeqs": base_profile["max_num_seqs"],
                 "maxParallelAgents": base_profile["max_parallel_agents"],
-                "maxModelLen": base_profile["max_model_len"],
-                "maxNumBatchedTokens": base_profile["max_num_batched_tokens"],
-                "estimatedPeakVramGib": base_profile["estimated_peak_vram_gib"],
                 "totalQwenModels": base_profile["total_qwen_models"],
                 "totalPlatodoomModels": base_profile["total_platodoom_models"],
                 "peakStageQwenModels": base_profile["peak_stage_qwen_models"],
@@ -797,7 +553,7 @@ def route_gpu_for_model_count(
                 "agentCounts": base_profile.get("agent_counts", {}),
                 "modelAlias": base_profile["model_alias"],
                 "estimatedWeightsGb": base_profile["estimated_weights_gb"],
-                "kvHeadroomGb": base_profile["kv_headroom_gb"],
+                "remainingVramGib": base_profile["remaining_vram_gib"],
                 "coResidencyValid": True,
             }
         )
@@ -817,13 +573,8 @@ def route_gpu_for_model_count(
                 "vram_gb": 0.0,
                 "system_ram_gb": 0.0,
                 "colab_machine_shape": "standard",
-                "precision_tier": "cloud_api",
-                "load_in_4bit": False,
-                "max_num_seqs": 0,
+                "compute_capability": None,
                 "max_parallel_agents": 0,
-                "max_model_len": MAX_MODEL_LEN,
-                "max_num_batched_tokens": 0,
-                "estimated_peak_vram_gib": 0.0,
                 "total_qwen_models": 0,
                 "peak_stage_qwen_models": 0,
                 "per_stage_counts": per_stage_counts,
@@ -845,240 +596,46 @@ def route_gpu_for_model_count(
             concurrency_tier = "A100-80GB"
 
         selected_tier = concurrency_tier
-        if active_alloc_res is not None and isinstance(_SSOT_GPU_TIER_SPECS, dict):
+        if active_alloc_res is not None:
             model_tier = str(active_alloc_res.get("hardware_tier") or "T4")
-            conc_rank = int((_SSOT_GPU_TIER_SPECS.get(concurrency_tier) or {}).get("rank", 2))
-            mod_rank = int((_SSOT_GPU_TIER_SPECS.get(model_tier) or {}).get("rank", 2))
+            conc_rank = int((GPU_TIER_SPECS.get(concurrency_tier) or {}).get("rank", 2))
+            mod_rank = int((GPU_TIER_SPECS.get(model_tier) or {}).get("rank", 2))
             if mod_rank > conc_rank:
                 selected_tier = model_tier
-            elif conc_rank > mod_rank and callable(resolve_multi_model_agent_allocation):
-                # Re-evaluate stack weights/precision on the concurrency-escalated tier
+            elif conc_rank > mod_rank:
                 alloc_input_re = dict(stage_agent_counts) if stage_agent_counts else (list(stack_models) if stack_models else {str(model_alias): max(1, n_total)})
                 try:
                     active_alloc_res = resolve_multi_model_agent_allocation(alloc_input_re, gpu_tier=selected_tier)
                 except ValueError:
                     selected_tier = model_tier
 
-    if selected_tier == "v5e-1":
-        max_seqs = 4
-        est_peak = round(6.20 + max_seqs * (0.25 + 0.58 / 12.0) + 2.20, 2)
-        return _enrich_dual_schema(
-            {
-                "tier_id": "tier1_v5e_1_16gb",
-                "gpu_type": "v5e-1",
-                "accelerator_type": "TPU",
-                "memory_type": "HBM",
-                "colab_accelerator": "TPU",
-                "colab_gpu_type": None,
-                "colab_tpu_type": "v5e-1",
-                "gpu_label": "Google Cloud TPU v5e-1 (16GB HBM · 32.0GB High-RAM)",
-                "vram_gb": 16.0,
-                "system_ram_gb": 32.0,
-                "colab_machine_shape": "hm",
-                "precision_tier": "int4_quantized",
-                "load_in_4bit": True,
-                "max_num_seqs": max_seqs,
-                "max_parallel_agents": MAX_PARALLEL_AGENTS,
-                "max_model_len": MAX_MODEL_LEN,
-                "max_num_batched_tokens": 8192,
-                "estimated_peak_vram_gib": est_peak,
-                "total_qwen_models": n_total,
-                "peak_stage_qwen_models": n_peak,
-                "per_stage_counts": per_stage_counts,
-                "override_mode": norm_override,
-                "rationale": f"n={n_total} Qwen model(s) ({n_peak} peak stage) -> Routed to Google Cloud TPU v5e-1 (16GB HBM, 32.0GB System RAM, Q4 quantized, {max_seqs} active batch slots @ 16k).",
-            }
-        )
-
-    if selected_tier == "T4":
-        max_seqs = 4
-        est_peak = round(6.20 + max_seqs * (0.25 + 0.58 / 12.0) + 2.40, 2)
-        return _enrich_dual_schema(
-            {
-                "tier_id": "tier1_t4_16gb",
-                "gpu_type": "T4",
-                "colab_gpu_type": "T4",
-                "gpu_label": "NVIDIA T4 (16GB VRAM · 25.5GB High-RAM)",
-                "vram_gb": 16.0,
-                "system_ram_gb": 25.5,
-                "colab_machine_shape": "hm",
-                "precision_tier": low_vram_precision_tier,
-                "load_in_4bit": True,
-                "max_num_seqs": max_seqs,
-                "max_parallel_agents": MAX_PARALLEL_AGENTS,
-                "max_model_len": MAX_MODEL_LEN,
-                "max_num_batched_tokens": 8192,
-                "estimated_peak_vram_gib": est_peak,
-                "total_qwen_models": n_total,
-                "peak_stage_qwen_models": n_peak,
-                "per_stage_counts": per_stage_counts,
-                "override_mode": norm_override,
-                "rationale": f"n={n_total} Qwen model(s) ({n_peak} peak stage) -> Routed to NVIDIA T4 (16GB VRAM, 25.5GB System RAM, {low_vram_precision_tier}, {max_seqs} active batch slots @ 16k).",
-            }
-        )
-
-    if selected_tier == "L4":
-        max_seqs = 6
-        est_peak = round(6.20 + max_seqs * (0.25 + 0.58 / 12.0) + 2.40, 2)
-        return _enrich_dual_schema(
-            {
-                "tier_id": "tier2_l4_24gb",
-                "gpu_type": "L4",
-                "colab_gpu_type": "L4",
-                "gpu_label": "NVIDIA L4 (24GB VRAM · 53.0GB High-RAM)",
-                "vram_gb": 24.0,
-                "system_ram_gb": 53.0,
-                "colab_machine_shape": "hm",
-                "precision_tier": low_vram_precision_tier,
-                "load_in_4bit": True,
-                "max_num_seqs": max_seqs,
-                "max_parallel_agents": MAX_PARALLEL_AGENTS,
-                "max_model_len": MAX_MODEL_LEN,
-                "max_num_batched_tokens": 8192,
-                "estimated_peak_vram_gib": est_peak,
-                "total_qwen_models": n_total,
-                "peak_stage_qwen_models": n_peak,
-                "per_stage_counts": per_stage_counts,
-                "override_mode": norm_override,
-                "rationale": f"n={n_total} Qwen models ({n_peak} peak stage) -> Routed to NVIDIA L4 (24GB VRAM, 53.0GB System RAM, {low_vram_precision_tier}, {max_seqs} active batch slots @ 16k).",
-            }
-        )
-
-    if selected_tier == "v6e-1":
-        max_seqs = 8
-        est_peak = round(16.80 + max_seqs * 0.25 + 0.58 + 3.00, 2)
-        return _enrich_dual_schema(
-            {
-                "tier_id": "tier2b_v6e_1_32gb",
-                "gpu_type": "v6e-1",
-                "accelerator_type": "TPU",
-                "memory_type": "HBM",
-                "colab_accelerator": "TPU",
-                "colab_gpu_type": None,
-                "colab_tpu_type": "v6e-1",
-                "gpu_label": "Google Cloud TPU v6e-1 Trillium (32GB HBM · 64.0GB High-RAM)",
-                "vram_gb": 32.0,
-                "system_ram_gb": 64.0,
-                "colab_machine_shape": "hm",
-                "precision_tier": "int4_or_int8",
-                "load_in_4bit": True,
-                "max_num_seqs": max_seqs,
-                "max_parallel_agents": MAX_PARALLEL_AGENTS,
-                "max_model_len": MAX_MODEL_LEN,
-                "max_num_batched_tokens": MAX_NUM_BATCHED_TOKENS,
-                "estimated_peak_vram_gib": est_peak,
-                "total_qwen_models": n_total,
-                "peak_stage_qwen_models": n_peak,
-                "per_stage_counts": per_stage_counts,
-                "override_mode": norm_override,
-                "rationale": f"n={n_total} Qwen models ({n_peak} peak stage) -> Routed to Google Cloud TPU v6e-1 Trillium (32GB HBM, 64.0GB System RAM, Q4/INT8, {max_seqs} parallel slots @ 16k).",
-            }
-        )
-
-    if selected_tier == "A100":
-        max_seqs = 12
-        est_peak = round(17.55 + max_seqs * 0.25 + 0.58 + 4.20, 2)
-        return _enrich_dual_schema(
-            {
-                "tier_id": "tier3_a100_40gb",
-                "gpu_type": "A100",
-                "colab_gpu_type": "A100",
-                "gpu_label": "NVIDIA A100-SXM4-40GB (40GB VRAM · 83.5GB High-RAM)",
-                "vram_gb": 40.0,
-                "system_ram_gb": 83.5,
-                "colab_machine_shape": "hm",
-                "precision_tier": "bfloat16_native",
-                "load_in_4bit": False,
-                "max_num_seqs": max_seqs,
-                "max_parallel_agents": MAX_PARALLEL_AGENTS,
-                "max_model_len": MAX_MODEL_LEN,
-                "max_num_batched_tokens": MAX_NUM_BATCHED_TOKENS,
-                "estimated_peak_vram_gib": est_peak,
-                "total_qwen_models": n_total,
-                "peak_stage_qwen_models": n_peak,
-                "per_stage_counts": per_stage_counts,
-                "override_mode": norm_override,
-                "rationale": f"n={n_total} Qwen models ({n_peak} peak stage) -> Routed to NVIDIA A100 40GB (40GB VRAM, 83.5GB System RAM, native bfloat16, {max_seqs} parallel slots @ 16k).",
-            }
-        )
-
-    if selected_tier == "H100":
-        max_seqs = 16
-        est_peak = round(17.55 + max_seqs * 0.25 + (16.0 / 12.0) * 0.58 + 4.20, 2)
-        return _enrich_dual_schema(
-            {
-                "tier_id": "tier5_h100_80gb",
-                "gpu_type": "H100",
-                "colab_gpu_type": "H100",
-                "gpu_label": "NVIDIA H100 80GB HBM3 (80GB VRAM · 170.0GB High-RAM · Native FP8/BF16)",
-                "vram_gb": 80.0,
-                "system_ram_gb": 170.0,
-                "colab_machine_shape": "hm",
-                "precision_tier": "bfloat16_or_fp8_native",
-                "load_in_4bit": False,
-                "max_num_seqs": max_seqs,
-                "max_parallel_agents": max_seqs,
-                "max_model_len": MAX_MODEL_LEN,
-                "max_num_batched_tokens": MAX_NUM_BATCHED_TOKENS,
-                "estimated_peak_vram_gib": est_peak,
-                "total_qwen_models": n_total,
-                "peak_stage_qwen_models": n_peak,
-                "per_stage_counts": per_stage_counts,
-                "override_mode": norm_override,
-                "rationale": f"n={n_total} Qwen models ({n_peak} peak stage) -> Routed to NVIDIA H100 80GB (80GB VRAM, 170.0GB System RAM, native FP8/BF16, {max_seqs} parallel slots).",
-            }
-        )
-
-    if selected_tier == "G4":
-        max_seqs = 16
-        est_peak = round(35.50 + max_seqs * 0.25 + (16.0 / 12.0) * 0.58 + 4.50, 2)
-        return _enrich_dual_schema(
-            {
-                "tier_id": "tier6_g4_96gb",
-                "gpu_type": "G4",
-                "colab_gpu_type": "G4",
-                "gpu_label": "NVIDIA RTX PRO 6000 Blackwell G4 (96GB VRAM · 192.0GB High-RAM · Native FP8/BF16)",
-                "vram_gb": 96.0,
-                "system_ram_gb": 192.0,
-                "colab_machine_shape": "hm",
-                "precision_tier": "bfloat16_or_fp8_native",
-                "load_in_4bit": False,
-                "max_num_seqs": max_seqs,
-                "max_parallel_agents": max_seqs,
-                "max_model_len": MAX_MODEL_LEN,
-                "max_num_batched_tokens": MAX_NUM_BATCHED_TOKENS,
-                "estimated_peak_vram_gib": est_peak,
-                "total_qwen_models": n_total,
-                "peak_stage_qwen_models": n_peak,
-                "per_stage_counts": per_stage_counts,
-                "override_mode": norm_override,
-                "rationale": f"n={n_total} Qwen models ({n_peak} peak stage) -> Routed to NVIDIA G4 96GB (96GB VRAM, 192.0GB System RAM, native FP8/BF16, {max_seqs} parallel slots).",
-            }
-        )
-
-    max_seqs = 16
-    est_peak = round(17.55 + max_seqs * 0.25 + (16.0 / 12.0) * 0.58 + 4.20, 2)
+    tier_spec = GPU_TIER_SPECS[selected_tier]
+    vram_gib = float(tier_spec["usable_vram_gib"])
+    ram_gib = float(tier_spec["usable_host_ram_gib"])
+    display_label = str(tier_spec.get("display_label") or selected_tier)
     return _enrich_dual_schema(
         {
-            "tier_id": "tier4_a100_80gb",
-            "gpu_type": "A100-80GB",
-            "colab_gpu_type": "A100",
-            "gpu_label": "NVIDIA A100 80GB / H100 (80GB VRAM · 167.0GB High-RAM · A100-40GB 12x Compatible)",
-            "vram_gb": 80.0,
-            "system_ram_gb": 167.0,
+            "tier_id": _tier_id_for_canonical(selected_tier),
+            "gpu_type": selected_tier,
+            "accelerator_type": str(tier_spec["accelerator_type"]),
+            "memory_type": str(tier_spec["memory_type"]),
+            "colab_accelerator": str(tier_spec["colab_accelerator"]),
+            "colab_gpu_type": tier_spec["colab_gpu_type"],
+            "colab_tpu_type": tier_spec["colab_tpu_type"],
+            "compute_capability": tier_spec.get("compute_capability"),
+            "gpu_label": f"{display_label} ({vram_gib:.2f} GiB {tier_spec['memory_type']} · {ram_gib:.1f} GiB High-RAM)",
+            "vram_gb": vram_gib,
+            "system_ram_gb": ram_gib,
             "colab_machine_shape": "hm",
-            "precision_tier": "bfloat16_native",
-            "load_in_4bit": False,
-            "max_num_seqs": max_seqs,
-            "max_parallel_agents": max_seqs,
-            "max_model_len": MAX_MODEL_LEN,
-            "max_num_batched_tokens": MAX_NUM_BATCHED_TOKENS,
-            "estimated_peak_vram_gib": est_peak,
+            "max_parallel_agents": max(MAX_PARALLEL_AGENTS, n_total),
             "total_qwen_models": n_total,
             "peak_stage_qwen_models": n_peak,
             "per_stage_counts": per_stage_counts,
             "override_mode": norm_override,
-            "rationale": f"n={n_total} Qwen models ({n_peak} peak stage across multi-stage fleet) -> Routed to NVIDIA A100 80GB / H100 (80GB VRAM, 167.0GB System RAM, native bfloat16, {max_seqs} parallel slots @ 16k; A100 40GB 12-slot compatible).",
+            "rationale": (
+                f"n={n_total} model(s) ({n_peak} peak stage) -> Routed to {display_label} "
+                f"({vram_gib:.2f} GiB {tier_spec['memory_type']}, {ram_gib:.1f} GiB host RAM; native engine handles KV/context/batching)."
+            ),
         }
     )
 
@@ -1088,23 +645,15 @@ def route_gpu_for_multi_model_agents(
     *,
     gpu_override: Optional[str] = "auto",
     repo_dir: Optional[Union[str, Path]] = None,
-    min_kv_headroom_gb: float = 4.0,
     config: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Routes GPU 1 for x configured models and n parallel agents (Spec 867 / Spec 869).
-
-    Loads only models with n_i > 0 into GPU 1 VRAM (once per active model);
-    models with n_i == 0 are excluded from stack_models and allocated 0.0 GB VRAM.
-    Sizes GPU 1 across all 8 Spec 865 hardware tiers (T4, L4, A100-40GB,
-    A100-80GB, H100, G4, B200, V6E-1) with dynamic KV-aware max_num_seqs.
-    """
+    """Coarse single-GPU multi-model tier router sourced strictly from `platodoom.catalog.GPU_TIER_SPECS` (zero custom serving math)."""
     from platodoom.catalog import GPU_TIER_SPECS, resolve_multi_model_agent_allocation
 
     custom_models = (config or {}).get("custom_models") if isinstance(config, dict) else None
     resolved = resolve_multi_model_agent_allocation(
         model_allocations,
         gpu_tier=gpu_override or "auto",
-        min_kv_headroom_gb=min_kv_headroom_gb,
         custom_models=custom_models,
         config=config,
     )
@@ -1125,17 +674,12 @@ def route_gpu_for_multi_model_agents(
             "colab_accelerator": "None",
             "colab_gpu_type": "None",
             "colab_tpu_type": None,
-            "gpu_label": "None (Zero Active Agents — 0 GB GPU VRAM)",
+            "compute_capability": None,
+            "gpu_label": "None (Zero Active Agents — 0 GiB GPU VRAM)",
             "vram_gb": 0.0,
             "system_ram_gb": 0.0,
             "colab_machine_shape": "standard",
-            "precision_tier": "none",
-            "load_in_4bit": False,
-            "max_num_seqs": 0,
             "max_parallel_agents": 0,
-            "max_model_len": MAX_MODEL_LEN,
-            "max_num_batched_tokens": 0,
-            "estimated_peak_vram_gib": 0.0,
             "total_qwen_models": 0,
             "peak_stage_qwen_models": 0,
             "per_stage_counts": {},
@@ -1153,49 +697,15 @@ def route_gpu_for_multi_model_agents(
             "agent_counts": agent_counts,
             "vram_allocated_by_model": vram_by_model,
             "estimated_weights_gb": 0.0,
-            "kv_headroom_gb": 0.0,
-            "rationale": "All configured models have n_i == 0 active agents; 0 models loaded and 0 GB VRAM required.",
+            "remaining_vram_gib": 0.0,
+            "rationale": "All configured models have n_i == 0 active agents; 0 models loaded and 0 GiB VRAM required.",
         }
     else:
         tier_spec = GPU_TIER_SPECS[hw_tier]
-        is_tpu = tier_spec.get("accelerator_type") == "TPU"
-        vram_gb = float(tier_spec["vram_gb"])
-        sys_ram_gb = float(tier_spec["system_ram_gb"])
-        all_q4 = bool(active_models) and all(str(m.get("precision", "")).upper() == "Q4" for m in active_models)
+        vram_gb = float(tier_spec["usable_vram_gib"])
+        sys_ram_gb = float(tier_spec["usable_host_ram_gib"])
+        display_label = str(tier_spec.get("display_label") or hw_tier)
 
-        tier_meta_map: Dict[str, Tuple[str, str, Optional[str], Optional[str], int]] = {
-            "v5e-1": ("tier1_v5e_1_16gb", "v5e-1", None, "v5e-1", 4),
-            "T4": ("tier1_t4_16gb", "T4", "T4", None, 32),
-            "L4": ("tier2_l4_24gb", "L4", "L4", None, 64),
-            "v6e-1": ("tier8_v6e_1_32gb", "v6e-1", None, "v6e-1", 8),
-            "V6E-1": ("tier8_v6e_1_32gb", "v6e-1", None, "v6e-1", 8),
-            "A100": ("tier3_a100_40gb", "A100", "A100", None, 96),
-            "A100-40GB": ("tier3_a100_40gb", "A100", "A100", None, 96),
-            "A100-80GB": ("tier4_a100_80gb", "A100-80GB", "A100", None, 128),
-            "H100": ("tier5_h100_80gb", "H100", "H100", None, 160),
-            "G4": ("tier6_g4_96gb", "G4", "G4", None, 192),
-            "B200": ("tier7_b200_180gb", "B200", "B200", None, 256),
-        }
-        tier_id, gpu_type_str, colab_gpu, colab_tpu, hw_default_seqs = tier_meta_map.get(
-            hw_tier,
-            (f"tier_{hw_tier.lower()}", hw_tier, hw_tier, None, 32),
-        )
-        if is_tpu:
-            max_seqs = max(hw_default_seqs, min(16, max((int(m["agent_count"]) for m in active_models), default=1)))
-        else:
-            primary_alias = str(active_models[0]["alias"]) if active_models else UNIFIED_MODEL_ALIAS
-            kv_dt = "fp8" if hw_tier in ("L4", "H100", "G4", "B200") else "auto"
-            max_seqs = _compute_dynamic_max_num_seqs(
-                free_vram_gb=vram_gb,
-                weights_gb=float(resolved["total_weights_gb"]),
-                model_alias=primary_alias,
-                max_model_len=MAX_MODEL_LEN,
-                kv_cache_dtype=kv_dt,
-                requested_agents=max(1, total_agents),
-                active_slot_count=max(1, len(active_models)),
-            )
-
-        est_peak = min(vram_gb, round(float(resolved["estimated_peak_vram_gb"]), 2))
         active_summary = ", ".join(
             f"{m['alias']}@{m['precision']}:{m['agent_count']}" for m in active_models
         ) or "none"
@@ -1203,32 +713,21 @@ def route_gpu_for_multi_model_agents(
             f"{m['alias']}:0" for m in inactive_models
         ) or "none"
 
-        precision_tier_str = (
-            "int4_quantized"
-            if (is_tpu and all_q4)
-            else ("gptq_4bit" if all_q4 else "bfloat16_or_fp8_native")
-        )
-
         base_profile = {
-            "tier_id": tier_id,
-            "gpu_type": gpu_type_str,
+            "tier_id": _tier_id_for_canonical(hw_tier),
+            "gpu_type": hw_tier,
             "hardware_tier": hw_tier,
-            "accelerator_type": "TPU" if is_tpu else "GPU",
-            "memory_type": str(tier_spec.get("memory_type", "HBM" if is_tpu else "VRAM")),
-            "colab_accelerator": "TPU" if is_tpu else "GPU",
-            "colab_gpu_type": colab_gpu,
-            "colab_tpu_type": colab_tpu,
-            "gpu_label": f"{tier_spec.get('label') or (f'Cloud TPU {hw_tier}' if is_tpu else f'NVIDIA {hw_tier}')} ({vram_gb:.1f}GB {tier_spec.get('memory_type', 'VRAM')} · {sys_ram_gb:.1f}GB High-RAM)",
+            "accelerator_type": str(tier_spec["accelerator_type"]),
+            "memory_type": str(tier_spec["memory_type"]),
+            "colab_accelerator": str(tier_spec["colab_accelerator"]),
+            "colab_gpu_type": tier_spec["colab_gpu_type"],
+            "colab_tpu_type": tier_spec["colab_tpu_type"],
+            "compute_capability": tier_spec.get("compute_capability"),
+            "gpu_label": f"{display_label} ({vram_gb:.2f} GiB {tier_spec['memory_type']} · {sys_ram_gb:.1f} GiB High-RAM)",
             "vram_gb": vram_gb,
             "system_ram_gb": sys_ram_gb,
             "colab_machine_shape": "hm",
-            "precision_tier": precision_tier_str,
-            "load_in_4bit": all_q4,
-            "max_num_seqs": max_seqs,
-            "max_parallel_agents": max(max_seqs, total_agents),
-            "max_model_len": MAX_MODEL_LEN,
-            "max_num_batched_tokens": 8192 if vram_gb <= 24.0 else MAX_NUM_BATCHED_TOKENS,
-            "estimated_peak_vram_gib": est_peak,
+            "max_parallel_agents": max(1, total_agents),
             "total_qwen_models": len(active_models),
             "peak_stage_qwen_models": total_agents,
             "per_stage_counts": agent_counts,
@@ -1246,11 +745,11 @@ def route_gpu_for_multi_model_agents(
             "agent_counts": agent_counts,
             "vram_allocated_by_model": vram_by_model,
             "estimated_weights_gb": float(resolved["total_weights_gb"]),
-            "kv_headroom_gb": float(resolved["free_kv_gb"]),
+            "remaining_vram_gib": float(resolved["remaining_vram_gib"]),
             "rationale": (
                 f"GPU 1 multi-model allocation (active=[{active_summary}], unloaded_zero_agent=[{inactive_summary}], "
-                f"total_agents={total_agents}) -> Routed to {hw_tier} ({vram_gb:.1f}GB, "
-                f"weights={resolved['total_weights_gb']}GB, free_kv={resolved['free_kv_gb']}GB)."
+                f"total_agents={total_agents}) -> Routed to {display_label} ({vram_gb:.2f} GiB, "
+                f"weights={resolved['total_weights_gb']} GiB, remaining={resolved['remaining_vram_gib']} GiB)."
             ),
         }
 
@@ -1267,13 +766,7 @@ def route_gpu_for_multi_model_agents(
             "vramGb": base_profile["vram_gb"],
             "systemRamGb": base_profile["system_ram_gb"],
             "colabMachineShape": base_profile["colab_machine_shape"],
-            "precisionTier": base_profile["precision_tier"],
-            "loadIn4Bit": base_profile["load_in_4bit"],
-            "maxNumSeqs": base_profile["max_num_seqs"],
             "maxParallelAgents": base_profile["max_parallel_agents"],
-            "maxModelLen": base_profile["max_model_len"],
-            "maxNumBatchedTokens": base_profile["max_num_batched_tokens"],
-            "estimatedPeakVramGib": base_profile["estimated_peak_vram_gib"],
             "totalQwenModels": base_profile["total_qwen_models"],
             "peakStageQwenModels": base_profile["peak_stage_qwen_models"],
             "perStageCounts": base_profile["per_stage_counts"],
@@ -1289,7 +782,7 @@ def route_gpu_for_multi_model_agents(
             "agentCounts": base_profile["agent_counts"],
             "vramAllocatedByModel": base_profile["vram_allocated_by_model"],
             "estimatedWeightsGb": base_profile["estimated_weights_gb"],
-            "kvHeadroomGb": base_profile["kv_headroom_gb"],
+            "remainingVramGib": base_profile["remaining_vram_gib"],
         }
     )
     if repo_dir is not None:
@@ -1297,126 +790,6 @@ def route_gpu_for_multi_model_agents(
         base_profile["project_root"] = str(proj)
         base_profile["dir_slug"] = compute_dir_slug(proj)
     return base_profile
-
-
-def compute_serving_concurrency_config(
-    total_vram_gb: float,
-    max_model_len: int = MAX_MODEL_LEN,
-    target_parallel_agents: int = MAX_PARALLEL_AGENTS,
-    force_4bit: Optional[bool] = None,
-    *,
-    model_alias: str = UNIFIED_MODEL_ALIAS,
-    kv_cache_dtype: str = "auto",
-) -> Dict[str, Any]:
-    """Computes first-principles Single-GPU Parallel Serving parameters (Spec 853 FR-3 / Spec 869).
-
-    Uses exact architecture KV-cache and GatedDeltaNet / MLA recurrent state sizing
-    (_estimate_model_kv_and_state_footprint) and dynamic vLLM continuous-batching
-    concurrency (_compute_dynamic_max_num_seqs).
-    """
-    if total_vram_gb < 14.0:
-        raise RuntimeError(
-            f"Insufficient GPU VRAM ({total_vram_gb:.2f} GB < 14.0 GB minimum) for {model_alias} serving."
-        )
-
-    tier_info = select_qwen35_precision_tier(total_vram_gb=total_vram_gb, force_4bit=force_4bit)
-    load_in_4bit = bool(tier_info["load_in_4bit"])
-    footprint = _estimate_model_kv_and_state_footprint(
-        model_alias,
-        max_model_len=max_model_len,
-        kv_cache_dtype=kv_cache_dtype,
-    )
-    kv_per_agent_gib = float(footprint["kv_gb_per_seq_at_max_len"])
-    recurrent_per_agent_gib = float(footprint["gdn_gb_per_seq"])
-
-    if not load_in_4bit and total_vram_gb >= 38.0:
-        base_weights_gib = 17.55
-        active_seqs = int(target_parallel_agents)
-        kv_total_gib = round(active_seqs * kv_per_agent_gib, 3)
-        recurrent_total_gib = round(active_seqs * recurrent_per_agent_gib, 3)
-        workspace_gib = 1.20
-        peak_vram_gib = round(base_weights_gib + kv_total_gib + recurrent_total_gib + workspace_gib, 2)
-        dynamic_seqs = _compute_dynamic_max_num_seqs(
-            free_vram_gb=total_vram_gb,
-            weights_gb=base_weights_gib,
-            model_alias=model_alias,
-            max_model_len=max_model_len,
-            kv_cache_dtype=kv_cache_dtype,
-            requested_agents=target_parallel_agents,
-        )
-        return {
-            "model": model_alias,
-            "precision_tier": "bfloat16_native",
-            "dtype": "bfloat16",
-            "load_in_4bit": False,
-            "tf32": True,
-            "max_num_seqs": active_seqs,
-            "dynamic_max_num_seqs": dynamic_seqs,
-            "max_parallel_agents": int(target_parallel_agents),
-            "max_model_len": int(max_model_len),
-            "max_num_batched_tokens": int(max_model_len),
-            "enable_chunked_prefill": True,
-            "last_token_only_lm_head": True,
-            "gpu_memory_utilization": 0.90,
-            "queue_timeout_sec": 300.0,
-            "base_weights_gib": base_weights_gib,
-            "kv_cache_gib": kv_total_gib,
-            "recurrent_state_gib": recurrent_total_gib,
-            "kv_bytes_per_token": float(footprint["kv_bytes_per_token"]),
-            "gdn_bytes_per_seq": float(footprint["gdn_bytes_per_seq"]),
-            "workspace_gib": workspace_gib,
-            "estimated_peak_vram_gib": peak_vram_gib,
-            "total_vram_gb": float(total_vram_gb),
-        }
-
-    # Constrained-VRAM fallback (15.0 <= VRAM < 38.0 GB)
-    base_weights_gib = 6.20
-    workspace_gib = 2.40
-    budget_gib = 0.85 * float(total_vram_gb)
-    available_for_seqs = max(0.5, budget_gib - base_weights_gib - workspace_gib)
-    per_seq_cost = max(0.05, kv_per_agent_gib + recurrent_per_agent_gib)
-    active_seqs = max(2, min(int(target_parallel_agents), int(available_for_seqs // per_seq_cost)))
-    kv_total_gib = round(active_seqs * kv_per_agent_gib, 3)
-    recurrent_total_gib = round(active_seqs * recurrent_per_agent_gib, 3)
-    peak_vram_gib = round(base_weights_gib + kv_total_gib + recurrent_total_gib + workspace_gib, 2)
-    dynamic_seqs = _compute_dynamic_max_num_seqs(
-        free_vram_gb=total_vram_gb,
-        weights_gb=base_weights_gib,
-        model_alias=model_alias,
-        max_model_len=max_model_len,
-        kv_cache_dtype=kv_cache_dtype,
-        requested_agents=target_parallel_agents,
-    )
-    norm_alias = str(model_alias or "").strip().lower()
-    constrained_prec = (
-        "gptq_4bit"
-        if bool(norm_alias)
-        else "nf4_4bit"
-    )
-    return {
-        "model": model_alias,
-        "precision_tier": constrained_prec,
-        "dtype": "bfloat16",
-        "load_in_4bit": True,
-        "tf32": True,
-        "max_num_seqs": active_seqs,
-        "dynamic_max_num_seqs": dynamic_seqs,
-        "max_parallel_agents": int(target_parallel_agents),
-        "max_model_len": int(max_model_len),
-        "max_num_batched_tokens": min(int(max_model_len), 8192),
-        "enable_chunked_prefill": True,
-        "last_token_only_lm_head": True,
-        "gpu_memory_utilization": 0.85,
-        "queue_timeout_sec": 300.0,
-        "base_weights_gib": base_weights_gib,
-        "kv_cache_gib": kv_total_gib,
-        "recurrent_state_gib": recurrent_total_gib,
-        "kv_bytes_per_token": float(footprint["kv_bytes_per_token"]),
-        "gdn_bytes_per_seq": float(footprint["gdn_bytes_per_seq"]),
-        "workspace_gib": workspace_gib,
-        "estimated_peak_vram_gib": peak_vram_gib,
-        "total_vram_gb": float(total_vram_gb),
-    }
 
 
 def normalize_colab_endpoint_url(raw_url: str) -> str:
@@ -1767,178 +1140,76 @@ def load_gpu_routing_profile(
     return None
 
 
-_RECOGNIZED_SERVED_MODEL_IDS = {
-    UNIFIED_MODEL_ALIAS,
-    "qwen-9b",
-    "r1-14b",
-    "qwen-27b",
-    "qwen3.8-27b",
-    "qwen-27b-38",
-    "qwen-35b-moe",
-    "r1-32b",
-    "qwen-30b-moe",
-    "qwen-coder-30b-moe",
-    "qwen-14b",
-    "qwen-8b",
-    "qwen-4b",
-    "qwen-122b-moe",
-    "r1-7b",
-    "deepseek-v2-lite",
-    "flux-klein-4b",
-    "flux-klein-9b",
-    "z-image-turbo",
-}
-
 _RECOGNIZED_SERVED_MODEL_SUBSTRINGS = (
     "qwen3.5",
     "qwen3.6",
     "qwen3.8",
     "qwen3-",
     "qwen/qwen3",
+    "qwen4",
+    "cyber-frost",
+    "obliterated",
     "deepseek-r1-distill-qwen",
     "deepseek-v2-lite",
     "sandcastle-qwen",
 )
 
-
-_MODEL_EQUIVALENCE_GROUPS: Tuple[Set[str], ...] = (
-    {
-        "qwen-9b",
-        "qwen/qwen3.5-9b",
-        "qwen/qwen3.5-9b-gptq-int4",
-        "cyankiwi/qwen3.5-9b-awq-4bit",
-        "mssfj/qwen3.5-9b-gptq-int4",
-        "quanttrio/qwen3.5-9b-awq",
-    },
-    {
-        "r1-14b",
-        "deepseek-ai/deepseek-r1-distill-qwen-14b",
-        "casperhansen/deepseek-r1-distill-qwen-14b-awq",
-    },
-    {
-        "qwen-27b",
-        "qwen/qwen3.5-27b",
-        "qwen/qwen3.6-27b",
-        "qwen/qwen3.5-27b-gptq-int4",
-        "qwen/qwen3.5-27b-awq",
-        "cyankiwi/qwen3.5-27b-awq-4bit",
-        "alennnndy/qwen3.6-27b-awq-4bit",
-        "qwen/qwen3.5-27b-fp8",
-    },
-    {
-        "qwen3.8-27b",
-        "qwen-27b-38",
-        "qwen/qwen3.8-27b",
-        "qwen/qwen3.8-27b-fp8",
-        "cyankiwi/qwen3.8-27b-awq-int4",
-    },
-    {
-        "qwen-35b-moe",
-        "qwen/qwen3.5-35b-a3b",
-        "qwen/qwen3.5-35b-a3b-gptq-int4",
-        "qwen/qwen3.5-35b-a3b-fp8",
-        "qwen/qwen3.6-35b-a3b",
-        "qwen/qwen3.6-35b-a3b-gptq-int4",
-        "quanttrio/qwen3.6-35b-a3b-awq",
-        "cyankiwi/qwen3.6-35b-a3b-awq-4bit",
-    },
-    {
-        "r1-32b",
-        "deepseek-ai/deepseek-r1-distill-qwen-32b",
-        "casperhansen/deepseek-r1-distill-qwen-32b-awq",
-    },
-    {
-        "qwen-30b-moe",
-        "qwen/qwen3-30b-a3b",
-        "qwen/qwen3-30b-a3b-awq",
-        "qwen/qwen3-30b-a3b-gptq-int4",
-        "stelterlab/qwen3-30b-a3b-instruct-2507-awq",
-        "qwen/qwen3-30b-a3b-fp8",
-    },
-    {
-        "qwen-coder-30b-moe",
-        "qwen/qwen3-coder-30b-a3b-instruct",
-        "cyankiwi/qwen3-coder-30b-a3b-instruct-awq-4bit",
-        "qwen/qwen3-coder-30b-a3b-instruct-awq",
-        "qwen/qwen3-coder-30b-a3b-instruct-gptq-int4",
-        "qwen/qwen3-coder-30b-a3b-instruct-fp8",
-    },
-    {
-        "qwen-14b",
-        "qwen/qwen3-14b",
-        "qwen/qwen3-14b-awq",
-        "qwen/qwen3-14b-fp8",
-    },
-    {
-        "qwen-8b",
-        "qwen/qwen3-8b",
-        "qwen/qwen3-8b-awq",
-        "qwen/qwen3-8b-fp8",
-    },
-    {
-        "qwen-4b",
-        "qwen/qwen3-4b",
-        "qwen/qwen3-4b-awq",
-        "qwen/qwen3-4b-fp8",
-    },
-    {
-        "qwen-122b-moe",
-        "qwen/qwen3.5-122b-a10b",
-        "qwen/qwen3.5-122b-a10b-gptq-int4",
-        "qwen/qwen3.5-122b-a10b-fp8",
-    },
-    {
-        "r1-7b",
-        "deepseek-ai/deepseek-r1-distill-qwen-7b",
-        "casperhansen/deepseek-r1-distill-qwen-7b-awq",
-    },
-    {
-        "deepseek-v2-lite",
-        "deepseek-ai/deepseek-v2-lite-chat",
-        "deepseek-ai/deepseek-v2-lite",
-        "techxgenus/deepseek-v2-lite-chat-awq",
-        "casperhansen/deepseek-v2-lite-chat-awq",
-    },
-    {"flux-klein-4b", "black-forest-labs/flux.2-klein-4b", "black-forest-labs/flux.2-klein-base-4b", "black-forest-labs/flux.2-klein-4b-fp8"},
-    {"flux-klein-9b", "black-forest-labs/flux.2-klein-9b", "unsloth/flux.2-klein-9b-gguf"},
-    {"z-image-turbo", "tongyi-mai/z-image-turbo", "unsloth/z-image-turbo-fp8"},
-)
-
-try:
-    from platodoom.catalog import BUILTIN_MODEL_CATALOG as _API_SSOT_CATALOG
-
-    for _cat_alias, _cat_prof in _API_SSOT_CATALOG.items():
-        _RECOGNIZED_SERVED_MODEL_IDS.add(_cat_alias)
-        for _repo_key in ("hf_repo_id", "quantized_hf_repo_id", "fallback_hf_repo_id"):
-            _rv = str(_cat_prof.get(_repo_key) or "").strip()
-            if _rv:
-                _RECOGNIZED_SERVED_MODEL_IDS.add(_rv)
-        for _pv in (_cat_prof.get("precision_variants") or {}).values():
-            if isinstance(_pv, dict) and _pv.get("hf_repo_id"):
-                _RECOGNIZED_SERVED_MODEL_IDS.add(str(_pv["hf_repo_id"]).strip())
-except Exception:
-    pass
-
-_KNOWN_DISTINCT_ALIASES: Set[str] = {
-    "qwen-9b",
-    "r1-14b",
-    "qwen-27b",
-    "qwen3.8-27b",
-    "qwen-27b-38",
-    "qwen-35b-moe",
-    "r1-32b",
-    "qwen-30b-moe",
-    "qwen-coder-30b-moe",
-    "qwen-14b",
-    "qwen-8b",
-    "qwen-4b",
-    "qwen-122b-moe",
-    "r1-7b",
-    "deepseek-v2-lite",
-    "flux-klein-4b",
-    "flux-klein-9b",
-    "z-image-turbo",
+_LEGACY_MODEL_ALIAS_COMPAT: Dict[str, Set[str]] = {
+    "qwen3.8-27b": {"qwen-27b-38"},
+    "qwen-27b": {"qwen/qwen3.6-27b", "qwen/qwen3.5-27b-gptq-int4", "qwen/qwen3.5-27b-awq"},
+    "qwen-35b-moe": {"qwen/qwen3.6-35b-a3b", "qwen/qwen3.6-35b-a3b-gptq-int4", "cyankiwi/qwen3.6-35b-a3b-awq-4bit"},
+    "qwen-30b-moe": {"qwen/qwen3-30b-a3b-awq"},
+    "qwen-coder-30b-moe": {"qwen/qwen3-coder-30b-a3b-instruct-awq", "qwen/qwen3-coder-30b-a3b-instruct-gptq-int4"},
+    "deepseek-v2-lite": {"deepseek-ai/deepseek-v2-lite", "casperhansen/deepseek-v2-lite-chat-awq"},
 }
+
+
+def _collect_ssot_profile_identifiers(cat_alias: str, cat_prof: Dict[str, Any]) -> Set[str]:
+    """Derives all recognized lowercase identifiers (alias, safetensors repos, GGUF repos/filenames) from SSOT catalog."""
+    ids: Set[str] = {cat_alias.lower()}
+    ids.update(_LEGACY_MODEL_ALIAS_COMPAT.get(cat_alias.lower(), set()))
+    for r_key in ("hf_repo_id", "base_hf_repo_id", "quantized_hf_repo_id", "fallback_hf_repo_id"):
+        r_val = str(cat_prof.get(r_key) or "").strip().lower()
+        if r_val:
+            ids.add(r_val)
+    for q_repo in (cat_prof.get("quantized_repo_ids") or {}).values():
+        qv = str(q_repo or "").strip().lower()
+        if qv:
+            ids.add(qv)
+    for pv in (cat_prof.get("precision_variants") or {}).values():
+        if isinstance(pv, dict):
+            pv_repo = str(pv.get("hf_repo_id") or "").strip().lower()
+            if pv_repo:
+                ids.add(pv_repo)
+    for ga in (cat_prof.get("gguf_artifacts") or []):
+        if isinstance(ga, dict):
+            ga_repo = str(ga.get("hf_repo_id") or "").strip().lower()
+            if ga_repo:
+                ids.add(ga_repo)
+            ga_file = str(ga.get("filename") or "").strip().lower()
+            if ga_file:
+                ids.add(ga_file)
+                ids.add(Path(ga_file).name.lower())
+    return ids
+
+
+def _get_known_distinct_aliases() -> Set[str]:
+    from platodoom.catalog import BUILTIN_MODEL_CATALOG
+
+    aliases = {alias.lower() for alias in BUILTIN_MODEL_CATALOG.keys()}
+    aliases.add("qwen-27b-38")
+    return aliases
+
+
+def _get_recognized_served_model_ids() -> Set[str]:
+    from platodoom.catalog import BUILTIN_MODEL_CATALOG
+
+    out: Set[str] = {UNIFIED_MODEL_ALIAS.lower(), UNIFIED_MODEL_ALIAS}
+    for alias, prof in BUILTIN_MODEL_CATALOG.items():
+        out.add(alias)
+        out.update(_collect_ssot_profile_identifiers(alias, prof))
+    return out
+
 
 _DNS_ERROR_MARKERS: Tuple[str, ...] = (
     "nodename nor servname provided",
@@ -1979,59 +1250,34 @@ def resolve_serving_bearer_token(
 
 
 def resolve_expected_model_identifiers(expected_model: str) -> Set[str]:
-    """Resolves a strict closed set of lowercase identifiers (alias, canonical repo, quantized repo) for expected_model."""
+    """Resolves a strict closed set of lowercase identifiers (alias, canonical repo, precision variants, GGUF repos) from SSOT catalog."""
     raw = str(expected_model or "").strip()
     if not raw:
         return set()
+    if "@" in raw and not Path(raw).expanduser().exists():
+        raw = raw.split("@", 1)[0].strip()
     norm = raw.lower()
     accepted: Set[str] = {norm}
 
-    for grp in _MODEL_EQUIVALENCE_GROUPS:
-        if norm in grp:
-            accepted.update(grp)
+    from platodoom.catalog import BUILTIN_MODEL_CATALOG, resolve_model_profile
 
-    try:
-        from platodoom.catalog import BUILTIN_MODEL_CATALOG, resolve_model_profile
+    known_distinct = _get_known_distinct_aliases()
+    if norm in BUILTIN_MODEL_CATALOG:
+        accepted.update(_collect_ssot_profile_identifiers(norm, BUILTIN_MODEL_CATALOG[norm]))
+    else:
+        for c_alias, c_prof in BUILTIN_MODEL_CATALOG.items():
+            c_ids = _collect_ssot_profile_identifiers(c_alias, c_prof)
+            if norm in c_ids:
+                accepted.update(c_ids)
 
-        def _collect_profile_ids(cat_alias: str, cat_prof: Dict[str, Any]) -> Set[str]:
-            ids: Set[str] = {cat_alias.lower()}
-            for r_key in ("hf_repo_id", "quantized_hf_repo_id", "fallback_hf_repo_id"):
-                r_val = str(cat_prof.get(r_key) or "").strip().lower()
-                if r_val:
-                    ids.add(r_val)
-            for pv in (cat_prof.get("precision_variants") or {}).values():
-                if isinstance(pv, dict):
-                    pv_repo = str(pv.get("hf_repo_id") or "").strip().lower()
-                    if pv_repo:
-                        ids.add(pv_repo)
-                    for fb_r in pv.get("fallback_hf_repo_ids") or ():
-                        fb_s = str(fb_r or "").strip().lower()
-                        if fb_s:
-                            ids.add(fb_s)
-            return ids
-
-        if norm in BUILTIN_MODEL_CATALOG:
-            accepted.update(_collect_profile_ids(norm, BUILTIN_MODEL_CATALOG[norm]))
-        else:
-            for c_alias, c_prof in BUILTIN_MODEL_CATALOG.items():
-                c_ids = _collect_profile_ids(c_alias, c_prof)
-                if norm in c_ids:
-                    accepted.update(c_ids)
-                    for grp in _MODEL_EQUIVALENCE_GROUPS:
-                        if c_alias.lower() in grp:
-                            accepted.update(grp)
-
-        if norm not in _KNOWN_DISTINCT_ALIASES:
-            prof = resolve_model_profile(raw)
-            prof_alias = str(prof.get("model_alias") or "").strip().lower()
-            prof_repo = str(prof.get("hf_repo_id") or "").strip().lower()
-            if prof_alias and prof_alias == norm:
-                accepted.add(prof_alias)
-                if prof_repo:
-                    accepted.add(prof_repo)
-    except Exception:
-        pass
-
+    if norm not in known_distinct:
+        prof = resolve_model_profile(raw)
+        prof_alias = str(prof.get("alias") or "").strip().lower()
+        prof_repo = str(prof.get("hf_repo_id") or "").strip().lower()
+        if prof_alias and prof_alias == norm:
+            accepted.add(prof_alias)
+            if prof_repo:
+                accepted.add(prof_repo)
     return accepted
 
 
@@ -2042,10 +1288,17 @@ def _normalize_served_model_candidate(raw_id: str) -> Set[str]:
     lower = cleaned.lower()
     out: Set[str] = {lower}
     if "/" in cleaned and (cleaned.startswith("/") or cleaned.startswith("./")):
-        leaf = Path(cleaned).name.lower()
+        p = Path(cleaned)
+        leaf = p.name.lower()
         out.add(leaf)
         if "--" in leaf:
             out.add(leaf.replace("--", "/", 1))
+        # Also include parent directory slug for staged GGUF paths (/content/models/<org--repo>/<file.gguf>)
+        parent_name = p.parent.name.lower()
+        if parent_name:
+            out.add(parent_name)
+            if "--" in parent_name:
+                out.add(parent_name.replace("--", "/", 1))
     return out
 
 
@@ -2075,12 +1328,13 @@ def _matches_single_expected_model(
     accepted = resolve_expected_model_identifiers(single_expected)
     if not accepted:
         return False
+    known_distinct = _get_known_distinct_aliases()
     for m in models:
         m_candidates = _normalize_served_model_candidate(m)
         if m_candidates & accepted:
             return True
         m_lower = str(m or "").strip().lower()
-        if model_roots and m in model_roots and m_lower not in _KNOWN_DISTINCT_ALIASES:
+        if model_roots and m in model_roots and m_lower not in known_distinct:
             root_candidates = _normalize_served_model_candidate(model_roots[m])
             if root_candidates & accepted:
                 return True
@@ -2098,8 +1352,9 @@ def _is_recognized_served_model(
     if expected_list:
         return all(_matches_single_expected_model(models, exp, model_roots=model_roots) for exp in expected_list)
 
+    recognized_ids = _get_recognized_served_model_ids()
     for m in models:
-        if m in _RECOGNIZED_SERVED_MODEL_IDS:
+        if m in recognized_ids or m.lower() in recognized_ids:
             return True
         ml = m.lower()
         if any(sub in ml for sub in _RECOGNIZED_SERVED_MODEL_SUBSTRINGS):
@@ -2136,6 +1391,104 @@ def is_transient_tunnel_dns_error(exc: BaseException | str, endpoint_url: str = 
     return False
 
 
+def probe_colab_health(
+    endpoint_url: str,
+    *,
+    bearer_token: Optional[str] = None,
+    api_key: Optional[str] = None,
+    timeout_sec: float = 5.0,
+) -> Dict[str, Any]:
+    """Queries live `GET <origin>/health` on the Colab Port-8000 supervisor and returns measured engine telemetry."""
+    base_v1 = normalize_colab_endpoint_url(endpoint_url)
+    if not base_v1:
+        return {"ok": False, "http_status": 0, "error": "Empty endpoint URL"}
+    origin = base_v1[:-3] if base_v1.endswith("/v1") else base_v1
+    health_url = f"{origin}/health"
+    token = resolve_serving_bearer_token(bearer_token=bearer_token, api_key=api_key)
+    req = urllib.request.Request(
+        health_url,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "ngrok-skip-browser-warning": "true",
+            "User-Agent": "Sandcastle-Colab-Probe/1.0",
+        },
+        method="GET",
+    )
+    t0 = time.perf_counter()
+    try:
+        with _open_http_request(req, timeout=max(0.2, float(timeout_sec))) as resp:
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            raw = resp.read().decode("utf-8")
+            payload = json.loads(raw) if raw.strip() else {}
+            if not isinstance(payload, dict):
+                payload = {}
+            out = dict(payload)
+            out["http_status"] = int(resp.status)
+            out["latency_ms"] = latency_ms
+            out["endpoint_url"] = origin
+            out["ok"] = int(resp.status) == 200 and bool(payload.get("loaded", True))
+            out["error"] = None if out["ok"] else str(payload.get("status") or f"HTTP {resp.status}")
+            return out
+    except urllib.error.HTTPError as http_err:
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        body_payload: Dict[str, Any] = {}
+        try:
+            err_txt = http_err.read().decode("utf-8", errors="replace")
+            parsed = json.loads(err_txt) if err_txt.strip() else {}
+            if isinstance(parsed, dict):
+                body_payload = parsed
+        except Exception:
+            pass
+        out = dict(body_payload)
+        out["ok"] = False
+        out["http_status"] = int(http_err.code)
+        out["latency_ms"] = latency_ms
+        out["endpoint_url"] = origin
+        out["error"] = f"HTTP {http_err.code}"
+        return out
+    except Exception as exc:
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return {
+            "ok": False,
+            "http_status": 0,
+            "latency_ms": latency_ms,
+            "endpoint_url": origin,
+            "error": str(exc),
+        }
+
+
+def _extract_primary_live_telemetry(
+    models: List[str],
+    model_details: Dict[str, Dict[str, Any]],
+    health_data: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    primary_meta = model_details.get(models[0], {}) if models else {}
+    h = health_data if isinstance(health_data, dict) else {}
+
+    def _pick(*keys: str) -> Any:
+        for k in keys:
+            if k in h and h[k] is not None:
+                return h[k]
+            if k in primary_meta and primary_meta[k] is not None:
+                return primary_meta[k]
+        return None
+
+    return {
+        "engine": _pick("engine", "backend"),
+        "checkpoint_id": _pick("checkpoint_id", "root"),
+        "memory_placement": _pick("memory_placement"),
+        "accelerator_name": _pick("accelerator_name"),
+        "gpu_tier": _pick("gpu_tier"),
+        "compute_capability": _pick("compute_capability"),
+        "vram_total_gib": _pick("vram_total_gib", "total_vram_gb"),
+        "vram_free_gib": _pick("vram_free_gib"),
+        "host_ram_total_gib": _pick("host_ram_total_gib"),
+        "host_ram_available_gib": _pick("host_ram_available_gib"),
+        "active_context_length": _pick("active_context_length", "max_model_len", "context_length"),
+        "vision": _pick("vision"),
+    }
+
+
 def probe_colab_qwen_endpoint(
     endpoint_url: str,
     api_key: Optional[str] = None,
@@ -2148,6 +1501,7 @@ def probe_colab_qwen_endpoint(
     dns_retry_interval_sec: float = 1.5,
     allow_local_loopback_fallback: bool = False,
     local_loopback_url: str = "http://127.0.0.1:8000/v1",
+    fetch_health: bool = False,
     _sleep_fn: Callable[[float], None] = time.sleep,
 ) -> Dict[str, Any]:
     """Probes GET /v1/models (<= 5s per request), strictly validates `expected_model` when supplied,
@@ -2341,8 +1695,20 @@ def probe_colab_qwen_endpoint(
                 "error": str(exc),
             }
 
+    health_telemetry: Optional[Dict[str, Any]] = None
+    if fetch_health:
+        h_res = probe_colab_health(
+            active_base_url,
+            bearer_token=bearer_token,
+            api_key=api_key,
+            timeout_sec=strict_timeout,
+        )
+        if h_res.get("ok"):
+            health_telemetry = h_res
+    live_fields = _extract_primary_live_telemetry(models, model_details, health_data=health_telemetry)
+
     if not verify_inference:
-        return {
+        out_probe: Dict[str, Any] = {
             "online": True,
             "ok": True,
             "model_mismatch": False,
@@ -2359,6 +1725,8 @@ def probe_colab_qwen_endpoint(
             "inference_latency_ms": 0.0,
             "error": None,
         }
+        out_probe.update(live_fields)
+        return out_probe
 
     warmup_model = models[0] if models else UNIFIED_MODEL_ALIAS
     expected_items = _normalize_expected_model_list(expected_model)
@@ -2372,6 +1740,11 @@ def probe_colab_qwen_endpoint(
         warmup_model = UNIFIED_MODEL_ALIAS
 
     inf_timeout = max(0.5, float(inference_timeout_sec))
+    if (
+        str(live_fields.get("engine") or "").lower() == "llama.cpp"
+        or str(live_fields.get("memory_placement") or "").lower() == "hybrid_gpu_cpu_offload"
+    ):
+        inf_timeout = max(inf_timeout, 60.0)
     warmup_temp = 0.0
     include_thinking_kwarg = True
     try:
@@ -2475,7 +1848,7 @@ def probe_colab_qwen_endpoint(
                     "inference_latency_ms": inf_latency_ms,
                     "error": "Inference warm-up probe returned empty assistant message",
                 }
-            return {
+            out_inf: Dict[str, Any] = {
                 "online": True,
                 "ok": True,
                 "model_mismatch": False,
@@ -2492,6 +1865,8 @@ def probe_colab_qwen_endpoint(
                 "inference_latency_ms": inf_latency_ms,
                 "error": None,
             }
+            out_inf.update(live_fields)
+            return out_inf
     except urllib.error.HTTPError as http_err:
         inf_latency_ms = round((time.perf_counter() - inf_t0) * 1000.0, 2)
         total_latency_ms = round((time.perf_counter() - overall_t0) * 1000.0, 2)
@@ -2806,61 +2181,6 @@ def _normalize_eos_ids(raw_eos: Any) -> List[int]:
     return []
 
 
-def _estimate_bf16_weights_gb_from_config(cfg_dict: Dict[str, Any]) -> Optional[float]:
-    text_cfg = cfg_dict.get("text_config") if isinstance(cfg_dict.get("text_config"), dict) else cfg_dict
-    hidden_size = text_cfg.get("hidden_size") or cfg_dict.get("hidden_size")
-    num_layers = text_cfg.get("num_hidden_layers") or cfg_dict.get("num_hidden_layers")
-    vocab_size = text_cfg.get("vocab_size") or cfg_dict.get("vocab_size")
-    if not (
-        isinstance(hidden_size, int)
-        and hidden_size > 0
-        and isinstance(num_layers, int)
-        and num_layers > 0
-        and isinstance(vocab_size, int)
-        and vocab_size > 0
-    ):
-        return None
-
-    tie_embeddings = bool(text_cfg.get("tie_word_embeddings", cfg_dict.get("tie_word_embeddings", False)))
-    embed_params = (1 if tie_embeddings else 2) * vocab_size * hidden_size
-
-    num_heads = text_cfg.get("num_attention_heads") or cfg_dict.get("num_attention_heads") or 32
-    num_kv_heads = text_cfg.get("num_key_value_heads") or cfg_dict.get("num_key_value_heads") or num_heads
-    head_dim = text_cfg.get("head_dim") or cfg_dict.get("head_dim") or max(1, int(hidden_size // max(1, int(num_heads))))
-    q_dim = int(num_heads) * int(head_dim)
-    kv_dim = int(num_kv_heads) * int(head_dim)
-    attn_params_per_layer = hidden_size * (q_dim + 2 * kv_dim + q_dim)
-
-    num_experts = (
-        text_cfg.get("num_experts")
-        or text_cfg.get("n_routed_experts")
-        or text_cfg.get("num_local_experts")
-        or cfg_dict.get("num_experts")
-        or cfg_dict.get("n_routed_experts")
-        or 0
-    )
-    moe_inter = (
-        text_cfg.get("moe_intermediate_size")
-        or cfg_dict.get("moe_intermediate_size")
-        or text_cfg.get("intermediate_size")
-        or cfg_dict.get("intermediate_size")
-        or (hidden_size * 4)
-    )
-    dense_inter = text_cfg.get("intermediate_size") or cfg_dict.get("intermediate_size") or (hidden_size * 4)
-    shared_inter = text_cfg.get("shared_expert_intermediate_size") or cfg_dict.get("shared_expert_intermediate_size") or 0
-
-    if isinstance(num_experts, int) and num_experts > 1:
-        mlp_params_per_layer = int(num_experts) * 3 * hidden_size * int(moe_inter) + (
-            3 * hidden_size * int(shared_inter) if isinstance(shared_inter, int) and shared_inter > 0 else 0
-        )
-    else:
-        mlp_params_per_layer = 3 * hidden_size * int(dense_inter)
-
-    total_params = embed_params + int(num_layers) * (attn_params_per_layer + mlp_params_per_layer)
-    vision_extra_gb = 0.85 if isinstance(cfg_dict.get("vision_config"), dict) else 0.0
-    return round((total_params * 2.0) / (1024.0 ** 3) + vision_extra_gb, 2)
-
-
 def _build_checkpoint_metadata_from_dicts(
     cfg_dict: Dict[str, Any],
     *,
@@ -3053,7 +2373,7 @@ def _build_checkpoint_metadata_from_dicts(
         "quantization_config": quantization_config,
         "quant_method": quant_method,
         "torch_dtype": torch_dtype,
-        "estimated_bf16_weights_gb": _estimate_bf16_weights_gb_from_config(cfg_dict),
+        "estimated_bf16_weights_gb": None,
     }
 
 

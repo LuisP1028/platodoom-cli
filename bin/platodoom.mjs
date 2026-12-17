@@ -191,6 +191,7 @@ function bootstrapLocalPlatodoomRuntime(cwd, sourceRoot) {
       version: 1,
       default_model: "qwen3.8-27b",
       default_gpu: "auto",
+      default_engine: "auto",
       default_stack: null,
       default_access: "confirm-writes",
       default_backend: "colab",

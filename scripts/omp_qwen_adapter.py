@@ -920,7 +920,7 @@ def resolve_omp_model_registration(
     resolved_ctx: Optional[int] = None
     ctx_source = "fallback"
     if isinstance(live_model_record, Mapping):
-        for k in ("max_model_len", "context_length", "contextWindow"):
+        for k in ("active_context_length", "max_model_len", "context_length", "contextWindow"):
             v = live_model_record.get(k)
             if isinstance(v, (int, float)) and not isinstance(v, bool) and int(v) > 0:
                 resolved_ctx = int(v)
@@ -1070,6 +1070,8 @@ def resolve_omp_model_registration(
         "headers": {"ngrok-skip-browser-warning": "true"},
         "compat": compat_out,
         "context_window_source": ctx_source,
+        "engine": (live_model_record or {}).get("engine") or (live_model_record or {}).get("backend"),
+        "memory_placement": (live_model_record or {}).get("memory_placement"),
     }
 
 
@@ -1354,6 +1356,8 @@ def resolve_and_verify_omp_endpoint(
         model_details = dict(probe.get("model_details") or {})
         served_model_id = _select_served_model_id(requested_model, served_list, model_details)
         live_model_record = model_details.get(served_model_id)
+        if isinstance(live_model_record, Mapping) and live_model_record.get("gpu_tier"):
+            gpu_tier = str(live_model_record.get("gpu_tier")).strip()
 
     return {
         "endpoint_url": endpoint_url,
@@ -1362,6 +1366,8 @@ def resolve_and_verify_omp_endpoint(
         "served_model_id": served_model_id,
         "registry_record": registry_record,
         "live_model_record": live_model_record,
+        "engine": (live_model_record or {}).get("engine") or (live_model_record or {}).get("backend"),
+        "memory_placement": (live_model_record or {}).get("memory_placement"),
         "gpu_tier": gpu_tier,
         "checked_sources": checked_sources,
     }
@@ -1465,6 +1471,12 @@ _VLLM_INPUT_TOK_RE = re.compile(
     r"(?:contains(?:\s+at\s+least)?\s+(\d+)\s+(?:input\s+)?tokens|requested\s+(\d+)\s+tokens|(\d+)\s+input\s+tokens)",
     re.IGNORECASE,
 )
+_LLAMACPP_CTX_OVERFLOW_RE = re.compile(
+    r"request\s*\((\d+)\s+tokens\)\s+exceeds\s+the\s+available\s+context\s+size\s*\((\d+)\s+tokens\)",
+    re.IGNORECASE,
+)
+_LLAMACPP_N_CTX_RE = re.compile(r'"n_ctx"\s*:\s*(\d+)', re.IGNORECASE)
+_LLAMACPP_N_PROMPT_RE = re.compile(r'"n_prompt_tokens"\s*:\s*(\d+)', re.IGNORECASE)
 
 _EPHEMERAL_OVERLAY_PATHS: set[str] = set()
 _EPHEMERAL_OVERLAY_LOCK = threading.Lock()
@@ -1574,18 +1586,30 @@ def extract_referenced_paths(text: str, *, limit: int = 24) -> List[str]:
 
 
 def parse_vllm_context_overflow_error(error_text: str) -> Optional[Dict[str, int]]:
-    """Parses upstream vLLM/OpenAI HTTP 400 maximum-context-length errors."""
+    """Parses upstream vLLM or llama.cpp (`exceed_context_size_error`) HTTP 400 maximum-context-length errors."""
     raw = str(error_text or "")
     m_max = _VLLM_MAX_LEN_RE.search(raw)
-    if not m_max:
-        return None
-    max_len = int(m_max.group(1))
-    m_in = _VLLM_INPUT_TOK_RE.search(raw)
-    if m_in:
-        in_tok = int(next(g for g in m_in.groups() if g is not None))
-    else:
-        in_tok = max_len + 1
-    return {"max_model_len": max_len, "input_tokens": in_tok}
+    if m_max:
+        max_len = int(m_max.group(1))
+        m_in = _VLLM_INPUT_TOK_RE.search(raw)
+        if m_in:
+            in_tok = int(next(g for g in m_in.groups() if g is not None))
+        else:
+            in_tok = max_len + 1
+        return {"max_model_len": max_len, "input_tokens": in_tok}
+
+    m_llama = _LLAMACPP_CTX_OVERFLOW_RE.search(raw)
+    if m_llama:
+        return {"max_model_len": int(m_llama.group(2)), "input_tokens": int(m_llama.group(1))}
+
+    if "exceed_context_size_error" in raw.lower() or ("n_ctx" in raw and "n_prompt_tokens" in raw):
+        m_nctx = _LLAMACPP_N_CTX_RE.search(raw)
+        m_nprompt = _LLAMACPP_N_PROMPT_RE.search(raw)
+        if m_nctx:
+            max_len = int(m_nctx.group(1))
+            in_tok = int(m_nprompt.group(1)) if m_nprompt else max_len + 1
+            return {"max_model_len": max_len, "input_tokens": in_tok}
+    return None
 
 
 def write_ephemeral_omp_config_overlay(

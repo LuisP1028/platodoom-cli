@@ -31,71 +31,12 @@ from scripts import omp_qwen_adapter
 
 
 def _contract_qwen4_entries() -> Dict[str, Dict[str, Any]]:
-    """Contract-exact Qwen4 catalog entries for pre-merge worktree isolation."""
+    """Contract-exact FS-015 binary GiB Qwen4 catalog entries."""
+    from platodoom import catalog as plato_catalog
+
     return {
-        "qwen4-35b-official": {
-            "alias": "qwen4-35b-official",
-            "family": "qwen",
-            "model_type": "qwen4_moe",
-            "architecture": "Qwen4MoeForConditionalGeneration",
-            "hf_repo_id": "Qwen/Qwen4-35B-A3B-FP8",
-            "weights_gb": 39.7,
-            "gpu_resident_weights_gb": 39.7,
-            "ple_host_ram_gb": 20.5,
-            "host_ram_ple_gb": 20.5,
-            "min_vram_gb": 44.0,
-            "preferred_gpu": "H100",
-            "supported_hardware_tiers": ["G4", "H100", "A100-80GB"],
-            "compatible_gpus": ["G4", "H100", "A100-80GB"],
-            "vision_capable": True,
-            "supports_vision": True,
-            "max_model_len": 1048576,
-            "max_model_len_a100": 1048576,
-            "ple_offload": True,
-            "stop_token_ids": [248046, 248044],
-        },
-        "qwen4-cyberfrost-35b": {
-            "alias": "qwen4-cyberfrost-35b",
-            "family": "qwen",
-            "model_type": "qwen4_moe",
-            "architecture": "Qwen4MoeForConditionalGeneration",
-            "hf_repo_id": "Blackfrost-AI/Cyber-Frost-35B-FP8",
-            "weights_gb": 36.0,
-            "gpu_resident_weights_gb": 36.0,
-            "ple_host_ram_gb": 20.5,
-            "host_ram_ple_gb": 20.5,
-            "min_vram_gb": 40.5,
-            "preferred_gpu": "H100",
-            "supported_hardware_tiers": ["G4", "H100", "A100-80GB"],
-            "compatible_gpus": ["G4", "H100", "A100-80GB"],
-            "vision_capable": True,
-            "supports_vision": True,
-            "max_model_len": 1048576,
-            "max_model_len_a100": 1048576,
-            "ple_offload": True,
-            "stop_token_ids": [248046, 248044],
-        },
-        "qwen4-obliteratus-35b": {
-            "alias": "qwen4-obliteratus-35b",
-            "family": "qwen",
-            "model_type": "qwen4_moe",
-            "architecture": "Qwen4MoeForConditionalGeneration",
-            "hf_repo_id": "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED",
-            "weights_gb": 72.0,
-            "gpu_resident_weights_gb": 72.0,
-            "ple_host_ram_gb": 41.0,
-            "host_ram_ple_gb": 41.0,
-            "min_vram_gb": 78.5,
-            "preferred_gpu": "G4",
-            "supported_hardware_tiers": ["G4"],
-            "compatible_gpus": ["G4"],
-            "vision_capable": True,
-            "supports_vision": True,
-            "max_model_len": 1048576,
-            "max_model_len_a100": 1048576,
-            "ple_offload": True,
-            "stop_token_ids": [248046, 248044],
-        },
+        alias: dict(plato_catalog.BUILTIN_MODEL_CATALOG[alias])
+        for alias in ("qwen4-35b-official", "qwen4-cyberfrost-35b", "qwen4-obliteratus-35b")
     }
 
 
@@ -173,15 +114,16 @@ class TestCliFlagsAndModelsOutput(unittest.TestCase):
             tbl_txt = buf_tbl.getvalue()
             self.assertIn("qwen4-35b-official", tbl_txt)
             self.assertIn("Qwen/Qwen4-35B-A3B-FP8", tbl_txt)
-            self.assertIn("39.7G", tbl_txt)
-            self.assertIn("20.5G PLE", tbl_txt)
+            self.assertIn("35.3 GiB", tbl_txt)
+            self.assertIn("19.1 GiB PLE", tbl_txt)
             self.assertIn("qwen4-cyberfrost-35b", tbl_txt)
             self.assertIn("Blackfrost-AI/Cyber-Frost-35B-FP8", tbl_txt)
-            self.assertIn("36.0G", tbl_txt)
+            self.assertIn("22.1 GiB", tbl_txt)
             self.assertIn("qwen4-obliteratus-35b", tbl_txt)
             self.assertIn("OBLITERATUS/Qwen4-35B-A3B-OBLITERATED", tbl_txt)
-            self.assertIn("72.0G", tbl_txt)
-            self.assertIn("41.0G PLE", tbl_txt)
+            self.assertIn("65.3 GiB", tbl_txt)
+            self.assertIn("38.1 GiB PLE", tbl_txt)
+            self.assertIn("GGUF", tbl_txt)
 
             # Model selection screen shows only Qwen family models with no Auxiliary Image Models divider
             self.assertNotIn("Auxiliary Image Models", tbl_txt)
