@@ -1,6 +1,6 @@
 {
   "name": "platodoom",
-  "version": "1.0.1",
+  "version": "1.5.0",
   "description": "Standalone open-source Colab GPU AI coding, reasoning & multi-model CLI",
   "license": "MIT",
   "author": "LuisP1028",
@@ -29,7 +29,9 @@
     "notebooks/serve_sandcastle_vllm.ipynb",
     "requirements.txt",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "!**/__pycache__/**",
+    "!**/*.py[cod]"
   ],
   "scripts": {
     "postinstall": "node ./scripts/postinstall.mjs"
@@ -43,6 +45,8 @@
     "coding-agent",
     "google-colab",
     "vllm",
+    "llama.cpp",
+    "gguf",
     "qwen",
     "deepseek",
     "llm"
