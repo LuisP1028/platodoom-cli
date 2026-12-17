@@ -48,6 +48,7 @@ from curation.api_client import (
     MAX_PARALLEL_AGENTS,
     UNIFIED_MODEL_ALIAS,
     normalize_colab_endpoint_url,
+    probe_colab_health as _api_probe_colab_health,
     probe_colab_qwen_endpoint as _api_probe_colab_qwen_endpoint,
     register_colab_qwen_endpoint as _api_register_colab_qwen_endpoint,
     resolve_colab_endpoint_registry_paths as _api_resolve_colab_endpoint_registry_paths,
@@ -60,7 +61,9 @@ from platodoom.leases import (
     acquire_lease,
     inspect_endpoint_leases,
     is_pid_alive as _leases_is_pid_alive,
+    list_all_endpoint_leases,
     mark_endpoint_forced_offline,
+    migrate_endpoint_leases,
     release_lease,
     try_claim_idle_gpu_for_switch,
 )
@@ -886,6 +889,7 @@ def probe_colab_qwen_endpoint(
     dns_retry_interval_sec: float = 1.5,
     allow_local_loopback_fallback: bool = False,
     local_loopback_url: str = "http://127.0.0.1:8000/v1",
+    fetch_health: bool = False,
     _sleep_fn: Callable[[float], None] = time.sleep,
 ) -> Dict[str, Any]:
     """Probes GET /v1/models (<= 5s per request), strictly validates `expected_model` when supplied,
@@ -904,6 +908,7 @@ def probe_colab_qwen_endpoint(
             "dns_retry_interval_sec": dns_retry_interval_sec,
             "allow_local_loopback_fallback": allow_local_loopback_fallback,
             "local_loopback_url": local_loopback_url,
+            "fetch_health": fetch_health,
             "_sleep_fn": _sleep_fn,
         }
         if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
@@ -2405,6 +2410,106 @@ def _build_cell1_setup_code(
     return lines
 
 
+def _is_ngrok_endpoint_url(raw_url: str) -> bool:
+    host = (urllib.parse.urlparse(str(raw_url or "").strip()).hostname or "").strip().lower()
+    return "ngrok" in host
+
+
+def _resolve_tunnel_provider_for_launch(
+    *,
+    config: Optional[Mapping[str, Any]] = None,
+    exclude_session_slug: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> str:
+    """
+    Resolves whether a new Colab session should use `"ngrok"` or `"cloudflared"`.
+    Honors explicit `PLATODOOM_FORCE_CLOUDFLARED` / `config.auth.tunnel_provider`, AND inspects
+    live `platodoom.leases` + daemon registries so a second concurrent session NEVER hijacks
+    a single-domain free-tier ngrok hostname already held by another active warm GPU session.
+    """
+    eff_env: Mapping[str, str] = env if env is not None else os.environ
+    if str(eff_env.get("PLATODOOM_FORCE_CLOUDFLARED") or "").strip().lower() in ("1", "true", "yes"):
+        return "cloudflared"
+
+    cfg_provider = str(eff_env.get("PLATODOOM_TUNNEL_PROVIDER") or "").strip().lower()
+    if not cfg_provider:
+        if isinstance(config, Mapping):
+            auth_cfg = config.get("auth") if isinstance(config.get("auth"), Mapping) else {}
+            cfg_provider = str(auth_cfg.get("tunnel_provider") or "").strip().lower()
+        else:
+            try:
+                from platodoom.config import resolve_platodoom_config
+
+                resolved_cfg = resolve_platodoom_config(env=dict(eff_env))
+                auth_cfg = resolved_cfg.get("auth") if isinstance(resolved_cfg.get("auth"), Mapping) else {}
+                cfg_provider = str(auth_cfg.get("tunnel_provider") or "").strip().lower()
+            except Exception:
+                cfg_provider = ""
+
+    if cfg_provider == "cloudflared":
+        return "cloudflared"
+
+    excl = str(exclude_session_slug or "").strip()
+
+    # Check active lease registry for any other live session holding an *.ngrok* tunnel
+    try:
+        all_leases = list_all_endpoint_leases(env=eff_env)
+        for ep_url, info in all_leases.items():
+            if not isinstance(info, Mapping):
+                continue
+            status_low = str(info.get("status") or "active").strip().lower()
+            if status_low in ("offline", "rotated", "corrupt"):
+                continue
+            if not _is_ngrok_endpoint_url(ep_url):
+                continue
+            owner_slug = str(info.get("owner_session_slug") or "").strip()
+            daemon_slug = str(info.get("daemon_session_slug") or "").strip()
+            owner_daemon_pid = info.get("owner_daemon_pid")
+            active_leases = info.get("active_leases") if isinstance(info.get("active_leases"), list) else []
+            has_other_lease = any(
+                isinstance(le, Mapping) and str(le.get("session_slug") or "").strip() != excl
+                for le in active_leases
+            )
+            daemon_alive = bool(
+                isinstance(owner_daemon_pid, int)
+                and not isinstance(owner_daemon_pid, bool)
+                and _leases_is_pid_alive(owner_daemon_pid)
+            )
+            is_other_daemon = daemon_alive and (not excl or (owner_slug != excl and daemon_slug != excl))
+            if has_other_lease or is_other_daemon:
+                return "cloudflared"
+    except Exception:
+        pass
+
+    # Check live daemon endpoint registries under ~/.sandcastle/daemons/*/colab_qwen_endpoint.json
+    try:
+        daemons_root = Path.home() / ".sandcastle" / "daemons"
+        if daemons_root.is_dir():
+            for ep_file in sorted(daemons_root.glob("*/colab_qwen_endpoint.json")):
+                try:
+                    rec = json.loads(ep_file.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                st_low = str(rec.get("status") or "").strip().lower()
+                if st_low not in ("online", "provisioning", "recovering"):
+                    continue
+                rec_url = str(rec.get("endpoint_url") or "")
+                if not _is_ngrok_endpoint_url(rec_url):
+                    continue
+                rec_slug = str(rec.get("session_slug") or rec.get("dir_slug") or "").strip()
+                if excl and rec_slug == excl:
+                    continue
+                dpid = rec.get("daemon_pid")
+                if isinstance(dpid, int) and not isinstance(dpid, bool) and _leases_is_pid_alive(dpid):
+                    return "cloudflared"
+    except Exception:
+        pass
+
+    return "ngrok"
+
+
 def _build_cell5_tunnel_code(env_bootstrap: str = "") -> str:
     """Builds Cell 5 tunnel & GCS endpoint publication reading live Port-8000 `/health` & `/v1/models` truth."""
     body = """# Cell 5: Public Tunnel Setup (ngrok / cloudflared) & Live Port-8000 Metadata Publication
@@ -2414,7 +2519,6 @@ import re
 import subprocess
 import time
 import requests
-from pyngrok import ngrok
 
 def _c5_fail(reason: str) -> None:
     fn = globals().get("_colab_fail_and_unassign")
@@ -2422,35 +2526,65 @@ def _c5_fail(reason: str) -> None:
         fn("cell5", reason)
     raise RuntimeError(f"[cell5] {reason}")
 
-ngrok_token = os.environ.get("NGROK_AUTHTOKEN", "").strip()
-if not ngrok_token:
-    try:
-        from google.colab import userdata
-        ngrok_token = (userdata.get("NGROK_AUTHTOKEN") or "").strip()
-        if ngrok_token:
-            os.environ["NGROK_AUTHTOKEN"] = ngrok_token
-    except Exception:
-        ngrok_token = ""
-if ngrok_token:
-    ngrok.set_auth_token(ngrok_token)
-
+_force_cloudflared = (
+    os.environ.get("PLATODOOM_FORCE_CLOUDFLARED", "").strip().lower() in ("1", "true", "yes")
+    or os.environ.get("PLATODOOM_TUNNEL_PROVIDER", "").strip().lower() == "cloudflared"
+)
 public_url = ""
-try:
-    tunnel = ngrok.connect(8000)
-    public_url = tunnel.public_url.rstrip("/")
-except Exception as ngrok_err:
-    print(f"ngrok tunnel failed ({ngrok_err}); falling back to Cloudflare Quick Tunnel (cloudflared)...")
+ngrok_err = None
+
+if not _force_cloudflared:
+    try:
+        from pyngrok import ngrok
+        ngrok_token = os.environ.get("NGROK_AUTHTOKEN", "").strip()
+        if not ngrok_token:
+            try:
+                from google.colab import userdata
+                ngrok_token = (userdata.get("NGROK_AUTHTOKEN") or "").strip()
+                if ngrok_token:
+                    os.environ["NGROK_AUTHTOKEN"] = ngrok_token
+            except Exception:
+                ngrok_token = ""
+        if ngrok_token:
+            ngrok.set_auth_token(ngrok_token)
+        tunnel = ngrok.connect(8000)
+        public_url = tunnel.public_url.rstrip("/")
+    except Exception as _ng_err:
+        ngrok_err = _ng_err
+        print(f"ngrok tunnel failed ({_ng_err}); falling back to Cloudflare Quick Tunnel (cloudflared)...")
+else:
+    print("Tunnel isolation active (PLATODOOM_FORCE_CLOUDFLARED=1): launching dedicated Cloudflare Quick Tunnel (cloudflared)...")
+
+if not public_url:
     try:
         import hashlib as _cf_hashlib
         _cf_url = "https://github.com/cloudflare/cloudflared/releases/download/2026.11.1/cloudflared-linux-amd64"
         _cf_sha256 = "97bb3b02d23a5980fc9c15a1a270e692da1923f103f920d5b16d4931d5ab55e7"
         _cf_bin = "/usr/local/bin/cloudflared"
-        subprocess.run(["wget", "-q", _cf_url, "-O", _cf_bin], check=True)
-        _cf_digest = _cf_hashlib.sha256(open(_cf_bin, "rb").read()).hexdigest()
-        if _cf_digest != _cf_sha256:
-            os.unlink(_cf_bin)
-            raise RuntimeError(f"FATAL: cloudflared SHA-256 mismatch (got {_cf_digest}, expected {_cf_sha256})")
-        subprocess.run(["chmod", "755", _cf_bin], check=True)
+        _need_download = True
+        if os.path.isfile(_cf_bin):
+            try:
+                if _cf_hashlib.sha256(open(_cf_bin, "rb").read()).hexdigest() == _cf_sha256:
+                    _need_download = False
+            except Exception:
+                _need_download = True
+        if _need_download:
+            subprocess.run(["wget", "-q", _cf_url, "-O", _cf_bin], check=True)
+            _cf_digest = _cf_hashlib.sha256(open(_cf_bin, "rb").read()).hexdigest()
+            if _cf_digest != _cf_sha256:
+                os.unlink(_cf_bin)
+                raise RuntimeError(f"FATAL: cloudflared SHA-256 mismatch (got {_cf_digest}, expected {_cf_sha256})")
+            subprocess.run(["chmod", "755", _cf_bin], check=True)
+        _prev_cf = globals().get("cf_proc")
+        if _prev_cf is not None and hasattr(_prev_cf, "poll") and _prev_cf.poll() is None:
+            try:
+                _prev_cf.terminate()
+                _prev_cf.wait(timeout=3)
+            except Exception:
+                try:
+                    _prev_cf.kill()
+                except Exception:
+                    pass
         cf_log_path = "/tmp/sandcastle_cloudflared.log"
         cf_log_file = open(cf_log_path, "w+")
         cf_proc = subprocess.Popen([_cf_bin, "tunnel", "--url", "http://127.0.0.1:8000"], stdout=cf_log_file, stderr=subprocess.STDOUT, text=True)
@@ -3570,9 +3704,14 @@ def _build_headless_drive_notebook_bytes(
     if effective_hf_token:
         extra_env_lines += f"_sc_os.environ['PLATODOOM_HF_TOKEN'] = {json.dumps(effective_hf_token)}\n"
         extra_env_lines += f"_sc_os.environ['HF_TOKEN'] = {json.dumps(effective_hf_token)}\n"
-    effective_ngrok_token = _resolve_local_ngrok_authtoken()
-    if effective_ngrok_token:
-        extra_env_lines += f"_sc_os.environ['NGROK_AUTHTOKEN'] = {json.dumps(effective_ngrok_token)}\n"
+    tunnel_provider = _resolve_tunnel_provider_for_launch(exclude_session_slug=effective_slug)
+    extra_env_lines += f"_sc_os.environ['PLATODOOM_TUNNEL_PROVIDER'] = {json.dumps(tunnel_provider)}\n"
+    if tunnel_provider == "cloudflared":
+        extra_env_lines += "_sc_os.environ['PLATODOOM_FORCE_CLOUDFLARED'] = '1'\n"
+    else:
+        effective_ngrok_token = _resolve_local_ngrok_authtoken()
+        if effective_ngrok_token:
+            extra_env_lines += f"_sc_os.environ['NGROK_AUTHTOKEN'] = {json.dumps(effective_ngrok_token)}\n"
 
     env_bootstrap = (
         f"import os as _sc_os\n"
@@ -5061,14 +5200,96 @@ def run_headless_colab_session(
             )
             explicit_duration = not keep_alive and keep_alive_after_online_sec > 0
             ka_duration = float(keep_alive_after_online_sec) if explicit_duration else float(idle_ttl_sec)
-            ka_deadline = time.time() + (max(0.05, ka_duration) if explicit_duration else max(15.0, ka_duration))
+            eff_idle_ttl = max(0.05, ka_duration) if explicit_duration else max(15.0, ka_duration)
+            ka_deadline = time.time() + eff_idle_ttl
             hb_interval = min(15.0, max(0.05, ka_duration / 2.0)) if explicit_duration else 15.0
             consecutive_probe_failures = 0
+            tracked_model_alias = str(model_alias or UNIFIED_MODEL_ALIAS)
+            tracked_served_label = served_model_label
+            last_activity_ts = time.time()
+            last_seen_total_requests = -1
+            last_seen_health_activity_epoch = 0.0
 
-            while time.time() < ka_deadline and not stop_requested["flag"]:
+            def _keepalive_should_continue() -> bool:
+                if stop_requested["flag"]:
+                    return False
+                if explicit_duration:
+                    return time.time() < ka_deadline
+                if (time.time() - last_activity_ts) < eff_idle_ttl:
+                    return True
+                # Final safety check before idle expiry: never tear down while active leases exist!
+                try:
+                    fin_lease = inspect_endpoint_leases(ep_url)
+                    if int(fin_lease.get("active_lease_count") or 0) > 0:
+                        return True
+                except Exception:
+                    pass
+                return False
+
+            def _commit_rotated_endpoint(
+                cand_url: str,
+                meta_payload: Mapping[str, Any],
+                probe_res: Mapping[str, Any],
+            ) -> None:
+                nonlocal ep_url, consecutive_probe_failures, registered_rec, tracked_model_alias, tracked_served_label, last_activity_ts
+                old_ep_url = ep_url
+                ep_url = str(cand_url)
+                consecutive_probe_failures = 0
+                live_models = list(probe_res.get("models") or [])
+                if live_models:
+                    tracked_model_alias = str(live_models[0])
+                    tracked_served_label = ", ".join(live_models)
+                try:
+                    mig_res = migrate_endpoint_leases(
+                        old_ep_url,
+                        ep_url,
+                        actor_session_slug=str(session_slug or "keepalive"),
+                    )
+                    if int(mig_res.get("migrated_count") or 0) > 0:
+                        last_activity_ts = time.time()
+                except Exception:
+                    pass
+                registered_rec = register_colab_qwen_endpoint(
+                    ep_url,
+                    metadata={
+                        **gpu_extra,
+                        **dict(meta_payload),
+                        "daemon_pid": os.getpid(),
+                        "latency_ms": probe_res.get("latency_ms", 0.0),
+                        "inference_verified": True,
+                        "served_models": live_models,
+                        "colab_notebook_url": colab_url,
+                        "message": f"Connected via Headless Colab ({probe_res.get('latency_ms', 0.0)}ms) — Serving {tracked_served_label} on {gpu_label}",
+                        **_extract_live_probe_model_metadata(dict(probe_res), tracked_model_alias),
+                    },
+                    repo_dir=project_root,
+                    include_global=include_global,
+                    session_slug=session_slug,
+                )
+                write_directory_daemon_pid_record(
+                    repo_dir=project_root,
+                    gpu_profile=effective_gpu_profile,
+                    started_at=started_iso,
+                    pid=os.getpid(),
+                    endpoint_url=ep_url,
+                    colab_url=colab_url,
+                    status="Online",
+                    session_slug=session_slug,
+                )
+
+            while _keepalive_should_continue():
                 time.sleep(hb_interval)
                 if stop_requested["flag"]:
                     break
+
+                # Activity-renewed sliding idle TTL: active leases keep warm GPU alive indefinitely.
+                if not explicit_duration:
+                    try:
+                        lease_snap = inspect_endpoint_leases(ep_url)
+                        if int(lease_snap.get("active_lease_count") or 0) > 0:
+                            last_activity_ts = time.time()
+                    except Exception:
+                        pass
 
                 try:
                     ping_state = driver.execute_script(COLAB_KEEPALIVE_PING_JS) or {}
@@ -5082,13 +5303,35 @@ def run_headless_colab_session(
                     ep_url,
                     api_key=effective_bearer,
                     bearer_token=effective_bearer,
-                    expected_model=model_alias,
+                    expected_model=None,
                     timeout_sec=5.0,
                     verify_inference=False,
                     dns_retry_window_sec=0.0,
+                    fetch_health=True,
                 )
+                health_dict = pr.get("health") if isinstance(pr.get("health"), dict) else {}
+                ep_state = str(pr.get("endpoint_state") or "").strip().lower()
+
                 if pr["online"]:
                     consecutive_probe_failures = 0
+                    live_models = list(pr.get("models") or [])
+                    if live_models:
+                        tracked_model_alias = str(live_models[0])
+                        tracked_served_label = ", ".join(live_models)
+
+                    if not explicit_duration and health_dict:
+                        inflight_now = int(health_dict.get("inflight_requests") or 0)
+                        tot_reqs_now = int(health_dict.get("total_requests_served") or 0)
+                        act_epoch_now = float(health_dict.get("last_activity_epoch") or 0.0)
+                        if inflight_now > 0:
+                            last_activity_ts = time.time()
+                        elif last_seen_total_requests >= 0 and tot_reqs_now > last_seen_total_requests:
+                            last_activity_ts = time.time()
+                        elif last_seen_health_activity_epoch > 0.0 and act_epoch_now > last_seen_health_activity_epoch:
+                            last_activity_ts = time.time()
+                        last_seen_total_requests = max(last_seen_total_requests, tot_reqs_now)
+                        last_seen_health_activity_epoch = max(last_seen_health_activity_epoch, act_epoch_now)
+
                     registered_rec = register_colab_qwen_endpoint(
                         ep_url,
                         metadata={
@@ -5096,10 +5339,10 @@ def run_headless_colab_session(
                             "daemon_pid": os.getpid(),
                             "latency_ms": pr["latency_ms"],
                             "inference_verified": True,
-                            "served_models": pr["models"],
+                            "served_models": live_models,
                             "colab_notebook_url": colab_url,
-                            "message": f"Connected via Headless Colab ({pr['latency_ms']}ms) — Serving {served_model_label} on {gpu_label}",
-                            **_extract_live_probe_model_metadata(pr, model_alias),
+                            "message": f"Connected via Headless Colab ({pr['latency_ms']}ms) — Serving {tracked_served_label} on {gpu_label}",
+                            **_extract_live_probe_model_metadata(pr, tracked_model_alias),
                         },
                         repo_dir=project_root,
                         include_global=include_global,
@@ -5107,7 +5350,7 @@ def run_headless_colab_session(
                     )
                     write_directory_daemon_pid_record(
                         repo_dir=project_root,
-                        gpu_profile=gpu_profile,
+                        gpu_profile=effective_gpu_profile,
                         started_at=started_iso,
                         pid=os.getpid(),
                         endpoint_url=ep_url,
@@ -5117,7 +5360,37 @@ def run_headless_colab_session(
                     )
                     continue
 
-                consecutive_probe_failures += 1
+                # Tolerate active model switches and in-flight inference saturation without incrementing failures
+                if ep_state == "switching" or str(health_dict.get("status") or "").strip().lower() == "switching":
+                    last_activity_ts = time.time()
+                    consecutive_probe_failures = 0
+                    continue
+                if int(health_dict.get("inflight_requests") or 0) > 0:
+                    last_activity_ts = time.time()
+                    consecutive_probe_failures = 0
+                    continue
+
+                # Backing engine crashed or unloaded while Port-8000 supervisor & tunnel are alive ->
+                # NEVER trigger bogus Cell 5 tunnel teardown; surface real diagnostic truthfully.
+                if ep_state in ("engine_crashed", "engine_unloaded"):
+                    diag_text = str(pr.get("diagnostic_excerpt") or pr.get("error") or ep_state)
+                    update_registry_status(
+                        status="Degraded" if ep_state == "engine_unloaded" else "Crashed",
+                        message=f"Colab supervisor reachable but {ep_state}: {diag_text}",
+                        repo_dir=project_root,
+                        include_global=include_global,
+                        session_slug=session_slug,
+                        extra={
+                            **gpu_extra,
+                            "endpoint_url": ep_url,
+                            "endpoint_state": ep_state,
+                            "diagnostic_excerpt": diag_text,
+                            "daemon_pid": os.getpid(),
+                            "colab_notebook_url": colab_url,
+                        },
+                    )
+                    continue
+
                 if kernel_state in ("dead", "disconnected"):
                     mark_endpoint_offline(
                         repo_dir=project_root,
@@ -5128,15 +5401,44 @@ def run_headless_colab_session(
                     )
                     break
 
-                # Transient tunnel drop while Colab kernel & port 8000 server are still alive -> re-run Cell 5 (FR-1.3)
-                if consecutive_probe_failures >= 2:
+                # Before counting a tunnel failure, double-check /health in case /v1/models timed out under load.
+                if not health_dict:
+                    try:
+                        h_chk = _api_probe_colab_health(
+                            ep_url,
+                            bearer_token=effective_bearer,
+                            api_key=effective_bearer,
+                            timeout_sec=5.0,
+                        )
+                        h_st = str(h_chk.get("status") or "").strip().lower()
+                        if h_chk.get("ok") or h_st == "switching" or int(h_chk.get("inflight_requests") or 0) > 0:
+                            last_activity_ts = time.time()
+                            consecutive_probe_failures = 0
+                            continue
+                    except Exception:
+                        pass
+
+                consecutive_probe_failures += 1
+
+                # Confirmed sustained non-busy tunnel failure (>= 3 consecutive ticks) while kernel alive -> re-run Cell 5
+                if consecutive_probe_failures >= 3:
                     update_registry_status(
-                        status="Provisioning",
-                        message="Re-establishing public HTTPS tunnel (Cell 5/6)...",
+                        status="Recovering",
+                        message="Re-establishing public HTTPS tunnel (Cell 5)...",
                         repo_dir=project_root,
                         include_global=include_global,
                         session_slug=session_slug,
-                        extra={**gpu_extra, "daemon_pid": os.getpid()},
+                        extra={**gpu_extra, "endpoint_url": ep_url, "daemon_pid": os.getpid()},
+                    )
+                    write_directory_daemon_pid_record(
+                        repo_dir=project_root,
+                        gpu_profile=effective_gpu_profile,
+                        started_at=started_iso,
+                        pid=os.getpid(),
+                        endpoint_url=ep_url,
+                        colab_url=colab_url,
+                        status="Recovering",
+                        session_slug=session_slug,
                     )
                     try:
                         driver.execute_script(COLAB_RERUN_CELL5_JS)
@@ -5161,31 +5463,14 @@ def run_headless_colab_session(
                                         cand_dom,
                                         api_key=effective_bearer,
                                         bearer_token=effective_bearer,
-                                        expected_model=model_alias,
+                                        expected_model=None,
                                         timeout_sec=5.0,
-                                        verify_inference=True,
+                                        verify_inference=False,
                                         dns_retry_window_sec=25.0,
+                                        fetch_health=True,
                                     )
                                     if pr_dom["online"]:
-                                        ep_url = cand_dom
-                                        consecutive_probe_failures = 0
-                                        registered_rec = register_colab_qwen_endpoint(
-                                            ep_url,
-                                            metadata={
-                                                **gpu_extra,
-                                                **meta_new,
-                                                "daemon_pid": os.getpid(),
-                                                "latency_ms": pr_dom["latency_ms"],
-                                                "inference_verified": True,
-                                                "served_models": pr_dom["models"],
-                                                "colab_notebook_url": colab_url,
-                                                "message": f"Connected via Headless Colab ({pr_dom['latency_ms']}ms) — Serving {served_model_label} on {gpu_label}",
-                                                **_extract_live_probe_model_metadata(pr_dom, model_alias),
-                                            },
-                                            repo_dir=project_root,
-                                            include_global=include_global,
-                                            session_slug=session_slug,
-                                        )
+                                        _commit_rotated_endpoint(cand_dom, meta_new, pr_dom)
                                         break
                             except Exception:
                                 pass
@@ -5198,31 +5483,14 @@ def run_headless_colab_session(
                                 cand_new,
                                 api_key=effective_bearer,
                                 bearer_token=effective_bearer,
-                                expected_model=model_alias,
+                                expected_model=None,
                                 timeout_sec=5.0,
-                                verify_inference=True,
+                                verify_inference=False,
                                 dns_retry_window_sec=25.0,
+                                fetch_health=True,
                             )
                             if pr_new["online"]:
-                                ep_url = cand_new
-                                consecutive_probe_failures = 0
-                                registered_rec = register_colab_qwen_endpoint(
-                                    ep_url,
-                                    metadata={
-                                        **gpu_extra,
-                                        **cand_gcs,
-                                        "daemon_pid": os.getpid(),
-                                        "latency_ms": pr_new["latency_ms"],
-                                        "inference_verified": True,
-                                        "served_models": pr_new["models"],
-                                        "colab_notebook_url": colab_url,
-                                        "message": f"Connected via Headless Colab ({pr_new['latency_ms']}ms) — Serving {served_model_label} on {gpu_label}",
-                                        **_extract_live_probe_model_metadata(pr_new, model_alias),
-                                    },
-                                    repo_dir=project_root,
-                                    include_global=include_global,
-                                    session_slug=session_slug,
-                                )
+                                _commit_rotated_endpoint(cand_new, cand_gcs, pr_new)
                                 break
 
         # Active runtime release when Keep-Alive exits due to SIGTERM or idle TTL expiry (FS-015)

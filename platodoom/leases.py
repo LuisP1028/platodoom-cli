@@ -323,6 +323,8 @@ def _build_inspection_summary(
             "offline_reason": corrupt_error if corrupt else None,
             "forced_offline_by": None,
             "forced_offline_at_epoch": None,
+            "rotated_to_endpoint_url": None,
+            "rotated_at_epoch": None,
             "active_leases": [],
             "other_active_leases": [],
             "active_borrowers": [],
@@ -394,6 +396,8 @@ def _build_inspection_summary(
         "offline_reason": record.get("offline_reason"),
         "forced_offline_by": record.get("forced_offline_by"),
         "forced_offline_at_epoch": record.get("forced_offline_at_epoch"),
+        "rotated_to_endpoint_url": record.get("rotated_to_endpoint_url"),
+        "rotated_at_epoch": record.get("rotated_at_epoch"),
         "active_leases": active_leases,
         "other_active_leases": other_active_leases,
         "active_borrowers": active_borrowers,
@@ -974,6 +978,155 @@ def mark_endpoint_forced_offline(
         "cleared_lease_count": len(cleared_leases),
         "propagated_paths": propagated,
     }
+
+
+def migrate_endpoint_leases(
+    old_endpoint_url: str,
+    new_endpoint_url: str,
+    *,
+    actor_session_slug: str = "keepalive",
+    env: Optional[Mapping[str, str]] = None,
+    pid_alive_fn: Callable[[Optional[int]], bool] = is_pid_alive,
+) -> Dict[str, Any]:
+    """
+    Atomically migrates live leases & owner metadata from `old_endpoint_url` to
+    `new_endpoint_url` after a tunnel URL rotation, locking both lease files in
+    sorted `endpoint_key` order to prevent deadlocks and writing a forwarding
+    pointer (`rotated_to_endpoint_url`) into the old lease record.
+    """
+    old_norm, old_key = compute_endpoint_lease_key(old_endpoint_url)
+    new_norm, new_key = compute_endpoint_lease_key(new_endpoint_url)
+    actor = str(actor_session_slug or "keepalive").strip() or "keepalive"
+
+    if old_norm == new_norm or old_key == new_key:
+        return {
+            "ok": True,
+            "migrated": False,
+            "migrated_count": 0,
+            "old_endpoint_url": old_norm,
+            "new_endpoint_url": new_norm,
+        }
+
+    if old_key < new_key:
+        first_url, second_url = old_norm, new_norm
+    else:
+        first_url, second_url = new_norm, old_norm
+
+    with _locked_endpoint_lease_file(first_url, env=env) as (f_norm, f_key, f_path):
+        with _locked_endpoint_lease_file(second_url, env=env) as (s_norm, s_key, s_path):
+            if f_key == old_key:
+                old_path, new_path = f_path, s_path
+            else:
+                old_path, new_path = s_path, f_path
+
+            now = time.time()
+            old_rec, _, _, _ = _read_record_unlocked(old_path, quarantine_on_corrupt=True)
+            new_rec, _, _, _ = _read_record_unlocked(new_path, quarantine_on_corrupt=True)
+
+            if old_rec is None:
+                old_rec = _make_empty_record(old_norm, old_key, now_epoch=now)
+            if new_rec is None:
+                new_rec = _make_empty_record(new_norm, new_key, now_epoch=now)
+
+            old_rec, _ = prune_stale_leases(old_rec, now_epoch=now, pid_alive_fn=pid_alive_fn)
+            new_rec, _ = prune_stale_leases(new_rec, now_epoch=now, pid_alive_fn=pid_alive_fn)
+
+            for meta_key in (
+                "owner_session_slug",
+                "owner_pid",
+                "owner_daemon_pid",
+                "daemon_session_slug",
+                "owner_workspace_dir",
+                "gpu_tier",
+                "active_model",
+            ):
+                if old_rec.get(meta_key) is not None and not new_rec.get(meta_key):
+                    new_rec[meta_key] = old_rec.get(meta_key)
+
+            old_leases = old_rec.get("leases") if isinstance(old_rec.get("leases"), dict) else {}
+            new_leases = dict(new_rec.get("leases") or {}) if isinstance(new_rec.get("leases"), dict) else {}
+
+            migrated_count = 0
+            for lease_key, entry in old_leases.items():
+                if not isinstance(entry, dict):
+                    continue
+                copied = dict(entry)
+                copied["heartbeat_epoch"] = max(float(copied.get("heartbeat_epoch") or 0.0), now)
+                existing = new_leases.get(lease_key)
+                if not isinstance(existing, dict) or float(existing.get("heartbeat_epoch") or 0.0) < copied["heartbeat_epoch"]:
+                    new_leases[str(lease_key)] = copied
+                migrated_count += 1
+
+            new_rec["leases"] = new_leases
+            new_rec["status"] = "active"
+            new_rec["offline_reason"] = None
+            new_rec["rotated_from_endpoint_url"] = old_norm
+            new_rec["rotated_at_epoch"] = now
+            new_rec["updated_at_epoch"] = now
+
+            old_rec["status"] = "rotated"
+            old_rec["rotated_to_endpoint_url"] = new_norm
+            old_rec["rotated_at_epoch"] = now
+            old_rec["rotated_by"] = actor
+            old_rec["leases"] = {}
+            old_rec["updated_at_epoch"] = now
+
+            # Write target lease record first so readers following the forwarding link always see live leases.
+            atomic_write_json(new_path, new_rec, mode=0o600)
+            atomic_write_json(old_path, old_rec, mode=0o600)
+
+    return {
+        "ok": True,
+        "migrated": True,
+        "migrated_count": migrated_count,
+        "old_endpoint_url": old_norm,
+        "new_endpoint_url": new_norm,
+        "rotated_at_epoch": now,
+    }
+
+
+def resolve_rotated_endpoint_url(
+    endpoint_url: str,
+    *,
+    max_hops: int = 4,
+    env: Optional[Mapping[str, str]] = None,
+) -> Optional[str]:
+    """
+    Follows `rotated_to_endpoint_url` forwarding links up to `max_hops` (cycle-safe)
+    to resolve the current live endpoint URL after one or more tunnel rotations.
+    Returns `None` if `endpoint_url` has not been rotated.
+    """
+    current = normalize_lease_endpoint_url(endpoint_url)
+    if not current:
+        return None
+    leases_dir = resolve_leases_dir(env=env)
+    visited = {current}
+    resolved: Optional[str] = None
+    hops = max(1, int(max_hops))
+
+    for _ in range(hops):
+        try:
+            _, key = compute_endpoint_lease_key(current)
+        except ValueError:
+            break
+        json_path = leases_dir / f"{key}.json"
+        if not json_path.is_file():
+            break
+        with _locked_endpoint_lease_file(current, env=env) as (_, _, locked_path):
+            rec, was_corrupt, _, _ = _read_record_unlocked(locked_path, quarantine_on_corrupt=False)
+        if was_corrupt or not isinstance(rec, dict):
+            break
+        raw_next = rec.get("rotated_to_endpoint_url")
+        if not isinstance(raw_next, str) or not raw_next.strip():
+            break
+        nxt = normalize_lease_endpoint_url(raw_next)
+        if not nxt or nxt in visited:
+            break
+        visited.add(nxt)
+        current = nxt
+        resolved = nxt
+
+    return resolved
 
 
 def list_all_endpoint_leases(

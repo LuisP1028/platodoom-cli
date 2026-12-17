@@ -21,7 +21,7 @@ import shutil
 import sys
 import threading
 import time
-from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 import urllib.error
 import urllib.request
 import uuid
@@ -59,6 +59,7 @@ from platodoom.leases import (
     mark_endpoint_forced_offline,
     rebind_session_lease,
     release_lease,
+    resolve_rotated_endpoint_url,
     try_claim_idle_gpu_for_switch,
 )
 from platodoom.response_cache import LocalResponseCache, compute_response_cache_key
@@ -380,6 +381,7 @@ def _discover_capabilities(
     home_dir: Optional[Path] = None,
     *,
     include_global: bool = False,
+    include_global_mcp: Optional[bool] = None,
 ) -> Dict[str, Any]:
     try:
         from platodoom.discovery import discover_workspace_capabilities
@@ -388,10 +390,12 @@ def _discover_capabilities(
             workspace_dir,
             home_dir=home_dir,
             include_global=include_global,
+            include_global_mcp=include_global_mcp,
         )
     except ImportError:
         return {
             "include_global": bool(include_global),
+            "include_global_mcp": bool(include_global if include_global_mcp is None else include_global_mcp),
             "instructions": [],
             "skills": {},
             "commands": {},
@@ -1445,6 +1449,7 @@ class PlatoSession:
             self.workspace_dir,
             home_dir=self.home_dir,
             include_global=False,
+            include_global_mcp=True,
         )
         self.workspace_compass: str = _build_compass(self.workspace_dir, self.capabilities, max_tokens=450)
 
@@ -4757,17 +4762,44 @@ class PlatoSession:
             }
 
         if cmd == "/mcp":
+            from platodoom.mcp_bridge import build_bridged_mcp_config
+
+            self.capabilities = _discover_capabilities(
+                self.workspace_dir,
+                home_dir=self.home_dir,
+                include_global=False,
+                include_global_mcp=True,
+            )
             mcp_servers = self.capabilities.get("mcp_servers") or {}
-            lines = [f"Discovered MCP Servers ({len(mcp_servers)}):"]
+            bridged = build_bridged_mcp_config(
+                self.workspace_dir,
+                home_dir=self.home_dir,
+                include_global=True,
+            )
+            rejected_map = bridged.get("rejected_servers") or {}
+            bridged_names = list(bridged.get("server_names") or [])
+            is_plan = self.workflow_mode == "plan" or self.access_mode == "read-only"
+            mode_note = " (disabled in Plan/read-only mode)" if is_plan else f" ({len(bridged_names)} bridged to omp)"
+            lines = [f"Discovered MCP Servers ({len(mcp_servers)}){mode_note}:"]
             for m_name, m_meta in sorted(mcp_servers.items()):
                 transport = m_meta.get("transport", "stdio")
                 eco = m_meta.get("ecosystem", "unknown")
-                lines.append(f"  - {m_name} [{eco}/{transport}]")
+                scope = m_meta.get("scope", "project")
+                rej_reason = rejected_map.get(m_name)
+                if m_meta.get("disabled"):
+                    status_tag = " [disabled]"
+                elif rej_reason:
+                    status_tag = f" [rejected: {rej_reason}]"
+                else:
+                    status_tag = ""
+                lines.append(f"  - {m_name} [{eco}/{scope}/{transport}]{status_tag}")
             return {
                 "ok": True,
                 "handled": True,
                 "command": "/mcp",
                 "mcp_servers": mcp_servers,
+                "bridged_servers": bridged_names,
+                "rejected_servers": rejected_map,
                 "output": "\n".join(lines),
             }
 
@@ -5168,6 +5200,398 @@ class PlatoSession:
             "output": f"Unknown slash command '{cmd}'. Type /help for available commands.",
         }
 
+    def _build_omp_capability_addendum(
+        self,
+        *,
+        eff_cwd: Path,
+        add_dirs: Sequence[Path],
+        bridged_mcp: Mapping[str, Any],
+    ) -> Optional[str]:
+        """Builds a concise, truthful Build-mode capability addendum for `omp --append-system-prompt`. Returns `None` in Plan/`read-only` mode."""
+        if self.workflow_mode == "plan" or self.access_mode == "read-only":
+            return None
+        builtin_list = (
+            "read, edit, write, bash, grep, glob, eval, task, wait, todo, web_search, lsp, ast_edit, debug"
+        )
+        srv_names = [str(s) for s in (bridged_mcp.get("server_names") or []) if str(s).strip()]
+        rejected = bridged_mcp.get("rejected_servers") if isinstance(bridged_mcp.get("rejected_servers"), Mapping) else {}
+        add_dir_strs = [str(Path(d).expanduser().resolve()) for d in (add_dirs or [])]
+        lines = [
+            "[PlatoDoom Live System Capabilities]",
+            f"- Working directory (cwd): {eff_cwd}",
+        ]
+        if add_dir_strs:
+            lines.append(f"- Additional authorized roots (--add-dir): {', '.join(add_dir_strs)}")
+        lines.append(f"- Active mode: Build ({self.access_mode})")
+        lines.append(f"- Built-in local system tools available: {builtin_list}")
+        if srv_names:
+            lines.append(f"- Bridged MCP servers available ({len(srv_names)}): {', '.join(srv_names)}")
+            lines.append("- MCP & discoverable tools are mounted under `xd://` devices (`read` `xd://` to list/inspect schemas; `write` JSON args to `xd://mcp__<server>_<tool>` to invoke).")
+        else:
+            lines.append("- Bridged MCP servers available: none")
+        if rejected:
+            lines.append(f"- Skipped/unhealthy MCP entries ({len(rejected)}): {', '.join(sorted(str(k) for k in rejected.keys())[:8])}")
+        lines.append(
+            "You have direct live access to these local workspace files, shell/system tools, and bridged MCP tools "
+            "subject to the active access mode's approval policy. Use them directly when requested."
+        )
+        return "\n".join(lines)
+
+    def _collect_owner_registry_records(self) -> List[Dict[str, Any]]:
+        """Reads candidate owner/daemon endpoint registry files for live URL/status reconciliation."""
+        records: List[Dict[str, Any]] = []
+        candidate_paths: List[Path] = []
+        seen_paths: set[str] = set()
+
+        def _add_path(p: Path) -> None:
+            try:
+                rp = str(p.expanduser().resolve())
+            except Exception:
+                rp = str(p)
+            if rp not in seen_paths and p.is_file():
+                seen_paths.add(rp)
+                candidate_paths.append(p)
+
+        for fname in ("colab_qwen_endpoint.json", "colab_endpoint.json"):
+            _add_path(self.project_root / ".sandcastle" / fname)
+
+        home_base = self.home_dir if self.home_dir is not None else Path.home()
+        daemons_root = home_base / ".sandcastle" / "daemons"
+        if daemons_root.is_dir():
+            for slug_cand in (
+                self.daemon_session_slug,
+                self.owner_session_slug,
+                self.session_slug,
+                compute_dir_slug(self.project_root),
+            ):
+                if slug_cand:
+                    _add_path(daemons_root / str(slug_cand) / "colab_qwen_endpoint.json")
+            try:
+                for ep_f in sorted(daemons_root.glob("*/colab_qwen_endpoint.json")):
+                    _add_path(ep_f)
+            except OSError:
+                pass
+
+        if self.owner_session_slug:
+            owner_dir = self.session_dir.parent / str(self.owner_session_slug)
+            for fname in ("endpoint.json", "colab_endpoint.json"):
+                _add_path(owner_dir / fname)
+
+        standby_ep = self.session_dir.parent.parent / "standby" / "endpoint.json"
+        _add_path(standby_ep)
+
+        for cp in candidate_paths:
+            try:
+                raw = json.loads(cp.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if isinstance(raw, dict):
+                rec_copy = dict(raw)
+                rec_copy["_registry_path"] = str(cp)
+                records.append(rec_copy)
+        return records
+
+    def _recover_or_classify_endpoint(
+        self,
+        *,
+        cancel_event: Optional[threading.Event] = None,
+        wait_budget_sec: float = 35.0,
+    ) -> Dict[str, Any]:
+        """
+        Pre-turn warm endpoint verification & 4-step deterministic recovery pipeline (FS-016 Capability 2):
+          Step 1 (<= 1.5s): Check rotated lease forwarding pointer + owner/daemon registries -> atomic re-bind.
+          Step 2 (<= 35s): Bounded wait (abortable via cancel_event) when recovering tunnel or switching model.
+          Step 3: Warm re-discovery fallback (`discover_warm_colab_endpoints`).
+          Step 4: Truthful fail-fast classification (engine_crashed, engine_unloaded, tunnel_unreachable w/ cleanup,
+                  or true model_mismatch ONLY when served_models is non-empty).
+        """
+        cur_url = normalize_colab_endpoint_url(str(self.endpoint_url or ""))
+        if not cur_url:
+            return {
+                "ok": False,
+                "recovered": False,
+                "endpoint_url": None,
+                "error_code": "NO_ENDPOINT",
+                "error": f"No active OpenAI-compatible serving endpoint configured for session '{self.session_slug}'.",
+            }
+
+        def _probe_url(target_url: str, *, tok: Optional[str] = None, timeout_sec: float = 5.0) -> Dict[str, Any]:
+            eff_tok = tok if tok is not None else self.bearer_token
+            clean_tok = None if eff_tok in (None, "", "EMPTY") else str(eff_tok)
+            return probe_colab_qwen_endpoint(
+                target_url,
+                api_key=clean_tok,
+                bearer_token=clean_tok,
+                expected_model=self.active_model,
+                timeout_sec=timeout_sec,
+                verify_inference=False,
+            )
+
+        def _try_adopt_rotated_or_registry_candidate(orig_url: str, *, probe_timeout: float = 1.2) -> Optional[Dict[str, Any]]:
+            # 1a. Lease forwarding link (fastest path after Cell 5 URL rotation)
+            candidates: List[Tuple[str, Dict[str, Any]]] = []
+            seen_urls: set[str] = {orig_url}
+            try:
+                rot_url = resolve_rotated_endpoint_url(orig_url, env=self.env)
+                if rot_url and rot_url not in seen_urls:
+                    seen_urls.add(rot_url)
+                    candidates.append(
+                        (
+                            rot_url,
+                            {
+                                "endpoint_url": rot_url,
+                                "bearer_token": self.bearer_token,
+                                "gpu_tier": self.gpu_tier,
+                                "owner_session_slug": self.owner_session_slug,
+                                "daemon_session_slug": self.daemon_session_slug,
+                            },
+                        )
+                    )
+            except Exception:
+                pass
+
+            # 1b. Owner / daemon registries
+            for rec in self._collect_owner_registry_records():
+                st_low = str(rec.get("status") or "").strip().lower()
+                if st_low in ("offline", "terminated", "failed"):
+                    continue
+                cand_url = normalize_colab_endpoint_url(str(rec.get("endpoint_url") or ""))
+                if not cand_url or cand_url in seen_urls:
+                    continue
+                # Prefer records matching our owner/daemon slug, workspace, or model
+                rec_slug = str(rec.get("session_slug") or rec.get("owner_session_slug") or "").strip()
+                slug_match = bool(
+                    rec_slug
+                    and rec_slug in {s for s in (self.owner_session_slug, self.daemon_session_slug, self.session_slug) if s}
+                )
+                reg_path = str(rec.get("_registry_path") or "")
+                in_project = str(self.project_root) in reg_path
+                if slug_match or in_project or not self.owner_session_slug:
+                    seen_urls.add(cand_url)
+                    candidates.append((cand_url, rec))
+
+            for cand_url, cand_rec in candidates:
+                if cancel_event is not None and cancel_event.is_set():
+                    return None
+                cand_tok = resolve_serving_bearer_token(record=cand_rec)
+                eff_tok = cand_tok if (cand_tok and cand_tok != "EMPTY") else self.bearer_token
+                p_cand = _probe_url(cand_url, tok=eff_tok, timeout_sec=probe_timeout)
+                if p_cand.get("ok"):
+                    self._emit_lifecycle_notice(
+                        f"[platodoom] Warm endpoint URL refreshed -> {cand_url} (model: {self.active_model})."
+                    )
+                    self._adopt_warm_endpoint_record(
+                        {**cand_rec, "endpoint_url": cand_url, "bearer_token": eff_tok},
+                        probe=p_cand,
+                        save=True,
+                        role=self.gpu_role or "borrower",
+                        acquire=True,
+                        check_vision_mismatch=False,
+                    )
+                    return {
+                        "ok": True,
+                        "recovered": True,
+                        "endpoint_url": self.endpoint_url,
+                        "probe": p_cand,
+                        "error_code": None,
+                        "error": None,
+                    }
+            return None
+
+        # Fast-path: check if lease forwarding pointer ALREADY points to a rotated live URL before hitting dead URL
+        try:
+            immediate_rot = resolve_rotated_endpoint_url(cur_url, env=self.env)
+        except Exception:
+            immediate_rot = None
+        if immediate_rot and immediate_rot != cur_url:
+            adopted_rot = _try_adopt_rotated_or_registry_candidate(cur_url, probe_timeout=1.2)
+            if adopted_rot is not None:
+                return adopted_rot
+
+        # Initial liveness probe against currently bound URL
+        probe = _probe_url(cur_url, timeout_sec=5.0)
+        if probe.get("ok"):
+            return {
+                "ok": True,
+                "recovered": False,
+                "endpoint_url": self.endpoint_url,
+                "probe": probe,
+                "error_code": None,
+                "error": None,
+            }
+
+        # Step 1 (<= 1.5s): Refresh rotated lease link & owner/daemon registries
+        adopted_step1 = _try_adopt_rotated_or_registry_candidate(cur_url, probe_timeout=1.2)
+        if adopted_step1 is not None:
+            return adopted_step1
+
+        # Step 2 (<= 35s bounded wait): Wait when owner daemon reports provisioning/recovering OR supervisor is switching
+        def _is_recovering_or_switching(pr: Mapping[str, Any]) -> bool:
+            if str(pr.get("endpoint_state") or "").strip().lower() == "switching":
+                return True
+            for rec in self._collect_owner_registry_records():
+                st_low = str(rec.get("status") or "").strip().lower()
+                if st_low in ("provisioning", "recovering"):
+                    dpid = rec.get("daemon_pid")
+                    if dpid is None or (isinstance(dpid, int) and is_pid_alive(dpid)):
+                        return True
+            return False
+
+        if _is_recovering_or_switching(probe) and wait_budget_sec > 0:
+            self._emit_lifecycle_notice(
+                f"[platodoom] Warm endpoint is recovering/switching; waiting up to {int(wait_budget_sec)}s..."
+            )
+            wait_deadline = time.monotonic() + float(wait_budget_sec)
+            poll_delay = 1.0
+            while time.monotonic() < wait_deadline:
+                if cancel_event is not None:
+                    if cancel_event.wait(timeout=min(poll_delay, max(0.05, wait_deadline - time.monotonic()))):
+                        return {
+                            "ok": False,
+                            "recovered": False,
+                            "cancelled": True,
+                            "cancel_reason": str(getattr(cancel_event, "cancel_reason", None) or "esc"),
+                            "endpoint_url": self.endpoint_url,
+                            "error_code": "CANCELLED",
+                            "error": "Turn cancelled during warm endpoint recovery wait.",
+                        }
+                else:
+                    time.sleep(min(poll_delay, max(0.05, wait_deadline - time.monotonic())))
+                adopted_wait = _try_adopt_rotated_or_registry_candidate(cur_url, probe_timeout=1.2)
+                if adopted_wait is not None:
+                    return adopted_wait
+                probe = _probe_url(cur_url, timeout_sec=3.0)
+                if probe.get("ok"):
+                    return {
+                        "ok": True,
+                        "recovered": True,
+                        "endpoint_url": self.endpoint_url,
+                        "probe": probe,
+                        "error_code": None,
+                        "error": None,
+                    }
+                if not _is_recovering_or_switching(probe):
+                    break
+                poll_delay = min(2.0, poll_delay * 1.25)
+
+        # Step 3: Warm re-discovery fallback when bound URL is unreachable
+        ep_state = str(probe.get("endpoint_state") or "").strip().lower()
+        if ep_state == "tunnel_unreachable" and not self._new_gpu and not self._no_colab:
+            try:
+                warm_fb = discover_warm_colab_endpoints(
+                    repo_dir=self.workspace_dir,
+                    target_model=self.active_model,
+                    exclude_session_slug=self.session_slug,
+                    probe_timeout_sec=1.2,
+                    config=self.config,
+                    env=self.env,
+                    allow_leased_switch=False,
+                )
+                fb_cand = warm_fb.get("candidate")
+                fb_probe = warm_fb.get("probe")
+                if (
+                    warm_fb.get("match_type") == "exact_model_loaded"
+                    and isinstance(fb_cand, dict)
+                    and fb_cand.get("endpoint_url")
+                    and normalize_colab_endpoint_url(str(fb_cand["endpoint_url"])) != cur_url
+                ):
+                    self._adopt_warm_endpoint_record(
+                        fb_cand,
+                        probe=fb_probe,
+                        save=True,
+                        role="borrower",
+                        acquire=True,
+                        check_vision_mismatch=False,
+                    )
+                    return {
+                        "ok": True,
+                        "recovered": True,
+                        "endpoint_url": self.endpoint_url,
+                        "probe": fb_probe,
+                        "error_code": None,
+                        "error": None,
+                    }
+            except Exception:
+                pass
+
+        # Step 4: Truthful fail-fast classification (never report "Model mismatch ... serves []")
+        served = list(probe.get("served_models") or probe.get("models") or [])
+        diag = str(probe.get("diagnostic_excerpt") or probe.get("error") or "").strip()
+
+        if ep_state == "engine_crashed":
+            err = (
+                f"Backing inference engine crashed on {cur_url}: {diag}"
+                if diag
+                else f"Backing inference engine crashed on {cur_url} (0 resident models)."
+            )
+            return {
+                "ok": False,
+                "recovered": False,
+                "endpoint_url": cur_url,
+                "error_code": "COLAB_ENGINE_CRASHED",
+                "error": err,
+            }
+
+        if ep_state == "engine_unloaded":
+            err = (
+                f"Colab Port-8000 supervisor on {cur_url} is alive with 0 resident models loaded"
+                + (f": {diag}" if diag else ". Run `/model <alias>` to reload a model.")
+            )
+            return {
+                "ok": False,
+                "recovered": False,
+                "endpoint_url": cur_url,
+                "error_code": "COLAB_ENGINE_UNLOADED",
+                "error": err,
+            }
+
+        if probe.get("model_mismatch") and len(served) > 0:
+            err = (
+                f"Model mismatch at {cur_url}: requested '{self.active_model}', "
+                f"but endpoint serves {served}. Run `/model {served[0]}` or switch models."
+            )
+            return {
+                "ok": False,
+                "recovered": False,
+                "endpoint_url": cur_url,
+                "error_code": "MODEL_MISMATCH",
+                "error": err,
+            }
+
+        if ep_state == "unauthorized" or probe.get("auth_error"):
+            return {
+                "ok": False,
+                "recovered": False,
+                "endpoint_url": cur_url,
+                "error_code": "COLAB_ENDPOINT_UNAUTHORIZED",
+                "error": f"HTTP 401 Unauthorized at {cur_url}: verify serving bearer token.",
+            }
+
+        # Tunnel / runtime permanently unreachable -> clear stale attachment cleanly
+        try:
+            self.release_lease()
+        except Exception:
+            pass
+        self.endpoint_url = None
+        self.gpu_role = None
+        self.owner_session_slug = None
+        self.owned_daemon_pid = None
+        self.adopted_daemon_pid = None
+        self.daemon_pid = None
+        self.save_state()
+        err_offline = (
+            f"Warm Colab GPU runtime at {cur_url} is offline/unreachable "
+            f"({diag or 'tunnel disconnected or Colab VM unassigned'}). "
+            "Cleared stale warm attachment; send your next message or run `/model` to re-provision."
+        )
+        return {
+            "ok": False,
+            "recovered": False,
+            "endpoint_url": None,
+            "error_code": "COLAB_RUNTIME_OFFLINE",
+            "error": err_offline,
+        }
+
     def _resolve_omp_turn_policy(
         self,
         *,
@@ -5337,15 +5761,87 @@ class PlatoSession:
                 "session_dir": str(self.session_dir),
             }
 
+        from scripts.omp_qwen_adapter import resolve_omp_runtime_env, run_omp_turn
+
+        eff_base_env = self.env if self._explicit_env else None
+        try:
+            resolve_omp_runtime_env(base_env=eff_base_env)
+        except FileNotFoundError as exc:
+            err_msg = str(exc)
+            self.append_transcript_event({"event": "turn_error", "error": err_msg, "exit_code": 127})
+            self.save_state()
+            return {
+                "ok": False,
+                "cancelled": False,
+                "exit_code": 127,
+                "error": err_msg,
+                "response": "",
+                "output": "",
+                "reply": "",
+                "content": "",
+                "reasoning_content": None,
+                "reasoning": None,
+                "tool_events": [],
+                "files_modified": [],
+                "session_slug": self.session_slug,
+                "session_dir": str(self.session_dir),
+            }
+
+        # Pre-turn warm endpoint verification & 4-step deterministic recovery (FS-016 Capability 2)
+        rec_res = self._recover_or_classify_endpoint(cancel_event=cancel_event)
+        if not rec_res.get("ok"):
+            err_msg = str(rec_res.get("error") or "Attached GPU endpoint is unavailable.")
+            is_rec_cancelled = bool(rec_res.get("cancelled", False))
+            self.append_transcript_event(
+                {
+                    "event": "turn_cancelled" if is_rec_cancelled else "turn_error",
+                    "error": err_msg,
+                    "error_code": rec_res.get("error_code"),
+                }
+            )
+            self.save_state()
+            return {
+                "ok": False,
+                "cancelled": is_rec_cancelled,
+                "cancel_reason": rec_res.get("cancel_reason"),
+                "exit_code": 130 if is_rec_cancelled else 1,
+                "error_code": rec_res.get("error_code"),
+                "error": err_msg,
+                "response": "",
+                "output": err_msg,
+                "reply": "",
+                "content": "",
+                "reasoning_content": None,
+                "reasoning": None,
+                "tool_events": [],
+                "files_modified": [],
+                "session_slug": self.session_slug,
+                "session_dir": str(self.session_dir),
+            }
+
+        verified_probe = rec_res.get("probe") if isinstance(rec_res.get("probe"), dict) else {}
+        verified_model_details = verified_probe.get("model_details") if isinstance(verified_probe.get("model_details"), dict) else {}
+        verified_live_rec: Optional[Dict[str, Any]] = None
+        if verified_model_details:
+            if self.active_model in verified_model_details:
+                verified_live_rec = verified_model_details[self.active_model]
+            else:
+                verified_live_rec = next(iter(verified_model_details.values()), None)
+
         self.messages.append({"role": "user", "content": user_prompt})
         self.turn_count = sum(1 for m in self.messages if m.get("role") == "user")
         self.append_transcript_event({"event": "user_message", "role": "user", "content": user_prompt})
         self.save_state()
 
-        from scripts.omp_qwen_adapter import run_omp_turn
-
         omp_session_dir = self.session_dir / "omp"
         _ensure_dir_0700(omp_session_dir)
+        explicit_agent_dir_env = str((eff_base_env or os.environ).get("PI_CODING_AGENT_DIR") or "").strip()
+        omp_agent_dir = (
+            Path(explicit_agent_dir_env).expanduser().resolve()
+            if explicit_agent_dir_env
+            else (self.session_dir / "omp_agent")
+        )
+        _ensure_dir_0700(omp_agent_dir)
         has_prior_omp_session = omp_session_dir.is_dir() and any(omp_session_dir.glob("**/*.jsonl"))
 
         policy = self._resolve_omp_turn_policy(
@@ -5375,6 +5871,24 @@ class PlatoSession:
             if Path(root).expanduser().resolve() != eff_cwd and Path(root).expanduser().resolve().is_dir()
         ]
 
+        cap_addendum: Optional[str] = None
+        if not policy["disable_mcp"] and not policy["no_extensions"]:
+            try:
+                from platodoom.mcp_bridge import build_bridged_mcp_config
+
+                bridged_preview = build_bridged_mcp_config(
+                    eff_cwd,
+                    home_dir=self.home_dir,
+                    include_global=True,
+                )
+            except Exception:
+                bridged_preview = {"server_names": [], "rejected_servers": {}}
+            cap_addendum = self._build_omp_capability_addendum(
+                eff_cwd=eff_cwd,
+                add_dirs=extra_add_dirs,
+                bridged_mcp=bridged_preview,
+            )
+
         omp_res = run_omp_turn(
             prompt=eff_prompt,
             cwd=eff_cwd,
@@ -5395,15 +5909,18 @@ class PlatoSession:
             interactive_confirm_fn=policy["interactive_confirm_fn"],
             session_approved_tools=policy["session_approved_tools"],
             disable_mcp=bool(policy["disable_mcp"]),
+            agent_dir=omp_agent_dir,
             no_extensions=bool(policy["no_extensions"]),
             add_dirs=extra_add_dirs or None,
             gpu_tier=self.gpu_tier,
+            live_model_record=verified_live_rec,
             config=self.config,
-            verify_endpoint=True,
+            verify_endpoint=False,
             enable_completion_closeout=False,
             max_time_sec=max_time_sec,
             cancel_event=cancel_event,
-            base_env=self.env if self._explicit_env else None,
+            base_env=eff_base_env,
+            append_system_prompt=cap_addendum,
         )
 
         resp_txt = str(omp_res.get("response") or "")
@@ -5449,9 +5966,25 @@ class PlatoSession:
                 }
             )
         elif omp_cancelled:
+            partial_txt = str(omp_res.get("partial_text") or resp_txt or "").strip()
+            interrupted_content = (
+                f"{partial_txt}\n\n[Interrupted by user]"
+                if partial_txt
+                else "[Response interrupted by user]"
+            )
+            cancelled_entry: Dict[str, Any] = {
+                "role": "assistant",
+                "content": interrupted_content,
+                "interrupted": True,
+            }
+            if reas_txt:
+                cancelled_entry["reasoning_content"] = reas_txt
+            self.messages.append(cancelled_entry)
             self.append_transcript_event(
                 {
                     "event": "turn_cancelled",
+                    "cancel_reason": omp_res.get("cancel_reason"),
+                    "partial_text": partial_txt,
                     "error": omp_err or "omp turn cancelled",
                     "files_modified": omp_files_modified,
                 }
@@ -5482,6 +6015,7 @@ class PlatoSession:
         return {
             "ok": omp_ok,
             "cancelled": omp_cancelled,
+            "cancel_reason": omp_res.get("cancel_reason"),
             "exit_code": omp_exit_code,
             "error": omp_err,
             "session_slug": self.session_slug,
@@ -5490,6 +6024,7 @@ class PlatoSession:
             "title": self.title,
             "reply": resp_txt,
             "response": resp_txt,
+            "partial_text": omp_res.get("partial_text", resp_txt),
             "output": resp_txt,
             "content": resp_txt,
             "reasoning_content": reas_txt,

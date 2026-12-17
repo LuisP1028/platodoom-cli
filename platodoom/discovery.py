@@ -9,7 +9,10 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-import yaml
+try:
+    import yaml  # type: ignore
+except ImportError:
+    yaml = None  # type: ignore[assignment]
 
 # ---------------------------------------------------------------------------
 # Shallow YAML Frontmatter & Markdown Skill Parser (FR-4.1, FR-4.2)
@@ -93,18 +96,22 @@ def parse_skill_markdown(
             yaml_block = parts[1]
             if not shallow:
                 body = parts[2].lstrip("\r\n")
-            try:
-                parsed_yaml = yaml.safe_load(yaml_block)
-                if isinstance(parsed_yaml, dict):
-                    metadata = parsed_yaml
-                    raw_name = parsed_yaml.get("name")
-                    if raw_name:
-                        name = str(raw_name).strip()
-                    raw_desc = parsed_yaml.get("description")
-                    if raw_desc:
-                        description = " ".join(str(raw_desc).split()).strip()
-            except Exception:
-                # Fallback regex line parser if YAML has unquoted colons
+            parsed_yaml = None
+            if yaml is not None:
+                try:
+                    parsed_yaml = yaml.safe_load(yaml_block)
+                except Exception:
+                    parsed_yaml = None
+            if isinstance(parsed_yaml, dict):
+                metadata = parsed_yaml
+                raw_name = parsed_yaml.get("name")
+                if raw_name:
+                    name = str(raw_name).strip()
+                raw_desc = parsed_yaml.get("description")
+                if raw_desc:
+                    description = " ".join(str(raw_desc).split()).strip()
+            else:
+                # Fallback regex line parser if PyYAML is absent or YAML has unquoted colons
                 for line in yaml_block.splitlines():
                     m = _FRONTMATTER_KV_RE.match(line.strip())
                     if not m:
@@ -306,6 +313,8 @@ def _scan_mcp_json_file(
     try:
         raw_text = cfg_path.read_text(encoding="utf-8", errors="replace")
         if cfg_path.suffix.lower() in (".yaml", ".yml"):
+            if yaml is None:
+                return
             data = yaml.safe_load(raw_text)
         else:
             data = json.loads(raw_text)
@@ -335,7 +344,12 @@ def _scan_mcp_json_file(
         args = srv_cfg.get("args") if isinstance(srv_cfg.get("args"), list) else []
         env_map = srv_cfg.get("env") if isinstance(srv_cfg.get("env"), dict) else {}
         headers = srv_cfg.get("headers") if isinstance(srv_cfg.get("headers"), dict) else {}
-        transport = "http" if url and not command else "stdio"
+        raw_type = str(srv_cfg.get("type") or "").strip().lower()
+        if url and (not command or raw_type in ("http", "sse", "streamable-http", "streamable_http")):
+            transport = "http"
+        else:
+            transport = "stdio"
+        disabled = bool(srv_cfg.get("disabled") is True or srv_cfg.get("enabled") is False)
 
         mcp_servers_out[norm_name] = {
             "name": norm_name,
@@ -347,6 +361,7 @@ def _scan_mcp_json_file(
             "env": {str(k): str(v) for k, v in env_map.items()},
             "url": str(url) if url else None,
             "headers": {str(k): str(v) for k, v in headers.items()},
+            "disabled": disabled,
             "source_path": str(cfg_path.resolve()),
             "schema_dir": None,
             "cached_tools": [],
@@ -392,6 +407,7 @@ def _scan_antigravity_mcp_schema_dir(
                 "env": {},
                 "url": None,
                 "headers": {},
+                "disabled": False,
                 "source_path": str(srv_dir.resolve()),
                 "schema_dir": str(srv_dir.resolve()),
                 "cached_tools": tool_names,
@@ -405,6 +421,7 @@ def discover_workspace_capabilities(
     extra_mcp_paths: Optional[List[str]] = None,
     include_global: bool = False,
     *,
+    include_global_mcp: Optional[bool] = None,
     extra_skill_dirs: Optional[List[str]] = None,
     extra_mcp_configs: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
@@ -599,23 +616,30 @@ def discover_workspace_capabilities(
             _scan_mcp_json_file(mp, "platodoom", "project", mcp_servers)
 
     for anc in ancestor_dirs:
+        _scan_mcp_json_file(anc / ".omp" / "mcp.json", "omp", "project", mcp_servers)
+        _scan_mcp_json_file(anc / ".mcp.json", "mcp", "project", mcp_servers)
         _scan_mcp_json_file(anc / ".platodoom" / "mcp.json", "platodoom", "project", mcp_servers)
+        _scan_mcp_json_file(anc / ".gemini" / "mcp.json", "gemini", "project", mcp_servers)
         _scan_mcp_json_file(anc / ".cursor" / "mcp.json", "cursor", "project", mcp_servers)
         _scan_mcp_json_file(anc / ".claude" / "mcp.json", "claude", "project", mcp_servers)
-        _scan_mcp_json_file(anc / ".gemini" / "mcp.json", "gemini", "project", mcp_servers)
         _scan_mcp_json_file(anc / ".codex" / "mcp.json", "codex", "project", mcp_servers)
         _scan_mcp_json_file(anc / ".agents" / "mcp.json", "agents", "project", mcp_servers)
         _scan_mcp_json_file(anc / ".hermes" / "config.yaml", "hermes", "project", mcp_servers)
 
-    if include_global:
+    eff_include_global_mcp = bool(include_global) if include_global_mcp is None else bool(include_global_mcp)
+    if eff_include_global_mcp:
         global_mcp_files: List[Tuple[Path, str]] = [
             (home_path / ".platodoom" / "mcp.json", "platodoom"),
+            (home_path / ".omp" / "agent" / "mcp.json", "omp"),
+            (home_path / ".gemini" / "config" / "mcp_config.json", "gemini"),
+            (home_path / ".gemini" / "antigravity" / "mcp_config.json", "gemini"),
+            (home_path / ".gemini" / "antigravity-ide" / "mcp_config.json", "gemini"),
+            (home_path / ".gemini" / "antigravity-cli" / "mcp_config.json", "gemini"),
+            (home_path / ".gemini" / "settings.json", "gemini"),
+            (home_path / ".cursor" / "mcp.json", "cursor"),
             (home_path / ".claude.json", "claude"),
             (home_path / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json", "claude"),
             (home_path / ".config" / "Claude" / "claude_desktop_config.json", "claude"),
-            (home_path / ".cursor" / "mcp.json", "cursor"),
-            (home_path / ".gemini" / "config" / "mcp_config.json", "gemini"),
-            (home_path / ".gemini" / "settings.json", "gemini"),
             (home_path / ".codex" / "mcp.json", "codex"),
             (home_path / ".hermes" / "config.yaml", "hermes"),
         ]
@@ -638,6 +662,7 @@ def discover_workspace_capabilities(
         "git_root": str(git_root),
         "home_dir": str(home_path),
         "include_global": bool(include_global),
+        "include_global_mcp": eff_include_global_mcp,
         "instructions": instructions,
         "skills": skills_dict,
         "commands": commands_dict,

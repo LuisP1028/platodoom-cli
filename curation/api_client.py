@@ -1512,6 +1512,11 @@ def probe_colab_qwen_endpoint(
         return {
             "online": False,
             "ok": False,
+            "model_mismatch": False,
+            "empty_models": False,
+            "endpoint_state": "tunnel_unreachable",
+            "diagnostic_excerpt": "Empty endpoint URL",
+            "health": None,
             "inference_verified": False,
             "endpoint_url": "",
             "models": [],
@@ -1556,6 +1561,11 @@ def probe_colab_qwen_endpoint(
                         "ok": False,
                         "alive": False,
                         "auth_error": True,
+                        "model_mismatch": False,
+                        "empty_models": False,
+                        "endpoint_state": "unauthorized",
+                        "diagnostic_excerpt": "HTTP 401 Unauthorized",
+                        "health": None,
                         "status_code": 401,
                         "http_status": 401,
                         "error_code": "COLAB_ENDPOINT_UNAUTHORIZED",
@@ -1572,6 +1582,12 @@ def probe_colab_qwen_endpoint(
                     return {
                         "online": False,
                         "ok": False,
+                        "alive": False,
+                        "model_mismatch": False,
+                        "empty_models": False,
+                        "endpoint_state": "tunnel_unreachable",
+                        "diagnostic_excerpt": f"HTTP {resp.status}",
+                        "health": None,
                         "status_code": int(resp.status),
                         "http_status": int(resp.status),
                         "inference_verified": False,
@@ -1600,6 +1616,72 @@ def probe_colab_qwen_endpoint(
                     for m in raw_data
                     if isinstance(m, dict) and m.get("id")
                 }
+                if len(models) == 0:
+                    h_empty = probe_colab_health(
+                        active_base_url,
+                        bearer_token=bearer_token,
+                        api_key=api_key,
+                        timeout_sec=strict_timeout,
+                    )
+                    h_status = str(h_empty.get("status") or "").strip().lower()
+                    h_http = int(h_empty.get("http_status") or 0)
+                    crashed_slots = h_empty.get("crashed_slots") if isinstance(h_empty.get("crashed_slots"), list) else []
+                    diag_excerpt: Optional[str] = None
+                    for cand_diag in (
+                        h_empty.get("last_error_excerpt"),
+                        h_empty.get("last_switch_error"),
+                        (crashed_slots[-1].get("diagnostic_excerpt") if crashed_slots and isinstance(crashed_slots[-1], dict) else None),
+                    ):
+                        if isinstance(cand_diag, str) and cand_diag.strip():
+                            diag_excerpt = cand_diag.strip()
+                            break
+                    if h_status == "switching" or bool(h_empty.get("switching_to")):
+                        ep_state = "switching"
+                        sw_target = str(h_empty.get("switching_to") or "target model")
+                        err_msg = f"Endpoint {active_base_url} is currently switching to '{sw_target}' (0 resident models)."
+                    elif h_status == "crashed" or bool(crashed_slots):
+                        ep_state = "engine_crashed"
+                        err_msg = (
+                            f"Backing inference engine crashed on {active_base_url}: {diag_excerpt}"
+                            if diag_excerpt
+                            else f"Backing inference engine crashed on {active_base_url} (0 resident models)."
+                        )
+                    elif h_http in (200, 503) or h_status in ("unloaded", "ok", "online"):
+                        ep_state = "engine_unloaded"
+                        err_msg = (
+                            f"Colab supervisor on {active_base_url} is reachable with 0 loaded models: {diag_excerpt}"
+                            if diag_excerpt
+                            else f"Colab supervisor on {active_base_url} is reachable but has 0 resident models loaded."
+                        )
+                    else:
+                        ep_state = "tunnel_unreachable"
+                        h_err = str(h_empty.get("error") or f"HTTP {h_http}")
+                        diag_excerpt = diag_excerpt or h_err
+                        err_msg = f"Endpoint {active_base_url} returned 0 models and /health is unreachable ({h_err})."
+                    return {
+                        "online": False,
+                        "ok": False,
+                        "alive": ep_state != "tunnel_unreachable",
+                        "status_code": 200,
+                        "http_status": 200,
+                        "model_mismatch": False,
+                        "empty_models": True,
+                        "endpoint_state": ep_state,
+                        "diagnostic_excerpt": diag_excerpt,
+                        "health": h_empty,
+                        "expected_model": expected_model,
+                        "inference_verified": False,
+                        "endpoint_url": active_base_url,
+                        "tunnel_url": base_url,
+                        "models": [],
+                        "served_models": [],
+                        "model_details": model_details,
+                        "dns_attempts": dns_attempts,
+                        "latency_ms": models_latency_ms,
+                        "inference_latency_ms": 0.0,
+                        "error": err_msg,
+                    }
+
                 serves_model = _is_recognized_served_model(
                     models,
                     expected_model=expected_model,
@@ -1608,6 +1690,14 @@ def probe_colab_qwen_endpoint(
                 if not serves_model:
                     expected_items = _normalize_expected_model_list(expected_model)
                     target_label = ", ".join(expected_items) if expected_items else UNIFIED_MODEL_ALIAS
+                    h_mm: Optional[Dict[str, Any]] = None
+                    if fetch_health:
+                        h_mm = probe_colab_health(
+                            active_base_url,
+                            bearer_token=bearer_token,
+                            api_key=api_key,
+                            timeout_sec=strict_timeout,
+                        )
                     return {
                         "online": False,
                         "ok": False,
@@ -1615,9 +1705,14 @@ def probe_colab_qwen_endpoint(
                         "status_code": 200,
                         "http_status": 200,
                         "model_mismatch": bool(expected_items),
+                        "empty_models": False,
+                        "endpoint_state": "model_mismatch",
+                        "diagnostic_excerpt": f"Model '{target_label}' not listed in {models}",
+                        "health": h_mm,
                         "expected_model": expected_model,
                         "inference_verified": False,
                         "endpoint_url": active_base_url,
+                        "tunnel_url": base_url,
                         "models": models,
                         "served_models": models,
                         "model_details": model_details,
@@ -1635,6 +1730,11 @@ def probe_colab_qwen_endpoint(
                     "ok": False,
                     "alive": False,
                     "auth_error": True,
+                    "model_mismatch": False,
+                    "empty_models": False,
+                    "endpoint_state": "unauthorized",
+                    "diagnostic_excerpt": "HTTP 401 Unauthorized",
+                    "health": None,
                     "status_code": 401,
                     "http_status": 401,
                     "error_code": "COLAB_ENDPOINT_UNAUTHORIZED",
@@ -1647,20 +1747,73 @@ def probe_colab_qwen_endpoint(
                     "inference_latency_ms": 0.0,
                     "error": "HTTP 401 Unauthorized",
                 }
+            err_body_txt = ""
+            try:
+                err_body_txt = http_err.read().decode("utf-8", errors="replace")[:2048]
+            except Exception:
+                err_body_txt = ""
+            err_excerpt = str(http_err)
+            if "ERR_NGROK_3200" in err_body_txt:
+                err_excerpt = f"ERR_NGROK_3200 (tunnel endpoint offline): {http_err}"
+            elif err_body_txt.strip():
+                try:
+                    parsed_err = json.loads(err_body_txt)
+                    if isinstance(parsed_err, dict):
+                        st_err = str(parsed_err.get("status") or "").strip().lower()
+                        if http_err.code == 503 and st_err in ("switching", "crashed", "unloaded"):
+                            ep_state_http = (
+                                "switching"
+                                if st_err == "switching"
+                                else ("engine_crashed" if st_err == "crashed" else "engine_unloaded")
+                            )
+                            diag_h = str(
+                                parsed_err.get("last_error_excerpt")
+                                or parsed_err.get("last_switch_error")
+                                or st_err
+                            )
+                            return {
+                                "online": False,
+                                "ok": False,
+                                "alive": True,
+                                "model_mismatch": False,
+                                "empty_models": True,
+                                "endpoint_state": ep_state_http,
+                                "diagnostic_excerpt": diag_h,
+                                "health": parsed_err,
+                                "status_code": int(http_err.code),
+                                "http_status": int(http_err.code),
+                                "inference_verified": False,
+                                "endpoint_url": active_base_url,
+                                "tunnel_url": base_url,
+                                "models": [],
+                                "served_models": [],
+                                "dns_attempts": dns_attempts,
+                                "latency_ms": models_latency_ms,
+                                "inference_latency_ms": 0.0,
+                                "error": diag_h,
+                            }
+                except Exception:
+                    pass
             return {
                 "online": False,
                 "ok": False,
                 "alive": False,
+                "model_mismatch": False,
+                "empty_models": False,
+                "endpoint_state": "tunnel_unreachable",
+                "diagnostic_excerpt": err_excerpt,
+                "health": None,
                 "status_code": int(http_err.code),
                 "http_status": int(http_err.code),
                 "inference_verified": False,
                 "endpoint_url": active_base_url,
+                "tunnel_url": base_url,
                 "models": [],
                 "served_models": [],
                 "dns_attempts": dns_attempts,
                 "latency_ms": models_latency_ms,
                 "inference_latency_ms": 0.0,
-                "error": str(http_err),
+                "error": err_excerpt,
             }
         except Exception as exc:
             models_latency_ms = round((time.perf_counter() - overall_t0) * 1000.0, 2)
@@ -1680,7 +1833,12 @@ def probe_colab_qwen_endpoint(
             return {
                 "online": False,
                 "ok": False,
+                "alive": False,
                 "model_mismatch": False,
+                "empty_models": False,
+                "endpoint_state": "tunnel_unreachable",
+                "diagnostic_excerpt": str(exc),
+                "health": None,
                 "dns_error": is_transient_tunnel_dns_error(exc, active_base_url),
                 "dns_attempts": dns_attempts,
                 "loopback_fallback": used_loopback_fallback,
@@ -1696,15 +1854,16 @@ def probe_colab_qwen_endpoint(
             }
 
     health_telemetry: Optional[Dict[str, Any]] = None
+    raw_health_res: Optional[Dict[str, Any]] = None
     if fetch_health:
-        h_res = probe_colab_health(
+        raw_health_res = probe_colab_health(
             active_base_url,
             bearer_token=bearer_token,
             api_key=api_key,
             timeout_sec=strict_timeout,
         )
-        if h_res.get("ok"):
-            health_telemetry = h_res
+        if raw_health_res.get("ok"):
+            health_telemetry = raw_health_res
     live_fields = _extract_primary_live_telemetry(models, model_details, health_data=health_telemetry)
 
     if not verify_inference:
@@ -1712,6 +1871,10 @@ def probe_colab_qwen_endpoint(
             "online": True,
             "ok": True,
             "model_mismatch": False,
+            "empty_models": False,
+            "endpoint_state": "healthy",
+            "diagnostic_excerpt": None,
+            "health": raw_health_res,
             "dns_attempts": dns_attempts,
             "loopback_fallback": used_loopback_fallback,
             "loopback_fallback_used": used_loopback_fallback,
@@ -1852,6 +2015,10 @@ def probe_colab_qwen_endpoint(
                 "online": True,
                 "ok": True,
                 "model_mismatch": False,
+                "empty_models": False,
+                "endpoint_state": "healthy",
+                "diagnostic_excerpt": None,
+                "health": raw_health_res,
                 "dns_attempts": dns_attempts,
                 "loopback_fallback": used_loopback_fallback,
                 "loopback_fallback_used": used_loopback_fallback,

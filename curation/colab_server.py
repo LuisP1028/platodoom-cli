@@ -55,10 +55,11 @@ import urllib.parse
 import urllib.request
 import uuid
 import zipfile
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 if __name__ not in sys.modules:
     class _SupervisorNamespaceModule:
@@ -4333,16 +4334,22 @@ def _normalize_chat_messages_roles_and_content(
     raw_msgs: Any,
     *,
     max_images_per_prompt: int = 8,
+    engine: str = "vllm",
 ) -> List[Dict[str, Any]]:
     if not isinstance(raw_msgs, list):
         return []
-    norm_msgs: List[Dict[str, Any]] = []
+    eff_engine = str(engine or "vllm").strip().lower()
+    raw_norm_msgs: List[Dict[str, Any]] = []
     for m_idx, raw_m in enumerate(raw_msgs):
         if not isinstance(raw_m, Mapping):
             continue
         m_copy = dict(raw_m)
-        if str(m_copy.get("role") or "").strip().lower() == "developer":
+        role_low = str(m_copy.get("role") or "").strip().lower()
+        if role_low == "developer":
             m_copy["role"] = "system"
+            role_low = "system"
+        elif role_low:
+            m_copy["role"] = role_low
         raw_content = m_copy.get("content")
         if isinstance(raw_content, list):
             text_parts: List[str] = []
@@ -4372,10 +4379,68 @@ def _normalize_chat_messages_roles_and_content(
                     "type": "function",
                     "function": {"name": fn_name, "arguments": args_str},
                 })
-            m_copy["tool_calls"] = norm_tcs
-        if m_copy.get("role") == "tool" and m_copy.get("content") is not None and not isinstance(m_copy.get("content"), str):
-            m_copy["content"] = json.dumps(m_copy["content"], ensure_ascii=False)
-        norm_msgs.append(m_copy)
+            if norm_tcs:
+                m_copy["tool_calls"] = norm_tcs
+            else:
+                m_copy.pop("tool_calls", None)
+        if role_low == "assistant" and m_copy.get("content") is None:
+            if eff_engine == "llama.cpp" or not m_copy.get("tool_calls"):
+                m_copy["content"] = ""
+        if role_low == "tool":
+            if m_copy.get("content") is None:
+                m_copy["content"] = ""
+            elif not isinstance(m_copy.get("content"), str):
+                m_copy["content"] = json.dumps(m_copy["content"], ensure_ascii=False)
+            if m_copy.get("tool_call_id") is not None:
+                m_copy["tool_call_id"] = str(m_copy["tool_call_id"]).strip()
+        raw_norm_msgs.append(m_copy)
+
+    # Repair unpaired assistant tool_calls and drop orphan tool messages so strict Jinja templates never 400
+    norm_msgs: List[Dict[str, Any]] = []
+    pending_tc_ids: List[str] = []
+    seen_tc_ids: Set[str] = set()
+
+    def _flush_pending_tool_results() -> None:
+        nonlocal pending_tc_ids, seen_tc_ids
+        if not pending_tc_ids:
+            return
+        for tid in pending_tc_ids:
+            if tid not in seen_tc_ids:
+                norm_msgs.append({
+                    "role": "tool",
+                    "tool_call_id": tid,
+                    "content": "[Tool execution interrupted before completion]",
+                })
+        pending_tc_ids = []
+        seen_tc_ids = set()
+
+    for msg in raw_norm_msgs:
+        role = str(msg.get("role") or "")
+        tcs = msg.get("tool_calls") if isinstance(msg.get("tool_calls"), list) else None
+        if role == "assistant" and tcs:
+            _flush_pending_tool_results()
+            norm_msgs.append(msg)
+            pending_tc_ids = [str(tc.get("id") or "") for tc in tcs if isinstance(tc, Mapping) and tc.get("id")]
+            seen_tc_ids = set()
+        elif role == "tool":
+            if not pending_tc_ids:
+                # Orphan role=tool without preceding assistant tool_calls
+                continue
+            tc_id = str(msg.get("tool_call_id") or "").strip()
+            if tc_id and tc_id in pending_tc_ids and tc_id not in seen_tc_ids:
+                seen_tc_ids.add(tc_id)
+                norm_msgs.append(msg)
+            elif not tc_id:
+                unmatched = [tid for tid in pending_tc_ids if tid not in seen_tc_ids]
+                if unmatched:
+                    msg["tool_call_id"] = unmatched[0]
+                    seen_tc_ids.add(unmatched[0])
+                    norm_msgs.append(msg)
+            # Else: duplicate or mismatched tool_call_id -> drop orphan
+        else:
+            _flush_pending_tool_results()
+            norm_msgs.append(msg)
+    _flush_pending_tool_results()
 
     if max_images_per_prompt is not None and int(max_images_per_prompt) > 0:
         cap = int(max_images_per_prompt)
@@ -4423,6 +4488,34 @@ def _normalize_openai_chat_request_for_vllm(
     for custom_key in ("enable_thinking", "thinking", "prefer_batched"):
         out.pop(custom_key, None)
 
+    raw_tools = out.get("tools")
+    if isinstance(raw_tools, list) and len(raw_tools) > 0:
+        norm_tools: List[Dict[str, Any]] = []
+        for t in raw_tools:
+            if not isinstance(t, Mapping):
+                continue
+            t_copy = dict(t)
+            t_copy.setdefault("type", "function")
+            fn_obj = t_copy.get("function")
+            if isinstance(fn_obj, Mapping):
+                fn_copy = dict(fn_obj)
+                if not isinstance(fn_copy.get("parameters"), Mapping):
+                    fn_copy["parameters"] = {"type": "object", "properties": {}}
+                t_copy["function"] = fn_copy
+            norm_tools.append(t_copy)
+        if norm_tools:
+            out["tools"] = norm_tools
+        else:
+            out.pop("tools", None)
+            out.pop("tool_choice", None)
+            out.pop("parallel_tool_calls", None)
+    else:
+        if "tools" in out and not raw_tools:
+            out.pop("tools", None)
+        if not out.get("tools"):
+            out.pop("tool_choice", None)
+            out.pop("parallel_tool_calls", None)
+
     if out.get("stream"):
         s_opts = dict(out.get("stream_options") or {})
         s_opts.setdefault("include_usage", True)
@@ -4433,7 +4526,45 @@ def _normalize_openai_chat_request_for_vllm(
         out["messages"] = _normalize_chat_messages_roles_and_content(
             raw_msgs,
             max_images_per_prompt=max_images_per_prompt,
+            engine=engine,
         )
+    return out
+
+
+def _normalize_response_tool_call_entry(
+    tc: Mapping[str, Any],
+    *,
+    default_index: int,
+    is_delta: bool = False,
+) -> Dict[str, Any]:
+    out = dict(tc)
+    if is_delta:
+        if out.get("index") is None:
+            out["index"] = int(default_index)
+        else:
+            try:
+                out["index"] = int(out["index"])
+            except (TypeError, ValueError):
+                out["index"] = int(default_index)
+    fn_raw = out.get("function")
+    if isinstance(fn_raw, Mapping):
+        fn_copy = dict(fn_raw)
+        if "arguments" in fn_copy and fn_copy["arguments"] is not None and not isinstance(fn_copy["arguments"], str):
+            fn_copy["arguments"] = json.dumps(fn_copy["arguments"], ensure_ascii=False)
+        out["function"] = fn_copy
+    elif not is_delta:
+        fn_name = str(out.get("name") or "unknown")
+        raw_args = out.get("arguments", "{}")
+        args_str = raw_args if isinstance(raw_args, str) else json.dumps(raw_args if raw_args is not None else {}, ensure_ascii=False)
+        out["function"] = {"name": fn_name, "arguments": args_str}
+    if not is_delta:
+        if not out.get("id"):
+            out["id"] = f"call_{uuid.uuid4().hex[:10]}_{default_index}"
+        out["type"] = "function"
+    else:
+        has_header = bool(out.get("id") or (isinstance(out.get("function"), Mapping) and out["function"].get("name")))
+        if has_header:
+            out.setdefault("type", "function")
     return out
 
 
@@ -4441,7 +4572,7 @@ def _augment_vllm_response_reasoning_compat(
     obj: Dict[str, Any],
     fallback_model_alias: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Mirrors `reasoning` <-> `reasoning_content` across non-streaming messages & SSE chunks for both `vLLM` and `llama.cpp`."""
+    """Mirrors `reasoning` <-> `reasoning_content` and normalizes `tool_calls` across non-streaming & SSE chunks for both `vLLM` and `llama.cpp`."""
     if not isinstance(obj, dict):
         return obj
     if fallback_model_alias:
@@ -4457,6 +4588,12 @@ def _augment_vllm_response_reasoning_compat(
                     msg["reasoning_content"] = msg["reasoning"]
                 elif msg.get("reasoning_content") is not None and msg.get("reasoning") is None:
                     msg["reasoning"] = msg["reasoning_content"]
+                if isinstance(msg.get("tool_calls"), list):
+                    msg["tool_calls"] = [
+                        _normalize_response_tool_call_entry(tc, default_index=idx, is_delta=False)
+                        for idx, tc in enumerate(msg["tool_calls"])
+                        if isinstance(tc, Mapping)
+                    ]
                 content_txt = msg.get("content")
                 if (
                     isinstance(content_txt, str)
@@ -4469,7 +4606,10 @@ def _augment_vllm_response_reasoning_compat(
                         msg["reasoning_content"] = extracted.reasoning_content
                         msg.setdefault("reasoning", extracted.reasoning_content)
                     if extracted.tool_calls:
-                        msg["tool_calls"] = extracted.tool_calls
+                        msg["tool_calls"] = [
+                            _normalize_response_tool_call_entry(tc, default_index=idx, is_delta=False)
+                            for idx, tc in enumerate(extracted.tool_calls)
+                        ]
                         if ch.get("finish_reason") in (None, "stop"):
                             ch["finish_reason"] = "tool_calls"
             delta = ch.get("delta")
@@ -4478,6 +4618,12 @@ def _augment_vllm_response_reasoning_compat(
                     delta["reasoning_content"] = delta["reasoning"]
                 elif delta.get("reasoning_content") is not None and delta.get("reasoning") is None:
                     delta["reasoning"] = delta["reasoning_content"]
+                if isinstance(delta.get("tool_calls"), list):
+                    delta["tool_calls"] = [
+                        _normalize_response_tool_call_entry(tc, default_index=idx, is_delta=True)
+                        for idx, tc in enumerate(delta["tool_calls"])
+                        if isinstance(tc, Mapping)
+                    ]
     return obj
 
 
@@ -4529,6 +4675,86 @@ def _proxy_chat_completion_to_vllm_slot(
     return status, parsed
 
 
+class _ClientDisconnectMonitor:
+    """Watches an HTTP client socket for EOF/RST during both upstream prefill and SSE streaming."""
+
+    def __init__(
+        self,
+        client_sock: Any,
+        on_disconnect: Callable[[], None],
+        *,
+        poll_interval_sec: float = 0.05,
+    ) -> None:
+        self._client_sock = client_sock
+        self._on_disconnect = on_disconnect
+        self._poll_interval_sec = max(0.01, float(poll_interval_sec))
+        self.disconnected = threading.Event()
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        sock = self._client_sock
+        if not isinstance(sock, socket.socket):
+            return
+        try:
+            if sock.fileno() < 0:
+                return
+        except Exception:
+            return
+        self._thread = threading.Thread(
+            target=self._run,
+            name="colab-sse-disconnect-monitor",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread is not None and self._thread.is_alive():
+            try:
+                self._thread.join(timeout=0.5)
+            except Exception:
+                pass
+
+    def _run(self) -> None:
+        sock = self._client_sock
+        while not self._stop_event.is_set() and not self.disconnected.is_set():
+            try:
+                fd = sock.fileno()
+                if fd < 0:
+                    self._trigger()
+                    return
+                rlist, _, xlist = select.select([sock], [], [sock], self._poll_interval_sec)
+            except (OSError, ValueError):
+                if not self._stop_event.is_set():
+                    self._trigger()
+                return
+            if not rlist and not xlist:
+                continue
+            try:
+                peek_flags = socket.MSG_PEEK | getattr(socket, "MSG_DONTWAIT", 0)
+                peeked = sock.recv(1, peek_flags)
+                if peeked == b"":
+                    self._trigger()
+                    return
+                # Client sent unexpected pipelined bytes rather than closing; yield briefly.
+                self._stop_event.wait(self._poll_interval_sec)
+            except BlockingIOError:
+                continue
+            except (ConnectionResetError, BrokenPipeError, OSError):
+                if not self._stop_event.is_set():
+                    self._trigger()
+                return
+
+    def _trigger(self) -> None:
+        if not self.disconnected.is_set():
+            self.disconnected.set()
+            try:
+                self._on_disconnect()
+            except Exception:
+                pass
+
+
 def _proxy_sse_chat_completion_to_vllm_slot(
     handler: BaseHTTPRequestHandler,
     slot_host: str,
@@ -4539,12 +4765,14 @@ def _proxy_sse_chat_completion_to_vllm_slot(
     *,
     engine: str = "vllm",
 ) -> None:
-    """Streams SSE chunks line-by-line from `vllm serve` or `llama-server` with immediate `SHUT_RDWR` abort propagation."""
+    """Streams SSE chunks line-by-line from `vllm serve` or `llama-server` with immediate `SHUT_RDWR` abort propagation during both prefill and streaming."""
     eff_timeout = max(float(timeout_sec), 600.0) if engine == "llama.cpp" else float(timeout_sec)
-    try:
-        handler.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    except Exception:
-        pass
+    client_sock = getattr(handler, "connection", None)
+    if client_sock is not None:
+        try:
+            client_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:
+            pass
 
     norm_payload = _normalize_openai_chat_request_for_vllm(payload, target_model_alias=slot_alias, engine=engine)
     norm_payload["stream"] = True
@@ -4553,6 +4781,81 @@ def _proxy_sse_chat_completion_to_vllm_slot(
     conn = http.client.HTTPConnection(str(slot_host), int(slot_port), timeout=eff_timeout)
     resp: Optional[http.client.HTTPResponse] = None
     raw_sock: Optional[socket.socket] = None
+    sock_close_lock = threading.Lock()
+    disconnect_monitor: Optional[_ClientDisconnectMonitor] = None
+
+    def _abort_upstream_socket() -> None:
+        with sock_close_lock:
+            s_ref = raw_sock
+            if s_ref is not None:
+                try:
+                    s_ref.shutdown(socket.SHUT_RDWR)
+                except Exception:
+                    pass
+                try:
+                    s_ref.close()
+                except Exception:
+                    pass
+
+    # Streaming fallback healer for raw `<tool_call>...</tool_call>` leaks + delta tool_call ID consistency
+    _TC_OPEN_TAG = "<tool_call>"
+    _TC_CLOSE_TAG = "</tool_call>"
+    tc_prefix_buf = ""
+    in_raw_tc_block = False
+    raw_tc_block_buf = ""
+    next_synth_tc_index = 0
+    seen_tc_ids_by_idx: Dict[int, str] = {}
+    emitted_healed_tool_calls = False
+    last_chunk_template: Dict[str, Any] = {
+        "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
+        "object": "chat.completion.chunk",
+        "created": int(time.time()),
+        "model": slot_alias,
+    }
+
+    def _write_sse_obj(obj: Dict[str, Any]) -> None:
+        handler.wfile.write(f"data: {json.dumps(obj, ensure_ascii=False)}\n\n".encode("utf-8"))
+        handler.wfile.flush()
+
+    def _flush_healed_raw_tool_calls(block_text: str) -> None:
+        nonlocal next_synth_tc_index, emitted_healed_tool_calls
+        extracted = extract_tool_calls_from_text(block_text)
+        if extracted.cleaned_text:
+            _write_sse_obj({
+                **last_chunk_template,
+                "choices": [{"index": 0, "delta": {"content": extracted.cleaned_text}, "finish_reason": None}],
+            })
+        if extracted.tool_calls:
+            emitted_healed_tool_calls = True
+            for raw_tc in extracted.tool_calls:
+                norm_tc = _normalize_response_tool_call_entry(raw_tc, default_index=next_synth_tc_index, is_delta=False)
+                tc_idx = next_synth_tc_index
+                next_synth_tc_index += 1
+                seen_tc_ids_by_idx[tc_idx] = str(norm_tc["id"])
+                _write_sse_obj({
+                    **last_chunk_template,
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": tc_idx,
+                                "id": norm_tc["id"],
+                                "type": "function",
+                                "function": {
+                                    "name": norm_tc["function"]["name"],
+                                    "arguments": norm_tc["function"]["arguments"],
+                                },
+                            }]
+                        },
+                        "finish_reason": None,
+                    }],
+                })
+        elif not extracted.cleaned_text and block_text:
+            _write_sse_obj({
+                **last_chunk_template,
+                "choices": [{"index": 0, "delta": {"content": block_text}, "finish_reason": None}],
+            })
+
     try:
         conn.connect()
         raw_sock = conn.sock
@@ -4561,6 +4864,9 @@ def _proxy_sse_chat_completion_to_vllm_slot(
                 raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             except Exception:
                 pass
+        disconnect_monitor = _ClientDisconnectMonitor(client_sock, _abort_upstream_socket)
+        disconnect_monitor.start()
+
         conn.request(
             "POST",
             "/v1/chat/completions",
@@ -4568,6 +4874,8 @@ def _proxy_sse_chat_completion_to_vllm_slot(
             headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
         )
         resp = conn.getresponse()
+        if disconnect_monitor.disconnected.is_set():
+            return
         if int(resp.status) != 200:
             err_raw = resp.read()
             handler.send_response(int(resp.status))
@@ -4586,9 +4894,9 @@ def _proxy_sse_chat_completion_to_vllm_slot(
         handler.wfile.write(b": keepalive\n\n")
         handler.wfile.flush()
 
-        while True:
+        while not disconnect_monitor.disconnected.is_set():
             raw_line = resp.fp.readline()
-            if not raw_line:
+            if not raw_line or disconnect_monitor.disconnected.is_set():
                 break
             line_str = raw_line.decode("utf-8", errors="replace").strip()
             if not line_str:
@@ -4601,33 +4909,116 @@ def _proxy_sse_chat_completion_to_vllm_slot(
                 continue
             data_part = line_str[5:].strip()
             if data_part == "[DONE]":
+                if in_raw_tc_block and raw_tc_block_buf:
+                    _flush_healed_raw_tool_calls(raw_tc_block_buf)
+                    raw_tc_block_buf = ""
+                    in_raw_tc_block = False
+                if tc_prefix_buf:
+                    _write_sse_obj({
+                        **last_chunk_template,
+                        "choices": [{"index": 0, "delta": {"content": tc_prefix_buf}, "finish_reason": None}],
+                    })
+                    tc_prefix_buf = ""
                 handler.wfile.write(b"data: [DONE]\n\n")
                 handler.wfile.flush()
                 break
             try:
                 chunk_obj = json.loads(data_part)
-                if isinstance(chunk_obj, dict):
-                    chunk_obj = _augment_vllm_response_reasoning_compat(chunk_obj, fallback_model_alias=slot_alias)
-                    out_bytes = f"data: {json.dumps(chunk_obj, ensure_ascii=False)}\n\n".encode("utf-8")
-                else:
-                    out_bytes = f"data: {data_part}\n\n".encode("utf-8")
+                if not isinstance(chunk_obj, dict):
+                    handler.wfile.write(f"data: {data_part}\n\n".encode("utf-8"))
+                    handler.wfile.flush()
+                    continue
+                chunk_obj = _augment_vllm_response_reasoning_compat(chunk_obj, fallback_model_alias=slot_alias)
+                if chunk_obj.get("id"):
+                    last_chunk_template["id"] = chunk_obj["id"]
+                if chunk_obj.get("created"):
+                    last_chunk_template["created"] = chunk_obj["created"]
+                choices = chunk_obj.get("choices")
+                if isinstance(choices, list) and len(choices) == 1 and isinstance(choices[0], dict):
+                    ch0 = choices[0]
+                    delta0 = ch0.get("delta") if isinstance(ch0.get("delta"), dict) else {}
+                    # Enforce valid id/type on first chunk for each structured delta.tool_calls index
+                    if isinstance(delta0.get("tool_calls"), list):
+                        for tc_item in delta0["tool_calls"]:
+                            if not isinstance(tc_item, dict):
+                                continue
+                            idx_val = int(tc_item.get("index", 0))
+                            next_synth_tc_index = max(next_synth_tc_index, idx_val + 1)
+                            if idx_val not in seen_tc_ids_by_idx:
+                                tc_id = str(tc_item.get("id") or f"call_{uuid.uuid4().hex[:10]}_{idx_val}")
+                                tc_item["id"] = tc_id
+                                tc_item.setdefault("type", "function")
+                                seen_tc_ids_by_idx[idx_val] = tc_id
+                    # Lightweight prefix-triggered raw `<tool_call>` leak healer (zero buffering on ordinary text)
+                    d_content = delta0.get("content")
+                    if isinstance(d_content, str) and d_content and not delta0.get("tool_calls"):
+                        stream_text = tc_prefix_buf + d_content
+                        tc_prefix_buf = ""
+                        emit_text_parts: List[str] = []
+                        while stream_text:
+                            if in_raw_tc_block:
+                                close_idx = stream_text.find(_TC_CLOSE_TAG)
+                                if close_idx != -1:
+                                    raw_tc_block_buf += stream_text[: close_idx + len(_TC_CLOSE_TAG)]
+                                    stream_text = stream_text[close_idx + len(_TC_CLOSE_TAG) :]
+                                    _flush_healed_raw_tool_calls(raw_tc_block_buf)
+                                    raw_tc_block_buf = ""
+                                    in_raw_tc_block = False
+                                else:
+                                    raw_tc_block_buf += stream_text
+                                    stream_text = ""
+                            else:
+                                open_idx = stream_text.find(_TC_OPEN_TAG)
+                                if open_idx != -1:
+                                    if open_idx > 0:
+                                        emit_text_parts.append(stream_text[:open_idx])
+                                    in_raw_tc_block = True
+                                    raw_tc_block_buf = _TC_OPEN_TAG
+                                    stream_text = stream_text[open_idx + len(_TC_OPEN_TAG) :]
+                                else:
+                                    # Check whether trailing chars are a strict prefix of `<tool_call>`
+                                    lt_idx = stream_text.rfind("<")
+                                    if lt_idx != -1:
+                                        tail = stream_text[lt_idx:]
+                                        if len(tail) < len(_TC_OPEN_TAG) and _TC_OPEN_TAG.startswith(tail):
+                                            if lt_idx > 0:
+                                                emit_text_parts.append(stream_text[:lt_idx])
+                                            tc_prefix_buf = tail
+                                            stream_text = ""
+                                            break
+                                    emit_text_parts.append(stream_text)
+                                    stream_text = ""
+                        joined_emit = "".join(emit_text_parts)
+                        if joined_emit:
+                            delta0["content"] = joined_emit
+                        else:
+                            delta0.pop("content", None)
+                            if not delta0 and ch0.get("finish_reason") is None and not chunk_obj.get("usage"):
+                                continue
+                    if ch0.get("finish_reason") is not None:
+                        if in_raw_tc_block and raw_tc_block_buf:
+                            _flush_healed_raw_tool_calls(raw_tc_block_buf)
+                            raw_tc_block_buf = ""
+                            in_raw_tc_block = False
+                        if tc_prefix_buf:
+                            _write_sse_obj({
+                                **last_chunk_template,
+                                "choices": [{"index": 0, "delta": {"content": tc_prefix_buf}, "finish_reason": None}],
+                            })
+                            tc_prefix_buf = ""
+                        if emitted_healed_tool_calls and ch0.get("finish_reason") == "stop":
+                            ch0["finish_reason"] = "tool_calls"
+                _write_sse_obj(chunk_obj)
             except Exception:
-                out_bytes = f"data: {data_part}\n\n".encode("utf-8")
-            handler.wfile.write(out_bytes)
-            handler.wfile.flush()
-    except (BrokenPipeError, ConnectionResetError, OSError):
+                handler.wfile.write(f"data: {data_part}\n\n".encode("utf-8"))
+                handler.wfile.flush()
+    except (BrokenPipeError, ConnectionResetError, OSError, http.client.HTTPException):
         pass
     finally:
+        if disconnect_monitor is not None:
+            disconnect_monitor.stop()
         handler.close_connection = True
-        if raw_sock is not None:
-            try:
-                raw_sock.shutdown(socket.SHUT_RDWR)
-            except Exception:
-                pass
-            try:
-                raw_sock.close()
-            except Exception:
-                pass
+        _abort_upstream_socket()
         if resp is not None:
             try:
                 resp.close()
@@ -4730,6 +5121,14 @@ class LoadedModelSlot:
 
     @property
     def is_resident(self) -> bool:
+        if self.vllm_slot is not None:
+            proc = getattr(self.vllm_slot, "process", None)
+            if proc is not None and hasattr(proc, "poll"):
+                try:
+                    if proc.poll() is not None:
+                        return False
+                except Exception:
+                    return False
         if self.upstream_port is not None:
             return True
         if self.model is not None and (self.tokenizer is not None or self.modality == "image"):
@@ -4839,6 +5238,10 @@ class BatchedQwen35ServingEngine:
         self._control_lock = threading.Lock()
         self._metrics_lock = threading.Lock()
         self._total_requests_served = 0
+        self._inflight_requests = 0
+        self._last_activity_epoch = time.time()
+        self._crashed_slots: List[Dict[str, Any]] = []
+        self._last_error_excerpt: Optional[str] = None
 
         if initial_vllm_slot is not None:
             self._bind_engine_process_slot(initial_vllm_slot)
@@ -4870,8 +5273,81 @@ class BatchedQwen35ServingEngine:
                 raise RuntimeError(str(st_res.get("diagnostic") or "Failed loading initial_stack."))
 
     def _record_request_served(self, count: int = 1) -> None:
+        now = time.time()
         with self._metrics_lock:
             self._total_requests_served += int(count)
+            self._last_activity_epoch = now
+
+    @contextmanager
+    def _track_inflight_request(self) -> Iterator[None]:
+        now = time.time()
+        with self._metrics_lock:
+            self._inflight_requests += 1
+            self._last_activity_epoch = now
+        try:
+            yield
+        finally:
+            done_ts = time.time()
+            with self._metrics_lock:
+                self._inflight_requests = max(0, self._inflight_requests - 1)
+                self._last_activity_epoch = done_ts
+
+    def _reap_dead_slots(self) -> List[Dict[str, Any]]:
+        """Detects exited child engine subprocesses, captures exit code + diagnostic tail, and evicts phantom slots."""
+        evicted: List[Dict[str, Any]] = []
+        for alias, slot in list((self.loaded_models or {}).items()):
+            e_slot = getattr(slot, "vllm_slot", None)
+            if e_slot is None:
+                continue
+            proc = getattr(e_slot, "process", None)
+            if proc is None or not hasattr(proc, "poll"):
+                continue
+            try:
+                rc = proc.poll()
+            except Exception:
+                rc = -1
+            if rc is None:
+                continue
+
+            log_tail = ""
+            log_path = getattr(e_slot, "log_path", None)
+            if log_path and os.path.isfile(str(log_path)):
+                try:
+                    with open(str(log_path), "r", encoding="utf-8", errors="replace") as lf:
+                        lf.seek(0, os.SEEK_END)
+                        size = lf.tell()
+                        lf.seek(max(0, size - 32768), os.SEEK_SET)
+                        log_tail = lf.read()
+                except Exception:
+                    log_tail = ""
+            diag = extract_vllm_root_cause_diagnostic(log_tail) if log_tail else {}
+            diag_excerpt = str(diag.get("diagnostic_excerpt") or "").strip()
+            if not diag_excerpt:
+                diag_excerpt = f"{slot.engine} subprocess for '{alias}' exited unexpectedly with exit code {rc}."
+            crash_rec: Dict[str, Any] = {
+                "alias": alias,
+                "engine": slot.engine,
+                "exit_code": int(rc),
+                "pid": getattr(e_slot, "pid", None) or getattr(proc, "pid", None),
+                "detected_at_epoch": time.time(),
+                "is_oom": bool(diag.get("is_oom", False)),
+                "diagnostic_excerpt": diag_excerpt[:2000],
+            }
+            e_slot.healthy = False
+            slot.upstream_port = None
+            self.loaded_models.pop(alias, None)
+            evicted.append(crash_rec)
+            with self._metrics_lock:
+                self._crashed_slots.append(crash_rec)
+                if len(self._crashed_slots) > 8:
+                    self._crashed_slots = self._crashed_slots[-8:]
+                self._last_error_excerpt = crash_rec["diagnostic_excerpt"]
+            self.last_switch_error = crash_rec["diagnostic_excerpt"]
+
+        if evicted:
+            if self.active_model_alias not in self.loaded_models:
+                self.active_model_alias = next(iter(self.loaded_models.keys()), None)
+        return evicted
 
     def _probe_free_vram_gb(self) -> float:
         if self._explicit_free_vram_gb is not None:
@@ -4940,6 +5416,10 @@ class BatchedQwen35ServingEngine:
         self.config["max_model_len"] = ctx_len
         self.config["max_num_seqs"] = int(e_slot.max_num_seqs)
         self.config["max_num_batched_tokens"] = int(e_slot.max_num_batched_tokens)
+        with self._metrics_lock:
+            self._crashed_slots.clear()
+            self._last_error_excerpt = None
+            self._last_activity_epoch = time.time()
         return slot
 
     def _evict_loaded_model(
@@ -5150,9 +5630,14 @@ class BatchedQwen35ServingEngine:
         return False
 
     def resolve_loaded_slot(self, requested_model: Optional[str] = None) -> LoadedModelSlot:
+        self._reap_dead_slots()
         if self._is_explicitly_inactive_model(requested_model):
             raise KeyError(f"Model '{requested_model}' has 0 active agents assigned and is unloaded.")
         if not self.loaded_models:
+            with self._metrics_lock:
+                crash_note = self._last_error_excerpt
+            if crash_note:
+                raise RuntimeError(f"Backing inference engine crashed: {crash_note}")
             raise RuntimeError("No model is physically loaded in accelerator memory.")
         if requested_model is None or not str(requested_model).strip():
             if self.active_model_alias and self.active_model_alias in self.loaded_models:
@@ -5839,6 +6324,10 @@ class BatchedQwen35ServingEngine:
                 self.config["max_model_len"] = int(primary.active_context_length)
                 self.stack_preset = stack_preset or ("solo" if len(self.loaded_models) == 1 else "custom")
                 self.last_switch_error = None
+                with self._metrics_lock:
+                    self._crashed_slots.clear()
+                    self._last_error_excerpt = None
+                    self._last_activity_epoch = time.time()
             except Exception as exc:
                 for pslot in new_slots.values():
                     if pslot.vllm_slot is not None:
@@ -5889,13 +6378,14 @@ class BatchedQwen35ServingEngine:
     def handle_chat_completion(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         slot = self.resolve_loaded_slot(payload.get("model"))
         if slot.upstream_port is not None:
-            status_code, resp = _proxy_chat_completion_to_vllm_slot(
-                slot.upstream_host,
-                int(slot.upstream_port),
-                slot.alias,
-                payload,
-                engine=slot.engine,
-            )
+            with self._track_inflight_request():
+                status_code, resp = _proxy_chat_completion_to_vllm_slot(
+                    slot.upstream_host,
+                    int(slot.upstream_port),
+                    slot.alias,
+                    payload,
+                    engine=slot.engine,
+                )
             if status_code >= 400:
                 raise _UpstreamHTTPStatusError(status_code, resp)
             self._record_request_served(1)
@@ -5917,15 +6407,16 @@ class BatchedQwen35ServingEngine:
         slot = self.resolve_loaded_slot(payload.get("model"))
         if slot.upstream_port is not None:
             self._record_request_served(1)
-            _proxy_stream_to_token_queue(
-                slot.upstream_host,
-                int(slot.upstream_port),
-                slot.alias,
-                payload,
-                token_queue,
-                abort_event,
-                engine=slot.engine,
-            )
+            with self._track_inflight_request():
+                _proxy_stream_to_token_queue(
+                    slot.upstream_host,
+                    int(slot.upstream_port),
+                    slot.alias,
+                    payload,
+                    token_queue,
+                    abort_event,
+                    engine=slot.engine,
+                )
             return
         raise RuntimeError(
             f"Slot '{slot.alias}' (engine={slot.engine!r}) has no active subprocess upstream port for streaming."
@@ -6012,14 +6503,26 @@ def _handle_sse_streaming_chat_completion(
     if resolved_slot is not None and resolved_slot.upstream_port is not None:
         if hasattr(engine, "_record_request_served"):
             engine._record_request_served(1)
-        _proxy_sse_chat_completion_to_vllm_slot(
-            handler,
-            resolved_slot.upstream_host,
-            int(resolved_slot.upstream_port),
-            resolved_slot.alias,
-            body,
-            engine=resolved_slot.engine,
-        )
+        track_cm = engine._track_inflight_request() if hasattr(engine, "_track_inflight_request") else None
+        if track_cm is not None:
+            with track_cm:
+                _proxy_sse_chat_completion_to_vllm_slot(
+                    handler,
+                    resolved_slot.upstream_host,
+                    int(resolved_slot.upstream_port),
+                    resolved_slot.alias,
+                    body,
+                    engine=resolved_slot.engine,
+                )
+        else:
+            _proxy_sse_chat_completion_to_vllm_slot(
+                handler,
+                resolved_slot.upstream_host,
+                int(resolved_slot.upstream_port),
+                resolved_slot.alias,
+                body,
+                engine=resolved_slot.engine,
+            )
         return
     raise RuntimeError("No active subprocess serving engine available for SSE streaming.")
 
@@ -6106,6 +6609,8 @@ def build_openai_request_handler(
             hw = engine.get_live_hardware_snapshot()
 
             if self.path.startswith("/v1/models") or self.path.startswith("/models"):
+                if hasattr(engine, "_reap_dead_slots"):
+                    engine._reap_dead_slots()
                 loaded_slots = getattr(engine, "loaded_models", None) or {}
                 models_data: List[Dict[str, Any]] = []
                 cat_models = _get_catalog_models(catalog_payload=getattr(engine, "_catalog_payload", None))
@@ -6160,6 +6665,8 @@ def build_openai_request_handler(
                 return
 
             if self.path.startswith("/health"):
+                if hasattr(engine, "_reap_dead_slots"):
+                    engine._reap_dead_slots()
                 switch_target = getattr(engine, "switch_in_progress", None)
                 loaded_slots = getattr(engine, "loaded_models", None) or {}
                 resident_slots = [s for s in loaded_slots.values() if s.is_resident]
@@ -6179,6 +6686,21 @@ def build_openai_request_handler(
                     if primary_slot is not None
                     else int(engine.config["max_model_len"])
                 )
+                metrics_lock = getattr(engine, "_metrics_lock", None)
+                if metrics_lock is not None:
+                    with metrics_lock:
+                        total_reqs = int(getattr(engine, "_total_requests_served", 0))
+                        inflight_reqs = int(getattr(engine, "_inflight_requests", 0))
+                        last_act_epoch = float(getattr(engine, "_last_activity_epoch", time.time()))
+                        crashed_slots = list(getattr(engine, "_crashed_slots", []) or [])
+                        last_err_excerpt = getattr(engine, "_last_error_excerpt", None) or getattr(engine, "last_switch_error", None)
+                else:
+                    total_reqs = int(getattr(engine, "_total_requests_served", 0))
+                    inflight_reqs = int(getattr(engine, "_inflight_requests", 0))
+                    last_act_epoch = float(getattr(engine, "_last_activity_epoch", time.time()))
+                    crashed_slots = list(getattr(engine, "_crashed_slots", []) or [])
+                    last_err_excerpt = getattr(engine, "_last_error_excerpt", None) or getattr(engine, "last_switch_error", None)
+                idle_sec = round(max(0.0, time.time() - last_act_epoch), 3)
 
                 base_health: Dict[str, Any] = {
                     "stateless_inference_only": True,
@@ -6200,7 +6722,12 @@ def build_openai_request_handler(
                     "vision": bool(primary_slot.vision) if primary_slot is not None else False,
                     "total_vram_gb": hw["vram_total_gib"],
                     "max_num_seqs": int(primary_slot.vllm_slot.max_num_seqs) if (primary_slot and primary_slot.vllm_slot) else int(engine.config["max_num_seqs"]),
-                    "total_requests_served": int(getattr(engine, "_total_requests_served", 0)),
+                    "total_requests_served": total_reqs,
+                    "inflight_requests": inflight_reqs,
+                    "last_activity_epoch": last_act_epoch,
+                    "idle_seconds": idle_sec,
+                    "crashed_slots": crashed_slots,
+                    "last_error_excerpt": last_err_excerpt,
                     "resident_models": resident_list,
                     "inactive_unloaded_models": inactive_list,
                     "configured_models": list(getattr(engine, "configured_models", []) or resident_list),
@@ -6214,12 +6741,14 @@ def build_openai_request_handler(
                     self._send_json(503, base_health)
                     return
                 if not resident_slots or primary_slot is None:
+                    unloaded_status = "crashed" if crashed_slots else "unloaded"
                     base_health.update({
-                        "status": "unloaded",
+                        "status": unloaded_status,
                         "loaded": False,
                         "model": None,
                         "root": None,
-                        "last_switch_error": getattr(engine, "last_switch_error", None),
+                        "last_switch_error": last_err_excerpt,
+                        "last_error_excerpt": last_err_excerpt,
                     })
                     self._send_json(503, base_health)
                     return
@@ -6375,11 +6904,18 @@ def build_openai_request_handler(
 
             if self.path.startswith("/v1/chat/completions") or self.path.startswith("/chat/completions"):
                 try:
+                    if hasattr(engine, "_reap_dead_slots"):
+                        engine._reap_dead_slots()
                     body = self._read_bounded_json_body(allow_empty=False)
                     if engine._is_explicitly_inactive_model(body.get("model")):
                         raise KeyError(f"Model '{body.get('model')}' is unloaded.")
                     if not any(s.is_resident for s in (engine.loaded_models or {}).values()):
-                        self._send_json(503, {"error": {"message": "No model is physically loaded.", "type": "model_unloaded", "code": "no_model_loaded"}})
+                        crashed_slots = getattr(engine, "_crashed_slots", []) or []
+                        err_detail = getattr(engine, "_last_error_excerpt", None)
+                        if crashed_slots and err_detail:
+                            self._send_json(503, {"error": {"message": f"Backing inference engine crashed: {err_detail}", "type": "engine_crashed", "code": "engine_crashed"}})
+                        else:
+                            self._send_json(503, {"error": {"message": "No model is physically loaded.", "type": "model_unloaded", "code": "no_model_loaded"}})
                         return
                     if body.get("stream", False):
                         _handle_sse_streaming_chat_completion(self, engine, body, keepalive_interval_sec=keepalive_interval_sec)

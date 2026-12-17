@@ -10,7 +10,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
 from platodoom.discovery import discover_workspace_capabilities
 
@@ -64,12 +64,26 @@ def _validate_mcp_http_url(raw_url: str) -> Optional[str]:
     return None
 
 
+_EXTRA_SERVING_SECRET_ENV_KEYS = frozenset(
+    {
+        "PLATODOOM_SERVING_TOKEN",
+        "SANDCASTLE_SERVING_BEARER_TOKEN",
+        "COLAB_SERVING_TOKEN",
+    }
+)
+
+
+def _is_sensitive_mcp_env_key(key: str) -> bool:
+    up = str(key or "").strip().upper()
+    return up in _SENSITIVE_MCP_ENV_KEYS or up in _EXTRA_SERVING_SECRET_ENV_KEYS
+
+
 def _build_sanitized_mcp_env(srv_cfg: Dict[str, Any]) -> Dict[str, str]:
     """Scrubs host API tokens/secrets before spawning a stdio MCP child process."""
     env = {
         k: v
         for k, v in os.environ.items()
-        if k.upper() not in _SENSITIVE_MCP_ENV_KEYS
+        if not _is_sensitive_mcp_env_key(k)
     }
     for k, v in (srv_cfg.get("env") or {}).items():
         env[str(k)] = str(v)
@@ -152,12 +166,150 @@ def _resolve_server_config(
         return None
 
     found = _find_in(caps)
-    if found is None and not caps.get("include_global", False):
+    if found is None and not (caps.get("include_global", False) or caps.get("include_global_mcp", False)):
         ws_dir = caps.get("workspace_dir") or Path.cwd()
         home_dir = caps.get("home_dir")
-        global_caps = discover_workspace_capabilities(ws_dir, home_dir=home_dir, include_global=True)
+        global_caps = discover_workspace_capabilities(ws_dir, home_dir=home_dir, include_global=False, include_global_mcp=True)
         found = _find_in(global_caps)
     return found
+
+
+def build_bridged_mcp_config(
+    workspace_dir: Path | str,
+    *,
+    home_dir: Optional[Path | str] = None,
+    include_global: bool = True,
+    allowed_servers: Optional[Sequence[str]] = None,
+    require_project_trust: bool = False,
+    interactive_confirm_fn: Optional[Callable[[str], bool]] = None,
+    extra_mcp_paths: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """
+    Single authoritative MCP bridge builder for `omp`.
+    Discovers project + host-global MCP servers via `platodoom.discovery.discover_workspace_capabilities`,
+    enforces disabled/schema-only filtering, HTTP SSRF validation, project stdio trust gating,
+    and stdio secret env scrubbing (`SANDCASTLE_VLLM_API_KEY="[SCRUBBED]"` and non-declared host
+    serving secrets scrubbed) without mutating any user workspace config files.
+    """
+    t0 = time.perf_counter()
+    caps = discover_workspace_capabilities(
+        workspace_dir,
+        home_dir=home_dir,
+        extra_mcp_paths=extra_mcp_paths,
+        include_global=False,
+        include_global_mcp=bool(include_global),
+    )
+    raw_servers = caps.get("mcp_servers") if isinstance(caps.get("mcp_servers"), dict) else {}
+    allow_set = (
+        {str(s).strip().lower() for s in allowed_servers if str(s).strip()}
+        if allowed_servers is not None
+        else None
+    )
+
+    mcp_servers_out: Dict[str, Dict[str, Any]] = {}
+    server_names: List[str] = []
+    server_metadata: Dict[str, Dict[str, Any]] = {}
+    rejected_servers: Dict[str, str] = {}
+
+    for srv_name, srv_cfg in raw_servers.items():
+        if not isinstance(srv_cfg, dict):
+            continue
+        if allow_set is not None and srv_name.strip().lower() not in allow_set:
+            continue
+
+        base_meta: Dict[str, Any] = {
+            "name": srv_name,
+            "ecosystem": srv_cfg.get("ecosystem"),
+            "scope": srv_cfg.get("scope"),
+            "transport": srv_cfg.get("transport"),
+            "source_path": srv_cfg.get("source_path"),
+            "disabled": bool(srv_cfg.get("disabled", False)),
+            "bridged": False,
+            "rejected_reason": None,
+        }
+
+        if srv_cfg.get("disabled") is True:
+            reason = "disabled in configuration"
+            rejected_servers[srv_name] = reason
+            base_meta["rejected_reason"] = reason
+            server_metadata[srv_name] = base_meta
+            continue
+
+        transport = str(srv_cfg.get("transport") or "").strip().lower()
+        has_url = bool(srv_cfg.get("url"))
+        has_cmd = bool(srv_cfg.get("command"))
+
+        if transport == "schema_cache" or (not has_url and not has_cmd):
+            reason = "schema-only entry (no executable command or HTTP URL)"
+            rejected_servers[srv_name] = reason
+            base_meta["rejected_reason"] = reason
+            server_metadata[srv_name] = base_meta
+            continue
+
+        if transport == "http" or (has_url and not has_cmd):
+            url_str = str(srv_cfg["url"]).strip()
+            url_err = _validate_mcp_http_url(url_str)
+            if url_err:
+                rejected_servers[srv_name] = url_err
+                base_meta["rejected_reason"] = url_err
+                server_metadata[srv_name] = base_meta
+                continue
+            entry: Dict[str, Any] = {
+                "type": "http",
+                "url": url_str,
+            }
+            hdrs = srv_cfg.get("headers")
+            if isinstance(hdrs, Mapping) and hdrs:
+                entry["headers"] = {str(k): str(v) for k, v in hdrs.items()}
+            mcp_servers_out[srv_name] = entry
+            server_names.append(srv_name)
+            base_meta["bridged"] = True
+            server_metadata[srv_name] = base_meta
+            continue
+
+        # stdio transport
+        trust_err = _check_project_stdio_trust(
+            srv_cfg,
+            require_project_trust=require_project_trust,
+            interactive_confirm_fn=interactive_confirm_fn,
+        )
+        if trust_err:
+            rejected_servers[srv_name] = trust_err
+            base_meta["rejected_reason"] = trust_err
+            server_metadata[srv_name] = base_meta
+            continue
+
+        declared_env = {str(k): str(v) for k, v in (srv_cfg.get("env") or {}).items()}
+        declared_upper = {k.upper() for k in declared_env}
+        entry_env = dict(declared_env)
+        # Always mask SANDCASTLE_VLLM_API_KEY in stdio child env unless explicitly configured by that server.
+        if "SANDCASTLE_VLLM_API_KEY" not in declared_upper:
+            entry_env["SANDCASTLE_VLLM_API_KEY"] = "[SCRUBBED]"
+        for env_key in list(os.environ.keys()):
+            up_key = env_key.upper()
+            if up_key == "SANDCASTLE_VLLM_API_KEY" or up_key in declared_upper:
+                continue
+            if _is_sensitive_mcp_env_key(up_key):
+                entry_env[env_key] = ""
+
+        stdio_entry: Dict[str, Any] = {
+            "command": str(srv_cfg["command"]),
+            "args": [str(a) for a in (srv_cfg.get("args") or [])],
+            "env": entry_env,
+        }
+        mcp_servers_out[srv_name] = stdio_entry
+        server_names.append(srv_name)
+        base_meta["bridged"] = True
+        server_metadata[srv_name] = base_meta
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return {
+        "mcpServers": mcp_servers_out,
+        "server_names": server_names,
+        "server_metadata": server_metadata,
+        "rejected_servers": rejected_servers,
+        "elapsed_ms": elapsed_ms,
+    }
 
 
 def _load_cached_schemas_for_server(srv_cfg: Dict[str, Any]) -> List[Dict[str, Any]]:

@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import argparse
 import atexit
+from datetime import datetime, timezone
 import fcntl
+import io
 import json
 import math
 import os
 import re
+import select
 import shutil
 import signal
 import subprocess
@@ -42,7 +45,11 @@ from platodoom.catalog import (
     resolve_model_profile,
     resolve_omp_model_compat,
 )
-from platodoom.config import resolve_platodoom_config, resolve_platodoom_home
+from platodoom.config import atomic_write_json, resolve_platodoom_config, resolve_platodoom_home
+from platodoom.mcp_bridge import (
+    _SENSITIVE_MCP_ENV_KEYS,
+    build_bridged_mcp_config,
+)
 from scripts.provision_colab_serving import compute_dir_slug, resolve_project_root
 
 MAX_ARGV_PROMPT_BYTES = 65536
@@ -375,51 +382,168 @@ def resolve_scoped_mcp_allowlist(
 
 
 def _discover_host_mcp_server_definitions(work_dir: Path) -> Dict[str, Dict[str, Any]]:
-    """Loads raw MCP server definitions across project and user-global MCP config files."""
-    home = Path.home()
-    candidates = [
-        work_dir / ".platodoom" / "mcp.json",
-        work_dir / ".gemini" / "mcp.json",
-        work_dir / ".cursor" / "mcp.json",
-        work_dir / ".claude" / "mcp.json",
-        home / ".platodoom" / "mcp.json",
-        home / ".gemini" / "config" / "mcp_config.json",
-        home / ".gemini" / "antigravity" / "mcp_config.json",
-        home / ".gemini" / "antigravity-ide" / "mcp_config.json",
-        home / ".cursor" / "mcp.json",
-        home / ".claude.json",
-    ]
-    catalog: Dict[str, Dict[str, Any]] = {}
-    for cfg_path in candidates:
-        if not cfg_path.is_file():
-            continue
+    """Delegates MCP discovery + sanitization to the single source of truth `platodoom.mcp_bridge.build_bridged_mcp_config`."""
+    bridged = build_bridged_mcp_config(work_dir, include_global=True)
+    return dict(bridged.get("mcpServers") or {})
+
+
+_BROWSER_MCP_NAME_TOKENS: Tuple[str, ...] = ("playwright", "puppeteer", "browser", "chrome")
+_EXTRA_OMP_SCRUB_ENV_KEYS = frozenset(
+    {
+        "PLATODOOM_SERVING_TOKEN",
+        "SANDCASTLE_SERVING_BEARER_TOKEN",
+        "COLAB_SERVING_TOKEN",
+    }
+)
+
+
+def _build_sanitized_omp_subprocess_env(
+    base_env: Mapping[str, str],
+    *,
+    api_key: str,
+) -> Dict[str, str]:
+    """Scrubs host cloud/serving secrets from `omp`'s process env while preserving `SANDCASTLE_VLLM_API_KEY` for `models.yml` auth."""
+    scrub_keys = (_SENSITIVE_MCP_ENV_KEYS | _EXTRA_OMP_SCRUB_ENV_KEYS) - {"SANDCASTLE_VLLM_API_KEY"}
+    sanitized = {
+        k: v
+        for k, v in dict(base_env).items()
+        if str(k).strip().upper() not in scrub_keys
+    }
+    sanitized["SANDCASTLE_VLLM_API_KEY"] = api_key or "EMPTY"
+    return sanitized
+
+
+def _materialize_isolated_agent_mcp_json(
+    agent_dir: Path,
+    work_dir: Path,
+    *,
+    disable_mcp: bool,
+    allowed_servers: Optional[Sequence[str]] = None,
+    require_project_trust: bool = False,
+    interactive_confirm_fn: Optional[Callable[[str], bool]] = None,
+    home_dir: Optional[Path | str] = None,
+    allow_remove_existing: bool = True,
+) -> Dict[str, Any]:
+    """
+    Materializes bridged project + host-global MCP servers into `<agent_dir>/mcp.json` (`0o600`)
+    using `platodoom.mcp_bridge.build_bridged_mcp_config`. NEVER touches `<work_dir>/.mcp.json`
+    or `<work_dir>/.omp/mcp.json`.
+    """
+    resolved_agent = Path(agent_dir).expanduser().resolve()
+    mcp_path = resolved_agent / "mcp.json"
+
+    if disable_mcp:
+        if allow_remove_existing and mcp_path.is_file():
+            try:
+                mcp_path.unlink()
+            except OSError:
+                pass
+        return {
+            "mcp_json_path": None,
+            "server_names": [],
+            "rejected_servers": {},
+            "has_browser_mcp": False,
+        }
+
+    bridged = build_bridged_mcp_config(
+        work_dir,
+        home_dir=home_dir,
+        include_global=True,
+        allowed_servers=allowed_servers,
+        require_project_trust=require_project_trust,
+        interactive_confirm_fn=interactive_confirm_fn,
+    )
+    servers_map = dict(bridged.get("mcpServers") or {})
+    server_names = list(bridged.get("server_names") or [])
+    rejected_servers = dict(bridged.get("rejected_servers") or {})
+    has_browser_mcp = any(
+        tok in srv.lower()
+        for srv in server_names
+        for tok in _BROWSER_MCP_NAME_TOKENS
+    )
+
+    resolved_agent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(str(resolved_agent), 0o700)
+    except OSError:
+        pass
+    atomic_write_json(mcp_path, {"mcpServers": servers_map}, mode=0o600)
+    return {
+        "mcp_json_path": mcp_path,
+        "server_names": server_names,
+        "rejected_servers": rejected_servers,
+        "has_browser_mcp": has_browser_mcp,
+    }
+
+
+def _resolve_mcp_startup_timeout_ms(
+    *,
+    config: Optional[Mapping[str, Any]] = None,
+    base_env: Optional[Mapping[str, str]] = None,
+    default_ms: int = 1500,
+) -> int:
+    """Resolves bounded `mcp.startupTimeoutMs` (default 1500 ms) so broken/slow MCPs never block built-in tools."""
+    eff_env = base_env if base_env is not None else os.environ
+    raw_env = str(eff_env.get("OMP_MCP_STARTUP_TIMEOUT_MS") or "").strip()
+    if raw_env:
         try:
-            data = json.loads(cfg_path.read_text(encoding="utf-8", errors="replace"))
-        except Exception:
-            continue
-        if not isinstance(data, Mapping):
-            continue
-        block = data.get("mcpServers") or data.get("mcp_servers") or data.get("servers")
-        if not isinstance(block, Mapping):
-            continue
-        for srv_name, srv_cfg in block.items():
-            name_s = str(srv_name).strip()
-            if not name_s or name_s in catalog or not isinstance(srv_cfg, Mapping):
-                continue
-            entry: Dict[str, Any] = {}
-            if srv_cfg.get("command"):
-                entry["command"] = str(srv_cfg["command"])
-                if isinstance(srv_cfg.get("args"), list):
-                    entry["args"] = [str(a) for a in srv_cfg["args"]]
-                if isinstance(srv_cfg.get("env"), Mapping):
-                    entry["env"] = {str(k): str(v) for k, v in srv_cfg["env"].items()}
-            elif srv_cfg.get("url") or srv_cfg.get("serverUrl") or srv_cfg.get("httpUrl"):
-                entry["url"] = str(srv_cfg.get("url") or srv_cfg.get("serverUrl") or srv_cfg.get("httpUrl"))
-                if isinstance(srv_cfg.get("headers"), Mapping):
-                    entry["headers"] = {str(k): str(v) for k, v in srv_cfg["headers"].items()}
-            if entry:
-                catalog[name_s] = entry
-    return catalog
+            val = int(float(raw_env))
+            if val > 0:
+                return val
+        except (TypeError, ValueError):
+            pass
+    if isinstance(config, Mapping):
+        mcp_cfg = config.get("mcp")
+        if isinstance(mcp_cfg, Mapping):
+            raw_cfg = mcp_cfg.get("startup_timeout_ms") or mcp_cfg.get("startupTimeoutMs")
+            if raw_cfg is not None:
+                try:
+                    val = int(float(raw_cfg))
+                    if val > 0:
+                        return val
+                except (TypeError, ValueError):
+                    pass
+    return max(250, int(default_ms))
+
+
+def _format_preflight_endpoint_error(
+    endpoint_url: str,
+    requested_model: str,
+    probe: Mapping[str, Any],
+) -> str:
+    """Formats truthful pre-flight endpoint diagnostics; NEVER reports `Model mismatch` against an empty `[]` list."""
+    ep_state = str(probe.get("endpoint_state") or "").strip().lower()
+    served = list(probe.get("served_models") or probe.get("models") or [])
+    diag = str(probe.get("diagnostic_excerpt") or probe.get("error") or "").strip()
+
+    if ep_state == "unauthorized" or probe.get("auth_error"):
+        return f"Unauthorized (HTTP 401) at {endpoint_url}: verify serving bearer token."
+    if ep_state == "engine_crashed":
+        return (
+            f"Backing inference engine crashed at {endpoint_url}: {diag}"
+            if diag
+            else f"Backing inference engine crashed at {endpoint_url} (0 resident models)."
+        )
+    if ep_state == "engine_unloaded":
+        return (
+            f"Colab supervisor at {endpoint_url} is alive with 0 resident models loaded: {diag}"
+            if diag
+            else f"Colab supervisor at {endpoint_url} is alive with 0 resident models loaded."
+        )
+    if ep_state == "switching":
+        return (
+            f"Endpoint at {endpoint_url} is currently switching models: {diag}"
+            if diag
+            else f"Endpoint at {endpoint_url} is currently switching models."
+        )
+    if probe.get("model_mismatch") and len(served) > 0:
+        return (
+            f"Model mismatch at {endpoint_url}: requested '{requested_model}', "
+            f"but endpoint serves {served}"
+        )
+    if ep_state == "tunnel_unreachable":
+        return f"Endpoint tunnel unreachable at {endpoint_url}: {diag or 'unreachable'}"
+    return f"Endpoint pre-flight check failed for {endpoint_url}: {diag or 'unreachable'}"
 
 
 def _load_workspace_platodoom_mcp_servers(work_dir: Path) -> Dict[str, Dict[str, Any]]:
@@ -1050,6 +1174,18 @@ def resolve_omp_model_registration(
     input_modalities = ["text", "image"] if live_vision else ["text"]
 
     compat_out = dict(compat_info["compat"])
+    compat_out.setdefault("supportsStore", False)
+    compat_out.setdefault("supportsDeveloperRole", False)
+    compat_out.setdefault("maxTokensField", "max_tokens")
+    live_engine_name = str(
+        (live_model_record or {}).get("engine")
+        or (live_model_record or {}).get("backend")
+        or ""
+    ).strip().lower()
+    if live_engine_name == "llama.cpp":
+        compat_out["supportsDeveloperRole"] = False
+        if reasoning_flag:
+            compat_out.setdefault("reasoningContentField", "reasoning_content")
     # Disable omp's default 300s remote stream cutoff so legitimate long remote prefills
     # and multi-step agent turns are not arbitrarily killed (Spec 009 §2, §3.5).
     compat_out.setdefault("streamFirstEventTimeoutMs", 0)
@@ -1344,14 +1480,7 @@ def resolve_and_verify_omp_endpoint(
             verify_inference=False,
         )
         if not probe.get("ok"):
-            if probe.get("model_mismatch"):
-                raise RuntimeError(
-                    f"Model mismatch at {endpoint_url}: requested '{requested_model}', "
-                    f"but endpoint serves {probe.get('served_models') or []}"
-                )
-            raise RuntimeError(
-                f"Endpoint pre-flight verification failed for {endpoint_url}: {probe.get('error') or 'unreachable'}"
-            )
+            raise RuntimeError(_format_preflight_endpoint_error(endpoint_url, requested_model, probe))
         served_list = list(probe.get("served_models") or probe.get("models") or [])
         model_details = dict(probe.get("model_details") or {})
         served_model_id = _select_served_model_id(requested_model, served_list, model_details)
@@ -2251,6 +2380,143 @@ def _discover_latest_omp_session_id(session_dir: Optional[Path | str]) -> Option
     return None
 
 
+def _sanitize_omp_session_jsonl_after_cancel(session_dir: Optional[Path | str]) -> Optional[Path]:
+    """
+    Repairs the newest `omp` session `.jsonl` under `session_dir` after mid-turn cancellation:
+    - strips any truncated/malformed trailing JSON lines left by SIGKILL, and
+    - appends synthetic cancelled `toolResult` frames for any assistant `toolCall` IDs lacking a
+      matching `toolResult` so `--continue` on the next turn never fails OpenAI/Jinja validation.
+    """
+    if not session_dir:
+        return None
+    s_dir = Path(session_dir).expanduser()
+    if not s_dir.is_dir():
+        return None
+    try:
+        jsonl_files = sorted(
+            (p for p in s_dir.glob("**/*.jsonl") if p.is_file()),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+    except OSError:
+        return None
+    if not jsonl_files:
+        return None
+
+    target_fp = jsonl_files[0]
+    try:
+        raw_lines = target_fp.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+
+    parsed_entries: List[Dict[str, Any]] = []
+    valid_raw_lines: List[str] = []
+    stripped_corrupt = False
+
+    for raw_ln in raw_lines:
+        s_ln = raw_ln.strip()
+        if not s_ln:
+            continue
+        try:
+            obj = json.loads(s_ln)
+        except json.JSONDecodeError:
+            stripped_corrupt = True
+            continue
+        if isinstance(obj, dict):
+            parsed_entries.append(obj)
+            valid_raw_lines.append(json.dumps(obj, ensure_ascii=False))
+        else:
+            stripped_corrupt = True
+
+    if not parsed_entries:
+        return None
+
+    last_entry_id: Optional[str] = None
+    pending_tool_calls: Dict[str, str] = {}
+    for entry in parsed_entries:
+        etype = str(entry.get("type") or "")
+        if etype != "session" and entry.get("id"):
+            last_entry_id = str(entry["id"])
+        if etype != "message":
+            continue
+        msg = entry.get("message")
+        if not isinstance(msg, Mapping):
+            continue
+        role = str(msg.get("role") or "")
+        if role == "assistant":
+            # Track both pi-agent content `toolCall` blocks and OpenAI `tool_calls`
+            content = msg.get("content")
+            if isinstance(content, list):
+                for block in content:
+                    if isinstance(block, Mapping) and block.get("type") in ("toolCall", "tool_call"):
+                        tc_id = str(block.get("id") or "").strip()
+                        tc_name = str(block.get("name") or "tool").strip()
+                        if tc_id:
+                            pending_tool_calls[tc_id] = tc_name
+            tcs = msg.get("tool_calls")
+            if isinstance(tcs, list):
+                for tc in tcs:
+                    if isinstance(tc, Mapping):
+                        tc_id = str(tc.get("id") or "").strip()
+                        fn = tc.get("function") if isinstance(tc.get("function"), Mapping) else {}
+                        tc_name = str(fn.get("name") or tc.get("name") or "tool").strip()
+                        if tc_id:
+                            pending_tool_calls[tc_id] = tc_name
+        elif role in ("toolResult", "tool"):
+            tc_id = str(msg.get("toolCallId") or msg.get("tool_call_id") or "").strip()
+            if tc_id:
+                pending_tool_calls.pop(tc_id, None)
+
+    appended_any = False
+    if pending_tool_calls:
+        now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        now_ms = int(time.time() * 1000)
+        for tc_id, tc_name in list(pending_tool_calls.items()):
+            synth_id = f"cancel-{uuid.uuid4().hex[:10]}"
+            synth_entry: Dict[str, Any] = {
+                "type": "message",
+                "id": synth_id,
+                "parentId": last_entry_id,
+                "timestamp": now_iso,
+                "message": {
+                    "role": "toolResult",
+                    "toolCallId": tc_id,
+                    "toolName": tc_name or "tool",
+                    "content": [{"type": "text", "text": "[Tool execution interrupted by user (Esc)]"}],
+                    "isError": True,
+                    "timestamp": now_ms,
+                },
+            }
+            valid_raw_lines.append(json.dumps(synth_entry, ensure_ascii=False))
+            last_entry_id = synth_id
+            appended_any = True
+
+    if stripped_corrupt or appended_any:
+        tmp_fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{target_fp.name}.",
+            suffix=".tmp",
+            dir=str(target_fp.parent),
+        )
+        try:
+            with os.fdopen(tmp_fd, "w", encoding="utf-8") as tf:
+                tf.write("\n".join(valid_raw_lines) + "\n")
+                tf.flush()
+                os.fsync(tf.fileno())
+            try:
+                os.chmod(tmp_name, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp_name, str(target_fp))
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            return None
+
+    return target_fp
+
+
 def run_omp_turn(
     prompt: str,
     cwd: Path | str,
@@ -2300,6 +2566,7 @@ def run_omp_turn(
     max_time_sec: Optional[float] = None,
     cancel_event: Optional[threading.Event] = None,
     base_env: Optional[Mapping[str, str]] = None,
+    append_system_prompt: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Executes one agent turn through the native `omp` harness (RPC when interactive approval is active, JSON print mode otherwise)."""
     norm_url = normalize_colab_endpoint_url(endpoint_url)
@@ -2355,16 +2622,19 @@ def run_omp_turn(
             verify_inference=False,
         )
         if not probe.get("ok"):
-            if probe.get("model_mismatch"):
-                err = (
-                    f"Model mismatch at {norm_url}: requested '{clean_model_id}', "
-                    f"but endpoint serves {probe.get('served_models') or []}"
-                )
-            else:
-                err = f"Endpoint pre-flight check failed for {norm_url}: {probe.get('error') or 'unreachable'}"
+            err = _format_preflight_endpoint_error(norm_url, clean_model_id, probe)
             if emit_ndjson:
                 _emit({"event": "result", "result": {"error": err}})
-            return {"ok": False, "exit_code": 1, "error": err, "response": "", "tool_events": [], "files_modified": []}
+            return {
+                "ok": False,
+                "exit_code": 1,
+                "error": err,
+                "endpoint_state": probe.get("endpoint_state"),
+                "diagnostic_excerpt": probe.get("diagnostic_excerpt"),
+                "response": "",
+                "tool_events": [],
+                "files_modified": [],
+            }
         served_list = list(probe.get("served_models") or probe.get("models") or [])
         details_map = dict(probe.get("model_details") or {})
         served_model_id = _select_served_model_id(clean_model_id, served_list, details_map)
@@ -2598,16 +2868,12 @@ def run_omp_turn(
         continue_session_override: bool = False,
         step_index_offset: int = 0,
     ) -> Dict[str, Any]:
-        sync_omp_models_yml(
-            eff_agent_dir,
-            norm_url,
-            active_reg,
-            provider_name=provider_name,
-            bun_bin=bun_bin,
-        )
+        default_global_agent_dir = (Path.home() / ".omp" / "agent").resolve()
+        is_global_agent_dir = eff_agent_dir.resolve() == default_global_agent_dir
+        temp_isolated_agent_dir: Optional[Path] = None
+        run_agent_dir = eff_agent_dir
 
-        attempt_env = dict(env)
-        attempt_env["SANDCASTLE_VLLM_API_KEY"] = api_key or "EMPTY"
+        attempt_env = _build_sanitized_omp_subprocess_env(env, api_key=api_key or "EMPTY")
         qualified_model = f"{provider_name}/{active_reg['id']}"
         attempt_env.setdefault("PI_SMOL_MODEL", qualified_model)
         attempt_env.setdefault("PI_SLOW_MODEL", qualified_model)
@@ -2619,24 +2885,25 @@ def run_omp_turn(
         attempt_env.setdefault("PI_STREAM_IDLE_TIMEOUT_MS", "0")
 
         overlay_path: Optional[Path] = None
-        mcp_json_path: Optional[Path] = None
-        cleanup_mcp_json = False
-        cleanup_omp_mcp_dir = False
         done_event = threading.Event()
         cancel_watchdog_thread: Optional[threading.Thread] = None
         cancelled_by_signal = False
         cancelled_by_user = False
+        cancel_reason: Optional[str] = None
         newly_approved_session_tools: List[str] = []
         proc: Any = None
         started_new_session = os.name == "posix"
         try:
             if cancel_event is not None and cancel_event.is_set():
+                early_reason = str(getattr(cancel_event, "cancel_reason", None) or "esc")
                 return {
                     "failed": True,
                     "cancelled": True,
+                    "cancel_reason": early_reason,
                     "rc": -15,
-                    "error": "omp turn aborted by cancel signal",
+                    "error": f"omp turn aborted by cancel signal ({early_reason})",
                     "response": "",
+                    "partial_text": "",
                     "reasoning": None,
                     "tool_events": [],
                     "files_modified": [],
@@ -2644,33 +2911,79 @@ def run_omp_turn(
                     "session_id": None,
                     "session_approved_tools": [],
                 }
+
             overlay_extra: Dict[str, Any] = {}
+            want_host_mcp_bridge = bool(not disable_mcp and (not eff_no_extensions or mcp_allowlist["servers"]))
+            attempt_use_rpc = bool(use_rpc_mode)
+            if want_host_mcp_bridge and is_global_agent_dir and agent_dir is None:
+                # Isolate PI_CODING_AGENT_DIR per invocation so we never mutate ~/.omp/agent/mcp.json or work_dir/.mcp.json.
+                temp_isolated_agent_dir = Path(tempfile.mkdtemp(prefix="platodoom-omp-agent-"))
+                try:
+                    os.chmod(str(temp_isolated_agent_dir), 0o700)
+                except OSError:
+                    pass
+                run_agent_dir = temp_isolated_agent_dir
+                attempt_env["PI_CODING_AGENT_DIR"] = str(run_agent_dir)
+
+            sync_omp_models_yml(
+                run_agent_dir,
+                norm_url,
+                active_reg,
+                provider_name=provider_name,
+                bun_bin=bun_bin,
+            )
+
+            eff_startup_ms = _resolve_mcp_startup_timeout_ms(
+                config=config,
+                base_env=base_env if base_env is not None else os.environ,
+                default_ms=1500,
+            )
+
             if disable_mcp:
                 overlay_extra["mcp"] = {"enableProjectConfig": False}
-            elif mcp_allowlist["servers"]:
-                # Wait for scoped MCP servers to finish connecting before omp validates `--tools`
-                # (omp defaults to a 250ms startup window, which is shorter than npx/HTTP MCP boot).
-                overlay_extra["mcp"] = {"startupTimeoutMs": 0}
-                attempt_env["OMP_MCP_STARTUP_TIMEOUT_MS"] = "0"
-                lower_srvs = {s.lower() for s in mcp_allowlist["servers"]}
-                if any(tok in srv for srv in lower_srvs for tok in ("playwright", "puppeteer", "browser", "chrome")):
-                    # Prevent omp's built-in eval browser prelude from filtering out explicit browser MCPs.
-                    overlay_extra["browser"] = {"enabled": False}
-                mcp_json_path, cleanup_mcp_json, _ = materialize_worktree_mcp_json(
-                    work_dir,
-                    mcp_allowlist["servers"],
-                )
+                if not is_global_agent_dir:
+                    _materialize_isolated_agent_mcp_json(
+                        run_agent_dir,
+                        work_dir,
+                        disable_mcp=True,
+                        allow_remove_existing=True,
+                    )
+            elif not want_host_mcp_bridge:
+                # Preserve RSI / no_extensions isolation: never inject host MCP servers when no_extensions=True.
+                if not is_global_agent_dir:
+                    _materialize_isolated_agent_mcp_json(
+                        run_agent_dir,
+                        work_dir,
+                        disable_mcp=True,
+                        allow_remove_existing=True,
+                    )
             else:
-                (
-                    mcp_json_path,
-                    cleanup_mcp_json,
-                    cleanup_omp_mcp_dir,
-                    _bridged_srvs,
-                    has_any_ws_mcp,
-                ) = _materialize_platodoom_workspace_mcp(work_dir)
-                if has_any_ws_mcp:
-                    overlay_extra["mcp"] = {"startupTimeoutMs": 0}
-                    attempt_env["OMP_MCP_STARTUP_TIMEOUT_MS"] = "0"
+                req_project_trust = bool(
+                    isinstance(config, Mapping)
+                    and isinstance(config.get("mcp"), Mapping)
+                    and config["mcp"].get("require_project_trust", False)
+                )
+                eff_home_dir = (base_env.get("HOME") if isinstance(base_env, Mapping) and base_env.get("HOME") else None)
+                bridged_info = _materialize_isolated_agent_mcp_json(
+                    run_agent_dir,
+                    work_dir,
+                    disable_mcp=False,
+                    allowed_servers=mcp_allowlist["servers"] if mcp_allowlist["servers"] else None,
+                    require_project_trust=req_project_trust,
+                    interactive_confirm_fn=interactive_confirm_fn,
+                    home_dir=eff_home_dir,
+                )
+                startup_ms = max(eff_startup_ms, 5000) if mcp_allowlist["pinned_tools"] else eff_startup_ms
+                overlay_extra["mcp"] = {"startupTimeoutMs": startup_ms}
+                attempt_env["OMP_MCP_STARTUP_TIMEOUT_MS"] = str(startup_ms)
+                if bridged_info.get("has_browser_mcp"):
+                    # Prevent omp's built-in eval browser prelude from filtering out bridged playwright/puppeteer MCPs.
+                    overlay_extra["browser"] = {"enabled": False}
+                if bridged_info.get("server_names"):
+                    # Use RPC mode whenever bridged MCP servers are active (including --auto-approve / full-access)
+                    # so omp honors mcp.startupTimeoutMs (1500 ms) instead of print-mode's 30 s waitForStartup wall
+                    # while keeping full 30 s per-tool execution timeouts and clean RPC abort frames on Esc.
+                    attempt_use_rpc = True
 
             if session_approved_tools and not auto_approve and not disable_mcp:
                 approval_overrides = {
@@ -2685,7 +2998,7 @@ def run_omp_turn(
                 active_profile["compaction_overlay"],
                 extra_sections=overlay_extra or None,
             )
-            if use_rpc_mode:
+            if attempt_use_rpc:
                 cmd: List[str] = [
                     omp_bin,
                     "--mode",
@@ -2734,6 +3047,8 @@ def run_omp_turn(
             base_addendum = active_profile.get("append_system_prompt")
             if isinstance(base_addendum, str) and base_addendum.strip():
                 addendum_parts.append(base_addendum.strip())
+            if isinstance(append_system_prompt, str) and append_system_prompt.strip():
+                addendum_parts.append(append_system_prompt.strip())
             if pinned_completion_addendum:
                 addendum_parts.append(pinned_completion_addendum)
             if addendum_parts:
@@ -2816,7 +3131,7 @@ def run_omp_turn(
                         except OSError:
                             pass
 
-            if not use_rpc_mode and proc.stdin is not None:
+            if not attempt_use_rpc and proc.stdin is not None:
                 def _feed_stdin() -> None:
                     try:
                         assert proc.stdin is not None
@@ -2843,19 +3158,28 @@ def run_omp_turn(
 
             if cancel_event is not None:
                 def _cancel_watchdog() -> None:
-                    nonlocal cancelled_by_signal
+                    nonlocal cancelled_by_signal, cancel_reason
                     while not done_event.is_set():
                         if cancel_event.is_set():
                             cancelled_by_signal = True
-                            if use_rpc_mode:
+                            if cancel_reason is None:
+                                cancel_reason = str(getattr(cancel_event, "cancel_reason", None) or "esc")
+                            if attempt_use_rpc:
                                 _send_rpc_frame({"id": f"abort-{rpc_prompt_req_id}", "type": "abort"})
                                 _close_stdin_safe()
-                            _terminate_process_tree(proc, grace_sec=2.0, started_new_session=started_new_session)
+                            _terminate_process_tree(proc, grace_sec=0.25, started_new_session=started_new_session)
                             return
-                        done_event.wait(timeout=0.05)
+                        done_event.wait(timeout=0.02)
 
                 cancel_watchdog_thread = threading.Thread(target=_cancel_watchdog, daemon=True)
                 cancel_watchdog_thread.start()
+
+            def _is_cancelled() -> bool:
+                return bool(
+                    cancelled_by_user
+                    or cancelled_by_signal
+                    or (cancel_event is not None and cancel_event.is_set())
+                )
 
             step_index = int(step_index_offset)
             omp_session_id: Optional[str] = None
@@ -2870,8 +3194,45 @@ def run_omp_turn(
             rpc_completed = False
 
             assert proc.stdout is not None
+            stdout_fd: Optional[int] = None
             try:
-                for raw_line in proc.stdout:
+                cand_fd = proc.stdout.fileno()
+                if isinstance(cand_fd, int) and cand_fd >= 0:
+                    stdout_fd = cand_fd
+            except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+                stdout_fd = None
+
+            def _iter_stdout_lines():
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return
+                    if stdout_fd is not None:
+                        try:
+                            ready, _, _ = select.select([stdout_fd], [], [], 0.03)
+                        except (OSError, ValueError):
+                            return
+                        if not ready:
+                            poll_fn = getattr(proc, "poll", None)
+                            if callable(poll_fn) and poll_fn() is not None:
+                                # Process already exited; drain remaining buffered bytes once
+                                line_tail = proc.stdout.readline()
+                                if line_tail:
+                                    yield line_tail
+                                    continue
+                                return
+                            continue
+                    raw_ln = proc.stdout.readline()
+                    if not raw_ln:
+                        return
+                    yield raw_ln
+
+            try:
+                for raw_line in _iter_stdout_lines():
+                    if cancel_event is not None and cancel_event.is_set():
+                        cancelled_by_signal = True
+                        if cancel_reason is None:
+                            cancel_reason = str(getattr(cancel_event, "cancel_reason", None) or "esc")
+                        break
                     line = raw_line.strip()
                     if not line:
                         continue
@@ -2884,7 +3245,7 @@ def run_omp_turn(
                         continue
 
                     ev_type = ev.get("type")
-                    if use_rpc_mode and ev_type == "ready":
+                    if attempt_use_rpc and ev_type == "ready":
                         if not rpc_prompt_sent:
                             rpc_prompt_sent = _send_rpc_frame(
                                 {
@@ -2895,7 +3256,7 @@ def run_omp_turn(
                             )
                         continue
 
-                    if use_rpc_mode and ev_type == "response":
+                    if attempt_use_rpc and ev_type == "response":
                         if ev.get("id") == rpc_prompt_req_id and ev.get("command") == "prompt":
                             if ev.get("success") is False:
                                 err_r = str(ev.get("error") or "omp RPC prompt command failed").strip()
@@ -2905,7 +3266,7 @@ def run_omp_turn(
                                 break
                         continue
 
-                    if use_rpc_mode and ev_type == "extension_ui_request":
+                    if attempt_use_rpc and ev_type == "extension_ui_request":
                         req_id = str(ev.get("id") or "")
                         method = str(ev.get("method") or "")
                         if method in _NON_BLOCKING_RPC_UI_METHODS:
@@ -2917,6 +3278,7 @@ def run_omp_turn(
                                 decision = eff_approval_handler(ev)
                             except KeyboardInterrupt:
                                 cancelled_by_user = True
+                                cancel_reason = "ctrl_c"
                                 _send_rpc_frame(
                                     {
                                         "type": "extension_ui_response",
@@ -2926,7 +3288,7 @@ def run_omp_turn(
                                 )
                                 _send_rpc_frame({"id": f"abort-{rpc_prompt_req_id}", "type": "abort"})
                                 _close_stdin_safe()
-                                _terminate_process_tree(proc, grace_sec=2.0, started_new_session=started_new_session)
+                                _terminate_process_tree(proc, grace_sec=0.25, started_new_session=started_new_session)
                                 break
                             except Exception:
                                 decision = {"cancelled": True}
@@ -2935,6 +3297,7 @@ def run_omp_turn(
                                 decision = {"cancelled": True}
                             if decision.get("abort"):
                                 cancelled_by_user = True
+                                cancel_reason = str(decision.get("cancel_reason") or "esc")
                                 _send_rpc_frame(
                                     {
                                         "type": "extension_ui_response",
@@ -2944,7 +3307,7 @@ def run_omp_turn(
                                 )
                                 _send_rpc_frame({"id": f"abort-{rpc_prompt_req_id}", "type": "abort"})
                                 _close_stdin_safe()
-                                _terminate_process_tree(proc, grace_sec=2.0, started_new_session=started_new_session)
+                                _terminate_process_tree(proc, grace_sec=0.25, started_new_session=started_new_session)
                                 break
 
                             rpc_resp: Dict[str, Any] = {"type": "extension_ui_response", "id": req_id}
@@ -2986,56 +3349,58 @@ def run_omp_turn(
                         delta = ame.get("delta")
                         if atype == "thinking_delta" and isinstance(delta, str) and delta:
                             final_reasoning += delta
-                            if reasoning_callback is not None:
-                                reasoning_callback(delta)
-                            if event_callback is not None:
-                                event_callback(
-                                    {
-                                        "type": "reasoning_delta",
-                                        "step": step_index,
-                                        "delta": delta,
-                                        "content": delta,
-                                    }
-                                )
-                            if emit_ndjson:
-                                step_index += 1
-                                _emit(
-                                    {
-                                        "event": "step_update",
-                                        "step_update": {
-                                            "step_index": step_index,
-                                            "state": "ACTIVE",
-                                            "step_type": "agent_response",
-                                            "thought": delta,
-                                        },
-                                    }
-                                )
+                            if not _is_cancelled():
+                                if reasoning_callback is not None:
+                                    reasoning_callback(delta)
+                                if event_callback is not None:
+                                    event_callback(
+                                        {
+                                            "type": "reasoning_delta",
+                                            "step": step_index,
+                                            "delta": delta,
+                                            "content": delta,
+                                        }
+                                    )
+                                if emit_ndjson:
+                                    step_index += 1
+                                    _emit(
+                                        {
+                                            "event": "step_update",
+                                            "step_update": {
+                                                "step_index": step_index,
+                                                "state": "ACTIVE",
+                                                "step_type": "agent_response",
+                                                "thought": delta,
+                                            },
+                                        }
+                                    )
                         elif atype == "text_delta" and isinstance(delta, str) and delta:
                             streamed_text_chunks.append(delta)
-                            if stream_callback is not None:
-                                stream_callback(delta)
-                            if event_callback is not None:
-                                event_callback(
-                                    {
-                                        "type": "token_delta",
-                                        "step": step_index,
-                                        "delta": delta,
-                                        "content": delta,
-                                    }
-                                )
-                            if emit_ndjson:
-                                step_index += 1
-                                _emit(
-                                    {
-                                        "event": "step_update",
-                                        "step_update": {
-                                            "step_index": step_index,
-                                            "state": "ACTIVE",
-                                            "step_type": "agent_response",
-                                            "text_delta": delta,
-                                        },
-                                    }
-                                )
+                            if not _is_cancelled():
+                                if stream_callback is not None:
+                                    stream_callback(delta)
+                                if event_callback is not None:
+                                    event_callback(
+                                        {
+                                            "type": "token_delta",
+                                            "step": step_index,
+                                            "delta": delta,
+                                            "content": delta,
+                                        }
+                                    )
+                                if emit_ndjson:
+                                    step_index += 1
+                                    _emit(
+                                        {
+                                            "event": "step_update",
+                                            "step_update": {
+                                                "step_index": step_index,
+                                                "state": "ACTIVE",
+                                                "step_type": "agent_response",
+                                                "text_delta": delta,
+                                            },
+                                        }
+                                    )
                         elif atype == "error":
                             err_obj = ame.get("error") or ame.get("reason") or ame.get("message")
                             if isinstance(err_obj, Mapping):
@@ -3058,36 +3423,40 @@ def run_omp_turn(
                         t_call_id = str(ev.get("toolCallId") or f"tc-{len(tool_events)}")
                         pending_tool_calls[t_call_id] = (t_name, t_args)
                         tool_events.append({"id": t_call_id, "tool": t_name, "name": t_name, "arguments": t_args})
-                        if event_callback is not None:
-                            event_callback(
-                                {
-                                    "type": "tool_call",
-                                    "step": step_index,
-                                    "name": t_name,
-                                    "arguments": t_args,
-                                }
-                            )
-                        if emit_ndjson:
-                            step_index += 1
-                            _emit(
-                                {
-                                    "event": "step_update",
-                                    "step_update": {
-                                        "step_index": step_index,
-                                        "state": "ACTIVE",
-                                        "step_type": "tool",
-                                        "tool_name": t_name,
-                                        "tool_info": t_args,
-                                    },
-                                }
-                            )
+                        if not _is_cancelled():
+                            if event_callback is not None:
+                                event_callback(
+                                    {
+                                        "type": "tool_call",
+                                        "step": step_index,
+                                        "name": t_name,
+                                        "arguments": t_args,
+                                    }
+                                )
+                            if emit_ndjson:
+                                step_index += 1
+                                _emit(
+                                    {
+                                        "event": "step_update",
+                                        "step_update": {
+                                            "step_index": step_index,
+                                            "state": "ACTIVE",
+                                            "step_type": "tool",
+                                            "tool_name": t_name,
+                                            "tool_info": t_args,
+                                        },
+                                    }
+                                )
                     elif ev_type == "tool_execution_end":
                         t_call_id = str(ev.get("toolCallId") or "")
                         started_name, started_args = pending_tool_calls.pop(t_call_id, (None, None))
                         t_name = str(ev.get("toolName") or started_name or "tool")
                         t_out = _format_tool_result_text(ev.get("result"))
                         is_err = bool(ev.get("isError", False))
-                        if is_err and "requires approval but no interactive UI available" in t_out:
+                        if is_err and (
+                            "requires approval but no interactive UI available" in t_out
+                            or (eff_approval_handler is None and not auto_approve and "denied by user" in t_out.lower())
+                        ):
                             t_out = (
                                 f"{t_out}\n[platodoom] Non-interactive stdin cannot prompt for tool approval. "
                                 "Re-run with `--yolo` (`--access full-access`) or in an interactive terminal."
@@ -3103,7 +3472,7 @@ def run_omp_turn(
                                 te["output"] = t_out
                                 te["is_error"] = is_err
                                 break
-                        if event_callback is not None:
+                        if not _is_cancelled() and event_callback is not None:
                             event_callback(
                                 {
                                     "type": "tool_result",
@@ -3135,7 +3504,7 @@ def run_omp_turn(
                                     final_text = joined_txt
                                 if joined_think and not final_reasoning:
                                     final_reasoning = joined_think
-                    elif use_rpc_mode and ev_type == "prompt_result":
+                    elif attempt_use_rpc and ev_type == "prompt_result":
                         if ev.get("id") in (None, rpc_prompt_req_id):
                             pr_status = str(ev.get("status") or "").strip().lower()
                             pr_err = ev.get("error")
@@ -3151,44 +3520,69 @@ def run_omp_turn(
                             break
             except KeyboardInterrupt:
                 cancelled_by_user = True
-                if use_rpc_mode:
+                cancel_reason = "ctrl_c"
+                if attempt_use_rpc:
                     _send_rpc_frame({"id": f"abort-{rpc_prompt_req_id}", "type": "abort"})
                     _close_stdin_safe()
-                _terminate_process_tree(proc, grace_sec=2.0, started_new_session=started_new_session)
+                _terminate_process_tree(proc, grace_sec=0.25, started_new_session=started_new_session)
 
-            if use_rpc_mode and rpc_completed:
+            if cancel_event is not None and cancel_event.is_set() and not cancelled_by_user:
+                cancelled_by_signal = True
+                if cancel_reason is None:
+                    cancel_reason = str(getattr(cancel_event, "cancel_reason", None) or "esc")
+
+            if attempt_use_rpc and rpc_completed:
                 try:
                     rc = _wait_proc_safe(proc, timeout=3.0)
                 except subprocess.TimeoutExpired:
-                    rc = _terminate_process_tree(proc, grace_sec=1.0, started_new_session=started_new_session)
+                    rc = _terminate_process_tree(proc, grace_sec=0.25, started_new_session=started_new_session)
             elif cancelled_by_user or cancelled_by_signal:
-                rc = _terminate_process_tree(proc, grace_sec=1.5, started_new_session=started_new_session)
+                poll_fn = getattr(proc, "poll", None)
+                existing_rc = poll_fn() if callable(poll_fn) else None
+                if existing_rc is None:
+                    if attempt_use_rpc:
+                        _send_rpc_frame({"id": f"abort-{rpc_prompt_req_id}", "type": "abort"})
+                        _close_stdin_safe()
+                    rc = _terminate_process_tree(proc, grace_sec=0.25, started_new_session=started_new_session)
+                else:
+                    rc = int(existing_rc)
             else:
                 rc = _wait_proc_safe(proc)
 
             done_event.set()
             if cancel_watchdog_thread is not None:
-                cancel_watchdog_thread.join(timeout=2.0)
-            stderr_thread.join(timeout=2.0)
+                cancel_watchdog_thread.join(timeout=0.4)
+            stderr_thread.join(timeout=0.2 if (cancelled_by_user or cancelled_by_signal) else 2.0)
             stderr_txt = "".join(stderr_chunks).strip()
+
+            if (cancelled_by_user or cancelled_by_signal) and session_dir is not None and not no_session:
+                _sanitize_omp_session_jsonl_after_cancel(session_dir)
 
             if not omp_session_id and session_dir is not None and not no_session:
                 omp_session_id = _discover_latest_omp_session_id(session_dir)
 
+            partial_text = final_text if final_text else "".join(streamed_text_chunks)
             if not final_text and streamed_text_chunks:
                 final_text = "".join(streamed_text_chunks).strip()
 
             if cancelled_by_user or cancelled_by_signal:
+                eff_reason = cancel_reason or ("ctrl_c" if cancelled_by_user else "esc")
                 return {
                     "failed": True,
                     "cancelled": True,
+                    "cancel_reason": eff_reason,
                     "rc": 130 if cancelled_by_user else (rc if rc != 0 else -15),
                     "error": (
-                        "omp turn cancelled by operator (Ctrl-C)"
-                        if cancelled_by_user
-                        else "omp turn aborted by cancel signal"
+                        "omp turn cancelled by operator (Esc)"
+                        if eff_reason == "esc"
+                        else (
+                            "omp turn cancelled by operator (Ctrl-C)"
+                            if cancelled_by_user
+                            else f"omp turn aborted by cancel signal ({eff_reason})"
+                        )
                     ),
                     "response": final_text,
+                    "partial_text": partial_text,
                     "reasoning": final_reasoning or None,
                     "tool_events": tool_events,
                     "files_modified": files_modified,
@@ -3226,20 +3620,15 @@ def run_omp_turn(
         finally:
             done_event.set()
             if proc is not None and callable(getattr(proc, "poll", None)) and proc.poll() is None:
-                _terminate_process_tree(proc, grace_sec=1.5, started_new_session=started_new_session)
+                _terminate_process_tree(proc, grace_sec=0.25, started_new_session=started_new_session)
             if cancel_watchdog_thread is not None and cancel_watchdog_thread.is_alive():
-                cancel_watchdog_thread.join(timeout=2.0)
+                cancel_watchdog_thread.join(timeout=0.4)
             _unlink_ephemeral_overlay(overlay_path)
-            if cleanup_mcp_json and mcp_json_path is not None and mcp_json_path.is_file():
+            if temp_isolated_agent_dir is not None:
                 try:
-                    mcp_json_path.unlink()
+                    shutil.rmtree(str(temp_isolated_agent_dir), ignore_errors=True)
                 except OSError:
                     pass
-                if cleanup_omp_mcp_dir:
-                    try:
-                        mcp_json_path.parent.rmdir()
-                    except OSError:
-                        pass
 
     active_reg = model_reg
     active_profile = context_profile
@@ -3432,9 +3821,11 @@ def run_omp_turn(
         return {
             "ok": False,
             "cancelled": bool(attempt_res.get("cancelled", False)),
+            "cancel_reason": attempt_res.get("cancel_reason"),
             "exit_code": exit_code,
             "error": err_msg,
             "response": attempt_res["response"],
+            "partial_text": attempt_res.get("partial_text", attempt_res["response"]),
             "reasoning": attempt_res["reasoning"],
             "tool_events": attempt_res["tool_events"],
             "files_modified": attempt_res["files_modified"],

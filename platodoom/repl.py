@@ -14,12 +14,20 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import signal
 import sys
 import threading
 import time
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
+
+try:
+    import termios
+    import tty
+except ImportError:  # pragma: no cover - Windows fallback
+    termios = None  # type: ignore[assignment]
+    tty = None  # type: ignore[assignment]
 
 if TYPE_CHECKING:
     from platodoom.session import PlatoSession
@@ -1371,16 +1379,371 @@ def render_compact_top_left_welcome(session: Any) -> str:
     )
 
 
+def _drain_ansi_escape_sequence(fd: int, first_follow: bytes) -> None:
+    """
+    Drains the exact remainder of a multi-byte ANSI CSI (`\\x1b[...<final>`) or SS3 (`\\x1bO<final>`)
+    escape sequence byte-by-byte without swallowing subsequent normal keystrokes (e.g. `y\\r`).
+    """
+    if not first_follow:
+        return
+    if first_follow == b"[":
+        # CSI sequence: parameter/intermediate bytes (0x20..0x3F) followed by a single final byte (0x40..0x7E).
+        # Note: bracketed paste start `\x1b[200~` ends at `~` (0x7E); for bracketed paste we also drain until `\x1b[201~`
+        # if bytes are already queued in the same paste burst.
+        csi_buf = bytearray()
+        for _ in range(32):
+            try:
+                r_more, _, _ = select.select([fd], [], [], 0.01)
+            except (OSError, ValueError):
+                return
+            if not r_more:
+                return
+            try:
+                b = os.read(fd, 1)
+            except OSError:
+                return
+            if not b:
+                return
+            csi_buf.extend(b)
+            code = b[0]
+            if 0x40 <= code <= 0x7E:
+                # If bracketed paste start (`200~`), drain pasted payload up to `\x1b[201~` if queued.
+                if bytes(csi_buf) == b"200~":
+                    paste_tail = bytearray()
+                    for _ in range(4096):
+                        try:
+                            r_p, _, _ = select.select([fd], [], [], 0.01)
+                        except (OSError, ValueError):
+                            return
+                        if not r_p:
+                            return
+                        try:
+                            pb = os.read(fd, 1)
+                        except OSError:
+                            return
+                        if not pb:
+                            return
+                        paste_tail.extend(pb)
+                        if paste_tail.endswith(b"\x1b[201~"):
+                            return
+                return
+        return
+
+    if first_follow == b"O":
+        # SS3 sequence (e.g. `\x1bOP`, `\x1bOH`): exactly 1 final byte.
+        try:
+            r_more, _, _ = select.select([fd], [], [], 0.01)
+            if r_more:
+                os.read(fd, 1)
+        except (OSError, ValueError):
+            pass
+        return
+
+
+class _InteractiveEscWatcher:
+    """
+    Pauseable POSIX TTY cbreak `Esc` watcher (`ISIG` & `OPOST` preserved).
+    Distinguishes bare `Esc` (`0x1B`) from multi-byte ANSI sequences (`\\x1b[A`, function keys,
+    bracketed paste) using a bounded `25-50 ms` disambiguation window (default `35 ms`).
+    Unconditionally restores exact prior `termios` state and flushes buffered escape bytes
+    (`TCIFLUSH`) on `stop()` / `__exit__`.
+    """
+
+    def __init__(
+        self,
+        cancel_event: threading.Event,
+        *,
+        fd: Optional[int] = None,
+        disambig_sec: float = 0.035,
+    ) -> None:
+        self.cancel_event = cancel_event
+        self.triggered_reason: Optional[str] = None
+        self._disambig_sec = min(max(float(disambig_sec), 0.025), 0.050)
+        if fd is None:
+            try:
+                fd = sys.stdin.fileno()
+            except Exception:
+                fd = None
+        self._fd: Optional[int] = fd if (isinstance(fd, int) and fd >= 0) else None
+        self._enabled = False
+        if termios is not None and tty is not None and self._fd is not None:
+            try:
+                self._enabled = bool(os.isatty(self._fd))
+            except OSError:
+                self._enabled = False
+
+        self._state_lock = threading.Lock()
+        self._orig_termios: Optional[Any] = None
+        self._in_cbreak = False
+        self._paused = False
+        self._stop_event = threading.Event()
+        self._pause_ack = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled
+
+    def _enter_cbreak_locked(self) -> None:
+        if not self._enabled or self._fd is None or termios is None or self._in_cbreak:
+            return
+        try:
+            if self._orig_termios is None:
+                self._orig_termios = termios.tcgetattr(self._fd)
+            attrs = termios.tcgetattr(self._fd)
+            # Clear ICANON and ECHO while preserving ISIG (Ctrl-C) and OPOST (CRLF translation).
+            attrs[3] &= ~(termios.ICANON | termios.ECHO)
+            attrs[6][termios.VMIN] = 1
+            attrs[6][termios.VTIME] = 0
+            termios.tcsetattr(self._fd, termios.TCSANOW, attrs)
+            self._in_cbreak = True
+        except (OSError, termios.error):
+            self._in_cbreak = False
+
+    def _restore_termios_locked(self, *, flush_input: bool = False) -> None:
+        if not self._enabled or self._fd is None or termios is None:
+            return
+        if self._orig_termios is not None:
+            try:
+                termios.tcsetattr(self._fd, termios.TCSADRAIN, self._orig_termios)
+            except (OSError, termios.error):
+                pass
+        self._in_cbreak = False
+        if flush_input:
+            try:
+                termios.tcflush(self._fd, termios.TCIFLUSH)
+            except (OSError, termios.error):
+                pass
+
+    def start(self) -> "_InteractiveEscWatcher":
+        if not self._enabled:
+            return self
+        with self._state_lock:
+            self._stop_event.clear()
+            self._paused = False
+            self._pause_ack.clear()
+            self._enter_cbreak_locked()
+        self._thread = threading.Thread(
+            target=self._watch_loop,
+            name="platodoom-esc-watcher",
+            daemon=True,
+        )
+        self._thread.start()
+        return self
+
+    def pause(self) -> None:
+        """Temporarily suspends reading and restores canonical TTY mode for approval prompts."""
+        if not self._enabled:
+            return
+        self._paused = True
+        if self._thread is not None and self._thread.is_alive():
+            self._pause_ack.wait(timeout=0.15)
+        with self._state_lock:
+            self._restore_termios_locked(flush_input=False)
+
+    def resume(self) -> None:
+        """Resumes `Esc` watching in cbreak mode after an approval prompt completes."""
+        if not self._enabled or self._stop_event.is_set() or self.cancel_event.is_set():
+            return
+        with self._state_lock:
+            self._enter_cbreak_locked()
+            self._pause_ack.clear()
+            self._paused = False
+
+    def stop(self) -> None:
+        """Stops the watcher thread, restores exact prior `termios` state, and flushes unread bytes."""
+        self._stop_event.set()
+        self._paused = False
+        if self._thread is not None and self._thread.is_alive():
+            try:
+                self._thread.join(timeout=0.35)
+            except Exception:
+                pass
+        with self._state_lock:
+            self._restore_termios_locked(flush_input=True)
+
+    def __enter__(self) -> "_InteractiveEscWatcher":
+        return self.start()
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.stop()
+
+    def _drain_escape_sequence(self, fd: int, first_follow: bytes) -> None:
+        """Drains trailing bytes of an ANSI escape sequence without swallowing subsequent input."""
+        _drain_ansi_escape_sequence(fd, first_follow)
+
+    def _trigger_esc_cancel(self, fd: int) -> None:
+        self.triggered_reason = "esc"
+        try:
+            setattr(self.cancel_event, "cancel_reason", "esc")
+        except Exception:
+            pass
+        self.cancel_event.set()
+        if termios is not None:
+            try:
+                termios.tcflush(fd, termios.TCIFLUSH)
+            except (OSError, termios.error):
+                pass
+
+    def _watch_loop(self) -> None:
+        fd = self._fd
+        if fd is None:
+            return
+        while not self._stop_event.is_set():
+            if self._paused:
+                self._pause_ack.set()
+                self._stop_event.wait(timeout=0.015)
+                continue
+            self._pause_ack.clear()
+            try:
+                rlist, _, _ = select.select([fd], [], [], 0.04)
+            except (OSError, ValueError):
+                return
+            if not rlist or self._paused or self._stop_event.is_set():
+                continue
+            try:
+                ch = os.read(fd, 1)
+            except OSError:
+                return
+            if not ch:
+                return
+            if ch == b"\x1b":
+                try:
+                    r_follow, _, _ = select.select([fd], [], [], self._disambig_sec)
+                except (OSError, ValueError):
+                    r_follow = []
+                if r_follow:
+                    try:
+                        b2 = os.read(fd, 1)
+                    except OSError:
+                        b2 = b""
+                    if b2 == b"\x1b":
+                        # Rapid double-Esc press -> treat as single idempotent Esc interrupt.
+                        self._drain_escape_sequence(fd, b2)
+                        self._trigger_esc_cancel(fd)
+                        return
+                    if b2:
+                        # Multi-byte ANSI sequence (arrow key, function key, paste) -> discard harmlessly.
+                        self._drain_escape_sequence(fd, b2)
+                        continue
+                self._trigger_esc_cancel(fd)
+                return
+
+
+def read_approval_line(
+    prompt_str: str,
+    read_line: Callable[[str], str],
+    *,
+    disambig_sec: float = 0.035,
+    fd: Optional[int] = None,
+) -> str:
+    """
+    TTY-aware line reader for `[y/a/n]` approval prompts.
+    When connected to an interactive POSIX TTY (`read_line is input` and `isatty`), immediately
+    returns `"\\x1b"` on standalone `Esc` (with `25-50 ms` ANSI sequence disambiguation) without
+    requiring Enter, echoes printable input and backspace cleanly, raises `KeyboardInterrupt` on
+    `Ctrl-C`, and restores exact `termios` state in `finally`. Falls back directly to
+    `read_line(prompt_str)` in unit tests and non-TTY streams.
+    """
+    eff_disambig = min(max(float(disambig_sec), 0.025), 0.050)
+    use_tty = False
+    eff_fd = fd
+    if read_line is input and termios is not None and tty is not None:
+        if eff_fd is None:
+            try:
+                eff_fd = sys.stdin.fileno()
+            except Exception:
+                eff_fd = None
+        if isinstance(eff_fd, int) and eff_fd >= 0:
+            try:
+                use_tty = bool(os.isatty(eff_fd))
+            except OSError:
+                use_tty = False
+
+    if not use_tty or eff_fd is None or termios is None:
+        return read_line(prompt_str)
+
+    sys.stdout.write(prompt_str)
+    sys.stdout.flush()
+    orig_attrs = termios.tcgetattr(eff_fd)
+    buf: List[str] = []
+    try:
+        attrs = termios.tcgetattr(eff_fd)
+        attrs[3] &= ~(termios.ICANON | termios.ECHO)
+        attrs[6][termios.VMIN] = 1
+        attrs[6][termios.VTIME] = 0
+        termios.tcsetattr(eff_fd, termios.TCSANOW, attrs)
+        while True:
+            b = os.read(eff_fd, 1)
+            if not b:
+                sys.stdout.write("\n")
+                sys.stdout.flush()
+                if not buf:
+                    raise EOFError
+                return "".join(buf)
+            if b == b"\x03":
+                sys.stdout.write("\n")
+                sys.stdout.flush()
+                raise KeyboardInterrupt
+            if b == b"\x04":
+                sys.stdout.write("\n")
+                sys.stdout.flush()
+                return ""
+            if b in (b"\r", b"\n"):
+                sys.stdout.write("\n")
+                sys.stdout.flush()
+                return "".join(buf)
+            if b in (b"\x7f", b"\x08"):
+                if buf:
+                    buf.pop()
+                    sys.stdout.write("\b \b")
+                    sys.stdout.flush()
+                continue
+            if b == b"\x1b":
+                try:
+                    r_follow, _, _ = select.select([eff_fd], [], [], eff_disambig)
+                except (OSError, ValueError):
+                    r_follow = []
+                if r_follow:
+                    try:
+                        b2 = os.read(eff_fd, 1)
+                    except OSError:
+                        b2 = b""
+                    if b2 == b"\x1b":
+                        sys.stdout.write("\n")
+                        sys.stdout.flush()
+                        return "\x1b"
+                    _drain_ansi_escape_sequence(eff_fd, b2)
+                    continue
+                sys.stdout.write("\n")
+                sys.stdout.flush()
+                return "\x1b"
+            try:
+                ch_str = b.decode("utf-8", errors="ignore")
+            except Exception:
+                ch_str = ""
+            if ch_str and ch_str.isprintable():
+                buf.append(ch_str)
+                sys.stdout.write(ch_str)
+                sys.stdout.flush()
+    finally:
+        try:
+            termios.tcsetattr(eff_fd, termios.TCSADRAIN, orig_attrs)
+        except (OSError, termios.error):
+            pass
+
+
 def build_interactive_omp_approval_handler(
     read_line: Callable[[str], str],
     output_fn: Callable[[str], None] = print,
     *,
     on_before_prompt: Optional[Callable[[], None]] = None,
+    on_after_prompt: Optional[Callable[[], None]] = None,
 ) -> Callable[[Dict[str, Any]], Dict[str, Any]]:
     """
     Creates an interactive terminal approval handler for `omp --mode rpc` `extension_ui_request` frames
     (`select` and `confirm`), supporting `y` (approve once), `a` (approve for this session when offered),
-    `n` / empty Enter / EOF (deny), and `Ctrl-C` (graceful turn cancellation) per Spec 009 §3.3.
+    `n` / empty Enter / EOF (deny), `Esc` (clean abort), and `Ctrl-C` (graceful turn cancellation).
     """
     from scripts.omp_qwen_adapter import classify_omp_select_options
 
@@ -1388,82 +1751,90 @@ def build_interactive_omp_approval_handler(
         if on_before_prompt is not None:
             on_before_prompt()
 
-        method = str(req.get("method") or "")
-        if method == "select":
-            title = str(req.get("title") or "Approve tool call").strip()
-            options = [str(o) for o in (req.get("options") or []) if str(o).strip()]
-            classified = classify_omp_select_options(options)
-            approve_once = classified["approve_once"]
-            approve_session = classified["approve_session"]
-            deny_opt = classified["deny"]
+        try:
+            method = str(req.get("method") or "")
+            if method == "select":
+                title = str(req.get("title") or "Approve tool call").strip()
+                options = [str(o) for o in (req.get("options") or []) if str(o).strip()]
+                classified = classify_omp_select_options(options)
+                approve_once = classified["approve_once"]
+                approve_session = classified["approve_session"]
+                deny_opt = classified["deny"]
 
-            output_fn(f"\n{b_yellow('[platodoom approval required]')}")
-            if title:
-                for line in title.splitlines():
-                    output_fn(f"  {line}")
+                output_fn(f"\n{b_yellow('[platodoom approval required]')}")
+                if title:
+                    for line in title.splitlines():
+                        output_fn(f"  {line}")
 
-            if approve_session:
-                prompt_str = (
-                    f"{b_yellow('[approve]')} "
-                    f"[y={approve_once or 'Approve'} / a={approve_session} / n={deny_opt or 'Deny'}] (Enter=Deny): "
-                )
-            else:
-                prompt_str = (
-                    f"{b_yellow('[approve]')} "
-                    f"[y={approve_once or 'Approve'} / n={deny_opt or 'Deny'}] (Enter=Deny): "
-                )
+                if approve_session:
+                    prompt_str = (
+                        f"{b_yellow('[approve]')} "
+                        f"[y={approve_once or 'Approve'} / a={approve_session} / n={deny_opt or 'Deny'} / Esc=Abort] (Enter=Deny): "
+                    )
+                else:
+                    prompt_str = (
+                        f"{b_yellow('[approve]')} "
+                        f"[y={approve_once or 'Approve'} / n={deny_opt or 'Deny'} / Esc=Abort] (Enter=Deny): "
+                    )
 
-            try:
-                raw_ans = read_line(prompt_str)
-            except EOFError:
+                try:
+                    raw_ans = read_approval_line(prompt_str, read_line)
+                except EOFError:
+                    return {"value": deny_opt} if deny_opt else {"cancelled": True}
+
+                if raw_ans is None:
+                    return {"value": deny_opt} if deny_opt else {"cancelled": True}
+                if "\x03" in raw_ans:
+                    raise KeyboardInterrupt
+                if "\x1b" in raw_ans:
+                    return {"abort": True, "cancelled": True, "cancel_reason": "esc"}
+                if "\x04" in raw_ans:
+                    return {"value": deny_opt} if deny_opt else {"cancelled": True}
+
+                cleaned = raw_ans.strip()
+                low = cleaned.lower()
+                if not cleaned or low in ("n", "no", "deny", "reject", "cancel"):
+                    return {"value": deny_opt} if deny_opt else {"cancelled": True}
+                if low in ("y", "yes", "approve"):
+                    return {"value": approve_once} if approve_once else {"cancelled": True}
+                if low in ("a", "always"):
+                    chosen = approve_session or approve_once
+                    return {"value": chosen} if chosen else {"cancelled": True}
+                if cleaned in options:
+                    return {"value": cleaned}
+                if cleaned.isdigit():
+                    idx = int(cleaned) - 1
+                    if 0 <= idx < len(options):
+                        return {"value": options[idx]}
                 return {"value": deny_opt} if deny_opt else {"cancelled": True}
 
-            if raw_ans is None:
-                return {"value": deny_opt} if deny_opt else {"cancelled": True}
-            if "\x03" in raw_ans:
-                raise KeyboardInterrupt
-            if "\x04" in raw_ans:
-                return {"value": deny_opt} if deny_opt else {"cancelled": True}
+            if method == "confirm":
+                title = str(req.get("title") or "").strip()
+                message = str(req.get("message") or "").strip()
+                output_fn(f"\n{b_yellow('[platodoom confirm]')}")
+                if title:
+                    output_fn(f"  {title}")
+                if message:
+                    for line in message.splitlines():
+                        output_fn(f"  {line}")
+                try:
+                    raw_ans = read_approval_line(f"{b_yellow('[confirm]')} [y/N/Esc]: ", read_line)
+                except EOFError:
+                    return {"confirmed": False}
+                if raw_ans is None:
+                    return {"confirmed": False}
+                if "\x03" in raw_ans:
+                    raise KeyboardInterrupt
+                if "\x1b" in raw_ans:
+                    return {"abort": True, "cancelled": True, "cancel_reason": "esc"}
+                if "\x04" in raw_ans:
+                    return {"confirmed": False}
+                return {"confirmed": raw_ans.strip().lower() in ("y", "yes")}
 
-            cleaned = raw_ans.strip()
-            low = cleaned.lower()
-            if not cleaned or low in ("n", "no", "deny", "reject", "cancel"):
-                return {"value": deny_opt} if deny_opt else {"cancelled": True}
-            if low in ("y", "yes", "approve"):
-                return {"value": approve_once} if approve_once else {"cancelled": True}
-            if low in ("a", "always"):
-                chosen = approve_session or approve_once
-                return {"value": chosen} if chosen else {"cancelled": True}
-            if cleaned in options:
-                return {"value": cleaned}
-            if cleaned.isdigit():
-                idx = int(cleaned) - 1
-                if 0 <= idx < len(options):
-                    return {"value": options[idx]}
-            return {"value": deny_opt} if deny_opt else {"cancelled": True}
-
-        if method == "confirm":
-            title = str(req.get("title") or "").strip()
-            message = str(req.get("message") or "").strip()
-            output_fn(f"\n{b_yellow('[platodoom confirm]')}")
-            if title:
-                output_fn(f"  {title}")
-            if message:
-                for line in message.splitlines():
-                    output_fn(f"  {line}")
-            try:
-                raw_ans = read_line(f"{b_yellow('[confirm]')} [y/N]: ")
-            except EOFError:
-                return {"confirmed": False}
-            if raw_ans is None:
-                return {"confirmed": False}
-            if "\x03" in raw_ans:
-                raise KeyboardInterrupt
-            if "\x04" in raw_ans:
-                return {"confirmed": False}
-            return {"confirmed": raw_ans.strip().lower() in ("y", "yes")}
-
-        return {"cancelled": True}
+            return {"cancelled": True}
+        finally:
+            if on_after_prompt is not None:
+                on_after_prompt()
 
     return _handler
 
@@ -1535,14 +1906,18 @@ def run_interactive_repl(
             output_fn(format_provisioning_stage_banner(6, None, session.active_model, session.gpu_tier))
 
         # Live streaming state trackers for the active turn
-        stream_state = {
+        stream_state: Dict[str, Any] = {
             "tokens_streamed": 0,
             "in_thinking": False,
             "thinking_buffer": [],
+            "cancel_event": None,
         }
 
         def _stream_printer(event_or_delta: Any) -> None:
             """Processes real-time SSE stream deltas, thinking blocks, and tool events."""
+            active_ce = stream_state.get("cancel_event")
+            if active_ce is not None and active_ce.is_set():
+                return
             if isinstance(event_or_delta, str):
                 # Raw string token delta
                 token = event_or_delta
@@ -1682,7 +2057,7 @@ def run_interactive_repl(
                 return 0
 
             stripped = line.strip()
-            if not stripped:
+            if not stripped or not stripped.replace("\x1b", "").strip():
                 continue
 
             # Handle slash commands
@@ -1896,17 +2271,36 @@ def run_interactive_repl(
                     else:
                         continue
 
-            # Execute interactive turn with streaming callback & native omp RPC approval bridge
+            # Execute interactive turn with streaming callback, Esc interruption watcher, & native omp RPC approval bridge
+            cancel_event = threading.Event()
             stream_state["tokens_streamed"] = 0
             stream_state["in_thinking"] = False
             stream_state["thinking_buffer"].clear()
+            stream_state["cancel_event"] = cancel_event
+
+            use_tty_esc_watcher = False
+            if input_fn is None and termios is not None and tty is not None:
+                try:
+                    use_tty_esc_watcher = bool(sys.stdin.isatty())
+                except Exception:
+                    use_tty_esc_watcher = False
+            esc_watcher = _InteractiveEscWatcher(cancel_event) if use_tty_esc_watcher else None
 
             def _flush_thinking_box() -> None:
                 if stream_state["in_thinking"]:
                     w = get_term_width()
-                    sys.stdout.write(f"\n{dim(f'{BOX_BOTTOM_LEFT}{BOX_HORIZONTAL * (w - 4)}')}\n")
+                    sys.stdout.write(f"\n{dim(f'{BOX_BOTTOM_LEFT}{BOX_HORIZONTAL * (w - 4)}')}\033[0m\n")
                     sys.stdout.flush()
                     stream_state["in_thinking"] = False
+
+            def _on_before_approval_prompt() -> None:
+                _flush_thinking_box()
+                if esc_watcher is not None:
+                    esc_watcher.pause()
+
+            def _on_after_approval_prompt() -> None:
+                if esc_watcher is not None and not cancel_event.is_set():
+                    esc_watcher.resume()
 
             cur_access = str(getattr(session, "access_mode", "confirm-writes")).lower()
             cur_wf = str(getattr(session, "workflow_mode", "build")).lower()
@@ -1918,7 +2312,8 @@ def run_interactive_repl(
                 build_interactive_omp_approval_handler(
                     read_line=read_line,
                     output_fn=output_fn,
-                    on_before_prompt=_flush_thinking_box,
+                    on_before_prompt=_on_before_approval_prompt,
+                    on_after_prompt=_on_after_approval_prompt,
                 )
                 if needs_interactive_approval
                 else None
@@ -1929,27 +2324,50 @@ def run_interactive_repl(
                     "user_prompt": stripped,
                     "stream_callback": _stream_printer,
                 }
+                accepts_approval_handler = True
+                accepts_cancel_event = True
+                try:
+                    run_sig = inspect.signature(session.run_turn)
+                    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in run_sig.parameters.values())
+                    accepts_approval_handler = ("approval_handler" in run_sig.parameters) or has_var_kw
+                    accepts_cancel_event = ("cancel_event" in run_sig.parameters) or has_var_kw
+                except (ValueError, TypeError):
+                    accepts_approval_handler = True
+                    accepts_cancel_event = True
+
                 if eff_approval_handler is not None:
-                    try:
-                        run_sig = inspect.signature(session.run_turn)
-                        accepts_approval_handler = (
-                            "approval_handler" in run_sig.parameters
-                            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in run_sig.parameters.values())
-                        )
-                    except (ValueError, TypeError):
-                        accepts_approval_handler = True
                     if accepts_approval_handler:
                         turn_kwargs["approval_handler"] = eff_approval_handler
                     else:
                         turn_kwargs["interactive_confirm_fn"] = lambda msg: bool(
                             eff_approval_handler({"method": "confirm", "title": msg, "message": ""}).get("confirmed")
                         )
+                if accepts_cancel_event:
+                    turn_kwargs["cancel_event"] = cancel_event
 
-                turn_res = session.run_turn(**turn_kwargs)
+                if esc_watcher is not None:
+                    with esc_watcher:
+                        turn_res = session.run_turn(**turn_kwargs)
+                else:
+                    turn_res = session.run_turn(**turn_kwargs)
+
                 _flush_thinking_box()
+                if callable(getattr(session, "drain_lifecycle_notices", None)):
+                    for notice in session.drain_lifecycle_notices():
+                        output_fn(dim(notice))
+
                 # If nothing was streamed (e.g. non-streaming endpoint, cancellation, or error), print output
                 if turn_res.get("cancelled"):
-                    output_fn(dim("\n[platodoom] Turn cancelled. Returning to REPL prompt."))
+                    cancel_reason = str(
+                        turn_res.get("cancel_reason")
+                        or (esc_watcher.triggered_reason if esc_watcher is not None else "")
+                        or getattr(cancel_event, "cancel_reason", "")
+                        or ""
+                    ).strip().lower()
+                    if cancel_reason == "esc":
+                        output_fn(dim("\n[platodoom] Response interrupted (Esc)."))
+                    else:
+                        output_fn(dim("\n[platodoom] Turn cancelled. Returning to REPL prompt."))
                 elif not turn_res.get("ok", True) and turn_res.get("error"):
                     output_fn(red(f"\n[platodoom error] {turn_res['error']}"))
                 elif stream_state["tokens_streamed"] == 0:
@@ -1966,6 +2384,8 @@ def run_interactive_repl(
             except Exception as exc:
                 _flush_thinking_box()
                 output_fn(red(f"\n[platodoom error] {exc}"))
+            finally:
+                stream_state["cancel_event"] = None
 
         return 0
     except KeyboardInterrupt:
