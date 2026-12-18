@@ -21,6 +21,7 @@ import secrets
 import shlex
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -30,6 +31,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import warnings
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Tuple
@@ -3931,12 +3933,352 @@ def sync_serve_notebook_to_google_drive(
         return None
 
 
+_COLAB_AUTH_SQLITE_DBS: Tuple[str, ...] = (
+    "Cookies",
+    "Device Bound Sessions",
+    "Trust Tokens",
+)
+_COLAB_AUTH_DEFAULT_AUX_FILES: Tuple[str, ...] = (
+    "Preferences",
+    "Secure Preferences",
+    "Network Persistent State",
+)
+_SQLITE_HEADER_MAGIC: bytes = b"SQLite format 3\x00"
+_SQLITE_SIDECAR_SUFFIXES: Tuple[str, ...] = ("-journal", "-wal", "-shm")
+_GOOGLE_ROTATING_AUTH_COOKIE_NAMES: FrozenSet[str] = frozenset(
+    {
+        "__Secure-1PSIDTS",
+        "__Secure-3PSIDTS",
+        "__Secure-1PSIDRTS",
+        "__Secure-3PSIDRTS",
+        "SIDCC",
+        "__Secure-1PSIDCC",
+        "__Secure-3PSIDCC",
+    }
+)
+_GOOGLE_PSIDTS_COOKIE_NAMES: FrozenSet[str] = frozenset(
+    {
+        "__Secure-1PSIDTS",
+        "__Secure-3PSIDTS",
+        "__Secure-1PSIDRTS",
+        "__Secure-3PSIDRTS",
+    }
+)
+
+
+@contextmanager
+def _colab_auth_profile_lock(profiles_root: Path, *, exclusive: bool = False):
+    """Advisory lock coordinating concurrent reads/write-backs on `colab_auth_mock`."""
+    profiles_root.mkdir(parents=True, exist_ok=True)
+    lock_path = profiles_root / ".colab_auth_mock.lock"
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            os.chmod(str(lock_path), 0o600)
+        except OSError:
+            pass
+        fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _is_sqlite_file(path: Path) -> bool:
+    try:
+        with path.open("rb") as fh:
+            return fh.read(16) == _SQLITE_HEADER_MAGIC
+    except OSError:
+        return False
+
+
+def _remove_sqlite_sidecars(db_path: Path) -> None:
+    for suffix in _SQLITE_SIDECAR_SUFFIXES:
+        sidecar = db_path.parent / f"{db_path.name}{suffix}"
+        if sidecar.exists() or sidecar.is_symlink():
+            try:
+                sidecar.unlink()
+            except OSError:
+                pass
+
+
+def _copy_sqlite_db_atomically(src: Path, dst: Path) -> None:
+    """
+    Copies a SQLite database into `dst` atomically via SQLite's online backup API,
+    consolidating any active WAL/journal frames and eliminating stale sidecars.
+    Falls back to atomic file copy ONLY for non-SQLite placeholder files in unit tests.
+    """
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=str(dst.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        if _is_sqlite_file(src):
+            src_con: Optional[sqlite3.Connection] = None
+            dst_con: Optional[sqlite3.Connection] = None
+            try:
+                try:
+                    src_con = sqlite3.connect(str(src), timeout=5.0)
+                except sqlite3.OperationalError:
+                    src_con = sqlite3.connect(f"file:{src}?mode=ro", uri=True, timeout=5.0)
+                dst_con = sqlite3.connect(str(tmp_path), timeout=5.0)
+                src_con.backup(dst_con)
+                dst_con.commit()
+            finally:
+                if dst_con is not None:
+                    dst_con.close()
+                if src_con is not None:
+                    src_con.close()
+        else:
+            shutil.copy2(src, tmp_path)
+        try:
+            os.chmod(str(tmp_path), 0o600)
+        except OSError:
+            pass
+        _remove_sqlite_sidecars(dst)
+        os.replace(str(tmp_path), str(dst))
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _copy_file_atomically(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=str(dst.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        shutil.copy2(src, tmp_path)
+        try:
+            os.chmod(str(tmp_path), 0o600)
+        except OSError:
+            pass
+        os.replace(str(tmp_path), str(dst))
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _is_chromium_profile_singleton_alive(profile_dir: Path) -> bool:
+    """Returns True when Chrome/Brave's SingletonLock points to a currently live local PID."""
+    lock_link = profile_dir / "SingletonLock"
+    if not lock_link.is_symlink():
+        return False
+    try:
+        target = os.readlink(str(lock_link))
+    except OSError:
+        return False
+    parts = target.rsplit("-", 1)
+    if len(parts) != 2 or not parts[1].isdigit():
+        return False
+    try:
+        return bool(_leases_is_pid_alive(int(parts[1])))
+    except Exception:
+        return False
+
+
+def _inspect_google_cookie_state(cookies_db: Path) -> Optional[Dict[str, Any]]:
+    """Reads Google auth cookie freshness metadata (timestamps/names only, never values)."""
+    if not cookies_db.is_file() or not _is_sqlite_file(cookies_db):
+        return None
+    con: Optional[sqlite3.Connection] = None
+    try:
+        try:
+            con = sqlite3.connect(str(cookies_db), timeout=5.0)
+        except sqlite3.OperationalError:
+            con = sqlite3.connect(f"file:{cookies_db}?mode=ro", uri=True, timeout=5.0)
+        rows = con.execute(
+            "SELECT host_key, name, last_update_utc FROM cookies WHERE host_key LIKE '%google.com'"
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    finally:
+        if con is not None:
+            con.close()
+
+    has_sid = False
+    has_psid = False
+    psidts_names: set[str] = set()
+    psidts_max_update_utc = 0
+    rotating_max_update_utc = 0
+    for host_key, name, last_update_utc in rows:
+        host = str(host_key or "").lower()
+        cname = str(name or "")
+        lu = int(last_update_utc or 0)
+        if host.endswith("google.com"):
+            if cname == "SID":
+                has_sid = True
+            elif cname in ("__Secure-1PSID", "__Secure-3PSID"):
+                has_psid = True
+            if cname in _GOOGLE_PSIDTS_COOKIE_NAMES:
+                psidts_names.add(cname)
+                if lu > psidts_max_update_utc:
+                    psidts_max_update_utc = lu
+            if cname in _GOOGLE_ROTATING_AUTH_COOKIE_NAMES:
+                if lu > rotating_max_update_utc:
+                    rotating_max_update_utc = lu
+
+    return {
+        "has_sid": has_sid,
+        "has_psid": has_psid,
+        "psidts_names": psidts_names,
+        "psidts_max_update_utc": psidts_max_update_utc,
+        "rotating_max_update_utc": rotating_max_update_utc,
+    }
+
+
+def _inspect_dbsc_state(dbsc_db: Path) -> Optional[Dict[str, Any]]:
+    """Reads Google Device Bound Sessions table presence/row count (never raw key blobs)."""
+    if not dbsc_db.is_file() or not _is_sqlite_file(dbsc_db):
+        return None
+    con: Optional[sqlite3.Connection] = None
+    try:
+        try:
+            con = sqlite3.connect(str(dbsc_db), timeout=5.0)
+        except sqlite3.OperationalError:
+            con = sqlite3.connect(f"file:{dbsc_db}?mode=ro", uri=True, timeout=5.0)
+        rows = con.execute("SELECT key, length(proto) FROM dbsc_session_tbl").fetchall()
+    except sqlite3.Error:
+        return None
+    finally:
+        if con is not None:
+            con.close()
+
+    valid_keys = {str(k) for k, blob_len in rows if k and int(blob_len or 0) > 0}
+    has_google = any("google.com" in k.lower() for k in valid_keys)
+    return {
+        "row_count": len(valid_keys),
+        "keys": valid_keys,
+        "has_google": has_google,
+    }
+
+
+def _persist_headless_browser_auth_state(
+    headless_profile_dir: Path | str,
+    *,
+    profiles_root: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Safely writes rotated Google auth cookies and Device Bound Sessions state from an
+    authenticated `headless_<slug>` profile back into canonical `colab_auth_mock`.
+
+    Invariants:
+      - Never overwrites `colab_auth_mock` with unauthenticated/logged-out cookies.
+      - Never regresses fresher rotating Google cookies (`__Secure-*PSIDTS`/`SIDCC`) backward.
+      - Never downgrades or wipes non-empty `Device Bound Sessions` rows.
+      - Coordinates concurrent headless sessions with an exclusive advisory lock and atomic rename.
+    """
+    headless_dir = Path(headless_profile_dir).resolve()
+    cand_default = headless_dir / "Default"
+    cand_cookies_path = cand_default / "Cookies"
+    if not cand_cookies_path.is_file():
+        return {"updated": False, "cookies_updated": False, "dbsc_updated": False, "reason": "no_headless_cookies"}
+
+    eff_profiles_root = (
+        Path(profiles_root).resolve()
+        if profiles_root is not None
+        else (Path.home() / ".mcp-colab" / "chrome_profiles").resolve()
+    )
+    auth_dir = (eff_profiles_root / "colab_auth_mock").resolve()
+    if headless_dir == auth_dir:
+        return {"updated": False, "cookies_updated": False, "dbsc_updated": False, "reason": "same_profile"}
+    auth_default = auth_dir / "Default"
+    canon_cookies_path = auth_default / "Cookies"
+    if not canon_cookies_path.is_file():
+        return {"updated": False, "cookies_updated": False, "dbsc_updated": False, "reason": "no_canonical_profile"}
+    if _is_chromium_profile_singleton_alive(auth_dir):
+        return {"updated": False, "cookies_updated": False, "dbsc_updated": False, "reason": "canonical_profile_busy"}
+
+    with _colab_auth_profile_lock(eff_profiles_root, exclusive=True):
+        if _is_chromium_profile_singleton_alive(auth_dir):
+            return {"updated": False, "cookies_updated": False, "dbsc_updated": False, "reason": "canonical_profile_busy"}
+
+        cand_cookies = _inspect_google_cookie_state(cand_cookies_path)
+        if not cand_cookies or not (cand_cookies["has_sid"] and cand_cookies["has_psid"]):
+            return {"updated": False, "cookies_updated": False, "dbsc_updated": False, "reason": "candidate_unauthenticated"}
+
+        canon_cookies = _inspect_google_cookie_state(canon_cookies_path)
+        should_update_cookies = False
+        if canon_cookies is None or not (canon_cookies["has_sid"] and canon_cookies["has_psid"]):
+            should_update_cookies = True
+        else:
+            cand_psidts_ts = int(cand_cookies["psidts_max_update_utc"])
+            canon_psidts_ts = int(canon_cookies["psidts_max_update_utc"])
+            cand_rot_ts = int(cand_cookies["rotating_max_update_utc"])
+            canon_rot_ts = int(canon_cookies["rotating_max_update_utc"])
+            if cand_psidts_ts > canon_psidts_ts:
+                should_update_cookies = True
+            elif (
+                len(cand_cookies["psidts_names"]) > len(canon_cookies["psidts_names"])
+                and cand_psidts_ts >= canon_psidts_ts
+            ):
+                should_update_cookies = True
+            elif cand_rot_ts > canon_rot_ts and cand_psidts_ts >= canon_psidts_ts:
+                should_update_cookies = True
+
+        cookies_updated = False
+        if should_update_cookies:
+            _copy_sqlite_db_atomically(cand_cookies_path, canon_cookies_path)
+            cookies_updated = True
+            cand_trust = cand_default / "Trust Tokens"
+            if cand_trust.is_file() and _is_sqlite_file(cand_trust):
+                try:
+                    _copy_sqlite_db_atomically(cand_trust, auth_default / "Trust Tokens")
+                except sqlite3.Error:
+                    pass
+
+        cand_dbsc_path = cand_default / "Device Bound Sessions"
+        canon_dbsc_path = auth_default / "Device Bound Sessions"
+        cand_dbsc = _inspect_dbsc_state(cand_dbsc_path)
+        canon_dbsc = _inspect_dbsc_state(canon_dbsc_path)
+        dbsc_updated = False
+        if cand_dbsc is not None and cand_dbsc["row_count"] > 0:
+            canon_rows = int(canon_dbsc["row_count"]) if canon_dbsc is not None else 0
+            canon_has_google = bool(canon_dbsc["has_google"]) if canon_dbsc is not None else False
+            preserves_google = (not canon_has_google) or bool(cand_dbsc["has_google"])
+            if preserves_google and cand_dbsc["row_count"] >= canon_rows:
+                cand_newer = (
+                    canon_dbsc is None
+                    or canon_rows == 0
+                    or cookies_updated
+                    or (
+                        canon_dbsc_path.is_file()
+                        and cand_dbsc_path.stat().st_mtime > canon_dbsc_path.stat().st_mtime
+                    )
+                )
+                if cand_newer:
+                    _copy_sqlite_db_atomically(cand_dbsc_path, canon_dbsc_path)
+                    dbsc_updated = True
+
+        return {
+            "updated": bool(cookies_updated or dbsc_updated),
+            "cookies_updated": cookies_updated,
+            "dbsc_updated": dbsc_updated,
+            "reason": "synced" if (cookies_updated or dbsc_updated) else "already_fresh",
+        }
+
+
 def _sync_headless_browser_profile(
     repo_dir: Optional[Path | str] = None,
     session_slug: Optional[str] = None,
 ) -> Path:
     """
     Prepares an isolated `~/.mcp-colab/chrome_profiles/headless_<slug>` directory (FR-2.1.2, FR-3.2, FR-3.3).
+    Copies Google cookies, Device Bound Sessions (DBSC), Trust Tokens, and browser state
+    atomically from `colab_auth_mock` so headless Chrome/Brave can rotate bound Google cookies
+    without redirecting to `accounts.google.com`.
     Never touches `headless_default` and never runs a global `pkill` across directories.
     """
     project_root = resolve_project_root(repo_dir)
@@ -3964,22 +4306,20 @@ def _sync_headless_browser_profile(
     # Strictly use the dedicated `platodoom auth` browser profile; NEVER copy the user's personal Chrome/Brave cookies.
     colab_auth_mock = profiles_root / "colab_auth_mock"
     if (colab_auth_mock / "Default" / "Cookies").is_file():
-        try:
-            if (colab_auth_mock / "Local State").is_file():
-                dst_ls = headless_profile_dir / "Local State"
-                shutil.copy2(colab_auth_mock / "Local State", dst_ls)
-                os.chmod(str(dst_ls), 0o600)
-            for fname in ("Cookies", "Cookies-wal", "Cookies-shm", "Preferences", "Secure Preferences"):
+        with _colab_auth_profile_lock(profiles_root, exclusive=False):
+            src_ls = colab_auth_mock / "Local State"
+            if src_ls.is_file():
+                _copy_file_atomically(src_ls, headless_profile_dir / "Local State")
+
+            for db_name in _COLAB_AUTH_SQLITE_DBS:
+                fsrc = colab_auth_mock / "Default" / db_name
+                if fsrc.is_file():
+                    _copy_sqlite_db_atomically(fsrc, default_subdir / db_name)
+
+            for fname in _COLAB_AUTH_DEFAULT_AUX_FILES:
                 fsrc = colab_auth_mock / "Default" / fname
                 if fsrc.is_file():
-                    fdst = default_subdir / fname
-                    shutil.copy2(fsrc, fdst)
-                    try:
-                        os.chmod(str(fdst), 0o600)
-                    except OSError:
-                        pass
-        except Exception:
-            pass
+                    _copy_file_atomically(fsrc, default_subdir / fname)
 
     return headless_profile_dir
 
@@ -4805,6 +5145,7 @@ def run_headless_colab_session(
 
     driver = None
     registered_rec: Optional[Dict[str, Any]] = None
+    authenticated_colab_observed = False
     try:
         cd_bin = _resolve_chromedriver_executable()
         driver = webdriver.Chrome(
@@ -4861,6 +5202,16 @@ def run_headless_colab_session(
             )
             raise RuntimeError(reason)
 
+        authenticated_colab_observed = True
+        last_auth_persist_ts = time.time()
+        try:
+            _persist_headless_browser_auth_state(profile_dir)
+        except Exception as persist_exc:
+            print(
+                f"[colab-auth] Non-fatal early cookie write-back skipped: {persist_exc}",
+                file=sys.stderr,
+            )
+
         driver.execute_script(COLAB_RUN_ALL_JS)
 
         update_registry_status(
@@ -4884,6 +5235,7 @@ def run_headless_colab_session(
             time.sleep(2.5)
 
             if "accounts.google.com" in str(driver.current_url):
+                authenticated_colab_observed = False
                 reason = "Headless Colab session redirected to accounts.google.com during provisioning."
                 mark_endpoint_offline(
                     repo_dir=project_root,
@@ -5282,6 +5634,20 @@ def run_headless_colab_session(
                 if stop_requested["flag"]:
                     break
 
+                if (
+                    authenticated_colab_observed
+                    and (time.time() - last_auth_persist_ts) >= 300.0
+                    and "accounts.google.com" not in str(getattr(driver, "current_url", "") or "")
+                ):
+                    last_auth_persist_ts = time.time()
+                    try:
+                        _persist_headless_browser_auth_state(profile_dir)
+                    except Exception as persist_exc:
+                        print(
+                            f"[colab-auth] Non-fatal periodic cookie write-back skipped: {persist_exc}",
+                            file=sys.stderr,
+                        )
+
                 # Activity-renewed sliding idle TTL: active leases keep warm GPU alive indefinitely.
                 if not explicit_duration:
                     try:
@@ -5532,6 +5898,14 @@ def run_headless_colab_session(
                 driver.quit()
             except Exception:
                 pass
+        if authenticated_colab_observed:
+            try:
+                _persist_headless_browser_auth_state(profile_dir)
+            except Exception as persist_exc:
+                print(
+                    f"[colab-auth] Warning: failed to persist rotated Colab cookies back to colab_auth_mock: {persist_exc}",
+                    file=sys.stderr,
+                )
         if registered_rec is None:
             try:
                 _, _fin_pid_path, _fin_mirror_pid_path = resolve_directory_lock_paths(project_root, session_slug=session_slug)
