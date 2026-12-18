@@ -1851,6 +1851,11 @@ def run_interactive_repl(
     session history restoration previews, and clean tool badge formatting.
     """
     read_line = input_fn or input
+    if callable(getattr(session, "set_persistent_rpc", None)):
+        try:
+            session.set_persistent_rpc(True)
+        except Exception:
+            pass
     begin_interactive_terminal_session(output_fn=output_fn, emit_banner=True)
     # Reset banner_emitted so subsequent run_interactive_repl invocations in the same process also print their banner
     _TERMINAL_SESSION_STATE["banner_emitted"] = False
@@ -1858,6 +1863,11 @@ def run_interactive_repl(
     prev_sig_handlers: Dict[int, Any] = {}
     if threading.current_thread() is threading.main_thread():
         def _repl_signal_handler(signum: int, _frame: Any) -> None:
+            try:
+                if callable(getattr(session, "close_omp_rpc_session", None)):
+                    session.close_omp_rpc_session()
+            except Exception:
+                pass
             try:
                 if callable(getattr(session, "release_lease", None)):
                     session.release_lease()
@@ -2044,6 +2054,8 @@ def run_interactive_repl(
                     raise EOFError
             except (EOFError, KeyboardInterrupt):
                 output_fn(f"\nExiting platodoom REPL. Session '{session.session_slug}' state saved.")
+                if callable(getattr(session, "close_omp_rpc_session", None)):
+                    session.close_omp_rpc_session()
                 if callable(getattr(session, "release_lease", None)):
                     session.release_lease()
                 session.save_state()
@@ -2051,6 +2063,8 @@ def run_interactive_repl(
                 return 0
 
             if line is None:
+                if callable(getattr(session, "close_omp_rpc_session", None)):
+                    session.close_omp_rpc_session()
                 if callable(getattr(session, "release_lease", None)):
                     session.release_lease()
                 session.save_state()
@@ -2264,6 +2278,8 @@ def run_interactive_repl(
                     if slash_res.get("output"):
                         output_fn(str(slash_res["output"]))
                     if slash_res.get("exit_repl"):
+                        if callable(getattr(session, "close_omp_rpc_session", None)):
+                            session.close_omp_rpc_session()
                         return 0
                     follow_up = slash_res.get("custom_command_prompt") or slash_res.get("follow_up_prompt")
                     if follow_up:
@@ -2306,7 +2322,7 @@ def run_interactive_repl(
             cur_wf = str(getattr(session, "workflow_mode", "build")).lower()
             needs_interactive_approval = (
                 cur_wf != "plan"
-                and cur_access in ("confirm-writes", "workspace-write")
+                and cur_access in ("confirm-writes", "workspace-write", "full-access")
             )
             eff_approval_handler = (
                 build_interactive_omp_approval_handler(
@@ -2391,6 +2407,11 @@ def run_interactive_repl(
     except KeyboardInterrupt:
         output_fn(f"\nExiting platodoom REPL. Session '{getattr(session, 'session_slug', 'unknown')}' state saved.")
         try:
+            if callable(getattr(session, "close_omp_rpc_session", None)):
+                session.close_omp_rpc_session()
+        except Exception:
+            pass
+        try:
             if callable(getattr(session, "release_lease", None)):
                 session.release_lease()
         except Exception:
@@ -2402,6 +2423,11 @@ def run_interactive_repl(
             pass
         return 130
     finally:
+        try:
+            if callable(getattr(session, "close_omp_rpc_session", None)):
+                session.close_omp_rpc_session()
+        except Exception:
+            pass
         try:
             from platodoom.films import stop_films_server
 

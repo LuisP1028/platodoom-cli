@@ -25,6 +25,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 import urllib.error
 import urllib.request
 import uuid
+import weakref
 
 from curation.api_client import (
     _open_http_request,
@@ -511,20 +512,31 @@ def _redact_persistence_payload(
     preserve_keys: Tuple[str, ...] = (),
 ) -> Any:
     """
-    Recursively redacts secrets, API keys, and tokens from persistence payloads
-    (session.json, messages.json, transcript.jsonl) before writing to disk (FR-4.1).
+    Recursively redacts secrets, API keys, DB credential URIs, prose passwords, PEM keys,
+    and tokens from persistence payloads (session.json, messages.json, transcript.jsonl)
+    before writing to disk (FR-4.1, FS-017 ERR-11).
     """
     try:
-        from platodoom.security import redact_env_secrets
+        from platodoom.security import redact_env_secrets, redact_secrets_strict
     except ImportError:
         def redact_env_secrets(text: str, env: Optional[Dict[str, str]] = None) -> str:
             return text
+
+        def redact_secrets_strict(
+            text: str,
+            env: Optional[Mapping[str, str]] = None,
+            *,
+            placeholder: str = "[REDACTED_SECRET]",
+            collect_literals: Optional[Any] = None,
+        ) -> Tuple[str, int]:
+            return text, 0
 
     preserved_set = set(_PRESERVED_PERSISTENCE_KEYS) | set(preserve_keys or ())
 
     def _walk(val: Any) -> Any:
         if isinstance(val, str):
-            redacted_str = redact_env_secrets(val)
+            redacted_str, _ = redact_secrets_strict(val, placeholder="<REDACTED_SECRET>")
+            redacted_str = redact_env_secrets(redacted_str)
             return _INLINE_PERSISTENCE_SECRET_RE.sub("<REDACTED_SECRET>", redacted_str)
         if isinstance(val, list):
             return [_walk(item) for item in val]
@@ -542,6 +554,18 @@ def _redact_persistence_payload(
         return val
 
     return _walk(obj)
+
+
+def _close_omp_rpc_session_box(box: List[Any]) -> None:
+    """Finalizer helper that terminates any persistent OmpRpcSession without retaining a strong ref to PlatoSession."""
+    sess_obj = box[0] if box else None
+    if box:
+        box[0] = None
+    if sess_obj is not None:
+        try:
+            sess_obj.close()
+        except Exception:
+            pass
 
 
 def _ensure_dir_0700(dir_path: Path) -> Path:
@@ -1133,11 +1157,19 @@ class PlatoSession:
         gguf_repo_id: Optional[str] = None,
         gguf_file: Optional[str] = None,
         max_model_len: Optional[int] = None,
+        persistent_rpc: bool = False,
         **kwargs: Any,
     ) -> None:
         self._explicit_env: bool = env is not None
         self.env: Dict[str, str] = dict(os.environ) if env is None else dict(env)
         self._omp_session_approved_tools: set[str] = set()
+        self._persistent_rpc: bool = bool(persistent_rpc)
+        self._omp_rpc_session_box: List[Any] = [None]
+        self._omp_rpc_finalizer = weakref.finalize(
+            self,
+            _close_omp_rpc_session_box,
+            self._omp_rpc_session_box,
+        )
         self.workspace_dir: Path = Path(workspace_dir).expanduser().resolve() if workspace_dir else Path.cwd().resolve()
         self.project_root: Path = resolve_project_root(self.workspace_dir)
         self.dir_slug: str = compute_dir_slug(self.project_root)
@@ -1719,6 +1751,7 @@ class PlatoSession:
                 self.access_mode = restored
 
         self._omp_session_approved_tools.clear()
+        self.close_omp_rpc_session()
         self.tool_state["workflow_mode"] = self.workflow_mode
         self.tool_state["access_mode"] = self.access_mode
         self._refresh_system_prompt()
@@ -1824,6 +1857,7 @@ class PlatoSession:
         )
 
         self._omp_session_approved_tools.clear()
+        self.close_omp_rpc_session()
         self.tool_state["session_slug"] = self.session_slug
         self.tool_state["workflow_mode"] = self.workflow_mode
         self.tool_state["access_mode"] = self.access_mode
@@ -1951,6 +1985,7 @@ class PlatoSession:
         self.total_prompt_tokens = 0
         self.total_completion_tokens = 0
         self._omp_session_approved_tools.clear()
+        self.close_omp_rpc_session()
         self.tool_state["session_slug"] = self.session_slug
         self.messages = [{"role": "system", "content": self._build_system_prompt()}]
         self.save_state()
@@ -2031,8 +2066,46 @@ class PlatoSession:
         self.lifecycle_notices.clear()
         return out
 
+    @property
+    def _omp_rpc_session(self) -> Optional[Any]:
+        box = getattr(self, "_omp_rpc_session_box", None)
+        return box[0] if box else None
+
+    @_omp_rpc_session.setter
+    def _omp_rpc_session(self, value: Optional[Any]) -> None:
+        box = getattr(self, "_omp_rpc_session_box", None)
+        if box is None:
+            self._omp_rpc_session_box = [value]
+        else:
+            box[0] = value
+
+    def set_persistent_rpc(self, enabled: bool) -> None:
+        """Enables or disables persistent multi-turn `OmpRpcSession` reuse for this `PlatoSession` (`ERR-02`, `ERR-03`)."""
+        want = bool(enabled)
+        self._persistent_rpc = want
+        if not want:
+            self.close_omp_rpc_session()
+
+    def close_omp_rpc_session(self) -> None:
+        """Closes and tears down any active persistent `omp --mode rpc-ui` worker owned by this session."""
+        box = getattr(self, "_omp_rpc_session_box", None)
+        if box:
+            _close_omp_rpc_session_box(box)
+
+    def close(self) -> None:
+        """Releases the session's persistent `omp` worker and active GPU lease without terminating shared daemons."""
+        self.close_omp_rpc_session()
+        self.release_lease()
+
+    def __enter__(self) -> "PlatoSession":
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc_val: Any, _exc_tb: Any) -> None:
+        self.close()
+
     def release_lease(self) -> Dict[str, Any]:
         """Releases ONLY this session's active lease on `self.endpoint_url`. Never terminates any daemon."""
+        self.close_omp_rpc_session()
         if not self.endpoint_url:
             return {"ok": True, "released": False, "remaining_leases": []}
         try:
@@ -3880,6 +3953,7 @@ class PlatoSession:
             "switched_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         }
         self.switch_history.append(switch_event)
+        self.close_omp_rpc_session()
         self.save_state()
         self._sync_standby_if_small()
         return switch_event
@@ -3910,6 +3984,7 @@ class PlatoSession:
             self.workflow_mode = "build"
 
         self._omp_session_approved_tools.clear()
+        self.close_omp_rpc_session()
         self.tool_state["access_mode"] = self.access_mode
         self.tool_state["workflow_mode"] = self.workflow_mode
         self._refresh_system_prompt()
@@ -3940,6 +4015,7 @@ class PlatoSession:
             return {"ok": False, "error": f"Directory does not exist: {path_str}"}
         if target not in self.workspace_roots:
             self.workspace_roots.append(target)
+        self.close_omp_rpc_session()
         self.tool_state["workspace_roots"] = self.workspace_roots
         self.save_state()
         if self.endpoint_url:
@@ -4045,6 +4121,7 @@ class PlatoSession:
                     propagate_registries=True,
                     env=self.env,
                 )
+                self.close_omp_rpc_session()
                 self.endpoint_url = None
                 self.daemon_pid = None
                 self.owned_daemon_pid = None
@@ -4135,6 +4212,7 @@ class PlatoSession:
             }
 
         # Authorized owner teardown (0 live borrowers or explicit --force)
+        self.close_omp_rpc_session()
         reason = (
             f"Operator forced shutdown by owner {self.session_slug} (/shutdown --force)."
             if force
@@ -4936,6 +5014,7 @@ class PlatoSession:
             else:
                 self.messages = []
             self.turn_count = 0
+            self.close_omp_rpc_session()
             self.save_state()
             return {
                 "ok": True,
@@ -5234,6 +5313,15 @@ class PlatoSession:
         lines.append(
             "You have direct live access to these local workspace files, shell/system tools, and bridged MCP tools "
             "subject to the active access mode's approval policy. Use them directly when requested."
+        )
+        lines.extend(
+            [
+                "- Tool-call schema hygiene: match exact parameter names for `bash` (`command`) vs `eval` (`language`, `code`) when switching tools.",
+                "- Python `eval` async contract: Python `eval` runs inside an already-running `asyncio` loop — use top-level `await expr`, NEVER `asyncio.run(...)`.",
+                "- Python env & pipeline exit discipline: prefer `uv venv` / `uv pip` over bare `pip3 install` or `python3 -m venv` on PEP 668 hosts; do not mask failing commands behind `| tail` without checking exit status.",
+                "- CLI flag verification: inspect `<cmd> --help` before guessing unfamiliar flags, never repeat a flag that already failed, and verify HTTP status / valid JSON before piping into `jq`.",
+                "- Bounded fail-fast on rate limits / anti-bot blocks: after <= 2 consecutive HTTP 429/403/paywall/anti-bot failures, STOP retrying, NEVER execute multi-minute `sleep` loops, and report the external block concisely.",
+            ]
         )
         return "\n".join(lines)
 
@@ -5623,7 +5711,7 @@ class PlatoSession:
                 "approval_mode": None,
                 "disable_mcp": False,
                 "no_extensions": False,
-                "approval_handler": None,
+                "approval_handler": approval_handler,
                 "interactive_confirm_fn": None,
                 "session_approved_tools": None,
             }
@@ -5761,7 +5849,7 @@ class PlatoSession:
                 "session_dir": str(self.session_dir),
             }
 
-        from scripts.omp_qwen_adapter import resolve_omp_runtime_env, run_omp_turn
+        from scripts.omp_qwen_adapter import OmpRpcSession, resolve_omp_runtime_env, run_omp_turn
 
         eff_base_env = self.env if self._explicit_env else None
         try:
@@ -5849,8 +5937,21 @@ class PlatoSession:
             interactive_confirm_fn=interactive_confirm_fn,
         )
 
+        use_persistent_rpc = (
+            bool(getattr(self, "_persistent_rpc", False))
+            and not bool(policy["disable_mcp"])
+            and self.workflow_mode != "plan"
+            and self.access_mode != "read-only"
+        )
+        eff_rpc_session = None
+        if use_persistent_rpc:
+            if self._omp_rpc_session is None:
+                self._omp_rpc_session = OmpRpcSession()
+            eff_rpc_session = self._omp_rpc_session
+        rpc_worker_alive = eff_rpc_session is not None and eff_rpc_session.is_alive()
+
         eff_prompt = user_prompt
-        if not has_prior_omp_session and len(self.messages) > 1:
+        if not has_prior_omp_session and not rpc_worker_alive and len(self.messages) > 1:
             prior_lines = []
             for pm in self.messages[:-1]:
                 p_role = str(pm.get("role") or "user")
@@ -5889,42 +5990,49 @@ class PlatoSession:
                 bridged_mcp=bridged_preview,
             )
 
-        omp_res = run_omp_turn(
-            prompt=eff_prompt,
-            cwd=eff_cwd,
-            endpoint_url=self.endpoint_url,
-            api_key=self.bearer_token or "EMPTY",
-            model_id=self.active_model,
-            context_window=self.max_model_len,
-            emit_ndjson=False,
-            event_callback=stream_callback,
-            reasoning_callback=reasoning_callback,
-            session_dir=omp_session_dir,
-            continue_session=has_prior_omp_session,
-            tools=policy["tools"],
-            thinking=eff_thinking,
-            auto_approve=bool(policy["auto_approve"]),
-            approval_mode=policy["approval_mode"],
-            approval_handler=policy["approval_handler"],
-            interactive_confirm_fn=policy["interactive_confirm_fn"],
-            session_approved_tools=policy["session_approved_tools"],
-            disable_mcp=bool(policy["disable_mcp"]),
-            agent_dir=omp_agent_dir,
-            no_extensions=bool(policy["no_extensions"]),
-            add_dirs=extra_add_dirs or None,
-            gpu_tier=self.gpu_tier,
-            live_model_record=verified_live_rec,
-            config=self.config,
-            verify_endpoint=False,
-            enable_completion_closeout=False,
-            max_time_sec=max_time_sec,
-            cancel_event=cancel_event,
-            base_env=eff_base_env,
-            append_system_prompt=cap_addendum,
-        )
+        omp_call_kwargs: Dict[str, Any] = {
+            "prompt": eff_prompt,
+            "cwd": eff_cwd,
+            "endpoint_url": self.endpoint_url,
+            "api_key": self.bearer_token or "EMPTY",
+            "model_id": self.active_model,
+            "context_window": self.max_model_len,
+            "emit_ndjson": False,
+            "event_callback": stream_callback,
+            "reasoning_callback": reasoning_callback,
+            "session_dir": omp_session_dir,
+            "continue_session": has_prior_omp_session,
+            "tools": policy["tools"],
+            "thinking": eff_thinking,
+            "auto_approve": bool(policy["auto_approve"]),
+            "approval_mode": policy["approval_mode"],
+            "approval_handler": policy["approval_handler"],
+            "interactive_confirm_fn": policy["interactive_confirm_fn"],
+            "session_approved_tools": policy["session_approved_tools"],
+            "disable_mcp": bool(policy["disable_mcp"]),
+            "agent_dir": omp_agent_dir,
+            "no_extensions": bool(policy["no_extensions"]),
+            "add_dirs": extra_add_dirs or None,
+            "gpu_tier": self.gpu_tier,
+            "live_model_record": verified_live_rec,
+            "config": self.config,
+            "verify_endpoint": False,
+            "enable_completion_closeout": False,
+            "max_time_sec": max_time_sec,
+            "cancel_event": cancel_event,
+            "base_env": eff_base_env,
+            "append_system_prompt": cap_addendum,
+        }
+        if use_persistent_rpc and eff_rpc_session is not None:
+            omp_call_kwargs["persistent_rpc"] = True
+            omp_call_kwargs["rpc_session"] = eff_rpc_session
+
+        omp_res = run_omp_turn(**omp_call_kwargs)
 
         resp_txt = str(omp_res.get("response") or "")
         reas_txt = omp_res.get("reasoning")
+        reas_steps = [str(s) for s in (omp_res.get("reasoning_steps") or []) if str(s).strip()]
+        async_notifs = list(omp_res.get("async_notifications") or [])
         t_events = list(omp_res.get("tool_events") or [])
         omp_files_modified = list(omp_res.get("files_modified") or [])
         omp_ok = bool(omp_res.get("ok", False))
@@ -5939,6 +6047,24 @@ class PlatoSession:
 
         if omp_res.get("context_window"):
             self.max_model_len = int(omp_res["context_window"])
+
+        for notif in async_notifs:
+            self.append_transcript_event(
+                {
+                    "event": "async_job_wakeup",
+                    "notification": notif,
+                }
+            )
+            if isinstance(notif, Mapping):
+                n_msg = str(
+                    notif.get("text")
+                    or notif.get("message")
+                    or notif.get("summary")
+                    or notif.get("type")
+                    or ""
+                ).strip()
+                if n_msg:
+                    self._emit_lifecycle_notice(f"[platodoom async] {n_msg[:200]}")
 
         for te in t_events:
             self.append_transcript_event(
@@ -5955,6 +6081,8 @@ class PlatoSession:
             assistant_entry: Dict[str, Any] = {"role": "assistant", "content": resp_txt}
             if reas_txt:
                 assistant_entry["reasoning_content"] = reas_txt
+            if reas_steps:
+                assistant_entry["reasoning_steps"] = reas_steps
             self.messages.append(assistant_entry)
             self.append_transcript_event(
                 {
@@ -5962,6 +6090,7 @@ class PlatoSession:
                     "role": "assistant",
                     "content": resp_txt,
                     "reasoning_content": reas_txt,
+                    "reasoning_steps": reas_steps,
                     "files_modified": omp_files_modified,
                 }
             )
@@ -5979,12 +6108,16 @@ class PlatoSession:
             }
             if reas_txt:
                 cancelled_entry["reasoning_content"] = reas_txt
+            if reas_steps:
+                cancelled_entry["reasoning_steps"] = reas_steps
             self.messages.append(cancelled_entry)
             self.append_transcript_event(
                 {
                     "event": "turn_cancelled",
                     "cancel_reason": omp_res.get("cancel_reason"),
                     "partial_text": partial_txt,
+                    "reasoning_content": reas_txt,
+                    "reasoning_steps": reas_steps,
                     "error": omp_err or "omp turn cancelled",
                     "files_modified": omp_files_modified,
                 }
@@ -6029,6 +6162,10 @@ class PlatoSession:
             "content": resp_txt,
             "reasoning_content": reas_txt,
             "reasoning": reas_txt,
+            "reasoning_steps": reas_steps,
+            "async_notifications": async_notifs,
+            "rpc_worker_reused": bool(omp_res.get("rpc_worker_reused", False)),
+            "rpc_worker_pid": omp_res.get("rpc_worker_pid"),
             "tool_events": t_events,
             "files_modified": omp_files_modified,
             "steps": int(omp_res.get("steps") or max(1, len(t_events))),

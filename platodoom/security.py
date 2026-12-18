@@ -14,7 +14,7 @@ import re
 import secrets
 import shlex
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Tuple
 
 DEFAULT_SECRET_PATH_PATTERNS: Tuple[str, ...] = (
     "*/.ssh/*",
@@ -217,13 +217,198 @@ _ENV_SECRET_LINE_RE = re.compile(
 
 _INLINE_TOKEN_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(r"sk-plato-[0-9a-fA-F]{12,64}"),
-    re.compile(r"sk-[A-Za-z0-9_-]{16,}"),
+    re.compile(r"sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}"),
     re.compile(r"hf_[A-Za-z0-9]{16,}"),
     re.compile(r"gh[pousr]_[A-Za-z0-9]{16,}"),
+    re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
     re.compile(r"AIza[0-9A-Za-z_-]{20,}"),
     re.compile(r"ya29\.[0-9A-Za-z_-]{16,}"),
+    re.compile(r"xox[baprs]-[0-9A-Za-z-]{10,}"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
     re.compile(r"\b2[A-Za-z0-9]{18,}_[A-Za-z0-9]{16,}\b"),
-    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{16,}"),
+    re.compile(r"(?i)\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{16,}"),
+)
+
+_PEM_PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+    re.MULTILINE,
+)
+
+_DB_CREDENTIAL_URI_RE = re.compile(
+    r"(\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis(?:s)?|neo4j(?:\+s(?:sc)?)?|bolt(?:\+s(?:sc)?)?|amqps?|https?)://[^/\s:@\"'<>]*:)([^/\s@\"'<>]+)(@)",
+    re.IGNORECASE,
+)
+
+_URL_QUERY_SECRET_RE = re.compile(
+    r"([?&](?:api[_-]?key|apikey|key|token|access[_-]?token|auth[_-]?token|secret|password|passwd|pwd|client[_-]?secret)=)([^&\s\"'<>#;)]{8,})",
+    re.IGNORECASE,
+)
+
+_CLI_AUTH_FLAG_RE = re.compile(
+    r"((?:^|\s)(?:-u|--user)\s+['\"]?[^:\s'\"\\]+:)([^\s'\"\\]+)",
+)
+
+_HEADER_SECRET_RE = re.compile(
+    r"(?i)(\b(?:x-api-key|x-auth-token|api-key)\s*[:=]\s*['\"]?)([A-Za-z0-9._~+/=-]{8,})",
+)
+
+_JSON_SECRET_KV_RE = re.compile(
+    r"([\"']([A-Za-z0-9_.-]*(?:password|passwd|secret|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|bearer[_-]?token|auth[_-]?token|tunnel[_-]?token|hf[_-]?token|gh[_-]?token|github[_-]?token|private[_-]?key|client[_-]?secret|shodan[_-]?key|authorization|x-api-key))[\"']\s*:\s*[\"'])([^\"'\r\n]{4,})([\"'])",
+    re.IGNORECASE,
+)
+
+_INLINE_ENV_SECRET_ASSIGN_RE = re.compile(
+    r"(\b([A-Z][A-Z0-9_]*(?:API_KEY|ACCESS_KEY|SECRET_KEY|PRIVATE_KEY|AUTH_TOKEN|BEARER_TOKEN|ACCESS_TOKEN|REFRESH_TOKEN|API_TOKEN|SERVING_TOKEN|TUNNEL_TOKEN|HF_TOKEN|GH_TOKEN|GITHUB_TOKEN|SHODAN_KEY|PASSWORD|PASSWD|SECRET|CREDENTIAL)[A-Z0-9_]*)\s*=\s*['\"]?)([^\s'\"`;|&<>)\]}]+)",
+)
+
+_PROSE_SECRET_RE = re.compile(
+    r"(?i)(\b(?:shodan[\s_-]*(?:api[\s_-]*)?key|api[\s_-]*key|secret[\s_-]*key|access[\s_-]*token|bearer[\s_-]*token|auth[\s_-]*token|refresh[\s_-]*token|password|passwd|passphrase)\b(?:\s+is|\s*[:=])\s*['\"`]?)([A-Za-z0-9._~+/=!@#$%^&*-]{6,})",
+)
+
+_PROSE_PRE_LABEL_SECRET_RE = re.compile(
+    r"(?<![A-Za-z0-9_/.:-])([A-Za-z0-9_-]{20,128})(\s*(?:---|--|—|-\s+|is\s+(?:my|the|our)\s+)(?:[A-Za-z0-9_-]+\s+){0,2}(?:api[\s_-]*key|access[\s_-]*token|auth[\s_-]*token|bearer[\s_-]*token|secret[\s_-]*key|password|token)\b)",
+    re.IGNORECASE,
+)
+
+_SAFE_SECRET_SENTINELS: frozenset[str] = frozenset(
+    {
+        "",
+        '""',
+        "''",
+        "null",
+        "none",
+        "true",
+        "false",
+        "<set>",
+        "set",
+        "unset",
+        "empty",
+        "[redacted_secret]",
+        "<redacted_secret>",
+        "[scrubbed]",
+        "redacted",
+        "placeholder",
+        "changeme",
+        "your_api_key",
+        "your-api-key",
+    }
+)
+
+_SAFE_PROSE_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "required",
+        "missing",
+        "invalid",
+        "expired",
+        "redacted",
+        "scrubbed",
+        "provided",
+        "available",
+        "unavailable",
+        "disabled",
+        "enabled",
+        "empty",
+        "unset",
+        "none",
+        "null",
+        "true",
+        "false",
+        "stored",
+        "configured",
+        "unconfigured",
+        "leaked",
+        "found",
+        "visible",
+        "present",
+        "absent",
+        "hidden",
+        "masked",
+        "string",
+        "header",
+        "parameter",
+        "param",
+        "value",
+        "field",
+        "token",
+        "secret",
+        "error",
+        "failed",
+        "status",
+        "check",
+        "needed",
+        "unknown",
+        "optional",
+        "default",
+        "literal",
+        "pattern",
+        "patterns",
+        "format",
+        "length",
+        "rotation",
+        "policy",
+        "denied",
+        "blocked",
+        "allowed",
+        "verified",
+        "accepted",
+        "rejected",
+    }
+)
+
+_SAFE_SECRET_KEY_SUFFIXES: Tuple[str, ...] = (
+    "_path",
+    "_file",
+    "_dir",
+    "_count",
+    "_url",
+    "_host",
+    "_port",
+    "_required",
+    "_enabled",
+    "_mode",
+    "_name",
+    "_type",
+    "_id",
+    "_sha256",
+    "_len",
+    "_length",
+    "_size",
+    "_limit",
+    "_budget",
+    "_rate",
+    "_timeout",
+    "_ttl",
+    "_header",
+    "_key_name",
+    "_env_var",
+    "_var",
+    "_status",
+    "_source",
+    "_pattern",
+    "_patterns",
+)
+
+_UNREDACTED_SECRET_CANARY_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("sk_plato_token", re.compile(r"sk-plato-[0-9a-fA-F]{12,64}")),
+    ("sk_api_token", re.compile(r"sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}")),
+    ("hf_token", re.compile(r"hf_[A-Za-z0-9]{16,}")),
+    ("github_token", re.compile(r"(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,})")),
+    ("google_api_key", re.compile(r"AIza[0-9A-Za-z_-]{20,}")),
+    ("google_oauth_token", re.compile(r"ya29\.[0-9A-Za-z_-]{16,}")),
+    ("slack_token", re.compile(r"xox[baprs]-[0-9A-Za-z-]{10,}")),
+    ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("pem_private_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    (
+        "bearer_header",
+        re.compile(r"(?i)\b(?:Bearer|Basic)\s+(?!\[REDACTED_SECRET\]|<REDACTED_SECRET>|\[SCRUBBED\])[A-Za-z0-9._~+/=-]{16,}"),
+    ),
+    (
+        "db_credential_uri",
+        re.compile(
+            r"\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis(?:s)?|neo4j(?:\+s(?:sc)?)?|bolt(?:\+s(?:sc)?)?|amqps?)://[^/\s:@\"'<>]*:(?!\[REDACTED_SECRET\]|<REDACTED_SECRET>|\[SCRUBBED\])[^/\s@\"'<>]+@",
+            re.IGNORECASE,
+        ),
+    ),
 )
 
 _SAFE_READONLY_COMMANDS = {
@@ -450,10 +635,245 @@ def is_env_secret_file(target_path: Path | str) -> bool:
     return name == ".env" or name.startswith(".env.")
 
 
+def _is_safe_sentinel_value(raw_val: str) -> bool:
+    cleaned = str(raw_val or "").strip().strip("'\"`").strip()
+    if not cleaned:
+        return True
+    low = cleaned.lower()
+    if low in _SAFE_SECRET_SENTINELS:
+        return True
+    if cleaned.startswith(("$", "${", "{{", "[REDACTED", "<REDACTED")):
+        return True
+    if "[REDACTED_SECRET]" in cleaned or "<REDACTED_SECRET>" in cleaned:
+        return True
+    return False
+
+
+def _is_safe_secret_key_name(key_name: str) -> bool:
+    low = str(key_name or "").strip().lower()
+    if not low:
+        return True
+    return low.endswith(_SAFE_SECRET_KEY_SUFFIXES)
+
+
+def _record_secret_literal(raw_val: str, collect_literals: Optional[Set[str]]) -> None:
+    if collect_literals is None:
+        return
+    cleaned = str(raw_val or "").strip().strip("'\"`,.;:()[]{}")
+    if len(cleaned) < 10 or _is_safe_sentinel_value(cleaned):
+        return
+    if any(ch.isdigit() for ch in cleaned) or (
+        any(ch.islower() for ch in cleaned) and any(ch.isupper() for ch in cleaned)
+    ):
+        collect_literals.add(cleaned)
+
+
+def redact_secrets_strict(
+    text: str,
+    *,
+    placeholder: str = "[REDACTED_SECRET]",
+    collect_literals: Optional[Set[str]] = None,
+) -> Tuple[str, int]:
+    """Deterministically redacts all 6 secret classes and returns `(redacted_text, replacement_count)`."""
+    if not isinstance(text, str) or not text:
+        return text, 0
+
+    count = 0
+    out = text
+
+    # 1. PEM private keys (multi-line)
+    def _repl_pem(m: re.Match[str]) -> str:
+        nonlocal count
+        count += 1
+        return placeholder
+
+    out = _PEM_PRIVATE_KEY_RE.sub(_repl_pem, out)
+
+    # 2. DB & HTTP credential URIs (preserve scheme://user: and @host)
+    def _repl_uri(m: re.Match[str]) -> str:
+        nonlocal count
+        secret_part = m.group(2)
+        if _is_safe_sentinel_value(secret_part):
+            return m.group(0)
+        count += 1
+        _record_secret_literal(secret_part, collect_literals)
+        return f"{m.group(1)}{placeholder}{m.group(3)}"
+
+    out = _DB_CREDENTIAL_URI_RE.sub(_repl_uri, out)
+
+    # 3. URL query string secrets (?key=..., &api_key=...)
+    def _repl_query(m: re.Match[str]) -> str:
+        nonlocal count
+        val = m.group(2)
+        if _is_safe_sentinel_value(val):
+            return m.group(0)
+        count += 1
+        _record_secret_literal(val, collect_literals)
+        return f"{m.group(1)}{placeholder}"
+
+    out = _URL_QUERY_SECRET_RE.sub(_repl_query, out)
+
+    # 4. CLI auth flags (-u user:pass, --user user:pass) & x-api-key headers
+    def _repl_cli_auth(m: re.Match[str]) -> str:
+        nonlocal count
+        val = m.group(2)
+        if _is_safe_sentinel_value(val):
+            return m.group(0)
+        count += 1
+        _record_secret_literal(val, collect_literals)
+        return f"{m.group(1)}{placeholder}"
+
+    out = _CLI_AUTH_FLAG_RE.sub(_repl_cli_auth, out)
+    out = _HEADER_SECRET_RE.sub(_repl_cli_auth, out)
+
+    # 5. JSON / YAML quoted key-value secrets
+    def _repl_json_kv(m: re.Match[str]) -> str:
+        nonlocal count
+        key_name = m.group(2)
+        val = m.group(3)
+        if _is_safe_secret_key_name(key_name) or _is_safe_sentinel_value(val):
+            return m.group(0)
+        count += 1
+        _record_secret_literal(val, collect_literals)
+        return f"{m.group(1)}{placeholder}{m.group(4)}"
+
+    out = _JSON_SECRET_KV_RE.sub(_repl_json_kv, out)
+
+    # 6. Line-oriented .env and inline UPPER_SNAKE env assignments
+    redacted_lines: List[str] = []
+    for line in out.splitlines(keepends=True):
+        line_ending = ""
+        if line.endswith("\r\n"):
+            line_ending = "\r\n"
+            body = line[:-2]
+        elif line.endswith("\n"):
+            line_ending = "\n"
+            body = line[:-1]
+        else:
+            body = line
+
+        stripped = body.lstrip()
+        matched_full_env = False
+        if not stripped.startswith("#"):
+            m_env = _ENV_SECRET_LINE_RE.match(body)
+            if m_env:
+                prefix = m_env.group(1)
+                key_token = prefix.split("=", 1)[0].strip().split()[-1]
+                key_token = key_token.split(":")[-1]
+                raw_val = m_env.group(2).strip()
+                if not _is_safe_secret_key_name(key_token) and not _is_safe_sentinel_value(raw_val):
+                    count += 1
+                    _record_secret_literal(raw_val, collect_literals)
+                    body = f"{prefix}{placeholder}"
+                    matched_full_env = True
+
+        if not matched_full_env:
+            def _repl_inline_env(m: re.Match[str]) -> str:
+                nonlocal count
+                key_name = m.group(2)
+                val = m.group(3)
+                if _is_safe_secret_key_name(key_name) or _is_safe_sentinel_value(val):
+                    return m.group(0)
+                count += 1
+                _record_secret_literal(val, collect_literals)
+                return f"{m.group(1)}{placeholder}"
+
+            body = _INLINE_ENV_SECRET_ASSIGN_RE.sub(_repl_inline_env, body)
+
+        redacted_lines.append(body + line_ending)
+
+    out = "".join(redacted_lines)
+
+    # 7. Prose-pasted credentials (both `<token> --- Shodan API key` and `password: <val>`)
+    def _repl_pre_label(m: re.Match[str]) -> str:
+        nonlocal count
+        tok = m.group(1)
+        if _is_safe_sentinel_value(tok):
+            return m.group(0)
+        has_digit = any(ch.isdigit() for ch in tok)
+        has_mixed = any(ch.islower() for ch in tok) and any(ch.isupper() for ch in tok)
+        if not (has_digit or has_mixed):
+            return m.group(0)
+        count += 1
+        _record_secret_literal(tok, collect_literals)
+        return f"{placeholder}{m.group(2)}"
+
+    out = _PROSE_PRE_LABEL_SECRET_RE.sub(_repl_pre_label, out)
+
+    def _repl_prose(m: re.Match[str]) -> str:
+        nonlocal count
+        val = m.group(2)
+        cleaned = val.rstrip(".,;:!?)\"'`")
+        trailing = val[len(cleaned):]
+        if not cleaned or _is_safe_sentinel_value(cleaned):
+            return m.group(0)
+        low_clean = cleaned.lower()
+        if low_clean in _SAFE_PROSE_STOPWORDS:
+            return m.group(0)
+        # Skip plain lowercase English words after "is" unless they look credential-like
+        prefix_str = m.group(1)
+        is_colon_or_eq = (":" in prefix_str) or ("=" in prefix_str)
+        has_digit = any(ch.isdigit() for ch in cleaned)
+        has_upper = any(ch.isupper() for ch in cleaned)
+        has_lower = any(ch.islower() for ch in cleaned)
+        has_symbol = any(ch in "_-+=/@#$%^&*" for ch in cleaned)
+        if not is_colon_or_eq and not (has_digit or (has_upper and has_lower) or has_symbol or len(cleaned) >= 16):
+            return m.group(0)
+        if cleaned.isalpha() and cleaned.islower() and len(cleaned) < 12:
+            return m.group(0)
+        count += 1
+        _record_secret_literal(cleaned, collect_literals)
+        return f"{prefix_str}{placeholder}{trailing}"
+
+    out = _PROSE_SECRET_RE.sub(_repl_prose, out)
+
+    # 8. High-confidence typed inline tokens & Bearer/Basic headers
+    for tok_re in _INLINE_TOKEN_PATTERNS:
+        def _repl_tok(m: re.Match[str]) -> str:
+            nonlocal count
+            raw_tok = m.group(0)
+            if placeholder in raw_tok or "<REDACTED_SECRET>" in raw_tok or "[REDACTED_SECRET]" in raw_tok:
+                return raw_tok
+            count += 1
+            parts = raw_tok.split(None, 1)
+            if len(parts) == 2 and parts[0].lower() in ("bearer", "basic"):
+                _record_secret_literal(parts[1], collect_literals)
+                return f"{parts[0]} {placeholder}"
+            _record_secret_literal(raw_tok, collect_literals)
+            return placeholder
+
+        out = tok_re.sub(_repl_tok, out)
+
+    return out, count
+
+
+def assert_no_unredacted_secrets(text: str) -> None:
+    """Fail-fast post-redaction canary check raising ValueError if any high-confidence secret survived."""
+    if not isinstance(text, str) or not text:
+        return
+    for label, pattern in _UNREDACTED_SECRET_CANARY_PATTERNS:
+        m = pattern.search(text)
+        if m:
+            raise ValueError(
+                f"Fail-fast secret redaction breach: detected unredacted '{label}' signature at offset {m.start()}"
+            )
+
+
 def redact_env_secrets(text: str) -> str:
-    """Redacts values of *_KEY, *_TOKEN, *_SECRET, *_PASSWORD, *_CREDENTIAL, *_PRIVATE, *_AUTH assignments as '<REDACTED_SECRET>'."""
+    """Redacts values of *_KEY, *_TOKEN, *_SECRET, *_PASSWORD, *_CREDENTIAL, *_PRIVATE, *_AUTH assignments,
+    DB credential URIs, PEM private keys, and inline tokens as '<REDACTED_SECRET>'."""
     if not text:
         return text
+
+    # Scrub PEM blocks and DB credential URIs first while preserving existing <REDACTED_SECRET> contract
+    text = _PEM_PRIVATE_KEY_RE.sub("<REDACTED_SECRET>", text)
+
+    def _repl_uri_env(m: re.Match[str]) -> str:
+        if _is_safe_sentinel_value(m.group(2)):
+            return m.group(0)
+        return f"{m.group(1)}<REDACTED_SECRET>{m.group(3)}"
+
+    text = _DB_CREDENTIAL_URI_RE.sub(_repl_uri_env, text)
 
     redacted_lines: List[str] = []
     for line in text.splitlines(keepends=True):
@@ -473,7 +893,7 @@ def redact_env_secrets(text: str) -> str:
             if match:
                 prefix = match.group(1)
                 raw_val = match.group(2).strip()
-                if raw_val and raw_val not in ("", '""', "''", "null", "None", "<REDACTED_SECRET>"):
+                if raw_val and raw_val not in ("", '""', "''", "null", "None", "<REDACTED_SECRET>", "[REDACTED_SECRET]"):
                     body = f"{prefix}<REDACTED_SECRET>"
                     redacted_lines.append(body + line_ending)
                     continue

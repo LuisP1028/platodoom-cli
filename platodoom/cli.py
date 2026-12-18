@@ -1141,6 +1141,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             return int(turn_res.get("exit_code") or 1)
         finally:
             try:
+                if callable(getattr(session, "close_omp_rpc_session", None)):
+                    session.close_omp_rpc_session()
+            except Exception:
+                pass
+            try:
                 if callable(getattr(session, "release_lease", None)):
                     session.release_lease()
             except Exception:
