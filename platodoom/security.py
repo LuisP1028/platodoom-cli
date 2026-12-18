@@ -522,6 +522,74 @@ def strip_secrets_for_remote_sync(record: Dict[str, Any]) -> Dict[str, Any]:
 
 sanitize_endpoint_record_for_cloud_sync = strip_secrets_for_remote_sync
 
+DISPLAY_SECRET_FIELD_NAMES: frozenset[str] = frozenset(
+    {
+        *(k.lower() for k in SECRET_ENDPOINT_KEYS),
+        "password",
+        "passwd",
+        "secret",
+        "private_key",
+        "session_token",
+        "colab_serving_token",
+        "vllm_api_key",
+        "sandcastle_vllm_api_key",
+        "platodoom_serving_token",
+        "openai_api_key",
+        "anthropic_api_key",
+        "github_token",
+        "gh_token",
+        "aws_secret_access_key",
+        "aws_session_token",
+    }
+)
+
+
+def _sanitize_display_value(val: Any) -> Any:
+    if isinstance(val, Mapping):
+        return sanitize_record_for_display(val)
+    if isinstance(val, list):
+        return [_sanitize_display_value(item) for item in val]
+    if isinstance(val, tuple):
+        return [_sanitize_display_value(item) for item in val]
+    if isinstance(val, str):
+        redacted, _ = redact_secrets_strict(val)
+        return redacted
+    return val
+
+
+def sanitize_record_for_display(record: Mapping[str, Any]) -> Dict[str, Any]:
+    """
+    Recursively sanitizes a session/endpoint/config record for CLI/UI/JSON display (`ERR-20-06`).
+    Strips raw bearer tokens and secret fields (setting them to None), runs strict secret redaction
+    across remaining string fields, and preserves a non-secret `has_bearer_token` boolean when applicable.
+    """
+    if not isinstance(record, Mapping):
+        return {}
+
+    has_bearer_present = ("bearer_token" in record) or ("has_bearer_token" in record)
+    has_bearer_val = False
+    if has_bearer_present:
+        raw_tok = record.get("bearer_token")
+        tok_str = str(raw_tok or "").strip() if raw_tok is not None else ""
+        has_bearer_val = bool(record.get("has_bearer_token")) or (
+            bool(tok_str)
+            and tok_str.upper() not in ("EMPTY", "NONE", "[REDACTED_SECRET]", "[SCRUBBED]")
+        )
+
+    sanitized: Dict[str, Any] = {}
+    for k, v in record.items():
+        key_str = str(k)
+        key_l = key_str.strip().lower()
+        if key_l in DISPLAY_SECRET_FIELD_NAMES:
+            sanitized[key_str] = None
+        else:
+            sanitized[key_str] = _sanitize_display_value(v)
+
+    if has_bearer_present:
+        sanitized["has_bearer_token"] = has_bearer_val
+
+    return sanitized
+
 
 def _normalize_candidate_paths(
     target_path: Path | str,

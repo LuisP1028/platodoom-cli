@@ -176,6 +176,56 @@ def compute_bundle_digest(source_root: Optional[Path | str] = None) -> str:
     return hasher.hexdigest()[:16]
 
 
+def get_runtime_version_info(
+    source_root: Optional[Path | str] = None,
+    *,
+    global_template_dirs: Optional[Tuple[Path, ...]] = None,
+) -> Dict[str, Any]:
+    """
+    Returns active runtime version, 16-char manifest digest, runtime root, and global template
+    parity/staleness diagnostics (`ERR-20-09` #1).
+    """
+    try:
+        from platodoom import __version__ as platodoom_version
+    except Exception:
+        platodoom_version = "1.6.0"
+
+    src = resolve_runtime_source_root(source_root)
+    digest = compute_bundle_digest(src)
+
+    cand_dirs = global_template_dirs if global_template_dirs is not None else GLOBAL_TEMPLATE_RUNTIME_DIRS
+    global_dir: Path = cand_dirs[0] if cand_dirs else GLOBAL_TEMPLATE_RUNTIME_DIRS[0]
+    global_digest: Optional[str] = None
+    for cand in cand_dirs:
+        v_file = Path(cand) / "VERSION"
+        if v_file.is_file():
+            global_dir = Path(cand)
+            try:
+                raw_v = v_file.read_text(encoding="utf-8").strip()
+                if raw_v:
+                    global_digest = raw_v
+                    break
+            except OSError:
+                pass
+        elif is_valid_runtime_source_root(cand):
+            global_dir = Path(cand)
+            try:
+                global_digest = compute_bundle_digest(cand)
+                break
+            except Exception:
+                pass
+
+    global_stale = bool(global_digest is None or global_digest != digest)
+    return {
+        "version": str(platodoom_version),
+        "bundle_digest": digest,
+        "runtime_root": str(src),
+        "global_template_dir": str(global_dir),
+        "global_template_digest": global_digest,
+        "global_template_stale": global_stale,
+    }
+
+
 def _copy_manifest_to_runtime_dir(source_root: Path, dest_runtime_dir: Path, *, force: bool = False) -> Dict[str, Any]:
     """Copies strictly `RUNTIME_BUNDLE_MANIFEST` from `source_root` into `dest_runtime_dir`."""
     src = source_root.resolve()

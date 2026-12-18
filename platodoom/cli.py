@@ -25,9 +25,15 @@ PLATODOOM_VERSION = "1.6.0"
 
 def fast_non_hanging_exit(exit_code: int = 0) -> None:
     """
-    Flushes stdout/stderr and terminates immediately via os._exit(exit_code)
-    to prevent Py_FinalizeEx C++/gRPC/socket destructor hangs (<= 1.0s budget).
+    Flushes stdout/stderr, cleans up ephemeral `.tok`/overlay artifacts and tracked child processes,
+    and terminates immediately via os._exit(exit_code) to prevent Py_FinalizeEx hangs (<= 1.0s budget).
     """
+    try:
+        from scripts.omp_qwen_adapter import cleanup_ephemeral_runtime_artifacts
+
+        cleanup_ephemeral_runtime_artifacts()
+    except Exception:
+        pass
     try:
         from platodoom.films import stop_films_server
 
@@ -49,6 +55,28 @@ def fast_non_hanging_exit(exit_code: int = 0) -> None:
     except Exception:
         pass
     os._exit(int(exit_code))
+
+
+def is_interactive_approval_tty(
+    *,
+    non_interactive: bool = False,
+    as_json: bool = False,
+    is_oneshot: bool = False,
+) -> bool:
+    """
+    Deterministic TTY gate preventing stdin hangs on non-interactive or redirected one-shot `-p`
+    invocations (`ERR-20-03A`).
+    """
+    if non_interactive or as_json:
+        return False
+    try:
+        if not bool(sys.stdin.isatty()):
+            return False
+        if is_oneshot:
+            return bool(sys.stdout.isatty()) and bool(sys.stderr.isatty())
+        return True
+    except Exception:
+        return False
 
 
 def _atomic_write_json_mode(target_path: Path, data: Dict[str, Any], mode: int = 0o600) -> Path:
@@ -223,7 +251,11 @@ def _cmd_config(action: str, key_path: Optional[str], value_raw: Optional[str], 
 
     if action == "set":
         if not key_path:
-            print("ERROR: `platodoom config set <key> <value>` requires a key.", file=sys.stderr)
+            err_msg = "`platodoom config set <key> <value>` requires a key."
+            if as_json:
+                print(json.dumps({"ok": False, "exit_code": 1, "error": err_msg}, indent=2))
+            else:
+                print(f"ERROR: {err_msg}", file=sys.stderr)
             return 1
         parsed_val: Any = value_raw
         if isinstance(value_raw, str):
@@ -367,6 +399,16 @@ def _cmd_sessions(as_json: bool = False) -> int:
                 entry.setdefault("active_borrowers", list(l_info.get("active_borrowers") or []))
                 entry.setdefault("active_borrower_count", int(l_info.get("active_borrower_count") or 0))
                 entry.setdefault("lease_status", str(l_info.get("status") or "active"))
+    except Exception:
+        pass
+
+    try:
+        from platodoom.security import sanitize_record_for_display
+
+        sessions = [
+            sanitize_record_for_display(entry) if isinstance(entry, dict) else entry
+            for entry in sessions
+        ]
     except Exception:
         pass
 
@@ -712,11 +754,42 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(norm_argv)
 
     if args.version:
+        try:
+            from platodoom.bundle import get_runtime_version_info
+
+            ver_info = get_runtime_version_info()
+        except Exception:
+            ver_info = {
+                "version": PLATODOOM_VERSION,
+                "bundle_digest": None,
+                "runtime_root": str(Path(__file__).resolve().parent.parent),
+                "global_template_dir": "/opt/homebrew/share/platodoom/runtime",
+                "global_template_digest": None,
+                "global_template_stale": False,
+            }
         if args.json:
-            print(json.dumps({"name": "platodoom", "version": PLATODOOM_VERSION}))
+            print(json.dumps({"name": "platodoom", **ver_info}, indent=2))
         else:
-            print(f"platodoom v{PLATODOOM_VERSION}")
+            digest_lbl = ver_info.get("bundle_digest") or "unknown"
+            print(
+                f"platodoom v{ver_info.get('version', PLATODOOM_VERSION)} "
+                f"(runtime: {digest_lbl}, root: {ver_info.get('runtime_root')})"
+            )
+            if ver_info.get("global_template_stale") and ver_info.get("global_template_digest"):
+                print(
+                    f"[platodoom] Warning: global runtime template ({ver_info.get('global_template_dir')}, "
+                    f"digest {ver_info.get('global_template_digest')}) differs from active runtime ({digest_lbl}). "
+                    "Run 'python3 -m platodoom.bundle --install-global --force' to sync.",
+                    file=sys.stderr,
+                )
         return 0
+
+    try:
+        from scripts.omp_qwen_adapter import sweep_orphaned_ephemeral_token_files
+
+        sweep_orphaned_ephemeral_token_files()
+    except Exception:
+        pass
 
     pos = list(args.positional or [])
     subcmd = pos[0].lower() if pos else ""
@@ -1007,6 +1080,37 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     # One-shot command execution (always releases its lease on completion without terminating warm GPUs)
     if args.prompt is not None:
+        if args.json and callable(getattr(session, "set_lifecycle_notice_mode", None)):
+            try:
+                session.set_lifecycle_notice_mode(defer_stderr=True)
+            except Exception:
+                pass
+        import signal as _signal
+        import threading as _threading
+
+        prev_oneshot_sigs: Dict[int, Any] = {}
+        if _threading.current_thread() is _threading.main_thread():
+            def _oneshot_signal_handler(signum: int, _frame: Any) -> None:
+                try:
+                    if callable(getattr(session, "close_omp_rpc_session", None)):
+                        session.close_omp_rpc_session()
+                except Exception:
+                    pass
+                try:
+                    if callable(getattr(session, "release_lease", None)):
+                        session.release_lease()
+                except Exception:
+                    pass
+                fast_non_hanging_exit(128 + int(signum))
+
+            for _sig_name in ("SIGTERM", "SIGHUP"):
+                _sig_num = getattr(_signal, _sig_name, None)
+                if _sig_num is not None:
+                    try:
+                        prev_oneshot_sigs[_sig_num] = _signal.getsignal(_sig_num)
+                        _signal.signal(_sig_num, _oneshot_signal_handler)
+                    except Exception:
+                        pass
         try:
             prompt_to_execute = args.prompt
             if prompt_to_execute.strip().startswith("/"):
@@ -1081,7 +1185,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 elif ev_type == "tool_result":
                     t_name = event_or_delta.get("name", "unknown")
                     t_out = str(event_or_delta.get("output") or "")
-                    is_err = bool(event_or_delta.get("is_error", False))
+                    is_err = bool(event_or_delta.get("is_error", False)) or bool(
+                        event_or_delta.get("masked_error", False)
+                    )
+                    masked_cat = str(event_or_delta.get("masked_error_category") or "").strip()
                     if "PERMISSION_DENIED_READ_ONLY" in t_out:
                         from platodoom.repl import format_permission_denied_banner
 
@@ -1092,16 +1199,21 @@ def main(argv: Optional[List[str]] = None) -> int:
                         chars_count = len(t_out)
                         if is_err:
                             first_err = next((ln.strip() for ln in t_out.splitlines() if ln.strip()), "error")
-                            sys.stdout.write(f"  ✖ [result:{t_name} ERROR] {lines_count} lines ({chars_count:,} chars) — {first_err[:160]}\n")
+                            mask_tag = f" [masked:{masked_cat}]" if masked_cat else ""
+                            sys.stdout.write(
+                                f"  ✖ [result:{t_name} ERROR]{mask_tag} {lines_count} lines ({chars_count:,} chars) — {first_err[:160]}\n"
+                            )
                         else:
                             sys.stdout.write(f"  ✔ [result:{t_name}] {lines_count} lines ({chars_count:,} chars)\n")
                         sys.stdout.flush()
 
             oneshot_approval_handler = None
             can_prompt_tty = (
-                bool(sys.stdin.isatty())
-                and not args.non_interactive
-                and not args.json
+                is_interactive_approval_tty(
+                    non_interactive=bool(args.non_interactive),
+                    as_json=bool(args.json),
+                    is_oneshot=True,
+                )
                 and getattr(session, "workflow_mode", "build") != "plan"
                 and getattr(session, "access_mode", "confirm-writes") in ("confirm-writes", "workspace-write")
             )
@@ -1139,7 +1251,58 @@ def main(argv: Optional[List[str]] = None) -> int:
             if turn_res.get("ok", True):
                 return 0
             return int(turn_res.get("exit_code") or 1)
+        except KeyboardInterrupt:
+            try:
+                from scripts.omp_qwen_adapter import cleanup_ephemeral_runtime_artifacts
+
+                cleanup_ephemeral_runtime_artifacts()
+            except Exception:
+                pass
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "exit_code": 130,
+                            "cancelled": True,
+                            "error": "Interrupted by user (Ctrl-C)",
+                            "error_type": "KeyboardInterrupt",
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                print("[platodoom] Interrupted (Ctrl-C).", file=sys.stderr)
+            return 130
+        except Exception as exc:
+            err_text = str(exc)
+            try:
+                from platodoom.security import redact_secrets_strict
+
+                err_text, _ = redact_secrets_strict(err_text)
+            except Exception:
+                pass
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "exit_code": 1,
+                            "error": err_text,
+                            "error_type": type(exc).__name__,
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                print(f"[platodoom error] {err_text}", file=sys.stderr)
+            return 1
         finally:
+            for _s_num, _prev_h in prev_oneshot_sigs.items():
+                try:
+                    _signal.signal(_s_num, _prev_h)
+                except Exception:
+                    pass
             try:
                 if callable(getattr(session, "close_omp_rpc_session", None)):
                     session.close_omp_rpc_session()
@@ -1148,6 +1311,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             try:
                 if callable(getattr(session, "release_lease", None)):
                     session.release_lease()
+            except Exception:
+                pass
+            try:
+                from scripts.omp_qwen_adapter import cleanup_ephemeral_runtime_artifacts
+
+                cleanup_ephemeral_runtime_artifacts()
             except Exception:
                 pass
 
@@ -1161,6 +1330,26 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         _code = 130
     except Exception as _exc:
-        print(f"[platodoom error] {_exc}", file=sys.stderr)
+        _err_txt = str(_exc)
+        try:
+            from platodoom.security import redact_secrets_strict
+
+            _err_txt, _ = redact_secrets_strict(_err_txt)
+        except Exception:
+            pass
+        if "--json" in sys.argv[1:]:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "exit_code": 1,
+                        "error": _err_txt,
+                        "error_type": type(_exc).__name__,
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(f"[platodoom error] {_err_txt}", file=sys.stderr)
         _code = 1
     fast_non_hanging_exit(_code)

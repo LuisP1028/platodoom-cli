@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import sys
+import time
 import webbrowser
 from typing import Any, Callable, Dict, Mapping, Optional
 
@@ -43,12 +44,97 @@ def _resolve_colab_auth_profile_dir(env: Optional[Mapping[str, str]] = None) -> 
     return base_home / ".mcp-colab" / "chrome_profiles" / "colab_auth_mock"
 
 
-def _has_colab_browser_session(env: Optional[Mapping[str, str]] = None) -> bool:
+_CHROME_EPOCH_OFFSET_SEC = 11644473600.0
+
+
+def _inspect_colab_browser_session(env: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
+    """
+    Inspects the `colab_auth_mock` Chromium profile's SQLite `Cookies` and `Device Bound Sessions`
+    databases for real Google authentication state without reading or returning raw secret values (`ERR-20-09` #2).
+    """
     profile_dir = _resolve_colab_auth_profile_dir(env=env)
+    cookies_db = profile_dir / "Default" / "Cookies"
+    dbsc_db = profile_dir / "Default" / "Device Bound Sessions"
+    base_res: Dict[str, Any] = {
+        "authenticated": False,
+        "cookies_file_exists": False,
+        "valid_sqlite": False,
+        "has_sid": False,
+        "has_psid": False,
+        "has_dbsc": False,
+        "dbsc_row_count": 0,
+        "rotating_cookie_age_days": None,
+        "reason": "no Cookies file found",
+    }
     try:
-        return (profile_dir / "Default" / "Cookies").is_file()
+        if not cookies_db.is_file():
+            return base_res
+        base_res["cookies_file_exists"] = True
+        with cookies_db.open("rb") as fh:
+            header = fh.read(16)
+        if header != b"SQLite format 3\x00":
+            base_res["reason"] = "Cookies file is empty or not a valid SQLite database"
+            return base_res
+        base_res["valid_sqlite"] = True
     except OSError:
-        return False
+        base_res["reason"] = "unable to read Cookies file"
+        return base_res
+
+    try:
+        from scripts.provision_colab_serving import _inspect_dbsc_state, _inspect_google_cookie_state
+
+        ck = _inspect_google_cookie_state(cookies_db)
+        dbsc = _inspect_dbsc_state(dbsc_db) if dbsc_db.is_file() else None
+    except Exception:
+        ck = None
+        dbsc = None
+
+    if not isinstance(ck, Mapping):
+        base_res["reason"] = "Cookies SQLite database could not be queried or lacks cookies table"
+        return base_res
+
+    has_sid = bool(ck.get("has_sid"))
+    has_psid = bool(ck.get("has_psid"))
+    has_dbsc = bool(isinstance(dbsc, Mapping) and dbsc.get("has_google"))
+    dbsc_rows = int(dbsc.get("row_count") or 0) if isinstance(dbsc, Mapping) else 0
+
+    rot_utc = int(ck.get("rotating_max_update_utc") or ck.get("psidts_max_update_utc") or 0)
+    age_days: Optional[float] = None
+    if rot_utc > 0:
+        if rot_utc > 11_644_473_600_000_000:
+            unix_ts = (rot_utc / 1_000_000.0) - _CHROME_EPOCH_OFFSET_SEC
+        elif rot_utc > 1_000_000_000_000:
+            unix_ts = rot_utc / 1_000.0
+        else:
+            unix_ts = float(rot_utc)
+        age_days = round(max(0.0, (time.time() - unix_ts) / 86400.0), 2)
+
+    authenticated = bool(has_sid and has_psid)
+    if authenticated:
+        reason = "Google auth cookies + DBSC verified" if has_dbsc else "Google auth cookies verified"
+    elif not has_sid and not has_psid:
+        reason = "missing Google SID and __Secure-1PSID/__Secure-3PSID auth cookies"
+    elif not has_sid:
+        reason = "missing Google SID auth cookie"
+    else:
+        reason = "missing Google __Secure-1PSID/__Secure-3PSID auth cookie"
+
+    base_res.update(
+        {
+            "authenticated": authenticated,
+            "has_sid": has_sid,
+            "has_psid": has_psid,
+            "has_dbsc": has_dbsc,
+            "dbsc_row_count": dbsc_rows,
+            "rotating_cookie_age_days": age_days,
+            "reason": reason,
+        }
+    )
+    return base_res
+
+
+def _has_colab_browser_session(env: Optional[Mapping[str, str]] = None) -> bool:
+    return bool(_inspect_colab_browser_session(env=env).get("authenticated"))
 
 
 def _has_google_drive_oauth_token(
@@ -110,7 +196,8 @@ def get_auth_status(
     else:
         tunnel_provider = "cloudflare"
 
-    colab_logged_in = _has_colab_browser_session(env=eff_env)
+    colab_detail = _inspect_colab_browser_session(env=eff_env)
+    colab_logged_in = bool(colab_detail.get("authenticated"))
     drive_oauth_configured = _has_google_drive_oauth_token(config=user_cfg, env=eff_env)
     onboarding_completed = bool(onboarding_cfg.get("completed", False))
     onboarding_skipped = bool(onboarding_cfg.get("skipped", False))
@@ -118,6 +205,7 @@ def get_auth_status(
     return {
         "ok": True,
         "colab_logged_in": colab_logged_in,
+        "colab_session_detail": colab_detail,
         "colab_profile_path": str(_resolve_colab_auth_profile_dir(env=eff_env)),
         "drive_oauth_configured": drive_oauth_configured,
         "hf_token_configured": bool(hf_effective),
@@ -136,7 +224,17 @@ def get_auth_status(
 
 def format_auth_status(status: Mapping[str, Any]) -> str:
     """Formats a clean, human-readable authentication summary with strictly masked secrets."""
-    colab_mark = "✓ Signed in" if status.get("colab_logged_in") else "✗ Not signed in"
+    detail = status.get("colab_session_detail") if isinstance(status.get("colab_session_detail"), Mapping) else {}
+    detail_reason = str(detail.get("reason") or "").strip()
+    if status.get("colab_logged_in"):
+        if detail.get("has_dbsc"):
+            colab_mark = "✓ Signed in (Google cookies + DBSC)"
+        elif detail_reason:
+            colab_mark = f"✓ Signed in ({detail_reason})"
+        else:
+            colab_mark = "✓ Signed in"
+    else:
+        colab_mark = f"✗ Not signed in ({detail_reason})" if detail_reason else "✗ Not signed in"
     hf_mark = (
         f"✓ Configured ({status.get('hf_token_preview')}, via {status.get('hf_token_source') or 'config'})"
         if status.get("hf_token_configured")

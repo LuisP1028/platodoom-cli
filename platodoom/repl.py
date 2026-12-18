@@ -939,6 +939,51 @@ def prompt_startup_model_and_access(
 # 3. Session Banner Formatter (FR-3.1, FR-3.2, VC-2)
 # ---------------------------------------------------------------------------
 
+def _format_mode_badge_spec(workflow_mode: str, access_mode: str) -> Dict[str, Any]:
+    """Single SSOT for prompt badge, banner mode, welcome label, and safety text across all access modes (`ERR-20-08`)."""
+    wf = str(workflow_mode or "build").strip().lower()
+    acc = str(access_mode or "confirm-writes").strip().lower()
+    if wf == "plan" or acc == "read-only":
+        return {
+            "box_fn": b_blue,
+            "prompt_badge": b_blue("[PLAN | read-only]"),
+            "banner_mode_text": b_cyan("PLAN (read-only)"),
+            "compact_mode_label": b_blue("Plan (read-only)"),
+            "safety_text": "Write tools disabled. Mutations blocked. Use `/build` to enable file editing.",
+        }
+    if acc == "full-access":
+        return {
+            "box_fn": b_yellow,
+            "prompt_badge": b_yellow("[BUILD | full-access]"),
+            "banner_mode_text": b_yellow("BUILD (full-access · YOLO)"),
+            "compact_mode_label": b_yellow("Build (full-access)"),
+            "safety_text": "Autonomous execution. File writes and commands execute without confirmation.",
+        }
+    if acc == "workspace-write":
+        return {
+            "box_fn": b_cyan,
+            "prompt_badge": b_cyan("[BUILD | workspace-write]"),
+            "banner_mode_text": b_cyan("BUILD (workspace-write)"),
+            "compact_mode_label": b_cyan("Build (workspace-write)"),
+            "safety_text": "Workspace file writes allowed; shell commands & external tools prompt before execution.",
+        }
+    if acc == "confirm-writes":
+        return {
+            "box_fn": b_green,
+            "prompt_badge": b_green("[BUILD | confirm-writes]"),
+            "banner_mode_text": b_green("BUILD (confirm-writes)"),
+            "compact_mode_label": b_green("Build (confirm-writes)"),
+            "safety_text": "Full tool suite active. Prompts before file modifications. Use `/plan` to plan.",
+        }
+    return {
+        "box_fn": b_green,
+        "prompt_badge": b_green(f"[BUILD | {acc}]"),
+        "banner_mode_text": b_green(f"BUILD ({acc})"),
+        "compact_mode_label": b_green(f"Build ({acc})"),
+        "safety_text": f"Active access policy: {acc}.",
+    }
+
+
 def render_session_banner(session: Any) -> str:
     """Renders the boxed session status card with Plan vs. Build styling."""
     w = get_term_width()
@@ -1018,19 +1063,10 @@ def render_session_banner(session: Any) -> str:
 
     wf_mode = getattr(session, "workflow_mode", "build").lower()
     acc_mode = getattr(session, "access_mode", "confirm-writes").lower()
-
-    if wf_mode == "plan" or acc_mode == "read-only":
-        box_fn = b_blue
-        mode_text = b_cyan("PLAN (read-only)")
-        safety_text = "Write tools disabled. Mutations blocked. Use `/build` to enable file editing."
-    elif acc_mode == "full-access":
-        box_fn = b_yellow
-        mode_text = b_yellow("BUILD (full-access · YOLO)")
-        safety_text = "Autonomous execution. File writes and commands execute without confirmation."
-    else:
-        box_fn = b_green
-        mode_text = b_green("BUILD (confirm-writes)")
-        safety_text = "Full tool suite active. Prompts before file modifications. Use `/plan` to plan."
+    badge_spec = _format_mode_badge_spec(wf_mode, acc_mode)
+    box_fn = badge_spec["box_fn"]
+    mode_text = badge_spec["banner_mode_text"]
+    safety_text = badge_spec["safety_text"]
 
     if _visible_len(safety_text) > interior_w - 12:
         safety_text = safety_text[: interior_w - 15] + "..."
@@ -1086,19 +1122,13 @@ def render_session_banner(session: Any) -> str:
 # ---------------------------------------------------------------------------
 
 def format_repl_prompt(session: Any) -> str:
-    """Returns the contextual prompt string reflecting workflow mode, model, and GPU tier."""
+    """Returns the contextual prompt string reflecting workflow mode, access mode, model, and GPU tier."""
     wf_mode = getattr(session, "workflow_mode", "build").lower()
     acc_mode = getattr(session, "access_mode", "confirm-writes").lower()
     model = getattr(session, "active_model", "qwen3.8-27b")
     gpu = getattr(session, "gpu_tier", "T4")
 
-    if wf_mode == "plan" or acc_mode == "read-only":
-        badge = b_blue("[PLAN | read-only]")
-    elif acc_mode == "full-access":
-        badge = b_yellow("[BUILD | full-access]")
-    else:
-        badge = b_green("[BUILD | confirm-writes]")
-
+    badge = _format_mode_badge_spec(wf_mode, acc_mode)["prompt_badge"]
     return f"{b_cyan('platodoom')} {badge} {dim(f'({model} · {gpu})')}> "
 
 
@@ -1332,15 +1362,7 @@ def render_compact_top_left_welcome(session: Any) -> str:
     home_str = str(Path.home())
     ws_display = ("~" + raw_ws[len(home_str) :]) if raw_ws.startswith(home_str) else raw_ws
     bar = cyan(BOX_VERTICAL)
-    mode_label = (
-        b_blue("Plan (read-only)")
-        if (wf_mode == "plan" or acc_mode == "read-only")
-        else (
-            b_yellow("Build (full-access)")
-            if acc_mode == "full-access"
-            else b_green("Build (confirm-writes)")
-        )
-    )
+    mode_label = _format_mode_badge_spec(wf_mode, acc_mode)["compact_mode_label"]
     role_badge = ""
     if getattr(session, "endpoint_url", None):
         g_role = getattr(session, "gpu_role", None)
@@ -1656,7 +1678,11 @@ def read_approval_line(
                 eff_fd = None
         if isinstance(eff_fd, int) and eff_fd >= 0:
             try:
-                use_tty = bool(os.isatty(eff_fd))
+                in_is_tty = bool(os.isatty(eff_fd))
+                if fd is None:
+                    use_tty = in_is_tty and (bool(sys.stdout.isatty()) or bool(sys.stderr.isatty()))
+                else:
+                    use_tty = in_is_tty
             except OSError:
                 use_tty = False
 
@@ -1851,6 +1877,11 @@ def run_interactive_repl(
     session history restoration previews, and clean tool badge formatting.
     """
     read_line = input_fn or input
+    if callable(getattr(session, "set_lifecycle_notice_mode", None)):
+        try:
+            session.set_lifecycle_notice_mode(defer_stderr=True)
+        except Exception:
+            pass
     if callable(getattr(session, "set_persistent_rpc", None)):
         try:
             session.set_persistent_rpc(True)
@@ -1866,6 +1897,12 @@ def run_interactive_repl(
             try:
                 if callable(getattr(session, "close_omp_rpc_session", None)):
                     session.close_omp_rpc_session()
+            except Exception:
+                pass
+            try:
+                from scripts.omp_qwen_adapter import cleanup_ephemeral_runtime_artifacts
+
+                cleanup_ephemeral_runtime_artifacts()
             except Exception:
                 pass
             try:
@@ -2019,7 +2056,10 @@ def run_interactive_repl(
             elif ev_type == "tool_result":
                 t_name = event_or_delta.get("name", "unknown")
                 t_out = str(event_or_delta.get("output") or "")
-                is_err = bool(event_or_delta.get("is_error", False))
+                is_err = bool(event_or_delta.get("is_error", False)) or bool(
+                    event_or_delta.get("masked_error", False)
+                )
+                masked_cat = str(event_or_delta.get("masked_error_category") or "").strip()
                 if "PERMISSION_DENIED_READ_ONLY" in t_out:
                     output_fn(format_permission_denied_banner(tool_name=t_name, target="", command=None, workflow_mode=session.workflow_mode))
                 else:
@@ -2028,7 +2068,10 @@ def run_interactive_repl(
                     summary = f"{lines_count} lines returned ({chars_count:,} chars)"
                     if is_err:
                         first_err_line = next((ln.strip() for ln in t_out.splitlines() if ln.strip()), "error")
-                        output_fn(f"  {red(GLYPH_CROSS)} {red(f'[result:{t_name} ERROR]')} {dim(summary)} — {red(first_err_line[:160])}")
+                        mask_tag = f" [masked:{masked_cat}]" if masked_cat else ""
+                        output_fn(
+                            f"  {red(GLYPH_CROSS)} {red(f'[result:{t_name} ERROR]')}{yellow(mask_tag)} {dim(summary)} — {red(first_err_line[:160])}"
+                        )
                     else:
                         output_fn(f"  {green(GLYPH_CHECK)} {b_green(f'[result:{t_name}]')} {dim(summary)}")
 
@@ -2368,11 +2411,8 @@ def run_interactive_repl(
                     turn_res = session.run_turn(**turn_kwargs)
 
                 _flush_thinking_box()
-                if callable(getattr(session, "drain_lifecycle_notices", None)):
-                    for notice in session.drain_lifecycle_notices():
-                        output_fn(dim(notice))
 
-                # If nothing was streamed (e.g. non-streaming endpoint, cancellation, or error), print output
+                # First terminate assistant output / emit non-streamed reply, cancellation, or error cleanly
                 if turn_res.get("cancelled"):
                     cancel_reason = str(
                         turn_res.get("cancel_reason")
@@ -2394,6 +2434,11 @@ def run_interactive_repl(
                 else:
                     sys.stdout.write("\n")
                     sys.stdout.flush()
+
+                # Second, drain lifecycle / async wakeup notices on their own newline-separated lines
+                if callable(getattr(session, "drain_lifecycle_notices", None)):
+                    for notice in session.drain_lifecycle_notices():
+                        output_fn(dim(notice))
             except KeyboardInterrupt:
                 _flush_thinking_box()
                 output_fn(dim("\n[platodoom] Turn cancelled. Returning to REPL prompt."))

@@ -1094,10 +1094,18 @@ def try_acquire_directory_lock(
         return None
 
 
-def release_directory_lock(lock_fd: Optional[int]) -> None:
-    """Releases and closes an acquired per-directory advisory lock file descriptor."""
+def release_directory_lock(
+    lock_fd: Optional[int],
+    lock_path: Optional[Path | str] = None,
+) -> None:
+    """Releases and closes an acquired per-directory advisory lock file descriptor, unlinking lock_path if provided."""
     if lock_fd is None:
         return
+    if lock_path is not None:
+        try:
+            Path(lock_path).unlink(missing_ok=True)
+        except OSError:
+            pass
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
     except OSError:
@@ -1106,6 +1114,113 @@ def release_directory_lock(lock_fd: Optional[int]) -> None:
         os.close(lock_fd)
     except OSError:
         pass
+
+
+_PROTECTED_CHROME_PROFILE_NAMES = frozenset(
+    {
+        "colab_auth_mock",
+        "minimax",
+        "character_swap",
+        "headless_default",
+    }
+)
+
+
+def _cleanup_headless_chrome_profile(
+    profile_dir: Path | str,
+    *,
+    profiles_root: Optional[Path] = None,
+) -> bool:
+    """
+    Safely deletes a transient `headless_<slug>` Chrome profile directory (`ERR-20-09` #5).
+    Strictly restricted to direct `headless_*` children of `~/.mcp-colab/chrome_profiles/`
+    (never touching `colab_auth_mock`, `minimax`, `character_swap`, or `headless_default`).
+    """
+    try:
+        root = (
+            Path(profiles_root).expanduser().resolve()
+            if profiles_root is not None
+            else (Path.home() / ".mcp-colab" / "chrome_profiles").resolve()
+        )
+        p = Path(profile_dir).expanduser().resolve()
+    except OSError:
+        return False
+    name_l = p.name.lower()
+    if (
+        p.parent != root
+        or not p.name.startswith("headless_")
+        or p.name == "headless_"
+        or name_l in _PROTECTED_CHROME_PROFILE_NAMES
+        or "minimax" in name_l
+        or "character_swap" in name_l
+    ):
+        return False
+    if not p.exists():
+        return False
+    shutil.rmtree(p, ignore_errors=True)
+    return not p.exists()
+
+
+def _sweep_stale_headless_profiles(
+    profiles_root: Optional[Path] = None,
+    *,
+    exclude_slug: Optional[str] = None,
+) -> int:
+    """
+    Opportunistically reclaims orphaned `headless_<slug>` Chrome profile directories that have no
+    active Chrome/Brave process holding them (`ERR-20-09` #5).
+    """
+    try:
+        root = (
+            Path(profiles_root).expanduser().resolve()
+            if profiles_root is not None
+            else (Path.home() / ".mcp-colab" / "chrome_profiles").resolve()
+        )
+    except OSError:
+        return 0
+    if not root.is_dir():
+        return 0
+
+    exclude_name = f"headless_{exclude_slug.strip()}" if (exclude_slug and str(exclude_slug).strip()) else None
+    running_cmdlines = ""
+    try:
+        ps_out = subprocess.run(
+            ["ps", "-ax", "-o", "command="],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        if ps_out.returncode == 0:
+            running_cmdlines = ps_out.stdout or ""
+    except Exception:
+        running_cmdlines = ""
+
+    cleaned = 0
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return 0
+    for entry in entries:
+        try:
+            if not entry.is_dir() or entry.is_symlink():
+                continue
+            if not entry.name.startswith("headless_") or entry.name == "headless_":
+                continue
+            if entry.name.lower() in _PROTECTED_CHROME_PROFILE_NAMES:
+                continue
+            if exclude_name and entry.name == exclude_name:
+                continue
+            if _is_chromium_profile_singleton_alive(entry):
+                continue
+            resolved_str = str(entry.resolve())
+            if running_cmdlines and (resolved_str in running_cmdlines or f"--user-data-dir={entry}" in running_cmdlines):
+                continue
+            if _cleanup_headless_chrome_profile(entry, profiles_root=root):
+                cleaned += 1
+        except Exception:
+            continue
+    return cleaned
 
 
 def write_directory_daemon_pid_record(
@@ -1124,7 +1239,7 @@ def write_directory_daemon_pid_record(
     project_root = resolve_project_root(repo_dir)
     dir_slug = compute_dir_slug(project_root)
     effective_slug = str(session_slug).strip() if (session_slug and str(session_slug).strip()) else dir_slug
-    _, pid_path, mirror_pid_path = resolve_directory_lock_paths(project_root, session_slug=session_slug)
+    lock_path, pid_path, mirror_pid_path = resolve_directory_lock_paths(project_root, session_slug=session_slug)
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     resolved_gpu_type = gpu_tier or (gpu_profile or {}).get("gpu_type", "T4")
     resolved_colab_gpu = (gpu_profile or {}).get("colab_gpu_type", resolved_gpu_type)
@@ -1356,7 +1471,7 @@ def terminate_directory_daemon(
             f"Refusing to terminate non-serving or protected profile target {effective_slug!r}."
         )
 
-    _, pid_path, mirror_pid_path = resolve_directory_lock_paths(project_root, session_slug=session_slug)
+    lock_path, pid_path, mirror_pid_path = resolve_directory_lock_paths(project_root, session_slug=session_slug)
 
     rec = read_directory_daemon_pid_record(project_root, session_slug=session_slug)
     reg = read_registered_endpoint(project_root, include_global=False, session_slug=session_slug) or {}
@@ -1422,11 +1537,28 @@ def terminate_directory_daemon(
             )
         except Exception:
             pass
+        if profile_dir.exists():
+            time.sleep(0.25)
+            _cleanup_headless_chrome_profile(profile_dir, profiles_root=profiles_root)
 
     for p in (pid_path, mirror_pid_path):
         try:
             if p.exists():
                 p.unlink()
+        except OSError:
+            pass
+
+    if lock_path.exists() and (not pid or not is_pid_alive(pid)):
+        try:
+            _lfd = os.open(str(lock_path), os.O_RDWR)
+            try:
+                fcntl.flock(_lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                release_directory_lock(_lfd, lock_path=lock_path)
+            except (BlockingIOError, OSError):
+                try:
+                    os.close(_lfd)
+                except OSError:
+                    pass
         except OSError:
             pass
 
@@ -4286,6 +4418,10 @@ def _sync_headless_browser_profile(
     effective_slug = str(session_slug).strip() if (session_slug and str(session_slug).strip()) else dir_slug
     mcp_root = Path.home() / ".mcp-colab"
     profiles_root = mcp_root / "chrome_profiles"
+    try:
+        _sweep_stale_headless_profiles(profiles_root, exclude_slug=effective_slug)
+    except Exception:
+        pass
     headless_profile_dir = profiles_root / f"headless_{effective_slug}"
     default_subdir = headless_profile_dir / "Default"
     default_subdir.mkdir(parents=True, exist_ok=True)
@@ -5906,20 +6042,27 @@ def run_headless_colab_session(
                     f"[colab-auth] Warning: failed to persist rotated Colab cookies back to colab_auth_mock: {persist_exc}",
                     file=sys.stderr,
                 )
-        if registered_rec is None:
-            try:
-                _, _fin_pid_path, _fin_mirror_pid_path = resolve_directory_lock_paths(project_root, session_slug=session_slug)
+        try:
+            _cleanup_headless_chrome_profile(profile_dir)
+        except Exception:
+            pass
+        _fin_lock_path: Optional[Path] = None
+        try:
+            _fin_lock_path, _fin_pid_path, _fin_mirror_pid_path = resolve_directory_lock_paths(
+                project_root, session_slug=session_slug
+            )
+            if registered_rec is None:
                 for _p_clean in (_fin_pid_path, _fin_mirror_pid_path):
                     if _p_clean.is_file():
                         _p_clean.unlink(missing_ok=True)
-            except Exception:
-                pass
+        except Exception:
+            pass
         if local_notebook_path:
             try:
                 Path(local_notebook_path).unlink(missing_ok=True)
             except OSError:
                 pass
-        release_directory_lock(lock_fd)
+        release_directory_lock(lock_fd, lock_path=_fin_lock_path)
 
 
 _DEFAULT_RUN_HEADLESS_COLAB_SESSION = run_headless_colab_session
@@ -7337,15 +7480,17 @@ def ensure_colab_serving_endpoint(
                 )
 
     if not auto_provision:
-        reason_msg = unattended_rejection_reason or f"No healthy Colab GPU endpoint is active for '{target_model}'."
+        default_msg = f"No healthy Colab GPU endpoint is active for '{target_model}'."
+        reason_msg = unattended_rejection_reason or default_msg
         mark_endpoint_offline(
             repo_dir=project_root,
             reason=reason_msg,
             include_global=include_global,
             session_slug=session_slug,
         )
+        extra_detail = f" {unattended_rejection_reason}" if unattended_rejection_reason else ""
         raise RuntimeError(
-            f"No healthy Colab GPU endpoint is active for '{target_model}'. {reason_msg} "
+            f"{default_msg}{extra_detail} "
             "Set SANDCASTLE_VLLM_URL or run `python3 scripts/provision_colab_serving.py --ensure-serving`."
         )
 

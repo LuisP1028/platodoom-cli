@@ -619,7 +619,9 @@ def test_err09_zero_econnrefused_in_live_omp_logs(tmp_path: Path) -> None:
         session_approved_tools=None,
         persistent_rpc=False,
     )
-    assert ov.get("disabledProviders") == ["ollama", "lm-studio", "llama.cpp"]
+    disabled_set = set(ov.get("disabledProviders") or [])
+    assert {"ollama", "lm-studio", "llama.cpp", "anthropic", "openai", "openrouter"}.issubset(disabled_set)
+    assert "sandcastle" not in disabled_set
 
     home, ws, _agent_dir, env = _make_isolated_env(tmp_path)
     srv = _ScriptedOpenAIServer(lambda _i, _p: _text_chunks("OK_NO_LOCAL_PROBE")).start()
@@ -645,6 +647,9 @@ def test_err09_zero_econnrefused_in_live_omp_logs(tmp_path: Path) -> None:
                     continue
                 content = log_file.read_text(encoding="utf-8", errors="replace")
                 assert "ECONNREFUSED" not in content, f"Unexpected ECONNREFUSED in {log_file}:\n{content[:500]}"
+                assert "model refresh rewrote many model cache rows" not in content, (
+                    f"Unexpected multi-provider cache rewrite in {log_file}:\n{content[:500]}"
+                )
     finally:
         srv.stop()
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -314,7 +314,22 @@ const effectiveRuntimeRoot =
   verifiedPkgDigest && verifiedRuntimeDigest === verifiedPkgDigest ? runtimeDir : pkgRoot;
 
 if (argv.length === 1 && (argv[0] === "-v" || argv[0] === "--version")) {
-  console.log("platodoom v1.6.0");
+  const digestLabel = verifiedPkgDigest || "unknown";
+  console.log(`platodoom v1.6.0 (runtime: ${digestLabel}, root: ${effectiveRuntimeRoot})`);
+  for (const gDir of ["/opt/homebrew/share/platodoom/runtime", "/usr/local/share/platodoom/runtime"]) {
+    const vFile = join(gDir, "VERSION");
+    if (existsSync(vFile)) {
+      try {
+        const gDigest = readFileSync(vFile, "utf8").trim();
+        if (verifiedPkgDigest && gDigest && gDigest !== verifiedPkgDigest) {
+          console.error(
+            `[platodoom] Warning: global runtime template (${gDir}, digest ${gDigest}) differs from active runtime (${verifiedPkgDigest}). Run 'python3 -m platodoom.bundle --install-global --force' to sync.`
+          );
+        }
+      } catch {}
+      break;
+    }
+  }
   process.exit(0);
 }
 
@@ -364,16 +379,35 @@ const childEnv = {
     : effectiveRuntimeRoot,
 };
 
-process.on("SIGINT", () => {
-  // Let the foreground Python CLI handle SIGINT and flush "PEACE,YO!" before exiting.
-});
-
-const result = spawnSync(pythonBin, ["-m", "platodoom.cli", ...argv], {
+const child = spawn(pythonBin, ["-m", "platodoom.cli", ...argv], {
   stdio: "inherit",
   env: childEnv,
 });
 
-if (result.signal === "SIGINT") {
-  process.exit(130);
+for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+  process.on(sig, () => {
+    try {
+      if (child && !child.killed && child.exitCode === null) {
+        child.kill(sig);
+      }
+    } catch {}
+  });
 }
-process.exit(result.status ?? 0);
+
+child.on("error", (err) => {
+  console.error(`[platodoom] Failed to launch Python CLI (${pythonBin}): ${err?.message || err}`);
+  process.exit(1);
+});
+
+child.on("exit", (code, sig) => {
+  if (sig === "SIGINT") {
+    process.exit(130);
+  }
+  if (sig === "SIGTERM") {
+    process.exit(143);
+  }
+  if (sig === "SIGHUP") {
+    process.exit(129);
+  }
+  process.exit(code ?? 0);
+});

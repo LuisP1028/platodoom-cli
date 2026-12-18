@@ -669,9 +669,9 @@ def _resolve_mcp_startup_timeout_ms(
     *,
     config: Optional[Mapping[str, Any]] = None,
     base_env: Optional[Mapping[str, str]] = None,
-    default_ms: int = 1500,
+    default_ms: int = 4000,
 ) -> int:
-    """Resolves bounded `mcp.startupTimeoutMs` (default 1500 ms) so broken/slow MCPs never block built-in tools."""
+    """Resolves bounded `mcp.startupTimeoutMs` (default 4000 ms) so healthy MCPs finish discovery before turn 1."""
     eff_env = base_env if base_env is not None else os.environ
     raw_env = str(eff_env.get("OMP_MCP_STARTUP_TIMEOUT_MS") or "").strip()
     if raw_env:
@@ -1799,6 +1799,92 @@ _LLAMACPP_N_PROMPT_RE = re.compile(r'"n_prompt_tokens"\s*:\s*(\d+)', re.IGNORECA
 
 _EPHEMERAL_OVERLAY_PATHS: set[str] = set()
 _EPHEMERAL_OVERLAY_LOCK = threading.Lock()
+_ACTIVE_OMP_SUBPROCS: set[Tuple[Any, bool]] = set()
+_ACTIVE_OMP_SUBPROCS_LOCK = threading.Lock()
+_PID_TOK_FILE_RE = re.compile(r"^platodoom-SANDCASTLE_VLLM_API_KEY-(\d+)-.*\.tok$")
+_PID_OVERLAY_FILE_RE = re.compile(r"^omp-overlay-(\d+)-.*\.yml$")
+
+
+def _is_local_pid_alive_omp(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _secure_unlink_file(path_str: str) -> bool:
+    """Overwrites the full byte length of `.tok` files with NULs before unlinking (`ERR-20-06`)."""
+    if not path_str:
+        return False
+    if path_str.endswith(".tok"):
+        try:
+            st = os.stat(path_str)
+            if os.path.isfile(path_str):
+                wipe_len = max(int(st.st_size), 64)
+                with open(path_str, "r+b") as fh:
+                    fh.seek(0)
+                    fh.write(b"\x00" * wipe_len)
+                    fh.flush()
+        except OSError:
+            pass
+    try:
+        os.unlink(path_str)
+        return True
+    except OSError:
+        return False
+
+
+def sweep_orphaned_ephemeral_token_files(
+    tmp_dir: Optional[Path | str] = None,
+    *,
+    legacy_max_age_sec: float = 300.0,
+) -> int:
+    """
+    Reclaims dead-PID `platodoom-SANDCASTLE_VLLM_API_KEY-<pid>-*.tok` and `omp-overlay-<pid>-*.yml`
+    files immediately, plus legacy PID-less `.tok` files older than `legacy_max_age_sec` (`ERR-20-06`).
+    """
+    base_dir = Path(tmp_dir).expanduser() if tmp_dir is not None else Path(tempfile.gettempdir())
+    if not base_dir.is_dir():
+        return 0
+    now = time.time()
+    my_pid = os.getpid()
+    cleaned = 0
+    try:
+        entries = list(base_dir.iterdir())
+    except OSError:
+        return 0
+    for entry in entries:
+        name = entry.name
+        try:
+            m_tok = _PID_TOK_FILE_RE.match(name)
+            if m_tok:
+                owner_pid = int(m_tok.group(1))
+                if owner_pid != my_pid and not _is_local_pid_alive_omp(owner_pid):
+                    if _secure_unlink_file(str(entry)):
+                        cleaned += 1
+                continue
+            m_ov = _PID_OVERLAY_FILE_RE.match(name)
+            if m_ov:
+                owner_pid = int(m_ov.group(1))
+                if owner_pid != my_pid and not _is_local_pid_alive_omp(owner_pid):
+                    if _secure_unlink_file(str(entry)):
+                        cleaned += 1
+                continue
+            if name.startswith("platodoom-SANDCASTLE_VLLM_API_KEY-") and name.endswith(".tok"):
+                st = entry.stat()
+                if (now - float(st.st_mtime)) >= max(0.0, float(legacy_max_age_sec)):
+                    if _secure_unlink_file(str(entry)):
+                        cleaned += 1
+        except OSError:
+            continue
+    return cleaned
 
 
 def _cleanup_registered_overlays() -> None:
@@ -1806,10 +1892,7 @@ def _cleanup_registered_overlays() -> None:
         paths = list(_EPHEMERAL_OVERLAY_PATHS)
         _EPHEMERAL_OVERLAY_PATHS.clear()
     for p in paths:
-        try:
-            os.unlink(p)
-        except OSError:
-            pass
+        _secure_unlink_file(p)
 
 
 atexit.register(_cleanup_registered_overlays)
@@ -1980,13 +2063,17 @@ def _unlink_ephemeral_overlay(overlay_path: Optional[Path]) -> None:
 
 
 def _write_ephemeral_api_key_file(api_key: str) -> Path:
-    """Writes a `0o600` ephemeral token file outside workspace/agent_dir for `omp` `!cat` auth (`ERR-11`).
+    """Writes a `0o600` PID-tagged ephemeral token file outside workspace/agent_dir for `omp` `!cat` auth (`ERR-11`, `ERR-20-06`).
 
-    Filename prefix embeds `SANDCASTLE_VLLM_API_KEY` (zero raw secret in path or `models.yml`).
+    Filename prefix embeds `SANDCASTLE_VLLM_API_KEY` + current PID (zero raw secret in path or `models.yml`).
     """
+    try:
+        sweep_orphaned_ephemeral_token_files()
+    except Exception:
+        pass
     tmp_fh = tempfile.NamedTemporaryFile(
         mode="w",
-        prefix="platodoom-SANDCASTLE_VLLM_API_KEY-",
+        prefix=f"platodoom-SANDCASTLE_VLLM_API_KEY-{os.getpid()}-",
         suffix=".tok",
         delete=False,
         encoding="utf-8",
@@ -2012,16 +2099,7 @@ def _unlink_ephemeral_api_key_file(token_path: Optional[Path]) -> None:
     p_str = str(token_path)
     with _EPHEMERAL_OVERLAY_LOCK:
         _EPHEMERAL_OVERLAY_PATHS.discard(p_str)
-    try:
-        if os.path.isfile(p_str):
-            with open(p_str, "wb") as fh:
-                fh.write(b"\x00" * 32)
-    except OSError:
-        pass
-    try:
-        os.unlink(p_str)
-    except OSError:
-        pass
+    _secure_unlink_file(p_str)
 
 
 def _prepare_omp_api_key_auth(api_key: str) -> Tuple[str, Optional[Path], bool]:
@@ -2074,6 +2152,118 @@ class _StepReasoningAccumulator:
         return "\n\n---\n\n".join(self.steps)
 
 
+_OMP_SANDCASTLE_DISABLED_PROVIDERS: Tuple[str, ...] = (
+    "ollama",
+    "lm-studio",
+    "llama.cpp",
+    "google-antigravity",
+    "google-gemini-cli",
+    "openai-codex",
+    "abliteration",
+    "aiand",
+    "aimlapi",
+    "alibaba-coding-plan",
+    "alibaba-token-plan",
+    "amazon-bedrock",
+    "anthropic",
+    "apple",
+    "azure",
+    "azure-openai-responses",
+    "baseten",
+    "bedrock-mantle",
+    "bifrost",
+    "cerebras",
+    "charm-hyper",
+    "chutes",
+    "cline-pass",
+    "cloudflare-ai-gateway",
+    "cloudflare-workers-ai",
+    "commandcode",
+    "coralbricks",
+    "coreweave",
+    "cursor",
+    "deepinfra",
+    "deepseek",
+    "devin",
+    "factory-droid",
+    "firepass",
+    "fireworks",
+    "fireworks-ai",
+    "github-copilot",
+    "gitlab-duo-agent",
+    "gmi-cloud",
+    "google",
+    "google-vertex",
+    "groq",
+    "helmcode",
+    "huggingface",
+    "inception",
+    "kilo",
+    "kimi-code",
+    "liquid",
+    "litellm",
+    "local",
+    "meta",
+    "minimax",
+    "minimax-cn",
+    "minimax-cn-coding-plan",
+    "minimax-code",
+    "minimax-code-cn",
+    "minimax-coding-plan",
+    "mistral",
+    "modal",
+    "modular",
+    "moonshot",
+    "moonshotai",
+    "muse-code",
+    "nace",
+    "nano-gpt",
+    "nanogpt",
+    "novita",
+    "nvidia",
+    "ollama-cloud",
+    "openai",
+    "opencode",
+    "opencode-go",
+    "opencode-zen",
+    "openrouter",
+    "otari",
+    "qianfan",
+    "qwen-portal",
+    "sakana",
+    "sambanova",
+    "scaleway",
+    "siliconflow",
+    "siliconflow-cn",
+    "singularityapi-dev",
+    "singularityapi-tech",
+    "stepfun",
+    "synthetic",
+    "together",
+    "togetherai",
+    "typesafe",
+    "umans",
+    "umans-ai",
+    "venice",
+    "vercel-ai-gateway",
+    "vllm",
+    "wafer-serverless",
+    "wandb",
+    "web",
+    "xai",
+    "xai-oauth",
+    "xiaomi",
+    "xiaomi-token-plan-ams",
+    "xiaomi-token-plan-cn",
+    "xiaomi-token-plan-sgp",
+    "yolo-auto",
+    "zai",
+    "zenmux",
+    "zhipu-coding-plan",
+    "zhipuai-coding-plan",
+)
+
+
 def _build_omp_overlay_sections(
     *,
     provider_name: str,
@@ -2085,12 +2275,12 @@ def _build_omp_overlay_sections(
     session_approved_tools: Optional[Sequence[str]],
     persistent_rpc: bool,
 ) -> Dict[str, Any]:
-    """Builds shared `omp --config` overlay sections covering `ERR-01`, `ERR-02`, `ERR-03`, and `ERR-09`."""
+    """Builds shared `omp --config` overlay sections covering `ERR-01`, `ERR-02`, `ERR-03`, `ERR-09`, and `ERR-20-05`."""
     overlay_extra: Dict[str, Any] = {}
 
-    # ERR-09: Eliminate 3x/turn local provider ECONNREFUSED probes when targeting sandcastle
+    # ERR-09 & ERR-20-05: Eliminate localhost ECONNREFUSED probes AND 9 MB / 38-provider cache churn on sandcastle
     if provider_name == "sandcastle":
-        overlay_extra["disabledProviders"] = ["ollama", "lm-studio", "llama.cpp"]
+        overlay_extra["disabledProviders"] = list(_OMP_SANDCASTLE_DISABLED_PROVIDERS)
 
     # ERR-03: In one-shot non-persistent turns, force synchronous execution so bg_* jobs are never orphaned
     if not persistent_rpc:
@@ -2636,6 +2826,198 @@ def _wait_proc_safe(proc: Any, timeout: Optional[float] = None) -> int:
         return int(proc.wait())
 
 
+_ALLOW_TOOL_TITLE_RE = re.compile(r"^\s*Allow\s+tool\s*:\s*([A-Za-z0-9_.:-]+)\s*$", re.IGNORECASE)
+_APPROVAL_URL_RE = re.compile(r"https?://[^\s'\"`<>)\]]+", re.IGNORECASE)
+_BROWSER_OP_RE = re.compile(
+    r"\b(?:browser\.(?:open|close|newTab|tabs)|(?:tab|page)\.(?:goto|evaluate|title|click|type|fill|screenshot|close|waitFor|content|text|querySelector|url))\b"
+)
+
+
+def _enrich_omp_approval_request(
+    ev: Mapping[str, Any],
+    pending_tool_calls: Mapping[str, Tuple[str, Any]],
+) -> Tuple[Dict[str, Any], Optional[str], Optional[str], Optional[str]]:
+    """
+    Enriches opaque single-line `Allow tool: <name>` (especially `browser`) approval prompts with
+    target URLs, browser actions, concise eval code excerpt, and a session-approval option (`ERR-20-03C`).
+
+    Returns `(enriched_req, subject_tool_name, orig_approve_once_label, synthetic_session_option_label)`.
+    """
+    enriched: Dict[str, Any] = dict(ev)
+    method = str(ev.get("method") or "")
+    raw_title = str(ev.get("title") or "").strip()
+    first_line = raw_title.splitlines()[0].strip() if raw_title else ""
+    m_tool = _ALLOW_TOOL_TITLE_RE.match(first_line)
+    subject_tool: Optional[str] = m_tool.group(1).strip() if m_tool else None
+
+    raw_options = [str(o) for o in (ev.get("options") or [])]
+    classified = classify_omp_select_options(raw_options)
+    orig_approve_once = classified.get("approve_once")
+    synthetic_session_option: Optional[str] = None
+
+    if method != "select" or not subject_tool:
+        return enriched, subject_tool, orig_approve_once, None
+
+    new_options = list(raw_options)
+    if classified.get("approve_session") is None and orig_approve_once:
+        synthetic_session_option = f"Approve {subject_tool} for this session"
+        deny_opt = classified.get("deny")
+        if deny_opt and deny_opt in new_options:
+            insert_idx = new_options.index(deny_opt)
+            new_options.insert(insert_idx, synthetic_session_option)
+        else:
+            new_options.append(synthetic_session_option)
+        enriched["options"] = new_options
+
+    # Enrich opaque browser (or single-line) prompts using active pending eval/tool call arguments
+    if subject_tool.lower() == "browser" or ("\n" not in raw_title and pending_tool_calls):
+        code_snippets: List[str] = []
+        for p_name, p_args in pending_tool_calls.values():
+            p_low = str(p_name or "").strip().lower()
+            if subject_tool.lower() == "browser" and p_low not in ("eval", "javascript", "js", "python", "browser"):
+                continue
+            if isinstance(p_args, Mapping):
+                for key in ("code", "script", "expression", "command", "url"):
+                    val = p_args.get(key)
+                    if isinstance(val, str) and val.strip():
+                        code_snippets.append(val.strip())
+            elif isinstance(p_args, str) and p_args.strip():
+                code_snippets.append(p_args.strip())
+
+        if code_snippets:
+            joined = "\n".join(code_snippets)
+            urls: List[str] = []
+            for u in _APPROVAL_URL_RE.findall(joined):
+                clean_u = u.rstrip(".,;:")
+                if clean_u and clean_u not in urls:
+                    urls.append(clean_u)
+            ops: List[str] = []
+            for op in _BROWSER_OP_RE.findall(joined):
+                if op not in ops:
+                    ops.append(op)
+            preview = " ".join(code_snippets[-1].split())
+            if len(preview) > 240:
+                preview = preview[:237].rstrip() + "..."
+            detail_lines: List[str] = [raw_title]
+            if urls:
+                detail_lines.append(f"  Target URL(s): {', '.join(urls[:4])}")
+            if ops:
+                detail_lines.append(f"  Action(s): {', '.join(ops[:6])}")
+            if preview:
+                detail_lines.append(f"  Eval preview: {preview}")
+            if len(detail_lines) > 1:
+                enriched["title"] = "\n".join(detail_lines)
+
+    return enriched, subject_tool, orig_approve_once, synthetic_session_option
+
+
+def _extract_eval_subcall_errors(tool_name: str, result: Any) -> List[Dict[str, str]]:
+    """
+    Inspects `omp` tool execution `result["details"]` (`cells[*].statusEvents`, `displayOutputs`,
+    and top-level error flags) to catch failed nested MCP/tool calls inside Python/JS `eval`
+    that otherwise return `isError: false` (`ERR-20-07A`).
+    """
+    if not isinstance(result, Mapping):
+        return []
+    details = result.get("details")
+    if not isinstance(details, Mapping):
+        return []
+
+    found: List[Dict[str, str]] = []
+    seen: set[Tuple[str, str]] = set()
+
+    def _add(op_val: Any, err_val: Any) -> None:
+        op_s = str(op_val or tool_name or "eval_subcall").strip()
+        err_s = str(err_val or "subcall failed").strip()
+        key = (op_s, err_s)
+        if key not in seen:
+            seen.add(key)
+            found.append({"op": op_s, "error": err_s})
+
+    def _scan_items(items: Any, default_op: str) -> None:
+        if not isinstance(items, list):
+            return
+        for item in items:
+            if not isinstance(item, Mapping):
+                continue
+            if item.get("hasError") is True or item.get("isError") is True:
+                op = item.get("op") or item.get("tool") or item.get("name") or default_op
+                err = item.get("error") or item.get("message") or item.get("text") or "nested eval call failed"
+                _add(op, err)
+
+    cells = details.get("cells")
+    if isinstance(cells, list):
+        for cell in cells:
+            if not isinstance(cell, Mapping):
+                continue
+            before_cnt = len(found)
+            _scan_items(cell.get("statusEvents"), "eval_status_event")
+            _scan_items(cell.get("displayOutputs"), "eval_display_output")
+            exit_code = cell.get("exitCode")
+            if len(found) == before_cnt and (
+                cell.get("hasError") is True
+                or cell.get("isError") is True
+                or (isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0)
+            ):
+                _add(
+                    "eval_cell",
+                    cell.get("error")
+                    or cell.get("stderr")
+                    or f"eval cell exited with code {exit_code}",
+                )
+
+    _scan_items(details.get("statusEvents"), "eval_status_event")
+    _scan_items(details.get("displayOutputs"), "eval_display_output")
+
+    if not found and (details.get("hasError") is True or details.get("isError") is True):
+        _add(
+            details.get("op") or tool_name or "eval",
+            details.get("error") or details.get("message") or "nested eval failure",
+        )
+
+    return found
+
+
+def _reap_process_group_orphans(pgid: Optional[int], *, grace_sec: float = 0.5) -> bool:
+    """
+    Ensures zero grandchild MCP/helper processes remain alive inside `pgid` after `omp` exits (`ERR-20-02`).
+    Returns True if any surviving process group members were signaled/reaped.
+    """
+    if os.name != "posix" or not hasattr(os, "killpg") or not isinstance(pgid, int) or pgid <= 1:
+        return False
+    try:
+        if pgid == os.getpgrp():
+            return False
+    except OSError:
+        return False
+
+    try:
+        os.killpg(pgid, 0)
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
+
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except OSError:
+        return False
+
+    deadline = time.monotonic() + max(0.05, float(grace_sec))
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return True
+        time.sleep(0.03)
+
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except OSError:
+        pass
+    return True
+
+
 def _terminate_process_tree(proc: Any, *, grace_sec: float = 2.0, started_new_session: bool = False) -> int:
     """Deterministically terminates `proc` (and its process group when isolated) within `<= grace_sec + 1.0s`."""
     poll_fn = getattr(proc, "poll", None)
@@ -2711,12 +3093,56 @@ def _discover_latest_omp_session_id(session_dir: Optional[Path | str]) -> Option
     return None
 
 
-def _sanitize_omp_session_jsonl_after_cancel(session_dir: Optional[Path | str]) -> Optional[Path]:
+def _extract_jsonl_entry_user_text(entry: Mapping[str, Any]) -> str:
+    msg = entry.get("message")
+    if not isinstance(msg, Mapping):
+        return ""
+    content = msg.get("content")
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts = [
+            str(b.get("text") or "")
+            for b in content
+            if isinstance(b, Mapping) and b.get("type") == "text" and isinstance(b.get("text"), str)
+        ]
+        return "\n".join(parts).strip()
+    return ""
+
+
+def _is_completed_final_assistant_entry(entry: Mapping[str, Any]) -> bool:
+    if str(entry.get("type") or "") != "message":
+        return False
+    msg = entry.get("message")
+    if not isinstance(msg, Mapping) or str(msg.get("role") or "") != "assistant":
+        return False
+    stop_reason = str(msg.get("stopReason") or "").strip().lower()
+    if stop_reason != "stop":
+        return False
+    if msg.get("tool_calls"):
+        return False
+    content = msg.get("content")
+    if isinstance(content, list):
+        for block in content:
+            if isinstance(block, Mapping) and block.get("type") in ("toolCall", "tool_call"):
+                return False
+    txt, _ = _extract_assistant_text_and_thinking(msg)
+    return bool(txt.strip())
+
+
+def _sanitize_omp_session_jsonl_after_cancel(
+    session_dir: Optional[Path | str],
+    *,
+    cancelled_prompt: Optional[str] = None,
+    prune_aborted_turn: bool = True,
+) -> Optional[Path]:
     """
-    Repairs the newest `omp` session `.jsonl` under `session_dir` after mid-turn cancellation:
-    - strips any truncated/malformed trailing JSON lines left by SIGKILL, and
-    - appends synthetic cancelled `toolResult` frames for any assistant `toolCall` IDs lacking a
-      matching `toolResult` so `--continue` on the next turn never fails OpenAI/Jinja validation.
+    Repairs the newest `omp` session `.jsonl` under `session_dir` after mid-turn cancellation (`ERR-20-04`):
+    - strips any truncated/malformed trailing JSON lines left by SIGKILL,
+    - rolls back the trailing aborted user turn (`parsed_entries[:last_user_idx]`) when `prune_aborted_turn=True`
+      so `--continue` on the next turn never replays the cancelled prompt, and
+    - appends synthetic cancelled `toolResult` frames for any remaining assistant `toolCall` IDs lacking a
+      matching `toolResult` so `--continue` never fails OpenAI/Jinja validation.
     """
     if not session_dir:
         return None
@@ -2761,6 +3187,29 @@ def _sanitize_omp_session_jsonl_after_cancel(session_dir: Optional[Path | str]) 
 
     if not parsed_entries:
         return None
+
+    pruned_aborted = False
+    if prune_aborted_turn:
+        last_user_idx: Optional[int] = None
+        for idx, entry in enumerate(parsed_entries):
+            if str(entry.get("type") or "") != "message":
+                continue
+            msg = entry.get("message")
+            if isinstance(msg, Mapping) and str(msg.get("role") or "") == "user":
+                last_user_idx = idx
+        if last_user_idx is not None:
+            trailing = parsed_entries[last_user_idx + 1 :]
+            has_completed_reply = any(_is_completed_final_assistant_entry(e) for e in trailing)
+            prompt_matches = False
+            if cancelled_prompt is not None and str(cancelled_prompt).strip():
+                cand_txt = _extract_jsonl_entry_user_text(parsed_entries[last_user_idx])
+                cp_clean = str(cancelled_prompt).strip()
+                if cand_txt and (cand_txt == cp_clean or cp_clean in cand_txt or cand_txt in cp_clean):
+                    prompt_matches = True
+            if (not has_completed_reply) or prompt_matches:
+                parsed_entries = parsed_entries[:last_user_idx]
+                valid_raw_lines = valid_raw_lines[:last_user_idx]
+                pruned_aborted = True
 
     last_entry_id: Optional[str] = None
     pending_tool_calls: Dict[str, str] = {}
@@ -2822,7 +3271,7 @@ def _sanitize_omp_session_jsonl_after_cancel(session_dir: Optional[Path | str]) 
             last_entry_id = synth_id
             appended_any = True
 
-    if stripped_corrupt or appended_any:
+    if stripped_corrupt or pruned_aborted or appended_any:
         tmp_fd, tmp_name = tempfile.mkstemp(
             prefix=f".{target_fp.name}.",
             suffix=".tmp",
@@ -2830,7 +3279,8 @@ def _sanitize_omp_session_jsonl_after_cancel(session_dir: Optional[Path | str]) 
         )
         try:
             with os.fdopen(tmp_fd, "w", encoding="utf-8") as tf:
-                tf.write("\n".join(valid_raw_lines) + "\n")
+                if valid_raw_lines:
+                    tf.write("\n".join(valid_raw_lines) + "\n")
                 tf.flush()
                 os.fsync(tf.fileno())
             try:
@@ -2859,6 +3309,35 @@ def _close_all_active_omp_rpc_sessions() -> None:
             pass
 
 
+def cleanup_ephemeral_runtime_artifacts() -> None:
+    """
+    Unified signal/exit teardown hook (`ERR-20-02`, `ERR-20-06`):
+    terminates tracked active one-shot `omp` subprocess trees + PGID orphans,
+    closes active persistent `OmpRpcSession` workers, and NUL-wipes/unlinks all registered
+    ephemeral `.tok` and overlay `.yml` files.
+    """
+    with _ACTIVE_OMP_SUBPROCS_LOCK:
+        tracked = list(_ACTIVE_OMP_SUBPROCS)
+        _ACTIVE_OMP_SUBPROCS.clear()
+    for proc, started_ns in tracked:
+        pid = getattr(proc, "pid", None)
+        try:
+            _terminate_process_tree(proc, grace_sec=0.3, started_new_session=started_ns)
+        except Exception:
+            pass
+        if started_ns:
+            try:
+                _reap_process_group_orphans(pid, grace_sec=0.3)
+            except Exception:
+                pass
+    for sess in list(_ACTIVE_OMP_RPC_SESSIONS):
+        try:
+            sess.close(grace_sec=0.3)
+        except Exception:
+            pass
+    _cleanup_registered_overlays()
+
+
 atexit.register(_close_all_active_omp_rpc_sessions)
 
 
@@ -2874,23 +3353,55 @@ def _process_omp_tool_execution_end(
     is_cancelled: bool,
     event_callback: Optional[Callable[[Dict[str, Any]], None]],
     step_index: int,
-) -> None:
+    consecutive_non_interactive_denials: Optional[List[int]] = None,
+) -> Optional[str]:
     t_call_id = str(ev.get("toolCallId") or "")
     started_name, started_args = pending_tool_calls.pop(t_call_id, (None, None))
     t_name = str(ev.get("toolName") or started_name or "tool")
     t_out = _format_tool_result_text(ev.get("result"))
     is_err = bool(ev.get("isError", False))
-    if is_err and (
-        bool(_NO_INTERACTIVE_UI_APPROVAL_RE.search(t_out))
-        or (eff_approval_handler is None and not auto_approve and "denied by user" in t_out.lower())
-    ):
+
+    # ERR-20-07A: Surface failed nested MCP/tool calls inside Python/JS eval `result.details`
+    eval_subcall_errors = _extract_eval_subcall_errors(t_name, ev.get("result"))
+    eval_masked_cat: Optional[str] = None
+    if eval_subcall_errors:
+        is_err = True
+        has_mcp_err = any(
+            "mcp" in str(item.get("op") or "").lower() or "mcp" in str(item.get("error") or "").lower()
+            for item in eval_subcall_errors
+        )
+        eval_masked_cat = "eval_mcp_error" if has_mcp_err else "eval_subcall_error"
+        summary_parts = [f"{item['op']}: {item['error']}" for item in eval_subcall_errors[:4]]
+        err_banner = "[platodoom error] Nested eval tool call(s) failed: " + " | ".join(summary_parts)
+        t_out = f"{t_out}\n{err_banner}".strip() if t_out else err_banner
+
+    is_non_interactive_denial = bool(
+        is_err
+        and (
+            bool(_NO_INTERACTIVE_UI_APPROVAL_RE.search(t_out))
+            or (eff_approval_handler is None and not auto_approve and "denied by user" in t_out.lower())
+        )
+    )
+    if is_non_interactive_denial:
         t_out = (
             f"{t_out}\n[platodoom] Non-interactive stdin cannot prompt for tool approval. "
             "Re-run with `--yolo` (`--access full-access`) or in an interactive terminal."
         )
+        if consecutive_non_interactive_denials is not None:
+            consecutive_non_interactive_denials[0] += 1
+    elif consecutive_non_interactive_denials is not None:
+        consecutive_non_interactive_denials[0] = 0
 
     masked_hit = _detect_masked_error_safe(t_name, started_args, t_out, is_err)
-    err_cat: Optional[str] = masked_hit[0] if masked_hit is not None else None
+    effective_masked_error = bool(masked_hit is not None or eval_subcall_errors)
+    effective_masked_cat: Optional[str] = (
+        masked_hit[0] if masked_hit is not None else eval_masked_cat
+    )
+    # ERR-20-07B: Promote masked tool failures to explicit `is_error = True`
+    if masked_hit is not None:
+        is_err = True
+
+    err_cat: Optional[str] = effective_masked_cat
     if is_err and err_cat is None:
         cat_probe = _detect_masked_error_safe(t_name, started_args, t_out, False)
         if cat_probe is not None:
@@ -2915,9 +3426,12 @@ def _process_omp_tool_execution_end(
         ):
             te["output"] = t_out
             te["is_error"] = is_err
-            if masked_hit is not None:
+            if effective_masked_error:
                 te["masked_error"] = True
-                te["masked_error_category"] = masked_hit[0]
+                if effective_masked_cat:
+                    te["masked_error_category"] = effective_masked_cat
+            if eval_subcall_errors:
+                te["failed_subcalls"] = list(eval_subcall_errors)
             if retry_loop_warning:
                 te["retry_loop_warning"] = True
             break
@@ -2930,9 +3444,12 @@ def _process_omp_tool_execution_end(
             "output": t_out,
             "is_error": is_err,
         }
-        if masked_hit is not None:
+        if effective_masked_error:
             cb_payload["masked_error"] = True
-            cb_payload["masked_error_category"] = masked_hit[0]
+            if effective_masked_cat:
+                cb_payload["masked_error_category"] = effective_masked_cat
+        if eval_subcall_errors:
+            cb_payload["failed_subcalls"] = list(eval_subcall_errors)
         if retry_loop_warning:
             cb_payload["retry_loop_warning"] = True
             cb_payload["telemetry_note"] = (
@@ -2940,6 +3457,10 @@ def _process_omp_tool_execution_end(
                 "external blocks detected; consider failing fast instead of retrying."
             )
         event_callback(cb_payload)
+
+    if consecutive_non_interactive_denials is not None and consecutive_non_interactive_denials[0] >= 2:
+        return "non_interactive_approval_loop"
+    return None
 
 
 class OmpRpcSession:
@@ -2958,10 +3479,16 @@ class OmpRpcSession:
         self._proc: Optional[subprocess.Popen[str]] = None
         self._fingerprint: Optional[Tuple[Any, ...]] = None
         self._approved_tools_known_by_worker: Set[str] = set()
+        self._client_session_approved_tools: Set[str] = set()
+        self._closing_or_aborting: bool = False
         self._stdout_thread: Optional[threading.Thread] = None
         self._stderr_thread: Optional[threading.Thread] = None
         self._stderr_ring: deque[str] = deque(maxlen=200)
         self._ready_event = threading.Event()
+        self._mcp_expected_prefixes: Set[str] = set()
+        self._mcp_mounted_prefixes: Set[str] = set()
+        self._mcp_last_mount_at: float = 0.0
+        self._mcp_discovery_done_event = threading.Event()
         self._active_turn_queue: Optional[queue.Queue[Optional[Dict[str, Any]]]] = None
         self._idle_async_notifications: deque[Dict[str, Any]] = deque(maxlen=32)
         self._overlay_path: Optional[Path] = None
@@ -3008,6 +3535,7 @@ class OmpRpcSession:
             str(params.get("append_system_prompt") or ""),
             tuple(params.get("mcp_servers") or ()),
             tuple(params.get("mcp_pinned_tools") or ()),
+            bool(params.get("has_approval_handler", True)),
         )
 
     def _send_rpc_frame(self, payload_obj: Mapping[str, Any]) -> bool:
@@ -3050,9 +3578,23 @@ class OmpRpcSession:
                     self._ready_event.set()
                 elif ev_type == "session" and ev.get("id"):
                     self._omp_session_id = str(ev["id"])
+                elif ev_type == "notice":
+                    notice_msg = str(ev.get("message") or "")
+                    if "xd://: mounted mcp__" in notice_msg:
+                        low_notice = notice_msg.lower()
+                        with self._state_lock:
+                            self._mcp_last_mount_at = time.monotonic()
+                            for pref in self._mcp_expected_prefixes:
+                                if f"mcp__{pref}_" in low_notice:
+                                    self._mcp_mounted_prefixes.add(pref)
+                            if self._mcp_expected_prefixes and self._mcp_expected_prefixes.issubset(
+                                self._mcp_mounted_prefixes
+                            ):
+                                self._mcp_discovery_done_event.set()
 
                 with self._state_lock:
                     q = self._active_turn_queue
+                    closing_or_aborting = self._closing_or_aborting
                 if q is not None:
                     q.put(ev)
                 else:
@@ -3064,22 +3606,28 @@ class OmpRpcSession:
                             self._send_rpc_frame(
                                 {"type": "extension_ui_response", "id": req_id, "cancelled": True}
                             )
-                    elif ev_type == "agent_end":
+                    elif ev_type == "agent_end" and not closing_or_aborting:
+                        if ev.get("aborted") is True or ev.get("cancelled") is True:
+                            continue
                         msg_texts: List[str] = []
                         for m in ev.get("messages") or []:
                             if isinstance(m, Mapping) and m.get("role") == "assistant":
+                                sr = str(m.get("stopReason") or "").strip().lower()
+                                if sr in ("aborted", "cancelled", "error"):
+                                    continue
                                 jt, _ = _extract_assistant_text_and_thinking(m)
                                 if jt:
                                     msg_texts.append(jt)
                         if msg_texts:
                             with self._state_lock:
-                                self._idle_async_notifications.append(
-                                    {
-                                        "type": "async_wakeup",
-                                        "timestamp": datetime.now(timezone.utc).isoformat(),
-                                        "text": "\n".join(msg_texts).strip(),
-                                    }
-                                )
+                                if not self._closing_or_aborting:
+                                    self._idle_async_notifications.append(
+                                        {
+                                            "type": "async_wakeup",
+                                            "timestamp": datetime.now(timezone.utc).isoformat(),
+                                            "text": "\n".join(msg_texts).strip(),
+                                        }
+                                    )
         except OSError:
             pass
         finally:
@@ -3099,19 +3647,24 @@ class OmpRpcSession:
             pass
 
     def _close_locked(self, *, grace_sec: float = 1.5) -> None:
-        proc = self._proc
-        stdout_t = self._stdout_thread
-        stderr_t = self._stderr_thread
-        overlay_p = self._overlay_path
-        api_key_p = self._api_key_file
-        temp_agent_d = self._temp_isolated_agent_dir
-        started_ns = self._started_new_session
+        with self._state_lock:
+            self._closing_or_aborting = True
+            proc = self._proc
+            worker_pid = self._worker_pid or (proc.pid if proc is not None else None)
+            stdout_t = self._stdout_thread
+            stderr_t = self._stderr_thread
+            overlay_p = self._overlay_path
+            api_key_p = self._api_key_file
+            temp_agent_d = self._temp_isolated_agent_dir
+            started_ns = self._started_new_session
 
         self._close_stdin_safe()
         with self._state_lock:
             self._proc = None
             self._fingerprint = None
             self._approved_tools_known_by_worker.clear()
+            self._client_session_approved_tools.clear()
+            self._idle_async_notifications.clear()
             self._stdout_thread = None
             self._stderr_thread = None
             self._active_turn_queue = None
@@ -3120,6 +3673,10 @@ class OmpRpcSession:
             self._temp_isolated_agent_dir = None
             self._worker_pid = None
             self._ready_event.clear()
+            self._mcp_expected_prefixes.clear()
+            self._mcp_mounted_prefixes.clear()
+            self._mcp_last_mount_at = 0.0
+            self._mcp_discovery_done_event.clear()
 
         if proc is not None:
             try:
@@ -3133,6 +3690,8 @@ class OmpRpcSession:
                     _terminate_process_tree(proc, grace_sec=0.25, started_new_session=started_ns)
                 except Exception:
                     pass
+        if started_ns and worker_pid:
+            _reap_process_group_orphans(worker_pid, grace_sec=0.5)
 
         if stdout_t is not None and stdout_t.is_alive() and stdout_t is not threading.current_thread():
             stdout_t.join(timeout=0.5)
@@ -3442,6 +4001,7 @@ class OmpRpcSession:
                 "append_system_prompt": combined_addendum,
                 "mcp_servers": mcp_allowlist["servers"],
                 "mcp_pinned_tools": mcp_allowlist["pinned_tools"],
+                "has_approval_handler": bool(eff_approval_handler is not None and not auto_approve),
             }
         )
 
@@ -3501,6 +4061,7 @@ class OmpRpcSession:
             attempt_env.setdefault("PI_OPENAI_STREAM_IDLE_TIMEOUT_MS", "0")
             attempt_env.setdefault("PI_STREAM_FIRST_EVENT_TIMEOUT_MS", "0")
             attempt_env.setdefault("PI_STREAM_IDLE_TIMEOUT_MS", "0")
+            attempt_env.setdefault("PI_SHELL_PREFIX", "set -o pipefail;")
 
             want_host_mcp_bridge = bool(not disable_mcp and (not eff_no_extensions or mcp_allowlist["servers"]))
             if want_host_mcp_bridge and is_global_agent_dir and agent_dir is None:
@@ -3521,12 +4082,14 @@ class OmpRpcSession:
                 api_key_expr=api_key_expr,
             )
 
+            use_rpc_ui = bool(eff_approval_handler is not None and not auto_approve)
             eff_startup_ms = _resolve_mcp_startup_timeout_ms(
                 config=config,
                 base_env=base_env if base_env is not None else os.environ,
-                default_ms=3000,
+                default_ms=2500 if use_rpc_ui else 4000,
             )
             has_browser_mcp = False
+            bridged_server_names: List[str] = []
             startup_ms = eff_startup_ms
             if disable_mcp or not want_host_mcp_bridge:
                 if not is_global_agent_dir:
@@ -3559,6 +4122,7 @@ class OmpRpcSession:
                 startup_ms = max(eff_startup_ms, 5000) if mcp_allowlist["pinned_tools"] else eff_startup_ms
                 attempt_env["OMP_MCP_STARTUP_TIMEOUT_MS"] = str(startup_ms)
                 has_browser_mcp = bool(bridged_info.get("has_browser_mcp"))
+                bridged_server_names = [str(s) for s in (bridged_info.get("server_names") or []) if str(s).strip()]
 
             overlay_extra = _build_omp_overlay_sections(
                 provider_name=provider_name,
@@ -3578,7 +4142,8 @@ class OmpRpcSession:
             cmd: List[str] = [
                 omp_bin,
                 "--mode",
-                "rpc-ui",
+                "rpc-ui" if use_rpc_ui else "rpc",
+                *([] if use_rpc_ui else ["--no-ui"]),
                 "--model",
                 qualified_model,
                 "--cwd",
@@ -3641,14 +4206,24 @@ class OmpRpcSession:
             proc = subprocess.Popen(cmd, **popen_kwargs)
 
             with self._state_lock:
+                self._closing_or_aborting = False
                 self._proc = proc
                 self._fingerprint = fp
                 self._approved_tools_known_by_worker = set(current_approved_set)
+                self._client_session_approved_tools = {t.lower() for t in current_approved_set}
                 self._overlay_path = overlay_path
                 self._api_key_file = tok_file
                 self._temp_isolated_agent_dir = temp_isolated_agent_dir
                 self._worker_pid = proc.pid
                 self._ready_event.clear()
+                self._mcp_expected_prefixes = {
+                    re.sub(r"[^a-z0-9]+", "_", s.lower()).strip("_")
+                    for s in bridged_server_names
+                    if s
+                }
+                self._mcp_mounted_prefixes.clear()
+                self._mcp_last_mount_at = 0.0
+                self._mcp_discovery_done_event.clear()
                 self._stderr_ring.clear()
 
             stdout_t = threading.Thread(
@@ -3713,6 +4288,22 @@ class OmpRpcSession:
                     "rpc_worker_reused": False,
                     "rpc_worker_pid": None,
                 }
+
+            # In rpc-ui mode (hasUI=true), omp emits `ready` while background `rn` runs
+            # `discoverAndConnect(startupTimeoutMs)` followed by `waitForStartup(KJe=1500ms)`.
+            # On `prompt`, omp awaits `rn` for `KJe=1500ms`, so sending `prompt` either once
+            # all expected bridged servers mount (`_mcp_discovery_done_event`) OR once
+            # `startupTimeoutMs + 0.35s` has elapsed guarantees `rn` settles within `KJe`
+            # (`0` `Turn started before MCP discovery finished` races, `ERR-20-05`).
+            if use_rpc_ui and bridged_server_names:
+                mcp_wait_cap = min(max((float(startup_ms) / 1000.0) + 0.35, 1.5), 5.5)
+                mcp_deadline = time.monotonic() + mcp_wait_cap
+                while not self._mcp_discovery_done_event.is_set():
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
+                    if proc.poll() is not None or time.monotonic() >= mcp_deadline:
+                        break
+                    self._mcp_discovery_done_event.wait(timeout=0.05)
         else:
             rpc_worker_reused = True
 
@@ -3735,7 +4326,11 @@ class OmpRpcSession:
         stream_error_msg: Optional[str] = None
         non_json_stdout: List[str] = []
         newly_approved_session_tools: List[str] = []
+        runtime_session_approved_tools: Set[str] = {
+            t.lower() for t in current_approved_set
+        } | set(self._client_session_approved_tools)
         consecutive_rate_limit_hits = [0]
+        consecutive_non_interactive_denials = [0]
         cancelled_by_user = False
         cancelled_by_signal = False
         cancel_reason: Optional[str] = None
@@ -3802,9 +4397,22 @@ class OmpRpcSession:
                         method = str(ev.get("method") or "")
                         if method in _NON_BLOCKING_RPC_UI_METHODS or not req_id:
                             continue
+                        enriched_ev, subject_tool, orig_approve_once, synthetic_session_opt = (
+                            _enrich_omp_approval_request(ev, pending_tool_calls)
+                        )
+                        if (
+                            method == "select"
+                            and subject_tool
+                            and subject_tool.lower() in runtime_session_approved_tools
+                            and orig_approve_once
+                        ):
+                            self._send_rpc_frame(
+                                {"type": "extension_ui_response", "id": req_id, "value": orig_approve_once}
+                            )
+                            continue
                         if method in ("select", "confirm") and eff_approval_handler is not None:
                             try:
-                                decision = eff_approval_handler(ev)
+                                decision = eff_approval_handler(enriched_ev)
                             except KeyboardInterrupt:
                                 cancelled_by_user = True
                                 cancel_reason = "ctrl_c"
@@ -3831,10 +4439,20 @@ class OmpRpcSession:
                                     rpc_resp["cancelled"] = True
                                 elif "value" in decision and decision["value"] is not None:
                                     chosen_val = str(decision["value"])
-                                    rpc_resp["value"] = chosen_val
                                     granted_tool = extract_session_approved_tool_from_option(chosen_val)
-                                    if granted_tool and granted_tool not in newly_approved_session_tools:
-                                        newly_approved_session_tools.append(granted_tool)
+                                    if granted_tool:
+                                        if granted_tool not in newly_approved_session_tools:
+                                            newly_approved_session_tools.append(granted_tool)
+                                        runtime_session_approved_tools.add(granted_tool.lower())
+                                        self._client_session_approved_tools.add(granted_tool.lower())
+                                    if (
+                                        synthetic_session_opt is not None
+                                        and chosen_val == synthetic_session_opt
+                                        and orig_approve_once
+                                    ):
+                                        rpc_resp["value"] = orig_approve_once
+                                    else:
+                                        rpc_resp["value"] = chosen_val
                                 else:
                                     rpc_resp["cancelled"] = True
                             else:
@@ -3959,7 +4577,7 @@ class OmpRpcSession:
                                     }
                                 )
                     elif ev_type == "tool_execution_end":
-                        _process_omp_tool_execution_end(
+                        loop_guard = _process_omp_tool_execution_end(
                             ev,
                             pending_tool_calls=pending_tool_calls,
                             tool_events=tool_events,
@@ -3970,7 +4588,15 @@ class OmpRpcSession:
                             is_cancelled=_is_cancelled(),
                             event_callback=event_callback,
                             step_index=step_index,
+                            consecutive_non_interactive_denials=consecutive_non_interactive_denials,
                         )
+                        if loop_guard == "non_interactive_approval_loop":
+                            stream_error_msg = (
+                                "Tool requires approval but no interactive UI available; "
+                                "halting repeated non-interactive retries. Re-run with `--yolo` or in an interactive terminal."
+                            )
+                            worker_crashed = True
+                            break
                     elif ev_type in ("message_end", "turn_end"):
                         reasoning_acc.flush_step()
                         msg = ev.get("message") or {}
@@ -4015,7 +4641,15 @@ class OmpRpcSession:
             cancelled_by_user = True
             cancel_reason = "ctrl_c"
         finally:
+            _abort_flag = bool(
+                cancelled_by_user
+                or cancelled_by_signal
+                or worker_crashed
+                or (cancel_event is not None and cancel_event.is_set())
+            )
             with self._state_lock:
+                if _abort_flag:
+                    self._closing_or_aborting = True
                 self._active_turn_queue = None
 
         if cancel_event is not None and cancel_event.is_set() and not cancelled_by_user:
@@ -4024,10 +4658,12 @@ class OmpRpcSession:
                 cancel_reason = str(getattr(cancel_event, "cancel_reason", None) or "esc")
 
         if cancelled_by_user or cancelled_by_signal or worker_crashed:
+            with self._state_lock:
+                self._closing_or_aborting = True
             self._send_rpc_frame({"id": f"abort-{rpc_prompt_req_id}", "type": "abort"})
             self._close_locked(grace_sec=0.3)
             if (cancelled_by_user or cancelled_by_signal) and session_dir is not None and not no_session:
-                _sanitize_omp_session_jsonl_after_cancel(session_dir)
+                _sanitize_omp_session_jsonl_after_cancel(session_dir, cancelled_prompt=eff_prompt)
         else:
             self._approved_tools_known_by_worker.update(newly_approved_session_tools)
 
@@ -4079,7 +4715,7 @@ class OmpRpcSession:
             }
 
         empty_without_tools = not final_text.strip() and not tool_events
-        failed = worker_crashed or bool(stream_error_msg) or (not rpc_completed and empty_without_tools)
+        failed = worker_crashed or bool(stream_error_msg) or empty_without_tools
         if failed:
             diag_parts = []
             if stream_error_msg:
@@ -4089,6 +4725,8 @@ class OmpRpcSession:
                 diag_parts.append(stderr_tail)
             if non_json_stdout:
                 diag_parts.append("stdout: " + " | ".join(non_json_stdout[-5:]))
+            if not diag_parts and empty_without_tools:
+                diag_parts.append("Persistent omp RPC turn completed with empty assistant response and no tool calls")
             err_msg = " | ".join(diag_parts) if diag_parts else "Persistent omp RPC turn failed"
             return {
                 "ok": False,
@@ -4569,6 +5207,7 @@ def run_omp_turn(
         attempt_env.setdefault("PI_OPENAI_STREAM_IDLE_TIMEOUT_MS", "0")
         attempt_env.setdefault("PI_STREAM_FIRST_EVENT_TIMEOUT_MS", "0")
         attempt_env.setdefault("PI_STREAM_IDLE_TIMEOUT_MS", "0")
+        attempt_env.setdefault("PI_SHELL_PREFIX", "set -o pipefail;")
 
         overlay_path: Optional[Path] = None
         done_event = threading.Event()
@@ -4622,7 +5261,7 @@ def run_omp_turn(
             eff_startup_ms = _resolve_mcp_startup_timeout_ms(
                 config=config,
                 base_env=base_env if base_env is not None else os.environ,
-                default_ms=3000 if persistent_rpc else 1500,
+                default_ms=5000 if persistent_rpc else 4000,
             )
             has_browser_mcp = False
             startup_ms = eff_startup_ms
@@ -4682,10 +5321,12 @@ def run_omp_turn(
                 extra_sections=overlay_extra or None,
             )
             if attempt_use_rpc:
+                use_oneshot_rpc_ui = bool(eff_approval_handler is not None and not auto_approve)
                 cmd: List[str] = [
                     omp_bin,
                     "--mode",
-                    "rpc-ui",
+                    "rpc-ui" if use_oneshot_rpc_ui else "rpc",
+                    *([] if use_oneshot_rpc_ui else ["--no-ui"]),
                     "--model",
                     qualified_model,
                     "--cwd",
@@ -4790,6 +5431,8 @@ def run_omp_turn(
             if started_new_session:
                 popen_kwargs["start_new_session"] = True
             proc = subprocess.Popen(cmd, **popen_kwargs)
+            with _ACTIVE_OMP_SUBPROCS_LOCK:
+                _ACTIVE_OMP_SUBPROCS.add((proc, started_new_session))
 
             stdin_lock = threading.Lock()
             rpc_prompt_req_id = f"prompt-{uuid.uuid4().hex[:8]}"
@@ -4873,49 +5516,51 @@ def run_omp_turn(
             pending_tool_calls: Dict[str, Tuple[str, Any]] = {}
             files_modified: List[str] = []
             consecutive_rate_limit_hits = [0]
+            consecutive_non_interactive_denials = [0]
+            runtime_session_approved_tools: Set[str] = {
+                str(t).strip().lower() for t in (session_approved_tools or ()) if str(t).strip()
+            }
             stream_error_msg: Optional[str] = None
             non_json_stdout: List[str] = []
             rpc_completed = False
+            agent_end_seen_at: Optional[float] = None
 
             assert proc.stdout is not None
-            stdout_fd: Optional[int] = None
-            try:
-                cand_fd = proc.stdout.fileno()
-                if isinstance(cand_fd, int) and cand_fd >= 0:
-                    stdout_fd = cand_fd
-            except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
-                stdout_fd = None
+            stdout_queue: queue.Queue[Optional[str]] = queue.Queue()
 
-            def _iter_stdout_lines():
+            def _drain_stdout() -> None:
+                try:
+                    assert proc.stdout is not None
+                    for ln in proc.stdout:
+                        stdout_queue.put(ln)
+                except OSError:
+                    pass
+                finally:
+                    stdout_queue.put(None)
+
+            stdout_thread = threading.Thread(target=_drain_stdout, daemon=True)
+            stdout_thread.start()
+
+            try:
                 while True:
-                    if cancel_event is not None and cancel_event.is_set():
-                        return
-                    if stdout_fd is not None:
-                        try:
-                            ready, _, _ = select.select([stdout_fd], [], [], 0.03)
-                        except (OSError, ValueError):
-                            return
-                        if not ready:
-                            poll_fn = getattr(proc, "poll", None)
-                            if callable(poll_fn) and poll_fn() is not None:
-                                # Process already exited; drain remaining buffered bytes once
-                                line_tail = proc.stdout.readline()
-                                if line_tail:
-                                    yield line_tail
-                                    continue
-                                return
-                            continue
-                    raw_ln = proc.stdout.readline()
-                    if not raw_ln:
-                        return
-                    yield raw_ln
-
-            try:
-                for raw_line in _iter_stdout_lines():
                     if cancel_event is not None and cancel_event.is_set():
                         cancelled_by_signal = True
                         if cancel_reason is None:
                             cancel_reason = str(getattr(cancel_event, "cancel_reason", None) or "esc")
+                        break
+                    try:
+                        raw_line = stdout_queue.get(timeout=0.03)
+                    except queue.Empty:
+                        if (
+                            attempt_use_rpc
+                            and agent_end_seen_at is not None
+                            and (time.monotonic() - agent_end_seen_at) >= 2.0
+                        ):
+                            rpc_completed = True
+                            _close_stdin_safe()
+                            break
+                        continue
+                    if raw_line is None:
                         break
                     line = raw_line.strip()
                     if not line:
@@ -4957,9 +5602,22 @@ def run_omp_turn(
                             continue
                         if not req_id:
                             continue
+                        enriched_ev, subject_tool, orig_approve_once, synthetic_session_opt = (
+                            _enrich_omp_approval_request(ev, pending_tool_calls)
+                        )
+                        if (
+                            method == "select"
+                            and subject_tool
+                            and subject_tool.lower() in runtime_session_approved_tools
+                            and orig_approve_once
+                        ):
+                            _send_rpc_frame(
+                                {"type": "extension_ui_response", "id": req_id, "value": orig_approve_once}
+                            )
+                            continue
                         if method in ("select", "confirm") and eff_approval_handler is not None:
                             try:
-                                decision = eff_approval_handler(ev)
+                                decision = eff_approval_handler(enriched_ev)
                             except KeyboardInterrupt:
                                 cancelled_by_user = True
                                 cancel_reason = "ctrl_c"
@@ -5000,10 +5658,19 @@ def run_omp_turn(
                                     rpc_resp["cancelled"] = True
                                 elif "value" in decision and decision["value"] is not None:
                                     chosen_val = str(decision["value"])
-                                    rpc_resp["value"] = chosen_val
                                     granted_tool = extract_session_approved_tool_from_option(chosen_val)
-                                    if granted_tool and granted_tool not in newly_approved_session_tools:
-                                        newly_approved_session_tools.append(granted_tool)
+                                    if granted_tool:
+                                        if granted_tool not in newly_approved_session_tools:
+                                            newly_approved_session_tools.append(granted_tool)
+                                        runtime_session_approved_tools.add(granted_tool.lower())
+                                    if (
+                                        synthetic_session_opt is not None
+                                        and chosen_val == synthetic_session_opt
+                                        and orig_approve_once
+                                    ):
+                                        rpc_resp["value"] = orig_approve_once
+                                    else:
+                                        rpc_resp["value"] = chosen_val
                                 else:
                                     rpc_resp["cancelled"] = True
                             else:
@@ -5133,7 +5800,7 @@ def run_omp_turn(
                                     }
                                 )
                     elif ev_type == "tool_execution_end":
-                        _process_omp_tool_execution_end(
+                        loop_guard = _process_omp_tool_execution_end(
                             ev,
                             pending_tool_calls=pending_tool_calls,
                             tool_events=tool_events,
@@ -5144,7 +5811,18 @@ def run_omp_turn(
                             is_cancelled=_is_cancelled(),
                             event_callback=event_callback,
                             step_index=step_index,
+                            consecutive_non_interactive_denials=consecutive_non_interactive_denials,
                         )
+                        if loop_guard == "non_interactive_approval_loop":
+                            stream_error_msg = (
+                                "Tool requires approval but no interactive UI available; "
+                                "halting repeated non-interactive retries. Re-run with `--yolo` or in an interactive terminal."
+                            )
+                            if attempt_use_rpc:
+                                _send_rpc_frame({"id": f"abort-{rpc_prompt_req_id}", "type": "abort"})
+                                _close_stdin_safe()
+                            _terminate_process_tree(proc, grace_sec=0.25, started_new_session=started_new_session)
+                            break
                     elif ev_type in ("message_end", "turn_end"):
                         reasoning_acc.flush_step()
                         msg = ev.get("message") or {}
@@ -5170,6 +5848,8 @@ def run_omp_turn(
                                     final_text = joined_txt
                                 if joined_think and not had_streamed_reasoning:
                                     reasoning_acc.merge_message_thinking(joined_think)
+                        if attempt_use_rpc and not pending_tool_calls and agent_end_seen_at is None:
+                            agent_end_seen_at = time.monotonic()
                     elif attempt_use_rpc and ev_type == "prompt_result":
                         if ev.get("id") in (None, rpc_prompt_req_id):
                             reasoning_acc.flush_step()
@@ -5198,11 +5878,12 @@ def run_omp_turn(
                 if cancel_reason is None:
                     cancel_reason = str(getattr(cancel_event, "cancel_reason", None) or "esc")
 
+            _close_stdin_safe()
             if attempt_use_rpc and rpc_completed:
                 try:
-                    rc = _wait_proc_safe(proc, timeout=3.0)
+                    rc = _wait_proc_safe(proc, timeout=1.5)
                 except subprocess.TimeoutExpired:
-                    _terminate_process_tree(proc, grace_sec=0.25, started_new_session=started_new_session)
+                    _terminate_process_tree(proc, grace_sec=0.5, started_new_session=started_new_session)
                     rc = 0
             elif cancelled_by_user or cancelled_by_signal:
                 poll_fn = getattr(proc, "poll", None)
@@ -5215,16 +5896,23 @@ def run_omp_turn(
                 else:
                     rc = int(existing_rc)
             else:
-                rc = _wait_proc_safe(proc)
+                try:
+                    rc = _wait_proc_safe(proc, timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    rc = _terminate_process_tree(proc, grace_sec=0.5, started_new_session=started_new_session)
+
+            if started_new_session:
+                _reap_process_group_orphans(getattr(proc, "pid", None), grace_sec=0.5)
 
             done_event.set()
             if cancel_watchdog_thread is not None:
                 cancel_watchdog_thread.join(timeout=0.4)
-            stderr_thread.join(timeout=0.2 if (cancelled_by_user or cancelled_by_signal) else 2.0)
+            stdout_thread.join(timeout=0.5)
+            stderr_thread.join(timeout=0.2 if (cancelled_by_user or cancelled_by_signal) else 0.5)
             stderr_txt = "".join(stderr_chunks).strip()
 
             if (cancelled_by_user or cancelled_by_signal) and session_dir is not None and not no_session:
-                _sanitize_omp_session_jsonl_after_cancel(session_dir)
+                _sanitize_omp_session_jsonl_after_cancel(session_dir, cancelled_prompt=eff_prompt)
 
             if not omp_session_id and session_dir is not None and not no_session:
                 omp_session_id = _discover_latest_omp_session_id(session_dir)
@@ -5291,8 +5979,13 @@ def run_omp_turn(
             }
         finally:
             done_event.set()
-            if proc is not None and callable(getattr(proc, "poll", None)) and proc.poll() is None:
-                _terminate_process_tree(proc, grace_sec=0.25, started_new_session=started_new_session)
+            if proc is not None:
+                with _ACTIVE_OMP_SUBPROCS_LOCK:
+                    _ACTIVE_OMP_SUBPROCS.discard((proc, started_new_session))
+                if callable(getattr(proc, "poll", None)) and proc.poll() is None:
+                    _terminate_process_tree(proc, grace_sec=0.25, started_new_session=started_new_session)
+                if started_new_session:
+                    _reap_process_group_orphans(getattr(proc, "pid", None), grace_sec=0.5)
             if cancel_watchdog_thread is not None and cancel_watchdog_thread.is_alive():
                 cancel_watchdog_thread.join(timeout=0.4)
             _unlink_ephemeral_overlay(overlay_path)

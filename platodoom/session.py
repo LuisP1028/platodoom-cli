@@ -78,6 +78,9 @@ from scripts.provision_colab_serving import (
 
 _ORIG_SESSION_URLOPEN = urllib.request.urlopen
 
+# Optional module-level hook for test monkeypatching (falls back to scripts.omp_qwen_adapter.run_omp_turn)
+run_omp_turn: Optional[Callable[..., Any]] = None
+
 
 def _open_session_http_request(req: urllib.request.Request, timeout: Optional[float] = 30.0) -> Any:
     """Uses keep-alive pooled HTTP client unless urllib.request.urlopen is monkeypatched or timeout is None."""
@@ -1324,6 +1327,9 @@ class PlatoSession:
         self.last_lifecycle_notice: Optional[str] = None
         self.lifecycle_notices: List[str] = []
         self._lifecycle_notice_callback: Optional[Callable[[str], None]] = kwargs.get("lifecycle_notice_callback")
+        self._defer_lifecycle_stderr: bool = bool(
+            kwargs.get("defer_lifecycle_stderr", self._consumer_type == "cli")
+        )
         init_res = kwargs.get("resident_models")
         self.resident_models: List[str] = (
             [str(m) for m in init_res if str(m).strip()]
@@ -2042,8 +2048,12 @@ class PlatoSession:
                     continue
         return False
 
+    def set_lifecycle_notice_mode(self, *, defer_stderr: bool) -> None:
+        """Controls whether `_emit_lifecycle_notice` echoes to stderr immediately or buffers for REPL drain (`ERR-20-04`, `ERR-20-08`)."""
+        self._defer_lifecycle_stderr = bool(defer_stderr)
+
     def _emit_lifecycle_notice(self, message: str) -> None:
-        """Records and visibly emits concise GPU lifecycle decisions (zero silent mutations)."""
+        """Records and visibly emits concise GPU/async lifecycle decisions (single delivery channel)."""
         cleaned = str(message or "").strip()
         if not cleaned:
             return
@@ -2055,6 +2065,8 @@ class PlatoSession:
                 return
             except Exception:
                 pass
+        if self._defer_lifecycle_stderr:
+            return
         try:
             print(cleaned, file=sys.stderr)
         except Exception:
@@ -3988,6 +4000,15 @@ class PlatoSession:
         self.tool_state["access_mode"] = self.access_mode
         self.tool_state["workflow_mode"] = self.workflow_mode
         self._refresh_system_prompt()
+        self.append_transcript_event(
+            {
+                "event": "access_mode_change",
+                "previous_access_mode": prev,
+                "access_mode": self.access_mode,
+                "previous_workflow_mode": prev_wf,
+                "workflow_mode": self.workflow_mode,
+            }
+        )
         self.save_state()
         if self.endpoint_url:
             try:
@@ -4558,6 +4579,9 @@ class PlatoSession:
                     entry["active_borrowers"] = list(l_info.get("active_borrowers") or [])
                     entry["active_borrower_count"] = int(l_info.get("active_borrower_count") or 0)
                     entry["lease_status"] = str(l_info.get("status") or "active")
+            from platodoom.security import sanitize_record_for_display
+
+            saved = [sanitize_record_for_display(entry) if isinstance(entry, Mapping) else entry for entry in saved]
             lines = [f"Saved Conversations / Discovered Sessions ({len(saved)}):"]
             try:
                 from platodoom.repl import format_sessions_table
@@ -4841,6 +4865,13 @@ class PlatoSession:
 
         if cmd == "/mcp":
             from platodoom.mcp_bridge import build_bridged_mcp_config
+            from scripts.omp_qwen_adapter import resolve_scoped_mcp_allowlist
+
+            eff_base_env = dict(os.environ)
+            if isinstance(self.env, Mapping):
+                eff_base_env.update({str(k): str(v) for k, v in self.env.items()})
+            scoped_allow = resolve_scoped_mcp_allowlist(self.workspace_dir, env=eff_base_env)
+            allowed_srvs = scoped_allow.get("servers") or None
 
             self.capabilities = _discover_capabilities(
                 self.workspace_dir,
@@ -4848,16 +4879,29 @@ class PlatoSession:
                 include_global=False,
                 include_global_mcp=True,
             )
-            mcp_servers = self.capabilities.get("mcp_servers") or {}
+            raw_mcp_servers = self.capabilities.get("mcp_servers") or {}
+            if allowed_srvs is not None:
+                allow_lower = {str(s).strip().lower() for s in allowed_srvs}
+                mcp_servers = {
+                    k: v for k, v in raw_mcp_servers.items() if str(k).strip().lower() in allow_lower
+                }
+            else:
+                mcp_servers = raw_mcp_servers
             bridged = build_bridged_mcp_config(
                 self.workspace_dir,
                 home_dir=self.home_dir,
                 include_global=True,
+                allowed_servers=allowed_srvs,
             )
             rejected_map = bridged.get("rejected_servers") or {}
             bridged_names = list(bridged.get("server_names") or [])
             is_plan = self.workflow_mode == "plan" or self.access_mode == "read-only"
-            mode_note = " (disabled in Plan/read-only mode)" if is_plan else f" ({len(bridged_names)} bridged to omp)"
+            scope_note = f", scoped to {', '.join(allowed_srvs)}" if allowed_srvs else ""
+            mode_note = (
+                f" (disabled in Plan/read-only mode{scope_note})"
+                if is_plan
+                else f" ({len(bridged_names)} bridged to omp{scope_note})"
+            )
             lines = [f"Discovered MCP Servers ({len(mcp_servers)}){mode_note}:"]
             for m_name, m_meta in sorted(mcp_servers.items()):
                 transport = m_meta.get("transport", "stdio")
@@ -4878,6 +4922,7 @@ class PlatoSession:
                 "mcp_servers": mcp_servers,
                 "bridged_servers": bridged_names,
                 "rejected_servers": rejected_map,
+                "scoped_servers": list(allowed_srvs) if allowed_srvs else None,
                 "output": "\n".join(lines),
             }
 
@@ -5025,16 +5070,21 @@ class PlatoSession:
             }
 
         if cmd in ("/exit", "/quit"):
+            had_endpoint = bool(str(self.endpoint_url or "").strip())
             self.release_lease()
             self.save_state()
+            if had_endpoint:
+                exit_msg = f"Exiting platodoom REPL. Lease released; Colab GPU session '{self.session_slug}' remains warm in background."
+            else:
+                exit_msg = f"Exiting platodoom REPL. Session '{self.session_slug}' state saved (no active Colab GPU session attached)."
             return {
                 "ok": True,
                 "handled": True,
                 "command": "/exit",
                 "exit": True,
                 "exit_repl": True,
-                "keep_gpu_warm": True,
-                "output": f"Exiting platodoom REPL. Lease released; Colab GPU session '{self.session_slug}' remains warm in background.",
+                "keep_gpu_warm": had_endpoint,
+                "output": exit_msg,
             }
 
         if cmd == "/shutdown":
@@ -5279,12 +5329,49 @@ class PlatoSession:
             "output": f"Unknown slash command '{cmd}'. Type /help for available commands.",
         }
 
+    @staticmethod
+    def _format_async_wakeup_notice(text: str, *, max_chars: int = 400) -> str:
+        """Normalizes whitespace and truncates strictly on word/sentence boundaries (`ERR-20-04` #3)."""
+        collapsed = " ".join(str(text or "").split()).strip()
+        if not collapsed or len(collapsed) <= max_chars:
+            return collapsed
+        budget = max(20, int(max_chars) - 3)
+        cut = collapsed[:budget]
+        if len(collapsed) > budget and not collapsed[budget].isspace():
+            last_space = cut.rfind(" ")
+            if last_space >= budget // 2:
+                cut = cut[:last_space]
+        return cut.rstrip(" ,;:-") + "..."
+
+    @staticmethod
+    def _cleanup_stale_omp_session_locks(omp_session_dir: Path) -> List[str]:
+        """Removes orphaned `.jsonl.lock.os` files lacking a corresponding `.jsonl` session file (`ERR-20-09` #6)."""
+        removed: List[str] = []
+        if not omp_session_dir.is_dir():
+            return removed
+        try:
+            for lock_fp in omp_session_dir.glob("**/*.jsonl.lock.os"):
+                if not lock_fp.is_file():
+                    continue
+                jsonl_name = lock_fp.name[: -len(".lock.os")]
+                sibling_jsonl = lock_fp.with_name(jsonl_name)
+                if not sibling_jsonl.exists():
+                    try:
+                        lock_fp.unlink()
+                        removed.append(lock_fp.name)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        return removed
+
     def _build_omp_capability_addendum(
         self,
         *,
         eff_cwd: Path,
         add_dirs: Sequence[Path],
         bridged_mcp: Mapping[str, Any],
+        non_interactive_approval_blocked: bool = False,
     ) -> Optional[str]:
         """Builds a concise, truthful Build-mode capability addendum for `omp --append-system-prompt`. Returns `None` in Plan/`read-only` mode."""
         if self.workflow_mode == "plan" or self.access_mode == "read-only":
@@ -5317,12 +5404,17 @@ class PlatoSession:
         lines.extend(
             [
                 "- Tool-call schema hygiene: match exact parameter names for `bash` (`command`) vs `eval` (`language`, `code`) when switching tools.",
-                "- Python `eval` async contract: Python `eval` runs inside an already-running `asyncio` loop — use top-level `await expr`, NEVER `asyncio.run(...)`.",
+                "- Python `eval` async contract: runs inside an active `asyncio` loop (use top-level `await`, NEVER `asyncio.run(...)`); `await tool.mcp__*()` returns `{hasError, text, details}` without raising, so check `hasError`.",
                 "- Python env & pipeline exit discipline: prefer `uv venv` / `uv pip` over bare `pip3 install` or `python3 -m venv` on PEP 668 hosts; do not mask failing commands behind `| tail` without checking exit status.",
                 "- CLI flag verification: inspect `<cmd> --help` before guessing unfamiliar flags, never repeat a flag that already failed, and verify HTTP status / valid JSON before piping into `jq`.",
                 "- Bounded fail-fast on rate limits / anti-bot blocks: after <= 2 consecutive HTTP 429/403/paywall/anti-bot failures, STOP retrying, NEVER execute multi-minute `sleep` loops, and report the external block concisely.",
             ]
         )
+        if non_interactive_approval_blocked:
+            lines.append(
+                "Non-interactive execution policy: if a tool fails because approval requires an interactive UI, "
+                "do NOT retry it; report the restriction concisely and finish."
+            )
         return "\n".join(lines)
 
     def _collect_owner_registry_records(self) -> List[Dict[str, Any]]:
@@ -5849,7 +5941,12 @@ class PlatoSession:
                 "session_dir": str(self.session_dir),
             }
 
-        from scripts.omp_qwen_adapter import OmpRpcSession, resolve_omp_runtime_env, run_omp_turn
+        from scripts.omp_qwen_adapter import (
+            OmpRpcSession,
+            resolve_omp_runtime_env,
+            run_omp_turn as _default_run_omp_turn,
+        )
+        eff_run_omp_turn = run_omp_turn if callable(run_omp_turn) else _default_run_omp_turn
 
         eff_base_env = self.env if self._explicit_env else None
         try:
@@ -5949,15 +6046,40 @@ class PlatoSession:
                 self._omp_rpc_session = OmpRpcSession()
             eff_rpc_session = self._omp_rpc_session
         rpc_worker_alive = eff_rpc_session is not None and eff_rpc_session.is_alive()
+        if not rpc_worker_alive:
+            orphan_locks = self._cleanup_stale_omp_session_locks(omp_session_dir)
+            if orphan_locks:
+                self.append_transcript_event(
+                    {
+                        "event": "omp_orphan_lock_cleaned",
+                        "removed_locks": orphan_locks,
+                    }
+                )
 
         eff_prompt = user_prompt
         if not has_prior_omp_session and not rpc_worker_alive and len(self.messages) > 1:
             prior_lines = []
-            for pm in self.messages[:-1]:
+            prior_msgs = list(self.messages[:-1])
+            p_idx = 0
+            while p_idx < len(prior_msgs):
+                pm = prior_msgs[p_idx]
                 p_role = str(pm.get("role") or "user")
+                if p_role == "user" and p_idx + 1 < len(prior_msgs):
+                    nxt = prior_msgs[p_idx + 1]
+                    if (
+                        str(nxt.get("role") or "") == "assistant"
+                        and (nxt.get("interrupted") is True or nxt.get("error") is True)
+                    ):
+                        # Skip aborted or failed (user, assistant) turn pairs so cancelled prompts never replay
+                        p_idx += 2
+                        continue
+                if pm.get("interrupted") is True or pm.get("error") is True:
+                    p_idx += 1
+                    continue
                 p_content = str(pm.get("content") or "").strip()
                 if p_content and p_role in ("user", "assistant"):
                     prior_lines.append(f"[{p_role}]: {p_content[:2000]}")
+                p_idx += 1
             if prior_lines:
                 eff_prompt = (
                     "Prior conversation context:\n"
@@ -5972,15 +6094,25 @@ class PlatoSession:
             if Path(root).expanduser().resolve() != eff_cwd and Path(root).expanduser().resolve().is_dir()
         ]
 
+        non_interactive_approval_blocked = bool(
+            not policy["auto_approve"]
+            and policy["approval_handler"] is None
+            and policy["interactive_confirm_fn"] is None
+            and self.workflow_mode != "plan"
+            and self.access_mode != "read-only"
+        )
         cap_addendum: Optional[str] = None
         if not policy["disable_mcp"] and not policy["no_extensions"]:
             try:
                 from platodoom.mcp_bridge import build_bridged_mcp_config
+                from scripts.omp_qwen_adapter import resolve_scoped_mcp_allowlist
 
+                scoped_allow = resolve_scoped_mcp_allowlist(eff_cwd, env=eff_base_env)
                 bridged_preview = build_bridged_mcp_config(
                     eff_cwd,
                     home_dir=self.home_dir,
                     include_global=True,
+                    allowed_servers=scoped_allow.get("servers") or None,
                 )
             except Exception:
                 bridged_preview = {"server_names": [], "rejected_servers": {}}
@@ -5988,6 +6120,7 @@ class PlatoSession:
                 eff_cwd=eff_cwd,
                 add_dirs=extra_add_dirs,
                 bridged_mcp=bridged_preview,
+                non_interactive_approval_blocked=non_interactive_approval_blocked,
             )
 
         omp_call_kwargs: Dict[str, Any] = {
@@ -6027,7 +6160,7 @@ class PlatoSession:
             omp_call_kwargs["persistent_rpc"] = True
             omp_call_kwargs["rpc_session"] = eff_rpc_session
 
-        omp_res = run_omp_turn(**omp_call_kwargs)
+        omp_res = eff_run_omp_turn(**omp_call_kwargs)
 
         resp_txt = str(omp_res.get("response") or "")
         reas_txt = omp_res.get("reasoning")
@@ -6064,18 +6197,24 @@ class PlatoSession:
                     or ""
                 ).strip()
                 if n_msg:
-                    self._emit_lifecycle_notice(f"[platodoom async] {n_msg[:200]}")
+                    formatted_notice = self._format_async_wakeup_notice(n_msg, max_chars=400)
+                    self._emit_lifecycle_notice(f"[platodoom async] {formatted_notice}")
 
         for te in t_events:
-            self.append_transcript_event(
-                {
-                    "event": "tool_event",
-                    "tool": te.get("tool") or te.get("name"),
-                    "arguments": te.get("arguments"),
-                    "output": te.get("output"),
-                    "is_error": bool(te.get("is_error", False)),
-                }
-            )
+            te_record: Dict[str, Any] = {
+                "event": "tool_event",
+                "tool": te.get("tool") or te.get("name"),
+                "arguments": te.get("arguments"),
+                "output": te.get("output"),
+                "is_error": bool(te.get("is_error", False)),
+            }
+            if te.get("masked_error"):
+                te_record["masked_error"] = True
+                if te.get("masked_error_category"):
+                    te_record["masked_error_category"] = te.get("masked_error_category")
+            if te.get("failed_subcalls"):
+                te_record["failed_subcalls"] = te.get("failed_subcalls")
+            self.append_transcript_event(te_record)
 
         if omp_ok:
             assistant_entry: Dict[str, Any] = {"role": "assistant", "content": resp_txt}
@@ -6123,10 +6262,18 @@ class PlatoSession:
                 }
             )
         else:
+            err_summary = str(omp_err or "omp turn failed").strip()
+            self.messages.append(
+                {
+                    "role": "assistant",
+                    "content": f"[Turn failed: {err_summary}]",
+                    "error": True,
+                }
+            )
             self.append_transcript_event(
                 {
                     "event": "turn_error",
-                    "error": omp_err or "omp turn failed",
+                    "error": err_summary,
                     "exit_code": omp_exit_code,
                     "files_modified": omp_files_modified,
                 }

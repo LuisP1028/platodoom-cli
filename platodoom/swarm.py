@@ -50,7 +50,8 @@ from platodoom.leases import (
     is_pid_alive as _leases_is_pid_alive,
 )
 from platodoom.response_cache import LocalResponseCache, redact_cache_payload
-from platodoom.security import generate_ephemeral_tunnel_token
+from platodoom.security import generate_ephemeral_tunnel_token, sanitize_record_for_display
+import tempfile
 
 logger = logging.getLogger("platodoom.swarm")
 
@@ -501,16 +502,65 @@ def allocate_directory_swarm(
     }
 
 
+def _is_path_in_ephemeral_temp(raw_path: Any) -> bool:
+    s = str(raw_path or "").strip()
+    if not s:
+        return False
+    low = s.lower()
+    if "pytest-of-" in low or "/pytest-" in low:
+        return True
+    try:
+        from scripts.provision_colab_serving import _is_ephemeral_temp_path
+
+        if _is_ephemeral_temp_path(Path(s)):
+            return True
+    except Exception:
+        try:
+            resolved = Path(s).expanduser().resolve()
+            tmp_roots = {
+                Path(tempfile.gettempdir()).expanduser().resolve(),
+                Path("/tmp").resolve(),
+            }
+            if any(resolved == root or root in resolved.parents for root in tmp_roots):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _is_ephemeral_stale_record(
+    rec: Mapping[str, Any],
+    *,
+    source_root_is_ephemeral: bool,
+) -> bool:
+    if source_root_is_ephemeral:
+        return False
+    if bool(rec.get("daemon_alive")) or int(rec.get("active_lease_count") or 0) > 0:
+        return False
+    for path_key in ("project_root", "workspace_dir"):
+        if _is_path_in_ephemeral_temp(rec.get(path_key)):
+            return True
+    for slug_key in ("session_slug", "dir_slug"):
+        slug_val = str(rec.get(slug_key) or "").lower()
+        if "pytest" in slug_val:
+            return True
+    return False
+
+
 def list_active_sessions(
     config: Optional[Dict[str, Any]] = None,
     include_dir_swarms: bool = True,
     project_root: Optional[Path | str] = None,
     probe_live: bool = False,
+    include_ephemeral_stale: bool = False,
+    redact_secrets: bool = True,
 ) -> List[Dict[str, Any]]:
     """Scans ~/.platodoom/sessions/*/endpoint.json and ~/.sandcastle/daemons/*/colab_qwen_endpoint.json for `platodoom sessions`."""
     platodoom_home = resolve_platodoom_home()
     sessions_root = platodoom_home / "sessions"
+    sessions_root_is_ephemeral = _is_path_in_ephemeral_temp(sessions_root)
     discovered: Dict[str, Dict[str, Any]] = {}
+    discovered_src_ephemeral: Dict[str, bool] = {}
 
     def _enrich_daemon_liveness(rec: Dict[str, Any]) -> None:
         ep_url = str(rec.get("endpoint_url") or "").strip()
@@ -607,6 +657,7 @@ def list_active_sessions(
             )
             _enrich_daemon_liveness(record)
             discovered[slug] = record
+            discovered_src_ephemeral[slug] = sessions_root_is_ephemeral
 
     standby_ep = platodoom_home / "standby" / "endpoint.json"
     if standby_ep.is_file():
@@ -624,6 +675,7 @@ def list_active_sessions(
                 else:
                     _enrich_daemon_liveness(merged_standby)
                 discovered["platodoom-standby"] = merged_standby
+                discovered_src_ephemeral["platodoom-standby"] = sessions_root_is_ephemeral
         except Exception:
             pass
 
@@ -645,12 +697,14 @@ def list_active_sessions(
                             loaded["registry_path"] = str(cand_ep)
                             _enrich_daemon_liveness(loaded)
                             discovered[proj_slug] = loaded
+                            discovered_src_ephemeral[proj_slug] = _is_path_in_ephemeral_temp(resolved_proj)
                             break
                     except Exception:
                         pass
 
     if include_dir_swarms:
         daemons_root = Path.home() / ".sandcastle" / "daemons"
+        daemons_root_is_ephemeral = _is_path_in_ephemeral_temp(daemons_root)
         if daemons_root.is_dir():
             for child in sorted(daemons_root.iterdir()):
                 if not child.is_dir():
@@ -671,10 +725,19 @@ def list_active_sessions(
                     loaded["registry_path"] = str(ep_file)
                     _enrich_daemon_liveness(loaded)
                     discovered[slug] = loaded
+                    discovered_src_ephemeral[slug] = daemons_root_is_ephemeral
                 except Exception:
                     continue
 
-    return list(discovered.values())
+    out_records: List[Dict[str, Any]] = []
+    for slug, rec in discovered.items():
+        if not include_ephemeral_stale and _is_ephemeral_stale_record(
+            rec,
+            source_root_is_ephemeral=bool(discovered_src_ephemeral.get(slug, False)),
+        ):
+            continue
+        out_records.append(sanitize_record_for_display(rec) if redact_secrets else rec)
+    return out_records
 
 
 def _ensure_dir_0700_local(path: Path) -> Path:

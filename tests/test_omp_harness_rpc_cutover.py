@@ -758,7 +758,7 @@ class TestOmpHarnessCutoverAndRpcApprovals(unittest.TestCase):
 
         srv = self._start_server(_responder)
 
-        class _FakeTTYStdin(io.StringIO):
+        class _FakeTTYStream(io.StringIO):
             def isatty(self) -> bool:
                 return True
 
@@ -767,7 +767,9 @@ class TestOmpHarnessCutoverAndRpcApprovals(unittest.TestCase):
         self.addCleanup(os.chdir, prev_cwd)
 
         with (
-            mock.patch.object(cli.sys, "stdin", _FakeTTYStdin()),
+            mock.patch.object(cli.sys, "stdin", _FakeTTYStream()),
+            mock.patch.object(cli.sys, "stdout", _FakeTTYStream()),
+            mock.patch.object(cli.sys, "stderr", _FakeTTYStream()),
             mock.patch("builtins.input", return_value="y") as mock_input,
         ):
             rc = cli.main(

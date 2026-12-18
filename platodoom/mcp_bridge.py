@@ -1,20 +1,491 @@
 from __future__ import annotations
 
+import errno
+import glob
 import ipaddress
 import json
 import os
+import re
 import select
+import shutil
+import socket
 import subprocess
+import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from platodoom.discovery import discover_workspace_capabilities
 
 MAX_MCP_OUTPUT_BYTES: int = 24576  # 24 KB payload cap (FR-4.3)
+MCP_TCP_NEGATIVE_CACHE_TTL_SEC: float = 60.0
+MCP_TCP_PROBE_TIMEOUT_SEC: float = 0.15
+
+_MCP_TCP_UNREACHABLE_CACHE: Dict[Tuple[str, int], Tuple[float, str]] = {}
+_MCP_TCP_CACHE_LOCK = threading.Lock()
+
+_DB_TCP_URI_DEFAULT_PORTS: Dict[str, int] = {
+    "postgres": 5432,
+    "postgresql": 5432,
+    "bolt": 7687,
+    "bolt+s": 7687,
+    "bolt+ssc": 7687,
+    "neo4j": 7687,
+    "neo4j+s": 7687,
+    "neo4j+ssc": 7687,
+    "mysql": 3306,
+    "redis": 6379,
+    "rediss": 6379,
+    "mongodb": 27017,
+    "mongodb+srv": 27017,
+}
+
+_DB_TCP_URI_RE = re.compile(
+    r"\b(?:postgres(?:ql)?|bolt(?:\+s(?:sc)?)?|neo4j(?:\+s(?:sc)?)?|mysql|rediss?|mongodb(?:\+srv)?)://[^\s'\"<>]+",
+    re.IGNORECASE,
+)
+
+
+def clear_mcp_health_cache() -> None:
+    """Clears the process-local negative TCP reachability cache for MCP pre-flight probes."""
+    with _MCP_TCP_CACHE_LOCK:
+        _MCP_TCP_UNREACHABLE_CACHE.clear()
+
+
+def _has_ms_playwright_browser(prefix: str, *, home_dir: Path, env_map: Mapping[str, str]) -> bool:
+    roots: List[Path] = []
+    for raw in (env_map.get("PLAYWRIGHT_BROWSERS_PATH"), os.environ.get("PLAYWRIGHT_BROWSERS_PATH")):
+        if raw and str(raw).strip() and str(raw).strip() != "0":
+            roots.append(Path(str(raw).strip()).expanduser())
+    roots.append(home_dir / "Library" / "Caches" / "ms-playwright")
+    roots.append(home_dir / ".cache" / "ms-playwright")
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for match in glob.glob(str(root / f"{prefix}-*")):
+            if os.path.isdir(match):
+                return True
+    return False
+
+
+def _has_puppeteer_cached_browser(*, home_dir: Path, env_map: Mapping[str, str]) -> bool:
+    cache_roots: List[Path] = []
+    for raw in (env_map.get("PUPPETEER_CACHE_DIR"), os.environ.get("PUPPETEER_CACHE_DIR")):
+        if raw and str(raw).strip():
+            cache_roots.append(Path(str(raw).strip()).expanduser())
+    cache_roots.append(home_dir / ".cache" / "puppeteer")
+    for root in cache_roots:
+        for sub_name in ("chrome", "chrome-headless-shell"):
+            sub = root / sub_name
+            if not sub.is_dir():
+                continue
+            try:
+                for child in sub.iterdir():
+                    if child.is_dir():
+                        # Verify at least one file/executable exists inside the cached revision directory
+                        for _, _, files in os.walk(child):
+                            if files:
+                                return True
+            except OSError:
+                continue
+    return False
+
+
+def _check_browser_mcp_runnability(
+    srv_name: str,
+    srv_cfg: Mapping[str, Any],
+    *,
+    home_dir: Optional[Path] = None,
+) -> Optional[str]:
+    """
+    Fast (<0.5 ms) local browser binary check for bridged stdio browser MCP servers (`ERR-20-01`).
+    Returns a diagnostic rejection reason if the server explicitly requires a missing browser binary,
+    or None if runnable (or not a browser MCP server).
+    """
+    name_l = str(srv_name or "").strip().lower()
+    args = [str(a) for a in (srv_cfg.get("args") or [])]
+    args_joined = " ".join(args).lower()
+    env_map = {str(k): str(v) for k, v in (srv_cfg.get("env") or {}).items()}
+    eff_home = Path(home_dir).expanduser().resolve() if home_dir is not None else Path.home().resolve()
+
+    is_playwright = (
+        "playwright" in name_l
+        or "@playwright/mcp" in args_joined
+        or "playwright-mcp" in args_joined
+    )
+    if is_playwright:
+        exec_path: Optional[str] = None
+        browser_channel: Optional[str] = None
+        idx = 0
+        while idx < len(args):
+            tok = args[idx]
+            tok_l = tok.lower()
+            if tok_l in ("--executable-path", "--executablepath") and idx + 1 < len(args):
+                exec_path = args[idx + 1]
+                idx += 2
+                continue
+            if tok_l.startswith("--executable-path=") or tok_l.startswith("--executablepath="):
+                exec_path = tok.split("=", 1)[1]
+                idx += 1
+                continue
+            if tok_l == "--browser" and idx + 1 < len(args):
+                browser_channel = args[idx + 1]
+                idx += 2
+                continue
+            if tok_l.startswith("--browser="):
+                browser_channel = tok.split("=", 1)[1]
+                idx += 1
+                continue
+            idx += 1
+
+        if exec_path is not None and str(exec_path).strip():
+            if not Path(exec_path).expanduser().exists():
+                return f"browser MCP '{srv_name}' missing explicit executable path: {exec_path}"
+            return None
+
+        if browser_channel is not None and str(browser_channel).strip():
+            ch = browser_channel.strip().lower()
+            env_exec = (
+                env_map.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH")
+                or os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH")
+            )
+            if env_exec and Path(env_exec).expanduser().exists():
+                return None
+
+            if ch in ("chrome", "chrome-beta", "chrome-dev", "chrome-canary"):
+                mac_map = {
+                    "chrome": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                    "chrome-beta": "/Applications/Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta",
+                    "chrome-dev": "/Applications/Google Chrome Dev.app/Contents/MacOS/Google Chrome Dev",
+                    "chrome-canary": "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+                }
+                candidates: List[str] = []
+                if sys.platform == "darwin":
+                    candidates.append(mac_map[ch])
+                elif sys.platform.startswith("linux"):
+                    for b in ("google-chrome", "google-chrome-stable", ch):
+                        found = shutil.which(b)
+                        if found:
+                            candidates.append(found)
+                    candidates.extend(["/usr/bin/google-chrome", "/usr/bin/google-chrome-stable"])
+                else:
+                    for env_k in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+                        base = os.environ.get(env_k)
+                        if base:
+                            candidates.append(str(Path(base) / "Google" / "Chrome" / "Application" / "chrome.exe"))
+                if not any(c and os.path.exists(c) for c in candidates):
+                    return (
+                        f"Playwright MCP requires '--browser {browser_channel}', "
+                        "but the Google Chrome binary is not installed on this host"
+                    )
+                return None
+
+            if ch == "chromium":
+                if _has_ms_playwright_browser("chromium", home_dir=eff_home, env_map=env_map):
+                    return None
+                sys_cands = [
+                    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+                    shutil.which("chromium") or "",
+                    shutil.which("chromium-browser") or "",
+                ]
+                if not any(c and os.path.exists(c) for c in sys_cands):
+                    return "Playwright MCP requires '--browser chromium', but no Chromium binary was found"
+                return None
+
+            if ch in ("msedge", "edge", "msedge-beta", "msedge-dev", "msedge-canary"):
+                edge_cands = [
+                    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+                    shutil.which("microsoft-edge") or "",
+                    shutil.which("microsoft-edge-stable") or "",
+                ]
+                if not any(c and os.path.exists(c) for c in edge_cands):
+                    return f"Playwright MCP requires '--browser {browser_channel}', but Microsoft Edge is not installed"
+                return None
+
+            if ch == "firefox":
+                if _has_ms_playwright_browser("firefox", home_dir=eff_home, env_map=env_map):
+                    return None
+                ff_cands = [
+                    "/Applications/Firefox.app/Contents/MacOS/firefox",
+                    shutil.which("firefox") or "",
+                ]
+                if not any(c and os.path.exists(c) for c in ff_cands):
+                    return "Playwright MCP requires '--browser firefox', but Firefox is not installed"
+                return None
+
+            if ch == "webkit":
+                if not _has_ms_playwright_browser("webkit", home_dir=eff_home, env_map=env_map):
+                    return "Playwright MCP requires '--browser webkit', but Playwright WebKit is not installed"
+                return None
+
+        return None
+
+    is_puppeteer = (
+        "puppeteer" in name_l
+        or "puppeteer-mcp" in args_joined
+        or "server-puppeteer" in args_joined
+    )
+    if is_puppeteer:
+        pup_exec = (
+            env_map.get("PUPPETEER_EXECUTABLE_PATH")
+            or os.environ.get("PUPPETEER_EXECUTABLE_PATH")
+        )
+        if pup_exec and str(pup_exec).strip():
+            if not Path(pup_exec).expanduser().exists():
+                return f"Puppeteer MCP PUPPETEER_EXECUTABLE_PATH missing: {pup_exec}"
+            return None
+        if not _has_puppeteer_cached_browser(home_dir=eff_home, env_map=env_map):
+            return (
+                "Puppeteer MCP has no installed browser binary "
+                "(PUPPETEER_EXECUTABLE_PATH unset and ~/.cache/puppeteer has no chrome binary)"
+            )
+        return None
+
+    return None
+
+
+def _is_private_or_loopback_host(host: str) -> bool:
+    h = str(host or "").strip().lower().strip("[]")
+    if not h:
+        return False
+    if h in ("localhost", "127.0.0.1", "::1"):
+        return True
+    try:
+        ip_obj = ipaddress.ip_address(h)
+        return bool(ip_obj.is_private or ip_obj.is_loopback)
+    except ValueError:
+        return False
+
+
+def _extract_private_tcp_targets(srv_cfg: Mapping[str, Any]) -> List[Tuple[str, int]]:
+    """
+    Extracts `(host, port)` TCP dependencies from stdio server args/env for DB/service URI schemes
+    strictly when `host` is loopback or RFC1918 private LAN (`ERR-20-05`).
+    """
+    texts: List[str] = [str(a) for a in (srv_cfg.get("args") or []) if a is not None]
+    env_map = srv_cfg.get("env") if isinstance(srv_cfg.get("env"), Mapping) else {}
+    for v in env_map.values():
+        if v is not None:
+            texts.append(str(v))
+
+    targets: List[Tuple[str, int]] = []
+    seen: set[Tuple[str, int]] = set()
+
+    def _add(host_raw: str, port_int: int) -> None:
+        h = str(host_raw or "").strip().lower().strip("[]")
+        if not h or not (1 <= port_int <= 65535):
+            return
+        if not _is_private_or_loopback_host(h):
+            return
+        key = (h, int(port_int))
+        if key not in seen:
+            seen.add(key)
+            targets.append(key)
+
+    for text in texts:
+        for match in _DB_TCP_URI_RE.findall(text):
+            try:
+                parsed = urllib.parse.urlparse(match)
+            except Exception:
+                continue
+            scheme = (parsed.scheme or "").lower()
+            default_port = _DB_TCP_URI_DEFAULT_PORTS.get(scheme)
+            if default_port is None:
+                continue
+            host = parsed.hostname
+            if not host:
+                continue
+            try:
+                port = parsed.port or default_port
+            except ValueError:
+                port = default_port
+            _add(host, port)
+
+    pg_host = str(env_map.get("PGHOST") or "").strip()
+    if pg_host:
+        try:
+            pg_port = int(str(env_map.get("PGPORT") or "5432").strip())
+        except ValueError:
+            pg_port = 5432
+        _add(pg_host, pg_port)
+
+    return targets
+
+
+def _probe_tcp_targets_parallel(
+    targets: Sequence[Tuple[str, int]],
+    *,
+    timeout_sec: float = MCP_TCP_PROBE_TIMEOUT_SEC,
+    ttl_sec: float = MCP_TCP_NEGATIVE_CACHE_TTL_SEC,
+) -> Dict[Tuple[str, int], Optional[str]]:
+    """
+    Concurrently probes private/loopback `(host, port)` TCP endpoints with non-blocking sockets
+    bounded by a single hard `timeout_sec` wall-clock cap (default 150 ms) plus a 60s negative cache.
+    Returns `{target: None}` for reachable targets or `{target: error_reason}` for unreachable ones.
+    """
+    unique_targets: List[Tuple[str, int]] = []
+    for t in targets:
+        if t not in unique_targets:
+            unique_targets.append(t)
+    if not unique_targets:
+        return {}
+
+    now = time.monotonic()
+    results: Dict[Tuple[str, int], Optional[str]] = {}
+    to_probe: List[Tuple[str, int]] = []
+
+    with _MCP_TCP_CACHE_LOCK:
+        for t in unique_targets:
+            cached = _MCP_TCP_UNREACHABLE_CACHE.get(t)
+            if cached is not None:
+                ts, reason = cached
+                if (now - ts) < ttl_sec:
+                    results[t] = reason
+                    continue
+                _MCP_TCP_UNREACHABLE_CACHE.pop(t, None)
+            to_probe.append(t)
+
+    if not to_probe:
+        return results
+
+    # Track per-target socket attempts (localhost may resolve to both IPv4 & IPv6; reachable if ANY succeeds)
+    pending: Dict[socket.socket, Tuple[str, int]] = {}
+    remaining_per_target: Dict[Tuple[str, int], int] = {t: 0 for t in to_probe}
+    last_error_per_target: Dict[Tuple[str, int], str] = {}
+    reached_targets: set[Tuple[str, int]] = set()
+    timeout_ms = max(1, int(round(timeout_sec * 1000.0)))
+
+    def _close_sock(s: socket.socket) -> None:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+    def _record_failure(t: Tuple[str, int], reason: str) -> None:
+        last_error_per_target[t] = reason
+
+    try:
+        for t in to_probe:
+            host, port = t
+            addr_candidates: List[Tuple[int, Any]] = []
+            if host == "localhost":
+                try:
+                    infos = socket.getaddrinfo("localhost", port, type=socket.SOCK_STREAM)
+                    seen_sa: set[Tuple[int, Any]] = set()
+                    for fam, _, _, _, sa in infos:
+                        if fam in (socket.AF_INET, socket.AF_INET6) and (fam, sa) not in seen_sa:
+                            seen_sa.add((fam, sa))
+                            addr_candidates.append((fam, sa))
+                except OSError:
+                    addr_candidates.append((socket.AF_INET, ("127.0.0.1", port)))
+            else:
+                try:
+                    ip_obj = ipaddress.ip_address(host)
+                    if ip_obj.version == 6:
+                        addr_candidates.append((socket.AF_INET6, (host, port, 0, 0)))
+                    else:
+                        addr_candidates.append((socket.AF_INET, (host, port)))
+                except ValueError:
+                    addr_candidates.append((socket.AF_INET, (host, port)))
+
+            if not addr_candidates:
+                _record_failure(t, "unresolvable address")
+                continue
+
+            for fam, sa in addr_candidates:
+                if t in reached_targets:
+                    break
+                sock: Optional[socket.socket] = None
+                try:
+                    sock = socket.socket(fam, socket.SOCK_STREAM)
+                    sock.setblocking(False)
+                    err = sock.connect_ex(sa)
+                except OSError as exc:
+                    if sock is not None:
+                        _close_sock(sock)
+                    err_no = getattr(exc, "errno", None)
+                    _record_failure(t, errno.errorcode.get(err_no, str(exc)) if err_no else str(exc))
+                    continue
+
+                if err == 0:
+                    reached_targets.add(t)
+                    results[t] = None
+                    _close_sock(sock)
+                    # Cancel any other pending sockets for this same target
+                    for ps in [k for k, v in pending.items() if v == t]:
+                        pending.pop(ps, None)
+                        _close_sock(ps)
+                    remaining_per_target[t] = 0
+                elif err in (errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EALREADY):
+                    pending[sock] = t
+                    remaining_per_target[t] += 1
+                else:
+                    _close_sock(sock)
+                    _record_failure(t, errno.errorcode.get(err, f"errno {err}"))
+
+        deadline = time.monotonic() + max(0.01, float(timeout_sec))
+        while pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            sock_list = list(pending.keys())
+            try:
+                _, writable, exceptional = select.select([], sock_list, sock_list, remaining)
+            except (OSError, ValueError):
+                break
+            ready = set(writable) | set(exceptional)
+            if not ready:
+                break
+            for s in ready:
+                t = pending.pop(s, None)
+                if t is None:
+                    _close_sock(s)
+                    continue
+                remaining_per_target[t] = max(0, remaining_per_target.get(t, 1) - 1)
+                try:
+                    so_err = s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                except OSError as exc:
+                    so_err = getattr(exc, "errno", errno.EIO) or errno.EIO
+                _close_sock(s)
+                if so_err == 0:
+                    reached_targets.add(t)
+                    results[t] = None
+                    for ps in [k for k, v in pending.items() if v == t]:
+                        pending.pop(ps, None)
+                        _close_sock(ps)
+                    remaining_per_target[t] = 0
+                else:
+                    _record_failure(t, errno.errorcode.get(so_err, f"errno {so_err}"))
+
+        for s, t in list(pending.items()):
+            pending.pop(s, None)
+            _close_sock(s)
+            if t not in reached_targets and t not in last_error_per_target:
+                _record_failure(t, f"timeout after {timeout_ms}ms")
+            elif t not in reached_targets:
+                # Prefer explicit timeout if other attempt didn't succeed
+                _record_failure(t, f"timeout after {timeout_ms}ms")
+    finally:
+        for s in list(pending.keys()):
+            _close_sock(s)
+        pending.clear()
+
+    finish_ts = time.monotonic()
+    with _MCP_TCP_CACHE_LOCK:
+        for t in to_probe:
+            if t in reached_targets:
+                results[t] = None
+                _MCP_TCP_UNREACHABLE_CACHE.pop(t, None)
+            else:
+                reason = last_error_per_target.get(t) or f"timeout after {timeout_ms}ms"
+                results[t] = reason
+                _MCP_TCP_UNREACHABLE_CACHE[t] = (finish_ts, reason)
+
+    return results
 
 _SENSITIVE_MCP_ENV_KEYS = frozenset(
     {
@@ -183,15 +654,21 @@ def build_bridged_mcp_config(
     require_project_trust: bool = False,
     interactive_confirm_fn: Optional[Callable[[str], bool]] = None,
     extra_mcp_paths: Optional[List[str]] = None,
+    check_health: bool = True,
 ) -> Dict[str, Any]:
     """
     Single authoritative MCP bridge builder for `omp`.
     Discovers project + host-global MCP servers via `platodoom.discovery.discover_workspace_capabilities`,
     enforces disabled/schema-only filtering, HTTP SSRF validation, project stdio trust gating,
+    browser-MCP binary runnability checks, <=150ms parallel private-TCP pre-flight isolation,
     and stdio secret env scrubbing (`SANDCASTLE_VLLM_API_KEY="[SCRUBBED]"` and non-declared host
     serving secrets scrubbed) without mutating any user workspace config files.
     """
     t0 = time.perf_counter()
+    eff_home_path = Path(home_dir).expanduser().resolve() if home_dir is not None else Path.home().resolve()
+    skip_preflight = (not check_health) or (
+        str(os.environ.get("PLATODOOM_SKIP_MCP_PREFLIGHT") or "").strip().lower() in ("1", "true", "yes")
+    )
     caps = discover_workspace_capabilities(
         workspace_dir,
         home_dir=home_dir,
@@ -210,6 +687,7 @@ def build_bridged_mcp_config(
     server_names: List[str] = []
     server_metadata: Dict[str, Dict[str, Any]] = {}
     rejected_servers: Dict[str, str] = {}
+    stdio_tcp_targets: Dict[str, List[Tuple[str, int]]] = {}
 
     for srv_name, srv_cfg in raw_servers.items():
         if not isinstance(srv_cfg, dict):
@@ -279,6 +757,21 @@ def build_bridged_mcp_config(
             server_metadata[srv_name] = base_meta
             continue
 
+        if not skip_preflight:
+            browser_err = _check_browser_mcp_runnability(
+                srv_name,
+                srv_cfg,
+                home_dir=eff_home_path,
+            )
+            if browser_err:
+                rejected_servers[srv_name] = browser_err
+                base_meta["rejected_reason"] = browser_err
+                server_metadata[srv_name] = base_meta
+                continue
+            tcp_targets = _extract_private_tcp_targets(srv_cfg)
+            if tcp_targets:
+                stdio_tcp_targets[srv_name] = tcp_targets
+
         declared_env = {str(k): str(v) for k, v in (srv_cfg.get("env") or {}).items()}
         declared_upper = {k.upper() for k in declared_env}
         entry_env = dict(declared_env)
@@ -301,6 +794,33 @@ def build_bridged_mcp_config(
         server_names.append(srv_name)
         base_meta["bridged"] = True
         server_metadata[srv_name] = base_meta
+
+    if not skip_preflight and stdio_tcp_targets:
+        all_targets: List[Tuple[str, int]] = []
+        for t_list in stdio_tcp_targets.values():
+            for t in t_list:
+                if t not in all_targets:
+                    all_targets.append(t)
+        probe_results = _probe_tcp_targets_parallel(
+            all_targets,
+            timeout_sec=MCP_TCP_PROBE_TIMEOUT_SEC,
+            ttl_sec=MCP_TCP_NEGATIVE_CACHE_TTL_SEC,
+        )
+        for srv_name, t_list in stdio_tcp_targets.items():
+            failed_parts = [
+                f"{host}:{port} ({probe_results[(host, port)]})"
+                for (host, port) in t_list
+                if probe_results.get((host, port)) is not None
+            ]
+            if failed_parts:
+                reason = f"TCP endpoint {', '.join(failed_parts)} unreachable"
+                mcp_servers_out.pop(srv_name, None)
+                if srv_name in server_names:
+                    server_names.remove(srv_name)
+                rejected_servers[srv_name] = reason
+                if srv_name in server_metadata:
+                    server_metadata[srv_name]["bridged"] = False
+                    server_metadata[srv_name]["rejected_reason"] = reason
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     return {
