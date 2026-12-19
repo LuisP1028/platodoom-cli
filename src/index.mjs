@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-export const PLATODOOM_VERSION = "1.6.0";
+export const PLATODOOM_VERSION = "1.6.1";
 
 export function resolveUserPlatoConfigPath(env = process.env) {
   const customHome = env.PLATODOOM_CONFIG_DIR || env.PLATODOOM_HOME;

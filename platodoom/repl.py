@@ -1477,7 +1477,7 @@ def render_compact_top_left_welcome(session: Any) -> str:
         vision_badge = f" · {dim('Vision: OFF (text-only)')}"
     return "\n".join(
         [
-            f"{b_cyan('platodoom v1.6.0')} {dim(f'· {model} ({gpu_display})')}{engine_badge}{role_badge}{vision_badge}",
+            f"{b_cyan('platodoom v1.6.1')} {dim(f'· {model} ({gpu_display})')}{engine_badge}{role_badge}{vision_badge}",
             dim(ws_display),
             "",
             f"{bar} {mode_label} {bold('is the active agent mode')}",
