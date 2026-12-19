@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shlex
 import shutil
 import sys
 import threading
@@ -51,7 +52,11 @@ from platodoom.catalog import (
     resolve_model_profile,
     verify_vram_compatibility,
 )
-from platodoom.config import resolve_platodoom_config, resolve_response_cache_dir
+from platodoom.config import (
+    resolve_platodoom_config,
+    resolve_response_cache_dir,
+    resolve_user_platodoom_home,
+)
 from platodoom.leases import (
     acquire_lease,
     heartbeat_lease,
@@ -89,6 +94,288 @@ def _open_session_http_request(req: urllib.request.Request, timeout: Optional[fl
     return _open_http_request(req, timeout=timeout)
 
 THINK_TAG_RE = re.compile(r"<think>([\s\S]*?)</think>\s*", re.DOTALL)
+
+BUILTIN_SLASH_COMMANDS: Tuple[str, ...] = (
+    "/auth",
+    "/films",
+    "/plan",
+    "/build",
+    "/mode",
+    "/model",
+    "/gpu",
+    "/stack",
+    "/access",
+    "/history",
+    "/sessions",
+    "/resume",
+    "/new",
+    "/clear",
+    "/rename",
+    "/delete-session",
+    "/status",
+    "/skills",
+    "/mcp",
+    "/dirs",
+    "/compact",
+    "/sandcastle",
+    "/rsi",
+    "/exit",
+    "/quit",
+    "/shutdown",
+    "/help",
+)
+
+_PLACEHOLDER_CONVERSATION_TITLES = frozenset(
+    {
+        "",
+        "new conversation",
+        "resumed conversation",
+        "interactive terminal session",
+        "untitled",
+        "untitled session",
+        "untitled conversation",
+    }
+)
+_RAW_SLUG_TITLE_RE = re.compile(
+    r"^(?:platodoom-chat-[0-9a-f]{4,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{8,32})$",
+    re.IGNORECASE,
+)
+_DIRECT_SKILL_BANNER_RE = re.compile(r"^\[Direct User Skill Invocation:\s*/([^\]]+)\]", re.IGNORECASE)
+_USER_REQUEST_SPLIT_RE = re.compile(r"\nUser Request:\s*\n", re.IGNORECASE)
+
+
+def is_placeholder_or_raw_title(title: Optional[str]) -> bool:
+    """Returns True if `title` is empty, a generic placeholder, or a raw slug/UUID/hex identifier."""
+    cleaned = str(title or "").strip()
+    if not cleaned:
+        return True
+    if cleaned.lower() in _PLACEHOLDER_CONVERSATION_TITLES:
+        return True
+    return bool(_RAW_SLUG_TITLE_RE.match(cleaned))
+
+
+def derive_fallback_conversation_title(
+    prompt: str,
+    max_words: int = 7,
+    max_chars: int = 60,
+) -> str:
+    """
+    Produces a clean, deterministic, human-readable fallback title from an opening user message.
+    Never returns raw slugs (`platodoom-chat-<hex>`), UUIDs, or empty placeholder strings.
+    """
+    raw = str(prompt or "").strip()
+    if not raw:
+        return "General Discussion"
+
+    # Extract concise user request if an expanded direct-skill prompt was stored
+    m_skill = _DIRECT_SKILL_BANNER_RE.match(raw)
+    if m_skill:
+        skill_lbl = m_skill.group(1).strip()
+        parts = _USER_REQUEST_SPLIT_RE.split(raw, maxsplit=1)
+        if len(parts) == 2 and parts[1].strip():
+            raw = f"{skill_lbl}: {parts[1].strip()}"
+        else:
+            raw = f"{skill_lbl} workflow"
+
+    # Strip fenced code blocks and markdown headings/quotes
+    raw = re.sub(r"```[\s\S]*?```", " ", raw)
+    first_lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    candidate = first_lines[0] if first_lines else raw
+    candidate = re.sub(r"^#+\s*", "", candidate)
+    candidate = candidate.strip().strip("\"'`*_")
+    if candidate.startswith("/"):
+        slash_parts = candidate[1:].split(maxsplit=1)
+        if len(slash_parts) == 2 and slash_parts[1].strip():
+            candidate = f"{slash_parts[0]}: {slash_parts[1].strip()}"
+        elif slash_parts:
+            candidate = f"{slash_parts[0]} session"
+    candidate = " ".join(candidate.split()).strip()
+    if not candidate:
+        return "General Discussion"
+
+    words = candidate.split()[: max(1, int(max_words))]
+    joined = " ".join(words).strip(" ,;:-")
+    if len(joined) > max_chars:
+        joined = joined[: max_chars - 1].rsplit(" ", 1)[0].strip(" ,;:-") or joined[:max_chars].strip()
+    if not joined or is_placeholder_or_raw_title(joined):
+        return "General Discussion"
+    return joined
+
+
+def sanitize_generated_title(raw_text: str) -> Optional[str]:
+    """Cleans model-generated title text (stripping <think>, quotes, prefixes, punctuation)."""
+    if not raw_text:
+        return None
+    text = THINK_TAG_RE.sub("", str(raw_text))
+    # Also strip unclosed <think> prefix if model truncated mid-reasoning
+    if "<think>" in text:
+        text = text.split("<think>", 1)[0]
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return None
+    cand = lines[0]
+    cand = re.sub(r"^(?:title|conversation\s+title|topic|name)\s*[:\-]\s*", "", cand, flags=re.IGNORECASE)
+    cand = re.sub(r"^[-*•\d.)\s]+", "", cand)
+    cand = cand.strip().strip("\"'`*_").rstrip(".:;!?")
+    cand = " ".join(cand.split()).strip()
+    if len(cand) < 2 or is_placeholder_or_raw_title(cand):
+        return None
+    words = cand.split()
+    if len(words) > 10:
+        cand = " ".join(words[:10])
+    if len(cand) > 72:
+        cand = cand[:72].rsplit(" ", 1)[0].strip() or cand[:72].strip()
+    if len(cand) < 2 or is_placeholder_or_raw_title(cand):
+        return None
+    return cand
+
+
+def build_lightweight_title_excerpt(
+    user_text: str,
+    assistant_text: str = "",
+    max_total_chars: int = 1000,
+) -> str:
+    """
+    Constructs a strictly bounded opening excerpt (<= `max_total_chars`, default 1,000 chars)
+    from Turn 1 ONLY. Never receives or serializes multi-turn conversation transcripts.
+    """
+    cap = max(120, int(max_total_chars))
+    raw_u = str(user_text or "").strip()
+    m_skill = _DIRECT_SKILL_BANNER_RE.match(raw_u)
+    if m_skill:
+        skill_lbl = m_skill.group(1).strip()
+        parts = _USER_REQUEST_SPLIT_RE.split(raw_u, maxsplit=1)
+        if len(parts) == 2 and parts[1].strip():
+            raw_u = f"/{skill_lbl} {parts[1].strip()}"
+        else:
+            raw_u = f"/{skill_lbl}"
+    clean_user = " ".join(raw_u.split()).strip()
+    clean_asst = " ".join(THINK_TAG_RE.sub("", str(assistant_text or "")).split()).strip()
+
+    user_prefix = "User: "
+    asst_prefix = "\nAssistant: "
+
+    if not clean_asst:
+        u_budget = max(1, cap - len(user_prefix))
+        return f"{user_prefix}{clean_user[:u_budget]}"[:cap]
+
+    # Allocate ~65% to user prompt and ~35% to brief assistant excerpt, strictly <= cap
+    u_budget = min(len(clean_user), max(80, int((cap - len(user_prefix) - len(asst_prefix)) * 0.65)))
+    u_slice = clean_user[:u_budget]
+    remaining = cap - len(user_prefix) - len(u_slice) - len(asst_prefix)
+    if remaining <= 20:
+        return f"{user_prefix}{clean_user[: max(1, cap - len(user_prefix))]}"[:cap]
+    a_slice = clean_asst[:remaining]
+    result = f"{user_prefix}{u_slice}{asst_prefix}{a_slice}"
+    return result[:cap]
+
+
+def generate_lightweight_conversation_title(
+    endpoint_url: str,
+    bearer_token: Optional[str],
+    model_id: str,
+    user_text: str,
+    assistant_text: str = "",
+    *,
+    timeout_sec: float = 8.0,
+    max_input_chars: int = 1000,
+) -> Dict[str, Any]:
+    """
+    Requests a concise 3-7 word conversation title directly from the active OpenAI-compatible
+    Colab endpoint using ONLY a strictly bounded Turn-1 excerpt (<= 1,000 chars, max_tokens=24).
+    Failure-isolated: never raises unhandled exceptions into the interactive chat loop.
+    """
+    t0 = time.perf_counter()
+    norm_url = normalize_colab_endpoint_url(str(endpoint_url or "").strip())
+    excerpt = build_lightweight_title_excerpt(
+        user_text,
+        assistant_text,
+        max_total_chars=min(int(max_input_chars), 1000),
+    )
+    if not norm_url or not excerpt.strip():
+        return {
+            "ok": False,
+            "title": None,
+            "input_chars": len(excerpt),
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "error": "Missing endpoint_url or empty opening excerpt for title generation.",
+        }
+
+    url = f"{norm_url.rstrip('/')}/chat/completions"
+    headers: Dict[str, str] = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "ngrok-skip-browser-warning": "true",
+    }
+    tok = str(bearer_token or "").strip()
+    if tok and tok.upper() != "EMPTY":
+        headers["Authorization"] = f"Bearer {tok}"
+
+    base_payload: Dict[str, Any] = {
+        "model": str(model_id or "default"),
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "Write a concise 3-7 word plain-text title summarizing this conversation topic. "
+                    "Output ONLY the title text without quotes, labels, markdown, or random IDs."
+                ),
+            },
+            {"role": "user", "content": excerpt},
+        ],
+        "max_tokens": 24,
+        "temperature": 0.2,
+        "stream": False,
+    }
+
+    last_err: Optional[str] = None
+    for include_thinking_kwarg in (True, False):
+        payload = dict(base_payload)
+        if include_thinking_kwarg:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with _open_session_http_request(req, timeout=float(timeout_sec)) as resp:
+                raw_body = resp.read().decode("utf-8", errors="replace")
+            data = json.loads(raw_body)
+            choices = data.get("choices") if isinstance(data, dict) else None
+            if isinstance(choices, list) and choices:
+                msg = choices[0].get("message") if isinstance(choices[0], dict) else {}
+                raw_title = str((msg or {}).get("content") or choices[0].get("text") or "").strip()
+                cleaned = sanitize_generated_title(raw_title)
+                if cleaned:
+                    return {
+                        "ok": True,
+                        "title": cleaned,
+                        "input_chars": len(excerpt),
+                        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                        "error": None,
+                    }
+                last_err = f"Model returned unusable title output: {raw_title[:80]!r}"
+            else:
+                last_err = "Title response contained no choices"
+            break
+        except urllib.error.HTTPError as exc:
+            last_err = f"HTTP {exc.code}: {exc.reason}"
+            if include_thinking_kwarg and exc.code in (400, 422):
+                continue
+            break
+        except Exception as exc:
+            last_err = str(exc)
+            break
+
+    return {
+        "ok": False,
+        "title": None,
+        "input_chars": len(excerpt),
+        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        "error": last_err or "Title generation failed",
+    }
 
 VALID_ACCESS_MODES: Tuple[str, ...] = (
     "read-only",
@@ -408,11 +695,22 @@ def _discover_capabilities(
         }
 
 
-def _build_compass(workspace_dir: Path, capabilities: Dict[str, Any], max_tokens: int = 450) -> str:
+def _build_compass(
+    workspace_dir: Path,
+    capabilities: Dict[str, Any],
+    max_tokens: int = 450,
+    *,
+    include_skills: bool = False,
+) -> str:
     try:
         from platodoom.discovery import build_zero_turn_workspace_compass
 
-        return build_zero_turn_workspace_compass(workspace_dir, capabilities=capabilities, max_tokens=max_tokens)
+        return build_zero_turn_workspace_compass(
+            workspace_dir,
+            capabilities=capabilities,
+            max_tokens=max_tokens,
+            include_skills=include_skills,
+        )
     except ImportError:
         return (
             f"# Zero-Turn Workspace Compass\n"
@@ -814,132 +1112,225 @@ def reconstruct_messages_from_transcript(
 
 def list_saved_sessions(
     sessions_root: Optional[Path | str] = None,
+    *,
+    human_only: bool = False,
+    extra_sessions_roots: Optional[Sequence[Path | str]] = None,
+    warnings_out: Optional[List[Dict[str, str]]] = None,
 ) -> List[Dict[str, Any]]:
     """
-    Lists all persisted conversations in `~/.platodoom/sessions/` ordered by `updated_at` descending
-    with 1-based `"index"` keys in `<= 20 ms` without network probes (FR-4.1, FR-4.2).
+    Lists persisted conversations in `~/.platodoom/sessions/` ordered by `updated_at` descending
+    with 1-based `"index"` keys in `<= 20 ms` without network probes (FR-4.1, FR-4.2, FS-019 §5.2).
+
+    When `human_only=True`:
+      - Excludes internal/swarm/verification/non-interactive directories and 0-turn empty shells.
+      - Excludes ephemeral temp test workspaces when the sessions root itself is non-ephemeral.
+      - Skips corrupt/unreadable session directories with visible warnings in `warnings_out`.
+      - Upgrades missing, placeholder, or raw `platodoom-chat-<hex>` titles from the opening user prompt.
     """
-    root = _resolve_effective_sessions_root(sessions_root=sessions_root)
-    if not root.is_dir():
+    from platodoom.swarm import _is_path_in_ephemeral_temp
+
+    primary_root = _resolve_effective_sessions_root(sessions_root=sessions_root)
+    roots_to_scan: List[Path] = []
+    seen_roots: set[str] = set()
+    for raw_r in (primary_root, *(extra_sessions_roots or ())):
+        if raw_r is None or not str(raw_r).strip():
+            continue
+        rp = Path(str(raw_r)).expanduser().resolve()
+        rkey = str(rp)
+        if rkey not in seen_roots and rp.is_dir():
+            seen_roots.add(rkey)
+            roots_to_scan.append(rp)
+
+    if not roots_to_scan:
         return []
 
-    raw_entries: List[Dict[str, Any]] = []
-    for child in sorted(root.iterdir()):
-        if not child.is_dir():
-            continue
-        if "-sub-" in child.name:
-            continue
-        session_file = child / "session.json"
-        messages_file = child / "messages.json"
-        transcript_file = child / "transcript.jsonl"
-        endpoint_file = child / "endpoint.json"
+    by_slug: Dict[str, Dict[str, Any]] = {}
 
-        if not (session_file.is_file() or messages_file.is_file() or transcript_file.is_file() or endpoint_file.is_file()):
+    for scan_root in roots_to_scan:
+        scan_root_is_ephemeral = _is_path_in_ephemeral_temp(scan_root)
+        try:
+            children = sorted(scan_root.iterdir())
+        except OSError as exc:
+            if warnings_out is not None:
+                warnings_out.append({"state_dir": str(scan_root), "slug": "", "error": str(exc)})
             continue
 
-        meta: Dict[str, Any] = {}
-        corrupt_session = False
-        if session_file.is_file():
-            try:
-                loaded_meta = json.loads(session_file.read_text(encoding="utf-8"))
-                if isinstance(loaded_meta, dict):
-                    meta = loaded_meta
-                else:
+        for child in children:
+            if not child.is_dir():
+                continue
+            if "-sub-" in child.name:
+                continue
+            if human_only and not child.name.startswith("platodoom-chat-"):
+                continue
+
+            session_file = child / "session.json"
+            messages_file = child / "messages.json"
+            transcript_file = child / "transcript.jsonl"
+            endpoint_file = child / "endpoint.json"
+
+            if not (session_file.is_file() or messages_file.is_file() or transcript_file.is_file() or endpoint_file.is_file()):
+                continue
+
+            meta: Dict[str, Any] = {}
+            corrupt_session = False
+            corrupt_reason: Optional[str] = None
+            if session_file.is_file():
+                try:
+                    loaded_meta = json.loads(session_file.read_text(encoding="utf-8"))
+                    if isinstance(loaded_meta, dict):
+                        meta = loaded_meta
+                    else:
+                        corrupt_session = True
+                        corrupt_reason = "session.json is not a JSON object"
+                except Exception as exc:
                     corrupt_session = True
-            except Exception:
-                corrupt_session = True
+                    corrupt_reason = f"corrupt session.json ({exc})"
 
-        if meta.get("session_type") == "subagent":
-            continue
+            sess_type = str(meta.get("session_type") or "interactive").strip().lower()
+            if sess_type == "subagent":
+                continue
+            if human_only and sess_type != "interactive":
+                continue
 
-        if not meta and endpoint_file.is_file():
-            try:
-                ep_data = json.loads(endpoint_file.read_text(encoding="utf-8"))
-                if isinstance(ep_data, dict):
-                    meta = dict(ep_data)
-            except Exception:
-                pass
+            if not meta and endpoint_file.is_file():
+                try:
+                    ep_data = json.loads(endpoint_file.read_text(encoding="utf-8"))
+                    if isinstance(ep_data, dict):
+                        meta = dict(ep_data)
+                except Exception:
+                    pass
 
-        messages: List[Dict[str, Any]] = []
-        need_messages_inspection = (
-            corrupt_session
-            or not meta
-            or meta.get("turn_count") is None
-            or not meta.get("title")
-            or (meta.get("title") in ("New Conversation", "Interactive Terminal Session") and int(meta.get("message_count") or 0) > 1)
-        )
-        if need_messages_inspection and messages_file.is_file():
-            try:
-                loaded_msgs = json.loads(messages_file.read_text(encoding="utf-8"))
-                if isinstance(loaded_msgs, list):
-                    messages = [m for m in loaded_msgs if isinstance(m, dict)]
-            except Exception:
-                messages = []
+            messages: List[Dict[str, Any]] = []
+            corrupt_messages = False
+            raw_title_check = str(meta.get("title") or "").strip()
+            need_messages_inspection = (
+                corrupt_session
+                or not meta
+                or meta.get("turn_count") is None
+                or is_placeholder_or_raw_title(raw_title_check)
+                or (human_only and int(meta.get("turn_count") or 0) == 0)
+            )
+            if need_messages_inspection and messages_file.is_file():
+                try:
+                    loaded_msgs = json.loads(messages_file.read_text(encoding="utf-8"))
+                    if isinstance(loaded_msgs, list):
+                        messages = [m for m in loaded_msgs if isinstance(m, dict)]
+                    else:
+                        corrupt_messages = True
+                except Exception as exc:
+                    corrupt_messages = True
+                    if corrupt_reason is None:
+                        corrupt_reason = f"corrupt messages.json ({exc})"
 
-        if (corrupt_session or not meta or (need_messages_inspection and not messages)) and transcript_file.is_file():
-            rec_msgs, rec_meta = _reconstruct_messages_and_meta_from_transcript(transcript_file, session_meta=meta)
-            if not messages:
-                messages = rec_msgs
-            for k, v in rec_meta.items():
-                if k not in meta or meta[k] is None or meta[k] == "":
-                    meta[k] = v
+            if (corrupt_session or corrupt_messages or not meta or (need_messages_inspection and not messages)) and transcript_file.is_file():
+                try:
+                    rec_msgs, rec_meta = _reconstruct_messages_and_meta_from_transcript(transcript_file, session_meta=meta)
+                    if not messages:
+                        messages = rec_msgs
+                    for k, v in rec_meta.items():
+                        if k not in meta or meta[k] is None or meta[k] == "":
+                            meta[k] = v
+                except Exception as exc:
+                    if corrupt_reason is None:
+                        corrupt_reason = f"corrupt transcript.jsonl ({exc})"
 
-        slug = str(meta.get("session_slug") or child.name)
-        session_id = str(meta.get("session_id") or slug.replace("platodoom-chat-", ""))
-        model_alias = str(
-            meta.get("model_alias")
-            or meta.get("active_model")
-            or meta.get("model")
-            or "qwen3.8-27b"
-        )
-        model_id = str(meta.get("model_id") or meta.get("hf_repo_id") or model_alias)
-        gpu_tier = str(meta.get("gpu_tier") or meta.get("gpu") or "T4")
-        access_mode = str(meta.get("access_mode") or "confirm-writes")
-        workflow_mode = str(
-            meta.get("workflow_mode")
-            or ("plan" if access_mode == "read-only" else "build")
-        )
+            if (corrupt_session or corrupt_messages) and not messages and not meta.get("turn_count"):
+                if warnings_out is not None:
+                    warnings_out.append(
+                        {
+                            "state_dir": str(child),
+                            "slug": child.name,
+                            "error": corrupt_reason or "Corrupt saved session file",
+                        }
+                    )
+                if human_only:
+                    continue
 
-        title = str(meta.get("title") or "").strip()
-        if not title or title in ("New Conversation", "Interactive Terminal Session"):
-            for m in messages:
-                if m.get("role") == "user" and str(m.get("content") or "").strip():
-                    title = str(m["content"]).strip().splitlines()[0].strip()[:60]
-                    break
-            if not title:
-                title = "New Conversation"
+            slug = str(meta.get("session_slug") or child.name)
+            if human_only and not slug.startswith("platodoom-chat-"):
+                continue
 
-        user_turns = sum(1 for m in messages if m.get("role") == "user")
-        turn_count = max(int(meta.get("turn_count") or 0), user_turns)
-        message_count = len(messages) if messages else int(meta.get("message_count") or 0)
-        estimated_tokens = (
-            estimate_messages_tokens(messages)
-            if messages
-            else int(meta.get("estimated_tokens") or 0)
-        )
+            session_id = str(meta.get("session_id") or slug.replace("platodoom-chat-", ""))
+            model_alias = str(
+                meta.get("model_alias")
+                or meta.get("active_model")
+                or meta.get("model")
+                or "qwen3.8-27b"
+            )
+            model_id = str(meta.get("model_id") or meta.get("hf_repo_id") or model_alias)
+            gpu_tier = str(meta.get("gpu_tier") or meta.get("gpu") or "T4")
+            access_mode = str(meta.get("access_mode") or "confirm-writes")
+            workflow_mode = str(
+                meta.get("workflow_mode")
+                or ("plan" if access_mode == "read-only" else "build")
+            )
+            workspace_dir_str = str(meta.get("workspace_dir") or Path.cwd())
 
-        updated_at = str(meta.get("updated_at") or "")
-        updated_at_ns = int(meta.get("updated_at_ns") or 0)
-        updated_at_epoch = float(meta.get("updated_at_epoch") or (updated_at_ns / 1e9 if updated_at_ns else 0.0))
-        if not updated_at or not updated_at_ns:
-            try:
-                stat_res = (session_file if session_file.is_file() else child).stat()
-                if not updated_at:
-                    updated_at = datetime.fromtimestamp(stat_res.st_mtime, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                if not updated_at_ns:
-                    updated_at_ns = int(getattr(stat_res, "st_mtime_ns", int(stat_res.st_mtime * 1e9)))
-                if not updated_at_epoch:
-                    updated_at_epoch = float(stat_res.st_mtime)
-            except OSError:
-                if not updated_at:
-                    updated_at = "1970-01-01T00:00:00Z"
-        created_at = str(meta.get("created_at") or updated_at)
+            if human_only and not scan_root_is_ephemeral and _is_path_in_ephemeral_temp(workspace_dir_str):
+                continue
 
-        raw_entries.append(
-            {
+            user_turns = sum(1 for m in messages if m.get("role") == "user")
+            turn_count = max(int(meta.get("turn_count") or 0), user_turns)
+            if human_only and turn_count <= 0:
+                continue
+
+            title = str(meta.get("title") or "").strip()
+            title_source = str(meta.get("title_source") or "default").strip() or "default"
+            title_upgraded = False
+            if is_placeholder_or_raw_title(title):
+                if not messages and messages_file.is_file():
+                    try:
+                        loaded_msgs = json.loads(messages_file.read_text(encoding="utf-8"))
+                        if isinstance(loaded_msgs, list):
+                            messages = [m for m in loaded_msgs if isinstance(m, dict)]
+                    except Exception:
+                        pass
+                first_user_msg = ""
+                for m in messages:
+                    if m.get("role") == "user" and str(m.get("content") or "").strip():
+                        first_user_msg = str(m["content"])
+                        break
+                if first_user_msg:
+                    title = derive_fallback_conversation_title(first_user_msg)
+                    title_source = "fallback"
+                    title_upgraded = True
+                else:
+                    title = "General Discussion" if human_only else "New Conversation"
+                    if human_only:
+                        title_source = "fallback"
+                        title_upgraded = True
+
+            message_count = len(messages) if messages else int(meta.get("message_count") or 0)
+            estimated_tokens = (
+                estimate_messages_tokens(messages)
+                if messages
+                else int(meta.get("estimated_tokens") or 0)
+            )
+
+            updated_at = str(meta.get("updated_at") or "")
+            updated_at_ns = int(meta.get("updated_at_ns") or 0)
+            updated_at_epoch = float(meta.get("updated_at_epoch") or (updated_at_ns / 1e9 if updated_at_ns else 0.0))
+            if not updated_at or not updated_at_ns:
+                try:
+                    stat_res = (session_file if session_file.is_file() else child).stat()
+                    if not updated_at:
+                        updated_at = datetime.fromtimestamp(stat_res.st_mtime, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    if not updated_at_ns:
+                        updated_at_ns = int(getattr(stat_res, "st_mtime_ns", int(stat_res.st_mtime * 1e9)))
+                    if not updated_at_epoch:
+                        updated_at_epoch = float(stat_res.st_mtime)
+                except OSError:
+                    if not updated_at:
+                        updated_at = "1970-01-01T00:00:00Z"
+            created_at = str(meta.get("created_at") or updated_at)
+
+            entry_dict: Dict[str, Any] = {
                 "session_id": session_id,
                 "session_slug": slug,
+                "session_type": sess_type,
                 "title": title,
+                "title_source": title_source,
+                "title_upgraded": title_upgraded,
                 "model_alias": model_alias,
                 "active_model": model_alias,
                 "model": model_alias,
@@ -950,7 +1341,7 @@ def list_saved_sessions(
                 "workflow_mode": workflow_mode,
                 "access_mode": access_mode,
                 "previous_write_access_mode": str(meta.get("previous_write_access_mode") or "confirm-writes"),
-                "workspace_dir": str(meta.get("workspace_dir") or Path.cwd()),
+                "workspace_dir": workspace_dir_str,
                 "created_at": created_at,
                 "updated_at": updated_at,
                 "updated_at_epoch": updated_at_epoch,
@@ -962,8 +1353,15 @@ def list_saved_sessions(
                 "status": str(meta.get("status") or ("Online" if meta.get("endpoint_url") else "Saved")),
                 "state_dir": str(child),
             }
-        )
 
+            existing_entry = by_slug.get(slug)
+            if existing_entry is None or (
+                (entry_dict["updated_at_epoch"], entry_dict["updated_at_ns"])
+                > (existing_entry["updated_at_epoch"], existing_entry["updated_at_ns"])
+            ):
+                by_slug[slug] = entry_dict
+
+    raw_entries = list(by_slug.values())
     raw_entries.sort(
         key=lambda item: (
             float(item.get("updated_at_epoch") or 0.0),
@@ -981,17 +1379,24 @@ def list_saved_sessions(
 def load_saved_session_payload(
     target: str | int,
     sessions_root: Optional[Path | str] = None,
+    *,
+    human_only: bool = False,
+    extra_sessions_roots: Optional[Sequence[Path | str]] = None,
 ) -> Tuple[Path, Dict[str, Any], List[Dict[str, Any]]]:
     """
     Resolves `target` (1-based index, 'latest', session_id, session_slug, or title substring)
     and loads `(state_dir, session_meta, messages)` with automatic transcript recovery and self-healing (FR-4.1, FR-4.2).
     """
     root = _resolve_effective_sessions_root(sessions_root=sessions_root)
-    sessions = list_saved_sessions(sessions_root=root)
+    sessions = list_saved_sessions(
+        sessions_root=root,
+        human_only=human_only,
+        extra_sessions_roots=extra_sessions_roots,
+    )
 
     raw_target = str(target if target is not None else "").strip()
     if not raw_target:
-        raise ValueError("Resume target cannot be empty. Provide a 1-based index, 'latest', or session_slug.")
+        raise ValueError("Resume target cannot be empty. Provide a 1-based index, 'latest', or title.")
 
     selected_summary: Optional[Dict[str, Any]] = None
     if isinstance(target, int) or raw_target.isdigit():
@@ -1025,11 +1430,15 @@ def load_saved_session_payload(
                     selected_summary = s
                     break
         if selected_summary is None:
-            cand_dir = root / (raw_target if raw_target.startswith("platodoom-chat-") else f"platodoom-chat-{raw_target}")
-            if cand_dir.is_dir():
-                selected_summary = {"state_dir": str(cand_dir), "session_slug": cand_dir.name}
-            elif (root / raw_target).is_dir():
-                selected_summary = {"state_dir": str(root / raw_target), "session_slug": raw_target}
+            search_roots = [root, *(Path(str(r)).expanduser().resolve() for r in (extra_sessions_roots or []) if r)]
+            for r_dir in search_roots:
+                cand_dir = r_dir / (raw_target if raw_target.startswith("platodoom-chat-") else f"platodoom-chat-{raw_target}")
+                if cand_dir.is_dir():
+                    selected_summary = {"state_dir": str(cand_dir), "session_slug": cand_dir.name}
+                    break
+                if (r_dir / raw_target).is_dir():
+                    selected_summary = {"state_dir": str(r_dir / raw_target), "session_slug": raw_target}
+                    break
 
     if selected_summary is None:
         raise ValueError(f"No saved session matching '{raw_target}' found in {root}.")
@@ -1274,6 +1683,7 @@ class PlatoSession:
         self._explicit_gpu_requested: bool = bool(gpu_tier and str(gpu_tier).strip().lower() != "auto")
         self._sync_standby: bool = bool(kwargs.get("sync_standby", False))
         self._auto_attach_warm: Optional[bool] = kwargs.get("auto_attach_warm")
+        self._auto_name_conversation: Optional[bool] = kwargs.get("auto_name_conversation")
         self._no_colab: bool = bool(kwargs.get("no_colab", False))
         self._new_gpu: bool = bool(new_gpu or dedicated_gpu)
         self._force_switch: bool = bool(force_switch)
@@ -1474,7 +1884,14 @@ class PlatoSession:
                 self.protocol_profile = _introspect_model_protocol(self.hf_repo_id, self.config)
 
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        self.title: str = str(title).strip() if (title and str(title).strip()) else "New Conversation"
+        explicit_title = str(title).strip() if (title and str(title).strip()) else ""
+        self.title: str = explicit_title if explicit_title else "New Conversation"
+        self.title_source: str = (
+            "user" if (explicit_title and not is_placeholder_or_raw_title(explicit_title)) else "default"
+        )
+        self.title_generated: bool = self.title_source == "user"
+        self._title_lock = threading.Lock()
+        self._title_thread: Optional[threading.Thread] = None
         self.created_at: str = now_iso
         self.updated_at: str = now_iso
         self.turn_count: int = 0
@@ -1489,7 +1906,12 @@ class PlatoSession:
             include_global=False,
             include_global_mcp=True,
         )
-        self.workspace_compass: str = _build_compass(self.workspace_dir, self.capabilities, max_tokens=450)
+        self.workspace_compass: str = _build_compass(
+            self.workspace_dir,
+            self.capabilities,
+            max_tokens=450,
+            include_skills=False,
+        )
 
         self.tool_state: Dict[str, Any] = {
             "cwd": self.stateful_cwd,
@@ -1592,10 +2014,12 @@ class PlatoSession:
         _ensure_dir_0700(self.session_dir.parent)
         _ensure_dir_0700(self.session_dir)
 
-        if self.title in ("", "New Conversation"):
+        if is_placeholder_or_raw_title(self.title):
             for m in self.messages:
                 if m.get("role") == "user" and str(m.get("content") or "").strip():
-                    self.title = str(m["content"]).strip().splitlines()[0].strip()[:60]
+                    self.title = derive_fallback_conversation_title(str(m["content"]))
+                    if self.title_source == "default":
+                        self.title_source = "fallback"
                     break
 
         user_turns = sum(1 for m in self.messages if m.get("role") == "user")
@@ -1654,6 +2078,8 @@ class PlatoSession:
         session_payload_raw: Dict[str, Any] = {
             **endpoint_payload,
             "title": self.title,
+            "title_source": getattr(self, "title_source", "default"),
+            "title_generated": bool(getattr(self, "title_generated", False)),
             "workflow_mode": self.workflow_mode,
             "access_mode": self.access_mode,
             "previous_write_access_mode": self.previous_write_access_mode,
@@ -1781,70 +2207,330 @@ class PlatoSession:
             "message_count": len(self.messages),
         }
 
-    def resume_conversation(self, target: str | int) -> Dict[str, Any]:
+    def _get_extra_sessions_roots(self) -> List[Path]:
+        """Includes user-global `~/.platodoom/sessions/` when launched with workspace-local default PLATODOOM_HOME."""
+        if str(self.env.get("PLATODOOM_HOME_IS_WORKSPACE") or "").strip() != "1":
+            return []
+        try:
+            user_sessions = (resolve_user_platodoom_home(env=self.env) / "sessions").resolve()
+            if user_sessions.is_dir() and user_sessions != self.session_dir.parent.resolve():
+                return [user_sessions]
+        except Exception:
+            pass
+        return []
+
+    def _has_user_turns(self) -> bool:
+        return self.turn_count > 0 or any(m.get("role") == "user" for m in self.messages)
+
+    def _should_auto_name_conversation(self) -> bool:
+        """Determines whether background Turn-1 model-generated conversation naming should run."""
+        if self.session_type != "interactive":
+            return False
+        if self._auto_name_conversation is False:
+            return False
+        if self._auto_name_conversation is True:
+            return True
+        env_flag = str(self.env.get("PLATODOOM_AUTO_NAME") or "").strip().lower()
+        if env_flag in ("1", "true", "yes", "on"):
+            return True
+        if env_flag in ("0", "false", "no", "off"):
+            return False
+        if "PYTEST_CURRENT_TEST" in os.environ:
+            return False
+        return True
+
+    def _schedule_lightweight_title_generation(
+        self,
+        display_user_prompt: str,
+        assistant_reply: str,
+        *,
+        served_model_id: Optional[str] = None,
+        sync: bool = False,
+    ) -> None:
+        """
+        Triggers non-blocking, failure-isolated model-generated conversation naming once after
+        Turn 1 using ONLY a strictly bounded <= 1,000-char opening excerpt (never full transcript).
+        """
+        if self.session_type != "interactive":
+            return
+        if not self.endpoint_url or not str(display_user_prompt or "").strip():
+            return
+
+        with self._title_lock:
+            if self.title_generated or self.title_source in ("model", "user"):
+                return
+            if is_placeholder_or_raw_title(self.title):
+                self.title = derive_fallback_conversation_title(display_user_prompt)
+                self.title_source = "fallback"
+            fallback_title = self.title
+            target_slug = self.session_slug
+            target_dir = self.session_dir
+            ep_url = str(self.endpoint_url)
+            token = self.bearer_token
+            model_for_title = str(served_model_id or self.hf_repo_id or self.active_model)
+            # Reserve generation slot immediately so rapid Turn 2 never double-fires naming
+            self.title_generated = True
+
+        def _worker() -> None:
+            res = generate_lightweight_conversation_title(
+                endpoint_url=ep_url,
+                bearer_token=token,
+                model_id=model_for_title,
+                user_text=display_user_prompt,
+                assistant_text=assistant_reply,
+                timeout_sec=8.0,
+            )
+            if res.get("ok") and res.get("title"):
+                new_title = str(res["title"])
+                with self._title_lock:
+                    if self.session_slug == target_slug:
+                        if self.title_source == "user":
+                            return
+                        self.title = new_title
+                        self.title_source = "model"
+                        self.title_generated = True
+                        try:
+                            self.save_state()
+                            self.append_transcript_event(
+                                {
+                                    "event": "session_rename",
+                                    "title": new_title,
+                                    "title_source": "model",
+                                    "input_chars": int(res.get("input_chars") or 0),
+                                    "latency_ms": float(res.get("latency_ms") or 0.0),
+                                }
+                            )
+                        except Exception:
+                            pass
+                    else:
+                        # User already switched via /clear or /resume — update saved target cleanly on disk
+                        target_session_file = target_dir / "session.json"
+                        if target_session_file.is_file():
+                            try:
+                                saved_meta = json.loads(target_session_file.read_text(encoding="utf-8"))
+                                if isinstance(saved_meta, dict) and saved_meta.get("title_source") != "user":
+                                    saved_meta["title"] = new_title
+                                    saved_meta["title_source"] = "model"
+                                    saved_meta["title_generated"] = True
+                                    _atomic_write_json_0600(
+                                        target_session_file,
+                                        _redact_persistence_payload(saved_meta),
+                                    )
+                                    t_file = target_dir / "transcript.jsonl"
+                                    ev_line = json.dumps(
+                                        _redact_persistence_payload(
+                                            {
+                                                "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                                "session_slug": target_slug,
+                                                "event": "session_rename",
+                                                "title": new_title,
+                                                "title_source": "model",
+                                                "input_chars": int(res.get("input_chars") or 0),
+                                            }
+                                        ),
+                                        ensure_ascii=False,
+                                        separators=(",", ":"),
+                                    ) + "\n"
+                                    with open(t_file, "a", encoding="utf-8") as fh:
+                                        fh.write(ev_line)
+                            except Exception:
+                                pass
+            else:
+                err_payload = {
+                    "event": "title_generation_error",
+                    "error": str(res.get("error") or "unknown title generation error"),
+                    "fallback_title": fallback_title,
+                    "input_chars": int(res.get("input_chars") or 0),
+                }
+                with self._title_lock:
+                    if self.session_slug == target_slug:
+                        try:
+                            self.append_transcript_event(err_payload)
+                        except Exception:
+                            pass
+                    elif target_dir.is_dir():
+                        try:
+                            t_file = target_dir / "transcript.jsonl"
+                            ev_line = json.dumps(
+                                _redact_persistence_payload(
+                                    {
+                                        "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                        "session_slug": target_slug,
+                                        **err_payload,
+                                    }
+                                ),
+                                ensure_ascii=False,
+                                separators=(",", ":"),
+                            ) + "\n"
+                            with open(t_file, "a", encoding="utf-8") as fh:
+                                fh.write(ev_line)
+                        except Exception:
+                            pass
+
+        if sync:
+            _worker()
+        else:
+            t = threading.Thread(target=_worker, name=f"platodoom-title-{target_slug}", daemon=True)
+            self._title_thread = t
+            t.start()
+
+    def resume_conversation(
+        self,
+        target: str | int,
+        *,
+        human_only: bool = False,
+        extra_sessions_roots: Optional[Sequence[Path | str]] = None,
+    ) -> Dict[str, Any]:
         """
         Loads a saved conversation from `~/.platodoom/sessions/` by 1-based index, 'latest', `session_id`,
-        `session_slug`, or title substring in `<= 200 ms` on a warm GPU without reprovisioning (FR-4.2).
+        `session_slug`, or title substring in `<= 250 ms` on a warm GPU without reprovisioning (FR-4.2, FS-019 §5.2).
+
+        HARD COMPUTE-PRESERVATION INVARIANT (RC-4):
+        When `self.endpoint_url` (warm Colab GPU) is already connected, ALL live compute attributes
+        (active_model, hf_repo_id, gpu_tier, vram, engine, context, vision, endpoint, token, leases)
+        are preserved byte-for-byte unchanged — resuming a prior conversation from another model
+        NEVER overwrites the active compute or triggers notebook restarts.
         """
-        if self.session_dir.exists() and (self.session_dir / "session.json").is_file():
+        # Save active conversation before switching ONLY if it has real turns (prevent 0-turn shell clutter)
+        if self._has_user_turns():
             try:
                 self.save_state()
             except OSError:
                 pass
+
+        eff_extra_roots = (
+            list(extra_sessions_roots)
+            if extra_sessions_roots is not None
+            else self._get_extra_sessions_roots()
+        )
         state_dir, meta, loaded_msgs = load_saved_session_payload(
             target,
             sessions_root=self.session_dir.parent,
+            human_only=human_only,
+            extra_sessions_roots=eff_extra_roots,
         )
         old_slug = self.session_slug
         warm_endpoint = self.endpoint_url
-        warm_token = self.bearer_token
-        warm_daemon_pid = self.daemon_pid
-        warm_gpu_role = self.gpu_role
-        warm_owner_slug = self.owner_session_slug
-        warm_owned_daemon_pid = self.owned_daemon_pid
-        warm_adopted_daemon_pid = self.adopted_daemon_pid
-        warm_daemon_session_slug = self.daemon_session_slug
-        warm_vision_state = self.warm_vision_enabled
+
+        # Snapshot ALL live compute attributes before mutating conversation metadata
+        live_compute_snapshot: Optional[Dict[str, Any]] = None
+        if warm_endpoint:
+            live_compute_snapshot = {
+                "active_model": self.active_model,
+                "model_profile": self.model_profile,
+                "model_spec": self.model_spec,
+                "hf_repo_id": self.hf_repo_id,
+                "model_id": self.model_id,
+                "protocol_profile": self.protocol_profile,
+                "gpu_tier": self.gpu_tier,
+                "memory_type": getattr(self, "memory_type", "VRAM"),
+                "vram_total_gb": self.vram_total_gb,
+                "vram_free_gib": getattr(self, "vram_free_gib", None),
+                "host_ram_total_gib": getattr(self, "host_ram_total_gib", None),
+                "host_ram_available_gib": getattr(self, "host_ram_available_gib", None),
+                "accelerator_name": getattr(self, "accelerator_name", None),
+                "compute_capability": getattr(self, "compute_capability", None),
+                "engine_preference": getattr(self, "engine_preference", "auto"),
+                "active_engine": getattr(self, "active_engine", None),
+                "checkpoint_id": getattr(self, "checkpoint_id", None),
+                "memory_placement": getattr(self, "memory_placement", None),
+                "gguf_repo_id": getattr(self, "gguf_repo_id", None),
+                "gguf_file": getattr(self, "gguf_file", None),
+                "explicit_max_model_len": getattr(self, "explicit_max_model_len", None),
+                "active_context_length": getattr(self, "active_context_length", None),
+                "max_model_len": self.max_model_len,
+                "stack_preset": getattr(self, "stack_preset", None),
+                "active_stack": getattr(self, "active_stack", None),
+                "resident_models": list(getattr(self, "resident_models", None) or []),
+                "inactive_models": list(getattr(self, "inactive_models", None) or []),
+                "model_agent_counts": dict(getattr(self, "model_agent_counts", None) or {}),
+                "endpoint_url": self.endpoint_url,
+                "bearer_token": self.bearer_token,
+                "daemon_pid": self.daemon_pid,
+                "gpu_role": self.gpu_role,
+                "owner_session_slug": self.owner_session_slug,
+                "owned_daemon_pid": self.owned_daemon_pid,
+                "adopted_daemon_pid": self.adopted_daemon_pid,
+                "daemon_session_slug": self.daemon_session_slug,
+                "enable_vision": self.enable_vision,
+                "warm_vision_enabled": self.warm_vision_enabled,
+            }
+
+        original_model = str(
+            meta.get("model_alias")
+            or meta.get("active_model")
+            or meta.get("model")
+            or ""
+        ).strip()
+        original_gpu = str(meta.get("gpu_tier") or meta.get("gpu") or "").strip()
 
         self.session_dir = state_dir
         self.state_dir = state_dir
         self.session_slug = str(meta.get("session_slug") or state_dir.name)
         self.session_id = str(meta.get("session_id") or self.session_slug.replace("platodoom-chat-", ""))
-        self.title = str(meta.get("title") or "Resumed Conversation")
+
+        raw_loaded_title = str(meta.get("title") or "").strip()
+        if is_placeholder_or_raw_title(raw_loaded_title):
+            first_user_msg = ""
+            for m in loaded_msgs:
+                if m.get("role") == "user" and str(m.get("content") or "").strip():
+                    first_user_msg = str(m["content"])
+                    break
+            self.title = derive_fallback_conversation_title(first_user_msg) if first_user_msg else "General Discussion"
+            self.title_source = "fallback"
+            self.title_generated = bool(first_user_msg)
+        else:
+            self.title = raw_loaded_title
+            self.title_source = str(meta.get("title_source") or "model")
+            self.title_generated = bool(meta.get("title_generated", True))
+
         self.created_at = str(meta.get("created_at") or self.created_at)
         self.updated_at = str(meta.get("updated_at") or self.updated_at)
 
-        target_model = str(
-            meta.get("model_alias")
-            or meta.get("active_model")
-            or meta.get("model")
-            or self.active_model
-        )
-        self.active_model = target_model
-        self.model_profile = _resolve_model_profile(self.active_model, self.config)
-        self.model_spec = self.model_profile
-        self.hf_repo_id = str(self.model_profile.get("hf_repo_id", self.active_model))
-        self.model_id = self.hf_repo_id
-        self.protocol_profile = _introspect_model_protocol(self.hf_repo_id, self.config)
+        model_changed_note: Optional[str] = None
+        if live_compute_snapshot is not None:
+            # Restore ALL live compute/model/GPU/engine/context/vision/lease state byte-for-byte unchanged
+            for attr_name, attr_val in live_compute_snapshot.items():
+                setattr(self, attr_name, attr_val)
+            self.owner_session_slug = (
+                self.session_slug
+                if live_compute_snapshot["gpu_role"] == "owner"
+                else live_compute_snapshot["owner_session_slug"]
+            )
+            if original_model and original_model != self.active_model:
+                orig_gpu_txt = f" on {original_gpu}" if original_gpu else ""
+                model_changed_note = (
+                    f"Originally created on '{original_model}'{orig_gpu_txt}; "
+                    f"resumed on currently active model '{self.active_model}' ({self.gpu_tier})."
+                )
+        else:
+            target_model = original_model or self.active_model
+            self.active_model = target_model
+            self.model_profile = _resolve_model_profile(self.active_model, self.config)
+            self.model_spec = self.model_profile
+            self.hf_repo_id = str(self.model_profile.get("hf_repo_id", self.active_model))
+            self.model_id = self.hf_repo_id
+            self.protocol_profile = _introspect_model_protocol(self.hf_repo_id, self.config)
 
-        if meta.get("gpu_tier"):
-            norm_t, nom_vram, mem_t, _ = _resolve_hardware_tier_info(str(meta["gpu_tier"]))
-            self.gpu_tier = norm_t
-            self.memory_type = mem_t
-            if meta.get("vram_total_gb") is not None:
-                self.vram_total_gb = float(meta["vram_total_gb"])
-            else:
-                self.vram_total_gb = nom_vram
-        if "stack_preset" in meta:
-            self.stack_preset = meta.get("stack_preset")
-        if "active_stack" in meta and isinstance(meta.get("active_stack"), dict):
-            self.active_stack = meta.get("active_stack")
-        if isinstance(meta.get("resident_models"), list):
-            self.resident_models = [str(m) for m in meta["resident_models"] if str(m).strip()]
-        if isinstance(meta.get("inactive_models"), list):
-            self.inactive_models = [str(m) for m in meta["inactive_models"] if str(m).strip()]
-        if isinstance(meta.get("model_agent_counts"), dict):
-            self.model_agent_counts = {str(k): int(v) for k, v in meta["model_agent_counts"].items()}
+            if meta.get("gpu_tier"):
+                norm_t, nom_vram, mem_t, _ = _resolve_hardware_tier_info(str(meta["gpu_tier"]))
+                self.gpu_tier = norm_t
+                self.memory_type = mem_t
+                if meta.get("vram_total_gb") is not None:
+                    self.vram_total_gb = float(meta["vram_total_gb"])
+                else:
+                    self.vram_total_gb = nom_vram
+            if "stack_preset" in meta:
+                self.stack_preset = meta.get("stack_preset")
+            if "active_stack" in meta and isinstance(meta.get("active_stack"), dict):
+                self.active_stack = meta.get("active_stack")
+            if isinstance(meta.get("resident_models"), list):
+                self.resident_models = [str(m) for m in meta["resident_models"] if str(m).strip()]
+            if isinstance(meta.get("inactive_models"), list):
+                self.inactive_models = [str(m) for m in meta["inactive_models"] if str(m).strip()]
+            if isinstance(meta.get("model_agent_counts"), dict):
+                self.model_agent_counts = {str(k): int(v) for k, v in meta["model_agent_counts"].items()}
+
         if isinstance(meta.get("last_batch_meta"), dict):
             self.last_batch_meta = dict(meta["last_batch_meta"])
         if meta.get("storage_uri"):
@@ -1877,16 +2563,6 @@ class PlatoSession:
         self.turn_count = sum(1 for m in self.messages if m.get("role") == "user")
 
         if warm_endpoint:
-            self.endpoint_url = warm_endpoint
-            self.bearer_token = warm_token
-            self.daemon_pid = warm_daemon_pid
-            self.gpu_role = warm_gpu_role
-            self.owned_daemon_pid = warm_owned_daemon_pid
-            self.adopted_daemon_pid = warm_adopted_daemon_pid
-            self.daemon_session_slug = warm_daemon_session_slug
-            self.owner_session_slug = self.session_slug if warm_gpu_role == "owner" else warm_owner_slug
-            if warm_vision_state is not None:
-                self.warm_vision_enabled = warm_vision_state
             if old_slug != self.session_slug:
                 try:
                     rebind_session_lease(
@@ -1943,6 +2619,10 @@ class PlatoSession:
             "model_alias": self.active_model,
             "hf_repo_id": self.hf_repo_id,
             "gpu_tier": self.gpu_tier,
+            "original_model": original_model or self.active_model,
+            "original_gpu": original_gpu or self.gpu_tier,
+            "compute_preserved": bool(warm_endpoint),
+            "model_changed_note": model_changed_note,
             "workflow_mode": self.workflow_mode,
             "access_mode": self.access_mode,
             "turn_count": self.turn_count,
@@ -1984,7 +2664,10 @@ class PlatoSession:
                 pass
 
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        self.title = str(title).strip() if (title and str(title).strip()) else "New Conversation"
+        explicit_t = str(title).strip() if (title and str(title).strip()) else ""
+        self.title = explicit_t if explicit_t else "New Conversation"
+        self.title_source = "user" if (explicit_t and not is_placeholder_or_raw_title(explicit_t)) else "default"
+        self.title_generated = self.title_source == "user"
         self.created_at = now_iso
         self.updated_at = now_iso
         self.turn_count = 0
@@ -2019,19 +2702,78 @@ class PlatoSession:
             "state_dir": str(self.session_dir),
         }
 
+    def clear_conversation(self) -> Dict[str, Any]:
+        """
+        AGY-style `/clear` (FS-019 §5.1):
+        - If current conversation has >= 1 user turn: saves and preserves it (ensuring a clean
+          human-readable title) and opens a brand-new conversation on the EXACT same model,
+          Colab notebook, live endpoint, and GPU (<= 250 ms, 0 reprovisioning).
+        - If current conversation has 0 user turns: resets cleanly in place without creating
+          junk zero-turn directories in `~/.platodoom/sessions/`.
+        """
+        if self._has_user_turns():
+            if is_placeholder_or_raw_title(self.title):
+                for m in self.messages:
+                    if m.get("role") == "user" and str(m.get("content") or "").strip():
+                        self.title = derive_fallback_conversation_title(str(m["content"]))
+                        if self.title_source == "default":
+                            self.title_source = "fallback"
+                        break
+            prev_slug = self.session_slug
+            prev_title = self.title
+            created = self.start_new_conversation()
+            return {
+                **created,
+                "saved_previous": True,
+                "previous_session_slug": prev_slug,
+                "previous_title": prev_title,
+                "endpoint_url": self.endpoint_url,
+            }
+
+        # 0-turn empty conversation: reset cleanly in-place with zero junk directories created
+        self.messages = [{"role": "system", "content": self._build_system_prompt()}]
+        self.turn_count = 0
+        self.total_prompt_tokens = 0
+        self.total_completion_tokens = 0
+        self.title = "New Conversation"
+        self.title_source = "default"
+        self.title_generated = False
+        self._omp_session_approved_tools.clear()
+        self.close_omp_rpc_session()
+        return {
+            "ok": True,
+            "saved_previous": False,
+            "session_id": self.session_id,
+            "session_slug": self.session_slug,
+            "title": self.title,
+            "active_model": self.active_model,
+            "gpu_tier": self.gpu_tier,
+            "endpoint_url": self.endpoint_url,
+            "workflow_mode": self.workflow_mode,
+            "access_mode": self.access_mode,
+            "message_count": len(self.messages),
+            "state_dir": str(self.session_dir),
+        }
+
     def rename_conversation(self, new_title: str) -> Dict[str, Any]:
         """Updates the current conversation title and persists `session.json` and `transcript.jsonl` (FR-4.2)."""
         cleaned = str(new_title or "").strip()
         if not cleaned:
             raise ValueError("Conversation title cannot be empty.")
-        self.title = cleaned[:120]
+        with self._title_lock:
+            self.title = cleaned[:120]
+            self.title_source = "user"
+            self.title_generated = True
         self.save_state()
-        self.append_transcript_event({"event": "session_rename", "title": self.title})
+        self.append_transcript_event(
+            {"event": "session_rename", "title": self.title, "title_source": "user"}
+        )
         return {
             "ok": True,
             "session_id": self.session_id,
             "session_slug": self.session_slug,
             "title": self.title,
+            "title_source": "user",
         }
 
     def _workspace_has_active_endpoint_record(self) -> bool:
@@ -4553,13 +5295,21 @@ class PlatoSession:
             }
 
         if cmd in ("/history", "/sessions"):
-            saved = list_saved_sessions(sessions_root=self.session_dir.parent)
-            seen_slugs = {str(s.get("session_slug")) for s in saved}
-            for active_s in list_active_sessions():
-                a_slug = str(active_s.get("session_slug") or "")
-                if a_slug and a_slug not in seen_slugs and "-sub-" not in a_slug:
-                    saved.append(active_s)
-                    seen_slugs.add(a_slug)
+            show_all = arg.strip().lower() in ("--all", "-a", "all")
+            scan_warnings: List[Dict[str, str]] = []
+            saved = list_saved_sessions(
+                sessions_root=self.session_dir.parent,
+                human_only=not show_all,
+                extra_sessions_roots=self._get_extra_sessions_roots(),
+                warnings_out=scan_warnings,
+            )
+            if show_all:
+                seen_slugs = {str(s.get("session_slug")) for s in saved}
+                for active_s in list_active_sessions():
+                    a_slug = str(active_s.get("session_slug") or "")
+                    if a_slug and a_slug not in seen_slugs and "-sub-" not in a_slug:
+                        saved.append(active_s)
+                        seen_slugs.add(a_slug)
             try:
                 all_leases = list_all_endpoint_leases(env=self.env)
             except Exception:
@@ -4582,7 +5332,7 @@ class PlatoSession:
             from platodoom.security import sanitize_record_for_display
 
             saved = [sanitize_record_for_display(entry) if isinstance(entry, Mapping) else entry for entry in saved]
-            lines = [f"Saved Conversations / Discovered Sessions ({len(saved)}):"]
+            lines = [f"Saved Conversations ({len(saved)}):"]
             try:
                 from platodoom.repl import format_sessions_table
 
@@ -4593,41 +5343,85 @@ class PlatoSession:
                     s_slug = s.get("session_slug", "")
                     active_mark = " *active*" if s_slug == self.session_slug else ""
                     lines.append(
-                        f"  [{s_idx}] {s_slug}{active_mark} · title='{s.get('title', 'New Conversation')}' "
-                        f"model={s.get('active_model') or s.get('model_alias')} gpu={s.get('gpu_tier')} "
-                        f"mode={s.get('workflow_mode', 'build')} turns={s.get('turn_count', 0)} "
+                        f"  [{s_idx}] {s.get('title', 'General Discussion')}{active_mark} · "
+                        f"turns={s.get('turn_count', 0)} model={s.get('active_model') or s.get('model_alias')} "
                         f"updated={s.get('updated_at', '')}"
                     )
+            for warn in scan_warnings:
+                lines.append(f"  [warning] Skipped corrupt session {warn.get('slug')}: {warn.get('error')}")
             return {
                 "ok": True,
                 "handled": True,
                 "command": cmd,
                 "sessions": saved,
+                "warnings": scan_warnings,
                 "active_session_slug": self.session_slug,
                 "output": "\n".join(lines),
             }
 
         if cmd == "/resume":
+            extra_roots = self._get_extra_sessions_roots()
             if not arg:
-                saved = list_saved_sessions(sessions_root=self.session_dir.parent)
+                scan_warnings = []
+                saved = list_saved_sessions(
+                    sessions_root=self.session_dir.parent,
+                    human_only=True,
+                    extra_sessions_roots=extra_roots,
+                    warnings_out=scan_warnings,
+                )
+                if not saved:
+                    out_msg = "No saved conversations found."
+                else:
+                    try:
+                        from platodoom.repl import format_resume_picker
+
+                        out_msg = format_resume_picker(saved, active_slug=self.session_slug)
+                    except Exception:
+                        out_msg = "\n".join(
+                            f"  [{s['index']}] {s['title']} ({s.get('turn_count', 0)} turns)"
+                            for s in saved
+                        )
                 return {
-                    "ok": False,
+                    "ok": True,
                     "handled": True,
                     "command": "/resume",
+                    "needs_interactive_picker": True,
                     "sessions": saved,
-                    "error": "Usage: /resume <index|session_id|latest|title>",
-                    "output": "Usage: /resume <index|session_id|latest|title>",
+                    "warnings": scan_warnings,
+                    "output": out_msg,
                 }
             try:
-                resumed = self.resume_conversation(arg)
-            except Exception as exc:
-                return {
-                    "ok": False,
-                    "handled": True,
-                    "command": "/resume",
-                    "error": str(exc),
-                    "output": f"Failed to resume session '{arg}': {exc}",
-                }
+                resumed = self.resume_conversation(
+                    arg,
+                    human_only=True,
+                    extra_sessions_roots=extra_roots,
+                )
+            except Exception as first_exc:
+                # Allow explicit slug/id fallback if non-digit and not in human_only
+                if not arg.isdigit() and arg.lower() not in ("latest", "last", "recent"):
+                    try:
+                        resumed = self.resume_conversation(
+                            arg,
+                            human_only=False,
+                            extra_sessions_roots=extra_roots,
+                        )
+                    except Exception:
+                        return {
+                            "ok": False,
+                            "handled": True,
+                            "command": "/resume",
+                            "error": str(first_exc),
+                            "output": f"Failed to resume conversation '{arg}': {first_exc}",
+                        }
+                else:
+                    return {
+                        "ok": False,
+                        "handled": True,
+                        "command": "/resume",
+                        "error": str(first_exc),
+                        "output": f"Failed to resume conversation '{arg}': {first_exc}",
+                    }
+            note_suffix = f"\n  Note: {resumed['model_changed_note']}" if resumed.get("model_changed_note") else ""
             return {
                 "ok": True,
                 "handled": True,
@@ -4635,9 +5429,8 @@ class PlatoSession:
                 "resumed": resumed,
                 **resumed,
                 "output": (
-                    f"Resumed conversation '{self.session_slug}' ('{self.title}') · "
-                    f"model={self.active_model} gpu={self.gpu_tier} mode={self.workflow_mode} "
-                    f"messages={len(self.messages)}"
+                    f"Resumed conversation '{self.title}' ({self.turn_count} turns) · "
+                    f"active model={self.active_model} ({self.gpu_tier}), mode={self.workflow_mode}{note_suffix}"
                 ),
             }
 
@@ -4840,27 +5633,46 @@ class PlatoSession:
             return status_info
 
         if cmd == "/skills":
-            want_global = arg.strip().lower() in ("--global", "-g", "global", "all", "--all")
-            active_caps = (
-                _discover_capabilities(self.workspace_dir, home_dir=self.home_dir, include_global=True)
-                if want_global
-                else self.capabilities
+            from platodoom.skills import (
+                detect_builtin_skill_collisions,
+                list_discoverable_skills,
+                scan_standalone_skills,
             )
-            skills = active_caps.get("skills") or {}
-            scope_label = "Workspace + Global" if want_global else "Workspace"
-            lines = [f"Discovered Skills [{scope_label}] ({len(skills)}):"]
-            for s_name, s_meta in sorted(skills.items()):
-                eco = s_meta.get("ecosystem", "unknown")
-                scope = s_meta.get("scope", "project")
-                desc = str(s_meta.get("description", ""))[:90]
-                lines.append(f"  - {s_name} [{eco}/{scope}]: {desc}")
+
+            eff_env = self.env if self._explicit_env else os.environ
+            scan_res = scan_standalone_skills(env=eff_env)
+            listing = list_discoverable_skills(include_all=True, env=eff_env)
+            collisions = detect_builtin_skill_collisions(BUILTIN_SLASH_COMMANDS, scan_res)
+            skills_list = list(listing.get("skills") or [])
+            if not scan_res.exists:
+                out_text = (
+                    f"Standalone skills directory not initialized: {scan_res.skills_dir}\n"
+                    "Run `platodoom skills seed` to copy and normalize your standalone skills."
+                )
+            else:
+                auto_cnt = sum(1 for s in skills_list if not s.get("disable_model_invocation"))
+                slash_cnt = sum(1 for s in skills_list if s.get("disable_model_invocation"))
+                lines = [
+                    f"Standalone PlatoDoom Skills ({len(skills_list)} total: {auto_cnt} auto-invocable, {slash_cnt} slash-only) — {scan_res.skills_dir}:"
+                ]
+                for s_item in skills_list:
+                    mode_tag = "slash-only" if s_item.get("disable_model_invocation") else "auto-invocable"
+                    desc = str(s_item.get("description") or "")[:92]
+                    lines.append(f"  /{s_item['name']}  [{mode_tag}]  — {desc}")
+                for col in collisions:
+                    lines.append(f"  [collision warning] {col['message']}")
+                for warn in scan_res.warnings:
+                    lines.append(f"  [warning] {warn.get('skill_dir')}: {warn.get('error')}")
+                out_text = "\n".join(lines)
             return {
-                "ok": True,
+                "ok": scan_res.exists,
                 "handled": True,
                 "command": "/skills",
-                "include_global": want_global,
-                "skills": skills,
-                "output": "\n".join(lines),
+                "skills_dir": scan_res.skills_dir,
+                "skills": skills_list,
+                "collisions": collisions,
+                "warnings": list(scan_res.warnings),
+                "output": out_text,
             }
 
         if cmd == "/mcp":
@@ -5054,19 +5866,79 @@ class PlatoSession:
             }
 
         if cmd == "/clear":
-            if self.messages and self.messages[0].get("role") == "system":
-                self.messages = [self.messages[0]]
+            cleared = self.clear_conversation()
+            if cleared.get("saved_previous"):
+                out_msg = (
+                    f"Saved previous conversation ('{cleared.get('previous_title', '')}') and started a fresh "
+                    f"conversation on active model={self.active_model} ({self.gpu_tier}) — 0 reprovisioning."
+                )
             else:
-                self.messages = []
-            self.turn_count = 0
-            self.close_omp_rpc_session()
-            self.save_state()
+                out_msg = (
+                    f"Conversation reset cleanly on active model={self.active_model} ({self.gpu_tier}) "
+                    "(0 prior turns; no empty session saved)."
+                )
             return {
                 "ok": True,
                 "handled": True,
                 "command": "/clear",
-                "message_count": len(self.messages),
-                "output": f"Cleared conversation history (retained system prompt, messages={len(self.messages)}).",
+                **cleared,
+                "output": out_msg,
+            }
+
+        if cmd == "/sandcastle":
+            from platodoom.sandcastle import run_sandcastle_cli
+
+            try:
+                sc_argv = shlex.split(arg) if arg else ["--help"]
+            except ValueError as exc:
+                return {
+                    "ok": False,
+                    "handled": True,
+                    "command": "/sandcastle",
+                    "error": f"Invalid /sandcastle arguments: {exc}",
+                    "output": f"Invalid /sandcastle arguments: {exc}",
+                }
+            captured_lines: List[str] = []
+            rc = run_sandcastle_cli(
+                sc_argv,
+                active_session=self,
+                output_fn=captured_lines.append,
+                env=self.env if self._explicit_env else os.environ,
+            )
+            return {
+                "ok": rc == 0,
+                "handled": True,
+                "command": "/sandcastle",
+                "exit_code": rc,
+                "output": "\n".join(captured_lines),
+            }
+
+        if cmd == "/rsi":
+            from platodoom.rsi.cli import run_rsi_cli
+
+            try:
+                rsi_argv = shlex.split(arg) if arg else ["--help"]
+            except ValueError as exc:
+                return {
+                    "ok": False,
+                    "handled": True,
+                    "command": "/rsi",
+                    "error": f"Invalid /rsi arguments: {exc}",
+                    "output": f"Invalid /rsi arguments: {exc}",
+                }
+            captured_lines = []
+            rc = run_rsi_cli(
+                rsi_argv,
+                active_session=self,
+                output_fn=captured_lines.append,
+                env=self.env if self._explicit_env else os.environ,
+            )
+            return {
+                "ok": rc == 0,
+                "handled": True,
+                "command": "/rsi",
+                "exit_code": rc,
+                "output": "\n".join(captured_lines),
             }
 
         if cmd in ("/exit", "/quit"):
@@ -5285,17 +6157,21 @@ class PlatoSession:
                 "  /films [open|swap|status|stop|modes]          Launch /films Studio GUI (or jump straight to Character Swap channel)\n"
                 "  /plan [<prompt>]           Switch to read-only Plan Mode (inspect & design without modifying files)\n"
                 "  /build [<prompt>]          Switch to Build Mode (enable write_file, edit_file, and shell commands)\n"
-                "  /model [<alias>]           Show or switch the active model across all 14 priority Qwen/DeepSeek models\n"
+                "  /model [<alias>]           Show or switch the active model across catalog models\n"
                 "  /gpu [<tier>]              Show or switch Colab GPU/TPU tier (G4, H100, A100-80GB, A100, v6e-1, L4, T4, v5e-1)\n"
                 "  /stack [<preset>|solo]     Configure Solo (x=1) or Co-Resident Multi-Model Stack (x=2..3) preset\n"
                 "  /access [<mode>]           Show or switch access mode (read-only, confirm-writes, workspace-write, full-access)\n"
-                "  /history | /sessions       List saved conversations in ~/.platodoom/sessions/\n"
-                "  /resume <#|id|latest>      Resume a saved conversation on the warm GPU\n"
+                "  /clear                     Save current conversation (if non-empty) and start fresh on the exact same model & GPU\n"
+                "  /resume [<#|latest|title>] Open interactive named conversation picker or resume directly on active model & GPU\n"
+                "  /history | /sessions       List saved human conversations in ~/.platodoom/sessions/ (--all for internal)\n"
                 "  /new [<title>]             Save current conversation and start a fresh conversation\n"
                 "  /rename <new_title>        Rename the current conversation\n"
                 "  /delete-session <#|id>     Delete a saved conversation from disk\n"
+                "  /skills                    List standalone skills in ~/.platodoom/skills/ (auto-invocable vs slash-only)\n"
+                "  /<skill-name> [args]       Directly invoke any standalone skill (bypassing discovery; works for slash-only skills too)\n"
+                "  /sandcastle <task|spec>    Launch a local-Mac worktree Sandcastle using the active Colab model and/or AGY models\n"
+                "  /rsi <preflight|run|status|trend>  Run the AFK RSI Factory reusing the active Colab model & GPU\n"
                 "  /status                    Show active model, GPU tier, workflow mode, tunnel health, and context stats\n"
-                "  /skills                    List all discovered multi-ecosystem skills\n"
                 "  /mcp                       List all discovered MCP servers\n"
                 "  /dirs [<path>]             Show or add authorized workspace directories\n"
                 "  /compact                   Compact conversation history to free context window\n"
@@ -5303,6 +6179,48 @@ class PlatoSession:
                 "  /shutdown [--force]        Detach borrower lease or safely terminate owned GPU (--force overrides active borrowers)"
             )
             return {"ok": True, "handled": True, "command": "/help", "output": help_text}
+
+        # Direct User Slash Invocation of standalone skills (`~/.platodoom/skills/`, FS-019 §2.2.3)
+        # Bypasses discovery completely (<= 50 ms), preserves `?`, `-`, `_`, and allows BOTH
+        # `disable-model-invocation: false` and `disable-model-invocation: true` skills.
+        from platodoom.skills import (
+            format_slash_skill_turn_prompt,
+            read_standalone_skill,
+            scan_standalone_skills,
+            suggest_unknown_slash_command,
+        )
+
+        eff_skills_env = self.env if self._explicit_env else os.environ
+        raw_cmd_token = parts[0]
+        skill_query = raw_cmd_token[1:]
+        skill_res = read_standalone_skill(
+            skill_query,
+            caller_mode="user",
+            env=eff_skills_env,
+        )
+        if skill_res.get("ok"):
+            prompt_to_run = format_slash_skill_turn_prompt(skill_res, user_task=arg)
+            return {
+                "ok": True,
+                "handled": True,
+                "command": raw_cmd_token,
+                "skill_invocation": True,
+                "skill_name": skill_res["name"],
+                "skill_file": skill_res["skill_file"],
+                "skill_dir": skill_res["skill_dir"],
+                "disable_model_invocation": bool(skill_res.get("disable_model_invocation", False)),
+                "invocation_mode": skill_res.get("invocation_mode", "auto-invocable"),
+                "sibling_files": list(skill_res.get("sibling_files") or []),
+                "elapsed_ms": float(skill_res.get("elapsed_ms") or 0.0),
+                "follow_up_prompt": prompt_to_run,
+                "custom_command_prompt": prompt_to_run,
+                "display_user_prompt": cmdline,
+                "output": (
+                    f"Loaded standalone skill /{skill_res['name']} "
+                    f"[{skill_res.get('invocation_mode', 'auto-invocable')}] "
+                    f"({float(skill_res.get('elapsed_ms') or 0.0):.1f} ms)."
+                ),
+            }
 
         # Check discovered custom slash commands
         custom_cmds = self.capabilities.get("commands") or {}
@@ -5318,15 +6236,24 @@ class PlatoSession:
                 "command": cmd,
                 "follow_up_prompt": prompt_to_run,
                 "custom_command_prompt": prompt_to_run,
+                "display_user_prompt": cmdline,
                 "output": f"Loaded custom command /{cmd_key} ({cmd_meta.get('ecosystem', 'custom')}).",
             }
 
+        scan_for_suggest = scan_standalone_skills(env=eff_skills_env)
+        suggestions = suggest_unknown_slash_command(raw_cmd_token, BUILTIN_SLASH_COMMANDS, scan_for_suggest)
+        suggest_hint = f" Did you mean: {', '.join(suggestions)}?" if suggestions else ""
+        err_unknown = (
+            f"Unknown slash command or skill '{raw_cmd_token}'.{suggest_hint} "
+            "Type `/skills` to inspect standalone skills or `/help` for built-in commands."
+        )
         return {
             "ok": False,
             "handled": True,
-            "command": cmd,
-            "error": f"Unknown slash command '{cmd}'. Type /help for available commands.",
-            "output": f"Unknown slash command '{cmd}'. Type /help for available commands.",
+            "command": raw_cmd_token,
+            "suggestions": suggestions,
+            "error": err_unknown,
+            "output": err_unknown,
         }
 
     @staticmethod
@@ -5849,21 +6776,26 @@ class PlatoSession:
         approval_handler: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
         cancel_event: Optional[threading.Event] = None,
         max_time_sec: Optional[float] = None,
+        display_user_prompt: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Unconditionally executes a conversational turn through the native `omp` coding-agent harness
         (with bidirectional JSON-Lines RPC approval when interactive confirmation is active) and
         synchronizes local session persistence (`messages.json`, `session.json`, `transcript.jsonl`).
         """
+        eff_display_prompt = str(display_user_prompt if display_user_prompt is not None else user_prompt or "").strip()
         if user_prompt.strip().startswith("/"):
             slash_res = self.handle_slash_command(user_prompt.strip())
             follow_up = slash_res.get("custom_command_prompt") or slash_res.get("follow_up_prompt")
             if not follow_up:
                 return slash_res
+            eff_display_prompt = str(slash_res.get("display_user_prompt") or eff_display_prompt)
             user_prompt = str(follow_up)
 
-        if self.title in ("", "New Conversation") and user_prompt.strip():
-            self.title = user_prompt.strip().splitlines()[0].strip()[:60]
+        if is_placeholder_or_raw_title(self.title) and eff_display_prompt:
+            self.title = derive_fallback_conversation_title(eff_display_prompt)
+            if self.title_source == "default":
+                self.title_source = "fallback"
 
         if self.endpoint_url:
             try:
@@ -6123,6 +7055,23 @@ class PlatoSession:
                 non_interactive_approval_blocked=non_interactive_approval_blocked,
             )
 
+        from platodoom.skills import build_skill_discovery_prompt_pointer
+
+        skill_discovery_pointer = build_skill_discovery_prompt_pointer(env=eff_base_env)
+        if cap_addendum and skill_discovery_pointer:
+            combined_append_prompt: Optional[str] = f"{cap_addendum}\n\n{skill_discovery_pointer}"
+        else:
+            combined_append_prompt = cap_addendum or skill_discovery_pointer or None
+
+        # Export ONLY non-secret session pointers into omp's shell env (RC-3 Secret Hygiene: zero bearer tokens!)
+        omp_child_env: Dict[str, str] = dict(os.environ)
+        if eff_base_env:
+            omp_child_env.update({str(k): str(v) for k, v in eff_base_env.items()})
+        omp_child_env["PLATODOOM_ACTIVE_SESSION_DIR"] = str(self.session_dir)
+        omp_child_env["PLATODOOM_ACTIVE_SESSION_SLUG"] = str(self.session_slug)
+        omp_child_env["PLATODOOM_ACTIVE_MODEL"] = str(self.active_model)
+        omp_child_env["PLATODOOM_ACTIVE_GPU"] = str(self.gpu_tier)
+
         omp_call_kwargs: Dict[str, Any] = {
             "prompt": eff_prompt,
             "cwd": eff_cwd,
@@ -6144,6 +7093,7 @@ class PlatoSession:
             "session_approved_tools": policy["session_approved_tools"],
             "disable_mcp": bool(policy["disable_mcp"]),
             "agent_dir": omp_agent_dir,
+            "no_skills": True,
             "no_extensions": bool(policy["no_extensions"]),
             "add_dirs": extra_add_dirs or None,
             "gpu_tier": self.gpu_tier,
@@ -6153,8 +7103,8 @@ class PlatoSession:
             "enable_completion_closeout": False,
             "max_time_sec": max_time_sec,
             "cancel_event": cancel_event,
-            "base_env": eff_base_env,
-            "append_system_prompt": cap_addendum,
+            "base_env": omp_child_env,
+            "append_system_prompt": combined_append_prompt,
         }
         if use_persistent_rpc and eff_rpc_session is not None:
             omp_call_kwargs["persistent_rpc"] = True
@@ -6280,6 +7230,21 @@ class PlatoSession:
             )
 
         self.save_state()
+        if (
+            omp_ok
+            and self._should_auto_name_conversation()
+            and self.turn_count == 1
+            and not self.title_generated
+            and self.title_source not in ("model", "user")
+        ):
+            served_for_title = None
+            if isinstance(verified_live_rec, Mapping) and verified_live_rec.get("id"):
+                served_for_title = str(verified_live_rec["id"])
+            self._schedule_lightweight_title_generation(
+                display_user_prompt=eff_display_prompt,
+                assistant_reply=resp_txt,
+                served_model_id=served_for_title,
+            )
         if self.endpoint_url:
             try:
                 heartbeat_lease(
@@ -6365,6 +7330,7 @@ def invoke_subagent(
     use_cache: Optional[bool] = None,
     force_refresh: bool = False,
     launch_barrier: Optional[threading.Barrier] = None,
+    skill_paths: Optional[Sequence[str | Path]] = None,
 ) -> Dict[str, Any]:
     """
     Spawns an isolated child subagent tool loop (FR-3.1, FR-6, AC-4, Spec 867).
@@ -6474,14 +7440,27 @@ def invoke_subagent(
         no_colab=bool(getattr(parent_session, "_no_colab", False)) if parent_session else False,
     )
 
-    # Propagate RULE[user_global] and LANGUAGE.md invariants into the child subagent prompt
-    subagent_task_prompt = (
-        f"[Subagent Role: {role}]\n"
+    # Propagate RULE[user_global], LANGUAGE.md invariants, and explicit standalone SKILL.md paths
+    propagated_skill_files: List[str] = []
+    skill_paths_block = ""
+    if skill_paths:
+        from platodoom.skills import format_propagated_skill_paths_block, resolve_skill_paths
+
+        eff_skill_env = parent_session.env if (parent_session and parent_session._explicit_env) else os.environ
+        resolved_skills = resolve_skill_paths(skill_paths, env=eff_skill_env)
+        propagated_skill_files = [item["skill_file"] for item in resolved_skills]
+        skill_paths_block = format_propagated_skill_paths_block(resolved_skills)
+
+    subagent_prompt_parts = [
+        f"[Subagent Role: {role}]",
         "Invariants: Follow LANGUAGE.md ({errors}, {correctness}, {functionality}, {correct required outputs}, "
         "{sufficient}, {insufficient}) and RULE[user_global] (First-Principles Modeling, Root-Cause Ownership, "
-        "Fail Fast, Runtime Reality Verification).\n\n"
-        f"Task:\n{prompt}"
-    )
+        "Fail Fast, Runtime Reality Verification).",
+    ]
+    if skill_paths_block:
+        subagent_prompt_parts.append(skill_paths_block)
+    subagent_prompt_parts.append(f"Task:\n{prompt}")
+    subagent_task_prompt = "\n\n".join(subagent_prompt_parts)
 
     eff_stream = (not same_gpu_reused) if stream is None else bool(stream)
     if launch_barrier is not None:
@@ -6524,6 +7503,7 @@ def invoke_subagent(
             "summary": turn_res.get("response", "") if sub_ok else (sub_err or f"Subagent '{role}' failed"),
             "response": turn_res.get("response", ""),
             "files_modified": turn_res.get("files_modified", []),
+            "skill_paths": propagated_skill_files,
             "tool_steps": tool_steps_count,
             "turns_used": turns_used_count,
             "cache_hit": bool(turn_res.get("cache_hit", False)),
@@ -6602,6 +7582,7 @@ def invoke_parallel_subagents(
             use_cache=spec.get("use_cache", use_cache),
             force_refresh=bool(spec.get("force_refresh", force_refresh)),
             launch_barrier=sync_barrier,
+            skill_paths=spec.get("skill_paths"),
         )
         return idx, res
 

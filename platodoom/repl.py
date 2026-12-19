@@ -8,6 +8,7 @@ visual_taste_direction_859_v1, LANGUAGE.md, RULE[user_global]
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import functools
 import inspect
 import json
@@ -15,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import select
+import shlex
 import shutil
 import signal
 import sys
@@ -1133,8 +1135,105 @@ def format_repl_prompt(session: Any) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 5. Multi-Conversation History Table Formatter (FR-4.1, FR-4.2, VC-4)
+# 5. Multi-Conversation Picker & History Table Formatters (FR-4.1, FR-4.2, FS-019 §5.2)
 # ---------------------------------------------------------------------------
+
+def format_relative_time(
+    updated_at_epoch: Optional[float] = None,
+    updated_at: Optional[str] = None,
+    *,
+    now_epoch: Optional[float] = None,
+) -> str:
+    """Formats a compact human-readable relative timestamp ('just now', '5m ago', '2h ago', '3d ago')."""
+    now = float(now_epoch) if now_epoch is not None else time.time()
+    ts_epoch: Optional[float] = None
+    if isinstance(updated_at_epoch, (int, float)) and float(updated_at_epoch) > 0:
+        ts_epoch = float(updated_at_epoch)
+    elif updated_at:
+        raw = str(updated_at).strip()
+        try:
+            iso = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+            ts_epoch = datetime.fromisoformat(iso).timestamp()
+        except Exception:
+            return raw.replace("T", " ")[:16] or "unknown"
+
+    if ts_epoch is None:
+        return "unknown"
+
+    delta = max(0.0, now - ts_epoch)
+    if delta < 45:
+        return "just now"
+    if delta < 3600:
+        return f"{int(delta // 60)}m ago"
+    if delta < 86400:
+        return f"{int(delta // 3600)}h ago"
+    if delta < 172800:
+        return "yesterday"
+    if delta < 14 * 86400:
+        return f"{int(delta // 86400)}d ago"
+    return datetime.fromtimestamp(ts_epoch, tz=timezone.utc).strftime("%Y-%m-%d")
+
+
+def _clean_display_title_for_picker(session_entry: Dict[str, Any], max_len: int = 54) -> str:
+    """Guarantees a human-readable conversation title (never raw `platodoom-chat-<hex>` or UUIDs)."""
+    from platodoom.session import derive_fallback_conversation_title, is_placeholder_or_raw_title
+
+    raw = str(session_entry.get("title") or "").strip()
+    if is_placeholder_or_raw_title(raw):
+        raw = derive_fallback_conversation_title(raw)
+    if len(raw) > max_len:
+        return raw[: max_len - 3].rstrip() + "..."
+    return raw
+
+
+def format_resume_picker(
+    sessions: List[Dict[str, Any]],
+    active_slug: Optional[str] = None,
+    *,
+    active_session_slug: Optional[str] = None,
+) -> str:
+    """
+    Renders the AGY-style interactive `/resume` conversation picker (FS-019 §5.2):
+    human-readable conversation title is primary (never raw UUIDs or `platodoom-chat-<hex>`),
+    paired with concise relative timestamp, turn count, workspace basename, and original model.
+    """
+    eff_active = active_slug or active_session_slug
+    w = get_term_width()
+    lines: List[str] = []
+    lines.append(bold("Saved Conversations:"))
+    lines.append(dim(f"  {BOX_HORIZONTAL * max(20, w - 6)}"))
+
+    for idx, s in enumerate(sessions, start=1):
+        row_idx = int(s.get("index") or idx)
+        slug = str(s.get("session_slug") or s.get("session_id") or "")
+        is_active = bool(eff_active and slug == eff_active)
+        marker = bold(green("*")) if is_active else " "
+        title = _clean_display_title_for_picker(s, max_len=56)
+
+        turns = int(s.get("turn_count") or 0)
+        turn_lbl = f"{turns} turn" if turns == 1 else f"{turns} turns"
+        rel_time = format_relative_time(s.get("updated_at_epoch"), s.get("updated_at"))
+        ws_raw = str(s.get("workspace_dir") or "").strip()
+        ws_name = Path(ws_raw).name if ws_raw else ""
+        orig_model = str(s.get("active_model") or s.get("model_alias") or s.get("model") or "").strip()
+
+        meta_parts = [rel_time, turn_lbl]
+        if ws_name:
+            meta_parts.append(ws_name)
+        if orig_model:
+            meta_parts.append(orig_model)
+        meta_str = dim(f"({' · '.join(meta_parts)})")
+
+        active_badge = f" {green('[active]')}" if is_active else ""
+        idx_str = bold(cyan(f"[{row_idx}]"))
+        lines.append(f"{marker} {idx_str} {bold(title)}{active_badge}  {meta_str}")
+
+    lines.append(dim(f"  {BOX_HORIZONTAL * max(20, w - 6)}"))
+    lines.append(
+        dim("Select by number, title substring, or 'latest' (resumes on your currently active model & GPU; Enter / q to cancel).")
+    )
+    return "\n".join(lines)
+
 
 def format_sessions_table(
     sessions: List[Dict[str, Any]],
@@ -1142,58 +1241,44 @@ def format_sessions_table(
     *,
     active_session_slug: Optional[str] = None,
 ) -> str:
-    """Renders the aligned, high-taste saved sessions history table with GPU ownership/borrower columns."""
+    """Renders the aligned saved conversations table with human-readable titles as the primary column."""
     eff_active = active_slug or active_session_slug
     w = get_term_width()
     lines: List[str] = []
     lines.append("Saved Conversations (~/.platodoom/sessions/):\n")
 
-    hdr = f"  {'#':<3} {'ID':<10} {'Title':<45} {'Model':<10} {'GPU':<5} {'Mode':<6} {'Msgs':<5} {'Tokens':<8} {'Updated':<16} {'Role':<9} {'Borrowers'}"
+    hdr = f"  {'#':<3} {'Conversation':<46} {'Turns':<6} {'Updated':<11} {'Model':<14} {'GPU':<9} {'Mode':<6}"
     lines.append(dim(hdr))
-    lines.append(dim(f"  {BOX_HORIZONTAL * (w - 6)}"))
+    lines.append(dim(f"  {BOX_HORIZONTAL * max(20, w - 6)}"))
 
     for idx, s in enumerate(sessions, start=1):
+        row_idx = int(s.get("index") or idx)
         slug = str(s.get("session_slug", s.get("session_id", "")))
-        short_id = slug.replace("platodoom-chat-", "")[:8] or slug[:8]
-        is_active = (slug == eff_active)
+        is_active = bool(eff_active and slug == eff_active)
         marker = bold(green("*")) if is_active else " "
 
-        title = str(s.get("title", "Untitled Session"))
-        if len(title) > 42:
-            title = title[:39] + "..."
-
-        model = str(s.get("active_model", s.get("model", "qwen-9b")))[:9]
-        gpu = str(s.get("gpu_tier", s.get("gpu", "T4")))[:4]
+        title = _clean_display_title_for_picker(s, max_len=44)
+        turns = str(int(s.get("turn_count", 0)))
+        rel_updated = format_relative_time(s.get("updated_at_epoch"), s.get("updated_at"))
+        model = str(s.get("active_model", s.get("model", "")))[:13]
+        gpu = str(s.get("gpu_tier", s.get("gpu", "")))[:8]
         wf = str(s.get("workflow_mode", "build")).upper()[:5]
         mode_str = cyan(wf) if wf == "PLAN" else green(wf)
 
-        msgs = str(s.get("message_count", len(s.get("messages", []))))
-        toks = f"{int(s.get('estimated_tokens', 0)):,}"
-        raw_updated = str(s.get("updated_at", "")).replace("T", " ")[:16] or "unknown"
-
-        raw_role = str(s.get("gpu_role") or s.get("role") or "idle").lower()[:8]
-        role_str = green(raw_role) if raw_role == "owner" else (cyan(raw_role) if raw_role == "borrower" else dim(raw_role))
-        b_cnt = s.get("active_borrower_count")
-        borrowers_str = str(int(b_cnt)) if isinstance(b_cnt, int) else "-"
-
-        idx_str = bold(f"[{idx}]")
+        idx_str = bold(f"[{row_idx}]")
         row = (
             f"{marker} {_pad_visible(idx_str, 3)} "
-            f"{_pad_visible(short_id, 10)} "
-            f"{_pad_visible(title, 45)} "
-            f"{_pad_visible(model, 10)} "
-            f"{_pad_visible(gpu, 5)} "
-            f"{_pad_visible(mode_str, 6)} "
-            f"{_pad_visible(msgs, 5)} "
-            f"{_pad_visible(toks, 8)} "
-            f"{_pad_visible(dim(raw_updated), 16)} "
-            f"{_pad_visible(role_str, 9)} "
-            f"{borrowers_str}"
+            f"{_pad_visible(title, 46)} "
+            f"{_pad_visible(turns, 6)} "
+            f"{_pad_visible(dim(rel_updated), 11)} "
+            f"{_pad_visible(model, 14)} "
+            f"{_pad_visible(gpu, 9)} "
+            f"{_pad_visible(mode_str, 6)}"
         )
         lines.append(row)
 
-    lines.append(dim(f"  {BOX_HORIZONTAL * (w - 6)}"))
-    lines.append(dim("* Active session. Use `/resume <#|id>` or `platodoom --resume <#|id>` to switch conversations."))
+    lines.append(dim(f"  {BOX_HORIZONTAL * max(20, w - 6)}"))
+    lines.append(dim("* Active conversation. Use `/resume` to open the interactive picker or `/resume <#|latest|title>`."))
     return "\n".join(lines)
 
 
@@ -2299,19 +2384,128 @@ def run_interactive_repl(
                         return 0
                     continue
                 elif cmd_root == "/resume" and hasattr(session, "resume_conversation"):
-                    if not cmd_arg:
-                        output_fn("Usage: `/resume <#|id>`")
-                        continue
+                    from platodoom.session import list_saved_sessions
+
+                    sessions_parent = getattr(getattr(session, "session_dir", None), "parent", None)
+                    extra_roots = (
+                        session._get_extra_sessions_roots()
+                        if callable(getattr(session, "_get_extra_sessions_roots", None))
+                        else []
+                    )
+                    selection = cmd_arg
+                    if not selection:
+                        scan_warnings: List[Dict[str, str]] = []
+                        saved = list_saved_sessions(
+                            sessions_root=sessions_parent,
+                            human_only=True,
+                            extra_sessions_roots=extra_roots,
+                            warnings_out=scan_warnings,
+                        )
+                        for warn in scan_warnings:
+                            output_fn(yellow(f"[warning] Skipped corrupt saved session {warn.get('slug')}: {warn.get('error')}"))
+                        if not saved:
+                            output_fn("No saved conversations found.")
+                            continue
+                        output_fn(format_resume_picker(saved, active_slug=getattr(session, "session_slug", None)))
+                        try:
+                            raw_pick = read_line(f"Resume conversation [1-{len(saved)}, title, 'latest', or Enter/q to cancel]: ")
+                        except (KeyboardInterrupt, EOFError):
+                            output_fn(dim("Resume cancelled."))
+                            continue
+                        clean_pick = str(raw_pick or "").strip()
+                        if not clean_pick or clean_pick.lower() in ("q", "quit", "cancel", "\x1b") or "\x1b" in clean_pick:
+                            output_fn(dim("Resume cancelled."))
+                            continue
+                        selection = clean_pick
+
                     try:
-                        res = session.resume_conversation(cmd_arg)
-                        output_fn(b_cyan(f"[platodoom] ➔ Resumed session '{session.session_slug}' (Title: {getattr(session, 'title', '')})"))
+                        try:
+                            res = session.resume_conversation(
+                                selection,
+                                human_only=True,
+                                extra_sessions_roots=extra_roots,
+                            )
+                        except TypeError:
+                            res = session.resume_conversation(selection)
+                        except Exception as first_exc:
+                            if not selection.isdigit() and selection.lower() not in ("latest", "last", "recent"):
+                                res = session.resume_conversation(
+                                    selection,
+                                    human_only=False,
+                                    extra_sessions_roots=extra_roots,
+                                )
+                            else:
+                                raise first_exc
+
+                        res_title = str(res.get("title") or getattr(session, "title", "Conversation"))
+                        res_turns = int(res.get("turn_count") or getattr(session, "turn_count", 0))
+                        res_model = str(res.get("active_model") or getattr(session, "active_model", ""))
+                        res_gpu = str(res.get("gpu_tier") or getattr(session, "gpu_tier", ""))
+                        output_fn(
+                            b_cyan(
+                                f"[platodoom] ➔ Resumed '{res_title}' ({res_turns} turns) on active model {res_model} ({res_gpu})"
+                            )
+                        )
+                        if res.get("model_changed_note"):
+                            output_fn(dim(f"  {res['model_changed_note']}"))
                         prev = format_last_turn_preview(getattr(session, "messages", []))
                         if prev:
                             output_fn(prev)
                     except Exception as exc:
-                        output_fn(red(f"Failed to resume session: {exc}"))
+                        output_fn(red(f"Failed to resume conversation: {exc}"))
+                    continue
+                elif cmd_root == "/sandcastle":
+                    from platodoom.sandcastle import run_sandcastle_cli
+
+                    try:
+                        sc_argv = shlex.split(cmd_arg) if cmd_arg else ["--help"]
+                    except ValueError as exc:
+                        output_fn(red(f"Invalid /sandcastle arguments: {exc}"))
+                        continue
+                    try:
+                        sc_env = (
+                            session.env
+                            if getattr(session, "_explicit_env", False) and isinstance(getattr(session, "env", None), dict)
+                            else os.environ
+                        )
+                        run_sandcastle_cli(
+                            sc_argv,
+                            active_session=session,
+                            output_fn=output_fn,
+                            env=sc_env,
+                        )
+                    except KeyboardInterrupt:
+                        output_fn(dim("\n[sandcastle] Cancelled. Returning to active REPL session."))
+                    except Exception as exc:
+                        output_fn(red(f"[sandcastle] Error: {exc}"))
+                    continue
+                elif cmd_root == "/rsi":
+                    from platodoom.rsi.cli import run_rsi_cli
+
+                    try:
+                        rsi_argv = shlex.split(cmd_arg) if cmd_arg else ["--help"]
+                    except ValueError as exc:
+                        output_fn(red(f"Invalid /rsi arguments: {exc}"))
+                        continue
+                    try:
+                        rsi_env = (
+                            session.env
+                            if getattr(session, "_explicit_env", False) and isinstance(getattr(session, "env", None), dict)
+                            else os.environ
+                        )
+                        run_rsi_cli(
+                            rsi_argv,
+                            active_session=session,
+                            output_fn=output_fn,
+                            env=rsi_env,
+                        )
+                    except KeyboardInterrupt:
+                        output_fn(dim("\n[platodoom rsi] Cancelled. Returning to active REPL session."))
+                    except Exception as exc:
+                        output_fn(red(f"[platodoom rsi] Error: {exc}"))
                     continue
                 else:
+                    slash_display_prompt: Optional[str] = None
                     try:
                         slash_res = session.handle_slash_command(stripped)
                     except Exception as exc:
@@ -2326,9 +2520,12 @@ def run_interactive_repl(
                         return 0
                     follow_up = slash_res.get("custom_command_prompt") or slash_res.get("follow_up_prompt")
                     if follow_up:
+                        slash_display_prompt = str(slash_res.get("display_user_prompt") or stripped)
                         stripped = str(follow_up)
                     else:
                         continue
+            else:
+                slash_display_prompt = None
 
             # Execute interactive turn with streaming callback, Esc interruption watcher, & native omp RPC approval bridge
             cancel_event = threading.Event()
@@ -2385,14 +2582,17 @@ def run_interactive_repl(
                 }
                 accepts_approval_handler = True
                 accepts_cancel_event = True
+                accepts_display_prompt = False
                 try:
                     run_sig = inspect.signature(session.run_turn)
                     has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in run_sig.parameters.values())
                     accepts_approval_handler = ("approval_handler" in run_sig.parameters) or has_var_kw
                     accepts_cancel_event = ("cancel_event" in run_sig.parameters) or has_var_kw
+                    accepts_display_prompt = ("display_user_prompt" in run_sig.parameters) or has_var_kw
                 except (ValueError, TypeError):
                     accepts_approval_handler = True
                     accepts_cancel_event = True
+                    accepts_display_prompt = False
 
                 if eff_approval_handler is not None:
                     if accepts_approval_handler:
@@ -2403,6 +2603,8 @@ def run_interactive_repl(
                         )
                 if accepts_cancel_event:
                     turn_kwargs["cancel_event"] = cancel_event
+                if accepts_display_prompt and slash_display_prompt:
+                    turn_kwargs["display_user_prompt"] = slash_display_prompt
 
                 if esc_watcher is not None:
                     with esc_watcher:

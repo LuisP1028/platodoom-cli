@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import secrets
 import threading
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from curation.api_client import (
     normalize_colab_endpoint_url,
@@ -13,6 +14,8 @@ from curation.api_client import (
     resolve_serving_bearer_token,
 )
 from platodoom.catalog import resolve_model_profile
+from platodoom.leases import acquire_lease as acquire_endpoint_lease
+from platodoom.leases import release_lease as release_endpoint_lease
 from platodoom.rsi.fs_utils import ensure_dir_cached
 from scripts.omp_qwen_adapter import run_omp_turn
 
@@ -67,6 +70,8 @@ class EndpointContext:
     reused_warm: bool
     lease_acquired: bool
     agent_dir: Optional[Path] = None
+    borrowed_external_session: bool = False
+    borrower_lease_slug: Optional[str] = None
 
 
 @dataclass
@@ -160,9 +165,10 @@ def _looks_like_transport_error(error_text: Optional[str]) -> bool:
 
 class ColabEndpointManager:
     """
-    Thread-safe lazy singleton manager that attaches to an existing warm Qwen4 endpoint or
-    provisions at most 1 text-only (`enable_vision=False`) Colab Qwen4 GPU VM per run,
-    reusing it across Step 2 and Step 3 and releasing only this run's lease on exit.
+    Thread-safe lazy singleton manager that either borrows an active interactive PlatoDoom
+    Colab endpoint (zero duplicate GPU boot, non-destructive borrower lease) or attaches/provisions
+    at most 1 standalone Colab VM for the selected model, reusing it across Step 2 and Step 3
+    and releasing only RSI's lease on exit.
     """
 
     def __init__(
@@ -173,14 +179,25 @@ class ColabEndpointManager:
         logger: Any = None,
         *,
         agent_dir: Optional[Path | str] = None,
+        active_session: Optional[Any] = None,
+        attached_endpoint: Optional[Mapping[str, Any]] = None,
+        env: Optional[Mapping[str, str]] = None,
     ) -> None:
-        self.model_alias: str = str(model_alias or "qwen4-35b-official").strip()
+        raw_alias = str(model_alias or "").strip()
+        if raw_alias.lower().startswith("selected:"):
+            raw_alias = raw_alias.split(":", 1)[1].strip()
+        self.model_alias: str = raw_alias or "qwen4-35b-official"
         self.gpu_tier: Optional[str] = str(gpu_tier).strip() if (gpu_tier and str(gpu_tier).strip()) else None
         self.workspace_dir: Path = Path(workspace_dir).expanduser().resolve()
         self.logger: Any = logger
         self.agent_dir: Optional[Path] = (
             Path(agent_dir).expanduser().resolve() if agent_dir is not None else None
         )
+        self.active_session: Optional[Any] = active_session
+        self.attached_endpoint: Optional[Dict[str, Any]] = (
+            dict(attached_endpoint) if isinstance(attached_endpoint, Mapping) else None
+        )
+        self.env: Optional[Mapping[str, str]] = env
         self._lock = threading.Lock()
         self._endpoint: Optional[EndpointContext] = None
         self._session: Optional[Any] = None
@@ -190,14 +207,180 @@ class ColabEndpointManager:
         with self._lock:
             return self._endpoint
 
+    def _resolve_context_window(
+        self,
+        *,
+        live_model_record: Optional[Mapping[str, Any]],
+        session_max_len: Optional[int],
+        profile: Optional[Mapping[str, Any]],
+    ) -> int:
+        if isinstance(live_model_record, Mapping):
+            raw_len = live_model_record.get("max_model_len")
+            if isinstance(raw_len, (int, float)) and int(raw_len) > 0:
+                return int(raw_len)
+        if isinstance(session_max_len, (int, float)) and int(session_max_len) > 0:
+            return int(session_max_len)
+        if isinstance(profile, Mapping):
+            prof_len = profile.get("max_model_len")
+            if isinstance(prof_len, (int, float)) and int(prof_len) > 0:
+                return int(prof_len)
+        return 16384
+
+    def _acquire_borrowed_external_locked(
+        self,
+        *,
+        endpoint_url: str,
+        bearer_token: Optional[str],
+        model_alias: str,
+        gpu_tier: str,
+        session_max_len: Optional[int],
+        hf_repo_id: str,
+        owner_session_slug: Optional[str],
+        source_session: Any,
+    ) -> EndpointContext:
+        norm_url = normalize_colab_endpoint_url(endpoint_url)
+        if not norm_url:
+            raise EndpointUnreachableError("Attached active session has an empty endpoint_url.")
+
+        api_key = resolve_serving_bearer_token(bearer_token=bearer_token)
+        probe = probe_colab_qwen_endpoint(
+            norm_url,
+            api_key=None if api_key in ("", "EMPTY") else api_key,
+            bearer_token=None if api_key in ("", "EMPTY") else api_key,
+            expected_model=model_alias,
+            timeout_sec=5.0,
+            verify_inference=False,
+        )
+        if not probe.get("ok"):
+            detail = str(probe.get("error") or "unreachable")
+            raise EndpointUnreachableError(
+                f"Active Colab endpoint probe failed at {norm_url}: {detail}"
+            )
+
+        served_list = list(probe.get("served_models") or probe.get("models") or [])
+        details_map = dict(probe.get("model_details") or {})
+        profile: Optional[Dict[str, Any]] = None
+        try:
+            profile = resolve_model_profile(model_alias)
+        except ValueError:
+            profile = None
+        eff_hf_repo = hf_repo_id or (str(profile.get("hf_repo_id") or "") if profile else "") or model_alias
+        served_model_id, live_model_record = _select_served_model(
+            model_alias,
+            eff_hf_repo,
+            served_list,
+            details_map,
+        )
+        ctx_window = self._resolve_context_window(
+            live_model_record=live_model_record,
+            session_max_len=session_max_len,
+            profile=profile,
+        )
+
+        borrower_slug = f"platodoom-rsi-{secrets.token_hex(4)}"
+        lease_ok = False
+        try:
+            lease_res = acquire_endpoint_lease(
+                norm_url,
+                session_slug=borrower_slug,
+                role="borrower",
+                consumer_type="rsi",
+                model_alias=model_alias,
+                gpu_tier=gpu_tier,
+                daemon_session_slug=owner_session_slug,
+                workspace_dir=self.workspace_dir,
+                env=self.env,
+            )
+            lease_ok = bool(lease_res.get("ok", True))
+        except Exception as exc:
+            if self.logger is not None:
+                self.logger.warn(f"[colab] RSI borrower lease acquisition warning: {exc}")
+
+        eff_agent_dir = self.agent_dir
+        if eff_agent_dir is not None:
+            ensure_dir_cached(eff_agent_dir)
+
+        ctx = EndpointContext(
+            endpoint_url=norm_url,
+            api_key=api_key or "EMPTY",
+            model_id=model_alias,
+            served_model_id=served_model_id,
+            gpu_tier=gpu_tier,
+            context_window=ctx_window,
+            live_model_record=dict(live_model_record) if isinstance(live_model_record, dict) else None,
+            session=source_session,
+            reused_warm=True,
+            lease_acquired=lease_ok,
+            agent_dir=eff_agent_dir,
+            borrowed_external_session=True,
+            borrower_lease_slug=borrower_slug,
+        )
+        self._endpoint = ctx
+        if self.logger is not None:
+            self.logger.info(
+                f"[colab] Borrowed active Colab endpoint (non-destructive): url={ctx.endpoint_url}, "
+                f"model={ctx.model_id}, served_model={ctx.served_model_id}, gpu={ctx.gpu_tier}, "
+                f"context_window={ctx.context_window}, lease={borrower_slug}"
+            )
+        return ctx
+
     def acquire(self, cancel_event: Optional[threading.Event] = None) -> EndpointContext:
-        """Lazily attaches to a warm compatible GPU or boots 1 text-only Qwen4 VM once per run."""
+        """Borrows an active interactive Colab endpoint if supplied, else attaches/boots 1 standalone VM."""
         with self._lock:
             if self._endpoint is not None:
                 return self._endpoint
             if cancel_event is not None and cancel_event.is_set():
-                raise EndpointUnreachableError("Run cancelled before acquiring Colab Qwen4 endpoint.")
+                raise EndpointUnreachableError("Run cancelled before acquiring Colab endpoint.")
 
+            # Path 1: Borrow an already-connected interactive PlatoSession directly (zero duplicate GPU boot)
+            if self.active_session is not None:
+                sess_ep = str(getattr(self.active_session, "endpoint_url", None) or "").strip()
+                if not sess_ep:
+                    raise EndpointUnreachableError(
+                        "Active PlatoDoom session has no connected Colab endpoint. "
+                        "Select/boot a model first before running in-session RSI."
+                    )
+                sess_model = str(
+                    getattr(self.active_session, "active_model", None) or self.model_alias
+                ).strip()
+                sess_gpu = str(
+                    getattr(self.active_session, "gpu_tier", None) or self.gpu_tier or "auto"
+                ).strip()
+                sess_max_len = (
+                    getattr(self.active_session, "max_model_len", None)
+                    or getattr(self.active_session, "active_context_length", None)
+                )
+                return self._acquire_borrowed_external_locked(
+                    endpoint_url=sess_ep,
+                    bearer_token=getattr(self.active_session, "bearer_token", None),
+                    model_alias=sess_model,
+                    gpu_tier=sess_gpu,
+                    session_max_len=int(sess_max_len) if isinstance(sess_max_len, (int, float)) else None,
+                    hf_repo_id=str(getattr(self.active_session, "hf_repo_id", None) or ""),
+                    owner_session_slug=str(getattr(self.active_session, "session_slug", None) or "") or None,
+                    source_session=self.active_session,
+                )
+
+            # Path 2: Borrow an explicitly attached endpoint payload (e.g., PLATODOOM_ACTIVE_SESSION_DIR/endpoint.json)
+            if isinstance(self.attached_endpoint, dict) and str(self.attached_endpoint.get("endpoint_url") or "").strip():
+                att = self.attached_endpoint
+                att_model = str(
+                    att.get("active_model") or att.get("model_alias") or att.get("model") or self.model_alias
+                ).strip()
+                att_gpu = str(att.get("gpu_tier") or att.get("gpu_type") or self.gpu_tier or "auto").strip()
+                att_max_len = att.get("max_model_len") or att.get("active_context_length")
+                return self._acquire_borrowed_external_locked(
+                    endpoint_url=str(att.get("endpoint_url") or ""),
+                    bearer_token=str(att.get("bearer_token") or att.get("api_key") or "") or None,
+                    model_alias=att_model,
+                    gpu_tier=att_gpu,
+                    session_max_len=int(att_max_len) if isinstance(att_max_len, (int, float)) else None,
+                    hf_repo_id=str(att.get("hf_repo_id") or ""),
+                    owner_session_slug=str(att.get("session_slug") or att.get("owner_session_slug") or "") or None,
+                    source_session=None,
+                )
+
+            # Path 3: Standalone RSI lifecycle
             session = PlatodoomSession(
                 model_alias=self.model_alias,
                 access_mode="workspace-write",
@@ -214,15 +397,15 @@ class ColabEndpointManager:
                 reused_warm = True
                 if self.logger is not None:
                     self.logger.info(
-                        f"[colab] Attached to warm Qwen4 endpoint {session.endpoint_url} "
-                        f"(gpu={getattr(session, 'gpu_tier', None) or self.gpu_tier or 'auto'}, vision=off)"
+                        f"[colab] Attached to warm endpoint {session.endpoint_url} "
+                        f"(model={self.model_alias}, gpu={getattr(session, 'gpu_tier', None) or self.gpu_tier or 'auto'})"
                     )
             else:
                 if cancel_event is not None and cancel_event.is_set():
-                    raise EndpointUnreachableError("Run cancelled before booting Colab Qwen4 GPU.")
+                    raise EndpointUnreachableError("Run cancelled before booting Colab GPU.")
                 if self.logger is not None:
                     self.logger.info(
-                        f"[colab] No compatible warm Qwen4 GPU found; provisioning 1 text-only "
+                        f"[colab] No compatible warm GPU found; provisioning 1 text-only "
                         f"Colab VM for '{self.model_alias}' (gpu={self.gpu_tier or 'auto'}, vision=off)..."
                     )
                 session.ensure_endpoint(auto_provision=True, headless_launch=True)
@@ -253,13 +436,21 @@ class ColabEndpointManager:
                     pass
                 detail = str(probe.get("error") or "unreachable")
                 raise EndpointUnreachableError(
-                    f"Colab Qwen4 endpoint probe failed at {endpoint_url}: {detail}"
+                    f"Colab endpoint probe failed at {endpoint_url}: {detail}"
                 )
 
             served_list = list(probe.get("served_models") or probe.get("models") or [])
             details_map = dict(probe.get("model_details") or {})
-            profile = resolve_model_profile(self.model_alias)
-            hf_repo_id = str(getattr(session, "hf_repo_id", None) or profile.get("hf_repo_id") or self.model_alias)
+            profile: Optional[Dict[str, Any]] = None
+            try:
+                profile = resolve_model_profile(self.model_alias)
+            except ValueError:
+                profile = None
+            hf_repo_id = str(
+                getattr(session, "hf_repo_id", None)
+                or (profile.get("hf_repo_id") if profile else None)
+                or self.model_alias
+            )
             served_model_id, live_model_record = _select_served_model(
                 self.model_alias,
                 hf_repo_id,
@@ -267,14 +458,15 @@ class ColabEndpointManager:
                 details_map,
             )
 
-            ctx_window = 0
-            if isinstance(live_model_record, dict):
-                raw_len = live_model_record.get("max_model_len")
-                if isinstance(raw_len, (int, float)) and int(raw_len) > 0:
-                    ctx_window = int(raw_len)
-            if ctx_window <= 0:
-                prof_len = profile.get("max_model_len")
-                ctx_window = int(prof_len) if isinstance(prof_len, (int, float)) and int(prof_len) > 0 else 1048576
+            sess_max_len = (
+                getattr(session, "max_model_len", None)
+                or getattr(session, "active_context_length", None)
+            )
+            ctx_window = self._resolve_context_window(
+                live_model_record=live_model_record,
+                session_max_len=int(sess_max_len) if isinstance(sess_max_len, (int, float)) else None,
+                profile=profile,
+            )
 
             eff_agent_dir = self.agent_dir
             if eff_agent_dir is not None:
@@ -292,12 +484,15 @@ class ColabEndpointManager:
                 reused_warm=reused_warm,
                 lease_acquired=True,
                 agent_dir=eff_agent_dir,
+                borrowed_external_session=False,
+                borrower_lease_slug=None,
             )
             self._endpoint = ctx
             if self.logger is not None:
                 self.logger.info(
-                    f"[colab] Qwen4 endpoint ready: url={ctx.endpoint_url}, served_model={ctx.served_model_id}, "
-                    f"gpu={ctx.gpu_tier}, context_window={ctx.context_window}, reused_warm={ctx.reused_warm}"
+                    f"[colab] Endpoint ready: url={ctx.endpoint_url}, model={ctx.model_id}, "
+                    f"served_model={ctx.served_model_id}, gpu={ctx.gpu_tier}, "
+                    f"context_window={ctx.context_window}, reused_warm={ctx.reused_warm}"
                 )
             return ctx
 
@@ -316,9 +511,23 @@ class ColabEndpointManager:
         return bool(probe.get("ok"))
 
     def release(self) -> None:
-        """Releases ONLY this run's lease; keeps the warm Colab Qwen4 GPU VM alive."""
+        """Releases ONLY RSI's own lease; never tears down a borrowed interactive notebook/GPU."""
         with self._lock:
             ctx = self._endpoint
+            if ctx is not None and ctx.borrowed_external_session:
+                if ctx.borrower_lease_slug:
+                    try:
+                        release_endpoint_lease(
+                            ctx.endpoint_url,
+                            session_slug=ctx.borrower_lease_slug,
+                            env=self.env,
+                        )
+                    except Exception as exc:
+                        if self.logger is not None:
+                            self.logger.warn(f"[colab] RSI borrower release_lease() warning: {exc}")
+                ctx.lease_acquired = False
+                return
+
             session = ctx.session if ctx is not None else self._session
             if session is not None:
                 try:

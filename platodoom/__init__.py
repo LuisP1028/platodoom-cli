@@ -23,12 +23,17 @@ _LAZY_EXPORT_MAP = {
     "estimate_messages_tokens": ("platodoom.session", "estimate_messages_tokens"),
     "invoke_subagent": ("platodoom.session", "invoke_subagent"),
     "invoke_parallel_subagents": ("platodoom.session", "invoke_parallel_subagents"),
+    "generate_lightweight_conversation_title": ("platodoom.session", "generate_lightweight_conversation_title"),
+    "derive_fallback_conversation_title": ("platodoom.session", "derive_fallback_conversation_title"),
+    "build_lightweight_title_excerpt": ("platodoom.session", "build_lightweight_title_excerpt"),
     # REPL & Provisioning Telemetry
     "PROVISIONING_STAGE_LABELS": ("platodoom.repl", "PROVISIONING_STAGE_LABELS"),
     "TERMINAL_GOODBYE_MESSAGE": ("platodoom.repl", "TERMINAL_GOODBYE_MESSAGE"),
     "begin_interactive_terminal_session": ("platodoom.repl", "begin_interactive_terminal_session"),
     "emit_terminal_goodbye": ("platodoom.repl", "emit_terminal_goodbye"),
     "format_provisioning_stage_banner": ("platodoom.repl", "format_provisioning_stage_banner"),
+    "format_relative_time": ("platodoom.repl", "format_relative_time"),
+    "format_resume_picker": ("platodoom.repl", "format_resume_picker"),
     "get_raw_terminal_size": ("platodoom.repl", "get_raw_terminal_size"),
     "prompt_startup_model_and_access": ("platodoom.repl", "prompt_startup_model_and_access"),
     "render_startup_ascii_banner": ("platodoom.repl", "render_startup_ascii_banner"),
@@ -38,6 +43,8 @@ _LAZY_EXPORT_MAP = {
     "main": ("platodoom.cli", "main"),
     # Configuration & Local Response Cache (Partition A / Spec 867)
     "resolve_platodoom_config": ("platodoom.config", "resolve_platodoom_config"),
+    "resolve_user_platodoom_home": ("platodoom.config", "resolve_user_platodoom_home"),
+    "resolve_skills_root_dir": ("platodoom.config", "resolve_skills_root_dir"),
     "resolve_sessions_root_dir": ("platodoom.config", "resolve_sessions_root_dir"),
     "resolve_response_cache_dir": ("platodoom.config", "resolve_response_cache_dir"),
     "set_user_config_value": ("platodoom.config", "set_user_config_value"),
@@ -129,6 +136,16 @@ _LAZY_EXPORT_MAP = {
     "get_films_status": ("platodoom.films", "get_films_status"),
     "stop_films_server": ("platodoom.films", "stop_films_server"),
     "run_films_cli": ("platodoom.films", "run_films_cli"),
+    # Standalone Agent Skills & Progressive-Disclosure Discovery CLI (FS-019 Pillar 1)
+    "scan_standalone_skills": ("platodoom.skills", "scan_standalone_skills"),
+    "list_discoverable_skills": ("platodoom.skills", "list_discoverable_skills"),
+    "search_discoverable_skills": ("platodoom.skills", "search_discoverable_skills"),
+    "read_standalone_skill": ("platodoom.skills", "read_standalone_skill"),
+    "seed_standalone_skills": ("platodoom.skills", "seed_standalone_skills"),
+    "run_skills_cli": ("platodoom.skills", "run_skills_cli"),
+    # Active-Model Local-Mac Sandcastle Orchestrator (FS-019 Pillar 2)
+    "run_sandcastle": ("platodoom.sandcastle", "run_sandcastle"),
+    "run_sandcastle_cli": ("platodoom.sandcastle", "run_sandcastle_cli"),
     # Multi-GPU Ownership & Active-Lease Coordination Registry
     "acquire_lease": ("platodoom.leases", "acquire_lease"),
     "try_claim_idle_gpu_for_switch": ("platodoom.leases", "try_claim_idle_gpu_for_switch"),

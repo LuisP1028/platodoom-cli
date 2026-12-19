@@ -678,7 +678,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--local-source-dir", type=str, default=None, help="Optional local model directory for cache-model")
     parser.add_argument("--port", type=int, default=0, help="Explicit loopback port for `platodoom films` (default: 0 = automatic ephemeral port)")
     parser.add_argument("--no-open", action="store_true", help="Do not automatically open the system browser for `platodoom films`")
-    parser.add_argument("positional", nargs="*", help="Subcommand (auth, films, web-api, batch, models, config, init, sessions, history, swarm, cache-model, standby, watchdog, rsi) and arguments")
+    parser.add_argument("positional", nargs="*", help="Subcommand (auth, skills, sandcastle, rsi, films, web-api, batch, models, config, init, sessions, history, swarm, cache-model, standby, watchdog) and arguments")
     return parser
 
 
@@ -693,6 +693,16 @@ _PIPELINE_WATCHDOG_FLAGS = (
 
 def main(argv: Optional[List[str]] = None) -> int:
     raw_argv = list(argv if argv is not None else sys.argv[1:])
+    if raw_argv and raw_argv[0].lower() == "skills":
+        from platodoom.skills import run_skills_cli
+
+        return run_skills_cli(raw_argv[1:])
+
+    if raw_argv and raw_argv[0].lower() == "sandcastle":
+        from platodoom.sandcastle import run_sandcastle_cli
+
+        return run_sandcastle_cli(raw_argv[1:])
+
     if raw_argv and raw_argv[0].lower() == "rsi":
         from platodoom.rsi.cli import run_rsi_cli
 
@@ -924,13 +934,28 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     cfg = _resolve_config(cli_overrides=cli_overrides)
 
-    # Handle interactive resume picker
+    # Handle interactive resume picker (human-filtered, named titles, zero raw slugs)
     target_resume: Optional[str | int] = None
     if args.resume == "__PICK__":
+        extra_roots: List[Path] = []
+        if str(os.environ.get("PLATODOOM_HOME_IS_WORKSPACE") or "").strip() == "1":
+            try:
+                from platodoom.config import resolve_sessions_root_dir, resolve_user_platodoom_home
+
+                u_sess = (resolve_user_platodoom_home() / "sessions").resolve()
+                if u_sess.is_dir() and u_sess != resolve_sessions_root_dir().resolve():
+                    extra_roots = [u_sess]
+            except Exception:
+                pass
+        scan_warnings: List[Dict[str, str]] = []
         try:
             from platodoom.session import list_saved_sessions
 
-            saved = list_saved_sessions()
+            saved = list_saved_sessions(
+                human_only=True,
+                extra_sessions_roots=extra_roots,
+                warnings_out=scan_warnings,
+            )
         except Exception:
             saved = []
 
@@ -938,23 +963,36 @@ def main(argv: Optional[List[str]] = None) -> int:
             if args.json:
                 print(json.dumps({"ok": False, "error": "No saved conversations found"}, indent=2))
             else:
-                print("No saved conversations found in ~/.platodoom/sessions/.")
+                print("No saved conversations found.")
             return 0
 
-        from platodoom.repl import format_sessions_table
+        from platodoom.repl import format_resume_picker
 
         if args.prompt is None and not args.json:
             begin_interactive_terminal_session(emit_banner=True)
-        print(format_sessions_table(saved))
+        for warn in scan_warnings:
+            print(f"[warning] Skipped corrupt saved session {warn.get('slug')}: {warn.get('error')}", file=sys.stderr)
+        print(format_resume_picker(saved))
         try:
-            r_pick = input(f"\nResume session [1-{len(saved)} or ID, Enter=[1]]: ").strip()
+            r_pick = input(f"\nResume conversation [1-{len(saved)}, title, 'latest', or Enter/q to cancel]: ").strip()
         except KeyboardInterrupt:
             emit_terminal_goodbye(force=True)
             return 130
         except EOFError:
             emit_terminal_goodbye(force=True)
             return 0
-        target_resume = r_pick if r_pick else "1"
+        if not r_pick or r_pick.lower() in ("q", "quit", "cancel", "\x1b") or "\x1b" in r_pick:
+            print("Resume cancelled.")
+            return 0
+        # Resolve exact session slug from the human-filtered list so numeric picks match 1-to-1
+        if r_pick.isdigit():
+            pick_idx = int(r_pick)
+            matched = next((s for s in saved if int(s.get("index") or 0) == pick_idx), None)
+            target_resume = matched["session_slug"] if matched else r_pick
+        elif r_pick.lower() in ("latest", "last", "recent"):
+            target_resume = saved[0]["session_slug"]
+        else:
+            target_resume = r_pick
     elif args.resume:
         target_resume = args.resume
 
@@ -1026,6 +1064,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         "enable_vision": args.enable_vision,
         "consumer_type": "oneshot" if is_oneshot else "cli",
     }
+    if is_oneshot:
+        session_kwargs["auto_name_conversation"] = False
     if workflow_mode:
         session_kwargs["workflow_mode"] = workflow_mode
     if target_resume:

@@ -829,8 +829,13 @@ def run_score_stage(
             now_iso = _utc_now_iso()
             for spec in target_scorers:
                 err_path = session_score_dir / f"{spec.name}.error.json"
+                active_model_lbl = str(
+                    getattr(opts, "model", None)
+                    or (endpoint_mgr.model_alias if endpoint_mgr is not None else None)
+                    or "selected-model"
+                )
                 model_lbl = (
-                    str(getattr(opts, "model", None) or "qwen4-35b-official")
+                    active_model_lbl
                     if fleet == "colab"
                     else format_scorer_model_label(spec)
                 )
@@ -875,13 +880,18 @@ def run_score_stage(
 
             auto_na_reason = _check_auto_not_applicable(spec, session)
             if auto_na_reason is not None:
+                active_model_lbl = str(
+                    getattr(opts, "model", None)
+                    or (endpoint_mgr.model_alias if endpoint_mgr is not None else None)
+                    or "selected-model"
+                )
                 model_lbl = (
-                    str(getattr(opts, "model", None) or "qwen4-35b-official")
+                    active_model_lbl
                     if fleet == "colab"
                     else (
                         format_scorer_model_label(spec)
                         if spec.provider == "agy"
-                        else str(getattr(opts, "model", None) or "qwen4-35b-official")
+                        else active_model_lbl
                     )
                 )
                 na_record = {

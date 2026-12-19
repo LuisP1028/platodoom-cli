@@ -295,8 +295,8 @@ def _deep_merge_dicts(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[st
     return merged
 
 
-def resolve_platodoom_home(env: Optional[Dict[str, str]] = None) -> Path:
-    """Resolves the user-global platodoom home directory (~/.platodoom or PLATODOOM_CONFIG_DIR / PLATODOOM_HOME)."""
+def resolve_platodoom_home(env: Optional[Mapping[str, str]] = None) -> Path:
+    """Resolves the active platodoom home directory (~/.platodoom or PLATODOOM_CONFIG_DIR / PLATODOOM_HOME)."""
     eff_env = env if env is not None else os.environ
     custom_dir = eff_env.get("PLATODOOM_CONFIG_DIR") or eff_env.get("PLATODOOM_HOME")
     if custom_dir and str(custom_dir).strip():
@@ -304,7 +304,55 @@ def resolve_platodoom_home(env: Optional[Dict[str, str]] = None) -> Path:
     return (Path.home() / ".platodoom").resolve()
 
 
-def resolve_user_config_path(env: Optional[Dict[str, str]] = None) -> Path:
+def resolve_user_platodoom_home(env: Optional[Mapping[str, str]] = None) -> Path:
+    """Resolves the user-global PlatoDoom home (~/.platodoom), never collapsing to workspace-local .platodoom."""
+    eff_env = env if env is not None else os.environ
+
+    explicit_cfg = str(eff_env.get("PLATODOOM_CONFIG_DIR") or "").strip()
+    if explicit_cfg:
+        return Path(explicit_cfg).expanduser().resolve()
+
+    explicit_home = str(eff_env.get("PLATODOOM_HOME") or "").strip()
+    is_workspace_default = str(eff_env.get("PLATODOOM_HOME_IS_WORKSPACE") or "").strip() == "1"
+    workspace_home_raw = str(eff_env.get("PLATODOOM_WORKSPACE_HOME") or "").strip()
+
+    if explicit_home:
+        home_path = Path(explicit_home).expanduser().resolve()
+        workspace_matches = False
+        if is_workspace_default:
+            if not workspace_home_raw:
+                workspace_matches = True
+            else:
+                try:
+                    workspace_matches = home_path == Path(workspace_home_raw).expanduser().resolve()
+                except OSError:
+                    workspace_matches = True
+        if not workspace_matches:
+            return home_path
+
+    user_home_override = str(eff_env.get("PLATODOOM_USER_HOME") or "").strip()
+    if user_home_override:
+        return Path(user_home_override).expanduser().resolve()
+
+    return (Path.home() / ".platodoom").resolve()
+
+
+def resolve_skills_root_dir(env: Optional[Mapping[str, str]] = None) -> Path:
+    """
+    Resolves PlatoDoom's standalone skills directory (~/.platodoom/skills/ by default).
+
+    Honors explicit PLATODOOM_SKILLS_DIR, explicit PLATODOOM_CONFIG_DIR, or non-workspace
+    PLATODOOM_HOME/PLATODOOM_USER_HOME, and NEVER falls back to repo-local .platodoom/skills/
+    or foreign ~/.gemini/ directories.
+    """
+    eff_env = env if env is not None else os.environ
+    explicit_skills = str(eff_env.get("PLATODOOM_SKILLS_DIR") or "").strip()
+    if explicit_skills:
+        return Path(explicit_skills).expanduser().resolve()
+    return resolve_user_platodoom_home(env=eff_env) / "skills"
+
+
+def resolve_user_config_path(env: Optional[Mapping[str, str]] = None) -> Path:
     """Resolves ~/.platodoom/config.json dynamically without hardcoded user paths."""
     return resolve_platodoom_home(env=env) / "config.json"
 

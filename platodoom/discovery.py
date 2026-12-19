@@ -88,6 +88,7 @@ def parse_skill_markdown(
     name = default_name
     description = ""
     metadata: Dict[str, Any] = {}
+    disable_model_invocation = False
     body = full_text
 
     if raw_head.startswith("---"):
@@ -110,6 +111,11 @@ def parse_skill_markdown(
                 raw_desc = parsed_yaml.get("description")
                 if raw_desc:
                     description = " ".join(str(raw_desc).split()).strip()
+                raw_dmi = parsed_yaml.get("disable-model-invocation")
+                if isinstance(raw_dmi, bool):
+                    disable_model_invocation = raw_dmi
+                elif isinstance(raw_dmi, str):
+                    disable_model_invocation = raw_dmi.strip().lower() in ("true", "yes", "1", "on")
             else:
                 # Fallback regex line parser if PyYAML is absent or YAML has unquoted colons
                 for line in yaml_block.splitlines():
@@ -121,6 +127,8 @@ def parse_skill_markdown(
                         name = v
                     elif k == "description" and v and v not in (">-", "|"):
                         description = v
+                    elif k == "disable-model-invocation":
+                        disable_model_invocation = v.lower() in ("true", "yes", "1", "on")
 
     if not description:
         # Extract first non-empty, non-heading paragraph line as fallback description
@@ -143,6 +151,7 @@ def parse_skill_markdown(
     return {
         "name": str(name).strip() or default_name,
         "description": str(description).strip(),
+        "disable_model_invocation": bool(disable_model_invocation),
         "metadata": metadata if isinstance(metadata, dict) else {},
         "body": "" if shallow else body,
     }
@@ -718,6 +727,7 @@ def build_zero_turn_workspace_compass(
     max_tokens: int = 450,
     *,
     include_global: Optional[bool] = None,
+    include_skills: bool = False,
     discovery_manifest: Optional[Dict[str, Any]] = None,
 ) -> str:
     """
@@ -771,32 +781,33 @@ def build_zero_turn_workspace_compass(
             lines.append(f"- `{srv_name}` [{srv.get('ecosystem')}/{srv.get('transport')}]{preview_str}")
         lines.append("</available_mcp_servers>")
 
-    raw_skills = caps.get("skills") or {}
-    skills = {
-        s_name: s_info
-        for s_name, s_info in raw_skills.items()
-        if allow_global or s_info.get("scope") == "project"
-    }
-    if skills:
-        lines.append(
-            f"\n## Progressive-Disclosure Skill Index (<available_skills> — {len(skills)} Discovered — Call `use_skill(name)` for Full Instructions)"
-        )
-        # Adaptive description length so total Compass never exceeds max_tokens (~4 chars/token)
-        max_chars = max(400, int(max_tokens * 3.6))
-        desc_cap = 55 if len(skills) > 50 else 90
-        for s_name, s_info in skills.items():
-            desc = str(s_info.get("description") or "").replace("\n", " ").strip()
-            if len(desc) > desc_cap:
-                desc = desc[: desc_cap - 3].rstrip() + "..."
-            entry_line = f"- `{s_name}` ({s_info.get('ecosystem')}/{s_info.get('scope')}): {desc}"
-            tentative = "\n".join(lines + [entry_line])
-            if len(tentative) > max_chars - 120:
-                remaining = len(skills) - sum(1 for l in lines if l.startswith("- `") and " (" in l)
-                if remaining > 0:
-                    lines.append(f"- *(+{remaining} more skills available via `/skills` or `use_skill(name)`)*")
-                break
-            lines.append(entry_line)
-        lines.append("</available_skills>")
+    if include_skills:
+        raw_skills = caps.get("skills") or {}
+        skills = {
+            s_name: s_info
+            for s_name, s_info in raw_skills.items()
+            if allow_global or s_info.get("scope") == "project"
+        }
+        if skills:
+            lines.append(
+                f"\n## Progressive-Disclosure Skill Index (<available_skills> — {len(skills)} Discovered — Call `use_skill(name)` for Full Instructions)"
+            )
+            # Adaptive description length so total Compass never exceeds max_tokens (~4 chars/token)
+            max_chars = max(400, int(max_tokens * 3.6))
+            desc_cap = 55 if len(skills) > 50 else 90
+            for s_name, s_info in skills.items():
+                desc = str(s_info.get("description") or "").replace("\n", " ").strip()
+                if len(desc) > desc_cap:
+                    desc = desc[: desc_cap - 3].rstrip() + "..."
+                entry_line = f"- `{s_name}` ({s_info.get('ecosystem')}/{s_info.get('scope')}): {desc}"
+                tentative = "\n".join(lines + [entry_line])
+                if len(tentative) > max_chars - 120:
+                    remaining = len(skills) - sum(1 for l in lines if l.startswith("- `") and " (" in l)
+                    if remaining > 0:
+                        lines.append(f"- *(+{remaining} more skills available via `/skills` or `use_skill(name)`)*")
+                    break
+                lines.append(entry_line)
+            lines.append("</available_skills>")
 
     lines.append("</workspace_compass>")
     compass = "\n".join(lines)
@@ -813,108 +824,55 @@ def use_skill(
     *,
     home_dir: Optional[Path | str] = None,
     discovery_manifest: Optional[Dict[str, Any]] = None,
+    caller_mode: str = "agent",
 ) -> Dict[str, Any]:
     """
     On-demand Progressive-Disclosure skill loader (`use_skill(name)`).
-    Checks workspace capabilities first, and if not found in a workspace-scoped manifest,
-    performs an on-demand global lookup (`include_global=True`) so explicitly requested
-    skills resolve cleanly without injecting global skill bloat into baseline prompts.
+    Delegates strictly to PlatoDoom's standalone `~/.platodoom/skills/` catalog (`platodoom.skills`)
+    and enforces `disable-model-invocation: true` gating for model-initiated calls.
     """
-    eff_caps = capabilities if isinstance(capabilities, dict) else discovery_manifest
-    caps = eff_caps if isinstance(eff_caps, dict) else discover_workspace_capabilities(
-        workspace_dir or Path.cwd(),
-        home_dir=home_dir,
-        include_global=False,
+    _ = capabilities, workspace_dir, discovery_manifest
+    from platodoom.skills import read_standalone_skill
+
+    skills_dir_override: Optional[Path] = None
+    if home_dir is not None and str(home_dir).strip():
+        skills_dir_override = Path(str(home_dir).strip()).expanduser().resolve() / ".platodoom" / "skills"
+
+    res = read_standalone_skill(
+        name,
+        caller_mode=caller_mode,
+        skills_dir=skills_dir_override,
     )
-
-    query = (name or "").strip().lstrip("/")
-
-    def _lookup_in_manifest(manifest: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        s_map = manifest.get("skills") or {}
-        c_map = manifest.get("commands") or {}
-        if query in s_map:
-            return s_map[query]
-        if query in c_map:
-            return c_map[query]
-        q_lower = query.lower()
-        for k, v in s_map.items():
-            if k.lower() == q_lower or str(v.get("name", "")).lower() == q_lower:
-                return v
-        for k, v in c_map.items():
-            if k.lower() == q_lower or str(v.get("name", "")).lower() == q_lower:
-                return v
-        return None
-
-    matched = _lookup_in_manifest(caps)
-    if matched is None and not caps.get("include_global", False):
-        resolved_ws = workspace_dir or caps.get("workspace_dir") or Path.cwd()
-        resolved_home = home_dir or caps.get("home_dir")
-        global_caps = discover_workspace_capabilities(
-            resolved_ws,
-            home_dir=resolved_home,
-            include_global=True,
-        )
-        matched = _lookup_in_manifest(global_caps)
-
-    skills = caps.get("skills") or {}
-
-    if matched is None:
-        available = sorted(list(skills.keys()))[:30]
+    if not res.get("ok"):
         return {
             "ok": False,
-            "name": query,
-            "error": f"Skill '{query}' not found. Available skills ({len(skills)}): {', '.join(available)}",
+            "name": str(res.get("name") or name),
+            "denied": bool(res.get("denied", False)),
+            "error": str(res.get("error") or f"Skill '{name}' not found."),
             "content": "",
         }
 
-    file_path = Path(matched.get("file_path") or matched.get("path") or "")
-    if not file_path.exists():
-        return {
-            "ok": False,
-            "name": matched.get("name", query),
-            "error": f"Skill file does not exist on disk: {file_path}",
-            "content": "",
-        }
-
-    skill_dir = file_path.parent.resolve()
-    helper_dirs: Dict[str, str] = {}
-    for helper_name in ("scripts", "references", "examples", "resources"):
-        h_path = skill_dir / helper_name
-        if h_path.exists():
-            helper_dirs[helper_name] = str(h_path.resolve())
-
-    full_content = file_path.read_text(encoding="utf-8", errors="replace")
-    parsed_full = parse_skill_markdown(full_content, shallow=False)
-
-    # Resolve relative references like `(scripts/...` or `scripts/...` inside markdown body
-    def _resolve_rel_helper(m: re.Match[str]) -> str:
-        prefix = m.group(1)
-        rel_sub = m.group(2)
-        abs_target = (skill_dir / rel_sub).resolve()
-        return f"{prefix}{abs_target}"
-
-    resolved_content = re.sub(
-        r"(?P<prefix>[\(`\"'\s]|^)(?P<rel>(?:scripts|references|examples|resources)/[A-Za-z0-9_./-]+)",
-        _resolve_rel_helper,
-        full_content,
-    )
-
-    if len(resolved_content.encode("utf-8")) > 24576:
-        resolved_content = (
-            resolved_content.encode("utf-8")[:24576].decode("utf-8", errors="ignore")
+    skill_file = str(res["skill_file"])
+    skill_dir = str(res["skill_dir"])
+    raw_content = str(res.get("raw_content") or res.get("body") or "")
+    if len(raw_content.encode("utf-8")) > 24576:
+        raw_content = (
+            raw_content.encode("utf-8")[:24576].decode("utf-8", errors="ignore")
             + "\n...[Skill instructions truncated at 24 KB]..."
         )
 
     return {
         "ok": True,
-        "name": matched.get("name", query),
-        "ecosystem": matched.get("ecosystem", "unknown"),
-        "scope": matched.get("scope", "user"),
-        "path": str(file_path.resolve()),
-        "file_path": str(file_path.resolve()),
-        "skill_dir": str(skill_dir),
-        "helper_dirs": helper_dirs,
-        "description": matched.get("description", ""),
-        "body": parsed_full.get("body", ""),
-        "content": resolved_content,
+        "name": str(res["name"]),
+        "ecosystem": "platodoom",
+        "scope": "standalone",
+        "path": skill_file,
+        "file_path": skill_file,
+        "skill_dir": skill_dir,
+        "sibling_files": list(res.get("sibling_files") or []),
+        "disable_model_invocation": bool(res.get("disable_model_invocation", False)),
+        "invocation_mode": str(res.get("invocation_mode") or "auto-invocable"),
+        "description": str(res.get("description") or ""),
+        "body": str(res.get("body") or ""),
+        "content": raw_content,
     }

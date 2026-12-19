@@ -1566,6 +1566,21 @@ def resolve_and_verify_omp_endpoint(
                 break
             checked_sources.append(f"env:{env_key} (unset)")
 
+    # 2b. Active PlatoDoom session directory pointer (non-secret env pointer -> local 0600 endpoint.json)
+    active_session_dir_raw = str(os.environ.get("PLATODOOM_ACTIVE_SESSION_DIR") or "").strip()
+    if active_session_dir_raw:
+        active_ep_path = Path(active_session_dir_raw).expanduser().resolve() / "endpoint.json"
+        if not endpoint_url:
+            sel_active = _inspect_registry(active_ep_path, str(active_ep_path))
+            if sel_active:
+                registry_record = sel_active
+                endpoint_url = normalize_colab_endpoint_url(str(sel_active["endpoint_url"]))
+        elif not registry_record:
+            active_data, active_err = _read_json_file_strict(active_ep_path)
+            if not active_err and active_data and str(active_data.get("status") or "").strip().lower() != "offline":
+                if normalize_colab_endpoint_url(str(active_data.get("endpoint_url") or "")) == endpoint_url:
+                    registry_record = active_data
+
     # Read project registry even if URL came from env, for token / context / gpu_tier metadata when matching
     proj_reg_path = project_root / ".sandcastle" / "colab_qwen_endpoint.json"
     proj_data, proj_err = _read_json_file_strict(proj_reg_path)
@@ -1626,11 +1641,23 @@ def resolve_and_verify_omp_endpoint(
     if proj_cfg:
         platodoom_cfg_model = str(proj_cfg.get("model") or proj_cfg.get("default_model") or "").strip()
 
+    def _normalize_selected_model_token(val: str) -> str:
+        s = str(val or "").strip()
+        if not s:
+            return ""
+        low = s.lower()
+        if low == "selected":
+            return ""
+        if low.startswith("selected:"):
+            return s.split(":", 1)[1].strip()
+        return s
+
     raw_model = (
-        str(explicit_model or "").strip()
-        or str(os.environ.get("PLATODOOM_MODEL") or "").strip()
-        or registry_model
-        or platodoom_cfg_model
+        _normalize_selected_model_token(explicit_model)
+        or _normalize_selected_model_token(str(os.environ.get("PLATODOOM_MODEL") or ""))
+        or _normalize_selected_model_token(str(os.environ.get("PLATODOOM_ACTIVE_MODEL") or ""))
+        or _normalize_selected_model_token(registry_model)
+        or _normalize_selected_model_token(platodoom_cfg_model)
     )
     if not raw_model:
         raise RuntimeError(
@@ -6306,6 +6333,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--mcp-pinned-tools", default="", help="Comma-separated MCP tool names to pin as top-level omp tools")
     parser.add_argument("--thinking", default="", help="Optional omp thinking level")
     parser.add_argument("--no-session", action="store_true", help="Run omp ephemerally without saving session")
+    parser.add_argument("--no-skills", action="store_true", help="Disable native omp multi-ecosystem skill discovery")
+    parser.add_argument("--append-system-prompt", default="", help="Additional system prompt instructions appended to omp")
     parser.add_argument("--session-dir", default="", help="Custom omp session directory")
     parser.add_argument("-c", "--continue", dest="continue_session", action="store_true", help="Continue omp session")
     parser.add_argument("-r", "--resume", default="", help="Resume omp session ID/path")
@@ -6377,6 +6406,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         emit_ndjson=emit_ndjson,
         stream_callback=_text_stream_cb if not emit_ndjson else None,
         no_session=bool(args.no_session),
+        no_skills=bool(args.no_skills),
+        append_system_prompt=(str(args.append_system_prompt).strip() or None),
         session_dir=args.session_dir or None,
         continue_session=bool(args.continue_session),
         resume_session=args.resume or None,

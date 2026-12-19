@@ -8,9 +8,11 @@ import re
 import sqlite3
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, TypedDict
 
+from curation.api_client import normalize_colab_endpoint_url, probe_colab_qwen_endpoint
 from platodoom.catalog import (
     QWEN4_MODEL_ALIASES,
     is_qwen4_model,
+    normalize_hardware_tier,
     resolve_model_precision_variant,
     resolve_model_profile,
     select_optimal_gpu_tier,
@@ -132,6 +134,87 @@ def validate_qwen4_hardware_compatibility(
         )
 
     precision = str(var_info.get("precision") or "FP8")
+    return canonical_alias, resolved_tier, precision
+
+
+def validate_model_hardware_compatibility(
+    model_alias: str,
+    gpu_tier: Optional[str] = None,
+    *,
+    config: Optional[Dict[str, Any]] = None,
+    allow_custom_served: bool = False,
+) -> Tuple[str, str, str]:
+    """
+    Generalized hardware & precision validator for `platodoom rsi` accepting ANY supported
+    PlatoDoom catalog model across all 8 GPU/TPU tiers, plus custom HuggingFace repo IDs
+    (`org/model`) or live-served models when attached to an active Colab session.
+    Returns `(canonical_alias, resolved_gpu_tier, precision)`.
+    """
+    raw_model = str(model_alias or "").strip()
+    if raw_model.lower().startswith("selected:"):
+        raw_model = raw_model.split(":", 1)[1].strip()
+    if not raw_model or raw_model.lower() == "selected":
+        raise ValueError(
+            "Empty --model value. Select an active Colab model or pass a valid catalog model alias."
+        )
+
+    base_alias = raw_model
+    inline_prec: Optional[str] = None
+    if "@" in raw_model and not Path(raw_model).expanduser().exists():
+        base_alias, raw_prec = raw_model.split("@", 1)
+        base_alias = base_alias.strip()
+        inline_prec = raw_prec.strip() or None
+
+    profile: Optional[Dict[str, Any]] = None
+    try:
+        profile = resolve_model_profile(base_alias, config=config)
+    except ValueError:
+        profile = None
+
+    if profile is None:
+        if "/" in base_alias or allow_custom_served:
+            norm_gpu = "auto"
+            if gpu_tier is not None and str(gpu_tier).strip():
+                try:
+                    norm_gpu = normalize_hardware_tier(str(gpu_tier).strip())
+                except ValueError:
+                    norm_gpu = str(gpu_tier).strip()
+            return base_alias, norm_gpu, (inline_prec or "live")
+        raise ValueError(
+            f"Model '{raw_model}' is not recognized in the PlatoDoom catalog and is not a "
+            "HuggingFace repo identifier (`org/model`)."
+        )
+
+    canonical_alias = str(profile.get("alias") or base_alias)
+    requested_gpu = str(gpu_tier).strip() if (gpu_tier is not None and str(gpu_tier).strip()) else "auto"
+
+    try:
+        resolved_tier = select_optimal_gpu_tier(raw_model, requested_gpu=requested_gpu, config=config)
+    except ValueError as exc:
+        raise ValueError(
+            f"Incompatible GPU tier '{requested_gpu}' for model '{raw_model}': {exc}"
+        ) from exc
+
+    ok, diag = validate_model_gpu_compatibility(raw_model, resolved_tier, config=config)
+    if not ok:
+        raise ValueError(
+            f"Incompatible model/GPU combination ({raw_model} on {resolved_tier}): {diag}"
+        )
+
+    var_info = resolve_model_precision_variant(
+        canonical_alias,
+        precision=inline_prec,
+        gpu_tier=resolved_tier,
+        config=config,
+    )
+    allowed_gpus = var_info.get("allowed_gpus")
+    if isinstance(allowed_gpus, (list, tuple)) and allowed_gpus and resolved_tier not in allowed_gpus:
+        raise ValueError(
+            f"Precision '{var_info.get('precision')}' for '{canonical_alias}' is not supported on "
+            f"'{resolved_tier}'. Allowed GPU tiers: {', '.join(str(g) for g in allowed_gpus)}."
+        )
+
+    precision = str(var_info.get("precision") or profile.get("precision") or "FP8")
     return canonical_alias, resolved_tier, precision
 
 
@@ -285,6 +368,7 @@ def run_preflight(
     paths: Optional[RsiPaths] = None,
     repos: Optional[RsiRepos] = None,
     env: Optional[Mapping[str, str]] = None,
+    active_endpoint: Optional[Mapping[str, Any]] = None,
 ) -> PreflightReport:
     """
     Executes all independent preflight checks concurrently with zero LLM calls and zero GPU boots.
@@ -314,17 +398,55 @@ def run_preflight(
     agy_skills_info: Dict[str, Any] = {}
     mycastle_info: Dict[str, Any] = {}
 
+    has_live_endpoint = bool(
+        isinstance(active_endpoint, Mapping)
+        and str(active_endpoint.get("endpoint_url") or "").strip()
+    )
+
     def _check_hardware() -> Tuple[Optional[Tuple[str, str, str]], List[str]]:
         if not require_colab:
             return None, []
         try:
-            return validate_qwen4_hardware_compatibility(model, gpu_tier), []
+            return (
+                validate_model_hardware_compatibility(
+                    model,
+                    gpu_tier,
+                    allow_custom_served=has_live_endpoint,
+                ),
+                [],
+            )
         except Exception as exc:
             return None, [str(exc)]
 
     def _check_colab() -> Tuple[Dict[str, Any], List[str]]:
         if not require_colab:
             return colab_auth, []
+        if has_live_endpoint and isinstance(active_endpoint, Mapping):
+            ep_url = normalize_colab_endpoint_url(str(active_endpoint.get("endpoint_url") or ""))
+            bearer = str(active_endpoint.get("bearer_token") or active_endpoint.get("api_key") or "").strip()
+            probe = probe_colab_qwen_endpoint(
+                ep_url,
+                api_key=None if bearer in ("", "EMPTY") else bearer,
+                bearer_token=None if bearer in ("", "EMPTY") else bearer,
+                expected_model=model,
+                timeout_sec=5.0,
+                verify_inference=False,
+            )
+            attached_auth = {
+                "colab_logged_in": bool(probe.get("ok")),
+                "attached_active_session": True,
+                "endpoint_url": ep_url,
+                "colab_profile_path": "",
+                "tunnel_provider": "active-session",
+                "hf_token_configured": True,
+                "ngrok_token_configured": True,
+            }
+            if not probe.get("ok"):
+                err = str(probe.get("error") or "endpoint unreachable")
+                return attached_auth, [
+                    f"Active Colab session endpoint {ep_url} failed live health probe: {err}"
+                ]
+            return attached_auth, []
         return _validate_colab_auth_state(env=env)
 
     def _check_omp_bun() -> Tuple[str, str, List[str]]:

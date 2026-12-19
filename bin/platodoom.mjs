@@ -56,8 +56,10 @@ const RUNTIME_BUNDLE_MANIFEST = [
   "platodoom/rsi/report.py",
   "platodoom/rsi/score.py",
   "platodoom/rsi/state.py",
+  "platodoom/sandcastle.py",
   "platodoom/security.py",
   "platodoom/session.py",
+  "platodoom/skills.py",
   "platodoom/standby.py",
   "platodoom/swarm.py",
   "platodoom/tools.py",
@@ -370,10 +372,21 @@ if (!pythonBin) {
   }
 }
 
+const hasExplicitHome = Boolean(
+  (process.env.PLATODOOM_CONFIG_DIR && process.env.PLATODOOM_CONFIG_DIR.trim()) ||
+  (process.env.PLATODOOM_HOME && process.env.PLATODOOM_HOME.trim())
+);
+const resolvedUserHome = hasExplicitHome
+  ? (process.env.PLATODOOM_CONFIG_DIR || process.env.PLATODOOM_HOME)
+  : (process.env.PLATODOOM_USER_HOME && process.env.PLATODOOM_USER_HOME.trim()) || join(homedir(), ".platodoom");
+
 const childEnv = {
   ...process.env,
   PLATODOOM_RUNTIME_ROOT: effectiveRuntimeRoot,
   PLATODOOM_HOME: process.env.PLATODOOM_CONFIG_DIR || process.env.PLATODOOM_HOME || platoDir,
+  PLATODOOM_USER_HOME: resolvedUserHome,
+  PLATODOOM_HOME_IS_WORKSPACE: hasExplicitHome ? "0" : "1",
+  PLATODOOM_WORKSPACE_HOME: platoDir,
   PYTHONPATH: process.env.PYTHONPATH
     ? `${effectiveRuntimeRoot}${delimiter}${process.env.PYTHONPATH}`
     : effectiveRuntimeRoot,
