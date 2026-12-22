@@ -16,3 +16,19 @@ venv/
 # OS artifacts
 .DS_Store
 Thumbs.db
+
+# Sandcastle run artifacts, internal logs & local specs
+wayfinder/
+handoff/
+.sandcastle/
+logs/
+functional_specification_*.md
+
+# Local scan & scratch artifacts
+nmap_*
+parse_nmap_output.py
+network_discovery.txt
+quick_service_scan.txt
+service_scan.txt
+tcp_connect_scan.txt
+phase[1-5]_*

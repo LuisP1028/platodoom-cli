@@ -77,6 +77,7 @@ const RUNTIME_BUNDLE_MANIFEST = [
   "platodoom/skills.py",
   "platodoom/standby.py",
   "platodoom/swarm.py",
+  "platodoom/terminal_ui.py",
   "platodoom/tools.py",
   "platodoom/watermark.py",
   "platodoom/web_api.py",

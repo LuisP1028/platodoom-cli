@@ -38,6 +38,10 @@ _LAZY_EXPORT_MAP = {
     "prompt_startup_model_and_access": ("platodoom.repl", "prompt_startup_model_and_access"),
     "render_startup_ascii_banner": ("platodoom.repl", "render_startup_ascii_banner"),
     "run_interactive_repl": ("platodoom.repl", "run_interactive_repl"),
+    # Interactive Terminal UI Widgets (FS-024 Issues #3, #4, #8)
+    "InteractiveLineEditor": ("platodoom.terminal_ui", "InteractiveLineEditor"),
+    "CoTDisplayController": ("platodoom.terminal_ui", "CoTDisplayController"),
+    "run_interactive_resume_picker": ("platodoom.terminal_ui", "run_interactive_resume_picker"),
     # CLI
     "fast_non_hanging_exit": ("platodoom.cli", "fast_non_hanging_exit"),
     "main": ("platodoom.cli", "main"),
@@ -71,6 +75,8 @@ _LAZY_EXPORT_MAP = {
     "normalize_hardware_tier": ("platodoom.catalog", "normalize_hardware_tier"),
     "normalize_precision_code": ("platodoom.catalog", "normalize_precision_code"),
     "get_hardware_tier_specs": ("platodoom.catalog", "get_hardware_tier_specs"),
+    "reconcile_physical_gpu_tier": ("platodoom.catalog", "reconcile_physical_gpu_tier"),
+    "format_gpu_tier_label": ("platodoom.catalog", "format_gpu_tier_label"),
     "get_model_catalog": ("platodoom.catalog", "get_model_catalog"),
     "resolve_model_profile": ("platodoom.catalog", "resolve_model_profile"),
     "resolve_model_precision_variant": ("platodoom.catalog", "resolve_model_precision_variant"),

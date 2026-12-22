@@ -1,2 +1,0 @@
-AUTO_BRIDGED_STAGE3 runId=20261207T203601-005-c2mz
-wayfinder/20261207T203601-005-c2mz/verification-blueprint.md

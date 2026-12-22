@@ -1,8 +1,0 @@
-styles/photorealistic.md
-styles/ps2.md
-styles/claymation.md
-channels/knightcore/theatrics.md
-channels/knightcore/aesthetics.md
-platodoom/channels.py
-platodoom/config.py
-tests/test_fs010_banks_styles_profiles.py

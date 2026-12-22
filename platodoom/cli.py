@@ -967,32 +967,45 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 0
 
         from platodoom.repl import format_resume_picker
+        from platodoom.terminal_ui import is_interactive_tty, run_interactive_resume_picker
 
-        if args.prompt is None and not args.json:
+        if args.json:
+            print(json.dumps({"ok": True, "sessions": saved, "warnings": scan_warnings}, indent=2))
+            return 0
+
+        if args.prompt is None:
             begin_interactive_terminal_session(emit_banner=True)
         for warn in scan_warnings:
             print(f"[warning] Skipped corrupt saved session {warn.get('slug')}: {warn.get('error')}", file=sys.stderr)
-        print(format_resume_picker(saved))
-        try:
-            r_pick = input(f"\nResume conversation [1-{len(saved)}, title, 'latest', or Enter/q to cancel]: ").strip()
-        except KeyboardInterrupt:
-            emit_terminal_goodbye(force=True)
-            return 130
-        except EOFError:
-            emit_terminal_goodbye(force=True)
-            return 0
-        if not r_pick or r_pick.lower() in ("q", "quit", "cancel", "\x1b") or "\x1b" in r_pick:
-            print("Resume cancelled.")
-            return 0
-        # Resolve exact session slug from the human-filtered list so numeric picks match 1-to-1
-        if r_pick.isdigit():
-            pick_idx = int(r_pick)
-            matched = next((s for s in saved if int(s.get("index") or 0) == pick_idx), None)
-            target_resume = matched["session_slug"] if matched else r_pick
-        elif r_pick.lower() in ("latest", "last", "recent"):
-            target_resume = saved[0]["session_slug"]
+
+        if is_interactive_tty() and not args.non_interactive:
+            picked = run_interactive_resume_picker(saved, page_size=10)
+            if picked is None:
+                print("Resume cancelled.")
+                return 0
+            target_resume = str(picked.get("session_slug") or picked.get("session_id") or "")
         else:
-            target_resume = r_pick
+            print(format_resume_picker(saved))
+            try:
+                r_pick = input(f"\nResume conversation [1-{len(saved)}, title, 'latest', or Enter/q to cancel]: ").strip()
+            except KeyboardInterrupt:
+                emit_terminal_goodbye(force=True)
+                return 130
+            except EOFError:
+                emit_terminal_goodbye(force=True)
+                return 0
+            if not r_pick or r_pick.lower() in ("q", "quit", "cancel", "\x1b") or "\x1b" in r_pick:
+                print("Resume cancelled.")
+                return 0
+            # Resolve exact session slug from the human-filtered list so numeric picks match 1-to-1
+            if r_pick.isdigit():
+                pick_idx = int(r_pick)
+                matched = next((s for s in saved if int(s.get("index") or 0) == pick_idx), None)
+                target_resume = matched["session_slug"] if matched else r_pick
+            elif r_pick.lower() in ("latest", "last", "recent"):
+                target_resume = saved[0]["session_slug"]
+            else:
+                target_resume = r_pick
     elif args.resume:
         target_resume = args.resume
 
@@ -1095,11 +1108,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         not args.endpoint
         and not args.new_gpu
         and session.endpoint_url is None
+        and (model_explicit or not getattr(session, "_startup_warm_probe_attempted", False))
         and str(cfg.get("default_backend", "colab")).lower() == "colab"
         and not (args.prompt and args.prompt.strip().startswith("/"))
     ):
         try:
             session.try_attach_warm_endpoint(
+                None if not model_explicit else session.active_model,
                 allow_inplace_switch=bool(not args.no_colab),
                 probe_timeout_sec=0.65,
                 force_switch=bool(args.force_switch) if not args.no_colab else False,

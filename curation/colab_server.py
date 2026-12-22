@@ -5219,7 +5219,18 @@ class BatchedQwen35ServingEngine:
         self._base_vllm_port = int(base_vllm_port)
         self.compute_capability = compute_capability
         self.accelerator_name = accelerator_name or "NVIDIA GPU"
-        self.gpu_tier = gpu_tier or classify_gpu_tier(self.total_vram_gb, compute_capability, self.accelerator_name)
+        _detected_tier = (
+            classify_gpu_tier(self.total_vram_gb, compute_capability, self.accelerator_name)
+            if float(self.total_vram_gb or 0.0) > 0.0
+            else None
+        )
+        if _detected_tier and (
+            not gpu_tier
+            or (str(gpu_tier).strip().upper() == "A100" and float(self.total_vram_gb or 0.0) >= 70.0)
+        ):
+            self.gpu_tier = _detected_tier
+        else:
+            self.gpu_tier = gpu_tier or _detected_tier or "T4"
 
         self.switch_in_progress: Optional[str] = None
         self.last_switch_error: Optional[str] = None
