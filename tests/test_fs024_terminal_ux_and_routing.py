@@ -1340,10 +1340,11 @@ class TestIssue8ScrollableResumePickerRealPty:
 
 class TestIssue9RepoHygieneAndBundleParity:
     def test_repo_gitignore_bundle_parity_and_historical_clutter_removed(self) -> None:
-        # 1. Bundle manifest parity (94 entries including platodoom/terminal_ui.py)
+        # 1. Bundle manifest parity (95 entries including platodoom/terminal_ui.py & platodoom/vision.py)
         py_manifest = list(plato_bundle.RUNTIME_BUNDLE_MANIFEST)
         assert "platodoom/terminal_ui.py" in py_manifest
-        assert len(py_manifest) == 94
+        assert "platodoom/vision.py" in py_manifest
+        assert len(py_manifest) == 95
         mjs_text = (REPO_ROOT / "bin" / "platodoom.mjs").read_text(encoding="utf-8")
         m = re.search(r"const RUNTIME_BUNDLE_MANIFEST = \[(.*?)\];", mjs_text, re.DOTALL)
         assert m is not None

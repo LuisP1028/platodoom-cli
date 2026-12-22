@@ -656,6 +656,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_false",
         help="Explicitly disable multimodal Vision (force text-only --language-model-only)",
     )
+    parser.add_argument(
+        "-i",
+        "--image",
+        dest="images",
+        action="append",
+        default=[],
+        help="Attach local image file(s) to the prompt (repeatable; also accepts @path/to/image positional refs)",
+    )
     parser.add_argument("--access", type=str, default=None, help="Operator access mode (read-only, confirm-writes, workspace-write, full-access)")
     parser.add_argument("--plan", action="store_true", help="Start session in Plan Mode (read-only architectural investigation)")
     parser.add_argument("--build", action="store_true", help="Start session in Build Mode (confirm-writes file modification)")
@@ -898,13 +906,26 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
 
     # Interactive REPL or Non-Interactive One-Shot Mode (-p / --prompt)
+    from platodoom.catalog import (
+        VISION_CAPABLE_MODEL_ALIASES,
+        is_vision_capable_model,
+        verify_vram_compatibility,
+    )
     from platodoom.repl import (
         begin_interactive_terminal_session,
         emit_terminal_goodbye,
+        prompt_preboot_vision_choice,
         prompt_startup_model_and_access,
         run_interactive_repl,
+        should_prompt_preboot_vision,
     )
     from platodoom.session import PlatoSession, WarmVisionMismatchError, _resolve_config
+    from platodoom.vision import (
+        VisionError,
+        normalize_image_file,
+        parse_at_mentions,
+        unescape_terminal_path,
+    )
 
     cli_overrides: Dict[str, Any] = {}
     if args.model:
@@ -1061,6 +1082,103 @@ def main(argv: Optional[List[str]] = None) -> int:
         begin_interactive_terminal_session(emit_banner=False)
 
     is_oneshot = args.prompt is not None
+    # Collect explicit -i/--image flags + positional @<path> references (FS-025 §3.2)
+    cli_image_specs: List[str] = [str(x) for x in (args.images or []) if str(x).strip()]
+    for tok in (pos or []):
+        t_str = str(tok or "").strip()
+        if t_str.startswith("@") and len(t_str) > 1:
+            cli_image_specs.append(t_str[1:])
+
+    # Parse any @image mentions embedded inside -p/--prompt
+    prompt_parsed_media = parse_at_mentions(args.prompt, Path.cwd()) if (args.prompt and not args.prompt.strip().startswith("/")) else None
+    if prompt_parsed_media is not None and prompt_parsed_media.rejected_errors:
+        err_msg = " ; ".join(prompt_parsed_media.rejected_errors)
+        if args.json:
+            print(json.dumps({"ok": False, "error": err_msg}, indent=2))
+        else:
+            print(f"[platodoom error] {err_msg}", file=sys.stderr)
+        return 1
+    if prompt_parsed_media is not None and prompt_parsed_media.image_paths:
+        for mp in prompt_parsed_media.image_paths:
+            mp_str = str(mp)
+            if mp_str not in cli_image_specs:
+                cli_image_specs.append(mp_str)
+
+    # Pre-boot < 1.0 s local Vision compatibility gate (FS-025 §3.5 / §3.6)
+    if args.enable_vision is True or cli_image_specs:
+        if not is_vision_capable_model(selected_model, config=cfg):
+            vis_list = ", ".join(sorted(VISION_CAPABLE_MODEL_ALIASES))
+            err_msg = (
+                f"Model '{selected_model}' is text-only and does not support multimodal Vision or image attachments. "
+                f"Vision-capable catalog models: {vis_list}."
+            )
+            if args.json:
+                print(json.dumps({"ok": False, "code": "vision_unsupported_model", "error": err_msg}, indent=2))
+            else:
+                print(f"[platodoom error] {err_msg}", file=sys.stderr)
+            return 1
+        if (
+            args.enable_vision is True
+            and not args.endpoint
+            and not args.no_colab
+            and str(cfg.get("default_backend", "colab")).lower() == "colab"
+            and (
+                (args.gpu and str(args.gpu).strip().lower() != "auto")
+                or (args.engine and str(args.engine).strip().lower() != "auto")
+                or bool(args.gguf_repo_id)
+                or bool(args.gguf_file)
+            )
+        ):
+            target_tier_check = (
+                args.gpu if (args.gpu and str(args.gpu).strip().lower() != "auto") else None
+            )
+            vcheck = verify_vram_compatibility(
+                selected_model,
+                target_tier_check or "A100",
+                config=cfg,
+                active_gpu_tier=target_tier_check,
+                engine_preference=args.engine or cfg.get("default_engine") or "auto",
+                gguf_repo_id=args.gguf_repo_id or cfg.get("gguf_repo_id"),
+                gguf_file=args.gguf_file or cfg.get("gguf_file"),
+                enable_vision=True,
+            )
+            if not vcheck.get("compatible", False):
+                err_msg = str(vcheck.get("diagnostic") or f"Vision configuration incompatible for '{selected_model}'.")
+                if args.json:
+                    print(json.dumps({"ok": False, "code": vcheck.get("code") or "incompatible_vision", "error": err_msg}, indent=2))
+                else:
+                    print(f"[platodoom error] {err_msg}", file=sys.stderr)
+                return 1
+
+    # Validate & normalize CLI image attachments locally in < 100 ms before booting any GPU
+    cli_attachments: List[Any] = []
+    if cli_image_specs:
+        vis_cfg_cli = cfg.get("vision") if isinstance(cfg.get("vision"), dict) else {}
+        cli_detail = str(vis_cfg_cli.get("default_detail_tier") or "medium")
+        cli_max_imgs = max(1, int(vis_cfg_cli.get("max_images_per_turn") or 6))
+        if len(cli_image_specs) > cli_max_imgs:
+            err_msg = f"Too many images supplied ({len(cli_image_specs)} > max {cli_max_imgs} per turn)."
+            if args.json:
+                print(json.dumps({"ok": False, "error": err_msg}, indent=2))
+            else:
+                print(f"[platodoom error] {err_msg}", file=sys.stderr)
+            return 1
+        for raw_img_spec in cli_image_specs:
+            try:
+                unesc = unescape_terminal_path(raw_img_spec)
+                p_img = Path(unesc).expanduser()
+                if not p_img.is_absolute():
+                    p_img = Path.cwd() / p_img
+                att = normalize_image_file(p_img, detail_tier=cli_detail, source_kind="cli")
+                cli_attachments.append(att)
+            except VisionError as exc:
+                err_msg = str(exc)
+                if args.json:
+                    print(json.dumps({"ok": False, "error": err_msg}, indent=2))
+                else:
+                    print(f"[platodoom error] {err_msg}", file=sys.stderr)
+                return 1
+
     session_kwargs: Dict[str, Any] = {
         "model_alias": selected_model,
         "access_mode": selected_access,
@@ -1137,6 +1255,72 @@ def main(argv: Optional[List[str]] = None) -> int:
         else:
             print(f"[platodoom error] {err_msg}", file=sys.stderr)
         return 1
+
+    # Interactive TTY startup Vision? [y/N]: prompt when no warm GPU is attached and no --vision/--no-vision flag was passed (FS-025 §3.1.1 / V-1)
+    if (
+        args.prompt is None
+        and session.endpoint_url is None
+        and args.enable_vision is None
+        and should_prompt_preboot_vision(
+            model_alias=session.active_model,
+            explicit_vision=args.enable_vision,
+            is_tty=bool(sys.stdin.isatty()),
+            non_interactive=bool(args.non_interactive),
+            as_json=bool(args.json),
+            dry_run=bool(args.dry_run),
+            no_colab=bool(args.no_colab),
+            has_explicit_endpoint=bool(args.endpoint),
+            warm_attached=False,
+            config=cfg,
+        )
+    ):
+        try:
+            chosen_vis = prompt_preboot_vision_choice(model_alias=session.active_model)
+        except KeyboardInterrupt:
+            emit_terminal_goodbye(force=True)
+            return 130
+        except EOFError:
+            emit_terminal_goodbye(force=True)
+            return 0
+        session.enable_vision = bool(chosen_vis)
+        if chosen_vis and (
+            (args.gpu and str(args.gpu).strip().lower() != "auto")
+            or (args.engine and str(args.engine).strip().lower() != "auto")
+            or bool(args.gguf_repo_id)
+            or bool(args.gguf_file)
+        ):
+            target_tier_check = args.gpu if (args.gpu and str(args.gpu).strip().lower() != "auto") else session.gpu_tier
+            vcheck = verify_vram_compatibility(
+                session.active_model,
+                target_tier_check,
+                config=cfg,
+                active_gpu_tier=target_tier_check,
+                engine_preference=session.engine_preference,
+                gguf_repo_id=session.gguf_repo_id,
+                gguf_file=session.gguf_file,
+                enable_vision=True,
+            )
+            if not vcheck.get("compatible", False):
+                err_msg = str(vcheck.get("diagnostic") or f"Vision configuration incompatible for '{session.active_model}'.")
+                print(f"[platodoom error] {err_msg}", file=sys.stderr)
+                return 1
+
+    # Non-interactive / one-shot Vision-OFF image guardrail (< 1.0 s fail-fast; zero silent image drops, FS-025 §3.5 / V-8)
+    if cli_attachments:
+        if args.prompt is not None or args.non_interactive or args.json or not sys.stdin.isatty():
+            eff_vis_cli, _ = session.get_effective_vision_state()
+            if not eff_vis_cli:
+                err_msg = (
+                    f"Image attachment(s) supplied while Vision is OFF (text-only) for '{session.active_model}'. "
+                    f"Re-run with `--vision` (or enable Vision interactively via `/vision on`)."
+                )
+                if args.json:
+                    print(json.dumps({"ok": False, "code": "vision_disabled", "error": err_msg}, indent=2))
+                else:
+                    print(f"[platodoom error] {err_msg}", file=sys.stderr)
+                return 1
+        else:
+            session.pending_attachments.extend(cli_attachments)
 
     # One-shot command execution (always releases its lease on completion without terminating warm GPUs)
     if args.prompt is not None:
@@ -1286,13 +1470,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                     on_before_prompt=_flush_cli_reasoning,
                 )
 
-            turn_res = session.run_turn(
-                user_prompt=prompt_to_execute,
-                stream_callback=_cli_stream_cb,
-                use_cache=False if args.no_cache else None,
-                force_refresh=bool(args.force_refresh),
-                approval_handler=oneshot_approval_handler,
-            )
+            turn_kwargs_cli: Dict[str, Any] = {
+                "user_prompt": prompt_to_execute,
+                "stream_callback": _cli_stream_cb,
+                "use_cache": False if args.no_cache else None,
+                "force_refresh": bool(args.force_refresh),
+                "approval_handler": oneshot_approval_handler,
+            }
+            if cli_attachments:
+                turn_kwargs_cli["images"] = cli_attachments
+            turn_res = session.run_turn(**turn_kwargs_cli)
             _flush_cli_reasoning()
             if args.json:
                 print(json.dumps(turn_res, indent=2))

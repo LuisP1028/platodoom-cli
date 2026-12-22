@@ -48,6 +48,14 @@ DEFAULT_USER_CONFIG_SCHEMA: Dict[str, Any] = {
         "ttl_seconds": 604800,
         "cache_nondeterministic": False,
     },
+    "vision": {
+        "default_detail_tier": "medium",
+        "active_image_budget": 4,
+        "max_images_per_turn": 6,
+        "max_request_image_b64_bytes": 2097152,
+        "max_input_file_bytes": 52428800,
+        "attachment_cache_ttl_sec": 86400,
+    },
     "auth": {
         "hf_token_env": "PLATODOOM_HF_TOKEN",
         "hf_token": None,
@@ -398,6 +406,28 @@ def resolve_response_cache_dir(env: Optional[Mapping[str, str]] = None) -> Path:
     except OSError:
         pass
     return responses_dir
+
+
+def resolve_vision_cache_dir(
+    session_slug: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Path:
+    """Resolves ~/.platodoom/cache/vision[/<session_slug>]/ and enforces 0o700 permissions (FS-025)."""
+    eff_env = dict(env) if env is not None else None
+    home_dir = resolve_platodoom_home(env=eff_env)
+    cache_root = home_dir / "cache"
+    vision_root = cache_root / "vision"
+    target = vision_root
+    if session_slug is not None and str(session_slug).strip():
+        safe_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", str(session_slug).strip()).strip("._") or "default"
+        target = vision_root / safe_slug
+    try:
+        for d in (home_dir, cache_root, vision_root, target):
+            d.mkdir(parents=True, exist_ok=True)
+            os.chmod(str(d), 0o700)
+    except OSError:
+        pass
+    return target
 
 
 def create_interactive_session_slug(session_id: Optional[str] = None) -> str:
@@ -760,6 +790,8 @@ def resolve_platodoom_config(
             resolved["models"] = _deep_merge_dicts(resolved.get("models", {}), proj_cfg["models"])
         if isinstance(proj_cfg.get("batch"), dict):
             resolved["batch"] = _deep_merge_dicts(resolved.get("batch", {}), proj_cfg["batch"])
+        if isinstance(proj_cfg.get("vision"), dict):
+            resolved["vision"] = _deep_merge_dicts(resolved.get("vision", {}), proj_cfg["vision"])
         if proj_cfg.get("_project_config_path"):
             resolved["project_config_path"] = proj_cfg["_project_config_path"]
 
@@ -835,6 +867,20 @@ def resolve_platodoom_config(
     env_max_sessions = eff_env.get("PLATODOOM_MAX_CONCURRENT_SESSIONS")
     if env_max_sessions and str(env_max_sessions).strip().isdigit():
         resolved["colab"]["max_concurrent_sessions"] = int(str(env_max_sessions).strip())
+
+    vision_cfg = resolved.setdefault("vision", copy.deepcopy(DEFAULT_USER_CONFIG_SCHEMA["vision"]))
+    env_vis_detail = eff_env.get("PLATODOOM_VISION_DETAIL")
+    if env_vis_detail and str(env_vis_detail).strip().lower() in ("low", "medium", "high"):
+        vision_cfg["default_detail_tier"] = str(env_vis_detail).strip().lower()
+    for env_key, vfield in (
+        ("PLATODOOM_VISION_ACTIVE_BUDGET", "active_image_budget"),
+        ("PLATODOOM_VISION_MAX_IMAGES_PER_TURN", "max_images_per_turn"),
+        ("PLATODOOM_VISION_MAX_REQUEST_B64_BYTES", "max_request_image_b64_bytes"),
+        ("PLATODOOM_VISION_CACHE_TTL_SEC", "attachment_cache_ttl_sec"),
+    ):
+        raw_vval = eff_env.get(env_key)
+        if raw_vval is not None and str(raw_vval).strip().isdigit() and int(str(raw_vval).strip()) > 0:
+            vision_cfg[vfield] = int(str(raw_vval).strip())
 
     batch_cfg = resolved.setdefault("batch", {})
     for env_key, batch_field, cast_fn in (

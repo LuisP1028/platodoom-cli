@@ -48,7 +48,7 @@ const venvPython = isWin
 
 function hasCoreDeps(pyBin) {
   if (!existsSync(pyBin)) return false;
-  const check = spawnSync(pyBin, ["-c", "import selenium, yaml, pydantic, httpx"], {
+  const check = spawnSync(pyBin, ["-c", "import selenium, yaml, pydantic, httpx, PIL"], {
     stdio: "ignore",
   });
   return check.status === 0;

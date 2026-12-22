@@ -26,7 +26,7 @@ import threading
 import time
 import unicodedata
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Sequence, TextIO, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, TextIO, Tuple
 
 try:
     import termios  # type: ignore[import-not-found]
@@ -210,6 +210,8 @@ class RawTerminalGuard:
             cc = list(new_attrs[6])
             if hasattr(termios, "VDISCARD") and termios.VDISCARD < len(cc):
                 cc[termios.VDISCARD] = b"\x00"
+            if hasattr(termios, "VLNEXT") and termios.VLNEXT < len(cc):
+                cc[termios.VLNEXT] = b"\x00"
             cc[termios.VMIN] = 1
             cc[termios.VTIME] = 0
             new_attrs[6] = cc
@@ -307,6 +309,10 @@ def read_key_event(fd: int, *, disambig_sec: float = 0.035) -> KeyEvent:
         return KeyEvent("ctrl_d", raw=b0)
     if b0 == b"\x0f":
         return KeyEvent("ctrl_o", raw=b0)
+    if b0 == b"\x16":
+        return KeyEvent("ctrl_v", raw=b0)
+    if b0 == b"\x09":
+        return KeyEvent("tab", raw=b0)
     if b0 == b"\x17":
         return KeyEvent("delete_word_left", raw=b0)
     if b0 == b"\x15":
@@ -534,12 +540,32 @@ class InteractiveLineEditor:
         _safe_write(self.stream, "".join(parts))
         self._prev_cursor_row = 0
 
-    def _render(self, prompt: str, prompt_tail_width: int, buf: str, cursor: int) -> None:
+    def _render(
+        self,
+        prompt: str,
+        prompt_tail_width: int,
+        buf: str,
+        cursor: int,
+        header_lines: Optional[Sequence[str]] = None,
+    ) -> None:
         cols = self._get_cols()
         parts: List[str] = []
         if self._prev_cursor_row > 0:
             parts.append(f"\033[{self._prev_cursor_row}A")
         parts.append("\r\033[J")
+
+        header_rows = 0
+        if header_lines:
+            for hl in header_lines:
+                hl_str = str(hl)
+                parts.append(hl_str)
+                parts.append("\n")
+                h_end_row, h_end_col = _visual_cursor_pos(0, hl_str, len(hl_str), cols)
+                if h_end_col == cols and hl_str:
+                    header_rows += h_end_row + 1
+                else:
+                    header_rows += h_end_row + 1
+
         parts.append(prompt)
         parts.append(buf)
 
@@ -567,18 +593,38 @@ class InteractiveLineEditor:
             parts.append(f"\033[{cur_col}C")
 
         _safe_write(self.stream, "".join(parts))
-        self._prev_cursor_row = cur_row
+        self._prev_cursor_row = header_rows + cur_row
 
     def readline(
         self,
         prompt: str = "",
         *,
         on_ctrl_o: Optional[Callable[[], None]] = None,
+        on_ctrl_v: Optional[Callable[[], Optional[Mapping[str, Any]]]] = None,
+        on_paste: Optional[Callable[[str], Optional[Mapping[str, Any]]]] = None,
+        on_tab: Optional[Callable[[str, int], Optional[Mapping[str, Any]]]] = None,
+        get_header_lines: Optional[Callable[[], Sequence[str]]] = None,
         save_history: bool = True,
     ) -> str:
         eff_fd = self._fd_override if self._fd_override is not None else sys.stdin.fileno()
         prompt_tail = prompt.split("\n")[-1] if "\n" in prompt else prompt
         prompt_tail_width = text_display_width(prompt_tail)
+
+        def _current_headers() -> Sequence[str]:
+            if get_header_lines is None:
+                return ()
+            try:
+                res = get_header_lines()
+                return list(res) if res else ()
+            except Exception:
+                return ()
+
+        def _emit_notice_and_redraw(notice_text: Optional[str]) -> None:
+            if notice_text:
+                self._clear_rendered_block()
+                _safe_write(self.stream, str(notice_text).rstrip("\n") + "\n")
+                self._prev_cursor_row = 0
+            self._render(prompt, prompt_tail_width, buf, cursor, header_lines=_current_headers())
 
         buf = ""
         cursor = 0
@@ -587,14 +633,14 @@ class InteractiveLineEditor:
         self._prev_cursor_row = 0
 
         with RawTerminalGuard(eff_fd, enable_bracketed_paste=True, hide_cursor=False, stream=self.stream):
-            self._render(prompt, prompt_tail_width, buf, cursor)
+            self._render(prompt, prompt_tail_width, buf, cursor, header_lines=_current_headers())
             while True:
                 ev = read_key_event(eff_fd)
                 kind = ev.kind
 
                 if kind == "enter":
                     # Move cursor to the end of the rendered block cleanly before newline
-                    self._render(prompt, prompt_tail_width, buf, len(buf))
+                    self._render(prompt, prompt_tail_width, buf, len(buf), header_lines=_current_headers())
                     _safe_write(self.stream, "\n")
                     self._prev_cursor_row = 0
                     if save_history and buf.strip():
@@ -605,13 +651,13 @@ class InteractiveLineEditor:
                     return buf
 
                 if kind == "ctrl_c":
-                    self._render(prompt, prompt_tail_width, buf, len(buf))
+                    self._render(prompt, prompt_tail_width, buf, len(buf), header_lines=_current_headers())
                     _safe_write(self.stream, "^C\n")
                     self._prev_cursor_row = 0
                     raise KeyboardInterrupt()
 
                 if kind == "eof":
-                    self._render(prompt, prompt_tail_width, buf, len(buf))
+                    self._render(prompt, prompt_tail_width, buf, len(buf), header_lines=_current_headers())
                     _safe_write(self.stream, "\n")
                     self._prev_cursor_row = 0
                     if buf:
@@ -625,7 +671,7 @@ class InteractiveLineEditor:
                         raise EOFError()
                     if cursor < len(buf):
                         buf = buf[:cursor] + buf[cursor + 1 :]
-                        self._render(prompt, prompt_tail_width, buf, cursor)
+                        self._render(prompt, prompt_tail_width, buf, cursor, header_lines=_current_headers())
                     continue
 
                 if kind == "ctrl_o":
@@ -636,72 +682,115 @@ class InteractiveLineEditor:
                         except Exception:
                             pass
                         self._prev_cursor_row = 0
-                        self._render(prompt, prompt_tail_width, buf, cursor)
+                        self._render(prompt, prompt_tail_width, buf, cursor, header_lines=_current_headers())
+                    continue
+
+                if kind == "ctrl_v":
+                    if on_ctrl_v is not None:
+                        try:
+                            v_res = on_ctrl_v()
+                        except Exception as exc:
+                            v_res = {"notice": f"Clipboard error: {exc}"}
+                        if isinstance(v_res, Mapping):
+                            ins = str(v_res.get("insert_text") or "")
+                            if ins:
+                                buf = buf[:cursor] + ins + buf[cursor:]
+                                cursor += len(ins)
+                            _emit_notice_and_redraw(v_res.get("notice"))
+                        else:
+                            self._render(prompt, prompt_tail_width, buf, cursor, header_lines=_current_headers())
+                    continue
+
+                if kind == "tab":
+                    if on_tab is not None:
+                        try:
+                            t_res = on_tab(buf, cursor)
+                        except Exception:
+                            t_res = None
+                        if isinstance(t_res, Mapping):
+                            if "buf" in t_res and isinstance(t_res["buf"], str):
+                                buf = t_res["buf"]
+                            if "cursor" in t_res and isinstance(t_res["cursor"], int):
+                                cursor = max(0, min(t_res["cursor"], len(buf)))
+                            _emit_notice_and_redraw(t_res.get("notice"))
                     continue
 
                 if kind == "char":
                     if ev.text:
                         buf = buf[:cursor] + ev.text + buf[cursor:]
                         cursor += len(ev.text)
-                        self._render(prompt, prompt_tail_width, buf, cursor)
+                        self._render(prompt, prompt_tail_width, buf, cursor, header_lines=_current_headers())
                     continue
 
                 if kind == "paste":
-                    if ev.text:
+                    handled = False
+                    if on_paste is not None:
+                        try:
+                            p_res = on_paste(ev.text)
+                        except Exception as exc:
+                            p_res = {"handled": True, "notice": f"Paste error: {exc}"}
+                        if isinstance(p_res, Mapping) and bool(p_res.get("handled")):
+                            handled = True
+                            ins = str(p_res.get("insert_text") or "")
+                            if ins:
+                                buf = buf[:cursor] + ins + buf[cursor:]
+                                cursor += len(ins)
+                            _emit_notice_and_redraw(p_res.get("notice"))
+                    if not handled and ev.text:
                         buf = buf[:cursor] + ev.text + buf[cursor:]
                         cursor += len(ev.text)
-                        self._render(prompt, prompt_tail_width, buf, cursor)
+                        self._render(prompt, prompt_tail_width, buf, cursor, header_lines=_current_headers())
                     continue
 
                 if kind == "backspace":
                     if cursor > 0:
                         buf = buf[: cursor - 1] + buf[cursor:]
                         cursor -= 1
-                        self._render(prompt, prompt_tail_width, buf, cursor)
+                        self._render(prompt, prompt_tail_width, buf, cursor, header_lines=_current_headers())
                     continue
 
                 if kind == "delete":
                     if cursor < len(buf):
                         buf = buf[:cursor] + buf[cursor + 1 :]
-                        self._render(prompt, prompt_tail_width, buf, cursor)
+                        self._render(prompt, prompt_tail_width, buf, cursor, header_lines=_current_headers())
                     continue
 
                 if kind == "left":
                     if cursor > 0:
                         cursor -= 1
-                        self._render(prompt, prompt_tail_width, buf, cursor)
+                        self._render(prompt, prompt_tail_width, buf, cursor, header_lines=_current_headers())
                     continue
 
                 if kind == "right":
                     if cursor < len(buf):
                         cursor += 1
-                        self._render(prompt, prompt_tail_width, buf, cursor)
+                        self._render(prompt, prompt_tail_width, buf, cursor, header_lines=_current_headers())
                     continue
 
                 if kind == "word_left":
                     new_pos = _prev_word_boundary(buf, cursor)
                     if new_pos != cursor:
                         cursor = new_pos
-                        self._render(prompt, prompt_tail_width, buf, cursor)
+                        self._render(prompt, prompt_tail_width, buf, cursor, header_lines=_current_headers())
                     continue
 
                 if kind == "word_right":
                     new_pos = _next_word_boundary(buf, cursor)
                     if new_pos != cursor:
                         cursor = new_pos
-                        self._render(prompt, prompt_tail_width, buf, cursor)
+                        self._render(prompt, prompt_tail_width, buf, cursor, header_lines=_current_headers())
                     continue
 
                 if kind == "home":
                     if cursor != 0:
                         cursor = 0
-                        self._render(prompt, prompt_tail_width, buf, cursor)
+                        self._render(prompt, prompt_tail_width, buf, cursor, header_lines=_current_headers())
                     continue
 
                 if kind == "end":
                     if cursor != len(buf):
                         cursor = len(buf)
-                        self._render(prompt, prompt_tail_width, buf, cursor)
+                        self._render(prompt, prompt_tail_width, buf, cursor, header_lines=_current_headers())
                     continue
 
                 if kind == "delete_word_left":
@@ -709,27 +798,27 @@ class InteractiveLineEditor:
                     if new_pos < cursor:
                         buf = buf[:new_pos] + buf[cursor:]
                         cursor = new_pos
-                        self._render(prompt, prompt_tail_width, buf, cursor)
+                        self._render(prompt, prompt_tail_width, buf, cursor, header_lines=_current_headers())
                     continue
 
                 if kind == "delete_word_right":
                     new_pos = _next_word_boundary(buf, cursor)
                     if new_pos > cursor:
                         buf = buf[:cursor] + buf[new_pos:]
-                        self._render(prompt, prompt_tail_width, buf, cursor)
+                        self._render(prompt, prompt_tail_width, buf, cursor, header_lines=_current_headers())
                     continue
 
                 if kind == "kill_to_start":
                     if cursor > 0:
                         buf = buf[cursor:]
                         cursor = 0
-                        self._render(prompt, prompt_tail_width, buf, cursor)
+                        self._render(prompt, prompt_tail_width, buf, cursor, header_lines=_current_headers())
                     continue
 
                 if kind == "kill_to_end":
                     if cursor < len(buf):
                         buf = buf[:cursor]
-                        self._render(prompt, prompt_tail_width, buf, cursor)
+                        self._render(prompt, prompt_tail_width, buf, cursor, header_lines=_current_headers())
                     continue
 
                 if kind == "up":
@@ -739,7 +828,7 @@ class InteractiveLineEditor:
                         hist_idx -= 1
                         buf = self.history[hist_idx]
                         cursor = len(buf)
-                        self._render(prompt, prompt_tail_width, buf, cursor)
+                        self._render(prompt, prompt_tail_width, buf, cursor, header_lines=_current_headers())
                     continue
 
                 if kind == "down":
@@ -747,7 +836,7 @@ class InteractiveLineEditor:
                         hist_idx += 1
                         buf = saved_draft if hist_idx == len(self.history) else self.history[hist_idx]
                         cursor = len(buf)
-                        self._render(prompt, prompt_tail_width, buf, cursor)
+                        self._render(prompt, prompt_tail_width, buf, cursor, header_lines=_current_headers())
                     continue
 
                 # esc / page_up / page_down / noop: cleanly ignored without echoing raw bytes

@@ -1103,6 +1103,15 @@ def render_session_banner(session: Any) -> str:
     else:
         role_display = dim("Detached / Idle")
 
+    if callable(getattr(session, "get_effective_vision_state", None)):
+        vis_on, _ = session.get_effective_vision_state()
+    else:
+        warm_v = getattr(session, "warm_vision_enabled", None)
+        req_v = getattr(session, "enable_vision", None)
+        vis_on = bool(warm_v) if warm_v is not None else bool(req_v)
+    vis_tier = str(getattr(session, "vision_detail_tier", "medium") or "medium")
+    vision_display = b_green(f"Vision: ON ({vis_tier})") if vis_on else dim("Vision: OFF (text-only)")
+
     card: List[str] = [
         top_line,
         _field("Title:     ", bold(title)),
@@ -1110,6 +1119,7 @@ def render_session_banner(session: Any) -> str:
         _field("Model:     ", model_line),
         _field("GPU Tier:  ", yellow(gpu_spec)),
         _field("Engine:    ", cyan(engine_display)),
+        _field("Vision:    ", vision_display),
         _field("GPU Role:  ", role_display),
         _field("Endpoint:  ", dim(ep_display)),
         _field("Workflow:  ", mode_text),
@@ -1492,12 +1502,13 @@ def render_compact_top_left_welcome(session: Any) -> str:
             owner_lbl = o_slug or "unknown"
             role_badge = f" · {cyan(f'borrower (owner: {owner_lbl})')}"
     vision_badge = ""
+    vis_tier = str(getattr(session, "vision_detail_tier", "medium") or "medium")
     warm_v = getattr(session, "warm_vision_enabled", None)
     req_v = getattr(session, "enable_vision", None)
     if warm_v is not None:
-        vision_badge = f" · {b_green('Vision: ON') if warm_v else dim('Vision: OFF (text-only)')}"
+        vision_badge = f" · {b_green(f'Vision: ON ({vis_tier})') if warm_v else dim('Vision: OFF (text-only)')}"
     elif req_v is not None:
-        vision_badge = f" · {b_green('Vision: ON') if req_v else dim('Vision: OFF (text-only)')}"
+        vision_badge = f" · {b_green(f'Vision: ON ({vis_tier})') if req_v else dim('Vision: OFF (text-only)')}"
     elif getattr(session, "endpoint_url", None) and _is_vision_capable_model(model, config=getattr(session, "config", None)):
         vision_badge = f" · {dim('Vision: OFF (text-only)')}"
     return "\n".join(
@@ -1506,7 +1517,7 @@ def render_compact_top_left_welcome(session: Any) -> str:
             dim(ws_display),
             "",
             f"{bar} {mode_label} {bold('is the active agent mode')}",
-            f"{bar} {dim('Use /model, /auth, /plan, /build, /films, or /help · Ctrl+C or /exit to quit')}",
+            f"{bar} {dim('Use /model, /vision, /attach, /auth, /plan, /build, /films, or /help · Ctrl+C or /exit to quit')}",
         ]
     )
 
@@ -2066,18 +2077,103 @@ def run_interactive_repl(
             output_fn=output_fn,
         )
 
+        def _get_attachment_header_lines() -> List[str]:
+            pending = getattr(session, "pending_attachments", None) or []
+            if not pending:
+                return []
+            badges = [att.badge(idx + 1) for idx, att in enumerate(pending)]
+            return [cyan("  " + "  ".join(badges))]
+
+        def _handle_clipboard_paste() -> Dict[str, Any]:
+            from platodoom.vision import VisionError, capture_clipboard_image
+
+            cache_dir = getattr(session, "vision_cache_dir", None)
+            if cache_dir is None:
+                from platodoom.config import resolve_vision_cache_dir
+
+                cache_dir = resolve_vision_cache_dir(
+                    getattr(session, "session_slug", "default"),
+                    env=getattr(session, "env", None),
+                )
+            cap = capture_clipboard_image(cache_dir)
+            if cap.kind == "text":
+                return {"handled": True, "insert_text": cap.text or ""}
+            if cap.kind == "image" and cap.image_path is not None:
+                try:
+                    att = session.attach_image(cap.image_path, source_kind="clipboard")
+                    badge = att.badge(len(session.pending_attachments))
+                    return {
+                        "handled": True,
+                        "notice": green(
+                            f"[clipboard] Attached {badge} ({att.orig_width}×{att.orig_height} -> {att.norm_width}×{att.norm_height}, "
+                            f"{att.b64_bytes / 1024:.1f} KiB b64, {att.normalized_ms:.0f} ms)"
+                        ),
+                    }
+                except VisionError as exc:
+                    return {"handled": True, "notice": red(f"[clipboard error] {exc}")}
+            return {"handled": True, "notice": yellow(cap.hint or "Clipboard has no image — use @path/to/image.png or /attach <path>.")}
+
+        def _handle_editor_paste(pasted_text: str) -> Dict[str, Any]:
+            from platodoom.vision import VisionError, extract_drag_and_drop_paths
+
+            if pasted_text == "":
+                # Empty bracketed paste often arrives on macOS Cmd+V when clipboard contains an image
+                return _handle_clipboard_paste()
+            cwd_p = getattr(session, "cwd", None) or getattr(session, "workspace_dir", Path.cwd())
+            dropped = extract_drag_and_drop_paths(pasted_text, cwd_p)
+            if not dropped:
+                return {"handled": False}
+            notices: List[str] = []
+            for img_p in dropped:
+                try:
+                    att = session.attach_image(img_p, source_kind="drag_drop")
+                    badge = att.badge(len(session.pending_attachments))
+                    notices.append(
+                        green(
+                            f"[attached] {badge} ({att.orig_width}×{att.orig_height} -> {att.norm_width}×{att.norm_height}, "
+                            f"{att.b64_bytes / 1024:.1f} KiB b64)"
+                        )
+                    )
+                except VisionError as exc:
+                    notices.append(red(f"[attach error] {exc}"))
+            return {"handled": True, "notice": "\n".join(notices)}
+
+        def _handle_editor_tab(buf: str, cursor: int) -> Optional[Dict[str, Any]]:
+            from platodoom.vision import complete_at_path_token
+
+            cwd_p = getattr(session, "cwd", None) or getattr(session, "workspace_dir", Path.cwd())
+            new_buf, new_cur, matches = complete_at_path_token(buf, cursor, cwd_p)
+            if not matches:
+                return None
+            notice = None
+            if len(matches) > 1 and new_buf == buf:
+                preview = "  ".join(matches[:12])
+                if len(matches) > 12:
+                    preview += f"  (+{len(matches) - 12} more)"
+                notice = dim(f"Matches: {preview}")
+            return {"buf": new_buf, "cursor": new_cur, "notice": notice}
+
         def _read_repl_line(
             prompt_text: str,
             *,
             allow_ctrl_o: bool = False,
+            allow_vision_ux: bool = False,
             save_history: bool = True,
         ) -> str:
             if line_editor is not None:
                 return line_editor.readline(
                     prompt_text,
                     on_ctrl_o=(cot_controller.toggle_at_idle_prompt if allow_ctrl_o else None),
+                    on_ctrl_v=(_handle_clipboard_paste if allow_vision_ux else None),
+                    on_paste=(_handle_editor_paste if allow_vision_ux else None),
+                    on_tab=(_handle_editor_tab if allow_vision_ux else None),
+                    get_header_lines=(_get_attachment_header_lines if allow_vision_ux else None),
                     save_history=save_history,
                 )
+            if allow_vision_ux:
+                hdrs = _get_attachment_header_lines()
+                for h_ln in hdrs:
+                    output_fn(h_ln)
             return read_line(prompt_text)
 
         already_probed_startup = bool(getattr(session, "_warm_attach_attempted_with_switch", False)) or (
@@ -2237,7 +2333,7 @@ def run_interactive_repl(
         while True:
             prompt_prefix = format_repl_prompt(session)
             try:
-                line = _read_repl_line(prompt_prefix, allow_ctrl_o=True, save_history=True)
+                line = _read_repl_line(prompt_prefix, allow_ctrl_o=True, allow_vision_ux=True, save_history=True)
                 if line is not None and "\x03" in line:
                     raise KeyboardInterrupt
                 if line is not None and "\x04" in line:
@@ -2357,11 +2453,18 @@ def run_interactive_repl(
 
                     eff_switch_vision = explicit_switch_vision
                     if target_tok:
-                        needs_boot_or_reload = (
-                            bool(session.will_model_switch_require_boot_or_reload(target_tok))
-                            if callable(getattr(session, "will_model_switch_require_boot_or_reload", None))
-                            else True
-                        )
+                        will_fn = getattr(session, "will_model_switch_require_boot_or_reload", None)
+                        if callable(will_fn):
+                            try:
+                                wsig = inspect.signature(will_fn)
+                                if "allow_vision_reload" in wsig.parameters:
+                                    needs_boot_or_reload = bool(will_fn(target_tok, allow_vision_reload=True))
+                                else:
+                                    needs_boot_or_reload = bool(will_fn(target_tok))
+                            except (ValueError, TypeError):
+                                needs_boot_or_reload = bool(will_fn(target_tok))
+                        else:
+                            needs_boot_or_reload = True
                         if should_prompt_preboot_vision(
                             model_alias=target_tok,
                             explicit_vision=explicit_switch_vision,
@@ -2631,6 +2734,149 @@ def run_interactive_repl(
             else:
                 slash_display_prompt = None
 
+            # AGY-style drag-and-drop fallback (for non-TTY / injected input_fn) & @mention parsing + Vision Guardrail (FS-025)
+            from platodoom.catalog import VISION_CAPABLE_MODEL_ALIASES
+            from platodoom.vision import (
+                VisionError,
+                extract_drag_and_drop_paths,
+                normalize_image_file,
+                parse_at_mentions,
+            )
+
+            cwd_turn = getattr(session, "cwd", None) or getattr(session, "workspace_dir", Path.cwd())
+            if not slash_display_prompt:
+                # If the user pasted pure drag-and-drop image paths in non-editor mode, queue & prompt cleanly
+                pure_dnd = extract_drag_and_drop_paths(stripped, cwd_turn)
+                if pure_dnd and callable(getattr(session, "attach_image", None)):
+                    dnd_ok = True
+                    for dp in pure_dnd:
+                        try:
+                            att = session.attach_image(dp, source_kind="drag_drop")
+                            output_fn(green(f"[attached] {att.badge(len(session.pending_attachments))} ({att.normalized_ms:.0f} ms)"))
+                        except VisionError as exc:
+                            output_fn(red(f"[attach error] {exc}"))
+                            dnd_ok = False
+                            break
+                    if dnd_ok:
+                        continue
+
+            parsed_media = parse_at_mentions(stripped, cwd_turn) if not slash_display_prompt else None
+            if parsed_media is not None and parsed_media.rejected_errors:
+                for rej in parsed_media.rejected_errors:
+                    output_fn(red(f"[vision error] {rej}"))
+                continue
+
+            mention_attachments: List[Any] = []
+            if parsed_media is not None and parsed_media.image_paths:
+                mention_err = False
+                eff_detail = str(getattr(session, "vision_detail_tier", "medium") or "medium")
+                for mp in parsed_media.image_paths:
+                    try:
+                        att = normalize_image_file(
+                            mp,
+                            detail_tier=eff_detail,
+                            source_kind="mention",
+                            cache_dir=getattr(session, "vision_cache_dir", None),
+                        )
+                        mention_attachments.append(att)
+                        output_fn(dim(f"  {att.badge(len(getattr(session, 'pending_attachments', []) or []) + len(mention_attachments))} ({att.b64_bytes / 1024:.1f} KiB b64, {att.normalized_ms:.0f} ms)"))
+                    except VisionError as exc:
+                        output_fn(red(f"[vision error] {exc}"))
+                        mention_err = True
+                        break
+                if mention_err:
+                    continue
+
+            pending_atts = list(getattr(session, "pending_attachments", None) or [])
+            turn_images = pending_atts + mention_attachments
+            max_per_turn = int(getattr(session, "max_images_per_turn", 6) or 6)
+            if len(turn_images) > max_per_turn:
+                output_fn(
+                    red(
+                        f"[vision error] Too many images for one turn ({len(turn_images)} > max {max_per_turn}). "
+                        f"Use `/detach` to remove pending images before sending."
+                    )
+                )
+                continue
+
+            if turn_images:
+                cur_model = str(getattr(session, "active_model", "qwen3.8-27b"))
+                if not _is_vision_capable_model(cur_model, config=getattr(session, "config", None)):
+                    vis_models_str = ", ".join(sorted(VISION_CAPABLE_MODEL_ALIASES))
+                    output_fn(
+                        red(
+                            f"[vision error] Active model '{cur_model}' is text-only and does not support images. "
+                            f"Switch to a vision-capable model with `/model`: {vis_models_str}."
+                        )
+                    )
+                    continue
+
+                if callable(getattr(session, "get_effective_vision_state", None)):
+                    eff_vis_now, _ = session.get_effective_vision_state()
+                else:
+                    eff_vis_now = bool(getattr(session, "warm_vision_enabled", None) or getattr(session, "enable_vision", False))
+
+                if not eff_vis_now:
+                    guard_prompt = (
+                        f"Vision is currently OFF for '{cur_model}'. "
+                        f"[1] Enable Vision ON now & send  [2] Cancel (keep prompt & attachments)  "
+                        f"[3] Send text-only without images [1/2/3, default=2]: "
+                    )
+                    try:
+                        choice_raw = _read_repl_line(guard_prompt, allow_ctrl_o=False, allow_vision_ux=False, save_history=False)
+                    except (EOFError, KeyboardInterrupt):
+                        output_fn(dim("[platodoom] Send cancelled; pending attachments kept."))
+                        continue
+                    choice = str(choice_raw or "").strip().lower()
+                    if choice in ("1", "y", "yes", "on", "enable"):
+                        try:
+                            if callable(getattr(session, "set_vision_mode", None)):
+                                vres = session.set_vision_mode(True)
+                                if vres.get("output"):
+                                    output_fn(green(f"[platodoom] {vres['output']}"))
+                            else:
+                                session.enable_vision = True
+                        except Exception as vexc:
+                            output_fn(red(f"[vision error] Failed enabling Vision ON: {vexc}"))
+                            continue
+                    elif choice in ("3", "text", "text-only"):
+                        turn_images = []
+                        if isinstance(getattr(session, "pending_attachments", None), list):
+                            session.pending_attachments.clear()
+                        output_fn(dim("[platodoom] Sending text-only without image attachments."))
+                    else:
+                        output_fn(dim("[platodoom] Send cancelled; prompt and pending attachments kept intact."))
+                        continue
+            elif (
+                not getattr(session, "endpoint_url", None)
+                and getattr(session, "enable_vision", None) is None
+                and should_prompt_preboot_vision(
+                    model_alias=str(getattr(session, "active_model", "qwen3.8-27b")),
+                    explicit_vision=None,
+                    is_tty=(True if input_fn is not None else sys.stdin.isatty()),
+                    non_interactive=False,
+                    as_json=False,
+                    dry_run=False,
+                    no_colab=bool(getattr(session, "_no_colab", False)),
+                    has_explicit_endpoint=bool(getattr(session, "_explicit_endpoint_requested", False)),
+                    warm_attached=False,
+                    config=getattr(session, "config", None),
+                )
+            ):
+                try:
+                    chosen_boot_v = prompt_preboot_vision_choice(
+                        model_alias=str(getattr(session, "active_model", "qwen3.8-27b")),
+                        input_fn=read_line,
+                        output_fn=output_fn,
+                    )
+                    session.enable_vision = bool(chosen_boot_v)
+                except (EOFError, KeyboardInterrupt):
+                    output_fn(dim("[platodoom] Turn cancelled."))
+                    continue
+
+            if turn_images and isinstance(getattr(session, "pending_attachments", None), list):
+                session.pending_attachments.clear()
+
             # Execute interactive turn with streaming callback, Esc/Ctrl+O watcher, & native omp RPC approval bridge
             cancel_event = threading.Event()
             stream_state["tokens_streamed"] = 0
@@ -2693,16 +2939,19 @@ def run_interactive_repl(
                 accepts_approval_handler = True
                 accepts_cancel_event = True
                 accepts_display_prompt = False
+                accepts_images = False
                 try:
                     run_sig = inspect.signature(session.run_turn)
                     has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in run_sig.parameters.values())
                     accepts_approval_handler = ("approval_handler" in run_sig.parameters) or has_var_kw
                     accepts_cancel_event = ("cancel_event" in run_sig.parameters) or has_var_kw
                     accepts_display_prompt = ("display_user_prompt" in run_sig.parameters) or has_var_kw
+                    accepts_images = ("images" in run_sig.parameters) or has_var_kw
                 except (ValueError, TypeError):
                     accepts_approval_handler = True
                     accepts_cancel_event = True
                     accepts_display_prompt = False
+                    accepts_images = False
 
                 if eff_approval_handler is not None:
                     if accepts_approval_handler:
@@ -2715,6 +2964,8 @@ def run_interactive_repl(
                     turn_kwargs["cancel_event"] = cancel_event
                 if accepts_display_prompt and slash_display_prompt:
                     turn_kwargs["display_user_prompt"] = slash_display_prompt
+                if accepts_images and turn_images:
+                    turn_kwargs["images"] = turn_images
 
                 if esc_watcher is not None:
                     with esc_watcher:

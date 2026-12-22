@@ -279,29 +279,33 @@ class TestCliAndReplEndToEndVisionFlow(unittest.TestCase):
         self.env_patch.stop()
         self.tmp_dir.cleanup()
 
-    def test_cli_main_does_not_prompt_vision_on_bootup_and_respects_explicit_flags(self) -> None:
+    def test_cli_main_prompts_vision_on_fresh_tty_bootup_and_respects_explicit_flags(self) -> None:
         captured_sessions: List[plato_session.PlatoSession] = []
 
         def _fake_repl(sess: plato_session.PlatoSession, **_kw: Any) -> int:
             captured_sessions.append(sess)
             return 0
 
-        # Bare boot (`platodoom`) and explicit model boot (`platodoom -m ...`) must NOT prompt Vision? on startup
-        for argv_case in ([], ["-m", "qwen4-35b-official"], ["-m", "qwen3.8-27b"]):
+        # Fresh interactive TTY boot on vision-capable models prompts Vision? [y/N]: (FS-025 §3.1.1 / V-1)
+        for argv_case, chosen_answer in (
+            ([], False),
+            (["-m", "qwen4-35b-official"], True),
+            (["-m", "qwen3.8-27b"], True),
+        ):
             captured_sessions.clear()
             with (
                 mock.patch.object(Path, "cwd", return_value=self.ws_dir),
                 mock.patch("sys.stdin.isatty", return_value=True),
                 mock.patch("platodoom.onboarding.should_run_first_run_onboarding", return_value=False),
                 mock.patch.object(plato_session.PlatoSession, "try_attach_warm_endpoint", return_value=None),
-                mock.patch("platodoom.repl.prompt_preboot_vision_choice") as prompt_mock,
+                mock.patch("platodoom.repl.prompt_preboot_vision_choice", return_value=chosen_answer) as prompt_mock,
                 mock.patch("platodoom.repl.run_interactive_repl", side_effect=_fake_repl),
             ):
                 rc = plato_cli.main(argv_case)
             self.assertEqual(rc, 0)
             self.assertEqual(len(captured_sessions), 1)
-            self.assertIsNone(captured_sessions[0].enable_vision)
-            prompt_mock.assert_not_called()
+            self.assertIs(captured_sessions[0].enable_vision, chosen_answer)
+            prompt_mock.assert_called_once()
 
         # Explicit --vision / --no-vision CLI flags still propagate without prompting
         for flag, expected in (("--vision", True), ("--no-vision", False)):

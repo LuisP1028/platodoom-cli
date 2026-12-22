@@ -4702,6 +4702,7 @@ def _match_gguf_artifact(
     vram_total_gib: float,
     host_ram_avail_gib: float,
     disk_free_gib: Optional[float],
+    require_mmproj: bool = False,
 ) -> Tuple[Optional[Dict[str, Any]], List[str]]:
     """Selects the first fitting declarative GGUF artifact (preferring standalone repos over bundled ones)."""
     reasons: List[str] = []
@@ -4730,6 +4731,11 @@ def _match_gguf_artifact(
 
     combined_budget = float(vram_total_gib) + float(host_ram_avail_gib) - 6.0
     for art in filtered:
+        if require_mmproj and not str(art.get("mmproj_filename") or "").strip():
+            reasons.append(
+                f"GGUF {art.get('variant')} ({art.get('hf_repo_id')}): missing mmproj*.gguf multimodal projector (mmproj_filename=None)"
+            )
+            continue
         disk_gib = float(art.get("disk_gib") or art.get("estimated_total_gib") or 0.0)
         est_total = float(art.get("estimated_total_gib") or disk_gib)
         if disk_free_gib is not None and disk_gib > 0.0 and (disk_gib + 15.0) > float(disk_free_gib) + 1e-6:
@@ -4799,6 +4805,31 @@ def select_engine_and_artifact(
     if eff_engine_pref == "auto" and modality != "image":
         if gguf_repo_id or gguf_file or "gguf" in raw_low or raw_low.endswith(".gguf"):
             eff_engine_pref = "llama.cpp"
+
+    # 0. Pre-flight Vision capability gate (FS-025 §3.5 / §3.6 — reject text-only models locally in <1.0s)
+    if bool(enable_vision) and modality != "image" and not is_vision_capable_model(profile, config=config):
+        vision_models_str = ", ".join(sorted(VISION_CAPABLE_MODEL_ALIASES))
+        return {
+            "compatible": False,
+            "code": "vision_unsupported_model",
+            "engine": None,
+            "memory_placement": None,
+            "alias": canonical_alias,
+            "tier": tier,
+            "selected_precision": eff_req_prec,
+            "selected_repo": profile.get("hf_repo_id"),
+            "gpu_weights_gib": float(profile.get("gpu_weights_gib") or profile.get("weights_gb") or 0.0),
+            "disk_gib": float(profile.get("disk_gib") or 0.0),
+            "ple_host_ram_gib": float(profile.get("ple_host_ram_gib") or 0.0),
+            "engram_disk_offload": False,
+            "variant": None,
+            "gguf_artifact": None,
+            "recommended_gpu": eff_pref_gpu,
+            "diagnostic": (
+                f"Model '{canonical_alias}' is text-only and does not support multimodal Vision (--vision). "
+                f"Vision-capable catalog models: {vision_models_str}."
+            ),
+        }
 
     # 1. Modality / TPU short-circuits
     if modality == "image" or profile.get("model_type") == "diffusion_image":
@@ -4996,7 +5027,7 @@ def select_engine_and_artifact(
                 "hf_repo_id": explicit_repo,
                 "filename": gguf_file if (gguf_file and "*" not in gguf_file and "?" not in gguf_file) else (matched_decl or {}).get("filename"),
                 "pattern": gguf_file if (gguf_file and ("*" in gguf_file or "?" in gguf_file)) else ((matched_decl or {}).get("pattern") or "*.gguf"),
-                "mmproj_filename": (matched_decl or {}).get("mmproj_filename") if enable_vision else (matched_decl or {}).get("mmproj_filename"),
+                "mmproj_filename": (matched_decl or {}).get("mmproj_filename") if enable_vision else None,
                 "disk_gib": float((matched_decl or {}).get("disk_gib") or 0.0),
                 "estimated_total_gib": float((matched_decl or {}).get("estimated_total_gib") or 0.0),
             }
@@ -5006,6 +5037,7 @@ def select_engine_and_artifact(
                 vram_total_gib=eff_vram,
                 host_ram_avail_gib=eff_ram,
                 disk_free_gib=eff_disk,
+                require_mmproj=bool(enable_vision and matched_decl is not None),
             )
             if fit_art is not None:
                 return _build_gguf_success(fit_art), reasons
@@ -5026,6 +5058,7 @@ def select_engine_and_artifact(
             vram_total_gib=eff_vram,
             host_ram_avail_gib=eff_ram,
             disk_free_gib=eff_disk,
+            require_mmproj=bool(enable_vision),
         )
         if fit_art is not None:
             return _build_gguf_success(fit_art), reasons
@@ -5088,9 +5121,21 @@ def select_engine_and_artifact(
         if res is not None:
             return res
         failure_reasons.extend(reasons)
+        all_missing_mmproj = bool(
+            enable_vision
+            and failure_reasons
+            and any("mmproj" in str(r).lower() for r in failure_reasons)
+            and all("mmproj" in str(r).lower() for r in failure_reasons)
+        )
+        remedy_text = (
+            f"Remedies: omit `--engine llama.cpp` (use `--engine auto` or `--engine vllm` for verified vision-bearing vLLM weights on an eligible GPU such as {eff_pref_gpu}), "
+            f"choose a GGUF model with a verified mmproj projector (e.g., qwen3.8-27b, qwen-27b, qwen-35b-moe, qwen-122b-moe, qwen4-cyberfrost-35b), or pass `--no-vision`."
+            if all_missing_mmproj
+            else f"Remedies: supply a smaller GGUF via --gguf-repo/--gguf-file or select a higher tier (e.g. {eff_pref_gpu})."
+        )
         return {
             "compatible": False,
-            "code": "insufficient_resources",
+            "code": "missing_mmproj" if all_missing_mmproj else "insufficient_resources",
             "engine": None,
             "memory_placement": None,
             "alias": canonical_alias,
@@ -5105,11 +5150,13 @@ def select_engine_and_artifact(
             "gguf_artifact": None,
             "recommended_gpu": eff_pref_gpu,
             "diagnostic": (
-                f"Requested llama.cpp GGUF path cannot run '{canonical_alias}' on {tier} "
+                f"Requested llama.cpp GGUF path cannot run '{canonical_alias}'"
+                + (" with Vision ON (--vision)" if enable_vision else "")
+                + f" on {tier} "
                 f"(VRAM={eff_vram:.2f} GiB, RAM={eff_ram:.2f} GiB"
                 + (f", disk_free={eff_disk:.2f} GiB" if eff_disk is not None else "")
                 + f"): {'; '.join(failure_reasons)}. "
-                f"Remedies: supply a smaller GGUF via --gguf-repo/--gguf-file or select a higher tier (e.g. {eff_pref_gpu})."
+                f"{remedy_text}"
             ),
         }
 
@@ -5255,6 +5302,7 @@ def route_gpu_for_model_alias(
     *,
     precision: Optional[str] = None,
     engine_preference: Optional[str] = None,
+    enable_vision: bool = False,
 ) -> Dict[str, Any]:
     """Purely declarative pre-boot GPU tier selection (zero KV/concurrency solver math)."""
     raw_alias = str(model_alias or "qwen-9b").strip()
@@ -5304,6 +5352,7 @@ def route_gpu_for_model_alias(
         gpu_tier=effective_gpu,
         engine_preference=engine_preference or "auto",
         requested_precision=eff_precision,
+        enable_vision=bool(enable_vision),
         config=config,
     )
     return {
@@ -5443,6 +5492,7 @@ def verify_vram_compatibility(
 
     return {
         "compatible": compatible,
+        "code": str(sel.get("code") or ("ok" if compatible else "insufficient_resources")),
         "action": "hot_swap_or_load" if compatible else "provision_supported_gpu_tier",
         "active_model": profile["alias"] if compatible else None,
         "requested_alias": profile["alias"],

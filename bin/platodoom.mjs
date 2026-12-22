@@ -79,6 +79,7 @@ const RUNTIME_BUNDLE_MANIFEST = [
   "platodoom/swarm.py",
   "platodoom/terminal_ui.py",
   "platodoom/tools.py",
+  "platodoom/vision.py",
   "platodoom/watermark.py",
   "platodoom/web_api.py",
   "platodoom/assets/platodoom_logo.png",
@@ -155,6 +156,7 @@ function bootstrapLocalPlatodoomRuntime(cwd, sourceRoot) {
     join(platoDir, "leases"),
     join(platoDir, "cache"),
     join(platoDir, "cache", "responses"),
+    join(platoDir, "cache", "vision"),
     join(platoDir, "standby"),
   ]) {
     mkdirSync(sub, { recursive: true, mode: 0o700 });
@@ -243,6 +245,14 @@ function bootstrapLocalPlatodoomRuntime(cwd, sourceRoot) {
         enabled: true,
         ttl_seconds: 604800,
         cache_nondeterministic: false,
+      },
+      vision: {
+        default_detail_tier: "medium",
+        active_image_budget: 4,
+        max_images_per_turn: 6,
+        max_request_image_b64_bytes: 2097152,
+        max_input_file_bytes: 52428800,
+        attachment_cache_ttl_sec: 86400,
       },
       auth: {
         hf_token_env: "PLATODOOM_HF_TOKEN",

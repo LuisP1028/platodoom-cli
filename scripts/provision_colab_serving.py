@@ -884,6 +884,7 @@ def probe_colab_qwen_endpoint(
     api_key: Optional[str] = None,
     timeout_sec: float = 5.0,
     verify_inference: bool = False,
+    verify_vision_inference: bool = False,
     inference_timeout_sec: float = 15.0,
     expected_model: Optional[str] = None,
     bearer_token: Optional[str] = None,
@@ -903,6 +904,7 @@ def probe_colab_qwen_endpoint(
             "api_key": api_key,
             "timeout_sec": timeout_sec,
             "verify_inference": verify_inference,
+            "verify_vision_inference": verify_vision_inference,
             "inference_timeout_sec": inference_timeout_sec,
             "expected_model": expected_model,
             "bearer_token": bearer_token,
@@ -2194,16 +2196,24 @@ def _build_cell3_dual_source_code(effective_slug: str, adc_b64: str) -> str:
         "        first = first.parent / f'{prefix}-00001-of-{total:05d}.gguf'\n"
         "    return first, mmproj_path\n"
         "\n"
-        "def _verify_colab_checkpoint_fast(ckpt_dir: Path, *, engine: str = 'vllm', gguf_file: str = '', gguf_pattern: str = '', mmproj_file: str = '') -> bool:\n"
+        "def _verify_colab_checkpoint_fast(ckpt_dir: Path, *, engine: str = 'vllm', gguf_file: str = '', gguf_pattern: str = '', mmproj_file: str = '', require_vision: bool = False) -> bool:\n"
         "    if not ckpt_dir.is_dir():\n"
         "        return False\n"
         "    if engine == 'llama.cpp':\n"
-        "        entry, _ = _c3_resolve_gguf_entry(ckpt_dir, gguf_file=gguf_file, gguf_pattern=gguf_pattern, mmproj_file=mmproj_file)\n"
-        "        return entry is not None\n"
+        "        entry, mm_entry = _c3_resolve_gguf_entry(ckpt_dir, gguf_file=gguf_file, gguf_pattern=gguf_pattern, mmproj_file=mmproj_file)\n"
+        "        if entry is None:\n"
+        "            return False\n"
+        "        if require_vision and mm_entry is None:\n"
+        "            return False\n"
+        "        return True\n"
         "    if (ckpt_dir / 'model_index.json').is_file() and (ckpt_dir / 'model_index.json').stat().st_size > 0:\n"
         "        return any(p.is_file() and p.stat().st_size > 0 for p in ckpt_dir.rglob('*.safetensors'))\n"
         "    if not (ckpt_dir / 'config.json').is_file() or (ckpt_dir / 'config.json').stat().st_size == 0:\n"
         "        return False\n"
+        "    if require_vision:\n"
+        "        pp = ckpt_dir / 'preprocessor_config.json'\n"
+        "        if not pp.is_file() or pp.stat().st_size == 0:\n"
+        "            return False\n"
         "    idx_file = ckpt_dir / 'model.safetensors.index.json'\n"
         "    if idx_file.is_file():\n"
         "        try:\n"
@@ -2245,19 +2255,32 @@ def _build_cell3_dual_source_code(effective_slug: str, adc_b64: str) -> str:
         "    gguf_pattern: str = '',\n"
         "    mmproj_file: str = '',\n"
         "    disk_gib: float = 0.0,\n"
+        "    enable_vision: object = None,\n"
         ") -> str:\n"
         "    if snapshot_download_fn is None:\n"
         "        from huggingface_hub import snapshot_download as snapshot_download_fn\n"
         "    eff_engine = str(engine or globals().get('ACTIVE_ENGINE') or os.environ.get('PLATODOOM_ACTIVE_ENGINE') or 'vllm').strip().lower()\n"
         "    if eff_engine == 'gguf':\n"
         "        eff_engine = 'llama.cpp'\n"
+        "    if enable_vision is None:\n"
+        "        want_vis = str(os.environ.get('SANDCASTLE_VLLM_ENABLE_VISION') or os.environ.get('SANDCASTLE_VLLM_ENABLE_VLM') or '').strip().lower() in ('1', 'true', 'yes', 'on')\n"
+        "    else:\n"
+        "        want_vis = bool(enable_vision)\n"
         "    clean_alias = str(model_alias or '').split('@', 1)[0].strip()\n"
         "    cand_local = Path(hf_repo_id_override or clean_alias)\n"
         "    if cand_local.is_file() and cand_local.suffix.lower() == '.gguf':\n"
+        "        if want_vis:\n"
+        "            _, _sib_mm = _c3_resolve_gguf_entry(cand_local.parent, gguf_file=cand_local.name, mmproj_file=mmproj_file)\n"
+        "            if _sib_mm is not None:\n"
+        "                globals()['ACTIVE_MMPROJ_PATH'] = str(_sib_mm)\n"
+        "                os.environ['PLATODOOM_ACTIVE_MMPROJ_PATH'] = str(_sib_mm)\n"
         "        return str(cand_local.resolve())\n"
-        "    if cand_local.is_dir() and _verify_colab_checkpoint_fast(cand_local, engine=eff_engine, gguf_file=gguf_file, gguf_pattern=gguf_pattern, mmproj_file=mmproj_file):\n"
+        "    if cand_local.is_dir() and _verify_colab_checkpoint_fast(cand_local, engine=eff_engine, gguf_file=gguf_file, gguf_pattern=gguf_pattern, mmproj_file=mmproj_file, require_vision=want_vis):\n"
         "        if eff_engine == 'llama.cpp':\n"
-        "            gg_entry, _ = _c3_resolve_gguf_entry(cand_local, gguf_file=gguf_file, gguf_pattern=gguf_pattern, mmproj_file=mmproj_file)\n"
+        "            gg_entry, mm_entry = _c3_resolve_gguf_entry(cand_local, gguf_file=gguf_file, gguf_pattern=gguf_pattern, mmproj_file=mmproj_file)\n"
+        "            if mm_entry is not None:\n"
+        "                globals()['ACTIVE_MMPROJ_PATH'] = str(mm_entry)\n"
+        "                os.environ['PLATODOOM_ACTIVE_MMPROJ_PATH'] = str(mm_entry)\n"
         "            if gg_entry is not None:\n"
         "                return str(gg_entry.resolve())\n"
         "        return str(cand_local.resolve())\n"
@@ -2266,11 +2289,15 @@ def _build_cell3_dual_source_code(effective_slug: str, adc_b64: str) -> str:
         "    target_repo = str(hf_repo_id_override or entry.get('hf_repo_id') or clean_alias).strip()\n"
         "    safe_repo_slug = target_repo.replace('/', '--')\n"
         "    alias_slug = clean_alias.replace('/', '--')\n"
+        "    base_path = Path(base_dir)\n"
+        "    local_dir = base_path / safe_repo_slug\n"
+        "    hf_token = os.environ.get('PLATODOOM_HF_TOKEN') or os.environ.get('HF_TOKEN') or None\n"
         "    # Canonical Google Drive dual-layout probe: <gdrive_dir>/<safe_repo_slug> AND <gdrive_dir>/<model_alias_slug>\n"
         "    gdrive_root = Path(GDRIVE_MODELS_DIR)\n"
+        "    drive_text_only_gguf = None\n"
         "    for drive_cand in (gdrive_root / safe_repo_slug, gdrive_root / alias_slug):\n"
-        "        if _verify_colab_checkpoint_fast(drive_cand, engine=eff_engine, gguf_file=gguf_file, gguf_pattern=gguf_pattern, mmproj_file=mmproj_file):\n"
-        "            print(f\"Reusing verified Google Drive checkpoint for '{clean_alias}' at {drive_cand} (engine={eff_engine}).\")\n"
+        "        if _verify_colab_checkpoint_fast(drive_cand, engine=eff_engine, gguf_file=gguf_file, gguf_pattern=gguf_pattern, mmproj_file=mmproj_file, require_vision=want_vis):\n"
+        "            print(f\"Reusing verified Google Drive checkpoint for '{clean_alias}' at {drive_cand} (engine={eff_engine}, vision={want_vis}).\")\n"
         "            if eff_engine == 'llama.cpp':\n"
         "                gg_entry, mm_entry = _c3_resolve_gguf_entry(drive_cand, gguf_file=gguf_file, gguf_pattern=gguf_pattern, mmproj_file=mmproj_file)\n"
         "                if mm_entry is not None:\n"
@@ -2279,10 +2306,32 @@ def _build_cell3_dual_source_code(effective_slug: str, adc_b64: str) -> str:
         "                if gg_entry is not None:\n"
         "                    return str(gg_entry)\n"
         "            return str(drive_cand)\n"
-        "    base_path = Path(base_dir)\n"
-        "    local_dir = base_path / safe_repo_slug\n"
-        "    if _verify_colab_checkpoint_fast(local_dir, engine=eff_engine, gguf_file=gguf_file, gguf_pattern=gguf_pattern, mmproj_file=mmproj_file):\n"
-        "        print(f\"Reusing verified local checkpoint for '{clean_alias}' at {local_dir} (engine={eff_engine}).\")\n"
+        "        if want_vis and eff_engine == 'llama.cpp' and drive_text_only_gguf is None:\n"
+        "            if _verify_colab_checkpoint_fast(drive_cand, engine='llama.cpp', gguf_file=gguf_file, gguf_pattern=gguf_pattern, mmproj_file=mmproj_file, require_vision=False):\n"
+        "                gg_drv, _ = _c3_resolve_gguf_entry(drive_cand, gguf_file=gguf_file, gguf_pattern=gguf_pattern, mmproj_file=mmproj_file)\n"
+        "                if gg_drv is not None:\n"
+        "                    drive_text_only_gguf = gg_drv\n"
+        "    # Text-only Drive cache -> Vision-ON fast upgrade: fetch ONLY missing mmproj into local_dir without redownloading 20+ GiB GGUF\n"
+        "    if drive_text_only_gguf is not None and want_vis and eff_engine == 'llama.cpp':\n"
+        "        local_dir.mkdir(parents=True, exist_ok=True)\n"
+        "        mm_pats = [mmproj_file, f'**/{Path(mmproj_file).name}'] if mmproj_file else ['*mmproj*.gguf', '**/*mmproj*.gguf']\n"
+        "        print(f\"Google Drive holds text-only GGUF ({drive_text_only_gguf}) without mmproj; fetching missing projector ({mm_pats}) into {local_dir}...\")\n"
+        "        snapshot_download_fn(\n"
+        "            repo_id=target_repo,\n"
+        "            local_dir=str(local_dir),\n"
+        "            token=hf_token,\n"
+        "            allow_patterns=mm_pats,\n"
+        "            ignore_patterns=['*.safetensors', '*.safetensors.index.json', '*.bin', 'original/*'],\n"
+        "            max_workers=4,\n"
+        "        )\n"
+        "        _, fetched_mm = _c3_resolve_gguf_entry(local_dir, mmproj_file=mmproj_file)\n"
+        "        if fetched_mm is None:\n"
+        "            raise RuntimeError(f'Vision requested for llama.cpp but required mmproj projector ({mmproj_file or \"*mmproj*.gguf\"}) was not found after upgrade fetch into {local_dir}')\n"
+        "        globals()['ACTIVE_MMPROJ_PATH'] = str(fetched_mm)\n"
+        "        os.environ['PLATODOOM_ACTIVE_MMPROJ_PATH'] = str(fetched_mm)\n"
+        "        return str(drive_text_only_gguf)\n"
+        "    if _verify_colab_checkpoint_fast(local_dir, engine=eff_engine, gguf_file=gguf_file, gguf_pattern=gguf_pattern, mmproj_file=mmproj_file, require_vision=want_vis):\n"
+        "        print(f\"Reusing verified local checkpoint for '{clean_alias}' at {local_dir} (engine={eff_engine}, vision={want_vis}).\")\n"
         "        if eff_engine == 'llama.cpp':\n"
         "            gg_entry, mm_entry = _c3_resolve_gguf_entry(local_dir, gguf_file=gguf_file, gguf_pattern=gguf_pattern, mmproj_file=mmproj_file)\n"
         "            if mm_entry is not None:\n"
@@ -2297,10 +2346,9 @@ def _build_cell3_dual_source_code(effective_slug: str, adc_b64: str) -> str:
         "    if (storage_uri and storage_uri.startswith('gs://')) or model_source == 'gcs':\n"
         "        b_name, _, g_pref = (storage_uri[5:].partition('/') if storage_uri.startswith('gs://') else (BUCKET_NAME, '/', 'models/'))\n"
         "        out_dir = download_merged_model_parallel(local_dir, project_id=PROJECT_ID, bucket_name=b_name, gcs_prefix=g_pref)\n"
-        "        if not _verify_colab_checkpoint_fast(Path(out_dir), engine=eff_engine):\n"
-        "            raise RuntimeError(f'GCS checkpoint verification failed at {out_dir}')\n"
+        "        if not _verify_colab_checkpoint_fast(Path(out_dir), engine=eff_engine, gguf_file=gguf_file, gguf_pattern=gguf_pattern, mmproj_file=mmproj_file, require_vision=want_vis):\n"
+        "            raise RuntimeError(f'GCS checkpoint verification failed at {out_dir} (vision={want_vis})')\n"
         "        return str(out_dir)\n"
-        "    hf_token = os.environ.get('PLATODOOM_HF_TOKEN') or os.environ.get('HF_TOKEN') or None\n"
         "    if eff_engine == 'llama.cpp':\n"
         "        allow_pats = ['config.json', 'tokenizer*.json']\n"
         "        if gguf_file:\n"
@@ -2311,12 +2359,14 @@ def _build_cell3_dual_source_code(effective_slug: str, adc_b64: str) -> str:
         "        else:\n"
         "            allow_pats.append('*.gguf')\n"
         "            allow_pats.append('gguf/*.gguf')\n"
-        "        want_vis = str(os.environ.get('SANDCASTLE_VLLM_ENABLE_VISION') or '').strip().lower() in ('1', 'true', 'yes', 'on')\n"
-        "        if want_vis and mmproj_file:\n"
-        "            allow_pats.append(mmproj_file)\n"
-        "            allow_pats.append(f'**/{Path(mmproj_file).name}')\n"
+        "        if want_vis:\n"
+        "            if mmproj_file:\n"
+        "                allow_pats.append(mmproj_file)\n"
+        "                allow_pats.append(f'**/{Path(mmproj_file).name}')\n"
+        "            else:\n"
+        "                allow_pats.extend(['*mmproj*.gguf', '**/*mmproj*.gguf'])\n"
         "        ignore_pats = ['*.safetensors', '*.safetensors.index.json', '*.bin', 'original/*', '*.msgpack', '*.h5', '*.pth', 'consolidated*']\n"
-        "        print(f\"Downloading GGUF artifact for '{clean_alias}' ({target_repo}, allow={allow_pats}) into {local_dir}...\")\n"
+        "        print(f\"Downloading GGUF artifact for '{clean_alias}' ({target_repo}, allow={allow_pats}, vision={want_vis}) into {local_dir}...\")\n"
         "        snapshot_download_fn(\n"
         "            repo_id=target_repo,\n"
         "            local_dir=str(local_dir),\n"
@@ -2328,14 +2378,14 @@ def _build_cell3_dual_source_code(effective_slug: str, adc_b64: str) -> str:
         "        gg_entry, mm_entry = _c3_resolve_gguf_entry(local_dir, gguf_file=gguf_file, gguf_pattern=gguf_pattern, mmproj_file=mmproj_file)\n"
         "        if gg_entry is None:\n"
         "            raise RuntimeError(f'Downloaded GGUF checkpoint verification failed in {local_dir} (missing file or shard for pattern={gguf_file or gguf_pattern})')\n"
-        "        if want_vis and mmproj_file and mm_entry is None:\n"
-        "            raise RuntimeError(f'Vision requested for llama.cpp but required mmproj file {mmproj_file!r} was not found in {local_dir}')\n"
+        "        if want_vis and mm_entry is None:\n"
+        "            raise RuntimeError(f'Vision requested for llama.cpp but required mmproj projector ({mmproj_file or \"*mmproj*.gguf\"}) was not found in {local_dir}')\n"
         "        if mm_entry is not None:\n"
         "            globals()['ACTIVE_MMPROJ_PATH'] = str(mm_entry)\n"
         "            os.environ['PLATODOOM_ACTIVE_MMPROJ_PATH'] = str(mm_entry)\n"
         "        return str(gg_entry)\n"
         "    ignore_pats = ['*.gguf', 'gguf/*', '*.bin', 'original/*', '*.msgpack', '*.h5', '*.pth', 'consolidated*']\n"
-        "    print(f\"Downloading safetensors checkpoint for '{clean_alias}' ({target_repo}) into {local_dir}...\")\n"
+        "    print(f\"Downloading safetensors checkpoint for '{clean_alias}' ({target_repo}, vision={want_vis}) into {local_dir}...\")\n"
         "    snapshot_download_fn(\n"
         "        repo_id=target_repo,\n"
         "        local_dir=str(local_dir),\n"
@@ -2343,8 +2393,8 @@ def _build_cell3_dual_source_code(effective_slug: str, adc_b64: str) -> str:
         "        ignore_patterns=ignore_pats,\n"
         "        max_workers=12,\n"
         "    )\n"
-        "    if not _verify_colab_checkpoint_fast(local_dir, engine=eff_engine):\n"
-        "        raise RuntimeError(f'Downloaded safetensors checkpoint verification failed at {local_dir}')\n"
+        "    if not _verify_colab_checkpoint_fast(local_dir, engine=eff_engine, require_vision=want_vis):\n"
+        "        raise RuntimeError(f'Downloaded safetensors checkpoint verification failed at {local_dir} (vision={want_vis}; check preprocessor_config.json)')\n"
         "    return str(local_dir)\n"
         "\n"
         "SELECTED_MODEL_ALIAS = os.environ.get('PLATODOOM_MODEL', 'qwen3.8-27b').strip() or 'qwen3.8-27b'\n"
@@ -2379,23 +2429,41 @@ def _build_cell3_dual_source_code(effective_slug: str, adc_b64: str) -> str:
         "                    continue\n"
         "                _s_prec = str(_slot_item.get('precision') or '')\n"
         "                _s_repo = str(_slot_item.get('hf_repo_id') or '')\n"
+        "                _s_eng = str(_slot_item.get('engine') or _active_eng)\n"
+        "                _s_gguf_file = str(_slot_item.get('gguf_file') or _slot_item.get('gguf_filename') or '')\n"
+        "                _s_gguf_pat = str(_slot_item.get('gguf_pattern') or '')\n"
+        "                _s_mmproj = str(_slot_item.get('mmproj_file') or _slot_item.get('mmproj_filename') or '')\n"
+        "                _s_vis = _slot_item.get('enable_vision') if 'enable_vision' in _slot_item else _slot_item.get('vision')\n"
+        "                _prev_mm = os.environ.get('PLATODOOM_ACTIVE_MMPROJ_PATH', '')\n"
         "                _dl_path = download_model_for_colab_cell3(\n"
         "                    _s_alias,\n"
         "                    vram_gb=_detected_vram,\n"
         "                    base_dir=_cache_base,\n"
         "                    hf_repo_id_override=_s_repo,\n"
         "                    precision=_s_prec,\n"
-        "                    engine=str(_slot_item.get('engine') or _active_eng),\n"
+        "                    engine=_s_eng,\n"
+        "                    gguf_file=_s_gguf_file,\n"
+        "                    gguf_pattern=_s_gguf_pat,\n"
+        "                    mmproj_file=_s_mmproj,\n"
         "                    disk_gib=float(_slot_item.get('disk_gib') or 0.0),\n"
+        "                    enable_vision=_s_vis,\n"
         "                )\n"
+        "                _resolved_s_mm = os.environ.get('PLATODOOM_ACTIVE_MMPROJ_PATH', '') if (_s_eng == 'llama.cpp') else ''\n"
+        "                if _prev_mm and not _resolved_s_mm:\n"
+        "                    os.environ['PLATODOOM_ACTIVE_MMPROJ_PATH'] = _prev_mm\n"
         "                LOCAL_MODEL_STACK_DIRS[_s_alias] = _dl_path\n"
-        "                STAGED_STACK_MODELS.append({\n"
+        "                _staged_item = {\n"
         "                    'alias': _s_alias,\n"
         "                    'hf_repo_id': _dl_path,\n"
         "                    'precision': _s_prec or None,\n"
-        "                    'engine': str(_slot_item.get('engine') or _active_eng),\n"
+        "                    'engine': _s_eng,\n"
         "                    'agent_count': int(_s_agents) if _s_agents is not None else 1,\n"
-        "                })\n"
+        "                }\n"
+        "                if _s_vis is not None:\n"
+        "                    _staged_item['enable_vision'] = bool(_s_vis)\n"
+        "                if _resolved_s_mm or _s_mmproj:\n"
+        "                    _staged_item['mmproj_file'] = _resolved_s_mm or _s_mmproj\n"
+        "                STAGED_STACK_MODELS.append(_staged_item)\n"
         "            if LOCAL_MODEL_STACK_DIRS:\n"
         "                _first_alias = next(iter(LOCAL_MODEL_STACK_DIRS), ACTIVE_MODEL_ALIAS)\n"
         "                ACTIVE_MODEL_ALIAS = _first_alias\n"
@@ -3214,7 +3282,11 @@ def _build_cell2_hardware_code(env_bootstrap: str, expected_tier: str, expected_
         "        return False, f'disk_gib={dg:.2f} + {DISK_SAFETY_MARGIN_GIB:.0f} > disk_free={disk_free_gib:.2f}'\n"
         "    return True, ''\n"
         "\n"
+        "_c2_enable_vision = str(os.environ.get('SANDCASTLE_VLLM_ENABLE_VISION') or os.environ.get('SANDCASTLE_VLLM_ENABLE_VLM') or '').strip().lower() in ('1', 'true', 'yes', 'on')\n"
+        "\n"
         "def _c2_gguf_fits(g: dict) -> tuple:\n"
+        "    if _c2_enable_vision and not str(g.get('mmproj_filename') or '').strip():\n"
+        "        return False, 'missing mmproj*.gguf multimodal projector (mmproj_filename=None) required for Vision'\n"
         "    tot_g = float(g.get('estimated_total_gib') or g.get('disk_gib') or 0.0)\n"
         "    dg = float(g.get('disk_gib') or tot_g)\n"
         "    combined_avail = vram_gb + (host_ram_avail_gib if host_ram_avail_gib > 0 else 0.0) - 6.0\n"
@@ -3256,6 +3328,14 @@ def _build_cell2_hardware_code(env_bootstrap: str, expected_tier: str, expected_
         "    _any_q4 = any((str(s.get('alias') or '').split('@', 1)[0] in _c2_q4_aliases) or ('qwen4' in str(s.get('alias') or '').lower()) for s in _s_items)\n"
         "    ACTIVE_ARTIFACT = {'engine': 'vllm', 'hf_repo_id': str(_s_items[0].get('hf_repo_id') or _c2_target_model), 'precision': str(_s_items[0].get('precision') or 'AUTO'), 'is_qwen4': _any_q4}\n"
         "else:\n"
+        "    if _c2_enable_vision and _c2_entry.get('modality', 'text') != 'image':\n"
+        "        _c2_vis_ok = _c2_entry.get('supports_vision')\n"
+        "        if _c2_vis_ok is None:\n"
+        "            _c2_vis_ok = _c2_entry.get('vision_capable')\n"
+        "        if _c2_vis_ok is None:\n"
+        "            _c2_vis_ok = bool(_c2_is_q4 or _c2_entry.get('is_qwen35_family'))\n"
+        "        if not bool(_c2_vis_ok):\n"
+        "            _c2_fail(f\"Model '{_c2_target_model}' is text-only and does not support Vision mode (SANDCASTLE_VLLM_ENABLE_VISION=1).\")\n"
         "    _variants = _c2_entry.get('precision_variants') if isinstance(_c2_entry.get('precision_variants'), dict) else {}\n"
         "    _ggufs = _c2_entry.get('gguf_artifacts') if isinstance(_c2_entry.get('gguf_artifacts'), list) else []\n"
         "    _def_by_gpu = _c2_entry.get('default_precision_by_gpu') if isinstance(_c2_entry.get('default_precision_by_gpu'), dict) else {}\n"
@@ -3660,6 +3740,8 @@ def _build_headless_drive_notebook_bytes(
                 stack_models=list(stack_models) if stack_models else None,
                 agent_counts=agent_counts,
                 model_allocations=model_allocations,
+                engine_preference=norm_engine,
+                enable_vision=enable_vision,
             )
         except ValueError:
             if gpu_override and not stack_preset and not stack_models and agent_counts is None and model_allocations is None:
@@ -3715,7 +3797,12 @@ def _build_headless_drive_notebook_bytes(
                 ]
             else:
                 alloc_input = dict(agent_counts or {})
-        alloc_res = _resolve_ssot_multi_model_agents(alloc_input, gpu_tier=resolved_gpu_tier)
+        alloc_res = _resolve_ssot_multi_model_agents(
+            alloc_input,
+            gpu_tier=resolved_gpu_tier,
+            engine_preference=norm_engine,
+            enable_vision=bool(enable_vision is True),
+        )
         resolved_stack_models = [dict(m) for m in alloc_res["active_models"]]
         resolved_inactive_models = [dict(m) for m in alloc_res["inactive_models"]]
         resolved_agent_counts = dict(alloc_res["agent_counts"])
@@ -3727,6 +3814,8 @@ def _build_headless_drive_notebook_bytes(
             stack_preset=str(effective_stack_preset) if effective_stack_preset else None,
             model_alias=effective_model if model_alias else None,
             stack_models=list(raw_stack_models) if raw_stack_models else None,
+            engine_preference=norm_engine,
+            enable_vision=bool(enable_vision is True),
         )
         resolved_stack_models = [dict(m) for m in stack_info["models"]]
         effective_stack_preset = stack_info.get("stack_preset") or effective_stack_preset
@@ -6840,7 +6929,15 @@ def _attempt_inplace_endpoint_model_switch(
             }
         )
         if available_vram_gb is not None:
-            vcheck = verify_vram_compatibility(target_model, float(available_vram_gb), config=config)
+            vcheck = verify_vram_compatibility(
+                target_model,
+                float(available_vram_gb),
+                config=config,
+                engine_preference=engine_preference,
+                gguf_repo_id=gguf_repo_id,
+                gguf_file=gguf_file,
+                enable_vision=bool(enable_vision is True),
+            )
             if vcheck.get("selected_precision"):
                 req_body["precision"] = vcheck["selected_precision"]
             if vcheck.get("resolved_checkpoint_repo_id"):
@@ -7963,6 +8060,8 @@ def main() -> int:
             stack_preset=args.stack_preset,
             agent_counts=parsed_agent_counts,
             model_allocations=parsed_models_agents,
+            engine_preference=args.engine_preference,
+            enable_vision=args.enable_vision,
         )
         cli_expected_model: Any = (
             gpu_profile.get("loaded_models")

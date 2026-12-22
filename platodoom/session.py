@@ -102,6 +102,9 @@ BUILTIN_SLASH_COMMANDS: Tuple[str, ...] = (
     "/build",
     "/mode",
     "/model",
+    "/vision",
+    "/attach",
+    "/detach",
     "/gpu",
     "/stack",
     "/access",
@@ -1306,8 +1309,13 @@ def list_saved_sessions(
                         pass
                 first_user_msg = ""
                 for m in messages:
-                    if m.get("role") == "user" and str(m.get("content") or "").strip():
-                        first_user_msg = str(m["content"])
+                    if m.get("role") == "user":
+                        from platodoom.vision import extract_message_text_for_history
+
+                        m_txt = extract_message_text_for_history(m).strip()
+                        if m_txt:
+                            first_user_msg = m_txt
+                            break
                         break
                 if first_user_msg:
                     title = derive_fallback_conversation_title(first_user_msg)
@@ -1720,6 +1728,40 @@ class PlatoSession:
             bool(enable_vision) if enable_vision is not None else None
         )
         self.warm_vision_enabled: Optional[bool] = None
+        from platodoom.config import resolve_vision_cache_dir
+        from platodoom.vision import (
+            DEFAULT_ACTIVE_IMAGE_BUDGET,
+            DEFAULT_MAX_IMAGES_PER_TURN,
+            DEFAULT_VISION_DETAIL,
+            VisionImageLedger,
+            normalize_detail_tier,
+            prune_vision_cache,
+        )
+
+        vision_cfg = self.config.get("vision") if isinstance(self.config.get("vision"), dict) else {}
+        try:
+            self.vision_detail_tier: str = normalize_detail_tier(
+                kwargs.get("vision_detail_tier") or vision_cfg.get("default_detail_tier") or DEFAULT_VISION_DETAIL
+            )
+        except ValueError:
+            self.vision_detail_tier = DEFAULT_VISION_DETAIL
+        self.active_image_budget: int = max(
+            1, int(kwargs.get("active_image_budget") or vision_cfg.get("active_image_budget") or DEFAULT_ACTIVE_IMAGE_BUDGET)
+        )
+        self.max_images_per_turn: int = max(
+            1, int(kwargs.get("max_images_per_turn") or vision_cfg.get("max_images_per_turn") or DEFAULT_MAX_IMAGES_PER_TURN)
+        )
+        self.pending_attachments: List[Any] = []
+        self._vision_image_ledger: VisionImageLedger = VisionImageLedger()
+        self.vision_cache_dir: Path = resolve_vision_cache_dir(self.session_slug, env=self.env)
+        try:
+            prune_vision_cache(
+                self.vision_cache_dir,
+                clear_all=False,
+                ttl_sec=int(vision_cfg.get("attachment_cache_ttl_sec", 86400)),
+            )
+        except Exception:
+            pass
         raw_eng = (
             engine_preference
             or self.env.get("PLATODOOM_ENGINE")
@@ -2047,12 +2089,16 @@ class PlatoSession:
         _ensure_dir_0700(self.session_dir)
 
         if is_placeholder_or_raw_title(self.title):
+            from platodoom.vision import extract_message_text_for_history
+
             for m in self.messages:
-                if m.get("role") == "user" and str(m.get("content") or "").strip():
-                    self.title = derive_fallback_conversation_title(str(m["content"]))
-                    if self.title_source == "default":
-                        self.title_source = "fallback"
-                    break
+                if m.get("role") == "user":
+                    m_txt = extract_message_text_for_history(m).strip()
+                    if m_txt:
+                        self.title = derive_fallback_conversation_title(m_txt)
+                        if self.title_source == "default":
+                            self.title_source = "fallback"
+                        break
 
         user_turns = sum(1 for m in self.messages if m.get("role") == "user")
         self.turn_count = max(self.turn_count, user_turns)
@@ -2096,6 +2142,8 @@ class PlatoSession:
             "max_model_len": self.max_model_len,
             "enable_vision": self.enable_vision,
             "warm_vision_enabled": self.warm_vision_enabled,
+            "vision_detail_tier": getattr(self, "vision_detail_tier", "medium"),
+            "active_image_budget": int(getattr(self, "active_image_budget", 4)),
             "gpu_role": self.gpu_role,
             "owner_session_slug": self.owner_session_slug,
             "owned_daemon_pid": self.owned_daemon_pid,
@@ -2128,6 +2176,11 @@ class PlatoSession:
             "total_message_count": len(self.messages),
             "estimated_tokens": est_tokens,
             "switch_history": self.switch_history,
+            "image_history_index": (
+                self._vision_image_ledger.export_records()
+                if getattr(self, "_vision_image_ledger", None) is not None
+                else []
+            ),
             "last_batch_meta": getattr(self, "last_batch_meta", None),
         }
         redacted_session_payload = _redact_persistence_payload(session_payload_raw)
@@ -2503,11 +2556,15 @@ class PlatoSession:
 
         raw_loaded_title = str(meta.get("title") or "").strip()
         if is_placeholder_or_raw_title(raw_loaded_title):
+            from platodoom.vision import extract_message_text_for_history
+
             first_user_msg = ""
             for m in loaded_msgs:
-                if m.get("role") == "user" and str(m.get("content") or "").strip():
-                    first_user_msg = str(m["content"])
-                    break
+                if m.get("role") == "user":
+                    m_txt = extract_message_text_for_history(m).strip()
+                    if m_txt:
+                        first_user_msg = m_txt
+                        break
             self.title = derive_fallback_conversation_title(first_user_msg) if first_user_msg else "General Discussion"
             self.title_source = "fallback"
             self.title_generated = bool(first_user_msg)
@@ -2581,6 +2638,19 @@ class PlatoSession:
         )
 
         self._omp_session_approved_tools.clear()
+        self.pending_attachments.clear()
+        from platodoom.config import resolve_vision_cache_dir
+        from platodoom.vision import normalize_detail_tier
+
+        if meta.get("vision_detail_tier"):
+            try:
+                self.vision_detail_tier = normalize_detail_tier(str(meta["vision_detail_tier"]))
+            except ValueError:
+                pass
+        if isinstance(meta.get("active_image_budget"), int) and int(meta["active_image_budget"]) > 0:
+            self.active_image_budget = int(meta["active_image_budget"])
+        self._vision_image_ledger.load_records(meta.get("image_history_index") or [])
+        self.vision_cache_dir = resolve_vision_cache_dir(self.session_slug, env=self.env)
         self.close_omp_rpc_session()
         self.tool_state["session_slug"] = self.session_slug
         self.tool_state["workflow_mode"] = self.workflow_mode
@@ -2706,6 +2776,16 @@ class PlatoSession:
         self.total_prompt_tokens = 0
         self.total_completion_tokens = 0
         self._omp_session_approved_tools.clear()
+        self.pending_attachments.clear()
+        self._vision_image_ledger.clear()
+        from platodoom.config import resolve_vision_cache_dir
+        from platodoom.vision import prune_vision_cache
+
+        try:
+            prune_vision_cache(self.vision_cache_dir, clear_all=True)
+        except Exception:
+            pass
+        self.vision_cache_dir = resolve_vision_cache_dir(self.session_slug, env=self.env)
         self.close_omp_rpc_session()
         self.tool_state["session_slug"] = self.session_slug
         self.messages = [{"role": "system", "content": self._build_system_prompt()}]
@@ -2745,12 +2825,16 @@ class PlatoSession:
         """
         if self._has_user_turns():
             if is_placeholder_or_raw_title(self.title):
+                from platodoom.vision import extract_message_text_for_history
+
                 for m in self.messages:
-                    if m.get("role") == "user" and str(m.get("content") or "").strip():
-                        self.title = derive_fallback_conversation_title(str(m["content"]))
-                        if self.title_source == "default":
-                            self.title_source = "fallback"
-                        break
+                    if m.get("role") == "user":
+                        m_txt = extract_message_text_for_history(m).strip()
+                        if m_txt:
+                            self.title = derive_fallback_conversation_title(m_txt)
+                            if self.title_source == "default":
+                                self.title_source = "fallback"
+                            break
             prev_slug = self.session_slug
             prev_title = self.title
             created = self.start_new_conversation()
@@ -2771,6 +2855,14 @@ class PlatoSession:
         self.title_source = "default"
         self.title_generated = False
         self._omp_session_approved_tools.clear()
+        self.pending_attachments.clear()
+        self._vision_image_ledger.clear()
+        from platodoom.vision import prune_vision_cache
+
+        try:
+            prune_vision_cache(self.vision_cache_dir, clear_all=True)
+        except Exception:
+            pass
         self.close_omp_rpc_session()
         return {
             "ok": True,
@@ -4204,7 +4296,193 @@ class PlatoSession:
             "remote_load": remote_resp,
         }
 
-    def will_model_switch_require_boot_or_reload(self, target_alias: str) -> bool:
+    def get_effective_vision_state(self) -> Tuple[bool, str]:
+        """Single source of truth for session Vision state across banner, welcome, /status, /vision, and omp."""
+        if self.warm_vision_enabled is not None:
+            return bool(self.warm_vision_enabled), "live_endpoint"
+        if self.enable_vision is not None:
+            return bool(self.enable_vision), "session_flag"
+        return False, "default_off"
+
+    def set_vision_detail_tier(self, tier: str) -> Dict[str, Any]:
+        """Updates session image normalization detail tier (`low` | `medium` | `high`) with 0 ms reload."""
+        from platodoom.vision import VISION_DETAIL_TIERS, normalize_detail_tier
+
+        norm = normalize_detail_tier(tier)
+        self.vision_detail_tier = norm
+        if self._omp_rpc_session is not None and callable(getattr(self._omp_rpc_session, "update_vision_policy", None)):
+            try:
+                self._omp_rpc_session.update_vision_policy(detail_tier=norm)
+            except Exception:
+                pass
+        self.save_state()
+        spec = VISION_DETAIL_TIERS[norm]
+        return {
+            "ok": True,
+            "vision_detail_tier": norm,
+            "max_edge_px": spec.max_edge_px,
+            "max_b64_bytes": spec.max_b64_bytes,
+            "output": (
+                f"Vision detail tier set to '{norm}' "
+                f"(max edge <= {spec.max_edge_px} px, budget <= {spec.max_b64_bytes // 1024} KiB b64)."
+            ),
+        }
+
+    def attach_image(
+        self,
+        path: Path | str,
+        *,
+        detail_tier: Optional[str] = None,
+        source_kind: str = "file",
+    ) -> Any:
+        """Validates, normalizes, and queues an image attachment onto `self.pending_attachments`."""
+        from platodoom.vision import VisionImageValidationError, normalize_image_file, unescape_terminal_path
+
+        if len(self.pending_attachments) >= int(self.max_images_per_turn):
+            raise VisionImageValidationError(
+                f"Single-turn image limit reached (max {self.max_images_per_turn} images per turn). "
+                f"Use `/detach` to remove a queued image before attaching another."
+            )
+        raw_p = unescape_terminal_path(str(path))
+        p_obj = Path(raw_p).expanduser()
+        if not p_obj.is_absolute():
+            p_obj = (self.stateful_cwd or self.workspace_dir) / p_obj
+        att = normalize_image_file(
+            p_obj,
+            detail_tier=detail_tier or self.vision_detail_tier,
+            source_kind=source_kind,
+            cache_dir=self.vision_cache_dir,
+        )
+        self.pending_attachments.append(att)
+        return att
+
+    def detach_image(self, target: Optional[str] = None) -> Dict[str, Any]:
+        """Removes a 1-based pending image attachment or clears all queued attachments."""
+        raw = str(target or "").strip().lower()
+        if not self.pending_attachments:
+            return {"ok": True, "removed": 0, "remaining": 0, "output": "No pending image attachments to detach."}
+        if not raw or raw in ("all", "*"):
+            cnt = len(self.pending_attachments)
+            self.pending_attachments.clear()
+            return {
+                "ok": True,
+                "removed": cnt,
+                "remaining": 0,
+                "output": f"Detached all {cnt} pending image attachment(s).",
+            }
+        if not raw.isdigit():
+            raise ValueError(f"Invalid `/detach` argument '{target}'. Use a 1-based index (e.g. `/detach 1`) or `/detach all`.")
+        idx = int(raw)
+        if idx < 1 or idx > len(self.pending_attachments):
+            raise ValueError(
+                f"Attachment index {idx} out of range (1..{len(self.pending_attachments)})."
+            )
+        removed_att = self.pending_attachments.pop(idx - 1)
+        return {
+            "ok": True,
+            "removed": 1,
+            "removed_filename": removed_att.filename,
+            "remaining": len(self.pending_attachments),
+            "output": f"Detached image #{idx} ({removed_att.filename}). {len(self.pending_attachments)} remaining.",
+        }
+
+    def set_vision_mode(self, enabled: bool) -> Dict[str, Any]:
+        """Toggles multimodal Vision ON/OFF on the active model cleanly, reloading & verifying live readiness."""
+        from platodoom.catalog import VISION_CAPABLE_MODEL_ALIASES
+
+        want = bool(enabled)
+        if want:
+            if not _session_is_vision_capable(self.active_model, config=self.config):
+                vision_list = ", ".join(sorted(VISION_CAPABLE_MODEL_ALIASES))
+                raise ValueError(
+                    f"Model '{self.active_model}' is text-only and does not support Vision. "
+                    f"Vision-capable catalog models: {vision_list}."
+                )
+            vcheck = _verify_vram_compatibility(
+                self.active_model,
+                float(self.vram_total_gb),
+                self.config,
+                active_gpu_tier=self.gpu_tier,
+                engine_preference=self.engine_preference,
+                gguf_repo_id=self.gguf_repo_id,
+                gguf_file=self.gguf_file,
+                host_ram_avail_gib=self.host_ram_available_gib,
+                enable_vision=True,
+            )
+            if not vcheck.get("compatible", False):
+                raise ValueError(
+                    str(vcheck.get("diagnostic") or f"Cannot enable Vision for '{self.active_model}' on {self.gpu_tier}.")
+                )
+            if self.endpoint_url:
+                if self.warm_vision_enabled is True:
+                    self.enable_vision = True
+                    self.save_state()
+                    return {
+                        "ok": True,
+                        "vision": True,
+                        "already_active": True,
+                        "active_model": self.active_model,
+                        "detail_tier": self.vision_detail_tier,
+                        "output": f"Vision is already ON for '{self.active_model}' (detail={self.vision_detail_tier}).",
+                    }
+                sw_res = self.switch_model(self.active_model, enable_vision=True)
+                self.close_omp_rpc_session()
+                return {
+                    "ok": True,
+                    "vision": True,
+                    "reloaded": True,
+                    "switch_result": sw_res,
+                    "active_model": self.active_model,
+                    "detail_tier": self.vision_detail_tier,
+                    "output": (
+                        f"Vision: ON enabled for '{self.active_model}' ({self.gpu_tier}, detail={self.vision_detail_tier}). "
+                        f"Live multimodal readiness verified."
+                    ),
+                }
+            self.enable_vision = True
+            self.close_omp_rpc_session()
+            self.save_state()
+            return {
+                "ok": True,
+                "vision": True,
+                "reloaded": False,
+                "active_model": self.active_model,
+                "detail_tier": self.vision_detail_tier,
+                "output": f"Vision: ON queued for '{self.active_model}' (will boot with multimodal Vision enabled).",
+            }
+
+        # Turning Vision OFF
+        self.pending_attachments.clear()
+        if self.endpoint_url and self.warm_vision_enabled is True:
+            sw_res = self.switch_model(self.active_model, enable_vision=False)
+            self.close_omp_rpc_session()
+            return {
+                "ok": True,
+                "vision": False,
+                "reloaded": True,
+                "switch_result": sw_res,
+                "active_model": self.active_model,
+                "output": f"Vision: OFF (text-only) active for '{self.active_model}' ({self.gpu_tier}). Pending attachments cleared.",
+            }
+        self.enable_vision = False
+        if self.endpoint_url:
+            self.warm_vision_enabled = False
+        self.close_omp_rpc_session()
+        self.save_state()
+        return {
+            "ok": True,
+            "vision": False,
+            "reloaded": False,
+            "active_model": self.active_model,
+            "output": f"Vision: OFF (text-only) set for '{self.active_model}'. Pending attachments cleared.",
+        }
+
+    def will_model_switch_require_boot_or_reload(
+        self,
+        target_alias: str,
+        *,
+        allow_vision_reload: bool = False,
+    ) -> bool:
         """Returns True iff switching to `target_alias` will boot a new GPU or reload the active GPU model."""
         raw = str(target_alias or "").strip()
         if not raw:
@@ -4231,6 +4509,8 @@ class PlatoSession:
 
         resident = list(getattr(self, "resident_models", None) or [self.active_model])
         if resolved_target == self.active_model and resolved_target in resident:
+            if allow_vision_reload and _session_is_vision_capable(resolved_target, config=self.config):
+                return True
             return False
         return True
 
@@ -4406,7 +4686,16 @@ class PlatoSession:
                 next_gpu_tier = norm_wt
                 next_vram_gb = float(warm_cand.get("vram_total_gb") or def_wv)
                 effective_vram = next_vram_gb
-                vram_check = _verify_vram_compatibility(target_alias, effective_vram, self.config)
+                vram_check = _verify_vram_compatibility(
+                    target_alias,
+                    effective_vram,
+                    self.config,
+                    active_gpu_tier=next_gpu_tier,
+                    engine_preference=eff_engine,
+                    gguf_repo_id=eff_gguf_repo,
+                    gguf_file=eff_gguf_file,
+                    enable_vision=bool(eff_vision),
+                )
                 warm_attached_without_eviction = True
                 transition_mode = "warm_attach"
                 transition_type = "warm_attach"
@@ -4467,7 +4756,16 @@ class PlatoSession:
                         next_gpu_tier = norm_wt
                         next_vram_gb = float(warm_cand.get("vram_total_gb") or def_wv)
                         effective_vram = next_vram_gb
-                        vram_check = _verify_vram_compatibility(target_alias, effective_vram, self.config)
+                        vram_check = _verify_vram_compatibility(
+                            target_alias,
+                            effective_vram,
+                            self.config,
+                            active_gpu_tier=next_gpu_tier,
+                            engine_preference=eff_engine,
+                            gguf_repo_id=eff_gguf_repo,
+                            gguf_file=eff_gguf_file,
+                            enable_vision=bool(eff_vision),
+                        )
                         lease_meta = warm_cand.get("_lease_info") if isinstance(warm_cand.get("_lease_info"), dict) else {}
                         next_role = claimed_role
                         next_owner_slug = (
@@ -4768,6 +5066,7 @@ class PlatoSession:
                     "api_key": next_bearer_token,
                     "timeout_sec": 5.0,
                     "verify_inference": False,
+                    "verify_vision_inference": bool(eff_vision is True and not co_resident_fast_switched),
                     "expected_model": resolved_target_alias,
                     "bearer_token": next_bearer_token,
                 }
@@ -4862,6 +5161,7 @@ class PlatoSession:
             self.enable_vision = bool(enable_vision)
         elif not _session_is_vision_capable(resolved_target_alias, config=self.config):
             self.enable_vision = False
+        self.close_omp_rpc_session()
         self.protocol_profile = _introspect_model_protocol(self.hf_repo_id, self.config)
 
         if self.endpoint_url:
@@ -5836,11 +6136,17 @@ class PlatoSession:
                     else str(eff_gpu_role)
                 )
             )
-            vision_summary = ""
-            if self.warm_vision_enabled is not None:
-                vision_summary = f" | Vision: {'ON' if self.warm_vision_enabled else 'OFF (text-only)'}"
-            elif self.enable_vision is not None:
-                vision_summary = f" | Vision: {'ON' if self.enable_vision else 'OFF (text-only)'}"
+            eff_vis_on, eff_vis_src = self.get_effective_vision_state()
+            status_info["vision_enabled"] = eff_vis_on
+            status_info["vision_source"] = eff_vis_src
+            status_info["vision_detail_tier"] = self.vision_detail_tier
+            status_info["active_image_budget"] = int(self.active_image_budget)
+            status_info["pending_attachments_count"] = len(self.pending_attachments)
+            vision_summary = (
+                f" | Vision: ON ({self.vision_detail_tier}, budget={self.active_image_budget})"
+                if eff_vis_on
+                else " | Vision: OFF (text-only)"
+            )
             vram_txt = f"{self.vram_total_gb:.1f} GiB {mem_type}"
             if self.vram_free_gib is not None:
                 vram_txt += f", {self.vram_free_gib:.1f} GiB free"
@@ -6413,6 +6719,84 @@ class PlatoSession:
                 "output": format_films_status_text(st),
             }
 
+        if cmd == "/vision":
+            from platodoom.vision import MAX_REQUEST_IMAGE_B64_BYTES, VISION_DETAIL_TIERS
+
+            sub_parts = arg.split() if arg else []
+            sub = sub_parts[0].lower() if sub_parts else "status"
+            if sub in ("status", "info", "show"):
+                eff_vis, vis_src = self.get_effective_vision_state()
+                cap = _session_is_vision_capable(self.active_model, config=self.config)
+                spec = VISION_DETAIL_TIERS.get(self.vision_detail_tier, VISION_DETAIL_TIERS["medium"])
+                state_txt = "Vision: ON" if eff_vis else "Vision: OFF (text-only)"
+                pending_cnt = len(self.pending_attachments)
+                out_lines = [
+                    f"{state_txt} (model={self.active_model}, capable={'yes' if cap else 'no'}, source={vis_src})",
+                    f"  Detail tier: {self.vision_detail_tier} (max edge <= {spec.max_edge_px} px, <= {spec.max_b64_bytes // 1024} KiB b64)",
+                    f"  Budgets: active_pixel_window={self.active_image_budget}, max_per_turn={self.max_images_per_turn}, max_request_b64={MAX_REQUEST_IMAGE_B64_BYTES / (1024 * 1024):.1f} MiB",
+                    f"  Pending attachments: {pending_cnt}",
+                    "  Commands: /vision on | /vision off | /vision detail <low|medium|high> | /attach <path> [tier] | /detach [index|all]",
+                ]
+                return {
+                    "ok": True,
+                    "handled": True,
+                    "command": "/vision",
+                    "vision": eff_vis,
+                    "vision_capable": cap,
+                    "detail_tier": self.vision_detail_tier,
+                    "active_image_budget": self.active_image_budget,
+                    "max_images_per_turn": self.max_images_per_turn,
+                    "pending_attachments_count": pending_cnt,
+                    "output": "\n".join(out_lines),
+                }
+            if sub in ("on", "enable", "true", "1"):
+                res = self.set_vision_mode(True)
+                return {"handled": True, "command": "/vision", **res}
+            if sub in ("off", "disable", "false", "0"):
+                res = self.set_vision_mode(False)
+                return {"handled": True, "command": "/vision", **res}
+            if sub in ("detail", "tier", "resolution"):
+                if len(sub_parts) < 2:
+                    raise ValueError("Usage: /vision detail <low|medium|high>")
+                res = self.set_vision_detail_tier(sub_parts[1])
+                return {"handled": True, "command": "/vision", **res}
+            raise ValueError(
+                f"Unknown `/vision` subcommand '{sub}'. Use `/vision`, `/vision on`, `/vision off`, or `/vision detail <low|medium|high>`."
+            )
+
+        if cmd == "/attach":
+            if not arg:
+                raise ValueError("Usage: /attach <path/to/image> [low|medium|high]")
+            raw_attach = arg.strip()
+            tier_override: Optional[str] = None
+            path_part = raw_attach
+            maybe_parts = raw_attach.rsplit(maxsplit=1)
+            if len(maybe_parts) == 2 and maybe_parts[1].lower() in ("low", "medium", "high"):
+                tier_override = maybe_parts[1].lower()
+                path_part = maybe_parts[0].strip()
+            att = self.attach_image(path_part, detail_tier=tier_override, source_kind="file")
+            idx_num = len(self.pending_attachments)
+            badge = att.badge(idx_num)
+            eff_vis, _ = self.get_effective_vision_state()
+            hint = ""
+            if not _session_is_vision_capable(self.active_model, config=self.config):
+                hint = f"\nNote: active model '{self.active_model}' is text-only; switch to a vision-capable model before sending."
+            elif not eff_vis:
+                hint = "\nNote: Vision is currently OFF; run `/vision on` or confirm when submitting your prompt."
+            return {
+                "ok": True,
+                "handled": True,
+                "command": "/attach",
+                "attachment": att.to_history_record(self.turn_count).to_dict(),
+                "badge": badge,
+                "pending_attachments_count": idx_num,
+                "output": f"Attached {badge} ({att.orig_width}×{att.orig_height} -> {att.norm_width}×{att.norm_height}, {att.b64_bytes / 1024:.1f} KiB b64, {att.normalized_ms:.0f} ms).{hint}",
+            }
+
+        if cmd == "/detach":
+            res = self.detach_image(arg or None)
+            return {"handled": True, "command": "/detach", **res}
+
         if cmd == "/help":
             help_text = (
                 "Built-in slash commands:\n"
@@ -6421,6 +6805,9 @@ class PlatoSession:
                 "  /plan [<prompt>]           Switch to read-only Plan Mode (inspect & design without modifying files)\n"
                 "  /build [<prompt>]          Switch to Build Mode (enable write_file, edit_file, and shell commands)\n"
                 "  /model [<alias>]           Show or switch the active model across catalog models\n"
+                "  /vision [status|on|off|detail <low|medium|high>]  Inspect/toggle multimodal Vision and detail tier\n"
+                "  /attach <path> [tier]      Attach a local image file to the next turn (optional low/medium/high tier)\n"
+                "  /detach [<index>|all]      Remove a pending image attachment (or all queued images)\n"
                 "  /gpu [<tier>]              Show or switch Colab GPU/TPU tier (G4, H100, A100-80GB, A100, v6e-1, L4, T4, v5e-1)\n"
                 "  /stack [<preset>|solo]     Configure Solo (x=1) or Co-Resident Multi-Model Stack (x=2..3) preset\n"
                 "  /access [<mode>]           Show or switch access mode (read-only, confirm-writes, workspace-write, full-access)\n"
@@ -6579,6 +6966,15 @@ class PlatoSession:
         if add_dir_strs:
             lines.append(f"- Additional authorized roots (--add-dir): {', '.join(add_dir_strs)}")
         lines.append(f"- Active mode: Build ({self.access_mode})")
+        eff_vis_add, _ = self.get_effective_vision_state()
+        if eff_vis_add:
+            lines.append(
+                f"- Multimodal Vision: ON (detail={self.vision_detail_tier}, active_pixel_budget={self.active_image_budget}). "
+                "Local image files opened via the `read` tool return native normalized image blocks; re-reading the same image path "
+                "automatically upgrades resolution to `high` (1568 px) for fine text/diagrams, and evicted earlier images can be re-read by path."
+            )
+        else:
+            lines.append("- Multimodal Vision: OFF (text-only).")
         lines.append(f"- Built-in local system tools available: {builtin_list}")
         if srv_names:
             lines.append(f"- Bridged MCP servers available ({len(srv_names)}): {', '.join(srv_names)}")
@@ -7040,6 +7436,7 @@ class PlatoSession:
         cancel_event: Optional[threading.Event] = None,
         max_time_sec: Optional[float] = None,
         display_user_prompt: Optional[str] = None,
+        images: Optional[Sequence[Any]] = None,
     ) -> Dict[str, Any]:
         """
         Unconditionally executes a conversational turn through the native `omp` coding-agent harness
@@ -7054,6 +7451,69 @@ class PlatoSession:
                 return slash_res
             eff_display_prompt = str(slash_res.get("display_user_prompt") or eff_display_prompt)
             user_prompt = str(follow_up)
+
+        from platodoom.catalog import VISION_CAPABLE_MODEL_ALIASES
+        from platodoom.vision import (
+            NormalizedImageAttachment,
+            extract_message_text_for_history,
+        )
+
+        turn_attachments: List[NormalizedImageAttachment] = []
+        raw_rpc_images: List[Dict[str, Any]] = []
+        if images:
+            if len(images) > int(self.max_images_per_turn):
+                err_msg = (
+                    f"Too many images in a single turn ({len(images)} > max {self.max_images_per_turn}). "
+                    f"Reduce the number of images attached to this message."
+                )
+                return {
+                    "ok": False,
+                    "exit_code": 1,
+                    "error": err_msg,
+                    "output": err_msg,
+                    "response": "",
+                    "tool_events": [],
+                    "files_modified": [],
+                    "session_slug": self.session_slug,
+                }
+            if not _session_is_vision_capable(self.active_model, config=self.config):
+                vision_list = ", ".join(sorted(VISION_CAPABLE_MODEL_ALIASES))
+                err_msg = (
+                    f"Model '{self.active_model}' is text-only and cannot accept image attachments. "
+                    f"Vision-capable catalog models: {vision_list}."
+                )
+                return {
+                    "ok": False,
+                    "exit_code": 1,
+                    "error": err_msg,
+                    "output": err_msg,
+                    "response": "",
+                    "tool_events": [],
+                    "files_modified": [],
+                    "session_slug": self.session_slug,
+                }
+            eff_vis_pre, _ = self.get_effective_vision_state()
+            if not eff_vis_pre:
+                err_msg = (
+                    f"Vision is currently OFF (text-only) for '{self.active_model}'. "
+                    f"Enable Vision with `--vision` or `/vision on` before sending images."
+                )
+                return {
+                    "ok": False,
+                    "exit_code": 1,
+                    "error": err_msg,
+                    "output": err_msg,
+                    "response": "",
+                    "tool_events": [],
+                    "files_modified": [],
+                    "session_slug": self.session_slug,
+                }
+            for item in images:
+                if isinstance(item, NormalizedImageAttachment):
+                    turn_attachments.append(item)
+                    raw_rpc_images.append(item.to_rpc_image())
+                elif isinstance(item, Mapping):
+                    raw_rpc_images.append(dict(item))
 
         if is_placeholder_or_raw_title(self.title) and eff_display_prompt:
             self.title = derive_fallback_conversation_title(eff_display_prompt)
@@ -7207,10 +7667,47 @@ class PlatoSession:
                 verified_live_rec = verified_model_details[self.active_model]
             else:
                 verified_live_rec = next(iter(verified_model_details.values()), None)
+        if verified_live_rec is not None:
+            live_v_from_probe, _ = _extract_probe_model_vision_and_context(
+                verified_probe,
+                target_model=self.active_model,
+            )
+            if live_v_from_probe is not None and self.warm_vision_enabled is None:
+                self.warm_vision_enabled = bool(live_v_from_probe)
 
-        self.messages.append({"role": "user", "content": user_prompt})
+        eff_vision_turn, _ = self.get_effective_vision_state()
+        if raw_rpc_images and not eff_vision_turn:
+            err_msg = (
+                f"Live endpoint '{self.endpoint_url}' is running with Vision OFF (text-only) for '{self.active_model}'. "
+                f"Run `/vision on` or relaunch with `--vision` before sending images."
+            )
+            return {
+                "ok": False,
+                "exit_code": 1,
+                "error": err_msg,
+                "output": err_msg,
+                "response": "",
+                "tool_events": [],
+                "files_modified": [],
+                "session_slug": self.session_slug,
+            }
+
+        next_turn_idx = sum(1 for m in self.messages if m.get("role") == "user") + 1
+        attachment_meta_records: List[Dict[str, Any]] = []
+        for att in turn_attachments:
+            hrec = att.to_history_record(turn_index=next_turn_idx)
+            self._vision_image_ledger.register(hrec)
+            attachment_meta_records.append(hrec.to_dict())
+
+        user_msg_entry: Dict[str, Any] = {"role": "user", "content": user_prompt}
+        if attachment_meta_records:
+            user_msg_entry["attachments"] = attachment_meta_records
+        self.messages.append(user_msg_entry)
         self.turn_count = sum(1 for m in self.messages if m.get("role") == "user")
-        self.append_transcript_event({"event": "user_message", "role": "user", "content": user_prompt})
+        transcript_user_ev: Dict[str, Any] = {"event": "user_message", "role": "user", "content": user_prompt}
+        if attachment_meta_records:
+            transcript_user_ev["attachments"] = attachment_meta_records
+        self.append_transcript_event(transcript_user_ev)
         self.save_state()
 
         omp_session_dir = self.session_dir / "omp"
@@ -7268,7 +7765,7 @@ class PlatoSession:
                 if pm.get("error") is True:
                     p_idx += 1
                     continue
-                p_content = str(pm.get("content") or "").strip()
+                p_content = extract_message_text_for_history(pm).strip()
                 if pm.get("interrupted") is True and p_role == "assistant":
                     p_reas = str(pm.get("reasoning_content") or "").strip()
                     if (not p_content or p_content.startswith("[Response interrupted")) and p_reas:
@@ -7375,10 +7872,26 @@ class PlatoSession:
             "cancel_event": cancel_event,
             "base_env": omp_child_env,
             "append_system_prompt": combined_append_prompt,
+            "vision": bool(eff_vision_turn),
+            "images": raw_rpc_images or None,
+            "image_metadata": attachment_meta_records or None,
+            "vision_detail_tier": self.vision_detail_tier,
+            "active_image_budget": int(self.active_image_budget),
+            "image_ledger": self._vision_image_ledger,
+            "active_engine": self.active_engine,
         }
         if use_persistent_rpc and eff_rpc_session is not None:
             omp_call_kwargs["persistent_rpc"] = True
             omp_call_kwargs["rpc_session"] = eff_rpc_session
+
+        try:
+            omp_sig = inspect.signature(eff_run_omp_turn)
+            if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in omp_sig.parameters.values()):
+                for opt_k in ("images", "image_metadata", "vision_detail_tier", "active_image_budget", "image_ledger", "active_engine", "vision"):
+                    if opt_k not in omp_sig.parameters:
+                        omp_call_kwargs.pop(opt_k, None)
+        except (ValueError, TypeError):
+            pass
 
         omp_res = eff_run_omp_turn(**omp_call_kwargs)
 
@@ -7706,9 +8219,18 @@ def invoke_subagent(
         active_stack=getattr(parent_session, "active_stack", None) if parent_session else None,
         model_agent_counts=dict(getattr(parent_session, "model_agent_counts", None) or {}) if parent_session else None,
         response_cache=getattr(parent_session, "response_cache", None) if parent_session else None,
+        enable_vision=(
+            parent_session.get_effective_vision_state()[0]
+            if (parent_session and callable(getattr(parent_session, "get_effective_vision_state", None)))
+            else (getattr(parent_session, "enable_vision", None) if parent_session else None)
+        ),
+        vision_detail_tier=getattr(parent_session, "vision_detail_tier", "medium") if parent_session else "medium",
+        active_image_budget=getattr(parent_session, "active_image_budget", 4) if parent_session else 4,
         auto_attach_warm=False if parent_ep else None,
         no_colab=bool(getattr(parent_session, "_no_colab", False)) if parent_session else False,
     )
+    if parent_session is not None and getattr(parent_session, "warm_vision_enabled", None) is not None:
+        child_session.warm_vision_enabled = bool(parent_session.warm_vision_enabled)
 
     # Propagate RULE[user_global], LANGUAGE.md invariants, and explicit standalone SKILL.md paths
     propagated_skill_files: List[str] = []
