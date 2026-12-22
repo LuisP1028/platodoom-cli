@@ -617,7 +617,12 @@ def route_gpu_for_model_count(
             elif conc_rank > mod_rank:
                 alloc_input_re = dict(stage_agent_counts) if stage_agent_counts else (list(stack_models) if stack_models else {str(model_alias): max(1, n_total)})
                 try:
-                    active_alloc_res = resolve_multi_model_agent_allocation(alloc_input_re, gpu_tier=selected_tier)
+                    active_alloc_res = resolve_multi_model_agent_allocation(
+                        alloc_input_re,
+                        gpu_tier=selected_tier,
+                        engine_preference=engine_preference or "auto",
+                        enable_vision=bool(enable_vision),
+                    )
                 except ValueError:
                     selected_tier = model_tier
 
@@ -1510,6 +1515,7 @@ def probe_colab_qwen_endpoint(
     api_key: Optional[str] = None,
     timeout_sec: float = 5.0,
     verify_inference: bool = False,
+    verify_vision_inference: bool = False,
     inference_timeout_sec: float = 15.0,
     expected_model: Optional[str | Sequence[str]] = None,
     bearer_token: Optional[str] = None,
@@ -1897,7 +1903,7 @@ def probe_colab_qwen_endpoint(
             health_telemetry = raw_health_res
     live_fields = _extract_primary_live_telemetry(models, model_details, health_data=health_telemetry)
 
-    if not verify_inference:
+    if not verify_inference and not verify_vision_inference:
         out_probe: Dict[str, Any] = {
             "online": True,
             "ok": True,
@@ -1910,6 +1916,7 @@ def probe_colab_qwen_endpoint(
             "loopback_fallback": used_loopback_fallback,
             "loopback_fallback_used": used_loopback_fallback,
             "inference_verified": False,
+            "vision_inference_verified": False,
             "endpoint_url": active_base_url,
             "tunnel_url": base_url,
             "models": models,
@@ -1961,9 +1968,33 @@ def probe_colab_qwen_endpoint(
         elif "deepseek" in lower_wm:
             include_thinking_kwarg = False
 
+    live_target_detail = model_details.get(warmup_model) if isinstance(model_details, Mapping) else None
+    live_vision_reported = bool(
+        (isinstance(live_target_detail, Mapping) and (
+            live_target_detail.get("vision") is True
+            or "image" in [str(x).lower() for x in (live_target_detail.get("input_modalities") or ())]
+        ))
+        or live_fields.get("vision") is True
+    )
+    want_vision_probe = bool(verify_vision_inference) or bool(verify_inference and live_vision_reported)
+    if want_vision_probe:
+        from platodoom.vision import make_probe_png_data_url
+
+        warmup_messages: List[Dict[str, Any]] = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Reply with OK."},
+                    {"type": "image_url", "image_url": {"url": make_probe_png_data_url()}},
+                ],
+            }
+        ]
+    else:
+        warmup_messages = [{"role": "user", "content": "Reply with OK."}]
+
     warmup_payload: Dict[str, Any] = {
         "model": warmup_model,
-        "messages": [{"role": "user", "content": "Reply with OK."}],
+        "messages": warmup_messages,
         "max_tokens": 16,
         "temperature": warmup_temp,
         "stream": False,
@@ -2054,6 +2085,7 @@ def probe_colab_qwen_endpoint(
                 "loopback_fallback": used_loopback_fallback,
                 "loopback_fallback_used": used_loopback_fallback,
                 "inference_verified": True,
+                "vision_inference_verified": bool(want_vision_probe),
                 "endpoint_url": active_base_url,
                 "tunnel_url": base_url,
                 "models": models,

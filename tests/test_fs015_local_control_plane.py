@@ -76,6 +76,7 @@ class TestZeroCustomMathAndZeroShadowCatalogAudit(unittest.TestCase):
         "platodoom/leases.py",
         "platodoom/standby.py",
         "platodoom/swarm.py",
+        "platodoom/vision.py",
         "platodoom/bundle.py",
         "platodoom/__init__.py",
         "bin/platodoom.mjs",
@@ -126,7 +127,7 @@ class TestZeroCustomMathAndZeroShadowCatalogAudit(unittest.TestCase):
 
     def test_bundle_manifest_parity_between_python_and_mjs(self) -> None:
         py_manifest = list(plato_bundle.RUNTIME_BUNDLE_MANIFEST)
-        self.assertEqual(len(py_manifest), 94)
+        self.assertEqual(len(py_manifest), 95)
         mjs_text = (REPO_ROOT / "bin/platodoom.mjs").read_text(encoding="utf-8")
         m = re.search(r"const RUNTIME_BUNDLE_MANIFEST = \[(.*?)\];", mjs_text, re.DOTALL)
         self.assertIsNotNone(m)

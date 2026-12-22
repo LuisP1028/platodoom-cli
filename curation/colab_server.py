@@ -802,6 +802,31 @@ def select_colab_engine_and_artifact(
             "use_ple_disk_offload": False,
         }
 
+    # Vision capability pre-check (FS-025 §3.6)
+    if bool(enable_vision):
+        entry_vis = entry.get("supports_vision")
+        if entry_vis is None:
+            entry_vis = entry.get("vision_capable")
+        if entry_vis is None:
+            alias_low = str(entry.get("alias") or clean_alias).strip().lower()
+            entry_vis = bool(
+                entry.get("is_qwen4_family")
+                or entry.get("is_qwen35_family")
+                or _is_qwen4_model_target(clean_alias)
+                or alias_low in ("qwen-9b", "qwen-27b", "qwen-27b-36", "qwen-27b-38", "qwen3.8-27b", "qwen-35b-moe", "qwen-122b-moe")
+            )
+        if not bool(entry_vis):
+            return {
+                "ok": False,
+                "code": "vision_unsupported_model",
+                "http_status": 400,
+                "diagnostic": (
+                    f"Model '{entry.get('alias') or clean_alias}' is text-only and does not support Vision mode (--vision). "
+                    f"Use a vision-capable model (e.g., qwen3.8-27b, qwen-9b, qwen-27b, qwen-35b-moe, qwen-122b-moe, "
+                    f"qwen4-35b-official, qwen4-cyberfrost-35b, qwen4-obliteratus-35b)."
+                ),
+            }
+
     if is_tpu:
         if bool(entry.get("cuda_only")) or bool(entry.get("is_qwen4_family")) or _is_qwen4_model_target(clean_alias):
             return {
@@ -968,6 +993,13 @@ def select_colab_engine_and_artifact(
         return raw_list
 
     def _eval_gguf_artifact(ga: Mapping[str, Any]) -> Tuple[bool, str, str]:
+        if bool(enable_vision):
+            eff_mm = str(mmproj_file or ga.get("mmproj_filename") or "").strip()
+            if not eff_mm:
+                return False, "missing_mmproj", (
+                    f"GGUF artifact '{ga.get('hf_repo_id')}' ({ga.get('variant')}) lacks a verified mmproj*.gguf "
+                    f"multimodal projector (mmproj_filename=None) required for Vision mode."
+                )
         disk_g = float(ga.get("disk_gib") or ga.get("estimated_total_gib") or 0.0)
         est_tot = float(ga.get("estimated_total_gib") or disk_g)
         if disk_g > 0.0 and (disk_g + DISK_SAFETY_MARGIN_GIB) > eff_disk_free:
@@ -1036,7 +1068,7 @@ def select_colab_engine_and_artifact(
         return {
             "ok": False,
             "code": last_code,
-            "http_status": 507,
+            "http_status": 400 if last_code == "missing_mmproj" else 507,
             "diagnostic": (
                 f"Explicit llama.cpp GGUF selection failed for '{clean_alias}' on {tier} "
                 f"(VRAM={vram_total:.2f} GiB, RAM_avail={eff_ram_avail:.2f} GiB, disk_free={eff_disk_free:.2f} GiB): "
@@ -1452,10 +1484,15 @@ def _verify_checkpoint_files_fast(
     preferred_gguf_file: Optional[str] = None,
     gguf_pattern: Optional[str] = None,
     require_mmproj: bool = False,
+    require_preprocessor_config: bool = False,
 ) -> Tuple[bool, Optional[str]]:
-    """O(shards) physical checkpoint integrity check covering safetensors, multi-shard GGUF (+ nested gguf/), mmproj, and diffusion."""
+    """O(shards) physical checkpoint integrity check covering safetensors, multi-shard GGUF (+ nested gguf/), mmproj, preprocessor_config, and diffusion."""
     ckpt = Path(checkpoint_dir)
     if _is_valid_local_gguf_file(ckpt):
+        if require_mmproj:
+            _, sibling_mmproj, _ = _resolve_gguf_entry_file(ckpt.parent, preferred_filename=ckpt.name)
+            if sibling_mmproj is None:
+                return False, f"Vision mode requires mmproj*.gguf projector alongside {ckpt.name} in {ckpt.parent}, but none was found."
         return True, None
     if not ckpt.is_dir():
         return False, f"Checkpoint directory does not exist: {ckpt}"
@@ -1506,6 +1543,11 @@ def _verify_checkpoint_files_fast(
     )
     if not has_tokenizer:
         return False, f"Missing tokenizer metadata (tokenizer_config.json / tokenizer.json / tiktoken.model) in {ckpt}"
+
+    if require_preprocessor_config:
+        preproc_path = ckpt / "preprocessor_config.json"
+        if not preproc_path.is_file() or preproc_path.stat().st_size == 0:
+            return False, f"Vision mode requires non-empty preprocessor_config.json in {ckpt}, but it is missing."
 
     index_path = ckpt / "model.safetensors.index.json"
     if index_path.is_file():
@@ -1752,6 +1794,7 @@ def stage_checkpoint_to_disk(
     mmproj_file = str(resolved_spec.get("mmproj_file") or "").strip() or None
     enable_vision = bool(resolved_spec.get("enable_vision", False))
     require_mmproj = bool(engine == "llama.cpp" and enable_vision)
+    require_preprocessor_config = bool(engine == "vllm" and enable_vision)
 
     target_dir = Path(local_dir_str)
     if src == "local":
@@ -1761,6 +1804,7 @@ def stage_checkpoint_to_disk(
             preferred_gguf_file=gguf_file,
             gguf_pattern=gguf_pattern,
             require_mmproj=require_mmproj,
+            require_preprocessor_config=require_preprocessor_config,
         )
         if not ok_fast:
             raise RuntimeError(f"Local checkpoint verification failed for '{target_dir}': {reason}")
@@ -1773,6 +1817,7 @@ def stage_checkpoint_to_disk(
             preferred_gguf_file=gguf_file,
             gguf_pattern=gguf_pattern,
             require_mmproj=require_mmproj,
+            require_preprocessor_config=require_preprocessor_config,
         )
         if ok_cached:
             return str(target_dir)
@@ -1791,6 +1836,7 @@ def stage_checkpoint_to_disk(
                     preferred_gguf_file=gguf_file,
                     gguf_pattern=gguf_pattern,
                     require_mmproj=require_mmproj,
+                    require_preprocessor_config=require_preprocessor_config,
                 )
                 if ok_drv:
                     return str(cand_drive)
@@ -1807,7 +1853,14 @@ def stage_checkpoint_to_disk(
                 bucket_name=str(resolved_spec.get("gcs_bucket") or DEFAULT_GCS_BUCKET_NAME),
                 gcs_prefix=str(resolved_spec.get("gcs_prefix") or DEFAULT_GCS_MODEL_PREFIX),
             )
-            ok_gcs, gcs_reason = _verify_checkpoint_files_fast(target_dir, expected_engine=engine)
+            ok_gcs, gcs_reason = _verify_checkpoint_files_fast(
+                target_dir,
+                expected_engine=engine,
+                preferred_gguf_file=gguf_file,
+                gguf_pattern=gguf_pattern,
+                require_mmproj=require_mmproj,
+                require_preprocessor_config=require_preprocessor_config,
+            )
             if ok_gcs:
                 return str(target_dir)
             gcs_err = RuntimeError(f"GCS checkpoint incomplete at '{target_dir}': {gcs_reason}")
@@ -1838,23 +1891,45 @@ def stage_checkpoint_to_disk(
 
         if engine == "llama.cpp":
             if gguf_file and "*" not in gguf_file:
-                hf_hub_download(
-                    repo_id=repo_id,
-                    filename=gguf_file,
-                    local_dir=str(target_dir),
-                    token=hf_token,
+                # Avoid redownloading GGUF if already verified in target_dir (e.g. text-only -> Vision upgrade)
+                ok_gg_only, _ = _verify_checkpoint_files_fast(
+                    target_dir,
+                    expected_engine=engine,
+                    preferred_gguf_file=gguf_file,
+                    gguf_pattern=gguf_pattern,
+                    require_mmproj=False,
                 )
-                if enable_vision and mmproj_file:
+                if not ok_gg_only:
                     hf_hub_download(
                         repo_id=repo_id,
-                        filename=mmproj_file,
+                        filename=gguf_file,
                         local_dir=str(target_dir),
                         token=hf_token,
                     )
+                if enable_vision:
+                    if mmproj_file:
+                        hf_hub_download(
+                            repo_id=repo_id,
+                            filename=mmproj_file,
+                            local_dir=str(target_dir),
+                            token=hf_token,
+                        )
+                    else:
+                        snapshot_download(
+                            repo_id=repo_id,
+                            local_dir=str(target_dir),
+                            allow_patterns=["*mmproj*.gguf", "**/*mmproj*.gguf"],
+                            ignore_patterns=ignore_pats,
+                            token=hf_token,
+                        )
             else:
                 allow_pats: List[str] = [gguf_pattern or gguf_file or "*.gguf"]
                 if enable_vision:
-                    allow_pats.append(mmproj_file or "*mmproj*.gguf")
+                    if mmproj_file:
+                        allow_pats.append(mmproj_file)
+                        allow_pats.append(f"**/{Path(mmproj_file).name}")
+                    else:
+                        allow_pats.extend(["*mmproj*.gguf", "**/*mmproj*.gguf"])
                 dl_kwargs: Dict[str, Any] = {
                     "repo_id": repo_id,
                     "local_dir": str(target_dir),
@@ -1900,6 +1975,7 @@ def stage_checkpoint_to_disk(
         preferred_gguf_file=gguf_file,
         gguf_pattern=gguf_pattern,
         require_mmproj=require_mmproj,
+        require_preprocessor_config=require_preprocessor_config,
     )
     if not ok_final:
         raise RuntimeError(f"Staged checkpoint '{repo_id}' at '{target_dir}' is incomplete: {final_reason}")
@@ -2031,6 +2107,10 @@ class EngineProcessSlot:
             self.active_context_length = int(self.max_model_len)
         elif not self.max_model_len:
             self.max_model_len = int(self.active_context_length)
+
+    @property
+    def vision(self) -> bool:
+        return bool((self.resolved_flags or {}).get("vision", False))
 
 
 # Backward-compatible alias
@@ -3075,6 +3155,7 @@ def build_llama_server_args(
     clean_alias, _ = _split_alias_and_precision(model_alias)
     resolved_bin = _resolve_llama_server_bin(llama_server_bin, catalog_payload=catalog_payload)
     ckpt_p = Path(checkpoint_target)
+    detected_mmproj = None
     if ckpt_p.exists():
         entry_gguf, detected_mmproj, err = _resolve_gguf_entry_file(
             ckpt_p,
@@ -3084,7 +3165,20 @@ def build_llama_server_args(
         if entry_gguf is None:
             raise ValueError(err or f"Cannot locate GGUF model file under '{checkpoint_target}'.")
         model_file_str = str(entry_gguf)
-        eff_mmproj = str(mmproj_path or (str(detected_mmproj) if detected_mmproj else "")).strip() or None
+        raw_mmproj = str(mmproj_path or "").strip()
+        if raw_mmproj:
+            mm_cand = Path(raw_mmproj)
+            if not mm_cand.is_file():
+                base_dir = ckpt_p.parent if ckpt_p.is_file() else ckpt_p
+                rel_cand = base_dir / mm_cand.name
+                rel_sub = base_dir / raw_mmproj
+                if rel_sub.is_file():
+                    raw_mmproj = str(rel_sub)
+                elif rel_cand.is_file():
+                    raw_mmproj = str(rel_cand)
+                elif detected_mmproj is not None and detected_mmproj.is_file():
+                    raw_mmproj = str(detected_mmproj)
+        eff_mmproj = raw_mmproj or (str(detected_mmproj) if detected_mmproj else None)
     else:
         model_file_str = str(checkpoint_target)
         eff_mmproj = str(mmproj_path or "").strip() or None
@@ -4400,10 +4494,17 @@ def _normalize_chat_messages_roles_and_content(
             if eff_engine == "llama.cpp" or not m_copy.get("tool_calls"):
                 m_copy["content"] = ""
         if role_low == "tool":
-            if m_copy.get("content") is None:
+            cur_tool_content = m_copy.get("content")
+            if cur_tool_content is None:
                 m_copy["content"] = ""
-            elif not isinstance(m_copy.get("content"), str):
-                m_copy["content"] = json.dumps(m_copy["content"], ensure_ascii=False)
+            elif isinstance(cur_tool_content, list) and any(
+                isinstance(p, Mapping) and str(p.get("type") or "").lower() in ("image_url", "input_image", "image", "text", "input_text")
+                for p in cur_tool_content
+            ):
+                # Preserve structured multimodal tool result arrays (FS-025 §3.4)
+                m_copy["content"] = list(cur_tool_content)
+            elif not isinstance(cur_tool_content, str):
+                m_copy["content"] = json.dumps(cur_tool_content, ensure_ascii=False)
             if m_copy.get("tool_call_id") is not None:
                 m_copy["tool_call_id"] = str(m_copy["tool_call_id"]).strip()
         raw_norm_msgs.append(m_copy)
@@ -4472,12 +4573,116 @@ def _normalize_chat_messages_roles_and_content(
                 if not isinstance(old_list, list):
                     continue
                 norm_msgs[msg_idx]["content"] = [
-                    {"type": "text", "text": "[earlier image omitted: per-prompt image limit]"}
+                    {"type": "text", "text": "[Image previously inspected and evicted from active pixel buffer: per-prompt image limit]"}
                     if (msg_idx, part_idx) in to_evict
                     else part
                     for part_idx, part in enumerate(old_list)
                 ]
+
+    # Idempotent multi-image text separators for llama.cpp safety (FS-025 §3.3.3)
+    if eff_engine == "llama.cpp":
+        sep_re = re.compile(r"^Image\s+\d+\s*\([^)]*\):\s*$")
+        for msg in norm_msgs:
+            c_list = msg.get("content")
+            if not isinstance(c_list, list):
+                continue
+            img_indices = [
+                idx for idx, p in enumerate(c_list)
+                if isinstance(p, Mapping) and p.get("type") in ("image_url", "input_image", "image")
+            ]
+            if len(img_indices) < 2:
+                continue
+            rebuilt: List[Any] = []
+            ordinal = 0
+            for p in c_list:
+                if isinstance(p, Mapping) and p.get("type") in ("image_url", "input_image", "image"):
+                    ordinal += 1
+                    already_labeled = False
+                    if rebuilt and isinstance(rebuilt[-1], Mapping) and rebuilt[-1].get("type") in ("text", "input_text"):
+                        if sep_re.match(str(rebuilt[-1].get("text") or "").strip()):
+                            already_labeled = True
+                    if not already_labeled:
+                        rebuilt.append({"type": "text", "text": f"Image {ordinal} (image_{ordinal}):"})
+                rebuilt.append(p)
+            msg["content"] = rebuilt
     return norm_msgs
+
+
+def _payload_contains_images(payload: Mapping[str, Any]) -> bool:
+    """Returns True iff any message in an OpenAI chat payload carries an image content part."""
+    msgs = payload.get("messages")
+    if not isinstance(msgs, list):
+        return False
+    for m in msgs:
+        if not isinstance(m, Mapping):
+            continue
+        content = m.get("content")
+        if isinstance(content, list):
+            for p in content:
+                if isinstance(p, Mapping) and str(p.get("type") or "").strip().lower() in ("image_url", "input_image", "image"):
+                    return True
+    return False
+
+
+def _make_probe_png_data_url_local() -> str:
+    """Self-contained stdlib 32x32 PNG data URI for live multimodal slot readiness probes."""
+    import base64 as _b64
+    import struct as _st
+    import zlib as _zl
+
+    w, h = 32, 32
+
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        return _st.pack(">I", len(data)) + tag + data + _st.pack(">I", _zl.crc32(tag + data) & 0xFFFFFFFF)
+
+    ihdr = _st.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    raw_rows = b"".join(b"\x00" + (b"\x20\x80\xe0" * w) for _ in range(h))
+    png_bytes = (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", _zl.compress(raw_rows, level=6))
+        + _chunk(b"IEND", b"")
+    )
+    return "data:image/png;base64," + _b64.b64encode(png_bytes).decode("ascii")
+
+
+def _verify_slot_multimodal_readiness(
+    host: str,
+    port: int,
+    model_alias: str,
+    engine: str = "vllm",
+    timeout_sec: float = 90.0,
+) -> Dict[str, Any]:
+    """Verifies a freshly booted Vision-ON subprocess slot actually processes a 32x32 PNG image_url probe."""
+    probe_payload = {
+        "model": model_alias,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Reply with OK."},
+                    {"type": "image_url", "image_url": {"url": _make_probe_png_data_url_local()}},
+                ],
+            }
+        ],
+        "max_tokens": 8,
+        "temperature": 0.0,
+        "stream": False,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+    status_code, resp = _proxy_chat_completion_to_vllm_slot(
+        host,
+        int(port),
+        model_alias,
+        probe_payload,
+        timeout_sec=float(timeout_sec),
+        engine=engine,
+    )
+    if status_code != 200 or not isinstance(resp, Mapping) or not resp.get("choices"):
+        raise RuntimeError(
+            f"Live multimodal PNG readiness probe failed for '{model_alias}' (engine={engine}, status={status_code}): {resp}"
+        )
+    return {"ok": True, "status_code": status_code, "vision_verified": True}
 
 
 def _normalize_openai_chat_request_for_vllm(
@@ -5715,6 +5920,7 @@ class BatchedQwen35ServingEngine:
                 "agent_count": agent_count,
                 "max_model_len": int(max_model_len) if (max_model_len is not None and int(max_model_len) > 0) else None,
                 "enable_vision": enable_vision,
+                "mmproj_path": selection.get("mmproj_path") or selection.get("mmproj_filename"),
                 "preferred_gguf_file": selection.get("gguf_file"),
                 "gguf_pattern": selection.get("gguf_pattern"),
                 "memory_placement": placement,
@@ -6041,6 +6247,14 @@ class BatchedQwen35ServingEngine:
                         hw=hw_fresh,
                     )
                     self._bind_engine_process_slot(e_slot)
+                    if bool(getattr(e_slot, "vision", False)) and not is_custom_spawner and e_slot.port:
+                        self._set_switch_job_stage("verifying_vision_probe")
+                        _verify_slot_multimodal_readiness(
+                            e_slot.host,
+                            int(e_slot.port),
+                            e_slot.alias,
+                            engine=e_slot.engine,
+                        )
                 else:
                     if new_model is not None:
                         loaded_m, loaded_t, resolved_r = new_model, new_tokenizer, target_repo
@@ -6211,9 +6425,15 @@ class BatchedQwen35ServingEngine:
                 }
 
             eff_vision = _parse_optional_bool_flag(enable_vision, field_name="enable_vision")
-            selections: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+            selections: List[Tuple[Dict[str, Any], Dict[str, Any], Optional[bool]]] = []
             sum_gpu_weights = 0.0
             for item_d in active_specs:
+                raw_slot_vis = item_d.get("enable_vision") if "enable_vision" in item_d else item_d.get("vision")
+                slot_vis = (
+                    _parse_optional_bool_flag(raw_slot_vis, field_name="enable_vision")
+                    if raw_slot_vis is not None
+                    else eff_vision
+                )
                 sel = select_colab_engine_and_artifact(
                     item_d["alias"],
                     hardware=hw,
@@ -6222,7 +6442,7 @@ class BatchedQwen35ServingEngine:
                     gguf_repo_id=item_d.get("gguf_repo_id"),
                     gguf_file=item_d.get("gguf_file"),
                     mmproj_file=item_d.get("mmproj_file"),
-                    enable_vision=bool(eff_vision is True),
+                    enable_vision=bool(slot_vis is True),
                     existing_staged_gib=_dir_size_gib(Path(str(item_d["hf_repo_id"]))) if (item_d.get("hf_repo_id") and os.path.exists(str(item_d["hf_repo_id"]))) else 0.0,
                     catalog_payload=self._catalog_payload,
                 )
@@ -6235,7 +6455,7 @@ class BatchedQwen35ServingEngine:
                     }
                 if sel["engine"] == "vllm":
                     sum_gpu_weights += float(sel.get("gpu_weights_gib") or 0.0)
-                selections.append((item_d, sel))
+                selections.append((item_d, sel, slot_vis))
 
             if len(active_specs) > 1 and hw["vram_total_gib"] > 0.0 and sum_gpu_weights >= hw["vram_total_gib"]:
                 diag = (
@@ -6246,7 +6466,7 @@ class BatchedQwen35ServingEngine:
 
             # Stage before evicting active slots
             staged_dirs: Dict[str, Optional[str]] = {}
-            for item_d, sel in selections:
+            for item_d, sel, slot_vis in selections:
                 s_alias = str(sel["model_alias"])
                 s_repo = str(item_d.get("hf_repo_id") or sel["hf_repo_id"])
                 s_engine = str(sel["engine"])
@@ -6280,8 +6500,8 @@ class BatchedQwen35ServingEngine:
                         gguf_repo_id=sel.get("gguf_repo_id"),
                         gguf_file=sel.get("gguf_file"),
                         gguf_pattern=sel.get("gguf_pattern"),
-                        mmproj_file=sel.get("mmproj_filename"),
-                        enable_vision=bool(eff_vision is True),
+                        mmproj_file=item_d.get("mmproj_file") or sel.get("mmproj_filename"),
+                        enable_vision=bool(slot_vis is True),
                         catalog_payload=self._catalog_payload,
                     )
                     staged_dirs[s_alias] = stage_checkpoint_to_disk(r_spec, total_vram_gb=self.total_vram_gb)
@@ -6294,19 +6514,22 @@ class BatchedQwen35ServingEngine:
                     msg = f"GPU VRAM failed to reclaim before stack load (free={reclaim_res.get('free_vram_gb')} GiB)."
                     return {"ok": False, "http_status": 507, "code": "gpu_vram_reclamation_failed", "diagnostic": msg}
 
-            self.switch_in_progress = ",".join(str(sel["model_alias"]) for _, sel in selections)
+            self.switch_in_progress = ",".join(str(sel["model_alias"]) for _, sel, _ in selections)
             new_slots: Dict[str, LoadedModelSlot] = {}
             n_active = len(selections)
             slot_util = None if n_active == 1 else round(max(0.20, 0.90 / float(n_active)), 4)
             try:
                 hw_fresh = self.get_live_hardware_snapshot(cache_root=eff_cache_root)
-                for idx, (item_d, sel) in enumerate(selections):
+                for idx, (item_d, sel, slot_vis) in enumerate(selections):
                     s_alias = str(sel["model_alias"])
                     s_repo = str(item_d.get("hf_repo_id") or sel["hf_repo_id"])
                     s_role = str(item_d.get("role") or ("primary" if idx == 0 else f"slot_{idx + 1}"))
                     s_agents = max(1, int(item_d.get("agent_count", 1)))
+                    sel_for_spawn = {**sel, "hf_repo_id": s_repo}
+                    if item_d.get("mmproj_file"):
+                        sel_for_spawn["mmproj_filename"] = item_d.get("mmproj_file")
                     e_slot = self._spawn_for_selection(
-                        selection={**sel, "hf_repo_id": s_repo},
+                        selection=sel_for_spawn,
                         checkpoint_target=staged_dirs.get(s_alias) or s_repo,
                         port=int(self._base_vllm_port) + idx,
                         role=s_role,
@@ -6314,7 +6537,7 @@ class BatchedQwen35ServingEngine:
                         slot_vram_fraction=slot_util,
                         active_slot_count=n_active,
                         max_model_len=item_d.get("max_model_len") or max_model_len,
-                        enable_vision=eff_vision,
+                        enable_vision=slot_vis,
                         hw=hw_fresh,
                     )
                     ctx_len = int(e_slot.active_context_length or e_slot.max_model_len or 32768)
@@ -6401,6 +6624,20 @@ class BatchedQwen35ServingEngine:
 
     def handle_chat_completion(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         slot = self.resolve_loaded_slot(payload.get("model"))
+        if _payload_contains_images(payload) and not bool(getattr(slot, "vision", False)):
+            raise _UpstreamHTTPStatusError(
+                400,
+                {
+                    "error": {
+                        "code": "vision_disabled",
+                        "type": "invalid_request_error",
+                        "message": (
+                            f"Model slot '{slot.alias}' is running in text-only mode (vision=false). "
+                            f"Enable Vision (/vision on or --vision) before sending image attachments."
+                        ),
+                    }
+                },
+            )
         if slot.upstream_port is not None:
             with self._track_inflight_request():
                 status_code, resp = _proxy_chat_completion_to_vllm_slot(
@@ -6524,6 +6761,20 @@ def _handle_sse_streaming_chat_completion(
     keepalive_interval_sec: float = 10.0,
 ) -> None:
     resolved_slot = engine.resolve_loaded_slot(body.get("model"))
+    if resolved_slot is not None and _payload_contains_images(body) and not bool(getattr(resolved_slot, "vision", False)):
+        raise _UpstreamHTTPStatusError(
+            400,
+            {
+                "error": {
+                    "code": "vision_disabled",
+                    "type": "invalid_request_error",
+                    "message": (
+                        f"Model slot '{resolved_slot.alias}' is running in text-only mode (vision=false). "
+                        f"Enable Vision (/vision on or --vision) before sending image attachments."
+                    ),
+                }
+            },
+        )
     if resolved_slot is not None and resolved_slot.upstream_port is not None:
         if hasattr(engine, "_record_request_served"):
             engine._record_request_served(1)
@@ -7234,6 +7485,30 @@ if http_srv is not None:
             )
             with urllib.request.urlopen(_w_req, timeout=_warmup_timeout) as _w_resp:
                 _ = _w_resp.read()
+            if bool(getattr(_primary_slot_c4, "vision", False)):
+                _w_vis_req = urllib.request.Request(
+                    "http://127.0.0.1:8000/v1/chat/completions",
+                    data=json.dumps({
+                        "model": active_served_model or "default",
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": [
+                                    {"type": "text", "text": "Reply with OK."},
+                                    {"type": "image_url", "image_url": {"url": _make_probe_png_data_url_local()}},
+                                ],
+                            }
+                        ],
+                        "max_tokens": 8,
+                        "temperature": 0.0,
+                        "chat_template_kwargs": {"enable_thinking": False},
+                    }).encode("utf-8"),
+                    headers=_warmup_headers,
+                    method="POST",
+                )
+                with urllib.request.urlopen(_w_vis_req, timeout=_warmup_timeout) as _wv_resp:
+                    _ = _wv_resp.read()
+                print(f"Local {_primary_engine_c4} multimodal Vision probe warmed up cleanly on port 8000")
             print(f"Local {_primary_engine_c4} engine warmed up cleanly on port 8000")
         except Exception as _w_exc:
             _w_diag = ""

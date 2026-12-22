@@ -1190,6 +1190,7 @@ def resolve_omp_model_registration(
     active_tools: Optional[Sequence[str]] = None,
     compact_tools: bool = False,
     vision_override: Optional[bool] = None,
+    image_count_budget: Optional[int] = None,
     config: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Derives dynamic `omp` `models.yml` registration metadata from `platodoom/catalog.py` and live `/v1/models`."""
@@ -1380,7 +1381,7 @@ def resolve_omp_model_registration(
     compat_out.setdefault("streamFirstEventTimeoutMs", 0)
     compat_out.setdefault("streamIdleTimeoutMs", 0)
 
-    return {
+    reg_out: Dict[str, Any] = {
         "id": served_id,
         "name": display_name,
         "canonical_alias": canonical_alias,
@@ -1398,6 +1399,14 @@ def resolve_omp_model_registration(
         "engine": (live_model_record or {}).get("engine") or (live_model_record or {}).get("backend"),
         "memory_placement": (live_model_record or {}).get("memory_placement"),
     }
+    if live_vision:
+        eff_img_budget = (
+            int(image_count_budget)
+            if (image_count_budget is not None and not isinstance(image_count_budget, bool) and int(image_count_budget) > 0)
+            else 4
+        )
+        reg_out["imageCountBudget"] = eff_img_budget
+    return reg_out
 
 
 def sync_omp_models_yml(
@@ -3797,6 +3806,7 @@ class OmpRpcSession:
         self._overlay_path: Optional[Path] = None
         self._api_key_file: Optional[Path] = None
         self._temp_isolated_agent_dir: Optional[Path] = None
+        self._vision_proxy: Optional[Any] = None
         self._omp_session_id: Optional[str] = None
         self._started_new_session: bool = os.name == "posix"
         self._worker_pid: Optional[int] = None
@@ -3839,7 +3849,30 @@ class OmpRpcSession:
             tuple(params.get("mcp_servers") or ()),
             tuple(params.get("mcp_pinned_tools") or ()),
             bool(params.get("has_approval_handler", True)),
+            bool(params.get("vision", False)),
+            int(params.get("active_image_budget") or 4),
         )
+
+    def update_vision_policy(
+        self,
+        *,
+        vision_enabled: Optional[bool] = None,
+        detail_tier: Optional[str] = None,
+        active_image_budget: Optional[int] = None,
+        engine: Optional[str] = None,
+        image_ledger: Optional[Any] = None,
+    ) -> None:
+        """Pushes live detail-tier / active-budget changes to the active LocalVisionTransportProxy in 0 ms."""
+        with self._state_lock:
+            proxy = self._vision_proxy
+        if proxy is not None:
+            proxy.update_policy(
+                vision_enabled=vision_enabled,
+                detail_tier=detail_tier,
+                active_image_budget=active_image_budget,
+                engine=engine,
+                image_ledger=image_ledger,
+            )
 
     def _send_rpc_frame(self, payload_obj: Mapping[str, Any]) -> bool:
         with self._stdin_lock:
@@ -3959,6 +3992,7 @@ class OmpRpcSession:
             overlay_p = self._overlay_path
             api_key_p = self._api_key_file
             temp_agent_d = self._temp_isolated_agent_dir
+            vision_proxy = self._vision_proxy
             started_ns = self._started_new_session
 
         self._close_stdin_safe()
@@ -3974,6 +4008,7 @@ class OmpRpcSession:
             self._overlay_path = None
             self._api_key_file = None
             self._temp_isolated_agent_dir = None
+            self._vision_proxy = None
             self._worker_pid = None
             self._ready_event.clear()
             self._mcp_expected_prefixes.clear()
@@ -4003,6 +4038,11 @@ class OmpRpcSession:
 
         _unlink_ephemeral_overlay(overlay_p)
         _unlink_ephemeral_api_key_file(api_key_p)
+        if vision_proxy is not None:
+            try:
+                vision_proxy.close()
+            except Exception:
+                pass
         if temp_agent_d is not None:
             try:
                 shutil.rmtree(str(temp_agent_d), ignore_errors=True)
@@ -4062,6 +4102,12 @@ class OmpRpcSession:
         mcp_servers: Optional[Sequence[str] | str] = None,
         mcp_pinned_tools: Optional[Sequence[str] | str] = None,
         vision: Optional[bool] = None,
+        images: Optional[Sequence[Mapping[str, Any]]] = None,
+        image_metadata: Optional[Sequence[Mapping[str, Any]]] = None,
+        vision_detail_tier: Optional[str] = None,
+        active_image_budget: Optional[int] = None,
+        image_ledger: Optional[Any] = None,
+        active_engine: Optional[str] = None,
         enable_preflight_offload: bool = True,
         enable_completion_closeout: bool = True,
         add_dirs: Optional[Sequence[Path | str] | Path | str] = None,
@@ -4198,6 +4244,8 @@ class OmpRpcSession:
                 }
 
         eff_config = config if config is not None else resolve_platodoom_config(cwd=resolve_project_root(work_dir))
+        eff_img_budget = max(1, int(active_image_budget or 4))
+        eff_detail_tier = str(vision_detail_tier or "medium").strip().lower() or "medium"
         try:
             active_reg = resolve_omp_model_registration(
                 served_model_id,
@@ -4210,6 +4258,7 @@ class OmpRpcSession:
                 active_tools=eff_tools_list,
                 compact_tools=eff_compact_tools,
                 vision_override=mcp_allowlist.get("vision"),
+                image_count_budget=eff_img_budget,
                 config=eff_config,
             )
             active_profile = resolve_model_context_profile(
@@ -4305,6 +4354,8 @@ class OmpRpcSession:
                 "mcp_servers": mcp_allowlist["servers"],
                 "mcp_pinned_tools": mcp_allowlist["pinned_tools"],
                 "has_approval_handler": bool(eff_approval_handler is not None and not auto_approve),
+                "vision": bool("image" in (active_reg.get("input") or ())),
+                "active_image_budget": eff_img_budget,
             }
         )
 
@@ -4376,10 +4427,29 @@ class OmpRpcSession:
                 run_agent_dir = temp_isolated_agent_dir
                 attempt_env["PI_CODING_AGENT_DIR"] = str(run_agent_dir)
 
+            live_vision_active = "image" in (active_reg.get("input") or ())
+            sync_target_url = norm_url
+            reg_for_yml: Dict[str, Any] = dict(active_reg)
+            started_vision_proxy: Optional[Any] = None
+            if live_vision_active:
+                from platodoom.vision import LocalVisionTransportProxy
+
+                started_vision_proxy = LocalVisionTransportProxy(
+                    norm_url,
+                    api_key=api_key,
+                    vision_enabled=True,
+                    detail_tier=eff_detail_tier,
+                    active_image_budget=eff_img_budget,
+                    image_ledger=image_ledger,
+                    engine=str(active_engine or active_reg.get("engine") or "auto"),
+                )
+                sync_target_url = started_vision_proxy.start()
+                reg_for_yml["imageCountBudget"] = max(32, eff_img_budget * 4)
+
             sync_omp_models_yml(
                 run_agent_dir,
-                norm_url,
-                active_reg,
+                sync_target_url,
+                reg_for_yml,
                 provider_name=provider_name,
                 bun_bin=bun_bin,
                 api_key_expr=api_key_expr,
@@ -4517,6 +4587,7 @@ class OmpRpcSession:
                 self._overlay_path = overlay_path
                 self._api_key_file = tok_file
                 self._temp_isolated_agent_dir = temp_isolated_agent_dir
+                self._vision_proxy = started_vision_proxy
                 self._worker_pid = proc.pid
                 self._ready_event.clear()
                 self._mcp_expected_prefixes = {
@@ -4609,6 +4680,13 @@ class OmpRpcSession:
                     self._mcp_discovery_done_event.wait(timeout=0.05)
         else:
             rpc_worker_reused = True
+            self.update_vision_policy(
+                vision_enabled=bool("image" in (active_reg.get("input") or ())),
+                detail_tier=eff_detail_tier,
+                active_image_budget=eff_img_budget,
+                engine=str(active_engine or active_reg.get("engine") or "auto"),
+                image_ledger=image_ledger,
+            )
 
         # Drain any unsolicited idle async wakeup notifications accumulated between turns
         drained_notifications: List[Dict[str, Any]] = []
@@ -4653,9 +4731,14 @@ class OmpRpcSession:
             )
 
         try:
-            sent_ok = self._send_rpc_frame(
-                {"id": rpc_prompt_req_id, "type": "prompt", "message": eff_prompt}
-            )
+            rpc_prompt_frame: Dict[str, Any] = {
+                "id": rpc_prompt_req_id,
+                "type": "prompt",
+                "message": eff_prompt,
+            }
+            if images:
+                rpc_prompt_frame["images"] = [dict(im) for im in images]
+            sent_ok = self._send_rpc_frame(rpc_prompt_frame)
             if not sent_ok:
                 worker_crashed = True
                 stream_error_msg = "Failed writing prompt frame to persistent omp RPC worker stdin"
@@ -5129,6 +5212,12 @@ def run_omp_turn(
     mcp_servers: Optional[Sequence[str] | str] = None,
     mcp_pinned_tools: Optional[Sequence[str] | str] = None,
     vision: Optional[bool] = None,
+    images: Optional[Sequence[Mapping[str, Any]]] = None,
+    image_metadata: Optional[Sequence[Mapping[str, Any]]] = None,
+    vision_detail_tier: Optional[str] = None,
+    active_image_budget: Optional[int] = None,
+    image_ledger: Optional[Any] = None,
+    active_engine: Optional[str] = None,
     enable_preflight_offload: bool = True,
     enable_completion_closeout: bool = True,
     add_dirs: Optional[Sequence[Path | str] | Path | str] = None,
@@ -5183,6 +5272,12 @@ def run_omp_turn(
             mcp_servers=mcp_servers,
             mcp_pinned_tools=mcp_pinned_tools,
             vision=vision,
+            images=images,
+            image_metadata=image_metadata,
+            vision_detail_tier=vision_detail_tier,
+            active_image_budget=active_image_budget,
+            image_ledger=image_ledger,
+            active_engine=active_engine,
             enable_preflight_offload=enable_preflight_offload,
             enable_completion_closeout=enable_completion_closeout,
             add_dirs=add_dirs,
@@ -5364,6 +5459,9 @@ def run_omp_turn(
             }
     eff_config = config if config is not None else resolve_platodoom_config(cwd=resolve_project_root(work_dir))
 
+    eff_img_budget = max(1, int(active_image_budget or 4))
+    eff_detail_tier = str(vision_detail_tier or "medium").strip().lower() or "medium"
+
     def _build_reg_and_profile(
         *,
         ctx_override: Optional[int],
@@ -5380,6 +5478,7 @@ def run_omp_turn(
             active_tools=eff_tools_list,
             compact_tools=eff_compact_tools,
             vision_override=mcp_allowlist.get("vision"),
+            image_count_budget=eff_img_budget,
             config=eff_config,
         )
         prof = resolve_model_context_profile(
@@ -5520,6 +5619,7 @@ def run_omp_turn(
         attempt_env.setdefault("PI_SHELL_PREFIX", "set -o pipefail;")
 
         overlay_path: Optional[Path] = None
+        attempt_vision_proxy: Optional[Any] = None
         done_event = threading.Event()
         cancel_watchdog_thread: Optional[threading.Thread] = None
         cancelled_by_signal = False
@@ -5548,7 +5648,7 @@ def run_omp_turn(
                 }
 
             want_host_mcp_bridge = bool(not disable_mcp and (not eff_no_extensions or mcp_allowlist["servers"]))
-            attempt_use_rpc = bool(use_rpc_mode)
+            attempt_use_rpc = bool(use_rpc_mode or bool(images))
             if want_host_mcp_bridge and is_global_agent_dir and agent_dir is None:
                 # Isolate PI_CODING_AGENT_DIR per invocation so we never mutate ~/.omp/agent/mcp.json or work_dir/.mcp.json.
                 temp_isolated_agent_dir = Path(tempfile.mkdtemp(prefix="platodoom-omp-agent-"))
@@ -5559,10 +5659,27 @@ def run_omp_turn(
                 run_agent_dir = temp_isolated_agent_dir
                 attempt_env["PI_CODING_AGENT_DIR"] = str(run_agent_dir)
 
+            sync_target_url = norm_url
+            reg_for_yml: Dict[str, Any] = dict(active_reg)
+            if "image" in (active_reg.get("input") or ()):
+                from platodoom.vision import LocalVisionTransportProxy
+
+                attempt_vision_proxy = LocalVisionTransportProxy(
+                    norm_url,
+                    api_key=api_key,
+                    vision_enabled=True,
+                    detail_tier=eff_detail_tier,
+                    active_image_budget=eff_img_budget,
+                    image_ledger=image_ledger,
+                    engine=str(active_engine or active_reg.get("engine") or "auto"),
+                )
+                sync_target_url = attempt_vision_proxy.start()
+                reg_for_yml["imageCountBudget"] = max(32, eff_img_budget * 4)
+
             sync_omp_models_yml(
                 run_agent_dir,
-                norm_url,
-                active_reg,
+                sync_target_url,
+                reg_for_yml,
                 provider_name=provider_name,
                 bun_bin=bun_bin,
                 api_key_expr=api_key_expr,
@@ -5886,13 +6003,14 @@ def run_omp_turn(
                     ev_type = ev.get("type")
                     if attempt_use_rpc and ev_type == "ready":
                         if not rpc_prompt_sent:
-                            rpc_prompt_sent = _send_rpc_frame(
-                                {
-                                    "id": rpc_prompt_req_id,
-                                    "type": "prompt",
-                                    "message": eff_prompt,
-                                }
-                            )
+                            prompt_frame: Dict[str, Any] = {
+                                "id": rpc_prompt_req_id,
+                                "type": "prompt",
+                                "message": eff_prompt,
+                            }
+                            if images:
+                                prompt_frame["images"] = [dict(im) for im in images]
+                            rpc_prompt_sent = _send_rpc_frame(prompt_frame)
                         continue
 
                     if attempt_use_rpc and ev_type == "response":
@@ -6307,6 +6425,11 @@ def run_omp_turn(
                 cancel_watchdog_thread.join(timeout=0.4)
             _unlink_ephemeral_overlay(overlay_path)
             _unlink_ephemeral_api_key_file(api_key_file)
+            if attempt_vision_proxy is not None:
+                try:
+                    attempt_vision_proxy.close()
+                except Exception:
+                    pass
             if temp_isolated_agent_dir is not None:
                 try:
                     shutil.rmtree(str(temp_isolated_agent_dir), ignore_errors=True)
