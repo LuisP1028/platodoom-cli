@@ -1,21 +1,35 @@
-"""Atomic, cross-process & cross-thread synchronized `watermark.json` state management.
+"""Atomic, cross-process & cross-thread synchronized `~/.platodoom/rsi/state/` management.
 
-Uses a two-tier pessimistic mutex (`threading.RLock` + POSIX `fcntl.flock(LOCK_EX)` on
-`~/.rsi/state/.watermark.lock`) wrapping Read -> Normalize -> Set-Union Merge -> Atomic Write.
+Uses a two-tier pessimistic mutex (`threading.RLock` + POSIX `fcntl.flock(LOCK_EX)`)
+wrapping Read -> Normalize -> Merge -> Atomic `0o600` Write for:
+  - `state/watermark.json`
+  - `state/unreviewed-failures.json`
+  - `state/resume-queue.json`
+  - `state/afk-status.json`
+  - `state/.afk.lock` (non-blocking single-instance AFK daemon PID lock)
 """
 
 from __future__ import annotations
 
 import fcntl
+import os
 import threading
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Iterator, Optional, Sequence, Set
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .config import RsiPaths, resolve_rsi_paths
 from .fs_utils import ensure_dir_cached, read_json_safe, to_sqlite_utc_now, write_atomic_json
 
 _STATE_RLOCK = threading.RLock()
+
+
+def _ensure_state_dir_0700(paths: RsiPaths) -> None:
+    ensure_dir_cached(paths.state_dir)
+    try:
+        os.chmod(paths.state_dir, 0o700)
+    except OSError:
+        pass
 
 
 def _dedupe_str_list(raw_list: Any) -> list[str]:
@@ -32,7 +46,7 @@ def _dedupe_str_list(raw_list: Any) -> list[str]:
 
 
 def normalize_watermark_shape(raw: Any) -> Dict[str, Any]:
-    """Normalizes loaded `watermark.json` dict into exact `myCastle` key order and types."""
+    """Normalizes loaded `watermark.json` dict into exact schema key order and types."""
     if not isinstance(raw, dict):
         return {
             "version": 1,
@@ -54,17 +68,22 @@ def normalize_watermark_shape(raw: Any) -> Dict[str, Any]:
 
 
 @contextmanager
-def _watermark_mutex(paths: RsiPaths) -> Iterator[None]:
-    """Acquires in-process `RLock` and cross-process exclusive `flock` on `.watermark.lock`."""
+def _state_file_mutex(paths: RsiPaths, lock_path: Path) -> Iterator[None]:
+    """Acquires in-process `RLock` and cross-process exclusive `flock` on `lock_path`."""
     with _STATE_RLOCK:
-        ensure_dir_cached(paths.state_dir)
-        lock_path: Path = paths.watermark_lock_path
+        _ensure_state_dir_0700(paths)
         with open(lock_path, "a+", encoding="utf-8") as lock_fh:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
             try:
                 yield
             finally:
                 fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+@contextmanager
+def _watermark_mutex(paths: RsiPaths) -> Iterator[None]:
+    with _state_file_mutex(paths, paths.watermark_lock_path):
+        yield
 
 
 def load_watermark(paths: Optional[RsiPaths] = None) -> Dict[str, Any]:
@@ -84,7 +103,7 @@ def register_rsi_internal_id(
     conversation_id: str,
     paths: Optional[RsiPaths] = None,
 ) -> None:
-    """Idempotently appends `conversation_id` to `watermark.json:rsi_internal_ids`."""
+    """Idempotently appends `conversation_id` to `watermark.json:rsi_internal_ids` (0o600)."""
     if not isinstance(conversation_id, str) or not conversation_id.strip():
         return
     clean_id = conversation_id.strip()
@@ -94,7 +113,7 @@ def register_rsi_internal_id(
         if clean_id in state["rsi_internal_ids"]:
             return
         state["rsi_internal_ids"].append(clean_id)
-        write_atomic_json(resolved.watermark_path, state, fsync_dir=True)
+        write_atomic_json(resolved.watermark_path, state, fsync_dir=True, mode=0o600)
 
 
 def commit_scored_sessions(
@@ -104,7 +123,7 @@ def commit_scored_sessions(
     advance_last_run: bool = True,
     paths: Optional[RsiPaths] = None,
 ) -> Dict[str, Any]:
-    """Merges completed session IDs into `watermark.json:scored_ids` and conditionally advances `last_run_*`."""
+    """Merges completed session IDs into `watermark.json:scored_ids` (0o600) and conditionally advances `last_run_*`."""
     resolved = paths or resolve_rsi_paths()
     with _watermark_mutex(resolved):
         state = normalize_watermark_shape(read_json_safe(resolved.watermark_path))
@@ -123,7 +142,7 @@ def commit_scored_sessions(
             if isinstance(run_id, str) and run_id.strip():
                 state["last_run_id"] = run_id.strip()
             state["last_run_at"] = to_sqlite_utc_now()
-        write_atomic_json(resolved.watermark_path, state, fsync_dir=True)
+        write_atomic_json(resolved.watermark_path, state, fsync_dir=True, mode=0o600)
         return state
 
 
@@ -131,3 +150,254 @@ def flush_watermark_queue() -> None:
     """Barrier ensuring any in-flight in-process watermark mutation has completed."""
     with _STATE_RLOCK:
         return None
+
+
+def _normalize_unreviewed_failures(raw: Any) -> Dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {
+            "version": 1,
+            "updated_at": None,
+            "last_reviewed_run_id": None,
+            "last_reviewed_at": None,
+            "entries": [],
+        }
+    raw_entries = raw.get("entries")
+    entries: List[Dict[str, Any]] = [dict(e) for e in raw_entries if isinstance(e, Mapping)] if isinstance(raw_entries, list) else []
+    return {
+        "version": 1,
+        "updated_at": raw.get("updated_at") if isinstance(raw.get("updated_at"), str) else None,
+        "last_reviewed_run_id": raw.get("last_reviewed_run_id") if isinstance(raw.get("last_reviewed_run_id"), str) else None,
+        "last_reviewed_at": raw.get("last_reviewed_at") if isinstance(raw.get("last_reviewed_at"), str) else None,
+        "entries": entries,
+    }
+
+
+def load_unreviewed_failures(paths: Optional[RsiPaths] = None) -> Dict[str, Any]:
+    """Loads `state/unreviewed-failures.json`."""
+    resolved = paths or resolve_rsi_paths()
+    with _STATE_RLOCK:
+        return _normalize_unreviewed_failures(read_json_safe(resolved.unreviewed_failures_path))
+
+
+def append_unreviewed_failures(
+    entries: Sequence[Mapping[str, Any]],
+    paths: Optional[RsiPaths] = None,
+) -> Dict[str, Any]:
+    """Appends FAIL entries deduped by `(run_id, session_id, scorer_name)` and persists `0o600`."""
+    resolved = paths or resolve_rsi_paths()
+    with _state_file_mutex(resolved, resolved.unreviewed_failures_lock_path):
+        doc = _normalize_unreviewed_failures(read_json_safe(resolved.unreviewed_failures_path))
+        if not entries:
+            return doc
+        seen_keys: Set[Tuple[str, str, str]] = {
+            (
+                str(e.get("run_id") or ""),
+                str(e.get("session_id") or ""),
+                str(e.get("scorer_name") or ""),
+            )
+            for e in doc["entries"]
+        }
+        changed = False
+        now_ts = to_sqlite_utc_now()
+        for raw_e in entries:
+            if not isinstance(raw_e, Mapping):
+                continue
+            key = (
+                str(raw_e.get("run_id") or ""),
+                str(raw_e.get("session_id") or ""),
+                str(raw_e.get("scorer_name") or ""),
+            )
+            if not key[1] or not key[2] or key in seen_keys:
+                continue
+            seen_keys.add(key)
+            rec = dict(raw_e)
+            rec.setdefault("recorded_at", now_ts)
+            doc["entries"].append(rec)
+            changed = True
+        if changed:
+            doc["updated_at"] = now_ts
+            write_atomic_json(resolved.unreviewed_failures_path, doc, fsync_dir=True, mode=0o600)
+        return doc
+
+
+def mark_failures_reviewed(
+    run_id: str,
+    reviewed_keys: Sequence[Tuple[str, str, str]],
+    paths: Optional[RsiPaths] = None,
+) -> Dict[str, Any]:
+    """Removes reviewed `(run_id, session_id, scorer_name)` keys from `unreviewed-failures.json` (0o600)."""
+    resolved = paths or resolve_rsi_paths()
+    drop_set = {(str(a), str(b), str(c)) for a, b, c in reviewed_keys}
+    with _state_file_mutex(resolved, resolved.unreviewed_failures_lock_path):
+        doc = _normalize_unreviewed_failures(read_json_safe(resolved.unreviewed_failures_path))
+        if drop_set:
+            doc["entries"] = [
+                e
+                for e in doc["entries"]
+                if (
+                    str(e.get("run_id") or ""),
+                    str(e.get("session_id") or ""),
+                    str(e.get("scorer_name") or ""),
+                )
+                not in drop_set
+            ]
+        now_ts = to_sqlite_utc_now()
+        doc["updated_at"] = now_ts
+        doc["last_reviewed_run_id"] = str(run_id)
+        doc["last_reviewed_at"] = now_ts
+        write_atomic_json(resolved.unreviewed_failures_path, doc, fsync_dir=True, mode=0o600)
+        return doc
+
+
+def _normalize_resume_queue(raw: Any) -> Dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {
+            "version": 1,
+            "updated_at": None,
+            "items": [],
+        }
+    raw_items = raw.get("items")
+    items: List[Dict[str, Any]] = [dict(i) for i in raw_items if isinstance(i, Mapping)] if isinstance(raw_items, list) else []
+    return {
+        "version": 1,
+        "updated_at": raw.get("updated_at") if isinstance(raw.get("updated_at"), str) else None,
+        "items": items,
+    }
+
+
+def load_resume_queue(paths: Optional[RsiPaths] = None) -> Dict[str, Any]:
+    """Loads `state/resume-queue.json`."""
+    resolved = paths or resolve_rsi_paths()
+    with _STATE_RLOCK:
+        return _normalize_resume_queue(read_json_safe(resolved.resume_queue_path))
+
+
+def enqueue_resume_sessions(
+    items: Sequence[Mapping[str, Any]],
+    paths: Optional[RsiPaths] = None,
+) -> Dict[str, Any]:
+    """Parks unfinished sessions in `state/resume-queue.json` (deduped by `session_id`, incrementing `attempts`)."""
+    resolved = paths or resolve_rsi_paths()
+    with _state_file_mutex(resolved, resolved.resume_queue_lock_path):
+        doc = _normalize_resume_queue(read_json_safe(resolved.resume_queue_path))
+        if not items:
+            return doc
+        by_sid: Dict[str, Dict[str, Any]] = {
+            str(it.get("session_id")): it for it in doc["items"] if it.get("session_id")
+        }
+        now_ts = to_sqlite_utc_now()
+        changed = False
+        for raw_item in items:
+            if not isinstance(raw_item, Mapping):
+                continue
+            sid = str(raw_item.get("session_id") or "").strip()
+            if not sid:
+                continue
+            existing = by_sid.get(sid)
+            if existing is not None:
+                existing["attempts"] = int(existing.get("attempts") or 1) + 1
+                existing["last_enqueued_at"] = now_ts
+                if raw_item.get("reason"):
+                    existing["reason"] = str(raw_item["reason"])
+                if raw_item.get("run_id"):
+                    existing["last_run_id"] = str(raw_item["run_id"])
+                if raw_item.get("session_snapshot"):
+                    existing["session_snapshot"] = dict(raw_item["session_snapshot"])
+            else:
+                new_rec = {
+                    "session_id": sid,
+                    "first_enqueued_at": now_ts,
+                    "last_enqueued_at": now_ts,
+                    "attempts": int(raw_item.get("attempts") or 1),
+                    "reason": str(raw_item.get("reason") or "endpoint_unavailable"),
+                    "last_run_id": str(raw_item.get("run_id") or ""),
+                    "source": str(raw_item.get("source") or "platodoom-interactive"),
+                    "primary_path": raw_item.get("primary_path"),
+                    "workspace_path": raw_item.get("workspace_path"),
+                }
+                if isinstance(raw_item.get("session_snapshot"), Mapping):
+                    new_rec["session_snapshot"] = dict(raw_item["session_snapshot"])
+                doc["items"].append(new_rec)
+                by_sid[sid] = new_rec
+            changed = True
+        if changed:
+            doc["updated_at"] = now_ts
+            write_atomic_json(resolved.resume_queue_path, doc, fsync_dir=True, mode=0o600)
+        return doc
+
+
+def dequeue_resume_sessions(
+    completed_session_ids: Sequence[str],
+    paths: Optional[RsiPaths] = None,
+) -> Dict[str, Any]:
+    """Removes scored session IDs from `state/resume-queue.json` (0o600)."""
+    resolved = paths or resolve_rsi_paths()
+    drop = {str(s).strip() for s in completed_session_ids if isinstance(s, str) and s.strip()}
+    if not drop:
+        return load_resume_queue(resolved)
+    with _state_file_mutex(resolved, resolved.resume_queue_lock_path):
+        doc = _normalize_resume_queue(read_json_safe(resolved.resume_queue_path))
+        before = len(doc["items"])
+        doc["items"] = [it for it in doc["items"] if str(it.get("session_id") or "") not in drop]
+        if len(doc["items"]) != before:
+            doc["updated_at"] = to_sqlite_utc_now()
+            write_atomic_json(resolved.resume_queue_path, doc, fsync_dir=True, mode=0o600)
+        return doc
+
+
+def write_afk_status(
+    status_doc: Mapping[str, Any],
+    paths: Optional[RsiPaths] = None,
+) -> Path:
+    """Atomically persists live AFK daemon status to `state/afk-status.json` (`0o600`)."""
+    resolved = paths or resolve_rsi_paths()
+    _ensure_state_dir_0700(resolved)
+    payload = dict(status_doc)
+    payload["updated_at"] = to_sqlite_utc_now()
+    payload.setdefault("pid", os.getpid())
+    return write_atomic_json(resolved.afk_status_path, payload, fsync_dir=False, mode=0o600)
+
+
+def read_afk_status(paths: Optional[RsiPaths] = None) -> Optional[Dict[str, Any]]:
+    """Reads `state/afk-status.json` if present."""
+    resolved = paths or resolve_rsi_paths()
+    loaded = read_json_safe(resolved.afk_status_path)
+    return dict(loaded) if isinstance(loaded, dict) else None
+
+
+@contextmanager
+def afk_instance_lock(paths: Optional[RsiPaths] = None) -> Iterator[None]:
+    """Non-blocking single-instance POSIX flock on `state/.afk.lock`; fails fast if another AFK daemon holds it."""
+    resolved = paths or resolve_rsi_paths()
+    _ensure_state_dir_0700(resolved)
+    lock_path = resolved.afk_lock_path
+    fh = open(lock_path, "a+", encoding="utf-8")
+    try:
+        try:
+            os.chmod(lock_path, 0o600)
+        except OSError:
+            pass
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            fh.seek(0)
+            holder = fh.read().strip() or "unknown"
+            raise RuntimeError(
+                f"Another platodoom rsi afk instance already owns {resolved.rsi_home} (lock holder PID: {holder})."
+            ) from exc
+        fh.seek(0)
+        fh.truncate()
+        fh.write(f"{os.getpid()}\n")
+        fh.flush()
+        try:
+            yield
+        finally:
+            try:
+                fh.seek(0)
+                fh.truncate()
+                fh.flush()
+            except OSError:
+                pass
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    finally:
+        fh.close()

@@ -639,7 +639,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--storage-uri", type=str, default=None, help="Cloud weight cache URI (gs://<bucket>/<prefix> or gdrive://...)")
     parser.add_argument("--backend", type=str, default=None, help="Inference backend (colab, hf-api, custom-url)")
     parser.add_argument("--endpoint", "--endpoint-url", dest="endpoint", type=str, default=None, help="Explicit OpenAI-compatible /v1 endpoint URL")
-    parser.add_argument("--no-colab", action="store_true", help="Disable automated Colab provisioning")
+    parser.add_argument("--no-colab", "--warm-only", dest="no_colab", action="store_true", help="Disable automated Colab notebook provisioning (warm-only: borrow compatible active warm GPU if online, never boot a new notebook)")
     parser.add_argument("--new-gpu", "--dedicated-gpu", dest="new_gpu", action="store_true", help="Skip warm GPU adoption/switching and provision a brand-new isolated GPU session")
     parser.add_argument("--force-switch", dest="force_switch", action="store_true", help="Explicitly override active-lease model switch protection")
     vision_group = parser.add_mutually_exclusive_group()
@@ -1014,6 +1014,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         selected_access = "full-access" if args.yolo else (args.access or str(cfg.get("default_access") or "confirm-writes"))
 
     selected_model = args.model or str(cfg.get("default_model") or "qwen3.8-27b")
+    model_explicit = bool(
+        args.model and str(args.model).strip().lower() not in ("", "active", "selected")
+    )
+    if selected_model.strip().lower() in ("active", "selected"):
+        selected_model = str(cfg.get("default_model") or "qwen3.8-27b")
     if workflow_mode is None:
         workflow_mode = "plan" if selected_access == "read-only" else "build"
 
@@ -1056,9 +1061,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         "gguf_file": args.gguf_file or cfg.get("gguf_file"),
         "max_model_len": args.max_model_len if args.max_model_len is not None else cfg.get("max_model_len"),
         "stack_preset": args.stack or cfg.get("default_stack"),
-        "auto_attach_warm": bool(not args.no_colab and not args.endpoint and not args.new_gpu),
+        "auto_attach_warm": bool(not args.endpoint and not args.new_gpu),
         "sync_standby": True,
         "no_colab": bool(args.no_colab),
+        "model_explicit": model_explicit,
         "new_gpu": bool(args.new_gpu),
         "force_switch": bool(args.force_switch),
         "enable_vision": args.enable_vision,
@@ -1086,8 +1092,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             stack_preset=args.stack or cfg.get("default_stack"),
         )
     if (
-        not args.no_colab
-        and not args.endpoint
+        not args.endpoint
         and not args.new_gpu
         and session.endpoint_url is None
         and str(cfg.get("default_backend", "colab")).lower() == "colab"
@@ -1095,9 +1100,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     ):
         try:
             session.try_attach_warm_endpoint(
-                allow_inplace_switch=True,
+                allow_inplace_switch=bool(not args.no_colab),
                 probe_timeout_sec=0.65,
-                force_switch=bool(args.force_switch),
+                force_switch=bool(args.force_switch) if not args.no_colab else False,
             )
         except WarmVisionMismatchError as exc:
             if args.json:

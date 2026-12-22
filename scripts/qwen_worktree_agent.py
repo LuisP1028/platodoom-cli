@@ -43,10 +43,26 @@ from scripts.provision_colab_serving import (
 _ORIG_WORKTREE_URLOPEN = urllib.request.urlopen
 
 
-def _open_worktree_http_request(req: urllib.request.Request, timeout: float = 300.0) -> Any:
+def _resolve_worktree_http_timeout(default: Optional[float] = None) -> Optional[float]:
+    raw = os.environ.get("PLATODOOM_HTTP_TIMEOUT_SEC", "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+        return val if val > 0 else None
+    except ValueError:
+        return default
+
+
+def _open_worktree_http_request(req: urllib.request.Request, timeout: Optional[float] = None) -> Any:
+    eff_timeout = _resolve_worktree_http_timeout(timeout)
     if urllib.request.urlopen is not _ORIG_WORKTREE_URLOPEN:
-        return urllib.request.urlopen(req, timeout=timeout)
-    return _open_http_request(req, timeout=timeout)
+        if eff_timeout is None:
+            return urllib.request.urlopen(req)
+        return urllib.request.urlopen(req, timeout=eff_timeout)
+    if eff_timeout is None:
+        return _open_http_request(req, timeout=None)
+    return _open_http_request(req, timeout=eff_timeout)
 
 TOOL_CALL_XML_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
 QWEN_XML_FN_RE = re.compile(r"<function=([^>\n]+)>\s*(.*?)\s*</function>", re.DOTALL)
@@ -801,7 +817,7 @@ def run_worktree_agent_loop(
                     method="POST",
                 )
                 try:
-                    with _open_worktree_http_request(req, timeout=300) as resp:
+                    with _open_worktree_http_request(req, timeout=None) as resp:
                         resp_data = json.loads(resp.read().decode("utf-8"))
                     break
                 except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:

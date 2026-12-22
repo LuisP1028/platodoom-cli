@@ -36,11 +36,14 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 EXPECTED_RSI_MANIFEST_FILES = [
     "platodoom/rsi/__init__.py",
+    "platodoom/rsi/afk.py",
     "platodoom/rsi/agy_runner.py",
+    "platodoom/rsi/budget.py",
     "platodoom/rsi/cli.py",
     "platodoom/rsi/config.py",
     "platodoom/rsi/diff_gen.py",
     "platodoom/rsi/extract.py",
+    "platodoom/rsi/filter.py",
     "platodoom/rsi/fs_utils.py",
     "platodoom/rsi/git_gh.py",
     "platodoom/rsi/guardrails.py",
@@ -50,7 +53,19 @@ EXPECTED_RSI_MANIFEST_FILES = [
     "platodoom/rsi/qwen_coalesce.py",
     "platodoom/rsi/report.py",
     "platodoom/rsi/score.py",
+    "platodoom/rsi/secret_guard.py",
     "platodoom/rsi/state.py",
+    "platodoom/rsi/prompts/self-improvement-agent.md",
+    "platodoom/rsi/prompts/scorers/ambiguity-handling-scorer.md",
+    "platodoom/rsi/prompts/scorers/code-quality-scorer.md",
+    "platodoom/rsi/prompts/scorers/cross-session-handoff-scorer.md",
+    "platodoom/rsi/prompts/scorers/efficiency-scorer.md",
+    "platodoom/rsi/prompts/scorers/redundant-tests-scorer.md",
+    "platodoom/rsi/prompts/scorers/skill-attribution-scorer.md",
+    "platodoom/rsi/prompts/scorers/task-compliance-scorer.md",
+    "platodoom/rsi/prompts/scorers/trust-anti-reward-hacking-scorer.md",
+    "platodoom/rsi/prompts/scorers/unnecessary-test-removal-scorer.md",
+    "platodoom/rsi/prompts/scorers/verbosity-scorer.md",
 ]
 
 
@@ -194,7 +209,7 @@ def test_cli_early_dispatch_and_arg_parsing(capsys: pytest.CaptureFixture[str]) 
     opts_default = parse_rsi_args(["run"])
     assert opts_default.subcommand == "run"
     assert opts_default.fleet == "colab"
-    assert opts_default.model == "qwen4-35b-official"
+    assert opts_default.model == "active"
     assert opts_default.mode == "weekly"
     assert opts_default.limit is None
     assert opts_default.stage == "all"
@@ -202,7 +217,7 @@ def test_cli_early_dispatch_and_arg_parsing(capsys: pytest.CaptureFixture[str]) 
     assert opts_default.concurrency is None
     assert opts_default.timeout_sec is None
     assert opts_default.per_call_timeout_sec is None
-    assert opts_default.single_chat is False
+    assert opts_default.single_chat is True
 
     opts_seed = parse_rsi_args(
         [
@@ -417,7 +432,8 @@ def test_preflight_positive_and_negative_gates(tmp_path: Path) -> None:
         assert "Missing required binary 'omp'" in joined
         assert "GitHub CLI authentication" in joined
 
-    # Negative: missing myCastle repo reports exact config remediation
+    # Standalone mode succeeds with bundled prompts even when myCastle / agy-skills are absent;
+    # legacy dual-repo mode (`standalone=False`) reports exact config remediation.
     missing_paths = resolve_rsi_paths(
         env={
             "RSI_HOME": str(tmp_path / "rsi_home"),
@@ -430,11 +446,21 @@ def test_preflight_positive_and_negative_gates(tmp_path: Path) -> None:
         mock.patch.object(preflight, "resolve_omp_runtime_env", return_value=("/usr/bin/omp", "/usr/bin/bun", {})),
         mock.patch.object(preflight, "exec_cmd", side_effect=_fake_exec),
     ):
+        standalone_report = preflight.run_preflight(
+            fleet="colab",
+            full_remote_check=False,
+            require_colab=True,
+            standalone=True,
+            paths=missing_paths,
+        )
+        assert standalone_report["ok"] is True
+
         with pytest.raises(preflight.PreflightError) as exc_info:
             preflight.run_preflight(
                 fleet="colab",
                 full_remote_check=False,
                 require_colab=True,
+                standalone=False,
                 paths=missing_paths,
             )
         joined = "\n".join(exc_info.value.failures)
@@ -499,7 +525,7 @@ def test_gpu_concurrency_and_colab_endpoint_manager(tmp_path: Path) -> None:
     assert omp_runner.resolve_gpu_concurrency("G4", None) == 6
     assert omp_runner.resolve_gpu_concurrency("H100", None) == 4
     assert omp_runner.resolve_gpu_concurrency("A100-80GB", None) == 2
-    assert omp_runner.resolve_gpu_concurrency("unknown", None) == 1
+    assert omp_runner.resolve_gpu_concurrency("unknown", None) == 2
     assert omp_runner.resolve_gpu_concurrency("A100-80GB", 5) == 5
     with pytest.raises(ValueError):
         omp_runner.resolve_gpu_concurrency("H100", 0)
@@ -903,6 +929,7 @@ def test_score_stage_auto_na_retry_error_resume_and_lazy_gpu(tmp_path: Path) -> 
         fleet="colab",
         concurrency=2,
         no_watermark=False,
+        single_chat=False,
     )
 
     with mock.patch.object(score, "run_omp_rsi_turn", side_effect=_fake_omp_turn):
@@ -989,6 +1016,7 @@ def test_score_stage_auto_na_retry_error_resume_and_lazy_gpu(tmp_path: Path) -> 
         run_id=cal_run_id,
         fleet="colab",
         no_watermark=False,
+        single_chat=False,
     )
 
     def _cal_ok(**kwargs: Any) -> omp_runner.OmpTurnResult:
@@ -1102,7 +1130,7 @@ def test_score_stage_tunnel_drop_and_hybrid_quota_circuit_breakers(tmp_path: Pat
             reset_at_iso="2026-12-08T02:10:00.000Z",
         )
 
-    opts = RsiCliOptions(subcommand="run", run_id=run_id, fleet="colab-agy", agy_concurrency=1)
+    opts = RsiCliOptions(subcommand="run", run_id=run_id, fleet="colab-agy", agy_concurrency=1, single_chat=False)
     with (
         mock.patch.object(score, "run_omp_rsi_turn", side_effect=_omp_drop_after_one),
         mock.patch.object(score, "run_agy_stream_json", side_effect=_agy_429),

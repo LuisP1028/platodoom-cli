@@ -16,8 +16,10 @@ from curation.api_client import (
 from platodoom.catalog import resolve_model_profile
 from platodoom.leases import acquire_lease as acquire_endpoint_lease
 from platodoom.leases import release_lease as release_endpoint_lease
+from platodoom.rsi.config import DEFAULT_MODEL_ALIAS, SCORER_BUDGET_DEFAULTS
 from platodoom.rsi.fs_utils import ensure_dir_cached
 from scripts.omp_qwen_adapter import run_omp_turn
+from scripts.provision_colab_serving import discover_warm_colab_endpoints
 
 try:
     from platodoom.session import PlatodoomSession
@@ -53,8 +55,38 @@ _ENDPOINT_DROP_MARKERS = (
 )
 
 
+_RATE_LIMIT_MARKERS = (
+    "429",
+    "too many requests",
+    "rate_limit_exceeded",
+    "rate limit exceeded",
+    "rate-limit",
+    "resource_exhausted",
+)
+
+
 class EndpointUnreachableError(RuntimeError):
     """Raised when the Colab Qwen4 endpoint or tunnel is unreachable or drops mid-run."""
+
+
+class ColabModelMismatchError(EndpointUnreachableError):
+    """Raised when an explicit non-'active' model conflicts with a live warm Colab session."""
+
+    def __init__(
+        self,
+        *,
+        requested_model: str,
+        served_models: Sequence[str],
+        endpoint_url: str,
+    ) -> None:
+        self.requested_model = str(requested_model or "")
+        self.served_models = [str(m) for m in served_models if str(m).strip()]
+        self.endpoint_url = str(endpoint_url or "")
+        super().__init__(
+            f"Colab model mismatch at {self.endpoint_url}: requested '{self.requested_model}', "
+            f"but live warm session serves {self.served_models} "
+            "(refusing to hijack or switch interactive session)."
+        )
 
 
 @dataclass
@@ -85,6 +117,7 @@ class OmpTurnResult:
     files_modified: List[str]
     steps: int
     is_endpoint_drop: bool
+    is_rate_limited: bool = False
 
 
 def resolve_gpu_concurrency(
@@ -94,8 +127,9 @@ def resolve_gpu_concurrency(
     """
     Resolves remote Colab `omp` concurrency based on GPU KV/GDN headroom:
     - Honors any explicit positive integer override (`>= 1`).
-    - Otherwise auto-scales by physical GPU: `6` on `G4` (96 GB, nvfp4 KV),
-      `4` on `H100` (80 GB, nvfp4 KV), and `2` on `A100-80GB` (80 GB, bf16 KV).
+    - Otherwise auto-scales by physical GPU: `6` on `G4`, `4` on `H100`, and `2` on
+      all other serving tiers (`A100-80GB`, `A100`, `L4`, `T4`, `v6e-1`, `v5e-1`, `auto`)
+      so server-side continuous batching runs concurrently (`peakConcurrent >= 2`) with zero 1-at-a-time lock.
     """
     if explicit_concurrency is not None:
         val = int(explicit_concurrency)
@@ -108,9 +142,7 @@ def resolve_gpu_concurrency(
         return 6
     if norm == "H100":
         return 4
-    if norm in ("A100-80GB", "A100_80GB"):
-        return 2
-    return 1
+    return 2
 
 
 def _normalize_add_dirs(add_dirs: Sequence[Path | str]) -> List[Path]:
@@ -163,6 +195,59 @@ def _looks_like_transport_error(error_text: Optional[str]) -> bool:
     return any(marker in low for marker in _ENDPOINT_DROP_MARKERS)
 
 
+def _looks_like_rate_limit_error(error_text: Optional[str]) -> bool:
+    low = str(error_text or "").lower()
+    if not low:
+        return False
+    return any(marker in low for marker in _RATE_LIMIT_MARKERS)
+
+
+def _check_model_compatibility(
+    requested_alias: str,
+    served_models: Sequence[str],
+    model_details: Mapping[str, Mapping[str, Any]],
+) -> Tuple[bool, Optional[str], Optional[Dict[str, Any]]]:
+    """Checks whether `requested_alias` matches a live served model without hijacking.
+
+    Returns `(True, matched_served_id, live_record)` when `requested_alias` is `'active'`/`'selected'`
+    or matches a live served model ID / catalog `hf_repo_id` / `root`. Otherwise `(False, None, None)`.
+    """
+    candidates = [str(m).strip() for m in served_models if str(m).strip()]
+    if not candidates:
+        return False, None, None
+
+    req_clean = str(requested_alias or "").strip()
+    req_low = req_clean.lower()
+    if req_low in ("", "active", "selected"):
+        first = candidates[0]
+        rec = model_details.get(first)
+        return True, first, (dict(rec) if isinstance(rec, Mapping) else None)
+
+    alias_base = req_low.split("@", 1)[0]
+    accepted = {req_low, alias_base}
+    try:
+        prof = resolve_model_profile(req_clean)
+        if isinstance(prof, Mapping):
+            for key in ("alias", "hf_repo_id"):
+                val = str(prof.get(key) or "").strip().lower()
+                if val:
+                    accepted.add(val)
+    except ValueError:
+        pass
+
+    for cid in candidates:
+        if cid.lower() in accepted:
+            rec = model_details.get(cid)
+            return True, cid, (dict(rec) if isinstance(rec, Mapping) else None)
+    for cid in candidates:
+        rec = model_details.get(cid)
+        if isinstance(rec, Mapping):
+            root = str(rec.get("root") or "").strip().lower()
+            if root and root in accepted:
+                return True, cid, dict(rec)
+    return False, None, None
+
+
 class ColabEndpointManager:
     """
     Thread-safe lazy singleton manager that either borrows an active interactive PlatoDoom
@@ -173,20 +258,27 @@ class ColabEndpointManager:
 
     def __init__(
         self,
-        model_alias: str,
-        gpu_tier: Optional[str],
-        workspace_dir: Path | str,
+        model_alias: str = DEFAULT_MODEL_ALIAS,
+        gpu_tier: Optional[str] = None,
+        workspace_dir: Path | str = ".",
         logger: Any = None,
         *,
         agent_dir: Optional[Path | str] = None,
         active_session: Optional[Any] = None,
         attached_endpoint: Optional[Mapping[str, Any]] = None,
         env: Optional[Mapping[str, str]] = None,
+        auto_provision: bool = True,
+        model_explicit: bool = False,
     ) -> None:
         raw_alias = str(model_alias or "").strip()
         if raw_alias.lower().startswith("selected:"):
             raw_alias = raw_alias.split(":", 1)[1].strip()
-        self.model_alias: str = raw_alias or "qwen4-35b-official"
+        self.model_alias: str = raw_alias or DEFAULT_MODEL_ALIAS
+        self.model_explicit: bool = bool(
+            model_explicit
+            and self.model_alias.lower() not in ("", "active", "selected")
+        )
+        self.auto_provision: bool = bool(auto_provision)
         self.gpu_tier: Optional[str] = str(gpu_tier).strip() if (gpu_tier and str(gpu_tier).strip()) else None
         self.workspace_dir: Path = Path(workspace_dir).expanduser().resolve()
         self.logger: Any = logger
@@ -224,7 +316,7 @@ class ColabEndpointManager:
             prof_len = profile.get("max_model_len")
             if isinstance(prof_len, (int, float)) and int(prof_len) > 0:
                 return int(prof_len)
-        return 16384
+        return int(SCORER_BUDGET_DEFAULTS["DEFAULT_COLAB_CONTEXT_WINDOW"])
 
     def _acquire_borrowed_external_locked(
         self,
@@ -243,11 +335,13 @@ class ColabEndpointManager:
             raise EndpointUnreachableError("Attached active session has an empty endpoint_url.")
 
         api_key = resolve_serving_bearer_token(bearer_token=bearer_token)
+        requested_target = self.model_alias if self.model_explicit else model_alias
+        is_wildcard = str(requested_target or "").strip().lower() in ("", "active", "selected")
         probe = probe_colab_qwen_endpoint(
             norm_url,
             api_key=None if api_key in ("", "EMPTY") else api_key,
             bearer_token=None if api_key in ("", "EMPTY") else api_key,
-            expected_model=model_alias,
+            expected_model=None,
             timeout_sec=5.0,
             verify_inference=False,
         )
@@ -259,18 +353,33 @@ class ColabEndpointManager:
 
         served_list = list(probe.get("served_models") or probe.get("models") or [])
         details_map = dict(probe.get("model_details") or {})
+        if not is_wildcard and served_list:
+            matched, matched_id, live_model_record = _check_model_compatibility(
+                requested_target, served_list, details_map
+            )
+            if not matched:
+                raise ColabModelMismatchError(
+                    requested_model=requested_target,
+                    served_models=served_list,
+                    endpoint_url=norm_url,
+                )
+            served_model_id = matched_id or served_list[0]
+        else:
+            _, matched_id, live_model_record = _check_model_compatibility(
+                "active", served_list, details_map
+            )
+            served_model_id = matched_id or hf_repo_id or model_alias or "active"
+
+        eff_model_id = (
+            served_model_id
+            if str(model_alias or "").strip().lower() in ("", "active", "selected")
+            else model_alias
+        )
         profile: Optional[Dict[str, Any]] = None
         try:
-            profile = resolve_model_profile(model_alias)
+            profile = resolve_model_profile(eff_model_id)
         except ValueError:
             profile = None
-        eff_hf_repo = hf_repo_id or (str(profile.get("hf_repo_id") or "") if profile else "") or model_alias
-        served_model_id, live_model_record = _select_served_model(
-            model_alias,
-            eff_hf_repo,
-            served_list,
-            details_map,
-        )
         ctx_window = self._resolve_context_window(
             live_model_record=live_model_record,
             session_max_len=session_max_len,
@@ -285,7 +394,7 @@ class ColabEndpointManager:
                 session_slug=borrower_slug,
                 role="borrower",
                 consumer_type="rsi",
-                model_alias=model_alias,
+                model_alias=eff_model_id,
                 gpu_tier=gpu_tier,
                 daemon_session_slug=owner_session_slug,
                 workspace_dir=self.workspace_dir,
@@ -303,7 +412,7 @@ class ColabEndpointManager:
         ctx = EndpointContext(
             endpoint_url=norm_url,
             api_key=api_key or "EMPTY",
-            model_id=model_alias,
+            model_id=eff_model_id,
             served_model_id=served_model_id,
             gpu_tier=gpu_tier,
             context_window=ctx_window,
@@ -380,25 +489,91 @@ class ColabEndpointManager:
                     source_session=None,
                 )
 
-            # Path 3: Standalone RSI lifecycle
+            # Path 3: Standalone RSI lifecycle — warm-GPU borrow FIRST (never hijack/switch)
+            warm_res = discover_warm_colab_endpoints(
+                repo_dir=self.workspace_dir,
+                target_model=self.model_alias,
+                required_gpu_tier=self.gpu_tier,
+                allow_leased_switch=False,
+                probe_timeout_sec=1.2,
+                env=dict(self.env) if self.env is not None else None,
+            )
+            warm_match = warm_res.get("match_type")
+            warm_cand = warm_res.get("candidate")
+            if warm_match == "exact_model_loaded" and isinstance(warm_cand, dict) and warm_cand.get("endpoint_url"):
+                w_models = list(warm_cand.get("resident_models") or [])
+                w_model = str(
+                    warm_cand.get("active_model")
+                    or (w_models[0] if w_models else self.model_alias)
+                ).strip()
+                w_gpu = str(
+                    warm_cand.get("gpu_tier") or warm_cand.get("gpu_type") or self.gpu_tier or "auto"
+                ).strip()
+                w_max_len = warm_cand.get("max_model_len") or warm_cand.get("active_context_length")
+                return self._acquire_borrowed_external_locked(
+                    endpoint_url=str(warm_cand["endpoint_url"]),
+                    bearer_token=str(warm_cand.get("bearer_token") or warm_cand.get("auth_token") or "") or None,
+                    model_alias=w_model if not self.model_explicit else self.model_alias,
+                    gpu_tier=w_gpu,
+                    session_max_len=int(w_max_len) if isinstance(w_max_len, (int, float)) else None,
+                    hf_repo_id=str(warm_cand.get("hf_repo_id") or ""),
+                    owner_session_slug=str(
+                        warm_cand.get("owner_session_slug") or warm_cand.get("session_slug") or ""
+                    ) or None,
+                    source_session=None,
+                )
+
+            mismatched_live = warm_res.get("mismatched_live_endpoints") or []
+            leased_others = warm_res.get("leased_other_endpoints") or []
+            if (mismatched_live or leased_others) and (
+                not self.auto_provision or leased_others or self.model_explicit
+            ):
+                first_mm = (leased_others or mismatched_live)[0]
+                raise ColabModelMismatchError(
+                    requested_model=self.model_alias,
+                    served_models=list(first_mm.get("resident_models") or []),
+                    endpoint_url=str(first_mm.get("endpoint_url") or ""),
+                )
+
+            if not self.auto_provision:
+                raise EndpointUnreachableError(
+                    f"Colab warm-only mode: no compatible warm Colab GPU session is online "
+                    f"for '{self.model_alias}' (0 notebooks booted)."
+                )
+
+            if cancel_event is not None and cancel_event.is_set():
+                raise EndpointUnreachableError("Run cancelled before booting Colab GPU.")
+
+            provision_model = (
+                self.model_alias
+                if self.model_alias.lower() not in ("", "active", "selected")
+                else "qwen3.8-27b"
+            )
             session = PlatodoomSession(
-                model_alias=self.model_alias,
+                model_alias=provision_model,
                 access_mode="workspace-write",
                 workspace_dir=self.workspace_dir,
                 gpu_tier=self.gpu_tier,
                 enable_vision=False,
                 session_type="rsi",
+                env=dict(self.env) if self.env is not None else None,
             )
             self._session = session
 
             reused_warm = False
-            attached = session.try_attach_warm_endpoint(target_model=self.model_alias)
+            try:
+                attached = session.try_attach_warm_endpoint(
+                    target_model=provision_model,
+                    allow_inplace_switch=False,
+                )
+            except TypeError:
+                attached = session.try_attach_warm_endpoint(target_model=provision_model)
             if attached and getattr(session, "endpoint_url", None):
                 reused_warm = True
                 if self.logger is not None:
                     self.logger.info(
                         f"[colab] Attached to warm endpoint {session.endpoint_url} "
-                        f"(model={self.model_alias}, gpu={getattr(session, 'gpu_tier', None) or self.gpu_tier or 'auto'})"
+                        f"(model={provision_model}, gpu={getattr(session, 'gpu_tier', None) or self.gpu_tier or 'auto'})"
                     )
             else:
                 if cancel_event is not None and cancel_event.is_set():
@@ -406,7 +581,7 @@ class ColabEndpointManager:
                 if self.logger is not None:
                     self.logger.info(
                         f"[colab] No compatible warm GPU found; provisioning 1 text-only "
-                        f"Colab VM for '{self.model_alias}' (gpu={self.gpu_tier or 'auto'}, vision=off)..."
+                        f"Colab VM for '{provision_model}' (gpu={self.gpu_tier or 'auto'}, vision=off)..."
                     )
                 session.ensure_endpoint(auto_provision=True, headless_launch=True)
 
@@ -583,8 +758,9 @@ def run_omp_rsi_turn(
     if agent_dir is not None:
         eff_agent_dir = Path(agent_dir).expanduser().resolve()
         ensure_dir_cached(eff_agent_dir)
-    elif endpoint.agent_dir is not None:
-        eff_agent_dir = endpoint.agent_dir
+    else:
+        # Per-worker isolated `.omp-agent` dir eliminates parallel lock contention when concurrency >= 2
+        eff_agent_dir = eff_session_dir / ".omp-agent"
         ensure_dir_cached(eff_agent_dir)
 
     eff_max_time = (
@@ -635,8 +811,10 @@ def run_omp_rsi_turn(
     files_modified = list(res.get("files_modified") or [])
     steps = int(res.get("steps") or 0)
 
+    is_rate_limited = bool(not ok and _looks_like_rate_limit_error(error))
+
     exit_code = int(res.get("exit_code") or 0)
-    if not ok and exit_code != 2 and not (cancel_event is not None and cancel_event.is_set()):
+    if not ok and not is_rate_limited and exit_code != 2 and not (cancel_event is not None and cancel_event.is_set()):
         should_probe = _looks_like_transport_error(error) or (not tool_events and not response.strip())
         if should_probe:
             alive = (
@@ -654,7 +832,7 @@ def run_omp_rsi_turn(
             )
             if not alive:
                 raise EndpointUnreachableError(
-                    f"Colab Qwen4 endpoint {endpoint.endpoint_url} became unreachable mid-turn: "
+                    f"Colab endpoint {endpoint.endpoint_url} became unreachable mid-turn: "
                     f"{error or 'probe failed'}"
                 )
 
@@ -668,4 +846,5 @@ def run_omp_rsi_turn(
         files_modified=files_modified,
         steps=steps,
         is_endpoint_drop=False,
+        is_rate_limited=is_rate_limited,
     )

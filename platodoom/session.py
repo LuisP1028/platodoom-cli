@@ -1668,15 +1668,18 @@ class PlatoSession:
                     self.workspace_roots.append(p_extra)
         self.stateful_cwd: Path = self.workspace_dir
 
-        self.bearer_token: str = (
+        explicit_tok_raw = (
             str(bearer_token).strip()
             if (bearer_token and str(bearer_token).strip())
             else (
-                self.env.get("PLATODOOM_TUNNEL_TOKEN")
-                or self.env.get("SANDCASTLE_VLLM_API_KEY")
-                or _generate_bearer_token()
+                str(self.env.get("PLATODOOM_TUNNEL_TOKEN") or "").strip()
+                or str(self.env.get("SANDCASTLE_VLLM_API_KEY") or "").strip()
             )
         )
+        self._explicit_bearer_token: Optional[str] = (
+            explicit_tok_raw if (explicit_tok_raw and explicit_tok_raw.upper() != "EMPTY") else None
+        )
+        self.bearer_token: str = self._explicit_bearer_token or _generate_bearer_token()
         raw_ep = endpoint_url or self.env.get("PLATODOOM_ENDPOINT_URL") or self.env.get("SANDCASTLE_VLLM_URL")
         self.endpoint_url: Optional[str] = normalize_colab_endpoint_url(raw_ep) if raw_ep else None
         self._explicit_endpoint_requested: bool = bool(raw_ep)
@@ -1685,6 +1688,13 @@ class PlatoSession:
         self._auto_attach_warm: Optional[bool] = kwargs.get("auto_attach_warm")
         self._auto_name_conversation: Optional[bool] = kwargs.get("auto_name_conversation")
         self._no_colab: bool = bool(kwargs.get("no_colab", False))
+        self._model_explicit: bool = bool(
+            kwargs.get(
+                "model_explicit",
+                bool(model_alias and str(model_alias).strip().lower() not in ("", "active", "selected")),
+            )
+        )
+        self._last_warm_mismatch_info: Optional[Dict[str, Any]] = None
         self._new_gpu: bool = bool(new_gpu or dedicated_gpu)
         self._force_switch: bool = bool(force_switch)
         self.enable_vision: Optional[bool] = (
@@ -1932,7 +1942,6 @@ class PlatoSession:
                 self.set_workflow_mode("plan" if (read_only or str(workflow_mode).lower() == "plan") else "build")
             if (
                 self.endpoint_url is None
-                and not kwargs.get("no_colab", False)
                 and str(self.config.get("default_backend", "colab")).lower() == "colab"
                 and self._should_attempt_warm_discovery()
             ):
@@ -1944,7 +1953,6 @@ class PlatoSession:
         else:
             if (
                 self.endpoint_url is None
-                and not kwargs.get("no_colab", False)
                 and str(self.config.get("default_backend", "colab")).lower() == "colab"
                 and self._should_attempt_warm_discovery()
             ):
@@ -3219,7 +3227,15 @@ class PlatoSession:
             return None
 
         eff_model = str(target_model or self.active_model).strip()
-        eff_force = self._force_switch if force_switch is None else bool(force_switch)
+        is_active_alias = eff_model.lower() in ("active", "selected") or (
+            self._no_colab and not self._model_explicit and target_model is None
+        )
+        eff_allow_inplace_switch = bool(allow_inplace_switch and not self._no_colab)
+        eff_force = (
+            False
+            if self._no_colab
+            else (self._force_switch if force_switch is None else bool(force_switch))
+        )
         stack_specs = (
             (self.active_stack or {}).get("models")
             if isinstance(self.active_stack, dict) and int(self.active_stack.get("model_count", 1)) > 1
@@ -3227,7 +3243,7 @@ class PlatoSession:
         )
         warm_res = discover_warm_colab_endpoints(
             repo_dir=self.workspace_dir,
-            target_model=eff_model,
+            target_model=("active" if is_active_alias else eff_model),
             exclude_session_slug=self.session_slug,
             required_gpu_tier=(self.gpu_tier if self._explicit_gpu_requested else None),
             stack_models=stack_specs,
@@ -3240,6 +3256,27 @@ class PlatoSession:
         cand = warm_res.get("candidate")
         probe = warm_res.get("probe")
         leased_others = warm_res.get("leased_other_endpoints") or []
+        mismatched_live = warm_res.get("mismatched_live_endpoints") or []
+        self._last_warm_mismatch_info = None
+
+        if match_type != "exact_model_loaded":
+            mismatch_candidates = mismatched_live or leased_others
+            if not mismatch_candidates and match_type == "compatible_warm_switch" and isinstance(cand, dict) and not eff_allow_inplace_switch:
+                mismatch_candidates = [
+                    {
+                        "endpoint_url": cand.get("endpoint_url"),
+                        "resident_models": list((probe or {}).get("models") or cand.get("resident_models") or []),
+                        "gpu_tier": cand.get("gpu_tier"),
+                    }
+                ]
+            if mismatch_candidates:
+                first_m = mismatch_candidates[0]
+                self._last_warm_mismatch_info = {
+                    "requested_model": eff_model,
+                    "endpoint_url": first_m.get("endpoint_url"),
+                    "served_models": list(first_m.get("resident_models") or []),
+                    "gpu_tier": first_m.get("gpu_tier"),
+                }
 
         if leased_others and match_type == "none":
             first_l = leased_others[0]
@@ -3250,20 +3287,31 @@ class PlatoSession:
             ) or str(first_l.get("owner_session_slug") or "active session")
             self._emit_lifecycle_notice(
                 f"[platodoom] Existing warm GPU ({l_models} on {first_l.get('gpu_tier') or 'GPU'}) is actively leased "
-                f"by {l_holders}; leaving it untouched and provisioning an isolated GPU for '{eff_model}'."
+                f"by {l_holders}; leaving it untouched (requested '{eff_model}')."
             )
 
         if not isinstance(cand, dict) or not cand.get("endpoint_url"):
             return None
 
         if match_type == "exact_model_loaded":
-            if eff_model != self.active_model:
-                new_prof = _resolve_model_profile(eff_model, self.config)
-                self.active_model = str(new_prof.get("alias", eff_model))
-                self.model_profile = new_prof
-                self.model_spec = new_prof
-                self.hf_repo_id = str(new_prof.get("hf_repo_id", eff_model))
-                self.model_id = self.hf_repo_id
+            live_models = list((probe or {}).get("models") or cand.get("resident_models") or [])
+            adopted_model_name = (
+                str(cand.get("active_model") or (live_models[0] if live_models else self.active_model)).strip()
+                if is_active_alias
+                else eff_model
+            )
+            if adopted_model_name and adopted_model_name != self.active_model:
+                try:
+                    new_prof = _resolve_model_profile(adopted_model_name, self.config)
+                    self.active_model = str(new_prof.get("alias", adopted_model_name))
+                    self.model_profile = new_prof
+                    self.model_spec = new_prof
+                    self.hf_repo_id = str(new_prof.get("hf_repo_id", adopted_model_name))
+                    self.model_id = self.hf_repo_id
+                except Exception:
+                    self.active_model = adopted_model_name
+                    self.hf_repo_id = live_models[0] if live_models else adopted_model_name
+                    self.model_id = self.hf_repo_id
                 self.protocol_profile = _introspect_model_protocol(self.hf_repo_id, self.config)
                 self._refresh_system_prompt()
             try:
@@ -3280,7 +3328,7 @@ class PlatoSession:
                 "elapsed_ms": warm_res.get("elapsed_ms", 0.0),
             }
 
-        if match_type == "compatible_warm_switch" and allow_inplace_switch:
+        if match_type == "compatible_warm_switch" and eff_allow_inplace_switch:
             cand_url = normalize_colab_endpoint_url(str(cand["endpoint_url"]))
             claimed_by_us = False
             claimed_role = "borrower"
@@ -3416,6 +3464,7 @@ class PlatoSession:
                 if not auto_provision or self._explicit_endpoint_requested:
                     raise RuntimeError(f"Attached GPU endpoint is offline: {off_reason}")
 
+        eff_auto_provision = bool(auto_provision and not self._no_colab)
         if (
             not self.endpoint_url
             and not force_reprovision
@@ -3423,10 +3472,10 @@ class PlatoSession:
             and not self._new_gpu
         ):
             attached = self.try_attach_warm_endpoint(
-                self.active_model,
-                allow_inplace_switch=True,
+                None if (self._no_colab and not self._model_explicit) else self.active_model,
+                allow_inplace_switch=eff_auto_provision,
                 probe_timeout_sec=0.65,
-                force_switch=self._force_switch,
+                force_switch=(self._force_switch if eff_auto_provision else False),
             )
             if attached and self.endpoint_url:
                 return {
@@ -3442,6 +3491,14 @@ class PlatoSession:
                     "owner_session_slug": self.owner_session_slug,
                     "status": "Online",
                 }
+            if not eff_auto_provision and self._last_warm_mismatch_info:
+                mm = self._last_warm_mismatch_info
+                raise RuntimeError(
+                    f"No healthy Colab GPU endpoint is active for requested model '{mm.get('requested_model')}' "
+                    f"(warm-only / auto-provisioning disabled; 0 notebooks booted): warm endpoint "
+                    f"{mm.get('endpoint_url')} is currently serving {mm.get('served_models')} "
+                    f"and will not be switched or hijacked."
+                )
 
         if self.endpoint_url and not force_reprovision:
             probe_kwargs: Dict[str, Any] = {
@@ -3502,6 +3559,12 @@ class PlatoSession:
                     "status": "Online",
                 }
             if probe.get("model_mismatch"):
+                if not eff_auto_provision:
+                    raise RuntimeError(
+                        f"Colab model mismatch at {self.endpoint_url}: requested '{self.active_model}', "
+                        f"but live warm session serves {probe.get('models')} "
+                        f"(warm-only / auto-provisioning disabled; refusing to switch or hijack)."
+                    )
                 try:
                     if isinstance(self.active_stack, dict) and int(self.active_stack.get("model_count", 1)) > 1 and self.stack_preset:
                         self.configure_stack(self.stack_preset)
@@ -3534,10 +3597,10 @@ class PlatoSession:
                 self.adopted_daemon_pid = None
                 self.daemon_pid = None
                 attached_fallback = self.try_attach_warm_endpoint(
-                    self.active_model,
-                    allow_inplace_switch=True,
+                    None if (self._no_colab and not self._model_explicit) else self.active_model,
+                    allow_inplace_switch=eff_auto_provision,
                     probe_timeout_sec=0.65,
-                    force_switch=self._force_switch,
+                    force_switch=(self._force_switch if eff_auto_provision else False),
                 )
                 if attached_fallback and self.endpoint_url:
                     return {
@@ -3556,12 +3619,16 @@ class PlatoSession:
 
         call_kwargs: Dict[str, Any] = {
             "repo_dir": self.workspace_dir,
-            "auto_provision": auto_provision,
+            "auto_provision": eff_auto_provision,
             "include_global": False,
             "headless_launch": headless_launch,
             "session_slug": self.session_slug,
             "model_alias": self.active_model,
-            "bearer_token": self.bearer_token,
+            "bearer_token": (
+                self._explicit_bearer_token
+                if not eff_auto_provision
+                else (self._explicit_bearer_token or self.bearer_token)
+            ),
             "gpu_override": self.gpu_tier,
             "max_parallel_agents": (
                 sum(self.model_agent_counts.values()) if self.model_agent_counts else None
@@ -6583,11 +6650,11 @@ class PlatoSession:
 
         # Step 3: Warm re-discovery fallback when bound URL is unreachable
         ep_state = str(probe.get("endpoint_state") or "").strip().lower()
-        if ep_state == "tunnel_unreachable" and not self._new_gpu and not self._no_colab:
+        if ep_state == "tunnel_unreachable" and not self._new_gpu:
             try:
                 warm_fb = discover_warm_colab_endpoints(
                     repo_dir=self.workspace_dir,
-                    target_model=self.active_model,
+                    target_model=("active" if (self._no_colab and not self._model_explicit) else self.active_model),
                     exclude_session_slug=self.session_slug,
                     probe_timeout_sec=1.2,
                     config=self.config,

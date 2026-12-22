@@ -13,15 +13,19 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from platodoom.config import resolve_platodoom_config
 
+from platodoom.rsi.afk import AfkLoopConfig, run_afk_loop
 from platodoom.rsi.config import (
+    DEFAULT_MODEL_ALIAS,
     SCORER_BY_NAME,
     SCORERS,
+    VALID_FAILOVER_POLICIES,
     RsiPaths,
     RsiRepos,
     resolve_rsi_paths,
     resolve_rsi_repos,
 )
 from platodoom.rsi.extract import run_extract_stage
+from platodoom.rsi.filter import run_filter_cli
 from platodoom.rsi.fs_utils import (
     create_run_logger,
     ensure_dir_cached,
@@ -42,7 +46,7 @@ from platodoom.rsi.report import (
 from platodoom.rsi.score import run_score_stage
 from platodoom.rsi.state import flush_watermark_queue
 
-VALID_SUBCOMMANDS = frozenset({"preflight", "run", "status", "trend"})
+VALID_SUBCOMMANDS = frozenset({"preflight", "run", "afk", "watch", "filter", "status", "trend"})
 VALID_MODES = frozenset({"seed", "weekly"})
 VALID_STAGES = frozenset({"extract", "score", "improve", "all"})
 VALID_FLEETS = frozenset({"colab", "colab-agy"})
@@ -66,6 +70,13 @@ _VALUE_FLAGS = frozenset(
         "--last",
         "--from",
         "--to",
+        "--failover",
+        "--sources",
+        "--interval",
+        "--improve-threshold",
+        "--max-staleness",
+        "--max-cycles",
+        "--scan-root",
     }
 )
 
@@ -78,6 +89,10 @@ _BOOL_FLAGS = frozenset(
         "--wait-for-quota",
         "--force-rescore",
         "--include-calibration",
+        "--warm-only",
+        "--no-colab",
+        "--include-recent",
+        "--once",
         "--help",
         "-h",
     }
@@ -94,10 +109,10 @@ class RsiCliOptions:
     stage: str = "all"
     run_id: Optional[str] = None
     fleet: str = "colab"
-    model: str = "qwen4-35b-official"
+    model: str = DEFAULT_MODEL_ALIAS
     model_explicit: bool = False
     gpu: Optional[str] = None
-    single_chat: bool = False
+    single_chat: bool = True
     separate_scorers: bool = False
     concurrency: Optional[int] = None
     agy_concurrency: int = 1
@@ -113,6 +128,16 @@ class RsiCliOptions:
     last: Optional[int] = None
     from_run_id: Optional[str] = None
     to_run_id: Optional[str] = None
+    warm_only: bool = False
+    failover: str = "queue"
+    sources: str = "platodoom,sandcastle"
+    include_recent: bool = False
+    once: bool = False
+    interval_sec: float = 60.0
+    improve_threshold: int = 3
+    max_staleness_sec: Optional[float] = 86400.0
+    max_cycles: Optional[int] = None
+    scan_roots: Tuple[Path, ...] = ()
 
 
 def get_cli_help_text() -> str:
@@ -121,37 +146,49 @@ def get_cli_help_text() -> str:
             "Usage: platodoom rsi <subcommand> [options]",
             "",
             "Subcommands:",
-            "  preflight   Verify active/selected model GPU compatibility, Colab auth/endpoint, omp/bun/agy/gh binaries, git repos, and prompt assets (0 LLM, 0 GPU boot)",
-            "  run         Execute RSI outer-loop stages (extract -> score -> improve)",
-            "  status      Show watermark counts, active harness SHAs, and latest run summary (<1s)",
+            "  preflight   Verify active/selected model GPU compatibility, Colab auth/endpoint, omp/bun/agy binaries, and bundled prompt assets (0 LLM, 0 GPU boot)",
+            "  run         Execute standalone RSI outer-loop stages (extract -> score -> improve) under ~/.platodoom/rsi/",
+            "  afk|watch   Run the standalone autonomous AFK RSI loop (supports --once, --interval, --warm-only, --failover)",
+            "  filter      Run zero-LLM local FS-011 chat & Blackboard filter (`platodoom rsi filter <in> --out <md>`)",
+            "  status      Show watermark counts, unreviewed failures, resume queue, AFK status, and latest run summary (<1s)",
             "  trend       Render multi-run per-scorer pass-rate & mean-score trend table (<1s)",
             "",
             "Options:",
-            "  --fleet <colab|colab-agy>     Inference fleet (default: colab — $0 API / 0% agy quota)",
-            "  --model <alias>               Colab model alias (defaults to active session model, else catalog/config default)",
-            "  --gpu <tier>                  Colab GPU tier override (auto, G4, H100, A100-80GB, A100, L4, T4, v6e-1, v5e-1)",
-            "  --mode <seed|weekly>          Extraction mode (default: weekly)",
-            "  --since <date|iso>            Override extraction lower-bound timestamp (e.g. 2026-11-09)",
-            "  --limit <n>                   Max sessions to select (default: unlimited weekly, 75 seed; 0 = unlimited)",
-            "  --stage <extract|score|improve|all>  Stage(s) to run (default: all)",
-            "  --run-id <id>                 Target/resume an explicit run ID",
-            "  --single-chat                 Run 1 chat/session instead of default separate scorers",
-            "  --separate-scorers            Explicitly run separate per-scorer chats (default)",
-            "  --concurrency <n>             Remote Colab omp worker count (default: 6 on G4, 4 on H100, 2 on A100-80GB)",
-            "  --agy-concurrency <n>         Local agy worker count in colab-agy (default: 1 for 8 GiB RAM host)",
-            "  --dry-run                     Skip git push & gh pr create; write dry-run-prs/ locally",
-            "  --no-watermark                Do not advance scored_ids/last_run_at (calibration mode)",
-            "  --wait-for-quota              Sleep until agy quota reset & auto-resume on 429",
-            "  --force-rescore               Ignore watermark & existing score files to re-run pairs",
-            "  --session <session_id>        Filter extraction/scoring to a single session_id",
-            "  --scorer <scorer_name>        Filter Step 2 scoring to a single scorer",
-            "  --timeout <duration>          Optional global wall-clock cap (default: none / unlimited)",
-            "  --per-call-timeout <duration> Optional per-call cap (default: none / unlimited)",
-            "  --include-calibration         Include --no-watermark calibration runs in `trend`",
-            "  --last <n>                    Limit `trend` to the last N runs",
-            "  --from <run_id>               Lower run_id bound for `trend`",
-            "  --to <run_id>                 Upper run_id bound for `trend`",
-            "  -h, --help                    Print this help text",
+            "  --fleet <colab|colab-agy>           Inference fleet (default: colab — $0 API / 0% agy quota)",
+            "  --model <alias|active>              Colab model alias (default: active — borrows live warm model)",
+            "  --gpu <tier>                        Colab GPU tier override (auto, G4, H100, A100-80GB, A100, L4, T4, v6e-1, v5e-1)",
+            "  --warm-only, --no-colab             Warm-GPU borrow only; never cold-boot a new Colab notebook",
+            "  --failover <fail-fast|queue|fallback-agy>  Failure policy on Colab drop/429 (default: queue — 0 AGY calls)",
+            "  --sources <csv>                     Discovery sources: platodoom,sandcastle,agy,all (default: platodoom,sandcastle)",
+            "  --include-recent                    Include chats modified within the last 5 minutes (active leases still skipped)",
+            "  --scan-root <dir>                   Explicit workspace scan root for terminal chat discovery (repeatable)",
+            "  --once                              Run one AFK cycle and exit (for `afk`/`watch`)",
+            "  --interval <dur>                    Sleep interval between AFK cycles (default: 60s)",
+            "  --improve-threshold <n>             Unreviewed FAIL threshold to trigger Step 3 in AFK mode (default: 3)",
+            "  --max-staleness <dur>               Max failure age before triggering Step 3 in AFK mode (default: 24h)",
+            "  --max-cycles <n>                    Stop AFK loop after N cycles",
+            "  --mode <seed|weekly>                Extraction mode (default: weekly)",
+            "  --since <date|iso>                  Override extraction lower-bound timestamp (e.g. 2026-11-09)",
+            "  --limit <n>                         Max sessions to select (default: unlimited weekly, 75 seed; 0 = unlimited)",
+            "  --stage <extract|score|improve|all> Stage(s) to run (default: all)",
+            "  --run-id <id>                       Target/resume an explicit run ID",
+            "  --single-chat                       Run 1 filtered file -> 1 scorer chat per session (default)",
+            "  --separate-scorers                  Opt into separate per-scorer chats",
+            "  --concurrency <n>                   Remote Colab omp worker count (default: >= 2; 6 on G4, 4 on H100)",
+            "  --agy-concurrency <n>               Local agy worker count in colab-agy (default: 1)",
+            "  --dry-run                           Stage proposals & dry-run-prs/ locally without pushing",
+            "  --no-watermark                      Do not advance scored_ids/last_run_at (calibration mode)",
+            "  --wait-for-quota                    Sleep until agy quota reset & auto-resume on 429",
+            "  --force-rescore                     Ignore watermark & existing score files to re-run pairs",
+            "  --session <session_id>              Filter extraction/scoring to a single session_id",
+            "  --scorer <scorer_name>              Filter Step 2 scoring to a single scorer",
+            "  --timeout <duration>                Optional global wall-clock cap (0/none = unlimited, default: unlimited)",
+            "  --per-call-timeout <duration>       Optional per-call cap (0/none = unlimited, default: unlimited)",
+            "  --include-calibration               Include --no-watermark calibration runs in `trend`",
+            "  --last <n>                          Limit `trend` to the last N runs",
+            "  --from <run_id>                     Lower run_id bound for `trend`",
+            "  --to <run_id>                       Upper run_id bound for `trend`",
+            "  -h, --help                          Print this help text",
         ]
     )
 
@@ -171,6 +208,7 @@ def _parse_int_in_range(raw: Optional[str], flag_name: str, min_val: int = 1, ma
 def parse_rsi_args(argv: Sequence[str]) -> RsiCliOptions:
     """Strictly parses `platodoom rsi` subcommand and flags without colliding with top-level CLI flags."""
     values: Dict[str, Any] = {}
+    scan_roots_list: List[Path] = []
     positionals: List[str] = []
 
     tokens = list(argv)
@@ -188,6 +226,11 @@ def parse_rsi_args(argv: Sequence[str]) -> RsiCliOptions:
 
         if "=" in tok and tok.startswith("--"):
             flag_name, flag_val = tok.split("=", 1)
+            if flag_name == "--scan-root":
+                if flag_val.strip():
+                    scan_roots_list.append(Path(flag_val.strip()).expanduser().resolve())
+                idx += 1
+                continue
             if flag_name in _VALUE_FLAGS:
                 values[flag_name] = flag_val
                 idx += 1
@@ -199,7 +242,11 @@ def parse_rsi_args(argv: Sequence[str]) -> RsiCliOptions:
         if tok in _VALUE_FLAGS:
             if idx + 1 >= len(tokens):
                 raise ValueError(f"Option '{tok}' requires a value")
-            values[tok] = tokens[idx + 1]
+            if tok == "--scan-root":
+                if tokens[idx + 1].strip():
+                    scan_roots_list.append(Path(tokens[idx + 1].strip()).expanduser().resolve())
+            else:
+                values[tok] = tokens[idx + 1]
             idx += 2
             continue
 
@@ -213,14 +260,16 @@ def parse_rsi_args(argv: Sequence[str]) -> RsiCliOptions:
         return RsiCliOptions(help=True, subcommand=positionals[0] if positionals else None)
 
     if not positionals:
-        raise ValueError("Missing subcommand (expected one of: preflight, run, status, trend)")
+        raise ValueError(
+            "Missing subcommand (expected one of: preflight, run, afk, watch, filter, status, trend)"
+        )
     if len(positionals) > 1:
         raise ValueError(f"Unexpected extra positional argument(s): {' '.join(positionals[1:])}")
 
     subcommand = positionals[0].strip().lower()
     if subcommand not in VALID_SUBCOMMANDS:
         raise ValueError(
-            f"Unknown subcommand '{subcommand}' (expected one of: preflight, run, status, trend)"
+            f"Unknown subcommand '{subcommand}' (expected one of: preflight, run, afk, watch, filter, status, trend)"
         )
 
     mode = str(values.get("--mode") or "weekly").strip().lower()
@@ -234,6 +283,12 @@ def parse_rsi_args(argv: Sequence[str]) -> RsiCliOptions:
     fleet = str(values.get("--fleet") or "colab").strip().lower()
     if fleet not in VALID_FLEETS:
         raise ValueError(f"Invalid --fleet '{fleet}' (expected 'colab' or 'colab-agy')")
+
+    failover = str(values.get("--failover") or "queue").strip().lower()
+    if failover not in VALID_FAILOVER_POLICIES:
+        raise ValueError(
+            f"Invalid --failover '{failover}' (expected one of: {', '.join(sorted(VALID_FAILOVER_POLICIES))})"
+        )
 
     scorer_filter = str(values["--scorer"]).strip() if values.get("--scorer") else None
     if scorer_filter and scorer_filter not in SCORER_BY_NAME:
@@ -251,27 +306,47 @@ def parse_rsi_args(argv: Sequence[str]) -> RsiCliOptions:
     if agy_concurrency is None:
         agy_concurrency = 1
     last = _parse_int_in_range(values.get("--last"), "--last", min_val=1, max_val=10_000)
+    improve_threshold = _parse_int_in_range(values.get("--improve-threshold"), "--improve-threshold", min_val=1, max_val=1000)
+    if improve_threshold is None:
+        improve_threshold = 3
+    max_cycles = _parse_int_in_range(values.get("--max-cycles"), "--max-cycles", min_val=1, max_val=1_000_000)
 
-    timeout_sec = parse_duration_sec(values["--timeout"]) if values.get("--timeout") else None
+    timeout_sec = (
+        parse_duration_sec(values["--timeout"], allow_zero=True) if values.get("--timeout") else None
+    )
     per_call_timeout_sec = (
-        parse_duration_sec(values["--per-call-timeout"]) if values.get("--per-call-timeout") else None
+        parse_duration_sec(values["--per-call-timeout"], allow_zero=True)
+        if values.get("--per-call-timeout")
+        else None
+    )
+    interval_sec = (
+        parse_duration_sec(values["--interval"]) if values.get("--interval") else 60.0
+    ) or 60.0
+    max_staleness_sec = (
+        parse_duration_sec(values["--max-staleness"], allow_zero=True)
+        if values.get("--max-staleness")
+        else 86400.0
     )
 
-    single_chat_raw = bool(values.get("--single-chat", False))
     separate_scorers_raw = bool(values.get("--separate-scorers", False))
+    # FS-011 / FS-023 default: 1 filtered file -> 1 scorer chat per session unless --separate-scorers is passed
+    single_chat_val = not separate_scorers_raw
 
     raw_model_arg = str(values.get("--model") or "").strip()
-    model_explicit = bool(raw_model_arg)
-    if raw_model_arg.lower() == "selected":
+    if raw_model_arg.lower() in ("", "active", "selected"):
         model_explicit = False
-        model_val = "qwen4-35b-official"
+        model_val = DEFAULT_MODEL_ALIAS
     elif raw_model_arg.lower().startswith("selected:"):
         stripped = raw_model_arg.split(":", 1)[1].strip()
-        model_explicit = bool(stripped)
-        model_val = stripped or "qwen4-35b-official"
+        model_explicit = bool(stripped and stripped.lower() not in ("active", "selected"))
+        model_val = stripped or DEFAULT_MODEL_ALIAS
     else:
-        model_val = raw_model_arg or "qwen4-35b-official"
+        model_explicit = True
+        model_val = raw_model_arg
     gpu_val = str(values["--gpu"]).strip() if values.get("--gpu") else None
+
+    warm_only_val = bool(values.get("--warm-only", False) or values.get("--no-colab", False))
+    sources_val = str(values.get("--sources") or "platodoom,sandcastle").strip()
 
     return RsiCliOptions(
         help=False,
@@ -285,7 +360,7 @@ def parse_rsi_args(argv: Sequence[str]) -> RsiCliOptions:
         model=model_val,
         model_explicit=model_explicit,
         gpu=gpu_val,
-        single_chat=single_chat_raw and not separate_scorers_raw,
+        single_chat=single_chat_val,
         separate_scorers=separate_scorers_raw,
         concurrency=concurrency,
         agy_concurrency=agy_concurrency,
@@ -301,6 +376,16 @@ def parse_rsi_args(argv: Sequence[str]) -> RsiCliOptions:
         last=last,
         from_run_id=str(values["--from"]).strip() if values.get("--from") else None,
         to_run_id=str(values["--to"]).strip() if values.get("--to") else None,
+        warm_only=warm_only_val,
+        failover=failover,
+        sources=sources_val,
+        include_recent=bool(values.get("--include-recent", False)),
+        once=bool(values.get("--once", False)),
+        interval_sec=float(interval_sec),
+        improve_threshold=improve_threshold,
+        max_staleness_sec=max_staleness_sec,
+        max_cycles=max_cycles,
+        scan_roots=tuple(scan_roots_list),
     )
 
 
@@ -417,6 +502,13 @@ def run_rsi_cli(
             sys.stderr.write(text)
 
     raw_argv = list(argv) if argv is not None else list(sys.argv[1:])
+    if raw_argv and raw_argv[0].strip().lower() == "filter":
+        return run_filter_cli(
+            raw_argv[1:],
+            output_fn=output_fn,
+            error_fn=output_fn,
+        )
+
     try:
         opts = parse_rsi_args(raw_argv)
     except ValueError as exc:
@@ -449,24 +541,40 @@ def run_rsi_cli(
             dynamic_model = str(
                 eff_env.get("PLATODOOM_ACTIVE_MODEL") or eff_env.get("PLATODOOM_MODEL") or ""
             ).strip()
-        if not dynamic_model:
-            try:
-                cfg = resolve_platodoom_config(env=dict(eff_env))
-                cfg_model = str(cfg.get("default_model") or "").strip()
-                if cfg_model:
-                    dynamic_model = cfg_model
-            except Exception:
-                pass
         if dynamic_model:
             if dynamic_model.lower().startswith("selected:"):
                 dynamic_model = dynamic_model.split(":", 1)[1].strip()
-            if dynamic_model and dynamic_model.lower() != "selected":
+            if dynamic_model and dynamic_model.lower() not in ("active", "selected"):
                 opts.model = dynamic_model
 
     if opts.gpu is None and isinstance(resolved_active_ep, Mapping):
         live_gpu = str(resolved_active_ep.get("gpu_tier") or "").strip()
         if live_gpu:
             opts.gpu = live_gpu
+
+    if opts.subcommand in ("afk", "watch"):
+        afk_cfg = AfkLoopConfig(
+            interval_sec=opts.interval_sec,
+            once=opts.once,
+            max_cycles=opts.max_cycles,
+            warm_only=opts.warm_only,
+            failover=opts.failover,
+            improve_threshold=opts.improve_threshold,
+            max_staleness_sec=opts.max_staleness_sec,
+            dry_run=True if not opts.dry_run else opts.dry_run,
+            sources=opts.sources,
+            include_recent=opts.include_recent,
+            scan_roots=opts.scan_roots,
+        )
+        return run_afk_loop(
+            opts,
+            afk_cfg,
+            paths=eff_paths,
+            active_session=active_session,
+            attached_endpoint=resolved_active_ep,
+            output_fn=output_fn,
+            env=eff_env,
+        )
 
     if opts.subcommand == "preflight":
         if active_session is not None and resolved_active_ep is None:
@@ -483,6 +591,8 @@ def run_rsi_cli(
                 full_remote_check=not opts.dry_run,
                 require_colab=True,
                 require_agy=(opts.fleet == "colab-agy"),
+                warm_only=opts.warm_only,
+                standalone=True,
                 paths=eff_paths,
                 repos=eff_repos,
                 env=eff_env,
@@ -643,6 +753,8 @@ def run_rsi_cli(
             full_remote_check=full_remote_check,
             require_colab=require_colab,
             require_agy=require_agy,
+            warm_only=opts.warm_only,
+            standalone=True,
             paths=eff_paths,
             repos=eff_repos,
             env=eff_env,
@@ -659,10 +771,11 @@ def run_rsi_cli(
                 gpu_tier=pf_report["gpu_tier"] or opts.gpu,
                 workspace_dir=eff_paths.rsi_home,
                 logger=logger,
-                agent_dir=run_dir / "internal-transcripts" / ".omp-agent",
                 active_session=active_session,
                 attached_endpoint=resolved_active_ep,
                 env=eff_env,
+                auto_provision=not opts.warm_only,
+                model_explicit=opts.model_explicit,
             )
 
         manifest: Optional[Dict[str, Any]] = None
@@ -684,6 +797,10 @@ def run_rsi_cli(
                     logger=logger,
                     cancel_event=cancel_event,
                     paths=eff_paths,
+                    sources=opts.sources,
+                    include_recent=opts.include_recent,
+                    scan_roots=opts.scan_roots,
+                    env=eff_env,
                 )
 
         score_index: Optional[Dict[str, Any]] = None
@@ -701,6 +818,7 @@ def run_rsi_cli(
                 cancel_event,
                 deadline_epoch,
                 paths=eff_paths,
+                env=eff_env,
             )
 
         if stages_include_improve:
@@ -735,6 +853,7 @@ def run_rsi_cli(
                     deadline_epoch,
                     paths=eff_paths,
                     repos=eff_repos,
+                    standalone=True,
                 )
 
         if isinstance(score_index, dict):

@@ -6,7 +6,9 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import re
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -21,6 +23,7 @@ from platodoom.rsi.config import (
     SELF_IMPROVEMENT_SPEC,
     RsiPaths,
     RsiRepos,
+    resolve_prompt_asset_path,
     resolve_rsi_paths,
     resolve_rsi_repos,
 )
@@ -44,12 +47,14 @@ from platodoom.rsi.omp_runner import (
     EndpointUnreachableError,
     run_omp_rsi_turn,
 )
-from platodoom.rsi.state import register_rsi_internal_id
+from platodoom.rsi.secret_guard import assert_no_unredacted_secrets, redact_secrets_strict
+from platodoom.rsi.state import mark_failures_reviewed, register_rsi_internal_id
 from scripts.omp_qwen_adapter import OMP_WORKTREE_CODING_TOOLS
 
 QUOTA_WAIT_BUFFER_SEC = 15.0
 DEFAULT_QUOTA_FALLBACK_WAIT_SEC = 15 * 60.0
 OMP_IMPROVE_TOOLS: Tuple[str, ...] = OMP_WORKTREE_CODING_TOOLS
+_FENCED_JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", re.IGNORECASE)
 
 
 def _to_compact_failed_entry(entry: Mapping[str, Any]) -> Dict[str, Any]:
@@ -64,14 +69,129 @@ def _to_compact_failed_entry(entry: Mapping[str, Any]) -> Dict[str, Any]:
         "implicated_files": list(entry.get("implicated_files") or []),
         "evidence": list(entry.get("evidence") or []),
         "score_md_path": entry.get("score_md_path"),
+        "filtered_path": entry.get("filtered_path"),
         "transcript_path": entry.get("transcript_path"),
         "transcript_full_path": entry.get("transcript_full_path"),
         "sandcastle_log_path": entry.get("sandcastle_log_path"),
         "sandcastle_agent_file": entry.get("sandcastle_agent_file"),
         "diff_path": entry.get("diff_path"),
+        "raw_sources": entry.get("raw_sources"),
         "workspace_path": entry.get("workspace_path"),
         "loaded_skills": list(entry.get("loaded_skills") or []),
     }
+
+
+def _provision_standalone_skills_worktree(
+    live_skills_dir: Path,
+    worktree_dir: Path,
+    branch_name: str,
+) -> Tuple[str, bool]:
+    """Creates an isolated staging git sandbox for `~/.platodoom/skills/` without mutating live skills.
+
+    Returns `(base_sha, is_git_worktree)`.
+    """
+    if file_exists(live_skills_dir) and file_exists(live_skills_dir / ".git"):
+        sha = provision_isolated_worktree(
+            live_skills_dir,
+            worktree_dir,
+            branch_name,
+            offline=True,
+        )
+        return sha, True
+
+    if file_exists(worktree_dir):
+        shutil.rmtree(worktree_dir, ignore_errors=True)
+    ensure_dir_cached(worktree_dir)
+
+    if file_exists(live_skills_dir) and live_skills_dir.is_dir():
+        for src_md in live_skills_dir.rglob("*.md"):
+            rel = src_md.relative_to(live_skills_dir)
+            if any(part.lower() == "anatomy" for part in rel.parts):
+                continue
+            dst = worktree_dir / rel
+            ensure_dir_cached(dst.parent)
+            try:
+                shutil.copy2(src_md, dst)
+            except OSError:
+                pass
+
+    def _git_local(*args: str) -> str:
+        proc = subprocess.run(
+            ["git", "-C", str(worktree_dir), *args],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return proc.stdout.strip()
+
+    _git_local("init", "-b", "main")
+    _git_local("config", "user.name", "platodoom-rsi")
+    _git_local("config", "user.email", "rsi@platodoom.local")
+    _git_local("add", "-A")
+    _git_local("commit", "--allow-empty", "-m", "baseline skills snapshot")
+    base_sha = _git_local("rev-parse", "HEAD")
+    _git_local("checkout", "-b", branch_name)
+    return base_sha, False
+
+
+def _extract_or_synthesize_proposals(
+    agent_text: str,
+    failed_entries: Sequence[Mapping[str, Any]],
+    changed_files: Sequence[Mapping[str, Any]],
+    run_id: str,
+) -> List[Dict[str, Any]]:
+    """Extracts structured JSON proposals from the agent response or synthesizes concrete entries."""
+    for m in _FENCED_JSON_BLOCK_RE.finditer(agent_text or ""):
+        body = m.group(1).strip()
+        if not body.startswith("["):
+            continue
+        try:
+            parsed = json.loads(body)
+            if isinstance(parsed, list) and all(isinstance(x, dict) for x in parsed):
+                return parsed
+        except json.JSONDecodeError:
+            continue
+
+    by_scorer: Dict[str, List[Mapping[str, Any]]] = {}
+    for fe in failed_entries:
+        sc = str(fe.get("scorer_name") or "unknown")
+        by_scorer.setdefault(sc, []).append(fe)
+
+    proposals: List[Dict[str, Any]] = []
+    changed_paths = [str(cf.get("rel_path") or "") for cf in changed_files if cf.get("rel_path")]
+    for idx, (scorer_name, items) in enumerate(sorted(by_scorer.items()), start=1):
+        sids = sorted({str(it.get("session_id") or "") for it in items if it.get("session_id")})
+        pointers: List[str] = []
+        implicated: List[str] = []
+        summaries: List[str] = []
+        for it in items:
+            if it.get("summary"):
+                summaries.append(str(it["summary"]))
+            for imp in (it.get("implicated_files") or ()):
+                if isinstance(imp, str) and imp and imp not in implicated:
+                    implicated.append(imp)
+            for ev in (it.get("evidence") or ()):
+                if isinstance(ev, Mapping):
+                    tr = str(ev.get("turn_range") or "").strip()
+                    dr = str(ev.get("diff_ref") or "").strip()
+                    src_p = str(it.get("filtered_path") or it.get("transcript_path") or "")
+                    if tr:
+                        pointers.append(f"{src_p}:{tr}" if src_p else tr)
+                    if dr:
+                        pointers.append(dr)
+        proposals.append(
+            {
+                "id": f"{run_id}-proposal-{idx}",
+                "scorer_name": scorer_name,
+                "target_file": changed_paths[0] if changed_paths else (implicated[0] if implicated else "skills/review-needed.md"),
+                "root_cause": summaries[0] if summaries else f"Repeated failure in {scorer_name}",
+                "failing_sessions": sids,
+                "raw_line_pointers": list(dict.fromkeys(pointers))[:12],
+                "proposed_change": (agent_text or "").strip()[:800] or "Review failing sessions and tighten local skill guidance.",
+                "requires_deterministic_check": False,
+            }
+        )
+    return proposals
 
 
 def _render_self_improvement_prompt(template_body: str, variables: Mapping[str, str]) -> str:
@@ -112,27 +232,40 @@ def run_improve_stage(
     *,
     paths: Optional[RsiPaths] = None,
     repos: Optional[RsiRepos] = None,
+    standalone: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """
-    Executes Step 3 Single-Pass Self-Improvement Agent inside isolated git worktrees,
-    enforces the deterministic minimal markdown write-surface guard, and either exports
-    `dry-run-prs/` or commits/pushes and opens <= 1 GitHub Draft PR per modified repo.
+    Executes Step 3 Single-Pass Self-Improvement Agent inside isolated staging worktrees,
+    enforces the deterministic minimal markdown write-surface guard, scrubs secrets & writes
+    `0o600` `self-improvement-notes.md`, `proposals.json`, and `dry-run-prs/` (or Draft PRs in legacy mode).
     """
     eff_paths = paths if paths is not None else resolve_rsi_paths()
     eff_repos = repos if repos is not None else resolve_rsi_repos(paths=eff_paths)
+
+    # Standalone mode is the default for FS-023 whenever `standalone=True` OR companion repos are not explicitly supplied.
+    if standalone is None:
+        has_legacy_repos = (
+            file_exists(eff_repos.agy_skills.local_path / ".git")
+            and file_exists(eff_repos.my_castle.local_path / ".git")
+            and (repos is not None or bool(getattr(opts, "legacy_dual_repo", False)))
+        )
+        is_standalone = not has_legacy_repos
+    else:
+        is_standalone = bool(standalone)
 
     run_id = str(getattr(opts, "run_id", None) or score_index.get("run_id") or "").strip()
     if not run_id:
         raise ValueError("run_improve_stage requires run_id")
 
     fleet = str(getattr(opts, "fleet", "colab") or "colab")
-    dry_run = bool(getattr(opts, "dry_run", False))
+    dry_run = bool(getattr(opts, "dry_run", True if is_standalone else False))
     wait_for_quota = bool(getattr(opts, "wait_for_quota", False))
     per_call_timeout_sec = getattr(opts, "per_call_timeout_sec", None)
 
     run_dir = eff_paths.runs_dir / run_id
     ensure_dir_cached(run_dir)
     notes_path = run_dir / "self-improvement-notes.md"
+    proposals_path = run_dir / "proposals.json"
 
     raw_entries = score_index.get("entries") if isinstance(score_index.get("entries"), list) else []
     failed_entries = [
@@ -151,12 +284,14 @@ def run_improve_stage(
     # Zero-failure short-circuit: 0 LLM calls, 0 GPU boots, 0 git worktrees
     if not failed_entries:
         zero_msg = f"Zero failed scorer entries in run {run_id}; Self-Improvement Agent skipped with zero edits.\n"
-        write_atomic(notes_path, zero_msg)
+        write_atomic(notes_path, zero_msg, mode=0o600)
+        write_atomic_json(proposals_path, {"run_id": run_id, "proposals": []}, mode=0o600)
         sys.stdout.write(f"\n{zero_msg}")
         if logger is not None:
             logger.info("Step 3 [improve]: 0 FAIL entries in score-index.json; skipped LLM call.")
         return {
             "notes_path": str(notes_path),
+            "proposals_path": str(proposals_path),
             "pr_urls": [],
             "dry_run_files": [],
             "skipped_zero_failures": True,
@@ -165,62 +300,79 @@ def run_improve_stage(
         }
 
     worktree_root = eff_paths.worktrees_dir / run_id
-    skills_worktree = worktree_root / eff_repos.agy_skills.dir_name
-    mycastle_worktree = worktree_root / eff_repos.my_castle.dir_name
     branch_name = f"rsi/{run_id}"
+    skills_worktree = (
+        worktree_root / "platodoom-skills"
+        if is_standalone
+        else worktree_root / eff_repos.agy_skills.dir_name
+    )
+    mycastle_worktree = worktree_root / eff_repos.my_castle.dir_name
 
     unique_fail_sessions = len({e["session_id"] for e in failed_entries if e.get("session_id")})
     if logger is not None:
         logger.info(
             f"Step 3 [improve]: {len(failed_entries)} FAIL entries across {unique_fail_sessions} session(s); "
-            f"provisioning isolated worktrees ({'dry-run' if dry_run else 'live'}, fleet={fleet})..."
+            f"provisioning isolated worktree(s) (standalone={is_standalone}, dry_run={dry_run}, fleet={fleet})..."
         )
 
     preserve_worktrees = False
     skills_provisioned = False
+    skills_is_git_wt = False
     mycastle_provisioned = False
+    skills_base_sha = ""
+    mycastle_base_sha = ""
 
     try:
-        def _fetch_recent_prs() -> List[Dict[str, Any]]:
-            if dry_run:
-                return []
-            with ThreadPoolExecutor(max_workers=2) as pr_pool:
-                f_sk = pr_pool.submit(list_recent_rsi_prs, eff_repos.agy_skills.slug, str(eff_paths.gh_bin))
-                f_mc = pr_pool.submit(list_recent_rsi_prs, eff_repos.my_castle.slug, str(eff_paths.gh_bin))
-                return [*f_sk.result(), *f_mc.result()]
-
-        def _prov_skills() -> str:
-            nonlocal skills_provisioned
-            sha = provision_isolated_worktree(
-                eff_repos.agy_skills.local_path,
+        recent_prs: List[Dict[str, Any]] = []
+        if is_standalone:
+            skills_base_sha, skills_is_git_wt = _provision_standalone_skills_worktree(
+                eff_paths.platodoom_skills_dir,
                 skills_worktree,
                 branch_name,
-                offline=dry_run,
             )
             skills_provisioned = True
-            return sha
+        else:
+            def _fetch_recent_prs() -> List[Dict[str, Any]]:
+                if dry_run:
+                    return []
+                with ThreadPoolExecutor(max_workers=2) as pr_pool:
+                    f_sk = pr_pool.submit(list_recent_rsi_prs, eff_repos.agy_skills.slug, str(eff_paths.gh_bin))
+                    f_mc = pr_pool.submit(list_recent_rsi_prs, eff_repos.my_castle.slug, str(eff_paths.gh_bin))
+                    return [*f_sk.result(), *f_mc.result()]
 
-        def _prov_mycastle() -> str:
-            nonlocal mycastle_provisioned
-            sha = provision_isolated_worktree(
-                eff_repos.my_castle.local_path,
-                mycastle_worktree,
-                branch_name,
-                offline=dry_run,
-            )
-            mycastle_provisioned = True
-            return sha
+            def _prov_skills() -> str:
+                nonlocal skills_provisioned, skills_is_git_wt
+                sha = provision_isolated_worktree(
+                    eff_repos.agy_skills.local_path,
+                    skills_worktree,
+                    branch_name,
+                    offline=dry_run,
+                )
+                skills_provisioned = True
+                skills_is_git_wt = True
+                return sha
 
-        with ThreadPoolExecutor(max_workers=3) as prep_pool:
-            prs_fut = prep_pool.submit(_fetch_recent_prs)
-            sk_fut = prep_pool.submit(_prov_skills)
-            mc_fut = prep_pool.submit(_prov_mycastle)
+            def _prov_mycastle() -> str:
+                nonlocal mycastle_provisioned
+                sha = provision_isolated_worktree(
+                    eff_repos.my_castle.local_path,
+                    mycastle_worktree,
+                    branch_name,
+                    offline=dry_run,
+                )
+                mycastle_provisioned = True
+                return sha
 
-            recent_prs = prs_fut.result()
-            skills_base_sha = sk_fut.result()
-            mycastle_base_sha = mc_fut.result()
+            with ThreadPoolExecutor(max_workers=3) as prep_pool:
+                prs_fut = prep_pool.submit(_fetch_recent_prs)
+                sk_fut = prep_pool.submit(_prov_skills)
+                mc_fut = prep_pool.submit(_prov_mycastle)
 
-        prompt_path = eff_paths.mycastle_repo / SELF_IMPROVEMENT_SPEC.prompt_rel_path
+                recent_prs = prs_fut.result()
+                skills_base_sha = sk_fut.result()
+                mycastle_base_sha = mc_fut.result()
+
+        prompt_path = resolve_prompt_asset_path(SELF_IMPROVEMENT_SPEC.prompt_rel_path, eff_paths)
         raw_prompt_file = prompt_path.read_text(encoding="utf-8")
         fm = parse_frontmatter(raw_prompt_file)
         if not fm.get("valid"):
@@ -236,13 +388,17 @@ def run_improve_stage(
                 "{{RUN_DIR}}": str(run_dir),
                 "{{RSI_HOME}}": str(eff_paths.rsi_home),
                 "{{SKILLS_WORKTREE}}": str(skills_worktree),
-                "{{MYCASTLE_WORKTREE}}": str(mycastle_worktree),
+                "{{MYCASTLE_WORKTREE}}": str(mycastle_worktree if not is_standalone else "none"),
+                "{{PROPOSALS_PATH}}": str(proposals_path),
             },
         )
+        assert_no_unredacted_secrets(rendered_prompt, artifact_label=f"outbound_improve_prompt:{run_id}")
 
-        add_dirs: List[Path] = [eff_paths.rsi_home, eff_paths.brain_dir, skills_worktree, mycastle_worktree]
+        add_dirs: List[Path] = [eff_paths.rsi_home, skills_worktree]
+        if not is_standalone:
+            add_dirs.extend([eff_paths.brain_dir, mycastle_worktree])
         for fe in failed_entries:
-            for key in ("transcript_path", "transcript_full_path", "sandcastle_log_path", "diff_path", "sandcastle_agent_file"):
+            for key in ("filtered_path", "transcript_path", "transcript_full_path", "sandcastle_log_path", "diff_path", "sandcastle_agent_file"):
                 val = fe.get(key)
                 if isinstance(val, str) and val.strip():
                     add_dirs.append(Path(val).parent)
@@ -388,26 +544,36 @@ def run_improve_stage(
                             paths=eff_paths,
                         )
 
-        notes_text = f"{(agent_response_text or '').strip() or 'No edits warranted.'}\n"
-        write_atomic(notes_path, notes_text)
-        sys.stdout.write(f"\n=== Self-Improvement Notes ({run_id}) ===\n{notes_text}\n")
+        raw_notes_text = f"{(agent_response_text or '').strip() or 'No edits warranted.'}\n"
+        scrubbed_notes, _ = redact_secrets_strict(raw_notes_text)
+        assert_no_unredacted_secrets(scrubbed_notes, artifact_label=f"self_improvement_notes:{run_id}")
+        write_atomic(notes_path, scrubbed_notes, mode=0o600)
+        sys.stdout.write(f"\n=== Self-Improvement Notes ({run_id}) ===\n{scrubbed_notes}\n")
 
-        # Parallel write-surface guardrail validation across both worktrees
-        with ThreadPoolExecutor(max_workers=2) as guard_pool:
-            f_sk_v = guard_pool.submit(
-                verify_worktree_edits,
-                repo_key=eff_repos.agy_skills.key,
+        # Write-surface guardrail validation
+        if is_standalone:
+            skills_verdict = verify_worktree_edits(
+                repo_key="platodoomSkills",
                 worktree_path=skills_worktree,
                 base_sha=skills_base_sha,
             )
-            f_mc_v = guard_pool.submit(
-                verify_worktree_edits,
-                repo_key=eff_repos.my_castle.key,
-                worktree_path=mycastle_worktree,
-                base_sha=mycastle_base_sha,
-            )
-            skills_verdict = f_sk_v.result()
-            mycastle_verdict = f_mc_v.result()
+            mycastle_verdict = {"ok": True, "changed_files": [], "full_patch": "", "violations": []}
+        else:
+            with ThreadPoolExecutor(max_workers=2) as guard_pool:
+                f_sk_v = guard_pool.submit(
+                    verify_worktree_edits,
+                    repo_key=eff_repos.agy_skills.key,
+                    worktree_path=skills_worktree,
+                    base_sha=skills_base_sha,
+                )
+                f_mc_v = guard_pool.submit(
+                    verify_worktree_edits,
+                    repo_key=eff_repos.my_castle.key,
+                    worktree_path=mycastle_worktree,
+                    base_sha=mycastle_base_sha,
+                )
+                skills_verdict = f_sk_v.result()
+                mycastle_verdict = f_mc_v.result()
 
         all_violations = [*skills_verdict["violations"], *mycastle_verdict["violations"]]
         if all_violations:
@@ -418,38 +584,78 @@ def run_improve_stage(
                 )
                 for v in all_violations:
                     logger.error(f"  Violation: {v}")
-            raise GuardrailViolationError(
-                all_violations,
-                {
-                    "skills_worktree": skills_worktree,
-                    "mycastle_worktree": mycastle_worktree,
-                },
-            )
+            preserved = {"skills_worktree": skills_worktree}
+            if not is_standalone:
+                preserved["mycastle_worktree"] = mycastle_worktree
+            raise GuardrailViolationError(all_violations, preserved)
 
-        repo_work_items = [
-            item
-            for item in (
-                {
-                    "repo": eff_repos.agy_skills,
-                    "worktree_path": skills_worktree,
-                    "base_sha": skills_base_sha,
-                    "verdict": skills_verdict,
-                },
-                {
-                    "repo": eff_repos.my_castle,
-                    "worktree_path": mycastle_worktree,
-                    "base_sha": mycastle_base_sha,
-                    "verdict": mycastle_verdict,
-                },
+        all_changed = [*skills_verdict["changed_files"], *mycastle_verdict["changed_files"]]
+        proposals_list = _extract_or_synthesize_proposals(
+            scrubbed_notes, failed_entries, all_changed, run_id
+        )
+        proposals_payload_str, _ = redact_secrets_strict(
+            json.dumps({"run_id": run_id, "proposals": proposals_list}, indent=2, ensure_ascii=False) + "\n"
+        )
+        assert_no_unredacted_secrets(proposals_payload_str, artifact_label=f"proposals:{run_id}")
+        write_atomic(proposals_path, proposals_payload_str, mode=0o600)
+
+        # Mark reviewed failures in unreviewed-failures.json
+        if not bool(getattr(opts, "no_watermark", False)):
+            reviewed_keys = [
+                (run_id, str(fe.get("session_id") or ""), str(fe.get("scorer_name") or ""))
+                for fe in failed_entries
+                if fe.get("session_id") and fe.get("scorer_name")
+            ]
+            if reviewed_keys:
+                mark_failures_reviewed(run_id, reviewed_keys, paths=eff_paths)
+
+        if is_standalone:
+            from platodoom.rsi.config import RsiRepoSpec
+
+            standalone_skills_spec = RsiRepoSpec(
+                key="platodoomSkills",
+                dir_name="platodoom-skills",
+                local_path=eff_paths.platodoom_skills_dir,
+                slug="platodoom-skills",
             )
-            if item["verdict"]["changed_files"]
-        ]
+            repo_work_items = (
+                [
+                    {
+                        "repo": standalone_skills_spec,
+                        "worktree_path": skills_worktree,
+                        "base_sha": skills_base_sha,
+                        "verdict": skills_verdict,
+                    }
+                ]
+                if skills_verdict["changed_files"]
+                else []
+            )
+        else:
+            repo_work_items = [
+                item
+                for item in (
+                    {
+                        "repo": eff_repos.agy_skills,
+                        "worktree_path": skills_worktree,
+                        "base_sha": skills_base_sha,
+                        "verdict": skills_verdict,
+                    },
+                    {
+                        "repo": eff_repos.my_castle,
+                        "worktree_path": mycastle_worktree,
+                        "base_sha": mycastle_base_sha,
+                        "verdict": mycastle_verdict,
+                    },
+                )
+                if item["verdict"]["changed_files"]
+            ]
 
         if not repo_work_items:
             if logger is not None:
                 logger.info("Step 3 [improve]: Agent made zero worktree edits (clean restraint run).")
             return {
                 "notes_path": str(notes_path),
+                "proposals_path": str(proposals_path),
                 "pr_urls": [],
                 "dry_run_files": [],
                 "skipped_zero_failures": False,
@@ -461,7 +667,7 @@ def run_improve_stage(
         dry_run_files: List[str] = []
         is_draft = True  # Always open Draft PRs (never auto-merged)
 
-        if dry_run:
+        if dry_run or is_standalone:
             dry_run_dir = run_dir / "dry-run-prs"
             ensure_dir_cached(dry_run_dir)
             for item in repo_work_items:
@@ -470,6 +676,8 @@ def run_improve_stage(
                 title = _build_batch_pr_title(run_id, repo.dir_name, verdict["changed_files"])
                 patch_file = dry_run_dir / f"{repo.dir_name}.patch"
                 pr_meta_file = dry_run_dir / f"{repo.dir_name}-pr.json"
+                scrubbed_patch, _ = redact_secrets_strict(verdict["full_patch"])
+                assert_no_unredacted_secrets(scrubbed_patch, artifact_label=f"improve_patch:{repo.dir_name}")
                 pr_meta = {
                     "repo": repo.slug or repo.dir_name,
                     "head": branch_name,
@@ -477,13 +685,14 @@ def run_improve_stage(
                     "draft": is_draft,
                     "title": title,
                     "bodyPath": str(notes_path),
+                    "proposalsPath": str(proposals_path),
                     "changedFiles": [
                         {"relPath": cf["rel_path"], "status": cf["status"]}
                         for cf in verdict["changed_files"]
                     ],
                 }
-                write_atomic(patch_file, verdict["full_patch"])
-                write_atomic_json(pr_meta_file, pr_meta)
+                write_atomic(patch_file, scrubbed_patch, mode=0o600)
+                write_atomic_json(pr_meta_file, pr_meta, mode=0o600)
                 dry_run_files.extend([str(patch_file), str(pr_meta_file)])
                 if logger is not None:
                     logger.info(
@@ -526,6 +735,7 @@ def run_improve_stage(
 
         return {
             "notes_path": str(notes_path),
+            "proposals_path": str(proposals_path),
             "pr_urls": pr_urls,
             "dry_run_files": dry_run_files,
             "skipped_zero_failures": False,
@@ -534,9 +744,10 @@ def run_improve_stage(
         }
     finally:
         if not preserve_worktrees:
-            if skills_provisioned:
+            if skills_provisioned and skills_is_git_wt:
                 try:
-                    cleanup_worktree(eff_repos.agy_skills.local_path, skills_worktree, branch_name)
+                    target_repo_p = eff_paths.platodoom_skills_dir if is_standalone else eff_repos.agy_skills.local_path
+                    cleanup_worktree(target_repo_p, skills_worktree, branch_name)
                 except Exception:
                     pass
             if mycastle_provisioned:

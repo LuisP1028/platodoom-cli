@@ -5,9 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import threading
 import time
@@ -146,11 +148,27 @@ def _parse_agy_error_json(lines: Sequence[str], stderr_buf: str) -> Optional[Dic
 
 
 def _terminate_process_gracefully(proc: subprocess.Popen[str]) -> None:
+    """Terminates the child process and its entire POSIX process group cleanly (0 zombie/orphan children)."""
+    if proc.poll() is not None:
+        return
+    pgid: Optional[int] = None
+    if os.name == "posix" and hasattr(os, "getpgid") and hasattr(os, "killpg"):
+        try:
+            pgid = os.getpgid(proc.pid)
+        except OSError:
+            pgid = None
+
     try:
-        if proc.poll() is None:
+        if pgid is not None and pgid > 0:
+            os.killpg(pgid, signal.SIGTERM)
+        else:
             proc.terminate()
     except OSError:
-        return
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+        except OSError:
+            return
 
     deadline = time.monotonic() + 3.0
     while time.monotonic() < deadline:
@@ -159,9 +177,15 @@ def _terminate_process_gracefully(proc: subprocess.Popen[str]) -> None:
         time.sleep(0.05)
 
     try:
+        if pgid is not None and pgid > 0:
+            os.killpg(pgid, signal.SIGKILL)
         if proc.poll() is None:
             proc.kill()
     except OSError:
+        pass
+    try:
+        proc.wait(timeout=2.0)
+    except Exception:
         pass
 
 
@@ -223,6 +247,7 @@ def run_agy_stream_json(
         encoding="utf-8",
         errors="replace",
         bufsize=1,
+        start_new_session=(os.name == "posix"),
     )
     assert proc.stdout is not None
     assert proc.stderr is not None

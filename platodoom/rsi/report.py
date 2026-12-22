@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional
 
 from .config import SCORERS, RsiPaths, resolve_rsi_paths
 from .fs_utils import file_exists, read_json_safe
-from .state import load_watermark
+from .state import load_resume_queue, load_unreviewed_failures, load_watermark, read_afk_status
 
 
 def _short_sha(sha: Any, dirty: Any) -> str:
@@ -230,15 +230,25 @@ def format_run_delta_summary(
 
 
 def run_status_command(paths: Optional[RsiPaths] = None) -> str:
-    """Produces the `< 1.0s` local RSI pipeline status report."""
+    """Produces the `< 1.0s` local standalone RSI pipeline status report."""
     resolved = paths or resolve_rsi_paths()
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=5) as pool:
         wm_fut = pool.submit(load_watermark, resolved)
         hv_fut = pool.submit(_get_harness_versions_for_status, resolved)
         runs_fut = pool.submit(load_all_run_score_indices, True, resolved)
+        uf_fut = pool.submit(load_unreviewed_failures, resolved)
+        rq_fut = pool.submit(load_resume_queue, resolved)
         wm = wm_fut.result()["raw"]
         harness = hv_fut.result()
         all_runs = runs_fut.result()
+        unreviewed = uf_fut.result()
+        resume_q = rq_fut.result()
+    afk_stat = read_afk_status(resolved)
+    afk_label = (
+        f"{afk_stat.get('state', 'unknown')} (cycles={afk_stat.get('cycles', 0)}, pid={afk_stat.get('pid', '?')})"
+        if isinstance(afk_stat, dict)
+        else "idle / not started"
+    )
 
     lines: List[str] = [
         "=== RSI Pipeline Status ===",
@@ -246,13 +256,18 @@ def run_status_command(paths: Optional[RsiPaths] = None) -> str:
         f"Watermark Scored:    {len(wm['scored_ids'])} session(s)",
         f"RSI Internal IDs:    {len(wm['rsi_internal_ids'])} excluded self-session(s)",
         f"Last Watermark Run:  {wm.get('last_run_id') or 'none'} ({wm.get('last_run_at') or 'never'})",
+        f"Unreviewed Failures: {len(unreviewed.get('entries') or ())} FAIL entry/entries",
+        f"Resume Queue:        {len(resume_q.get('items') or ())} parked session(s)",
+        f"AFK Loop Status:     {afk_label}",
+        f"platodoom-cli SHA:   {_short_sha(harness.get('platodoom_cli_sha'), harness.get('platodoom_cli_dirty'))}",
+        f"Skills Dir:          {resolved.platodoom_skills_dir}",
         f"Live agy-skills SHA: {_short_sha(harness.get('agy_skills_sha'), harness.get('agy_skills_dirty'))} ({resolved.skills_repo})",
         f"Live myCastle SHA:   {_short_sha(harness.get('mycastle_sha'), harness.get('mycastle_dirty'))} ({resolved.mycastle_repo})",
     ]
 
     if not all_runs:
         lines.append("")
-        lines.append("Latest Scored Run:   none found under ~/.rsi/runs/")
+        lines.append(f"Latest Scored Run:   none found under {resolved.runs_dir}/")
         return "\n".join(lines) + "\n"
 
     latest = all_runs[-1]
@@ -297,8 +312,9 @@ def run_trend_command(
     if isinstance(last, int) and not isinstance(last, bool) and last > 0 and len(runs) > last:
         runs = runs[-last:]
 
+    resolved = paths or resolve_rsi_paths()
     if not runs:
-        return "=== RSI Score Trend ===\nNo matching scored runs found under ~/.rsi/runs/.\n"
+        return f"=== RSI Score Trend ===\nNo matching scored runs found under {resolved.runs_dir}/.\n"
 
     cal_label = ", including calibration" if include_calibration else ""
     plural = "" if len(runs) == 1 else "s"

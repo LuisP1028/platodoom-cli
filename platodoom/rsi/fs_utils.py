@@ -69,17 +69,28 @@ def write_atomic(
     content: str,
     *,
     fsync_dir: bool = False,
+    mode: Optional[int] = None,
 ) -> Path:
-    """Atomically writes text content via same-filesystem `.tmp-<pid>-<uuid4>`, `os.fsync`, and `os.replace`."""
+    """Atomically writes text content via same-filesystem `.tmp-<pid>-<uuid4>`, optional `fchmod(mode)`, `os.fsync`, and `os.replace`."""
     target = Path(target_path)
     parent = target.parent
     ensure_dir_cached(parent)
     tmp_path = parent / f".tmp-{os.getpid()}-{uuid.uuid4()}"
     try:
         with open(tmp_path, "w", encoding="utf-8", newline="\n") as fh:
+            if mode is not None:
+                try:
+                    os.fchmod(fh.fileno(), int(mode))
+                except (AttributeError, OSError):
+                    os.chmod(tmp_path, int(mode))
             fh.write(content)
             fh.flush()
             os.fsync(fh.fileno())
+        if mode is not None:
+            try:
+                os.chmod(tmp_path, int(mode))
+            except OSError:
+                pass
         os.replace(tmp_path, target)
         if fsync_dir:
             _fsync_parent_dir_best_effort(parent)
@@ -97,10 +108,11 @@ def write_atomic_json(
     data: Any,
     *,
     fsync_dir: bool = True,
+    mode: Optional[int] = None,
 ) -> Path:
     """Atomically writes pretty JSON preserving insertion key order (`sort_keys=False`) for `myCastle` byte parity."""
     serialized = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
-    return write_atomic(target_path, serialized, fsync_dir=fsync_dir)
+    return write_atomic(target_path, serialized, fsync_dir=fsync_dir, mode=mode)
 
 
 def read_json_safe(file_path: Union[Path, str]) -> Optional[Any]:
@@ -259,19 +271,30 @@ def extract_sandcastle_plumbing_tokens(markdown: str) -> Dict[str, Any]:
 def parse_duration_sec(
     raw: Optional[Union[str, int, float]],
     fallback_sec: Optional[float] = None,
+    *,
+    allow_zero: bool = False,
 ) -> Optional[float]:
-    """Parses a positive duration (`ms`, `s`, `m`, `h`, or bare seconds) into seconds."""
+    """Parses a positive duration (`ms`, `s`, `m`, `h`, or bare seconds) into seconds.
+
+    When `allow_zero=True`, inputs `0`, `'0'`, `'0s'`, `'0ms'`, `'none'`, `'off'`, or
+    `'disabled'` cleanly return `None` (timeout disabled — never `0.0` which could cause
+    an instant `t = 0 s` abort).
+    """
     if raw is None or raw == "":
         return fallback_sec
     if isinstance(raw, (int, float)) and not isinstance(raw, bool):
         val = float(raw)
         if val > 0:
             return val
+        if allow_zero and val == 0:
+            return None
         raise ValueError(f"Duration must be positive: {raw!r}")
 
     text = str(raw).strip()
     if not text:
         return fallback_sec
+    if allow_zero and text.lower() in ("0", "0s", "0ms", "0m", "0h", "none", "off", "disabled", "false", "unlimited"):
+        return None
     match = _DURATION_RE.match(text)
     if not match:
         raise ValueError(
@@ -279,6 +302,8 @@ def parse_duration_sec(
         )
     val = float(match.group(1))
     if val <= 0:
+        if allow_zero and val == 0:
+            return None
         raise ValueError(f"Duration must be positive: '{text}'")
     unit = (match.group(2) or "s").lower()
     if unit == "ms":

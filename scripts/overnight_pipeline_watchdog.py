@@ -29,7 +29,7 @@ DEFAULT_PIPELINE_TMUX_SESSION = "sandcastle-pipeline"
 DEFAULT_WATCHDOG_TMUX_SESSION = "sandcastle-watchdog"
 DEFAULT_PIPELINE_SCRIPT = ".sandcastle/multi-stage-blackboard-pipeline-performance.mts"
 DEFAULT_CHECK_INTERVAL_SECONDS = 3600
-DEFAULT_STALL_TIMEOUT_SECONDS = 2700
+DEFAULT_STALL_TIMEOUT_SECONDS = 0  # Disabled by default (FS-023: zero Sandcastle idle-timeout kills)
 CRON_TAG_PREFIX = "# sandcastle-overnight-watchdog"
 
 STAGE_WORKER_MANIFESTS: Dict[int, List[Tuple[str, str]]] = {
@@ -919,7 +919,9 @@ def run_health_check_and_heal(
         log_info = latest_log_activity(repo_dir, eff_run_id)
         age_sec = log_info.get("age_seconds")
         is_stalled = (
-            proc_info["pipeline_alive"]
+            stall_timeout_seconds is not None
+            and float(stall_timeout_seconds) > 0
+            and proc_info["pipeline_alive"]
             and age_sec is not None
             and float(age_sec) > float(stall_timeout_seconds)
         )

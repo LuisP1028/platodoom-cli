@@ -3974,11 +3974,15 @@ def _default_spawn_vllm_process_slot(
         )
         is_q4_slot = bool(flags.get("is_qwen4"))
         eff_health_timeout = max(float(health_timeout_sec), 900.0) if is_q4_slot else float(health_timeout_sec)
-        eff_stall_timeout = (
-            min(240.0, max(60.0, eff_health_timeout * 0.5))
-            if is_q4_slot
-            else (min(240.0, eff_health_timeout * 0.8) if eff_health_timeout >= 150.0 else None)
-        )
+        raw_boot_stall = os.environ.get("PLATODOOM_BOOT_STALL_TIMEOUT_SEC", "").strip()
+        eff_stall_timeout: Optional[float] = None
+        if raw_boot_stall:
+            try:
+                parsed_stall = float(raw_boot_stall)
+                if parsed_stall > 0:
+                    eff_stall_timeout = parsed_stall
+            except ValueError:
+                eff_stall_timeout = None
         eff_emit_progress = bool(is_q4_slot or eff_health_timeout >= 60.0)
         try:
             _wait_for_vllm_slot_health(
@@ -4144,13 +4148,22 @@ def _default_spawn_llama_server_process_slot(
         healthy=False,
     )
     try:
+        raw_llama_stall = os.environ.get("PLATODOOM_BOOT_STALL_TIMEOUT_SEC", "").strip()
+        eff_llama_stall: Optional[float] = None
+        if raw_llama_stall:
+            try:
+                parsed_l_stall = float(raw_llama_stall)
+                if parsed_l_stall > 0:
+                    eff_llama_stall = parsed_l_stall
+            except ValueError:
+                eff_llama_stall = None
         _wait_for_vllm_slot_health(
             host=host,
             port=port,
             process=proc,
             timeout_sec=float(health_timeout_sec),
             log_path=str(log_file),
-            stall_timeout_sec=min(240.0, max(60.0, float(health_timeout_sec) * 0.5)),
+            stall_timeout_sec=eff_llama_stall,
             emit_progress=True,
             engine_label="llama.cpp",
         )

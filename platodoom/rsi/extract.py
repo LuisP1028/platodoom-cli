@@ -1,8 +1,10 @@
-"""Step 1 deterministic session discovery, Qwen coalescing, stratified selection, and `manifest.json` writer.
+"""Step 1 deterministic session discovery, FS-011 zero-LLM filtering, Qwen coalescing,
+cross-artifact secret scrubbing, and `0o600` `manifest.json` writer.
 
-Discovers strictly the exact same Antigravity (`~/.gemini/antigravity-cli/`) and project Sandcastle
-(`<project>/.sandcastle/logs/*.log`) sessions as `myCastle/bin/rsi`, while hard-excluding
-`~/.platodoom/sessions/` and `<project>/.platodoom/sessions/`.
+Authoritatively discovers `platodoom` terminal chats (`<ws>/.platodoom/sessions/` primary,
+`~/.platodoom/sessions/` secondary) with `(st_dev, st_ino)` deduplication, attaches linked
+Sandcastle Blackboards while suppressing duplicate raw `.sandcastle/logs/*.log` files,
+and optionally scans standalone Sandcastle logs and AGY transcripts when requested.
 """
 
 from __future__ import annotations
@@ -17,15 +19,19 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 from urllib.parse import unquote, urlparse
+
+from platodoom.leases import is_pid_alive
 
 from .config import RSI_INTERNAL_PROMPT_MARKER, RsiPaths, resolve_rsi_paths
 from .diff_gen import generate_session_diff
+from .filter import filter_and_persist_session
 from .fs_utils import (
     ensure_dir_cached,
     file_exists,
     normalize_sqlite_timestamp,
+    read_json_safe,
     stream_lines,
     write_atomic_json,
 )
@@ -99,6 +105,40 @@ _GIT_COMMIT_SHA_RE = re.compile(
     r"\[[^\r\n\]]+?\s+(?:\(root-commit\)\s+)?([0-9a-f]{7,40})\]",
     re.IGNORECASE,
 )
+_SYNTHETIC_EXACT_SLUGS = frozenset(
+    {
+        "films_colab",
+        "platodoom-standby",
+        "standby",
+        "leases",
+        "cache",
+        "runtime",
+    }
+)
+_SYNTHETIC_SLUG_RE = re.compile(
+    r"^(?:platodoom-rsi-|fs\d+-|test-|swarm-project-|agent-|films[_-]|diag-|benchmark-|"
+    r"platodoom-chat-(?:owner|borrower|fatal|test|verify|mock|stub))|"
+    r"-(?:verify|verification)$",
+    re.IGNORECASE,
+)
+_NON_CHAT_SESSION_TYPES = frozenset({"rsi", "films", "batch", "standby", "subagent"})
+_OMP_SESSION_ID_LOG_RE = re.compile(r'"sessionId"\s*:\s*"([^"]+)"')
+_PLATODOOM_EDIT_TOOLS = frozenset(
+    {
+        "edit_file",
+        "write_file",
+        "edit",
+        "write",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "write_to_file",
+        "notebook_edit",
+        "sed_file",
+    }
+)
+_PLATODOOM_READ_TOOLS = frozenset({"read_file", "read", "view_file", "view_file_outline", "view_code_item"})
+_PLATODOOM_CMD_TOOLS = frozenset({"run_command", "bash", "execute_command", "shell", "terminal"})
+_SKILL_MD_PATH_RE = re.compile(r"(?:/\.platodoom/skills/|/skills/)[^/\s]+/.*\.md$", re.IGNORECASE)
 
 
 def _check_cancelled(cancel_event: Optional[threading.Event]) -> None:
@@ -138,43 +178,858 @@ def _parse_iso_ms(raw: Optional[str]) -> float:
 
 
 def _get_harness_versions_safe(paths: RsiPaths) -> Dict[str, Any]:
-    """Calls `platodoom.rsi.git_gh.get_harness_versions` when available, else runs read-only git checks."""
+    """Calls `platodoom.rsi.git_gh.get_harness_versions`, degrading cleanly when optional external repos are absent."""
     try:
         from . import git_gh  # type: ignore[attr-defined]
 
         return git_gh.get_harness_versions(paths=paths)
-    except ImportError:
-        def _inspect_repo(repo_path: Path) -> Tuple[str, bool]:
-            head = subprocess.run(
-                ["git", "-C", str(repo_path), "rev-parse", "HEAD"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if head.returncode != 0:
-                raise RuntimeError(
-                    f"Invalid git repository at {repo_path}: {head.stderr.strip() or 'git rev-parse HEAD failed'}"
+    except Exception:
+        def _inspect_repo_opt(repo_path: Path) -> Tuple[str, bool]:
+            if not file_exists(repo_path) or not file_exists(repo_path / ".git"):
+                return ("unavailable", False)
+            try:
+                head = subprocess.run(
+                    ["git", "-C", str(repo_path), "rev-parse", "HEAD"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
                 )
-            st = subprocess.run(
-                ["git", "-C", str(repo_path), "status", "--porcelain"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if st.returncode != 0:
-                raise RuntimeError(
-                    f"Failed reading git status at {repo_path}: {st.stderr.strip() or 'git status failed'}"
+                if head.returncode != 0:
+                    return ("unavailable", False)
+                st = subprocess.run(
+                    ["git", "-C", str(repo_path), "status", "--porcelain"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
                 )
-            return head.stdout.strip(), bool(st.stdout.strip())
+                return head.stdout.strip() or "unavailable", bool(st.stdout.strip()) if st.returncode == 0 else False
+            except OSError:
+                return ("unavailable", False)
 
-        skills_sha, skills_dirty = _inspect_repo(paths.skills_repo)
-        castle_sha, castle_dirty = _inspect_repo(paths.mycastle_repo)
+        plato_sha, plato_dirty = _inspect_repo_opt(Path(__file__).resolve().parents[2])
+        skills_sha, skills_dirty = _inspect_repo_opt(paths.skills_repo)
+        castle_sha, castle_dirty = _inspect_repo_opt(paths.mycastle_repo)
         return {
+            "platodoom_cli_sha": plato_sha,
+            "platodoom_cli_dirty": plato_dirty,
             "agy_skills_sha": skills_sha,
             "agy_skills_dirty": skills_dirty,
             "mycastle_sha": castle_sha,
             "mycastle_dirty": castle_dirty,
         }
+
+
+def _is_synthetic_or_non_chat_slug(slug: str, session_type: Optional[str] = None) -> bool:
+    """Fast regex pre-filter excluding synthetic test, standby, films, verification, and RSI self-run slugs."""
+    if isinstance(session_type, str) and session_type.strip().lower() in _NON_CHAT_SESSION_TYPES:
+        return True
+    clean = str(slug or "").strip()
+    if not clean:
+        return True
+    low = clean.lower()
+    if low in _SYNTHETIC_EXACT_SLUGS:
+        return True
+    if _SYNTHETIC_SLUG_RE.search(clean):
+        return True
+    return False
+
+
+def _is_ephemeral_external_workspace(
+    workspace_dir: Optional[str],
+    allowed_scan_roots: Sequence[Path],
+) -> bool:
+    """Excludes `/tmp/`, `/private/tmp/`, `/var/folders/`, and `pytest-of-` workspaces unless explicitly
+    located inside one of the caller's `allowed_scan_roots`."""
+    if not isinstance(workspace_dir, str) or not workspace_dir.strip():
+        return False
+    raw = workspace_dir.strip()
+    try:
+        resolved_ws = Path(raw).expanduser().resolve()
+    except OSError:
+        resolved_ws = Path(raw)
+
+    for root in allowed_scan_roots:
+        try:
+            r_root = root.expanduser().resolve()
+            if resolved_ws == r_root or r_root in resolved_ws.parents:
+                return False
+        except OSError:
+            continue
+
+    norm_str = str(resolved_ws).replace("\\", "/")
+    raw_norm = raw.replace("\\", "/")
+    for s in (norm_str, raw_norm):
+        if (
+            s.startswith("/tmp/")
+            or s == "/tmp"
+            or s.startswith("/private/tmp/")
+            or s == "/private/tmp"
+            or s.startswith("/var/folders/")
+            or s.startswith("/private/var/folders/")
+            or "pytest-of-" in s
+        ):
+            return True
+    return False
+
+
+def _load_active_leased_session_slugs(
+    workspace_roots: Sequence[Path],
+    platodoom_user_home: Path,
+    env: Optional[Mapping[str, str]] = None,
+) -> Set[str]:
+    """Strictly read-only scan of `<ws>/.platodoom/leases/*.json` and `<user_home>/leases/*.json`
+    returning all session slugs holding live non-expired GPU leases."""
+    active_slugs: Set[str] = set()
+    now_epoch = time.time()
+    lease_dirs: List[Path] = []
+    seen_dir_inodes: Set[Tuple[int, int]] = set()
+
+    def _add_lease_dir(d: Path) -> None:
+        try:
+            if not d.is_dir():
+                return
+            st = os.stat(d)
+            key = (st.st_dev, st.st_ino)
+            if key not in seen_dir_inodes:
+                seen_dir_inodes.add(key)
+                lease_dirs.append(d)
+        except OSError:
+            pass
+
+    for ws in workspace_roots:
+        _add_lease_dir(ws / ".platodoom" / "leases")
+    _add_lease_dir(platodoom_user_home / "leases")
+
+    for ldir in lease_dirs:
+        try:
+            with os.scandir(ldir) as it:
+                for ent in it:
+                    if not ent.name.endswith(".json") or not ent.is_file():
+                        continue
+                    try:
+                        data = read_json_safe(ent.path)
+                    except (ValueError, OSError):
+                        continue
+                    if not isinstance(data, dict):
+                        continue
+                    if str(data.get("status") or "active").strip().lower() == "offline":
+                        continue
+                    leases_map = data.get("leases")
+                    if isinstance(leases_map, dict):
+                        items_to_check = list(leases_map.items())
+                    elif isinstance(data.get("session_slug"), str) and data.get("session_slug"):
+                        items_to_check = [(str(data["session_slug"]), data)]
+                    else:
+                        continue
+                    for slug_key, entry in items_to_check:
+                        if not isinstance(entry, dict):
+                            continue
+                        pid = entry.get("consumer_pid") if "consumer_pid" in entry else entry.get("pid")
+                        if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+                            if not is_pid_alive(pid):
+                                continue
+                        hb = entry.get("heartbeat_epoch") or entry.get("acquired_at_epoch")
+                        ttl = entry.get("ttl_sec")
+                        if isinstance(hb, (int, float)) and isinstance(ttl, (int, float)) and ttl > 0:
+                            if (now_epoch - float(hb)) > max(float(ttl), 30.0):
+                                continue
+                        s_clean = str(entry.get("session_slug") or slug_key or "").strip()
+                        if s_clean:
+                            active_slugs.add(s_clean)
+        except OSError:
+            continue
+
+    return active_slugs
+
+
+def _index_omp_diagnostic_logs(home_dir: Path) -> Dict[str, List[str]]:
+    """Single O(M) pass over `~/.omp/logs/omp.*.log` indexing `"sessionId"` -> paths (supporting context ONLY)."""
+    index: Dict[str, List[str]] = {}
+    omp_logs_dir = home_dir / ".omp" / "logs"
+    if not omp_logs_dir.is_dir():
+        return index
+    try:
+        with os.scandir(omp_logs_dir) as it:
+            entries = [e for e in it if e.is_file() and e.name.startswith("omp.") and e.name.endswith(".log")]
+    except OSError:
+        return index
+
+    for ent in entries[:64]:
+        try:
+            with open(ent.path, "r", encoding="utf-8", errors="replace") as fh:
+                chunk = fh.read(32 * 1024)
+        except OSError:
+            continue
+        for sid in set(_OMP_SESSION_ID_LOG_RE.findall(chunk)):
+            if sid:
+                index.setdefault(sid, []).append(ent.path)
+    return index
+
+
+def _discover_linked_blackboards(
+    workspace_path: Optional[Union[Path, str]],
+    seen_inodes: Optional[Set[Tuple[int, int]]] = None,
+) -> Dict[str, List[str]]:
+    """Locates Sandcastle Blackboards (`blackboard.jsonl`, `*-blackboard.json`, `*-events.ndjson`)
+    under `<ws>/.sandcastle/` and tracks sibling raw `.sandcastle/logs/*.log` files for duplicate suppression."""
+    bb_paths: List[str] = []
+    ev_paths: List[str] = []
+    linked_raw_logs: List[str] = []
+    if not workspace_path:
+        return {"blackboard_paths": bb_paths, "events_paths": ev_paths, "linked_raw_log_paths": linked_raw_logs}
+
+    ws = Path(workspace_path)
+    sc_dir = ws / ".sandcastle"
+    if not sc_dir.is_dir():
+        return {"blackboard_paths": bb_paths, "events_paths": ev_paths, "linked_raw_log_paths": linked_raw_logs}
+
+    inode_set = seen_inodes if seen_inodes is not None else set()
+
+    def _record_if_new(fp: Path, dest: List[str]) -> bool:
+        try:
+            st = os.stat(fp)
+            key = (st.st_dev, st.st_ino)
+            if key in inode_set:
+                return False
+            inode_set.add(key)
+            dest.append(os.path.realpath(fp))
+            return True
+        except OSError:
+            return False
+
+    bb_dir = sc_dir / "blackboard"
+    if bb_dir.is_dir():
+        try:
+            with os.scandir(bb_dir) as it:
+                for ent in it:
+                    if not ent.is_file():
+                        continue
+                    low = ent.name.lower()
+                    if low.endswith((".jsonl", ".json", ".ndjson")):
+                        _record_if_new(Path(ent.path), bb_paths)
+        except OSError:
+            pass
+
+    runs_dir = sc_dir / "runs"
+    if runs_dir.is_dir():
+        try:
+            with os.scandir(runs_dir) as it:
+                for ent in it:
+                    if not ent.is_dir():
+                        continue
+                    bb_file = Path(ent.path) / "blackboard.jsonl"
+                    if bb_file.is_file():
+                        _record_if_new(bb_file, bb_paths)
+        except OSError:
+            pass
+
+    logs_dir = sc_dir / "logs"
+    if logs_dir.is_dir():
+        try:
+            with os.scandir(logs_dir) as it:
+                for ent in it:
+                    if not ent.is_file():
+                        continue
+                    low = ent.name.lower()
+                    fp = Path(ent.path)
+                    if low.endswith("-blackboard.json"):
+                        _record_if_new(fp, bb_paths)
+                    elif low.endswith("-events.ndjson"):
+                        _record_if_new(fp, ev_paths)
+                    elif low.endswith(".log") and not low.endswith("-cli.log"):
+                        try:
+                            linked_raw_logs.append(os.path.realpath(fp))
+                        except OSError:
+                            linked_raw_logs.append(str(fp))
+        except OSError:
+            pass
+
+    bb_paths.sort()
+    ev_paths.sort()
+    linked_raw_logs.sort()
+    return {
+        "blackboard_paths": bb_paths,
+        "events_paths": ev_paths,
+        "linked_raw_log_paths": linked_raw_logs,
+    }
+
+
+def _extract_text_blocks_fast(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: List[str] = []
+        for blk in content:
+            if isinstance(blk, str):
+                parts.append(blk)
+            elif isinstance(blk, dict) and blk.get("type") == "text" and isinstance(blk.get("text"), str):
+                parts.append(blk["text"])
+        return "\n".join(parts)
+    return ""
+
+
+def _inspect_platodoom_session_files(
+    omp_paths: Sequence[Path],
+    transcript_path: Optional[Path],
+    paths: RsiPaths,
+) -> Dict[str, Any]:
+    """Streams `omp/*.jsonl` (preferred) or fallback `transcript.jsonl` to count real user turns,
+    tool calls, file edits, git commits, loaded skills, and RSI internal markers."""
+    user_turn_count = 0
+    step_count = 0
+    tool_call_count = 0
+    file_edit_count = 0
+    is_rsi_internal = False
+    first_user_prompt: Optional[str] = None
+    model_used: Optional[str] = None
+    created_at: Optional[str] = None
+    completed_at: Optional[str] = None
+    workspace_hint: Optional[str] = None
+    loaded_skills: List[str] = []
+    loaded_seen: Set[str] = set()
+    edit_tool_calls: List[Dict[str, Any]] = []
+    git_commit_shas: List[str] = []
+    git_sha_seen: Set[str] = set()
+    omp_session_ids: Set[str] = set()
+
+    def _record_skill(cand: Any) -> None:
+        if not isinstance(cand, str) or not cand:
+            return
+        clean = _strip_line_selector(cand)
+        matched = _classify_loaded_skill_or_agent_path(clean, paths)
+        if not matched and _SKILL_MD_PATH_RE.search(clean) and "/skills/anatomy/" not in clean.lower():
+            matched = clean
+        if matched and matched not in loaded_seen:
+            loaded_seen.add(matched)
+            loaded_skills.append(matched)
+
+    def _check_commit_shas(text: Any) -> None:
+        if not isinstance(text, str) or not text:
+            return
+        for m in _GIT_COMMIT_SHA_RE.finditer(text):
+            sha = m.group(1)
+            if sha not in git_sha_seen:
+                git_sha_seen.add(sha)
+                git_commit_shas.append(sha)
+
+    if omp_paths:
+        tool_cmd_by_id: Dict[str, str] = {}
+        for fp in omp_paths:
+            for _ln, raw_line in stream_lines(fp):
+                trimmed = raw_line.strip()
+                if not trimmed.startswith("{"):
+                    continue
+                if RSI_INTERNAL_PROMPT_MARKER in trimmed:
+                    is_rsi_internal = True
+                try:
+                    obj = json.loads(trimmed)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                ts = obj.get("timestamp")
+                if isinstance(ts, str) and ts:
+                    if not created_at:
+                        created_at = ts
+                    completed_at = ts
+                rtype = obj.get("type")
+                if rtype == "session":
+                    if isinstance(obj.get("cwd"), str) and obj["cwd"] and not workspace_hint:
+                        workspace_hint = obj["cwd"]
+                    if isinstance(obj.get("id"), str) and obj["id"]:
+                        omp_session_ids.add(obj["id"])
+                    continue
+                if rtype == "model_change" and isinstance(obj.get("model"), str) and obj["model"]:
+                    model_used = obj["model"]
+                    continue
+                if rtype != "message" or not isinstance(obj.get("message"), dict):
+                    continue
+
+                msg = obj["message"]
+                role = msg.get("role")
+                step_count += 1
+                if role == "user":
+                    utext = _extract_text_blocks_fast(msg.get("content")).strip()
+                    if RSI_INTERNAL_PROMPT_MARKER in utext:
+                        is_rsi_internal = True
+                    if utext:
+                        user_turn_count += 1
+                        if first_user_prompt is None:
+                            first_user_prompt = utext.splitlines()[0][:120].strip()
+                elif role == "assistant":
+                    if isinstance(msg.get("model"), str) and msg["model"]:
+                        model_used = msg["model"]
+                    blocks = msg.get("content") if isinstance(msg.get("content"), list) else []
+                    for blk in blocks:
+                        if not isinstance(blk, dict):
+                            continue
+                        if blk.get("type") == "toolCall":
+                            tool_call_count += 1
+                            tname = str(blk.get("name") or "")
+                            tlow = tname.lower()
+                            raw_args = blk.get("arguments")
+                            if raw_args is None:
+                                raw_args = blk.get("args") or {}
+                            args = unwrap_transcript_args(raw_args) if isinstance(raw_args, dict) else {}
+                            if tlow in _PLATODOOM_EDIT_TOOLS:
+                                file_edit_count += 1
+                                edit_tool_calls.append(
+                                    {"stepIndex": step_count, "step_index": step_count, "name": tname, "args": args}
+                                )
+                            elif tlow in _PLATODOOM_READ_TOOLS:
+                                _record_skill(
+                                    args.get("Path") or args.get("path") or args.get("TargetFile") or args.get("file_path")
+                                )
+                            elif tlow in _PLATODOOM_CMD_TOOLS:
+                                cmd_str = str(args.get("CommandLine") or args.get("command") or args.get("cmd") or "")
+                                cid = blk.get("id")
+                                if isinstance(cid, str) and cid and cmd_str:
+                                    tool_cmd_by_id[cid] = cmd_str
+                elif role == "toolResult":
+                    cid = msg.get("toolCallId") if isinstance(msg.get("toolCallId"), str) else None
+                    if cid and cid in tool_cmd_by_id and _GIT_COMMIT_CMD_RE.search(tool_cmd_by_id[cid]):
+                        _check_commit_shas(_extract_text_blocks_fast(msg.get("content")))
+    elif transcript_path is not None:
+        for _ln, raw_line in stream_lines(transcript_path):
+            trimmed = raw_line.strip()
+            if not trimmed.startswith("{"):
+                continue
+            if RSI_INTERNAL_PROMPT_MARKER in trimmed:
+                is_rsi_internal = True
+            try:
+                obj = json.loads(trimmed)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            ts = obj.get("timestamp") or obj.get("ts")
+            if isinstance(ts, str) and ts:
+                if not created_at:
+                    created_at = ts
+                completed_at = ts
+            if not model_used:
+                mv = obj.get("active_model") or obj.get("model")
+                if isinstance(mv, str) and mv:
+                    model_used = mv
+            ev = obj.get("event")
+            if isinstance(ev, str):
+                step_count += 1
+                if ev == "user_message":
+                    utext = str(obj.get("content") or "").strip()
+                    if RSI_INTERNAL_PROMPT_MARKER in utext:
+                        is_rsi_internal = True
+                    if utext:
+                        user_turn_count += 1
+                        if first_user_prompt is None:
+                            first_user_prompt = utext.splitlines()[0][:120].strip()
+                elif ev == "tool_event":
+                    tool_call_count += 1
+                    tname = str(obj.get("tool") or obj.get("name") or "")
+                    tlow = tname.lower()
+                    raw_args = obj.get("arguments") if obj.get("arguments") is not None else obj.get("args") or {}
+                    args = unwrap_transcript_args(raw_args) if isinstance(raw_args, dict) else {}
+                    if tlow in _PLATODOOM_EDIT_TOOLS:
+                        file_edit_count += 1
+                        edit_tool_calls.append(
+                            {"stepIndex": step_count, "step_index": step_count, "name": tname, "args": args}
+                        )
+                    elif tlow in _PLATODOOM_READ_TOOLS:
+                        _record_skill(
+                            args.get("Path") or args.get("path") or args.get("TargetFile") or args.get("file_path")
+                        )
+                    elif tlow in _PLATODOOM_CMD_TOOLS:
+                        cmd_str = str(args.get("CommandLine") or args.get("command") or args.get("cmd") or "")
+                        if _GIT_COMMIT_CMD_RE.search(cmd_str):
+                            _check_commit_shas(obj.get("output"))
+            else:
+                role = obj.get("role") or obj.get("type")
+                step_count += 1
+                if role == "user":
+                    utext = _extract_text_blocks_fast(obj.get("content")).strip()
+                    if RSI_INTERNAL_PROMPT_MARKER in utext:
+                        is_rsi_internal = True
+                    if utext:
+                        user_turn_count += 1
+                        if first_user_prompt is None:
+                            first_user_prompt = utext.splitlines()[0][:120].strip()
+                elif role == "assistant":
+                    for tc in (obj.get("tool_calls") or ()):
+                        if not isinstance(tc, dict):
+                            continue
+                        tool_call_count += 1
+                        fn = tc["function"] if isinstance(tc.get("function"), dict) else tc
+                        tname = str(fn.get("name") or tc.get("name") or "")
+                        raw_args = fn.get("arguments") if fn.get("arguments") is not None else tc.get("args") or {}
+                        if isinstance(raw_args, str):
+                            try:
+                                raw_args = json.loads(raw_args)
+                            except json.JSONDecodeError:
+                                raw_args = {}
+                        args = unwrap_transcript_args(raw_args) if isinstance(raw_args, dict) else {}
+                        if tname.lower() in _PLATODOOM_EDIT_TOOLS:
+                            file_edit_count += 1
+                            edit_tool_calls.append(
+                                {"stepIndex": step_count, "step_index": step_count, "name": tname, "args": args}
+                            )
+                        elif tname.lower() in _PLATODOOM_READ_TOOLS:
+                            _record_skill(
+                                args.get("Path") or args.get("path") or args.get("TargetFile") or args.get("file_path")
+                            )
+
+    return {
+        "user_turn_count": user_turn_count,
+        "step_count": step_count,
+        "tool_call_count": tool_call_count,
+        "file_edit_count": file_edit_count,
+        "is_rsi_internal": is_rsi_internal,
+        "first_user_prompt": first_user_prompt,
+        "model_used": model_used,
+        "created_at": created_at,
+        "completed_at": completed_at,
+        "workspace_hint": workspace_hint,
+        "loaded_skills": loaded_skills,
+        "edit_tool_calls": edit_tool_calls,
+        "git_commit_shas": git_commit_shas,
+        "omp_session_ids": omp_session_ids,
+    }
+
+
+def discover_platodoom_sessions(
+    *,
+    scan_roots: Sequence[Union[Path, str]] = (),
+    extra_workspace_paths: Sequence[Union[Path, str]] = (),
+    since_ms: float = 0.0,
+    now_ms: Optional[float] = None,
+    include_recent: bool = False,
+    paths: Optional[RsiPaths] = None,
+    env: Optional[Mapping[str, str]] = None,
+    cancel_event: Optional[threading.Event] = None,
+) -> Dict[str, Any]:
+    """Authoritatively discovers genuine completed `platodoom` terminal chats (`<= 1.0 s` across `200+` mixed dirs).
+
+    Priority 1: `<workspace>/.platodoom/sessions/`
+    Priority 2: `<platodoom_user_home>/sessions/` (`~/.platodoom/sessions/`)
+    Deduplicates macOS case-variant paths strictly by `(st.st_dev, st.st_ino)`.
+    """
+    eff_env = os.environ if env is None else env
+    resolved_paths = paths or resolve_rsi_paths(env=eff_env)
+    current_ms = now_ms if now_ms is not None else time.time() * 1000.0
+
+    home_override = str(eff_env.get("HOME") or "").strip()
+    home_dir = Path(home_override).expanduser() if home_override else Path.home()
+
+    explicit_roots: List[Path] = [Path(r).expanduser() for r in scan_roots if r]
+    raw_env_roots = str(eff_env.get("RSI_SCAN_ROOTS") or "").strip()
+    if not explicit_roots and raw_env_roots:
+        explicit_roots = [Path(p.strip()).expanduser() for p in raw_env_roots.split(os.pathsep) if p.strip()]
+
+    allowed_scan_roots: List[Path] = list(explicit_roots)
+    if not explicit_roots:
+        default_roots = [Path.cwd(), home_dir / "Desktop"]
+        scan_list = [r for r in default_roots if file_exists(r)]
+    else:
+        scan_list = [r for r in explicit_roots if file_exists(r)]
+
+    # Discover workspace directories containing `.platodoom/sessions` (depth <= 2 for <=1s scan)
+    workspace_roots: List[Path] = []
+    seen_ws_inodes: Set[Tuple[int, int]] = set()
+    sessions_roots: List[Tuple[int, Path, Optional[Path]]] = []  # (priority, sessions_dir, workspace_dir)
+    seen_sess_root_inodes: Set[Tuple[int, int]] = set()
+
+    def _register_workspace(ws_dir: Path) -> None:
+        try:
+            st = os.stat(ws_dir)
+        except OSError:
+            return
+        wkey = (st.st_dev, st.st_ino)
+        if wkey in seen_ws_inodes:
+            return
+        seen_ws_inodes.add(wkey)
+        workspace_roots.append(ws_dir)
+        sdir = ws_dir / ".platodoom" / "sessions"
+        try:
+            if sdir.is_dir():
+                sst = os.stat(sdir)
+                skey = (sst.st_dev, sst.st_ino)
+                if skey not in seen_sess_root_inodes:
+                    seen_sess_root_inodes.add(skey)
+                    sessions_roots.append((1, Path(os.path.realpath(sdir)), Path(os.path.realpath(ws_dir))))
+        except OSError:
+            pass
+
+    def _walk_ws(root_dir: Path, depth: int) -> None:
+        _check_cancelled(cancel_event)
+        if depth > 2:
+            return
+        _register_workspace(root_dir)
+        if depth == 2:
+            return
+        try:
+            with os.scandir(root_dir) as it:
+                entries = list(it)
+        except OSError:
+            return
+        for ent in entries:
+            try:
+                if not ent.is_dir(follow_symlinks=True):
+                    continue
+            except OSError:
+                continue
+            name = ent.name
+            if name.startswith(".") or name in PRUNED_DIR_NAMES:
+                continue
+            _walk_ws(Path(ent.path), depth + 1)
+
+    for sr in scan_list:
+        _walk_ws(sr, 0)
+    for extra_ws in extra_workspace_paths:
+        if extra_ws:
+            p_ex = Path(extra_ws).expanduser()
+            allowed_scan_roots.append(p_ex)
+            if p_ex.is_dir():
+                _register_workspace(p_ex)
+
+    # Priority 2: user-global `~/.platodoom/sessions/`
+    user_sessions_dir = resolved_paths.platodoom_user_home / "sessions"
+    try:
+        if user_sessions_dir.is_dir():
+            ust = os.stat(user_sessions_dir)
+            ukey = (ust.st_dev, ust.st_ino)
+            if ukey not in seen_sess_root_inodes:
+                seen_sess_root_inodes.add(ukey)
+                sessions_roots.append((2, Path(os.path.realpath(user_sessions_dir)), None))
+    except OSError:
+        pass
+
+    sessions_roots.sort(key=lambda item: item[0])
+
+    # Load active GPU leases (read-only) and optional ~/.omp/logs index
+    active_leased_slugs = _load_active_leased_session_slugs(
+        workspace_roots,
+        resolved_paths.platodoom_user_home,
+        env=eff_env,
+    )
+    omp_diag_index = _index_omp_diagnostic_logs(home_dir)
+
+    stats: Dict[str, int] = {
+        "platodoom_dirs_scanned": 0,
+        "excluded_synthetic": 0,
+        "excluded_zero_turn_stub": 0,
+        "excluded_active_or_recent": 0,
+        "excluded_rsi_internal": 0,
+        "excluded_missing_transcript": 0,
+        "deduplicated_inodes": 0,
+    }
+    stats_lock = threading.Lock()
+
+    def _inc(k: str, delta: int = 1) -> None:
+        with stats_lock:
+            stats[k] += delta
+
+    # Collect unique candidate session dirs (inode-deduped, synthetic slugs pre-filtered BEFORE opening files)
+    seen_session_inodes: Set[Tuple[int, int]] = set()
+    seen_session_slugs: Set[str] = set()
+    candidates: List[Tuple[Path, Optional[Path], float]] = []
+
+    for _prio, sroot, ws_hint in sessions_roots:
+        _check_cancelled(cancel_event)
+        try:
+            with os.scandir(sroot) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        for ent in entries:
+            try:
+                if not ent.is_dir(follow_symlinks=True):
+                    continue
+                st = ent.stat(follow_symlinks=True)
+            except OSError:
+                continue
+            stats["platodoom_dirs_scanned"] += 1
+            ikey = (st.st_dev, st.st_ino)
+            if ikey in seen_session_inodes:
+                stats["deduplicated_inodes"] += 1
+                continue
+            seen_session_inodes.add(ikey)
+
+            slug = ent.name
+            if slug in seen_session_slugs:
+                stats["deduplicated_inodes"] += 1
+                continue
+            if _is_synthetic_or_non_chat_slug(slug):
+                stats["excluded_synthetic"] += 1
+                continue
+            seen_session_slugs.add(slug)
+            candidates.append((Path(os.path.realpath(ent.path)), ws_hint, st.st_mtime * 1000.0))
+
+    bb_cache_lock = threading.Lock()
+    bb_by_ws_inode: Dict[Tuple[int, int], Dict[str, List[str]]] = {}
+    suppressed_raw_logs: Set[str] = set()
+
+    def _get_workspace_blackboards(ws_str: Optional[str]) -> Dict[str, List[str]]:
+        if not ws_str:
+            return {"blackboard_paths": [], "events_paths": [], "linked_raw_log_paths": []}
+        try:
+            st = os.stat(ws_str)
+            wkey = (st.st_dev, st.st_ino)
+        except OSError:
+            return {"blackboard_paths": [], "events_paths": [], "linked_raw_log_paths": []}
+        with bb_cache_lock:
+            cached = bb_by_ws_inode.get(wkey)
+            if cached is not None:
+                return cached
+        res = _discover_linked_blackboards(ws_str)
+        with bb_cache_lock:
+            bb_by_ws_inode[wkey] = res
+            for lp in res.get("linked_raw_log_paths") or ():
+                suppressed_raw_logs.add(lp)
+        return res
+
+    def _inspect_one_candidate(item: Tuple[Path, Optional[Path], float]) -> Optional[Dict[str, Any]]:
+        _check_cancelled(cancel_event)
+        sdir, ws_hint, dir_mtime_ms = item
+        slug = sdir.name
+
+        if slug in active_leased_slugs:
+            _inc("excluded_active_or_recent")
+            return None
+
+        meta_json: Dict[str, Any] = {}
+        sess_json_path = sdir / "session.json"
+        if sess_json_path.is_file():
+            try:
+                loaded_meta = read_json_safe(sess_json_path)
+                if isinstance(loaded_meta, dict):
+                    meta_json = loaded_meta
+            except (ValueError, OSError):
+                meta_json = {}
+
+        session_id = str(meta_json.get("session_slug") or meta_json.get("session_id") or slug).strip() or slug
+        session_type = meta_json.get("session_type")
+        if _is_synthetic_or_non_chat_slug(session_id, session_type=str(session_type) if session_type else None):
+            _inc("excluded_synthetic")
+            return None
+        if session_id in active_leased_slugs:
+            _inc("excluded_active_or_recent")
+            return None
+
+        # Prefer chronological omp/*.jsonl; fall back to transcript.jsonl
+        omp_dir = sdir / "omp"
+        omp_paths: List[Path] = []
+        if omp_dir.is_dir():
+            try:
+                omp_paths = sorted(
+                    (Path(e.path) for e in os.scandir(omp_dir) if e.is_file() and e.name.endswith(".jsonl")),
+                    key=lambda p: p.name,
+                )
+            except OSError:
+                omp_paths = []
+        fallback_tp = sdir / "transcript.jsonl"
+        has_fallback_tp = fallback_tp.is_file()
+
+        if not omp_paths and not has_fallback_tp:
+            _inc("excluded_missing_transcript")
+            return None
+
+        latest_mtime_ms = dir_mtime_ms
+        for fp in (omp_paths if omp_paths else [fallback_tp]):
+            try:
+                mt = os.stat(fp).st_mtime * 1000.0
+                if mt > latest_mtime_ms:
+                    latest_mtime_ms = mt
+            except OSError:
+                pass
+        if isinstance(meta_json.get("updated_at_epoch"), (int, float)):
+            latest_mtime_ms = max(latest_mtime_ms, float(meta_json["updated_at_epoch"]) * 1000.0)
+
+        if latest_mtime_ms < since_ms:
+            return None
+        if not include_recent and (current_ms - latest_mtime_ms) < FIVE_MINUTES_MS:
+            _inc("excluded_active_or_recent")
+            return None
+
+        scan = _inspect_platodoom_session_files(
+            omp_paths=omp_paths,
+            transcript_path=fallback_tp if (not omp_paths and has_fallback_tp) else None,
+            paths=resolved_paths,
+        )
+        if scan["is_rsi_internal"]:
+            _inc("excluded_rsi_internal")
+            register_rsi_internal_id(session_id, paths=resolved_paths)
+            return None
+        if scan["user_turn_count"] < 1:
+            _inc("excluded_zero_turn_stub")
+            return None
+
+        raw_ws = (
+            str(meta_json.get("workspace_dir") or "").strip()
+            or str(scan.get("workspace_hint") or "").strip()
+            or (str(ws_hint) if ws_hint else "")
+        )
+        workspace_path = _strip_worktree_path_to_project_root(raw_ws) if raw_ws else None
+        if _is_ephemeral_external_workspace(workspace_path, allowed_scan_roots):
+            _inc("excluded_synthetic")
+            return None
+
+        bb_info = _get_workspace_blackboards(workspace_path)
+        omp_diag_paths: List[str] = []
+        for oid in scan["omp_session_ids"]:
+            omp_diag_paths.extend(omp_diag_index.get(oid, ()))
+        if session_id in omp_diag_index:
+            omp_diag_paths.extend(omp_diag_index[session_id])
+        omp_diag_paths = list(dict.fromkeys(omp_diag_paths))
+
+        primary_path = str(omp_paths[0]) if omp_paths else str(fallback_tp)
+        title = (
+            str(meta_json.get("title") or "").strip()
+            or scan.get("first_user_prompt")
+            or session_id
+        )
+        return {
+            "session_id": session_id,
+            "source": "platodoom-interactive",
+            "title": title,
+            "created_at": str(meta_json.get("created_at") or scan.get("created_at") or _iso_from_ms(latest_mtime_ms)),
+            "completed_at": str(meta_json.get("updated_at") or scan.get("completed_at") or _iso_from_ms(latest_mtime_ms)),
+            "workspace_path": workspace_path,
+            "model_used": str(meta_json.get("active_model") or scan.get("model_used") or "unknown"),
+            "agent_role": None,
+            "step_count": scan["step_count"],
+            "user_turn_count": scan["user_turn_count"],
+            "tool_call_count": scan["tool_call_count"],
+            "file_edit_count": scan["file_edit_count"],
+            "total_input_tokens": int(meta_json.get("total_prompt_tokens") or 0),
+            "total_output_tokens": int(meta_json.get("total_completion_tokens") or 0),
+            "transcript_path": primary_path,
+            "transcript_full_path": None,
+            "sandcastle_log_path": None,
+            "sandcastle_agent_file": None,
+            "sandcastle_branch": None,
+            "loaded_skills": scan["loaded_skills"],
+            "blackboard_paths": bb_info["blackboard_paths"],
+            "events_paths": bb_info["events_paths"],
+            "omp_log_paths": omp_diag_paths,
+            "_omp_transcript_paths": [str(p) for p in omp_paths],
+            "_session_dir": str(sdir),
+            "_diff_hints": {
+                "git_commit_shas": scan["git_commit_shas"],
+                "edit_tool_calls": scan["edit_tool_calls"],
+                "truncated_edit_step_indices": set(),
+            },
+        }
+
+    discovered: List[Dict[str, Any]] = []
+    if candidates:
+        with ThreadPoolExecutor(max_workers=min(8, len(candidates))) as pool:
+            for item in pool.map(_inspect_one_candidate, candidates):
+                if item is not None:
+                    discovered.append(item)
+
+    return {
+        "sessions": discovered,
+        "stats": stats,
+        "suppressed_sandcastle_log_paths": suppressed_raw_logs,
+    }
 
 
 def unwrap_transcript_arg_value(val: Any) -> Any:
@@ -367,12 +1222,16 @@ def discover_sandcastle_log_files(
     now_ms: Optional[float] = None,
     paths: Optional[RsiPaths] = None,
     cancel_event: Optional[threading.Event] = None,
+    *,
+    scan_roots: Optional[Sequence[Union[Path, str]]] = None,
+    env: Optional[Mapping[str, str]] = None,
 ) -> List[Dict[str, Any]]:
     """Discovers `.sandcastle/logs/*.log` up to depth 3 with `(st_dev, st_ino)` + `realpath` cycle tracking."""
     resolved_paths = paths or resolve_rsi_paths()
     current_ms = now_ms if now_ms is not None else time.time() * 1000.0
 
     sandcastle_log_dirs: Set[str] = set()
+    sandcastle_log_dir_inodes: Set[Tuple[int, int]] = set()
     visited_real_dirs: Set[str] = set()
     visited_inodes: Set[Tuple[int, int]] = set()
 
@@ -386,6 +1245,11 @@ def discover_sandcastle_log_files(
         if not candidate_logs_dir.is_dir():
             return
         try:
+            st = os.stat(candidate_logs_dir)
+            ikey = (st.st_dev, st.st_ino)
+            if ikey in sandcastle_log_dir_inodes:
+                return
+            sandcastle_log_dir_inodes.add(ikey)
             rp = os.path.realpath(candidate_logs_dir)
         except OSError:
             rp = str(candidate_logs_dir.resolve())
@@ -430,18 +1294,23 @@ def discover_sandcastle_log_files(
                 continue
             _walk_for_sandcastle_dirs(ent.path, depth + 1)
 
-    raw_scan_roots = os.environ.get("RSI_SCAN_ROOTS", "").strip()
-    if raw_scan_roots:
-        scan_roots = [p.strip() for p in raw_scan_roots.split(os.pathsep) if p.strip()]
+    eff_env = os.environ if env is None else env
+    if scan_roots:
+        eff_scan_roots = [str(Path(p).expanduser()) for p in scan_roots if str(p).strip()]
     else:
-        home_dir = Path.home()
-        scan_roots = [str(home_dir), str(home_dir / "Desktop")]
+        raw_scan_roots = str(eff_env.get("RSI_SCAN_ROOTS") or "").strip()
+        if raw_scan_roots:
+            eff_scan_roots = [p.strip() for p in raw_scan_roots.split(os.pathsep) if p.strip()]
+        else:
+            home_dir = Path(str(eff_env.get("HOME") or Path.home())).expanduser()
+            eff_scan_roots = [str(home_dir), str(home_dir / "Desktop")]
 
-    for root in scan_roots:
+    for root in eff_scan_roots:
         if file_exists(root):
             _walk_for_sandcastle_dirs(root, 0)
 
-    _add_log_dir_if_present(resolved_paths.mycastle_repo)
+    if not scan_roots:
+        _add_log_dir_if_present(resolved_paths.mycastle_repo)
     for extra in extra_workspace_paths:
         _add_log_dir_if_present(extra)
 
@@ -899,6 +1768,20 @@ def rank_and_cap_sessions(
     return picked
 
 
+def _parse_sources_set(sources: Optional[str]) -> Set[str]:
+    raw = str(sources or "platodoom,sandcastle").strip().lower()
+    if not raw or raw == "all":
+        return {"platodoom", "sandcastle", "agy"}
+    out: Set[str] = set()
+    for part in raw.split(","):
+        tok = part.strip()
+        if tok in ("all", "*"):
+            return {"platodoom", "sandcastle", "agy"}
+        if tok in ("platodoom", "sandcastle", "agy"):
+            out.add(tok)
+    return out or {"platodoom", "sandcastle"}
+
+
 def run_extract_stage(
     run_id: str,
     mode: str = "weekly",
@@ -910,9 +1793,17 @@ def run_extract_stage(
     logger: Optional[Any] = None,
     cancel_event: Optional[threading.Event] = None,
     paths: Optional[RsiPaths] = None,
+    *,
+    sources: str = "platodoom,sandcastle,agy",
+    include_recent: bool = False,
+    scan_roots: Optional[Sequence[Union[Path, str]]] = None,
+    env: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
-    """Executes Step 1 (`extract`): discovery, deduplication, Qwen coalescing, diffs, and `manifest.json`."""
-    resolved_paths = paths or resolve_rsi_paths()
+    """Executes Step 1 (`extract`): discovery, deduplication, Qwen coalescing, FS-011 zero-LLM filtering,
+    3-pass joint secret scrubbing, `0o600` filtered traces & redacted diffs, and `manifest.json`."""
+    eff_env = os.environ if env is None else env
+    resolved_paths = paths or resolve_rsi_paths(env=eff_env)
+    enabled_sources = _parse_sources_set(sources)
     started_monotonic = time.monotonic()
     now_ms = time.time() * 1000.0
 
@@ -927,6 +1818,7 @@ def run_extract_stage(
         effective_limit = None
 
     run_dir = resolved_paths.runs_dir / run_id
+    filtered_dir = run_dir / "filtered"
     qwen_logs_dir = run_dir / "qwen-logs"
     diffs_dir = run_dir / "diffs"
     ensure_dir_cached(run_dir)
@@ -963,14 +1855,21 @@ def run_extract_stage(
         limit_label = effective_limit if effective_limit is not None else "unlimited"
         sess_suffix = f", session={session_filter}" if session_filter else ""
         logger.info(
-            f"Step 1 [extract]: mode={mode}, since='{since_sql_utc}', limit={limit_label}{sess_suffix}"
+            f"Step 1 [extract]: mode={mode}, sources={','.join(sorted(enabled_sources))}, "
+            f"since='{since_sql_utc}', limit={limit_label}{sess_suffix}"
         )
 
     stats: Dict[str, int] = {
+        "platodoom_dirs_scanned": 0,
+        "platodoom_sessions_found": 0,
         "db_candidates": 0,
         "sandcastle_logs_scanned": 0,
+        "suppressed_duplicate_sandcastle_logs": 0,
         "deduplicated_sandcastle_gemini": 0,
+        "deduplicated_inodes": 0,
         "qwen_logs_coalesced": 0,
+        "excluded_synthetic": 0,
+        "excluded_zero_turn_stub": 0,
         "excluded_watermark": 0,
         "excluded_rsi_internal": 0,
         "excluded_active_or_recent": 0,
@@ -984,66 +1883,186 @@ def run_extract_stage(
 
     def _inc_stat(key: str, delta: int = 1) -> None:
         with stats_lock:
-            stats[key] += delta
+            stats[key] = stats.get(key, 0) + delta
 
     _check_cancelled(cancel_event)
-    db_rows = query_brain_candidates(since_sql_utc, paths=resolved_paths)
-    stats["db_candidates"] = len(db_rows)
 
+    # 1. Authoritative `platodoom` terminal chat discovery
+    platodoom_eligible: List[Dict[str, Any]] = []
+    suppressed_sandcastle_log_paths: Set[str] = set()
+    if "platodoom" in enabled_sources:
+        plato_res = discover_platodoom_sessions(
+            scan_roots=scan_roots or (),
+            since_ms=since_sandcastle_ms,
+            now_ms=now_ms,
+            include_recent=include_recent,
+            paths=resolved_paths,
+            env=eff_env,
+            cancel_event=cancel_event,
+        )
+        p_stats = plato_res["stats"]
+        for k in (
+            "platodoom_dirs_scanned",
+            "excluded_synthetic",
+            "excluded_zero_turn_stub",
+            "excluded_active_or_recent",
+            "excluded_rsi_internal",
+            "excluded_missing_transcript",
+            "deduplicated_inodes",
+        ):
+            stats[k] += int(p_stats.get(k, 0))
+        suppressed_sandcastle_log_paths.update(plato_res.get("suppressed_sandcastle_log_paths") or ())
+        for ps in plato_res["sessions"]:
+            sid = ps["session_id"]
+            if session_filter and sid != session_filter:
+                continue
+            if sid in internal_set:
+                stats["excluded_rsi_internal"] += 1
+                continue
+            if not force_rescore and sid in scored_set:
+                stats["excluded_watermark"] += 1
+                continue
+            platodoom_eligible.append(ps)
+        stats["platodoom_sessions_found"] = len(platodoom_eligible)
+
+    # 2. Optional AGY brain discovery
+    db_rows: List[Dict[str, Any]] = []
     db_workspace_paths: List[str] = []
     db_workspace_seen: Set[str] = set()
     db_row_by_id: Dict[str, Dict[str, Any]] = {}
-    for row in db_rows:
-        cid = row["conversation_id"]
-        db_row_by_id[cid] = row
-        for wp in _parse_workspace_uris(row.get("workspace_uris")):
-            if wp not in db_workspace_seen:
-                db_workspace_seen.add(wp)
-                db_workspace_paths.append(wp)
+    if "agy" in enabled_sources:
+        db_rows = query_brain_candidates(since_sql_utc, paths=resolved_paths)
+        stats["db_candidates"] = len(db_rows)
+        for row in db_rows:
+            cid = row["conversation_id"]
+            db_row_by_id[cid] = row
+            for wp in _parse_workspace_uris(row.get("workspace_uris")):
+                if wp not in db_workspace_seen:
+                    db_workspace_seen.add(wp)
+                    db_workspace_paths.append(wp)
 
-    # Stat()-first brain directory scan for sessions not yet indexed in SQLite
-    if resolved_paths.brain_dir.is_dir():
-        try:
-            with os.scandir(resolved_paths.brain_dir) as it:
-                for ent in it:
-                    _check_cancelled(cancel_event)
-                    try:
-                        if not ent.is_dir(follow_symlinks=True) or ent.name in db_row_by_id:
+        if resolved_paths.brain_dir.is_dir():
+            try:
+                with os.scandir(resolved_paths.brain_dir) as it:
+                    for ent in it:
+                        _check_cancelled(cancel_event)
+                        try:
+                            if not ent.is_dir(follow_symlinks=True) or ent.name in db_row_by_id:
+                                continue
+                        except OSError:
                             continue
-                    except OSError:
-                        continue
-                    tp = Path(ent.path) / ".system_generated" / "logs" / "transcript.jsonl"
-                    try:
-                        st = os.stat(tp)
-                    except OSError:
-                        continue
-                    mtime_ms = st.st_mtime * 1000.0
-                    if mtime_ms >= since_brain_ms:
-                        db_row_by_id[ent.name] = {
-                            "conversation_id": ent.name,
-                            "title": "",
-                            "step_count": 0,
-                            "last_modified_time": _iso_from_ms(mtime_ms),
-                            "workspace_uris": "[]",
-                            "status": "CASCADE_RUN_STATUS_IDLE",
-                            "agent_name": "",
-                            "parent_conversation_id": "",
-                            "nesting_depth": 0,
-                            "not_fully_idle": 0,
-                            "killed": 0,
-                            "app_data_dir": "antigravity-cli",
-                        }
-        except OSError:
-            pass
+                        tp = Path(ent.path) / ".system_generated" / "logs" / "transcript.jsonl"
+                        try:
+                            st = os.stat(tp)
+                        except OSError:
+                            continue
+                        mtime_ms = st.st_mtime * 1000.0
+                        if mtime_ms >= since_brain_ms:
+                            db_row_by_id[ent.name] = {
+                                "conversation_id": ent.name,
+                                "title": "",
+                                "step_count": 0,
+                                "last_modified_time": _iso_from_ms(mtime_ms),
+                                "workspace_uris": "[]",
+                                "status": "CASCADE_RUN_STATUS_IDLE",
+                                "agent_name": "",
+                                "parent_conversation_id": "",
+                                "nesting_depth": 0,
+                                "not_fully_idle": 0,
+                                "killed": 0,
+                                "app_data_dir": "antigravity-cli",
+                            }
+            except OSError:
+                pass
 
-    sandcastle_candidates = discover_sandcastle_log_files(
-        extra_workspace_paths=db_workspace_paths,
-        since_ms=since_sandcastle_ms,
-        now_ms=now_ms,
-        paths=resolved_paths,
-        cancel_event=cancel_event,
-    )
-    stats["sandcastle_logs_scanned"] = len(sandcastle_candidates)
+    # 3. Sandcastle Blackboard & log discovery (suppressing redundant raw .sandcastle/logs/*.log
+    #    whenever already linked to a primary transcript OR covered by a Sandcastle Blackboard)
+    sandcastle_candidates: List[Dict[str, Any]] = []
+    standalone_blackboard_eligible: List[Dict[str, Any]] = []
+    if "sandcastle" in enabled_sources:
+        extra_ws_for_sc = list(db_workspace_paths)
+        if scan_roots:
+            for r in scan_roots:
+                extra_ws_for_sc.append(str(r))
+
+        seen_bb_inodes: Set[Tuple[int, int]] = set()
+        for ws_raw in list(dict.fromkeys(extra_ws_for_sc)):
+            ws_bb = _discover_linked_blackboards(ws_raw, seen_inodes=seen_bb_inodes)
+            if not ws_bb["blackboard_paths"]:
+                continue
+            for bb_fp in ws_bb["blackboard_paths"]:
+                try:
+                    bb_st = os.stat(bb_fp)
+                except OSError:
+                    continue
+                bb_mtime_ms = bb_st.st_mtime * 1000.0
+                if not include_recent and (now_ms - bb_mtime_ms) < FIVE_MINUTES_MS:
+                    stats["excluded_active_or_recent"] += 1
+                    continue
+                if since_sandcastle_ms > 0 and bb_mtime_ms < since_sandcastle_ms:
+                    continue
+                bb_p = Path(bb_fp)
+                bb_sid = (
+                    bb_p.parent.name
+                    if bb_p.name.lower() == "blackboard.jsonl"
+                    else re.sub(r"-blackboard\.json$", "", bb_p.stem, flags=re.IGNORECASE)
+                )
+                if session_filter and bb_sid != session_filter:
+                    continue
+                if bb_sid in internal_set:
+                    stats["excluded_rsi_internal"] += 1
+                    continue
+                if not force_rescore and bb_sid in scored_set:
+                    stats["excluded_watermark"] += 1
+                    continue
+                standalone_blackboard_eligible.append(
+                    {
+                        "session_id": bb_sid,
+                        "source": "sandcastle-blackboard",
+                        "title": f"Sandcastle Blackboard ({bb_sid})",
+                        "created_at": _iso_from_ms(bb_mtime_ms),
+                        "completed_at": _iso_from_ms(bb_mtime_ms),
+                        "workspace_path": _strip_worktree_path_to_project_root(ws_raw),
+                        "model_used": "sandcastle-swarm",
+                        "agent_role": "coordinator",
+                        "step_count": 1,
+                        "tool_call_count": 0,
+                        "file_edit_count": 0,
+                        "total_input_tokens": 0,
+                        "total_output_tokens": 0,
+                        "transcript_path": bb_fp,
+                        "transcript_full_path": None,
+                        "sandcastle_log_path": None,
+                        "sandcastle_agent_file": None,
+                        "sandcastle_branch": None,
+                        "blackboard_paths": [bb_fp],
+                        "events_paths": list(ws_bb["events_paths"]),
+                        "loaded_skills": [],
+                        "_diff_hints": {},
+                    }
+                )
+            for lrp in ws_bb["linked_raw_log_paths"]:
+                suppressed_sandcastle_log_paths.add(lrp)
+
+        raw_sc_cands = discover_sandcastle_log_files(
+            extra_workspace_paths=extra_ws_for_sc,
+            since_ms=since_sandcastle_ms,
+            now_ms=now_ms,
+            paths=resolved_paths,
+            cancel_event=cancel_event,
+            scan_roots=scan_roots,
+            env=eff_env,
+        )
+        for sc_item in raw_sc_cands:
+            try:
+                rp_log = os.path.realpath(sc_item["log_path"])
+            except OSError:
+                rp_log = str(sc_item["log_path"])
+            if rp_log in suppressed_sandcastle_log_paths:
+                stats["suppressed_duplicate_sandcastle_logs"] += 1
+                continue
+            sandcastle_candidates.append(sc_item)
+        stats["sandcastle_logs_scanned"] = len(sandcastle_candidates)
 
     gemini_log_by_conv_id: Dict[str, Dict[str, Any]] = {}
     standalone_qwen_logs: List[Dict[str, Any]] = []
@@ -1188,6 +2207,7 @@ def run_extract_stage(
             "completed_at": scan["completed_at"] or _iso_from_ms(tp_mtime_ms),
             "workspace_path": workspace_path,
             "model_used": scan["model_used"] or (joined_sc.get("init_model") if joined_sc else None) or "unknown",
+            "agent_role": joined_sc.get("agent_name") if joined_sc else None,
             "step_count": scan["step_count"] or int(row.get("step_count") or 0),
             "tool_call_count": scan["tool_call_count"],
             "file_edit_count": scan["file_edit_count"],
@@ -1250,6 +2270,7 @@ def run_extract_stage(
             "completed_at": _iso_from_ms(sc["mtime_ms"]),
             "workspace_path": _strip_worktree_path_to_project_root(sc.get("workspace_path")),
             "model_used": scan["model_used"] or sc.get("init_model") or "gemini-sandcastle",
+            "agent_role": sc.get("agent_name") or None,
             "step_count": scan["step_count"],
             "tool_call_count": scan["tool_call_count"],
             "file_edit_count": scan["file_edit_count"],
@@ -1335,6 +2356,7 @@ def run_extract_stage(
             "completed_at": meta.get("completed_at") or _iso_from_ms(sc["mtime_ms"]),
             "workspace_path": _strip_worktree_path_to_project_root(sc.get("workspace_path")),
             "model_used": "qwen-sandcastle",
+            "agent_role": agent_name or None,
             "step_count": meta.get("step_count") or 0,
             "tool_call_count": meta.get("tool_call_count") or 0,
             "file_edit_count": meta.get("file_edit_count") or 0,
@@ -1359,6 +2381,8 @@ def run_extract_stage(
             inspected_qwen = list(pool.map(_inspect_qwen_item, filtered_qwen_logs))
 
     all_eligible = [
+        *platodoom_eligible,
+        *standalone_blackboard_eligible,
         *[s for s in inspected_brain if s is not None],
         *[s for s in inspected_legacy_gemini if s is not None],
         *[s for s in inspected_qwen if s is not None],
@@ -1381,9 +2405,10 @@ def run_extract_stage(
 
     def _finalize_session(session: Dict[str, Any]) -> Dict[str, Any]:
         _check_cancelled(cancel_event)
+        sid = session["session_id"]
         hints = session.get("_diff_hints") or {}
         diff_res = generate_session_diff(
-            session_id=session["session_id"],
+            session_id=sid,
             workspace_path=session.get("workspace_path"),
             sandcastle_branch=session.get("sandcastle_branch"),
             sandcastle_log_path=session.get("sandcastle_log_path"),
@@ -1392,11 +2417,68 @@ def run_extract_stage(
             edit_tool_calls=hints.get("edit_tool_calls") or (),
             truncated_edit_step_indices=hints.get("truncated_edit_step_indices") or (),
             diffs_dir=diffs_dir,
+            return_raw_text_only=True,
+            session_dir=session.get("_session_dir"),
         )
-        public_session = {k: v for k, v in session.items() if k != "_diff_hints"}
-        public_session["diff_path"] = diff_res.get("diff_path")
+        raw_diff_text = diff_res.get("raw_diff_text")
+
+        bb_paths = list(session.get("blackboard_paths") or ())
+        ev_paths = list(session.get("events_paths") or ())
+        if not bb_paths and session.get("source") in ("sandcastle", "sandcastle-qwen") and session.get("workspace_path"):
+            ws_bb = _discover_linked_blackboards(session.get("workspace_path"))
+            bb_paths = ws_bb["blackboard_paths"]
+            ev_paths = ws_bb["events_paths"]
+
+        omp_paths = list(session.get("_omp_transcript_paths") or ())
+        primary_path = session.get("transcript_path") or session.get("sandcastle_log_path")
+        input_spec: Dict[str, Any] = {
+            "session_id": sid,
+            "primary_path": primary_path,
+            "full_path": session.get("transcript_full_path"),
+            "omp_transcript_paths": omp_paths,
+            "blackboard_paths": bb_paths,
+            "events_paths": ev_paths,
+            "metadata": {
+                "session_id": sid,
+                "source": session.get("source"),
+                "model_used": session.get("model_used"),
+                "workspace_path": session.get("workspace_path"),
+                "agent_role": session.get("agent_role"),
+                "created_at": session.get("created_at"),
+                "completed_at": session.get("completed_at"),
+                "loaded_skills": session.get("loaded_skills") or [],
+                "omp_log_paths": session.get("omp_log_paths") or [],
+                "raw_log_path": session.get("sandcastle_log_path"),
+            },
+        }
+        filtered_out = filtered_dir / f"{sid}.md"
+        diff_out = (diffs_dir / f"{sid}.patch") if raw_diff_text else None
+        filter_res = filter_and_persist_session(
+            input_spec,
+            filtered_out_path=filtered_out,
+            raw_diff_text=raw_diff_text,
+            diff_out_path=diff_out,
+        )
+
+        public_session = {k: v for k, v in session.items() if not k.startswith("_")}
+        public_session["filtered_path"] = filter_res["filtered_path"]
+        public_session["diff_path"] = filter_res["diff_path"]
         public_session["diff_source"] = diff_res.get("diff_source")
         public_session["has_test_diff"] = bool(diff_res.get("has_test_diff"))
+        public_session["transcript_format"] = filter_res["transcript_format"]
+        public_session["truncated_tail_detected"] = bool(filter_res["truncated_tail_detected"])
+        public_session["compression_stats"] = filter_res["compression_stats"]
+        public_session["blackboard_paths"] = bb_paths
+        public_session["events_paths"] = ev_paths
+        public_session["raw_sources"] = {
+            "primary_path": primary_path,
+            "full_path": session.get("transcript_full_path"),
+            "omp_transcript_paths": omp_paths,
+            "sandcastle_log_path": session.get("sandcastle_log_path"),
+            "blackboard_paths": bb_paths,
+            "events_paths": ev_paths,
+            "omp_log_paths": list(session.get("omp_log_paths") or ()),
+        }
         return public_session
 
     finalized_sessions: List[Dict[str, Any]] = []
@@ -1420,7 +2502,7 @@ def run_extract_stage(
     }
 
     manifest_path = run_dir / "manifest.json"
-    write_atomic_json(manifest_path, manifest, fsync_dir=True)
+    write_atomic_json(manifest_path, manifest, fsync_dir=True, mode=0o600)
     if logger is not None:
         logger.info(
             f"Step 1 [extract] complete in {extraction_seconds}s: "

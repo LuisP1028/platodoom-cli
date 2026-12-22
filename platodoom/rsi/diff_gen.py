@@ -95,6 +95,104 @@ def _verify_commitish(repo_path: str, ref: str) -> Optional[str]:
     return None
 
 
+def _collect_git_batches_to_text(
+    repo_path: str,
+    arg_batches: Sequence[Sequence[str]],
+    header_prefix: str = "",
+) -> Tuple[Optional[str], bool]:
+    """Runs read-only git diff/show invocations in memory without touching disk (for joint secret scrubbing)."""
+    if not repo_path or not arg_batches:
+        return None, False
+    chunks: List[str] = []
+    has_test_diff = False
+    header_emitted = False
+    try:
+        for git_args in arg_batches:
+            proc = subprocess.Popen(
+                ["git", "-C", repo_path, *git_args],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                if not line:
+                    continue
+                if not header_emitted and header_prefix:
+                    header_emitted = True
+                    chunks.append(header_prefix)
+                chunks.append(line)
+                if not has_test_diff and _inspect_diff_line_for_test_file(line.rstrip("\r\n")):
+                    has_test_diff = True
+            if proc.stderr is not None:
+                proc.stderr.read()
+            rc = proc.wait()
+            if rc != 0:
+                return None, False
+        if not chunks:
+            return None, False
+        return "".join(chunks), has_test_diff
+    except BaseException:
+        return None, False
+
+
+def _collect_branch_diff_text(repo_path: str, branch_name: str) -> Tuple[Optional[str], bool]:
+    if not repo_path or not branch_name:
+        return None, False
+    target_ref: Optional[str] = None
+    for candidate in (branch_name, f"origin/{branch_name}"):
+        if _verify_commitish(repo_path, candidate):
+            target_ref = candidate
+            break
+    if not target_ref:
+        return None, False
+    merge_base: Optional[str] = None
+    for base_candidate in ("origin/main", "main", "origin/master", "master"):
+        mb = _run_git_readonly(repo_path, ["merge-base", base_candidate, target_ref])
+        if mb.returncode == 0 and mb.stdout.strip():
+            merge_base = mb.stdout.strip()
+            break
+    if not merge_base:
+        return None, False
+    return _collect_git_batches_to_text(
+        repo_path,
+        [["diff", "--no-ext-diff", f"{merge_base}..{target_ref}"]],
+    )
+
+
+def _collect_merge_commit_diff_text(repo_path: str, commit_sha: str) -> Tuple[Optional[str], bool]:
+    if not repo_path or not commit_sha:
+        return None, False
+    verified = _verify_commitish(repo_path, commit_sha)
+    if not verified:
+        return None, False
+    return _collect_git_batches_to_text(
+        repo_path,
+        [["show", "-m", "--first-parent", "--no-ext-diff", "--format=", "--patch", verified]],
+    )
+
+
+def _collect_commit_list_diff_text(repo_path: str, commit_shas: Sequence[str]) -> Tuple[Optional[str], bool]:
+    if not repo_path or not commit_shas:
+        return None, False
+    verified_shas: List[str] = []
+    seen: Set[str] = set()
+    for sha in commit_shas:
+        v = _verify_commitish(repo_path, sha)
+        if v and v not in seen:
+            seen.add(v)
+            verified_shas.append(v)
+    if not verified_shas:
+        return None, False
+    batches = [
+        ["show", "--no-ext-diff", "--format=", "--patch", sha]
+        for sha in verified_shas
+    ]
+    return _collect_git_batches_to_text(repo_path, batches)
+
+
 def _stream_git_batches_to_patch(
     repo_path: str,
     arg_batches: Sequence[Sequence[str]],
@@ -562,9 +660,35 @@ def _render_tool_call_to_patch_section(
         )
         return "\n".join(lines)
 
+    if name in ("edit_file", "edit") and isinstance(args.get("diff"), str) and args["diff"].strip():
+        raw_diff = args["diff"].replace("\r\n", "\n")
+        if raw_diff.lstrip().startswith("diff --git "):
+            return raw_diff.strip()
+        diff_lines: List[str] = []
+        for bl in raw_diff.split("\n"):
+            if bl.startswith(("+", "-", "@@", " ", "---", "+++")):
+                diff_lines.append(bl)
+            elif bl:
+                diff_lines.append(f" {bl}")
+        if diff_lines:
+            has_hunk = any(ln.startswith("@@") for ln in diff_lines)
+            out_lines = [
+                f"diff --git a/{rel_path} b/{rel_path}",
+                f"--- a/{rel_path}",
+                f"+++ b/{rel_path}",
+            ]
+            if not has_hunk:
+                out_lines.append(f"@@ -1,1 +1,{len(diff_lines)} @@")
+            out_lines.extend(diff_lines)
+            return "\n".join(out_lines)
+
     hunks: List[str] = []
     edits_array = _unwrap_arg_value(
-        args.get("Edits") if args.get("Edits") is not None else args.get("ReplacementChunks")
+        args.get("Edits")
+        if args.get("Edits") is not None
+        else args.get("edits")
+        if args.get("edits") is not None
+        else args.get("ReplacementChunks")
     )
     if isinstance(edits_array, list) and edits_array:
         for item in edits_array:
@@ -576,6 +700,10 @@ def _render_tool_call_to_patch_section(
                 if unwrapped_item.get("Target") is not None
                 else unwrapped_item.get("TargetContent")
                 if unwrapped_item.get("TargetContent") is not None
+                else unwrapped_item.get("oldText")
+                if unwrapped_item.get("oldText") is not None
+                else unwrapped_item.get("old_text")
+                if unwrapped_item.get("old_text") is not None
                 else unwrapped_item.get("old_string", "")
             )
             replacement = _unwrap_arg_value(
@@ -583,6 +711,10 @@ def _render_tool_call_to_patch_section(
                 if unwrapped_item.get("Replacement") is not None
                 else unwrapped_item.get("ReplacementContent")
                 if unwrapped_item.get("ReplacementContent") is not None
+                else unwrapped_item.get("newText")
+                if unwrapped_item.get("newText") is not None
+                else unwrapped_item.get("new_text")
+                if unwrapped_item.get("new_text") is not None
                 else unwrapped_item.get("new_string", "")
             )
             hunk = _format_replacement_hunk("" if target is None else target, "" if replacement is None else replacement)
@@ -594,6 +726,10 @@ def _render_tool_call_to_patch_section(
             if args.get("Target") is not None
             else args.get("TargetContent")
             if args.get("TargetContent") is not None
+            else args.get("oldText")
+            if args.get("oldText") is not None
+            else args.get("old_text")
+            if args.get("old_text") is not None
             else args.get("old_string")
             if args.get("old_string") is not None
             else args.get("old_str", "")
@@ -603,6 +739,10 @@ def _render_tool_call_to_patch_section(
             if args.get("Replacement") is not None
             else args.get("ReplacementContent")
             if args.get("ReplacementContent") is not None
+            else args.get("newText")
+            if args.get("newText") is not None
+            else args.get("new_text")
+            if args.get("new_text") is not None
             else args.get("new_string")
             if args.get("new_string") is not None
             else args.get("new_str", "")
@@ -691,6 +831,71 @@ def _normalize_export_res(res: Optional[Dict[str, Any]]) -> Tuple[bool, bool]:
     return (written, has_test)
 
 
+def reconstruct_diff_from_omp_changes(
+    session_dir: Optional[Union[Path, str]],
+    workspace_path: Optional[str] = None,
+) -> str:
+    """Reconstructs unified diff sections from optional `omp/<stem>/changes.jsonl` checkpoints."""
+    if not session_dir:
+        return ""
+    omp_dir = Path(session_dir) / "omp"
+    if not omp_dir.is_dir():
+        return ""
+    change_files = sorted(omp_dir.glob("*/changes.jsonl"))
+    if not change_files:
+        return ""
+
+    sections: List[str] = []
+    for cf in change_files:
+        for _ln, line in stream_lines(cf):
+            trimmed = line.strip()
+            if not trimmed.startswith("{"):
+                continue
+            try:
+                rec = json.loads(trimmed)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            raw_path = rec.get("path") or rec.get("file_path") or rec.get("target_file")
+            rel = _to_patch_rel_path(raw_path, workspace_path)
+            if not rel:
+                continue
+            diff_str = rec.get("diff") or rec.get("patch")
+            if isinstance(diff_str, str) and diff_str.strip():
+                if diff_str.lstrip().startswith("diff --git "):
+                    sections.append(diff_str.strip())
+                else:
+                    sections.append(
+                        "\n".join(
+                            [
+                                f"diff --git a/{rel} b/{rel}",
+                                f"--- a/{rel}",
+                                f"+++ b/{rel}",
+                                diff_str.strip(),
+                            ]
+                        )
+                    )
+                continue
+            before = rec.get("before") if rec.get("before") is not None else rec.get("oldText", "")
+            after = rec.get("after") if rec.get("after") is not None else rec.get("newText", "")
+            hunk = _format_replacement_hunk(before, after)
+            if hunk:
+                sections.append(
+                    "\n".join(
+                        [
+                            f"diff --git a/{rel} b/{rel}",
+                            f"--- a/{rel}",
+                            f"+++ b/{rel}",
+                            hunk,
+                        ]
+                    )
+                )
+    if not sections:
+        return ""
+    return "# source: reconstructed-from-omp-changes\n" + "\n".join(sections) + "\n"
+
+
 def generate_session_diff(
     *,
     session_id: str,
@@ -701,18 +906,28 @@ def generate_session_diff(
     git_commit_shas: Optional[Sequence[str]] = None,
     edit_tool_calls: Optional[Sequence[Dict[str, Any]]] = None,
     truncated_edit_step_indices: Optional[Iterable[int]] = None,
-    diffs_dir: Union[Path, str],
+    diffs_dir: Optional[Union[Path, str]] = None,
+    return_raw_text_only: bool = False,
+    session_dir: Optional[Union[Path, str]] = None,
 ) -> Dict[str, Any]:
-    """Generates a read-only unified diff patch for a session across Tiers 1a/1b/2a/2b/2c."""
+    """Generates a read-only unified diff patch for a session across Tiers 1a/1b/2a/2b/2c.
+
+    When `return_raw_text_only=True`, collects raw diff text strictly in memory without writing
+    unredacted patch files to disk (so callers pass `raw_diff_text` through `filter_and_persist_session`
+    for 3-pass joint secret scrubbing + `0o600` persistence).
+    """
     if not isinstance(session_id, str) or not session_id or "/" in session_id or ".." in session_id:
         raise ValueError(f"Invalid session_id for generate_session_diff: {session_id!r}")
-    if not diffs_dir:
-        raise ValueError("generate_session_diff requires diffs_dir")
+    if not return_raw_text_only and not diffs_dir:
+        raise ValueError("generate_session_diff requires diffs_dir when return_raw_text_only=False")
 
-    diffs_dir_path = Path(diffs_dir)
-    ensure_dir_cached(diffs_dir_path)
-    dest_patch_path = diffs_dir_path / f"{session_id}.patch"
-    dest_patch_str = str(dest_patch_path)
+    dest_patch_path: Optional[Path] = None
+    dest_patch_str: Optional[str] = None
+    if not return_raw_text_only and diffs_dir:
+        diffs_dir_path = Path(diffs_dir)
+        ensure_dir_cached(diffs_dir_path)
+        dest_patch_path = diffs_dir_path / f"{session_id}.patch"
+        dest_patch_str = str(dest_patch_path)
 
     ws_str = str(workspace_path) if workspace_path else None
     valid_repo = _check_is_git_repo(ws_str)
@@ -724,15 +939,26 @@ def generate_session_diff(
         clean_branch = sandcastle_branch.strip()
 
         # Tier 1a: live branch ref in git history
-        written, has_test = _normalize_export_res(
-            export_branch(ws_str, clean_branch, dest_patch_str)
-        )
-        if written:
-            return {
-                "diff_path": dest_patch_str,
-                "diff_source": "branch",
-                "has_test_diff": has_test,
-            }
+        if return_raw_text_only:
+            raw_text, has_test = _collect_branch_diff_text(ws_str, clean_branch)
+            if raw_text:
+                return {
+                    "diff_path": None,
+                    "diff_source": "branch",
+                    "has_test_diff": has_test,
+                    "raw_diff_text": raw_text,
+                }
+        else:
+            assert dest_patch_str is not None
+            written, has_test = _normalize_export_res(
+                export_branch(ws_str, clean_branch, dest_patch_str)
+            )
+            if written:
+                return {
+                    "diff_path": dest_patch_str,
+                    "diff_source": "branch",
+                    "has_test_diff": has_test,
+                }
 
         # Tier 1b: deleted branch -> locate merge commit
         merge_candidates = _collect_tier1b_merge_commit_candidates(
@@ -742,15 +968,26 @@ def generate_session_diff(
             sandcastle_log_path=sandcastle_log_path,
         )
         for merge_sha in merge_candidates:
-            written, has_test = _normalize_export_res(
-                export_merge(ws_str, merge_sha, dest_patch_str)
-            )
-            if written:
-                return {
-                    "diff_path": dest_patch_str,
-                    "diff_source": "merge-commit",
-                    "has_test_diff": has_test,
-                }
+            if return_raw_text_only:
+                raw_text, has_test = _collect_merge_commit_diff_text(ws_str, merge_sha)
+                if raw_text:
+                    return {
+                        "diff_path": None,
+                        "diff_source": "merge-commit",
+                        "has_test_diff": has_test,
+                        "raw_diff_text": raw_text,
+                    }
+            else:
+                assert dest_patch_str is not None
+                written, has_test = _normalize_export_res(
+                    export_merge(ws_str, merge_sha, dest_patch_str)
+                )
+                if written:
+                    return {
+                        "diff_path": dest_patch_str,
+                        "diff_source": "merge-commit",
+                        "has_test_diff": has_test,
+                    }
 
     # Tier 2a: branchless fallback -> reachable transcript commit SHAs
     if valid_repo and ws_str and git_commit_shas:
@@ -763,15 +1000,26 @@ def generate_session_diff(
                     seen_shas.add(clean_sha)
                     unique_shas.append(clean_sha)
         if unique_shas:
-            written, has_test = _normalize_export_res(
-                export_commits(ws_str, unique_shas, dest_patch_str)
-            )
-            if written:
-                return {
-                    "diff_path": dest_patch_str,
-                    "diff_source": "git-commits",
-                    "has_test_diff": has_test,
-                }
+            if return_raw_text_only:
+                raw_text, has_test = _collect_commit_list_diff_text(ws_str, unique_shas)
+                if raw_text:
+                    return {
+                        "diff_path": None,
+                        "diff_source": "git-commits",
+                        "has_test_diff": has_test,
+                        "raw_diff_text": raw_text,
+                    }
+            else:
+                assert dest_patch_str is not None
+                written, has_test = _normalize_export_res(
+                    export_commits(ws_str, unique_shas, dest_patch_str)
+                )
+                if written:
+                    return {
+                        "diff_path": dest_patch_str,
+                        "diff_source": "git-commits",
+                        "has_test_diff": has_test,
+                    }
 
     # Tier 2b: reconstruct deterministically from edit/write tool calls
     raw_calls = list(edit_tool_calls) if edit_tool_calls else []
@@ -808,18 +1056,48 @@ def generate_session_diff(
                 sections.append(rendered)
 
         if sections:
-            patch_content = f"# source: reconstructed-from-transcript\n" + "\n".join(sections) + "\n"
+            patch_content = "# source: reconstructed-from-transcript\n" + "\n".join(sections) + "\n"
             has_test_diff = detect_has_test_diff(patch_content)
-            write_atomic(dest_patch_path, patch_content, fsync_dir=False)
+            if return_raw_text_only:
+                return {
+                    "diff_path": None,
+                    "diff_source": "reconstructed-from-transcript",
+                    "has_test_diff": has_test_diff,
+                    "raw_diff_text": patch_content,
+                }
+            assert dest_patch_path is not None and dest_patch_str is not None
+            write_atomic(dest_patch_path, patch_content, fsync_dir=False, mode=0o600)
             return {
                 "diff_path": dest_patch_str,
                 "diff_source": "reconstructed-from-transcript",
                 "has_test_diff": has_test_diff,
             }
 
+    # Tier 2b-omp: fallback to optional `omp/<stem>/changes.jsonl` checkpoints
+    omp_patch = reconstruct_diff_from_omp_changes(session_dir, ws_str)
+    if omp_patch:
+        has_test_diff = detect_has_test_diff(omp_patch)
+        if return_raw_text_only:
+            return {
+                "diff_path": None,
+                "diff_source": "reconstructed-from-omp-changes",
+                "has_test_diff": has_test_diff,
+                "raw_diff_text": omp_patch,
+            }
+        assert dest_patch_path is not None and dest_patch_str is not None
+        write_atomic(dest_patch_path, omp_patch, fsync_dir=False, mode=0o600)
+        return {
+            "diff_path": dest_patch_str,
+            "diff_source": "reconstructed-from-omp-changes",
+            "has_test_diff": has_test_diff,
+        }
+
     # Tier 2c: pure Q&A / planning / research session -> zero patch file written
-    return {
+    out: Dict[str, Any] = {
         "diff_path": None,
         "diff_source": None,
         "has_test_diff": False,
     }
+    if return_raw_text_only:
+        out["raw_diff_text"] = None
+    return out

@@ -6104,12 +6104,25 @@ def resolve_cross_registry_candidate_paths(
         else _resolve_platodoom_home()
     )
 
+    is_workspace_home = str(eff_env.get("PLATODOOM_HOME_IS_WORKSPACE") or "").strip() == "1"
+    explicit_user_home = str(eff_env.get("PLATODOOM_USER_HOME") or "").strip()
+    extra_user_home: Optional[Path] = None
+    if explicit_user_home:
+        cand_uh = Path(explicit_user_home).expanduser().resolve()
+        if cand_uh != platodoom_home:
+            extra_user_home = cand_uh
+    elif is_workspace_home:
+        home_override = str(eff_env.get("HOME") or "").strip()
+        cand_uh = ((Path(home_override).expanduser() if home_override else Path.home()) / ".platodoom").resolve()
+        if cand_uh != platodoom_home:
+            extra_user_home = cand_uh
+
     project_root = resolve_project_root(repo_dir) if repo_dir is not None else Path.cwd().resolve()
     if repo_dir is None:
         project_root = resolve_project_root(project_root)
 
     # Guard legacy pytest tests that did not isolate PLATODOOM_HOME/HOME from leaking host ~/.platodoom state,
-    # while allowing real CLI/SDK sessions (even inside /tmp scratch workspaces) to discover ~/.platodoom/standby.
+    # while allowing real CLI/SDK sessions (and workspace-scoped runs) to discover both <ws>/.platodoom & ~/.platodoom.
     in_unisolated_pytest = (
         "PYTEST_CURRENT_TEST" in eff_env
         and not has_isolated_home
@@ -6117,9 +6130,21 @@ def resolve_cross_registry_candidate_paths(
     )
     allow_global_platodoom_scan = not in_unisolated_pytest
 
-    candidates: List[Tuple[str, Path]] = []
+    scan_homes: List[Path] = []
     if allow_global_platodoom_scan:
-        candidates.append(("standby", platodoom_home / "standby" / "endpoint.json"))
+        scan_homes.append(platodoom_home)
+    if extra_user_home is not None:
+        in_unisolated_user_pytest = (
+            "PYTEST_CURRENT_TEST" in eff_env
+            and not explicit_user_home
+            and not _is_ephemeral_temp_path(extra_user_home)
+        )
+        if not in_unisolated_user_pytest and extra_user_home not in scan_homes:
+            scan_homes.append(extra_user_home)
+
+    candidates: List[Tuple[str, Path]] = []
+    for sh in scan_homes:
+        candidates.append(("standby", sh / "standby" / "endpoint.json"))
 
     candidates.append(("workspace", project_root / ".sandcastle" / "colab_qwen_endpoint.json"))
     candidates.append(("workspace", project_root / ".sandcastle" / "colab_endpoint.json"))
@@ -6130,10 +6155,10 @@ def resolve_cross_registry_candidate_paths(
             ("daemon_mirror", Path.home() / ".sandcastle" / "daemons" / dir_slug / "colab_qwen_endpoint.json")
         )
 
-    if allow_global_platodoom_scan:
-        sessions_root = platodoom_home / "sessions"
-        has_authoritative_standby = (platodoom_home / "standby" / "endpoint.json").is_file()
-        excluded = str(exclude_session_slug or "").strip()
+    excluded = str(exclude_session_slug or "").strip()
+    for sh in scan_homes:
+        sessions_root = sh / "sessions"
+        has_authoritative_standby = (sh / "standby" / "endpoint.json").is_file()
         if sessions_root.is_dir():
             session_files: List[Tuple[float, Path]] = []
             try:
@@ -6160,14 +6185,25 @@ def resolve_cross_registry_candidate_paths(
                 candidates.append(("session", ep_file))
 
     deduped: List[Tuple[str, Path]] = []
-    seen: set[str] = set()
+    seen_paths: set[str] = set()
+    seen_inodes: set[Tuple[int, int]] = set()
     for source_kind, cand_path in candidates:
+        inode_key: Optional[Tuple[int, int]] = None
         try:
-            key = str(cand_path.resolve()) if cand_path.exists() else str(cand_path)
+            if cand_path.exists():
+                st_info = os.stat(cand_path)
+                inode_key = (st_info.st_dev, st_info.st_ino)
+                key = str(cand_path.resolve())
+            else:
+                key = str(cand_path)
         except OSError:
             key = str(cand_path)
-        if key not in seen:
-            seen.add(key)
+        if inode_key is not None and inode_key in seen_inodes:
+            continue
+        if key not in seen_paths:
+            seen_paths.add(key)
+            if inode_key is not None:
+                seen_inodes.add(inode_key)
             deduped.append((source_kind, cand_path))
     return deduped
 
@@ -6390,14 +6426,20 @@ def discover_warm_colab_endpoints(
             "probed_count": 0,
             "incompatible_live_endpoints": [],
             "leased_other_endpoints": [],
+            "mismatched_live_endpoints": [],
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
 
     ordered_candidates = sorted(by_url.values(), key=lambda c: c["_priority_key"])[:8]
+    is_active_model_wildcard = (
+        not stack_models
+        and isinstance(target_model, str)
+        and target_model.strip().lower() in ("active", "selected")
+    )
     expected_probe_target: Any = (
         [str(m.get("alias")) for m in stack_models if isinstance(m, dict) and m.get("alias")]
         if stack_models
-        else target_model
+        else (None if is_active_model_wildcard else target_model)
     )
     bounded_timeout = min(max(float(probe_timeout_sec), 0.2), 3.5)
 
@@ -6483,6 +6525,7 @@ def discover_warm_colab_endpoints(
                     "probed_count": len(ordered_candidates),
                     "incompatible_live_endpoints": [],
                     "leased_other_endpoints": [],
+                    "mismatched_live_endpoints": [],
                     "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                 }
 
@@ -6499,6 +6542,7 @@ def discover_warm_colab_endpoints(
     compatible_switches: List[Tuple[Tuple[float, Any], Dict[str, Any], Dict[str, Any], Dict[str, Any]]] = []
     incompatible_live: List[Dict[str, Any]] = []
     leased_other_endpoints: List[Dict[str, Any]] = []
+    mismatched_live_endpoints: List[Dict[str, Any]] = []
 
     if mismatch_hits:
         from platodoom.catalog import verify_stack_vram_compatibility, verify_vram_compatibility
@@ -6529,6 +6573,19 @@ def discover_warm_colab_endpoints(
             cand_tier, cand_vram = _extract_candidate_hardware_info(cand, health_meta)
 
             other_leases = lease_info.get("other_active_leases") or []
+            mismatch_summary = {
+                "endpoint_url": cand["endpoint_url"],
+                "gpu_tier": cand_tier,
+                "vram_total_gb": cand_vram,
+                "resident_models": list(pr.get("models") or []),
+                "owner_session_slug": (
+                    lease_info.get("owner_session_slug")
+                    or cand.get("owner_session_slug")
+                    or cand.get("session_slug")
+                ),
+                "active_leases": other_leases,
+            }
+            mismatched_live_endpoints.append(mismatch_summary)
             if (len(other_leases) > 0 or lease_info.get("corrupt")) and not allow_leased_switch:
                 leased_entry = {
                     "endpoint_url": cand["endpoint_url"],
@@ -6617,6 +6674,7 @@ def discover_warm_colab_endpoints(
             "probed_count": len(ordered_candidates),
             "incompatible_live_endpoints": incompatible_live,
             "leased_other_endpoints": leased_other_endpoints,
+            "mismatched_live_endpoints": mismatched_live_endpoints,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
 
@@ -6628,6 +6686,7 @@ def discover_warm_colab_endpoints(
         "probed_count": len(ordered_candidates),
         "incompatible_live_endpoints": incompatible_live,
         "leased_other_endpoints": leased_other_endpoints,
+        "mismatched_live_endpoints": mismatched_live_endpoints,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }
 
@@ -7095,7 +7154,9 @@ def ensure_colab_serving_endpoint(
             existing_was_unreachable = True
             existing = None
         else:
-            tok = effective_bearer or existing.get("bearer_token") or existing.get("auth_token")
+            # Prefer the discovered record's platodoom-managed bearer_token so a freshly generated
+            # random token from a borrowing session never overwrites the warm server's auth token.
+            tok = existing.get("bearer_token") or existing.get("auth_token") or effective_bearer
             probe = probe_colab_qwen_endpoint(
                 cand_url,
                 api_key=str(tok) if tok else None,
@@ -7104,6 +7165,21 @@ def ensure_colab_serving_endpoint(
                 timeout_sec=min(timeout_sec, 5.0),
                 verify_inference=verify_inference,
             )
+            if (
+                not probe.get("online")
+                and (probe.get("auth_error") or probe.get("unauthorized"))
+                and effective_bearer
+                and str(effective_bearer) != str(tok)
+            ):
+                tok = effective_bearer
+                probe = probe_colab_qwen_endpoint(
+                    cand_url,
+                    api_key=str(tok),
+                    bearer_token=str(tok),
+                    expected_model=probe_expected_model,
+                    timeout_sec=min(timeout_sec, 5.0),
+                    verify_inference=verify_inference,
+                )
             daemon_ok = (not verify_daemon_liveness) or (existing.get("source") == "env") or is_endpoint_daemon_verified(
                 existing, project_root, session_slug=session_slug
             )
@@ -7225,6 +7301,7 @@ def ensure_colab_serving_endpoint(
         warm_cand = warm_res.get("candidate")
         warm_probe = warm_res.get("probe") or {}
         leased_others = warm_res.get("leased_other_endpoints") or []
+        mismatched_live = warm_res.get("mismatched_live_endpoints") or []
         if leased_others and warm_match == "none":
             first_l = leased_others[0]
             l_models = ", ".join(first_l.get("resident_models") or ["unknown"])
@@ -7234,8 +7311,19 @@ def ensure_colab_serving_endpoint(
             ) or str(first_l.get("owner_session_slug") or "active session")
             print(
                 f"[platodoom] Existing warm GPU ({l_models} on {first_l.get('gpu_tier') or 'GPU'}) is actively leased "
-                f"by {l_holders}; leaving it untouched and provisioning an isolated GPU for '{target_model}'.",
+                f"by {l_holders}; leaving it untouched (requested '{target_model}').",
                 file=sys.stderr,
+            )
+            if not auto_provision:
+                unattended_rejection_reason = (
+                    f"Warm endpoint {first_l.get('endpoint_url')} is actively serving {first_l.get('resident_models')} "
+                    f"instead of requested '{target_model}' (leased by {l_holders}; refusing to switch or hijack)."
+                )
+        elif mismatched_live and warm_match == "none" and not auto_provision:
+            first_m = mismatched_live[0]
+            unattended_rejection_reason = (
+                f"Warm endpoint {first_m.get('endpoint_url')} is currently serving {first_m.get('resident_models')} "
+                f"instead of requested '{target_model}' (refusing to switch in warm-only mode)."
             )
 
         if warm_match == "exact_model_loaded" and isinstance(warm_cand, dict) and warm_cand.get("endpoint_url"):
@@ -7303,7 +7391,13 @@ def ensure_colab_serving_endpoint(
                 _maybe_sync_standby_small_endpoint(adopted_rec, project_root=project_root, force_sync=sync_standby)
                 return adopted_rec
 
-        if warm_match == "compatible_warm_switch" and isinstance(warm_cand, dict) and warm_cand.get("endpoint_url"):
+        if warm_match == "compatible_warm_switch" and isinstance(warm_cand, dict) and warm_cand.get("endpoint_url") and not auto_provision and not force_switch:
+            served_m = list(warm_probe.get("models") or warm_cand.get("resident_models") or [])
+            unattended_rejection_reason = (
+                f"Warm endpoint {warm_cand.get('endpoint_url')} is currently serving {served_m} "
+                f"instead of requested '{target_model}' (warm-only / auto-provisioning disabled; refusing to switch or hijack)."
+            )
+        elif warm_match == "compatible_warm_switch" and isinstance(warm_cand, dict) and warm_cand.get("endpoint_url"):
             adopted_url = str(warm_cand["endpoint_url"])
             adopted_tok = resolve_serving_bearer_token(record=warm_cand)
             eff_adopted_tok = adopted_tok if adopted_tok != "EMPTY" else effective_bearer
@@ -7480,7 +7574,10 @@ def ensure_colab_serving_endpoint(
                 )
 
     if not auto_provision:
-        default_msg = f"No healthy Colab GPU endpoint is active for '{target_model}'."
+        default_msg = (
+            f"No healthy Colab GPU endpoint is active for '{target_model}' "
+            f"(warm-only / auto-provisioning disabled; 0 notebooks booted)."
+        )
         reason_msg = unattended_rejection_reason or default_msg
         mark_endpoint_offline(
             repo_dir=project_root,

@@ -212,21 +212,32 @@ _SECRET_EXTENSIONS = {
 }
 
 _ENV_SECRET_LINE_RE = re.compile(
-    r"(?i)^((?:[^\n:]*:\d+:)?\s*(?:export\s+)?[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|PRIVATE|AUTH|BEARER|COOKIE)[A-Z0-9_]*\s*=\s*)(.+)$"
+    r"(?i)^([+-]?(?:[^\n:]*:\d+:)?\s*(?:export\s+)?[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|PRIVATE|AUTH|BEARER|COOKIE)[A-Z0-9_]*\s*=\s*)(.+)$"
+)
+
+_YAML_SECRET_KV_RE = re.compile(
+    r"(?i)^([+-]?\s*([A-Za-z0-9_.-]*(?:password|passwd|secret|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|bearer[_-]?token|auth[_-]?token|tunnel[_-]?token|hf[_-]?token|gh[_-]?token|github[_-]?token|private[_-]?key|client[_-]?secret|webhook[_-]?secret))\s*:\s*)(?![|>])([^\s\"'#][^#\r\n]*)$"
+)
+
+_TELEGRAM_BOT_API_URL_RE = re.compile(
+    r"(/bot)([0-9]{6,14}:[A-Za-z0-9_-]{16,})",
+    re.IGNORECASE,
 )
 
 _INLINE_TOKEN_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(r"sk-plato-[0-9a-fA-F]{12,64}"),
-    re.compile(r"sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}"),
-    re.compile(r"hf_[A-Za-z0-9]{16,}"),
-    re.compile(r"gh[pousr]_[A-Za-z0-9]{16,}"),
-    re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
-    re.compile(r"AIza[0-9A-Za-z_-]{20,}"),
-    re.compile(r"ya29\.[0-9A-Za-z_-]{16,}"),
-    re.compile(r"xox[baprs]-[0-9A-Za-z-]{10,}"),
+    re.compile(r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}"),
+    re.compile(r"\bhf_[A-Za-z0-9]{16,}"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{16,}"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{20,}"),
+    re.compile(r"\bya29\.[0-9A-Za-z_-]{16,}"),
+    re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
     re.compile(r"\b2[A-Za-z0-9]{18,}_[A-Za-z0-9]{16,}\b"),
-    re.compile(r"(?i)\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{16,}"),
+    re.compile(r"\b[0-9]{8,12}:AA[A-Za-z0-9_-]{30,}\b"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b"),
+    re.compile(r"(?i)\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{12,}"),
 )
 
 _PEM_PRIVATE_KEY_RE = re.compile(
@@ -240,7 +251,7 @@ _DB_CREDENTIAL_URI_RE = re.compile(
 )
 
 _URL_QUERY_SECRET_RE = re.compile(
-    r"([?&](?:api[_-]?key|apikey|key|token|access[_-]?token|auth[_-]?token|secret|password|passwd|pwd|client[_-]?secret)=)([^&\s\"'<>#;)]{8,})",
+    r"([?&](?:api[_-]?key|apikey|key|token|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|secret|password|passwd|pwd|client[_-]?secret|sig|signature|credential)=)([^&\s\"'<>#;)]{8,})",
     re.IGNORECASE,
 )
 
@@ -249,16 +260,16 @@ _CLI_AUTH_FLAG_RE = re.compile(
 )
 
 _HEADER_SECRET_RE = re.compile(
-    r"(?i)(\b(?:x-api-key|x-auth-token|api-key)\s*[:=]\s*['\"]?)([A-Za-z0-9._~+/=-]{8,})",
+    r"(?i)(\b(?:x-api-key|x-auth-token|api-key|proxy-authorization)\s*[:=]\s*['\"]?)([A-Za-z0-9._~+/=-]{8,})",
 )
 
 _JSON_SECRET_KV_RE = re.compile(
-    r"([\"']([A-Za-z0-9_.-]*(?:password|passwd|secret|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|bearer[_-]?token|auth[_-]?token|tunnel[_-]?token|hf[_-]?token|gh[_-]?token|github[_-]?token|private[_-]?key|client[_-]?secret|shodan[_-]?key|authorization|x-api-key))[\"']\s*:\s*[\"'])([^\"'\r\n]{4,})([\"'])",
+    r"([\"']([A-Za-z0-9_.-]*(?:password|passwd|secret|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|bearer[_-]?token|auth[_-]?token|tunnel[_-]?token|hf[_-]?token|gh[_-]?token|github[_-]?token|private[_-]?key|client[_-]?secret|shodan[_-]?key|authorization|x-api-key|webhook[_-]?secret))[\"']\s*:\s*[\"'])([^\"'\r\n]{4,})([\"'])",
     re.IGNORECASE,
 )
 
 _INLINE_ENV_SECRET_ASSIGN_RE = re.compile(
-    r"(\b([A-Z][A-Z0-9_]*(?:API_KEY|ACCESS_KEY|SECRET_KEY|PRIVATE_KEY|AUTH_TOKEN|BEARER_TOKEN|ACCESS_TOKEN|REFRESH_TOKEN|API_TOKEN|SERVING_TOKEN|TUNNEL_TOKEN|HF_TOKEN|GH_TOKEN|GITHUB_TOKEN|SHODAN_KEY|PASSWORD|PASSWD|SECRET|CREDENTIAL)[A-Z0-9_]*)\s*=\s*['\"]?)([^\s'\"`;|&<>)\]}]+)",
+    r"(\b([A-Z][A-Z0-9_]*(?:API_KEY|ACCESS_KEY|SECRET_KEY|PRIVATE_KEY|AUTH_TOKEN|BEARER_TOKEN|ACCESS_TOKEN|REFRESH_TOKEN|API_TOKEN|SERVING_TOKEN|TUNNEL_TOKEN|HF_TOKEN|GH_TOKEN|GITHUB_TOKEN|SHODAN_KEY|BOT_TOKEN|PASSWORD|PASSWD|SECRET|CREDENTIAL)[A-Z0-9_]*)\s*=\s*['\"]?)([^\s'\"`;|&<>)\]}]+)",
 )
 
 _PROSE_SECRET_RE = re.compile(
@@ -283,7 +294,9 @@ _SAFE_SECRET_SENTINELS: frozenset[str] = frozenset(
         "set",
         "unset",
         "empty",
+        "[redacted]",
         "[redacted_secret]",
+        "[redacted_pem_key]",
         "<redacted_secret>",
         "[scrubbed]",
         "redacted",
@@ -386,26 +399,59 @@ _SAFE_SECRET_KEY_SUFFIXES: Tuple[str, ...] = (
     "_source",
     "_pattern",
     "_patterns",
+    "_placeholder",
+    "_redactions",
 )
+
+
+class SecretRedactionError(ValueError):
+    """Fail-fast error raised when a high-confidence secret signature survives redaction.
+
+    Invariant: NEVER embeds, logs, or echoes any substring of the matched secret value.
+    Subclasses `ValueError` to preserve backward compatibility with existing callers/tests.
+    """
+
+    def __init__(
+        self,
+        *,
+        artifact_label: str = "artifact",
+        pattern_label: str = "unknown",
+        offset: int = 0,
+    ) -> None:
+        self.artifact_label = str(artifact_label or "artifact")
+        self.pattern_label = str(pattern_label or "unknown")
+        self.offset = int(offset)
+        self.error_code = "SECRET_REDACTION_BREACH"
+        super().__init__(
+            f"Fail-fast secret redaction breach in {self.artifact_label}: "
+            f"detected unredacted '{self.pattern_label}' signature at offset {self.offset}"
+        )
+
 
 _UNREDACTED_SECRET_CANARY_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("sk_plato_token", re.compile(r"sk-plato-[0-9a-fA-F]{12,64}")),
-    ("sk_api_token", re.compile(r"sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}")),
-    ("hf_token", re.compile(r"hf_[A-Za-z0-9]{16,}")),
-    ("github_token", re.compile(r"(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,})")),
-    ("google_api_key", re.compile(r"AIza[0-9A-Za-z_-]{20,}")),
-    ("google_oauth_token", re.compile(r"ya29\.[0-9A-Za-z_-]{16,}")),
-    ("slack_token", re.compile(r"xox[baprs]-[0-9A-Za-z-]{10,}")),
+    ("sk_api_token", re.compile(r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}")),
+    ("hf_token", re.compile(r"\bhf_[A-Za-z0-9]{16,}")),
+    ("github_token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,})")),
+    ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{20,}")),
+    ("google_oauth_token", re.compile(r"\bya29\.[0-9A-Za-z_-]{16,}")),
+    ("slack_token", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}")),
     ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("ngrok_token", re.compile(r"\b2[A-Za-z0-9]{18,}_[A-Za-z0-9]{16,}\b")),
     ("pem_private_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("telegram_bot_url", re.compile(r"/bot[0-9]{6,14}:(?!\[REDACTED)[A-Za-z0-9_-]{16,}", re.IGNORECASE)),
+    ("telegram_bot_token", re.compile(r"\b[0-9]{8,12}:AA[A-Za-z0-9_-]{30,}\b")),
+    ("jwt_token", re.compile(r"\beyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b")),
     (
         "bearer_header",
-        re.compile(r"(?i)\b(?:Bearer|Basic)\s+(?!\[REDACTED_SECRET\]|<REDACTED_SECRET>|\[SCRUBBED\])[A-Za-z0-9._~+/=-]{16,}"),
+        re.compile(
+            r"(?i)\b(?:Bearer|Basic)\s+(?!\[REDACTED(?:_SECRET)?\]|<REDACTED_SECRET>|\[SCRUBBED\])[A-Za-z0-9._~+/=-]{16,}"
+        ),
     ),
     (
         "db_credential_uri",
         re.compile(
-            r"\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis(?:s)?|neo4j(?:\+s(?:sc)?)?|bolt(?:\+s(?:sc)?)?|amqps?)://[^/\s:@\"'<>]*:(?!\[REDACTED_SECRET\]|<REDACTED_SECRET>|\[SCRUBBED\])[^/\s@\"'<>]+@",
+            r"\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis(?:s)?|neo4j(?:\+s(?:sc)?)?|bolt(?:\+s(?:sc)?)?|amqps?|https?)://[^/\s:@\"'<>]*:(?!\[REDACTED(?:_SECRET)?\]|<REDACTED_SECRET>|\[SCRUBBED\])[^/\s@\"'<>]+@",
             re.IGNORECASE,
         ),
     ),
@@ -712,7 +758,7 @@ def _is_safe_sentinel_value(raw_val: str) -> bool:
         return True
     if cleaned.startswith(("$", "${", "{{", "[REDACTED", "<REDACTED")):
         return True
-    if "[REDACTED_SECRET]" in cleaned or "<REDACTED_SECRET>" in cleaned:
+    if "[REDACTED_SECRET]" in cleaned or "<REDACTED_SECRET>" in cleaned or "[REDACTED]" in cleaned:
         return True
     return False
 
@@ -834,6 +880,28 @@ def redact_secrets_strict(
                     _record_secret_literal(raw_val, collect_literals)
                     body = f"{prefix}{placeholder}"
                     matched_full_env = True
+            else:
+                m_yaml = _YAML_SECRET_KV_RE.match(body)
+                if m_yaml:
+                    prefix = m_yaml.group(1)
+                    key_name = m_yaml.group(2)
+                    raw_val = m_yaml.group(3).strip()
+                    has_entropy = (
+                        any(ch.isdigit() for ch in raw_val)
+                        or (any(ch.islower() for ch in raw_val) and any(ch.isupper() for ch in raw_val))
+                        or any(ch in "_-+=/." for ch in raw_val)
+                    )
+                    if (
+                        not _is_safe_secret_key_name(key_name)
+                        and not _is_safe_sentinel_value(raw_val)
+                        and not raw_val.startswith(("{", "["))
+                        and len(raw_val) >= 6
+                        and has_entropy
+                    ):
+                        count += 1
+                        _record_secret_literal(raw_val, collect_literals)
+                        body = f"{prefix}{placeholder}"
+                        matched_full_env = True
 
         if not matched_full_env:
             def _repl_inline_env(m: re.Match[str]) -> str:
@@ -895,18 +963,32 @@ def redact_secrets_strict(
 
     out = _PROSE_SECRET_RE.sub(_repl_prose, out)
 
-    # 8. High-confidence typed inline tokens & Bearer/Basic headers
+    # 8. High-confidence typed inline tokens, Telegram bot URLs, JWTs & Bearer/Basic headers
+    def _repl_telegram(m: re.Match[str]) -> str:
+        nonlocal count
+        tok = m.group(2)
+        if _is_safe_sentinel_value(tok):
+            return m.group(0)
+        count += 1
+        _record_secret_literal(tok, collect_literals)
+        return f"{m.group(1)}{placeholder}"
+
+    out = _TELEGRAM_BOT_API_URL_RE.sub(_repl_telegram, out)
+
     for tok_re in _INLINE_TOKEN_PATTERNS:
         def _repl_tok(m: re.Match[str]) -> str:
             nonlocal count
             raw_tok = m.group(0)
-            if placeholder in raw_tok or "<REDACTED_SECRET>" in raw_tok or "[REDACTED_SECRET]" in raw_tok:
+            if placeholder in raw_tok or "<REDACTED" in raw_tok or "[REDACTED" in raw_tok:
                 return raw_tok
-            count += 1
             parts = raw_tok.split(None, 1)
             if len(parts) == 2 and parts[0].lower() in ("bearer", "basic"):
+                if _is_safe_sentinel_value(parts[1]):
+                    return raw_tok
+                count += 1
                 _record_secret_literal(parts[1], collect_literals)
                 return f"{parts[0]} {placeholder}"
+            count += 1
             _record_secret_literal(raw_tok, collect_literals)
             return placeholder
 
@@ -915,15 +997,17 @@ def redact_secrets_strict(
     return out, count
 
 
-def assert_no_unredacted_secrets(text: str) -> None:
-    """Fail-fast post-redaction canary check raising ValueError if any high-confidence secret survived."""
+def assert_no_unredacted_secrets(text: str, artifact_label: str = "artifact") -> None:
+    """Fail-fast post-redaction canary check raising SecretRedactionError (ValueError) if any high-confidence secret survived."""
     if not isinstance(text, str) or not text:
         return
     for label, pattern in _UNREDACTED_SECRET_CANARY_PATTERNS:
         m = pattern.search(text)
         if m:
-            raise ValueError(
-                f"Fail-fast secret redaction breach: detected unredacted '{label}' signature at offset {m.start()}"
+            raise SecretRedactionError(
+                artifact_label=artifact_label,
+                pattern_label=label,
+                offset=m.start(),
             )
 
 

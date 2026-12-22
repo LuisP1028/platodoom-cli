@@ -13,9 +13,27 @@ import re
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 from platodoom.config import get_user_config_value
+
+DEFAULT_MODEL_ALIAS = "active"
+VALID_FAILOVER_POLICIES = frozenset({"fail-fast", "queue", "fallback-agy"})
+BUNDLED_PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
+
+SCORER_BUDGET_DEFAULTS = MappingProxyType(
+    {
+        "BYTES_PER_TOKEN": 3.2,
+        "COMBINED_OUTPUT_RESERVE_TOKENS": 4096,
+        "SINGLE_OUTPUT_RESERVE_TOKENS": 1536,
+        "MAX_OUTPUT_RESERVE_FRACTION": 0.15,
+        "TOOL_LANE_OVERHEAD_TOKENS": 2000,
+        "API_LANE_OVERHEAD_TOKENS": 512,
+        "DEFAULT_COLAB_CONTEXT_WINDOW": 32768,
+        "DEFAULT_AGY_CONTEXT_WINDOW": 200000,
+    }
+)
 
 SINGLE_CHAT_SCORER_MODEL = "gemini-4-hydrogen-high"
 API_FALLBACK_AGY_MODEL = "gemini-4-hydrogen-low"
@@ -57,6 +75,15 @@ class RsiPaths:
     gh_bin: str
     skills_slug: str
     mycastle_slug: str
+    unreviewed_failures_path: Path = Path(".")
+    unreviewed_failures_lock_path: Path = Path(".")
+    resume_queue_path: Path = Path(".")
+    resume_queue_lock_path: Path = Path(".")
+    afk_status_path: Path = Path(".")
+    afk_lock_path: Path = Path(".")
+    prompts_dir: Path = BUNDLED_PROMPTS_DIR
+    platodoom_skills_dir: Path = Path(".")
+    platodoom_user_home: Path = Path(".")
 
 
 @dataclass(frozen=True)
@@ -390,23 +417,73 @@ def _resolve_default_mycastle_repo(home: Path) -> Path:
     return (home / "myCastle").resolve()
 
 
+def _resolve_platodoom_user_home_for_env(env_map: Mapping[str, str], home: Path) -> Path:
+    """Resolves user-global `~/.platodoom` honoring `env_map['HOME']`, `PLATODOOM_CONFIG_DIR`,
+    `PLATODOOM_USER_HOME`, and non-workspace `PLATODOOM_HOME`."""
+    explicit_cfg = _clean_opt_str(env_map.get("PLATODOOM_CONFIG_DIR"))
+    if explicit_cfg:
+        return Path(explicit_cfg).expanduser().resolve()
+
+    explicit_home = _clean_opt_str(env_map.get("PLATODOOM_HOME"))
+    is_ws_default = str(env_map.get("PLATODOOM_HOME_IS_WORKSPACE") or "").strip() == "1"
+    ws_home_raw = _clean_opt_str(env_map.get("PLATODOOM_WORKSPACE_HOME"))
+    if explicit_home:
+        home_path = Path(explicit_home).expanduser().resolve()
+        ws_matches = False
+        if is_ws_default:
+            if not ws_home_raw:
+                ws_matches = True
+            else:
+                try:
+                    ws_matches = home_path == Path(ws_home_raw).expanduser().resolve()
+                except OSError:
+                    ws_matches = True
+        if not ws_matches:
+            return home_path
+
+    user_home_override = _clean_opt_str(env_map.get("PLATODOOM_USER_HOME"))
+    if user_home_override:
+        return Path(user_home_override).expanduser().resolve()
+
+    return (home / ".platodoom").resolve()
+
+
 def resolve_rsi_paths(env: Optional[Mapping[str, str]] = None) -> RsiPaths:
-    """Resolves all `~/.rsi/` and companion repository paths deterministically and user-agnostically."""
+    """Resolves standalone `~/.platodoom/rsi/` (isolated from `~/.rsi/`) and optional companion paths."""
     env_map: Mapping[str, str] = os.environ if env is None else env
     env_dict = dict(env_map) if env is not None else None
 
     home_override = _clean_opt_str(env_map.get("HOME"))
     home = Path(home_override).expanduser() if home_override else Path.home()
 
+    platodoom_user_home = _resolve_platodoom_user_home_for_env(env_map, home)
+    explicit_platodoom_skills = _clean_opt_str(env_map.get("PLATODOOM_SKILLS_DIR"))
+    platodoom_skills_dir = (
+        Path(explicit_platodoom_skills).expanduser().resolve()
+        if explicit_platodoom_skills
+        else (platodoom_user_home / "skills").resolve()
+    )
+
     cfg_home = _clean_opt_str(get_user_config_value("rsi.home", env=env_dict))
     cfg_mycastle = _clean_opt_str(get_user_config_value("rsi.mycastle_repo", env=env_dict))
     cfg_skills = _clean_opt_str(get_user_config_value("rsi.skills_repo", env=env_dict))
 
-    raw_rsi_home = _clean_opt_str(env_map.get("RSI_HOME")) or cfg_home
+    raw_rsi_home = (
+        _clean_opt_str(env_map.get("PLATODOOM_RSI_HOME"))
+        or _clean_opt_str(env_map.get("RSI_HOME"))
+        or cfg_home
+    )
     rsi_home = (
         Path(raw_rsi_home).expanduser().resolve()
         if raw_rsi_home
-        else (home / ".rsi").resolve()
+        else (platodoom_user_home / "rsi").resolve()
+    )
+
+    raw_prompts_dir = _clean_opt_str(env_map.get("PLATODOOM_RSI_PROMPTS_DIR"))
+    prompts_dir = (
+        Path(raw_prompts_dir).expanduser().resolve()
+        if raw_prompts_dir
+        else BUNDLED_PROMPTS_DIR.resolve()
     )
 
     raw_mycastle = _clean_opt_str(env_map.get("RSI_MYCASTLE_REPO")) or cfg_mycastle
@@ -478,7 +555,47 @@ def resolve_rsi_paths(env: Optional[Mapping[str, str]] = None) -> RsiPaths:
         gh_bin=gh_bin,
         skills_slug=skills_slug,
         mycastle_slug=mycastle_slug,
+        unreviewed_failures_path=state_dir / "unreviewed-failures.json",
+        unreviewed_failures_lock_path=state_dir / ".unreviewed-failures.lock",
+        resume_queue_path=state_dir / "resume-queue.json",
+        resume_queue_lock_path=state_dir / ".resume-queue.lock",
+        afk_status_path=state_dir / "afk-status.json",
+        afk_lock_path=state_dir / ".afk.lock",
+        prompts_dir=prompts_dir,
+        platodoom_skills_dir=platodoom_skills_dir,
+        platodoom_user_home=platodoom_user_home,
     )
+
+
+def resolve_prompt_asset_path(
+    rel_path: str,
+    paths: Optional[RsiPaths] = None,
+) -> Path:
+    """Resolves a prompt asset prioritizing bundled `platodoom/rsi/prompts/` (zero myCastle dependency).
+
+    Supports both direct paths (`scorers/<name>.md`, `self-improvement-agent.md`) and legacy
+    `rsi/self-improvement-agent.md` aliases, falling back to `paths.mycastle_repo` only if
+    the bundled asset is absent.
+    """
+    resolved = paths or resolve_rsi_paths()
+    clean_rel = str(rel_path or "").strip().lstrip("/")
+    prompts_dir = getattr(resolved, "prompts_dir", BUNDLED_PROMPTS_DIR)
+
+    candidates = [prompts_dir / clean_rel]
+    if clean_rel.startswith("rsi/"):
+        candidates.append(prompts_dir / clean_rel[len("rsi/"):])
+    candidates.append(BUNDLED_PROMPTS_DIR / clean_rel)
+    if clean_rel.startswith("rsi/"):
+        candidates.append(BUNDLED_PROMPTS_DIR / clean_rel[len("rsi/"):])
+    candidates.append(resolved.mycastle_repo / clean_rel)
+
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return cand
+        except OSError:
+            continue
+    return candidates[0]
 
 
 def resolve_rsi_repos(
@@ -612,6 +729,32 @@ def is_allowed_worktree_rel_path(repo_key: str, rel_path: str) -> Tuple[bool, st
     clean = posixpath.normpath(rel_path.replace("\\", "/"))
     if clean in (".", "..") or clean.startswith("../") or "/../" in clean:
         return (False, f"Path escapes repository root: {rel_path}")
+
+    if repo_key in ("platodoomSkills", "platodoom_skills", "platodoom-skills"):
+        lower = clean.lower()
+        if lower == "anatomy" or lower.startswith("anatomy/") or "/anatomy/" in lower:
+            return (False, f"Forbidden third-party skill directory: {clean}")
+        if not lower.endswith(".md"):
+            return (False, f"Disallowed non-markdown file in platodoomSkills: {clean}")
+        return (True, "")
+
+    if repo_key in ("platodoomCli", "platodoom_cli", "platodoom-cli"):
+        lower = clean.lower()
+        if not lower.endswith(".md"):
+            return (False, f"Disallowed non-markdown file in platodoomCli: {clean}")
+        if lower.startswith("platodoom/rsi/prompts/scorers/"):
+            return (False, f"Scorer rubrics are strictly read-only: {clean}")
+        if (
+            lower.startswith("docs/prompts/")
+            or lower.startswith("docs/skills/")
+            or lower.startswith("proposals/")
+        ):
+            return (True, "")
+        return (
+            False,
+            "Disallowed path in platodoomCli (only docs/prompts/**/*.md, docs/skills/**/*.md, "
+            f"and proposals/**/*.md are permitted): {clean}",
+        )
 
     if repo_key in ("agySkills", "agy_skills", "agy-skills"):
         lower = clean.lower()

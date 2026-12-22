@@ -129,11 +129,21 @@ def _get_repo_sha_and_dirty(repo_path: Path | str) -> Dict[str, Any]:
     }
 
 
+def _get_repo_sha_and_dirty_optional(repo_path: Path | str) -> Dict[str, Any]:
+    path_obj = Path(repo_path)
+    if not file_exists(path_obj) or not file_exists(path_obj / ".git"):
+        return {"sha": "unavailable", "dirty": False}
+    try:
+        return _get_repo_sha_and_dirty(path_obj)
+    except Exception:
+        return {"sha": "unavailable", "dirty": False}
+
+
 def get_harness_versions(
     paths: Optional[RsiPaths] = None,
     repos: Optional[RsiRepos] = None,
 ) -> Dict[str, Any]:
-    """Reads live git HEAD SHA and dirty state for agy-skills and myCastle in parallel."""
+    """Reads live git HEAD SHA and dirty state for platodoom-cli (and optional agy-skills / myCastle) in parallel."""
     eff_paths = paths if paths is not None else resolve_rsi_paths()
     if repos is not None:
         skills_path = repos.agy_skills.local_path
@@ -141,14 +151,19 @@ def get_harness_versions(
     else:
         skills_path = eff_paths.skills_repo
         mycastle_path = eff_paths.mycastle_repo
+    platodoom_root = Path(__file__).resolve().parents[2]
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        skills_fut = pool.submit(_get_repo_sha_and_dirty, skills_path)
-        castle_fut = pool.submit(_get_repo_sha_and_dirty, mycastle_path)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        skills_fut = pool.submit(_get_repo_sha_and_dirty_optional, skills_path)
+        castle_fut = pool.submit(_get_repo_sha_and_dirty_optional, mycastle_path)
+        plato_fut = pool.submit(_get_repo_sha_and_dirty_optional, platodoom_root)
         skills = skills_fut.result()
         castle = castle_fut.result()
+        plato = plato_fut.result()
 
     return {
+        "platodoom_cli_sha": plato["sha"],
+        "platodoom_cli_dirty": plato["dirty"],
         "agy_skills_sha": skills["sha"],
         "agy_skills_dirty": skills["dirty"],
         "mycastle_sha": castle["sha"],

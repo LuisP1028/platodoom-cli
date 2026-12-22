@@ -83,9 +83,9 @@ def test_config_user_agnostic_and_no_hardcoded_user_paths(tmp_path: Path) -> Non
         "RSI_MYCASTLE_REPO": "/tmp/custom-rsi-user/nonexistent-myCastle",
     }
     paths = rsi_config.resolve_rsi_paths(env=env)
-    assert paths.rsi_home == Path("/tmp/custom-rsi-user/.rsi").resolve()
+    assert paths.rsi_home == Path("/tmp/custom-rsi-user/.platodoom/rsi").resolve()
     assert paths.skills_repo == Path("/tmp/custom-rsi-user/.gemini/agy-skills").resolve()
-    assert paths.watermark_lock_path == Path("/tmp/custom-rsi-user/.rsi/state/.watermark.lock").resolve()
+    assert paths.watermark_lock_path == Path("/tmp/custom-rsi-user/.platodoom/rsi/state/.watermark.lock").resolve()
     assert paths.skills_slug == ""
     assert paths.mycastle_slug == ""
 
@@ -325,8 +325,20 @@ def test_qwen_coalesce_lossless_streaming(tmp_path: Path) -> None:
 
     records = [json.loads(ln) for ln in dest.read_text(encoding="utf-8").splitlines()]
     assert records[0]["type"] == "sandcastle_header"
-    assert records[1] == {"step_range": "1-2", "type": "thought", "text": "Plan step 1"}
-    assert records[2] == {"step_range": "3-4", "type": "text", "text": "Hello world"}
+    assert records[1] == {
+        "step_range": "1-2",
+        "type": "thought",
+        "text": "Plan step 1",
+        "source_line_start": 7,
+        "source_line_end": 9,
+    }
+    assert records[2] == {
+        "step_range": "3-4",
+        "type": "text",
+        "text": "Hello world",
+        "source_line_start": 11,
+        "source_line_end": 12,
+    }
     assert records[3]["step_update"]["tool_name"] == "read_file"
     assert records[4]["step_update"]["tool_name"] == "edit_file"
     assert records[5]["step_update"]["tool_name"] == "bash"

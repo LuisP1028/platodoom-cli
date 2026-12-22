@@ -167,6 +167,8 @@ def coalesce_qwen_log(
     pending_kind: Optional[str] = None
     pending_start_step = 0
     pending_end_step = 0
+    pending_line_start = 0
+    pending_line_end = 0
     pending_chunks: List[str] = []
     pending_tool_echo_names: List[str] = []
 
@@ -248,15 +250,19 @@ def coalesce_qwen_log(
                 )
 
             def _flush_pending_block() -> None:
-                nonlocal pending_kind, pending_start_step, pending_end_step
+                nonlocal pending_kind, pending_start_step, pending_end_step, pending_line_start, pending_line_end
                 if pending_kind is None:
                     return
                 step_range = f"{pending_start_step}-{pending_end_step}"
                 text = "".join(pending_chunks)
                 kind = pending_kind
+                ls = pending_line_start
+                le = pending_line_end
                 pending_kind = None
                 pending_start_step = 0
                 pending_end_step = 0
+                pending_line_start = 0
+                pending_line_end = 0
                 pending_chunks.clear()
                 _write_json_line(
                     json.dumps(
@@ -264,12 +270,14 @@ def coalesce_qwen_log(
                             "step_range": step_range,
                             "type": kind,
                             "text": text,
+                            "source_line_start": ls,
+                            "source_line_end": le,
                         },
                         ensure_ascii=False,
                     )
                 )
 
-            for _line_no, line in stream_lines(raw_str):
+            for line_no, line in stream_lines(raw_str):
                 if in_header:
                     run_match = _RUN_STARTED_RE.match(line)
                     if run_match:
@@ -340,8 +348,11 @@ def coalesce_qwen_log(
                                     pending_kind = "thought"
                                     pending_start_step = step_idx
                                     pending_end_step = step_idx
+                                    pending_line_start = line_no
+                                    pending_line_end = line_no
                                 else:
                                     pending_end_step = step_idx
+                                    pending_line_end = line_no
                                 pending_chunks.append(su["thought"])
                                 continue
 
@@ -352,8 +363,11 @@ def coalesce_qwen_log(
                                     pending_kind = "text"
                                     pending_start_step = step_idx
                                     pending_end_step = step_idx
+                                    pending_line_start = line_no
+                                    pending_line_end = line_no
                                 else:
                                     pending_end_step = step_idx
+                                    pending_line_end = line_no
                                 pending_chunks.append(su["text_delta"])
                                 continue
 
@@ -365,7 +379,9 @@ def coalesce_qwen_log(
                                 if tool_name:
                                     pending_tool_echo_names.append(tool_name)
                                 _inspect_tool_call(tool_name, su.get("tool_info"), step_idx)
-                                _write_json_line(line)
+                                parsed["source_line_start"] = line_no
+                                parsed["source_line_end"] = line_no
+                                _write_json_line(json.dumps(parsed, ensure_ascii=False))
                                 continue
 
                         if parsed.get("event") == "result":
@@ -413,7 +429,15 @@ def coalesce_qwen_log(
             _flush_pending_block()
             out_fh.flush()
             os.fsync(out_fh.fileno())
+            try:
+                os.fchmod(out_fh.fileno(), 0o600)
+            except (AttributeError, OSError):
+                pass
 
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
         os.replace(tmp_path, dest_path)
     except BaseException:
         try:

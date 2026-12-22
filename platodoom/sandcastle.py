@@ -416,7 +416,7 @@ def parse_sandcastle_args(
         elif flag_name == "--model":
             explicit_model = val
         elif flag_name == "--timeout":
-            per_stage_timeout_sec = parse_duration_sec(val)
+            per_stage_timeout_sec = parse_duration_sec(val, allow_zero=True)
 
     if add_verify and "verify" not in stages:
         stages.append("verify")
@@ -706,6 +706,48 @@ def resolve_active_colab_context(
                 or eff_env.get("PLATODOOM_ACTIVE_SESSION_SLUG")
                 or ""
             ).strip() or None
+
+    if not endpoint_url:
+        try:
+            from scripts.provision_colab_serving import discover_warm_colab_endpoints
+
+            req_target = (
+                str(explicit_model or "").strip()
+                or str(eff_env.get("PLATODOOM_ACTIVE_MODEL") or "").strip()
+                or "active"
+            )
+            if req_target.lower().startswith("selected:"):
+                req_target = req_target.split(":", 1)[1].strip() or "active"
+            warm_res = discover_warm_colab_endpoints(
+                repo_dir=Path.cwd(),
+                target_model=req_target,
+                allow_leased_switch=False,
+                probe_timeout_sec=1.2,
+                env=dict(eff_env),
+            )
+            if warm_res.get("match_type") == "exact_model_loaded" and isinstance(warm_res.get("candidate"), dict):
+                wc = warm_res["candidate"]
+                endpoint_url = normalize_colab_endpoint_url(str(wc.get("endpoint_url") or ""))
+                active_ep_record = wc
+                bearer_token = str(wc.get("bearer_token") or wc.get("auth_token") or "") or bearer_token
+                if not model_alias:
+                    res_models = list(wc.get("resident_models") or [])
+                    model_alias = str(wc.get("active_model") or (res_models[0] if res_models else "")).strip()
+                gpu_tier = str(wc.get("gpu_tier") or gpu_tier or "").strip()
+                owner_session_slug = str(wc.get("owner_session_slug") or "").strip() or owner_session_slug
+            elif req_target.lower() not in ("", "active", "selected"):
+                mm_list = warm_res.get("mismatched_live_endpoints") or warm_res.get("leased_other_endpoints") or []
+                if mm_list:
+                    first_mm = mm_list[0]
+                    raise RuntimeError(
+                        f"Colab model mismatch at {first_mm.get('endpoint_url')}: requested '{req_target}', "
+                        f"but live warm session serves {first_mm.get('resident_models')} "
+                        "(refusing to hijack or switch active warm session)."
+                    )
+        except RuntimeError:
+            raise
+        except Exception:
+            pass
 
     if not endpoint_url:
         raise RuntimeError(
@@ -1597,19 +1639,21 @@ def run_sandcastle_cli(
         return 0
 
     cancel_event = threading.Event()
-    prev_sigint: Any = None
-    installed_sigint = False
+    prev_signals: Dict[int, Any] = {}
     if threading.current_thread() is threading.main_thread():
-        def _on_sigint(_signum: int, _frame: Any) -> None:
+        def _on_cancel_signal(signum: int, _frame: Any) -> None:
             if not cancel_event.is_set():
-                _emit("\n[sandcastle] Interrupt received (Ctrl+C); stopping active workers cleanly...")
+                sig_label = "SIGTERM" if signum == getattr(signal, "SIGTERM", -1) else "Ctrl+C"
+                _emit(f"\n[sandcastle] Interrupt received ({sig_label}); stopping active workers cleanly...")
                 cancel_event.set()
 
-        try:
-            prev_sigint = signal.signal(signal.SIGINT, _on_sigint)
-            installed_sigint = True
-        except (ValueError, OSError):
-            installed_sigint = False
+        for sig_name in ("SIGINT", "SIGTERM"):
+            sig_num = getattr(signal, sig_name, None)
+            if sig_num is not None:
+                try:
+                    prev_signals[sig_num] = signal.signal(sig_num, _on_cancel_signal)
+                except (ValueError, OSError):
+                    pass
 
     def _progress_cb(ev: Dict[str, Any]) -> None:
         kind = ev.get("event")
@@ -1660,9 +1704,9 @@ def run_sandcastle_cli(
         _emit(f"[sandcastle] Error: {exc}")
         return 1
     finally:
-        if installed_sigint:
+        for sig_num, prev_handler in prev_signals.items():
             try:
-                signal.signal(signal.SIGINT, prev_sigint)
+                signal.signal(sig_num, prev_handler)
             except (ValueError, OSError):
                 pass
 

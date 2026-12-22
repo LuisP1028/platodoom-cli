@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -20,11 +21,14 @@ from platodoom.catalog import (
 )
 from platodoom.onboarding import get_auth_status
 from platodoom.rsi.config import (
+    BUNDLED_PROMPTS_DIR,
+    DEFAULT_MODEL_ALIAS,
     RSI_INTERNAL_PROMPT_MARKER,
     SCORERS,
     SELF_IMPROVEMENT_SPEC,
     RsiPaths,
     RsiRepos,
+    resolve_prompt_asset_path,
     resolve_rsi_paths,
     resolve_rsi_repos,
 )
@@ -37,6 +41,7 @@ from scripts.omp_qwen_adapter import (
     resolve_omp_runtime_env,
     validate_omp_session_tools,
 )
+from scripts.provision_colab_serving import discover_warm_colab_endpoints
 
 VALID_FLEETS = frozenset({"colab", "colab-agy"})
 VALID_QWEN4_GPU_TIERS = ("G4", "H100", "A100-80GB")
@@ -153,7 +158,15 @@ def validate_model_hardware_compatibility(
     raw_model = str(model_alias or "").strip()
     if raw_model.lower().startswith("selected:"):
         raw_model = raw_model.split(":", 1)[1].strip()
-    if not raw_model or raw_model.lower() == "selected":
+    if raw_model.lower() in ("active", "selected"):
+        norm_gpu = "auto"
+        if gpu_tier is not None and str(gpu_tier).strip():
+            try:
+                norm_gpu = normalize_hardware_tier(str(gpu_tier).strip())
+            except ValueError:
+                norm_gpu = str(gpu_tier).strip()
+        return DEFAULT_MODEL_ALIAS, norm_gpu, "live"
+    if not raw_model:
         raise ValueError(
             "Empty --model value. Select an active Colab model or pass a valid catalog model alias."
         )
@@ -293,13 +306,12 @@ def _validate_colab_auth_state(env: Optional[Mapping[str, str]] = None) -> Tuple
     return colab_auth, failures
 
 
-def verify_prompt_assets(mycastle_repo: Path | str) -> List[str]:
+def verify_prompt_assets(prompts_or_repo_dir: Path | str) -> List[str]:
     """
-    Validates structural integrity of all 10 `myCastle/scorers/*.md` rubrics and
-    `myCastle/rsi/self-improvement-agent.md` without rejecting `myCastle`'s existing
-    `provider:`/`model:` frontmatter metadata.
+    Validates structural integrity of all 10 bundled scorer rubrics (`scorers/*.md`) and
+    `self-improvement-agent.md` (with backward compatibility for legacy `myCastle/rsi/self-improvement-agent.md`).
     """
-    base_dir = Path(mycastle_repo)
+    base_dir = Path(prompts_or_repo_dir)
     asset_checks: List[Tuple[str, str, Optional[str], bool]] = [
         (spec.prompt_rel_path, spec.name, spec.mode, True) for spec in SCORERS
     ]
@@ -307,10 +319,20 @@ def verify_prompt_assets(mycastle_repo: Path | str) -> List[str]:
         (SELF_IMPROVEMENT_SPEC.prompt_rel_path, SELF_IMPROVEMENT_SPEC.name, None, False)
     )
 
+    def _resolve_under_base(rel_path: str) -> Path:
+        direct = base_dir / rel_path
+        if file_exists(direct):
+            return direct
+        if rel_path.startswith("rsi/"):
+            stripped = base_dir / rel_path[len("rsi/"):]
+            if file_exists(stripped):
+                return stripped
+        return direct
+
     def _check_one(item: Tuple[str, str, Optional[str], bool]) -> List[str]:
         rel_path, expected_name, expected_mode, is_scorer = item
         errs: List[str] = []
-        full_path = base_dir / rel_path
+        full_path = _resolve_under_base(rel_path)
         if not file_exists(full_path):
             errs.append(f"Missing prompt asset: {full_path}")
             return errs
@@ -360,11 +382,13 @@ def verify_prompt_assets(mycastle_repo: Path | str) -> List[str]:
 def run_preflight(
     *,
     fleet: str = "colab",
-    model: str = "qwen4-35b-official",
+    model: str = DEFAULT_MODEL_ALIAS,
     gpu_tier: Optional[str] = None,
     full_remote_check: bool = True,
     require_colab: bool = True,
     require_agy: bool = False,
+    warm_only: bool = False,
+    standalone: Optional[bool] = None,
     paths: Optional[RsiPaths] = None,
     repos: Optional[RsiRepos] = None,
     env: Optional[Mapping[str, str]] = None,
@@ -372,16 +396,23 @@ def run_preflight(
 ) -> PreflightReport:
     """
     Executes all independent preflight checks concurrently with zero LLM calls and zero GPU boots.
+    Standalone `platodoom-cli` mode uses bundled `platodoom/rsi/prompts/` with zero `myCastle` dependency.
     Raises `PreflightError` aggregating every failure.
     """
     eff_paths = paths if paths is not None else resolve_rsi_paths(env=env)
     eff_repos = repos if repos is not None else resolve_rsi_repos(paths=eff_paths, env=env)
+    eff_standalone = (repos is None) if standalone is None else bool(standalone)
+    probe_env: Dict[str, str] = dict(env) if env is not None else dict(os.environ)
+    default_user_home = (Path.home() / ".platodoom").resolve()
+    if eff_paths.platodoom_user_home.resolve() != default_user_home:
+        probe_env["PLATODOOM_USER_HOME"] = str(eff_paths.platodoom_user_home)
+        probe_env.setdefault("PLATODOOM_HOME", str(eff_paths.platodoom_user_home))
 
     failures: List[str] = []
     if fleet not in VALID_FLEETS:
         failures.append(f"Invalid --fleet '{fleet}' (expected one of: {', '.join(sorted(VALID_FLEETS))})")
 
-    canonical_model = str(model or "qwen4-35b-official")
+    canonical_model = str(model or DEFAULT_MODEL_ALIAS)
     resolved_gpu_tier = str(gpu_tier or "")
     resolved_precision = ""
     omp_version = "not-required"
@@ -411,7 +442,7 @@ def run_preflight(
                 validate_model_hardware_compatibility(
                     model,
                     gpu_tier,
-                    allow_custom_served=has_live_endpoint,
+                    allow_custom_served=(has_live_endpoint or warm_only),
                 ),
                 [],
             )
@@ -424,11 +455,12 @@ def run_preflight(
         if has_live_endpoint and isinstance(active_endpoint, Mapping):
             ep_url = normalize_colab_endpoint_url(str(active_endpoint.get("endpoint_url") or ""))
             bearer = str(active_endpoint.get("bearer_token") or active_endpoint.get("api_key") or "").strip()
+            exp_m = None if str(model or "").strip().lower() in ("", "active", "selected") else model
             probe = probe_colab_qwen_endpoint(
                 ep_url,
                 api_key=None if bearer in ("", "EMPTY") else bearer,
                 bearer_token=None if bearer in ("", "EMPTY") else bearer,
-                expected_model=model,
+                expected_model=exp_m,
                 timeout_sec=5.0,
                 verify_inference=False,
             )
@@ -447,6 +479,68 @@ def run_preflight(
                     f"Active Colab session endpoint {ep_url} failed live health probe: {err}"
                 ]
             return attached_auth, []
+        if warm_only:
+            warm_res = discover_warm_colab_endpoints(
+                repo_dir=eff_paths.platodoom_user_home if eff_paths.platodoom_user_home.resolve() != default_user_home else Path.cwd(),
+                target_model=model or DEFAULT_MODEL_ALIAS,
+                required_gpu_tier=gpu_tier,
+                allow_leased_switch=False,
+                probe_timeout_sec=1.2,
+                env=probe_env,
+            )
+            if warm_res.get("match_type") == "exact_model_loaded" and isinstance(warm_res.get("candidate"), dict):
+                cand = warm_res["candidate"]
+                return (
+                    {
+                        "colab_logged_in": True,
+                        "attached_active_session": True,
+                        "warm_borrowed": True,
+                        "endpoint_url": str(cand.get("endpoint_url") or ""),
+                        "colab_profile_path": "",
+                        "tunnel_provider": "warm-borrow",
+                        "hf_token_configured": True,
+                        "ngrok_token_configured": True,
+                    },
+                    [],
+                )
+            mm_list = warm_res.get("leased_other_endpoints") or warm_res.get("mismatched_live_endpoints") or []
+            if mm_list:
+                first_mm = mm_list[0]
+                return colab_auth, [
+                    f"Colab model mismatch at {first_mm.get('endpoint_url')}: requested '{model}', "
+                    f"but live warm session serves {first_mm.get('resident_models')} "
+                    "(warm-only mode; refusing to hijack or switch)."
+                ]
+            return colab_auth, [
+                f"Colab unavailable in warm-only mode: no compatible warm Colab GPU session is online for '{model}' (0 notebooks booted)."
+            ]
+        # Even outside warm-only, if a compatible warm GPU is already online in this environment, avoid demanding browser cookies
+        try:
+            warm_res = discover_warm_colab_endpoints(
+                repo_dir=eff_paths.platodoom_user_home if eff_paths.platodoom_user_home.resolve() != default_user_home else Path.cwd(),
+                target_model=model or DEFAULT_MODEL_ALIAS,
+                required_gpu_tier=gpu_tier,
+                allow_leased_switch=False,
+                probe_timeout_sec=0.8,
+                env=probe_env,
+            )
+            if warm_res.get("match_type") == "exact_model_loaded" and isinstance(warm_res.get("candidate"), dict):
+                cand = warm_res["candidate"]
+                return (
+                    {
+                        "colab_logged_in": True,
+                        "attached_active_session": True,
+                        "warm_borrowed": True,
+                        "endpoint_url": str(cand.get("endpoint_url") or ""),
+                        "colab_profile_path": "",
+                        "tunnel_provider": "warm-borrow",
+                        "hf_token_configured": True,
+                        "ngrok_token_configured": True,
+                    },
+                    [],
+                )
+        except Exception:
+            pass
         return _validate_colab_auth_state(env=env)
 
     def _check_omp_bun() -> Tuple[str, str, List[str]]:
@@ -506,6 +600,13 @@ def run_preflight(
 
     def _check_mycastle() -> Tuple[Dict[str, Any], List[str]]:
         repo_path = eff_repos.my_castle.local_path
+        if eff_standalone:
+            if not file_exists(repo_path) or not file_exists(repo_path / ".git"):
+                return {"path": str(repo_path), "sha": "standalone", "dirty": False, "remote_url": None}, []
+            try:
+                return verify_repo_and_remote(repo_path, check_remote=False), []
+            except Exception:
+                return {"path": str(repo_path), "sha": "standalone", "dirty": False, "remote_url": None}, []
         if not file_exists(repo_path):
             return {}, [
                 f"myCastle repository not found at {repo_path}. Configure it via "
@@ -518,6 +619,14 @@ def run_preflight(
             return {}, [str(exc)]
 
     def _check_skills() -> Tuple[Dict[str, Any], List[str]]:
+        if eff_standalone:
+            sk_dir = eff_paths.platodoom_skills_dir
+            if file_exists(sk_dir) and file_exists(sk_dir / ".git"):
+                try:
+                    return verify_repo_and_remote(sk_dir, check_remote=False), []
+                except Exception:
+                    pass
+            return {"path": str(sk_dir), "sha": "local", "dirty": False, "remote_url": None}, []
         repo_path = eff_repos.agy_skills.local_path
         if not file_exists(repo_path):
             return {}, [
@@ -536,7 +645,7 @@ def run_preflight(
         return info, errs
 
     def _check_gh() -> Tuple[Optional[str], List[str]]:
-        if not full_remote_check:
+        if not full_remote_check or eff_standalone:
             return None, []
         ok, detail = check_gh_auth(str(eff_paths.gh_bin))
         if not ok:
@@ -545,9 +654,12 @@ def run_preflight(
         return (match.group(1) if match else "authenticated"), []
 
     def _check_prompts() -> List[str]:
-        if not file_exists(eff_repos.my_castle.local_path):
-            return []
-        return verify_prompt_assets(eff_repos.my_castle.local_path)
+        prompts_root = getattr(eff_paths, "prompts_dir", BUNDLED_PROMPTS_DIR)
+        if file_exists(prompts_root):
+            return verify_prompt_assets(prompts_root)
+        if file_exists(eff_repos.my_castle.local_path):
+            return verify_prompt_assets(eff_repos.my_castle.local_path)
+        return [f"Bundled RSI prompt assets directory missing: {prompts_root}"]
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         hw_fut = pool.submit(_check_hardware)
