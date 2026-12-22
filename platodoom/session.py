@@ -1051,6 +1051,25 @@ def _reconstruct_messages_and_meta_from_transcript(
                         "content": str(rec.get("content") if "content" in rec else rec.get("output") or ""),
                     }
                 )
+            elif ev_type == "turn_cancelled":
+                c_txt = str(rec.get("partial_text") or rec.get("content") or "").strip()
+                c_reas = str(rec.get("reasoning_content") or rec.get("reasoning") or "").strip()
+                has_preceding_user = bool(reconstructed and reconstructed[-1].get("role") == "user")
+                if has_preceding_user or c_txt or c_reas:
+                    msg_obj = {
+                        "role": "assistant",
+                        "content": (
+                            f"{c_txt}\n\n[Interrupted by user]"
+                            if c_txt
+                            else "[Response interrupted by user]"
+                        ),
+                        "interrupted": True,
+                    }
+                    if c_reas:
+                        msg_obj["reasoning_content"] = c_reas
+                    if isinstance(rec.get("reasoning_steps"), list) and rec["reasoning_steps"]:
+                        msg_obj["reasoning_steps"] = rec["reasoning_steps"]
+                    reconstructed.append(msg_obj)
             elif rec.get("role") == "system" and "content" in rec:
                 if not reconstructed:
                     reconstructed.append({"role": "system", "content": str(rec["content"])})
@@ -1935,6 +1954,9 @@ class PlatoSession:
         self.messages: List[Dict[str, Any]] = [{"role": "system", "content": self._build_system_prompt()}]
         self.switch_history: List[Dict[str, Any]] = []
         self.subagent_invocations: List[Dict[str, Any]] = []
+        self._startup_warm_probe_attempted: bool = False
+        self._warm_attach_attempted_with_switch: bool = False
+        self._emitted_warm_attach_key: Optional[Tuple[str, str, str, str]] = None
 
         if resume_target is not None:
             self.resume_conversation(resume_target)
@@ -1945,8 +1967,9 @@ class PlatoSession:
                 and str(self.config.get("default_backend", "colab")).lower() == "colab"
                 and self._should_attempt_warm_discovery()
             ):
+                self._startup_warm_probe_attempted = True
                 self.try_attach_warm_endpoint(
-                    self.active_model,
+                    None if not self._model_explicit else self.active_model,
                     allow_inplace_switch=False,
                     probe_timeout_sec=0.65,
                 )
@@ -1956,8 +1979,9 @@ class PlatoSession:
                 and str(self.config.get("default_backend", "colab")).lower() == "colab"
                 and self._should_attempt_warm_discovery()
             ):
+                self._startup_warm_probe_attempted = True
                 self.try_attach_warm_endpoint(
-                    self.active_model,
+                    None if not self._model_explicit else self.active_model,
                     allow_inplace_switch=False,
                     probe_timeout_sec=0.65,
                 )
@@ -2803,19 +2827,22 @@ class PlatoSession:
         self._defer_lifecycle_stderr = bool(defer_stderr)
 
     def _emit_lifecycle_notice(self, message: str) -> None:
-        """Records and visibly emits concise GPU/async lifecycle decisions (single delivery channel)."""
+        """Records and visibly emits concise GPU/async lifecycle decisions (single deduplicated delivery channel)."""
         cleaned = str(message or "").strip()
         if not cleaned:
             return
         self.last_lifecycle_notice = cleaned
-        self.lifecycle_notices.append(cleaned)
         if callable(self._lifecycle_notice_callback):
+            if cleaned not in self.lifecycle_notices:
+                self.lifecycle_notices.append(cleaned)
             try:
                 self._lifecycle_notice_callback(cleaned)
                 return
             except Exception:
                 pass
         if self._defer_lifecycle_stderr:
+            if cleaned not in self.lifecycle_notices:
+                self.lifecycle_notices.append(cleaned)
             return
         try:
             print(cleaned, file=sys.stderr)
@@ -2961,9 +2988,11 @@ class PlatoSession:
             pass
 
     def _ingest_live_telemetry(self, payload: Optional[Mapping[str, Any]]) -> None:
-        """Ingests authoritative live `/health`, `/v1/models`, or switch/provision telemetry without guessing."""
+        """Ingests authoritative live `/health`, `/v1/models`, or switch/provision telemetry and reconciles physical GPU tier."""
         if not isinstance(payload, Mapping):
             return
+        from platodoom.catalog import reconcile_physical_gpu_tier
+
         raw_eng = payload.get("engine") or payload.get("backend")
         if isinstance(raw_eng, str) and raw_eng.strip():
             self.active_engine = raw_eng.strip()
@@ -2979,19 +3008,42 @@ class PlatoSession:
         raw_cc = payload.get("compute_capability")
         if isinstance(raw_cc, str) and raw_cc.strip():
             self.compute_capability = raw_cc.strip()
-        raw_tier = payload.get("gpu_tier") or payload.get("gpu_type") or payload.get("colab_gpu_type")
-        if isinstance(raw_tier, str) and raw_tier.strip():
-            try:
-                norm_t, _, mem_t, _ = _resolve_hardware_tier_info(raw_tier.strip())
-                self.gpu_tier = norm_t
-                self.memory_type = mem_t
-            except ValueError:
-                pass
+
+        measured_vram: Optional[float] = None
         for vkey in ("vram_total_gib", "vram_total_gb", "total_vram_gb"):
             val = payload.get(vkey)
             if isinstance(val, (int, float)) and not isinstance(val, bool) and float(val) > 0:
-                self.vram_total_gb = float(val)
+                measured_vram = float(val)
+                self.vram_total_gb = measured_vram
                 break
+
+        raw_tier = payload.get("gpu_tier") or payload.get("gpu_type") or payload.get("colab_gpu_type")
+        tier_input = (
+            raw_tier.strip()
+            if isinstance(raw_tier, str) and raw_tier.strip()
+            else (self.gpu_tier if measured_vram is not None else None)
+        )
+        if tier_input or measured_vram is not None:
+            eff_vram_for_reconcile = measured_vram
+            if eff_vram_for_reconcile is None and isinstance(self.vram_total_gb, (int, float)) and float(self.vram_total_gb) > 0:
+                # Preserve physical measured ~79.25 GiB A100-80GB when a generic "A100" arrives without VRAM field
+                if str(tier_input or "").strip().upper() == "A100" and float(self.vram_total_gb) >= 70.0:
+                    eff_vram_for_reconcile = float(self.vram_total_gb)
+            reconciled_tier, reconciled_vram = reconcile_physical_gpu_tier(
+                tier_input or self.gpu_tier,
+                vram_total_gib=eff_vram_for_reconcile,
+                compute_capability=getattr(self, "compute_capability", None),
+                accelerator_name=getattr(self, "accelerator_name", None),
+            )
+            try:
+                norm_t, _, mem_t, _ = _resolve_hardware_tier_info(reconciled_tier)
+                self.gpu_tier = norm_t
+                self.memory_type = mem_t
+                if measured_vram is not None or eff_vram_for_reconcile is None:
+                    self.vram_total_gb = reconciled_vram
+            except ValueError:
+                pass
+
         if isinstance(payload.get("vram_free_gib"), (int, float)) and not isinstance(payload.get("vram_free_gib"), bool):
             self.vram_free_gib = float(payload["vram_free_gib"])
         if isinstance(payload.get("host_ram_total_gib"), (int, float)) and not isinstance(payload.get("host_ram_total_gib"), bool):
@@ -3050,6 +3102,33 @@ class PlatoSession:
                 "error": str(exc),
             }
 
+    def _emit_warm_attach_notice_once(self) -> None:
+        """Emits a single deduplicated `[platodoom] Warm-attached ...` notice with canonical physical GPU tier."""
+        if not self.endpoint_url:
+            return
+        from platodoom.catalog import format_gpu_tier_label
+
+        attach_key = (
+            str(self.endpoint_url),
+            str(self.gpu_role or "borrower"),
+            str(self.active_model),
+            str(self.gpu_tier),
+        )
+        if getattr(self, "_emitted_warm_attach_key", None) == attach_key:
+            return
+        self._emitted_warm_attach_key = attach_key
+        owner_display = self.owner_session_slug or "unclaimed"
+        gpu_label = format_gpu_tier_label(
+            self.gpu_tier,
+            vram_total_gib=self.vram_total_gb,
+            compute_capability=getattr(self, "compute_capability", None),
+            accelerator_name=getattr(self, "accelerator_name", None),
+        )
+        self._emit_lifecycle_notice(
+            f"[platodoom] Warm-attached as {self.gpu_role} to {self.endpoint_url} "
+            f"(owner: {owner_display}, model: {self.active_model}, gpu: {gpu_label})."
+        )
+
     def _adopt_warm_endpoint_record(
         self,
         record: Dict[str, Any],
@@ -3059,11 +3138,14 @@ class PlatoSession:
         role: str = "borrower",
         acquire: bool = True,
         check_vision_mismatch: bool = True,
+        emit_notice: bool = True,
     ) -> Dict[str, Any]:
         """
         Adopts a verified warm Colab endpoint record (`endpoint_url`, `bearer_token`, `gpu_tier`, `vram_total_gb`)
         while preserving distinct owner vs. borrower role and acquiring a lease without stealing daemon ownership.
         """
+        from platodoom.catalog import reconcile_physical_gpu_tier
+
         norm_url = normalize_colab_endpoint_url(str(record.get("endpoint_url") or ""))
         if not norm_url:
             raise ValueError("Cannot adopt a warm endpoint record with an empty endpoint_url.")
@@ -3097,21 +3179,28 @@ class PlatoSession:
         cand_tok = resolve_serving_bearer_token(record=record)
         if cand_tok and cand_tok != "EMPTY":
             self.bearer_token = cand_tok
+
         raw_tier = str(
             record.get("gpu_tier")
             or record.get("gpu_type")
             or record.get("colab_gpu_type")
             or self.gpu_tier
         ).strip()
-        norm_tier, default_vram, mem_type, _ = _resolve_hardware_tier_info(raw_tier)
+        raw_vram_val: Optional[float] = None
+        for vk in ("vram_total_gib", "vram_total_gb", "vram_gb"):
+            if isinstance(record.get(vk), (int, float)) and not isinstance(record.get(vk), bool) and float(record[vk]) > 0:
+                raw_vram_val = float(record[vk])
+                break
+        rec_tier, rec_vram = reconcile_physical_gpu_tier(
+            raw_tier,
+            vram_total_gib=raw_vram_val,
+            compute_capability=record.get("compute_capability") or getattr(self, "compute_capability", None),
+            accelerator_name=record.get("accelerator_name") or record.get("gpu_name") or getattr(self, "accelerator_name", None),
+        )
+        norm_tier, default_vram, mem_type, _ = _resolve_hardware_tier_info(rec_tier)
         self.gpu_tier = norm_tier
         self.memory_type = mem_type
-        if record.get("vram_total_gb") is not None:
-            self.vram_total_gb = float(record["vram_total_gb"])
-        elif record.get("vram_gb") is not None:
-            self.vram_total_gb = float(record["vram_gb"])
-        else:
-            self.vram_total_gb = default_vram
+        self.vram_total_gb = rec_vram if raw_vram_val is not None else default_vram
 
         owner_slug = (
             str(
@@ -3187,11 +3276,8 @@ class PlatoSession:
         if save:
             self.save_state()
             self._sync_standby_if_small()
-        owner_display = self.owner_session_slug or "unclaimed"
-        self._emit_lifecycle_notice(
-            f"[platodoom] Warm-attached as {self.gpu_role} to {self.endpoint_url} "
-            f"(owner: {owner_display}, model: {self.active_model}, gpu: {self.gpu_tier})."
-        )
+        if emit_notice:
+            self._emit_warm_attach_notice_once()
         return {
             "endpoint_url": self.endpoint_url,
             "bearer_token": self.bearer_token,
@@ -3216,6 +3302,8 @@ class PlatoSession:
         """
         Discovers and attaches to a live warm Colab instance across `standby/`, `.sandcastle/`, and `sessions/*`.
         - Bypassed completely when `--new-gpu` / `self._new_gpu` is enabled.
+        - Bare startup (`not self._model_explicit and target_model is None`) adopts whatever model is
+          already active on the live warm GPU with 0 evictions in < 1.0 s.
         - Attaches directly in `< 1.0 s` as a borrower when `target_model` is already loaded.
         - Performs an in-place model switch ONLY when the GPU has 0 other live leases (atomic claim win)
           or `force_switch=True`; leaves actively leased GPUs untouched so an isolated GPU is provisioned.
@@ -3228,9 +3316,11 @@ class PlatoSession:
 
         eff_model = str(target_model or self.active_model).strip()
         is_active_alias = eff_model.lower() in ("active", "selected") or (
-            self._no_colab and not self._model_explicit and target_model is None
+            not self._model_explicit and target_model is None
         )
         eff_allow_inplace_switch = bool(allow_inplace_switch and not self._no_colab)
+        if eff_allow_inplace_switch:
+            self._warm_attach_attempted_with_switch = True
         eff_force = (
             False
             if self._no_colab
@@ -3294,9 +3384,17 @@ class PlatoSession:
             return None
 
         if match_type == "exact_model_loaded":
-            live_models = list((probe or {}).get("models") or cand.get("resident_models") or [])
+            live_models = [str(m).strip() for m in ((probe or {}).get("models") or cand.get("resident_models") or []) if str(m).strip()]
+            probe_md = (probe or {}).get("model_details") if isinstance((probe or {}).get("model_details"), Mapping) else {}
+            live_primary_model = ""
+            if live_models:
+                # Prefer an explicit alias match from live `/v1/models` over stale disk `cand["active_model"]`
+                live_primary_model = live_models[0]
+                first_md = probe_md.get(live_primary_model) if isinstance(probe_md, Mapping) else None
+                if isinstance(first_md, Mapping) and str(first_md.get("alias") or "").strip():
+                    live_primary_model = str(first_md["alias"]).strip()
             adopted_model_name = (
-                str(cand.get("active_model") or (live_models[0] if live_models else self.active_model)).strip()
+                str(live_primary_model or cand.get("active_model") or self.active_model).strip()
                 if is_active_alias
                 else eff_model
             )
@@ -3315,7 +3413,7 @@ class PlatoSession:
                 self.protocol_profile = _introspect_model_protocol(self.hf_repo_id, self.config)
                 self._refresh_system_prompt()
             try:
-                adopted = self._adopt_warm_endpoint_record(cand, probe, save=True, role="borrower", acquire=True)
+                adopted = self._adopt_warm_endpoint_record(cand, probe, save=True, role="borrower", acquire=True, emit_notice=True)
             except WarmVisionMismatchError:
                 raise
             except Exception:
@@ -3368,6 +3466,7 @@ class PlatoSession:
             prev_dslug = self.daemon_session_slug
             prev_res = list(getattr(self, "resident_models", []))
             try:
+                # Defer warm-attach notice until switch completes and physical tier/model settle
                 self._adopt_warm_endpoint_record(
                     cand,
                     probe,
@@ -3375,6 +3474,7 @@ class PlatoSession:
                     role=claimed_role,
                     acquire=not claimed_by_us,
                     check_vision_mismatch=False,
+                    emit_notice=False,
                 )
                 if stack_specs and self.stack_preset:
                     self.configure_stack(self.stack_preset)
@@ -3382,6 +3482,7 @@ class PlatoSession:
                     self.switch_model(eff_model, force_switch=eff_force, enable_vision=self.enable_vision)
                 self.save_state()
                 self._sync_standby_if_small()
+                self._emit_warm_attach_notice_once()
                 return {
                     "attached": True,
                     "match_type": "compatible_warm_switch",
@@ -3472,7 +3573,7 @@ class PlatoSession:
             and not self._new_gpu
         ):
             attached = self.try_attach_warm_endpoint(
-                None if (self._no_colab and not self._model_explicit) else self.active_model,
+                None if not self._model_explicit else self.active_model,
                 allow_inplace_switch=eff_auto_provision,
                 probe_timeout_sec=0.65,
                 force_switch=(self._force_switch if eff_auto_provision else False),
@@ -3597,7 +3698,7 @@ class PlatoSession:
                 self.adopted_daemon_pid = None
                 self.daemon_pid = None
                 attached_fallback = self.try_attach_warm_endpoint(
-                    None if (self._no_colab and not self._model_explicit) else self.active_model,
+                    None if not self._model_explicit else self.active_model,
                     allow_inplace_switch=eff_auto_provision,
                     probe_timeout_sec=0.65,
                     force_switch=(self._force_switch if eff_auto_provision else False),
@@ -3629,7 +3730,7 @@ class PlatoSession:
                 if not eff_auto_provision
                 else (self._explicit_bearer_token or self.bearer_token)
             ),
-            "gpu_override": self.gpu_tier,
+            "gpu_override": (self.gpu_tier if self._explicit_gpu_requested else None),
             "max_parallel_agents": (
                 sum(self.model_agent_counts.values()) if self.model_agent_counts else None
             ),
@@ -4202,8 +4303,8 @@ class PlatoSession:
         )
 
         remote_switch_response: Optional[Dict[str, Any]] = None
-        transition_mode = "hot_swap"
-        transition_type = "hot_swap"
+        transition_mode = "hot_swap" if self.endpoint_url else "pending_provision"
+        transition_type = "hot_swap" if self.endpoint_url else "pending_provision"
         cb = provisioner_callback or self.tier_upgrade_callback
 
         new_source = str(new_profile.get("source") or "hf_hub")
@@ -4533,10 +4634,60 @@ class PlatoSession:
                 not co_resident_fast_switched
                 and not warm_attached_without_eviction
                 and transition_mode != "isolated_gpu"
-                and not vram_check.get("compatible", False)
             ):
-                transition_mode = "tier_transition"
-                transition_type = "tier_upgrade"
+                if switch_target_ep is None:
+                    # Offline switch (no live endpoint connected yet): NEVER claim [hot_swap]!
+                    if self._explicit_gpu_requested:
+                        if not vram_check.get("compatible", False):
+                            if callable(cb):
+                                transition_mode = "tier_transition"
+                                transition_type = "tier_upgrade"
+                            else:
+                                eligible_tiers = list(
+                                    new_profile.get("supported_hardware_tiers")
+                                    or new_profile.get("supported_gpus")
+                                    or []
+                                )
+                                eligible_str = ", ".join(eligible_tiers) if eligible_tiers else str(new_profile.get("preferred_gpu") or "G4")
+                                diag_msg = str(vram_check.get("diagnostic") or f"'{target_alias}' is not compatible with pinned GPU tier '{self.gpu_tier}'.")
+                                raise ValueError(
+                                    f"Cannot switch to '{target_alias}' on explicitly pinned GPU tier '{self.gpu_tier}': "
+                                    f"{diag_msg} Eligible tier(s): [{eligible_str}]. "
+                                    f"Run '/gpu auto' to let platodoom select an eligible tier automatically."
+                                )
+                        else:
+                            transition_mode = "pending_provision"
+                            transition_type = "pending_provision"
+                    else:
+                        # Unpinned session: route cleanly to target model's preferred GPU tier (never carry over a smaller prior tier)
+                        preferred_gpu = str(new_profile.get("preferred_gpu") or "A100")
+                        norm_pref_gpu, pref_vram_gb, _, _ = _resolve_hardware_tier_info(preferred_gpu)
+                        pref_check = _verify_vram_compatibility(
+                            target_alias,
+                            pref_vram_gb,
+                            self.config,
+                            active_gpu_tier=norm_pref_gpu,
+                            engine_preference=eff_engine,
+                            gguf_repo_id=eff_gguf_repo,
+                            gguf_file=eff_gguf_file,
+                            host_ram_avail_gib=self.host_ram_available_gib,
+                            enable_vision=bool(eff_vision),
+                        )
+                        if not pref_check.get("compatible", False) and not callable(cb):
+                            raise ValueError(
+                                str(pref_check.get("diagnostic") or f"Model '{target_alias}' is incompatible with preferred tier '{norm_pref_gpu}'.")
+                            )
+                        next_gpu_tier = norm_pref_gpu
+                        next_vram_gb = pref_vram_gb
+                        if next_gpu_tier != previous_gpu:
+                            transition_mode = "tier_transition"
+                            transition_type = "tier_upgrade"
+                        else:
+                            transition_mode = "pending_provision"
+                            transition_type = "pending_provision"
+                elif not vram_check.get("compatible", False):
+                    transition_mode = "tier_transition"
+                    transition_type = "tier_upgrade"
 
             if transition_mode in ("tier_transition", "isolated_gpu"):
                 preferred_gpu = str(new_profile.get("preferred_gpu") or "A100")
@@ -4658,10 +4809,13 @@ class PlatoSession:
 
         # Reconcile leases across endpoint transitions
         if prev_ep and next_endpoint_url and normalize_colab_endpoint_url(prev_ep) != normalize_colab_endpoint_url(next_endpoint_url):
+            self._emitted_warm_attach_key = None
             try:
                 release_lease(prev_ep, session_slug=self.session_slug, env=self.env)
             except Exception:
                 pass
+        elif not next_endpoint_url:
+            self._emitted_warm_attach_key = None
 
         self.endpoint_url = next_endpoint_url
         self.bearer_token = next_bearer_token
@@ -5330,6 +5484,14 @@ class PlatoSession:
                     "error": str(exc),
                     "output": f"Error switching model to '{arg}': {exc}",
                 }
+            from platodoom.catalog import format_gpu_tier_label
+
+            sw_gpu_label = format_gpu_tier_label(
+                sw["gpu_tier"],
+                vram_total_gib=self.vram_total_gb,
+                compute_capability=getattr(self, "compute_capability", None),
+                accelerator_name=getattr(self, "accelerator_name", None),
+            )
             return {
                 "ok": True,
                 "handled": True,
@@ -5337,7 +5499,7 @@ class PlatoSession:
                 **sw,
                 "output": (
                     f"Switched model: {sw['previous_model']} -> {sw['active_model']} ({sw['hf_repo_id']}) "
-                    f"[{sw['transition_mode']}, gpu={sw['gpu_tier']}, messages_preserved={sw['messages_preserved']}]."
+                    f"[{sw['transition_mode']}, gpu={sw_gpu_label}, messages_preserved={sw['messages_preserved']}]."
                 ),
             }
 
@@ -5595,10 +5757,16 @@ class PlatoSession:
                         self._ingest_live_telemetry(h_res)
                 except Exception:
                     live_health = None
+            from platodoom.catalog import format_gpu_tier_label
+
             lease_status = self.get_lease_status()
             mem_type = getattr(self, "memory_type", "VRAM")
-            tier_meta = GPU_TIER_SPECS.get(self.gpu_tier, {})
-            gpu_display_label = str(tier_meta.get("display_label") or self.gpu_tier)
+            gpu_display_label = format_gpu_tier_label(
+                self.gpu_tier,
+                vram_total_gib=self.vram_total_gb,
+                compute_capability=getattr(self, "compute_capability", None),
+                accelerator_name=getattr(self, "accelerator_name", None),
+            )
             eff_gpu_role = lease_status.get("gpu_role") or self.gpu_role or ("owner" if self.endpoint_url else "detached")
             eff_owner_slug = lease_status.get("owner_session_slug") or self.owner_session_slug
             active_borrowers = list(lease_status.get("active_borrowers") or [])
@@ -5840,10 +6008,36 @@ class PlatoSession:
 
         if cmd == "/gpu":
             if arg:
+                cleaned_gpu_arg = arg.strip()
+                if cleaned_gpu_arg.lower() == "auto":
+                    prev_gpu = self.gpu_tier
+                    pref_gpu = str(self.model_profile.get("preferred_gpu") or "A100")
+                    norm_gpu, nom_vram, mem_type, _ = _resolve_hardware_tier_info(pref_gpu)
+                    self._explicit_gpu_requested = False
+                    self.gpu_tier = norm_gpu
+                    self.memory_type = mem_type
+                    self.vram_total_gb = nom_vram
+                    self.active_stack = None
+                    self.stack_preset = None
+                    self.save_state()
+                    return {
+                        "ok": True,
+                        "handled": True,
+                        "command": "/gpu",
+                        "previous_gpu_tier": prev_gpu,
+                        "gpu_tier": self.gpu_tier,
+                        "explicit_gpu_requested": False,
+                        "memory_type": self.memory_type,
+                        "vram_total_gb": self.vram_total_gb,
+                        "output": (
+                            f"GPU tier unpinned (auto): {prev_gpu} -> {self.gpu_tier} "
+                            f"({self.vram_total_gb:.0f}GB {self.memory_type}; auto-selected for '{self.active_model}')."
+                        ),
+                    }
                 try:
-                    norm_gpu, nom_vram, mem_type, _ = _resolve_hardware_tier_info(arg)
+                    norm_gpu, nom_vram, mem_type, _ = _resolve_hardware_tier_info(cleaned_gpu_arg)
                 except ValueError:
-                    valid_str = "G4, H100, A100-80GB, A100, v6e-1, L4, T4, v5e-1"
+                    valid_str = "auto, G4, H100, A100-80GB, A100, v6e-1, L4, T4, v5e-1"
                     return {
                         "ok": False,
                         "handled": True,
@@ -5852,6 +6046,7 @@ class PlatoSession:
                         "output": f"Invalid GPU/TPU tier '{arg}'. Valid tiers: {valid_str}",
                     }
                 prev_gpu = self.gpu_tier
+                self._explicit_gpu_requested = True
                 self.gpu_tier = norm_gpu
                 self.memory_type = mem_type
                 self.vram_total_gb = nom_vram
@@ -5864,9 +6059,10 @@ class PlatoSession:
                     "command": "/gpu",
                     "previous_gpu_tier": prev_gpu,
                     "gpu_tier": self.gpu_tier,
+                    "explicit_gpu_requested": True,
                     "memory_type": self.memory_type,
                     "vram_total_gb": self.vram_total_gb,
-                    "output": f"GPU tier updated: {prev_gpu} -> {self.gpu_tier} ({self.vram_total_gb:.0f}GB {self.memory_type}).",
+                    "output": f"GPU tier pinned: {prev_gpu} -> {self.gpu_tier} ({self.vram_total_gb:.0f}GB {self.memory_type}).",
                 }
             mem_type = getattr(self, "memory_type", "VRAM")
             return {
@@ -6654,7 +6850,7 @@ class PlatoSession:
             try:
                 warm_fb = discover_warm_colab_endpoints(
                     repo_dir=self.workspace_dir,
-                    target_model=("active" if (self._no_colab and not self._model_explicit) else self.active_model),
+                    target_model=("active" if not self._model_explicit else self.active_model),
                     exclude_session_slug=self.session_slug,
                     probe_timeout_sec=1.2,
                     config=self.config,
@@ -7065,17 +7261,24 @@ class PlatoSession:
                 p_role = str(pm.get("role") or "user")
                 if p_role == "user" and p_idx + 1 < len(prior_msgs):
                     nxt = prior_msgs[p_idx + 1]
-                    if (
-                        str(nxt.get("role") or "") == "assistant"
-                        and (nxt.get("interrupted") is True or nxt.get("error") is True)
-                    ):
-                        # Skip aborted or failed (user, assistant) turn pairs so cancelled prompts never replay
+                    if str(nxt.get("role") or "") == "assistant" and nxt.get("error") is True:
+                        # Skip failed (user, assistant) turn pairs, but retain interrupted=True turns (FS-024 Issue #1)
                         p_idx += 2
                         continue
-                if pm.get("interrupted") is True or pm.get("error") is True:
+                if pm.get("error") is True:
                     p_idx += 1
                     continue
                 p_content = str(pm.get("content") or "").strip()
+                if pm.get("interrupted") is True and p_role == "assistant":
+                    p_reas = str(pm.get("reasoning_content") or "").strip()
+                    if (not p_content or p_content.startswith("[Response interrupted")) and p_reas:
+                        if len(p_reas) <= 1400:
+                            excerpt = p_reas
+                        else:
+                            excerpt = f"{p_reas[:550].rstrip()}\n...\n{p_reas[-800:].lstrip()}"
+                        p_content = f"[Response interrupted by user during reasoning. Partial analysis: {excerpt}]"
+                    elif not p_content:
+                        p_content = "[Response interrupted by user (Esc)]"
                 if p_content and p_role in ("user", "assistant"):
                     prior_lines.append(f"[{p_role}]: {p_content[:2000]}")
                 p_idx += 1

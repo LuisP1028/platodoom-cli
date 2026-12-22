@@ -1,5 +1,0 @@
-platodoom/cli.py
-platodoom/repl.py
-platodoom/session.py
-scripts/omp_qwen_adapter.py
-tests/test_qwen4_cli_session_vision.py

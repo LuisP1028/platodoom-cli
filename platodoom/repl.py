@@ -1124,14 +1124,21 @@ def render_session_banner(session: Any) -> str:
 # ---------------------------------------------------------------------------
 
 def format_repl_prompt(session: Any) -> str:
-    """Returns the contextual prompt string reflecting workflow mode, access mode, model, and GPU tier."""
+    """Returns the contextual prompt string reflecting workflow mode, access mode, model, and canonical GPU tier."""
+    from platodoom.catalog import format_gpu_tier_label
+
     wf_mode = getattr(session, "workflow_mode", "build").lower()
     acc_mode = getattr(session, "access_mode", "confirm-writes").lower()
     model = getattr(session, "active_model", "qwen3.8-27b")
-    gpu = getattr(session, "gpu_tier", "T4")
+    gpu_label = format_gpu_tier_label(
+        getattr(session, "gpu_tier", "T4"),
+        vram_total_gib=getattr(session, "vram_total_gb", None),
+        compute_capability=getattr(session, "compute_capability", None),
+        accelerator_name=getattr(session, "accelerator_name", None),
+    )
 
     badge = _format_mode_badge_spec(wf_mode, acc_mode)["prompt_badge"]
-    return f"{b_cyan('platodoom')} {badge} {dim(f'({model} · {gpu})')}> "
+    return f"{b_cyan('platodoom')} {badge} {dim(f'({model} · {gpu_label})')}> "
 
 
 # ---------------------------------------------------------------------------
@@ -1191,23 +1198,39 @@ def format_resume_picker(
     active_slug: Optional[str] = None,
     *,
     active_session_slug: Optional[str] = None,
+    offset: int = 0,
+    limit: Optional[int] = None,
+    selected_index: Optional[int] = None,
 ) -> str:
     """
-    Renders the AGY-style interactive `/resume` conversation picker (FS-019 §5.2):
+    Renders the AGY-style interactive `/resume` conversation picker (FS-019 §5.2, FS-024 Issue #8):
     human-readable conversation title is primary (never raw UUIDs or `platodoom-chat-<hex>`),
     paired with concise relative timestamp, turn count, workspace basename, and original model.
+    Supports optional bounded viewport slicing (`offset`, `limit`, `selected_index`).
     """
     eff_active = active_slug or active_session_slug
     w = get_term_width()
-    lines: List[str] = []
-    lines.append(bold("Saved Conversations:"))
-    lines.append(dim(f"  {BOX_HORIZONTAL * max(20, w - 6)}"))
+    total = len(sessions)
+    start_idx = max(0, min(int(offset), total))
+    end_idx = total if limit is None else min(total, start_idx + max(1, int(limit)))
+    window = sessions[start_idx:end_idx]
 
-    for idx, s in enumerate(sessions, start=1):
-        row_idx = int(s.get("index") or idx)
+    lines: List[str] = []
+    if limit is not None and total > len(window):
+        lines.append(bold(f"Saved Conversations (Showing {start_idx + 1}-{end_idx} of {total}):"))
+    else:
+        lines.append(bold("Saved Conversations:"))
+    lines.append(dim(f"  {BOX_HORIZONTAL * max(20, w - 6)}"))
+    if start_idx > 0:
+        lines.append(dim(f"  ↑ {start_idx} more above"))
+
+    for rel_i, s in enumerate(window):
+        abs_i = start_idx + rel_i
+        row_idx = int(s.get("index") or (abs_i + 1))
         slug = str(s.get("session_slug") or s.get("session_id") or "")
         is_active = bool(eff_active and slug == eff_active)
-        marker = bold(green("*")) if is_active else " "
+        is_selected = selected_index is not None and abs_i == int(selected_index)
+        marker = bold(cyan("❯")) if is_selected else (bold(green("*")) if is_active else " ")
         title = _clean_display_title_for_picker(s, max_len=56)
 
         turns = int(s.get("turn_count") or 0)
@@ -1228,6 +1251,8 @@ def format_resume_picker(
         idx_str = bold(cyan(f"[{row_idx}]"))
         lines.append(f"{marker} {idx_str} {bold(title)}{active_badge}  {meta_str}")
 
+    if end_idx < total:
+        lines.append(dim(f"  ↓ {total - end_idx} more below"))
     lines.append(dim(f"  {BOX_HORIZONTAL * max(20, w - 6)}"))
     lines.append(
         dim("Select by number, title substring, or 'latest' (resumes on your currently active model & GPU; Enter / q to cancel).")
@@ -1421,15 +1446,15 @@ def format_provisioning_stage_banner(
 
 def render_compact_top_left_welcome(session: Any) -> str:
     """Renders the compact agy-style top-left session summary beneath the logo and 'Welcome!'."""
-    model = getattr(session, "active_model", "qwen3.8-27b")
-    gpu = getattr(session, "gpu_tier", "T4")
-    from platodoom.catalog import GPU_TIER_SPECS, normalize_hardware_tier
+    from platodoom.catalog import format_gpu_tier_label
 
-    try:
-        norm_gpu = normalize_hardware_tier(gpu)
-    except ValueError:
-        norm_gpu = str(gpu)
-    gpu_display = str((GPU_TIER_SPECS.get(norm_gpu) or {}).get("display_label") or norm_gpu)
+    model = getattr(session, "active_model", "qwen3.8-27b")
+    gpu_display = format_gpu_tier_label(
+        getattr(session, "gpu_tier", "T4"),
+        vram_total_gib=getattr(session, "vram_total_gb", None),
+        compute_capability=getattr(session, "compute_capability", None),
+        accelerator_name=getattr(session, "accelerator_name", None),
+    )
     engine_badge = ""
     active_eng = getattr(session, "active_engine", None)
     placement = getattr(session, "memory_placement", None)
@@ -1562,9 +1587,11 @@ class _InteractiveEscWatcher:
         *,
         fd: Optional[int] = None,
         disambig_sec: float = 0.035,
+        on_ctrl_o: Optional[Callable[[], None]] = None,
     ) -> None:
         self.cancel_event = cancel_event
         self.triggered_reason: Optional[str] = None
+        self._on_ctrl_o = on_ctrl_o
         self._disambig_sec = min(max(float(disambig_sec), 0.025), 0.050)
         if fd is None:
             try:
@@ -1598,8 +1625,12 @@ class _InteractiveEscWatcher:
             if self._orig_termios is None:
                 self._orig_termios = termios.tcgetattr(self._fd)
             attrs = termios.tcgetattr(self._fd)
-            # Clear ICANON and ECHO while preserving ISIG (Ctrl-C) and OPOST (CRLF translation).
-            attrs[3] &= ~(termios.ICANON | termios.ECHO)
+            # Clear ICANON, ECHO, and IEXTEN (disables macOS VDISCARD on Ctrl+O) while preserving ISIG (Ctrl-C) and OPOST.
+            attrs[3] &= ~(termios.ICANON | termios.ECHO | getattr(termios, "IEXTEN", 0))
+            if hasattr(termios, "FLUSHO"):
+                attrs[3] &= ~termios.FLUSHO
+            if hasattr(termios, "VDISCARD") and termios.VDISCARD < len(attrs[6]):
+                attrs[6][termios.VDISCARD] = b"\x00"
             attrs[6][termios.VMIN] = 1
             attrs[6][termios.VTIME] = 0
             termios.tcsetattr(self._fd, termios.TCSANOW, attrs)
@@ -1714,6 +1745,13 @@ class _InteractiveEscWatcher:
                 return
             if not ch:
                 return
+            if ch == b"\x0f":
+                if callable(self._on_ctrl_o):
+                    try:
+                        self._on_ctrl_o()
+                    except Exception:
+                        pass
+                continue
             if ch == b"\x1b":
                 try:
                     r_follow, _, _ = select.select([fd], [], [], self._disambig_sec)
@@ -2013,14 +2051,49 @@ def run_interactive_repl(
                     pass
 
     try:
+        from platodoom.terminal_ui import (
+            CoTDisplayController,
+            InteractiveLineEditor,
+            is_interactive_tty,
+            run_interactive_resume_picker,
+        )
+
+        interactive_tty = bool(input_fn is None and is_interactive_tty())
+        line_editor = InteractiveLineEditor() if interactive_tty else None
+        cot_controller = CoTDisplayController(
+            expanded=True,
+            is_tty=interactive_tty,
+            output_fn=output_fn,
+        )
+
+        def _read_repl_line(
+            prompt_text: str,
+            *,
+            allow_ctrl_o: bool = False,
+            save_history: bool = True,
+        ) -> str:
+            if line_editor is not None:
+                return line_editor.readline(
+                    prompt_text,
+                    on_ctrl_o=(cot_controller.toggle_at_idle_prompt if allow_ctrl_o else None),
+                    save_history=save_history,
+                )
+            return read_line(prompt_text)
+
+        already_probed_startup = bool(getattr(session, "_warm_attach_attempted_with_switch", False)) or (
+            bool(getattr(session, "_startup_warm_probe_attempted", False))
+            and not bool(getattr(session, "_model_explicit", False))
+        )
         if (
             not getattr(session, "endpoint_url", None)
             and not getattr(session, "_new_gpu", False)
+            and not already_probed_startup
             and callable(getattr(session, "_should_attempt_warm_discovery", None))
             and session._should_attempt_warm_discovery()
             and callable(getattr(session, "try_attach_warm_endpoint", None))
         ):
             session.try_attach_warm_endpoint(
+                None if not getattr(session, "_model_explicit", False) else getattr(session, "active_model", None),
                 allow_inplace_switch=True,
                 probe_timeout_sec=0.65,
                 force_switch=bool(getattr(session, "_force_switch", False)),
@@ -2057,30 +2130,31 @@ def run_interactive_repl(
                     return
 
                 if "<think>" in token:
+                    before_think, after_think = token.split("<think>", 1)
+                    if before_think and "<tool_call>" not in before_think and "<function=" not in before_think:
+                        sys.stdout.write(before_think)
+                        sys.stdout.flush()
+                        stream_state["tokens_streamed"] += len(before_think)
                     stream_state["in_thinking"] = True
                     stream_state["thinking_buffer"].clear()
-                    w = get_term_width()
-                    sys.stdout.write(f"\n{dim(f'{BOX_TOP_LEFT}{BOX_HORIZONTAL} Reasoning {BOX_HORIZONTAL * (w - 16)}')}\n")
-                    sys.stdout.flush()
-                    token = token.split("<think>", 1)[1]
+                    token = after_think
 
                 if stream_state["in_thinking"]:
                     if "</think>" in token:
                         part_think, part_ans = token.split("</think>", 1)
                         if part_think:
-                            sys.stdout.write(f"{dim(BOX_VERTICAL)} {dim(part_think)}\n")
-                        w = get_term_width()
-                        sys.stdout.write(f"{dim(f'{BOX_BOTTOM_LEFT}{BOX_HORIZONTAL * (w - 4)}')}\n\n")
-                        sys.stdout.flush()
+                            stream_state["thinking_buffer"].append(part_think)
+                            cot_controller.append_reasoning_delta(part_think)
+                        cot_controller.finish_reasoning_step()
                         stream_state["in_thinking"] = False
                         token = part_ans
                     else:
-                        sys.stdout.write(f"{dim(BOX_VERTICAL)} {dim(token)}")
-                        sys.stdout.flush()
+                        stream_state["thinking_buffer"].append(token)
+                        cot_controller.append_reasoning_delta(token)
                         return
 
                 # Suppress raw tool call tags from printing to terminal
-                if "<tool_call>" in token or "<function=" in token:
+                if not token or "<tool_call>" in token or "<function=" in token:
                     return
 
                 sys.stdout.write(token)
@@ -2095,27 +2169,19 @@ def run_interactive_repl(
             if ev_type in ("thinking", "reasoning"):
                 think_preview = str(event_or_delta.get("content") or "").strip()
                 if think_preview:
-                    w = get_term_width()
-                    output_fn(f"\n{dim(f'{BOX_TOP_LEFT}{BOX_HORIZONTAL} Reasoning {BOX_HORIZONTAL * (w - 16)}')}")
-                    for line in think_preview.splitlines():
-                        output_fn(f"{dim(BOX_VERTICAL)} {dim(line)}")
-                    output_fn(f"{dim(f'{BOX_BOTTOM_LEFT}{BOX_HORIZONTAL * (w - 4)}')}\n")
+                    stream_state["thinking_buffer"].append(think_preview)
+                    cot_controller.emit_reasoning_block(think_preview)
 
             elif ev_type == "reasoning_delta":
                 r_delta = str(event_or_delta.get("content") or "")
                 if r_delta:
-                    if not stream_state["in_thinking"]:
-                        w = get_term_width()
-                        sys.stdout.write(f"\n{dim(f'{BOX_TOP_LEFT}{BOX_HORIZONTAL} Reasoning {BOX_HORIZONTAL * (w - 16)}')}\n")
-                        stream_state["in_thinking"] = True
-                    sys.stdout.write(dim(r_delta))
-                    sys.stdout.flush()
+                    stream_state["in_thinking"] = True
+                    stream_state["thinking_buffer"].append(r_delta)
+                    cot_controller.append_reasoning_delta(r_delta)
 
             elif ev_type == "token_delta":
-                if stream_state["in_thinking"]:
-                    w = get_term_width()
-                    sys.stdout.write(f"\n{dim(f'{BOX_BOTTOM_LEFT}{BOX_HORIZONTAL * (w - 4)}')}\n\n")
-                    sys.stdout.flush()
+                if stream_state["in_thinking"] or cot_controller.in_reasoning_step:
+                    cot_controller.finish_reasoning_step()
                     stream_state["in_thinking"] = False
 
                 token = str(event_or_delta.get("content") or "")
@@ -2125,10 +2191,8 @@ def run_interactive_repl(
                     stream_state["tokens_streamed"] += len(token)
 
             elif ev_type == "tool_call":
-                if stream_state["in_thinking"]:
-                    w = get_term_width()
-                    sys.stdout.write(f"\n{dim(f'{BOX_BOTTOM_LEFT}{BOX_HORIZONTAL * (w - 4)}')}\n\n")
-                    sys.stdout.flush()
+                if stream_state["in_thinking"] or cot_controller.in_reasoning_step:
+                    cot_controller.finish_reasoning_step()
                     stream_state["in_thinking"] = False
 
                 t_name = event_or_delta.get("name", "unknown")
@@ -2161,10 +2225,8 @@ def run_interactive_repl(
                         output_fn(f"  {green(GLYPH_CHECK)} {b_green(f'[result:{t_name}]')} {dim(summary)}")
 
             elif ev_type == "assistant_text":
-                if stream_state["in_thinking"]:
-                    w = get_term_width()
-                    sys.stdout.write(f"\n{dim(f'{BOX_BOTTOM_LEFT}{BOX_HORIZONTAL * (w - 4)}')}\n\n")
-                    sys.stdout.flush()
+                if stream_state["in_thinking"] or cot_controller.in_reasoning_step:
+                    cot_controller.finish_reasoning_step()
                     stream_state["in_thinking"] = False
 
                 full_content = str(event_or_delta.get("content", ""))
@@ -2175,7 +2237,7 @@ def run_interactive_repl(
         while True:
             prompt_prefix = format_repl_prompt(session)
             try:
-                line = read_line(prompt_prefix)
+                line = _read_repl_line(prompt_prefix, allow_ctrl_o=True, save_history=True)
                 if line is not None and "\x03" in line:
                     raise KeyboardInterrupt
                 if line is not None and "\x04" in line:
@@ -2237,8 +2299,10 @@ def run_interactive_repl(
                         ):
                             output_fn(t_line)
                         try:
-                            raw_pick = read_line(
-                                f"\nModel [1-{len(ordered_aliases)} or alias, Enter={cur_model}]: "
+                            raw_pick = _read_repl_line(
+                                f"\nModel [1-{len(ordered_aliases)} or alias, Enter={cur_model}]: ",
+                                allow_ctrl_o=False,
+                                save_history=False,
                             )
                             if raw_pick is not None and "\x03" in raw_pick:
                                 raise KeyboardInterrupt
@@ -2383,7 +2447,30 @@ def run_interactive_repl(
                         emit_terminal_goodbye(output_fn=output_fn, force=True)
                         return 0
                     continue
+                elif cmd_root == "/clear":
+                    try:
+                        slash_res = session.handle_slash_command("/clear")
+                    except Exception as exc:
+                        output_fn(red(f"Error: {exc}"))
+                        continue
+                    cot_controller.reset_conversation()
+                    if interactive_tty:
+                        try:
+                            sys.stdout.write("\033[2J\033[3J\033[H")
+                            sys.stdout.flush()
+                        except Exception:
+                            pass
+                        output_fn(render_startup_ascii_banner())
+                        output_fn(bold("Welcome!"))
+                        output_fn(render_compact_top_left_welcome(session))
+                        if slash_res.get("output"):
+                            output_fn(dim(str(slash_res["output"])))
+                    else:
+                        if slash_res.get("output"):
+                            output_fn(str(slash_res["output"]))
+                    continue
                 elif cmd_root == "/resume" and hasattr(session, "resume_conversation"):
+                    from platodoom.catalog import format_gpu_tier_label
                     from platodoom.session import list_saved_sessions
 
                     sessions_parent = getattr(getattr(session, "session_dir", None), "parent", None)
@@ -2406,17 +2493,28 @@ def run_interactive_repl(
                         if not saved:
                             output_fn("No saved conversations found.")
                             continue
-                        output_fn(format_resume_picker(saved, active_slug=getattr(session, "session_slug", None)))
-                        try:
-                            raw_pick = read_line(f"Resume conversation [1-{len(saved)}, title, 'latest', or Enter/q to cancel]: ")
-                        except (KeyboardInterrupt, EOFError):
-                            output_fn(dim("Resume cancelled."))
-                            continue
-                        clean_pick = str(raw_pick or "").strip()
-                        if not clean_pick or clean_pick.lower() in ("q", "quit", "cancel", "\x1b") or "\x1b" in clean_pick:
-                            output_fn(dim("Resume cancelled."))
-                            continue
-                        selection = clean_pick
+                        if interactive_tty:
+                            picked = run_interactive_resume_picker(
+                                saved,
+                                active_slug=getattr(session, "session_slug", None),
+                                page_size=10,
+                            )
+                            if picked is None:
+                                output_fn(dim("Resume cancelled."))
+                                continue
+                            selection = str(picked.get("session_slug") or picked.get("session_id") or "")
+                        else:
+                            output_fn(format_resume_picker(saved, active_slug=getattr(session, "session_slug", None)))
+                            try:
+                                raw_pick = read_line(f"Resume conversation [1-{len(saved)}, title, 'latest', or Enter/q to cancel]: ")
+                            except (KeyboardInterrupt, EOFError):
+                                output_fn(dim("Resume cancelled."))
+                                continue
+                            clean_pick = str(raw_pick or "").strip()
+                            if not clean_pick or clean_pick.lower() in ("q", "quit", "cancel", "\x1b") or "\x1b" in clean_pick:
+                                output_fn(dim("Resume cancelled."))
+                                continue
+                            selection = clean_pick
 
                     try:
                         try:
@@ -2437,13 +2535,19 @@ def run_interactive_repl(
                             else:
                                 raise first_exc
 
+                        cot_controller.reset_conversation()
                         res_title = str(res.get("title") or getattr(session, "title", "Conversation"))
                         res_turns = int(res.get("turn_count") or getattr(session, "turn_count", 0))
                         res_model = str(res.get("active_model") or getattr(session, "active_model", ""))
-                        res_gpu = str(res.get("gpu_tier") or getattr(session, "gpu_tier", ""))
+                        res_gpu_lbl = format_gpu_tier_label(
+                            res.get("gpu_tier") or getattr(session, "gpu_tier", "T4"),
+                            vram_total_gib=getattr(session, "vram_total_gb", None),
+                            compute_capability=getattr(session, "compute_capability", None),
+                            accelerator_name=getattr(session, "accelerator_name", None),
+                        )
                         output_fn(
                             b_cyan(
-                                f"[platodoom] ➔ Resumed '{res_title}' ({res_turns} turns) on active model {res_model} ({res_gpu})"
+                                f"[platodoom] ➔ Resumed '{res_title}' ({res_turns} turns) on active model {res_model} ({res_gpu_lbl})"
                             )
                         )
                         if res.get("model_changed_note"):
@@ -2527,12 +2631,13 @@ def run_interactive_repl(
             else:
                 slash_display_prompt = None
 
-            # Execute interactive turn with streaming callback, Esc interruption watcher, & native omp RPC approval bridge
+            # Execute interactive turn with streaming callback, Esc/Ctrl+O watcher, & native omp RPC approval bridge
             cancel_event = threading.Event()
             stream_state["tokens_streamed"] = 0
             stream_state["in_thinking"] = False
             stream_state["thinking_buffer"].clear()
             stream_state["cancel_event"] = cancel_event
+            cot_controller.begin_turn()
 
             use_tty_esc_watcher = False
             if input_fn is None and termios is not None and tty is not None:
@@ -2540,13 +2645,18 @@ def run_interactive_repl(
                     use_tty_esc_watcher = bool(sys.stdin.isatty())
                 except Exception:
                     use_tty_esc_watcher = False
-            esc_watcher = _InteractiveEscWatcher(cancel_event) if use_tty_esc_watcher else None
+            esc_watcher = (
+                _InteractiveEscWatcher(
+                    cancel_event,
+                    on_ctrl_o=cot_controller.toggle_during_stream,
+                )
+                if use_tty_esc_watcher
+                else None
+            )
 
             def _flush_thinking_box() -> None:
-                if stream_state["in_thinking"]:
-                    w = get_term_width()
-                    sys.stdout.write(f"\n{dim(f'{BOX_BOTTOM_LEFT}{BOX_HORIZONTAL * (w - 4)}')}\033[0m\n")
-                    sys.stdout.flush()
+                if stream_state["in_thinking"] or cot_controller.in_reasoning_step:
+                    cot_controller.finish_reasoning_step()
                     stream_state["in_thinking"] = False
 
             def _on_before_approval_prompt() -> None:
@@ -2648,6 +2758,7 @@ def run_interactive_repl(
                 _flush_thinking_box()
                 output_fn(red(f"\n[platodoom error] {exc}"))
             finally:
+                cot_controller.end_turn()
                 stream_state["cancel_event"] = None
 
         return 0

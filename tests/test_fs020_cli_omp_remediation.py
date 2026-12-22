@@ -375,7 +375,23 @@ def test_err20_04_esc_jsonl_rollback_and_aborted_wakeup_suppression(tmp_path: Pa
     )
     assert out_fp == jsonl_fp
     repaired = [json.loads(ln) for ln in jsonl_fp.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    assert [e["id"] for e in repaired] == ["sess1", "u1", "a1"]
+    # FS-024 Issue #1: Default cancel repair preserves interrupted turn context with stopReason="stop"
+    assert [e["id"] for e in repaired] == ["sess1", "u1", "a1", "u2", "a2"]
+    assert repaired[-1]["message"]["stopReason"] == "stop"
+    assert repaired[-1]["message"]["model"] == "<synthetic>"
+    a2_text = " ".join(b.get("text", "") for b in repaired[-1]["message"]["content"] if b.get("type") == "text")
+    assert "Distributed systems..." in a2_text
+    assert "Response interrupted by user (Esc)" in a2_text
+
+    # Explicit opt-in prune_aborted_turn=True still rolls back cleanly when requested
+    out_fp_pruned = omp_adapter._sanitize_omp_session_jsonl_after_cancel(
+        s_dir,
+        cancelled_prompt="Write a 2000-word essay on distributed systems",
+        prune_aborted_turn=True,
+    )
+    assert out_fp_pruned == jsonl_fp
+    pruned = [json.loads(ln) for ln in jsonl_fp.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert [e["id"] for e in pruned] == ["sess1", "u1", "a1"]
 
     # Verify OmpRpcSession._stdout_reader_loop ignores aborted idle agent_end & closing_or_aborting
     rpc = omp_adapter.OmpRpcSession()

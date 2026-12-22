@@ -3157,19 +3157,153 @@ def _is_completed_final_assistant_entry(entry: Mapping[str, Any]) -> bool:
     return bool(txt.strip())
 
 
+def _clip_interrupted_reasoning_excerpt(reasoning: str, max_chars: int = 2400) -> str:
+    """Returns a bounded head+tail excerpt of interrupted reasoning on clean word/line boundaries."""
+    cleaned = str(reasoning or "").strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) <= max_chars:
+        return cleaned
+    head_len = min(900, max(200, max_chars // 3))
+    sep = "\n...\n"
+    tail_len = max(200, max_chars - head_len - len(sep))
+
+    head = cleaned[:head_len]
+    # Trim head back to a word/line boundary if possible
+    h_break = max(head.rfind("\n"), head.rfind(" "))
+    if h_break >= int(head_len * 0.6):
+        head = head[:h_break]
+    head = head.rstrip()
+
+    tail = cleaned[-tail_len:]
+    t_break = tail.find("\n")
+    if t_break == -1 or t_break > int(tail_len * 0.4):
+        t_space = tail.find(" ")
+        if 0 <= t_space <= int(tail_len * 0.4):
+            t_break = t_space
+        else:
+            t_break = -1
+    if t_break >= 0:
+        tail = tail[t_break + 1 :]
+    tail = tail.lstrip()
+
+    return f"{head}{sep}{tail}"
+
+
+def _build_interrupted_assistant_content(
+    existing_content: Any,
+    *,
+    partial_text: Optional[str],
+    partial_reasoning: Optional[str],
+    cancel_reason: str,
+    had_closed_tool_calls: bool,
+) -> List[Dict[str, Any]]:
+    """Builds omp-compliant content blocks for an interrupted assistant turn.
+
+    Satisfies all verified omp `--continue` invariants:
+    - Preserves full verbatim `thinking` block for downstream RSI extractors.
+    - Guarantees a non-empty `text` block (preventing omp `SDe(e)` empty-aborted drop and surviving
+      OpenAI-compatible `stripThinkingHistory` stripping across turns).
+    - Preserves any non-thinking/non-text structured blocks (excluding unclosed toolCalls).
+    """
+    existing_texts: List[str] = []
+    existing_thinkings: List[str] = []
+    preserved_other: List[Dict[str, Any]] = []
+
+    if isinstance(existing_content, str):
+        if existing_content.strip():
+            existing_texts.append(existing_content.strip())
+    elif isinstance(existing_content, list):
+        for blk in existing_content:
+            if not isinstance(blk, Mapping):
+                continue
+            btype = str(blk.get("type") or "")
+            if btype == "text":
+                tval = str(blk.get("text") or "").strip()
+                if tval:
+                    existing_texts.append(tval)
+            elif btype in ("thinking", "reasoning"):
+                rval = str(blk.get("thinking") or blk.get("text") or "").strip()
+                if rval:
+                    existing_thinkings.append(rval)
+            elif btype in ("toolCall", "tool_call"):
+                preserved_other.append(dict(blk))
+            else:
+                preserved_other.append(dict(blk))
+
+    existing_text_joined = "\n".join(existing_texts).strip()
+    existing_reasoning_joined = "\n".join(existing_thinkings).strip()
+
+    pt = str(partial_text or "").strip()
+    pr = str(partial_reasoning or "").strip()
+
+    # Prefer the richer text/reasoning source (avoiding losing streamed deltas not yet flushed to disk)
+    best_text = pt if len(pt) >= len(existing_text_joined) else existing_text_joined
+    best_reasoning = pr if len(pr) >= len(existing_reasoning_joined) else existing_reasoning_joined
+
+    reason_clean = str(cancel_reason or "esc").strip().lower()
+    reason_label = "Esc" if reason_clean == "esc" else ("Ctrl+C" if reason_clean in ("ctrl_c", "ctrl-c") else reason_clean)
+    marker = f"[Response interrupted by user ({reason_label})]"
+
+    if best_text:
+        if "[Response interrupted by user" in best_text or "[Tool execution interrupted by user" in best_text:
+            final_text_block = best_text
+        else:
+            final_text_block = f"{best_text}\n\n{marker}"
+    elif best_reasoning:
+        excerpt = _clip_interrupted_reasoning_excerpt(best_reasoning, max_chars=2400)
+        final_text_block = (
+            f"[Response interrupted by user ({reason_label}) during reasoning. "
+            f"Partial analysis before interruption:\n{excerpt}\n]"
+        )
+    elif had_closed_tool_calls:
+        final_text_block = f"[Tool execution interrupted by user ({reason_label}) before completing the response.]"
+    else:
+        final_text_block = f"[Response interrupted by user ({reason_label}) before generating text.]"
+
+    blocks: List[Dict[str, Any]] = []
+    if best_reasoning:
+        blocks.append({"type": "thinking", "thinking": best_reasoning})
+    blocks.append({"type": "text", "text": final_text_block})
+    blocks.extend(preserved_other)
+    return blocks
+
+
+def _synthetic_zero_usage() -> Dict[str, Any]:
+    return {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "totalTokens": 0,
+        "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0,
+            "total": 0,
+        },
+    }
+
+
 def _sanitize_omp_session_jsonl_after_cancel(
     session_dir: Optional[Path | str],
     *,
     cancelled_prompt: Optional[str] = None,
-    prune_aborted_turn: bool = True,
+    partial_text: Optional[str] = None,
+    partial_reasoning: Optional[str] = None,
+    cancel_reason: str = "esc",
+    prune_aborted_turn: bool = False,
 ) -> Optional[Path]:
     """
-    Repairs the newest `omp` session `.jsonl` under `session_dir` after mid-turn cancellation (`ERR-20-04`):
+    Repairs the newest `omp` session `.jsonl` under `session_dir` after mid-turn cancellation (FS-024 Issue #1):
     - strips any truncated/malformed trailing JSON lines left by SIGKILL,
-    - rolls back the trailing aborted user turn (`parsed_entries[:last_user_idx]`) when `prune_aborted_turn=True`
-      so `--continue` on the next turn never replays the cancelled prompt, and
-    - appends synthetic cancelled `toolResult` frames for any remaining assistant `toolCall` IDs lacking a
-      matching `toolResult` so `--continue` never fails OpenAI/Jinja validation.
+    - by default (`prune_aborted_turn=False`), preserves the interrupted user turn (synthesizing it if `omp`
+      was killed before flushing it), closes every orphaned assistant `toolCall` ID with a synthetic cancelled
+      `toolResult` chained via `parentId`, and writes/updates a protocol-valid closing `assistant` entry
+      (`model="<synthetic>"`, `stopReason="stop"`, verbatim `thinking` block + guaranteed non-empty `text` block)
+      so Turn N+1 `--continue` retains full conversational context without auto-re-executing aborted tools/prompts.
+    - optionally rolls back the trailing aborted turn when `prune_aborted_turn=True`.
     """
     if not session_dir:
         return None
@@ -3194,7 +3328,6 @@ def _sanitize_omp_session_jsonl_after_cancel(
         return None
 
     parsed_entries: List[Dict[str, Any]] = []
-    valid_raw_lines: List[str] = []
     stripped_corrupt = False
 
     for raw_ln in raw_lines:
@@ -3208,22 +3341,65 @@ def _sanitize_omp_session_jsonl_after_cancel(
             continue
         if isinstance(obj, dict):
             parsed_entries.append(obj)
-            valid_raw_lines.append(json.dumps(obj, ensure_ascii=False))
         else:
             stripped_corrupt = True
 
     if not parsed_entries:
         return None
 
-    pruned_aborted = False
-    if prune_aborted_turn:
-        last_user_idx: Optional[int] = None
-        for idx, entry in enumerate(parsed_entries):
-            if str(entry.get("type") or "") != "message":
+    modified = stripped_corrupt
+    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    now_ms = int(time.time() * 1000)
+
+    def _find_last_user_idx(entries: Sequence[Mapping[str, Any]]) -> Optional[int]:
+        found: Optional[int] = None
+        for i, ent in enumerate(entries):
+            if str(ent.get("type") or "") != "message":
                 continue
-            msg = entry.get("message")
-            if isinstance(msg, Mapping) and str(msg.get("role") or "") == "user":
-                last_user_idx = idx
+            m = ent.get("message")
+            if isinstance(m, Mapping) and str(m.get("role") or "") == "user":
+                found = i
+        return found
+
+    def _compute_leaf_and_pending_tools(entries: Sequence[Mapping[str, Any]]) -> Tuple[Optional[str], Dict[str, str]]:
+        leaf_id: Optional[str] = None
+        pending: Dict[str, str] = {}
+        for ent in entries:
+            etype = str(ent.get("type") or "")
+            if etype != "session" and ent.get("id"):
+                leaf_id = str(ent["id"])
+            if etype != "message":
+                continue
+            m = ent.get("message")
+            if not isinstance(m, Mapping):
+                continue
+            role = str(m.get("role") or "")
+            if role == "assistant":
+                content = m.get("content")
+                if isinstance(content, list):
+                    for block in content:
+                        if isinstance(block, Mapping) and block.get("type") in ("toolCall", "tool_call"):
+                            tc_id = str(block.get("id") or "").strip()
+                            tc_name = str(block.get("name") or "tool").strip()
+                            if tc_id:
+                                pending[tc_id] = tc_name
+                tcs = m.get("tool_calls")
+                if isinstance(tcs, list):
+                    for tc in tcs:
+                        if isinstance(tc, Mapping):
+                            tc_id = str(tc.get("id") or "").strip()
+                            fn = tc.get("function") if isinstance(tc.get("function"), Mapping) else {}
+                            tc_name = str(fn.get("name") or tc.get("name") or "tool").strip()
+                            if tc_id:
+                                pending[tc_id] = tc_name
+            elif role in ("toolResult", "tool"):
+                tc_id = str(m.get("toolCallId") or m.get("tool_call_id") or "").strip()
+                if tc_id:
+                    pending.pop(tc_id, None)
+        return leaf_id, pending
+
+    if prune_aborted_turn:
+        last_user_idx = _find_last_user_idx(parsed_entries)
         if last_user_idx is not None:
             trailing = parsed_entries[last_user_idx + 1 :]
             has_completed_reply = any(_is_completed_final_assistant_entry(e) for e in trailing)
@@ -3235,70 +3411,170 @@ def _sanitize_omp_session_jsonl_after_cancel(
                     prompt_matches = True
             if (not has_completed_reply) or prompt_matches:
                 parsed_entries = parsed_entries[:last_user_idx]
-                valid_raw_lines = valid_raw_lines[:last_user_idx]
-                pruned_aborted = True
+                modified = True
 
-    last_entry_id: Optional[str] = None
-    pending_tool_calls: Dict[str, str] = {}
-    for entry in parsed_entries:
-        etype = str(entry.get("type") or "")
-        if etype != "session" and entry.get("id"):
-            last_entry_id = str(entry["id"])
-        if etype != "message":
-            continue
-        msg = entry.get("message")
-        if not isinstance(msg, Mapping):
-            continue
-        role = str(msg.get("role") or "")
-        if role == "assistant":
-            # Track both pi-agent content `toolCall` blocks and OpenAI `tool_calls`
-            content = msg.get("content")
-            if isinstance(content, list):
-                for block in content:
-                    if isinstance(block, Mapping) and block.get("type") in ("toolCall", "tool_call"):
-                        tc_id = str(block.get("id") or "").strip()
-                        tc_name = str(block.get("name") or "tool").strip()
-                        if tc_id:
-                            pending_tool_calls[tc_id] = tc_name
-            tcs = msg.get("tool_calls")
-            if isinstance(tcs, list):
-                for tc in tcs:
-                    if isinstance(tc, Mapping):
-                        tc_id = str(tc.get("id") or "").strip()
-                        fn = tc.get("function") if isinstance(tc.get("function"), Mapping) else {}
-                        tc_name = str(fn.get("name") or tc.get("name") or "tool").strip()
-                        if tc_id:
-                            pending_tool_calls[tc_id] = tc_name
-        elif role in ("toolResult", "tool"):
-            tc_id = str(msg.get("toolCallId") or msg.get("tool_call_id") or "").strip()
-            if tc_id:
-                pending_tool_calls.pop(tc_id, None)
+        last_entry_id, pending_tool_calls = _compute_leaf_and_pending_tools(parsed_entries)
+        if pending_tool_calls:
+            for tc_id, tc_name in list(pending_tool_calls.items()):
+                synth_id = f"cancel-{uuid.uuid4().hex[:10]}"
+                synth_entry: Dict[str, Any] = {
+                    "type": "message",
+                    "id": synth_id,
+                    "parentId": last_entry_id,
+                    "timestamp": now_iso,
+                    "message": {
+                        "role": "toolResult",
+                        "toolCallId": tc_id,
+                        "toolName": tc_name or "tool",
+                        "content": [{"type": "text", "text": "[Tool execution interrupted by user (Esc)]"}],
+                        "isError": True,
+                        "timestamp": now_ms,
+                    },
+                }
+                parsed_entries.append(synth_entry)
+                last_entry_id = synth_id
+                modified = True
+    else:
+        # Context-preserving repair (FS-024 Issue #1):
+        # 1. Close any orphaned tool calls first (preserving valid assistant->toolResult pairs)
+        last_entry_id, pending_tool_calls = _compute_leaf_and_pending_tools(parsed_entries)
+        had_closed_tool_calls = False
+        if pending_tool_calls:
+            reason_clean = str(cancel_reason or "esc").strip().lower()
+            reason_label = "Esc" if reason_clean == "esc" else ("Ctrl+C" if reason_clean in ("ctrl_c", "ctrl-c") else reason_clean)
+            for tc_id, tc_name in list(pending_tool_calls.items()):
+                synth_id = f"cancel-tr-{uuid.uuid4().hex[:10]}"
+                synth_entry = {
+                    "type": "message",
+                    "id": synth_id,
+                    "parentId": last_entry_id,
+                    "timestamp": now_iso,
+                    "message": {
+                        "role": "toolResult",
+                        "toolCallId": tc_id,
+                        "toolName": tc_name or "tool",
+                        "content": [{"type": "text", "text": f"[Tool execution interrupted by user ({reason_label})]"}],
+                        "isError": True,
+                        "timestamp": now_ms,
+                    },
+                }
+                parsed_entries.append(synth_entry)
+                last_entry_id = synth_id
+                had_closed_tool_calls = True
+                modified = True
 
-    appended_any = False
-    if pending_tool_calls:
-        now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-        now_ms = int(time.time() * 1000)
-        for tc_id, tc_name in list(pending_tool_calls.items()):
-            synth_id = f"cancel-{uuid.uuid4().hex[:10]}"
-            synth_entry: Dict[str, Any] = {
+        # 2. Ensure the interrupted user prompt exists in the tree (omp may die before flushing Turn N's user entry)
+        last_user_idx = _find_last_user_idx(parsed_entries)
+        cp_clean = str(cancelled_prompt or "").strip()
+        need_synth_user = False
+        if cp_clean:
+            if last_user_idx is None:
+                need_synth_user = True
+            else:
+                trailing_after_u = parsed_entries[last_user_idx + 1 :]
+                last_u_completed = any(_is_completed_final_assistant_entry(e) for e in trailing_after_u)
+                cand_txt = _extract_jsonl_entry_user_text(parsed_entries[last_user_idx])
+                same_prompt = bool(cand_txt and (cand_txt == cp_clean or cp_clean in cand_txt or cand_txt in cp_clean))
+                if last_u_completed and not same_prompt:
+                    need_synth_user = True
+
+        if need_synth_user:
+            synth_u_id = f"cancel-u-{uuid.uuid4().hex[:10]}"
+            synth_u_entry: Dict[str, Any] = {
                 "type": "message",
-                "id": synth_id,
+                "id": synth_u_id,
                 "parentId": last_entry_id,
                 "timestamp": now_iso,
                 "message": {
-                    "role": "toolResult",
-                    "toolCallId": tc_id,
-                    "toolName": tc_name or "tool",
-                    "content": [{"type": "text", "text": "[Tool execution interrupted by user (Esc)]"}],
-                    "isError": True,
+                    "role": "user",
+                    "content": [{"type": "text", "text": cp_clean}],
                     "timestamp": now_ms,
                 },
             }
-            valid_raw_lines.append(json.dumps(synth_entry, ensure_ascii=False))
-            last_entry_id = synth_id
-            appended_any = True
+            parsed_entries.append(synth_u_entry)
+            last_entry_id = synth_u_id
+            last_user_idx = len(parsed_entries) - 1
+            modified = True
 
-    if stripped_corrupt or pruned_aborted or appended_any:
+        # 3. Ensure the interrupted turn ends with a protocol-valid closing assistant entry
+        if last_user_idx is not None:
+            trailing = parsed_entries[last_user_idx + 1 :]
+            last_msg_entry = trailing[-1] if trailing else None
+            last_msg_obj = (
+                last_msg_entry.get("message")
+                if isinstance(last_msg_entry, dict) and str(last_msg_entry.get("type") or "") == "message"
+                else None
+            )
+            last_role = str(last_msg_obj.get("role") or "") if isinstance(last_msg_obj, dict) else ""
+
+            def _has_tool_calls(m: Mapping[str, Any]) -> bool:
+                if m.get("tool_calls"):
+                    return True
+                c = m.get("content")
+                if isinstance(c, list):
+                    return any(isinstance(b, Mapping) and b.get("type") in ("toolCall", "tool_call") for b in c)
+                return False
+
+            # Update trailing assistant entry in place when it has no toolCalls (e.g. aborted CoT/partial text)
+            if (
+                isinstance(last_msg_entry, dict)
+                and isinstance(last_msg_obj, dict)
+                and last_role == "assistant"
+                and not _has_tool_calls(last_msg_obj)
+                and not had_closed_tool_calls
+            ):
+                new_content = _build_interrupted_assistant_content(
+                    last_msg_obj.get("content"),
+                    partial_text=partial_text,
+                    partial_reasoning=partial_reasoning,
+                    cancel_reason=cancel_reason,
+                    had_closed_tool_calls=False,
+                )
+                last_msg_obj["content"] = new_content
+                last_msg_obj["stopReason"] = "stop"
+                if not last_msg_obj.get("model"):
+                    last_msg_obj["model"] = "<synthetic>"
+                if not last_msg_obj.get("provider"):
+                    last_msg_obj["provider"] = "platodoom"
+                if not last_msg_obj.get("api"):
+                    last_msg_obj["api"] = "openai-completions"
+                if not isinstance(last_msg_obj.get("usage"), Mapping):
+                    last_msg_obj["usage"] = _synthetic_zero_usage()
+                if not last_msg_obj.get("timestamp"):
+                    last_msg_obj["timestamp"] = now_ms
+                modified = True
+            else:
+                # Trailing entry is user or toolResult (or assistant with toolCalls): append synthetic closing assistant
+                synth_a_id = f"cancel-a-{uuid.uuid4().hex[:10]}"
+                new_content = _build_interrupted_assistant_content(
+                    None,
+                    partial_text=partial_text,
+                    partial_reasoning=partial_reasoning,
+                    cancel_reason=cancel_reason,
+                    had_closed_tool_calls=had_closed_tool_calls,
+                )
+                synth_a_entry: Dict[str, Any] = {
+                    "type": "message",
+                    "id": synth_a_id,
+                    "parentId": last_entry_id,
+                    "timestamp": now_iso,
+                    "message": {
+                        "role": "assistant",
+                        "content": new_content,
+                        "api": "openai-completions",
+                        "provider": "platodoom",
+                        "model": "<synthetic>",
+                        "usage": _synthetic_zero_usage(),
+                        "stopReason": "stop",
+                        "timestamp": now_ms,
+                    },
+                }
+                parsed_entries.append(synth_a_entry)
+                last_entry_id = synth_a_id
+                modified = True
+
+    if modified:
+        valid_raw_lines = [json.dumps(e, ensure_ascii=False) for e in parsed_entries]
         tmp_fd, tmp_name = tempfile.mkstemp(
             prefix=f".{target_fp.name}.",
             suffix=".tmp",
@@ -4684,13 +4960,26 @@ class OmpRpcSession:
             if cancel_reason is None:
                 cancel_reason = str(getattr(cancel_event, "cancel_reason", None) or "esc")
 
+        partial_text = final_text if final_text else "".join(streamed_text_chunks)
+        if not final_text and streamed_text_chunks:
+            final_text = "".join(streamed_text_chunks).strip()
+        joined_reasoning = reasoning_acc.joined_text()
+        reasoning_steps = list(reasoning_acc.steps)
+
         if cancelled_by_user or cancelled_by_signal or worker_crashed:
             with self._state_lock:
                 self._closing_or_aborting = True
             self._send_rpc_frame({"id": f"abort-{rpc_prompt_req_id}", "type": "abort"})
             self._close_locked(grace_sec=0.3)
             if (cancelled_by_user or cancelled_by_signal) and session_dir is not None and not no_session:
-                _sanitize_omp_session_jsonl_after_cancel(session_dir, cancelled_prompt=eff_prompt)
+                eff_reason = cancel_reason or ("ctrl_c" if cancelled_by_user else "esc")
+                _sanitize_omp_session_jsonl_after_cancel(
+                    session_dir,
+                    cancelled_prompt=eff_prompt,
+                    partial_text=partial_text,
+                    partial_reasoning=joined_reasoning,
+                    cancel_reason=eff_reason,
+                )
         else:
             self._approved_tools_known_by_worker.update(newly_approved_session_tools)
 
@@ -4698,12 +4987,6 @@ class OmpRpcSession:
         if not omp_session_id and session_dir is not None and not no_session:
             omp_session_id = _discover_latest_omp_session_id(session_dir)
             self._omp_session_id = omp_session_id
-
-        partial_text = final_text if final_text else "".join(streamed_text_chunks)
-        if not final_text and streamed_text_chunks:
-            final_text = "".join(streamed_text_chunks).strip()
-        joined_reasoning = reasoning_acc.joined_text()
-        reasoning_steps = list(reasoning_acc.steps)
 
         if cancelled_by_user or cancelled_by_signal:
             eff_reason = cancel_reason or ("ctrl_c" if cancelled_by_user else "esc")
@@ -5938,17 +6221,24 @@ def run_omp_turn(
             stderr_thread.join(timeout=0.2 if (cancelled_by_user or cancelled_by_signal) else 0.5)
             stderr_txt = "".join(stderr_chunks).strip()
 
-            if (cancelled_by_user or cancelled_by_signal) and session_dir is not None and not no_session:
-                _sanitize_omp_session_jsonl_after_cancel(session_dir, cancelled_prompt=eff_prompt)
-
-            if not omp_session_id and session_dir is not None and not no_session:
-                omp_session_id = _discover_latest_omp_session_id(session_dir)
-
             partial_text = final_text if final_text else "".join(streamed_text_chunks)
             if not final_text and streamed_text_chunks:
                 final_text = "".join(streamed_text_chunks).strip()
             joined_reasoning = reasoning_acc.joined_text()
             reasoning_steps = list(reasoning_acc.steps)
+
+            if (cancelled_by_user or cancelled_by_signal) and session_dir is not None and not no_session:
+                eff_reason = cancel_reason or ("ctrl_c" if cancelled_by_user else "esc")
+                _sanitize_omp_session_jsonl_after_cancel(
+                    session_dir,
+                    cancelled_prompt=eff_prompt,
+                    partial_text=partial_text,
+                    partial_reasoning=joined_reasoning,
+                    cancel_reason=eff_reason,
+                )
+
+            if not omp_session_id and session_dir is not None and not no_session:
+                omp_session_id = _discover_latest_omp_session_id(session_dir)
 
             if cancelled_by_user or cancelled_by_signal:
                 eff_reason = cancel_reason or ("ctrl_c" if cancelled_by_user else "esc")

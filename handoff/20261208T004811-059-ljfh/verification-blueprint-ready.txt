@@ -1,2 +1,0 @@
-AUTO_BRIDGED_STAGE3 runId=20261208T004811-059-ljfh
-wayfinder/20261208T004811-059-ljfh/verification-blueprint.md

@@ -22,7 +22,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, TypedDict, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, TypedDict, Union
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -385,6 +385,8 @@ def route_gpu_for_model_count(
     stack_preset: Optional[str] = None,
     model_alias: Optional[str] = None,
     stack_models: Optional[Sequence[Any]] = None,
+    engine_preference: Optional[str] = None,
+    enable_vision: bool = False,
 ) -> Dict[str, Any]:
     """Coarse pre-boot hardware tier router sourced strictly from `platodoom.catalog.GPU_TIER_SPECS` (zero custom serving math)."""
     from platodoom.catalog import (
@@ -476,6 +478,8 @@ def route_gpu_for_model_count(
             active_alloc_res = resolve_multi_model_agent_allocation(
                 alloc_input,
                 gpu_tier=norm_override,
+                engine_preference=engine_preference or "auto",
+                enable_vision=bool(enable_vision),
             )
             active_model_aliases = [str(m["alias"]) for m in active_alloc_res.get("active_models", [])]
 
@@ -496,12 +500,17 @@ def route_gpu_for_model_count(
             base_profile["active_models"] = active_model_aliases
             base_profile["model"] = active_model_aliases[0] if active_model_aliases else UNIFIED_MODEL_ALIAS
             base_profile["model_alias"] = base_profile["model"]
+            if active_alloc_res.get("engine") is not None:
+                base_profile["engine"] = active_alloc_res.get("engine")
+                base_profile["memory_placement"] = active_alloc_res.get("memory_placement")
         elif base_profile["gpu_type"] != "None" and (stack_preset or stack_models or model_alias):
             resolved_st = resolve_hardware_stack(
                 base_profile["gpu_type"],
                 stack_preset=stack_preset,
                 model_alias=model_alias or UNIFIED_MODEL_ALIAS,
                 stack_models=stack_models,
+                engine_preference=engine_preference or "auto",
+                enable_vision=bool(enable_vision),
             )
             base_profile["stack_mode"] = resolved_st["stack_mode"]
             base_profile["stack_preset"] = resolved_st["stack_preset"]
@@ -513,6 +522,9 @@ def route_gpu_for_model_count(
             base_profile["active_models"] = [str(m.get("alias", "")) for m in resolved_st["models"] if m.get("alias")]
             base_profile["model"] = model_alias or (base_profile["active_models"][0] if base_profile["active_models"] else UNIFIED_MODEL_ALIAS)
             base_profile["model_alias"] = base_profile["model"]
+            if resolved_st.get("engine") is not None:
+                base_profile["engine"] = resolved_st.get("engine")
+                base_profile["memory_placement"] = resolved_st.get("memory_placement")
         else:
             base_profile.setdefault("stack_mode", "cloud_only" if base_profile["gpu_type"] == "None" else "solo")
             base_profile.setdefault("stack_preset", None if base_profile["gpu_type"] == "None" else stack_preset)
@@ -646,6 +658,8 @@ def route_gpu_for_multi_model_agents(
     gpu_override: Optional[str] = "auto",
     repo_dir: Optional[Union[str, Path]] = None,
     config: Optional[Dict[str, Any]] = None,
+    engine_preference: Optional[str] = None,
+    enable_vision: bool = False,
 ) -> Dict[str, Any]:
     """Coarse single-GPU multi-model tier router sourced strictly from `platodoom.catalog.GPU_TIER_SPECS` (zero custom serving math)."""
     from platodoom.catalog import GPU_TIER_SPECS, resolve_multi_model_agent_allocation
@@ -656,6 +670,8 @@ def route_gpu_for_multi_model_agents(
         gpu_tier=gpu_override or "auto",
         custom_models=custom_models,
         config=config,
+        engine_preference=engine_preference or "auto",
+        enable_vision=bool(enable_vision),
     )
 
     hw_tier = resolved.get("hardware_tier") or resolved.get("gpu_tier")
@@ -1698,7 +1714,20 @@ def probe_colab_qwen_endpoint(
                             api_key=api_key,
                             timeout_sec=strict_timeout,
                         )
-                    return {
+                    mm_hw: Dict[str, Any] = {}
+                    first_md = next((v for v in model_details.values() if isinstance(v, Mapping)), None)
+                    for src_map in (first_md, h_mm):
+                        if not isinstance(src_map, Mapping):
+                            continue
+                        for hk in ("gpu_tier", "accelerator_name", "compute_capability", "engine", "memory_placement"):
+                            if src_map.get(hk) is not None and hk not in mm_hw:
+                                mm_hw[hk] = src_map[hk]
+                        for vk in ("vram_total_gib", "vram_total_gb", "total_vram_gb"):
+                            vv = src_map.get(vk)
+                            if isinstance(vv, (int, float)) and not isinstance(vv, bool) and float(vv) > 0 and "vram_total_gib" not in mm_hw:
+                                mm_hw["vram_total_gib"] = float(vv)
+                                mm_hw["vram_total_gb"] = float(vv)
+                    mm_out: Dict[str, Any] = {
                         "online": False,
                         "ok": False,
                         "alive": True,
@@ -1721,6 +1750,8 @@ def probe_colab_qwen_endpoint(
                         "inference_latency_ms": 0.0,
                         "error": f"Model '{target_label}' not listed in {models}",
                     }
+                    mm_out.update(mm_hw)
+                    return mm_out
                 break
         except urllib.error.HTTPError as http_err:
             models_latency_ms = round((time.perf_counter() - req_t0) * 1000.0, 2)

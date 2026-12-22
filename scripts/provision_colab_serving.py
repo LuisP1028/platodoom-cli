@@ -1670,6 +1670,8 @@ def read_gpu_routing_profile(
     stack_models: Optional[List[Any]] = None,
     agent_counts: Optional[Any] = None,
     model_allocations: Optional[Any] = None,
+    engine_preference: Optional[str] = None,
+    enable_vision: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Reads persisted `<project_root>/.sandcastle/colab_gpu_routing.json` (only for multi-agent pipeline runs)
     or computes the exact GPU/TPU routing profile for interactive `platodoom` sessions across all 8 hardware tiers.
@@ -1682,6 +1684,8 @@ def read_gpu_routing_profile(
                 alloc_input,
                 gpu_override=gpu_override or "auto",
                 repo_dir=project_root,
+                engine_preference=engine_preference,
+                enable_vision=bool(enable_vision),
             )
         )
 
@@ -1715,6 +1719,10 @@ def read_gpu_routing_profile(
             route_kwargs["stack_preset"] = stack_preset
         if stack_models:
             route_kwargs["stack_models"] = list(stack_models)
+        if engine_preference is not None:
+            route_kwargs["engine_preference"] = engine_preference
+        if enable_vision is not None:
+            route_kwargs["enable_vision"] = bool(enable_vision)
         profile = dict(route_gpu_for_model_count(**route_kwargs))
         if session_slug or (num_models is None and is_interactive_session):
             _tier_specs_map = _get_ssot_catalog_payload().get("gpu_tier_specs") or {}
@@ -6212,7 +6220,9 @@ def _extract_candidate_hardware_info(
     record: Dict[str, Any],
     health_payload: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Optional[str], float]:
-    """Extracts normalized `(gpu_tier, usable_vram_gb)` across standby, workspace, and session records."""
+    """Extracts reconciled physical `(gpu_tier, usable_vram_gb)` across standby, workspace, session, and live probe records."""
+    from platodoom.catalog import reconcile_physical_gpu_tier
+
     raw_tier = (
         ((health_payload or {}).get("gpu_tier") if isinstance(health_payload, Mapping) else None)
         or record.get("gpu_tier")
@@ -6220,19 +6230,11 @@ def _extract_candidate_hardware_info(
         or record.get("colab_gpu_type")
         or record.get("colab_tpu_type")
     )
-    norm_tier: Optional[str] = None
-    if raw_tier and str(raw_tier).strip().lower() not in ("", "none", "auto"):
-        if callable(_normalize_ssot_tier):
-            try:
-                norm_tier = _normalize_ssot_tier(str(raw_tier).strip(), allow_auto=False)
-            except ValueError:
-                norm_tier = str(raw_tier).strip()
-        else:
-            norm_tier = str(raw_tier).strip()
 
     vram_val: Optional[float] = None
     for cand_v in (
         (health_payload or {}).get("vram_total_gib") if isinstance(health_payload, Mapping) else None,
+        (health_payload or {}).get("vram_total_gb") if isinstance(health_payload, Mapping) else None,
         (health_payload or {}).get("total_vram_gb") if isinstance(health_payload, Mapping) else None,
         record.get("vram_total_gib"),
         record.get("vram_total_gb"),
@@ -6248,37 +6250,26 @@ def _extract_candidate_hardware_info(
             except (TypeError, ValueError):
                 continue
 
-    tier_specs = _get_ssot_catalog_payload().get("gpu_tier_specs") or {}
-    if vram_val is None and norm_tier and isinstance(tier_specs, Mapping) and norm_tier in tier_specs:
-        spec = tier_specs[norm_tier]
-        vram_val = float(spec.get("usable_vram_gib", spec.get("usable_vram_gb", spec.get("vram_gb", 15.0))))
+    accel_name = str(
+        ((health_payload or {}).get("accelerator_name") if isinstance(health_payload, Mapping) else "")
+        or record.get("accelerator_name")
+        or record.get("gpu_name")
+        or ""
+    ).strip() or None
+    cc_str = str(
+        ((health_payload or {}).get("compute_capability") if isinstance(health_payload, Mapping) else "")
+        or record.get("compute_capability")
+        or ""
+    ).strip() or None
 
-    if vram_val is None:
-        vram_val = 15.0
-
-    if norm_tier is None:
-        accel_name = str(
-            ((health_payload or {}).get("accelerator_name") if isinstance(health_payload, Mapping) else "")
-            or record.get("gpu_name")
-            or ""
-        ).upper()
-        cc_str = str(
-            ((health_payload or {}).get("compute_capability") if isinstance(health_payload, Mapping) else "")
-            or record.get("compute_capability")
-            or ""
-        ).lower()
-        if vram_val >= 85.0 or "sm_12" in cc_str or "BLACKWELL" in accel_name:
-            norm_tier = "G4"
-        elif vram_val >= 70.0:
-            norm_tier = "H100" if ("sm_9" in cc_str or "H100" in accel_name) else "A100-80GB"
-        elif vram_val >= 35.0:
-            norm_tier = "A100"
-        elif vram_val >= 20.0:
-            norm_tier = "L4"
-        else:
-            norm_tier = "T4"
-
-    return norm_tier, float(vram_val)
+    raw_tier_clean = str(raw_tier).strip() if (raw_tier and str(raw_tier).strip().lower() not in ("", "none", "auto")) else None
+    norm_tier, resolved_vram = reconcile_physical_gpu_tier(
+        raw_tier_clean,
+        vram_total_gib=vram_val,
+        compute_capability=cc_str,
+        accelerator_name=accel_name,
+    )
+    return norm_tier, float(resolved_vram)
 
 
 def _probe_endpoint_health_metadata(
@@ -6457,8 +6448,68 @@ def discover_warm_colab_endpoints(
         return cand, pr
 
     mismatch_hits: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
-    exact_candidates: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+    exact_candidates: List[Tuple[Any, Dict[str, Any], Dict[str, Any]]] = []
 
+    def _extract_probe_hw_map(pr_obj: Mapping[str, Any]) -> Dict[str, Any]:
+        hw_out: Dict[str, Any] = {}
+        md = pr_obj.get("model_details") if isinstance(pr_obj.get("model_details"), Mapping) else {}
+        first_md = next((v for v in md.values() if isinstance(v, Mapping)), None)
+        health_sub = pr_obj.get("health") if isinstance(pr_obj.get("health"), Mapping) else None
+        for src in (health_sub, pr_obj, first_md):
+            if not isinstance(src, Mapping):
+                continue
+            for hk in ("gpu_tier", "accelerator_name", "compute_capability", "engine", "memory_placement", "checkpoint_id", "active_context_length", "host_ram_total_gib", "host_ram_available_gib"):
+                if src.get(hk) is not None and hk not in hw_out:
+                    hw_out[hk] = src[hk]
+            for vk in ("vram_total_gib", "vram_total_gb", "total_vram_gb"):
+                vv = src.get(vk)
+                if isinstance(vv, (int, float)) and not isinstance(vv, bool) and float(vv) > 0 and "vram_total_gib" not in hw_out:
+                    hw_out["vram_total_gib"] = float(vv)
+                    hw_out["vram_total_gb"] = float(vv)
+        return hw_out
+
+    def _maybe_enrich_health_for_generic_tier(
+        cand_rec: Mapping[str, Any],
+        probe_hw: Dict[str, Any],
+        eff_tok: Optional[str],
+        need_hw_for_filter: bool,
+    ) -> Dict[str, Any]:
+        merged = dict(probe_hw)
+        has_measured_vram = any(
+            isinstance(src.get(vk), (int, float)) and not isinstance(src.get(vk), bool) and float(src.get(vk)) > 0
+            for src in (merged, cand_rec)
+            for vk in ("vram_total_gib", "vram_total_gb", "total_vram_gb")
+        )
+        raw_t = str(
+            merged.get("gpu_tier")
+            or cand_rec.get("gpu_tier")
+            or cand_rec.get("gpu_type")
+            or cand_rec.get("colab_gpu_type")
+            or ""
+        ).strip().upper()
+        needs_a100_disambig = (raw_t == "A100") and not has_measured_vram
+        has_disk_hw = bool(
+            cand_rec.get("gpu_tier")
+            or cand_rec.get("gpu_type")
+            or cand_rec.get("colab_gpu_type")
+            or cand_rec.get("vram_total_gb")
+            or cand_rec.get("vram_gb")
+            or merged.get("gpu_tier")
+            or has_measured_vram
+        )
+        if needs_a100_disambig or (not has_disk_hw and need_hw_for_filter):
+            health_meta = _probe_endpoint_health_metadata(
+                str(cand_rec["endpoint_url"]),
+                eff_tok,
+                timeout_sec=bounded_timeout,
+            )
+            if isinstance(health_meta, Mapping):
+                for hk, hv in health_meta.items():
+                    if hv is not None:
+                        merged[hk] = hv
+        return merged
+
+    top_priority_url = ordered_candidates[0]["endpoint_url"] if ordered_candidates else None
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(ordered_candidates)))
     future_map = {executor.submit(_probe_one, cand): cand for cand in ordered_candidates}
     try:
@@ -6478,19 +6529,14 @@ def discover_warm_colab_endpoints(
                     continue
                 tok_resolved = resolve_serving_bearer_token(record=cand)
                 eff_tok = None if tok_resolved == "EMPTY" else tok_resolved
-                has_disk_hw = bool(
-                    cand.get("gpu_tier")
-                    or cand.get("gpu_type")
-                    or cand.get("colab_gpu_type")
-                    or cand.get("vram_total_gb")
-                    or cand.get("vram_gb")
+                probe_hw = _extract_probe_hw_map(pr)
+                merged_hw = _maybe_enrich_health_for_generic_tier(
+                    cand,
+                    probe_hw,
+                    eff_tok,
+                    need_hw_for_filter=(allowed_tiers is not None or required_gpu_tier is not None),
                 )
-                health_meta = (
-                    _probe_endpoint_health_metadata(cand["endpoint_url"], eff_tok, timeout_sec=bounded_timeout)
-                    if (not has_disk_hw and (allowed_tiers is not None or required_gpu_tier is not None))
-                    else None
-                )
-                cand_tier, cand_vram = _extract_candidate_hardware_info(cand, health_meta)
+                cand_tier, cand_vram = _extract_candidate_hardware_info(cand, merged_hw)
                 if allowed_tiers is not None and (cand_tier not in allowed_tiers):
                     continue
                 if not _satisfies_explicit_tier_floor(cand_tier, cand_vram, required_gpu_tier):
@@ -6504,30 +6550,36 @@ def discover_warm_colab_endpoints(
                 enriched["vram_total_gib"] = cand_vram
                 enriched["resident_models"] = list(pr.get("models") or [])
                 enriched.update(_extract_live_probe_model_metadata(pr, target_model))
-                if isinstance(health_meta, Mapping):
-                    for hk in ("engine", "checkpoint_id", "memory_placement", "active_context_length", "host_ram_total_gib", "compute_capability"):
-                        if health_meta.get(hk) is not None:
-                            enriched[hk] = health_meta[hk]
+                # Ensure reconciled physical tier/VRAM are never clobbered back to generic labels
+                if cand_tier:
+                    enriched["gpu_tier"] = cand_tier
+                enriched["vram_total_gb"] = cand_vram
+                enriched["vram_total_gib"] = cand_vram
+                for hk in ("engine", "checkpoint_id", "memory_placement", "active_context_length", "host_ram_total_gib", "compute_capability", "accelerator_name"):
+                    if merged_hw.get(hk) is not None:
+                        enriched[hk] = merged_hw[hk]
                 enriched["_lease_info"] = lease_info
                 enriched["owner_session_slug"] = (
                     lease_info.get("owner_session_slug")
                     or cand.get("owner_session_slug")
                     or cand.get("session_slug")
                 )
-                exact_candidates.append((enriched, pr))
-                # Early-exit immediately when highest-priority candidate (or any exact match) succeeds
-                executor.shutdown(wait=False, cancel_futures=True)
-                return {
-                    "match_type": "exact_model_loaded",
-                    "candidate": enriched,
-                    "record": enriched,
-                    "probe": pr,
-                    "probed_count": len(ordered_candidates),
-                    "incompatible_live_endpoints": [],
-                    "leased_other_endpoints": [],
-                    "mismatched_live_endpoints": [],
-                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-                }
+                exact_candidates.append((cand["_priority_key"], enriched, pr))
+                # Early-exit immediately ONLY when the rank-0 highest-priority candidate succeeds
+                if cand["endpoint_url"] == top_priority_url:
+                    executor.shutdown(wait=False, cancel_futures=True)
+                    return {
+                        "match_type": "exact_model_loaded",
+                        "candidate": enriched,
+                        "record": enriched,
+                        "probe": pr,
+                        "probed_count": len(ordered_candidates),
+                        "incompatible_live_endpoints": [],
+                        "leased_other_endpoints": [],
+                        "mismatched_live_endpoints": [],
+                        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    }
+                continue
 
             if (
                 (pr.get("model_mismatch") or (pr.get("alive") and bool(pr.get("models"))))
@@ -6537,6 +6589,21 @@ def discover_warm_colab_endpoints(
                 mismatch_hits.append((cand, pr))
     finally:
         executor.shutdown(wait=False, cancel_futures=True)
+
+    if exact_candidates:
+        exact_candidates.sort(key=lambda item: item[0])
+        _, best_exact, best_exact_pr = exact_candidates[0]
+        return {
+            "match_type": "exact_model_loaded",
+            "candidate": best_exact,
+            "record": best_exact,
+            "probe": best_exact_pr,
+            "probed_count": len(ordered_candidates),
+            "incompatible_live_endpoints": [],
+            "leased_other_endpoints": [],
+            "mismatched_live_endpoints": [],
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
 
     # Evaluate live model-mismatch endpoints for in-place switch compatibility (only unleased idle GPUs unless allow_leased_switch)
     compatible_switches: List[Tuple[Tuple[float, Any], Dict[str, Any], Dict[str, Any], Dict[str, Any]]] = []
@@ -6558,19 +6625,14 @@ def discover_warm_colab_endpoints(
 
             tok_resolved = resolve_serving_bearer_token(record=cand)
             eff_tok = None if tok_resolved == "EMPTY" else tok_resolved
-            has_disk_hw = bool(
-                cand.get("gpu_tier")
-                or cand.get("gpu_type")
-                or cand.get("colab_gpu_type")
-                or cand.get("vram_total_gb")
-                or cand.get("vram_gb")
+            probe_hw = _extract_probe_hw_map(pr)
+            merged_hw = _maybe_enrich_health_for_generic_tier(
+                cand,
+                probe_hw,
+                eff_tok,
+                need_hw_for_filter=True,
             )
-            health_meta = (
-                None
-                if has_disk_hw
-                else _probe_endpoint_health_metadata(cand["endpoint_url"], eff_tok, timeout_sec=bounded_timeout)
-            )
-            cand_tier, cand_vram = _extract_candidate_hardware_info(cand, health_meta)
+            cand_tier, cand_vram = _extract_candidate_hardware_info(cand, merged_hw)
 
             other_leases = lease_info.get("other_active_leases") or []
             mismatch_summary = {
@@ -6615,9 +6677,9 @@ def discover_warm_colab_endpoints(
             if stack_models:
                 compat = verify_stack_vram_compatibility(
                     stack_models,
-                    available_vram_gb=cand_vram,
-                    active_gpu_tier=cand_tier,
+                    cand_tier or cand_vram,
                     config=config,
+                    engine_preference=(_normalize_engine_preference(engine_preference) if engine_preference else "auto"),
                 )
             else:
                 vram_check_kwargs: Dict[str, Any] = {
@@ -6628,8 +6690,8 @@ def discover_warm_colab_endpoints(
                 vc_sig = inspect.signature(verify_vram_compatibility)
                 if engine_preference and "engine_preference" in vc_sig.parameters:
                     vram_check_kwargs["engine_preference"] = _normalize_engine_preference(engine_preference)
-                if isinstance(health_meta, Mapping) and health_meta.get("host_ram_available_gib") is not None and "host_ram_avail_gib" in vc_sig.parameters:
-                    vram_check_kwargs["host_ram_avail_gib"] = float(health_meta["host_ram_available_gib"])
+                if merged_hw.get("host_ram_available_gib") is not None and "host_ram_avail_gib" in vc_sig.parameters:
+                    vram_check_kwargs["host_ram_avail_gib"] = float(merged_hw["host_ram_available_gib"])
                 compat = verify_vram_compatibility(
                     str(target_model or UNIFIED_MODEL_ALIAS),
                     **vram_check_kwargs,
@@ -6640,9 +6702,14 @@ def discover_warm_colab_endpoints(
                 if eff_tok:
                     enriched["bearer_token"] = eff_tok
                 resolved_tier = cand_tier or str(compat.get("inferred_gpu_tier") or "T4")
+                enriched.update(_extract_live_probe_model_metadata(pr, target_model))
                 enriched["gpu_tier"] = resolved_tier
                 enriched["vram_total_gb"] = cand_vram
+                enriched["vram_total_gib"] = cand_vram
                 enriched["resident_models"] = list(pr.get("models") or [])
+                for hk in ("engine", "checkpoint_id", "memory_placement", "active_context_length", "host_ram_total_gib", "compute_capability", "accelerator_name"):
+                    if merged_hw.get(hk) is not None:
+                        enriched[hk] = merged_hw[hk]
                 enriched["_lease_info"] = lease_info
                 enriched["owner_session_slug"] = (
                     lease_info.get("owner_session_slug")
@@ -6969,6 +7036,8 @@ def ensure_colab_serving_endpoint(
             stack_models=list(stack_models) if stack_models else None,
             agent_counts=agent_counts,
             model_allocations=model_allocations,
+            engine_preference=engine_preference,
+            enable_vision=enable_vision,
         )
     elif gpu_profile is not None and gpu_override:
         gpu_profile = dict(gpu_profile)
@@ -6995,7 +7064,12 @@ def ensure_colab_serving_endpoint(
             [{**(dict(m) if isinstance(m, Mapping) else {"model": str(m)}), "agent_count": int((agent_counts or {}).get((m.get("alias") if isinstance(m, Mapping) else str(m).split("@", 1)[0]), 1))} for m in raw_stack_models]
             if raw_stack_models else dict(agent_counts or {})
         )
-        alloc_res = _resolve_ssot_multi_model_agents(alloc_input, gpu_tier=tier_for_stack)
+        alloc_res = _resolve_ssot_multi_model_agents(
+            alloc_input,
+            gpu_tier=tier_for_stack,
+            engine_preference=engine_preference or "auto",
+            enable_vision=bool(enable_vision),
+        )
         resolved_stack_specs = [dict(m) for m in alloc_res["active_models"]]
         resolved_all_specs = [dict(m) for m in alloc_res["all_models"]]
         resolved_ag_counts = dict(alloc_res["agent_counts"])
@@ -7013,6 +7087,8 @@ def ensure_colab_serving_endpoint(
             stack_preset=str(eff_stack_preset) if eff_stack_preset else None,
             model_alias=model_alias,
             stack_models=list(raw_stack_models) if raw_stack_models else None,
+            engine_preference=engine_preference or "auto",
+            enable_vision=bool(enable_vision),
         )
         resolved_stack_specs = [dict(m) for m in stk_res["models"]]
         resolved_all_specs = resolved_stack_specs
