@@ -634,6 +634,13 @@ def _summarize_single_queue_demand(
             "needs_turbo_lora": any(
                 p in ("turbo_8step", "draft_turbo_8step", "swap_turbo_8step") for p in required_profiles
             ),
+            "needs_realism_lora": (
+                qkind == "episodes"
+                and any(
+                    p in ("realism_30step", "final_30step_realism", "final_30step", "realism")
+                    for p in required_profiles
+                )
+            ),
             "total_hot_objects": len(summaries),
         },
         summaries,
@@ -800,6 +807,7 @@ def list_batch_queue_jobs(
             "eligible_gpu_count": 0,
             "required_profiles": [],
             "needs_turbo_lora": False,
+            "needs_realism_lora": False,
             "total_hot_objects": 0,
         }
 
