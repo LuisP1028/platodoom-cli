@@ -679,6 +679,124 @@ class TestFS030VisualRetentionControls(unittest.TestCase):
         self.assertNotIn("createRetentionModeSelectJS", m_voices.group(1))
         self.assertNotIn("ret-mode-select", m_voices.group(1))
 
+        # Verify Character Swap UI wires the exact same retention selector & in-place updater
+        self.assertIn("updateSwapRetentionLineInPlaceJS", html)
+        self.assertIn("retention_mode: swapState.retentionMode", html)
+
+    def test_07_character_swap_retention_mode_controls(self) -> None:
+        from platodoom.character_swap import (
+            compile_character_swap_prompt,
+            format_character_swap_prompt,
+            validate_character_swap_prompt,
+            validate_swap_job_manifest,
+        )
+        from platodoom.films import FilmsValidationError
+
+        # 1. Invalid & audio-only tokens rejected fail-fast (HTTP 400 INVALID_RETENTION_MODE)
+        for bad in ("fully_copy", "partially_copy", "reference", "preserve_all", "bogus"):
+            with self.assertRaises(FilmsValidationError) as ctx:
+                compile_character_swap_prompt(
+                    {
+                        "swap_style": "meld",
+                        "prompt_mode": "verbatim",
+                        "instruction": "Replace person in <Video 1> with <Picture 1>.",
+                        "retention_mode": bad,
+                    }
+                )
+            self.assertEqual(ctx.exception.code, "INVALID_RETENTION_MODE")
+
+        # 2. Meld stamps locked <Subject 1> retention marker deterministically across all 4 modes + auto
+        captured_prompts: List[str] = []
+
+        def _fake_swap_llm(cmd: Any, **kwargs: Any) -> Any:
+            import types
+            prompt_str = cmd[-1] if isinstance(cmd, list) and cmd else str(cmd)
+            captured_prompts.append(prompt_str)
+            body = {
+                "lead_line": "Replace the person in <Video 1> with the character in <Picture 1>.",
+                "subject_1_def": "<Subject 1> is the person from <Picture 1>.",
+                "subject_2_def": "<Subject 2> is the scene from <Video 1>.",
+                "video_1_def": "<Video 1> is the source video.",
+                "summary": "Replace person in <Video 1> with <Subject 1>.",
+                "detailed_description": "Match motion of <Video 1> with <Subject 1>.",
+                "overall_soundscape": "Preserve source audio.",
+                "non_diegetic_music": "None.",
+            }
+            return types.SimpleNamespace(returncode=0, stdout=json.dumps(body), stderr="")
+
+        for mode, expected_marker in (
+            ("auto", "fully_preserved"),
+            ("fully_preserved", "fully_preserved"),
+            ("partially_preserved", "partially_preserved"),
+            ("attribute_transfer", "attribute_transfer"),
+            ("weak_reference", "weak_reference"),
+        ):
+            res = compile_character_swap_prompt(
+                {
+                    "swap_style": "meld",
+                    "prompt_mode": "refined",
+                    "backend": "agy-local",
+                    "instruction": "Replace the dancer in <Video 1> with <Picture 1>.",
+                    "retention_mode": mode,
+                },
+                agy_runner_fn=_fake_swap_llm,
+            )
+            self.assertEqual(res["retention_mode"], mode)
+            self.assertEqual(res["locked_retention_marker"], expected_marker)
+            self.assertIn(f"<Subject 1>: {expected_marker}", res["compiled_prompt"])
+            self.assertIn(f"LOCKED <Subject 1> retention_analysis marker: `{expected_marker}`", captured_prompts[-1])
+
+        # 3. Manual mismatch in 6-section meld prompt rejected fail-fast
+        mismatched = format_character_swap_prompt(
+            {},
+            sam_target="person",
+            has_audio=True,
+            retention_mode="fully_preserved",
+        )
+        with self.assertRaises(FilmsValidationError) as ctx_m:
+            validate_character_swap_prompt(
+                mismatched,
+                swap_style="meld",
+                retention_mode="attribute_transfer",
+            )
+        self.assertEqual(ctx_m.exception.code, "INVALID_RETENTION_MODE")
+
+        # 4. Audio-only marker on <Subject 1> rejected fail-fast
+        audio_spoof = mismatched.replace("<Subject 1>: fully_preserved", "<Subject 1>: fully_copy")
+        with self.assertRaises(FilmsValidationError) as ctx_a:
+            validate_character_swap_prompt(audio_spoof, swap_style="meld", retention_mode="auto")
+        self.assertEqual(ctx_a.exception.code, "INVALID_RETENTION_MODE")
+
+        # 5. Swap job manifest persists retention_mode & stays backward-compatible when omitted
+        meld_weak = format_character_swap_prompt({}, sam_target="person", has_audio=True, retention_mode="weak_reference")
+        job_val = validate_swap_job_manifest(
+            {
+                "channel_id": "character-swap",
+                "swap_style": "meld",
+                "execution_mode": "full_swap",
+                "prompt": meld_weak,
+                "source_video": {"object_path": "refs/videos/src.mp4", "name": "src.mp4", "duration_sec": 5.0},
+                "character_image": {
+                    "object_path": "refs/people/me.png",
+                    "name": "me.png",
+                    "retention_mode": "weak_reference",
+                },
+            }
+        )
+        self.assertEqual(job_val["character_image"]["retention_mode"], "weak_reference")
+
+        legacy_job = validate_swap_job_manifest(
+            {
+                "channel_id": "character-swap",
+                "swap_style": "true_replace",
+                "execution_mode": "full_swap",
+                "prompt": "Replace the person in <Video 1> with the character in <Picture 1>.",
+                "source_video": {"object_path": "refs/videos/src.mp4", "name": "src.mp4", "duration_sec": 5.0},
+                "character_image": {"object_path": "refs/people/me.png", "name": "me.png"},
+            }
+        )
+        self.assertEqual(legacy_job["character_image"]["retention_mode"], "auto")
+
 
 if __name__ == "__main__":
     unittest.main()

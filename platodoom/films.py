@@ -9069,6 +9069,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     jobs: [],
     selectedVideoId: null,
     selectedCharacterId: null,
+    retentionMode: "auto",
     swapStyle: "true_replace",
     promptMode: "refined",
     backend: "agy-local",
@@ -14522,6 +14523,27 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         meta.textContent = (p.width && p.height ? `${{p.width}}×${{p.height}}` : fmtBytes(p.size_bytes || 0)) + (lowRes ? " · ⚠ <768px" : "");
         foot.appendChild(nm);
         foot.appendChild(meta);
+        if (isSel) {{
+          const swapRetRef = Object.assign({{}}, p, {{
+            kind: "person",
+            category: "people",
+            retention_mode: swapState.retentionMode || "auto",
+          }});
+          const swapRetSel = createRetentionModeSelectJS(
+            swapRetRef,
+            {{ preset: "photorealistic", is_stylized: false, label: "Photorealistic (Default)" }},
+            (nextMode) => {{
+              swapState.retentionMode = nextMode;
+              updateSwapRetentionLineInPlaceJS();
+              renderSwapCharGrid();
+              updateSwapPromptGuardChips();
+            }},
+            `Retention mode for ${{p.name || "character"}} (<Picture 1>)`,
+          );
+          swapRetSel.style.width = "100%";
+          swapRetSel.style.marginTop = "4px";
+          foot.appendChild(swapRetSel);
+        }}
         tile.appendChild(thumb);
         tile.appendChild(foot);
         grid.appendChild(tile);
@@ -14533,11 +14555,49 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     if (boundEl) {{
       if (selChar) {{
         const lowRes = selChar.width && selChar.height && Math.min(Number(selChar.width), Number(selChar.height)) < 768;
-        boundEl.textContent = `Bound <Picture 1>: ${{selChar.name}}${{selChar.width && selChar.height ? ` (${{selChar.width}}×${{selChar.height}})` : ""}}${{lowRes ? " · Non-blocking advisory: short edge < 768px" : ""}}`;
+        const retMode = normalizeVisualRetentionModeJS(swapState.retentionMode || "auto");
+        const lockedMk = retMode === "auto" ? "fully_preserved" : retMode;
+        const retNote = swapState.swapStyle === "meld"
+          ? ` · Retention: ${{lockedMk}}`
+          : ` · Retention (${{lockedMk}}) applies in Meld mode (True Replace always replaces directly)`;
+        boundEl.textContent = `Bound <Picture 1>: ${{selChar.name}}${{selChar.width && selChar.height ? ` (${{selChar.width}}×${{selChar.height}})` : ""}}${{lowRes ? " · Non-blocking advisory: short edge < 768px" : ""}}${{retNote}}`;
       }} else {{
         boundEl.textContent = "Click one portrait above to bind <Picture 1> (strictly 1 character per swap job).";
       }}
     }}
+  }}
+
+  function updateSwapRetentionLineInPlaceJS() {{
+    const ta = $("swapCompiledPromptInput");
+    const raw = (ta ? ta.value : swapState.compiledPrompt) || "";
+    if (!raw || !raw.includes("retention_analysis:") || !raw.includes("detailed_description:")) return false;
+    const retMode = normalizeVisualRetentionModeJS(swapState.retentionMode || "auto");
+    const lockedMk = retMode === "auto" ? "fully_preserved" : retMode;
+    const newLine = lockedMk === "fully_preserved"
+      ? "<Subject 1>: fully_preserved (face, hair, clothing, identity, and rendering medium from <Picture 1>)."
+      : `<Subject 1>: ${{lockedMk}} - ${{buildDefaultRetentionExplanationJS("person", lockedMk, {{ provenance: "raw_photo" }}, false)}}`;
+    const parts = raw.split("retention_analysis:");
+    const head = parts[0];
+    const rest = parts.slice(1).join("retention_analysis:");
+    const detIdx = rest.indexOf("detailed_description:");
+    if (detIdx < 0) return false;
+    const retBody = rest.slice(0, detIdx);
+    const tail = rest.slice(detIdx);
+    const lines = retBody.split(/\\r?\\n/);
+    let replaced = false;
+    const nextLines = lines.map((ln) => {{
+      const tr = ln.trim();
+      if (!replaced && tr.includes(":") && /^<\\s*Subject\\s+1\\s*>/i.test(tr.split(":", 1)[0].trim())) {{
+        replaced = true;
+        return newLine;
+      }}
+      return ln;
+    }});
+    if (!replaced) return false;
+    const updated = `${{head}}retention_analysis:${{nextLines.join("\\n")}}${{tail}}`;
+    swapState.compiledPrompt = updated;
+    if (ta) ta.value = updated;
+    return true;
   }}
 
   function renderSwapOrthoInline() {{
@@ -14680,6 +14740,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           ? "Apply Verbatim Prompt (< 10 ms)"
           : (isTrueReplace ? "Compile Swap Prompt (True Replace)" : "Compile 6-Section Prompt (Meld)"));
     }}
+    if (typeof renderSwapCharGrid === "function") renderSwapCharGrid();
   }}
 
   function updateSwapPromptGuardChips() {{
@@ -14692,6 +14753,17 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const hasTag = /\\[video editing \\+ reference generation\\]/i.test(txt);
     const hasPartial = /<Video 1>\\s*:\\s*partially_preserved/i.test(txt);
     const hasRealism = /\\br34l1sm\\b/i.test(txt);
+    const retMode = normalizeVisualRetentionModeJS(swapState.retentionMode || "auto");
+    const lockedMk = retMode === "auto" ? "fully_preserved" : retMode;
+    let s1Marker = "";
+    if (txt.includes("retention_analysis:") && txt.includes("detailed_description:")) {{
+      const retBody = txt.split("retention_analysis:")[1].split("detailed_description:")[0];
+      const s1Ln = retBody.split(/\\r?\\n/).map((l) => l.trim()).find((l) => l.includes(":") && /^<\\s*Subject\\s+1\\s*>/i.test(l.split(":", 1)[0].trim()));
+      if (s1Ln) {{
+        const mm = s1Ln.split(":", 2)[1].trim().match(/^([a-z][a-z0-9_]*)\\b/i);
+        s1Marker = mm ? mm[1].toLowerCase() : "";
+      }}
+    }}
 
     chips.textContent = "";
     const add = (cls, label) => {{
@@ -14707,6 +14779,12 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       add("guard-mode", "Verbatim Pass-Through");
     }} else if (!isTrueReplace) {{
       add(hasTag ? "guard-ok" : "guard-warn", hasTag ? "[video editing + ref gen] ✓" : "6-Section Tag Pending");
+      if (s1Marker) {{
+        const okS1 = retMode === "auto"
+          ? VALID_VISUAL_RETENTION_MARKERS_JS.includes(s1Marker)
+          : (s1Marker === lockedMk);
+        add(okS1 ? "guard-ok" : "guard-err", okS1 ? `<Subject 1>: ${{s1Marker}} ✓` : `Retention: ${{s1Marker}} ≠ ${{lockedMk}}`);
+      }}
       add(hasPartial ? "guard-ok" : "guard-warn", hasPartial ? "partially_preserved ✓" : "Check retention_analysis");
     }}
     add(hasRealism ? "guard-err" : "guard-ok", hasRealism ? "FORBIDDEN r34l1sm!" : "r34l1sm OFF ✓");
@@ -14737,6 +14815,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           instruction: instr,
           source_video: getSelectedSwapVideo(),
           character_image: getSelectedSwapCharacter(),
+          retention_mode: swapState.retentionMode || "auto",
           sam_target: swapState.samTarget || "person",
         }}),
       }});
@@ -14868,6 +14947,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         width: chr.width || 0,
         height: chr.height || 0,
         size_bytes: chr.size_bytes || 0,
+        retention_mode: swapState.retentionMode || "auto",
       }},
       prompt_mode: swapState.promptMode === "verbatim" ? "verbatim" : "refined",
       compiler_backend: swapState.promptMode === "verbatim" ? "verbatim" : (swapState.backend || "agy-local"),

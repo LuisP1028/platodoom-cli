@@ -35,6 +35,12 @@ from platodoom.films import (
     MAX_VIDEO_UPLOAD_FILE_BYTES,
     sanitize_reference_filename,
 )
+from platodoom.visual_styles import (
+    FORBIDDEN_AUDIO_ONLY_RETENTION_MARKERS,
+    VALID_VISUAL_RETENTION_MARKERS,
+    build_default_retention_explanation,
+    normalize_visual_retention_mode,
+)
 
 # ---------------------------------------------------------------------------
 # Authoritative Upstream Model & Hardware Constants
@@ -913,6 +919,31 @@ CHARACTER_SWAP_COMPILE_JSON_SCHEMA: Dict[str, Any] = {
 _R34L1SM_RE = re.compile(r"\br34l1sm\b[\.,:]*[ \t]*", flags=re.IGNORECASE)
 _VIDEO_1_RE = re.compile(r"<\s*Video\s+1\s*>", flags=re.IGNORECASE)
 _PICTURE_1_RE = re.compile(r"<\s*Picture\s+1\s*>", flags=re.IGNORECASE)
+_SWAP_SUBJECT_1_RE = re.compile(r"<\s*Subject\s+1\s*>", flags=re.IGNORECASE)
+_SWAP_RET_MARKER_RE = re.compile(r"^([a-z][a-z0-9_]*)\b", flags=re.IGNORECASE)
+
+
+def validate_swap_retention_mode(
+    raw: Any,
+    *,
+    field_label: str = "Character reference (<Picture 1>) retention_mode",
+) -> str:
+    """Validate optional manual visual retention mode on Character Swap `<Picture 1>`."""
+    try:
+        return normalize_visual_retention_mode(raw, allow_auto=True)
+    except ValueError as exc:
+        raise FilmsValidationError(
+            "INVALID_RETENTION_MODE",
+            f"{field_label}: {exc}",
+            status_code=400,
+            details={"field": field_label, "invalid_value": raw},
+        ) from exc
+
+
+def resolve_swap_subject_retention_marker(raw_mode: Any) -> Tuple[str, str]:
+    """Return `(normalized_mode, locked_marker)` for Character Swap `<Subject 1>`."""
+    mode = validate_swap_retention_mode(raw_mode)
+    return mode, ("fully_preserved" if mode == "auto" else mode)
 
 
 def _strip_forbidden_tokens(text: str) -> str:
@@ -926,13 +957,15 @@ def format_character_swap_prompt(
     *,
     sam_target: str = "person",
     has_audio: Optional[bool] = True,
+    retention_mode: Any = "auto",
 ) -> str:
     """
     Deterministically assembles Akatz's verified 6-section `[video editing + reference generation]`
     Character Swap prompt, stripping any accidental `r34l1sm` token and guaranteeing exact
-    section order, reference tags (`<Video 1>`, `<Picture 1>`), and retention tags.
+    section order, reference tags (`<Video 1>`, `<Picture 1>`), and locked `<Subject 1>` retention marker.
     """
     target_desc = str(sam_target or "person").strip() or "person"
+    _norm_mode, locked_s1_marker = resolve_swap_subject_retention_marker(retention_mode)
 
     lead_line = _strip_forbidden_tokens(str(fields.get("lead_line") or ""))
     if not lead_line:
@@ -980,9 +1013,14 @@ def format_character_swap_prompt(
         )
     summary_line = f"[video editing + reference generation] {summary_raw}"
 
+    s1_ret_line = (
+        "<Subject 1>: fully_preserved (face, hair, clothing, identity, and rendering medium from <Picture 1>)."
+        if locked_s1_marker == "fully_preserved"
+        else f"<Subject 1>: {locked_s1_marker} - {build_default_retention_explanation('person', locked_s1_marker)}"
+    )
     retention_block = "\n".join(
         [
-            "<Subject 1>: fully_preserved (face, hair, clothing, identity, and rendering medium from <Picture 1>).",
+            s1_ret_line,
             "<Subject 2>: fully_preserved (background, lighting, environment, objects, and other people from <Video 1>).",
             "<Video 1>: partially_preserved (source framing, camera movement, timing, and target performance retained while replacing the selected person with <Subject 1>).",
         ]
@@ -1053,14 +1091,18 @@ def validate_character_swap_prompt(
     *,
     prompt_mode: str = "refined",
     swap_style: str = DEFAULT_SWAP_STYLE,
+    retention_mode: Any = "auto",
     strict_tags: bool = True,
 ) -> Dict[str, Any]:
     """
     Validates a Character Swap prompt in `true_replace` or `meld` style (`refined` or `verbatim`).
-    Hard-rejects `r34l1sm` trigger tokens (`HTTP 400 FORBIDDEN_PROFILE_COMBO`).
+    Hard-rejects `r34l1sm` trigger tokens (`HTTP 400 FORBIDDEN_PROFILE_COMBO`), invalid retention
+    modes (`HTTP 400 INVALID_RETENTION_MODE`), and `<Subject 1>` retention marker drift when an
+    explicit manual override is set on a 6-section `meld` prompt.
     Returns warnings and structural flags.
     """
     style = normalize_swap_style(swap_style, default=DEFAULT_SWAP_STYLE, strict=False)
+    norm_ret_mode, locked_s1_marker = resolve_swap_subject_retention_marker(retention_mode)
     text = str(prompt or "").strip()
     if not text:
         raise FilmsValidationError(
@@ -1101,9 +1143,49 @@ def validate_character_swap_prompt(
     if style == "meld" and prompt_mode == "refined" and is_six_section and not has_video_edit_tag:
         warnings.append("6-section prompt summary should use '[video editing + reference generation]'.")
 
+    s1_actual_marker: Optional[str] = None
+    if is_six_section:
+        ret_sec = text.split("retention_analysis:", 1)[1].split("detailed_description:", 1)[0]
+        ret_lines = [ln.strip() for ln in ret_sec.splitlines() if ln.strip()]
+        s1_lines = [ln for ln in ret_lines if ":" in ln and _SWAP_SUBJECT_1_RE.search(ln.split(":", 1)[0])]
+        if s1_lines:
+            rhs = s1_lines[0].split(":", 1)[1].strip()
+            mk_match = _SWAP_RET_MARKER_RE.match(rhs)
+            s1_actual_marker = mk_match.group(1).lower() if mk_match else ""
+            if s1_actual_marker in FORBIDDEN_AUDIO_ONLY_RETENTION_MARKERS:
+                raise FilmsValidationError(
+                    "INVALID_RETENTION_MODE",
+                    f"<Subject 1> in retention_analysis: uses audio-only marker '{s1_actual_marker}', which is forbidden on visual references. "
+                    f"Use one of: {', '.join(VALID_VISUAL_RETENTION_MARKERS)}.",
+                    status_code=400,
+                    details={"actual_marker": s1_actual_marker},
+                )
+            if s1_actual_marker not in VALID_VISUAL_RETENTION_MARKERS:
+                raise FilmsValidationError(
+                    "INVALID_RETENTION_MODE",
+                    f"<Subject 1> in retention_analysis: must lead with a valid visual marker "
+                    f"({', '.join(VALID_VISUAL_RETENTION_MARKERS)}); got '{s1_actual_marker or '(missing)'}'.",
+                    status_code=400,
+                    details={"actual_marker": s1_actual_marker},
+                )
+            if norm_ret_mode != "auto" and s1_actual_marker != locked_s1_marker:
+                raise FilmsValidationError(
+                    "INVALID_RETENTION_MODE",
+                    f"<Subject 1> in retention_analysis: uses '{s1_actual_marker}', which disagrees with the explicit "
+                    f"manual retention override '{locked_s1_marker}'.",
+                    status_code=400,
+                    details={
+                        "expected_marker": locked_s1_marker,
+                        "actual_marker": s1_actual_marker,
+                    },
+                )
+
     return {
         "ok": True,
         "swap_style": style,
+        "retention_mode": norm_ret_mode,
+        "locked_retention_marker": locked_s1_marker,
+        "subject_1_retention_marker": s1_actual_marker,
         "has_video_1": has_video_1,
         "has_picture_1": has_picture_1,
         "is_six_section": is_six_section,
@@ -1161,6 +1243,8 @@ def compile_character_swap_prompt(
     sam_target = str(request.get("sam_target") or request.get("target_description") or "person").strip() or "person"
     source_video = request.get("source_video") if isinstance(request.get("source_video"), Mapping) else {}
     character_image = request.get("character_image") if isinstance(request.get("character_image"), Mapping) else {}
+    raw_retention = request.get("retention_mode") if "retention_mode" in request else character_image.get("retention_mode")
+    retention_mode, locked_retention_marker = resolve_swap_subject_retention_marker(raw_retention)
     has_audio = source_video.get("has_audio")
 
     # 1. Verbatim Mode (< 10 ms, 0 LLM calls)
@@ -1169,6 +1253,7 @@ def compile_character_swap_prompt(
             raw_instruction,
             prompt_mode="verbatim",
             swap_style=swap_style,
+            retention_mode=retention_mode,
             strict_tags=False,
         )
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -1176,6 +1261,8 @@ def compile_character_swap_prompt(
             "ok": True,
             "swap_style": swap_style,
             "ref_image_size": ref_image_size,
+            "retention_mode": retention_mode,
+            "locked_retention_marker": locked_retention_marker,
             "prompt_mode": "verbatim",
             "prompt_refiner_enabled": False,
             "backend": "verbatim",
@@ -1220,7 +1307,9 @@ def compile_character_swap_prompt(
             f"INPUT METADATA:\n"
             f"- <Video 1>: {', '.join(vid_meta_parts) or 'source performance video'}\n"
             f"- <Picture 1>: {', '.join(char_meta_parts) or 'character reference image'}\n"
-            f"- SAM Target Person Description: {sam_target}\n\n"
+            f"- SAM Target Person Description: {sam_target}\n"
+            f"- LOCKED <Subject 1> retention_analysis marker: `{locked_retention_marker}` "
+            f"({'OPERATOR-PINNED OVERRIDE' if retention_mode != 'auto' else 'AUTO-LOCKED'}) — align `subject_1_def` and `detailed_description` with this retention strength; DO NOT invent or change the marker.\n\n"
             f"USER SWAP INSTRUCTION:\n{raw_instruction}\n\n"
             "Expand the user swap instruction into concise, high-fidelity values for the JSON schema fields: "
             "`lead_line`, `subject_1_def`, `subject_2_def`, `video_1_def`, `summary`, `detailed_description`, "
@@ -1371,17 +1460,21 @@ def compile_character_swap_prompt(
             payload,
             sam_target=sam_target,
             has_audio=has_audio if isinstance(has_audio, bool) else None,
+            retention_mode=retention_mode,
         )
     validation = validate_character_swap_prompt(
         compiled_prompt,
         prompt_mode="refined",
         swap_style=swap_style,
+        retention_mode=retention_mode,
         strict_tags=True,
     )
     return {
         "ok": True,
         "swap_style": swap_style,
         "ref_image_size": ref_image_size,
+        "retention_mode": retention_mode,
+        "locked_retention_marker": locked_retention_marker,
         "prompt_mode": "refined",
         "prompt_refiner_enabled": True,
         "backend": backend,
@@ -1667,11 +1760,15 @@ def validate_swap_job_manifest(
         missing_code="MISSING_CHARACTER_IMAGE",
         slot_label="Character reference image (<Picture 1>)",
     )
+    char_retention_mode, _locked_char_marker = resolve_swap_subject_retention_marker(
+        raw_char.get("retention_mode") if "retention_mode" in raw_char else manifest.get("retention_mode")
+    )
     character_image_out: Dict[str, Any] = {
         **char_base,
         "size_bytes": int(raw_char.get("size_bytes") or 0),
         "width": int(raw_char.get("width") or 0) or None,
         "height": int(raw_char.get("height") or 0) or None,
+        "retention_mode": char_retention_mode,
     }
 
     # Trim / slice controls
@@ -1743,6 +1840,7 @@ def validate_swap_job_manifest(
         prompt_text,
         prompt_mode=prompt_mode,
         swap_style=swap_style,
+        retention_mode=char_retention_mode,
         strict_tags=(exec_mode == "full_swap"),
     )
 
