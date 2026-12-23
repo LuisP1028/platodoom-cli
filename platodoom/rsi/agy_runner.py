@@ -28,6 +28,195 @@ _SANITIZE_SEG_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 _agy_clean_lock = threading.Lock()
 
+READ_ONLY_DENIED_TOOLS: Tuple[str, ...] = (
+    "write_file",
+    "edit_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "write_to_file",
+    "write",
+    "edit",
+    "apply_patch",
+    "delete_file",
+)
+SHELL_DENIED_TOOLS: Tuple[str, ...] = (
+    "run_command",
+    "bash",
+    "shell",
+    "execute_command",
+    "terminal",
+)
+
+
+def build_read_only_deny_settings(*, deny_shell: bool = False) -> Dict[str, Any]:
+    """Builds AGY tool-denial rules enforcing read-only (and optional shell-free) execution."""
+    denied = list(READ_ONLY_DENIED_TOOLS)
+    if deny_shell:
+        denied.extend(SHELL_DENIED_TOOLS)
+    return {"denied_tools": denied, "read_only": True, "deny_shell": bool(deny_shell)}
+
+
+def build_mcp_deny_settings(
+    allowed_servers: Sequence[str],
+    all_host_servers: Sequence[str],
+) -> Dict[str, Any]:
+    """Computes the set of host MCP servers to deny given a per-role allowlist."""
+    allow_set = {str(s).strip() for s in (allowed_servers or ()) if str(s).strip()}
+    denied = sorted(
+        {str(s).strip() for s in (all_host_servers or ()) if str(s).strip() and str(s).strip() not in allow_set}
+    )
+    return {"allowed_mcp_servers": sorted(allow_set), "denied_mcp_servers": denied}
+
+
+def prepare_scoped_mcp_workdir(
+    work_dir: Path | str,
+    allowed_mcp_servers: Sequence[str],
+    *,
+    raw_host_mcp_configs: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Writes a git-excluded `<work_dir>/.agents/mcp_config.json` (`0o600`) scoped to `allowed_mcp_servers`.
+
+    NEVER mutates `~/.gemini/config/mcp_config.json`. Adds `.agents/` to `.git/info/exclude`
+    when `work_dir` is inside a git repo and returns a cleanup callback.
+    """
+    wd = Path(work_dir).expanduser().resolve()
+    ensure_dir_cached(wd)
+    agents_dir = wd / ".agents"
+    ensure_dir_cached(agents_dir)
+    mcp_cfg_path = agents_dir / "mcp_config.json"
+
+    allow_set = {str(s).strip() for s in (allowed_mcp_servers or ()) if str(s).strip()}
+    filtered: Dict[str, Any] = {}
+    if isinstance(raw_host_mcp_configs, Mapping):
+        for name, cfg in raw_host_mcp_configs.items():
+            if str(name).strip() in allow_set:
+                filtered[str(name).strip()] = cfg
+
+    payload = json.dumps({"mcpServers": filtered}, indent=2, ensure_ascii=False) + "\n"
+    mcp_cfg_path.write_text(payload, encoding="utf-8")
+    try:
+        os.chmod(mcp_cfg_path, 0o600)
+    except OSError:
+        pass
+
+    # Ensure `.agents/` is excluded from git status without touching tracked .gitignore
+    dot_git = wd / ".git"
+    git_dir: Optional[Path] = None
+    if dot_git.is_dir():
+        git_dir = dot_git
+    elif dot_git.is_file():
+        try:
+            raw = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+            if raw.lower().startswith("gitdir:"):
+                gd = Path(raw.split(":", 1)[1].strip())
+                git_dir = gd if gd.is_absolute() else (wd / gd).resolve()
+        except OSError:
+            git_dir = None
+    if git_dir is not None:
+        info_dir = git_dir / "info"
+        exclude_file = info_dir / "exclude"
+        try:
+            info_dir.mkdir(parents=True, exist_ok=True)
+            existing = exclude_file.read_text(encoding="utf-8") if exclude_file.is_file() else ""
+            lines = existing.splitlines()
+            if ".agents/" not in lines:
+                new_text = (existing.rstrip("\n") + "\n.agents/\n") if existing.strip() else ".agents/\n"
+                exclude_file.write_text(new_text, encoding="utf-8")
+        except OSError:
+            pass
+
+    def _cleanup() -> None:
+        try:
+            if mcp_cfg_path.is_file():
+                mcp_cfg_path.unlink()
+            if agents_dir.is_dir() and not any(agents_dir.iterdir()):
+                agents_dir.rmdir()
+        except OSError:
+            pass
+
+    return {
+        "mcp_config_path": str(mcp_cfg_path),
+        "allowed_servers": sorted(filtered.keys()),
+        "cleanup": _cleanup,
+    }
+
+
+def query_agy_usage_json(
+    *,
+    timeout_sec: float = 8.0,
+    cancel_event: Optional[threading.Event] = None,
+    paths: Optional[RsiPaths] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Queries `agy usage --json` and normalizes quota bucket remaining fractions cleanly."""
+    if cancel_event is not None and cancel_event.is_set():
+        return None
+    eff_paths = paths if paths is not None else resolve_rsi_paths(env=env)
+    agy_exe = str(eff_paths.agy_bin)
+    if not (os.path.isfile(agy_exe) or shutil.which(agy_exe, path=(env or os.environ).get("PATH"))):
+        return None
+    try:
+        proc = subprocess.run(
+            [agy_exe, "usage", "--json"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=max(1.0, float(timeout_sec)),
+            env=dict(env) if env is not None else None,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    raw_out = str(proc.stdout or "").strip()
+    if not raw_out:
+        return None
+    try:
+        parsed = json.loads(raw_out)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+
+    # Normalize buckets -> by_quota_bucket
+    buckets_raw = parsed.get("buckets") or parsed.get("models") or parsed.get("quotas") or []
+    by_bucket: Dict[str, Dict[str, Any]] = {}
+    if isinstance(parsed.get("by_quota_bucket"), dict):
+        by_bucket = dict(parsed["by_quota_bucket"])
+    elif isinstance(buckets_raw, list):
+        for b in buckets_raw:
+            if not isinstance(b, dict):
+                continue
+            model_name = str(b.get("model") or b.get("name") or b.get("bucket") or "gemini")
+            bkey = infer_quota_bucket(model_name, "agy")
+            frac = b.get("remaining_fraction")
+            if frac is None and isinstance(b.get("remaining_percent"), (int, float)):
+                frac = float(b["remaining_percent"]) / 100.0
+            frac_f = float(frac) if isinstance(frac, (int, float)) else 1.0
+            reset_iso = b.get("reset_at_iso") or b.get("reset_at") or b.get("resets_at")
+            entry = by_bucket.setdefault(
+                bkey,
+                {
+                    "min_remaining_fraction": frac_f,
+                    "exhausted": frac_f <= 0.0,
+                    "reset_at_iso": reset_iso if isinstance(reset_iso, str) else None,
+                    "buckets": [],
+                },
+            )
+            entry["min_remaining_fraction"] = min(float(entry["min_remaining_fraction"]), frac_f)
+            entry["exhausted"] = entry["min_remaining_fraction"] <= 0.0
+            if not entry.get("reset_at_iso") and isinstance(reset_iso, str):
+                entry["reset_at_iso"] = reset_iso
+            entry["buckets"].append(b)
+    return {
+        "queried_at": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+        "by_quota_bucket": by_bucket,
+        "raw": parsed,
+    }
+
 
 class AgyExecutionError(RuntimeError):
     """Raised when an `agy -p` stream-json invocation fails, aborts, or hits 429 quota."""
@@ -44,6 +233,8 @@ class AgyExecutionError(RuntimeError):
         reset_wait_sec: Optional[float] = None,
         reset_at_iso: Optional[str] = None,
         agy_error: Optional[Dict[str, Any]] = None,
+        read_only_violations: Optional[Sequence[str]] = None,
+        mcp_violations: Optional[Sequence[str]] = None,
     ) -> None:
         super().__init__(message)
         self.conversation_id: Optional[str] = conversation_id
@@ -54,6 +245,8 @@ class AgyExecutionError(RuntimeError):
         self.reset_wait_sec: Optional[float] = reset_wait_sec
         self.reset_at_iso: Optional[str] = reset_at_iso
         self.agy_error: Optional[Dict[str, Any]] = agy_error
+        self.read_only_violations: List[str] = list(read_only_violations or ())
+        self.mcp_violations: List[str] = list(mcp_violations or ())
 
 
 @dataclass
@@ -64,6 +257,8 @@ class AgyTurnResult:
     structured_output: Any
     duration_seconds: Optional[float]
     usage: Optional[Dict[str, Any]]
+    read_only_violations: Tuple[str, ...] = ()
+    mcp_violations: Tuple[str, ...] = ()
 
 
 def _normalize_add_dirs(add_dirs: Sequence[Path | str]) -> List[str]:
@@ -201,6 +396,12 @@ def run_agy_stream_json(
     cancel_event: Optional[threading.Event] = None,
     on_conversation_id: Optional[Callable[[str], None]] = None,
     paths: Optional[RsiPaths] = None,
+    read_only: bool = False,
+    deny_shell: bool = False,
+    allowed_mcp_servers: Optional[Sequence[str]] = None,
+    fail_on_read_only_violation: bool = False,
+    fail_on_mcp_violation: bool = False,
+    env: Optional[Mapping[str, str]] = None,
 ) -> AgyTurnResult:
     """
     Executes one headless `agy -p --output-format stream-json` turn, immediately reporting
@@ -237,9 +438,27 @@ def run_agy_stream_json(
         args.extend(["--add-dir", d])
     args.extend(["--disable-slash-commands", "--dangerously-skip-permissions"])
 
+    child_env = dict(os.environ)
+    if env is not None:
+        child_env.update({str(k): str(v) for k, v in env.items()})
+    if read_only:
+        child_env["AGY_READ_ONLY"] = "1"
+    if deny_shell:
+        child_env["AGY_DENY_SHELL"] = "1"
+
+    denied_tools_set = set(READ_ONLY_DENIED_TOOLS) if read_only else set()
+    if deny_shell:
+        denied_tools_set.update(SHELL_DENIED_TOOLS)
+    allowed_mcp_set = (
+        {str(s).strip() for s in allowed_mcp_servers if str(s).strip()}
+        if allowed_mcp_servers is not None
+        else None
+    )
+
     proc = subprocess.Popen(
         args,
         cwd=str(eff_cwd),
+        env=child_env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -292,6 +511,8 @@ def run_agy_stream_json(
     result_payload: Optional[Dict[str, Any]] = None
     streamed_deltas: List[str] = []
     agy_error_lines: List[str] = []
+    ro_violations: List[str] = []
+    mcp_violations: List[str] = []
 
     try:
         for raw_line in proc.stdout:
@@ -329,6 +550,31 @@ def run_agy_stream_json(
             if ev.get("event") == "step_update" and step_update is not None:
                 if step_update.get("step_type") == "agent_response" and isinstance(step_update.get("text_delta"), str):
                     streamed_deltas.append(step_update["text_delta"])
+                # Layer 2 live tool-call enforcement
+                tool_name = str(
+                    step_update.get("tool_name")
+                    or (step_update.get("tool_call") or {}).get("name")
+                    or ""
+                ).strip()
+                if tool_name:
+                    if tool_name in denied_tools_set:
+                        ro_violations.append(tool_name)
+                        if fail_on_read_only_violation:
+                            abort_reason.append(f"Read-only/deny-shell violation: disallowed tool '{tool_name}'")
+                            _terminate_process_gracefully(proc)
+                            break
+                    if allowed_mcp_set is not None and (tool_name == "call_mcp_tool" or tool_name.startswith("mcp__")):
+                        srv = str(
+                            step_update.get("server_name")
+                            or ((step_update.get("tool_call") or {}).get("args") or {}).get("ServerName")
+                            or (tool_name.split("__")[1] if tool_name.startswith("mcp__") and "__" in tool_name[5:] else "")
+                        ).strip()
+                        if srv and srv not in allowed_mcp_set:
+                            mcp_violations.append(f"{srv}:{tool_name}")
+                            if fail_on_mcp_violation:
+                                abort_reason.append(f"MCP allowlist violation: server '{srv}' not in {sorted(allowed_mcp_set)}")
+                                _terminate_process_gracefully(proc)
+                                break
             elif ev.get("event") == "result" and ev_result is not None:
                 result_payload = ev_result
     finally:
@@ -355,6 +601,8 @@ def run_agy_stream_json(
             exit_code=exit_code,
             is_quota_exhausted=False,
             quota_bucket=infer_quota_bucket(model, "agy"),
+            read_only_violations=ro_violations,
+            mcp_violations=mcp_violations,
         )
 
     raw_status = (
@@ -436,6 +684,8 @@ def run_agy_stream_json(
         structured_output=structured_output,
         duration_seconds=duration_sec,
         usage=usage,
+        read_only_violations=tuple(ro_violations),
+        mcp_violations=tuple(mcp_violations),
     )
 
 

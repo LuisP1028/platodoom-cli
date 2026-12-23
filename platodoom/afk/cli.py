@@ -67,6 +67,41 @@ from platodoom.afk.tools.cli import run_tools_cli
 from platodoom.afk.tools.redact import redact_text
 
 _SUBCOMMAND_HANDLERS: Dict[str, Callable[..., int]] = {}
+_PART2_REGISTERED: bool = False
+
+
+def _ensure_part2_handlers_registered() -> None:
+    """Lazily registers Part 2 native AFK subcommand handlers without clobbering custom overrides."""
+    global _PART2_REGISTERED
+    if _PART2_REGISTERED:
+        return
+    _PART2_REGISTERED = True
+    try:
+        from platodoom.afk.appliance import handle_afk_on_cli
+        from platodoom.afk.coordinator import (
+            handle_afk_drain_cli,
+            handle_afk_off_cli,
+            handle_afk_preflight_cli,
+            handle_afk_run_once_cli,
+            handle_afk_run_spec_cli,
+            handle_afk_status_cli,
+        )
+
+        defaults: Dict[str, Callable[..., int]] = {
+            "on": handle_afk_on_cli,
+            "start": handle_afk_on_cli,
+            "off": handle_afk_off_cli,
+            "stop": handle_afk_off_cli,
+            "drain": handle_afk_drain_cli,
+            "run-once": handle_afk_run_once_cli,
+            "run-spec": handle_afk_run_spec_cli,
+            "status": handle_afk_status_cli,
+            "preflight": handle_afk_preflight_cli,
+        }
+        for name, fn in defaults.items():
+            _SUBCOMMAND_HANDLERS.setdefault(name, fn)
+    except Exception:
+        _PART2_REGISTERED = False
 
 
 def register_subcommand_handler(name: str, handler: Callable[..., int]) -> None:
@@ -78,19 +113,40 @@ def register_subcommand_handler(name: str, handler: Callable[..., int]) -> None:
 
 
 def get_registered_subcommand_handlers() -> Dict[str, Callable[..., int]]:
+    _ensure_part2_handlers_registered()
     return dict(_SUBCOMMAND_HANDLERS)
 
 
 def _format_afk_help() -> str:
-    extra = sorted(
-        k
-        for k in _SUBCOMMAND_HANDLERS.keys()
-        if k not in ("setup", "telegram", "provider", "repos", "schedule", "tools", "status", "preflight", "help")
-    )
+    _ensure_part2_handlers_registered()
+    known = {
+        "on",
+        "start",
+        "off",
+        "stop",
+        "drain",
+        "run-once",
+        "run-spec",
+        "setup",
+        "telegram",
+        "provider",
+        "repos",
+        "schedule",
+        "tools",
+        "status",
+        "preflight",
+        "help",
+    }
+    extra = sorted(k for k in _SUBCOMMAND_HANDLERS.keys() if k not in known)
     lines = [
         "PlatoDoom Autonomous AFK Software Factory (`platodoom afk`)",
         "",
         "Commands:",
+        "  on | start               Start event-driven AFK daemon (--foreground, --repo <id>, --json)",
+        "  off | stop               Gracefully stop AFK daemon, webhook, tunnel & child PGIDs (<= 15s)",
+        "  drain                    Drain queued/discovered work sequentially (--repo, --max-tasks, --max-rounds, --dry-run)",
+        "  run-once                 Execute one complete Steps 1-6 scheduling cycle (--repo, --dry-run, --json)",
+        "  run-spec                 Execute a human spec file immediately (--repo <id> <spec-path>, --max-rounds, --force)",
         "  setup                    Guided, skippable setup (Telegram, GitHub, optional tunnel, provider, repos)",
         "  telegram <cmd>           setup | status | test | poll [--wait] [--timeout N] [--json]",
         "  provider <cmd>           show | set <mode> | model <alias> | failover <policy> | cold-boot <on|off> | repo ...",
@@ -98,7 +154,7 @@ def _format_afk_help() -> str:
         "  schedule <cmd>           status | set HH:MM [--repo <id>] | remove",
         "  tools <cmd>              Progressive-disclosure capability CLI (list, search, skills, read, cli, mcp, inspect, call, session)",
         "  status [--json]          Fast (< 1s, 0 LLM, 0 Colab boot) factory status summary",
-        "  preflight [--json]       Read-only configuration, permission, and integration health check",
+        "  preflight [--json]       Read-only configuration, bundled prompts, permission & integration health check",
     ]
     if extra:
         lines.append(f"  extensions               {', '.join(extra)}")
@@ -734,6 +790,7 @@ def run_afk_cli(
     env: Optional[Mapping[str, str]] = None,
 ) -> int:
     """Native entrypoint for `platodoom afk <subcommand>`."""
+    _ensure_part2_handlers_registered()
     eff_env = dict(env) if env is not None else dict(os.environ)
     emit = output_fn if output_fn is not None else print
     raw_args = list(argv) if argv is not None else list(sys.argv[1:])

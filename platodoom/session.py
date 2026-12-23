@@ -122,6 +122,7 @@ BUILTIN_SLASH_COMMANDS: Tuple[str, ...] = (
     "/compact",
     "/sandcastle",
     "/rsi",
+    "/afk",
     "/exit",
     "/quit",
     "/shutdown",
@@ -6758,6 +6759,62 @@ class PlatoSession:
                 "output": "\n".join(captured_lines),
             }
 
+        if cmd == "/auth":
+            try:
+                auth_argv = shlex.split(arg) if arg else []
+            except ValueError as exc:
+                return {
+                    "ok": False,
+                    "handled": True,
+                    "command": "/auth",
+                    "error": f"Invalid /auth arguments: {exc}",
+                    "output": f"Invalid /auth arguments: {exc}",
+                }
+            if auth_argv and auth_argv[0].lower() in ("telegram", "afk"):
+                from platodoom.afk.onboarding import run_auth_afk_cli
+
+                captured_auth: List[str] = []
+                rc = run_auth_afk_cli(
+                    auth_argv,
+                    env=self.env if self._explicit_env else os.environ,
+                    output_fn=captured_auth.append,
+                )
+                return {
+                    "ok": rc == 0,
+                    "handled": True,
+                    "command": "/auth",
+                    "exit_code": rc,
+                    "output": "\n".join(captured_auth),
+                }
+
+        if cmd == "/afk":
+            from platodoom.afk.cli import run_afk_cli
+
+            try:
+                afk_argv = shlex.split(arg) if arg else ["--help"]
+            except ValueError as exc:
+                return {
+                    "ok": False,
+                    "handled": True,
+                    "command": "/afk",
+                    "error": f"Invalid /afk arguments: {exc}",
+                    "output": f"Invalid /afk arguments: {exc}",
+                }
+            captured_afk: List[str] = []
+            rc = run_afk_cli(
+                afk_argv,
+                active_session=self,
+                output_fn=captured_afk.append,
+                env=self.env if self._explicit_env else os.environ,
+            )
+            return {
+                "ok": rc == 0,
+                "handled": True,
+                "command": "/afk",
+                "exit_code": rc,
+                "output": "\n".join(captured_afk),
+            }
+
         if cmd == "/rsi":
             from platodoom.rsi.cli import run_rsi_cli
 
@@ -7076,7 +7133,7 @@ class PlatoSession:
         if cmd == "/help":
             help_text = (
                 "Built-in slash commands:\n"
-                "  /auth [status|reset]                          Sign into Google Colab in browser or configure HF / tunnel tokens\n"
+                "  /auth [status|reset|telegram|afk]             Sign into Colab, Telegram bot, or AFK factory onboarding\n"
                 "  /films [open|swap|status|stop|modes]          Launch /films Studio GUI (or jump straight to Character Swap channel)\n"
                 "  /plan [<prompt>]           Switch to read-only Plan Mode (inspect & design without modifying files)\n"
                 "  /build [<prompt>]          Switch to Build Mode (enable write_file, edit_file, and shell commands)\n"
@@ -7097,6 +7154,7 @@ class PlatoSession:
                 "  /<skill-name> [args]       Directly invoke any standalone skill (bypassing discovery; works for slash-only skills too)\n"
                 "  /sandcastle <task|spec>    Launch a local-Mac worktree Sandcastle using the active Colab model and/or AGY models\n"
                 "  /rsi <preflight|run|status|trend>  Run the AFK RSI Factory reusing the active Colab model & GPU\n"
+                "  /afk <on|off|status|preflight|drain|run-once|run-spec|telegram|provider|repos|schedule|tools|setup>  Control the autonomous AFK software factory\n"
                 "  /status                    Show active model, GPU tier, workflow mode, tunnel health, and context stats\n"
                 "  /mcp                       List all discovered MCP servers\n"
                 "  /dirs [<path>]             Show or add authorized workspace directories\n"

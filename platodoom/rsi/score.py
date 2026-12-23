@@ -1481,6 +1481,7 @@ def run_score_stage(
             endpoint_mgr=endpoint_mgr,
             agent_dir=worker_agent_dir,
             on_session_id=_record_omp_session_id,
+            base_env=eff_env,
         )
         if res.session_id:
             _record_omp_session_id(res.session_id)
@@ -1650,6 +1651,7 @@ def run_score_stage(
             endpoint_mgr=endpoint_mgr,
             agent_dir=worker_agent_dir,
             on_session_id=_record_omp_group_session_id,
+            base_env=eff_env,
         )
         if res.session_id:
             _record_omp_group_session_id(res.session_id)

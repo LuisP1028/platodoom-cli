@@ -104,9 +104,13 @@ class AfkPaths:
     state_dir: Path
     runs_dir: Path
     logs_dir: Path
+    holdouts_dir: Path
+    worktrees_dir: Path
     afk_lock_path: Path
     afk_state_path: Path
     afk_runtime_pids_path: Path
+    daemon_status_path: Path
+    agy_usage_cache_path: Path
     event_queue_path: Path
     human_questions_path: Path
     suggestions_path: Path
@@ -116,6 +120,9 @@ class AfkPaths:
     cloudflared_config_path: Path
     cloudflared_cert_path: Path
     default_projects_dir: Path
+    prompts_dir: Path
+    control_plane_prompts_dir: Path
+    role_prompts_dir: Path
     gh_bin: str
     cloudflared_bin: Optional[str]
     platodoom_user_home: Path
@@ -146,6 +153,11 @@ def resolve_afk_paths(env: Optional[Mapping[str, str]] = None) -> AfkPaths:
     state_dir = afk_home / "state"
     runs_dir = afk_home / "runs"
     logs_dir = afk_home / "logs"
+    holdouts_dir = afk_home / "holdouts"
+    worktrees_dir = afk_home / "worktrees"
+    prompts_dir = (Path(__file__).resolve().parent / "prompts").resolve()
+    control_plane_prompts_dir = prompts_dir / "control-plane"
+    role_prompts_dir = prompts_dir / "roles"
 
     user_home = _resolve_user_home_dir(eff_env)
     explicit_projects = str(eff_env.get("PLATODOOM_AFK_PROJECTS_DIR") or "").strip()
@@ -177,9 +189,13 @@ def resolve_afk_paths(env: Optional[Mapping[str, str]] = None) -> AfkPaths:
         state_dir=state_dir,
         runs_dir=runs_dir,
         logs_dir=logs_dir,
+        holdouts_dir=holdouts_dir,
+        worktrees_dir=worktrees_dir,
         afk_lock_path=state_dir / "afk.lock",
         afk_state_path=state_dir / "afk-state.json",
         afk_runtime_pids_path=state_dir / "afk-runtime-pids.json",
+        daemon_status_path=state_dir / "daemon-status.json",
+        agy_usage_cache_path=state_dir / "agy-usage-cache.json",
         event_queue_path=state_dir / "event-queue.json",
         human_questions_path=state_dir / "human-questions.json",
         suggestions_path=state_dir / "suggestions.json",
@@ -189,6 +205,9 @@ def resolve_afk_paths(env: Optional[Mapping[str, str]] = None) -> AfkPaths:
         cloudflared_config_path=afk_home / "cloudflared-webhook.yml",
         cloudflared_cert_path=cloudflared_cert_path,
         default_projects_dir=default_projects_dir,
+        prompts_dir=prompts_dir,
+        control_plane_prompts_dir=control_plane_prompts_dir,
+        role_prompts_dir=role_prompts_dir,
         gh_bin=gh_bin,
         cloudflared_bin=cloudflared_bin,
         platodoom_user_home=platodoom_user_home,
@@ -198,7 +217,14 @@ def resolve_afk_paths(env: Optional[Mapping[str, str]] = None) -> AfkPaths:
 def ensure_afk_layout(paths: Optional[AfkPaths] = None) -> AfkPaths:
     """Creates `~/.platodoom/afk/` and subdirectories with strict `0o700` permissions."""
     resolved = paths or resolve_afk_paths()
-    for d in (resolved.afk_home, resolved.state_dir, resolved.runs_dir, resolved.logs_dir):
+    for d in (
+        resolved.afk_home,
+        resolved.state_dir,
+        resolved.runs_dir,
+        resolved.logs_dir,
+        resolved.holdouts_dir,
+        resolved.worktrees_dir,
+    ):
         ensure_dir_cached(d)
         try:
             os.chmod(d, 0o700)

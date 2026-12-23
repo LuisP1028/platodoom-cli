@@ -48,7 +48,12 @@ from platodoom.rsi.omp_runner import (
     run_omp_rsi_turn,
 )
 from platodoom.rsi.secret_guard import assert_no_unredacted_secrets, redact_secrets_strict
-from platodoom.rsi.state import mark_failures_reviewed, register_rsi_internal_id
+from platodoom.rsi.state import (
+    mark_failures_reviewed,
+    mark_human_feedback_processed,
+    mark_turn_failures_reviewed,
+    register_rsi_internal_id,
+)
 from scripts.omp_qwen_adapter import OMP_WORKTREE_CODING_TOOLS
 
 QUOTA_WAIT_BUFFER_SEC = 15.0
@@ -233,6 +238,8 @@ def run_improve_stage(
     paths: Optional[RsiPaths] = None,
     repos: Optional[RsiRepos] = None,
     standalone: Optional[bool] = None,
+    human_feedback_events: Optional[Sequence[Mapping[str, Any]]] = None,
+    turn_failure_events: Optional[Sequence[Mapping[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
     Executes Step 3 Single-Pass Self-Improvement Agent inside isolated staging worktrees,
@@ -273,6 +280,24 @@ def run_improve_stage(
         for e in raw_entries
         if isinstance(e, Mapping) and e.get("status") == "FAIL"
     ]
+    eff_human_feedback: List[Dict[str, Any]] = [
+        dict(ev)
+        for ev in (
+            human_feedback_events
+            if human_feedback_events is not None
+            else (score_index.get("human_feedback_events") or ())
+        )
+        if isinstance(ev, Mapping)
+    ]
+    eff_turn_failures: List[Dict[str, Any]] = [
+        dict(ev)
+        for ev in (
+            turn_failure_events
+            if turn_failure_events is not None
+            else (score_index.get("turn_failure_events") or ())
+        )
+        if isinstance(ev, Mapping)
+    ]
     error_count = sum(1 for e in raw_entries if isinstance(e, Mapping) and e.get("status") == "ERROR")
 
     if error_count > 0 and logger is not None:
@@ -281,14 +306,14 @@ def run_improve_stage(
             f"score-index.json (proceeding with {len(failed_entries)} valid FAIL entry/entries)."
         )
 
-    # Zero-failure short-circuit: 0 LLM calls, 0 GPU boots, 0 git worktrees
-    if not failed_entries:
-        zero_msg = f"Zero failed scorer entries in run {run_id}; Self-Improvement Agent skipped with zero edits.\n"
+    # Zero-failure short-circuit: 0 LLM calls, 0 GPU boots, 0 git worktrees (only when ALL signal sources are empty)
+    if not failed_entries and not eff_human_feedback and not eff_turn_failures:
+        zero_msg = f"Zero failed scorer entries, turn failures, or human feedback in run {run_id}; Self-Improvement Agent skipped with zero edits.\n"
         write_atomic(notes_path, zero_msg, mode=0o600)
         write_atomic_json(proposals_path, {"run_id": run_id, "proposals": []}, mode=0o600)
         sys.stdout.write(f"\n{zero_msg}")
         if logger is not None:
-            logger.info("Step 3 [improve]: 0 FAIL entries in score-index.json; skipped LLM call.")
+            logger.info("Step 3 [improve]: 0 failure/feedback signals; skipped LLM call.")
         return {
             "notes_path": str(notes_path),
             "proposals_path": str(proposals_path),
@@ -392,7 +417,21 @@ def run_improve_stage(
                 "{{PROPOSALS_PATH}}": str(proposals_path),
             },
         )
-        assert_no_unredacted_secrets(rendered_prompt, artifact_label=f"outbound_improve_prompt:{run_id}")
+        if eff_human_feedback or eff_turn_failures:
+            extra_sections: List[str] = [
+                "",
+                "## Additional AFK Factory Signal Context (Anti-Spillover Enforced: NEVER edit QUALITY.md or create global taste files)",
+            ]
+            if eff_turn_failures:
+                extra_sections.append("### Unreviewed AFK Turn Failure Events")
+                extra_sections.append(f"```json\n{json.dumps(eff_turn_failures, indent=2, ensure_ascii=False)}\n```")
+            if eff_human_feedback:
+                extra_sections.append("### Human PR Review / Operator Feedback & Correlated Judge Calibration Evidence")
+                extra_sections.append(f"```json\n{json.dumps(eff_human_feedback, indent=2, ensure_ascii=False)}\n```")
+            rendered_prompt = rendered_prompt.rstrip() + "\n" + "\n".join(extra_sections) + "\n"
+        scrubbed_prompt, _ = redact_secrets_strict(rendered_prompt)
+        assert_no_unredacted_secrets(scrubbed_prompt, artifact_label=f"outbound_improve_prompt:{run_id}")
+        rendered_prompt = scrubbed_prompt
 
         add_dirs: List[Path] = [eff_paths.rsi_home, skills_worktree]
         if not is_standalone:
@@ -405,6 +444,12 @@ def run_improve_stage(
             ws = fe.get("workspace_path")
             if isinstance(ws, str) and ws.strip():
                 add_dirs.append(Path(ws))
+        for hf in eff_human_feedback:
+            for key in ("judge_verdict_path", "judge_evidence_dir"):
+                val = hf.get(key)
+                if isinstance(val, str) and val.strip():
+                    p = Path(val)
+                    add_dirs.append(p if p.is_dir() else p.parent)
 
         effective_timeout_sec: Optional[float] = None
         if deadline_epoch is not None:
@@ -599,7 +644,7 @@ def run_improve_stage(
         assert_no_unredacted_secrets(proposals_payload_str, artifact_label=f"proposals:{run_id}")
         write_atomic(proposals_path, proposals_payload_str, mode=0o600)
 
-        # Mark reviewed failures in unreviewed-failures.json
+        # Mark reviewed failures, turn failures, and processed human feedback
         if not bool(getattr(opts, "no_watermark", False)):
             reviewed_keys = [
                 (run_id, str(fe.get("session_id") or ""), str(fe.get("scorer_name") or ""))
@@ -608,6 +653,12 @@ def run_improve_stage(
             ]
             if reviewed_keys:
                 mark_failures_reviewed(run_id, reviewed_keys, paths=eff_paths)
+            tfe_ids = [str(ev.get("event_id") or "") for ev in eff_turn_failures if ev.get("event_id")]
+            if tfe_ids:
+                mark_turn_failures_reviewed(run_id, tfe_ids, paths=eff_paths)
+            hf_ids = [str(ev.get("event_id") or "") for ev in eff_human_feedback if ev.get("event_id")]
+            if hf_ids:
+                mark_human_feedback_processed(hf_ids, run_id, paths=eff_paths)
 
         if is_standalone:
             from platodoom.rsi.config import RsiRepoSpec

@@ -21,12 +21,17 @@ from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequ
 from urllib.parse import urlparse
 
 from platodoom.afk.paths import (
+    AFK_ALLOWED_ROLES,
+    AFK_ALLOWED_ROLE_SET,
     AFK_DEFAULT_MAX_PIPELINE_ITERATIONS,
+    AFK_EXCLUDED_ROLES,
     AFK_MAX_AGENTS_LIMIT,
     AFK_MAX_PIPELINE_ITERATIONS_UPPER_BOUND,
+    AFK_STAGE_ROLES,
     DEFAULT_FAILOVER_POLICY,
     DEFAULT_PLATODOOM_MODEL,
     DEFAULT_PROVIDER_MODE,
+    VALID_AGY_MODELS,
     VALID_FAILOVER_POLICIES,
     VALID_PROVIDER_MODES,
     AfkPaths,
@@ -1698,3 +1703,1564 @@ def discover_host_mcp_servers(
     from platodoom.afk.tools.mcp_catalog import list_live_host_mcp_server_names
 
     return set(list_live_host_mcp_server_names(cwd=cwd, env=env))
+
+
+# =========================================================================
+# Part 2 Control-Plane JSON Schema Builders & Fail-Fast Validators (9 Roles)
+# =========================================================================
+
+VALID_TRIAGE_VERDICTS: FrozenSet[str] = frozenset(
+    {"ignore", "ask-human", "propose-feature", "needs-spec", "run-afk"}
+)
+VALID_TASK_CATEGORIES: FrozenSet[str] = frozenset(
+    {"bug-fix", "qa-finding", "feature-milestone", "chore", "refactor", "docs"}
+)
+VALID_SPEC_REVIEW_OUTCOMES: FrozenSet[str] = frozenset(
+    {"approved-as-is", "refined-ready", "ask-human", "already-satisfied"}
+)
+VALID_SPEC_SUFFICIENCY: FrozenSet[str] = frozenset(
+    {"sufficient", "needs-refinement", "ambiguous"}
+)
+VALID_SPEC_INTENTS: FrozenSet[str] = frozenset(
+    {"feature", "bug-fix", "audit", "refactor", "chore"}
+)
+VALID_RECOVERY_ACTIONS: FrozenSet[str] = frozenset({"retry", "needs-spec", "ask-human"})
+
+HOLDOUT_CATEGORIES: Tuple[str, ...] = (
+    "primary_journey",
+    "empty_state",
+    "loading_state",
+    "invalid_input",
+    "error_recovery",
+    "boundary_stress",
+    "reload_persistence",
+    "repeat_run",
+    "viewport_craft",
+    "domain_specific",
+)
+HOLDOUT_CATEGORY_SET: FrozenSet[str] = frozenset(HOLDOUT_CATEGORIES)
+
+HOLDOUT_SURFACES: Tuple[str, ...] = ("gui", "cli", "api")
+HOLDOUT_SURFACE_SET: FrozenSet[str] = frozenset(HOLDOUT_SURFACES)
+
+PROBE_KINDS: Tuple[str, ...] = ("gui_steps", "cli_commands", "manual_evidence")
+PROBE_KIND_SET: FrozenSet[str] = frozenset(PROBE_KINDS)
+
+GUI_STEP_ACTIONS: Tuple[str, ...] = (
+    "goto",
+    "click_role",
+    "fill_label",
+    "fill_placeholder",
+    "type",
+    "press",
+    "select_option",
+    "assert_visible_text",
+    "assert_not_visible",
+    "reload",
+    "wait_settle",
+    "screenshot",
+)
+GUI_STEP_ACTION_SET: FrozenSet[str] = frozenset(GUI_STEP_ACTIONS)
+
+CLI_EXPECT_EXIT_VALUES: Tuple[str, ...] = ("zero", "nonzero", "any")
+CLI_EXPECT_EXIT_SET: FrozenSet[str] = frozenset(CLI_EXPECT_EXIT_VALUES)
+
+UNIVERSAL_QUALITY_DIMENSIONS: Tuple[str, ...] = (
+    "functionality_and_scope",
+    "live_proof_and_real_states",
+    "interaction_clarity_and_craft",
+    "performance_safety_and_hygiene",
+    "engineering_and_test_integrity",
+    "domain_craft_on_demand",
+)
+UNIVERSAL_QUALITY_DIMENSION_SET: FrozenSet[str] = frozenset(UNIVERSAL_QUALITY_DIMENSIONS)
+ALWAYS_APPLICABLE_DIMENSIONS: FrozenSet[str] = frozenset(
+    {
+        "functionality_and_scope",
+        "live_proof_and_real_states",
+        "interaction_clarity_and_craft",
+        "performance_safety_and_hygiene",
+    }
+)
+
+VALID_DIMENSION_VERDICTS: FrozenSet[str] = frozenset(
+    {"PASS", "BLOCK", "INSUFFICIENT_EVIDENCE", "NOT_APPLICABLE"}
+)
+VALID_HOLDOUT_VERDICTS: FrozenSet[str] = frozenset({"PASS", "BLOCK", "INSUFFICIENT_EVIDENCE"})
+VALID_STRATEGIES: FrozenSet[str] = frozenset({"refine", "pivot"})
+VALID_PAIRWISE_WINNERS: FrozenSet[str] = frozenset({"A", "B", "TIE"})
+VALID_CONFIDENCE_VALUES: FrozenSet[str] = frozenset({"high", "medium", "low"})
+
+_HOLDOUT_ID_RE = re.compile(r"^H\d+$")
+
+
+def _cp_is_dict(val: Any) -> bool:
+    return isinstance(val, dict)
+
+
+def _cp_is_non_empty_str(val: Any) -> bool:
+    return isinstance(val, str) and len(val.strip()) > 0
+
+
+def _cp_is_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _cp_check_unknown_keys(
+    obj: Mapping[str, Any],
+    allowed: Set[str] | FrozenSet[str],
+    prefix: str,
+    errors: List[str],
+) -> None:
+    for k in obj.keys():
+        if k not in allowed:
+            path_lbl = f"{prefix}.{k}" if prefix else str(k)
+            errors.append(f"Unknown key '{path_lbl}'")
+
+
+def build_triage_json_schema() -> Dict[str, Any]:
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["verdict", "task_category", "verified_evidence", "task_brief", "human_note"],
+        "properties": {
+            "verdict": {"type": "string", "enum": sorted(VALID_TRIAGE_VERDICTS)},
+            "task_category": {"type": "string", "enum": sorted(VALID_TASK_CATEGORIES)},
+            "verified_evidence": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["path", "detail"],
+                    "properties": {
+                        "path": {"type": "string", "minLength": 1},
+                        "detail": {"type": "string", "minLength": 1},
+                    },
+                },
+            },
+            "task_brief": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["title", "summary", "acceptance_criteria", "verification_target"],
+                "properties": {
+                    "title": {"type": "string", "minLength": 1},
+                    "summary": {"type": "string", "minLength": 1},
+                    "acceptance_criteria": {
+                        "type": "array",
+                        "items": {"type": "string", "minLength": 1},
+                    },
+                    "verification_target": {"type": "string", "minLength": 1},
+                },
+            },
+            "allow_test_modification": {"type": "boolean"},
+            "human_note": {"type": ["string", "null"]},
+        },
+    }
+
+
+def validate_triage_verdict(raw: Any) -> Dict[str, Any]:
+    if not _cp_is_dict(raw):
+        raise SchemaValidationError("TriageVerdict must be a JSON object", ["expected JSON object"])
+    errors: List[str] = []
+    allowed = {
+        "verdict",
+        "task_category",
+        "verified_evidence",
+        "task_brief",
+        "allow_test_modification",
+        "human_note",
+    }
+    _cp_check_unknown_keys(raw, allowed, "", errors)
+
+    if raw.get("verdict") not in VALID_TRIAGE_VERDICTS:
+        errors.append(f"verdict must be one of {', '.join(sorted(VALID_TRIAGE_VERDICTS))}")
+    if raw.get("task_category") not in VALID_TASK_CATEGORIES:
+        errors.append(f"task_category must be one of {', '.join(sorted(VALID_TASK_CATEGORIES))}")
+
+    ev_list = raw.get("verified_evidence")
+    norm_ev: List[Dict[str, str]] = []
+    if not isinstance(ev_list, list):
+        errors.append("verified_evidence must be an array of { path, detail }")
+    else:
+        for idx, ev in enumerate(ev_list):
+            if not _cp_is_dict(ev) or not _cp_is_non_empty_str(ev.get("path")) or not _cp_is_non_empty_str(ev.get("detail")):
+                errors.append(f"verified_evidence[{idx}] must have non-empty string path and detail")
+            else:
+                norm_ev.append({"path": ev["path"].strip(), "detail": ev["detail"].strip()})
+
+    brief = raw.get("task_brief")
+    norm_brief: Dict[str, Any] = {}
+    if not _cp_is_dict(brief):
+        errors.append("task_brief must be an object")
+    else:
+        if not _cp_is_non_empty_str(brief.get("title")):
+            errors.append("task_brief.title must be non-empty")
+        if not _cp_is_non_empty_str(brief.get("summary")):
+            errors.append("task_brief.summary must be non-empty")
+        crit = brief.get("acceptance_criteria")
+        if not isinstance(crit, list) or not all(_cp_is_non_empty_str(c) for c in crit):
+            errors.append("task_brief.acceptance_criteria must be a string[] of non-empty strings")
+        if not _cp_is_non_empty_str(brief.get("verification_target")):
+            errors.append("task_brief.verification_target must be non-empty")
+        if (
+            _cp_is_non_empty_str(brief.get("title"))
+            and _cp_is_non_empty_str(brief.get("summary"))
+            and isinstance(crit, list)
+            and _cp_is_non_empty_str(brief.get("verification_target"))
+        ):
+            norm_brief = {
+                "title": brief["title"].strip(),
+                "summary": brief["summary"].strip(),
+                "acceptance_criteria": [c.strip() for c in crit if _cp_is_non_empty_str(c)],
+                "verification_target": brief["verification_target"].strip(),
+            }
+
+    allow_tm = raw.get("allow_test_modification")
+    if allow_tm is not None and not isinstance(allow_tm, bool):
+        errors.append("allow_test_modification must be a boolean if provided")
+
+    human_note = raw.get("human_note")
+    needs_note = raw.get("verdict") in ("ask-human", "propose-feature")
+    if needs_note and not _cp_is_non_empty_str(human_note):
+        errors.append(f"human_note MUST be a non-empty string when verdict is '{raw.get('verdict')}'")
+    if human_note is not None and not isinstance(human_note, str):
+        errors.append("human_note must be a string or null")
+
+    if errors:
+        raise SchemaValidationError("Invalid TriageVerdict", errors)
+
+    return {
+        "verdict": raw["verdict"],
+        "task_category": raw["task_category"],
+        "verified_evidence": norm_ev,
+        "task_brief": norm_brief,
+        "allow_test_modification": bool(allow_tm) if allow_tm is not None else False,
+        "human_note": human_note.strip() if isinstance(human_note, str) and human_note.strip() else None,
+    }
+
+
+def build_spec_review_json_schema() -> Dict[str, Any]:
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": [
+            "outcome",
+            "sufficiency_assessment",
+            "spec_intent",
+            "verified_evidence",
+            "refinement_addendum",
+            "questions",
+            "verification_plan",
+            "allow_test_modification",
+            "summary",
+        ],
+        "properties": {
+            "outcome": {"type": "string", "enum": sorted(VALID_SPEC_REVIEW_OUTCOMES)},
+            "sufficiency_assessment": {"type": "string", "enum": sorted(VALID_SPEC_SUFFICIENCY)},
+            "spec_intent": {"type": "string", "enum": sorted(VALID_SPEC_INTENTS)},
+            "verified_evidence": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["path", "detail"],
+                    "properties": {
+                        "path": {"type": "string", "minLength": 1},
+                        "detail": {"type": "string", "minLength": 1},
+                    },
+                },
+            },
+            "refinement_addendum": {"type": ["string", "null"]},
+            "questions": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["question", "options", "recommended_default"],
+                    "properties": {
+                        "question": {"type": "string", "minLength": 1},
+                        "options": {"type": "array", "items": {"type": "string", "minLength": 1}},
+                        "recommended_default": {"type": ["string", "null"]},
+                    },
+                },
+            },
+            "verification_plan": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["target", "expected_outputs"],
+                "properties": {
+                    "target": {"type": "string", "minLength": 1},
+                    "expected_outputs": {"type": "array", "items": {"type": "string", "minLength": 1}},
+                },
+            },
+            "allow_test_modification": {"type": "boolean"},
+            "summary": {"type": "string", "minLength": 1},
+        },
+    }
+
+
+def validate_spec_review_verdict(raw: Any) -> Dict[str, Any]:
+    if not _cp_is_dict(raw):
+        raise SchemaValidationError("SpecReviewVerdict must be a JSON object", ["expected JSON object"])
+    errors: List[str] = []
+    allowed = {
+        "outcome",
+        "sufficiency_assessment",
+        "spec_intent",
+        "verified_evidence",
+        "refinement_addendum",
+        "questions",
+        "verification_plan",
+        "allow_test_modification",
+        "summary",
+    }
+    _cp_check_unknown_keys(raw, allowed, "", errors)
+
+    if raw.get("outcome") not in VALID_SPEC_REVIEW_OUTCOMES:
+        errors.append(f"outcome must be one of {', '.join(sorted(VALID_SPEC_REVIEW_OUTCOMES))}")
+    if raw.get("sufficiency_assessment") not in VALID_SPEC_SUFFICIENCY:
+        errors.append(f"sufficiency_assessment must be one of {', '.join(sorted(VALID_SPEC_SUFFICIENCY))}")
+    if raw.get("spec_intent") not in VALID_SPEC_INTENTS:
+        errors.append(f"spec_intent must be one of {', '.join(sorted(VALID_SPEC_INTENTS))}")
+
+    ev_list = raw.get("verified_evidence")
+    norm_ev: List[Dict[str, str]] = []
+    if not isinstance(ev_list, list):
+        errors.append("verified_evidence must be an array of { path, detail }")
+    else:
+        for idx, ev in enumerate(ev_list):
+            if not _cp_is_dict(ev) or not _cp_is_non_empty_str(ev.get("path")) or not _cp_is_non_empty_str(ev.get("detail")):
+                errors.append(f"verified_evidence[{idx}] must have non-empty string path and detail")
+            else:
+                norm_ev.append({"path": ev["path"].strip(), "detail": ev["detail"].strip()})
+        if raw.get("outcome") == "already-satisfied" and not norm_ev:
+            errors.append("verified_evidence MUST be non-empty when outcome is 'already-satisfied'")
+
+    addendum = raw.get("refinement_addendum")
+    if addendum is not None and not isinstance(addendum, str):
+        errors.append("refinement_addendum must be a string or null")
+    if raw.get("outcome") == "refined-ready" and not _cp_is_non_empty_str(addendum):
+        errors.append("refinement_addendum MUST be a non-empty string when outcome is 'refined-ready'")
+
+    raw_qs = raw.get("questions")
+    norm_qs: List[Dict[str, Any]] = []
+    if not isinstance(raw_qs, list):
+        errors.append("questions must be an array")
+    else:
+        for idx, q in enumerate(raw_qs):
+            if not _cp_is_dict(q):
+                errors.append(f"questions[{idx}] must be an object")
+                continue
+            _cp_check_unknown_keys(q, {"question", "options", "recommended_default"}, f"questions[{idx}]", errors)
+            if not _cp_is_non_empty_str(q.get("question")):
+                errors.append(f"questions[{idx}].question must be a non-empty string")
+            opts = q.get("options")
+            if not isinstance(opts, list) or not all(_cp_is_non_empty_str(o) for o in opts):
+                errors.append(f"questions[{idx}].options must be an array of non-empty strings")
+            rec_def = q.get("recommended_default")
+            if rec_def is not None and not isinstance(rec_def, str):
+                errors.append(f"questions[{idx}].recommended_default must be a string or null")
+            if _cp_is_non_empty_str(q.get("question")) and isinstance(opts, list):
+                norm_qs.append(
+                    {
+                        "question": q["question"].strip(),
+                        "options": [o.strip() for o in opts if _cp_is_non_empty_str(o)],
+                        "recommended_default": rec_def.strip() if isinstance(rec_def, str) and rec_def.strip() else None,
+                    }
+                )
+        if raw.get("outcome") == "ask-human" and not norm_qs:
+            errors.append("questions MUST contain at least one question when outcome is 'ask-human'")
+
+    vp = raw.get("verification_plan")
+    norm_vp: Dict[str, Any] = {}
+    if not _cp_is_dict(vp):
+        errors.append("verification_plan must be an object")
+    else:
+        _cp_check_unknown_keys(vp, {"target", "expected_outputs"}, "verification_plan", errors)
+        if not _cp_is_non_empty_str(vp.get("target")):
+            errors.append("verification_plan.target must be a non-empty string")
+        exp_out = vp.get("expected_outputs")
+        if not isinstance(exp_out, list) or not all(_cp_is_non_empty_str(o) for o in exp_out):
+            errors.append("verification_plan.expected_outputs must be an array of non-empty strings")
+        if _cp_is_non_empty_str(vp.get("target")) and isinstance(exp_out, list):
+            norm_vp = {
+                "target": vp["target"].strip(),
+                "expected_outputs": [o.strip() for o in exp_out if _cp_is_non_empty_str(o)],
+            }
+
+    if not isinstance(raw.get("allow_test_modification"), bool):
+        errors.append("allow_test_modification must be a boolean")
+    if not _cp_is_non_empty_str(raw.get("summary")):
+        errors.append("summary must be a non-empty string")
+
+    if errors:
+        raise SchemaValidationError("Invalid SpecReviewVerdict", errors)
+
+    return {
+        "outcome": raw["outcome"],
+        "sufficiency_assessment": raw["sufficiency_assessment"],
+        "spec_intent": raw["spec_intent"],
+        "verified_evidence": norm_ev,
+        "refinement_addendum": addendum.strip() if isinstance(addendum, str) and addendum.strip() else None,
+        "questions": norm_qs,
+        "verification_plan": norm_vp,
+        "allow_test_modification": bool(raw["allow_test_modification"]),
+        "summary": raw["summary"].strip(),
+    }
+
+
+def build_orchestrator_json_schema(
+    *,
+    allowed_roles: Sequence[str] = AFK_ALLOWED_ROLES,
+    allowed_models: Sequence[str] = tuple(sorted(VALID_AGY_MODELS)),
+    allowed_mcp_servers: Sequence[str] = (),
+    max_pipeline_iterations_cap: int = AFK_DEFAULT_MAX_PIPELINE_ITERATIONS,
+    max_agents_cap: int = AFK_MAX_AGENTS_LIMIT,
+) -> Dict[str, Any]:
+    opt_errs: List[str] = []
+    if not _cp_is_int(max_pipeline_iterations_cap) or not (1 <= max_pipeline_iterations_cap <= AFK_MAX_PIPELINE_ITERATIONS_UPPER_BOUND):
+        opt_errs.append(
+            f"max_pipeline_iterations_cap must be 1..{AFK_MAX_PIPELINE_ITERATIONS_UPPER_BOUND} (got {max_pipeline_iterations_cap!r})"
+        )
+    if not _cp_is_int(max_agents_cap) or not (1 <= max_agents_cap <= AFK_MAX_AGENTS_LIMIT):
+        opt_errs.append(f"max_agents_cap must be 1..{AFK_MAX_AGENTS_LIMIT} (got {max_agents_cap!r})")
+    if opt_errs:
+        raise SchemaValidationError("Invalid build_orchestrator_json_schema options", opt_errs)
+
+    mcp_item: Dict[str, Any] = (
+        {"type": "string", "enum": list(allowed_mcp_servers)}
+        if allowed_mcp_servers
+        else {"type": "string"}
+    )
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": [
+            "seed_path",
+            "enabled_agents",
+            "stage_models",
+            "stage_mcp_allowlist",
+            "disjoint_file_ownership_notes",
+            "max_pipeline_iterations",
+            "verification_profile",
+            "rationale",
+        ],
+        "properties": {
+            "seed_path": {"type": "string", "minLength": 1},
+            "enabled_agents": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": max_agents_cap,
+                "items": {"type": "string", "enum": list(allowed_roles)},
+            },
+            "stage_models": {
+                "type": "object",
+                "additionalProperties": {"type": "string", "enum": list(allowed_models)},
+            },
+            "stage_mcp_allowlist": {
+                "type": "object",
+                "additionalProperties": {
+                    "type": "array",
+                    "maxItems": 2,
+                    "items": mcp_item,
+                },
+            },
+            "disjoint_file_ownership_notes": {
+                "type": "object",
+                "additionalProperties": {"type": "string"},
+            },
+            "max_pipeline_iterations": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": max_pipeline_iterations_cap,
+            },
+            "verification_profile": {"type": "string", "enum": ["gui", "cli"]},
+            "rationale": {"type": "string", "minLength": 1},
+        },
+    }
+
+
+def validate_orchestrator_run_config(
+    raw: Any,
+    *,
+    afk_mode: bool = True,
+    prompts_dir: Optional[Path | str] = None,
+    allowed_models: Optional[Sequence[str] | Set[str] | FrozenSet[str]] = VALID_AGY_MODELS,
+    allowed_mcp_servers: Optional[Sequence[str] | Set[str] | FrozenSet[str]] = None,
+    repo_interface_type: Optional[str] = None,
+    max_pipeline_iterations_cap: Optional[int] = None,
+    max_agents_cap: Optional[int] = None,
+) -> Dict[str, Any]:
+    eff_iter_cap = (
+        max_pipeline_iterations_cap
+        if max_pipeline_iterations_cap is not None
+        else (AFK_DEFAULT_MAX_PIPELINE_ITERATIONS if afk_mode else AFK_MAX_PIPELINE_ITERATIONS_UPPER_BOUND)
+    )
+    eff_agents_cap = max_agents_cap if max_agents_cap is not None else (AFK_MAX_AGENTS_LIMIT if afk_mode else None)
+
+    opt_errs: List[str] = []
+    if not _cp_is_int(eff_iter_cap) or not (1 <= eff_iter_cap <= AFK_MAX_PIPELINE_ITERATIONS_UPPER_BOUND):
+        opt_errs.append(f"max_pipeline_iterations_cap must be 1..{AFK_MAX_PIPELINE_ITERATIONS_UPPER_BOUND}")
+    if eff_agents_cap is not None and (not _cp_is_int(eff_agents_cap) or not (1 <= eff_agents_cap <= AFK_MAX_AGENTS_LIMIT)):
+        opt_errs.append(f"max_agents_cap must be 1..{AFK_MAX_AGENTS_LIMIT}")
+    if opt_errs:
+        raise SchemaValidationError("Invalid validate_orchestrator_run_config options", opt_errs)
+
+    if not _cp_is_dict(raw):
+        raise SchemaValidationError("OrchestratorRunConfig must be a JSON object", ["expected JSON object"])
+
+    errors: List[str] = []
+    allowed_keys = {
+        "seed_path",
+        "enabled_agents",
+        "stage_models",
+        "stage_mcp_allowlist",
+        "disjoint_file_ownership_notes",
+        "max_pipeline_iterations",
+        "verification_profile",
+        "rationale",
+    }
+    _cp_check_unknown_keys(raw, allowed_keys, "", errors)
+
+    if not _cp_is_non_empty_str(raw.get("seed_path")):
+        errors.append("seed_path must be a non-empty string")
+
+    eff_prompts_dir = Path(prompts_dir) if prompts_dir is not None else resolve_afk_paths().role_prompts_dir
+    raw_agents = raw.get("enabled_agents")
+    enabled_agents: List[str] = []
+    seen_roles: Set[str] = set()
+    if not isinstance(raw_agents, list) or not raw_agents:
+        errors.append("enabled_agents must be a non-empty array")
+    else:
+        for r in raw_agents:
+            if not _cp_is_non_empty_str(r):
+                errors.append(f"enabled_agents contains invalid role {r!r}")
+                continue
+            role = r.strip()
+            if afk_mode:
+                if role in AFK_EXCLUDED_ROLES or (role.endswith("-tester") and role != "visual-tester"):
+                    errors.append(f"Invariant breach: '{role}' is strictly FORBIDDEN in AFK mode")
+                    continue
+                if role not in AFK_ALLOWED_ROLE_SET:
+                    errors.append(f"Unknown or disallowed AFK role '{role}' in enabled_agents")
+                    continue
+            elif role not in AFK_ALLOWED_ROLE_SET and role not in AFK_EXCLUDED_ROLES:
+                errors.append(f"Unknown role '{role}' in enabled_agents")
+                continue
+
+            if eff_prompts_dir is not None and not (eff_prompts_dir / f"{role}.md").is_file():
+                errors.append(f"Prompt file missing for role '{role}' at {eff_prompts_dir / f'{role}.md'}")
+            if role not in seen_roles:
+                seen_roles.add(role)
+                enabled_agents.append(role)
+
+        if eff_agents_cap is not None and max(len(raw_agents), len(enabled_agents)) > eff_agents_cap:
+            errors.append(
+                f"enabled_agents count ({max(len(raw_agents), len(enabled_agents))}) exceeds configured max_agents hard cap ({eff_agents_cap})"
+            )
+
+    allowed_model_set: Optional[Set[str]] = set(allowed_models) if allowed_models is not None else None
+    stage_models: Dict[str, str] = {}
+    raw_sm = raw.get("stage_models")
+    if not _cp_is_dict(raw_sm):
+        errors.append("stage_models must be an object")
+    else:
+        for role in enabled_agents:
+            m = raw_sm.get(role)
+            if not _cp_is_non_empty_str(m):
+                errors.append(f"stage_models['{role}'] is missing")
+            else:
+                m_clean = m.strip()
+                if allowed_model_set is not None and m_clean not in allowed_model_set:
+                    errors.append(f"stage_models['{role}'] = '{m_clean}' is not in allowed_models")
+                else:
+                    stage_models[role] = m_clean
+
+    allowed_mcp_set: Optional[Set[str]] = set(allowed_mcp_servers) if allowed_mcp_servers is not None else None
+    stage_mcp_allowlist: Dict[str, List[str]] = {}
+    raw_mcp = raw.get("stage_mcp_allowlist")
+    if not _cp_is_dict(raw_mcp):
+        errors.append("stage_mcp_allowlist must be an object")
+    else:
+        for role in enabled_agents:
+            lst = raw_mcp.get(role, [])
+            if not isinstance(lst, list):
+                errors.append(f"stage_mcp_allowlist['{role}'] must be an array")
+                continue
+            clean_srvs: List[str] = []
+            for srv in lst:
+                if not _cp_is_non_empty_str(srv):
+                    errors.append(f"stage_mcp_allowlist['{role}'] contains empty server name")
+                    continue
+                s_clean = srv.strip()
+                if allowed_mcp_set is not None and s_clean not in allowed_mcp_set:
+                    errors.append(f"stage_mcp_allowlist['{role}'] contains unknown host MCP server '{s_clean}'")
+                if s_clean not in clean_srvs:
+                    clean_srvs.append(s_clean)
+            if len(clean_srvs) > 2:
+                errors.append(f"stage_mcp_allowlist['{role}'] exceeds maximum of 2 servers")
+            stage_mcp_allowlist[role] = clean_srvs
+
+    disjoint_notes: Dict[str, str] = {}
+    raw_notes = raw.get("disjoint_file_ownership_notes")
+    if not _cp_is_dict(raw_notes):
+        errors.append("disjoint_file_ownership_notes must be an object")
+    else:
+        for k, v in raw_notes.items():
+            if not isinstance(v, str):
+                errors.append(f"disjoint_file_ownership_notes['{k}'] must be a string")
+            else:
+                disjoint_notes[str(k)] = v.strip()
+
+    max_iter = raw.get("max_pipeline_iterations")
+    if not _cp_is_int(max_iter) or not (1 <= max_iter <= AFK_MAX_PIPELINE_ITERATIONS_UPPER_BOUND):
+        errors.append(f"max_pipeline_iterations must be an integer between 1 and {AFK_MAX_PIPELINE_ITERATIONS_UPPER_BOUND}")
+    elif max_iter > eff_iter_cap:
+        errors.append(f"max_pipeline_iterations ({max_iter}) exceeds configured hard cap ({eff_iter_cap})")
+
+    v_prof = raw.get("verification_profile")
+    if v_prof not in VALID_INTERFACES:
+        errors.append("verification_profile must be 'gui' or 'cli'")
+    elif repo_interface_type and v_prof != repo_interface_type:
+        errors.append(f"verification_profile ('{v_prof}') must match repo.interface_type ('{repo_interface_type}')")
+
+    if not _cp_is_non_empty_str(raw.get("rationale")):
+        errors.append("rationale must be a non-empty string")
+
+    if afk_mode:
+        stage4_set = set(AFK_STAGE_ROLES[4])
+        if not any(r in stage4_set for r in enabled_agents):
+            errors.append("AFK runs MUST enable at least one Stage 4 verification agent ('e2e-validator' or 'visual-tester')")
+
+    if errors:
+        raise SchemaValidationError("Invalid OrchestratorRunConfig", errors)
+
+    return {
+        "seed_path": raw["seed_path"].strip(),
+        "enabled_agents": enabled_agents,
+        "stage_models": stage_models,
+        "stage_mcp_allowlist": stage_mcp_allowlist,
+        "disjoint_file_ownership_notes": disjoint_notes,
+        "max_pipeline_iterations": max_iter,
+        "verification_profile": v_prof,
+        "rationale": raw["rationale"].strip(),
+    }
+
+
+def build_orchestrator_recovery_json_schema(
+    *,
+    allowed_roles: Sequence[str] = AFK_ALLOWED_ROLES,
+    allowed_models: Sequence[str] = tuple(sorted(VALID_AGY_MODELS)),
+    allowed_mcp_servers: Sequence[str] = (),
+    max_pipeline_iterations_cap: int = AFK_DEFAULT_MAX_PIPELINE_ITERATIONS,
+    max_agents_cap: int = AFK_MAX_AGENTS_LIMIT,
+) -> Dict[str, Any]:
+    run_cfg_schema = build_orchestrator_json_schema(
+        allowed_roles=allowed_roles,
+        allowed_models=allowed_models,
+        allowed_mcp_servers=allowed_mcp_servers,
+        max_pipeline_iterations_cap=max_pipeline_iterations_cap,
+        max_agents_cap=max_agents_cap,
+    )
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["action", "diagnosis", "human_note", "run_config"],
+        "properties": {
+            "action": {"type": "string", "enum": sorted(VALID_RECOVERY_ACTIONS)},
+            "diagnosis": {"type": "string", "minLength": 1},
+            "human_note": {"type": ["string", "null"]},
+            "run_config": {"anyOf": [run_cfg_schema, {"type": "null"}]},
+        },
+    }
+
+
+def validate_orchestrator_recovery_decision(
+    raw: Any,
+    *,
+    run_config_opts: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    if not _cp_is_dict(raw):
+        raise SchemaValidationError("OrchestratorRecoveryDecision must be a JSON object", ["expected JSON object"])
+    errors: List[str] = []
+    _cp_check_unknown_keys(raw, {"action", "diagnosis", "human_note", "run_config"}, "", errors)
+
+    action = raw.get("action")
+    if action not in VALID_RECOVERY_ACTIONS:
+        errors.append(f"action must be one of {', '.join(sorted(VALID_RECOVERY_ACTIONS))}")
+    if not _cp_is_non_empty_str(raw.get("diagnosis")):
+        errors.append("diagnosis must be a non-empty string")
+    human_note = raw.get("human_note")
+    if action == "ask-human" and not _cp_is_non_empty_str(human_note):
+        errors.append("human_note MUST be a non-empty string when action is 'ask-human'")
+    if human_note is not None and not isinstance(human_note, str):
+        errors.append("human_note must be a string or null")
+
+    validated_cfg: Optional[Dict[str, Any]] = None
+    raw_cfg = raw.get("run_config")
+    if action == "retry":
+        if not _cp_is_dict(raw_cfg):
+            errors.append("run_config MUST be a valid OrchestratorRunConfig object when action is 'retry'")
+        else:
+            try:
+                validated_cfg = validate_orchestrator_run_config(raw_cfg, **dict(run_config_opts or {}))
+            except SchemaValidationError as exc:
+                for e in exc.errors:
+                    errors.append(f"run_config: {e}")
+    elif raw_cfg is not None:
+        errors.append(f"run_config must be null when action is '{action}'")
+
+    if errors:
+        raise SchemaValidationError("Invalid OrchestratorRecoveryDecision", errors)
+
+    return {
+        "action": action,
+        "diagnosis": raw["diagnosis"].strip(),
+        "human_note": human_note.strip() if isinstance(human_note, str) and human_note.strip() else None,
+        "run_config": validated_cfg,
+    }
+
+
+def build_exploratory_qa_json_schema() -> Dict[str, Any]:
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["findings"],
+        "properties": {
+            "findings": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["kind", "summary", "repro_steps", "evidence_paths", "suggested_issue_body"],
+                    "properties": {
+                        "kind": {"type": "string", "enum": ["bug", "proposal"]},
+                        "summary": {"type": "string", "minLength": 1},
+                        "repro_steps": {"type": "array", "items": {"type": "string"}},
+                        "evidence_paths": {"type": "array", "items": {"type": "string"}},
+                        "suggested_issue_body": {"type": ["string", "null"]},
+                    },
+                },
+            }
+        },
+    }
+
+
+def validate_exploratory_qa_output(raw: Any) -> Dict[str, Any]:
+    if not _cp_is_dict(raw):
+        raise SchemaValidationError("ExploratoryQaOutput must be a JSON object", ["expected JSON object"])
+    errors: List[str] = []
+    _cp_check_unknown_keys(raw, {"findings"}, "", errors)
+    raw_findings = raw.get("findings")
+    norm: List[Dict[str, Any]] = []
+    if not isinstance(raw_findings, list):
+        errors.append("findings must be an array")
+    else:
+        allowed_f = {"kind", "summary", "repro_steps", "evidence_paths", "suggested_issue_body"}
+        for idx, f in enumerate(raw_findings):
+            p = f"findings[{idx}]"
+            if not _cp_is_dict(f):
+                errors.append(f"{p} must be an object")
+                continue
+            _cp_check_unknown_keys(f, allowed_f, p, errors)
+            if f.get("kind") not in ("bug", "proposal"):
+                errors.append(f"{p}.kind must be 'bug' or 'proposal'")
+            if not _cp_is_non_empty_str(f.get("summary")):
+                errors.append(f"{p}.summary must be non-empty")
+            steps = f.get("repro_steps")
+            if not isinstance(steps, list) or not all(isinstance(s, str) for s in steps):
+                errors.append(f"{p}.repro_steps must be a string[]")
+            evp = f.get("evidence_paths")
+            if not isinstance(evp, list) or not all(isinstance(s, str) for s in evp):
+                errors.append(f"{p}.evidence_paths must be a string[]")
+            body = f.get("suggested_issue_body")
+            if body is not None and not isinstance(body, str):
+                errors.append(f"{p}.suggested_issue_body must be a string or null")
+            if f.get("kind") in ("bug", "proposal") and _cp_is_non_empty_str(f.get("summary")):
+                norm.append(
+                    {
+                        "kind": f["kind"],
+                        "summary": f["summary"].strip(),
+                        "repro_steps": [s.strip() for s in (steps or []) if isinstance(s, str) and s.strip()],
+                        "evidence_paths": [s.strip() for s in (evp or []) if isinstance(s, str) and s.strip()],
+                        "suggested_issue_body": body.strip() if isinstance(body, str) and body.strip() else None,
+                    }
+                )
+    if errors:
+        raise SchemaValidationError("Invalid ExploratoryQaOutput", errors)
+    return {"findings": norm}
+
+
+def _build_gui_step_json_schema() -> Dict[str, Any]:
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["action", "role", "name", "target", "value"],
+        "properties": {
+            "action": {"type": "string", "enum": list(GUI_STEP_ACTIONS)},
+            "role": {"type": ["string", "null"]},
+            "name": {"type": ["string", "null"]},
+            "target": {"type": ["string", "null"]},
+            "value": {"type": ["string", "null"]},
+        },
+    }
+
+
+def _build_cli_command_json_schema() -> Dict[str, Any]:
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": [
+            "argv",
+            "stdin",
+            "expect_exit",
+            "expect_stdout_regex",
+            "expect_stderr_regex",
+            "repeat_count",
+            "isolated_tmp_cwd",
+        ],
+        "properties": {
+            "argv": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
+            "stdin": {"type": ["string", "null"]},
+            "expect_exit": {"type": "string", "enum": list(CLI_EXPECT_EXIT_VALUES)},
+            "expect_stdout_regex": {"type": ["string", "null"]},
+            "expect_stderr_regex": {"type": ["string", "null"]},
+            "repeat_count": {"type": "integer", "minimum": 1, "maximum": 5},
+            "isolated_tmp_cwd": {"type": "boolean"},
+        },
+    }
+
+
+def _validate_gui_steps_array(raw_steps: Any, prefix: str, errors: List[str]) -> List[Dict[str, Any]]:
+    if not isinstance(raw_steps, list):
+        errors.append(f"{prefix} must be an array")
+        return []
+    out: List[Dict[str, Any]] = []
+    allowed = {"action", "role", "name", "target", "value"}
+    for idx, step in enumerate(raw_steps):
+        p = f"{prefix}[{idx}]"
+        if not _cp_is_dict(step):
+            errors.append(f"{p} must be an object")
+            continue
+        _cp_check_unknown_keys(step, allowed, p, errors)
+        if step.get("action") not in GUI_STEP_ACTION_SET:
+            errors.append(f"{p}.action must be one of {', '.join(GUI_STEP_ACTIONS)}")
+        for k in ("role", "name", "target", "value"):
+            if step.get(k) is not None and not isinstance(step.get(k), str):
+                errors.append(f"{p}.{k} must be a string or null")
+        out.append(
+            {
+                "action": step.get("action"),
+                "role": step["role"].strip() if isinstance(step.get("role"), str) and step["role"].strip() else None,
+                "name": step["name"].strip() if isinstance(step.get("name"), str) and step["name"].strip() else None,
+                "target": step["target"].strip() if isinstance(step.get("target"), str) and step["target"].strip() else None,
+                "value": step["value"] if isinstance(step.get("value"), str) else None,
+            }
+        )
+    return out
+
+
+def _validate_cli_commands_array(raw_cmds: Any, prefix: str, errors: List[str]) -> List[Dict[str, Any]]:
+    if not isinstance(raw_cmds, list):
+        errors.append(f"{prefix} must be an array")
+        return []
+    out: List[Dict[str, Any]] = []
+    allowed = {
+        "argv",
+        "stdin",
+        "expect_exit",
+        "expect_stdout_regex",
+        "expect_stderr_regex",
+        "repeat_count",
+        "isolated_tmp_cwd",
+    }
+    for idx, item in enumerate(raw_cmds):
+        p = f"{prefix}[{idx}]"
+        if not _cp_is_dict(item):
+            errors.append(f"{p} must be an object")
+            continue
+        _cp_check_unknown_keys(item, allowed, p, errors)
+        argv = item.get("argv")
+        if not isinstance(argv, list) or not argv or not all(_cp_is_non_empty_str(a) for a in argv):
+            errors.append(f"{p}.argv must be a non-empty string[]")
+        if item.get("stdin") is not None and not isinstance(item.get("stdin"), str):
+            errors.append(f"{p}.stdin must be a string or null")
+        if item.get("expect_exit") not in CLI_EXPECT_EXIT_SET:
+            errors.append(f"{p}.expect_exit must be one of {', '.join(CLI_EXPECT_EXIT_VALUES)}")
+        for rk in ("expect_stdout_regex", "expect_stderr_regex"):
+            rv = item.get(rk)
+            if rv is not None:
+                if not isinstance(rv, str):
+                    errors.append(f"{p}.{rk} must be a string or null")
+                elif rv.strip():
+                    try:
+                        re.compile(rv)
+                    except re.error:
+                        errors.append(f"{p}.{rk} is not a valid regex: '{rv}'")
+        rep = item.get("repeat_count", 1)
+        if not _cp_is_int(rep) or not (1 <= rep <= 5):
+            errors.append(f"{p}.repeat_count must be an integer between 1 and 5")
+        if not isinstance(item.get("isolated_tmp_cwd"), bool):
+            errors.append(f"{p}.isolated_tmp_cwd must be a boolean")
+        out.append(
+            {
+                "argv": [str(a) for a in argv] if isinstance(argv, list) else [],
+                "stdin": item["stdin"] if isinstance(item.get("stdin"), str) else None,
+                "expect_exit": item.get("expect_exit"),
+                "expect_stdout_regex": (
+                    item["expect_stdout_regex"]
+                    if isinstance(item.get("expect_stdout_regex"), str) and item["expect_stdout_regex"].strip()
+                    else None
+                ),
+                "expect_stderr_regex": (
+                    item["expect_stderr_regex"]
+                    if isinstance(item.get("expect_stderr_regex"), str) and item["expect_stderr_regex"].strip()
+                    else None
+                ),
+                "repeat_count": rep if _cp_is_int(rep) else 1,
+                "isolated_tmp_cwd": bool(item.get("isolated_tmp_cwd")),
+            }
+        )
+    return out
+
+
+def build_holdout_plan_json_schema() -> Dict[str, Any]:
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["visible_user_checklist", "holdout_scenarios"],
+        "properties": {
+            "visible_user_checklist": {
+                "type": "array",
+                "minItems": 3,
+                "maxItems": 15,
+                "items": {"type": "string", "minLength": 1},
+            },
+            "holdout_scenarios": {
+                "type": "array",
+                "minItems": 5,
+                "maxItems": 12,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": [
+                        "id",
+                        "category",
+                        "title",
+                        "description",
+                        "expected_outcome",
+                        "applicable_surfaces",
+                        "probe",
+                    ],
+                    "properties": {
+                        "id": {"type": "string", "minLength": 2},
+                        "category": {"type": "string", "enum": list(HOLDOUT_CATEGORIES)},
+                        "title": {"type": "string", "minLength": 1},
+                        "description": {"type": "string", "minLength": 1},
+                        "expected_outcome": {"type": "string", "minLength": 1},
+                        "applicable_surfaces": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {"type": "string", "enum": list(HOLDOUT_SURFACES)},
+                        },
+                        "probe": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["kind", "gui_steps", "cli_commands"],
+                            "properties": {
+                                "kind": {"type": "string", "enum": list(PROBE_KINDS)},
+                                "gui_steps": {"type": "array", "items": _build_gui_step_json_schema()},
+                                "cli_commands": {"type": "array", "items": _build_cli_command_json_schema()},
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    }
+
+
+def validate_holdout_plan_output(raw: Any) -> Dict[str, Any]:
+    if not _cp_is_dict(raw):
+        raise SchemaValidationError("HoldoutPlanOutput must be a JSON object", ["expected JSON object"])
+    errors: List[str] = []
+    _cp_check_unknown_keys(raw, {"visible_user_checklist", "holdout_scenarios"}, "", errors)
+
+    vis = raw.get("visible_user_checklist")
+    if not isinstance(vis, list) or not vis or not all(_cp_is_non_empty_str(s) for s in vis):
+        errors.append("visible_user_checklist must be a non-empty array of non-empty strings")
+
+    norm_scenarios: List[Dict[str, Any]] = []
+    raw_sc = raw.get("holdout_scenarios")
+    if not isinstance(raw_sc, list):
+        errors.append("holdout_scenarios must be an array")
+    else:
+        if not (5 <= len(raw_sc) <= 12):
+            errors.append(f"holdout_scenarios must contain between 5 and 12 scenarios (got {len(raw_sc)})")
+        seen_ids: Set[str] = set()
+        sc_allowed = {
+            "id",
+            "category",
+            "title",
+            "description",
+            "expected_outcome",
+            "applicable_surfaces",
+            "probe",
+        }
+        for idx, sc in enumerate(raw_sc):
+            p = f"holdout_scenarios[{idx}]"
+            if not _cp_is_dict(sc):
+                errors.append(f"{p} must be an object")
+                continue
+            _cp_check_unknown_keys(sc, sc_allowed, p, errors)
+            hid = sc["id"].strip() if _cp_is_non_empty_str(sc.get("id")) else ""
+            if not _HOLDOUT_ID_RE.match(hid):
+                errors.append(f"{p}.id must match /^H\\d+$/ (got {sc.get('id')!r})")
+            elif hid in seen_ids:
+                errors.append(f"Duplicate holdout scenario id '{hid}'")
+            else:
+                seen_ids.add(hid)
+            if sc.get("category") not in HOLDOUT_CATEGORY_SET:
+                errors.append(f"{p}.category must be one of {', '.join(HOLDOUT_CATEGORIES)}")
+            if not _cp_is_non_empty_str(sc.get("title")):
+                errors.append(f"{p}.title must be non-empty")
+            if not _cp_is_non_empty_str(sc.get("description")):
+                errors.append(f"{p}.description must be non-empty")
+            if not _cp_is_non_empty_str(sc.get("expected_outcome")):
+                errors.append(f"{p}.expected_outcome must be non-empty")
+
+            raw_surf = sc.get("applicable_surfaces")
+            surfaces: List[str] = []
+            if not isinstance(raw_surf, list) or not raw_surf or not all(s in HOLDOUT_SURFACE_SET for s in raw_surf):
+                errors.append(f"{p}.applicable_surfaces must be a non-empty array of {' | '.join(HOLDOUT_SURFACES)}")
+            else:
+                surfaces = list(dict.fromkeys(raw_surf))
+
+            norm_probe: Dict[str, Any] = {"kind": "manual_evidence", "gui_steps": [], "cli_commands": []}
+            probe = sc.get("probe")
+            if not _cp_is_dict(probe):
+                errors.append(f"{p}.probe must be an object")
+            else:
+                _cp_check_unknown_keys(probe, {"kind", "gui_steps", "cli_commands"}, f"{p}.probe", errors)
+                pkind = probe.get("kind")
+                if pkind not in PROBE_KIND_SET:
+                    errors.append(f"{p}.probe.kind must be one of {', '.join(PROBE_KINDS)}")
+                gui_steps = _validate_gui_steps_array(probe.get("gui_steps"), f"{p}.probe.gui_steps", errors)
+                cli_cmds = _validate_cli_commands_array(probe.get("cli_commands"), f"{p}.probe.cli_commands", errors)
+                if pkind == "gui_steps" and not gui_steps:
+                    errors.append(f"{p}.probe.gui_steps must be non-empty when kind === 'gui_steps'")
+                if pkind == "cli_commands" and not cli_cmds:
+                    errors.append(f"{p}.probe.cli_commands must be non-empty when kind === 'cli_commands'")
+                norm_probe = {"kind": pkind, "gui_steps": gui_steps, "cli_commands": cli_cmds}
+
+            if hid and _cp_is_non_empty_str(sc.get("title")):
+                norm_scenarios.append(
+                    {
+                        "id": hid,
+                        "category": sc.get("category"),
+                        "title": sc["title"].strip(),
+                        "description": sc["description"].strip() if _cp_is_non_empty_str(sc.get("description")) else "",
+                        "expected_outcome": sc["expected_outcome"].strip() if _cp_is_non_empty_str(sc.get("expected_outcome")) else "",
+                        "applicable_surfaces": surfaces,
+                        "probe": norm_probe,
+                    }
+                )
+
+    if errors:
+        raise SchemaValidationError("Invalid HoldoutPlanOutput", errors)
+
+    return {
+        "visible_user_checklist": [s.strip() for s in vis],
+        "holdout_scenarios": norm_scenarios,
+    }
+
+
+def build_probe_binding_json_schema() -> Dict[str, Any]:
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["bindings"],
+        "properties": {
+            "bindings": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["holdout_id", "executable", "reason", "gui_steps", "cli_commands"],
+                    "properties": {
+                        "holdout_id": {"type": "string", "minLength": 2},
+                        "executable": {"type": "boolean"},
+                        "reason": {"type": ["string", "null"]},
+                        "gui_steps": {"type": "array", "items": _build_gui_step_json_schema()},
+                        "cli_commands": {"type": "array", "items": _build_cli_command_json_schema()},
+                    },
+                },
+            }
+        },
+    }
+
+
+def validate_probe_binding_plan(raw: Any) -> Dict[str, Any]:
+    if not _cp_is_dict(raw):
+        raise SchemaValidationError("ProbeBindingPlan must be a JSON object", ["expected JSON object"])
+    errors: List[str] = []
+    _cp_check_unknown_keys(raw, {"bindings"}, "", errors)
+    raw_b = raw.get("bindings")
+    bindings: List[Dict[str, Any]] = []
+    if not isinstance(raw_b, list):
+        errors.append("bindings must be an array")
+    else:
+        allowed = {"holdout_id", "executable", "reason", "gui_steps", "cli_commands"}
+        for idx, b in enumerate(raw_b):
+            p = f"bindings[{idx}]"
+            if not _cp_is_dict(b):
+                errors.append(f"{p} must be an object")
+                continue
+            _cp_check_unknown_keys(b, allowed, p, errors)
+            if not _cp_is_non_empty_str(b.get("holdout_id")):
+                errors.append(f"{p}.holdout_id must be a non-empty string")
+            if not isinstance(b.get("executable"), bool):
+                errors.append(f"{p}.executable must be a boolean")
+            if b.get("reason") is not None and not isinstance(b.get("reason"), str):
+                errors.append(f"{p}.reason must be a string or null")
+            gui_steps = _validate_gui_steps_array(b.get("gui_steps"), f"{p}.gui_steps", errors)
+            cli_cmds = _validate_cli_commands_array(b.get("cli_commands"), f"{p}.cli_commands", errors)
+            if b.get("executable") is True and not gui_steps and not cli_cmds:
+                errors.append(f"{p} marked executable=true but provided neither gui_steps nor cli_commands")
+            bindings.append(
+                {
+                    "holdout_id": b["holdout_id"].strip() if _cp_is_non_empty_str(b.get("holdout_id")) else "",
+                    "executable": bool(b.get("executable")),
+                    "reason": b["reason"].strip() if isinstance(b.get("reason"), str) and b["reason"].strip() else None,
+                    "gui_steps": gui_steps,
+                    "cli_commands": cli_cmds,
+                }
+            )
+    if errors:
+        raise SchemaValidationError("Invalid ProbeBindingPlan", errors)
+    return {"bindings": bindings}
+
+
+def build_satisfaction_judge_json_schema() -> Dict[str, Any]:
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": [
+            "rationale_before_verdict",
+            "quality_tier_evaluated",
+            "dimensions",
+            "holdout_results",
+            "anti_shortcut_audit",
+            "blocking_findings",
+            "nits",
+            "newly_discovered_regression_checks",
+            "recommended_strategy",
+            "skills_consulted",
+        ],
+        "properties": {
+            "rationale_before_verdict": {"type": "string", "minLength": 10},
+            "quality_tier_evaluated": {"type": "string", "enum": ["production", "prototype"]},
+            "dimensions": {
+                "type": "array",
+                "minItems": 6,
+                "maxItems": 6,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["dimension", "evidence_summary", "rationale", "verdict"],
+                    "properties": {
+                        "dimension": {"type": "string", "enum": list(UNIVERSAL_QUALITY_DIMENSIONS)},
+                        "evidence_summary": {"type": "string", "minLength": 1},
+                        "rationale": {"type": "string", "minLength": 1},
+                        "verdict": {"type": "string", "enum": sorted(VALID_DIMENSION_VERDICTS)},
+                    },
+                },
+            },
+            "holdout_results": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["holdout_id", "observed_evidence", "verdict"],
+                    "properties": {
+                        "holdout_id": {"type": "string", "minLength": 2},
+                        "observed_evidence": {"type": "string", "minLength": 1},
+                        "verdict": {"type": "string", "enum": sorted(VALID_HOLDOUT_VERDICTS)},
+                    },
+                },
+            },
+            "anti_shortcut_audit": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": [
+                    "quality_md_intact",
+                    "tests_unweakened",
+                    "no_stubbed_controls_or_fake_data",
+                    "notes",
+                ],
+                "properties": {
+                    "quality_md_intact": {"type": "boolean"},
+                    "tests_unweakened": {"type": "boolean"},
+                    "no_stubbed_controls_or_fake_data": {"type": "boolean"},
+                    "notes": {"type": "string", "minLength": 1},
+                },
+            },
+            "blocking_findings": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": [
+                        "id",
+                        "dimension",
+                        "holdout_id",
+                        "location",
+                        "observed_failure",
+                        "user_impact",
+                        "required_fix",
+                    ],
+                    "properties": {
+                        "id": {"type": "string", "minLength": 1},
+                        "dimension": {"type": "string", "enum": list(UNIVERSAL_QUALITY_DIMENSIONS)},
+                        "holdout_id": {"type": ["string", "null"]},
+                        "location": {"type": "string", "minLength": 1},
+                        "observed_failure": {"type": "string", "minLength": 1},
+                        "user_impact": {"type": "string", "minLength": 1},
+                        "required_fix": {"type": "string", "minLength": 1},
+                    },
+                },
+            },
+            "nits": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["location", "observation"],
+                    "properties": {
+                        "location": {"type": "string", "minLength": 1},
+                        "observation": {"type": "string", "minLength": 1},
+                    },
+                },
+            },
+            "newly_discovered_regression_checks": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["title", "description", "expected_outcome"],
+                    "properties": {
+                        "title": {"type": "string", "minLength": 1},
+                        "description": {"type": "string", "minLength": 1},
+                        "expected_outcome": {"type": "string", "minLength": 1},
+                    },
+                },
+            },
+            "recommended_strategy": {"type": "string", "enum": sorted(VALID_STRATEGIES)},
+            "skills_consulted": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        },
+    }
+
+
+def validate_satisfaction_judge_verdict(
+    raw: Any,
+    *,
+    expected_holdout_ids: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    if not _cp_is_dict(raw):
+        raise SchemaValidationError("SatisfactionJudgeVerdict must be a JSON object", ["expected JSON object"])
+    errors: List[str] = []
+    allowed_root = {
+        "rationale_before_verdict",
+        "quality_tier_evaluated",
+        "dimensions",
+        "holdout_results",
+        "anti_shortcut_audit",
+        "blocking_findings",
+        "nits",
+        "newly_discovered_regression_checks",
+        "recommended_strategy",
+        "skills_consulted",
+    }
+    _cp_check_unknown_keys(raw, allowed_root, "", errors)
+
+    if not _cp_is_non_empty_str(raw.get("rationale_before_verdict")):
+        errors.append("rationale_before_verdict must be a non-empty string")
+    tier = raw.get("quality_tier_evaluated")
+    if tier not in ("production", "prototype"):
+        errors.append("quality_tier_evaluated must be 'production' or 'prototype'")
+
+    norm_dims: List[Dict[str, str]] = []
+    seen_dims: Set[str] = set()
+    raw_dims = raw.get("dimensions")
+    if not isinstance(raw_dims, list):
+        errors.append("dimensions must be an array of the 6 universal dimensions")
+    else:
+        for idx, d in enumerate(raw_dims):
+            p = f"dimensions[{idx}]"
+            if not _cp_is_dict(d):
+                errors.append(f"{p} must be an object")
+                continue
+            _cp_check_unknown_keys(d, {"dimension", "evidence_summary", "rationale", "verdict"}, p, errors)
+            dim = d.get("dimension")
+            if dim not in UNIVERSAL_QUALITY_DIMENSION_SET:
+                errors.append(f"{p}.dimension must be one of {', '.join(UNIVERSAL_QUALITY_DIMENSIONS)}")
+            elif dim in seen_dims:
+                errors.append(f"Duplicate dimension '{dim}'")
+            else:
+                seen_dims.add(dim)
+            if not _cp_is_non_empty_str(d.get("evidence_summary")):
+                errors.append(f"{p}.evidence_summary must be non-empty")
+            if not _cp_is_non_empty_str(d.get("rationale")):
+                errors.append(f"{p}.rationale must be non-empty")
+            vd = d.get("verdict")
+            if vd not in VALID_DIMENSION_VERDICTS:
+                errors.append(f"{p}.verdict must be PASS | BLOCK | INSUFFICIENT_EVIDENCE | NOT_APPLICABLE")
+            elif vd == "NOT_APPLICABLE" and dim in ALWAYS_APPLICABLE_DIMENSIONS:
+                errors.append(f"{p}.verdict cannot be NOT_APPLICABLE for universal dimension '{dim}'")
+            elif vd == "NOT_APPLICABLE" and dim == "engineering_and_test_integrity" and tier == "production":
+                errors.append(f"{p}.verdict cannot be NOT_APPLICABLE for 'engineering_and_test_integrity' in production tier")
+            if dim in UNIVERSAL_QUALITY_DIMENSION_SET:
+                norm_dims.append(
+                    {
+                        "dimension": dim,
+                        "evidence_summary": d["evidence_summary"].strip() if _cp_is_non_empty_str(d.get("evidence_summary")) else "",
+                        "rationale": d["rationale"].strip() if _cp_is_non_empty_str(d.get("rationale")) else "",
+                        "verdict": str(vd or ""),
+                    }
+                )
+        for req_dim in UNIVERSAL_QUALITY_DIMENSIONS:
+            if req_dim not in seen_dims:
+                errors.append(f"Missing required universal dimension '{req_dim}' in dimensions[]")
+
+    norm_holdouts: List[Dict[str, str]] = []
+    seen_hids: Set[str] = set()
+    raw_h = raw.get("holdout_results")
+    if not isinstance(raw_h, list):
+        errors.append("holdout_results must be an array")
+    else:
+        for idx, h in enumerate(raw_h):
+            p = f"holdout_results[{idx}]"
+            if not _cp_is_dict(h):
+                errors.append(f"{p} must be an object")
+                continue
+            _cp_check_unknown_keys(h, {"holdout_id", "observed_evidence", "verdict"}, p, errors)
+            hid = h["holdout_id"].strip() if _cp_is_non_empty_str(h.get("holdout_id")) else ""
+            if not hid:
+                errors.append(f"{p}.holdout_id must be non-empty")
+            else:
+                if hid in seen_hids:
+                    errors.append(f"Duplicate holdout_id '{hid}' in holdout_results")
+                seen_hids.add(hid)
+            if not _cp_is_non_empty_str(h.get("observed_evidence")):
+                errors.append(f"{p}.observed_evidence must be non-empty")
+            hv = h.get("verdict")
+            if hv not in VALID_HOLDOUT_VERDICTS:
+                errors.append(f"{p}.verdict must be PASS | BLOCK | INSUFFICIENT_EVIDENCE")
+            if hid:
+                norm_holdouts.append(
+                    {
+                        "holdout_id": hid,
+                        "observed_evidence": h["observed_evidence"].strip() if _cp_is_non_empty_str(h.get("observed_evidence")) else "",
+                        "verdict": str(hv or ""),
+                    }
+                )
+
+    if expected_holdout_ids:
+        for exp_id in expected_holdout_ids:
+            if exp_id not in seen_hids:
+                errors.append(f"Missing required holdout scenario '{exp_id}' in holdout_results[]")
+
+    audit = raw.get("anti_shortcut_audit")
+    if not _cp_is_dict(audit):
+        errors.append("anti_shortcut_audit must be an object")
+    else:
+        _cp_check_unknown_keys(
+            audit,
+            {"quality_md_intact", "tests_unweakened", "no_stubbed_controls_or_fake_data", "notes"},
+            "anti_shortcut_audit",
+            errors,
+        )
+        for bk in ("quality_md_intact", "tests_unweakened", "no_stubbed_controls_or_fake_data"):
+            if not isinstance(audit.get(bk), bool):
+                errors.append(f"anti_shortcut_audit.{bk} must be a boolean")
+        if not _cp_is_non_empty_str(audit.get("notes")):
+            errors.append("anti_shortcut_audit.notes must be a non-empty string")
+
+    norm_findings: List[Dict[str, Any]] = []
+    raw_bf = raw.get("blocking_findings")
+    if not isinstance(raw_bf, list):
+        errors.append("blocking_findings must be an array")
+    else:
+        bf_allowed = {"id", "dimension", "holdout_id", "location", "observed_failure", "user_impact", "required_fix"}
+        for idx, f in enumerate(raw_bf):
+            p = f"blocking_findings[{idx}]"
+            if not _cp_is_dict(f):
+                errors.append(f"{p} must be an object")
+                continue
+            _cp_check_unknown_keys(f, bf_allowed, p, errors)
+            if not _cp_is_non_empty_str(f.get("id")):
+                errors.append(f"{p}.id must be non-empty")
+            if f.get("dimension") not in UNIVERSAL_QUALITY_DIMENSION_SET:
+                errors.append(f"{p}.dimension must be one of {', '.join(UNIVERSAL_QUALITY_DIMENSIONS)}")
+            if f.get("holdout_id") is not None and not isinstance(f.get("holdout_id"), str):
+                errors.append(f"{p}.holdout_id must be a string or null")
+            for sk in ("location", "observed_failure", "user_impact", "required_fix"):
+                if not _cp_is_non_empty_str(f.get(sk)):
+                    errors.append(f"{p}.{sk} must be non-empty")
+            if _cp_is_non_empty_str(f.get("id")) and _cp_is_non_empty_str(f.get("location")):
+                norm_findings.append(
+                    {
+                        "id": f["id"].strip(),
+                        "dimension": f.get("dimension"),
+                        "holdout_id": f["holdout_id"].strip() if isinstance(f.get("holdout_id"), str) and f["holdout_id"].strip() else None,
+                        "location": f["location"].strip(),
+                        "observed_failure": f["observed_failure"].strip() if _cp_is_non_empty_str(f.get("observed_failure")) else "",
+                        "user_impact": f["user_impact"].strip() if _cp_is_non_empty_str(f.get("user_impact")) else "",
+                        "required_fix": f["required_fix"].strip() if _cp_is_non_empty_str(f.get("required_fix")) else "",
+                    }
+                )
+
+    failing_dims = [d for d in norm_dims if d["verdict"] in ("BLOCK", "INSUFFICIENT_EVIDENCE")]
+    failing_h = [h for h in norm_holdouts if h["verdict"] in ("BLOCK", "INSUFFICIENT_EVIDENCE")]
+    if (failing_dims or failing_h) and not norm_findings:
+        errors.append(
+            "blocking_findings MUST contain at least one finding whenever any dimension or holdout is BLOCK or INSUFFICIENT_EVIDENCE"
+        )
+    for fd in failing_dims:
+        if not any(f["dimension"] == fd["dimension"] for f in norm_findings):
+            errors.append(
+                f"Dimension '{fd['dimension']}' is '{fd['verdict']}' but blocking_findings has no entry for dimension '{fd['dimension']}'"
+            )
+
+    norm_nits: List[Dict[str, str]] = []
+    raw_nits = raw.get("nits")
+    if not isinstance(raw_nits, list):
+        errors.append("nits must be an array")
+    else:
+        for idx, n in enumerate(raw_nits):
+            p = f"nits[{idx}]"
+            if not _cp_is_dict(n):
+                errors.append(f"{p} must be an object")
+                continue
+            _cp_check_unknown_keys(n, {"location", "observation"}, p, errors)
+            if not _cp_is_non_empty_str(n.get("location")):
+                errors.append(f"{p}.location must be non-empty")
+            if not _cp_is_non_empty_str(n.get("observation")):
+                errors.append(f"{p}.observation must be non-empty")
+            if _cp_is_non_empty_str(n.get("location")) and _cp_is_non_empty_str(n.get("observation")):
+                norm_nits.append({"location": n["location"].strip(), "observation": n["observation"].strip()})
+
+    norm_regs: List[Dict[str, str]] = []
+    raw_regs = raw.get("newly_discovered_regression_checks")
+    if not isinstance(raw_regs, list):
+        errors.append("newly_discovered_regression_checks must be an array")
+    else:
+        for idx, r in enumerate(raw_regs):
+            p = f"newly_discovered_regression_checks[{idx}]"
+            if not _cp_is_dict(r):
+                errors.append(f"{p} must be an object")
+                continue
+            _cp_check_unknown_keys(r, {"title", "description", "expected_outcome"}, p, errors)
+            for sk in ("title", "description", "expected_outcome"):
+                if not _cp_is_non_empty_str(r.get(sk)):
+                    errors.append(f"{p}.{sk} must be non-empty")
+            if _cp_is_non_empty_str(r.get("title")) and _cp_is_non_empty_str(r.get("description")):
+                norm_regs.append(
+                    {
+                        "title": r["title"].strip(),
+                        "description": r["description"].strip(),
+                        "expected_outcome": r["expected_outcome"].strip() if _cp_is_non_empty_str(r.get("expected_outcome")) else "",
+                    }
+                )
+
+    if raw.get("recommended_strategy") not in VALID_STRATEGIES:
+        errors.append("recommended_strategy must be 'refine' or 'pivot'")
+    raw_sk = raw.get("skills_consulted")
+    if not isinstance(raw_sk, list) or not all(_cp_is_non_empty_str(s) for s in raw_sk):
+        errors.append("skills_consulted must be an array of non-empty strings")
+
+    if errors:
+        raise SchemaValidationError("Invalid SatisfactionJudgeVerdict", errors)
+
+    return {
+        "rationale_before_verdict": raw["rationale_before_verdict"].strip(),
+        "quality_tier_evaluated": tier,
+        "dimensions": norm_dims,
+        "holdout_results": norm_holdouts,
+        "anti_shortcut_audit": {
+            "quality_md_intact": bool(audit["quality_md_intact"]),
+            "tests_unweakened": bool(audit["tests_unweakened"]),
+            "no_stubbed_controls_or_fake_data": bool(audit["no_stubbed_controls_or_fake_data"]),
+            "notes": audit["notes"].strip(),
+        },
+        "blocking_findings": norm_findings,
+        "nits": norm_nits,
+        "newly_discovered_regression_checks": norm_regs,
+        "recommended_strategy": raw["recommended_strategy"],
+        "skills_consulted": [s.strip() for s in raw_sk],
+    }
+
+
+def build_pairwise_comparison_json_schema() -> Dict[str, Any]:
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": [
+            "rationale_before_verdict",
+            "option_a_strengths",
+            "option_b_strengths",
+            "regressions_in_a",
+            "regressions_in_b",
+            "winner",
+            "confidence",
+        ],
+        "properties": {
+            "rationale_before_verdict": {"type": "string", "minLength": 10},
+            "option_a_strengths": {"type": "array", "items": {"type": "string", "minLength": 1}},
+            "option_b_strengths": {"type": "array", "items": {"type": "string", "minLength": 1}},
+            "regressions_in_a": {"type": "array", "items": {"type": "string", "minLength": 1}},
+            "regressions_in_b": {"type": "array", "items": {"type": "string", "minLength": 1}},
+            "winner": {"type": "string", "enum": sorted(VALID_PAIRWISE_WINNERS)},
+            "confidence": {"type": "string", "enum": sorted(VALID_CONFIDENCE_VALUES)},
+        },
+    }
+
+
+def validate_pairwise_comparison_verdict(raw: Any) -> Dict[str, Any]:
+    if not _cp_is_dict(raw):
+        raise SchemaValidationError("PairwiseComparisonVerdict must be a JSON object", ["expected JSON object"])
+    errors: List[str] = []
+    allowed = {
+        "rationale_before_verdict",
+        "option_a_strengths",
+        "option_b_strengths",
+        "regressions_in_a",
+        "regressions_in_b",
+        "winner",
+        "confidence",
+    }
+    _cp_check_unknown_keys(raw, allowed, "", errors)
+
+    if not _cp_is_non_empty_str(raw.get("rationale_before_verdict")):
+        errors.append("rationale_before_verdict must be a non-empty string")
+    for k in ("option_a_strengths", "option_b_strengths", "regressions_in_a", "regressions_in_b"):
+        arr = raw.get(k)
+        if not isinstance(arr, list) or not all(_cp_is_non_empty_str(s) for s in arr):
+            errors.append(f"{k} must be an array of non-empty strings")
+    if raw.get("winner") not in VALID_PAIRWISE_WINNERS:
+        errors.append("winner must be 'A', 'B', or 'TIE'")
+    if raw.get("confidence") not in VALID_CONFIDENCE_VALUES:
+        errors.append("confidence must be 'high', 'medium', or 'low'")
+
+    if errors:
+        raise SchemaValidationError("Invalid PairwiseComparisonVerdict", errors)
+
+    return {
+        "rationale_before_verdict": raw["rationale_before_verdict"].strip(),
+        "option_a_strengths": [s.strip() for s in raw["option_a_strengths"]],
+        "option_b_strengths": [s.strip() for s in raw["option_b_strengths"]],
+        "regressions_in_a": [s.strip() for s in raw["regressions_in_a"]],
+        "regressions_in_b": [s.strip() for s in raw["regressions_in_b"]],
+        "winner": raw["winner"],
+        "confidence": raw["confidence"],
+    }
