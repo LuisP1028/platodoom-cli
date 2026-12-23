@@ -25,22 +25,10 @@ from platodoom.afk.git_gh import (
     git_get_blob_sha,
 )
 from platodoom.afk.paths import AFK_MAX_AGENTS_LIMIT, resolve_afk_paths
+from platodoom.afk.quality_contract import STARTER_QUALITY_MD
 from platodoom.afk.webhook_server import sync_single_repo_webhook
 from platodoom.rsi.fs_utils import write_atomic
 from platodoom.rsi.git_gh import exec_cmd
-
-STARTER_QUALITY_MD = """# Project Quality Contract (`QUALITY.md`)
-
-## Core Standards
-- Deliver complete, end-to-end working software directly satisfying every user requirement.
-- Fail fast on invalid input or missing prerequisites; never swallow exceptions or ship hollow stubs.
-- Keep all automated tests deterministic, fast, and verified against live runtime execution.
-- Keep user interfaces clean, responsive, and free of console errors or uncaught runtime exceptions.
-
-## Verification Requirements
-- All automated test suites and verification commands must pass cleanly before stacking commits.
-- Never commit secrets, `.env` files, or transient build/log artifacts.
-"""
 
 _DEFAULT_GITIGNORE = """node_modules/
 .env

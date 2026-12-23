@@ -675,3 +675,318 @@ def resolve_committed_scan_ref(repo: Mapping[str, Any]) -> Optional[Dict[str, st
     if not sha:
         return None
     return {"ref": ref, "sha": sha}
+
+
+# =========================================================================
+# Part 2 Stacking, Remote Detection, Rebase & Cumulative PR Helpers
+# =========================================================================
+
+
+def git_has_remote(repo_path: Path | str, remote: str = "origin") -> bool:
+    """Returns True when `remote` is configured in the git repository (enables clean local-only repos)."""
+    res = exec_cmd(
+        ["git", "remote", "get-url", str(remote)],
+        cwd=str(repo_path),
+        timeout_sec=8.0,
+    )
+    return res.get("code") == 0 and bool(str(res.get("stdout") or "").strip())
+
+
+def git_fetch_ref(
+    repo_path: Path | str,
+    ref: Optional[str] = None,
+    *,
+    remote: str = "origin",
+    timeout_sec: float = 30.0,
+) -> Dict[str, Any]:
+    """Fetches `remote` (or a specific ref) cleanly without mutating the working tree."""
+    cmd = ["git", "fetch", "--prune", str(remote)]
+    if isinstance(ref, str) and ref.strip():
+        cmd.append(ref.strip())
+    res = exec_cmd(cmd, cwd=str(repo_path), timeout_sec=timeout_sec)
+    return {
+        "ok": res.get("code") == 0,
+        "code": int(res.get("code") or 0),
+        "stdout": str(res.get("stdout") or ""),
+        "stderr": str(res.get("stderr") or ""),
+    }
+
+
+def list_prs(
+    github_slug: str,
+    *,
+    state: str = "open",
+    head: Optional[str] = None,
+    base: Optional[str] = None,
+    limit: int = 10,
+    gh_bin: Optional[str] = None,
+    timeout_sec: float = 15.0,
+) -> List[Dict[str, Any]]:
+    exe = _gh_bin_or_default(gh_bin)
+    cmd = [
+        exe,
+        "pr",
+        "list",
+        "--repo",
+        github_slug,
+        "--state",
+        state,
+        "--limit",
+        str(max(1, int(limit))),
+        "--json",
+        "number,title,url,state,isDraft,headRefName,baseRefName,updatedAt,mergedAt,closedAt",
+    ]
+    if head:
+        cmd.extend(["--head", str(head)])
+    if base:
+        cmd.extend(["--base", str(base)])
+    res = exec_cmd(cmd, timeout_sec=timeout_sec)
+    if res.get("code") != 0:
+        raise RuntimeError(
+            f"gh pr list failed for {github_slug}: {str(res.get('stderr') or '').strip()[:300]}"
+        )
+    parsed = json.loads(res.get("stdout") or "[]")
+    return parsed if isinstance(parsed, list) else []
+
+
+def view_pr_details(
+    github_slug: str,
+    pr_number: int,
+    *,
+    gh_bin: Optional[str] = None,
+    timeout_sec: float = 15.0,
+) -> Dict[str, Any]:
+    exe = _gh_bin_or_default(gh_bin)
+    res = exec_cmd(
+        [
+            exe,
+            "pr",
+            "view",
+            str(pr_number),
+            "--repo",
+            github_slug,
+            "--json",
+            "number,title,body,url,state,isDraft,headRefName,baseRefName,labels,reviews,comments,mergedAt,closedAt",
+        ],
+        timeout_sec=timeout_sec,
+    )
+    if res.get("code") != 0:
+        raise RuntimeError(
+            f"gh pr view #{pr_number} failed for {github_slug}: {str(res.get('stderr') or '').strip()[:300]}"
+        )
+    parsed = json.loads(res.get("stdout") or "{}")
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def create_or_update_cumulative_pr(
+    github_slug: str,
+    *,
+    head_branch: str,
+    base_branch: str,
+    title: str,
+    body: str,
+    labels: Sequence[str] = (),
+    draft: bool = True,
+    gh_bin: Optional[str] = None,
+    timeout_sec: float = 20.0,
+) -> Dict[str, Any]:
+    """Opens or updates the single cumulative AFK Draft PR for `head_branch -> base_branch`."""
+    exe = _gh_bin_or_default(gh_bin)
+    existing = list_prs(
+        github_slug,
+        state="open",
+        head=head_branch,
+        base=base_branch,
+        limit=5,
+        gh_bin=exe,
+        timeout_sec=timeout_sec,
+    )
+    for lbl in labels or ():
+        try:
+            ensure_repo_label(github_slug, str(lbl), gh_bin=exe)
+        except Exception:
+            pass
+
+    if existing:
+        pr = existing[0]
+        pr_num = int(pr["number"])
+        cmd = [
+            exe,
+            "pr",
+            "edit",
+            str(pr_num),
+            "--repo",
+            github_slug,
+            "--title",
+            title[:240],
+            "--body",
+            body,
+        ]
+        for lbl in labels or ():
+            cmd.extend(["--add-label", str(lbl)])
+        res = exec_cmd(cmd, timeout_sec=timeout_sec)
+        if res.get("code") != 0:
+            raise RuntimeError(
+                f"gh pr edit #{pr_num} failed for {github_slug}: {str(res.get('stderr') or '').strip()[:300]}"
+            )
+        return {
+            "created": False,
+            "updated": True,
+            "number": pr_num,
+            "url": str(pr.get("url") or f"https://github.com/{github_slug}/pull/{pr_num}"),
+        }
+
+    cmd = [
+        exe,
+        "pr",
+        "create",
+        "--repo",
+        github_slug,
+        "--head",
+        head_branch,
+        "--base",
+        base_branch,
+        "--title",
+        title[:240],
+        "--body",
+        body,
+    ]
+    if draft:
+        cmd.append("--draft")
+    for lbl in labels or ():
+        cmd.extend(["--label", str(lbl)])
+    res = exec_cmd(cmd, timeout_sec=timeout_sec)
+    if res.get("code") != 0:
+        raise RuntimeError(
+            f"gh pr create failed for {github_slug}: {str(res.get('stderr') or res.get('stdout') or '').strip()[:300]}"
+        )
+    url = str(res.get("stdout") or "").strip().splitlines()[-1].strip() if res.get("stdout") else ""
+    m = re.search(r"/pull/(\d+)$", url)
+    number = int(m.group(1)) if m else None
+    return {"created": True, "updated": False, "number": number, "url": url}
+
+
+def rebase_onto_default_branch(
+    *,
+    worktree_path: Path | str,
+    base_ref: str,
+    timeout_sec: float = 30.0,
+) -> Dict[str, Any]:
+    """Rebases current branch inside `worktree_path` onto `base_ref`; cleanly aborts on conflict."""
+    cwd = str(worktree_path)
+    res = exec_cmd(["git", "rebase", base_ref], cwd=cwd, timeout_sec=timeout_sec)
+    if res.get("code") == 0:
+        return {"ok": True, "conflict_files": [], "stderr": str(res.get("stderr") or "")}
+
+    diff_res = exec_cmd(["git", "diff", "--name-only", "--diff-filter=U"], cwd=cwd, timeout_sec=8.0)
+    conflict_files = [
+        ln.strip() for ln in str(diff_res.get("stdout") or "").splitlines() if ln.strip()
+    ]
+    exec_cmd(["git", "rebase", "--abort"], cwd=cwd, timeout_sec=10.0)
+    return {
+        "ok": False,
+        "conflict_files": conflict_files,
+        "stderr": str(res.get("stderr") or res.get("stdout") or "").strip()[:1000],
+    }
+
+
+def reset_afk_branch_from_default(
+    *,
+    repo_path: Path | str,
+    afk_branch: str,
+    default_branch: str,
+    push: bool = True,
+    timeout_sec: float = 30.0,
+) -> Dict[str, Any]:
+    """Resets `afk_branch` ref cleanly to `origin/<default_branch>` (or local `<default_branch>`). Never touches checked-out host working tree."""
+    if afk_branch == default_branch:
+        raise ValueError(f"Refusing to reset afk_branch equal to default_branch ('{default_branch}')")
+    cwd = str(repo_path)
+    has_rem = git_has_remote(cwd)
+    base_ref = (
+        f"origin/{default_branch}"
+        if (has_rem and git_resolve_ref_sha(cwd, f"refs/remotes/origin/{default_branch}"))
+        else default_branch
+    )
+    base_sha = git_resolve_ref_sha(cwd, base_ref)
+    if not base_sha:
+        raise RuntimeError(f"Cannot resolve base ref '{base_ref}' in {cwd}")
+
+    upd = exec_cmd(["git", "update-ref", f"refs/heads/{afk_branch}", base_sha], cwd=cwd, timeout_sec=10.0)
+    if upd.get("code") != 0:
+        raise RuntimeError(f"git update-ref refs/heads/{afk_branch} failed: {upd.get('stderr')}")
+
+    pushed = False
+    if push and has_rem:
+        p_res = exec_cmd(
+            ["git", "push", "--force-with-lease", "origin", f"{afk_branch}:{afk_branch}"],
+            cwd=cwd,
+            timeout_sec=timeout_sec,
+        )
+        pushed = p_res.get("code") == 0
+    return {"ok": True, "afk_branch": afk_branch, "base_ref": base_ref, "base_sha": base_sha, "pushed": pushed}
+
+
+def fast_forward_or_merge_onto_branch(
+    *,
+    worktree_path: Path | str,
+    source_branch_or_sha: str,
+    commit_msg: str,
+    timeout_sec: float = 30.0,
+) -> Dict[str, Any]:
+    """Squash-merges or fast-forwards `source_branch_or_sha` onto current branch in `worktree_path`."""
+    cwd = str(worktree_path)
+    sq = exec_cmd(["git", "merge", "--squash", source_branch_or_sha], cwd=cwd, timeout_sec=timeout_sec)
+    if sq.get("code") != 0:
+        exec_cmd(["git", "reset", "--merge"], cwd=cwd, timeout_sec=10.0)
+        return {
+            "ok": False,
+            "sha": None,
+            "error": str(sq.get("stderr") or sq.get("stdout") or "").strip()[:600],
+        }
+    st = exec_cmd(["git", "status", "--porcelain"], cwd=cwd, timeout_sec=10.0)
+    if not str(st.get("stdout") or "").strip():
+        return {"ok": True, "sha": git_resolve_ref_sha(cwd, "HEAD"), "no_changes": True}
+    cm = exec_cmd(["git", "commit", "-m", commit_msg], cwd=cwd, timeout_sec=timeout_sec)
+    if cm.get("code") != 0:
+        return {
+            "ok": False,
+            "sha": None,
+            "error": str(cm.get("stderr") or cm.get("stdout") or "").strip()[:600],
+        }
+    return {"ok": True, "sha": git_resolve_ref_sha(cwd, "HEAD"), "no_changes": False}
+
+
+def list_recent_failed_deployments(
+    github_slug: str,
+    *,
+    limit: int = 5,
+    etag: Optional[str] = None,
+    gh_bin: Optional[str] = None,
+    timeout_sec: float = 15.0,
+) -> Dict[str, Any]:
+    """Lists recent failed deployment statuses or failed workflow runs for `on_deploy_failed` chores."""
+    try:
+        wf = list_failed_workflow_runs(
+            github_slug, etag=etag, per_page=max(1, int(limit)), gh_bin=gh_bin, timeout_sec=timeout_sec
+        )
+        if wf.get("not_modified"):
+            return {"not_modified": True, "etag": wf.get("etag"), "deployments": []}
+        out: List[Dict[str, Any]] = []
+        for run in wf.get("runs") or []:
+            if not isinstance(run, Mapping):
+                continue
+            name_low = str(run.get("name") or "").lower()
+            if "deploy" in name_low or "pages" in name_low or "release" in name_low:
+                out.append(
+                    {
+                        "id": str(run.get("id") or ""),
+                        "name": str(run.get("name") or "deployment"),
+                        "head_sha": str(run.get("head_sha") or ""),
+                        "url": str(run.get("html_url") or ""),
+                        "updated_at": str(run.get("updated_at") or ""),
+                    }
+                )
+        return {"not_modified": False, "etag": wf.get("etag"), "deployments": out[:limit]}
+    except Exception:
+        return {"not_modified": False, "etag": etag, "deployments": []}

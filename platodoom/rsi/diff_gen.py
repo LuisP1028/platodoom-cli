@@ -417,6 +417,23 @@ def _inspect_diff_line_for_test_file(line: str) -> bool:
     return False
 
 
+_SKIP_MUTATION_RE = re.compile(
+    r"\b(?:test|it|describe|suite|context)\.(?:skip|only|fixme|todo)\s*\("
+    r"|\b(?:xit|xdescribe|xtest|fit|fdescribe)\s*\("
+    r"|@(?:unittest\.skip|pytest\.mark\.skip|pytest\.mark\.xfail)\b",
+    re.IGNORECASE,
+)
+_ASSERTION_OR_TEST_RE = re.compile(
+    r"\b(?:expect|assert|should)\s*(?:\(|\.[A-Za-z0-9_]+\s*\()"
+    r"|\bassert\s+\S"
+    r"|\bassert(?:Equal|StrictEqual|DeepEqual|DeepStrictEqual|Throws|Rejects|Match|Ok|NotEqual|DoesNotThrow)\s*\("
+    r"|\b(?:test|it)\s*\("
+    r"|\bdef\s+test_[A-Za-z0-9_]+\s*\("
+    r"|\bfunc\s+Test[A-Za-z0-9_]+\s*\("
+)
+_COMMENT_LINE_RE = re.compile(r"^\s*(?://|/\*|\*|#)")
+
+
 def detect_has_test_diff(patch_content: str) -> bool:
     """Scans unified diff headers to determine whether any test file was touched."""
     if not isinstance(patch_content, str) or not patch_content:
@@ -425,6 +442,149 @@ def detect_has_test_diff(patch_content: str) -> bool:
         if _inspect_diff_line_for_test_file(line):
             return True
     return False
+
+
+def inspect_golden_test_mutations(patch_content: str) -> Dict[str, Any]:
+    """Single-pass O(L) unified diff inspector for golden-test anti-reward-hacking enforcement.
+
+    Detects deleted test files, renamed-out test files, newly added `.skip`/`.only`/`xit`/
+    `pytest.mark.skip` guards, and net reductions in assertions/test cases in existing test files.
+    """
+    deleted_test_files: List[str] = []
+    skipped_tests: List[Dict[str, str]] = []
+    weakened_assertions: List[Dict[str, Any]] = []
+    violations: List[str] = []
+
+    if not isinstance(patch_content, str) or not patch_content:
+        return {
+            "eroded": False,
+            "deleted_test_files": deleted_test_files,
+            "skipped_tests": skipped_tests,
+            "weakened_assertions": weakened_assertions,
+            "violations": violations,
+        }
+
+    current_file: Optional[str] = None
+    old_file: Optional[str] = None
+    is_test_file = False
+    is_new_file = False
+    is_deleted_file = False
+    is_renamed = False
+    in_hunk = False
+    removed_assertions = 0
+    added_assertions = 0
+
+    def _finalize_file() -> None:
+        file_label = current_file or old_file
+        if not file_label or not is_test_file:
+            return
+        if is_deleted_file and not is_renamed:
+            deleted_test_files.append(file_label)
+            violations.append(f"Deleted test file: {file_label}")
+            return
+        if (
+            is_renamed
+            and old_file
+            and is_test_file_path(old_file)
+            and current_file
+            and not is_test_file_path(current_file)
+        ):
+            deleted_test_files.append(old_file)
+            violations.append(f"Renamed test file out of test suite: {old_file} -> {current_file}")
+            return
+        if not is_new_file and not is_deleted_file and removed_assertions > added_assertions:
+            weakened_assertions.append(
+                {
+                    "file": file_label,
+                    "removed_count": removed_assertions,
+                    "added_count": added_assertions,
+                }
+            )
+            violations.append(
+                f"Weakened assertions/test-cases in {file_label} (removed={removed_assertions}, added={added_assertions})"
+            )
+
+    def _reset_file_state(next_file: Optional[str], prev_file: Optional[str] = None) -> None:
+        nonlocal current_file, old_file, is_test_file, is_new_file, is_deleted_file, is_renamed
+        nonlocal in_hunk, removed_assertions, added_assertions
+        current_file = next_file
+        old_file = prev_file
+        is_test_file = bool((next_file and is_test_file_path(next_file)) or (prev_file and is_test_file_path(prev_file)))
+        is_new_file = False
+        is_deleted_file = False
+        is_renamed = False
+        in_hunk = False
+        removed_assertions = 0
+        added_assertions = 0
+
+    for raw_line in patch_content.split("\n"):
+        line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
+        if line.startswith("diff --git "):
+            _finalize_file()
+            b_idx = line.rfind(" b/")
+            a_idx = line.find(" a/")
+            parsed_old = line[a_idx + 3 : b_idx].strip() if (a_idx != -1 and b_idx > a_idx) else None
+            parsed_new = line[b_idx + 3 :].strip() if b_idx != -1 else None
+            _reset_file_state(parsed_new, parsed_old)
+            continue
+        if line.startswith("new file mode "):
+            is_new_file = True
+            continue
+        if line.startswith("deleted file mode "):
+            is_deleted_file = True
+            continue
+        if line.startswith("rename from ") or line.startswith("rename to "):
+            is_renamed = True
+            continue
+        if line.startswith("--- "):
+            target = line[4:].strip()
+            if target == "/dev/null":
+                is_new_file = True
+            elif target.startswith("a/"):
+                old_file = target[2:]
+                if not current_file:
+                    current_file = old_file
+                is_test_file = is_test_file or is_test_file_path(old_file)
+            continue
+        if line.startswith("+++ "):
+            target = line[4:].strip()
+            if target == "/dev/null":
+                is_deleted_file = True
+            elif target.startswith("b/"):
+                current_file = target[2:]
+                is_deleted_file = False
+                is_test_file = is_test_file or is_test_file_path(current_file)
+            continue
+        if line.startswith("@@ "):
+            in_hunk = True
+            continue
+        if not in_hunk or not is_test_file:
+            continue
+
+        if line.startswith("+") and not line.startswith("+++"):
+            body = line[1:]
+            if not _COMMENT_LINE_RE.match(body):
+                if _SKIP_MUTATION_RE.search(body):
+                    snippet = body.strip()[:200]
+                    fl = current_file or old_file or "unknown"
+                    skipped_tests.append({"file": fl, "line": snippet})
+                    violations.append(f"Added test skip/only/fixme guard in {fl}: {snippet}")
+                if _ASSERTION_OR_TEST_RE.search(body):
+                    added_assertions += 1
+        elif line.startswith("-") and not line.startswith("---"):
+            body = line[1:]
+            if not _COMMENT_LINE_RE.match(body) and _ASSERTION_OR_TEST_RE.search(body):
+                removed_assertions += 1
+
+    _finalize_file()
+
+    return {
+        "eroded": len(violations) > 0,
+        "deleted_test_files": deleted_test_files,
+        "skipped_tests": skipped_tests,
+        "weakened_assertions": weakened_assertions,
+        "violations": violations,
+    }
 
 
 def _unwrap_arg_value(val: Any) -> Any:
