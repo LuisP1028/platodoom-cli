@@ -202,7 +202,15 @@ def get_auth_status(
     onboarding_completed = bool(onboarding_cfg.get("completed", False))
     onboarding_skipped = bool(onboarding_cfg.get("skipped", False))
 
-    return {
+    afk_summary: Optional[Dict[str, Any]] = None
+    try:
+        from platodoom.afk.onboarding import get_afk_auth_status_summary
+
+        afk_summary = get_afk_auth_status_summary(env=eff_env)
+    except Exception:
+        afk_summary = None
+
+    result: Dict[str, Any] = {
         "ok": True,
         "colab_logged_in": colab_logged_in,
         "colab_session_detail": colab_detail,
@@ -220,6 +228,9 @@ def get_auth_status(
         "needs_onboarding": not (onboarding_completed or onboarding_skipped or colab_logged_in),
         "config_path": str(resolve_user_config_path(env=eff_env)),
     }
+    if afk_summary is not None:
+        result["afk"] = afk_summary
+    return result
 
 
 def format_auth_status(status: Mapping[str, Any]) -> str:
@@ -251,9 +262,29 @@ def format_auth_status(status: Mapping[str, Any]) -> str:
         f"  HuggingFace API token        : {hf_mark}",
         f"  Tunnel provider              : {tunnel_mark}",
         f"  Config file (0600)           : {status.get('config_path')}",
-        "",
-        "Run `platodoom auth` or `/auth` anytime to sign in, add/update tokens, or switch tunnel settings.",
     ]
+    afk_info = status.get("afk") if isinstance(status.get("afk"), Mapping) else None
+    if afk_info is not None and (
+        afk_info.get("telegram_configured") or afk_info.get("webhook_tunnel_configured")
+    ):
+        tg_mark = (
+            f"✓ Configured ({afk_info.get('telegram_token_preview') or 'masked'})"
+            if afk_info.get("telegram_configured")
+            else "○ Not configured"
+        )
+        wh_mark = (
+            f"✓ Configured ({afk_info.get('webhook_hostname')})"
+            if afk_info.get("webhook_tunnel_configured")
+            else "○ Local-only / skipped"
+        )
+        lines.append(f"  AFK Telegram control plane   : {tg_mark}")
+        lines.append(f"  AFK Webhook tunnel           : {wh_mark}")
+    lines.extend(
+        [
+            "",
+            "Run `platodoom auth` or `/auth` anytime to sign in, add/update tokens, or switch tunnel settings.",
+        ]
+    )
     return "\n".join(lines)
 
 
