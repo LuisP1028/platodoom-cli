@@ -11,10 +11,8 @@ from __future__ import annotations
 import copy
 from datetime import datetime, timezone
 import json
-import logging
 import os
 from pathlib import Path
-import random
 import re
 import secrets
 import shutil
@@ -24,7 +22,7 @@ import tempfile
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 import urllib.parse
 
-from platodoom.config import atomic_write_json, load_user_config, resolve_platodoom_home, save_user_config
+from platodoom.config import load_user_config, save_user_config
 from platodoom.films import (
     FilmsDriveClient,
     FilmsDriveError,
@@ -98,15 +96,7 @@ SUPPORTED_VOICE_LANGUAGES: Tuple[str, ...] = (
 MIN_TARGET_KNIGHT_COUNT: int = 1
 MAX_TARGET_KNIGHT_COUNT: int = MAX_REFS_PER_CLIP
 DEFAULT_TARGET_KNIGHT_COUNT: int = 2
-KNIGHTCORE_STYLE_BIBLE_VERSION: str = "6.0.0-theatrics-styles"
-MAX_ROLLING_HISTORY_ENTRIES: int = 30
-MAX_ROLLING_HISTORY_INJECTED: int = 10
-MAX_ROLLING_HISTORY_BYTES: int = 256 * 1024
-VALID_STYLE_RETENTION_MARKERS: Tuple[str, ...] = ("fully_preserved", "partially_preserved")
-VALID_LOCATION_CATEGORIES: Tuple[str, ...] = ("hangouts", "formal", "historical_wild", "urban_nostalgic", "custom")
-VALID_ACTION_SOURCES: Tuple[str, ...] = ("writer", "seed_bank", "custom")
-VALID_LOCATION_SOURCES: Tuple[str, ...] = ("writer", "location_bank", "set_ref", "custom")
-_logger = logging.getLogger("platodoom.channels")
+KNIGHTCORE_STYLE_BIBLE_VERSION: str = "5.0.0-aesthetic-profile"
 
 VALID_DIALOGUE_MODES: Tuple[str, ...] = ("non_verbal_only", "dialogue_allowed")
 VALID_MUSIC_MODES: Tuple[str, ...] = ("external_bed_only", "native_music_allowed")
@@ -142,7 +132,7 @@ CANNED_SOUNDSCAPE_SPEECH_SUFFIX: str = (
 
 DEFAULT_RENDER_PROFILE_ID: str = "realism_30step"
 DEFAULT_COMPILER_BACKEND: str = "agy-local"
-VALID_COMPILER_BACKENDS: Tuple[str, ...] = ("agy-local", "qwen3.8-27b", "gemini")
+VALID_COMPILER_BACKENDS: Tuple[str, ...] = ("agy-local", "qwen3.8-27b")
 
 PIKA_FLEX_SIGMAS: str = "1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0"
 
@@ -165,25 +155,6 @@ RENDER_PROFILE_REGISTRY: Dict[str, Dict[str, Any]] = {
         "custom_sigmas": None,
         "eta_a100_bf16": "~8-9 min/clip",
         "is_default": True,
-    },
-    "base_30step": {
-        "profile_id": "base_30step",
-        "display_label": "30-Step Base MiniMax-H3 (No LoRA / Stylized)",
-        "short_label": "30-Step Base (No LoRA)",
-        "workflow_mode": "final_30step_base",
-        "backing_notebook": "notebooks/MiniMax_H3_Episode_Engine.ipynb",
-        "notebook_name": "MiniMax_H3_Episode_Engine.ipynb",
-        "lora_repo": "",
-        "lora_filename": "",
-        "use_realism_lora": False,
-        "realism_lora_strength": 0.0,
-        "realism_trigger_token": "",
-        "steps": 30,
-        "sampler": "res_multistep",
-        "scheduler": "beta",
-        "custom_sigmas": None,
-        "eta_a100_bf16": "~8-9 min/clip",
-        "is_default": False,
     },
     "turbo_8step": {
         "profile_id": "turbo_8step",
@@ -220,11 +191,6 @@ _RENDER_PROFILE_ALIASES: Dict[str, str] = {
     "draft_pika_flex_realism": "realism_30step",
     "draft_pika_flex": "realism_30step",
     "pika_flex": "realism_30step",
-    "base_30step": "base_30step",
-    "final_30step_base": "base_30step",
-    "base": "base_30step",
-    "30step_base": "base_30step",
-    "no_lora": "base_30step",
     "turbo_8step": "turbo_8step",
     "draft_turbo_8step": "turbo_8step",
     "turbo8": "turbo_8step",
@@ -236,7 +202,6 @@ _RENDER_PROFILE_ALIASES: Dict[str, str] = {
 
 _WORKFLOW_MODE_TO_PROFILE_ID: Dict[str, str] = {
     "final_30step_realism": "realism_30step",
-    "final_30step_base": "base_30step",
     "final_30step": "realism_30step",
     "final_20step": "realism_30step",
     "draft_pika_flex": "realism_30step",
@@ -262,16 +227,12 @@ KNIGHTCORE_MUSIC_MIX_DEFAULTS: Dict[str, Any] = {
     "loop_short_music_bed": True,
 }
 
-KNIGHTCORE_DEFAULT_THEATRICS: str = (
-    "# Knightcore Theatrics\n\n"
-    "- **Core Vibe:** \"Two friends joshin' around\" — deadpan everyday mischief, gremlin energy, and casual cartoonish escalation in the spirit of early YouTube, Adult Swim, and Looney Tunes skits (never tough-guy action-movie stunts or parking-lot stranger brawls).\n"
-    "- **Character Dynamics:** Either solo `<Subject 1>` deeply committed to absurd gremlin errands or mischief, or `<Subject 1>` and `<Subject 2>` messing with each other on equal footing as chaotic peers and frenemies.\n"
-    "- **Pacing & Payoff:** Crisp 1–2 beat visual arcs readable in 5–7 seconds with zero spoken dialogue required — mundane recognizable setup -> sudden absurd escalation, panicked flight, or deadpan instant return to normal.\n"
-    "- **Motion & Physics:** Rapid, snappy actor movements with ragdoll physics during forceful contact.\n"
+KNIGHTCORE_DEFAULT_AESTHETIC_VIBE: str = (
+    "# Knightcore Aesthetics\n\n"
+    "- **Look & Lighting:** Live-action everyday realism with natural location lighting, raw exposure, subtle digital grain, and authentic surface texture.\n"
+    "- **Motion & Physics:** Rapid, snappy actor movements and ragdoll physics during forceful contact.\n"
     "- **Sound:** Raw environmental ambience and punchy diegetic physical sound."
 )
-
-KNIGHTCORE_DEFAULT_AESTHETIC_VIBE: str = KNIGHTCORE_DEFAULT_THEATRICS
 
 # ---------------------------------------------------------------------------
 # Per-Channel Camera Style Bank (1 Random Distinct Style Drawn Per Clip)
@@ -310,43 +271,29 @@ KNIGHTCORE_DEFAULT_CAMERA_STYLES: List[Dict[str, Any]] = [
 ]
 
 
-def load_channel_theatrics_markdown(
+def load_channel_aesthetics_markdown(
     channel_id: str = KNIGHTCORE_CHANNEL_ID,
     *,
     channel_manifest: Optional[Mapping[str, Any]] = None,
     repo_dir: Optional[Union[str, Path]] = None,
 ) -> str:
     """
-    Loads any channel's `theatrics.md` markdown document with clean legacy `aesthetics.md` fallback:
-      1. Explicit `theatrics_markdown` in `channel_manifest` if populated.
-      2. Repo-local `channels/<channel_id>/theatrics.md` file if present.
-      3. Explicit legacy `aesthetics_markdown` in `channel_manifest` if populated.
-      4. Repo-local legacy `channels/<channel_id>/aesthetics.md` file if present.
-      5. `channel_manifest["aesthetic_vibe"]` / `style_bible["aesthetic_vibe"]`.
-      6. Default channel theatrics markdown.
+    Loads any channel's `aesthetics.md` markdown document:
+      1. Explicit `aesthetics_markdown` in `channel_manifest` if populated.
+      2. Repo-local `channels/<channel_id>/aesthetics.md` file if present.
+      3. `channel_manifest["aesthetic_vibe"]` / `style_bible["aesthetic_vibe"]`.
+      4. Default channel aesthetics markdown.
     """
     cid = validate_channel_id(channel_id)
-    if isinstance(channel_manifest, Mapping):
-        th_val = str(channel_manifest.get("theatrics_markdown") or "").strip()
-        if th_val:
-            return th_val
-    base_dir = Path(repo_dir) if repo_dir is not None else Path(__file__).resolve().parent.parent
-    local_theatrics = base_dir / "channels" / cid / "theatrics.md"
-    if local_theatrics.is_file():
-        try:
-            text = local_theatrics.read_text(encoding="utf-8").strip()
-            if text:
-                return text
-        except OSError:
-            pass
     if isinstance(channel_manifest, Mapping):
         md_val = str(channel_manifest.get("aesthetics_markdown") or "").strip()
         if md_val and "at double speed with heavy motion blur" not in md_val.lower():
             return md_val
-    local_legacy = base_dir / "channels" / cid / "aesthetics.md"
-    if local_legacy.is_file():
+    base_dir = Path(repo_dir) if repo_dir is not None else Path(__file__).resolve().parent.parent
+    local_md = base_dir / "channels" / cid / "aesthetics.md"
+    if local_md.is_file():
         try:
-            text = local_legacy.read_text(encoding="utf-8").strip()
+            text = local_md.read_text(encoding="utf-8").strip()
             if text:
                 return text
         except OSError:
@@ -357,32 +304,18 @@ def load_channel_theatrics_markdown(
         if vibe:
             return vibe
     if cid == KNIGHTCORE_CHANNEL_ID:
-        return KNIGHTCORE_DEFAULT_THEATRICS
+        return KNIGHTCORE_DEFAULT_AESTHETIC_VIBE
     return (
-        f"# {cid} Theatrics\n\n"
-        "- **Core Vibe:** Grounded physical character bits with clear setup and comedic payoff.\n"
+        f"# {cid} Aesthetics\n\n"
+        "- **Look & Lighting:** Live-action realism with natural location lighting and authentic surface texture.\n"
         "- **Motion & Physics:** Continuous physical movement with natural momentum and clear action readability.\n"
         "- **Sound:** Diegetic environmental ambience and physical impact sound matched to visible action."
     )
 
 
-def load_channel_aesthetics_markdown(
-    channel_id: str = KNIGHTCORE_CHANNEL_ID,
-    *,
-    channel_manifest: Optional[Mapping[str, Any]] = None,
-    repo_dir: Optional[Union[str, Path]] = None,
-) -> str:
-    """Backward-compatible alias for `load_channel_theatrics_markdown`."""
-    return load_channel_theatrics_markdown(
-        channel_id,
-        channel_manifest=channel_manifest,
-        repo_dir=repo_dir,
-    )
-
-
 KNIGHTCORE_DEFAULT_STYLE_BIBLE: Dict[str, Any] = {
     "version": KNIGHTCORE_STYLE_BIBLE_VERSION,
-    "aesthetic_vibe": KNIGHTCORE_DEFAULT_THEATRICS,
+    "aesthetic_vibe": KNIGHTCORE_DEFAULT_AESTHETIC_VIBE,
     "disambiguation_rule": (
         "Preserve <Picture 1..K> identity faithfully as <Subject 1..K> inside the target scene without "
         "carrying over the reference image background."
@@ -397,7 +330,7 @@ KNIGHTCORE_DEFAULT_STYLE_BIBLE: Dict[str, Any] = {
 KNIGHTCORE_VISUAL_BIBLE: Dict[str, Any] = copy.deepcopy(KNIGHTCORE_DEFAULT_STYLE_BIBLE)
 
 # ---------------------------------------------------------------------------
-# `knightcore` v6 Golden Action Seed Bank (10 Location-Open Comedic Premises)
+# Ultra-Simple `knightcore` v5 Seed Bank (18 Direct Comedic Premises)
 # ---------------------------------------------------------------------------
 KNIGHTCORE_DEFAULT_SEED_BANK: List[Dict[str, Any]] = [
     {
@@ -407,110 +340,195 @@ KNIGHTCORE_DEFAULT_SEED_BANK: List[Dict[str, Any]] = [
         "enabled": True,
         "pinned_assets": [],
         "text": (
-            "Two friends playing poker at a table -> Subject 1 pulls an RPG from under the table "
+            "Two friends playing poker in a basement -> Subject 1 pulls an RPG from under the table "
             "and shoots a rocket missile across the table at Subject 2."
         ),
     },
     {
-        "id": "kc-seed-02-gokart-pizza",
-        "title": "Go-Kart Pizza Delivery",
-        "tag": "gremlin",
+        "id": "kc-seed-02-bar-fist-break",
+        "title": "Dive Bar Table Toss",
+        "tag": "flagship",
         "enabled": True,
         "pinned_assets": [],
         "text": (
-            "Subject 1 drives a go-kart maniacally, holding a stack of pizza boxes in one hand "
-            "and steering with the other."
+            "Dive bar confrontation -> a patron swings a punch at Subject 1, who grabs him and throws "
+            "him sliding across a bar table."
         ),
     },
     {
-        "id": "kc-seed-03-spraypaint-getaway",
-        "title": "Spraypaint Getaway",
-        "tag": "gremlin",
-        "enabled": True,
-        "pinned_assets": [],
-        "text": (
-            "Subject 1 is spraypainting a wall and is caught by Subject 2; Subject 1 frantically "
-            "runs away."
-        ),
-    },
-    {
-        "id": "kc-seed-04-dumpster-snack",
-        "title": "Dumpster Gremlin Snack",
-        "tag": "gremlin",
-        "enabled": True,
-        "pinned_assets": [],
-        "text": (
-            "Subject 1 peeks their head out of a dumpster, looks around, and jumps out of the "
-            "dumpster with a food item in hand, walking away eating it."
-        ),
-    },
-    {
-        "id": "kc-seed-05-hostile-stock-takeover",
-        "title": "Hostile Stock Takeover",
+        "id": "kc-seed-03-pool-flamethrower-grill",
+        "title": "Backyard Flamethrower BBQ",
         "tag": "escalation",
         "enabled": True,
         "pinned_assets": [],
         "text": (
-            "Subject 1 is trading stocks on a computer; Subject 2 walks in, slams a chair on "
-            "Subject 1, and begins trading on the same computer."
+            "Backyard cookout -> Subject 1 lights a small charcoal grill by firing a stream of fire "
+            "from a flamethrower straight into it."
         ),
     },
     {
-        "id": "kc-seed-06-traffic-cone-heist",
-        "title": "Traffic Cone Heist",
-        "tag": "gremlin",
-        "enabled": True,
-        "pinned_assets": [],
-        "text": (
-            "Subject 1 is frantically trying to stuff a bright orange traffic cone into a tiny "
-            "backpack; Subject 2 walks up and points accusingly, and Subject 1 bolts away at full "
-            "sprint still clutching the cone."
-        ),
-    },
-    {
-        "id": "kc-seed-07-lawnmower-laptop",
-        "title": "Lawnmower Laptop Commute",
-        "tag": "gremlin",
-        "enabled": True,
-        "pinned_assets": [],
-        "text": (
-            "Subject 1 speeds past maniacally on a riding lawnmower, steering wildly with one hand "
-            "while casually typing on an open laptop balanced in the other."
-        ),
-    },
-    {
-        "id": "kc-seed-08-vending-machine-gremlin",
-        "title": "Vending Machine Gremlin",
-        "tag": "gremlin",
-        "enabled": True,
-        "pinned_assets": [],
-        "text": (
-            "Subject 1 looks around nervously, violently shakes a vending machine until snacks pour "
-            "out the bottom, scoops an armful off the ground, and scurries away hunched over."
-        ),
-    },
-    {
-        "id": "kc-seed-09-tuba-ambush",
-        "title": "Tuba Ambush",
+        "id": "kc-seed-04-backyard-trebuchet-keg",
+        "title": "Backyard Keg Catapult",
         "tag": "escalation",
         "enabled": True,
         "pinned_assets": [],
         "text": (
-            "Subject 1 is peacefully sitting and reading a newspaper; Subject 2 creeps up directly "
-            "behind them with a giant brass tuba and blasts it right at the back of Subject 1's "
-            "head, sending Subject 1 leaping out of their seat as the paper flies everywhere."
+            "Suburban backyard -> Subject 1 and Subject 2 release a wooden catapult that launches a "
+            "beer keg flying through a backyard shed wall."
         ),
     },
     {
-        "id": "kc-seed-10-leaf-blower-sabotage",
-        "title": "Leaf Blower Sabotage",
+        "id": "kc-seed-05-waffle-house-booth-flip",
+        "title": "2am Diner Table Flip",
         "tag": "escalation",
         "enabled": True,
         "pinned_assets": [],
         "text": (
-            "Subject 1 is carefully balancing a tall tower of paper cups on a table; Subject 2 "
-            "casually walks up with a leaf blower, blasts the entire tower flying into the air, "
-            "lowers the blower, and calmly walks away."
+            "2am diner booth -> Subject 1 grabs the edge of the diner table with both hands and flips "
+            "the whole table upside down."
+        ),
+    },
+    {
+        "id": "kc-seed-06-bowling-battering-ram",
+        "title": "Bowling Lane Slide",
+        "tag": "escalation",
+        "enabled": True,
+        "pinned_assets": [],
+        "text": (
+            "Bowling alley -> Subject 1 swings a bowling ball whose thumb-hole sticks, pulling "
+            "Subject 1 sliding down the lane into the pins."
+        ),
+    },
+    {
+        "id": "kc-seed-07-parking-lot-bat-splinter",
+        "title": "Parking Lot Bat Snap",
+        "tag": "armor",
+        "enabled": True,
+        "pinned_assets": [],
+        "text": (
+            "Night parking lot -> a stranger swings a wooden baseball bat against Subject 1's raised "
+            "arm, and the bat snaps in half on impact."
+        ),
+    },
+    {
+        "id": "kc-seed-08-strip-mall-taser-ragdoll",
+        "title": "Parking Lot Tackle Bounce",
+        "tag": "armor",
+        "enabled": True,
+        "pinned_assets": [],
+        "text": (
+            "Strip-mall parking lot -> a sprinting security guard tries to shoulder-tackle Subject 1 "
+            "and bounces backward onto the pavement."
+        ),
+    },
+    {
+        "id": "kc-seed-09-corner-store-bottle-smash",
+        "title": "Convenience Store Slushie Crash",
+        "tag": "armor",
+        "enabled": True,
+        "pinned_assets": [],
+        "text": (
+            "2am convenience store -> Subject 1 shoves a lunging troublemaker sideways into a counter "
+            "slushie machine, knocking it over."
+        ),
+    },
+    {
+        "id": "kc-seed-10-linebacker-houseparty-bounce",
+        "title": "House Party Table Collapse",
+        "tag": "armor",
+        "enabled": True,
+        "pinned_assets": [],
+        "text": (
+            "House party living room -> a charging party guest bounces off Subject 1 and falls "
+            "backward onto a folding table, breaking it in half."
+        ),
+    },
+    {
+        "id": "kc-seed-11-culdesac-dirtbike-joust",
+        "title": "Cul-de-Sac Shopping Cart Hedge Launch",
+        "tag": "stunt",
+        "enabled": True,
+        "pinned_assets": [],
+        "text": (
+            "Suburban cul-de-sac -> Subject 1 sprints pushing Subject 2 inside a shopping cart off "
+            "the curb straight into a tall hedge."
+        ),
+    },
+    {
+        "id": "kc-seed-12-garage-roof-table-drop",
+        "title": "Garage Roof Table Drop",
+        "tag": "stunt",
+        "enabled": True,
+        "pinned_assets": [],
+        "text": (
+            "Suburban driveway -> Subject 1 jumps off a low garage roof straight onto a folding table "
+            "below, smashing it flat."
+        ),
+    },
+    {
+        "id": "kc-seed-13-parking-lot-cart-joust",
+        "title": "Supermarket Soda-Tower Cart Ram",
+        "tag": "stunt",
+        "enabled": True,
+        "pinned_assets": [],
+        "text": (
+            "Supermarket parking lot -> Subject 1 pushes Subject 2 in a shopping cart at full sprint "
+            "straight through a stack of soda cases."
+        ),
+    },
+    {
+        "id": "kc-seed-14-golf-cart-pool-ramp",
+        "title": "Golf Cart Pool Ramp Jump",
+        "tag": "stunt",
+        "enabled": True,
+        "pinned_assets": [],
+        "text": (
+            "Suburban backyard -> Subject 1 drives a golf cart up a wooden ramp and launches it "
+            "airborne straight into an above-ground swimming pool."
+        ),
+    },
+    {
+        "id": "kc-seed-15-drive-thru-coupon-mace",
+        "title": "2am Drive-Thru Window Cannon",
+        "tag": "brawl",
+        "enabled": True,
+        "pinned_assets": [],
+        "text": (
+            "Fast-food drive-thru lane -> leaning out the car window, Subject 1 fires a pressurized "
+            "air cannon straight through the drive-thru window."
+        ),
+    },
+    {
+        "id": "kc-seed-16-nightclub-wand-bouncer-brawl",
+        "title": "Nightclub Velvet-Rope Tumble",
+        "tag": "brawl",
+        "enabled": True,
+        "pinned_assets": [],
+        "text": (
+            "Nightclub entrance -> a lunging bouncer gets shoved sideways by Subject 1 into a row of "
+            "velvet-rope stanchions, knocking them down."
+        ),
+    },
+    {
+        "id": "kc-seed-17-slushie-broadsword-brawl",
+        "title": "Convenience Store Chip-Rack Topple",
+        "tag": "brawl",
+        "enabled": True,
+        "pinned_assets": [],
+        "text": (
+            "Convenience store aisle -> Subject 1 and Subject 2 yank opposite ends of a snack bag and "
+            "pull a metal chip rack down between them."
+        ),
+    },
+    {
+        "id": "kc-seed-18-parking-spot-flail-showdown",
+        "title": "Parking Spot Shopping-Cart Launch",
+        "tag": "brawl",
+        "enabled": True,
+        "pinned_assets": [],
+        "text": (
+            "Strip-mall parking lot -> guarding an open parking space, Subject 1 heaves a shopping "
+            "cart into a line of traffic cones."
         ),
     },
 ]
@@ -539,33 +557,10 @@ _LEGACY_V2_DEFAULT_SEED_IDS: frozenset[str] = frozenset(
         "kc-seed-16-bus-stop-rain",
     }
 )
-_LEGACY_V5_TEXT_BY_ID: Dict[str, str] = {
-    "kc-seed-01-poker-rpg": "Two friends playing poker in a basement -> Subject 1 pulls an RPG from under the table and shoots a rocket missile across the table at Subject 2.",
-    "kc-seed-02-bar-fist-break": "Dive bar confrontation -> a patron swings a punch at Subject 1, who grabs him and throws him sliding across a bar table.",
-    "kc-seed-03-pool-flamethrower-grill": "Backyard cookout -> Subject 1 lights a small charcoal grill by firing a stream of fire from a flamethrower straight into it.",
-    "kc-seed-04-backyard-trebuchet-keg": "Suburban backyard -> Subject 1 and Subject 2 release a wooden catapult that launches a beer keg flying through a backyard shed wall.",
-    "kc-seed-05-waffle-house-booth-flip": "2am diner booth -> Subject 1 grabs the edge of the diner table with both hands and flips the whole table upside down.",
-    "kc-seed-06-bowling-battering-ram": "Bowling alley -> Subject 1 swings a bowling ball whose thumb-hole sticks, pulling Subject 1 sliding down the lane into the pins.",
-    "kc-seed-07-parking-lot-bat-splinter": "Night parking lot -> a stranger swings a wooden baseball bat against Subject 1's raised arm, and the bat snaps in half on impact.",
-    "kc-seed-08-strip-mall-taser-ragdoll": "Strip-mall parking lot -> a sprinting security guard tries to shoulder-tackle Subject 1 and bounces backward onto the pavement.",
-    "kc-seed-09-corner-store-bottle-smash": "2am convenience store -> Subject 1 shoves a lunging troublemaker sideways into a counter slushie machine, knocking it over.",
-    "kc-seed-10-linebacker-houseparty-bounce": "House party living room -> a charging party guest bounces off Subject 1 and falls backward onto a folding table, breaking it in half.",
-    "kc-seed-11-culdesac-dirtbike-joust": "Suburban cul-de-sac -> Subject 1 sprints pushing Subject 2 inside a shopping cart off the curb straight into a tall hedge.",
-    "kc-seed-12-garage-roof-table-drop": "Suburban driveway -> Subject 1 jumps off a low garage roof straight onto a folding table below, smashing it flat.",
-    "kc-seed-13-parking-lot-cart-joust": "Supermarket parking lot -> Subject 1 pushes Subject 2 in a shopping cart at full sprint straight through a stack of soda cases.",
-    "kc-seed-14-golf-cart-pool-ramp": "Suburban backyard -> Subject 1 drives a golf cart up a wooden ramp and launches it airborne straight into an above-ground swimming pool.",
-    "kc-seed-15-drive-thru-coupon-mace": "Fast-food drive-thru lane -> leaning out the car window, Subject 1 fires a pressurized air cannon straight through the drive-thru window.",
-    "kc-seed-16-nightclub-wand-bouncer-brawl": "Nightclub entrance -> a lunging bouncer gets shoved sideways by Subject 1 into a row of velvet-rope stanchions, knocking them down.",
-    "kc-seed-17-slushie-broadsword-brawl": "Convenience store aisle -> Subject 1 and Subject 2 yank opposite ends of a snack bag and pull a metal chip rack down between them.",
-    "kc-seed-18-parking-spot-flail-showdown": "Strip-mall parking lot -> guarding an open parking space, Subject 1 heaves a shopping cart into a line of traffic cones.",
-}
-_V6_DEFAULT_SEED_IDS: frozenset[str] = frozenset(s["id"] for s in KNIGHTCORE_DEFAULT_SEED_BANK)
-_V5_DEFAULT_SEED_IDS: frozenset[str] = frozenset(_LEGACY_V5_TEXT_BY_ID.keys())
-_V3_DEFAULT_SEED_IDS: frozenset[str] = _V6_DEFAULT_SEED_IDS
-_V6_DEFAULT_TEXT_BY_ID: Dict[str, str] = {s["id"]: s["text"] for s in KNIGHTCORE_DEFAULT_SEED_BANK}
-_LEGACY_V1_TO_V5_DEFAULT_SEED_IDS: frozenset[str] = _LEGACY_V2_DEFAULT_SEED_IDS | _V5_DEFAULT_SEED_IDS
-_LEGACY_ONLY_DEFAULT_SEED_IDS: frozenset[str] = _LEGACY_V1_TO_V5_DEFAULT_SEED_IDS - _V6_DEFAULT_SEED_IDS
-_LEGACY_V2_ONLY_SEED_IDS: frozenset[str] = _LEGACY_ONLY_DEFAULT_SEED_IDS
+_V5_DEFAULT_SEED_IDS: frozenset[str] = frozenset(s["id"] for s in KNIGHTCORE_DEFAULT_SEED_BANK)
+_V3_DEFAULT_SEED_IDS: frozenset[str] = _V5_DEFAULT_SEED_IDS
+_V5_DEFAULT_TEXT_BY_ID: Dict[str, str] = {s["id"]: s["text"] for s in KNIGHTCORE_DEFAULT_SEED_BANK}
+_LEGACY_V2_ONLY_SEED_IDS: frozenset[str] = _LEGACY_V2_DEFAULT_SEED_IDS - _V5_DEFAULT_SEED_IDS
 _LEGACY_SEED_TEXT_MARKERS: Tuple[str, ...] = (
     "knight",
     "one knight",
@@ -605,126 +600,7 @@ _LEGACY_SEED_TEXT_MARKERS: Tuple[str, ...] = (
     "direct-flash",
     "sodium streetlamps",
     "passenger-seat shot",
-    "playing poker in a basement ->",
 )
-
-# ---------------------------------------------------------------------------
-# `knightcore` Golden Location Bank (16 Pure Single-Identity Locations)
-# ---------------------------------------------------------------------------
-KNIGHTCORE_DEFAULT_LOCATIONS: List[Dict[str, Any]] = [
-    {
-        "id": "kc-loc-01-wood-basement",
-        "label": "Wood-Paneled Basement Hangout",
-        "category": "hangouts",
-        "enabled": True,
-        "text": "Cluttered wood-paneled basement with a worn couch, folding table, tangled cords, and a harsh overhead ceiling light.",
-    },
-    {
-        "id": "kc-loc-02-messy-home-office",
-        "label": "Messy Home Office",
-        "category": "hangouts",
-        "enabled": True,
-        "text": "Cramped bedroom office packed with a glowing computer desk, swivel chairs, cluttered shelves, and posters taped to the wall.",
-    },
-    {
-        "id": "kc-loc-03-cafe",
-        "label": "Neighborhood Cafe",
-        "category": "hangouts",
-        "enabled": True,
-        "text": "A quiet neighborhood cafe with small tables, counter, and window light.",
-    },
-    {
-        "id": "kc-loc-04-late-night-diner",
-        "label": "Late-Night Diner",
-        "category": "hangouts",
-        "enabled": True,
-        "text": "A diner late at night with vinyl booths, counter stools, and overhead fluorescent light.",
-    },
-    {
-        "id": "kc-loc-05-wooden-courtroom",
-        "label": "Formal Wooden Courtroom",
-        "category": "formal",
-        "enabled": True,
-        "text": "A formal wooden courtroom with a judge's bench, wooden railings, and spectators watching.",
-    },
-    {
-        "id": "kc-loc-06-upscale-restaurant",
-        "label": "Fancy Upscale Restaurant",
-        "category": "formal",
-        "enabled": True,
-        "text": "A fancy upscale restaurant with white tablecloths, crystal glassware, and chandeliers.",
-    },
-    {
-        "id": "kc-loc-07-art-museum",
-        "label": "Quiet Art Museum Gallery",
-        "category": "formal",
-        "enabled": True,
-        "text": "A quiet art museum gallery with polished floors, framed paintings, and velvet ropes.",
-    },
-    {
-        "id": "kc-loc-08-corporate-boardroom",
-        "label": "Glass Corporate Boardroom",
-        "category": "formal",
-        "enabled": True,
-        "text": "A glass-walled corporate boardroom with a long conference table overlooking a city skyline.",
-    },
-    {
-        "id": "kc-loc-09-stone-castle",
-        "label": "Old Stone Castle",
-        "category": "historical_wild",
-        "enabled": True,
-        "text": "Inside an old stone castle hall with rough masonry walls, stone arches, and iron sconces.",
-    },
-    {
-        "id": "kc-loc-10-pirate-ship",
-        "label": "Pirate Ship Deck",
-        "category": "historical_wild",
-        "enabled": True,
-        "text": "The wooden deck of a pirate ship out at sea with rigging, coiled ropes, and open water.",
-    },
-    {
-        "id": "kc-loc-11-submarine-control",
-        "label": "Submarine Control Room",
-        "category": "historical_wild",
-        "enabled": True,
-        "text": "Inside a cramped submarine control room covered in gauges, valves, and overhead pipes.",
-    },
-    {
-        "id": "kc-loc-12-mountaintop-temple",
-        "label": "Mountaintop Stone Temple",
-        "category": "historical_wild",
-        "enabled": True,
-        "text": "A misty stone temple courtyard on a mountaintop with weathered stone steps and open sky.",
-    },
-    {
-        "id": "kc-loc-13-snowy-forest",
-        "label": "Snowy Pine Forest Clearing",
-        "category": "historical_wild",
-        "enabled": True,
-        "text": "A snowy pine forest clearing at twilight surrounded by tall snow-dusted evergreens.",
-    },
-    {
-        "id": "kc-loc-14-nyc-subway",
-        "label": "Packed NYC Subway Car",
-        "category": "urban_nostalgic",
-        "enabled": True,
-        "text": "A New York City subway car packed with standing commuters holding metal poles.",
-    },
-    {
-        "id": "kc-loc-15-times-square",
-        "label": "Times Square Crosswalk",
-        "category": "urban_nostalgic",
-        "enabled": True,
-        "text": "A blinding neon Times Square crosswalk packed with pedestrians at night.",
-    },
-    {
-        "id": "kc-loc-16-90s-arcade",
-        "label": "1990s Indoor Arcade",
-        "category": "urban_nostalgic",
-        "enabled": True,
-        "text": "A glowing 1990s indoor arcade packed with humming CRT cabinets and patterned carpet.",
-    },
-]
 
 
 def snap_clip_num_frames(raw_value: Any, *, default: int = CLIP_NUM_FRAMES) -> int:
@@ -1013,7 +889,7 @@ def validate_channel_id(channel_id: str) -> str:
 
 
 def get_knightcore_style_bible() -> Dict[str, Any]:
-    """Returns a deep copy of the `knightcore` 6.0.0-theatrics-styles guide."""
+    """Returns a deep copy of the `knightcore` 5.0.0-aesthetic-profile guide."""
     return copy.deepcopy(KNIGHTCORE_DEFAULT_STYLE_BIBLE)
 
 
@@ -1023,7 +899,7 @@ def get_knightcore_music_mix_defaults() -> Dict[str, Any]:
 
 
 def get_default_knightcore_seed_bank() -> List[Dict[str, Any]]:
-    """Returns a deep copy of the 10 `knightcore` v6 Golden Action Seeds."""
+    """Returns a deep copy of the 18 ultra-simple v5 `knightcore` starter seeds."""
     return copy.deepcopy(KNIGHTCORE_DEFAULT_SEED_BANK)
 
 
@@ -1110,35 +986,21 @@ def _has_legacy_seed_marker(text: str) -> bool:
     return any(marker in low for marker in _LEGACY_SEED_TEXT_MARKERS)
 
 
-def _is_legacy_v1_to_v5_seed_entry(item: Mapping[str, Any]) -> bool:
-    sid = str(item.get("id") or "").strip()
-    text = str(item.get("text") or "").strip()
-    if sid in _LEGACY_V5_TEXT_BY_ID and text == _LEGACY_V5_TEXT_BY_ID[sid]:
-        return True
-    if sid == "kc-seed-01-poker-rpg" and "in a basement" in text.lower():
-        return True
-    if sid in _LEGACY_ONLY_DEFAULT_SEED_IDS and (_has_legacy_seed_marker(text) or len(text) < 25):
-        return True
-    if sid in _V6_DEFAULT_SEED_IDS and text != _V6_DEFAULT_TEXT_BY_ID[sid] and _has_legacy_seed_marker(text):
-        return True
-    return False
-
-
 def upgrade_legacy_seed_bank(
     raw_seeds: Any,
     *,
     from_version: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], bool]:
     """
-    Upgrades persisted v1–v5 `knightcore` Seed Banks cleanly to v6 (`6.0.0-theatrics-styles`):
+    Upgrades persisted v1/v2/v3/v4 `knightcore` Seed Banks cleanly to v5 (`5.0.0-aesthetic-profile`):
       - Preserves intentionally emptied `[]` verbatim (`([], False)`).
-      - Detects legacy v1–v5 default IDs and legacy texts (including legacy `kc-seed-01-poker-rpg`
-        with `"in a basement"` and removed v5 seeds) even when `from_version` is omitted.
-      - Replaces legacy default seeds with the 10 v6 Golden Action Seeds while preserving:
-        1. User-customized text/title on a default ID if it is not a known legacy text/marker.
+      - Detects legacy v2 default IDs (`_LEGACY_V2_ONLY_SEED_IDS`) and any legacy v2/v3/v4 default
+        seed texts (including `"one knight"` / `"another knight"` in `kc-seed-13-parking-lot-cart-joust`
+        and v4 camera-drop/debris-list phrasing) even when `from_version` is omitted.
+      - Upgrades all legacy default seeds to the 18 ultra-simple v5 default entries while preserving:
+        1. User-customized text/title on a default ID if it contains zero legacy v2/v3/v4 markers.
         2. Surviving `enabled` boolean flags and `pinned_assets` lists on matching default IDs.
-        3. All user-authored custom seeds (`id` outside legacy/v6 default ID sets, or user-customized
-           entries on removed legacy IDs).
+        3. All user-authored custom seeds (`id` outside legacy/v5 default ID sets).
     """
     if raw_seeds is None or not isinstance(raw_seeds, (list, tuple)):
         return get_default_knightcore_seed_bank(), True
@@ -1149,44 +1011,41 @@ def upgrade_legacy_seed_bank(
     except FilmsValidationError:
         return get_default_knightcore_seed_bank(), True
 
-    has_legacy_entry = any(_is_legacy_v1_to_v5_seed_entry(s) for s in normalized)
-    has_legacy_only_id = any(s["id"] in _LEGACY_ONLY_DEFAULT_SEED_IDS for s in normalized)
+    has_v2_only = any(s["id"] in _LEGACY_V2_ONLY_SEED_IDS for s in normalized)
+    has_legacy_default_text = any(
+        s["id"] in _V5_DEFAULT_SEED_IDS
+        and s["text"] != _V5_DEFAULT_TEXT_BY_ID[s["id"]]
+        and _has_legacy_seed_marker(s["text"])
+        for s in normalized
+    )
     has_any_default_id = any(
-        s["id"] in _LEGACY_V1_TO_V5_DEFAULT_SEED_IDS or s["id"] in _V6_DEFAULT_SEED_IDS
+        s["id"] in _LEGACY_V2_DEFAULT_SEED_IDS or s["id"] in _V5_DEFAULT_SEED_IDS
         for s in normalized
     )
 
     if from_version == KNIGHTCORE_STYLE_BIBLE_VERSION:
-        if not has_legacy_entry and not has_legacy_only_id:
+        if not has_v2_only and not has_legacy_default_text:
             return normalized, False
     elif from_version is None:
-        if not has_legacy_entry:
+        if not has_v2_only and not has_legacy_default_text:
             return normalized, False
     else:
         if not has_any_default_id:
             return normalized, False
-        if not has_legacy_entry and not has_legacy_only_id:
-            present_v6_ids = {s["id"] for s in normalized if s["id"] in _V6_DEFAULT_SEED_IDS}
-            if present_v6_ids == _V6_DEFAULT_SEED_IDS:
+        # Even if tagged with an older version, skip if all 18 defaults already match v5 exactly
+        if not has_v2_only and not has_legacy_default_text:
+            present_v5_ids = {s["id"] for s in normalized if s["id"] in _V5_DEFAULT_SEED_IDS}
+            if present_v5_ids == _V5_DEFAULT_SEED_IDS:
                 return normalized, False
 
     existing_by_id: Dict[str, Dict[str, Any]] = {s["id"]: s for s in normalized}
-    custom_seeds: List[Dict[str, Any]] = []
-    for s in normalized:
-        sid = s["id"]
-        if sid in _V6_DEFAULT_SEED_IDS:
-            continue
-        if sid in _LEGACY_ONLY_DEFAULT_SEED_IDS:
-            # Preserve removed default ID ONLY if user actively customized its text away from v5/legacy markers
-            text = str(s.get("text") or "").strip()
-            v5_orig = _LEGACY_V5_TEXT_BY_ID.get(sid)
-            if text and text != v5_orig and not _has_legacy_seed_marker(text) and len(text) >= 25:
-                custom_seeds.append(copy.deepcopy(s))
-            continue
-        custom_seeds.append(copy.deepcopy(s))
-
-    v6_defaults = get_default_knightcore_seed_bank()
-    for item in v6_defaults:
+    custom_seeds: List[Dict[str, Any]] = [
+        copy.deepcopy(s)
+        for s in normalized
+        if s["id"] not in _LEGACY_V2_DEFAULT_SEED_IDS and s["id"] not in _V5_DEFAULT_SEED_IDS
+    ]
+    v5_defaults = get_default_knightcore_seed_bank()
+    for item in v5_defaults:
         prev = existing_by_id.get(item["id"])
         if prev is not None:
             item["enabled"] = bool(prev.get("enabled", True))
@@ -1195,14 +1054,13 @@ def upgrade_legacy_seed_bank(
             if (
                 prev_text
                 and prev_text != item["text"]
-                and not _is_legacy_v1_to_v5_seed_entry(prev)
                 and not _has_legacy_seed_marker(prev_text)
                 and len(prev_text) >= 25
             ):
                 item["text"] = prev_text
                 if str(prev.get("title") or "").strip():
                     item["title"] = str(prev["title"]).strip()
-    result = [*v6_defaults, *custom_seeds]
+    result = [*v5_defaults, *custom_seeds]
     changed = result != normalized
     return result, changed
 
@@ -1419,980 +1277,6 @@ def draw_distinct_seeds(
     return selected
 
 
-def _draw_random_from_pool(
-    enabled_items: Sequence[Mapping[str, Any]],
-    *,
-    last_id: Optional[str] = None,
-    avoid_ids: Sequence[str] = (),
-    rng: Optional[Any] = None,
-) -> Dict[str, Any]:
-    """Draws 1 item from pre-validated `enabled_items`, avoiding `last_id` and `avoid_ids` when possible."""
-    avoid_set = {str(x).strip() for x in (avoid_ids or ()) if str(x).strip()}
-    last_str = str(last_id or "").strip()
-    if last_str:
-        avoid_set.add(last_str)
-    preferred = [item for item in enabled_items if str(item.get("id") or "") not in avoid_set]
-    if preferred:
-        candidates = preferred
-    elif last_str and len(enabled_items) >= 2:
-        non_last = [item for item in enabled_items if str(item.get("id") or "") != last_str]
-        candidates = non_last or list(enabled_items)
-    else:
-        candidates = list(enabled_items)
-    chosen = rng.choice(candidates) if rng is not None else secrets.choice(candidates)
-    return copy.deepcopy(dict(chosen))
-
-
-def _draw_distinct_from_pool(
-    enabled_items: Sequence[Mapping[str, Any]],
-    count: int,
-    *,
-    avoid_ids: Sequence[str] = (),
-    rng: Optional[Any] = None,
-) -> List[Dict[str, Any]]:
-    """Draws `count` items from pre-validated `enabled_items`, minimizing repeats and avoiding adjacent duplicates."""
-    target_n = max(0, int(count))
-    if not enabled_items or target_n <= 0:
-        return []
-    avoid_set = {str(x).strip() for x in (avoid_ids or ()) if str(x).strip()}
-    preferred = [copy.deepcopy(dict(item)) for item in enabled_items if str(item.get("id") or "") not in avoid_set]
-    pool = list(preferred) if len(preferred) >= target_n else [copy.deepcopy(dict(item)) for item in enabled_items]
-    selected: List[Dict[str, Any]] = []
-    while len(selected) < target_n:
-        if not pool:
-            pool = [copy.deepcopy(dict(item)) for item in enabled_items]
-        candidates = pool
-        if len(enabled_items) >= 2 and selected:
-            prev_id = selected[-1].get("id")
-            non_adjacent = [item for item in pool if item.get("id") != prev_id]
-            if non_adjacent:
-                candidates = non_adjacent
-            else:
-                pool = [copy.deepcopy(dict(item)) for item in enabled_items]
-                non_adjacent = [item for item in pool if item.get("id") != prev_id]
-                if non_adjacent:
-                    candidates = non_adjacent
-        pick = rng.choice(candidates) if rng is not None else secrets.choice(candidates)
-        selected.append(copy.deepcopy(dict(pick)))
-        pool = [item for item in pool if item.get("id") != pick.get("id")]
-    return selected
-
-
-# ---------------------------------------------------------------------------
-# Per-Channel Golden Location Bank (`locations`)
-# ---------------------------------------------------------------------------
-def get_default_knightcore_locations() -> List[Dict[str, Any]]:
-    """Returns a deep copy of the 16 pure single-identity `knightcore` starter locations."""
-    return copy.deepcopy(KNIGHTCORE_DEFAULT_LOCATIONS)
-
-
-def normalize_locations(
-    raw_locations: Any,
-    *,
-    allow_empty: bool = True,
-) -> List[Dict[str, Any]]:
-    """Validates and normalizes a channel's Golden Location Bank (`{id, label, category, enabled, text}`)."""
-    if not isinstance(raw_locations, (list, tuple)):
-        raise FilmsValidationError(
-            "INVALID_LOCATION",
-            "locations must be a list of location objects.",
-            status_code=400,
-        )
-    out: List[Dict[str, Any]] = []
-    seen_ids: set[str] = set()
-    for idx, item in enumerate(raw_locations):
-        if not isinstance(item, Mapping):
-            raise FilmsValidationError(
-                "INVALID_LOCATION",
-                f"Location entry #{idx + 1} must be a JSON object.",
-                status_code=400,
-            )
-        text = str(item.get("text") or "").strip()
-        if not text:
-            raise FilmsValidationError(
-                "INVALID_LOCATION",
-                f"Location entry #{idx + 1} requires non-empty `text`.",
-                status_code=400,
-            )
-        raw_id = str(item.get("id") or "").strip()
-        lid = re.sub(r"[^A-Za-z0-9._-]+", "-", raw_id).strip("-") if raw_id else ""
-        if not lid or lid in seen_ids:
-            lid = f"loc_{secrets.token_hex(4)}"
-            while lid in seen_ids:
-                lid = f"loc_{secrets.token_hex(4)}"
-        seen_ids.add(lid)
-
-        label = str(item.get("label") or item.get("title") or "").strip()
-        if not label:
-            label = text[:48].rstrip(" -.,;:") + ("..." if len(text) > 48 else "")
-        category = str(item.get("category") or "custom").strip().lower() or "custom"
-        enabled = bool(item.get("enabled", True))
-        out.append(
-            {
-                "id": lid,
-                "label": label,
-                "category": category,
-                "enabled": enabled,
-                "text": text,
-            }
-        )
-
-    if not allow_empty and len(out) == 0:
-        raise FilmsValidationError(
-            "EMPTY_LOCATION_BANK",
-            "Location Bank cannot be empty.",
-            status_code=400,
-        )
-    return out
-
-
-def apply_locations_action(
-    locations: Sequence[Mapping[str, Any]],
-    action: str,
-    payload: Optional[Mapping[str, Any]] = None,
-) -> List[Dict[str, Any]]:
-    """
-    Pure local CRUD over a channel's Golden Location Bank (`< 1 ms`, 0 LLM/network calls).
-    Actions: `add`, `update`, `toggle`, `delete`, `reset_defaults`, `replace`.
-    """
-    act = str(action or "").strip().lower()
-    data = payload if isinstance(payload, Mapping) else {}
-    current = normalize_locations(list(locations or []), allow_empty=True)
-
-    if act == "reset_defaults":
-        return get_default_knightcore_locations()
-
-    if act == "replace":
-        raw_list = data.get("locations") if "locations" in data else data.get("location_bank")
-        return normalize_locations(raw_list, allow_empty=True)
-
-    if act == "add":
-        text = str(data.get("text") or "").strip()
-        if not text:
-            raise FilmsValidationError(
-                "INVALID_LOCATION",
-                "Adding a location requires non-empty `text`.",
-                status_code=400,
-            )
-        existing_ids = {loc["id"] for loc in current}
-        raw_id = str(data.get("id") or "").strip()
-        lid = re.sub(r"[^A-Za-z0-9._-]+", "-", raw_id).strip("-") if raw_id else ""
-        if not lid or lid in existing_ids:
-            lid = f"loc_{secrets.token_hex(4)}"
-            while lid in existing_ids:
-                lid = f"loc_{secrets.token_hex(4)}"
-        label = str(data.get("label") or data.get("title") or "").strip()
-        if not label:
-            label = text[:48].rstrip(" -.,;:") + ("..." if len(text) > 48 else "")
-        category = str(data.get("category") or "custom").strip().lower() or "custom"
-        enabled = bool(data.get("enabled", True))
-        new_entry = {
-            "id": lid,
-            "label": label,
-            "category": category,
-            "enabled": enabled,
-            "text": text,
-        }
-        return [new_entry, *current]
-
-    if act in ("update", "toggle", "delete"):
-        target_id = str(data.get("id") or "").strip()
-        if not target_id:
-            raise FilmsValidationError(
-                "INVALID_LOCATION",
-                f"Location action '{act}' requires a location `id`.",
-                status_code=400,
-            )
-        target_idx = next((i for i, loc in enumerate(current) if loc["id"] == target_id), None)
-        if target_idx is None:
-            raise FilmsValidationError(
-                "LOCATION_NOT_FOUND",
-                f"Location '{target_id}' was not found in the Location Bank.",
-                status_code=404,
-                details={"location_id": target_id},
-            )
-        if act == "delete":
-            return [loc for i, loc in enumerate(current) if i != target_idx]
-        target = copy.deepcopy(current[target_idx])
-        if act == "toggle":
-            if "enabled" in data and data.get("enabled") is not None:
-                target["enabled"] = bool(data["enabled"])
-            else:
-                target["enabled"] = not bool(target["enabled"])
-        else:  # update
-            if "text" in data:
-                new_text = str(data.get("text") or "").strip()
-                if not new_text:
-                    raise FilmsValidationError(
-                        "INVALID_LOCATION",
-                        "Updated location `text` cannot be empty.",
-                        status_code=400,
-                    )
-                target["text"] = new_text
-            if ("label" in data and data.get("label") is not None) or ("title" in data and data.get("title") is not None):
-                new_label = str(data.get("label") if data.get("label") is not None else data.get("title") or "").strip()
-                if new_label:
-                    target["label"] = new_label
-            if "category" in data and data.get("category") is not None:
-                new_cat = str(data.get("category") or "").strip().lower()
-                if new_cat:
-                    target["category"] = new_cat
-            if "enabled" in data and data.get("enabled") is not None:
-                target["enabled"] = bool(data["enabled"])
-        current[target_idx] = target
-        return current
-
-    raise FilmsValidationError(
-        "INVALID_LOCATION",
-        f"Unsupported location action '{action}'. Use add, update, toggle, delete, reset_defaults, or replace.",
-        status_code=400,
-    )
-
-
-def draw_random_location(
-    locations: Sequence[Mapping[str, Any]],
-    *,
-    last_location_id: Optional[str] = None,
-    avoid_location_ids: Sequence[str] = (),
-    rng: Optional[Any] = None,
-) -> Dict[str, Any]:
-    """Draws 1 enabled location locally in memory (`< 10 ms`), avoiding recent IDs when possible."""
-    enabled = [
-        copy.deepcopy(dict(loc))
-        for loc in (locations or [])
-        if isinstance(loc, Mapping) and bool(loc.get("enabled", True)) and str(loc.get("text") or "").strip()
-    ]
-    if not enabled:
-        raise FilmsValidationError(
-            "EMPTY_LOCATION_BANK",
-            "Location Bank has 0 enabled locations. Enable or add a location first.",
-            status_code=400,
-            details={"enabled_count": 0},
-        )
-    chosen = _draw_random_from_pool(
-        enabled,
-        last_id=last_location_id,
-        avoid_ids=avoid_location_ids,
-        rng=rng,
-    )
-    return {
-        "location": chosen,
-        "enabled_count": len(enabled),
-    }
-
-
-def draw_distinct_locations(
-    locations: Sequence[Mapping[str, Any]],
-    count: int,
-    *,
-    avoid_location_ids: Sequence[str] = (),
-    rng: Optional[Any] = None,
-) -> List[Dict[str, Any]]:
-    """Draws `count` distinct enabled locations locally in memory (`< 10 ms`, 0 LLM tokens)."""
-    enabled = [
-        copy.deepcopy(dict(loc))
-        for loc in (locations or [])
-        if isinstance(loc, Mapping) and bool(loc.get("enabled", True)) and str(loc.get("text") or "").strip()
-    ]
-    if not enabled:
-        raise FilmsValidationError(
-            "EMPTY_LOCATION_BANK",
-            "Location Bank has 0 enabled locations. Enable or add locations first.",
-            status_code=400,
-            details={"enabled_count": 0},
-        )
-    return _draw_distinct_from_pool(
-        enabled,
-        count,
-        avoid_ids=avoid_location_ids,
-        rng=rng,
-    )
-
-
-# ---------------------------------------------------------------------------
-# Visual Stylization Bank (`styles/*.md`) & Stage 0 Style/Profile Resolution
-# ---------------------------------------------------------------------------
-_BUILTIN_STYLE_ORDER: Tuple[str, ...] = ("photorealistic", "ps2", "claymation")
-BUILTIN_STYLE_IDS: frozenset[str] = frozenset(_BUILTIN_STYLE_ORDER)
-
-
-def _parse_style_markdown(raw_text: str, *, fallback_id: str = "") -> Dict[str, Any]:
-    text = str(raw_text or "").strip()
-    if not text.startswith("---"):
-        raise FilmsValidationError(
-            "INVALID_STYLE",
-            f"Style file '{fallback_id}' must start with YAML-like frontmatter ('---').",
-            status_code=400,
-        )
-    parts = text.split("---", 2)
-    if len(parts) < 3:
-        raise FilmsValidationError(
-            "INVALID_STYLE",
-            f"Style file '{fallback_id}' has unterminated frontmatter.",
-            status_code=400,
-        )
-    frontmatter_raw = parts[1]
-    body_raw = " ".join(parts[2].strip().split()).strip()
-    meta: Dict[str, str] = {}
-    for line in frontmatter_raw.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#") or ":" not in stripped:
-            continue
-        k, v = stripped.split(":", 1)
-        meta[k.strip().lower()] = v.strip()
-
-    sid = str(meta.get("id") or fallback_id).strip().lower()
-    label = str(meta.get("label") or sid).strip()
-    raw_enabled = str(meta.get("enabled") or "true").strip().lower()
-    enabled = raw_enabled not in ("false", "0", "no", "off")
-    raw_profiles = str(meta.get("compatible_render_profiles") or "").strip().strip("[]")
-    profiles = [p.strip().strip("\"'") for p in raw_profiles.split(",") if p.strip().strip("\"'")]
-    marker = str(meta.get("person_retention_marker") or "partially_preserved").strip().lower()
-    return normalize_styles_bank(
-        [
-            {
-                "id": sid,
-                "label": label,
-                "enabled": enabled,
-                "style_opening": body_raw,
-                "compatible_render_profiles": profiles,
-                "person_retention_marker": marker,
-                "builtin": True,
-            }
-        ],
-        allow_empty=False,
-    )[0]
-
-
-def load_default_styles_bank(
-    *,
-    repo_dir: Optional[Union[str, Path]] = None,
-) -> List[Dict[str, Any]]:
-    """Loads shared default visual styles from `styles/*.md` in deterministic order (`< 10 ms`)."""
-    base_dir = Path(repo_dir) if repo_dir is not None else Path(__file__).resolve().parent.parent
-    styles_dir = base_dir / "styles"
-    if not styles_dir.is_dir():
-        return []
-    parsed_by_id: Dict[str, Dict[str, Any]] = {}
-    for md_path in sorted(styles_dir.glob("*.md")):
-        raw = md_path.read_text(encoding="utf-8")
-        parsed = _parse_style_markdown(raw, fallback_id=md_path.stem.lower())
-        parsed_by_id[parsed["id"]] = parsed
-
-    ordered: List[Dict[str, Any]] = []
-    for bid in _BUILTIN_STYLE_ORDER:
-        if bid in parsed_by_id:
-            ordered.append(parsed_by_id.pop(bid))
-    for extra_id in sorted(parsed_by_id.keys()):
-        ordered.append(parsed_by_id[extra_id])
-    return ordered
-
-
-def _normalize_compatible_profiles(raw_profiles: Any) -> List[str]:
-    if isinstance(raw_profiles, str):
-        items = [p.strip() for p in raw_profiles.strip("[]").split(",") if p.strip()]
-    elif isinstance(raw_profiles, (list, tuple)):
-        items = [str(p or "").strip() for p in raw_profiles if str(p or "").strip()]
-    elif raw_profiles is None:
-        items = ["base_30step", "turbo_8step"]
-    else:
-        raise FilmsValidationError(
-            "INVALID_STYLE",
-            "compatible_render_profiles must be a list of valid Ref2VA render profile IDs.",
-            status_code=400,
-        )
-    out: List[str] = []
-    for raw_p in items:
-        norm = _RENDER_PROFILE_ALIASES.get(raw_p.lower())
-        if norm is None or norm not in RENDER_PROFILE_REGISTRY:
-            raise FilmsValidationError(
-                "INVALID_STYLE",
-                f"Unknown render profile '{raw_p}' in style compatible_render_profiles.",
-                status_code=400,
-            )
-        if norm not in out:
-            out.append(norm)
-    if not out:
-        raise FilmsValidationError(
-            "INVALID_STYLE",
-            "Style requires at least one compatible render profile.",
-            status_code=400,
-        )
-    return out
-
-
-def normalize_styles_bank(
-    raw_styles: Any,
-    *,
-    allow_empty: bool = True,
-) -> List[Dict[str, Any]]:
-    """Validates and normalizes a list of visual styles (`id, label, enabled, style_opening, compatible_render_profiles, person_retention_marker, builtin`)."""
-    if not isinstance(raw_styles, (list, tuple)):
-        raise FilmsValidationError(
-            "INVALID_STYLE",
-            "styles must be a list of style objects.",
-            status_code=400,
-        )
-    out: List[Dict[str, Any]] = []
-    seen_ids: set[str] = set()
-    for idx, item in enumerate(raw_styles):
-        if not isinstance(item, Mapping):
-            raise FilmsValidationError(
-                "INVALID_STYLE",
-                f"Style entry #{idx + 1} must be a JSON object.",
-                status_code=400,
-            )
-        opening = " ".join(str(item.get("style_opening") or item.get("text") or "").split()).strip()
-        if not opening:
-            raise FilmsValidationError(
-                "INVALID_STYLE",
-                f"Style entry #{idx + 1} requires non-empty `style_opening`.",
-                status_code=400,
-            )
-        raw_id = str(item.get("id") or "").strip().lower()
-        sid = re.sub(r"[^a-z0-9_-]+", "_", raw_id).strip("_-") if raw_id else ""
-        if not sid or sid in seen_ids:
-            sid = f"style_{secrets.token_hex(4)}"
-            while sid in seen_ids:
-                sid = f"style_{secrets.token_hex(4)}"
-        seen_ids.add(sid)
-
-        label = str(item.get("label") or item.get("title") or sid).strip()
-        if not label:
-            raise FilmsValidationError(
-                "INVALID_STYLE",
-                f"Style '{sid}' requires a non-empty `label`.",
-                status_code=400,
-            )
-        enabled = bool(item.get("enabled", True))
-        compat_profiles = _normalize_compatible_profiles(item.get("compatible_render_profiles"))
-        marker = str(item.get("person_retention_marker") or "partially_preserved").strip().lower()
-        if marker not in VALID_STYLE_RETENTION_MARKERS:
-            raise FilmsValidationError(
-                "INVALID_STYLE",
-                f"Style '{sid}' has invalid person_retention_marker '{marker}'. Choose 'fully_preserved' or 'partially_preserved'.",
-                status_code=400,
-            )
-        builtin = bool(item.get("builtin", sid in BUILTIN_STYLE_IDS))
-        out.append(
-            {
-                "id": sid,
-                "label": label,
-                "enabled": enabled,
-                "style_opening": opening,
-                "compatible_render_profiles": compat_profiles,
-                "person_retention_marker": marker,
-                "builtin": builtin,
-            }
-        )
-    if not allow_empty and len(out) == 0:
-        raise FilmsValidationError(
-            "EMPTY_STYLE_BANK",
-            "Style Bank cannot be empty.",
-            status_code=400,
-        )
-    return out
-
-
-def resolve_channel_styles(
-    channel_state: Optional[Mapping[str, Any]] = None,
-    *,
-    repo_dir: Optional[Union[str, Path]] = None,
-) -> List[Dict[str, Any]]:
-    """
-    Loads default styles from `styles/*.md` and applies per-channel enable/disable toggles
-    and custom style additions/overrides from `channel_state['styles']`.
-    """
-    defaults = load_default_styles_bank(repo_dir=repo_dir)
-    if not isinstance(channel_state, Mapping) or "styles" not in channel_state:
-        return defaults
-    raw_styles = channel_state.get("styles")
-    if raw_styles is None:
-        return defaults
-
-    if isinstance(raw_styles, Mapping):
-        merged = copy.deepcopy(defaults)
-        by_id = {s["id"]: s for s in merged}
-        for raw_key, override in raw_styles.items():
-            sid = str(raw_key or "").strip().lower()
-            if not sid:
-                continue
-            if sid in by_id:
-                if isinstance(override, bool):
-                    by_id[sid]["enabled"] = override
-                elif isinstance(override, Mapping):
-                    if "enabled" in override and override.get("enabled") is not None:
-                        by_id[sid]["enabled"] = bool(override["enabled"])
-                    if override.get("label"):
-                        by_id[sid]["label"] = str(override["label"]).strip()
-                    if override.get("style_opening"):
-                        by_id[sid]["style_opening"] = " ".join(str(override["style_opening"]).split()).strip()
-            elif isinstance(override, Mapping) and str(override.get("style_opening") or "").strip():
-                custom = normalize_styles_bank([{**dict(override), "id": sid, "builtin": False}], allow_empty=False)[0]
-                merged.append(custom)
-        return merged
-
-    if isinstance(raw_styles, (list, tuple)):
-        if len(raw_styles) == 0:
-            return []
-        saved_norm = normalize_styles_bank(raw_styles, allow_empty=True)
-        saved_by_id = {s["id"]: s for s in saved_norm}
-        merged_list: List[Dict[str, Any]] = []
-        seen: set[str] = set()
-        for d in defaults:
-            sid = d["id"]
-            seen.add(sid)
-            ov = saved_by_id.get(sid)
-            if ov is not None:
-                entry = copy.deepcopy(d)
-                entry["enabled"] = bool(ov.get("enabled", True))
-                merged_list.append(entry)
-            else:
-                merged_list.append(copy.deepcopy(d))
-        for s in saved_norm:
-            if s["id"] not in seen:
-                custom_entry = copy.deepcopy(s)
-                custom_entry["builtin"] = False
-                merged_list.append(custom_entry)
-                seen.add(s["id"])
-        return merged_list
-
-    return defaults
-
-
-def apply_styles_action(
-    styles_bank: Sequence[Mapping[str, Any]],
-    action: str,
-    payload: Optional[Mapping[str, Any]] = None,
-    *,
-    repo_dir: Optional[Union[str, Path]] = None,
-) -> List[Dict[str, Any]]:
-    """
-    Pure local CRUD over a channel's Visual Stylization Bank (`< 1 ms`).
-    Actions: `toggle`, `add`, `update`, `delete` (non-builtin only), `reset_defaults`, `replace`.
-    """
-    act = str(action or "").strip().lower()
-    data = payload if isinstance(payload, Mapping) else {}
-    current = normalize_styles_bank(list(styles_bank or []), allow_empty=True)
-
-    if act == "reset_defaults":
-        return load_default_styles_bank(repo_dir=repo_dir)
-
-    if act == "replace":
-        raw_list = data.get("styles") if "styles" in data else data.get("styles_bank")
-        return normalize_styles_bank(raw_list, allow_empty=True)
-
-    if act == "add":
-        opening = " ".join(str(data.get("style_opening") or data.get("text") or "").split()).strip()
-        if not opening:
-            raise FilmsValidationError(
-                "INVALID_STYLE",
-                "Adding a style requires non-empty `style_opening`.",
-                status_code=400,
-            )
-        label = str(data.get("label") or data.get("title") or "").strip()
-        if not label:
-            raise FilmsValidationError(
-                "INVALID_STYLE",
-                "Adding a style requires non-empty `label`.",
-                status_code=400,
-            )
-        existing_ids = {s["id"] for s in current}
-        raw_id = str(data.get("id") or label).strip().lower()
-        sid = re.sub(r"[^a-z0-9_-]+", "_", raw_id).strip("_-")
-        if not sid or sid in existing_ids:
-            sid = f"style_{secrets.token_hex(4)}"
-            while sid in existing_ids:
-                sid = f"style_{secrets.token_hex(4)}"
-        new_entry = normalize_styles_bank(
-            [
-                {
-                    "id": sid,
-                    "label": label,
-                    "enabled": bool(data.get("enabled", True)),
-                    "style_opening": opening,
-                    "compatible_render_profiles": data.get("compatible_render_profiles"),
-                    "person_retention_marker": data.get("person_retention_marker") or "partially_preserved",
-                    "builtin": False,
-                }
-            ],
-            allow_empty=False,
-        )[0]
-        return [*current, new_entry]
-
-    if act in ("toggle", "update", "delete"):
-        target_id = str(data.get("id") or "").strip().lower()
-        if not target_id:
-            raise FilmsValidationError(
-                "INVALID_STYLE",
-                f"Style action '{act}' requires a style `id`.",
-                status_code=400,
-            )
-        target_idx = next((i for i, s in enumerate(current) if s["id"] == target_id), None)
-        if target_idx is None:
-            raise FilmsValidationError(
-                "STYLE_NOT_FOUND",
-                f"Style '{target_id}' was not found in the Style Bank.",
-                status_code=404,
-                details={"style_id": target_id},
-            )
-        target = copy.deepcopy(current[target_idx])
-        if act == "delete":
-            if bool(target.get("builtin")) or target_id in BUILTIN_STYLE_IDS:
-                raise FilmsValidationError(
-                    "BUILTIN_STYLE_PROTECTED",
-                    f"Built-in starter style '{target_id}' cannot be deleted; disable it instead.",
-                    status_code=400,
-                    details={"style_id": target_id},
-                )
-            return [s for i, s in enumerate(current) if i != target_idx]
-        if act == "toggle":
-            if "enabled" in data and data.get("enabled") is not None:
-                target["enabled"] = bool(data["enabled"])
-            else:
-                target["enabled"] = not bool(target["enabled"])
-        else:  # update
-            if "label" in data and data.get("label") is not None:
-                new_lbl = str(data.get("label") or "").strip()
-                if not new_lbl:
-                    raise FilmsValidationError("INVALID_STYLE", "Updated style `label` cannot be empty.", status_code=400)
-                target["label"] = new_lbl
-            if "style_opening" in data or "text" in data:
-                new_open = " ".join(str(data.get("style_opening") if "style_opening" in data else data.get("text") or "").split()).strip()
-                if not new_open:
-                    raise FilmsValidationError("INVALID_STYLE", "Updated style `style_opening` cannot be empty.", status_code=400)
-                target["style_opening"] = new_open
-            if "compatible_render_profiles" in data and data.get("compatible_render_profiles") is not None:
-                target["compatible_render_profiles"] = _normalize_compatible_profiles(data.get("compatible_render_profiles"))
-            if "person_retention_marker" in data and data.get("person_retention_marker") is not None:
-                marker = str(data.get("person_retention_marker") or "").strip().lower()
-                if marker not in VALID_STYLE_RETENTION_MARKERS:
-                    raise FilmsValidationError(
-                        "INVALID_STYLE",
-                        f"Invalid person_retention_marker '{marker}'.",
-                        status_code=400,
-                    )
-                target["person_retention_marker"] = marker
-            if "enabled" in data and data.get("enabled") is not None:
-                target["enabled"] = bool(data["enabled"])
-        current[target_idx] = target
-        return current
-
-    raise FilmsValidationError(
-        "INVALID_STYLE",
-        f"Unsupported style action '{action}'. Use toggle, add, update, delete, reset_defaults, or replace.",
-        status_code=400,
-    )
-
-
-def resolve_stage0_style_and_render_profile(
-    styles_bank: Sequence[Mapping[str, Any]],
-    *,
-    requested_profile_id: Optional[str] = None,
-    auto_profile: bool = False,
-    requested_style_id: Optional[str] = None,
-    clip_count: int = 1,
-    same_style_per_episode: bool = False,
-    avoid_style_ids: Sequence[str] = (),
-    prefer_realism_for_photorealistic: bool = True,
-    rng: Optional[Any] = None,
-) -> Dict[str, Any]:
-    """
-    Stage 0 deterministic compatibility resolution between `styles/` and `render_profile`:
-      - Fails fast with `400 EMPTY_STYLE_BANK` if 0 enabled styles exist.
-      - Locked profile (`realism_30step` / `base_30step` / `turbo_8step`): restricts pool to compatible
-        enabled styles and fails fast with `400 INCOMPATIBLE_STYLE_AND_RENDER_PROFILE` if 0 compatible
-        enabled styles exist or if `requested_style_id` is incompatible.
-      - Automatic profile (`auto_profile=True` or `requested_profile_id == "auto"`): draws enabled
-        style(s) first and resolves episode `render_profile` to `realism_30step` iff every drawn clip
-        style allows `realism_30step` (and `prefer_realism_for_photorealistic=True`), else `base_30step`.
-    """
-    normalized = normalize_styles_bank(list(styles_bank or []), allow_empty=True)
-    enabled_styles = [s for s in normalized if bool(s.get("enabled", True))]
-    if not enabled_styles:
-        raise FilmsValidationError(
-            "EMPTY_STYLE_BANK",
-            "Style Bank has 0 enabled styles. Enable at least one style before compiling.",
-            status_code=400,
-            details={"enabled_count": 0},
-        )
-
-    eff_clip_count = max(1, int(clip_count or 1))
-    raw_rp = str(requested_profile_id or "").strip()
-    is_auto = bool(auto_profile) or raw_rp.lower() == "auto"
-    req_sid = str(requested_style_id or "").strip().lower()
-    by_id = {s["id"]: s for s in normalized}
-
-    if not is_auto:
-        locked_rp = resolve_render_profile(
-            profile_id=raw_rp or DEFAULT_RENDER_PROFILE_ID,
-            strict=True,
-            channel_kind=CHANNEL_KIND_REF2VA,
-        )
-        locked_pid = locked_rp["profile_id"]
-        compat_enabled = [s for s in enabled_styles if locked_pid in s["compatible_render_profiles"]]
-        if not compat_enabled:
-            raise FilmsValidationError(
-                "INCOMPATIBLE_STYLE_AND_RENDER_PROFILE",
-                f"Locked render profile '{locked_pid}' has 0 compatible enabled styles.",
-                status_code=400,
-                details={"render_profile": locked_pid, "enabled_styles": [s["id"] for s in enabled_styles]},
-            )
-        if req_sid:
-            chosen = by_id.get(req_sid)
-            if chosen is None:
-                raise FilmsValidationError(
-                    "STYLE_NOT_FOUND",
-                    f"Requested style '{requested_style_id}' was not found.",
-                    status_code=404,
-                    details={"style_id": req_sid},
-                )
-            if not chosen["enabled"]:
-                raise FilmsValidationError(
-                    "INCOMPATIBLE_STYLE_AND_RENDER_PROFILE",
-                    f"Requested style '{chosen['id']}' is disabled.",
-                    status_code=400,
-                    details={"style_id": chosen["id"], "render_profile": locked_pid},
-                )
-            if locked_pid not in chosen["compatible_render_profiles"]:
-                raise FilmsValidationError(
-                    "INCOMPATIBLE_STYLE_AND_RENDER_PROFILE",
-                    f"Style '{chosen['id']}' cannot be rendered with locked profile '{locked_pid}'.",
-                    status_code=400,
-                    details={
-                        "style_id": chosen["id"],
-                        "render_profile": locked_pid,
-                        "compatible_render_profiles": list(chosen["compatible_render_profiles"]),
-                    },
-                )
-            clip_styles = [copy.deepcopy(chosen) for _ in range(eff_clip_count)]
-        elif same_style_per_episode:
-            picked = _draw_distinct_from_pool(compat_enabled, 1, avoid_ids=avoid_style_ids, rng=rng)[0]
-            clip_styles = [copy.deepcopy(picked) for _ in range(eff_clip_count)]
-        else:
-            clip_styles = _draw_distinct_from_pool(
-                compat_enabled,
-                eff_clip_count,
-                avoid_ids=avoid_style_ids,
-                rng=rng,
-            )
-        return {
-            "clip_styles": clip_styles,
-            "render_profile": locked_rp,
-            "auto_resolved_profile": False,
-        }
-
-    # Automatic / unconstrained profile resolution
-    if req_sid:
-        chosen = by_id.get(req_sid)
-        if chosen is None:
-            raise FilmsValidationError(
-                "STYLE_NOT_FOUND",
-                f"Requested style '{requested_style_id}' was not found.",
-                status_code=404,
-                details={"style_id": req_sid},
-            )
-        if not chosen["enabled"]:
-            raise FilmsValidationError(
-                "INVALID_STYLE",
-                f"Requested style '{chosen['id']}' is disabled.",
-                status_code=400,
-                details={"style_id": chosen["id"]},
-            )
-        clip_styles = [copy.deepcopy(chosen) for _ in range(eff_clip_count)]
-    elif same_style_per_episode:
-        picked = _draw_distinct_from_pool(enabled_styles, 1, avoid_ids=avoid_style_ids, rng=rng)[0]
-        clip_styles = [copy.deepcopy(picked) for _ in range(eff_clip_count)]
-    else:
-        clip_styles = _draw_distinct_from_pool(
-            enabled_styles,
-            eff_clip_count,
-            avoid_ids=avoid_style_ids,
-            rng=rng,
-        )
-
-    all_support_realism = all("realism_30step" in s["compatible_render_profiles"] for s in clip_styles)
-    all_support_base = all("base_30step" in s["compatible_render_profiles"] for s in clip_styles)
-    all_support_turbo = all("turbo_8step" in s["compatible_render_profiles"] for s in clip_styles)
-
-    if all_support_realism and prefer_realism_for_photorealistic:
-        resolved_pid = "realism_30step"
-    elif all_support_base:
-        resolved_pid = "base_30step"
-    elif all_support_realism:
-        resolved_pid = "realism_30step"
-    elif all_support_turbo:
-        resolved_pid = "turbo_8step"
-    else:
-        raise FilmsValidationError(
-            "INCOMPATIBLE_STYLE_AND_RENDER_PROFILE",
-            "Drawn clip styles share no common compatible render profile.",
-            status_code=400,
-            details={"style_ids": [s["id"] for s in clip_styles]},
-        )
-
-    resolved_rp = resolve_render_profile(
-        profile_id=resolved_pid,
-        strict=True,
-        channel_kind=CHANNEL_KIND_REF2VA,
-    )
-    return {
-        "clip_styles": clip_styles,
-        "render_profile": resolved_rp,
-        "auto_resolved_profile": True,
-    }
-
-
-# ---------------------------------------------------------------------------
-# Bounded Per-Channel Rolling Anti-Repeat History (`0o600` Atomic Store)
-# ---------------------------------------------------------------------------
-def resolve_channel_history_path(
-    channel_id: str = KNIGHTCORE_CHANNEL_ID,
-    *,
-    env: Optional[Mapping[str, str]] = None,
-) -> Path:
-    cid = validate_channel_id(channel_id)
-    home_dir = resolve_platodoom_home(env=dict(env) if env is not None else None)
-    return home_dir / "channel_history" / f"{cid}.json"
-
-
-def _normalize_history_entries(raw_entries: Any) -> List[Dict[str, Any]]:
-    if not isinstance(raw_entries, (list, tuple)):
-        return []
-    cleaned: List[Dict[str, Any]] = []
-    for item in raw_entries:
-        if isinstance(item, Mapping):
-            entry = copy.deepcopy(dict(item))
-            if entry:
-                cleaned.append(entry)
-    return cleaned[-MAX_ROLLING_HISTORY_ENTRIES:]
-
-
-def load_channel_rolling_history(
-    channel_id: str = KNIGHTCORE_CHANNEL_ID,
-    *,
-    env: Optional[Mapping[str, str]] = None,
-    strict_corrupt: bool = False,
-) -> Dict[str, Any]:
-    """
-    Loads bounded rolling anti-repeat history from `<PLATODOOM_HOME>/channel_history/<cid>.json`.
-    Missing file initializes cleanly as empty lists. Corrupted JSON logs a warning and returns
-    empty lists with `corrupt_warning` (or raises `CORRUPT_CHANNEL_HISTORY` when `strict_corrupt=True`).
-    """
-    cid = validate_channel_id(channel_id)
-    hist_path = resolve_channel_history_path(cid, env=env)
-    if not hist_path.exists():
-        return {
-            "channel_id": cid,
-            "recent_actions": [],
-            "recent_locations": [],
-            "corrupt_warning": None,
-        }
-    try:
-        raw_text = hist_path.read_text(encoding="utf-8")
-        loaded = json.loads(raw_text)
-        if not isinstance(loaded, Mapping):
-            raise ValueError("Channel history JSON root must be an object.")
-    except (OSError, ValueError, TypeError) as exc:
-        msg = f"Corrupt rolling history at '{hist_path}': {exc}"
-        _logger.warning(msg)
-        if strict_corrupt:
-            raise FilmsValidationError(
-                "CORRUPT_CHANNEL_HISTORY",
-                msg,
-                status_code=500,
-                details={"channel_id": cid, "path": str(hist_path)},
-            ) from exc
-        return {
-            "channel_id": cid,
-            "recent_actions": [],
-            "recent_locations": [],
-            "corrupt_warning": msg,
-        }
-
-    return {
-        "channel_id": cid,
-        "recent_actions": _normalize_history_entries(loaded.get("recent_actions")),
-        "recent_locations": _normalize_history_entries(loaded.get("recent_locations")),
-        "corrupt_warning": None,
-    }
-
-
-def append_channel_rolling_history(
-    channel_id: str = KNIGHTCORE_CHANNEL_ID,
-    *,
-    action_entries: Sequence[Mapping[str, Any]] = (),
-    location_entries: Sequence[Mapping[str, Any]] = (),
-    env: Optional[Mapping[str, str]] = None,
-) -> Dict[str, Any]:
-    """
-    Atomically appends new action/location summaries to `<PLATODOOM_HOME>/channel_history/<cid>.json`
-    (`0o600`), enforcing `<= 30` entries per list and `<= 256 KiB` total file footprint via
-    oldest-entry trimming.
-    """
-    cid = validate_channel_id(channel_id)
-    hist_path = resolve_channel_history_path(cid, env=env)
-    current = load_channel_rolling_history(cid, env=env, strict_corrupt=False)
-
-    actions = list(current["recent_actions"])
-    for item in (action_entries or ()):
-        if isinstance(item, Mapping) and item:
-            entry = copy.deepcopy(dict(item))
-            entry.setdefault("timestamp", _utc_now_iso())
-            actions.append(entry)
-    actions = actions[-MAX_ROLLING_HISTORY_ENTRIES:]
-
-    locations = list(current["recent_locations"])
-    for item in (location_entries or ()):
-        if isinstance(item, Mapping) and item:
-            entry = copy.deepcopy(dict(item))
-            entry.setdefault("timestamp", _utc_now_iso())
-            locations.append(entry)
-    locations = locations[-MAX_ROLLING_HISTORY_ENTRIES:]
-
-    payload: Dict[str, Any] = {
-        "channel_id": cid,
-        "updated_at": _utc_now_iso(),
-        "recent_actions": actions,
-        "recent_locations": locations,
-    }
-
-    def _serialized_size(doc: Mapping[str, Any]) -> int:
-        return len((json.dumps(doc, indent=2, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8"))
-
-    while _serialized_size(payload) > MAX_ROLLING_HISTORY_BYTES:
-        if len(actions) > 1 or len(locations) > 1:
-            if len(actions) >= len(locations) and actions:
-                actions.pop(0)
-            elif locations:
-                locations.pop(0)
-            payload["recent_actions"] = actions
-            payload["recent_locations"] = locations
-        else:
-            # Truncate oversized string values inside the final remaining entry if needed
-            for lst in (actions, locations):
-                for entry in lst:
-                    for k, v in list(entry.items()):
-                        if isinstance(v, str) and len(v) > 512:
-                            entry[k] = v[:512]
-            if _serialized_size(payload) > MAX_ROLLING_HISTORY_BYTES:
-                if actions:
-                    actions.pop(0)
-                elif locations:
-                    locations.pop(0)
-                else:
-                    break
-
-    atomic_write_json(hist_path, payload, mode=0o600)
-    return {
-        "channel_id": cid,
-        "recent_actions": actions,
-        "recent_locations": locations,
-        "corrupt_warning": current.get("corrupt_warning"),
-        "updated_at": payload["updated_at"],
-    }
-
-
 def get_default_knightcore_camera_styles() -> List[Dict[str, Any]]:
     """Returns a deep copy of the default `knightcore` camera style bank."""
     return copy.deepcopy(KNIGHTCORE_DEFAULT_CAMERA_STYLES)
@@ -2447,12 +1331,28 @@ def draw_distinct_camera_styles(
     ]
     if not enabled or int(count) <= 0:
         return []
-    return _draw_distinct_from_pool(
-        enabled,
-        count,
-        avoid_ids=avoid_style_ids,
-        rng=rng,
-    )
+    avoid_set = {str(x).strip() for x in (avoid_style_ids or ()) if str(x).strip()}
+    preferred = [s for s in enabled if str(s.get("id") or "") not in avoid_set]
+    pool = list(preferred) if len(preferred) >= int(count) else list(enabled)
+    selected: List[Dict[str, Any]] = []
+    while len(selected) < int(count):
+        if not pool:
+            pool = [copy.deepcopy(s) for s in enabled]
+        candidates = pool
+        if len(enabled) >= 2 and selected:
+            last_id = selected[-1].get("id")
+            non_adjacent = [s for s in pool if s.get("id") != last_id]
+            if non_adjacent:
+                candidates = non_adjacent
+            else:
+                pool = [copy.deepcopy(s) for s in enabled]
+                non_adjacent = [s for s in pool if s.get("id") != last_id]
+                if non_adjacent:
+                    candidates = non_adjacent
+        pick = rng.choice(candidates) if rng is not None else secrets.choice(candidates)
+        selected.append(copy.deepcopy(pick))
+        pool = [s for s in pool if s.get("id") != pick.get("id")]
+    return selected
 
 
 def randomize_pool_subset(
@@ -2852,25 +1752,14 @@ def format_ref2va_prompt(
     render_profile: Optional[Mapping[str, Any]] = None,
     music_mode: str = "external_bed_only",
     non_diegetic_music: str = "N/A",
-    style_opening: str = "",
-    person_retention_marker: str = "fully_preserved",
 ) -> str:
     """
     Lightweight automatic 6-section MiniMax-H3 `Ref2VA` prompt assembler.
     Binds visual `person`, `weapon`, `prop`, `vehicle`, and `set` references (`1 <= K <= 9`)
     plus optional standalone voice references (`0 <= M <= 3`, `K + M <= 12`) cleanly with
     exact lowercase headers, MiniMax-H3 official `<Audio 1..M>` + `(S1..SM)` syntax, zero
-    word-count or shot-count caps, zero canned speech-ban suffixes, optional `style_opening`
-    before `[Shot 1]`, configurable `person_retention_marker`, and strict `r34l1sm` hygiene.
+    word-count or shot-count caps, zero canned speech-ban suffixes, and strict Turbo `r34l1sm` hygiene.
     """
-    eff_marker = str(person_retention_marker or "fully_preserved").strip().lower()
-    if eff_marker not in VALID_STYLE_RETENTION_MARKERS:
-        raise FilmsValidationError(
-            "INVALID_STYLE",
-            f"Unsupported person_retention_marker {person_retention_marker!r}. Must be 'fully_preserved' or 'partially_preserved'.",
-            status_code=400,
-        )
-
     refs_list = [dict(r) for r in (references or []) if isinstance(r, Mapping)]
     if not (1 <= len(refs_list) <= MAX_REFS_PER_CLIP):
         raise FilmsValidationError(
@@ -2883,11 +1772,7 @@ def format_ref2va_prompt(
 
     if isinstance(render_profile, Mapping):
         wf = str(render_profile.get("workflow_mode") or "").strip().lower()
-        use_realism = (
-            False
-            if wf in ("draft_turbo_8step", "draft_turbo_4step", "final_30step_base")
-            else bool(render_profile.get("use_realism_lora", True))
-        )
+        use_realism = False if wf in ("draft_turbo_8step", "draft_turbo_4step") else bool(render_profile.get("use_realism_lora", True))
     else:
         use_realism = True
 
@@ -2984,28 +1869,10 @@ def format_ref2va_prompt(
     summary_clean = _SUMMARY_TASK_PREFIX_RE.sub("", summary_clean).strip()
     summary_clean = re.sub(r"\br34l1sm\b[\.,:\s]*", "", summary_clean, flags=re.IGNORECASE).strip()
     if not summary_clean:
-        # Derive a crisp summary directly from detailed_description starting at [Shot 1] (before/excluding style_opening)
-        shot_m = _SHOT_MARKER_RE.search(desc_body)
-        shot_tail = desc_body[shot_m.start():] if shot_m is not None else desc_body
-        plain_desc = re.sub(r"^\s*\[Shot\s+\d+\]\s*", "", shot_tail, flags=re.IGNORECASE).strip()
+        # Derive a crisp summary directly from detailed_description (without [Shot 1] prefix)
+        plain_desc = re.sub(r"^\s*\[Shot\s+\d+\]\s*", "", desc_body, flags=re.IGNORECASE).strip()
         first_sentence = re.split(r"(?<=[.!?])\s+", plain_desc, maxsplit=1)[0].strip()
         summary_clean = first_sentence or plain_desc
-
-    clean_style_opening = " ".join(str(style_opening or "").split()).strip()
-    if not use_realism and clean_style_opening:
-        clean_style_opening = re.sub(r"\br34l1sm\b[\.,:\s]*", "", clean_style_opening, flags=re.IGNORECASE).strip()
-    if clean_style_opening:
-        shot_match = _SHOT_MARKER_RE.search(desc_body)
-        if shot_match is not None:
-            before_shot = desc_body[:shot_match.start()].strip()
-            from_shot = desc_body[shot_match.start():].lstrip()
-            if clean_style_opening.lower() not in before_shot.lower():
-                if before_shot:
-                    desc_body = f"{before_shot} {clean_style_opening} {from_shot}".strip()
-                else:
-                    desc_body = f"{clean_style_opening} {from_shot}".strip()
-        elif not desc_body.lower().startswith(clean_style_opening.lower()):
-            desc_body = f"{clean_style_opening} {desc_body}".strip()
 
     # Ensure every attached visual reference slot 1..K is cited in summary or detailed_description (0 ghost refs)
     combined_scene_text = f"{summary_clean}\n{desc_body}"
@@ -3048,7 +1915,7 @@ def format_ref2va_prompt(
         kind = _norm_kind(ref)
         if kind == "person":
             subj_def_lines.append(f"<Subject {slot}> is the person in <Picture {slot}>.")
-            retention_lines.append(f"<Subject {slot}> (appears in {shot_list_str}): {eff_marker}.")
+            retention_lines.append(f"<Subject {slot}> (appears in {shot_list_str}): fully_preserved.")
         elif kind in ("weapon", "prop", "vehicle"):
             albl = clean_asset_label(ref, fallback_kind=kind)
             subj_def_lines.append(f"<Subject {slot}> is the {kind} ({albl}) in <Picture {slot}>.")
@@ -3521,16 +2388,10 @@ def validate_picture_tokens(prompt: str, ref_count: int) -> List[int]:
     return sorted(used_slots)
 
 
-def list_render_profiles(channel_kind: Optional[str] = None) -> List[Dict[str, Any]]:
-    """Returns canonical render profiles in deterministic operator order for `ref2va` or `character_swap`."""
-    if channel_kind is not None and str(channel_kind).strip():
-        if normalize_channel_kind(channel_kind) == CHANNEL_KIND_CHARACTER_SWAP:
-            from platodoom.character_swap import list_character_swap_render_profiles
-
-            return list_character_swap_render_profiles()
+def list_render_profiles() -> List[Dict[str, Any]]:
+    """Returns the 2 canonical render profiles in deterministic operator order (1-to-1 with backing notebooks)."""
     return [
         copy.deepcopy(RENDER_PROFILE_REGISTRY["realism_30step"]),
-        copy.deepcopy(RENDER_PROFILE_REGISTRY["base_30step"]),
         copy.deepcopy(RENDER_PROFILE_REGISTRY["turbo_8step"]),
     ]
 
@@ -3628,7 +2489,7 @@ def resolve_render_profile(
             raise FilmsValidationError(
                 "FORBIDDEN_PROFILE_COMBO",
                 f"Character Swap profile '{raw_check}' is forbidden on Ref2VA episode channels. "
-                "Choose 'realism_30step', 'base_30step', or 'turbo_8step'.",
+                "Choose 'realism_30step' or 'turbo_8step'.",
                 status_code=400,
                 details={"requested_profile": str(raw_check), "channel_kind": CHANNEL_KIND_REF2VA},
             )
@@ -3669,11 +2530,11 @@ def resolve_render_profile(
     base = copy.deepcopy(RENDER_PROFILE_REGISTRY[resolved_id])
     eff_wf = base["workflow_mode"]
 
-    if eff_wf in ("draft_turbo_8step", "draft_turbo_4step", "final_30step_base"):
+    if eff_wf in ("draft_turbo_8step", "draft_turbo_4step"):
         if strict and use_realism_lora is True:
             raise FilmsValidationError(
                 "FORBIDDEN_PROFILE_COMBO",
-                f"FORBIDDEN COMBINATION: '{resolved_id}' (`{eff_wf}`) cannot be combined with "
+                "FORBIDDEN COMBINATION: 8-step Turbo (`draft_turbo_8step`) cannot be combined with "
                 "Realism LoRA (`use_realism_lora=True`). Disable Realism LoRA or switch to `realism_30step`.",
                 status_code=400,
                 details={
@@ -3685,7 +2546,7 @@ def resolve_render_profile(
         if strict and realism_lora_strength is not None and float(realism_lora_strength) > 0.0:
             raise FilmsValidationError(
                 "FORBIDDEN_PROFILE_COMBO",
-                f"FORBIDDEN COMBINATION: '{resolved_id}' requires `realism_lora_strength == 0.0` with Realism LoRA disabled.",
+                "FORBIDDEN COMBINATION: 8-step Turbo requires `realism_lora_strength == 0.0` with Realism LoRA disabled.",
                 status_code=400,
                 details={
                     "profile_id": resolved_id,
@@ -3890,16 +2751,8 @@ def get_channel_preferences(
     display_title = str(raw_ch.get("display_title") or "").strip() or default_title
 
     raw_vibe = raw_ch.get("aesthetic_vibe")
-    raw_theatrics = raw_ch.get("theatrics_markdown")
-    if raw_theatrics is not None and str(raw_theatrics).strip():
-        theatrics_markdown = str(raw_theatrics).strip()
-    elif raw_vibe is not None and str(raw_vibe).strip():
-        theatrics_markdown = str(raw_vibe).strip()
-    else:
-        theatrics_markdown = load_channel_theatrics_markdown(cid)
-
     if raw_vibe is None:
-        aesthetic_vibe = theatrics_markdown if cid == KNIGHTCORE_CHANNEL_ID else ""
+        aesthetic_vibe = KNIGHTCORE_DEFAULT_AESTHETIC_VIBE if cid == KNIGHTCORE_CHANNEL_ID else ""
     else:
         aesthetic_vibe = str(raw_vibe).strip()
 
@@ -3915,19 +2768,8 @@ def get_channel_preferences(
     if episode_mode not in VALID_EPISODE_MODES:
         episode_mode = "multi_scenario_montage"
 
-    action_source = str(raw_ch.get("action_source") or "writer").strip().lower()
-    if action_source not in ("writer", "seed_bank"):
-        action_source = "writer"
-
-    location_source = str(raw_ch.get("location_source") or "writer").strip().lower()
-    if location_source not in ("writer", "location_bank"):
-        location_source = "writer"
-
     raw_last_seed = raw_ch.get("last_random_seed_id")
     last_random_seed_id = str(raw_last_seed).strip() if raw_last_seed is not None and str(raw_last_seed).strip() else None
-
-    raw_last_loc = raw_ch.get("last_random_location_id")
-    last_random_location_id = str(raw_last_loc).strip() if raw_last_loc is not None and str(raw_last_loc).strip() else None
 
     raw_seed_bank = raw_ch.get("seed_bank")
     if raw_seed_bank is None:
@@ -3939,16 +2781,6 @@ def get_channel_preferences(
             resolved_seed_bank = normalize_seed_bank(raw_seed_bank, allow_empty=True)
     else:
         resolved_seed_bank = get_default_knightcore_seed_bank() if cid == KNIGHTCORE_CHANNEL_ID else []
-
-    raw_locations = raw_ch.get("locations")
-    if raw_locations is None:
-        resolved_locations = get_default_knightcore_locations() if cid == KNIGHTCORE_CHANNEL_ID else []
-    elif isinstance(raw_locations, list):
-        resolved_locations = normalize_locations(raw_locations, allow_empty=True)
-    else:
-        resolved_locations = get_default_knightcore_locations() if cid == KNIGHTCORE_CHANNEL_ID else []
-
-    resolved_styles = resolve_channel_styles({"styles": raw_ch.get("styles")})
 
     watermark_enabled = bool(raw_ch.get("watermark_enabled", True))
     aspect_info = resolve_aspect_ratio_dimensions(
@@ -3962,12 +2794,9 @@ def get_channel_preferences(
         "channel_kind": CHANNEL_KIND_REF2VA,
         "display_title": display_title,
         "aesthetic_vibe": aesthetic_vibe,
-        "theatrics_markdown": theatrics_markdown,
         "dialogue_mode": dialogue_mode,
         "music_mode": music_mode,
         "episode_mode": episode_mode,
-        "action_source": action_source,
-        "location_source": location_source,
         "aspect_ratio": aspect_info["aspect_ratio"],
         "width": aspect_info["production_width"],
         "height": aspect_info["production_height"],
@@ -3983,10 +2812,7 @@ def get_channel_preferences(
         "excluded_set_ids": excluded_set_ids,
         "excluded_item_ids": excluded_item_ids,
         "last_random_seed_id": last_random_seed_id,
-        "last_random_location_id": last_random_location_id,
         "seed_bank": resolved_seed_bank,
-        "locations": resolved_locations,
-        "styles": resolved_styles,
         "watermark_enabled": watermark_enabled,
     }
 
@@ -4111,32 +2937,6 @@ def save_channel_preferences(
             vibe_val = patch.get("aesthetic_vibe")
             current_ch["aesthetic_vibe"] = None if vibe_val is None else str(vibe_val).strip()
 
-        if "theatrics_markdown" in patch:
-            th_val = patch.get("theatrics_markdown")
-            current_ch["theatrics_markdown"] = None if th_val is None else str(th_val).strip()
-            if th_val is not None:
-                current_ch["aesthetic_vibe"] = str(th_val).strip()
-
-        if "action_source" in patch and patch.get("action_source") is not None:
-            asrc = str(patch["action_source"]).strip().lower()
-            if asrc not in ("writer", "seed_bank"):
-                raise FilmsValidationError(
-                    "INVALID_CHANNEL_SETTINGS",
-                    f"Unsupported action_source '{asrc}'. Valid: writer, seed_bank.",
-                    status_code=400,
-                )
-            current_ch["action_source"] = asrc
-
-        if "location_source" in patch and patch.get("location_source") is not None:
-            lsrc = str(patch["location_source"]).strip().lower()
-            if lsrc not in ("writer", "location_bank"):
-                raise FilmsValidationError(
-                    "INVALID_CHANNEL_SETTINGS",
-                    f"Unsupported location_source '{lsrc}'. Valid: writer, location_bank.",
-                    status_code=400,
-                )
-            current_ch["location_source"] = lsrc
-
         if "dialogue_mode" in patch and patch.get("dialogue_mode") is not None:
             dm = str(patch["dialogue_mode"]).strip().lower()
             if dm not in VALID_DIALOGUE_MODES:
@@ -4228,32 +3028,12 @@ def save_channel_preferences(
             val = patch.get("last_random_seed_id")
             current_ch["last_random_seed_id"] = str(val).strip() if val is not None and str(val).strip() else None
 
-        if "last_random_location_id" in patch:
-            lval = patch.get("last_random_location_id")
-            current_ch["last_random_location_id"] = str(lval).strip() if lval is not None and str(lval).strip() else None
-
         if "seed_bank" in patch:
             sb = patch.get("seed_bank")
             if sb is None:
                 current_ch["seed_bank"] = None
             else:
                 current_ch["seed_bank"] = normalize_seed_bank(sb, allow_empty=True)
-
-        if "locations" in patch:
-            locs = patch.get("locations")
-            if locs is None:
-                current_ch["locations"] = None
-            else:
-                current_ch["locations"] = normalize_locations(locs, allow_empty=True)
-
-        if "styles" in patch:
-            st = patch.get("styles")
-            if st is None:
-                current_ch["styles"] = None
-            elif isinstance(st, Mapping):
-                current_ch["styles"] = resolve_channel_styles({"styles": st})
-            else:
-                current_ch["styles"] = normalize_styles_bank(st, allow_empty=True)
 
     if "watermark_enabled" in patch and patch.get("watermark_enabled") is not None:
         current_ch["watermark_enabled"] = bool(patch["watermark_enabled"])
@@ -4398,15 +3178,10 @@ def build_default_channel_manifest(
         }
 
     display_title = str(ov.get("display_title") or "").strip() or prefs["display_title"]
-    theatrics_ov = ov.get("theatrics_markdown")
     aesthetic_vibe = (
-        str(theatrics_ov).strip()
-        if "theatrics_markdown" in ov and theatrics_ov is not None
-        else (
-            str(ov.get("aesthetic_vibe")).strip()
-            if "aesthetic_vibe" in ov and ov.get("aesthetic_vibe") is not None
-            else (prefs.get("theatrics_markdown") or prefs["aesthetic_vibe"])
-        )
+        str(ov.get("aesthetic_vibe")).strip()
+        if "aesthetic_vibe" in ov and ov.get("aesthetic_vibe") is not None
+        else prefs["aesthetic_vibe"]
     )
     dialogue_mode = str(ov.get("dialogue_mode") or prefs["dialogue_mode"] or "non_verbal_only").strip().lower()
     if dialogue_mode not in VALID_DIALOGUE_MODES:
@@ -4429,26 +3204,20 @@ def build_default_channel_manifest(
             f"Unsupported episode_mode '{episode_mode}'. Valid: {', '.join(VALID_EPISODE_MODES)}.",
             status_code=400,
         )
-    action_source = str(ov.get("action_source") or prefs.get("action_source") or "writer").strip().lower()
-    if action_source not in ("writer", "seed_bank"):
-        action_source = "writer"
-    location_source = str(ov.get("location_source") or prefs.get("location_source") or "writer").strip().lower()
-    if location_source not in ("writer", "location_bank"):
-        location_source = "writer"
 
     aspect_info = resolve_aspect_ratio_dimensions(
         ov.get("aspect_ratio") if ov.get("aspect_ratio") is not None else prefs.get("aspect_ratio", DEFAULT_ASPECT_RATIO),
         render_profile=sticky,
         strict=True,
     )
-    resolved_theatrics_md = (
+    resolved_aesthetics_md = (
         aesthetic_vibe
         if aesthetic_vibe
-        else load_channel_theatrics_markdown(cid)
+        else load_channel_aesthetics_markdown(cid)
     )
     style_bible = {
         "version": KNIGHTCORE_STYLE_BIBLE_VERSION,
-        "aesthetic_vibe": resolved_theatrics_md,
+        "aesthetic_vibe": resolved_aesthetics_md,
         "disambiguation_rule": (
             f"Preserve <Picture 1..K> identity faithfully as <Subject 1..K> for channel '{cid}' "
             "without carrying over the reference image background."
@@ -4461,10 +3230,10 @@ def build_default_channel_manifest(
         "episode_mode": episode_mode,
     }
     description = str(ov.get("description") or "").strip() or (
-        "Candid late-night gremlin mischief & physical comedy in pure iconic settings "
+        "Candid 2000s / late-night found-footage physical comedy in everyday modern settings "
         "using native 6-section MiniMax-H3 Ref2VA prompting."
         if cid == KNIGHTCORE_CHANNEL_ID
-        else (resolved_theatrics_md[:220] if resolved_theatrics_md else f"Custom MiniMax-H3 Ref2VA channel '{cid}'.")
+        else (resolved_aesthetics_md[:220] if resolved_aesthetics_md else f"Custom MiniMax-H3 Ref2VA channel '{cid}'.")
     )
     disamb = style_bible["disambiguation_rule"]
 
@@ -4472,16 +3241,6 @@ def build_default_channel_manifest(
         seed_bank = normalize_seed_bank(ov["seed_bank"], allow_empty=True)
     else:
         seed_bank = copy.deepcopy(prefs["seed_bank"])
-
-    if "locations" in ov and ov.get("locations") is not None:
-        locations = normalize_locations(ov["locations"], allow_empty=True)
-    else:
-        locations = copy.deepcopy(prefs["locations"])
-
-    if "styles" in ov and ov.get("styles") is not None:
-        styles = resolve_channel_styles({"styles": ov["styles"]})
-    else:
-        styles = copy.deepcopy(prefs["styles"])
 
     if "camera_styles" in ov and ov.get("camera_styles") is not None:
         camera_styles = normalize_camera_styles(ov["camera_styles"])
@@ -4501,14 +3260,11 @@ def build_default_channel_manifest(
         "display_title": display_title,
         "description": description,
         "aesthetic_vibe": style_bible["aesthetic_vibe"],
-        "aesthetics_markdown": resolved_theatrics_md,
-        "theatrics_markdown": resolved_theatrics_md,
+        "aesthetics_markdown": resolved_aesthetics_md,
         "disambiguation_rule": disamb,
         "dialogue_mode": dialogue_mode,
         "music_mode": music_mode,
         "episode_mode": episode_mode,
-        "action_source": action_source,
-        "location_source": location_source,
         "default_clip_count": int(ov.get("default_clip_count") or prefs["default_clip_count"]),
         "min_clips": MIN_EPISODE_CLIPS,
         "max_clips": MAX_EPISODE_CLIPS,
@@ -4528,10 +3284,8 @@ def build_default_channel_manifest(
             "realism_trigger_token": sticky.get("realism_trigger_token", ""),
         },
         "style_bible": style_bible,
-        "styles": styles,
         "camera_styles": camera_styles,
         "seed_bank": seed_bank,
-        "locations": locations,
         "music_mix_defaults": get_knightcore_music_mix_defaults(),
         "watermark_enabled": wm_cfg["enabled"],
         "post_processing": {"watermark": wm_cfg},
@@ -5419,32 +4173,6 @@ def validate_episode_manifest(
             clip_out["camera_style_id"] = str(raw_clip.get("camera_style_id"))
         if raw_clip.get("camera_style_label"):
             clip_out["camera_style_label"] = str(raw_clip.get("camera_style_label"))
-        for str_key in (
-            "style_id",
-            "style_label",
-            "style_opening",
-            "person_retention_marker",
-            "action_source",
-            "action_tag",
-            "location_source",
-            "location_tag",
-            "resolved_render_profile",
-            "writer_backend",
-        ):
-            if raw_clip.get(str_key) is not None and str(raw_clip.get(str_key)).strip():
-                clip_out[str_key] = str(raw_clip[str_key]).strip()
-        for opt_id_key in ("source_seed_id", "source_location_id"):
-            if opt_id_key in raw_clip:
-                val = raw_clip.get(opt_id_key)
-                clip_out[opt_id_key] = str(val).strip() if val is not None and str(val).strip() else None
-        if "location_locked_by_set_ref" in raw_clip and raw_clip.get("location_locked_by_set_ref") is not None:
-            clip_out["location_locked_by_set_ref"] = bool(raw_clip["location_locked_by_set_ref"])
-        for lat_key in ("action_writer_latency_ms", "location_writer_latency_ms"):
-            if raw_clip.get(lat_key) is not None:
-                try:
-                    clip_out[lat_key] = float(raw_clip[lat_key])
-                except (TypeError, ValueError):
-                    pass
         normalized_clips.append(clip_out)
 
     assets_out: Dict[str, Any] = {
@@ -5502,32 +4230,12 @@ def validate_episode_manifest(
         assets_out["music"]["mix_config"] = merged_mix
 
     raw_tel = manifest.get("compiler_telemetry") if isinstance(manifest.get("compiler_telemetry"), Mapping) else {}
-    telemetry_out: Dict[str, Any] = {
+    telemetry_out = {
         "level2_enabled": bool(raw_tel.get("level2_enabled", True)),
         "backend": str(raw_tel.get("backend") or DEFAULT_COMPILER_BACKEND),
         "latency_ms": float(raw_tel.get("latency_ms", 0.0) or 0.0),
         "reroll_history": copy.deepcopy(list(raw_tel.get("reroll_history") or [])),
     }
-    if raw_tel.get("writer_backend") is not None and str(raw_tel.get("writer_backend")).strip():
-        telemetry_out["writer_backend"] = str(raw_tel["writer_backend"]).strip()
-    if raw_tel.get("resolved_render_profile") is not None and str(raw_tel.get("resolved_render_profile")).strip():
-        telemetry_out["resolved_render_profile"] = str(raw_tel["resolved_render_profile"]).strip()
-    for lat_key in ("action_writer_latency_ms", "location_writer_latency_ms"):
-        if raw_tel.get(lat_key) is not None:
-            try:
-                telemetry_out[lat_key] = float(raw_tel[lat_key])
-            except (TypeError, ValueError):
-                pass
-    if isinstance(raw_tel.get("style_ids"), (list, tuple)):
-        telemetry_out["style_ids"] = [str(s).strip() for s in raw_tel["style_ids"] if str(s).strip()]
-    if "history_corrupt_warning" in raw_tel:
-        warn = raw_tel.get("history_corrupt_warning")
-        telemetry_out["history_corrupt_warning"] = str(warn) if warn is not None else None
-    if raw_tel.get("writer_retries") is not None:
-        try:
-            telemetry_out["writer_retries"] = int(raw_tel["writer_retries"])
-        except (TypeError, ValueError):
-            pass
 
     from platodoom.watermark import extract_watermark_enabled, normalize_watermark_config
 
@@ -6146,14 +4854,10 @@ class ChannelDriveStore:
         display_title = str(payload.get("display_title") or "").strip() or (
             "knightcore — Candid Late-Night Physical Comedy" if cid == KNIGHTCORE_CHANNEL_ID else f"{cid} — Custom Channel"
         )
-        theatrics_val = (
-            str(payload.get("theatrics_markdown")).strip()
-            if payload.get("theatrics_markdown") is not None
-            else (
-                str(payload.get("aesthetic_vibe")).strip()
-                if payload.get("aesthetic_vibe") is not None
-                else (load_channel_theatrics_markdown(KNIGHTCORE_CHANNEL_ID) if cid == KNIGHTCORE_CHANNEL_ID else "")
-            )
+        aesthetic_vibe = (
+            str(payload.get("aesthetic_vibe")).strip()
+            if payload.get("aesthetic_vibe") is not None
+            else (KNIGHTCORE_DEFAULT_AESTHETIC_VIBE if cid == KNIGHTCORE_CHANNEL_ID else "")
         )
         raw_sb = payload.get("seed_bank")
         seed_bank = (
@@ -6161,29 +4865,15 @@ class ChannelDriveStore:
             if raw_sb is not None
             else (get_default_knightcore_seed_bank() if cid == KNIGHTCORE_CHANNEL_ID else [])
         )
-        raw_locs = payload.get("locations")
-        locations_bank = (
-            normalize_locations(raw_locs, allow_empty=True)
-            if raw_locs is not None
-            else (get_default_knightcore_locations() if cid == KNIGHTCORE_CHANNEL_ID else [])
-        )
-        styles_bank = (
-            resolve_channel_styles({"styles": payload.get("styles")})
-            if payload.get("styles") is not None
-            else resolve_channel_styles()
-        )
 
         prefs_patch = {
             "channel_kind": CHANNEL_KIND_REF2VA,
             "display_title": display_title,
-            "aesthetic_vibe": theatrics_val,
-            "theatrics_markdown": theatrics_val,
+            "aesthetic_vibe": aesthetic_vibe,
             "dialogue_mode": dialogue_mode,
             "music_mode": music_mode,
             "episode_mode": episode_mode,
             "seed_bank": seed_bank,
-            "locations": locations_bank,
-            "styles": styles_bank,
             "set_active": set_active,
         }
         if payload.get("default_clip_count") is not None:
@@ -6198,14 +4888,11 @@ class ChannelDriveStore:
             overrides={
                 "channel_kind": CHANNEL_KIND_REF2VA,
                 "display_title": display_title,
-                "aesthetic_vibe": theatrics_val,
-                "theatrics_markdown": theatrics_val,
+                "aesthetic_vibe": aesthetic_vibe,
                 "dialogue_mode": dialogue_mode,
                 "music_mode": music_mode,
                 "episode_mode": episode_mode,
                 "seed_bank": seed_bank,
-                "locations": locations_bank,
-                "styles": styles_bank,
             },
         )
         authed = bool(self.drive_client.auth_manager.get_public_auth_status().get("authenticated"))
@@ -6306,10 +4993,7 @@ class ChannelDriveStore:
                         upgraded = True
                         merged["schema_version"] = 2
                         merged["style_bible"] = get_knightcore_style_bible()
-                        knightcore_th = load_channel_theatrics_markdown(KNIGHTCORE_CHANNEL_ID)
-                        merged["theatrics_markdown"] = knightcore_th
-                        merged["aesthetics_markdown"] = knightcore_th
-                        merged["aesthetic_vibe"] = knightcore_th
+                        merged["aesthetic_vibe"] = KNIGHTCORE_DEFAULT_AESTHETIC_VIBE
                         merged["disambiguation_rule"] = KNIGHTCORE_DEFAULT_STYLE_BIBLE["disambiguation_rule"]
                         old_title = str(loaded.get("display_title") or "")
                         old_desc = str(loaded.get("description") or "")
@@ -6326,8 +5010,9 @@ class ChannelDriveStore:
                             or "medieval armored knights" in old_desc.lower()
                         ):
                             merged["description"] = default_manifest["description"]
+                        upgraded = True
                     else:
-                        cur_vibe = str(merged.get("theatrics_markdown") or merged.get("aesthetic_vibe") or "").strip()
+                        cur_vibe = str(merged.get("aesthetic_vibe") or "").strip()
                         if (
                             not cur_vibe
                             or "never pad scenes with secondary debris lists" in cur_vibe.lower()
@@ -6335,17 +5020,15 @@ class ChannelDriveStore:
                             or "at double speed with heavy motion blur" in cur_vibe.lower()
                             or "at double speed with heavy motion blur" in str(merged.get("aesthetics_markdown") or "").lower()
                         ):
-                            knightcore_th = load_channel_theatrics_markdown(KNIGHTCORE_CHANNEL_ID)
-                            merged["aesthetic_vibe"] = knightcore_th
-                            merged["aesthetics_markdown"] = knightcore_th
-                            merged["theatrics_markdown"] = knightcore_th
+                            merged["aesthetic_vibe"] = KNIGHTCORE_DEFAULT_AESTHETIC_VIBE
+                            merged["aesthetics_markdown"] = load_channel_aesthetics_markdown(KNIGHTCORE_CHANNEL_ID)
                             merged["style_bible"] = get_knightcore_style_bible()
                             merged["disambiguation_rule"] = KNIGHTCORE_DEFAULT_STYLE_BIBLE["disambiguation_rule"]
                             upgraded = True
-                        if not str(merged.get("theatrics_markdown") or "").strip():
-                            th_val = load_channel_theatrics_markdown(KNIGHTCORE_CHANNEL_ID, channel_manifest=merged)
-                            merged["theatrics_markdown"] = th_val
-                            merged["aesthetics_markdown"] = th_val
+                        if not str(merged.get("aesthetics_markdown") or "").strip():
+                            merged["aesthetics_markdown"] = load_channel_aesthetics_markdown(
+                                KNIGHTCORE_CHANNEL_ID, channel_manifest=merged
+                            )
                             upgraded = True
                         if not merged.get("disambiguation_rule"):
                             merged["disambiguation_rule"] = KNIGHTCORE_DEFAULT_STYLE_BIBLE["disambiguation_rule"]
@@ -6364,7 +5047,7 @@ class ChannelDriveStore:
                             upgraded = True
 
                     # Distinguish uninitialized (`None` / absent) from intentionally emptied (`[]`) Seed Bank,
-                    # upgrading legacy v1–v5 default seeds -> v6 while preserving `[]` and custom seeds.
+                    # upgrading legacy v2/v3/v4 default seeds -> v5 while preserving `[]` and custom seeds.
                     if "seed_bank" not in loaded or loaded["seed_bank"] is None:
                         merged["seed_bank"] = get_default_knightcore_seed_bank()
                         upgraded = True
@@ -6379,31 +5062,13 @@ class ChannelDriveStore:
                     else:
                         merged["seed_bank"] = get_default_knightcore_seed_bank()
                         upgraded = True
-
-                    if "locations" not in loaded or loaded["locations"] is None:
-                        merged["locations"] = get_default_knightcore_locations()
-                        upgraded = True
-                    elif isinstance(loaded["locations"], list):
-                        merged["locations"] = normalize_locations(loaded["locations"], allow_empty=True)
-                    else:
-                        merged["locations"] = get_default_knightcore_locations()
-                        upgraded = True
-
-                    merged["styles"] = resolve_channel_styles(loaded)
-                    if "styles" not in loaded or loaded["styles"] is None:
-                        upgraded = True
                 else:
-                    # Non-knightcore custom channels use the exact same building blocks:
-                    # theatrics.md (with aesthetics.md fallback), styles, camera_styles, seed_bank, locations.
+                    # Non-knightcore custom channels use the exact same 3 building blocks:
+                    # aesthetics.md, camera_styles bank, and seed_bank.
                     if "seed_bank" not in loaded or loaded["seed_bank"] is None:
                         merged["seed_bank"] = copy.deepcopy(default_manifest["seed_bank"])
                     elif isinstance(loaded["seed_bank"], list):
                         merged["seed_bank"] = normalize_seed_bank(loaded["seed_bank"], allow_empty=True)
-                    if "locations" not in loaded or loaded["locations"] is None:
-                        merged["locations"] = copy.deepcopy(default_manifest["locations"])
-                    elif isinstance(loaded["locations"], list):
-                        merged["locations"] = normalize_locations(loaded["locations"], allow_empty=True)
-                    merged["styles"] = resolve_channel_styles(loaded)
                     loaded_cams = loaded.get("camera_styles")
                     if "camera_styles" not in loaded or not isinstance(loaded_cams, list) or not loaded_cams:
                         merged["camera_styles"] = copy.deepcopy(default_manifest["camera_styles"])
@@ -6415,10 +5080,10 @@ class ChannelDriveStore:
                         merged["aesthetic_vibe"] = str(
                             (merged.get("style_bible") or {}).get("aesthetic_vibe") or default_manifest["aesthetic_vibe"]
                         )
-                    if not str(merged.get("theatrics_markdown") or "").strip():
-                        th_val = load_channel_theatrics_markdown(cid, channel_manifest=merged)
-                        merged["theatrics_markdown"] = th_val
-                        merged["aesthetics_markdown"] = th_val
+                    if not str(merged.get("aesthetics_markdown") or "").strip():
+                        merged["aesthetics_markdown"] = load_channel_aesthetics_markdown(
+                            cid, channel_manifest=merged
+                        )
 
                 # Normalize channel behavior toggles defensively
                 if str(merged.get("dialogue_mode") or "").strip().lower() not in VALID_DIALOGUE_MODES:
@@ -7476,13 +6141,6 @@ class ChannelDriveStore:
             if isinstance(manifest_obj.get("seed_bank"), list)
             else copy.deepcopy(prefs["seed_bank"])
         )
-        canonical_locations = (
-            copy.deepcopy(manifest_obj["locations"])
-            if isinstance(manifest_obj.get("locations"), list)
-            else copy.deepcopy(prefs["locations"])
-        )
-        canonical_styles = resolve_channel_styles(manifest_obj)
-        canonical_theatrics = load_channel_theatrics_markdown(cid, channel_manifest=manifest_obj)
         channels_listing = self.list_channels(env=eff_env)
 
         return {
@@ -7498,11 +6156,8 @@ class ChannelDriveStore:
             "folders": folders,
             "channel_manifest": manifest_obj,
             "seed_bank": canonical_seed_bank,
-            "locations": canonical_locations,
-            "styles": canonical_styles,
-            "theatrics_markdown": canonical_theatrics,
             "sticky_render_profile": prefs["sticky_render_profile"],
-            "render_profiles": list_render_profiles(channel_kind=CHANNEL_KIND_REF2VA),
+            "render_profiles": list_render_profiles(),
             "preferences": prefs,
             "people": people_items,
             "assets": assets_items,
@@ -8028,14 +6683,10 @@ class ChannelGCSStore:
         display_title = str(payload.get("display_title") or "").strip() or (
             "knightcore — Candid Late-Night Physical Comedy" if cid == KNIGHTCORE_CHANNEL_ID else f"{cid} — Custom Channel"
         )
-        theatrics_val = (
-            str(payload.get("theatrics_markdown")).strip()
-            if payload.get("theatrics_markdown") is not None
-            else (
-                str(payload.get("aesthetic_vibe")).strip()
-                if payload.get("aesthetic_vibe") is not None
-                else (load_channel_theatrics_markdown(KNIGHTCORE_CHANNEL_ID) if cid == KNIGHTCORE_CHANNEL_ID else "")
-            )
+        aesthetic_vibe = (
+            str(payload.get("aesthetic_vibe")).strip()
+            if payload.get("aesthetic_vibe") is not None
+            else (KNIGHTCORE_DEFAULT_AESTHETIC_VIBE if cid == KNIGHTCORE_CHANNEL_ID else "")
         )
         raw_sb = payload.get("seed_bank")
         seed_bank = (
@@ -8043,29 +6694,15 @@ class ChannelGCSStore:
             if raw_sb is not None
             else (get_default_knightcore_seed_bank() if cid == KNIGHTCORE_CHANNEL_ID else [])
         )
-        raw_locs = payload.get("locations")
-        locations_bank = (
-            normalize_locations(raw_locs, allow_empty=True)
-            if raw_locs is not None
-            else (get_default_knightcore_locations() if cid == KNIGHTCORE_CHANNEL_ID else [])
-        )
-        styles_bank = (
-            resolve_channel_styles({"styles": payload.get("styles")})
-            if payload.get("styles") is not None
-            else resolve_channel_styles()
-        )
         prefs_patch = {
             "channel_kind": CHANNEL_KIND_REF2VA,
             "display_title": display_title,
-            "aesthetic_vibe": theatrics_val,
-            "theatrics_markdown": theatrics_val,
+            "aesthetic_vibe": aesthetic_vibe,
             "dialogue_mode": dialogue_mode,
             "music_mode": music_mode,
             "episode_mode": episode_mode,
             "aspect_ratio": aspect_info["aspect_ratio"],
             "seed_bank": seed_bank,
-            "locations": locations_bank,
-            "styles": styles_bank,
             "set_active": set_active,
         }
         if payload.get("default_clip_count") is not None:
@@ -8080,15 +6717,12 @@ class ChannelGCSStore:
             overrides={
                 "channel_kind": CHANNEL_KIND_REF2VA,
                 "display_title": display_title,
-                "aesthetic_vibe": theatrics_val,
-                "theatrics_markdown": theatrics_val,
+                "aesthetic_vibe": aesthetic_vibe,
                 "dialogue_mode": dialogue_mode,
                 "music_mode": music_mode,
                 "episode_mode": episode_mode,
                 "aspect_ratio": aspect_info["aspect_ratio"],
                 "seed_bank": seed_bank,
-                "locations": locations_bank,
-                "styles": styles_bank,
             },
         )
         gcs_synced = False
@@ -8166,47 +6800,17 @@ class ChannelGCSStore:
                     merged["min_clips"] = MIN_EPISODE_CLIPS
                     merged["max_clips"] = MAX_EPISODE_CLIPS
                     upgraded = True
-                loaded_bible = loaded.get("style_bible") if isinstance(loaded.get("style_bible"), dict) else {}
-                old_version = str(loaded_bible.get("version") or "").strip()
                 if cid == KNIGHTCORE_CHANNEL_ID:
-                    if old_version != KNIGHTCORE_STYLE_BIBLE_VERSION:
-                        upgraded = True
-                        merged["schema_version"] = 2
-                        merged["style_bible"] = get_knightcore_style_bible()
-                        knightcore_th = load_channel_theatrics_markdown(KNIGHTCORE_CHANNEL_ID)
-                        merged["theatrics_markdown"] = knightcore_th
-                        merged["aesthetics_markdown"] = knightcore_th
-                        merged["aesthetic_vibe"] = knightcore_th
-                        merged["disambiguation_rule"] = KNIGHTCORE_DEFAULT_STYLE_BIBLE["disambiguation_rule"]
                     if "seed_bank" not in loaded or loaded["seed_bank"] is None:
                         merged["seed_bank"] = get_default_knightcore_seed_bank()
                         upgraded = True
                     elif isinstance(loaded["seed_bank"], list):
-                        upgraded_sb, sb_changed = upgrade_legacy_seed_bank(
-                            loaded["seed_bank"],
-                            from_version=old_version or "1.0.0-locked",
-                        )
+                        upgraded_sb, sb_changed = upgrade_legacy_seed_bank(loaded["seed_bank"], from_version=None)
                         merged["seed_bank"] = upgraded_sb
                         if sb_changed:
                             upgraded = True
-                    if "locations" not in loaded or loaded["locations"] is None:
-                        merged["locations"] = get_default_knightcore_locations()
-                        upgraded = True
-                    elif isinstance(loaded["locations"], list):
-                        merged["locations"] = normalize_locations(loaded["locations"], allow_empty=True)
-                    merged["styles"] = resolve_channel_styles(loaded)
-                    if "styles" not in loaded or loaded["styles"] is None:
-                        upgraded = True
-                else:
-                    if "seed_bank" in loaded and isinstance(loaded["seed_bank"], list):
-                        merged["seed_bank"] = normalize_seed_bank(loaded["seed_bank"], allow_empty=True)
-                    if "locations" in loaded and isinstance(loaded["locations"], list):
-                        merged["locations"] = normalize_locations(loaded["locations"], allow_empty=True)
-                    merged["styles"] = resolve_channel_styles(loaded)
-                    if not str(merged.get("theatrics_markdown") or "").strip():
-                        th_val = load_channel_theatrics_markdown(cid, channel_manifest=merged)
-                        merged["theatrics_markdown"] = th_val
-                        merged["aesthetics_markdown"] = th_val
+                elif "seed_bank" in loaded and isinstance(loaded["seed_bank"], list):
+                    merged["seed_bank"] = normalize_seed_bank(loaded["seed_bank"], allow_empty=True)
                 if not isinstance(merged.get("camera_styles"), list) or not merged["camera_styles"]:
                     merged["camera_styles"] = get_default_knightcore_camera_styles()
                     upgraded = True
@@ -8742,7 +7346,7 @@ class ChannelGCSStore:
                         if nb_meta and nb_meta.get("name")
                         else None
                     ),
-                    "colab_url": "https://colab.research.google.com/#create=true",
+                    "colab_url": None,
                     "drive_rel_path": f"{ep_prefix}episode.json",
                 }
             )
@@ -9081,7 +7685,7 @@ class ChannelGCSStore:
                     "video_meta": video_meta,
                     "hidden": bool((video_meta or {}).get("hidden", False)),
                     "tags": list((video_meta or {}).get("tags") or []),
-                    "colab_url": "https://colab.research.google.com/#create=true",
+                    "colab_url": None,
                     "notebook_name": CHARACTER_SWAP_NOTEBOOK_NAME,
                     "notebook_download_url": f"/api/channels/{urllib.parse.quote(cid, safe='')}/notebooks/{urllib.parse.quote(job_id, safe='')}/{urllib.parse.quote(CHARACTER_SWAP_NOTEBOOK_NAME, safe='')}",
                     "drive_rel_path": f"{job_prefix}swap_job.json",
@@ -9296,7 +7900,7 @@ class ChannelGCSStore:
                 "active_channel_id": channels_listing["active_channel_id"],
                 "channels": channels_listing["channels"],
                 "channel_web_link": ch_console,
-                "channel_colab_url": "https://colab.research.google.com/#create=true",
+                "channel_colab_url": None,
                 "notebook_name": CHARACTER_SWAP_NOTEBOOK_NAME,
                 "channel_manifest": manifest_obj,
                 "sticky_render_profile": prefs["sticky_render_profile"],
@@ -9326,13 +7930,6 @@ class ChannelGCSStore:
             if isinstance(manifest_obj.get("seed_bank"), list)
             else copy.deepcopy(prefs["seed_bank"])
         )
-        canonical_locations = (
-            copy.deepcopy(manifest_obj["locations"])
-            if isinstance(manifest_obj.get("locations"), list)
-            else copy.deepcopy(prefs["locations"])
-        )
-        canonical_styles = resolve_channel_styles(manifest_obj)
-        canonical_theatrics = load_channel_theatrics_markdown(cid, channel_manifest=manifest_obj)
         channels_listing = self.list_channels(env=eff_env)
 
         return {
@@ -9347,11 +7944,8 @@ class ChannelGCSStore:
             "channel_web_link": ch_console,
             "channel_manifest": manifest_obj,
             "seed_bank": canonical_seed_bank,
-            "locations": canonical_locations,
-            "styles": canonical_styles,
-            "theatrics_markdown": canonical_theatrics,
             "sticky_render_profile": prefs["sticky_render_profile"],
-            "render_profiles": list_render_profiles(channel_kind=CHANNEL_KIND_REF2VA),
+            "render_profiles": list_render_profiles(),
             "preferences": prefs,
             "aspect_ratio": prefs.get("aspect_ratio", DEFAULT_ASPECT_RATIO),
             "people": people_items,

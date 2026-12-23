@@ -1219,12 +1219,28 @@ class BatchArchitectureAndStudioUITests(unittest.TestCase):
             _ = (run_id, cancel_ev, staged)
             return {"ok": True, "state": "completed", "receipt": {"jobs_completed": 1, "unassign_invoked": True}}
 
+        synced_drive_files: List[Dict[str, Any]] = []
+
+        def _mock_drive_sync(nb_bytes: bytes, *, drive_filename: str, **_: Any) -> Dict[str, Any]:
+            fid = f"drive_batch_file_{len(synced_drive_files) + 1}"
+            synced_drive_files.append({"file_id": fid, "name": drive_filename, "size_bytes": len(nb_bytes)})
+            return {
+                "file_id": fid,
+                "name": drive_filename,
+                "folder_name": "PLATODOOM_COLAB_LAUNCHERS",
+                "size_bytes": len(nb_bytes),
+                "mime_type": "application/vnd.google.colaboratory",
+                "colab_url": f"https://colab.research.google.com/drive/{fid}",
+                "mode": "create",
+            }
+
         server = FilmsLocalServer(
             port=0,
             config={"storage": {"gcs_bucket": "platodoom-test-bucket", "gcs_project_id": "986841091516"}},
             env=env,
             gcs_store=gcs,
             batch_worker_fn=_mock_batch_worker,
+            drive_sync_fn=_mock_drive_sync,
         )
         server._get_gcs_status = lambda probe_remote=False: {  # type: ignore[method-assign]
             "configured": True,
@@ -1321,6 +1337,9 @@ class BatchArchitectureAndStudioUITests(unittest.TestCase):
             self.assertEqual(st_code, 200)
             self.assertFalse(open_res["noop"])
             self.assertEqual(open_res["launched"], ["episodes"])
+            self.assertTrue(str(open_res["colab_url"]).startswith("https://colab.research.google.com/drive/"))
+            self.assertNotIn("#create=true", str(open_res["colab_url"]))
+            self.assertEqual(len(synced_drive_files), 1)
             dl_url = open_res["download_url"]
 
             st_code, nb_bytes, hdrs = _api_req("GET", dl_url)

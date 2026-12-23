@@ -1473,7 +1473,14 @@ class FilmsAuthManager:
             "token_path": str(resolve_films_token_path(self._eff_env())),
         }
 
-    def start_oauth_flow(self, redirect_uri: str, *, select_account: bool = False) -> Dict[str, Any]:
+    def start_oauth_flow(
+        self,
+        redirect_uri: str,
+        *,
+        select_account: bool = False,
+        return_ws: Optional[str] = None,
+        return_channel: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Starts an RFC 8252 Loopback + PKCE (S256) + CSRF `state` OAuth flow."""
         client_cfg = self.resolve_oauth_client_config()
         if not client_cfg.get("configured"):
@@ -1505,6 +1512,8 @@ class FilmsAuthManager:
                 "redirect_uri": str(redirect_uri),
                 "created_at": now,
                 "select_account": use_select_account,
+                "return_ws": str(return_ws or "").strip().lower(),
+                "return_channel": str(return_channel or "").strip().lower(),
             }
 
         prompt_val = "select_account consent" if use_select_account else "consent"
@@ -1653,8 +1662,12 @@ class FilmsAuthManager:
         with self._lock:
             existing = self._load_token_record() or {}
             existing_email = str(existing.get("user_email") or "").strip().lower()
+            existing_scopes = set(str(existing.get("scope") or "").split())
+            existing_has_write = bool(
+                existing_scopes & {"https://www.googleapis.com/auth/drive.file", "https://www.googleapis.com/auth/drive"}
+            )
             new_email = user_info.get("email", "").strip().lower()
-            if not refresh_token and existing.get("refresh_token"):
+            if not refresh_token and existing.get("refresh_token") and existing_has_write:
                 if not new_email or not existing_email or new_email == existing_email:
                     refresh_token = str(existing["refresh_token"])
 
@@ -1672,12 +1685,21 @@ class FilmsAuthManager:
                 "user_name": user_info.get("name") or existing.get("user_name") or "",
                 "oauth_client_id": client_cfg["client_id"],
             }
-            _atomic_write_json_0600(resolve_films_token_path(self._eff_env()), record)
+            tok_path = resolve_films_token_path(self._eff_env())
+            _atomic_write_json_0600(tok_path, record)
+            try:
+                from platodoom.films_colab import _clear_drive_token_failure
+
+                _clear_drive_token_failure(tok_path)
+            except Exception:
+                pass
             self._force_select_account = False
 
         return {
             "ok": True,
             "cancelled": False,
+            "return_ws": str(pending.get("return_ws") or "").strip().lower(),
+            "return_channel": str(pending.get("return_channel") or "").strip().lower(),
             "auth": self.get_public_auth_status(),
         }
 
@@ -5524,6 +5546,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             <option value="swap">Character Swap Queue Only</option>
           </select>
           <button id="batchOpenColabBtn" type="button" class="btn-colab btn-sm" title="Inspect queues (&le; 3s) and open ONLY non-empty Batch Notebook(s) in Colab">Open Batch in Colab &#8599;</button>
+          <button id="batchConnectDriveColabBtn" type="button" class="btn-xs btn-amber" style="display:none;" title="Connect Google Drive (drive.file) once so Open in Colab loads pre-filled notebooks in 1 click">Connect Google Drive for Colab</button>
           <button id="batchAutorunColabBtn" type="button" class="btn-autorun btn-sm" title="Inspect queues (&le; 3s) and Auto-Run ONLY non-empty Batch Notebook(s) via Selenium">Auto-Run Batch &#9654;</button>
           <button id="batchStopAutorunBtn" type="button" class="btn-danger btn-xs" style="display:none;">Stop Batch</button>
           <button id="batchRefreshBtn" type="button" class="btn-xs">Refresh</button>
@@ -5851,10 +5874,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           <span class="meta-chip"><strong>Format:</strong> 768&times;1344 (9:16) &middot; 56/73/90/107/124f @ 24fps &middot; 6-Section Ref2VA</span>
         </div>
 
-        <div id="chAestheticEditorDrawer" class="aesthetic-editor-drawer" aria-label="Editable Channel Theatrics, Styles and Locations">
+        <div id="chAestheticEditorDrawer" class="aesthetic-editor-drawer" aria-label="Editable Channel Aesthetic & Vibe Guide">
           <div class="aesthetic-editor-head">
-            <span class="aesthetic-editor-title">Channel Theatrics (theatrics.md) &middot; Visual Styles &amp; Golden Locations</span>
-            <span class="meta-chip accent-blue">Order A Writers + Stage 3 Context</span>
+            <span class="aesthetic-editor-title">Channel Aesthetic &amp; Vibe Guide (Editable &middot; Persisted to channel.json)</span>
+            <span class="meta-chip accent-blue">LLM Prompt-Refiner Context</span>
           </div>
           <div class="aesthetic-title-row">
             <label for="chDisplayTitleInput">Display Title</label>
@@ -5863,8 +5886,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           <textarea
             id="chAestheticVibeInput"
             class="aesthetic-textarea"
-            aria-label="Channel Theatrics (theatrics.md)"
-            placeholder="Describe this channel's comedic/narrative energy, character dynamics, pacing, motion/ragdoll physics, and diegetic sound (zero visual stylization look lines — visual styles live in styles/*.md)..."
+            aria-label="Channel Aesthetic and Vibe Guide"
+            placeholder="Describe this channel's camera energy, environments, lighting motivation, and tone for the LLM Prompt-Refiner Node..."
           ></textarea>
           <div class="toggles-grid">
             <div class="toggle-card">
@@ -5893,46 +5916,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
               <div class="toggle-hint">Custom Builder authors 1&ndash;24 independent clips directly. Montage draws 1 distinct seed per clip. Continuous builds around one shared premise.</div>
             </div>
           </div>
-
-          <div id="kcStylesBankSection" style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border);">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
-              <span class="aesthetic-editor-title" style="font-size:12px;">Visual Stylization Bank (<code>styles/*.md</code> &middot; Stage 0 Toggles)</span>
-              <button id="kcResetStylesBtn" type="button" class="btn-xs btn-ghost">Reset Default Styles</button>
-            </div>
-            <div id="kcStylesList" style="display:flex;flex-wrap:wrap;gap:8px;"></div>
-          </div>
-
-          <div id="kcLocationsBankSection" style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border);">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
-              <span class="aesthetic-editor-title" style="font-size:12px;">Golden Location Bank (<code>locations</code> &middot; Pure Single-Identity Anchors)</span>
-              <div class="ctrl-group">
-                <button id="kcResetLocationsBtn" type="button" class="btn-xs btn-ghost">Reset Default Locations</button>
-                <button id="kcOpenAddLocBtn" type="button" class="btn-xs btn-blue">+ Add Location</button>
-              </div>
-            </div>
-            <div id="kcLocationForm" class="seed-form">
-              <div class="seed-form-row">
-                <input id="kcLocLabelInput" type="text" placeholder="Short label (e.g. Formal Wooden Courtroom)" style="flex:1;min-width:160px;">
-                <select id="kcLocCategorySelect" aria-label="Location Category">
-                  <option value="hangouts">Hangouts</option>
-                  <option value="formal">Formal</option>
-                  <option value="historical_wild">Historical / Wild</option>
-                  <option value="urban_nostalgic">Urban / Nostalgic</option>
-                  <option value="custom" selected>Custom</option>
-                </select>
-              </div>
-              <textarea id="kcLocTextInput" rows="2" placeholder="Pure single-identity physical location description (no mashup gimmicks)..."></textarea>
-              <div style="display:flex;justify-content:flex-end;gap:6px;">
-                <button id="kcCancelLocFormBtn" type="button" class="btn-xs btn-ghost">Cancel</button>
-                <button id="kcSaveLocFormBtn" type="button" class="btn-xs btn-primary">Save Location</button>
-              </div>
-            </div>
-            <div id="kcLocationsList" class="seed-list" style="max-height:220px;overflow-y:auto;"></div>
-          </div>
-
           <div class="editor-footer">
             <span id="chSettingsPathHint" class="editor-sync-hint">POST /api/channels/knightcore/settings &rarr; ~/.platodoom/config.json + GCS channel.json</span>
-            <button id="chSaveSettingsBtn" type="button" class="btn-success btn-sm">Save Channel Settings &amp; Theatrics</button>
+            <button id="chSaveSettingsBtn" type="button" class="btn-success btn-sm">Save Channel Settings &amp; Guide</button>
           </div>
         </div>
 
@@ -5940,17 +5926,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           <button type="button" class="profile-card active" data-profile="realism_30step">
             <div class="profile-card-head">
               <span class="profile-card-title">30-Step Realism LoRA (Production)</span>
-              <span class="profile-card-eta">~10-12m/clip &middot; Photorealistic</span>
+              <span class="profile-card-eta">~10-12m/clip &middot; Default</span>
             </div>
-            <div class="profile-card-sub">Runs <code>MiniMax_H3_Episode_Engine.ipynb</code> &middot; Realism LoRA @ 0.75 (<code>res_multistep/beta</code>, <code>r34l1sm</code> ON). Photorealistic style only.</div>
-          </button>
-
-          <button type="button" class="profile-card" data-profile="base_30step">
-            <div class="profile-card-head">
-              <span class="profile-card-title">30-Step Base MiniMax-H3 (No LoRA)</span>
-              <span class="profile-card-eta">~10-12m/clip &middot; Stylized Ready</span>
-            </div>
-            <div class="profile-card-sub">Runs <code>MiniMax_H3_Episode_Engine.ipynb</code> &middot; Raw base UNET (<code>res_multistep/beta</code>, 0 LoRAs, <code>r34l1sm</code> OFF). Supports Photorealistic, PS2 3D CG, &amp; Claymation.</div>
+            <div class="profile-card-sub">Runs <code>MiniMax_H3_Episode_Engine.ipynb</code> &middot; Realism LoRA @ 0.75 (<code>res_multistep/beta</code>, <code>r34l1sm</code> ON). Hero quality for all selected &lt;Picture 1..K&gt; refs.</div>
           </button>
 
           <button type="button" class="profile-card" data-profile="turbo_8step">
@@ -6257,7 +6235,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
                   <span id="kcPremiseLabel" class="ctrl-label">Multi-Scenario Auto-Draw (Leave Blank for N Distinct Seeds, or Uncheck for Continuous Narrative)</span>
                   <div class="ctrl-group">
                     <button id="kcRandomSeedBtn" type="button" class="btn-amber btn-sm">&#127922; Random Seed</button>
-                    <button id="kcToggleSeedBankBtn" type="button" class="btn-sm">Show Seed Bank (10/10)</button>
+                    <button id="kcToggleSeedBankBtn" type="button" class="btn-sm">Show Seed Bank (18/18)</button>
                     <span id="kcSeedRandMetric" class="rand-metric">&lt; 10 ms &middot; 0 tok</span>
                   </div>
                 </div>
@@ -6337,19 +6315,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
                   </div>
                   <select id="kcBackendSelect" class="backend-select" aria-label="Compiler Backend">
                     <option value="agy-local" selected>Local Headless agy (Default)</option>
-                    <option value="gemini">Gemini API (Direct &middot; Zero agy)</option>
                     <option value="qwen3.8-27b">qwen3.8-27b (Warm Colab Only)</option>
-                  </select>
-                  <select id="kcActionSourceSelect" class="backend-select" aria-label="Stage 1 Action Source" title="Stage 1 Action Writer source">
-                    <option value="writer" selected>Action: Writer LLM</option>
-                    <option value="seed_bank">Action: Seed Bank</option>
-                  </select>
-                  <select id="kcLocationSourceSelect" class="backend-select" aria-label="Stage 2 Location Source" title="Stage 2 Location Writer source">
-                    <option value="writer" selected>Location: Writer LLM</option>
-                    <option value="location_bank">Location: Location Bank</option>
-                  </select>
-                  <select id="kcStyleSelect" class="backend-select" aria-label="Stage 0 Visual Style" title="Visual Style draw mode">
-                    <option value="" selected>Style: Auto Draw</option>
                   </select>
                 </div>
                 <button id="kcGenerateBtn" type="button" class="btn-primary">Generate 6-Clip Montage</button>
@@ -6407,6 +6373,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
               <div class="colab-runner-row">
                 <div id="kcColabStatusMessage" class="colab-runner-msg">Ready. Select a LoRA profile above and click <strong>Open in Colab &#8599;</strong> or <strong>Auto-Run &#9654;</strong> on your compiled draft or any published episode below.</div>
                 <div class="colab-runner-actions">
+                  <button id="kcConnectDriveColabBtn" type="button" class="btn-xs btn-amber" style="display:none;" title="One-time Google Drive sign-in (drive.file) so Publish &amp; Open in Colab opens your pre-filled notebook in 1 click">Connect Google Drive for Colab</button>
                   <a id="kcColabDownloadLink" href="#" class="btn-xs btn-blue" style="display:none;text-decoration:none;" download>Download .ipynb &#8595;</a>
                   <a id="kcColabUrlLink" href="#" target="_blank" rel="noopener noreferrer" class="btn-xs btn-colab" style="display:none;text-decoration:none;">Open Colab &#8599;</a>
                   <a id="kcColabDriveLink" href="#" target="_blank" rel="noopener noreferrer" class="btn-xs btn-ghost" style="display:none;text-decoration:none;">GCS Folder &#8599;</a>
@@ -6663,6 +6630,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             <div class="colab-runner-row">
               <div id="swapColabStatusMessage" class="colab-runner-msg">Ready. Bind &lt;Video 1&gt; + &lt;Picture 1&gt; and click <strong>Publish &amp; Open in Colab &#8599;</strong> or <strong>Publish &amp; Auto-Run &#9654;</strong>.</div>
               <div class="colab-runner-actions">
+                <button id="swapConnectDriveColabBtn" type="button" class="btn-xs btn-amber" style="display:none;" title="One-time Google Drive sign-in (drive.file) so Publish &amp; Open in Colab opens your pre-filled notebook in 1 click">Connect Google Drive for Colab</button>
                 <a id="swapColabDownloadLink" href="#" class="btn-xs btn-blue" style="display:none;text-decoration:none;" download>Download .ipynb &#8595;</a>
                 <a id="swapColabUrlLink" href="#" target="_blank" rel="noopener noreferrer" class="btn-xs btn-colab" style="display:none;text-decoration:none;">Open Colab &#8599;</a>
                 <a id="swapColabDriveLink" href="#" target="_blank" rel="noopener noreferrer" class="btn-xs btn-ghost" style="display:none;text-decoration:none;">GCS Job Folder &#8599;</a>
@@ -6956,6 +6924,15 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       if (drawer) drawer.classList.add("open");
       if (gcsLine) {{
         gcsLine.textContent = gcs.message || "Enter your GCS bucket name (Project 986841091516) and click Save GCS Config or Initialize & Verify Bucket.";
+      }}
+    }}
+    const driveAuth = st.colab_drive_auth || {{}};
+    const needsDriveConnect = driveAuth && driveAuth.ready === false;
+    for (const btnId of ["kcConnectDriveColabBtn", "swapConnectDriveColabBtn", "batchConnectDriveColabBtn"]) {{
+      const b = $(btnId);
+      if (b) {{
+        b.style.display = needsDriveConnect ? "inline-flex" : "none";
+        if (driveAuth.reason) b.title = `One-time Google Drive sign-in for 1-click Colab opening (${{driveAuth.reason}})`;
       }}
     }}
     updateUploadButtonState();
@@ -7859,10 +7836,16 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   async function beginGoogleSignIn(selectAccount = false) {{
     clearAlert();
     try {{
+      const activeWs = (typeof state !== "undefined" && state.workspace) || "channels";
+      const activeCh = (typeof kcState !== "undefined" && kcState.channelId) || "";
       const res = await apiFetch("/api/auth/start", {{
         method: "POST",
         headers: {{ "Content-Type": "application/json" }},
-        body: JSON.stringify({{ select_account: Boolean(selectAccount) }}),
+        body: JSON.stringify({{
+          select_account: Boolean(selectAccount),
+          return_ws: activeWs,
+          return_channel: activeCh,
+        }}),
       }});
       if (res && res.auth_url) {{
         window.location.assign(res.auth_url);
@@ -8177,15 +8160,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       notebookName: "MiniMax_H3_Episode_Engine.ipynb",
       summary: "realism_30step (Realism LoRA @ 0.75 · MiniMax_H3_Episode_Engine.ipynb)",
     }},
-    base_30step: {{
-      name: "30-Step Base MiniMax-H3",
-      shortLabel: "30-Step Base (No LoRA)",
-      lora: "No LoRA (Stylized Ready)",
-      loraOn: false,
-      badgeCls: "profile-hero",
-      notebookName: "MiniMax_H3_Episode_Engine.ipynb",
-      summary: "base_30step (30-Step Base · No LoRA · MiniMax_H3_Episode_Engine.ipynb)",
-    }},
     turbo_8step: {{
       name: "8-Step Turbo LoRA",
       shortLabel: "8-Step Turbo",
@@ -8200,8 +8174,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   const KC_PROFILE_ALIASES = {{
     final_20step_realism: "realism_30step",
     pika_flex_6step_realism: "realism_30step",
-    final_30step_base: "base_30step",
-    base: "base_30step",
     turbo_4step: "turbo_8step",
     draft_turbo_4step: "turbo_8step",
     draft_turbo_8step: "turbo_8step",
@@ -8303,14 +8275,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     channelManifest: null,
     displayTitle: "knightcore — Candid Late-Night Physical Comedy",
     aestheticVibe: "",
-    theatricsMarkdown: "",
-    styles: [],
-    locations: [],
-    actionSource: "writer",
-    locationSource: "writer",
-    selectedStyleId: "",
-    editingLocationId: null,
-    styleBibleVersion: "6.0.0-theatrics-styles",
+    styleBibleVersion: "5.0.0-aesthetic-profile",
     dialogueMode: "non_verbal_only",
     musicMode: "external_bed_only",
     episodeMode: "multi_scenario_montage",
@@ -8505,12 +8470,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
     if (!isSwap) {{
       if ($("chDisplayTitleInput")) $("chDisplayTitleInput").value = title;
-      if ($("chAestheticVibeInput")) $("chAestheticVibeInput").value = kcState.theatricsMarkdown || kcState.aestheticVibe || "";
+      if ($("chAestheticVibeInput")) $("chAestheticVibeInput").value = kcState.aestheticVibe || "";
       if ($("chDialogueModeToggle")) $("chDialogueModeToggle").value = kcState.dialogueMode;
       if ($("chMusicModeToggle")) $("chMusicModeToggle").value = kcState.musicMode;
       if ($("chEpisodeModeToggle")) $("chEpisodeModeToggle").value = kcState.episodeMode;
-      if ($("kcActionSourceSelect")) $("kcActionSourceSelect").value = kcState.actionSource || "writer";
-      if ($("kcLocationSourceSelect")) $("kcLocationSourceSelect").value = kcState.locationSource || "writer";
     }}
 
     const strip = $("chHeroMetaStrip");
@@ -9019,7 +8982,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           music_mode: kcState.musicMode,
           clip_index: nextIdx,
           compiler_backend: kcState.backend || "agy-local",
-          style_id: kcState.selectedStyleId || null,
         }}),
       }});
       const compiledClip = res && res.clip;
@@ -9114,18 +9076,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const loraEl = $("stickyBadgeLora");
     loraEl.textContent = p.lora;
     loraEl.className = `sticky-lora ${{p.loraOn ? "on" : "off"}}`;
-    const guardEl = $("kcTurboGuardNote");
-    if (guardEl) {{
-      if (pid === "turbo_8step") {{
-        guardEl.innerHTML = '<span><strong>Turbo Guard Active:</strong> Using <code>MiniMax_H3_Prompt_Lab_Turbo8.ipynb</code> (8-Step Turbo v1.1 LoRA). Realism LoRA is locked <strong>OFF</strong> and <code>r34l1sm</code> is automatically stripped from prompts.</span><span style="font-family:var(--mono);font-weight:700;">TURBO_8STEP &middot; REALISM OFF</span>';
-        guardEl.classList.add("show");
-      }} else if (pid === "base_30step") {{
-        guardEl.innerHTML = '<span><strong>30-Step Base Mode:</strong> Using <code>MiniMax_H3_Episode_Engine.ipynb</code> raw base UNET (zero LoRAs). <code>r34l1sm</code> is strictly stripped so Photorealistic, PS2 3D CG, and Claymation styles render cleanly.</span><span style="font-family:var(--mono);font-weight:700;">BASE_30STEP &middot; NO LORA</span>';
-        guardEl.classList.add("show");
-      }} else {{
-        guardEl.classList.remove("show");
-      }}
-    }}
+    $("kcTurboGuardNote").classList.toggle("show", !p.loraOn);
     if ($("kcColabNotebookTag") && (!kcState.colabStatus || !kcState.colabStatus.active)) {{
       $("kcColabNotebookTag").textContent = p.notebookName;
     }}
@@ -10352,7 +10303,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
       if (effMode === "open_tab") {{
         const colabUrl = (res && res.colab_url) || (res && res.staged && res.staged.colab_url) || "";
-        const dlUrl = (res && res.download_url) || (res && res.staged && res.staged.download_url) || "";
         if (colabUrl) {{
           if (preopenedTab && !preopenedTab.closed) {{
             preopenedTab.location.href = colabUrl;
@@ -10363,9 +10313,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           preopenedTab.close();
         }}
         showAlert(
-          dlUrl
-            ? `Staged ${{res.notebook_name || p.notebookName}} for ${{res.episode_id || epId}} and opened Colab! Use "Download .ipynb ↓" to upload locally if needed.`
-            : `Opened ${{res.notebook_name || p.notebookName}} (${{p.name}}) for ${{res.episode_id || epId}} in Colab!`,
+          `Synced ${{res.notebook_name || p.notebookName}} (${{p.name}}) for ${{res.episode_id || epId}} to Google Drive and opened in Colab!`,
           "success"
         );
       }} else {{
@@ -10381,15 +10329,26 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         preopenedTab.close();
       }}
       const errMsg = (err && err.message) ? err.message : "Failed to launch Google Colab run.";
+      const errDetails = (err && err.payload && err.payload.details) || {{}};
+      if (err && err.code === "DRIVE_AUTH_REQUIRED") {{
+        for (const btnId of ["kcConnectDriveColabBtn", "swapConnectDriveColabBtn", "batchConnectDriveColabBtn"]) {{
+          if ($(btnId)) $(btnId).style.display = "inline-flex";
+        }}
+      }}
       renderKcColabRunner({{
         active: false,
         state: "failed",
-        notebook_name: p.notebookName,
-        episode_id: epId,
+        notebook_name: errDetails.notebook_name || p.notebookName,
+        episode_id: errDetails.episode_id || epId,
+        download_url: errDetails.download_url || "",
+        episode_folder_link: errDetails.episode_folder_link || "",
         error: errMsg,
         message: `Launch failed: ${{errMsg}}`,
       }});
       showAlert(errMsg, "error");
+      if (fromDraft && errDetails.published) {{
+        await loadKnightcoreChannel(kcState.channelId);
+      }}
     }} finally {{
       kcState.colabLaunching = false;
       if (btnEl) {{
@@ -11512,12 +11471,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }}
 
       kcState.aestheticVibe = manifest.aesthetic_vibe || (manifest.style_bible && manifest.style_bible.aesthetic_vibe) || prefs.aesthetic_vibe || "";
-      kcState.theatricsMarkdown = data.theatrics_markdown || manifest.theatrics_markdown || prefs.theatrics_markdown || kcState.aestheticVibe || "";
-      kcState.styles = Array.isArray(data.styles) ? data.styles : (Array.isArray(manifest.styles) ? manifest.styles : []);
-      kcState.locations = Array.isArray(data.locations) ? data.locations : (Array.isArray(manifest.locations) ? manifest.locations : (Array.isArray(prefs.locations) ? prefs.locations : []));
-      kcState.actionSource = prefs.action_source || manifest.action_source || "writer";
-      kcState.locationSource = prefs.location_source || manifest.location_source || "writer";
-      kcState.styleBibleVersion = (manifest.style_bible && manifest.style_bible.version) || "6.0.0-theatrics-styles";
+      kcState.styleBibleVersion = (manifest.style_bible && manifest.style_bible.version) || "5.0.0-aesthetic-profile";
       kcState.dialogueMode = manifest.dialogue_mode || prefs.dialogue_mode || "non_verbal_only";
       kcState.musicMode = manifest.music_mode || prefs.music_mode || "external_bed_only";
       kcState.episodeMode = manifest.episode_mode || prefs.episode_mode || "multi_scenario_montage";
@@ -11564,10 +11518,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       if (agyOpt && caps["agy-local"]) {{
         agyOpt.textContent = caps["agy-local"].label;
       }}
-      const gemOpt = $("kcBackendSelect").querySelector('option[value="gemini"]');
-      if (gemOpt && caps["gemini"]) {{
-        gemOpt.textContent = caps["gemini"].label;
-      }}
       const qwenOpt = $("kcBackendSelect").querySelector('option[value="qwen3.8-27b"]');
       if (qwenOpt && caps["qwen3.8-27b"]) {{
         qwenOpt.textContent = caps["qwen3.8-27b"].label;
@@ -11581,8 +11531,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       renderKcKnightCountBtns();
       updateKcComposerButtons();
       renderKcSeeds();
-      renderKcStyles();
-      renderKcLocations();
       renderKcCast();
       renderKcAssets();
       renderKcSets();
@@ -11597,137 +11545,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }}
   }}
 
-  async function mutateKcStyles(payload) {{
-    const res = await apiFetch(chApi("/styles"), {{
-      method: "POST",
-      headers: {{ "Content-Type": "application/json" }},
-      body: JSON.stringify(payload),
-    }});
-    if (res && Array.isArray(res.styles)) {{
-      kcState.styles = res.styles;
-      renderKcStyles();
-    }}
-    return res;
-  }}
-
-  function renderKcStyles() {{
-    const listEl = $("kcStylesList");
-    const selEl = $("kcStyleSelect");
-    const styles = Array.isArray(kcState.styles) ? kcState.styles : [];
-    if (listEl) {{
-      listEl.textContent = "";
-      for (const st of styles) {{
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = `btn-xs ${{st.enabled ? "btn-primary" : "btn-ghost"}}`;
-        const profs = Array.isArray(st.compatible_render_profiles) ? st.compatible_render_profiles.join(", ") : "";
-        btn.title = `${{st.style_opening || ""}} (Profiles: ${{profs}} · Retention: ${{st.person_retention_marker || "fully_preserved"}})`;
-        btn.textContent = `${{st.enabled ? "✓" : "○"}} ${{st.label || st.id}}`;
-        btn.addEventListener("click", async () => {{
-          try {{
-            await mutateKcStyles({{ action: "toggle", id: st.id, enabled: !st.enabled }});
-          }} catch (err) {{
-            showAlert(err.message || "Failed to toggle style.", "error");
-          }}
-        }});
-        listEl.appendChild(btn);
-      }}
-    }}
-    if (selEl) {{
-      const prev = kcState.selectedStyleId || "";
-      selEl.textContent = "";
-      const autoOpt = document.createElement("option");
-      autoOpt.value = "";
-      autoOpt.textContent = "Style: Auto Draw";
-      selEl.appendChild(autoOpt);
-      for (const st of styles) {{
-        if (!st.enabled) continue;
-        const opt = document.createElement("option");
-        opt.value = st.id;
-        opt.textContent = `Style: ${{st.label || st.id}}`;
-        if (st.id === prev) opt.selected = true;
-        selEl.appendChild(opt);
-      }}
-    }}
-  }}
-
-  async function mutateKcLocations(payload) {{
-    const res = await apiFetch(chApi("/locations"), {{
-      method: "POST",
-      headers: {{ "Content-Type": "application/json" }},
-      body: JSON.stringify(payload),
-    }});
-    if (res && Array.isArray(res.locations)) {{
-      kcState.locations = res.locations;
-      renderKcLocations();
-    }}
-    return res;
-  }}
-
-  function renderKcLocations() {{
-    const listEl = $("kcLocationsList");
-    if (!listEl) return;
-    const locs = Array.isArray(kcState.locations) ? kcState.locations : [];
-    listEl.textContent = "";
-    if (!locs.length) {{
-      const empty = document.createElement("div");
-      empty.style.cssText = "font-size:12px;color:var(--text-dim);padding:6px;";
-      empty.textContent = "No golden locations saved yet. Click + Add Location or Reset Default Locations.";
-      listEl.appendChild(empty);
-      return;
-    }}
-    for (const loc of locs) {{
-      const row = document.createElement("div");
-      row.className = "seed-row";
-      row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border:1px solid var(--border);border-radius:6px;margin-bottom:4px;";
-      const left = document.createElement("div");
-      left.style.cssText = "flex:1;min-width:0;";
-      const head = document.createElement("div");
-      head.style.cssText = "font-size:12px;font-weight:600;";
-      head.textContent = `[${{loc.category || "custom"}}] ${{loc.label || loc.id}}`;
-      const desc = document.createElement("div");
-      desc.style.cssText = "font-size:11px;color:var(--text-dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
-      desc.textContent = loc.text || "";
-      left.appendChild(head);
-      left.appendChild(desc);
-
-      const acts = document.createElement("div");
-      acts.style.cssText = "display:flex;gap:4px;flex-shrink:0;";
-      const togBtn = document.createElement("button");
-      togBtn.type = "button";
-      togBtn.className = `btn-xs ${{loc.enabled ? "btn-primary" : "btn-ghost"}}`;
-      togBtn.textContent = loc.enabled ? "ON" : "OFF";
-      togBtn.addEventListener("click", async () => {{
-        try {{
-          await mutateKcLocations({{ action: "toggle", id: loc.id, enabled: !loc.enabled }});
-        }} catch (err) {{
-          showAlert(err.message || "Failed to toggle location.", "error");
-        }}
-      }});
-      const delBtn = document.createElement("button");
-      delBtn.type = "button";
-      delBtn.className = "btn-xs btn-ghost";
-      delBtn.textContent = "×";
-      delBtn.addEventListener("click", async () => {{
-        try {{
-          await mutateKcLocations({{ action: "delete", id: loc.id }});
-        }} catch (err) {{
-          showAlert(err.message || "Failed to delete location.", "error");
-        }}
-      }});
-      acts.appendChild(togBtn);
-      acts.appendChild(delBtn);
-      row.appendChild(left);
-      row.appendChild(acts);
-      listEl.appendChild(row);
-    }}
-  }}
-
   async function saveChannelSettings() {{
     const btn = $("chSaveSettingsBtn");
     const display_title = ($("chDisplayTitleInput") ? $("chDisplayTitleInput").value.trim() : "") || kcState.displayTitle;
-    const theatrics_markdown = $("chAestheticVibeInput") ? $("chAestheticVibeInput").value.trim() : "";
-    const aesthetic_vibe = theatrics_markdown;
+    const aesthetic_vibe = $("chAestheticVibeInput") ? $("chAestheticVibeInput").value.trim() : "";
     const dialogue_mode = $("chDialogueModeToggle") ? $("chDialogueModeToggle").value : kcState.dialogueMode;
     const music_mode = $("chMusicModeToggle") ? $("chMusicModeToggle").value : kcState.musicMode;
     const episode_mode = $("chEpisodeModeToggle") ? $("chEpisodeModeToggle").value : kcState.episodeMode;
@@ -11738,18 +11559,14 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         headers: {{ "Content-Type": "application/json" }},
         body: JSON.stringify({{
           display_title,
-          theatrics_markdown,
           aesthetic_vibe,
           dialogue_mode,
           music_mode,
           episode_mode,
-          action_source: kcState.actionSource || "writer",
-          location_source: kcState.locationSource || "writer",
           aspect_ratio: kcState.aspectRatio,
         }}),
       }});
       kcState.displayTitle = display_title;
-      kcState.theatricsMarkdown = theatrics_markdown;
       kcState.aestheticVibe = aesthetic_vibe;
       kcState.dialogueMode = dialogue_mode;
       kcState.musicMode = music_mode;
@@ -11775,11 +11592,11 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       updateKcComposerButtons();
       renderKcMusic();
       renderKcDraft();
-      showAlert(`Saved settings & Theatrics for "${{kcState.channelId}}".`, "success");
+      showAlert(`Saved settings & Aesthetic Guide for "${{kcState.channelId}}".`, "success");
     }} catch (err) {{
       showAlert(err.message || "Failed to save channel settings.", "error");
     }} finally {{
-      if (btn) {{ btn.disabled = false; btn.textContent = "Save Channel Settings & Theatrics"; }}
+      if (btn) {{ btn.disabled = false; btn.textContent = "Save Channel Settings & Guide"; }}
     }}
   }}
 
@@ -12050,41 +11867,25 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       ? `<div><strong>Compiling ${{kcState.clipCount}} Ref2VA clips via ${{kcState.backend}}</strong> &middot; channel: ${{kcState.channelId}} &middot; ${{subjects.length}} cast, ${{items.length}} asset(s), ${{sets.length}} set(s)${{voiceSummary}}...</div>`
       : `<div><strong>Building ${{kcState.clipCount}} verbatim 6-section Ref2VA clip cards...</strong></div>`;
     try {{
-      const premiseVal = $("kcPremiseInput").value.trim();
-      const matchedSeed = premiseVal && kcState.activeSeedId
-        ? (kcState.seedBank || []).find(
-            (s) => s.id === kcState.activeSeedId && String(s.text || "").trim() === premiseVal
-          )
-        : null;
-      const compilePayload = {{
-        clip_count: kcState.clipCount,
-        multi_scenario: kcState.multiScenario,
-        episode_mode: kcState.episodeMode,
-        aspect_ratio: kcState.aspectRatio,
-        premise: premiseVal,
-        level2_enabled: kcState.level2Enabled,
-        backend: kcState.backend,
-        render_profile: kcState.profileId,
-        style_id: kcState.selectedStyleId || null,
-        autopilot: kcState.autopilot,
-        subjects,
-        items,
-        sets,
-        voices,
-        music,
-      }};
-      if (matchedSeed) {{
-        compilePayload.action_source = "seed_bank";
-        compilePayload.seed_id = matchedSeed.id;
-        compilePayload.location_source = kcState.locationSource || "writer";
-      }} else if (!premiseVal) {{
-        compilePayload.action_source = kcState.actionSource || "writer";
-        compilePayload.location_source = kcState.locationSource || "writer";
-      }}
       const res = await apiFetch(chApi("/compile"), {{
         method: "POST",
         headers: {{ "Content-Type": "application/json" }},
-        body: JSON.stringify(compilePayload),
+        body: JSON.stringify({{
+          clip_count: kcState.clipCount,
+          multi_scenario: kcState.multiScenario,
+          episode_mode: kcState.episodeMode,
+          aspect_ratio: kcState.aspectRatio,
+          premise: $("kcPremiseInput").value.trim(),
+          level2_enabled: kcState.level2Enabled,
+          backend: kcState.backend,
+          render_profile: kcState.profileId,
+          autopilot: kcState.autopilot,
+          subjects,
+          items,
+          sets,
+          voices,
+          music,
+        }}),
       }});
       kcState.draft = res.draft;
       kcState.attachingClipIndex = null;
@@ -12550,87 +12351,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }});
     }} catch (_e) {{}}
   }});
-  if ($("kcActionSourceSelect")) {{
-    $("kcActionSourceSelect").addEventListener("change", async () => {{
-      kcState.actionSource = $("kcActionSourceSelect").value || "writer";
-      try {{
-        await apiFetch(chApi("/settings"), {{
-          method: "POST",
-          headers: {{ "Content-Type": "application/json" }},
-          body: JSON.stringify({{ action_source: kcState.actionSource }}),
-        }});
-      }} catch (_e) {{}}
-    }});
-  }}
-  if ($("kcLocationSourceSelect")) {{
-    $("kcLocationSourceSelect").addEventListener("change", async () => {{
-      kcState.locationSource = $("kcLocationSourceSelect").value || "writer";
-      try {{
-        await apiFetch(chApi("/settings"), {{
-          method: "POST",
-          headers: {{ "Content-Type": "application/json" }},
-          body: JSON.stringify({{ location_source: kcState.locationSource }}),
-        }});
-      }} catch (_e) {{}}
-    }});
-  }}
-  if ($("kcStyleSelect")) {{
-    $("kcStyleSelect").addEventListener("change", () => {{
-      kcState.selectedStyleId = $("kcStyleSelect").value || "";
-    }});
-  }}
-  if ($("kcResetStylesBtn")) {{
-    $("kcResetStylesBtn").addEventListener("click", async () => {{
-      try {{
-        await mutateKcStyles({{ action: "reset_defaults" }});
-        showAlert(`Restored default visual styles for "${{kcState.channelId}}".`, "info");
-      }} catch (err) {{
-        showAlert(err.message || "Failed to reset styles.", "error");
-      }}
-    }});
-  }}
-  if ($("kcResetLocationsBtn")) {{
-    $("kcResetLocationsBtn").addEventListener("click", async () => {{
-      try {{
-        const res = await mutateKcLocations({{ action: "reset_defaults" }});
-        const cnt = (res && Array.isArray(res.locations)) ? res.locations.length : 0;
-        showAlert(`Restored ${{cnt}} default locations for "${{kcState.channelId}}".`, "info");
-      }} catch (err) {{
-        showAlert(err.message || "Failed to reset locations.", "error");
-      }}
-    }});
-  }}
-  if ($("kcOpenAddLocBtn")) {{
-    $("kcOpenAddLocBtn").addEventListener("click", () => {{
-      kcState.editingLocationId = null;
-      if ($("kcLocLabelInput")) $("kcLocLabelInput").value = "";
-      if ($("kcLocTextInput")) $("kcLocTextInput").value = "";
-      if ($("kcLocationForm")) $("kcLocationForm").classList.add("open");
-    }});
-  }}
-  if ($("kcCancelLocFormBtn")) {{
-    $("kcCancelLocFormBtn").addEventListener("click", () => {{
-      if ($("kcLocationForm")) $("kcLocationForm").classList.remove("open");
-    }});
-  }}
-  if ($("kcSaveLocFormBtn")) {{
-    $("kcSaveLocFormBtn").addEventListener("click", async () => {{
-      const label = ($("kcLocLabelInput") ? $("kcLocLabelInput").value : "").trim();
-      const category = ($("kcLocCategorySelect") ? $("kcLocCategorySelect").value : "custom").trim() || "custom";
-      const text = ($("kcLocTextInput") ? $("kcLocTextInput").value : "").trim();
-      if (!text) {{
-        showAlert("Enter a physical location description before saving.", "error");
-        return;
-      }}
-      try {{
-        await mutateKcLocations({{ action: "add", label: label || text.slice(0, 48), category, text }});
-        if ($("kcLocationForm")) $("kcLocationForm").classList.remove("open");
-        showAlert(`Added location "${{label || text.slice(0, 32)}}" to "${{kcState.channelId}}".`, "success");
-      }} catch (err) {{
-        showAlert(err.message || "Failed to add location.", "error");
-      }}
-    }});
-  }}
   $("kcAutopilotCheck").addEventListener("change", async () => {{
     kcState.autopilot = $("kcAutopilotCheck").checked;
     updateKcComposerButtons();
@@ -13714,7 +13434,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         }} else if (preopenedTab && !preopenedTab.closed) {{
           preopenedTab.close();
         }}
-        showAlert(`Staged ${{p.notebookName}} for job "${{res.job_id || ""}}" and opened Colab!`, "success");
+        showAlert(`Synced ${{p.notebookName}} for job "${{res.job_id || ""}}" to Google Drive and opened in Colab!`, "success");
       }} else {{
         showAlert(`Started Colab Auto-Run on ${{p.notebookName}} for job "${{res.job_id || ""}}".`, "success");
         pollKcColabStatus();
@@ -13722,7 +13442,28 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       await loadKnightcoreChannel(kcState.channelId);
     }} catch (err) {{
       if (preopenedTab && !preopenedTab.closed) preopenedTab.close();
-      showAlert(err.message || "Failed to launch Character Swap on Colab.", "error");
+      const errMsg = (err && err.message) ? err.message : "Failed to launch Character Swap on Colab.";
+      const errDetails = (err && err.payload && err.payload.details) || {{}};
+      if (err && err.code === "DRIVE_AUTH_REQUIRED") {{
+        for (const btnId of ["kcConnectDriveColabBtn", "swapConnectDriveColabBtn", "batchConnectDriveColabBtn"]) {{
+          if ($(btnId)) $(btnId).style.display = "inline-flex";
+        }}
+      }}
+      renderKcColabRunner({{
+        active: false,
+        state: "failed",
+        notebook_name: errDetails.notebook_name || p.notebookName,
+        episode_id: errDetails.job_id || "",
+        job_id: errDetails.job_id || "",
+        download_url: errDetails.download_url || "",
+        job_folder_link: errDetails.job_folder_link || "",
+        error: errMsg,
+        message: `Launch failed: ${{errMsg}}`,
+      }});
+      showAlert(errMsg, "error");
+      if (errDetails.published) {{
+        await loadKnightcoreChannel(kcState.channelId);
+      }}
     }} finally {{
       swapState.launching = false;
       if (btnEl) {{ btnEl.disabled = false; btnEl.textContent = origTxt; }}
@@ -13886,17 +13627,15 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         da.textContent = "GCS Folder ↗";
         right.appendChild(da);
       }}
-      const jobColabUrl = job.colab_url || swapState.channelColabUrl;
-      if (jobColabUrl) {{
-        const ca = document.createElement("a");
-        ca.href = jobColabUrl;
-        ca.target = "_blank";
-        ca.rel = "noopener noreferrer";
-        ca.className = "btn-xs btn-colab";
-        ca.style.textDecoration = "none";
-        ca.textContent = "Colab ↗";
-        right.appendChild(ca);
-      }}
+      const openJobColabBtn = document.createElement("button");
+      openJobColabBtn.type = "button";
+      openJobColabBtn.className = "btn-xs btn-colab";
+      openJobColabBtn.textContent = "Colab ↗";
+      openJobColabBtn.title = `Sync ${{job.notebook_name || "MiniMax_H3_Character_Swap.ipynb"}} for ${{job.job_id}} to Google Drive and open in Colab`;
+      openJobColabBtn.addEventListener("click", () => {{
+        launchSwapColab("open_tab", {{ jobId: job.job_id, buttonEl: openJobColabBtn }});
+      }});
+      right.appendChild(openJobColabBtn);
       head.appendChild(left);
       head.appendChild(right);
       card.appendChild(head);
@@ -14850,6 +14589,11 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       await refreshBatchQueue(true);
     }} catch (err) {{
       if (preopenedTab && !preopenedTab.closed) preopenedTab.close();
+      if (err && err.code === "DRIVE_AUTH_REQUIRED") {{
+        for (const btnId of ["kcConnectDriveColabBtn", "swapConnectDriveColabBtn", "batchConnectDriveColabBtn"]) {{
+          if ($(btnId)) $(btnId).style.display = "inline-flex";
+        }}
+      }}
       showAlert(err.message || "Failed to launch FIFO Batch on Google Colab.", "error");
     }} finally {{
       batchUiState.launching = false;
@@ -14863,6 +14607,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   if ($("batchRefreshBtn")) $("batchRefreshBtn").addEventListener("click", () => refreshBatchQueue(false));
   if ($("batchOpenColabBtn")) $("batchOpenColabBtn").addEventListener("click", () => launchBatchColabFromStudio("open_tab"));
   if ($("batchAutorunColabBtn")) $("batchAutorunColabBtn").addEventListener("click", () => launchBatchColabFromStudio("autorun"));
+  for (const btnId of ["kcConnectDriveColabBtn", "swapConnectDriveColabBtn", "batchConnectDriveColabBtn"]) {{
+    if ($(btnId)) $(btnId).addEventListener("click", () => beginGoogleSignIn(false));
+  }}
   if ($("batchStopAutorunBtn")) {{
     $("batchStopAutorunBtn").addEventListener("click", async () => {{
       $("batchStopAutorunBtn").disabled = true;
@@ -14889,7 +14636,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   // Inspect post-OAuth query notices & optional workspace/channel deep link
   const qs = new URLSearchParams(window.location.search);
   if (qs.get("auth_notice") === "connected") {{
-    showAlert("Studio credentials updated successfully.", "success");
+    showAlert("Google Drive connected! Publish & Open in Colab will now open your pre-filled notebook in 1 click.", "success");
     window.history.replaceState({{}}, "", "/");
   }} else if (qs.get("auth_notice") === "cancelled") {{
     showAlert("Google sign-in was cancelled or denied. Click Sign in with Google to try again.", "warn");
@@ -15285,23 +15032,23 @@ class FilmsLocalServer:
         ortho_generator_fn: Optional[Callable[[str, Sequence[str], str], bytes]] = None,
         agy_runner_fn: Optional[Callable[..., Any]] = None,
         qwen_client_fn: Optional[Callable[..., Any]] = None,
-        genai_client_fn: Optional[Callable[..., Any]] = None,
         colab_worker_fn: Optional[Callable[..., None]] = None,
         batch_worker_fn: Optional[Callable[..., Any]] = None,
+        drive_sync_fn: Optional[Callable[..., Dict[str, Any]]] = None,
     ) -> None:
         self.env: Optional[Dict[str, str]] = dict(env) if env is not None else None
         self._config_override: Optional[Dict[str, Any]] = dict(config) if isinstance(config, Mapping) else None
         self.auth_manager = auth_manager or FilmsAuthManager(config=config, env=self.env)
-        self.drive_client = drive_client  # Lazy/None at runtime — zero Drive API calls (GCS Single Source of Truth)
+        self.drive_client = drive_client  # Lazy/None at runtime — GCS is Single Source of Truth; Drive API used only for .ipynb launcher shells
         self.thumbnail_cache = ThumbnailLRUCache()
         self.ortho_store = OrthoPreviewStagingStore()
         self.watermark_jobs = WatermarkJobManager(self)
         self._ortho_generator_fn = ortho_generator_fn
         self._agy_runner_fn = agy_runner_fn
         self._qwen_client_fn = qwen_client_fn
-        self._genai_client_fn = genai_client_fn
         self._colab_worker_fn = colab_worker_fn
         self._batch_worker_fn = batch_worker_fn
+        self._drive_sync_fn = drive_sync_fn
         self._gcs_store: Any = gcs_store
         self._channel_store: Any = None
         self._upload_semaphore = threading.BoundedSemaphore(MAX_CONCURRENT_UPLOADS)
@@ -15556,8 +15303,8 @@ class FilmsLocalServer:
 
                 vmeta = inspect_video_file_with_ffprobe(
                     temp_path,
-                    raw_filename=filename,
-                    extract_first_frame_jpeg=True,
+                    filename=filename,
+                    extract_thumbnail=True,
                 )
                 clean_name = str(vmeta["filename"])
                 mime_type = str(vmeta["mime_type"])
@@ -15567,8 +15314,8 @@ class FilmsLocalServer:
                         custom_md[k] = str(vmeta[k])
                 if vmeta.get("has_audio") is not None:
                     custom_md["has_audio"] = "true" if vmeta["has_audio"] else "false"
-                if vmeta.get("first_frame_jpeg"):
-                    thumb_bytes_to_cache = (bytes(vmeta["first_frame_jpeg"]), "image/jpeg")
+                if vmeta.get("thumbnail_jpeg"):
+                    thumb_bytes_to_cache = (bytes(vmeta["thumbnail_jpeg"]), "image/jpeg")
                 extra_item_fields.update(
                     {
                         "media_kind": "video",
@@ -15579,8 +15326,11 @@ class FilmsLocalServer:
                         "fps": vmeta.get("fps"),
                         "has_audio": vmeta.get("has_audio"),
                         "aspect_ratio": vmeta.get("aspect_ratio"),
+                        "estimated_24fps_frames": vmeta.get("estimated_24fps_frames"),
+                        "estimated_dimensions": vmeta.get("estimated_dimensions"),
+                        "estimated_window_count": vmeta.get("estimated_window_count"),
+                        "long_clip_warning": bool(vmeta.get("long_clip_warning")),
                         "advisories": list(vmeta.get("advisories") or []),
-                        "estimates": vmeta.get("estimates"),
                     }
                 )
                 uploaded = gcs.put_file_streaming(
@@ -15913,6 +15663,12 @@ class FilmsLocalServer:
 
         gem_st = get_public_gemini_status(config=self._config_override, env=self.env)
         hf_st = get_public_hf_status(config=self._config_override, env=self.env)
+        try:
+            from platodoom.films_colab import inspect_colab_drive_auth_status
+
+            colab_drive_auth = inspect_colab_drive_auth_status(config=self._config_override, env=self.env)
+        except Exception:
+            colab_drive_auth = {"ready": False, "reason": "Unable to inspect Google Drive auth status"}
         payload: Dict[str, Any] = {
             "ok": True,
             "running": self.is_running,
@@ -15932,6 +15688,7 @@ class FilmsLocalServer:
             "gcs_console_url": gcs_console_url,
             "cors_configured": bool(gcs_status.get("cors_configured", False)),
             "gcs_status": gcs_status,
+            "colab_drive_auth": colab_drive_auth,
             "compiler_capabilities": compiler_caps,
             "gemini_configured": bool(gem_st.get("configured")),
             "hf_token_configured": bool(hf_st.get("configured")),
@@ -16155,10 +15912,25 @@ class FilmsLocalServer:
                         if not self._guard_host():
                             return
                         res = owner.auth_manager.complete_oauth_callback(query)
+                        cb_params: List[Tuple[str, str]] = [
+                            ("auth_notice", "cancelled" if res.get("cancelled") else "connected")
+                        ]
+                        ret_ws = str(res.get("return_ws") or "").strip().lower()
+                        ret_ch = str(res.get("return_channel") or "").strip().lower()
+                        if ret_ws in ("channels", "knightcore", "library"):
+                            cb_params.append(("ws", ret_ws))
+                        if ret_ch:
+                            try:
+                                from platodoom.channels import validate_channel_id
+
+                                cb_params.append(("channel", validate_channel_id(ret_ch)))
+                            except Exception:
+                                pass
+                        cb_target = f"/?{urllib.parse.urlencode(cb_params)}"
                         if res.get("cancelled"):
-                            self._send_redirect("/?auth_notice=cancelled", set_cookie=owner._has_valid_session_cookie(self.headers.get("Cookie")))
+                            self._send_redirect(cb_target, set_cookie=owner._has_valid_session_cookie(self.headers.get("Cookie")))
                             return
-                        self._send_redirect("/?auth_notice=connected", set_cookie=True)
+                        self._send_redirect(cb_target, set_cookie=True)
                         return
 
                     # 3. Studio Root Page
@@ -16425,6 +16197,8 @@ class FilmsLocalServer:
                             res = owner.auth_manager.start_oauth_flow(
                                 owner.callback_url,
                                 select_account=bool(body.get("select_account", False)),
+                                return_ws=body.get("return_ws"),
+                                return_channel=body.get("return_channel"),
                             )
                             self._send_json(200, res)
                             return
@@ -16589,11 +16363,9 @@ class FilmsLocalServer:
 
                         ch_route_m = re.fullmatch(r"/api/channels/([^/]+)(?:/(.*))?", route)
                         if ch_route_m:
-                            import platodoom.channels as _channels
                             from platodoom.channels import (
                                 CHANNEL_KIND_CHARACTER_SWAP,
                                 CHANNEL_KIND_REF2VA,
-                                KNIGHTCORE_CHANNEL_ID,
                                 MAX_AUDIO_UPLOAD_BODY_BYTES,
                                 SEED_AUTO_ASSET_BINDING_MAP,
                                 apply_seed_bank_action,
@@ -16620,14 +16392,6 @@ class FilmsLocalServer:
                                 caps = get_compiler_capabilities(env=owner.env)
                                 gcs_st = owner._get_gcs_status(probe_remote=False)
                                 gcs_ready = bool(gcs_st.get("ready"))
-                                hist = _channels.load_channel_rolling_history(cid, env=owner.env, strict_corrupt=False)
-                                history_summary = {
-                                    "recent_actions_count": len(hist.get("recent_actions") or []),
-                                    "recent_locations_count": len(hist.get("recent_locations") or []),
-                                    "recent_actions": list(hist.get("recent_actions") or [])[-10:],
-                                    "recent_locations": list(hist.get("recent_locations") or [])[-10:],
-                                    "corrupt_warning": hist.get("corrupt_warning"),
-                                }
                                 if gcs_ready:
                                     store = owner._get_channel_store()
                                     payload = store.list_channel_assets(cid, env=owner.env)
@@ -16635,27 +16399,6 @@ class FilmsLocalServer:
                                     payload["gcs_ready"] = True
                                     payload["gcs_status"] = gcs_st
                                     payload["compiler_capabilities"] = caps
-                                    if ch_kind != CHANNEL_KIND_CHARACTER_SWAP:
-                                        ch_m = payload.get("channel_manifest") if isinstance(payload.get("channel_manifest"), Mapping) else {}
-                                        ch_p = payload.get("preferences") if isinstance(payload.get("preferences"), Mapping) else get_channel_preferences(cid, env=owner.env)
-                                        style_state = dict(ch_m)
-                                        if style_state.get("styles") is None and ch_p.get("styles") is not None:
-                                            style_state["styles"] = ch_p["styles"]
-                                        payload["theatrics_markdown"] = _channels.load_channel_theatrics_markdown(
-                                            cid, channel_manifest=ch_m
-                                        )
-                                        payload["locations"] = (
-                                            list(ch_m["locations"])
-                                            if isinstance(ch_m.get("locations"), list)
-                                            else (
-                                                list(ch_p["locations"])
-                                                if isinstance(ch_p.get("locations"), list)
-                                                else (_channels.get_default_knightcore_locations() if cid == KNIGHTCORE_CHANNEL_ID else [])
-                                            )
-                                        )
-                                        payload["styles"] = _channels.resolve_channel_styles(style_state)
-                                        payload["render_profiles"] = list_render_profiles(channel_kind=CHANNEL_KIND_REF2VA)
-                                        payload["rolling_history"] = history_summary
                                     self._send_json(200, payload)
                                 else:
                                     prefs = get_channel_preferences(cid, env=owner.env)
@@ -16693,18 +16436,6 @@ class FilmsLocalServer:
                                             },
                                         )
                                     else:
-                                        style_state = dict(default_manifest)
-                                        if style_state.get("styles") is None and prefs.get("styles") is not None:
-                                            style_state["styles"] = prefs["styles"]
-                                        resolved_locations = (
-                                            list(prefs["locations"])
-                                            if isinstance(prefs.get("locations"), list)
-                                            else (
-                                                list(default_manifest["locations"])
-                                                if isinstance(default_manifest.get("locations"), list)
-                                                else (_channels.get_default_knightcore_locations() if cid == KNIGHTCORE_CHANNEL_ID else [])
-                                            )
-                                        )
                                         self._send_json(
                                             200,
                                             {
@@ -16717,13 +16448,7 @@ class FilmsLocalServer:
                                                 "active_channel_id": listing["active_channel_id"],
                                                 "channels": listing["channels"],
                                                 "channel_manifest": default_manifest,
-                                                "theatrics_markdown": _channels.load_channel_theatrics_markdown(
-                                                    cid, channel_manifest=default_manifest
-                                                ),
                                                 "seed_bank": prefs["seed_bank"],
-                                                "locations": resolved_locations,
-                                                "styles": _channels.resolve_channel_styles(style_state),
-                                                "rolling_history": history_summary,
                                                 "aspect_ratio": prefs.get("aspect_ratio", "9:16"),
                                                 "sticky_render_profile": prefs["sticky_render_profile"],
                                                 "render_profiles": list_render_profiles(channel_kind=CHANNEL_KIND_REF2VA),
@@ -16739,172 +16464,6 @@ class FilmsLocalServer:
                                                 "compiler_capabilities": caps,
                                             },
                                         )
-                                return
-
-                            if method == "POST" and subpath == "locations":
-                                if ch_kind == CHANNEL_KIND_CHARACTER_SWAP:
-                                    raise FilmsValidationError(
-                                        "CHANNEL_KIND_MISMATCH",
-                                        f"Location banks are only supported on Ref2VA Episode channels (channel '{cid}' is a Character Swap channel).",
-                                        status_code=400,
-                                    )
-                                body = self._read_json_body()
-                                action = str(body.get("action") or "").strip().lower()
-                                gcs_ready = bool(owner._get_gcs_status(probe_remote=False).get("ready"))
-                                ch_manifest = None
-                                prefs_curr = get_channel_preferences(cid, env=owner.env)
-                                if gcs_ready:
-                                    store = owner._get_channel_store()
-                                    ch_bundle = store.read_or_init_channel_manifest(cid, env=owner.env)
-                                    ch_manifest = dict(ch_bundle["manifest"])
-                                    current_locs = (
-                                        ch_manifest["locations"]
-                                        if isinstance(ch_manifest.get("locations"), list)
-                                        else (
-                                            prefs_curr["locations"]
-                                            if isinstance(prefs_curr.get("locations"), list)
-                                            else (_channels.get_default_knightcore_locations() if cid == KNIGHTCORE_CHANNEL_ID else [])
-                                        )
-                                    )
-                                else:
-                                    current_locs = (
-                                        prefs_curr["locations"]
-                                        if isinstance(prefs_curr.get("locations"), list)
-                                        else (_channels.get_default_knightcore_locations() if cid == KNIGHTCORE_CHANNEL_ID else [])
-                                    )
-
-                                loc_payload = dict(body)
-                                if not loc_payload.get("id") and loc_payload.get("location_id"):
-                                    loc_payload["id"] = loc_payload["location_id"]
-                                updated_locs = _channels.apply_locations_action(current_locs, action, loc_payload)
-                                save_channel_preferences(
-                                    {"locations": updated_locs},
-                                    channel_id=cid,
-                                    env=owner.env,
-                                )
-                                gcs_synced = False
-                                if gcs_ready and ch_manifest is not None:
-                                    ch_manifest["locations"] = updated_locs
-                                    owner._get_channel_store().write_channel_manifest(cid, ch_manifest)
-                                    gcs_synced = True
-                                self._send_json(
-                                    200,
-                                    {
-                                        "ok": True,
-                                        "channel_id": cid,
-                                        "locations": updated_locs,
-                                        "gcs_synced": gcs_synced,
-                                    },
-                                )
-                                return
-
-                            if method == "POST" and subpath == "locations/random":
-                                t0_rand = time.perf_counter()
-                                body = self._read_json_body()
-                                prefs = get_channel_preferences(cid, env=owner.env)
-                                active_locs = (
-                                    body["locations"]
-                                    if isinstance(body.get("locations"), list)
-                                    else (
-                                        prefs["locations"]
-                                        if isinstance(prefs.get("locations"), list)
-                                        else (_channels.get_default_knightcore_locations() if cid == KNIGHTCORE_CHANNEL_ID else [])
-                                    )
-                                )
-                                last_id = (
-                                    body.get("last_location_id")
-                                    if "last_location_id" in body
-                                    else prefs.get("last_random_location_id")
-                                )
-                                drawn = _channels.draw_random_location(active_locs, last_location_id=last_id)
-                                save_channel_preferences(
-                                    {"last_random_location_id": drawn["location"]["id"]},
-                                    channel_id=cid,
-                                    env=owner.env,
-                                )
-                                latency_ms = round((time.perf_counter() - t0_rand) * 1000.0, 3)
-                                self._send_json(
-                                    200,
-                                    {
-                                        "ok": True,
-                                        "channel_id": cid,
-                                        "location": drawn["location"],
-                                        "enabled_count": drawn["enabled_count"],
-                                        "latency_ms": latency_ms,
-                                    },
-                                )
-                                return
-
-                            if method == "GET" and subpath == "styles":
-                                gcs_ready = bool(owner._get_gcs_status(probe_remote=False).get("ready"))
-                                prefs_curr = get_channel_preferences(cid, env=owner.env)
-                                ch_state: Dict[str, Any] = {}
-                                if gcs_ready:
-                                    try:
-                                        ch_state = dict(
-                                            owner._get_channel_store().read_or_init_channel_manifest(
-                                                cid, env=owner.env
-                                            )["manifest"]
-                                        )
-                                    except Exception:
-                                        ch_state = {}
-                                if ch_state.get("styles") is None and prefs_curr.get("styles") is not None:
-                                    ch_state["styles"] = prefs_curr["styles"]
-                                resolved_styles = _channels.resolve_channel_styles(ch_state)
-                                self._send_json(
-                                    200,
-                                    {
-                                        "ok": True,
-                                        "channel_id": cid,
-                                        "styles": resolved_styles,
-                                    },
-                                )
-                                return
-
-                            if method == "POST" and subpath == "styles":
-                                if ch_kind == CHANNEL_KIND_CHARACTER_SWAP:
-                                    raise FilmsValidationError(
-                                        "CHANNEL_KIND_MISMATCH",
-                                        f"Visual styles bank is only supported on Ref2VA Episode channels (channel '{cid}' is a Character Swap channel).",
-                                        status_code=400,
-                                    )
-                                body = self._read_json_body()
-                                action = str(body.get("action") or "").strip().lower()
-                                gcs_ready = bool(owner._get_gcs_status(probe_remote=False).get("ready"))
-                                ch_manifest = None
-                                prefs_curr = get_channel_preferences(cid, env=owner.env)
-                                style_state: Dict[str, Any] = {}
-                                if gcs_ready:
-                                    store = owner._get_channel_store()
-                                    ch_bundle = store.read_or_init_channel_manifest(cid, env=owner.env)
-                                    ch_manifest = dict(ch_bundle["manifest"])
-                                    style_state = dict(ch_manifest)
-                                if style_state.get("styles") is None and prefs_curr.get("styles") is not None:
-                                    style_state["styles"] = prefs_curr["styles"]
-                                current_styles = _channels.resolve_channel_styles(style_state)
-                                style_payload = dict(body)
-                                if not style_payload.get("id") and style_payload.get("style_id"):
-                                    style_payload["id"] = style_payload["style_id"]
-                                updated_styles = _channels.apply_styles_action(current_styles, action, style_payload)
-                                save_channel_preferences(
-                                    {"styles": updated_styles},
-                                    channel_id=cid,
-                                    env=owner.env,
-                                )
-                                gcs_synced = False
-                                if gcs_ready and ch_manifest is not None:
-                                    ch_manifest["styles"] = updated_styles
-                                    owner._get_channel_store().write_channel_manifest(cid, ch_manifest)
-                                    gcs_synced = True
-                                self._send_json(
-                                    200,
-                                    {
-                                        "ok": True,
-                                        "channel_id": cid,
-                                        "styles": updated_styles,
-                                        "gcs_synced": gcs_synced,
-                                    },
-                                )
                                 return
 
                             if method == "POST" and subpath == "seeds":
@@ -17103,20 +16662,6 @@ class FilmsLocalServer:
                                         ch_manifest["default_mask_expansion_px"] = int(prefs.get("default_sam_expansion_px", 64))
                                     else:
                                         ch_manifest["aesthetic_vibe"] = prefs["aesthetic_vibe"]
-                                        if "theatrics_markdown" in body or prefs.get("theatrics_markdown") is not None:
-                                            ch_manifest["theatrics_markdown"] = str(
-                                                body.get("theatrics_markdown")
-                                                if "theatrics_markdown" in body
-                                                else (prefs.get("theatrics_markdown") or "")
-                                            )
-                                        if isinstance(prefs.get("locations"), list):
-                                            ch_manifest["locations"] = list(prefs["locations"])
-                                        if isinstance(prefs.get("styles"), list):
-                                            ch_manifest["styles"] = list(prefs["styles"])
-                                        if prefs.get("action_source"):
-                                            ch_manifest["action_source"] = str(prefs["action_source"])
-                                        if prefs.get("location_source"):
-                                            ch_manifest["location_source"] = str(prefs["location_source"])
                                         ch_manifest["dialogue_mode"] = prefs["dialogue_mode"]
                                         ch_manifest["music_mode"] = prefs["music_mode"]
                                         ch_manifest["episode_mode"] = prefs["episode_mode"]
@@ -17157,13 +16702,6 @@ class FilmsLocalServer:
                                         "channel_kind": ch_kind,
                                         "active_channel_id": get_active_channel_id(env=owner.env),
                                         "channel_manifest": ch_manifest,
-                                        "theatrics_markdown": _channels.load_channel_theatrics_markdown(
-                                            cid, channel_manifest=ch_manifest
-                                        ) if ch_kind != CHANNEL_KIND_CHARACTER_SWAP else "",
-                                        "locations": prefs.get("locations") if ch_kind != CHANNEL_KIND_CHARACTER_SWAP else [],
-                                        "styles": _channels.resolve_channel_styles(
-                                            {**ch_manifest, **({"styles": prefs["styles"]} if prefs.get("styles") is not None else {})}
-                                        ) if ch_kind != CHANNEL_KIND_CHARACTER_SWAP else [],
                                         "aspect_ratio": prefs.get("aspect_ratio", "9:16"),
                                         "sticky_render_profile": prefs["sticky_render_profile"],
                                         "preferences": prefs,
@@ -17204,13 +16742,7 @@ class FilmsLocalServer:
                                     render_profile=body.get("render_profile") or prefs_curr.get("sticky_render_profile"),
                                     dialogue_mode=str(body.get("dialogue_mode") or prefs_curr.get("dialogue_mode") or "non_verbal_only"),
                                     music_mode=str(body.get("music_mode") or prefs_curr.get("music_mode") or "external_bed_only"),
-                                    aesthetic_vibe=(
-                                        body.get("theatrics_markdown")
-                                        or body.get("aesthetic_vibe")
-                                        or ch_manifest.get("theatrics_markdown")
-                                        or ch_manifest.get("aesthetics_markdown")
-                                        or ch_manifest.get("aesthetic_vibe")
-                                    ),
+                                    aesthetic_vibe=body.get("aesthetic_vibe") or ch_manifest.get("aesthetics_markdown") or ch_manifest.get("aesthetic_vibe"),
                                     clip_index=int(body.get("clip_index") or 1),
                                     seed=body.get("seed"),
                                     compiler_backend=str(body.get("compiler_backend") or body.get("backend") or prefs_curr.get("compiler_backend") or "agy-local"),
@@ -17218,15 +16750,7 @@ class FilmsLocalServer:
                                     env=owner.env,
                                     agy_runner_fn=owner._agy_runner_fn,
                                     qwen_client_fn=owner._qwen_client_fn,
-                                    genai_client_fn=getattr(owner, "_genai_client_fn", None),
                                     channel_manifest=ch_manifest,
-                                    action_source=body.get("action_source"),
-                                    seed_id=body.get("seed_id"),
-                                    location_source=body.get("location_source"),
-                                    location_id=body.get("location_id"),
-                                    style_id=body.get("style_id"),
-                                    auto_profile=bool(body.get("auto_profile", False)),
-                                    update_history=bool(body.get("update_history", True)),
                                 )
                                 self._send_json(200, res)
                                 return
@@ -17358,10 +16882,31 @@ class FilmsLocalServer:
                                 if not nb_name.endswith(".ipynb") or "/" in nb_name or "\\" in nb_name or ".." in nb_name:
                                     raise FilmsValidationError("INVALID_NOTEBOOK_NAME", "Invalid notebook filename.", status_code=400)
                                 local_p = resolve_staged_local_notebook_path(cid, target_id, nb_name, env=owner.env)
-                                if not local_p.is_file():
-                                    raise FilmsError("NOTEBOOK_NOT_FOUND", f"Staged notebook '{nb_name}' not found locally. Stage/launch first.", status_code=404)
-                                raw_nb_bytes = local_p.read_bytes()
-                                safe_dl_name = re.sub(r"[^A-Za-z0-9._-]+", "_", local_p.name)
+                                raw_nb_bytes: Optional[bytes] = None
+                                if local_p.is_file():
+                                    raw_nb_bytes = local_p.read_bytes()
+                                else:
+                                    gcs_nb_candidates = (
+                                        (f"channels/{cid}/{nb_name}", f"channels/{cid}/jobs/{target_id}/{nb_name}")
+                                        if ch_kind == CHANNEL_KIND_CHARACTER_SWAP
+                                        else (f"channels/{cid}/episodes/{target_id}/{nb_name}",)
+                                    )
+                                    gcs_client = owner._get_gcs_store()
+                                    for gcs_cand in gcs_nb_candidates:
+                                        try:
+                                            fetched_bytes = gcs_client.get_bytes(gcs_cand)
+                                            if fetched_bytes:
+                                                raw_nb_bytes = fetched_bytes
+                                                break
+                                        except Exception:
+                                            continue
+                                if not raw_nb_bytes:
+                                    raise FilmsError(
+                                        "NOTEBOOK_NOT_FOUND",
+                                        f"Staged notebook '{nb_name}' not found locally or in GCS. Stage/launch first.",
+                                        status_code=404,
+                                    )
+                                safe_dl_name = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(nb_name).name)
                                 self._send_bytes(
                                     200,
                                     raw_nb_bytes,
@@ -17503,15 +17048,11 @@ class FilmsLocalServer:
                                         last_seed_id=prefs.get("last_random_seed_id"),
                                     )
                                     body["premise"] = drawn["seed"]["text"]
-                                    body.setdefault("seed_id", drawn["seed"]["id"])
-                                    body.setdefault("action_source", "seed_bank")
                                     save_channel_preferences(
                                         {"last_random_seed_id": drawn["seed"]["id"]},
                                         channel_id=cid,
                                         env=owner.env,
                                     )
-                                if getattr(owner, "_genai_client_fn", None) is not None and "genai_client_fn" not in body:
-                                    body["genai_client_fn"] = owner._genai_client_fn
                                 draft = compile_episode_prompts(
                                     body,
                                     channel_manifest=ch_manifest,
@@ -17730,8 +17271,10 @@ class FilmsLocalServer:
                                     hero_steps_override=int(body.get("hero_steps_override") or 0),
                                     publish_first=False,
                                     headless=bool(body.get("headless", False)),
+                                    config=owner._config_override,
                                     env=owner.env,
                                     worker_fn=owner._colab_worker_fn,
+                                    drive_sync_fn=owner._drive_sync_fn,
                                 )
                                 launch_res["job"] = pub_res["job"]
                                 launch_res["updated_in_place"] = True
@@ -17823,8 +17366,10 @@ class FilmsLocalServer:
                                     hero_steps_override=int(body.get("hero_steps_override") or 0),
                                     publish_first=False,
                                     headless=bool(body.get("headless", False)),
+                                    config=owner._config_override,
                                     env=owner.env,
                                     worker_fn=owner._colab_worker_fn,
+                                    drive_sync_fn=owner._drive_sync_fn,
                                 )
                                 launch_res["job"] = pub_res["job"]
                                 launch_res["updated_in_place"] = True
@@ -17847,8 +17392,10 @@ class FilmsLocalServer:
                                         hero_steps_override=int(body.get("hero_steps_override") or 0),
                                         publish_first=bool(body.get("publish_first", True)),
                                         headless=bool(body.get("headless", False)),
+                                        config=owner._config_override,
                                         env=owner.env,
                                         worker_fn=owner._colab_worker_fn,
+                                        drive_sync_fn=owner._drive_sync_fn,
                                     )
                                 else:
                                     from platodoom.films_colab import launch_episode_on_colab
@@ -17863,8 +17410,10 @@ class FilmsLocalServer:
                                         reroll_clip=int(body.get("reroll_clip") or 0),
                                         publish_first=bool(body.get("publish_first", True)),
                                         headless=bool(body.get("headless", False)),
+                                        config=owner._config_override,
                                         env=owner.env,
                                         worker_fn=owner._colab_worker_fn,
+                                        drive_sync_fn=owner._drive_sync_fn,
                                     )
                                 self._send_json(200, res)
                                 return
@@ -18281,6 +17830,7 @@ class FilmsLocalServer:
                                 config=owner._config_override,
                                 env=owner.env,
                                 worker_fn=owner._batch_worker_fn,
+                                drive_sync_fn=owner._drive_sync_fn,
                             )
                             self._send_json(200, launch_res)
                             return
@@ -18304,14 +17854,23 @@ class FilmsLocalServer:
                             if not nb_dl.endswith(".ipynb") or "/" in nb_dl or "\\" in nb_dl or ".." in nb_dl:
                                 raise FilmsValidationError("INVALID_NOTEBOOK_NAME", "Invalid batch notebook filename.", status_code=400)
                             local_p = resolve_staged_batch_notebook_path(qk_dl, wid_dl, nb_dl, env=owner.env)
-                            if not local_p.is_file():
+                            raw_nb_bytes: Optional[bytes] = None
+                            if local_p.is_file():
+                                raw_nb_bytes = local_p.read_bytes()
+                            else:
+                                try:
+                                    fetched_batch_bytes = owner._get_gcs_store().get_bytes(f"queue/{qk_dl}/staged/{wid_dl}/{nb_dl}")
+                                    if fetched_batch_bytes:
+                                        raw_nb_bytes = fetched_batch_bytes
+                                except Exception:
+                                    pass
+                            if not raw_nb_bytes:
                                 raise FilmsError(
                                     "NOTEBOOK_NOT_FOUND",
-                                    f"Staged batch notebook '{nb_dl}' not found locally. Click 'Open Batch in Colab' first.",
+                                    f"Staged batch notebook '{nb_dl}' not found locally or in GCS. Click 'Open Batch in Colab' first.",
                                     status_code=404,
                                 )
-                            raw_nb_bytes = local_p.read_bytes()
-                            safe_dl_name = re.sub(r"[^A-Za-z0-9._-]+", "_", local_p.name)
+                            safe_dl_name = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(nb_dl).name)
                             self._send_bytes(
                                 200,
                                 raw_nb_bytes,

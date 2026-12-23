@@ -2,12 +2,16 @@
 Google Colab Notebook Staging & Automated Execution for PLATODOOM // FILMS (GCS-Backed).
 
 Bridges the `platodoom films` localhost Studio UI with the tracked, single-purpose
-MiniMax-H3 Direct Studio Colab notebooks WITHOUT mutating tracked `.ipynb` files and
-with ZERO Google Drive API calls or interactive Drive mount OAuth popups:
+MiniMax-H3 Direct Studio Colab notebooks WITHOUT mutating tracked `.ipynb` files:
+  - 100% of references, manifests, renders, posters, and feeds live on the GCS Single Source
+    of Truth (`gs://<bucket>/`) with ZERO Google Drive mounts or Drive media storage.
+  - `open_tab` uploads ONLY the lightweight (~116 KiB) parameter-stamped `.ipynb` launcher
+    shell to Google Drive (`PLATODOOM_COLAB_LAUNCHERS/`, `application/vnd.google.colaboratory`)
+    so clicking **Open in Colab ↗** lands directly in the pre-populated notebook
+    (`https://colab.research.google.com/drive/<file_id>`), ready for `Runtime -> Run all`.
 
   Ref2VA Episode Channels:
   - `realism_30step`   -> `notebooks/MiniMax_H3_Episode_Engine.ipynb`
-  - `base_30step`      -> `notebooks/MiniMax_H3_Episode_Engine.ipynb` (zero LoRA / stylized base)
   - `turbo_8step`      -> `notebooks/MiniMax_H3_Prompt_Lab_Turbo8.ipynb`
 
   Character Swap (Video-to-Video) Channels:
@@ -17,12 +21,15 @@ with ZERO Google Drive API calls or interactive Drive mount OAuth popups:
 Supports both operator launch modes:
   1. `open_tab`: publishes/verifies `episode.json` or `swap_job.json` in GCS, stamps
      `GCS_BUCKET`, `GCS_PROJECT_ID`, `CHANNEL_ID`, `EPISODE_ID`/`JOB_ID` `@param` fields
-     in memory, writes a `0o600` local `.ipynb` + GCS backup copy, and returns
-     `colab_url = "https://colab.research.google.com/#create=true"` + 1-click download URL.
-  2. `autorun`: stages the notebook, launches an isolated Chromium/Brave Selenium
-     session using `~/.mcp-colab/chrome_profiles/colab_auth_mock`, uploads the stamped
-     local `.ipynb` directly into Google Colab, triggers `Run All`, auto-confirms only
-     Colab trust warnings (`Run anyway`), and streams live cell progress back to Studio.
+     in memory, writes a `0o600` local `.ipynb` + GCS backup copy, syncs the `.ipynb`
+     launcher shell to Google Drive, and returns the real
+     `https://colab.research.google.com/drive/<file_id>` URL + 1-click download URL
+     (failing fast with `DRIVE_AUTH_REQUIRED` if Drive write permission is missing/expired —
+     never opening a blank `#create=true` notebook).
+  2. `autorun`: stages the notebook (zero Drive API calls), launches an isolated Chromium/Brave
+     Selenium session, uploads the stamped local `.ipynb` directly into Google Colab, triggers
+     `Run All`, auto-confirms only Colab trust warnings (`Run anyway`), and streams live cell
+     progress back to Studio.
 """
 
 from __future__ import annotations
@@ -37,7 +44,9 @@ import secrets
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 
 from platodoom.channels import (
@@ -59,8 +68,24 @@ from platodoom.character_swap import (
 )
 from platodoom.films import FilmsError, FilmsValidationError
 
-COLAB_CREATE_UPLOAD_URL: str = "https://colab.research.google.com/#create=true"
 DEFAULT_GCS_PROJECT_ID: str = "986841091516"
+DRIVE_COLAB_LAUNCHERS_FOLDER_NAME: str = "PLATODOOM_COLAB_LAUNCHERS"
+DRIVE_NOTEBOOK_MIME_TYPE: str = "application/vnd.google.colaboratory"
+DRIVE_API_BASE: str = "https://www.googleapis.com/drive/v3"
+DRIVE_UPLOAD_API_BASE: str = "https://www.googleapis.com/upload/drive/v3"
+GOOGLE_OAUTH_TOKEN_URI: str = "https://oauth2.googleapis.com/token"
+DRIVE_WRITE_SCOPES = frozenset(
+    {
+        "https://www.googleapis.com/auth/drive.file",
+        "https://www.googleapis.com/auth/drive",
+    }
+)
+DRIVE_TOKEN_REFRESH_MARGIN_SECONDS: float = 60.0
+
+_DRIVE_FOLDER_LOCK = threading.Lock()
+_DRIVE_FOLDER_CACHE: Dict[Tuple[str, str, str, str], str] = {}
+_DRIVE_AUTH_FAILURE_LOCK = threading.Lock()
+_DRIVE_AUTH_FAILURE_CACHE: Dict[Tuple[str, int], str] = {}
 
 # ---------------------------------------------------------------------------
 # JavaScript helpers for Colab cell hydration & trust dialog auto-click
@@ -124,6 +149,767 @@ def _resolve_platodoom_home(env: Optional[Mapping[str, str]] = None) -> Path:
     if raw:
         return Path(raw).expanduser().resolve()
     return (Path.cwd() / ".platodoom").resolve()
+
+
+def _resolve_home_dir_for_colab(env: Optional[Mapping[str, str]] = None) -> Path:
+    eff = env if env is not None else os.environ
+    raw = str(eff.get("HOME") or "").strip()
+    if raw:
+        return Path(raw).expanduser().resolve()
+    return Path.home().resolve()
+
+
+def _expand_user_path_for_colab(raw_path: str, env: Optional[Mapping[str, str]] = None) -> Path:
+    raw = str(raw_path or "").strip()
+    if raw.startswith("~/"):
+        return (_resolve_home_dir_for_colab(env) / raw[2:]).resolve()
+    return Path(raw).expanduser().resolve()
+
+
+def _parse_token_scopes(record: Mapping[str, Any]) -> set[str]:
+    scopes: set[str] = set()
+    raw_list = record.get("scopes")
+    if isinstance(raw_list, (list, tuple, set)):
+        for item in raw_list:
+            s = str(item or "").strip()
+            if s:
+                scopes.add(s)
+    raw_str = record.get("scope")
+    if isinstance(raw_str, str) and raw_str.strip():
+        for part in raw_str.strip().split():
+            if part:
+                scopes.add(part)
+    return scopes
+
+
+def _has_drive_write_scope(record: Mapping[str, Any]) -> bool:
+    return bool(_parse_token_scopes(record) & DRIVE_WRITE_SCOPES)
+
+
+def _parse_token_expiry_epoch(record: Mapping[str, Any]) -> float:
+    raw_num = record.get("expires_at")
+    if raw_num is not None:
+        try:
+            return float(raw_num)
+        except (TypeError, ValueError):
+            pass
+    raw_iso = str(record.get("expiry") or "").strip()
+    if raw_iso:
+        try:
+            iso = raw_iso[:-1] + "+00:00" if raw_iso.endswith("Z") else raw_iso
+            dt = datetime.fromisoformat(iso)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except Exception:
+            pass
+    return 0.0
+
+
+def _atomic_write_json_0600_colab(path: Path, payload: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.{secrets.token_hex(6)}.tmp"
+    encoded = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    try:
+        tmp_path.write_text(encoded, encoding="utf-8")
+        try:
+            os.chmod(str(tmp_path), 0o600)
+        except OSError:
+            pass
+        os.replace(str(tmp_path), str(path))
+        try:
+            os.chmod(str(path), 0o600)
+        except OSError:
+            pass
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def _load_local_platodoom_config(
+    *,
+    config: Optional[Mapping[str, Any]] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    merged: Dict[str, Any] = {}
+    home = _resolve_platodoom_home(env)
+    cfg_path = home / "config.json"
+    if cfg_path.is_file():
+        try:
+            disk_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(disk_cfg, dict):
+                merged.update(disk_cfg)
+        except Exception:
+            pass
+    if isinstance(config, Mapping):
+        for k, v in config.items():
+            if isinstance(v, Mapping) and isinstance(merged.get(k), dict):
+                combined = dict(merged[k])
+                combined.update(v)
+                merged[k] = combined
+            else:
+                merged[k] = copy.deepcopy(v)
+    return merged
+
+
+def _collect_drive_token_candidates(
+    *,
+    config: Optional[Mapping[str, Any]] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> list[Tuple[str, Path]]:
+    """
+    Returns ordered `(source_label, token_path)` candidates for Google Drive notebook-shell sync.
+    Respects `env` isolation: when a custom `env` omits `HOME` (e.g. isolated unit tests),
+    the host's default `~/.mcp-colab/token.json` is not implicitly consulted unless explicitly
+    configured inside `config` or `<PLATODOOM_HOME>/config.json`.
+    """
+    eff = env if env is not None else os.environ
+    plato_home = _resolve_platodoom_home(eff)
+    cfg = _load_local_platodoom_config(config=config, env=eff)
+    auth_cfg = cfg.get("auth") if isinstance(cfg.get("auth"), Mapping) else {}
+
+    raw_candidates: list[Tuple[str, Path]] = []
+    env_tok = str(eff.get("PLATODOOM_COLAB_DRIVE_TOKEN_PATH") or "").strip()
+    if env_tok:
+        raw_candidates.append(("env_token", _expand_user_path_for_colab(env_tok, eff)))
+
+    raw_candidates.append(("films_oauth", (plato_home / "films_google_token.json").resolve()))
+
+    cfg_tok_raw = str(auth_cfg.get("google_token_path") or "").strip()
+    if cfg_tok_raw:
+        raw_candidates.append(("config_google_token", _expand_user_path_for_colab(cfg_tok_raw, eff)))
+    elif env is None or bool(str(eff.get("HOME") or "").strip()):
+        raw_candidates.append(("mcp_colab_token", (_resolve_home_dir_for_colab(eff) / ".mcp-colab" / "token.json").resolve()))
+
+    deduped: list[Tuple[str, Path]] = []
+    seen: set[str] = set()
+    for label, p in raw_candidates:
+        key = str(p)
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append((label, p))
+    return deduped
+
+
+def _resolve_oauth_client_for_token(
+    token_record: Mapping[str, Any],
+    *,
+    config: Optional[Mapping[str, Any]] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Tuple[str, str, str]:
+    """Resolves `(client_id, client_secret, token_uri)` for refreshing a Drive OAuth token."""
+    eff = env if env is not None else os.environ
+    client_id = str(token_record.get("client_id") or token_record.get("oauth_client_id") or "").strip()
+    client_secret = str(token_record.get("client_secret") or "").strip()
+    token_uri = str(token_record.get("token_uri") or GOOGLE_OAUTH_TOKEN_URI).strip() or GOOGLE_OAUTH_TOKEN_URI
+    if client_id and client_secret:
+        return client_id, client_secret, token_uri
+
+    # Check FilmsAuthManager 4-tier OAuth client config (env -> config.films -> ~/.mcp-colab/credentials.json)
+    try:
+        from platodoom.films import FilmsAuthManager
+
+        mgr = FilmsAuthManager(
+            config=dict(config) if isinstance(config, Mapping) else None,
+            env=dict(eff) if env is not None else None,
+        )
+        resolved = mgr.resolve_oauth_client_config()
+        if resolved.get("configured"):
+            client_id = client_id or str(resolved.get("client_id") or "").strip()
+            client_secret = client_secret or str(resolved.get("client_secret") or "").strip()
+            if token_uri == GOOGLE_OAUTH_TOKEN_URI and resolved.get("token_uri"):
+                token_uri = str(resolved["token_uri"]).strip()
+    except Exception:
+        pass
+
+    return client_id, client_secret, token_uri
+
+
+def _record_drive_token_failure(token_path: Path, message: str) -> None:
+    try:
+        mtime_ns = int(token_path.stat().st_mtime_ns)
+    except OSError:
+        mtime_ns = 0
+    with _DRIVE_AUTH_FAILURE_LOCK:
+        _DRIVE_AUTH_FAILURE_CACHE[(str(token_path), mtime_ns)] = str(message)
+
+
+def _lookup_drive_token_failure(token_path: Path) -> Optional[str]:
+    try:
+        mtime_ns = int(token_path.stat().st_mtime_ns)
+    except OSError:
+        return None
+    with _DRIVE_AUTH_FAILURE_LOCK:
+        return _DRIVE_AUTH_FAILURE_CACHE.get((str(token_path), mtime_ns))
+
+
+def _clear_drive_token_failure(token_path: Path) -> None:
+    prefix = str(token_path)
+    with _DRIVE_AUTH_FAILURE_LOCK:
+        for key in [k for k in _DRIVE_AUTH_FAILURE_CACHE if k[0] == prefix]:
+            _DRIVE_AUTH_FAILURE_CACHE.pop(key, None)
+
+
+def inspect_colab_drive_auth_status(
+    *,
+    config: Optional[Mapping[str, Any]] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """
+    Fast, zero-network inspection of whether a write-capable Google Drive OAuth token
+    (`drive.file` or `drive`) is available for 1-click Colab notebook-shell sync.
+    """
+    eff = env if env is not None else os.environ
+    oauth_client_configured = False
+    try:
+        from platodoom.films import FilmsAuthManager
+
+        mgr = FilmsAuthManager(
+            config=dict(config) if isinstance(config, Mapping) else None,
+            env=dict(eff) if env is not None else None,
+        )
+        oauth_client_configured = bool(mgr.resolve_oauth_client_config().get("configured"))
+    except Exception:
+        oauth_client_configured = False
+
+    candidates = _collect_drive_token_candidates(config=config, env=env)
+    reasons: list[str] = []
+    now = time.time()
+
+    for source_label, tok_path in candidates:
+        if not tok_path.is_file():
+            continue
+        try:
+            raw = json.loads(tok_path.read_text(encoding="utf-8"))
+        except Exception:
+            reasons.append(f"{tok_path.name}: unreadable JSON")
+            continue
+        if not isinstance(raw, dict):
+            continue
+
+        cached_err = _lookup_drive_token_failure(tok_path)
+        if cached_err:
+            reasons.append(f"{tok_path.name}: {cached_err}")
+            continue
+
+        if not _has_drive_write_scope(raw):
+            found_scopes = ", ".join(sorted(_parse_token_scopes(raw))) or "none"
+            reasons.append(f"{tok_path.name}: read-only scope ({found_scopes}); needs drive.file")
+            continue
+
+        access_tok = str(raw.get("access_token") or raw.get("token") or "").strip()
+        refresh_tok = str(raw.get("refresh_token") or "").strip()
+        exp_epoch = _parse_token_expiry_epoch(raw)
+        is_fresh = bool(access_tok) and exp_epoch > (now + DRIVE_TOKEN_REFRESH_MARGIN_SECONDS)
+
+        if not is_fresh and not refresh_tok:
+            reasons.append(f"{tok_path.name}: expired without refresh_token")
+            continue
+
+        account = str(raw.get("user_email") or raw.get("account") or "").strip()
+        return {
+            "ready": True,
+            "source": source_label,
+            "token_path": str(tok_path),
+            "account": account or None,
+            "scopes": sorted(_parse_token_scopes(raw)),
+            "oauth_client_configured": oauth_client_configured,
+            "reason": None,
+        }
+
+    reason_text = "; ".join(reasons) if reasons else "No Google Drive write token found"
+    return {
+        "ready": False,
+        "source": None,
+        "token_path": None,
+        "account": None,
+        "scopes": [],
+        "oauth_client_configured": oauth_client_configured,
+        "reason": reason_text,
+    }
+
+
+def _resolve_drive_write_access_token(
+    *,
+    config: Optional[Mapping[str, Any]] = None,
+    env: Optional[Mapping[str, str]] = None,
+    http_opener: Optional[Callable[..., Any]] = None,
+    force_refresh: bool = False,
+) -> Tuple[str, str, Optional[str], Path, bool]:
+    """
+    Resolves a valid write-scoped (`drive.file` or `drive`) Google OAuth access token,
+    refreshing proactively when expired and persisting refreshed tokens atomically (`0o600`).
+
+    Returns `(access_token, source_label, account_email, token_path, was_refreshed)`.
+    Fails fast with `FilmsError("DRIVE_AUTH_REQUIRED", ..., status_code=401)` if no valid
+    write-scoped token can be obtained.
+    """
+    opener = http_opener or urllib.request.urlopen
+    candidates = _collect_drive_token_candidates(config=config, env=env)
+    reasons: list[str] = []
+    now = time.time()
+
+    for source_label, tok_path in candidates:
+        if not tok_path.is_file():
+            continue
+        try:
+            raw = json.loads(tok_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            reasons.append(f"{tok_path.name}: failed to read JSON ({exc})")
+            continue
+        if not isinstance(raw, dict):
+            reasons.append(f"{tok_path.name}: invalid JSON object")
+            continue
+
+        if not _has_drive_write_scope(raw):
+            found_scopes = ", ".join(sorted(_parse_token_scopes(raw))) or "none"
+            reasons.append(
+                f"{tok_path.name} only grants {found_scopes} (needs Google Drive drive.file write permission)"
+            )
+            continue
+
+        access_tok = str(raw.get("access_token") or raw.get("token") or "").strip()
+        refresh_tok = str(raw.get("refresh_token") or "").strip()
+        exp_epoch = _parse_token_expiry_epoch(raw)
+        account = str(raw.get("user_email") or raw.get("account") or "").strip() or None
+
+        if not force_refresh and access_tok and exp_epoch > (now + DRIVE_TOKEN_REFRESH_MARGIN_SECONDS):
+            _clear_drive_token_failure(tok_path)
+            return access_tok, source_label, account, tok_path, False
+
+        if not refresh_tok:
+            msg = "access token expired and no refresh_token is stored"
+            _record_drive_token_failure(tok_path, msg)
+            reasons.append(f"{tok_path.name}: {msg}")
+            continue
+
+        client_id, client_secret, token_uri = _resolve_oauth_client_for_token(raw, config=config, env=env)
+        if not client_id:
+            msg = "OAuth client_id missing for refresh"
+            _record_drive_token_failure(tok_path, msg)
+            reasons.append(f"{tok_path.name}: {msg}")
+            continue
+
+        form_fields: Dict[str, str] = {
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_tok,
+            "client_id": client_id,
+        }
+        if client_secret:
+            form_fields["client_secret"] = client_secret
+
+        req = urllib.request.Request(
+            token_uri,
+            data=urllib.parse.urlencode(form_fields).encode("utf-8"),
+            headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+            method="POST",
+        )
+        try:
+            with opener(req, timeout=15.0) as resp:
+                resp_body = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+        except urllib.error.HTTPError as http_err:
+            err_text = ""
+            try:
+                err_text = http_err.read().decode("utf-8", errors="replace")
+            except Exception:
+                err_text = str(http_err)
+            finally:
+                try:
+                    http_err.close()
+                except Exception:
+                    pass
+            try:
+                err_json = json.loads(err_text) if err_text.strip() else {}
+            except Exception:
+                err_json = {}
+            err_code = str(err_json.get("error") or f"http_{http_err.code}").strip()
+            err_desc = str(err_json.get("error_description") or err_text[:200]).strip()
+            msg = f"{err_code}: {err_desc}" if err_desc else err_code
+            _record_drive_token_failure(tok_path, msg)
+            reasons.append(f"{tok_path.name}: {msg}")
+            continue
+        except Exception as exc:
+            raise FilmsError(
+                "DRIVE_NOTEBOOK_SYNC_FAILED",
+                f"Could not reach Google OAuth token endpoint while syncing Colab notebook: {exc}",
+                status_code=502,
+                details={"token_source": source_label, "error": str(exc)},
+            ) from exc
+
+        new_access = str(resp_body.get("access_token") or "").strip()
+        if not new_access:
+            msg = "OAuth refresh response did not include access_token"
+            _record_drive_token_failure(tok_path, msg)
+            reasons.append(f"{tok_path.name}: {msg}")
+            continue
+
+        # Verify Google did not downgrade scopes on refresh
+        if resp_body.get("scope") and not _has_drive_write_scope({"scope": resp_body["scope"]}):
+            msg = f"refreshed token lacks Drive write scope ({resp_body['scope']})"
+            _record_drive_token_failure(tok_path, msg)
+            reasons.append(f"{tok_path.name}: {msg}")
+            continue
+
+        expires_in = max(60, int(resp_body.get("expires_in") or 3600))
+        new_exp = time.time() + expires_in
+        updated = dict(raw)
+        if "token" in raw and "access_token" not in raw:
+            updated["token"] = new_access
+            updated["expiry"] = datetime.fromtimestamp(new_exp, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        else:
+            updated["access_token"] = new_access
+            updated["expires_in"] = expires_in
+            updated["expires_at"] = new_exp
+            updated["refreshed_at"] = time.time()
+        if resp_body.get("refresh_token"):
+            updated["refresh_token"] = str(resp_body["refresh_token"])
+        if resp_body.get("scope") and "scope" in updated:
+            updated["scope"] = str(resp_body["scope"])
+
+        try:
+            _atomic_write_json_0600_colab(tok_path, updated)
+        except OSError:
+            pass
+        _clear_drive_token_failure(tok_path)
+        return new_access, source_label, account, tok_path, True
+
+    detail_str = " | ".join(reasons) if reasons else "No Google Drive OAuth token found."
+    raise FilmsError(
+        "DRIVE_AUTH_REQUIRED",
+        "Google Drive sign-in is required to open pre-filled notebooks in Colab. "
+        "Click 'Connect Google Drive for Colab' in Studio (one-time) and try again.",
+        status_code=401,
+        details={
+            "auth_action": "google_drive_connect",
+            "reasons": reasons,
+            "diagnostic": detail_str,
+        },
+    )
+
+
+def _drive_json_request(
+    opener: Callable[..., Any],
+    method: str,
+    url: str,
+    access_token: str,
+    *,
+    data: Optional[bytes] = None,
+    content_type: Optional[str] = None,
+    timeout: float = 25.0,
+) -> Dict[str, Any]:
+    headers: Dict[str, str] = {
+        "Authorization": f"Bearer {access_token}",
+        "Accept": "application/json",
+    }
+    if content_type:
+        headers["Content-Type"] = content_type
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    with opener(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+        return json.loads(raw) if raw.strip() else {}
+
+
+def _escape_drive_q_value(val: str) -> str:
+    return str(val).replace("\\", "\\\\").replace("'", "\\'")
+
+
+def _build_drive_launcher_filename(notebook_name: str, scope_key: str, target_id: str) -> str:
+    stem = re.sub(r"[^a-zA-Z0-9_.-]+", "_", Path(notebook_name or "notebook.ipynb").stem).strip("_") or "notebook"
+    safe_scope = re.sub(r"[^a-zA-Z0-9_.-]+", "_", str(scope_key or "channel")).strip("_") or "channel"
+    safe_target = re.sub(r"[^a-zA-Z0-9_.-]+", "_", str(target_id or "run")).strip("_") or "run"
+    return f"{stem}__{safe_scope}__{safe_target}.ipynb"
+
+
+def _ensure_drive_launchers_folder(
+    opener: Callable[..., Any],
+    access_token: str,
+    *,
+    folder_name: str,
+    cache_key: Tuple[str, str, str, str],
+    drive_api_base: str,
+    force_refresh: bool = False,
+) -> str:
+    with _DRIVE_FOLDER_LOCK:
+        if not force_refresh and cache_key in _DRIVE_FOLDER_CACHE:
+            return _DRIVE_FOLDER_CACHE[cache_key]
+
+    esc_folder = _escape_drive_q_value(folder_name)
+    q = (
+        f"name = '{esc_folder}' and mimeType = 'application/vnd.google-apps.folder' "
+        "and 'root' in parents and trashed = false"
+    )
+    list_url = (
+        f"{drive_api_base}/files?"
+        f"q={urllib.parse.quote(q, safe='')}&fields=files(id,name)&orderBy=modifiedTime%20desc&pageSize=5"
+    )
+    listed = _drive_json_request(opener, "GET", list_url, access_token)
+    files = listed.get("files") if isinstance(listed.get("files"), list) else []
+    folder_id = ""
+    for item in files:
+        if isinstance(item, Mapping) and str(item.get("id") or "").strip():
+            folder_id = str(item["id"]).strip()
+            break
+
+    if not folder_id:
+        create_meta = json.dumps(
+            {
+                "name": folder_name,
+                "mimeType": "application/vnd.google-apps.folder",
+                "parents": ["root"],
+            }
+        ).encode("utf-8")
+        created = _drive_json_request(
+            opener,
+            "POST",
+            f"{drive_api_base}/files?fields=id,name",
+            access_token,
+            data=create_meta,
+            content_type="application/json; charset=UTF-8",
+        )
+        folder_id = str(created.get("id") or "").strip()
+        if not folder_id:
+            raise FilmsError(
+                "DRIVE_NOTEBOOK_SYNC_FAILED",
+                f"Google Drive did not return a folder ID when creating '{folder_name}'.",
+                status_code=502,
+            )
+
+    with _DRIVE_FOLDER_LOCK:
+        _DRIVE_FOLDER_CACHE[cache_key] = folder_id
+    return folder_id
+
+
+def sync_notebook_shell_to_drive(
+    nb_bytes: bytes,
+    *,
+    drive_filename: str,
+    folder_name: str = DRIVE_COLAB_LAUNCHERS_FOLDER_NAME,
+    config: Optional[Mapping[str, Any]] = None,
+    env: Optional[Mapping[str, str]] = None,
+    http_opener: Optional[Callable[..., Any]] = None,
+    drive_api_base: Optional[str] = None,
+    drive_upload_api_base: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Uploads ONLY the lightweight (~116 KiB) parameter-stamped `.ipynb` launcher shell to
+    `My Drive/<folder_name>/<drive_filename>` with native `application/vnd.google.colaboratory`
+    MIME type and returns a real `https://colab.research.google.com/drive/<file_id>` URL.
+
+    Idempotently replaces the existing file when re-launching the same episode/job/worker
+    while giving distinct runs separate Drive file IDs so concurrent Colab tabs never collide
+    on auto-save. Fails fast on missing/expired Drive write auth or upload errors (zero silent
+    fallback to `#create=true`).
+    """
+    if not nb_bytes:
+        raise FilmsError("NOTEBOOK_EMPTY", "Refusing to sync empty notebook bytes to Google Drive.", status_code=500)
+    clean_name = Path(str(drive_filename or "").strip()).name
+    if not clean_name or not clean_name.endswith(".ipynb"):
+        raise FilmsValidationError("INVALID_NOTEBOOK_NAME", f"Invalid Drive notebook filename '{drive_filename}'.")
+
+    opener = http_opener or urllib.request.urlopen
+    eff = env if env is not None else os.environ
+    api_base = str(drive_api_base or eff.get("PLATODOOM_FILMS_DRIVE_API_BASE") or DRIVE_API_BASE).rstrip("/")
+    upload_base = str(
+        drive_upload_api_base or eff.get("PLATODOOM_FILMS_DRIVE_UPLOAD_API_BASE") or DRIVE_UPLOAD_API_BASE
+    ).rstrip("/")
+
+    access_token, token_source, account_email, tok_path, was_refreshed = _resolve_drive_write_access_token(
+        config=config,
+        env=env,
+        http_opener=opener,
+        force_refresh=False,
+    )
+
+    def _upload_with_token(tok: str, src: str, acct: Optional[str], *, force_folder_lookup: bool = False) -> Dict[str, Any]:
+        cache_key = (src, str(acct or ""), api_base, folder_name)
+        folder_id = _ensure_drive_launchers_folder(
+            opener,
+            tok,
+            folder_name=folder_name,
+            cache_key=cache_key,
+            drive_api_base=api_base,
+            force_refresh=force_folder_lookup,
+        )
+
+        esc_name = _escape_drive_q_value(clean_name)
+        esc_parent = _escape_drive_q_value(folder_id)
+        q = f"name = '{esc_name}' and '{esc_parent}' in parents and trashed = false"
+        fields = "id,name,size,mimeType,modifiedTime,webViewLink"
+        search_url = (
+            f"{api_base}/files?q={urllib.parse.quote(q, safe='')}"
+            f"&fields={urllib.parse.quote(f'files({fields})', safe='(),')}"
+            "&orderBy=modifiedTime%20desc&pageSize=5"
+        )
+        found = _drive_json_request(opener, "GET", search_url, tok)
+        existing_files = found.get("files") if isinstance(found.get("files"), list) else []
+        existing_id = ""
+        for item in existing_files:
+            if isinstance(item, Mapping) and str(item.get("id") or "").strip():
+                existing_id = str(item["id"]).strip()
+                break
+
+        if existing_id:
+            patch_url = (
+                f"{upload_base}/files/{urllib.parse.quote(existing_id, safe='')}"
+                f"?uploadType=media&fields={urllib.parse.quote(fields, safe='(),')}"
+            )
+            uploaded = _drive_json_request(
+                opener,
+                "PATCH",
+                patch_url,
+                tok,
+                data=nb_bytes,
+                content_type="application/ipynb+json",
+                timeout=30.0,
+            )
+            mode = "replace"
+        else:
+            boundary = f"platodoom_colab_nb_{secrets.token_hex(12)}"
+            meta_bytes = json.dumps(
+                {
+                    "name": clean_name,
+                    "parents": [folder_id],
+                    "mimeType": DRIVE_NOTEBOOK_MIME_TYPE,
+                }
+            ).encode("utf-8")
+            body = (
+                f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".encode("utf-8")
+                + meta_bytes
+                + f"\r\n--{boundary}\r\nContent-Type: application/ipynb+json\r\n\r\n".encode("utf-8")
+                + nb_bytes
+                + f"\r\n--{boundary}--\r\n".encode("utf-8")
+            )
+            create_url = (
+                f"{upload_base}/files?uploadType=multipart&fields={urllib.parse.quote(fields, safe='(),')}"
+            )
+            uploaded = _drive_json_request(
+                opener,
+                "POST",
+                create_url,
+                tok,
+                data=body,
+                content_type=f"multipart/related; boundary={boundary}",
+                timeout=30.0,
+            )
+            mode = "create"
+
+        file_id = str(uploaded.get("id") or "").strip()
+        if not file_id:
+            raise FilmsError(
+                "DRIVE_NOTEBOOK_SYNC_FAILED",
+                f"Google Drive upload for '{clean_name}' did not return a file ID.",
+                status_code=502,
+            )
+        try:
+            reported_size = int(uploaded.get("size") or len(nb_bytes))
+        except (TypeError, ValueError):
+            reported_size = len(nb_bytes)
+        if reported_size <= 0:
+            raise FilmsError(
+                "DRIVE_NOTEBOOK_SYNC_FAILED",
+                f"Google Drive reported 0 bytes after uploading '{clean_name}'.",
+                status_code=502,
+            )
+
+        return {
+            "file_id": file_id,
+            "name": str(uploaded.get("name") or clean_name),
+            "folder_id": folder_id,
+            "folder_name": folder_name,
+            "size_bytes": reported_size,
+            "mime_type": str(uploaded.get("mimeType") or DRIVE_NOTEBOOK_MIME_TYPE),
+            "modified_time": str(uploaded.get("modifiedTime") or ""),
+            "web_view_link": str(uploaded.get("webViewLink") or f"https://drive.google.com/file/d/{file_id}/view"),
+            "colab_url": f"https://colab.research.google.com/drive/{file_id}",
+            "mode": mode,
+            "token_source": src,
+            "account": acct,
+        }
+
+    force_folder_lookup = False
+    for attempt in range(2):
+        try:
+            return _upload_with_token(
+                access_token,
+                token_source,
+                account_email,
+                force_folder_lookup=force_folder_lookup,
+            )
+        except urllib.error.HTTPError as http_err:
+            err_body = ""
+            try:
+                err_body = http_err.read().decode("utf-8", errors="replace")
+            except Exception:
+                err_body = str(http_err)
+            finally:
+                try:
+                    http_err.close()
+                except Exception:
+                    pass
+
+            if http_err.code == 401 and attempt == 0 and not was_refreshed:
+                access_token, token_source, account_email, tok_path, was_refreshed = _resolve_drive_write_access_token(
+                    config=config,
+                    env=env,
+                    http_opener=opener,
+                    force_refresh=True,
+                )
+                continue
+
+            if http_err.code == 404 and attempt == 0:
+                with _DRIVE_FOLDER_LOCK:
+                    _DRIVE_FOLDER_CACHE.pop((token_source, str(account_email or ""), api_base, folder_name), None)
+                force_folder_lookup = True
+                continue
+
+            if http_err.code == 401 or (
+                http_err.code == 403
+                and any(
+                    tok in err_body.lower()
+                    for tok in ("insufficientpermissions", "insufficient permission", "autherror", "invalid credentials")
+                )
+            ):
+                _record_drive_token_failure(tok_path, f"HTTP {http_err.code}: {err_body[:160]}")
+                raise FilmsError(
+                    "DRIVE_AUTH_REQUIRED",
+                    "Google Drive rejected notebook upload due to expired or insufficient permissions. "
+                    "Click 'Connect Google Drive for Colab' in Studio to reconnect.",
+                    status_code=401,
+                    details={
+                        "auth_action": "google_drive_connect",
+                        "http_status": int(http_err.code),
+                        "drive_error": err_body[:300],
+                    },
+                ) from http_err
+
+            raise FilmsError(
+                "DRIVE_NOTEBOOK_SYNC_FAILED",
+                f"Failed to sync Colab notebook '{clean_name}' to Google Drive (HTTP {http_err.code}): {err_body[:240]}",
+                status_code=502,
+                details={
+                    "http_status": int(http_err.code),
+                    "drive_error": err_body[:300],
+                },
+            ) from http_err
+        except FilmsError:
+            raise
+        except Exception as exc:
+            raise FilmsError(
+                "DRIVE_NOTEBOOK_SYNC_FAILED",
+                f"Failed to sync Colab notebook '{clean_name}' to Google Drive: {exc}",
+                status_code=502,
+                details={"error": str(exc)},
+            ) from exc
+
+    raise FilmsError(
+        "DRIVE_NOTEBOOK_SYNC_FAILED",
+        f"Failed to sync Colab notebook '{clean_name}' to Google Drive after retry.",
+        status_code=502,
+    )
 
 
 def _resolve_notebook_template_path(
@@ -223,7 +1009,7 @@ def build_configured_episode_notebook_dict(
     refs_root_name: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any], str, str]:
     """
-    Loads the tracked notebook matching `render_profile` (`realism_30step`, `base_30step`, or `turbo_8step`)
+    Loads the tracked notebook matching `render_profile` (`realism_30step` or `turbo_8step`)
     into memory and stamps the exact GCS/episode `@param` values without mutating disk files.
 
     Returns `(notebook_dict, resolved_profile, notebook_filename, template_path_str)`.
@@ -294,24 +1080,7 @@ def build_configured_episode_notebook_dict(
         reroll_int = 0
 
     steps_int = int(resolved_profile.get("steps") or (8 if resolved_profile["profile_id"] == "turbo_8step" else 30))
-    rp_id = str(resolved_profile.get("profile_id") or "").strip().lower()
-    use_realism_lora = (
-        False
-        if rp_id in ("base_30step", "turbo_8step")
-        else bool(resolved_profile.get("use_realism_lora", True))
-    )
-    raw_strength = resolved_profile.get("realism_lora_strength")
-    if not use_realism_lora:
-        realism_strength = 0.0
-    elif raw_strength is not None:
-        realism_strength = float(raw_strength)
-    else:
-        realism_strength = 0.75
-    realism_lit = (
-        "0.0"
-        if realism_strength <= 0.0
-        else (f"{realism_strength:.2f}".rstrip("0").rstrip(".") or "0.0")
-    )
+    realism_strength = float(resolved_profile.get("realism_lora_strength") or 0.75)
 
     replacements: Dict[str, str] = {
         "GCS_BUCKET": json.dumps(bucket),
@@ -321,7 +1090,7 @@ def build_configured_episode_notebook_dict(
         "REROLL_CLIP": str(reroll_int),
         "PRODUCTION_STEPS": str(steps_int),
         "STEPS": str(steps_int),
-        "REALISM_LORA_STRENGTH": realism_lit,
+        "REALISM_LORA_STRENGTH": f"{realism_strength:.2f}".rstrip("0").rstrip(".") if "." in f"{realism_strength:.2f}" else str(realism_strength),
         "DRAFT_RESOLUTION": json.dumps(ar_info["draft_resolution"]),
         "ASPECT_RATIO": json.dumps(ar_info["aspect_ratio"]),
     }
@@ -423,12 +1192,7 @@ def _align_manifest_for_target_profile(
     """
     aligned = copy.deepcopy(dict(manifest))
     aligned["render_profile"] = dict(target_profile)
-    target_rp_id = str(target_profile.get("profile_id") or "").strip().lower()
-    use_realism = (
-        False
-        if target_rp_id in ("base_30step", "turbo_8step")
-        else bool(target_profile.get("use_realism_lora", True))
-    )
+    use_realism = bool(target_profile.get("use_realism_lora", True))
     clips = aligned.get("clips")
     if isinstance(clips, list):
         for clip in clips:
@@ -470,14 +1234,19 @@ def stage_episode_colab_notebook(
     render_profile: Any = None,
     reroll_clip: int = 0,
     publish_first: bool = True,
+    sync_to_drive: bool = False,
+    drive_sync_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+    config: Optional[Mapping[str, Any]] = None,
     repo_dir: Optional[Path | str] = None,
     env: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
     """
     Publishes (if launching from a draft) or verifies an existing GCS episode,
     configures the matching tracked `.ipynb` in memory with `GCS_BUCKET`/`GCS_PROJECT_ID`,
-    writes a `0o600` local `.ipynb` copy + GCS backup object (zero Drive API calls),
-    and idempotently syncs `studio_assets/platodoom_logo.png`.
+    writes a `0o600` local `.ipynb` copy + GCS backup object, idempotently syncs
+    `studio_assets/platodoom_logo.png`, and when `sync_to_drive=True` uploads ONLY the
+    lightweight `.ipynb` launcher shell to Google Drive to return a real
+    `https://colab.research.google.com/drive/<file_id>` URL.
     """
     cid = validate_channel_id(channel_id)
     eff_env = dict(env) if env is not None else store._eff_env()
@@ -625,6 +1394,51 @@ def stage_episode_colab_notebook(
         f"/{urllib.parse.quote(nb_name, safe='')}"
     )
 
+    gcs_nb_uri = str(uploaded_nb.get("gcs_uri") or f"gs://{gcs_bucket}/{gcs_nb_path}")
+    colab_url = ""
+    drive_file_id: Optional[str] = None
+    drive_folder_name: Optional[str] = None
+    drive_notebook_name: Optional[str] = None
+    drive_sync_mode = "skipped"
+
+    if sync_to_drive:
+        drive_filename = _build_drive_launcher_filename(nb_name, cid, ep_id)
+        sync_callable = drive_sync_fn or sync_notebook_shell_to_drive
+        try:
+            drive_res = sync_callable(
+                nb_bytes,
+                drive_filename=drive_filename,
+                config=config,
+                env=eff_env,
+            )
+        except FilmsError as exc:
+            merged_details = dict(exc.details) if isinstance(exc.details, Mapping) else {}
+            merged_details.update(
+                {
+                    "channel_id": cid,
+                    "episode_id": ep_id,
+                    "published": published_now,
+                    "notebook_name": nb_name,
+                    "download_url": download_url,
+                    "local_notebook_path": str(local_nb_path),
+                    "gcs_notebook_uri": gcs_nb_uri,
+                    "episode_folder_link": ep_folder_link,
+                }
+            )
+            raise FilmsError(exc.code, exc.message, status_code=exc.status_code, details=merged_details) from exc
+        colab_url = str((drive_res or {}).get("colab_url") or "").strip()
+        if not colab_url or "#create=true" in colab_url:
+            raise FilmsError(
+                "DRIVE_NOTEBOOK_SYNC_FAILED",
+                f"Drive notebook sync for '{drive_filename}' did not return a valid Colab URL.",
+                status_code=502,
+                details={"download_url": download_url, "episode_id": ep_id, "notebook_name": nb_name},
+            )
+        drive_file_id = str((drive_res or {}).get("file_id") or "").strip() or None
+        drive_folder_name = str((drive_res or {}).get("folder_name") or DRIVE_COLAB_LAUNCHERS_FOLDER_NAME)
+        drive_notebook_name = str((drive_res or {}).get("name") or drive_filename)
+        drive_sync_mode = str((drive_res or {}).get("mode") or "create")
+
     return {
         "ok": True,
         "storage_backend": "gcs",
@@ -640,8 +1454,12 @@ def stage_episode_colab_notebook(
         "backing_notebook": resolved_profile["backing_notebook"],
         "template_path": template_path,
         "gcs_notebook_object_path": gcs_nb_path,
-        "gcs_notebook_uri": str(uploaded_nb.get("gcs_uri") or f"gs://{gcs_bucket}/{gcs_nb_path}"),
-        "colab_url": COLAB_CREATE_UPLOAD_URL,
+        "gcs_notebook_uri": gcs_nb_uri,
+        "colab_url": colab_url,
+        "drive_file_id": drive_file_id,
+        "drive_folder_name": drive_folder_name,
+        "drive_notebook_name": drive_notebook_name,
+        "drive_sync_mode": drive_sync_mode,
         "download_url": download_url,
         "web_view_link": store.gcs_console_object_url(gcs_nb_path),
         "episode_folder_link": ep_folder_link,
@@ -797,14 +1615,19 @@ def stage_swap_colab_notebook(
     precision: str = "auto",
     hero_steps_override: int = 0,
     publish_first: bool = True,
+    sync_to_drive: bool = False,
+    drive_sync_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+    config: Optional[Mapping[str, Any]] = None,
     repo_dir: Optional[Path | str] = None,
     env: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
     """
     Publishes or verifies a GCS Character Swap job (`channels/<cid>/jobs/<job_id>/swap_job.json`),
     stamps `MiniMax_H3_Character_Swap.ipynb` with `GCS_BUCKET`/`GCS_PROJECT_ID`/`JOB_ID`,
-    writes a `0o600` local `.ipynb` + GCS channel copy (zero Drive API calls), and syncs the
-    canonical `studio_assets/platodoom_logo.png`.
+    writes a `0o600` local `.ipynb` + GCS channel copy, syncs the canonical
+    `studio_assets/platodoom_logo.png`, and when `sync_to_drive=True` uploads ONLY the
+    lightweight `.ipynb` launcher shell to Google Drive to return a real
+    `https://colab.research.google.com/drive/<file_id>` URL.
     """
     cid = validate_channel_id(channel_id)
     eff_env = dict(env) if env is not None else store._eff_env()
@@ -922,6 +1745,52 @@ def stage_swap_colab_notebook(
         f"/{urllib.parse.quote(nb_name, safe='')}"
     )
 
+    gcs_nb_uri = str(uploaded_nb.get("gcs_uri") or f"gs://{gcs_bucket}/{gcs_nb_path}")
+    colab_url = ""
+    drive_file_id: Optional[str] = None
+    drive_folder_name: Optional[str] = None
+    drive_notebook_name: Optional[str] = None
+    drive_sync_mode = "skipped"
+
+    if sync_to_drive:
+        drive_filename = _build_drive_launcher_filename(nb_name, cid, jid)
+        sync_callable = drive_sync_fn or sync_notebook_shell_to_drive
+        try:
+            drive_res = sync_callable(
+                nb_bytes,
+                drive_filename=drive_filename,
+                config=config,
+                env=eff_env,
+            )
+        except FilmsError as exc:
+            merged_details = dict(exc.details) if isinstance(exc.details, Mapping) else {}
+            merged_details.update(
+                {
+                    "channel_id": cid,
+                    "job_id": jid,
+                    "episode_id": jid,
+                    "published": published_now,
+                    "notebook_name": nb_name,
+                    "download_url": download_url,
+                    "local_notebook_path": str(local_nb_path),
+                    "gcs_notebook_uri": gcs_nb_uri,
+                    "job_folder_link": job_folder_link,
+                }
+            )
+            raise FilmsError(exc.code, exc.message, status_code=exc.status_code, details=merged_details) from exc
+        colab_url = str((drive_res or {}).get("colab_url") or "").strip()
+        if not colab_url or "#create=true" in colab_url:
+            raise FilmsError(
+                "DRIVE_NOTEBOOK_SYNC_FAILED",
+                f"Drive notebook sync for '{drive_filename}' did not return a valid Colab URL.",
+                status_code=502,
+                details={"download_url": download_url, "job_id": jid, "notebook_name": nb_name},
+            )
+        drive_file_id = str((drive_res or {}).get("file_id") or "").strip() or None
+        drive_folder_name = str((drive_res or {}).get("folder_name") or DRIVE_COLAB_LAUNCHERS_FOLDER_NAME)
+        drive_notebook_name = str((drive_res or {}).get("name") or drive_filename)
+        drive_sync_mode = str((drive_res or {}).get("mode") or "create")
+
     return {
         "ok": True,
         "storage_backend": "gcs",
@@ -939,8 +1808,12 @@ def stage_swap_colab_notebook(
         "backing_notebook": resolved_profile["backing_notebook"],
         "template_path": template_path,
         "gcs_notebook_object_path": gcs_nb_path,
-        "gcs_notebook_uri": str(uploaded_nb.get("gcs_uri") or f"gs://{gcs_bucket}/{gcs_nb_path}"),
-        "colab_url": COLAB_CREATE_UPLOAD_URL,
+        "gcs_notebook_uri": gcs_nb_uri,
+        "colab_url": colab_url,
+        "drive_file_id": drive_file_id,
+        "drive_folder_name": drive_folder_name,
+        "drive_notebook_name": drive_notebook_name,
+        "drive_sync_mode": drive_sync_mode,
         "download_url": download_url,
         "web_view_link": store.gcs_console_object_url(gcs_nb_path),
         "job_folder_link": job_folder_link,
@@ -1367,15 +2240,19 @@ def launch_episode_on_colab(
     reroll_clip: int = 0,
     publish_first: bool = True,
     headless: bool = False,
+    config: Optional[Mapping[str, Any]] = None,
     repo_dir: Optional[Path | str] = None,
     env: Optional[Mapping[str, str]] = None,
     worker_fn: Optional[Callable[..., None]] = None,
+    drive_sync_fn: Optional[Callable[..., Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
-    Stages the configured Colab notebook in GCS + local `0o600` cache (zero Drive API calls) and either:
-      - `mode="open_tab"`: returns `colab_url` + 1-click `.ipynb` `download_url` for immediate browser tab opening, or
-      - `mode="autorun"`: pre-flights Selenium/Brave/auth, cancels any prior worker,
-        and launches the per-run cancelable Colab Auto-Run background worker.
+    Stages the configured Colab notebook in GCS + local `0o600` cache and either:
+      - `mode="open_tab"`: syncs ONLY the lightweight `.ipynb` shell to Google Drive
+        (`PLATODOOM_COLAB_LAUNCHERS/`) and returns the real `colab.research.google.com/drive/<id>`
+        URL + 1-click `.ipynb` `download_url`, or
+      - `mode="autorun"`: pre-flights Selenium/Brave/auth (zero Drive API calls), cancels any
+        prior worker, and launches the per-run cancelable Colab Auto-Run background worker.
     """
     global _ACTIVE_CANCEL_EVENT, _ACTIVE_WORKER_THREAD
 
@@ -1399,6 +2276,9 @@ def launch_episode_on_colab(
         render_profile=render_profile,
         reroll_clip=reroll_clip,
         publish_first=publish_first,
+        sync_to_drive=(eff_mode == "open_tab"),
+        drive_sync_fn=drive_sync_fn,
+        config=config,
         repo_dir=repo_dir,
         env=env,
     )
@@ -1432,7 +2312,7 @@ def launch_episode_on_colab(
                         "cell_total": 0,
                         "kernel_state": "",
                         "message": (
-                            f"Staged {staged['notebook_name']} ({rp_label}) for {staged['episode_id']}. "
+                            f"Synced {staged['notebook_name']} ({rp_label}) for {staged['episode_id']} to Google Drive. "
                             "Opened in Colab — click Runtime -> Run all."
                         ),
                         "error": None,
@@ -1447,6 +2327,7 @@ def launch_episode_on_colab(
             "mode": "open_tab",
             "staged": staged,
             "colab_url": staged["colab_url"],
+            "drive_file_id": staged.get("drive_file_id"),
             "download_url": staged.get("download_url", ""),
             "episode_id": staged["episode_id"],
             "notebook_name": staged["notebook_name"],
@@ -1527,16 +2408,19 @@ def launch_swap_on_colab(
     hero_steps_override: int = 0,
     publish_first: bool = True,
     headless: bool = False,
+    config: Optional[Mapping[str, Any]] = None,
     repo_dir: Optional[Path | str] = None,
     env: Optional[Mapping[str, str]] = None,
     worker_fn: Optional[Callable[..., None]] = None,
+    drive_sync_fn: Optional[Callable[..., Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
-    Stages `MiniMax_H3_Character_Swap.ipynb` via GCS + local `0o600` cache (zero Drive API calls)
-    and either:
-      - `mode="open_tab"`: returns `colab_url` + 1-click `.ipynb` `download_url` for immediate browser tab opening, or
-      - `mode="autorun"`: pre-flights Selenium/Brave/auth, cancels any prior worker,
-        and launches the per-run cancelable Colab Auto-Run background worker (5400s ceiling).
+    Stages `MiniMax_H3_Character_Swap.ipynb` via GCS + local `0o600` cache and either:
+      - `mode="open_tab"`: syncs ONLY the lightweight `.ipynb` shell to Google Drive
+        (`PLATODOOM_COLAB_LAUNCHERS/`) and returns the real `colab.research.google.com/drive/<id>`
+        URL + 1-click `.ipynb` `download_url`, or
+      - `mode="autorun"`: pre-flights Selenium/Brave/auth (zero Drive API calls), cancels any
+        prior worker, and launches the per-run cancelable Colab Auto-Run background worker (5400s ceiling).
     """
     global _ACTIVE_CANCEL_EVENT, _ACTIVE_WORKER_THREAD
 
@@ -1560,6 +2444,9 @@ def launch_swap_on_colab(
         precision=precision,
         hero_steps_override=hero_steps_override,
         publish_first=publish_first,
+        sync_to_drive=(eff_mode == "open_tab"),
+        drive_sync_fn=drive_sync_fn,
+        config=config,
         repo_dir=repo_dir,
         env=env,
     )
@@ -1595,7 +2482,7 @@ def launch_swap_on_colab(
                         "cell_total": 0,
                         "kernel_state": "",
                         "message": (
-                            f"Staged {staged['notebook_name']} ({exec_tag}) for {staged['job_id']}. "
+                            f"Synced {staged['notebook_name']} ({exec_tag}) for {staged['job_id']} to Google Drive. "
                             "Opened in Colab — click Runtime -> Run all."
                         ),
                         "error": None,
@@ -1611,6 +2498,7 @@ def launch_swap_on_colab(
             "channel_kind": CHANNEL_KIND_CHARACTER_SWAP,
             "staged": staged,
             "colab_url": staged["colab_url"],
+            "drive_file_id": staged.get("drive_file_id"),
             "download_url": staged.get("download_url", ""),
             "job_id": staged["job_id"],
             "episode_id": staged["job_id"],
@@ -2145,6 +3033,8 @@ def stage_batch_colab_notebook(
     session_soft_limit_sec: Optional[int] = None,
     nvme_min_free_gb: Optional[float] = None,
     precision: str = "bf16",
+    sync_to_drive: bool = False,
+    drive_sync_fn: Optional[Callable[..., Dict[str, Any]]] = None,
     config: Optional[Mapping[str, Any]] = None,
     repo_dir: Optional[Path | str] = None,
     env: Optional[Mapping[str, str]] = None,
@@ -2236,6 +3126,49 @@ def stage_batch_colab_notebook(
         else CHARACTER_SWAP_BATCH_BACKING_NOTEBOOK
     )
 
+    gcs_nb_uri = str(uploaded_nb.get("gcs_uri") or f"gs://{gcs_bucket}/{gcs_nb_path}")
+    colab_url = ""
+    drive_file_id: Optional[str] = None
+    drive_folder_name: Optional[str] = None
+    drive_notebook_name: Optional[str] = None
+    drive_sync_mode = "skipped"
+
+    if sync_to_drive:
+        drive_filename = _build_drive_launcher_filename(nb_name, qkind, wid)
+        sync_callable = drive_sync_fn or sync_notebook_shell_to_drive
+        try:
+            drive_res = sync_callable(
+                nb_bytes,
+                drive_filename=drive_filename,
+                config=config,
+                env=eff_env,
+            )
+        except FilmsError as exc:
+            merged_details = dict(exc.details) if isinstance(exc.details, Mapping) else {}
+            merged_details.update(
+                {
+                    "queue_kind": qkind,
+                    "worker_id": wid,
+                    "notebook_name": nb_name,
+                    "download_url": download_url,
+                    "local_notebook_path": str(local_nb_path),
+                    "gcs_notebook_uri": gcs_nb_uri,
+                }
+            )
+            raise FilmsError(exc.code, exc.message, status_code=exc.status_code, details=merged_details) from exc
+        colab_url = str((drive_res or {}).get("colab_url") or "").strip()
+        if not colab_url or "#create=true" in colab_url:
+            raise FilmsError(
+                "DRIVE_NOTEBOOK_SYNC_FAILED",
+                f"Drive notebook sync for '{drive_filename}' did not return a valid Colab URL.",
+                status_code=502,
+                details={"download_url": download_url, "queue_kind": qkind, "worker_id": wid, "notebook_name": nb_name},
+            )
+        drive_file_id = str((drive_res or {}).get("file_id") or "").strip() or None
+        drive_folder_name = str((drive_res or {}).get("folder_name") or DRIVE_COLAB_LAUNCHERS_FOLDER_NAME)
+        drive_notebook_name = str((drive_res or {}).get("name") or drive_filename)
+        drive_sync_mode = str((drive_res or {}).get("mode") or "create")
+
     return {
         "ok": True,
         "storage_backend": "gcs",
@@ -2254,8 +3187,12 @@ def stage_batch_colab_notebook(
         "template_path": template_path,
         "local_notebook_path": str(local_nb_path),
         "gcs_notebook_object_path": gcs_nb_path,
-        "gcs_notebook_uri": str(uploaded_nb.get("gcs_uri") or f"gs://{gcs_bucket}/{gcs_nb_path}"),
-        "colab_url": COLAB_CREATE_UPLOAD_URL,
+        "gcs_notebook_uri": gcs_nb_uri,
+        "colab_url": colab_url,
+        "drive_file_id": drive_file_id,
+        "drive_folder_name": drive_folder_name,
+        "drive_notebook_name": drive_notebook_name,
+        "drive_sync_mode": drive_sync_mode,
         "download_url": download_url,
         "web_view_link": store.gcs_console_object_url(gcs_nb_path),
         "watermark_logo_synced": watermark_logo_synced,
@@ -2313,7 +3250,7 @@ def run_selenium_colab_batch_worker(
     observed_receipt: Optional[Dict[str, Any]] = None
     receipt_first_seen_mono: Optional[float] = None
     last_output_tail = ""
-    last_colab_url = str(staged.get("colab_url") or COLAB_CREATE_UPLOAD_URL)
+    last_colab_url = str(staged.get("colab_url") or "")
     final_state = "failed"
 
     def _emit_state(**fields: Any) -> None:
@@ -2824,6 +3761,7 @@ def launch_conditional_batch_on_colab(
     repo_dir: Optional[Path | str] = None,
     env: Optional[Mapping[str, str]] = None,
     worker_fn: Optional[Callable[..., Any]] = None,
+    drive_sync_fn: Optional[Callable[..., Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
     Smart Conditional Batch Launcher for `platodoom films` ("Open Batch in Colab ↗" / "Auto-Run Batch ▶").
@@ -2907,6 +3845,8 @@ def launch_conditional_batch_on_colab(
             store,
             qk,
             preload_turbo_lora=preload_turbo,
+            sync_to_drive=(eff_mode == "open_tab"),
+            drive_sync_fn=drive_sync_fn,
             config=config,
             repo_dir=repo_dir,
             env=eff_env,
@@ -2937,8 +3877,8 @@ def launch_conditional_batch_on_colab(
                             "download_url": st_item["download_url"],
                             "preload_turbo_lora": st_item["preload_turbo_lora"],
                             "message": (
-                                f"Staged {st_item['notebook_name']} for '{qk}' queue. "
-                                "Opened in Colab — upload .ipynb and click Runtime -> Run all."
+                                f"Synced {st_item['notebook_name']} for '{qk}' queue to Google Drive. "
+                                "Opened in Colab — click Runtime -> Run all."
                             ),
                             "error": None,
                             "error_code": None,
@@ -2959,7 +3899,7 @@ def launch_conditional_batch_on_colab(
             "colab_url": staged_list[0]["colab_url"],
             "download_url": staged_list[0]["download_url"],
             "demand": demand,
-            "message": f"Staged {nb_names} for non-empty queue(s): {', '.join(launched_kinds)}.",
+            "message": f"Synced {nb_names} to Google Drive for non-empty queue(s): {', '.join(launched_kinds)}.",
             "batch_autorun": get_batch_colab_autorun_status(),
         }
 
