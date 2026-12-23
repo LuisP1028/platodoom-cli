@@ -829,7 +829,6 @@ class TestFS015NativeVLLMAndLlamaCppArgv(unittest.TestCase):
                         gpu_tier="A100-80GB",
                         precision="BF16",
                         catalog_payload=self.cat,
-                        health_timeout_sec=10.0,
                     )
                 self.assertEqual(len(spawn_argvs), 2)
                 self.assertNotIn("--max-model-len", spawn_argvs[0])
@@ -879,7 +878,6 @@ class TestFS015NativeVLLMAndLlamaCppArgv(unittest.TestCase):
                         compute_capability=(7, 5),
                         gpu_tier="T4",
                         catalog_payload=self.cat,
-                        health_timeout_sec=5.0,
                     )
             self.assertEqual(spawn_count["n"], 1)
 
@@ -977,7 +975,6 @@ class TestFS015NativeVLLMAndLlamaCppArgv(unittest.TestCase):
                         checkpoint_target=str(gguf),
                         port=port,
                         precision="Q4_K_M",
-                        health_timeout_sec=10.0,
                     )
                 self.assertEqual(slot.engine, "llama.cpp")
                 self.assertEqual(slot.active_context_length, 49152)

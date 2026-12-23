@@ -885,7 +885,7 @@ def probe_colab_qwen_endpoint(
     timeout_sec: float = 5.0,
     verify_inference: bool = False,
     verify_vision_inference: bool = False,
-    inference_timeout_sec: float = 15.0,
+    inference_timeout_sec: Optional[float] = None,
     expected_model: Optional[str] = None,
     bearer_token: Optional[str] = None,
     dns_retry_window_sec: float = 0.0,
@@ -954,9 +954,9 @@ def probe_colab_qwen_endpoint(
                 live_placement = str(_md.get("memory_placement") or live_placement).strip().lower()
                 if live_engine:
                     break
-    eff_inf_timeout = float(inference_timeout_sec)
-    if live_engine == "llama.cpp" or live_placement == "hybrid_gpu_cpu_offload":
-        eff_inf_timeout = max(eff_inf_timeout, 60.0)
+    eff_inf_timeout: Optional[float] = (
+        max(2.0, float(inference_timeout_sec)) if inference_timeout_sec is not None else None
+    )
     warmup_payload = {
         "model": target_model,
         "messages": [{"role": "user", "content": "Reply with OK."}],
@@ -978,7 +978,7 @@ def probe_colab_qwen_endpoint(
     )
     t0 = time.perf_counter()
     try:
-        with urllib.request.urlopen(req, timeout=max(2.0, eff_inf_timeout)) as resp:
+        with urllib.request.urlopen(req, timeout=eff_inf_timeout) as resp:
             inf_latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             if resp.status != 200:
                 return {
@@ -2955,8 +2955,8 @@ def _build_cell6_verification_code(
     env_bootstrap: str,
     c6_warmup_marker: str = "# FS-015 dual-engine readiness verification\n",
 ) -> str:
-    """Builds Cell 6 readiness verification (`/health` + `/v1/models` + `/v1/chat/completions`, hybrid timeout & active unassign)."""
-    body = """# Cell 6: End-to-End Verification (/health + /v1/models + /v1/chat/completions, Hybrid Timeout & Tunnel DNS Retry)
+    """Builds Cell 6 readiness verification (`/health` + `/v1/models` + `/v1/chat/completions`, zero chat kill timers, tunnel gateway loopback fallback & active unassign)."""
+    body = """# Cell 6: End-to-End Verification (/health + /v1/models + /v1/chat/completions, Zero Chat Kill Timers & Tunnel DNS/Gateway Fallback)
 import concurrent.futures
 import os
 import socket
@@ -2969,7 +2969,12 @@ def _c6_fail(reason: str) -> None:
         fn("cell6", reason)
     raise RuntimeError(f"[cell6] {reason}")
 
-base = str(globals().get("public_url") or os.environ.get("PLATODOOM_ENDPOINT_URL") or os.environ.get("SANDCASTLE_VLLM_URL") or "http://127.0.0.1:8000/v1").rstrip("/")
+loopback_base = str(os.environ.get("PLATODOOM_CELL6_LOOPBACK_URL") or "http://127.0.0.1:8000/v1").rstrip("/")
+if not loopback_base.endswith("/v1"):
+    loopback_base = f"{loopback_base}/v1"
+loopback_origin = loopback_base[:-3] if loopback_base.endswith("/v1") else loopback_base
+
+base = str(globals().get("public_url") or os.environ.get("PLATODOOM_ENDPOINT_URL") or os.environ.get("SANDCASTLE_VLLM_URL") or loopback_base).rstrip("/")
 if not base.endswith("/v1"):
     base = f"{base}/v1"
 api_key = (
@@ -3025,6 +3030,57 @@ def _make_probe_png_data_url() -> str:
     png = sig + _chunk(b"IHDR", _st.pack("!IIBBBBB", w, h, 8, 2, 0, 0, 0)) + _chunk(b"IDAT", _zl.compress(raw)) + _chunk(b"IEND", b"")
     return "data:image/png;base64," + _b64.b64encode(png).decode("ascii")
 
+def _is_tunnel_gateway_timeout_response(resp) -> bool:
+    code = int(getattr(resp, "status_code", 0) or 0)
+    if code == 524:
+        return True
+    if code == 503:
+        try:
+            body_txt = str(resp.text or "")
+        except Exception:
+            body_txt = ""
+        if "ERR_NGROK_3004" in body_txt:
+            return True
+    return False
+
+def _post_chat_readiness(target_base: str, payload: dict):
+    is_public_target = (
+        target_base.rstrip("/") != loopback_base.rstrip("/")
+        and "127.0.0.1" not in target_base
+        and "localhost" not in target_base
+    )
+    if os.environ.get("PLATODOOM_CELL6_FORCE_PUBLIC_TARGET") == "1" and target_base.rstrip("/") != loopback_base.rstrip("/"):
+        is_public_target = True
+    resp = requests.post(
+        f"{target_base}/chat/completions",
+        headers=headers,
+        json=payload,
+        timeout=(10, None),
+    )
+    if resp.status_code == 401:
+        raise RuntimeError(f"HTTP 401 Unauthorized probing {target_base}/chat/completions")
+    if is_public_target and _is_tunnel_gateway_timeout_response(resp):
+        try:
+            r_local_health = requests.get(f"{loopback_origin}/health", headers=headers, timeout=10)
+            local_ok = int(r_local_health.status_code) == 200
+        except Exception:
+            local_ok = False
+        if local_ok:
+            print(
+                f"External tunnel gateway returned HTTP {resp.status_code} while local {loopback_origin}/health is 200 OK; "
+                f"completing readiness chat probe directly against {loopback_base}/chat/completions..."
+            )
+            resp = requests.post(
+                f"{loopback_base}/chat/completions",
+                headers=headers,
+                json=payload,
+                timeout=(10, None),
+            )
+            if resp.status_code == 401:
+                raise RuntimeError(f"HTTP 401 Unauthorized probing {loopback_base}/chat/completions")
+    resp.raise_for_status()
+    return resp
+
 def _probe_base_once(target_base: str) -> dict:
     import json as _c6_json
     origin = target_base[:-3] if target_base.endswith("/v1") else target_base
@@ -3033,7 +3089,6 @@ def _probe_base_once(target_base: str) -> dict:
     health_data = r_health.json() or {}
     active_engine = str(health_data.get("engine") or globals().get("ACTIVE_ENGINE") or "vllm")
     active_placement = str(health_data.get("memory_placement") or globals().get("MEMORY_PLACEMENT") or "gpu_resident")
-    chat_timeout = 300 if (active_engine == "llama.cpp" or active_placement == "hybrid_gpu_cpu_offload") else 180
 
     r_mod = requests.get(f"{target_base}/models", headers=headers, timeout=10)
     if r_mod.status_code == 401:
@@ -3059,28 +3114,22 @@ def _probe_base_once(target_base: str) -> dict:
     active_vision = bool(vision_by_id.get(expected_model, any(vision_by_id.values())))
     if want_vision and not active_vision:
         raise RuntimeError(f"Vision mode was explicitly requested, but {target_base}/models reports vision={vision_by_id}")
-    r_chat = requests.post(
-        f"{target_base}/chat/completions",
-        headers=headers,
-        json={
+    r_chat = _post_chat_readiness(
+        target_base,
+        {
             "model": expected_model,
             "messages": [{"role": "user", "content": "Reply with OK."}],
             "temperature": 0.0,
             "max_tokens": 16,
             "chat_template_kwargs": {"enable_thinking": False},
         },
-        timeout=chat_timeout,
     )
-    if r_chat.status_code == 401:
-        raise RuntimeError(f"HTTP 401 Unauthorized probing {target_base}/chat/completions")
-    r_chat.raise_for_status()
     content = r_chat.json()["choices"][0]["message"].get("content", "")
     vision_sample = None
     if active_vision:
-        r_vis = requests.post(
-            f"{target_base}/chat/completions",
-            headers=headers,
-            json={
+        r_vis = _post_chat_readiness(
+            target_base,
+            {
                 "model": expected_model,
                 "messages": [
                     {
@@ -3095,9 +3144,7 @@ def _probe_base_once(target_base: str) -> dict:
                 "max_tokens": 16,
                 "chat_template_kwargs": {"enable_thinking": False},
             },
-            timeout=chat_timeout,
         )
-        r_vis.raise_for_status()
         vision_sample = str(r_vis.json()["choices"][0]["message"].get("content", ""))[:80]
     return {
         "ok": True,
@@ -3131,8 +3178,8 @@ try:
                     break
                 raise
         if verified_info is None and last_dns_exc is not None and "127.0.0.1" not in base and "localhost" not in base:
-            print(f"Tunnel hostname DNS still propagating ({last_dns_exc}); verifying loopback http://127.0.0.1:8000/v1...")
-            verified_info = _probe_base_once("http://127.0.0.1:8000/v1")
+            print(f"Tunnel hostname DNS still propagating ({last_dns_exc}); verifying loopback {loopback_base}...")
+            verified_info = _probe_base_once(loopback_base)
         dt = time.perf_counter() - t0
         print(f"Headless readiness verified in {dt:.2f}s: {verified_info}")
     else:
@@ -3705,11 +3752,13 @@ def _build_headless_drive_notebook_bytes(
     gguf_file: Optional[str] = None,
     max_model_len: Optional[int] = None,
     catalog_payload: Optional[Mapping[str, Any]] = None,
+    include_local_secrets: bool = True,
 ) -> bytes:
     """
     Constructs the per-directory or interactive session runtime notebook payload
     (`serve_sandcastle_vllm_<dir_slug>.ipynb` or `serve_platodoom_<session_slug>.ipynb`)
     purely in memory across all 8 Colab GPU/TPU hardware tiers (NEVER mutating `notebooks/serve_sandcastle_vllm.ipynb` on disk).
+    When `include_local_secrets=False`, suppresses all local tokens/ADC and forces deterministic `tunnel_provider='ngrok'`.
     """
     nb_file = Path(notebook_path) if notebook_path else SERVE_NOTEBOOK_PATH
     project_root = resolve_project_root(repo_dir)
@@ -3720,7 +3769,7 @@ def _build_headless_drive_notebook_bytes(
     eff_gguf_repo = str(gguf_repo_id or "").strip() or None
     eff_gguf_file = str(gguf_file or "").strip() or None
     eff_max_model_len = int(max_model_len) if (max_model_len is not None and int(max_model_len) > 0) else None
-    eff_gdrive_dir = _resolve_gdrive_models_dir()
+    eff_gdrive_dir = _resolve_gdrive_models_dir() if include_local_secrets else CANONICAL_GDRIVE_MODELS_DIR
     ssot_snap = _get_ssot_catalog_payload(catalog_payload=catalog_payload)
     target_name = (
         f"serve_platodoom_{effective_slug}.ipynb"
@@ -3881,22 +3930,26 @@ def _build_headless_drive_notebook_bytes(
 
     # Only forward local GCP Application Default Credentials when explicitly opted in AND GCS storage is requested.
     adc_b64 = ""
-    _gcs_bucket_active = bool(str(os.environ.get("PLATODOOM_GCS_BUCKET") or "").strip())
-    _forward_adc_opt_in = str(os.environ.get("PLATODOOM_FORWARD_GCLOUD_ADC") or "").strip().lower() in ("1", "true", "yes")
-    if _forward_adc_opt_in and (_gcs_bucket_active or effective_model == "qwen3.8-27b"):
-        adc_path = Path.home() / ".config" / "gcloud" / "application_default_credentials.json"
-        if adc_path.is_file():
-            try:
-                adc_b64 = base64.b64encode(adc_path.read_bytes()).decode("ascii")
-            except Exception:
-                adc_b64 = ""
+    if include_local_secrets:
+        _gcs_bucket_active = bool(str(os.environ.get("PLATODOOM_GCS_BUCKET") or "").strip())
+        _forward_adc_opt_in = str(os.environ.get("PLATODOOM_FORWARD_GCLOUD_ADC") or "").strip().lower() in ("1", "true", "yes")
+        if _forward_adc_opt_in and (_gcs_bucket_active or effective_model == "qwen3.8-27b"):
+            adc_path = Path.home() / ".config" / "gcloud" / "application_default_credentials.json"
+            if adc_path.is_file():
+                try:
+                    adc_b64 = base64.b64encode(adc_path.read_bytes()).decode("ascii")
+                except Exception:
+                    adc_b64 = ""
 
-    effective_bearer = str(
-        bearer_token
-        or os.environ.get("PLATODOOM_TUNNEL_TOKEN")
-        or os.environ.get("SANDCASTLE_VLLM_API_KEY")
-        or ""
-    ).strip()
+    if include_local_secrets:
+        effective_bearer = str(
+            bearer_token
+            or os.environ.get("PLATODOOM_TUNNEL_TOKEN")
+            or os.environ.get("SANDCASTLE_VLLM_API_KEY")
+            or ""
+        ).strip()
+    else:
+        effective_bearer = str(bearer_token or "").strip()
 
     all_configured_for_env = (list(resolved_stack_models or []) + list(resolved_inactive_models or [])) if resolved_inactive_models else resolved_stack_models
     is_multi_model_stack = bool(
@@ -3931,15 +3984,15 @@ def _build_headless_drive_notebook_bytes(
     if effective_bearer:
         extra_env_lines += f"_sc_os.environ['PLATODOOM_TUNNEL_TOKEN'] = {json.dumps(effective_bearer)}\n"
         extra_env_lines += f"_sc_os.environ['SANDCASTLE_VLLM_API_KEY'] = {json.dumps(effective_bearer)}\n"
-    effective_hf_token = _resolve_local_hf_token()
+    effective_hf_token = _resolve_local_hf_token() if include_local_secrets else ""
     if effective_hf_token:
         extra_env_lines += f"_sc_os.environ['PLATODOOM_HF_TOKEN'] = {json.dumps(effective_hf_token)}\n"
         extra_env_lines += f"_sc_os.environ['HF_TOKEN'] = {json.dumps(effective_hf_token)}\n"
-    tunnel_provider = _resolve_tunnel_provider_for_launch(exclude_session_slug=effective_slug)
+    tunnel_provider = _resolve_tunnel_provider_for_launch(exclude_session_slug=effective_slug) if include_local_secrets else "ngrok"
     extra_env_lines += f"_sc_os.environ['PLATODOOM_TUNNEL_PROVIDER'] = {json.dumps(tunnel_provider)}\n"
     if tunnel_provider == "cloudflared":
         extra_env_lines += "_sc_os.environ['PLATODOOM_FORCE_CLOUDFLARED'] = '1'\n"
-    else:
+    elif include_local_secrets:
         effective_ngrok_token = _resolve_local_ngrok_authtoken()
         if effective_ngrok_token:
             extra_env_lines += f"_sc_os.environ['NGROK_AUTHTOKEN'] = {json.dumps(effective_ngrok_token)}\n"
@@ -3988,6 +4041,27 @@ def _build_headless_drive_notebook_bytes(
             cell["source"] = _build_cell6_verification_code(env_bootstrap=env_bootstrap, c6_warmup_marker=c6_warmup_marker).splitlines(keepends=True)
 
     return (json.dumps(nb_obj, indent=2) + "\n").encode("utf-8")
+
+
+def render_checked_in_serve_notebook_bytes(
+    notebook_path: Optional[Path | str] = None,
+    catalog_payload: Optional[Mapping[str, Any]] = None,
+) -> bytes:
+    """Deterministically synthesizes the secret-free canonical `notebooks/serve_sandcastle_vllm.ipynb` artifact
+    from live Cell 1..6 generators (`curation/colab_server.py` + `scripts/provision_colab_serving.py` + SSOT catalog).
+    """
+    return _build_headless_drive_notebook_bytes(
+        repo_dir=REPO_ROOT,
+        notebook_path=notebook_path,
+        session_slug="default",
+        model_alias="qwen3.8-27b",
+        gpu_override="A100",
+        enable_vision=False,
+        bearer_token="",
+        engine_preference="auto",
+        catalog_payload=catalog_payload,
+        include_local_secrets=False,
+    )
 
 
 def sync_serve_notebook_to_google_drive(
@@ -5612,7 +5686,6 @@ def run_headless_colab_session(
                             expected_model=model_alias,
                             timeout_sec=5.0,
                             verify_inference=verify_inference,
-                            inference_timeout_sec=15.0,
                             dns_retry_window_sec=25.0,
                         )
                         if pr["online"]:
@@ -5686,7 +5759,6 @@ def run_headless_colab_session(
                     expected_model=model_alias,
                     timeout_sec=5.0,
                     verify_inference=verify_inference,
-                    inference_timeout_sec=15.0,
                     dns_retry_window_sec=25.0,
                 )
                 if p_gcs["online"]:
@@ -5720,7 +5792,6 @@ def run_headless_colab_session(
                     expected_model=model_alias,
                     timeout_sec=5.0,
                     verify_inference=verify_inference,
-                    inference_timeout_sec=15.0,
                     dns_retry_window_sec=25.0,
                 )
                 if p_loc["online"]:
@@ -6878,11 +6949,238 @@ def _maybe_sync_standby_small_endpoint(
         pass
 
 
+def _is_handshake_timeout_exception(exc: BaseException) -> bool:
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return True
+    reason = getattr(exc, "reason", None)
+    if isinstance(reason, (TimeoutError, socket.timeout)):
+        return True
+    return "timed out" in str(exc).lower()
+
+
+def _make_record_daemon_alive_predicate(record: Optional[Mapping[str, Any]]) -> Optional[Callable[[], Optional[bool]]]:
+    """Returns a live daemon PID check ONLY if `record` tracks an explicitly alive local daemon PID."""
+    if not isinstance(record, Mapping):
+        return None
+    for key in ("owned_daemon_pid", "daemon_pid", "adopted_daemon_pid"):
+        raw_pid = record.get(key)
+        if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 1 and is_pid_alive(raw_pid):
+            return lambda _pid=raw_pid: is_pid_alive(_pid)
+    return None
+
+
+def _poll_remote_switch_status(
+    base_v1: str,
+    headers: Mapping[str, str],
+    *,
+    target_label: str,
+    expected_models: Optional[Sequence[str]] = None,
+    poll_interval_sec: float = 2.0,
+    max_consecutive_unreachable: int = 10,
+    daemon_alive_fn: Optional[Callable[[], Optional[bool]]] = None,
+    progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
+) -> Tuple[bool, str]:
+    """Polls `GET {base_v1}/internal/switch-status` (falling back to `/health` + `/v1/models`) until terminal
+    `succeeded` / `failed` or confirmed endpoint/daemon loss — with ZERO hardcoded wall-clock countdown deadline.
+    """
+    norm_base = str(base_v1).strip().rstrip("/")
+    if not norm_base.endswith("/v1"):
+        norm_base = f"{norm_base}/v1"
+    server_root = norm_base[:-3]
+    status_url = f"{norm_base}/internal/switch-status"
+    health_url = f"{server_root}/health"
+    poll_headers = {k: v for k, v in (headers or {}).items() if k.lower() != "content-type"}
+    poll_headers.setdefault("Accept", "application/json")
+    poll_headers.setdefault("ngrok-skip-browser-warning", "true")
+
+    bearer_tok: Optional[str] = None
+    for hk, hv in poll_headers.items():
+        if hk.lower() == "authorization" and str(hv).lower().startswith("bearer "):
+            bearer_tok = str(hv)[7:].strip() or None
+            break
+
+    eff_interval = max(0.05, float(poll_interval_sec))
+    eff_max_unreachable = max(1, int(max_consecutive_unreachable))
+    consecutive_unreachable = 0
+    idle_mismatch_count = 0
+    last_stage: Optional[str] = None
+    last_report_mono = 0.0
+
+    def _sleep_step() -> Optional[Tuple[bool, str]]:
+        if cancel_event is not None:
+            if cancel_event.wait(eff_interval):
+                return False, f"Switch to '{target_label}' cancelled by operator."
+        else:
+            time.sleep(eff_interval)
+        return None
+
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            return False, f"Switch to '{target_label}' cancelled by operator."
+
+        use_health_fallback = False
+        try:
+            preq = urllib.request.Request(status_url, headers=poll_headers, method="GET")
+            with urllib.request.urlopen(preq, timeout=10.0) as presp:
+                pdata = json.loads(presp.read().decode("utf-8", errors="replace") or "{}")
+            if isinstance(pdata, dict):
+                consecutive_unreachable = 0
+                j_st = str(pdata.get("status") or "").strip().lower()
+                cur_stage = str(pdata.get("stage") or j_st or "")
+                now_mono = time.monotonic()
+                if callable(progress_callback) and (cur_stage != last_stage or (now_mono - last_report_mono) >= 10.0):
+                    try:
+                        progress_callback(pdata)
+                    except Exception:
+                        pass
+                    last_stage = cur_stage
+                    last_report_mono = now_mono
+
+                if j_st == "succeeded":
+                    res_obj = pdata.get("result") if isinstance(pdata.get("result"), dict) else {}
+                    if res_obj.get("ok") is False:
+                        return False, str(
+                            res_obj.get("diagnostic") or res_obj.get("error") or f"async switch to '{target_label}' returned ok=False"
+                        )
+                    return True, ""
+                if j_st == "failed":
+                    res_obj = pdata.get("result") if isinstance(pdata.get("result"), dict) else {}
+                    return False, str(
+                        res_obj.get("diagnostic")
+                        or res_obj.get("error")
+                        or pdata.get("diagnostic")
+                        or pdata.get("error")
+                        or f"async switch to '{target_label}' failed"
+                    )
+                if j_st == "running":
+                    idle_mismatch_count = 0
+                    cancelled = _sleep_step()
+                    if cancelled is not None:
+                        return cancelled
+                    continue
+                use_health_fallback = True
+            else:
+                use_health_fallback = True
+        except urllib.error.HTTPError as http_err:
+            if http_err.code in (401, 403):
+                return False, f"HTTP {http_err.code} Unauthorized polling /v1/internal/switch-status for '{target_label}'."
+            if http_err.code == 404:
+                use_health_fallback = True
+            else:
+                if callable(daemon_alive_fn) and daemon_alive_fn() is False:
+                    return False, f"Remote Colab daemon terminated mid-switch to '{target_label}' (HTTP {http_err.code})."
+                consecutive_unreachable += 1
+                if consecutive_unreachable >= eff_max_unreachable:
+                    return (
+                        False,
+                        f"Remote endpoint unreachable for {consecutive_unreachable} consecutive switch-status polls "
+                        f"(HTTP {http_err.code}) while switching to '{target_label}'.",
+                    )
+                cancelled = _sleep_step()
+                if cancelled is not None:
+                    return cancelled
+                continue
+        except KeyboardInterrupt:
+            raise
+        except Exception as exc:
+            if callable(daemon_alive_fn) and daemon_alive_fn() is False:
+                return False, f"Remote Colab daemon terminated mid-switch to '{target_label}' ({type(exc).__name__}: {exc})."
+            consecutive_unreachable += 1
+            if consecutive_unreachable >= eff_max_unreachable:
+                return (
+                    False,
+                    f"Remote endpoint unreachable for {consecutive_unreachable} consecutive switch-status polls "
+                    f"({type(exc).__name__}: {exc}) while switching to '{target_label}'.",
+                )
+            cancelled = _sleep_step()
+            if cancelled is not None:
+                return cancelled
+            continue
+
+        if use_health_fallback:
+            hdata: Optional[Dict[str, Any]] = None
+            health_err_desc = ""
+            try:
+                hreq = urllib.request.Request(health_url, headers=poll_headers, method="GET")
+                with urllib.request.urlopen(hreq, timeout=5.0) as hresp:
+                    raw_h = hresp.read().decode("utf-8", errors="replace")
+                    parsed_h = json.loads(raw_h) if raw_h.strip() else {}
+                    if isinstance(parsed_h, dict):
+                        hdata = parsed_h
+            except urllib.error.HTTPError as herr:
+                if herr.code in (401, 403):
+                    return False, f"HTTP {herr.code} Unauthorized probing /health for '{target_label}'."
+                try:
+                    raw_h = herr.read().decode("utf-8", errors="replace")
+                    parsed_h = json.loads(raw_h) if raw_h.strip() else {}
+                    if isinstance(parsed_h, dict) and herr.code == 503 and parsed_h.get("status"):
+                        hdata = parsed_h
+                    else:
+                        health_err_desc = f"HTTP {herr.code}"
+                except Exception:
+                    health_err_desc = f"HTTP {herr.code}"
+            except KeyboardInterrupt:
+                raise
+            except Exception as hexc:
+                health_err_desc = f"{type(hexc).__name__}: {hexc}"
+
+            if hdata is None:
+                if callable(daemon_alive_fn) and daemon_alive_fn() is False:
+                    return False, f"Remote Colab daemon terminated mid-switch to '{target_label}' ({health_err_desc})."
+                consecutive_unreachable += 1
+                if consecutive_unreachable >= eff_max_unreachable:
+                    return (
+                        False,
+                        f"Remote endpoint unreachable for {consecutive_unreachable} consecutive polls "
+                        f"({health_err_desc}) while switching to '{target_label}'.",
+                    )
+                cancelled = _sleep_step()
+                if cancelled is not None:
+                    return cancelled
+                continue
+
+            consecutive_unreachable = 0
+            h_status = str(hdata.get("status") or "").strip().lower()
+            last_err = hdata.get("last_switch_error") or hdata.get("last_error_excerpt")
+            if h_status == "switching":
+                idle_mismatch_count = 0
+                cancelled = _sleep_step()
+                if cancelled is not None:
+                    return cancelled
+                continue
+            if h_status == "crashed" or (h_status == "unloaded" and last_err):
+                return False, f"Remote switch to '{target_label}' failed ({h_status}): {last_err or 'engine crashed/unloaded'}"
+
+            expected_arg: Any = list(expected_models) if expected_models else target_label
+            probe = probe_colab_qwen_endpoint(
+                norm_base,
+                api_key=bearer_tok,
+                bearer_token=bearer_tok,
+                timeout_sec=5.0,
+                verify_inference=False,
+                expected_model=expected_arg,
+            )
+            if probe.get("online"):
+                return True, ""
+            if probe.get("auth_error"):
+                return False, f"HTTP 401 Unauthorized probing /v1/models after switch to '{target_label}'."
+            idle_mismatch_count += 1
+            if idle_mismatch_count >= 3:
+                return (
+                    False,
+                    f"Remote switch status is idle and expected target '{target_label}' is not loaded on {norm_base} "
+                    f"(served={probe.get('models')}, error={probe.get('error')}).",
+                )
+            cancelled = _sleep_step()
+            if cancelled is not None:
+                return cancelled
+
+
 def _attempt_inplace_endpoint_model_switch(
     endpoint_url: str,
     target_model: str,
     bearer_token: Optional[str] = None,
-    timeout_sec: float = 360.0,
     config: Optional[Dict[str, Any]] = None,
     available_vram_gb: Optional[float] = None,
     enable_vision: Optional[bool] = None,
@@ -6890,8 +7188,12 @@ def _attempt_inplace_endpoint_model_switch(
     gguf_repo_id: Optional[str] = None,
     gguf_file: Optional[str] = None,
     max_model_len: Optional[int] = None,
+    *,
+    poll_interval_sec: float = 2.0,
+    max_consecutive_unreachable: int = 10,
+    daemon_alive_fn: Optional[Callable[[], Optional[bool]]] = None,
 ) -> Tuple[bool, str]:
-    """Attempts an in-place physical model or cross-engine switch via `POST /v1/internal/switch-model`."""
+    """Attempts an in-place physical model or cross-engine switch via tunnel-safe async `POST /v1/internal/switch-model` + live `/v1/internal/switch-status` polling (zero wall-clock countdown)."""
     base_v1 = str(endpoint_url).strip().rstrip("/")
     if not base_v1.endswith("/v1"):
         base_v1 = f"{base_v1}/v1"
@@ -6957,29 +7259,19 @@ def _attempt_inplace_endpoint_model_switch(
     req_body["async"] = True
     payload = json.dumps(req_body).encode("utf-8")
     req = urllib.request.Request(f"{base_v1}/internal/switch-model", data=payload, headers=headers, method="POST")
-    deadline = time.monotonic() + max(10.0, float(timeout_sec))
     try:
-        with urllib.request.urlopen(req, timeout=min(30.0, max(5.0, float(timeout_sec)))) as resp:
+        with urllib.request.urlopen(req, timeout=30.0) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             body = json.loads(raw) if raw.strip() else {}
             if isinstance(body, dict) and (getattr(resp, "status", 200) == 202 or body.get("accepted") is True):
-                poll_url = f"{base_v1}/internal/switch-status"
-                poll_headers = {k: v for k, v in headers.items() if k != "Content-Type"}
-                while time.monotonic() < deadline:
-                    time.sleep(min(3.0, max(0.2, deadline - time.monotonic())))
-                    preq = urllib.request.Request(poll_url, headers=poll_headers, method="GET")
-                    with urllib.request.urlopen(preq, timeout=10.0) as presp:
-                        pdata = json.loads(presp.read().decode("utf-8", errors="replace") or "{}")
-                    j_st = str(pdata.get("status") or "").lower()
-                    if j_st == "succeeded":
-                        res_obj = pdata.get("result") if isinstance(pdata.get("result"), dict) else {}
-                        if res_obj.get("ok") is False:
-                            return False, str(res_obj.get("diagnostic") or res_obj.get("error") or "async switch returned ok=False")
-                        return True, ""
-                    if j_st == "failed":
-                        res_obj = pdata.get("result") if isinstance(pdata.get("result"), dict) else {}
-                        return False, str(res_obj.get("diagnostic") or res_obj.get("error") or "async switch failed")
-                return False, f"Async model switch timed out after {timeout_sec:.0f}s"
+                return _poll_remote_switch_status(
+                    base_v1,
+                    headers,
+                    target_label=str(target_model),
+                    poll_interval_sec=poll_interval_sec,
+                    max_consecutive_unreachable=max_consecutive_unreachable,
+                    daemon_alive_fn=daemon_alive_fn,
+                )
             if isinstance(body, dict) and body.get("ok") is False:
                 return False, str(body.get("diagnostic") or body.get("reason") or body.get("error") or "switch_model returned ok=False")
             return True, ""
@@ -6989,8 +7281,26 @@ def _attempt_inplace_endpoint_model_switch(
             err_body = http_err.read().decode("utf-8", errors="replace")
         except Exception:
             err_body = str(http_err)
+        if http_err.code == 524 or (http_err.code == 503 and "ERR_NGROK_3004" in err_body):
+            return _poll_remote_switch_status(
+                base_v1,
+                headers,
+                target_label=str(target_model),
+                poll_interval_sec=poll_interval_sec,
+                max_consecutive_unreachable=max_consecutive_unreachable,
+                daemon_alive_fn=daemon_alive_fn,
+            )
         return False, f"HTTP {http_err.code}: {err_body[:240]}"
     except Exception as exc:
+        if _is_handshake_timeout_exception(exc):
+            return _poll_remote_switch_status(
+                base_v1,
+                headers,
+                target_label=str(target_model),
+                poll_interval_sec=poll_interval_sec,
+                max_consecutive_unreachable=max_consecutive_unreachable,
+                daemon_alive_fn=daemon_alive_fn,
+            )
         return False, f"{type(exc).__name__}: {exc}"
 
 
@@ -6999,11 +7309,14 @@ def _attempt_inplace_endpoint_stack_load(
     models: List[Dict[str, Any]],
     stack_preset: Optional[str] = None,
     bearer_token: Optional[str] = None,
-    timeout_sec: float = 300.0,
     agent_counts: Optional[Mapping[str, int]] = None,
     enable_vision: Optional[bool] = None,
+    *,
+    poll_interval_sec: float = 2.0,
+    max_consecutive_unreachable: int = 10,
+    daemon_alive_fn: Optional[Callable[[], Optional[bool]]] = None,
 ) -> Tuple[bool, str]:
-    """Attempts an in-place co-resident stack load via POST /v1/internal/load-stack."""
+    """Attempts an in-place co-resident stack load via tunnel-safe async `POST /v1/internal/load-stack` + live `/v1/internal/switch-status` polling (zero wall-clock countdown)."""
     base_v1 = str(endpoint_url).strip().rstrip("/")
     if not base_v1.endswith("/v1"):
         base_v1 = f"{base_v1}/v1"
@@ -7014,17 +7327,42 @@ def _attempt_inplace_endpoint_stack_load(
     }
     if bearer_token:
         headers["Authorization"] = f"Bearer {bearer_token}"
-    req_obj: Dict[str, Any] = {"models": models, "stack_preset": stack_preset}
+    req_obj: Dict[str, Any] = {"models": models, "stack_preset": stack_preset, "async": True}
     if agent_counts is not None:
         req_obj["agent_counts"] = dict(agent_counts)
     if enable_vision is not None:
         req_obj["enable_vision"] = bool(enable_vision)
+
+    expected_models: List[str] = []
+    for item in models or []:
+        if isinstance(item, Mapping):
+            raw_a = str(item.get("alias") or item.get("model_alias") or item.get("model") or "").split("@", 1)[0].strip()
+            ag = int(item.get("agent_count", (agent_counts or {}).get(raw_a, 1)))
+            if raw_a and ag > 0:
+                expected_models.append(raw_a)
+        else:
+            raw_a = str(item).split("@", 1)[0].strip()
+            ag = int((agent_counts or {}).get(raw_a, 1))
+            if raw_a and ag > 0:
+                expected_models.append(raw_a)
+    target_label = ",".join(expected_models) if expected_models else str(stack_preset or "stack")
+
     payload = json.dumps(req_obj).encode("utf-8")
     req = urllib.request.Request(f"{base_v1}/internal/load-stack", data=payload, headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=max(5.0, float(timeout_sec))) as resp:
+        with urllib.request.urlopen(req, timeout=30.0) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             body = json.loads(raw) if raw.strip() else {}
+            if isinstance(body, dict) and (getattr(resp, "status", 200) == 202 or body.get("accepted") is True):
+                return _poll_remote_switch_status(
+                    base_v1,
+                    headers,
+                    target_label=target_label,
+                    expected_models=expected_models or None,
+                    poll_interval_sec=poll_interval_sec,
+                    max_consecutive_unreachable=max_consecutive_unreachable,
+                    daemon_alive_fn=daemon_alive_fn,
+                )
             if isinstance(body, dict) and body.get("ok") is False:
                 return False, str(body.get("diagnostic") or body.get("error") or "load_model_stack returned ok=False")
             return True, ""
@@ -7034,8 +7372,28 @@ def _attempt_inplace_endpoint_stack_load(
             err_body = http_err.read().decode("utf-8", errors="replace")
         except Exception:
             err_body = str(http_err)
+        if http_err.code == 524 or (http_err.code == 503 and "ERR_NGROK_3004" in err_body):
+            return _poll_remote_switch_status(
+                base_v1,
+                headers,
+                target_label=target_label,
+                expected_models=expected_models or None,
+                poll_interval_sec=poll_interval_sec,
+                max_consecutive_unreachable=max_consecutive_unreachable,
+                daemon_alive_fn=daemon_alive_fn,
+            )
         return False, f"HTTP {http_err.code}: {err_body[:240]}"
     except Exception as exc:
+        if _is_handshake_timeout_exception(exc):
+            return _poll_remote_switch_status(
+                base_v1,
+                headers,
+                target_label=target_label,
+                expected_models=expected_models or None,
+                poll_interval_sec=poll_interval_sec,
+                max_consecutive_unreachable=max_consecutive_unreachable,
+                daemon_alive_fn=daemon_alive_fn,
+            )
         return False, f"{type(exc).__name__}: {exc}"
 
 
@@ -7375,6 +7733,7 @@ def ensure_colab_serving_endpoint(
                     else:
                         existing = None
                 else:
+                    existing_daemon_alive_fn = _make_record_daemon_alive_predicate(existing)
                     if resolved_stack_specs is not None:
                         sw_ok, sw_err = _attempt_inplace_endpoint_stack_load(
                             cand_url,
@@ -7383,6 +7742,7 @@ def ensure_colab_serving_endpoint(
                             bearer_token=str(tok) if tok else None,
                             agent_counts=resolved_ag_counts,
                             enable_vision=enable_vision,
+                            daemon_alive_fn=existing_daemon_alive_fn,
                         )
                     else:
                         sw_ok, sw_err = _attempt_inplace_endpoint_model_switch(
@@ -7394,6 +7754,7 @@ def ensure_colab_serving_endpoint(
                             gguf_repo_id=gguf_repo_id,
                             gguf_file=gguf_file,
                             max_model_len=max_model_len,
+                            daemon_alive_fn=existing_daemon_alive_fn,
                         )
                     if sw_ok:
                         probe = probe_colab_qwen_endpoint(
@@ -7612,6 +7973,7 @@ def ensure_colab_serving_endpoint(
                     )
 
             if claim_ok:
+                warm_daemon_alive_fn = _make_record_daemon_alive_predicate(warm_cand)
                 if resolved_stack_specs is not None:
                     sw_ok, _sw_err = _attempt_inplace_endpoint_stack_load(
                         adopted_url,
@@ -7620,6 +7982,7 @@ def ensure_colab_serving_endpoint(
                         bearer_token=eff_adopted_tok,
                         agent_counts=resolved_ag_counts,
                         enable_vision=enable_vision,
+                        daemon_alive_fn=warm_daemon_alive_fn,
                     )
                 else:
                     sw_ok, _sw_err = _attempt_inplace_endpoint_model_switch(
@@ -7632,6 +7995,7 @@ def ensure_colab_serving_endpoint(
                         gguf_repo_id=gguf_repo_id,
                         gguf_file=gguf_file,
                         max_model_len=max_model_len,
+                        daemon_alive_fn=warm_daemon_alive_fn,
                     )
                 post_sw_online = False
                 post_sw_probe: Dict[str, Any] = {}
@@ -7776,7 +8140,6 @@ def ensure_colab_serving_endpoint(
             cwd=str(REPO_ROOT),
             capture_output=True,
             text=True,
-            timeout=300,
         )
         combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
         match = re.search(r"SANDCASTLE_COLAB_ENDPOINT_JSON:(\{.*\})", combined)
