@@ -3946,79 +3946,245 @@ class PlatoSession:
         self._sync_standby_if_small()
         return rec
 
+    def _is_bound_daemon_alive(self) -> Optional[bool]:
+        """Returns True if a tracked local Keep-Alive Daemon is alive, False if a tracked daemon died, or None if unmanaged."""
+        tracked_pids = [
+            int(p)
+            for p in (self.owned_daemon_pid, self.adopted_daemon_pid)
+            if isinstance(p, int) and not isinstance(p, bool) and p > 1
+        ]
+        if tracked_pids:
+            if any(is_pid_alive(p) for p in tracked_pids):
+                return True
+            eff_slug = self.daemon_session_slug or self.session_slug
+            try:
+                if is_directory_daemon_alive(self.project_root, session_slug=eff_slug):
+                    return True
+            except Exception:
+                pass
+            return False
+        if self._explicit_endpoint_requested:
+            return None
+        eff_slug = self.daemon_session_slug or self.session_slug
+        try:
+            if is_directory_daemon_alive(self.project_root, session_slug=eff_slug):
+                return True
+        except Exception:
+            pass
+        return None
+
     def _poll_inflight_model_switch(
         self,
         base_url: str,
         target_alias: str,
-        deadline: float,
         bearer_token: Optional[str] = None,
+        *,
+        expected_models: Optional[Sequence[str]] = None,
+        poll_interval_sec: float = 2.0,
+        max_consecutive_unreachable: int = 10,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Dict[str, Any]:
-        """Polls `/v1/internal/switch-status` (falling back to `/health` + `/v1/models`) during async or tunnel-timeout model switches."""
-        server_root_url = base_url[:-3] if base_url.endswith("/v1") else base_url
-        status_url = f"{server_root_url}/v1/internal/switch-status"
-        health_url = f"{server_root_url}/health"
+        """Polls `/v1/internal/switch-status` (falling back to `/health` + `/v1/models`) during async or tunnel-timeout
+        model/stack switches with ZERO hardcoded wall-clock deadline. Fails fast on remote `failed`/`crashed`, HTTP 401,
+        operator cancellation, dead bound daemon, or confirmed consecutive unreachability.
+        """
+        active_base_url = normalize_colab_endpoint_url(base_url) or str(base_url).strip().rstrip("/")
         tok = str(bearer_token or self.bearer_token or "").strip()
         headers = {
             "Authorization": f"Bearer {tok}",
             "ngrok-skip-browser-warning": "true",
             "User-Agent": "Platodoom-Session-Switch/1.0",
         }
-        while time.perf_counter() < deadline:
+        eff_interval = max(0.05, float(poll_interval_sec))
+        eff_max_unreachable = max(1, int(max_consecutive_unreachable))
+        consecutive_unreachable = 0
+        idle_mismatch_count = 0
+        last_stage: Optional[str] = None
+        last_notice_mono = 0.0
+        saw_live_daemon = self._is_bound_daemon_alive() is True
+
+        def _sleep_step() -> None:
+            if cancel_event is not None:
+                if cancel_event.wait(eff_interval):
+                    raise RuntimeError(f"Remote model switch to '{target_alias}' cancelled by operator.")
+            else:
+                time.sleep(eff_interval)
+
+        def _check_rotation_or_dead_daemon(err_detail: str) -> bool:
+            """Returns True if switched to a rotated live URL; raises immediately if bound daemon died."""
+            nonlocal active_base_url
+            try:
+                rotated = resolve_rotated_endpoint_url(active_base_url, env=self.env)
+            except Exception:
+                rotated = None
+            if rotated:
+                norm_rot = normalize_colab_endpoint_url(rotated) or rotated
+                if norm_rot and norm_rot != active_base_url:
+                    self._emit_lifecycle_notice(
+                        f"[platodoom] Endpoint rotated mid-switch ({active_base_url} -> {norm_rot}); continuing status polling."
+                    )
+                    active_base_url = norm_rot
+                    return True
+            daemon_state = self._is_bound_daemon_alive()
+            if daemon_state is False or (saw_live_daemon and daemon_state is not True):
+                raise RuntimeError(
+                    f"Remote Colab daemon terminated mid-switch to '{target_alias}' ({err_detail})."
+                )
+            return False
+
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError(f"Remote model switch to '{target_alias}' cancelled by operator.")
+
+            server_root_url = active_base_url[:-3] if active_base_url.endswith("/v1") else active_base_url
+            status_url = f"{server_root_url}/v1/internal/switch-status"
+            health_url = f"{server_root_url}/health"
+            use_health_fallback = False
+
             try:
                 sreq = urllib.request.Request(status_url, headers=headers, method="GET")
                 with _open_session_http_request(sreq, timeout=8.0) as sresp:
                     sdata = json.loads(sresp.read().decode("utf-8"))
-                    if isinstance(sdata, dict):
-                        j_status = str(sdata.get("status") or "").lower()
-                        if j_status == "succeeded" and isinstance(sdata.get("result"), dict):
-                            return dict(sdata["result"])
-                        if j_status == "failed":
-                            res_err = sdata.get("result") if isinstance(sdata.get("result"), dict) else {}
-                            return {
-                                "ok": False,
-                                **res_err,
-                                "http_status": int(res_err.get("http_status") or sdata.get("http_status") or 500),
-                            }
-                        if j_status == "running":
-                            time.sleep(min(3.0, max(0.1, deadline - time.perf_counter())))
-                            continue
-            except Exception:
-                pass
+                if isinstance(sdata, dict):
+                    consecutive_unreachable = 0
+                    j_status = str(sdata.get("status") or "").strip().lower()
+                    cur_stage = str(sdata.get("stage") or j_status or "")
+                    now_mono = time.monotonic()
+                    if j_status == "running" and (cur_stage != last_stage or (now_mono - last_notice_mono) >= 15.0):
+                        elapsed_val = sdata.get("elapsed_sec")
+                        elapsed_txt = f" ({float(elapsed_val):.0f}s)" if isinstance(elapsed_val, (int, float)) else ""
+                        self._emit_lifecycle_notice(
+                            f"[platodoom] Switching to '{target_alias}': {cur_stage or 'running'}{elapsed_txt}..."
+                        )
+                        last_stage = cur_stage
+                        last_notice_mono = now_mono
 
-            status_str = ""
-            last_err = None
-            try:
-                hreq = urllib.request.Request(health_url, headers=headers, method="GET")
-                with _open_session_http_request(hreq, timeout=5.0) as hresp:
-                    hdata = json.loads(hresp.read().decode("utf-8"))
-                    status_str = str(hdata.get("status") or "")
-                    last_err = hdata.get("last_switch_error")
-            except urllib.error.HTTPError as herr:
+                    if j_status == "succeeded":
+                        res_ok = dict(sdata["result"]) if isinstance(sdata.get("result"), dict) else {"ok": True, "active_model": target_alias}
+                        if active_base_url != (normalize_colab_endpoint_url(base_url) or base_url):
+                            res_ok.setdefault("rotated_endpoint_url", active_base_url)
+                        return res_ok
+                    if j_status == "failed":
+                        res_err = sdata.get("result") if isinstance(sdata.get("result"), dict) else {}
+                        return {
+                            "ok": False,
+                            **res_err,
+                            "http_status": int(res_err.get("http_status") or sdata.get("http_status") or 500),
+                        }
+                    if j_status == "running":
+                        idle_mismatch_count = 0
+                        _sleep_step()
+                        continue
+                    use_health_fallback = True
+                else:
+                    use_health_fallback = True
+            except urllib.error.HTTPError as http_err:
+                if http_err.code in (401, 403):
+                    raise RuntimeError(
+                        f"HTTP {http_err.code} Unauthorized polling /v1/internal/switch-status for '{target_alias}'."
+                    ) from http_err
+                if http_err.code == 404:
+                    use_health_fallback = True
+                else:
+                    err_desc = f"HTTP {http_err.code}"
+                    if _check_rotation_or_dead_daemon(err_desc):
+                        continue
+                    consecutive_unreachable += 1
+                    if consecutive_unreachable >= eff_max_unreachable:
+                        raise RuntimeError(
+                            f"Remote endpoint '{active_base_url}' unreachable for {consecutive_unreachable} consecutive "
+                            f"switch-status polls ({err_desc}) while switching to '{target_alias}'."
+                        ) from http_err
+                    _sleep_step()
+                    continue
+            except KeyboardInterrupt:
+                raise
+            except Exception as exc:
+                err_desc = f"{type(exc).__name__}: {exc}"
+                if _check_rotation_or_dead_daemon(err_desc):
+                    continue
+                consecutive_unreachable += 1
+                if consecutive_unreachable >= eff_max_unreachable:
+                    raise RuntimeError(
+                        f"Remote endpoint '{active_base_url}' unreachable for {consecutive_unreachable} consecutive "
+                        f"switch-status polls ({err_desc}) while switching to '{target_alias}'."
+                    ) from exc
+                _sleep_step()
+                continue
+
+            if use_health_fallback:
+                hdata: Optional[Dict[str, Any]] = None
+                health_err_desc = ""
                 try:
-                    hdata = json.loads(herr.read().decode("utf-8"))
-                    status_str = str(hdata.get("status") or "")
-                    last_err = hdata.get("last_switch_error")
-                except Exception:
-                    status_str = ""
-            except Exception:
-                status_str = ""
+                    hreq = urllib.request.Request(health_url, headers=headers, method="GET")
+                    with _open_session_http_request(hreq, timeout=5.0) as hresp:
+                        raw_h = hresp.read().decode("utf-8", errors="replace")
+                        parsed_h = json.loads(raw_h) if raw_h.strip() else {}
+                        if isinstance(parsed_h, dict):
+                            hdata = parsed_h
+                except urllib.error.HTTPError as herr:
+                    if herr.code in (401, 403):
+                        raise RuntimeError(
+                            f"HTTP {herr.code} Unauthorized probing /health for '{target_alias}'."
+                        ) from herr
+                    try:
+                        raw_h = herr.read().decode("utf-8", errors="replace")
+                        parsed_h = json.loads(raw_h) if raw_h.strip() else {}
+                        if isinstance(parsed_h, dict) and herr.code == 503 and parsed_h.get("status"):
+                            hdata = parsed_h
+                        else:
+                            health_err_desc = f"HTTP {herr.code}"
+                    except Exception:
+                        health_err_desc = f"HTTP {herr.code}"
+                except KeyboardInterrupt:
+                    raise
+                except Exception as hexc:
+                    health_err_desc = f"{type(hexc).__name__}: {hexc}"
 
-            if status_str == "unloaded" and last_err:
-                raise RuntimeError(f"Remote model switch to '{target_alias}' failed: {last_err}")
-            if status_str != "switching":
+                if hdata is None:
+                    if _check_rotation_or_dead_daemon(health_err_desc):
+                        continue
+                    consecutive_unreachable += 1
+                    if consecutive_unreachable >= eff_max_unreachable:
+                        raise RuntimeError(
+                            f"Remote endpoint '{active_base_url}' unreachable for {consecutive_unreachable} consecutive "
+                            f"polls ({health_err_desc}) while switching to '{target_alias}'."
+                        )
+                    _sleep_step()
+                    continue
+
+                consecutive_unreachable = 0
+                status_str = str(hdata.get("status") or "").strip().lower()
+                last_err = hdata.get("last_switch_error") or hdata.get("last_error_excerpt")
+                if status_str == "crashed" or (status_str == "unloaded" and last_err):
+                    raise RuntimeError(
+                        f"Remote model switch to '{target_alias}' failed ({status_str}): {last_err or 'engine crashed/unloaded'}"
+                    )
+                if status_str == "switching":
+                    idle_mismatch_count = 0
+                    _sleep_step()
+                    continue
+
+                expected_arg: Any = list(expected_models) if expected_models else target_alias
                 probe = probe_colab_qwen_endpoint(
-                    base_url,
+                    active_base_url,
                     api_key=tok,
                     timeout_sec=5.0,
                     verify_inference=False,
-                    expected_model=target_alias,
+                    expected_model=expected_arg,
                     bearer_token=tok,
                 )
                 if probe.get("online"):
                     return {"ok": True, "active_model": target_alias, "recovered_after_proxy_timeout": True}
-            time.sleep(min(2.0, max(0.1, deadline - time.perf_counter())))
-
-        raise RuntimeError(f"Timed out waiting for remote physical model switch to '{target_alias}' to complete.")
+                if probe.get("auth_error"):
+                    raise RuntimeError(f"HTTP 401 Unauthorized probing /v1/models after switch to '{target_alias}'.")
+                idle_mismatch_count += 1
+                if idle_mismatch_count >= 3:
+                    raise RuntimeError(
+                        f"Remote switch status is idle and expected target '{target_alias}' is not loaded on "
+                        f"'{active_base_url}' (served={probe.get('models')}, error={probe.get('error')})."
+                    )
+                _sleep_step()
 
     def configure_stack(
         self,
@@ -4062,6 +4228,7 @@ class PlatoSession:
                 "hardware_tier": self.gpu_tier,
                 "stack_preset": resolved_stack.get("stack_preset"),
                 "models": stack_models,
+                "async": True,
             }
             req = urllib.request.Request(
                 load_url,
@@ -4072,11 +4239,19 @@ class PlatoSession:
                 },
                 method="POST",
             )
-            est_stack_weights_gb = float(resolved_stack.get("total_weights_gb") or 9.0)
-            switch_timeout = max(float(self.config.get("switch_timeout_sec", 300.0)), 120.0 + est_stack_weights_gb * 5.0)
+            stack_label = ",".join(stack_aliases) if stack_aliases else str(preset_name)
             try:
-                with _open_session_http_request(req, timeout=switch_timeout) as resp:
+                with _open_session_http_request(req, timeout=30.0) as resp:
                     remote_resp = json.loads(resp.read().decode("utf-8"))
+                    if isinstance(remote_resp, dict) and (
+                        getattr(resp, "status", 200) == 202 or remote_resp.get("accepted") is True
+                    ):
+                        remote_resp = self._poll_inflight_model_switch(
+                            norm_ep,
+                            stack_label,
+                            bearer_token=self.bearer_token,
+                            expected_models=stack_aliases or None,
+                        )
                     if isinstance(remote_resp, dict) and remote_resp.get("ok") is False:
                         raise RuntimeError(
                             str(remote_resp.get("diagnostic") or remote_resp.get("error") or "Stack load failed.")
@@ -4087,9 +4262,48 @@ class PlatoSession:
                     raw_err = http_err.read().decode("utf-8")
                 except Exception:
                     pass
-                raise RuntimeError(
-                    f"Stack '{preset_name}' load rejected with HTTP {http_err.code}: {raw_err or http_err}"
-                ) from http_err
+                if http_err.code == 524 or (http_err.code == 503 and "ERR_NGROK_3004" in raw_err):
+                    remote_resp = self._poll_inflight_model_switch(
+                        norm_ep,
+                        stack_label,
+                        bearer_token=self.bearer_token,
+                        expected_models=stack_aliases or None,
+                    )
+                    if isinstance(remote_resp, dict) and remote_resp.get("ok") is False:
+                        raise RuntimeError(
+                            str(remote_resp.get("diagnostic") or remote_resp.get("error") or "Stack load failed.")
+                        )
+                else:
+                    raise RuntimeError(
+                        f"Stack '{preset_name}' load rejected with HTTP {http_err.code}: {raw_err or http_err}"
+                    ) from http_err
+            except TimeoutError:
+                remote_resp = self._poll_inflight_model_switch(
+                    norm_ep,
+                    stack_label,
+                    bearer_token=self.bearer_token,
+                    expected_models=stack_aliases or None,
+                )
+                if isinstance(remote_resp, dict) and remote_resp.get("ok") is False:
+                    raise RuntimeError(
+                        str(remote_resp.get("diagnostic") or remote_resp.get("error") or "Stack load failed.")
+                    )
+            except RuntimeError:
+                raise
+            except Exception as exc:
+                if "timed out" in str(exc).lower():
+                    remote_resp = self._poll_inflight_model_switch(
+                        norm_ep,
+                        stack_label,
+                        bearer_token=self.bearer_token,
+                        expected_models=stack_aliases or None,
+                    )
+                    if isinstance(remote_resp, dict) and remote_resp.get("ok") is False:
+                        raise RuntimeError(
+                            str(remote_resp.get("diagnostic") or remote_resp.get("error") or "Stack load failed.")
+                        )
+                else:
+                    raise RuntimeError(f"Stack '{preset_name}' load failed on '{norm_ep}': {exc}") from exc
 
             if stack_aliases:
                 post_probe = probe_colab_qwen_endpoint(
@@ -4185,9 +4399,9 @@ class PlatoSession:
                 "stack_preset": stack_preset or "multi_model_agents",
                 "models": alloc["all_models"],
                 "agent_counts": alloc["agent_counts"],
+                "async": True,
             }
-            est_alloc_weights_gb = float(alloc.get("total_weights_gb") or 9.0)
-            switch_timeout = max(float(self.config.get("switch_timeout_sec", 300.0)), 120.0 + est_alloc_weights_gb * 5.0)
+            alloc_label = ",".join(loaded_aliases) if loaded_aliases else str(stack_preset or "multi_model_agents")
             last_err: Optional[Exception] = None
             for ep_suffix in ("/internal/load-stack", "/models/load_stack"):
                 req = urllib.request.Request(
@@ -4200,8 +4414,17 @@ class PlatoSession:
                     method="POST",
                 )
                 try:
-                    with _open_session_http_request(req, timeout=switch_timeout) as resp:
+                    with _open_session_http_request(req, timeout=30.0) as resp:
                         remote_resp = json.loads(resp.read().decode("utf-8"))
+                        if isinstance(remote_resp, dict) and (
+                            getattr(resp, "status", 200) == 202 or remote_resp.get("accepted") is True
+                        ):
+                            remote_resp = self._poll_inflight_model_switch(
+                                norm_ep,
+                                alloc_label,
+                                bearer_token=self.bearer_token,
+                                expected_models=loaded_aliases or None,
+                            )
                         if isinstance(remote_resp, dict) and remote_resp.get("ok") is False:
                             raise RuntimeError(
                                 str(remote_resp.get("diagnostic") or remote_resp.get("reason") or remote_resp.get("error") or "Multi-model agent load failed.")
@@ -4217,9 +4440,52 @@ class PlatoSession:
                         raw_err = http_err.read().decode("utf-8")
                     except Exception:
                         pass
+                    if http_err.code == 524 or (http_err.code == 503 and "ERR_NGROK_3004" in raw_err):
+                        remote_resp = self._poll_inflight_model_switch(
+                            norm_ep,
+                            alloc_label,
+                            bearer_token=self.bearer_token,
+                            expected_models=loaded_aliases or None,
+                        )
+                        if isinstance(remote_resp, dict) and remote_resp.get("ok") is False:
+                            raise RuntimeError(
+                                str(remote_resp.get("diagnostic") or remote_resp.get("reason") or remote_resp.get("error") or "Multi-model agent load failed.")
+                            )
+                        last_err = None
+                        break
                     raise RuntimeError(
                         f"Multi-model agent allocation rejected with HTTP {http_err.code}: {raw_err or http_err}"
                     ) from http_err
+                except TimeoutError:
+                    remote_resp = self._poll_inflight_model_switch(
+                        norm_ep,
+                        alloc_label,
+                        bearer_token=self.bearer_token,
+                        expected_models=loaded_aliases or None,
+                    )
+                    if isinstance(remote_resp, dict) and remote_resp.get("ok") is False:
+                        raise RuntimeError(
+                            str(remote_resp.get("diagnostic") or remote_resp.get("reason") or remote_resp.get("error") or "Multi-model agent load failed.")
+                        )
+                    last_err = None
+                    break
+                except RuntimeError:
+                    raise
+                except Exception as exc:
+                    if "timed out" in str(exc).lower():
+                        remote_resp = self._poll_inflight_model_switch(
+                            norm_ep,
+                            alloc_label,
+                            bearer_token=self.bearer_token,
+                            expected_models=loaded_aliases or None,
+                        )
+                        if isinstance(remote_resp, dict) and remote_resp.get("ok") is False:
+                            raise RuntimeError(
+                                str(remote_resp.get("diagnostic") or remote_resp.get("reason") or remote_resp.get("error") or "Multi-model agent load failed.")
+                            )
+                        last_err = None
+                        break
+                    raise RuntimeError(f"Multi-model agent allocation failed on '{norm_ep}': {exc}") from exc
             if last_err is not None:
                 raise RuntimeError(f"Endpoint '{norm_ep}' did not accept multi-model stack load: {last_err}") from last_err
 
@@ -4602,9 +4868,6 @@ class PlatoSession:
         claimed_switch_url: Optional[str] = None
         lease_blocked_reason: Optional[str] = None
 
-        estimated_weights_gb = float(new_profile.get("weights_gb") or new_profile.get("min_vram_gb") or 9.0)
-        switch_timeout = max(float(self.config.get("switch_timeout_sec", 300.0)), 120.0 + estimated_weights_gb * 5.0)
-        deadline = time.perf_counter() + max(5.0, switch_timeout)
         resolved_candidate_alias = str(new_profile.get("alias", target_alias))
         co_resident_aliases = [
             str(m.get("alias"))
@@ -4842,13 +5105,13 @@ class PlatoSession:
                     method="POST",
                 )
                 try:
-                    with _open_session_http_request(req, timeout=switch_timeout) as resp:
+                    with _open_session_http_request(req, timeout=30.0) as resp:
                         remote_switch_response = json.loads(resp.read().decode("utf-8"))
                         if isinstance(remote_switch_response, dict) and (
                             getattr(resp, "status", 200) == 202 or remote_switch_response.get("accepted") is True
                         ):
                             remote_switch_response = self._poll_inflight_model_switch(
-                                norm_ep, target_alias, deadline, bearer_token=next_bearer_token
+                                norm_ep, target_alias, bearer_token=next_bearer_token
                             )
                         if isinstance(remote_switch_response, dict) and remote_switch_response.get("ok") is False:
                             err_code = str(
@@ -4912,20 +5175,33 @@ class PlatoSession:
                             ) from http_err
                     elif http_err.code == 524 or (http_err.code == 503 and "ERR_NGROK_3004" in raw_err):
                         remote_switch_response = self._poll_inflight_model_switch(
-                            norm_ep, target_alias, deadline, bearer_token=next_bearer_token
+                            norm_ep, target_alias, bearer_token=next_bearer_token
                         )
+                        if isinstance(remote_switch_response, dict) and remote_switch_response.get("ok") is False:
+                            diag_p = str(remote_switch_response.get("diagnostic") or remote_switch_response.get("error") or "switch failed")
+                            raise RuntimeError(f"Model switch to '{target_alias}' failed: {diag_p}") from http_err
                     else:
                         raise RuntimeError(
                             f"Model switch to '{target_alias}' failed with HTTP {http_err.code}"
                             f"{f' ({err_code})' if err_code else ''}: {diag}"
                         ) from http_err
                 except TimeoutError:
-                    remote_switch_response = self._poll_inflight_model_switch(norm_ep, target_alias, deadline)
+                    remote_switch_response = self._poll_inflight_model_switch(
+                        norm_ep, target_alias, bearer_token=next_bearer_token
+                    )
+                    if isinstance(remote_switch_response, dict) and remote_switch_response.get("ok") is False:
+                        diag_p = str(remote_switch_response.get("diagnostic") or remote_switch_response.get("error") or "switch failed")
+                        raise RuntimeError(f"Model switch to '{target_alias}' failed: {diag_p}")
                 except RuntimeError:
                     raise
                 except Exception as exc:
                     if "timed out" in str(exc).lower():
-                        remote_switch_response = self._poll_inflight_model_switch(norm_ep, target_alias, deadline)
+                        remote_switch_response = self._poll_inflight_model_switch(
+                            norm_ep, target_alias, bearer_token=next_bearer_token
+                        )
+                        if isinstance(remote_switch_response, dict) and remote_switch_response.get("ok") is False:
+                            diag_p = str(remote_switch_response.get("diagnostic") or remote_switch_response.get("error") or "switch failed")
+                            raise RuntimeError(f"Model switch to '{target_alias}' failed: {diag_p}") from exc
                     else:
                         raise RuntimeError(f"Failed reaching endpoint '{norm_ep}' to switch model to '{target_alias}': {exc}") from exc
             elif (

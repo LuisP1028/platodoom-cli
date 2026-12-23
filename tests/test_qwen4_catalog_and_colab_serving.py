@@ -1062,33 +1062,16 @@ class TestColabProvisioningAndSupervisorSynthesis(unittest.TestCase):
         self.assertEqual(oom_diag["error_code"], "cuda_oom")
         self.assertEqual(oom_diag["http_status"], 507)
 
-        # 4. Activity-aware _wait_for_vllm_slot_health: fails fast on stalled log, succeeds when actively progressing
+        # 4. FS-029 Native _wait_for_vllm_slot_health: survives quiet compilation/load phases with zero stall or boot timers,
+        #    emits live milestone telemetry, and returns True once /health responds HTTP 200.
         class _AliveProc:
             returncode = None
             def poll(self):
                 return None
 
         with tempfile.TemporaryDirectory() as td:
-            stalled_log = Path(td) / "stalled.log"
-            stalled_log.write_text("INFO starting vllm...\n", encoding="utf-8")
-            t0 = time.monotonic()
-            with self.assertRaises(TimeoutError) as ctx:
-                colab_server._wait_for_vllm_slot_health(
-                    host="127.0.0.1",
-                    port=1,
-                    process=_AliveProc(),
-                    timeout_sec=5.0,
-                    poll_interval_sec=0.05,
-                    log_path=str(stalled_log),
-                    stall_timeout_sec=0.35,
-                )
-            elapsed = time.monotonic() - t0
-            self.assertIn("stalled with no log activity", str(ctx.exception))
-            self.assertLess(elapsed, 2.0)
-
-            # Actively growing log keeps liveness alive past stall_timeout_sec until /health returns 200
-            active_log = Path(td) / "active.log"
-            active_log.write_text("INFO phase 0 boot\n", encoding="utf-8")
+            quiet_log = Path(td) / "quiet.log"
+            quiet_log.write_text("INFO starting silent torch.compile phase...\n", encoding="utf-8")
             ready_flag = {"ok": False}
 
             class _HealthHandler(http.server.BaseHTTPRequestHandler):
@@ -1108,9 +1091,33 @@ class TestColabProvisioningAndSupervisorSynthesis(unittest.TestCase):
             srv_thr = threading.Thread(target=srv.serve_forever, daemon=True)
             srv_thr.start()
 
+            def _quiet_then_ready():
+                # Zero log writes for > 0.65s must NOT trigger any stall kill timer
+                time.sleep(0.65)
+                ready_flag["ok"] = True
+
+            q_thr = threading.Thread(target=_quiet_then_ready, daemon=True)
+            q_thr.start()
+            try:
+                ok_quiet = colab_server._wait_for_vllm_slot_health(
+                    host="127.0.0.1",
+                    port=srv_port,
+                    process=_AliveProc(),
+                    poll_interval_sec=0.05,
+                    log_path=str(quiet_log),
+                )
+                self.assertTrue(ok_quiet)
+            finally:
+                q_thr.join(timeout=2.0)
+
+            # Actively growing log emits milestone telemetry and ready banner until /health returns 200
+            active_log = Path(td) / "active.log"
+            active_log.write_text("INFO phase 0 boot\n", encoding="utf-8")
+            ready_flag["ok"] = False
+
             def _writer():
                 for step in range(1, 5):
-                    time.sleep(0.14)
+                    time.sleep(0.12)
                     with active_log.open("a", encoding="utf-8") as fh:
                         fh.write(f"INFO phase {step} compiling kernels...\n")
                 ready_flag["ok"] = True
@@ -1124,10 +1131,8 @@ class TestColabProvisioningAndSupervisorSynthesis(unittest.TestCase):
                         host="127.0.0.1",
                         port=srv_port,
                         process=_AliveProc(),
-                        timeout_sec=4.0,
                         poll_interval_sec=0.05,
                         log_path=str(active_log),
-                        stall_timeout_sec=0.35,
                         emit_progress=True,
                         progress_interval_sec=1.0,
                     )

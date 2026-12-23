@@ -3744,32 +3744,30 @@ def _wait_for_vllm_slot_health(
     host: str,
     port: int,
     process: Optional[Any] = None,
-    timeout_sec: float = 300.0,
     poll_interval_sec: float = 0.15,
     log_path: Optional[str] = None,
     *,
-    stall_timeout_sec: Optional[float] = None,
     emit_progress: bool = False,
     progress_interval_sec: float = 15.0,
     engine_label: str = "vllm",
+    cancel_event: Optional[threading.Event] = None,
 ) -> bool:
-    """Polls `GET http://<host>:<port>/health` until HTTP 200 with crash detection (<= 10s), stall detection, and live milestone logs."""
+    """Polls `GET http://<host>:<port>/health` until native HTTP 200 readiness with immediate crash fail-fast (<= 10s), operator cancel support, and live milestone telemetry (zero hardcoded boot or stall kill timers)."""
     start_mono = time.monotonic()
-    deadline = start_mono + max(0.5, float(timeout_sec))
-    last_err = "health endpoint did not return HTTP 200"
     last_log_size = -1
     last_log_mtime = 0.0
-    last_activity_mono = start_mono
     last_stat_mono = 0.0
     last_milestone = ""
     last_emitted_milestone = ""
     last_progress_emit_mono = start_mono
-    eff_stall_sec = float(stall_timeout_sec) if (stall_timeout_sec is not None and float(stall_timeout_sec) > 0.0) else None
-    stat_interval = min(1.0, max(0.05, eff_stall_sec / 4.0)) if eff_stall_sec is not None else 1.0
+    stat_interval = 1.0
     eff_progress_interval = max(1.0, float(progress_interval_sec))
+    eff_poll_interval = max(0.02, float(poll_interval_sec))
     tag = f"{engine_label}-boot"
 
-    while time.monotonic() < deadline:
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError(f"{engine_label} startup wait on {host}:{port} cancelled.")
         if process is not None and process.poll() is not None:
             rc = process.returncode
             raw_log = ""
@@ -3806,15 +3804,16 @@ def _wait_for_vllm_slot_health(
                 if emit_progress:
                     print(f"[{tag} :{int(port)}] ready in {time.monotonic() - start_mono:.1f}s", flush=True)
                 return True
-            last_err = f"HTTP {resp.status}"
-        except Exception as exc:
-            last_err = str(exc)
+        except Exception:
+            pass
         finally:
             if conn is not None:
                 try:
                     conn.close()
                 except Exception:
                     pass
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError(f"{engine_label} startup wait on {host}:{port} cancelled.")
         if process is not None and process.poll() is not None:
             continue
 
@@ -3826,7 +3825,6 @@ def _wait_for_vllm_slot_health(
                 if st.st_size != last_log_size or st.st_mtime > last_log_mtime:
                     last_log_size = st.st_size
                     last_log_mtime = st.st_mtime
-                    last_activity_mono = now
                     ms = _read_vllm_log_tail_milestone(log_path)
                     if ms:
                         last_milestone = ms
@@ -3841,19 +3839,11 @@ def _wait_for_vllm_slot_health(
                     last_progress_emit_mono = now
                     last_emitted_milestone = last_milestone
 
-            if eff_stall_sec is not None and (now - last_activity_mono) >= eff_stall_sec:
-                raise TimeoutError(
-                    f"{engine_label} on {host}:{port} stalled with no log activity for "
-                    f"{now - last_activity_mono:.1f}s (total elapsed {now - start_mono:.1f}s; "
-                    f"last_err={last_err}; last_milestone={last_milestone or 'none'})."
-                )
-
-        time.sleep(min(float(poll_interval_sec), max(0.02, deadline - time.monotonic())))
-
-    raise TimeoutError(
-        f"Timed out waiting {timeout_sec:.1f}s for {engine_label} health on {host}:{port} "
-        f"({last_err}; last_milestone={last_milestone or 'none'})."
-    )
+        if cancel_event is not None:
+            if cancel_event.wait(eff_poll_interval):
+                raise RuntimeError(f"{engine_label} startup wait on {host}:{port} cancelled.")
+        else:
+            time.sleep(eff_poll_interval)
 
 
 def _query_live_engine_metadata(host: str, port: int, *, engine: str = "vllm") -> Dict[str, Any]:
@@ -3959,13 +3949,13 @@ def _default_spawn_vllm_process_slot(
     max_num_batched_tokens: Optional[int] = None,
     active_slot_count: int = 1,
     arch_meta: Optional[Mapping[str, Any]] = None,
-    health_timeout_sec: float = 300.0,
     enable_vision: Optional[bool] = None,
     online_quantization: Optional[str] = None,
     online_quantization_config: Optional[Mapping[str, Any]] = None,
     use_ple_disk_offload: bool = False,
     allow_context_retry: bool = True,
     catalog_payload: Optional[Mapping[str, Any]] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> EngineProcessSlot:
     """Spawns a native `vllm serve` child process group (`start_new_session=True`), awaits `/health`,
     performs at most ONE bounded retry if vLLM itself reports a smaller feasible `estimated maximum model length is <N>` (>= 4096),
@@ -4066,28 +4056,15 @@ def _default_spawn_vllm_process_slot(
             log_path=str(log_file),
             healthy=False,
         )
-        is_q4_slot = bool(flags.get("is_qwen4"))
-        eff_health_timeout = max(float(health_timeout_sec), 900.0) if is_q4_slot else float(health_timeout_sec)
-        raw_boot_stall = os.environ.get("PLATODOOM_BOOT_STALL_TIMEOUT_SEC", "").strip()
-        eff_stall_timeout: Optional[float] = None
-        if raw_boot_stall:
-            try:
-                parsed_stall = float(raw_boot_stall)
-                if parsed_stall > 0:
-                    eff_stall_timeout = parsed_stall
-            except ValueError:
-                eff_stall_timeout = None
-        eff_emit_progress = bool(is_q4_slot or eff_health_timeout >= 60.0)
         try:
             _wait_for_vllm_slot_health(
                 host=host,
                 port=port,
                 process=proc,
-                timeout_sec=eff_health_timeout,
                 log_path=str(log_file),
-                stall_timeout_sec=eff_stall_timeout,
-                emit_progress=eff_emit_progress,
+                emit_progress=True,
                 engine_label="vllm",
+                cancel_event=cancel_event,
             )
             v_slot.healthy = True
             live_meta = _query_live_engine_metadata(host, port, engine="vllm")
@@ -4099,6 +4076,8 @@ def _default_spawn_vllm_process_slot(
             return v_slot
         except Exception as first_exc:
             _terminate_slot_process_group(v_slot, timeout_sec=5.0, poll_vram=True)
+            if cancel_event is not None and cancel_event.is_set():
+                raise first_exc
             reported_max = getattr(first_exc, "reported_max_model_len", None)
             if reported_max is None and log_file.is_file():
                 try:
@@ -4161,8 +4140,8 @@ def _default_spawn_llama_server_process_slot(
     gguf_pattern: Optional[str] = None,
     llama_server_bin: Optional[str] = None,
     memory_placement: str = "hybrid_gpu_cpu_offload",
-    health_timeout_sec: float = 600.0,
     catalog_payload: Optional[Mapping[str, Any]] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> EngineProcessSlot:
     """Spawns a native CUDA `llama-server` child process group with `--fit on --flash-attn on --jinja`."""
     resolved_bin_path = _resolve_llama_server_bin(llama_server_bin, catalog_payload=catalog_payload)
@@ -4242,24 +4221,14 @@ def _default_spawn_llama_server_process_slot(
         healthy=False,
     )
     try:
-        raw_llama_stall = os.environ.get("PLATODOOM_BOOT_STALL_TIMEOUT_SEC", "").strip()
-        eff_llama_stall: Optional[float] = None
-        if raw_llama_stall:
-            try:
-                parsed_l_stall = float(raw_llama_stall)
-                if parsed_l_stall > 0:
-                    eff_llama_stall = parsed_l_stall
-            except ValueError:
-                eff_llama_stall = None
         _wait_for_vllm_slot_health(
             host=host,
             port=port,
             process=proc,
-            timeout_sec=float(health_timeout_sec),
             log_path=str(log_file),
-            stall_timeout_sec=eff_llama_stall,
             emit_progress=True,
             engine_label="llama.cpp",
+            cancel_event=cancel_event,
         )
         slot.healthy = True
         live_meta = _query_live_engine_metadata(host, port, engine="llama.cpp")
@@ -4646,14 +4615,192 @@ def _make_probe_png_data_url_local() -> str:
     return "data:image/png;base64," + _b64.b64encode(png_bytes).decode("ascii")
 
 
+def _connect_upstream_http(
+    host: str,
+    port: int,
+    *,
+    connect_timeout_sec: float = 10.0,
+    read_timeout_sec: Optional[float] = None,
+) -> http.client.HTTPConnection:
+    """Opens a loopback/upstream TCP connection with a bounded connect timeout, then applies `read_timeout_sec` (default `None` = unbounded) and `TCP_NODELAY`."""
+    eff_connect = max(0.5, float(connect_timeout_sec))
+    eff_read = None if read_timeout_sec is None else max(0.1, float(read_timeout_sec))
+    if eff_read is not None:
+        eff_connect = min(eff_connect, eff_read)
+    conn = http.client.HTTPConnection(str(host), int(port), timeout=eff_connect)
+    try:
+        conn.connect()
+        if conn.sock is not None:
+            conn.sock.settimeout(eff_read)
+            try:
+                conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except Exception:
+                pass
+        conn.timeout = eff_read  # type: ignore[assignment]
+        return conn
+    except Exception:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        raise
+
+
+class _ChildProcessExitAbortWatcher:
+    """Watches an optional child engine process during a blocking loopback HTTP read and immediately aborts the socket if the child exits."""
+
+    def __init__(
+        self,
+        process: Optional[Any],
+        on_exit: Callable[[], None],
+        *,
+        poll_interval_sec: float = 0.25,
+    ) -> None:
+        self._process = process
+        self._on_exit = on_exit
+        self._poll_interval_sec = max(0.02, float(poll_interval_sec))
+        self.exited = threading.Event()
+        self.returncode: Optional[int] = None
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        proc = self._process
+        if proc is None or not hasattr(proc, "poll"):
+            return
+        try:
+            rc = proc.poll()
+        except Exception:
+            rc = -1
+        if rc is not None:
+            self.returncode = int(rc)
+            self._trigger()
+            return
+        self._thread = threading.Thread(
+            target=self._run,
+            name="colab-child-exit-abort-watcher",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread is not None and self._thread.is_alive():
+            try:
+                self._thread.join(timeout=0.5)
+            except Exception:
+                pass
+
+    def _run(self) -> None:
+        proc = self._process
+        while not self._stop_event.is_set() and not self.exited.is_set():
+            try:
+                rc = proc.poll()
+            except Exception:
+                rc = -1
+            if rc is not None:
+                self.returncode = int(rc)
+                self._trigger()
+                return
+            self._stop_event.wait(self._poll_interval_sec)
+
+    def _trigger(self) -> None:
+        if not self.exited.is_set():
+            self.exited.set()
+            try:
+                self._on_exit()
+            except Exception:
+                pass
+
+
+def _post_loopback_warmup_json(
+    port: int,
+    path: str,
+    payload: Mapping[str, Any],
+    headers: Mapping[str, str],
+    *,
+    connect_timeout_sec: float = 10.0,
+    process: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Executes a loopback POST with bounded TCP connect and unbounded read, aborting immediately on child crash or HTTP error."""
+    raw_req = json.dumps(dict(payload), ensure_ascii=False).encode("utf-8")
+    req_headers = dict(headers or {})
+    req_headers.setdefault("Content-Type", "application/json")
+    req_headers.setdefault("Accept", "application/json")
+    req_headers["Content-Length"] = str(len(raw_req))
+    req_headers["Connection"] = "close"
+
+    conn = _connect_upstream_http(
+        "127.0.0.1",
+        int(port),
+        connect_timeout_sec=connect_timeout_sec,
+        read_timeout_sec=None,
+    )
+    raw_sock = conn.sock
+    sock_lock = threading.Lock()
+
+    def _abort_sock() -> None:
+        with sock_lock:
+            s_ref = raw_sock
+            if s_ref is not None:
+                try:
+                    s_ref.shutdown(socket.SHUT_RDWR)
+                except Exception:
+                    pass
+                try:
+                    s_ref.close()
+                except Exception:
+                    pass
+
+    watcher = _ChildProcessExitAbortWatcher(process, _abort_sock)
+    watcher.start()
+    try:
+        if watcher.exited.is_set():
+            raise RuntimeError(
+                f"Backing engine process exited (code={watcher.returncode}) before loopback warmup POST {path}."
+            )
+        conn.request("POST", str(path), body=raw_req, headers=req_headers)
+        resp = conn.getresponse()
+        raw_resp = resp.read().decode("utf-8", errors="replace")
+        status = int(resp.status)
+    except Exception as exc:
+        if watcher.exited.is_set():
+            raise RuntimeError(
+                f"Backing engine process exited (code={watcher.returncode}) during loopback warmup POST {path}."
+            ) from exc
+        raise
+    finally:
+        watcher.stop()
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    if watcher.exited.is_set():
+        raise RuntimeError(
+            f"Backing engine process exited (code={watcher.returncode}) during loopback warmup POST {path}."
+        )
+    if status != 200:
+        raise RuntimeError(f"Loopback warmup POST {path} returned HTTP {status}: {raw_resp[:1000]}")
+    try:
+        parsed = json.loads(raw_resp) if raw_resp.strip() else {}
+    except Exception as exc:
+        raise RuntimeError(f"Loopback warmup POST {path} returned non-JSON body: {raw_resp[:500]}") from exc
+    if not isinstance(parsed, dict):
+        raise RuntimeError(f"Loopback warmup POST {path} returned unexpected JSON payload type: {type(parsed).__name__}")
+    return parsed
+
+
 def _verify_slot_multimodal_readiness(
     host: str,
     port: int,
     model_alias: str,
     engine: str = "vllm",
-    timeout_sec: float = 90.0,
+    *,
+    process: Optional[Any] = None,
+    log_path: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Verifies a freshly booted Vision-ON subprocess slot actually processes a 32x32 PNG image_url probe."""
+    """Verifies a freshly booted Vision-ON subprocess slot actually processes a 32x32 PNG image_url probe (bounded connect, zero artificial read kill timer)."""
     probe_payload = {
         "model": model_alias,
         "messages": [
@@ -4670,17 +4817,38 @@ def _verify_slot_multimodal_readiness(
         "stream": False,
         "chat_template_kwargs": {"enable_thinking": False},
     }
-    status_code, resp = _proxy_chat_completion_to_vllm_slot(
-        host,
-        int(port),
-        model_alias,
-        probe_payload,
-        timeout_sec=float(timeout_sec),
-        engine=engine,
-    )
+
+    def _read_diag_excerpt() -> str:
+        if log_path and os.path.isfile(str(log_path)):
+            try:
+                raw_log = Path(str(log_path)).read_text(encoding="utf-8", errors="replace")
+                return str(extract_vllm_root_cause_diagnostic(raw_log).get("diagnostic_excerpt") or "").strip()
+            except Exception:
+                return ""
+        return ""
+
+    try:
+        status_code, resp = _proxy_chat_completion_to_vllm_slot(
+            host,
+            int(port),
+            model_alias,
+            probe_payload,
+            timeout_sec=None,
+            engine=engine,
+            process=process,
+        )
+    except Exception as exc:
+        diag = _read_diag_excerpt()
+        raise RuntimeError(
+            f"Live multimodal PNG readiness probe failed for '{model_alias}' (engine={engine}): {exc}"
+            + (f"\nDiagnostic log excerpt:\n{diag}" if diag else "")
+        ) from exc
+
     if status_code != 200 or not isinstance(resp, Mapping) or not resp.get("choices"):
+        diag = _read_diag_excerpt()
         raise RuntimeError(
             f"Live multimodal PNG readiness probe failed for '{model_alias}' (engine={engine}, status={status_code}): {resp}"
+            + (f"\nDiagnostic log excerpt:\n{diag}" if diag else "")
         )
     return {"ok": True, "status_code": status_code, "vision_verified": True}
 
@@ -4850,24 +5018,46 @@ def _proxy_chat_completion_to_vllm_slot(
     slot_port: int,
     slot_alias: str,
     payload: Mapping[str, Any],
-    timeout_sec: float = 300.0,
+    timeout_sec: Optional[float] = None,
     *,
     engine: str = "vllm",
+    connect_timeout_sec: float = 10.0,
+    process: Optional[Any] = None,
 ) -> Tuple[int, Dict[str, Any]]:
-    """Forwards non-streaming `/v1/chat/completions` locklessly to `vllm serve` or `llama-server`."""
-    eff_timeout = max(float(timeout_sec), 600.0) if engine == "llama.cpp" else float(timeout_sec)
+    """Forwards non-streaming `/v1/chat/completions` locklessly to `vllm serve` or `llama-server` with bounded TCP connect and zero default read cutoff."""
     norm_payload = _normalize_openai_chat_request_for_vllm(payload, target_model_alias=slot_alias, engine=engine)
     norm_payload["stream"] = False
     raw_req = json.dumps(norm_payload, ensure_ascii=False).encode("utf-8")
 
-    conn = http.client.HTTPConnection(str(slot_host), int(slot_port), timeout=eff_timeout)
+    conn = _connect_upstream_http(
+        str(slot_host),
+        int(slot_port),
+        connect_timeout_sec=connect_timeout_sec,
+        read_timeout_sec=timeout_sec,
+    )
+    raw_sock = conn.sock
+    sock_lock = threading.Lock()
+
+    def _abort_sock() -> None:
+        with sock_lock:
+            s_ref = raw_sock
+            if s_ref is not None:
+                try:
+                    s_ref.shutdown(socket.SHUT_RDWR)
+                except Exception:
+                    pass
+                try:
+                    s_ref.close()
+                except Exception:
+                    pass
+
+    watcher = _ChildProcessExitAbortWatcher(process, _abort_sock)
+    watcher.start()
     try:
-        conn.connect()
-        if conn.sock is not None:
-            try:
-                conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            except Exception:
-                pass
+        if watcher.exited.is_set():
+            raise RuntimeError(
+                f"Upstream {engine} process exited (code={watcher.returncode}) before /v1/chat/completions."
+            )
         conn.request(
             "POST",
             "/v1/chat/completions",
@@ -4877,11 +5067,23 @@ def _proxy_chat_completion_to_vllm_slot(
         resp = conn.getresponse()
         raw_resp = resp.read().decode("utf-8", errors="replace")
         status = int(resp.status)
+    except Exception as exc:
+        if watcher.exited.is_set():
+            raise RuntimeError(
+                f"Upstream {engine} process exited (code={watcher.returncode}) during /v1/chat/completions."
+            ) from exc
+        raise
     finally:
+        watcher.stop()
         try:
             conn.close()
         except Exception:
             pass
+
+    if watcher.exited.is_set():
+        raise RuntimeError(
+            f"Upstream {engine} process exited (code={watcher.returncode}) during /v1/chat/completions."
+        )
 
     try:
         parsed = json.loads(raw_resp) if raw_resp else {}
@@ -4979,12 +5181,12 @@ def _proxy_sse_chat_completion_to_vllm_slot(
     slot_port: int,
     slot_alias: str,
     payload: Mapping[str, Any],
-    timeout_sec: float = 300.0,
+    timeout_sec: Optional[float] = None,
     *,
     engine: str = "vllm",
+    connect_timeout_sec: float = 10.0,
 ) -> None:
-    """Streams SSE chunks line-by-line from `vllm serve` or `llama-server` with immediate `SHUT_RDWR` abort propagation during both prefill and streaming."""
-    eff_timeout = max(float(timeout_sec), 600.0) if engine == "llama.cpp" else float(timeout_sec)
+    """Streams SSE chunks line-by-line from `vllm serve` or `llama-server` with bounded connect, zero default read cutoff, and immediate `SHUT_RDWR` abort propagation during both prefill and streaming."""
     client_sock = getattr(handler, "connection", None)
     if client_sock is not None:
         try:
@@ -4996,7 +5198,7 @@ def _proxy_sse_chat_completion_to_vllm_slot(
     norm_payload["stream"] = True
     raw_req = json.dumps(norm_payload, ensure_ascii=False).encode("utf-8")
 
-    conn = http.client.HTTPConnection(str(slot_host), int(slot_port), timeout=eff_timeout)
+    conn: Optional[http.client.HTTPConnection] = None
     resp: Optional[http.client.HTTPResponse] = None
     raw_sock: Optional[socket.socket] = None
     sock_close_lock = threading.Lock()
@@ -5075,13 +5277,13 @@ def _proxy_sse_chat_completion_to_vllm_slot(
             })
 
     try:
-        conn.connect()
+        conn = _connect_upstream_http(
+            str(slot_host),
+            int(slot_port),
+            connect_timeout_sec=connect_timeout_sec,
+            read_timeout_sec=timeout_sec,
+        )
         raw_sock = conn.sock
-        if raw_sock is not None:
-            try:
-                raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            except Exception:
-                pass
         disconnect_monitor = _ClientDisconnectMonitor(client_sock, _abort_upstream_socket)
         disconnect_monitor.start()
 
@@ -5242,10 +5444,11 @@ def _proxy_sse_chat_completion_to_vllm_slot(
                 resp.close()
             except Exception:
                 pass
-        try:
-            conn.close()
-        except Exception:
-            pass
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def _proxy_stream_to_token_queue(
@@ -5255,23 +5458,22 @@ def _proxy_stream_to_token_queue(
     payload: Mapping[str, Any],
     token_queue: queue.Queue,
     abort_event: threading.Event,
-    timeout_sec: float = 300.0,
+    timeout_sec: Optional[float] = None,
     *,
     engine: str = "vllm",
+    connect_timeout_sec: float = 10.0,
 ) -> None:
-    eff_timeout = max(float(timeout_sec), 600.0) if engine == "llama.cpp" else float(timeout_sec)
     norm_payload = _normalize_openai_chat_request_for_vllm(payload, target_model_alias=slot_alias, engine=engine)
     norm_payload["stream"] = True
     raw_req = json.dumps(norm_payload, ensure_ascii=False).encode("utf-8")
-    conn = http.client.HTTPConnection(str(slot_host), int(slot_port), timeout=eff_timeout)
+    conn = _connect_upstream_http(
+        str(slot_host),
+        int(slot_port),
+        connect_timeout_sec=connect_timeout_sec,
+        read_timeout_sec=timeout_sec,
+    )
     resp: Optional[http.client.HTTPResponse] = None
     try:
-        conn.connect()
-        if conn.sock is not None:
-            try:
-                conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            except Exception:
-                pass
         conn.request(
             "POST",
             "/v1/chat/completions",
@@ -5440,6 +5642,7 @@ class BatchedQwen35ServingEngine:
         self.switch_in_progress: Optional[str] = None
         self.last_switch_error: Optional[str] = None
         self._shutdown_requested: bool = False
+        self._shutdown_event = threading.Event()
         self._switch_job_state: Dict[str, Any] = {
             "status": "idle",
             "job_id": None,
@@ -5686,6 +5889,7 @@ class BatchedQwen35ServingEngine:
 
     def close(self) -> None:
         self._shutdown_requested = True
+        self._shutdown_event.set()
         self._evict_loaded_model(verify_vram_reclaimed=False, terminate_timeout_sec=2.5)
 
     def get_switch_job_status(self) -> Dict[str, Any]:
@@ -5729,6 +5933,18 @@ class BatchedQwen35ServingEngine:
             }
 
         try:
+            if self._switch_job_state.get("status") == "running":
+                in_prog = self.switch_in_progress or (self._switch_job_state.get("target_model") or "active")
+                msg = f"Model switch already in progress ('{in_prog}'). Poll GET /v1/internal/switch-status."
+                return {
+                    "ok": False,
+                    "http_status": 409,
+                    "code": "switch_in_progress",
+                    "switching_to": in_prog,
+                    "error": {"code": "SWITCH_IN_PROGRESS", "message": msg},
+                    "requested_model": model_alias,
+                    "diagnostic": msg,
+                }
             clean_alias, inline_prec = _split_alias_and_precision(model_alias)
             eff_prec = switch_kwargs.get("precision") or inline_prec
             hf_repo_id = switch_kwargs.get("hf_repo_id")
@@ -5846,6 +6062,192 @@ class BatchedQwen35ServingEngine:
             "poll_url": "/v1/internal/switch-status",
         }
 
+    def start_load_model_stack_async(
+        self,
+        stack_specs: Sequence[str | Dict[str, Any]],
+        *,
+        sync_callback: Optional[Callable[[], None]] = None,
+        **load_kwargs: Any,
+    ) -> Dict[str, Any]:
+        """Tunnel-safe async multi-model stack loader: validates lock, cardinality, and VRAM fit synchronously (<20ms),
+        then executes staging + eviction + multi-slot engine boot in a background worker and returns HTTP 202 Accepted.
+        Shares `_switch_job_state` and `GET /v1/internal/switch-status` with `start_switch_model_async`.
+        """
+        if not self._control_lock.acquire(blocking=False):
+            in_prog = self.switch_in_progress or (self._switch_job_state.get("target_model") or "active")
+            msg = f"Model stack transition already in progress ('{in_prog}'). Poll GET /v1/internal/switch-status."
+            return {
+                "ok": False,
+                "http_status": 409,
+                "code": "switch_in_progress",
+                "switching_to": in_prog,
+                "error": {"code": "SWITCH_IN_PROGRESS", "message": msg},
+                "diagnostic": msg,
+            }
+
+        try:
+            if self._switch_job_state.get("status") == "running":
+                in_prog = self.switch_in_progress or (self._switch_job_state.get("target_model") or "active")
+                msg = f"Model stack transition already in progress ('{in_prog}'). Poll GET /v1/internal/switch-status."
+                return {
+                    "ok": False,
+                    "http_status": 409,
+                    "code": "switch_in_progress",
+                    "switching_to": in_prog,
+                    "error": {"code": "SWITCH_IN_PROGRESS", "message": msg},
+                    "diagnostic": msg,
+                }
+
+            agent_counts = load_kwargs.get("agent_counts")
+            items = list(stack_specs or [])
+            if not items and agent_counts:
+                items = [{"alias": k, "agent_count": int(v)} for k, v in agent_counts.items()]
+            if not items:
+                msg = "Invalid stack payload: at least 1 model is required."
+                return {"ok": False, "http_status": 400, "code": "invalid_stack_cardinality", "diagnostic": msg}
+
+            eff_cache_root = load_kwargs.get("cache_root") or os.environ.get("PLATODOOM_MODEL_CACHE_DIR", "/content/models")
+            hw = self.get_live_hardware_snapshot(cache_root=eff_cache_root)
+            hardware_tier = load_kwargs.get("hardware_tier")
+            if hardware_tier:
+                hw = dict(hw)
+                hw["gpu_tier"] = str(hardware_tier)
+
+            active_specs: List[Dict[str, Any]] = []
+            inactive_specs: List[Dict[str, Any]] = []
+            for raw_it in items:
+                if isinstance(raw_it, Mapping):
+                    s_alias = str(raw_it.get("alias") or raw_it.get("model_alias") or raw_it.get("model") or "").strip()
+                    s_agents = int(raw_it.get("agent_count", (agent_counts or {}).get(s_alias, 1)))
+                    item_d = dict(raw_it)
+                    item_d["alias"] = s_alias
+                    item_d["agent_count"] = s_agents
+                else:
+                    s_alias = str(raw_it).strip()
+                    s_agents = int((agent_counts or {}).get(s_alias, 1))
+                    item_d = {"alias": s_alias, "agent_count": s_agents}
+                if s_agents <= 0:
+                    inactive_specs.append(item_d)
+                else:
+                    active_specs.append(item_d)
+
+            if len(active_specs) > 3:
+                msg = f"Invalid active stack cardinality {len(active_specs)} > 3."
+                return {"ok": False, "http_status": 400, "code": "invalid_stack_cardinality", "diagnostic": msg}
+
+            eff_vision = _parse_optional_bool_flag(load_kwargs.get("enable_vision"), field_name="enable_vision")
+            engine_preference = load_kwargs.get("engine_preference")
+            selections: List[Dict[str, Any]] = []
+            sum_gpu_weights = 0.0
+            for item_d in active_specs:
+                raw_slot_vis = item_d.get("enable_vision") if "enable_vision" in item_d else item_d.get("vision")
+                slot_vis = (
+                    _parse_optional_bool_flag(raw_slot_vis, field_name="enable_vision")
+                    if raw_slot_vis is not None
+                    else eff_vision
+                )
+                sel = select_colab_engine_and_artifact(
+                    item_d["alias"],
+                    hardware=hw,
+                    engine_preference=item_d.get("engine") or item_d.get("engine_preference") or engine_preference,
+                    requested_precision=item_d.get("precision"),
+                    gguf_repo_id=item_d.get("gguf_repo_id"),
+                    gguf_file=item_d.get("gguf_file"),
+                    mmproj_file=item_d.get("mmproj_file"),
+                    enable_vision=bool(slot_vis is True),
+                    existing_staged_gib=_dir_size_gib(Path(str(item_d["hf_repo_id"]))) if (item_d.get("hf_repo_id") and os.path.exists(str(item_d["hf_repo_id"]))) else 0.0,
+                    catalog_payload=self._catalog_payload,
+                )
+                if not sel.get("ok"):
+                    return {
+                        "ok": False,
+                        "http_status": int(sel.get("http_status") or 507),
+                        "code": str(sel.get("code") or "insufficient_vram"),
+                        "diagnostic": str(sel.get("diagnostic") or "Stack slot cannot fit on hardware."),
+                    }
+                if sel["engine"] == "vllm":
+                    sum_gpu_weights += float(sel.get("gpu_weights_gib") or 0.0)
+                selections.append(sel)
+
+            if len(active_specs) > 1 and hw["vram_total_gib"] > 0.0 and sum_gpu_weights >= hw["vram_total_gib"]:
+                diag = (
+                    f"Aggregate declared weights ({sum_gpu_weights:.2f} GiB) >= physical VRAM ({hw['vram_total_gib']:.2f} GiB) "
+                    f"on {hw['gpu_tier']}."
+                )
+                return {"ok": False, "http_status": 507, "code": "insufficient_vram", "diagnostic": diag}
+
+            job_id = f"st-{int(time.time() * 1000)}"
+            target_aliases = (
+                [str(sel["model_alias"]) for sel in selections]
+                if selections
+                else [_split_alias_and_precision(str(m.get("alias") or ""))[0] for m in inactive_specs]
+            )
+            target_label = ",".join(a for a in target_aliases if a)
+            target_engine = str(selections[0]["engine"]) if selections else "none"
+            target_prec = str(selections[0].get("precision") or "") if selections else ""
+            self._switch_job_state = {
+                "status": "running",
+                "job_id": job_id,
+                "target_model": target_label,
+                "target_models": list(target_aliases),
+                "engine": target_engine,
+                "precision": target_prec,
+                "stage": "queued",
+                "started_at": time.time(),
+                "finished_at": None,
+                "http_status": 202,
+                "result": None,
+            }
+        finally:
+            self._control_lock.release()
+
+        def _bg_stack_worker() -> None:
+            try:
+                res = self.load_model_stack(stack_specs, **load_kwargs)
+                if callable(sync_callback):
+                    try:
+                        sync_callback()
+                    except Exception:
+                        pass
+                ok_flag = bool(res.get("ok"))
+                self._switch_job_state.update({
+                    "status": "succeeded" if ok_flag else "failed",
+                    "stage": "succeeded" if ok_flag else "failed",
+                    "finished_at": time.time(),
+                    "http_status": int(res.get("http_status", 200 if ok_flag else 500)),
+                    "result": res,
+                })
+            except Exception as bg_exc:
+                err_res = {
+                    "ok": False,
+                    "http_status": 500,
+                    "code": "load_stack_internal_error",
+                    "error": {"code": "LOAD_STACK_INTERNAL_ERROR", "message": str(bg_exc)},
+                    "diagnostic": str(bg_exc),
+                }
+                self.last_switch_error = str(bg_exc)
+                self._switch_job_state.update({
+                    "status": "failed",
+                    "stage": "failed",
+                    "finished_at": time.time(),
+                    "http_status": 500,
+                    "result": err_res,
+                })
+
+        threading.Thread(target=_bg_stack_worker, name=f"colab-stack-{job_id}", daemon=True).start()
+        return {
+            "ok": True,
+            "accepted": True,
+            "http_status": 202,
+            "status": "running",
+            "job_id": job_id,
+            "target_model": target_label,
+            "target_models": list(target_aliases),
+            "engine": target_engine,
+            "precision": target_prec,
+            "poll_url": "/v1/internal/switch-status",
+        }
+
     def _is_explicitly_inactive_model(self, requested_model: Optional[str]) -> bool:
         if not self.inactive_unloaded_models or not requested_model or not str(requested_model).strip():
             return False
@@ -5925,6 +6327,7 @@ class BatchedQwen35ServingEngine:
                 "gguf_pattern": selection.get("gguf_pattern"),
                 "memory_placement": placement,
                 "catalog_payload": self._catalog_payload,
+                "cancel_event": self._shutdown_event,
             }
             return self._invoke_spawner_filtered(spawner, sp_kwargs)
 
@@ -5951,6 +6354,7 @@ class BatchedQwen35ServingEngine:
             "online_quantization_config": selection.get("online_quantization_config"),
             "use_ple_disk_offload": bool(selection.get("use_ple_disk_offload", False)),
             "catalog_payload": self._catalog_payload,
+            "cancel_event": self._shutdown_event,
         }
         return self._invoke_spawner_filtered(spawner, sp_kwargs)
 
@@ -6254,6 +6658,8 @@ class BatchedQwen35ServingEngine:
                             int(e_slot.port),
                             e_slot.alias,
                             engine=e_slot.engine,
+                            process=e_slot.process,
+                            log_path=e_slot.log_path,
                         )
                 else:
                     if new_model is not None:
@@ -6465,6 +6871,7 @@ class BatchedQwen35ServingEngine:
                 return {"ok": False, "http_status": 507, "code": "insufficient_vram", "diagnostic": diag}
 
             # Stage before evicting active slots
+            self._set_switch_job_stage("staging")
             staged_dirs: Dict[str, Optional[str]] = {}
             for item_d, sel, slot_vis in selections:
                 s_alias = str(sel["model_alias"])
@@ -6508,7 +6915,18 @@ class BatchedQwen35ServingEngine:
                 else:
                     staged_dirs[s_alias] = None
 
+            if self._shutdown_requested:
+                msg = "Model stack load aborted because owner shutdown was requested."
+                return {
+                    "ok": False,
+                    "http_status": 503,
+                    "code": "shutdown_in_progress",
+                    "error": {"code": "SHUTDOWN_IN_PROGRESS", "message": msg},
+                    "diagnostic": msg,
+                }
+
             if self.loaded_models:
+                self._set_switch_job_stage("evicting_prior")
                 reclaim_res = self._evict_loaded_model(verify_vram_reclaimed=True)
                 if not reclaim_res.get("vram_reclaimed", True):
                     msg = f"GPU VRAM failed to reclaim before stack load (free={reclaim_res.get('free_vram_gb')} GiB)."
@@ -6521,6 +6939,7 @@ class BatchedQwen35ServingEngine:
             try:
                 hw_fresh = self.get_live_hardware_snapshot(cache_root=eff_cache_root)
                 for idx, (item_d, sel, slot_vis) in enumerate(selections):
+                    self._set_switch_job_stage(f"booting_{sel['engine']}")
                     s_alias = str(sel["model_alias"])
                     s_repo = str(item_d.get("hf_repo_id") or sel["hf_repo_id"])
                     s_role = str(item_d.get("role") or ("primary" if idx == 0 else f"slot_{idx + 1}"))
@@ -6646,6 +7065,7 @@ class BatchedQwen35ServingEngine:
                     slot.alias,
                     payload,
                     engine=slot.engine,
+                    process=getattr(slot.vllm_slot, "process", None),
                 )
             if status_code >= 400:
                 raise _UpstreamHTTPStatusError(status_code, resp)
@@ -7053,16 +7473,21 @@ def build_openai_request_handler(
                 self._send_json(400, {"ok": False, "http_status": 400, "code": "invalid_stack_payload", "error": "Missing or non-list 'models' parameter."})
                 return
             raw_vis = body.get("enable_vision") if "enable_vision" in body else body.get("vision")
-            res = engine.load_model_stack(
-                raw_models,
-                hardware_tier=body.get("hardware_tier") or body.get("gpu_tier"),
-                stack_preset=body.get("stack_preset"),
-                cache_root=_validate_safe_cache_root(body.get("cache_root")),
-                agent_counts=raw_agent_counts if isinstance(raw_agent_counts, Mapping) else None,
-                enable_vision=_parse_optional_bool_flag(raw_vis, field_name="enable_vision"),
-                engine_preference=body.get("engine_preference") or body.get("engine"),
-                max_model_len=body.get("max_model_len"),
-            )
+            load_kwargs = {
+                "hardware_tier": body.get("hardware_tier") or body.get("gpu_tier"),
+                "stack_preset": body.get("stack_preset"),
+                "cache_root": _validate_safe_cache_root(body.get("cache_root")),
+                "agent_counts": raw_agent_counts if isinstance(raw_agent_counts, Mapping) else None,
+                "enable_vision": _parse_optional_bool_flag(raw_vis, field_name="enable_vision"),
+                "engine_preference": body.get("engine_preference") or body.get("engine"),
+                "max_model_len": body.get("max_model_len"),
+            }
+            use_async = bool(body.get("async") or body.get("async_mode"))
+            if use_async:
+                res = engine.start_load_model_stack_async(raw_models, sync_callback=_sync_ns, **load_kwargs)
+                self._send_json(int(res.get("http_status", 202 if res.get("ok") else 507)), res)
+                return
+            res = engine.load_model_stack(raw_models, **load_kwargs)
             _sync_ns()
             self._send_json(int(res.get("http_status", 200 if res.get("ok") else 507)), res)
 
@@ -7464,31 +7889,32 @@ if http_srv is not None:
     threading.Thread(target=http_srv.serve_forever, daemon=True).start()
     _primary_slot_c4 = next(iter(loaded_models_registry.values()), None)
     _primary_engine_c4 = getattr(_primary_slot_c4, "engine", "vllm") if _primary_slot_c4 is not None else "vllm"
-    _warmup_timeout = 360.0 if _primary_engine_c4 == "llama.cpp" else 240.0
+    _primary_proc_c4 = getattr(getattr(_primary_slot_c4, "vllm_slot", None), "process", None) if _primary_slot_c4 is not None else None
     _warmup_headers = {"Content-Type": "application/json"}
     _warmup_tok = os.environ.get("PLATODOOM_TUNNEL_TOKEN") or os.environ.get("SANDCASTLE_VLLM_API_KEY")
     if _warmup_tok:
         _warmup_headers["Authorization"] = f"Bearer {_warmup_tok}"
     if _primary_engine_c4 in ("vllm", "llama.cpp"):
         try:
-            _w_req = urllib.request.Request(
-                "http://127.0.0.1:8000/v1/chat/completions",
-                data=json.dumps({
+            _post_loopback_warmup_json(
+                8000,
+                "/v1/chat/completions",
+                {
                     "model": active_served_model or "default",
                     "messages": [{"role": "user", "content": "ping"}],
                     "max_tokens": 8,
                     "temperature": 0.0,
                     "chat_template_kwargs": {"enable_thinking": False},
-                }).encode("utf-8"),
-                headers=_warmup_headers,
-                method="POST",
+                },
+                _warmup_headers,
+                connect_timeout_sec=10.0,
+                process=_primary_proc_c4,
             )
-            with urllib.request.urlopen(_w_req, timeout=_warmup_timeout) as _w_resp:
-                _ = _w_resp.read()
             if bool(getattr(_primary_slot_c4, "vision", False)):
-                _w_vis_req = urllib.request.Request(
-                    "http://127.0.0.1:8000/v1/chat/completions",
-                    data=json.dumps({
+                _post_loopback_warmup_json(
+                    8000,
+                    "/v1/chat/completions",
+                    {
                         "model": active_served_model or "default",
                         "messages": [
                             {
@@ -7502,12 +7928,11 @@ if http_srv is not None:
                         "max_tokens": 8,
                         "temperature": 0.0,
                         "chat_template_kwargs": {"enable_thinking": False},
-                    }).encode("utf-8"),
-                    headers=_warmup_headers,
-                    method="POST",
+                    },
+                    _warmup_headers,
+                    connect_timeout_sec=10.0,
+                    process=_primary_proc_c4,
                 )
-                with urllib.request.urlopen(_w_vis_req, timeout=_warmup_timeout) as _wv_resp:
-                    _ = _wv_resp.read()
                 print(f"Local {_primary_engine_c4} multimodal Vision probe warmed up cleanly on port 8000")
             print(f"Local {_primary_engine_c4} engine warmed up cleanly on port 8000")
         except Exception as _w_exc:

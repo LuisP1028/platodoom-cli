@@ -504,15 +504,20 @@ def test_ac1_idle_timeout_removal_pgid_kill_and_warm_gpu_borrow(tmp_path: Path) 
     assert hc["ok"] is True
     assert hc["action"] == "HEALTHY"
 
-    # Worktree agent & colab server boot stall timeouts disabled by default
+    # Worktree agent & colab server boot timers eliminated completely (FS-029: zero stall or wall-clock boot deadlines)
     with mock.patch.dict(os.environ, {}, clear=False):
         os.environ.pop("PLATODOOM_HTTP_TIMEOUT_SEC", None)
         assert worktree_agent._resolve_worktree_http_timeout() is None
     import inspect
     vllm_src = inspect.getsource(colab_server._default_spawn_vllm_process_slot)
     llama_src = inspect.getsource(colab_server._default_spawn_llama_server_process_slot)
-    assert "eff_stall_timeout: Optional[float] = None" in vllm_src
-    assert "eff_llama_stall: Optional[float] = None" in llama_src
+    wait_src = inspect.getsource(colab_server._wait_for_vllm_slot_health)
+    for forbidden_tok in ("stall_timeout_sec", "PLATODOOM_BOOT_STALL_TIMEOUT_SEC", "health_timeout_sec", "eff_health_timeout"):
+        assert forbidden_tok not in vllm_src
+        assert forbidden_tok not in llama_src
+        assert forbidden_tok not in wait_src
+    assert "timeout_sec" not in inspect.signature(colab_server._wait_for_vllm_slot_health).parameters
+    assert "stall_timeout_sec" not in inspect.signature(colab_server._wait_for_vllm_slot_health).parameters
 
     # 2. POSIX process-group teardown kills child AND grandchild cleanly (0 zombies)
     pid_file = tmp_path / "grandchild.pid"

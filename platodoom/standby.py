@@ -384,10 +384,11 @@ def provision_standby_small_instance(
     model_alias: str,
     gpu_tier: str = "T4",
     workspace_dir: Optional[Path | str] = None,
-    timeout_sec: float = 420.0,
+    timeout_sec: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     100% programmatic, zero-LLM single-attempt Colab standby provisioner for `T4` / `v5e-1`.
+    Defaults `timeout_sec=None` (zero arbitrary wall-clock cold-boot cutoff).
     """
     if not is_small_standby_tier(gpu_tier):
         raise ValueError(
@@ -402,11 +403,12 @@ def provision_standby_small_instance(
 
     ephemeral_token = generate_ephemeral_tunnel_token()
     repo_root = Path(workspace_dir).expanduser().resolve() if workspace_dir else Path.cwd().resolve()
-    bounded_wait_sec = max(1.0, float(timeout_sec))
+    eff_probe_timeout = 5.0 if timeout_sec is None else min(max(1.0, float(timeout_sec)), 5.0)
+    eff_max_wait_sec: Optional[float] = None if timeout_sec is None else max(1.0, float(timeout_sec))
     try:
         return ensure_colab_serving_endpoint(
             repo_dir=repo_root,
-            timeout_sec=min(bounded_wait_sec, 5.0),
+            timeout_sec=eff_probe_timeout,
             auto_provision=True,
             include_global=False,
             headless_launch=True,
@@ -416,7 +418,7 @@ def provision_standby_small_instance(
             gpu_override=norm_tier,
             allow_cross_registry_warm=False,
             explicit_gpu_requested=True,
-            max_wait_sec=bounded_wait_sec,
+            max_wait_sec=eff_max_wait_sec,
         )
     except BaseException:
         try:
