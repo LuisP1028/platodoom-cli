@@ -686,7 +686,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--local-source-dir", type=str, default=None, help="Optional local model directory for cache-model")
     parser.add_argument("--port", type=int, default=0, help="Explicit loopback port for `platodoom films` (default: 0 = automatic ephemeral port)")
     parser.add_argument("--no-open", action="store_true", help="Do not automatically open the system browser for `platodoom films`")
-    parser.add_argument("positional", nargs="*", help="Subcommand (auth, skills, sandcastle, rsi, films, web-api, batch, models, config, init, sessions, history, swarm, cache-model, standby, watchdog) and arguments")
+    parser.add_argument("positional", nargs="*", help="Subcommand (auth, skills, sandcastle, rsi, afk, films, web-api, batch, models, config, init, sessions, history, swarm, cache-model, standby, watchdog) and arguments")
     return parser
 
 
@@ -715,6 +715,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         from platodoom.rsi.cli import run_rsi_cli
 
         return run_rsi_cli(raw_argv[1:])
+
+    if raw_argv and raw_argv[0].lower() == "afk":
+        from platodoom.afk.cli import run_afk_cli
+
+        return run_afk_cli(raw_argv[1:])
+
+    if len(raw_argv) >= 2 and raw_argv[0].lower() == "auth" and raw_argv[1].lower() in ("telegram", "afk"):
+        from platodoom.afk.onboarding import run_auth_afk_cli
+
+        return run_auth_afk_cli(raw_argv[1:])
 
     if raw_argv and raw_argv[0].lower() == "standby":
         from platodoom.standby import main as standby_main
