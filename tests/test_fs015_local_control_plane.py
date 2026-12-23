@@ -446,10 +446,10 @@ class TestConfigCacheModelSwarmAndApiClient(unittest.TestCase):
             ],
         }
         chat_payload = {"choices": [{"message": {"content": "OK"}}]}
-        recorded_timeouts: List[float] = []
+        recorded_timeouts: List[Optional[float]] = []
 
-        def _fake_open(req: Any, timeout: float = 5.0) -> Any:
-            recorded_timeouts.append(float(timeout))
+        def _fake_open(req: Any, timeout: Optional[float] = 5.0) -> Any:
+            recorded_timeouts.append(None if timeout is None else float(timeout))
             url = req.full_url
             if url.endswith("/health"):
                 return _fake_http_response(health_payload)
@@ -475,8 +475,12 @@ class TestConfigCacheModelSwarmAndApiClient(unittest.TestCase):
         self.assertEqual(probe["active_context_length"], 65536)
         self.assertEqual(probe["vram_total_gib"], 39.5)
         self.assertEqual(probe["host_ram_available_gib"], 42.1)
-        # Final request was /v1/chat/completions and must have >= 60.0s timeout for hybrid llama.cpp
-        self.assertGreaterEqual(recorded_timeouts[-1], 60.0)
+        # Point-in-time /v1/models and /health discovery probes remain strictly <= 5.0s
+        for discovery_t in recorded_timeouts[:-1]:
+            self.assertIsNotNone(discovery_t)
+            self.assertLessEqual(float(discovery_t), 5.0)
+        # FS-029: Final /v1/chat/completions readiness probe uses unbounded read timeout (None) instead of 15s/60s cutoffs
+        self.assertIsNone(recorded_timeouts[-1])
 
 
 class TestSessionSwitchShutdownStatusCliAndOmp(unittest.TestCase):

@@ -2069,14 +2069,16 @@ class LocalVisionTransportProxy:
         max_request_image_b64_bytes: int = MAX_REQUEST_IMAGE_B64_BYTES,
         image_ledger: Optional[VisionImageLedger] = None,
         engine: str = "auto",
-        timeout_sec: float = 300.0,
+        timeout_sec: Optional[float] = None,
+        connect_timeout_sec: float = 10.0,
     ) -> None:
         raw_up = str(upstream_base_url or "").strip().rstrip("/")
         if raw_up.endswith("/v1"):
             raw_up = raw_up[:-3].rstrip("/")
         self.upstream_origin = raw_up
         self.api_key = str(api_key or "").strip() or None
-        self.timeout_sec = float(timeout_sec)
+        self.timeout_sec: Optional[float] = None if timeout_sec is None else max(0.1, float(timeout_sec))
+        self.connect_timeout_sec: float = max(1.0, float(connect_timeout_sec))
 
         self._policy_lock = threading.Lock()
         self.vision_enabled = bool(vision_enabled)
@@ -2212,10 +2214,23 @@ class LocalVisionTransportProxy:
 
                 conn: Optional[http.client.HTTPConnection] = None
                 try:
+                    eff_connect = (
+                        min(proxy.connect_timeout_sec, proxy.timeout_sec)
+                        if proxy.timeout_sec is not None
+                        else proxy.connect_timeout_sec
+                    )
                     if scheme == "https":
-                        conn = http.client.HTTPSConnection(host, port, timeout=proxy.timeout_sec)
+                        conn = http.client.HTTPSConnection(host, port, timeout=eff_connect)
                     else:
-                        conn = http.client.HTTPConnection(host, port, timeout=proxy.timeout_sec)
+                        conn = http.client.HTTPConnection(host, port, timeout=eff_connect)
+                    conn.connect()
+                    if conn.sock is not None:
+                        conn.sock.settimeout(proxy.timeout_sec)
+                        try:
+                            conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        except OSError:
+                            pass
+                    conn.timeout = proxy.timeout_sec  # type: ignore[assignment]
                     conn.request(method, target_path, body=raw_body if method in ("POST", "PUT", "PATCH") else None, headers=fwd_headers)
                     resp = conn.getresponse()
 

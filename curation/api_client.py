@@ -90,8 +90,10 @@ def _get_shared_http_client() -> Any:
         return _SHARED_HTTP_CLIENT
 
 
-def _open_http_request(req: urllib.request.Request, timeout: float = 10.0) -> Any:
-    """Executes an HTTP request using pooled keep-alive httpx when urllib.request.urlopen is unpatched."""
+def _open_http_request(req: urllib.request.Request, timeout: Optional[float] = 10.0) -> Any:
+    """Executes an HTTP request using pooled keep-alive httpx when urllib.request.urlopen is unpatched.
+    When `timeout is None`, enforces a bounded 10.0s TCP/TLS connect timeout with unbounded read (`httpx.Timeout(None, connect=10.0)`).
+    """
     if urllib.request.urlopen is not _ORIG_STDLIB_URLOPEN:
         return urllib.request.urlopen(req, timeout=timeout)
 
@@ -111,13 +113,14 @@ def _open_http_request(req: urllib.request.Request, timeout: float = 10.0) -> An
 
     url = req.full_url
     method = req.get_method()
+    eff_httpx_timeout: Any = httpx.Timeout(None, connect=10.0) if timeout is None else float(timeout)
     try:
         resp = client.request(
             method=method,
             url=url,
             headers=headers,
             content=content,
-            timeout=float(timeout),
+            timeout=eff_httpx_timeout,
         )
     except httpx.TimeoutException as exc:
         raise socket.timeout(str(exc)) from exc
@@ -1516,7 +1519,7 @@ def probe_colab_qwen_endpoint(
     timeout_sec: float = 5.0,
     verify_inference: bool = False,
     verify_vision_inference: bool = False,
-    inference_timeout_sec: float = 15.0,
+    inference_timeout_sec: Optional[float] = None,
     expected_model: Optional[str | Sequence[str]] = None,
     bearer_token: Optional[str] = None,
     dns_retry_window_sec: float = 0.0,
@@ -1940,12 +1943,9 @@ def probe_colab_qwen_endpoint(
     elif UNIFIED_MODEL_ALIAS in models:
         warmup_model = UNIFIED_MODEL_ALIAS
 
-    inf_timeout = max(0.5, float(inference_timeout_sec))
-    if (
-        str(live_fields.get("engine") or "").lower() == "llama.cpp"
-        or str(live_fields.get("memory_placement") or "").lower() == "hybrid_gpu_cpu_offload"
-    ):
-        inf_timeout = max(inf_timeout, 60.0)
+    inf_timeout: Optional[float] = (
+        max(0.5, float(inference_timeout_sec)) if inference_timeout_sec is not None else None
+    )
     warmup_temp = 0.0
     include_thinking_kwarg = True
     try:

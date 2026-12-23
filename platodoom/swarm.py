@@ -58,8 +58,8 @@ logger = logging.getLogger("platodoom.swarm")
 _ORIG_SWARM_URLOPEN = urllib.request.urlopen
 
 
-def _open_swarm_http_request(req: urllib.request.Request, timeout: float = 30.0) -> Any:
-    if urllib.request.urlopen is not _ORIG_SWARM_URLOPEN:
+def _open_swarm_http_request(req: urllib.request.Request, timeout: Optional[float] = 30.0) -> Any:
+    if timeout is None or urllib.request.urlopen is not _ORIG_SWARM_URLOPEN:
         return urllib.request.urlopen(req, timeout=timeout)
     return _open_http_request(req, timeout=timeout)
 
@@ -1018,8 +1018,12 @@ def run_single_gpu_multi_model_agents(
     endpoint_reachable = False
     load_stack_response: Optional[Dict[str, Any]] = None
     if eff_endpoint:
+        from scripts.provision_colab_serving import _poll_remote_switch_status
+
         base_v1 = normalize_colab_endpoint_url(eff_endpoint)
         server_root = base_v1[:-3] if base_v1.endswith("/v1") else base_v1
+        active_load_aliases = [str(m["alias"]) for m in active_models if m.get("alias")]
+        load_target_label = ",".join(active_load_aliases) if active_load_aliases else "swarm_stack"
         load_body = json.dumps(
             {
                 "hardware_tier": resolved_gpu_tier,
@@ -1035,6 +1039,7 @@ def run_single_gpu_multi_model_agents(
                     for m in all_models
                 ],
                 "agent_counts": dict(agent_counts),
+                "async": True,
             }
         ).encode("utf-8")
         headers = {
@@ -1051,6 +1056,18 @@ def run_single_gpu_multi_model_agents(
             try:
                 with _open_swarm_http_request(req, timeout=30.0) as resp:
                     load_stack_response = json.loads(resp.read().decode("utf-8"))
+                    if isinstance(load_stack_response, dict) and (
+                        getattr(resp, "status", 200) == 202 or load_stack_response.get("accepted") is True
+                    ):
+                        sw_ok, sw_err = _poll_remote_switch_status(
+                            base_v1,
+                            headers,
+                            target_label=load_target_label,
+                            expected_models=active_load_aliases or None,
+                        )
+                        if not sw_ok:
+                            raise RuntimeError(f"GPU 1 async load-stack failed on {load_route}: {sw_err}")
+                        load_stack_response = {**load_stack_response, "ok": True, "status": "succeeded"}
                 endpoint_reachable = True
                 break
             except urllib.error.HTTPError as http_err:
@@ -1062,10 +1079,37 @@ def run_single_gpu_multi_model_agents(
                     err_detail = http_err.read().decode("utf-8", errors="replace")
                 except Exception:
                     err_detail = str(http_err)
+                if http_err.code == 524 or (http_err.code == 503 and "ERR_NGROK_3004" in err_detail):
+                    sw_ok, sw_err = _poll_remote_switch_status(
+                        base_v1,
+                        headers,
+                        target_label=load_target_label,
+                        expected_models=active_load_aliases or None,
+                    )
+                    if not sw_ok:
+                        raise RuntimeError(f"GPU 1 load-stack failed after gateway timeout on {load_route}: {sw_err}") from http_err
+                    load_stack_response = {"ok": True, "recovered_after_proxy_timeout": True}
+                    endpoint_reachable = True
+                    break
                 raise RuntimeError(
                     f"GPU 1 load-stack failed with HTTP {http_err.code} on {load_route}: {err_detail}"
                 ) from http_err
-            except (urllib.error.URLError, ConnectionError, TimeoutError, OSError):
+            except TimeoutError as t_err:
+                sw_ok, sw_err = _poll_remote_switch_status(
+                    base_v1,
+                    headers,
+                    target_label=load_target_label,
+                    expected_models=active_load_aliases or None,
+                )
+                if not sw_ok:
+                    if use_cache and not force_refresh:
+                        endpoint_reachable = False
+                        break
+                    raise RuntimeError(f"GPU 1 load-stack failed after handshake timeout on {load_route}: {sw_err}") from t_err
+                load_stack_response = {"ok": True, "recovered_after_handshake_timeout": True}
+                endpoint_reachable = True
+                break
+            except (urllib.error.URLError, ConnectionError, OSError):
                 if use_cache and not force_refresh:
                     endpoint_reachable = False
                     break
