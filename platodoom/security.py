@@ -37,6 +37,9 @@ DEFAULT_SECRET_PATH_PATTERNS: Tuple[str, ...] = (
     "*/.platodoom/films/*",
     "*films_google_token*.json",
     "*/.platodoom/sessions/*/endpoint.json",
+    "*/.platodoom/afk/.env",
+    "*/.platodoom/afk/cloudflared-*",
+    "*/.platodoom/afk/settings.json",
     "*/.sandcastle/colab_qwen_endpoint.json",
     "*/colab_qwen_endpoint.json",
     "*.pem",
@@ -586,6 +589,9 @@ DISPLAY_SECRET_FIELD_NAMES: frozenset[str] = frozenset(
         "gh_token",
         "aws_secret_access_key",
         "aws_session_token",
+        "telegram_bot_token",
+        "afk_webhook_secret",
+        "webhook_secret",
     }
 )
 

@@ -401,3 +401,106 @@ def afk_instance_lock(paths: Optional[RsiPaths] = None) -> Iterator[None]:
             fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
     finally:
         fh.close()
+
+
+_HUMAN_FEEDBACK_MAX_EVENTS = 500
+
+
+def _human_feedback_paths(paths: Optional[RsiPaths] = None) -> Tuple[RsiPaths, Path, Path]:
+    resolved = paths or resolve_rsi_paths()
+    return (
+        resolved,
+        resolved.state_dir / "human-feedback.json",
+        resolved.state_dir / ".human-feedback.lock",
+    )
+
+
+def _normalize_human_feedback_store(raw: Any) -> Dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {
+            "version": 1,
+            "updated_at": None,
+            "events": [],
+        }
+    raw_events = raw.get("events")
+    events: List[Dict[str, Any]] = (
+        [dict(item) for item in raw_events if isinstance(item, Mapping)]
+        if isinstance(raw_events, list)
+        else []
+    )
+    if len(events) > _HUMAN_FEEDBACK_MAX_EVENTS:
+        events = events[-_HUMAN_FEEDBACK_MAX_EVENTS:]
+    return {
+        "version": 1,
+        "updated_at": raw.get("updated_at") if isinstance(raw.get("updated_at"), str) else None,
+        "events": events,
+    }
+
+
+def load_human_feedback_events(paths: Optional[RsiPaths] = None) -> Dict[str, Any]:
+    """Loads `state/human-feedback.json` (`0600`) for outer-loop RSI consumption."""
+    _, store_path, _ = _human_feedback_paths(paths)
+    with _STATE_RLOCK:
+        return _normalize_human_feedback_store(read_json_safe(store_path))
+
+
+def record_human_feedback_event(
+    event: Mapping[str, Any],
+    paths: Optional[RsiPaths] = None,
+) -> Dict[str, Any]:
+    """Atomically appends a deduplicated operator feedback event (`<= 500` ring) to `state/human-feedback.json` (`0600`)."""
+    if not isinstance(event, Mapping):
+        raise ValueError("event must be a mapping")
+    resolved, store_path, lock_path = _human_feedback_paths(paths)
+    now_ts = to_sqlite_utc_now()
+    rec = dict(event)
+    event_id = str(rec.get("event_id") or "").strip()
+    if not event_id:
+        import hashlib
+
+        basis = f"{rec.get('source', '')}|{rec.get('repo_id', '')}|{rec.get('note', '')}|{rec.get('created_at', now_ts)}"
+        event_id = f"hfb-{hashlib.sha256(basis.encode('utf-8')).hexdigest()[:16]}"
+        rec["event_id"] = event_id
+    rec.setdefault("created_at", now_ts)
+    rec.setdefault("processed", False)
+    rec.setdefault("processed_run_id", None)
+    rec.setdefault("processed_at", None)
+
+    with _state_file_mutex(resolved, lock_path):
+        doc = _normalize_human_feedback_store(read_json_safe(store_path))
+        existing_ids = {str(item.get("event_id") or "") for item in doc["events"]}
+        if event_id in existing_ids:
+            return doc
+        doc["events"].append(rec)
+        if len(doc["events"]) > _HUMAN_FEEDBACK_MAX_EVENTS:
+            doc["events"] = doc["events"][-_HUMAN_FEEDBACK_MAX_EVENTS:]
+        doc["updated_at"] = now_ts
+        write_atomic_json(store_path, doc, fsync_dir=True, mode=0o600)
+        return doc
+
+
+def mark_human_feedback_processed(
+    event_ids: Sequence[str],
+    run_id: str,
+    paths: Optional[RsiPaths] = None,
+) -> Dict[str, Any]:
+    """Marks matching `event_id` entries as processed by `run_id` in `state/human-feedback.json` (`0600`)."""
+    resolved, store_path, lock_path = _human_feedback_paths(paths)
+    target_ids = {str(eid).strip() for eid in (event_ids or ()) if isinstance(eid, str) and eid.strip()}
+    with _state_file_mutex(resolved, lock_path):
+        doc = _normalize_human_feedback_store(read_json_safe(store_path))
+        if not target_ids:
+            return doc
+        now_ts = to_sqlite_utc_now()
+        changed = False
+        for item in doc["events"]:
+            if str(item.get("event_id") or "") in target_ids:
+                item["processed"] = True
+                item["processed_run_id"] = str(run_id)
+                item["processed_at"] = now_ts
+                changed = True
+        if changed:
+            doc["updated_at"] = now_ts
+            write_atomic_json(store_path, doc, fsync_dir=True, mode=0o600)
+        return doc
+
