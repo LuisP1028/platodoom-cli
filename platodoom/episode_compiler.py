@@ -80,6 +80,8 @@ from platodoom.channels import (
     validate_episode_manifest,
     validate_picture_tokens,
     validate_ref2va_prompt,
+    validate_visual_retention_mode,
+    validate_voice_no_retention_override,
 )
 from platodoom.films import FilmsError, FilmsValidationError
 from platodoom.visual_styles import (
@@ -87,6 +89,7 @@ from platodoom.visual_styles import (
     condition_aesthetics_markdown_for_style,
     normalize_reference_provenance,
     resolve_effective_clip_provenance,
+    resolve_effective_visual_retention,
     resolve_ref_image_size,
     resolve_visual_style,
     translate_camera_style_for_style,
@@ -118,12 +121,12 @@ Required JSON fields per clip:
 2. `summary` (string):
    - Concise English overview of the main scene focus, participating `<Subject 1..K>` / `<Audio 1..M>` labels, and active visual style (explicitly linking visual treatment to `<Subject S>` if a Style Reference is attached). Do NOT write `[reference generation]` prefixes or `r34l1sm` — the structural wrapper inserts those automatically.
 3. `retention_analysis` (array of strings, 1 line per `<Subject 1..K>` and `<Audio 1..M>`):
-   - Format every visual line strictly as: `<Subject N> (appears in [Shot 1]): <official_marker> - <concise explanation>` (list actual `[Shot k]` scopes if multi-shot; always include `- <explanation>`; never include `(Sx)` speaker IDs).
-   - Official visual markers (chosen strictly by role and provenance):
-     * `fully_preserved`: live-action photorealistic subjects/props, OR already-stylized uploads matching the active target style. NEVER use `fully_preserved` on an unstylized raw photograph when a non-photorealistic style is active.
-     * `partially_preserved`: raw photographs of people, props, or sets being transformed into the active non-photorealistic style (explain which identity/layout anchors stay and how geometry, surfaces, and lighting convert into the target medium), or live-action sets adapting perspective.
-     * `attribute_transfer`: MANDATORY for every attached Style Reference `<Subject S>` (transferring stylized rendering treatment without copying its cast/objects/layout), or transferring a specific trait onto a target.
-     * `weak_reference`: only when the operator's prompt explicitly asks for loose atmospheric or compositional inspiration.
+   - Format every visual line strictly as: `<Subject N> (appears in [Shot 1]): <locked_marker> - <concise explanation>` (list actual `[Shot k]` scopes if multi-shot; always include `- <explanation>`; never include `(Sx)` speaker IDs).
+   - **LOCKED VISUAL MARKERS (NEVER CHANGE OR INVENT):** Each visual reference in the user prompt states its exact **LOCKED** official MiniMax-H3 retention marker (`fully_preserved`, `partially_preserved`, `attribute_transfer`, or `weak_reference`), resolved deterministically before your call. Copy that exact locked marker token verbatim and author aligned `subject_definitions`, `summary`, `detailed_description`, and `- <concise explanation>` prose around it:
+     * `fully_preserved`: depict the reference's appearance/features faithfully as attached.
+     * `partially_preserved`: keep specified identity/layout anchors and explain what transforms or adapts (e.g. outfit, lighting, or visual medium) consistently in `detailed_description`.
+     * `attribute_transfer`: scope `<Subject N>` to the transferred attributes/style/traits and apply them onto the target scene or specified target `<Subject M>` without copying unrelated cast/objects/layout.
+     * `weak_reference`: treat `<Subject N>` strictly as loose mood, framing, aesthetic, or compositional inspiration.
    - Official audio marker for every `<Audio j>`: `<Audio j>: reference - <concise explanation>` (never `fully_copy`).
 4. `style_opening` (string):
    - 1-2 concrete positive plain-English sentences establishing the active visual style (placed on its own dedicated line immediately above `[Shot 1]`). If a Style Reference `<Subject S>` is attached, explicitly bind the video's visual rendering treatment to `<Subject S>` alongside the medium description.
@@ -547,6 +550,65 @@ def _copy_provenance_fields(src: Mapping[str, Any], dst: Dict[str, Any]) -> None
         dst["keep_as_is"] = bool(src.get("keep_as_is"))
 
 
+def _copy_visual_retention_field(
+    src: Mapping[str, Any],
+    dst: Dict[str, Any],
+    *,
+    field_label: str = "retention_mode",
+) -> None:
+    dst["retention_mode"] = validate_visual_retention_mode(
+        src.get("retention_mode"),
+        field_label=field_label,
+    )
+
+
+def _ref_identity_keys(ref: Mapping[str, Any]) -> List[str]:
+    keys: List[str] = []
+    for k in ("object_path", "gcs_uri", "drive_file_id", "id", "drive_rel_path", "drive_name", "name"):
+        val = str(ref.get(k) or "").strip()
+        if val:
+            keys.append(f"{k}:{val}")
+    for k in ("item_id", "set_id", "style_id"):
+        val = str(ref.get(k) or "").strip()
+        if val:
+            keys.append(f"{k}:{val}")
+    lbl = str(ref.get("label") or "").strip().lower()
+    if lbl:
+        keys.append(f"label:{lbl}")
+    return keys
+
+
+def _preserve_existing_clip_retention_modes(
+    rebuilt_refs: List[Dict[str, Any]],
+    existing_refs: Sequence[Mapping[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Carries per-clip manual `retention_mode` overrides from `existing_refs` onto `rebuilt_refs`."""
+    if not rebuilt_refs or not existing_refs:
+        return rebuilt_refs
+    by_key: Dict[str, str] = {}
+    for er in existing_refs:
+        if not isinstance(er, Mapping):
+            continue
+        rm = validate_visual_retention_mode(er.get("retention_mode"))
+        if rm == "auto":
+            continue
+        for key in _ref_identity_keys(er):
+            by_key.setdefault(key, rm)
+    if not by_key:
+        return rebuilt_refs
+    for rr in rebuilt_refs:
+        if not isinstance(rr, dict):
+            continue
+        existing_rm = validate_visual_retention_mode(rr.get("retention_mode"))
+        if existing_rm != "auto":
+            continue
+        for key in _ref_identity_keys(rr):
+            if key in by_key:
+                rr["retention_mode"] = by_key[key]
+                break
+    return rebuilt_refs
+
+
 def _normalize_subject_inputs(raw_subjects: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     for idx, item in enumerate(raw_subjects or [], start=1):
@@ -574,6 +636,7 @@ def _normalize_subject_inputs(raw_subjects: Sequence[Mapping[str, Any]]) -> List
             "kind": "person",
         }
         _copy_provenance_fields(item, entry)
+        _copy_visual_retention_field(item, entry, field_label=f"Subject reference #{idx} retention_mode")
         lp = str(item.get("local_path") or "").strip()
         if lp:
             entry["local_path"] = lp
@@ -615,6 +678,7 @@ def _normalize_style_inputs(raw_styles: Sequence[Mapping[str, Any]]) -> List[Dic
         }
         if "selected" in item:
             entry_st["selected"] = bool(item.get("selected"))
+        _copy_visual_retention_field(item, entry_st, field_label=f"Style reference #{idx} retention_mode")
         out.append(entry_st)
     return out
 
@@ -646,6 +710,7 @@ def _normalize_set_inputs(raw_sets: Sequence[Mapping[str, Any]], channel_id: str
             "category": "sets",
             "kind": "set",
         }
+        _copy_visual_retention_field(item, entry_s, field_label=f"Set reference #{idx} retention_mode")
         lp_s = str(item.get("local_path") or "").strip()
         if lp_s:
             entry_s["local_path"] = lp_s
@@ -724,6 +789,7 @@ def _normalize_item_inputs(raw_items: Sequence[Mapping[str, Any]]) -> List[Dict[
             "category": "assets",
         }
         _copy_provenance_fields(item, entry_i)
+        _copy_visual_retention_field(item, entry_i, field_label=f"Asset reference #{idx} retention_mode")
         if "selected" in item:
             entry_i["selected"] = bool(item.get("selected"))
         out.append(entry_i)
@@ -736,6 +802,7 @@ def _normalize_voice_inputs(raw_voices: Sequence[Mapping[str, Any]]) -> List[Dic
     for idx, item in enumerate(raw_voices or [], start=1):
         if not isinstance(item, Mapping):
             continue
+        validate_voice_no_retention_override(item, slot_label=f"Voice reference #{idx}")
         coords = _extract_canonical_ref_coords(
             item,
             default_gcs_prefix="refs/voices",
@@ -1018,6 +1085,7 @@ def _preassign_clip_references(
                 "drive_rel_path": s["drive_rel_path"],
             }
             _copy_provenance_fields(s, entry_s)
+            _copy_visual_retention_field(s, entry_s, field_label=f"Clip {idx} subject #{slot} retention_mode")
             clip_refs.append(entry_s)
             slot += 1
         for it in bound_items:
@@ -1036,39 +1104,40 @@ def _preassign_clip_references(
                 "drive_rel_path": it["drive_rel_path"],
             }
             _copy_provenance_fields(it, entry_it)
+            _copy_visual_retention_field(it, entry_it, field_label=f"Clip {idx} asset #{slot} retention_mode")
             clip_refs.append(entry_it)
             slot += 1
         for st in chosen_sets:
-            clip_refs.append(
-                {
-                    "picture_slot": slot,
-                    "kind": "set",
-                    "label": st.get("label") or st["set_id"],
-                    "set_id": st["set_id"],
-                    "drive_file_id": st["drive_file_id"],
-                    "drive_name": st["drive_name"],
-                    "object_path": st.get("object_path") or "",
-                    "gcs_uri": st.get("gcs_uri") or "",
-                    "category": "sets",
-                    "drive_rel_path": st["drive_rel_path"],
-                }
-            )
+            entry_st_ref: Dict[str, Any] = {
+                "picture_slot": slot,
+                "kind": "set",
+                "label": st.get("label") or st["set_id"],
+                "set_id": st["set_id"],
+                "drive_file_id": st["drive_file_id"],
+                "drive_name": st["drive_name"],
+                "object_path": st.get("object_path") or "",
+                "gcs_uri": st.get("gcs_uri") or "",
+                "category": "sets",
+                "drive_rel_path": st["drive_rel_path"],
+            }
+            _copy_visual_retention_field(st, entry_st_ref, field_label=f"Clip {idx} set #{slot} retention_mode")
+            clip_refs.append(entry_st_ref)
             slot += 1
         for sty in chosen_styles:
-            clip_refs.append(
-                {
-                    "picture_slot": slot,
-                    "kind": "style",
-                    "label": sty.get("label") or sty["style_id"],
-                    "style_id": sty["style_id"],
-                    "drive_file_id": sty["drive_file_id"],
-                    "drive_name": sty["drive_name"],
-                    "object_path": sty.get("object_path") or "",
-                    "gcs_uri": sty.get("gcs_uri") or "",
-                    "category": "styles",
-                    "drive_rel_path": sty["drive_rel_path"],
-                }
-            )
+            entry_sty_ref: Dict[str, Any] = {
+                "picture_slot": slot,
+                "kind": "style",
+                "label": sty.get("label") or sty["style_id"],
+                "style_id": sty["style_id"],
+                "drive_file_id": sty["drive_file_id"],
+                "drive_name": sty["drive_name"],
+                "object_path": sty.get("object_path") or "",
+                "gcs_uri": sty.get("gcs_uri") or "",
+                "category": "styles",
+                "drive_rel_path": sty["drive_rel_path"],
+            }
+            _copy_visual_retention_field(sty, entry_sty_ref, field_label=f"Clip {idx} style #{slot} retention_mode")
+            clip_refs.append(entry_sty_ref)
             slot += 1
         if len(clip_refs) > MAX_REFS_PER_CLIP:
             raise FilmsValidationError(
@@ -1091,15 +1160,34 @@ def _format_ref_slot_for_llm(
     *,
     visual_style: Optional[Mapping[str, Any]] = None,
 ) -> str:
-    """Formats a reference slot for the LLM with role & provenance guidance (never exposing local file paths)."""
+    """Formats a reference slot for the LLM with role, provenance, and deterministically locked retention marker."""
     raw_k = str(r.get("kind") or "").strip().lower()
     raw_cat = str(r.get("category") or "").strip().lower()
     obj_path = str(r.get("object_path") or r.get("drive_rel_path") or "").strip().lower()
+    ret_info = resolve_effective_visual_retention(r, visual_style)
+    locked_marker = ret_info["locked_marker"]
+    pin_tag = "OPERATOR-PINNED OVERRIDE" if ret_info["is_manual_override"] else "AUTO-LOCKED"
+
+    marker_guidance = {
+        "fully_preserved": "depict its appearance/features faithfully as attached",
+        "partially_preserved": "keep specified identity/layout anchors while adapting or transforming secondary details consistently",
+        "attribute_transfer": "transfer selected visual attributes/style/traits onto the target scene or specified target subject without copying unrelated cast/objects/layout",
+        "weak_reference": "use strictly as broad mood, framing, aesthetic, or compositional inspiration",
+    }[locked_marker]
+    lock_clause = (
+        f"[LOCKED retention_analysis marker: `{locked_marker}` ({pin_tag}) — DO NOT change or invent this marker token; "
+        f"author subject_definitions, summary, detailed_description, and `- <explanation>` to {marker_guidance}]"
+    )
+
     if raw_k == "style" or raw_cat == "styles" or "/styles/" in obj_path or obj_path.startswith("refs/styles/"):
+        if ret_info["is_manual_override"] and locked_marker != "attribute_transfer":
+            return (
+                f"    - <Subject {slot}> (bound to <Picture {slot}>): STYLE REFERENCE "
+                f"{lock_clause}"
+            )
         return (
             f"    - <Subject {slot}> (bound to <Picture {slot}>): STYLE REFERENCE ONLY "
-            f"(use `attribute_transfer` to apply its visual rendering style, shading, texture, and color palette "
-            f"onto the video; do NOT copy its depicted cast, objects, or scene layout)"
+            f"{lock_clause}"
         )
 
     is_stylized = bool(isinstance(visual_style, Mapping) and visual_style.get("is_stylized"))
@@ -1108,40 +1196,40 @@ def _format_ref_slot_for_llm(
     if raw_k in ("weapon", "prop", "vehicle"):
         albl = str(r.get("asset_label") or r.get("label") or raw_k).strip()
         if not is_stylized:
-            return f"    - <Subject {slot}> (bound to <Picture {slot}>): {raw_k} ({albl})"
+            return f"    - <Subject {slot}> (bound to <Picture {slot}>): {raw_k} ({albl}) {lock_clause}"
         if prov_info["provenance"] == "stylized":
             return (
                 f"    - <Subject {slot}> (bound to <Picture {slot}>): {raw_k} ({albl}) "
-                f"[ALREADY STYLIZED matching target style -> eligible for `fully_preserved`, preserve appearance and existing stylized look]"
+                f"[ALREADY STYLIZED matching target style] {lock_clause}"
             )
         return (
             f"    - <Subject {slot}> (bound to <Picture {slot}>): {raw_k} ({albl}) "
-            f"[RAW REAL-LIFE PHOTOGRAPH -> scope subject_definitions to recognizable silhouette/proportions/colors and use `partially_preserved` to transform surfaces and shading into the active target style]"
+            f"[RAW REAL-LIFE PHOTOGRAPH] {lock_clause}"
         )
 
     if raw_k == "set":
         if not is_stylized:
-            return f"    - <Subject {slot}> (bound to <Picture {slot}>): set (location environment)"
+            return f"    - <Subject {slot}> (bound to <Picture {slot}>): set (location environment) {lock_clause}"
         if prov_info["provenance"] == "stylized":
             return (
                 f"    - <Subject {slot}> (bound to <Picture {slot}>): set (location environment) "
-                f"[ALREADY STYLIZED matching target style -> eligible for `fully_preserved`]"
+                f"[ALREADY STYLIZED matching target style] {lock_clause}"
             )
         return (
-            f"    - <Subject {slot}> (bound to <Picture {slot}>): set "
-            f"[RAW PHOTOGRAPH ENVIRONMENT -> retain spatial layout via `partially_preserved` while rendering all geometry, surfaces, and lighting in the active target style]"
+            f"    - <Subject {slot}> (bound to <Picture {slot}>): set (location environment) "
+            f"[RAW PHOTOGRAPH ENVIRONMENT] {lock_clause}"
         )
 
     if not is_stylized:
-        return f"    - <Subject {slot}> (bound to <Picture {slot}>): person"
+        return f"    - <Subject {slot}> (bound to <Picture {slot}>): person {lock_clause}"
     if prov_info["provenance"] == "stylized":
         return (
             f"    - <Subject {slot}> (bound to <Picture {slot}>): person "
-            f"[ALREADY STYLIZED matching target style -> eligible for `fully_preserved`, keep appearance and existing stylized look]"
+            f"[ALREADY STYLIZED matching target style] {lock_clause}"
         )
     return (
         f"    - <Subject {slot}> (bound to <Picture {slot}>): person "
-        f"[RAW REAL-LIFE PHOTOGRAPH -> scope subject_definitions to identity anchors only (face silhouette, hairstyle, build, outfit colors) and use `partially_preserved` to transform skin, clothing surfaces, and lighting into the active target style]"
+        f"[RAW REAL-LIFE PHOTOGRAPH] {lock_clause}"
     )
 
 
@@ -1743,6 +1831,7 @@ def _assign_clip_references(
             "drive_rel_path": s["drive_rel_path"],
         }
         _copy_provenance_fields(s, entry_s)
+        _copy_visual_retention_field(s, entry_s, field_label=f"Clip {clip_index} subject #{slot} retention_mode")
         refs_out.append(entry_s)
         slot += 1
     for it in chosen_items:
@@ -1761,39 +1850,40 @@ def _assign_clip_references(
             "drive_rel_path": it["drive_rel_path"],
         }
         _copy_provenance_fields(it, entry_it)
+        _copy_visual_retention_field(it, entry_it, field_label=f"Clip {clip_index} asset #{slot} retention_mode")
         refs_out.append(entry_it)
         slot += 1
     for st in chosen_sets:
-        refs_out.append(
-            {
-                "picture_slot": slot,
-                "kind": "set",
-                "label": st.get("label") or st["set_id"],
-                "set_id": st["set_id"],
-                "drive_file_id": st["drive_file_id"],
-                "drive_name": st["drive_name"],
-                "object_path": st.get("object_path") or "",
-                "gcs_uri": st.get("gcs_uri") or "",
-                "category": "sets",
-                "drive_rel_path": st["drive_rel_path"],
-            }
-        )
+        entry_st_out: Dict[str, Any] = {
+            "picture_slot": slot,
+            "kind": "set",
+            "label": st.get("label") or st["set_id"],
+            "set_id": st["set_id"],
+            "drive_file_id": st["drive_file_id"],
+            "drive_name": st["drive_name"],
+            "object_path": st.get("object_path") or "",
+            "gcs_uri": st.get("gcs_uri") or "",
+            "category": "sets",
+            "drive_rel_path": st["drive_rel_path"],
+        }
+        _copy_visual_retention_field(st, entry_st_out, field_label=f"Clip {clip_index} set #{slot} retention_mode")
+        refs_out.append(entry_st_out)
         slot += 1
     for sty in styles:
-        refs_out.append(
-            {
-                "picture_slot": slot,
-                "kind": "style",
-                "label": sty.get("label") or sty.get("style_id") or f"Style {slot}",
-                "style_id": sty.get("style_id") or f"style_{slot}",
-                "drive_file_id": sty["drive_file_id"],
-                "drive_name": sty["drive_name"],
-                "object_path": sty.get("object_path") or "",
-                "gcs_uri": sty.get("gcs_uri") or "",
-                "category": "styles",
-                "drive_rel_path": sty["drive_rel_path"],
-            }
-        )
+        entry_sty_out: Dict[str, Any] = {
+            "picture_slot": slot,
+            "kind": "style",
+            "label": sty.get("label") or sty.get("style_id") or f"Style {slot}",
+            "style_id": sty.get("style_id") or f"style_{slot}",
+            "drive_file_id": sty["drive_file_id"],
+            "drive_name": sty["drive_name"],
+            "object_path": sty.get("object_path") or "",
+            "gcs_uri": sty.get("gcs_uri") or "",
+            "category": "styles",
+            "drive_rel_path": sty["drive_rel_path"],
+        }
+        _copy_visual_retention_field(sty, entry_sty_out, field_label=f"Clip {clip_index} style #{slot} retention_mode")
+        refs_out.append(entry_sty_out)
         slot += 1
 
     if len(refs_out) > MAX_REFS_PER_CLIP:
@@ -3237,14 +3327,17 @@ def reroll_single_clip(
         new_terms = list(dict.fromkeys(new_terms))
 
         refs = (
-            _assign_clip_references(
-                rc,
-                clip_index=target_idx,
-                subjects=subjects,
-                sets=sets,
-                items=items,
-                styles=styles,
-                premise_text=str(validated_draft.get("premise") or ""),
+            _preserve_existing_clip_retention_modes(
+                _assign_clip_references(
+                    rc,
+                    clip_index=target_idx,
+                    subjects=subjects,
+                    sets=sets,
+                    items=items,
+                    styles=styles,
+                    premise_text=str(validated_draft.get("premise") or ""),
+                ),
+                existing_clip["references"],
             )
             if (rc.get("subject_labels") or rc.get("item_ids") or rc.get("asset_ids") or rc.get("set_ids") or rc.get("references"))
             else copy.deepcopy(existing_clip["references"])
@@ -3463,6 +3556,7 @@ def _normalize_single_clip_visual_references(
                 f"Visual reference #{slot_idx} is missing object_path/id and filename.",
                 status_code=400,
             )
+        _copy_visual_retention_field(raw_ref, entry, field_label=f"Visual reference #{slot_idx} retention_mode")
         norm_refs.append(entry)
     return norm_refs
 

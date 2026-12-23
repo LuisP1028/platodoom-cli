@@ -35,16 +35,23 @@ from platodoom.films import (
 )
 from platodoom.visual_styles import (
     DEFAULT_BASE_STEPS,
+    FORBIDDEN_AUDIO_ONLY_RETENTION_MARKERS,
     MAX_BASE_STEPS,
     MIN_BASE_STEPS,
     VALID_BASE_UI_STEPS,
+    VALID_VISUAL_RETENTION_MARKERS,
+    VALID_VISUAL_RETENTION_MODES,
+    VISUAL_RETENTION_SHORT_LABELS,
     VISUAL_STYLE_PRESETS,
+    build_default_retention_explanation,
     build_default_style_opening,
     condition_aesthetics_markdown_for_style,
     list_visual_style_presets,
     normalize_reference_provenance,
+    normalize_visual_retention_mode,
     normalize_visual_style_input,
     resolve_effective_clip_provenance,
+    resolve_effective_visual_retention,
     resolve_ref_image_size,
     resolve_visual_style,
     style_label_matches_visual_style,
@@ -150,12 +157,7 @@ CANNED_SOUNDSCAPE_SPEECH_SUFFIX: str = (
 DEFAULT_RENDER_PROFILE_ID: str = "realism_30step"
 DEFAULT_COMPILER_BACKEND: str = "agy-local"
 VALID_COMPILER_BACKENDS: Tuple[str, ...] = ("agy-local", "qwen3.8-27b", "gemini")
-VALID_OFFICIAL_VISUAL_RETENTION_MARKERS: Tuple[str, ...] = (
-    "fully_preserved",
-    "partially_preserved",
-    "attribute_transfer",
-    "weak_reference",
-)
+VALID_OFFICIAL_VISUAL_RETENTION_MARKERS: Tuple[str, ...] = VALID_VISUAL_RETENTION_MARKERS
 
 PIKA_FLEX_SIGMAS: str = "1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0"
 
@@ -847,6 +849,66 @@ def _extract_canonical_ref_coords(
     }
 
 
+def validate_visual_retention_mode(
+    raw: Any,
+    *,
+    field_label: str = "retention_mode",
+    allow_auto: bool = True,
+) -> str:
+    """
+    Validates a visual reference's `retention_mode` and raises HTTP 400
+    `FilmsValidationError("INVALID_RETENTION_MODE")` on invalid or audio-only values.
+    """
+    try:
+        return normalize_visual_retention_mode(raw, allow_auto=allow_auto)
+    except ValueError as exc:
+        valid_values = list(VALID_VISUAL_RETENTION_MODES if allow_auto else VALID_VISUAL_RETENTION_MARKERS)
+        raise FilmsValidationError(
+            "INVALID_RETENTION_MODE",
+            f"{field_label}: {exc}",
+            status_code=400,
+            details={
+                "field": field_label,
+                "invalid_value": raw,
+                "valid_values": valid_values,
+            },
+        ) from exc
+
+
+def validate_voice_no_retention_override(
+    voice_ref: Mapping[str, Any],
+    *,
+    slot_label: str = "Voice reference",
+) -> None:
+    """
+    Rejects any non-empty `retention_mode` / `retention_marker` supplied on an `<Audio N>`
+    voice reference with HTTP 400 `INVALID_RETENTION_MODE` (image-chips-only invariant).
+    """
+    if not isinstance(voice_ref, Mapping):
+        return
+    for key in ("retention_mode", "retention_marker"):
+        if key not in voice_ref:
+            continue
+        val = voice_ref.get(key)
+        if val is None:
+            continue
+        if isinstance(val, str) and not val.strip():
+            continue
+        raise FilmsValidationError(
+            "INVALID_RETENTION_MODE",
+            (
+                f"{slot_label} cannot specify '{key}={val!r}'. Visual retention controls apply "
+                f"exclusively to image chips; <Audio N> voice references remain strictly locked to 'reference'."
+            ),
+            status_code=400,
+            details={
+                "field": key,
+                "invalid_value": val,
+                "slot_label": slot_label,
+            },
+        )
+
+
 def validate_clip_reference_caps(
     visual_refs: Sequence[Mapping[str, Any]],
     voice_refs: Sequence[Mapping[str, Any]] = (),
@@ -941,6 +1003,17 @@ def validate_clip_reference_caps(
                 "total_duration_sec": round(total_voice_dur, 2),
                 "max_total_sec": MAX_TOTAL_VOICE_DURATION_SEC,
             },
+        )
+
+    for idx, v in enumerate(vis_list, start=1):
+        validate_visual_retention_mode(
+            v.get("retention_mode"),
+            field_label=f"Visual reference #{idx} retention_mode",
+        )
+    for idx, v in enumerate(voice_list, start=1):
+        validate_voice_no_retention_override(
+            v,
+            slot_label=f"Voice reference #{idx}",
         )
 
     return {
@@ -1595,6 +1668,7 @@ def normalize_voice_references(
     total_dur = 0.0
     out: List[Dict[str, Any]] = []
     for slot_idx, v in enumerate(voice_list, start=1):
+        validate_voice_no_retention_override(v, slot_label=f"Voice reference #{slot_idx}")
         coords = _extract_canonical_ref_coords(
             v,
             default_gcs_prefix="refs/voices",
@@ -1868,35 +1942,76 @@ def _flatten_section_lines(raw_val: Any) -> List[str]:
     return []
 
 
-def _default_retention_explanation(kind: str, prov_info: Mapping[str, Any], is_stylized: bool) -> str:
-    if kind == "style":
-        return (
-            "transfers its visual rendering style, shading, surface texture, and color palette onto the "
-            "video without copying its original cast, objects, or layout."
-        )
-    if not is_stylized:
-        if kind == "person":
-            return "maintains the person's facial likeness, hair, build, and clothing consistently across the scene."
-        if kind in ("weapon", "prop", "vehicle"):
-            return f"maintains the {kind}'s recognizable design, scale, and surface details throughout the action."
-        return "retains the location's spatial layout and recognizable architectural elements while adapting perspective to camera motion."
-    if prov_info.get("provenance") == "stylized":
-        if kind == "person":
-            return "retains the already-stylized character's silhouette, features, outfit, and existing stylized rendering consistently."
-        if kind in ("weapon", "prop", "vehicle"):
-            return f"retains the already-stylized {kind}'s geometry, proportions, and existing stylized rendering across the scene."
-        return "retains the already-stylized environment layout and existing stylized surface treatment across the scene."
-    if kind == "person":
-        return "retains core facial identity, hairstyle, build, and outfit color cues while transforming skin, clothing surfaces, and lighting into the target visual style."
-    if kind in ("weapon", "prop", "vehicle"):
-        return f"retains the {kind}'s recognizable silhouette and design cues while transforming its geometry, materials, and shading into the target visual style."
-    return "retains overall spatial layout and recognizable landmarks while rebuilding surfaces, geometry, and lighting in the target visual style."
+def _default_retention_explanation(
+    kind: str,
+    prov_info: Mapping[str, Any],
+    is_stylized: bool,
+    *,
+    marker: Optional[str] = None,
+) -> str:
+    eff_marker = str(marker or prov_info.get("recommended_marker") or "fully_preserved").strip().lower()
+    return build_default_retention_explanation(kind, eff_marker, prov_info, is_stylized)
 
 
 _RETENTION_MARKER_RE = re.compile(
     r"\b(fully_preserved|partially_preserved|attribute_transfer|weak_reference)\b",
     re.IGNORECASE,
 )
+_LEADING_MARKER_TOKEN_RE = re.compile(r"^\s*([A-Za-z][A-Za-z0-9_]*)\b(.*)$", re.DOTALL)
+
+
+def _parse_retention_analysis_line(line: str) -> Dict[str, Any]:
+    """
+    Strict leading-token parser for a `retention_analysis:` line.
+    Splits on the first `:` so markers mentioned inside the prose explanation never
+    mask or spoof the leading MiniMax-H3 relationship marker immediately after `:`.
+    """
+    text = str(line or "").strip()
+    if ":" not in text:
+        return {
+            "has_colon": False,
+            "head_part": text,
+            "tail_part": "",
+            "scope_str": "",
+            "raw_marker": "",
+            "after_marker": "",
+            "has_dash_explanation": False,
+            "explanation": "",
+        }
+    head_part, tail_part = text.split(":", 1)
+    head_part = head_part.strip()
+    tail_part = tail_part.strip()
+    scope_str = ""
+    scope_match = re.search(r"\(([^)]+)\)", head_part)
+    if scope_match and _SHOT_MARKER_RE.search(scope_match.group(1)):
+        scope_str = scope_match.group(1).strip()
+
+    raw_marker = ""
+    after_marker = tail_part
+    m_tok = _LEADING_MARKER_TOKEN_RE.match(tail_part)
+    if m_tok:
+        raw_marker = m_tok.group(1).strip().lower()
+        after_marker = m_tok.group(2).strip()
+
+    has_dash_explanation = False
+    explanation = ""
+    m_dash = re.match(r"^[\-\u2013\u2014]\s*(.+)$", after_marker)
+    if m_dash:
+        cand_expl = m_dash.group(1).strip()
+        if cand_expl.strip(" .!?,;:-\u2013\u2014"):
+            has_dash_explanation = True
+            explanation = cand_expl
+
+    return {
+        "has_colon": True,
+        "head_part": head_part,
+        "tail_part": tail_part,
+        "scope_str": scope_str,
+        "raw_marker": raw_marker,
+        "after_marker": after_marker,
+        "has_dash_explanation": has_dash_explanation,
+        "explanation": explanation,
+    }
 
 
 def format_ref2va_prompt(
@@ -1943,6 +2058,15 @@ def format_ref2va_prompt(
         style_ref_slots=style_slots,
     )
     is_stylized = bool(eff_visual_style.get("is_stylized"))
+
+    ret_info_by_slot: Dict[int, Dict[str, Any]] = {}
+    for idx, ref in enumerate(refs_list, start=1):
+        slot = int(ref.get("picture_slot") or idx)
+        validate_visual_retention_mode(
+            ref.get("retention_mode"),
+            field_label=f"Visual reference #{slot} retention_mode",
+        )
+        ret_info_by_slot[slot] = resolve_effective_visual_retention(ref, eff_visual_style)
 
     if isinstance(render_profile, Mapping):
         wf = str(render_profile.get("workflow_mode") or "").strip().lower()
@@ -2078,8 +2202,16 @@ def format_ref2va_prompt(
         pat = re.compile(rf"<\s*(?:Subject|Picture)\s+{slot}\s*>", flags=re.IGNORECASE)
         if not pat.search(combined_scene_text):
             kind = _norm_ref_kind(ref)
-            if kind == "style":
-                suffix = f" Rendered in the visual style of <Subject {slot}>."
+            locked_marker = ret_info_by_slot[slot]["locked_marker"]
+            if locked_marker == "attribute_transfer":
+                if kind == "style":
+                    suffix = f" Rendered in the visual style of <Subject {slot}>."
+                else:
+                    suffix = f" Rendered with visual attributes transferred from <Subject {slot}>."
+            elif locked_marker == "weak_reference":
+                suffix = f" Loosely inspired by the mood and composition of <Subject {slot}>."
+            elif kind == "style":
+                suffix = f" Rendered with visual style cues from <Subject {slot}>."
             elif kind == "set":
                 suffix = f" Set inside <Subject {slot}>."
             elif kind in ("weapon", "prop", "vehicle"):
@@ -2167,7 +2299,14 @@ def format_ref2va_prompt(
             if 1 <= aslot <= max_audio_slot and aslot not in llm_audio_ret:
                 llm_audio_ret[aslot] = line
             continue
-        sm = _ANGLE_SUBJECT_RE.search(line) or _BARE_SUBJECT_RE.search(line) or _PICTURE_TOKEN_RE.search(line)
+        sm = (
+            _ANGLE_SUBJECT_RE.search(line.split(":", 1)[0])
+            or _BARE_SUBJECT_RE.search(line.split(":", 1)[0])
+            or _PICTURE_TOKEN_RE.search(line.split(":", 1)[0])
+            or _ANGLE_SUBJECT_RE.search(line)
+            or _BARE_SUBJECT_RE.search(line)
+            or _PICTURE_TOKEN_RE.search(line)
+        )
         if sm:
             slot_num = int(sm.group(1))
             if 1 <= slot_num <= max_slot and slot_num not in llm_visual_ret:
@@ -2179,26 +2318,82 @@ def format_ref2va_prompt(
         slot = int(ref.get("picture_slot") or idx)
         kind = _norm_ref_kind(ref)
         prov_info = resolve_effective_clip_provenance(ref, eff_visual_style)
+        ret_info = ret_info_by_slot[slot]
+        locked_marker = ret_info["locked_marker"]
 
         # Subject definition line: preserve LLM semantic line unless missing or invalidly calling asset/style a "location environment"
         cand_def = llm_visual_defs.get(slot)
         if cand_def and not (kind in ("weapon", "prop", "vehicle", "style") and "location environment" in cand_def.lower()):
             subj_def_lines.append(cand_def)
         else:
-            if kind == "style":
-                subj_def_lines.append(
-                    f"<Subject {slot}> is the visual rendering style from <Picture {slot}> "
-                    f"(surface texture, shading model, form language, and color palette only; "
-                    f"its depicted subjects, objects, and layout are not target scene content)."
-                )
-            elif kind == "person":
-                if not is_stylized:
+            albl = clean_asset_label(ref, fallback_kind=kind) if kind in ("weapon", "prop", "vehicle") else ""
+            if locked_marker == "attribute_transfer":
+                if kind == "style":
                     subj_def_lines.append(
-                        f"<Subject {slot}> is the person in <Picture {slot}>, preserving facial likeness, build, hair, and outfit details."
+                        f"<Subject {slot}> is the visual rendering style from <Picture {slot}> "
+                        f"(surface texture, shading model, form language, and color palette only; "
+                        f"its depicted subjects, objects, and layout remain separate from target scene content)."
+                    )
+                elif kind == "person":
+                    subj_def_lines.append(
+                        f"<Subject {slot}> supplies transferable visual attributes from the person in <Picture {slot}> "
+                        f"(such as wardrobe palette, styling, or surface treatment) applied onto the target scene."
+                    )
+                elif kind in ("weapon", "prop", "vehicle"):
+                    subj_def_lines.append(
+                        f"<Subject {slot}> supplies transferable visual attributes from the {kind} ({albl}) in <Picture {slot}> "
+                        f"(such as finish, color scheme, or design motifs) applied onto the target scene."
+                    )
+                else:
+                    subj_def_lines.append(
+                        f"<Subject {slot}> supplies transferable lighting, color palette, and surface atmosphere cues "
+                        f"from <Picture {slot}> applied onto the target scene."
+                    )
+            elif locked_marker == "weak_reference":
+                if kind == "style":
+                    subj_def_lines.append(
+                        f"<Subject {slot}> serves as loose stylistic, atmospheric, and color-mood inspiration from <Picture {slot}>."
+                    )
+                elif kind == "person":
+                    subj_def_lines.append(
+                        f"<Subject {slot}> serves as loose visual archetype, styling, and mood inspiration from <Picture {slot}>."
+                    )
+                elif kind in ("weapon", "prop", "vehicle"):
+                    subj_def_lines.append(
+                        f"<Subject {slot}> serves as loose category, aesthetic, and mood inspiration from the {kind} ({albl}) in <Picture {slot}>."
+                    )
+                else:
+                    subj_def_lines.append(
+                        f"<Subject {slot}> serves as loose spatial, compositional, and atmospheric inspiration from <Picture {slot}>."
+                    )
+            elif kind == "style":
+                if locked_marker == "fully_preserved":
+                    subj_def_lines.append(
+                        f"<Subject {slot}> is the visual style and compositional reference from <Picture {slot}>, "
+                        f"preserving its rendering treatment, color palette, shading, and recognizable visual elements."
+                    )
+                else:
+                    subj_def_lines.append(
+                        f"<Subject {slot}> is the visual style reference from <Picture {slot}>, "
+                        f"retaining recognizable stylistic elements and motifs while adapting them to the scene."
+                    )
+            elif kind == "person":
+                if locked_marker == "fully_preserved":
+                    if is_stylized and prov_info["provenance"] == "stylized":
+                        subj_def_lines.append(
+                            f"<Subject {slot}> is the already-stylized character in <Picture {slot}>, retaining recognizable appearance and existing stylized visual treatment."
+                        )
+                    else:
+                        subj_def_lines.append(
+                            f"<Subject {slot}> is the person in <Picture {slot}>, preserving facial likeness, build, hair, and outfit details."
+                        )
+                elif not is_stylized:
+                    subj_def_lines.append(
+                        f"<Subject {slot}> is the person in <Picture {slot}>, retaining recognizable facial identity and build while allowing wardrobe and lighting details to adapt."
                     )
                 elif prov_info["provenance"] == "stylized":
                     subj_def_lines.append(
-                        f"<Subject {slot}> is the already-stylized character in <Picture {slot}>, retaining recognizable appearance and existing stylized visual treatment."
+                        f"<Subject {slot}> is the already-stylized character in <Picture {slot}>, retaining core identity and silhouette while adapting details to the scene."
                     )
                 else:
                     subj_def_lines.append(
@@ -2206,62 +2401,64 @@ def format_ref2va_prompt(
                         f"(recognizable facial silhouette, hairstyle, build, and outfit color cues, rendered in the active target visual style)."
                     )
             elif kind in ("weapon", "prop", "vehicle"):
-                albl = clean_asset_label(ref, fallback_kind=kind)
-                if not is_stylized:
+                if locked_marker == "fully_preserved":
+                    if is_stylized and prov_info["provenance"] == "stylized":
+                        subj_def_lines.append(
+                            f"<Subject {slot}> is the already-stylized {kind} ({albl}) in <Picture {slot}>, retaining its design and existing stylized rendering."
+                        )
+                    else:
+                        subj_def_lines.append(
+                            f"<Subject {slot}> is the {kind} ({albl}) in <Picture {slot}>, preserving its shape, proportions, and material details."
+                        )
+                elif not is_stylized:
                     subj_def_lines.append(
-                        f"<Subject {slot}> is the {kind} ({albl}) in <Picture {slot}>, preserving its shape, proportions, and material details."
+                        f"<Subject {slot}> is the {kind} ({albl}) in <Picture {slot}>, retaining recognizable silhouette and core design while allowing surface details and lighting to adapt."
                     )
                 elif prov_info["provenance"] == "stylized":
                     subj_def_lines.append(
-                        f"<Subject {slot}> is the already-stylized {kind} ({albl}) in <Picture {slot}>, retaining its design and existing stylized rendering."
+                        f"<Subject {slot}> is the already-stylized {kind} ({albl}) in <Picture {slot}>, retaining core silhouette while adapting stylized details to the action."
                     )
                 else:
                     subj_def_lines.append(
                         f"<Subject {slot}> is the {kind} ({albl}) based on silhouette and design cues from <Picture {slot}>, rendered in the active target visual style."
                     )
             else:  # set
-                if not is_stylized:
+                if locked_marker == "fully_preserved":
+                    if is_stylized and prov_info["provenance"] == "stylized":
+                        subj_def_lines.append(
+                            f"<Subject {slot}> is the already-stylized environment in <Picture {slot}>, preserving its spatial layout and existing stylized surfaces."
+                        )
+                    else:
+                        subj_def_lines.append(
+                            f"<Subject {slot}> is the environment in <Picture {slot}>, preserving its full spatial layout, architectural surfaces, and lighting."
+                        )
+                elif not is_stylized:
                     subj_def_lines.append(
                         f"<Subject {slot}> is the environment in <Picture {slot}>, supplying spatial layout and architectural context."
                     )
                 elif prov_info["provenance"] == "stylized":
                     subj_def_lines.append(
-                        f"<Subject {slot}> is the already-stylized environment in <Picture {slot}>, preserving its spatial layout and existing stylized surfaces."
+                        f"<Subject {slot}> is the already-stylized environment in <Picture {slot}>, retaining spatial layout while adapting framing and lighting."
                     )
                 else:
                     subj_def_lines.append(
                         f"<Subject {slot}> is the environment layout inspired by <Picture {slot}>, rebuilt with geometry, surfaces, and lighting native to the active target visual style."
                     )
 
-        # Retention analysis line: preserve LLM marker + explanation, enforcing official marker hygiene & provenance rules
-        default_marker = str(prov_info["recommended_marker"])
-        default_expl = _default_retention_explanation(kind, prov_info, is_stylized)
+        # Retention analysis line: deterministically stamp locked_marker (zero LLM marker drift!)
+        # Keep coherent LLM explanation ONLY when LLM authored for the exact locked_marker.
+        default_expl = _default_retention_explanation(kind, prov_info, is_stylized, marker=locked_marker)
         cand_ret = llm_visual_ret.get(slot)
         if cand_ret:
-            # Extract optional shot scope inside (...) before the colon
-            colon_parts = cand_ret.split(":", 1)
-            head_part = colon_parts[0]
-            tail_part = colon_parts[1].strip() if len(colon_parts) > 1 else ""
-            scope_match = re.search(r"\(([^)]+)\)", head_part)
-            if scope_match and _SHOT_MARKER_RE.search(scope_match.group(1)):
-                scope_str = scope_match.group(1).strip()
-            else:
-                scope_str = f"appears in {shot_list_str}"
-
-            marker_match = _RETENTION_MARKER_RE.search(tail_part)
-            marker = marker_match.group(1).lower() if marker_match else default_marker
-            if kind == "style":
-                marker = "attribute_transfer"
-            elif is_stylized and prov_info["provenance"] != "stylized" and marker == "fully_preserved":
-                marker = "partially_preserved"
-
+            parsed_ret = _parse_retention_analysis_line(cand_ret)
+            scope_str = parsed_ret["scope_str"] or f"appears in {shot_list_str}"
             expl = ""
-            if marker_match:
-                after_marker = tail_part[marker_match.end():].strip()
-                after_marker = re.sub(r"^[\-\u2013\u2014:\.,\s]+", "", after_marker).strip()
-                expl = after_marker
-            elif tail_part:
-                expl = re.sub(r"^[\-\u2013\u2014:\.,\s]+", "", tail_part).strip()
+            if parsed_ret["raw_marker"] == locked_marker:
+                expl = parsed_ret["explanation"]
+                if not expl and parsed_ret["after_marker"]:
+                    cand_e = re.sub(r"^[\-\u2013\u2014:\.,\s]+", "", parsed_ret["after_marker"]).strip()
+                    if cand_e.strip(" .!?,;:-\u2013\u2014"):
+                        expl = cand_e
             if not expl:
                 expl = default_expl
             # Normalize any slot tokens inside explanation
@@ -2270,9 +2467,9 @@ def format_ref2va_prompt(
             expl = re.sub(r"\s+", " ", expl).strip()
             if expl and expl[-1] not in ".!?":
                 expl += "."
-            retention_lines.append(f"<Subject {slot}> ({scope_str}): {marker} - {expl}")
+            retention_lines.append(f"<Subject {slot}> ({scope_str}): {locked_marker} - {expl}")
         else:
-            retention_lines.append(f"<Subject {slot}> (appears in {shot_list_str}): {default_marker} - {default_expl}")
+            retention_lines.append(f"<Subject {slot}> (appears in {shot_list_str}): {locked_marker} - {default_expl}")
 
     for v in voices_list:
         aslot = int(v["audio_slot"])
@@ -2298,10 +2495,14 @@ def format_ref2va_prompt(
             else "its vocal timbre and delivery guide the off-screen narration without copying the original signal."
         )
         if cand_aud_ret:
-            tail = cand_aud_ret.split(":", 1)[1].strip() if ":" in cand_aud_ret else ""
-            tail = re.sub(r"\bfully_copy\b", "reference", tail, flags=re.IGNORECASE)
-            m_ref = re.search(r"\breference\b", tail, flags=re.IGNORECASE)
-            expl = re.sub(r"^[\-\u2013\u2014:\.,\s]+", "", tail[m_ref.end():]).strip() if m_ref else ""
+            parsed_aud = _parse_retention_analysis_line(cand_aud_ret)
+            expl = ""
+            if parsed_aud["raw_marker"] == "reference":
+                expl = parsed_aud["explanation"]
+                if not expl and parsed_aud["after_marker"]:
+                    cand_e = re.sub(r"^[\-\u2013\u2014:\.,\s]+", "", parsed_aud["after_marker"]).strip()
+                    if cand_e.strip(" .!?,;:-\u2013\u2014"):
+                        expl = cand_e
             if not expl:
                 expl = default_aud_expl
             expl = _SPEAKER_ID_RE.sub("", expl)
@@ -2475,7 +2676,14 @@ def validate_ref2va_prompt(
                 details={"slot": slot, "ref_count": ref_count},
             )
 
-        matched_ret_lines = [ln for ln in ret_lines if sub_re.search(ln)]
+        validate_visual_retention_mode(
+            ref.get("retention_mode"),
+            field_label=f"Visual reference #{slot} retention_mode",
+        )
+        ret_info = resolve_effective_visual_retention(ref, eff_visual_style)
+
+        head_matched_ret = [ln for ln in ret_lines if sub_re.search(ln.split(":", 1)[0])]
+        matched_ret_lines = head_matched_ret or [ln for ln in ret_lines if sub_re.search(ln)]
         if not matched_ret_lines:
             raise FilmsValidationError(
                 "INVALID_REF2VA_SCHEMA",
@@ -2484,37 +2692,59 @@ def validate_ref2va_prompt(
                 details={"slot": slot},
             )
         ret_ln = matched_ret_lines[0]
-        m_mark = _RETENTION_MARKER_RE.search(ret_ln)
-        if m_mark is None:
+        parsed_ret = _parse_retention_analysis_line(ret_ln)
+        marker = parsed_ret["raw_marker"]
+        if marker in FORBIDDEN_AUDIO_ONLY_RETENTION_MARKERS:
             raise FilmsValidationError(
                 "INVALID_REF2VA_SCHEMA",
-                f"<Subject {slot}> in retention_analysis: must use an official MiniMax-H3 marker "
-                f"({', '.join(VALID_OFFICIAL_VISUAL_RETENTION_MARKERS)}).",
+                f"<Subject {slot}> in retention_analysis: uses audio-only marker '{marker}', which is forbidden on visual slots. "
+                f"Use an official MiniMax-H3 visual marker ({', '.join(VALID_OFFICIAL_VISUAL_RETENTION_MARKERS)}).",
                 status_code=400,
-                details={"slot": slot, "line": ret_ln},
+                details={"slot": slot, "marker": marker, "line": ret_ln},
             )
-        marker = m_mark.group(1).lower()
-        if kind == "style" and marker != "attribute_transfer":
+        if marker not in VALID_OFFICIAL_VISUAL_RETENTION_MARKERS:
             raise FilmsValidationError(
                 "INVALID_REF2VA_SCHEMA",
-                f"Style Reference <Subject {slot}> must use 'attribute_transfer' in retention_analysis:, got '{marker}'.",
+                f"<Subject {slot}> in retention_analysis: must lead with an official MiniMax-H3 visual marker "
+                f"({', '.join(VALID_OFFICIAL_VISUAL_RETENTION_MARKERS)}); got '{marker or '(missing)'}'.",
                 status_code=400,
-                details={"slot": slot, "marker": marker},
+                details={"slot": slot, "marker": marker, "line": ret_ln},
             )
-        if is_stylized and kind != "style":
-            prov_info = resolve_effective_clip_provenance(ref, eff_visual_style)
-            if prov_info["provenance"] != "stylized" and marker == "fully_preserved":
+
+        if ret_info["is_manual_override"]:
+            if marker != ret_info["locked_marker"]:
                 raise FilmsValidationError(
                     "INVALID_REF2VA_SCHEMA",
-                    f"Raw photo <Subject {slot}> cannot use 'fully_preserved' while stylized mode is active; "
-                    f"use 'partially_preserved' (or mark the reference as already stylized).",
+                    f"<Subject {slot}> in retention_analysis: uses '{marker}', which disagrees with the explicit "
+                    f"manual retention override '{ret_info['locked_marker']}'.",
                     status_code=400,
-                    details={"slot": slot, "marker": marker, "provenance": prov_info["provenance"]},
+                    details={
+                        "slot": slot,
+                        "expected_marker": ret_info["locked_marker"],
+                        "actual_marker": marker,
+                        "line": ret_ln,
+                    },
                 )
-        if enforce_style_sections:
-            after_marker = ret_ln[m_mark.end():].strip()
-            m_expl = re.match(r"^[\-\u2013\u2014]\s*(.+)$", after_marker)
-            if not m_expl or not m_expl.group(1).strip().strip("."):
+        else:
+            if kind == "style" and marker != "attribute_transfer":
+                raise FilmsValidationError(
+                    "INVALID_REF2VA_SCHEMA",
+                    f"Style Reference <Subject {slot}> must use 'attribute_transfer' in retention_analysis:, got '{marker}'.",
+                    status_code=400,
+                    details={"slot": slot, "marker": marker},
+                )
+            if is_stylized and kind != "style":
+                if ret_info["provenance"] != "stylized" and marker == "fully_preserved":
+                    raise FilmsValidationError(
+                        "INVALID_REF2VA_SCHEMA",
+                        f"Raw photo <Subject {slot}> cannot use 'fully_preserved' while stylized mode is active; "
+                        f"use 'partially_preserved' (or mark the reference as already stylized, or set an explicit manual override).",
+                        status_code=400,
+                        details={"slot": slot, "marker": marker, "provenance": ret_info["provenance"]},
+                    )
+
+        if enforce_style_sections or ret_info["is_manual_override"]:
+            if not parsed_ret["has_dash_explanation"]:
                 raise FilmsValidationError(
                     "INVALID_REF2VA_SCHEMA",
                     f"<Subject {slot}> in retention_analysis: must include a '- <explanation>' clause after '{marker}'.",
@@ -2567,19 +2797,31 @@ def validate_ref2va_prompt(
                     status_code=400,
                     details={"audio_slot": aslot, "voice_count": voice_count},
                 )
-            if any("fully_copy" in ln.lower() for ln in matched_aud_rets):
+            aud_parsed = _parse_retention_analysis_line(matched_aud_rets[0])
+            aud_marker = aud_parsed["raw_marker"]
+            if aud_marker in ("fully_copy", "partially_copy") or any(
+                "fully_copy" in ln.lower() or "partially_copy" in ln.lower() for ln in matched_aud_rets
+            ):
+                bad_aud = aud_marker if aud_marker in ("fully_copy", "partially_copy") else "fully_copy"
                 raise FilmsValidationError(
                     "INVALID_REF2VA_SCHEMA",
-                    f"Voice-timbre reference <Audio {aslot}> must use 'reference' (never 'fully_copy') in retention_analysis: to avoid raw audio bleed.",
+                    f"Voice-timbre reference <Audio {aslot}> must use 'reference' (never '{bad_aud}') in retention_analysis: to avoid raw audio bleed.",
                     status_code=400,
-                    details={"audio_slot": aslot},
+                    details={"audio_slot": aslot, "marker": bad_aud},
                 )
-            if not any(re.search(r"\breference\b", ln, flags=re.IGNORECASE) for ln in matched_aud_rets):
+            if aud_marker in VALID_OFFICIAL_VISUAL_RETENTION_MARKERS:
                 raise FilmsValidationError(
                     "INVALID_REF2VA_SCHEMA",
-                    f"Voice reference <Audio {aslot}> in retention_analysis: must specify the 'reference' relationship marker.",
+                    f"Voice-timbre reference <Audio {aslot}> cannot use visual-only marker '{aud_marker}' in retention_analysis:; use 'reference'.",
                     status_code=400,
-                    details={"audio_slot": aslot},
+                    details={"audio_slot": aslot, "marker": aud_marker},
+                )
+            if aud_marker != "reference":
+                raise FilmsValidationError(
+                    "INVALID_REF2VA_SCHEMA",
+                    f"Voice reference <Audio {aslot}> in retention_analysis: must lead with the 'reference' relationship marker; got '{aud_marker or '(missing)'}'.",
+                    status_code=400,
+                    details={"audio_slot": aslot, "marker": aud_marker},
                 )
             if not aud_re.search(scene_body):
                 raise FilmsValidationError(
@@ -4726,6 +4968,10 @@ def validate_episode_manifest(
         for slot_idx, ref in enumerate(raw_refs, start=1):
             if not isinstance(ref, Mapping):
                 raise FilmsValidationError("INVALID_EPISODE_MANIFEST", f"Clip {expected_idx} reference #{slot_idx} must be an object.")
+            ret_mode = validate_visual_retention_mode(
+                ref.get("retention_mode"),
+                field_label=f"Clip {expected_idx} reference #{slot_idx} retention_mode",
+            )
             raw_kind = str(ref.get("kind") or "").strip().lower()
             raw_cat = str(ref.get("category") or "").strip().lower()
             raw_sub = str(ref.get("asset_subfolder") or "").strip().lower()
@@ -4753,6 +4999,7 @@ def validate_episode_manifest(
                     "label": str(ref.get("label") or f"Style {style_ord}"),
                     "style_id": str(ref.get("style_id") or f"style_{style_ord}"),
                     "category": category,
+                    "retention_mode": ret_mode,
                     **coords,
                 }
                 skey = coords.get("object_path") or coords.get("id") or coords.get("name") or f"style_{style_ord}"
@@ -4868,6 +5115,7 @@ def validate_episode_manifest(
                     ref_entry["style_label"] = slbl
                 if ref.get("provenance_override"):
                     ref_entry["provenance_override"] = str(ref.get("provenance_override")).strip().lower()
+            ref_entry["retention_mode"] = ret_mode
             norm_refs.append(ref_entry)
 
         norm_voice_refs = (
@@ -4970,6 +5218,19 @@ def validate_episode_manifest(
         "voices": copy.deepcopy(list(raw_assets.get("voices") or [])),
         "music": copy.deepcopy(raw_assets.get("music")) if isinstance(raw_assets.get("music"), Mapping) else None,
     }
+    for _vis_cat in ("subjects", "items", "sets", "styles"):
+        for _a_idx, _a_item in enumerate(assets_out.get(_vis_cat) or [], start=1):
+            if isinstance(_a_item, dict) and "retention_mode" in _a_item:
+                _a_item["retention_mode"] = validate_visual_retention_mode(
+                    _a_item.get("retention_mode"),
+                    field_label=f"Episode assets.{_vis_cat}[{_a_idx}].retention_mode",
+                )
+    for _v_idx, _v_item in enumerate(assets_out.get("voices") or [], start=1):
+        if isinstance(_v_item, Mapping):
+            validate_voice_no_retention_override(
+                _v_item,
+                slot_label=f"Episode assets.voices[{_v_idx}]",
+            )
     has_person_ref = any(
         isinstance(s, Mapping) and (s.get("object_path") or s.get("gcs_uri") or s.get("drive_file_id") or s.get("id") or s.get("drive_name") or s.get("name"))
         for s in (assets_out.get("subjects") or [])

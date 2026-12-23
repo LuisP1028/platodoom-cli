@@ -4837,6 +4837,35 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     padding: 1px 5px; border-radius: 4px; font-family: var(--mono); font-size: 9px; font-weight: 700;
     background: rgba(236, 72, 153, 0.22); color: #fbcfe8; border: 1px solid rgba(244, 114, 182, 0.45);
   }}
+  .ret-mode-select {{
+    appearance: auto; padding: 1px 4px; border-radius: 4px;
+    font-family: var(--mono); font-size: 9.5px; font-weight: 600;
+    border: 1px solid rgba(148, 163, 184, 0.45);
+    background: rgba(15, 23, 42, 0.85); color: #cbd5e1;
+    cursor: pointer; max-width: 158px; line-height: 1.25;
+  }}
+  .ret-mode-select:hover {{ border-color: var(--xenon); color: #f8fafc; }}
+  .ret-mode-select.is-manual {{
+    border-color: rgba(167, 139, 250, 0.85);
+    background: rgba(139, 92, 246, 0.24);
+    color: #ede9fe; font-weight: 700;
+  }}
+  .ret-mode-select.is-conflict {{
+    border-color: rgba(245, 158, 11, 0.9);
+    background: rgba(245, 158, 11, 0.22);
+    color: #fef3c7; font-weight: 700;
+  }}
+  .retention-advisory-strip {{
+    display: flex; align-items: flex-start; gap: 6px;
+    margin-top: 6px; padding: 6px 9px; border-radius: 6px;
+    background: rgba(245, 158, 11, 0.14); border: 1px solid rgba(245, 158, 11, 0.48);
+    color: #fde68a; font-size: 10.5px; line-height: 1.38;
+  }}
+  .retention-reroll-hint {{
+    margin-top: 5px; padding: 5px 8px; border-radius: 5px;
+    background: rgba(56, 189, 248, 0.12); border: 1px solid rgba(56, 189, 248, 0.35);
+    color: #bae6fd; font-size: 10.5px; font-family: var(--mono); line-height: 1.35;
+  }}
   .sticky-profile-badge.profile-base {{
     border-color: rgba(167, 139, 250, 0.6); background: rgba(139, 92, 246, 0.16);
   }}
@@ -8583,6 +8612,287 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }};
   }}
 
+  const VALID_VISUAL_RETENTION_MARKERS_JS = [
+    "fully_preserved",
+    "partially_preserved",
+    "attribute_transfer",
+    "weak_reference",
+  ];
+  const FORBIDDEN_AUDIO_RETENTION_MARKERS_JS = new Set(["fully_copy", "partially_copy", "reference"]);
+  const VISUAL_RETENTION_SHORT_LABELS_JS = {{
+    fully_preserved: "Full",
+    partially_preserved: "Partial",
+    attribute_transfer: "Transfer",
+    weak_reference: "Weak",
+  }};
+  const VISUAL_RETENTION_TOOLTIP_JS = {{
+    fully_preserved: "Keep defined appearance/features intact as-is",
+    partially_preserved: "Keep core identity/layout anchors while adapting secondary details or medium",
+    attribute_transfer: "Transfer specific attributes (style, shading, palette, outfit) without copying unrelated cast/layout",
+    weak_reference: "Loose mood, framing, aesthetic, or compositional inspiration only",
+  }};
+
+  function inferRefKindJS(ref) {{
+    const r = ref || {{}};
+    const rk = String(r.kind || "").trim().toLowerCase();
+    const rc = String(r.category || "").trim().toLowerCase();
+    const op = String(r.object_path || r.drive_rel_path || r.gcs_uri || "").trim().toLowerCase();
+    if (rk === "style" || rc === "styles" || op.includes("/styles/") || op.startsWith("refs/styles/")) return "style";
+    if (rk === "person" || rk === "prop" || rk === "weapon" || rk === "vehicle" || rk === "set") return rk;
+    if (rc === "people") return "person";
+    if (rc === "sets") return "set";
+    if (rc === "assets") return "prop";
+    return "person";
+  }}
+
+  function normalizeVisualRetentionModeJS(raw) {{
+    if (raw === null || raw === undefined) return "auto";
+    const s = String(raw).trim().toLowerCase();
+    if (!s || s === "auto") return "auto";
+    if (VALID_VISUAL_RETENTION_MARKERS_JS.includes(s)) return s;
+    return "auto";
+  }}
+
+  function resolveEffectiveVisualRetentionJS(ref, effStyle) {{
+    const r = ref || {{}};
+    const kind = inferRefKindJS(r);
+    const mode = normalizeVisualRetentionModeJS(r.retention_mode);
+    const vs = effStyle || {{ is_stylized: false }};
+    const isStylized = Boolean(vs && vs.is_stylized);
+    const prov = resolveEffectiveClipProvenanceJS(r, vs);
+    let autoMarker = "fully_preserved";
+    if (kind === "style") autoMarker = "attribute_transfer";
+    else if (isStylized) autoMarker = prov.keep_as_is ? "fully_preserved" : "partially_preserved";
+    else if (kind === "set") autoMarker = "partially_preserved";
+    const isManual = mode !== "auto";
+    const lockedMarker = isManual ? mode : autoMarker;
+    let physicsAdvisory = "";
+    if (isManual && lockedMarker === "fully_preserved") {{
+      if (kind === "style") {{
+        physicsAdvisory = "Physics advisory: forcing fully_preserved on a Style Reference encourages MiniMax-H3 to copy its literal cast and layout, not just its rendering style. Consider Auto (attribute_transfer).";
+      }} else if (isStylized && prov.effective_provenance !== "stylized") {{
+        physicsAdvisory = "Physics advisory: forcing fully_preserved on a raw photo during a stylized run injects real skin and photographic lighting latents via H3-VisualVAE. Consider Auto (partially_preserved) or mark the upload as stylized.";
+      }}
+    }}
+    return {{
+      kind,
+      mode,
+      is_manual: isManual,
+      auto_marker: autoMarker,
+      locked_marker: lockedMarker,
+      short_label: VISUAL_RETENTION_SHORT_LABELS_JS[lockedMarker] || lockedMarker,
+      prov_info: prov,
+      is_stylized: isStylized,
+      physics_advisory: physicsAdvisory,
+    }};
+  }}
+
+  function buildDefaultRetentionExplanationJS(kind, marker, provInfo, isStylized) {{
+    const k = String(kind || "person").toLowerCase();
+    const m = String(marker || "fully_preserved").toLowerCase();
+    const prov = (provInfo && provInfo.effective_provenance) || "raw_photo";
+    const assetWord = (k === "weapon" || k === "prop" || k === "vehicle") ? k : "object";
+    if (m === "fully_preserved") {{
+      if (k === "style") return "preserves the style reference's visual rendering treatment, palette, and recognizable elements directly across the scene.";
+      if (!isStylized) {{
+        if (k === "person") return "preserves the person's full facial likeness, hair, build, and outfit details directly from the reference image.";
+        if (k === "weapon" || k === "prop" || k === "vehicle") return `preserves the ${{assetWord}}'s full geometry, proportions, and material finish across the action.`;
+        return "preserves the location's spatial layout, architectural details, and lighting consistently across the scene.";
+      }}
+      if (prov === "stylized") {{
+        if (k === "person") return "retains the already-stylized character's silhouette, features, outfit, and existing stylized rendering consistently.";
+        if (k === "weapon" || k === "prop" || k === "vehicle") return `retains the already-stylized ${{assetWord}}'s geometry, proportions, and existing stylized rendering across the scene.`;
+        return "retains the already-stylized environment layout and existing stylized surface treatment across the scene.";
+      }}
+      if (k === "person") return "preserves the person's full facial likeness, hair, clothing, and surface detail directly from the reference image across the scene.";
+      if (k === "weapon" || k === "prop" || k === "vehicle") return `preserves the ${{assetWord}}'s full geometry, material finish, and surface details directly from the reference image across the action.`;
+      return "preserves the environment's full spatial layout, architectural surfaces, and lighting directly from the reference image.";
+    }}
+    if (m === "partially_preserved") {{
+      if (k === "style") return "retains recognizable stylistic elements, color palette, and motifs from the style reference while adapting them flexibly to the scene.";
+      if (!isStylized) {{
+        if (k === "person") return "retains the person's recognizable facial identity and build while allowing wardrobe, styling, and lighting details to adapt naturally to the scene.";
+        if (k === "weapon" || k === "prop" || k === "vehicle") return `retains the ${{assetWord}}'s recognizable silhouette and core design while allowing surface details and lighting to adapt to the scene.`;
+        return "retains the location's spatial layout and recognizable architectural elements while adapting perspective and lighting to camera motion.";
+      }}
+      if (prov === "stylized") {{
+        if (k === "person") return "retains the character's core identity and silhouette while adapting outfit details, framing, and stylized lighting to the scene.";
+        if (k === "weapon" || k === "prop" || k === "vehicle") return `retains the ${{assetWord}}'s recognizable silhouette and design cues while adapting its stylized details and lighting to the action.`;
+        return "retains the stylized environment's spatial layout while adapting architectural framing and lighting to the camera movement.";
+      }}
+      if (k === "person") return "retains core facial identity, hairstyle, build, and outfit color cues while transforming skin, clothing surfaces, and lighting into the target visual style.";
+      if (k === "weapon" || k === "prop" || k === "vehicle") return `retains the ${{assetWord}}'s recognizable silhouette and design cues while transforming its geometry, materials, and shading into the target visual style.`;
+      return "retains overall spatial layout and recognizable landmarks while rebuilding surfaces, geometry, and lighting in the target visual style.";
+    }}
+    if (m === "attribute_transfer") {{
+      if (k === "style") return "transfers its visual rendering style, shading, surface texture, and color palette onto the video while keeping its original cast, objects, and layout separate from the target scene.";
+      if (k === "person") return "transfers selected visual attributes such as wardrobe palette, styling, or visual treatment from the reference onto the target subject or scene.";
+      if (k === "weapon" || k === "prop" || k === "vehicle") return `transfers selected visual attributes such as surface finish, color scheme, or design motifs from the ${{assetWord}} reference onto the target scene.`;
+      return "transfers atmospheric lighting, color palette, and surface material cues from the environment reference onto the target scene.";
+    }}
+    if (k === "style") return "provides loose stylistic, atmospheric, and color-mood inspiration for the video.";
+    if (k === "person") return "serves as loose visual inspiration for overall styling, mood, or general character archetype.";
+    if (k === "weapon" || k === "prop" || k === "vehicle") return `serves as loose category, aesthetic, and visual mood inspiration for the ${{assetWord}} motif in the scene.`;
+    return "serves as loose compositional, spatial, and atmospheric inspiration for the setting.";
+  }}
+
+  function parseRetentionAnalysisLineJS(line) {{
+    const text = String(line || "").trim();
+    const colonIdx = text.indexOf(":");
+    if (colonIdx < 0) {{
+      return {{ hasColon: false, headPart: text, tailPart: "", scopeStr: "", rawMarker: "", afterMarker: "", hasDashExplanation: false, explanation: "" }};
+    }}
+    const headPart = text.slice(0, colonIdx).trim();
+    const tailPart = text.slice(colonIdx + 1).trim();
+    const scopeM = headPart.match(/\\(([^)]+)\\)/);
+    const scopeStr = (scopeM && /\\[Shot\\s+\\d+\\]/i.test(scopeM[1])) ? scopeM[1].trim() : "";
+    const tokM = tailPart.match(/^([A-Za-z][A-Za-z0-9_]*)\\b([\\s\\S]*)$/);
+    const rawMarker = tokM ? tokM[1].trim().toLowerCase() : "";
+    const afterMarker = tokM ? tokM[2].trim() : tailPart;
+    const dashM = afterMarker.match(/^[-\\u2013\\u2014]\\s*(.+)$/);
+    const candExpl = dashM ? dashM[1].trim() : "";
+    const hasDashExplanation = Boolean(candExpl && candExpl.replace(/[\\s.!?,;:\\-\\u2013\\u2014]/g, "").length > 0);
+    return {{
+      hasColon: true,
+      headPart,
+      tailPart,
+      scopeStr,
+      rawMarker,
+      afterMarker,
+      hasDashExplanation,
+      explanation: hasDashExplanation ? candExpl : "",
+    }};
+  }}
+
+  function updateRetentionSelectMetaJS(sel, info) {{
+    sel.className = "ret-mode-select"
+      + (info.is_manual ? " is-manual" : "")
+      + (info.physics_advisory ? " is-conflict" : "");
+    const baseTip = `MiniMax-H3 retention: ${{info.locked_marker}} (${{info.is_manual ? "manual override" : "auto-resolved"}}) — ${{VISUAL_RETENTION_TOOLTIP_JS[info.locked_marker] || ""}}`;
+    sel.title = info.physics_advisory ? `${{baseTip}}\\n${{info.physics_advisory}}` : baseTip;
+  }}
+
+  function createRetentionModeSelectJS(ref, effStyle, onChange, contextLabel) {{
+    const info = resolveEffectiveVisualRetentionJS(ref, effStyle);
+    const sel = document.createElement("select");
+    sel.setAttribute("aria-label", contextLabel || `Retention mode for ${{ref.name || ref.drive_name || ref.label || "image"}}`);
+    sel.dataset.retentionKind = info.kind;
+    if (info.is_manual) sel.dataset.retentionManual = "1";
+    else delete sel.dataset.retentionManual;
+
+    const autoShort = VISUAL_RETENTION_SHORT_LABELS_JS[info.auto_marker] || info.auto_marker;
+    const opts = [
+      {{ value: "auto", label: `Auto · ${{autoShort}}`, title: `Auto resolves to ${{info.auto_marker}}` }},
+      {{ value: "fully_preserved", label: "Full (fully_preserved)", title: VISUAL_RETENTION_TOOLTIP_JS.fully_preserved }},
+      {{ value: "partially_preserved", label: "Partial (partially_preserved)", title: VISUAL_RETENTION_TOOLTIP_JS.partially_preserved }},
+      {{ value: "attribute_transfer", label: "Transfer (attribute_transfer)", title: VISUAL_RETENTION_TOOLTIP_JS.attribute_transfer }},
+      {{ value: "weak_reference", label: "Weak (weak_reference)", title: VISUAL_RETENTION_TOOLTIP_JS.weak_reference }},
+    ];
+    for (const o of opts) {{
+      const opt = document.createElement("option");
+      opt.value = o.value;
+      opt.textContent = o.label;
+      opt.title = o.title;
+      if (o.value === info.mode) opt.selected = true;
+      sel.appendChild(opt);
+    }}
+    updateRetentionSelectMetaJS(sel, info);
+    sel.addEventListener("click", (ev) => ev.stopPropagation());
+    sel.addEventListener("mousedown", (ev) => ev.stopPropagation());
+    sel.addEventListener("change", (ev) => {{
+      ev.stopPropagation();
+      const nextMode = normalizeVisualRetentionModeJS(sel.value);
+      if (typeof onChange === "function") onChange(nextMode, sel);
+    }});
+    return sel;
+  }}
+
+  function deriveShotScopeListJS(detailedDesc) {{
+    const re = /\\[Shot\\s+(\\d+)\\]/gi;
+    const nums = new Set();
+    let m;
+    while ((m = re.exec(String(detailedDesc || ""))) !== null) {{
+      nums.add(parseInt(m[1], 10));
+    }}
+    const sorted = Array.from(nums).filter((n) => Number.isFinite(n) && n >= 1).sort((a, b) => a - b);
+    if (!sorted.length) return "appears in [Shot 1]";
+    return `appears in ${{sorted.map((n) => `[Shot ${{n}}]`).join(", ")}}`;
+  }}
+
+  function updateClipRetentionLineInPlaceJS(clip, slotNum, ref) {{
+    if (!clip) return {{ updated: false, flatPrompt: false }};
+    const promptText = String(clip.prompt || "");
+    const sections = parseRef2vaSections(promptText);
+    if (!sections) {{
+      clip._retentionFlatNotice = true;
+      clip._retentionHint = false;
+      return {{ updated: false, flatPrompt: true }};
+    }}
+    const effStyle = getActiveEpisodeVisualStyleJS();
+    const info = resolveEffectiveVisualRetentionJS(ref, effStyle);
+    const expl = buildDefaultRetentionExplanationJS(info.kind, info.locked_marker, info.prov_info, info.is_stylized);
+    const subRe = new RegExp(`<Subject\\\\s+${{slotNum}}>`, "i");
+    const retLines = String(sections.retention_analysis || "").split(/\\r?\\n/).filter((ln) => ln.trim().length > 0);
+    let replaced = false;
+    const nextRetLines = retLines.map((ln) => {{
+      if (replaced) return ln;
+      const headSeg = ln.split(":", 1)[0] || ln;
+      if (subRe.test(headSeg)) {{
+        replaced = true;
+        const parsed = parseRetentionAnalysisLineJS(ln);
+        const scopeStr = parsed.scopeStr || deriveShotScopeListJS(sections.detailed_description);
+        return `<Subject ${{slotNum}}> (${{scopeStr}}): ${{info.locked_marker}} - ${{expl}}`;
+      }}
+      return ln;
+    }});
+    if (!replaced) {{
+      const fallbackScope = deriveShotScopeListJS(sections.detailed_description);
+      const newLine = `<Subject ${{slotNum}}> (${{fallbackScope}}): ${{info.locked_marker}} - ${{expl}}`;
+      const firstAudioIdx = nextRetLines.findIndex((ln) => /^<Audio\\s+\\d+>/i.test(ln.trim()));
+      if (firstAudioIdx >= 0) nextRetLines.splice(firstAudioIdx, 0, newLine);
+      else nextRetLines.push(newLine);
+    }}
+    // Reassemble preserving all other 5 sections verbatim (exact original body text)
+    clip.prompt = [
+      `subject_definitions:\\n${{sections.subject_definitions}}`,
+      `summary:\\n${{sections.summary}}`,
+      `retention_analysis:\\n${{nextRetLines.join("\\n")}}`,
+      `detailed_description:\\n${{sections.detailed_description}}`,
+      `overall_soundscape:\\n${{sections.overall_soundscape}}`,
+      `non_diegetic_music:\\n${{sections.non_diegetic_music}}`,
+    ].join("\\n\\n");
+    clip._retentionFlatNotice = false;
+    clip._retentionHint = true;
+    return {{ updated: true, flatPrompt: false }};
+  }}
+
+  function collectPhysicsAdvisoriesJS(refs, effStyle) {{
+    const advisories = [];
+    (refs || []).forEach((r, idx) => {{
+      const info = resolveEffectiveVisualRetentionJS(r, effStyle);
+      if (info.physics_advisory) {{
+        const slot = r.picture_slot || (idx + 1);
+        const nm = r.drive_name || r.name || r.label || `image #${{slot}}`;
+        advisories.push(`<Subject ${{slot}}> (${{nm}}): ${{info.physics_advisory}}`);
+      }}
+    }});
+    return advisories;
+  }}
+
+  function renderAdvisoryStripContentJS(el, advisories) {{
+    if (!el) return;
+    if (!advisories || !advisories.length) {{
+      el.style.display = "none";
+      el.textContent = "";
+      return;
+    }}
+    el.style.display = "flex";
+    el.textContent = "";
+    const txt = document.createElement("div");
+    txt.textContent = advisories.join(" | ");
+    el.appendChild(txt);
+  }}
+
   function normalizeKcProfileId(rawId) {{
     const key = String(rawId || "").trim().toLowerCase();
     if (KC_PROFILES[key]) return key;
@@ -8722,6 +9032,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     visualStylePrompt: "",
     baseSteps: 30,
     castProvenanceOverrides: {{}},
+    refRetentionOverrides: {{}},
     targetKnightCount: 2,
     seedBank: [],
     seedAutoAssetBindingMap: {{}},
@@ -9109,8 +9420,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           if (kind === "style") {{
             const attrBadge = document.createElement("span");
             attrBadge.className = "attr-fixed-badge";
-            attrBadge.textContent = "attribute_transfer";
-            attrBadge.title = "Fixed official MiniMax-H3 retention marker for Style References (no Strong/Loose toggle).";
+            attrBadge.textContent = "STYLE";
+            attrBadge.title = "Style Reference (defaults to attribute_transfer). Use the retention selector to override if desired.";
             pill.appendChild(attrBadge);
           }} else if (effStyle.is_stylized && (kind === "person" || kind === "prop" || kind === "weapon" || kind === "vehicle")) {{
             const prov = resolveEffectiveClipProvenanceJS(vr, effStyle);
@@ -9130,6 +9441,16 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             }});
             pill.appendChild(pBtn);
           }}
+          const ccRetSel = createRetentionModeSelectJS(
+            vr,
+            effStyle,
+            (nextMode) => {{
+              vr.retention_mode = nextMode;
+              renderCustomClipComposer();
+            }},
+            `Retention mode for <Subject ${{idx + 1}}>`,
+          );
+          pill.appendChild(ccRetSel);
           const rm = document.createElement("button");
           rm.type = "button";
           rm.className = "ref-pill-rm";
@@ -9163,6 +9484,19 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           pill.appendChild(rm);
           strip.appendChild(pill);
         }});
+      }}
+      let ccAdv = $("ccRetentionAdvisoryStrip");
+      const ccAdvisories = collectPhysicsAdvisoriesJS(cc.visualRefs, effStyle);
+      if (ccAdvisories.length && strip.parentNode) {{
+        if (!ccAdv) {{
+          ccAdv = document.createElement("div");
+          ccAdv.id = "ccRetentionAdvisoryStrip";
+          ccAdv.className = "retention-advisory-strip";
+          strip.parentNode.insertBefore(ccAdv, strip.nextSibling);
+        }}
+        renderAdvisoryStripContentJS(ccAdv, ccAdvisories);
+      }} else if (ccAdv) {{
+        renderAdvisoryStripContentJS(ccAdv, []);
       }}
     }}
 
@@ -9279,6 +9613,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
                   already_stylized: Boolean(it.already_stylized || it.provenance === "stylized"),
                   style_label: it.style_label || "",
                   provenance_override: null,
+                  retention_mode: "auto",
                   object_path: it.object_path || "",
                   gcs_uri: it.gcs_uri || "",
                   generation: it.generation || "",
@@ -9893,8 +10228,12 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       thumb.className = "cast-thumb";
       thumb.addEventListener("click", () => {{
         const pos = kcState.selectedSubjectIds.indexOf(item.id);
-        if (pos >= 0) kcState.selectedSubjectIds.splice(pos, 1);
-        else kcState.selectedSubjectIds.push(item.id);
+        if (pos >= 0) {{
+          kcState.selectedSubjectIds.splice(pos, 1);
+          if (kcState.refRetentionOverrides) delete kcState.refRetentionOverrides[item.id];
+        }} else {{
+          kcState.selectedSubjectIds.push(item.id);
+        }}
         renderKcCast();
         renderKcSets();
         renderKcVoices();
@@ -9958,10 +10297,49 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         }});
         foot.appendChild(pBtn);
       }}
+      if (selIdx >= 0) {{
+        const castRetRef = Object.assign({{}}, item, {{
+          kind: "person",
+          category: "people",
+          retention_mode: (kcState.refRetentionOverrides && kcState.refRetentionOverrides[item.id]) || "auto",
+        }});
+        const castRetSel = createRetentionModeSelectJS(
+          castRetRef,
+          effStyleCast,
+          (nextMode) => {{
+            if (!kcState.refRetentionOverrides) kcState.refRetentionOverrides = {{}};
+            if (nextMode === "auto") delete kcState.refRetentionOverrides[item.id];
+            else kcState.refRetentionOverrides[item.id] = nextMode;
+            renderKcCast();
+          }},
+          `Retention mode for ${{item.name || "cast member"}}`,
+        );
+        castRetSel.style.width = "100%";
+        foot.appendChild(castRetSel);
+      }}
       foot.appendChild(poolBtn);
       tile.appendChild(thumb);
       tile.appendChild(foot);
       grid.appendChild(tile);
+    }}
+    let castAdvEl = $("kcCastRetentionAdvisory");
+    const castAdvList = collectPhysicsAdvisoriesJS(
+      kcState.selectedSubjectIds.map((sid) => {{
+        const p = kcState.people.find((x) => x.id === sid);
+        return p ? Object.assign({{}}, p, {{ kind: "person", category: "people", retention_mode: (kcState.refRetentionOverrides && kcState.refRetentionOverrides[sid]) || "auto" }}) : null;
+      }}).filter(Boolean),
+      getActiveEpisodeVisualStyleJS(),
+    );
+    if (castAdvList.length && grid.parentNode) {{
+      if (!castAdvEl) {{
+        castAdvEl = document.createElement("div");
+        castAdvEl.id = "kcCastRetentionAdvisory";
+        castAdvEl.className = "retention-advisory-strip";
+        grid.parentNode.insertBefore(castAdvEl, grid.nextSibling);
+      }}
+      renderAdvisoryStripContentJS(castAdvEl, castAdvList);
+    }} else if (castAdvEl) {{
+      renderAdvisoryStripContentJS(castAdvEl, []);
     }}
   }}
 
@@ -10057,8 +10435,12 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       poolBtn.addEventListener("click", () => {{
         if (!Array.isArray(kcState.selectedItemIds)) kcState.selectedItemIds = [];
         const selPos = kcState.selectedItemIds.indexOf(item.id);
-        if (selPos >= 0) kcState.selectedItemIds.splice(selPos, 1);
-        else kcState.selectedItemIds.push(item.id);
+        if (selPos >= 0) {{
+          kcState.selectedItemIds.splice(selPos, 1);
+          if (kcState.refRetentionOverrides) delete kcState.refRetentionOverrides[item.id];
+        }} else {{
+          kcState.selectedItemIds.push(item.id);
+        }}
         renderKcAssets();
         renderKcSets();
         renderKcSeeds();
@@ -10086,8 +10468,47 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         }});
         tile.appendChild(pBtn);
       }}
+      if (isSelected) {{
+        const assetRetRef = Object.assign({{}}, item, {{
+          kind,
+          category: "assets",
+          retention_mode: (kcState.refRetentionOverrides && kcState.refRetentionOverrides[item.id]) || "auto",
+        }});
+        const assetRetSel = createRetentionModeSelectJS(
+          assetRetRef,
+          effStyleAsset,
+          (nextMode) => {{
+            if (!kcState.refRetentionOverrides) kcState.refRetentionOverrides = {{}};
+            if (nextMode === "auto") delete kcState.refRetentionOverrides[item.id];
+            else kcState.refRetentionOverrides[item.id] = nextMode;
+            renderKcAssets();
+          }},
+          `Retention mode for ${{item.name || "asset"}}`,
+        );
+        assetRetSel.style.width = "100%";
+        tile.appendChild(assetRetSel);
+      }}
       tile.appendChild(poolBtn);
       grid.appendChild(tile);
+    }}
+    let assetAdvEl = $("kcAssetsRetentionAdvisory");
+    const assetAdvList = collectPhysicsAdvisoriesJS(
+      (kcState.selectedItemIds || []).map((aid) => {{
+        const a = allAssets.find((x) => x.id === aid);
+        return a ? Object.assign({{}}, a, {{ kind: a.kind || "prop", category: "assets", retention_mode: (kcState.refRetentionOverrides && kcState.refRetentionOverrides[aid]) || "auto" }}) : null;
+      }}).filter(Boolean),
+      getActiveEpisodeVisualStyleJS(),
+    );
+    if (assetAdvList.length && grid.parentNode) {{
+      if (!assetAdvEl) {{
+        assetAdvEl = document.createElement("div");
+        assetAdvEl.id = "kcAssetsRetentionAdvisory";
+        assetAdvEl.className = "retention-advisory-strip";
+        grid.parentNode.insertBefore(assetAdvEl, grid.nextSibling);
+      }}
+      renderAdvisoryStripContentJS(assetAdvEl, assetAdvList);
+    }} else if (assetAdvEl) {{
+      renderAdvisoryStripContentJS(assetAdvEl, []);
     }}
   }}
 
@@ -10122,8 +10543,12 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       thumb.className = "set-thumb";
       thumb.addEventListener("click", () => {{
         const pos = kcState.selectedSetIds.indexOf(item.id);
-        if (pos >= 0) kcState.selectedSetIds.splice(pos, 1);
-        else kcState.selectedSetIds.push(item.id);
+        if (pos >= 0) {{
+          kcState.selectedSetIds.splice(pos, 1);
+          if (kcState.refRetentionOverrides) delete kcState.refRetentionOverrides[item.id];
+        }} else {{
+          kcState.selectedSetIds.push(item.id);
+        }}
         renderKcSets();
         updateKcApproveBar();
       }});
@@ -10184,6 +10609,26 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }});
 
       foot.appendChild(top);
+      if (selIdx >= 0) {{
+        const setRetRef = Object.assign({{}}, item, {{
+          kind: "set",
+          category: "sets",
+          retention_mode: (kcState.refRetentionOverrides && kcState.refRetentionOverrides[item.id]) || "auto",
+        }});
+        const setRetSel = createRetentionModeSelectJS(
+          setRetRef,
+          getActiveEpisodeVisualStyleJS(),
+          (nextMode) => {{
+            if (!kcState.refRetentionOverrides) kcState.refRetentionOverrides = {{}};
+            if (nextMode === "auto") delete kcState.refRetentionOverrides[item.id];
+            else kcState.refRetentionOverrides[item.id] = nextMode;
+            renderKcSets();
+          }},
+          `Retention mode for ${{item.name || "set"}}`,
+        );
+        setRetSel.style.width = "100%";
+        foot.appendChild(setRetSel);
+      }}
       foot.appendChild(poolBtn);
       tile.appendChild(thumb);
       tile.appendChild(foot);
@@ -10221,8 +10666,12 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       thumb.className = "set-thumb";
       thumb.addEventListener("click", () => {{
         const pos = kcState.selectedStyleIds.indexOf(item.id);
-        if (pos >= 0) kcState.selectedStyleIds.splice(pos, 1);
-        else kcState.selectedStyleIds.push(item.id);
+        if (pos >= 0) {{
+          kcState.selectedStyleIds.splice(pos, 1);
+          if (kcState.refRetentionOverrides) delete kcState.refRetentionOverrides[item.id];
+        }} else {{
+          kcState.selectedStyleIds.push(item.id);
+        }}
         renderKcStyles();
         syncVisualStyleAndAutoProfileUI({{ skipRailRender: true }});
         updateKcApproveBar();
@@ -10269,14 +10718,53 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
       const attrTag = document.createElement("span");
       attrTag.className = "attr-fixed-badge";
-      attrTag.textContent = selIdx >= 0 ? "● attribute_transfer" : "○ optional style ref";
+      attrTag.textContent = selIdx >= 0 ? "● style ref" : "○ optional style ref";
       foot.appendChild(top);
       foot.appendChild(attrTag);
+      if (selIdx >= 0) {{
+        const styleRetRef = Object.assign({{}}, item, {{
+          kind: "style",
+          category: "styles",
+          retention_mode: (kcState.refRetentionOverrides && kcState.refRetentionOverrides[item.id]) || "auto",
+        }});
+        const styleRetSel = createRetentionModeSelectJS(
+          styleRetRef,
+          getActiveEpisodeVisualStyleJS(),
+          (nextMode) => {{
+            if (!kcState.refRetentionOverrides) kcState.refRetentionOverrides = {{}};
+            if (nextMode === "auto") delete kcState.refRetentionOverrides[item.id];
+            else kcState.refRetentionOverrides[item.id] = nextMode;
+            renderKcStyles();
+          }},
+          `Retention mode for ${{item.name || "style reference"}}`,
+        );
+        styleRetSel.style.width = "100%";
+        foot.appendChild(styleRetSel);
+      }}
 
       tile.appendChild(thumb);
       tile.appendChild(foot);
       grid.appendChild(tile);
     }});
+    let styleAdvEl = $("kcStylesRetentionAdvisory");
+    const styleAdvList = collectPhysicsAdvisoriesJS(
+      (kcState.selectedStyleIds || []).map((stid) => {{
+        const st = styles.find((x) => x.id === stid);
+        return st ? Object.assign({{}}, st, {{ kind: "style", category: "styles", retention_mode: (kcState.refRetentionOverrides && kcState.refRetentionOverrides[stid]) || "auto" }}) : null;
+      }}).filter(Boolean),
+      getActiveEpisodeVisualStyleJS(),
+    );
+    if (styleAdvList.length && grid.parentNode) {{
+      if (!styleAdvEl) {{
+        styleAdvEl = document.createElement("div");
+        styleAdvEl.id = "kcStylesRetentionAdvisory";
+        styleAdvEl.className = "retention-advisory-strip";
+        grid.parentNode.insertBefore(styleAdvEl, grid.nextSibling);
+      }}
+      renderAdvisoryStripContentJS(styleAdvEl, styleAdvList);
+    }} else if (styleAdvEl) {{
+      renderAdvisoryStripContentJS(styleAdvEl, []);
+    }}
   }}
 
   function renderKcVoices() {{
@@ -11386,8 +11874,42 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const audioPrefixMissing = M >= 1 && Boolean(sections) && !/audio\\s+reference/i.test(sumText);
     const audioRetentionError = Boolean(sections) && (
       (M >= 1 && /<Audio\\s+\\d+>[^\\n]*\\bfully_copy\\b/i.test(retText)) ||
+      (M >= 1 && /<Audio\\s+\\d+>[^\\n]*\\bpartially_copy\\b/i.test(retText)) ||
       /\\(S[1-9]\\d*\\)/i.test(retText)
     );
+
+    const effStyleGuards = getActiveEpisodeVisualStyleJS();
+    const visualRetentionErrors = [];
+    if (sections) {{
+      const retLinesList = String(retText || "").split(/\\r?\\n/).map((ln) => ln.trim()).filter(Boolean);
+      refs.forEach((r, idx) => {{
+        const slot = Number(r.picture_slot || (idx + 1));
+        const subRe = new RegExp(`<Subject\\\\s+${{slot}}>`, "i");
+        const headMatches = retLinesList.filter((ln) => subRe.test((ln.split(":", 1)[0] || ln)));
+        const matched = headMatches.length ? headMatches : retLinesList.filter((ln) => subRe.test(ln));
+        if (!matched.length) {{
+          visualRetentionErrors.push(`<Subject ${{slot}}> missing from retention_analysis`);
+          return;
+        }}
+        const parsed = parseRetentionAnalysisLineJS(matched[0]);
+        const mk = parsed.rawMarker;
+        if (FORBIDDEN_AUDIO_RETENTION_MARKERS_JS.has(mk)) {{
+          visualRetentionErrors.push(`<Subject ${{slot}}> uses audio-only marker '${{mk}}'`);
+          return;
+        }}
+        if (!VALID_VISUAL_RETENTION_MARKERS_JS.includes(mk)) {{
+          visualRetentionErrors.push(`<Subject ${{slot}}> invalid marker '${{mk || "(missing)"}}'`);
+          return;
+        }}
+        const retInfo = resolveEffectiveVisualRetentionJS(r, effStyleGuards);
+        if (retInfo.is_manual && mk !== retInfo.locked_marker) {{
+          visualRetentionErrors.push(`<Subject ${{slot}}> marker '${{mk}}' ≠ override '${{retInfo.locked_marker}}'`);
+        }}
+        if (!parsed.hasDashExplanation) {{
+          visualRetentionErrors.push(`<Subject ${{slot}}> missing '- <explanation>'`);
+        }}
+      }});
+    }}
 
     const effDialMode = effectiveKcDialogueMode(clip);
     const dialogueViolation = effDialMode === "non_verbal_only" && DIALOGUE_TAG_RE.test(promptText);
@@ -11396,6 +11918,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const turboViolation = isRealismOff && REALISM_TOKEN_RE.test(promptText);
     const refsValid = K >= 1 && K <= 9 && (K + M) <= 12 && ghostCount === 0 && outOfRange === 0;
     const voicesValid = M <= 3 && (K + M) <= 12 && audioGhostCount === 0 && audioOutOfRange === 0 && !audioPrefixMissing && !audioRetentionError;
+    const retentionValid = visualRetentionErrors.length === 0;
     return {{
       headersOk,
       refCount: K,
@@ -11406,11 +11929,13 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       audioOutOfRange,
       audioPrefixMissing,
       audioRetentionError,
+      visualRetentionErrors,
+      retentionValid,
       refsValid,
       voicesValid,
       dialogueViolation,
       turboViolation,
-      allOk: headersOk && refsValid && voicesValid && !dialogueViolation && !turboViolation,
+      allOk: headersOk && refsValid && voicesValid && retentionValid && !dialogueViolation && !turboViolation,
     }};
   }}
 
@@ -11473,6 +11998,19 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       const curP = KC_PROFILES[kcState.profileId] || KC_PROFILES.realism_30step;
       turboChip.textContent = curP.isBaseZeroLora ? "Zero-LoRA Guard: Remove r34l1sm" : "Turbo Guard: Remove r34l1sm";
       guardsEl.appendChild(turboChip);
+    }}
+
+    if (!g.retentionValid && Array.isArray(g.visualRetentionErrors) && g.visualRetentionErrors.length) {{
+      const retChip = document.createElement("span");
+      retChip.className = "guard-err";
+      retChip.textContent = `Retention: ${{g.visualRetentionErrors[0]}}${{g.visualRetentionErrors.length > 1 ? ` (+${{g.visualRetentionErrors.length - 1}})` : ""}}`;
+      retChip.title = g.visualRetentionErrors.join("\\n");
+      guardsEl.appendChild(retChip);
+    }} else if (g.headersOk && g.refCount > 0) {{
+      const retOkChip = document.createElement("span");
+      retOkChip.className = "guard-ok";
+      retOkChip.textContent = "Retention OK";
+      guardsEl.appendChild(retOkChip);
     }}
   }}
 
@@ -11537,31 +12075,54 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
     const sections = parseRef2vaSections(clip.prompt || "");
     if (!sections) return;
+    // Atomic slot remap helper so <Subject 3> -> <Subject 2> never collides with <Subject 2> -> <Subject 1>
+    const remapTokensAtomic = (textIn) => {{
+      const txt = String(textIn || "");
+      if (!newSlotByOldSlot.size) return txt;
+      const tmpSub = (s) => `__PLATO_SUB_SLOT_${{s}}__`;
+      const tmpPic = (s) => `__PLATO_PIC_SLOT_${{s}}__`;
+      let out = txt.replace(/<Subject\\s+(\\d+)>/gi, (_m, nStr) => {{
+        const oldN = parseInt(nStr, 10);
+        if (newSlotByOldSlot.has(oldN)) return tmpSub(newSlotByOldSlot.get(oldN));
+        return "";
+      }});
+      out = out.replace(/<Picture\\s+(\\d+)>/gi, (_m, nStr) => {{
+        const oldN = parseInt(nStr, 10);
+        if (newSlotByOldSlot.has(oldN)) return tmpPic(newSlotByOldSlot.get(oldN));
+        return "";
+      }});
+      out = out.replace(/__PLATO_SUB_SLOT_(\\d+)__/g, (_m, nStr) => `<Subject ${{nStr}}>`);
+      out = out.replace(/__PLATO_PIC_SLOT_(\\d+)__/g, (_m, nStr) => `<Picture ${{nStr}}>`);
+      return out.replace(/[ \\t]{{2,}}/g, " ").replace(/\\s+([.,;:])/g, "$1").trim();
+    }};
     // Preserve existing LLM-authored definitions and retention explanations for surviving refs
     const prevSdBySlot = new Map();
     const prevRetBySlot = new Map();
     for (const ln of String(sections.subject_definitions || "").split(/\\r?\\n/)) {{
       const trimmed = ln.trim();
-      const m = trimmed.match(/^<Subject\\s+(\\d+)>/i);
-      if (m) prevSdBySlot.set(parseInt(m[1], 10), trimmed);
+      const headSeg = trimmed.split(":", 1)[0] || trimmed;
+      const m = headSeg.match(/<Subject\\s+(\\d+)>/i);
+      if (m && !prevSdBySlot.has(parseInt(m[1], 10))) prevSdBySlot.set(parseInt(m[1], 10), trimmed);
     }}
     for (const ln of String(sections.retention_analysis || "").split(/\\r?\\n/)) {{
       const trimmed = ln.trim();
-      const m = trimmed.match(/^<Subject\\s+(\\d+)>/i);
-      if (m) prevRetBySlot.set(parseInt(m[1], 10), trimmed);
+      const headSeg = trimmed.split(":", 1)[0] || trimmed;
+      const m = headSeg.match(/<Subject\\s+(\\d+)>/i);
+      if (m && !prevRetBySlot.has(parseInt(m[1], 10))) prevRetBySlot.set(parseInt(m[1], 10), trimmed);
     }}
     const effStyle = getActiveEpisodeVisualStyleJS();
     const sdLines = [];
     const retLines = [];
+    const fallbackShotScope = deriveShotScopeListJS(sections.detailed_description);
     clip.references.forEach((r, idx) => {{
       const slot = idx + 1;
       const oldSlot = oldSlotByNewSlot.get(slot);
-      const k = String(r.kind || "prop").toLowerCase();
+      const k = inferRefKindJS(r);
+      const retInfo = resolveEffectiveVisualRetentionJS(r, effStyle);
+      const lockedMarker = retInfo.locked_marker;
+      const defaultExpl = buildDefaultRetentionExplanationJS(k, lockedMarker, retInfo.prov_info, retInfo.is_stylized);
       if (oldSlot && prevSdBySlot.has(oldSlot)) {{
-        const remappedSd = prevSdBySlot.get(oldSlot)
-          .replace(new RegExp(`<Subject\\\\s+${{oldSlot}}>`, "gi"), `<Subject ${{slot}}>`)
-          .replace(new RegExp(`<Picture\\\\s+${{oldSlot}}>`, "gi"), `<Picture ${{slot}}>`);
-        sdLines.push(remappedSd);
+        sdLines.push(remapTokensAtomic(prevSdBySlot.get(oldSlot)));
       }} else if (k === "person") {{
         sdLines.push(`<Subject ${{slot}}> is the person in <Picture ${{slot}}>.`);
       }} else if (k === "set") {{
@@ -11575,18 +12136,16 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }}
 
       if (oldSlot && prevRetBySlot.has(oldSlot)) {{
-        const remappedRet = prevRetBySlot.get(oldSlot)
-          .replace(new RegExp(`<Subject\\\\s+${{oldSlot}}>`, "gi"), `<Subject ${{slot}}>`)
-          .replace(new RegExp(`<Picture\\\\s+${{oldSlot}}>`, "gi"), `<Picture ${{slot}}>`);
-        retLines.push(remappedRet);
-      }} else if (k === "style") {{
-        retLines.push(`<Subject ${{slot}}> (appears in [Shot 1]): attribute_transfer - its rendering style, color palette, shading, and surface texture govern the entire scene while its literal composition is not copied.`);
-      }} else if (k === "set") {{
-        retLines.push(`<Subject ${{slot}}> (appears in [Shot 1]): partially_preserved - its architectural layout and spatial staging anchor the setting while rendering and lighting adapt to the target visual style.`);
-      }} else if (effStyle.is_stylized && !resolveEffectiveClipProvenanceJS(r, effStyle).keep_as_is) {{
-        retLines.push(`<Subject ${{slot}}> (appears in [Shot 1]): partially_preserved - its core identity, silhouette, and recognizable design are preserved while its surface materials and shading are restyled into the target visual style.`);
+        const parsedPrev = parseRetentionAnalysisLineJS(prevRetBySlot.get(oldSlot));
+        const keptScope = parsedPrev.scopeStr || fallbackShotScope;
+        let expl = "";
+        if (parsedPrev.rawMarker === lockedMarker && parsedPrev.hasDashExplanation) {{
+          expl = remapTokensAtomic(parsedPrev.explanation);
+        }}
+        if (!expl) expl = defaultExpl;
+        retLines.push(`<Subject ${{slot}}> (${{keptScope}}): ${{lockedMarker}} - ${{expl}}`);
       }} else {{
-        retLines.push(`<Subject ${{slot}}> (appears in [Shot 1]): fully_preserved - its appearance, clothing, and recognizable silhouette are preserved consistently across the shot.`);
+        retLines.push(`<Subject ${{slot}}> (${{fallbackShotScope}}): ${{lockedMarker}} - ${{defaultExpl}}`);
       }}
     }});
     vrefs.forEach((v, idx) => {{
@@ -11602,8 +12161,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }}
     }});
 
-    // Keep summary [reference generation] / [reference generation + audio reference] prefix synced
-    let summaryText = String(sections.summary || "").trim();
+    // Remap summary & detailed_description slots atomically and keep [audio reference] prefix synced
+    let summaryText = remapTokensAtomic(sections.summary || "");
     const expectedPrefix = vrefs.length > 0 ? "[reference generation + audio reference]" : "[reference generation]";
     if (/^\\[reference generation[^\\]]*\\]/i.test(summaryText)) {{
       summaryText = summaryText.replace(/^\\[reference generation[^\\]]*\\]/i, expectedPrefix);
@@ -11612,7 +12171,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }}
 
     // Ensure every attached <Audio j> is cited in detailed_description or summary so zero ghost audio refs exist
-    let detailText = String(sections.detailed_description || "").trim();
+    let detailText = String(sections.detailed_description || "").split(/\\r?\\n/).map((ln) => remapTokensAtomic(ln)).join("\\n").trim();
     const combinedBody = `${{summaryText}}\\n${{detailText}}`;
     const missingAudioNotes = [];
     vrefs.forEach((v, idx) => {{
@@ -11861,6 +12420,33 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       body.className = "clip-card-body";
       const refsRow = document.createElement("div");
       refsRow.className = "clip-refs-row";
+      const guards = document.createElement("div");
+      guards.className = "guard-chips";
+      const cardAdvStrip = document.createElement("div");
+      cardAdvStrip.className = "retention-advisory-strip";
+      const cardRetHint = document.createElement("div");
+      cardRetHint.className = "retention-reroll-hint";
+      cardRetHint.style.display = "none";
+      const promptArea = document.createElement("textarea");
+      promptArea.className = "clip-prompt";
+      promptArea.value = clip.prompt || "";
+      promptArea.setAttribute("aria-label", `Clip ${{clip.clip_index}} 6-Section Ref2VA Prompt`);
+
+      const syncCardRetentionMeta = () => {{
+        const advisories = collectPhysicsAdvisoriesJS(clip.references || [], effStyleForDraft);
+        renderAdvisoryStripContentJS(cardAdvStrip, advisories);
+        if (clip._retentionFlatNotice) {{
+          cardRetHint.style.display = "block";
+          cardRetHint.textContent = "Retention preference saved on chip metadata (legacy flat prompt has no retention_analysis: section — click Re-Roll Clip to author a 6-section Ref2VA prompt).";
+        }} else if (clip._retentionHint) {{
+          cardRetHint.style.display = "block";
+          cardRetHint.textContent = "retention_analysis: updated in-place (0 LLM calls). Click Re-Roll Clip to re-author the full 6-section prompt around the new retention mode if desired.";
+        }} else {{
+          cardRetHint.style.display = "none";
+          cardRetHint.textContent = "";
+        }}
+      }};
+
       const pills = document.createElement("div");
       pills.className = "ref-pills";
       (clip.references || []).forEach((r, refIdx) => {{
@@ -11872,6 +12458,23 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         slotStrong.textContent = `<Picture ${{slotNum}}>`;
         rp.appendChild(slotStrong);
         rp.appendChild(document.createTextNode(` <Subject ${{slotNum}}> ${{r.drive_name || r.label || ""}}`));
+        const clipRetSel = createRetentionModeSelectJS(
+          r,
+          effStyleForDraft,
+          (nextMode, selEl) => {{
+            r.retention_mode = nextMode;
+            const nextInfo = resolveEffectiveVisualRetentionJS(r, effStyleForDraft);
+            updateRetentionSelectMetaJS(selEl, nextInfo);
+            if (nextInfo.is_manual) selEl.dataset.retentionManual = "1";
+            else delete selEl.dataset.retentionManual;
+            updateClipRetentionLineInPlaceJS(clip, slotNum, r);
+            promptArea.value = clip.prompt || "";
+            updateClipGuardChips(guards, clip);
+            syncCardRetentionMeta();
+          }},
+          `Retention mode for Clip ${{clip.clip_index}} <Subject ${{slotNum}}>`,
+        );
+        rp.appendChild(clipRetSel);
         if (kind === "weapon" || kind === "prop" || kind === "vehicle") {{
           const rmBtn = document.createElement("button");
           rmBtn.type = "button";
@@ -11936,13 +12539,14 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }});
       pills.appendChild(attachVoiceBtn);
 
-      const guards = document.createElement("div");
-      guards.className = "guard-chips";
       updateClipGuardChips(guards, clip);
+      syncCardRetentionMeta();
 
       refsRow.appendChild(pills);
       refsRow.appendChild(guards);
       body.appendChild(refsRow);
+      body.appendChild(cardAdvStrip);
+      body.appendChild(cardRetHint);
 
       if (kcState.attachingClipIndex === clip.clip_index) {{
         const bar = document.createElement("div");
@@ -11975,6 +12579,12 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
               label: lbl,
               asset_label: lbl,
               asset_subfolder: sub,
+              provenance: chosen.provenance || (chosen.already_stylized ? "stylized" : "raw_photo"),
+              already_stylized: Boolean(chosen.already_stylized || chosen.provenance === "stylized"),
+              style_label: chosen.style_label || "",
+              retention_mode: "auto",
+              object_path: chosen.object_path || "",
+              gcs_uri: chosen.gcs_uri || "",
               drive_file_id: chosen.id,
               drive_name: chosen.name,
               category: "assets",
@@ -12094,10 +12704,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         body.appendChild(vbar);
       }}
 
-      const promptArea = document.createElement("textarea");
-      promptArea.className = "clip-prompt";
-      promptArea.value = clip.prompt || "";
-      promptArea.setAttribute("aria-label", `Clip ${{clip.clip_index}} 6-Section Ref2VA Prompt`);
       promptArea.addEventListener("input", () => {{
         clip.prompt = promptArea.value;
         updateClipGuardChips(guards, clip);
@@ -12529,6 +13135,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         already_stylized: Boolean(p.already_stylized || p.provenance === "stylized"),
         style_label: p.style_label || "",
         provenance_override: (kcState.castProvenanceOverrides && kcState.castProvenanceOverrides[p.id]) || null,
+        retention_mode: normalizeVisualRetentionModeJS(kcState.refRetentionOverrides && kcState.refRetentionOverrides[p.id]),
         object_path: p.object_path || "",
         gcs_uri: p.gcs_uri || "",
         generation: p.generation || "",
@@ -12559,6 +13166,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           already_stylized: Boolean(a.already_stylized || a.provenance === "stylized"),
           style_label: a.style_label || "",
           provenance_override: (kcState.castProvenanceOverrides && kcState.castProvenanceOverrides[a.id]) || null,
+          retention_mode: selectedItemsSet.has(a.id)
+            ? normalizeVisualRetentionModeJS(kcState.refRetentionOverrides && kcState.refRetentionOverrides[a.id])
+            : "auto",
           object_path: a.object_path || "",
           gcs_uri: a.gcs_uri || "",
           generation: a.generation || "",
@@ -12576,6 +13186,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         id: s.id,
         name: s.name,
         label: `Set ${{i + 1}}`,
+        retention_mode: normalizeVisualRetentionModeJS(kcState.refRetentionOverrides && kcState.refRetentionOverrides[s.id]),
         object_path: s.object_path || "",
         gcs_uri: s.gcs_uri || "",
         generation: s.generation || "",
@@ -12594,6 +13205,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         label: st.asset_label || String(st.name || "Style Reference").replace(/\\.[^.]+$/, "").replace(/[_-]+/g, " "),
         kind: "style",
         category: "styles",
+        retention_mode: normalizeVisualRetentionModeJS(kcState.refRetentionOverrides && kcState.refRetentionOverrides[st.id]),
         object_path: st.object_path || "",
         gcs_uri: st.gcs_uri || "",
         generation: st.generation || "",

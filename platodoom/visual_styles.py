@@ -21,6 +21,31 @@ DEFAULT_BASE_STEPS: int = 30
 MIN_BASE_STEPS: int = 10
 MAX_BASE_STEPS: int = 50
 
+VALID_VISUAL_RETENTION_MARKERS: Tuple[str, ...] = (
+    "fully_preserved",
+    "partially_preserved",
+    "attribute_transfer",
+    "weak_reference",
+)
+VALID_VISUAL_RETENTION_MODES: Tuple[str, ...] = (
+    "auto",
+    "fully_preserved",
+    "partially_preserved",
+    "attribute_transfer",
+    "weak_reference",
+)
+FORBIDDEN_AUDIO_ONLY_RETENTION_MARKERS: Tuple[str, ...] = (
+    "fully_copy",
+    "partially_copy",
+    "reference",
+)
+VISUAL_RETENTION_SHORT_LABELS: Dict[str, str] = {
+    "fully_preserved": "Full",
+    "partially_preserved": "Partial",
+    "attribute_transfer": "Transfer",
+    "weak_reference": "Weak",
+}
+
 VISUAL_STYLE_PRESETS: Dict[str, Dict[str, Any]] = {
     "photorealistic": {
         "id": "photorealistic",
@@ -641,7 +666,13 @@ def style_label_matches_visual_style(
 def _infer_ref_kind(ref: Mapping[str, Any]) -> str:
     raw_k = str(ref.get("kind") or "").strip().lower()
     raw_cat = str(ref.get("category") or "").strip().lower()
-    obj_path = str(ref.get("gcs_object_path") or ref.get("drive_rel_path") or "").strip().lower()
+    obj_path = str(
+        ref.get("object_path")
+        or ref.get("gcs_object_path")
+        or ref.get("drive_rel_path")
+        or ref.get("gcs_uri")
+        or ""
+    ).strip().lower()
     if raw_k == "style" or raw_cat == "styles" or "/styles/" in obj_path or obj_path.startswith("refs/styles/"):
         return "style"
     if raw_k in ("person", "prop", "weapon", "vehicle", "set"):
@@ -651,6 +682,186 @@ def _infer_ref_kind(ref: Mapping[str, Any]) -> str:
     if raw_cat == "assets" or "/assets/" in obj_path or obj_path.startswith("refs/assets/"):
         return "prop"
     return "set"
+
+
+def normalize_visual_retention_mode(
+    raw: Any,
+    *,
+    allow_auto: bool = True,
+) -> str:
+    """
+    Validate and normalize a visual reference's `retention_mode` token.
+    Accepts `None` / `""` / `"auto"` (when `allow_auto=True`) or one of MiniMax-H3's
+    four official visual markers (`fully_preserved`, `partially_preserved`,
+    `attribute_transfer`, `weak_reference`).
+    Raises `ValueError` on non-string values, audio-only markers (`fully_copy`,
+    `partially_copy`, `reference`), or any unrecognized string.
+    """
+    valid_tuple = VALID_VISUAL_RETENTION_MODES if allow_auto else VALID_VISUAL_RETENTION_MARKERS
+    valid_str = ", ".join(valid_tuple)
+    if raw is None:
+        if allow_auto:
+            return "auto"
+        raise ValueError(f"Visual retention marker is required. Valid values: {valid_str}.")
+    if isinstance(raw, bool) or not isinstance(raw, str):
+        raise ValueError(
+            f"Invalid visual retention_mode type '{type(raw).__name__}'. "
+            f"Expected string in ({valid_str})."
+        )
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        if allow_auto:
+            return "auto"
+        raise ValueError(f"Visual retention marker cannot be empty. Valid values: {valid_str}.")
+    if cleaned in FORBIDDEN_AUDIO_ONLY_RETENTION_MARKERS:
+        raise ValueError(
+            f"Audio-only retention marker '{cleaned}' is forbidden on visual references. "
+            f"Valid visual retention modes: {valid_str}."
+        )
+    if cleaned == "auto":
+        if allow_auto:
+            return "auto"
+        raise ValueError(
+            f"'auto' is not a concrete MiniMax-H3 visual marker. Valid markers: {valid_str}."
+        )
+    if cleaned in VALID_VISUAL_RETENTION_MARKERS:
+        return cleaned
+    raise ValueError(
+        f"Invalid visual retention_mode '{raw.strip()}'. Valid visual retention modes: {valid_str}."
+    )
+
+
+def resolve_effective_visual_retention(
+    ref: Mapping[str, Any],
+    visual_style: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Deterministic single-source-of-truth visual retention resolver (FS-030):
+      - Validates `ref.get("retention_mode")` (`"auto"` or explicit visual marker).
+      - Resolves `Auto` deterministically via `resolve_effective_clip_provenance`.
+      - Explicit manual overrides strictly take precedence over `Auto` and FS-028's
+        `Auto`-only raw-photo and `style` clamps.
+      - Computes non-blocking physics advisory flags for high-conflict manual overrides.
+    """
+    kind = _infer_ref_kind(ref)
+    mode = normalize_visual_retention_mode(ref.get("retention_mode"), allow_auto=True)
+    prov_info = resolve_effective_clip_provenance(ref, visual_style)
+    auto_marker = str(prov_info["recommended_marker"])
+    is_manual = mode != "auto"
+    locked_marker = mode if is_manual else auto_marker
+    is_stylized = bool(isinstance(visual_style, Mapping) and visual_style.get("is_stylized"))
+
+    high_conflict_advisory: Optional[str] = None
+    advisory_message: str = ""
+    if is_manual and locked_marker == "fully_preserved":
+        if kind == "style":
+            high_conflict_advisory = "STYLE_REF_FULLY_PRESERVED"
+            advisory_message = (
+                "Style reference pinned to fully_preserved: MiniMax-H3 may copy the style image's "
+                "literal cast, objects, and layout instead of transferring only its visual treatment."
+            )
+        elif is_stylized and prov_info.get("provenance") != "stylized":
+            high_conflict_advisory = "RAW_PHOTO_FULLY_PRESERVED_STYLIZED"
+            advisory_message = (
+                "Raw photo pinned to fully_preserved under active stylization: H3-VisualVAE "
+                "photographic pixel latents may pull live-action skin and lighting into the stylized render."
+            )
+
+    return {
+        "kind": kind,
+        "retention_mode": mode,
+        "locked_marker": locked_marker,
+        "auto_marker": auto_marker,
+        "is_manual_override": is_manual,
+        "short_label": VISUAL_RETENTION_SHORT_LABELS.get(locked_marker, locked_marker),
+        "auto_short_label": VISUAL_RETENTION_SHORT_LABELS.get(auto_marker, auto_marker),
+        "provenance": str(prov_info.get("provenance") or "photorealistic"),
+        "already_in_target_style": bool(prov_info.get("already_in_target_style")),
+        "high_conflict_advisory": high_conflict_advisory,
+        "advisory_message": advisory_message,
+    }
+
+
+def build_default_retention_explanation(
+    kind: str,
+    marker: str,
+    prov_info: Optional[Mapping[str, Any]] = None,
+    is_stylized: bool = False,
+) -> str:
+    """
+    Build a concise, positive-only plain-English `retention_analysis:` explanation clause
+    tailored accurately to `(kind, marker, provenance, is_stylized)` ending with `.`.
+    """
+    norm_kind = str(kind or "set").strip().lower()
+    norm_marker = normalize_visual_retention_mode(marker, allow_auto=False)
+    prov = str((prov_info or {}).get("provenance") or ("stylized" if (prov_info or {}).get("already_in_target_style") else "raw_photo")).strip().lower()
+    asset_word = norm_kind if norm_kind in ("weapon", "prop", "vehicle") else "object"
+
+    if norm_marker == "fully_preserved":
+        if norm_kind == "style":
+            return (
+                "preserves the style reference image's visual rendering treatment, color palette, "
+                "shading, and recognizable visual elements consistently across the scene."
+            )
+        if not is_stylized:
+            if norm_kind == "person":
+                return "maintains the person's facial likeness, hair, build, and clothing consistently across the scene."
+            if norm_kind in ("weapon", "prop", "vehicle"):
+                return f"maintains the {asset_word}'s recognizable design, scale, and surface details throughout the action."
+            return "preserves the location's spatial layout, architectural details, and lighting consistently across the scene."
+        if prov == "stylized":
+            if norm_kind == "person":
+                return "retains the already-stylized character's silhouette, features, outfit, and existing stylized rendering consistently."
+            if norm_kind in ("weapon", "prop", "vehicle"):
+                return f"retains the already-stylized {asset_word}'s geometry, proportions, and existing stylized rendering across the scene."
+            return "retains the already-stylized environment layout and existing stylized surface treatment across the scene."
+        if norm_kind == "person":
+            return "preserves the person's full facial likeness, hair, clothing, and surface detail directly from the reference image across the scene."
+        if norm_kind in ("weapon", "prop", "vehicle"):
+            return f"preserves the {asset_word}'s full geometry, material finish, and surface details directly from the reference image across the action."
+        return "preserves the environment's full spatial layout, architectural surfaces, and lighting directly from the reference image."
+
+    if norm_marker == "partially_preserved":
+        if norm_kind == "style":
+            return "retains recognizable stylistic elements, color palette, and motifs from the style reference while adapting them flexibly to the scene."
+        if not is_stylized:
+            if norm_kind == "person":
+                return "retains the person's recognizable facial identity and build while allowing wardrobe, styling, and lighting details to adapt naturally to the scene."
+            if norm_kind in ("weapon", "prop", "vehicle"):
+                return f"retains the {asset_word}'s recognizable silhouette and core design while allowing surface details and lighting to adapt to the scene."
+            return "retains the location's spatial layout and recognizable architectural elements while adapting perspective and lighting to camera motion."
+        if prov == "stylized":
+            if norm_kind == "person":
+                return "retains the character's core identity and silhouette while adapting outfit details, framing, and stylized lighting to the scene."
+            if norm_kind in ("weapon", "prop", "vehicle"):
+                return f"retains the {asset_word}'s recognizable silhouette and design cues while adapting its stylized details and lighting to the action."
+            return "retains the stylized environment's spatial layout while adapting architectural framing and lighting to the camera movement."
+        if norm_kind == "person":
+            return "retains core facial identity, hairstyle, build, and outfit color cues while transforming skin, clothing surfaces, and lighting into the target visual style."
+        if norm_kind in ("weapon", "prop", "vehicle"):
+            return f"retains the {asset_word}'s recognizable silhouette and design cues while transforming its geometry, materials, and shading into the target visual style."
+        return "retains overall spatial layout and recognizable landmarks while rebuilding surfaces, geometry, and lighting in the target visual style."
+
+    if norm_marker == "attribute_transfer":
+        if norm_kind == "style":
+            return (
+                "transfers its visual rendering style, shading, surface texture, and color palette onto "
+                "the video while keeping its original cast, objects, and layout separate from the target scene."
+            )
+        if norm_kind == "person":
+            return "transfers selected visual attributes such as wardrobe palette, styling, or visual treatment from the reference onto the target subject or scene."
+        if norm_kind in ("weapon", "prop", "vehicle"):
+            return f"transfers selected visual attributes such as surface finish, color scheme, or design motifs from the {asset_word} reference onto the target scene."
+        return "transfers atmospheric lighting, color palette, and surface material cues from the environment reference onto the target scene."
+
+    # weak_reference
+    if norm_kind == "style":
+        return "provides loose stylistic, atmospheric, and color-mood inspiration for the video."
+    if norm_kind == "person":
+        return "serves as loose visual inspiration for overall styling, mood, or general character archetype."
+    if norm_kind in ("weapon", "prop", "vehicle"):
+        return f"serves as loose category, aesthetic, and visual mood inspiration for the {asset_word} motif in the scene."
+    return "serves as loose compositional, spatial, and atmospheric inspiration for the setting."
 
 
 def resolve_effective_clip_provenance(
