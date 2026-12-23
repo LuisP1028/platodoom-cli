@@ -43,10 +43,10 @@ logger = logging.getLogger("platodoom.films")
 # ---------------------------------------------------------------------------
 # Public Constants
 # ---------------------------------------------------------------------------
-VALID_REF_CATEGORIES: Tuple[str, ...] = ("people", "scenes", "assets")
+VALID_REF_CATEGORIES: Tuple[str, ...] = ("people", "scenes", "assets", "styles")
 VALID_VIDEO_CATEGORIES: Tuple[str, ...] = ("videos",)
 VALID_VOICE_CATEGORIES: Tuple[str, ...] = ("voices",)
-VALID_STUDIO_CATEGORIES: Tuple[str, ...] = ("people", "scenes", "assets", "videos", "voices")
+VALID_STUDIO_CATEGORIES: Tuple[str, ...] = ("people", "scenes", "assets", "styles", "videos", "voices")
 DEFAULT_REFS_ROOT_NAME: str = "PLATODOOM_FILMS_REFS"
 DRIVE_FILE_SCOPE: str = "https://www.googleapis.com/auth/drive.file"
 GOOGLE_AUTH_URI: str = "https://accounts.google.com/o/oauth2/v2/auth"
@@ -4765,6 +4765,82 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   }}
   .turbo-guard-note.show {{ display: flex; }}
 
+  /* FS-028: Visual Style Bar, Auto-Base Badge, 20/30 Steps, Provenance & Styles Category */
+  .provenance-box {{
+    display: none; flex-direction: column; gap: 7px; padding: 9px 11px; margin-bottom: 10px;
+    border-radius: 8px; background: rgba(139, 92, 246, 0.08); border: 1px solid rgba(167, 139, 250, 0.34);
+    font-size: 11.5px;
+  }}
+  .provenance-box.show {{ display: flex; }}
+  .provenance-row {{ display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }}
+  .provenance-row input[type="text"] {{
+    flex: 1; min-width: 150px; padding: 5px 8px; border-radius: 6px;
+    border: 1px solid var(--border-strong); background: var(--bg-inset); color: var(--text); font-size: 11.5px;
+  }}
+  .provenance-pill {{
+    display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px; border-radius: 999px;
+    font-family: var(--mono); font-size: 9.5px; font-weight: 700; letter-spacing: 0.03em;
+    background: rgba(167, 139, 250, 0.16); color: #ddd6fe; border: 1px solid rgba(167, 139, 250, 0.45);
+  }}
+  .kind-badge.kind-style {{ background: rgba(236, 72, 153, 0.18); color: #fbcfe8; border: 1px solid rgba(244, 114, 182, 0.5); }}
+  .ref-pill.style {{ background: rgba(236, 72, 153, 0.14); border-color: rgba(244, 114, 182, 0.5); color: #fbcfe8; }}
+  .visual-style-bar {{
+    display: flex; flex-direction: column; gap: 10px; padding: 12px 14px; margin-bottom: 14px;
+    border-radius: 10px; background: var(--bg-card); border: 1px solid var(--border-strong);
+  }}
+  .visual-style-bar.stylized-active {{
+    border-color: rgba(167, 139, 250, 0.55); background: rgba(139, 92, 246, 0.06);
+  }}
+  .visual-style-top {{ display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }}
+  .visual-style-controls {{ display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: 1; min-width: 240px; }}
+  .visual-style-controls select {{
+    padding: 6px 10px; border-radius: 6px; border: 1px solid var(--border-strong);
+    background: var(--bg-inset); color: var(--text); font-size: 12px; font-weight: 600;
+  }}
+  .visual-style-controls input[type="text"] {{
+    flex: 1; min-width: 220px; padding: 6px 10px; border-radius: 6px;
+    border: 1px solid var(--border-strong); background: var(--bg-inset); color: var(--text); font-size: 12px;
+  }}
+  .stylized-base-badge {{
+    display: none; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px;
+    font-family: var(--mono); font-size: 10.5px; font-weight: 800; letter-spacing: 0.03em;
+    background: rgba(167, 139, 250, 0.2); border: 1px solid rgba(196, 181, 253, 0.6); color: #ede9fe;
+  }}
+  .stylized-base-badge.show {{ display: inline-flex; }}
+  .base-steps-group {{
+    display: none; align-items: center; gap: 6px; font-size: 11px; font-family: var(--mono);
+  }}
+  .base-steps-group.show {{ display: inline-flex; }}
+  .turbo-stylized-advisory {{
+    display: none; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 7px 10px; border-radius: 7px; background: rgba(245, 158, 11, 0.14);
+    border: 1px solid rgba(245, 158, 11, 0.45); font-size: 11px; color: #fde68a;
+  }}
+  .turbo-stylized-advisory.show {{ display: flex; }}
+  .style-stale-banner {{
+    display: none; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    padding: 8px 11px; border-radius: 7px; background: rgba(220, 38, 38, 0.14);
+    border: 1px solid rgba(239, 68, 68, 0.48); font-size: 11px; color: #fecaca;
+  }}
+  .style-stale-banner.show {{ display: flex; }}
+  .prov-toggle-btn {{
+    padding: 2px 6px; border-radius: 4px; font-family: var(--mono); font-size: 9.5px; font-weight: 700;
+    cursor: pointer; border: 1px solid rgba(148, 163, 184, 0.45); background: rgba(15, 23, 42, 0.72); color: #cbd5e1;
+  }}
+  .prov-toggle-btn.keep-as-is {{
+    border-color: rgba(34, 197, 94, 0.55); background: rgba(34, 197, 94, 0.16); color: #86efac;
+  }}
+  .prov-toggle-btn.restyle {{
+    border-color: rgba(245, 158, 11, 0.5); background: rgba(245, 158, 11, 0.14); color: #fde68a;
+  }}
+  .attr-fixed-badge {{
+    padding: 1px 5px; border-radius: 4px; font-family: var(--mono); font-size: 9px; font-weight: 700;
+    background: rgba(236, 72, 153, 0.22); color: #fbcfe8; border: 1px solid rgba(244, 114, 182, 0.45);
+  }}
+  .sticky-profile-badge.profile-base {{
+    border-color: rgba(167, 139, 250, 0.6); background: rgba(139, 92, 246, 0.16);
+  }}
+
   .channel-grid {{ display: grid; grid-template-columns: 432px 1fr; gap: 18px; align-items: start; }}
   @media (max-width: 1120px) {{ .channel-grid {{ grid-template-columns: 1fr; }} }}
   .rail-stack, .stage-stack {{ display: flex; flex-direction: column; gap: 14px; min-width: 0; }}
@@ -5711,6 +5787,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             <button type="button" class="seg-btn active" data-cat="people">People</button>
             <button type="button" class="seg-btn" data-cat="scenes">Scenes</button>
             <button type="button" class="seg-btn" data-cat="assets">Assets</button>
+            <button type="button" class="seg-btn" data-cat="styles">Styles</button>
             <button type="button" class="seg-btn" data-cat="videos">Videos</button>
             <button type="button" class="seg-btn" data-cat="voices">Voices</button>
           </div>
@@ -5761,6 +5838,17 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             </div>
           </div>
 
+          <div id="uploadProvenanceBox" class="provenance-box" aria-label="Reference Stylization Provenance">
+            <label class="ortho-toggle-row" for="uploadAlreadyStylizedCheck">
+              <input id="uploadAlreadyStylizedCheck" type="checkbox">
+              <span><strong>Already stylized</strong> (pre-stylized upload &mdash; eligible for <code>fully_preserved</code> when matching target episode style)</span>
+            </label>
+            <div id="uploadStyleLabelRow" class="provenance-row" style="display:none;">
+              <label for="uploadStyleLabelInput" style="font-size:11px;color:var(--text-dim);">Optional Style Label:</label>
+              <input id="uploadStyleLabelInput" type="text" maxlength="80" placeholder="e.g. low poly, claymation, anime">
+            </div>
+          </div>
+
           <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Drop reference files or click to select files">
             <div class="dropzone-icon">
               <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -5807,6 +5895,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             </button>
             <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="assets">
               Assets <span class="tab-count" id="count-assets">0</span>
+            </button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="styles">
+              Styles <span class="tab-count" id="count-styles">0</span>
             </button>
             <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="videos">
               Videos <span class="tab-count" id="count-videos">0</span>
@@ -5882,6 +5973,16 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           <div class="aesthetic-title-row">
             <label for="chDisplayTitleInput">Display Title</label>
             <input id="chDisplayTitleInput" type="text" placeholder="Channel display title">
+          </div>
+          <div class="aesthetic-title-row" style="flex-wrap:wrap;">
+            <label for="chDefaultStylePresetSelect">Default Visual Style</label>
+            <select id="chDefaultStylePresetSelect" aria-label="Channel Default Visual Style Preset" style="padding:5px 8px;border-radius:6px;border:1px solid var(--border-strong);background:var(--bg-inset);color:var(--text);font-size:12px;">
+              <option value="photorealistic" selected>Photorealistic (Default)</option>
+              <option value="low_poly_ps2">Low-Poly PS2 3D CG</option>
+              <option value="claymation">Claymation Stop-Motion</option>
+              <option value="custom">Custom...</option>
+            </select>
+            <input id="chDefaultStylePromptInput" type="text" placeholder="Optional plain-English default style (blank = Photorealistic Realism LoRA)" style="flex:1;min-width:200px;">
           </div>
           <textarea
             id="chAestheticVibeInput"
@@ -6016,6 +6117,43 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       </section>
 
       <div id="ref2vaWorkspaceBody">
+      <section id="kcVisualStyleBar" class="visual-style-bar" aria-label="Whole-Episode Visual Style & Base Model Routing">
+        <div class="visual-style-top">
+          <div class="visual-style-controls">
+            <span class="ctrl-label" style="margin:0;">Episode Visual Style</span>
+            <select id="kcVisualStylePresetSelect" aria-label="Episode Visual Style Starter Preset">
+              <option value="photorealistic" selected>Photorealistic (Default)</option>
+              <option value="low_poly_ps2">Low-Poly PS2 3D CG</option>
+              <option value="claymation">Claymation Stop-Motion</option>
+              <option value="custom">Custom...</option>
+            </select>
+            <input
+              id="kcVisualStylePromptInput"
+              type="text"
+              aria-label="Freeform Visual Style Description"
+              placeholder="Optional plain-English visual style (blank = Photorealistic Realism LoRA)..."
+            >
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span id="kcStylizedBaseBadge" class="stylized-base-badge">Base Model &middot; Zero Realism LoRA &middot; Stylized</span>
+            <div id="kcBaseStepsGroup" class="base-steps-group" role="radiogroup" aria-label="Base Model Render Steps">
+              <span class="ctrl-label" style="margin:0;">Base Steps</span>
+              <div class="seg-inline">
+                <button type="button" class="seg-opt" data-bsteps="20">20 steps (~6m)</button>
+                <button type="button" class="seg-opt active-blue" data-bsteps="30">30 steps (Default)</button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div id="kcTurboStylizedAdvisory" class="turbo-stylized-advisory">
+          <span><strong>Stylized 8-Step Turbo Draft Advisory:</strong> Realism LoRA is OFF and <code>r34l1sm</code> is stripped. 8-Step Turbo smooths fine stylized edges/textures compared to <strong>20&ndash;30 Step Base Model (Zero Realism LoRA)</strong>.</span>
+          <button id="kcSwitchToBaseFromTurboBtn" type="button" class="btn-xs btn-blue">Switch to Base 30-Step</button>
+        </div>
+        <div id="kcStyleStaleBanner" class="style-stale-banner">
+          <span id="kcStyleStaleText"><strong>Visual Style Changed Mid-Draft:</strong> One or more compiled clips were authored under a different visual style. Re-roll stale clips or reset the draft before publishing so all clips share one uniform style.</span>
+          <button id="kcClearStaleDraftBtn" type="button" class="btn-xs btn-danger">Reset Stale Draft</button>
+        </div>
+      </section>
       <div class="channel-grid">
         <aside class="rail-stack" aria-label="Active Channel Assets">
           <section class="panel">
@@ -6106,6 +6244,22 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           <section class="panel">
             <div class="panel-header" style="flex-wrap:nowrap;">
               <div class="panel-title-wrap">
+                <span class="panel-title">3b. Style References</span>
+                <span class="panel-sub-tag">refs/styles/ &middot; attribute_transfer</span>
+              </div>
+              <span id="kcStylesCountBadge" class="meta-chip"><strong>0</strong> selected</span>
+            </div>
+            <div class="panel-body">
+              <div id="kcStylesGrid" class="sets-grid"></div>
+              <div style="margin-top:8px;font-size:10.5px;color:var(--text-dim);line-height:1.4;">
+                Optional visual treatment exemplars from <code>refs/styles/</code>. Each attached Style Reference counts toward MiniMax-H3&rsquo;s <code>1..9</code> visual cap, binds via fixed <code>attribute_transfer</code>, and auto-enables Base Zero-LoRA mode.
+              </div>
+            </div>
+          </section>
+
+          <section class="panel">
+            <div class="panel-header" style="flex-wrap:nowrap;">
+              <div class="panel-title-wrap">
                 <span class="panel-title">4. Voice References</span>
                 <span class="panel-sub-tag">&lt;Audio 1..3&gt; &middot; voices/</span>
               </div>
@@ -6189,6 +6343,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
                   <button type="button" class="btn-xs btn-blue" data-cctab="people">People</button>
                   <button type="button" class="btn-xs btn-ghost" data-cctab="assets">Assets</button>
                   <button type="button" class="btn-xs btn-ghost" data-cctab="sets">Sets</button>
+                  <button type="button" class="btn-xs btn-ghost" data-cctab="styles">Styles</button>
                   <button type="button" class="btn-xs btn-ghost" data-cctab="voices">Voices</button>
                   <button id="ccClearRefsBtn" type="button" class="btn-xs btn-ghost" style="margin-left:auto;">Clear Clip Refs</button>
                 </div>
@@ -6694,6 +6849,18 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
         <div id="newChannelRef2vaFields" style="display:flex;flex-direction:column;gap:12px;">
           <div class="field">
+            <label for="newChannelStylePresetSelect">Optional Default Visual Style</label>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <select id="newChannelStylePresetSelect" style="padding:6px 8px;border-radius:6px;border:1px solid var(--border-strong);background:var(--bg-inset);color:var(--text);font-size:12px;">
+                <option value="photorealistic" selected>Photorealistic (Default)</option>
+                <option value="low_poly_ps2">Low-Poly PS2 3D CG</option>
+                <option value="claymation">Claymation Stop-Motion</option>
+                <option value="custom">Custom...</option>
+              </select>
+              <input id="newChannelStylePromptInput" type="text" placeholder="Optional plain-English default style (blank = Photorealistic)" style="flex:1;min-width:180px;">
+            </div>
+          </div>
+          <div class="field">
             <label for="newChannelVibeInput">Channel Aesthetic &amp; Vibe Starter Guide</label>
             <textarea id="newChannelVibeInput" rows="4" placeholder="Describe camera feel, lighting, locations, and tone for this channel's LLM Prompt-Refiner..."></textarea>
             <div class="preset-row" id="newChannelPresets">
@@ -6788,8 +6955,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   const MAX_VIDEO_BYTES = {MAX_VIDEO_UPLOAD_FILE_BYTES};
   const MAX_VOICE_BYTES = {MAX_VOICE_UPLOAD_FILE_BYTES};
   const MAX_CONCURRENCY = {MAX_CONCURRENT_UPLOADS};
-  const CATEGORIES = ["people", "scenes", "assets", "videos", "voices"];
-  const IMAGE_CATEGORIES = ["people", "scenes", "assets"];
+  const CATEGORIES = ["people", "scenes", "assets", "styles", "videos", "voices"];
+  const IMAGE_CATEGORIES = ["people", "scenes", "assets", "styles"];
   const VOICE_EXTS = [".wav", ".mp3", ".m4a", ".flac", ".ogg"];
   const ASSET_SUBFOLDERS = ["props", "weapons", "vehicles"];
   const ASSET_SUBFOLDER_TO_KIND = {{ props: "prop", weapons: "weapon", vehicles: "vehicle" }};
@@ -6800,9 +6967,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     activeUploadSubfolder: "props",
     activeLibraryTab: "people",
     activeLibraryAssetSubfolder: "all",
-    library: {{ people: [], scenes: [], assets: [], videos: [], voices: [] }},
+    library: {{ people: [], scenes: [], assets: [], styles: [], videos: [], voices: [] }},
     assetSubfolders: {{ props: [], weapons: [], vehicles: [] }},
-    counts: {{ people: 0, scenes: 0, assets: 0, videos: 0, voices: 0, total: 0 }},
+    counts: {{ people: 0, scenes: 0, assets: 0, styles: 0, videos: 0, voices: 0, total: 0 }},
     queue: [],
     uploading: false,
     pendingTrashId: null,
@@ -7051,9 +7218,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }}
     try {{
       const data = await apiFetch("/api/files?include_videos=1&include_voices=1&include_asset_subfolders=1");
-      state.library = Object.assign({{ people: [], scenes: [], assets: [], videos: [], voices: [] }}, data.categories || {{}});
+      state.library = Object.assign({{ people: [], scenes: [], assets: [], styles: [], videos: [], voices: [] }}, data.categories || {{}});
       state.assetSubfolders = deriveAssetSubfolders(state.library.assets, data.asset_subfolders);
-      state.counts = Object.assign({{ people: 0, scenes: 0, assets: 0, videos: 0, voices: 0, total: 0 }}, data.counts || {{}});
+      state.counts = Object.assign({{ people: 0, scenes: 0, assets: 0, styles: 0, videos: 0, voices: 0, total: 0 }}, data.counts || {{}});
       if ((data.gcs_console_url || data.root_web_link) && state.status) {{
         const linkUrl = data.gcs_console_url || data.root_web_link;
         state.status.root_web_link = linkUrl;
@@ -7136,7 +7303,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         : null;
       const itemKind = item.category === "assets"
         ? (item.kind || ASSET_SUBFOLDER_TO_KIND[itemSub] || "prop")
-        : (isVoiceItem ? "voice" : null);
+        : (item.category === "styles" ? "style" : (isVoiceItem ? "voice" : null));
 
       const thumbWrap = document.createElement("div");
       thumbWrap.className = "ref-thumb-wrap";
@@ -7218,6 +7385,13 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       infoEl.textContent = `${{dimStr}}${{durStr}}${{fmtBytes(item.size_bytes)}}${{lblStr}} · ${{fmtDate(item.modified_time)}}`;
       body.appendChild(infoEl);
 
+      if ((item.category === "people" || item.category === "assets") && (item.already_stylized || item.provenance === "stylized")) {{
+        const pb = document.createElement("span");
+        pb.className = "provenance-pill";
+        pb.textContent = item.style_label ? `STYLIZED · ${{item.style_label}}` : "STYLIZED";
+        body.appendChild(pb);
+      }}
+
       if (item.advisories && item.advisories.length) {{
         for (const adv of item.advisories) {{
           const b = document.createElement("span");
@@ -7237,6 +7411,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         const moveTargets = [
           {{ key: "people", cat: "people", sub: null, label: "people" }},
           {{ key: "scenes", cat: "scenes", sub: null, label: "scenes" }},
+          {{ key: "styles", cat: "styles", sub: null, label: "styles" }},
           {{ key: "assets:props", cat: "assets", sub: "props", label: "assets/props" }},
           {{ key: "assets:weapons", cat: "assets", sub: "weapons", label: "assets/weapons" }},
           {{ key: "assets:vehicles", cat: "assets", sub: "vehicles", label: "assets/vehicles" }},
@@ -7350,10 +7525,25 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }}
   }}
 
+  function updateUploadProvenanceVisibility() {{
+    const box = $("uploadProvenanceBox");
+    if (!box) return;
+    const cat = state.activeUploadCategory;
+    const asIsOn = Boolean($("uploadAsIsToggle") && $("uploadAsIsToggle").checked);
+    const show = (cat === "people" && asIsOn) || cat === "assets";
+    box.classList.toggle("show", show);
+    const row = $("uploadStyleLabelRow");
+    const chk = $("uploadAlreadyStylizedCheck");
+    if (row && chk) {{
+      row.style.display = show && chk.checked ? "flex" : "none";
+    }}
+  }}
+
   function setActiveCategory(cat, syncLibrary = true) {{
     state.activeUploadCategory = cat;
     const isPeople = cat === "people";
     const isAssets = cat === "assets";
+    const isStyles = cat === "styles";
     const isVideo = cat === "videos";
     const isVoice = cat === "voices";
     $("dropzoneTargetLabel").textContent = isAssets ? `assets/${{state.activeUploadSubfolder}}` : cat;
@@ -7364,6 +7554,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const subGroup = $("assetSubfolderGroup");
     if (subGroup) subGroup.classList.toggle("show", isAssets);
     if (isAssets) setActiveAssetSubfolder(state.activeUploadSubfolder);
+    updateUploadProvenanceVisibility();
     $("uploadFormatHint").textContent = isVideo
       ? "MP4 · MOV ≤ 250 MiB"
       : (isVoice ? "WAV · MP3 · M4A · FLAC · OGG · 2–15s ≤ 25 MiB" : "PNG · JPEG · WebP ≤ 25 MiB");
@@ -7371,6 +7562,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       $("dropzoneTitle").textContent = "Drop source performance videos (.mp4 / .mov) here or click to browse";
     }} else if (isVoice) {{
       $("dropzoneTitle").textContent = "Drop voice samples (2–15s .wav / .mp3 / .m4a / .flac / .ogg) here or click to browse";
+    }} else if (isStyles) {{
+      $("dropzoneTitle").textContent = "Drop Style Reference images (refs/styles/) here or click to browse";
     }} else if (isAssets) {{
       const kindWord = ASSET_SUBFOLDER_TO_KIND[state.activeUploadSubfolder] || "asset";
       $("dropzoneTitle").textContent = `Drop ${{kindWord}} reference images here or click to browse`;
@@ -7781,6 +7974,15 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       if (q.category === "assets") {{
         reqHeaders["X-Platodoom-Subfolder"] = normalizeAssetSubfolder(q.subfolder || state.activeUploadSubfolder);
       }}
+      if ((q.category === "people" && uploadAsIs) || q.category === "assets") {{
+        const alreadyStylized = Boolean($("uploadAlreadyStylizedCheck") && $("uploadAlreadyStylizedCheck").checked);
+        const styleLbl = ($("uploadStyleLabelInput") ? $("uploadStyleLabelInput").value : "").trim();
+        reqHeaders["X-Platodoom-Provenance"] = alreadyStylized ? "stylized" : "raw_photo";
+        reqHeaders["X-Platodoom-Already-Stylized"] = alreadyStylized ? "true" : "false";
+        if (alreadyStylized && styleLbl) {{
+          reqHeaders["X-Platodoom-Style-Label"] = encodeURIComponent(styleLbl);
+        }}
+      }}
       const payload = await apiFetch("/api/files/upload", {{
         method: "POST",
         headers: reqHeaders,
@@ -7952,7 +8154,11 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   }}
   $("uploadAsIsToggle").addEventListener("change", () => {{
     $("orthoOptionsBox").style.opacity = $("uploadAsIsToggle").checked ? "0.45" : "1";
+    updateUploadProvenanceVisibility();
   }});
+  if ($("uploadAlreadyStylizedCheck")) {{
+    $("uploadAlreadyStylizedCheck").addEventListener("change", () => updateUploadProvenanceVisibility());
+  }}
   $("orthoApproveBtn").addEventListener("click", () => approveActiveOrtho());
   $("orthoReplaceBtn").addEventListener("click", () => approveActiveOrtho("replace"));
   $("orthoKeepBothBtn").addEventListener("click", () => approveActiveOrtho("unique_suffix"));
@@ -8156,15 +8362,45 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       shortLabel: "30-Step Realism",
       lora: "Realism LoRA @ 0.75",
       loraOn: true,
+      isBaseZeroLora: false,
+      steps: 30,
+      workflowMode: "final_30step_realism",
       badgeCls: "profile-hero",
       notebookName: "MiniMax_H3_Episode_Engine.ipynb",
       summary: "realism_30step (Realism LoRA @ 0.75 · MiniMax_H3_Episode_Engine.ipynb)",
+    }},
+    base_30step: {{
+      name: "30-Step Base Model (Zero LoRA)",
+      shortLabel: "30-Step Base",
+      lora: "Realism OFF (Base Zero-LoRA)",
+      loraOn: false,
+      isBaseZeroLora: true,
+      steps: 30,
+      workflowMode: "final_base_zero_lora",
+      badgeCls: "profile-base",
+      notebookName: "MiniMax_H3_Episode_Engine.ipynb",
+      summary: "base_30step (30-Step Base Model · Zero Realism LoRA · MiniMax_H3_Episode_Engine.ipynb)",
+    }},
+    base_20step: {{
+      name: "20-Step Base Model (Zero LoRA)",
+      shortLabel: "20-Step Base",
+      lora: "Realism OFF (Base Zero-LoRA)",
+      loraOn: false,
+      isBaseZeroLora: true,
+      steps: 20,
+      workflowMode: "final_base_zero_lora",
+      badgeCls: "profile-base",
+      notebookName: "MiniMax_H3_Episode_Engine.ipynb",
+      summary: "base_20step (20-Step Base Model · Zero Realism LoRA · MiniMax_H3_Episode_Engine.ipynb)",
     }},
     turbo_8step: {{
       name: "8-Step Turbo LoRA",
       shortLabel: "8-Step Turbo",
       lora: "Realism OFF (Turbo v1.1)",
       loraOn: false,
+      isBaseZeroLora: false,
+      steps: 8,
+      workflowMode: "draft_turbo_8step",
       badgeCls: "profile-turbo",
       notebookName: "MiniMax_H3_Prompt_Lab_Turbo8.ipynb",
       summary: "turbo_8step (8-Step Turbo v1.1 · MiniMax_H3_Prompt_Lab_Turbo8.ipynb)",
@@ -8177,7 +8413,175 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     turbo_4step: "turbo_8step",
     draft_turbo_4step: "turbo_8step",
     draft_turbo_8step: "turbo_8step",
+    base_stylized: "base_30step",
+    stylized_base: "base_30step",
+    base_zero_lora: "base_30step",
+    final_base_zero_lora: "base_30step",
+    base_20: "base_20step",
+    base_30: "base_30step",
   }};
+
+  const KC_VISUAL_STYLE_PRESETS = {{
+    photorealistic: {{
+      id: "photorealistic",
+      label: "Photorealistic (Default)",
+      is_stylized: false,
+      prompt: "",
+      short_tags: ["photorealistic", "live-action", "live action", "realism", "default"],
+    }},
+    low_poly_ps2: {{
+      id: "low_poly_ps2",
+      label: "Low-Poly PS2 3D CG",
+      is_stylized: true,
+      prompt: "Early-2000s PlayStation 2 low-poly 3D CG video game cutscene with visibly faceted low-polygon character and prop meshes, crisp flat and Gouraud vertex shading, low-resolution pixelated bitmap textures, bold arcade color contrast, and snappy game-engine animation cadence.",
+      short_tags: ["low poly", "low-poly", "lowpoly", "ps2", "ps1", "retro 3d", "early 2000s 3d", "playstation 2", "playstation"],
+    }},
+    claymation: {{
+      id: "claymation",
+      label: "Claymation Stop-Motion",
+      is_stylized: true,
+      prompt: "Handcrafted stop-motion claymation animation built from matte plasticine modeling clay with tactile thumbprint textures, miniature physical diorama sets, soft tabletop studio lighting, and stepped 12fps stop-motion frame cadence.",
+      short_tags: ["claymation", "stop-motion", "stop motion", "plasticine", "clay"],
+    }},
+  }};
+
+  function normalizeBaseStepsJS(raw) {{
+    return Number(raw) === 20 ? 20 : 30;
+  }}
+
+  function cleanStyleWsJS(raw) {{
+    return String(raw || "").trim().replace(/\\s+/g, " ");
+  }}
+
+  function computeStyleSignatureJS(preset, isStylized, prompt) {{
+    if (preset === "style_ref" && isStylized) return "style_ref|1|style_ref";
+    const p = isStylized ? cleanStyleWsJS(prompt).toLowerCase() : "";
+    return `${{preset}}|${{isStylized ? 1 : 0}}|${{p}}`;
+  }}
+
+  function hasActiveStyleReferenceJS() {{
+    if (Array.isArray(kcState.selectedStyleIds) && kcState.selectedStyleIds.length > 0) return true;
+    if (kcState.customClip && Array.isArray(kcState.customClip.visualRefs)) {{
+      if (kcState.customClip.visualRefs.some((r) => r && String(r.kind || "").toLowerCase() === "style")) return true;
+    }}
+    if (kcState.draft && Array.isArray(kcState.draft.clips)) {{
+      for (const c of kcState.draft.clips) {{
+        if (c && Array.isArray(c.references) && c.references.some((r) => r && String(r.kind || "").toLowerCase() === "style")) {{
+          return true;
+        }}
+      }}
+    }}
+    return false;
+  }}
+
+  function getEpisodeVisualStyleInputJS() {{
+    const preset = String(kcState.visualStylePreset || "photorealistic").trim().toLowerCase();
+    const prompt = cleanStyleWsJS(kcState.visualStylePrompt || "");
+    if (preset === "photorealistic" && !prompt) {{
+      return {{ preset: "photorealistic", explicit_photorealistic: true }};
+    }}
+    if (preset === "low_poly_ps2" || preset === "claymation") {{
+      const pdef = KC_VISUAL_STYLE_PRESETS[preset];
+      return {{ preset, prompt: prompt || pdef.prompt }};
+    }}
+    if (prompt) {{
+      return {{ preset: "custom", prompt }};
+    }}
+    return {{ preset: "photorealistic", explicit_photorealistic: true }};
+  }}
+
+  function getActiveEpisodeVisualStyleJS() {{
+    const preset = String(kcState.visualStylePreset || "photorealistic").trim().toLowerCase();
+    const prompt = cleanStyleWsJS(kcState.visualStylePrompt || "");
+    if (preset === "low_poly_ps2" || preset === "claymation") {{
+      const pdef = KC_VISUAL_STYLE_PRESETS[preset];
+      const effPrompt = prompt || pdef.prompt;
+      return {{
+        preset,
+        label: pdef.label,
+        prompt: effPrompt,
+        is_stylized: true,
+        triggered_by_style_ref: false,
+        signature: computeStyleSignatureJS(preset, true, effPrompt),
+      }};
+    }}
+    if (prompt) {{
+      const shortLbl = prompt.length <= 44 ? prompt : `${{prompt.slice(0, 41).replace(/[ ,;:-]+$/, "")}}...`;
+      return {{
+        preset: "custom",
+        label: shortLbl,
+        prompt,
+        is_stylized: true,
+        triggered_by_style_ref: false,
+        signature: computeStyleSignatureJS("custom", true, prompt),
+      }};
+    }}
+    if (hasActiveStyleReferenceJS()) {{
+      const refPrompt = "Visual rendering treatment, color palette, shading, and texture style transferred directly from the attached Style Reference image.";
+      return {{
+        preset: "style_ref",
+        label: "Style Reference Transfer",
+        prompt: refPrompt,
+        is_stylized: true,
+        triggered_by_style_ref: true,
+        signature: computeStyleSignatureJS("style_ref", true, refPrompt),
+      }};
+    }}
+    return {{
+      preset: "photorealistic",
+      label: "Photorealistic (Default)",
+      prompt: "",
+      is_stylized: false,
+      triggered_by_style_ref: false,
+      signature: computeStyleSignatureJS("photorealistic", false, ""),
+    }};
+  }}
+
+  function styleLabelMatchesVisualStyleJS(styleLabel, vs) {{
+    const lbl = cleanStyleWsJS(styleLabel).toLowerCase();
+    if (!lbl || !vs || !vs.is_stylized) return false;
+    const preset = String(vs.preset || "").toLowerCase();
+    const targetHay = `${{vs.label || ""}} ${{vs.prompt || ""}} ${{preset}}`.toLowerCase();
+    if (lbl === preset || targetHay.includes(lbl)) return true;
+    const pdef = KC_VISUAL_STYLE_PRESETS[preset];
+    if (pdef && Array.isArray(pdef.short_tags)) {{
+      if (pdef.short_tags.some((t) => lbl.includes(t) || t.includes(lbl))) return true;
+    }}
+    const stop = new Set(["the", "a", "an", "in", "of", "and", "or", "with", "style", "visual", "look", "mode"]);
+    const lblToks = (lbl.match(/[a-z0-9]+/g) || []).filter((t) => t.length >= 2 && !stop.has(t));
+    const targetToks = new Set((targetHay.match(/[a-z0-9]+/g) || []).filter((t) => t.length >= 2 && !stop.has(t)));
+    if (!lblToks.length) return false;
+    const overlap = lblToks.filter((t) => targetToks.has(t)).length;
+    if (lblToks.length === 1) return overlap === 1;
+    return overlap >= 2 || (overlap / lblToks.length) >= 0.5;
+  }}
+
+  function resolveEffectiveClipProvenanceJS(ref, vs) {{
+    const r = ref || {{}};
+    const styleLabel = cleanStyleWsJS(r.style_label || "");
+    const rawProv = String(r.provenance || (r.already_stylized ? "stylized" : "raw_photo")).toLowerCase() === "stylized" ? "stylized" : "raw_photo";
+    const overrideRaw = r.provenance_override || (kcState.castProvenanceOverrides && r.id ? kcState.castProvenanceOverrides[r.id] : null);
+    const override = overrideRaw ? String(overrideRaw).toLowerCase() : null;
+    if (!vs || !vs.is_stylized) {{
+      return {{ effective_provenance: rawProv, keep_as_is: false, auto_matched: false, style_label: styleLabel, mismatched: false }};
+    }}
+    if (override === "stylized" || override === "keep_as_is") {{
+      return {{ effective_provenance: "stylized", keep_as_is: true, auto_matched: false, style_label: styleLabel, mismatched: false }};
+    }}
+    if (override === "raw_photo" || override === "restyle") {{
+      return {{ effective_provenance: "raw_photo", keep_as_is: false, auto_matched: false, style_label: styleLabel, mismatched: false }};
+    }}
+    if (rawProv === "stylized" && styleLabel && styleLabelMatchesVisualStyleJS(styleLabel, vs)) {{
+      return {{ effective_provenance: "stylized", keep_as_is: true, auto_matched: true, style_label: styleLabel, mismatched: false }};
+    }}
+    return {{
+      effective_provenance: "raw_photo",
+      keep_as_is: false,
+      auto_matched: false,
+      style_label: styleLabel,
+      mismatched: rawProv === "stylized",
+    }};
+  }}
 
   function normalizeKcProfileId(rawId) {{
     const key = String(rawId || "").trim().toLowerCase();
@@ -8301,16 +8705,23 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     assetSubfolders: {{ props: [], weapons: [], vehicles: [] }},
     assetsFilter: "all",
     sets: [],
+    styles: [],
     voices: [],
     music: [],
     episodes: [],
     selectedSubjectIds: [],
     selectedItemIds: [],
     selectedSetIds: [],
+    selectedStyleIds: [],
     selectedVoices: [],
     excludedSubjectIds: [],
     excludedSetIds: [],
     excludedItemIds: [],
+    channelDefaultVisualStyle: null,
+    visualStylePreset: "photorealistic",
+    visualStylePrompt: "",
+    baseSteps: 30,
+    castProvenanceOverrides: {{}},
     targetKnightCount: 2,
     seedBank: [],
     seedAutoAssetBindingMap: {{}},
@@ -8474,6 +8885,14 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       if ($("chDialogueModeToggle")) $("chDialogueModeToggle").value = kcState.dialogueMode;
       if ($("chMusicModeToggle")) $("chMusicModeToggle").value = kcState.musicMode;
       if ($("chEpisodeModeToggle")) $("chEpisodeModeToggle").value = kcState.episodeMode;
+      const defVs = kcState.channelDefaultVisualStyle;
+      if ($("chDefaultStylePresetSelect")) {{
+        const defPreset = (defVs && defVs.is_stylized) ? (defVs.preset === "low_poly_ps2" || defVs.preset === "claymation" ? defVs.preset : "custom") : "photorealistic";
+        $("chDefaultStylePresetSelect").value = defPreset;
+      }}
+      if ($("chDefaultStylePromptInput")) {{
+        $("chDefaultStylePromptInput").value = (defVs && defVs.is_stylized && defVs.prompt) ? defVs.prompt : "";
+      }}
     }}
 
     const strip = $("chHeroMetaStrip");
@@ -8516,6 +8935,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           isCustom ? "Custom Clip Builder (1–24 Clips)" : (isMontage ? "Multi-Scenario Montage" : "Continuous Narrative")
         );
         addChip("", "Format:", `${{arp.width}}×${{arp.height}} (${{ar}}) · 56/73/90/107/124f @ 24fps · 6-Section Ref2VA`);
+        const effVs = getActiveEpisodeVisualStyleJS();
+        if (effVs.is_stylized) {{
+          addChip("accent-blue", "Visual Style:", `${{effVs.label}} (Base Zero-LoRA)`);
+        }}
       }}
     }}
 
@@ -8536,7 +8959,11 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const p = KC_PROFILES[pid] || KC_PROFILES.realism_30step;
     if (kcState.draft.render_profile && typeof kcState.draft.render_profile === "object") {{
       kcState.draft.render_profile.profile_id = pid;
+      kcState.draft.render_profile.workflow_mode = p.workflowMode || (p.loraOn ? "final_30step_realism" : "draft_turbo_8step");
       kcState.draft.render_profile.use_realism_lora = p.loraOn;
+      kcState.draft.render_profile.realism_lora_strength = p.loraOn ? 0.75 : 0.0;
+      kcState.draft.render_profile.realism_trigger_token = p.loraOn ? "r34l1sm" : "";
+      kcState.draft.render_profile.steps = Number(p.steps || 30);
       kcState.draft.render_profile.notebook_name = p.notebookName;
     }}
     for (const clip of kcState.draft.clips) {{
@@ -8662,21 +9089,47 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }}
 
     const strip = $("ccSelectedSlotsStrip");
+    const effStyle = getActiveEpisodeVisualStyleJS();
     if (strip) {{
       strip.textContent = "";
       if (!cc.visualRefs.length && !cc.voiceRefs.length) {{
         const hint = document.createElement("span");
         hint.style.cssText = "font-size:11px;color:var(--text-muted);";
-        hint.textContent = "Click GCS references below to assign <Subject 1..K> (1–9 visuals) and optional <Voice 1..3> for this clip.";
+        hint.textContent = "Click GCS references below to assign <Subject 1..K> (1–9 visuals, including Style Refs) and optional <Voice 1..3> for this clip.";
         strip.appendChild(hint);
       }} else {{
         cc.visualRefs.forEach((vr, idx) => {{
+          const kind = String(vr.kind || "person").toLowerCase();
           const pill = document.createElement("span");
-          pill.className = `ref-pill ${{vr.kind || "person"}}`;
+          pill.className = `ref-pill ${{kind}}`;
           const st = document.createElement("strong");
           st.textContent = `<Subject ${{idx + 1}}>`;
           pill.appendChild(st);
           pill.appendChild(document.createTextNode(` ${{vr.name || vr.label || ""}}`));
+          if (kind === "style") {{
+            const attrBadge = document.createElement("span");
+            attrBadge.className = "attr-fixed-badge";
+            attrBadge.textContent = "attribute_transfer";
+            attrBadge.title = "Fixed official MiniMax-H3 retention marker for Style References (no Strong/Loose toggle).";
+            pill.appendChild(attrBadge);
+          }} else if (effStyle.is_stylized && (kind === "person" || kind === "prop" || kind === "weapon" || kind === "vehicle")) {{
+            const prov = resolveEffectiveClipProvenanceJS(vr, effStyle);
+            const pBtn = document.createElement("button");
+            pBtn.type = "button";
+            pBtn.className = `prov-toggle-btn ${{prov.keep_as_is ? "keep" : "restyle"}}`;
+            pBtn.textContent = prov.keep_as_is ? "Keep as-is" : "Restyle";
+            pBtn.title = prov.keep_as_is
+              ? `Already in target style (${{prov.style_label || effStyle.label}}) -> keep as-is (fully_preserved). Click to override to Restyle.`
+              : (prov.mismatched
+                ? `Uploaded as "${{prov.style_label || "stylized"}}" (mismatches "${{effStyle.label}}") -> defaulting to Restyle. Click to override to Keep as-is.`
+                : `Raw photo -> restyle into "${{effStyle.label}}" (partially_preserved / identity-only). Click to override to Keep as-is.`);
+            pBtn.addEventListener("click", (ev) => {{
+              ev.stopPropagation();
+              vr.provenance_override = prov.keep_as_is ? "raw_photo" : "stylized";
+              renderCustomClipComposer();
+            }});
+            pill.appendChild(pBtn);
+          }}
           const rm = document.createElement("button");
           rm.type = "button";
           rm.className = "ref-pill-rm";
@@ -8684,6 +9137,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           rm.title = "Remove visual reference";
           rm.addEventListener("click", () => {{
             cc.visualRefs = cc.visualRefs.filter((_, j) => j !== idx);
+            syncVisualStyleAndAutoProfileUI({{ skipComposerRender: true }});
             renderCustomClipComposer();
           }});
           pill.appendChild(rm);
@@ -8750,6 +9204,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       if (tab === "people") items = (kcState.people || []).map((x) => Object.assign({{}}, x, {{ _ccKind: "person", _ccCat: "people" }}));
       else if (tab === "assets") items = (kcState.assets || []).map((x) => Object.assign({{}}, x, {{ _ccKind: x.kind || "prop", _ccCat: "assets" }}));
       else if (tab === "sets") items = (kcState.sets || []).map((x) => Object.assign({{}}, x, {{ _ccKind: "set", _ccCat: "sets" }}));
+      else if (tab === "styles") items = (kcState.styles || []).map((x) => Object.assign({{}}, x, {{ _ccKind: "style", _ccCat: "styles" }}));
       else if (tab === "voices") items = (kcState.voices || []).map((x) => Object.assign({{}}, x, {{ _ccKind: "voice", _ccCat: "voices" }}));
 
       if (!items.length) {{
@@ -8820,6 +9275,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
                   kind: it._ccKind || "person",
                   category: it._ccCat || "people",
                   asset_subfolder: it.asset_subfolder || null,
+                  provenance: it.provenance || (it.already_stylized ? "stylized" : "raw_photo"),
+                  already_stylized: Boolean(it.already_stylized || it.provenance === "stylized"),
+                  style_label: it.style_label || "",
+                  provenance_override: null,
                   object_path: it.object_path || "",
                   gcs_uri: it.gcs_uri || "",
                   generation: it.generation || "",
@@ -8829,6 +9288,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
                   size_bytes: it.size_bytes || 0,
                 }}]);
               }}
+              syncVisualStyleAndAutoProfileUI({{ skipComposerRender: true }});
             }}
             renderCustomClipComposer();
           }});
@@ -8887,18 +9347,21 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       drive_rel_path: mObj.object_path || mObj.drive_rel_path || "",
     }} : null;
     if (!kcState.draft.assets || typeof kcState.draft.assets !== "object") {{
-      kcState.draft.assets = {{ subjects: [], items: [], sets: [], voices: [], music: musicPayload }};
+      kcState.draft.assets = {{ subjects: [], items: [], sets: [], styles: [], voices: [], music: musicPayload }};
     }} else {{
       kcState.draft.assets.music = musicPayload;
+      if (!Array.isArray(kcState.draft.assets.styles)) kcState.draft.assets.styles = [];
     }}
     if (kcState.draft.episode_mode === "custom_clip_builder") {{
       const seenSubj = new Set();
       const seenItem = new Set();
       const seenSet = new Set();
+      const seenStyle = new Set();
       const seenVoice = new Set();
       const subjects = [];
       const items = [];
       const sets = [];
+      const styles = [];
       const voices = [];
       for (const clip of kcState.draft.clips) {{
         for (const r of (clip && Array.isArray(clip.references) ? clip.references : [])) {{
@@ -8909,6 +9372,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             if (!seenSubj.has(key)) {{ seenSubj.add(key); subjects.push(r); }}
           }} else if (k === "set") {{
             if (!seenSet.has(key)) {{ seenSet.add(key); sets.push(r); }}
+          }} else if (k === "style") {{
+            if (!seenStyle.has(key)) {{ seenStyle.add(key); styles.push(r); }}
           }} else {{
             if (!seenItem.has(key)) {{ seenItem.add(key); items.push(r); }}
           }}
@@ -8923,6 +9388,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       kcState.draft.assets.subjects = subjects;
       kcState.draft.assets.items = items;
       kcState.draft.assets.sets = sets;
+      kcState.draft.assets.styles = styles;
       kcState.draft.assets.voices = voices;
     }}
   }}
@@ -8967,6 +9433,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         : `Compiling Clip #${{nextIdx}} via Local Headless agy (${{counts.visualCount}} visual, ${{counts.voiceCount}} voice)...`;
     }}
     try {{
+      const effStylePayload = getEpisodeVisualStyleInputJS();
+      const curProf = KC_PROFILES[kcState.profileId] || KC_PROFILES.realism_30step;
       const res = await apiFetch(chApi("/clips/compile"), {{
         method: "POST",
         headers: {{ "Content-Type": "application/json" }},
@@ -8977,7 +9445,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           verbatim: Boolean(cc.verbatim),
           num_frames: Number(cc.frames || 124),
           camera_style_id: cc.cameraStyleId || null,
+          aspect_ratio: normalizeAspectRatioJS(kcState.aspectRatio),
+          visual_style: effStylePayload,
           render_profile: kcState.profileId,
+          steps: curProf.isBaseZeroLora ? kcState.baseSteps : undefined,
           dialogue_mode: cc.voiceRefs.length > 0 ? "dialogue_allowed" : kcState.dialogueMode,
           music_mode: kcState.musicMode,
           clip_index: nextIdx,
@@ -8988,7 +9459,14 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       if (!compiledClip) throw new Error("Server returned no compiled clip.");
       const ar = normalizeAspectRatioJS(kcState.aspectRatio);
       const arp = KC_ASPECT_PRESETS[ar];
+      const serverRp = (res && res.render_profile && typeof res.render_profile === "object") ? res.render_profile : null;
+      if (serverRp && serverRp.profile_id) {{
+        kcState.profileId = normalizeKcProfileId(serverRp.profile_id);
+        if (serverRp.steps === 20 || serverRp.steps === 30) kcState.baseSteps = Number(serverRp.steps);
+      }}
       const p = KC_PROFILES[kcState.profileId] || KC_PROFILES.realism_30step;
+      const resolvedVs = (res && res.visual_style && typeof res.visual_style === "object") ? res.visual_style : getActiveEpisodeVisualStyleJS();
+      const resolvedRefSize = (res && res.ref_image_size) || (resolvedVs && resolvedVs.is_stylized ? "max" : "match");
       if (!kcState.draft || !Array.isArray(kcState.draft.clips)) {{
         const ts = new Date().toISOString().replace(/[-:TZ.]/g, "").slice(0, 14);
         const mObj = (kcState.music || []).find((m) => m.id === kcState.selectedMusicId) || null;
@@ -8998,11 +9476,19 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           episode_mode: "custom_clip_builder",
           dialogue_mode: cc.voiceRefs.length > 0 ? "dialogue_allowed" : kcState.dialogueMode,
           music_mode: kcState.musicMode,
+          visual_style: resolvedVs,
+          ref_image_size: resolvedRefSize,
           watermark_enabled: Boolean(kcState.watermarkEnabled),
           post_processing: {{ watermark: {{ enabled: Boolean(kcState.watermarkEnabled), duration_sec: 3.0 }} }},
-          render_profile: {{
+          render_profile: serverRp || {{
             profile_id: kcState.profileId,
+            workflow_mode: p.workflowMode || (p.loraOn ? "final_30step_realism" : "draft_turbo_8step"),
             use_realism_lora: p.loraOn,
+            realism_lora_strength: p.loraOn ? 0.75 : 0.0,
+            realism_trigger_token: p.loraOn ? "r34l1sm" : "",
+            steps: Number(p.steps || 30),
+            shift_video: 12.0,
+            shift_audio: 3.0,
             notebook_name: p.notebookName,
           }},
           video_spec: {{
@@ -9017,6 +9503,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             subjects: [],
             items: [],
             sets: [],
+            styles: [],
             voices: [],
             music: mObj ? {{
               id: mObj.id,
@@ -9034,6 +9521,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         }};
       }} else {{
         kcState.draft.episode_mode = "custom_clip_builder";
+        kcState.draft.visual_style = resolvedVs;
+        if (serverRp) kcState.draft.render_profile = serverRp;
+        if (resolvedRefSize === "max") kcState.draft.ref_image_size = "max";
         if (cc.voiceRefs.length > 0) kcState.draft.dialogue_mode = "dialogue_allowed";
       }}
       kcState.draft.clips.push(compiledClip);
@@ -9043,6 +9533,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       cc.visualRefs = [];
       cc.voiceRefs = [];
       if ($("ccSituationInput")) $("ccSituationInput").value = "";
+      syncVisualStyleAndAutoProfileUI({{ skipComposerRender: true }});
       if (tel) {{
         const ct = res.compiler_telemetry || {{}};
         const ms = Number(res.latency_ms ?? res.compile_ms ?? ct.latency_ms ?? 0);
@@ -9063,20 +9554,105 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }}
   }}
 
+  function syncVisualStyleAndAutoProfileUI(opts = {{}}) {{
+    const eff = getActiveEpisodeVisualStyleJS();
+    if ($("kcVisualStyleBar")) {{
+      $("kcVisualStyleBar").classList.toggle("stylized-active", eff.is_stylized);
+    }}
+    if ($("kcVisualStylePresetSelect")) {{
+      const pVal = kcState.visualStylePreset || "photorealistic";
+      if ($("kcVisualStylePresetSelect").value !== pVal) {{
+        $("kcVisualStylePresetSelect").value = pVal;
+      }}
+    }}
+    const curPid = normalizeKcProfileId(kcState.profileId);
+    let nextPid = curPid;
+    if (eff.is_stylized) {{
+      if (opts.forceBase || curPid === "realism_30step" || curPid === "base_20step" || curPid === "base_30step") {{
+        nextPid = normalizeBaseStepsJS(kcState.baseSteps) === 20 ? "base_20step" : "base_30step";
+      }}
+    }} else {{
+      if (curPid === "base_20step" || curPid === "base_30step") {{
+        nextPid = "realism_30step";
+      }}
+    }}
+    kcState.profileId = nextPid;
+    renderChannelIdentityAndSettings();
+    applyKcProfileUI(nextPid);
+    if (!opts.skipComposerRender && kcState.builderMode === "custom") {{
+      renderCustomClipComposer();
+    }}
+    if (!opts.skipRailRender) {{
+      renderKcCast();
+      renderKcAssets();
+    }}
+  }}
+
   function applyKcProfileUI(profileId) {{
     const pid = normalizeKcProfileId(profileId);
     kcState.profileId = pid;
     const p = KC_PROFILES[pid];
+    const effStyle = getActiveEpisodeVisualStyleJS();
+    const isBase = Boolean(p.isBaseZeroLora);
+    const isTurbo = pid === "turbo_8step";
+
     document.querySelectorAll("#kcProfileGrid .profile-card").forEach((c) => {{
-      c.classList.toggle("active", c.dataset.profile === pid);
+      const cardProf = c.dataset.profile;
+      const isActiveCard = cardProf === pid || (isBase && cardProf === "realism_30step");
+      c.classList.toggle("active", isActiveCard);
+      if (cardProf === "realism_30step") {{
+        const titleEl = c.querySelector(".profile-card-title");
+        const etaEl = c.querySelector(".profile-card-eta");
+        const subEl = c.querySelector(".profile-card-sub");
+        if (isBase) {{
+          if (titleEl) titleEl.textContent = `${{p.steps}}-Step Base Model · Zero Realism LoRA (Stylized)`;
+          if (etaEl) etaEl.textContent = p.steps === 20 ? "~6-8m/clip · Stylized" : "~10-12m/clip · Stylized";
+          if (subEl) subEl.innerHTML = `Runs <code>MiniMax_H3_Episode_Engine.ipynb</code> &middot; Pure Base Model (<code>res_multistep/beta</code>, shift 12.0/3.0, <strong>0</strong> Realism LoRA, <code>r34l1sm</code> OFF).`;
+        }} else {{
+          if (titleEl) titleEl.textContent = "30-Step Realism LoRA (Production)";
+          if (etaEl) etaEl.textContent = "~10-12m/clip · Default";
+          if (subEl) subEl.innerHTML = `Runs <code>MiniMax_H3_Episode_Engine.ipynb</code> &middot; Realism LoRA @ 0.75 (<code>res_multistep/beta</code>, <code>r34l1sm</code> ON). Hero quality for all selected &lt;Picture 1..K&gt; refs.`;
+        }}
+      }}
     }});
+
     const badge = $("stickyBadgeTop");
     badge.className = `sticky-profile-badge ${{p.badgeCls}}`;
     $("stickyBadgeName").textContent = p.name;
     const loraEl = $("stickyBadgeLora");
     loraEl.textContent = p.lora;
     loraEl.className = `sticky-lora ${{p.loraOn ? "on" : "off"}}`;
-    $("kcTurboGuardNote").classList.toggle("show", !p.loraOn);
+    $("kcTurboGuardNote").classList.toggle("show", isTurbo);
+
+    if ($("kcStylizedBaseBadge")) {{
+      $("kcStylizedBaseBadge").classList.toggle("show", effStyle.is_stylized && isBase);
+      $("kcStylizedBaseBadge").textContent = effStyle.triggered_by_style_ref
+        ? `Base Model · Zero Realism LoRA · Style Ref (${{p.steps}} steps)`
+        : `Base Model · Zero Realism LoRA · ${{effStyle.label}} (${{p.steps}} steps)`;
+    }}
+    if ($("kcBaseStepsGroup")) {{
+      $("kcBaseStepsGroup").classList.toggle("show", effStyle.is_stylized && isBase);
+      $("kcBaseStepsGroup").querySelectorAll("button[data-bsteps]").forEach((btn) => {{
+        const bVal = Number(btn.dataset.bsteps || 30);
+        btn.classList.toggle("active-blue", bVal === normalizeBaseStepsJS(kcState.baseSteps));
+      }});
+    }}
+    if ($("kcTurboStylizedAdvisory")) {{
+      $("kcTurboStylizedAdvisory").classList.toggle("show", effStyle.is_stylized && isTurbo);
+    }}
+    if ($("kcSwitchToBaseFromTurboBtn")) {{
+      $("kcSwitchToBaseFromTurboBtn").textContent = `Switch to Base ${{normalizeBaseStepsJS(kcState.baseSteps)}}-Step`;
+    }}
+    if ($("kcStyleStaleBanner")) {{
+      const staleCount = (kcState.draft && Array.isArray(kcState.draft.clips))
+        ? kcState.draft.clips.filter((c) => c && c.style_signature && c.style_signature !== effStyle.signature).length
+        : 0;
+      $("kcStyleStaleBanner").classList.toggle("show", staleCount > 0);
+      if ($("kcStyleStaleText") && staleCount > 0) {{
+        $("kcStyleStaleText").innerHTML = `<strong>Visual Style Changed Mid-Draft:</strong> ${{staleCount}} compiled clip(s) were authored under a different visual style than <code>${{effStyle.label}}</code>. Re-roll stale clips or reset the draft so all clips share one uniform style.`;
+      }}
+    }}
+
     if ($("kcColabNotebookTag") && (!kcState.colabStatus || !kcState.colabStatus.active)) {{
       $("kcColabNotebookTag").textContent = p.notebookName;
     }}
@@ -9169,9 +9745,11 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const clipsN = (kcState.draft && Array.isArray(kcState.draft.clips)) ? kcState.draft.clips.length : kcState.clipCount;
     const ar = normalizeAspectRatioJS((kcState.draft && kcState.draft.video_spec && kcState.draft.video_spec.aspect_ratio) || kcState.aspectRatio);
     const arp = KC_ASPECT_PRESETS[ar];
-    const totalVisualRefs = (kcState.selectedSubjectIds || []).length + (kcState.selectedItemIds || []).length + (kcState.selectedSetIds || []).length;
+    const totalVisualRefs = (kcState.selectedSubjectIds || []).length + (kcState.selectedItemIds || []).length + (kcState.selectedSetIds || []).length + (kcState.selectedStyleIds || []).length;
     const totalVoiceRefs = (kcState.selectedVoices || []).length;
     const totalMixedRefs = totalVisualRefs + totalVoiceRefs;
+    const effStyle = getActiveEpisodeVisualStyleJS();
+    const styleLbl = effStyle.is_stylized ? ` · Style: ${{effStyle.label}}` : "";
     let refsLbl = kcState.builderMode === "custom"
       ? `Format: ${{ar}} (${{arp.width}}×${{arp.height}})`
       : (totalVisualRefs > 9 ? `Refs: ${{totalVisualRefs}}/9 img (OVER LIMIT)` : `Refs: ${{totalVisualRefs}}/9 img`);
@@ -9194,7 +9772,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       durSummary = `${{totalSec.toFixed(1)}}s`;
     }}
     const wmLbl = kcState.watermarkEnabled ? "Watermark: ON (3s CRT)" : "Watermark: OFF";
-    $("kcApproveMeta").textContent = `Profile: ${{p.summary}} · ${{ar}} · ${{refsLbl}} · ${{clipsN}} clip(s) (${{durSummary}}) · ${{dialLbl}} · ${{musModeLbl}} (${{musicLbl}}) · ${{wmLbl}}`;
+    $("kcApproveMeta").textContent = `Profile: ${{p.summary}}${{styleLbl}} · ${{ar}} · ${{refsLbl}} · ${{clipsN}} clip(s) (${{durSummary}}) · ${{dialLbl}} · ${{musModeLbl}} (${{musicLbl}}) · ${{wmLbl}}`;
     const hasClips = Boolean(kcState.draft && Array.isArray(kcState.draft.clips) && kcState.draft.clips.length >= 1);
     const actionDisabled = !hasClips || kcState.compiling || kcState.colabLaunching;
     $("kcPublishBtn").disabled = actionDisabled;
@@ -9362,6 +9940,24 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }});
 
       foot.appendChild(nm);
+      const effStyleCast = getActiveEpisodeVisualStyleJS();
+      if (effStyleCast.is_stylized) {{
+        const prov = resolveEffectiveClipProvenanceJS(item, effStyleCast);
+        const pBtn = document.createElement("button");
+        pBtn.type = "button";
+        pBtn.className = `prov-toggle-btn ${{prov.keep_as_is ? "keep" : "restyle"}}`;
+        pBtn.style.width = "100%";
+        pBtn.textContent = prov.keep_as_is ? "Keep as-is" : "Restyle";
+        pBtn.title = prov.keep_as_is
+          ? `Already in target style (${{prov.style_label || effStyleCast.label}}) -> keep as-is. Click to override to Restyle.`
+          : `Raw photo -> restyle into "${{effStyleCast.label}}". Click to override to Keep as-is.`;
+        pBtn.addEventListener("click", (ev) => {{
+          ev.stopPropagation();
+          kcState.castProvenanceOverrides[item.id] = prov.keep_as_is ? "raw_photo" : "stylized";
+          renderKcCast();
+        }});
+        foot.appendChild(pBtn);
+      }}
       foot.appendChild(poolBtn);
       tile.appendChild(thumb);
       tile.appendChild(foot);
@@ -9472,6 +10068,24 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       tile.appendChild(top);
       tile.appendChild(fn);
       tile.appendChild(fp);
+      const effStyleAsset = getActiveEpisodeVisualStyleJS();
+      if (effStyleAsset.is_stylized) {{
+        const prov = resolveEffectiveClipProvenanceJS(item, effStyleAsset);
+        const pBtn = document.createElement("button");
+        pBtn.type = "button";
+        pBtn.className = `prov-toggle-btn ${{prov.keep_as_is ? "keep" : "restyle"}}`;
+        pBtn.style.width = "100%";
+        pBtn.textContent = prov.keep_as_is ? "Keep as-is" : "Restyle";
+        pBtn.title = prov.keep_as_is
+          ? `Already in target style (${{prov.style_label || effStyleAsset.label}}) -> keep as-is. Click to override to Restyle.`
+          : `Raw photo -> restyle into "${{effStyleAsset.label}}". Click to override to Keep as-is.`;
+        pBtn.addEventListener("click", (ev) => {{
+          ev.stopPropagation();
+          kcState.castProvenanceOverrides[item.id] = prov.keep_as_is ? "raw_photo" : "stylized";
+          renderKcAssets();
+        }});
+        tile.appendChild(pBtn);
+      }}
       tile.appendChild(poolBtn);
       grid.appendChild(tile);
     }}
@@ -9576,6 +10190,93 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       grid.appendChild(tile);
     }});
     updateKcApproveBar();
+  }}
+
+  function renderKcStyles() {{
+    const grid = $("kcStylesGrid");
+    if (!grid) return;
+    grid.textContent = "";
+    const styles = Array.isArray(kcState.styles) ? kcState.styles : [];
+    const validIds = new Set(styles.map((s) => s.id));
+    kcState.selectedStyleIds = (kcState.selectedStyleIds || []).filter((id) => validIds.has(id));
+    const activeCount = kcState.selectedStyleIds.length;
+    if ($("kcStylesCountBadge")) {{
+      $("kcStylesCountBadge").innerHTML = activeCount > 0
+        ? `<strong>${{activeCount}}</strong> selected &middot; attribute_transfer`
+        : `<strong>0</strong> selected &middot; ${{styles.length}} total`;
+    }}
+    if (!styles.length) {{
+      const empty = document.createElement("div");
+      empty.style.cssText = "grid-column:1/-1;font-size:11px;color:var(--text-dim);margin-bottom:4px;";
+      empty.textContent = "No style references in refs/styles/ yet. Upload exemplars in Reference Library -> Styles.";
+      grid.appendChild(empty);
+      return;
+    }}
+    const baseSlot = (kcState.selectedSubjectIds || []).length + (kcState.selectedItemIds || []).length + (kcState.selectedSetIds || []).length;
+    styles.forEach((item) => {{
+      const selIdx = kcState.selectedStyleIds.indexOf(item.id);
+      const tile = document.createElement("div");
+      tile.className = `set-tile ${{selIdx >= 0 ? "selected" : ""}}`;
+      const thumb = document.createElement("div");
+      thumb.className = "set-thumb";
+      thumb.addEventListener("click", () => {{
+        const pos = kcState.selectedStyleIds.indexOf(item.id);
+        if (pos >= 0) kcState.selectedStyleIds.splice(pos, 1);
+        else kcState.selectedStyleIds.push(item.id);
+        renderKcStyles();
+        syncVisualStyleAndAutoProfileUI({{ skipRailRender: true }});
+        updateKcApproveBar();
+      }});
+      if (item.thumbnail_url) {{
+        const img = document.createElement("img");
+        img.src = item.thumbnail_url;
+        img.alt = item.name;
+        img.loading = "lazy";
+        thumb.appendChild(img);
+      }}
+      const badge = document.createElement("span");
+      badge.className = "set-badge";
+      badge.textContent = selIdx >= 0 ? `<Picture ${{baseSlot + selIdx + 1}}> · STYLE` : "STYLE REF";
+      thumb.appendChild(badge);
+
+      const foot = document.createElement("div");
+      foot.className = "set-foot";
+      const top = document.createElement("div");
+      top.className = "set-foot-top";
+      const nm = document.createElement("span");
+      nm.className = "set-name";
+      nm.textContent = item.name;
+      nm.title = `${{item.name}} (fixed attribute_transfer)`;
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "btn-xs btn-ghost";
+      del.textContent = "×";
+      del.title = "Delete style reference from GCS refs/styles/";
+      del.addEventListener("click", async (ev) => {{
+        ev.stopPropagation();
+        try {{
+          await apiFetch(`/api/files/${{encodeURIComponent(item.id)}}`, {{ method: "DELETE" }});
+          kcState.selectedStyleIds = kcState.selectedStyleIds.filter((id) => id !== item.id);
+          showAlert(`Removed style reference "${{item.name}}".`, "info");
+          await loadKnightcoreChannel(kcState.channelId);
+          loadLibrary();
+        }} catch (err) {{
+          showAlert(err.message, "error");
+        }}
+      }});
+      top.appendChild(nm);
+      top.appendChild(del);
+
+      const attrTag = document.createElement("span");
+      attrTag.className = "attr-fixed-badge";
+      attrTag.textContent = selIdx >= 0 ? "● attribute_transfer" : "○ optional style ref";
+      foot.appendChild(top);
+      foot.appendChild(attrTag);
+
+      tile.appendChild(thumb);
+      tile.appendChild(foot);
+      grid.appendChild(tile);
+    }});
   }}
 
   function renderKcVoices() {{
@@ -10274,6 +10975,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       const payload = {{
         mode: effMode,
         render_profile: kcState.profileId,
+        steps: p.isBaseZeroLora ? normalizeBaseStepsJS(kcState.baseSteps) : undefined,
         publish_first: fromDraft,
       }};
       if (fromDraft) {{
@@ -10682,15 +11384,16 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }}
 
     const audioPrefixMissing = M >= 1 && Boolean(sections) && !/audio\\s+reference/i.test(sumText);
-    const audioRetentionError = M >= 1 && Boolean(sections) && (
-      /<Audio\\s+\\d+>[^\\n]*\\bfully_copy\\b/i.test(retText) ||
-      /\\(S[1-3]\\)/i.test(retText)
+    const audioRetentionError = Boolean(sections) && (
+      (M >= 1 && /<Audio\\s+\\d+>[^\\n]*\\bfully_copy\\b/i.test(retText)) ||
+      /\\(S[1-9]\\d*\\)/i.test(retText)
     );
 
     const effDialMode = effectiveKcDialogueMode(clip);
     const dialogueViolation = effDialMode === "non_verbal_only" && DIALOGUE_TAG_RE.test(promptText);
-    const isTurbo = kcState.profileId === "turbo_8step";
-    const turboViolation = isTurbo && REALISM_TOKEN_RE.test(promptText);
+    const curProfile = KC_PROFILES[kcState.profileId] || KC_PROFILES.realism_30step;
+    const isRealismOff = !curProfile.loraOn;
+    const turboViolation = isRealismOff && REALISM_TOKEN_RE.test(promptText);
     const refsValid = K >= 1 && K <= 9 && (K + M) <= 12 && ghostCount === 0 && outOfRange === 0;
     const voicesValid = M <= 3 && (K + M) <= 12 && audioGhostCount === 0 && audioOutOfRange === 0 && !audioPrefixMissing && !audioRetentionError;
     return {{
@@ -10767,7 +11470,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     if (g.turboViolation) {{
       const turboChip = document.createElement("span");
       turboChip.className = "guard-err";
-      turboChip.textContent = "Turbo Guard: Remove r34l1sm";
+      const curP = KC_PROFILES[kcState.profileId] || KC_PROFILES.realism_30step;
+      turboChip.textContent = curP.isBaseZeroLora ? "Zero-LoRA Guard: Remove r34l1sm" : "Turbo Guard: Remove r34l1sm";
       guardsEl.appendChild(turboChip);
     }}
   }}
@@ -10783,16 +11487,20 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         oldSlotToId.set(oldSlot, r.drive_file_id);
       }}
     }});
-    const rank = (k) => (k === "person" ? 0 : (k === "set" ? 2 : 1));
+    const rank = (k) => (k === "person" ? 0 : (k === "set" ? 2 : (k === "style" ? 3 : 1)));
     clip.references.sort((a, b) => rank(a.kind) - rank(b.kind));
     const newSlotById = new Map();
     const newSlotByOldSlot = new Map();
+    const oldSlotByNewSlot = new Map();
     clip.references.forEach((r, idx) => {{
       const newSlot = idx + 1;
+      const prev = r.drive_file_id ? oldSlotById.get(r.drive_file_id) : Number(r.picture_slot || 0);
       if (r.drive_file_id) {{
         newSlotById.set(r.drive_file_id, newSlot);
-        const prev = oldSlotById.get(r.drive_file_id);
-        if (prev) newSlotByOldSlot.set(prev, newSlot);
+      }}
+      if (prev) {{
+        newSlotByOldSlot.set(prev, newSlot);
+        oldSlotByNewSlot.set(newSlot, prev);
       }}
       r.picture_slot = newSlot;
     }});
@@ -10829,21 +11537,56 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
     const sections = parseRef2vaSections(clip.prompt || "");
     if (!sections) return;
+    // Preserve existing LLM-authored definitions and retention explanations for surviving refs
+    const prevSdBySlot = new Map();
+    const prevRetBySlot = new Map();
+    for (const ln of String(sections.subject_definitions || "").split(/\\r?\\n/)) {{
+      const trimmed = ln.trim();
+      const m = trimmed.match(/^<Subject\\s+(\\d+)>/i);
+      if (m) prevSdBySlot.set(parseInt(m[1], 10), trimmed);
+    }}
+    for (const ln of String(sections.retention_analysis || "").split(/\\r?\\n/)) {{
+      const trimmed = ln.trim();
+      const m = trimmed.match(/^<Subject\\s+(\\d+)>/i);
+      if (m) prevRetBySlot.set(parseInt(m[1], 10), trimmed);
+    }}
+    const effStyle = getActiveEpisodeVisualStyleJS();
     const sdLines = [];
     const retLines = [];
     clip.references.forEach((r, idx) => {{
       const slot = idx + 1;
-      const k = r.kind || "prop";
-      if (k === "person") {{
+      const oldSlot = oldSlotByNewSlot.get(slot);
+      const k = String(r.kind || "prop").toLowerCase();
+      if (oldSlot && prevSdBySlot.has(oldSlot)) {{
+        const remappedSd = prevSdBySlot.get(oldSlot)
+          .replace(new RegExp(`<Subject\\\\s+${{oldSlot}}>`, "gi"), `<Subject ${{slot}}>`)
+          .replace(new RegExp(`<Picture\\\\s+${{oldSlot}}>`, "gi"), `<Picture ${{slot}}>`);
+        sdLines.push(remappedSd);
+      }} else if (k === "person") {{
         sdLines.push(`<Subject ${{slot}}> is the person in <Picture ${{slot}}>.`);
-        retLines.push(`<Subject ${{slot}}> (appears in [Shot 1]): fully_preserved.`);
       }} else if (k === "set") {{
         sdLines.push(`<Subject ${{slot}}> is the environment in <Picture ${{slot}}>.`);
-        retLines.push(`<Subject ${{slot}}> (appears in [Shot 1]): partially_preserved.`);
+      }} else if (k === "style") {{
+        const lbl = r.asset_label || r.label || String(r.drive_name || "visual style").replace(/\\.[^.]+$/, "").replace(/[_-]+/g, " ");
+        sdLines.push(`<Subject ${{slot}}> is the visual style reference (${{lbl}}) in <Picture ${{slot}}>.`);
       }} else {{
         const lbl = r.asset_label || r.label || String(r.drive_name || "object").replace(/\\.[^.]+$/, "").replace(/[_-]+/g, " ");
         sdLines.push(`<Subject ${{slot}}> is the ${{k}} (${{lbl}}) in <Picture ${{slot}}>.`);
-        retLines.push(`<Subject ${{slot}}> (appears in [Shot 1]): fully_preserved.`);
+      }}
+
+      if (oldSlot && prevRetBySlot.has(oldSlot)) {{
+        const remappedRet = prevRetBySlot.get(oldSlot)
+          .replace(new RegExp(`<Subject\\\\s+${{oldSlot}}>`, "gi"), `<Subject ${{slot}}>`)
+          .replace(new RegExp(`<Picture\\\\s+${{oldSlot}}>`, "gi"), `<Picture ${{slot}}>`);
+        retLines.push(remappedRet);
+      }} else if (k === "style") {{
+        retLines.push(`<Subject ${{slot}}> (appears in [Shot 1]): attribute_transfer - its rendering style, color palette, shading, and surface texture govern the entire scene while its literal composition is not copied.`);
+      }} else if (k === "set") {{
+        retLines.push(`<Subject ${{slot}}> (appears in [Shot 1]): partially_preserved - its architectural layout and spatial staging anchor the setting while rendering and lighting adapt to the target visual style.`);
+      }} else if (effStyle.is_stylized && !resolveEffectiveClipProvenanceJS(r, effStyle).keep_as_is) {{
+        retLines.push(`<Subject ${{slot}}> (appears in [Shot 1]): partially_preserved - its core identity, silhouette, and recognizable design are preserved while its surface materials and shading are restyled into the target visual style.`);
+      }} else {{
+        retLines.push(`<Subject ${{slot}}> (appears in [Shot 1]): fully_preserved - its appearance, clothing, and recognizable silhouette are preserved consistently across the shot.`);
       }}
     }});
     vrefs.forEach((v, idx) => {{
@@ -10941,7 +11684,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
     let totalSec = 0;
     let allClipsHealthy = true;
-    const isRealismOn = kcState.profileId !== "turbo_8step";
+    const activeProf = KC_PROFILES[kcState.profileId] || KC_PROFILES.realism_30step;
+    const isRealismOn = Boolean(activeProf.loraOn);
+    const isBaseZeroLora = Boolean(activeProf.isBaseZeroLora);
+    const effStyleForDraft = getActiveEpisodeVisualStyleJS();
     draft.clips.forEach((c) => {{
       const cf = Number(c.num_frames || 124);
       const cd = Number(c.duration_sec || kcDurationForFrames(cf));
@@ -11053,6 +11799,13 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       headLeft.appendChild(tcSpan);
       headLeft.appendChild(frameSel);
       headLeft.appendChild(seedPill);
+      if (clip.style_signature && effStyleForDraft.signature && clip.style_signature !== effStyleForDraft.signature) {{
+        const stalePill = document.createElement("span");
+        stalePill.className = "guard-err";
+        stalePill.textContent = "STALE STYLE · Re-Roll";
+        stalePill.title = "Compiled under a different episode visual style. Click Re-Roll Clip to match the active style.";
+        headLeft.appendChild(stalePill);
+      }}
 
       const headRight = document.createElement("div");
       headRight.className = "clip-head-right";
@@ -11354,7 +12107,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       const foot = document.createElement("div");
       foot.className = "clip-card-foot";
       const specSpan = document.createElement("span");
-      const effDims = isRealismOn ? `${{draftW}}×${{draftH}}` : `${{draftTurboW}}×${{draftTurboH}} Turbo (Prod ${{draftW}}×${{draftH}})`;
+      const effDims = isBaseZeroLora
+        ? `${{draftW}}×${{draftH}} Base ${{activeProf.steps}}-Step (Zero LoRA)`
+        : (isRealismOn ? `${{draftW}}×${{draftH}} Realism 30-Step` : `${{draftTurboW}}×${{draftTurboH}} Turbo (Prod ${{draftW}}×${{draftH}})`);
       specSpan.textContent = `${{effDims}} ${{draftAr}} · ${{cFrames}}f @ 24fps · r34l1sm ${{isRealismOn ? "ON" : "OFF"}} · Technical Guards Only`;
       const termsSpan = document.createElement("span");
       termsSpan.textContent = clip.compiler_backend
@@ -11485,10 +12240,28 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       kcState.assets = Array.isArray(data.assets) ? data.assets : [];
       kcState.assetSubfolders = deriveAssetSubfolders(kcState.assets, data.asset_subfolders);
       kcState.sets = data.sets || [];
+      kcState.styles = Array.isArray(data.styles) ? data.styles : [];
       kcState.voices = Array.isArray(data.voices) ? data.voices : [];
       kcState.music = data.music || [];
       kcState.episodes = data.episodes || [];
       kcState.seedAutoAssetBindingMap = data.seed_auto_asset_binding_map || {{}};
+
+      const rawDefVs = manifest.default_visual_style || prefs.default_visual_style || null;
+      kcState.channelDefaultVisualStyle = (rawDefVs && typeof rawDefVs === "object" && rawDefVs.is_stylized) ? rawDefVs : null;
+      const rp = data.sticky_render_profile || manifest.sticky_render_profile || {{}};
+      kcState.baseSteps = normalizeBaseStepsJS(manifest.base_steps || prefs.base_steps || (rp && rp.steps) || 30);
+      if (!kcState.draft || opts.clearDraft) {{
+        if (kcState.channelDefaultVisualStyle && kcState.channelDefaultVisualStyle.is_stylized) {{
+          const dp = kcState.channelDefaultVisualStyle.preset;
+          kcState.visualStylePreset = (dp === "low_poly_ps2" || dp === "claymation") ? dp : "custom";
+          kcState.visualStylePrompt = kcState.channelDefaultVisualStyle.prompt || "";
+        }} else {{
+          kcState.visualStylePreset = "photorealistic";
+          kcState.visualStylePrompt = "";
+        }}
+        if ($("kcVisualStylePresetSelect")) $("kcVisualStylePresetSelect").value = kcState.visualStylePreset;
+        if ($("kcVisualStylePromptInput")) $("kcVisualStylePromptInput").value = kcState.visualStylePrompt;
+      }}
 
       kcState.clipCount = Number(prefs.default_clip_count || manifest.default_clip_count || 6);
       kcState.autopilot = Boolean(prefs.autopilot);
@@ -11522,20 +12295,21 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       if (qwenOpt && caps["qwen3.8-27b"]) {{
         qwenOpt.textContent = caps["qwen3.8-27b"].label;
       }}
-      const rp = data.sticky_render_profile || manifest.sticky_render_profile || {{}};
+      kcState.profileId = normalizeKcProfileId(rp.profile_id || prefs.render_profile || "realism_30step");
       renderChannelSwitcher();
       renderChannelIdentityAndSettings();
       applyKcAspectRatioUI(kcState.aspectRatio, false);
       setKcBuilderMode(kcState.builderMode, {{ skipConfirm: true }});
-      applyKcProfileUI(rp.profile_id || prefs.render_profile || "realism_30step");
       renderKcKnightCountBtns();
       updateKcComposerButtons();
       renderKcSeeds();
       renderKcCast();
       renderKcAssets();
       renderKcSets();
+      renderKcStyles();
       renderKcVoices();
       renderKcMusic();
+      syncVisualStyleAndAutoProfileUI({{ skipRailRender: true }});
       renderKcEpisodes();
       renderKcDraft();
       renderCustomClipComposer();
@@ -11552,6 +12326,14 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const dialogue_mode = $("chDialogueModeToggle") ? $("chDialogueModeToggle").value : kcState.dialogueMode;
     const music_mode = $("chMusicModeToggle") ? $("chMusicModeToggle").value : kcState.musicMode;
     const episode_mode = $("chEpisodeModeToggle") ? $("chEpisodeModeToggle").value : kcState.episodeMode;
+    const defStylePreset = $("chDefaultStylePresetSelect") ? $("chDefaultStylePresetSelect").value : "photorealistic";
+    const defStylePrompt = $("chDefaultStylePromptInput") ? $("chDefaultStylePromptInput").value.trim() : "";
+    let default_visual_style = null;
+    if (defStylePreset === "low_poly_ps2" || defStylePreset === "claymation") {{
+      default_visual_style = {{ preset: defStylePreset, prompt: defStylePrompt || KC_VISUAL_STYLE_PRESETS[defStylePreset].prompt }};
+    }} else if (defStylePrompt) {{
+      default_visual_style = {{ preset: "custom", prompt: defStylePrompt }};
+    }}
     if (btn) {{ btn.disabled = true; btn.textContent = "Saving..."; }}
     try {{
       const res = await apiFetch(chApi("/settings"), {{
@@ -11564,6 +12346,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           music_mode,
           episode_mode,
           aspect_ratio: kcState.aspectRatio,
+          default_visual_style,
+          base_steps: normalizeBaseStepsJS(kcState.baseSteps),
         }}),
       }});
       kcState.displayTitle = display_title;
@@ -11572,6 +12356,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       kcState.musicMode = music_mode;
       kcState.episodeMode = episode_mode;
       kcState.multiScenario = episode_mode === "multi_scenario_montage";
+      const savedDefVs = (res && res.channel_manifest && res.channel_manifest.default_visual_style) || null;
+      kcState.channelDefaultVisualStyle = (savedDefVs && savedDefVs.is_stylized) ? savedDefVs : null;
       if (kcState.draft) {{
         kcState.draft.dialogue_mode = dialogue_mode;
         kcState.draft.music_mode = music_mode;
@@ -11649,6 +12435,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     $("newChannelDialogueSelect").value = "non_verbal_only";
     $("newChannelMusicSelect").value = "external_bed_only";
     $("newChannelEpisodeModeSelect").value = "multi_scenario_montage";
+    if ($("newChannelStylePresetSelect")) $("newChannelStylePresetSelect").value = "photorealistic";
+    if ($("newChannelStylePromptInput")) $("newChannelStylePromptInput").value = "";
     if ($("newChannelSwapProfileSelect")) $("newChannelSwapProfileSelect").value = "swap_turbo_8step";
     if ($("newChannelSwapTargetInput")) $("newChannelSwapTargetInput").value = "person";
     if ($("newChannelSwapResSelect")) $("newChannelSwapResSelect").value = "768";
@@ -11687,6 +12475,14 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           default_prompt_refiner_mode: refMode,
         }};
       }} else {{
+        const ncStylePreset = $("newChannelStylePresetSelect") ? $("newChannelStylePresetSelect").value : "photorealistic";
+        const ncStylePrompt = $("newChannelStylePromptInput") ? $("newChannelStylePromptInput").value.trim() : "";
+        let ncDefaultStyle = null;
+        if (ncStylePreset === "low_poly_ps2" || ncStylePreset === "claymation") {{
+          ncDefaultStyle = {{ preset: ncStylePreset, prompt: ncStylePrompt || KC_VISUAL_STYLE_PRESETS[ncStylePreset].prompt }};
+        }} else if (ncStylePrompt) {{
+          ncDefaultStyle = {{ preset: "custom", prompt: ncStylePrompt }};
+        }}
         reqPayload = {{
           channel_id,
           channel_kind: "ref2va",
@@ -11695,6 +12491,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           dialogue_mode: $("newChannelDialogueSelect").value,
           music_mode: $("newChannelMusicSelect").value,
           episode_mode: $("newChannelEpisodeModeSelect").value,
+          default_visual_style: ncDefaultStyle,
         }};
       }}
       const res = await apiFetch("/api/channels", {{
@@ -11728,6 +12525,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         label: `Subject ${{i + 1}}`,
         id: p.id,
         name: p.name,
+        provenance: p.provenance || (p.already_stylized ? "stylized" : "raw_photo"),
+        already_stylized: Boolean(p.already_stylized || p.provenance === "stylized"),
+        style_label: p.style_label || "",
+        provenance_override: (kcState.castProvenanceOverrides && kcState.castProvenanceOverrides[p.id]) || null,
         object_path: p.object_path || "",
         gcs_uri: p.gcs_uri || "",
         generation: p.generation || "",
@@ -11754,6 +12555,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           kind,
           asset_subfolder: sub,
           category: "assets",
+          provenance: a.provenance || (a.already_stylized ? "stylized" : "raw_photo"),
+          already_stylized: Boolean(a.already_stylized || a.provenance === "stylized"),
+          style_label: a.style_label || "",
+          provenance_override: (kcState.castProvenanceOverrides && kcState.castProvenanceOverrides[a.id]) || null,
           object_path: a.object_path || "",
           gcs_uri: a.gcs_uri || "",
           generation: a.generation || "",
@@ -11778,6 +12583,24 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         drive_name: s.name,
         drive_rel_path: s.object_path || s.drive_rel_path,
         size_bytes: s.size_bytes || 0,
+      }} : null;
+    }}).filter(Boolean);
+    const styles = (kcState.selectedStyleIds || []).map((id, i) => {{
+      const st = (kcState.styles || []).find((x) => x.id === id);
+      return st ? {{
+        style_id: `style_${{i + 1}}`,
+        id: st.id,
+        name: st.name,
+        label: st.asset_label || String(st.name || "Style Reference").replace(/\\.[^.]+$/, "").replace(/[_-]+/g, " "),
+        kind: "style",
+        category: "styles",
+        object_path: st.object_path || "",
+        gcs_uri: st.gcs_uri || "",
+        generation: st.generation || "",
+        drive_file_id: st.id,
+        drive_name: st.name,
+        drive_rel_path: st.object_path || st.drive_rel_path,
+        size_bytes: st.size_bytes || 0,
       }} : null;
     }}).filter(Boolean);
     const voices = [];
@@ -11848,13 +12671,13 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       drive_rel_path: m.object_path || m.drive_rel_path,
       size_bytes: m.size_bytes || 0,
     }} : null;
-    return {{ subjects, items, sets, voices, music }};
+    return {{ subjects, items, sets, styles, voices, music }};
   }}
 
   async function compileKcEpisode() {{
-    const {{ subjects, items, sets, voices, music }} = buildKcSelectedAssets();
+    const {{ subjects, items, sets, styles, voices, music }} = buildKcSelectedAssets();
     const selectedVoiceCount = voices.filter((v) => v.selected).length;
-    if (!subjects.length) {{
+    if (!subjects.length && !styles.length) {{
       showAlert("Select or randomize at least one cast portrait from people/ (<Picture 1..K>) before compiling.", "error");
       return;
     }}
@@ -11863,10 +12686,12 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const tel = $("kcCompilerTelemetry");
     tel.className = "compiler-telemetry";
     const voiceSummary = selectedVoiceCount > 0 ? `, ${{selectedVoiceCount}} voice(s)` : "";
+    const styleSummary = styles.length > 0 ? `, ${{styles.length}} style ref(s)` : "";
     tel.innerHTML = kcState.level2Enabled
-      ? `<div><strong>Compiling ${{kcState.clipCount}} Ref2VA clips via ${{kcState.backend}}</strong> &middot; channel: ${{kcState.channelId}} &middot; ${{subjects.length}} cast, ${{items.length}} asset(s), ${{sets.length}} set(s)${{voiceSummary}}...</div>`
+      ? `<div><strong>Compiling ${{kcState.clipCount}} Ref2VA clips via ${{kcState.backend}}</strong> &middot; channel: ${{kcState.channelId}} &middot; ${{subjects.length}} cast, ${{items.length}} asset(s), ${{sets.length}} set(s)${{styleSummary}}${{voiceSummary}}...</div>`
       : `<div><strong>Building ${{kcState.clipCount}} verbatim 6-section Ref2VA clip cards...</strong></div>`;
     try {{
+      const curProf = KC_PROFILES[kcState.profileId] || KC_PROFILES.realism_30step;
       const res = await apiFetch(chApi("/compile"), {{
         method: "POST",
         headers: {{ "Content-Type": "application/json" }},
@@ -11875,21 +12700,31 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           multi_scenario: kcState.multiScenario,
           episode_mode: kcState.episodeMode,
           aspect_ratio: kcState.aspectRatio,
+          visual_style: getEpisodeVisualStyleInputJS(),
           premise: $("kcPremiseInput").value.trim(),
           level2_enabled: kcState.level2Enabled,
           backend: kcState.backend,
           render_profile: kcState.profileId,
+          steps: curProf.isBaseZeroLora ? normalizeBaseStepsJS(kcState.baseSteps) : undefined,
           autopilot: kcState.autopilot,
           subjects,
           items,
           sets,
+          styles,
           voices,
           music,
         }}),
       }});
       kcState.draft = res.draft;
+      if (res && res.draft && res.draft.render_profile && res.draft.render_profile.profile_id) {{
+        kcState.profileId = normalizeKcProfileId(res.draft.render_profile.profile_id);
+        if (res.draft.render_profile.steps === 20 || res.draft.render_profile.steps === 30) {{
+          kcState.baseSteps = Number(res.draft.render_profile.steps);
+        }}
+      }}
       kcState.attachingClipIndex = null;
       kcState.attachingVoiceClipIndex = null;
+      syncVisualStyleAndAutoProfileUI({{ skipRailRender: true }});
       renderKcDraft();
       const ct = (res.draft && res.draft.compiler_telemetry) || {{}};
       tel.textContent = "";
@@ -11946,6 +12781,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     if (btnEl) {{ btnEl.disabled = true; btnEl.textContent = "Re-Rolling..."; }}
     const targetClip = (kcState.draft.clips || [])[clipIndex - 1];
     try {{
+      const curProf = KC_PROFILES[kcState.profileId] || KC_PROFILES.realism_30step;
       const res = await apiFetch(chApi("/reroll-clip"), {{
         method: "POST",
         headers: {{ "Content-Type": "application/json" }},
@@ -11953,11 +12789,15 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           draft: kcState.draft,
           clip_index: clipIndex,
           num_frames: targetClip ? targetClip.num_frames : undefined,
+          visual_style: getEpisodeVisualStyleInputJS(),
+          render_profile: kcState.profileId,
+          steps: curProf.isBaseZeroLora ? normalizeBaseStepsJS(kcState.baseSteps) : undefined,
           level2_enabled: kcState.level2Enabled,
           backend: kcState.backend,
         }}),
       }});
       kcState.draft = res.draft;
+      syncVisualStyleAndAutoProfileUI({{ skipRailRender: true }});
       renderKcDraft();
       showAlert(`Re-rolled Clip ${{clipIndex}} in ${{(Number(res.latency_ms || 0) / 1000).toFixed(1)}}s (all sibling clips preserved).`, "success");
     }} catch (err) {{
@@ -12102,6 +12942,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     $("ccClearRefsBtn").addEventListener("click", () => {{
       kcState.customClip.visualRefs = [];
       kcState.customClip.voiceRefs = [];
+      syncVisualStyleAndAutoProfileUI({{ skipComposerRender: true }});
       renderCustomClipComposer();
     }});
   }}
@@ -12286,15 +13127,125 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }}
   }});
 
+  // FS-028: Whole-Episode Visual Style, Base 20/30 Steps & Channel Default Style Listeners
+  if ($("kcVisualStylePresetSelect")) {{
+    $("kcVisualStylePresetSelect").addEventListener("change", () => {{
+      const nextPreset = $("kcVisualStylePresetSelect").value || "photorealistic";
+      kcState.visualStylePreset = nextPreset;
+      if (nextPreset === "low_poly_ps2" || nextPreset === "claymation") {{
+        kcState.visualStylePrompt = KC_VISUAL_STYLE_PRESETS[nextPreset].prompt;
+        if ($("kcVisualStylePromptInput")) $("kcVisualStylePromptInput").value = kcState.visualStylePrompt;
+      }} else if (nextPreset === "photorealistic") {{
+        kcState.visualStylePrompt = "";
+        if ($("kcVisualStylePromptInput")) $("kcVisualStylePromptInput").value = "";
+      }} else if (nextPreset === "custom") {{
+        if ($("kcVisualStylePromptInput")) $("kcVisualStylePromptInput").focus();
+      }}
+      syncVisualStyleAndAutoProfileUI();
+    }});
+  }}
+  if ($("kcVisualStylePromptInput")) {{
+    $("kcVisualStylePromptInput").addEventListener("input", () => {{
+      const val = $("kcVisualStylePromptInput").value;
+      kcState.visualStylePrompt = val;
+      if (val.trim() && kcState.visualStylePreset === "photorealistic") {{
+        kcState.visualStylePreset = "custom";
+        if ($("kcVisualStylePresetSelect")) $("kcVisualStylePresetSelect").value = "custom";
+      }} else if (!val.trim() && kcState.visualStylePreset === "custom") {{
+        kcState.visualStylePreset = "photorealistic";
+        if ($("kcVisualStylePresetSelect")) $("kcVisualStylePresetSelect").value = "photorealistic";
+      }}
+      syncVisualStyleAndAutoProfileUI();
+    }});
+  }}
+  document.querySelectorAll("#kcBaseStepsGroup button[data-bsteps]").forEach((btn) => {{
+    btn.addEventListener("click", async () => {{
+      const nextSteps = normalizeBaseStepsJS(btn.dataset.bsteps);
+      kcState.baseSteps = nextSteps;
+      const nextPid = nextSteps === 20 ? "base_20step" : "base_30step";
+      kcState.profileId = nextPid;
+      syncVisualStyleAndAutoProfileUI({{ forceBase: true, skipRailRender: true }});
+      try {{
+        await apiFetch(chApi("/settings"), {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify({{ profile_id: nextPid, steps: nextSteps, base_steps: nextSteps, strict: false }}),
+        }});
+      }} catch (err) {{
+        showAlert(err.message || "Failed to persist Base step count.", "error");
+      }}
+    }});
+  }});
+  if ($("kcSwitchToBaseFromTurboBtn")) {{
+    $("kcSwitchToBaseFromTurboBtn").addEventListener("click", async () => {{
+      const nextSteps = normalizeBaseStepsJS(kcState.baseSteps);
+      const nextPid = nextSteps === 20 ? "base_20step" : "base_30step";
+      kcState.profileId = nextPid;
+      syncVisualStyleAndAutoProfileUI({{ forceBase: true, skipRailRender: true }});
+      try {{
+        await apiFetch(chApi("/settings"), {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify({{ profile_id: nextPid, steps: nextSteps, base_steps: nextSteps, strict: false }}),
+        }});
+      }} catch (_e) {{}}
+    }});
+  }}
+  if ($("kcClearStaleDraftBtn")) {{
+    $("kcClearStaleDraftBtn").addEventListener("click", () => {{
+      kcState.draft = null;
+      kcState.attachingClipIndex = null;
+      kcState.attachingVoiceClipIndex = null;
+      syncVisualStyleAndAutoProfileUI({{ skipRailRender: true }});
+      renderKcDraft();
+    }});
+  }}
+  if ($("chDefaultStylePresetSelect")) {{
+    $("chDefaultStylePresetSelect").addEventListener("change", () => {{
+      const p = $("chDefaultStylePresetSelect").value || "photorealistic";
+      if ($("chDefaultStylePromptInput")) {{
+        if (p === "low_poly_ps2" || p === "claymation") {{
+          $("chDefaultStylePromptInput").value = KC_VISUAL_STYLE_PRESETS[p].prompt;
+        }} else if (p === "photorealistic") {{
+          $("chDefaultStylePromptInput").value = "";
+        }} else {{
+          $("chDefaultStylePromptInput").focus();
+        }}
+      }}
+    }});
+  }}
+  if ($("newChannelStylePresetSelect")) {{
+    $("newChannelStylePresetSelect").addEventListener("change", () => {{
+      const p = $("newChannelStylePresetSelect").value || "photorealistic";
+      if ($("newChannelStylePromptInput")) {{
+        if (p === "low_poly_ps2" || p === "claymation") {{
+          $("newChannelStylePromptInput").value = KC_VISUAL_STYLE_PRESETS[p].prompt;
+        }} else if (p === "photorealistic") {{
+          $("newChannelStylePromptInput").value = "";
+        }} else {{
+          $("newChannelStylePromptInput").focus();
+        }}
+      }}
+    }});
+  }}
+
   document.querySelectorAll("#kcProfileGrid .profile-card").forEach((card) => {{
     card.addEventListener("click", async () => {{
-      const pid = card.dataset.profile;
+      let pid = card.dataset.profile;
+      const effStyle = getActiveEpisodeVisualStyleJS();
+      if (pid === "realism_30step" && effStyle.is_stylized) {{
+        pid = normalizeBaseStepsJS(kcState.baseSteps) === 20 ? "base_20step" : "base_30step";
+      }}
       applyKcProfileUI(pid);
       try {{
         await apiFetch(chApi("/settings"), {{
           method: "POST",
           headers: {{ "Content-Type": "application/json" }},
-          body: JSON.stringify({{ profile_id: pid, strict: false }}),
+          body: JSON.stringify({{
+            profile_id: pid,
+            steps: (KC_PROFILES[pid] && KC_PROFILES[pid].isBaseZeroLora) ? normalizeBaseStepsJS(kcState.baseSteps) : undefined,
+            strict: false,
+          }}),
         }});
         if (kcState.draft) {{
           const r = await apiFetch(chApi(""));
@@ -14472,7 +15423,11 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const origTxt = btnEl ? btnEl.textContent : "";
     if (btnEl) {{ btnEl.disabled = true; btnEl.textContent = "Queueing..."; }}
     try {{
-      const payload = {{ render_profile: kcState.profileId }};
+      const curProf = KC_PROFILES[kcState.profileId] || KC_PROFILES.realism_30step;
+      const payload = {{
+        render_profile: kcState.profileId,
+        steps: curProf.isBaseZeroLora ? normalizeBaseStepsJS(kcState.baseSteps) : undefined,
+      }};
       if (fromDraft) {{
         syncDraftPromptsForProfile(kcState.profileId);
         syncKcDraftAssetsAndMusic();
@@ -15264,6 +16219,9 @@ class FilmsLocalServer:
         conflict_policy: str,
         subfolder: Optional[str] = None,
         as_is_raw: Any = None,
+        provenance_raw: Any = None,
+        already_stylized_raw: Any = None,
+        style_label_raw: Any = None,
     ) -> Dict[str, Any]:
         from platodoom.channels import (
             ASSET_SUBFOLDER_TO_KIND,
@@ -15273,12 +16231,13 @@ class FilmsLocalServer:
             inspect_voice_audio_payload,
         )
         from platodoom.gcs_storage import encode_object_id
+        from platodoom.visual_styles import normalize_reference_provenance
 
         cat = str(category or "").strip().lower()
-        if cat not in ("people", "scenes", "assets", "videos", "voices"):
+        if cat not in ("people", "scenes", "assets", "styles", "videos", "voices"):
             raise FilmsValidationError(
                 "INVALID_CATEGORY",
-                f"Unsupported reference category '{cat}'. Expected one of: people, scenes, assets, videos, voices.",
+                f"Unsupported reference category '{cat}'. Expected one of: people, scenes, assets, styles, videos, voices.",
                 status_code=400,
             )
         pol = str(conflict_policy or self._get_default_conflict_policy()).strip().lower()
@@ -15402,16 +16361,48 @@ class FilmsLocalServer:
                     obj_path = f"refs/assets/{sub}/{clean_name}"
                     custom_md["asset_subfolder"] = sub
                     akind = ASSET_SUBFOLDER_TO_KIND.get(sub, "prop")
+                    prov, slbl = normalize_reference_provenance(
+                        provenance_raw,
+                        already_stylized=already_stylized_raw,
+                        style_label=style_label_raw,
+                    )
+                    custom_md["provenance"] = prov
+                    if slbl:
+                        custom_md["style_label"] = slbl
                     extra_item_fields.update(
                         {
                             "asset_subfolder": sub,
                             "kind": akind,
                             "asset_label": clean_asset_label({"name": clean_name}, fallback_kind=akind),
+                            "provenance": prov,
+                            "already_stylized": prov == "stylized",
+                            "style_label": slbl,
+                        }
+                    )
+                elif cat == "styles":
+                    obj_path = f"refs/styles/{clean_name}"
+                    extra_item_fields["kind"] = "style"
+                elif cat == "people":
+                    obj_path = f"refs/people/{clean_name}"
+                    prov, slbl = normalize_reference_provenance(
+                        provenance_raw,
+                        already_stylized=already_stylized_raw,
+                        style_label=style_label_raw,
+                    )
+                    custom_md["provenance"] = prov
+                    if slbl:
+                        custom_md["style_label"] = slbl
+                    extra_item_fields.update(
+                        {
+                            "kind": "person",
+                            "provenance": prov,
+                            "already_stylized": prov == "stylized",
+                            "style_label": slbl,
                         }
                     )
                 else:
                     obj_path = f"refs/{cat}/{clean_name}"
-                    extra_item_fields["kind"] = "person" if cat == "people" else "scene"
+                    extra_item_fields["kind"] = "scene"
 
                 extra_item_fields.update(
                     {
@@ -15587,7 +16578,7 @@ class FilmsLocalServer:
 
         src_path = decode_object_id(encoded_id)
         cat = str(target_category or "").strip().lower()
-        if cat not in ("people", "scenes", "assets", "videos", "voices"):
+        if cat not in ("people", "scenes", "assets", "styles", "videos", "voices"):
             raise FilmsValidationError("INVALID_CATEGORY", f"Invalid target category '{cat}'.", status_code=400)
         fname = Path(src_path).name
         if cat == "assets":
@@ -16276,6 +17267,14 @@ class FilmsLocalServer:
                                         or self.headers.get("X-Platodoom-Subfolder")
                                         or query.get("subfolder")
                                     )
+                                    provenance_raw = fields.get("provenance") or self.headers.get("X-Platodoom-Provenance") or query.get("provenance")
+                                    already_stylized_raw = (
+                                        fields.get("already_stylized")
+                                        or self.headers.get("X-Platodoom-Already-Stylized")
+                                        or query.get("already_stylized")
+                                    )
+                                    raw_slbl_hdr = fields.get("style_label") or self.headers.get("X-Platodoom-Style-Label") or query.get("style_label") or ""
+                                    style_label_raw = urllib.parse.unquote(str(raw_slbl_hdr))
                                 else:
                                     category = str(hdr_cat or "people").strip().lower()
                                     conflict_policy = str(
@@ -16285,6 +17284,10 @@ class FilmsLocalServer:
                                     )
                                     as_is_raw = self.headers.get("X-Platodoom-Upload-As-Is") or query.get("as_is")
                                     subfolder_raw = self.headers.get("X-Platodoom-Subfolder") or query.get("subfolder")
+                                    provenance_raw = self.headers.get("X-Platodoom-Provenance") or query.get("provenance")
+                                    already_stylized_raw = self.headers.get("X-Platodoom-Already-Stylized") or query.get("already_stylized")
+                                    raw_slbl_hdr = self.headers.get("X-Platodoom-Style-Label") or query.get("style_label") or ""
+                                    style_label_raw = urllib.parse.unquote(str(raw_slbl_hdr))
 
                                 res = owner._upload_reference_to_gcs(
                                     category=category,
@@ -16294,6 +17297,9 @@ class FilmsLocalServer:
                                     conflict_policy=conflict_policy,
                                     subfolder=subfolder_raw,
                                     as_is_raw=as_is_raw,
+                                    provenance_raw=provenance_raw,
+                                    already_stylized_raw=already_stylized_raw,
+                                    style_label_raw=style_label_raw,
                                 )
                             finally:
                                 for _fn, tp, _sz in streamed_files.values():
@@ -16436,6 +17442,8 @@ class FilmsLocalServer:
                                             },
                                         )
                                     else:
+                                        from platodoom.visual_styles import list_visual_style_presets
+
                                         self._send_json(
                                             200,
                                             {
@@ -16452,9 +17460,11 @@ class FilmsLocalServer:
                                                 "aspect_ratio": prefs.get("aspect_ratio", "9:16"),
                                                 "sticky_render_profile": prefs["sticky_render_profile"],
                                                 "render_profiles": list_render_profiles(channel_kind=CHANNEL_KIND_REF2VA),
+                                                "visual_style_presets": list_visual_style_presets(),
                                                 "preferences": prefs,
                                                 "people": [],
                                                 "assets": [],
+                                                "styles": [],
                                                 "asset_subfolders": {"props": [], "weapons": [], "vehicles": []},
                                                 "seed_auto_asset_binding_map": dict(SEED_AUTO_ASSET_BINDING_MAP),
                                                 "sets": [],
@@ -16662,6 +17672,8 @@ class FilmsLocalServer:
                                         ch_manifest["default_mask_expansion_px"] = int(prefs.get("default_sam_expansion_px", 64))
                                     else:
                                         ch_manifest["aesthetic_vibe"] = prefs["aesthetic_vibe"]
+                                        ch_manifest["default_visual_style"] = prefs.get("default_visual_style")
+                                        ch_manifest["base_steps"] = prefs.get("base_steps", 30)
                                         ch_manifest["dialogue_mode"] = prefs["dialogue_mode"]
                                         ch_manifest["music_mode"] = prefs["music_mode"]
                                         ch_manifest["episode_mode"] = prefs["episode_mode"]
@@ -16685,6 +17697,7 @@ class FilmsLocalServer:
                                             "use_realism_lora": srp["use_realism_lora"],
                                             "realism_lora_strength": srp["realism_lora_strength"],
                                             "realism_trigger_token": srp.get("realism_trigger_token", ""),
+                                            "steps": srp.get("steps", 30),
                                         }
                                         ch_manifest["default_clip_count"] = prefs["default_clip_count"]
                                     from platodoom.watermark import normalize_watermark_config
@@ -16739,7 +17752,11 @@ class FilmsLocalServer:
                                     num_frames=int(body.get("num_frames") or 124),
                                     camera_style_id=body.get("camera_style_id"),
                                     camera_styles_bank=ch_manifest.get("camera_styles"),
-                                    render_profile=body.get("render_profile") or prefs_curr.get("sticky_render_profile"),
+                                    render_profile=body.get("render_profile") if body.get("render_profile") is not None else prefs_curr.get("sticky_render_profile"),
+                                    visual_style=body.get("visual_style"),
+                                    aspect_ratio=body.get("aspect_ratio") or prefs_curr.get("aspect_ratio"),
+                                    steps=body.get("steps"),
+                                    ref_image_size=body.get("ref_image_size"),
                                     dialogue_mode=str(body.get("dialogue_mode") or prefs_curr.get("dialogue_mode") or "non_verbal_only"),
                                     music_mode=str(body.get("music_mode") or prefs_curr.get("music_mode") or "external_bed_only"),
                                     aesthetic_vibe=body.get("aesthetic_vibe") or ch_manifest.get("aesthetics_markdown") or ch_manifest.get("aesthetic_vibe"),
@@ -17400,13 +18417,19 @@ class FilmsLocalServer:
                                 else:
                                     from platodoom.films_colab import launch_episode_on_colab
 
+                                    req_rp_launch = body.get("render_profile") or body.get("profile_id")
+                                    if body.get("steps") is not None:
+                                        if isinstance(req_rp_launch, Mapping):
+                                            req_rp_launch = {**dict(req_rp_launch), "steps": body.get("steps")}
+                                        elif isinstance(req_rp_launch, str) and req_rp_launch.strip():
+                                            req_rp_launch = {"profile_id": req_rp_launch.strip(), "steps": body.get("steps")}
                                     res = launch_episode_on_colab(
                                         owner._get_channel_store(),
                                         cid,
                                         mode=str(body.get("mode") or "open_tab"),
                                         episode_id=body.get("episode_id"),
                                         manifest=body.get("episode") or body.get("draft"),
-                                        render_profile=body.get("render_profile") or body.get("profile_id"),
+                                        render_profile=req_rp_launch,
                                         reroll_clip=int(body.get("reroll_clip") or 0),
                                         publish_first=bool(body.get("publish_first", True)),
                                         headless=bool(body.get("headless", False)),
@@ -17493,11 +18516,24 @@ class FilmsLocalServer:
                                         from platodoom.channels import resolve_render_profile
                                         from platodoom.films_colab import _align_manifest_for_target_profile
 
-                                        req_prof = resolve_render_profile(
-                                            body.get("render_profile") or body.get("profile_id"),
-                                            channel_kind=CHANNEL_KIND_REF2VA,
-                                            strict=True,
-                                        )
+                                        raw_req_rp = body.get("render_profile") or body.get("profile_id")
+                                        if isinstance(raw_req_rp, Mapping):
+                                            req_prof = resolve_render_profile(
+                                                profile_id=raw_req_rp.get("profile_id") or raw_req_rp.get("render_profile_id"),
+                                                workflow_mode=raw_req_rp.get("workflow_mode"),
+                                                use_realism_lora=raw_req_rp.get("use_realism_lora"),
+                                                realism_lora_strength=raw_req_rp.get("realism_lora_strength"),
+                                                steps=body.get("steps") if body.get("steps") is not None else raw_req_rp.get("steps"),
+                                                channel_kind=CHANNEL_KIND_REF2VA,
+                                                strict=True,
+                                            )
+                                        else:
+                                            req_prof = resolve_render_profile(
+                                                str(raw_req_rp),
+                                                steps=body.get("steps"),
+                                                channel_kind=CHANNEL_KIND_REF2VA,
+                                                strict=True,
+                                            )
                                         ep_manifest = _align_manifest_for_target_profile(ep_manifest, req_prof)
                                     enq = enqueue_studio_episode_job(store, cid, ep_manifest, source="studio")
 
@@ -17787,6 +18823,29 @@ class FilmsLocalServer:
                                 enq = enqueue_studio_swap_job(store, cid_req, manifest_obj, source="studio")
                             else:
                                 manifest_obj = body.get("episode") or body.get("draft") or body.get("manifest") or body
+                                if isinstance(manifest_obj, Mapping) and (body.get("render_profile") or body.get("profile_id")):
+                                    from platodoom.channels import CHANNEL_KIND_REF2VA, resolve_render_profile
+                                    from platodoom.films_colab import _align_manifest_for_target_profile
+
+                                    raw_req_rp = body.get("render_profile") or body.get("profile_id")
+                                    if isinstance(raw_req_rp, Mapping):
+                                        req_prof = resolve_render_profile(
+                                            profile_id=raw_req_rp.get("profile_id") or raw_req_rp.get("render_profile_id"),
+                                            workflow_mode=raw_req_rp.get("workflow_mode"),
+                                            use_realism_lora=raw_req_rp.get("use_realism_lora"),
+                                            realism_lora_strength=raw_req_rp.get("realism_lora_strength"),
+                                            steps=body.get("steps") if body.get("steps") is not None else raw_req_rp.get("steps"),
+                                            channel_kind=CHANNEL_KIND_REF2VA,
+                                            strict=True,
+                                        )
+                                    else:
+                                        req_prof = resolve_render_profile(
+                                            str(raw_req_rp),
+                                            steps=body.get("steps"),
+                                            channel_kind=CHANNEL_KIND_REF2VA,
+                                            strict=True,
+                                        )
+                                    manifest_obj = _align_manifest_for_target_profile(manifest_obj, req_prof)
                                 enq = enqueue_studio_episode_job(store, cid_req, manifest_obj, source="studio")
                             resp_payload = dict(enq)
                             resp_payload["demand"] = inspect_queues_demand(store._gcs())

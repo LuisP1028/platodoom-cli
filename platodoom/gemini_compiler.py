@@ -659,6 +659,8 @@ def compile_website_custom_scene_submission(
         num_frames=num_frames,
         camera_style_id=submission.get("camera_style_id"),
         render_profile="realism_30step",
+        visual_style="photorealistic",
+        aspect_ratio=aspect_ratio,
         dialogue_mode=dialogue_mode,
         music_mode=music_mode,
         clip_index=1,

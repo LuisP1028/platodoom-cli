@@ -71,6 +71,7 @@ from platodoom.channels import (
     normalize_voice_references,
     parse_ref2va_sections,
     resolve_aspect_ratio_dimensions,
+    resolve_effective_render_profile_for_style,
     resolve_render_profile,
     snap_clip_num_frames,
     strip_canned_soundscape_suffix,
@@ -81,6 +82,15 @@ from platodoom.channels import (
     validate_ref2va_prompt,
 )
 from platodoom.films import FilmsError, FilmsValidationError
+from platodoom.visual_styles import (
+    build_default_style_opening,
+    condition_aesthetics_markdown_for_style,
+    normalize_reference_provenance,
+    resolve_effective_clip_provenance,
+    resolve_ref_image_size,
+    resolve_visual_style,
+    translate_camera_style_for_style,
+)
 
 # ---------------------------------------------------------------------------
 # Public Constants, Prompt-Refiner System Prompt & JSON Schemas
@@ -91,14 +101,39 @@ DEFAULT_AGY_COMPILER_EFFORT: str = "high"
 FULL_COMPILE_TIMEOUT_SEC: float = 95.0
 CLIP_REROLL_TIMEOUT_SEC: float = 55.0
 
-MINIMAX_H3_REF2VA_SYSTEM_PROMPT: str = """Write the MiniMax-H3 Ref2VA fields (`summary`, `detailed_description`, `overall_soundscape`) for each clip in simple, straightforward, practical language like a shooting script. State clearly what the camera sees and what happens in chronological order.
+MINIMAX_H3_REF2VA_SYSTEM_PROMPT: str = """You are the MiniMax-H3 Ref2VA prompt author. Write all six official MiniMax-H3 Full-Reference Ref2VA sections in a single structured JSON response using positive-only plain English.
 
-For each clip, output:
-1. `summary`: State the main focus of the clip using the attached `<Subject 1..K>` tags.
-2. `detailed_description`: Start directly with `[Shot 1]`. State the Camera Style, setting, where `<Subject 1..K>` are positioned, and what happens in chronological order, applying the visual and motion style from `aesthetics.md` in plain words.
-   - Use `<Subject 1>` through `<Subject K>` for the attached visual references, and let the reference images define their appearance.
-   - Name any other people or objects from the Scenario in plain English words.
-3. `overall_soundscape`: Describe the ambient sound and diegetic sounds of the scene (never repeat spoken dialogue here).
+Core Model Physics & Positive-Only Rule:
+- MiniMax-H3 runs guidance-distilled at CFG = 1.0 with NO negative prompt branch. NEVER write negative or prohibitive wording (such as "no photorealism", "not live-action", "no realistic skin", or "without camera grain"). Describe the active visual medium positively through concrete geometry, surface materials, shading, lighting, textures, color palette, and animation cadence.
+- Use `<Subject 1>` through `<Subject K>` strictly for the attached visual references (never invent out-of-range `<Subject N>` or `<Picture N>` tags) and `<Audio 1>` through `<Audio M>` strictly for attached voice references.
+- Never place speaker IDs like `(S1)` inside `retention_analysis`.
+
+Required JSON fields per clip:
+1. `subject_definitions` (array of strings, 1 line per attached `<Subject 1..K>` and `<Audio 1..M>`):
+   - State what each `<Subject N>` denotes, its role, and which features to follow from `<Picture N>` (always cite both `<Subject N>` and `<Picture N>` on its line; never define a prop, weapon, vehicle, or style reference as a "location environment").
+   - Raw real-life photograph under a non-photorealistic style: scope `<Subject N>` strictly to identity anchors only (recognizable facial silhouette, hairstyle, build, and outfit color cues) rather than photographic skin texture or live-action lighting.
+   - Already-stylized upload matching the active target style: define `<Subject N>` as the stylized character or object from `<Picture N>`, preserving its appearance and existing stylized treatment.
+   - Style Reference (`<Picture S>`): define `<Subject S>` strictly as the visual rendering treatment of `<Picture S>` (form language, shading, texture, and color palette only), explicitly noting that its depicted cast, objects, and layout are not target scene content.
+   - Voice Reference (`<Audio j>`): define `<Audio j>` as the voice-timbre reference bound to `<Subject N> (Sx)` or the off-screen narrator `(Sx)` and its spoken language.
+2. `summary` (string):
+   - Concise English overview of the main scene focus, participating `<Subject 1..K>` / `<Audio 1..M>` labels, and active visual style (explicitly linking visual treatment to `<Subject S>` if a Style Reference is attached). Do NOT write `[reference generation]` prefixes or `r34l1sm` — the structural wrapper inserts those automatically.
+3. `retention_analysis` (array of strings, 1 line per `<Subject 1..K>` and `<Audio 1..M>`):
+   - Format every visual line strictly as: `<Subject N> (appears in [Shot 1]): <official_marker> - <concise explanation>` (list actual `[Shot k]` scopes if multi-shot; always include `- <explanation>`; never include `(Sx)` speaker IDs).
+   - Official visual markers (chosen strictly by role and provenance):
+     * `fully_preserved`: live-action photorealistic subjects/props, OR already-stylized uploads matching the active target style. NEVER use `fully_preserved` on an unstylized raw photograph when a non-photorealistic style is active.
+     * `partially_preserved`: raw photographs of people, props, or sets being transformed into the active non-photorealistic style (explain which identity/layout anchors stay and how geometry, surfaces, and lighting convert into the target medium), or live-action sets adapting perspective.
+     * `attribute_transfer`: MANDATORY for every attached Style Reference `<Subject S>` (transferring stylized rendering treatment without copying its cast/objects/layout), or transferring a specific trait onto a target.
+     * `weak_reference`: only when the operator's prompt explicitly asks for loose atmospheric or compositional inspiration.
+   - Official audio marker for every `<Audio j>`: `<Audio j>: reference - <concise explanation>` (never `fully_copy`).
+4. `style_opening` (string):
+   - 1-2 concrete positive plain-English sentences establishing the active visual style (placed on its own dedicated line immediately above `[Shot 1]`). If a Style Reference `<Subject S>` is attached, explicitly bind the video's visual rendering treatment to `<Subject S>` alongside the medium description.
+5. `detailed_description` (string):
+   - Start directly with `[Shot 1]` (no timestamp; use `[Shot N] At MM:SS.mmm, ...` only if cutting to a new shot).
+   - State camera framing/movement, setting, subject positions, and chronological action natively in the active visual medium using positive-only English. Honor the declared aspect ratio and dimensions.
+6. `overall_soundscape` (string):
+   - 1-4 sentences summarizing continuous environmental ambience and diegetic physical sounds congruent with the scene and medium (never repeat spoken `<d>` dialogue here).
+7. `non_diegetic_music` (string, optional):
+   - `"N/A"` when external bed only is active; concrete instrumentation, tempo, and mood when native music is allowed.
 """
 
 REF2VA_PROMPT_REFINER_SYSTEM_PROMPT: str = MINIMAX_H3_REF2VA_SYSTEM_PROMPT
@@ -108,13 +143,26 @@ _CLIP_ITEM_SCHEMA: Dict[str, Any] = {
     "properties": {
         "clip_index": {"type": "integer", "minimum": 1, "maximum": MAX_EPISODE_CLIPS},
         "num_frames": {"type": "integer", "enum": [56, 73, 90, 107, 124]},
+        "subject_definitions": {
+            "type": "array",
+            "items": {"type": "string"},
+        },
         "summary": {"type": "string"},
+        "retention_analysis": {
+            "type": "array",
+            "items": {"type": "string"},
+        },
+        "style_opening": {"type": "string"},
         "detailed_description": {"type": "string"},
         "overall_soundscape": {"type": "string"},
+        "non_diegetic_music": {"type": "string"},
     },
     "required": [
         "clip_index",
+        "subject_definitions",
         "summary",
+        "retention_analysis",
+        "style_opening",
         "detailed_description",
         "overall_soundscape",
     ],
@@ -484,6 +532,21 @@ def _invoke_headless_agy(
 # ---------------------------------------------------------------------------
 # Prompt Builders (Grounded in Locked `knightcore` Visual Bible)
 # ---------------------------------------------------------------------------
+def _copy_provenance_fields(src: Mapping[str, Any], dst: Dict[str, Any]) -> None:
+    prov, slbl = normalize_reference_provenance(
+        src.get("provenance"),
+        already_stylized=src.get("already_stylized"),
+        style_label=src.get("style_label"),
+    )
+    dst["provenance"] = prov
+    dst["already_stylized"] = prov == "stylized"
+    dst["style_label"] = slbl
+    if src.get("provenance_override"):
+        dst["provenance_override"] = str(src.get("provenance_override")).strip().lower()
+    if src.get("keep_as_is") is not None:
+        dst["keep_as_is"] = bool(src.get("keep_as_is"))
+
+
 def _normalize_subject_inputs(raw_subjects: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     for idx, item in enumerate(raw_subjects or [], start=1):
@@ -510,10 +573,49 @@ def _normalize_subject_inputs(raw_subjects: Sequence[Mapping[str, Any]]) -> List
             "category": "people",
             "kind": "person",
         }
+        _copy_provenance_fields(item, entry)
         lp = str(item.get("local_path") or "").strip()
         if lp:
             entry["local_path"] = lp
         out.append(entry)
+    return out
+
+
+def _normalize_style_inputs(raw_styles: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    """Normalizes Style Reference images (`refs/styles/`) for Ref2VA `<Subject S>` (`attribute_transfer`)."""
+    out: List[Dict[str, Any]] = []
+    for idx, item in enumerate(raw_styles or [], start=1):
+        if not isinstance(item, Mapping):
+            continue
+        if "selected" in item and not bool(item.get("selected")):
+            continue
+        coords = _extract_canonical_ref_coords(
+            item,
+            default_gcs_prefix="refs/styles",
+            default_drive_rel_prefix="PLATODOOM_FILMS_REFS/styles",
+        )
+        if not coords["id"] and not coords["name"]:
+            continue
+        fname = coords["name"] or f"style_{idx}.png"
+        style_id = str(item.get("style_id") or f"style_{idx}").strip()
+        entry_st: Dict[str, Any] = {
+            "style_id": style_id,
+            "label": str(item.get("label") or f"Style {idx}").strip(),
+            "id": coords["id"],
+            "name": fname,
+            "object_path": coords["object_path"],
+            "gcs_uri": coords["gcs_uri"],
+            "generation": coords["generation"],
+            "drive_file_id": coords["drive_file_id"],
+            "drive_name": fname,
+            "drive_rel_path": coords["drive_rel_path"],
+            "size_bytes": int(item.get("size_bytes") or 0),
+            "category": "styles",
+            "kind": "style",
+        }
+        if "selected" in item:
+            entry_st["selected"] = bool(item.get("selected"))
+        out.append(entry_st)
     return out
 
 
@@ -621,6 +723,7 @@ def _normalize_item_inputs(raw_items: Sequence[Mapping[str, Any]]) -> List[Dict[
             "size_bytes": int(item.get("size_bytes") or 0),
             "category": "assets",
         }
+        _copy_provenance_fields(item, entry_i)
         if "selected" in item:
             entry_i["selected"] = bool(item.get("selected"))
         out.append(entry_i)
@@ -879,15 +982,17 @@ def _preassign_clip_references(
     subjects: Sequence[Mapping[str, Any]],
     items: Sequence[Mapping[str, Any]],
     sets: Sequence[Mapping[str, Any]],
+    styles: Sequence[Mapping[str, Any]] = (),
 ) -> List[List[Dict[str, Any]]]:
     """
     Deterministically assigns compacted `<Picture 1..K>` / `<Subject 1..K>` references for each clip
-    preserving ALL operator-selected references (`person` -> `weapon`/`prop`/`vehicle` -> `set`),
-    failing fast if a clip would exceed MiniMax-H3's 9-reference ceiling (`MAX_REFS_PER_CLIP`).
+    preserving ALL operator-selected references (`person` -> `weapon`/`prop`/`vehicle` -> `set` -> `style`),
+    failing fast if a clip would exceed MiniMax-H3's 9-visual ceiling (`MAX_REFS_PER_CLIP`).
     """
     plan: List[List[Dict[str, Any]]] = []
     subj_list = [dict(s) for s in (subjects or [])]
     set_list = [dict(st) for st in (sets or [])]
+    style_list = [dict(sty) for sty in (styles or [])]
     for idx in range(1, int(clip_count) + 1):
         sd = clip_seeds[idx - 1] if (clip_seeds and idx - 1 < len(clip_seeds)) else None
         seed_text = str(sd.get("text") or "") if isinstance(sd, Mapping) else str(premise or "")
@@ -896,37 +1001,42 @@ def _preassign_clip_references(
         chosen_subjs: List[Dict[str, Any]] = [dict(s) for s in subj_list]
         bound_items = _resolve_seed_bound_items(seed=sd, premise_text=combined_text, available_items=items)
         chosen_sets: List[Dict[str, Any]] = [dict(st) for st in set_list]
+        chosen_styles: List[Dict[str, Any]] = [dict(sty) for sty in style_list]
 
         clip_refs: List[Dict[str, Any]] = []
         slot = 1
         for s in chosen_subjs:
-            clip_refs.append(
-                {
-                    "picture_slot": slot,
-                    "kind": "person",
-                    "label": s["label"],
-                    "drive_file_id": s["drive_file_id"],
-                    "drive_name": s["drive_name"],
-                    "category": "people",
-                    "drive_rel_path": s["drive_rel_path"],
-                }
-            )
+            entry_s: Dict[str, Any] = {
+                "picture_slot": slot,
+                "kind": "person",
+                "label": s["label"],
+                "drive_file_id": s["drive_file_id"],
+                "drive_name": s["drive_name"],
+                "object_path": s.get("object_path") or "",
+                "gcs_uri": s.get("gcs_uri") or "",
+                "category": "people",
+                "drive_rel_path": s["drive_rel_path"],
+            }
+            _copy_provenance_fields(s, entry_s)
+            clip_refs.append(entry_s)
             slot += 1
         for it in bound_items:
-            clip_refs.append(
-                {
-                    "picture_slot": slot,
-                    "kind": it["kind"],
-                    "label": it.get("label") or it["asset_label"],
-                    "asset_label": it["asset_label"],
-                    "asset_subfolder": it["asset_subfolder"],
-                    "item_id": it["item_id"],
-                    "drive_file_id": it["drive_file_id"],
-                    "drive_name": it["drive_name"],
-                    "category": "assets",
-                    "drive_rel_path": it["drive_rel_path"],
-                }
-            )
+            entry_it: Dict[str, Any] = {
+                "picture_slot": slot,
+                "kind": it["kind"],
+                "label": it.get("label") or it["asset_label"],
+                "asset_label": it["asset_label"],
+                "asset_subfolder": it["asset_subfolder"],
+                "item_id": it["item_id"],
+                "drive_file_id": it["drive_file_id"],
+                "drive_name": it["drive_name"],
+                "object_path": it.get("object_path") or "",
+                "gcs_uri": it.get("gcs_uri") or "",
+                "category": "assets",
+                "drive_rel_path": it["drive_rel_path"],
+            }
+            _copy_provenance_fields(it, entry_it)
+            clip_refs.append(entry_it)
             slot += 1
         for st in chosen_sets:
             clip_refs.append(
@@ -937,8 +1047,26 @@ def _preassign_clip_references(
                     "set_id": st["set_id"],
                     "drive_file_id": st["drive_file_id"],
                     "drive_name": st["drive_name"],
+                    "object_path": st.get("object_path") or "",
+                    "gcs_uri": st.get("gcs_uri") or "",
                     "category": "sets",
                     "drive_rel_path": st["drive_rel_path"],
+                }
+            )
+            slot += 1
+        for sty in chosen_styles:
+            clip_refs.append(
+                {
+                    "picture_slot": slot,
+                    "kind": "style",
+                    "label": sty.get("label") or sty["style_id"],
+                    "style_id": sty["style_id"],
+                    "drive_file_id": sty["drive_file_id"],
+                    "drive_name": sty["drive_name"],
+                    "object_path": sty.get("object_path") or "",
+                    "gcs_uri": sty.get("gcs_uri") or "",
+                    "category": "styles",
+                    "drive_rel_path": sty["drive_rel_path"],
                 }
             )
             slot += 1
@@ -946,9 +1074,9 @@ def _preassign_clip_references(
             raise FilmsValidationError(
                 "CLIP_LIMIT_EXCEEDED",
                 (
-                    f"Clip {idx} has {len(clip_refs)} selected references "
-                    f"({len(chosen_subjs)} people, {len(bound_items)} assets, {len(chosen_sets)} sets), "
-                    f"exceeding MiniMax-H3's ceiling of {MAX_REFS_PER_CLIP}. "
+                    f"Clip {idx} has {len(clip_refs)} selected visual references "
+                    f"({len(chosen_subjs)} people, {len(bound_items)} assets, {len(chosen_sets)} sets, {len(chosen_styles)} styles; "
+                    f"Style Reference images count toward MiniMax-H3's {MAX_REFS_PER_CLIP}-visual ceiling). "
                     f"Deselect {len(clip_refs) - MAX_REFS_PER_CLIP} reference(s) and try again."
                 ),
                 status_code=400,
@@ -957,15 +1085,64 @@ def _preassign_clip_references(
     return plan
 
 
-def _format_ref_slot_for_llm(slot: int, r: Mapping[str, Any]) -> str:
-    """Formats a reference slot for the LLM by category only (never exposing local file paths)."""
-    kind = str(r.get("kind") or "person").strip().lower()
-    if kind in ("weapon", "prop", "vehicle"):
-        albl = str(r.get("asset_label") or r.get("label") or kind).strip()
-        return f"    - <Subject {slot}> (bound to <Picture {slot}>): {kind} ({albl})"
-    if kind == "set":
-        return f"    - <Subject {slot}> (bound to <Picture {slot}>): set (location environment)"
-    return f"    - <Subject {slot}> (bound to <Picture {slot}>): person"
+def _format_ref_slot_for_llm(
+    slot: int,
+    r: Mapping[str, Any],
+    *,
+    visual_style: Optional[Mapping[str, Any]] = None,
+) -> str:
+    """Formats a reference slot for the LLM with role & provenance guidance (never exposing local file paths)."""
+    raw_k = str(r.get("kind") or "").strip().lower()
+    raw_cat = str(r.get("category") or "").strip().lower()
+    obj_path = str(r.get("object_path") or r.get("drive_rel_path") or "").strip().lower()
+    if raw_k == "style" or raw_cat == "styles" or "/styles/" in obj_path or obj_path.startswith("refs/styles/"):
+        return (
+            f"    - <Subject {slot}> (bound to <Picture {slot}>): STYLE REFERENCE ONLY "
+            f"(use `attribute_transfer` to apply its visual rendering style, shading, texture, and color palette "
+            f"onto the video; do NOT copy its depicted cast, objects, or scene layout)"
+        )
+
+    is_stylized = bool(isinstance(visual_style, Mapping) and visual_style.get("is_stylized"))
+    prov_info = resolve_effective_clip_provenance(r, visual_style)
+
+    if raw_k in ("weapon", "prop", "vehicle"):
+        albl = str(r.get("asset_label") or r.get("label") or raw_k).strip()
+        if not is_stylized:
+            return f"    - <Subject {slot}> (bound to <Picture {slot}>): {raw_k} ({albl})"
+        if prov_info["provenance"] == "stylized":
+            return (
+                f"    - <Subject {slot}> (bound to <Picture {slot}>): {raw_k} ({albl}) "
+                f"[ALREADY STYLIZED matching target style -> eligible for `fully_preserved`, preserve appearance and existing stylized look]"
+            )
+        return (
+            f"    - <Subject {slot}> (bound to <Picture {slot}>): {raw_k} ({albl}) "
+            f"[RAW REAL-LIFE PHOTOGRAPH -> scope subject_definitions to recognizable silhouette/proportions/colors and use `partially_preserved` to transform surfaces and shading into the active target style]"
+        )
+
+    if raw_k == "set":
+        if not is_stylized:
+            return f"    - <Subject {slot}> (bound to <Picture {slot}>): set (location environment)"
+        if prov_info["provenance"] == "stylized":
+            return (
+                f"    - <Subject {slot}> (bound to <Picture {slot}>): set (location environment) "
+                f"[ALREADY STYLIZED matching target style -> eligible for `fully_preserved`]"
+            )
+        return (
+            f"    - <Subject {slot}> (bound to <Picture {slot}>): set "
+            f"[RAW PHOTOGRAPH ENVIRONMENT -> retain spatial layout via `partially_preserved` while rendering all geometry, surfaces, and lighting in the active target style]"
+        )
+
+    if not is_stylized:
+        return f"    - <Subject {slot}> (bound to <Picture {slot}>): person"
+    if prov_info["provenance"] == "stylized":
+        return (
+            f"    - <Subject {slot}> (bound to <Picture {slot}>): person "
+            f"[ALREADY STYLIZED matching target style -> eligible for `fully_preserved`, keep appearance and existing stylized look]"
+        )
+    return (
+        f"    - <Subject {slot}> (bound to <Picture {slot}>): person "
+        f"[RAW REAL-LIFE PHOTOGRAPH -> scope subject_definitions to identity anchors only (face silhouette, hairstyle, build, outfit colors) and use `partially_preserved` to transform skin, clothing surfaces, and lighting into the active target style]"
+    )
 
 
 def _format_voice_slot_for_llm(v: Mapping[str, Any]) -> str:
@@ -1058,6 +1235,37 @@ def _adapt_scenario_for_attached_refs(
     return text
 
 
+def _format_active_visual_style_block(
+    visual_style: Optional[Mapping[str, Any]],
+    *,
+    style_ref_slots: Sequence[int] = (),
+) -> str:
+    eff = resolve_visual_style(
+        episode_style=visual_style,
+        has_style_reference=bool(style_ref_slots),
+        style_ref_slots=style_ref_slots,
+    )
+    if not eff.get("is_stylized"):
+        return (
+            "ACTIVE VISUAL STYLE: Photorealistic live-action default "
+            "(render natively with authentic real-world lighting, textures, and camera behavior)."
+        )
+    slots_note = ""
+    if style_ref_slots:
+        stags = ", ".join(f"<Subject {int(s)}>" for s in style_ref_slots)
+        slots_note = (
+            f"\n- Style Reference Binding: Bind the video's overall visual rendering treatment to {stags} "
+            f"via `attribute_transfer` (never copy its depicted cast, objects, or layout)."
+        )
+    return (
+        f"ACTIVE VISUAL STYLE ({eff.get('label') or 'Stylized'}):\n"
+        f"- Target Visual Medium (Positive-Only): {eff.get('prompt') or eff.get('label')}\n"
+        f"- Every visual surface, character model, prop, environment, lighting model, and motion cadence "
+        f"must be described natively in this visual medium using concrete positive descriptors."
+        f"{slots_note}"
+    )
+
+
 def _build_episode_compiler_prompt(
     *,
     channel_manifest: Mapping[str, Any],
@@ -1066,8 +1274,11 @@ def _build_episode_compiler_prompt(
     subjects: Sequence[Mapping[str, Any]],
     sets: Sequence[Mapping[str, Any]],
     items: Sequence[Mapping[str, Any]] = (),
+    styles: Sequence[Mapping[str, Any]] = (),
     voices: Sequence[Mapping[str, Any]] = (),
     render_profile: Mapping[str, Any],
+    visual_style: Optional[Mapping[str, Any]] = None,
+    aspect_ratio: Optional[str] = None,
     craft_context_note: Optional[str] = None,
     clip_seeds: Optional[Sequence[Mapping[str, Any]]] = None,
     clip_camera_styles: Optional[Sequence[Mapping[str, Any]]] = None,
@@ -1078,8 +1289,31 @@ def _build_episode_compiler_prompt(
     include_system_prompt: bool = True,
 ) -> str:
     cid = str(channel_manifest.get("channel_id") or KNIGHTCORE_CHANNEL_ID)
-    aesthetics_md = load_channel_aesthetics_markdown(cid, channel_manifest=channel_manifest)
+    raw_aesthetics_md = load_channel_aesthetics_markdown(cid, channel_manifest=channel_manifest)
     dialogue_mode, music_mode, episode_mode = _extract_channel_toggles(channel_manifest)
+
+    plan_style_slots: List[int] = []
+    for c_refs in (clip_refs_plan or ()):
+        for r_i, ref in enumerate(c_refs or (), start=1):
+            if str(ref.get("kind") or "").lower() == "style":
+                slot = int(ref.get("picture_slot") or r_i)
+                if slot not in plan_style_slots:
+                    plan_style_slots.append(slot)
+    eff_visual_style = resolve_visual_style(
+        episode_style=visual_style,
+        channel_default_style=channel_manifest.get("default_visual_style"),
+        has_style_reference=bool(styles or plan_style_slots),
+        style_ref_slots=plan_style_slots,
+    )
+    aesthetics_md = condition_aesthetics_markdown_for_style(raw_aesthetics_md, eff_visual_style)
+    ar_info = resolve_aspect_ratio_dimensions(
+        aspect_ratio or channel_manifest.get("aspect_ratio") or DEFAULT_ASPECT_RATIO,
+        render_profile=render_profile,
+        strict=False,
+    )
+    frame_w = int(ar_info["width"])
+    frame_h = int(ar_info["height"])
+    eff_ar = str(ar_info["aspect_ratio"])
 
     planned_voice_items: List[Mapping[str, Any]] = []
     for cv in (clip_voices_plan or ()):
@@ -1119,11 +1353,12 @@ def _build_episode_compiler_prompt(
         scenario_text = _adapt_scenario_for_attached_refs(raw_scenario, c_refs, c_voices) if (c_refs or c_voices) else raw_scenario
 
         cs = clip_camera_styles[idx - 1] if (clip_camera_styles and idx - 1 < len(clip_camera_styles)) else None
-        cam_text = (
+        raw_cam_text = (
             str(cs.get("text") or "").strip()
             if isinstance(cs, Mapping) and str(cs.get("text") or "").strip()
             else ""
         )
+        cam_text = translate_camera_style_for_style(raw_cam_text, eff_visual_style) if raw_cam_text else ""
         target_f = (
             int(clip_frame_targets[idx - 1])
             if (clip_frame_targets and idx - 1 < len(clip_frame_targets))
@@ -1131,14 +1366,14 @@ def _build_episode_compiler_prompt(
         )
         target_dur = clip_duration_for_frames(target_f)
 
-        lines = [f"Clip {idx} ({target_f}f / {target_dur:.2f}s @ {CLIP_FPS}fps, {CLIP_WIDTH}x{CLIP_HEIGHT} 16:9):"]
+        lines = [f"Clip {idx} ({target_f}f / {target_dur:.2f}s @ {CLIP_FPS}fps, {frame_w}x{frame_h} {eff_ar}):"]
         lines.append(f"- Scenario: {scenario_text}")
         if cam_text:
-            lines.append(f"- Camera Style: {cam_text}")
+            lines.append(f"- Camera Framing: {cam_text}")
         if c_refs:
             lines.append("- Attached References:")
             for r_i, ref in enumerate(c_refs, start=1):
-                lines.append(_format_ref_slot_for_llm(int(ref.get("picture_slot") or r_i), ref))
+                lines.append(_format_ref_slot_for_llm(int(ref.get("picture_slot") or r_i), ref, visual_style=eff_visual_style))
         if c_voices:
             lines.append("- Attached Voice References:")
             for v in c_voices:
@@ -1150,30 +1385,41 @@ def _build_episode_compiler_prompt(
         ref_lines: List[str] = []
         slot_cursor = 1
         for s in subjects:
-            ref_lines.append(_format_ref_slot_for_llm(slot_cursor, s))
+            ref_lines.append(_format_ref_slot_for_llm(slot_cursor, s, visual_style=eff_visual_style))
             slot_cursor += 1
         for it in items:
             if it.get("selected") is True:
-                ref_lines.append(_format_ref_slot_for_llm(slot_cursor, it))
+                ref_lines.append(_format_ref_slot_for_llm(slot_cursor, it, visual_style=eff_visual_style))
                 slot_cursor += 1
         for st in sets:
-            ref_lines.append(_format_ref_slot_for_llm(slot_cursor, st))
+            ref_lines.append(_format_ref_slot_for_llm(slot_cursor, st, visual_style=eff_visual_style))
+            slot_cursor += 1
+        for sty in styles:
+            ref_lines.append(_format_ref_slot_for_llm(slot_cursor, sty, visual_style=eff_visual_style))
             slot_cursor += 1
         if ref_lines:
             global_refs_section = "\nAttached References:\n" + "\n".join(ref_lines) + "\n"
 
     sys_prefix = f"{MINIMAX_H3_REF2VA_SYSTEM_PROMPT.strip()}\n\n" if include_system_prompt else ""
     dialogue_block = f"{dialogue_line.strip()}\n\n" if dialogue_line.strip() else ""
+    style_block = _format_active_visual_style_block(eff_visual_style, style_ref_slots=plan_style_slots)
+    music_rule = (
+        "Native in-scene music allowed if requested (`non_diegetic_music`)."
+        if music_mode == "native_music_allowed"
+        else "External bed only (`non_diegetic_music` must be `N/A`)."
+    )
     clips_section = "\n\n".join(clip_blocks)
 
-    return f"""{sys_prefix}{dialogue_block}Channel: `{cid}` (Mode: {episode_mode})
+    return f"""{sys_prefix}{dialogue_block}Channel: `{cid}` (Mode: {episode_mode}, Frame: {frame_w}x{frame_h} {eff_ar}, Music: {music_rule})
+
+{style_block}
 
 Channel Aesthetics (channels/{cid}/aesthetics.md):
 {aesthetics_md}
 
 {clips_section}
 {global_refs_section}
-Return ONLY valid JSON matching the schema with `{clip_count}` items in `clips` (`clip_index`, `num_frames`, `summary`, `detailed_description`, `overall_soundscape`).
+Return ONLY valid JSON matching the schema with `{clip_count}` items in `clips` (`clip_index`, `num_frames`, `subject_definitions`, `summary`, `retention_analysis`, `style_opening`, `detailed_description`, `overall_soundscape`, optional `non_diegetic_music`).
 """
 
 
@@ -1186,14 +1432,16 @@ def _build_reroll_compiler_prompt(
     subjects: Sequence[Mapping[str, Any]],
     sets: Sequence[Mapping[str, Any]],
     items: Sequence[Mapping[str, Any]] = (),
+    styles: Sequence[Mapping[str, Any]] = (),
     voices: Sequence[Mapping[str, Any]] = (),
     render_profile: Mapping[str, Any],
+    visual_style: Optional[Mapping[str, Any]] = None,
     craft_context_note: Optional[str] = None,
     clip_camera_style: Optional[Mapping[str, Any]] = None,
     include_system_prompt: bool = True,
 ) -> str:
     cid = str(channel_manifest.get("channel_id") or draft.get("channel_id") or KNIGHTCORE_CHANNEL_ID)
-    aesthetics_md = load_channel_aesthetics_markdown(cid, channel_manifest=channel_manifest)
+    raw_aesthetics_md = load_channel_aesthetics_markdown(cid, channel_manifest=channel_manifest)
     dialogue_mode, music_mode, episode_mode = _extract_channel_toggles(channel_manifest, draft)
 
     target_prev = None
@@ -1210,22 +1458,47 @@ def _build_reroll_compiler_prompt(
             visual_references=prev_refs,
         )
 
+    reroll_style_slots = [
+        int(ref.get("picture_slot") or r_i)
+        for r_i, ref in enumerate(prev_refs, start=1)
+        if str(ref.get("kind") or "").lower() == "style"
+    ]
+    eff_visual_style = resolve_visual_style(
+        episode_style=visual_style if visual_style is not None else draft.get("visual_style"),
+        channel_default_style=channel_manifest.get("default_visual_style"),
+        has_style_reference=bool(reroll_style_slots or styles),
+        style_ref_slots=reroll_style_slots,
+    )
+    aesthetics_md = condition_aesthetics_markdown_for_style(raw_aesthetics_md, eff_visual_style)
+    draft_vs = draft.get("video_spec") if isinstance(draft.get("video_spec"), Mapping) else {}
+    ar_info = resolve_aspect_ratio_dimensions(
+        draft_vs.get("aspect_ratio") or draft.get("aspect_ratio") or channel_manifest.get("aspect_ratio") or DEFAULT_ASPECT_RATIO,
+        render_profile=render_profile,
+        strict=False,
+    )
+    frame_w = int(draft_vs.get("width") or ar_info["width"])
+    frame_h = int(draft_vs.get("height") or ar_info["height"])
+    eff_ar = str(ar_info["aspect_ratio"])
+
     ref_lines: List[str] = []
     if prev_refs:
         for r_i, ref in enumerate(prev_refs, start=1):
             slot = int(ref.get("picture_slot") or r_i)
-            ref_lines.append(_format_ref_slot_for_llm(slot, ref))
+            ref_lines.append(_format_ref_slot_for_llm(slot, ref, visual_style=eff_visual_style))
     else:
         slot_cursor = 1
         for s in subjects:
-            ref_lines.append(_format_ref_slot_for_llm(slot_cursor, s))
+            ref_lines.append(_format_ref_slot_for_llm(slot_cursor, s, visual_style=eff_visual_style))
             slot_cursor += 1
         for it in items:
             if it.get("selected") is True:
-                ref_lines.append(_format_ref_slot_for_llm(slot_cursor, it))
+                ref_lines.append(_format_ref_slot_for_llm(slot_cursor, it, visual_style=eff_visual_style))
                 slot_cursor += 1
         for st in sets:
-            ref_lines.append(_format_ref_slot_for_llm(slot_cursor, st))
+            ref_lines.append(_format_ref_slot_for_llm(slot_cursor, st, visual_style=eff_visual_style))
+            slot_cursor += 1
+        for sty in styles:
+            ref_lines.append(_format_ref_slot_for_llm(slot_cursor, sty, visual_style=eff_visual_style))
             slot_cursor += 1
 
     voice_block = ""
@@ -1243,13 +1516,15 @@ def _build_reroll_compiler_prompt(
     else:
         dialogue_line = ""
 
-    cam_line = (
-        f"- Camera Style: {clip_camera_style.get('text', '')}\n"
-        if isinstance(clip_camera_style, Mapping) and str(clip_camera_style.get("text") or "").strip()
+    raw_cam = (
+        str(clip_camera_style.get("text") or "").strip()
+        if isinstance(clip_camera_style, Mapping)
         else ""
     )
+    translated_cam = translate_camera_style_for_style(raw_cam, eff_visual_style) if raw_cam else ""
+    cam_line = f"- Camera Framing: {translated_cam}\n" if translated_cam else ""
     prev_frames = int((target_prev or {}).get("num_frames") or FAST_MONTAGE_NUM_FRAMES[0])
-    raw_scenario = str(draft.get("premise") or "(active channel scenario)")
+    raw_scenario = str((target_prev or {}).get("situation") or draft.get("premise") or "(active channel scenario)")
     scenario_text = (
         _adapt_scenario_for_attached_refs(raw_scenario, prev_refs, prev_voices)
         if (prev_refs or prev_voices)
@@ -1257,19 +1532,27 @@ def _build_reroll_compiler_prompt(
     )
     sys_prefix = f"{MINIMAX_H3_REF2VA_SYSTEM_PROMPT.strip()}\n\n" if include_system_prompt else ""
     dialogue_block = f"{dialogue_line.strip()}\n\n" if dialogue_line.strip() else ""
+    style_block = _format_active_visual_style_block(eff_visual_style, style_ref_slots=reroll_style_slots)
+    music_rule = (
+        "Native in-scene music allowed if requested."
+        if music_mode == "native_music_allowed"
+        else "External bed only (`non_diegetic_music` must be `N/A`)."
+    )
 
-    return f"""{sys_prefix}{dialogue_block}Re-rolling Clip {target_clip_index} of `{cid}` (Mode: {episode_mode}).
+    return f"""{sys_prefix}{dialogue_block}Re-rolling Clip {target_clip_index} of `{cid}` (Mode: {episode_mode}, Frame: {frame_w}x{frame_h} {eff_ar}, Music: {music_rule}).
+
+{style_block}
 
 Channel Aesthetics (channels/{cid}/aesthetics.md):
 {aesthetics_md}
 
-Clip {target_clip_index} ({prev_frames}f / {clip_duration_for_frames(prev_frames):.2f}s @ {CLIP_FPS}fps):
+Clip {target_clip_index} ({prev_frames}f / {clip_duration_for_frames(prev_frames):.2f}s @ {CLIP_FPS}fps, {frame_w}x{frame_h} {eff_ar}):
 - Scenario / Premise: {scenario_text}
-{cam_line}- Direction: {instruction or 'Write fresh `summary`, `detailed_description` (starting directly with `[Shot 1]`), and `overall_soundscape` in plain script language matching the Camera Style and aesthetics.md.'}
+{cam_line}- Direction: {instruction or 'Write fresh `subject_definitions`, `summary`, `retention_analysis`, `style_opening`, `detailed_description` (starting directly with `[Shot 1]`), and `overall_soundscape` matching the active visual style, camera framing, and aesthetics.'}
 - Attached References:
 {chr(10).join(ref_lines)}{voice_block}
 
-Return ONLY valid JSON matching the single-clip re-roll schema with `clip.clip_index = {target_clip_index}`, `clip.num_frames`, `clip.summary`, `clip.detailed_description`, and `clip.overall_soundscape`.
+Return ONLY valid JSON matching the single-clip re-roll schema with `clip.clip_index = {target_clip_index}`, `clip.num_frames`, `clip.subject_definitions`, `clip.summary`, `clip.retention_analysis`, `clip.style_opening`, `clip.detailed_description`, and `clip.overall_soundscape`.
 """
 
 
@@ -1297,12 +1580,13 @@ def _assign_clip_references(
     subjects: Sequence[Mapping[str, Any]],
     sets: Sequence[Mapping[str, Any]],
     items: Sequence[Mapping[str, Any]] = (),
+    styles: Sequence[Mapping[str, Any]] = (),
     clip_seed: Optional[Mapping[str, Any]] = None,
     premise_text: str = "",
 ) -> List[Dict[str, Any]]:
     """
     Compacts a clip's references strictly to the `1..K` (`1 <= K <= 9`) entities participating
-    in that clip in deterministic order: `person` -> `weapon`/`prop`/`vehicle` -> `set` (`0` ghost refs).
+    in that clip in deterministic order: `person` -> `weapon`/`prop`/`vehicle` -> `set` -> `style` (`0` ghost refs).
     """
     # If explicit structured `references` were already provided (e.g. Verbatim mode), preserve & validate them
     if isinstance(raw_clip.get("references"), list) and raw_clip["references"]:
@@ -1323,6 +1607,7 @@ def _assign_clip_references(
         [("person", s) for s in subjects]
         + [(str(it.get("kind") or "prop"), it) for it in items]
         + [("set", st) for st in sets]
+        + [("style", sty) for sty in styles]
     )
 
     subj_by_label = {str(s["label"]).lower(): s for s in subjects}
@@ -1442,37 +1727,41 @@ def _assign_clip_references(
         if not chosen_sets and not has_explicit_set_ids:
             chosen_sets = list(sets)
 
-    # Build compacted contiguous 1..K references: person -> weapon/prop/vehicle -> set (0 ghost refs)
+    # Build compacted contiguous 1..K references: person -> weapon/prop/vehicle -> set -> style (0 ghost refs)
     refs_out: List[Dict[str, Any]] = []
     slot = 1
     for s in chosen_subjects:
-        refs_out.append(
-            {
-                "picture_slot": slot,
-                "kind": "person",
-                "label": s["label"],
-                "drive_file_id": s["drive_file_id"],
-                "drive_name": s["drive_name"],
-                "category": "people",
-                "drive_rel_path": s["drive_rel_path"],
-            }
-        )
+        entry_s: Dict[str, Any] = {
+            "picture_slot": slot,
+            "kind": "person",
+            "label": s["label"],
+            "drive_file_id": s["drive_file_id"],
+            "drive_name": s["drive_name"],
+            "object_path": s.get("object_path") or "",
+            "gcs_uri": s.get("gcs_uri") or "",
+            "category": "people",
+            "drive_rel_path": s["drive_rel_path"],
+        }
+        _copy_provenance_fields(s, entry_s)
+        refs_out.append(entry_s)
         slot += 1
     for it in chosen_items:
-        refs_out.append(
-            {
-                "picture_slot": slot,
-                "kind": it["kind"],
-                "label": it.get("label") or it["asset_label"],
-                "asset_label": it["asset_label"],
-                "asset_subfolder": it["asset_subfolder"],
-                "item_id": it["item_id"],
-                "drive_file_id": it["drive_file_id"],
-                "drive_name": it["drive_name"],
-                "category": "assets",
-                "drive_rel_path": it["drive_rel_path"],
-            }
-        )
+        entry_it: Dict[str, Any] = {
+            "picture_slot": slot,
+            "kind": it["kind"],
+            "label": it.get("label") or it["asset_label"],
+            "asset_label": it["asset_label"],
+            "asset_subfolder": it["asset_subfolder"],
+            "item_id": it["item_id"],
+            "drive_file_id": it["drive_file_id"],
+            "drive_name": it["drive_name"],
+            "object_path": it.get("object_path") or "",
+            "gcs_uri": it.get("gcs_uri") or "",
+            "category": "assets",
+            "drive_rel_path": it["drive_rel_path"],
+        }
+        _copy_provenance_fields(it, entry_it)
+        refs_out.append(entry_it)
         slot += 1
     for st in chosen_sets:
         refs_out.append(
@@ -1483,8 +1772,26 @@ def _assign_clip_references(
                 "set_id": st["set_id"],
                 "drive_file_id": st["drive_file_id"],
                 "drive_name": st["drive_name"],
+                "object_path": st.get("object_path") or "",
+                "gcs_uri": st.get("gcs_uri") or "",
                 "category": "sets",
                 "drive_rel_path": st["drive_rel_path"],
+            }
+        )
+        slot += 1
+    for sty in styles:
+        refs_out.append(
+            {
+                "picture_slot": slot,
+                "kind": "style",
+                "label": sty.get("label") or sty.get("style_id") or f"Style {slot}",
+                "style_id": sty.get("style_id") or f"style_{slot}",
+                "drive_file_id": sty["drive_file_id"],
+                "drive_name": sty["drive_name"],
+                "object_path": sty.get("object_path") or "",
+                "gcs_uri": sty.get("gcs_uri") or "",
+                "category": "styles",
+                "drive_rel_path": sty["drive_rel_path"],
             }
         )
         slot += 1
@@ -1492,7 +1799,8 @@ def _assign_clip_references(
     if len(refs_out) > MAX_REFS_PER_CLIP:
         raise FilmsValidationError(
             "CLIP_LIMIT_EXCEEDED",
-            f"Clip {clip_index} resolved to {len(refs_out)} references, exceeding MiniMax-H3's ceiling of {MAX_REFS_PER_CLIP}.",
+            f"Clip {clip_index} resolved to {len(refs_out)} visual references (including Style Reference images), "
+            f"exceeding MiniMax-H3's ceiling of {MAX_REFS_PER_CLIP}.",
         )
     return refs_out
 
@@ -1504,10 +1812,11 @@ def _remap_episode_slots_to_clip_slots(
     subjects: Sequence[Mapping[str, Any]],
     items: Sequence[Mapping[str, Any]],
     sets: Sequence[Mapping[str, Any]],
+    styles: Sequence[Mapping[str, Any]] = (),
     target_tag: Optional[str] = None,
 ) -> str:
     """
-    Remaps episode-level `<Picture N>` / `<Subject N>` slots (from `subjects + items + sets`)
+    Remaps episode-level `<Picture N>` / `<Subject N>` slots (from `subjects + items + sets + styles`)
     to compacted clip-level `1..K` slots in a single pass so zero ghost slots or stale indices remain.
     When `target_tag="Picture"`, rewrites both `<Subject N>` and `<Picture N>` directly to `<Picture {slot}>`.
     """
@@ -1531,6 +1840,9 @@ def _remap_episode_slots_to_clip_slots(
         ep_idx += 1
     for st in sets:
         episode_slots[("set", str(st.get("drive_file_id") or "").lower(), str(st.get("drive_name") or "").lower())] = ep_idx
+        ep_idx += 1
+    for sty in styles:
+        episode_slots[("style", str(sty.get("drive_file_id") or "").lower(), str(sty.get("drive_name") or "").lower())] = ep_idx
         ep_idx += 1
 
     ep_to_clip: Dict[int, int] = {}
@@ -1678,27 +1990,46 @@ def _build_clip_ref2va_prompt(
     subjects: Sequence[Mapping[str, Any]],
     items: Sequence[Mapping[str, Any]],
     sets: Sequence[Mapping[str, Any]],
+    styles: Sequence[Mapping[str, Any]] = (),
     render_profile: Mapping[str, Any],
     dialogue_mode: str,
     music_mode: str,
+    visual_style: Optional[Mapping[str, Any]] = None,
     prune_unused_voices: bool = True,
 ) -> Tuple[str, str, str, int, List[Dict[str, Any]]]:
     """
-    Step 4: Deterministically assembles the canonical 6-section MiniMax-H3 `Ref2VA` prompt
-    (`subject_definitions:`, `summary:`, `retention_analysis:`, `detailed_description:`,
-    `overall_soundscape:`, `non_diegetic_music:`) from the LLM's structured creative fields
-    (`summary`, `detailed_description`, `overall_soundscape`), visual `<Picture 1..K>` /
-    `<Subject 1..K>` references, and optional standalone `<Audio 1..M>` voice references.
+    Step 4: Thin structural assembly of the canonical 6-section MiniMax-H3 `Ref2VA` prompt
+    preserving LLM-authored `subject_definitions`, `summary`, `retention_analysis`,
+    dedicated pre-`[Shot 1]` `style_opening`, `detailed_description`, `overall_soundscape`,
+    and optional `non_diegetic_music`.
     """
     raw_prompt = str(rc.get("prompt") or "").strip()
     raw_desc = str(rc.get("detailed_description") or "").strip()
     raw_summary = str(rc.get("summary") or "").strip()
+    raw_style_opening = str(rc.get("style_opening") or "").strip()
+    raw_subj_defs = rc.get("subject_definitions")
+    raw_ret_analysis = rc.get("retention_analysis")
     raw_soundscape = str(rc.get("overall_soundscape") or rc.get("sfx_notes") or "").strip()
     raw_music = str(rc.get("non_diegetic_music") or "N/A").strip() or "N/A"
     wf = str((render_profile or {}).get("workflow_mode") or "").strip().lower()
-    use_realism = False if wf in ("draft_turbo_8step", "draft_turbo_4step") else bool((render_profile or {}).get("use_realism_lora", True))
+    use_realism = (
+        False
+        if wf in ("draft_turbo_8step", "draft_turbo_4step", "final_base_zero_lora")
+        else bool((render_profile or {}).get("use_realism_lora", True))
+    )
     norm_voices = normalize_voice_references(voice_refs, visual_references=refs) if voice_refs else []
     eff_dialogue_mode = "dialogue_allowed" if norm_voices else dialogue_mode
+
+    style_slots = [
+        int(r.get("picture_slot") or i)
+        for i, r in enumerate(refs or (), start=1)
+        if str(r.get("kind") or "").lower() == "style" or str(r.get("category") or "").lower() == "styles"
+    ]
+    eff_visual_style = resolve_visual_style(
+        episode_style=visual_style,
+        has_style_reference=bool(style_slots),
+        style_ref_slots=style_slots,
+    )
 
     # Case 1: Caller explicitly provided a full 6-section Ref2VA prompt -> normalize & validate
     if raw_prompt and is_ref2va_prompt(raw_prompt):
@@ -1722,13 +2053,19 @@ def _build_clip_ref2va_prompt(
             words = count_spoken_words(spoken)
         sec["overall_soundscape"] = strip_canned_soundscape_suffix(sec["overall_soundscape"]) or sec["overall_soundscape"]
 
-        assembled = (
-            "subject_definitions:\n" + sec["subject_definitions"]
-            + "\n\nsummary:\n" + sec["summary"]
-            + "\n\nretention_analysis:\n" + sec["retention_analysis"]
-            + "\n\ndetailed_description:\n" + sec["detailed_description"]
-            + "\n\noverall_soundscape:\n" + sec["overall_soundscape"]
-            + "\n\nnon_diegetic_music:\n" + sec["non_diegetic_music"]
+        assembled = format_ref2va_prompt(
+            detailed_description=sec["detailed_description"],
+            overall_soundscape=sec["overall_soundscape"],
+            references=refs,
+            voice_references=norm_voices,
+            summary=sec["summary"],
+            render_profile=render_profile,
+            music_mode=music_mode,
+            non_diegetic_music=sec["non_diegetic_music"],
+            subject_definitions=sec["subject_definitions"],
+            retention_analysis=sec["retention_analysis"],
+            style_opening=raw_style_opening,
+            visual_style=eff_visual_style,
         )
         validated_sec = validate_ref2va_prompt(
             assembled,
@@ -1736,10 +2073,12 @@ def _build_clip_ref2va_prompt(
             voice_references=norm_voices,
             render_profile=render_profile,
             dialogue_mode=eff_dialogue_mode,
+            visual_style=eff_visual_style,
+            strict_style_sections=True,
         )
         return assembled, validated_sec["overall_soundscape"], spoken, words, norm_voices
 
-    # Case 2 (Standard Path): Deterministically assemble the 6-section MiniMax-H3 Ref2VA prompt
+    # Case 2 (Standard Path): Thin structural assembly preserving LLM semantic sections
     desc_text = raw_desc or raw_prompt
     if not desc_text:
         raise FilmsError(
@@ -1748,12 +2087,40 @@ def _build_clip_ref2va_prompt(
             status_code=502,
         )
 
+    def _remap_any_lines(raw_lines: Any) -> Any:
+        if raw_lines is None:
+            return None
+        if isinstance(raw_lines, str):
+            return _remap_episode_slots_to_clip_slots(
+                raw_lines,
+                clip_refs=refs,
+                subjects=subjects,
+                items=items,
+                sets=sets,
+                styles=styles,
+            )
+        if isinstance(raw_lines, (list, tuple)):
+            return [
+                _remap_episode_slots_to_clip_slots(
+                    str(ln),
+                    clip_refs=refs,
+                    subjects=subjects,
+                    items=items,
+                    sets=sets,
+                    styles=styles,
+                )
+                for ln in raw_lines
+                if str(ln or "").strip()
+            ]
+        return raw_lines
+
     desc_text = _remap_episode_slots_to_clip_slots(
         desc_text,
         clip_refs=refs,
         subjects=subjects,
         items=items,
         sets=sets,
+        styles=styles,
         target_tag="Subject",
     )
     summary_text = _remap_episode_slots_to_clip_slots(
@@ -1762,8 +2129,20 @@ def _build_clip_ref2va_prompt(
         subjects=subjects,
         items=items,
         sets=sets,
+        styles=styles,
         target_tag="Subject",
     )
+    style_opening_text = _remap_episode_slots_to_clip_slots(
+        raw_style_opening,
+        clip_refs=refs,
+        subjects=subjects,
+        items=items,
+        sets=sets,
+        styles=styles,
+        target_tag="Subject",
+    )
+    remapped_subj_defs = _remap_any_lines(raw_subj_defs)
+    remapped_ret_analysis = _remap_any_lines(raw_ret_analysis)
 
     active_voices, desc_text, summary_text = _compact_clip_voices_for_prompt(
         desc_text,
@@ -1798,6 +2177,10 @@ def _build_clip_ref2va_prompt(
         render_profile=render_profile,
         music_mode=music_mode,
         non_diegetic_music=raw_music,
+        subject_definitions=remapped_subj_defs,
+        retention_analysis=remapped_ret_analysis,
+        style_opening=style_opening_text,
+        visual_style=eff_visual_style,
     )
     validated_sec = validate_ref2va_prompt(
         assembled,
@@ -1805,6 +2188,8 @@ def _build_clip_ref2va_prompt(
         voice_references=active_voices,
         render_profile=render_profile,
         dialogue_mode=eff_dialogue_mode,
+        visual_style=eff_visual_style,
+        strict_style_sections=True,
     )
     return assembled, validated_sec["overall_soundscape"], spoken, words, active_voices
 
@@ -1815,6 +2200,7 @@ def _validate_and_hydrate_compiled_clips(
     subjects: Sequence[Mapping[str, Any]],
     sets: Sequence[Mapping[str, Any]],
     items: Sequence[Mapping[str, Any]] = (),
+    styles: Sequence[Mapping[str, Any]] = (),
     voices: Sequence[Mapping[str, Any]] = (),
     render_profile: Mapping[str, Any],
     expected_clip_count: int,
@@ -1832,6 +2218,8 @@ def _validate_and_hydrate_compiled_clips(
     music_mode: str = "external_bed_only",
     episode_mode: str = "multi_scenario_montage",
     aspect_ratio: Optional[str] = None,
+    visual_style: Optional[Mapping[str, Any]] = None,
+    ref_image_size: Optional[str] = None,
     clip_seeds: Optional[Sequence[Mapping[str, Any]]] = None,
     clip_camera_styles: Optional[Sequence[Mapping[str, Any]]] = None,
     clip_refs_plan: Optional[Sequence[Sequence[Mapping[str, Any]]]] = None,
@@ -1909,6 +2297,7 @@ def _validate_and_hydrate_compiled_clips(
                 subjects=subjects,
                 sets=sets,
                 items=items,
+                styles=styles,
                 clip_seed=c_seed,
                 premise_text=c_premise,
             )
@@ -1941,6 +2330,17 @@ def _validate_and_hydrate_compiled_clips(
             planned_clip_voices = []
             prune_flag = False
 
+        clip_style_slots = [
+            int(r.get("picture_slot") or i)
+            for i, r in enumerate(refs, start=1)
+            if str(r.get("kind") or "").lower() == "style"
+        ]
+        eff_clip_style = resolve_visual_style(
+            episode_style=visual_style,
+            has_style_reference=bool(clip_style_slots or styles),
+            style_ref_slots=clip_style_slots,
+        )
+
         prompt_text, soundscape_out, spoken, words, active_voice_refs = _build_clip_ref2va_prompt(
             rc,
             refs=refs,
@@ -1948,9 +2348,11 @@ def _validate_and_hydrate_compiled_clips(
             subjects=subjects,
             items=items,
             sets=sets,
+            styles=styles,
             render_profile=render_profile,
             dialogue_mode=dialogue_mode,
             music_mode=music_mode,
+            visual_style=eff_clip_style,
             prune_unused_voices=prune_flag,
         )
         if active_voice_refs:
@@ -2002,6 +2404,7 @@ def _validate_and_hydrate_compiled_clips(
         if c_cam_style:
             clip_entry["camera_style_id"] = str(c_cam_style.get("id") or "")
             clip_entry["camera_style_label"] = str(c_cam_style.get("label") or "")
+        clip_entry["style_signature"] = str(eff_clip_style.get("signature") or "")
         hydrated_clips.append(clip_entry)
 
     manifest_items = list(used_items_by_key.values()) if used_items_by_key else []
@@ -2012,6 +2415,20 @@ def _validate_and_hydrate_compiled_clips(
         render_profile=render_profile,
         strict=True,
     )
+    eff_ep_visual_style = resolve_visual_style(
+        episode_style=visual_style,
+        has_style_reference=bool(styles) or any(
+            str(r.get("kind") or "").lower() == "style"
+            for c in hydrated_clips
+            for r in (c.get("references") or [])
+        ),
+    )
+    eff_ref_image_size = resolve_ref_image_size(
+        hydrated_clips,
+        requested_ref_image_size=ref_image_size,
+        is_stylized=bool(eff_ep_visual_style.get("is_stylized")),
+        visual_style=eff_ep_visual_style,
+    )
     manifest: Dict[str, Any] = {
         "schema_version": 2,
         "episode_id": episode_id or generate_episode_id(channel_id),
@@ -2020,6 +2437,8 @@ def _validate_and_hydrate_compiled_clips(
         "music_mode": music_mode,
         "episode_mode": episode_mode,
         "aspect_ratio": ar_info["aspect_ratio"],
+        "visual_style": eff_ep_visual_style,
+        "ref_image_size": eff_ref_image_size,
         "created_at": _utc_now_iso(),
         "premise": premise or str(raw_payload.get("premise_summary") or "").strip(),
         "clip_count": int(expected_clip_count),
@@ -2038,6 +2457,7 @@ def _validate_and_hydrate_compiled_clips(
             "subjects": list(subjects),
             "items": manifest_items,
             "sets": list(sets),
+            "styles": list(styles),
             "voices": manifest_voices,
             "music": dict(music) if isinstance(music, Mapping) else None,
         },
@@ -2064,23 +2484,18 @@ def compile_verbatim_episode(
     """
     Zero-LLM / zero-agy / zero-MCP verbatim clip builder (< 200 ms).
     Wraps operator-authored clip prompts into canonical 6-section `Ref2VA` format
-    binding compacted `person`, `weapon`/`prop`/`vehicle`, and `set` references.
+    binding compacted `person`, `weapon`/`prop`/`vehicle`, `set`, and `style` references
+    with dedicated pre-`[Shot 1]` `style_opening` and truthful provenance retention lines.
     """
     t0 = time.perf_counter()
     cid = validate_channel_id(str(request.get("channel_id") or KNIGHTCORE_CHANNEL_ID))
     subjects = _normalize_subject_inputs(request.get("subjects") or [])
     items = _normalize_item_inputs(request.get("items") or request.get("assets") or [])
     sets = _normalize_set_inputs(request.get("sets") or [], cid)
+    styles = _normalize_style_inputs(request.get("styles") or [])
     voices = _normalize_voice_inputs(request.get("voices") or [])
     music = _normalize_music_input(request.get("music"), cid)
     premise = str(request.get("premise") or "").strip()
-
-    if not subjects and not (cid != KNIGHTCORE_CHANNEL_ID and items):
-        raise FilmsValidationError(
-            "MISSING_ASSET",
-            "Select at least one subject reference from people/ (<Picture 1..K>) before compiling.",
-            status_code=400,
-        )
 
     eff_manifest = (
         dict(channel_manifest)
@@ -2088,23 +2503,30 @@ def compile_verbatim_episode(
         else build_default_channel_manifest(cid, env=env)
     )
     dialogue_mode, music_mode, episode_mode = _extract_channel_toggles(eff_manifest, request)
+    if not subjects and not (cid != KNIGHTCORE_CHANNEL_ID and items) and not (episode_mode == "custom_clip_builder" and (sets or styles or items)):
+        raise FilmsValidationError(
+            "MISSING_ASSET",
+            "Select at least one subject reference from people/ (<Picture 1..K>) before compiling.",
+            status_code=400,
+        )
+
     bound_voices_preview = _resolve_seed_bound_voices(seed=None, premise_text=premise, available_voices=voices)
     if bound_voices_preview and dialogue_mode == "non_verbal_only":
         dialogue_mode = "dialogue_allowed"
 
-    raw_rp = request.get("render_profile")
-    if isinstance(raw_rp, Mapping):
-        render_profile = resolve_render_profile(
-            profile_id=raw_rp.get("profile_id") or raw_rp.get("render_profile_id"),
-            workflow_mode=raw_rp.get("workflow_mode"),
-            use_realism_lora=raw_rp.get("use_realism_lora"),
-            realism_lora_strength=raw_rp.get("realism_lora_strength"),
-            strict=True,
-        )
-    elif isinstance(raw_rp, str) and raw_rp.strip():
-        render_profile = resolve_render_profile(raw_rp.strip(), strict=True)
-    else:
-        render_profile = get_sticky_render_profile(cid, env=env)
+    eff_visual_style = resolve_visual_style(
+        episode_style=request.get("visual_style"),
+        channel_default_style=eff_manifest.get("default_visual_style"),
+        has_style_reference=bool(styles),
+    )
+    render_profile = resolve_effective_render_profile_for_style(
+        request.get("render_profile"),
+        visual_style=eff_visual_style,
+        steps=request.get("steps"),
+        channel_id=cid,
+        env=env,
+        strict=True,
+    )
 
     raw_clips = request.get("clips")
     if isinstance(raw_clips, list) and len(raw_clips) > 0:
@@ -2128,14 +2550,14 @@ def compile_verbatim_episode(
                 f"Episode clip_count must be between {MIN_EPISODE_CLIPS} and {MAX_EPISODE_CLIPS}; got {clip_count}.",
             )
         bound_items = _resolve_seed_bound_items(seed=None, premise_text=premise, available_items=items)
-        total_refs = len(subjects) + len(bound_items) + len(sets)
+        total_refs = len(subjects) + len(bound_items) + len(sets) + len(styles)
         if total_refs > MAX_REFS_PER_CLIP:
             raise FilmsValidationError(
                 "CLIP_LIMIT_EXCEEDED",
                 (
-                    f"Selected {total_refs} references ({len(subjects)} people, {len(bound_items)} assets, {len(sets)} sets), "
-                    f"exceeding MiniMax-H3's ceiling of {MAX_REFS_PER_CLIP}. "
-                    f"Deselect {total_refs - MAX_REFS_PER_CLIP} reference(s) and try again."
+                    f"Selected {total_refs} visual references ({len(subjects)} people, {len(bound_items)} assets, "
+                    f"{len(sets)} sets, {len(styles)} styles; Style Reference images count toward MiniMax-H3's "
+                    f"{MAX_REFS_PER_CLIP}-visual ceiling). Deselect {total_refs - MAX_REFS_PER_CLIP} reference(s) and try again."
                 ),
                 status_code=400,
             )
@@ -2149,6 +2571,11 @@ def compile_verbatim_episode(
             v_slot += 1
         for st in sets:
             preview_visual_refs.append({"picture_slot": v_slot, "kind": "set", "drive_file_id": st["drive_file_id"]})
+            v_slot += 1
+        style_slots_preview: List[int] = []
+        for sty in styles:
+            preview_visual_refs.append({"picture_slot": v_slot, "kind": "style", "drive_file_id": sty["drive_file_id"]})
+            style_slots_preview.append(v_slot)
             v_slot += 1
         norm_clip_voices = (
             normalize_voice_references(bound_voices_preview, visual_references=preview_visual_refs)
@@ -2188,18 +2615,25 @@ def compile_verbatim_episode(
                     "while on-screen characters' lips remain closed."
                 )
         voice_desc_suffix = (" " + " ".join(voice_sentences)) if voice_sentences else ""
+        default_verbatim_action = (
+            "dynamic action scene with clear spatial staging"
+            if eff_visual_style.get("is_stylized")
+            else "candid handheld physical scene in a modern everyday setting"
+        )
+        verbatim_style_opening = build_default_style_opening(eff_visual_style, style_ref_slots=style_slots_preview)
 
         prepared_clips = []
         for idx in range(1, clip_count + 1):
             role = f"Clip {idx}"
             base_desc = (
                 f"[Shot 1] Verbatim Clip {idx}: {subjs_tag}{item_suffix}{set_suffix}, "
-                f"{premise or 'candid handheld physical scene in a modern everyday setting'}.{voice_desc_suffix}"
+                f"{premise or default_verbatim_action}.{voice_desc_suffix}"
             )
             prepared_clips.append(
                 {
                     "clip_index": idx,
                     "beat_role": role,
+                    "style_opening": verbatim_style_opening,
                     "detailed_description": base_desc,
                     "overall_soundscape": "Natural ambient room tone and physical impact sounds matching the visible action.",
                     "spoken_dialogue": "",
@@ -2223,6 +2657,7 @@ def compile_verbatim_episode(
         subjects=subjects,
         sets=sets,
         items=items,
+        styles=styles,
         voices=voices,
         render_profile=render_profile,
         expected_clip_count=clip_count,
@@ -2239,6 +2674,8 @@ def compile_verbatim_episode(
         music_mode=music_mode,
         episode_mode=episode_mode,
         aspect_ratio=str(req_aspect),
+        visual_style=eff_visual_style,
+        ref_image_size=request.get("ref_image_size"),
     )
 
 
@@ -2378,30 +2815,10 @@ def compile_episode_prompts(
     subjects = _normalize_subject_inputs(request.get("subjects") or [])
     items = _normalize_item_inputs(request.get("items") or request.get("assets") or [])
     sets = _normalize_set_inputs(request.get("sets") or [], cid)
+    styles = _normalize_style_inputs(request.get("styles") or [])
     voices = _normalize_voice_inputs(request.get("voices") or [])
     music = _normalize_music_input(request.get("music"), cid)
     premise = str(request.get("premise") or "").strip()
-
-    if not subjects and not (cid != KNIGHTCORE_CHANNEL_ID and items):
-        raise FilmsValidationError(
-            "MISSING_ASSET",
-            "Select at least one subject reference from people/ (<Picture 1..K>) before compiling.",
-            status_code=400,
-        )
-
-    raw_rp = request.get("render_profile")
-    if isinstance(raw_rp, Mapping):
-        render_profile = resolve_render_profile(
-            profile_id=raw_rp.get("profile_id") or raw_rp.get("render_profile_id"),
-            workflow_mode=raw_rp.get("workflow_mode"),
-            use_realism_lora=raw_rp.get("use_realism_lora"),
-            realism_lora_strength=raw_rp.get("realism_lora_strength"),
-            strict=True,
-        )
-    elif isinstance(raw_rp, str) and raw_rp.strip():
-        render_profile = resolve_render_profile(raw_rp.strip(), strict=True)
-    else:
-        render_profile = get_sticky_render_profile(cid, env=env)
 
     eff_manifest = (
         dict(channel_manifest)
@@ -2409,6 +2826,27 @@ def compile_episode_prompts(
         else build_default_channel_manifest(cid, env=env)
     )
     dialogue_mode, music_mode, episode_mode = _extract_channel_toggles(eff_manifest, request)
+    if not subjects and not (cid != KNIGHTCORE_CHANNEL_ID and items) and not (episode_mode == "custom_clip_builder" and (sets or styles or items)):
+        raise FilmsValidationError(
+            "MISSING_ASSET",
+            "Select at least one subject reference from people/ (<Picture 1..K>) before compiling.",
+            status_code=400,
+        )
+
+    eff_visual_style = resolve_visual_style(
+        episode_style=request.get("visual_style"),
+        channel_default_style=eff_manifest.get("default_visual_style"),
+        has_style_reference=bool(styles),
+    )
+    render_profile = resolve_effective_render_profile_for_style(
+        request.get("render_profile"),
+        visual_style=eff_visual_style,
+        steps=request.get("steps"),
+        channel_id=cid,
+        env=env,
+        strict=True,
+    )
+
     eff_manifest["dialogue_mode"] = dialogue_mode
     eff_manifest["music_mode"] = music_mode
     eff_manifest["episode_mode"] = episode_mode
@@ -2463,6 +2901,7 @@ def compile_episode_prompts(
         subjects=subjects,
         items=items,
         sets=sets,
+        styles=styles,
     )
     clip_voices_plan = _preassign_clip_voice_references(
         clip_count=clip_count,
@@ -2480,6 +2919,7 @@ def compile_episode_prompts(
         for i in range(1, clip_count + 1)
     ]
 
+    req_aspect = request.get("aspect_ratio") or eff_manifest.get("aspect_ratio") or DEFAULT_ASPECT_RATIO
     prompt_text = _build_episode_compiler_prompt(
         channel_manifest=eff_manifest,
         clip_count=clip_count,
@@ -2487,8 +2927,11 @@ def compile_episode_prompts(
         subjects=subjects,
         sets=sets,
         items=items,
+        styles=styles,
         voices=voices,
         render_profile=render_profile,
+        visual_style=eff_visual_style,
+        aspect_ratio=str(req_aspect),
         clip_seeds=clip_seeds,
         clip_camera_styles=clip_camera_styles,
         clip_refs_plan=clip_refs_plan,
@@ -2544,12 +2987,12 @@ def compile_episode_prompts(
             mcp_call_fn=mcp_probe_fn,
         )
 
-    req_aspect = request.get("aspect_ratio") or eff_manifest.get("aspect_ratio") or DEFAULT_ASPECT_RATIO
     return _validate_and_hydrate_compiled_clips(
         raw_payload,
         subjects=[{k: v for k, v in s.items() if k != "local_path"} for s in subjects],
         sets=[{k: v for k, v in s.items() if k != "local_path"} for s in sets],
         items=[{k: v for k, v in it.items() if k not in ("local_path", "selected")} for it in items],
+        styles=[{k: v for k, v in sty.items() if k not in ("local_path", "selected")} for sty in styles],
         voices=[{k: v for k, v in v.items() if k not in ("local_path", "selected")} for v in voices],
         render_profile=render_profile,
         expected_clip_count=clip_count,
@@ -2566,6 +3009,8 @@ def compile_episode_prompts(
         music_mode=music_mode,
         episode_mode=episode_mode,
         aspect_ratio=str(req_aspect),
+        visual_style=eff_visual_style,
+        ref_image_size=request.get("ref_image_size"),
         clip_seeds=clip_seeds,
         clip_camera_styles=clip_camera_styles,
         clip_refs_plan=clip_refs_plan,
@@ -2610,6 +3055,9 @@ def reroll_single_clip(
         request.get("items") or (validated_draft.get("assets") or {}).get("items") or []
     )
     sets = _normalize_set_inputs((validated_draft.get("assets") or {}).get("sets") or [], cid)
+    styles = _normalize_style_inputs(
+        request.get("styles") or (validated_draft.get("assets") or {}).get("styles") or []
+    )
     voices = _normalize_voice_inputs(
         request.get("voices") or (validated_draft.get("assets") or {}).get("voices") or []
     )
@@ -2631,6 +3079,28 @@ def reroll_single_clip(
     existing_clip_voices = list(existing_clip.get("voice_references") or [])
     if existing_clip_voices and dialogue_mode == "non_verbal_only":
         dialogue_mode = "dialogue_allowed"
+    existing_style_slots = [
+        int(r.get("picture_slot") or i)
+        for i, r in enumerate(existing_clip.get("references") or (), start=1)
+        if str(r.get("kind") or "").lower() == "style"
+    ]
+    eff_visual_style = resolve_visual_style(
+        episode_style=request.get("visual_style") if request.get("visual_style") is not None else validated_draft.get("visual_style"),
+        channel_default_style=eff_manifest.get("default_visual_style"),
+        has_style_reference=bool(existing_style_slots or styles),
+        style_ref_slots=existing_style_slots,
+    )
+    updated_draft["visual_style"] = eff_visual_style
+    if request.get("visual_style") is not None:
+        render_profile = resolve_effective_render_profile_for_style(
+            request.get("render_profile") or render_profile,
+            visual_style=eff_visual_style,
+            steps=request.get("steps") or (render_profile.get("steps") if isinstance(render_profile, Mapping) else None),
+            channel_id=cid,
+            env=env,
+            strict=True,
+        )
+        updated_draft["render_profile"] = copy.deepcopy(render_profile)
     t0 = time.perf_counter()
 
     if not level2_enabled:
@@ -2656,9 +3126,11 @@ def reroll_single_clip(
             subjects=subjects,
             items=items,
             sets=sets,
+            styles=styles,
             render_profile=render_profile,
             dialogue_mode=dialogue_mode,
             music_mode=music_mode,
+            visual_style=eff_visual_style,
             prune_unused_voices=False,
         )
         new_clip["prompt"] = hydrated_prompt
@@ -2669,6 +3141,7 @@ def reroll_single_clip(
         new_clip["num_frames"] = c_frames
         new_clip["duration_sec"] = clip_duration_for_frames(c_frames)
         new_clip["seed"] = new_seed
+        new_clip["style_signature"] = str(eff_visual_style.get("signature") or "")
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         used_backend = "verbatim"
         new_terms: List[str] = []
@@ -2696,8 +3169,10 @@ def reroll_single_clip(
             subjects=subjects,
             sets=sets,
             items=items,
+            styles=styles,
             voices=voices,
             render_profile=render_profile,
+            visual_style=eff_visual_style,
             clip_camera_style=reroll_cam_style,
             include_system_prompt=(backend == "agy-local"),
         )
@@ -2768,6 +3243,7 @@ def reroll_single_clip(
                 subjects=subjects,
                 sets=sets,
                 items=items,
+                styles=styles,
                 premise_text=str(validated_draft.get("premise") or ""),
             )
             if (rc.get("subject_labels") or rc.get("item_ids") or rc.get("asset_ids") or rc.get("set_ids") or rc.get("references"))
@@ -2785,9 +3261,11 @@ def reroll_single_clip(
             subjects=subjects,
             items=items,
             sets=sets,
+            styles=styles,
             render_profile=render_profile,
             dialogue_mode=dialogue_mode,
             music_mode=music_mode,
+            visual_style=eff_visual_style,
             prune_unused_voices=True,
         )
 
@@ -2820,7 +3298,10 @@ def reroll_single_clip(
             "spoken_word_count": words,
             "references": refs,
             "voice_references": active_voices,
+            "style_signature": str(eff_visual_style.get("signature") or ""),
         }
+        if existing_clip.get("situation"):
+            new_clip["situation"] = existing_clip["situation"]
         used_backend = backend
 
     # Replace ONLY clips[target_idx - 1], preserving every other clip verbatim!
@@ -2884,21 +3365,38 @@ def _normalize_single_clip_visual_references(
 ) -> List[Dict[str, Any]]:
     """
     Binds `1..9` operator-selected visual references strictly in exact selection order
-    to `<Subject 1..K>` (`picture_slot = 1..K`) with canonical GCS coordinates.
+    to `<Subject 1..K>` (`picture_slot = 1..K`) with canonical GCS coordinates and provenance.
     """
     norm_refs: List[Dict[str, Any]] = []
     person_ord = 0
     item_ord = 0
     set_ord = 0
+    style_ord = 0
     for slot_idx, raw_ref in enumerate(visual_references or [], start=1):
         if not isinstance(raw_ref, Mapping):
             raise FilmsValidationError("INVALID_REFERENCE", f"Visual reference #{slot_idx} must be a JSON object.", status_code=400)
         raw_kind = str(raw_ref.get("kind") or "").strip().lower()
         raw_cat = str(raw_ref.get("category") or "").strip().lower()
         raw_sub = str(raw_ref.get("asset_subfolder") or raw_ref.get("subfolder") or "").strip().lower()
-        obj_hint = str(raw_ref.get("object_path") or raw_ref.get("drive_rel_path") or "").lower()
+        obj_hint = str(raw_ref.get("object_path") or raw_ref.get("gcs_uri") or raw_ref.get("drive_rel_path") or "").lower()
 
-        if raw_kind in ("weapon", "prop", "vehicle") or raw_cat == "assets" or raw_sub in VALID_ASSET_SUBFOLDERS or "/assets/" in obj_hint or obj_hint.startswith("refs/assets/"):
+        if raw_kind == "style" or raw_cat == "styles" or "/styles/" in obj_hint or obj_hint.startswith("refs/styles/"):
+            style_ord += 1
+            coords = _extract_canonical_ref_coords(
+                raw_ref,
+                default_gcs_prefix="refs/styles",
+                default_drive_rel_prefix="PLATODOOM_FILMS_REFS/styles",
+            )
+            entry: Dict[str, Any] = {
+                "picture_slot": slot_idx,
+                "kind": "style",
+                "category": "styles",
+                "style_id": str(raw_ref.get("style_id") or f"style_{style_ord}"),
+                "label": str(raw_ref.get("label") or f"Style {style_ord}"),
+                "size_bytes": int(raw_ref.get("size_bytes") or 0),
+                **coords,
+            }
+        elif raw_kind in ("weapon", "prop", "vehicle") or raw_cat == "assets" or raw_sub in VALID_ASSET_SUBFOLDERS or "/assets/" in obj_hint or obj_hint.startswith("refs/assets/"):
             if raw_sub not in VALID_ASSET_SUBFOLDERS:
                 inferred = next(
                     (s for s in VALID_ASSET_SUBFOLDERS if f"/assets/{s}/" in obj_hint or obj_hint.startswith(f"refs/assets/{s}/")),
@@ -2913,7 +3411,7 @@ def _normalize_single_clip_visual_references(
                 default_drive_rel_prefix=f"PLATODOOM_FILMS_REFS/assets/{raw_sub}",
             )
             albl = clean_asset_label(raw_ref, fallback_kind=kind)
-            entry: Dict[str, Any] = {
+            entry = {
                 "picture_slot": slot_idx,
                 "kind": kind,
                 "category": "assets",
@@ -2924,6 +3422,7 @@ def _normalize_single_clip_visual_references(
                 "size_bytes": int(raw_ref.get("size_bytes") or 0),
                 **coords,
             }
+            _copy_provenance_fields(raw_ref, entry)
         elif raw_kind == "set" or raw_cat == "sets" or "/sets/" in obj_hint:
             set_ord += 1
             coords = _extract_canonical_ref_coords(
@@ -2940,6 +3439,8 @@ def _normalize_single_clip_visual_references(
                 "size_bytes": int(raw_ref.get("size_bytes") or 0),
                 **coords,
             }
+            if raw_ref.get("provenance") or raw_ref.get("already_stylized") or raw_ref.get("provenance_override"):
+                _copy_provenance_fields(raw_ref, entry)
         else:
             person_ord += 1
             coords = _extract_canonical_ref_coords(
@@ -2955,6 +3456,7 @@ def _normalize_single_clip_visual_references(
                 "size_bytes": int(raw_ref.get("size_bytes") or 0),
                 **coords,
             }
+            _copy_provenance_fields(raw_ref, entry)
         if not entry["id"] and not entry["name"]:
             raise FilmsValidationError(
                 "MISSING_ASSET",
@@ -2977,6 +3479,10 @@ def compile_single_custom_clip(
     camera_style_id: Optional[str] = None,
     camera_styles_bank: Optional[Sequence[Mapping[str, Any]]] = None,
     render_profile: Any = None,
+    visual_style: Any = None,
+    aspect_ratio: Optional[str] = None,
+    steps: Optional[int] = None,
+    ref_image_size: Optional[str] = None,
     dialogue_mode: str = "non_verbal_only",
     music_mode: str = "external_bed_only",
     aesthetic_vibe: Optional[str] = None,
@@ -2994,11 +3500,11 @@ def compile_single_custom_clip(
 ) -> Dict[str, Any]:
     """
     Compiles a single completely independent clip for the Seed-Bank-Free Custom Clip Builder:
-      - Enforces MiniMax-H3 caps via `validate_clip_reference_caps` (`1..9` visual, `0..3` voice <= 15s, <= 12 total).
+      - Enforces MiniMax-H3 caps via `validate_clip_reference_caps` (`1..9` visual incl. Styles, `0..3` voice <= 15s, <= 12 total).
       - Binds visual refs in exact selection order to `<Subject 1..K>` and voice refs to `<Audio 1..M>`.
-      - Zero Seed Bank fallback, zero cross-clip narrative continuity injection, zero `craft-lookup` MCP probing.
-      - Verbatim mode (`verbatim=True`): `<= 200 ms`, 0 LLM calls.
-      - Plain headless `agy` mode (`verbatim=False`): target `<= 25 s`, hard cap `timeout_sec <= 55.0`.
+      - Resolves whole-episode visual style, auto-switches stylized runs to Base Zero-LoRA (unless explicit Turbo),
+        and conditions `aesthetics.md`, camera framing, and aspect ratio cleanly at the source.
+      - Verbatim mode (`verbatim=True`): `<= 10 ms`, 0 LLM calls, dedicated `style_opening` cleanly above `[Shot 1]`.
     """
     _ = repo_dir
     t0 = time.perf_counter()
@@ -3032,20 +3538,39 @@ def compile_single_custom_clip(
         if voice_references
         else []
     )
+    style_slots = [int(r["picture_slot"]) for r in bound_refs if r.get("kind") == "style"]
 
-    # 3. Resolve render profile, toggles, frames, camera style, and seed
-    if isinstance(render_profile, Mapping):
-        resolved_rp = resolve_render_profile(
-            profile_id=render_profile.get("profile_id") or render_profile.get("render_profile_id"),
-            workflow_mode=render_profile.get("workflow_mode"),
-            use_realism_lora=render_profile.get("use_realism_lora"),
-            realism_lora_strength=render_profile.get("realism_lora_strength"),
-            strict=True,
-        )
-    elif isinstance(render_profile, str) and render_profile.strip():
-        resolved_rp = resolve_render_profile(render_profile.strip(), strict=True)
-    else:
-        resolved_rp = get_sticky_render_profile(cid, env=eff_env)
+    # 3. Resolve visual style, render profile (auto-Base on stylized), aspect ratio, toggles, frames, camera, and seed
+    ch_prefs = get_channel_preferences(cid, config=config, env=eff_env)
+    ch_default_style = (
+        channel_manifest.get("default_visual_style")
+        if isinstance(channel_manifest, Mapping) and "default_visual_style" in channel_manifest
+        else ch_prefs.get("default_visual_style")
+    )
+    eff_visual_style = resolve_visual_style(
+        episode_style=visual_style,
+        channel_default_style=ch_default_style,
+        has_style_reference=bool(style_slots),
+        style_ref_slots=style_slots,
+    )
+    resolved_rp = resolve_effective_render_profile_for_style(
+        render_profile,
+        visual_style=eff_visual_style,
+        steps=steps,
+        channel_id=cid,
+        env=eff_env,
+        strict=True,
+    )
+    eff_ar_raw = (
+        aspect_ratio
+        or (channel_manifest.get("aspect_ratio") if isinstance(channel_manifest, Mapping) else None)
+        or ch_prefs.get("aspect_ratio")
+        or DEFAULT_ASPECT_RATIO
+    )
+    ar_info = resolve_aspect_ratio_dimensions(eff_ar_raw, render_profile=resolved_rp, strict=False)
+    frame_w = int(ar_info["width"])
+    frame_h = int(ar_info["height"])
+    eff_ar = str(ar_info["aspect_ratio"])
 
     eff_dialogue = str(dialogue_mode or "non_verbal_only").strip().lower()
     if eff_dialogue not in VALID_DIALOGUE_MODES:
@@ -3084,26 +3609,42 @@ def compile_single_custom_clip(
     subjects_only = [r for r in bound_refs if r.get("kind") == "person"]
     items_only = [r for r in bound_refs if r.get("kind") in ("prop", "weapon", "vehicle")]
     sets_only = [r for r in bound_refs if r.get("kind") == "set"]
+    styles_only = [r for r in bound_refs if r.get("kind") == "style"]
+    eff_ref_image_size = resolve_ref_image_size(
+        bound_refs,
+        requested_ref_image_size=ref_image_size,
+        is_stylized=bool(eff_visual_style.get("is_stylized")),
+        visual_style=eff_visual_style,
+    )
 
-    # 4. Fast Path: Verbatim Mode (<= 200 ms, 0 LLM calls)
+    # 4. Fast Path: Verbatim Mode (<= 10 ms, 0 LLM calls, dedicated style_opening cleanly above [Shot 1])
     if verbatim:
         verbatim_body = raw_prompt_text or situation_text
+        verbatim_style_opening = build_default_style_opening(eff_visual_style, style_ref_slots=style_slots)
         if not is_ref2va_prompt(verbatim_body):
-            # Ensure all bound <Subject 1..K> tokens appear cleanly in detailed_description
+            # Ensure all non-style bound <Subject 1..K> tokens appear cleanly; style refs are cited in style_opening/summary
             missing_tags = [
-                f"<Subject {slot}>"
-                for slot in range(1, len(bound_refs) + 1)
-                if f"<Subject {slot}>" not in verbatim_body and f"<Picture {slot}>" not in verbatim_body
+                f"<Subject {int(r['picture_slot'])}>"
+                for r in bound_refs
+                if r.get("kind") != "style"
+                and f"<Subject {int(r['picture_slot'])}>" not in verbatim_body
+                and f"<Picture {int(r['picture_slot'])}>" not in verbatim_body
             ]
             if missing_tags:
                 verbatim_body = f"{', '.join(missing_tags)}: {verbatim_body}"
-            if not verbatim_body.lstrip().startswith("[Shot 1]"):
+            if not re.search(r"\[\s*Shot\s+\d+\s*\]", verbatim_body, flags=re.IGNORECASE):
                 verbatim_body = f"[Shot 1] {verbatim_body}"
+        clean_verbatim_summary = (
+            re.sub(r"^\s*\[\s*Shot\s+\d+\s*\]\s*", "", situation_text, flags=re.IGNORECASE).strip()[:220]
+            if situation_text
+            else ""
+        )
         hydrated_prompt, soundscape_out, spoken, words, active_voices = _build_clip_ref2va_prompt(
             {
                 "prompt": verbatim_body if is_ref2va_prompt(verbatim_body) else "",
+                "style_opening": verbatim_style_opening,
                 "detailed_description": "" if is_ref2va_prompt(verbatim_body) else verbatim_body,
-                "summary": situation_text[:220] if situation_text else "",
+                "summary": clean_verbatim_summary,
                 "overall_soundscape": "Natural ambient room tone and diegetic physical sounds matching the visible action.",
             },
             refs=bound_refs,
@@ -3111,9 +3652,11 @@ def compile_single_custom_clip(
             subjects=subjects_only,
             items=items_only,
             sets=sets_only,
+            styles=styles_only,
             render_profile=resolved_rp,
             dialogue_mode=eff_dialogue,
             music_mode=eff_music,
+            visual_style=eff_visual_style,
             prune_unused_voices=False,
         )
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -3133,6 +3676,7 @@ def compile_single_custom_clip(
             "spoken_word_count": words,
             "references": bound_refs,
             "voice_references": active_voices,
+            "style_signature": str(eff_visual_style.get("signature") or ""),
         }
         if selected_cam:
             clip_dict["camera_style_id"] = str(selected_cam.get("id") or "")
@@ -3140,6 +3684,9 @@ def compile_single_custom_clip(
         return {
             "ok": True,
             "clip": clip_dict,
+            "visual_style": eff_visual_style,
+            "render_profile": resolved_rp,
+            "ref_image_size": eff_ref_image_size,
             "compile_ms": int(round(elapsed_ms)),
             "latency_ms": elapsed_ms,
             "compiler_backend": "verbatim",
@@ -3152,7 +3699,7 @@ def compile_single_custom_clip(
             },
         }
 
-    # 5. Plain Headless `agy` (or Warm Qwen) Single-Clip Mode (Zero craft-lookup, Zero prior-clip context)
+    # 5. Plain Headless `agy` / Gemini / Warm Qwen Single-Clip Mode (1 LLM call, contradiction-free inputs)
     backend = str(compiler_backend or "agy-local").strip().lower()
     if backend not in COMPILER_BACKENDS:
         raise FilmsValidationError(
@@ -3161,34 +3708,42 @@ def compile_single_custom_clip(
             status_code=400,
         )
 
-    eff_aesthetics = (
+    raw_aesthetics = (
         str(aesthetic_vibe).strip()
         if aesthetic_vibe is not None and str(aesthetic_vibe).strip()
         else load_channel_aesthetics_markdown(cid, channel_manifest=channel_manifest)
     )
-    ref_lines = [_format_ref_slot_for_llm(slot_i, r) for slot_i, r in enumerate(bound_refs, start=1)]
+    eff_aesthetics = condition_aesthetics_markdown_for_style(raw_aesthetics, eff_visual_style)
+    ref_lines = [
+        _format_ref_slot_for_llm(slot_i, r, visual_style=eff_visual_style)
+        for slot_i, r in enumerate(bound_refs, start=1)
+    ]
     voice_block = _build_voice_reference_instructions(bound_voices) if bound_voices else ""
-    cam_line = (
-        f"- Camera Style: {selected_cam.get('text') or selected_cam.get('label')}"
+    raw_cam_text = (
+        str(selected_cam.get("text") or selected_cam.get("label") or "").strip()
         if selected_cam
-        else "- Camera Style: Candid handheld view with clear action readability"
+        else "Candid handheld view with clear action readability"
     )
+    eff_cam_text = translate_camera_style_for_style(raw_cam_text, eff_visual_style)
+    cam_line = f"- Camera Framing: {eff_cam_text}"
     dialogue_rule = (
         "- Spoken Dialogue: ALLOWED. Use `<d>[Language] ...</d>` tags cleanly when characters speak."
         if eff_dialogue == "dialogue_allowed"
         else "- Spoken Dialogue: NONE (non-verbal physical action only; zero `<d>` tags)."
     )
     music_rule = (
-        "- Music: Native in-scene music allowed if requested."
+        "- Music: Native in-scene music allowed if requested (`non_diegetic_music`)."
         if eff_music == "native_music_allowed"
-        else "- Music: External bed only (keep non-diegetic music silent / N/A)."
+        else "- Music: External bed only (keep `non_diegetic_music` strictly `N/A`)."
     )
+    style_block = _format_active_visual_style_block(eff_visual_style, style_ref_slots=style_slots)
 
     user_prompt = (
         f"CHANNEL: {cid}\n"
+        f"{style_block}\n\n"
         f"AESTHETICS (`aesthetics.md`):\n{eff_aesthetics}\n\n"
         f"CLIP SPECIFICATION (INDEPENDENT SINGLE CLIP #{c_idx}):\n"
-        f"- Target frames: {c_frames} ({c_dur}s @ {CLIP_FPS}fps)\n"
+        f"- Frame & Duration: {c_frames}f ({c_dur}s @ {CLIP_FPS}fps, {frame_w}x{frame_h} {eff_ar})\n"
         f"{cam_line}\n"
         f"{dialogue_rule}\n"
         f"{music_rule}\n\n"
@@ -3198,7 +3753,8 @@ def compile_single_custom_clip(
         + f"\n\nSITUATION FOR THIS CLIP:\n{situation_text or raw_prompt_text}\n\n"
         "Return strict JSON matching the schema: "
         '{"clip": {"clip_index": '
-        f"{c_idx}, \"num_frames\": {c_frames}, \"summary\": \"...\", "
+        f"{c_idx}, \"num_frames\": {c_frames}, \"subject_definitions\": [\"...\"], \"summary\": \"...\", "
+        '"retention_analysis": ["..."], "style_opening": "...", '
         '"detailed_description": "[Shot 1] ...", "overall_soundscape": "..."}}.'
     )
 
@@ -3258,9 +3814,11 @@ def compile_single_custom_clip(
         subjects=subjects_only,
         items=items_only,
         sets=sets_only,
+        styles=styles_only,
         render_profile=resolved_rp,
         dialogue_mode=eff_dialogue,
         music_mode=eff_music,
+        visual_style=eff_visual_style,
         prune_unused_voices=False,
     )
 
@@ -3280,6 +3838,7 @@ def compile_single_custom_clip(
         "spoken_word_count": words,
         "references": bound_refs,
         "voice_references": active_voices,
+        "style_signature": str(eff_visual_style.get("signature") or ""),
     }
     if selected_cam:
         clip_dict["camera_style_id"] = str(selected_cam.get("id") or "")
@@ -3288,6 +3847,9 @@ def compile_single_custom_clip(
     return {
         "ok": True,
         "clip": clip_dict,
+        "visual_style": eff_visual_style,
+        "render_profile": resolved_rp,
+        "ref_image_size": eff_ref_image_size,
         "compile_ms": int(round(elapsed_ms)),
         "latency_ms": round(float(elapsed_ms), 2),
         "compiler_backend": backend,

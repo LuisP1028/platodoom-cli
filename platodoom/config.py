@@ -86,6 +86,8 @@ DEFAULT_USER_CONFIG_SCHEMA: Dict[str, Any] = {
                 "music_mode": "external_bed_only",
                 "episode_mode": "multi_scenario_montage",
                 "render_profile": "realism_30step",
+                "default_visual_style": None,
+                "base_steps": 30,
                 "compiler_backend": "agy-local",
                 "default_clip_count": 6,
                 "watermark_enabled": True,
