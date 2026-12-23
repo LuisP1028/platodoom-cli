@@ -1,2 +1,0 @@
-AUTO_BRIDGED_STAGE1 runId=20261223T035049-563-hol4
-wayfinder/20261223T035049-563-hol4/refined-specification.md
