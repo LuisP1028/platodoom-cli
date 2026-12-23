@@ -160,15 +160,19 @@ def _normalize_unreviewed_failures(raw: Any) -> Dict[str, Any]:
             "last_reviewed_run_id": None,
             "last_reviewed_at": None,
             "entries": [],
+            "turn_failure_events": [],
         }
     raw_entries = raw.get("entries")
     entries: List[Dict[str, Any]] = [dict(e) for e in raw_entries if isinstance(e, Mapping)] if isinstance(raw_entries, list) else []
+    raw_tfe = raw.get("turn_failure_events")
+    turn_failure_events: List[Dict[str, Any]] = [dict(e) for e in raw_tfe if isinstance(e, Mapping)] if isinstance(raw_tfe, list) else []
     return {
         "version": 1,
         "updated_at": raw.get("updated_at") if isinstance(raw.get("updated_at"), str) else None,
         "last_reviewed_run_id": raw.get("last_reviewed_run_id") if isinstance(raw.get("last_reviewed_run_id"), str) else None,
         "last_reviewed_at": raw.get("last_reviewed_at") if isinstance(raw.get("last_reviewed_at"), str) else None,
         "entries": entries,
+        "turn_failure_events": turn_failure_events,
     }
 
 
@@ -503,4 +507,405 @@ def mark_human_feedback_processed(
             doc["updated_at"] = now_ts
             write_atomic_json(store_path, doc, fsync_dir=True, mode=0o600)
         return doc
+
+
+# =========================================================================
+# Part 2 AFK-Integrated RSI State Helpers (Turn Failures, Quota Queue, Improve Runs)
+# =========================================================================
+
+
+def _parse_iso_epoch_sec(raw: Any) -> Optional[float]:
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return float(raw)
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    import datetime as _dt
+
+    s = raw.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    elif " " in s and "T" not in s and "+" not in s:
+        s = s.replace(" ", "T", 1) + "+00:00"
+    try:
+        dt = _dt.datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=_dt.timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def record_human_feedback_event_result(
+    event: Mapping[str, Any],
+    paths: Optional[RsiPaths] = None,
+) -> Dict[str, Any]:
+    """Like `record_human_feedback_event`, returning `{recorded: bool, event_id: str, doc}`."""
+    if not isinstance(event, Mapping):
+        raise ValueError("event must be a mapping")
+    resolved, store_path, lock_path = _human_feedback_paths(paths)
+    now_ts = to_sqlite_utc_now()
+    rec = dict(event)
+    event_id = str(rec.get("event_id") or "").strip()
+    if not event_id:
+        import hashlib
+
+        basis = f"{rec.get('source', '')}|{rec.get('repo_id', '')}|{rec.get('note', '')}|{rec.get('created_at', now_ts)}"
+        event_id = f"hfb-{hashlib.sha256(basis.encode('utf-8')).hexdigest()[:16]}"
+        rec["event_id"] = event_id
+    rec.setdefault("created_at", now_ts)
+    rec.setdefault("processed", False)
+    rec.setdefault("processed_run_id", None)
+    rec.setdefault("processed_at", None)
+
+    with _state_file_mutex(resolved, lock_path):
+        doc = _normalize_human_feedback_store(read_json_safe(store_path))
+        existing_ids = {str(item.get("event_id") or "") for item in doc["events"]}
+        if event_id in existing_ids:
+            return {"recorded": False, "event_id": event_id, "doc": doc}
+        doc["events"].append(rec)
+        if len(doc["events"]) > _HUMAN_FEEDBACK_MAX_EVENTS:
+            doc["events"] = doc["events"][-_HUMAN_FEEDBACK_MAX_EVENTS:]
+        doc["updated_at"] = now_ts
+        write_atomic_json(store_path, doc, fsync_dir=True, mode=0o600)
+        return {"recorded": True, "event_id": event_id, "doc": doc}
+
+
+def record_turn_failure_event(
+    event: Mapping[str, Any],
+    paths: Optional[RsiPaths] = None,
+) -> Dict[str, Any]:
+    """Records a deduplicated inner-loop turn failure event into `unreviewed-failures.json:turn_failure_events` (`0o600`)."""
+    if not isinstance(event, Mapping):
+        raise ValueError("event must be a mapping")
+    resolved = paths or resolve_rsi_paths()
+    now_ts = to_sqlite_utc_now()
+    rec = dict(event)
+    event_id = str(rec.get("event_id") or "").strip()
+    if not event_id:
+        import hashlib
+
+        basis = f"{rec.get('turn_id', '')}|{rec.get('repo_id', '')}|{rec.get('failure_category', '')}|{rec.get('summary', '')}"
+        event_id = f"tfe-{hashlib.sha256(basis.encode('utf-8')).hexdigest()[:16]}"
+        rec["event_id"] = event_id
+    rec.setdefault("recorded_at", now_ts)
+    rec.setdefault("reviewed", False)
+    rec.setdefault("reviewed_run_id", None)
+    rec.setdefault("reviewed_at", None)
+
+    with _state_file_mutex(resolved, resolved.unreviewed_failures_lock_path):
+        doc = _normalize_unreviewed_failures(read_json_safe(resolved.unreviewed_failures_path))
+        existing_ids = {str(e.get("event_id") or "") for e in doc["turn_failure_events"]}
+        if event_id in existing_ids:
+            return {"recorded": False, "event_id": event_id, "doc": doc}
+        doc["turn_failure_events"].append(rec)
+        if len(doc["turn_failure_events"]) > 500:
+            doc["turn_failure_events"] = doc["turn_failure_events"][-500:]
+        doc["updated_at"] = now_ts
+        write_atomic_json(resolved.unreviewed_failures_path, doc, fsync_dir=True, mode=0o600)
+        return {"recorded": True, "event_id": event_id, "doc": doc}
+
+
+def load_turn_failure_events(
+    *,
+    only_unreviewed: bool = True,
+    paths: Optional[RsiPaths] = None,
+) -> List[Dict[str, Any]]:
+    doc = load_unreviewed_failures(paths=paths)
+    events = list(doc.get("turn_failure_events") or [])
+    if only_unreviewed:
+        return [e for e in events if not e.get("reviewed")]
+    return events
+
+
+def mark_turn_failures_reviewed(
+    run_id: str,
+    event_ids: Sequence[str],
+    paths: Optional[RsiPaths] = None,
+) -> Dict[str, Any]:
+    resolved = paths or resolve_rsi_paths()
+    drop = {str(eid).strip() for eid in (event_ids or ()) if isinstance(eid, str) and eid.strip()}
+    with _state_file_mutex(resolved, resolved.unreviewed_failures_lock_path):
+        doc = _normalize_unreviewed_failures(read_json_safe(resolved.unreviewed_failures_path))
+        if not drop:
+            return doc
+        now_ts = to_sqlite_utc_now()
+        changed = False
+        for ev in doc["turn_failure_events"]:
+            if str(ev.get("event_id") or "") in drop:
+                ev["reviewed"] = True
+                ev["reviewed_run_id"] = str(run_id)
+                ev["reviewed_at"] = now_ts
+                changed = True
+        if changed:
+            doc["updated_at"] = now_ts
+            doc["last_reviewed_run_id"] = str(run_id)
+            doc["last_reviewed_at"] = now_ts
+            write_atomic_json(resolved.unreviewed_failures_path, doc, fsync_dir=True, mode=0o600)
+        return doc
+
+
+def get_unreviewed_failure_stats(
+    now_epoch: Optional[float] = None,
+    paths: Optional[RsiPaths] = None,
+) -> Dict[str, Any]:
+    """Aggregates unreviewed scored failures, unreviewed turn failure events, and unprocessed human feedback."""
+    import time as _time
+
+    now_sec = float(now_epoch) if now_epoch is not None else _time.time()
+    uf_doc = load_unreviewed_failures(paths=paths)
+    entries = list(uf_doc.get("entries") or [])
+    unreviewed_tfe = [e for e in (uf_doc.get("turn_failure_events") or []) if not e.get("reviewed")]
+    hf_doc = load_human_feedback_events(paths=paths)
+    unreviewed_hf = [e for e in (hf_doc.get("events") or []) if not e.get("processed")]
+
+    distinct_sids = {
+        str(e.get("session_id") or "").strip()
+        for e in entries
+        if str(e.get("session_id") or "").strip()
+    }
+
+    oldest_age_days = 0.0
+    for e in entries:
+        ep = _parse_iso_epoch_sec(e.get("recorded_at") or e.get("completed_at") or e.get("created_at"))
+        if ep is not None and now_sec >= ep:
+            age_d = (now_sec - ep) / 86400.0
+            if age_d > oldest_age_days:
+                oldest_age_days = age_d
+
+    return {
+        "distinct_failed_sessions": len(distinct_sids),
+        "oldest_failure_age_days": round(oldest_age_days, 3),
+        "unreviewed_failures": entries,
+        "unreviewed_turn_failure_count": len(unreviewed_tfe),
+        "unreviewed_turn_failure_events": unreviewed_tfe,
+        "unreviewed_human_feedback_count": len(unreviewed_hf),
+        "unreviewed_human_feedback_events": unreviewed_hf,
+    }
+
+
+def _quota_queue_paths(paths: Optional[RsiPaths] = None) -> Tuple[RsiPaths, Path, Path]:
+    resolved = paths or resolve_rsi_paths()
+    return (
+        resolved,
+        resolved.state_dir / "quota-queue.json",
+        resolved.state_dir / ".quota-queue.lock",
+    )
+
+
+def _normalize_quota_queue(raw: Any) -> Dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {
+            "version": 1,
+            "updated_at": None,
+            "pending_items": [],
+            "provider_cooldowns": {},
+        }
+    items = [dict(it) for it in (raw.get("pending_items") or []) if isinstance(it, Mapping)] if isinstance(raw.get("pending_items"), list) else []
+    cooldowns: Dict[str, Dict[str, Any]] = {}
+    if isinstance(raw.get("provider_cooldowns"), Mapping):
+        for k, v in raw["provider_cooldowns"].items():
+            if isinstance(v, Mapping):
+                cooldowns[str(k)] = dict(v)
+    return {
+        "version": 1,
+        "updated_at": raw.get("updated_at") if isinstance(raw.get("updated_at"), str) else None,
+        "pending_items": items,
+        "provider_cooldowns": cooldowns,
+    }
+
+
+def load_quota_queue(paths: Optional[RsiPaths] = None) -> Dict[str, Any]:
+    _, store_path, _ = _quota_queue_paths(paths)
+    with _STATE_RLOCK:
+        return _normalize_quota_queue(read_json_safe(store_path))
+
+
+def enqueue_quota_work(
+    item: Mapping[str, Any],
+    paths: Optional[RsiPaths] = None,
+) -> Dict[str, Any]:
+    """Enqueues deferred scoring/improve work into `state/quota-queue.json` (`0o600`)."""
+    resolved, store_path, lock_path = _quota_queue_paths(paths)
+    now_ts = to_sqlite_utc_now()
+    rec = dict(item)
+    item_id = str(rec.get("id") or "").strip()
+    if not item_id:
+        import hashlib
+
+        basis = f"{rec.get('kind', '')}|{rec.get('run_id', '')}|{rec.get('turn_id', '')}|{rec.get('provider', '')}"
+        item_id = f"qq-{hashlib.sha256(basis.encode('utf-8')).hexdigest()[:14]}"
+        rec["id"] = item_id
+    rec.setdefault("enqueued_at", now_ts)
+    rec.setdefault("attempts", 1)
+
+    with _state_file_mutex(resolved, lock_path):
+        doc = _normalize_quota_queue(read_json_safe(store_path))
+        updated = False
+        for i, existing in enumerate(doc["pending_items"]):
+            if str(existing.get("id") or "") == item_id:
+                merged = dict(existing)
+                merged.update(rec)
+                merged["attempts"] = int(existing.get("attempts") or 1) + 1
+                doc["pending_items"][i] = merged
+                updated = True
+                break
+        if not updated:
+            doc["pending_items"].append(rec)
+        doc["updated_at"] = now_ts
+        write_atomic_json(store_path, doc, fsync_dir=True, mode=0o600)
+        return doc
+
+
+def get_due_quota_work(
+    now_epoch: Optional[float] = None,
+    paths: Optional[RsiPaths] = None,
+) -> List[Dict[str, Any]]:
+    import time as _time
+
+    now_sec = float(now_epoch) if now_epoch is not None else _time.time()
+    doc = load_quota_queue(paths=paths)
+    due: List[Dict[str, Any]] = []
+    for item in doc["pending_items"]:
+        not_before = _parse_iso_epoch_sec(item.get("not_before_iso") or item.get("reset_at_iso"))
+        if not_before is None or now_sec >= not_before:
+            due.append(dict(item))
+    return due
+
+
+def dequeue_quota_work(
+    item_ids: Sequence[str],
+    paths: Optional[RsiPaths] = None,
+) -> Dict[str, Any]:
+    resolved, store_path, lock_path = _quota_queue_paths(paths)
+    drop = {str(i).strip() for i in (item_ids or ()) if isinstance(i, str) and i.strip()}
+    if not drop:
+        return load_quota_queue(paths=resolved)
+    with _state_file_mutex(resolved, lock_path):
+        doc = _normalize_quota_queue(read_json_safe(store_path))
+        before = len(doc["pending_items"])
+        doc["pending_items"] = [it for it in doc["pending_items"] if str(it.get("id") or "") not in drop]
+        if len(doc["pending_items"]) != before:
+            doc["updated_at"] = to_sqlite_utc_now()
+            write_atomic_json(store_path, doc, fsync_dir=True, mode=0o600)
+        return doc
+
+
+def record_provider_cooldown(
+    provider_key: str,
+    *,
+    reset_at_iso: Optional[str] = None,
+    cooldown_sec: float = 300.0,
+    reason: str = "rate_limited",
+    paths: Optional[RsiPaths] = None,
+) -> Dict[str, Any]:
+    import datetime as _dt
+    import time as _time
+
+    resolved, store_path, lock_path = _quota_queue_paths(paths)
+    now_ts = to_sqlite_utc_now()
+    eff_reset = reset_at_iso
+    if not eff_reset:
+        until_dt = _dt.datetime.fromtimestamp(_time.time() + max(1.0, float(cooldown_sec)), tz=_dt.timezone.utc)
+        eff_reset = until_dt.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    with _state_file_mutex(resolved, lock_path):
+        doc = _normalize_quota_queue(read_json_safe(store_path))
+        doc["provider_cooldowns"][str(provider_key)] = {
+            "provider": str(provider_key),
+            "reset_at_iso": eff_reset,
+            "reason": str(reason or "rate_limited"),
+            "recorded_at": now_ts,
+        }
+        doc["updated_at"] = now_ts
+        write_atomic_json(store_path, doc, fsync_dir=True, mode=0o600)
+        return doc
+
+
+def is_provider_in_cooldown(
+    provider_key: str,
+    *,
+    now_epoch: Optional[float] = None,
+    paths: Optional[RsiPaths] = None,
+) -> Dict[str, Any]:
+    import time as _time
+
+    now_sec = float(now_epoch) if now_epoch is not None else _time.time()
+    doc = load_quota_queue(paths=paths)
+    rec = doc["provider_cooldowns"].get(str(provider_key))
+    if not isinstance(rec, Mapping):
+        return {"in_cooldown": False, "reset_at_iso": None, "wait_sec": 0.0, "reason": None}
+    reset_ep = _parse_iso_epoch_sec(rec.get("reset_at_iso"))
+    if reset_ep is None or now_sec >= reset_ep:
+        return {"in_cooldown": False, "reset_at_iso": rec.get("reset_at_iso"), "wait_sec": 0.0, "reason": None}
+    return {
+        "in_cooldown": True,
+        "reset_at_iso": rec.get("reset_at_iso"),
+        "wait_sec": round(max(0.0, reset_ep - now_sec), 2),
+        "reason": rec.get("reason"),
+    }
+
+
+def get_earliest_quota_reset(
+    *,
+    provider_keys: Optional[Sequence[str]] = None,
+    now_epoch: Optional[float] = None,
+    paths: Optional[RsiPaths] = None,
+) -> Optional[Dict[str, Any]]:
+    import time as _time
+
+    now_sec = float(now_epoch) if now_epoch is not None else _time.time()
+    doc = load_quota_queue(paths=paths)
+    allowed = {str(k) for k in provider_keys} if provider_keys is not None else None
+    best: Optional[Tuple[float, Dict[str, Any]]] = None
+    for pk, rec in doc["provider_cooldowns"].items():
+        if allowed is not None and pk not in allowed:
+            continue
+        ep = _parse_iso_epoch_sec(rec.get("reset_at_iso"))
+        if ep is not None and ep > now_sec:
+            if best is None or ep < best[0]:
+                best = (ep, {"provider": pk, "reset_at_iso": rec.get("reset_at_iso"), "wait_sec": round(ep - now_sec, 2), "reason": rec.get("reason")})
+    return best[1] if best is not None else None
+
+
+def _improve_runs_paths(paths: Optional[RsiPaths] = None) -> Tuple[RsiPaths, Path, Path]:
+    resolved = paths or resolve_rsi_paths()
+    return (
+        resolved,
+        resolved.state_dir / "improve-runs.json",
+        resolved.state_dir / ".improve-runs.lock",
+    )
+
+
+def _normalize_improve_runs(raw: Any) -> Dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {"version": 1, "updated_at": None, "runs": []}
+    runs = [dict(r) for r in (raw.get("runs") or []) if isinstance(r, Mapping)] if isinstance(raw.get("runs"), list) else []
+    return {
+        "version": 1,
+        "updated_at": raw.get("updated_at") if isinstance(raw.get("updated_at"), str) else None,
+        "runs": runs[-200:],
+    }
+
+
+def record_improve_run(
+    run_entry: Mapping[str, Any],
+    paths: Optional[RsiPaths] = None,
+) -> Dict[str, Any]:
+    resolved, store_path, lock_path = _improve_runs_paths(paths)
+    now_ts = to_sqlite_utc_now()
+    rec = dict(run_entry)
+    rec.setdefault("completed_at", now_ts)
+    with _state_file_mutex(resolved, lock_path):
+        doc = _normalize_improve_runs(read_json_safe(store_path))
+        doc["runs"].append(rec)
+        doc["runs"] = doc["runs"][-200:]
+        doc["updated_at"] = now_ts
+        write_atomic_json(store_path, doc, fsync_dir=True, mode=0o600)
+        return doc
+
+
+def load_last_improve_run(paths: Optional[RsiPaths] = None) -> Optional[Dict[str, Any]]:
+    _, store_path, _ = _improve_runs_paths(paths)
+    with _STATE_RLOCK:
+        doc = _normalize_improve_runs(read_json_safe(store_path))
+        return dict(doc["runs"][-1]) if doc["runs"] else None
 

@@ -1782,6 +1782,244 @@ def _parse_sources_set(sources: Optional[str]) -> Set[str]:
     return out or {"platodoom", "sandcastle"}
 
 
+def _build_explicit_extract_candidates(
+    *,
+    explicit_session_ids: Sequence[str],
+    explicit_log_paths: Sequence[str],
+    explicit_blackboard_paths: Sequence[str],
+    explicit_platodoom_session_dirs: Sequence[str],
+    extra_session_meta_by_id: Optional[Mapping[str, Mapping[str, Any]]],
+    scored_set: Set[str],
+    internal_set: Set[str],
+    force_rescore: bool,
+    now_ms: float,
+    resolved_paths: RsiPaths,
+    stats: Dict[str, int],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], Set[str]]:
+    """O(k) targeted candidate discovery for post-turn AFK outer-loop RSI (skips home scans)."""
+    platodoom_out: List[Dict[str, Any]] = []
+    bb_out: List[Dict[str, Any]] = []
+    sc_log_cands: List[Dict[str, Any]] = []
+    suppressed_logs: Set[str] = set()
+    seen_sids: Set[str] = set()
+
+    extra_bb_paths: List[str] = []
+    extra_events_paths: List[str] = []
+    for raw_bb in explicit_blackboard_paths or ():
+        p = Path(str(raw_bb)).expanduser()
+        if not p.is_file():
+            continue
+        rp = os.path.realpath(p)
+        if rp.endswith("-events.ndjson") or rp.endswith("events.ndjson"):
+            extra_events_paths.append(rp)
+        else:
+            extra_bb_paths.append(rp)
+            cand_ev = p.parent / p.name.replace("-blackboard.json", "-events.ndjson")
+            if cand_ev.is_file():
+                extra_events_paths.append(os.path.realpath(cand_ev))
+            # Suppress raw .sandcastle/logs/*.log in the same dir when Blackboard covers the run
+            try:
+                for ent in os.scandir(p.parent):
+                    if ent.is_file() and ent.name.endswith(".log"):
+                        suppressed_logs.add(os.path.realpath(ent.path))
+            except OSError:
+                pass
+
+    # 1. Explicit platodoom session directories (each has session.json + omp/*.jsonl or transcript.jsonl)
+    for raw_dir in explicit_platodoom_session_dirs or ():
+        sdir = Path(str(raw_dir)).expanduser()
+        if not sdir.is_dir():
+            continue
+        stats["platodoom_dirs_scanned"] += 1
+        meta_json: Dict[str, Any] = {}
+        sess_json_path = sdir / "session.json"
+        if sess_json_path.is_file():
+            loaded = read_json_safe(sess_json_path)
+            if isinstance(loaded, dict):
+                meta_json = loaded
+        slug = sdir.name
+        sid = str(meta_json.get("session_slug") or meta_json.get("session_id") or slug).strip() or slug
+        if sid in seen_sids:
+            continue
+        if sid in internal_set:
+            stats["excluded_rsi_internal"] += 1
+            continue
+        if not force_rescore and sid in scored_set:
+            stats["excluded_watermark"] += 1
+            continue
+
+        omp_dir = sdir / "omp"
+        omp_paths: List[Path] = []
+        if omp_dir.is_dir():
+            try:
+                omp_paths = sorted(
+                    (Path(e.path) for e in os.scandir(omp_dir) if e.is_file() and e.name.endswith(".jsonl")),
+                    key=lambda p: p.name,
+                )
+            except OSError:
+                omp_paths = []
+        fallback_tp = sdir / "transcript.jsonl"
+        has_fallback_tp = fallback_tp.is_file()
+        if not omp_paths and not has_fallback_tp:
+            stats["excluded_missing_transcript"] += 1
+            continue
+
+        scan = _inspect_platodoom_session_files(
+            omp_paths=omp_paths,
+            transcript_path=fallback_tp if (not omp_paths and has_fallback_tp) else None,
+            paths=resolved_paths,
+        )
+        if scan["is_rsi_internal"]:
+            stats["excluded_rsi_internal"] += 1
+            register_rsi_internal_id(sid, paths=resolved_paths)
+            continue
+
+        primary_path = str(omp_paths[0]) if omp_paths else str(fallback_tp)
+        extra_meta = dict((extra_session_meta_by_id or {}).get(sid) or {})
+        ws = _strip_worktree_path_to_project_root(
+            str(extra_meta.get("workspace_path") or meta_json.get("workspace_dir") or scan.get("workspace_hint") or "")
+        )
+        # If any explicit sandcastle log belongs to the same session slug, suppress the raw duplicate log
+        if extra_meta.get("raw_log_path"):
+            try:
+                suppressed_logs.add(os.path.realpath(str(extra_meta["raw_log_path"])))
+            except OSError:
+                pass
+
+        rec: Dict[str, Any] = {
+            "session_id": sid,
+            "source": str(extra_meta.get("source") or meta_json.get("source") or "platodoom-afk"),
+            "title": str(extra_meta.get("title") or meta_json.get("title") or scan.get("first_user_prompt") or sid),
+            "created_at": str(meta_json.get("created_at") or scan.get("created_at") or _iso_from_ms(now_ms)),
+            "completed_at": str(meta_json.get("updated_at") or scan.get("completed_at") or _iso_from_ms(now_ms)),
+            "workspace_path": ws,
+            "model_used": str(extra_meta.get("model_used") or meta_json.get("active_model") or scan.get("model_used") or "unknown"),
+            "agent_role": extra_meta.get("agent_role") or meta_json.get("agent_role"),
+            "step_count": max(1, int(scan.get("step_count") or 0)),
+            "user_turn_count": max(1, int(scan.get("user_turn_count") or 0)),
+            "tool_call_count": int(scan.get("tool_call_count") or 0),
+            "file_edit_count": int(scan.get("file_edit_count") or 0),
+            "total_input_tokens": int(meta_json.get("total_prompt_tokens") or 0),
+            "total_output_tokens": int(meta_json.get("total_completion_tokens") or 0),
+            "transcript_path": primary_path,
+            "transcript_full_path": None,
+            "sandcastle_log_path": None,
+            "sandcastle_agent_file": extra_meta.get("sandcastle_agent_file"),
+            "sandcastle_branch": extra_meta.get("sandcastle_branch") or meta_json.get("branch"),
+            "loaded_skills": list(scan.get("loaded_skills") or ()),
+            "blackboard_paths": list(dict.fromkeys([*(extra_meta.get("blackboard_paths") or ()), *extra_bb_paths])),
+            "events_paths": list(dict.fromkeys([*(extra_meta.get("events_paths") or ()), *extra_events_paths])),
+            "omp_log_paths": [],
+            "_omp_transcript_paths": [str(p) for p in omp_paths],
+            "_session_dir": str(sdir),
+            "_diff_hints": {
+                "git_commit_shas": list(scan.get("git_commit_shas") or ()),
+                "edit_tool_calls": list(scan.get("edit_tool_calls") or ()),
+                "truncated_edit_step_indices": set(),
+            },
+        }
+        for mk, mv in extra_meta.items():
+            if mk not in rec or rec[mk] in (None, "", []):
+                rec[mk] = mv
+        seen_sids.add(sid)
+        platodoom_out.append(rec)
+
+    # 2. Explicit Blackboard files (as standalone session when no platodoom session already carries them)
+    for bb_fp in extra_bb_paths:
+        bb_p = Path(bb_fp)
+        bb_sid = (
+            bb_p.parent.name
+            if bb_p.name.lower() == "blackboard.jsonl"
+            else re.sub(r"-blackboard\.json$", "", bb_p.stem, flags=re.IGNORECASE)
+        )
+        if bb_sid in seen_sids or bb_sid in internal_set:
+            continue
+        if not force_rescore and bb_sid in scored_set:
+            stats["excluded_watermark"] += 1
+            continue
+        try:
+            mtime_ms = os.stat(bb_fp).st_mtime * 1000.0
+        except OSError:
+            mtime_ms = now_ms
+        extra_meta = dict((extra_session_meta_by_id or {}).get(bb_sid) or {})
+        bb_rec: Dict[str, Any] = {
+            "session_id": bb_sid,
+            "source": "sandcastle-blackboard",
+            "title": str(extra_meta.get("title") or f"Sandcastle Blackboard ({bb_sid})"),
+            "created_at": _iso_from_ms(mtime_ms),
+            "completed_at": _iso_from_ms(mtime_ms),
+            "workspace_path": _strip_worktree_path_to_project_root(extra_meta.get("workspace_path")),
+            "model_used": str(extra_meta.get("model_used") or "sandcastle-swarm"),
+            "agent_role": str(extra_meta.get("agent_role") or "coordinator"),
+            "step_count": 1,
+            "tool_call_count": 0,
+            "file_edit_count": 0,
+            "total_input_tokens": 0,
+            "total_output_tokens": 0,
+            "transcript_path": bb_fp,
+            "transcript_full_path": None,
+            "sandcastle_log_path": None,
+            "sandcastle_agent_file": None,
+            "sandcastle_branch": extra_meta.get("sandcastle_branch"),
+            "blackboard_paths": [bb_fp],
+            "events_paths": list(extra_events_paths),
+            "loaded_skills": [],
+            "_diff_hints": {},
+        }
+        seen_sids.add(bb_sid)
+        bb_out.append(bb_rec)
+
+    # 3. Explicit raw Sandcastle logs (suppressed automatically if already linked/covered above)
+    for raw_lp in explicit_log_paths or ():
+        lp = Path(str(raw_lp)).expanduser()
+        if not lp.is_file():
+            continue
+        rp_log = os.path.realpath(lp)
+        if rp_log in suppressed_logs:
+            stats["suppressed_duplicate_sandcastle_logs"] += 1
+            continue
+        try:
+            st = os.stat(rp_log)
+        except OSError:
+            continue
+        probed = _probe_sandcastle_log_header(rp_log)
+        probed["mtime_ms"] = st.st_mtime * 1000.0
+        sc_log_cands.append(probed)
+
+    # 4. Explicit AGY brain conversation IDs
+    explicit_brain_rows: Dict[str, Dict[str, Any]] = {}
+    for cid in explicit_session_ids or ():
+        clean_cid = str(cid or "").strip()
+        if not clean_cid or clean_cid in seen_sids:
+            continue
+        tp = resolved_paths.brain_dir / clean_cid / ".system_generated" / "logs" / "transcript.jsonl"
+        if tp.is_file():
+            try:
+                mtime_ms = os.stat(tp).st_mtime * 1000.0
+            except OSError:
+                mtime_ms = now_ms
+            extra_meta = dict((extra_session_meta_by_id or {}).get(clean_cid) or {})
+            ws = extra_meta.get("workspace_path")
+            explicit_brain_rows[clean_cid] = {
+                "conversation_id": clean_cid,
+                "title": str(extra_meta.get("title") or clean_cid),
+                "step_count": 0,
+                "last_modified_time": _iso_from_ms(mtime_ms),
+                "workspace_uris": json.dumps([f"file://{ws}"] if ws else []),
+                "status": "CASCADE_RUN_STATUS_IDLE",
+                "agent_name": str(extra_meta.get("agent_role") or ""),
+                "parent_conversation_id": "",
+                "nesting_depth": 0,
+                "not_fully_idle": 0,
+                "killed": 0,
+                "app_data_dir": "antigravity-cli",
+            }
+
+    stats["platodoom_sessions_found"] = len(platodoom_out)
+    stats["sandcastle_logs_scanned"] = len(sc_log_cands)
+    return platodoom_out, bb_out, sc_log_cands, suppressed_logs, explicit_brain_rows  # type: ignore[return-value]
+
+
 def run_extract_stage(
     run_id: str,
     mode: str = "weekly",
@@ -1798,6 +2036,11 @@ def run_extract_stage(
     include_recent: bool = False,
     scan_roots: Optional[Sequence[Union[Path, str]]] = None,
     env: Optional[Mapping[str, str]] = None,
+    explicit_session_ids: Optional[Sequence[str]] = None,
+    explicit_log_paths: Optional[Sequence[str]] = None,
+    explicit_blackboard_paths: Optional[Sequence[str]] = None,
+    explicit_platodoom_session_dirs: Optional[Sequence[str]] = None,
+    extra_session_meta_by_id: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Executes Step 1 (`extract`): discovery, deduplication, Qwen coalescing, FS-011 zero-LLM filtering,
     3-pass joint secret scrubbing, `0o600` filtered traces & redacted diffs, and `manifest.json`."""
@@ -1887,182 +2130,215 @@ def run_extract_stage(
 
     _check_cancelled(cancel_event)
 
-    # 1. Authoritative `platodoom` terminal chat discovery
+    explicit_mode = any(
+        x is not None and len(x) > 0
+        for x in (
+            explicit_session_ids,
+            explicit_log_paths,
+            explicit_blackboard_paths,
+            explicit_platodoom_session_dirs,
+        )
+    )
+
     platodoom_eligible: List[Dict[str, Any]] = []
     suppressed_sandcastle_log_paths: Set[str] = set()
-    if "platodoom" in enabled_sources:
-        plato_res = discover_platodoom_sessions(
-            scan_roots=scan_roots or (),
-            since_ms=since_sandcastle_ms,
-            now_ms=now_ms,
-            include_recent=include_recent,
-            paths=resolved_paths,
-            env=eff_env,
-            cancel_event=cancel_event,
-        )
-        p_stats = plato_res["stats"]
-        for k in (
-            "platodoom_dirs_scanned",
-            "excluded_synthetic",
-            "excluded_zero_turn_stub",
-            "excluded_active_or_recent",
-            "excluded_rsi_internal",
-            "excluded_missing_transcript",
-            "deduplicated_inodes",
-        ):
-            stats[k] += int(p_stats.get(k, 0))
-        suppressed_sandcastle_log_paths.update(plato_res.get("suppressed_sandcastle_log_paths") or ())
-        for ps in plato_res["sessions"]:
-            sid = ps["session_id"]
-            if session_filter and sid != session_filter:
-                continue
-            if sid in internal_set:
-                stats["excluded_rsi_internal"] += 1
-                continue
-            if not force_rescore and sid in scored_set:
-                stats["excluded_watermark"] += 1
-                continue
-            platodoom_eligible.append(ps)
-        stats["platodoom_sessions_found"] = len(platodoom_eligible)
-
-    # 2. Optional AGY brain discovery
     db_rows: List[Dict[str, Any]] = []
     db_workspace_paths: List[str] = []
     db_workspace_seen: Set[str] = set()
     db_row_by_id: Dict[str, Dict[str, Any]] = {}
-    if "agy" in enabled_sources:
-        db_rows = query_brain_candidates(since_sql_utc, paths=resolved_paths)
-        stats["db_candidates"] = len(db_rows)
-        for row in db_rows:
-            cid = row["conversation_id"]
-            db_row_by_id[cid] = row
-            for wp in _parse_workspace_uris(row.get("workspace_uris")):
-                if wp not in db_workspace_seen:
-                    db_workspace_seen.add(wp)
-                    db_workspace_paths.append(wp)
-
-        if resolved_paths.brain_dir.is_dir():
-            try:
-                with os.scandir(resolved_paths.brain_dir) as it:
-                    for ent in it:
-                        _check_cancelled(cancel_event)
-                        try:
-                            if not ent.is_dir(follow_symlinks=True) or ent.name in db_row_by_id:
-                                continue
-                        except OSError:
-                            continue
-                        tp = Path(ent.path) / ".system_generated" / "logs" / "transcript.jsonl"
-                        try:
-                            st = os.stat(tp)
-                        except OSError:
-                            continue
-                        mtime_ms = st.st_mtime * 1000.0
-                        if mtime_ms >= since_brain_ms:
-                            db_row_by_id[ent.name] = {
-                                "conversation_id": ent.name,
-                                "title": "",
-                                "step_count": 0,
-                                "last_modified_time": _iso_from_ms(mtime_ms),
-                                "workspace_uris": "[]",
-                                "status": "CASCADE_RUN_STATUS_IDLE",
-                                "agent_name": "",
-                                "parent_conversation_id": "",
-                                "nesting_depth": 0,
-                                "not_fully_idle": 0,
-                                "killed": 0,
-                                "app_data_dir": "antigravity-cli",
-                            }
-            except OSError:
-                pass
-
-    # 3. Sandcastle Blackboard & log discovery (suppressing redundant raw .sandcastle/logs/*.log
-    #    whenever already linked to a primary transcript OR covered by a Sandcastle Blackboard)
     sandcastle_candidates: List[Dict[str, Any]] = []
     standalone_blackboard_eligible: List[Dict[str, Any]] = []
-    if "sandcastle" in enabled_sources:
-        extra_ws_for_sc = list(db_workspace_paths)
-        if scan_roots:
-            for r in scan_roots:
-                extra_ws_for_sc.append(str(r))
 
-        seen_bb_inodes: Set[Tuple[int, int]] = set()
-        for ws_raw in list(dict.fromkeys(extra_ws_for_sc)):
-            ws_bb = _discover_linked_blackboards(ws_raw, seen_inodes=seen_bb_inodes)
-            if not ws_bb["blackboard_paths"]:
-                continue
-            for bb_fp in ws_bb["blackboard_paths"]:
-                try:
-                    bb_st = os.stat(bb_fp)
-                except OSError:
+    if explicit_mode:
+        (
+            platodoom_eligible,
+            standalone_blackboard_eligible,
+            sandcastle_candidates,
+            suppressed_sandcastle_log_paths,
+            explicit_brain_rows,
+        ) = _build_explicit_extract_candidates(
+            explicit_session_ids=explicit_session_ids or (),
+            explicit_log_paths=explicit_log_paths or (),
+            explicit_blackboard_paths=explicit_blackboard_paths or (),
+            explicit_platodoom_session_dirs=explicit_platodoom_session_dirs or (),
+            extra_session_meta_by_id=extra_session_meta_by_id,
+            scored_set=scored_set,
+            internal_set=internal_set,
+            force_rescore=force_rescore,
+            now_ms=now_ms,
+            resolved_paths=resolved_paths,
+            stats=stats,
+        )
+        db_row_by_id.update(explicit_brain_rows)
+        include_recent = True
+    else:
+        # 1. Authoritative `platodoom` terminal chat discovery
+        if "platodoom" in enabled_sources:
+            plato_res = discover_platodoom_sessions(
+                scan_roots=scan_roots or (),
+                since_ms=since_sandcastle_ms,
+                now_ms=now_ms,
+                include_recent=include_recent,
+                paths=resolved_paths,
+                env=eff_env,
+                cancel_event=cancel_event,
+            )
+            p_stats = plato_res["stats"]
+            for k in (
+                "platodoom_dirs_scanned",
+                "excluded_synthetic",
+                "excluded_zero_turn_stub",
+                "excluded_active_or_recent",
+                "excluded_rsi_internal",
+                "excluded_missing_transcript",
+                "deduplicated_inodes",
+            ):
+                stats[k] += int(p_stats.get(k, 0))
+            suppressed_sandcastle_log_paths.update(plato_res.get("suppressed_sandcastle_log_paths") or ())
+            for ps in plato_res["sessions"]:
+                sid = ps["session_id"]
+                if session_filter and sid != session_filter:
                     continue
-                bb_mtime_ms = bb_st.st_mtime * 1000.0
-                if not include_recent and (now_ms - bb_mtime_ms) < FIVE_MINUTES_MS:
-                    stats["excluded_active_or_recent"] += 1
-                    continue
-                if since_sandcastle_ms > 0 and bb_mtime_ms < since_sandcastle_ms:
-                    continue
-                bb_p = Path(bb_fp)
-                bb_sid = (
-                    bb_p.parent.name
-                    if bb_p.name.lower() == "blackboard.jsonl"
-                    else re.sub(r"-blackboard\.json$", "", bb_p.stem, flags=re.IGNORECASE)
-                )
-                if session_filter and bb_sid != session_filter:
-                    continue
-                if bb_sid in internal_set:
+                if sid in internal_set:
                     stats["excluded_rsi_internal"] += 1
                     continue
-                if not force_rescore and bb_sid in scored_set:
+                if not force_rescore and sid in scored_set:
                     stats["excluded_watermark"] += 1
                     continue
-                standalone_blackboard_eligible.append(
-                    {
-                        "session_id": bb_sid,
-                        "source": "sandcastle-blackboard",
-                        "title": f"Sandcastle Blackboard ({bb_sid})",
-                        "created_at": _iso_from_ms(bb_mtime_ms),
-                        "completed_at": _iso_from_ms(bb_mtime_ms),
-                        "workspace_path": _strip_worktree_path_to_project_root(ws_raw),
-                        "model_used": "sandcastle-swarm",
-                        "agent_role": "coordinator",
-                        "step_count": 1,
-                        "tool_call_count": 0,
-                        "file_edit_count": 0,
-                        "total_input_tokens": 0,
-                        "total_output_tokens": 0,
-                        "transcript_path": bb_fp,
-                        "transcript_full_path": None,
-                        "sandcastle_log_path": None,
-                        "sandcastle_agent_file": None,
-                        "sandcastle_branch": None,
-                        "blackboard_paths": [bb_fp],
-                        "events_paths": list(ws_bb["events_paths"]),
-                        "loaded_skills": [],
-                        "_diff_hints": {},
-                    }
-                )
-            for lrp in ws_bb["linked_raw_log_paths"]:
-                suppressed_sandcastle_log_paths.add(lrp)
+                platodoom_eligible.append(ps)
+            stats["platodoom_sessions_found"] = len(platodoom_eligible)
 
-        raw_sc_cands = discover_sandcastle_log_files(
-            extra_workspace_paths=extra_ws_for_sc,
-            since_ms=since_sandcastle_ms,
-            now_ms=now_ms,
-            paths=resolved_paths,
-            cancel_event=cancel_event,
-            scan_roots=scan_roots,
-            env=eff_env,
-        )
-        for sc_item in raw_sc_cands:
-            try:
-                rp_log = os.path.realpath(sc_item["log_path"])
-            except OSError:
-                rp_log = str(sc_item["log_path"])
-            if rp_log in suppressed_sandcastle_log_paths:
-                stats["suppressed_duplicate_sandcastle_logs"] += 1
-                continue
-            sandcastle_candidates.append(sc_item)
-        stats["sandcastle_logs_scanned"] = len(sandcastle_candidates)
+        # 2. Optional AGY brain discovery
+        if "agy" in enabled_sources:
+            db_rows = query_brain_candidates(since_sql_utc, paths=resolved_paths)
+            stats["db_candidates"] = len(db_rows)
+            for row in db_rows:
+                cid = row["conversation_id"]
+                db_row_by_id[cid] = row
+                for wp in _parse_workspace_uris(row.get("workspace_uris")):
+                    if wp not in db_workspace_seen:
+                        db_workspace_seen.add(wp)
+                        db_workspace_paths.append(wp)
+
+            if resolved_paths.brain_dir.is_dir():
+                try:
+                    with os.scandir(resolved_paths.brain_dir) as it:
+                        for ent in it:
+                            _check_cancelled(cancel_event)
+                            try:
+                                if not ent.is_dir(follow_symlinks=True) or ent.name in db_row_by_id:
+                                    continue
+                            except OSError:
+                                continue
+                            tp = Path(ent.path) / ".system_generated" / "logs" / "transcript.jsonl"
+                            try:
+                                st = os.stat(tp)
+                            except OSError:
+                                continue
+                            mtime_ms = st.st_mtime * 1000.0
+                            if mtime_ms >= since_brain_ms:
+                                db_row_by_id[ent.name] = {
+                                    "conversation_id": ent.name,
+                                    "title": "",
+                                    "step_count": 0,
+                                    "last_modified_time": _iso_from_ms(mtime_ms),
+                                    "workspace_uris": "[]",
+                                    "status": "CASCADE_RUN_STATUS_IDLE",
+                                    "agent_name": "",
+                                    "parent_conversation_id": "",
+                                    "nesting_depth": 0,
+                                    "not_fully_idle": 0,
+                                    "killed": 0,
+                                    "app_data_dir": "antigravity-cli",
+                                }
+                except OSError:
+                    pass
+
+        # 3. Sandcastle Blackboard & log discovery
+        if "sandcastle" in enabled_sources:
+            extra_ws_for_sc = list(db_workspace_paths)
+            if scan_roots:
+                for r in scan_roots:
+                    extra_ws_for_sc.append(str(r))
+
+            seen_bb_inodes: Set[Tuple[int, int]] = set()
+            for ws_raw in list(dict.fromkeys(extra_ws_for_sc)):
+                ws_bb = _discover_linked_blackboards(ws_raw, seen_inodes=seen_bb_inodes)
+                if not ws_bb["blackboard_paths"]:
+                    continue
+                for bb_fp in ws_bb["blackboard_paths"]:
+                    try:
+                        bb_st = os.stat(bb_fp)
+                    except OSError:
+                        continue
+                    bb_mtime_ms = bb_st.st_mtime * 1000.0
+                    if not include_recent and (now_ms - bb_mtime_ms) < FIVE_MINUTES_MS:
+                        stats["excluded_active_or_recent"] += 1
+                        continue
+                    if since_sandcastle_ms > 0 and bb_mtime_ms < since_sandcastle_ms:
+                        continue
+                    bb_p = Path(bb_fp)
+                    bb_sid = (
+                        bb_p.parent.name
+                        if bb_p.name.lower() == "blackboard.jsonl"
+                        else re.sub(r"-blackboard\.json$", "", bb_p.stem, flags=re.IGNORECASE)
+                    )
+                    if session_filter and bb_sid != session_filter:
+                        continue
+                    if bb_sid in internal_set:
+                        stats["excluded_rsi_internal"] += 1
+                        continue
+                    if not force_rescore and bb_sid in scored_set:
+                        stats["excluded_watermark"] += 1
+                        continue
+                    standalone_blackboard_eligible.append(
+                        {
+                            "session_id": bb_sid,
+                            "source": "sandcastle-blackboard",
+                            "title": f"Sandcastle Blackboard ({bb_sid})",
+                            "created_at": _iso_from_ms(bb_mtime_ms),
+                            "completed_at": _iso_from_ms(bb_mtime_ms),
+                            "workspace_path": _strip_worktree_path_to_project_root(ws_raw),
+                            "model_used": "sandcastle-swarm",
+                            "agent_role": "coordinator",
+                            "step_count": 1,
+                            "tool_call_count": 0,
+                            "file_edit_count": 0,
+                            "total_input_tokens": 0,
+                            "total_output_tokens": 0,
+                            "transcript_path": bb_fp,
+                            "transcript_full_path": None,
+                            "sandcastle_log_path": None,
+                            "sandcastle_agent_file": None,
+                            "sandcastle_branch": None,
+                            "blackboard_paths": [bb_fp],
+                            "events_paths": list(ws_bb["events_paths"]),
+                            "loaded_skills": [],
+                            "_diff_hints": {},
+                        }
+                    )
+                for lrp in ws_bb["linked_raw_log_paths"]:
+                    suppressed_sandcastle_log_paths.add(lrp)
+
+            raw_sc_cands = discover_sandcastle_log_files(
+                extra_workspace_paths=extra_ws_for_sc,
+                since_ms=since_sandcastle_ms,
+                now_ms=now_ms,
+                paths=resolved_paths,
+                cancel_event=cancel_event,
+                scan_roots=scan_roots,
+                env=eff_env,
+            )
+            for sc_item in raw_sc_cands:
+                try:
+                    rp_log = os.path.realpath(sc_item["log_path"])
+                except OSError:
+                    rp_log = str(sc_item["log_path"])
+                if rp_log in suppressed_sandcastle_log_paths:
+                    stats["suppressed_duplicate_sandcastle_logs"] += 1
+                    continue
+                sandcastle_candidates.append(sc_item)
+            stats["sandcastle_logs_scanned"] = len(sandcastle_candidates)
 
     gemini_log_by_conv_id: Dict[str, Dict[str, Any]] = {}
     standalone_qwen_logs: List[Dict[str, Any]] = []
@@ -2152,7 +2428,7 @@ def run_extract_stage(
             return None
 
         tp_mtime_ms = tp_stat.st_mtime * 1000.0
-        if (now_ms - tp_mtime_ms) < FIVE_MINUTES_MS:
+        if not include_recent and (now_ms - tp_mtime_ms) < FIVE_MINUTES_MS:
             _inc_stat("excluded_active_or_recent")
             return None
 
@@ -2479,6 +2755,10 @@ def run_extract_stage(
             "events_paths": ev_paths,
             "omp_log_paths": list(session.get("omp_log_paths") or ()),
         }
+        if extra_session_meta_by_id and sid in extra_session_meta_by_id:
+            for mk, mv in extra_session_meta_by_id[sid].items():
+                if not mk.startswith("_") and (mk not in public_session or public_session[mk] in (None, "", [])):
+                    public_session[mk] = mv
         return public_session
 
     finalized_sessions: List[Dict[str, Any]] = []

@@ -1517,7 +1517,7 @@ def render_compact_top_left_welcome(session: Any) -> str:
             dim(ws_display),
             "",
             f"{bar} {mode_label} {bold('is the active agent mode')}",
-            f"{bar} {dim('Use /model, /vision, /attach, /auth, /plan, /build, /films, or /help · Ctrl+C or /exit to quit')}",
+            f"{bar} {dim('Use /model, /vision, /attach, /auth, /plan, /build, /afk, /films, or /help · Ctrl+C or /exit to quit')}",
         ]
     )
 
@@ -2532,6 +2532,29 @@ def run_interactive_repl(
                         output_fn(b_cyan("[platodoom] Onboarding state reset. Run `/auth` or restart platodoom to set up credentials."))
                         continue
                     try:
+                        auth_tokens = shlex.split(cmd_arg) if cmd_arg else []
+                    except ValueError:
+                        auth_tokens = []
+                    if auth_tokens and auth_tokens[0].lower() in ("telegram", "afk"):
+                        from platodoom.afk.onboarding import run_auth_afk_cli
+
+                        afk_auth_env = (
+                            session.env
+                            if getattr(session, "_explicit_env", False) and isinstance(getattr(session, "env", None), dict)
+                            else os.environ
+                        )
+                        try:
+                            run_auth_afk_cli(
+                                auth_tokens,
+                                env=afk_auth_env,
+                                output_fn=output_fn,
+                            )
+                        except KeyboardInterrupt:
+                            output_fn(dim("\n[platodoom auth] Cancelled. Returning to active REPL session."))
+                        except Exception as exc:
+                            output_fn(red(f"[platodoom auth] Error: {exc}"))
+                        continue
+                    try:
                         run_interactive_onboarding(
                             getattr(session, "config", None),
                             force=True,
@@ -2710,6 +2733,31 @@ def run_interactive_repl(
                         output_fn(dim("\n[platodoom rsi] Cancelled. Returning to active REPL session."))
                     except Exception as exc:
                         output_fn(red(f"[platodoom rsi] Error: {exc}"))
+                    continue
+                elif cmd_root == "/afk":
+                    from platodoom.afk.cli import run_afk_cli
+
+                    try:
+                        afk_argv = shlex.split(cmd_arg) if cmd_arg else ["--help"]
+                    except ValueError as exc:
+                        output_fn(red(f"Invalid /afk arguments: {exc}"))
+                        continue
+                    try:
+                        afk_env = (
+                            session.env
+                            if getattr(session, "_explicit_env", False) and isinstance(getattr(session, "env", None), dict)
+                            else os.environ
+                        )
+                        run_afk_cli(
+                            afk_argv,
+                            active_session=session,
+                            output_fn=output_fn,
+                            env=afk_env,
+                        )
+                    except KeyboardInterrupt:
+                        output_fn(dim("\n[platodoom afk] Cancelled. Returning to active REPL session."))
+                    except Exception as exc:
+                        output_fn(red(f"[platodoom afk] Error: {exc}"))
                     continue
                 else:
                     slash_display_prompt: Optional[str] = None

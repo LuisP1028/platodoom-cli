@@ -350,7 +350,7 @@ class TestFS026Part1AfkFoundation(unittest.TestCase):
         self.assertIsNone(san["telegram_bot_token"])
         self.assertIsNone(san["afk_webhook_secret"])
 
-        # Static de-personalization audit across all 43 modules in platodoom/afk/
+        # Static de-personalization audit across all 59 modules in platodoom/afk/
         forbidden_literals = (
             "platodoom.com",
             "1e915170-f148-40e2-a5cf-bf97bc7c8442",
@@ -360,7 +360,7 @@ class TestFS026Part1AfkFoundation(unittest.TestCase):
             "MyCastle",
         )
         afk_files = list((REPO_ROOT / "platodoom" / "afk").rglob("*.py"))
-        self.assertEqual(len(afk_files), 43)
+        self.assertEqual(len(afk_files), 59)
         for py_file in afk_files:
             content = py_file.read_text(encoding="utf-8")
             for bad in forbidden_literals:
@@ -1427,9 +1427,9 @@ for line in sys.stdin:
         self.assertEqual(proc_tl.returncode, 0, proc_tl.stderr)
         self.assertTrue(json.loads(proc_tl.stdout)["ok"])
 
-        # Exact 134-entry parity between platodoom/bundle.py and bin/platodoom.mjs
+        # Exact 176-entry parity between platodoom/bundle.py and bin/platodoom.mjs
         py_manifest = list(plato_bundle.RUNTIME_BUNDLE_MANIFEST)
-        self.assertEqual(len(py_manifest), 134)
+        self.assertEqual(len(py_manifest), 176)
         mjs_text = (REPO_ROOT / "bin" / "platodoom.mjs").read_text(encoding="utf-8")
         m = re.search(r"const RUNTIME_BUNDLE_MANIFEST = \[(.*?)\];", mjs_text, re.DOTALL)
         self.assertIsNotNone(m)

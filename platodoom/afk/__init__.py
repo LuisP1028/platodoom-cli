@@ -221,6 +221,107 @@ from platodoom.afk.tunnel import (
     verify_tunnel_isolation,
     write_cloudflared_ingress_config,
 )
+from platodoom.afk.appliance import (
+    launch_detached_appliance,
+    read_daemon_status,
+    run_appliance_foreground,
+    run_catch_up_sync,
+    start_afk_daemon,
+    write_daemon_status,
+)
+from platodoom.afk.blackboard import BlackboardServer, bootstrap_shims
+from platodoom.afk.control_plane import (
+    ControlPlaneOutputError,
+    is_transient_infra_error,
+    run_exploratory_qa_turn,
+    run_orchestrator_recovery_stage,
+    run_orchestrator_stage,
+    run_sandcastle_engine_turn,
+    run_spec_review_stage,
+    run_spec_stage,
+    run_triage_stage,
+)
+from platodoom.afk.coordinator import (
+    collect_afk_status_snapshot,
+    correlate_human_feedback_events,
+    drain_afk_queue,
+    execute_turn_for_signal,
+    run_afk_cycle,
+    run_afk_preflight,
+    run_single_spec_turn,
+    stop_afk_daemon,
+)
+from platodoom.afk.evaluation_cascade import (
+    bind_unmatched_holdout_probes,
+    execute_gui_holdout_steps,
+    run_stage_a_fast_gate,
+    run_stage_b_live_capture,
+)
+from platodoom.afk.git_stacking import (
+    AfkStackingInvariantError,
+    cleanup_turn_worktree,
+    is_factory_scratch_path,
+    is_holdout_leak_path,
+    provision_turn_worktree,
+    stack_verified_turn_and_update_pr,
+    sync_repo_afk_branch_before_turn,
+)
+from platodoom.afk.holdout_checklist import (
+    HoldoutIsolationError,
+    append_holdout_regression_checks,
+    assert_holdout_outside_repo,
+    assert_no_holdout_leak_in_worktree,
+    assert_visible_text_clean_of_holdout,
+    generate_dual_checklists,
+    load_holdout_checklist,
+)
+from platodoom.afk.llm_runner import (
+    PlatodoomRunnerError,
+    compute_orchestrator_allowed_models,
+    get_shared_colab_endpoint_manager,
+    release_shared_colab_endpoint_managers,
+    resolve_role_dispatch_target,
+    run_agentic_stage_turn,
+    run_colab_turn,
+    run_structured_control_plane_turn,
+)
+from platodoom.afk.outer_loop_hook import (
+    check_agy_quota_reserve,
+    drain_due_quota_queue,
+    evaluate_and_maybe_run_improve,
+    run_post_turn_rsi_hook,
+    trigger_explicit_rsi_review,
+)
+from platodoom.afk.polish_loop import (
+    cleanup_turn_checkpoints,
+    evaluate_best_of_n_promotion,
+    resolve_max_polish_rounds,
+    run_satisfaction_polish_loop,
+)
+from platodoom.afk.quality_contract import (
+    QualityContractError,
+    QualityContractTamperedError,
+    ensure_repo_quality_contract,
+    parse_quality_contract,
+    verify_quality_contract_immutable,
+)
+from platodoom.afk.sandcastle_engine import (
+    IDLE_TIMEOUT_SECONDS,
+    AfkInvariantError,
+    EngineConfigError,
+    parse_validation_verdict,
+    run_configured_pipeline,
+    validate_run_config,
+)
+from platodoom.afk.satisfaction_judge import (
+    ReadOnlyViolationError,
+    assert_worktree_unchanged,
+    build_insufficient_evidence_verdict,
+    derive_deterministic_judge_summary,
+    run_order_swapped_pairwise_comparison,
+    run_stage_c_satisfaction_judge,
+    snapshot_worktree_integrity,
+)
 from platodoom.afk.webhook_server import (
     MANAGED_WEBHOOK_EVENTS,
     MAX_WEBHOOK_BODY_BYTES,
@@ -425,4 +526,28 @@ __all__ = [
     "verify_webhook_signature",
     "with_cross_process_lock",
     "write_cloudflared_ingress_config",
+    "AfkInvariantError",
+    "AfkStackingInvariantError",
+    "BlackboardServer",
+    "ControlPlaneOutputError",
+    "EngineConfigError",
+    "HoldoutIsolationError",
+    "IDLE_TIMEOUT_SECONDS",
+    "PlatodoomRunnerError",
+    "QualityContractError",
+    "QualityContractTamperedError",
+    "ReadOnlyViolationError",
+    "collect_afk_status_snapshot",
+    "drain_afk_queue",
+    "ensure_repo_quality_contract",
+    "execute_turn_for_signal",
+    "generate_dual_checklists",
+    "run_afk_cycle",
+    "run_afk_preflight",
+    "run_configured_pipeline",
+    "run_post_turn_rsi_hook",
+    "run_single_spec_turn",
+    "start_afk_daemon",
+    "stop_afk_daemon",
+    "verify_quality_contract_immutable",
 ]

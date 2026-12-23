@@ -798,6 +798,10 @@ class WebhookServer:
         with self._stats_lock:
             self._stats[key] = self._stats.get(key, 0) + 1
 
+    @property
+    def port(self) -> Optional[int]:
+        return self.bound_port
+
     def start(self) -> int:
         if self._httpd is not None and self.bound_port is not None:
             return self.bound_port

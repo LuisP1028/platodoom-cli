@@ -21,6 +21,8 @@ from platodoom.rsi.fs_utils import ensure_dir_cached
 from scripts.omp_qwen_adapter import run_omp_turn
 from scripts.provision_colab_serving import discover_warm_colab_endpoints
 
+_ORIG_RUN_OMP_TURN = run_omp_turn
+
 try:
     from platodoom.session import PlatodoomSession
 except ImportError:  # Fallback for pre-alias checkouts
@@ -63,6 +65,72 @@ _RATE_LIMIT_MARKERS = (
     "rate-limit",
     "resource_exhausted",
 )
+
+
+_COLD_BOOT_COALESCE_LOCK = threading.Lock()
+
+
+def extract_first_json_object(text: str) -> Optional[Dict[str, Any]]:
+    """Extracts the first or fenced valid JSON object from free-form LLM output."""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    import json as _json
+    import re as _re
+
+    trimmed = text.strip()
+    try:
+        parsed = _json.loads(trimmed)
+        if isinstance(parsed, dict):
+            return parsed
+    except _json.JSONDecodeError:
+        pass
+
+    for m in _re.finditer(r"```(?:json)?\s*([\s\S]*?)\s*```", trimmed, _re.IGNORECASE):
+        body = m.group(1).strip()
+        if not body.startswith("{"):
+            continue
+        try:
+            parsed = _json.loads(body)
+            if isinstance(parsed, dict):
+                return parsed
+        except _json.JSONDecodeError:
+            continue
+
+    # Balanced top-level brace scanner respecting string escapes
+    depth = 0
+    in_str = False
+    esc = False
+    start_idx = -1
+    last_valid: Optional[Dict[str, Any]] = None
+    for i, ch in enumerate(trimmed):
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+            continue
+        if ch == "{":
+            if depth == 0:
+                start_idx = i
+            depth += 1
+        elif ch == "}":
+            if depth > 0:
+                depth -= 1
+                if depth == 0 and start_idx != -1:
+                    candidate = trimmed[start_idx : i + 1]
+                    try:
+                        parsed = _json.loads(candidate)
+                        if isinstance(parsed, dict):
+                            last_valid = parsed
+                    except _json.JSONDecodeError:
+                        pass
+                    start_idx = -1
+    return last_valid
 
 
 class EndpointUnreachableError(RuntimeError):
@@ -269,6 +337,8 @@ class ColabEndpointManager:
         env: Optional[Mapping[str, str]] = None,
         auto_provision: bool = True,
         model_explicit: bool = False,
+        enable_vision: bool = False,
+        consumer_type: str = "rsi",
     ) -> None:
         raw_alias = str(model_alias or "").strip()
         if raw_alias.lower().startswith("selected:"):
@@ -279,6 +349,8 @@ class ColabEndpointManager:
             and self.model_alias.lower() not in ("", "active", "selected")
         )
         self.auto_provision: bool = bool(auto_provision)
+        self.enable_vision: bool = bool(enable_vision)
+        self.consumer_type: str = str(consumer_type or "rsi").strip() or "rsi"
         self.gpu_tier: Optional[str] = str(gpu_tier).strip() if (gpu_tier and str(gpu_tier).strip()) else None
         self.workspace_dir: Path = Path(workspace_dir).expanduser().resolve()
         self.logger: Any = logger
@@ -386,14 +458,14 @@ class ColabEndpointManager:
             profile=profile,
         )
 
-        borrower_slug = f"platodoom-rsi-{secrets.token_hex(4)}"
+        borrower_slug = f"platodoom-{self.consumer_type}-{secrets.token_hex(4)}"
         lease_ok = False
         try:
             lease_res = acquire_endpoint_lease(
                 norm_url,
                 session_slug=borrower_slug,
                 role="borrower",
-                consumer_type="rsi",
+                consumer_type=self.consumer_type,
                 model_alias=eff_model_id,
                 gpu_tier=gpu_tier,
                 daemon_session_slug=owner_session_slug,
@@ -549,41 +621,80 @@ class ColabEndpointManager:
                 if self.model_alias.lower() not in ("", "active", "selected")
                 else "qwen3.8-27b"
             )
-            session = PlatodoomSession(
-                model_alias=provision_model,
-                access_mode="workspace-write",
-                workspace_dir=self.workspace_dir,
-                gpu_tier=self.gpu_tier,
-                enable_vision=False,
-                session_type="rsi",
-                env=dict(self.env) if self.env is not None else None,
-            )
-            self._session = session
-
-            reused_warm = False
-            try:
-                attached = session.try_attach_warm_endpoint(
-                    target_model=provision_model,
-                    allow_inplace_switch=False,
+            # Serialize ONLY cold-boot VM provisioning across parallel managers/threads
+            with _COLD_BOOT_COALESCE_LOCK:
+                # Re-check warm endpoints inside the coalescing lock so parallel threads reuse a newly booted VM
+                recheck_warm = discover_warm_colab_endpoints(
+                    repo_dir=self.workspace_dir,
+                    target_model=self.model_alias,
+                    required_gpu_tier=self.gpu_tier,
+                    allow_leased_switch=False,
+                    probe_timeout_sec=1.2,
+                    env=dict(self.env) if self.env is not None else None,
                 )
-            except TypeError:
-                attached = session.try_attach_warm_endpoint(target_model=provision_model)
-            if attached and getattr(session, "endpoint_url", None):
-                reused_warm = True
-                if self.logger is not None:
-                    self.logger.info(
-                        f"[colab] Attached to warm endpoint {session.endpoint_url} "
-                        f"(model={provision_model}, gpu={getattr(session, 'gpu_tier', None) or self.gpu_tier or 'auto'})"
+                rc_cand = recheck_warm.get("candidate")
+                if (
+                    recheck_warm.get("match_type") == "exact_model_loaded"
+                    and isinstance(rc_cand, dict)
+                    and rc_cand.get("endpoint_url")
+                ):
+                    w_models = list(rc_cand.get("resident_models") or [])
+                    w_model = str(
+                        rc_cand.get("active_model")
+                        or (w_models[0] if w_models else self.model_alias)
+                    ).strip()
+                    w_gpu = str(
+                        rc_cand.get("gpu_tier") or rc_cand.get("gpu_type") or self.gpu_tier or "auto"
+                    ).strip()
+                    w_max_len = rc_cand.get("max_model_len") or rc_cand.get("active_context_length")
+                    return self._acquire_borrowed_external_locked(
+                        endpoint_url=str(rc_cand["endpoint_url"]),
+                        bearer_token=str(rc_cand.get("bearer_token") or rc_cand.get("auth_token") or "") or None,
+                        model_alias=w_model if not self.model_explicit else self.model_alias,
+                        gpu_tier=w_gpu,
+                        session_max_len=int(w_max_len) if isinstance(w_max_len, (int, float)) else None,
+                        hf_repo_id=str(rc_cand.get("hf_repo_id") or ""),
+                        owner_session_slug=str(
+                            rc_cand.get("owner_session_slug") or rc_cand.get("session_slug") or ""
+                        ) or None,
+                        source_session=None,
                     )
-            else:
-                if cancel_event is not None and cancel_event.is_set():
-                    raise EndpointUnreachableError("Run cancelled before booting Colab GPU.")
-                if self.logger is not None:
-                    self.logger.info(
-                        f"[colab] No compatible warm GPU found; provisioning 1 text-only "
-                        f"Colab VM for '{provision_model}' (gpu={self.gpu_tier or 'auto'}, vision=off)..."
+
+                session = PlatodoomSession(
+                    model_alias=provision_model,
+                    access_mode="workspace-write",
+                    workspace_dir=self.workspace_dir,
+                    gpu_tier=self.gpu_tier,
+                    enable_vision=self.enable_vision,
+                    session_type=self.consumer_type,
+                    env=dict(self.env) if self.env is not None else None,
+                )
+                self._session = session
+
+                reused_warm = False
+                try:
+                    attached = session.try_attach_warm_endpoint(
+                        target_model=provision_model,
+                        allow_inplace_switch=False,
                     )
-                session.ensure_endpoint(auto_provision=True, headless_launch=True)
+                except TypeError:
+                    attached = session.try_attach_warm_endpoint(target_model=provision_model)
+                if attached and getattr(session, "endpoint_url", None):
+                    reused_warm = True
+                    if self.logger is not None:
+                        self.logger.info(
+                            f"[colab] Attached to warm endpoint {session.endpoint_url} "
+                            f"(model={provision_model}, gpu={getattr(session, 'gpu_tier', None) or self.gpu_tier or 'auto'})"
+                        )
+                else:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise EndpointUnreachableError("Run cancelled before booting Colab GPU.")
+                    if self.logger is not None:
+                        self.logger.info(
+                            f"[colab] No compatible warm GPU found; provisioning 1 "
+                            f"Colab VM for '{provision_model}' (gpu={self.gpu_tier or 'auto'}, vision={'on' if self.enable_vision else 'off'})..."
+                        )
+                    session.ensure_endpoint(auto_provision=True, headless_launch=True)
 
             endpoint_url = normalize_colab_endpoint_url(str(getattr(session, "endpoint_url", None) or ""))
             if not endpoint_url:
@@ -729,6 +840,12 @@ def run_omp_rsi_turn(
     endpoint_mgr: Optional[ColabEndpointManager] = None,
     agent_dir: Optional[Path | str] = None,
     on_session_id: Optional[Callable[[str], None]] = None,
+    vision: bool = False,
+    images: Optional[Sequence[Mapping[str, Any]]] = None,
+    base_env: Optional[Mapping[str, str]] = None,
+    mcp_servers: Optional[Sequence[str]] = None,
+    no_extensions: bool = True,
+    append_system_prompt: Optional[str] = None,
 ) -> OmpTurnResult:
     """
     Executes one isolated RSI turn via `scripts/omp_qwen_adapter.py:run_omp_turn()`.
@@ -769,35 +886,129 @@ def run_omp_rsi_turn(
         else None
     )
 
-    res = run_omp_turn(
-        prompt=prompt,
-        cwd=eff_cwd,
-        endpoint_url=endpoint.endpoint_url,
-        api_key=endpoint.api_key,
-        model_id=endpoint.served_model_id or endpoint.model_id,
-        context_window=endpoint.context_window,
-        no_session=False,
-        session_dir=eff_session_dir,
-        continue_session=bool(continue_session and not resume_session_id),
-        resume_session=resume_session_id,
-        tools=list(tools),
-        auto_approve=True,
-        agent_dir=eff_agent_dir,
-        verify_endpoint=False,
-        gpu_tier=endpoint.gpu_tier,
-        live_model_record=endpoint.live_model_record,
-        vision=False,
-        enable_preflight_offload=False,
-        enable_completion_closeout=False,
-        add_dirs=clean_add_dirs,
-        no_skills=True,
-        no_rules=True,
-        no_context_files=True,
-        no_extensions=True,
-        no_lsp=True,
-        max_time_sec=eff_max_time,
-        cancel_event=cancel_event,
+    import os as _os
+    import shutil as _shutil
+
+    eff_env = (
+        dict(base_env)
+        if base_env is not None
+        else (
+            dict(endpoint_mgr.env)
+            if (endpoint_mgr is not None and isinstance(getattr(endpoint_mgr, "env", None), Mapping))
+            else dict(_os.environ)
+        )
     )
+    transport_pref = str(eff_env.get("PLATODOOM_AFK_COLAB_TRANSPORT") or "auto").strip().lower()
+    use_http_fallback = (
+        run_omp_turn is _ORIG_RUN_OMP_TURN
+        and (
+            transport_pref == "http"
+            or (transport_pref != "omp" and _shutil.which("omp", path=eff_env.get("PATH")) is None)
+        )
+    )
+
+    if use_http_fallback:
+        import json as _json
+        import urllib.error as _uerr
+        import urllib.request as _ureq
+
+        sid_out = resume_session_id or f"rsi-http-{secrets.token_hex(4)}"
+        if on_session_id is not None:
+            on_session_id(sid_out)
+
+        url = f"{endpoint.endpoint_url.rstrip('/')}/chat/completions"
+        messages: List[Dict[str, Any]] = []
+        if append_system_prompt:
+            messages.append({"role": "system", "content": str(append_system_prompt)})
+        messages.append({"role": "user", "content": prompt})
+        body_bytes = _json.dumps(
+            {
+                "model": endpoint.served_model_id or endpoint.model_id,
+                "messages": messages,
+                "temperature": 0.0,
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        if endpoint.api_key and endpoint.api_key != "EMPTY":
+            headers["Authorization"] = f"Bearer {endpoint.api_key}"
+        req = _ureq.Request(url, data=body_bytes, headers=headers, method="POST")
+
+        ok_http = False
+        resp_text = ""
+        reasoning_text: Optional[str] = None
+        err_text: Optional[str] = None
+        try:
+            with _ureq.urlopen(req, timeout=eff_max_time) as resp:
+                raw_resp = resp.read().decode("utf-8", errors="replace")
+            parsed = _json.loads(raw_resp)
+            choices = parsed.get("choices") if isinstance(parsed, dict) else None
+            if isinstance(choices, list) and choices:
+                msg = choices[0].get("message") if isinstance(choices[0], dict) else {}
+                if isinstance(msg, dict):
+                    content_val = msg.get("content")
+                    resp_text = content_val if isinstance(content_val, str) else _json.dumps(content_val)
+                    r_val = msg.get("reasoning_content") or msg.get("reasoning")
+                    if isinstance(r_val, str) and r_val.strip():
+                        reasoning_text = r_val.strip()
+                    ok_http = True
+            if not ok_http:
+                err_text = "Colab HTTP endpoint returned empty choices[]"
+        except _uerr.HTTPError as exc:
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace")
+            except Exception:
+                err_body = str(exc)
+            err_text = f"HTTP {exc.code}: {err_body[:400]}"
+        except Exception as exc:
+            err_text = str(exc)
+
+        res = {
+            "ok": ok_http,
+            "session_id": sid_out,
+            "response": resp_text,
+            "reasoning": reasoning_text,
+            "error": err_text,
+            "tool_events": [],
+            "files_modified": [],
+            "steps": 1 if ok_http else 0,
+            "exit_code": 0 if ok_http else 1,
+        }
+    else:
+        res = run_omp_turn(
+            prompt=prompt,
+            cwd=eff_cwd,
+            endpoint_url=endpoint.endpoint_url,
+            api_key=endpoint.api_key,
+            model_id=endpoint.served_model_id or endpoint.model_id,
+            context_window=endpoint.context_window,
+            no_session=False,
+            session_dir=eff_session_dir,
+            continue_session=bool(continue_session and not resume_session_id),
+            resume_session=resume_session_id,
+            tools=list(tools),
+            auto_approve=True,
+            agent_dir=eff_agent_dir,
+            verify_endpoint=False,
+            gpu_tier=endpoint.gpu_tier,
+            live_model_record=endpoint.live_model_record,
+            vision=bool(vision),
+            images=list(images) if images else None,
+            mcp_servers=list(mcp_servers) if mcp_servers is not None else None,
+            disable_mcp=(mcp_servers is not None and len(mcp_servers) == 0),
+            enable_preflight_offload=False,
+            enable_completion_closeout=False,
+            add_dirs=clean_add_dirs,
+            no_skills=True,
+            no_rules=True,
+            no_context_files=True,
+            no_extensions=bool(no_extensions),
+            no_lsp=True,
+            max_time_sec=eff_max_time,
+            cancel_event=cancel_event,
+            base_env=dict(base_env) if base_env is not None else None,
+            append_system_prompt=append_system_prompt,
+        )
 
     ok = bool(res.get("ok"))
     session_id_raw = res.get("session_id")

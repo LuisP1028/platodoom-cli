@@ -719,6 +719,23 @@ def is_test_file_path(rel_path: str) -> bool:
     return bool(_TEST_FILE_PATTERN.search(normalized))
 
 
+_GLOBAL_TASTE_BASENAMES = frozenset(
+    {
+        "taste.md",
+        "personal-taste.md",
+        "global-taste.md",
+        "user-taste.md",
+        "aesthetic-preferences.md",
+        "style-preferences.md",
+        "design-taste.md",
+    }
+)
+_GLOBAL_TASTE_PATH_RE = re.compile(
+    r"(?:^|/)(?:personal[-_]?taste|global[-_]?taste|user[-_]?taste|taste)\.md$",
+    re.IGNORECASE,
+)
+
+
 def is_allowed_worktree_rel_path(repo_key: str, rel_path: str) -> Tuple[bool, str]:
     """Validates a modified/added/deleted/untracked worktree path against Step 3 write-surface rules."""
     if not isinstance(rel_path, str) or not rel_path.strip():
@@ -729,6 +746,20 @@ def is_allowed_worktree_rel_path(repo_key: str, rel_path: str) -> Tuple[bool, st
     clean = posixpath.normpath(rel_path.replace("\\", "/"))
     if clean in (".", "..") or clean.startswith("../") or "/../" in clean:
         return (False, f"Path escapes repository root: {rel_path}")
+
+    # Universal anti-spillover denylist (evaluated BEFORE any per-repo allow rule)
+    lower_clean = clean.lower()
+    basename_low = posixpath.basename(lower_clean)
+    if basename_low == "quality.md":
+        return (
+            False,
+            f"Anti-spillover invariant breach: QUALITY.md is strictly operator-owned (0 edits allowed): {clean}",
+        )
+    if basename_low in _GLOBAL_TASTE_BASENAMES or _GLOBAL_TASTE_PATH_RE.search(lower_clean):
+        return (
+            False,
+            f"Anti-spillover invariant breach: global personal-taste files are strictly forbidden: {clean}",
+        )
 
     if repo_key in ("platodoomSkills", "platodoom_skills", "platodoom-skills"):
         lower = clean.lower()
