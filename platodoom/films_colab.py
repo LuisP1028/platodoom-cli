@@ -1035,6 +1035,7 @@ def build_configured_episode_notebook_dict(
             workflow_mode=render_profile.get("workflow_mode"),
             use_realism_lora=render_profile.get("use_realism_lora"),
             realism_lora_strength=render_profile.get("realism_lora_strength"),
+            steps=render_profile.get("steps"),
             channel_kind=CHANNEL_KIND_REF2VA,
             strict=True,
         )
@@ -1080,17 +1081,34 @@ def build_configured_episode_notebook_dict(
         reroll_int = 0
 
     steps_int = int(resolved_profile.get("steps") or (8 if resolved_profile["profile_id"] == "turbo_8step" else 30))
-    realism_strength = float(resolved_profile.get("realism_lora_strength") or 0.75)
+    wf_mode = str(resolved_profile.get("workflow_mode") or "").strip().lower()
+    use_realism_lora = (
+        False
+        if wf_mode in ("draft_turbo_8step", "draft_turbo_4step", "final_base_zero_lora")
+        else bool(resolved_profile.get("use_realism_lora", True))
+    )
+    raw_strength = resolved_profile.get("realism_lora_strength")
+    realism_strength = (
+        0.0
+        if not use_realism_lora
+        else (float(raw_strength) if raw_strength is not None else 0.75)
+    )
+    strength_lit = (
+        "0"
+        if not use_realism_lora
+        else (f"{realism_strength:.2f}".rstrip("0").rstrip(".") if "." in f"{realism_strength:.2f}" else str(realism_strength))
+    )
 
     replacements: Dict[str, str] = {
         "GCS_BUCKET": json.dumps(bucket),
         "GCS_PROJECT_ID": json.dumps(project_id),
         "CHANNEL_ID": json.dumps(cid),
         "EPISODE_ID": json.dumps(ep_id),
+        "USE_REALISM_LORA": "True" if use_realism_lora else "False",
         "REROLL_CLIP": str(reroll_int),
         "PRODUCTION_STEPS": str(steps_int),
         "STEPS": str(steps_int),
-        "REALISM_LORA_STRENGTH": f"{realism_strength:.2f}".rstrip("0").rstrip(".") if "." in f"{realism_strength:.2f}" else str(realism_strength),
+        "REALISM_LORA_STRENGTH": strength_lit,
         "DRAFT_RESOLUTION": json.dumps(ar_info["draft_resolution"]),
         "ASPECT_RATIO": json.dumps(ar_info["aspect_ratio"]),
     }
@@ -1192,7 +1210,12 @@ def _align_manifest_for_target_profile(
     """
     aligned = copy.deepcopy(dict(manifest))
     aligned["render_profile"] = dict(target_profile)
-    use_realism = bool(target_profile.get("use_realism_lora", True))
+    wf_mode = str(target_profile.get("workflow_mode") or "").strip().lower()
+    use_realism = (
+        False
+        if wf_mode in ("draft_turbo_8step", "draft_turbo_4step", "final_base_zero_lora")
+        else bool(target_profile.get("use_realism_lora", True))
+    )
     clips = aligned.get("clips")
     if isinstance(clips, list):
         for clip in clips:
@@ -1270,6 +1293,7 @@ def stage_episode_colab_notebook(
             workflow_mode=render_profile.get("workflow_mode"),
             use_realism_lora=render_profile.get("use_realism_lora"),
             realism_lora_strength=render_profile.get("realism_lora_strength"),
+            steps=render_profile.get("steps"),
             channel_kind=CHANNEL_KIND_REF2VA,
             strict=True,
         )
@@ -1296,6 +1320,7 @@ def stage_episode_colab_notebook(
                 workflow_mode=rp.get("workflow_mode"),
                 use_realism_lora=rp.get("use_realism_lora"),
                 realism_lora_strength=rp.get("realism_lora_strength"),
+                steps=rp.get("steps"),
                 strict=True,
             )
         if effective_profile is None:
@@ -1342,6 +1367,7 @@ def stage_episode_colab_notebook(
                     workflow_mode=rp.get("workflow_mode"),
                     use_realism_lora=rp.get("use_realism_lora"),
                     realism_lora_strength=rp.get("realism_lora_strength"),
+                    steps=rp.get("steps"),
                     strict=False,
                 )
 
@@ -3749,6 +3775,14 @@ def _queue_requires_turbo_preload(queue_kind: str, queue_demand_info: Mapping[st
     if queue_kind == "episodes":
         return "turbo_8step" in profiles
     return "swap_turbo_8step" in profiles
+
+
+def _queue_requires_realism_preload(queue_kind: str, queue_demand_info: Mapping[str, Any]) -> bool:
+    if queue_kind != "episodes":
+        return False
+    raw_profiles = queue_demand_info.get("required_profiles") or []
+    profiles = {str(p).strip().lower() for p in raw_profiles if str(p).strip()}
+    return any(p in ("realism_30step", "final_30step_realism", "final_30step", "realism") for p in profiles)
 
 
 def launch_conditional_batch_on_colab(

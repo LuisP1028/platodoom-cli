@@ -1,0 +1,796 @@
+"""
+Visual Style Presets, Whole-Episode Resolution, Input Conditioning & Reference Provenance.
+
+Pure-stdlib domain module (imported on hot startup path; < 2 ms overhead).
+Single source of truth for FS-028 visual style controls across:
+  - platodoom/channels.py (render profile routing, thin 6-section wrapper & validator)
+  - platodoom/episode_compiler.py (contradiction-free LLM inputs & provenance guidance)
+  - platodoom/films.py (Studio UI presets, channel defaults & per-clip provenance)
+"""
+
+from __future__ import annotations
+
+import copy
+import re
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+VALID_PROVENANCE_VALUES: Tuple[str, ...] = ("raw_photo", "stylized")
+VALID_REF_IMAGE_SIZES: Tuple[str, ...] = ("match", "max")
+VALID_BASE_UI_STEPS: Tuple[int, ...] = (20, 30)
+DEFAULT_BASE_STEPS: int = 30
+MIN_BASE_STEPS: int = 10
+MAX_BASE_STEPS: int = 50
+
+VISUAL_STYLE_PRESETS: Dict[str, Dict[str, Any]] = {
+    "photorealistic": {
+        "id": "photorealistic",
+        "preset": "photorealistic",
+        "label": "Photorealistic (Default)",
+        "is_stylized": False,
+        "prompt": "",
+        "short_tags": (
+            "photorealistic",
+            "live-action",
+            "live action",
+            "realism",
+            "default",
+        ),
+        "default_style_opening": (
+            "A candid live-action video captured with natural location lighting, "
+            "authentic everyday surface texture, and organic real-world motion."
+        ),
+    },
+    "low_poly_ps2": {
+        "id": "low_poly_ps2",
+        "preset": "low_poly_ps2",
+        "label": "Low-Poly PS2 3D CG",
+        "is_stylized": True,
+        "prompt": (
+            "Early-2000s PlayStation 2 low-poly 3D CG video game cutscene with visibly "
+            "faceted low-polygon character and prop meshes, crisp flat and Gouraud vertex "
+            "shading, low-resolution pixelated bitmap textures, bold arcade color contrast, "
+            "and snappy game-engine animation cadence."
+        ),
+        "short_tags": (
+            "low poly",
+            "low-poly",
+            "lowpoly",
+            "ps2",
+            "ps1",
+            "retro 3d",
+            "early 2000s 3d",
+            "playstation 2",
+            "playstation",
+        ),
+        "default_style_opening": (
+            "The video is rendered in an early-2000s PlayStation 2 low-poly 3D CG cutscene "
+            "style with visibly faceted polygon geometry, crisp flat and Gouraud vertex "
+            "shading, and pixelated low-resolution game textures."
+        ),
+    },
+    "claymation": {
+        "id": "claymation",
+        "preset": "claymation",
+        "label": "Claymation Stop-Motion",
+        "is_stylized": True,
+        "prompt": (
+            "Handcrafted stop-motion claymation animation built from matte plasticine "
+            "modeling clay with tactile thumbprint textures, miniature physical diorama sets, "
+            "soft tabletop studio lighting, and stepped 12fps stop-motion frame cadence."
+        ),
+        "short_tags": (
+            "claymation",
+            "stop-motion",
+            "stop motion",
+            "plasticine",
+            "clay",
+        ),
+        "default_style_opening": (
+            "The video is crafted in tactile stop-motion claymation with hand-sculpted "
+            "plasticine figures, visible clay thumbprint textures, miniature tabletop set "
+            "lighting, and stepped stop-motion frame cadence."
+        ),
+    },
+}
+
+_PRESET_ORDER: Tuple[str, ...] = ("photorealistic", "low_poly_ps2", "claymation")
+
+_PHOTOREALISTIC_ALIASES = frozenset(
+    {
+        "photorealistic",
+        "photorealistic (default)",
+        "default",
+        "live_action",
+        "live-action",
+        "live action",
+        "realism",
+        "none",
+    }
+)
+
+_PRESET_LABEL_TO_ID: Dict[str, str] = {
+    p["label"].strip().lower(): pid for pid, p in VISUAL_STYLE_PRESETS.items()
+}
+
+_LIVE_ACTION_AESTHETIC_HEADING_RE = re.compile(
+    r"^\s*[-*]\s*\*\*\s*(?:look\s*&\s*lighting|visual\s*look|cinematography|"
+    r"lighting\s*&\s*texture|visual\s*style|visual\s*appearance|camera\s*&\s*lighting)"
+    r"\s*:?\s*\*\*",
+    re.IGNORECASE,
+)
+
+_LIVE_ACTION_AESTHETIC_CONTENT_RE = re.compile(
+    r"\b(?:live[-\s]?action(?:\s+everyday)?\s+realism|natural\s+location\s+lighting|"
+    r"raw\s+exposure|subtle\s+digital\s+grain|authentic\s+surface\s+texture|"
+    r"photorealistic|candid\s+live[-\s]?action)\b",
+    re.IGNORECASE,
+)
+
+_EXACT_CAMERA_TRANSLATIONS: Dict[str, str] = {
+    "handheld 3/4 angled view with natural depth across the scene": (
+        "3/4 angled view with clear spatial depth across the scene"
+    ),
+    "fixed high-angle corner perspective overlooking the scene": (
+        "Fixed high-angle corner perspective overlooking the scene"
+    ),
+    "low-angle wide handheld view from near ground level": (
+        "Low-angle wide framing from near ground level"
+    ),
+    "handheld view positioned behind and to one side of the action": (
+        "Over-the-shoulder side-rear framing following the action"
+    ),
+    "handheld tracking view panning with the movement": (
+        "Dynamic tracking camera panning smoothly with the movement"
+    ),
+    "candid handheld view with clear action readability": (
+        "Medium-wide dynamic framing with clear action readability"
+    ),
+}
+
+_LIVE_ACTION_CAMERA_STRIP_RULES: Tuple[Tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bcandid\s+handheld\s+view\b", re.IGNORECASE), "clear angled framing"),
+    (re.compile(r"\bhandheld\s+tracking\s+view\b", re.IGNORECASE), "dynamic tracking camera"),
+    (re.compile(r"\bhandheld\s+tracking\b", re.IGNORECASE), "dynamic tracking"),
+    (re.compile(r"\bhandheld\s+view\b", re.IGNORECASE), "dynamic camera view"),
+    (re.compile(r"\bwide\s+handheld\s+view\b", re.IGNORECASE), "wide framing"),
+    (re.compile(r"\b(?:shaky[-\s]?cam|found[-\s]?footage|camcorder|bodycam|dslr)\b", re.IGNORECASE), "dynamic camera"),
+    (re.compile(r"\bhandheld\b", re.IGNORECASE), ""),
+    (re.compile(r"\bcandid\s+live[-\s]?action\b", re.IGNORECASE), "expressive"),
+    (re.compile(r"\blive[-\s]?action\b", re.IGNORECASE), ""),
+)
+
+_STOP_WORDS = frozenset({"the", "a", "an", "in", "of", "and", "or", "with", "style", "visual", "look", "mode"})
+
+
+def _parse_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on", "y")
+    return False
+
+
+def _clean_whitespace(text: Any) -> str:
+    return re.sub(r"\s+", " ", str(text or "").strip())
+
+
+def _short_custom_label(prompt: str) -> str:
+    cleaned = _clean_whitespace(prompt)
+    if not cleaned:
+        return "Custom Style"
+    if len(cleaned) <= 44:
+        return cleaned
+    return cleaned[:41].rstrip(" ,;:-") + "..."
+
+
+def _compute_style_signature(preset: str, is_stylized: bool, prompt: str) -> str:
+    if preset == "style_ref" and is_stylized:
+        return "style_ref|1|style_ref"
+    norm_prompt = _clean_whitespace(prompt).lower()
+    return f"{preset}|{int(bool(is_stylized))}|{norm_prompt}"
+
+
+def _make_style_spec(
+    *,
+    preset: str,
+    label: str,
+    prompt: str,
+    is_stylized: bool,
+    triggered_by_style_ref: bool = False,
+) -> Dict[str, Any]:
+    clean_prompt = _clean_whitespace(prompt) if is_stylized else ""
+    return {
+        "preset": preset,
+        "label": label,
+        "prompt": clean_prompt,
+        "is_stylized": bool(is_stylized),
+        "triggered_by_style_ref": bool(triggered_by_style_ref),
+        "signature": _compute_style_signature(preset, bool(is_stylized), clean_prompt),
+    }
+
+
+def _photorealistic_spec() -> Dict[str, Any]:
+    pdef = VISUAL_STYLE_PRESETS["photorealistic"]
+    return _make_style_spec(
+        preset="photorealistic",
+        label=pdef["label"],
+        prompt="",
+        is_stylized=False,
+        triggered_by_style_ref=False,
+    )
+
+
+def list_visual_style_presets() -> List[Dict[str, Any]]:
+    """Return ordered built-in starter presets for UI dropdown hydration (no custom CRUD)."""
+    out: List[Dict[str, Any]] = []
+    for pid in _PRESET_ORDER:
+        item = copy.deepcopy(VISUAL_STYLE_PRESETS[pid])
+        item["short_tags"] = list(item.get("short_tags") or ())
+        out.append(item)
+    return out
+
+
+def normalize_visual_style_input(raw_style: Any) -> Optional[Dict[str, Any]]:
+    """
+    Normalize a raw visual style input (`None`, `str`, or `Mapping`) into a canonical
+    `VisualStyleSpec` dict, or `None` when omitted (allowing channel-default inheritance).
+    """
+    if raw_style is None:
+        return None
+
+    if isinstance(raw_style, str):
+        cleaned = _clean_whitespace(raw_style)
+        if not cleaned:
+            return None
+        low = cleaned.lower()
+        if low in _PHOTOREALISTIC_ALIASES:
+            return _photorealistic_spec()
+        if low in VISUAL_STYLE_PRESETS:
+            pdef = VISUAL_STYLE_PRESETS[low]
+            return _make_style_spec(
+                preset=low,
+                label=pdef["label"],
+                prompt=pdef["prompt"],
+                is_stylized=bool(pdef["is_stylized"]),
+            )
+        if low in _PRESET_LABEL_TO_ID:
+            pid = _PRESET_LABEL_TO_ID[low]
+            pdef = VISUAL_STYLE_PRESETS[pid]
+            return _make_style_spec(
+                preset=pid,
+                label=pdef["label"],
+                prompt=pdef["prompt"],
+                is_stylized=bool(pdef["is_stylized"]),
+            )
+        return _make_style_spec(
+            preset="custom",
+            label=_short_custom_label(cleaned),
+            prompt=cleaned,
+            is_stylized=True,
+        )
+
+    if isinstance(raw_style, Mapping):
+        raw_preset = _clean_whitespace(
+            raw_style.get("preset")
+            or raw_style.get("visual_style_preset")
+            or raw_style.get("id")
+            or ""
+        ).lower()
+        raw_prompt = _clean_whitespace(
+            raw_style.get("prompt")
+            or raw_style.get("visual_style_prompt")
+            or raw_style.get("text")
+            or ""
+        )
+        raw_label = _clean_whitespace(raw_style.get("label") or "")
+        explicit_photo = _parse_bool(raw_style.get("explicit_photorealistic"))
+        triggered_by_ref = _parse_bool(raw_style.get("triggered_by_style_ref"))
+
+        if explicit_photo or raw_preset in _PHOTOREALISTIC_ALIASES:
+            return _photorealistic_spec()
+
+        if raw_preset in _PRESET_LABEL_TO_ID:
+            raw_preset = _PRESET_LABEL_TO_ID[raw_preset]
+
+        if raw_preset in VISUAL_STYLE_PRESETS:
+            pdef = VISUAL_STYLE_PRESETS[raw_preset]
+            if not pdef["is_stylized"]:
+                return _photorealistic_spec()
+            prompt_val = raw_prompt or pdef["prompt"]
+            return _make_style_spec(
+                preset=raw_preset,
+                label=pdef["label"],
+                prompt=prompt_val,
+                is_stylized=True,
+                triggered_by_style_ref=False,
+            )
+
+        if raw_preset == "style_ref" or triggered_by_ref:
+            prompt_val = (
+                raw_prompt
+                or "Visual rendering treatment, color palette, shading, and texture style transferred directly from the attached Style Reference image."
+            )
+            return _make_style_spec(
+                preset="style_ref",
+                label=raw_label or "Style Reference Transfer",
+                prompt=prompt_val,
+                is_stylized=True,
+                triggered_by_style_ref=True,
+            )
+
+        if raw_preset == "custom":
+            if not raw_prompt:
+                return None
+            return _make_style_spec(
+                preset="custom",
+                label=raw_label or _short_custom_label(raw_prompt),
+                prompt=raw_prompt,
+                is_stylized=True,
+                triggered_by_style_ref=False,
+            )
+
+        if raw_prompt:
+            return _make_style_spec(
+                preset="custom",
+                label=raw_label or _short_custom_label(raw_prompt),
+                prompt=raw_prompt,
+                is_stylized=True,
+                triggered_by_style_ref=False,
+            )
+
+        if raw_preset:
+            return _make_style_spec(
+                preset="custom",
+                label=raw_label or _short_custom_label(raw_preset),
+                prompt=raw_preset,
+                is_stylized=True,
+                triggered_by_style_ref=False,
+            )
+
+        if "is_stylized" in raw_style and raw_style.get("is_stylized") is False:
+            return _photorealistic_spec()
+
+        return None
+
+    raise ValueError(f"Unsupported visual_style value type: {type(raw_style).__name__}")
+
+
+def resolve_visual_style(
+    *,
+    episode_style: Any = None,
+    channel_default_style: Any = None,
+    has_style_reference: Optional[bool] = None,
+    style_ref_slots: Sequence[int] = (),
+) -> Dict[str, Any]:
+    """
+    Resolve whole-episode visual style with deterministic precedence:
+      1. Explicit `episode_style` (including explicit `photorealistic` override)
+      2. `channel_default_style`
+      3. Built-in `photorealistic` default
+    If resolved style is photorealistic AND a Style Reference image is attached,
+    upgrades to `preset="style_ref"` (`is_stylized=True`, `triggered_by_style_ref=True`).
+    Idempotent when given an already-resolved `style_ref` spec without explicit `has_style_reference=False`.
+    """
+    slots = [int(s) for s in (style_ref_slots or ()) if int(s) >= 1]
+    explicit_no_style_ref = (has_style_reference is False) and not slots
+    has_style_ref = bool(has_style_reference or slots)
+
+    ep_norm = normalize_visual_style_input(episode_style)
+    if ep_norm is not None and ep_norm.get("preset") == "style_ref" and explicit_no_style_ref:
+        ep_norm = None
+
+    ch_norm = normalize_visual_style_input(channel_default_style)
+    if ch_norm is not None and ch_norm.get("preset") == "style_ref" and explicit_no_style_ref:
+        ch_norm = None
+
+    chosen = ep_norm if ep_norm is not None else (ch_norm if ch_norm is not None else _photorealistic_spec())
+
+    if not chosen["is_stylized"] and has_style_ref:
+        if slots:
+            slots_txt = " and ".join(f"<Subject {s}>" for s in slots)
+            prompt = (
+                f"Visual rendering treatment, color palette, shading, and texture style "
+                f"transferred directly from {slots_txt}."
+            )
+        else:
+            prompt = (
+                "Visual rendering treatment, color palette, shading, and texture style "
+                "transferred directly from the attached Style Reference image."
+            )
+        return _make_style_spec(
+            preset="style_ref",
+            label="Style Reference Transfer",
+            prompt=prompt,
+            is_stylized=True,
+            triggered_by_style_ref=True,
+        )
+
+    return copy.deepcopy(chosen)
+
+
+def build_default_style_opening(
+    visual_style: Optional[Mapping[str, Any]],
+    *,
+    style_ref_slots: Sequence[int] = (),
+) -> str:
+    """
+    Build a guaranteed non-empty 1-2 sentence positive-only plain-English style opening
+    placed on its own dedicated line immediately above `[Shot 1]`.
+    """
+    slots = [int(s) for s in (style_ref_slots or ()) if int(s) >= 1]
+    vs = resolve_visual_style(
+        episode_style=visual_style,
+        has_style_reference=bool(slots),
+        style_ref_slots=slots,
+    )
+    slots_txt = " and ".join(f"<Subject {s}>" for s in slots) if slots else ""
+
+    if not vs["is_stylized"]:
+        return VISUAL_STYLE_PRESETS["photorealistic"]["default_style_opening"]
+
+    if vs["preset"] == "style_ref" or vs.get("triggered_by_style_ref"):
+        if slots_txt:
+            return (
+                f"The video is rendered in the visual style of {slots_txt}, adopting its "
+                f"surface textures, shading model, lighting treatment, and color palette across the scene."
+            )
+        return (
+            "The video is rendered in the visual style of the attached style reference, "
+            "adopting its surface textures, shading model, lighting treatment, and color palette."
+        )
+
+    preset_id = vs.get("preset") or ""
+    prompt_val = _clean_whitespace(vs.get("prompt") or "")
+    if preset_id in VISUAL_STYLE_PRESETS and prompt_val == VISUAL_STYLE_PRESETS[preset_id]["prompt"]:
+        base_opening = VISUAL_STYLE_PRESETS[preset_id]["default_style_opening"]
+        if slots_txt:
+            return (
+                f"{base_opening} Its overall surface rendering, shading, and color palette "
+                f"follow the visual treatment of {slots_txt}."
+            )
+        return base_opening
+
+    clean_body = prompt_val.rstrip(". ")
+    if not clean_body:
+        clean_body = "distinct stylized artwork"
+    if slots_txt:
+        return (
+            f"The video is rendered in the visual style of {slots_txt}, featuring {clean_body}."
+        )
+    low = clean_body.lower()
+    if low.startswith(("the video", "this video", "a ", "an ")):
+        return f"{clean_body[0].upper()}{clean_body[1:]}."
+    return f"The video is rendered in {clean_body}."
+
+
+def condition_aesthetics_markdown_for_style(
+    aesthetics_md: str,
+    visual_style: Optional[Mapping[str, Any]],
+) -> str:
+    """
+    Selectively condition channel `aesthetics.md` for the active visual style:
+      - Photorealistic: returns `aesthetics_md` byte-for-byte unchanged.
+      - Stylized: strips live-action visual `Look & Lighting` lines/phrases while
+        preserving `- **Motion & Physics:**` and `- **Sound:**` DNA verbatim, and
+        inserts `- **Visual Style (Active Override):** ...`.
+    """
+    if not isinstance(visual_style, Mapping) or not bool(visual_style.get("is_stylized")):
+        return aesthetics_md
+
+    raw_text = str(aesthetics_md or "")
+    style_prompt = _clean_whitespace(visual_style.get("prompt") or "")
+    if not style_prompt:
+        style_prompt = _clean_whitespace(visual_style.get("label") or "Custom stylized visual treatment")
+    override_line = f"- **Visual Style (Active Override):** {style_prompt}"
+
+    kept_lines: List[str] = []
+    heading_idx: Optional[int] = None
+    for line in raw_text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#") and heading_idx is None:
+            heading_idx = len(kept_lines)
+            kept_lines.append(line)
+            continue
+        if _LIVE_ACTION_AESTHETIC_HEADING_RE.match(line):
+            continue
+        if stripped and _LIVE_ACTION_AESTHETIC_CONTENT_RE.search(stripped):
+            # Only strip non-motion/non-sound lines containing live-action visual look phrases.
+            low_s = stripped.lower()
+            if "**motion" not in low_s and "**sound" not in low_s:
+                continue
+        kept_lines.append(line)
+
+    if heading_idx is not None:
+        insert_at = heading_idx + 1
+        while insert_at < len(kept_lines) and not kept_lines[insert_at].strip():
+            insert_at += 1
+        kept_lines.insert(insert_at, override_line)
+        if insert_at == heading_idx + 1:
+            kept_lines.insert(insert_at, "")
+    else:
+        kept_lines.insert(0, override_line)
+
+    # Collapse redundant consecutive blank lines
+    out_lines: List[str] = []
+    prev_blank = False
+    for ln in kept_lines:
+        is_blank = not ln.strip()
+        if is_blank and prev_blank:
+            continue
+        out_lines.append(ln)
+        prev_blank = is_blank
+    return "\n".join(out_lines).strip()
+
+
+def translate_camera_style_for_style(
+    camera_text: str,
+    visual_style: Optional[Mapping[str, Any]],
+) -> str:
+    """
+    Translate live-action camera strings (e.g. `"Handheld 3/4 angled view..."`) into
+    medium-neutral framing/movement intent when stylized; unchanged when photorealistic.
+    """
+    if not isinstance(visual_style, Mapping) or not bool(visual_style.get("is_stylized")):
+        return camera_text
+
+    cleaned = _clean_whitespace(camera_text)
+    if not cleaned:
+        return "Clear dynamic framing with readable spatial depth"
+
+    exact = _EXACT_CAMERA_TRANSLATIONS.get(cleaned.lower())
+    if exact:
+        return exact
+
+    out = cleaned
+    for pattern, repl in _LIVE_ACTION_CAMERA_STRIP_RULES:
+        out = pattern.sub(repl, out)
+    out = re.sub(r"\s+", " ", out).strip(" ,;-")
+    if not out:
+        return "Clear dynamic framing with readable spatial depth"
+    return out[0].upper() + out[1:]
+
+
+def normalize_reference_provenance(
+    raw_provenance: Any = None,
+    *,
+    already_stylized: Any = None,
+    style_label: Any = None,
+) -> Tuple[str, str]:
+    """Normalize uploaded reference provenance to `('raw_photo' | 'stylized', style_label)`."""
+    if raw_provenance is not None and str(raw_provenance).strip():
+        rp = str(raw_provenance).strip().lower()
+        prov = (
+            "stylized"
+            if rp in ("stylized", "already_stylized", "pre_stylized", "pre-stylized", "target_style")
+            else "raw_photo"
+        )
+    else:
+        prov = "stylized" if _parse_bool(already_stylized) else "raw_photo"
+
+    clean_label = _clean_whitespace(style_label)[:80]
+    if prov != "stylized":
+        clean_label = ""
+    return prov, clean_label
+
+
+def _normalize_match_phrase(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", str(text or "").strip().lower()).strip()
+
+
+def style_label_matches_visual_style(
+    style_label: str,
+    visual_style: Optional[Mapping[str, Any]],
+) -> bool:
+    """
+    Return True iff a non-empty saved `style_label` matches the active stylized
+    episode `visual_style`. Empty/unset labels ALWAYS return False (default to restyle).
+    """
+    norm_lbl = _normalize_match_phrase(style_label)
+    if not norm_lbl or len(norm_lbl) < 2:
+        return False
+    if not isinstance(visual_style, Mapping) or not bool(visual_style.get("is_stylized")):
+        return False
+
+    preset_id = str(visual_style.get("preset") or "").strip().lower()
+    haystack_parts = [
+        _normalize_match_phrase(preset_id),
+        _normalize_match_phrase(str(visual_style.get("label") or "")),
+        _normalize_match_phrase(str(visual_style.get("prompt") or "")),
+    ]
+    tags: List[str] = []
+    if preset_id in VISUAL_STYLE_PRESETS:
+        for t in VISUAL_STYLE_PRESETS[preset_id].get("short_tags") or ():
+            nt = _normalize_match_phrase(str(t))
+            if nt:
+                tags.append(nt)
+                haystack_parts.append(nt)
+
+    haystack = " ".join(p for p in haystack_parts if p)
+    if not haystack:
+        return False
+
+    # Compact variant handles "lowpoly" vs "low poly"
+    compact_lbl = norm_lbl.replace(" ", "")
+    compact_hay = haystack.replace(" ", "")
+
+    # Direct exact/word-bounded phrase match
+    if re.search(rf"(?:^|\s){re.escape(norm_lbl)}(?:\s|$)", haystack):
+        return True
+    if len(compact_lbl) >= 4 and compact_lbl in compact_hay:
+        return True
+
+    # Check preset short tags appearing in label
+    for tag in tags:
+        if re.search(rf"(?:^|\s){re.escape(tag)}(?:\s|$)", norm_lbl):
+            return True
+        ctag = tag.replace(" ", "")
+        if len(ctag) >= 4 and ctag in compact_lbl:
+            return True
+
+    # Meaningful token overlap (all significant label tokens present in haystack)
+    lbl_tokens = [tok for tok in norm_lbl.split() if len(tok) >= 2 and tok not in _STOP_WORDS]
+    hay_tokens = set(haystack.split())
+    if lbl_tokens and all(tok in hay_tokens for tok in lbl_tokens):
+        return True
+
+    return False
+
+
+def _infer_ref_kind(ref: Mapping[str, Any]) -> str:
+    raw_k = str(ref.get("kind") or "").strip().lower()
+    raw_cat = str(ref.get("category") or "").strip().lower()
+    obj_path = str(ref.get("gcs_object_path") or ref.get("drive_rel_path") or "").strip().lower()
+    if raw_k == "style" or raw_cat == "styles" or "/styles/" in obj_path or obj_path.startswith("refs/styles/"):
+        return "style"
+    if raw_k in ("person", "prop", "weapon", "vehicle", "set"):
+        return raw_k
+    if raw_cat == "people" or "/people/" in obj_path or obj_path.startswith("refs/people/"):
+        return "person"
+    if raw_cat == "assets" or "/assets/" in obj_path or obj_path.startswith("refs/assets/"):
+        return "prop"
+    return "set"
+
+
+def resolve_effective_clip_provenance(
+    ref: Mapping[str, Any],
+    visual_style: Optional[Mapping[str, Any]],
+) -> Dict[str, Any]:
+    """
+    Resolve effective per-clip provenance and recommended MiniMax-H3 retention marker
+    for a visual reference slot under the active episode visual style.
+    """
+    kind = _infer_ref_kind(ref)
+    if kind == "style":
+        return {
+            "provenance": "style",
+            "already_in_target_style": False,
+            "style_label": "",
+            "provenance_override": None,
+            "recommended_marker": "attribute_transfer",
+        }
+
+    stored_prov, style_label = normalize_reference_provenance(
+        ref.get("provenance"),
+        already_stylized=ref.get("already_stylized"),
+        style_label=ref.get("style_label"),
+    )
+    is_stylized = bool(isinstance(visual_style, Mapping) and visual_style.get("is_stylized"))
+
+    if not is_stylized:
+        return {
+            "provenance": "photorealistic",
+            "already_in_target_style": False,
+            "style_label": style_label,
+            "provenance_override": None,
+            "recommended_marker": "partially_preserved" if kind == "set" else "fully_preserved",
+        }
+
+    raw_override = str(ref.get("provenance_override") or "").strip().lower()
+    if raw_override in ("stylized", "already_stylized", "keep_as_is"):
+        return {
+            "provenance": "stylized",
+            "already_in_target_style": True,
+            "style_label": style_label,
+            "provenance_override": "stylized",
+            "recommended_marker": "fully_preserved",
+        }
+    if raw_override in ("raw_photo", "restyle", "raw"):
+        return {
+            "provenance": "raw_photo",
+            "already_in_target_style": False,
+            "style_label": style_label,
+            "provenance_override": "raw_photo",
+            "recommended_marker": "partially_preserved",
+        }
+
+    if ref.get("keep_as_is") is not None:
+        keep_bool = _parse_bool(ref.get("keep_as_is"))
+        ov = "stylized" if keep_bool else "raw_photo"
+        return {
+            "provenance": ov,
+            "already_in_target_style": keep_bool,
+            "style_label": style_label,
+            "provenance_override": ov,
+            "recommended_marker": "fully_preserved" if keep_bool else "partially_preserved",
+        }
+
+    matched = stored_prov == "stylized" and style_label_matches_visual_style(style_label, visual_style)
+    if matched:
+        return {
+            "provenance": "stylized",
+            "already_in_target_style": True,
+            "style_label": style_label,
+            "provenance_override": None,
+            "recommended_marker": "fully_preserved",
+        }
+
+    return {
+        "provenance": "raw_photo",
+        "already_in_target_style": False,
+        "style_label": style_label,
+        "provenance_override": None,
+        "recommended_marker": "partially_preserved",
+    }
+
+
+def resolve_ref_image_size(
+    clips_or_refs: Sequence[Mapping[str, Any]],
+    *,
+    requested_ref_image_size: Any = None,
+    is_stylized: bool = False,
+    visual_style: Optional[Mapping[str, Any]] = None,
+) -> str:
+    """
+    Determine MiniMax-H3 `ref_image_size` (`"match"` or `"max"`):
+      - Raw photos being restyled ALWAYS use `"match"`.
+      - When stylized and every character/prop reference is already stylized in the
+        active target style, defaults to `"max"` (unless explicitly overridden to `"match"`).
+      - When photorealistic, defaults to `"match"` (and honors explicit `"max"`).
+    """
+    req = str(requested_ref_image_size or "").strip().lower()
+    if req == "match":
+        return "match"
+    if not is_stylized:
+        return "max" if req == "max" else "match"
+
+    refs: List[Mapping[str, Any]] = []
+    for item in clips_or_refs or ():
+        if not isinstance(item, Mapping):
+            continue
+        if isinstance(item.get("references"), list):
+            for r in item["references"]:
+                if isinstance(r, Mapping):
+                    refs.append(r)
+        else:
+            refs.append(item)
+
+    char_prop_refs = [r for r in refs if _infer_ref_kind(r) in ("person", "prop", "weapon", "vehicle")]
+    if not char_prop_refs:
+        return "match"
+
+    for r in char_prop_refs:
+        if isinstance(visual_style, Mapping):
+            eff = resolve_effective_clip_provenance(r, visual_style)
+            if eff["provenance"] != "stylized":
+                return "match"
+        else:
+            raw_ov = str(r.get("provenance_override") or "").strip().lower()
+            if raw_ov in ("raw_photo", "restyle", "raw"):
+                return "match"
+            if raw_ov in ("stylized", "already_stylized", "keep_as_is"):
+                continue
+            if r.get("keep_as_is") is not None:
+                if not _parse_bool(r.get("keep_as_is")):
+                    return "match"
+                continue
+            prov, _ = normalize_reference_provenance(
+                r.get("provenance"),
+                already_stylized=r.get("already_stylized"),
+                style_label=r.get("style_label"),
+            )
+            if prov != "stylized":
+                return "match"
+
+    return "max"

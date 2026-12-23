@@ -33,6 +33,23 @@ from platodoom.films import (
     inspect_image_payload,
     sanitize_refs_root_name,
 )
+from platodoom.visual_styles import (
+    DEFAULT_BASE_STEPS,
+    MAX_BASE_STEPS,
+    MIN_BASE_STEPS,
+    VALID_BASE_UI_STEPS,
+    VISUAL_STYLE_PRESETS,
+    build_default_style_opening,
+    condition_aesthetics_markdown_for_style,
+    list_visual_style_presets,
+    normalize_reference_provenance,
+    normalize_visual_style_input,
+    resolve_effective_clip_provenance,
+    resolve_ref_image_size,
+    resolve_visual_style,
+    style_label_matches_visual_style,
+    translate_camera_style_for_style,
+)
 
 # ---------------------------------------------------------------------------
 # Public Constants
@@ -132,7 +149,13 @@ CANNED_SOUNDSCAPE_SPEECH_SUFFIX: str = (
 
 DEFAULT_RENDER_PROFILE_ID: str = "realism_30step"
 DEFAULT_COMPILER_BACKEND: str = "agy-local"
-VALID_COMPILER_BACKENDS: Tuple[str, ...] = ("agy-local", "qwen3.8-27b")
+VALID_COMPILER_BACKENDS: Tuple[str, ...] = ("agy-local", "qwen3.8-27b", "gemini")
+VALID_OFFICIAL_VISUAL_RETENTION_MARKERS: Tuple[str, ...] = (
+    "fully_preserved",
+    "partially_preserved",
+    "attribute_transfer",
+    "weak_reference",
+)
 
 PIKA_FLEX_SIGMAS: str = "1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0"
 
@@ -150,11 +173,58 @@ RENDER_PROFILE_REGISTRY: Dict[str, Dict[str, Any]] = {
         "realism_lora_strength": 0.75,
         "realism_trigger_token": "r34l1sm",
         "steps": 30,
+        "supported_steps": [30],
         "sampler": "res_multistep",
         "scheduler": "beta",
+        "shift_video": 12.0,
+        "shift_audio": 3.0,
         "custom_sigmas": None,
         "eta_a100_bf16": "~8-9 min/clip",
         "is_default": True,
+    },
+    "base_30step": {
+        "profile_id": "base_30step",
+        "display_label": "30-Step Base Model (Zero Realism LoRA · Stylized)",
+        "short_label": "30-Step Base (Zero LoRA)",
+        "workflow_mode": "final_base_zero_lora",
+        "backing_notebook": "notebooks/MiniMax_H3_Episode_Engine.ipynb",
+        "notebook_name": "MiniMax_H3_Episode_Engine.ipynb",
+        "lora_repo": "",
+        "lora_filename": "",
+        "use_realism_lora": False,
+        "realism_lora_strength": 0.0,
+        "realism_trigger_token": "",
+        "steps": 30,
+        "supported_steps": [20, 30],
+        "sampler": "res_multistep",
+        "scheduler": "beta",
+        "shift_video": 12.0,
+        "shift_audio": 3.0,
+        "custom_sigmas": None,
+        "eta_a100_bf16": "~8-9 min/clip",
+        "is_default": False,
+    },
+    "base_20step": {
+        "profile_id": "base_20step",
+        "display_label": "20-Step Base Model (Zero Realism LoRA · Stylized)",
+        "short_label": "20-Step Base (Zero LoRA)",
+        "workflow_mode": "final_base_zero_lora",
+        "backing_notebook": "notebooks/MiniMax_H3_Episode_Engine.ipynb",
+        "notebook_name": "MiniMax_H3_Episode_Engine.ipynb",
+        "lora_repo": "",
+        "lora_filename": "",
+        "use_realism_lora": False,
+        "realism_lora_strength": 0.0,
+        "realism_trigger_token": "",
+        "steps": 20,
+        "supported_steps": [20, 30],
+        "sampler": "res_multistep",
+        "scheduler": "beta",
+        "shift_video": 12.0,
+        "shift_audio": 3.0,
+        "custom_sigmas": None,
+        "eta_a100_bf16": "~5.5-6 min/clip",
+        "is_default": False,
     },
     "turbo_8step": {
         "profile_id": "turbo_8step",
@@ -169,6 +239,7 @@ RENDER_PROFILE_REGISTRY: Dict[str, Dict[str, Any]] = {
         "realism_lora_strength": 0.0,
         "realism_trigger_token": "",
         "steps": 8,
+        "supported_steps": [8],
         "sampler": "euler",
         "scheduler": "simple",
         "shift_video": 6.0,
@@ -191,6 +262,14 @@ _RENDER_PROFILE_ALIASES: Dict[str, str] = {
     "draft_pika_flex_realism": "realism_30step",
     "draft_pika_flex": "realism_30step",
     "pika_flex": "realism_30step",
+    "base_30step": "base_30step",
+    "base_20step": "base_20step",
+    "base_stylized": "base_30step",
+    "stylized_base": "base_30step",
+    "base_zero_lora": "base_30step",
+    "zero_lora": "base_30step",
+    "base": "base_30step",
+    "final_base_zero_lora": "base_30step",
     "turbo_8step": "turbo_8step",
     "draft_turbo_8step": "turbo_8step",
     "turbo8": "turbo_8step",
@@ -204,6 +283,7 @@ _WORKFLOW_MODE_TO_PROFILE_ID: Dict[str, str] = {
     "final_30step_realism": "realism_30step",
     "final_30step": "realism_30step",
     "final_20step": "realism_30step",
+    "final_base_zero_lora": "base_30step",
     "draft_pika_flex": "realism_30step",
     "draft_turbo_8step": "turbo_8step",
     "draft_turbo_4step": "turbo_8step",
@@ -1742,6 +1822,83 @@ def parse_ref2va_sections(prompt: str) -> Dict[str, str]:
     return sections
 
 
+def _norm_ref_kind(ref: Mapping[str, Any]) -> str:
+    raw_k = str(ref.get("kind") or "").strip().lower()
+    cat = str(ref.get("category") or "").strip().lower()
+    obj_path = str(ref.get("object_path") or ref.get("gcs_object_path") or ref.get("drive_rel_path") or "").strip().lower()
+    if raw_k == "style" or cat == "styles" or "/styles/" in obj_path or obj_path.startswith("refs/styles/"):
+        return "style"
+    if raw_k in ("person", "weapon", "prop", "vehicle", "set"):
+        return raw_k
+    sub = str(ref.get("asset_subfolder") or "").strip().lower()
+    if cat == "people" or "/people/" in obj_path or obj_path.startswith("refs/people/"):
+        return "person"
+    if cat == "assets" or sub in ASSET_SUBFOLDER_TO_KIND or "/assets/" in obj_path:
+        return ASSET_SUBFOLDER_TO_KIND.get(sub, "prop")
+    return "set"
+
+
+def _flatten_section_lines(raw_val: Any) -> List[str]:
+    if raw_val is None:
+        return []
+    if isinstance(raw_val, str):
+        return [ln.strip() for ln in raw_val.splitlines() if ln.strip()]
+    if isinstance(raw_val, Mapping):
+        out: List[str] = []
+        for k, v in raw_val.items():
+            line = str(v or "").strip()
+            if not line:
+                continue
+            k_str = str(k).strip()
+            if k_str and k_str.lower() not in line.lower():
+                out.append(f"{k_str}: {line}")
+            else:
+                out.append(line)
+        return out
+    if isinstance(raw_val, (list, tuple)):
+        out = []
+        for entry in raw_val:
+            if isinstance(entry, str) and entry.strip():
+                out.extend([ln.strip() for ln in entry.splitlines() if ln.strip()])
+            elif isinstance(entry, Mapping):
+                txt = str(entry.get("line") or entry.get("text") or entry.get("definition") or "").strip()
+                if txt:
+                    out.append(txt)
+        return out
+    return []
+
+
+def _default_retention_explanation(kind: str, prov_info: Mapping[str, Any], is_stylized: bool) -> str:
+    if kind == "style":
+        return (
+            "transfers its visual rendering style, shading, surface texture, and color palette onto the "
+            "video without copying its original cast, objects, or layout."
+        )
+    if not is_stylized:
+        if kind == "person":
+            return "maintains the person's facial likeness, hair, build, and clothing consistently across the scene."
+        if kind in ("weapon", "prop", "vehicle"):
+            return f"maintains the {kind}'s recognizable design, scale, and surface details throughout the action."
+        return "retains the location's spatial layout and recognizable architectural elements while adapting perspective to camera motion."
+    if prov_info.get("provenance") == "stylized":
+        if kind == "person":
+            return "retains the already-stylized character's silhouette, features, outfit, and existing stylized rendering consistently."
+        if kind in ("weapon", "prop", "vehicle"):
+            return f"retains the already-stylized {kind}'s geometry, proportions, and existing stylized rendering across the scene."
+        return "retains the already-stylized environment layout and existing stylized surface treatment across the scene."
+    if kind == "person":
+        return "retains core facial identity, hairstyle, build, and outfit color cues while transforming skin, clothing surfaces, and lighting into the target visual style."
+    if kind in ("weapon", "prop", "vehicle"):
+        return f"retains the {kind}'s recognizable silhouette and design cues while transforming its geometry, materials, and shading into the target visual style."
+    return "retains overall spatial layout and recognizable landmarks while rebuilding surfaces, geometry, and lighting in the target visual style."
+
+
+_RETENTION_MARKER_RE = re.compile(
+    r"\b(fully_preserved|partially_preserved|attribute_transfer|weak_reference)\b",
+    re.IGNORECASE,
+)
+
+
 def format_ref2va_prompt(
     *,
     detailed_description: str,
@@ -1752,13 +1909,18 @@ def format_ref2va_prompt(
     render_profile: Optional[Mapping[str, Any]] = None,
     music_mode: str = "external_bed_only",
     non_diegetic_music: str = "N/A",
+    subject_definitions: Optional[Union[Sequence[Any], Mapping[Any, Any], str]] = None,
+    retention_analysis: Optional[Union[Sequence[Any], Mapping[Any, Any], str]] = None,
+    style_opening: str = "",
+    visual_style: Optional[Mapping[str, Any]] = None,
 ) -> str:
     """
-    Lightweight automatic 6-section MiniMax-H3 `Ref2VA` prompt assembler.
-    Binds visual `person`, `weapon`, `prop`, `vehicle`, and `set` references (`1 <= K <= 9`)
-    plus optional standalone voice references (`0 <= M <= 3`, `K + M <= 12`) cleanly with
-    exact lowercase headers, MiniMax-H3 official `<Audio 1..M>` + `(S1..SM)` syntax, zero
-    word-count or shot-count caps, zero canned speech-ban suffixes, and strict Turbo `r34l1sm` hygiene.
+    Thin structural 6-section MiniMax-H3 `Ref2VA` prompt assembler.
+    Preserves LLM-authored semantic `subject_definitions`, `retention_analysis`, and
+    pre-`[Shot 1]` `style_opening` while enforcing exact 6-header canonical order,
+    slot bijection (`1..K` visuals including `style` refs, `0..M` voices), official
+    retention marker + `- <explanation>` hygiene, conditional `r34l1sm` trigger
+    injection ONLY when `use_realism_lora=True`, and `non_diegetic_music: N/A` lock.
     """
     refs_list = [dict(r) for r in (references or []) if isinstance(r, Mapping)]
     if not (1 <= len(refs_list) <= MAX_REFS_PER_CLIP):
@@ -1770,23 +1932,27 @@ def format_ref2va_prompt(
     voices_list = normalize_voice_references(voice_references, visual_references=refs_list) if voice_references else []
     has_voices = len(voices_list) > 0
 
+    style_slots = [
+        int(r.get("picture_slot") or idx)
+        for idx, r in enumerate(refs_list, start=1)
+        if _norm_ref_kind(r) == "style"
+    ]
+    eff_visual_style = resolve_visual_style(
+        episode_style=visual_style,
+        has_style_reference=bool(style_slots),
+        style_ref_slots=style_slots,
+    )
+    is_stylized = bool(eff_visual_style.get("is_stylized"))
+
     if isinstance(render_profile, Mapping):
         wf = str(render_profile.get("workflow_mode") or "").strip().lower()
-        use_realism = False if wf in ("draft_turbo_8step", "draft_turbo_4step") else bool(render_profile.get("use_realism_lora", True))
+        use_realism = (
+            False
+            if wf in ("draft_turbo_8step", "draft_turbo_4step", "final_base_zero_lora")
+            else bool(render_profile.get("use_realism_lora", True))
+        )
     else:
-        use_realism = True
-
-    def _norm_kind(ref: Mapping[str, Any]) -> str:
-        raw_k = str(ref.get("kind") or "").strip().lower()
-        if raw_k in ("person", "weapon", "prop", "vehicle", "set"):
-            return raw_k
-        cat = str(ref.get("category") or "").strip().lower()
-        sub = str(ref.get("asset_subfolder") or "").strip().lower()
-        if cat == "people":
-            return "person"
-        if cat == "assets" or sub in ASSET_SUBFOLDER_TO_KIND:
-            return ASSET_SUBFOLDER_TO_KIND.get(sub, "prop")
-        return "set"
+        use_realism = not is_stylized
 
     max_slot = len(refs_list)
     max_audio_slot = len(voices_list)
@@ -1803,27 +1969,24 @@ def format_ref2va_prompt(
             return f"<Audio {n}>"
         return ""
 
-    def _to_subject_tokens(text_in: str) -> str:
+    def _to_subject_tokens(text_in: str, *, preserve_newlines: bool = False) -> str:
         t = str(text_in or "").strip()
         if not t:
             return ""
-        # Normalize `<Picture i>` / `<Subject i>` / `Subject i` -> `<Subject i>` (or plain text if i > max_slot)
         t = _PICTURE_TOKEN_RE.sub(_clamp_or_format_subject_slot, t)
         t = _ANGLE_SUBJECT_RE.sub(_clamp_or_format_subject_slot, t)
         t = _BARE_SUBJECT_RE.sub(_clamp_or_format_subject_slot, t)
-        # Normalize `<Audio j>` spacing and strip out-of-range audio tokens
         if max_audio_slot > 0:
             t = _AUDIO_TOKEN_RE.sub(_clamp_or_format_audio_slot, t)
-        # Resolve any `<set_m>` or `<item_m>` to their assigned slots
         set_slots = [
             int(r.get("picture_slot") or idx)
             for idx, r in enumerate(refs_list, start=1)
-            if _norm_kind(r) == "set"
+            if _norm_ref_kind(r) == "set"
         ]
         item_slots = [
             int(r.get("picture_slot") or idx)
             for idx, r in enumerate(refs_list, start=1)
-            if _norm_kind(r) in ("weapon", "prop", "vehicle")
+            if _norm_ref_kind(r) in ("weapon", "prop", "vehicle")
         ]
         if set_slots:
             def _sub_set(m: re.Match[str]) -> str:
@@ -1839,9 +2002,13 @@ def format_ref2va_prompt(
                 return f"<Subject {slot}>"
             t = _ANGLE_ITEM_RE.sub(_sub_item, t)
             t = _BARE_ITEM_UNDERSCORE_RE.sub(_sub_item, t)
+        if preserve_newlines:
+            lines = [re.sub(r"[ \t]{2,}", " ", ln).strip() for ln in t.splitlines()]
+            return "\n".join(ln for ln in lines if ln).strip()
         return re.sub(r"[ \t]{2,}", " ", t).strip()
 
-    desc_body = _to_subject_tokens(detailed_description)
+    desc_raw = _to_subject_tokens(detailed_description, preserve_newlines=True)
+
     # Deterministically ensure every `<d>...</d>` block ends with terminal punctuation
     def _ensure_dialogue_terminal_punct(match: re.Match[str]) -> str:
         inner = match.group(1).strip()
@@ -1851,26 +2018,56 @@ def format_ref2va_prompt(
             inner = re.sub(r'(["\'\u201d\u2019]+)$', r'.\1', inner) if re.search(r'["\'\u201d\u2019]+$', inner) else (inner + ".")
         return f"<d>{inner}</d>"
 
-    desc_body = re.sub(r"<\s*d\b[^>]*>(.*?)<\s*/\s*d\s*>", _ensure_dialogue_terminal_punct, desc_body, flags=re.IGNORECASE | re.DOTALL)
-    # Strip leading legacy `r34l1sm.` prefix from detailed_description (trigger belongs in summary:)
-    desc_body = re.sub(r"^\s*r34l1sm\b[\.,:\s]*", "", desc_body, flags=re.IGNORECASE).strip()
+    desc_raw = re.sub(
+        r"<\s*d\b[^>]*>(.*?)<\s*/\s*d\s*>",
+        _ensure_dialogue_terminal_punct,
+        desc_raw,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    # Strip leading legacy `r34l1sm.` prefix from detailed_description (trigger belongs in summary: only)
+    desc_raw = re.sub(r"^\s*r34l1sm\b[\.,:\s]*", "", desc_raw, flags=re.IGNORECASE).strip()
     if not use_realism:
-        desc_body = re.sub(r"\br34l1sm\b[\.,:\s]*", "", desc_body, flags=re.IGNORECASE).strip()
-    if not desc_body:
-        desc_body = "Candid handheld view capturing the physical action in frame."
-    if not _SHOT_MARKER_RE.search(desc_body):
-        desc_body = f"[Shot 1] {desc_body}"
+        desc_raw = re.sub(r"\br34l1sm\b[\.,:\s]*", "", desc_raw, flags=re.IGNORECASE).strip()
 
-    # Detect all [Shot k] markers present in detailed_description for retention_analysis
-    shot_nums = sorted({int(m.group(1)) for m in _SHOT_MARKER_RE.finditer(desc_body)}) or [1]
+    # Separate pre-[Shot 1] style opening line from chronological [Shot 1..N] prose
+    eff_style_opening = _to_subject_tokens(style_opening)
+    eff_style_opening = re.sub(r"^\s*\[Shot\s+\d+\]\s*", "", eff_style_opening, flags=re.IGNORECASE).strip()
+    eff_style_opening = re.sub(r"\br34l1sm\b[\.,:\s]*", "", eff_style_opening, flags=re.IGNORECASE).strip()
+    eff_style_opening = re.sub(r"\s*\n+\s*", " ", eff_style_opening).strip()
+
+    shots_body = desc_raw
+    first_shot_match = _SHOT_MARKER_RE.search(shots_body)
+    if first_shot_match is not None:
+        pre_shot = shots_body[:first_shot_match.start()].strip()
+        post_shot = shots_body[first_shot_match.start():].strip()
+        if pre_shot and not eff_style_opening:
+            eff_style_opening = re.sub(r"\s*\n+\s*", " ", pre_shot).strip()
+        shots_body = post_shot
+    if not eff_style_opening:
+        eff_style_opening = build_default_style_opening(eff_visual_style, style_ref_slots=style_slots)
+    if not use_realism:
+        eff_style_opening = re.sub(r"\br34l1sm\b[\.,:\s]*", "", eff_style_opening, flags=re.IGNORECASE).strip()
+
+    if not shots_body:
+        shots_body = (
+            "[Shot 1] Medium-wide dynamic framing capturing the physical action clearly in frame."
+            if is_stylized
+            else "[Shot 1] Candid handheld view capturing the physical action in frame."
+        )
+    elif not _SHOT_MARKER_RE.search(shots_body):
+        shots_body = f"[Shot 1] {shots_body}"
+
+    desc_body = f"{eff_style_opening}\n{shots_body}"
+
+    # Detect all [Shot k] markers present in shots_body for retention_analysis defaults
+    shot_nums = sorted({int(m.group(1)) for m in _SHOT_MARKER_RE.finditer(shots_body)}) or [1]
     shot_list_str = ", ".join(f"[Shot {n}]" for n in shot_nums)
 
     summary_clean = _to_subject_tokens(summary)
     summary_clean = _SUMMARY_TASK_PREFIX_RE.sub("", summary_clean).strip()
     summary_clean = re.sub(r"\br34l1sm\b[\.,:\s]*", "", summary_clean, flags=re.IGNORECASE).strip()
     if not summary_clean:
-        # Derive a crisp summary directly from detailed_description (without [Shot 1] prefix)
-        plain_desc = re.sub(r"^\s*\[Shot\s+\d+\]\s*", "", desc_body, flags=re.IGNORECASE).strip()
+        plain_desc = re.sub(r"^\s*\[Shot\s+\d+\]\s*", "", shots_body, flags=re.IGNORECASE).strip()
         first_sentence = re.split(r"(?<=[.!?])\s+", plain_desc, maxsplit=1)[0].strip()
         summary_clean = first_sentence or plain_desc
 
@@ -1880,8 +2077,10 @@ def format_ref2va_prompt(
         slot = int(ref.get("picture_slot") or idx)
         pat = re.compile(rf"<\s*(?:Subject|Picture)\s+{slot}\s*>", flags=re.IGNORECASE)
         if not pat.search(combined_scene_text):
-            kind = _norm_kind(ref)
-            if kind == "set":
+            kind = _norm_ref_kind(ref)
+            if kind == "style":
+                suffix = f" Rendered in the visual style of <Subject {slot}>."
+            elif kind == "set":
                 suffix = f" Set inside <Subject {slot}>."
             elif kind in ("weapon", "prop", "vehicle"):
                 albl = clean_asset_label(ref, fallback_kind=kind)
@@ -1908,41 +2107,210 @@ def format_ref2va_prompt(
     summary_prefix = f"{task_prefix} r34l1sm " if use_realism else f"{task_prefix} "
     summary_line = f"{summary_prefix}{summary_clean}".strip()
 
+    # Parse optional LLM-authored subject_definitions lines by slot (preserving semantic content!)
+    llm_visual_defs: Dict[int, str] = {}
+    llm_audio_defs: Dict[int, str] = {}
+    for raw_line in _flatten_section_lines(subject_definitions):
+        line = re.sub(r"^\s*[-*•]\s*", "", raw_line).strip()
+        if not use_realism:
+            line = re.sub(r"\br34l1sm\b[\.,:\s]*", "", line, flags=re.IGNORECASE).strip()
+        if not line:
+            continue
+        am = _AUDIO_TOKEN_RE.search(line)
+        if am and not _ANGLE_SUBJECT_RE.match(line) and not _PICTURE_TOKEN_RE.match(line):
+            aslot = int(am.group(1))
+            if 1 <= aslot <= max_audio_slot and aslot not in llm_audio_defs:
+                line = _AUDIO_TOKEN_RE.sub(lambda m: f"<Audio {int(m.group(1))}>" if 1 <= int(m.group(1)) <= max_audio_slot else "", line)
+                line = _ANGLE_SUBJECT_RE.sub(lambda m: f"<Subject {int(m.group(1))}>" if 1 <= int(m.group(1)) <= max_slot else "the speaker", line)
+                llm_audio_defs[aslot] = re.sub(r"\s+", " ", line).strip()
+            continue
+        sm = _ANGLE_SUBJECT_RE.search(line) or _BARE_SUBJECT_RE.search(line)
+        pm = _PICTURE_TOKEN_RE.search(line)
+        slot_num: Optional[int] = None
+        if sm:
+            slot_num = int(sm.group(1))
+        elif pm:
+            slot_num = int(pm.group(1))
+        if slot_num is not None and 1 <= slot_num <= max_slot and slot_num not in llm_visual_defs:
+            # Normalize out-of-range references inside definition line safely
+            def _norm_sub_def(m: re.Match[str]) -> str:
+                n = int(m.group(1))
+                return f"<Subject {n}>" if 1 <= n <= max_slot else f"<Subject {slot_num}>"
+
+            def _norm_pic_def(m: re.Match[str]) -> str:
+                n = int(m.group(1))
+                return f"<Picture {n}>" if 1 <= n <= max_slot else f"<Picture {slot_num}>"
+
+            norm_ln = _ANGLE_SUBJECT_RE.sub(_norm_sub_def, line)
+            norm_ln = _BARE_SUBJECT_RE.sub(_norm_sub_def, norm_ln)
+            norm_ln = _PICTURE_TOKEN_RE.sub(_norm_pic_def, norm_ln)
+            if not re.search(rf"<\s*Subject\s+{slot_num}\s*>", norm_ln, flags=re.IGNORECASE):
+                norm_ln = f"<Subject {slot_num}>: {norm_ln}"
+            if not re.search(rf"<\s*Picture\s+{slot_num}\s*>", norm_ln, flags=re.IGNORECASE):
+                norm_ln = norm_ln.rstrip(". ") + f" (from <Picture {slot_num}>)."
+            llm_visual_defs[slot_num] = re.sub(r"\s+", " ", norm_ln).strip()
+
+    # Parse optional LLM-authored retention_analysis lines by slot (preserving markers + explanations!)
+    llm_visual_ret: Dict[int, str] = {}
+    llm_audio_ret: Dict[int, str] = {}
+    for raw_line in _flatten_section_lines(retention_analysis):
+        line = re.sub(r"^\s*[-*•]\s*", "", raw_line).strip()
+        line = _SPEAKER_ID_RE.sub("", line)
+        if not use_realism:
+            line = re.sub(r"\br34l1sm\b[\.,:\s]*", "", line, flags=re.IGNORECASE).strip()
+        line = re.sub(r"\s+", " ", line).strip()
+        if not line:
+            continue
+        am = _AUDIO_TOKEN_RE.search(line)
+        if am and not _ANGLE_SUBJECT_RE.match(line):
+            aslot = int(am.group(1))
+            if 1 <= aslot <= max_audio_slot and aslot not in llm_audio_ret:
+                llm_audio_ret[aslot] = line
+            continue
+        sm = _ANGLE_SUBJECT_RE.search(line) or _BARE_SUBJECT_RE.search(line) or _PICTURE_TOKEN_RE.search(line)
+        if sm:
+            slot_num = int(sm.group(1))
+            if 1 <= slot_num <= max_slot and slot_num not in llm_visual_ret:
+                llm_visual_ret[slot_num] = line
+
     subj_def_lines: List[str] = []
     retention_lines: List[str] = []
     for idx, ref in enumerate(refs_list, start=1):
         slot = int(ref.get("picture_slot") or idx)
-        kind = _norm_kind(ref)
-        if kind == "person":
-            subj_def_lines.append(f"<Subject {slot}> is the person in <Picture {slot}>.")
-            retention_lines.append(f"<Subject {slot}> (appears in {shot_list_str}): fully_preserved.")
-        elif kind in ("weapon", "prop", "vehicle"):
-            albl = clean_asset_label(ref, fallback_kind=kind)
-            subj_def_lines.append(f"<Subject {slot}> is the {kind} ({albl}) in <Picture {slot}>.")
-            retention_lines.append(f"<Subject {slot}> (appears in {shot_list_str}): fully_preserved.")
-        else:  # set
-            subj_def_lines.append(f"<Subject {slot}> is the environment in <Picture {slot}>.")
-            retention_lines.append(f"<Subject {slot}> (appears in {shot_list_str}): partially_preserved.")
+        kind = _norm_ref_kind(ref)
+        prov_info = resolve_effective_clip_provenance(ref, eff_visual_style)
+
+        # Subject definition line: preserve LLM semantic line unless missing or invalidly calling asset/style a "location environment"
+        cand_def = llm_visual_defs.get(slot)
+        if cand_def and not (kind in ("weapon", "prop", "vehicle", "style") and "location environment" in cand_def.lower()):
+            subj_def_lines.append(cand_def)
+        else:
+            if kind == "style":
+                subj_def_lines.append(
+                    f"<Subject {slot}> is the visual rendering style from <Picture {slot}> "
+                    f"(surface texture, shading model, form language, and color palette only; "
+                    f"its depicted subjects, objects, and layout are not target scene content)."
+                )
+            elif kind == "person":
+                if not is_stylized:
+                    subj_def_lines.append(
+                        f"<Subject {slot}> is the person in <Picture {slot}>, preserving facial likeness, build, hair, and outfit details."
+                    )
+                elif prov_info["provenance"] == "stylized":
+                    subj_def_lines.append(
+                        f"<Subject {slot}> is the already-stylized character in <Picture {slot}>, retaining recognizable appearance and existing stylized visual treatment."
+                    )
+                else:
+                    subj_def_lines.append(
+                        f"<Subject {slot}> is the character based on identity anchors from <Picture {slot}> "
+                        f"(recognizable facial silhouette, hairstyle, build, and outfit color cues, rendered in the active target visual style)."
+                    )
+            elif kind in ("weapon", "prop", "vehicle"):
+                albl = clean_asset_label(ref, fallback_kind=kind)
+                if not is_stylized:
+                    subj_def_lines.append(
+                        f"<Subject {slot}> is the {kind} ({albl}) in <Picture {slot}>, preserving its shape, proportions, and material details."
+                    )
+                elif prov_info["provenance"] == "stylized":
+                    subj_def_lines.append(
+                        f"<Subject {slot}> is the already-stylized {kind} ({albl}) in <Picture {slot}>, retaining its design and existing stylized rendering."
+                    )
+                else:
+                    subj_def_lines.append(
+                        f"<Subject {slot}> is the {kind} ({albl}) based on silhouette and design cues from <Picture {slot}>, rendered in the active target visual style."
+                    )
+            else:  # set
+                if not is_stylized:
+                    subj_def_lines.append(
+                        f"<Subject {slot}> is the environment in <Picture {slot}>, supplying spatial layout and architectural context."
+                    )
+                elif prov_info["provenance"] == "stylized":
+                    subj_def_lines.append(
+                        f"<Subject {slot}> is the already-stylized environment in <Picture {slot}>, preserving its spatial layout and existing stylized surfaces."
+                    )
+                else:
+                    subj_def_lines.append(
+                        f"<Subject {slot}> is the environment layout inspired by <Picture {slot}>, rebuilt with geometry, surfaces, and lighting native to the active target visual style."
+                    )
+
+        # Retention analysis line: preserve LLM marker + explanation, enforcing official marker hygiene & provenance rules
+        default_marker = str(prov_info["recommended_marker"])
+        default_expl = _default_retention_explanation(kind, prov_info, is_stylized)
+        cand_ret = llm_visual_ret.get(slot)
+        if cand_ret:
+            # Extract optional shot scope inside (...) before the colon
+            colon_parts = cand_ret.split(":", 1)
+            head_part = colon_parts[0]
+            tail_part = colon_parts[1].strip() if len(colon_parts) > 1 else ""
+            scope_match = re.search(r"\(([^)]+)\)", head_part)
+            if scope_match and _SHOT_MARKER_RE.search(scope_match.group(1)):
+                scope_str = scope_match.group(1).strip()
+            else:
+                scope_str = f"appears in {shot_list_str}"
+
+            marker_match = _RETENTION_MARKER_RE.search(tail_part)
+            marker = marker_match.group(1).lower() if marker_match else default_marker
+            if kind == "style":
+                marker = "attribute_transfer"
+            elif is_stylized and prov_info["provenance"] != "stylized" and marker == "fully_preserved":
+                marker = "partially_preserved"
+
+            expl = ""
+            if marker_match:
+                after_marker = tail_part[marker_match.end():].strip()
+                after_marker = re.sub(r"^[\-\u2013\u2014:\.,\s]+", "", after_marker).strip()
+                expl = after_marker
+            elif tail_part:
+                expl = re.sub(r"^[\-\u2013\u2014:\.,\s]+", "", tail_part).strip()
+            if not expl:
+                expl = default_expl
+            # Normalize any slot tokens inside explanation
+            expl = _to_subject_tokens(expl)
+            expl = _SPEAKER_ID_RE.sub("", expl)
+            expl = re.sub(r"\s+", " ", expl).strip()
+            if expl and expl[-1] not in ".!?":
+                expl += "."
+            retention_lines.append(f"<Subject {slot}> ({scope_str}): {marker} - {expl}")
+        else:
+            retention_lines.append(f"<Subject {slot}> (appears in {shot_list_str}): {default_marker} - {default_expl}")
 
     for v in voices_list:
         aslot = int(v["audio_slot"])
         spk = str(v["speaker_id"])
         lang = str(v.get("language") or "English")
-        if v.get("target_role") == "subject" and v.get("target_subject_slot"):
+        cand_aud_def = llm_audio_defs.get(aslot)
+        if cand_aud_def and re.search(rf"<\s*Audio\s+{aslot}\s*>", cand_aud_def, flags=re.IGNORECASE):
+            subj_def_lines.append(cand_aud_def)
+        elif v.get("target_role") == "subject" and v.get("target_subject_slot"):
             tslot = int(v["target_subject_slot"])
             subj_def_lines.append(
                 f"<Audio {aslot}> is the voice-timbre reference for <Subject {tslot}> ({spk}), containing a spoken {lang} vocal layer."
-            )
-            retention_lines.append(
-                f"<Audio {aslot}>: reference - its vocal timbre and delivery guide the spoken dialogue of <Subject {tslot}> without copying the original signal."
             )
         else:
             subj_def_lines.append(
                 f"<Audio {aslot}> is the voice-timbre reference for the off-screen narrator ({spk}), containing a spoken {lang} vocal layer."
             )
-            retention_lines.append(
-                f"<Audio {aslot}>: reference - its vocal timbre and delivery guide the off-screen narration without copying the original signal."
-            )
+
+        cand_aud_ret = llm_audio_ret.get(aslot)
+        default_aud_expl = (
+            f"its vocal timbre and delivery guide the spoken dialogue of <Subject {int(v['target_subject_slot'])}> without copying the original signal."
+            if (v.get("target_role") == "subject" and v.get("target_subject_slot"))
+            else "its vocal timbre and delivery guide the off-screen narration without copying the original signal."
+        )
+        if cand_aud_ret:
+            tail = cand_aud_ret.split(":", 1)[1].strip() if ":" in cand_aud_ret else ""
+            tail = re.sub(r"\bfully_copy\b", "reference", tail, flags=re.IGNORECASE)
+            m_ref = re.search(r"\breference\b", tail, flags=re.IGNORECASE)
+            expl = re.sub(r"^[\-\u2013\u2014:\.,\s]+", "", tail[m_ref.end():]).strip() if m_ref else ""
+            if not expl:
+                expl = default_aud_expl
+            expl = _SPEAKER_ID_RE.sub("", expl)
+            expl = re.sub(r"\s+", " ", expl).strip()
+            if expl and expl[-1] not in ".!?":
+                expl += "."
+            retention_lines.append(f"<Audio {aslot}>: reference - {expl}")
+        else:
+            retention_lines.append(f"<Audio {aslot}>: reference - {default_aud_expl}")
 
     sound_clean = strip_canned_soundscape_suffix(overall_soundscape)
     if not use_realism:
@@ -1981,22 +2349,27 @@ def validate_ref2va_prompt(
     voice_references: Sequence[Mapping[str, Any]] = (),
     render_profile: Optional[Mapping[str, Any]] = None,
     dialogue_mode: str = "non_verbal_only",
+    visual_style: Optional[Mapping[str, Any]] = None,
+    strict_style_sections: bool = False,
 ) -> Dict[str, str]:
     """
-    Technical-only MiniMax-H3 `Ref2VA` prompt validator (zero arbitrary word/sentence/shot caps):
+    Technical-only MiniMax-H3 `Ref2VA` prompt validator (zero creative-prose keyword blacklists):
       1. Exact 6 lowercase headers in order and non-empty (`INVALID_REF2VA_SCHEMA`).
       2. `1 <= len(references) <= 9` and 100% `<Picture 1..K>` / `<Subject 1..K>` bijection
          with zero out-of-range slots (`INVALID_PICTURE_SLOT`) and zero ghost references
          (`GHOST_REFERENCE_IMAGE`).
-      3. `0 <= len(voice_references) <= 3` and `len(references) + len(voice_references) <= 12`:
-         100% `<Audio 1..M>` bijection across `subject_definitions:`, `retention_analysis:`
-         (`reference` marker, never `fully_copy`, never `(Sx)`), `summary:` (`audio reference`
-         task tag), and scene body (`INVALID_AUDIO_SLOT`, `GHOST_VOICE_REFERENCE`, `INVALID_REF2VA_SCHEMA`).
-      4. Physical `weapon` / `prop` / `vehicle` entities MUST NOT be defined as `"location environment"`
-         (`INVALID_REF2VA_SCHEMA`).
-      5. 8-step Turbo / Realism-off guard forbidding `r34l1sm` (`FORBIDDEN_PROFILE_COMBO`).
-      6. Channel-scoped `dialogue_mode`: forbids `<d>` tags when `"non_verbal_only"` and zero voices;
-         permits them when `"dialogue_allowed"` or when voice references are attached.
+      3. `retention_analysis:` forbids `(Sx)` speaker IDs unconditionally, verifies official
+         visual markers (`fully_preserved`, `partially_preserved`, `attribute_transfer`,
+         `weak_reference`), enforces `attribute_transfer` for `kind == "style"`, forbids
+         `fully_preserved` on unstylized raw photos under active stylization, and requires
+         `- <explanation>` clauses + dedicated pre-`[Shot 1]` style opening line when
+         `strict_style_sections=True` or stylized mode is active.
+      4. `0 <= len(voice_references) <= 3` and `len(references) + len(voice_references) <= 12`:
+         100% `<Audio 1..M>` bijection (`reference` marker, never `fully_copy`).
+      5. Physical `weapon` / `prop` / `vehicle` / `style` entities MUST NOT be defined as
+         `"location environment"` (`INVALID_REF2VA_SCHEMA`).
+      6. Turbo / Base Zero-LoRA / Realism-off guard forbidding `r34l1sm` (`FORBIDDEN_PROFILE_COMBO`).
+      7. Channel-scoped `dialogue_mode` guard.
     """
     sections = parse_ref2va_sections(prompt)
     refs_list = [r for r in (references or []) if isinstance(r, Mapping)]
@@ -2009,6 +2382,23 @@ def validate_ref2va_prompt(
         )
     voices_list = normalize_voice_references(voice_references, visual_references=refs_list) if voice_references else []
     voice_count = len(voices_list)
+
+    style_slots = [
+        int(r.get("picture_slot") or idx)
+        for idx, r in enumerate(refs_list, start=1)
+        if _norm_ref_kind(r) == "style"
+    ]
+    eff_visual_style = (
+        resolve_visual_style(
+            episode_style=visual_style,
+            has_style_reference=bool(style_slots),
+            style_ref_slots=style_slots,
+        )
+        if (visual_style is not None or style_slots)
+        else resolve_visual_style(episode_style=None)
+    )
+    is_stylized = bool(eff_visual_style.get("is_stylized"))
+    enforce_style_sections = bool(strict_style_sections or is_stylized)
 
     # 1. Check all `<Picture i>`, `<Subject i>`, and `<Audio j>` indices anywhere in the prompt are within bounds
     for m in _PICTURE_TOKEN_RE.finditer(prompt):
@@ -2039,12 +2429,19 @@ def validate_ref2va_prompt(
                 details={"audio_slot": aslot, "voice_count": voice_count},
             )
 
-    # 2. Verify every visual slot 1..K is bound in `subject_definitions:` and cited in scene body (0 ghost refs)
+    # 2. Verify every visual slot 1..K is bound in `subject_definitions:`, analyzed in `retention_analysis:`, and cited in scene body
     subj_def_body = sections["subject_definitions"]
     subj_def_lines = [ln.strip() for ln in subj_def_body.splitlines() if ln.strip()]
     ret_body = sections["retention_analysis"]
     ret_lines = [ln.strip() for ln in ret_body.splitlines() if ln.strip()]
     scene_body = sections["summary"] + "\n" + sections["detailed_description"]
+
+    if _SPEAKER_ID_RE.search(ret_body):
+        raise FilmsValidationError(
+            "INVALID_REF2VA_SCHEMA",
+            "retention_analysis: must not contain speaker IDs such as (S1) per MiniMax-H3 Ref2VA syntax.",
+            status_code=400,
+        )
 
     for idx, ref in enumerate(refs_list, start=1):
         slot = int(ref.get("picture_slot") or idx)
@@ -2059,13 +2456,13 @@ def validate_ref2va_prompt(
                 details={"slot": slot, "ref_count": ref_count},
             )
 
-        kind = str(ref.get("kind") or "").strip().lower()
-        if kind in ("weapon", "prop", "vehicle"):
+        kind = _norm_ref_kind(ref)
+        if kind in ("weapon", "prop", "vehicle", "style"):
             for dline in matched_def_lines:
                 if "location environment" in dline.lower():
                     raise FilmsValidationError(
                         "INVALID_REF2VA_SCHEMA",
-                        f"Physical {kind} reference at slot {slot} must not be defined as 'location environment' in subject_definitions:.",
+                        f"{kind} reference at slot {slot} must not be defined as 'location environment' in subject_definitions:.",
                         status_code=400,
                         details={"slot": slot, "kind": kind},
                     )
@@ -2078,18 +2475,77 @@ def validate_ref2va_prompt(
                 details={"slot": slot, "ref_count": ref_count},
             )
 
+        matched_ret_lines = [ln for ln in ret_lines if sub_re.search(ln)]
+        if not matched_ret_lines:
+            raise FilmsValidationError(
+                "INVALID_REF2VA_SCHEMA",
+                f"Attached reference slot {slot} (<Subject {slot}>) is missing from retention_analysis:.",
+                status_code=400,
+                details={"slot": slot},
+            )
+        ret_ln = matched_ret_lines[0]
+        m_mark = _RETENTION_MARKER_RE.search(ret_ln)
+        if m_mark is None:
+            raise FilmsValidationError(
+                "INVALID_REF2VA_SCHEMA",
+                f"<Subject {slot}> in retention_analysis: must use an official MiniMax-H3 marker "
+                f"({', '.join(VALID_OFFICIAL_VISUAL_RETENTION_MARKERS)}).",
+                status_code=400,
+                details={"slot": slot, "line": ret_ln},
+            )
+        marker = m_mark.group(1).lower()
+        if kind == "style" and marker != "attribute_transfer":
+            raise FilmsValidationError(
+                "INVALID_REF2VA_SCHEMA",
+                f"Style Reference <Subject {slot}> must use 'attribute_transfer' in retention_analysis:, got '{marker}'.",
+                status_code=400,
+                details={"slot": slot, "marker": marker},
+            )
+        if is_stylized and kind != "style":
+            prov_info = resolve_effective_clip_provenance(ref, eff_visual_style)
+            if prov_info["provenance"] != "stylized" and marker == "fully_preserved":
+                raise FilmsValidationError(
+                    "INVALID_REF2VA_SCHEMA",
+                    f"Raw photo <Subject {slot}> cannot use 'fully_preserved' while stylized mode is active; "
+                    f"use 'partially_preserved' (or mark the reference as already stylized).",
+                    status_code=400,
+                    details={"slot": slot, "marker": marker, "provenance": prov_info["provenance"]},
+                )
+        if enforce_style_sections:
+            after_marker = ret_ln[m_mark.end():].strip()
+            m_expl = re.match(r"^[\-\u2013\u2014]\s*(.+)$", after_marker)
+            if not m_expl or not m_expl.group(1).strip().strip("."):
+                raise FilmsValidationError(
+                    "INVALID_REF2VA_SCHEMA",
+                    f"<Subject {slot}> in retention_analysis: must include a '- <explanation>' clause after '{marker}'.",
+                    status_code=400,
+                    details={"slot": slot, "line": ret_ln},
+                )
+
+    # 2b. Verify dedicated pre-[Shot 1] style opening line when strict_style_sections or stylized mode is active
+    if enforce_style_sections:
+        desc_text = sections["detailed_description"]
+        shot_m = _SHOT_MARKER_RE.search(desc_text)
+        if shot_m is None:
+            raise FilmsValidationError(
+                "INVALID_REF2VA_SCHEMA",
+                "detailed_description: must contain a dedicated style opening line above '[Shot 1]'.",
+                status_code=400,
+            )
+        pre_shot_text = desc_text[:shot_m.start()]
+        if not pre_shot_text.strip() or "\n" not in pre_shot_text:
+            raise FilmsValidationError(
+                "INVALID_REF2VA_SCHEMA",
+                "detailed_description: must place a non-empty style opening sentence on its own line immediately above '[Shot 1]'.",
+                status_code=400,
+            )
+
     # 3. Verify every attached voice reference `<Audio 1..M>` bijection & official MiniMax-H3 syntax
     if voice_count > 0:
         if not re.search(r"\[[^\]]*audio\s+reference[^\]]*\]", sections["summary"], flags=re.IGNORECASE):
             raise FilmsValidationError(
                 "INVALID_REF2VA_SCHEMA",
                 "summary: must include '[reference generation + audio reference]' when voice references are attached.",
-                status_code=400,
-            )
-        if _SPEAKER_ID_RE.search(ret_body):
-            raise FilmsValidationError(
-                "INVALID_REF2VA_SCHEMA",
-                "retention_analysis: must not contain speaker IDs such as (S1) per MiniMax-H3 Ref2VA syntax.",
                 status_code=400,
             )
         for v in voices_list:
@@ -2133,18 +2589,24 @@ def validate_ref2va_prompt(
                     details={"audio_slot": aslot, "voice_count": voice_count},
                 )
 
-    # 4. 8-Step Turbo / Realism-off guard
+    # 4. 8-Step Turbo / Base Zero-LoRA / Realism-off guard
     if isinstance(render_profile, Mapping):
         wf = str(render_profile.get("workflow_mode") or "").strip().lower()
         use_lora = render_profile.get("use_realism_lora")
-        if wf in ("draft_turbo_8step", "draft_turbo_4step") or use_lora is False:
+        if wf in ("draft_turbo_8step", "draft_turbo_4step", "final_base_zero_lora") or use_lora is False:
             if re.search(r"\br34l1sm\b", prompt, flags=re.IGNORECASE):
                 raise FilmsValidationError(
                     "FORBIDDEN_PROFILE_COMBO",
-                    "Realism trigger token `r34l1sm` is forbidden when `turbo_8step` or `use_realism_lora=False` is active.",
+                    "Realism trigger token `r34l1sm` is forbidden when `turbo_8step`, Base Zero-LoRA, or `use_realism_lora=False` is active.",
                     status_code=400,
                     details={"workflow_mode": wf, "use_realism_lora": use_lora},
                 )
+    elif is_stylized and re.search(r"\br34l1sm\b", prompt, flags=re.IGNORECASE):
+        raise FilmsValidationError(
+            "FORBIDDEN_PROFILE_COMBO",
+            "Realism trigger token `r34l1sm` is forbidden when a stylized visual style is active.",
+            status_code=400,
+        )
 
     # 5. Channel-scoped dialogue guard (voice references auto-allow spoken dialogue)
     dm = str(dialogue_mode or "non_verbal_only").strip().lower()
@@ -2190,16 +2652,7 @@ def normalize_clip_picture_tokens(
             slot = int(ref.get("picture_slot") or idx)
         except (TypeError, ValueError):
             slot = idx
-        raw_kind = str(ref.get("kind") or "").strip().lower()
-        cat = str(ref.get("category") or "").strip().lower()
-        if raw_kind in ("person", "weapon", "prop", "vehicle", "set"):
-            kind = raw_kind
-        elif cat == "people":
-            kind = "person"
-        elif cat == "assets":
-            kind = ASSET_SUBFOLDER_TO_KIND.get(str(ref.get("asset_subfolder") or "").strip().lower(), "prop")
-        else:
-            kind = "set"
+        kind = _norm_ref_kind(ref)
 
         label = str(ref.get("label") or "").strip()
         set_id = str(ref.get("set_id") or "").strip()
@@ -2240,6 +2693,8 @@ def normalize_clip_picture_tokens(
             item_ordinal += 1
             if not matched_item and item_ordinal not in item_num_to_slot:
                 item_num_to_slot[item_ordinal] = slot
+        elif kind == "style":
+            pass
         else:
             set_ordinal += 1
             if not matched_set and set_ordinal not in set_num_to_slot:
@@ -2388,10 +2843,16 @@ def validate_picture_tokens(prompt: str, ref_count: int) -> List[int]:
     return sorted(used_slots)
 
 
-def list_render_profiles() -> List[Dict[str, Any]]:
-    """Returns the 2 canonical render profiles in deterministic operator order (1-to-1 with backing notebooks)."""
+def list_render_profiles(channel_kind: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Returns canonical render profiles in deterministic operator order for the channel kind."""
+    if channel_kind is not None and normalize_channel_kind(channel_kind) == CHANNEL_KIND_CHARACTER_SWAP:
+        from platodoom.character_swap import list_character_swap_render_profiles
+
+        return list_character_swap_render_profiles()
     return [
         copy.deepcopy(RENDER_PROFILE_REGISTRY["realism_30step"]),
+        copy.deepcopy(RENDER_PROFILE_REGISTRY["base_30step"]),
+        copy.deepcopy(RENDER_PROFILE_REGISTRY["base_20step"]),
         copy.deepcopy(RENDER_PROFILE_REGISTRY["turbo_8step"]),
     ]
 
@@ -2456,22 +2917,65 @@ def get_channel_kind(
     return CHANNEL_KIND_REF2VA
 
 
+def _parse_validated_steps(steps: Any) -> Optional[int]:
+    if steps is None or (isinstance(steps, str) and not steps.strip()):
+        return None
+    if isinstance(steps, bool):
+        raise FilmsValidationError(
+            "INVALID_RENDER_PROFILE",
+            f"Render steps must be an integer, not bool ({steps!r}).",
+            status_code=400,
+        )
+    if isinstance(steps, float):
+        if not steps.is_integer():
+            raise FilmsValidationError(
+                "INVALID_RENDER_PROFILE",
+                f"Render steps must be a whole integer; got {steps}.",
+                status_code=400,
+            )
+        return int(steps)
+    if isinstance(steps, int):
+        return steps
+    if isinstance(steps, str) and re.fullmatch(r"\s*[+-]?\d+\s*", steps):
+        return int(steps.strip())
+    raise FilmsValidationError(
+        "INVALID_RENDER_PROFILE",
+        f"Render steps must be an integer; got {steps!r}.",
+        status_code=400,
+    )
+
+
 def resolve_render_profile(
-    profile_id: Optional[str] = None,
+    profile_id: Optional[Union[str, Mapping[str, Any]]] = None,
     *,
     workflow_mode: Optional[str] = None,
     use_realism_lora: Optional[bool] = None,
     realism_lora_strength: Optional[float] = None,
+    steps: Optional[int] = None,
     strict: bool = True,
     channel_kind: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Normalizes render profile selection and enforces channel-kind isolation + hard Turbo safety guard:
-      - If `channel_kind == "character_swap"`: delegates strictly to `resolve_character_swap_profile`
-        (rejecting Ref2VA profiles, Realism LoRA, V1 stacking, and wrong Turbo pairings).
-      - If `channel_kind == "ref2va"` (or omitted): rejects Character Swap profiles (`FORBIDDEN_PROFILE_COMBO`)
-        and enforces `draft_turbo_8step` + `use_realism_lora=True` guard.
+    Normalizes render profile selection and enforces channel-kind isolation + hard safety guards:
+      - If `channel_kind == "character_swap"`: delegates strictly to `resolve_character_swap_profile`.
+      - If `channel_kind == "ref2va"` (or omitted): supports `realism_30step`, `base_30step`,
+        `base_20step`, and `turbo_8step`, validates `steps` strictly, enforces Turbo & Base Zero-LoRA
+        guards, and promotes `(realism_30step, use_realism_lora=False)` cleanly to Base Zero-LoRA.
     """
+    if isinstance(profile_id, Mapping):
+        rp_map = profile_id
+        profile_id = rp_map.get("profile_id")
+        if workflow_mode is None:
+            workflow_mode = rp_map.get("workflow_mode")
+        if use_realism_lora is None and "use_realism_lora" in rp_map:
+            use_realism_lora = rp_map.get("use_realism_lora")
+        if realism_lora_strength is None and "realism_lora_strength" in rp_map:
+            realism_lora_strength = rp_map.get("realism_lora_strength")
+        if steps is None and rp_map.get("steps") is not None:
+            steps = rp_map.get("steps")
+        if channel_kind is None and rp_map.get("channel_kind"):
+            channel_kind = str(rp_map.get("channel_kind"))
+
     eff_kind = normalize_channel_kind(channel_kind) if channel_kind else CHANNEL_KIND_REF2VA
     if eff_kind == CHANNEL_KIND_CHARACTER_SWAP:
         from platodoom.character_swap import resolve_character_swap_profile
@@ -2489,10 +2993,12 @@ def resolve_render_profile(
             raise FilmsValidationError(
                 "FORBIDDEN_PROFILE_COMBO",
                 f"Character Swap profile '{raw_check}' is forbidden on Ref2VA episode channels. "
-                "Choose 'realism_30step' or 'turbo_8step'.",
+                "Choose 'realism_30step', 'base_30step', 'base_20step', or 'turbo_8step'.",
                 status_code=400,
                 details={"requested_profile": str(raw_check), "channel_kind": CHANNEL_KIND_REF2VA},
             )
+
+    parsed_steps = _parse_validated_steps(steps)
 
     resolved_id: Optional[str] = None
     if profile_id is not None and str(profile_id).strip():
@@ -2531,6 +3037,13 @@ def resolve_render_profile(
     eff_wf = base["workflow_mode"]
 
     if eff_wf in ("draft_turbo_8step", "draft_turbo_4step"):
+        if parsed_steps is not None and parsed_steps != 8:
+            raise FilmsValidationError(
+                "INVALID_RENDER_PROFILE",
+                f"8-step Turbo profile requires steps == 8; got {parsed_steps}.",
+                status_code=400,
+                details={"profile_id": resolved_id, "steps": parsed_steps},
+            )
         if strict and use_realism_lora is True:
             raise FilmsValidationError(
                 "FORBIDDEN_PROFILE_COMBO",
@@ -2559,24 +3072,166 @@ def resolve_render_profile(
         base["realism_trigger_token"] = ""
         return base
 
-    # Non-turbo profile (realism_30step)
-    if use_realism_lora is not None:
-        base["use_realism_lora"] = bool(use_realism_lora)
-    if not base["use_realism_lora"]:
+    if parsed_steps is not None:
+        if parsed_steps < MIN_BASE_STEPS or parsed_steps > MAX_BASE_STEPS:
+            raise FilmsValidationError(
+                "INVALID_RENDER_PROFILE",
+                f"Render steps must be between {MIN_BASE_STEPS} and {MAX_BASE_STEPS} (UI options: 20 or 30); got {parsed_steps}.",
+                status_code=400,
+                details={"profile_id": resolved_id, "steps": parsed_steps},
+            )
+
+    if eff_wf == "final_base_zero_lora":
+        if strict and use_realism_lora is True:
+            raise FilmsValidationError(
+                "FORBIDDEN_PROFILE_COMBO",
+                "FORBIDDEN COMBINATION: Base Zero-LoRA stylized profile cannot enable Realism LoRA (`use_realism_lora=True`).",
+                status_code=400,
+                details={"profile_id": resolved_id, "workflow_mode": eff_wf, "use_realism_lora": True},
+            )
+        if strict and realism_lora_strength is not None and float(realism_lora_strength) > 0.0:
+            raise FilmsValidationError(
+                "FORBIDDEN_PROFILE_COMBO",
+                "FORBIDDEN COMBINATION: Base Zero-LoRA stylized profile requires `realism_lora_strength == 0.0`.",
+                status_code=400,
+                details={"profile_id": resolved_id, "workflow_mode": eff_wf, "realism_lora_strength": float(realism_lora_strength)},
+            )
+        eff_steps = parsed_steps if parsed_steps is not None else int(base["steps"])
+        if eff_steps == 20:
+            base = copy.deepcopy(RENDER_PROFILE_REGISTRY["base_20step"])
+        elif eff_steps == 30:
+            base = copy.deepcopy(RENDER_PROFILE_REGISTRY["base_30step"])
+        else:
+            base["steps"] = eff_steps
+        base["use_realism_lora"] = False
         base["realism_lora_strength"] = 0.0
         base["realism_trigger_token"] = ""
-    else:
-        if realism_lora_strength is not None:
-            strength_val = float(realism_lora_strength)
-            if not (0.0 < strength_val <= 1.25):
-                raise FilmsValidationError(
-                    "INVALID_RENDER_PROFILE",
-                    f"realism_lora_strength must be within (0.0, 1.25]; got {strength_val}.",
-                    status_code=400,
-                )
-            base["realism_lora_strength"] = round(strength_val, 3)
-        base["realism_trigger_token"] = "r34l1sm"
+        base["lora_repo"] = ""
+        base["lora_filename"] = ""
+        base["shift_video"] = 12.0
+        base["shift_audio"] = 3.0
+        return base
+
+    # Non-turbo Realism profile (`realism_30step`): promote cleanly to Base Zero-LoRA if `use_realism_lora=False`
+    if use_realism_lora is False:
+        eff_steps = parsed_steps if parsed_steps is not None else DEFAULT_BASE_STEPS
+        promoted = copy.deepcopy(
+            RENDER_PROFILE_REGISTRY["base_20step"] if eff_steps == 20 else RENDER_PROFILE_REGISTRY["base_30step"]
+        )
+        promoted["steps"] = eff_steps
+        return promoted
+
+    if parsed_steps is not None:
+        base["steps"] = parsed_steps
+    base["use_realism_lora"] = True
+    if realism_lora_strength is not None:
+        strength_val = float(realism_lora_strength)
+        if not (0.0 < strength_val <= 1.25):
+            raise FilmsValidationError(
+                "INVALID_RENDER_PROFILE",
+                f"realism_lora_strength must be within (0.0, 1.25]; got {strength_val}.",
+                status_code=400,
+            )
+        base["realism_lora_strength"] = round(strength_val, 3)
+    base["realism_trigger_token"] = "r34l1sm"
+    base["shift_video"] = 12.0
+    base["shift_audio"] = 3.0
     return base
+
+
+def resolve_effective_render_profile_for_style(
+    requested_profile: Any = None,
+    *,
+    visual_style: Optional[Mapping[str, Any]] = None,
+    steps: Optional[int] = None,
+    channel_id: str = KNIGHTCORE_CHANNEL_ID,
+    env: Optional[Mapping[str, str]] = None,
+    strict: bool = True,
+) -> Dict[str, Any]:
+    """
+    Resolves the effective Ref2VA render profile with automatic FS-028 visual-style routing:
+      - Stylized episode/clip (or Style Reference attached): keeps `turbo_8step` if explicitly
+        selected (with `stylized_turbo_advisory=True`), otherwise auto-switches `realism_30step`
+        to `base_30step` / `base_20step` (`final_base_zero_lora`, `auto_switched_from_realism=True`).
+      - Photorealistic episode/clip: preserves `realism_30step` (or explicit `turbo_8step` / `base_*`),
+        and routes channel-defaulted `base_*` back to `realism_30step` on explicit photorealistic override.
+    """
+    eff_style = resolve_visual_style(
+        episode_style=visual_style,
+        has_style_reference=True
+        if isinstance(visual_style, Mapping) and bool(visual_style.get("triggered_by_style_ref"))
+        else None,
+    )
+    is_stylized = bool(eff_style.get("is_stylized"))
+
+    explicit_request = requested_profile is not None and not (
+        isinstance(requested_profile, str) and not requested_profile.strip()
+    )
+    req_steps = steps
+    if isinstance(requested_profile, Mapping):
+        if req_steps is None and requested_profile.get("steps") is not None:
+            req_steps = requested_profile.get("steps")
+        resolved = resolve_render_profile(
+            profile_id=requested_profile.get("profile_id") or requested_profile.get("render_profile_id"),
+            workflow_mode=requested_profile.get("workflow_mode"),
+            use_realism_lora=requested_profile.get("use_realism_lora"),
+            realism_lora_strength=requested_profile.get("realism_lora_strength"),
+            steps=req_steps,
+            strict=strict,
+            channel_kind=CHANNEL_KIND_REF2VA,
+        )
+    elif isinstance(requested_profile, str) and requested_profile.strip():
+        resolved = resolve_render_profile(
+            profile_id=requested_profile.strip(),
+            steps=req_steps,
+            strict=strict,
+            channel_kind=CHANNEL_KIND_REF2VA,
+        )
+    else:
+        sticky = get_sticky_render_profile(channel_id, env=env)
+        resolved = resolve_render_profile(
+            profile_id=sticky.get("profile_id"),
+            steps=req_steps if (req_steps is not None and sticky.get("workflow_mode") != "draft_turbo_8step") else None,
+            strict=strict,
+            channel_kind=CHANNEL_KIND_REF2VA,
+        )
+
+    wf = str(resolved.get("workflow_mode") or "").strip().lower()
+    if is_stylized:
+        if wf in ("draft_turbo_8step", "draft_turbo_4step"):
+            resolved["auto_switched_from_realism"] = False
+            resolved["stylized_turbo_advisory"] = True
+            return resolved
+        if wf != "final_base_zero_lora":
+            eff_steps = _parse_validated_steps(req_steps)
+            if eff_steps is None:
+                prefs = get_channel_preferences(channel_id, env=env)
+                eff_steps = int(prefs.get("base_steps") or DEFAULT_BASE_STEPS)
+            base_rp = resolve_render_profile(
+                "base_20step" if eff_steps == 20 else "base_30step",
+                steps=eff_steps,
+                strict=strict,
+                channel_kind=CHANNEL_KIND_REF2VA,
+            )
+            base_rp["auto_switched_from_realism"] = True
+            return base_rp
+        if req_steps is not None:
+            resolved = resolve_render_profile(
+                resolved["profile_id"],
+                steps=req_steps,
+                strict=strict,
+                channel_kind=CHANNEL_KIND_REF2VA,
+            )
+        resolved["auto_switched_from_realism"] = False
+        return resolved
+
+    # Photorealistic mode
+    if not explicit_request and wf == "final_base_zero_lora":
+        rp_photo = resolve_render_profile(DEFAULT_RENDER_PROFILE_ID, strict=strict, channel_kind=CHANNEL_KIND_REF2VA)
+        rp_photo["auto_switched_from_realism"] = False
+        return rp_photo
+    resolved["auto_switched_from_realism"] = False
+    return resolved
 
 
 # ---------------------------------------------------------------------------
@@ -2789,11 +3444,27 @@ def get_channel_preferences(
         strict=False,
     )
 
+    try:
+        raw_dvs = raw_ch.get("default_visual_style")
+        norm_dvs = normalize_visual_style_input(raw_dvs) if raw_dvs is not None else None
+        default_visual_style = norm_dvs if (norm_dvs and norm_dvs.get("is_stylized")) else None
+    except ValueError:
+        default_visual_style = None
+
+    try:
+        raw_bs = _parse_validated_steps(raw_ch.get("base_steps"))
+        base_steps = raw_bs if (raw_bs is not None and MIN_BASE_STEPS <= raw_bs <= MAX_BASE_STEPS) else DEFAULT_BASE_STEPS
+    except FilmsValidationError:
+        base_steps = DEFAULT_BASE_STEPS
+
     return {
         "channel_id": cid,
         "channel_kind": CHANNEL_KIND_REF2VA,
         "display_title": display_title,
         "aesthetic_vibe": aesthetic_vibe,
+        "default_visual_style": default_visual_style,
+        "visual_style": resolve_visual_style(channel_default_style=default_visual_style),
+        "base_steps": base_steps,
         "dialogue_mode": dialogue_mode,
         "music_mode": music_mode,
         "episode_mode": episode_mode,
@@ -2881,11 +3552,17 @@ def save_channel_preferences(
                 strict=strict_flag,
             )
         else:
+            req_steps_val = patch.get("steps")
+            if isinstance(req_profile, Mapping):
+                if req_steps_val is None and req_profile.get("steps") is not None:
+                    req_steps_val = req_profile.get("steps")
+                req_profile = req_profile.get("profile_id") or req_profile.get("render_profile_id")
             resolved = resolve_render_profile(
                 profile_id=str(req_profile) if req_profile is not None else None,
                 workflow_mode=str(req_wf) if req_wf is not None else None,
                 use_realism_lora=bool(req_lora) if req_lora is not None else None,
                 realism_lora_strength=float(req_strength) if req_strength is not None else None,
+                steps=req_steps_val,
                 strict=strict_flag,
                 channel_kind=CHANNEL_KIND_REF2VA,
             )
@@ -2936,6 +3613,24 @@ def save_channel_preferences(
         if "aesthetic_vibe" in patch:
             vibe_val = patch.get("aesthetic_vibe")
             current_ch["aesthetic_vibe"] = None if vibe_val is None else str(vibe_val).strip()
+
+        if "default_visual_style" in patch or "visual_style" in patch:
+            raw_dvs = patch["default_visual_style"] if "default_visual_style" in patch else patch.get("visual_style")
+            try:
+                norm_dvs = normalize_visual_style_input(raw_dvs)
+            except ValueError as exc:
+                raise FilmsValidationError("INVALID_CHANNEL_SETTINGS", str(exc), status_code=400) from exc
+            current_ch["default_visual_style"] = norm_dvs if (norm_dvs and norm_dvs.get("is_stylized")) else None
+
+        if "base_steps" in patch and patch.get("base_steps") is not None:
+            parsed_bs = _parse_validated_steps(patch.get("base_steps"))
+            if parsed_bs is None or parsed_bs < MIN_BASE_STEPS or parsed_bs > MAX_BASE_STEPS:
+                raise FilmsValidationError(
+                    "INVALID_RENDER_PROFILE",
+                    f"base_steps must be an integer between {MIN_BASE_STEPS} and {MAX_BASE_STEPS}; got {patch.get('base_steps')!r}.",
+                    status_code=400,
+                )
+            current_ch["base_steps"] = parsed_bs
 
         if "dialogue_mode" in patch and patch.get("dialogue_mode") is not None:
             dm = str(patch["dialogue_mode"]).strip().lower()
@@ -3253,6 +3948,11 @@ def build_default_channel_manifest(
         ov.get("watermark_enabled") if ov.get("watermark_enabled") is not None else prefs.get("watermark_enabled", True)
     )
 
+    raw_dvs_ov = ov["default_visual_style"] if "default_visual_style" in ov else (ov.get("visual_style") if "visual_style" in ov else prefs.get("default_visual_style"))
+    norm_dvs_manifest = normalize_visual_style_input(raw_dvs_ov) if raw_dvs_ov is not None else None
+    manifest_default_visual_style = norm_dvs_manifest if (norm_dvs_manifest and norm_dvs_manifest.get("is_stylized")) else None
+    manifest_base_steps = int(ov.get("base_steps") or prefs.get("base_steps") or DEFAULT_BASE_STEPS)
+
     return {
         "schema_version": 2,
         "channel_id": cid,
@@ -3261,6 +3961,8 @@ def build_default_channel_manifest(
         "description": description,
         "aesthetic_vibe": style_bible["aesthetic_vibe"],
         "aesthetics_markdown": resolved_aesthetics_md,
+        "default_visual_style": manifest_default_visual_style,
+        "base_steps": manifest_base_steps,
         "disambiguation_rule": disamb,
         "dialogue_mode": dialogue_mode,
         "music_mode": music_mode,
@@ -3282,6 +3984,7 @@ def build_default_channel_manifest(
             "use_realism_lora": sticky["use_realism_lora"],
             "realism_lora_strength": sticky["realism_lora_strength"],
             "realism_trigger_token": sticky.get("realism_trigger_token", ""),
+            "steps": sticky.get("steps", DEFAULT_BASE_STEPS),
         },
         "style_bible": style_bible,
         "camera_styles": camera_styles,
@@ -3876,12 +4579,13 @@ def validate_episode_manifest(
             workflow_mode=raw_rp.get("workflow_mode"),
             use_realism_lora=raw_rp.get("use_realism_lora"),
             realism_lora_strength=raw_rp.get("realism_lora_strength"),
+            steps=raw_rp.get("steps"),
             strict=strict_profile,
         )
     elif isinstance(raw_rp, str) and raw_rp.strip():
-        resolved_rp = resolve_render_profile(raw_rp.strip(), strict=strict_profile)
+        resolved_rp = resolve_render_profile(raw_rp.strip(), steps=manifest.get("steps"), strict=strict_profile)
     else:
-        resolved_rp = resolve_render_profile(DEFAULT_RENDER_PROFILE_ID, strict=strict_profile)
+        resolved_rp = resolve_render_profile(DEFAULT_RENDER_PROFILE_ID, steps=manifest.get("steps"), strict=strict_profile)
 
     raw_video_spec = manifest.get("video_spec") if isinstance(manifest.get("video_spec"), Mapping) else {}
     raw_ar = raw_video_spec.get("aspect_ratio") or manifest.get("aspect_ratio")
@@ -3957,7 +4661,22 @@ def validate_episode_manifest(
     if has_any_voice_refs and dialogue_mode == "non_verbal_only":
         dialogue_mode = "dialogue_allowed"
 
+    has_any_style_ref = bool(raw_assets.get("styles")) or any(
+        isinstance(r, Mapping) and _norm_ref_kind(r) == "style"
+        for c in raw_clips
+        if isinstance(c, Mapping)
+        for r in (c.get("references") or [])
+    )
+    try:
+        eff_visual_style = resolve_visual_style(
+            episode_style=manifest.get("visual_style"),
+            has_style_reference=has_any_style_ref,
+        )
+    except ValueError as exc:
+        raise FilmsValidationError("INVALID_EPISODE_MANIFEST", str(exc), status_code=400) from exc
+
     normalized_clips: List[Dict[str, Any]] = []
+    collected_style_refs: Dict[str, Dict[str, Any]] = {}
     for expected_idx, raw_clip in enumerate(raw_clips, start=1):
         if not isinstance(raw_clip, Mapping):
             raise FilmsValidationError("INVALID_EPISODE_MANIFEST", f"Clip #{expected_idx} must be an object.")
@@ -4003,14 +4722,43 @@ def validate_episode_manifest(
         person_ord = 0
         item_ord = 0
         set_ord = 0
+        style_ord = 0
         for slot_idx, ref in enumerate(raw_refs, start=1):
             if not isinstance(ref, Mapping):
                 raise FilmsValidationError("INVALID_EPISODE_MANIFEST", f"Clip {expected_idx} reference #{slot_idx} must be an object.")
             raw_kind = str(ref.get("kind") or "").strip().lower()
             raw_cat = str(ref.get("category") or "").strip().lower()
             raw_sub = str(ref.get("asset_subfolder") or "").strip().lower()
+            obj_hint = str(ref.get("object_path") or ref.get("gcs_uri") or ref.get("drive_rel_path") or "").strip().lower()
 
-            if raw_kind in ("weapon", "prop", "vehicle") or raw_cat == "assets" or raw_sub in VALID_ASSET_SUBFOLDERS:
+            if raw_kind == "style" or raw_cat == "styles" or "/styles/" in obj_hint or obj_hint.startswith("refs/styles/"):
+                kind = "style"
+                category = "styles"
+                style_ord += 1
+                coords = _extract_canonical_ref_coords(
+                    ref,
+                    default_gcs_prefix="refs/styles",
+                    default_drive_rel_prefix="PLATODOOM_FILMS_REFS/styles",
+                    gcs_bucket=eff_bucket,
+                )
+                if not coords["id"] and not coords["name"]:
+                    raise FilmsValidationError(
+                        "MISSING_ASSET",
+                        f"Clip {expected_idx} reference #{slot_idx} is missing object_path/id and filename.",
+                        status_code=400,
+                    )
+                ref_entry: Dict[str, Any] = {
+                    "picture_slot": slot_idx,
+                    "kind": kind,
+                    "label": str(ref.get("label") or f"Style {style_ord}"),
+                    "style_id": str(ref.get("style_id") or f"style_{style_ord}"),
+                    "category": category,
+                    **coords,
+                }
+                skey = coords.get("object_path") or coords.get("id") or coords.get("name") or f"style_{style_ord}"
+                if skey not in collected_style_refs:
+                    collected_style_refs[skey] = copy.deepcopy(ref_entry)
+            elif raw_kind in ("weapon", "prop", "vehicle") or raw_cat == "assets" or raw_sub in VALID_ASSET_SUBFOLDERS:
                 subfolder = raw_sub if raw_sub in VALID_ASSET_SUBFOLDERS else KIND_TO_ASSET_SUBFOLDER.get(raw_kind, "props")
                 kind = raw_kind if raw_kind in ("weapon", "prop", "vehicle") else ASSET_SUBFOLDER_TO_KIND.get(subfolder, "prop")
                 category = "assets"
@@ -4028,7 +4776,12 @@ def validate_episode_manifest(
                         status_code=400,
                     )
                 albl = clean_asset_label(ref, fallback_kind=kind)
-                ref_entry: Dict[str, Any] = {
+                prov, slbl = normalize_reference_provenance(
+                    ref.get("provenance"),
+                    already_stylized=ref.get("already_stylized"),
+                    style_label=ref.get("style_label"),
+                )
+                ref_entry = {
                     "picture_slot": slot_idx,
                     "kind": kind,
                     "label": str(ref.get("label") or albl),
@@ -4036,8 +4789,15 @@ def validate_episode_manifest(
                     "asset_subfolder": subfolder,
                     "item_id": str(ref.get("item_id") or f"item_{item_ord}"),
                     "category": category,
+                    "provenance": prov,
+                    "already_stylized": prov == "stylized",
+                    "style_label": slbl,
                     **coords,
                 }
+                if ref.get("provenance_override"):
+                    ref_entry["provenance_override"] = str(ref.get("provenance_override")).strip().lower()
+                if ref.get("keep_as_is") is not None:
+                    ref_entry["keep_as_is"] = bool(ref.get("keep_as_is"))
             elif raw_kind == "person" or raw_cat == "people":
                 kind = "person"
                 category = "people"
@@ -4054,13 +4814,25 @@ def validate_episode_manifest(
                         f"Clip {expected_idx} reference #{slot_idx} is missing object_path/id and filename.",
                         status_code=400,
                     )
+                prov, slbl = normalize_reference_provenance(
+                    ref.get("provenance"),
+                    already_stylized=ref.get("already_stylized"),
+                    style_label=ref.get("style_label"),
+                )
                 ref_entry = {
                     "picture_slot": slot_idx,
                     "kind": kind,
                     "label": str(ref.get("label") or f"Subject {person_ord}"),
                     "category": category,
+                    "provenance": prov,
+                    "already_stylized": prov == "stylized",
+                    "style_label": slbl,
                     **coords,
                 }
+                if ref.get("provenance_override"):
+                    ref_entry["provenance_override"] = str(ref.get("provenance_override")).strip().lower()
+                if ref.get("keep_as_is") is not None:
+                    ref_entry["keep_as_is"] = bool(ref.get("keep_as_is"))
             else:
                 kind = "set"
                 category = "sets"
@@ -4085,6 +4857,17 @@ def validate_episode_manifest(
                     "category": category,
                     **coords,
                 }
+                if ref.get("provenance") or ref.get("already_stylized"):
+                    prov, slbl = normalize_reference_provenance(
+                        ref.get("provenance"),
+                        already_stylized=ref.get("already_stylized"),
+                        style_label=ref.get("style_label"),
+                    )
+                    ref_entry["provenance"] = prov
+                    ref_entry["already_stylized"] = prov == "stylized"
+                    ref_entry["style_label"] = slbl
+                if ref.get("provenance_override"):
+                    ref_entry["provenance_override"] = str(ref.get("provenance_override")).strip().lower()
             norm_refs.append(ref_entry)
 
         norm_voice_refs = (
@@ -4126,15 +4909,17 @@ def validate_episode_manifest(
                 voice_references=norm_voice_refs,
                 render_profile=resolved_rp,
                 dialogue_mode=dialogue_mode,
+                visual_style=eff_visual_style,
+                strict_style_sections=bool(eff_visual_style.get("is_stylized")),
             )
         else:
             validate_picture_tokens(prompt_text, len(norm_refs))
-            if (resolved_rp["workflow_mode"] in ("draft_turbo_8step", "draft_turbo_4step") or not resolved_rp["use_realism_lora"]) and re.search(
+            if (resolved_rp["workflow_mode"] in ("draft_turbo_8step", "draft_turbo_4step", "final_base_zero_lora") or not resolved_rp["use_realism_lora"]) and re.search(
                 r"\br34l1sm\b", prompt_text, flags=re.IGNORECASE
             ):
                 raise FilmsValidationError(
                     "FORBIDDEN_PROFILE_COMBO",
-                    "Realism trigger token `r34l1sm` is forbidden when `turbo_8step` or `use_realism_lora=False` is active.",
+                    "Realism trigger token `r34l1sm` is forbidden when `turbo_8step`, Base Zero-LoRA, or `use_realism_lora=False` is active.",
                     status_code=400,
                 )
             if dialogue_mode == "non_verbal_only" and not norm_voice_refs and _DIALOGUE_TAG_RE.search(prompt_text):
@@ -4173,12 +4958,15 @@ def validate_episode_manifest(
             clip_out["camera_style_id"] = str(raw_clip.get("camera_style_id"))
         if raw_clip.get("camera_style_label"):
             clip_out["camera_style_label"] = str(raw_clip.get("camera_style_label"))
+        if raw_clip.get("style_signature"):
+            clip_out["style_signature"] = str(raw_clip.get("style_signature"))
         normalized_clips.append(clip_out)
 
     assets_out: Dict[str, Any] = {
         "subjects": copy.deepcopy(list(raw_assets.get("subjects") or [])),
         "items": copy.deepcopy(list(raw_assets.get("items") or [])),
         "sets": copy.deepcopy(list(raw_assets.get("sets") or [])),
+        "styles": copy.deepcopy(list(raw_assets.get("styles") or [])) or list(collected_style_refs.values()),
         "voices": copy.deepcopy(list(raw_assets.get("voices") or [])),
         "music": copy.deepcopy(raw_assets.get("music")) if isinstance(raw_assets.get("music"), Mapping) else None,
     }
@@ -4246,6 +5034,13 @@ def validate_episode_manifest(
         default_enabled=extract_watermark_enabled(manifest, default_enabled=True),
     )
 
+    eff_ref_image_size = resolve_ref_image_size(
+        normalized_clips,
+        requested_ref_image_size=manifest.get("ref_image_size"),
+        is_stylized=bool(eff_visual_style.get("is_stylized")),
+        visual_style=eff_visual_style,
+    )
+
     out_ep: Dict[str, Any] = {
         "schema_version": 2,
         "episode_id": episode_id,
@@ -4254,6 +5049,8 @@ def validate_episode_manifest(
         "music_mode": music_mode,
         "episode_mode": episode_mode,
         "aspect_ratio": aspect_ratio,
+        "visual_style": eff_visual_style,
+        "ref_image_size": eff_ref_image_size,
         "created_at": str(manifest.get("created_at") or _utc_now_iso()),
         "premise": str(manifest.get("premise") or "").strip(),
         "clip_count": clip_count,
@@ -4282,6 +5079,8 @@ def validate_episode_manifest(
             "steps": resolved_rp["steps"],
             "sampler": resolved_rp["sampler"],
             "scheduler": resolved_rp["scheduler"],
+            "shift_video": float(resolved_rp.get("shift_video", 12.0)),
+            "shift_audio": float(resolved_rp.get("shift_audio", 3.0)),
             "custom_sigmas": resolved_rp.get("custom_sigmas"),
         },
         "watermark_enabled": wm_cfg["enabled"],
@@ -5103,6 +5902,7 @@ class ChannelDriveStore:
                     workflow_mode=raw_rp.get("workflow_mode"),
                     use_realism_lora=raw_rp.get("use_realism_lora"),
                     realism_lora_strength=raw_rp.get("realism_lora_strength"),
+                    steps=raw_rp.get("steps"),
                     strict=False,
                     channel_kind=CHANNEL_KIND_REF2VA,
                 )
@@ -5112,7 +5912,17 @@ class ChannelDriveStore:
                     "use_realism_lora": norm_rp["use_realism_lora"],
                     "realism_lora_strength": norm_rp["realism_lora_strength"],
                     "realism_trigger_token": norm_rp.get("realism_trigger_token", ""),
+                    "steps": norm_rp.get("steps", DEFAULT_BASE_STEPS),
                 }
+                if "default_visual_style" in merged and merged["default_visual_style"] is not None:
+                    try:
+                        norm_dvs = normalize_visual_style_input(merged["default_visual_style"])
+                        merged["default_visual_style"] = norm_dvs if (norm_dvs and norm_dvs.get("is_stylized")) else None
+                    except ValueError:
+                        merged["default_visual_style"] = None
+                else:
+                    merged.setdefault("default_visual_style", None)
+                merged.setdefault("base_steps", DEFAULT_BASE_STEPS)
                 if upgraded:
                     merged["schema_version"] = 2
                     merged["updated_at"] = _utc_now_iso()
@@ -6546,6 +7356,10 @@ class ChannelGCSStore:
                             cfg.setdefault("films", {}).setdefault("channels", {}).setdefault(cid, {})["aspect_ratio"] = str(remote_m["aspect_ratio"])
                         if remote_m.get("default_swap_style"):
                             cfg.setdefault("films", {}).setdefault("channels", {}).setdefault(cid, {})["default_swap_style"] = str(remote_m["default_swap_style"])
+                        if "default_visual_style" in remote_m:
+                            cfg.setdefault("films", {}).setdefault("channels", {}).setdefault(cid, {})["default_visual_style"] = remote_m["default_visual_style"]
+                        if remote_m.get("base_steps") is not None:
+                            cfg.setdefault("films", {}).setdefault("channels", {}).setdefault(cid, {})["base_steps"] = remote_m["base_steps"]
                 except Exception:
                     pass
             prefs = get_channel_preferences(cid, config=cfg, env=eff_env)
@@ -6563,6 +7377,9 @@ class ChannelGCSStore:
                 entry["default_prompt_refiner"] = bool(prefs.get("default_prompt_refiner", True))
             else:
                 entry["aesthetic_vibe"] = prefs["aesthetic_vibe"]
+                entry["default_visual_style"] = prefs.get("default_visual_style")
+                entry["visual_style"] = prefs.get("visual_style")
+                entry["base_steps"] = prefs.get("base_steps", DEFAULT_BASE_STEPS)
                 entry["dialogue_mode"] = prefs["dialogue_mode"]
                 entry["music_mode"] = prefs["music_mode"]
                 entry["episode_mode"] = prefs["episode_mode"]
@@ -6709,6 +7526,12 @@ class ChannelGCSStore:
             prefs_patch["default_clip_count"] = payload["default_clip_count"]
         if payload.get("render_profile") or payload.get("profile_id"):
             prefs_patch["render_profile"] = payload.get("render_profile") or payload.get("profile_id")
+        if "default_visual_style" in payload or "visual_style" in payload:
+            prefs_patch["default_visual_style"] = (
+                payload["default_visual_style"] if "default_visual_style" in payload else payload.get("visual_style")
+            )
+        if payload.get("base_steps") is not None:
+            prefs_patch["base_steps"] = payload["base_steps"]
 
         prefs = save_channel_preferences(prefs_patch, channel_id=cid, env=eff_env)
         manifest = build_default_channel_manifest(
@@ -6718,6 +7541,8 @@ class ChannelGCSStore:
                 "channel_kind": CHANNEL_KIND_REF2VA,
                 "display_title": display_title,
                 "aesthetic_vibe": aesthetic_vibe,
+                "default_visual_style": prefs.get("default_visual_style"),
+                "base_steps": prefs.get("base_steps", DEFAULT_BASE_STEPS),
                 "dialogue_mode": dialogue_mode,
                 "music_mode": music_mode,
                 "episode_mode": episode_mode,
@@ -6831,6 +7656,7 @@ class ChannelGCSStore:
                     workflow_mode=raw_rp.get("workflow_mode"),
                     use_realism_lora=raw_rp.get("use_realism_lora"),
                     realism_lora_strength=raw_rp.get("realism_lora_strength"),
+                    steps=raw_rp.get("steps"),
                     strict=False,
                     channel_kind=CHANNEL_KIND_REF2VA,
                 )
@@ -6840,7 +7666,17 @@ class ChannelGCSStore:
                     "use_realism_lora": norm_rp["use_realism_lora"],
                     "realism_lora_strength": norm_rp["realism_lora_strength"],
                     "realism_trigger_token": norm_rp.get("realism_trigger_token", ""),
+                    "steps": norm_rp.get("steps", DEFAULT_BASE_STEPS),
                 }
+                if "default_visual_style" in merged and merged["default_visual_style"] is not None:
+                    try:
+                        norm_dvs = normalize_visual_style_input(merged["default_visual_style"])
+                        merged["default_visual_style"] = norm_dvs if (norm_dvs and norm_dvs.get("is_stylized")) else None
+                    except ValueError:
+                        merged["default_visual_style"] = None
+                else:
+                    merged.setdefault("default_visual_style", None)
+                merged.setdefault("base_steps", DEFAULT_BASE_STEPS)
                 if upgraded:
                     merged["schema_version"] = 2
                     merged["updated_at"] = _utc_now_iso()
@@ -6963,8 +7799,26 @@ class ChannelGCSStore:
             item["asset_subfolder"] = asset_subfolder
             item["kind"] = ASSET_SUBFOLDER_TO_KIND.get(asset_subfolder, "prop")
             item["asset_label"] = clean_asset_label({"name": name}, fallback_kind=item["kind"])
+            prov, slbl = normalize_reference_provenance(
+                custom_md.get("provenance"),
+                already_stylized=custom_md.get("already_stylized"),
+                style_label=custom_md.get("style_label"),
+            )
+            item["provenance"] = prov
+            item["already_stylized"] = prov == "stylized"
+            item["style_label"] = slbl
         elif category == "people":
             item["kind"] = "person"
+            prov, slbl = normalize_reference_provenance(
+                custom_md.get("provenance"),
+                already_stylized=custom_md.get("already_stylized"),
+                style_label=custom_md.get("style_label"),
+            )
+            item["provenance"] = prov
+            item["already_stylized"] = prov == "stylized"
+            item["style_label"] = slbl
+        elif category == "styles":
+            item["kind"] = "style"
         elif category == "voices":
             item["kind"] = "voice"
             item["voice_label"] = clean_voice_label({"name": name})
@@ -6989,13 +7843,14 @@ class ChannelGCSStore:
         gcs = self._gcs()
         bucket = gcs.require_bucket()
         cat_filter = str(category or "").strip().lower() or None
-        prefix = f"refs/{cat_filter}/" if cat_filter in ("people", "scenes", "assets", "videos", "voices") else "refs/"
+        prefix = f"refs/{cat_filter}/" if cat_filter in ("people", "scenes", "assets", "styles", "videos", "voices") else "refs/"
         listed = gcs.list_objects(prefix, max_results=1000)
 
         categories: Dict[str, List[Dict[str, Any]]] = {
             "people": [],
             "scenes": [],
             "assets": [],
+            "styles": [],
         }
         if include_videos or cat_filter == "videos":
             categories["videos"] = []
@@ -7397,6 +8252,10 @@ class ChannelGCSStore:
             if isinstance(st, Mapping):
                 p, lbl = self._collect_object_path_from_ref(st, f"channels/{cid}/sets")
                 refs_to_verify.append((p, lbl, "set"))
+        for sty in assets.get("styles") or []:
+            if isinstance(sty, Mapping):
+                p, lbl = self._collect_object_path_from_ref(sty, "refs/styles")
+                refs_to_verify.append((p, lbl, "style"))
         for voice in assets.get("voices") or []:
             if isinstance(voice, Mapping):
                 p, lbl = self._collect_object_path_from_ref(voice, "refs/voices")
@@ -7413,12 +8272,14 @@ class ChannelGCSStore:
                 continue
             for ref in clip.get("references") or []:
                 if isinstance(ref, Mapping):
-                    rk = str(ref.get("kind") or "person")
+                    rk = _norm_ref_kind(ref)
                     if rk == "person":
                         def_pref = "refs/people"
                     elif rk in ("prop", "weapon", "vehicle"):
                         sub = str(ref.get("asset_subfolder") or KIND_TO_ASSET_SUBFOLDER.get(rk, "props"))
                         def_pref = f"refs/assets/{sub}"
+                    elif rk == "style":
+                        def_pref = "refs/styles"
                     else:
                         def_pref = f"channels/{cid}/sets"
                     p, lbl = self._collect_object_path_from_ref(ref, def_pref)
@@ -7920,6 +8781,7 @@ class ChannelGCSStore:
         refs = self.list_reference_files(include_videos=False, include_voices=True, include_asset_subfolders=True)
         people_items = list((refs.get("categories") or {}).get("people") or [])
         assets_items = list((refs.get("categories") or {}).get("assets") or [])
+        styles_items = list((refs.get("categories") or {}).get("styles") or [])
         asset_subfolders = copy.deepcopy(refs.get("asset_subfolders") or {"props": [], "weapons": [], "vehicles": []})
         voices_items = list((refs.get("categories") or {}).get("voices") or [])
 
@@ -7946,10 +8808,12 @@ class ChannelGCSStore:
             "seed_bank": canonical_seed_bank,
             "sticky_render_profile": prefs["sticky_render_profile"],
             "render_profiles": list_render_profiles(),
+            "visual_style_presets": list_visual_style_presets(),
             "preferences": prefs,
             "aspect_ratio": prefs.get("aspect_ratio", DEFAULT_ASPECT_RATIO),
             "people": people_items,
             "assets": assets_items,
+            "styles": styles_items,
             "asset_subfolders": asset_subfolders,
             "seed_auto_asset_binding_map": copy.deepcopy(SEED_AUTO_ASSET_BINDING_MAP),
             "sets": sets_list,
