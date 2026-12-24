@@ -858,6 +858,184 @@ def format_repl_exit_notice(session: Any) -> str:
     return f"Exiting platodoom REPL. Session '{slug}' state saved."
 
 
+def should_prompt_startup_model(
+    *,
+    model_explicit: bool,
+    is_tty: Optional[bool] = None,
+    non_interactive: bool = False,
+    as_json: bool = False,
+    dry_run: bool = False,
+    no_colab: bool = False,
+    has_explicit_endpoint: bool = False,
+    warm_attached: bool = False,
+    has_resume_target: bool = False,
+    backend: str = "colab",
+) -> bool:
+    """
+    Returns True iff interactive startup should prompt the user to select a model
+    before Vision / Colab launch mode prompts (when no `--model` was passed and no
+    warm GPU is attached).
+    """
+    if model_explicit or has_resume_target:
+        return False
+    if non_interactive or as_json or dry_run or no_colab or has_explicit_endpoint or warm_attached:
+        return False
+    if str(backend or "colab").strip().lower() != "colab":
+        return False
+    tty_ok = sys.stdin.isatty() if is_tty is None else bool(is_tty)
+    return bool(tty_ok)
+
+
+def prompt_startup_model_choice(
+    *,
+    config: Optional[Dict[str, Any]] = None,
+    default_model: Optional[str] = None,
+    input_fn: Optional[Callable[[str], str]] = None,
+    output_fn: Callable[[str], None] = print,
+) -> Optional[str]:
+    """
+    Interactive startup model selector displayed BEFORE Vision and Colab Launch Mode
+    so bare `platodoom` lets the user choose which model to serve (instead of silently
+    baking `default_model` into a manual Colab notebook).
+    Supports `↑/↓` arrow keys, numeric index `1..N`, catalog alias, or custom `owner/repo`
+    HF model ID. Returns `None` on Esc/cancel, or raises `KeyboardInterrupt` / `EOFError`.
+    """
+    from platodoom.terminal_ui import RawTerminalGuard, is_interactive_tty, read_key_event
+
+    cfg = config if isinstance(config, dict) else _resolve_config()
+    catalog = _get_catalog(cfg)
+    ordered_aliases = get_model_selection_aliases(catalog)
+    if not ordered_aliases:
+        ordered_aliases = [k for k in catalog.keys() if isinstance(k, str) and k.strip()]
+
+    eff_default = str(default_model or cfg.get("default_model") or (ordered_aliases[0] if ordered_aliases else "qwen3.8-27b"))
+    default_idx = ordered_aliases.index(eff_default) if eff_default in ordered_aliases else 0
+    catalog_ci = {str(k).strip().lower(): str(k) for k in catalog.keys()}
+
+    table_lines = render_startup_model_table(
+        catalog,
+        default_model=eff_default,
+        ordered_aliases=ordered_aliases,
+    )
+    for line in table_lines:
+        output_fn(line)
+    output_fn(
+        dim(
+            f"  1-{len(ordered_aliases)} or ↑/↓ + Enter · or type model alias / HF owner/repo · Esc / Ctrl+C to cancel"
+        )
+    )
+
+    def _parse_model_text(text: str, active_idx: int) -> Tuple[bool, Optional[str]]:
+        cleaned = text.strip()
+        if cleaned == "":
+            if 0 <= active_idx < len(ordered_aliases):
+                return True, ordered_aliases[active_idx]
+            return True, eff_default
+        low = cleaned.lower()
+        if low in ("q", "quit", "cancel", "\x1b"):
+            return True, None
+        if cleaned.isdigit():
+            idx = int(cleaned) - 1
+            if 0 <= idx < len(ordered_aliases):
+                return True, ordered_aliases[idx]
+            return False, None
+        if low in catalog_ci:
+            return True, catalog_ci[low]
+        # Allow explicit HuggingFace owner/repo identifiers (e.g. Qwen/Qwen3-32B)
+        if "/" in cleaned and len(cleaned.split("/")) == 2 and all(part.strip() for part in cleaned.split("/")):
+            return True, cleaned
+        return False, None
+
+    if input_fn is None and is_interactive_tty() and ordered_aliases:
+        fd = sys.stdin.fileno()
+        selected = default_idx
+        typed_buf = ""
+
+        def _render_model_line() -> None:
+            cur_alias = ordered_aliases[selected]
+            active_lbl = b_green(f"{selected + 1} — {cur_alias}")
+            typed_suffix = f" {typed_buf}" if typed_buf else ""
+            sys.stdout.write(f"\r\033[2KSelect model [{active_lbl}]:{typed_suffix}")
+            sys.stdout.flush()
+
+        with RawTerminalGuard(fd, enable_bracketed_paste=False, hide_cursor=False, stream=sys.stdout):
+            _render_model_line()
+            while True:
+                ev = read_key_event(fd)
+                kind = ev.kind
+                if kind == "enter":
+                    valid, parsed = _parse_model_text(typed_buf, selected)
+                    sys.stdout.write("\n")
+                    sys.stdout.flush()
+                    if valid:
+                        return parsed
+                    output_fn(
+                        yellow(
+                            f"Unknown model '{typed_buf.strip()}'. Enter 1-{len(ordered_aliases)}, a catalog alias, or HF owner/repo (Esc to cancel)."
+                        )
+                    )
+                    typed_buf = ""
+                    _render_model_line()
+                    continue
+                if kind == "up":
+                    selected = (selected - 1) % len(ordered_aliases)
+                    typed_buf = ""
+                    _render_model_line()
+                    continue
+                if kind == "down":
+                    selected = (selected + 1) % len(ordered_aliases)
+                    typed_buf = ""
+                    _render_model_line()
+                    continue
+                if kind == "esc":
+                    sys.stdout.write("\n")
+                    sys.stdout.flush()
+                    return None
+                if kind == "ctrl_c":
+                    sys.stdout.write("^C\n")
+                    sys.stdout.flush()
+                    raise KeyboardInterrupt()
+                if kind in ("ctrl_d", "eof"):
+                    sys.stdout.write("\n")
+                    sys.stdout.flush()
+                    raise EOFError()
+                if kind == "backspace":
+                    if typed_buf:
+                        typed_buf = typed_buf[:-1]
+                        if typed_buf.isdigit():
+                            cand_idx = int(typed_buf) - 1
+                            if 0 <= cand_idx < len(ordered_aliases):
+                                selected = cand_idx
+                        _render_model_line()
+                    continue
+                if kind == "char" and ev.text:
+                    typed_buf += ev.text
+                    if typed_buf.isdigit():
+                        cand_idx = int(typed_buf) - 1
+                        if 0 <= cand_idx < len(ordered_aliases):
+                            selected = cand_idx
+                    _render_model_line()
+                    continue
+
+    reader = input_fn or input
+    while True:
+        raw = reader(f"Select model [1-{len(ordered_aliases)}, alias, or Enter={eff_default}]: ")
+        if raw is None:
+            raise EOFError
+        if "\x03" in raw:
+            raise KeyboardInterrupt
+        if "\x04" in raw:
+            raise EOFError
+        if "\x1b" in raw:
+            return None
+        valid, parsed = _parse_model_text(raw, default_idx)
+        if valid:
+            return parsed
+        output_fn(
+            f"Unknown model '{raw.strip()}'. Enter 1-{len(ordered_aliases)}, a catalog alias, or HF owner/repo (q/Esc to cancel)."
+        )
+
+
 def should_prompt_colab_launch_mode(
     *,
     launch_mode: str,

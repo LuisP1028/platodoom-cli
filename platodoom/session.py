@@ -5343,6 +5343,63 @@ class PlatoSession:
             return False
         return True
 
+    def apply_preboot_model_selection(
+        self,
+        model_alias: str,
+        *,
+        explicit_gpu: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Rebinds all model-derived session fields prior to Colab notebook synthesis or launch
+        so an interactive startup model pick never inherits stale default-model metadata.
+        """
+        resolved_model = str(model_alias or "").strip()
+        if not resolved_model:
+            raise ValueError("Model alias cannot be empty.")
+
+        self.active_model = resolved_model
+        self.model_profile = _resolve_model_profile(self.active_model, self.config)
+        self.model_spec = self.model_profile
+        self.hf_repo_id = str(self.model_profile.get("hf_repo_id", self.active_model))
+        self.model_id = self.hf_repo_id
+        self.protocol_profile = _introspect_model_protocol(self.hf_repo_id, self.config)
+
+        profile_uri = self.model_profile.get("storage_uri")
+        if profile_uri:
+            self.storage_uri = str(profile_uri)
+        else:
+            gcs_bucket = ((self.config.get("storage") or {}).get("gcs_bucket"))
+            gcs_prefix = ((self.config.get("storage") or {}).get("gcs_models_prefix") or "models/")
+            self.storage_uri = f"gs://{gcs_bucket}/{str(gcs_prefix).lstrip('/')}" if gcs_bucket else None
+
+        preferred_gpu_raw = str(
+            (explicit_gpu if (explicit_gpu and str(explicit_gpu).strip().lower() != "auto") else None)
+            or (self.gpu_tier if self._explicit_gpu_requested else None)
+            or self.env.get("PLATODOOM_GPU")
+            or self.model_profile.get("preferred_gpu")
+            or self.config.get("default_gpu")
+            or "A100"
+        ).strip()
+        if preferred_gpu_raw.lower() == "auto":
+            preferred_gpu_raw = str(self.model_profile.get("preferred_gpu") or "A100")
+        norm_gpu_tier, default_vram, mem_type, _ = _resolve_hardware_tier_info(preferred_gpu_raw)
+        self.gpu_tier = norm_gpu_tier
+        self.memory_type = mem_type
+        self.vram_total_gb = float(default_vram)
+        self.max_model_len = _resolve_effective_max_model_len(
+            self.model_profile,
+            self.gpu_tier,
+            explicit_max_model_len=self.explicit_max_model_len,
+        )
+        self._model_explicit = True
+        self._prepared_manual_notebook = None
+        return {
+            "active_model": self.active_model,
+            "hf_repo_id": self.hf_repo_id,
+            "gpu_tier": self.gpu_tier,
+            "max_model_len": self.max_model_len,
+        }
+
     def switch_model(
         self,
         new_alias: str,

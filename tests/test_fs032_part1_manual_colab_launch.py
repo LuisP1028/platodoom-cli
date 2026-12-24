@@ -1236,6 +1236,127 @@ class TestFS032Part1LiveManualConnectionLeasesAndLifecycle(unittest.TestCase):
                 except OSError:
                     pass
 
+    def test_startup_model_selection_before_vision_and_manual_colab_launch(self) -> None:
+        # 1. should_prompt_startup_model truth table
+        self.assertTrue(plato_repl.should_prompt_startup_model(model_explicit=False, is_tty=True))
+        self.assertFalse(plato_repl.should_prompt_startup_model(model_explicit=True, is_tty=True))
+        self.assertFalse(plato_repl.should_prompt_startup_model(model_explicit=False, is_tty=True, warm_attached=True))
+        self.assertFalse(plato_repl.should_prompt_startup_model(model_explicit=False, is_tty=True, has_resume_target=True))
+        self.assertFalse(plato_repl.should_prompt_startup_model(model_explicit=False, is_tty=True, non_interactive=True))
+        self.assertFalse(plato_repl.should_prompt_startup_model(model_explicit=False, is_tty=True, as_json=True))
+        self.assertFalse(plato_repl.should_prompt_startup_model(model_explicit=False, is_tty=True, dry_run=True))
+        self.assertFalse(plato_repl.should_prompt_startup_model(model_explicit=False, is_tty=True, no_colab=True))
+        self.assertFalse(plato_repl.should_prompt_startup_model(model_explicit=False, is_tty=True, has_explicit_endpoint=True))
+        self.assertFalse(plato_repl.should_prompt_startup_model(model_explicit=False, is_tty=False))
+        self.assertFalse(plato_repl.should_prompt_startup_model(model_explicit=False, is_tty=True, backend="hf-api"))
+
+        # 2. prompt_startup_model_choice: re-prompts on invalid text, selects numeric index, alias, HF repo, and Esc cancel
+        out_lines: List[str] = []
+        answers = iter(["not-a-model", "2"])
+        picked_num = plato_repl.prompt_startup_model_choice(
+            input_fn=lambda _p: next(answers),
+            output_fn=out_lines.append,
+        )
+        self.assertEqual(picked_num, "qwen4-35b-official")
+        self.assertTrue(any("Unknown model" in ln for ln in out_lines))
+
+        picked_alias = plato_repl.prompt_startup_model_choice(
+            input_fn=lambda _p: "qwen4-obliteratus-35b",
+            output_fn=lambda _s: None,
+        )
+        self.assertEqual(picked_alias, "qwen4-obliteratus-35b")
+
+        picked_hf = plato_repl.prompt_startup_model_choice(
+            input_fn=lambda _p: "Qwen/Qwen3-32B",
+            output_fn=lambda _s: None,
+        )
+        self.assertEqual(picked_hf, "Qwen/Qwen3-32B")
+
+        cancelled_pick = plato_repl.prompt_startup_model_choice(
+            input_fn=lambda _p: "\x1b",
+            output_fn=lambda _s: None,
+        )
+        self.assertIsNone(cancelled_pick)
+
+        # 3. Bare `platodoom` (no -m) prompts Model FIRST -> Vision (for chosen model) -> Colab Launch Mode (with chosen model)
+        call_order: List[Tuple[str, Any]] = []
+        captured_sessions: List[plato_session.PlatoSession] = []
+
+        def _fake_model_prompt(**_kw: Any) -> str:
+            call_order.append(("model", None))
+            return "qwen4-35b-official"
+
+        def _fake_vision_prompt(**kw: Any) -> bool:
+            call_order.append(("vision", kw.get("model_alias")))
+            return False
+
+        def _fake_launch_prompt(**kw: Any) -> str:
+            call_order.append(("launch_mode", kw.get("model_alias"), kw.get("gpu_tier")))
+            return "manual"
+
+        def _fake_manual_flow(sess: plato_session.PlatoSession, **_kw: Any) -> Dict[str, Any]:
+            call_order.append(("manual_flow", sess.active_model, sess.hf_repo_id, sess.gpu_tier))
+            captured_sessions.append(sess)
+            return {"ok": True, "cancelled": False}
+
+        with (
+            mock.patch.object(Path, "cwd", return_value=self.ws_dir),
+            mock.patch("sys.stdin.isatty", return_value=True),
+            mock.patch("platodoom.onboarding.should_run_first_run_onboarding", return_value=False),
+            mock.patch("platodoom.repl.prompt_startup_model_choice", side_effect=_fake_model_prompt),
+            mock.patch("platodoom.repl.prompt_preboot_vision_choice", side_effect=_fake_vision_prompt),
+            mock.patch("platodoom.repl.prompt_colab_launch_mode", side_effect=_fake_launch_prompt),
+            mock.patch("platodoom.repl.run_manual_colab_launch_flow", side_effect=_fake_manual_flow),
+            mock.patch("platodoom.repl.run_interactive_repl", return_value=0),
+        ):
+            rc = plato_cli.main([])
+
+        self.assertEqual(rc, 0)
+        self.assertEqual([c[0] for c in call_order], ["model", "vision", "launch_mode", "manual_flow"])
+        self.assertEqual(call_order[1][1], "qwen4-35b-official")
+        self.assertEqual(call_order[2][1], "qwen4-35b-official")
+        self.assertEqual(call_order[3][1], "qwen4-35b-official")
+        self.assertEqual(len(captured_sessions), 1)
+        self.assertEqual(captured_sessions[0].active_model, "qwen4-35b-official")
+        self.assertNotEqual(captured_sessions[0].active_model, "qwen3.8-27b")
+
+        # 4. Choosing a text-only model at startup (r1-14b) skips Vision? automatically and passes chosen model to Colab Launch Mode
+        call_order_text: List[Tuple[str, Any]] = []
+        with (
+            mock.patch.object(Path, "cwd", return_value=self.ws_dir),
+            mock.patch("sys.stdin.isatty", return_value=True),
+            mock.patch("platodoom.onboarding.should_run_first_run_onboarding", return_value=False),
+            mock.patch("platodoom.repl.prompt_startup_model_choice", return_value="r1-14b"),
+            mock.patch("platodoom.repl.prompt_preboot_vision_choice") as vis_spy,
+            mock.patch(
+                "platodoom.repl.prompt_colab_launch_mode",
+                side_effect=lambda **kw: (call_order_text.append(("launch_mode", kw.get("model_alias"))), "background")[1],
+            ),
+            mock.patch("platodoom.repl.run_interactive_repl", return_value=0),
+        ):
+            rc_txt = plato_cli.main([])
+        self.assertEqual(rc_txt, 0)
+        vis_spy.assert_not_called()
+        self.assertEqual(call_order_text, [("launch_mode", "r1-14b")])
+
+        # 5. Cancelling (Esc) at startup model picker exits 0 without prompting Vision or Colab Launch Mode
+        with (
+            mock.patch.object(Path, "cwd", return_value=self.ws_dir),
+            mock.patch("sys.stdin.isatty", return_value=True),
+            mock.patch("platodoom.onboarding.should_run_first_run_onboarding", return_value=False),
+            mock.patch("platodoom.repl.prompt_startup_model_choice", return_value=None),
+            mock.patch("platodoom.repl.prompt_preboot_vision_choice") as vis_spy,
+            mock.patch("platodoom.repl.prompt_colab_launch_mode") as lm_spy,
+            mock.patch("platodoom.repl.run_manual_colab_launch_flow") as mf_spy,
+            mock.patch("platodoom.repl.run_interactive_repl") as repl_spy,
+        ):
+            rc_cancel = plato_cli.main([])
+        self.assertEqual(rc_cancel, 0)
+        vis_spy.assert_not_called()
+        lm_spy.assert_not_called()
+        mf_spy.assert_not_called()
+        repl_spy.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

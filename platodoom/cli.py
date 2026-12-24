@@ -958,10 +958,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         prompt_colab_launch_mode,
         prompt_preboot_vision_choice,
         prompt_startup_model_and_access,
+        prompt_startup_model_choice,
         run_interactive_repl,
         run_manual_colab_launch_flow,
         should_prompt_colab_launch_mode,
         should_prompt_preboot_vision,
+        should_prompt_startup_model,
     )
     from platodoom.session import PlatoSession, WarmVisionMismatchError, _resolve_config
     from platodoom.vision import (
@@ -1151,8 +1153,25 @@ def main(argv: Optional[List[str]] = None) -> int:
             if mp_str not in cli_image_specs:
                 cli_image_specs.append(mp_str)
 
-    # Pre-boot < 1.0 s local Vision compatibility gate (FS-025 §3.5 / §3.6)
-    if args.enable_vision is True or cli_image_specs:
+    # Pre-boot < 1.0 s local Vision compatibility gate (FS-025 §3.5 / §3.6).
+    # When bare interactive startup will prompt the user to pick a model first, defer this
+    # check until after model selection so we validate the model the user actually chooses.
+    will_prompt_model_at_startup = (
+        args.prompt is None
+        and should_prompt_startup_model(
+            model_explicit=model_explicit,
+            is_tty=bool(sys.stdin.isatty()),
+            non_interactive=bool(args.non_interactive),
+            as_json=bool(args.json),
+            dry_run=bool(args.dry_run),
+            no_colab=bool(args.no_colab),
+            has_explicit_endpoint=bool(args.endpoint),
+            warm_attached=False,
+            has_resume_target=bool(target_resume),
+            backend=str(cfg.get("default_backend", "colab")),
+        )
+    )
+    if (args.enable_vision is True or cli_image_specs) and not will_prompt_model_at_startup:
         if not is_vision_capable_model(selected_model, config=cfg):
             vis_list = ", ".join(sorted(VISION_CAPABLE_MODEL_ALIASES))
             err_msg = (
@@ -1303,6 +1322,83 @@ def main(argv: Optional[List[str]] = None) -> int:
         else:
             print(f"[platodoom error] {err_msg}", file=sys.stderr)
         return 1
+
+    # Interactive startup model selection FIRST (when no --model was passed and no warm GPU attached)
+    # so Manual / Background Colab launches NEVER hardcode default_model behind the user's back.
+    if (
+        args.prompt is None
+        and session.endpoint_url is None
+        and should_prompt_startup_model(
+            model_explicit=model_explicit,
+            is_tty=bool(sys.stdin.isatty()),
+            non_interactive=bool(args.non_interactive),
+            as_json=bool(args.json),
+            dry_run=bool(args.dry_run),
+            no_colab=bool(args.no_colab),
+            has_explicit_endpoint=bool(args.endpoint),
+            warm_attached=False,
+            has_resume_target=bool(target_resume),
+            backend=str(cfg.get("default_backend", "colab")),
+        )
+    ):
+        try:
+            chosen_model = prompt_startup_model_choice(
+                config=cfg,
+                default_model=session.active_model,
+            )
+        except KeyboardInterrupt:
+            session.endpoint_url = None
+            session.save_state()
+            emit_terminal_goodbye(force=True)
+            return 130
+        except EOFError:
+            session.endpoint_url = None
+            session.save_state()
+            print("Model selection cancelled (0 browser or daemon processes spawned).")
+            emit_terminal_goodbye(force=True)
+            return 0
+        if not chosen_model:
+            session.endpoint_url = None
+            session.save_state()
+            print("Model selection cancelled (0 browser or daemon processes spawned).")
+            emit_terminal_goodbye(force=True)
+            return 0
+        explicit_gpu_arg = args.gpu if (args.gpu and str(args.gpu).strip().lower() != "auto") else None
+        session.apply_preboot_model_selection(chosen_model, explicit_gpu=explicit_gpu_arg)
+        model_explicit = True
+        if args.enable_vision is True or cli_image_specs:
+            if not is_vision_capable_model(session.active_model, config=cfg):
+                vis_list = ", ".join(sorted(VISION_CAPABLE_MODEL_ALIASES))
+                err_msg = (
+                    f"Model '{session.active_model}' is text-only and does not support multimodal Vision or image attachments. "
+                    f"Vision-capable catalog models: {vis_list}."
+                )
+                print(f"[platodoom error] {err_msg}", file=sys.stderr)
+                return 1
+            if (
+                args.enable_vision is True
+                and (
+                    (args.gpu and str(args.gpu).strip().lower() != "auto")
+                    or (args.engine and str(args.engine).strip().lower() != "auto")
+                    or bool(args.gguf_repo_id)
+                    or bool(args.gguf_file)
+                )
+            ):
+                target_tier_check = explicit_gpu_arg or session.gpu_tier
+                vcheck = verify_vram_compatibility(
+                    session.active_model,
+                    target_tier_check,
+                    config=cfg,
+                    active_gpu_tier=target_tier_check,
+                    engine_preference=session.engine_preference,
+                    gguf_repo_id=session.gguf_repo_id,
+                    gguf_file=session.gguf_file,
+                    enable_vision=True,
+                )
+                if not vcheck.get("compatible", False):
+                    err_msg = str(vcheck.get("diagnostic") or f"Vision configuration incompatible for '{session.active_model}'.")
+                    print(f"[platodoom error] {err_msg}", file=sys.stderr)
+                    return 1
 
     # Interactive TTY startup Vision? [y/N]: prompt when no warm GPU is attached and no --vision/--no-vision flag was passed (FS-025 §3.1.1 / V-1)
     if (
