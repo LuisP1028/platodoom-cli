@@ -281,17 +281,40 @@ class TestCatalogSSOTAndDualEngineRouting(unittest.TestCase):
         self.assertEqual(r_ob_80["engine"], "vllm")
         self.assertEqual(r_ob_80["selected_precision"], "BF16")
 
-        # Official Qwen4 on A100-40GB (no GGUF) -> fails fast cleanly
+        # FS-032 Part 2: Official Qwen4 on A100-40GB High-RAM (auto, realistic Colab disk) adapts cleanly via vLLM MXFP4_ONLINE
         r_off_a100 = plato_catalog.select_engine_and_artifact(
             "qwen4-35b-official",
             gpu_tier="A100",
             vram_total_gib=39.5,
             host_ram_avail_gib=77.8,
-            disk_free_gib=120.0,
+            disk_free_gib=195.0,
             engine_preference="auto",
         )
-        self.assertFalse(r_off_a100["compatible"])
-        self.assertIn("A100-80GB", r_off_a100["diagnostic"])
+        self.assertTrue(r_off_a100["compatible"], r_off_a100)
+        self.assertEqual(r_off_a100["engine"], "vllm")
+        self.assertEqual(r_off_a100["selected_precision"], "MXFP4_ONLINE")
+
+        # Explicit --engine llama.cpp on qwen4-35b-official (no declared GGUF) still fails fast cleanly
+        r_off_lc = plato_catalog.select_engine_and_artifact(
+            "qwen4-35b-official",
+            gpu_tier="A100",
+            vram_total_gib=39.5,
+            host_ram_avail_gib=77.8,
+            disk_free_gib=195.0,
+            engine_preference="llama.cpp",
+        )
+        self.assertFalse(r_off_lc["compatible"])
+        self.assertIn("gguf", r_off_lc["diagnostic"].lower())
+
+        # Undersized T4 / L4 still reject qwen4-35b-official purely from physical weights
+        for small_tier in ("T4", "L4"):
+            r_off_small = plato_catalog.select_engine_and_artifact(
+                "qwen4-35b-official",
+                gpu_tier=small_tier,
+                disk_free_gib=195.0,
+                engine_preference="auto",
+            )
+            self.assertFalse(r_off_small["compatible"], f"qwen4-35b-official must fail on {small_tier}")
 
         # Disk headroom gate (< disk_gib + 15.0 GiB) -> fails fast
         r_low_disk = plato_catalog.select_engine_and_artifact(

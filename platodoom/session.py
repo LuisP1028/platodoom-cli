@@ -625,6 +625,7 @@ def _verify_vram_compatibility(
     config: Optional[Dict[str, Any]] = None,
     *,
     active_gpu_tier: Optional[str] = None,
+    precision: Optional[str] = None,
     engine_preference: Optional[str] = None,
     gguf_repo_id: Optional[str] = None,
     gguf_file: Optional[str] = None,
@@ -637,6 +638,7 @@ def _verify_vram_compatibility(
         available_vram_gb,
         config,
         active_gpu_tier=active_gpu_tier,
+        precision=precision,
         engine_preference=engine_preference,
         gguf_repo_id=gguf_repo_id,
         gguf_file=gguf_file,
@@ -3805,8 +3807,8 @@ class PlatoSession:
             "active_engine": self.active_engine,
             "checkpoint_id": self.checkpoint_id,
             "memory_placement": self.memory_placement,
-            "active_context_length": self.active_context_length or self.max_model_len,
-            "max_model_len": self.active_context_length or self.max_model_len,
+            "active_context_length": self.active_context_length,
+            "max_model_len": self.active_context_length,
             "vision": self.warm_vision_enabled,
             "gpu_role": "owner",
             "owner_session_slug": self.session_slug,
@@ -3873,7 +3875,7 @@ class PlatoSession:
             "host_ram_total_gib": self.host_ram_total_gib,
             "active_engine": self.active_engine,
             "memory_placement": self.memory_placement,
-            "active_context_length": self.active_context_length or self.max_model_len,
+            "active_context_length": self.active_context_length,
             "vision": self.warm_vision_enabled,
             "resident_models": list(self.resident_models),
             "latency_ms": float(probe.get("latency_ms") or 0.0),
@@ -4863,11 +4865,13 @@ class PlatoSession:
                     verify_inference=False,
                     expected_model=stack_aliases,
                     bearer_token=self.bearer_token,
+                    fetch_health=True,
                 )
                 if not post_probe.get("online"):
                     raise RuntimeError(
                         f"Post-stack verification failed: endpoint '{norm_ep}' did not advertise {stack_aliases} ({post_probe.get('error')})."
                     )
+                self._ingest_live_telemetry(post_probe)
 
         self.stack_preset = str(resolved_stack.get("stack_preset") or preset_name)
         self.active_stack = resolved_stack
@@ -5047,11 +5051,13 @@ class PlatoSession:
                     verify_inference=False,
                     expected_model=loaded_aliases,
                     bearer_token=self.bearer_token,
+                    fetch_health=True,
                 )
                 if not post_probe.get("online"):
                     raise RuntimeError(
                         f"Post-load verification failed: endpoint '{norm_ep}' did not advertise active models {loaded_aliases} ({post_probe.get('error')})."
                     )
+                self._ingest_live_telemetry(post_probe)
 
         self.gpu_tier = norm_t
         self.memory_type = mem_t
@@ -5063,7 +5069,11 @@ class PlatoSession:
             "stack_preset": self.stack_preset,
             "stack_mode": "idle_zero_agents" if len(loaded_aliases) == 0 else ("solo" if len(loaded_aliases) == 1 else "co_resident_stack"),
             "model_count": len(loaded_aliases),
-            "configured_model_count": int(alloc["x_configured"]),
+            "configured_model_count": int(
+                alloc.get("x_configured")
+                if alloc.get("x_configured") is not None
+                else alloc.get("configured_model_count", len(alloc.get("all_models") or []))
+            ),
             "total_agents": int(alloc["total_agents"]),
             "models": list(alloc["active_models"]),
             "inactive_models": list(alloc["inactive_models"]),
@@ -5092,7 +5102,10 @@ class PlatoSession:
             {
                 "event": "multi_model_agents_configured",
                 "hardware_tier": self.gpu_tier,
-                "configured_models": list(alloc["configured_models"]),
+                "configured_models": list(
+                    alloc.get("configured_models")
+                    or [m["alias"] for m in (alloc.get("all_models") or []) if isinstance(m, Mapping) and m.get("alias")]
+                ),
                 "loaded_models": loaded_aliases,
                 "inactive_unloaded_models": inactive_aliases,
                 "agent_counts": dict(alloc["agent_counts"]),
@@ -5342,6 +5355,7 @@ class PlatoSession:
         gguf_repo_id: Optional[str] = None,
         gguf_file: Optional[str] = None,
         max_model_len: Optional[int] = None,
+        precision: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Switches the active model mid-session (`/model <alias>`, FR-2.1.4, FR-3.2, AC-4)
@@ -5354,6 +5368,15 @@ class PlatoSession:
         target_alias = str(new_alias or "").strip()
         if not target_alias:
             raise ValueError("Model alias cannot be empty.")
+
+        inline_prec: Optional[str] = None
+        if "@" in target_alias and not Path(target_alias).expanduser().exists():
+            base_part, raw_inline_prec = target_alias.split("@", 1)
+            target_alias = base_part.strip()
+            inline_prec = raw_inline_prec.strip() or None
+        explicit_precision: Optional[str] = (
+            precision.strip() if isinstance(precision, str) and precision.strip() else None
+        ) or inline_prec
 
         valid_syntax, syntax_err = validate_model_identifier_syntax(target_alias)
         if not valid_syntax:
@@ -5391,6 +5414,7 @@ class PlatoSession:
             effective_vram,
             self.config,
             active_gpu_tier=self.gpu_tier,
+            precision=explicit_precision,
             engine_preference=eff_engine,
             gguf_repo_id=eff_gguf_repo,
             gguf_file=eff_gguf_file,
@@ -5635,8 +5659,8 @@ class PlatoSession:
                     "engine": eff_engine,
                     "async": True,
                 }
-                if vram_check.get("selected_precision"):
-                    req_body["precision"] = str(vram_check["selected_precision"])
+                if explicit_precision:
+                    req_body["precision"] = explicit_precision
                 if eff_gguf_repo:
                     req_body["gguf_repo_id"] = eff_gguf_repo
                 if eff_gguf_file:
