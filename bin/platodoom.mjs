@@ -298,6 +298,7 @@ function bootstrapLocalPlatodoomRuntime(cwd, sourceRoot) {
       default_access: "confirm-writes",
       default_backend: "colab",
       colab: {
+        launch_mode: "ask",
         max_concurrent_sessions: 3,
         subscription_tier: "pro_plus",
         keepalive_interval_sec: 20,

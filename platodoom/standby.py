@@ -355,6 +355,20 @@ def sync_standby_from_live_small_endpoint(
         or ""
     ).strip()
 
+    raw_lm = str(
+        record.get("launch_mode")
+        or record.get("endpoint_launch_mode")
+        or ("manual" if record.get("manual_launch") is True else existing.get("launch_mode") or "")
+    ).strip().lower()
+    is_manual = (
+        raw_lm == "manual"
+        or str(record.get("ownership_mode") or "").strip().lower() == "manual_colab"
+        or record.get("manual_launch") is True
+    )
+    eff_lm = "manual" if is_manual else (raw_lm or "background")
+    eff_om = "manual_colab" if is_manual else str(record.get("ownership_mode") or "background_colab")
+    eff_daemon_pid = None if is_manual else (record.get("daemon_pid") or os.getpid())
+
     merged: Dict[str, Any] = {
         **existing,
         "endpoint_url": raw_url,
@@ -372,7 +386,11 @@ def sync_standby_from_live_small_endpoint(
         "colab_gpu_type": norm_tier,
         "vram_total_gb": record.get("vram_total_gb") or GPU_TIER_SPECS[norm_tier].get("usable_vram_gb", 15.8),
         "bearer_token": tok,
-        "daemon_pid": record.get("daemon_pid") or os.getpid(),
+        "launch_mode": eff_lm,
+        "endpoint_launch_mode": eff_lm,
+        "ownership_mode": eff_om,
+        "manual_launch": is_manual,
+        "daemon_pid": eff_daemon_pid,
         "reboot_attempts_since_online": 0,
         "checked_at": now_iso,
         "heartbeat_epoch": now_epoch,

@@ -24,6 +24,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import weakref
@@ -53,6 +54,7 @@ from platodoom.catalog import (
     verify_vram_compatibility,
 )
 from platodoom.config import (
+    normalize_colab_launch_mode,
     resolve_platodoom_config,
     resolve_response_cache_dir,
     resolve_user_platodoom_home,
@@ -97,6 +99,7 @@ THINK_TAG_RE = re.compile(r"<think>([\s\S]*?)</think>\s*", re.DOTALL)
 
 BUILTIN_SLASH_COMMANDS: Tuple[str, ...] = (
     "/auth",
+    "/connect",
     "/films",
     "/plan",
     "/build",
@@ -156,6 +159,160 @@ def is_placeholder_or_raw_title(title: Optional[str]) -> bool:
     if cleaned.lower() in _PLACEHOLDER_CONVERSATION_TITLES:
         return True
     return bool(_RAW_SLUG_TITLE_RE.match(cleaned))
+
+
+def _launch_mode_to_ownership_mode(launch_mode: Optional[str]) -> Optional[str]:
+    clean = str(launch_mode or "").strip().lower()
+    if clean == "manual":
+        return "manual_colab"
+    if clean == "background":
+        return "background_colab"
+    if clean == "external":
+        return "external"
+    return None
+
+
+def format_endpoint_ownership_label(
+    endpoint_url: Optional[str],
+    endpoint_launch_mode: Optional[str] = None,
+    ownership_mode: Optional[str] = None,
+) -> str:
+    """Returns canonical human-readable endpoint ownership label for banners and /status."""
+    if not str(endpoint_url or "").strip():
+        return "Detached"
+    lm = str(endpoint_launch_mode or "").strip().lower()
+    om = str(ownership_mode or "").strip().lower()
+    if lm == "manual" or om == "manual_colab":
+        return "Manual Colab"
+    if lm == "external" or om == "external":
+        return "External Endpoint"
+    return "Background Colab (Headless Selenium)"
+
+
+_MANUAL_URL_EXTRACT_RE = re.compile(r"(https?://[^\s\"'<>]+)", re.IGNORECASE)
+
+
+def parse_manual_endpoint_input(
+    raw_text: str,
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """
+    Parses a manually pasted Colab tunnel URL (bare origin, `/v1`, `/v1/chat/completions`,
+    Cell 5 banner output line, `SANDCASTLE_COLAB_ENDPOINT_JSON:{...}`, or `<url> --token <tok>`).
+    Returns `(normalized_v1_url, token_override, error_message)` failing fast on invalid syntax.
+    """
+    text = str(raw_text or "").strip()
+    if not text:
+        return (
+            None,
+            None,
+            "Empty endpoint URL. Paste the public HTTPS tunnel URL emitted by Colab "
+            "(for example: https://<subdomain>.trycloudflare.com or https://<subdomain>.ngrok-free.app).",
+        )
+
+    token_override: Optional[str] = None
+    candidate_url: Optional[str] = None
+
+    json_marker = re.search(r"SANDCASTLE_COLAB_ENDPOINT_JSON\s*:\s*(\{.*\})", text)
+    if json_marker:
+        try:
+            parsed_obj = json.loads(json_marker.group(1))
+            if isinstance(parsed_obj, dict):
+                raw_ep = str(parsed_obj.get("endpoint_url") or "").strip()
+                if raw_ep:
+                    candidate_url = raw_ep
+                raw_tok = str(
+                    parsed_obj.get("bearer_token") or parsed_obj.get("auth_token") or ""
+                ).strip()
+                if raw_tok and raw_tok.upper() != "EMPTY" and raw_tok != "[REDACTED]":
+                    token_override = raw_tok
+        except Exception:
+            pass
+
+    if candidate_url is None:
+        try:
+            tokens = shlex.split(text)
+        except ValueError:
+            tokens = text.split()
+
+        positional: List[str] = []
+        idx = 0
+        while idx < len(tokens):
+            tok = tokens[idx].strip()
+            low = tok.lower()
+            if low in ("--token", "-t", "--bearer-token", "--api-key") and idx + 1 < len(tokens):
+                val = tokens[idx + 1].strip()
+                if val:
+                    token_override = val
+                idx += 2
+                continue
+            if low.startswith(("--token=", "--bearer-token=", "--api-key=", "token=")):
+                val = tok.split("=", 1)[1].strip()
+                if val:
+                    token_override = val
+                idx += 1
+                continue
+            positional.append(tok)
+            idx += 1
+
+        if positional:
+            first_pos = positional[0].strip().strip(".,;()[]<>\"'")
+            if first_pos.lower().startswith(("http://", "https://")):
+                candidate_url = first_pos
+                if token_override is None and len(positional) == 2 and not positional[1].startswith("-"):
+                    token_override = positional[1].strip()
+            else:
+                url_match = _MANUAL_URL_EXTRACT_RE.search(text)
+                if url_match:
+                    candidate_url = url_match.group(1).strip().rstrip(".,;)]>\"'")
+                else:
+                    candidate_url = first_pos
+
+    if not candidate_url:
+        return (
+            None,
+            token_override,
+            f"Could not find a valid HTTP(S) endpoint URL in {text!r}. "
+            "Expected a URL starting with https:// (or http://).",
+        )
+
+    if any(ch.isspace() or ord(ch) < 32 for ch in candidate_url):
+        return (
+            None,
+            token_override,
+            f"Malformed endpoint URL {candidate_url!r}: contains whitespace or control characters.",
+        )
+
+    parsed_u = urllib.parse.urlparse(candidate_url)
+    scheme = (parsed_u.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return (
+            None,
+            token_override,
+            f"Invalid endpoint URL {candidate_url!r}: scheme must be https:// or http://.",
+        )
+    if not parsed_u.netloc or not parsed_u.hostname:
+        return (
+            None,
+            token_override,
+            f"Invalid endpoint URL {candidate_url!r}: missing hostname.",
+        )
+    try:
+        _ = parsed_u.port
+    except ValueError:
+        return (
+            None,
+            token_override,
+            f"Invalid endpoint URL {candidate_url!r}: invalid port number.",
+        )
+
+    norm_url = normalize_colab_endpoint_url(candidate_url)
+    if not norm_url:
+        return (
+            None,
+            token_override,
+            f"Invalid endpoint URL {candidate_url!r}: could not normalize to an OpenAI /v1 base URL.",
+        )
+    return norm_url, token_override, None
 
 
 def derive_fallback_conversation_title(
@@ -1597,6 +1754,7 @@ class PlatoSession:
         gguf_repo_id: Optional[str] = None,
         gguf_file: Optional[str] = None,
         max_model_len: Optional[int] = None,
+        colab_launch_mode: Optional[str] = None,
         persistent_rpc: bool = False,
         **kwargs: Any,
     ) -> None:
@@ -1711,6 +1869,29 @@ class PlatoSession:
         raw_ep = endpoint_url or self.env.get("PLATODOOM_ENDPOINT_URL") or self.env.get("SANDCASTLE_VLLM_URL")
         self.endpoint_url: Optional[str] = normalize_colab_endpoint_url(raw_ep) if raw_ep else None
         self._explicit_endpoint_requested: bool = bool(raw_ep)
+        self.colab_launch_mode: str = str(
+            normalize_colab_launch_mode(
+                colab_launch_mode
+                or self.env.get("PLATODOOM_COLAB_LAUNCH_MODE")
+                or self.env.get("PLATODOOM_COLAB_LAUNCH")
+                or (self.config.get("colab") or {}).get("launch_mode")
+                or self.config.get("colab_launch_mode"),
+                default="ask",
+            )
+            or "ask"
+        )
+        raw_ep_lm = str(
+            kwargs.get("endpoint_launch_mode") or kwargs.get("launch_mode") or ""
+        ).strip().lower() or None
+        if raw_ep_lm not in ("manual", "background", "external"):
+            raw_ep_lm = None
+        self.endpoint_launch_mode: Optional[str] = (
+            "external" if self._explicit_endpoint_requested else raw_ep_lm
+        )
+        self.ownership_mode: Optional[str] = _launch_mode_to_ownership_mode(self.endpoint_launch_mode)
+        self._prepared_manual_notebook: Optional[Dict[str, Any]] = None
+        self._launch_mode_prompt_handler: Optional[Callable[[], Optional[str]]] = None
+        self._manual_launch_handler: Optional[Callable[[], Optional[Dict[str, Any]]]] = None
         self._explicit_gpu_requested: bool = bool(gpu_tier and str(gpu_tier).strip().lower() != "auto")
         self._sync_standby: bool = bool(kwargs.get("sync_standby", False))
         self._auto_attach_warm: Optional[bool] = kwargs.get("auto_attach_warm")
@@ -1876,6 +2057,11 @@ class PlatoSession:
             except Exception:
                 ep_lease_info = {}
             existing_owner = str(ep_lease_info.get("owner_session_slug") or "").strip() or None
+            if self.endpoint_launch_mode is None and ep_lease_info.get("launch_mode"):
+                inferred_init_lm = str(ep_lease_info.get("launch_mode") or "").strip().lower()
+                if inferred_init_lm in ("manual", "background", "external"):
+                    self.endpoint_launch_mode = inferred_init_lm
+                    self.ownership_mode = _launch_mode_to_ownership_mode(inferred_init_lm)
             if (
                 explicit_role == "borrower"
                 or self.parent_session_slug
@@ -1918,6 +2104,7 @@ class PlatoSession:
                         gpu_tier=self.gpu_tier,
                         daemon_pid=None,
                         daemon_session_slug=self.session_slug,
+                        launch_mode=self.endpoint_launch_mode,
                         workspace_dir=self.workspace_dir,
                         env=self.env,
                     )
@@ -2150,7 +2337,16 @@ class PlatoSession:
             "owned_daemon_pid": self.owned_daemon_pid,
             "adopted_daemon_pid": self.adopted_daemon_pid,
             "daemon_session_slug": self.daemon_session_slug,
-            "daemon_pid": None if self.gpu_role == "borrower" else (self.owned_daemon_pid if self.owned_daemon_pid is not None else self.daemon_pid),
+            "colab_launch_mode": getattr(self, "colab_launch_mode", "ask"),
+            "launch_mode": getattr(self, "endpoint_launch_mode", None),
+            "endpoint_launch_mode": getattr(self, "endpoint_launch_mode", None),
+            "ownership_mode": getattr(self, "ownership_mode", None),
+            "manual_launch": getattr(self, "endpoint_launch_mode", None) == "manual",
+            "daemon_pid": (
+                None
+                if (self.gpu_role == "borrower" or getattr(self, "endpoint_launch_mode", None) == "manual")
+                else (self.owned_daemon_pid if self.owned_daemon_pid is not None else self.daemon_pid)
+            ),
             "status": "Online" if self.endpoint_url else "Offline",
             "updated_at": now_iso,
             "updated_at_epoch": now_ns / 1e9,
@@ -2538,6 +2734,9 @@ class PlatoSession:
                 "owned_daemon_pid": self.owned_daemon_pid,
                 "adopted_daemon_pid": self.adopted_daemon_pid,
                 "daemon_session_slug": self.daemon_session_slug,
+                "colab_launch_mode": getattr(self, "colab_launch_mode", "ask"),
+                "endpoint_launch_mode": getattr(self, "endpoint_launch_mode", None),
+                "ownership_mode": getattr(self, "ownership_mode", None),
                 "enable_vision": self.enable_vision,
                 "warm_vision_enabled": self.warm_vision_enabled,
             }
@@ -2692,6 +2891,16 @@ class PlatoSession:
                             self.owned_daemon_pid = ep_data.get("owned_daemon_pid")
                             self.adopted_daemon_pid = ep_data.get("adopted_daemon_pid")
                             self.daemon_session_slug = ep_data.get("daemon_session_slug")
+                            restored_lm = str(
+                                ep_data.get("endpoint_launch_mode")
+                                or ep_data.get("launch_mode")
+                                or ("manual" if ep_data.get("manual_launch") is True else "")
+                            ).strip().lower() or None
+                            if restored_lm in ("manual", "background", "external"):
+                                self.endpoint_launch_mode = restored_lm
+                                self.ownership_mode = _launch_mode_to_ownership_mode(restored_lm)
+                            elif ep_data.get("ownership_mode"):
+                                self.ownership_mode = str(ep_data["ownership_mode"]).strip().lower()
                             if isinstance(ep_data.get("warm_vision_enabled"), bool):
                                 self.warm_vision_enabled = bool(ep_data["warm_vision_enabled"])
                         if self.enable_vision is None and isinstance(ep_data.get("enable_vision"), bool):
@@ -3065,6 +3274,7 @@ class PlatoSession:
         try:
             from platodoom.standby import sync_standby_from_live_small_endpoint
 
+            is_manual_standby = getattr(self, "endpoint_launch_mode", None) == "manual"
             sync_standby_from_live_small_endpoint(
                 {
                     "endpoint_url": self.endpoint_url,
@@ -3073,7 +3283,14 @@ class PlatoSession:
                     "resident_models": getattr(self, "resident_models", None) or [self.active_model],
                     "gpu_tier": self.gpu_tier,
                     "vram_total_gb": self.vram_total_gb,
-                    "daemon_pid": self.owned_daemon_pid or self.adopted_daemon_pid or os.getpid(),
+                    "launch_mode": getattr(self, "endpoint_launch_mode", None),
+                    "ownership_mode": getattr(self, "ownership_mode", None),
+                    "manual_launch": is_manual_standby,
+                    "daemon_pid": (
+                        None
+                        if is_manual_standby
+                        else (self.owned_daemon_pid or self.adopted_daemon_pid or os.getpid())
+                    ),
                 },
                 env=self.env,
             )
@@ -3319,22 +3536,50 @@ class PlatoSession:
             if (isinstance(raw_daemon_pid, int) and not isinstance(raw_daemon_pid, bool) and is_pid_alive(raw_daemon_pid))
             else None
         )
+        raw_adopted_lm = str(
+            record.get("launch_mode")
+            or record.get("endpoint_launch_mode")
+            or lease_info.get("launch_mode")
+            or ("manual" if record.get("manual_launch") is True else "")
+        ).strip().lower()
+        if raw_adopted_lm not in ("manual", "background", "external"):
+            if str(record.get("ownership_mode") or "").strip().lower() == "manual_colab":
+                raw_adopted_lm = "manual"
+            elif live_owner_dpid is not None:
+                raw_adopted_lm = "background"
+            else:
+                raw_adopted_lm = ""
+        self.endpoint_launch_mode = raw_adopted_lm or None
+        self.ownership_mode = _launch_mode_to_ownership_mode(self.endpoint_launch_mode)
+
         if eff_role == "owner":
             self.owner_session_slug = self.session_slug
-            self.owned_daemon_pid = live_owner_dpid if (owner_slug in (None, self.session_slug)) else None
+            self.owned_daemon_pid = (
+                None
+                if self.endpoint_launch_mode == "manual"
+                else (live_owner_dpid if (owner_slug in (None, self.session_slug)) else None)
+            )
             self.daemon_pid = self.owned_daemon_pid
-            self.adopted_daemon_pid = None if self.owned_daemon_pid is not None else live_owner_dpid
+            self.adopted_daemon_pid = (
+                None if (self.owned_daemon_pid is not None or self.endpoint_launch_mode == "manual") else live_owner_dpid
+            )
             self.daemon_session_slug = (
-                str(lease_info.get("daemon_session_slug") or record.get("daemon_session_slug") or self.session_slug).strip()
+                None
+                if self.endpoint_launch_mode == "manual"
+                else str(lease_info.get("daemon_session_slug") or record.get("daemon_session_slug") or self.session_slug).strip()
             )
         else:
             self.owner_session_slug = owner_slug
             self.owned_daemon_pid = None
             self.daemon_pid = None
-            self.adopted_daemon_pid = live_owner_dpid
+            self.adopted_daemon_pid = None if self.endpoint_launch_mode == "manual" else live_owner_dpid
             self.daemon_session_slug = (
-                str(lease_info.get("daemon_session_slug") or record.get("daemon_session_slug") or owner_slug or "").strip()
-                or None
+                None
+                if self.endpoint_launch_mode == "manual"
+                else (
+                    str(lease_info.get("daemon_session_slug") or record.get("daemon_session_slug") or owner_slug or "").strip()
+                    or None
+                )
             )
 
         served = (probe or {}).get("models") or record.get("resident_models") or record.get("served_models")
@@ -3360,6 +3605,7 @@ class PlatoSession:
                 gpu_tier=self.gpu_tier,
                 daemon_pid=self.owned_daemon_pid,
                 daemon_session_slug=self.daemon_session_slug,
+                launch_mode=(self.endpoint_launch_mode if eff_role == "owner" else None),
                 workspace_dir=self.workspace_dir if eff_role == "owner" else None,
                 env=self.env,
             )
@@ -3380,8 +3626,258 @@ class PlatoSession:
             "resident_models": list(self.resident_models),
             "role": self.gpu_role,
             "gpu_role": self.gpu_role,
+            "launch_mode": self.endpoint_launch_mode,
+            "ownership_mode": self.ownership_mode,
             "owner_session_slug": self.owner_session_slug,
             "status": "Online",
+        }
+
+    def connect_manual_endpoint(
+        self,
+        raw_url: str,
+        *,
+        bearer_token: Optional[str] = None,
+        probe_timeout_sec: float = 5.0,
+        dns_retry_window_sec: float = 15.0,
+        verify_inference: bool = False,
+        discovery_source: str = "manual_paste",
+    ) -> Dict[str, Any]:
+        """
+        FS-032 Part 1 State 3 verifier & registrar for a manually launched Colab endpoint:
+        - Parses & validates URL syntax + optional `--token` override via `parse_manual_endpoint_input()`.
+        - Pairs automatically with `self.bearer_token` unless overridden.
+        - Probes live `/v1/models` + `/health` (`<= 5.0 s` per request; bounded DNS retries; fails fast on HTTP 401/403).
+        - Registers manual ownership (`launch_mode="manual"`, `ownership_mode="manual_colab"`, `daemon_pid=None`)
+          and acquires an atomic owner lease exempt from FR-7.1 Selenium Keep-Alive Daemon PID rejection.
+        """
+        norm_url, parsed_tok, parse_err = parse_manual_endpoint_input(raw_url)
+        if parse_err or not norm_url:
+            return {
+                "ok": False,
+                "auth_error": False,
+                "error_code": "INVALID_ENDPOINT_URL",
+                "error": parse_err or f"Invalid endpoint URL: {raw_url!r}",
+            }
+
+        eff_token = (
+            str(bearer_token).strip()
+            if (bearer_token and str(bearer_token).strip())
+            else (parsed_tok or self.bearer_token)
+        )
+        bounded_timeout = min(max(float(probe_timeout_sec), 0.2), 5.0)
+        probe_kwargs: Dict[str, Any] = {
+            "api_key": eff_token,
+            "bearer_token": eff_token,
+            "timeout_sec": bounded_timeout,
+            "verify_inference": bool(verify_inference),
+            "expected_model": None,
+            "dns_retry_window_sec": max(0.0, float(dns_retry_window_sec)),
+            "dns_retry_interval_sec": 1.5,
+            "fetch_health": True,
+        }
+        try:
+            psig = inspect.signature(probe_colab_qwen_endpoint)
+            if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in psig.parameters.values()):
+                probe_kwargs = {k: v for k, v in probe_kwargs.items() if k in psig.parameters}
+        except (ValueError, TypeError):
+            pass
+
+        probe = probe_colab_qwen_endpoint(norm_url, **probe_kwargs)
+        http_status = probe.get("http_status") or probe.get("status_code")
+        if probe.get("auth_error") or http_status in (401, 403) or probe.get("endpoint_state") == "unauthorized":
+            auth_code = int(http_status or 401)
+            return {
+                "ok": False,
+                "auth_error": True,
+                "http_status": auth_code,
+                "endpoint_state": "unauthorized",
+                "error_code": "COLAB_ENDPOINT_UNAUTHORIZED",
+                "error": (
+                    f"Authentication failed (HTTP {auth_code}): the server rejected the session bearer token. "
+                    "Ensure you ran the notebook generated for this session, or supply the matching token via `--token <token>`."
+                ),
+            }
+
+        if not probe.get("online"):
+            return {
+                "ok": False,
+                "auth_error": False,
+                "http_status": http_status,
+                "endpoint_state": str(probe.get("endpoint_state") or "tunnel_unreachable"),
+                "error_code": str(probe.get("error_code") or "COLAB_ENDPOINT_UNREACHABLE"),
+                "error": str(
+                    probe.get("error")
+                    or probe.get("diagnostic_excerpt")
+                    or f"Endpoint {norm_url} is unreachable or not ready."
+                ),
+            }
+
+        health_sub = probe.get("health") if isinstance(probe.get("health"), Mapping) else None
+        probe_vision, probe_max_len = _extract_probe_model_vision_and_context(
+            probe,
+            record=health_sub,
+            target_model=self.active_model,
+        )
+        if probe_vision is None and isinstance(health_sub, Mapping) and isinstance(health_sub.get("vision"), bool):
+            probe_vision = bool(health_sub["vision"])
+        if self.enable_vision is True and probe_vision is False:
+            return {
+                "ok": False,
+                "auth_error": False,
+                "error_code": "VISION_MISMATCH",
+                "error": (
+                    f"Vision mode was requested (--vision), but manual Colab endpoint {norm_url} "
+                    f"is serving text-only (vision=False)."
+                ),
+            }
+
+        prev_ep = self.endpoint_url
+        if prev_ep and normalize_colab_endpoint_url(prev_ep) != norm_url:
+            try:
+                self.release_lease()
+            except Exception:
+                pass
+
+        self.endpoint_url = norm_url
+        self.bearer_token = eff_token
+        self.endpoint_launch_mode = "manual"
+        self.ownership_mode = "manual_colab"
+        self.gpu_role = "owner"
+        self.owner_session_slug = self.session_slug
+        self.owned_daemon_pid = None
+        self.adopted_daemon_pid = None
+        self.daemon_pid = None
+        self.daemon_session_slug = None
+        self._emitted_warm_attach_key = None
+
+        served_models = [str(m) for m in (probe.get("models") or []) if str(m).strip()]
+        self.resident_models = served_models if served_models else [self.active_model]
+        if served_models:
+            try:
+                from curation.api_client import resolve_expected_model_identifiers
+
+                expected_ids = {s.lower() for s in resolve_expected_model_identifiers(self.active_model)}
+                matches_current = any(m.lower() in expected_ids for m in served_models)
+                if not matches_current:
+                    primary_served = served_models[0]
+                    try:
+                        cand_prof = _resolve_model_profile(primary_served, self.config)
+                        self.active_model = str(cand_prof.get("alias") or primary_served)
+                        self.model_profile = cand_prof
+                        self.model_spec = cand_prof
+                        self.hf_repo_id = str(cand_prof.get("hf_repo_id", primary_served))
+                        self.model_id = self.hf_repo_id
+                        self.protocol_profile = _introspect_model_protocol(self.hf_repo_id, self.config)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
+        self._ingest_live_telemetry(probe)
+        if health_sub is not None:
+            self._ingest_live_telemetry(health_sub)
+        if probe_vision is not None:
+            self.warm_vision_enabled = probe_vision
+        if probe_max_len is not None and probe_max_len > 0:
+            self.active_context_length = probe_max_len
+            self.max_model_len = probe_max_len
+
+        self._refresh_system_prompt()
+
+        reg_metadata: Dict[str, Any] = {
+            "bearer_token": eff_token,
+            "active_model": self.active_model,
+            "model": self.active_model,
+            "model_alias": self.active_model,
+            "served_models": list(self.resident_models),
+            "resident_models": list(self.resident_models),
+            "gpu_tier": self.gpu_tier,
+            "gpu_type": self.gpu_tier,
+            "colab_gpu_type": self.gpu_tier,
+            "vram_total_gb": self.vram_total_gb,
+            "vram_total_gib": self.vram_total_gb,
+            "vram_free_gib": self.vram_free_gib,
+            "host_ram_total_gib": self.host_ram_total_gib,
+            "host_ram_available_gib": self.host_ram_available_gib,
+            "accelerator_name": self.accelerator_name,
+            "compute_capability": self.compute_capability,
+            "engine": self.active_engine,
+            "active_engine": self.active_engine,
+            "checkpoint_id": self.checkpoint_id,
+            "memory_placement": self.memory_placement,
+            "active_context_length": self.active_context_length or self.max_model_len,
+            "max_model_len": self.active_context_length or self.max_model_len,
+            "vision": self.warm_vision_enabled,
+            "gpu_role": "owner",
+            "owner_session_slug": self.session_slug,
+            "owner_pid": os.getpid(),
+            "owned_daemon_pid": None,
+            "daemon_pid": None,
+            "daemon_session_slug": None,
+            "launch_mode": "manual",
+            "endpoint_launch_mode": "manual",
+            "ownership_mode": "manual_colab",
+            "manual_launch": True,
+            "discovery_source": discovery_source,
+            "latency_ms": float(probe.get("latency_ms") or 0.0),
+            "inference_verified": bool(probe.get("inference_verified", False)),
+            "message": f"Connected via Manual Colab ({discovery_source}) — Serving {self.active_model}",
+        }
+        try:
+            register_colab_qwen_endpoint(
+                norm_url,
+                metadata=reg_metadata,
+                repo_dir=self.project_root,
+                include_global=False,
+                session_slug=self.session_slug,
+            )
+        except Exception:
+            pass
+
+        acq = acquire_lease(
+            norm_url,
+            session_slug=self.session_slug,
+            role="owner",
+            consumer_type=self._consumer_type,
+            consumer_pid=os.getpid(),
+            model_alias=self.active_model,
+            gpu_tier=self.gpu_tier,
+            daemon_pid=None,
+            daemon_session_slug=None,
+            launch_mode="manual",
+            workspace_dir=self.workspace_dir,
+            env=self.env,
+        )
+        if not acq.get("ok"):
+            return {
+                "ok": False,
+                "auth_error": False,
+                "error_code": str(acq.get("error_code") or "LEASE_ACQUIRE_FAILED"),
+                "error": str(acq.get("error") or f"Unable to acquire owner lease on {norm_url}."),
+            }
+
+        self.save_state()
+        self._sync_standby_if_small()
+        return {
+            "ok": True,
+            "connected": True,
+            "status": "Online",
+            "endpoint_url": self.endpoint_url,
+            "launch_mode": "manual",
+            "ownership_mode": "manual_colab",
+            "ownership_label": "Manual Colab",
+            "active_model": self.active_model,
+            "gpu_tier": self.gpu_tier,
+            "accelerator_name": self.accelerator_name,
+            "vram_total_gb": self.vram_total_gb,
+            "host_ram_total_gib": self.host_ram_total_gib,
+            "active_engine": self.active_engine,
+            "memory_placement": self.memory_placement,
+            "active_context_length": self.active_context_length or self.max_model_len,
+            "vision": self.warm_vision_enabled,
+            "resident_models": list(self.resident_models),
+            "latency_ms": float(probe.get("latency_ms") or 0.0),
+            "discovery_source": discovery_source,
         }
 
     def try_attach_warm_endpoint(
@@ -3648,6 +4144,8 @@ class PlatoSession:
                     f"[platodoom] Attached endpoint {self.endpoint_url} is Offline: {off_reason}"
                 )
                 self.endpoint_url = None
+                self.endpoint_launch_mode = None
+                self.ownership_mode = None
                 self.gpu_role = None
                 self.owner_session_slug = None
                 self.owned_daemon_pid = None
@@ -3785,6 +4283,8 @@ class PlatoSession:
                 # Stale session URL is unreachable; release stale lease and re-discover any warm endpoint before cold provisioning
                 self.release_lease()
                 self.endpoint_url = None
+                self.endpoint_launch_mode = None
+                self.ownership_mode = None
                 self.gpu_role = None
                 self.owner_session_slug = None
                 self.owned_daemon_pid = None
@@ -3810,6 +4310,31 @@ class PlatoSession:
                         "owner_session_slug": self.owner_session_slug,
                         "status": "Online",
                     }
+
+        if eff_auto_provision:
+            if self.colab_launch_mode == "ask" and callable(self._launch_mode_prompt_handler):
+                chosen_lm = self._launch_mode_prompt_handler()
+                if not chosen_lm:
+                    raise KeyboardInterrupt("Colab launch cancelled.")
+                self.colab_launch_mode = str(normalize_colab_launch_mode(chosen_lm, default="manual") or "manual")
+            if self.colab_launch_mode == "manual":
+                if callable(self._manual_launch_handler):
+                    handoff_res = self._manual_launch_handler()
+                    if isinstance(handoff_res, dict) and handoff_res.get("connected") and self.endpoint_url:
+                        return handoff_res
+                    if isinstance(handoff_res, dict) and handoff_res.get("cancelled"):
+                        raise KeyboardInterrupt("Manual Colab launch cancelled.")
+                    err_detail = (
+                        str(handoff_res.get("error") or "Manual Colab launch did not complete.")
+                        if isinstance(handoff_res, dict)
+                        else "Manual Colab launch did not complete."
+                    )
+                    raise RuntimeError(err_detail)
+                raise RuntimeError(
+                    "Manual Colab launch mode was explicitly requested in a non-interactive environment "
+                    "with no live endpoint URL. Launch your Colab notebook manually and pass "
+                    "`--endpoint <https-tunnel-url>` (or use `--background-colab` for automated headless launch)."
+                )
 
         call_kwargs: Dict[str, Any] = {
             "repo_dir": self.workspace_dir,
@@ -3847,6 +4372,7 @@ class PlatoSession:
             "gguf_repo_id": self.gguf_repo_id,
             "gguf_file": self.gguf_file,
             "max_model_len": self.explicit_max_model_len,
+            "launch_mode": ("background" if self.colab_launch_mode in ("ask", "background") else self.colab_launch_mode),
         }
         try:
             sig = inspect.signature(ensure_colab_serving_endpoint)
@@ -3886,6 +4412,16 @@ class PlatoSession:
                 f"reported vision=False for '{self.active_model}'."
             )
 
+        rec_lm = str(
+            rec.get("launch_mode")
+            or rec.get("endpoint_launch_mode")
+            or ("manual" if rec.get("manual_launch") is True else "background")
+        ).strip().lower()
+        if rec_lm not in ("manual", "background", "external"):
+            rec_lm = "background"
+        self.endpoint_launch_mode = rec_lm
+        self.ownership_mode = _launch_mode_to_ownership_mode(rec_lm)
+
         rec_role = str(rec.get("gpu_role") or "").strip().lower()
         is_borrowed_rec = (
             rec_role == "borrower"
@@ -3898,8 +4434,12 @@ class PlatoSession:
             self.owned_daemon_pid = None
             self.daemon_pid = None
             raw_ap = rec.get("adopted_daemon_pid")
-            self.adopted_daemon_pid = int(raw_ap) if isinstance(raw_ap, int) else None
-            self.daemon_session_slug = rec.get("daemon_session_slug") or self.owner_session_slug
+            self.adopted_daemon_pid = (
+                None if self.endpoint_launch_mode == "manual" else (int(raw_ap) if isinstance(raw_ap, int) else None)
+            )
+            self.daemon_session_slug = (
+                None if self.endpoint_launch_mode == "manual" else (rec.get("daemon_session_slug") or self.owner_session_slug)
+            )
             if self.endpoint_url:
                 try:
                     acquire_lease(
@@ -3918,10 +4458,16 @@ class PlatoSession:
             self.gpu_role = "owner"
             self.owner_session_slug = self.session_slug
             raw_dpid = rec.get("owned_daemon_pid") if isinstance(rec.get("owned_daemon_pid"), int) else rec.get("daemon_pid")
-            self.owned_daemon_pid = int(raw_dpid) if (isinstance(raw_dpid, int) and not isinstance(raw_dpid, bool) and raw_dpid > 1) else None
+            self.owned_daemon_pid = (
+                None
+                if self.endpoint_launch_mode == "manual"
+                else (int(raw_dpid) if (isinstance(raw_dpid, int) and not isinstance(raw_dpid, bool) and raw_dpid > 1) else None)
+            )
             self.daemon_pid = self.owned_daemon_pid
             self.adopted_daemon_pid = None
-            self.daemon_session_slug = str(rec.get("daemon_session_slug") or self.session_slug)
+            self.daemon_session_slug = (
+                None if self.endpoint_launch_mode == "manual" else str(rec.get("daemon_session_slug") or self.session_slug)
+            )
             if self.endpoint_url:
                 try:
                     acquire_lease(
@@ -3934,6 +4480,7 @@ class PlatoSession:
                         gpu_tier=self.gpu_tier,
                         daemon_pid=self.owned_daemon_pid,
                         daemon_session_slug=self.daemon_session_slug,
+                        launch_mode=self.endpoint_launch_mode,
                         workspace_dir=self.workspace_dir,
                         env=self.env,
                     )
@@ -3948,7 +4495,9 @@ class PlatoSession:
         return rec
 
     def _is_bound_daemon_alive(self) -> Optional[bool]:
-        """Returns True if a tracked local Keep-Alive Daemon is alive, False if a tracked daemon died, or None if unmanaged."""
+        """Returns True if a tracked local Keep-Alive Daemon is alive, False if a tracked daemon died, or None if unmanaged/manual."""
+        if getattr(self, "endpoint_launch_mode", None) == "manual":
+            return None
         tracked_pids = [
             int(p)
             for p in (self.owned_daemon_pid, self.adopted_daemon_pid)
@@ -5287,46 +5836,77 @@ class PlatoSession:
                         next_adopted_daemon_pid = None if next_role == "owner" else (int(raw_cb_pid) if isinstance(raw_cb_pid, int) else None)
                         next_daemon_session_slug = str(cb_res.get("daemon_session_slug") or self.session_slug)
                 elif transition_mode == "isolated_gpu" and not self._no_colab and not self._explicit_endpoint_requested:
-                    iso_token = _generate_bearer_token()
-                    iso_kwargs: Dict[str, Any] = {
-                        "repo_dir": self.workspace_dir,
-                        "auto_provision": True,
-                        "include_global": False,
-                        "headless_launch": True,
-                        "session_slug": self.session_slug,
-                        "model_alias": target_alias,
-                        "bearer_token": iso_token,
-                        "gpu_override": norm_pref_gpu,
-                        "new_gpu": True,
-                        "allow_cross_registry_warm": False,
-                        "consumer_type": self._consumer_type,
-                        "enable_vision": eff_vision,
-                        "engine_preference": eff_engine,
-                        "gguf_repo_id": eff_gguf_repo,
-                        "gguf_file": eff_gguf_file,
-                        "max_model_len": eff_explicit_max_len,
-                    }
-                    try:
-                        iso_sig = inspect.signature(ensure_colab_serving_endpoint)
-                        if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in iso_sig.parameters.values()):
-                            iso_kwargs = {k: v for k, v in iso_kwargs.items() if k in iso_sig.parameters}
-                    except (ValueError, TypeError):
-                        pass
-                    iso_rec = ensure_colab_serving_endpoint(**iso_kwargs)
-                    next_endpoint_url = normalize_colab_endpoint_url(str(iso_rec.get("endpoint_url") or ""))
-                    iso_tok = str(iso_rec.get("bearer_token") or iso_rec.get("auth_token") or iso_token).strip()
-                    if iso_tok and iso_tok != "EMPTY":
-                        next_bearer_token = iso_tok
-                    if iso_rec.get("gpu_tier"):
-                        next_gpu_tier = str(iso_rec["gpu_tier"])
-                    if iso_rec.get("vram_total_gb") is not None:
-                        next_vram_gb = float(iso_rec["vram_total_gb"])
-                    next_role = "owner"
-                    next_owner_slug = self.session_slug
-                    raw_iso_pid = iso_rec.get("owned_daemon_pid") or iso_rec.get("daemon_pid")
-                    next_owned_daemon_pid = int(raw_iso_pid) if isinstance(raw_iso_pid, int) else None
-                    next_adopted_daemon_pid = None
-                    next_daemon_session_slug = str(iso_rec.get("daemon_session_slug") or self.session_slug)
+                    if self.colab_launch_mode == "manual":
+                        if callable(self._manual_launch_handler):
+                            handoff_iso = self._manual_launch_handler()
+                            if isinstance(handoff_iso, dict) and handoff_iso.get("connected") and self.endpoint_url:
+                                next_endpoint_url = self.endpoint_url
+                                next_bearer_token = self.bearer_token
+                                next_gpu_tier = self.gpu_tier
+                                next_vram_gb = self.vram_total_gb
+                                next_role = "owner"
+                                next_owner_slug = self.session_slug
+                                next_owned_daemon_pid = None
+                                next_adopted_daemon_pid = None
+                                next_daemon_session_slug = None
+                            elif isinstance(handoff_iso, dict) and handoff_iso.get("cancelled"):
+                                raise KeyboardInterrupt("Manual Colab launch cancelled.")
+                            else:
+                                raise RuntimeError(
+                                    str(
+                                        (handoff_iso or {}).get("error")
+                                        if isinstance(handoff_iso, dict)
+                                        else "Manual Colab launch did not complete."
+                                    )
+                                )
+                        else:
+                            raise RuntimeError(
+                                "Manual Colab launch mode cannot silently boot an isolated headless Selenium GPU. "
+                                "Launch a separate Colab notebook manually and run `/connect <url>` (or switch to `--background-colab`)."
+                            )
+                    else:
+                        iso_token = _generate_bearer_token()
+                        iso_kwargs: Dict[str, Any] = {
+                            "repo_dir": self.workspace_dir,
+                            "auto_provision": True,
+                            "include_global": False,
+                            "headless_launch": True,
+                            "session_slug": self.session_slug,
+                            "model_alias": target_alias,
+                            "bearer_token": iso_token,
+                            "gpu_override": norm_pref_gpu,
+                            "new_gpu": True,
+                            "allow_cross_registry_warm": False,
+                            "consumer_type": self._consumer_type,
+                            "enable_vision": eff_vision,
+                            "engine_preference": eff_engine,
+                            "gguf_repo_id": eff_gguf_repo,
+                            "gguf_file": eff_gguf_file,
+                            "max_model_len": eff_explicit_max_len,
+                        }
+                        try:
+                            iso_sig = inspect.signature(ensure_colab_serving_endpoint)
+                            if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in iso_sig.parameters.values()):
+                                iso_kwargs = {k: v for k, v in iso_kwargs.items() if k in iso_sig.parameters}
+                        except (ValueError, TypeError):
+                            pass
+                        iso_rec = ensure_colab_serving_endpoint(**iso_kwargs)
+                        next_endpoint_url = normalize_colab_endpoint_url(str(iso_rec.get("endpoint_url") or ""))
+                        iso_tok = str(iso_rec.get("bearer_token") or iso_rec.get("auth_token") or iso_token).strip()
+                        if iso_tok and iso_tok != "EMPTY":
+                            next_bearer_token = iso_tok
+                        if iso_rec.get("gpu_tier"):
+                            next_gpu_tier = str(iso_rec["gpu_tier"])
+                        if iso_rec.get("vram_total_gb") is not None:
+                            next_vram_gb = float(iso_rec["vram_total_gb"])
+                        next_role = "owner"
+                        next_owner_slug = self.session_slug
+                        raw_iso_pid = iso_rec.get("owned_daemon_pid") or iso_rec.get("daemon_pid")
+                        next_owned_daemon_pid = int(raw_iso_pid) if isinstance(raw_iso_pid, int) else None
+                        next_adopted_daemon_pid = None
+                        next_daemon_session_slug = str(iso_rec.get("daemon_session_slug") or self.session_slug)
+                        self.endpoint_launch_mode = "background"
+                        self.ownership_mode = "background_colab"
                 elif transition_mode == "isolated_gpu":
                     raise RuntimeError(
                         f"{lease_blocked_reason or 'Active leases prevent in-place switch.'} "
@@ -5346,6 +5926,7 @@ class PlatoSession:
                     "verify_vision_inference": bool(eff_vision is True and not co_resident_fast_switched),
                     "expected_model": resolved_target_alias,
                     "bearer_token": next_bearer_token,
+                    "fetch_health": True,
                 }
                 try:
                     psig = inspect.signature(probe_colab_qwen_endpoint)
@@ -5427,6 +6008,8 @@ class PlatoSession:
         )
         self._ingest_live_telemetry(remote_switch_response)
         self._ingest_live_telemetry(post_probe_payload)
+        if isinstance(post_probe_payload, Mapping) and isinstance(post_probe_payload.get("health"), Mapping):
+            self._ingest_live_telemetry(post_probe_payload.get("health"))
         if post_max_len is not None and post_max_len > 0:
             self.max_model_len = post_max_len
             self.active_context_length = post_max_len
@@ -5454,6 +6037,7 @@ class PlatoSession:
                         gpu_tier=self.gpu_tier,
                         daemon_pid=self.owned_daemon_pid,
                         daemon_session_slug=self.daemon_session_slug,
+                        launch_mode=(self.endpoint_launch_mode if self.gpu_role == "owner" else None),
                         workspace_dir=self.workspace_dir if self.gpu_role == "owner" else None,
                         env=self.env,
                     )
@@ -5641,6 +6225,10 @@ class PlatoSession:
             eff_role = "owner"
 
         other_leases = list(lease_info.get("other_active_leases") or [])
+        is_manual_ep = (
+            getattr(self, "endpoint_launch_mode", None) == "manual"
+            or str(lease_info.get("launch_mode") or "").strip().lower() == "manual"
+        )
 
         if eff_role == "borrower":
             owner_alive = bool(lease_info.get("owner_alive"))
@@ -5653,7 +6241,7 @@ class PlatoSession:
                 and ep_url
                 and not owner_alive
                 and len(other_leases) == 0
-                and (orphan_daemon_slug or isinstance(orphan_daemon_pid, int))
+                and (orphan_daemon_slug or isinstance(orphan_daemon_pid, int) or is_manual_ep)
             ):
                 orphan_ws = lease_info.get("owner_workspace_dir") or self.workspace_dir
                 reason = (
@@ -5661,20 +6249,23 @@ class PlatoSession:
                     f"(/shutdown --force; owner '{owner_in_lease or 'unknown'}' was dead)."
                 )
                 remote_shutdown_res = self._request_remote_colab_shutdown(ep_url, reason=reason, timeout_sec=6.0)
-                term_kwargs: Dict[str, Any] = {
-                    "session_slug": orphan_daemon_slug or self.session_slug,
-                    "skip_remote_shutdown": True,
-                }
-                if isinstance(orphan_daemon_pid, int) and orphan_daemon_pid > 1:
-                    term_kwargs["daemon_pid_override"] = orphan_daemon_pid
-                try:
-                    tsig = inspect.signature(terminate_directory_daemon)
-                    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in tsig.parameters.values())
-                    if not has_var_kw:
-                        term_kwargs = {k: v for k, v in term_kwargs.items() if k in tsig.parameters}
-                except (ValueError, TypeError):
-                    pass
-                term_res = terminate_directory_daemon(orphan_ws, **term_kwargs)
+                if is_manual_ep:
+                    term_res: Any = False
+                else:
+                    term_kwargs: Dict[str, Any] = {
+                        "session_slug": orphan_daemon_slug or self.session_slug,
+                        "skip_remote_shutdown": True,
+                    }
+                    if isinstance(orphan_daemon_pid, int) and orphan_daemon_pid > 1:
+                        term_kwargs["daemon_pid_override"] = orphan_daemon_pid
+                    try:
+                        tsig = inspect.signature(terminate_directory_daemon)
+                        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in tsig.parameters.values())
+                        if not has_var_kw:
+                            term_kwargs = {k: v for k, v in term_kwargs.items() if k in tsig.parameters}
+                    except (ValueError, TypeError):
+                        pass
+                    term_res = terminate_directory_daemon(orphan_ws, **term_kwargs)
                 mark_endpoint_forced_offline(
                     ep_url,
                     actor_session_slug=self.session_slug,
@@ -5684,6 +6275,8 @@ class PlatoSession:
                 )
                 self.close_omp_rpc_session()
                 self.endpoint_url = None
+                self.endpoint_launch_mode = None
+                self.ownership_mode = None
                 self.daemon_pid = None
                 self.owned_daemon_pid = None
                 self.adopted_daemon_pid = None
@@ -5692,7 +6285,10 @@ class PlatoSession:
                 self.daemon_session_slug = None
                 self.save_state()
                 msg = (
-                    f"Reclaimed orphaned GPU (owner '{owner_in_lease or 'unknown'}' no longer alive) "
+                    f"Reclaimed orphaned Manual Colab GPU (owner '{owner_in_lease or 'unknown'}' no longer alive) "
+                    f"and requested remote runtime unassignment via `/shutdown --force`."
+                    if is_manual_ep
+                    else f"Reclaimed orphaned GPU (owner '{owner_in_lease or 'unknown'}' no longer alive) "
                     f"and terminated its Keep-Alive Daemon via `/shutdown --force`."
                 )
                 self._emit_lifecycle_notice(f"[platodoom] {msg}")
@@ -5715,6 +6311,8 @@ class PlatoSession:
             self.release_lease()
             owner_lbl = self.owner_session_slug or owner_in_lease or "another active session"
             self.endpoint_url = None
+            self.endpoint_launch_mode = None
+            self.ownership_mode = None
             self.daemon_pid = None
             self.owned_daemon_pid = None
             self.adopted_daemon_pid = None
@@ -5783,21 +6381,24 @@ class PlatoSession:
         if ep_url:
             remote_shutdown_res = self._request_remote_colab_shutdown(ep_url, reason=reason, timeout_sec=6.0)
 
-        target_daemon_slug = self.daemon_session_slug or self.session_slug
-        term_kwargs = {
-            "session_slug": target_daemon_slug,
-            "skip_remote_shutdown": True,
-        }
-        if isinstance(self.owned_daemon_pid, int) and self.owned_daemon_pid > 1:
-            term_kwargs["daemon_pid_override"] = self.owned_daemon_pid
-        try:
-            tsig = inspect.signature(terminate_directory_daemon)
-            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in tsig.parameters.values())
-            if not has_var_kw:
-                term_kwargs = {k: v for k, v in term_kwargs.items() if k in tsig.parameters}
-        except (ValueError, TypeError):
-            pass
-        res = terminate_directory_daemon(self.workspace_dir, **term_kwargs)
+        if is_manual_ep:
+            res: Any = False
+        else:
+            target_daemon_slug = self.daemon_session_slug or self.session_slug
+            term_kwargs = {
+                "session_slug": target_daemon_slug,
+                "skip_remote_shutdown": True,
+            }
+            if isinstance(self.owned_daemon_pid, int) and self.owned_daemon_pid > 1:
+                term_kwargs["daemon_pid_override"] = self.owned_daemon_pid
+            try:
+                tsig = inspect.signature(terminate_directory_daemon)
+                has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in tsig.parameters.values())
+                if not has_var_kw:
+                    term_kwargs = {k: v for k, v in term_kwargs.items() if k in tsig.parameters}
+            except (ValueError, TypeError):
+                pass
+            res = terminate_directory_daemon(self.workspace_dir, **term_kwargs)
 
         propagated_info: Dict[str, Any] = {}
         if ep_url:
@@ -5818,6 +6419,8 @@ class PlatoSession:
             session_slug=self.session_slug,
         )
         self.endpoint_url = None
+        self.endpoint_launch_mode = None
+        self.ownership_mode = None
         self.daemon_pid = None
         self.owned_daemon_pid = None
         self.adopted_daemon_pid = None
@@ -5825,18 +6428,26 @@ class PlatoSession:
         self.owner_session_slug = None
         self.daemon_session_slug = None
         self.save_state()
-        msg = (
-            f"Force-terminated Colab GPU session and Keep-Alive Daemon for '{self.session_slug}' "
-            f"(propagated Offline status to referencing sessions)."
-            if force
-            else f"Terminated Colab GPU session and Keep-Alive Daemon for '{self.session_slug}'."
-        )
+        if is_manual_ep:
+            msg = (
+                f"Requested remote runtime unassignment on Manual Colab endpoint for '{self.session_slug}' "
+                f"(0 local Selenium daemons to stop; propagated Offline status to referencing sessions). "
+                "Note: your browser tab itself stays open until you close it."
+            )
+        else:
+            msg = (
+                f"Force-terminated Colab GPU session and Keep-Alive Daemon for '{self.session_slug}' "
+                f"(propagated Offline status to referencing sessions)."
+                if force
+                else f"Terminated Colab GPU session and Keep-Alive Daemon for '{self.session_slug}'."
+            )
         self._emit_lifecycle_notice(f"[platodoom] {msg}")
         return {
             "ok": True,
             "action": "shutdown",
             "role": "owner",
             "forced": bool(force),
+            "launch_mode": "manual" if is_manual_ep else "background",
             "session_slug": self.session_slug,
             "remote_shutdown": remote_shutdown_res,
             "daemon_terminated": res,
@@ -6316,10 +6927,52 @@ class PlatoSession:
                 "output": f"Deleted saved session '{deleted['session_slug']}' ('{deleted.get('title', '')}').",
             }
 
+        if cmd == "/connect":
+            if not arg.strip():
+                return {
+                    "ok": False,
+                    "handled": True,
+                    "command": "/connect",
+                    "needs_interactive_handoff": True,
+                    "output": "Usage: /connect <https-tunnel-url> [--token <bearer-token>]",
+                }
+            conn_res = self.connect_manual_endpoint(arg, discovery_source="slash_connect")
+            if conn_res.get("ok"):
+                eng_part = f" · {conn_res['active_engine']}" if conn_res.get("active_engine") else ""
+                place_part = f" ({conn_res['memory_placement']})" if conn_res.get("memory_placement") else ""
+                ctx_part = f" · ctx={int(conn_res['active_context_length']):,}" if conn_res.get("active_context_length") else ""
+                out_msg = (
+                    f"Connected to Manual Colab ({conn_res['endpoint_url']}) — "
+                    f"{conn_res['active_model']} · {conn_res['gpu_tier']}{eng_part}{place_part}{ctx_part}"
+                )
+                return {"handled": True, "command": "/connect", **conn_res, "output": out_msg}
+            return {
+                "handled": True,
+                "command": "/connect",
+                **conn_res,
+                "output": f"Connection failed: {conn_res.get('error') or 'Endpoint unreachable'}",
+            }
+
         if cmd == "/status":
-            daemon_alive = is_directory_daemon_alive(
-                self.workspace_dir,
-                session_slug=self.daemon_session_slug or self.session_slug,
+            lease_status = self.get_lease_status()
+            eff_launch_mode = (
+                getattr(self, "endpoint_launch_mode", None)
+                or lease_status.get("launch_mode")
+                or ("external" if self._explicit_endpoint_requested else ("background" if self.endpoint_url else None))
+            )
+            eff_ownership_mode = _launch_mode_to_ownership_mode(eff_launch_mode) or getattr(self, "ownership_mode", None)
+            ownership_label = format_endpoint_ownership_label(
+                self.endpoint_url,
+                eff_launch_mode,
+                eff_ownership_mode,
+            )
+            daemon_alive = (
+                False
+                if eff_launch_mode == "manual"
+                else is_directory_daemon_alive(
+                    self.workspace_dir,
+                    session_slug=self.daemon_session_slug or self.session_slug,
+                )
             )
             live_health: Optional[Dict[str, Any]] = None
             if self.endpoint_url:
@@ -6336,7 +6989,6 @@ class PlatoSession:
                     live_health = None
             from platodoom.catalog import format_gpu_tier_label
 
-            lease_status = self.get_lease_status()
             mem_type = getattr(self, "memory_type", "VRAM")
             gpu_display_label = format_gpu_tier_label(
                 self.gpu_tier,
@@ -6383,6 +7035,10 @@ class PlatoSession:
                 "workflow_mode": self.workflow_mode,
                 "access_mode": self.access_mode,
                 "endpoint_url": self.endpoint_url,
+                "colab_launch_mode": getattr(self, "colab_launch_mode", "ask"),
+                "launch_mode": eff_launch_mode,
+                "ownership_mode": eff_ownership_mode,
+                "ownership_label": ownership_label,
                 "daemon_pid": self.daemon_pid,
                 "owned_daemon_pid": self.owned_daemon_pid,
                 "daemon_alive": daemon_alive,
@@ -6443,7 +7099,7 @@ class PlatoSession:
             if self.active_context_length:
                 ctx_txt = f" | Context: {self.active_context_length:,}"
             status_info["output"] = (
-                f"Session: {self.session_slug} ('{self.title}') | Model: {self.active_model} ({self.hf_repo_id}) | "
+                f"Session: {self.session_slug} ('{self.title}') | Launch: {ownership_label} | Model: {self.active_model} ({self.hf_repo_id}) | "
                 f"GPU: {gpu_display_label} ({vram_txt}{ram_txt}){engine_txt}{ctx_txt}{stack_summary}{vision_summary} | Role: {role_summary} | "
                 f"Mode: {self.workflow_mode} ({self.access_mode}) | "
                 f"Messages: {len(self.messages)} | Skills: {status_info['skills_count']} | MCP: {status_info['mcp_servers_count']}"
@@ -6845,9 +7501,16 @@ class PlatoSession:
 
         if cmd in ("/exit", "/quit"):
             had_endpoint = bool(str(self.endpoint_url or "").strip())
+            is_manual_ep = getattr(self, "endpoint_launch_mode", None) == "manual"
             self.release_lease()
             self.save_state()
-            if had_endpoint:
+            if had_endpoint and is_manual_ep:
+                exit_msg = (
+                    f"Exiting platodoom REPL. Local session lease released for '{self.session_slug}'. "
+                    "Reminder: your Manual Colab browser tab is still running under your control — "
+                    "disconnect it in Google Colab when finished (or use `/shutdown` next time to remotely unassign the runtime)."
+                )
+            elif had_endpoint:
                 exit_msg = f"Exiting platodoom REPL. Lease released; Colab GPU session '{self.session_slug}' remains warm in background."
             else:
                 exit_msg = f"Exiting platodoom REPL. Session '{self.session_slug}' state saved (no active Colab GPU session attached)."
@@ -6858,6 +7521,7 @@ class PlatoSession:
                 "exit": True,
                 "exit_repl": True,
                 "keep_gpu_warm": had_endpoint,
+                "launch_mode": getattr(self, "endpoint_launch_mode", None),
                 "output": exit_msg,
             }
 
@@ -7134,6 +7798,7 @@ class PlatoSession:
             help_text = (
                 "Built-in slash commands:\n"
                 "  /auth [status|reset|telegram|afk]             Sign into Colab, Telegram bot, or AFK factory onboarding\n"
+                "  /connect [<url>] [--token <tok>]              Connect or reconnect to a manually launched Colab HTTPS tunnel URL\n"
                 "  /films [open|swap|status|stop|modes]          Launch /films Studio GUI (or jump straight to Character Swap channel)\n"
                 "  /plan [<prompt>]           Switch to read-only Plan Mode (inspect & design without modifying files)\n"
                 "  /build [<prompt>]          Switch to Build Mode (enable write_file, edit_file, and shell commands)\n"
@@ -7659,31 +8324,44 @@ class PlatoSession:
             }
 
         if ep_state == "unauthorized" or probe.get("auth_error"):
+            auth_code = int(probe.get("http_status") or probe.get("status_code") or 401)
+            auth_label = "Unauthorized" if auth_code == 401 else "Forbidden"
             return {
                 "ok": False,
                 "recovered": False,
                 "endpoint_url": cur_url,
                 "error_code": "COLAB_ENDPOINT_UNAUTHORIZED",
-                "error": f"HTTP 401 Unauthorized at {cur_url}: verify serving bearer token.",
+                "error": f"HTTP {auth_code} {auth_label} at {cur_url}: verify serving bearer token.",
             }
 
         # Tunnel / runtime permanently unreachable -> clear stale attachment cleanly
+        was_manual = getattr(self, "endpoint_launch_mode", None) == "manual"
         try:
             self.release_lease()
         except Exception:
             pass
         self.endpoint_url = None
+        self.endpoint_launch_mode = None
+        self.ownership_mode = None
         self.gpu_role = None
         self.owner_session_slug = None
         self.owned_daemon_pid = None
         self.adopted_daemon_pid = None
         self.daemon_pid = None
         self.save_state()
-        err_offline = (
-            f"Warm Colab GPU runtime at {cur_url} is offline/unreachable "
-            f"({diag or 'tunnel disconnected or Colab VM unassigned'}). "
-            "Cleared stale warm attachment; send your next message or run `/model` to re-provision."
-        )
+        if was_manual:
+            err_offline = (
+                f"Manual Colab endpoint at {cur_url} is offline/unreachable "
+                "(browser tab closed, runtime disconnected, or tunnel expired). "
+                "Cleared stale attachment; use `/connect <url>` to attach a live endpoint "
+                "or send your next message to start a new launch."
+            )
+        else:
+            err_offline = (
+                f"Warm Colab GPU runtime at {cur_url} is offline/unreachable "
+                f"({diag or 'tunnel disconnected or Colab VM unassigned'}). "
+                "Cleared stale warm attachment; send your next message or run `/model` to re-provision."
+            )
         return {
             "ok": False,
             "recovered": False,
