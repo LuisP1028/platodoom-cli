@@ -5337,14 +5337,26 @@ def validate_episode_manifest(
                     ref_entry["keep_as_is"] = bool(ref.get("keep_as_is"))
             else:
                 kind = "set"
-                category = "sets"
+                is_shared_scene = (
+                    raw_cat == "scenes"
+                    or raw_kind == "scene"
+                    or obj_hint.startswith("refs/scenes/")
+                    or "/scenes/" in obj_hint
+                )
+                category = "scenes" if is_shared_scene else "sets"
                 set_ord += 1
                 coords = _extract_canonical_ref_coords(
                     ref,
-                    default_gcs_prefix=f"channels/{cid}/sets",
-                    default_drive_rel_prefix=f"{DEFAULT_STUDIO_ROOT_NAME}/channels/{cid}/sets",
+                    default_gcs_prefix="refs/scenes" if is_shared_scene else f"channels/{cid}/sets",
+                    default_drive_rel_prefix=(
+                        "PLATODOOM_FILMS_REFS/scenes"
+                        if is_shared_scene
+                        else f"{DEFAULT_STUDIO_ROOT_NAME}/channels/{cid}/sets"
+                    ),
                     gcs_bucket=eff_bucket,
                 )
+                if coords.get("object_path") and str(coords["object_path"]).startswith("refs/scenes/"):
+                    category = "scenes"
                 if not coords["id"] and not coords["name"]:
                     raise FilmsValidationError(
                         "MISSING_ASSET",
@@ -8387,7 +8399,7 @@ class ChannelGCSStore:
             item["provenance"] = prov
             item["already_stylized"] = prov == "stylized"
             item["style_label"] = slbl
-        elif category == "sets":
+        elif category in ("sets", "scenes"):
             item["kind"] = "set"
             prov, slbl = normalize_reference_provenance(
                 custom_md.get("provenance"),
@@ -8847,7 +8859,9 @@ class ChannelGCSStore:
                 refs_to_verify.append((p, lbl, str(item.get("kind") or "prop")))
         for st in assets.get("sets") or []:
             if isinstance(st, Mapping):
-                p, lbl = self._collect_object_path_from_ref(st, f"channels/{cid}/sets")
+                st_cat = str(st.get("category") or "").strip().lower()
+                def_set_pref = "refs/scenes" if st_cat == "scenes" else f"channels/{cid}/sets"
+                p, lbl = self._collect_object_path_from_ref(st, def_set_pref)
                 refs_to_verify.append((p, lbl, "set"))
         for sty in assets.get("styles") or []:
             if isinstance(sty, Mapping):
@@ -8878,7 +8892,8 @@ class ChannelGCSStore:
                     elif rk == "style":
                         def_pref = "refs/styles"
                     else:
-                        def_pref = f"channels/{cid}/sets"
+                        ref_cat = str(ref.get("category") or "").strip().lower()
+                        def_pref = "refs/scenes" if ref_cat == "scenes" else f"channels/{cid}/sets"
                     p, lbl = self._collect_object_path_from_ref(ref, def_pref)
                     refs_to_verify.append((p, lbl, rk))
             for vref in clip.get("voice_references") or []:
@@ -9372,15 +9387,16 @@ class ChannelGCSStore:
 
         # Parallel O(1) prefix listing for sets + music under channels/<cid>/
         sets_and_music = self.list_channel_sets_and_music(cid)
-        sets_list = sets_and_music["sets"]
         music_list = sets_and_music["music"]
 
         refs = self.list_reference_files(include_videos=False, include_voices=True, include_asset_subfolders=True)
         people_items = list((refs.get("categories") or {}).get("people") or [])
+        scenes_items = list((refs.get("categories") or {}).get("scenes") or [])
         assets_items = list((refs.get("categories") or {}).get("assets") or [])
         styles_items = list((refs.get("categories") or {}).get("styles") or [])
         asset_subfolders = copy.deepcopy(refs.get("asset_subfolders") or {"props": [], "weapons": [], "vehicles": []})
         voices_items = list((refs.get("categories") or {}).get("voices") or [])
+        sets_list = merge_channel_sets_and_shared_scenes(sets_and_music["sets"], scenes_items)
 
         prefs = get_channel_preferences(cid, env=eff_env)
         episodes = self.list_episodes(cid)
@@ -9418,6 +9434,40 @@ class ChannelGCSStore:
             "music": music_list,
             "episodes": episodes,
         }
+
+
+def merge_channel_sets_and_shared_scenes(
+    channel_sets: Sequence[Mapping[str, Any]],
+    shared_scenes: Sequence[Mapping[str, Any]],
+) -> List[Dict[str, Any]]:
+    """
+    Unifies channel-scoped `channels/<cid>/sets/` items and shared `refs/scenes/` items
+    into a single deduplicated Sets pool (`kind="set"`), preserving each item's exact
+    GCS `object_path` and `category` (`"sets"` vs `"scenes"`).
+    """
+    merged: List[Dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    for scope, source_list in (("channel_set", channel_sets or ()), ("shared_scene", shared_scenes or ())):
+        for raw in source_list:
+            if not isinstance(raw, Mapping):
+                continue
+            item = copy.deepcopy(dict(raw))
+            obj_path = str(item.get("object_path") or item.get("drive_rel_path") or "").strip()
+            dedupe_key = obj_path.lower() or str(item.get("id") or item.get("name") or "").strip().lower()
+            if dedupe_key and dedupe_key in seen_keys:
+                continue
+            if dedupe_key:
+                seen_keys.add(dedupe_key)
+            item["kind"] = "set"
+            if scope == "shared_scene" or obj_path.startswith("refs/scenes/"):
+                item["category"] = "scenes"
+                item["source_scope"] = "shared_scene"
+            else:
+                item.setdefault("category", "sets")
+                item["source_scope"] = "channel_set"
+            merged.append(item)
+    merged.sort(key=lambda x: str(x.get("modified_time") or ""), reverse=True)
+    return merged
 
 
 ChannelStore = ChannelGCSStore

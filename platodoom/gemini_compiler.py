@@ -398,7 +398,13 @@ def _is_person_visual_ref(ref: Mapping[str, Any]) -> bool:
     kind = str(ref.get("kind") or "").strip().lower()
     cat = str(ref.get("category") or "").strip().lower()
     obj = str(ref.get("object_path") or ref.get("gcs_uri") or "").lower()
-    if kind in ("weapon", "prop", "vehicle", "set") or cat in ("assets", "sets"):
+    if (
+        kind in ("weapon", "prop", "vehicle", "set", "scene", "style")
+        or cat in ("assets", "sets", "scenes", "styles")
+        or "/scenes/" in obj
+        or obj.startswith("refs/scenes/")
+        or "/sets/" in obj
+    ):
         return False
     if kind == "person" or cat == "people" or "/people/" in obj or obj.startswith("refs/people/"):
         return True

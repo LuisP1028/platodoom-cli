@@ -6261,7 +6261,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             <div class="panel-header" style="flex-wrap:nowrap;">
               <div class="panel-title-wrap">
                 <span class="panel-title">3. Optional Sets</span>
-                <span id="kcSetsSubTag" class="panel-sub-tag">0..M &middot; channels/knightcore/sets/</span>
+                <span id="kcSetsSubTag" class="panel-sub-tag">0..M &middot; channels/knightcore/sets/ + refs/scenes/</span>
               </div>
               <span id="kcSetsCountBadge" class="meta-chip accent-blue"><strong>0</strong> sets &middot; Prompt-Only</span>
             </div>
@@ -9423,6 +9423,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     $("wsTabKnightcore").setAttribute("aria-selected", String(isKc));
     if (isKc) {{
       loadKnightcoreChannel(kcState.channelId);
+    }} else if (state.status && state.status.connected) {{
+      loadLibrary();
     }}
   }}
 
@@ -9485,7 +9487,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     if ($("chHeroSlug")) $("chHeroSlug").textContent = cid;
     if ($("chHeroVersion")) $("chHeroVersion").textContent = isSwap ? "V1.5 · Relay 2.0 + SAM 3.1" : ver;
     if ($("chSettingsPathHint")) $("chSettingsPathHint").textContent = `POST /api/channels/${{cid}}/settings → ~/.platodoom/config.json + GCS channel.json`;
-    if ($("kcSetsSubTag")) $("kcSetsSubTag").textContent = `0..M · channels/${{cid}}/sets/`;
+    if ($("kcSetsSubTag")) $("kcSetsSubTag").textContent = `0..M · channels/${{cid}}/sets/ + refs/scenes/`;
     if ($("kcMusicSubTag")) $("kcMusicSubTag").textContent = `channels/${{cid}}/music/`;
 
     const drawerOpen = Boolean($("chAestheticEditorDrawer") && $("chAestheticEditorDrawer").classList.contains("open"));
@@ -10964,7 +10966,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       if (selIdx >= 0) {{
         const setRetRef = Object.assign({{}}, item, {{
           kind: "set",
-          category: "sets",
+          category: item.category || "sets",
           provenance_override: (kcState.castProvenanceOverrides && kcState.castProvenanceOverrides[item.id]) || null,
           retention_mode: (kcState.refRetentionOverrides && kcState.refRetentionOverrides[item.id]) || "auto",
         }});

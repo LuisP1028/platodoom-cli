@@ -1169,6 +1169,7 @@ class WebApiService:
             CHARACTER_SWAP_CHANNEL_ID,
             KNIGHTCORE_CHANNEL_ID,
             get_channel_kind,
+            merge_channel_sets_and_shared_scenes,
             validate_channel_id,
         )
 
@@ -1238,9 +1239,13 @@ class WebApiService:
             vid_copy = copy.deepcopy(dict(raw_vid))
             videos.append(enrich_public_gcs_item(vid_copy, bucket, gcs_public_host=self.gcs_public_host))
 
+        merged_sets = merge_channel_sets_and_shared_scenes(
+            ch_media.get("sets") or [],
+            categories.get("scenes") or [],
+        )
         sets_out = [
             enrich_public_gcs_item(it, bucket, gcs_public_host=self.gcs_public_host)
-            for it in (ch_media.get("sets") or [])
+            for it in merged_sets
         ]
         music_out = [
             enrich_public_gcs_item(it, bucket, gcs_public_host=self.gcs_public_host)

@@ -705,11 +705,19 @@ def _normalize_set_inputs(raw_sets: Sequence[Mapping[str, Any]], channel_id: str
     for idx, item in enumerate(raw_sets or [], start=1):
         if not isinstance(item, Mapping):
             continue
+        raw_cat = str(item.get("category") or "").strip().lower()
+        obj_hint = str(item.get("object_path") or item.get("gcs_uri") or item.get("drive_rel_path") or "").lower()
+        is_shared_scene = raw_cat == "scenes" or obj_hint.startswith("refs/scenes/") or "/scenes/" in obj_hint
         coords = _extract_canonical_ref_coords(
             item,
-            default_gcs_prefix=f"channels/{channel_id}/sets",
-            default_drive_rel_prefix=f"PLATODOOM_FILMS/channels/{channel_id}/sets",
+            default_gcs_prefix="refs/scenes" if is_shared_scene else f"channels/{channel_id}/sets",
+            default_drive_rel_prefix=(
+                "PLATODOOM_FILMS_REFS/scenes"
+                if is_shared_scene
+                else f"PLATODOOM_FILMS/channels/{channel_id}/sets"
+            ),
         )
+        eff_cat = "scenes" if (is_shared_scene or str(coords.get("object_path") or "").startswith("refs/scenes/")) else "sets"
         fname = coords["name"] or f"set_{idx}.png"
         set_id = str(item.get("set_id") or f"set_{idx}").strip()
         entry_s: Dict[str, Any] = {
@@ -724,7 +732,7 @@ def _normalize_set_inputs(raw_sets: Sequence[Mapping[str, Any]], channel_id: str
             "drive_name": fname,
             "drive_rel_path": coords["drive_rel_path"],
             "size_bytes": int(item.get("size_bytes") or 0),
-            "category": "sets",
+            "category": eff_cat,
             "kind": "set",
         }
         _copy_provenance_fields(item, entry_s)
@@ -3764,17 +3772,34 @@ def _normalize_single_clip_visual_references(
                 **coords,
             }
             _copy_provenance_fields(raw_ref, entry)
-        elif raw_kind == "set" or raw_cat == "sets" or "/sets/" in obj_hint:
+        elif (
+            raw_kind in ("set", "scene")
+            or raw_cat in ("sets", "scenes")
+            or "/sets/" in obj_hint
+            or "/scenes/" in obj_hint
+            or obj_hint.startswith("refs/scenes/")
+        ):
             set_ord += 1
+            is_shared_scene = (
+                raw_kind == "scene"
+                or raw_cat == "scenes"
+                or "/scenes/" in obj_hint
+                or obj_hint.startswith("refs/scenes/")
+            )
             coords = _extract_canonical_ref_coords(
                 raw_ref,
-                default_gcs_prefix=f"channels/{channel_id}/sets",
-                default_drive_rel_prefix=f"PLATODOOM_FILMS/channels/{channel_id}/sets",
+                default_gcs_prefix="refs/scenes" if is_shared_scene else f"channels/{channel_id}/sets",
+                default_drive_rel_prefix=(
+                    "PLATODOOM_FILMS_REFS/scenes"
+                    if is_shared_scene
+                    else f"PLATODOOM_FILMS/channels/{channel_id}/sets"
+                ),
             )
+            eff_cat = "scenes" if (is_shared_scene or str(coords.get("object_path") or "").startswith("refs/scenes/")) else "sets"
             entry = {
                 "picture_slot": slot_idx,
                 "kind": "set",
-                "category": "sets",
+                "category": eff_cat,
                 "set_id": str(raw_ref.get("set_id") or f"set_{set_ord}"),
                 "label": str(raw_ref.get("label") or f"Set {set_ord}"),
                 "size_bytes": int(raw_ref.get("size_bytes") or 0),
