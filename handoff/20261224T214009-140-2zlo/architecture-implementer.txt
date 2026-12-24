@@ -1,0 +1,14 @@
+bin/platodoom.mjs
+curation/api_client.py
+platodoom/cli.py
+platodoom/config.py
+platodoom/leases.py
+platodoom/repl.py
+platodoom/session.py
+platodoom/standby.py
+platodoom/swarm.py
+platodoom/terminal_ui.py
+scripts/provision_colab_serving.py
+src/index.mjs
+tests/test_fs032_part1_manual_colab_launch.py
+tests/test_qwen4_cli_session_vision.py

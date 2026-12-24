@@ -58,6 +58,10 @@ class KeyEvent:
     raw: bytes = b""
 
 
+class EscapeCancelError(Exception):
+    """Raised when the user presses Esc inside a prompt configured with cancel_on_esc=True."""
+
+
 def is_interactive_tty(fd: Optional[int] = None, *, check_stdout: bool = True) -> bool:
     """Returns True iff POSIX termios/tty are available and stdin (and optionally stdout) are TTYs."""
     if termios is None or tty is None:
@@ -605,6 +609,9 @@ class InteractiveLineEditor:
         on_tab: Optional[Callable[[str, int], Optional[Mapping[str, Any]]]] = None,
         get_header_lines: Optional[Callable[[], Sequence[str]]] = None,
         save_history: bool = True,
+        cancel_on_esc: bool = False,
+        wakeup_fd: Optional[int] = None,
+        on_wakeup: Optional[Callable[[], Optional[str]]] = None,
     ) -> str:
         eff_fd = self._fd_override if self._fd_override is not None else sys.stdin.fileno()
         prompt_tail = prompt.split("\n")[-1] if "\n" in prompt else prompt
@@ -635,6 +642,33 @@ class InteractiveLineEditor:
         with RawTerminalGuard(eff_fd, enable_bracketed_paste=True, hide_cursor=False, stream=self.stream):
             self._render(prompt, prompt_tail_width, buf, cursor, header_lines=_current_headers())
             while True:
+                if wakeup_fd is not None:
+                    while True:
+                        try:
+                            r_ready, _, _ = select.select([eff_fd, wakeup_fd], [], [], None)
+                        except InterruptedError:
+                            continue
+                        except (OSError, ValueError):
+                            break
+                        if wakeup_fd in r_ready:
+                            try:
+                                os.read(wakeup_fd, 64)
+                            except OSError:
+                                pass
+                            if on_wakeup is not None:
+                                try:
+                                    w_val = on_wakeup()
+                                except Exception:
+                                    w_val = None
+                                if w_val:
+                                    self._clear_rendered_block()
+                                    self._prev_cursor_row = 0
+                                    return str(w_val)
+                            if eff_fd in r_ready:
+                                break
+                            continue
+                        if eff_fd in r_ready:
+                            break
                 ev = read_key_event(eff_fd)
                 kind = ev.kind
 
@@ -838,6 +872,11 @@ class InteractiveLineEditor:
                         cursor = len(buf)
                         self._render(prompt, prompt_tail_width, buf, cursor, header_lines=_current_headers())
                     continue
+
+                if kind == "esc" and cancel_on_esc:
+                    self._clear_rendered_block()
+                    self._prev_cursor_row = 0
+                    raise EscapeCancelError()
 
                 # esc / page_up / page_down / noop: cleanly ignored without echoing raw bytes
 

@@ -599,14 +599,45 @@ def list_active_sessions(
 
         daemon_pid = rec.get("owned_daemon_pid") if rec.get("owned_daemon_pid") is not None else rec.get("daemon_pid")
         is_borrower = str(rec.get("gpu_role") or "").strip().lower() == "borrower"
+        raw_lm = str(
+            (lease_info.get("launch_mode") if isinstance(lease_info, dict) and lease_info.get("launch_mode") else None)
+            or rec.get("launch_mode")
+            or rec.get("endpoint_launch_mode")
+            or ""
+        ).strip().lower()
+        is_manual = (
+            raw_lm == "manual"
+            or str(rec.get("ownership_mode") or "").strip().lower() == "manual_colab"
+            or rec.get("manual_launch") is True
+        ) and not (rec.get("unattended") is True or rec.get("orphaned") is True)
+        if is_manual:
+            rec["launch_mode"] = "manual"
+            rec["ownership_mode"] = "manual_colab"
+            rec["manual_launch"] = True
+        elif raw_lm:
+            rec["launch_mode"] = raw_lm
+            rec["ownership_mode"] = rec.get("ownership_mode") or (
+                "background_colab" if raw_lm == "background" else raw_lm
+            )
+            rec["manual_launch"] = False
+        elif daemon_pid is not None or is_borrower:
+            rec.setdefault("launch_mode", "background")
+            rec.setdefault("ownership_mode", "background_colab")
+            rec.setdefault("manual_launch", False)
+
         if is_borrower and daemon_pid is None:
             adopted_pid = rec.get("adopted_daemon_pid") or ((lease_info or {}).get("owner_daemon_pid") if isinstance(lease_info, dict) else None)
             alive = _is_pid_alive(adopted_pid) or bool((lease_info or {}).get("owner_alive"))
         else:
             alive = _is_pid_alive(daemon_pid)
-        rec["daemon_alive"] = alive
+        rec["daemon_alive"] = False if is_manual else alive
         rec["has_bearer_token"] = bool(rec.get("bearer_token"))
-        if not is_borrower and daemon_pid is not None and not alive:
+        if is_manual:
+            if str(rec.get("status") or "").strip().lower() == "offline":
+                rec["liveness_status"] = "offline"
+            else:
+                rec["liveness_status"] = "manual_colab"
+        elif not is_borrower and daemon_pid is not None and not alive:
             rec["liveness_status"] = "stale_daemon_dead"
             if str(rec.get("status") or "").lower() in ("online", "active", "allocated", ""):
                 rec["status"] = "stale_daemon_dead"

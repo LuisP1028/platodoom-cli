@@ -366,6 +366,9 @@ def _cmd_sessions(as_json: bool = False) -> int:
                     "lease_status",
                     "daemon_alive",
                     "liveness_status",
+                    "launch_mode",
+                    "ownership_mode",
+                    "manual_launch",
                     "endpoint_url",
                     "status",
                 ):
@@ -399,6 +402,12 @@ def _cmd_sessions(as_json: bool = False) -> int:
                 entry.setdefault("active_borrowers", list(l_info.get("active_borrowers") or []))
                 entry.setdefault("active_borrower_count", int(l_info.get("active_borrower_count") or 0))
                 entry.setdefault("lease_status", str(l_info.get("status") or "active"))
+                if l_info.get("launch_mode") and not entry.get("launch_mode"):
+                    entry["launch_mode"] = l_info.get("launch_mode")
+                    entry.setdefault(
+                        "ownership_mode",
+                        "manual_colab" if l_info.get("launch_mode") == "manual" else "background_colab",
+                    )
     except Exception:
         pass
 
@@ -640,6 +649,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--backend", type=str, default=None, help="Inference backend (colab, hf-api, custom-url)")
     parser.add_argument("--endpoint", "--endpoint-url", dest="endpoint", type=str, default=None, help="Explicit OpenAI-compatible /v1 endpoint URL")
     parser.add_argument("--no-colab", "--warm-only", dest="no_colab", action="store_true", help="Disable automated Colab notebook provisioning (warm-only: borrow compatible active warm GPU if online, never boot a new notebook)")
+    colab_launch_group = parser.add_mutually_exclusive_group()
+    colab_launch_group.add_argument(
+        "--colab-launch",
+        dest="colab_launch_mode",
+        choices=("ask", "manual", "background"),
+        default=None,
+        help="Colab notebook launch mode when provisioning a new runtime: ask (default interactive prompt), manual (browser), or background (headless Selenium)",
+    )
+    colab_launch_group.add_argument(
+        "--manual-colab",
+        dest="colab_launch_mode",
+        action="store_const",
+        const="manual",
+        help="Shortcut for --colab-launch manual (prepare notebook for manual browser launch in Google Colab)",
+    )
+    colab_launch_group.add_argument(
+        "--background-colab",
+        dest="colab_launch_mode",
+        action="store_const",
+        const="background",
+        help="Shortcut for --colab-launch background (launch headlessly via Selenium)",
+    )
     parser.add_argument("--new-gpu", "--dedicated-gpu", dest="new_gpu", action="store_true", help="Skip warm GPU adoption/switching and provision a brand-new isolated GPU session")
     parser.add_argument("--force-switch", dest="force_switch", action="store_true", help="Explicitly override active-lease model switch protection")
     vision_group = parser.add_mutually_exclusive_group()
@@ -924,9 +955,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     from platodoom.repl import (
         begin_interactive_terminal_session,
         emit_terminal_goodbye,
+        prompt_colab_launch_mode,
         prompt_preboot_vision_choice,
         prompt_startup_model_and_access,
         run_interactive_repl,
+        run_manual_colab_launch_flow,
+        should_prompt_colab_launch_mode,
         should_prompt_preboot_vision,
     )
     from platodoom.session import PlatoSession, WarmVisionMismatchError, _resolve_config
@@ -954,6 +988,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         cli_overrides["default_stack"] = args.stack
     if args.backend:
         cli_overrides["default_backend"] = args.backend
+    if args.colab_launch_mode is not None:
+        cli_overrides["colab_launch_mode"] = args.colab_launch_mode
     if args.yolo:
         cli_overrides["default_access"] = "full-access"
     elif args.plan:
@@ -1071,6 +1107,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             not args.non_interactive
             and not args.no_colab
             and not args.endpoint
+            and cfg.get("colab_launch_mode") != "manual"
             and sys.stdin.isatty()
         ):
             from platodoom.onboarding import (
@@ -1201,6 +1238,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "gguf_repo_id": args.gguf_repo_id or cfg.get("gguf_repo_id"),
         "gguf_file": args.gguf_file or cfg.get("gguf_file"),
         "max_model_len": args.max_model_len if args.max_model_len is not None else cfg.get("max_model_len"),
+        "colab_launch_mode": cfg.get("colab_launch_mode"),
         "stack_preset": args.stack or cfg.get("default_stack"),
         "auto_attach_warm": bool(not args.endpoint and not args.new_gpu),
         "sync_standby": True,
@@ -1313,6 +1351,79 @@ def main(argv: Optional[List[str]] = None) -> int:
             if not vcheck.get("compatible", False):
                 err_msg = str(vcheck.get("diagnostic") or f"Vision configuration incompatible for '{session.active_model}'.")
                 print(f"[platodoom error] {err_msg}", file=sys.stderr)
+                return 1
+
+    # FS-032 Part 1 (§2.1–§2.3): Deterministic Startup Colab Launch Mode Selection (Manual vs. Background)
+    needs_new_colab_runtime = (
+        session.endpoint_url is None
+        and not args.endpoint
+        and not args.no_colab
+        and not args.dry_run
+        and str(cfg.get("default_backend", "colab")).lower() == "colab"
+    )
+    is_interactive_cli = (
+        args.prompt is None
+        and not args.non_interactive
+        and not args.json
+        and bool(sys.stdin.isatty())
+    )
+    if needs_new_colab_runtime:
+        if is_interactive_cli:
+            if should_prompt_colab_launch_mode(
+                launch_mode=session.colab_launch_mode,
+                is_tty=True,
+                non_interactive=bool(args.non_interactive),
+                as_json=bool(args.json),
+                dry_run=bool(args.dry_run),
+                no_colab=bool(args.no_colab),
+                has_explicit_endpoint=bool(args.endpoint),
+                warm_attached=False,
+                backend=str(cfg.get("default_backend", "colab")),
+            ):
+                try:
+                    chosen_launch = prompt_colab_launch_mode(
+                        model_alias=session.active_model,
+                        gpu_tier=session.gpu_tier,
+                        engine_preference=session.engine_preference,
+                    )
+                except KeyboardInterrupt:
+                    session.endpoint_url = None
+                    session.save_state()
+                    emit_terminal_goodbye(force=True)
+                    return 130
+                except EOFError:
+                    session.endpoint_url = None
+                    session.save_state()
+                    print("Colab launch cancelled (0 browser or daemon processes spawned).")
+                    emit_terminal_goodbye(force=True)
+                    return 0
+                if not chosen_launch:
+                    session.endpoint_url = None
+                    session.save_state()
+                    print("Colab launch cancelled (0 browser or daemon processes spawned).")
+                    emit_terminal_goodbye(force=True)
+                    return 0
+                session.colab_launch_mode = chosen_launch
+
+            if session.colab_launch_mode == "manual":
+                handoff_res = run_manual_colab_launch_flow(session)
+                if handoff_res.get("cancelled"):
+                    emit_terminal_goodbye(force=True)
+                    return 130 if handoff_res.get("cancel_reason") == "ctrl_c" else 0
+        else:
+            # Non-interactive invocation (-p, --non-interactive, --json, or non-TTY stdin): NEVER block on TTY prompt
+            if session.colab_launch_mode == "ask":
+                session.colab_launch_mode = "background"
+            elif session.colab_launch_mode == "manual" and args.prompt is None:
+                err_manual_ni = (
+                    "Manual Colab launch mode was explicitly requested in a non-interactive environment "
+                    "with no live endpoint URL. Launch your Colab notebook manually and pass "
+                    "`--endpoint <https-tunnel-url>` (or use `--background-colab` for automated headless launch)."
+                )
+                if args.json:
+                    print(json.dumps({"ok": False, "code": "manual_colab_requires_endpoint", "error": err_manual_ni}, indent=2))
+                else:
+                    print(f"[platodoom error] {err_manual_ni}", file=sys.stderr)
                 return 1
 
     # Non-interactive / one-shot Vision-OFF image guardrail (< 1.0 s fail-fast; zero silent image drops, FS-025 §3.5 / V-8)
