@@ -6400,9 +6400,18 @@ class ChannelDriveStore:
         filename: str,
         data: bytes,
         conflict_policy: str = "unique_suffix",
+        *,
+        provenance: Any = None,
+        already_stylized: Any = None,
+        style_label: Any = None,
     ) -> Dict[str, Any]:
         cid = validate_channel_id(channel_id)
         inspection = inspect_image_payload(data, filename)
+        prov, slbl = normalize_reference_provenance(
+            provenance,
+            already_stylized=already_stylized,
+            style_label=style_label,
+        )
         folders = self.ensure_channel_pack_folders(cid)
         sets_folder_id = folders["subfolders"]["sets"]["id"]
 
@@ -6419,8 +6428,12 @@ class ChannelDriveStore:
             "id": fid,
             "name": str(uploaded.get("name") or collision["target_name"]),
             "category": "sets",
+            "kind": "set",
             "channel_id": cid,
             "media_kind": "image",
+            "provenance": prov,
+            "already_stylized": prov == "stylized",
+            "style_label": slbl,
             "size_bytes": int(uploaded.get("size") or inspection["size_bytes"]),
             "mime_type": str(uploaded.get("mimeType") or inspection["mime_type"]),
             "modified_time": mtime,
@@ -8078,6 +8091,16 @@ class ChannelGCSStore:
             item["provenance"] = prov
             item["already_stylized"] = prov == "stylized"
             item["style_label"] = slbl
+        elif category == "sets":
+            item["kind"] = "set"
+            prov, slbl = normalize_reference_provenance(
+                custom_md.get("provenance"),
+                already_stylized=custom_md.get("already_stylized"),
+                style_label=custom_md.get("style_label"),
+            )
+            item["provenance"] = prov
+            item["already_stylized"] = prov == "stylized"
+            item["style_label"] = slbl
         elif category == "styles":
             item["kind"] = "style"
         elif category == "voices":
@@ -8171,21 +8194,34 @@ class ChannelGCSStore:
         filename: str,
         data: bytes,
         conflict_policy: str = "unique_suffix",
+        *,
+        provenance: Any = None,
+        already_stylized: Any = None,
+        style_label: Any = None,
     ) -> Dict[str, Any]:
         cid = validate_channel_id(channel_id)
         inspection = inspect_image_payload(data, filename)
+        prov, slbl = normalize_reference_provenance(
+            provenance,
+            already_stylized=already_stylized,
+            style_label=style_label,
+        )
         target_path = f"channels/{cid}/sets/{inspection['filename']}"
+        custom_md = {
+            "width": str(inspection["width"]),
+            "height": str(inspection["height"]),
+            "category": "sets",
+            "channel_id": cid,
+            "provenance": prov,
+        }
+        if slbl:
+            custom_md["style_label"] = slbl
         uploaded = self._write_temp_and_upload(
             target_path,
             data,
             content_type=inspection["mime_type"],
             conflict_policy=conflict_policy,
-            custom_metadata={
-                "width": str(inspection["width"]),
-                "height": str(inspection["height"]),
-                "category": "sets",
-                "channel_id": cid,
-            },
+            custom_metadata=custom_md,
         )
         obj_path = str(uploaded.get("object_path") or target_path)
         enc_id = str(uploaded.get("id") or self._encode_id(obj_path))
@@ -8198,8 +8234,12 @@ class ChannelGCSStore:
             "generation": gen,
             "name": final_name,
             "category": "sets",
+            "kind": "set",
             "channel_id": cid,
             "media_kind": "image",
+            "provenance": prov,
+            "already_stylized": prov == "stylized",
+            "style_label": slbl,
             "size_bytes": int(uploaded.get("size_bytes") or inspection["size_bytes"]),
             "mime_type": str(uploaded.get("mime_type") or inspection["mime_type"]),
             "modified_time": str(uploaded.get("modified_time") or _utc_now_iso()),

@@ -4823,10 +4823,17 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     border: 1px solid rgba(239, 68, 68, 0.48); font-size: 11px; color: #fecaca;
   }}
   .style-stale-banner.show {{ display: flex; }}
+  .style-mismatch-banner {{
+    display: none; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    padding: 8px 11px; border-radius: 7px; background: rgba(139, 92, 246, 0.14);
+    border: 1px solid rgba(167, 139, 250, 0.55); font-size: 11px; color: #ede9fe;
+  }}
+  .style-mismatch-banner.show {{ display: flex; }}
   .prov-toggle-btn {{
     padding: 2px 6px; border-radius: 4px; font-family: var(--mono); font-size: 9.5px; font-weight: 700;
     cursor: pointer; border: 1px solid rgba(148, 163, 184, 0.45); background: rgba(15, 23, 42, 0.72); color: #cbd5e1;
   }}
+  .prov-toggle-btn.keep,
   .prov-toggle-btn.keep-as-is {{
     border-color: rgba(34, 197, 94, 0.55); background: rgba(34, 197, 94, 0.16); color: #86efac;
   }}
@@ -6182,6 +6189,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           <span id="kcStyleStaleText"><strong>Visual Style Changed Mid-Draft:</strong> One or more compiled clips were authored under a different visual style. Re-roll stale clips or reset the draft before publishing so all clips share one uniform style.</span>
           <button id="kcClearStaleDraftBtn" type="button" class="btn-xs btn-danger">Reset Stale Draft</button>
         </div>
+        <div id="kcStyleMismatchBanner" class="style-mismatch-banner">
+          <span id="kcStyleMismatchText"><strong>Stylized Reference Attached Under Photorealistic Mode:</strong> Switch Episode Visual Style so the prompt writer stays in your target style instead of photorealistic live action.</span>
+          <button id="kcStyleMismatchApplyBtn" type="button" class="btn-xs btn-blue">Switch Episode Style</button>
+        </div>
       </section>
       <div class="channel-grid">
         <aside class="rail-stack" aria-label="Active Channel Assets">
@@ -6262,6 +6273,18 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
                 <div><strong>Prompt-Only Location Active (0 Sets):</strong> Episode compiles, publishes &amp; renders from <code>&lt;Picture 1..K&gt;</code> cast &amp; physical assets alone while prompts describe the environment.</div>
               </div>
               <div id="kcSetsGrid" class="sets-grid"></div>
+              <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:7px;font-size:11px;color:var(--text-dim);">
+                <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;color:var(--text);">
+                  <input id="kcSetStylizedCheck" type="checkbox">
+                  <span>Already stylized</span>
+                </label>
+                <input
+                  id="kcSetStyleLabelInput"
+                  type="text"
+                  placeholder="Optional style label (e.g. low poly, claymation)"
+                  style="flex:1;min-width:140px;padding:4px 7px;border-radius:5px;border:1px solid var(--border-strong);background:var(--bg-inset);color:var(--text);font-size:11px;"
+                >
+              </div>
               <div class="mini-drop">
                 <span>Upload optional set image (PNG / JPEG / WebP &le; 25 MiB)</span>
                 <button id="kcUploadSetBtn" type="button" class="btn-sm">+ Upload Set</button>
@@ -8507,6 +8530,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const preset = String(kcState.visualStylePreset || "photorealistic").trim().toLowerCase();
     const prompt = cleanStyleWsJS(kcState.visualStylePrompt || "");
     if (preset === "photorealistic" && !prompt) {{
+      if (kcState.channelDefaultVisualStyle && kcState.channelDefaultVisualStyle.is_stylized && !kcState.visualStyleTouched) {{
+        return null;
+      }}
       return {{ preset: "photorealistic", explicit_photorealistic: true }};
     }}
     if (preset === "low_poly_ps2" || preset === "claymation") {{
@@ -8516,7 +8542,103 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     if (prompt) {{
       return {{ preset: "custom", prompt }};
     }}
+    if (kcState.channelDefaultVisualStyle && kcState.channelDefaultVisualStyle.is_stylized && !kcState.visualStyleTouched) {{
+      return null;
+    }}
     return {{ preset: "photorealistic", explicit_photorealistic: true }};
+  }}
+
+  function inferSuggestedStyleFromRefsJS(refs) {{
+    const stylizedRefs = (refs || []).filter((r) => {{
+      if (!r) return false;
+      const k = inferRefKindJS(r);
+      if (k === "style") return false;
+      return Boolean(r.already_stylized || String(r.provenance || "").toLowerCase() === "stylized");
+    }});
+    if (!stylizedRefs.length) return null;
+    const labels = [];
+    for (const r of stylizedRefs) {{
+      const sl = cleanStyleWsJS(r.style_label || "");
+      if (sl && !labels.includes(sl)) labels.push(sl);
+    }}
+    for (const sl of labels) {{
+      for (const pid of ["low_poly_ps2", "claymation"]) {{
+        const pdef = KC_VISUAL_STYLE_PRESETS[pid];
+        if (styleLabelMatchesVisualStyleJS(sl, pdef)) {{
+          return {{
+            preset: pid,
+            prompt: pdef.prompt,
+            label: pdef.label,
+            refs: stylizedRefs,
+            styleLabels: labels,
+          }};
+        }}
+      }}
+    }}
+    if (labels.length) {{
+      return {{
+        preset: "custom",
+        prompt: labels[0],
+        label: labels[0],
+        refs: stylizedRefs,
+        styleLabels: labels,
+      }};
+    }}
+    return {{
+      preset: "custom",
+      prompt: "",
+      label: "Custom Style",
+      refs: stylizedRefs,
+      styleLabels: [],
+    }};
+  }}
+
+  function renderStyleMismatchBannerJS() {{
+    const banner = $("kcStyleMismatchBanner");
+    if (!banner) return;
+    const effStyle = getActiveEpisodeVisualStyleJS();
+    if (effStyle.is_stylized) {{
+      kcState.pendingMismatchStyle = null;
+      banner.classList.remove("show");
+      return;
+    }}
+    let activeRefs = [];
+    if (kcState.builderMode === "custom") {{
+      activeRefs = (kcState.customClip && Array.isArray(kcState.customClip.visualRefs))
+        ? kcState.customClip.visualRefs
+        : [];
+    }} else {{
+      const pRefs = (kcState.selectedSubjectIds || []).map((id) => (kcState.people || []).find((x) => x.id === id)).filter(Boolean);
+      const aRefs = (kcState.selectedItemIds || []).map((id) => (kcState.assets || []).find((x) => x.id === id)).filter(Boolean);
+      const sRefs = (kcState.selectedSetIds || []).map((id) => (kcState.sets || []).find((x) => x.id === id)).filter(Boolean);
+      activeRefs = pRefs.concat(aRefs, sRefs);
+    }}
+    const suggestion = inferSuggestedStyleFromRefsJS(activeRefs);
+    if (!suggestion) {{
+      kcState.pendingMismatchStyle = null;
+      banner.classList.remove("show");
+      return;
+    }}
+    kcState.pendingMismatchStyle = suggestion;
+    const names = suggestion.refs.map((r) => r.name || r.label || "image").slice(0, 3).join(", ");
+    const tagHint = suggestion.styleLabels.length ? ` (${{suggestion.styleLabels.join(", ")}})` : "";
+    const txtEl = $("kcStyleMismatchText");
+    if (txtEl) {{
+      txtEl.textContent = "";
+      const strong = document.createElement("strong");
+      strong.textContent = "Stylized Reference Attached Under Photorealistic Mode: ";
+      txtEl.appendChild(strong);
+      txtEl.appendChild(document.createTextNode(
+        `${{names}}${{tagHint}} are tagged Already Stylized, but Episode Visual Style is still Photorealistic (Default) — compiling now will author photorealistic live-action prompts.`
+      ));
+    }}
+    const btn = $("kcStyleMismatchApplyBtn");
+    if (btn) {{
+      btn.textContent = suggestion.prompt
+        ? `Switch to ${{suggestion.label}}`
+        : "Choose Episode Style";
+    }}
+    banner.classList.add("show");
   }}
 
   function getActiveEpisodeVisualStyleJS() {{
@@ -9030,6 +9152,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     channelDefaultVisualStyle: null,
     visualStylePreset: "photorealistic",
     visualStylePrompt: "",
+    visualStyleChannelId: null,
+    visualStyleTouched: false,
+    pendingMismatchStyle: null,
     baseSteps: 30,
     castProvenanceOverrides: {{}},
     refRetentionOverrides: {{}},
@@ -9172,7 +9297,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }}
   }}
 
-  function renderChannelIdentityAndSettings() {{
+  function renderChannelIdentityAndSettings(opts = {{}}) {{
     const cid = kcState.channelId || "knightcore";
     const isSwap = kcState.channelKind === "character_swap";
     const title = kcState.displayTitle || cid;
@@ -9191,7 +9316,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     if ($("kcSetsSubTag")) $("kcSetsSubTag").textContent = `0..M · channels/${{cid}}/sets/`;
     if ($("kcMusicSubTag")) $("kcMusicSubTag").textContent = `channels/${{cid}}/music/`;
 
-    if (!isSwap) {{
+    const drawerOpen = Boolean($("chAestheticEditorDrawer") && $("chAestheticEditorDrawer").classList.contains("open"));
+    if (!isSwap && (!drawerOpen || opts.forceDrawerHydrate)) {{
       if ($("chDisplayTitleInput")) $("chDisplayTitleInput").value = title;
       if ($("chAestheticVibeInput")) $("chAestheticVibeInput").value = kcState.aestheticVibe || "";
       if ($("chDialogueModeToggle")) $("chDialogueModeToggle").value = kcState.dialogueMode;
@@ -9424,7 +9550,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             attrBadge.textContent = "STYLE";
             attrBadge.title = "Style Reference (defaults to attribute_transfer). Use the retention selector to override if desired.";
             pill.appendChild(attrBadge);
-          }} else if (effStyle.is_stylized && (kind === "person" || kind === "prop" || kind === "weapon" || kind === "vehicle")) {{
+          }} else if (effStyle.is_stylized && (kind === "person" || kind === "prop" || kind === "weapon" || kind === "vehicle" || kind === "set")) {{
             const prov = resolveEffectiveClipProvenanceJS(vr, effStyle);
             const pBtn = document.createElement("button");
             pBtn.type = "button";
@@ -9643,6 +9769,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         ? "Compiling Clip..."
         : (atMaxClips ? "Max 24 Clips Reached" : (cc.verbatim ? `Add Verbatim Clip #${{curDraftLen + 1}}` : `Compile & Add Clip #${{curDraftLen + 1}}`));
     }}
+    renderStyleMismatchBannerJS();
   }}
 
   function reindexKcDraftClips() {{
@@ -9921,7 +10048,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     if (!opts.skipRailRender) {{
       renderKcCast();
       renderKcAssets();
+      renderKcSets();
     }}
+    renderStyleMismatchBannerJS();
   }}
 
   function applyKcProfileUI(profileId) {{
@@ -10342,6 +10471,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }} else if (castAdvEl) {{
       renderAdvisoryStripContentJS(castAdvEl, []);
     }}
+    renderStyleMismatchBannerJS();
   }}
 
   function renderKcAssets() {{
@@ -10511,6 +10641,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }} else if (assetAdvEl) {{
       renderAdvisoryStripContentJS(assetAdvEl, []);
     }}
+    renderStyleMismatchBannerJS();
   }}
 
   function renderKcSets() {{
@@ -10610,15 +10741,40 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }});
 
       foot.appendChild(top);
+      if (item.already_stylized || item.provenance === "stylized") {{
+        const pb = document.createElement("span");
+        pb.className = "provenance-pill";
+        pb.textContent = item.style_label ? `STYLIZED · ${{item.style_label}}` : "STYLIZED";
+        foot.appendChild(pb);
+      }}
+      const effStyleSets = getActiveEpisodeVisualStyleJS();
+      if (effStyleSets.is_stylized) {{
+        const prov = resolveEffectiveClipProvenanceJS(item, effStyleSets);
+        const pBtn = document.createElement("button");
+        pBtn.type = "button";
+        pBtn.className = `prov-toggle-btn ${{prov.keep_as_is ? "keep" : "restyle"}}`;
+        pBtn.style.width = "100%";
+        pBtn.textContent = prov.keep_as_is ? "Keep as-is" : "Restyle";
+        pBtn.title = prov.keep_as_is
+          ? `Already in target style (${{prov.style_label || effStyleSets.label}}) -> keep as-is. Click to override to Restyle.`
+          : `Raw photo set -> restyle into "${{effStyleSets.label}}". Click to override to Keep as-is.`;
+        pBtn.addEventListener("click", (ev) => {{
+          ev.stopPropagation();
+          kcState.castProvenanceOverrides[item.id] = prov.keep_as_is ? "raw_photo" : "stylized";
+          renderKcSets();
+        }});
+        foot.appendChild(pBtn);
+      }}
       if (selIdx >= 0) {{
         const setRetRef = Object.assign({{}}, item, {{
           kind: "set",
           category: "sets",
+          provenance_override: (kcState.castProvenanceOverrides && kcState.castProvenanceOverrides[item.id]) || null,
           retention_mode: (kcState.refRetentionOverrides && kcState.refRetentionOverrides[item.id]) || "auto",
         }});
         const setRetSel = createRetentionModeSelectJS(
           setRetRef,
-          getActiveEpisodeVisualStyleJS(),
+          effStyleSets,
           (nextMode) => {{
             if (!kcState.refRetentionOverrides) kcState.refRetentionOverrides = {{}};
             if (nextMode === "auto") delete kcState.refRetentionOverrides[item.id];
@@ -10636,6 +10792,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       grid.appendChild(tile);
     }});
     updateKcApproveBar();
+    renderStyleMismatchBannerJS();
   }}
 
   function renderKcStyles() {{
@@ -12749,8 +12906,11 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   }}
 
   async function loadKnightcoreChannel(targetChannelId = null, opts = {{}}) {{
+    const prevLoaded = Boolean(kcState.loaded);
+    const prevStyleChannelId = kcState.visualStyleChannelId;
     const cid = targetChannelId || kcState.channelId || "knightcore";
     kcState.channelId = cid;
+    const isChannelChange = !prevLoaded || Boolean(opts.clearDraft) || (prevStyleChannelId && prevStyleChannelId !== cid);
     if (opts.clearDraft) {{
       kcState.draft = null;
       kcState.activeSeedId = null;
@@ -12857,7 +13017,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       kcState.channelDefaultVisualStyle = (rawDefVs && typeof rawDefVs === "object" && rawDefVs.is_stylized) ? rawDefVs : null;
       const rp = data.sticky_render_profile || manifest.sticky_render_profile || {{}};
       kcState.baseSteps = normalizeBaseStepsJS(manifest.base_steps || prefs.base_steps || (rp && rp.steps) || 30);
-      if (!kcState.draft || opts.clearDraft) {{
+      const shouldResetEpisodeStyle = isChannelChange || (!kcState.draft && !kcState.visualStyleTouched);
+      if (shouldResetEpisodeStyle) {{
         if (kcState.channelDefaultVisualStyle && kcState.channelDefaultVisualStyle.is_stylized) {{
           const dp = kcState.channelDefaultVisualStyle.preset;
           kcState.visualStylePreset = (dp === "low_poly_ps2" || dp === "claymation") ? dp : "custom";
@@ -12866,9 +13027,11 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           kcState.visualStylePreset = "photorealistic";
           kcState.visualStylePrompt = "";
         }}
-        if ($("kcVisualStylePresetSelect")) $("kcVisualStylePresetSelect").value = kcState.visualStylePreset;
-        if ($("kcVisualStylePromptInput")) $("kcVisualStylePromptInput").value = kcState.visualStylePrompt;
+        if (isChannelChange) kcState.visualStyleTouched = false;
+        kcState.visualStyleChannelId = kcState.channelId;
       }}
+      if ($("kcVisualStylePresetSelect")) $("kcVisualStylePresetSelect").value = kcState.visualStylePreset;
+      if ($("kcVisualStylePromptInput")) $("kcVisualStylePromptInput").value = kcState.visualStylePrompt;
 
       kcState.clipCount = Number(prefs.default_clip_count || manifest.default_clip_count || 6);
       kcState.autopilot = Boolean(prefs.autopilot);
@@ -12904,7 +13067,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }}
       kcState.profileId = normalizeKcProfileId(rp.profile_id || prefs.render_profile || "realism_30step");
       renderChannelSwitcher();
-      renderChannelIdentityAndSettings();
+      renderChannelIdentityAndSettings({{ forceDrawerHydrate: isChannelChange }});
       applyKcAspectRatioUI(kcState.aspectRatio, false);
       setKcBuilderMode(kcState.builderMode, {{ skipConfirm: true }});
       renderKcKnightCountBtns();
@@ -12965,6 +13128,20 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       kcState.multiScenario = episode_mode === "multi_scenario_montage";
       const savedDefVs = (res && res.channel_manifest && res.channel_manifest.default_visual_style) || null;
       kcState.channelDefaultVisualStyle = (savedDefVs && savedDefVs.is_stylized) ? savedDefVs : null;
+      if (!kcState.draft || !kcState.visualStyleTouched) {{
+        if (kcState.channelDefaultVisualStyle && kcState.channelDefaultVisualStyle.is_stylized) {{
+          const dp = kcState.channelDefaultVisualStyle.preset;
+          kcState.visualStylePreset = (dp === "low_poly_ps2" || dp === "claymation") ? dp : "custom";
+          kcState.visualStylePrompt = kcState.channelDefaultVisualStyle.prompt || "";
+        }} else {{
+          kcState.visualStylePreset = "photorealistic";
+          kcState.visualStylePrompt = "";
+        }}
+        kcState.visualStyleTouched = false;
+        kcState.visualStyleChannelId = kcState.channelId;
+        if ($("kcVisualStylePresetSelect")) $("kcVisualStylePresetSelect").value = kcState.visualStylePreset;
+        if ($("kcVisualStylePromptInput")) $("kcVisualStylePromptInput").value = kcState.visualStylePrompt;
+      }}
       if (kcState.draft) {{
         kcState.draft.dialogue_mode = dialogue_mode;
         kcState.draft.music_mode = music_mode;
@@ -12978,10 +13155,12 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           dialogue_mode,
           music_mode,
           episode_mode,
+          default_visual_style: kcState.channelDefaultVisualStyle,
         }});
       }}
       renderChannelSwitcher();
-      renderChannelIdentityAndSettings();
+      renderChannelIdentityAndSettings({{ forceDrawerHydrate: true }});
+      syncVisualStyleAndAutoProfileUI();
       updateKcComposerButtons();
       renderKcMusic();
       renderKcDraft();
@@ -13187,6 +13366,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         id: s.id,
         name: s.name,
         label: `Set ${{i + 1}}`,
+        provenance: s.provenance || (s.already_stylized ? "stylized" : "raw_photo"),
+        already_stylized: Boolean(s.already_stylized || s.provenance === "stylized"),
+        style_label: s.style_label || "",
+        provenance_override: (kcState.castProvenanceOverrides && kcState.castProvenanceOverrides[s.id]) || null,
         retention_mode: normalizeVisualRetentionModeJS(kcState.refRetentionOverrides && kcState.refRetentionOverrides[s.id]),
         object_path: s.object_path || "",
         gcs_uri: s.gcs_uri || "",
@@ -13423,7 +13606,13 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   // Multi-Channel Event Listeners
   $("wsTabRefs").addEventListener("click", () => setStudioWorkspace("refs"));
   $("wsTabKnightcore").addEventListener("click", () => setStudioWorkspace("knightcore"));
-  $("kcToggleBibleBtn").addEventListener("click", () => $("chAestheticEditorDrawer").classList.toggle("open"));
+  $("kcToggleBibleBtn").addEventListener("click", () => {{
+    const drawer = $("chAestheticEditorDrawer");
+    if (!drawer) return;
+    const willOpen = !drawer.classList.contains("open");
+    if (willOpen) renderChannelIdentityAndSettings({{ forceDrawerHydrate: true }});
+    drawer.classList.toggle("open", willOpen);
+  }});
   $("kcSyncBtn").addEventListener("click", () => loadKnightcoreChannel(kcState.channelId));
 
   if ($("channelSwitcherSelect")) {{
@@ -13745,6 +13934,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     $("kcVisualStylePresetSelect").addEventListener("change", () => {{
       const nextPreset = $("kcVisualStylePresetSelect").value || "photorealistic";
       kcState.visualStylePreset = nextPreset;
+      kcState.visualStyleTouched = true;
+      kcState.visualStyleChannelId = kcState.channelId;
       if (nextPreset === "low_poly_ps2" || nextPreset === "claymation") {{
         kcState.visualStylePrompt = KC_VISUAL_STYLE_PRESETS[nextPreset].prompt;
         if ($("kcVisualStylePromptInput")) $("kcVisualStylePromptInput").value = kcState.visualStylePrompt;
@@ -13761,12 +13952,30 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     $("kcVisualStylePromptInput").addEventListener("input", () => {{
       const val = $("kcVisualStylePromptInput").value;
       kcState.visualStylePrompt = val;
+      kcState.visualStyleTouched = true;
+      kcState.visualStyleChannelId = kcState.channelId;
       if (val.trim() && kcState.visualStylePreset === "photorealistic") {{
         kcState.visualStylePreset = "custom";
         if ($("kcVisualStylePresetSelect")) $("kcVisualStylePresetSelect").value = "custom";
       }} else if (!val.trim() && kcState.visualStylePreset === "custom") {{
         kcState.visualStylePreset = "photorealistic";
         if ($("kcVisualStylePresetSelect")) $("kcVisualStylePresetSelect").value = "photorealistic";
+      }}
+      syncVisualStyleAndAutoProfileUI();
+    }});
+  }}
+  if ($("kcStyleMismatchApplyBtn")) {{
+    $("kcStyleMismatchApplyBtn").addEventListener("click", () => {{
+      const sug = kcState.pendingMismatchStyle;
+      if (!sug) return;
+      kcState.visualStylePreset = sug.preset || "custom";
+      kcState.visualStylePrompt = sug.prompt || "";
+      kcState.visualStyleTouched = true;
+      kcState.visualStyleChannelId = kcState.channelId;
+      if ($("kcVisualStylePresetSelect")) $("kcVisualStylePresetSelect").value = kcState.visualStylePreset;
+      if ($("kcVisualStylePromptInput")) {{
+        $("kcVisualStylePromptInput").value = kcState.visualStylePrompt;
+        if (!kcState.visualStylePrompt) $("kcVisualStylePromptInput").focus();
       }}
       syncVisualStyleAndAutoProfileUI();
     }});
@@ -14222,16 +14431,25 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   $("kcSetFileInput").addEventListener("change", async (ev) => {{
     const files = Array.from(ev.target.files || []);
     ev.target.value = "";
+    const isStylizedSet = Boolean($("kcSetStylizedCheck") && $("kcSetStylizedCheck").checked);
+    const setStyleLbl = ($("kcSetStyleLabelInput") ? $("kcSetStyleLabelInput").value : "").trim();
     for (const f of files) {{
       try {{
         const fd = new FormData();
         fd.append("file", f, f.name);
+        if (isStylizedSet) {{
+          fd.append("already_stylized", "true");
+          fd.append("provenance", "stylized");
+          if (setStyleLbl) fd.append("style_label", setStyleLbl);
+        }}
         await apiFetch(chApi("/sets/upload"), {{ method: "POST", body: fd }});
         showAlert(`Uploaded set "${{f.name}}" to ${{kcState.channelId}}/sets/.`, "success");
       }} catch (err) {{
         showAlert(err.message, "error");
       }}
     }}
+    if (files.length && $("kcSetStylizedCheck")) $("kcSetStylizedCheck").checked = false;
+    if (files.length && $("kcSetStyleLabelInput")) $("kcSetStyleLabelInput").value = "";
     await loadKnightcoreChannel(kcState.channelId);
   }});
 
@@ -18479,6 +18697,14 @@ class FilmsLocalServer:
                                         raise FilmsValidationError("MISSING_FILE", "No set image file provided.")
                                     filename, file_bytes = uploaded
                                     conflict_policy = fields.get("conflict_policy") or owner._get_default_conflict_policy()
+                                    provenance_raw = fields.get("provenance") or self.headers.get("X-Platodoom-Provenance") or query.get("provenance")
+                                    already_stylized_raw = (
+                                        fields.get("already_stylized")
+                                        or self.headers.get("X-Platodoom-Already-Stylized")
+                                        or query.get("already_stylized")
+                                    )
+                                    raw_slbl_hdr = fields.get("style_label") or self.headers.get("X-Platodoom-Style-Label") or query.get("style_label") or ""
+                                    style_label_raw = urllib.parse.unquote(str(raw_slbl_hdr))
                                 else:
                                     raw_fname = str(self.headers.get("X-Platodoom-Filename") or query.get("filename") or "set.png")
                                     filename = urllib.parse.unquote(raw_fname)
@@ -18487,12 +18713,19 @@ class FilmsLocalServer:
                                         or query.get("conflict_policy")
                                         or owner._get_default_conflict_policy()
                                     )
+                                    provenance_raw = self.headers.get("X-Platodoom-Provenance") or query.get("provenance")
+                                    already_stylized_raw = self.headers.get("X-Platodoom-Already-Stylized") or query.get("already_stylized")
+                                    raw_slbl_hdr = self.headers.get("X-Platodoom-Style-Label") or query.get("style_label") or ""
+                                    style_label_raw = urllib.parse.unquote(str(raw_slbl_hdr))
                                     file_bytes = raw_body
                                 res = owner._get_channel_store().upload_channel_set_image(
                                     cid,
                                     filename,
                                     file_bytes,
                                     conflict_policy=conflict_policy,
+                                    provenance=provenance_raw,
+                                    already_stylized=already_stylized_raw,
+                                    style_label=style_label_raw,
                                 )
                                 self._send_json(200, res)
                                 return

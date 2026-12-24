@@ -1356,6 +1356,172 @@ class TestFS028VisualStylesAndZeroLora(unittest.TestCase):
         self.assertIn("refs/styles/", turbo_c1)
         self.assertIn("ref_image_size", turbo_c5)
 
+    def test_11_style_state_persistence_set_provenance_and_ref_image_size_regression(self) -> None:
+        from platodoom.channels import ChannelGCSStore
+        from platodoom.episode_compiler import compile_single_custom_clip
+        from platodoom.films import FilmsLocalServer, _render_studio_html
+        from platodoom.visual_styles import resolve_ref_image_size, resolve_visual_style
+
+        # 1. resolve_ref_image_size MUST inspect `set` references too (raw photo set -> "match"; stylized set -> "max")
+        ps2_style = resolve_visual_style(episode_style="low_poly_ps2")
+        stylized_p1 = {"kind": "person", "provenance": "stylized", "style_label": "low poly"}
+        stylized_p2 = {"kind": "person", "provenance": "stylized", "style_label": "low poly"}
+        raw_set = {"kind": "set", "provenance": "raw_photo", "style_label": ""}
+        stylized_set = {"kind": "set", "provenance": "stylized", "style_label": "low poly"}
+        self.assertEqual(
+            resolve_ref_image_size([stylized_p1, stylized_p2, raw_set], is_stylized=True, visual_style=ps2_style),
+            "match",
+        )
+        self.assertEqual(
+            resolve_ref_image_size([stylized_p1, stylized_p2, stylized_set], is_stylized=True, visual_style=ps2_style),
+            "max",
+        )
+
+        # 2. Live HTTP: set upload persists stylized provenance, listing returns it, and single-clip compile honors it
+        from platodoom.films import _SESSION_COOKIE_NAME
+
+        with tempfile.TemporaryDirectory() as td:
+            env = {
+                **os.environ,
+                "PLATODOOM_HOME": td,
+                "PLATODOOM_GCS_BUCKET": "test-fs028-set-prov",
+            }
+            fake_gcs = _FakeGCSClient(bucket="test-fs028-set-prov")
+            fake_store = ChannelGCSStore(fake_gcs, env=env)
+            captured_prompts: List[str] = []
+
+            def fake_agy(prompt, schema, timeout_sec, mode, clip_index):
+                captured_prompts.append(str(prompt))
+                return {
+                    "clip": {
+                        "clip_index": clip_index,
+                        "num_frames": 124,
+                        "subject_definitions": [
+                            "<Subject 1> is the low-poly character in <Picture 1>.",
+                            "<Subject 2> is the low-poly gym environment in <Picture 2>.",
+                        ],
+                        "summary": "A low-poly PS2 3D cutscene of <Subject 1> lifting weights inside <Subject 2>.",
+                        "retention_analysis": [
+                            "<Subject 1> (appears in [Shot 1]): fully_preserved - retains stylized low-poly character.",
+                            "<Subject 2> (appears in [Shot 1]): fully_preserved - retains stylized low-poly gym set.",
+                        ],
+                        "style_opening": "Early-2000s PlayStation 2 low-poly 3D CG cutscene with faceted meshes.",
+                        "detailed_description": "[Shot 1] <Subject 1> curls faceted dumbbells inside <Subject 2>.",
+                        "overall_soundscape": "Arcade gym clinks and low-fi ambience.",
+                    }
+                }
+
+            srv = FilmsLocalServer(port=0, env=env, agy_runner_fn=fake_agy)
+            srv._gcs_store = fake_gcs
+            srv._channel_store = fake_store
+            srv._get_gcs_store = lambda: fake_gcs
+            srv._get_channel_store = lambda: fake_store
+            srv._get_gcs_status = lambda probe_remote=False: {
+                "ready": True,
+                "bucket": "test-fs028-set-prov",
+                "configured": True,
+                "message": "GCS ready (test fake)",
+            }
+            srv.start()
+            try:
+                base = f"http://127.0.0.1:{srv.port}"
+                hdrs = {
+                    "X-Platodoom-CSRF": srv.csrf_token,
+                    "Cookie": f"{_SESSION_COOKIE_NAME}={srv.session_cookie_token}",
+                }
+
+                # Upload stylized person + stylized set
+                st_p, body_p = _http_json(
+                    f"{base}/api/files/upload",
+                    method="POST",
+                    headers={
+                        **hdrs,
+                        "Content-Type": "image/png",
+                        "X-Platodoom-Category": "people",
+                        "X-Platodoom-Filename": "ps2me.png",
+                        "X-Platodoom-Upload-As-Is": "true",
+                        "X-Platodoom-Provenance": "stylized",
+                        "X-Platodoom-Style-Label": "low poly",
+                    },
+                    raw_body=TINY_PNG_BYTES,
+                )
+                self.assertEqual(st_p, 200, body_p)
+
+                st_s, body_s = _http_json(
+                    f"{base}/api/channels/knightcore/sets/upload",
+                    method="POST",
+                    headers={
+                        **hdrs,
+                        "Content-Type": "image/png",
+                        "X-Platodoom-Filename": "ps2gym.png",
+                        "X-Platodoom-Provenance": "stylized",
+                        "X-Platodoom-Already-Stylized": "true",
+                        "X-Platodoom-Style-Label": "low poly",
+                    },
+                    raw_body=TINY_PNG_BYTES,
+                )
+                self.assertEqual(st_s, 200, body_s)
+                self.assertEqual(body_s["provenance"], "stylized")
+                self.assertTrue(body_s["already_stylized"])
+                self.assertEqual(body_s["style_label"], "low poly")
+
+                # Channel pack listing surfaces set provenance cleanly
+                st_ch, body_ch = _http_json(f"{base}/api/channels/knightcore", headers=hdrs)
+                self.assertEqual(st_ch, 200, body_ch)
+                listed_set = next(s for s in body_ch["sets"] if s["name"] == "ps2gym.png")
+                self.assertEqual(listed_set["provenance"], "stylized")
+                self.assertTrue(listed_set["already_stylized"])
+                self.assertEqual(listed_set["style_label"], "low poly")
+
+                # Compile custom clip with stylized person + stylized set under low_poly_ps2 -> ref_image_size="max" + ALREADY STYLIZED on both
+                st_c, body_c = _http_json(
+                    f"{base}/api/channels/knightcore/clips/compile",
+                    method="POST",
+                    headers=hdrs,
+                    payload={
+                        "visual_references": [
+                            {**body_p["file"], "kind": "person", "retention_mode": "auto"},
+                            {**listed_set, "kind": "set", "retention_mode": "auto"},
+                        ],
+                        "situation": "<Subject 1> does dumbbell curls inside <Subject 2>.",
+                        "visual_style": {"preset": "low_poly_ps2"},
+                        "render_profile": "turbo_8step",
+                        "compiler_backend": "agy-local",
+                    },
+                )
+                self.assertEqual(st_c, 200, body_c)
+                self.assertEqual(body_c["ref_image_size"], "max")
+                self.assertIn("[ALREADY STYLIZED matching target style]", captured_prompts[-1])
+                self.assertEqual(captured_prompts[-1].count("[ALREADY STYLIZED matching target style]"), 2)
+                self.assertNotIn("Photorealistic live-action default", captured_prompts[-1])
+            finally:
+                srv.stop()
+
+        # 3. Rendered Studio UI HTML & JS syntax check + key anti-reset / mismatch hooks
+        html = _render_studio_html("test-csrf-token", 8765)
+        self.assertIn('id="kcStyleMismatchBanner"', html)
+        self.assertIn('id="kcStyleMismatchApplyBtn"', html)
+        self.assertIn('id="kcSetStylizedCheck"', html)
+        self.assertIn('id="kcSetStyleLabelInput"', html)
+        self.assertIn("visualStyleTouched", html)
+        self.assertIn("shouldResetEpisodeStyle", html)
+        self.assertIn("inferSuggestedStyleFromRefsJS", html)
+        self.assertIn("renderStyleMismatchBannerJS", html)
+        self.assertIn(".prov-toggle-btn.keep,", html)
+        scripts = re.findall(r"<script[^>]*>([\s\S]*?)</script>", html)
+        self.assertTrue(scripts)
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as tf:
+            tf.write("\n".join(scripts))
+            js_path = tf.name
+        try:
+            proc = subprocess.run(["node", "--check", js_path], capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, f"Studio JS syntax error:\n{proc.stderr}")
+        finally:
+            try:
+                os.unlink(js_path)
+            except OSError:
+                pass
+
 
 if __name__ == "__main__":
     unittest.main()

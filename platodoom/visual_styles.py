@@ -977,11 +977,11 @@ def resolve_ref_image_size(
         else:
             refs.append(item)
 
-    char_prop_refs = [r for r in refs if _infer_ref_kind(r) in ("person", "prop", "weapon", "vehicle")]
-    if not char_prop_refs:
+    content_refs = [r for r in refs if _infer_ref_kind(r) in ("person", "prop", "weapon", "vehicle", "set")]
+    if not content_refs:
         return "match"
 
-    for r in char_prop_refs:
+    for r in content_refs:
         if isinstance(visual_style, Mapping):
             eff = resolve_effective_clip_provenance(r, visual_style)
             if eff["provenance"] != "stylized":

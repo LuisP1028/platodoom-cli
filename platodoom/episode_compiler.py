@@ -710,6 +710,7 @@ def _normalize_set_inputs(raw_sets: Sequence[Mapping[str, Any]], channel_id: str
             "category": "sets",
             "kind": "set",
         }
+        _copy_provenance_fields(item, entry_s)
         _copy_visual_retention_field(item, entry_s, field_label=f"Set reference #{idx} retention_mode")
         lp_s = str(item.get("local_path") or "").strip()
         if lp_s:
@@ -3532,8 +3533,7 @@ def _normalize_single_clip_visual_references(
                 "size_bytes": int(raw_ref.get("size_bytes") or 0),
                 **coords,
             }
-            if raw_ref.get("provenance") or raw_ref.get("already_stylized") or raw_ref.get("provenance_override"):
-                _copy_provenance_fields(raw_ref, entry)
+            _copy_provenance_fields(raw_ref, entry)
         else:
             person_ord += 1
             coords = _extract_canonical_ref_coords(
