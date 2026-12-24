@@ -156,6 +156,7 @@ def _make_empty_record(
         "owner_daemon_pid": None,
         "daemon_session_slug": None,
         "owner_workspace_dir": None,
+        "launch_mode": None,
         "gpu_tier": None,
         "active_model": None,
         "status": "active",
@@ -317,6 +318,7 @@ def _build_inspection_summary(
             "daemon_session_slug": None,
             "owner_workspace_dir": None,
             "owner_alive": False,
+            "launch_mode": None,
             "gpu_tier": None,
             "active_model": None,
             "status": "corrupt" if corrupt else "active",
@@ -390,6 +392,7 @@ def _build_inspection_summary(
         "daemon_session_slug": daemon_slug,
         "owner_workspace_dir": record.get("owner_workspace_dir"),
         "owner_alive": owner_alive,
+        "launch_mode": record.get("launch_mode"),
         "gpu_tier": record.get("gpu_tier"),
         "active_model": record.get("active_model"),
         "status": str(record.get("status") or "active"),
@@ -420,6 +423,7 @@ def acquire_lease(
     gpu_tier: Optional[str] = None,
     daemon_pid: Optional[int] = None,
     daemon_session_slug: Optional[str] = None,
+    launch_mode: Optional[str] = None,
     workspace_dir: Optional[Path | str] = None,
     ttl_sec: float = DEFAULT_LEASE_TTL_SEC,
     env: Optional[Mapping[str, str]] = None,
@@ -479,8 +483,20 @@ def acquire_lease(
         if clean_role == "owner":
             record["owner_session_slug"] = clean_slug
             record["owner_pid"] = eff_pid
-            if daemon_pid is not None and isinstance(daemon_pid, int) and not isinstance(daemon_pid, bool) and daemon_pid > 1:
+            clean_lm: Optional[str] = None
+            if launch_mode is not None and str(launch_mode).strip():
+                clean_lm = str(launch_mode).strip().lower()
+                if clean_lm not in ("manual", "background", "external"):
+                    raise ValueError(
+                        f"Invalid lease launch_mode {launch_mode!r}; expected 'manual', 'background', or 'external'."
+                    )
+                record["launch_mode"] = clean_lm
+            if clean_lm == "manual":
+                record["owner_daemon_pid"] = None
+            elif daemon_pid is not None and isinstance(daemon_pid, int) and not isinstance(daemon_pid, bool) and daemon_pid > 1:
                 record["owner_daemon_pid"] = int(daemon_pid)
+                if clean_lm is None:
+                    record["launch_mode"] = "background"
             record["daemon_session_slug"] = str(daemon_session_slug or clean_slug).strip()
             if workspace_dir is not None and str(workspace_dir).strip():
                 record["owner_workspace_dir"] = str(Path(workspace_dir).expanduser().resolve())
@@ -1037,6 +1053,7 @@ def migrate_endpoint_leases(
                 "owner_daemon_pid",
                 "daemon_session_slug",
                 "owner_workspace_dir",
+                "launch_mode",
                 "gpu_tier",
                 "active_model",
             ):

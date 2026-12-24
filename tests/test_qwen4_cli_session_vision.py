@@ -299,6 +299,7 @@ class TestCliAndReplEndToEndVisionFlow(unittest.TestCase):
                 mock.patch("platodoom.onboarding.should_run_first_run_onboarding", return_value=False),
                 mock.patch.object(plato_session.PlatoSession, "try_attach_warm_endpoint", return_value=None),
                 mock.patch("platodoom.repl.prompt_preboot_vision_choice", return_value=chosen_answer) as prompt_mock,
+                mock.patch("platodoom.repl.prompt_colab_launch_mode", return_value="background"),
                 mock.patch("platodoom.repl.run_interactive_repl", side_effect=_fake_repl),
             ):
                 rc = plato_cli.main(argv_case)
@@ -316,6 +317,7 @@ class TestCliAndReplEndToEndVisionFlow(unittest.TestCase):
                 mock.patch("platodoom.onboarding.should_run_first_run_onboarding", return_value=False),
                 mock.patch.object(plato_session.PlatoSession, "try_attach_warm_endpoint", return_value=None),
                 mock.patch("platodoom.repl.prompt_preboot_vision_choice") as prompt_mock,
+                mock.patch("platodoom.repl.prompt_colab_launch_mode", return_value="background"),
                 mock.patch("platodoom.repl.run_interactive_repl", side_effect=_fake_repl),
             ):
                 rc = plato_cli.main(["-m", "qwen4-35b-official", flag])
@@ -374,6 +376,7 @@ class TestCliAndReplEndToEndVisionFlow(unittest.TestCase):
             mock.patch("platodoom.onboarding.should_run_first_run_onboarding", return_value=False),
             mock.patch.object(plato_session.PlatoSession, "try_attach_warm_endpoint", return_value=None),
             mock.patch("platodoom.repl.prompt_preboot_vision_choice") as prompt_mock,
+            mock.patch("platodoom.repl.prompt_colab_launch_mode", return_value="background"),
             mock.patch("platodoom.repl.run_interactive_repl", return_value=0),
         ):
             rc = plato_cli.main(["-m", "qwen4-35b-official", "--no-vision"])
@@ -387,6 +390,7 @@ class TestCliAndReplEndToEndVisionFlow(unittest.TestCase):
             mock.patch("platodoom.onboarding.should_run_first_run_onboarding", return_value=False),
             mock.patch.object(plato_session.PlatoSession, "try_attach_warm_endpoint", return_value=None),
             mock.patch("platodoom.repl.prompt_preboot_vision_choice") as prompt_mock,
+            mock.patch("platodoom.repl.prompt_colab_launch_mode", return_value="background"),
             mock.patch("platodoom.repl.run_interactive_repl", return_value=0),
         ):
             rc = plato_cli.main(["-m", "r1-14b"])
@@ -399,6 +403,7 @@ class TestCliAndReplEndToEndVisionFlow(unittest.TestCase):
             mock.patch("sys.stdin.isatty", return_value=False),
             mock.patch.object(plato_session.PlatoSession, "try_attach_warm_endpoint", return_value=None),
             mock.patch("platodoom.repl.prompt_preboot_vision_choice") as prompt_mock,
+            mock.patch("platodoom.repl.prompt_colab_launch_mode", return_value="background"),
             mock.patch("platodoom.repl.run_interactive_repl", return_value=0),
         ):
             rc = plato_cli.main(["-m", "qwen4-35b-official"])
@@ -437,6 +442,7 @@ class TestCliAndReplEndToEndVisionFlow(unittest.TestCase):
             mock.patch.object(plato_session, "inspect_endpoint_leases", return_value={"status": "active", "owner_session_slug": "platodoom-chat-owner1"}),
             mock.patch.object(plato_session, "acquire_lease", return_value={"ok": True}),
             mock.patch("platodoom.repl.prompt_preboot_vision_choice") as prompt_mock,
+            mock.patch("platodoom.repl.prompt_colab_launch_mode", return_value="background"),
             mock.patch("platodoom.repl.run_interactive_repl", return_value=0),
         ):
             # Without --vision: attaches cleanly and inherits vision=False

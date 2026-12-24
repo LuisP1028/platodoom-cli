@@ -32,6 +32,27 @@ function normalizeEnginePreference(raw) {
   return "auto";
 }
 
+function normalizeColabLaunchMode(raw, defaultMode = "ask") {
+  if (raw === null || raw === undefined) return defaultMode;
+  const clean = String(raw).trim().toLowerCase();
+  if (!clean) return defaultMode;
+  if (clean === "ask" || clean === "prompt" || clean === "interactive") return "ask";
+  if (clean === "manual" || clean === "browser" || clean === "manual-colab" || clean === "manual_colab") {
+    return "manual";
+  }
+  if (
+    clean === "background" ||
+    clean === "headless" ||
+    clean === "selenium" ||
+    clean === "auto" ||
+    clean === "background-colab" ||
+    clean === "background_colab"
+  ) {
+    return "background";
+  }
+  throw new Error(`Invalid colab launch mode '${raw}'. Valid values: ask, manual, background.`);
+}
+
 export function resolvePlatoConfig(cliOverrides = {}, cwd = process.cwd(), env = process.env) {
   const base = {
     version: 1,
@@ -45,6 +66,7 @@ export function resolvePlatoConfig(cliOverrides = {}, cwd = process.cwd(), env =
     default_access: "confirm-writes",
     default_backend: "colab",
     colab: {
+      launch_mode: "ask",
       max_concurrent_sessions: 3,
       subscription_tier: "pro_plus",
       keepalive_interval_sec: 20,
@@ -78,7 +100,12 @@ export function resolvePlatoConfig(cliOverrides = {}, cwd = process.cwd(), env =
     try {
       const parsed = JSON.parse(readFileSync(userCfgPath, "utf8"));
       if (parsed && typeof parsed === "object") {
+        const mergedColab =
+          parsed.colab && typeof parsed.colab === "object"
+            ? { ...base.colab, ...parsed.colab }
+            : base.colab;
         Object.assign(base, parsed);
+        base.colab = mergedColab;
       }
     } catch {}
   }
@@ -96,6 +123,15 @@ export function resolvePlatoConfig(cliOverrides = {}, cwd = process.cwd(), env =
         if (Number.isInteger(proj.max_model_len) && proj.max_model_len > 0) base.max_model_len = proj.max_model_len;
         if (typeof proj.stack === "string" || proj.stack === null) base.default_stack = proj.stack;
         if (typeof proj.access === "string") base.default_access = proj.access;
+        const projLaunchMode =
+          proj.colab && typeof proj.colab === "object" && proj.colab.launch_mode !== undefined
+            ? proj.colab.launch_mode
+            : proj.colab_launch_mode !== undefined
+              ? proj.colab_launch_mode
+              : proj.launch_mode;
+        if (typeof projLaunchMode === "string" && projLaunchMode.trim()) {
+          base.colab = { ...(base.colab || {}), launch_mode: normalizeColabLaunchMode(projLaunchMode) };
+        }
       }
     } catch {}
   }
@@ -114,6 +150,10 @@ export function resolvePlatoConfig(cliOverrides = {}, cwd = process.cwd(), env =
   }
   if (env.PLATODOOM_STACK) base.default_stack = env.PLATODOOM_STACK;
   if (env.PLATODOOM_ACCESS) base.default_access = env.PLATODOOM_ACCESS;
+  const envLaunchMode = env.PLATODOOM_COLAB_LAUNCH_MODE || env.PLATODOOM_COLAB_LAUNCH;
+  if (envLaunchMode && String(envLaunchMode).trim()) {
+    base.colab = { ...(base.colab || {}), launch_mode: normalizeColabLaunchMode(envLaunchMode) };
+  }
 
   if (typeof cliOverrides.model === "string") base.default_model = cliOverrides.model;
   if (typeof cliOverrides.default_model === "string") base.default_model = cliOverrides.default_model;
@@ -126,7 +166,17 @@ export function resolvePlatoConfig(cliOverrides = {}, cwd = process.cwd(), env =
   if (Number.isInteger(cliOverrides.max_model_len) && cliOverrides.max_model_len > 0) {
     base.max_model_len = cliOverrides.max_model_len;
   }
+  const cliLaunchMode =
+    cliOverrides.colab_launch_mode ?? cliOverrides.colab_launch ?? cliOverrides.launch_mode;
+  if (typeof cliLaunchMode === "string" && cliLaunchMode.trim()) {
+    base.colab = { ...(base.colab || {}), launch_mode: normalizeColabLaunchMode(cliLaunchMode) };
+  }
   base.default_engine = normalizeEnginePreference(base.default_engine);
+  base.colab = {
+    ...(base.colab || {}),
+    launch_mode: normalizeColabLaunchMode(base.colab?.launch_mode, "ask"),
+  };
+  base.colab_launch_mode = base.colab.launch_mode;
   return base;
 }
 

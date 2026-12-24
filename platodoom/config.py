@@ -16,11 +16,37 @@ import secrets
 import tempfile
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 logger = logging.getLogger("platodoom.config")
 
 DEFAULT_GCP_PROJECT_ID: str = "986841091516"
+
+VALID_COLAB_LAUNCH_MODES: Tuple[str, ...] = ("ask", "manual", "background")
+
+
+def normalize_colab_launch_mode(
+    raw: Any,
+    *,
+    default: str = "ask",
+    allow_none: bool = False,
+) -> Optional[str]:
+    """Normalizes colab.launch_mode into {'ask', 'manual', 'background'} and fails fast on unknown values."""
+    if raw is None:
+        return None if allow_none else default
+    cleaned = str(raw).strip().lower()
+    if not cleaned:
+        return None if allow_none else default
+    if cleaned in ("ask", "prompt", "interactive"):
+        return "ask"
+    if cleaned in ("manual", "browser", "manual-colab", "manual_colab"):
+        return "manual"
+    if cleaned in ("background", "headless", "selenium", "auto", "background-colab", "background_colab"):
+        return "background"
+    raise ValueError(
+        f"Invalid colab launch mode {raw!r}. Valid values: ask, manual, background."
+    )
+
 
 DEFAULT_USER_CONFIG_SCHEMA: Dict[str, Any] = {
     "version": 1,
@@ -31,6 +57,7 @@ DEFAULT_USER_CONFIG_SCHEMA: Dict[str, Any] = {
     "default_access": "confirm-writes",
     "default_backend": "colab",
     "colab": {
+        "launch_mode": "ask",
         "max_concurrent_sessions": 3,
         "subscription_tier": "pro_plus",
         "keepalive_interval_sec": 20,
@@ -584,6 +611,9 @@ _CONFIG_KEY_ALIASES: Dict[str, str] = {
     "gcs_credentials_path": "storage.gcs_credentials_path",
     "gcs_credentials": "storage.gcs_credentials_path",
     "cache_backend": "storage.cache_backend",
+    "launch_mode": "colab.launch_mode",
+    "colab_launch_mode": "colab.launch_mode",
+    "colab_launch": "colab.launch_mode",
     "max_concurrent_sessions": "colab.max_concurrent_sessions",
     "lease_ttl_sec": "batch.lease_ttl_sec",
     "stale_lease_sec": "batch.stale_lease_sec",
@@ -614,6 +644,8 @@ def set_user_config_value(
         return current
 
     canonical_key = _CONFIG_KEY_ALIASES.get(cleaned_key, cleaned_key)
+    if canonical_key == "colab.launch_mode":
+        coerced = normalize_colab_launch_mode(coerced)
     parts = [p.strip() for p in canonical_key.split(".") if p.strip()]
     node: Dict[str, Any] = current
     for part in parts[:-1]:
@@ -637,6 +669,8 @@ def get_user_config_value(
         return cfg
     cleaned_key = str(key_path).strip()
     canonical_key = _CONFIG_KEY_ALIASES.get(cleaned_key, cleaned_key)
+    if canonical_key == "colab.launch_mode":
+        coerced = normalize_colab_launch_mode(coerced)
     parts = [p.strip() for p in canonical_key.split(".") if p.strip()]
     curr: Any = cfg
     for part in parts:
@@ -788,6 +822,18 @@ def resolve_platodoom_config(
             resolved["batch"] = _deep_merge_dicts(resolved.get("batch", {}), proj_cfg["batch"])
         if isinstance(proj_cfg.get("vision"), dict):
             resolved["vision"] = _deep_merge_dicts(resolved.get("vision", {}), proj_cfg["vision"])
+        proj_colab = proj_cfg.get("colab") if isinstance(proj_cfg.get("colab"), dict) else {}
+        proj_launch_mode = (
+            proj_colab.get("launch_mode")
+            if proj_colab.get("launch_mode") is not None
+            else (
+                proj_cfg.get("colab_launch_mode")
+                if proj_cfg.get("colab_launch_mode") is not None
+                else proj_cfg.get("launch_mode")
+            )
+        )
+        if proj_launch_mode is not None and str(proj_launch_mode).strip():
+            resolved.setdefault("colab", {})["launch_mode"] = normalize_colab_launch_mode(proj_launch_mode)
         if proj_cfg.get("_project_config_path"):
             resolved["project_config_path"] = proj_cfg["_project_config_path"]
 
@@ -863,6 +909,10 @@ def resolve_platodoom_config(
     env_max_sessions = eff_env.get("PLATODOOM_MAX_CONCURRENT_SESSIONS")
     if env_max_sessions and str(env_max_sessions).strip().isdigit():
         resolved["colab"]["max_concurrent_sessions"] = int(str(env_max_sessions).strip())
+
+    env_colab_launch = eff_env.get("PLATODOOM_COLAB_LAUNCH_MODE") or eff_env.get("PLATODOOM_COLAB_LAUNCH")
+    if env_colab_launch and str(env_colab_launch).strip():
+        resolved.setdefault("colab", {})["launch_mode"] = normalize_colab_launch_mode(env_colab_launch)
 
     vision_cfg = resolved.setdefault("vision", copy.deepcopy(DEFAULT_USER_CONFIG_SCHEMA["vision"]))
     env_vis_detail = eff_env.get("PLATODOOM_VISION_DETAIL")
@@ -978,6 +1028,8 @@ def resolve_platodoom_config(
                 resolved["default_access"] = "full-access"
             elif k in ("backend", "default_backend"):
                 resolved["default_backend"] = str(v).strip()
+            elif k in ("colab_launch_mode", "colab_launch", "launch_mode"):
+                resolved.setdefault("colab", {})["launch_mode"] = normalize_colab_launch_mode(v)
             elif k == "storage_uri":
                 resolved["storage"].update(parse_storage_uri(str(v)))
             elif k == "gcs_bucket":
@@ -1001,6 +1053,10 @@ def resolve_platodoom_config(
 
     resolved["default_gpu"] = normalize_hardware_tier(resolved.get("default_gpu"), allow_auto=True)
     resolved["default_engine"] = normalize_engine_preference(resolved.get("default_engine") or "auto")
+    resolved.setdefault("colab", {})["launch_mode"] = normalize_colab_launch_mode(
+        resolved.get("colab", {}).get("launch_mode"),
+        default="ask",
+    )
     resolved.setdefault("gguf_repo_id", None)
     resolved.setdefault("gguf_file", None)
     resolved.setdefault("max_model_len", None)
@@ -1010,6 +1066,7 @@ def resolve_platodoom_config(
     resolved["gpu"] = resolved["default_gpu"]
     resolved["engine"] = resolved["default_engine"]
     resolved["engine_preference"] = resolved["default_engine"]
+    resolved["colab_launch_mode"] = resolved["colab"]["launch_mode"]
     resolved["stack"] = resolved.get("default_stack")
     resolved["access"] = resolved["default_access"]
     resolved["backend"] = resolved["default_backend"]

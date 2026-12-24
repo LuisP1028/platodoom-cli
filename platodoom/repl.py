@@ -828,6 +828,486 @@ def prompt_preboot_vision_choice(
         output_fn("Please enter y or n (Enter for No)")
 
 
+def format_ownership_label(session: Any) -> str:
+    """Returns canonical ownership label (`Manual Colab`, `Background Colab (Headless Selenium)`, `External Endpoint`, or `Detached`)."""
+    from platodoom.session import format_endpoint_ownership_label
+
+    return format_endpoint_ownership_label(
+        getattr(session, "endpoint_url", None),
+        getattr(session, "endpoint_launch_mode", None),
+        getattr(session, "ownership_mode", None),
+    )
+
+
+def format_repl_exit_notice(session: Any) -> str:
+    """Returns honest exit notice distinguishing Manual Colab browser tabs from headless background sessions."""
+    slug = getattr(session, "session_slug", "unknown")
+    ep = str(getattr(session, "endpoint_url", "") or "").strip()
+    lm = str(getattr(session, "endpoint_launch_mode", "") or "").strip().lower()
+    om = str(getattr(session, "ownership_mode", "") or "").strip().lower()
+    if ep and (lm == "manual" or om == "manual_colab"):
+        return (
+            f"Exiting platodoom REPL. Local session lease released for '{slug}'. "
+            "Reminder: your Manual Colab browser tab is still running under your control — "
+            "disconnect it in Google Colab when finished (or use `/shutdown` next time to remotely unassign the runtime)."
+        )
+    if ep:
+        return (
+            f"Exiting platodoom REPL. Lease released; Colab GPU session '{slug}' remains warm in background."
+        )
+    return f"Exiting platodoom REPL. Session '{slug}' state saved."
+
+
+def should_prompt_colab_launch_mode(
+    *,
+    launch_mode: str,
+    is_tty: Optional[bool] = None,
+    non_interactive: bool = False,
+    as_json: bool = False,
+    dry_run: bool = False,
+    no_colab: bool = False,
+    has_explicit_endpoint: bool = False,
+    warm_attached: bool = False,
+    backend: str = "colab",
+) -> bool:
+    """Returns True iff interactive startup should prompt Manual vs. Background Colab launch mode (FS-032 §2.1)."""
+    if str(launch_mode or "ask").strip().lower() != "ask":
+        return False
+    if str(backend or "colab").strip().lower() != "colab":
+        return False
+    if warm_attached or has_explicit_endpoint or no_colab or dry_run or non_interactive or as_json:
+        return False
+    tty_ok = sys.stdin.isatty() if is_tty is None else bool(is_tty)
+    return bool(tty_ok)
+
+
+def prompt_colab_launch_mode(
+    *,
+    model_alias: str,
+    gpu_tier: str,
+    engine_preference: str = "auto",
+    input_fn: Optional[Callable[[str], str]] = None,
+    output_fn: Callable[[str], None] = print,
+) -> Optional[str]:
+    """
+    Interactive startup selector for Manual vs. Background Colab launch (FS-032 §2.2).
+    Renders in <= 100 ms with 0 network/browser/daemon side effects, warns prominently that
+    Google Colab prefers manual launches, defaults to `'manual'` on bare Enter, and returns
+    `None` on Esc (or raises `KeyboardInterrupt` / `EOFError` on Ctrl+C / Ctrl+D).
+    """
+    from platodoom.terminal_ui import RawTerminalGuard, is_interactive_tty, read_key_event
+
+    w = get_term_width()
+    inner_w = max(44, min(88, w - 4))
+    rule = BOX_HORIZONTAL * inner_w
+    eng_note = f" · engine={engine_preference}" if engine_preference and engine_preference != "auto" else ""
+
+    output_fn("")
+    output_fn(b_yellow(f"{BOX_TOP_LEFT}{rule}{BOX_TOP_RIGHT}"))
+    output_fn(
+        f"{b_yellow(BOX_VERTICAL)} {b_yellow('Warning: Google Colab prefers manual launches.')}"
+    )
+    output_fn(
+        f"{b_yellow(BOX_VERTICAL)} {dim('Manual launches in your regular browser reliably lease the GPU tier you select in Colab UI.')}"
+    )
+    output_fn(
+        f"{b_yellow(BOX_VERTICAL)} {dim('Automated background launches via headless Selenium are frequently downgraded to smaller GPUs (e.g. L4).')}"
+    )
+    output_fn(b_yellow(f"{BOX_BOTTOM_LEFT}{rule}{BOX_BOTTOM_RIGHT}"))
+    output_fn(
+        f"{bold('Colab Launch Mode')} {dim(f'(model: {model_alias} · target GPU: {gpu_tier}{eng_note})')}"
+    )
+    output_fn(f"  {b_green('[1] Manual launch (Recommended)')} — open notebook in your browser, select GPU in Colab UI, run all")
+    output_fn(f"  {cyan('[2] Background launch (Headless Selenium)')} — launch and run automatically in background")
+    output_fn(dim("  Enter = Manual (Recommended) · 1/2 or ↑/↓ + Enter · Esc / Ctrl+C to cancel"))
+
+    def _parse_choice_text(text: str, default_mode: str = "manual") -> Tuple[bool, Optional[str]]:
+        cleaned = text.strip().lower()
+        if cleaned == "":
+            return True, default_mode
+        if cleaned in ("1", "m", "manual", "manual-colab", "manual_colab"):
+            return True, "manual"
+        if cleaned in ("2", "b", "bg", "background", "headless", "selenium", "background-colab", "background_colab"):
+            return True, "background"
+        if cleaned in ("q", "quit", "cancel", "c", "\x1b"):
+            return True, None
+        return False, None
+
+    if input_fn is None and is_interactive_tty():
+        fd = sys.stdin.fileno()
+        selected = 0  # 0 => manual, 1 => background
+        typed_buf = ""
+
+        def _render_choice_line() -> None:
+            active_lbl = (
+                b_green("1 — Manual launch (Recommended)")
+                if selected == 0
+                else cyan("2 — Background launch (Headless Selenium)")
+            )
+            typed_suffix = f" {typed_buf}" if typed_buf else ""
+            sys.stdout.write(f"\r\033[2KSelect launch mode [{active_lbl}]:{typed_suffix}")
+            sys.stdout.flush()
+
+        with RawTerminalGuard(fd, enable_bracketed_paste=False, hide_cursor=False, stream=sys.stdout):
+            _render_choice_line()
+            while True:
+                ev = read_key_event(fd)
+                kind = ev.kind
+                if kind == "enter":
+                    default_m = "manual" if selected == 0 else "background"
+                    valid, parsed = _parse_choice_text(typed_buf, default_mode=default_m)
+                    sys.stdout.write("\n")
+                    sys.stdout.flush()
+                    if valid:
+                        return parsed
+                    output_fn(yellow("Please enter 1 (Manual), 2 (Background), or press Enter for Manual (Esc to cancel)."))
+                    typed_buf = ""
+                    _render_choice_line()
+                    continue
+                if kind == "up":
+                    selected = 0
+                    typed_buf = ""
+                    _render_choice_line()
+                    continue
+                if kind == "down":
+                    selected = 1
+                    typed_buf = ""
+                    _render_choice_line()
+                    continue
+                if kind == "esc":
+                    sys.stdout.write("\n")
+                    sys.stdout.flush()
+                    return None
+                if kind == "ctrl_c":
+                    sys.stdout.write("^C\n")
+                    sys.stdout.flush()
+                    raise KeyboardInterrupt()
+                if kind in ("ctrl_d", "eof"):
+                    sys.stdout.write("\n")
+                    sys.stdout.flush()
+                    raise EOFError()
+                if kind == "backspace":
+                    if typed_buf:
+                        typed_buf = typed_buf[:-1]
+                        _render_choice_line()
+                    continue
+                if kind == "char" and ev.text:
+                    typed_buf += ev.text
+                    low_buf = typed_buf.strip().lower()
+                    if low_buf in ("1", "m"):
+                        selected = 0
+                    elif low_buf in ("2", "b"):
+                        selected = 1
+                    _render_choice_line()
+                    continue
+
+    reader = input_fn or input
+    while True:
+        raw = reader("Launch mode [1=Manual (Recommended), 2=Background, Enter=Manual]: ")
+        if raw is None:
+            raise EOFError
+        if "\x03" in raw:
+            raise KeyboardInterrupt
+        if "\x04" in raw:
+            raise EOFError
+        if "\x1b" in raw:
+            return None
+        valid, parsed = _parse_choice_text(raw, default_mode="manual")
+        if valid:
+            return parsed
+        output_fn("Please enter 1 (Manual), 2 (Background), or press Enter for Manual (q/Esc to cancel).")
+
+
+def _summarize_drive_fallback_reason(drive_error: Optional[str]) -> str:
+    txt = str(drive_error or "").strip()
+    if not txt:
+        return "Google Drive OAuth not configured"
+    low = txt.lower()
+    if "invalid_grant" in low:
+        return "OAuth token expired or revoked (invalid_grant)"
+    if "filenotfounderror" in low or "missing at" in low:
+        return "OAuth token file not found"
+    if "timeout" in low or "timed out" in low or "budget" in low:
+        return "Drive upload timed out"
+    if len(txt) > 120:
+        return txt[:117] + "..."
+    return txt
+
+
+def run_manual_colab_launch_flow(
+    session: Any,
+    *,
+    input_fn: Optional[Callable[[str], str]] = None,
+    output_fn: Callable[[str], None] = print,
+    line_editor: Optional[Any] = None,
+    gcs_poll_interval_sec: float = 3.0,
+) -> Dict[str, Any]:
+    """
+    Executes FS-032 Part 1 States 1 -> 2 -> 3 for Manual Colab Launch:
+    - State 1: Synthesizes & atomically writes local `0o600` `.ipynb` (`<= 2.0 s`) + bounded (`<= 10.0 s`)
+      Google Drive sync with clean non-fatal fallback on missing/expired/`invalid_grant` OAuth.
+    - State 2: Waits with ZERO hardcoded wall-clock timeout (FS-029) accepting pasted HTTPS tunnel URLs
+      (with automatic session bearer-token pairing) + optional non-blocking GCS auto-discovery via POSIX pipe.
+    - State 3: Verifies live `/health` + `/v1/models` (failing fast on HTTP 401/403 or malformed URLs so user
+      can re-paste or cancel cleanly with Esc/Ctrl+C leaving status Offline and 0 background processes).
+    """
+    from platodoom.terminal_ui import (
+        EscapeCancelError,
+        InteractiveLineEditor,
+        is_interactive_tty,
+    )
+    from scripts.provision_colab_serving import (
+        fetch_gcs_published_endpoint,
+        prepare_manual_colab_notebook,
+    )
+
+    prep = prepare_manual_colab_notebook(
+        repo_dir=getattr(session, "workspace_dir", Path.cwd()),
+        session_slug=getattr(session, "session_slug", None),
+        model_alias=getattr(session, "active_model", None),
+        bearer_token=getattr(session, "bearer_token", None),
+        gpu_override=(
+            getattr(session, "gpu_tier", None)
+            if bool(getattr(session, "_explicit_gpu_requested", False))
+            else None
+        ),
+        stack_preset=getattr(session, "stack_preset", None),
+        enable_vision=getattr(session, "enable_vision", None),
+        engine_preference=getattr(session, "engine_preference", "auto"),
+        gguf_repo_id=getattr(session, "gguf_repo_id", None),
+        gguf_file=getattr(session, "gguf_file", None),
+        max_model_len=getattr(session, "explicit_max_model_len", None),
+        attempt_drive_sync=True,
+        drive_timeout_budget_sec=10.0,
+    )
+    session.bearer_token = prep["bearer_token"]
+    session._prepared_manual_notebook = prep
+
+    local_nb = str(prep["local_notebook_path"])
+    colab_url = prep.get("colab_url")
+    drive_synced = bool(prep.get("drive_synced") and colab_url)
+    gcs_enabled = bool(prep.get("gcs_discovery_enabled"))
+    gcs_bucket = prep.get("gcs_bucket")
+
+    w = get_term_width()
+    inner_w = max(48, min(88, w - 4))
+    rule = BOX_HORIZONTAL * inner_w
+
+    model_summary_str = (
+        f"Model: {prep['model_alias']} · Target GPU: {prep['gpu_tier']} · Engine: {prep['engine_preference']}"
+    )
+    output_fn("")
+    output_fn(b_cyan(f"{BOX_TOP_LEFT}{rule}{BOX_TOP_RIGHT}"))
+    output_fn(f"{b_cyan(BOX_VERTICAL)} {bold('Manual Colab Launch — Ready-to-Run Notebook')}")
+    output_fn(f"{b_cyan(BOX_VERTICAL)} {dim(model_summary_str)}")
+    if drive_synced:
+        output_fn(f"{b_cyan(BOX_VERTICAL)} {b_green('Open in Google Colab:')} {colab_url}")
+        output_fn(f"{b_cyan(BOX_VERTICAL)} {dim(f'Local notebook backup (0600): {local_nb}')}")
+    else:
+        short_reason = _summarize_drive_fallback_reason(prep.get("drive_error"))
+        output_fn(
+            f"{b_cyan(BOX_VERTICAL)} {yellow(f'Note: Google Drive sync unavailable ({short_reason}) — using local notebook file.')}"
+        )
+        output_fn(f"{b_cyan(BOX_VERTICAL)} {b_green('Local notebook (0600):')} {local_nb}")
+    output_fn(b_cyan(f"{BOX_BOTTOM_LEFT}{rule}{BOX_BOTTOM_RIGHT}"))
+
+    output_fn(bold("Next steps in your regular browser:"))
+    if drive_synced:
+        output_fn(f"  1. Open the Colab link above (or upload {local_nb} at https://colab.research.google.com/).")
+    else:
+        output_fn(f"  1. Open https://colab.research.google.com/ and upload: {local_nb}")
+    output_fn(f"  2. Select Runtime → Change runtime type → pick your GPU (recommended: {prep['gpu_tier']}).")
+    output_fn("  3. Click Runtime → Run all and wait for Cell 5 to display the public https:// tunnel URL.")
+    output_fn("  4. Paste the public https:// tunnel URL below (your session bearer token is paired automatically).")
+    if gcs_enabled and gcs_bucket:
+        output_fn(
+            dim(f"  Auto-discovery active: watching gs://{gcs_bucket} for session '{prep['session_slug']}' (or paste anytime).")
+        )
+    output_fn(dim("  Waiting with no timeout. Press Esc or Ctrl+C at any time to cancel cleanly.\n"))
+
+    use_raw_editor = bool(input_fn is None and is_interactive_tty())
+    eff_editor = line_editor if line_editor is not None else (InteractiveLineEditor() if use_raw_editor else None)
+    reader = input_fn or input
+
+    stop_event = threading.Event()
+    wake_r: Optional[int] = None
+    wake_w: Optional[int] = None
+    discovered_lock = threading.Lock()
+    discovered_box: Dict[str, Optional[str]] = {"url": None}
+    tried_auto_urls: set[str] = set()
+    poller_thread: Optional[threading.Thread] = None
+
+    if gcs_enabled and use_raw_editor:
+        try:
+            wake_r, wake_w = os.pipe()
+            proj_root = getattr(session, "project_root", None) or getattr(session, "workspace_dir", Path.cwd())
+            sess_slug = getattr(session, "session_slug", None)
+            poll_sec = max(0.5, float(gcs_poll_interval_sec))
+
+            def _gcs_poll_worker() -> None:
+                while not stop_event.is_set():
+                    try:
+                        rec = fetch_gcs_published_endpoint(
+                            proj_root,
+                            include_global=False,
+                            session_slug=sess_slug,
+                        )
+                        cand_ep = str(rec.get("endpoint_url") or "").strip() if isinstance(rec, dict) else ""
+                        if cand_ep:
+                            with discovered_lock:
+                                if cand_ep not in tried_auto_urls and discovered_box["url"] is None:
+                                    discovered_box["url"] = cand_ep
+                                    if wake_w is not None:
+                                        try:
+                                            os.write(wake_w, b"1")
+                                        except OSError:
+                                            pass
+                    except Exception:
+                        pass
+                    stop_event.wait(poll_sec)
+
+            poller_thread = threading.Thread(
+                target=_gcs_poll_worker,
+                name="platodoom-manual-gcs-discovery",
+                daemon=True,
+            )
+            poller_thread.start()
+        except Exception:
+            if wake_r is not None:
+                try:
+                    os.close(wake_r)
+                except OSError:
+                    pass
+                wake_r = None
+            if wake_w is not None:
+                try:
+                    os.close(wake_w)
+                except OSError:
+                    pass
+                wake_w = None
+
+    def _pop_discovered_url() -> Optional[str]:
+        with discovered_lock:
+            val = discovered_box["url"]
+            discovered_box["url"] = None
+            return val
+
+    def _mark_cancelled(reason: str) -> Dict[str, Any]:
+        session.endpoint_url = None
+        session.endpoint_launch_mode = None
+        session.ownership_mode = None
+        session.gpu_role = None
+        session.owner_session_slug = None
+        session.owned_daemon_pid = None
+        session.adopted_daemon_pid = None
+        session.daemon_pid = None
+        if callable(getattr(session, "save_state", None)):
+            try:
+                session.save_state()
+            except Exception:
+                pass
+        prefix = "\n" if reason == "ctrl_c" else ""
+        output_fn(dim(f"{prefix}Manual Colab launch cancelled (0 browser or daemon processes spawned)."))
+        return {
+            "ok": False,
+            "connected": False,
+            "cancelled": True,
+            "cancel_reason": reason,
+            "status": "Offline",
+            "local_notebook_path": local_nb,
+            "colab_url": colab_url,
+            "drive_synced": drive_synced,
+        }
+
+    prompt_label = f"{b_cyan('Colab tunnel URL')} {dim('(paste https://... or Esc/Ctrl+C to cancel)')}: "
+    try:
+        while True:
+            discovery_source = "manual_paste"
+            try:
+                if eff_editor is not None:
+                    wakeup_hit = {"used": False}
+
+                    def _on_wakeup() -> Optional[str]:
+                        found = _pop_discovered_url()
+                        if found:
+                            wakeup_hit["used"] = True
+                            return found
+                        return None
+
+                    raw_input = eff_editor.readline(
+                        prompt_label,
+                        save_history=False,
+                        cancel_on_esc=True,
+                        wakeup_fd=wake_r,
+                        on_wakeup=_on_wakeup,
+                    )
+                    if wakeup_hit["used"]:
+                        discovery_source = "gcs_auto_discovery"
+                        tried_auto_urls.add(raw_input.strip())
+                        output_fn(cyan(f"[auto-discovery] Detected published Colab endpoint: {raw_input.strip()}"))
+                else:
+                    raw_input = reader("Colab tunnel URL (paste https://... or Esc/Ctrl+C to cancel): ")
+                    if raw_input is None:
+                        raise EOFError
+                    if "\x03" in raw_input:
+                        raise KeyboardInterrupt
+                    if "\x04" in raw_input:
+                        raise EOFError
+                    if "\x1b" in raw_input or raw_input.strip().lower() in ("q", "quit", "cancel"):
+                        raise EscapeCancelError()
+            except (EscapeCancelError, EOFError):
+                return _mark_cancelled("esc")
+            except KeyboardInterrupt:
+                return _mark_cancelled("ctrl_c")
+
+            cleaned_input = str(raw_input or "").strip()
+            if not cleaned_input:
+                output_fn(dim("Paste the public https:// tunnel URL from Colab Cell 5 (or press Esc / Ctrl+C to cancel)."))
+                continue
+
+            output_fn(dim("Verifying live endpoint (/health + /v1/models)..."))
+            conn_res = session.connect_manual_endpoint(
+                cleaned_input,
+                discovery_source=discovery_source,
+            )
+            if conn_res.get("ok"):
+                eng_txt = f" · {conn_res['active_engine']}" if conn_res.get("active_engine") else ""
+                place_txt = f" ({conn_res['memory_placement']})" if conn_res.get("memory_placement") else ""
+                ctx_val = conn_res.get("active_context_length")
+                ctx_txt = f" · ctx={int(ctx_val):,}" if isinstance(ctx_val, int) and ctx_val > 0 else ""
+                output_fn(
+                    b_green(
+                        f"{GLYPH_CHECK} Online (Manual Colab) · {conn_res['active_model']} · "
+                        f"{conn_res['gpu_tier']}{eng_txt}{place_txt}{ctx_txt}"
+                    )
+                )
+                return {
+                    **conn_res,
+                    "cancelled": False,
+                    "local_notebook_path": local_nb,
+                    "colab_url": colab_url,
+                    "drive_synced": drive_synced,
+                }
+
+            output_fn(red(f"{GLYPH_CROSS} {conn_res.get('error') or 'Endpoint verification failed.'}"))
+            output_fn(
+                dim(
+                    "Paste a corrected URL (or `<url> --token <token>` if overriding the bearer token), "
+                    "or press Esc / Ctrl+C to cancel."
+                )
+            )
+    finally:
+        stop_event.set()
+        if poller_thread is not None and poller_thread.is_alive():
+            poller_thread.join(timeout=0.5)
+        for fd_to_close in (wake_r, wake_w):
+            if fd_to_close is not None:
+                try:
+                    os.close(fd_to_close)
+                except OSError:
+                    pass
+
+
 def prompt_startup_model_and_access(
     config: Optional[Dict[str, Any]] = None,
     input_fn: Callable[[str], str] = input,
@@ -1111,6 +1591,13 @@ def render_session_banner(session: Any) -> str:
         vis_on = bool(warm_v) if warm_v is not None else bool(req_v)
     vis_tier = str(getattr(session, "vision_detail_tier", "medium") or "medium")
     vision_display = b_green(f"Vision: ON ({vis_tier})") if vis_on else dim("Vision: OFF (text-only)")
+    ownership_lbl = format_ownership_label(session)
+    if ownership_lbl == "Manual Colab":
+        launch_display = b_green(ownership_lbl)
+    elif ownership_lbl == "Detached":
+        launch_display = dim(ownership_lbl)
+    else:
+        launch_display = cyan(ownership_lbl)
 
     card: List[str] = [
         top_line,
@@ -1119,6 +1606,7 @@ def render_session_banner(session: Any) -> str:
         _field("Model:     ", model_line),
         _field("GPU Tier:  ", yellow(gpu_spec)),
         _field("Engine:    ", cyan(engine_display)),
+        _field("Launch:    ", launch_display),
         _field("Vision:    ", vision_display),
         _field("GPU Role:  ", role_display),
         _field("Endpoint:  ", dim(ep_display)),
@@ -1484,7 +1972,15 @@ def render_compact_top_left_welcome(session: Any) -> str:
     bar = cyan(BOX_VERTICAL)
     mode_label = _format_mode_badge_spec(wf_mode, acc_mode)["compact_mode_label"]
     role_badge = ""
+    launch_badge = ""
     if getattr(session, "endpoint_url", None):
+        own_lbl = format_ownership_label(session)
+        if own_lbl == "Manual Colab":
+            launch_badge = f" · {b_green('Manual Colab')}"
+        elif own_lbl == "External Endpoint":
+            launch_badge = f" · {dim('External Endpoint')}"
+        else:
+            launch_badge = f" · {dim('Background Colab')}"
         g_role = getattr(session, "gpu_role", None)
         o_slug = getattr(session, "owner_session_slug", None)
         b_cnt = 0
@@ -1513,11 +2009,11 @@ def render_compact_top_left_welcome(session: Any) -> str:
         vision_badge = f" · {dim('Vision: OFF (text-only)')}"
     return "\n".join(
         [
-            f"{b_cyan('platodoom v1.6.1')} {dim(f'· {model} ({gpu_display})')}{engine_badge}{role_badge}{vision_badge}",
+            f"{b_cyan('platodoom v1.6.1')} {dim(f'· {model} ({gpu_display})')}{engine_badge}{launch_badge}{role_badge}{vision_badge}",
             dim(ws_display),
             "",
             f"{bar} {mode_label} {bold('is the active agent mode')}",
-            f"{bar} {dim('Use /model, /vision, /attach, /auth, /plan, /build, /afk, /films, or /help · Ctrl+C or /exit to quit')}",
+            f"{bar} {dim('Use /model, /connect, /vision, /attach, /auth, /plan, /build, /afk, /films, or /help · Ctrl+C or /exit to quit')}",
         ]
     )
 
@@ -2195,6 +2691,24 @@ def run_interactive_repl(
                 force_switch=bool(getattr(session, "_force_switch", False)),
             )
 
+        # Bind interactive Manual vs. Background Colab launch handlers onto the live session
+        prev_prompt_handler = getattr(session, "_launch_mode_prompt_handler", None)
+        prev_manual_handler = getattr(session, "_manual_launch_handler", None)
+        if interactive_tty or input_fn is not None:
+            session._launch_mode_prompt_handler = lambda: prompt_colab_launch_mode(
+                model_alias=getattr(session, "active_model", "qwen3.8-27b"),
+                gpu_tier=getattr(session, "gpu_tier", "T4"),
+                engine_preference=getattr(session, "engine_preference", "auto"),
+                input_fn=input_fn,
+                output_fn=output_fn,
+            )
+            session._manual_launch_handler = lambda: run_manual_colab_launch_flow(
+                session,
+                input_fn=input_fn,
+                output_fn=output_fn,
+                line_editor=line_editor,
+            )
+
         # Render compact top-left agy-style header beneath the logo and "Welcome!"
         output_fn(render_compact_top_left_welcome(session))
         if callable(getattr(session, "drain_lifecycle_notices", None)):
@@ -2202,9 +2716,42 @@ def run_interactive_repl(
                 output_fn(dim(notice))
 
         if auto_provision_on_start and not getattr(session, "endpoint_url", None):
-            output_fn(format_provisioning_stage_banner(0, None, session.active_model, session.gpu_tier))
-            session.ensure_endpoint(auto_provision=True, headless_launch=True)
-            output_fn(format_provisioning_stage_banner(6, None, session.active_model, session.gpu_tier))
+            cur_lm = str(getattr(session, "colab_launch_mode", "ask") or "ask").strip().lower()
+            if cur_lm == "ask" and (interactive_tty or input_fn is not None):
+                try:
+                    picked_lm = prompt_colab_launch_mode(
+                        model_alias=session.active_model,
+                        gpu_tier=session.gpu_tier,
+                        engine_preference=getattr(session, "engine_preference", "auto"),
+                        input_fn=input_fn,
+                        output_fn=output_fn,
+                    )
+                except KeyboardInterrupt:
+                    emit_terminal_goodbye(output_fn=output_fn, force=True)
+                    return 130
+                except EOFError:
+                    emit_terminal_goodbye(output_fn=output_fn, force=True)
+                    return 0
+                if not picked_lm:
+                    output_fn(dim("Colab launch cancelled (0 browser or daemon processes spawned)."))
+                    emit_terminal_goodbye(output_fn=output_fn, force=True)
+                    return 0
+                session.colab_launch_mode = picked_lm
+                cur_lm = picked_lm
+            if cur_lm == "manual":
+                handoff_start = run_manual_colab_launch_flow(
+                    session,
+                    input_fn=input_fn,
+                    output_fn=output_fn,
+                    line_editor=line_editor,
+                )
+                if handoff_start.get("cancelled"):
+                    emit_terminal_goodbye(output_fn=output_fn, force=True)
+                    return 130 if handoff_start.get("cancel_reason") == "ctrl_c" else 0
+            else:
+                output_fn(format_provisioning_stage_banner(0, None, session.active_model, session.gpu_tier))
+                session.ensure_endpoint(auto_provision=True, headless_launch=True)
+                output_fn(format_provisioning_stage_banner(6, None, session.active_model, session.gpu_tier))
 
         # Live streaming state trackers for the active turn
         stream_state: Dict[str, Any] = {
@@ -2339,7 +2886,7 @@ def run_interactive_repl(
                 if line is not None and "\x04" in line:
                     raise EOFError
             except (EOFError, KeyboardInterrupt):
-                output_fn(f"\nExiting platodoom REPL. Session '{session.session_slug}' state saved.")
+                output_fn(f"\n{format_repl_exit_notice(session)}")
                 if callable(getattr(session, "close_omp_rpc_session", None)):
                     session.close_omp_rpc_session()
                 if callable(getattr(session, "release_lease", None)):
@@ -2406,7 +2953,7 @@ def run_interactive_repl(
                                 raise EOFError
                             chosen_arg = (raw_pick or "").strip().strip("[]")
                         except (EOFError, KeyboardInterrupt):
-                            output_fn(f"\nExiting platodoom REPL. Session '{session.session_slug}' state saved.")
+                            output_fn(f"\n{format_repl_exit_notice(session)}")
                             if callable(getattr(session, "release_lease", None)):
                                 session.release_lease()
                             session.save_state()
@@ -2515,6 +3062,25 @@ def run_interactive_repl(
                     except Exception as exc:
                         output_fn(red(f"Error: {exc}"))
                     continue
+                elif cmd_root == "/connect":
+                    if not cmd_arg:
+                        run_manual_colab_launch_flow(
+                            session,
+                            input_fn=input_fn,
+                            output_fn=output_fn,
+                            line_editor=line_editor,
+                        )
+                    else:
+                        try:
+                            slash_res = session.handle_slash_command(stripped)
+                            if slash_res.get("output"):
+                                if slash_res.get("ok"):
+                                    output_fn(b_green(str(slash_res["output"])))
+                                else:
+                                    output_fn(red(str(slash_res["output"])))
+                        except Exception as exc:
+                            output_fn(red(f"Error: {exc}"))
+                    continue
                 elif cmd_root == "/auth":
                     from platodoom.onboarding import (
                         format_auth_status,
@@ -2566,7 +3132,7 @@ def run_interactive_repl(
                         except Exception:
                             pass
                     except (EOFError, KeyboardInterrupt):
-                        output_fn(f"\nExiting platodoom REPL. Session '{session.session_slug}' state saved.")
+                        output_fn(f"\n{format_repl_exit_notice(session)}")
                         if callable(getattr(session, "release_lease", None)):
                             session.release_lease()
                         session.save_state()
@@ -3062,7 +3628,7 @@ def run_interactive_repl(
 
         return 0
     except KeyboardInterrupt:
-        output_fn(f"\nExiting platodoom REPL. Session '{getattr(session, 'session_slug', 'unknown')}' state saved.")
+        output_fn(f"\n{format_repl_exit_notice(session)}")
         try:
             if callable(getattr(session, "close_omp_rpc_session", None)):
                 session.close_omp_rpc_session()
@@ -3080,6 +3646,13 @@ def run_interactive_repl(
             pass
         return 130
     finally:
+        try:
+            if "prev_prompt_handler" in locals():
+                session._launch_mode_prompt_handler = prev_prompt_handler
+            if "prev_manual_handler" in locals():
+                session._manual_launch_handler = prev_manual_handler
+        except Exception:
+            pass
         try:
             if callable(getattr(session, "close_omp_rpc_session", None)):
                 session.close_omp_rpc_session()

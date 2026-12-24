@@ -217,6 +217,9 @@ GCS_BUCKET_NAME = _resolve_configured_gcs_bucket_and_project()[0] or ""
 GCS_ENDPOINT_BLOB = "endpoints/colab_qwen_endpoint.json"
 MCP_COLAB_TOKEN_PATH = Path.home() / ".mcp-colab" / "token.json"
 MCP_COLAB_CREDS_PATH = Path.home() / ".mcp-colab" / "credentials.json"
+_GOOGLE_OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
+_GOOGLE_DRIVE_FILES_URL = "https://www.googleapis.com/drive/v3/files"
+_GOOGLE_DRIVE_UPLOAD_BASE_URL = "https://www.googleapis.com/upload/drive/v3/files"
 SERVE_NOTEBOOK_PATH = REPO_ROOT / "notebooks" / "serve_sandcastle_vllm.ipynb"
 
 # JavaScript snippets for headless Colab notebook control & activity-based monitoring (FR-1, FR-2, FR-7.2)
@@ -1332,21 +1335,67 @@ def is_directory_daemon_alive(
             pass
 
 
+def is_manual_launch_record(
+    record: Optional[Mapping[str, Any]],
+    lease_info: Optional[Mapping[str, Any]] = None,
+) -> bool:
+    """Returns True iff `record` or its active lease explicitly marks Manual Colab ownership."""
+    if isinstance(record, Mapping):
+        if record.get("unattended") is True or record.get("orphaned") is True:
+            return False
+        lm = str(
+            record.get("launch_mode") or record.get("endpoint_launch_mode") or ""
+        ).strip().lower()
+        om = str(record.get("ownership_mode") or "").strip().lower()
+        if lm == "manual" or om == "manual_colab" or record.get("manual_launch") is True:
+            if isinstance(lease_info, Mapping) and str(lease_info.get("status") or "").strip().lower() == "offline":
+                return False
+            return True
+    if isinstance(lease_info, Mapping):
+        if str(lease_info.get("status") or "").strip().lower() != "offline":
+            lease_lm = str(lease_info.get("launch_mode") or "").strip().lower()
+            if lease_lm == "manual":
+                return True
+    return False
+
+
 def is_endpoint_daemon_verified(
     record: Optional[Dict[str, Any]],
     repo_dir: Optional[Path | str] = None,
     session_slug: Optional[str] = None,
+    *,
+    env: Optional[Mapping[str, str]] = None,
 ) -> bool:
     """
-    Enforces FR-7.1 (No Unattended Tunnel Adoption):
-    Returns True ONLY when the endpoint record is backed by a verified, live local Keep-Alive Daemon PID
-    (or active directory/session lock). Orphaned/unattended tunnels with dead or missing daemon_pid return False.
+    Enforces FR-7.1 (No Unattended Tunnel Adoption) with FS-032 Manual Colab exemption:
+    - Rejects explicitly unattended/orphaned records unconditionally.
+    - Accepts verified Manual Colab endpoints (explicitly marked `launch_mode="manual"` /
+      `ownership_mode="manual_colab"` / `manual_launch=True` or backed by an active manual lease)
+      without requiring a local Selenium Keep-Alive Daemon PID.
+    - For background/unmarked endpoints, requires a verified live local Keep-Alive Daemon PID
+      (or active directory/session lock or live borrower owner lease).
     """
+    if isinstance(record, dict) and (record.get("unattended") is True or record.get("orphaned") is True):
+        return False
+
+    lease_info: Optional[Dict[str, Any]] = None
+    if isinstance(record, dict):
+        ep_url_for_lease = str(record.get("endpoint_url") or "").strip()
+        if ep_url_for_lease:
+            try:
+                lease_info = inspect_endpoint_leases(
+                    ep_url_for_lease,
+                    viewer_session_slug=session_slug,
+                    env=env,
+                )
+            except Exception:
+                lease_info = None
+        if is_manual_launch_record(record, lease_info):
+            return True
+
     if is_directory_daemon_alive(repo_dir, session_slug=session_slug):
         return True
     if not isinstance(record, dict):
-        return False
-    if record.get("unattended") is True or record.get("orphaned") is True:
         return False
     for pid_key in ("owned_daemon_pid", "daemon_pid"):
         raw_pid = record.get(pid_key)
@@ -1356,17 +1405,12 @@ def is_endpoint_daemon_verified(
         adopted_pid = record.get("adopted_daemon_pid")
         if isinstance(adopted_pid, int) and is_pid_alive(adopted_pid):
             return True
-        ep_url = str(record.get("endpoint_url") or "").strip()
-        if ep_url:
-            try:
-                lease_info = inspect_endpoint_leases(ep_url, viewer_session_slug=session_slug)
-                owner_dpid = lease_info.get("owner_daemon_pid")
-                if isinstance(owner_dpid, int) and is_pid_alive(owner_dpid):
-                    return True
-                if lease_info.get("owner_alive"):
-                    return True
-            except Exception:
-                pass
+        if isinstance(lease_info, dict):
+            owner_dpid = lease_info.get("owner_daemon_pid")
+            if isinstance(owner_dpid, int) and is_pid_alive(owner_dpid):
+                return True
+            if lease_info.get("owner_alive"):
+                return True
     return False
 
 
@@ -1988,7 +2032,11 @@ def get_last_drive_sync_error() -> Optional[str]:
     return LAST_DRIVE_SYNC_ERROR or LAST_DRIVE_AUTH_ERROR
 
 
-def _get_valid_drive_access_token(raise_on_error: bool = False) -> Optional[str]:
+def _get_valid_drive_access_token(
+    raise_on_error: bool = False,
+    *,
+    timeout_sec: float = 10.0,
+) -> Optional[str]:
     """Reads and refreshes Google OAuth token from ~/.mcp-colab/token.json atomically if available."""
     global LAST_DRIVE_AUTH_ERROR
     if not MCP_COLAB_TOKEN_PATH.is_file():
@@ -2017,12 +2065,12 @@ def _get_valid_drive_access_token(raise_on_error: bool = False) -> Optional[str]
                 }
             ).encode("utf-8")
             req = urllib.request.Request(
-                "https://oauth2.googleapis.com/token",
+                _GOOGLE_OAUTH_TOKEN_URL,
                 data=form,
                 headers={"Content-Type": "application/x-www-form-urlencoded"},
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=10) as resp:
+            with urllib.request.urlopen(req, timeout=max(0.2, float(timeout_sec))) as resp:
                 refreshed = json.loads(resp.read().decode("utf-8"))
                 if refreshed.get("access_token"):
                     tok_data["token"] = refreshed["access_token"]
@@ -2044,7 +2092,7 @@ def _get_valid_drive_access_token(raise_on_error: bool = False) -> Optional[str]
         except Exception:
             err_body = str(http_err)
         LAST_DRIVE_AUTH_ERROR = (
-            f"HTTPError {http_err.code} refreshing Google OAuth token from https://oauth2.googleapis.com/token: {err_body[:300]}"
+            f"HTTPError {http_err.code} refreshing Google OAuth token from {_GOOGLE_OAUTH_TOKEN_URL}: {err_body[:300]}"
         )
         if raise_on_error:
             raise RuntimeError(LAST_DRIVE_AUTH_ERROR) from http_err
@@ -3996,6 +4044,12 @@ def _build_headless_drive_notebook_bytes(
         effective_ngrok_token = _resolve_local_ngrok_authtoken()
         if effective_ngrok_token:
             extra_env_lines += f"_sc_os.environ['NGROK_AUTHTOKEN'] = {json.dumps(effective_ngrok_token)}\n"
+    if include_local_secrets:
+        _gcs_bucket_cfg, _gcs_project_cfg = _resolve_configured_gcs_bucket_and_project(project_root)
+        if _gcs_bucket_cfg:
+            extra_env_lines += f"_sc_os.environ['PLATODOOM_GCS_BUCKET'] = {json.dumps(_gcs_bucket_cfg)}\n"
+            if _gcs_project_cfg:
+                extra_env_lines += f"_sc_os.environ['PLATODOOM_GCS_PROJECT'] = {json.dumps(_gcs_project_cfg)}\n"
 
     env_bootstrap = (
         f"import os as _sc_os\n"
@@ -4082,9 +4136,27 @@ def sync_serve_notebook_to_google_drive(
     gguf_repo_id: Optional[str] = None,
     gguf_file: Optional[str] = None,
     max_model_len: Optional[int] = None,
+    timeout_budget_sec: Optional[float] = None,
+    prebuilt_notebook_bytes: Optional[bytes] = None,
 ) -> Optional[str]:
     """Uploads or updates `serve_sandcastle_vllm_<dir_slug>.ipynb` or `serve_platodoom_<session_slug>.ipynb` on Google Drive."""
     global LAST_DRIVE_SYNC_ERROR
+    deadline: Optional[float] = (
+        time.monotonic() + max(0.5, float(timeout_budget_sec))
+        if timeout_budget_sec is not None
+        else None
+    )
+
+    def _remaining_timeout(default_sec: float) -> float:
+        if deadline is None:
+            return default_sec
+        rem = deadline - time.monotonic()
+        if rem <= 0.05:
+            raise TimeoutError(
+                f"Google Drive sync exceeded bounded budget ({float(timeout_budget_sec):.1f}s)"
+            )
+        return min(default_sec, rem)
+
     notebook_path = SERVE_NOTEBOOK_PATH
     resolved_profile: Optional[Dict[str, Any]] = None
     effective_gpu = str(gpu_override or gpu_tier or "").strip() or None
@@ -4127,13 +4199,25 @@ def sync_serve_notebook_to_google_drive(
         resolved_profile["colab_gpu_type"] = "A100" if effective_gpu == "A100-80GB" else effective_gpu
         resolved_profile["override_mode"] = effective_gpu
 
-    if not notebook_path.is_file():
+    if prebuilt_notebook_bytes is None and not notebook_path.is_file():
         LAST_DRIVE_SYNC_ERROR = f"FileNotFoundError: Colab serving notebook template missing at {notebook_path}"
         if raise_on_error:
             raise FileNotFoundError(LAST_DRIVE_SYNC_ERROR)
         return None
 
-    access_token = _get_valid_drive_access_token(raise_on_error=True) if raise_on_error else _get_valid_drive_access_token()
+    try:
+        tok_timeout = _remaining_timeout(10.0)
+    except TimeoutError as exc:
+        LAST_DRIVE_SYNC_ERROR = str(exc)
+        if raise_on_error:
+            raise RuntimeError(LAST_DRIVE_SYNC_ERROR) from exc
+        return None
+
+    access_token = (
+        _get_valid_drive_access_token(raise_on_error=True, timeout_sec=tok_timeout)
+        if raise_on_error
+        else _get_valid_drive_access_token(timeout_sec=tok_timeout)
+    )
     if not access_token:
         LAST_DRIVE_SYNC_ERROR = LAST_DRIVE_AUTH_ERROR or f"PermissionError: Unable to obtain valid Google Drive OAuth token from {MCP_COLAB_TOKEN_PATH}"
         if raise_on_error:
@@ -4148,44 +4232,47 @@ def sync_serve_notebook_to_google_drive(
         else f"serve_sandcastle_vllm_{dir_slug}.ipynb"
     )
     headers = {"Authorization": f"Bearer {access_token}"}
-    nb_bytes = _build_headless_drive_notebook_bytes(
-        gpu_profile=resolved_profile,
-        repo_dir=project_root,
-        notebook_path=notebook_path,
-        session_slug=session_slug,
-        model_alias=model_alias,
-        bearer_token=bearer_token,
-        gpu_override=effective_gpu,
-        stack_preset=stack_preset,
-        stack_models=stack_models,
-        agent_counts=agent_counts,
-        model_allocations=model_allocations,
-        enable_vision=enable_vision,
-        engine_preference=engine_preference,
-        gguf_repo_id=gguf_repo_id,
-        gguf_file=gguf_file,
-        max_model_len=max_model_len,
-    )
+    if prebuilt_notebook_bytes is not None:
+        nb_bytes = bytes(prebuilt_notebook_bytes)
+    else:
+        nb_bytes = _build_headless_drive_notebook_bytes(
+            gpu_profile=resolved_profile,
+            repo_dir=project_root,
+            notebook_path=notebook_path,
+            session_slug=session_slug,
+            model_alias=model_alias,
+            bearer_token=bearer_token,
+            gpu_override=effective_gpu,
+            stack_preset=stack_preset,
+            stack_models=stack_models,
+            agent_counts=agent_counts,
+            model_allocations=model_allocations,
+            enable_vision=enable_vision,
+            engine_preference=engine_preference,
+            gguf_repo_id=gguf_repo_id,
+            gguf_file=gguf_file,
+            max_model_len=max_model_len,
+        )
 
     try:
         q = urllib.parse.quote(f"name = '{target_name}' and trashed = false")
-        search_url = f"https://www.googleapis.com/drive/v3/files?q={q}&fields=files(id,name)&pageSize=5"
+        search_url = f"{_GOOGLE_DRIVE_FILES_URL}?q={q}&fields=files(id,name)&pageSize=5"
         req = urllib.request.Request(search_url, headers=headers, method="GET")
         existing_id: Optional[str] = None
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=_remaining_timeout(10.0)) as resp:
             files = json.loads(resp.read().decode("utf-8")).get("files", [])
             if files:
                 existing_id = str(files[0]["id"])
 
         if existing_id:
-            upload_url = f"https://www.googleapis.com/upload/drive/v3/files/{existing_id}?uploadType=media"
+            upload_url = f"{_GOOGLE_DRIVE_UPLOAD_BASE_URL}/{existing_id}?uploadType=media"
             up_req = urllib.request.Request(
                 upload_url,
                 data=nb_bytes,
                 headers={**headers, "Content-Type": "application/ipynb+json"},
                 method="PATCH",
             )
-            with urllib.request.urlopen(up_req, timeout=20) as resp:
+            with urllib.request.urlopen(up_req, timeout=_remaining_timeout(20.0)) as resp:
                 _ = resp.read()
             LAST_DRIVE_SYNC_ERROR = None
             return f"https://colab.research.google.com/drive/{existing_id}"
@@ -4204,7 +4291,7 @@ def sync_serve_notebook_to_google_drive(
                 + nb_bytes
                 + f"\r\n--{boundary}--\r\n".encode("utf-8")
             )
-            create_url = "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id"
+            create_url = f"{_GOOGLE_DRIVE_UPLOAD_BASE_URL}?uploadType=multipart&fields=id"
             cr_req = urllib.request.Request(
                 create_url,
                 data=body,
@@ -4214,7 +4301,7 @@ def sync_serve_notebook_to_google_drive(
                 },
                 method="POST",
             )
-            with urllib.request.urlopen(cr_req, timeout=20) as resp:
+            with urllib.request.urlopen(cr_req, timeout=_remaining_timeout(20.0)) as resp:
                 created = json.loads(resp.read().decode("utf-8"))
                 file_id = str(created["id"])
                 LAST_DRIVE_SYNC_ERROR = None
@@ -5097,45 +5184,235 @@ def _write_ephemeral_local_notebook(
     gguf_repo_id: Optional[str] = None,
     gguf_file: Optional[str] = None,
     max_model_len: Optional[int] = None,
+    prebuilt_notebook_bytes: Optional[bytes] = None,
 ) -> Optional[Path]:
     """
-    Writes the generated runtime `.ipynb` notebook with 0o600 permissions to the
-    session directory so single-browser-login users can upload directly into Colab
+    Atomically writes the generated runtime `.ipynb` notebook with owner-only `0o600`
+    permissions (`mkstemp` + `fchmod(0o600)` + `fsync` + `os.replace`) to the session
+    directory so manual/single-browser-login users can open or upload directly into Colab
     without requiring a Google Drive API OAuth `token.json`.
     """
     project_root = resolve_project_root(repo_dir)
-    if not SERVE_NOTEBOOK_PATH.is_file():
+    if prebuilt_notebook_bytes is None and not SERVE_NOTEBOOK_PATH.is_file():
         return None
     dir_slug = compute_dir_slug(project_root)
     effective_slug = str(session_slug).strip() if (session_slug and str(session_slug).strip()) else dir_slug
+    if prebuilt_notebook_bytes is not None:
+        nb_bytes = bytes(prebuilt_notebook_bytes)
+    else:
+        nb_bytes = _build_headless_drive_notebook_bytes(
+            gpu_profile=gpu_profile,
+            repo_dir=project_root,
+            notebook_path=SERVE_NOTEBOOK_PATH,
+            session_slug=session_slug,
+            model_alias=model_alias,
+            bearer_token=bearer_token,
+            gpu_override=gpu_override,
+            stack_preset=stack_preset,
+            stack_models=stack_models,
+            agent_counts=agent_counts,
+            model_allocations=model_allocations,
+            enable_vision=enable_vision,
+            engine_preference=engine_preference,
+            gguf_repo_id=gguf_repo_id,
+            gguf_file=gguf_file,
+            max_model_len=max_model_len,
+        )
+    lock_meta = resolve_directory_lock_paths(project_root, session_slug=session_slug)
+    out_dir = Path(lock_meta["sandcastle_dir"])
+    out_dir.mkdir(parents=True, exist_ok=True)
+    nb_file = out_dir / f"serve_platodoom_{effective_slug}.ipynb"
+    fd, tmp_path = tempfile.mkstemp(
+        dir=str(out_dir),
+        prefix=f".{nb_file.name}.",
+        suffix=".tmp",
+    )
+    try:
+        os.fchmod(fd, 0o600)
+        view = memoryview(nb_bytes)
+        written = 0
+        while written < len(nb_bytes):
+            written += os.write(fd, view[written:])
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        os.replace(tmp_path, str(nb_file))
+    except Exception:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    return nb_file
+
+
+def prepare_manual_colab_notebook(
+    *,
+    repo_dir: Optional[Path | str] = None,
+    session_slug: Optional[str] = None,
+    model_alias: Optional[str] = None,
+    bearer_token: Optional[str] = None,
+    gpu_override: Optional[str] = None,
+    stack_preset: Optional[str] = None,
+    stack_models: Optional[List[Any]] = None,
+    agent_counts: Optional[Mapping[str, int]] = None,
+    model_allocations: Optional[Any] = None,
+    enable_vision: Optional[bool] = None,
+    engine_preference: Optional[str] = None,
+    gguf_repo_id: Optional[str] = None,
+    gguf_file: Optional[str] = None,
+    max_model_len: Optional[int] = None,
+    attempt_drive_sync: bool = True,
+    drive_timeout_budget_sec: float = 10.0,
+) -> Dict[str, Any]:
+    """
+    FS-032 Part 1 State 1 orchestrator for Manual Colab launch:
+    1. Mints a session-scoped `sk-plato-<64hex>` bearer token if none was supplied.
+    2. Synthesizes the complete 7-cell `.ipynb` payload ONCE in memory.
+    3. Atomically writes the local `0o600` `.ipynb` FIRST (`<= 2.0 s` budget).
+    4. Optionally attempts bounded (`<= 10.0 s`) Google Drive sync without ever failing on
+       missing, expired, or revoked (`invalid_grant`) Drive OAuth credentials.
+    """
+    project_root = resolve_project_root(repo_dir)
+    dir_slug = compute_dir_slug(project_root)
+    effective_slug = str(session_slug).strip() if (session_slug and str(session_slug).strip()) else dir_slug
+    effective_model = str(model_alias or UNIFIED_MODEL_ALIAS).strip() or UNIFIED_MODEL_ALIAS
+    norm_engine = _normalize_engine_preference(engine_preference)
+    eff_max_len = int(max_model_len) if (max_model_len is not None and int(max_model_len) > 0) else None
+    eff_token = str(bearer_token or "").strip() or f"sk-plato-{secrets.token_hex(32)}"
+
+    try:
+        gpu_profile = read_gpu_routing_profile(
+            repo_dir=project_root,
+            gpu_override=gpu_override,
+            session_slug=effective_slug,
+            model_alias=effective_model,
+            stack_preset=stack_preset,
+            stack_models=list(stack_models) if stack_models else None,
+            agent_counts=agent_counts,
+            model_allocations=model_allocations,
+            engine_preference=norm_engine,
+            enable_vision=enable_vision,
+        )
+    except ValueError:
+        if gpu_override and not stack_preset and not stack_models and agent_counts is None and model_allocations is None:
+            gpu_profile = read_gpu_routing_profile(
+                repo_dir=project_root,
+                num_models=1,
+                peak_stage_models=1,
+                gpu_override=gpu_override,
+                session_slug=effective_slug,
+            )
+        else:
+            raise
+    resolved_gpu_tier = str(
+        gpu_override
+        or (gpu_profile or {}).get("gpu_type")
+        or (gpu_profile or {}).get("colab_gpu_type")
+        or "T4"
+    ).strip()
+
+    t_local0 = time.perf_counter()
     nb_bytes = _build_headless_drive_notebook_bytes(
         gpu_profile=gpu_profile,
         repo_dir=project_root,
         notebook_path=SERVE_NOTEBOOK_PATH,
-        session_slug=session_slug,
-        model_alias=model_alias,
-        bearer_token=bearer_token,
+        session_slug=effective_slug,
+        model_alias=effective_model,
+        bearer_token=eff_token,
         gpu_override=gpu_override,
         stack_preset=stack_preset,
         stack_models=stack_models,
         agent_counts=agent_counts,
         model_allocations=model_allocations,
         enable_vision=enable_vision,
-        engine_preference=engine_preference,
+        engine_preference=norm_engine,
         gguf_repo_id=gguf_repo_id,
         gguf_file=gguf_file,
-        max_model_len=max_model_len,
+        max_model_len=eff_max_len,
+        include_local_secrets=True,
     )
-    lock_meta = resolve_directory_lock_paths(project_root, session_slug=session_slug)
-    out_dir = Path(lock_meta["sandcastle_dir"])
-    out_dir.mkdir(parents=True, exist_ok=True)
-    nb_file = out_dir / f"serve_platodoom_{effective_slug}.ipynb"
-    nb_file.write_bytes(nb_bytes)
-    try:
-        os.chmod(str(nb_file), 0o600)
-    except OSError:
-        pass
-    return nb_file
+    local_nb_path = _write_ephemeral_local_notebook(
+        gpu_profile=gpu_profile,
+        repo_dir=project_root,
+        session_slug=effective_slug,
+        model_alias=effective_model,
+        bearer_token=eff_token,
+        gpu_override=gpu_override,
+        stack_preset=stack_preset,
+        stack_models=stack_models,
+        agent_counts=agent_counts,
+        model_allocations=model_allocations,
+        enable_vision=enable_vision,
+        engine_preference=norm_engine,
+        gguf_repo_id=gguf_repo_id,
+        gguf_file=gguf_file,
+        max_model_len=eff_max_len,
+        prebuilt_notebook_bytes=nb_bytes,
+    )
+    local_write_ms = round((time.perf_counter() - t_local0) * 1000.0, 2)
+    if local_nb_path is None:
+        raise FileNotFoundError(
+            f"Colab serving notebook template missing at {SERVE_NOTEBOOK_PATH}; cannot prepare manual notebook."
+        )
+
+    colab_url: Optional[str] = None
+    drive_error: Optional[str] = None
+    drive_sync_ms = 0.0
+    if attempt_drive_sync:
+        t_drv0 = time.perf_counter()
+        try:
+            colab_url = sync_serve_notebook_to_google_drive(
+                gpu_profile=gpu_profile,
+                repo_dir=project_root,
+                session_slug=effective_slug,
+                model_alias=effective_model,
+                bearer_token=eff_token,
+                gpu_override=gpu_override,
+                stack_preset=stack_preset,
+                stack_models=stack_models,
+                agent_counts=agent_counts,
+                model_allocations=model_allocations,
+                enable_vision=enable_vision,
+                raise_on_error=False,
+                engine_preference=norm_engine,
+                gguf_repo_id=gguf_repo_id,
+                gguf_file=gguf_file,
+                max_model_len=eff_max_len,
+                timeout_budget_sec=float(drive_timeout_budget_sec),
+                prebuilt_notebook_bytes=nb_bytes,
+            )
+            if not colab_url:
+                drive_error = get_last_drive_sync_error() or "Google Drive OAuth credentials unavailable"
+        except Exception as exc:
+            colab_url = None
+            drive_error = f"{type(exc).__name__}: {exc}"
+        drive_sync_ms = round((time.perf_counter() - t_drv0) * 1000.0, 2)
+
+    gcs_bucket, _gcs_project = _resolve_configured_gcs_bucket_and_project(project_root)
+    return {
+        "ok": True,
+        "session_slug": effective_slug,
+        "model_alias": effective_model,
+        "gpu_tier": resolved_gpu_tier,
+        "engine_preference": norm_engine,
+        "enable_vision": enable_vision,
+        "max_model_len": eff_max_len,
+        "bearer_token": eff_token,
+        "local_notebook_path": str(local_nb_path),
+        "local_write_ms": local_write_ms,
+        "colab_url": colab_url,
+        "drive_synced": bool(colab_url),
+        "drive_error": drive_error,
+        "drive_sync_ms": drive_sync_ms,
+        "gcs_discovery_enabled": bool(gcs_bucket),
+        "gcs_bucket": gcs_bucket,
+    }
 
 
 def _upload_local_notebook_in_colab_browser(driver: Any, local_notebook_path: Path, timeout_sec: float = 25.0) -> bool:
@@ -6564,6 +6841,9 @@ def discover_warm_colab_endpoints(
                 for gk in ("gpu_tier", "gpu_type", "colab_gpu_type", "vram_total_gb", "vram_gb"):
                     if loaded.get(gk) is not None:
                         entry[gk] = loaded[gk]
+            for lm_k in ("launch_mode", "endpoint_launch_mode", "ownership_mode", "manual_launch"):
+                if loaded.get(lm_k) is not None and entry.get(lm_k) is None:
+                    entry[lm_k] = loaded[lm_k]
             prev_hb = float(entry.get("heartbeat_epoch") or entry.get("updated_at_epoch") or 0.0)
             if hb_epoch > prev_hb:
                 entry["heartbeat_epoch"] = hb_epoch
@@ -6724,6 +7004,26 @@ def discover_warm_colab_endpoints(
                     or cand.get("owner_session_slug")
                     or cand.get("session_slug")
                 )
+                exact_lm = (
+                    str(
+                        lease_info.get("launch_mode")
+                        or cand.get("launch_mode")
+                        or cand.get("endpoint_launch_mode")
+                        or ("manual" if is_manual_launch_record(cand, lease_info) else "")
+                    )
+                    .strip()
+                    .lower()
+                    or None
+                )
+                if exact_lm:
+                    enriched["launch_mode"] = exact_lm
+                    enriched["endpoint_launch_mode"] = exact_lm
+                    enriched["ownership_mode"] = (
+                        "manual_colab"
+                        if exact_lm == "manual"
+                        else ("background_colab" if exact_lm == "background" else exact_lm)
+                    )
+                    enriched["manual_launch"] = exact_lm == "manual"
                 exact_candidates.append((cand["_priority_key"], enriched, pr))
                 # Early-exit immediately ONLY when the rank-0 highest-priority candidate succeeds
                 if cand["endpoint_url"] == top_priority_url:
@@ -6876,6 +7176,26 @@ def discover_warm_colab_endpoints(
                     or cand.get("owner_session_slug")
                     or cand.get("session_slug")
                 )
+                sw_lm = (
+                    str(
+                        lease_info.get("launch_mode")
+                        or cand.get("launch_mode")
+                        or cand.get("endpoint_launch_mode")
+                        or ("manual" if is_manual_launch_record(cand, lease_info) else "")
+                    )
+                    .strip()
+                    .lower()
+                    or None
+                )
+                if sw_lm:
+                    enriched["launch_mode"] = sw_lm
+                    enriched["endpoint_launch_mode"] = sw_lm
+                    enriched["ownership_mode"] = (
+                        "manual_colab"
+                        if sw_lm == "manual"
+                        else ("background_colab" if sw_lm == "background" else sw_lm)
+                    )
+                    enriched["manual_launch"] = sw_lm == "manual"
                 # Prefer tightest fitting warm GPU tier first so large GPUs aren't evicted when T4 fits, then registry priority
                 rank_key = (float(cand_vram), cand["_priority_key"])
                 compatible_switches.append((rank_key, enriched, compat, pr))
@@ -7432,12 +7752,14 @@ def ensure_colab_serving_endpoint(
     gguf_repo_id: Optional[str] = None,
     gguf_file: Optional[str] = None,
     max_model_len: Optional[int] = None,
+    launch_mode: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Discovers and verifies a per-directory or interactive-session Colab serving endpoint or provisions one via Keep-Alive Daemon."""
     project_root = resolve_project_root(repo_dir)
     dir_slug = compute_dir_slug(project_root)
     effective_slug = str(session_slug).strip() if (session_slug and str(session_slug).strip()) else dir_slug
     target_model = str(model_alias or UNIFIED_MODEL_ALIAS)
+    requested_launch_mode = str(launch_mode or "").strip().lower() or None
     effective_bearer = str(
         bearer_token
         or os.environ.get("PLATODOOM_TUNNEL_TOKEN")
@@ -7449,8 +7771,17 @@ def ensure_colab_serving_endpoint(
         ep_u = str(rec.get("endpoint_url") or "").strip()
         if not ep_u:
             return rec
-        d_pid = rec.get("owned_daemon_pid") or rec.get("daemon_pid")
+        rec_is_manual = is_manual_launch_record(rec) or (requested_launch_mode == "manual")
+        d_pid = None if rec_is_manual else (rec.get("owned_daemon_pid") or rec.get("daemon_pid"))
         eff_dpid = int(d_pid) if (isinstance(d_pid, int) and not isinstance(d_pid, bool) and d_pid > 1) else None
+        eff_lm = (
+            "manual"
+            if rec_is_manual
+            else (
+                str(rec.get("launch_mode") or requested_launch_mode or ("background" if eff_dpid else "")).strip().lower()
+                or None
+            )
+        )
         eff_tier = str(
             rec.get("gpu_tier")
             or rec.get("gpu_type")
@@ -7469,6 +7800,7 @@ def ensure_colab_serving_endpoint(
                 gpu_tier=eff_tier,
                 daemon_pid=eff_dpid,
                 daemon_session_slug=effective_slug,
+                launch_mode=eff_lm,
                 workspace_dir=project_root,
             )
         except Exception:
@@ -7478,7 +7810,16 @@ def ensure_colab_serving_endpoint(
         enriched["owner_session_slug"] = effective_slug
         enriched["owner_pid"] = os.getpid()
         enriched["owned_daemon_pid"] = eff_dpid
+        if rec_is_manual:
+            enriched["daemon_pid"] = None
         enriched["daemon_session_slug"] = effective_slug
+        if eff_lm:
+            enriched["launch_mode"] = eff_lm
+            enriched["endpoint_launch_mode"] = eff_lm
+            enriched["ownership_mode"] = (
+                "manual_colab" if eff_lm == "manual" else ("background_colab" if eff_lm == "background" else eff_lm)
+            )
+            enriched["manual_launch"] = eff_lm == "manual"
         return enriched
 
     if gpu_profile is None and (gpu_override or session_slug or model_alias or stack_preset or stack_models or agent_counts is not None or model_allocations is not None):
@@ -7671,7 +8012,7 @@ def ensure_colab_serving_endpoint(
                 if existing_ep_u
                 else {}
             )
-            if not (existing_leases.get("other_active_leases") or []):
+            if not (existing_leases.get("other_active_leases") or []) and not is_manual_launch_record(existing, existing_leases):
                 terminate_directory_daemon(project_root, session_slug=session_slug)
         existing = None
 
@@ -7767,7 +8108,7 @@ def ensure_colab_serving_endpoint(
                         )
                     else:
                         if auto_provision:
-                            if str(existing.get("gpu_role") or "").strip().lower() != "borrower":
+                            if str(existing.get("gpu_role") or "").strip().lower() != "borrower" and not is_manual_launch_record(existing, cand_lease_info):
                                 terminate_directory_daemon(project_root, session_slug=session_slug)
                         else:
                             unattended_rejection_reason = (
@@ -7893,6 +8234,17 @@ def ensure_colab_serving_endpoint(
                 gpu_tier=adopted_tier,
             )
             if lease_acq.get("ok"):
+                adopted_lm = (
+                    str(
+                        lease_meta.get("launch_mode")
+                        or warm_cand.get("launch_mode")
+                        or warm_cand.get("endpoint_launch_mode")
+                        or ("manual" if is_manual_launch_record(warm_cand, lease_meta) else ("background" if adopted_live_pid else ""))
+                    )
+                    .strip()
+                    .lower()
+                    or None
+                )
                 adopted_rec = register_colab_qwen_endpoint(
                     adopted_url,
                     metadata={
@@ -7906,6 +8258,7 @@ def ensure_colab_serving_endpoint(
                         "owned_daemon_pid": None,
                         "daemon_pid": None,
                         "adopted_daemon_pid": adopted_live_pid,
+                        **({"launch_mode": adopted_lm, "endpoint_launch_mode": adopted_lm, "ownership_mode": ("manual_colab" if adopted_lm == "manual" else ("background_colab" if adopted_lm == "background" else adopted_lm)), "manual_launch": adopted_lm == "manual"} if adopted_lm else {}),
                         "gpu_tier": adopted_tier,
                         "gpu_type": adopted_tier,
                         "colab_gpu_type": adopted_tier,
@@ -8027,6 +8380,17 @@ def ensure_colab_serving_endpoint(
                         if isinstance(raw_cand_pid, int) and is_pid_alive(raw_cand_pid)
                         else None
                     )
+                    sw_adopted_lm = (
+                        str(
+                            lease_meta.get("launch_mode")
+                            or warm_cand.get("launch_mode")
+                            or warm_cand.get("endpoint_launch_mode")
+                            or ("manual" if is_manual_launch_record(warm_cand, lease_meta) else ("background" if adopted_live_pid else ""))
+                        )
+                        .strip()
+                        .lower()
+                        or None
+                    )
                     switched_rec = register_colab_qwen_endpoint(
                         adopted_url,
                         metadata={
@@ -8040,6 +8404,7 @@ def ensure_colab_serving_endpoint(
                             "owned_daemon_pid": None,
                             "daemon_pid": None,
                             "adopted_daemon_pid": adopted_live_pid,
+                            **({"launch_mode": sw_adopted_lm, "endpoint_launch_mode": sw_adopted_lm, "ownership_mode": ("manual_colab" if sw_adopted_lm == "manual" else ("background_colab" if sw_adopted_lm == "background" else sw_adopted_lm)), "manual_launch": sw_adopted_lm == "manual"} if sw_adopted_lm else {}),
                             "gpu_tier": adopted_tier,
                             "gpu_type": adopted_tier,
                             "colab_gpu_type": adopted_tier,
@@ -8080,14 +8445,26 @@ def ensure_colab_serving_endpoint(
             verify_inference=verify_inference,
         )
         if probe["online"]:
+            eff_gcs_rec = dict(gcs_rec)
+            if requested_launch_mode == "manual":
+                eff_gcs_rec.update(
+                    {
+                        "launch_mode": "manual",
+                        "endpoint_launch_mode": "manual",
+                        "ownership_mode": "manual_colab",
+                        "manual_launch": True,
+                        "daemon_pid": None,
+                        "owned_daemon_pid": None,
+                    }
+                )
             daemon_ok = (not verify_daemon_liveness) or is_endpoint_daemon_verified(
-                gcs_rec, project_root, session_slug=session_slug
+                eff_gcs_rec, project_root, session_slug=session_slug
             )
             if daemon_ok:
-                return register_colab_qwen_endpoint(
+                reg_gcs = register_colab_qwen_endpoint(
                     gcs_url,
                     metadata={
-                        **gcs_rec,
+                        **eff_gcs_rec,
                         "latency_ms": probe["latency_ms"],
                         "inference_verified": bool(probe.get("inference_verified", True)),
                         "served_models": probe["models"],
@@ -8099,6 +8476,9 @@ def ensure_colab_serving_endpoint(
                     include_global=include_global,
                     session_slug=session_slug,
                 )
+                if requested_launch_mode == "manual":
+                    reg_gcs = _register_owner_lease_for_record(reg_gcs)
+                return reg_gcs
             else:
                 unattended_rejection_reason = (
                     f"Unattended tunnel rejected (FR-7.1): GCS endpoint {gcs_url} has no verified live Keep-Alive Daemon PID."

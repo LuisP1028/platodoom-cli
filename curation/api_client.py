@@ -1450,6 +1450,13 @@ def probe_colab_health(
             out["http_status"] = int(resp.status)
             out["latency_ms"] = latency_ms
             out["endpoint_url"] = origin
+            if int(resp.status) in (401, 403):
+                auth_label = "Unauthorized" if int(resp.status) == 401 else "Forbidden"
+                out["ok"] = False
+                out["auth_error"] = True
+                out["error_code"] = "COLAB_ENDPOINT_UNAUTHORIZED"
+                out["error"] = f"HTTP {int(resp.status)} {auth_label} (bearer token rejected)"
+                return out
             out["ok"] = int(resp.status) == 200 and bool(payload.get("loaded", True))
             out["error"] = None if out["ok"] else str(payload.get("status") or f"HTTP {resp.status}")
             return out
@@ -1468,7 +1475,13 @@ def probe_colab_health(
         out["http_status"] = int(http_err.code)
         out["latency_ms"] = latency_ms
         out["endpoint_url"] = origin
-        out["error"] = f"HTTP {http_err.code}"
+        if int(http_err.code) in (401, 403):
+            auth_label = "Unauthorized" if int(http_err.code) == 401 else "Forbidden"
+            out["auth_error"] = True
+            out["error_code"] = "COLAB_ENDPOINT_UNAUTHORIZED"
+            out["error"] = f"HTTP {int(http_err.code)} {auth_label} (bearer token rejected)"
+        else:
+            out["error"] = f"HTTP {http_err.code}"
         return out
     except Exception as exc:
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -1580,7 +1593,10 @@ def probe_colab_qwen_endpoint(
         try:
             with _open_http_request(req, timeout=strict_timeout) as resp:
                 models_latency_ms = round((time.perf_counter() - req_t0) * 1000.0, 2)
-                if resp.status == 401:
+                if resp.status in (401, 403):
+                    auth_code = int(resp.status)
+                    auth_label = "Unauthorized" if auth_code == 401 else "Forbidden"
+                    auth_msg = f"HTTP {auth_code} {auth_label} (bearer token rejected)"
                     return {
                         "online": False,
                         "ok": False,
@@ -1589,10 +1605,10 @@ def probe_colab_qwen_endpoint(
                         "model_mismatch": False,
                         "empty_models": False,
                         "endpoint_state": "unauthorized",
-                        "diagnostic_excerpt": "HTTP 401 Unauthorized",
+                        "diagnostic_excerpt": auth_msg,
                         "health": None,
-                        "status_code": 401,
-                        "http_status": 401,
+                        "status_code": auth_code,
+                        "http_status": auth_code,
                         "error_code": "COLAB_ENDPOINT_UNAUTHORIZED",
                         "inference_verified": False,
                         "endpoint_url": active_base_url,
@@ -1601,7 +1617,7 @@ def probe_colab_qwen_endpoint(
                         "dns_attempts": dns_attempts,
                         "latency_ms": models_latency_ms,
                         "inference_latency_ms": 0.0,
-                        "error": "HTTP 401 Unauthorized",
+                        "error": auth_msg,
                     }
                 if resp.status != 200:
                     return {
@@ -1764,7 +1780,10 @@ def probe_colab_qwen_endpoint(
                 break
         except urllib.error.HTTPError as http_err:
             models_latency_ms = round((time.perf_counter() - req_t0) * 1000.0, 2)
-            if http_err.code == 401:
+            if http_err.code in (401, 403):
+                auth_code = int(http_err.code)
+                auth_label = "Unauthorized" if auth_code == 401 else "Forbidden"
+                auth_msg = f"HTTP {auth_code} {auth_label} (bearer token rejected)"
                 return {
                     "online": False,
                     "ok": False,
@@ -1773,10 +1792,10 @@ def probe_colab_qwen_endpoint(
                     "model_mismatch": False,
                     "empty_models": False,
                     "endpoint_state": "unauthorized",
-                    "diagnostic_excerpt": "HTTP 401 Unauthorized",
+                    "diagnostic_excerpt": auth_msg,
                     "health": None,
-                    "status_code": 401,
-                    "http_status": 401,
+                    "status_code": auth_code,
+                    "http_status": auth_code,
                     "error_code": "COLAB_ENDPOINT_UNAUTHORIZED",
                     "inference_verified": False,
                     "endpoint_url": active_base_url,
@@ -1785,7 +1804,7 @@ def probe_colab_qwen_endpoint(
                     "dns_attempts": dns_attempts,
                     "latency_ms": models_latency_ms,
                     "inference_latency_ms": 0.0,
-                    "error": "HTTP 401 Unauthorized",
+                    "error": auth_msg,
                 }
             err_body_txt = ""
             try:
@@ -1902,6 +1921,35 @@ def probe_colab_qwen_endpoint(
             api_key=api_key,
             timeout_sec=strict_timeout,
         )
+        if raw_health_res.get("auth_error") or raw_health_res.get("http_status") in (401, 403):
+            auth_code = int(raw_health_res.get("http_status") or 401)
+            auth_label = "Unauthorized" if auth_code == 401 else "Forbidden"
+            auth_msg = str(
+                raw_health_res.get("error") or f"HTTP {auth_code} {auth_label} (bearer token rejected)"
+            )
+            return {
+                "online": False,
+                "ok": False,
+                "alive": False,
+                "auth_error": True,
+                "model_mismatch": False,
+                "empty_models": False,
+                "endpoint_state": "unauthorized",
+                "diagnostic_excerpt": auth_msg,
+                "health": raw_health_res,
+                "status_code": auth_code,
+                "http_status": auth_code,
+                "error_code": "COLAB_ENDPOINT_UNAUTHORIZED",
+                "inference_verified": False,
+                "endpoint_url": active_base_url,
+                "tunnel_url": base_url,
+                "models": [],
+                "served_models": [],
+                "dns_attempts": dns_attempts,
+                "latency_ms": models_latency_ms,
+                "inference_latency_ms": 0.0,
+                "error": auth_msg,
+            }
         if raw_health_res.get("ok"):
             health_telemetry = raw_health_res
     live_fields = _extract_primary_live_telemetry(models, model_details, health_data=health_telemetry)
@@ -2100,13 +2148,18 @@ def probe_colab_qwen_endpoint(
     except urllib.error.HTTPError as http_err:
         inf_latency_ms = round((time.perf_counter() - inf_t0) * 1000.0, 2)
         total_latency_ms = round((time.perf_counter() - overall_t0) * 1000.0, 2)
-        if http_err.code == 401:
+        if http_err.code in (401, 403):
+            auth_code = int(http_err.code)
+            auth_label = "Unauthorized" if auth_code == 401 else "Forbidden"
+            auth_msg = f"HTTP {auth_code} {auth_label} (bearer token rejected)"
             return {
                 "online": False,
                 "ok": False,
                 "auth_error": True,
-                "status_code": 401,
-                "http_status": 401,
+                "endpoint_state": "unauthorized",
+                "error_code": "COLAB_ENDPOINT_UNAUTHORIZED",
+                "status_code": auth_code,
+                "http_status": auth_code,
                 "dns_attempts": dns_attempts,
                 "loopback_fallback": used_loopback_fallback,
                 "inference_verified": False,
@@ -2117,7 +2170,7 @@ def probe_colab_qwen_endpoint(
                 "model_details": model_details,
                 "latency_ms": total_latency_ms,
                 "inference_latency_ms": inf_latency_ms,
-                "error": "HTTP 401 Unauthorized",
+                "error": auth_msg,
             }
         return {
             "online": False,
