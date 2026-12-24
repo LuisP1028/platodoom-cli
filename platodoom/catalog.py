@@ -279,10 +279,13 @@ QWEN4_RUNTIME_PACKAGES: Tuple[str, ...] = (
     "fastsafetensors",
 )
 
+VLLM_DEFAULT_GPU_MEMORY_UTILIZATION: float = 0.90
+
 VLLM_STANDARD_RUNTIME: Dict[str, Any] = {
     "venv_dir": "/opt/vllm-venv",
     "vllm_bin": "/opt/vllm-venv/bin/vllm",
-    "vllm_spec": "vllm==0.33.0",
+    "vllm_spec": "vllm==0.35.0",
+    "runtime_packages": ["ninja", "pillow", "hf_transfer", "fastsafetensors"],
 }
 
 LLAMA_CPP_RUNTIME: Dict[str, Any] = {
@@ -766,6 +769,18 @@ def _declare_precision_variants(
     return variants
 
 
+def _variant_resident_gpu_weights_gib(
+    var: Mapping[str, Any],
+    *,
+    enable_vision: bool = False,
+) -> float:
+    """Pure factual sum of GPU-resident checkpoint weights (base + MTP + optional vision)."""
+    base_w = float(var.get("gpu_weights_gib", var.get("weights_gb", 0.0)) or 0.0)
+    mtp_w = float(var.get("mtp_weights_gib", 0.0) or 0.0) if bool(var.get("has_mtp", False)) else 0.0
+    vis_w = float(var.get("vision_weights_gib", 0.0) or 0.0) if bool(enable_vision) else 0.0
+    return base_w + mtp_w + vis_w
+
+
 def _compute_supported_hardware_tiers(
     variants: Dict[str, Dict[str, Any]],
     gguf_artifacts: Optional[Sequence[Mapping[str, Any]]] = None,
@@ -780,21 +795,19 @@ def _compute_supported_hardware_tiers(
             continue
         vram = float(ts["usable_vram_gib"])
         ram = float(ts["usable_host_ram_gib"])
+        vram_pool = vram * VLLM_DEFAULT_GPU_MEMORY_UTILIZATION
         vllm_fits = False
         for var in variants.values():
-            allowed = var.get("allowed_gpus")
-            if isinstance(allowed, (list, tuple)) and allowed and tier not in allowed:
-                continue
-            gpu_w = float(var.get("gpu_weights_gib", var.get("weights_gb", 0.0)))
+            resident_w = _variant_resident_gpu_weights_gib(var)
             ple_ram = float(var.get("ple_host_ram_gib", 0.0) or 0.0)
-            if gpu_w <= vram - 1.5 + 1e-6 and (ple_ram == 0.0 or ple_ram + 4.0 <= ram + 1e-6):
+            if resident_w < vram_pool and (ple_ram == 0.0 or ple_ram < ram):
                 vllm_fits = True
                 break
         gguf_fits = False
         if not vllm_fits and gguf_artifacts and ts["accelerator_type"] == "GPU":
             for art in gguf_artifacts:
                 est_tot = float(art.get("estimated_total_gib") or art.get("disk_gib") or 0.0)
-                if est_tot > 0.0 and est_tot <= (vram + ram - 6.0) + 1e-6:
+                if est_tot > 0.0 and est_tot < (vram + ram):
                     gguf_fits = True
                     break
         if vllm_fits or gguf_fits:
@@ -1011,7 +1024,6 @@ _VARIANTS_QWEN4_OFFICIAL: Dict[str, Dict[str, Any]] = {
         "disk_gib": 56.03,
         "has_mtp": True,
         "bits": 8,
-        "allowed_gpus": ["G4", "H100", "A100-80GB"],
     },
     "BF16": {
         "precision": "BF16",
@@ -1027,7 +1039,24 @@ _VARIANTS_QWEN4_OFFICIAL: Dict[str, Dict[str, Any]] = {
         "disk_gib": 105.84,
         "has_mtp": True,
         "bits": 16,
-        "allowed_gpus": ["G4"],
+    },
+    "MXFP4_ONLINE": {
+        "precision": "MXFP4_ONLINE",
+        "hf_repo_id": "Qwen/Qwen4-35B-A3B",
+        "quant_method": "mxfp4",
+        "online_quantization": "mxfp4",
+        "online_quantization_config": {
+            "linear": {"activation": None, "weight": None},
+            "moe": {"weight": "mxfp4", "activation": None},
+        },
+        "gpu_weights_gib": 21.20,
+        "weights_gb": 21.20,
+        "ple_host_ram_gib": 38.15,
+        "vision_weights_gib": 0.83,
+        "mtp_weights_gib": 1.60,
+        "disk_gib": 105.84,
+        "has_mtp": True,
+        "bits": 4,
     },
 }
 
@@ -1046,7 +1075,6 @@ _VARIANTS_QWEN4_CYBERFROST: Dict[str, Dict[str, Any]] = {
         "disk_gib": 56.78,
         "has_mtp": True,
         "bits": 8,
-        "allowed_gpus": ["G4", "H100", "A100-80GB"],
     },
     "NVFP4": {
         "precision": "NVFP4",
@@ -1062,7 +1090,6 @@ _VARIANTS_QWEN4_CYBERFROST: Dict[str, Dict[str, Any]] = {
         "disk_gib": 43.66,
         "has_mtp": True,
         "bits": 4,
-        "allowed_gpus": ["G4", "H100", "A100-80GB", "A100"],
     },
     "BF16": {
         "precision": "BF16",
@@ -1078,7 +1105,6 @@ _VARIANTS_QWEN4_CYBERFROST: Dict[str, Dict[str, Any]] = {
         "disk_gib": 105.84,
         "has_mtp": True,
         "bits": 16,
-        "allowed_gpus": ["G4", "H100", "A100-80GB"],
     },
 }
 
@@ -1118,7 +1144,6 @@ _VARIANTS_QWEN4_OBLITERATUS: Dict[str, Dict[str, Any]] = {
         "disk_gib": 105.84,
         "has_mtp": True,
         "bits": 16,
-        "allowed_gpus": ["G4", "H100", "A100-80GB"],
     },
     "MXFP4_ONLINE": {
         "precision": "MXFP4_ONLINE",
@@ -1137,7 +1162,6 @@ _VARIANTS_QWEN4_OBLITERATUS: Dict[str, Dict[str, Any]] = {
         "disk_gib": 105.84,
         "has_mtp": True,
         "bits": 4,
-        "allowed_gpus": ["G4", "H100", "A100-80GB", "A100"],
     },
 }
 
@@ -1227,7 +1251,7 @@ BUILTIN_MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
             "G4": "BF16",
         },
         "native_max_position_embeddings": 262144,
-        "max_model_len": 16384,
+        "max_model_len": 262144,
         "max_output_tokens": 8192,
         "storage_uri": None,
         "description": "Fast default reasoning & coding model (Qwen3.5-9B, 4.7 GiB Q4 on T4/v5e-1 or 16.8 GiB BF16 on L4/A100+).",
@@ -1284,7 +1308,7 @@ BUILTIN_MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
             "G4": "BF16",
         },
         "native_max_position_embeddings": 131072,
-        "max_model_len": 16384,
+        "max_model_len": 131072,
         "max_output_tokens": 8192,
         "storage_uri": None,
         "description": "Medium DeepSeek-R1 distilled reasoning specialist (14B dense, 7.6 GiB AWQ Q4 on T4/L4 or 27.6 GiB BF16 on A100+).",
@@ -1341,7 +1365,7 @@ BUILTIN_MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
             "G4": "BF16",
         },
         "native_max_position_embeddings": 262144,
-        "max_model_len": 32768,
+        "max_model_len": 262144,
         "max_output_tokens": 8192,
         "storage_uri": None,
         "description": "Daily workhorse 27B dense coding & tool model (Qwen3.5/3.6-27B, 17.5 GiB Q4 on L4/A100 or 50.3 GiB BF16 on 80GB+).",
@@ -1397,7 +1421,7 @@ BUILTIN_MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
             "G4": "BF16",
         },
         "native_max_position_embeddings": 262144,
-        "max_model_len": 32768,
+        "max_model_len": 262144,
         "max_output_tokens": 8192,
         "storage_uri": None,
         "description": "Default platodoom 27B dense coding, reasoning & vision model (Qwen3.8-27B, 17.9 GiB Q4 on L4/A100 or 50.3 GiB BF16 on 80GB+).",
@@ -1453,7 +1477,7 @@ BUILTIN_MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
             "G4": "BF16",
         },
         "native_max_position_embeddings": 262144,
-        "max_model_len": 32768,
+        "max_model_len": 262144,
         "max_output_tokens": 8192,
         "storage_uri": None,
         "description": "High-throughput 35B MoE model (~3B active/token, 17.7 GiB Q4 on L4/A100 or 65.2 GiB BF16 on 80GB+).",
@@ -1506,7 +1530,7 @@ BUILTIN_MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
             "G4": "BF16",
         },
         "native_max_position_embeddings": 131072,
-        "max_model_len": 32768,
+        "max_model_len": 131072,
         "max_output_tokens": 8192,
         "storage_uri": None,
         "description": "Deep reasoning 32B dense specialist (DeepSeek-R1-Distill-Qwen-32B, 16.8 GiB Q4 on L4/A100 or 61.0 GiB BF16 on 80GB+).",
@@ -1563,7 +1587,7 @@ BUILTIN_MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
             "G4": "BF16",
         },
         "native_max_position_embeddings": 131072,
-        "max_model_len": 32768,
+        "max_model_len": 131072,
         "max_output_tokens": 8192,
         "storage_uri": None,
         "description": "Fast Qwen3-30B-A3B MoE general & agent workhorse (3.3B active/token, 15.6 GiB Q4 on L4/A100 or 56.8 GiB BF16 on 80GB+).",
@@ -1619,7 +1643,7 @@ BUILTIN_MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
             "G4": "BF16",
         },
         "native_max_position_embeddings": 262144,
-        "max_model_len": 32768,
+        "max_model_len": 262144,
         "max_output_tokens": 8192,
         "storage_uri": None,
         "description": "Dedicated Qwen3-Coder-30B-A3B MoE coding specialist (15.6 GiB Q4 on L4/A100 or 56.8 GiB BF16 on 80GB+).",
@@ -1678,7 +1702,7 @@ BUILTIN_MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
             "G4": "BF16",
         },
         "native_max_position_embeddings": 131072,
-        "max_model_len": 16384,
+        "max_model_len": 131072,
         "max_output_tokens": 8192,
         "storage_uri": None,
         "description": "Balanced Qwen3-14B dense coding & tool specialist (7.6 GiB Q4 on T4/v5e-1, 14.1 GiB FP8 on L4, 27.6 GiB BF16 on A100+).",
@@ -1737,7 +1761,7 @@ BUILTIN_MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
             "G4": "BF16",
         },
         "native_max_position_embeddings": 131072,
-        "max_model_len": 16384,
+        "max_model_len": 131072,
         "max_output_tokens": 8192,
         "storage_uri": None,
         "description": "Compact Qwen3-8B dense specialist (4.4 GiB Q4 on T4/v5e-1 or 15.3 GiB BF16 on L4+).",
@@ -1796,7 +1820,7 @@ BUILTIN_MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
             "G4": "BF16",
         },
         "native_max_position_embeddings": 131072,
-        "max_model_len": 16384,
+        "max_model_len": 131072,
         "max_output_tokens": 8192,
         "storage_uri": None,
         "description": "Ultra-light Qwen3-4B fast router/verifier model (2.2 GiB Q4, ideal for 2-3 model co-resident stacks).",
@@ -1846,7 +1870,7 @@ BUILTIN_MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
             "G4": "Q4",
         },
         "native_max_position_embeddings": 262144,
-        "max_model_len": 32768,
+        "max_model_len": 262144,
         "max_output_tokens": 8192,
         "storage_uri": None,
         "description": "Flagship Qwen3.5-122B-A10B MoE frontier model (67.65 GiB Q4 vLLM on A100-80GB/H100/G4; 71.28 GiB Q4_K_M GGUF hybrid on A100-40GB High-RAM).",
@@ -1903,7 +1927,7 @@ BUILTIN_MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
             "G4": "BF16",
         },
         "native_max_position_embeddings": 131072,
-        "max_model_len": 16384,
+        "max_model_len": 131072,
         "max_output_tokens": 8192,
         "storage_uri": None,
         "description": "Compact DeepSeek-R1-Distill-Qwen-7B reasoning specialist (4.1 GiB Q4, ideal co-resident reasoning slot).",
@@ -1960,7 +1984,7 @@ BUILTIN_MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
             "G4": "BF16",
         },
         "native_max_position_embeddings": 32768,
-        "max_model_len": 16384,
+        "max_model_len": 32768,
         "max_output_tokens": 8192,
         "storage_uri": None,
         "description": "Fast DeepSeek-V2-Lite-Chat MoE model (15.7B total / 2.4B active, 8.2 GiB Q4 or 29.3 GiB BF16).",
@@ -2066,6 +2090,7 @@ BUILTIN_MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
             "fp8": "Qwen/Qwen4-35B-A3B-FP8",
             "BF16": "Qwen/Qwen4-35B-A3B",
             "bfloat16": "Qwen/Qwen4-35B-A3B",
+            "MXFP4_ONLINE": "Qwen/Qwen4-35B-A3B",
         },
         "precision_variants": _VARIANTS_QWEN4_OFFICIAL,
         "gguf_artifacts": [],
@@ -2085,33 +2110,35 @@ BUILTIN_MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
         "vision_weights_gib": 0.83,
         "mtp_weights_gib": 0.85,
         "disk_gib": 56.03,
-        "supported_hardware_tiers": ["G4", "H100", "A100-80GB"],
+        "supported_hardware_tiers": ["G4", "H100", "A100-80GB", "A100"],
         "architecture": "Qwen4MoeForConditionalGeneration",
         "model_type": "qwen4_moe",
         "template_family": "qwen3_chatml",
         "preferred_gpu": "H100",
-        "min_gpu_tier": "A100-80GB",
+        "min_gpu_tier": "A100",
         "recommended_gpu_tier": "H100",
-        "supported_gpus": ["G4", "H100", "A100-80GB"],
-        "compatible_gpus": ["G4", "H100", "A100-80GB"],
-        "compatible_gpu_tiers": ["A100-80GB", "H100", "G4"],
+        "supported_gpus": ["G4", "H100", "A100-80GB", "A100"],
+        "compatible_gpus": ["G4", "H100", "A100-80GB", "A100"],
+        "compatible_gpu_tiers": ["A100", "A100-80GB", "H100", "G4"],
         "stop_token_ids": [248046, 248044],
         "default_precision_by_gpu": {
             "G4": "FP8",
             "H100": "FP8",
             "A100-80GB": "FP8",
+            "A100": "MXFP4_ONLINE",
         },
         "precision_by_gpu": {
             "G4": "FP8",
             "H100": "FP8",
             "A100-80GB": "FP8",
+            "A100": "MXFP4_ONLINE",
         },
         "native_max_position_embeddings": 1048576,
         "max_model_len": 1048576,
         "max_output_tokens": 8192,
         "modality": "text",
         "storage_uri": None,
-        "description": "Official Qwen4-35B-A3B MoE (1M native context, 3.8B active; 35.3 GiB GPU / 19.1 GiB PLE in FP8 on A100-80GB/H100/G4; 65.3 GiB BF16 on G4).",
+        "description": "Official Qwen4-35B-A3B MoE (1M native context, 3.8B active; 21.2 GiB MXFP4_ONLINE on A100-40GB; 35.3 GiB FP8 or 65.3 GiB BF16 on A100-80GB/H100/G4).",
     },
     "qwen4-cyberfrost-35b": {
         "alias": "qwen4-cyberfrost-35b",
@@ -2405,6 +2432,7 @@ HARDWARE_STACK_PRESETS: Dict[str, Dict[str, Any]] = {
             {"alias": "qwen-27b", "precision": "Q4"},
             {"alias": "r1-32b", "precision": "Q4"},
             {"alias": "qwen-14b", "precision": "FP8"},
+            {"alias": "qwen4-35b-official", "precision": "MXFP4_ONLINE"},
             {"alias": "qwen4-cyberfrost-35b", "precision": "NVFP4"},
         ],
         "presets": {
@@ -4361,7 +4389,7 @@ def get_model_catalog(config: Optional[Dict[str, Any]] = None) -> Dict[str, Dict
                             },
                             "gguf_artifacts": list(entry.get("gguf_artifacts") or []),
                             "native_max_position_embeddings": int(entry.get("native_max_position_embeddings") or (32768 if is_large else 16384)),
-                            "max_model_len": 32768 if is_large else 16384,
+                            "max_model_len": int(entry.get("max_model_len") or entry.get("native_max_position_embeddings") or (32768 if is_large else 16384)),
                             "max_output_tokens": 8192,
                             "storage_uri": None,
                             "description": f"Custom model profile for {alias}",
@@ -4518,7 +4546,7 @@ def resolve_model_profile(
             "G4": "BF16",
         },
         "native_max_position_embeddings": int(mod_cfg.get("max_position_embeddings") or (32768 if (is_large or is_xl) else 16384)),
-        "max_model_len": 32768 if (is_large or is_xl) else 16384,
+        "max_model_len": int(mod_cfg.get("max_position_embeddings") or (32768 if (is_large or is_xl) else 16384)),
         "max_output_tokens": 8192,
         "storage_uri": None,
         "description": f"Custom HuggingFace model profile for {query}",
@@ -4587,7 +4615,6 @@ def resolve_model_precision_variant(
         online_quant_cfg = copy.deepcopy(variant.get("online_quantization_config"))
         bits = int(variant.get("bits", 16 if norm_code == "BF16" else (8 if norm_code == "FP8" else 4)))
         has_mtp = bool(variant.get("has_mtp", False))
-        allowed_gpus = list(variant["allowed_gpus"]) if isinstance(variant.get("allowed_gpus"), (list, tuple)) else None
     else:
         # Custom / unlisted HuggingFace repo without declared precision_variants: pass checkpoint directly to vLLM
         gpu_weights_gib = float(profile.get("gpu_weights_gib") or profile.get("weights_gb") or 0.0)
@@ -4612,7 +4639,6 @@ def resolve_model_precision_variant(
         online_quant_cfg = None
         bits = 16 if norm_code == "BF16" else (8 if norm_code in ("FP8", "FP8_ONLINE", "Q8") else 4)
         has_mtp = bool(profile.get("has_mtp", False))
-        allowed_gpus = None
 
     out_variant: Dict[str, Any] = {
         "alias": profile["alias"],
@@ -4636,8 +4662,6 @@ def resolve_model_precision_variant(
         "storage_uri": profile.get("storage_uri"),
         "template_family": profile.get("template_family", "qwen3_chatml"),
     }
-    if allowed_gpus is not None:
-        out_variant["allowed_gpus"] = [str(g) for g in allowed_gpus]
     return out_variant
 
 
@@ -4729,7 +4753,7 @@ def _match_gguf_artifact(
     if not filtered:
         return None, [f"No declared GGUF artifact matches requested variant '{requested_precision}'."]
 
-    combined_budget = float(vram_total_gib) + float(host_ram_avail_gib) - 6.0
+    combined_budget = float(vram_total_gib) + float(host_ram_avail_gib)
     for art in filtered:
         if require_mmproj and not str(art.get("mmproj_filename") or "").strip():
             reasons.append(
@@ -4745,7 +4769,7 @@ def _match_gguf_artifact(
             continue
         if est_total > 0.0 and est_total > combined_budget + 1e-6:
             reasons.append(
-                f"GGUF {art.get('variant')} ({art.get('hf_repo_id')}): requires {est_total:.2f} GiB > combined VRAM+RAM budget {combined_budget:.2f} GiB ({vram_total_gib:.2f} GiB VRAM + {host_ram_avail_gib:.2f} GiB RAM - 6.0 GiB)"
+                f"GGUF {art.get('variant')} ({art.get('hf_repo_id')}): requires {est_total:.2f} GiB > combined physical VRAM+RAM ceiling {combined_budget:.2f} GiB ({vram_total_gib:.2f} GiB VRAM + {host_ram_avail_gib:.2f} GiB RAM)"
             )
             continue
         return art, reasons
@@ -4884,7 +4908,7 @@ def select_engine_and_artifact(
             }
         var_tpu = resolve_model_precision_variant(canonical_alias, precision=eff_req_prec, gpu_tier=tier, config=config)
         tpu_w = float(var_tpu["gpu_weights_gib"])
-        if tpu_w <= eff_vram - 1.5 + 1e-6:
+        if tpu_w < eff_vram * VLLM_DEFAULT_GPU_MEMORY_UTILIZATION:
             return {
                 "compatible": True,
                 "code": "ok",
@@ -4922,33 +4946,36 @@ def select_engine_and_artifact(
             "diagnostic": f"TPU '{tier}' ({eff_vram:.2f} GiB HBM) cannot hold '{canonical_alias}@{var_tpu['precision']}' ({tpu_w:.2f} GiB weights).",
         }
 
-    # Helper to test a single vLLM precision variant against coarse physical fit rules (Contract 3 §3.3)
-    def _check_vllm_variant(var: Mapping[str, Any]) -> Tuple[bool, bool, str]:
+    # Helper to test a single vLLM precision variant against factual physical boundaries (zero headroom subtraction)
+    def _check_vllm_variant(var: Mapping[str, Any], *, explicit_vllm_pin: bool = False) -> Tuple[bool, bool, str]:
         prec_code = str(var.get("precision") or "")
-        allowed = var.get("allowed_gpus")
-        if isinstance(allowed, (list, tuple)) and allowed and tier not in allowed:
-            return False, False, (
-                f"vLLM {prec_code} ({var.get('hf_repo_id')}): tier '{tier}' not in allowed_gpus {list(allowed)}"
-            )
         gpu_w = float(var.get("gpu_weights_gib", var.get("weights_gb", 0.0)))
+        resident_w = _variant_resident_gpu_weights_gib(var, enable_vision=enable_vision)
         disk_g = float(var.get("disk_gib", gpu_w))
         ple_g = float(var.get("ple_host_ram_gib", 0.0) or 0.0)
-        if gpu_w > 0.0 and gpu_w > (eff_vram - 1.5) + 1e-6:
-            return False, False, (
-                f"vLLM {prec_code} ({var.get('hf_repo_id')}): GPU weights {gpu_w:.2f} GiB > usable VRAM threshold {eff_vram - 1.5:.2f} GiB ({eff_vram:.2f} GiB total)"
-            )
+        if explicit_vllm_pin:
+            if gpu_w > 0.0 and gpu_w >= eff_vram:
+                return False, False, (
+                    f"vLLM {prec_code} ({var.get('hf_repo_id')}): GPU weights {gpu_w:.2f} GiB >= physical VRAM {eff_vram:.2f} GiB"
+                )
+        else:
+            vram_pool = eff_vram * VLLM_DEFAULT_GPU_MEMORY_UTILIZATION
+            if resident_w > 0.0 and resident_w >= vram_pool:
+                return False, False, (
+                    f"vLLM {prec_code} ({var.get('hf_repo_id')}): resident GPU weights {resident_w:.2f} GiB >= vLLM pool {vram_pool:.2f} GiB ({VLLM_DEFAULT_GPU_MEMORY_UTILIZATION:.2f} * {eff_vram:.2f} GiB VRAM)"
+                )
         if eff_disk is not None and disk_g > 0.0 and (disk_g + 15.0) > eff_disk + 1e-6:
             return False, False, (
                 f"vLLM {prec_code} ({var.get('hf_repo_id')}): disk {disk_g:.2f} GiB + 15.0 GiB safety margin > {eff_disk:.2f} GiB free disk"
             )
         engram_disk = False
-        if ple_g > 0.0 and (ple_g + 4.0) > eff_ram + 1e-6:
+        if ple_g > 0.0 and ple_g >= eff_ram:
             # Allow Qwen4 native disk_offload escape hatch if disk can absorb it; else fail
             if eff_disk is None or (disk_g + 15.0) <= eff_disk + 1e-6:
                 engram_disk = True
             else:
                 return False, False, (
-                    f"vLLM {prec_code}: PLE host RAM {ple_g:.2f} GiB + 4.0 GiB margin > {eff_ram:.2f} GiB available host RAM"
+                    f"vLLM {prec_code}: PLE host RAM {ple_g:.2f} GiB >= physical host RAM {eff_ram:.2f} GiB"
                 )
         return True, engram_disk, "ok"
 
@@ -4985,7 +5012,7 @@ def select_engine_and_artifact(
         is_ple_q4 = bool(profile.get("ple_offload") or is_q4)
         placement = (
             "hybrid_gpu_cpu_offload"
-            if (is_ple_q4 or est_tot <= 0.0 or eff_vram <= 0.0 or est_tot > (eff_vram - 2.0) + 1e-6)
+            if (is_ple_q4 or est_tot <= 0.0 or eff_vram <= 0.0 or est_tot >= eff_vram)
             else "gpu_resident"
         )
         return {
@@ -5046,12 +5073,6 @@ def select_engine_and_artifact(
         decl_ggufs = list(profile.get("gguf_artifacts") or [])
         if not decl_ggufs:
             return None, [f"No GGUF artifact declared for '{canonical_alias}'. Supply --gguf-repo / --gguf-file to run via llama.cpp."]
-        # Without explicit --gguf-repo/--gguf-file, respect model's supported_hardware_tiers when strict
-        sup_tiers = list(profile.get("supported_hardware_tiers") or [])
-        if not explicit_only and (is_q4 or profile.get("strict_precision_variants")) and sup_tiers and tier not in sup_tiers:
-            return None, [
-                f"Hardware tier '{tier}' is outside supported tiers {sup_tiers} for '{canonical_alias}'."
-            ]
         fit_art, reasons = _match_gguf_artifact(
             decl_ggufs,
             requested_precision=eff_req_prec,
@@ -5162,20 +5183,13 @@ def select_engine_and_artifact(
 
     # Rule 2: Explicit vLLM (never silently falls back to llama.cpp or PyTorch)
     if eff_engine_pref == "vllm":
+        explicit_vllm_pin = bool(eff_req_prec)
         for var in _ordered_vllm_candidates(include_online=True):
-            ok, engram_disk, reason = _check_vllm_variant(var)
+            ok, engram_disk, reason = _check_vllm_variant(var, explicit_vllm_pin=explicit_vllm_pin)
             if ok:
                 return _build_vllm_success(var, engram_disk)
             failure_reasons.append(reason)
         rec_gpu = eff_pref_gpu
-        if eff_req_prec:
-            try:
-                v_req = resolve_model_precision_variant(canonical_alias, precision=eff_req_prec, gpu_tier=tier, config=config)
-                ag = v_req.get("allowed_gpus")
-                if isinstance(ag, list) and ag:
-                    rec_gpu = str(ag[0])
-            except ValueError:
-                pass
         return {
             "compatible": False,
             "code": "insufficient_vram",
@@ -5219,8 +5233,7 @@ def select_engine_and_artifact(
             if ok:
                 return _build_vllm_success(var, engram_disk)
             failure_reasons.append(reason)
-            ag = var.get("allowed_gpus")
-            rec_gpu = str(ag[0]) if (isinstance(ag, list) and ag) else eff_pref_gpu
+            rec_gpu = eff_pref_gpu
             return {
                 "compatible": False,
                 "code": "insufficient_vram",
@@ -5321,17 +5334,9 @@ def route_gpu_for_model_alias(
         effective_gpu = normalize_hardware_tier(str(eff_override), allow_auto=False)
     elif eff_precision:
         var_check = resolve_model_precision_variant(profile["alias"], precision=eff_precision, config=config)
-        allowed_var_gpus = var_check.get("allowed_gpus")
-        req_w = float(var_check["gpu_weights_gib"])
+        req_w = _variant_resident_gpu_weights_gib(var_check, enable_vision=bool(enable_vision))
         effective_gpu = preferred_gpu
-        if isinstance(allowed_var_gpus, list) and allowed_var_gpus and effective_gpu not in allowed_var_gpus:
-            ascending_allowed = sorted(
-                [t for t in allowed_var_gpus if t in GPU_TIER_SPECS],
-                key=lambda t: (float(GPU_TIER_SPECS[t]["usable_vram_gib"]), int(GPU_TIER_SPECS[t]["rank"])),
-            )
-            if ascending_allowed:
-                effective_gpu = ascending_allowed[0]
-        elif float(GPU_TIER_SPECS[effective_gpu]["usable_vram_gib"]) < req_w + 1.5:
+        if float(GPU_TIER_SPECS[effective_gpu]["usable_vram_gib"]) * VLLM_DEFAULT_GPU_MEMORY_UTILIZATION <= req_w:
             ascending_tiers = sorted(
                 ALL_HARDWARE_TIERS,
                 key=lambda t: (float(GPU_TIER_SPECS[t]["usable_vram_gib"]), int(GPU_TIER_SPECS[t]["rank"])),
@@ -5339,7 +5344,7 @@ def route_gpu_for_model_alias(
             gpu_candidates = [
                 t for t in ascending_tiers
                 if GPU_TIER_SPECS[t]["accelerator_type"] == "GPU"
-                and float(GPU_TIER_SPECS[t]["usable_vram_gib"]) >= req_w + 1.5
+                and req_w < float(GPU_TIER_SPECS[t]["usable_vram_gib"]) * VLLM_DEFAULT_GPU_MEMORY_UTILIZATION
             ]
             if gpu_candidates:
                 effective_gpu = gpu_candidates[0]
@@ -5382,7 +5387,7 @@ def _check_hardware_tier_and_precision_eligibility(
     variant_info: Optional[Mapping[str, Any]],
     gpu_tier: str,
 ) -> Optional[str]:
-    """Enforces factual hardware tier & precision eligibility (CUDA-only, supported_hardware_tiers, variant allowed_gpus).
+    """Enforces strictly factual accelerator eligibility (e.g., CUDA-only models rejected on TPU tiers).
 
     Returns `None` when eligible, or an actionable plain-English failure diagnostic when incompatible.
     """
@@ -5393,37 +5398,13 @@ def _check_hardware_tier_and_precision_eligibility(
     is_q4 = is_qwen4_model(profile)
     cuda_only = bool(profile.get("cuda_only") or is_q4)
     supported_tiers = list(profile.get("supported_hardware_tiers") or profile.get("supported_gpus") or [])
-    allowed_precisions = list((profile.get("precision_variants") or {}).keys())
 
     if cuda_only and tier_spec.get("accelerator_type") == "TPU":
-        valid_str = ", ".join(supported_tiers) if supported_tiers else "G4, H100, A100-80GB"
+        valid_str = ", ".join(supported_tiers) if supported_tiers else "G4, H100, A100-80GB, A100"
         return (
             f"Hardware tier '{gpu_tier}' (TPU) is not supported for '{alias}': CUDA-only models require "
             f"an eligible NVIDIA Colab GPU ({valid_str})."
         )
-
-    if (is_q4 or profile.get("strict_precision_variants")) and supported_tiers and gpu_tier not in supported_tiers:
-        valid_str = ", ".join(supported_tiers)
-        prec_str = ", ".join(allowed_precisions) if allowed_precisions else "default"
-        return (
-            f"Hardware tier '{gpu_tier}' ({tier_spec['usable_vram_gib']:.2f} GiB {tier_spec['memory_type']}) is incompatible "
-            f"with '{alias}'. Valid GPU tier(s): [{valid_str}] (supported precisions: [{prec_str}])."
-        )
-
-    if isinstance(variant_info, Mapping):
-        allowed_gpus = variant_info.get("allowed_gpus")
-        if isinstance(allowed_gpus, (list, tuple)) and allowed_gpus and gpu_tier not in allowed_gpus:
-            prec = str(variant_info.get("precision") or "")
-            allowed_str = ", ".join(str(g) for g in allowed_gpus)
-            hint = ""
-            if "G4" in allowed_gpus and len(allowed_gpus) == 1:
-                hint = " G4 (96 GB Blackwell) is required for this precision."
-            if gpu_tier in supported_tiers and "FP8" in (profile.get("precision_variants") or {}):
-                hint += f" Use '{alias}@FP8' to run on {gpu_tier}."
-            return (
-                f"Precision '{prec}' for '{alias}' is not eligible on '{gpu_tier}' "
-                f"({tier_spec['usable_vram_gib']:.2f} GiB). Allowed GPU tier(s) for {prec}: [{allowed_str}].{hint}"
-            )
     return None
 
 
@@ -5569,11 +5550,8 @@ def select_optimal_gpu_tier(
             _, inline_prec = raw_alias.split("@", 1)
             if inline_prec.strip():
                 var_info = resolve_model_precision_variant(profile["alias"], precision=inline_prec.strip(), config=eff_cfg)
-                allowed_gpus = var_info.get("allowed_gpus")
-                if isinstance(allowed_gpus, list) and allowed_gpus and pref not in allowed_gpus:
-                    return str(allowed_gpus[0])
-                req_w = float(var_info.get("gpu_weights_gib", 0.0))
-                if pref in GPU_TIER_SPECS and float(GPU_TIER_SPECS[pref]["usable_vram_gib"]) < req_w + 1.5:
+                req_w = _variant_resident_gpu_weights_gib(var_info)
+                if pref in GPU_TIER_SPECS and float(GPU_TIER_SPECS[pref]["usable_vram_gib"]) * VLLM_DEFAULT_GPU_MEMORY_UTILIZATION <= req_w:
                     asc = sorted(
                         ALL_HARDWARE_TIERS,
                         key=lambda t: (float(GPU_TIER_SPECS[t]["usable_vram_gib"]), int(GPU_TIER_SPECS[t]["rank"])),
@@ -5581,7 +5559,7 @@ def select_optimal_gpu_tier(
                     cands = [
                         t for t in asc
                         if GPU_TIER_SPECS[t]["accelerator_type"] == "GPU"
-                        and float(GPU_TIER_SPECS[t]["usable_vram_gib"]) >= req_w + 1.5
+                        and req_w < float(GPU_TIER_SPECS[t]["usable_vram_gib"]) * VLLM_DEFAULT_GPU_MEMORY_UTILIZATION
                     ]
                     if cands:
                         return cands[0]
@@ -5642,7 +5620,6 @@ def _resolve_gguf_slot_variant(
                 "template_family": str(profile.get("template_family", "qwen3_chatml")),
                 "source": str(profile.get("source", "hf_hub")),
                 "storage_uri": profile.get("storage_uri"),
-                "allowed_gpus": None,
                 "engine": "llama.cpp",
                 "gguf_artifact": dict(art),
             }
@@ -5954,8 +5931,8 @@ def verify_stack_vram_compatibility(
       and excluding `n_i == 0` inactive models (`vram_allocated_gb=0.0`).
     - For solo (`x_active == 1`) checks, delegates eligibility directly to `select_engine_and_artifact`
       so dual-engine `vLLM` + `llama.cpp` hybrid GPU+CPU offload paths share one truthful SSOT.
-    - For co-resident stacks (`2 <= x_active <= 3`), enforces factual hardware-tier/precision eligibility
-      and coarse weight fit `sum(gpu_weights_gib) <= usable_vram_gib - 1.5`.
+    - For co-resident stacks (`2 <= x_active <= 3`), enforces factual accelerator eligibility
+      and vLLM pool fit `sum(gpu_weights_gib) < usable_vram_gib * VLLM_DEFAULT_GPU_MEMORY_UTILIZATION`.
     """
     eff_cfg = (
         config
@@ -6071,7 +6048,7 @@ def verify_stack_vram_compatibility(
             if hw_reject_diag is not None:
                 break
 
-        compatible = (hw_reject_diag is None) and (total_weights_gb <= (avail_mem - 1.5) + 1e-6)
+        compatible = (hw_reject_diag is None) and (total_weights_gb < (avail_mem * VLLM_DEFAULT_GPU_MEMORY_UTILIZATION))
         slot_summary = " + ".join(
             f"{s['alias']}@{s['precision']} ({s['gpu_weights_gib']:.1f} GiB)" for s in resolved_slots
         )
@@ -6293,7 +6270,7 @@ def verify_stack_vram_compatibility(
         if hw_reject_diag_active is not None:
             break
 
-    compatible = (hw_reject_diag_active is None) and (total_weights_gb <= (avail_mem - 1.5) + 1e-6)
+    compatible = (hw_reject_diag_active is None) and (total_weights_gb < (avail_mem * VLLM_DEFAULT_GPU_MEMORY_UTILIZATION))
     slot_summary = " + ".join(
         f"{s['alias']}@{s['precision']} (n={s['agent_count']}, {s['weights_gb']:.1f} GiB)" for s in active_slots
     )
@@ -6359,8 +6336,8 @@ def resolve_multi_model_agent_allocation(
       and `inactive_models` (`n_i == 0`, unloaded, `0.0 GiB` VRAM).
     - Solo (`x_active == 1`) eligibility delegates directly to `select_engine_and_artifact` so dual-engine
       `vLLM` and `llama.cpp` hybrid GPU+CPU offload paths share one truthful SSOT.
-    - Co-resident stacks (`2 <= x_active <= 3`) enforce `sum(gpu_weights_gib) <= usable_vram_gib - 1.5`
-      plus factual hardware eligibility.
+    - Co-resident stacks (`2 <= x_active <= 3`) enforce `sum(gpu_weights_gib) < usable_vram_gib * VLLM_DEFAULT_GPU_MEMORY_UTILIZATION`
+      plus factual accelerator eligibility.
     """
     eff_cfg = (
         config
@@ -6425,7 +6402,6 @@ def resolve_multi_model_agent_allocation(
                     "storage_uri": resolved.get("storage_uri"),
                     "agent_count": cnt,
                     "catalog_weights_gb": float(resolved["gpu_weights_gib"]),
-                    "allowed_gpus": resolved.get("allowed_gpus"),
                     "preferred_gpu": prof.get("preferred_gpu"),
                     "supported_hardware_tiers": prof.get("supported_hardware_tiers") or prof.get("supported_gpus"),
                     "modality": str(prof.get("modality", "text") or "text"),
@@ -6501,7 +6477,7 @@ def resolve_multi_model_agent_allocation(
                 hw_err = _check_hardware_tier_and_precision_eligibility(prof, m, cand_tier)
                 if hw_err is not None:
                     tier_violations.append(hw_err)
-            vram_fits = total_w <= (avail_mem - 1.5) + 1e-6
+            vram_fits = total_w < (avail_mem * VLLM_DEFAULT_GPU_MEMORY_UTILIZATION)
             compatible = vram_fits and (len(tier_violations) == 0)
 
         enriched_active: List[Dict[str, Any]] = []
@@ -6856,31 +6832,31 @@ def resolve_hardware_stack(
 
 QUANT_METHOD_REQUIRED_PACKAGES: Dict[str, List[str]] = {
     "gptq": [
-        "vllm==0.33.0",
+        "vllm==0.35.0",
         "fastsafetensors",
     ],
     "gptq_4bit": [
-        "vllm==0.33.0",
+        "vllm==0.35.0",
         "fastsafetensors",
     ],
     "awq": [
-        "vllm==0.33.0",
+        "vllm==0.35.0",
         "fastsafetensors",
     ],
     "awq_4bit": [
-        "vllm==0.33.0",
+        "vllm==0.35.0",
         "fastsafetensors",
     ],
     "nvfp4": ["fastsafetensors"],
     "mxfp4": ["fastsafetensors"],
-    "fp8": ["vllm==0.33.0", "compressed-tensors==0.17.0", "fastsafetensors"],
-    "fp8_per_block": ["vllm==0.33.0", "compressed-tensors==0.17.0", "fastsafetensors"],
-    "compressed-tensors": ["vllm==0.33.0", "compressed-tensors==0.17.0", "fastsafetensors"],
+    "fp8": ["vllm==0.35.0", "fastsafetensors"],
+    "fp8_per_block": ["vllm==0.35.0", "fastsafetensors"],
+    "compressed-tensors": ["vllm==0.35.0", "fastsafetensors"],
     "gguf": ["huggingface_hub[hf_transfer]", "hf_transfer"],
     "diffusion": ["diffusers", "accelerate>=0.34.0"],
     "diffusion_pipeline": ["diffusers", "accelerate>=0.34.0"],
-    "bfloat16": ["vllm==0.33.0", "fastsafetensors", "accelerate>=0.34.0", "transformers>=4.49.0"],
-    "float16": ["vllm==0.33.0", "fastsafetensors", "accelerate>=0.34.0", "transformers>=4.49.0"],
+    "bfloat16": ["vllm==0.35.0", "fastsafetensors", "accelerate>=0.34.0", "transformers>=4.49.0"],
+    "float16": ["vllm==0.35.0", "fastsafetensors", "accelerate>=0.34.0", "transformers>=4.49.0"],
 }
 
 COLAB_SERVING_REQUIRED_PACKAGES: List[str] = [
@@ -7045,7 +7021,7 @@ def resolve_required_runtime_packages(
                     _add_pkg(p)
 
     if has_qwen4_item and not has_non_qwen4_llm:
-        required = [p for p in required if p != "transformers>=4.49.0" and not p.startswith("vllm==0.33.")]
+        required = [p for p in required if p != "transformers>=4.49.0" and not p.startswith("vllm==")]
 
     return required
 
@@ -7607,8 +7583,6 @@ def export_colab_catalog_payload(config: Optional[Dict[str, Any]] = None) -> Dic
                 "disk_gib": float(v_meta.get("disk_gib", gpu_w)),
                 "has_mtp": bool(v_meta.get("has_mtp", False)),
             }
-            if isinstance(v_meta.get("allowed_gpus"), (list, tuple)):
-                v_out["allowed_gpus"] = [str(g) for g in v_meta["allowed_gpus"]]
             clean_variants[str(v_code)] = v_out
 
         models_export[alias] = {
@@ -7638,8 +7612,10 @@ def export_colab_catalog_payload(config: Optional[Dict[str, Any]] = None) -> Dic
             "loader_class_name": prof.get("loader_class_name", "AutoModelForCausalLM"),
             "template_family": prof.get("template_family"),
             "stop_token_ids": list(prof.get("stop_token_ids") or []),
-            "native_max_position_embeddings": int(
-                prof.get("native_max_position_embeddings") or prof.get("max_model_len") or 32768
+            "native_max_position_embeddings": (
+                int(prof["native_max_position_embeddings"])
+                if prof.get("native_max_position_embeddings")
+                else (int(prof["max_model_len"]) if prof.get("max_model_len") else None)
             ),
             "max_output_tokens": int(prof.get("max_output_tokens") or 8192),
             "vllm_parser_spec": (
@@ -7673,6 +7649,7 @@ def export_colab_catalog_payload(config: Optional[Dict[str, Any]] = None) -> Dic
             "wheel_spec": QWEN4_VLLM_WHEEL_SPEC,
             "runtime_packages": list(QWEN4_RUNTIME_PACKAGES),
         },
+        "vllm_default_gpu_memory_utilization": VLLM_DEFAULT_GPU_MEMORY_UTILIZATION,
         "vllm_standard_runtime": copy.deepcopy(VLLM_STANDARD_RUNTIME),
         "llama_cpp_runtime": copy.deepcopy(LLAMA_CPP_RUNTIME),
         "gpu_tier_specs": tier_specs,

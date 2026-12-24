@@ -159,7 +159,6 @@ def _make_canonical_v2_catalog_payload() -> Dict[str, Any]:
                     "weights_gb": 16.5,
                     "ple_host_ram_gib": 0.0,
                     "disk_gib": 17.5,
-                    "allowed_gpus": ["G4", "H100", "A100-80GB", "A100", "L4"],
                 },
                 "BF16": {
                     "hf_repo_id": "Qwen/Qwen3.8-27B",
@@ -167,7 +166,6 @@ def _make_canonical_v2_catalog_payload() -> Dict[str, Any]:
                     "weights_gb": 51.0,
                     "ple_host_ram_gib": 0.0,
                     "disk_gib": 52.0,
-                    "allowed_gpus": ["G4", "H100", "A100-80GB"],
                 },
             },
             "gguf_artifacts": [
@@ -193,7 +191,6 @@ def _make_canonical_v2_catalog_payload() -> Dict[str, Any]:
                     "weights_gb": 65.0,
                     "ple_host_ram_gib": 0.0,
                     "disk_gib": 66.0,
-                    "allowed_gpus": ["G4", "H100", "A100-80GB"],
                 },
             },
             "gguf_artifacts": [
@@ -216,7 +213,7 @@ def _make_canonical_v2_catalog_payload() -> Dict[str, Any]:
             "hf_repo_id": "Qwen/Qwen4-35B-A3B",
             "quantized_hf_repo_id": "Qwen/Qwen4-35B-A3B-FP8",
             "preferred_gpu": "H100",
-            "default_precision_by_gpu": {"G4": "FP8", "H100": "FP8", "A100-80GB": "FP8"},
+            "default_precision_by_gpu": {"G4": "FP8", "H100": "FP8", "A100-80GB": "FP8", "A100": "MXFP4_ONLINE"},
             "precision_variants": {
                 "FP8": {
                     "hf_repo_id": "Qwen/Qwen4-35B-A3B-FP8",
@@ -227,7 +224,6 @@ def _make_canonical_v2_catalog_payload() -> Dict[str, Any]:
                     "ple_host_ram_gib": 19.07,
                     "disk_gib": 56.03,
                     "has_mtp": True,
-                    "allowed_gpus": ["G4", "H100", "A100-80GB"],
                 },
                 "BF16": {
                     "hf_repo_id": "Qwen/Qwen4-35B-A3B",
@@ -238,7 +234,21 @@ def _make_canonical_v2_catalog_payload() -> Dict[str, Any]:
                     "ple_host_ram_gib": 38.15,
                     "disk_gib": 105.84,
                     "has_mtp": True,
-                    "allowed_gpus": ["G4"],
+                },
+                "MXFP4_ONLINE": {
+                    "hf_repo_id": "Qwen/Qwen4-35B-A3B",
+                    "gpu_weights_gib": 21.20,
+                    "weights_gb": 21.20,
+                    "mtp_weights_gib": 1.60,
+                    "vision_weights_gib": 0.83,
+                    "ple_host_ram_gib": 38.15,
+                    "disk_gib": 105.84,
+                    "has_mtp": True,
+                    "online_quantization": "mxfp4",
+                    "online_quantization_config": {
+                        "linear": {"activation": None, "weight": None},
+                        "moe": {"weight": "mxfp4", "activation": None},
+                    },
                 },
             },
             "gguf_artifacts": [],
@@ -264,7 +274,6 @@ def _make_canonical_v2_catalog_payload() -> Dict[str, Any]:
                     "ple_host_ram_gib": 19.07,
                     "disk_gib": 56.78,
                     "has_mtp": True,
-                    "allowed_gpus": ["G4", "H100", "A100-80GB"],
                 },
                 "NVFP4": {
                     "hf_repo_id": "Blackfrost-AI/Cyber-Frost-35B-NVFP4",
@@ -275,7 +284,6 @@ def _make_canonical_v2_catalog_payload() -> Dict[str, Any]:
                     "ple_host_ram_gib": 19.07,
                     "disk_gib": 43.66,
                     "has_mtp": True,
-                    "allowed_gpus": ["G4", "H100", "A100-80GB", "A100"],
                 },
                 "BF16": {
                     "hf_repo_id": "Blackfrost-AI/Cyber-Frost-35B",
@@ -286,7 +294,6 @@ def _make_canonical_v2_catalog_payload() -> Dict[str, Any]:
                     "ple_host_ram_gib": 38.15,
                     "disk_gib": 105.84,
                     "has_mtp": True,
-                    "allowed_gpus": ["G4", "H100", "A100-80GB"],
                 },
             },
             "gguf_artifacts": [
@@ -329,7 +336,6 @@ def _make_canonical_v2_catalog_payload() -> Dict[str, Any]:
                     "ple_host_ram_gib": 38.15,
                     "disk_gib": 105.84,
                     "has_mtp": True,
-                    "allowed_gpus": ["G4", "H100", "A100-80GB"],
                 },
                 "MXFP4_ONLINE": {
                     "hf_repo_id": "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED",
@@ -345,7 +351,6 @@ def _make_canonical_v2_catalog_payload() -> Dict[str, Any]:
                         "linear": {"activation": None, "weight": None},
                         "moe": {"weight": "mxfp4", "activation": None},
                     },
-                    "allowed_gpus": ["G4", "H100", "A100-80GB", "A100"],
                 },
             },
             "gguf_artifacts": [
@@ -408,11 +413,12 @@ def _make_canonical_v2_catalog_payload() -> Dict[str, Any]:
             "wheel_spec": cs.QWEN4_VLLM_WHEEL_SPEC,
             "runtime_packages": ["transformers>=5.25.0,<5.26.0", "tiktoken", "ninja", "pillow", "hf_transfer", "fastsafetensors"],
         },
+        "vllm_default_gpu_memory_utilization": 0.90,
         "vllm_standard_runtime": {
             "venv_dir": "/opt/vllm-venv",
             "vllm_bin": "/opt/vllm-venv/bin/vllm",
-            "vllm_spec": "vllm==0.33.0",
-            "runtime_packages": ["ninja", "pillow", "hf_transfer", "fastsafetensors", "compressed-tensors==0.17.0"],
+            "vllm_spec": "vllm==0.35.0",
+            "runtime_packages": ["ninja", "pillow", "hf_transfer", "fastsafetensors"],
         },
         "llama_cpp_runtime": {
             "install_dir": "/opt/llama-cpp",
@@ -568,6 +574,12 @@ class TestFS015SliceBZeroMathAndHardwareAudit(unittest.TestCase):
             "_SUPERVISOR_MODEL_SPECS",
             "_SUPERVISOR_GPU_TIERS",
             "DynamicBatchCoordinator",
+            "parse_vllm_reported_max_model_len",
+            "_VLLM_ESTIMATED_MAX_LEN_RE",
+            "reported_max_model_len",
+            "allow_context_retry",
+            "tight_qwen4_bf16",
+            "tot * 0.85",
         ]
         targets = [
             REPO_ROOT / "curation" / "colab_server.py",
@@ -770,22 +782,61 @@ class TestFS015NativeVLLMAndLlamaCppArgv(unittest.TestCase):
             self.assertEqual(argv[argv.index("--dtype") + 1], "auto")
             self.assertIn("--kv-cache-dtype", argv)
             self.assertEqual(argv[argv.index("--kv-cache-dtype") + 1], "auto")
-            self.assertNotIn("--max-model-len", argv)
+            # FS-032 Part 2: auto mode delegates context length natively via `--max-model-len auto`
+            self.assertIn("--max-model-len", argv)
+            self.assertEqual(argv[argv.index("--max-model-len") + 1], "auto")
+            self.assertIsNone(built["resolved_flags"]["max_model_len"])
+            self.assertEqual(built["resolved_flags"]["max_model_len_mode"], "auto")
             self.assertIn("--enable-prefix-caching", argv)
             self.assertIn("--enable-chunked-prefill", argv)
             self.assertIn("--disable-flashinfer-autotune", argv)
             self.assertIn("--language-model-only", argv)
             self.assertIn("--speculative-config", argv)
-            # Safe Qwen4 concurrency cap on sm_80 (vllm#72161)
+            # Safe Qwen4 concurrency cap (vllm#72161)
             self.assertIn("--max-num-seqs", argv)
             self.assertLessEqual(int(argv[argv.index("--max-num-seqs") + 1]), 32)
             self.assertEqual(built["resolved_flags"]["memory_placement"], "gpu_with_cpu_ple_offload")
 
-    def test_vllm_bounded_retry_on_estimated_max_model_len(self) -> None:
+            # ISA-safe KV cache dtype on sm_89 (Ada L4): MUST stay `auto` (never nvfp4!)
+            built_sm89 = cs.build_vllm_serve_args(
+                model_alias="qwen4-cyberfrost-35b",
+                checkpoint_target=str(ckpt),
+                port=8001,
+                total_vram_gb=22.5,
+                free_vram_gb=22.0,
+                compute_capability=(8, 9),
+                gpu_tier="L4",
+                precision="NVFP4",
+                enable_vision=False,
+                vllm_bin="/opt/vllm-qwen4-venv/bin/vllm",
+                catalog_payload=self.cat,
+            )
+            self.assertEqual(built_sm89["argv"][built_sm89["argv"].index("--kv-cache-dtype") + 1], "auto")
+            self.assertNotIn("--attention-config.indexer_kv_dtype", built_sm89["argv"])
+
+            # Explicit override passes verbatim
+            built_exp = cs.build_vllm_serve_args(
+                model_alias="qwen4-cyberfrost-35b",
+                checkpoint_target=str(ckpt),
+                port=8001,
+                total_vram_gb=39.5,
+                free_vram_gb=38.0,
+                compute_capability=(8, 0),
+                gpu_tier="A100",
+                precision="NVFP4",
+                max_model_len=65536,
+                enable_vision=False,
+                vllm_bin="/opt/vllm-qwen4-venv/bin/vllm",
+                catalog_payload=self.cat,
+            )
+            self.assertEqual(built_exp["argv"][built_exp["argv"].index("--max-model-len") + 1], "65536")
+            self.assertEqual(built_exp["resolved_flags"]["max_model_len"], 65536)
+
+    def test_vllm_single_pass_native_auto_context_boot(self) -> None:
         import tempfile
         with tempfile.TemporaryDirectory() as td:
             ckpt = _write_fake_safetensors_dir(Path(td) / "qwen4-bf16", has_mtp=False, has_ple=True)
-            srv, port = _start_mock_upstream_http(engine_kind="vllm", model_id="qwen4-obliteratus-35b", max_model_len=65536)
+            srv, port = _start_mock_upstream_http(engine_kind="vllm", model_id="qwen4-obliteratus-35b", max_model_len=196608)
             spawn_argvs: List[List[str]] = []
 
             class _FakeProc:
@@ -799,15 +850,6 @@ class TestFS015NativeVLLMAndLlamaCppArgv(unittest.TestCase):
             def _fake_popen(argv: List[str], **kwargs: Any) -> _FakeProc:
                 spawn_argvs.append(list(argv))
                 stdout_fh = kwargs.get("stdout")
-                if len(spawn_argvs) == 1:
-                    if stdout_fh:
-                        stdout_fh.write(
-                            "ValueError: To serve at least one request with the models's max seq len (262144), "
-                            "(20.5 GiB KV cache is needed, which is larger than the available KV cache memory (12.1 GiB)). "
-                            "Based on the available memory, the estimated maximum model length is 71680.\n"
-                        )
-                        stdout_fh.flush()
-                    return _FakeProc(999001, alive=False)
                 if stdout_fh:
                     stdout_fh.write("Uvicorn running on http://127.0.0.1\n")
                     stdout_fh.flush()
@@ -828,25 +870,24 @@ class TestFS015NativeVLLMAndLlamaCppArgv(unittest.TestCase):
                         compute_capability=(8, 0),
                         gpu_tier="A100-80GB",
                         precision="BF16",
+                        host_ram_gb=155.5,
                         catalog_payload=self.cat,
                     )
-                self.assertEqual(len(spawn_argvs), 2)
-                self.assertNotIn("--max-model-len", spawn_argvs[0])
-                self.assertIn("--max-model-len", spawn_argvs[1])
-                retried_len = int(spawn_argvs[1][spawn_argvs[1].index("--max-model-len") + 1])
-                self.assertGreaterEqual(retried_len, 4096)
-                self.assertLessEqual(retried_len, 71680)
-                self.assertEqual(retried_len % 1024, 0)
-                self.assertEqual(slot.active_context_length, 65536)
+                # Strictly 1 single boot pass with native `--max-model-len auto` and live `/v1/models` readback
+                self.assertEqual(len(spawn_argvs), 1)
+                self.assertIn("--max-model-len", spawn_argvs[0])
+                self.assertEqual(spawn_argvs[0][spawn_argvs[0].index("--max-model-len") + 1], "auto")
+                self.assertEqual(slot.active_context_length, 196608)
+                self.assertEqual(slot.max_model_len, 196608)
                 self.assertEqual(slot.engine, "vllm")
             finally:
                 srv.shutdown()
                 srv.server_close()
 
-    def test_vllm_no_retry_when_estimated_max_len_below_4096(self) -> None:
+    def test_vllm_single_pass_fail_fast_zero_retry_on_oom(self) -> None:
         import tempfile
         with tempfile.TemporaryDirectory() as td:
-            ckpt = _write_fake_safetensors_dir(Path(td) / "tiny-kv", has_mtp=False, has_ple=False)
+            ckpt = _write_fake_safetensors_dir(Path(td) / "tiny-kv", has_mtp=False, has_ple=False, model_type="qwen3_5")
             spawn_count = {"n": 0}
 
             class _DeadProc:
@@ -859,7 +900,11 @@ class TestFS015NativeVLLMAndLlamaCppArgv(unittest.TestCase):
                 spawn_count["n"] += 1
                 stdout_fh = kwargs.get("stdout")
                 if stdout_fh:
-                    stdout_fh.write("Based on the available memory, the estimated maximum model length is 1024.\n")
+                    stdout_fh.write(
+                        "ValueError: To serve at least one request with the model's max seq len (262144), "
+                        "20.5 GiB KV cache is needed, which is larger than the available KV cache memory (1.1 GiB). "
+                        "Based on the available memory, the estimated maximum model length is 71680.\n"
+                    )
                     stdout_fh.flush()
                 return _DeadProc()
 
@@ -867,7 +912,7 @@ class TestFS015NativeVLLMAndLlamaCppArgv(unittest.TestCase):
                  patch.object(cs, "_resolve_vllm_bin_for_model", return_value="/opt/vllm-venv/bin/vllm"), \
                  patch.object(cs, "_ensure_target_vllm_venv_installed", return_value="/opt/vllm-venv/bin/vllm"), \
                  patch.object(cs, "_terminate_slot_process_group", return_value={"reclaimed": True}):
-                with self.assertRaises(cs.VLLMStartupError):
+                with self.assertRaises(cs.VLLMStartupError) as ctx:
                     cs._default_spawn_vllm_process_slot(
                         model_alias="qwen3.8-27b",
                         hf_repo_id="cyankiwi/Qwen3.8-27B-AWQ-INT4",
@@ -879,7 +924,10 @@ class TestFS015NativeVLLMAndLlamaCppArgv(unittest.TestCase):
                         gpu_tier="T4",
                         catalog_payload=self.cat,
                     )
+            # Strictly 1 spawn pass — zero 0.85x crash-scrape-retry loop!
             self.assertEqual(spawn_count["n"], 1)
+            self.assertTrue(ctx.exception.is_oom)
+            self.assertIn("larger than the available KV cache memory", str(ctx.exception))
 
     def test_llama_server_args_and_multishard_gguf_staging(self) -> None:
         import tempfile
@@ -914,6 +962,26 @@ class TestFS015NativeVLLMAndLlamaCppArgv(unittest.TestCase):
             ig_vllm = cs.resolve_download_ignore_patterns(engine="vllm")
             self.assertIn("*.gguf", ig_vllm)
 
+            # Auto mode: `--fit on`, `--fit-target 1024`, `--ctx-size 0`, `--fit-ctx 32768`, `--kv-unified`, solo `--parallel 1`, `--flash-attn on`, `--cache-type-k/v q8_0`
+            built_auto = cs.build_llama_server_args(
+                model_alias="qwen4-obliteratus-35b",
+                checkpoint_target=str(s1),
+                port=8002,
+                llama_server_bin="/opt/llama-cpp/bin/llama-server",
+            )
+            argv_auto = built_auto["argv"]
+            self.assertEqual(argv_auto[argv_auto.index("--fit") + 1], "on")
+            self.assertEqual(argv_auto[argv_auto.index("--fit-target") + 1], "1024")
+            self.assertEqual(argv_auto[argv_auto.index("--ctx-size") + 1], "0")
+            self.assertEqual(argv_auto[argv_auto.index("--fit-ctx") + 1], "32768")
+            self.assertIn("--kv-unified", argv_auto)
+            self.assertEqual(argv_auto[argv_auto.index("--parallel") + 1], "1")
+            self.assertEqual(argv_auto[argv_auto.index("--flash-attn") + 1], "on")
+            self.assertEqual(argv_auto[argv_auto.index("--cache-type-k") + 1], "q8_0")
+            self.assertEqual(argv_auto[argv_auto.index("--cache-type-v") + 1], "q8_0")
+            self.assertIsNone(built_auto["resolved_flags"]["max_model_len"])
+
+            # Explicit override passes `--ctx-size 65536` verbatim and omits `--fit-ctx`
             built = cs.build_llama_server_args(
                 model_alias="qwen4-obliteratus-35b",
                 checkpoint_target=str(s1),
@@ -928,11 +996,15 @@ class TestFS015NativeVLLMAndLlamaCppArgv(unittest.TestCase):
             self.assertEqual(argv[argv.index("--fit") + 1], "on")
             self.assertIn("--flash-attn", argv)
             self.assertEqual(argv[argv.index("--flash-attn") + 1], "on")
+            self.assertIn("--kv-unified", argv)
+            self.assertEqual(argv[argv.index("--cache-type-k") + 1], "q8_0")
+            self.assertEqual(argv[argv.index("--cache-type-v") + 1], "q8_0")
             self.assertIn("--jinja", argv)
             self.assertIn("--reasoning-format", argv)
             self.assertIn("--metrics", argv)
             self.assertIn("--mmproj", argv)
             self.assertEqual(argv[argv.index("--ctx-size") + 1], "65536")
+            self.assertNotIn("--fit-ctx", argv)
             self.assertTrue(built["resolved_flags"]["vision"])
 
             # Fail fast when vision explicitly requested without mmproj on disk

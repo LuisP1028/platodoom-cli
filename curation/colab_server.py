@@ -76,7 +76,14 @@ DISK_SAFETY_MARGIN_GIB = 15.0
 
 DEFAULT_VLLM_VENV_DIR: str = "/opt/vllm-venv"
 DEFAULT_VLLM_BIN: str = "/opt/vllm-venv/bin/vllm"
-DEFAULT_VLLM_SPEC: str = "vllm==0.33.0"
+DEFAULT_VLLM_SENTINEL_PATH: str = "/opt/vllm-venv/.platodoom_vllm_ready.json"
+DEFAULT_VLLM_SPEC: str = "vllm==0.35.0"
+VLLM_DEFAULT_GPU_MEMORY_UTILIZATION: float = 0.90
+VLLM_HIGH_RAM_MIN_GIB: float = 48.0
+QWEN4_DEFAULT_MAX_NUM_SEQS: int = 32
+LLAMA_DEFAULT_FIT_TARGET_MIB: int = 1024
+LLAMA_FIT_CTX_MIN_FLOOR: int = 32768
+LLAMA_DEFAULT_KV_CACHE_TYPE: str = "q8_0"
 
 QWEN4_VLLM_VENV_DIR: str = "/opt/vllm-qwen4-venv"
 QWEN4_VLLM_BIN: str = "/opt/vllm-qwen4-venv/bin/vllm"
@@ -96,7 +103,6 @@ LLAMA_CPP_MIN_RELEASE_TAG: str = "b5420"
 _GGUF_SHARD_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
 _HF_REPO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 _MODEL_ALIAS_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-_VLLM_ESTIMATED_MAX_LEN_RE = re.compile(r"estimated\s+maximum\s+model\s+length\s+is\s+(\d+)", re.IGNORECASE)
 _LLAMA_OFFLOAD_LAYERS_RE = re.compile(r"offloaded\s+(\d+)/(\d+)\s+layers\s+to\s+GPU", re.IGNORECASE)
 
 # Universal 4-format tool call and reasoning regexes (shared proxy helper for non-parser models)
@@ -178,15 +184,28 @@ def _load_ssot_catalog_payload(
     if isinstance(injected, Mapping) and injected.get("models") is not None:
         return dict(injected)
 
-    payload_path = Path(os.environ.get("PLATODOOM_CATALOG_PAYLOAD_PATH", "/tmp/platodoom_catalog.json"))
-    if payload_path.is_file():
-        try:
-            loaded = json.loads(payload_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict) and isinstance(loaded.get("models"), dict):
-                _CACHED_SSOT_CATALOG_PAYLOAD = loaded
-                return dict(loaded)
-        except Exception:
-            pass
+    env_payload_path = str(os.environ.get("PLATODOOM_CATALOG_PAYLOAD_PATH") or "").strip()
+    in_colab = bool("google.colab" in sys.modules or os.environ.get("COLAB_GPU") or os.environ.get("COLAB_TPU_ADDR"))
+    if env_payload_path:
+        payload_path = Path(env_payload_path)
+        if payload_path.is_file():
+            try:
+                loaded = json.loads(payload_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict) and isinstance(loaded.get("models"), dict):
+                    _CACHED_SSOT_CATALOG_PAYLOAD = loaded
+                    return dict(loaded)
+            except Exception:
+                pass
+    elif in_colab:
+        payload_path = Path("/tmp/platodoom_catalog.json")
+        if payload_path.is_file():
+            try:
+                loaded = json.loads(payload_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict) and isinstance(loaded.get("models"), dict):
+                    _CACHED_SSOT_CATALOG_PAYLOAD = loaded
+                    return dict(loaded)
+            except Exception:
+                pass
 
     if not force_reload and isinstance(_CACHED_SSOT_CATALOG_PAYLOAD, dict):
         return dict(_CACHED_SSOT_CATALOG_PAYLOAD)
@@ -200,6 +219,16 @@ def _load_ssot_catalog_payload(
             return dict(exported)
     except Exception:
         pass
+
+    default_payload_path = Path("/tmp/platodoom_catalog.json")
+    if default_payload_path.is_file():
+        try:
+            loaded = json.loads(default_payload_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict) and isinstance(loaded.get("models"), dict):
+                _CACHED_SSOT_CATALOG_PAYLOAD = loaded
+                return dict(loaded)
+        except Exception:
+            pass
 
     return {
         "schema_version": 2,
@@ -691,6 +720,17 @@ def _variant_gpu_weights_gib(variant: Mapping[str, Any]) -> float:
     return 0.0
 
 
+def _variant_resident_gpu_weights_gib(
+    variant: Mapping[str, Any],
+    *,
+    enable_vision: bool = False,
+) -> float:
+    base_w = _variant_gpu_weights_gib(variant)
+    mtp_w = float(variant.get("mtp_weights_gib", 0.0) or 0.0) if bool(variant.get("has_mtp", False)) else 0.0
+    vis_w = float(variant.get("vision_weights_gib", 0.0) or 0.0) if bool(enable_vision) else 0.0
+    return base_w + mtp_w + vis_w
+
+
 def _variant_ple_host_ram_gib(variant: Mapping[str, Any]) -> float:
     for k in ("ple_host_ram_gib", "ple_host_ram_gb"):
         val = variant.get(k)
@@ -773,10 +813,20 @@ def select_colab_engine_and_artifact(
         if hardware.get("host_ram_available_gib") is not None
         else hardware.get("host_ram_avail_gib")
     )
-    eff_ram_avail = (
-        float(host_ram_avail)
-        if host_ram_avail is not None
-        else (float(host_ram_tot) if host_ram_tot is not None else 9999.0)
+    tier_specs = _get_catalog_tier_specs(catalog_payload=catalog_payload)
+    tier_ram_default = float(
+        (tier_specs.get(tier) or {}).get("usable_host_ram_gib")
+        or (tier_specs.get(tier) or {}).get("system_ram_gb")
+        or 0.0
+    )
+    eff_ram_cap = (
+        float(host_ram_tot)
+        if (host_ram_tot is not None and float(host_ram_tot) > 0.0)
+        else (
+            float(host_ram_avail)
+            if (host_ram_avail is not None and float(host_ram_avail) > 0.0)
+            else (tier_ram_default if tier_ram_default > 0.0 else 9999.0)
+        )
     )
     raw_disk_free = hardware.get("disk_free_gib")
     eff_disk_free = (
@@ -856,30 +906,38 @@ def select_colab_engine_and_artifact(
         "1", "true", "yes", "on",
     )
 
-    def _eval_vllm_variant(prec_key: str, var: Mapping[str, Any]) -> Tuple[bool, str, str, bool]:
-        allowed = var.get("allowed_gpus")
-        if isinstance(allowed, (list, tuple)) and allowed and tier not in allowed:
-            return False, "insufficient_vram", (
-                f"Variant {clean_alias}@{prec_key} allows GPUs {list(allowed)}, not detected {tier} ({vram_total:.2f} GiB VRAM)."
-            ), False
+    def _eval_vllm_variant(
+        prec_key: str,
+        var: Mapping[str, Any],
+        *,
+        explicit_vllm_pin: bool = False,
+    ) -> Tuple[bool, str, str, bool]:
         gpu_w = _variant_gpu_weights_gib(var)
+        resident_w = _variant_resident_gpu_weights_gib(var, enable_vision=bool(enable_vision))
         ple_ram = _variant_ple_host_ram_gib(var)
         disk_g = _variant_disk_gib(var)
-        if gpu_w > 0.0 and vram_total > 0.0 and gpu_w > (vram_total - 1.5):
-            return False, "insufficient_vram", (
-                f"vLLM variant {clean_alias}@{prec_key} GPU weights ({gpu_w:.2f} GiB) exceed "
-                f"{tier} VRAM fit envelope ({vram_total:.2f} GiB total, threshold {max(0.0, vram_total - 1.5):.2f} GiB)."
-            ), False
+        if explicit_vllm_pin:
+            if gpu_w > 0.0 and vram_total > 0.0 and gpu_w >= vram_total:
+                return False, "insufficient_vram", (
+                    f"vLLM variant {clean_alias}@{prec_key} GPU weights ({gpu_w:.2f} GiB) >= "
+                    f"physical {tier} VRAM ({vram_total:.2f} GiB)."
+                ), False
+        else:
+            vram_pool = vram_total * VLLM_DEFAULT_GPU_MEMORY_UTILIZATION
+            if resident_w > 0.0 and vram_total > 0.0 and resident_w >= vram_pool:
+                return False, "insufficient_vram", (
+                    f"vLLM variant {clean_alias}@{prec_key} resident GPU weights ({resident_w:.2f} GiB) >= "
+                    f"vLLM pool ({vram_pool:.2f} GiB = {VLLM_DEFAULT_GPU_MEMORY_UTILIZATION:.2f} * {vram_total:.2f} GiB {tier} VRAM)."
+                ), False
         use_disk_offload = False
-        if ple_ram > 0.0:
-            if (ple_ram + 4.0) > eff_ram_avail:
-                if allow_ple_disk_offload:
-                    use_disk_offload = True
-                else:
-                    return False, "insufficient_ram", (
-                        f"vLLM variant {clean_alias}@{prec_key} requires {ple_ram:.2f} GiB CPU PLE RAM "
-                        f"(+4.0 GiB headroom), but only {eff_ram_avail:.2f} GiB host RAM is available."
-                    ), False
+        if ple_ram > 0.0 and ple_ram >= eff_ram_cap:
+            if allow_ple_disk_offload:
+                use_disk_offload = True
+            else:
+                return False, "insufficient_ram", (
+                    f"vLLM variant {clean_alias}@{prec_key} requires {ple_ram:.2f} GiB CPU PLE host RAM, "
+                    f"exceeding physical host RAM ({eff_ram_cap:.2f} GiB)."
+                ), False
         if disk_g > 0.0 and (disk_g + DISK_SAFETY_MARGIN_GIB) > eff_disk_free:
             return False, "insufficient_disk", (
                 f"vLLM variant {clean_alias}@{prec_key} requires {disk_g:.2f} GiB + {DISK_SAFETY_MARGIN_GIB:.0f} GiB "
@@ -1008,11 +1066,11 @@ def select_colab_engine_and_artifact(
                 f"{DISK_SAFETY_MARGIN_GIB:.0f} GiB safety margin ({disk_g + DISK_SAFETY_MARGIN_GIB:.2f} GiB), "
                 f"but only {eff_disk_free:.2f} GiB ephemeral disk is free."
             )
-        combined_cap = vram_total + eff_ram_avail - 6.0
-        if est_tot > 0.0 and vram_total > 0.0 and est_tot > combined_cap:
+        combined_cap = vram_total + eff_ram_cap
+        if est_tot > 0.0 and vram_total > 0.0 and est_tot > combined_cap + 1e-6:
             return False, "insufficient_resources", (
                 f"GGUF artifact '{ga.get('hf_repo_id')}' ({ga.get('variant')}, {est_tot:.2f} GiB) exceeds "
-                f"combined {tier} VRAM ({vram_total:.2f} GiB) + available host RAM ({eff_ram_avail:.2f} GiB) - 6.0 GiB "
+                f"combined physical {tier} VRAM ({vram_total:.2f} GiB) + host RAM ({eff_ram_cap:.2f} GiB) "
                 f"= {combined_cap:.2f} GiB."
             )
         return True, "", ""
@@ -1021,7 +1079,7 @@ def select_colab_engine_and_artifact(
         disk_g = float(ga.get("disk_gib") or ga.get("estimated_total_gib") or 0.0)
         est_tot = float(ga.get("estimated_total_gib") or disk_g)
         is_ple_q4 = bool(entry.get("ple_offload") or entry.get("is_qwen4_family"))
-        if is_ple_q4 or est_tot <= 0.0 or vram_total <= 0.0 or est_tot > (vram_total - 2.0):
+        if is_ple_q4 or est_tot <= 0.0 or vram_total <= 0.0 or est_tot >= vram_total:
             placement = "hybrid_gpu_cpu_offload"
         else:
             placement = "gpu_resident"
@@ -1071,7 +1129,7 @@ def select_colab_engine_and_artifact(
             "http_status": 400 if last_code == "missing_mmproj" else 507,
             "diagnostic": (
                 f"Explicit llama.cpp GGUF selection failed for '{clean_alias}' on {tier} "
-                f"(VRAM={vram_total:.2f} GiB, RAM_avail={eff_ram_avail:.2f} GiB, disk_free={eff_disk_free:.2f} GiB): "
+                f"(VRAM={vram_total:.2f} GiB, host_RAM={eff_ram_cap:.2f} GiB, disk_free={eff_disk_free:.2f} GiB): "
                 + " | ".join(rejections)
             ),
         }
@@ -1088,8 +1146,11 @@ def select_colab_engine_and_artifact(
             }
         rejections = []
         last_code = "insufficient_vram"
+        explicit_vllm_pin = bool(eff_prec_req)
         for pk, var in v_cands:
-            ok_v, v_code, v_reason, use_disk_off = _eval_vllm_variant(pk, var)
+            ok_v, v_code, v_reason, use_disk_off = _eval_vllm_variant(
+                pk, var, explicit_vllm_pin=explicit_vllm_pin
+            )
             if ok_v:
                 return _build_vllm_selection(pk, var, use_disk_off)
             last_code = v_code or last_code
@@ -1100,7 +1161,7 @@ def select_colab_engine_and_artifact(
             "http_status": 507,
             "diagnostic": (
                 f"Explicit vLLM selection failed for '{clean_alias}' on {tier} "
-                f"(VRAM={vram_total:.2f} GiB, RAM_avail={eff_ram_avail:.2f} GiB, disk_free={eff_disk_free:.2f} GiB): "
+                f"(VRAM={vram_total:.2f} GiB, host_RAM={eff_ram_cap:.2f} GiB, disk_free={eff_disk_free:.2f} GiB): "
                 + " | ".join(rejections)
                 + " — Try --engine llama.cpp (GGUF), a smaller quantized variant, or a higher GPU tier."
             ),
@@ -1144,7 +1205,7 @@ def select_colab_engine_and_artifact(
         "http_status": 507,
         "diagnostic": (
             f"Model '{clean_alias}' cannot physically fit on {tier} "
-            f"(measured VRAM={vram_total:.2f} GiB, host_RAM_avail={eff_ram_avail:.2f} GiB, disk_free={eff_disk_free:.2f} GiB): "
+            f"(measured VRAM={vram_total:.2f} GiB, host_RAM={eff_ram_cap:.2f} GiB, disk_free={eff_disk_free:.2f} GiB): "
             + (" | ".join(auto_rejections) if auto_rejections else "no compatible vLLM or GGUF artifact declared.")
             + " Supply a fitting --gguf-repo/--gguf-file, choose a smaller model/variant, or request a larger GPU tier."
         ),
@@ -2087,10 +2148,10 @@ class EngineProcessSlot:
     role: str = "primary"
     agent_count: int = 1
     gpu_memory_utilization: float = 0.90
-    max_model_len: int = 32768
+    max_model_len: int = 0
     active_context_length: int = 0
     max_num_seqs: int = 32
-    max_num_batched_tokens: int = 16384
+    max_num_batched_tokens: Optional[int] = None
     argv: List[str] = field(default_factory=list)
     resolved_flags: Dict[str, Any] = field(default_factory=dict)
     process: Optional[Any] = None
@@ -2151,6 +2212,154 @@ def _resolve_env_vision_toggle() -> Optional[bool]:
 
 
 _VENV_FST_CACHE: Dict[str, bool] = {}
+_VLLM_CAPABILITIES_CACHE: Dict[str, Dict[str, Any]] = {}
+_LLAMA_CAPABILITIES_CACHE: Dict[str, Dict[str, Any]] = {}
+
+
+def _default_vllm_serve_capabilities(vllm_bin: str = "") -> Dict[str, Any]:
+    return {
+        "probed": False,
+        "vllm_bin": str(vllm_bin or "").strip(),
+        "supports_max_model_len_auto": True,
+        "max_model_len_auto_token": "auto",
+        "supports_kv_offloading_size": True,
+        "supports_kv_offloading_backend": True,
+        "supports_engram_config": True,
+        "supports_indexer_kv_dtype": True,
+        "probe_error": None,
+    }
+
+
+def _detect_vllm_serve_capabilities(
+    vllm_bin: str,
+    *,
+    force_refresh: bool = False,
+) -> Dict[str, Any]:
+    """O(1)-cached spawn-time CLI capability detector inspecting `[vllm_bin, "serve", "--help"]`."""
+    key = str(vllm_bin or "").strip()
+    if not force_refresh and key in _VLLM_CAPABILITIES_CACHE:
+        return dict(_VLLM_CAPABILITIES_CACHE[key])
+    if not key or not os.path.isfile(key):
+        return _default_vllm_serve_capabilities(key)
+
+    caps: Dict[str, Any] = {
+        "probed": True,
+        "vllm_bin": key,
+        "supports_max_model_len_auto": False,
+        "max_model_len_auto_token": None,
+        "supports_kv_offloading_size": False,
+        "supports_kv_offloading_backend": False,
+        "supports_engram_config": False,
+        "supports_indexer_kv_dtype": False,
+        "probe_error": None,
+    }
+    try:
+        proc = subprocess.run(
+            [key, "serve", "--help"],
+            capture_output=True,
+            text=True,
+            timeout=25.0,
+        )
+        help_text = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+        if proc.returncode != 0 and not help_text:
+            caps["probe_error"] = f"vllm serve --help exited with code {proc.returncode}"
+            _VLLM_CAPABILITIES_CACHE[key] = dict(caps)
+            return dict(caps)
+
+        mml_match = re.search(
+            r"--max-model-len\b(.*?)(?=\n\s+--[a-zA-Z0-9]|\Z)",
+            help_text,
+            re.DOTALL,
+        )
+        if mml_match:
+            mml_sec = mml_match.group(1)
+            if re.search(r'(?:^|[\s"\'`(=,/])auto(?:[\s"\'`),./;]|$)', mml_sec, re.IGNORECASE):
+                caps["supports_max_model_len_auto"] = True
+                caps["max_model_len_auto_token"] = "auto"
+            elif re.search(r'(?:^|[\s"\'`(=,/])-1(?:[\s"\'`),./;]|$)', mml_sec):
+                caps["supports_max_model_len_auto"] = True
+                caps["max_model_len_auto_token"] = "-1"
+
+        caps["supports_kv_offloading_size"] = bool(re.search(r"--kv-offloading-size\b", help_text))
+        caps["supports_kv_offloading_backend"] = bool(re.search(r"--kv-offloading-backend\b", help_text))
+        caps["supports_engram_config"] = bool(re.search(r"--engram-config\b", help_text))
+        caps["supports_indexer_kv_dtype"] = bool(
+            re.search(r"--attention-config\.indexer_kv_dtype\b", help_text)
+            or (re.search(r"--attention-config\b", help_text) and "indexer_kv_dtype" in help_text)
+        )
+    except Exception as exc:
+        caps["probe_error"] = str(exc)
+
+    _VLLM_CAPABILITIES_CACHE[key] = dict(caps)
+    return dict(caps)
+
+
+def _default_llama_server_capabilities(llama_server_bin: str = "") -> Dict[str, Any]:
+    return {
+        "probed": False,
+        "llama_server_bin": str(llama_server_bin or "").strip(),
+        "supports_fit": True,
+        "supports_fit_ctx": True,
+        "supports_fit_target": True,
+        "supports_kv_unified": True,
+        "supports_flash_attn": True,
+        "supports_cache_type_k": True,
+        "supports_cache_type_v": True,
+        "probe_error": None,
+    }
+
+
+def _detect_llama_server_capabilities(
+    llama_server_bin: str,
+    *,
+    force_refresh: bool = False,
+) -> Dict[str, Any]:
+    """O(1)-cached spawn-time CLI capability detector inspecting `[llama_server_bin, "--help"]`."""
+    key = str(llama_server_bin or "").strip()
+    if not force_refresh and key in _LLAMA_CAPABILITIES_CACHE:
+        return dict(_LLAMA_CAPABILITIES_CACHE[key])
+    if not key or not os.path.isfile(key):
+        return _default_llama_server_capabilities(key)
+
+    caps: Dict[str, Any] = {
+        "probed": True,
+        "llama_server_bin": key,
+        "supports_fit": False,
+        "supports_fit_ctx": False,
+        "supports_fit_target": False,
+        "supports_kv_unified": False,
+        "supports_flash_attn": False,
+        "supports_cache_type_k": False,
+        "supports_cache_type_v": False,
+        "probe_error": None,
+    }
+    try:
+        install_root = Path(key).parent.parent if (os.path.isabs(key) or os.sep in key) else Path(LLAMA_CPP_INSTALL_DIR)
+        proc = subprocess.run(
+            [key, "--help"],
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+            env=_llama_cpp_env_for_dir(install_root),
+        )
+        help_text = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+        if proc.returncode != 0 and not help_text:
+            caps["probe_error"] = f"llama-server --help exited with code {proc.returncode}"
+            _LLAMA_CAPABILITIES_CACHE[key] = dict(caps)
+            return dict(caps)
+
+        caps["supports_fit"] = bool(re.search(r"(?:--fit|-fit)(?:\s|=|,|$)", help_text))
+        caps["supports_fit_ctx"] = bool(re.search(r"--fit-ctx\b", help_text))
+        caps["supports_fit_target"] = bool(re.search(r"--fit-target\b", help_text))
+        caps["supports_kv_unified"] = bool(re.search(r"(?:--kv-unified|-kvu)\b", help_text))
+        caps["supports_flash_attn"] = bool(re.search(r"(?:--flash-attn|-fa)\b", help_text))
+        caps["supports_cache_type_k"] = bool(re.search(r"(?:--cache-type-k|-ctk)\b", help_text))
+        caps["supports_cache_type_v"] = bool(re.search(r"(?:--cache-type-v|-ctv)\b", help_text))
+    except Exception as exc:
+        caps["probe_error"] = str(exc)
+
+    _LLAMA_CAPABILITIES_CACHE[key] = dict(caps)
+    return dict(caps)
 
 
 def _is_qwen4_model_target(
@@ -2262,34 +2471,58 @@ def _check_host_ram_for_ple_offload(
     host_available_ram_gb: Optional[float] = None,
     allow_disk_offload: bool = False,
 ) -> Dict[str, Any]:
-    """Coarse host RAM check for Qwen4 CPU PLE tables (or disk-offload escape hatch when opted in)."""
+    """Factual physical host RAM check for Qwen4 CPU PLE tables (zero arbitrary headroom subtraction)."""
     eff_ple_gib = float(ple_host_ram_gib or 0.0)
     if eff_ple_gib <= 0.0:
         eff_ple_gib = 38.15 if str(resolved_precision or "").upper() == "BF16" else 19.07
-    required_avail_gib = eff_ple_gib + 4.0
-    det_total, det_avail = _read_host_ram_gib()
+    has_proc_meminfo = Path("/proc/meminfo").is_file()
+    det_total, det_avail = _read_host_ram_gib() if has_proc_meminfo else (None, None)
     eff_total = float(host_ram_gb) if host_ram_gb is not None else det_total
     eff_avail = float(host_available_ram_gb) if host_available_ram_gb is not None else det_avail
+    eff_ram_cap = (
+        eff_total
+        if (eff_total is not None and eff_total > 0.0)
+        else (eff_avail if (eff_avail is not None and eff_avail > 0.0) else None)
+    )
 
     use_disk_offload = False
-    if eff_avail is not None and eff_avail < required_avail_gib:
+    if eff_ram_cap is not None and eff_ple_gib >= eff_ram_cap:
         if allow_disk_offload:
             use_disk_offload = True
         else:
             raise RuntimeError(
-                f"Insufficient available Colab host RAM for '{model_alias}' ({resolved_precision}) PLE CPU offload: "
-                f"MemAvailable={eff_avail:.1f} GiB < {required_avail_gib:.1f} GiB required "
-                f"(PLE={eff_ple_gib:.2f} GiB + 4.0 GiB headroom). "
+                f"Insufficient physical Colab host RAM for '{model_alias}' ({resolved_precision}) PLE CPU offload: "
+                f"host_RAM={eff_ram_cap:.1f} GiB <= PLE table {eff_ple_gib:.2f} GiB. "
                 f"Use a High-RAM Colab runtime or set PLATODOOM_ALLOW_PLE_DISK_OFFLOAD=1."
             )
     return {
         "ok": True,
         "ple_host_ram_gib": round(eff_ple_gib, 3),
-        "required_available_gib": round(required_avail_gib, 3),
+        "required_host_ram_gib": round(eff_ple_gib, 3),
         "detected_total_gib": round(eff_total, 2) if eff_total is not None else None,
         "detected_available_gib": round(eff_avail, 2) if eff_avail is not None else None,
         "use_ple_disk_offload": use_disk_offload,
     }
+
+
+def _is_standard_vllm_venv_sentinel_ready(
+    venv_dir: Path | str = DEFAULT_VLLM_VENV_DIR,
+    *,
+    vllm_spec: Optional[str] = None,
+) -> bool:
+    """Returns True iff isolated standard vLLM venv exists with matching `vllm_spec` sentinel."""
+    vdir = Path(venv_dir)
+    vllm_bin = vdir / "bin" / "vllm"
+    py_bin = vdir / "bin" / "python"
+    sentinel_path = vdir / ".platodoom_vllm_ready.json"
+    if not (vllm_bin.is_file() and py_bin.is_file() and sentinel_path.is_file()):
+        return False
+    expected_spec = str(vllm_spec or DEFAULT_VLLM_SPEC).strip()
+    try:
+        sdata = json.loads(sentinel_path.read_text(encoding="utf-8"))
+        return bool(isinstance(sdata, dict) and str(sdata.get("vllm_spec") or "").strip() == expected_spec)
+    except Exception:
+        return False
 
 
 def _is_qwen4_venv_sentinel_ready(
@@ -2420,12 +2653,16 @@ def _ensure_target_vllm_venv_installed(*, is_qwen4: bool) -> str:
         except OSError:
             pass
         _VENV_FST_CACHE.pop(vllm_bin, None)
+        _VLLM_CAPABILITIES_CACHE.pop(vllm_bin, None)
         return vllm_bin
 
     venv_dir = os.environ.get("PLATODOOM_VLLM_VENV") or DEFAULT_VLLM_VENV_DIR
     vllm_bin = os.path.join(venv_dir, "bin", "vllm")
     py_bin = os.path.join(venv_dir, "bin", "python")
-    if os.path.isfile(vllm_bin) and os.path.isfile(py_bin):
+    sentinel_path = os.path.join(venv_dir, ".platodoom_vllm_ready.json")
+    std_rt = _get_runtime_config("vllm_standard_runtime")
+    std_vllm_spec = str(std_rt.get("vllm_spec") or DEFAULT_VLLM_SPEC).strip()
+    if _is_standard_vllm_venv_sentinel_ready(venv_dir, vllm_spec=std_vllm_spec):
         return vllm_bin
 
     def _run_std_checked(cmd: List[str]) -> str:
@@ -2437,19 +2674,24 @@ def _ensure_target_vllm_venv_installed(*, is_qwen4: bool) -> str:
 
     if not os.path.isfile(py_bin):
         _run_std_checked(["uv", "venv", "--python", "3.12", venv_dir])
+    std_pkgs = list(std_rt.get("runtime_packages") or ["ninja", "pillow", "hf_transfer", "fastsafetensors"])
     _run_std_checked([
         "uv", "pip", "install",
         "--python", py_bin,
         "--torch-backend=auto",
-        DEFAULT_VLLM_SPEC,
-        "ninja",
-        "pillow",
-        "hf_transfer",
-        "fastsafetensors",
-        "compressed-tensors==0.17.0",
+        std_vllm_spec,
+        *std_pkgs,
     ])
     _run_std_checked([vllm_bin, "download-kernels"])
+    try:
+        Path(sentinel_path).write_text(
+            json.dumps({"vllm_spec": std_vllm_spec, "ts": time.time()}),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
     _VENV_FST_CACHE.pop(vllm_bin, None)
+    _VLLM_CAPABILITIES_CACHE.pop(vllm_bin, None)
     return vllm_bin
 
 
@@ -2793,6 +3035,7 @@ def _ensure_llama_cpp_installed(
         )
     except OSError:
         pass
+    _LLAMA_CAPABILITIES_CACHE.pop(str(srv_bin), None)
     return str(srv_bin)
 
 
@@ -2827,15 +3070,16 @@ def build_vllm_serve_args(
     online_quantization: Optional[str] = None,
     online_quantization_config: Optional[Mapping[str, Any]] = None,
     use_ple_disk_offload: bool = False,
+    vllm_capabilities: Optional[Mapping[str, Any]] = None,
     catalog_payload: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Synthesizes clean native `vllm serve` CLI argv with ZERO custom KV/block/workspace/precision-stepping math.
 
     - Delegates quantization detection, `--dtype auto` (`float16` only `< sm_80`), GPU profiling,
-      KV-cache allocation, prefix caching, and chunked prefill natively to `vllm serve`.
-    - Emits `--max-model-len` ONLY when explicitly requested by caller or during single bounded retry.
-    - Removes false `sm_120`-only NVFP4 and `< 70`/`< 88 GiB` Qwen4 rejections so Ampere (`sm_80`)
-      runs Marlin/Humming W4A16/W8A16 natively.
+      KV-cache allocation, prefix caching, chunked prefill, native `--max-model-len auto`/`-1`,
+      and native High-RAM `--kv-offloading-size` offloading directly to `vllm serve`.
+    - Verifies capability flags via `vllm_capabilities` (fails fast if a probed binary lacks native auto-context).
+    - Emits ISA-safe `--kv-cache-dtype` (`nvfp4` strictly on `sm_90+` for Qwen4; `auto` on `sm_75`/`sm_80`/`sm_89`).
     """
     clean_alias, inline_prec = _split_alias_and_precision(model_alias)
     try:
@@ -2861,8 +3105,11 @@ def build_vllm_serve_args(
     cc_maj, cc_min = _infer_cc_from_tier(gpu_tier, compute_capability, catalog_payload=catalog_payload)
     cc_int = cc_maj * 10 + cc_min
     tier_specs = _get_catalog_tier_specs(catalog_payload=catalog_payload)
-    tier_vram_default = float((tier_specs.get(gpu_tier) or {}).get("usable_vram_gib") or (tier_specs.get(gpu_tier) or {}).get("vram_gb") or free_vram_gb)
-    eff_total_vram = float(total_vram_gb if total_vram_gb is not None else max(float(free_vram_gb), tier_vram_default))
+    tier_ram_default = float(
+        (tier_specs.get(gpu_tier) or {}).get("usable_host_ram_gib")
+        or (tier_specs.get(gpu_tier) or {}).get("system_ram_gb")
+        or 0.0
+    )
 
     model_type = str(meta.get("model_type") or cat_entry.get("model_type") or "causal_lm").strip().lower()
     is_qwen4 = _is_qwen4_model_target(
@@ -2906,17 +3153,24 @@ def build_vllm_serve_args(
         ckpt_str=ckpt_str,
         catalog_payload=catalog_payload,
     )
+    caps = (
+        dict(vllm_capabilities)
+        if isinstance(vllm_capabilities, Mapping)
+        else _default_vllm_serve_capabilities(resolved_bin)
+    )
     has_fst = _detect_target_venv_fastsafetensors(resolved_bin) if has_fastsafetensors is None else bool(has_fastsafetensors)
     load_format_flag: Optional[str] = None
     if (not is_qwen4) and has_fst and (has_local_safetensors or has_fastsafetensors is True):
         load_format_flag = "fastsafetensors"
 
-    # KV cache dtype: thin ISA rule ONLY (zero byte math).
-    # On sm_80 (Ampere A100-40GB / A100-80GB): lossless `--kv-cache-dtype auto` avoids Issue #74381 FP8 degradation & nvfp4 sm<89 crash.
+    # ISA-safe KV cache dtype rule (zero byte math):
+    # sm_75 (T4), sm_80 (A100), sm_89 (L4 Ada) -> lossless `--kv-cache-dtype auto` (no nvfp4 / fp8 indexer).
+    # sm_90 (H100), sm_100, sm_120 (G4 Blackwell) for Qwen4 -> `--kv-cache-dtype nvfp4` + optional fp8 indexer.
     indexer_kv_dtype: Optional[str] = None
-    if is_qwen4 and cc_int >= 89:
+    if is_qwen4 and cc_int >= 90:
         kv_cache_dtype = "nvfp4"
-        indexer_kv_dtype = "fp8"
+        if caps.get("supports_indexer_kv_dtype", True):
+            indexer_kv_dtype = "fp8"
     else:
         kv_cache_dtype = "auto"
 
@@ -2970,25 +3224,71 @@ def build_vllm_serve_args(
         if host_ram_check.get("use_ple_disk_offload"):
             eff_ple_disk_offload = True
 
-    # Clean utilization: default 0.90 (or caller multi-slot fraction); zero custom utilization curve math.
+    # Native GPU memory utilization (single-slot 0.90 or caller multi-slot fraction; zero custom curve math)
     if slot_vram_fraction is not None:
         gpu_util = round(min(0.94, max(0.15, float(slot_vram_fraction))), 4)
     elif int(active_slot_count) > 1:
-        gpu_util = round(max(0.20, 0.90 / float(max(1, int(active_slot_count)))), 4)
+        gpu_util = round(max(0.20, VLLM_DEFAULT_GPU_MEMORY_UTILIZATION / float(max(1, int(active_slot_count)))), 4)
     else:
-        gpu_util = 0.90
+        gpu_util = VLLM_DEFAULT_GPU_MEMORY_UTILIZATION
 
-    # Safe upstream #72161 concurrency cap ONLY for Qwen4 (prevents host-RAM pinning OOM; zero KV-byte math)
+    # Native automatic context length (`--max-model-len auto` / `-1`) vs verbatim explicit override
+    if max_model_len is not None and int(max_model_len) > 0:
+        max_model_len_arg = str(int(max_model_len))
+        max_model_len_mode = "explicit"
+        resolved_max_model_len: Optional[int] = int(max_model_len)
+    else:
+        if caps.get("probed") and not caps.get("supports_max_model_len_auto"):
+            raise VLLMStartupError(
+                f"Installed vLLM binary '{resolved_bin}' does not support native automatic context-length sizing "
+                f"(--max-model-len auto / -1); refusing to fall back to hand-rolled memory math. "
+                f"Upgrade to {DEFAULT_VLLM_SPEC} or supply an explicit --max-model-len.",
+                error_code="unsupported_vllm_auto_context",
+                http_status=500,
+                engine="vllm",
+            )
+        max_model_len_arg = str(caps.get("max_model_len_auto_token") or "auto")
+        max_model_len_mode = "auto"
+        resolved_max_model_len = None
+
+    # Flat Qwen4 concurrency ceiling for vllm#72161 host-pinning safety (zero VRAM-threshold branching)
     resolved_seqs: Optional[int] = None
     if is_qwen4:
-        q4_cap = 16 if (eff_total_vram < 70.0 or (resolved_precision == "BF16" and eff_total_vram < 88.0)) else 32
+        q4_cap = QWEN4_DEFAULT_MAX_NUM_SEQS
         resolved_seqs = min(int(max_num_seqs), q4_cap) if (max_num_seqs is not None and int(max_num_seqs) > 0) else q4_cap
     elif max_num_seqs is not None and int(max_num_seqs) > 0:
         resolved_seqs = int(max_num_seqs)
 
-    # Tight BF16 Qwen4 on 80 GiB A100/H100 skips CUDA graph capture & MTP (simple boolean hardware rule, zero workspace math)
-    tight_qwen4_bf16 = bool(is_qwen4 and resolved_precision == "BF16" and eff_total_vram < 88.0)
-    enforce_eager = tight_qwen4_bf16
+    # Native High-RAM KV offloading (`--kv-offloading-size` + `--kv-offloading-backend native`) for uniform-KV models
+    kv_offload_gib = 0
+    kv_offload_backend: Optional[str] = None
+    if (not is_hybrid_vlm) and caps.get("supports_kv_offloading_size", True):
+        env_kv_off = str(os.environ.get("PLATODOOM_VLLM_KV_OFFLOAD_GIB") or "").strip()
+        if env_kv_off:
+            try:
+                parsed_off = int(float(env_kv_off))
+                kv_offload_gib = max(0, parsed_off)
+            except ValueError:
+                kv_offload_gib = 0
+        else:
+            det_tot_ram, _ = _read_host_ram_gib() if Path("/proc/meminfo").is_file() else (None, None)
+            eff_host_ram_tot = (
+                float(host_ram_gb)
+                if (host_ram_gb is not None and float(host_ram_gb) > 0.0)
+                else (
+                    float(host_available_ram_gb)
+                    if (host_available_ram_gb is not None and float(host_available_ram_gb) > 0.0)
+                    else (
+                        float(det_tot_ram)
+                        if (det_tot_ram is not None and float(det_tot_ram) > 0.0)
+                        else tier_ram_default
+                    )
+                )
+            )
+            if eff_host_ram_tot >= VLLM_HIGH_RAM_MIN_GIB:
+                kv_offload_gib = 32 if eff_host_ram_tot >= 120.0 else 16
+        if kv_offload_gib > 0 and caps.get("supports_kv_offloading_backend", True):
+            kv_offload_backend = "native"
 
     argv: List[str] = [
         str(resolved_bin),
@@ -3006,13 +3306,17 @@ def build_vllm_serve_args(
         kv_cache_dtype,
         "--gpu-memory-utilization",
         f"{gpu_util:.4f}",
+        "--max-model-len",
+        max_model_len_arg,
         "--enable-prefix-caching",
         "--enable-chunked-prefill",
     ]
     if indexer_kv_dtype:
         argv.extend(["--attention-config.indexer_kv_dtype", str(indexer_kv_dtype)])
-    if max_model_len is not None and int(max_model_len) > 0:
-        argv.extend(["--max-model-len", str(int(max_model_len))])
+    if kv_offload_gib > 0:
+        argv.extend(["--kv-offloading-size", str(int(kv_offload_gib))])
+        if kv_offload_backend:
+            argv.extend(["--kv-offloading-backend", kv_offload_backend])
     if resolved_seqs is not None:
         argv.extend(["--max-num-seqs", str(int(resolved_seqs))])
     if max_num_batched_tokens is not None and int(max_num_batched_tokens) > 0:
@@ -3031,11 +3335,9 @@ def build_vllm_serve_args(
             argv.append("--language-model-only")
     elif enable_vlm:
         argv.extend(["--limit-mm-per-prompt", '{"image": 8, "video": 0}'])
-    if enforce_eager:
-        argv.append("--enforce-eager")
     if is_qwen4:
         argv.append("--disable-flashinfer-autotune")
-        if eff_ple_disk_offload:
+        if eff_ple_disk_offload and caps.get("supports_engram_config", True):
             argv.extend(["--engram-config", '{"disk_offload":true}'])
     if is_qwen4 or model_type == "deepseek_v2" or bool(cat_entry.get("trust_remote_code")) or bool(meta.get("trust_remote_code")):
         argv.append("--trust-remote-code")
@@ -3051,7 +3353,7 @@ def build_vllm_serve_args(
     eff_enable_speculative = (enable_speculative is not False) if is_qwen4 else bool(enable_speculative)
     spec_cfg: Optional[Dict[str, Any]] = None
     if eff_enable_speculative and int(agent_count) <= 8 and not enable_vlm:
-        if is_qwen4 and has_mtp_weights and not tight_qwen4_bf16:
+        if is_qwen4 and has_mtp_weights:
             spec_cfg = {
                 "method": "mtp",
                 "num_speculative_tokens": 3,
@@ -3077,12 +3379,13 @@ def build_vllm_serve_args(
     child_env["PYTHONUNBUFFERED"] = "1"
 
     text_meta = meta.get("text_config") if isinstance(meta.get("text_config"), Mapping) else meta
-    native_max_pos = int(
+    raw_native_max_pos = (
         text_meta.get("max_position_embeddings")
         or meta.get("max_position_embeddings")
         or cat_entry.get("native_max_position_embeddings")
-        or (1048576 if is_qwen4 else 32768)
+        or (1048576 if is_qwen4 else None)
     )
+    native_max_pos = int(raw_native_max_pos) if raw_native_max_pos is not None else None
     eff_weights_gb = _variant_gpu_weights_gib(matched_var)
     memory_placement = "gpu_with_cpu_ple_offload" if is_ple_model else "gpu_resident"
 
@@ -3101,20 +3404,25 @@ def build_vllm_serve_args(
             "resolved_precision": resolved_precision,
             "kv_cache_dtype": kv_cache_dtype,
             "indexer_kv_dtype": indexer_kv_dtype,
+            "kv_offloading_size_gib": kv_offload_gib,
+            "kv_offloading_backend": kv_offload_backend,
             "quantization": eff_online_quant,
             "quantization_config": dict(eff_online_qcfg) if isinstance(eff_online_qcfg, Mapping) else None,
             "load_format": load_format_flag,
             "gpu_memory_utilization": gpu_util,
-            "max_model_len": int(max_model_len) if (max_model_len is not None and int(max_model_len) > 0) else native_max_pos,
-            "explicit_max_model_len": int(max_model_len) if (max_model_len is not None and int(max_model_len) > 0) else None,
-            "max_num_seqs": resolved_seqs or 32,
-            "max_num_batched_tokens": int(max_num_batched_tokens) if max_num_batched_tokens else 16384,
+            "max_model_len": resolved_max_model_len,
+            "max_model_len_mode": max_model_len_mode,
+            "max_model_len_arg": max_model_len_arg,
+            "native_max_position_embeddings": native_max_pos,
+            "explicit_max_model_len": resolved_max_model_len,
+            "max_num_seqs": resolved_seqs,
+            "max_num_batched_tokens": int(max_num_batched_tokens) if (max_num_batched_tokens is not None and int(max_num_batched_tokens) > 0) else None,
             "mamba_ssm_cache_dtype": "auto" if is_hybrid_vlm else None,
             "language_model_only": bool(is_hybrid_vlm and not enable_vlm),
             "vision": bool(enable_vlm),
             "enable_vlm": bool(enable_vlm),
             "max_images_per_prompt": 8 if enable_vlm else 0,
-            "enforce_eager": enforce_eager,
+            "enforce_eager": False,
             "disable_flashinfer_autotune": bool(is_qwen4),
             "trust_remote_code": bool(is_qwen4 or model_type == "deepseek_v2" or bool(cat_entry.get("trust_remote_code")) or bool(meta.get("trust_remote_code"))),
             "tool_call_parser": tool_parser,
@@ -3139,21 +3447,41 @@ def build_llama_server_args(
     host: str = "127.0.0.1",
     precision: Optional[str] = None,
     max_model_len: Optional[int] = None,
-    parallel_slots: int = 2,
+    agent_count: int = 1,
+    parallel_slots: Optional[int] = None,
+    fit_ctx: Optional[int] = None,
+    fit_target_mib: int = LLAMA_DEFAULT_FIT_TARGET_MIB,
+    kv_cache_type: str = LLAMA_DEFAULT_KV_CACHE_TYPE,
     enable_vision: Optional[bool] = None,
     mmproj_path: Optional[str] = None,
     preferred_gguf_file: Optional[str] = None,
     gguf_pattern: Optional[str] = None,
     llama_server_bin: Optional[str] = None,
+    llama_capabilities: Optional[Mapping[str, Any]] = None,
     memory_placement: str = "hybrid_gpu_cpu_offload",
     weights_gb: float = 0.0,
     catalog_payload: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Synthesizes native `llama-server` argv delegating GPU+CPU layer/expert fitting to `--fit on`.
+    """Synthesizes native `llama-server` argv delegating GPU+CPU layer/expert fitting and KV management
+    exclusively to `--fit on`, `--kv-unified`, `--ctx-size 0`, `--fit-ctx`, `--flash-attn on`, and native KV quantization.
     Zero hand-rolled `-ngl` or `-ot` layer-split calculations!
     """
     clean_alias, _ = _split_alias_and_precision(model_alias)
     resolved_bin = _resolve_llama_server_bin(llama_server_bin, catalog_payload=catalog_payload)
+    caps = (
+        dict(llama_capabilities)
+        if isinstance(llama_capabilities, Mapping)
+        else _default_llama_server_capabilities(resolved_bin)
+    )
+    if caps.get("probed") and not caps.get("supports_fit"):
+        raise VLLMStartupError(
+            f"Installed llama-server binary '{resolved_bin}' does not support native --fit on auto-fitting; "
+            f"refusing to fall back to manual layer-split math.",
+            error_code="unsupported_llama_fit",
+            http_status=500,
+            engine="llama.cpp",
+        )
+
     ckpt_p = Path(checkpoint_target)
     detected_mmproj = None
     if ckpt_p.exists():
@@ -3195,7 +3523,14 @@ def build_llama_server_args(
                 f"Vision mode requested for GGUF '{clean_alias}', but multimodal projector (mmproj*.gguf) is missing."
             )
 
-    eff_parallel = max(1, min(4, int(parallel_slots or 2)))
+    eff_parallel = (
+        max(1, int(parallel_slots))
+        if (parallel_slots is not None and int(parallel_slots) > 0)
+        else max(1, int(agent_count or 1))
+    )
+    eff_fit_target = max(128, int(fit_target_mib or LLAMA_DEFAULT_FIT_TARGET_MIB))
+    eff_kv_type = str(kv_cache_type if kv_cache_type is not None else LLAMA_DEFAULT_KV_CACHE_TYPE).strip()
+
     argv: List[str] = [
         str(resolved_bin),
         "--model",
@@ -3208,19 +3543,49 @@ def build_llama_server_args(
         clean_alias,
         "--fit",
         "on",
-        "--fit-target",
-        "1024",
-        "--flash-attn",
-        "on",
+    ]
+    if caps.get("supports_fit_target", True):
+        argv.extend(["--fit-target", str(eff_fit_target)])
+
+    eff_fit_ctx: Optional[int] = None
+    if max_model_len is not None and int(max_model_len) > 0:
+        resolved_max_model_len: Optional[int] = int(max_model_len)
+        max_model_len_mode = "explicit"
+        argv.extend(["--ctx-size", str(resolved_max_model_len)])
+    else:
+        resolved_max_model_len = None
+        max_model_len_mode = "auto"
+        argv.extend(["--ctx-size", "0"])
+        if fit_ctx is not None:
+            eff_fit_ctx = max(0, int(fit_ctx))
+        else:
+            env_fc = str(os.environ.get("PLATODOOM_LLAMA_FIT_CTX") or "").strip()
+            if env_fc:
+                try:
+                    eff_fit_ctx = max(0, int(env_fc))
+                except ValueError:
+                    eff_fit_ctx = LLAMA_FIT_CTX_MIN_FLOOR
+            else:
+                eff_fit_ctx = LLAMA_FIT_CTX_MIN_FLOOR
+        if eff_fit_ctx and eff_fit_ctx > 0 and caps.get("supports_fit_ctx", True):
+            argv.extend(["--fit-ctx", str(eff_fit_ctx)])
+
+    if caps.get("supports_kv_unified", True):
+        argv.append("--kv-unified")
+    argv.extend(["--parallel", str(eff_parallel)])
+    if caps.get("supports_flash_attn", True):
+        argv.extend(["--flash-attn", "on"])
+    if eff_kv_type:
+        if caps.get("supports_cache_type_k", True):
+            argv.extend(["--cache-type-k", eff_kv_type])
+        if caps.get("supports_cache_type_v", True):
+            argv.extend(["--cache-type-v", eff_kv_type])
+    argv.extend([
         "--jinja",
         "--reasoning-format",
         "auto",
         "--metrics",
-        "--parallel",
-        str(eff_parallel),
-    ]
-    if max_model_len is not None and int(max_model_len) > 0:
-        argv.extend(["--ctx-size", str(int(max_model_len))])
+    ])
     if enable_vlm and eff_mmproj:
         argv.extend(["--mmproj", eff_mmproj])
 
@@ -3239,8 +3604,13 @@ def build_llama_server_args(
             "host": str(host),
             "port": int(port),
             "resolved_precision": str(precision or "GGUF"),
-            "max_model_len": int(max_model_len) if (max_model_len is not None and int(max_model_len) > 0) else 0,
-            "explicit_max_model_len": int(max_model_len) if (max_model_len is not None and int(max_model_len) > 0) else None,
+            "max_model_len": resolved_max_model_len,
+            "max_model_len_mode": max_model_len_mode,
+            "explicit_max_model_len": resolved_max_model_len,
+            "fit_ctx": eff_fit_ctx,
+            "fit_target_mib": eff_fit_target,
+            "kv_unified": bool(caps.get("supports_kv_unified", True)),
+            "kv_cache_type": eff_kv_type or None,
             "max_num_seqs": eff_parallel,
             "vision": enable_vlm,
             "enable_vlm": enable_vlm,
@@ -3498,7 +3868,6 @@ class VLLMStartupError(RuntimeError):
         diagnostic_excerpt: str = "",
         returncode: Optional[int] = None,
         engine: str = "vllm",
-        reported_max_model_len: Optional[int] = None,
     ) -> None:
         super().__init__(message)
         self.is_oom = bool(is_oom)
@@ -3508,7 +3877,6 @@ class VLLMStartupError(RuntimeError):
         self.diagnostic_excerpt = str(diagnostic_excerpt)
         self.returncode = returncode
         self.engine = str(engine)
-        self.reported_max_model_len = reported_max_model_len
 
 
 def _read_vllm_log_tail_milestone(log_path: str, max_bytes: int = 4096) -> str:
@@ -3533,20 +3901,6 @@ def _read_vllm_log_tail_milestone(log_path: str, max_bytes: int = 4096) -> str:
     except Exception:
         return ""
     return ""
-
-
-def parse_vllm_reported_max_model_len(text: str) -> Optional[int]:
-    """Parses vLLM's own profiled maximum feasible context length (`estimated maximum model length is <N>`)."""
-    if not text:
-        return None
-    m = _VLLM_ESTIMATED_MAX_LEN_RE.search(text)
-    if not m:
-        return None
-    try:
-        val = int(m.group(1))
-        return val if val > 0 else None
-    except (TypeError, ValueError):
-        return None
 
 
 def extract_vllm_root_cause_diagnostic(
@@ -3607,7 +3961,6 @@ def extract_vllm_root_cause_diagnostic(
     primary_idx: Optional[int] = None
     primary_line = ""
     allocator_oom_lines: List[str] = []
-    reported_max_len = parse_vllm_reported_max_model_len(log_text)
 
     for idx, ln in enumerate(filtered):
         low = ln.lower()
@@ -3679,7 +4032,6 @@ def extract_vllm_root_cause_diagnostic(
             "summary": primary_line,
             "diagnostic_excerpt": excerpt,
             "diagnostic": excerpt,
-            "reported_max_model_len": reported_max_len,
         }
 
     if primary_idx is None:
@@ -3736,7 +4088,6 @@ def extract_vllm_root_cause_diagnostic(
         "summary": primary_line,
         "diagnostic_excerpt": excerpt,
         "diagnostic": excerpt,
-        "reported_max_model_len": reported_max_len,
     }
 
 
@@ -3792,7 +4143,6 @@ def _wait_for_vllm_slot_health(
                 diagnostic_excerpt=str(excerpt),
                 returncode=rc,
                 engine=engine_label,
-                reported_max_model_len=parsed.get("reported_max_model_len"),
             )
         conn: Optional[http.client.HTTPConnection] = None
         try:
@@ -3846,63 +4196,103 @@ def _wait_for_vllm_slot_health(
             time.sleep(eff_poll_interval)
 
 
-def _query_live_engine_metadata(host: str, port: int, *, engine: str = "vllm") -> Dict[str, Any]:
-    """Queries live child engine (`/v1/models`, plus `/props` for `llama.cpp`) for authoritative `active_context_length`."""
+def _query_live_engine_metadata(
+    host: str,
+    port: int,
+    *,
+    engine: str = "vllm",
+    retries: int = 3,
+    retry_delay_sec: float = 0.2,
+) -> Dict[str, Any]:
+    """Queries live child engine (`/v1/models` for `vLLM`, `/props` + `/v1/models` for `llama.cpp`)
+    for authoritative `active_context_length`. Strictly never substitutes training `meta.n_ctx_train`
+    for active fitted `n_ctx`.
+    """
     out: Dict[str, Any] = {}
-    if engine == "llama.cpp":
-        conn: Optional[http.client.HTTPConnection] = None
-        try:
-            conn = http.client.HTTPConnection(str(host), int(port), timeout=5.0)
-            conn.request("GET", "/props")
-            resp = conn.getresponse()
-            raw = resp.read().decode("utf-8", errors="replace")
-            if resp.status == 200 and raw.strip():
-                props = json.loads(raw)
-                if isinstance(props, dict):
-                    dgs = props.get("default_generation_settings")
-                    if isinstance(dgs, dict) and dgs.get("n_ctx"):
-                        out["active_context_length"] = int(dgs["n_ctx"])
-                    elif props.get("n_ctx"):
-                        out["active_context_length"] = int(props["n_ctx"])
-                    if props.get("total_slots"):
-                        out["max_num_seqs"] = int(props["total_slots"])
-                    mods = props.get("modalities")
-                    if isinstance(mods, dict) and "vision" in mods:
-                        out["vision"] = bool(mods["vision"])
-        except Exception:
-            pass
-        finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-
-    conn2: Optional[http.client.HTTPConnection] = None
-    try:
-        conn2 = http.client.HTTPConnection(str(host), int(port), timeout=5.0)
-        conn2.request("GET", "/v1/models")
-        resp2 = conn2.getresponse()
-        raw2 = resp2.read().decode("utf-8", errors="replace")
-        if resp2.status == 200 and raw2.strip():
-            m_obj = json.loads(raw2)
-            data = m_obj.get("data") if isinstance(m_obj, dict) else None
-            if isinstance(data, list) and data and isinstance(data[0], dict):
-                item0 = data[0]
-                for k in ("max_model_len", "context_length"):
-                    if item0.get(k) and not out.get("active_context_length"):
-                        out["active_context_length"] = int(item0[k])
-                meta0 = item0.get("meta")
-                if isinstance(meta0, dict) and meta0.get("n_ctx_train") and not out.get("active_context_length"):
-                    out["active_context_length"] = int(meta0["n_ctx_train"])
-    except Exception:
-        pass
-    finally:
-        if conn2 is not None:
+    max_attempts = max(1, int(retries))
+    for attempt in range(max_attempts):
+        if engine == "llama.cpp":
+            conn: Optional[http.client.HTTPConnection] = None
             try:
-                conn2.close()
-            except Exception:
-                pass
+                conn = http.client.HTTPConnection(str(host), int(port), timeout=5.0)
+                conn.request("GET", "/props")
+                resp = conn.getresponse()
+                raw = resp.read().decode("utf-8", errors="replace")
+                if resp.status == 200 and raw.strip():
+                    props = json.loads(raw)
+                    if isinstance(props, dict):
+                        dgs = props.get("default_generation_settings")
+                        if isinstance(dgs, dict) and dgs.get("n_ctx"):
+                            cand = int(dgs["n_ctx"])
+                            if cand > 0:
+                                out["active_context_length"] = cand
+                        elif props.get("n_ctx"):
+                            cand = int(props["n_ctx"])
+                            if cand > 0:
+                                out["active_context_length"] = cand
+                        if props.get("total_slots"):
+                            slots_val = int(props["total_slots"])
+                            if slots_val > 0:
+                                out["max_num_seqs"] = slots_val
+                        mods = props.get("modalities")
+                        if isinstance(mods, dict) and "vision" in mods:
+                            out["vision"] = bool(mods["vision"])
+                else:
+                    logger.warning(
+                        "Live llama-server GET /props on %s:%s returned HTTP %s (attempt %d/%d).",
+                        host, port, resp.status, attempt + 1, max_attempts,
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "Live llama-server GET /props failed on %s:%s (attempt %d/%d): %s",
+                    host, port, attempt + 1, max_attempts, exc,
+                )
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+        if not out.get("active_context_length"):
+            conn2: Optional[http.client.HTTPConnection] = None
+            try:
+                conn2 = http.client.HTTPConnection(str(host), int(port), timeout=5.0)
+                conn2.request("GET", "/v1/models")
+                resp2 = conn2.getresponse()
+                raw2 = resp2.read().decode("utf-8", errors="replace")
+                if resp2.status == 200 and raw2.strip():
+                    m_obj = json.loads(raw2)
+                    data = m_obj.get("data") if isinstance(m_obj, dict) else None
+                    if isinstance(data, list) and data and isinstance(data[0], dict):
+                        item0 = data[0]
+                        for k in ("max_model_len", "context_length"):
+                            raw_v = item0.get(k)
+                            if raw_v and not out.get("active_context_length"):
+                                cand = int(raw_v)
+                                if cand > 0:
+                                    out["active_context_length"] = cand
+                else:
+                    logger.warning(
+                        "Live %s GET /v1/models on %s:%s returned HTTP %s (attempt %d/%d).",
+                        engine, host, port, resp2.status, attempt + 1, max_attempts,
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "Live %s GET /v1/models failed on %s:%s (attempt %d/%d): %s",
+                    engine, host, port, attempt + 1, max_attempts, exc,
+                )
+            finally:
+                if conn2 is not None:
+                    try:
+                        conn2.close()
+                    except Exception:
+                        pass
+
+        if out.get("active_context_length"):
+            break
+        if attempt + 1 < max_attempts:
+            time.sleep(max(0.01, float(retry_delay_sec)))
     return out
 
 
@@ -3950,175 +4340,182 @@ def _default_spawn_vllm_process_slot(
     active_slot_count: int = 1,
     arch_meta: Optional[Mapping[str, Any]] = None,
     enable_vision: Optional[bool] = None,
+    host_ram_gb: Optional[float] = None,
+    host_available_ram_gb: Optional[float] = None,
     online_quantization: Optional[str] = None,
     online_quantization_config: Optional[Mapping[str, Any]] = None,
     use_ple_disk_offload: bool = False,
-    allow_context_retry: bool = True,
+    vllm_bin: Optional[str] = None,
     catalog_payload: Optional[Mapping[str, Any]] = None,
     cancel_event: Optional[threading.Event] = None,
 ) -> EngineProcessSlot:
-    """Spawns a native `vllm serve` child process group (`start_new_session=True`), awaits `/health`,
-    performs at most ONE bounded retry if vLLM itself reports a smaller feasible `estimated maximum model length is <N>` (>= 4096),
-    and queries live `/v1/models` for true `active_context_length`.
+    """Spawns a native `vllm serve` child process group (`start_new_session=True`) in strictly 1 pass:
+    probes binary CLI capabilities once (cached), delegates context sizing natively via `--max-model-len auto`/`-1`,
+    awaits `/health` HTTP 200, and reads authoritative live `max_model_len` from `/v1/models`.
     """
-    eff_max_len = max_model_len
-    for attempt in (1, 2):
-        built = build_vllm_serve_args(
-            model_alias=model_alias,
-            checkpoint_target=checkpoint_target,
-            port=port,
-            host=host,
-            gpu_tier=gpu_tier,
-            compute_capability=compute_capability,
-            free_vram_gb=free_vram_gb,
-            total_vram_gb=total_vram_gb,
-            slot_vram_fraction=slot_vram_fraction,
-            max_model_len=eff_max_len,
-            max_num_seqs=max_num_seqs,
-            max_num_batched_tokens=max_num_batched_tokens,
-            active_slot_count=active_slot_count,
-            agent_count=agent_count,
-            arch_meta=arch_meta,
-            precision=precision,
-            enable_vision=enable_vision,
-            online_quantization=online_quantization,
-            online_quantization_config=online_quantization_config,
-            use_ple_disk_offload=use_ple_disk_offload,
-            catalog_payload=catalog_payload,
-        )
-        flags = built["resolved_flags"]
-        resolved_bin_path = str(flags.get("vllm_bin") or built["argv"][0])
-        needs_auto_venv = (
-            resolved_bin_path.startswith((DEFAULT_VLLM_VENV_DIR + "/", QWEN4_VLLM_VENV_DIR + "/"))
-            and (
-                not os.path.isfile(resolved_bin_path)
-                or (
-                    bool(flags.get("is_qwen4"))
-                    and resolved_bin_path.startswith(QWEN4_VLLM_VENV_DIR + "/")
-                    and not _is_qwen4_venv_sentinel_ready(Path(resolved_bin_path).parent.parent)
+    clean_alias, _ = _split_alias_and_precision(model_alias)
+    ckpt_str = str(checkpoint_target or hf_repo_id or clean_alias).strip()
+    is_q4_target = _is_qwen4_model_target(
+        clean_alias,
+        meta=arch_meta,
+        ckpt_str=ckpt_str,
+        catalog_payload=catalog_payload,
+    )
+    resolved_bin_path = _resolve_vllm_bin_for_model(
+        clean_alias,
+        explicit_vllm_bin=vllm_bin,
+        meta=arch_meta,
+        ckpt_str=ckpt_str,
+        catalog_payload=catalog_payload,
+    )
+    std_rt = _get_runtime_config("vllm_standard_runtime", catalog_payload=catalog_payload)
+    std_vllm_spec = str(std_rt.get("vllm_spec") or DEFAULT_VLLM_SPEC).strip()
+    needs_auto_venv = (
+        resolved_bin_path.startswith((DEFAULT_VLLM_VENV_DIR + "/", QWEN4_VLLM_VENV_DIR + "/"))
+        and (
+            not os.path.isfile(resolved_bin_path)
+            or (
+                is_q4_target
+                and resolved_bin_path.startswith(QWEN4_VLLM_VENV_DIR + "/")
+                and not _is_qwen4_venv_sentinel_ready(Path(resolved_bin_path).parent.parent)
+            )
+            or (
+                (not is_q4_target)
+                and resolved_bin_path.startswith(DEFAULT_VLLM_VENV_DIR + "/")
+                and not _is_standard_vllm_venv_sentinel_ready(
+                    Path(resolved_bin_path).parent.parent,
+                    vllm_spec=std_vllm_spec,
                 )
             )
-            and (
-                "google.colab" in sys.modules
-                or bool(os.environ.get("COLAB_GPU"))
-                or os.environ.get("PLATODOOM_AUTO_PROVISION_VENV") == "1"
-            )
         )
-        if needs_auto_venv:
-            provisioned_bin = _ensure_target_vllm_venv_installed(is_qwen4=bool(flags.get("is_qwen4")))
-            built["argv"][0] = provisioned_bin
-            flags["vllm_bin"] = provisioned_bin
-
-        eff_slot_prec = str(flags.get("resolved_precision") or precision or "AUTO")
-        log_dir = Path(os.environ.get("PLATODOOM_VLLM_LOG_DIR", "/tmp"))
-        log_dir.mkdir(parents=True, exist_ok=True)
-        log_file = log_dir / f"platodoom_vllm_slot_{int(port)}.log"
-
-        with open(log_file, "w", encoding="utf-8") as log_fp:
-            proc = subprocess.Popen(
-                built["argv"],
-                env=built["env"],
-                stdout=log_fp,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
-
-        pgid_val: Optional[int] = None
-        if hasattr(os, "getpgid"):
-            try:
-                pgid_val = os.getpgid(proc.pid)
-            except Exception:
-                pgid_val = proc.pid
-
-        v_slot = EngineProcessSlot(
-            alias=flags["model_alias"],
-            hf_repo_id=hf_repo_id,
-            checkpoint_target=checkpoint_target,
-            checkpoint_id=checkpoint_target,
-            port=int(port),
-            host=str(host),
-            engine="vllm",
-            memory_placement=str(flags.get("memory_placement") or "gpu_resident"),
-            precision=eff_slot_prec,
-            weights_gb=float(weights_gb or flags.get("weights_gb") or 0.0),
-            role=role,
-            agent_count=max(1, int(agent_count)),
-            gpu_memory_utilization=float(flags["gpu_memory_utilization"]),
-            max_model_len=int(flags["max_model_len"]),
-            active_context_length=int(flags["max_model_len"]),
-            max_num_seqs=int(flags["max_num_seqs"]),
-            max_num_batched_tokens=int(flags["max_num_batched_tokens"]),
-            argv=list(built["argv"]),
-            resolved_flags=dict(flags),
-            process=proc,
-            pid=proc.pid,
-            pgid=pgid_val,
-            log_path=str(log_file),
-            healthy=False,
+        and (
+            "google.colab" in sys.modules
+            or bool(os.environ.get("COLAB_GPU"))
+            or os.environ.get("PLATODOOM_AUTO_PROVISION_VENV") == "1"
         )
+    )
+    if needs_auto_venv:
+        resolved_bin_path = _ensure_target_vllm_venv_installed(is_qwen4=is_q4_target)
+
+    vllm_caps = _detect_vllm_serve_capabilities(resolved_bin_path)
+    built = build_vllm_serve_args(
+        model_alias=model_alias,
+        checkpoint_target=checkpoint_target,
+        port=port,
+        host=host,
+        gpu_tier=gpu_tier,
+        compute_capability=compute_capability,
+        free_vram_gb=free_vram_gb,
+        total_vram_gb=total_vram_gb,
+        slot_vram_fraction=slot_vram_fraction,
+        max_model_len=max_model_len,
+        max_num_seqs=max_num_seqs,
+        max_num_batched_tokens=max_num_batched_tokens,
+        active_slot_count=active_slot_count,
+        agent_count=agent_count,
+        arch_meta=arch_meta,
+        precision=precision,
+        vllm_bin=resolved_bin_path,
+        enable_vision=enable_vision,
+        host_ram_gb=host_ram_gb,
+        host_available_ram_gb=host_available_ram_gb,
+        online_quantization=online_quantization,
+        online_quantization_config=online_quantization_config,
+        use_ple_disk_offload=use_ple_disk_offload,
+        vllm_capabilities=vllm_caps,
+        catalog_payload=catalog_payload,
+    )
+    flags = built["resolved_flags"]
+    eff_slot_prec = str(flags.get("resolved_precision") or precision or "AUTO")
+    log_dir = Path(os.environ.get("PLATODOOM_VLLM_LOG_DIR", "/tmp"))
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_file = log_dir / f"platodoom_vllm_slot_{int(port)}.log"
+
+    with open(log_file, "w", encoding="utf-8") as log_fp:
+        proc = subprocess.Popen(
+            built["argv"],
+            env=built["env"],
+            stdout=log_fp,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+
+    pgid_val: Optional[int] = None
+    if hasattr(os, "getpgid"):
         try:
-            _wait_for_vllm_slot_health(
-                host=host,
-                port=port,
-                process=proc,
-                log_path=str(log_file),
-                emit_progress=True,
-                engine_label="vllm",
-                cancel_event=cancel_event,
-            )
-            v_slot.healthy = True
-            live_meta = _query_live_engine_metadata(host, port, engine="vllm")
-            if live_meta.get("active_context_length"):
-                live_ctx = int(live_meta["active_context_length"])
-                v_slot.max_model_len = live_ctx
-                v_slot.active_context_length = live_ctx
-                v_slot.resolved_flags["max_model_len"] = live_ctx
-            return v_slot
-        except Exception as first_exc:
-            _terminate_slot_process_group(v_slot, timeout_sec=5.0, poll_vram=True)
-            if cancel_event is not None and cancel_event.is_set():
-                raise first_exc
-            reported_max = getattr(first_exc, "reported_max_model_len", None)
-            if reported_max is None and log_file.is_file():
-                try:
-                    reported_max = parse_vllm_reported_max_model_len(log_file.read_text(encoding="utf-8", errors="replace"))
-                except Exception:
-                    reported_max = None
-            # Single bounded retry using vLLM's own reported feasible max context (>= 4096),
-            # applying a simple 15% allocator-jitter safety factor (floored to 1024) so run-to-run CUDA graph/allocator variance
-            # does not re-trigger the exact boundary failure on attempt 2.
-            if attempt == 1 and allow_context_retry and reported_max is not None and int(reported_max) >= 4096:
-                retry_len = max(4096, (int(int(reported_max) * 0.85) // 1024) * 1024)
-                logger.warning(
-                    "vLLM reported maximum feasible context length %d for '%s'; performing single bounded retry with --max-model-len %d (85%% allocator-jitter margin).",
-                    int(reported_max),
-                    flags["model_alias"],
-                    retry_len,
-                )
-                eff_max_len = retry_len
-                continue
+            pgid_val = os.getpgid(proc.pid)
+        except Exception:
+            pgid_val = proc.pid
 
+    init_ctx = int(flags["max_model_len"]) if flags.get("max_model_len") else 0
+    v_slot = EngineProcessSlot(
+        alias=flags["model_alias"],
+        hf_repo_id=hf_repo_id,
+        checkpoint_target=checkpoint_target,
+        checkpoint_id=checkpoint_target,
+        port=int(port),
+        host=str(host),
+        engine="vllm",
+        memory_placement=str(flags.get("memory_placement") or "gpu_resident"),
+        precision=eff_slot_prec,
+        weights_gb=float(weights_gb or flags.get("weights_gb") or 0.0),
+        role=role,
+        agent_count=max(1, int(agent_count)),
+        gpu_memory_utilization=float(flags["gpu_memory_utilization"]),
+        max_model_len=init_ctx,
+        active_context_length=init_ctx,
+        max_num_seqs=int(flags["max_num_seqs"]) if flags.get("max_num_seqs") else 32,
+        max_num_batched_tokens=int(flags["max_num_batched_tokens"]) if flags.get("max_num_batched_tokens") else None,
+        argv=list(built["argv"]),
+        resolved_flags=dict(flags),
+        process=proc,
+        pid=proc.pid,
+        pgid=pgid_val,
+        log_path=str(log_file),
+        healthy=False,
+    )
+    try:
+        _wait_for_vllm_slot_health(
+            host=host,
+            port=port,
+            process=proc,
+            log_path=str(log_file),
+            emit_progress=True,
+            engine_label="vllm",
+            cancel_event=cancel_event,
+        )
+        v_slot.healthy = True
+        live_meta = _query_live_engine_metadata(host, port, engine="vllm")
+        if live_meta.get("active_context_length"):
+            live_ctx = int(live_meta["active_context_length"])
+            v_slot.max_model_len = live_ctx
+            v_slot.active_context_length = live_ctx
+            v_slot.resolved_flags["max_model_len"] = live_ctx
+        return v_slot
+    except Exception as exc:
+        _terminate_slot_process_group(v_slot, timeout_sec=5.0, poll_vram=True)
+        if cancel_event is not None and cancel_event.is_set():
+            raise exc
+        if isinstance(exc, VLLMStartupError):
+            raise
+        diag_excerpt = ""
+        try:
+            if log_file.is_file():
+                diag_excerpt = str(
+                    extract_vllm_root_cause_diagnostic(
+                        log_file.read_text(encoding="utf-8", errors="replace"),
+                        is_timeout=isinstance(exc, TimeoutError),
+                    ).get("diagnostic_excerpt")
+                    or ""
+                ).strip()
+        except Exception:
             diag_excerpt = ""
-            try:
-                if log_file.is_file():
-                    diag_excerpt = str(
-                        extract_vllm_root_cause_diagnostic(
-                            log_file.read_text(encoding="utf-8", errors="replace"),
-                            is_timeout=isinstance(first_exc, TimeoutError),
-                        ).get("diagnostic_excerpt")
-                        or ""
-                    ).strip()
-            except Exception:
-                diag_excerpt = ""
-            if isinstance(first_exc, VLLMStartupError):
-                raise
-            if diag_excerpt and diag_excerpt not in str(first_exc):
-                raise RuntimeError(
-                    f"vllm serve failed for '{flags['model_alias']}' (vision={bool(flags.get('vision', False))}): "
-                    f"{first_exc}\n{diag_excerpt}"
-                ) from first_exc
-            raise first_exc
-    raise RuntimeError(f"vllm serve failed for '{model_alias}' after bounded retry.")
+        if diag_excerpt and diag_excerpt not in str(exc):
+            raise RuntimeError(
+                f"vllm serve failed for '{flags['model_alias']}' (vision={bool(flags.get('vision', False))}): "
+                f"{exc}\n{diag_excerpt}"
+            ) from exc
+        raise exc
 
 
 def _default_spawn_llama_server_process_slot(
@@ -4133,7 +4530,10 @@ def _default_spawn_llama_server_process_slot(
     role: str = "primary",
     agent_count: int = 1,
     max_model_len: Optional[int] = None,
-    parallel_slots: int = 2,
+    parallel_slots: Optional[int] = None,
+    fit_ctx: Optional[int] = None,
+    fit_target_mib: int = LLAMA_DEFAULT_FIT_TARGET_MIB,
+    kv_cache_type: str = LLAMA_DEFAULT_KV_CACHE_TYPE,
     enable_vision: Optional[bool] = None,
     mmproj_path: Optional[str] = None,
     preferred_gguf_file: Optional[str] = None,
@@ -4143,7 +4543,7 @@ def _default_spawn_llama_server_process_slot(
     catalog_payload: Optional[Mapping[str, Any]] = None,
     cancel_event: Optional[threading.Event] = None,
 ) -> EngineProcessSlot:
-    """Spawns a native CUDA `llama-server` child process group with `--fit on --flash-attn on --jinja`."""
+    """Spawns a native CUDA `llama-server` child process group with `--fit on --kv-unified --ctx-size 0 --fit-ctx 32768 --flash-attn on --cache-type-k/v q8_0`."""
     resolved_bin_path = _resolve_llama_server_bin(llama_server_bin, catalog_payload=catalog_payload)
     needs_install = (
         not os.path.isfile(resolved_bin_path)
@@ -4156,6 +4556,7 @@ def _default_spawn_llama_server_process_slot(
     if needs_install:
         resolved_bin_path = _ensure_llama_cpp_installed()
 
+    llama_caps = _detect_llama_server_capabilities(resolved_bin_path)
     built = build_llama_server_args(
         model_alias=model_alias,
         checkpoint_target=checkpoint_target,
@@ -4163,12 +4564,17 @@ def _default_spawn_llama_server_process_slot(
         host=host,
         precision=precision,
         max_model_len=max_model_len,
+        agent_count=agent_count,
         parallel_slots=parallel_slots,
+        fit_ctx=fit_ctx,
+        fit_target_mib=fit_target_mib,
+        kv_cache_type=kv_cache_type,
         enable_vision=enable_vision,
         mmproj_path=mmproj_path,
         preferred_gguf_file=preferred_gguf_file,
         gguf_pattern=gguf_pattern,
         llama_server_bin=resolved_bin_path,
+        llama_capabilities=llama_caps,
         memory_placement=memory_placement,
         weights_gb=weights_gb,
         catalog_payload=catalog_payload,
@@ -4194,6 +4600,7 @@ def _default_spawn_llama_server_process_slot(
         except Exception:
             pgid_val = proc.pid
 
+    init_ctx = int(flags["max_model_len"]) if flags.get("max_model_len") else 0
     slot = EngineProcessSlot(
         alias=flags["model_alias"],
         hf_repo_id=hf_repo_id,
@@ -4208,10 +4615,10 @@ def _default_spawn_llama_server_process_slot(
         role=role,
         agent_count=max(1, int(agent_count)),
         gpu_memory_utilization=0.0,
-        max_model_len=int(flags.get("max_model_len") or 32768),
-        active_context_length=int(flags.get("max_model_len") or 32768),
-        max_num_seqs=int(flags.get("max_num_seqs") or 2),
-        max_num_batched_tokens=16384,
+        max_model_len=init_ctx,
+        active_context_length=init_ctx,
+        max_num_seqs=int(flags.get("max_num_seqs") or max(1, int(agent_count or 1))),
+        max_num_batched_tokens=None,
         argv=list(built["argv"]),
         resolved_flags=dict(flags),
         process=proc,
@@ -5531,8 +5938,8 @@ class LoadedModelSlot:
     upstream_host: str = "127.0.0.1"
     upstream_port: Optional[int] = None
     vllm_slot: Optional[EngineProcessSlot] = None
-    max_model_len: int = 32768
-    active_context_length: int = 32768
+    max_model_len: int = 0
+    active_context_length: int = 0
     modality: str = "text"
 
     @property
@@ -5664,7 +6071,7 @@ class BatchedQwen35ServingEngine:
         self.config: Dict[str, Any] = {
             "total_vram_gb": float(total_vram_gb),
             "max_num_seqs": max(1, int(max_num_seqs)),
-            "max_model_len": int(max_model_len) if (max_model_len is not None and int(max_model_len) > 0) else 32768,
+            "max_model_len": int(max_model_len) if (max_model_len is not None and int(max_model_len) > 0) else None,
             "max_num_batched_tokens": max(1024, int(max_num_batched_tokens)),
         }
         self._control_lock = threading.Lock()
@@ -5681,6 +6088,7 @@ class BatchedQwen35ServingEngine:
             alias = active_model_alias or UNIFIED_MODEL_ALIAS
             repo = active_hf_repo_id or alias
             is_img = self.tokenizer is None
+            init_inproc_ctx = int(self.config["max_model_len"] or 0)
             slot = LoadedModelSlot(
                 alias=alias,
                 hf_repo_id=repo,
@@ -5690,8 +6098,8 @@ class BatchedQwen35ServingEngine:
                 model=self.model,
                 tokenizer=self.tokenizer,
                 modality="image" if is_img else "text",
-                max_model_len=int(self.config["max_model_len"]),
-                active_context_length=int(self.config["max_model_len"]),
+                max_model_len=init_inproc_ctx,
+                active_context_length=init_inproc_ctx,
             )
             self.loaded_models = {alias: slot}
             self.configured_models = [alias]
@@ -5818,7 +6226,7 @@ class BatchedQwen35ServingEngine:
         }
 
     def _bind_engine_process_slot(self, e_slot: EngineProcessSlot, role: str = "primary") -> LoadedModelSlot:
-        ctx_len = int(e_slot.active_context_length or e_slot.max_model_len or 32768)
+        ctx_len = int(e_slot.active_context_length or e_slot.max_model_len or 0)
         slot = LoadedModelSlot(
             alias=e_slot.alias,
             hf_repo_id=e_slot.hf_repo_id,
@@ -5845,9 +6253,10 @@ class BatchedQwen35ServingEngine:
         self.active_model_alias = e_slot.alias
         self.active_hf_repo_id = e_slot.hf_repo_id
         self._loaded_checkpoint_id = slot.checkpoint_id
-        self.config["max_model_len"] = ctx_len
+        self.config["max_model_len"] = ctx_len if ctx_len > 0 else None
         self.config["max_num_seqs"] = int(e_slot.max_num_seqs)
-        self.config["max_num_batched_tokens"] = int(e_slot.max_num_batched_tokens)
+        if e_slot.max_num_batched_tokens is not None and int(e_slot.max_num_batched_tokens) > 0:
+            self.config["max_num_batched_tokens"] = int(e_slot.max_num_batched_tokens)
         with self._metrics_lock:
             self._crashed_slots.clear()
             self._last_error_excerpt = None
@@ -6319,7 +6728,8 @@ class BatchedQwen35ServingEngine:
                 "precision": prec,
                 "weights_gb": weights_gb,
                 "role": role,
-                "agent_count": agent_count,
+                "agent_count": max(1, int(agent_count or 1)),
+                "parallel_slots": max(1, int(agent_count or 1)),
                 "max_model_len": int(max_model_len) if (max_model_len is not None and int(max_model_len) > 0) else None,
                 "enable_vision": enable_vision,
                 "mmproj_path": selection.get("mmproj_path") or selection.get("mmproj_filename"),
@@ -6346,6 +6756,8 @@ class BatchedQwen35ServingEngine:
             "compute_capability": hw.get("compute_capability_tuple") or self.compute_capability,
             "free_vram_gb": float(hw.get("vram_free_gib") or self._probe_free_vram_gb()),
             "total_vram_gb": float(hw.get("vram_total_gib") or self.total_vram_gb),
+            "host_ram_gb": hw.get("host_ram_total_gib"),
+            "host_available_ram_gb": hw.get("host_ram_available_gib"),
             "slot_vram_fraction": slot_vram_fraction,
             "max_model_len": int(max_model_len) if (max_model_len is not None and int(max_model_len) > 0) else None,
             "active_slot_count": active_slot_count,
@@ -6493,8 +6905,8 @@ class BatchedQwen35ServingEngine:
                     "engine": cur_slot.engine,
                     "checkpoint_id": cur_slot.checkpoint_id,
                     "memory_placement": cur_slot.memory_placement,
-                    "active_context_length": int(cur_slot.active_context_length),
-                    "max_model_len": int(cur_slot.active_context_length),
+                    "active_context_length": int(cur_slot.active_context_length) if int(cur_slot.active_context_length or 0) > 0 else None,
+                    "max_model_len": int(cur_slot.active_context_length) if int(cur_slot.active_context_length or 0) > 0 else None,
                     "vision": bool(cur_slot.vision),
                     "input_modalities": ["text", "image"] if cur_slot.vision else ["text"],
                     "total_vram_gb": self.total_vram_gb,
@@ -6674,6 +7086,7 @@ class BatchedQwen35ServingEngine:
                             gpu_tier=self.gpu_tier,
                             cache_root=eff_cache_root,
                         )
+                    inproc_ctx = int(max_model_len) if (max_model_len is not None and int(max_model_len) > 0) else int(self.config.get("max_model_len") or 0)
                     slot = LoadedModelSlot(
                         alias=target_alias,
                         hf_repo_id=str(resolved_r or target_repo),
@@ -6684,8 +7097,8 @@ class BatchedQwen35ServingEngine:
                         model=loaded_m,
                         tokenizer=loaded_t,
                         modality="image" if target_engine == "diffusion" else "text",
-                        max_model_len=int(max_model_len or self.config["max_model_len"]),
-                        active_context_length=int(max_model_len or self.config["max_model_len"]),
+                        max_model_len=inproc_ctx,
+                        active_context_length=inproc_ctx,
                     )
                     self.loaded_models = {target_alias: slot}
                     self.configured_models = [target_alias]
@@ -6726,7 +7139,12 @@ class BatchedQwen35ServingEngine:
 
             active_slot = self.loaded_models.get(self.active_model_alias) if self.active_model_alias else None
             active_vis = bool(getattr(active_slot, "vision", False)) if active_slot is not None else False
-            active_ctx = int(getattr(active_slot, "active_context_length", self.config["max_model_len"])) if active_slot else int(self.config["max_model_len"])
+            raw_active_ctx = (
+                int(getattr(active_slot, "active_context_length", 0) or getattr(active_slot, "max_model_len", 0) or 0)
+                if active_slot is not None
+                else int(self.config.get("max_model_len") or 0)
+            )
+            active_ctx: Optional[int] = raw_active_ctx if raw_active_ctx > 0 else None
             return {
                 "ok": True,
                 "http_status": 200,
@@ -6959,7 +7377,7 @@ class BatchedQwen35ServingEngine:
                         enable_vision=slot_vis,
                         hw=hw_fresh,
                     )
-                    ctx_len = int(e_slot.active_context_length or e_slot.max_model_len or 32768)
+                    ctx_len = int(e_slot.active_context_length or e_slot.max_model_len or 0)
                     new_slots[s_alias] = LoadedModelSlot(
                         alias=s_alias,
                         hf_repo_id=s_repo,
@@ -6987,7 +7405,7 @@ class BatchedQwen35ServingEngine:
                 self.active_model_alias = primary.alias
                 self.active_hf_repo_id = primary.hf_repo_id
                 self._loaded_checkpoint_id = primary.checkpoint_id
-                self.config["max_model_len"] = int(primary.active_context_length)
+                self.config["max_model_len"] = int(primary.active_context_length) if int(primary.active_context_length or 0) > 0 else None
                 self.stack_preset = stack_preset or ("solo" if len(self.loaded_models) == 1 else "custom")
                 self.last_switch_error = None
                 with self._metrics_lock:
@@ -7025,7 +7443,7 @@ class BatchedQwen35ServingEngine:
                         "engine": sl.engine,
                         "checkpoint_id": sl.checkpoint_id,
                         "memory_placement": sl.memory_placement,
-                        "active_context_length": int(sl.active_context_length),
+                        "active_context_length": int(sl.active_context_length) if int(sl.active_context_length or 0) > 0 else None,
                         "precision": sl.precision,
                         "weights_gb": sl.weights_gb,
                         "agent_count": sl.agent_count,
@@ -7315,8 +7733,9 @@ def build_openai_request_handler(
                     cat_entry = cat_models.get(slot.alias) or {}
                     p_spec = resolve_vllm_model_parser_spec(slot.alias, catalog_payload=getattr(engine, "_catalog_payload", None))
                     has_reas = bool(p_spec.get("reasoning_parser") is not None)
-                    ctx_len = int(slot.active_context_length or slot.max_model_len or engine.config["max_model_len"])
-                    max_out = int(cat_entry.get("max_output_tokens") or (8192 if ctx_len >= 65536 else 4096))
+                    raw_ctx = int(slot.active_context_length or slot.max_model_len or 0)
+                    ctx_len: Optional[int] = raw_ctx if raw_ctx > 0 else None
+                    max_out = int(cat_entry.get("max_output_tokens") or (8192 if (ctx_len or 0) >= 65536 else 4096))
                     slot_max_batch = (
                         int(slot.vllm_slot.max_num_seqs)
                         if slot.vllm_slot is not None
@@ -7376,11 +7795,12 @@ def build_openai_request_handler(
                 inactive_list = list(getattr(engine, "inactive_unloaded_models", {}) or [])
                 for inact in inactive_list:
                     vram_by_model.setdefault(inact, 0.0)
-                active_ctx = (
-                    int(primary_slot.active_context_length or primary_slot.max_model_len)
+                raw_active_ctx = (
+                    int(primary_slot.active_context_length or primary_slot.max_model_len or 0)
                     if primary_slot is not None
-                    else int(engine.config["max_model_len"])
+                    else int(engine.config.get("max_model_len") or 0)
                 )
+                active_ctx: Optional[int] = raw_active_ctx if raw_active_ctx > 0 else None
                 metrics_lock = getattr(engine, "_metrics_lock", None)
                 if metrics_lock is not None:
                     with metrics_lock:

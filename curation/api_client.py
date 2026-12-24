@@ -303,6 +303,8 @@ def discover_qlora_linear_modules(
     return sorted(discovered) if discovered else default_fallback
 
 
+# Legacy local compaction fallback constants preserved for backward import compatibility
+# (e.g., scripts/qwen_worktree_agent.py). NEVER written as defaults into live endpoint registries.
 MAX_PARALLEL_AGENTS: int = 12
 MAX_MODEL_LEN: int = 16384
 MAX_NUM_BATCHED_TOKENS: int = 16384
@@ -1037,10 +1039,10 @@ def register_colab_qwen_endpoint(
         "offline_reason": None,
         "dir_slug": dir_slug,
         "project_root": str(resolved_proj_root),
-        "max_parallel_agents": MAX_PARALLEL_AGENTS,
-        "max_num_seqs": MAX_PARALLEL_AGENTS,
-        "max_model_len": MAX_MODEL_LEN,
-        "max_num_batched_tokens": MAX_NUM_BATCHED_TOKENS,
+        "max_parallel_agents": None,
+        "max_num_seqs": None,
+        "max_model_len": None,
+        "max_num_batched_tokens": None,
         "checked_at": now_iso,
         "updated_at": now_iso,
         "updated_at_epoch": now_epoch,
@@ -1510,6 +1512,19 @@ def _extract_primary_live_telemetry(
                 return primary_meta[k]
         return None
 
+    def _pick_positive_int(*keys: str) -> Optional[int]:
+        for k in keys:
+            for src in (h, primary_meta):
+                val = src.get(k)
+                if val is not None and not isinstance(val, bool):
+                    try:
+                        iv = int(val)
+                        if iv > 0:
+                            return iv
+                    except (TypeError, ValueError):
+                        pass
+        return None
+
     return {
         "engine": _pick("engine", "backend"),
         "checkpoint_id": _pick("checkpoint_id", "root"),
@@ -1521,7 +1536,7 @@ def _extract_primary_live_telemetry(
         "vram_free_gib": _pick("vram_free_gib"),
         "host_ram_total_gib": _pick("host_ram_total_gib"),
         "host_ram_available_gib": _pick("host_ram_available_gib"),
-        "active_context_length": _pick("active_context_length", "max_model_len", "context_length"),
+        "active_context_length": _pick_positive_int("active_context_length", "max_model_len", "context_length"),
         "vision": _pick("vision"),
     }
 
