@@ -1581,14 +1581,214 @@ _ANGLE_ITEM_RE = re.compile(r"<\s*item[_\s]*(\d+)\s*>", flags=re.IGNORECASE)
 _BARE_ITEM_UNDERSCORE_RE = re.compile(r"(?<![A-Za-z0-9_./<-])item_(\d+)(?![A-Za-z0-9_./->])", flags=re.IGNORECASE)
 _PICTURE_TOKEN_RE = re.compile(r"<\s*Picture\s+(\d+)\s*>", flags=re.IGNORECASE)
 _AUDIO_TOKEN_RE = re.compile(r"<\s*Audio\s+(\d+)\s*>", flags=re.IGNORECASE)
-_SPEAKER_ID_RE = re.compile(r"\(\s*S(\d+)\s*\)", flags=re.IGNORECASE)
-_DIALOGUE_TAG_RE = re.compile(r"<\s*/?\s*d\b[^>]*>", flags=re.IGNORECASE)
+_SPEAKER_ID_RE = re.compile(r"\(\s*S[1-9]\d*(?:\s*,\s*S[1-9]\d*)*\s*\)", flags=re.IGNORECASE)
+_DIALOGUE_TAG_RE = re.compile(r"<\s*/?\s*d(?:\s*>|\s+[^>]*>|(?=\s|\[|$))", flags=re.IGNORECASE)
+_DIALOGUE_CANON_TAG_TOKEN_RE = re.compile(r"<\s*(/?)\s*d(?=\s|>)([^>]*)>", flags=re.IGNORECASE)
+_DIALOGUE_DANGLING_TAG_RE = re.compile(
+    r"<\s*/?\s*d(?:\[|(?=\s|$)(?![^<>]*>))",
+    flags=re.IGNORECASE,
+)
+_DIALOGUE_BLOCK_RE = re.compile(r"<\s*d\s*>(.*?)<\s*/\s*d\s*>", flags=re.IGNORECASE | re.DOTALL)
+_DIALOGUE_LANG_PREFIX_RE = re.compile(r"^\[\s*([^\[\]]+?)\s*\](.*)$", flags=re.DOTALL)
+_VALID_LANG_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9\s\-/]{0,31}$")
+_DIALOGUE_DECORATIVE_RE = re.compile(r"(?:~{2,}|[•▪◦])")
 _SHOT_MARKER_RE = re.compile(r"\[Shot\s+(\d+)\]", flags=re.IGNORECASE)
 _SUMMARY_TASK_PREFIX_RE = re.compile(r"^\s*\[[^\]]*reference\s+generation[^\]]*\]\s*", flags=re.IGNORECASE)
 _CANNED_SOUNDSCAPE_RE = re.compile(
     r"\s*" + re.escape(CANNED_SOUNDSCAPE_SPEECH_SUFFIX) + r"\s*",
     flags=re.IGNORECASE,
 )
+
+
+def validate_dialogue_mode(
+    raw: Any,
+    *,
+    field_label: str = "dialogue_mode",
+    allow_none: bool = False,
+    default: str = "non_verbal_only",
+) -> Optional[str]:
+    """
+    Strictly validates a dialogue_mode value against `VALID_DIALOGUE_MODES`
+    (`"non_verbal_only"`, `"dialogue_allowed"`). Rejects booleans, integers,
+    non-strings, empty strings, and unrecognized strings with HTTP 400
+    `INVALID_DIALOGUE_MODE` (zero silent coercion).
+    """
+    if raw is None:
+        return None if allow_none else default
+    if isinstance(raw, bool) or not isinstance(raw, str):
+        raise FilmsValidationError(
+            "INVALID_DIALOGUE_MODE",
+            f"{field_label} must be a string ({', '.join(VALID_DIALOGUE_MODES)}); "
+            f"got {type(raw).__name__} ({raw!r}).",
+            status_code=400,
+            details={"field": field_label, "value": raw, "valid": list(VALID_DIALOGUE_MODES)},
+        )
+    norm = raw.strip().lower()
+    if norm not in VALID_DIALOGUE_MODES:
+        raise FilmsValidationError(
+            "INVALID_DIALOGUE_MODE",
+            f"Unsupported {field_label} {raw!r}. Valid values: {', '.join(VALID_DIALOGUE_MODES)}.",
+            status_code=400,
+            details={"field": field_label, "value": raw, "valid": list(VALID_DIALOGUE_MODES)},
+        )
+    return norm
+
+
+def resolve_effective_clip_dialogue_mode(
+    clip: Mapping[str, Any],
+    *,
+    episode_dialogue_mode: str = "non_verbal_only",
+) -> str:
+    """
+    Deterministic 3-tier per-clip `dialogue_mode` resolver (FS-031):
+      1. `>= 1` attached `<Audio 1..3>` voice_references -> `"dialogue_allowed"` (unconditional)
+      2. Explicit `clip["dialogue_mode"]` in `VALID_DIALOGUE_MODES` -> honor clip override
+      3. Fallback (legacy pre-FS-031 clips lacking per-clip `dialogue_mode`) -> `episode_dialogue_mode`
+    """
+    ep_dm = validate_dialogue_mode(
+        episode_dialogue_mode,
+        field_label="episode dialogue_mode",
+        default="non_verbal_only",
+    ) or "non_verbal_only"
+    if isinstance(clip, Mapping):
+        raw_voices = clip.get("voice_references")
+        if isinstance(raw_voices, (list, tuple)) and len(raw_voices) > 0:
+            return "dialogue_allowed"
+        if "dialogue_mode" in clip and clip.get("dialogue_mode") is not None:
+            return validate_dialogue_mode(
+                clip.get("dialogue_mode"),
+                field_label="clip dialogue_mode",
+            ) or ep_dm
+    return ep_dm
+
+
+def extract_dialogue_blocks(text: str) -> List[str]:
+    """Extracts trimmed inner dialogue strings from all well-formed `<d>...</d>` blocks."""
+    raw = str(text or "")
+    if not raw:
+        return []
+    out: List[str] = []
+    for m in _DIALOGUE_BLOCK_RE.finditer(raw):
+        inner = m.group(1).strip()
+        if inner:
+            out.append(inner)
+    return out
+
+
+def validate_dialogue_tags_syntax(
+    text: str,
+    *,
+    section_name: str = "detailed_description",
+    clip_index: Optional[int] = None,
+) -> List[str]:
+    """
+    Validates official MiniMax-H3 `<d>[Language] ...</d>` structural tag integrity:
+      - Zero dangling/malformed `<d` tags missing `>` or carrying unsupported attributes
+      - Strict balance (zero nested `<d>`, zero stray `</d>`, zero unclosed `<d>`)
+      - Non-empty `<d>...</d>` blocks
+      - Required leading `[Language]` bracket (e.g. `[English]`, `[Spanish]`, `[Japanese]`;
+        rejects `[unclear]` as a language tag) followed by non-empty spoken text
+    Raises `FilmsValidationError("INVALID_DIALOGUE_SYNTAX", ..., status_code=400)` on any defect.
+    """
+    raw = str(text or "")
+    prefix = f"Clip {clip_index}: " if clip_index is not None else ""
+
+    dangling = _DIALOGUE_DANGLING_TAG_RE.search(raw)
+    if dangling is not None:
+        snippet = raw[dangling.start():dangling.start() + 48].splitlines()[0].strip()
+        raise FilmsValidationError(
+            "INVALID_DIALOGUE_SYNTAX",
+            f"{prefix}{section_name}: contains malformed/unclosed dialogue tag near {snippet!r}. "
+            "Use exact '<d>[Language] Spoken words.</d>' syntax.",
+            status_code=400,
+            details={"section": section_name, "clip_index": clip_index, "snippet": snippet},
+        )
+
+    depth = 0
+    open_end = -1
+    spans: List[Tuple[int, int]] = []
+    for m in _DIALOGUE_CANON_TAG_TOKEN_RE.finditer(raw):
+        is_close = bool(m.group(1))
+        attr_tail = (m.group(2) or "").strip()
+        if attr_tail:
+            raise FilmsValidationError(
+                "INVALID_DIALOGUE_SYNTAX",
+                f"{prefix}{section_name}: dialogue tag {m.group(0)!r} must not include attributes; "
+                "use exact '<d>[Language] ...</d>' tags.",
+                status_code=400,
+                details={"section": section_name, "clip_index": clip_index, "tag": m.group(0)},
+            )
+        if not is_close:
+            if depth > 0:
+                raise FilmsValidationError(
+                    "INVALID_DIALOGUE_SYNTAX",
+                    f"{prefix}{section_name}: contains nested `<d>` tag. Close each `<d>[Language] ...</d>` block before opening another.",
+                    status_code=400,
+                    details={"section": section_name, "clip_index": clip_index},
+                )
+            depth = 1
+            open_end = m.end()
+        else:
+            if depth == 0:
+                raise FilmsValidationError(
+                    "INVALID_DIALOGUE_SYNTAX",
+                    f"{prefix}{section_name}: contains unmatched closing `</d>` tag without a matching `<d>` opening tag. "
+                    "Use exact '<d>[Language] ...</d>' syntax.",
+                    status_code=400,
+                    details={"section": section_name, "clip_index": clip_index},
+                )
+            depth = 0
+            spans.append((open_end, m.start()))
+
+    if depth != 0:
+        raise FilmsValidationError(
+            "INVALID_DIALOGUE_SYNTAX",
+            f"{prefix}{section_name}: contains an unclosed `<d>` tag missing its closing `</d>`. "
+            "Use exact '<d>[Language] ...</d>' syntax.",
+            status_code=400,
+            details={"section": section_name, "clip_index": clip_index},
+        )
+
+    validated_blocks: List[str] = []
+    for s_idx, e_idx in spans:
+        inner = raw[s_idx:e_idx].strip()
+        if not inner:
+            raise FilmsValidationError(
+                "INVALID_DIALOGUE_SYNTAX",
+                f"{prefix}{section_name}: contains an empty `<d></d>` dialogue block. "
+                "Provide '<d>[Language] Spoken words.</d>' or remove the empty tag.",
+                status_code=400,
+                details={"section": section_name, "clip_index": clip_index},
+            )
+        lm = _DIALOGUE_LANG_PREFIX_RE.match(inner)
+        if lm is None:
+            raise FilmsValidationError(
+                "INVALID_DIALOGUE_SYNTAX",
+                f"{prefix}{section_name}: dialogue block '<d>{inner}</d>' is missing the required leading `[Language]` bracket; "
+                f"use '<d>[English] {inner}</d>'.",
+                status_code=400,
+                details={"section": section_name, "clip_index": clip_index, "block": inner},
+            )
+        lang_str = lm.group(1).strip()
+        spoken_body = lm.group(2).strip()
+        if not _VALID_LANG_NAME_RE.match(lang_str) or lang_str.lower() == "unclear":
+            raise FilmsValidationError(
+                "INVALID_DIALOGUE_SYNTAX",
+                f"{prefix}{section_name}: invalid dialogue language bracket '[{lang_str}]' inside `<d>...</d>`. "
+                "Lead with a valid language name such as '[English]', '[Spanish]', or '[Japanese]'.",
+                status_code=400,
+                details={"section": section_name, "clip_index": clip_index, "language": lang_str},
+            )
+        if not spoken_body or not re.search(r"[^\W_]|\[unclear\]", spoken_body, flags=re.IGNORECASE | re.UNICODE):
+            raise FilmsValidationError(
+                "INVALID_DIALOGUE_SYNTAX",
+                f"{prefix}{section_name}: dialogue block '<d>{inner}</d>' has no spoken words after '[{lang_str}]'. "
+                "Use '<d>[Language] Spoken words.</d>'.",
+                status_code=400,
+                details={"section": section_name, "clip_index": clip_index, "block": inner},
+            )
+        validated_blocks.append(inner)
+    return validated_blocks
 
 
 def normalize_voice_language(raw_lang: Any) -> str:
@@ -2133,21 +2333,35 @@ def format_ref2va_prompt(
 
     desc_raw = _to_subject_tokens(detailed_description, preserve_newlines=True)
 
-    # Deterministically ensure every `<d>...</d>` block ends with terminal punctuation
-    def _ensure_dialogue_terminal_punct(match: re.Match[str]) -> str:
+    # Deterministically normalize spacing/decorative marks & terminal punctuation ONLY on valid
+    # `<d>[Language] ...</d>` blocks (leave malformed `<d>` blocks untouched so validate_ref2va_prompt
+    # fails fast with INVALID_DIALOGUE_SYNTAX instead of silently repairing broken syntax).
+    def _normalize_valid_dialogue_block(match: re.Match[str]) -> str:
         inner = match.group(1).strip()
         if not inner:
             return match.group(0)
-        if not re.search(r'[.!?…\u3002\uff1f\uff01]["\'\u201d\u2019]*$', inner):
-            inner = re.sub(r'(["\'\u201d\u2019]+)$', r'.\1', inner) if re.search(r'["\'\u201d\u2019]+$', inner) else (inner + ".")
-        return f"<d>{inner}</d>"
+        lm = _DIALOGUE_LANG_PREFIX_RE.match(inner)
+        if lm is None:
+            return match.group(0)
+        lang_str = lm.group(1).strip()
+        if not _VALID_LANG_NAME_RE.match(lang_str) or lang_str.lower() == "unclear":
+            return match.group(0)
+        body = lm.group(2).strip()
+        if not body:
+            return match.group(0)
+        body = _DIALOGUE_DECORATIVE_RE.sub("", body)
+        body = re.sub(r"\s+", " ", body).strip()
+        if not body:
+            return match.group(0)
+        if not re.search(r'[.!?…\u3002\uff1f\uff01]["\'\u201d\u2019]*$', body):
+            body = (
+                re.sub(r'(["\'\u201d\u2019]+)$', r'.\1', body)
+                if re.search(r'["\'\u201d\u2019]+$', body)
+                else (body + ".")
+            )
+        return f"<d>[{lang_str}] {body}</d>"
 
-    desc_raw = re.sub(
-        r"<\s*d\b[^>]*>(.*?)<\s*/\s*d\s*>",
-        _ensure_dialogue_terminal_punct,
-        desc_raw,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
+    desc_raw = _DIALOGUE_BLOCK_RE.sub(_normalize_valid_dialogue_block, desc_raw)
     # Strip leading legacy `r34l1sm.` prefix from detailed_description (trigger belongs in summary: only)
     desc_raw = re.sub(r"^\s*r34l1sm\b[\.,:\s]*", "", desc_raw, flags=re.IGNORECASE).strip()
     if not use_realism:
@@ -2192,6 +2406,10 @@ def format_ref2va_prompt(
     summary_clean = re.sub(r"\br34l1sm\b[\.,:\s]*", "", summary_clean, flags=re.IGNORECASE).strip()
     if not summary_clean:
         plain_desc = re.sub(r"^\s*\[Shot\s+\d+\]\s*", "", shots_body, flags=re.IGNORECASE).strip()
+        plain_desc = re.sub(r"<\s*d\b[^>]*>.*?<\s*/\s*d\s*>", " ", plain_desc, flags=re.IGNORECASE | re.DOTALL)
+        plain_desc = _DIALOGUE_TAG_RE.sub(" ", plain_desc)
+        plain_desc = re.sub(r"\s+([.,;:!?])", r"\1", plain_desc)
+        plain_desc = re.sub(r"\s+", " ", plain_desc).strip()
         first_sentence = re.split(r"(?<=[.!?])\s+", plain_desc, maxsplit=1)[0].strip()
         summary_clean = first_sentence or plain_desc
 
@@ -2464,6 +2682,7 @@ def format_ref2va_prompt(
             # Normalize any slot tokens inside explanation
             expl = _to_subject_tokens(expl)
             expl = _SPEAKER_ID_RE.sub("", expl)
+            expl = re.sub(r"\s+([.,;:!?])", r"\1", expl)
             expl = re.sub(r"\s+", " ", expl).strip()
             if expl and expl[-1] not in ".!?":
                 expl += "."
@@ -2506,6 +2725,7 @@ def format_ref2va_prompt(
             if not expl:
                 expl = default_aud_expl
             expl = _SPEAKER_ID_RE.sub("", expl)
+            expl = re.sub(r"\s+([.,;:!?])", r"\1", expl)
             expl = re.sub(r"\s+", " ", expl).strip()
             if expl and expl[-1] not in ".!?":
                 expl += "."
@@ -2513,10 +2733,19 @@ def format_ref2va_prompt(
         else:
             retention_lines.append(f"<Audio {aslot}>: reference - {default_aud_expl}")
 
-    sound_clean = strip_canned_soundscape_suffix(overall_soundscape)
+    sound_no_d = re.sub(
+        r"<\s*d\b[^>]*>.*?<\s*/\s*d\s*>",
+        " ",
+        str(overall_soundscape or ""),
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    sound_no_d = _DIALOGUE_TAG_RE.sub(" ", sound_no_d)
+    sound_no_d = re.sub(r"\s+([.,;:!?])", r"\1", sound_no_d)
+    sound_no_d = re.sub(r"\s+", " ", sound_no_d).strip()
+    sound_clean = strip_canned_soundscape_suffix(sound_no_d)
     if not use_realism:
         sound_clean = re.sub(r"\br34l1sm\b[\.,:\s]*", "", sound_clean, flags=re.IGNORECASE).strip()
-    if not sound_clean:
+    if not sound_clean or not re.search(r"[A-Za-z0-9]", sound_clean):
         sound_clean = "Natural ambient room tone and physical impact sounds matching the visible action."
 
     eff_music_mode = str(music_mode or "external_bed_only").strip().lower()
@@ -2552,6 +2781,7 @@ def validate_ref2va_prompt(
     dialogue_mode: str = "non_verbal_only",
     visual_style: Optional[Mapping[str, Any]] = None,
     strict_style_sections: bool = False,
+    clip_index: Optional[int] = None,
 ) -> Dict[str, str]:
     """
     Technical-only MiniMax-H3 `Ref2VA` prompt validator (zero creative-prose keyword blacklists):
@@ -2572,6 +2802,7 @@ def validate_ref2va_prompt(
       6. Turbo / Base Zero-LoRA / Realism-off guard forbidding `r34l1sm` (`FORBIDDEN_PROFILE_COMBO`).
       7. Channel-scoped `dialogue_mode` guard.
     """
+    dm = validate_dialogue_mode(dialogue_mode, field_label="dialogue_mode") or "non_verbal_only"
     sections = parse_ref2va_sections(prompt)
     refs_list = [r for r in (references or []) if isinstance(r, Mapping)]
     ref_count = len(refs_list)
@@ -2638,9 +2869,10 @@ def validate_ref2va_prompt(
     scene_body = sections["summary"] + "\n" + sections["detailed_description"]
 
     if _SPEAKER_ID_RE.search(ret_body):
+        clip_prefix = f"Clip {clip_index}: " if clip_index is not None else ""
         raise FilmsValidationError(
             "INVALID_REF2VA_SCHEMA",
-            "retention_analysis: must not contain speaker IDs such as (S1) per MiniMax-H3 Ref2VA syntax.",
+            f"{clip_prefix}retention_analysis: must not contain speaker IDs such as (S1) or (S1,S2) per MiniMax-H3 Ref2VA syntax.",
             status_code=400,
         )
 
@@ -2830,6 +3062,14 @@ def validate_ref2va_prompt(
                     status_code=400,
                     details={"audio_slot": aslot, "voice_count": voice_count},
                 )
+    else:
+        if re.search(r"\[[^\]]*audio\s+reference[^\]]*\]", sections["summary"], flags=re.IGNORECASE):
+            clip_prefix = f"Clip {clip_index}: " if clip_index is not None else ""
+            raise FilmsValidationError(
+                "INVALID_REF2VA_SCHEMA",
+                f"{clip_prefix}summary: must use '[reference generation]' (without '+ audio reference') when 0 voice references are attached.",
+                status_code=400,
+            )
 
     # 4. 8-Step Turbo / Base Zero-LoRA / Realism-off guard
     if isinstance(render_profile, Mapping):
@@ -2850,14 +3090,36 @@ def validate_ref2va_prompt(
             status_code=400,
         )
 
-    # 5. Channel-scoped dialogue guard (voice references auto-allow spoken dialogue)
-    dm = str(dialogue_mode or "non_verbal_only").strip().lower()
-    if dm == "non_verbal_only" and voice_count == 0 and _DIALOGUE_TAG_RE.search(prompt):
-        raise FilmsValidationError(
-            "SPOKEN_WORDS_EXCEEDED",
-            "Spoken dialogue tags `<d>...</d>` are forbidden when channel dialogue_mode is 'non_verbal_only'.",
-            status_code=400,
-            details={"dialogue_mode": dm},
+    # 5. Per-clip dialogue guard & official MiniMax-H3 `<d>[Language] ...</d>` technical checks
+    eff_dm = "dialogue_allowed" if voice_count > 0 else dm
+    clip_prefix = f"Clip {clip_index}: " if clip_index is not None else ""
+    if eff_dm == "non_verbal_only":
+        if _DIALOGUE_TAG_RE.search(prompt):
+            raise FilmsValidationError(
+                "SPOKEN_WORDS_EXCEEDED",
+                f"{clip_prefix}Spoken dialogue tags `<d>...</d>` are forbidden when clip dialogue_mode is 'non_verbal_only'.",
+                status_code=400,
+                details={"dialogue_mode": eff_dm, "clip_index": clip_index},
+            )
+    else:
+        for sec_key in (
+            "subject_definitions",
+            "summary",
+            "retention_analysis",
+            "overall_soundscape",
+            "non_diegetic_music",
+        ):
+            if _DIALOGUE_TAG_RE.search(sections[sec_key]):
+                raise FilmsValidationError(
+                    "INVALID_DIALOGUE_SYNTAX",
+                    f"{clip_prefix}Spoken dialogue tags `<d>...</d>` are only permitted in detailed_description:, not in {sec_key}:.",
+                    status_code=400,
+                    details={"section": sec_key, "clip_index": clip_index},
+                )
+        validate_dialogue_tags_syntax(
+            sections["detailed_description"],
+            section_name="detailed_description",
+            clip_index=clip_index,
         )
 
     return sections
@@ -3875,14 +4137,10 @@ def save_channel_preferences(
             current_ch["base_steps"] = parsed_bs
 
         if "dialogue_mode" in patch and patch.get("dialogue_mode") is not None:
-            dm = str(patch["dialogue_mode"]).strip().lower()
-            if dm not in VALID_DIALOGUE_MODES:
-                raise FilmsValidationError(
-                    "INVALID_CHANNEL_SETTINGS",
-                    f"Unsupported dialogue_mode '{dm}'. Valid: {', '.join(VALID_DIALOGUE_MODES)}.",
-                    status_code=400,
-                )
-            current_ch["dialogue_mode"] = dm
+            current_ch["dialogue_mode"] = validate_dialogue_mode(
+                patch["dialogue_mode"],
+                field_label="dialogue_mode",
+            )
 
         if "music_mode" in patch and patch.get("music_mode") is not None:
             mm = str(patch["music_mode"]).strip().lower()
@@ -4120,13 +4378,13 @@ def build_default_channel_manifest(
         if "aesthetic_vibe" in ov and ov.get("aesthetic_vibe") is not None
         else prefs["aesthetic_vibe"]
     )
-    dialogue_mode = str(ov.get("dialogue_mode") or prefs["dialogue_mode"] or "non_verbal_only").strip().lower()
-    if dialogue_mode not in VALID_DIALOGUE_MODES:
-        raise FilmsValidationError(
-            "INVALID_CHANNEL_SETTINGS",
-            f"Unsupported dialogue_mode '{dialogue_mode}'. Valid: {', '.join(VALID_DIALOGUE_MODES)}.",
-            status_code=400,
-        )
+    dialogue_mode = validate_dialogue_mode(
+        ov["dialogue_mode"]
+        if ("dialogue_mode" in ov and ov.get("dialogue_mode") is not None)
+        else prefs.get("dialogue_mode"),
+        field_label="dialogue_mode",
+        default="non_verbal_only",
+    ) or "non_verbal_only"
     music_mode = str(ov.get("music_mode") or prefs["music_mode"] or "external_bed_only").strip().lower()
     if music_mode not in VALID_MUSIC_MODES:
         raise FilmsValidationError(
@@ -4713,7 +4971,12 @@ def inspect_voice_audio_payload(
 # Dialogue Word Counter & Episode Manifest Validation
 # ---------------------------------------------------------------------------
 _STAGE_CUE_BRACKET_RE = re.compile(r"\[[^\]]*\]|\([^)]*\)")
-_SPOKEN_WORD_RE = re.compile(r"[A-Za-z0-9]+(?:['’][A-Za-z0-9]+)*")
+_SPOKEN_WORD_RE = re.compile(
+    r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]"
+    r"|[^\W_\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]+"
+    r"(?:['’][^\W_\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]+)*",
+    flags=re.UNICODE,
+)
 
 
 def count_spoken_words(text: Optional[str]) -> int:
@@ -4766,13 +5029,11 @@ def validate_episode_manifest(
     episode_id = _sanitize_episode_id(manifest.get("episode_id"))
     eff_bucket = str(gcs_bucket or manifest.get("gcs_bucket") or "").strip() or None
 
-    dialogue_mode = str(manifest.get("dialogue_mode") or "non_verbal_only").strip().lower()
-    if dialogue_mode not in VALID_DIALOGUE_MODES:
-        raise FilmsValidationError(
-            "INVALID_CHANNEL_SETTINGS",
-            f"Unsupported episode dialogue_mode '{dialogue_mode}'. Valid: {', '.join(VALID_DIALOGUE_MODES)}.",
-            status_code=400,
-        )
+    raw_ep_dialogue_mode = validate_dialogue_mode(
+        manifest.get("dialogue_mode") if "dialogue_mode" in manifest else None,
+        field_label="episode dialogue_mode",
+        default="non_verbal_only",
+    ) or "non_verbal_only"
     music_mode = str(manifest.get("music_mode") or "external_bed_only").strip().lower()
     if music_mode not in VALID_MUSIC_MODES:
         raise FilmsValidationError(
@@ -4896,12 +5157,6 @@ def validate_episode_manifest(
         raise FilmsValidationError("INVALID_VIDEO_SPEC", f"video_crf must be within [0.0, 51.0]; got {video_crf}.")
 
     raw_assets = manifest.get("assets") if isinstance(manifest.get("assets"), Mapping) else {}
-    has_any_voice_refs = bool(raw_assets.get("voices")) or any(
-        isinstance(c, Mapping) and bool(c.get("voice_references"))
-        for c in raw_clips
-    )
-    if has_any_voice_refs and dialogue_mode == "non_verbal_only":
-        dialogue_mode = "dialogue_allowed"
 
     has_any_style_ref = bool(raw_assets.get("styles")) or any(
         isinstance(r, Mapping) and _norm_ref_kind(r) == "style"
@@ -5128,6 +5383,20 @@ def validate_episode_manifest(
                 if vr.get("object_path") and not vr.get("gcs_uri"):
                     vr["gcs_uri"] = f"gs://{eff_bucket}/{vr['object_path']}"
 
+        explicit_clip_dm = (
+            validate_dialogue_mode(
+                raw_clip["dialogue_mode"],
+                field_label=f"Clip {expected_idx} dialogue_mode",
+                allow_none=True,
+            )
+            if "dialogue_mode" in raw_clip
+            else None
+        )
+        clip_dialogue_mode = resolve_effective_clip_dialogue_mode(
+            {"dialogue_mode": explicit_clip_dm, "voice_references": norm_voice_refs},
+            episode_dialogue_mode=raw_ep_dialogue_mode,
+        )
+
         spoken_dialogue = str(raw_clip.get("spoken_dialogue") or "").strip()
         computed_words = count_spoken_words(spoken_dialogue)
         declared_words = raw_clip.get("spoken_word_count")
@@ -5135,30 +5404,33 @@ def validate_episode_manifest(
             computed_words,
             int(declared_words) if isinstance(declared_words, int) and not spoken_dialogue else computed_words,
         )
-        if dialogue_mode == "non_verbal_only" and not norm_voice_refs:
+        if clip_dialogue_mode == "non_verbal_only":
             if effective_words > MAX_SPOKEN_WORDS_PER_CLIP or _DIALOGUE_TAG_RE.search(prompt_text):
                 raise FilmsValidationError(
                     "SPOKEN_WORDS_EXCEEDED",
-                    f"Clip {expected_idx} contains spoken dialogue ({effective_words} words or <d> tag), forbidden when dialogue_mode='non_verbal_only'.",
+                    f"Clip {expected_idx} contains spoken dialogue ({effective_words} words or <d> tag), "
+                    f"forbidden when Clip {expected_idx} dialogue_mode='non_verbal_only'.",
                     status_code=400,
                     details={
                         "clip_index": expected_idx,
                         "spoken_word_count": effective_words,
                         "max_words": MAX_SPOKEN_WORDS_PER_CLIP,
-                        "dialogue_mode": dialogue_mode,
+                        "dialogue_mode": clip_dialogue_mode,
                     },
                 )
 
         prompt_text = normalize_clip_picture_tokens(prompt_text, norm_refs)
+        validated_secs: Optional[Dict[str, str]] = None
         if is_ref2va_prompt(prompt_text):
-            validate_ref2va_prompt(
+            validated_secs = validate_ref2va_prompt(
                 prompt_text,
                 norm_refs,
                 voice_references=norm_voice_refs,
                 render_profile=resolved_rp,
-                dialogue_mode=dialogue_mode,
+                dialogue_mode=clip_dialogue_mode,
                 visual_style=eff_visual_style,
                 strict_style_sections=bool(eff_visual_style.get("is_stylized")),
+                clip_index=expected_idx,
             )
         else:
             validate_picture_tokens(prompt_text, len(norm_refs))
@@ -5170,12 +5442,33 @@ def validate_episode_manifest(
                     "Realism trigger token `r34l1sm` is forbidden when `turbo_8step`, Base Zero-LoRA, or `use_realism_lora=False` is active.",
                     status_code=400,
                 )
-            if dialogue_mode == "non_verbal_only" and not norm_voice_refs and _DIALOGUE_TAG_RE.search(prompt_text):
-                raise FilmsValidationError(
-                    "SPOKEN_WORDS_EXCEEDED",
-                    "Spoken dialogue tags `<d>...</d>` are forbidden when channel dialogue_mode is 'non_verbal_only'.",
-                    status_code=400,
+            if clip_dialogue_mode == "non_verbal_only":
+                if _DIALOGUE_TAG_RE.search(prompt_text):
+                    raise FilmsValidationError(
+                        "SPOKEN_WORDS_EXCEEDED",
+                        f"Clip {expected_idx}: Spoken dialogue tags `<d>...</d>` are forbidden when clip dialogue_mode is 'non_verbal_only'.",
+                        status_code=400,
+                        details={"clip_index": expected_idx, "dialogue_mode": clip_dialogue_mode},
+                    )
+            else:
+                validate_dialogue_tags_syntax(
+                    prompt_text,
+                    section_name="prompt",
+                    clip_index=expected_idx,
                 )
+
+        if clip_dialogue_mode == "dialogue_allowed":
+            d_source = validated_secs["detailed_description"] if validated_secs is not None else prompt_text
+            d_blocks = extract_dialogue_blocks(d_source)
+            if d_blocks:
+                spoken_dialogue = " ".join(d_blocks)
+                effective_words = count_spoken_words(spoken_dialogue)
+            else:
+                spoken_dialogue = str(raw_clip.get("spoken_dialogue") or "").strip()
+                effective_words = count_spoken_words(spoken_dialogue)
+        else:
+            spoken_dialogue = ""
+            effective_words = 0
 
         try:
             seed_val = int(raw_clip.get("seed"))
@@ -5195,6 +5488,7 @@ def validate_episode_manifest(
             "fps": CLIP_FPS,
             "seed": seed_val,
             "prompt": prompt_text,
+            "dialogue_mode": clip_dialogue_mode,
             "spoken_dialogue": spoken_dialogue,
             "spoken_word_count": effective_words,
             "references": norm_refs,
@@ -5302,11 +5596,17 @@ def validate_episode_manifest(
         visual_style=eff_visual_style,
     )
 
+    summary_dialogue_mode = (
+        "dialogue_allowed"
+        if any(c.get("dialogue_mode") == "dialogue_allowed" for c in normalized_clips)
+        else "non_verbal_only"
+    )
+
     out_ep: Dict[str, Any] = {
         "schema_version": 2,
         "episode_id": episode_id,
         "channel_id": cid,
-        "dialogue_mode": dialogue_mode,
+        "dialogue_mode": summary_dialogue_mode,
         "music_mode": music_mode,
         "episode_mode": episode_mode,
         "aspect_ratio": aspect_ratio,
@@ -5889,13 +6189,11 @@ class ChannelDriveStore:
                 "drive_synced": drive_synced,
             }
 
-        dialogue_mode = str(payload.get("dialogue_mode") or "non_verbal_only").strip().lower()
-        if dialogue_mode not in VALID_DIALOGUE_MODES:
-            raise FilmsValidationError(
-                "INVALID_CHANNEL_SETTINGS",
-                f"Unsupported dialogue_mode '{dialogue_mode}'. Valid: {', '.join(VALID_DIALOGUE_MODES)}.",
-                status_code=400,
-            )
+        dialogue_mode = validate_dialogue_mode(
+            payload["dialogue_mode"] if ("dialogue_mode" in payload and payload.get("dialogue_mode") is not None) else None,
+            field_label="dialogue_mode",
+            default="non_verbal_only",
+        ) or "non_verbal_only"
         music_mode = str(payload.get("music_mode") or "external_bed_only").strip().lower()
         if music_mode not in VALID_MUSIC_MODES:
             raise FilmsValidationError(
@@ -7746,13 +8044,11 @@ class ChannelGCSStore:
                 "gcs_synced": gcs_synced,
             }
 
-        dialogue_mode = str(payload.get("dialogue_mode") or "non_verbal_only").strip().lower()
-        if dialogue_mode not in VALID_DIALOGUE_MODES:
-            raise FilmsValidationError(
-                "INVALID_CHANNEL_SETTINGS",
-                f"Unsupported dialogue_mode '{dialogue_mode}'. Valid: {', '.join(VALID_DIALOGUE_MODES)}.",
-                status_code=400,
-            )
+        dialogue_mode = validate_dialogue_mode(
+            payload["dialogue_mode"] if ("dialogue_mode" in payload and payload.get("dialogue_mode") is not None) else None,
+            field_label="dialogue_mode",
+            default="non_verbal_only",
+        ) or "non_verbal_only"
         music_mode = str(payload.get("music_mode") or "external_bed_only").strip().lower()
         if music_mode not in VALID_MUSIC_MODES:
             raise FilmsValidationError(

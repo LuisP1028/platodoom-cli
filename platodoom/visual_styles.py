@@ -151,6 +151,63 @@ _LIVE_ACTION_AESTHETIC_CONTENT_RE = re.compile(
     re.IGNORECASE,
 )
 
+_NON_VERBAL_DIALOGUE_LINE_RE = re.compile(
+    r"^\s*[-*]\s*\*\*\s*dialogue\s*:?\s*\*\*\s*"
+    r"(?:off|none|disabled|(?:strictly\s+|purely\s+)?non[- ]?verbal(?:\s+only)?|"
+    r"(?:strictly\s+|purely\s+)?(?:zero|no)\s+(?:spoken\s+)?dialogue[^.\n]*)[.\s]*$",
+    re.IGNORECASE,
+)
+
+_NON_VERBAL_PHRASE_RULES: Tuple[Tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"\b(?:with\s+)?(?:strictly\s+|purely\s+)?(?:zero|no|without(?:\s+any)?)\s+"
+            r"spoken\s+dialogue(?:\s+required|\s+needed|\s+allowed)?\b",
+            re.IGNORECASE,
+        ),
+        "",
+    ),
+    (
+        re.compile(
+            r"\b(?:with\s+)?(?:strictly\s+|purely\s+)?(?:zero|no|without(?:\s+any)?)\s+"
+            r"(?:human\s+)?(?:dialogue|speech(?:\s+or\s+voices)?|spoken\s+words?|spoken\s+lines?)"
+            r"(?:\s+required|\s+needed|\s+allowed)?\b",
+            re.IGNORECASE,
+        ),
+        "",
+    ),
+    (
+        re.compile(r"\(\s*(?:purely\s+|strictly\s+)?non[- ]?verbal(?:\s+only)?\s*\)", re.IGNORECASE),
+        "",
+    ),
+    (
+        re.compile(r"\b(?:strictly|purely)\s+non[- ]?verbal(?:\s+only)?\b", re.IGNORECASE),
+        "",
+    ),
+    (
+        re.compile(r"\bnon[- ]?verbal\s+only\b", re.IGNORECASE),
+        "",
+    ),
+    (
+        re.compile(r"\bsilent\s+(physical\s+comedy|slapstick)\b", re.IGNORECASE),
+        r"\1",
+    ),
+    (
+        re.compile(r"\bdialogue\s*:\s*(?:off|none|non[- ]?verbal(?:\s+only)?)\b", re.IGNORECASE),
+        "",
+    ),
+)
+
+_BULLET_HEADING_PREFIX_RE = re.compile(r"^(\s*[-*]\s*(?:\*\*[^*]+\*\*\s*)?)(.*)$")
+
+_DIALOGUE_OVERRIDE_PREFIX: str = "- **Dialogue (Active Clip Override):**"
+_DIALOGUE_OVERRIDE_BULLET: str = (
+    "- **Dialogue (Active Clip Override):** Spoken dialogue is ENABLED for this clip. "
+    "Characters speak naturally on-screen or in off-screen voiceover using official MiniMax-H3 "
+    "speaker IDs `(S1)`, `(S2)` and `<d>[Language] ...</d>` tags; do not replace spoken moments "
+    "with silent lip-mouthing or mime."
+)
+
 _EXACT_CAMERA_TRANSLATIONS: Dict[str, str] = {
     "handheld 3/4 angled view with natural depth across the scene": (
         "3/4 angled view with clear spatial depth across the scene"
@@ -538,6 +595,87 @@ def condition_aesthetics_markdown_for_style(
         kept_lines.insert(0, override_line)
 
     # Collapse redundant consecutive blank lines
+    out_lines: List[str] = []
+    prev_blank = False
+    for ln in kept_lines:
+        is_blank = not ln.strip()
+        if is_blank and prev_blank:
+            continue
+        out_lines.append(ln)
+        prev_blank = is_blank
+    return "\n".join(out_lines).strip()
+
+
+def condition_aesthetics_markdown_for_dialogue(
+    aesthetics_md: str,
+    dialogue_mode: str,
+) -> str:
+    """
+    Selectively condition channel `aesthetics.md` / `aesthetic_vibe` for per-clip dialogue:
+      - `non_verbal_only` (or anything other than `dialogue_allowed`): returns `aesthetics_md`
+        byte-for-byte unchanged.
+      - `dialogue_allowed`: surgically removes contradictory non-verbal / zero-dialogue clauses
+        (such as knightcore's "with zero spoken dialogue required") while preserving look,
+        Visual Style overrides, motion/physics, and ambient/foley sound DNA verbatim, and
+        appends an explicit active Dialogue override bullet without mutating disk/GCS.
+    """
+    if str(dialogue_mode or "non_verbal_only").strip().lower() != "dialogue_allowed":
+        return aesthetics_md
+
+    raw_text = str(aesthetics_md or "")
+    if not raw_text.strip():
+        return _DIALOGUE_OVERRIDE_BULLET
+
+    kept_lines: List[str] = []
+    has_override_already = False
+
+    for line in raw_text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            kept_lines.append("")
+            continue
+        if stripped.startswith(_DIALOGUE_OVERRIDE_PREFIX):
+            has_override_already = True
+            kept_lines.append(line)
+            continue
+        if stripped.startswith("- **Visual Style (Active Override):**"):
+            kept_lines.append(line)
+            continue
+        if _NON_VERBAL_DIALOGUE_LINE_RE.match(line):
+            continue
+
+        m_pref = _BULLET_HEADING_PREFIX_RE.match(line)
+        prefix = m_pref.group(1) if m_pref else ""
+        body = m_pref.group(2) if m_pref else line
+
+        updated = body
+        for pat, repl in _NON_VERBAL_PHRASE_RULES:
+            updated = pat.sub(repl, updated)
+
+        if updated != body:
+            updated = re.sub(r"[ \t]{2,}", " ", updated)
+            updated = re.sub(
+                r"(?:,?\s*\b(?:and|with|or)\s*)+(?=[.,;:!?]|$)",
+                "",
+                updated,
+                flags=re.IGNORECASE,
+            )
+            updated = re.sub(r"\s+([.,;:!?])", r"\1", updated)
+            updated = re.sub(r"[,;:]+\s*([.!?])", r"\1", updated)
+            updated = re.sub(r",\s*,+", ",", updated)
+            updated = updated.lstrip(" ,;:-").strip()
+            if not re.search(r"[A-Za-z0-9]", updated):
+                continue
+            if prefix:
+                kept_lines.append(f"{prefix.rstrip()} {updated}")
+            else:
+                kept_lines.append(updated)
+        else:
+            kept_lines.append(line)
+
+    if not has_override_already:
+        kept_lines.append(_DIALOGUE_OVERRIDE_BULLET)
+
     out_lines: List[str] = []
     prev_blank = False
     for ln in kept_lines:

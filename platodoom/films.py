@@ -5118,6 +5118,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   }}
   .toggle-pill input {{ accent-color: var(--crimson-bright); cursor: pointer; margin: 0; }}
   .toggle-pill.on-crimson {{ border-color: rgba(239, 68, 68, 0.55); background: rgba(220, 38, 38, 0.14); color: #fecaca; }}
+  .toggle-pill.on-violet {{ border-color: rgba(167, 139, 250, 0.55); background: rgba(139, 92, 246, 0.16); color: #ede9fe; }}
+  .toggle-pill.on-violet input {{ accent-color: #a78bfa; }}
+  .toggle-pill.locked {{ cursor: default; opacity: 0.92; }}
+  .clip-dialogue-toggle {{ padding: 3px 8px; font-size: 11px; }}
 
   .compiler-telemetry {{
     display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
@@ -6429,6 +6433,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
                     <label class="toggle-pill" for="ccVerbatimCheck" title="Skip LLM compilation and wrap your exact situation into the 6-section Ref2VA envelope">
                       <input id="ccVerbatimCheck" type="checkbox">
                       <span>Verbatim (Skip LLM)</span>
+                    </label>
+                    <label id="ccDialogueLabel" class="toggle-pill" for="ccDialogueCheck" title="Enable spoken dialogue for THIS clip only (does not change channel default; auto-locked ON when a Voice reference is attached)">
+                      <input id="ccDialogueCheck" type="checkbox">
+                      <span id="ccDialogueLabelText">Dialogue OFF</span>
                     </label>
                   </div>
                   <button id="ccCompileAddBtn" type="button" class="btn-primary" disabled>Compile &amp; Add Clip</button>
@@ -8376,7 +8384,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   // Multi-Channel Ref2VA Episode Studio Controller (Spec 886)
   // -------------------------------------------------------------------------
   const CHANNEL_SLUG_RE = /^[a-z0-9][a-z0-9_-]{{1,39}}$/;
-  const DIALOGUE_TAG_RE = /<\\s*\\/?\\s*d\\b[^>]*>/i;
+  const DIALOGUE_TAG_RE = /<\\s*\\/?\\s*d(?:\\s*>|\\s+[^>]*>|(?=\\s|\\[|$))/i;
+  const SPEAKER_ID_RE_JS = /\\(\\s*S[1-9]\\d*(?:\\s*,\\s*S[1-9]\\d*)*\\s*\\)/i;
   const REALISM_TOKEN_RE = /\\br34l1sm\\b/i;
   const REF2VA_HEADERS = [
     "subject_definitions:",
@@ -9124,6 +9133,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       frames: 124,
       cameraStyleId: "",
       verbatim: false,
+      dialogueMode: "non_verbal_only",
+      dialogueTouched: false,
       compiling: false,
     }},
     profileId: "realism_30step",
@@ -9220,20 +9231,181 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     lastJobId: "",
   }};
 
-  function hasAnyBoundVoice() {{
-    if ((kcState.selectedVoices || []).length > 0) return true;
-    if (kcState.draft && Array.isArray(kcState.draft.clips)) {{
-      return kcState.draft.clips.some((c) => Array.isArray(c && c.voice_references) && c.voice_references.length > 0);
-    }}
-    return false;
+  function getCustomClipEffectiveDialogueMode() {{
+    const cc = kcState.customClip || {{}};
+    if (Array.isArray(cc.voiceRefs) && cc.voiceRefs.length > 0) return "dialogue_allowed";
+    return cc.dialogueMode || kcState.dialogueMode || "non_verbal_only";
   }}
 
   function effectiveKcDialogueMode(clip = null) {{
-    if (clip && Array.isArray(clip.voice_references) && clip.voice_references.length > 0) {{
-      return "dialogue_allowed";
+    if (clip && typeof clip === "object") {{
+      if (Array.isArray(clip.voice_references) && clip.voice_references.length > 0) {{
+        return "dialogue_allowed";
+      }}
+      if (clip.dialogue_mode === "dialogue_allowed" || clip.dialogue_mode === "non_verbal_only") {{
+        return clip.dialogue_mode;
+      }}
+      return (kcState.draft && kcState.draft.dialogue_mode) || kcState.dialogueMode || "non_verbal_only";
     }}
-    if (hasAnyBoundVoice()) return "dialogue_allowed";
-    return kcState.dialogueMode || (kcState.draft && kcState.draft.dialogue_mode) || "non_verbal_only";
+    if (kcState.draft && Array.isArray(kcState.draft.clips) && kcState.draft.clips.length > 0) {{
+      return kcState.draft.clips.some((c) => effectiveKcDialogueMode(c) === "dialogue_allowed")
+        ? "dialogue_allowed"
+        : "non_verbal_only";
+    }}
+    if ((kcState.selectedVoices || []).length > 0) return "dialogue_allowed";
+    return kcState.dialogueMode || "non_verbal_only";
+  }}
+
+  function summarizeKcDraftDialogue() {{
+    if (kcState.draft && Array.isArray(kcState.draft.clips) && kcState.draft.clips.length > 0) {{
+      const total = kcState.draft.clips.length;
+      let onCount = 0;
+      let voiceOnCount = 0;
+      for (const c of kcState.draft.clips) {{
+        if (effectiveKcDialogueMode(c) === "dialogue_allowed") {{
+          onCount++;
+          if (Array.isArray(c && c.voice_references) && c.voice_references.length > 0) {{
+            voiceOnCount++;
+          }}
+        }}
+      }}
+      const offCount = total - onCount;
+      if (onCount > 0 && offCount > 0) {{
+        return {{
+          isMixed: true,
+          onCount,
+          offCount,
+          total,
+          label: `Dialogue: Mixed (${{onCount}}/${{total}} clips ON)`,
+        }};
+      }}
+      if (onCount === total) {{
+        const autoVoice = voiceOnCount === total && kcState.dialogueMode === "non_verbal_only";
+        return {{
+          isMixed: false,
+          onCount,
+          offCount: 0,
+          total,
+          label: autoVoice ? "Dialogue ON (Auto via Voice)" : "Dialogue ON",
+        }};
+      }}
+      return {{ isMixed: false, onCount: 0, offCount: total, total, label: "Dialogue OFF" }};
+    }}
+    const hasSelectedVoices = (kcState.selectedVoices || []).length > 0;
+    if (hasSelectedVoices && kcState.dialogueMode === "non_verbal_only") {{
+      return {{ isMixed: false, onCount: 0, offCount: 0, total: 0, label: "Dialogue ON (Auto via Voice)" }};
+    }}
+    return {{
+      isMixed: false,
+      onCount: 0,
+      offCount: 0,
+      total: 0,
+      label: (hasSelectedVoices || kcState.dialogueMode === "dialogue_allowed") ? "Dialogue ON" : "Dialogue OFF",
+    }};
+  }}
+
+  function syncKcDraftDialogueMode() {{
+    if (!kcState.draft || !Array.isArray(kcState.draft.clips) || !kcState.draft.clips.length) return;
+    kcState.draft.dialogue_mode = kcState.draft.clips.some((c) => effectiveKcDialogueMode(c) === "dialogue_allowed")
+      ? "dialogue_allowed"
+      : "non_verbal_only";
+  }}
+
+  function validateDialogueTagsSyntaxJS(promptText, sections) {{
+    const errors = [];
+    if (sections && typeof sections === "object") {{
+      for (const secKey of ["subject_definitions", "summary", "retention_analysis", "overall_soundscape", "non_diegetic_music"]) {{
+        if (DIALOGUE_TAG_RE.test(String(sections[secKey] || ""))) {{
+          errors.push(`<d> tag not allowed in ${{secKey}}:`);
+        }}
+      }}
+    }}
+    const target = sections && typeof sections === "object"
+      ? String(sections.detailed_description || "")
+      : String(promptText || "");
+    if (/<\\s*\\/?\\s*d(?:\\[|(?=\\s|$)(?![^<>]*>))/i.test(target)) {{
+      errors.push("Malformed/unclosed <d> tag (use <d>[Language] ...</d>)");
+      return errors;
+    }}
+    const tokRe = /<\\s*(\\/?)\\s*d(?=\\s|>)([^>]*)>/gi;
+    let depth = 0;
+    let openEnd = -1;
+    const spans = [];
+    let m;
+    while ((m = tokRe.exec(target)) !== null) {{
+      const isClose = Boolean(m[1]);
+      const attrTail = String(m[2] || "").trim();
+      if (attrTail) {{
+        errors.push(`Unexpected attribute on ${{m[0]}}`);
+        return errors;
+      }}
+      if (!isClose) {{
+        if (depth > 0) {{
+          errors.push("Nested <d> tag");
+          return errors;
+        }}
+        depth = 1;
+        openEnd = tokRe.lastIndex;
+      }} else {{
+        if (depth === 0) {{
+          errors.push("Unmatched closing </d> tag");
+          return errors;
+        }}
+        depth = 0;
+        spans.push([openEnd, m.index]);
+      }}
+    }}
+    if (depth !== 0) {{
+      errors.push("Unclosed <d> tag missing </d>");
+      return errors;
+    }}
+    const langPrefixRe = /^\\[\\s*([^\\[\\]]+?)\\s*\\]([\\s\\S]*)$/;
+    const validLangRe = /^[A-Za-z][A-Za-z0-9\\s\\-/]{{0,31}}$/;
+    for (const [sIdx, eIdx] of spans) {{
+      const inner = target.slice(sIdx, eIdx).trim();
+      if (!inner) {{
+        errors.push("Empty <d></d> block");
+        continue;
+      }}
+      const lm = langPrefixRe.exec(inner);
+      if (!lm) {{
+        errors.push("Missing leading [Language] bracket (use <d>[English] ...</d>)");
+        continue;
+      }}
+      const langStr = String(lm[1] || "").trim();
+      const bodyStr = String(lm[2] || "").trim();
+      if (!validLangRe.test(langStr) || langStr.toLowerCase() === "unclear") {{
+        errors.push(`Invalid language bracket [${{langStr}}]`);
+        continue;
+      }}
+      if (!bodyStr || !(/[\\p{{L}}\\p{{N}}]/u.test(bodyStr) || /\\[unclear\\]/i.test(bodyStr))) {{
+        errors.push(`No spoken words after [${{langStr}}]`);
+      }}
+    }}
+    return errors;
+  }}
+
+  function refreshKcDraftHealthBadge() {{
+    const draft = kcState.draft;
+    const badge = $("kcDraftHealthBadge");
+    if (!badge) return;
+    if (!draft || !Array.isArray(draft.clips) || !draft.clips.length) {{
+      badge.className = "meta-chip accent-blue";
+      badge.textContent = "6-Section Ref2VA · 100% Bijection · 0 Ghost Refs";
+      return;
+    }}
+    let totalSec = 0;
+    let allClipsHealthy = true;
+    for (const c of draft.clips) {{
+      const cf = Number(c.num_frames || 124);
+      const cd = Number(c.duration_sec || kcDurationForFrames(cf));
+      totalSec += cd;
+      if (!checkRef2vaTechnicalGuards(c).allOk) allClipsHealthy = false;
+    }}
+    badge.className = allClipsHealthy ? "meta-chip accent-green" : "meta-chip accent-amber";
+    badge.textContent = allClipsHealthy
+      ? `6 Headers OK · 100% Bijection · 0 Ghost Refs · ${{totalSec.toFixed(1)}}s`
+      : `Review Ref2VA Technical Guards · ${{draft.clips.length}} clips (${{totalSec.toFixed(1)}}s)`;
   }}
 
   function chApi(suffix = "") {{
@@ -9759,6 +9931,26 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }}
     }}
 
+    const ccDialCb = $("ccDialogueCheck");
+    const ccDialLbl = $("ccDialogueLabel");
+    const ccDialTxt = $("ccDialogueLabelText");
+    if (ccDialCb && ccDialLbl && ccDialTxt) {{
+      const hasCcVoice = (cc.voiceRefs || []).length > 0;
+      if (hasCcVoice) {{
+        ccDialCb.checked = true;
+        ccDialCb.disabled = true;
+        ccDialTxt.textContent = "Dialogue ON (Auto via Voice)";
+        ccDialLbl.classList.add("on-violet", "locked");
+      }} else {{
+        const isOn = (cc.dialogueMode || kcState.dialogueMode || "non_verbal_only") === "dialogue_allowed";
+        ccDialCb.checked = isOn;
+        ccDialCb.disabled = false;
+        ccDialTxt.textContent = isOn ? "Dialogue ON" : "Dialogue OFF";
+        ccDialLbl.classList.toggle("on-violet", isOn);
+        ccDialLbl.classList.remove("locked");
+      }}
+    }}
+
     const sitText = ($("ccSituationInput") ? $("ccSituationInput").value : "").trim();
     const curDraftLen = (kcState.draft && Array.isArray(kcState.draft.clips)) ? kcState.draft.clips.length : 0;
     const addBtn = $("ccCompileAddBtn");
@@ -9864,6 +10056,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }} else {{
       reindexKcDraftClips();
       syncKcDraftAssetsAndMusic();
+      syncKcDraftDialogueMode();
     }}
     renderKcDraft();
     if (kcState.builderMode === "custom") renderCustomClipComposer();
@@ -9898,6 +10091,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     try {{
       const effStylePayload = getEpisodeVisualStyleInputJS();
       const curProf = KC_PROFILES[kcState.profileId] || KC_PROFILES.realism_30step;
+      const clipDialogueMode = getCustomClipEffectiveDialogueMode();
       const res = await apiFetch(chApi("/clips/compile"), {{
         method: "POST",
         headers: {{ "Content-Type": "application/json" }},
@@ -9912,7 +10106,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           visual_style: effStylePayload,
           render_profile: kcState.profileId,
           steps: curProf.isBaseZeroLora ? kcState.baseSteps : undefined,
-          dialogue_mode: cc.voiceRefs.length > 0 ? "dialogue_allowed" : kcState.dialogueMode,
+          dialogue_mode: clipDialogueMode,
           music_mode: kcState.musicMode,
           clip_index: nextIdx,
           compiler_backend: kcState.backend || "agy-local",
@@ -9920,6 +10114,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }});
       const compiledClip = res && res.clip;
       if (!compiledClip) throw new Error("Server returned no compiled clip.");
+      if (!compiledClip.dialogue_mode) {{
+        compiledClip.dialogue_mode = clipDialogueMode;
+      }}
       const ar = normalizeAspectRatioJS(kcState.aspectRatio);
       const arp = KC_ASPECT_PRESETS[ar];
       const serverRp = (res && res.render_profile && typeof res.render_profile === "object") ? res.render_profile : null;
@@ -9937,7 +10134,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           episode_id: `ep_${{ts}}`,
           channel_id: kcState.channelId || "knightcore",
           episode_mode: "custom_clip_builder",
-          dialogue_mode: cc.voiceRefs.length > 0 ? "dialogue_allowed" : kcState.dialogueMode,
+          dialogue_mode: compiledClip.dialogue_mode || clipDialogueMode,
           music_mode: kcState.musicMode,
           visual_style: resolvedVs,
           ref_image_size: resolvedRefSize,
@@ -9987,14 +10184,16 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         kcState.draft.visual_style = resolvedVs;
         if (serverRp) kcState.draft.render_profile = serverRp;
         if (resolvedRefSize === "max") kcState.draft.ref_image_size = "max";
-        if (cc.voiceRefs.length > 0) kcState.draft.dialogue_mode = "dialogue_allowed";
       }}
       kcState.draft.clips.push(compiledClip);
       reindexKcDraftClips();
       syncKcDraftAssetsAndMusic();
+      syncKcDraftDialogueMode();
       // Reset single-clip composer cleanly — ZERO cross-clip carry-over!
       cc.visualRefs = [];
       cc.voiceRefs = [];
+      cc.dialogueMode = kcState.dialogueMode || "non_verbal_only";
+      cc.dialogueTouched = false;
       if ($("ccSituationInput")) $("ccSituationInput").value = "";
       syncVisualStyleAndAutoProfileUI({{ skipComposerRender: true }});
       if (tel) {{
@@ -10223,10 +10422,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         ? `Refs: ${{totalVisualRefs}} img + ${{totalVoiceRefs}} voice (${{totalMixedRefs}}/12 OVER LIMIT)`
         : `Refs: ${{totalVisualRefs}} img + ${{totalVoiceRefs}} voice (${{totalMixedRefs}}/12)`;
     }}
-    const effDial = effectiveKcDialogueMode();
-    const dialLbl = effDial === "dialogue_allowed"
-      ? (kcState.dialogueMode === "non_verbal_only" ? "Dialogue ON (Auto via Voice)" : "Dialogue ON")
-      : "Dialogue OFF";
+    const dialLbl = summarizeKcDraftDialogue().label;
     const musModeLbl = kcState.musicMode === "native_music_allowed" ? "Native Music" : "External Bed";
     let durSummary = `~${{(clipsN * 3.5).toFixed(1)}}s est.`;
     if (kcState.draft && Array.isArray(kcState.draft.clips) && kcState.draft.clips.length) {{
@@ -11627,6 +11823,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       if (fromDraft) {{
         syncDraftPromptsForProfile(kcState.profileId);
         syncKcDraftAssetsAndMusic();
+        syncKcDraftDialogueMode();
         kcState.draft.watermark_enabled = Boolean(kcState.watermarkEnabled);
         kcState.draft.post_processing = {{
           watermark: {{ enabled: Boolean(kcState.watermarkEnabled), duration_sec: 3.0 }},
@@ -12030,10 +12227,11 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }}
 
     const audioPrefixMissing = M >= 1 && Boolean(sections) && !/audio\\s+reference/i.test(sumText);
+    const spuriousAudioPrefix = M === 0 && Boolean(sections) && /\\[[^\\]]*audio\\s+reference[^\\]]*\\]/i.test(sumText);
+    const retentionSpeakerError = Boolean(sections) && SPEAKER_ID_RE_JS.test(retText);
     const audioRetentionError = Boolean(sections) && (
       (M >= 1 && /<Audio\\s+\\d+>[^\\n]*\\bfully_copy\\b/i.test(retText)) ||
-      (M >= 1 && /<Audio\\s+\\d+>[^\\n]*\\bpartially_copy\\b/i.test(retText)) ||
-      /\\(S[1-9]\\d*\\)/i.test(retText)
+      (M >= 1 && /<Audio\\s+\\d+>[^\\n]*\\bpartially_copy\\b/i.test(retText))
     );
 
     const effStyleGuards = getActiveEpisodeVisualStyleJS();
@@ -12071,6 +12269,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
     const effDialMode = effectiveKcDialogueMode(clip);
     const dialogueViolation = effDialMode === "non_verbal_only" && DIALOGUE_TAG_RE.test(promptText);
+    const dialogueSyntaxErrors = effDialMode === "dialogue_allowed" ? validateDialogueTagsSyntaxJS(promptText, sections) : [];
     const curProfile = KC_PROFILES[kcState.profileId] || KC_PROFILES.realism_30step;
     const isRealismOff = !curProfile.loraOn;
     const turboViolation = isRealismOff && REALISM_TOKEN_RE.test(promptText);
@@ -12086,14 +12285,17 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       audioGhostCount,
       audioOutOfRange,
       audioPrefixMissing,
+      spuriousAudioPrefix,
+      retentionSpeakerError,
       audioRetentionError,
       visualRetentionErrors,
       retentionValid,
       refsValid,
       voicesValid,
       dialogueViolation,
+      dialogueSyntaxErrors,
       turboViolation,
-      allOk: headersOk && refsValid && voicesValid && retentionValid && !dialogueViolation && !turboViolation,
+      allOk: headersOk && refsValid && voicesValid && retentionValid && !spuriousAudioPrefix && !retentionSpeakerError && !dialogueViolation && dialogueSyntaxErrors.length === 0 && !turboViolation,
     }};
   }}
 
@@ -12128,6 +12330,20 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       guardsEl.appendChild(vChip);
     }}
 
+    if (g.spuriousAudioPrefix) {{
+      const spChip = document.createElement("span");
+      spChip.className = "guard-err";
+      spChip.textContent = "Summary: Remove [+ audio reference] (0 voices)";
+      guardsEl.appendChild(spChip);
+    }}
+
+    if (g.retentionSpeakerError) {{
+      const spkChip = document.createElement("span");
+      spkChip.className = "guard-err";
+      spkChip.textContent = "Retention: Remove (Sx) speaker ID";
+      guardsEl.appendChild(spkChip);
+    }}
+
     if (!g.headersOk) {{
       const hdrChip = document.createElement("span");
       hdrChip.className = "guard-err";
@@ -12141,10 +12357,14 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     if (g.dialogueViolation) {{
       modeChip.className = "guard-err";
       modeChip.textContent = "Dialogue <d> Violation (OFF)";
+    }} else if (Array.isArray(g.dialogueSyntaxErrors) && g.dialogueSyntaxErrors.length > 0) {{
+      modeChip.className = "guard-err";
+      modeChip.textContent = `Dialogue Syntax: ${{g.dialogueSyntaxErrors[0]}}`;
+      modeChip.title = g.dialogueSyntaxErrors.join("\\n");
     }} else {{
       modeChip.className = "guard-mode";
       const dialText = dialOn
-        ? (kcState.dialogueMode === "non_verbal_only" && g.voiceCount > 0 ? "Dialogue ON (Voice)" : "Dialogue ON")
+        ? (g.voiceCount > 0 ? "Dialogue ON (Voice)" : "Dialogue ON")
         : "Dialogue OFF";
       modeChip.textContent = `${{dialText}} · ${{nativeMusic ? "Native Music" : "External Bed"}}`;
     }}
@@ -12339,9 +12559,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       const tok = `<Audio ${{aslot}}>`;
       if (!combinedBody.includes(tok)) {{
         if (v.target_role === "subject" && v.target_subject_slot) {{
-          missingAudioNotes.push(`<Subject ${{v.target_subject_slot}}> (${{stag}}), using the voice timbre referenced from ${{tok}}, speaks in ${{lang}}: <d>[${{lang}}] Speak clearly in character here.</d>`);
+          missingAudioNotes.push(`<Subject ${{v.target_subject_slot}}> (${{stag}}), using the voice timbre referenced from ${{tok}}, says, <d>[${{lang}}] Speak clearly in character here.</d>`);
         }} else {{
-          missingAudioNotes.push(`The off-screen narrator (${{stag}}), using the voice timbre referenced from ${{tok}}, speaks in an off-screen voiceover: <d>[${{lang}}] Narrate the moment clearly here.</d>`);
+          missingAudioNotes.push(`The off-screen narrator (${{stag}}), using the voice timbre referenced from ${{tok}}, says in an off-screen voiceover: <d>[${{lang}}] Narrate the moment clearly here.</d> while on-screen characters' lips remain closed.`);
         }}
       }}
     }});
@@ -12561,6 +12781,23 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       removeClipBtn.title = "Remove clip and renumber remaining clips 1..N";
       removeClipBtn.addEventListener("click", () => removeKcDraftClip(clipArrIdx));
 
+      const hasClipVoices = Array.isArray(clip.voice_references) && clip.voice_references.length > 0;
+      const clipDialOn = effectiveKcDialogueMode(clip) === "dialogue_allowed";
+      const clipDialLbl = document.createElement("label");
+      clipDialLbl.className = `toggle-pill clip-dialogue-toggle ${{clipDialOn ? "on-violet" : ""}} ${{hasClipVoices ? "locked" : ""}}`.trim();
+      clipDialLbl.title = hasClipVoices
+        ? "Auto-locked ON while <Audio> voice reference(s) are attached to this clip."
+        : "Toggle spoken dialogue for THIS clip only (does not change channel default).";
+      const clipDialCb = document.createElement("input");
+      clipDialCb.type = "checkbox";
+      clipDialCb.dataset.clipDialogueToggle = String(clip.clip_index);
+      clipDialCb.checked = clipDialOn;
+      clipDialCb.disabled = hasClipVoices;
+      const clipDialTxt = document.createElement("span");
+      clipDialTxt.textContent = hasClipVoices ? "Dialogue ON (Voice)" : (clipDialOn ? "Dialogue ON" : "Dialogue OFF");
+      clipDialLbl.appendChild(clipDialCb);
+      clipDialLbl.appendChild(clipDialTxt);
+
       const rerollBtn = document.createElement("button");
       rerollBtn.type = "button";
       rerollBtn.className = "btn-sm";
@@ -12570,6 +12807,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       headRight.appendChild(moveUpBtn);
       headRight.appendChild(moveDownBtn);
       headRight.appendChild(removeClipBtn);
+      headRight.appendChild(clipDialLbl);
       headRight.appendChild(rerollBtn);
       head.appendChild(headLeft);
       head.appendChild(headRight);
@@ -12580,6 +12818,20 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       refsRow.className = "clip-refs-row";
       const guards = document.createElement("div");
       guards.className = "guard-chips";
+      clipDialCb.addEventListener("change", () => {{
+        const nextOn = Boolean(clipDialCb.checked);
+        clip.dialogue_mode = nextOn ? "dialogue_allowed" : "non_verbal_only";
+        if (!nextOn) {{
+          clip.spoken_dialogue = "";
+          clip.spoken_word_count = 0;
+        }}
+        clipDialLbl.classList.toggle("on-violet", nextOn);
+        clipDialTxt.textContent = nextOn ? "Dialogue ON" : "Dialogue OFF";
+        syncKcDraftDialogueMode();
+        updateClipGuardChips(guards, clip);
+        refreshKcDraftHealthBadge();
+        updateKcApproveBar();
+      }});
       const cardAdvStrip = document.createElement("div");
       cardAdvStrip.className = "retention-advisory-strip";
       const cardRetHint = document.createElement("div");
@@ -12668,7 +12920,11 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         rmVBtn.textContent = "×";
         rmVBtn.addEventListener("click", () => {{
           clip.voice_references = (clip.voice_references || []).filter((_, j) => j !== vIdx);
+          if (!clip.voice_references.length && !clip.dialogue_mode) {{
+            clip.dialogue_mode = "dialogue_allowed";
+          }}
           recompactClipReferencesAndPrompt(clip);
+          syncKcDraftDialogueMode();
           renderKcDraft();
         }});
         vp.appendChild(rmVBtn);
@@ -12836,9 +13092,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
               drive_rel_path: chosen.drive_rel_path || `${{(state.status && state.status.refs_root_name) || "{DEFAULT_REFS_ROOT_NAME}"}}/voices/${{chosen.name}}`,
               duration_sec: chosen.duration_sec || null,
             }});
-            if (kcState.draft) {{
-              kcState.draft.dialogue_mode = "dialogue_allowed";
-            }}
+            clip.dialogue_mode = "dialogue_allowed";
+            syncKcDraftDialogueMode();
             recompactClipReferencesAndPrompt(clip);
             kcState.attachingVoiceClipIndex = null;
             renderKcDraft();
@@ -12865,6 +13120,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       promptArea.addEventListener("input", () => {{
         clip.prompt = promptArea.value;
         updateClipGuardChips(guards, clip);
+        refreshKcDraftHealthBadge();
       }});
       body.appendChild(promptArea);
 
@@ -12995,6 +13251,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       kcState.aestheticVibe = manifest.aesthetic_vibe || (manifest.style_bible && manifest.style_bible.aesthetic_vibe) || prefs.aesthetic_vibe || "";
       kcState.styleBibleVersion = (manifest.style_bible && manifest.style_bible.version) || "5.0.0-aesthetic-profile";
       kcState.dialogueMode = manifest.dialogue_mode || prefs.dialogue_mode || "non_verbal_only";
+      if (isChannelChange || !kcState.customClip.dialogueTouched) {{
+        kcState.customClip.dialogueMode = kcState.dialogueMode;
+        if (isChannelChange) kcState.customClip.dialogueTouched = false;
+      }}
       kcState.musicMode = manifest.music_mode || prefs.music_mode || "external_bed_only";
       kcState.episodeMode = manifest.episode_mode || prefs.episode_mode || "multi_scenario_montage";
       kcState.multiScenario = kcState.episodeMode === "multi_scenario_montage";
@@ -13123,6 +13383,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       kcState.displayTitle = display_title;
       kcState.aestheticVibe = aesthetic_vibe;
       kcState.dialogueMode = dialogue_mode;
+      if (!kcState.customClip.dialogueTouched) {{
+        kcState.customClip.dialogueMode = dialogue_mode;
+      }}
       kcState.musicMode = music_mode;
       kcState.episodeMode = episode_mode;
       kcState.multiScenario = episode_mode === "multi_scenario_montage";
@@ -13143,7 +13406,11 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         if ($("kcVisualStylePromptInput")) $("kcVisualStylePromptInput").value = kcState.visualStylePrompt;
       }}
       if (kcState.draft) {{
-        kcState.draft.dialogue_mode = dialogue_mode;
+        if (Array.isArray(kcState.draft.clips) && kcState.draft.clips.length) {{
+          syncKcDraftDialogueMode();
+        }} else {{
+          kcState.draft.dialogue_mode = dialogue_mode;
+        }}
         kcState.draft.music_mode = music_mode;
         kcState.draft.episode_mode = episode_mode;
       }}
@@ -13164,6 +13431,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       updateKcComposerButtons();
       renderKcMusic();
       renderKcDraft();
+      if (kcState.builderMode === "custom") renderCustomClipComposer();
       showAlert(`Saved settings & Aesthetic Guide for "${{kcState.channelId}}".`, "success");
     }} catch (err) {{
       showAlert(err.message || "Failed to save channel settings.", "error");
@@ -13585,6 +13853,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           draft: kcState.draft,
           clip_index: clipIndex,
           num_frames: targetClip ? targetClip.num_frames : undefined,
+          dialogue_mode: targetClip ? effectiveKcDialogueMode(targetClip) : kcState.dialogueMode,
           visual_style: getEpisodeVisualStyleInputJS(),
           render_profile: kcState.profileId,
           steps: curProf.isBaseZeroLora ? normalizeBaseStepsJS(kcState.baseSteps) : undefined,
@@ -13680,8 +13949,18 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   if ($("chDialogueModeToggle")) {{
     $("chDialogueModeToggle").addEventListener("change", () => {{
       kcState.dialogueMode = $("chDialogueModeToggle").value;
-      if (kcState.draft) kcState.draft.dialogue_mode = kcState.dialogueMode;
+      if (!kcState.customClip.dialogueTouched) {{
+        kcState.customClip.dialogueMode = kcState.dialogueMode;
+      }}
+      if (kcState.draft) {{
+        if (Array.isArray(kcState.draft.clips) && kcState.draft.clips.length) {{
+          syncKcDraftDialogueMode();
+        }} else {{
+          kcState.draft.dialogue_mode = kcState.dialogueMode;
+        }}
+      }}
       renderChannelIdentityAndSettings();
+      if (kcState.builderMode === "custom") renderCustomClipComposer();
       updateKcApproveBar();
       if (kcState.draft) renderKcDraft();
     }});
@@ -13764,6 +14043,13 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   if ($("ccVerbatimCheck")) {{
     $("ccVerbatimCheck").addEventListener("change", () => {{
       kcState.customClip.verbatim = Boolean($("ccVerbatimCheck").checked);
+      renderCustomClipComposer();
+    }});
+  }}
+  if ($("ccDialogueCheck")) {{
+    $("ccDialogueCheck").addEventListener("change", () => {{
+      kcState.customClip.dialogueMode = $("ccDialogueCheck").checked ? "dialogue_allowed" : "non_verbal_only";
+      kcState.customClip.dialogueTouched = true;
       renderCustomClipComposer();
     }});
   }}
@@ -14395,6 +14681,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     try {{
       syncDraftPromptsForProfile(kcState.profileId);
       syncKcDraftAssetsAndMusic();
+      syncKcDraftDialogueMode();
       kcState.draft.watermark_enabled = Boolean(kcState.watermarkEnabled);
       kcState.draft.post_processing = {{
         watermark: {{ enabled: Boolean(kcState.watermarkEnabled), duration_sec: 3.0 }},
@@ -16341,6 +16628,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       if (fromDraft) {{
         syncDraftPromptsForProfile(kcState.profileId);
         syncKcDraftAssetsAndMusic();
+        syncKcDraftDialogueMode();
         kcState.draft.watermark_enabled = Boolean(kcState.watermarkEnabled);
         kcState.draft.post_processing = {{
           watermark: {{ enabled: Boolean(kcState.watermarkEnabled), duration_sec: 3.0 }},
@@ -18652,6 +18940,11 @@ class FilmsLocalServer:
                                         )["manifest"]
                                     except Exception:
                                         pass
+                                raw_req_dm = (
+                                    body["dialogue_mode"]
+                                    if ("dialogue_mode" in body and body["dialogue_mode"] is not None)
+                                    else (prefs_curr.get("dialogue_mode") or "non_verbal_only")
+                                )
                                 res = compile_single_custom_clip(
                                     channel_id=cid,
                                     visual_references=body.get("visual_references") or body.get("references") or [],
@@ -18667,7 +18960,7 @@ class FilmsLocalServer:
                                     aspect_ratio=body.get("aspect_ratio") or prefs_curr.get("aspect_ratio"),
                                     steps=body.get("steps"),
                                     ref_image_size=body.get("ref_image_size"),
-                                    dialogue_mode=str(body.get("dialogue_mode") or prefs_curr.get("dialogue_mode") or "non_verbal_only"),
+                                    dialogue_mode=raw_req_dm,
                                     music_mode=str(body.get("music_mode") or prefs_curr.get("music_mode") or "external_bed_only"),
                                     aesthetic_vibe=body.get("aesthetic_vibe") or ch_manifest.get("aesthetics_markdown") or ch_manifest.get("aesthetic_vibe"),
                                     clip_index=int(body.get("clip_index") or 1),
