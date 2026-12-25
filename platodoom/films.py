@@ -19863,6 +19863,7 @@ class FilmsLocalServer:
                             return
 
                         if method == "POST" and route == "/api/server/stop":
+                            owner.stop_requested.set()
                             self._send_json(200, {"ok": True, "stopping": True})
                             threading.Thread(target=owner.stop, name="platodoom-films-stop", daemon=True).start()
                             return

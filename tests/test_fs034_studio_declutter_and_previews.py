@@ -889,7 +889,7 @@ console.log(JSON.stringify(out));
                 )
                 with opener.open(stop_req, timeout=10.0) as sresp:
                     self.assertEqual(sresp.status, 200)
-                    self.assertTrue(films_srv.stop_requested.is_set())
+                    self.assertTrue(films_srv.stop_requested.wait(timeout=2.0))
             finally:
                 films_srv.stop()
                 gcs_srv.shutdown()
