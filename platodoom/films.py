@@ -4261,7 +4261,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23dc2626'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-family='sans-serif' font-weight='800' font-size='18' fill='white'%3EP%3C/text%3E%3C/svg%3E">
-<title>PLATODOOM // FILMS — Multi-Channel Ref2VA Studio</title>
+<title>PLATODOOM // FILMS</title>
 <style>
   :root {{
     --bg: #0c0d11;
@@ -4309,12 +4309,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     color: #fff; box-shadow: 0 0 18px rgba(220, 38, 38, 0.35);
   }}
   .brand-title {{ font-weight: 700; font-size: 15px; letter-spacing: 0.06em; display: flex; align-items: center; gap: 8px; }}
-  .brand-badge {{
-    font-size: 10px; font-weight: 700; letter-spacing: 0.09em; text-transform: uppercase;
-    padding: 3px 7px; border-radius: 999px; background: var(--crimson-soft); color: #fca5a5;
-    border: 1px solid rgba(220, 38, 38, 0.35);
-  }}
-  .brand-sub {{ font-size: 12px; color: var(--text-dim); margin-top: 2px; }}
 
   .topbar-controls {{ display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }}
   .root-pill {{
@@ -4360,14 +4354,18 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   /* Banners & OAuth Setup Drawer */
   .container {{ width: 100%; max-width: 1380px; margin: 0 auto; padding: 20px 24px 32px; flex: 1; display: flex; flex-direction: column; gap: 18px; }}
   .banner {{
-    display: none; align-items: center; justify-content: space-between; gap: 12px;
+    display: none; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
     padding: 12px 16px; border-radius: var(--radius); font-size: 13px; border: 1px solid var(--border);
+    position: sticky; top: 68px; z-index: 25; backdrop-filter: blur(8px);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
   }}
   .banner.show {{ display: flex; }}
-  .banner.info {{ background: rgba(56, 189, 248, 0.1); border-color: rgba(56, 189, 248, 0.35); color: #bae6fd; }}
-  .banner.warn {{ background: var(--amber-soft); border-color: rgba(245, 158, 11, 0.4); color: #fde68a; }}
-  .banner.error {{ background: var(--crimson-soft); border-color: rgba(220, 38, 38, 0.45); color: #fecaca; }}
-  .banner.success {{ background: var(--green-soft); border-color: rgba(34, 197, 94, 0.4); color: #bbf7d0; }}
+  .banner #alertText {{ flex: 1; min-width: 180px; }}
+  .banner-actions {{ display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; }}
+  .banner.info {{ background: rgba(15, 29, 44, 0.96); border-color: rgba(56, 189, 248, 0.45); color: #bae6fd; }}
+  .banner.warn {{ background: rgba(42, 30, 12, 0.96); border-color: rgba(245, 158, 11, 0.5); color: #fde68a; }}
+  .banner.error {{ background: rgba(44, 15, 19, 0.96); border-color: rgba(220, 38, 38, 0.55); color: #fecaca; }}
+  .banner.success {{ background: rgba(13, 38, 24, 0.96); border-color: rgba(34, 197, 94, 0.48); color: #bbf7d0; }}
 
   .drawer {{
     display: none; background: var(--bg-elev); border: 1px solid var(--border-strong);
@@ -4427,7 +4425,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   .ortho-toggle-row input[type="checkbox"] {{ width: 15px; height: 15px; accent-color: var(--crimson); cursor: pointer; }}
   .ortho-row {{ display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--text-dim); }}
   .ortho-row select {{ font-family: var(--sans); font-size: 12px; padding: 4px 8px; }}
-  .ortho-hint {{ font-size: 11px; color: var(--text-dim); line-height: 1.45; }}
   .ortho-preview-card {{
     display: none; background: var(--bg-elev); border: 1px solid var(--crimson-bright);
     border-radius: var(--radius); padding: 16px 18px;
@@ -4447,15 +4444,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   }}
   .diag-chip {{
     background: var(--bg-card); border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px; color: var(--text-dim);
-  }}
-  .modes-strip {{
-    display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
-    padding: 10px 14px; background: var(--bg-elev); border: 1px solid var(--border); border-radius: var(--radius);
-    font-size: 11px; color: var(--text-dim);
-  }}
-  .mode-chip {{
-    display: inline-flex; align-items: center; gap: 6px; padding: 4px 9px; border-radius: 6px;
-    background: var(--bg-card); border: 1px solid var(--border); font-family: var(--mono); font-size: 11px; color: var(--text);
   }}
   .video-thumb-placeholder {{
     width: 100%; height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center;
@@ -4555,7 +4543,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   .empty-state h3 {{ margin: 0 0 6px; font-size: 14px; color: var(--text); }}
   .empty-state p {{ margin: 0; font-size: 12px; line-height: 1.5; }}
 
-  /* Studio Workspace Mode Switcher & Multi-Channel Ref2VA Studio */
+  /* Studio Workspace Mode Switcher & Channels Studio */
   .dot.tally {{ background: var(--crimson-bright); box-shadow: 0 0 8px rgba(239, 68, 68, 0.75); }}
   .btn-success {{ background: #15803d; border-color: var(--green); color: #fff; }}
   .btn-success:hover:not(:disabled) {{ background: #16a34a; border-color: #4ade80; }}
@@ -4580,23 +4568,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     background: var(--crimson-soft); color: #fff; border-color: var(--crimson-bright);
     box-shadow: inset 0 0 0 1px rgba(239, 68, 68, 0.18);
   }}
-  .ws-pill-tag {{
-    font-family: var(--mono); font-size: 10px; font-weight: 700; letter-spacing: 0.04em;
-    padding: 2px 6px; border-radius: 4px; background: rgba(34, 197, 94, 0.14); color: #86efac;
-    border: 1px solid rgba(34, 197, 94, 0.32);
-  }}
-  .sticky-profile-badge {{
-    display: inline-flex; align-items: center; gap: 10px; padding: 6px 12px;
-    border-radius: 8px; background: var(--bg-inset); border: 1px solid var(--border-strong); font-size: 12px;
-  }}
-  .sticky-profile-badge.profile-hero {{ border-color: rgba(34, 197, 94, 0.45); background: rgba(34, 197, 94, 0.07); }}
-  .sticky-profile-badge.profile-flex {{ border-color: rgba(56, 189, 248, 0.45); background: rgba(56, 189, 248, 0.07); }}
-  .sticky-profile-badge.profile-turbo {{ border-color: rgba(245, 158, 11, 0.55); background: rgba(245, 158, 11, 0.09); }}
-  .sticky-label {{ font-family: var(--mono); font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--text-muted); }}
-  .sticky-value {{ font-weight: 700; font-size: 12px; color: var(--text); }}
-  .sticky-lora {{ font-family: var(--mono); font-size: 10px; font-weight: 700; padding: 2px 7px; border-radius: 999px; }}
-  .sticky-lora.on {{ background: var(--green-soft); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.35); }}
-  .sticky-lora.off {{ background: var(--amber-soft); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.45); }}
 
   /* Reference Library Asset Subfolder Box & Filter Bar */
   .subfolder-box {{
@@ -4612,11 +4583,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   .sub-pill.active-weapons {{ background: var(--amber-soft); border-color: var(--amber); color: #fde68a; }}
   .sub-pill.active-props {{ background: var(--violet-soft); border-color: var(--violet); color: #ddd6fe; }}
   .sub-pill.active-vehicles {{ background: var(--orange-soft); border-color: var(--orange); color: #fed7aa; }}
-  .ortho-guard-notice {{
-    display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px; border-radius: 6px;
-    background: rgba(56, 189, 248, 0.08); border: 1px solid rgba(56, 189, 248, 0.35);
-    font-size: 11px; color: #bae6fd; line-height: 1.45;
-  }}
   .asset-filter-bar {{
     display: none; flex-wrap: wrap; align-items: center; gap: 6px;
     padding: 8px 10px; margin-bottom: 12px; border-radius: 7px;
@@ -4653,11 +4619,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   .channel-select:focus {{ outline: none; border-color: var(--crimson-bright); }}
   .channel-hero-top {{ display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 12px; }}
   .channel-id-block {{ display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 260px; }}
-  .channel-kicker {{ display: inline-flex; align-items: center; gap: 8px; font-family: var(--mono); font-size: 10px; letter-spacing: 0.09em; text-transform: uppercase; color: #fca5a5; }}
   .channel-name {{ font-size: 18px; font-weight: 800; letter-spacing: -0.01em; display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }}
   .channel-slug {{ font-family: var(--mono); font-size: 11.5px; font-weight: 700; padding: 2px 8px; border-radius: 5px; background: var(--bg-inset); border: 1px solid var(--border-strong); color: var(--xenon); }}
-  .version-pill {{ font-family: var(--mono); font-size: 10px; font-weight: 700; padding: 2px 8px; border-radius: 999px; background: var(--green-soft); border: 1px solid rgba(34, 197, 94, 0.4); color: #86efac; }}
-  .channel-meta-strip {{ display: flex; flex-wrap: wrap; align-items: center; gap: 7px; font-family: var(--mono); font-size: 10.5px; color: var(--text-dim); }}
   .meta-chip {{ display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 5px; background: rgba(12, 13, 17, 0.72); border: 1px solid var(--border); color: var(--text-dim); white-space: nowrap; flex-shrink: 0; }}
   .meta-chip strong {{ color: var(--text); font-weight: 600; }}
   .meta-chip.accent-blue {{ border-color: rgba(56, 189, 248, 0.4); color: #bae6fd; background: rgba(56, 189, 248, 0.08); }}
@@ -4712,35 +4675,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   .profile-card.active {{ background: var(--bg-card); border-color: var(--crimson-bright); box-shadow: 0 0 0 1px rgba(239, 68, 68, 0.35); }}
   .profile-card.active[data-profile="realism_30step"] {{ border-color: var(--green); box-shadow: 0 0 0 1px rgba(34, 197, 94, 0.35); }}
   .profile-card.active[data-profile="turbo_8step"] {{ border-color: var(--amber); box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.45); }}
-  .colab-runner-body {{ display: flex; flex-direction: column; gap: 9px; font-size: 12px; }}
-  .colab-runner-row {{ display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }}
-  .colab-runner-msg {{ color: var(--text); line-height: 1.45; font-size: 12px; flex: 1; min-width: 220px; }}
-  .colab-runner-msg.err {{ color: #fca5a5; }}
-  .colab-runner-msg.ok {{ color: #86efac; }}
-  .colab-runner-actions {{ display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }}
-  .colab-status-pill {{
-    display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px;
-    font-family: var(--mono); font-size: 10px; font-weight: 700; text-transform: uppercase;
-    letter-spacing: 0.05em; border: 1px solid var(--border-strong); background: rgba(14, 16, 22, 0.85); color: var(--text-dim);
-  }}
-  .colab-status-pill.running, .colab-status-pill.launching, .colab-status-pill.opening, .colab-status-pill.triggering, .colab-status-pill.uploading_fallback {{
-    border-color: rgba(56, 189, 248, 0.55); background: rgba(56, 189, 248, 0.14); color: #7dd3fc;
-  }}
-  .colab-status-pill.completed, .colab-status-pill.opened {{
-    border-color: rgba(34, 197, 94, 0.55); background: rgba(34, 197, 94, 0.14); color: #86efac;
-  }}
-  .colab-status-pill.failed {{
-    border-color: rgba(239, 68, 68, 0.65); background: rgba(239, 68, 68, 0.18); color: #fca5a5;
-  }}
-  .colab-status-pill.stopped, .colab-status-pill.stopping {{
-    border-color: rgba(245, 158, 11, 0.55); background: rgba(245, 158, 11, 0.14); color: #fde68a;
-  }}
-  .colab-output-tail {{
-    margin: 0; padding: 8px 10px; border-radius: 6px; background: rgba(9, 10, 14, 0.92);
-    border: 1px solid var(--border); font-family: var(--mono); font-size: 10.5px; color: #cbd5e1;
-    max-height: 150px; overflow-y: auto; white-space: pre-wrap; word-break: break-word; display: none;
-  }}
-  .colab-output-tail.show {{ display: block; }}
   .btn-colab {{
     background: rgba(56, 189, 248, 0.14); color: #bae6fd; border: 1px solid rgba(56, 189, 248, 0.45);
   }}
@@ -4750,20 +4684,13 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   }}
   .btn-autorun:hover:not(:disabled) {{ background: rgba(245, 158, 11, 0.30); border-color: #f59e0b; color: #fffbeb; }}
   .ep-row {{
-    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px;
-    padding: 7px 0; border-bottom: 1px solid var(--border); font-family: var(--mono); font-size: 11px;
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px;
+    padding: 7px 0; border-bottom: 1px solid var(--border); font-size: 12px;
   }}
   .ep-row-actions {{ display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }}
   .profile-card-head {{ width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px; }}
   .profile-card-title {{ font-size: 12px; font-weight: 700; color: var(--text); }}
   .profile-card-eta {{ font-family: var(--mono); font-size: 10px; color: var(--text-dim); }}
-  .profile-card-sub {{ font-size: 11px; color: var(--text-dim); font-weight: 400; line-height: 1.35; }}
-  .turbo-guard-note {{
-    display: none; align-items: center; justify-content: space-between; gap: 10px;
-    padding: 7px 11px; border-radius: 7px; background: var(--amber-soft);
-    border: 1px solid rgba(245, 158, 11, 0.4); font-size: 11px; color: #fde68a;
-  }}
-  .turbo-guard-note.show {{ display: flex; }}
 
   /* FS-028: Visual Style Bar, Auto-Base Badge, 20/30 Steps, Provenance & Styles Category */
   .provenance-box {{
@@ -4873,9 +4800,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     background: rgba(56, 189, 248, 0.12); border: 1px solid rgba(56, 189, 248, 0.35);
     color: #bae6fd; font-size: 10.5px; font-family: var(--mono); line-height: 1.35;
   }}
-  .sticky-profile-badge.profile-base {{
-    border-color: rgba(167, 139, 250, 0.6); background: rgba(139, 92, 246, 0.16);
-  }}
 
   .channel-grid {{ display: grid; grid-template-columns: 432px 1fr; gap: 18px; align-items: start; }}
   @media (max-width: 1120px) {{ .channel-grid {{ grid-template-columns: 1fr; }} }}
@@ -4890,7 +4814,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     background: var(--bg-inset); border: 1px solid var(--border);
   }}
   .pool-toolbar-group {{ display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }}
-  .rand-metric {{ font-family: var(--mono); font-size: 9.5px; color: #86efac; background: rgba(34, 197, 94, 0.1); border: 1px solid rgba(34, 197, 94, 0.28); padding: 2px 6px; border-radius: 4px; }}
   .inline-err-strip {{
     display: none; padding: 7px 10px; margin-bottom: 8px; border-radius: 6px;
     background: rgba(220, 38, 38, 0.16); border: 1px solid rgba(239, 68, 68, 0.48);
@@ -5124,14 +5047,16 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   .clip-dialogue-toggle {{ padding: 3px 8px; font-size: 11px; }}
 
   .compiler-telemetry {{
-    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
-    padding: 8px 12px; border-radius: 7px; background: rgba(56, 189, 248, 0.07);
-    border: 1px solid rgba(56, 189, 248, 0.25); font-family: var(--mono); font-size: 11px; color: #bae6fd;
+    display: none; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 8px 12px; border-radius: 7px; background: rgba(220, 38, 38, 0.14);
+    border: 1px solid rgba(220, 38, 38, 0.45); font-family: var(--mono); font-size: 11px; color: #fecaca;
   }}
-  .compiler-telemetry.verbatim {{ background: rgba(156, 163, 175, 0.08); border-color: var(--border-strong); color: var(--text-dim); }}
-  .compiler-telemetry.error {{ background: rgba(220, 38, 38, 0.14); border-color: rgba(220, 38, 38, 0.45); color: #fecaca; }}
-  .term-chips {{ display: flex; flex-wrap: wrap; gap: 4px; }}
-  .term-chip {{ padding: 1px 6px; border-radius: 4px; background: rgba(12, 13, 17, 0.7); border: 1px solid rgba(56, 189, 248, 0.3); font-size: 10px; color: var(--xenon); }}
+  .compiler-telemetry.error {{ display: flex; }}
+  .cc-telemetry-err {{
+    display: none; padding: 7px 10px; border-radius: 6px; background: rgba(220, 38, 38, 0.14);
+    border: 1px solid rgba(220, 38, 38, 0.45); font-family: var(--mono); font-size: 11px; color: #fecaca;
+  }}
+  .cc-telemetry-err.error {{ display: block; }}
 
   .arc-strip {{ display: flex; gap: 5px; padding: 10px 15px; background: var(--bg-inset); border-bottom: 1px solid var(--border); overflow-x: auto; }}
   .arc-strip:empty {{ display: none; }}
@@ -5199,9 +5124,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   }}
   .clip-prompt:focus {{ outline: none; border-color: var(--crimson-bright); }}
   .clip-card-foot {{ padding: 7px 12px; background: rgba(12, 13, 17, 0.35); border-top: 1px solid var(--border); display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; font-family: var(--mono); font-size: 10px; color: var(--text-muted); }}
-  .approve-bar {{ padding: 12px 15px; background: rgba(14, 16, 22, 0.92); border-top: 1px solid var(--border-strong); display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }}
-  .approve-summary {{ font-size: 12px; color: var(--text-dim); display: flex; flex-direction: column; gap: 2px; min-width: 0; }}
-  .approve-summary strong {{ color: var(--text); font-family: var(--mono); font-size: 11.5px; word-break: break-all; }}
+  .approve-bar {{ padding: 12px 15px; background: rgba(14, 16, 22, 0.92); border-top: 1px solid var(--border-strong); display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 10px; }}
 
   /* + New Channel Modal */
   .modal-backdrop {{
@@ -5566,75 +5489,71 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
   }}
 
-  /* Automated Warm FIFO Batch Queue Panel & Controls */
-  .btn-batch-queue {{
-    background: rgba(168, 85, 247, 0.16); color: #e9d5ff; border: 1px solid rgba(168, 85, 247, 0.5);
+  /* FS-034: Collapsible History Accordions & Episode Thumbnail Hover Preview */
+  .accordion-panel .panel-header {{ padding: 0; }}
+  .accordion-header-row {{
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    width: 100%; padding: 0 14px 0 0;
   }}
-  .btn-batch-queue:hover:not(:disabled) {{
-    background: rgba(168, 85, 247, 0.28); border-color: #c084fc; color: #faf5ff;
+  .accordion-trigger {{
+    flex: 1; display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 13px 16px; background: transparent; border: none; border-radius: 0;
+    color: var(--text); text-align: left; cursor: pointer; font-family: var(--sans);
   }}
-  .batch-queue-panel {{
-    display: none; margin-bottom: 16px; border-color: rgba(168, 85, 247, 0.45);
+  .accordion-trigger:hover:not(:disabled) {{ background: rgba(255, 255, 255, 0.03); border-color: transparent; }}
+  .accordion-trigger:focus-visible {{ outline: 2px solid var(--crimson-bright); outline-offset: -2px; }}
+  .accordion-trigger-left {{ display: inline-flex; align-items: center; gap: 9px; min-width: 0; }}
+  .accordion-chevron {{
+    display: inline-block; width: 14px; text-align: center; font-size: 12px;
+    color: var(--text-dim); flex-shrink: 0;
   }}
-  .batch-queue-panel.show {{ display: block; }}
-  .batch-runner-strip {{
-    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
-    padding: 9px 12px; margin-bottom: 12px; border-radius: 8px;
-    background: var(--bg-inset); border: 1px solid var(--border-strong); font-size: 12px;
+  .accordion-count {{
+    font-family: var(--mono); font-size: 11px; font-weight: 700; color: var(--text-dim);
+    padding: 2px 7px; border-radius: 999px; background: var(--bg-inset); border: 1px solid var(--border);
   }}
-  .batch-queue-grid {{
-    display: grid; grid-template-columns: 1fr 1fr; gap: 14px; align-items: start;
-  }}
-  @media (max-width: 1080px) {{ .batch-queue-grid {{ grid-template-columns: 1fr; }} }}
-  .batch-q-col {{
-    border: 1px solid var(--border); border-radius: 8px; background: var(--bg-inset); overflow: hidden;
-  }}
-  .batch-q-head {{
-    display: flex; align-items: center; justify-content: space-between; gap: 8px;
-    padding: 8px 11px; border-bottom: 1px solid var(--border); background: rgba(255, 255, 255, 0.02);
-    font-size: 12px; font-weight: 600;
-  }}
-  .batch-q-body {{
-    padding: 8px 10px; max-height: 360px; overflow-y: auto; display: flex; flex-direction: column; gap: 7px;
-  }}
-  .batch-job-row {{
-    padding: 8px 10px; border-radius: 7px; background: var(--bg-card); border: 1px solid var(--border);
-    display: flex; flex-direction: column; gap: 5px; font-size: 11.5px;
-  }}
-  .batch-job-top {{
-    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px;
-  }}
-  .batch-job-meta {{
-    display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-family: var(--mono); font-size: 10.5px; color: var(--text-dim);
-  }}
-  .batch-rank-pill {{
-    font-family: var(--mono); font-weight: 700; font-size: 10.5px; padding: 1px 6px; border-radius: 4px;
-    background: rgba(168, 85, 247, 0.2); color: #e9d5ff; border: 1px solid rgba(168, 85, 247, 0.45);
-  }}
-  .batch-source-badge {{
-    font-family: var(--mono); font-size: 10px; font-weight: 600; padding: 1px 6px; border-radius: 4px; text-transform: uppercase;
-  }}
-  .batch-source-badge.studio {{ background: rgba(56, 189, 248, 0.16); color: #bae6fd; border: 1px solid rgba(56, 189, 248, 0.4); }}
-  .batch-source-badge.website {{ background: rgba(245, 158, 11, 0.18); color: #fde68a; border: 1px solid rgba(245, 158, 11, 0.45); }}
-  .batch-state-pill {{
-    font-family: var(--mono); font-size: 10px; font-weight: 700; padding: 2px 7px; border-radius: 999px;
-    background: rgba(148, 163, 184, 0.15); color: #cbd5e1; border: 1px solid rgba(148, 163, 184, 0.35);
-  }}
-  .batch-state-pill.queued {{ background: rgba(56, 189, 248, 0.16); color: #bae6fd; border-color: rgba(56, 189, 248, 0.45); }}
-  .batch-state-pill.active {{ background: rgba(245, 158, 11, 0.2); color: #fde68a; border-color: rgba(245, 158, 11, 0.5); }}
-  .batch-state-pill.completed {{ background: rgba(34, 197, 94, 0.18); color: #86efac; border-color: rgba(34, 197, 94, 0.45); }}
-  .batch-state-pill.failed {{ background: rgba(239, 68, 68, 0.2); color: #fca5a5; border-color: rgba(239, 68, 68, 0.5); }}
-  .batch-err-line {{
-    font-family: var(--mono); font-size: 10.5px; color: #fecaca; background: rgba(220, 38, 38, 0.14);
-    border: 1px solid rgba(239, 68, 68, 0.38); border-radius: 5px; padding: 4px 7px; line-height: 1.35;
-  }}
+  .accordion-body[hidden] {{ display: none !important; }}
 
-  /* Footer */
-  .footer {{
-    padding: 12px 24px; border-top: 1px solid var(--border); background: var(--bg-elev);
-    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
-    font-size: 11px; color: var(--text-muted); font-family: var(--mono);
+  .ep-list-body {{ display: flex; flex-direction: column; gap: 2px; }}
+  .ep-row-main {{ display: flex; align-items: center; gap: 11px; min-width: 0; flex: 1; }}
+  .ep-thumb-box {{
+    width: 68px; height: 68px; flex-shrink: 0; position: relative; border-radius: 6px;
+    overflow: hidden; background: #07080c; border: 1px solid var(--border-strong);
+    display: flex; align-items: center; justify-content: center;
   }}
+  .ep-thumb-box.has-preview {{ cursor: pointer; }}
+  .ep-thumb-box.has-preview:hover {{ border-color: var(--crimson-bright); }}
+  .ep-thumb-img {{ width: 100%; height: 100%; object-fit: cover; display: block; }}
+  .ep-thumb-video {{
+    position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover;
+    background: #000; z-index: 2; display: block; pointer-events: none;
+  }}
+  .ep-thumb-play-cue {{
+    position: absolute; bottom: 4px; right: 4px; z-index: 1;
+    width: 18px; height: 18px; border-radius: 999px;
+    background: rgba(9, 10, 14, 0.78); color: #f8fafc; font-size: 9px;
+    display: flex; align-items: center; justify-content: center;
+    border: 1px solid rgba(255, 255, 255, 0.25); pointer-events: none;
+  }}
+  .ep-thumb-box.is-playing .ep-thumb-play-cue {{ opacity: 0; }}
+  .ep-thumb-placeholder {{
+    width: 100%; height: 100%; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 3px;
+    color: var(--text-muted); font-family: var(--mono); font-size: 9.5px;
+    background: linear-gradient(135deg, #0d0f15, #171a24); text-align: center; padding: 4px;
+  }}
+  .ep-thumb-placeholder.is-pending {{
+    color: #fde68a; background: rgba(245, 158, 11, 0.08);
+  }}
+  .ep-info {{ display: flex; flex-direction: column; gap: 3px; min-width: 0; font-family: var(--sans); }}
+  .ep-title {{ font-size: 13px; font-weight: 700; color: var(--text); line-height: 1.3; word-break: break-word; }}
+  .ep-subline {{ display: flex; flex-wrap: wrap; align-items: center; gap: 7px; font-size: 11.5px; color: var(--text-dim); }}
+  .ep-creator {{ color: var(--text-dim); }}
+  .ep-pending-pill {{
+    font-family: var(--mono); font-size: 9.5px; font-weight: 700; padding: 1px 6px;
+    border-radius: 999px; background: var(--amber-soft); color: #fde68a;
+    border: 1px solid rgba(245, 158, 11, 0.45);
+  }}
+  .ep-empty-msg {{ font-size: 12px; color: var(--text-dim); padding: 4px 2px; }}
 </style>
 </head>
 <body>
@@ -5642,11 +5561,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     <div class="brand">
       <div class="brand-mark" aria-hidden="true">P</div>
       <div>
-        <div class="brand-title">
-          PLATODOOM // FILMS
-          <span class="brand-badge">Multi-Channel Ref2VA Studio</span>
-        </div>
-        <div class="brand-sub">Reference Library (people ortho, scenes, assets/{{props,weapons,vehicles}}, voices) &amp; Multi-Channel Episode Engine</div>
+        <div class="brand-title">PLATODOOM // FILMS</div>
       </div>
     </div>
 
@@ -5672,6 +5587,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           <span class="dot" id="authDot"></span>
           <span id="authStatusText">Checking GCS...</span>
         </span>
+        <button id="connectDriveColabBtn" class="btn-xs btn-amber" type="button" style="display:none;" title="Connect Google Drive once so Publish &amp; Open in Colab opens your pre-filled notebook in 1 click">Connect Google Drive</button>
         <button id="setupClientBtn" class="btn-ghost" type="button">GCS Setup</button>
       </div>
     </div>
@@ -5680,6 +5596,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   <main class="container">
     <div id="alertBanner" class="banner" role="status" aria-live="polite">
       <span id="alertText"></span>
+      <div id="alertActions" class="banner-actions"></div>
       <button id="alertDismissBtn" class="btn-sm btn-ghost" type="button">Dismiss</button>
     </div>
 
@@ -5689,70 +5606,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         <button id="wsTabKnightcore" type="button" class="ws-tab" role="tab" aria-selected="false" data-ws="knightcore">
           <span class="dot tally"></span>
           Channels Studio &middot; <span id="wsActiveChannelSlug">knightcore</span>
-          <span id="wsVersionTag" class="ws-pill-tag">5.0.0-aesthetic-profile</span>
         </button>
-        <button id="batchQueueTopBtn" type="button" class="btn-sm btn-batch-queue" title="Inspect FIFO Batch Queues, Cancel/Retry jobs, or conditionally launch Warm Colab Batch Notebooks">
-          Batch Queue (E: 0 | S: 0)
-        </button>
-      </div>
-      <div id="stickyBadgeTop" class="sticky-profile-badge profile-hero" title="Persisted across restarts in ~/.platodoom/config.json">
-        <div>
-          <div class="sticky-label">Sticky Render Profile</div>
-          <div id="stickyBadgeName" class="sticky-value">30-Step Realism LoRA</div>
-        </div>
-        <span id="stickyBadgeLora" class="sticky-lora on">Realism LoRA @ 0.75</span>
       </div>
     </nav>
-
-    <section id="batchQueuePanel" class="panel batch-queue-panel" aria-label="Live FIFO Batch Queue and Conditional Colab Launcher">
-      <div class="panel-header">
-        <div class="panel-title-wrap">
-          <span class="panel-title">FIFO Batch Rendering Queues (Warm Google Colab Pro+)</span>
-          <span id="batchSummaryChip" class="meta-chip accent-blue">Episodes: 0 waiting &middot; Swaps: 0 waiting</span>
-        </div>
-        <div class="ctrl-group" style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
-          <select id="batchQueueTargetSelect" aria-label="Target Batch Queue Filter" style="font-family:var(--mono);font-size:11px;background:var(--bg-card);color:var(--text);border:1px solid var(--border-strong);border-radius:6px;padding:4px 8px;">
-            <option value="all" selected>Run Non-Empty (Both)</option>
-            <option value="episodes">Episodes Queue Only</option>
-            <option value="swap">Character Swap Queue Only</option>
-          </select>
-          <button id="batchOpenColabBtn" type="button" class="btn-colab btn-sm" title="Inspect queues (&le; 3s) and open ONLY non-empty Batch Notebook(s) in Colab">Open Batch in Colab &#8599;</button>
-          <button id="batchConnectDriveColabBtn" type="button" class="btn-xs btn-amber" style="display:none;" title="Connect Google Drive (drive.file) once so Open in Colab loads pre-filled notebooks in 1 click">Connect Google Drive for Colab</button>
-          <button id="batchAutorunColabBtn" type="button" class="btn-autorun btn-sm" title="Inspect queues (&le; 3s) and Auto-Run ONLY non-empty Batch Notebook(s) via Selenium">Auto-Run Batch &#9654;</button>
-          <button id="batchStopAutorunBtn" type="button" class="btn-danger btn-xs" style="display:none;">Stop Batch</button>
-          <button id="batchRefreshBtn" type="button" class="btn-xs">Refresh</button>
-          <button id="batchClosePanelBtn" type="button" class="btn-xs btn-ghost">Close</button>
-        </div>
-      </div>
-      <div class="panel-body">
-        <div id="batchRunnerStrip" class="batch-runner-strip">
-          <div id="batchRunnerMessage" style="color:var(--text-dim);line-height:1.4;">
-            Direct Studio runs (<strong>Open in Colab &#8599;</strong> / <strong>Auto-Run &#9654;</strong>) never wait behind batch queues. Click <strong>Open Batch in Colab &#8599;</strong> or <strong>Auto-Run Batch &#9654;</strong> to boot warm Colab workers ONLY for non-empty queues (auto-disconnects via <code>runtime.unassign()</code> upon drain).
-          </div>
-          <div id="batchRunnerLinks" style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;"></div>
-        </div>
-        <div class="batch-queue-grid">
-          <div class="batch-q-col">
-            <div class="batch-q-head">
-              <span>Episodes &amp; Custom Scenes (<code>queue/episodes/</code>)</span>
-              <span id="batchEpisodesCountChip" class="meta-chip">0 queued</span>
-            </div>
-            <div id="batchEpisodesList" class="batch-q-body">
-              <div style="font-size:11.5px;color:var(--text-muted);">No jobs in Episode FIFO queue.</div>
-            </div>
-          </div>
-          <div class="batch-q-col">
-            <div class="batch-q-head">
-              <span>Character Swaps (<code>queue/swap/</code>)</span>
-              <span id="batchSwapCountChip" class="meta-chip">0 queued</span>
-            </div>
-            <div id="batchSwapList" class="batch-q-body">
-              <div style="font-size:11.5px;color:var(--text-muted);">No jobs in Character Swap FIFO queue.</div>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
 
     <section id="geminiKeyDrawer" class="drawer" aria-label="Gemini API Key Configuration">
       <h2>Local Orthographic Person Synthesis — Gemini API Key</h2>
@@ -5875,7 +5731,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       <section class="panel" aria-label="Reference Image Uploader">
         <div class="panel-header">
           <span class="panel-title">Upload References</span>
-          <span id="uploadFormatHint" style="font-size:11px;color:var(--text-dim);font-family:var(--mono);">PNG · JPEG · WebP &le; 25 MiB</span>
         </div>
         <div class="panel-body">
           <div class="seg-group" id="uploadCategoryGroup" role="radiogroup" aria-label="Target Upload Category">
@@ -5905,9 +5760,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
                 <label for="orthoFaceInput">Optional Close-Up Face Photo:</label>
                 <input id="orthoFaceInput" type="file" accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" style="max-width:190px;font-size:11px;">
               </div>
-              <div class="ortho-hint">
-                Orthographic pass active: synthesizes 1 full-color <code>1024&times;1024</code> <code>#FFFFFF</code> RGB frontal portrait locally for inline approval before uploading to GCS <code>refs/people/</code>. Raw photo is never uploaded.
-              </div>
             </div>
           </div>
 
@@ -5924,12 +5776,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
               <button type="button" class="sub-pill active-props" data-sub="props">props/</button>
               <button type="button" class="sub-pill" data-sub="weapons">weapons/</button>
               <button type="button" class="sub-pill" data-sub="vehicles">vehicles/</button>
-            </div>
-            <div style="font-family:var(--mono);font-size:10.5px;color:var(--text-dim);">
-              Target GCS Path: <strong id="assetSubfolderTargetPath" style="color:#fde68a;">refs/assets/props/</strong>
-            </div>
-            <div class="ortho-guard-notice">
-              <span><strong>Direct Object Upload (Ortho Bypass):</strong> Human orthographic portrait synthesis is restricted strictly to <code>people/</code>. Non-people uploads skip ortho directly (API enforces HTTP 400 <code>ORTHO_FORBIDDEN_CATEGORY</code>).</span>
             </div>
           </div>
 
@@ -6014,11 +5860,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         </div>
       </section>
     </div>
-
-    <section id="modesStrip" class="modes-strip" aria-label="Available /films Modes">
-      <strong style="color:var(--text);margin-right:4px;">Studio Modes:</strong>
-      <span id="modesStripItems">Loading modes...</span>
-    </section>
     </div><!-- /#referenceLibraryView -->
 
     <section id="knightcoreChannelView" style="display:none;flex-direction:column;gap:16px;" aria-label="Multi-Channel Episode Studio">
@@ -6032,7 +5873,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             <button id="openNewChannelModalBtn" type="button" class="btn-primary btn-sm">+ New Channel</button>
           </div>
           <div class="ctrl-group">
-            <button id="batchQueueHeroBtn" type="button" class="btn-sm btn-batch-queue" title="Open Live FIFO Batch Queue Panel">Batch Queue (E: 0 | S: 0)</button>
             <button id="wmOnDemandToggleBtn" type="button" class="btn-sm" title="Apply the 3s PLATODOOM CRT watermark on demand to videos stored in GCS">On-Demand Watermark (GCS)</button>
             <button id="kcToggleBibleBtn" type="button" class="btn-blue btn-sm">Edit Aesthetic &amp; Vibe</button>
             <button id="kcSyncBtn" type="button" class="btn-sm">Sync GCS Pack</button>
@@ -6041,23 +5881,11 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
         <div class="channel-hero-top">
           <div class="channel-id-block">
-            <div class="channel-kicker">
-              <span class="dot tally"></span>
-              <span id="chHeroKicker">CHANNEL PACK &middot; channels/knightcore/channel.json (GCS)</span>
-            </div>
             <div class="channel-name">
               <span id="chHeroTitle">knightcore &mdash; Candid Late-Night Physical Comedy</span>
               <span id="chHeroSlug" class="channel-slug">knightcore</span>
-              <span id="chHeroVersion" class="version-pill">5.0.0-aesthetic-profile</span>
             </div>
           </div>
-        </div>
-
-        <div id="chHeroMetaStrip" class="channel-meta-strip">
-          <span class="meta-chip accent-green"><strong>Dialogue:</strong> OFF (Pure Foley)</span>
-          <span class="meta-chip accent-blue"><strong>Music:</strong> External Bed (-13 dB &middot; non_diegetic_music: N/A)</span>
-          <span class="meta-chip accent-crimson"><strong>Episode:</strong> Multi-Scenario Montage</span>
-          <span class="meta-chip"><strong>Format:</strong> 768&times;1344 (9:16) &middot; 56/73/90/107/124f @ 24fps &middot; 6-Section Ref2VA</span>
         </div>
 
         <div id="chAestheticEditorDrawer" class="aesthetic-editor-drawer" aria-label="Editable Channel Aesthetic & Vibe Guide">
@@ -6118,27 +5946,20 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           </div>
         </div>
 
-        <div id="kcProfileGrid" class="profile-grid" role="radiogroup" aria-label="Sticky Render Profile">
+        <div id="kcProfileGrid" class="profile-grid" role="radiogroup" aria-label="Render Profile">
           <button type="button" class="profile-card active" data-profile="realism_30step">
             <div class="profile-card-head">
-              <span class="profile-card-title">30-Step Realism LoRA (Production)</span>
-              <span class="profile-card-eta">~10-12m/clip &middot; Default</span>
+              <span class="profile-card-title">30-Step Realism LoRA</span>
+              <span class="profile-card-eta">~10-12m/clip</span>
             </div>
-            <div class="profile-card-sub">Runs <code>MiniMax_H3_Episode_Engine.ipynb</code> &middot; Realism LoRA @ 0.75 (<code>res_multistep/beta</code>, <code>r34l1sm</code> ON). Hero quality for all selected &lt;Picture 1..K&gt; refs.</div>
           </button>
 
           <button type="button" class="profile-card" data-profile="turbo_8step">
             <div class="profile-card-head">
-              <span class="profile-card-title">8-Step Turbo LoRA (Fast Draft)</span>
-              <span class="profile-card-eta">~45s/clip &middot; Realism OFF</span>
+              <span class="profile-card-title">8-Step Turbo</span>
+              <span class="profile-card-eta">~45s/clip</span>
             </div>
-            <div class="profile-card-sub">Runs <code>MiniMax_H3_Prompt_Lab_Turbo8.ipynb</code> &middot; Turbo v1.1 LoRA (<code>euler/simple</code>, shift 6.0/3.0). Locks Realism LoRA OFF and strips <code>r34l1sm</code>.</div>
           </button>
-        </div>
-
-        <div id="kcTurboGuardNote" class="turbo-guard-note">
-          <span><strong>Turbo Guard Active:</strong> Using <code>MiniMax_H3_Prompt_Lab_Turbo8.ipynb</code> (8-Step Turbo v1.1 LoRA). Realism LoRA is locked <strong>OFF</strong> and <code>r34l1sm</code> is automatically stripped from prompts.</span>
-          <span style="font-family:var(--mono);font-weight:700;">TURBO_8STEP &middot; REALISM OFF</span>
         </div>
 
         <div id="kcAspectRatioBar" class="ar-toggle-bar" aria-label="Video Aspect Ratio Preset">
@@ -6155,18 +5976,16 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         <div id="swapProfileGrid" class="profile-grid" role="radiogroup" aria-label="Character Swap Render Profile" style="display:none;">
           <button type="button" class="profile-card active" data-swap-profile="swap_turbo_8step">
             <div class="profile-card-head">
-              <span class="profile-card-title">8-Step FL2V Turbo (Relay 2.0 + SAM 3.1)</span>
-              <span class="profile-card-eta">~1-2m/win &middot; Default</span>
+              <span class="profile-card-title">8-Step FL2V Turbo</span>
+              <span class="profile-card-eta">~1-2m/win</span>
             </div>
-            <div class="profile-card-sub">Runs <code>MiniMax_H3_Character_Swap.ipynb</code> &middot; <code>h3_character_swap_v1.5</code> @ 1.0 + <code>lightx2v/Minimax-h3-Turbo</code> FL2V Turbo @ 1.0 (<code>er_sde/normal</code>, CFG 1.0, <code>r34l1sm</code> OFF).</div>
           </button>
 
           <button type="button" class="profile-card" data-swap-profile="swap_hero_30step">
             <div class="profile-card-head">
-              <span class="profile-card-title">30-Step Un-Distilled Hero (Relay 2.0 + SAM 3.1)</span>
-              <span class="profile-card-eta">~7-9m/win &middot; Zero Turbo</span>
+              <span class="profile-card-title">30-Step Un-Distilled Hero</span>
+              <span class="profile-card-eta">~7-9m/win</span>
             </div>
-            <div class="profile-card-sub">Runs <code>MiniMax_H3_Character_Swap.ipynb</code> &middot; <code>h3_character_swap_v1.5</code> @ 1.0 ONLY (<code>res_multistep/beta</code>, CFG 1.0, 30 steps). Zero FL2V Turbo download/adapter, identical SAM 3.1 + Relay 2.0 masking.</div>
           </button>
         </div>
       </section>
@@ -6175,7 +5994,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         <div class="panel-header">
           <div class="panel-title-wrap">
             <span class="panel-title">On-Demand PLATODOOM Watermark (GCS)</span>
-            <span class="panel-sub-tag">Last 3s Y-Axis CRT Glitch + Full-Frame CRT Shutdown &middot; Non-Destructive &lt;stem&gt;_watermarked.mp4</span>
           </div>
           <div class="ctrl-group">
             <button id="wmRefreshVideosBtn" type="button" class="btn-xs">Refresh GCS Videos</button>
@@ -6259,7 +6077,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             <div class="panel-header" style="flex-wrap:nowrap;">
               <div class="panel-title-wrap">
                 <span class="panel-title">1. Cast / People</span>
-                <span class="panel-sub-tag">&lt;Picture 1..K&gt; &middot; people/</span>
               </div>
               <span id="kcCastCountBadge" class="meta-chip"><strong>0</strong> selected</span>
             </div>
@@ -6276,7 +6093,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
                   </div>
                   <button id="kcRandomizeKnightsBtn" type="button" class="btn-amber btn-xs">&#127922; Randomize Cast</button>
                 </div>
-                <span id="kcKnightRandMetric" class="rand-metric">&lt; 10 ms &middot; 0 tok</span>
               </div>
               <div id="kcEmptyPoolWarn" class="inline-err-strip">
                 <strong>HTTP 400 Fail-Fast:</strong> Zero cast members are marked <strong>In Pool</strong>. Enable at least 1 person below or upload a portrait in <code>people/</code>.
@@ -6292,7 +6108,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             <div class="panel-header" style="flex-wrap:nowrap;">
               <div class="panel-title-wrap">
                 <span class="panel-title">2. Physical Assets</span>
-                <span class="panel-sub-tag">assets/{{props,weapons,vehicles}}</span>
               </div>
               <span id="kcAssetsCountBadge" class="meta-chip accent-amber"><strong>0</strong> assets</span>
             </div>
@@ -6316,7 +6131,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             <div class="panel-header" style="flex-wrap:nowrap;">
               <div class="panel-title-wrap">
                 <span class="panel-title">3. Optional Sets</span>
-                <span id="kcSetsSubTag" class="panel-sub-tag">0..M &middot; channels/knightcore/sets/ + refs/scenes/</span>
               </div>
               <span id="kcSetsCountBadge" class="meta-chip accent-blue"><strong>0</strong> sets &middot; Prompt-Only</span>
             </div>
@@ -6326,7 +6140,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
                   <button id="kcRandomizeSetBtn" type="button" class="btn-blue btn-xs">&#127922; Randomize Set</button>
                   <button id="kcClearSetsBtn" type="button" class="btn-ghost btn-xs">Clear / No Set</button>
                 </div>
-                <span id="kcSetRandMetric" class="rand-metric">&lt; 10 ms &middot; 0 tok</span>
               </div>
               <div id="kcZeroSetBanner" class="zero-set-banner show">
                 <div><strong>Prompt-Only Location Active (0 Sets):</strong> Episode compiles, publishes &amp; renders from <code>&lt;Picture 1..K&gt;</code> cast &amp; physical assets alone while prompts describe the environment.</div>
@@ -6356,7 +6169,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             <div class="panel-header" style="flex-wrap:nowrap;">
               <div class="panel-title-wrap">
                 <span class="panel-title">3b. Style References</span>
-                <span class="panel-sub-tag">refs/styles/ &middot; attribute_transfer</span>
               </div>
               <span id="kcStylesCountBadge" class="meta-chip"><strong>0</strong> selected</span>
             </div>
@@ -6372,7 +6184,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             <div class="panel-header" style="flex-wrap:nowrap;">
               <div class="panel-title-wrap">
                 <span class="panel-title">4. Voice References</span>
-                <span class="panel-sub-tag">&lt;Audio 1..3&gt; &middot; voices/</span>
               </div>
               <span id="kcVoiceCountBadge" class="meta-chip accent-violet"><strong>0</strong>/3 selected</span>
             </div>
@@ -6395,7 +6206,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             <div class="panel-header">
               <div class="panel-title-wrap">
                 <span class="panel-title">5. Music Bed</span>
-                <span id="kcMusicSubTag" class="panel-sub-tag">channels/knightcore/music/</span>
               </div>
               <span class="meta-chip accent-green">48 kHz Norm</span>
             </div>
@@ -6517,7 +6327,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
                   </div>
                   <button id="ccCompileAddBtn" type="button" class="btn-primary" disabled>Compile &amp; Add Clip</button>
                 </div>
-                <div id="ccTelemetryLine" style="font-family:var(--mono);font-size:11px;color:var(--text-dim);">Ready &middot; Local Headless agy (or Verbatim) &middot; Clips are independent with zero cross-clip carry-over.</div>
+                <div id="ccTelemetryLine" class="cc-telemetry-err" role="alert"></div>
               </div>
 
               <div id="kcMontageComposerWrap" style="display:flex;flex-direction:column;gap:12px;">
@@ -6527,7 +6337,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
                   <div class="ctrl-group">
                     <button id="kcRandomSeedBtn" type="button" class="btn-amber btn-sm">&#127922; Random Seed</button>
                     <button id="kcToggleSeedBankBtn" type="button" class="btn-sm">Show Seed Bank (18/18)</button>
-                    <span id="kcSeedRandMetric" class="rand-metric">&lt; 10 ms &middot; 0 tok</span>
                   </div>
                 </div>
                 <textarea
@@ -6612,10 +6421,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
                 <button id="kcGenerateBtn" type="button" class="btn-primary">Generate 6-Clip Montage</button>
               </div>
 
-              <div id="kcCompilerTelemetry" class="compiler-telemetry">
-                <div><strong>Ready</strong> &middot; Local Headless agy (Plain Ref2VA Prompt Compiler &middot; 0 word/shot caps)</div>
-                <div id="kcTermChips" class="term-chips"></div>
-              </div>
+              <div id="kcCompilerTelemetry" class="compiler-telemetry" role="alert"></div>
               </div><!-- /#kcMontageComposerWrap -->
             </div>
           </section>
@@ -6623,10 +6429,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           <section class="panel" aria-label="Interactive Clip-List Review">
             <div class="panel-header">
               <div class="panel-title-wrap">
-                <span class="panel-title">Clip-List Review (Native 6-Section Ref2VA)</span>
+                <span class="panel-title">Clip-List Review</span>
                 <span id="kcDraftEpisodeId" class="panel-sub-tag">No draft compiled yet</span>
               </div>
-              <span id="kcDraftHealthBadge" class="meta-chip accent-blue">6-Section Ref2VA &middot; 100% Bijection &middot; 0 Ghost Refs</span>
             </div>
             <div id="kcColabWallClockWarn" class="cc-colab-warn" style="display:none;"></div>
             <div id="kcArcStrip" class="arc-strip"></div>
@@ -6638,49 +6443,29 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
               </div>
             </div>
             <div class="approve-bar">
-              <div class="approve-summary">
-                <strong id="kcApprovePath">channels/knightcore/episodes/&lt;episode_id&gt;/episode.json</strong>
-                <span id="kcApproveMeta">Profile: realism_30step (Realism LoRA @ 0.75)</span>
-              </div>
               <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
                 <button id="kcResetDraftBtn" type="button" class="btn-ghost">Reset Draft</button>
                 <button id="kcPublishBtn" type="button" class="btn-success" disabled>Publish to GCS</button>
-                <button id="kcAddToBatchBtn" type="button" class="btn-batch-queue" disabled title="Publish &amp; append this episode to gs://&lt;bucket&gt;/queue/episodes/ (FIFO)">Add to Batch Queue</button>
                 <button id="kcOpenColabTabBtn" type="button" class="btn-colab" disabled>Publish &amp; Open in Colab &#8599;</button>
                 <button id="kcAutorunColabBtn" type="button" class="btn-autorun" disabled>Publish &amp; Auto-Run &#9654;</button>
+                <button id="kcStopColabAutorunBtn" type="button" class="btn-danger" style="display:none;">Stop Auto-Run</button>
               </div>
             </div>
           </section>
 
-          <section id="kcColabRunPanel" class="panel" aria-label="Google Colab Render Runner">
+          <section id="kcEpisodesAccordion" class="panel accordion-panel" aria-label="Published Channel Episodes">
             <div class="panel-header">
-              <div class="panel-title-wrap">
-                <span class="panel-title">Google Colab Render Runner</span>
-                <span id="kcColabNotebookTag" class="panel-sub-tag">MiniMax_H3_Episode_Engine.ipynb</span>
-              </div>
-              <span id="kcColabStateBadge" class="colab-status-pill">IDLE</span>
+              <button id="kcEpisodesToggleBtn" type="button" class="accordion-trigger" aria-expanded="false" aria-controls="kcEpisodesBody">
+                <span class="accordion-trigger-left">
+                  <span id="kcEpisodesChevron" class="accordion-chevron" aria-hidden="true">&#9656;</span>
+                  <span class="panel-title">Recent GCS Episodes &amp; Feed Curation</span>
+                  <span id="kcEpisodesCountBadge" class="accordion-count">(0)</span>
+                </span>
+              </button>
             </div>
-            <div class="panel-body colab-runner-body">
-              <div class="colab-runner-row">
-                <div id="kcColabStatusMessage" class="colab-runner-msg">Ready. Select a LoRA profile above and click <strong>Open in Colab &#8599;</strong> or <strong>Auto-Run &#9654;</strong> on your compiled draft or any published episode below.</div>
-                <div class="colab-runner-actions">
-                  <button id="kcConnectDriveColabBtn" type="button" class="btn-xs btn-amber" style="display:none;" title="One-time Google Drive sign-in (drive.file) so Publish &amp; Open in Colab opens your pre-filled notebook in 1 click">Connect Google Drive for Colab</button>
-                  <a id="kcColabDownloadLink" href="#" class="btn-xs btn-blue" style="display:none;text-decoration:none;" download>Download .ipynb &#8595;</a>
-                  <a id="kcColabUrlLink" href="#" target="_blank" rel="noopener noreferrer" class="btn-xs btn-colab" style="display:none;text-decoration:none;">Open Colab &#8599;</a>
-                  <a id="kcColabDriveLink" href="#" target="_blank" rel="noopener noreferrer" class="btn-xs btn-ghost" style="display:none;text-decoration:none;">GCS Folder &#8599;</a>
-                  <button id="kcStopColabAutorunBtn" type="button" class="btn-xs btn-danger" style="display:none;">Stop Auto-Run</button>
-                </div>
-              </div>
-              <pre id="kcColabOutputTail" class="colab-output-tail"></pre>
+            <div id="kcEpisodesBody" class="accordion-body" hidden>
+              <div id="kcEpisodesList" class="panel-body ep-list-body"></div>
             </div>
-          </section>
-
-          <section class="panel" aria-label="Published Channel Episodes">
-            <div class="panel-header">
-              <span class="panel-title">Recent GCS Episodes &amp; Feed Curation</span>
-              <span id="kcEpisodesSubTag" class="panel-sub-tag">Open Colab, Auto-Run, Watermark, Toggle Visibility, Edit Tags, or Delete</span>
-            </div>
-            <div id="kcEpisodesList" class="panel-body" style="font-size:12px;color:var(--text-dim);">No published episodes yet.</div>
           </section>
         </div>
       </div>
@@ -6692,7 +6477,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             <div class="panel-header">
               <div class="panel-title-wrap">
                 <span class="panel-title">1. Source Performance Video</span>
-                <span class="panel-sub-tag">&lt;Video 1&gt; &middot; shared videos/ &middot; strictly 1 clip</span>
               </div>
               <span id="swapVideoCountBadge" class="meta-chip"><strong>0</strong> videos</span>
             </div>
@@ -6719,7 +6503,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             <div class="panel-header">
               <div class="panel-title-wrap">
                 <span class="panel-title">2. Character Reference</span>
-                <span class="panel-sub-tag">&lt;Picture 1&gt; &middot; shared people/ &middot; strictly 1 character</span>
               </div>
               <span id="swapCharCountBadge" class="meta-chip accent-blue"><strong>0</strong> people</span>
             </div>
@@ -6769,7 +6552,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           <div class="panel-header">
             <div class="panel-title-wrap">
               <span class="panel-title">3. Swap Prompt &amp; Character Swap Refiner</span>
-              <span id="swapPromptSubTag" class="panel-sub-tag">True Replace (Direct 1&ndash;2 Sentences &middot; ref_image_size=max) &middot; Zero r34l1sm</span>
             </div>
             <div class="ctrl-group">
               <div class="seg-inline" role="radiogroup" aria-label="Swap Fidelity Mode">
@@ -6794,7 +6576,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
               </div>
               <textarea id="swapInstructionInput" rows="3" style="width:100%;padding:9px 11px;background:var(--bg-inset);border:1px solid var(--border);border-radius:7px;color:var(--text);font-family:var(--sans);font-size:12.5px;" placeholder="Replace the selected person in &lt;Video 1&gt; with the character in &lt;Picture 1&gt;..."></textarea>
             </div>
-            <div id="swapCompilerTelemetry" class="compiler-telemetry"></div>
+            <div id="swapCompilerTelemetry" class="compiler-telemetry" role="alert"></div>
             <div>
               <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:5px;flex-wrap:wrap;">
                 <span class="ctrl-label">Editable Final Prompt Sent to Colab (Live Tag &amp; Safety Checks)</span>
@@ -6809,7 +6591,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           <div class="panel-header">
             <div class="panel-title-wrap">
               <span class="panel-title">4. SAM 3.1 Masking, Slice &amp; Execution Controls</span>
-              <span class="panel-sub-tag">Native SAM 3.1 + H3 Relay 2.0 (Strict Upstream As-Is &middot; Source Audio Preserved)</span>
             </div>
             <span id="swapExecModeBadge" class="meta-chip accent-green">Full Character Swap (Hands-Free)</span>
           </div>
@@ -6882,16 +6663,14 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             <div class="swap-mask-toggle-bar">
               <label for="swapMaskPreviewOnlyCheck">
                 <input id="swapMaskPreviewOnlyCheck" type="checkbox">
-                Mask Preview Only (Skip 44 GB Diffusion Download &mdash; Inspect SAM 3.1 Mask First)
+                Mask Preview Only
               </label>
-              <span style="font-family:var(--mono);font-size:10.5px;color:#bae6fd;">Unchecked = Full Character Swap + SAM Preview straight through</span>
             </div>
             <div class="wm-toggle-bar">
               <label for="swapWatermarkCheck">
                 <input id="swapWatermarkCheck" type="checkbox" checked>
-                PLATODOOM Watermark (Last 3s Y-Axis CRT Glitch + Full-Frame CRT Shutdown)
+                PLATODOOM Watermark
               </label>
-              <span id="swapWatermarkHint" style="font-family:var(--mono);font-size:10.5px;color:#fca5a5;">ON &middot; Applied automatically on Full Swap export</span>
             </div>
 
             <div class="video-meta-strip" aria-label="Optional Character Swap Video Metadata">
@@ -6917,51 +6696,31 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           </div>
 
           <div id="swapApproveBar" class="approve-bar">
-            <div class="approve-summary">
-              <strong id="swapApprovePath">channels/character-swap/jobs/&lt;job_id&gt;/swap_job.json</strong>
-              <span id="swapApproveMeta">Bind &lt;Video 1&gt; and &lt;Picture 1&gt; above to publish or launch Colab.</span>
-            </div>
             <div class="ctrl-group">
               <button id="swapPublishBtn" type="button" class="btn-sm" disabled>Publish to GCS</button>
-              <button id="swapAddToBatchBtn" type="button" class="btn-batch-queue btn-sm" disabled title="Publish &amp; append this swap job to gs://&lt;bucket&gt;/queue/swap/ (FIFO)">Add to Batch Queue</button>
               <button id="swapOpenColabBtn" type="button" class="btn-colab btn-sm" disabled>Publish &amp; Open in Colab &#8599;</button>
               <button id="swapAutorunColabBtn" type="button" class="btn-autorun btn-sm" disabled>Publish &amp; Auto-Run &#9654;</button>
+              <button id="swapStopColabAutorunBtn" type="button" class="btn-danger btn-sm" style="display:none;">Stop Auto-Run</button>
             </div>
           </div>
         </section>
 
-        <section id="swapColabRunPanel" class="panel" aria-label="Character Swap Google Colab Runner">
+        <section id="swapJobsAccordion" class="panel accordion-panel" aria-label="Recent Character Swap Jobs">
           <div class="panel-header">
-            <div class="panel-title-wrap">
-              <span class="panel-title">Google Colab Character Swap Runner</span>
-              <span id="swapColabNotebookTag" class="panel-sub-tag">MiniMax_H3_Character_Swap.ipynb (GCS Direct Staging)</span>
+            <div class="accordion-header-row">
+              <button id="swapJobsToggleBtn" type="button" class="accordion-trigger" aria-expanded="false" aria-controls="swapJobsBody">
+                <span class="accordion-trigger-left">
+                  <span id="swapJobsChevron" class="accordion-chevron" aria-hidden="true">&#9656;</span>
+                  <span class="panel-title">Recent Swap Jobs &amp; In-App Review</span>
+                  <span id="swapJobsCountBadge" class="accordion-count">(0)</span>
+                </span>
+              </button>
+              <button id="swapRefreshJobsBtn" type="button" class="btn-xs">Refresh Jobs</button>
             </div>
-            <span id="swapColabStateBadge" class="colab-status-pill">IDLE</span>
           </div>
-          <div class="panel-body colab-runner-body">
-            <div class="colab-runner-row">
-              <div id="swapColabStatusMessage" class="colab-runner-msg">Ready. Bind &lt;Video 1&gt; + &lt;Picture 1&gt; and click <strong>Publish &amp; Open in Colab &#8599;</strong> or <strong>Publish &amp; Auto-Run &#9654;</strong>.</div>
-              <div class="colab-runner-actions">
-                <button id="swapConnectDriveColabBtn" type="button" class="btn-xs btn-amber" style="display:none;" title="One-time Google Drive sign-in (drive.file) so Publish &amp; Open in Colab opens your pre-filled notebook in 1 click">Connect Google Drive for Colab</button>
-                <a id="swapColabDownloadLink" href="#" class="btn-xs btn-blue" style="display:none;text-decoration:none;" download>Download .ipynb &#8595;</a>
-                <a id="swapColabUrlLink" href="#" target="_blank" rel="noopener noreferrer" class="btn-xs btn-colab" style="display:none;text-decoration:none;">Open Colab &#8599;</a>
-                <a id="swapColabDriveLink" href="#" target="_blank" rel="noopener noreferrer" class="btn-xs btn-ghost" style="display:none;text-decoration:none;">GCS Job Folder &#8599;</a>
-                <button id="swapStopColabAutorunBtn" type="button" class="btn-xs btn-danger" style="display:none;">Stop Auto-Run</button>
-              </div>
-            </div>
-            <pre id="swapColabOutputTail" class="colab-output-tail"></pre>
+          <div id="swapJobsBody" class="accordion-body" hidden>
+            <div id="swapJobsList" class="panel-body"></div>
           </div>
-        </section>
-
-        <section class="panel" aria-label="Recent Character Swap Jobs">
-          <div class="panel-header">
-            <div class="panel-title-wrap">
-              <span class="panel-title">Recent Swap Jobs &amp; In-App Review</span>
-              <span id="swapJobsSubTag" class="panel-sub-tag">Built-in Video Player (HTTP 206) &middot; SAM Mask Preview &middot; Re-Run SAM &middot; Reload &amp; Tweak</span>
-            </div>
-            <button id="swapRefreshJobsBtn" type="button" class="btn-xs">Refresh Jobs</button>
-          </div>
-          <div id="swapJobsList" class="panel-body" style="font-size:12px;color:var(--text-dim);">No Character Swap jobs yet.</div>
         </section>
       </div><!-- /#characterSwapWorkspaceBody -->
     </section>
@@ -7097,14 +6856,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     </div>
   </div>
 
-  <footer class="footer">
-    <span>127.0.0.1:{int(port)} &middot; Loopback Isolated &middot; Storage: Google Cloud Storage (GCS) &middot; PLATODOOM // FILMS Studio</span>
-    <div style="display:flex;align-items:center;gap:12px;">
-      <span>GCS Bucket: <strong id="footerRootName" style="color:var(--text-dim);">gs://&lt;unset&gt;</strong>/refs/{{people,scenes,assets/{{props,weapons,vehicles}},videos,voices}}</span>
-      <button id="stopServerBtn" class="btn-sm btn-ghost" type="button">Stop Server</button>
-    </div>
-  </footer>
-
 <script>
 (() => {{
   const CSRF_TOKEN = {csrf_json};
@@ -7150,14 +6901,77 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     return d.toLocaleString(undefined, {{ month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }});
   }}
 
-  function showAlert(msg, kind = "info") {{
+  let alertAutoHideTimer = null;
+
+  function showAlert(msg, kind = "info", opts = {{}}) {{
     const banner = $("alertBanner");
-    $("alertText").textContent = msg;
+    const textEl = $("alertText");
+    const actionsEl = $("alertActions");
+    if (!banner || !textEl) return;
+    if (alertAutoHideTimer) {{
+      clearTimeout(alertAutoHideTimer);
+      alertAutoHideTimer = null;
+    }}
+    textEl.textContent = String(msg || "");
+    if (actionsEl) {{
+      actionsEl.textContent = "";
+      if (opts && opts.linkUrl) {{
+        const a = document.createElement("a");
+        a.href = opts.linkUrl;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        a.className = "btn-xs btn-colab";
+        a.style.textDecoration = "none";
+        a.dataset.action = "toast-open-colab";
+        a.textContent = opts.linkLabel || "Open Colab ↗";
+        actionsEl.appendChild(a);
+      }}
+      if (opts && opts.actionLabel && typeof opts.onAction === "function") {{
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "btn-xs btn-amber";
+        b.dataset.action = "toast-action";
+        b.textContent = opts.actionLabel;
+        b.addEventListener("click", () => opts.onAction());
+        actionsEl.appendChild(b);
+      }}
+    }}
     banner.className = `banner show ${{kind}}`;
+    const hasInteractiveAction = Boolean(opts && (opts.linkUrl || opts.actionLabel));
+    const persistent = Boolean(opts && opts.persistent) || kind === "error" || hasInteractiveAction;
+    const hideMs = Number(opts && opts.autoHideMs);
+    if (!persistent && Number.isFinite(hideMs) && hideMs > 0) {{
+      alertAutoHideTimer = setTimeout(() => {{
+        alertAutoHideTimer = null;
+        clearAlert();
+      }}, hideMs);
+    }}
   }}
 
   function clearAlert() {{
-    $("alertBanner").className = "banner";
+    if (alertAutoHideTimer) {{
+      clearTimeout(alertAutoHideTimer);
+      alertAutoHideTimer = null;
+    }}
+    const banner = $("alertBanner");
+    if (banner) banner.className = "banner";
+    const actionsEl = $("alertActions");
+    if (actionsEl) actionsEl.textContent = "";
+  }}
+
+  function openColabTabWithFallback(colabUrl, preopenedTab) {{
+    if (!colabUrl) {{
+      if (preopenedTab && !preopenedTab.closed) preopenedTab.close();
+      return false;
+    }}
+    if (preopenedTab && !preopenedTab.closed) {{
+      try {{
+        preopenedTab.location.href = colabUrl;
+        return true;
+      }} catch (_e) {{}}
+    }}
+    const w = window.open(colabUrl, "_blank", "noopener,noreferrer");
+    return Boolean(w && !w.closed);
   }}
 
   async function apiFetch(path, opts = {{}}) {{
@@ -7204,7 +7018,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const project = st.gcs_project_id || gcs.project_id || "986841091516";
     const bucketLbl = bucket ? `gs://${{bucket}}` : "gs://<unset>";
     if ($("gcsBucketDisplay")) $("gcsBucketDisplay").textContent = bucketLbl;
-    if ($("footerRootName")) $("footerRootName").textContent = bucketLbl;
     if ($("gcsBucketInput") && document.activeElement !== $("gcsBucketInput")) {{
       $("gcsBucketInput").value = bucket;
     }}
@@ -7252,12 +7065,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }}
     const driveAuth = st.colab_drive_auth || {{}};
     const needsDriveConnect = driveAuth && driveAuth.ready === false;
-    for (const btnId of ["kcConnectDriveColabBtn", "swapConnectDriveColabBtn", "batchConnectDriveColabBtn"]) {{
-      const b = $(btnId);
-      if (b) {{
-        b.style.display = needsDriveConnect ? "inline-flex" : "none";
-        if (driveAuth.reason) b.title = `One-time Google Drive sign-in for 1-click Colab opening (${{driveAuth.reason}})`;
-      }}
+    const driveBtn = $("connectDriveColabBtn");
+    if (driveBtn) {{
+      driveBtn.style.display = needsDriveConnect ? "inline-flex" : "none";
+      if (driveAuth.reason) driveBtn.title = `One-time Google Drive sign-in for 1-click Colab opening (${{driveAuth.reason}})`;
     }}
     updateUploadButtonState();
   }}
@@ -7292,19 +7103,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         hfLbl.textContent = "HF Key (unset)";
         hfPrev.textContent = "<not set>";
       }}
-    }}
-
-    const strip = $("modesStripItems");
-    strip.textContent = "";
-    const modes = st.modes || [];
-    for (const m of modes) {{
-      const chip = document.createElement("span");
-      chip.className = "mode-chip";
-      const sp = m.sampling_profile || {{}};
-      const samTag = m.sam_verification_required ? " · SAM Gate" : "";
-      chip.textContent = `${{m.command}} (${{sp.steps || "-"}}s${{samTag}})`;
-      chip.title = `${{m.backing_notebook}} — ${{m.primary_use_case || ""}}`;
-      strip.appendChild(chip);
     }}
   }}
 
@@ -7673,8 +7471,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       const s = btn.dataset.sub;
       btn.className = `sub-pill ${{s === norm ? `active-${{norm}}` : ""}}`.trim();
     }});
-    const pathEl = $("assetSubfolderTargetPath");
-    if (pathEl) pathEl.textContent = `${{activeGcsBucketPrefix()}}/refs/assets/${{norm}}/`;
     if (state.activeUploadCategory === "assets") {{
       $("dropzoneTargetLabel").textContent = `assets/${{norm}}`;
       const kindWord = ASSET_SUBFOLDER_TO_KIND[norm] || "asset";
@@ -7712,9 +7508,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     if (subGroup) subGroup.classList.toggle("show", isAssets);
     if (isAssets) setActiveAssetSubfolder(state.activeUploadSubfolder);
     updateUploadProvenanceVisibility();
-    $("uploadFormatHint").textContent = isVideo
-      ? "MP4 · MOV ≤ 250 MiB"
-      : (isVoice ? "WAV · MP3 · M4A · FLAC · OGG · 2–15s ≤ 25 MiB" : "PNG · JPEG · WebP ≤ 25 MiB");
     if (isVideo) {{
       $("dropzoneTitle").textContent = "Drop source performance videos (.mp4 / .mov) here or click to browse";
     }} else if (isVoice) {{
@@ -8468,14 +8261,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     renderQueue();
   }});
   $("refreshLibraryBtn").addEventListener("click", () => loadLibrary());
-  $("stopServerBtn").addEventListener("click", async () => {{
-    try {{
-      await apiFetch("/api/server/stop", {{ method: "POST" }});
-      showAlert("Local /films server stopped cleanly. You may close this browser tab.", "info");
-    }} catch (err) {{
-      showAlert(err.message, "error");
-    }}
-  }});
+  if ($("connectDriveColabBtn")) {{
+    $("connectDriveColabBtn").addEventListener("click", () => beginGoogleSignIn(false));
+  }}
 
   // -------------------------------------------------------------------------
   // Multi-Channel Ref2VA Episode Studio Controller (Spec 886)
@@ -9217,7 +9005,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     channelManifest: null,
     displayTitle: "knightcore — Candid Late-Night Physical Comedy",
     aestheticVibe: "",
-    styleBibleVersion: "5.0.0-aesthetic-profile",
     dialogueMode: "non_verbal_only",
     musicMode: "external_bed_only",
     episodeMode: "multi_scenario_montage",
@@ -9249,6 +9036,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     voices: [],
     music: [],
     episodes: [],
+    episodesOpen: false,
     selectedSubjectIds: [],
     selectedItemIds: [],
     selectedSetIds: [],
@@ -9303,6 +9091,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     videos: [],
     people: [],
     jobs: [],
+    jobsOpen: false,
     selectedVideoId: null,
     selectedCharacterId: null,
     retentionMode: "auto",
@@ -9488,34 +9277,16 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     return errors;
   }}
 
-  function refreshKcDraftHealthBadge() {{
-    const draft = kcState.draft;
-    const badge = $("kcDraftHealthBadge");
-    if (!badge) return;
-    if (!draft || !Array.isArray(draft.clips) || !draft.clips.length) {{
-      badge.className = "meta-chip accent-blue";
-      badge.textContent = "6-Section Ref2VA · 100% Bijection · 0 Ghost Refs";
-      return;
-    }}
-    let totalSec = 0;
-    let allClipsHealthy = true;
-    for (const c of draft.clips) {{
-      const cf = Number(c.num_frames || 124);
-      const cd = Number(c.duration_sec || kcDurationForFrames(cf));
-      totalSec += cd;
-      if (!checkRef2vaTechnicalGuards(c).allOk) allClipsHealthy = false;
-    }}
-    badge.className = allClipsHealthy ? "meta-chip accent-green" : "meta-chip accent-amber";
-    badge.textContent = allClipsHealthy
-      ? `6 Headers OK · 100% Bijection · 0 Ghost Refs · ${{totalSec.toFixed(1)}}s`
-      : `Review Ref2VA Technical Guards · ${{draft.clips.length}} clips (${{totalSec.toFixed(1)}}s)`;
-  }}
+  function refreshKcDraftHealthBadge() {{}}
 
   function chApi(suffix = "") {{
     return `/api/channels/${{encodeURIComponent(kcState.channelId || "knightcore")}}${{suffix}}`;
   }}
 
   function setStudioWorkspace(mode) {{
+    if (typeof epHoverPreview !== "undefined" && epHoverPreview && typeof epHoverPreview.stop === "function") {{
+      epHoverPreview.stop();
+    }}
     kcState.activeWorkspace = mode === "knightcore" || mode === "channels" ? "knightcore" : "refs";
     const isKc = kcState.activeWorkspace === "knightcore";
     $("referenceLibraryView").style.display = isKc ? "none" : "block";
@@ -9541,10 +9312,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       $("chAestheticEditorDrawer").style.display = isSwap ? "none" : "";
     }}
     if ($("kcProfileGrid")) $("kcProfileGrid").style.display = isSwap ? "none" : "grid";
-    if ($("kcTurboGuardNote")) {{
-      if (isSwap) $("kcTurboGuardNote").classList.remove("show");
-      $("kcTurboGuardNote").style.display = isSwap ? "none" : "";
-    }}
     if ($("kcAspectRatioBar")) $("kcAspectRatioBar").style.display = isSwap ? "none" : "flex";
     if ($("swapProfileGrid")) $("swapProfileGrid").style.display = isSwap ? "grid" : "none";
   }}
@@ -9578,20 +9345,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const cid = kcState.channelId || "knightcore";
     const isSwap = kcState.channelKind === "character_swap";
     const title = kcState.displayTitle || cid;
-    const ver = isSwap ? "Character Swap · V1.5" : (kcState.styleBibleVersion || "5.0.0-aesthetic-profile");
     if ($("wsActiveChannelSlug")) $("wsActiveChannelSlug").textContent = cid;
-    if ($("wsVersionTag")) $("wsVersionTag").textContent = ver;
-    if ($("chHeroKicker")) {{
-      $("chHeroKicker").textContent = isSwap
-        ? `CHARACTER SWAP CHANNEL · channels/${{cid}}/channel.json (GCS)`
-        : `CHANNEL PACK · channels/${{cid}}/channel.json (GCS)`;
-    }}
     if ($("chHeroTitle")) $("chHeroTitle").textContent = title;
     if ($("chHeroSlug")) $("chHeroSlug").textContent = cid;
-    if ($("chHeroVersion")) $("chHeroVersion").textContent = isSwap ? "V1.5 · Relay 2.0 + SAM 3.1" : ver;
     if ($("chSettingsPathHint")) $("chSettingsPathHint").textContent = `POST /api/channels/${{cid}}/settings → ~/.platodoom/config.json + GCS channel.json`;
-    if ($("kcSetsSubTag")) $("kcSetsSubTag").textContent = `0..M · channels/${{cid}}/sets/ + refs/scenes/`;
-    if ($("kcMusicSubTag")) $("kcMusicSubTag").textContent = `channels/${{cid}}/music/`;
 
     const drawerOpen = Boolean($("chAestheticEditorDrawer") && $("chAestheticEditorDrawer").classList.contains("open"));
     if (!isSwap && (!drawerOpen || opts.forceDrawerHydrate)) {{
@@ -9607,53 +9364,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }}
       if ($("chDefaultStylePromptInput")) {{
         $("chDefaultStylePromptInput").value = (defVs && defVs.is_stylized && defVs.prompt) ? defVs.prompt : "";
-      }}
-    }}
-
-    const strip = $("chHeroMetaStrip");
-    if (strip) {{
-      strip.textContent = "";
-      const addChip = (cls, strongTxt, restTxt) => {{
-        const sp = document.createElement("span");
-        sp.className = `meta-chip ${{cls}}`.trim();
-        const st = document.createElement("strong");
-        st.textContent = strongTxt;
-        sp.appendChild(st);
-        sp.appendChild(document.createTextNode(` ${{restTxt}}`));
-        strip.appendChild(sp);
-      }};
-      if (isSwap) {{
-        addChip("accent-crimson", "Adapter:", "Character Swap LoRA V1.5 (SHA-256 Verified · Zero r34l1sm)");
-        addChip("accent-blue", "Engine:", "H3 Relay 2.0 + Native SAM 3.1");
-        addChip("accent-green", "Cardinality:", "Strictly 1 Source Video + 1 Character");
-        addChip("", "Notebook:", "MiniMax_H3_Character_Swap.ipynb (Single Warm-VM Runner)");
-      }} else {{
-        const dialOn = kcState.dialogueMode === "dialogue_allowed";
-        const nativeMusic = kcState.musicMode === "native_music_allowed";
-        const isCustom = kcState.builderMode === "custom" || kcState.episodeMode === "custom_clip_builder";
-        const isMontage = kcState.episodeMode === "multi_scenario_montage";
-        const ar = normalizeAspectRatioJS(kcState.aspectRatio);
-        const arp = KC_ASPECT_PRESETS[ar];
-        addChip(
-          dialOn ? "accent-violet" : "accent-green",
-          "Dialogue:",
-          dialOn ? "ON (<d> Tags Allowed)" : "OFF (Pure Foley)"
-        );
-        addChip(
-          nativeMusic ? "accent-violet" : "accent-blue",
-          "Music:",
-          nativeMusic ? "Native Model Music Allowed" : "External Bed (-13 dB · non_diegetic_music: N/A)"
-        );
-        addChip(
-          isCustom ? "accent-blue" : (isMontage ? "accent-crimson" : "accent-amber"),
-          "Episode:",
-          isCustom ? "Custom Clip Builder (1–24 Clips)" : (isMontage ? "Multi-Scenario Montage" : "Continuous Narrative")
-        );
-        addChip("", "Format:", `${{arp.width}}×${{arp.height}} (${{ar}}) · 56/73/90/107/124f @ 24fps · 6-Section Ref2VA`);
-        const effVs = getActiveEpisodeVisualStyleJS();
-        if (effVs.is_stylized) {{
-          addChip("accent-blue", "Visual Style:", `${{effVs.label}} (Base Zero-LoRA)`);
-        }}
       }}
     }}
 
@@ -10189,9 +9899,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     cc.compiling = true;
     renderCustomClipComposer();
     if (tel) {{
-      tel.textContent = cc.verbatim
-        ? `Building Verbatim Clip #${{nextIdx}}...`
-        : `Compiling Clip #${{nextIdx}} via Local Headless agy (${{counts.visualCount}} visual, ${{counts.voiceCount}} voice)...`;
+      tel.className = "cc-telemetry-err";
+      tel.textContent = "";
     }}
     try {{
       const effStylePayload = getEpisodeVisualStyleInputJS();
@@ -10303,18 +10012,17 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       if ($("ccSituationInput")) $("ccSituationInput").value = "";
       syncVisualStyleAndAutoProfileUI({{ skipComposerRender: true }});
       if (tel) {{
-        const ct = res.compiler_telemetry || {{}};
-        const ms = Number(res.latency_ms ?? res.compile_ms ?? ct.latency_ms ?? 0);
-        const isVerb = Boolean(res.verbatim ?? ct.verbatim ?? cc.verbatim);
-        const bName = res.compiler_backend || ct.backend || "agy-local";
-        const modeTxt = isVerb ? `Verbatim (${{ms.toFixed(0)}} ms)` : `${{bName}} (${{(ms / 1000).toFixed(1)}}s)`;
-        tel.textContent = `Added Clip #${{kcState.draft.clips.length}} via ${{modeTxt}} · Composer reset cleanly for next independent clip.`;
+        tel.className = "cc-telemetry-err";
+        tel.textContent = "";
       }}
       renderKcDraft();
       renderCustomClipComposer();
       showAlert(`Added Clip #${{kcState.draft.clips.length}} to custom episode draft.`, "success");
     }} catch (err) {{
-      if (tel) tel.textContent = `Error (${{err.code || "COMPILE_ERROR"}}): ${{err.message}}`;
+      if (tel) {{
+        tel.className = "cc-telemetry-err error";
+        tel.textContent = `Error (${{err.code || "COMPILE_ERROR"}}): ${{err.message}}`;
+      }}
       showAlert(err.message || "Failed to compile custom clip.", "error");
     }} finally {{
       cc.compiling = false;
@@ -10373,26 +10081,15 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       if (cardProf === "realism_30step") {{
         const titleEl = c.querySelector(".profile-card-title");
         const etaEl = c.querySelector(".profile-card-eta");
-        const subEl = c.querySelector(".profile-card-sub");
         if (isBase) {{
-          if (titleEl) titleEl.textContent = `${{p.steps}}-Step Base Model · Zero Realism LoRA (Stylized)`;
-          if (etaEl) etaEl.textContent = p.steps === 20 ? "~6-8m/clip · Stylized" : "~10-12m/clip · Stylized";
-          if (subEl) subEl.innerHTML = `Runs <code>MiniMax_H3_Episode_Engine.ipynb</code> &middot; Pure Base Model (<code>res_multistep/beta</code>, shift 12.0/3.0, <strong>0</strong> Realism LoRA, <code>r34l1sm</code> OFF).`;
+          if (titleEl) titleEl.textContent = `${{p.steps}}-Step Base Model (Zero LoRA)`;
+          if (etaEl) etaEl.textContent = p.steps === 20 ? "~6-8m/clip" : "~10-12m/clip";
         }} else {{
-          if (titleEl) titleEl.textContent = "30-Step Realism LoRA (Production)";
-          if (etaEl) etaEl.textContent = "~10-12m/clip · Default";
-          if (subEl) subEl.innerHTML = `Runs <code>MiniMax_H3_Episode_Engine.ipynb</code> &middot; Realism LoRA @ 0.75 (<code>res_multistep/beta</code>, <code>r34l1sm</code> ON). Hero quality for all selected &lt;Picture 1..K&gt; refs.`;
+          if (titleEl) titleEl.textContent = "30-Step Realism LoRA";
+          if (etaEl) etaEl.textContent = "~10-12m/clip";
         }}
       }}
     }});
-
-    const badge = $("stickyBadgeTop");
-    badge.className = `sticky-profile-badge ${{p.badgeCls}}`;
-    $("stickyBadgeName").textContent = p.name;
-    const loraEl = $("stickyBadgeLora");
-    loraEl.textContent = p.lora;
-    loraEl.className = `sticky-lora ${{p.loraOn ? "on" : "off"}}`;
-    $("kcTurboGuardNote").classList.toggle("show", isTurbo);
 
     if ($("kcStylizedBaseBadge")) {{
       $("kcStylizedBaseBadge").classList.toggle("show", effStyle.is_stylized && isBase);
@@ -10423,9 +10120,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }}
     }}
 
-    if ($("kcColabNotebookTag") && (!kcState.colabStatus || !kcState.colabStatus.active)) {{
-      $("kcColabNotebookTag").textContent = p.notebookName;
-    }}
     syncDraftPromptsForProfile(pid);
     updateKcApproveBar();
     renderKcEpisodes();
@@ -10435,21 +10129,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   function applySwapProfileUI(profileId) {{
     const pid = normalizeSwapProfileId(profileId);
     swapState.profileId = pid;
-    const p = SWAP_PROFILES[pid] || SWAP_PROFILES.swap_turbo_8step;
     document.querySelectorAll("#swapProfileGrid .profile-card").forEach((c) => {{
       c.classList.toggle("active", c.dataset.swapProfile === pid);
     }});
-    const badge = $("stickyBadgeTop");
-    if (badge) badge.className = `sticky-profile-badge ${{p.badgeCls}}`;
-    if ($("stickyBadgeName")) $("stickyBadgeName").textContent = p.name;
-    const loraEl = $("stickyBadgeLora");
-    if (loraEl) {{
-      loraEl.textContent = p.lora;
-      loraEl.className = `sticky-lora ${{pid === "swap_hero_30step" ? "on" : "off"}}`;
-    }}
-    if ($("swapColabNotebookTag") && (!kcState.colabStatus || !kcState.colabStatus.active)) {{
-      $("swapColabNotebookTag").textContent = `${{p.notebookName}} (Single Live Warm-VM Notebook)`;
-    }}
     if (typeof updateSwapGeometryAndAdvisory === "function") updateSwapGeometryAndAdvisory();
     if (typeof updateSwapApproveBar === "function") updateSwapApproveBar();
   }}
@@ -10507,52 +10189,21 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
   function updateKcApproveBar() {{
     const p = KC_PROFILES[kcState.profileId] || KC_PROFILES.realism_30step;
-    const cid = kcState.channelId || "knightcore";
-    const epId = (kcState.draft && kcState.draft.episode_id) || "<episode_id>";
-    $("kcApprovePath").textContent = `${{activeGcsBucketPrefix()}}/channels/${{cid}}/episodes/${{epId}}/episode.json`;
-    const musicObj = kcState.music.find((m) => m.id === kcState.selectedMusicId);
-    const musicLbl = musicObj ? musicObj.name : (kcState.musicMode === "native_music_allowed" ? "Native Music" : "No External Bed");
-    const clipsN = (kcState.draft && Array.isArray(kcState.draft.clips)) ? kcState.draft.clips.length : kcState.clipCount;
-    const ar = normalizeAspectRatioJS((kcState.draft && kcState.draft.video_spec && kcState.draft.video_spec.aspect_ratio) || kcState.aspectRatio);
-    const arp = KC_ASPECT_PRESETS[ar];
-    const totalVisualRefs = (kcState.selectedSubjectIds || []).length + (kcState.selectedItemIds || []).length + (kcState.selectedSetIds || []).length + (kcState.selectedStyleIds || []).length;
-    const totalVoiceRefs = (kcState.selectedVoices || []).length;
-    const totalMixedRefs = totalVisualRefs + totalVoiceRefs;
-    const effStyle = getActiveEpisodeVisualStyleJS();
-    const styleLbl = effStyle.is_stylized ? ` · Style: ${{effStyle.label}}` : "";
-    let refsLbl = kcState.builderMode === "custom"
-      ? `Format: ${{ar}} (${{arp.width}}×${{arp.height}})`
-      : (totalVisualRefs > 9 ? `Refs: ${{totalVisualRefs}}/9 img (OVER LIMIT)` : `Refs: ${{totalVisualRefs}}/9 img`);
-    if (kcState.builderMode !== "custom" && totalVoiceRefs > 0) {{
-      refsLbl = totalMixedRefs > 12 || totalVoiceRefs > 3
-        ? `Refs: ${{totalVisualRefs}} img + ${{totalVoiceRefs}} voice (${{totalMixedRefs}}/12 OVER LIMIT)`
-        : `Refs: ${{totalVisualRefs}} img + ${{totalVoiceRefs}} voice (${{totalMixedRefs}}/12)`;
-    }}
-    const dialLbl = summarizeKcDraftDialogue().label;
-    const musModeLbl = kcState.musicMode === "native_music_allowed" ? "Native Music" : "External Bed";
-    let durSummary = `~${{(clipsN * 3.5).toFixed(1)}}s est.`;
-    if (kcState.draft && Array.isArray(kcState.draft.clips) && kcState.draft.clips.length) {{
-      const totalSec = kcState.draft.clips.reduce(
-        (acc, c) => acc + Number(c.duration_sec || kcDurationForFrames(c.num_frames)),
-        0
-      );
-      durSummary = `${{totalSec.toFixed(1)}}s`;
-    }}
-    const wmLbl = kcState.watermarkEnabled ? "Watermark: ON (3s CRT)" : "Watermark: OFF";
-    $("kcApproveMeta").textContent = `Profile: ${{p.summary}}${{styleLbl}} · ${{ar}} · ${{refsLbl}} · ${{clipsN}} clip(s) (${{durSummary}}) · ${{dialLbl}} · ${{musModeLbl}} (${{musicLbl}}) · ${{wmLbl}}`;
     const hasClips = Boolean(kcState.draft && Array.isArray(kcState.draft.clips) && kcState.draft.clips.length >= 1);
     const actionDisabled = !hasClips || kcState.compiling || kcState.colabLaunching;
-    $("kcPublishBtn").disabled = actionDisabled;
-    if ($("kcAddToBatchBtn")) {{
-      $("kcAddToBatchBtn").disabled = actionDisabled;
-    }}
+    const autorunActive = Boolean(kcState.colabStatus && kcState.colabStatus.active);
+    if ($("kcPublishBtn")) $("kcPublishBtn").disabled = actionDisabled;
     if ($("kcOpenColabTabBtn")) {{
       $("kcOpenColabTabBtn").disabled = actionDisabled;
       if (!kcState.colabLaunching) $("kcOpenColabTabBtn").textContent = `Publish & Open in Colab (${{p.shortLabel}}) ↗`;
     }}
     if ($("kcAutorunColabBtn")) {{
-      $("kcAutorunColabBtn").disabled = actionDisabled;
-      if (!kcState.colabLaunching) $("kcAutorunColabBtn").textContent = `Publish & Auto-Run (${{p.shortLabel}}) ▶`;
+      $("kcAutorunColabBtn").disabled = actionDisabled || autorunActive;
+      if (!kcState.colabLaunching) {{
+        $("kcAutorunColabBtn").textContent = autorunActive
+          ? "Auto-Run Active..."
+          : `Publish & Auto-Run (${{p.shortLabel}}) ▶`;
+      }}
     }}
   }}
 
@@ -11701,126 +11352,17 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   function renderKcColabRunner(status) {{
     const s = status && typeof status === "object" ? status : {{}};
     kcState.colabStatus = s;
-    const state = String(s.state || "idle").toLowerCase();
-    const badge = $("kcColabStateBadge");
-    const msgEl = $("kcColabStatusMessage");
-    const nbTag = $("kcColabNotebookTag");
-    const urlLink = $("kcColabUrlLink");
-    const driveLink = $("kcColabDriveLink");
-    const stopBtn = $("kcStopColabAutorunBtn");
-    const tailEl = $("kcColabOutputTail");
-
-    const activeProf = KC_PROFILES[kcState.profileId] || KC_PROFILES.realism_30step;
-    if (nbTag) {{
-      nbTag.textContent = s.notebook_name || activeProf.notebookName;
-    }}
-    if (badge) {{
-      const cellSuffix = s.cell_total > 0 && (state === "running" || state === "completed")
-        ? ` · CELL ${{s.cell_current || 0}}/${{s.cell_total}}`
-        : "";
-      badge.className = `colab-status-pill ${{state}}`;
-      badge.textContent = `${{state.replace(/_/g, " ").toUpperCase()}}${{cellSuffix}}`;
-    }}
-    if (msgEl) {{
-      const txt = s.error || s.message || "Ready. Click Open in Colab or Auto-Run on your draft or any episode below.";
-      msgEl.className = `colab-runner-msg ${{state === "failed" ? "err" : (state === "completed" || state === "opened" ? "ok" : "")}}`.trim();
-      msgEl.textContent = txt;
-    }}
-    const dlLink = $("kcColabDownloadLink");
-    if (dlLink) {{
-      if (s.download_url) {{
-        dlLink.href = s.download_url;
-        dlLink.style.display = "inline-flex";
-      }} else {{
-        dlLink.style.display = "none";
+    const st = String(s.state || "idle").toLowerCase();
+    const isActive = Boolean(s.active);
+    for (const stopId of ["kcStopColabAutorunBtn", "swapStopColabAutorunBtn"]) {{
+      const stopBtn = $(stopId);
+      if (stopBtn) {{
+        stopBtn.style.display = isActive ? "inline-flex" : "none";
+        stopBtn.disabled = st === "stopping";
       }}
     }}
-    if (urlLink) {{
-      if (s.colab_url) {{
-        urlLink.href = s.colab_url;
-        urlLink.style.display = "inline-flex";
-      }} else {{
-        urlLink.style.display = "none";
-      }}
-    }}
-    if (driveLink) {{
-      const folderUrl = s.episode_folder_link || s.gcs_console_url || "";
-      if (folderUrl) {{
-        driveLink.href = folderUrl;
-        driveLink.style.display = "inline-flex";
-      }} else {{
-        driveLink.style.display = "none";
-      }}
-    }}
-    if (stopBtn) {{
-      stopBtn.style.display = s.active ? "inline-flex" : "none";
-      stopBtn.disabled = state === "stopping";
-    }}
-    if (tailEl) {{
-      const out = String(s.output_tail || "").trim();
-      if (out) {{
-        tailEl.textContent = out;
-        tailEl.classList.add("show");
-        tailEl.scrollTop = tailEl.scrollHeight;
-      }} else {{
-        tailEl.textContent = "";
-        tailEl.classList.remove("show");
-      }}
-    }}
-    // Mirror live Colab runner state into Character Swap runner panel too
-    if ($("swapColabStateBadge")) {{
-      const cellSuffix = s.cell_total > 0 && (state === "running" || state === "completed")
-        ? ` · CELL ${{s.cell_current || 0}}/${{s.cell_total}}`
-        : "";
-      $("swapColabStateBadge").className = `colab-status-pill ${{state}}`;
-      $("swapColabStateBadge").textContent = `${{state.replace(/_/g, " ").toUpperCase()}}${{cellSuffix}}`;
-    }}
-    if ($("swapColabStatusMessage")) {{
-      const txt = s.error || s.message || "Ready. Bind <Video 1> + <Picture 1> and click Publish & Open in Colab or Auto-Run.";
-      $("swapColabStatusMessage").className = `colab-runner-msg ${{state === "failed" ? "err" : (state === "completed" || state === "opened" ? "ok" : "")}}`.trim();
-      $("swapColabStatusMessage").textContent = txt;
-    }}
-    if ($("swapColabDownloadLink")) {{
-      if (s.download_url) {{
-        $("swapColabDownloadLink").href = s.download_url;
-        $("swapColabDownloadLink").style.display = "inline-flex";
-      }} else {{
-        $("swapColabDownloadLink").style.display = "none";
-      }}
-    }}
-    if ($("swapColabUrlLink")) {{
-      const liveUrl = s.colab_url || swapState.channelColabUrl || "";
-      if (liveUrl) {{
-        $("swapColabUrlLink").href = liveUrl;
-        $("swapColabUrlLink").style.display = "inline-flex";
-      }} else {{
-        $("swapColabUrlLink").style.display = "none";
-      }}
-    }}
-    if ($("swapColabDriveLink")) {{
-      const jlink = s.job_folder_link || s.episode_folder_link || "";
-      if (jlink) {{
-        $("swapColabDriveLink").href = jlink;
-        $("swapColabDriveLink").style.display = "inline-flex";
-      }} else {{
-        $("swapColabDriveLink").style.display = "none";
-      }}
-    }}
-    if ($("swapStopColabAutorunBtn")) {{
-      $("swapStopColabAutorunBtn").style.display = s.active ? "inline-flex" : "none";
-      $("swapStopColabAutorunBtn").disabled = state === "stopping";
-    }}
-    if ($("swapColabOutputTail")) {{
-      const out = String(s.output_tail || "").trim();
-      if (out) {{
-        $("swapColabOutputTail").textContent = out;
-        $("swapColabOutputTail").classList.add("show");
-        $("swapColabOutputTail").scrollTop = $("swapColabOutputTail").scrollHeight;
-      }} else {{
-        $("swapColabOutputTail").textContent = "";
-        $("swapColabOutputTail").classList.remove("show");
-      }}
-    }}
+    updateKcApproveBar();
+    if (typeof updateSwapApproveBar === "function") updateSwapApproveBar();
   }}
 
   function stopKcColabPolling() {{
@@ -11841,14 +11383,13 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         if (st.active) {{
           kcState.colabPollTimer = setTimeout(pollKcColabStatus, 2500);
         }} else if (prevActive && st.state === "completed") {{
-          showAlert(st.message || "Colab render completed!", "success");
+          showAlert("Colab render completed.", "success", {{ autoHideMs: 6000 }});
           await loadKnightcoreChannel(kcState.channelId);
         }} else if (prevActive && st.state === "failed") {{
-          showAlert(st.error || st.message || "Colab Auto-Run failed.", "error");
+          showAlert(st.error || st.message || "Colab Auto-Run failed.", "error", {{ persistent: true }});
         }}
       }}
     }} catch (_e) {{
-      // Keep polling briefly if a transient request hiccup happened while active
       if (kcState.colabStatus && kcState.colabStatus.active) {{
         kcState.colabPollTimer = setTimeout(pollKcColabStatus, 4000);
       }}
@@ -11856,15 +11397,17 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   }}
 
   async function stopKcColabAutorun() {{
-    const btn = $("kcStopColabAutorunBtn");
-    if (btn) btn.disabled = true;
+    for (const stopId of ["kcStopColabAutorunBtn", "swapStopColabAutorunBtn"]) {{
+      const b = $(stopId);
+      if (b) b.disabled = true;
+    }}
     try {{
       const res = await apiFetch(chApi("/colab/stop"), {{ method: "POST" }});
       if (res && res.autorun) renderKcColabRunner(res.autorun);
-      showAlert("Stopping Colab Auto-Run session...", "info");
+      showAlert("Stopping Auto-Run...", "info", {{ autoHideMs: 4000 }});
       pollKcColabStatus();
     }} catch (err) {{
-      showAlert(err.message || "Failed to stop Colab Auto-Run.", "error");
+      showAlert(err.message || "Failed to stop Auto-Run.", "error", {{ persistent: true }});
     }}
   }}
 
@@ -11876,23 +11419,23 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const p = KC_PROFILES[kcState.profileId] || KC_PROFILES.realism_30step;
 
     if (fromDraft && !kcState.draft) {{
-      showAlert("Compile a draft episode before launching Google Colab.", "error");
+      showAlert("Compile a draft episode before launching Google Colab.", "error", {{ persistent: true }});
       return;
     }}
     if (!fromDraft && !epId) {{
-      showAlert("Missing episode ID for Colab launch.", "error");
+      showAlert("Missing episode ID for Colab launch.", "error", {{ persistent: true }});
       return;
     }}
 
-    // Open blank tab synchronously inside user click gesture so browser popup blockers never kill it
+    // Open blank tab synchronously inside user click gesture so browser popup blockers rarely interfere
     let preopenedTab = null;
     if (effMode === "open_tab") {{
       preopenedTab = window.open("about:blank", "_blank");
       if (preopenedTab && preopenedTab.document) {{
         try {{
-          preopenedTab.document.title = `Staging ${{p.notebookName}}...`;
+          preopenedTab.document.title = "Opening Google Colab...";
           preopenedTab.document.body.style.cssText = "margin:0;padding:36px;background:#090a0e;color:#e2e8f0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;";
-          preopenedTab.document.body.textContent = `Staging ${{p.notebookName}} (${{p.name}}) for ${{epId || "episode"}} via GCS...`;
+          preopenedTab.document.body.textContent = "Opening Google Colab...";
         }} catch (_e) {{}}
       }}
     }}
@@ -11902,21 +11445,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     updateKcApproveBar();
     if (btnEl) {{
       btnEl.disabled = true;
-      btnEl.textContent = effMode === "autorun" ? "Starting Auto-Run..." : "Staging Notebook...";
-    }}
-
-    const runPanel = $("kcColabRunPanel");
-    renderKcColabRunner({{
-      active: effMode === "autorun",
-      state: "launching",
-      notebook_name: p.notebookName,
-      episode_id: epId,
-      message: fromDraft
-        ? `Publishing episode.json to GCS and staging ${{p.notebookName}} (${{p.name}})...`
-        : `Staging ${{p.notebookName}} (${{p.name}}) for ${{epId}} via GCS...`,
-    }});
-    if (runPanel && typeof runPanel.scrollIntoView === "function") {{
-      runPanel.scrollIntoView({{ behavior: "smooth", block: "nearest" }});
+      btnEl.textContent = effMode === "autorun" ? "Starting..." : "Opening...";
     }}
 
     try {{
@@ -11946,30 +11475,25 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }});
 
       if (res && res.autorun) {{
-        const runnerPayload = Object.assign({{}}, res.autorun);
-        if (!runnerPayload.download_url && (res.download_url || (res.staged && res.staged.download_url))) {{
-          runnerPayload.download_url = res.download_url || res.staged.download_url;
-        }}
-        renderKcColabRunner(runnerPayload);
+        renderKcColabRunner(res.autorun);
       }}
 
       if (effMode === "open_tab") {{
         const colabUrl = (res && res.colab_url) || (res && res.staged && res.staged.colab_url) || "";
-        if (colabUrl) {{
-          if (preopenedTab && !preopenedTab.closed) {{
-            preopenedTab.location.href = colabUrl;
-          }} else {{
-            window.open(colabUrl, "_blank", "noopener,noreferrer");
-          }}
-        }} else if (preopenedTab && !preopenedTab.closed) {{
-          preopenedTab.close();
+        const opened = openColabTabWithFallback(colabUrl, preopenedTab);
+        if (opened) {{
+          showAlert("Opened in Colab", "success", {{ autoHideMs: 6000 }});
+        }} else if (colabUrl) {{
+          showAlert("Popup blocked — click Open Colab to continue.", "warn", {{
+            linkUrl: colabUrl,
+            linkLabel: "Open Colab ↗",
+            persistent: true,
+          }});
+        }} else {{
+          showAlert("Notebook staged for Colab.", "info", {{ autoHideMs: 6000 }});
         }}
-        showAlert(
-          `Synced ${{res.notebook_name || p.notebookName}} (${{p.name}}) for ${{res.episode_id || epId}} to Google Drive and opened in Colab!`,
-          "success"
-        );
       }} else {{
-        showAlert(`Started Colab Auto-Run with ${{res.notebook_name || p.notebookName}} (${{p.name}}) for ${{res.episode_id || epId}}.`, "success");
+        showAlert("Auto-Run started", "success", {{ autoHideMs: 6000 }});
         pollKcColabStatus();
       }}
 
@@ -11983,21 +11507,15 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       const errMsg = (err && err.message) ? err.message : "Failed to launch Google Colab run.";
       const errDetails = (err && err.payload && err.payload.details) || {{}};
       if (err && err.code === "DRIVE_AUTH_REQUIRED") {{
-        for (const btnId of ["kcConnectDriveColabBtn", "swapConnectDriveColabBtn", "batchConnectDriveColabBtn"]) {{
-          if ($(btnId)) $(btnId).style.display = "inline-flex";
-        }}
+        if ($("connectDriveColabBtn")) $("connectDriveColabBtn").style.display = "inline-flex";
+        showAlert("Connect Google Drive to open notebooks in Colab.", "warn", {{
+          actionLabel: "Connect Google Drive",
+          onAction: () => beginGoogleSignIn(false),
+          persistent: true,
+        }});
+      }} else {{
+        showAlert(errMsg, "error", {{ persistent: true }});
       }}
-      renderKcColabRunner({{
-        active: false,
-        state: "failed",
-        notebook_name: errDetails.notebook_name || p.notebookName,
-        episode_id: errDetails.episode_id || epId,
-        download_url: errDetails.download_url || "",
-        episode_folder_link: errDetails.episode_folder_link || "",
-        error: errMsg,
-        message: `Launch failed: ${{errMsg}}`,
-      }});
-      showAlert(errMsg, "error");
       if (fromDraft && errDetails.published) {{
         await loadKnightcoreChannel(kcState.channelId);
       }}
@@ -12331,32 +11849,308 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     return wrap;
   }}
 
+  function isRawEpisodeSlugJS(raw) {{
+    return /^ep_\\d{{8,14}}(?:_[a-z0-9]+)*$/i.test(String(raw || "").trim());
+  }}
+
+  function formatEpisodeHumanTitle(ep) {{
+    const rawTitle = String((ep && (ep.title || (ep.video_meta && ep.video_meta.title))) || "").trim();
+    if (rawTitle && !isRawEpisodeSlugJS(rawTitle)) return rawTitle;
+    const rawDesc = String((ep && (ep.description || (ep.video_meta && ep.video_meta.description))) || "").trim();
+    if (rawDesc) {{
+      const firstLine = rawDesc.split(/\\r?\\n/).map((s) => s.trim()).find(Boolean) || "";
+      const cleaned = firstLine.replace(/\\s+/g, " ").trim();
+      if (cleaned && !isRawEpisodeSlugJS(cleaned)) {{
+        if (cleaned.length <= 72) return cleaned;
+        const cut = cleaned.slice(0, 71).replace(/\\s+\\S*$/, "").trim() || cleaned.slice(0, 71).trim();
+        return `${{cut}}…`;
+      }}
+    }}
+    const ts = (ep && (ep.created_at || (ep.video_meta && ep.video_meta.created_at) || ep.modified_time)) || "";
+    const d = fmtDate(ts);
+    if (d) return `Untitled — ${{d}}`;
+    return "Untitled";
+  }}
+
+  function formatEpisodeCreatorLine(ep) {{
+    const c = String((ep && (ep.creator || (ep.video_meta && ep.video_meta.creator))) || "").trim();
+    return c || "Anonymous";
+  }}
+
+  function buildEpisodeThumbPlaceholder(isPending) {{
+    const ph = document.createElement("div");
+    ph.className = isPending ? "ep-thumb-placeholder is-pending" : "ep-thumb-placeholder";
+    if (isPending) {{
+      ph.textContent = "Pending";
+    }} else {{
+      ph.innerHTML = `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"></rect><polygon points="10 9 15 12 10 15 10 9" fill="currentColor"></polygon></svg>`;
+    }}
+    return ph;
+  }}
+
+  const epHoverPreview = {{
+    intentTimer: null,
+    pendingBox: null,
+    activeBox: null,
+    activeVideo: null,
+    HOVER_INTENT_MS: 150,
+
+    schedule(boxEl, previewUrl) {{
+      if (!boxEl || !previewUrl || !kcState.episodesOpen) return;
+      if (this.activeBox === boxEl && this.activeVideo) return;
+      if (this.intentTimer) {{
+        clearTimeout(this.intentTimer);
+        this.intentTimer = null;
+      }}
+      if (this.activeBox && this.activeBox !== boxEl) {{
+        this.stop();
+      }}
+      this.pendingBox = boxEl;
+      this.intentTimer = setTimeout(() => {{
+        this.intentTimer = null;
+        this._mount(boxEl, previewUrl);
+      }}, this.HOVER_INTENT_MS);
+    }},
+
+    _mount(boxEl, previewUrl) {{
+      if (!kcState.episodesOpen || !boxEl || !boxEl.isConnected || this.pendingBox !== boxEl) {{
+        return;
+      }}
+      this.stop();
+      const vid = document.createElement("video");
+      vid.className = "ep-thumb-video";
+      vid.muted = true;
+      vid.defaultMuted = true;
+      vid.loop = true;
+      vid.playsInline = true;
+      vid.autoplay = true;
+      vid.preload = "auto";
+      vid.setAttribute("muted", "");
+      vid.setAttribute("playsinline", "");
+      vid.setAttribute("aria-hidden", "true");
+      vid.onerror = () => {{
+        if (this.activeVideo === vid) this.stop();
+      }};
+      const markPlaying = () => {{
+        if (this.activeBox === boxEl && this.activeVideo === vid) {{
+          boxEl.classList.add("is-playing");
+        }}
+      }};
+      vid.onplaying = markPlaying;
+      vid.oncanplay = markPlaying;
+      vid.src = previewUrl;
+      boxEl.appendChild(vid);
+      this.activeBox = boxEl;
+      this.activeVideo = vid;
+      try {{
+        const playPromise = vid.play();
+        if (playPromise && typeof playPromise.catch === "function") {{
+          playPromise.catch(() => {{}});
+        }}
+      }} catch (_e) {{}}
+    }},
+
+    cancel(boxEl) {{
+      if (this.pendingBox === boxEl) {{
+        if (this.intentTimer) {{
+          clearTimeout(this.intentTimer);
+          this.intentTimer = null;
+        }}
+        this.pendingBox = null;
+      }}
+      if (this.activeBox === boxEl) {{
+        this.stop();
+      }}
+    }},
+
+    stop() {{
+      if (this.intentTimer) {{
+        clearTimeout(this.intentTimer);
+        this.intentTimer = null;
+      }}
+      this.pendingBox = null;
+      if (this.activeVideo) {{
+        const v = this.activeVideo;
+        this.activeVideo = null;
+        v.onerror = null;
+        v.onplaying = null;
+        v.oncanplay = null;
+        try {{ v.pause(); }} catch (_e) {{}}
+        try {{ v.removeAttribute("src"); }} catch (_e) {{}}
+        try {{ v.load(); }} catch (_e) {{}}
+        try {{ v.remove(); }} catch (_e) {{}}
+      }}
+      if (this.activeBox) {{
+        this.activeBox.classList.remove("is-playing");
+        this.activeBox = null;
+      }}
+    }},
+  }};
+
+  function setKcEpisodesAccordionOpen(open) {{
+    kcState.episodesOpen = Boolean(open);
+    const btn = $("kcEpisodesToggleBtn");
+    const body = $("kcEpisodesBody");
+    const chev = $("kcEpisodesChevron");
+    if (btn) btn.setAttribute("aria-expanded", kcState.episodesOpen ? "true" : "false");
+    if (chev) chev.textContent = kcState.episodesOpen ? "▾" : "▸";
+    if (body) body.hidden = !kcState.episodesOpen;
+    if (!kcState.episodesOpen) {{
+      epHoverPreview.stop();
+      const list = $("kcEpisodesList");
+      if (list) list.textContent = "";
+    }} else {{
+      renderKcEpisodes();
+    }}
+  }}
+
+  function setSwapJobsAccordionOpen(open) {{
+    swapState.jobsOpen = Boolean(open);
+    const btn = $("swapJobsToggleBtn");
+    const body = $("swapJobsBody");
+    const chev = $("swapJobsChevron");
+    if (btn) btn.setAttribute("aria-expanded", swapState.jobsOpen ? "true" : "false");
+    if (chev) chev.textContent = swapState.jobsOpen ? "▾" : "▸";
+    if (body) body.hidden = !swapState.jobsOpen;
+    if (!swapState.jobsOpen) {{
+      const list = $("swapJobsList");
+      if (list) {{
+        list.querySelectorAll("video").forEach((v) => {{
+          try {{ v.pause(); }} catch (_e) {{}}
+          try {{ v.removeAttribute("src"); }} catch (_e) {{}}
+          try {{ v.load(); }} catch (_e) {{}}
+        }});
+        list.textContent = "";
+      }}
+    }} else {{
+      renderSwapJobs();
+    }}
+  }}
+
+  async function refreshSwapJobsOnly() {{
+    const btn = $("swapRefreshJobsBtn");
+    if (btn) btn.disabled = true;
+    try {{
+      const res = await apiFetch(chApi("/swap/jobs"));
+      swapState.jobs = Array.isArray(res && res.swap_jobs) ? res.swap_jobs : [];
+      renderSwapJobs();
+    }} catch (err) {{
+      showAlert(err.message || "Failed to refresh swap jobs.", "error");
+    }} finally {{
+      if (btn) btn.disabled = false;
+    }}
+  }}
+
   function renderKcEpisodes() {{
     const el = $("kcEpisodesList");
+    const countBadge = $("kcEpisodesCountBadge");
+    const episodes = Array.isArray(kcState.episodes) ? kcState.episodes : [];
+    if (countBadge) countBadge.textContent = `(${{episodes.length}})`;
+    epHoverPreview.stop();
+    if (!el) return;
+    if (!kcState.episodesOpen) {{
+      el.textContent = "";
+      return;
+    }}
     const cid = kcState.channelId || "knightcore";
     const p = KC_PROFILES[kcState.profileId] || KC_PROFILES.realism_30step;
-    if (!kcState.episodes.length) {{
-      el.textContent = `No published ${{cid}} episodes in GCS yet.`;
+    if (!episodes.length) {{
+      el.textContent = "";
+      const empty = document.createElement("div");
+      empty.className = "ep-empty-msg";
+      empty.textContent = "No episodes yet.";
+      el.appendChild(empty);
       return;
     }}
     el.textContent = "";
-    for (const ep of kcState.episodes.slice(0, 12)) {{
+    for (const ep of episodes.slice(0, 50)) {{
       const wrap = document.createElement("div");
       wrap.className = "ep-card-wrap";
+      wrap.dataset.episodeId = ep.episode_id || "";
 
       const row = document.createElement("div");
       row.className = "ep-row";
 
-      const info = document.createElement("span");
-      const strong = document.createElement("strong");
-      strong.textContent = ep.episode_id || "episode";
-      info.appendChild(strong);
-      const clipsCount = ep.rendered_clip_count || 0;
-      const masterLbl = ep.has_master ? "READY" : "pending";
-      const arSuffix = ep.aspect_ratio ? ` · ${{ep.aspect_ratio}}` : "";
-      const webSuffix = ep.has_web_video ? " · Web MP4 OK" : "";
-      info.appendChild(document.createTextNode(` · clips: ${{clipsCount}} · master: ${{masterLbl}}${{arSuffix}}${{webSuffix}}`));
-      row.appendChild(info);
+      const previewUrl = ep.preview_video_url || ep.web_video_url || ep.watermarked_media_url || ep.master_media_url || "";
+      const isRendered = Boolean(ep.is_rendered || previewUrl || ep.has_web_video || ep.has_master);
+      const humanTitle = formatEpisodeHumanTitle(ep);
+      const creatorLine = formatEpisodeCreatorLine(ep);
+
+      const mainGroup = document.createElement("div");
+      mainGroup.className = "ep-row-main";
+
+      const thumbBox = document.createElement("div");
+      thumbBox.className = "ep-thumb-box";
+      thumbBox.dataset.episodeId = ep.episode_id || "";
+      thumbBox.dataset.rendered = isRendered ? "true" : "false";
+
+      let thumbImg = null;
+      if (isRendered && ep.poster_url) {{
+        thumbImg = document.createElement("img");
+        thumbImg.className = "ep-thumb-img";
+        thumbImg.src = ep.poster_url;
+        thumbImg.alt = humanTitle;
+        thumbImg.loading = "lazy";
+        thumbImg.decoding = "async";
+        thumbImg.onerror = () => {{
+          if (thumbImg && thumbImg.parentNode === thumbBox) {{
+            thumbImg.remove();
+            if (!thumbBox.querySelector(".ep-thumb-placeholder")) {{
+              thumbBox.insertBefore(buildEpisodeThumbPlaceholder(false), thumbBox.firstChild);
+            }}
+          }}
+        }};
+        thumbBox.appendChild(thumbImg);
+        const cue = document.createElement("span");
+        cue.className = "ep-thumb-play-cue";
+        cue.setAttribute("aria-hidden", "true");
+        cue.textContent = "▶";
+        thumbBox.appendChild(cue);
+      }} else if (isRendered) {{
+        thumbBox.appendChild(buildEpisodeThumbPlaceholder(false));
+        const cue = document.createElement("span");
+        cue.className = "ep-thumb-play-cue";
+        cue.setAttribute("aria-hidden", "true");
+        cue.textContent = "▶";
+        thumbBox.appendChild(cue);
+      }} else {{
+        thumbBox.appendChild(buildEpisodeThumbPlaceholder(true));
+      }}
+
+      if (isRendered && previewUrl) {{
+        thumbBox.classList.add("has-preview");
+        thumbBox.title = "Hover to preview video";
+        thumbBox.addEventListener("pointerenter", () => epHoverPreview.schedule(thumbBox, previewUrl));
+        thumbBox.addEventListener("mouseenter", () => epHoverPreview.schedule(thumbBox, previewUrl));
+        thumbBox.addEventListener("pointerleave", () => epHoverPreview.cancel(thumbBox));
+        thumbBox.addEventListener("mouseleave", () => epHoverPreview.cancel(thumbBox));
+      }}
+
+      const info = document.createElement("div");
+      info.className = "ep-info";
+
+      const titleEl = document.createElement("div");
+      titleEl.className = "ep-title";
+      titleEl.textContent = humanTitle;
+
+      const subline = document.createElement("div");
+      subline.className = "ep-subline";
+      const creatorEl = document.createElement("span");
+      creatorEl.className = "ep-creator";
+      creatorEl.textContent = creatorLine;
+      subline.appendChild(creatorEl);
+      if (!isRendered) {{
+        const pendPill = document.createElement("span");
+        pendPill.className = "ep-pending-pill";
+        pendPill.textContent = "Pending Render";
+        subline.appendChild(pendPill);
+      }}
+
+      info.appendChild(titleEl);
+      info.appendChild(subline);
+      mainGroup.appendChild(thumbBox);
+      mainGroup.appendChild(info);
+      row.appendChild(mainGroup);
 
       const actions = document.createElement("div");
       actions.className = "ep-row-actions";
@@ -12364,8 +12158,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       const openColabBtn = document.createElement("button");
       openColabBtn.type = "button";
       openColabBtn.className = "btn-xs btn-colab";
-      openColabBtn.textContent = `Open in Colab (${{p.name}}) ↗`;
-      openColabBtn.title = `Stage ${{p.notebookName}} for ${{ep.episode_id}} and open in a new Colab tab`;
+      openColabBtn.textContent = `Open in Colab (${{p.shortLabel}}) ↗`;
+      openColabBtn.title = `Open in Colab (${{p.name}})`;
       openColabBtn.addEventListener("click", () => {{
         launchKcColabRun("open_tab", {{ episodeId: ep.episode_id, fromDraft: false, buttonEl: openColabBtn }});
       }});
@@ -12375,21 +12169,11 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       autoRunBtn.type = "button";
       autoRunBtn.className = "btn-xs btn-autorun";
       autoRunBtn.textContent = "Auto-Run ▶";
-      autoRunBtn.title = `Launch automated Colab run for ${{ep.episode_id}} with ${{p.notebookName}}`;
+      autoRunBtn.title = `Launch automated Colab run with ${{p.name}}`;
       autoRunBtn.addEventListener("click", () => {{
         launchKcColabRun("autorun", {{ episodeId: ep.episode_id, fromDraft: false, buttonEl: autoRunBtn }});
       }});
       actions.appendChild(autoRunBtn);
-
-      const qEpBtn = document.createElement("button");
-      qEpBtn.type = "button";
-      qEpBtn.className = "btn-xs btn-batch-queue";
-      qEpBtn.textContent = "+ Queue";
-      qEpBtn.title = `Add published episode ${{ep.episode_id}} to FIFO Batch Queue`;
-      qEpBtn.addEventListener("click", () => {{
-        enqueueKcEpisodeToBatch({{ episodeId: ep.episode_id, fromDraft: false, buttonEl: qEpBtn }});
-      }});
-      actions.appendChild(qEpBtn);
 
       if (ep.notebook_download_url) {{
         const dlA = document.createElement("a");
@@ -12406,7 +12190,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         wmBtn.type = "button";
         wmBtn.className = "btn-xs";
         wmBtn.textContent = ep.has_watermarked_master ? "Re-Watermark 3s" : "Watermark 3s";
-        wmBtn.title = `Apply 3s PLATODOOM CRT watermark on demand to ${{ep.master_name || "master MP4"}} (saves non-destructive _watermarked.mp4 in GCS)`;
+        wmBtn.title = `Apply 3s PLATODOOM CRT watermark on demand`;
         wmBtn.addEventListener("click", () => {{
           triggerQuickOnDemandWatermark({{
             file_id: ep.master_file_id || ep.master_object_path,
@@ -12462,6 +12246,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             ep.creator = patch.creator;
             ep.title = patch.title;
             ep.description = patch.description;
+            const updatedTitle = formatEpisodeHumanTitle(ep);
+            titleEl.textContent = updatedTitle;
+            creatorEl.textContent = formatEpisodeCreatorLine(ep);
+            if (thumbImg) thumbImg.alt = updatedTitle;
           }},
         }}));
       }}
@@ -12908,9 +12696,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const warnBanner = $("kcColabWallClockWarn");
     if (!draft || !Array.isArray(draft.clips) || !draft.clips.length) {{
       if (warnBanner) warnBanner.style.display = "none";
-      $("kcDraftEpisodeId").textContent = "No draft compiled yet";
-      $("kcDraftHealthBadge").className = "meta-chip accent-blue";
-      $("kcDraftHealthBadge").textContent = "6-Section Ref2VA · 100% Bijection · 0 Ghost Refs";
+      if ($("kcDraftEpisodeId")) $("kcDraftEpisodeId").textContent = "No draft compiled yet";
       list.innerHTML = `<div class="empty-state"><h3>Compile or Author a 1&ndash;24 Clip Ref2VA Episode</h3><p>Use <strong>Custom Clip Builder</strong> to author 1&ndash;24 independent clips directly, or <strong>Seed Bank Montage</strong> to generate a multi-clip montage from GCS <code>refs/</code>.</p></div>`;
       updateKcApproveBar();
       return;
@@ -12952,11 +12738,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       totalSec += cd;
       if (!checkRef2vaTechnicalGuards(c).allOk) allClipsHealthy = false;
     }});
-    $("kcDraftEpisodeId").textContent = draft.episode_id || "draft";
-    $("kcDraftHealthBadge").className = allClipsHealthy ? "meta-chip accent-green" : "meta-chip accent-amber";
-    $("kcDraftHealthBadge").textContent = allClipsHealthy
-      ? `6 Headers OK · 100% Bijection · 0 Ghost Refs · ${{totalSec.toFixed(1)}}s`
-      : `Review Ref2VA Technical Guards · ${{draft.clip_count}} clips (${{totalSec.toFixed(1)}}s)`;
+    if ($("kcDraftEpisodeId")) $("kcDraftEpisodeId").textContent = draft.episode_id || "draft";
 
     if (premStrip && draft.premise) {{
       const lbl = document.createElement("strong");
@@ -13478,10 +13260,15 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
   async function loadKnightcoreChannel(targetChannelId = null, opts = {{}}) {{
     const prevLoaded = Boolean(kcState.loaded);
+    const prevChannelId = kcState.channelId;
     const prevStyleChannelId = kcState.visualStyleChannelId;
     const cid = targetChannelId || kcState.channelId || "knightcore";
     kcState.channelId = cid;
-    const isChannelChange = !prevLoaded || Boolean(opts.clearDraft) || (prevStyleChannelId && prevStyleChannelId !== cid);
+    const isChannelChange = !prevLoaded || Boolean(opts.clearDraft) || (prevChannelId !== cid) || (prevStyleChannelId && prevStyleChannelId !== cid);
+    if (isChannelChange) {{
+      setKcEpisodesAccordionOpen(false);
+      setSwapJobsAccordionOpen(false);
+    }}
     if (opts.clearDraft) {{
       kcState.draft = null;
       kcState.activeSeedId = null;
@@ -13564,7 +13351,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }}
 
       kcState.aestheticVibe = manifest.aesthetic_vibe || (manifest.style_bible && manifest.style_bible.aesthetic_vibe) || prefs.aesthetic_vibe || "";
-      kcState.styleBibleVersion = (manifest.style_bible && manifest.style_bible.version) || "5.0.0-aesthetic-profile";
       kcState.dialogueMode = manifest.dialogue_mode || prefs.dialogue_mode || "non_verbal_only";
       if (isChannelChange || !kcState.customClip.dialogueTouched) {{
         kcState.customClip.dialogueMode = kcState.dialogueMode;
@@ -14063,12 +13849,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     kcState.compiling = true;
     updateKcComposerButtons();
     const tel = $("kcCompilerTelemetry");
-    tel.className = "compiler-telemetry";
-    const voiceSummary = selectedVoiceCount > 0 ? `, ${{selectedVoiceCount}} voice(s)` : "";
-    const styleSummary = styles.length > 0 ? `, ${{styles.length}} style ref(s)` : "";
-    tel.innerHTML = kcState.level2Enabled
-      ? `<div><strong>Compiling ${{kcState.clipCount}} Ref2VA clips via ${{kcState.backend}}</strong> &middot; channel: ${{kcState.channelId}} &middot; ${{subjects.length}} cast, ${{items.length}} asset(s), ${{sets.length}} set(s)${{styleSummary}}${{voiceSummary}}...</div>`
-      : `<div><strong>Building ${{kcState.clipCount}} verbatim 6-section Ref2VA clip cards...</strong></div>`;
+    if (tel) {{
+      tel.className = "compiler-telemetry";
+      tel.textContent = "";
+    }}
     try {{
       const curProf = KC_PROFILES[kcState.profileId] || KC_PROFILES.realism_30step;
       const res = await apiFetch(chApi("/compile"), {{
@@ -14109,47 +13893,39 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       kcState.attachingVoiceClipIndex = null;
       syncVisualStyleAndAutoProfileUI({{ skipRailRender: true }});
       renderKcDraft();
-      const ct = (res.draft && res.draft.compiler_telemetry) || {{}};
-      tel.textContent = "";
-      if (!ct.level2_enabled) {{
-        tel.className = "compiler-telemetry verbatim";
-        const d = document.createElement("div");
-        d.innerHTML = `<strong>Verbatim Mode (Prompt-Refiner OFF)</strong> &middot; 0 LLM calls &middot; ${{Number(ct.latency_ms || 0).toFixed(1)}} ms`;
-        tel.appendChild(d);
-      }} else {{
+      if (tel) {{
         tel.className = "compiler-telemetry";
-        const d = document.createElement("div");
-        const b = document.createElement("strong");
-        b.textContent = `Compiled via ${{ct.backend || kcState.backend}}`;
-        d.appendChild(b);
-        d.appendChild(document.createTextNode(` · ${{(Number(ct.latency_ms || 0) / 1000).toFixed(1)}}s · Local Headless agy (0 word/shot caps)`));
-        tel.appendChild(d);
+        tel.textContent = "";
       }}
       if (res.published_episode && res.published_episode.ok) {{
         showAlert(`Auto-Pilot published ${{res.published_episode.gcs_uri || res.published_episode.object_path || res.published_episode.drive_rel_path}} to GCS!`, "success");
         await loadKnightcoreChannel(kcState.channelId);
       }}
     }} catch (err) {{
-      tel.className = "compiler-telemetry error";
-      tel.textContent = "";
-      const errDiv = document.createElement("div");
-      const errCode = document.createElement("strong");
-      errCode.textContent = `${{err.code || "COMPILE_ERROR"}}: `;
-      errDiv.appendChild(errCode);
-      errDiv.appendChild(document.createTextNode(err.message || "Compilation failed."));
-      tel.appendChild(errDiv);
-      const offerVerbatim = err.code === "AGY_UNAVAILABLE" || err.code === "AGY_TIMEOUT";
-      if (offerVerbatim) {{
-        const qv = document.createElement("button");
-        qv.id = "kcQuickVerbatimBtn";
-        qv.type = "button";
-        qv.className = "btn-xs";
-        qv.textContent = "Switch to Verbatim";
-        qv.addEventListener("click", () => {{
-          kcState.level2Enabled = false;
-          updateKcComposerButtons();
-        }});
-        tel.appendChild(qv);
+      if (tel) {{
+        tel.className = "compiler-telemetry error";
+        tel.textContent = "";
+        const errDiv = document.createElement("div");
+        const errCode = document.createElement("strong");
+        errCode.textContent = `${{err.code || "COMPILE_ERROR"}}: `;
+        errDiv.appendChild(errCode);
+        errDiv.appendChild(document.createTextNode(err.message || "Compilation failed."));
+        tel.appendChild(errDiv);
+        const offerVerbatim = err.code === "AGY_UNAVAILABLE" || err.code === "AGY_TIMEOUT";
+        if (offerVerbatim) {{
+          const qv = document.createElement("button");
+          qv.id = "kcQuickVerbatimBtn";
+          qv.type = "button";
+          qv.className = "btn-xs";
+          qv.textContent = "Switch to Verbatim";
+          qv.addEventListener("click", () => {{
+            kcState.level2Enabled = false;
+            updateKcComposerButtons();
+            tel.className = "compiler-telemetry";
+            tel.textContent = "";
+          }});
+          tel.appendChild(qv);
+        }}
       }}
       showAlert(err.message, "error");
     }} finally {{
@@ -14410,8 +14186,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }}
     const k = Math.max(1, Math.min(kcState.targetKnightCount, pool.length, 9));
     kcState.selectedSubjectIds = pool.slice(0, k).map((p) => p.id);
-    const dt = Math.max(0.1, performance.now() - t0).toFixed(1);
-    $("kcKnightRandMetric").textContent = `${{dt}} ms · 0 tok`;
     renderKcCast();
     renderKcSets();
     renderKcVoices();
@@ -14419,7 +14193,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   }});
 
   $("kcRandomizeSetBtn").addEventListener("click", () => {{
-    const t0 = performance.now();
     const exclSet = new Set(kcState.excludedSetIds);
     const eligible = kcState.sets.filter((s) => !exclSet.has(s.id));
     if (!eligible.length) {{
@@ -14429,8 +14202,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       const pick = eligible[Math.floor(Math.random() * eligible.length)];
       kcState.selectedSetIds = [pick.id];
     }}
-    const dt = Math.max(0.1, performance.now() - t0).toFixed(1);
-    $("kcSetRandMetric").textContent = `${{dt}} ms · 0 tok`;
     renderKcSets();
     updateKcApproveBar();
   }});
@@ -14443,7 +14214,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   }});
 
   $("kcRandomSeedBtn").addEventListener("click", () => {{
-    const t0 = performance.now();
     const enabled = (kcState.seedBank || []).filter((s) => s.enabled !== false && String(s.text || "").trim());
     if (!enabled.length) {{
       $("kcEmptySeedBankWarn").classList.add("show");
@@ -14458,8 +14228,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     kcState.activeSeedId = pick.id;
     kcState.lastRandomSeedId = pick.id;
     $("kcPremiseInput").value = pick.text;
-    const dt = Math.max(0.1, performance.now() - t0).toFixed(1);
-    $("kcSeedRandMetric").textContent = `${{dt}} ms · 0 tok`;
     renderKcSeeds();
     renderKcAssets();
     apiFetch(chApi("/settings"), {{
@@ -14717,8 +14485,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     kcState.level2Enabled = false;
     updateKcComposerButtons();
     const tel = $("kcCompilerTelemetry");
-    tel.className = "compiler-telemetry verbatim";
-    tel.innerHTML = `<div><strong>Verbatim Mode (Prompt-Refiner OFF)</strong> &middot; 0 LLM calls &middot; Direct 6-section Ref2VA clip authoring</div>`;
+    if (tel) {{
+      tel.className = "compiler-telemetry";
+      tel.textContent = "";
+    }}
   }});
   $("kcBackendSelect").addEventListener("change", async () => {{
     kcState.backend = $("kcBackendSelect").value;
@@ -14764,11 +14534,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   if ($("swapWatermarkCheck")) {{
     $("swapWatermarkCheck").addEventListener("change", async () => {{
       swapState.watermarkEnabled = Boolean($("swapWatermarkCheck").checked);
-      if ($("swapWatermarkHint")) {{
-        $("swapWatermarkHint").textContent = swapState.watermarkEnabled
-          ? "ON · Applied automatically on Full Swap export"
-          : "OFF · Raw swapped MP4 exported without watermark";
-      }}
       updateSwapApproveBar();
       try {{
         await apiFetch(chApi("/settings"), {{
@@ -15574,11 +15339,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const isTrueReplace = swapState.swapStyle !== "meld";
     if ($("swapStyleTrueBtn")) $("swapStyleTrueBtn").classList.toggle("active-green", isTrueReplace);
     if ($("swapStyleMeldBtn")) $("swapStyleMeldBtn").classList.toggle("active-blue", !isTrueReplace);
-    if ($("swapPromptSubTag")) {{
-      $("swapPromptSubTag").textContent = isTrueReplace
-        ? "True Replace (Direct 1–2 Sentences · ref_image_size=max) · Zero r34l1sm"
-        : "Meld (Akatz 6-Section [video editing + reference generation] · ref_image_size=match) · Zero r34l1sm";
-    }}
     if ($("swapRefinerOnBtn")) $("swapRefinerOnBtn").classList.toggle("active-blue", isRefiner);
     if ($("swapRefinerOffBtn")) $("swapRefinerOffBtn").classList.toggle("active", !isRefiner);
     if ($("swapBackendSelect")) $("swapBackendSelect").disabled = !isRefiner;
@@ -15587,7 +15347,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       $("swapCompileBtn").textContent = swapState.compiling
         ? "Compiling..."
         : (!isRefiner
-          ? "Apply Verbatim Prompt (< 10 ms)"
+          ? "Apply Verbatim Prompt"
           : (isTrueReplace ? "Compile Swap Prompt (True Replace)" : "Compile 6-Section Prompt (Meld)"));
     }}
     if (typeof renderSwapCharGrid === "function") renderSwapCharGrid();
@@ -15649,9 +15409,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const tel = $("swapCompilerTelemetry");
     if (tel) {{
       tel.className = "compiler-telemetry";
-      tel.textContent = swapState.promptMode === "verbatim"
-        ? "Validating verbatim prompt..."
-        : `Refining ${{isTrueReplace ? "True Replace" : "Meld (6-Section)"}} prompt via ${{swapState.backend}}...`;
+      tel.textContent = "";
     }}
     try {{
       const res = await apiFetch(chApi("/swap/compile"), {{
@@ -15674,16 +15432,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       updateSwapPromptGuardChips();
       updateSwapApproveBar();
       if (tel) {{
-        const ms = Number(res.latency_ms || 0);
-        const latTxt = ms < 1000 ? `${{ms.toFixed(1)}} ms` : `${{(ms / 1000).toFixed(2)}}s`;
-        const effStyle = (res.swap_style || swapState.swapStyle) === "meld" ? "meld" : "true_replace";
-        const effRefSize = res.ref_image_size || (effStyle === "meld" ? "match" : "max");
-        tel.className = swapState.promptMode === "verbatim" ? "compiler-telemetry verbatim" : "compiler-telemetry";
-        tel.textContent = swapState.promptMode === "verbatim"
-          ? `Verbatim Mode · ${{effStyle === "true_replace" ? "True Replace" : "Meld"}} (ref_image_size=${{effRefSize}}) · ${{latTxt}} · 0 LLM calls`
-          : (effStyle === "true_replace"
-            ? `Compiled True Replace prompt (ref_image_size=${{effRefSize}}) via ${{res.backend || swapState.backend}} in ${{latTxt}}`
-            : `Compiled 6-section Meld prompt (ref_image_size=${{effRefSize}}) via ${{res.backend || swapState.backend}} in ${{latTxt}}`);
+        tel.className = "compiler-telemetry";
+        tel.textContent = "";
       }}
     }} catch (err) {{
       if (tel) {{
@@ -15713,40 +15463,33 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   function updateSwapApproveBar() {{
     const vid = getSelectedSwapVideo();
     const chr = getSelectedSwapCharacter();
-    const cid = kcState.channelId || "character-swap";
     const p = SWAP_PROFILES[swapState.profileId] || SWAP_PROFILES.swap_turbo_8step;
     const isMaskOnly = Boolean(swapState.maskPreviewOnly);
-    const isTrueReplace = swapState.swapStyle !== "meld";
+    const autorunActive = Boolean(kcState.colabStatus && kcState.colabStatus.active);
     if ($("swapExecModeBadge")) {{
       $("swapExecModeBadge").className = isMaskOnly ? "meta-chip accent-blue" : "meta-chip accent-green";
-      $("swapExecModeBadge").textContent = isMaskOnly ? "Mask Preview Only (Skips 44 GB Diffusion)" : "Full Character Swap (Hands-Free)";
-    }}
-    if ($("swapApprovePath")) {{
-      $("swapApprovePath").textContent = `${{activeGcsBucketPrefix()}}/channels/${{cid}}/jobs/${{swapState.lastJobId || "<new_job_id>"}}/swap_job.json`;
+      $("swapExecModeBadge").textContent = isMaskOnly ? "Mask Preview Only" : "Full Character Swap";
     }}
     const ready = Boolean(vid && chr) && !swapState.launching;
-    if ($("swapApproveMeta")) {{
-      if (!vid || !chr) {{
-        $("swapApproveMeta").textContent = `Missing required input: ${{!vid ? "<Video 1>" : ""}}${{(!vid && !chr) ? " and " : ""}}${{!chr ? "<Picture 1>" : ""}}. Bind 1 video + 1 character above.`;
-      }} else {{
-        const modeLbl = isMaskOnly ? "Mask Preview Only (SAM 3.1)" : p.shortLabel;
-        const styleLbl = isTrueReplace ? "True Replace (ref=max)" : "Meld (ref=match)";
-        const wmLbl = isMaskOnly ? "Watermark: skipped (mask preview)" : (swapState.watermarkEnabled ? "Watermark: ON (3s CRT)" : "Watermark: OFF");
-        $("swapApproveMeta").textContent = `${{modeLbl}} · ${{styleLbl}} · <Video 1>: ${{vid.name}} + <Picture 1>: ${{chr.name}} · SAM: "${{swapState.samTarget}}" (${{swapState.samSelectionRule}}, +${{swapState.samExpansionPx}}px) · ${{swapState.resolutionCap}} · ${{wmLbl}}`;
-      }}
+    const missingTip = !vid || !chr ? "Select 1 source video and 1 character above" : "";
+    if ($("swapPublishBtn")) {{
+      $("swapPublishBtn").disabled = !ready;
+      $("swapPublishBtn").title = missingTip;
     }}
-    if ($("swapPublishBtn")) $("swapPublishBtn").disabled = !ready;
-    if ($("swapAddToBatchBtn")) $("swapAddToBatchBtn").disabled = !ready;
     if ($("swapOpenColabBtn")) {{
       $("swapOpenColabBtn").disabled = !ready;
+      $("swapOpenColabBtn").title = missingTip;
       if (!swapState.launching) {{
         $("swapOpenColabBtn").textContent = isMaskOnly ? "Mask Preview & Open Colab ↗" : `Publish & Open in Colab (${{p.shortLabel}}) ↗`;
       }}
     }}
     if ($("swapAutorunColabBtn")) {{
-      $("swapAutorunColabBtn").disabled = !ready;
+      $("swapAutorunColabBtn").disabled = !ready || autorunActive;
+      $("swapAutorunColabBtn").title = missingTip;
       if (!swapState.launching) {{
-        $("swapAutorunColabBtn").textContent = isMaskOnly ? "Mask Preview & Auto-Run ▶" : `Publish & Auto-Run (${{p.shortLabel}}) ▶`;
+        $("swapAutorunColabBtn").textContent = autorunActive
+          ? "Auto-Run Active..."
+          : (isMaskOnly ? "Mask Preview & Auto-Run ▶" : `Publish & Auto-Run (${{p.shortLabel}}) ▶`);
       }}
     }}
   }}
@@ -15895,9 +15638,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       preopenedTab = window.open("about:blank", "_blank");
       if (preopenedTab && preopenedTab.document) {{
         try {{
-          preopenedTab.document.title = `Staging ${{p.notebookName}}...`;
+          preopenedTab.document.title = "Opening Google Colab...";
           preopenedTab.document.body.style.cssText = "margin:0;padding:36px;background:#090a0e;color:#e2e8f0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;";
-          preopenedTab.document.body.textContent = `Staging ${{p.notebookName}} via GCS...`;
+          preopenedTab.document.body.textContent = "Opening Google Colab...";
         }} catch (_e) {{}}
       }}
     }}
@@ -15905,7 +15648,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const origTxt = btnEl ? btnEl.textContent : "";
     swapState.launching = true;
     updateSwapApproveBar();
-    if (btnEl) {{ btnEl.disabled = true; btnEl.textContent = effMode === "autorun" ? "Starting..." : "Staging..."; }}
+    if (btnEl) {{ btnEl.disabled = true; btnEl.textContent = effMode === "autorun" ? "Starting..." : "Opening..."; }}
 
     try {{
       const res = await apiFetch(endpoint, {{
@@ -15915,24 +15658,25 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }});
       if (res && res.job_id) swapState.lastJobId = res.job_id;
       if (res && res.autorun) {{
-        const runnerPayload = Object.assign({{}}, res.autorun);
-        if (!runnerPayload.download_url && (res.download_url || (res.staged && res.staged.download_url))) {{
-          runnerPayload.download_url = res.download_url || res.staged.download_url;
-        }}
-        renderKcColabRunner(runnerPayload);
+        renderKcColabRunner(res.autorun);
       }}
       if (effMode === "open_tab") {{
         const url = (res && res.colab_url) || (res && res.staged && res.staged.colab_url) || "";
-        if (url) {{
-          swapState.channelColabUrl = url;
-          if (preopenedTab && !preopenedTab.closed) preopenedTab.location.href = url;
-          else window.open(url, "_blank", "noopener,noreferrer");
-        }} else if (preopenedTab && !preopenedTab.closed) {{
-          preopenedTab.close();
+        if (url) swapState.channelColabUrl = url;
+        const opened = openColabTabWithFallback(url, preopenedTab);
+        if (opened) {{
+          showAlert("Opened in Colab", "success", {{ autoHideMs: 6000 }});
+        }} else if (url) {{
+          showAlert("Popup blocked — click Open Colab to continue.", "warn", {{
+            linkUrl: url,
+            linkLabel: "Open Colab ↗",
+            persistent: true,
+          }});
+        }} else {{
+          showAlert("Notebook staged for Colab.", "info", {{ autoHideMs: 6000 }});
         }}
-        showAlert(`Synced ${{p.notebookName}} for job "${{res.job_id || ""}}" to Google Drive and opened in Colab!`, "success");
       }} else {{
-        showAlert(`Started Colab Auto-Run on ${{p.notebookName}} for job "${{res.job_id || ""}}".`, "success");
+        showAlert("Auto-Run started", "success", {{ autoHideMs: 6000 }});
         pollKcColabStatus();
       }}
       await loadKnightcoreChannel(kcState.channelId);
@@ -15941,22 +15685,15 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       const errMsg = (err && err.message) ? err.message : "Failed to launch Character Swap on Colab.";
       const errDetails = (err && err.payload && err.payload.details) || {{}};
       if (err && err.code === "DRIVE_AUTH_REQUIRED") {{
-        for (const btnId of ["kcConnectDriveColabBtn", "swapConnectDriveColabBtn", "batchConnectDriveColabBtn"]) {{
-          if ($(btnId)) $(btnId).style.display = "inline-flex";
-        }}
+        if ($("connectDriveColabBtn")) $("connectDriveColabBtn").style.display = "inline-flex";
+        showAlert("Connect Google Drive to open notebooks in Colab.", "warn", {{
+          actionLabel: "Connect Google Drive",
+          onAction: () => beginGoogleSignIn(false),
+          persistent: true,
+        }});
+      }} else {{
+        showAlert(errMsg, "error", {{ persistent: true }});
       }}
-      renderKcColabRunner({{
-        active: false,
-        state: "failed",
-        notebook_name: errDetails.notebook_name || p.notebookName,
-        episode_id: errDetails.job_id || "",
-        job_id: errDetails.job_id || "",
-        download_url: errDetails.download_url || "",
-        job_folder_link: errDetails.job_folder_link || "",
-        error: errMsg,
-        message: `Launch failed: ${{errMsg}}`,
-      }});
-      showAlert(errMsg, "error");
       if (errDetails.published) {{
         await loadKnightcoreChannel(kcState.channelId);
       }}
@@ -16018,10 +15755,20 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
   function renderSwapJobs() {{
     const list = $("swapJobsList");
-    if (!list) return;
+    const countBadge = $("swapJobsCountBadge");
     const jobs = Array.isArray(swapState.jobs) ? swapState.jobs : [];
+    if (countBadge) countBadge.textContent = `(${{jobs.length}})`;
+    if (!list) return;
+    if (!swapState.jobsOpen) {{
+      list.textContent = "";
+      return;
+    }}
     if (!jobs.length) {{
-      list.textContent = `No Character Swap jobs in channels/${{kcState.channelId || "character-swap"}}/jobs/ (GCS) yet.`;
+      list.textContent = "";
+      const empty = document.createElement("div");
+      empty.className = "ep-empty-msg";
+      empty.textContent = "No swap jobs yet.";
+      list.appendChild(empty);
       return;
     }}
     list.textContent = "";
@@ -16405,11 +16152,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     if ($("swapVideoTitleInput")) $("swapVideoTitleInput").value = swapState.videoTitle || "";
     if ($("swapVideoCreatorInput")) $("swapVideoCreatorInput").value = swapState.videoCreator || "";
     if ($("swapVideoDescriptionInput")) $("swapVideoDescriptionInput").value = swapState.videoDescription || "";
-    if ($("swapWatermarkHint")) {{
-      $("swapWatermarkHint").textContent = swapState.watermarkEnabled
-        ? "ON · Applied automatically on Full Swap export"
-        : "OFF · Raw swapped MP4 exported without watermark";
-    }}
     updateSwapPromptModeUI();
     updateSwapPromptGuardChips();
     renderSwapVideos();
@@ -16712,466 +16454,32 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     $("swapAutorunColabBtn").addEventListener("click", () => launchSwapColab("autorun", {{ buttonEl: $("swapAutorunColabBtn") }}));
   }}
   if ($("swapStopColabAutorunBtn")) $("swapStopColabAutorunBtn").addEventListener("click", stopKcColabAutorun);
-  if ($("swapRefreshJobsBtn")) $("swapRefreshJobsBtn").addEventListener("click", () => loadKnightcoreChannel(kcState.channelId));
-
-  // -------------------------------------------------------------------------
-  // Automated Warm FIFO Batch Queue Controls & Live Status Panel (Spec 004 §5)
-  // -------------------------------------------------------------------------
-  const batchUiState = {{
-    open: false,
-    loading: false,
-    launching: false,
-    pollTimer: null,
-    data: null,
-  }};
-
-  function updateBatchQueueHeaderBadges(demandObj) {{
-    const epD = (demandObj && demandObj.episodes) || {{}};
-    const swD = (demandObj && demandObj.swap) || {{}};
-    const epCount = Number(epD.eligible_gpu_count || 0) + Number(epD.active_leased_count || 0) + Number(epD.pending_compile_count || 0);
-    const swCount = Number(swD.eligible_gpu_count || 0) + Number(swD.active_leased_count || 0) + Number(swD.pending_compile_count || 0);
-    const labelTxt = `Batch Queue (E: ${{epCount}} | S: ${{swCount}})`;
-    if ($("batchQueueTopBtn")) $("batchQueueTopBtn").textContent = labelTxt;
-    if ($("batchQueueHeroBtn")) $("batchQueueHeroBtn").textContent = labelTxt;
-    if ($("batchSummaryChip")) {{
-      const pendTotal = Number(epD.pending_compile_count || 0) + Number(swD.pending_compile_count || 0);
-      const pendPart = pendTotal > 0 ? ` · ${{pendTotal}} compiling` : "";
-      $("batchSummaryChip").textContent = `Episodes: ${{Number(epD.eligible_gpu_count || 0)}} queued (${{Number(epD.active_leased_count || 0)}} active) · Swaps: ${{Number(swD.eligible_gpu_count || 0)}} queued (${{Number(swD.active_leased_count || 0)}} active)${{pendPart}}`;
-    }}
-    if ($("batchEpisodesCountChip")) {{
-      $("batchEpisodesCountChip").textContent = `${{Number(epD.eligible_gpu_count || 0)}} waiting · ${{Number(epD.active_leased_count || 0)}} active`;
-    }}
-    if ($("batchSwapCountChip")) {{
-      $("batchSwapCountChip").textContent = `${{Number(swD.eligible_gpu_count || 0)}} waiting · ${{Number(swD.active_leased_count || 0)}} active`;
-    }}
+  if ($("kcEpisodesToggleBtn")) {{
+    $("kcEpisodesToggleBtn").addEventListener("click", () => setKcEpisodesAccordionOpen(!kcState.episodesOpen));
   }}
-
-  function formatBatchJobStateLabel(job) {{
-    const st = String(job.state || "QUEUED").toUpperCase();
-    const prog = job.progress || {{}};
-    if (st === "RENDERING") {{
-      if (prog.label) return String(prog.label);
-      const curC = Number(prog.clip_current || prog.current_clip || prog.completed_clips || 0);
-      const totC = Number(prog.clip_total || prog.total_clips || job.clip_count || 0);
-      if (totC > 0 && curC > 0) return `RENDERING clip ${{curC}}/${{totC}}`;
-      if (prog.detail) return `RENDERING · ${{prog.detail}}`;
-    }}
-    return st;
+  if ($("kcEpisodesList")) {{
+    $("kcEpisodesList").addEventListener("mouseleave", () => epHoverPreview.stop());
   }}
-
-  function batchStatePillClass(stateStr) {{
-    const st = String(stateStr || "").toUpperCase();
-    if (st === "QUEUED" || st === "PENDING_COMPILE") return "batch-state-pill queued";
-    if (st === "CLAIMED" || st === "RENDERING" || st === "POST_PROCESSING") return "batch-state-pill active";
-    if (st === "COMPLETED") return "batch-state-pill completed";
-    if (st === "FAILED" || st === "CANCELLED") return "batch-state-pill failed";
-    return "batch-state-pill";
+  if ($("swapJobsToggleBtn")) {{
+    $("swapJobsToggleBtn").addEventListener("click", () => setSwapJobsAccordionOpen(!swapState.jobsOpen));
   }}
-
-  function renderSingleBatchQueueColumn(containerEl, jobs, queueKind) {{
-    if (!containerEl) return;
-    containerEl.textContent = "";
-    if (!Array.isArray(jobs) || !jobs.length) {{
-      const empty = document.createElement("div");
-      empty.style.cssText = "font-size:11.5px;color:var(--text-muted);padding:4px 2px;";
-      empty.textContent = queueKind === "swap"
-        ? "No Character Swap jobs in FIFO queue."
-        : "No Episode / Custom Scene jobs in FIFO queue.";
-      containerEl.appendChild(empty);
-      return;
-    }}
-
-    let fifoRank = 0;
-    for (const job of jobs) {{
-      const st = String(job.state || "QUEUED").toUpperCase();
-      const isTerminal = st === "COMPLETED" || st === "FAILED" || st === "CANCELLED";
-      if (!isTerminal) fifoRank += 1;
-
-      const row = document.createElement("div");
-      row.className = "batch-job-row";
-
-      const top = document.createElement("div");
-      top.className = "batch-job-top";
-
-      const leftWrap = document.createElement("div");
-      leftWrap.style.cssText = "display:flex;flex-wrap:wrap;align-items:center;gap:6px;";
-
-      const rankSpan = document.createElement("span");
-      rankSpan.className = "batch-rank-pill";
-      rankSpan.textContent = isTerminal ? "—" : `#${{fifoRank}}`;
-      leftWrap.appendChild(rankSpan);
-
-      const srcStr = String(job.source || "studio").toLowerCase() === "website" ? "website" : "studio";
-      const srcBadge = document.createElement("span");
-      srcBadge.className = `batch-source-badge ${{srcStr}}`;
-      srcBadge.textContent = srcStr === "website" ? "Website" : "Studio";
-      leftWrap.appendChild(srcBadge);
-
-      const titleStrong = document.createElement("strong");
-      titleStrong.style.fontFamily = "var(--mono)";
-      titleStrong.textContent = job.target_id || job.batch_job_id || "job";
-      leftWrap.appendChild(titleStrong);
-
-      const statePill = document.createElement("span");
-      statePill.className = batchStatePillClass(st);
-      statePill.textContent = formatBatchJobStateLabel(job);
-      leftWrap.appendChild(statePill);
-
-      top.appendChild(leftWrap);
-
-      const actWrap = document.createElement("div");
-      actWrap.style.cssText = "display:flex;gap:5px;align-items:center;";
-      const bjId = String(job.batch_job_id || "");
-
-      if (bjId && (st === "PENDING_COMPILE" || st === "QUEUED" || st === "CLAIMED" || st === "RENDERING")) {{
-        const cancelBtn = document.createElement("button");
-        cancelBtn.type = "button";
-        cancelBtn.className = "btn-xs btn-danger";
-        cancelBtn.textContent = "Cancel";
-        cancelBtn.addEventListener("click", async () => {{
-          cancelBtn.disabled = true;
-          try {{
-            const res = await apiFetch(`/api/batch/jobs/${{encodeURIComponent(bjId)}}/cancel`, {{
-              method: "POST",
-              headers: {{ "Content-Type": "application/json" }},
-              body: JSON.stringify({{ queue_kind: queueKind }}),
-            }});
-            if (res && res.demand) updateBatchQueueHeaderBadges(res.demand);
-            showAlert(`Cancelled batch job "${{bjId}}".`, "info");
-            await refreshBatchQueue(true);
-          }} catch (err) {{
-            showAlert(err.message || "Failed to cancel batch job.", "error");
-            cancelBtn.disabled = false;
-          }}
-        }});
-        actWrap.appendChild(cancelBtn);
-      }}
-
-      if (bjId && (st === "FAILED" || st === "CANCELLED")) {{
-        const retryBtn = document.createElement("button");
-        retryBtn.type = "button";
-        retryBtn.className = "btn-xs btn-blue";
-        retryBtn.textContent = "Retry";
-        retryBtn.addEventListener("click", async () => {{
-          retryBtn.disabled = true;
-          try {{
-            const res = await apiFetch(`/api/batch/jobs/${{encodeURIComponent(bjId)}}/retry`, {{
-              method: "POST",
-              headers: {{ "Content-Type": "application/json" }},
-              body: JSON.stringify({{ queue_kind: queueKind }}),
-            }});
-            if (res && res.demand) updateBatchQueueHeaderBadges(res.demand);
-            showAlert(`Re-queued batch job "${{bjId}}" to tail of FIFO queue.`, "success");
-            await refreshBatchQueue(true);
-          }} catch (err) {{
-            showAlert(err.message || "Failed to retry batch job.", "error");
-            retryBtn.disabled = false;
-          }}
-        }});
-        actWrap.appendChild(retryBtn);
-      }}
-
-      top.appendChild(actWrap);
-      row.appendChild(top);
-
-      const meta = document.createElement("div");
-      meta.className = "batch-job-meta";
-      const chLbl = job.channel_id || "knightcore";
-      const arLbl = job.aspect_ratio || "9:16";
-      const profLbl = job.render_profile_id || job.render_profile || "";
-      const clipsN = Number(job.clip_count || 1);
-      const qTime = job.queued_at || job.created_at || "";
-      meta.textContent = `channel: ${{chLbl}} · ${{arLbl}}${{profLbl ? " · " + profLbl : ""}}${{queueKind === "episodes" ? " · " + clipsN + " clip(s)" : ""}}${{qTime ? " · queued: " + qTime : ""}}`;
-      row.appendChild(meta);
-
-      const errObj = job.error || job.last_error;
-      if (errObj && (st === "FAILED" || errObj.message)) {{
-        const errDiv = document.createElement("div");
-        errDiv.className = "batch-err-line";
-        const eCode = errObj.code ? `[${{errObj.code}}] ` : "";
-        errDiv.textContent = `${{eCode}}${{errObj.message || String(errObj)}}`;
-        row.appendChild(errDiv);
-      }}
-
-      containerEl.appendChild(row);
-    }}
-  }}
-
-  function renderBatchRunnerStrip(batchAutorun) {{
-    const msgEl = $("batchRunnerMessage");
-    const linksEl = $("batchRunnerLinks");
-    const stopBtn = $("batchStopAutorunBtn");
-    if (!batchAutorun || !msgEl || !linksEl) return;
-
-    const isActive = Boolean(batchAutorun.active);
-    if (stopBtn) stopBtn.style.display = isActive ? "inline-flex" : "none";
-    if (batchAutorun.message) {{
-      msgEl.textContent = batchAutorun.message;
-      msgEl.style.color = batchAutorun.state === "failed"
-        ? "#fca5a5"
-        : (batchAutorun.noop ? "#fde68a" : (isActive ? "#bae6fd" : "var(--text-dim)"));
-    }}
-
-    linksEl.textContent = "";
-    const workers = batchAutorun.workers || {{}};
-    for (const qk of ["episodes", "swap"]) {{
-      const w = workers[qk];
-      if (!w) continue;
-      if (w.download_url) {{
-        const dlA = document.createElement("a");
-        dlA.href = w.download_url;
-        dlA.download = w.notebook_name || `${{qk}}_batch.ipynb`;
-        dlA.className = "btn-xs btn-blue";
-        dlA.style.textDecoration = "none";
-        dlA.textContent = `${{qk === "swap" ? "Swap" : "Episode"}} Batch .ipynb ↓`;
-        linksEl.appendChild(dlA);
-      }}
-      if (w.colab_url && (w.active || w.state === "opened")) {{
-        const cA = document.createElement("a");
-        cA.href = w.colab_url;
-        cA.target = "_blank";
-        cA.rel = "noopener noreferrer";
-        cA.className = "btn-xs btn-colab";
-        cA.style.textDecoration = "none";
-        cA.textContent = `Colab (${{qk}}) ↗`;
-        linksEl.appendChild(cA);
-      }}
-    }}
-  }}
-
-  function scheduleNextBatchPoll() {{
-    if (batchUiState.pollTimer) {{
-      clearTimeout(batchUiState.pollTimer);
-      batchUiState.pollTimer = null;
-    }}
-    const activeWorker = Boolean(batchUiState.data && batchUiState.data.batch_autorun && batchUiState.data.batch_autorun.active);
-    if (batchUiState.open || activeWorker) {{
-      batchUiState.pollTimer = setTimeout(() => refreshBatchQueue(true), activeWorker ? 3500 : 6000);
-    }}
-  }}
-
-  async function refreshBatchQueue(silent = false) {{
-    if (batchUiState.loading) return;
-    batchUiState.loading = true;
-    try {{
-      const res = await apiFetch("/api/batch/queue");
-      batchUiState.data = res;
-      if (res && res.demand) updateBatchQueueHeaderBadges(res.demand);
-      if (res && res.batch_autorun) renderBatchRunnerStrip(res.batch_autorun);
-      renderSingleBatchQueueColumn($("batchEpisodesList"), (res && res.episodes) || [], "episodes");
-      renderSingleBatchQueueColumn($("batchSwapList"), (res && res.swap) || [], "swap");
-    }} catch (err) {{
-      if (!silent) showAlert(err.message || "Failed to load FIFO batch queues.", "error");
-    }} finally {{
-      batchUiState.loading = false;
-      scheduleNextBatchPoll();
-    }}
-  }}
-
-  function toggleBatchQueuePanel(forceOpen = null) {{
-    const panel = $("batchQueuePanel");
-    if (!panel) return;
-    const nextOpen = forceOpen === null ? !batchUiState.open : Boolean(forceOpen);
-    batchUiState.open = nextOpen;
-    panel.classList.toggle("show", nextOpen);
-    if (nextOpen) {{
-      refreshBatchQueue(true);
-      if (typeof panel.scrollIntoView === "function") {{
-        panel.scrollIntoView({{ behavior: "smooth", block: "nearest" }});
-      }}
-    }} else {{
-      scheduleNextBatchPoll();
-    }}
-  }}
-
-  async function enqueueKcEpisodeToBatch(opts = {{}}) {{
-    const fromDraft = opts.fromDraft !== false;
-    const epId = opts.episodeId || "";
-    const btnEl = opts.buttonEl || $("kcAddToBatchBtn");
-    if (fromDraft && !kcState.draft) {{
-      showAlert("Compile or author at least 1 clip before adding to the Batch Queue.", "error");
-      return;
-    }}
-    const origTxt = btnEl ? btnEl.textContent : "";
-    if (btnEl) {{ btnEl.disabled = true; btnEl.textContent = "Queueing..."; }}
-    try {{
-      const curProf = KC_PROFILES[kcState.profileId] || KC_PROFILES.realism_30step;
-      const payload = {{
-        render_profile: kcState.profileId,
-        steps: curProf.isBaseZeroLora ? normalizeBaseStepsJS(kcState.baseSteps) : undefined,
-      }};
-      if (fromDraft) {{
-        syncDraftPromptsForProfile(kcState.profileId);
-        syncKcDraftAssetsAndMusic();
-        syncKcDraftDialogueMode();
-        syncKcDraftMetadata();
-        kcState.draft.watermark_enabled = Boolean(kcState.watermarkEnabled);
-        kcState.draft.post_processing = {{
-          watermark: {{ enabled: Boolean(kcState.watermarkEnabled), duration_sec: 3.0 }},
-        }};
-        payload.episode = kcState.draft;
-      }} else {{
-        payload.episode_id = epId;
-      }}
-      const res = await apiFetch(chApi("/batch/enqueue"), {{
-        method: "POST",
-        headers: {{ "Content-Type": "application/json" }},
-        body: JSON.stringify(payload),
-      }});
-      if (res && res.demand) updateBatchQueueHeaderBadges(res.demand);
-      showAlert(`Added episode to FIFO Batch Queue (${{res.batch_job_id || "queued"}}). Direct Colab runs remain instant!`, "success");
-      toggleBatchQueuePanel(true);
-      if (fromDraft) await loadKnightcoreChannel(kcState.channelId);
-    }} catch (err) {{
-      showAlert(err.message || "Failed to add episode to Batch Queue.", "error");
-    }} finally {{
-      if (btnEl) {{ btnEl.disabled = false; btnEl.textContent = origTxt; }}
-      updateKcApproveBar();
-    }}
-  }}
-
-  async function enqueueSwapJobToBatch(opts = {{}}) {{
-    const btnEl = opts.buttonEl || $("swapAddToBatchBtn");
-    const origTxt = btnEl ? btnEl.textContent : "";
-    swapState.launching = true;
-    updateSwapApproveBar();
-    if (btnEl) {{ btnEl.disabled = true; btnEl.textContent = "Queueing..."; }}
-    try {{
-      if (swapState.promptMode !== "verbatim" && (!$("swapCompiledPromptInput") || !$("swapCompiledPromptInput").value.trim())) {{
-        await compileSwapPrompt();
-      }}
-      const jobPayload = buildSwapJobPayload();
-      const res = await apiFetch(chApi("/batch/enqueue"), {{
-        method: "POST",
-        headers: {{ "Content-Type": "application/json" }},
-        body: JSON.stringify({{ job: jobPayload, render_profile: swapState.profileId }}),
-      }});
-      if (res && res.job && res.job.target_id) swapState.lastJobId = res.job.target_id;
-      if (res && res.demand) updateBatchQueueHeaderBadges(res.demand);
-      showAlert(`Added Character Swap job to FIFO Batch Queue (${{res.batch_job_id || "queued"}}).`, "success");
-      toggleBatchQueuePanel(true);
-      await loadKnightcoreChannel(kcState.channelId);
-    }} catch (err) {{
-      showAlert(err.message || "Failed to add Character Swap job to Batch Queue.", "error");
-    }} finally {{
-      swapState.launching = false;
-      if (btnEl) {{ btnEl.disabled = false; btnEl.textContent = origTxt; }}
-      updateSwapApproveBar();
-    }}
-  }}
-
-  async function launchBatchColabFromStudio(mode) {{
-    if (batchUiState.launching) return;
-    const effMode = mode === "open_tab" ? "open_tab" : "autorun";
-    const qTarget = ($("batchQueueTargetSelect") && $("batchQueueTargetSelect").value) || "all";
-    const btnEl = effMode === "open_tab" ? $("batchOpenColabBtn") : $("batchAutorunColabBtn");
-    const origTxt = btnEl ? btnEl.textContent : "";
-
-    let preopenedTab = null;
-    if (effMode === "open_tab") {{
-      preopenedTab = window.open("about:blank", "_blank");
-      if (preopenedTab && preopenedTab.document) {{
-        try {{
-          preopenedTab.document.title = "Checking FIFO Batch Queues...";
-          preopenedTab.document.body.style.cssText = "margin:0;padding:36px;background:#090a0e;color:#e2e8f0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;";
-          preopenedTab.document.body.textContent = "Inspecting GCS FIFO Batch Queues (<= 3s pre-check)...";
-        }} catch (_e) {{}}
-      }}
-    }}
-
-    batchUiState.launching = true;
-    if (btnEl) {{ btnEl.disabled = true; btnEl.textContent = "Checking Queues..."; }}
-
-    try {{
-      const res = await apiFetch("/api/batch/launch", {{
-        method: "POST",
-        headers: {{ "Content-Type": "application/json" }},
-        body: JSON.stringify({{ mode: effMode, queue_kind: qTarget }}),
-      }});
-
-      if (res && res.demand) updateBatchQueueHeaderBadges(res.demand);
-      if (res && res.batch_autorun) renderBatchRunnerStrip(res.batch_autorun);
-
-      if (res && res.noop) {{
-        if (preopenedTab && !preopenedTab.closed) preopenedTab.close();
-        showAlert(res.message || "Both batch queues are empty — no Colab GPU launched", "info");
-        await refreshBatchQueue(true);
-        return;
-      }}
-
-      if (effMode === "open_tab") {{
-        const stagedArr = Array.isArray(res && res.staged) ? res.staged : [];
-        const firstUrl = (stagedArr[0] && stagedArr[0].colab_url) || (res && res.colab_url) || "";
-        if (firstUrl) {{
-          if (preopenedTab && !preopenedTab.closed) preopenedTab.location.href = firstUrl;
-          else window.open(firstUrl, "_blank", "noopener,noreferrer");
-        }} else if (preopenedTab && !preopenedTab.closed) {{
-          preopenedTab.close();
-        }}
-        if (stagedArr.length > 1 && stagedArr[1] && stagedArr[1].colab_url) {{
-          window.open(stagedArr[1].colab_url, "_blank", "noopener,noreferrer");
-        }}
-        showAlert(res.message || "Staged warm FIFO Batch Notebook(s) and opened Google Colab!", "success");
-      }} else {{
-        showAlert(res.message || "Started Google Colab FIFO Batch Auto-Run!", "success");
-      }}
-      await refreshBatchQueue(true);
-    }} catch (err) {{
-      if (preopenedTab && !preopenedTab.closed) preopenedTab.close();
-      if (err && err.code === "DRIVE_AUTH_REQUIRED") {{
-        for (const btnId of ["kcConnectDriveColabBtn", "swapConnectDriveColabBtn", "batchConnectDriveColabBtn"]) {{
-          if ($(btnId)) $(btnId).style.display = "inline-flex";
-        }}
-      }}
-      showAlert(err.message || "Failed to launch FIFO Batch on Google Colab.", "error");
-    }} finally {{
-      batchUiState.launching = false;
-      if (btnEl) {{ btnEl.disabled = false; btnEl.textContent = origTxt; }}
-    }}
-  }}
-
-  if ($("batchQueueTopBtn")) $("batchQueueTopBtn").addEventListener("click", () => toggleBatchQueuePanel());
-  if ($("batchQueueHeroBtn")) $("batchQueueHeroBtn").addEventListener("click", () => toggleBatchQueuePanel());
-  if ($("batchClosePanelBtn")) $("batchClosePanelBtn").addEventListener("click", () => toggleBatchQueuePanel(false));
-  if ($("batchRefreshBtn")) $("batchRefreshBtn").addEventListener("click", () => refreshBatchQueue(false));
-  if ($("batchOpenColabBtn")) $("batchOpenColabBtn").addEventListener("click", () => launchBatchColabFromStudio("open_tab"));
-  if ($("batchAutorunColabBtn")) $("batchAutorunColabBtn").addEventListener("click", () => launchBatchColabFromStudio("autorun"));
-  for (const btnId of ["kcConnectDriveColabBtn", "swapConnectDriveColabBtn", "batchConnectDriveColabBtn"]) {{
-    if ($(btnId)) $(btnId).addEventListener("click", () => beginGoogleSignIn(false));
-  }}
-  if ($("batchStopAutorunBtn")) {{
-    $("batchStopAutorunBtn").addEventListener("click", async () => {{
-      $("batchStopAutorunBtn").disabled = true;
-      try {{
-        const res = await apiFetch("/api/batch/stop", {{ method: "POST" }});
-        if (res && res.batch_autorun) renderBatchRunnerStrip(res.batch_autorun);
-        showAlert("Stopping active Batch Colab Auto-Run session(s)...", "info");
-        await refreshBatchQueue(true);
-      }} catch (err) {{
-        showAlert(err.message || "Failed to stop Batch Auto-Run.", "error");
-      }} finally {{
-        $("batchStopAutorunBtn").disabled = false;
-      }}
+  if ($("swapRefreshJobsBtn")) {{
+    $("swapRefreshJobsBtn").addEventListener("click", (ev) => {{
+      ev.stopPropagation();
+      refreshSwapJobsOnly();
     }});
   }}
-  if ($("kcAddToBatchBtn")) {{
-    $("kcAddToBatchBtn").addEventListener("click", () => enqueueKcEpisodeToBatch({{ fromDraft: true, buttonEl: $("kcAddToBatchBtn") }}));
-  }}
-  if ($("swapAddToBatchBtn")) {{
-    $("swapAddToBatchBtn").addEventListener("click", () => enqueueSwapJobToBatch({{ buttonEl: $("swapAddToBatchBtn") }}));
-  }}
-  refreshBatchQueue(true);
 
   // Inspect post-OAuth query notices & optional workspace/channel deep link
   const qs = new URLSearchParams(window.location.search);
   if (qs.get("auth_notice") === "connected") {{
-    showAlert("Google Drive connected! Publish & Open in Colab will now open your pre-filled notebook in 1 click.", "success");
+    showAlert("Google Drive connected! Publish & Open in Colab will now open your pre-filled notebook in 1 click.", "success", {{ autoHideMs: 6000 }});
     window.history.replaceState({{}}, "", "/");
   }} else if (qs.get("auth_notice") === "cancelled") {{
-    showAlert("Google sign-in was cancelled or denied. Click Sign in with Google to try again.", "warn");
+    showAlert("Google sign-in was cancelled or denied. Click Connect Google Drive to try again.", "warn");
     window.history.replaceState({{}}, "", "/");
   }} else if (qs.get("auth_notice") === "error") {{
-    showAlert(qs.get("auth_message") || "Google sign-in failed. Please try again.", "error");
+    showAlert(qs.get("auth_message") || "Google sign-in failed. Please try again.", "error", {{ persistent: true }});
     window.history.replaceState({{}}, "", "/");
   }}
 
@@ -17194,7 +16502,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       syncChannelKindWorkspaceUI();
       if (ch && ch.channel_manifest) {{
         kcState.displayTitle = ch.channel_manifest.display_title || kcState.displayTitle;
-        kcState.styleBibleVersion = (ch.channel_manifest.style_bible && ch.channel_manifest.style_bible.version) || "5.0.0-aesthetic-profile";
         renderChannelIdentityAndSettings();
       }}
       if (ch && ch.sticky_render_profile && ch.sticky_render_profile.profile_id) {{
@@ -21205,7 +20512,7 @@ def run_films_cli(
     if eff_json or detach_flag or (eff_no_open and not sys.stdin.isatty()):
         return 0
 
-    print("\nServing PLATODOOM // FILMS on loopback. Press Ctrl+C (or click Stop Server in GUI) to exit.")
+    print("\nServing PLATODOOM // FILMS on loopback. Press Ctrl+C to exit.")
     stop_evt = threading.Event()
 
     def _sig_handler(_signum: int, _frame: Any) -> None:
