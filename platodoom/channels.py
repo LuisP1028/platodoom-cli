@@ -94,8 +94,22 @@ ASPECT_RATIO_PRESETS: Dict[str, Dict[str, Tuple[int, int]]] = {
 
 CLIP_DURATION_SEC: float = 5.0
 CLIP_NUM_FRAMES: int = 124
-VALID_CLIP_NUM_FRAMES: Tuple[int, ...] = (56, 73, 90, 107, 124)
+CANONICAL_CLIP_NUM_FRAMES: Tuple[int, ...] = (124, 243, 362)
+LEGACY_MONTAGE_CLIP_NUM_FRAMES: Tuple[int, ...] = (56, 73, 90, 107, 124)
+VALID_CLIP_NUM_FRAMES: Tuple[int, ...] = (56, 73, 90, 107, 124, 243, 362)
 FAST_MONTAGE_NUM_FRAMES: Tuple[int, ...] = (107, 124)
+MAX_CLIP_NUM_FRAMES: int = 362
+MAX_CHAIN_RUN_FRAMES: int = 1440
+CONTINUATION_OVERLAP_FRAMES: int = 22
+CHAIN_CONTINUATION_PRESETS: Dict[int, Dict[str, int]] = {
+    124: {"overlap_frames": 22, "extension_frames": 119, "window_frames": 141},
+    243: {"overlap_frames": 22, "extension_frames": 238, "window_frames": 260},
+    362: {"overlap_frames": 22, "extension_frames": 340, "window_frames": 362},
+}
+VALID_FRAME_ROLES: Tuple[str, ...] = ("reference", "start_frame", "middle_frame", "end_frame")
+PINNED_KEYFRAME_ROLES: Tuple[str, ...] = ("start_frame", "middle_frame", "end_frame")
+KEYFRAME_EDGE_MARGIN_SEC: float = 0.5
+SHOT_END_MIN_REMAINING_SEC: float = 0.5
 CLIP_FPS: int = 24
 CLIP_WIDTH: int = 768
 CLIP_HEIGHT: int = 1344
@@ -713,6 +727,678 @@ def clip_duration_for_frames(num_frames: int) -> float:
     """Canonical duration in seconds at 24 fps (`5.0` for `124`; `round(n / 24.0, 2)` otherwise)."""
     frames_int = int(num_frames)
     return CLIP_DURATION_SEC if frames_int == CLIP_NUM_FRAMES else round(frames_int / float(CLIP_FPS), 2)
+
+
+def validate_clip_num_frames(
+    raw_value: Any,
+    *,
+    allowed_frames: Sequence[int] = CANONICAL_CLIP_NUM_FRAMES,
+    default: int = CLIP_NUM_FRAMES,
+    allow_default_if_none: bool = True,
+) -> int:
+    """
+    Strict fail-fast frame count validator (zero silent snapping or clamping).
+      - Missing / empty string -> returns `default` when `allow_default_if_none=True`.
+      - `bool` / non-integer / NaN / inf -> HTTP 400 `INVALID_NUM_FRAMES`.
+      - `n > MAX_CLIP_NUM_FRAMES` (`> 362`) -> HTTP 400 `CLIP_DURATION_EXCEEDS_TRAINED_LIMIT`.
+      - `n not in allowed_frames` -> HTTP 400 `INVALID_NUM_FRAMES`.
+    """
+    allowed_tuple = tuple(int(x) for x in allowed_frames)
+    if raw_value is None or (isinstance(raw_value, str) and not raw_value.strip()):
+        if allow_default_if_none:
+            return int(default)
+        raise FilmsValidationError(
+            "INVALID_NUM_FRAMES",
+            f"num_frames is required. Allowed values: {list(allowed_tuple)}.",
+            status_code=400,
+            details={"num_frames": raw_value, "allowed_frames": list(allowed_tuple)},
+        )
+    if isinstance(raw_value, bool):
+        raise FilmsValidationError(
+            "INVALID_NUM_FRAMES",
+            f"Invalid num_frames {raw_value!r}. Expected an integer in {list(allowed_tuple)}.",
+            status_code=400,
+            details={"num_frames": raw_value, "allowed_frames": list(allowed_tuple)},
+        )
+    if isinstance(raw_value, int):
+        n = raw_value
+    elif isinstance(raw_value, float):
+        if raw_value != raw_value or raw_value in (float("inf"), float("-inf")) or not raw_value.is_integer():
+            raise FilmsValidationError(
+                "INVALID_NUM_FRAMES",
+                f"Invalid num_frames {raw_value!r}. Expected an integer in {list(allowed_tuple)}.",
+                status_code=400,
+                details={"num_frames": raw_value, "allowed_frames": list(allowed_tuple)},
+            )
+        n = int(raw_value)
+    elif isinstance(raw_value, str):
+        s = raw_value.strip()
+        if not re.fullmatch(r"[+-]?\d+", s):
+            raise FilmsValidationError(
+                "INVALID_NUM_FRAMES",
+                f"Invalid num_frames {raw_value!r}. Expected an integer in {list(allowed_tuple)}.",
+                status_code=400,
+                details={"num_frames": raw_value, "allowed_frames": list(allowed_tuple)},
+            )
+        n = int(s)
+    else:
+        raise FilmsValidationError(
+            "INVALID_NUM_FRAMES",
+            f"Invalid num_frames {raw_value!r}. Expected an integer in {list(allowed_tuple)}.",
+            status_code=400,
+            details={"num_frames": repr(raw_value), "allowed_frames": list(allowed_tuple)},
+        )
+
+    if n > MAX_CLIP_NUM_FRAMES:
+        raise FilmsValidationError(
+            "CLIP_DURATION_EXCEEDS_TRAINED_LIMIT",
+            (
+                f"num_frames={n} exceeds MiniMax-H3's maximum trained single-pass ceiling of "
+                f"{MAX_CLIP_NUM_FRAMES} frames (15.08s). Supported presets: {list(CANONICAL_CLIP_NUM_FRAMES)}."
+            ),
+            status_code=400,
+            details={
+                "num_frames": n,
+                "max_clip_num_frames": MAX_CLIP_NUM_FRAMES,
+                "allowed_frames": list(allowed_tuple),
+            },
+        )
+    if n not in allowed_tuple:
+        raise FilmsValidationError(
+            "INVALID_NUM_FRAMES",
+            f"Unsupported num_frames={n}. Allowed values: {list(allowed_tuple)}.",
+            status_code=400,
+            details={"num_frames": n, "allowed_frames": list(allowed_tuple)},
+        )
+    return n
+
+
+def resolve_clip_continuation(
+    num_frames: int,
+    *,
+    chain_from_previous: bool,
+    raw_continuation: Optional[Mapping[str, Any]] = None,
+) -> Optional[Dict[str, int]]:
+    """
+    Deterministically resolves the official MiniMax-H3 latent-tail continuation window for
+    chained clips (`overlap_frames=22`, `extension_frames` in `{119, 238, 340}`, `window_frames <= 362`).
+    Fails fast with `CLIP_DURATION_EXCEEDS_TRAINED_LIMIT` (`400`) on any single-pass window `> 362`.
+    """
+    if not chain_from_previous:
+        return None
+    n = validate_clip_num_frames(num_frames, allowed_frames=CANONICAL_CLIP_NUM_FRAMES, allow_default_if_none=False)
+    preset = CHAIN_CONTINUATION_PRESETS.get(n)
+    if preset is None:
+        raise FilmsValidationError(
+            "INVALID_NUM_FRAMES",
+            f"Chained continuation is only supported for canonical presets {list(CANONICAL_CLIP_NUM_FRAMES)}; got {n}.",
+            status_code=400,
+            details={"num_frames": n, "allowed_frames": list(CANONICAL_CLIP_NUM_FRAMES)},
+        )
+    if raw_continuation is not None:
+        if not isinstance(raw_continuation, Mapping):
+            raise FilmsValidationError(
+                "INVALID_VIDEO_SPEC",
+                "Clip continuation descriptor must be a JSON object when provided.",
+                status_code=400,
+            )
+        try:
+            raw_ov = int(raw_continuation.get("overlap_frames", preset["overlap_frames"]))
+            raw_ext = int(raw_continuation.get("extension_frames", preset["extension_frames"]))
+            raw_win = int(raw_continuation.get("window_frames", raw_ov + raw_ext))
+        except (TypeError, ValueError) as exc:
+            raise FilmsValidationError(
+                "INVALID_VIDEO_SPEC",
+                f"Clip continuation frame fields must be integers; got {dict(raw_continuation)!r}.",
+                status_code=400,
+            ) from exc
+        if (raw_ov + raw_ext) > MAX_CLIP_NUM_FRAMES or raw_win > MAX_CLIP_NUM_FRAMES:
+            raise FilmsValidationError(
+                "CLIP_DURATION_EXCEEDS_TRAINED_LIMIT",
+                (
+                    f"Chained continuation window ({raw_ov} + {raw_ext} = {raw_ov + raw_ext}f, "
+                    f"window_frames={raw_win}f) exceeds MiniMax-H3's maximum trained pass ceiling of "
+                    f"{MAX_CLIP_NUM_FRAMES} frames."
+                ),
+                status_code=400,
+                details={
+                    "overlap_frames": raw_ov,
+                    "extension_frames": raw_ext,
+                    "window_frames": raw_win,
+                    "max_clip_num_frames": MAX_CLIP_NUM_FRAMES,
+                },
+            )
+        if (
+            raw_ov != preset["overlap_frames"]
+            or raw_ext != preset["extension_frames"]
+            or raw_win != preset["window_frames"]
+        ):
+            raise FilmsValidationError(
+                "INVALID_VIDEO_SPEC",
+                (
+                    f"Chained continuation for num_frames={n} must match canonical preset "
+                    f"{preset}; got {{overlap_frames: {raw_ov}, extension_frames: {raw_ext}, window_frames: {raw_win}}}."
+                ),
+                status_code=400,
+                details={"expected": dict(preset), "actual": dict(raw_continuation)},
+            )
+    return {
+        "overlap_frames": int(preset["overlap_frames"]),
+        "extension_frames": int(preset["extension_frames"]),
+        "window_frames": int(preset["window_frames"]),
+    }
+
+
+def effective_clip_visible_frames(
+    num_frames: int,
+    *,
+    chain_from_previous: bool = False,
+    continuation: Optional[Mapping[str, Any]] = None,
+) -> int:
+    """Returns net visible output frames contributed by a clip (`extension_frames` when chained, else `num_frames`)."""
+    if chain_from_previous:
+        cont = (
+            dict(continuation)
+            if isinstance(continuation, Mapping) and continuation.get("extension_frames") is not None
+            else resolve_clip_continuation(int(num_frames), chain_from_previous=True)
+        )
+        assert cont is not None
+        return int(cont["extension_frames"])
+    return int(num_frames)
+
+
+def effective_clip_visible_duration_sec(
+    num_frames: int,
+    *,
+    chain_from_previous: bool = False,
+    continuation: Optional[Mapping[str, Any]] = None,
+) -> float:
+    """Returns net visible duration in seconds (`5.0`/`10.12`/`15.08` unchained; `4.96`/`9.92`/`14.17` chained)."""
+    return clip_duration_for_frames(
+        effective_clip_visible_frames(
+            num_frames,
+            chain_from_previous=chain_from_previous,
+            continuation=continuation,
+        )
+    )
+
+
+def default_middle_keyframe_sec(num_frames: int, *, chain_from_previous: bool = False) -> float:
+    """Deterministic 0.5s-grid midpoint for a pinned `middle_frame`."""
+    n = int(num_frames)
+    if not chain_from_previous:
+        if n == 124:
+            return 2.5
+        if n == 243:
+            return 5.0
+        if n == 362:
+            return 7.5
+    else:
+        if n == 124:
+            return 2.5
+        if n == 243:
+            return 5.0
+        if n == 362:
+            return 7.0
+    vis_dur = effective_clip_visible_duration_sec(n, chain_from_previous=chain_from_previous)
+    lo = KEYFRAME_EDGE_MARGIN_SEC
+    hi = max(lo, vis_dur - KEYFRAME_EDGE_MARGIN_SEC)
+    mid = round((vis_dur / 2.0) * 2.0) / 2.0
+    return round(max(lo, min(hi, mid)), 2)
+
+
+def normalize_frame_role(raw_role: Any, *, field_label: str = "frame_role") -> str:
+    """Normalizes optional `frame_role` (`None`/`""` -> `"reference"`), raising HTTP 400 `INVALID_FRAME_ROLE` otherwise."""
+    if raw_role is None:
+        return "reference"
+    if isinstance(raw_role, bool) or not isinstance(raw_role, str):
+        raise FilmsValidationError(
+            "INVALID_FRAME_ROLE",
+            f"{field_label}: invalid frame_role {raw_role!r}. Valid values: {', '.join(VALID_FRAME_ROLES)}.",
+            status_code=400,
+            details={"field": field_label, "frame_role": repr(raw_role), "valid_roles": list(VALID_FRAME_ROLES)},
+        )
+    norm = raw_role.strip().lower()
+    if not norm:
+        return "reference"
+    if norm not in VALID_FRAME_ROLES:
+        raise FilmsValidationError(
+            "INVALID_FRAME_ROLE",
+            f"{field_label}: unsupported frame_role {raw_role!r}. Valid values: {', '.join(VALID_FRAME_ROLES)}.",
+            status_code=400,
+            details={"field": field_label, "frame_role": raw_role, "valid_roles": list(VALID_FRAME_ROLES)},
+        )
+    return norm
+
+
+def validate_clip_frame_roles(
+    visual_refs: Sequence[Mapping[str, Any]],
+    *,
+    visible_duration_sec: float,
+    num_frames: int = CLIP_NUM_FRAMES,
+    chain_from_previous: bool = False,
+    clip_index: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Normalizes and strictly validates per-image bridging roles (`frame_role`, `keyframe_time_sec`):
+      - `kind == "style"` locked strictly to `"reference"` (`INVALID_STYLE_FRAME_ROLE`).
+      - At most 1 each of `start_frame`, `middle_frame`, `end_frame` (`DUPLICATE_KEYFRAME_ROLE`).
+      - `chain_from_previous == True` forbids `start_frame` (`CHAIN_START_FRAME_CONFLICT`).
+      - `middle_frame`: auto-defaults `keyframe_time_sec` to midpoint if omitted; validates
+        `[0.5, visible_duration_sec - 0.5]` (`INVALID_KEYFRAME_TIMESTAMP`).
+      - Non-`middle_frame`: rejects non-null/non-empty `keyframe_time_sec` (`INVALID_KEYFRAME_TIMESTAMP`).
+    """
+    clip_prefix = f"Clip {clip_index}: " if clip_index is not None else ""
+    vis_dur = float(visible_duration_sec)
+    min_t = KEYFRAME_EDGE_MARGIN_SEC
+    max_t = vis_dur - KEYFRAME_EDGE_MARGIN_SEC
+    seen_roles: Dict[str, int] = {}
+    out: List[Dict[str, Any]] = []
+
+    for idx, raw_ref in enumerate(visual_refs or [], start=1):
+        if not isinstance(raw_ref, Mapping):
+            continue
+        entry = dict(raw_ref)
+        slot = int(entry.get("picture_slot") or idx)
+        role = normalize_frame_role(
+            entry.get("frame_role"),
+            field_label=f"{clip_prefix}Visual reference #{slot} frame_role",
+        )
+        kind = _norm_ref_kind(entry)
+        if kind == "style" and role != "reference":
+            raise FilmsValidationError(
+                "INVALID_STYLE_FRAME_ROLE",
+                (
+                    f"{clip_prefix}Style reference at slot {slot} cannot use frame_role='{role}'. "
+                    f"Style references are locked to 'reference'."
+                ),
+                status_code=400,
+                details={"clip_index": clip_index, "slot": slot, "frame_role": role, "kind": kind},
+            )
+        if role in PINNED_KEYFRAME_ROLES:
+            if role in seen_roles:
+                raise FilmsValidationError(
+                    "DUPLICATE_KEYFRAME_ROLE",
+                    (
+                        f"{clip_prefix}Multiple visual references assigned frame_role='{role}' "
+                        f"(slots {seen_roles[role]} and {slot}). At most 1 '{role}' is permitted per clip."
+                    ),
+                    status_code=400,
+                    details={"clip_index": clip_index, "frame_role": role, "slots": [seen_roles[role], slot]},
+                )
+            seen_roles[role] = slot
+
+        if chain_from_previous and role == "start_frame":
+            raise FilmsValidationError(
+                "CHAIN_START_FRAME_CONFLICT",
+                (
+                    f"{clip_prefix}Cannot combine chain_from_previous=true with frame_role='start_frame' "
+                    f"(slot {slot}), because the previous clip's 22-frame latent tail occupies the clip opening."
+                ),
+                status_code=400,
+                details={"clip_index": clip_index, "slot": slot, "frame_role": role},
+            )
+
+        raw_t = entry.get("keyframe_time_sec")
+        if role == "middle_frame":
+            if raw_t is None or (isinstance(raw_t, str) and not raw_t.strip()):
+                kf_t = default_middle_keyframe_sec(num_frames, chain_from_previous=chain_from_previous)
+            else:
+                if isinstance(raw_t, bool):
+                    raise FilmsValidationError(
+                        "INVALID_KEYFRAME_TIMESTAMP",
+                        f"{clip_prefix}Middle frame timestamp at slot {slot} must be numeric; got {raw_t!r}.",
+                        status_code=400,
+                        details={"clip_index": clip_index, "slot": slot, "keyframe_time_sec": raw_t},
+                    )
+                try:
+                    kf_t = float(raw_t)
+                except (TypeError, ValueError) as exc:
+                    raise FilmsValidationError(
+                        "INVALID_KEYFRAME_TIMESTAMP",
+                        f"{clip_prefix}Middle frame timestamp at slot {slot} must be numeric; got {raw_t!r}.",
+                        status_code=400,
+                        details={"clip_index": clip_index, "slot": slot, "keyframe_time_sec": raw_t},
+                    ) from exc
+                if kf_t != kf_t or kf_t in (float("inf"), float("-inf")):
+                    raise FilmsValidationError(
+                        "INVALID_KEYFRAME_TIMESTAMP",
+                        f"{clip_prefix}Middle frame timestamp at slot {slot} must be finite; got {raw_t!r}.",
+                        status_code=400,
+                        details={"clip_index": clip_index, "slot": slot, "keyframe_time_sec": raw_t},
+                    )
+            if kf_t < (min_t - 1e-6) or kf_t > (max_t + 1e-6):
+                raise FilmsValidationError(
+                    "INVALID_KEYFRAME_TIMESTAMP",
+                    (
+                        f"{clip_prefix}Middle frame timestamp {kf_t:.2f}s at slot {slot} must lie within "
+                        f"[{min_t:.2f}s, {max_t:.2f}s] for visible duration {vis_dur:.2f}s."
+                    ),
+                    status_code=400,
+                    details={
+                        "clip_index": clip_index,
+                        "slot": slot,
+                        "keyframe_time_sec": kf_t,
+                        "min_sec": round(min_t, 2),
+                        "max_sec": round(max_t, 2),
+                        "visible_duration_sec": round(vis_dur, 2),
+                    },
+                )
+            entry["keyframe_time_sec"] = round(kf_t, 2)
+        else:
+            if raw_t is not None and not (isinstance(raw_t, str) and not raw_t.strip()):
+                raise FilmsValidationError(
+                    "INVALID_KEYFRAME_TIMESTAMP",
+                    (
+                        f"{clip_prefix}keyframe_time_sec is only allowed when frame_role='middle_frame'; "
+                        f"slot {slot} has frame_role='{role}' with keyframe_time_sec={raw_t!r}."
+                    ),
+                    status_code=400,
+                    details={"clip_index": clip_index, "slot": slot, "frame_role": role, "keyframe_time_sec": raw_t},
+                )
+            entry["keyframe_time_sec"] = None
+
+        entry["frame_role"] = role
+        out.append(entry)
+    return out
+
+
+def compute_visual_slot_layout(references: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    """
+    Single source of truth for MiniMax-H3's independent `<Picture 1..K>` vs `<Subject 1..S>`
+    numbering:
+      - Every attached image gets 1-based `picture_slot = 1..K` in exact attachment order.
+      - Normal references (`frame_role == "reference"`) receive independent sequential
+        `subject_slot = 1..S`.
+      - Pinned keyframes (`start_frame`, `middle_frame`, `end_frame`) receive `subject_slot = None`
+        and stand alone as `<Picture k>`.
+    """
+    entries: List[Dict[str, Any]] = []
+    pic_to_subject: Dict[int, int] = {}
+    subject_to_pic: Dict[int, int] = {}
+    keyframe_pic_slots: List[int] = []
+    style_subject_slots: List[int] = []
+    style_pic_slots: List[int] = []
+
+    subject_ord = 0
+    for raw_ref in (references or []):
+        if not isinstance(raw_ref, Mapping):
+            continue
+        pic_slot = len(entries) + 1
+        role = normalize_frame_role(raw_ref.get("frame_role"))
+        kind = _norm_ref_kind(raw_ref)
+        if role == "reference":
+            subject_ord += 1
+            subj_slot: Optional[int] = subject_ord
+            pic_to_subject[pic_slot] = subject_ord
+            subject_to_pic[subject_ord] = pic_slot
+            if kind == "style":
+                style_subject_slots.append(subject_ord)
+                style_pic_slots.append(pic_slot)
+        else:
+            subj_slot = None
+            keyframe_pic_slots.append(pic_slot)
+        entries.append(
+            {
+                "picture_slot": pic_slot,
+                "subject_slot": subj_slot,
+                "frame_role": role,
+                "keyframe_time_sec": raw_ref.get("keyframe_time_sec"),
+                "kind": kind,
+                "ref": raw_ref,
+            }
+        )
+
+    return {
+        "entries": entries,
+        "pic_count": len(entries),
+        "subject_count": subject_ord,
+        "pic_to_subject": pic_to_subject,
+        "subject_to_pic": subject_to_pic,
+        "keyframe_pic_slots": keyframe_pic_slots,
+        "keyframe_slots_set": set(keyframe_pic_slots),
+        "style_subject_slots": style_subject_slots,
+        "style_pic_slots": style_pic_slots,
+    }
+
+
+def build_expected_summary_task_tags(
+    *,
+    chain_from_previous: bool,
+    has_normal_references: bool,
+    has_keyframes: bool,
+    has_voices: bool,
+) -> List[str]:
+    """Deterministically constructs the canonical ordered `summary:` task-type bracket tag list."""
+    tags: List[str] = []
+    if chain_from_previous:
+        tags.append("video continuation")
+    if has_normal_references or (not chain_from_previous and not has_keyframes):
+        tags.append("reference generation")
+    if has_keyframes:
+        tags.append("keyframe completion")
+    if has_voices:
+        tags.append("audio reference")
+    return tags
+
+
+_SHOT_AT_TIMECODE_RE = re.compile(r"^\s+At\s+(\d{2}):(\d{2})\.(\d{3})(?=$|[\s,.;:!?])", flags=re.IGNORECASE)
+_SHOT_ANY_AT_RE = re.compile(r"^\s+At\s+\d", flags=re.IGNORECASE)
+
+
+def validate_detailed_description_shot_timecodes(
+    detailed_description: str,
+    *,
+    visible_duration_sec: Optional[float] = None,
+    clip_index: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Validates `[Shot N]` ordering and `At MM:SS.mmm` timecode bounds in `detailed_description:`:
+      - First shot must be `[Shot 1]` and MUST NOT carry an `At ...` timestamp.
+      - Every subsequent `[Shot N]` (`N >= 2`) must be strictly sequential (`N = prev + 1`)
+        with exact `At MM:SS.mmm` (`SS` in `00..59`), strictly monotonically increasing (`t_N > t_{N-1}`
+        and `t_2 > 0.0`).
+      - When `visible_duration_sec is not None`, every `t_N` must satisfy `t_N < visible_duration_sec`
+        and `visible_duration_sec - t_N >= 0.50s`.
+    Raises `FilmsValidationError("INVALID_SHOT_TIMECODE", status_code=400)` on any violation.
+    """
+    text = str(detailed_description or "")
+    clip_prefix = f"Clip {clip_index}: " if clip_index is not None else ""
+    matches = list(_SHOT_MARKER_RE.finditer(text))
+    if not matches:
+        return []
+
+    parsed: List[Dict[str, Any]] = []
+    prev_shot = 0
+    prev_time: Optional[float] = None
+
+    for pos, m in enumerate(matches):
+        shot_num = int(m.group(1))
+        tail = text[m.end():]
+        if pos == 0:
+            if shot_num != 1:
+                raise FilmsValidationError(
+                    "INVALID_SHOT_TIMECODE",
+                    f"{clip_prefix}First shot marker in detailed_description: must be [Shot 1], got [Shot {shot_num}].",
+                    status_code=400,
+                    details={"clip_index": clip_index, "shot_index": shot_num},
+                )
+            if _SHOT_ANY_AT_RE.match(tail):
+                raise FilmsValidationError(
+                    "INVALID_SHOT_TIMECODE",
+                    f"{clip_prefix}[Shot 1] must not carry an 'At MM:SS.mmm' timestamp.",
+                    status_code=400,
+                    details={"clip_index": clip_index, "shot_index": 1},
+                )
+            parsed.append({"shot_index": 1, "time_sec": 0.0, "raw_timecode": None})
+            prev_shot = 1
+            continue
+
+        expected_shot = prev_shot + 1
+        if shot_num != expected_shot:
+            raise FilmsValidationError(
+                "INVALID_SHOT_TIMECODE",
+                f"{clip_prefix}Shot markers in detailed_description: must be strictly sequential; expected [Shot {expected_shot}], got [Shot {shot_num}].",
+                status_code=400,
+                details={"clip_index": clip_index, "expected_shot": expected_shot, "actual_shot": shot_num},
+            )
+        tm = _SHOT_AT_TIMECODE_RE.match(tail)
+        if tm is None:
+            raise FilmsValidationError(
+                "INVALID_SHOT_TIMECODE",
+                f"{clip_prefix}[Shot {shot_num}] must immediately follow with exact 'At MM:SS.mmm' timestamp syntax.",
+                status_code=400,
+                details={"clip_index": clip_index, "shot_index": shot_num},
+            )
+        mm = int(tm.group(1))
+        ss = int(tm.group(2))
+        mmm = int(tm.group(3))
+        raw_tc = f"{tm.group(1)}:{tm.group(2)}.{tm.group(3)}"
+        if ss >= 60:
+            raise FilmsValidationError(
+                "INVALID_SHOT_TIMECODE",
+                f"{clip_prefix}[Shot {shot_num}] has invalid seconds '{ss}' in timestamp 'At {raw_tc}' (must be 00..59).",
+                status_code=400,
+                details={"clip_index": clip_index, "shot_index": shot_num, "raw_timecode": raw_tc},
+            )
+        t_sec = round(mm * 60.0 + ss + (mmm / 1000.0), 3)
+        if t_sec <= 0.0:
+            raise FilmsValidationError(
+                "INVALID_SHOT_TIMECODE",
+                f"{clip_prefix}[Shot {shot_num}] timestamp 'At {raw_tc}' must be strictly greater than 00:00.000.",
+                status_code=400,
+                details={"clip_index": clip_index, "shot_index": shot_num, "time_sec": t_sec},
+            )
+        if prev_time is not None and t_sec <= prev_time:
+            raise FilmsValidationError(
+                "INVALID_SHOT_TIMECODE",
+                (
+                    f"{clip_prefix}[Shot {shot_num}] timestamp 'At {raw_tc}' ({t_sec:.3f}s) must be strictly "
+                    f"greater than previous shot timestamp ({prev_time:.3f}s)."
+                ),
+                status_code=400,
+                details={"clip_index": clip_index, "shot_index": shot_num, "time_sec": t_sec, "prev_time_sec": prev_time},
+            )
+        if visible_duration_sec is not None:
+            vis_dur = float(visible_duration_sec)
+            if t_sec >= vis_dur or (vis_dur - t_sec) < (SHOT_END_MIN_REMAINING_SEC - 1e-6):
+                raise FilmsValidationError(
+                    "INVALID_SHOT_TIMECODE",
+                    (
+                        f"{clip_prefix}[Shot {shot_num}] timestamp 'At {raw_tc}' ({t_sec:.3f}s) exceeds "
+                        f"valid cut ceiling {vis_dur - SHOT_END_MIN_REMAINING_SEC:.2f}s "
+                        f"(visible_duration_sec={vis_dur:.2f}s requires >= {SHOT_END_MIN_REMAINING_SEC:.2f}s remaining)."
+                    ),
+                    status_code=400,
+                    details={
+                        "clip_index": clip_index,
+                        "shot_index": shot_num,
+                        "time_sec": t_sec,
+                        "visible_duration_sec": round(vis_dur, 2),
+                        "min_remaining_sec": SHOT_END_MIN_REMAINING_SEC,
+                    },
+                )
+        parsed.append({"shot_index": shot_num, "time_sec": t_sec, "raw_timecode": raw_tc})
+        prev_shot = shot_num
+        prev_time = t_sec
+    return parsed
+
+
+def partition_episode_render_segments(clips: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Deterministically partitions ordered episode clips `1..N` into `single` (`clip_<NN>.mp4`)
+    and maximal `chain` (`chain_<SS>_to_<EE>.mp4`) render segments while strictly enforcing:
+      - Clip #1 never sets `chain_from_previous=True` (`INVALID_CHAIN_ON_FIRST_CLIP`)
+      - Every single pass (`num_frames` unchained or `window_frames` chained) `<= 362`
+        (`CLIP_DURATION_EXCEEDS_TRAINED_LIMIT`)
+      - Every continuous chain run total visible frames `<= 1,440` (`CHAIN_RUN_DURATION_EXCEEDED`).
+    """
+    ordered = [dict(c) for c in (clips or []) if isinstance(c, Mapping)]
+    if not ordered:
+        return []
+
+    segments: List[Dict[str, Any]] = []
+    cur_clips: List[Dict[str, Any]] = []
+    cur_indices: List[int] = []
+    cur_visible_frames = 0
+
+    def _flush() -> None:
+        nonlocal cur_clips, cur_indices, cur_visible_frames
+        if not cur_clips:
+            return
+        start_idx = cur_indices[0]
+        end_idx = cur_indices[-1]
+        is_chain = len(cur_clips) > 1
+        ckpt = f"chain_{start_idx:02d}_to_{end_idx:02d}.mp4" if is_chain else f"clip_{start_idx:02d}.mp4"
+        draft_ckpt = f"draft_chain_{start_idx:02d}_to_{end_idx:02d}.mp4" if is_chain else f"draft_clip_{start_idx:02d}.mp4"
+        segments.append(
+            {
+                "kind": "chain" if is_chain else "single",
+                "start_clip_index": start_idx,
+                "end_clip_index": end_idx,
+                "clip_indices": list(cur_indices),
+                "clips": list(cur_clips),
+                "total_visible_frames": int(cur_visible_frames),
+                "checkpoint_filename": ckpt,
+                "draft_checkpoint_filename": draft_ckpt,
+            }
+        )
+        cur_clips = []
+        cur_indices = []
+        cur_visible_frames = 0
+
+    for pos, clip in enumerate(ordered, start=1):
+        c_idx = int(clip.get("clip_index") or pos)
+        chained = bool(clip.get("chain_from_previous", False))
+        c_frames = validate_clip_num_frames(
+            clip.get("num_frames", CLIP_NUM_FRAMES),
+            allowed_frames=VALID_CLIP_NUM_FRAMES,
+            default=CLIP_NUM_FRAMES,
+            allow_default_if_none=True,
+        )
+        if pos == 1 and chained:
+            raise FilmsValidationError(
+                "INVALID_CHAIN_ON_FIRST_CLIP",
+                "Clip 1 cannot set chain_from_previous=true.",
+                status_code=400,
+                details={"clip_index": c_idx},
+            )
+        if chained:
+            cont = resolve_clip_continuation(
+                c_frames,
+                chain_from_previous=True,
+                raw_continuation=clip.get("continuation") if isinstance(clip.get("continuation"), Mapping) else None,
+            )
+            assert cont is not None
+            vis_add = int(cont["extension_frames"])
+            if (cur_visible_frames + vis_add) > MAX_CHAIN_RUN_FRAMES:
+                raise FilmsValidationError(
+                    "CHAIN_RUN_DURATION_EXCEEDED",
+                    (
+                        f"Continuous chain run starting at Clip {cur_indices[0]} through Clip {c_idx} "
+                        f"totals {cur_visible_frames + vis_add} visible frames "
+                        f"({(cur_visible_frames + vis_add) / float(CLIP_FPS):.2f}s), exceeding the "
+                        f"{MAX_CHAIN_RUN_FRAMES}-frame (60.0s) continuous chain limit."
+                    ),
+                    status_code=400,
+                    details={
+                        "start_clip_index": cur_indices[0],
+                        "clip_index": c_idx,
+                        "total_visible_frames": cur_visible_frames + vis_add,
+                        "max_chain_run_frames": MAX_CHAIN_RUN_FRAMES,
+                    },
+                )
+            cur_clips.append(clip)
+            cur_indices.append(c_idx)
+            cur_visible_frames += vis_add
+        else:
+            _flush()
+            cur_clips = [clip]
+            cur_indices = [c_idx]
+            cur_visible_frames = int(c_frames)
+
+    _flush()
+    return segments
 
 
 def resolve_aspect_ratio_dimensions(
@@ -1593,7 +2279,11 @@ _DIALOGUE_LANG_PREFIX_RE = re.compile(r"^\[\s*([^\[\]]+?)\s*\](.*)$", flags=re.D
 _VALID_LANG_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9\s\-/]{0,31}$")
 _DIALOGUE_DECORATIVE_RE = re.compile(r"(?:~{2,}|[•▪◦])")
 _SHOT_MARKER_RE = re.compile(r"\[Shot\s+(\d+)\]", flags=re.IGNORECASE)
-_SUMMARY_TASK_PREFIX_RE = re.compile(r"^\s*\[[^\]]*reference\s+generation[^\]]*\]\s*", flags=re.IGNORECASE)
+_SUMMARY_TASK_PREFIX_RE = re.compile(
+    r"^\s*\[(?:\s*(?:video\s+continuation|reference\s+generation|keyframe\s+completion|audio\s+reference)\s*"
+    r"(?:\+\s*(?:video\s+continuation|reference\s+generation|keyframe\s+completion|audio\s+reference)\s*)*)\]\s*",
+    flags=re.IGNORECASE,
+)
 _CANNED_SOUNDSCAPE_RE = re.compile(
     r"\s*" + re.escape(CANNED_SOUNDSCAPE_SPEECH_SUFFIX) + r"\s*",
     flags=re.IGNORECASE,
@@ -1847,22 +2537,24 @@ def normalize_voice_references(
             status_code=400,
         )
 
+    layout = compute_visual_slot_layout(visual_references)
     person_slots_by_fid: Dict[str, int] = {}
     person_slots: List[int] = []
-    valid_visual_slots: set[int] = set()
-    for idx, ref in enumerate(visual_references or [], start=1):
-        if not isinstance(ref, Mapping):
+    valid_subject_slots: set[int] = set()
+    for entry in layout["entries"]:
+        subj_slot = entry["subject_slot"]
+        if subj_slot is None:
             continue
-        slot = int(ref.get("picture_slot") or idx)
-        valid_visual_slots.add(slot)
+        valid_subject_slots.add(subj_slot)
+        ref = entry["ref"]
         rk = str(ref.get("kind") or "").strip().lower()
         rc = str(ref.get("category") or "").strip().lower()
         if rk == "person" or rc == "people":
-            person_slots.append(slot)
+            person_slots.append(subj_slot)
             for key_cand in (ref.get("object_path"), ref.get("id"), ref.get("drive_file_id")):
                 rfid = str(key_cand or "").strip()
                 if rfid:
-                    person_slots_by_fid[rfid] = slot
+                    person_slots_by_fid[rfid] = subj_slot
 
     used_person_slots: set[int] = set()
     total_dur = 0.0
@@ -1921,7 +2613,7 @@ def normalize_voice_references(
             elif raw_target_slot is not None and str(raw_target_slot).strip() != "":
                 try:
                     cand_slot = int(raw_target_slot)
-                    if not valid_visual_slots or cand_slot in valid_visual_slots:
+                    if (not visual_references) or (cand_slot in valid_subject_slots):
                         target_slot = cand_slot
                 except (TypeError, ValueError):
                     target_slot = None
@@ -2148,9 +2840,16 @@ def _default_retention_explanation(
     is_stylized: bool,
     *,
     marker: Optional[str] = None,
+    frame_role: str = "reference",
 ) -> str:
     eff_marker = str(marker or prov_info.get("recommended_marker") or "fully_preserved").strip().lower()
-    return build_default_retention_explanation(kind, eff_marker, prov_info, is_stylized)
+    return build_default_retention_explanation(
+        kind,
+        eff_marker,
+        prov_info,
+        is_stylized,
+        frame_role=frame_role,
+    )
 
 
 _RETENTION_MARKER_RE = re.compile(
@@ -2228,14 +2927,18 @@ def format_ref2va_prompt(
     retention_analysis: Optional[Union[Sequence[Any], Mapping[Any, Any], str]] = None,
     style_opening: str = "",
     visual_style: Optional[Mapping[str, Any]] = None,
+    chain_from_previous: bool = False,
+    visible_duration_sec: Optional[float] = None,
 ) -> str:
     """
     Thin structural 6-section MiniMax-H3 `Ref2VA` prompt assembler.
-    Preserves LLM-authored semantic `subject_definitions`, `retention_analysis`, and
-    pre-`[Shot 1]` `style_opening` while enforcing exact 6-header canonical order,
-    slot bijection (`1..K` visuals including `style` refs, `0..M` voices), official
-    retention marker + `- <explanation>` hygiene, conditional `r34l1sm` trigger
-    injection ONLY when `use_realism_lora=True`, and `non_diegetic_music: N/A` lock.
+    Supports independent `<Picture 1..K>` vs `<Subject 1..S>` numbering (normal references
+    get sequential `<Subject 1..S>` citing `<Picture k>`, pinned keyframes `start_frame` /
+    `middle_frame` / `end_frame` stand alone as `<Picture k>` with zero `<Subject>` wrapper),
+    dynamic `summary:` task-type tags (`video continuation`, `reference generation`,
+    `keyframe completion`, `audio reference`), official retention markers + explanations,
+    conditional `r34l1sm` trigger injection ONLY when `use_realism_lora=True`, and
+    `non_diegetic_music: N/A` lock.
     """
     refs_list = [dict(r) for r in (references or []) if isinstance(r, Mapping)]
     if not (1 <= len(refs_list) <= MAX_REFS_PER_CLIP):
@@ -2244,29 +2947,27 @@ def format_ref2va_prompt(
             f"Ref2VA formatting requires 1..{MAX_REFS_PER_CLIP} references; got {len(refs_list)}.",
             status_code=400,
         )
+    layout = compute_visual_slot_layout(refs_list)
     voices_list = normalize_voice_references(voice_references, visual_references=refs_list) if voice_references else []
     has_voices = len(voices_list) > 0
 
-    style_slots = [
-        int(r.get("picture_slot") or idx)
-        for idx, r in enumerate(refs_list, start=1)
-        if _norm_ref_kind(r) == "style"
-    ]
+    style_subject_slots = list(layout["style_subject_slots"])
     eff_visual_style = resolve_visual_style(
         episode_style=visual_style,
-        has_style_reference=bool(style_slots),
-        style_ref_slots=style_slots,
+        has_style_reference=bool(style_subject_slots),
+        style_ref_slots=style_subject_slots,
     )
     is_stylized = bool(eff_visual_style.get("is_stylized"))
 
-    ret_info_by_slot: Dict[int, Dict[str, Any]] = {}
-    for idx, ref in enumerate(refs_list, start=1):
-        slot = int(ref.get("picture_slot") or idx)
+    ret_info_by_pic: Dict[int, Dict[str, Any]] = {}
+    for entry in layout["entries"]:
+        pic_slot = entry["picture_slot"]
+        ref = entry["ref"]
         validate_visual_retention_mode(
             ref.get("retention_mode"),
-            field_label=f"Visual reference #{slot} retention_mode",
+            field_label=f"Visual reference #{pic_slot} retention_mode",
         )
-        ret_info_by_slot[slot] = resolve_effective_visual_retention(ref, eff_visual_style)
+        ret_info_by_pic[pic_slot] = resolve_effective_visual_retention(ref, eff_visual_style)
 
     if isinstance(render_profile, Mapping):
         wf = str(render_profile.get("workflow_mode") or "").strip().lower()
@@ -2278,12 +2979,24 @@ def format_ref2va_prompt(
     else:
         use_realism = not is_stylized
 
-    max_slot = len(refs_list)
+    max_pic_slot = layout["pic_count"]
+    max_subj_slot = layout["subject_count"]
     max_audio_slot = len(voices_list)
+    keyframe_slots_set = layout["keyframe_slots_set"]
+    pic_to_subject = layout["pic_to_subject"]
+    subject_to_pic = layout["subject_to_pic"]
+
+    def _convert_picture_token_for_scene(match: re.Match[str]) -> str:
+        k = int(match.group(1))
+        if k in keyframe_slots_set:
+            return f"<Picture {k}>"
+        if k in pic_to_subject:
+            return f"<Subject {pic_to_subject[k]}>"
+        return "the other person"
 
     def _clamp_or_format_subject_slot(match: re.Match[str]) -> str:
         n = int(match.group(1))
-        if 1 <= n <= max_slot:
+        if 1 <= n <= max_subj_slot:
             return f"<Subject {n}>"
         return "the other person"
 
@@ -2297,32 +3010,32 @@ def format_ref2va_prompt(
         t = str(text_in or "").strip()
         if not t:
             return ""
-        t = _PICTURE_TOKEN_RE.sub(_clamp_or_format_subject_slot, t)
+        t = _PICTURE_TOKEN_RE.sub(_convert_picture_token_for_scene, t)
         t = _ANGLE_SUBJECT_RE.sub(_clamp_or_format_subject_slot, t)
         t = _BARE_SUBJECT_RE.sub(_clamp_or_format_subject_slot, t)
         if max_audio_slot > 0:
             t = _AUDIO_TOKEN_RE.sub(_clamp_or_format_audio_slot, t)
-        set_slots = [
-            int(r.get("picture_slot") or idx)
-            for idx, r in enumerate(refs_list, start=1)
-            if _norm_ref_kind(r) == "set"
+        set_subj_slots = [
+            e["subject_slot"]
+            for e in layout["entries"]
+            if e["subject_slot"] is not None and e["kind"] == "set"
         ]
-        item_slots = [
-            int(r.get("picture_slot") or idx)
-            for idx, r in enumerate(refs_list, start=1)
-            if _norm_ref_kind(r) in ("weapon", "prop", "vehicle")
+        item_subj_slots = [
+            e["subject_slot"]
+            for e in layout["entries"]
+            if e["subject_slot"] is not None and e["kind"] in ("weapon", "prop", "vehicle")
         ]
-        if set_slots:
+        if set_subj_slots:
             def _sub_set(m: re.Match[str]) -> str:
                 n = int(m.group(1))
-                slot = set_slots[n - 1] if 1 <= n <= len(set_slots) else set_slots[0]
+                slot = set_subj_slots[n - 1] if 1 <= n <= len(set_subj_slots) else set_subj_slots[0]
                 return f"<Subject {slot}>"
             t = _ANGLE_SET_RE.sub(_sub_set, t)
             t = _BARE_SET_UNDERSCORE_RE.sub(_sub_set, t)
-        if item_slots:
+        if item_subj_slots:
             def _sub_item(m: re.Match[str]) -> str:
                 n = int(m.group(1))
-                slot = item_slots[n - 1] if 1 <= n <= len(item_slots) else item_slots[0]
+                slot = item_subj_slots[n - 1] if 1 <= n <= len(item_subj_slots) else item_subj_slots[0]
                 return f"<Subject {slot}>"
             t = _ANGLE_ITEM_RE.sub(_sub_item, t)
             t = _BARE_ITEM_UNDERSCORE_RE.sub(_sub_item, t)
@@ -2382,7 +3095,7 @@ def format_ref2va_prompt(
             eff_style_opening = re.sub(r"\s*\n+\s*", " ", pre_shot).strip()
         shots_body = post_shot
     if not eff_style_opening:
-        eff_style_opening = build_default_style_opening(eff_visual_style, style_ref_slots=style_slots)
+        eff_style_opening = build_default_style_opening(eff_visual_style, style_ref_slots=style_subject_slots)
     if not use_realism:
         eff_style_opening = re.sub(r"\br34l1sm\b[\.,:\s]*", "", eff_style_opening, flags=re.IGNORECASE).strip()
 
@@ -2395,11 +3108,35 @@ def format_ref2va_prompt(
     elif not _SHOT_MARKER_RE.search(shots_body):
         shots_body = f"[Shot 1] {shots_body}"
 
+    # Zero-ghost safety net for pinned keyframes in detailed_description: ensure every pinned <Picture k>
+    # has an official MiniMax-H3 anchor phrase in `shots_body` if not already cited there.
+    for entry in layout["entries"]:
+        if entry["subject_slot"] is not None:
+            continue
+        k = entry["picture_slot"]
+        role = entry["frame_role"]
+        pic_pat = re.compile(rf"<\s*Picture\s+{k}\s*>", flags=re.IGNORECASE)
+        if not pic_pat.search(shots_body):
+            if role == "start_frame":
+                m_s1 = re.match(r"^(\[Shot\s+1\][ \t]*)", shots_body, flags=re.IGNORECASE)
+                if m_s1:
+                    rest = shots_body[m_s1.end():].strip()
+                    shots_body = f"{m_s1.group(1)}Opening cleanly, the shot begins from <Picture {k}>. {rest}".strip()
+                else:
+                    shots_body = f"Opening cleanly, the shot begins from <Picture {k}>. {shots_body}".strip()
+            elif role == "middle_frame":
+                t_val = entry.get("keyframe_time_sec")
+                t_clause = f" at {float(t_val):.1f}s" if t_val is not None else ""
+                shots_body = shots_body.rstrip() + f" Midway through{t_clause}, the shot's keyframe corresponds to <Picture {k}>."
+            elif role == "end_frame":
+                shots_body = shots_body.rstrip() + f" At the conclusion, the shot ends on <Picture {k}>."
+
     desc_body = f"{eff_style_opening}\n{shots_body}"
 
     # Detect all [Shot k] markers present in shots_body for retention_analysis defaults
     shot_nums = sorted({int(m.group(1)) for m in _SHOT_MARKER_RE.finditer(shots_body)}) or [1]
     shot_list_str = ", ".join(f"[Shot {n}]" for n in shot_nums)
+    last_shot_num = shot_nums[-1]
 
     summary_clean = _to_subject_tokens(summary)
     summary_clean = _SUMMARY_TASK_PREFIX_RE.sub("", summary_clean).strip()
@@ -2413,30 +3150,34 @@ def format_ref2va_prompt(
         first_sentence = re.split(r"(?<=[.!?])\s+", plain_desc, maxsplit=1)[0].strip()
         summary_clean = first_sentence or plain_desc
 
-    # Ensure every attached visual reference slot 1..K is cited in summary or detailed_description (0 ghost refs)
+    # Ensure every attached normal visual reference `<Subject 1..S>` is cited in summary or detailed_description
     combined_scene_text = f"{summary_clean}\n{desc_body}"
-    for idx, ref in enumerate(refs_list, start=1):
-        slot = int(ref.get("picture_slot") or idx)
-        pat = re.compile(rf"<\s*(?:Subject|Picture)\s+{slot}\s*>", flags=re.IGNORECASE)
+    for entry in layout["entries"]:
+        s_slot = entry["subject_slot"]
+        pic_slot = entry["picture_slot"]
+        ref = entry["ref"]
+        if s_slot is None:
+            continue
+        pat = re.compile(rf"<\s*Subject\s+{s_slot}\s*>", flags=re.IGNORECASE)
         if not pat.search(combined_scene_text):
-            kind = _norm_ref_kind(ref)
-            locked_marker = ret_info_by_slot[slot]["locked_marker"]
+            kind = entry["kind"]
+            locked_marker = ret_info_by_pic[pic_slot]["locked_marker"]
             if locked_marker == "attribute_transfer":
                 if kind == "style":
-                    suffix = f" Rendered in the visual style of <Subject {slot}>."
+                    suffix = f" Rendered in the visual style of <Subject {s_slot}>."
                 else:
-                    suffix = f" Rendered with visual attributes transferred from <Subject {slot}>."
+                    suffix = f" Rendered with visual attributes transferred from <Subject {s_slot}>."
             elif locked_marker == "weak_reference":
-                suffix = f" Loosely inspired by the mood and composition of <Subject {slot}>."
+                suffix = f" Loosely inspired by the mood and composition of <Subject {s_slot}>."
             elif kind == "style":
-                suffix = f" Rendered with visual style cues from <Subject {slot}>."
+                suffix = f" Rendered with visual style cues from <Subject {s_slot}>."
             elif kind == "set":
-                suffix = f" Set inside <Subject {slot}>."
+                suffix = f" Set inside <Subject {s_slot}>."
             elif kind in ("weapon", "prop", "vehicle"):
                 albl = clean_asset_label(ref, fallback_kind=kind)
-                suffix = f" Featuring <Subject {slot}> ({albl}) in the action."
+                suffix = f" Featuring <Subject {s_slot}> ({albl}) in the action."
             else:
-                suffix = f" With <Subject {slot}> in frame."
+                suffix = f" With <Subject {s_slot}> in frame."
             summary_clean = (summary_clean.rstrip(". ") + "." + suffix).strip()
             combined_scene_text = f"{summary_clean}\n{desc_body}"
 
@@ -2453,12 +3194,20 @@ def format_ref2va_prompt(
             summary_clean = (summary_clean.rstrip(". ") + "." + vsuffix).strip()
             combined_scene_text = f"{summary_clean}\n{desc_body}"
 
-    task_prefix = "[reference generation + audio reference]" if has_voices else "[reference generation]"
+    expected_tags = build_expected_summary_task_tags(
+        chain_from_previous=bool(chain_from_previous),
+        has_normal_references=max_subj_slot > 0,
+        has_keyframes=bool(keyframe_slots_set),
+        has_voices=has_voices,
+    )
+    task_prefix = "[" + " + ".join(expected_tags) + "]"
     summary_prefix = f"{task_prefix} r34l1sm " if use_realism else f"{task_prefix} "
     summary_line = f"{summary_prefix}{summary_clean}".strip()
 
-    # Parse optional LLM-authored subject_definitions lines by slot (preserving semantic content!)
-    llm_visual_defs: Dict[int, str] = {}
+    # Parse optional LLM-authored subject_definitions lines cleanly by independent `<Subject s>`,
+    # standalone pinned `<Picture k>`, and `<Audio j>`.
+    llm_subject_defs: Dict[int, str] = {}
+    llm_keyframe_defs: Dict[int, str] = {}
     llm_audio_defs: Dict[int, str] = {}
     for raw_line in _flatten_section_lines(subject_definitions):
         line = re.sub(r"^\s*[-*•]\s*", "", raw_line).strip()
@@ -2470,38 +3219,72 @@ def format_ref2va_prompt(
         if am and not _ANGLE_SUBJECT_RE.match(line) and not _PICTURE_TOKEN_RE.match(line):
             aslot = int(am.group(1))
             if 1 <= aslot <= max_audio_slot and aslot not in llm_audio_defs:
-                line = _AUDIO_TOKEN_RE.sub(lambda m: f"<Audio {int(m.group(1))}>" if 1 <= int(m.group(1)) <= max_audio_slot else "", line)
-                line = _ANGLE_SUBJECT_RE.sub(lambda m: f"<Subject {int(m.group(1))}>" if 1 <= int(m.group(1)) <= max_slot else "the speaker", line)
+                line = _AUDIO_TOKEN_RE.sub(
+                    lambda m: f"<Audio {int(m.group(1))}>" if 1 <= int(m.group(1)) <= max_audio_slot else "",
+                    line,
+                )
+                line = _ANGLE_SUBJECT_RE.sub(
+                    lambda m: f"<Subject {int(m.group(1))}>" if 1 <= int(m.group(1)) <= max_subj_slot else "the speaker",
+                    line,
+                )
                 llm_audio_defs[aslot] = re.sub(r"\s+", " ", line).strip()
             continue
+
+        # Standalone pinned keyframe definition line MUST start with `<Picture k>` where k is a pinned keyframe slot
+        lead_pic = re.match(r"^<\s*Picture\s+(\d+)\s*>", line, flags=re.IGNORECASE)
+        if lead_pic:
+            pk = int(lead_pic.group(1))
+            if pk in keyframe_slots_set and pk not in llm_keyframe_defs:
+                norm_kf = _PICTURE_TOKEN_RE.sub(
+                    lambda m: f"<Picture {int(m.group(1))}>" if 1 <= int(m.group(1)) <= max_pic_slot else f"<Picture {pk}>",
+                    line,
+                )
+                norm_kf = _ANGLE_SUBJECT_RE.sub(
+                    lambda m: f"<Subject {int(m.group(1))}>" if 1 <= int(m.group(1)) <= max_subj_slot else "the subject",
+                    norm_kf,
+                )
+                llm_keyframe_defs[pk] = re.sub(r"\s+", " ", norm_kf).strip()
+            continue
+
         sm = _ANGLE_SUBJECT_RE.search(line) or _BARE_SUBJECT_RE.search(line)
         pm = _PICTURE_TOKEN_RE.search(line)
-        slot_num: Optional[int] = None
+        subj_num: Optional[int] = None
         if sm:
-            slot_num = int(sm.group(1))
+            cand_s = int(sm.group(1))
+            if 1 <= cand_s <= max_subj_slot:
+                subj_num = cand_s
         elif pm:
-            slot_num = int(pm.group(1))
-        if slot_num is not None and 1 <= slot_num <= max_slot and slot_num not in llm_visual_defs:
-            # Normalize out-of-range references inside definition line safely
+            cand_p = int(pm.group(1))
+            if cand_p in pic_to_subject:
+                subj_num = pic_to_subject[cand_p]
+
+        if subj_num is not None and subj_num not in llm_subject_defs:
+            expected_pic = subject_to_pic[subj_num]
+            cited_pics = [int(m.group(1)) for m in _PICTURE_TOKEN_RE.finditer(line)]
+            if cited_pics and expected_pic not in cited_pics:
+                # Line explicitly cited a different `<Picture ...>` (e.g., an LLM mistakenly wrapped a keyframe in <Subject>)
+                continue
+
             def _norm_sub_def(m: re.Match[str]) -> str:
                 n = int(m.group(1))
-                return f"<Subject {n}>" if 1 <= n <= max_slot else f"<Subject {slot_num}>"
+                return f"<Subject {n}>" if 1 <= n <= max_subj_slot else f"<Subject {subj_num}>"
 
             def _norm_pic_def(m: re.Match[str]) -> str:
                 n = int(m.group(1))
-                return f"<Picture {n}>" if 1 <= n <= max_slot else f"<Picture {slot_num}>"
+                return f"<Picture {n}>" if 1 <= n <= max_pic_slot else f"<Picture {expected_pic}>"
 
             norm_ln = _ANGLE_SUBJECT_RE.sub(_norm_sub_def, line)
             norm_ln = _BARE_SUBJECT_RE.sub(_norm_sub_def, norm_ln)
             norm_ln = _PICTURE_TOKEN_RE.sub(_norm_pic_def, norm_ln)
-            if not re.search(rf"<\s*Subject\s+{slot_num}\s*>", norm_ln, flags=re.IGNORECASE):
-                norm_ln = f"<Subject {slot_num}>: {norm_ln}"
-            if not re.search(rf"<\s*Picture\s+{slot_num}\s*>", norm_ln, flags=re.IGNORECASE):
-                norm_ln = norm_ln.rstrip(". ") + f" (from <Picture {slot_num}>)."
-            llm_visual_defs[slot_num] = re.sub(r"\s+", " ", norm_ln).strip()
+            if not re.search(rf"<\s*Subject\s+{subj_num}\s*>", norm_ln, flags=re.IGNORECASE):
+                norm_ln = f"<Subject {subj_num}>: {norm_ln}"
+            if not re.search(rf"<\s*Picture\s+{expected_pic}\s*>", norm_ln, flags=re.IGNORECASE):
+                norm_ln = norm_ln.rstrip(". ") + f" (from <Picture {expected_pic}>)."
+            llm_subject_defs[subj_num] = re.sub(r"\s+", " ", norm_ln).strip()
 
-    # Parse optional LLM-authored retention_analysis lines by slot (preserving markers + explanations!)
-    llm_visual_ret: Dict[int, str] = {}
+    # Parse optional LLM-authored retention_analysis lines cleanly
+    llm_subject_ret: Dict[int, str] = {}
+    llm_keyframe_ret: Dict[int, str] = {}
     llm_audio_ret: Dict[int, str] = {}
     for raw_line in _flatten_section_lines(retention_analysis):
         line = re.sub(r"^\s*[-*•]\s*", "", raw_line).strip()
@@ -2511,36 +3294,102 @@ def format_ref2va_prompt(
         line = re.sub(r"\s+", " ", line).strip()
         if not line:
             continue
-        am = _AUDIO_TOKEN_RE.search(line)
-        if am and not _ANGLE_SUBJECT_RE.match(line):
+        head = line.split(":", 1)[0]
+        am = _AUDIO_TOKEN_RE.search(head) or _AUDIO_TOKEN_RE.search(line)
+        if am and not _ANGLE_SUBJECT_RE.match(head) and not _PICTURE_TOKEN_RE.match(head):
             aslot = int(am.group(1))
             if 1 <= aslot <= max_audio_slot and aslot not in llm_audio_ret:
                 llm_audio_ret[aslot] = line
             continue
+        lead_pic_ret = re.match(r"^<\s*Picture\s+(\d+)\s*>", head, flags=re.IGNORECASE)
+        if lead_pic_ret:
+            pk = int(lead_pic_ret.group(1))
+            if pk in keyframe_slots_set and pk not in llm_keyframe_ret:
+                llm_keyframe_ret[pk] = line
+            elif pk in pic_to_subject and pic_to_subject[pk] not in llm_subject_ret:
+                llm_subject_ret[pic_to_subject[pk]] = line
+            continue
         sm = (
-            _ANGLE_SUBJECT_RE.search(line.split(":", 1)[0])
-            or _BARE_SUBJECT_RE.search(line.split(":", 1)[0])
-            or _PICTURE_TOKEN_RE.search(line.split(":", 1)[0])
+            _ANGLE_SUBJECT_RE.search(head)
+            or _BARE_SUBJECT_RE.search(head)
             or _ANGLE_SUBJECT_RE.search(line)
             or _BARE_SUBJECT_RE.search(line)
-            or _PICTURE_TOKEN_RE.search(line)
         )
         if sm:
-            slot_num = int(sm.group(1))
-            if 1 <= slot_num <= max_slot and slot_num not in llm_visual_ret:
-                llm_visual_ret[slot_num] = line
+            s_num = int(sm.group(1))
+            if 1 <= s_num <= max_subj_slot and s_num not in llm_subject_ret:
+                llm_subject_ret[s_num] = line
 
     subj_def_lines: List[str] = []
     retention_lines: List[str] = []
-    for idx, ref in enumerate(refs_list, start=1):
-        slot = int(ref.get("picture_slot") or idx)
-        kind = _norm_ref_kind(ref)
+    for entry in layout["entries"]:
+        pic_slot = entry["picture_slot"]
+        s_slot = entry["subject_slot"]
+        role = entry["frame_role"]
+        kind = entry["kind"]
+        ref = entry["ref"]
         prov_info = resolve_effective_clip_provenance(ref, eff_visual_style)
-        ret_info = ret_info_by_slot[slot]
+        ret_info = ret_info_by_pic[pic_slot]
         locked_marker = ret_info["locked_marker"]
 
-        # Subject definition line: preserve LLM semantic line unless missing or invalidly calling asset/style a "location environment"
-        cand_def = llm_visual_defs.get(slot)
+        if s_slot is None:
+            # Pinned Keyframe (`start_frame` / `middle_frame` / `end_frame`) -> standalone `<Picture k>`
+            cand_kf_def = llm_keyframe_defs.get(pic_slot)
+            if cand_kf_def:
+                subj_def_lines.append(cand_kf_def)
+            elif role == "start_frame":
+                subj_def_lines.append(
+                    f"<Picture {pic_slot}> is the first frame of [Shot 1], establishing the opening framing, subject pose, and lighting."
+                )
+            elif role == "middle_frame":
+                t_val = entry.get("keyframe_time_sec")
+                t_clause = f" at {float(t_val):.1f}s" if t_val is not None else ""
+                subj_def_lines.append(
+                    f"<Picture {pic_slot}> is the keyframe of [Shot 1], establishing the mid-clip composition and spatial transition{t_clause}."
+                )
+            else:  # end_frame
+                subj_def_lines.append(
+                    f"<Picture {pic_slot}> is the last frame of [Shot {last_shot_num}], establishing the concluding framing and destination state."
+                )
+
+            role_scope_label = (
+                "[Shot 1] first frame"
+                if role == "start_frame"
+                else (
+                    "[Shot 1] keyframe"
+                    if role == "middle_frame"
+                    else f"[Shot {last_shot_num}] last frame"
+                )
+            )
+            default_expl = _default_retention_explanation(
+                kind, prov_info, is_stylized, marker=locked_marker, frame_role=role
+            )
+            cand_kf_ret = llm_keyframe_ret.get(pic_slot)
+            if cand_kf_ret:
+                parsed_ret = _parse_retention_analysis_line(cand_kf_ret)
+                scope_str = parsed_ret["scope_str"] or role_scope_label
+                expl = ""
+                if parsed_ret["raw_marker"] == locked_marker:
+                    expl = parsed_ret["explanation"]
+                    if not expl and parsed_ret["after_marker"]:
+                        cand_e = re.sub(r"^[\-\u2013\u2014:\.,\s]+", "", parsed_ret["after_marker"]).strip()
+                        if cand_e.strip(" .!?,;:-\u2013\u2014"):
+                            expl = cand_e
+                if not expl:
+                    expl = default_expl
+                expl = _to_subject_tokens(expl)
+                expl = _SPEAKER_ID_RE.sub("", expl)
+                expl = re.sub(r"\s+([.,;:!?])", r"\1", expl)
+                expl = re.sub(r"\s+", " ", expl).strip()
+                if expl and expl[-1] not in ".!?":
+                    expl += "."
+                retention_lines.append(f"<Picture {pic_slot}> ({scope_str}): {locked_marker} - {expl}")
+            else:
+                retention_lines.append(f"<Picture {pic_slot}> ({role_scope_label}): {locked_marker} - {default_expl}")
+            continue
+
+        # Normal visual reference (`frame_role == "reference"`) -> `<Subject s>` citing `<Picture k>`
+        cand_def = llm_subject_defs.get(s_slot)
         if cand_def and not (kind in ("weapon", "prop", "vehicle", "style") and "location environment" in cand_def.lower()):
             subj_def_lines.append(cand_def)
         else:
@@ -2548,125 +3397,124 @@ def format_ref2va_prompt(
             if locked_marker == "attribute_transfer":
                 if kind == "style":
                     subj_def_lines.append(
-                        f"<Subject {slot}> is the visual rendering style from <Picture {slot}> "
+                        f"<Subject {s_slot}> is the visual rendering style from <Picture {pic_slot}> "
                         f"(surface texture, shading model, form language, and color palette only; "
                         f"its depicted subjects, objects, and layout remain separate from target scene content)."
                     )
                 elif kind == "person":
                     subj_def_lines.append(
-                        f"<Subject {slot}> supplies transferable visual attributes from the person in <Picture {slot}> "
+                        f"<Subject {s_slot}> supplies transferable visual attributes from the person in <Picture {pic_slot}> "
                         f"(such as wardrobe palette, styling, or surface treatment) applied onto the target scene."
                     )
                 elif kind in ("weapon", "prop", "vehicle"):
                     subj_def_lines.append(
-                        f"<Subject {slot}> supplies transferable visual attributes from the {kind} ({albl}) in <Picture {slot}> "
+                        f"<Subject {s_slot}> supplies transferable visual attributes from the {kind} ({albl}) in <Picture {pic_slot}> "
                         f"(such as finish, color scheme, or design motifs) applied onto the target scene."
                     )
                 else:
                     subj_def_lines.append(
-                        f"<Subject {slot}> supplies transferable lighting, color palette, and surface atmosphere cues "
-                        f"from <Picture {slot}> applied onto the target scene."
+                        f"<Subject {s_slot}> supplies transferable lighting, color palette, and surface atmosphere cues "
+                        f"from <Picture {pic_slot}> applied onto the target scene."
                     )
             elif locked_marker == "weak_reference":
                 if kind == "style":
                     subj_def_lines.append(
-                        f"<Subject {slot}> serves as loose stylistic, atmospheric, and color-mood inspiration from <Picture {slot}>."
+                        f"<Subject {s_slot}> serves as loose stylistic, atmospheric, and color-mood inspiration from <Picture {pic_slot}>."
                     )
                 elif kind == "person":
                     subj_def_lines.append(
-                        f"<Subject {slot}> serves as loose visual archetype, styling, and mood inspiration from <Picture {slot}>."
+                        f"<Subject {s_slot}> serves as loose visual archetype, styling, and mood inspiration from <Picture {pic_slot}>."
                     )
                 elif kind in ("weapon", "prop", "vehicle"):
                     subj_def_lines.append(
-                        f"<Subject {slot}> serves as loose category, aesthetic, and mood inspiration from the {kind} ({albl}) in <Picture {slot}>."
+                        f"<Subject {s_slot}> serves as loose category, aesthetic, and mood inspiration from the {kind} ({albl}) in <Picture {pic_slot}>."
                     )
                 else:
                     subj_def_lines.append(
-                        f"<Subject {slot}> serves as loose spatial, compositional, and atmospheric inspiration from <Picture {slot}>."
+                        f"<Subject {s_slot}> serves as loose spatial, compositional, and atmospheric inspiration from <Picture {pic_slot}>."
                     )
             elif kind == "style":
                 if locked_marker == "fully_preserved":
                     subj_def_lines.append(
-                        f"<Subject {slot}> is the visual style and compositional reference from <Picture {slot}>, "
+                        f"<Subject {s_slot}> is the visual style and compositional reference from <Picture {pic_slot}>, "
                         f"preserving its rendering treatment, color palette, shading, and recognizable visual elements."
                     )
                 else:
                     subj_def_lines.append(
-                        f"<Subject {slot}> is the visual style reference from <Picture {slot}>, "
+                        f"<Subject {s_slot}> is the visual style reference from <Picture {pic_slot}>, "
                         f"retaining recognizable stylistic elements and motifs while adapting them to the scene."
                     )
             elif kind == "person":
                 if locked_marker == "fully_preserved":
                     if is_stylized and prov_info["provenance"] == "stylized":
                         subj_def_lines.append(
-                            f"<Subject {slot}> is the already-stylized character in <Picture {slot}>, retaining recognizable appearance and existing stylized visual treatment."
+                            f"<Subject {s_slot}> is the already-stylized character in <Picture {pic_slot}>, retaining recognizable appearance and existing stylized visual treatment."
                         )
                     else:
                         subj_def_lines.append(
-                            f"<Subject {slot}> is the person in <Picture {slot}>, preserving facial likeness, build, hair, and outfit details."
+                            f"<Subject {s_slot}> is the person in <Picture {pic_slot}>, preserving facial likeness, build, hair, and outfit details."
                         )
                 elif not is_stylized:
                     subj_def_lines.append(
-                        f"<Subject {slot}> is the person in <Picture {slot}>, retaining recognizable facial identity and build while allowing wardrobe and lighting details to adapt."
+                        f"<Subject {s_slot}> is the person in <Picture {pic_slot}>, retaining recognizable facial identity and build while allowing wardrobe and lighting details to adapt."
                     )
                 elif prov_info["provenance"] == "stylized":
                     subj_def_lines.append(
-                        f"<Subject {slot}> is the already-stylized character in <Picture {slot}>, retaining core identity and silhouette while adapting details to the scene."
+                        f"<Subject {s_slot}> is the already-stylized character in <Picture {pic_slot}>, retaining core identity and silhouette while adapting details to the scene."
                     )
                 else:
                     subj_def_lines.append(
-                        f"<Subject {slot}> is the character based on identity anchors from <Picture {slot}> "
+                        f"<Subject {s_slot}> is the character based on identity anchors from <Picture {pic_slot}> "
                         f"(recognizable facial silhouette, hairstyle, build, and outfit color cues, rendered in the active target visual style)."
                     )
             elif kind in ("weapon", "prop", "vehicle"):
                 if locked_marker == "fully_preserved":
                     if is_stylized and prov_info["provenance"] == "stylized":
                         subj_def_lines.append(
-                            f"<Subject {slot}> is the already-stylized {kind} ({albl}) in <Picture {slot}>, retaining its design and existing stylized rendering."
+                            f"<Subject {s_slot}> is the already-stylized {kind} ({albl}) in <Picture {pic_slot}>, retaining its design and existing stylized rendering."
                         )
                     else:
                         subj_def_lines.append(
-                            f"<Subject {slot}> is the {kind} ({albl}) in <Picture {slot}>, preserving its shape, proportions, and material details."
+                            f"<Subject {s_slot}> is the {kind} ({albl}) in <Picture {pic_slot}>, preserving its shape, proportions, and material details."
                         )
                 elif not is_stylized:
                     subj_def_lines.append(
-                        f"<Subject {slot}> is the {kind} ({albl}) in <Picture {slot}>, retaining recognizable silhouette and core design while allowing surface details and lighting to adapt."
+                        f"<Subject {s_slot}> is the {kind} ({albl}) in <Picture {pic_slot}>, retaining recognizable silhouette and core design while allowing surface details and lighting to adapt."
                     )
                 elif prov_info["provenance"] == "stylized":
                     subj_def_lines.append(
-                        f"<Subject {slot}> is the already-stylized {kind} ({albl}) in <Picture {slot}>, retaining core silhouette while adapting stylized details to the action."
+                        f"<Subject {s_slot}> is the already-stylized {kind} ({albl}) in <Picture {pic_slot}>, retaining core silhouette while adapting stylized details to the action."
                     )
                 else:
                     subj_def_lines.append(
-                        f"<Subject {slot}> is the {kind} ({albl}) based on silhouette and design cues from <Picture {slot}>, rendered in the active target visual style."
+                        f"<Subject {s_slot}> is the {kind} ({albl}) based on silhouette and design cues from <Picture {pic_slot}>, rendered in the active target visual style."
                     )
             else:  # set
                 if locked_marker == "fully_preserved":
                     if is_stylized and prov_info["provenance"] == "stylized":
                         subj_def_lines.append(
-                            f"<Subject {slot}> is the already-stylized environment in <Picture {slot}>, preserving its spatial layout and existing stylized surfaces."
+                            f"<Subject {s_slot}> is the already-stylized environment in <Picture {pic_slot}>, preserving its spatial layout and existing stylized surfaces."
                         )
                     else:
                         subj_def_lines.append(
-                            f"<Subject {slot}> is the environment in <Picture {slot}>, preserving its full spatial layout, architectural surfaces, and lighting."
+                            f"<Subject {s_slot}> is the environment in <Picture {pic_slot}>, preserving its full spatial layout, architectural surfaces, and lighting."
                         )
                 elif not is_stylized:
                     subj_def_lines.append(
-                        f"<Subject {slot}> is the environment in <Picture {slot}>, supplying spatial layout and architectural context."
+                        f"<Subject {s_slot}> is the environment in <Picture {pic_slot}>, supplying spatial layout and architectural context."
                     )
                 elif prov_info["provenance"] == "stylized":
                     subj_def_lines.append(
-                        f"<Subject {slot}> is the already-stylized environment in <Picture {slot}>, retaining spatial layout while adapting framing and lighting."
+                        f"<Subject {s_slot}> is the already-stylized environment in <Picture {pic_slot}>, retaining spatial layout while adapting framing and lighting."
                     )
                 else:
                     subj_def_lines.append(
-                        f"<Subject {slot}> is the environment layout inspired by <Picture {slot}>, rebuilt with geometry, surfaces, and lighting native to the active target visual style."
+                        f"<Subject {s_slot}> is the environment layout inspired by <Picture {pic_slot}>, rebuilt with geometry, surfaces, and lighting native to the active target visual style."
                     )
 
         # Retention analysis line: deterministically stamp locked_marker (zero LLM marker drift!)
-        # Keep coherent LLM explanation ONLY when LLM authored for the exact locked_marker.
         default_expl = _default_retention_explanation(kind, prov_info, is_stylized, marker=locked_marker)
-        cand_ret = llm_visual_ret.get(slot)
+        cand_ret = llm_subject_ret.get(s_slot)
         if cand_ret:
             parsed_ret = _parse_retention_analysis_line(cand_ret)
             scope_str = parsed_ret["scope_str"] or f"appears in {shot_list_str}"
@@ -2679,16 +3527,15 @@ def format_ref2va_prompt(
                         expl = cand_e
             if not expl:
                 expl = default_expl
-            # Normalize any slot tokens inside explanation
             expl = _to_subject_tokens(expl)
             expl = _SPEAKER_ID_RE.sub("", expl)
             expl = re.sub(r"\s+([.,;:!?])", r"\1", expl)
             expl = re.sub(r"\s+", " ", expl).strip()
             if expl and expl[-1] not in ".!?":
                 expl += "."
-            retention_lines.append(f"<Subject {slot}> ({scope_str}): {locked_marker} - {expl}")
+            retention_lines.append(f"<Subject {s_slot}> ({scope_str}): {locked_marker} - {expl}")
         else:
-            retention_lines.append(f"<Subject {slot}> (appears in {shot_list_str}): {locked_marker} - {default_expl}")
+            retention_lines.append(f"<Subject {s_slot}> (appears in {shot_list_str}): {locked_marker} - {default_expl}")
 
     for v in voices_list:
         aslot = int(v["audio_slot"])
@@ -2782,25 +3629,28 @@ def validate_ref2va_prompt(
     visual_style: Optional[Mapping[str, Any]] = None,
     strict_style_sections: bool = False,
     clip_index: Optional[int] = None,
+    chain_from_previous: bool = False,
+    visible_duration_sec: Optional[float] = None,
 ) -> Dict[str, str]:
     """
     Technical-only MiniMax-H3 `Ref2VA` prompt validator (zero creative-prose keyword blacklists):
       1. Exact 6 lowercase headers in order and non-empty (`INVALID_REF2VA_SCHEMA`).
-      2. `1 <= len(references) <= 9` and 100% `<Picture 1..K>` / `<Subject 1..K>` bijection
-         with zero out-of-range slots (`INVALID_PICTURE_SLOT`) and zero ghost references
+      2. `1 <= len(references) <= 9` and independent `<Picture 1..K>` vs `<Subject 1..S>`
+         exact bijection (normal references `-> <Subject s>` citing `<Picture k>`, pinned
+         keyframes `->` standalone `<Picture k>` without `<Subject>` wrapper), with zero
+         out-of-range slots (`INVALID_PICTURE_SLOT`) and zero ghost references
          (`GHOST_REFERENCE_IMAGE`).
-      3. `retention_analysis:` forbids `(Sx)` speaker IDs unconditionally, verifies official
-         visual markers (`fully_preserved`, `partially_preserved`, `attribute_transfer`,
-         `weak_reference`), enforces `attribute_transfer` for `kind == "style"`, forbids
-         `fully_preserved` on unstylized raw photos under active stylization, and requires
-         `- <explanation>` clauses + dedicated pre-`[Shot 1]` style opening line when
-         `strict_style_sections=True` or stylized mode is active.
-      4. `0 <= len(voice_references) <= 3` and `len(references) + len(voice_references) <= 12`:
+      3. Dynamic `summary:` task-type tag validation (`video continuation`, `reference generation`,
+         `keyframe completion`, `audio reference`) with zero duplicates or missing tags.
+      4. `retention_analysis:` forbids `(Sx)` speaker IDs unconditionally, verifies official
+         visual markers, allows `fully_preserved` on pinned keyframes even under stylization,
+         and enforces `attribute_transfer` for `kind == "style"` (unless manual override).
+      5. `detailed_description:` validates `[Shot N] At MM:SS.mmm` sequential monotonicity &
+         duration bounds (`INVALID_SHOT_TIMECODE`).
+      6. `0 <= len(voice_references) <= 3` and `len(references) + len(voice_references) <= 12`:
          100% `<Audio 1..M>` bijection (`reference` marker, never `fully_copy`).
-      5. Physical `weapon` / `prop` / `vehicle` / `style` entities MUST NOT be defined as
-         `"location environment"` (`INVALID_REF2VA_SCHEMA`).
-      6. Turbo / Base Zero-LoRA / Realism-off guard forbidding `r34l1sm` (`FORBIDDEN_PROFILE_COMBO`).
-      7. Channel-scoped `dialogue_mode` guard.
+      7. Turbo / Base Zero-LoRA / Realism-off guard forbidding `r34l1sm` (`FORBIDDEN_PROFILE_COMBO`).
+      8. Channel-scoped `dialogue_mode` guard.
     """
     dm = validate_dialogue_mode(dialogue_mode, field_label="dialogue_mode") or "non_verbal_only"
     sections = parse_ref2va_sections(prompt)
@@ -2812,56 +3662,56 @@ def validate_ref2va_prompt(
             f"Ref2VA prompt requires 1..{MAX_REFS_PER_CLIP} references; got {ref_count}.",
             status_code=400,
         )
+    layout = compute_visual_slot_layout(refs_list)
+    subject_count = layout["subject_count"]
+    keyframe_slots_set = layout["keyframe_slots_set"]
     voices_list = normalize_voice_references(voice_references, visual_references=refs_list) if voice_references else []
     voice_count = len(voices_list)
+    clip_prefix = f"Clip {clip_index}: " if clip_index is not None else ""
 
-    style_slots = [
-        int(r.get("picture_slot") or idx)
-        for idx, r in enumerate(refs_list, start=1)
-        if _norm_ref_kind(r) == "style"
-    ]
+    style_subject_slots = list(layout["style_subject_slots"])
     eff_visual_style = (
         resolve_visual_style(
             episode_style=visual_style,
-            has_style_reference=bool(style_slots),
-            style_ref_slots=style_slots,
+            has_style_reference=bool(style_subject_slots),
+            style_ref_slots=style_subject_slots,
         )
-        if (visual_style is not None or style_slots)
+        if (visual_style is not None or style_subject_slots)
         else resolve_visual_style(episode_style=None)
     )
     is_stylized = bool(eff_visual_style.get("is_stylized"))
     enforce_style_sections = bool(strict_style_sections or is_stylized)
 
-    # 1. Check all `<Picture i>`, `<Subject i>`, and `<Audio j>` indices anywhere in the prompt are within bounds
+    # 1. Check all `<Picture k>` (1..K), `<Subject s>` (1..S), and `<Audio j>` (1..M) indices are within bounds
     for m in _PICTURE_TOKEN_RE.finditer(prompt):
         slot = int(m.group(1))
         if slot < 1 or slot > ref_count:
             raise FilmsValidationError(
                 "INVALID_PICTURE_SLOT",
-                f"Ref2VA prompt references <Picture {slot}>, outside valid reference slot range 1..{ref_count}.",
+                f"{clip_prefix}Ref2VA prompt references <Picture {slot}>, outside valid picture slot range 1..{ref_count}.",
                 status_code=400,
                 details={"slot": slot, "ref_count": ref_count},
             )
     for m in _ANGLE_SUBJECT_RE.finditer(prompt):
         slot = int(m.group(1))
-        if slot < 1 or slot > ref_count:
+        if subject_count == 0 or slot < 1 or slot > subject_count:
             raise FilmsValidationError(
                 "INVALID_PICTURE_SLOT",
-                f"Ref2VA prompt references <Subject {slot}>, outside valid reference slot range 1..{ref_count}.",
+                f"{clip_prefix}Ref2VA prompt references <Subject {slot}>, outside valid normal-reference subject slot range 1..{subject_count}.",
                 status_code=400,
-                details={"slot": slot, "ref_count": ref_count},
+                details={"slot": slot, "subject_count": subject_count, "ref_count": ref_count},
             )
     for m in _AUDIO_TOKEN_RE.finditer(prompt):
         aslot = int(m.group(1))
         if voice_count == 0 or aslot < 1 or aslot > voice_count:
             raise FilmsValidationError(
                 "INVALID_AUDIO_SLOT",
-                f"Ref2VA prompt references <Audio {aslot}>, outside valid voice reference slot range 1..{voice_count}.",
+                f"{clip_prefix}Ref2VA prompt references <Audio {aslot}>, outside valid voice reference slot range 1..{voice_count}.",
                 status_code=400,
                 details={"audio_slot": aslot, "voice_count": voice_count},
             )
 
-    # 2. Verify every visual slot 1..K is bound in `subject_definitions:`, analyzed in `retention_analysis:`, and cited in scene body
+    # 2. Verify exact bijection in `subject_definitions:`, `retention_analysis:`, and scene body
     subj_def_body = sections["subject_definitions"]
     subj_def_lines = [ln.strip() for ln in subj_def_body.splitlines() if ln.strip()]
     ret_body = sections["retention_analysis"]
@@ -2869,59 +3719,139 @@ def validate_ref2va_prompt(
     scene_body = sections["summary"] + "\n" + sections["detailed_description"]
 
     if _SPEAKER_ID_RE.search(ret_body):
-        clip_prefix = f"Clip {clip_index}: " if clip_index is not None else ""
         raise FilmsValidationError(
             "INVALID_REF2VA_SCHEMA",
             f"{clip_prefix}retention_analysis: must not contain speaker IDs such as (S1) or (S1,S2) per MiniMax-H3 Ref2VA syntax.",
             status_code=400,
         )
 
-    for idx, ref in enumerate(refs_list, start=1):
-        slot = int(ref.get("picture_slot") or idx)
-        sub_re = re.compile(rf"<\s*Subject\s+{slot}\s*>", flags=re.IGNORECASE)
-        pic_re = re.compile(rf"<\s*Picture\s+{slot}\s*>", flags=re.IGNORECASE)
-        matched_def_lines = [ln for ln in subj_def_lines if sub_re.search(ln) and pic_re.search(ln)]
+    for entry in layout["entries"]:
+        pic_slot = entry["picture_slot"]
+        s_slot = entry["subject_slot"]
+        role = entry["frame_role"]
+        kind = entry["kind"]
+        ref = entry["ref"]
+        pic_re = re.compile(rf"<\s*Picture\s+{pic_slot}\s*>", flags=re.IGNORECASE)
+        lead_pic_re = re.compile(rf"^<\s*Picture\s+{pic_slot}\s*>(?=$|\s|[:.,;(\-])", flags=re.IGNORECASE)
+
+        validate_visual_retention_mode(
+            ref.get("retention_mode"),
+            field_label=f"Visual reference #{pic_slot} retention_mode",
+        )
+        ret_info = resolve_effective_visual_retention(ref, eff_visual_style)
+
+        if s_slot is None:
+            # Pinned keyframe: MUST have standalone `<Picture k>` head line in subject_definitions:,
+            # MUST NOT be wrapped by `<Subject ...>` definition, MUST be cited in scene body,
+            # MUST have `<Picture k>` head line in retention_analysis:.
+            wrapped_as_subj = [
+                ln for ln in subj_def_lines
+                if re.match(r"^<\s*Subject\s+\d+\s*>", ln, flags=re.IGNORECASE) and pic_re.search(ln)
+            ]
+            if wrapped_as_subj:
+                raise FilmsValidationError(
+                    "INVALID_REF2VA_SCHEMA",
+                    f"{clip_prefix}Pinned keyframe <Picture {pic_slot}> ({role}) must be a standalone <Picture {pic_slot}> line in subject_definitions:, not wrapped in <Subject>.",
+                    status_code=400,
+                    details={"picture_slot": pic_slot, "frame_role": role},
+                )
+            matched_kf_defs = [ln for ln in subj_def_lines if lead_pic_re.match(ln)]
+            if not matched_kf_defs:
+                raise FilmsValidationError(
+                    "GHOST_REFERENCE_IMAGE",
+                    f"{clip_prefix}Pinned keyframe <Picture {pic_slot}> ({role}) is missing a standalone <Picture {pic_slot}> entry in subject_definitions:.",
+                    status_code=400,
+                    details={"picture_slot": pic_slot, "frame_role": role},
+                )
+            if not pic_re.search(scene_body):
+                raise FilmsValidationError(
+                    "GHOST_REFERENCE_IMAGE",
+                    f"{clip_prefix}Pinned keyframe <Picture {pic_slot}> ({role}) is never cited in summary: or detailed_description:.",
+                    status_code=400,
+                    details={"picture_slot": pic_slot, "frame_role": role},
+                )
+            matched_kf_rets = [ln for ln in ret_lines if lead_pic_re.match(ln.split(":", 1)[0])]
+            if not matched_kf_rets:
+                raise FilmsValidationError(
+                    "INVALID_REF2VA_SCHEMA",
+                    f"{clip_prefix}Pinned keyframe <Picture {pic_slot}> ({role}) is missing a <Picture {pic_slot}> entry in retention_analysis:.",
+                    status_code=400,
+                    details={"picture_slot": pic_slot, "frame_role": role},
+                )
+            ret_ln = matched_kf_rets[0]
+            parsed_ret = _parse_retention_analysis_line(ret_ln)
+            marker = parsed_ret["raw_marker"]
+            if marker in FORBIDDEN_AUDIO_ONLY_RETENTION_MARKERS:
+                raise FilmsValidationError(
+                    "INVALID_REF2VA_SCHEMA",
+                    f"{clip_prefix}<Picture {pic_slot}> in retention_analysis: uses audio-only marker '{marker}'.",
+                    status_code=400,
+                    details={"picture_slot": pic_slot, "marker": marker, "line": ret_ln},
+                )
+            if marker not in VALID_OFFICIAL_VISUAL_RETENTION_MARKERS:
+                raise FilmsValidationError(
+                    "INVALID_REF2VA_SCHEMA",
+                    f"{clip_prefix}<Picture {pic_slot}> in retention_analysis: must lead with an official visual marker "
+                    f"({', '.join(VALID_OFFICIAL_VISUAL_RETENTION_MARKERS)}); got '{marker or '(missing)'}'.",
+                    status_code=400,
+                    details={"picture_slot": pic_slot, "marker": marker, "line": ret_ln},
+                )
+            if ret_info["is_manual_override"] and marker != ret_info["locked_marker"]:
+                raise FilmsValidationError(
+                    "INVALID_REF2VA_SCHEMA",
+                    f"{clip_prefix}<Picture {pic_slot}> in retention_analysis: uses '{marker}', disagreeing with manual override '{ret_info['locked_marker']}'.",
+                    status_code=400,
+                    details={"picture_slot": pic_slot, "expected_marker": ret_info["locked_marker"], "actual_marker": marker},
+                )
+            if (enforce_style_sections or ret_info["is_manual_override"]) and not parsed_ret["has_dash_explanation"]:
+                raise FilmsValidationError(
+                    "INVALID_REF2VA_SCHEMA",
+                    f"{clip_prefix}<Picture {pic_slot}> in retention_analysis: must include a '- <explanation>' clause after '{marker}'.",
+                    status_code=400,
+                    details={"picture_slot": pic_slot, "line": ret_ln},
+                )
+            continue
+
+        # Normal visual reference (`frame_role == "reference"`) -> independent `<Subject s>` citing `<Picture k>`
+        sub_re = re.compile(rf"<\s*Subject\s+{s_slot}\s*>", flags=re.IGNORECASE)
+        matched_def_lines = [
+            ln for ln in subj_def_lines
+            if sub_re.search(ln) and pic_re.search(ln) and not lead_pic_re.match(ln)
+        ]
         if not matched_def_lines:
             raise FilmsValidationError(
                 "GHOST_REFERENCE_IMAGE",
-                f"Attached reference slot {slot} (<Picture {slot}>) is not bound to <Subject {slot}> in subject_definitions:.",
+                f"{clip_prefix}Attached reference slot {pic_slot} (<Picture {pic_slot}>) is not bound to <Subject {s_slot}> in subject_definitions:.",
                 status_code=400,
-                details={"slot": slot, "ref_count": ref_count},
+                details={"picture_slot": pic_slot, "subject_slot": s_slot, "ref_count": ref_count},
             )
 
-        kind = _norm_ref_kind(ref)
         if kind in ("weapon", "prop", "vehicle", "style"):
             for dline in matched_def_lines:
                 if "location environment" in dline.lower():
                     raise FilmsValidationError(
                         "INVALID_REF2VA_SCHEMA",
-                        f"{kind} reference at slot {slot} must not be defined as 'location environment' in subject_definitions:.",
+                        f"{clip_prefix}{kind} reference at slot {pic_slot} must not be defined as 'location environment' in subject_definitions:.",
                         status_code=400,
-                        details={"slot": slot, "kind": kind},
+                        details={"slot": pic_slot, "kind": kind},
                     )
 
         if not (sub_re.search(scene_body) or pic_re.search(scene_body)):
             raise FilmsValidationError(
                 "GHOST_REFERENCE_IMAGE",
-                f"Attached reference slot {slot} (<Subject {slot}> / <Picture {slot}>) is never cited in summary: or detailed_description:.",
+                f"{clip_prefix}Attached reference slot {pic_slot} (<Subject {s_slot}> / <Picture {pic_slot}>) is never cited in summary: or detailed_description:.",
                 status_code=400,
-                details={"slot": slot, "ref_count": ref_count},
+                details={"picture_slot": pic_slot, "subject_slot": s_slot, "ref_count": ref_count},
             )
-
-        validate_visual_retention_mode(
-            ref.get("retention_mode"),
-            field_label=f"Visual reference #{slot} retention_mode",
-        )
-        ret_info = resolve_effective_visual_retention(ref, eff_visual_style)
 
         head_matched_ret = [ln for ln in ret_lines if sub_re.search(ln.split(":", 1)[0])]
         matched_ret_lines = head_matched_ret or [ln for ln in ret_lines if sub_re.search(ln)]
         if not matched_ret_lines:
             raise FilmsValidationError(
                 "INVALID_REF2VA_SCHEMA",
-                f"Attached reference slot {slot} (<Subject {slot}>) is missing from retention_analysis:.",
+                f"{clip_prefix}Attached reference slot {pic_slot} (<Subject {s_slot}>) is missing from retention_analysis:.",
                 status_code=400,
-                details={"slot": slot},
+                details={"picture_slot": pic_slot, "subject_slot": s_slot},
             )
         ret_ln = matched_ret_lines[0]
         parsed_ret = _parse_retention_analysis_line(ret_ln)
@@ -2929,29 +3859,30 @@ def validate_ref2va_prompt(
         if marker in FORBIDDEN_AUDIO_ONLY_RETENTION_MARKERS:
             raise FilmsValidationError(
                 "INVALID_REF2VA_SCHEMA",
-                f"<Subject {slot}> in retention_analysis: uses audio-only marker '{marker}', which is forbidden on visual slots. "
+                f"{clip_prefix}<Subject {s_slot}> in retention_analysis: uses audio-only marker '{marker}', which is forbidden on visual slots. "
                 f"Use an official MiniMax-H3 visual marker ({', '.join(VALID_OFFICIAL_VISUAL_RETENTION_MARKERS)}).",
                 status_code=400,
-                details={"slot": slot, "marker": marker, "line": ret_ln},
+                details={"slot": pic_slot, "subject_slot": s_slot, "marker": marker, "line": ret_ln},
             )
         if marker not in VALID_OFFICIAL_VISUAL_RETENTION_MARKERS:
             raise FilmsValidationError(
                 "INVALID_REF2VA_SCHEMA",
-                f"<Subject {slot}> in retention_analysis: must lead with an official MiniMax-H3 visual marker "
+                f"{clip_prefix}<Subject {s_slot}> in retention_analysis: must lead with an official MiniMax-H3 visual marker "
                 f"({', '.join(VALID_OFFICIAL_VISUAL_RETENTION_MARKERS)}); got '{marker or '(missing)'}'.",
                 status_code=400,
-                details={"slot": slot, "marker": marker, "line": ret_ln},
+                details={"slot": pic_slot, "subject_slot": s_slot, "marker": marker, "line": ret_ln},
             )
 
         if ret_info["is_manual_override"]:
             if marker != ret_info["locked_marker"]:
                 raise FilmsValidationError(
                     "INVALID_REF2VA_SCHEMA",
-                    f"<Subject {slot}> in retention_analysis: uses '{marker}', which disagrees with the explicit "
+                    f"{clip_prefix}<Subject {s_slot}> in retention_analysis: uses '{marker}', which disagrees with the explicit "
                     f"manual retention override '{ret_info['locked_marker']}'.",
                     status_code=400,
                     details={
-                        "slot": slot,
+                        "slot": pic_slot,
+                        "subject_slot": s_slot,
                         "expected_marker": ret_info["locked_marker"],
                         "actual_marker": marker,
                         "line": ret_ln,
@@ -2961,27 +3892,27 @@ def validate_ref2va_prompt(
             if kind == "style" and marker != "attribute_transfer":
                 raise FilmsValidationError(
                     "INVALID_REF2VA_SCHEMA",
-                    f"Style Reference <Subject {slot}> must use 'attribute_transfer' in retention_analysis:, got '{marker}'.",
+                    f"{clip_prefix}Style Reference <Subject {s_slot}> must use 'attribute_transfer' in retention_analysis:, got '{marker}'.",
                     status_code=400,
-                    details={"slot": slot, "marker": marker},
+                    details={"slot": pic_slot, "subject_slot": s_slot, "marker": marker},
                 )
             if is_stylized and kind != "style":
                 if ret_info["provenance"] != "stylized" and marker == "fully_preserved":
                     raise FilmsValidationError(
                         "INVALID_REF2VA_SCHEMA",
-                        f"Raw photo <Subject {slot}> cannot use 'fully_preserved' while stylized mode is active; "
+                        f"{clip_prefix}Raw photo <Subject {s_slot}> cannot use 'fully_preserved' while stylized mode is active; "
                         f"use 'partially_preserved' (or mark the reference as already stylized, or set an explicit manual override).",
                         status_code=400,
-                        details={"slot": slot, "marker": marker, "provenance": ret_info["provenance"]},
+                        details={"slot": pic_slot, "subject_slot": s_slot, "marker": marker, "provenance": ret_info["provenance"]},
                     )
 
         if enforce_style_sections or ret_info["is_manual_override"]:
             if not parsed_ret["has_dash_explanation"]:
                 raise FilmsValidationError(
                     "INVALID_REF2VA_SCHEMA",
-                    f"<Subject {slot}> in retention_analysis: must include a '- <explanation>' clause after '{marker}'.",
+                    f"{clip_prefix}<Subject {s_slot}> in retention_analysis: must include a '- <explanation>' clause after '{marker}'.",
                     status_code=400,
-                    details={"slot": slot, "line": ret_ln},
+                    details={"slot": pic_slot, "subject_slot": s_slot, "line": ret_ln},
                 )
 
     # 2b. Verify dedicated pre-[Shot 1] style opening line when strict_style_sections or stylized mode is active
@@ -2991,25 +3922,74 @@ def validate_ref2va_prompt(
         if shot_m is None:
             raise FilmsValidationError(
                 "INVALID_REF2VA_SCHEMA",
-                "detailed_description: must contain a dedicated style opening line above '[Shot 1]'.",
+                f"{clip_prefix}detailed_description: must contain a dedicated style opening line above '[Shot 1]'.",
                 status_code=400,
             )
         pre_shot_text = desc_text[:shot_m.start()]
         if not pre_shot_text.strip() or "\n" not in pre_shot_text:
             raise FilmsValidationError(
                 "INVALID_REF2VA_SCHEMA",
-                "detailed_description: must place a non-empty style opening sentence on its own line immediately above '[Shot 1]'.",
+                f"{clip_prefix}detailed_description: must place a non-empty style opening sentence on its own line immediately above '[Shot 1]'.",
                 status_code=400,
             )
 
-    # 3. Verify every attached voice reference `<Audio 1..M>` bijection & official MiniMax-H3 syntax
-    if voice_count > 0:
-        if not re.search(r"\[[^\]]*audio\s+reference[^\]]*\]", sections["summary"], flags=re.IGNORECASE):
+    # 2c. Validate `[Shot N]` sequential ordering and `At MM:SS.mmm` cut timecodes in detailed_description:
+    validate_detailed_description_shot_timecodes(
+        sections["detailed_description"],
+        visible_duration_sec=visible_duration_sec,
+        clip_index=clip_index,
+    )
+
+    # 3. Validate dynamic `summary:` task-type bracket tags & voice `<Audio 1..M>` bijection
+    expected_tags = build_expected_summary_task_tags(
+        chain_from_previous=bool(chain_from_previous),
+        has_normal_references=subject_count > 0,
+        has_keyframes=bool(keyframe_slots_set),
+        has_voices=voice_count > 0,
+    )
+    allowed_known_tags = {
+        "video continuation",
+        "reference generation",
+        "keyframe completion",
+        "audio reference",
+    }
+    summary_text = sections["summary"]
+    m_bracket = re.match(r"^\s*\[([^\]]+)\]", summary_text)
+    if m_bracket is not None:
+        raw_tags = [re.sub(r"\s+", " ", part.strip().lower()) for part in m_bracket.group(1).split("+")]
+        if any(not t for t in raw_tags) or len(raw_tags) != len(set(raw_tags)):
             raise FilmsValidationError(
                 "INVALID_REF2VA_SCHEMA",
-                "summary: must include '[reference generation + audio reference]' when voice references are attached.",
+                f"{clip_prefix}summary: task-type bracket '[{m_bracket.group(1)}]' contains empty or duplicate tags.",
+                status_code=400,
+                details={"expected_tags": expected_tags, "found_tags": raw_tags},
+            )
+        if not set(raw_tags).issubset(allowed_known_tags) or set(raw_tags) != set(expected_tags):
+            raise FilmsValidationError(
+                "INVALID_REF2VA_SCHEMA",
+                (
+                    f"{clip_prefix}summary: task-type bracket must match "
+                    f"'[{' + '.join(expected_tags)}]'; got '[{m_bracket.group(1)}]'."
+                ),
+                status_code=400,
+                details={"expected_tags": expected_tags, "found_tags": raw_tags},
+            )
+    else:
+        if chain_from_previous or bool(keyframe_slots_set) or voice_count > 0:
+            raise FilmsValidationError(
+                "INVALID_REF2VA_SCHEMA",
+                f"{clip_prefix}summary: must start with '[{' + '.join(expected_tags)}]'.",
+                status_code=400,
+                details={"expected_tags": expected_tags},
+            )
+        if re.search(r"\[[^\]]*(?:audio\s+reference|video\s+continuation|keyframe\s+completion)[^\]]*\]", summary_text, flags=re.IGNORECASE):
+            raise FilmsValidationError(
+                "INVALID_REF2VA_SCHEMA",
+                f"{clip_prefix}summary: contains unexpected task-type tag for an unchained non-keyframe clip with 0 voices.",
                 status_code=400,
             )
+
+    if voice_count > 0:
         for v in voices_list:
             aslot = int(v["audio_slot"])
             aud_re = re.compile(rf"<\s*Audio\s+{aslot}\s*>", flags=re.IGNORECASE)
@@ -3017,7 +3997,7 @@ def validate_ref2va_prompt(
             if not matched_aud_defs:
                 raise FilmsValidationError(
                     "GHOST_VOICE_REFERENCE",
-                    f"Attached voice reference <Audio {aslot}> is not defined in subject_definitions:.",
+                    f"{clip_prefix}Attached voice reference <Audio {aslot}> is not defined in subject_definitions:.",
                     status_code=400,
                     details={"audio_slot": aslot, "voice_count": voice_count},
                 )
@@ -3025,7 +4005,7 @@ def validate_ref2va_prompt(
             if not matched_aud_rets:
                 raise FilmsValidationError(
                     "GHOST_VOICE_REFERENCE",
-                    f"Attached voice reference <Audio {aslot}> is missing from retention_analysis:.",
+                    f"{clip_prefix}Attached voice reference <Audio {aslot}> is missing from retention_analysis:.",
                     status_code=400,
                     details={"audio_slot": aslot, "voice_count": voice_count},
                 )
@@ -3037,39 +4017,31 @@ def validate_ref2va_prompt(
                 bad_aud = aud_marker if aud_marker in ("fully_copy", "partially_copy") else "fully_copy"
                 raise FilmsValidationError(
                     "INVALID_REF2VA_SCHEMA",
-                    f"Voice-timbre reference <Audio {aslot}> must use 'reference' (never '{bad_aud}') in retention_analysis: to avoid raw audio bleed.",
+                    f"{clip_prefix}Voice-timbre reference <Audio {aslot}> must use 'reference' (never '{bad_aud}') in retention_analysis: to avoid raw audio bleed.",
                     status_code=400,
                     details={"audio_slot": aslot, "marker": bad_aud},
                 )
             if aud_marker in VALID_OFFICIAL_VISUAL_RETENTION_MARKERS:
                 raise FilmsValidationError(
                     "INVALID_REF2VA_SCHEMA",
-                    f"Voice-timbre reference <Audio {aslot}> cannot use visual-only marker '{aud_marker}' in retention_analysis:; use 'reference'.",
+                    f"{clip_prefix}Voice-timbre reference <Audio {aslot}> cannot use visual-only marker '{aud_marker}' in retention_analysis:; use 'reference'.",
                     status_code=400,
                     details={"audio_slot": aslot, "marker": aud_marker},
                 )
             if aud_marker != "reference":
                 raise FilmsValidationError(
                     "INVALID_REF2VA_SCHEMA",
-                    f"Voice reference <Audio {aslot}> in retention_analysis: must lead with the 'reference' relationship marker; got '{aud_marker or '(missing)'}'.",
+                    f"{clip_prefix}Voice reference <Audio {aslot}> in retention_analysis: must lead with the 'reference' relationship marker; got '{aud_marker or '(missing)'}'.",
                     status_code=400,
                     details={"audio_slot": aslot, "marker": aud_marker},
                 )
             if not aud_re.search(scene_body):
                 raise FilmsValidationError(
                     "GHOST_VOICE_REFERENCE",
-                    f"Attached voice reference <Audio {aslot}> is never cited in summary: or detailed_description:.",
+                    f"{clip_prefix}Attached voice reference <Audio {aslot}> is never cited in summary: or detailed_description:.",
                     status_code=400,
                     details={"audio_slot": aslot, "voice_count": voice_count},
                 )
-    else:
-        if re.search(r"\[[^\]]*audio\s+reference[^\]]*\]", sections["summary"], flags=re.IGNORECASE):
-            clip_prefix = f"Clip {clip_index}: " if clip_index is not None else ""
-            raise FilmsValidationError(
-                "INVALID_REF2VA_SCHEMA",
-                f"{clip_prefix}summary: must use '[reference generation]' (without '+ audio reference') when 0 voice references are attached.",
-                status_code=400,
-            )
 
     # 4. 8-Step Turbo / Base Zero-LoRA / Realism-off guard
     if isinstance(render_profile, Mapping):
@@ -3092,7 +4064,6 @@ def validate_ref2va_prompt(
 
     # 5. Per-clip dialogue guard & official MiniMax-H3 `<d>[Language] ...</d>` technical checks
     eff_dm = "dialogue_allowed" if voice_count > 0 else dm
-    clip_prefix = f"Clip {clip_index}: " if clip_index is not None else ""
     if eff_dm == "non_verbal_only":
         if _DIALOGUE_TAG_RE.search(prompt):
             raise FilmsValidationError(
@@ -3204,28 +4175,51 @@ def normalize_clip_picture_tokens(
             if not matched_set and set_ordinal not in set_num_to_slot:
                 set_num_to_slot[set_ordinal] = slot
 
+    layout = compute_visual_slot_layout(references or ())
+    ref2va_set_to_subj: Dict[int, int] = {}
+    ref2va_item_to_subj: Dict[int, int] = {}
+    r2v_set_ord = 0
+    r2v_item_ord = 0
+    for entry in layout["entries"]:
+        s_slot = entry["subject_slot"]
+        if s_slot is None:
+            continue
+        r_kind = entry["kind"]
+        r_ref = entry["ref"]
+        r_lbl = str(r_ref.get("label") or "").strip()
+        r_set_id = str(r_ref.get("set_id") or "").strip()
+        r_item_id = str(r_ref.get("item_id") or "").strip()
+        if r_kind in ("weapon", "prop", "vehicle"):
+            r2v_item_ord += 1
+            mit = re.fullmatch(r"item[\s_]*(\d+)", r_item_id or r_lbl, flags=re.IGNORECASE)
+            ref2va_item_to_subj[int(mit.group(1)) if mit else r2v_item_ord] = s_slot
+        elif r_kind == "set":
+            r2v_set_ord += 1
+            mst = re.fullmatch(r"set[\s_]*(\d+)", r_set_id or r_lbl, flags=re.IGNORECASE)
+            ref2va_set_to_subj[int(mst.group(1)) if mst else r2v_set_ord] = s_slot
+
     if is_ref2va_prompt(text):
         def _replace_set_ref2va(match: re.Match[str]) -> str:
             num = int(match.group(1))
-            slot = set_num_to_slot.get(num)
+            slot = ref2va_set_to_subj.get(num)
             if slot is None:
                 raise FilmsValidationError(
                     "INVALID_PICTURE_SLOT",
-                    f"Prompt references unassigned set placeholder '{match.group(0)}' (available sets: {sorted(set_num_to_slot.keys())}).",
+                    f"Prompt references unassigned set placeholder '{match.group(0)}' (available sets: {sorted(ref2va_set_to_subj.keys())}).",
                     status_code=400,
-                    details={"placeholder": match.group(0), "available_sets": sorted(set_num_to_slot.keys())},
+                    details={"placeholder": match.group(0), "available_sets": sorted(ref2va_set_to_subj.keys())},
                 )
             return f"<Subject {slot}>"
 
         def _replace_item_ref2va(match: re.Match[str]) -> str:
             num = int(match.group(1))
-            slot = item_num_to_slot.get(num)
+            slot = ref2va_item_to_subj.get(num)
             if slot is None:
                 raise FilmsValidationError(
                     "INVALID_PICTURE_SLOT",
-                    f"Prompt references unassigned item placeholder '{match.group(0)}' (available items: {sorted(item_num_to_slot.keys())}).",
+                    f"Prompt references unassigned item placeholder '{match.group(0)}' (available items: {sorted(ref2va_item_to_subj.keys())}).",
                     status_code=400,
-                    details={"placeholder": match.group(0), "available_items": sorted(item_num_to_slot.keys())},
+                    details={"placeholder": match.group(0), "available_items": sorted(ref2va_item_to_subj.keys())},
                 )
             return f"<Subject {slot}>"
 
@@ -5142,12 +6136,17 @@ def validate_episode_manifest(
         height = ar_info["production_height"]
 
     fps = int(raw_video_spec.get("fps", CLIP_FPS))
-    num_frames = int(raw_video_spec.get("num_frames", CLIP_NUM_FRAMES))
+    num_frames = validate_clip_num_frames(
+        raw_video_spec.get("num_frames"),
+        allowed_frames=VALID_CLIP_NUM_FRAMES,
+        default=CLIP_NUM_FRAMES,
+        allow_default_if_none=True,
+    )
     clip_duration = float(raw_video_spec.get("clip_duration_sec", clip_duration_for_frames(num_frames)))
     video_crf = float(raw_video_spec.get("video_crf", 14.0))
     export_profile = str(raw_video_spec.get("export_profile") or "mp4_hq").strip()
 
-    if fps != CLIP_FPS or num_frames not in VALID_CLIP_NUM_FRAMES:
+    if fps != CLIP_FPS:
         raise FilmsValidationError(
             "INVALID_VIDEO_SPEC",
             f"Episode clips must use {VALID_CLIP_NUM_FRAMES} frames @ {CLIP_FPS} fps; got {num_frames}f @ {fps}fps.",
@@ -5191,11 +6190,41 @@ def validate_episode_manifest(
                 f"Clip {expected_idx} has an empty prompt. Every clip requires a non-empty prompt.",
                 status_code=400,
             )
-        c_frames = int(raw_clip.get("num_frames", num_frames))
+        c_frames = validate_clip_num_frames(
+            raw_clip.get("num_frames", num_frames),
+            allowed_frames=VALID_CLIP_NUM_FRAMES,
+            default=num_frames,
+            allow_default_if_none=True,
+        )
         c_fps = int(raw_clip.get("fps", CLIP_FPS))
-        expected_c_dur = clip_duration_for_frames(c_frames)
+        chain_from_prev = bool(raw_clip.get("chain_from_previous", False))
+        if expected_idx == 1 and chain_from_prev:
+            raise FilmsValidationError(
+                "INVALID_CHAIN_ON_FIRST_CLIP",
+                "Clip 1 cannot set chain_from_previous=true.",
+                status_code=400,
+                details={"clip_index": expected_idx},
+            )
+        if chain_from_prev and episode_mode != "custom_clip_builder":
+            raise FilmsValidationError(
+                "INVALID_CHAIN_MODE",
+                f"Clip {expected_idx} cannot set chain_from_previous=true in episode_mode='{episode_mode}'; chaining is exclusive to 'custom_clip_builder'.",
+                status_code=400,
+                details={"clip_index": expected_idx, "episode_mode": episode_mode},
+            )
+        raw_cont = raw_clip.get("continuation")
+        c_continuation = resolve_clip_continuation(
+            c_frames,
+            chain_from_previous=chain_from_prev,
+            raw_continuation=raw_cont if isinstance(raw_cont, Mapping) else None,
+        )
+        expected_c_dur = effective_clip_visible_duration_sec(
+            c_frames,
+            chain_from_previous=chain_from_prev,
+            continuation=c_continuation,
+        )
         c_dur = float(raw_clip.get("duration_sec", expected_c_dur))
-        if c_frames not in VALID_CLIP_NUM_FRAMES or c_fps != CLIP_FPS or abs(c_dur - expected_c_dur) > 0.35:
+        if c_fps != CLIP_FPS or abs(c_dur - expected_c_dur) > 0.35:
             raise FilmsValidationError(
                 "INVALID_VIDEO_SPEC",
                 f"Clip {expected_idx} must use {VALID_CLIP_NUM_FRAMES} frames @ {CLIP_FPS}fps (~{expected_c_dur}s); got {c_dur}s ({c_frames}f @ {c_fps}fps).",
@@ -5383,7 +6412,19 @@ def validate_episode_manifest(
                 if ref.get("provenance_override"):
                     ref_entry["provenance_override"] = str(ref.get("provenance_override")).strip().lower()
             ref_entry["retention_mode"] = ret_mode
+            if "frame_role" in ref:
+                ref_entry["frame_role"] = ref.get("frame_role")
+            if "keyframe_time_sec" in ref:
+                ref_entry["keyframe_time_sec"] = ref.get("keyframe_time_sec")
             norm_refs.append(ref_entry)
+
+        norm_refs = validate_clip_frame_roles(
+            norm_refs,
+            visible_duration_sec=expected_c_dur,
+            num_frames=c_frames,
+            chain_from_previous=chain_from_prev,
+            clip_index=expected_idx,
+        )
 
         norm_voice_refs = (
             normalize_voice_references(raw_voice_refs or [], visual_references=norm_refs)
@@ -5443,6 +6484,8 @@ def validate_episode_manifest(
                 visual_style=eff_visual_style,
                 strict_style_sections=bool(eff_visual_style.get("is_stylized")),
                 clip_index=expected_idx,
+                chain_from_previous=chain_from_prev,
+                visible_duration_sec=expected_c_dur,
             )
         else:
             validate_picture_tokens(prompt_text, len(norm_refs))
@@ -5498,6 +6541,8 @@ def validate_episode_manifest(
             "duration_sec": round(c_dur, 2),
             "num_frames": c_frames,
             "fps": CLIP_FPS,
+            "chain_from_previous": chain_from_prev,
+            "continuation": c_continuation,
             "seed": seed_val,
             "prompt": prompt_text,
             "dialogue_mode": clip_dialogue_mode,
@@ -5515,6 +6560,9 @@ def validate_episode_manifest(
         if raw_clip.get("style_signature"):
             clip_out["style_signature"] = str(raw_clip.get("style_signature"))
         normalized_clips.append(clip_out)
+
+    # Enforce continuous chain-run cumulative visible frames <= 1,440 (60.0s) across the entire episode
+    partition_episode_render_segments(normalized_clips)
 
     assets_out: Dict[str, Any] = {
         "subjects": copy.deepcopy(list(raw_assets.get("subjects") or [])),
@@ -5641,7 +6689,7 @@ def validate_episode_manifest(
         "created_at": str(manifest.get("created_at") or _utc_now_iso()),
         "premise": str(manifest.get("premise") or "").strip(),
         "clip_count": clip_count,
-        "zero_cross_clip_carryover": True,
+        "zero_cross_clip_carryover": not any(bool(c.get("chain_from_previous")) for c in normalized_clips),
         "video_spec": {
             "aspect_ratio": aspect_ratio,
             "width": width,

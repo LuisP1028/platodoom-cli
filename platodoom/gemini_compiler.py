@@ -586,11 +586,11 @@ def compile_website_custom_scene_submission(
     Analysis, 3-way Render Profile, Dialogue toggle + voice auto-lock, and discrete frame counts).
     """
     from platodoom.channels import (
+        CANONICAL_CLIP_NUM_FRAMES,
         CLIP_FPS,
         CLIP_NUM_FRAMES,
         DEFAULT_ASPECT_RATIO,
         KNIGHTCORE_CHANNEL_ID,
-        VALID_CLIP_NUM_FRAMES,
         build_default_channel_manifest,
         clip_duration_for_frames,
         generate_episode_id,
@@ -599,6 +599,8 @@ def compile_website_custom_scene_submission(
         resolve_effective_render_profile_for_style,
         resolve_render_profile,
         validate_channel_id,
+        validate_clip_frame_roles,
+        validate_clip_num_frames,
         validate_clip_reference_caps,
         validate_dialogue_mode,
         validate_episode_manifest,
@@ -611,6 +613,25 @@ def compile_website_custom_scene_submission(
     if not isinstance(submission, Mapping):
         raise FilmsValidationError("INVALID_SUBMISSION", "Website submission must be a JSON object.", status_code=400)
 
+    # Public + Create is strictly single-clip (zero multi-clip arrays or chaining).
+    # Legacy scalar `clip_count` is ignored and locked to 1 for Spec 005 backward compatibility.
+    if bool(submission.get("chain_from_previous")):
+        raise FilmsValidationError(
+            "PUBLIC_CHAINING_NOT_SUPPORTED",
+            "Clip chaining is only available in local platodoom films Studio; public + Create generates a single clip (<= 15s).",
+            status_code=400,
+        )
+    raw_clips_arr = submission.get("clips")
+    if isinstance(raw_clips_arr, list) and (
+        len(raw_clips_arr) > 1
+        or any(isinstance(c, Mapping) and bool(c.get("chain_from_previous")) for c in raw_clips_arr)
+    ):
+        raise FilmsValidationError(
+            "PUBLIC_CHAINING_NOT_SUPPORTED",
+            "Multi-clip or chained episodes are not supported on public + Create; submit a single native clip (<= 15s).",
+            status_code=400,
+        )
+
     cid = validate_channel_id(str(channel_id or submission.get("channel_id") or KNIGHTCORE_CHANNEL_ID))
     gcs = store._gcs()
     bucket = gcs.require_bucket()
@@ -622,32 +643,19 @@ def compile_website_custom_scene_submission(
         ch_manifest = build_default_channel_manifest(cid, env=env)
     prefs = get_channel_preferences(cid, config=config, env=env)
 
-    # Validate discrete clip num_frames (56 / 73 / 90 / 107 / 124)
-    raw_frames = submission.get("num_frames")
-    if raw_frames is None or str(raw_frames).strip() == "":
-        num_frames = CLIP_NUM_FRAMES
-    else:
-        try:
-            num_frames = int(raw_frames)
-        except (TypeError, ValueError) as exc:
-            raise FilmsValidationError(
-                "INVALID_NUM_FRAMES",
-                f"Invalid num_frames {raw_frames!r}. Supported values: {list(VALID_CLIP_NUM_FRAMES)}.",
-                status_code=400,
-            ) from exc
-        if num_frames not in VALID_CLIP_NUM_FRAMES:
-            raise FilmsValidationError(
-                "INVALID_NUM_FRAMES",
-                f"Unsupported num_frames {num_frames}. Supported values: {list(VALID_CLIP_NUM_FRAMES)}.",
-                status_code=400,
-                details={"num_frames": num_frames, "valid_num_frames": list(VALID_CLIP_NUM_FRAMES)},
-            )
+    # Strict canonical clip num_frames (124 / 243 / 362; > 362 fails fast with CLIP_DURATION_EXCEEDS_TRAINED_LIMIT)
+    num_frames = validate_clip_num_frames(
+        submission.get("num_frames"),
+        allowed_frames=CANONICAL_CLIP_NUM_FRAMES,
+        default=CLIP_NUM_FRAMES,
+        allow_default_if_none=True,
+    )
 
     visual_refs = _extract_visual_refs_from_submission(submission)
     voice_refs_raw = submission.get("voice_references") if submission.get("voice_references") is not None else submission.get("voices")
     voice_refs = [copy.deepcopy(dict(v)) for v in (voice_refs_raw or []) if isinstance(v, Mapping)]
 
-    # Lock style refs deterministically to attribute_transfer and fail fast on incompatible overrides (FS-030)
+    # Lock style refs deterministically to attribute_transfer & reference role (FS-030 & FS-036)
     style_slots: List[int] = []
     for idx, vref in enumerate(visual_refs):
         obj_p = str(vref.get("object_path") or "").strip()
@@ -670,8 +678,15 @@ def compile_website_custom_scene_submission(
             vref["retention_mode"] = "attribute_transfer"
             style_slots.append(idx + 1)
 
-    # Pre-validate MiniMax-H3 reference caps & FS-030 retention markers (1..9 visual, 0..3 voice <= 15.0s, <= 12 total)
+    # Pre-validate MiniMax-H3 reference caps, FS-030 retention markers, & FS-036 per-image bridging roles
     validate_clip_reference_caps(visual_refs, voice_refs)
+    visual_refs = validate_clip_frame_roles(
+        visual_refs,
+        visible_duration_sec=clip_duration_for_frames(num_frames),
+        num_frames=num_frames,
+        chain_from_previous=False,
+        clip_index=1,
+    )
 
     # Resolve Visual Style (FS-028) & 3-way Render Profile with stylized Realism lock-out
     eff_visual_style = resolve_visual_style(
@@ -784,6 +799,8 @@ def compile_website_custom_scene_submission(
         music_mode=music_mode,
         clip_index=1,
         seed=submission.get("seed"),
+        chain_from_previous=False,
+        strict_canonical_frames=True,
         compiler_backend="gemini",
         timeout_sec=min(HARD_COMPILE_TIMEOUT_SEC, float(timeout_sec or HARD_COMPILE_TIMEOUT_SEC)),
         env=env,

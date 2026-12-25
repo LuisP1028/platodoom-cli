@@ -882,16 +882,18 @@ def resolve_effective_visual_retention(
       - Computes non-blocking physics advisory flags for high-conflict manual overrides.
     """
     kind = _infer_ref_kind(ref)
+    frame_role = str(ref.get("frame_role") or "reference").strip().lower()
+    is_pinned_keyframe = frame_role in ("start_frame", "middle_frame", "end_frame")
     mode = normalize_visual_retention_mode(ref.get("retention_mode"), allow_auto=True)
     prov_info = resolve_effective_clip_provenance(ref, visual_style)
-    auto_marker = str(prov_info["recommended_marker"])
+    auto_marker = "fully_preserved" if is_pinned_keyframe else str(prov_info["recommended_marker"])
     is_manual = mode != "auto"
     locked_marker = mode if is_manual else auto_marker
     is_stylized = bool(isinstance(visual_style, Mapping) and visual_style.get("is_stylized"))
 
     high_conflict_advisory: Optional[str] = None
     advisory_message: str = ""
-    if is_manual and locked_marker == "fully_preserved":
+    if is_manual and locked_marker == "fully_preserved" and not is_pinned_keyframe:
         if kind == "style":
             high_conflict_advisory = "STYLE_REF_FULLY_PRESERVED"
             advisory_message = (
@@ -925,15 +927,45 @@ def build_default_retention_explanation(
     marker: str,
     prov_info: Optional[Mapping[str, Any]] = None,
     is_stylized: bool = False,
+    *,
+    frame_role: str = "reference",
 ) -> str:
     """
     Build a concise, positive-only plain-English `retention_analysis:` explanation clause
-    tailored accurately to `(kind, marker, provenance, is_stylized)` ending with `.`.
+    tailored accurately to `(kind, marker, provenance, is_stylized, frame_role)` ending with `.`.
     """
     norm_kind = str(kind or "set").strip().lower()
+    norm_role = str(frame_role or "reference").strip().lower()
     norm_marker = normalize_visual_retention_mode(marker, allow_auto=False)
     prov = str((prov_info or {}).get("provenance") or ("stylized" if (prov_info or {}).get("already_in_target_style") else "raw_photo")).strip().lower()
     asset_word = norm_kind if norm_kind in ("weapon", "prop", "vehicle") else "object"
+
+    if norm_role == "start_frame":
+        if norm_marker == "fully_preserved":
+            return "matches the opening framing, lighting, and initial subject posture directly as the first frame."
+        if norm_marker == "partially_preserved":
+            return "anchors the opening composition and subject stance while adapting subtle details smoothly into the motion."
+        if norm_marker == "attribute_transfer":
+            return "transfers the opening lighting, color palette, and tonal cues into the start of the shot."
+        return "serves as loose opening compositional and atmospheric inspiration for the start of the shot."
+
+    if norm_role == "middle_frame":
+        if norm_marker == "fully_preserved":
+            return "anchors the mid-clip spatial layout, subject posture, and framing cleanly at the target keyframe timestamp."
+        if norm_marker == "partially_preserved":
+            return "guides the mid-clip spatial layout and posture while allowing motion transitions to adapt naturally."
+        if norm_marker == "attribute_transfer":
+            return "transfers mid-clip lighting, palette, and tonal styling at the keyframe beat."
+        return "serves as loose mid-clip compositional and mood inspiration for the keyframe beat."
+
+    if norm_role == "end_frame":
+        if norm_marker == "fully_preserved":
+            return "resolves the concluding framing, environment, and final posture cleanly onto the final frame."
+        if norm_marker == "partially_preserved":
+            return "guides the concluding composition and destination framing while adapting fine details cleanly."
+        if norm_marker == "attribute_transfer":
+            return "transfers concluding lighting, palette, and atmospheric cues as the shot resolves."
+        return "serves as loose concluding compositional and mood inspiration for the end of the shot."
 
     if norm_marker == "fully_preserved":
         if norm_kind == "style":
