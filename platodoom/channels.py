@@ -7757,6 +7757,20 @@ class ChannelDriveStore:
 # ---------------------------------------------------------------------------
 # Unified Google Cloud Storage (GCS) Channel, Episode & Swap Store (Spec 003)
 # ---------------------------------------------------------------------------
+def _build_episode_custom_metadata(manifest: Mapping[str, Any]) -> Dict[str, str]:
+    """Build compact GCS-safe covering-index custom_metadata for episode.json (FS-034)."""
+    video_spec = manifest.get("video_spec") if isinstance(manifest.get("video_spec"), Mapping) else {}
+    aspect_ratio = str(manifest.get("aspect_ratio") or video_spec.get("aspect_ratio") or "").strip()[:16]
+    return {
+        "ep_meta_v": "1",
+        "title": str(manifest.get("title") or "").strip()[:140],
+        "creator": str(manifest.get("creator") or "").strip()[:80],
+        "description": " ".join(str(manifest.get("description") or "").split())[:240],
+        "created_at": str(manifest.get("created_at") or "").strip()[:40],
+        "aspect_ratio": aspect_ratio,
+    }
+
+
 class ChannelGCSStore:
     """
     GCS Single Source of Truth domain store for `platodoom films` and `platodoom films swap`.
@@ -8700,22 +8714,31 @@ class ChannelGCSStore:
         }
 
     def list_episodes(self, channel_id: str = KNIGHTCORE_CHANNEL_ID) -> List[Dict[str, Any]]:
+        from concurrent.futures import ThreadPoolExecutor
+
         cid = validate_channel_id(channel_id)
         gcs = self._gcs()
         bucket = gcs.require_bucket()
         prefix = f"channels/{cid}/episodes/"
-        listed = gcs.list_objects(prefix, max_results=1000)
 
-        catalog_by_vid: Dict[str, Dict[str, Any]] = {}
-        try:
-            catalog = self.read_catalog()
-            for entry in catalog.get("entries") or []:
-                if isinstance(entry, Mapping) and str(entry.get("channel_id") or "") == cid:
-                    vid = str(entry.get("video_id") or "")
-                    if vid:
-                        catalog_by_vid[vid] = dict(entry)
-        except Exception:
-            pass
+        def _read_catalog_safe() -> Dict[str, Dict[str, Any]]:
+            out: Dict[str, Dict[str, Any]] = {}
+            try:
+                catalog = self.read_catalog()
+                for entry in catalog.get("entries") or []:
+                    if isinstance(entry, Mapping) and str(entry.get("channel_id") or "") == cid:
+                        vid = str(entry.get("video_id") or "")
+                        if vid:
+                            out[vid] = dict(entry)
+            except Exception:
+                pass
+            return out
+
+        with ThreadPoolExecutor(max_workers=2) as base_pool:
+            list_fut = base_pool.submit(gcs.list_objects, prefix, max_results=1000)
+            cat_fut = base_pool.submit(_read_catalog_safe)
+            listed = list_fut.result()
+            catalog_by_vid = cat_fut.result()
 
         grouped: Dict[str, Dict[str, Dict[str, Any]]] = {}
         for meta in listed.get("items") or []:
@@ -8731,6 +8754,79 @@ class ChannelGCSStore:
                 continue
             grouped.setdefault(ep_id, {})[fname] = dict(meta)
 
+        # Bounded parallel JSON-only fallback fetch for episodes missing catalog hydration
+        # and covering custom_metadata (ep_meta_v == "1"). Zero binary media downloads.
+        fetch_targets: List[Tuple[str, str, str]] = []
+        for ep_id, names in grouped.items():
+            if ep_id in catalog_by_vid:
+                continue
+            video_meta_file = names.get("video_meta.json")
+            manifest_meta = names.get("episode.json")
+            if video_meta_file is not None:
+                vm_path = str(video_meta_file.get("object_path") or "")
+                if vm_path:
+                    fetch_targets.append((ep_id, "video_meta", vm_path))
+            elif manifest_meta is not None:
+                raw_custom = manifest_meta.get("metadata")
+                manifest_custom = raw_custom if isinstance(raw_custom, Mapping) else {}
+                if str(manifest_custom.get("ep_meta_v") or "") != "1":
+                    man_path = str(manifest_meta.get("object_path") or "")
+                    if man_path:
+                        fetch_targets.append((ep_id, "manifest", man_path))
+
+        fetched_vm: Dict[str, Dict[str, Any]] = {}
+        fetched_manifest: Dict[str, Dict[str, Any]] = {}
+
+        def _fetch_json_safe(obj_path: str) -> Optional[Dict[str, Any]]:
+            try:
+                loaded_doc, _ = gcs.get_json(obj_path, default=None)
+                if isinstance(loaded_doc, Mapping):
+                    return dict(loaded_doc)
+            except Exception:
+                return None
+            return None
+
+        if fetch_targets:
+            with ThreadPoolExecutor(max_workers=min(8, len(fetch_targets))) as json_pool:
+                futs = [
+                    (ep_id, kind, json_pool.submit(_fetch_json_safe, obj_path))
+                    for ep_id, kind, obj_path in fetch_targets
+                ]
+                for ep_id, kind, fut in futs:
+                    doc = fut.result()
+                    if doc is not None:
+                        if kind == "video_meta":
+                            fetched_vm[ep_id] = doc
+                        else:
+                            fetched_manifest[ep_id] = doc
+
+        # Secondary edge guard: if video_meta.json fetch returned None/corrupt and episode.json
+        # lacks covering custom_metadata, fall back to reading episode.json (FS-034 §4.6).
+        secondary_targets: List[Tuple[str, str]] = []
+        for ep_id, kind, _ in fetch_targets:
+            if kind != "video_meta" or ep_id in fetched_vm:
+                continue
+            manifest_meta = grouped.get(ep_id, {}).get("episode.json")
+            if manifest_meta is None:
+                continue
+            raw_custom = manifest_meta.get("metadata")
+            manifest_custom = raw_custom if isinstance(raw_custom, Mapping) else {}
+            if str(manifest_custom.get("ep_meta_v") or "") != "1":
+                man_path = str(manifest_meta.get("object_path") or "")
+                if man_path:
+                    secondary_targets.append((ep_id, man_path))
+
+        if secondary_targets:
+            with ThreadPoolExecutor(max_workers=min(8, len(secondary_targets))) as sec_pool:
+                sec_futs = [
+                    (ep_id, sec_pool.submit(_fetch_json_safe, man_path))
+                    for ep_id, man_path in secondary_targets
+                ]
+                for ep_id, fut in sec_futs:
+                    doc = fut.result()
+                    if doc is not None:
+                        fetched_manifest[ep_id] = doc
+
         episodes: List[Dict[str, Any]] = []
         for ep_id, names in grouped.items():
             clips_present = sorted(n for n in names if re.fullmatch(r"(?:draft_)?clip_\d{2}\.mp4", n))
@@ -8743,27 +8839,47 @@ class ChannelGCSStore:
             web_meta = names.get(f"web_{ep_id}.mp4")
             poster_meta = names.get(f"poster_{ep_id}.jpg")
             manifest_meta = names.get("episode.json")
-            video_meta_file = names.get("video_meta.json")
             nb_meta = (
                 names.get("MiniMax_H3_Prompt_Lab_Turbo8.ipynb")
                 or names.get("MiniMax_H3_Episode_Engine.ipynb")
                 or next((m for n, m in names.items() if n.endswith(".ipynb")), None)
             )
 
-            video_meta: Optional[Dict[str, Any]] = None
             cat_entry = catalog_by_vid.get(ep_id)
-            if video_meta_file and cat_entry is None:
-                try:
-                    loaded_vm, _ = gcs.get_json(video_meta_file["object_path"], default=None)
-                    if isinstance(loaded_vm, dict):
-                        video_meta = loaded_vm
-                except Exception:
-                    video_meta = None
-            elif cat_entry is not None:
-                video_meta = dict(cat_entry)
+            video_meta: Optional[Dict[str, Any]] = dict(cat_entry) if cat_entry is not None else fetched_vm.get(ep_id)
+            manifest_doc = fetched_manifest.get(ep_id)
+            raw_manifest_custom = manifest_meta.get("metadata") if manifest_meta else None
+            manifest_custom: Dict[str, Any] = dict(raw_manifest_custom) if isinstance(raw_manifest_custom, Mapping) else {}
+            meta_src: Mapping[str, Any] = (
+                video_meta
+                if isinstance(video_meta, Mapping)
+                else (manifest_doc if isinstance(manifest_doc, Mapping) else manifest_custom)
+            )
 
             mtimes = [str(m.get("modified_time") or m.get("updated_at") or "") for m in names.values()]
             latest_mtime = max(mtimes) if mtimes else ""
+            created_candidates = [
+                str(m.get("created_at") or "").strip()
+                for m in names.values()
+                if str(m.get("created_at") or "").strip()
+            ]
+            earliest_obj_created = min(created_candidates) if created_candidates else ""
+            created_at = (
+                str((video_meta or {}).get("created_at") or "").strip()
+                or str((manifest_doc or {}).get("created_at") or "").strip()
+                or str(manifest_custom.get("created_at") or "").strip()
+                or str((manifest_meta or {}).get("created_at") or "").strip()
+                or earliest_obj_created
+                or latest_mtime
+            )
+
+            manifest_vspec = (manifest_doc or {}).get("video_spec") if isinstance((manifest_doc or {}).get("video_spec"), Mapping) else {}
+            aspect_ratio = (
+                str((video_meta or {}).get("aspect_ratio") or "").strip()
+                or str((manifest_doc or {}).get("aspect_ratio") or "").strip()
+                or str(manifest_vspec.get("aspect_ratio") or "").strip()
+                or str(manifest_custom.get("aspect_ratio") or "").strip()
+            )
 
             def _path_and_gen(m: Optional[Mapping[str, Any]]) -> Tuple[Optional[str], str]:
                 if not m:
@@ -8776,6 +8892,12 @@ class ChannelGCSStore:
             poster_path, poster_gen = _path_and_gen(poster_meta)
             ep_prefix = f"channels/{cid}/episodes/{ep_id}/"
 
+            master_media_url = self._build_media_url(m_path, m_gen) if m_path else None
+            watermarked_media_url = self._build_media_url(wm_path, wm_gen) if wm_path else None
+            web_video_url = self._build_media_url(web_path, web_gen) if web_path else None
+            preview_video_url = web_video_url or watermarked_media_url or master_media_url
+            is_rendered = bool(preview_video_url)
+
             episodes.append(
                 {
                     "episode_id": ep_id,
@@ -8786,6 +8908,7 @@ class ChannelGCSStore:
                     "gcs_uri": f"gs://{bucket}/{ep_prefix}episode.json",
                     "web_view_link": self.gcs_console_prefix_url(ep_prefix),
                     "gcs_console_url": self.gcs_console_prefix_url(ep_prefix),
+                    "created_at": created_at,
                     "modified_time": latest_mtime,
                     "has_manifest": manifest_meta is not None,
                     "manifest_object_path": manifest_meta["object_path"] if manifest_meta else None,
@@ -8797,27 +8920,29 @@ class ChannelGCSStore:
                     "master_gcs_uri": f"gs://{bucket}/{m_path}" if m_path else None,
                     "master_name": str(master_meta.get("name") or Path(m_path).name) if (master_meta and m_path) else None,
                     "master_size_bytes": int(master_meta.get("size_bytes") or master_meta.get("size") or 0) if master_meta else 0,
-                    "master_media_url": self._build_media_url(m_path, m_gen) if m_path else None,
+                    "master_media_url": master_media_url,
                     "master_web_view_link": self.gcs_console_object_url(m_path) if m_path else None,
                     "has_watermarked_master": wm_path is not None,
                     "watermarked_file_id": self._encode_id(wm_path) if wm_path else None,
                     "watermarked_object_path": wm_path,
                     "watermarked_name": str(wm_meta.get("name") or Path(wm_path).name) if (wm_meta and wm_path) else None,
-                    "watermarked_media_url": self._build_media_url(wm_path, wm_gen) if wm_path else None,
+                    "watermarked_media_url": watermarked_media_url,
                     "watermarked_web_view_link": self.gcs_console_object_url(wm_path) if wm_path else None,
                     "has_web_video": web_path is not None,
                     "web_video_object_path": web_path,
-                    "web_video_url": self._build_media_url(web_path, web_gen) if web_path else None,
+                    "web_video_url": web_video_url,
+                    "preview_video_url": preview_video_url,
+                    "is_rendered": is_rendered,
                     "has_poster": poster_path is not None,
                     "poster_object_path": poster_path,
                     "poster_url": self._build_thumb_url(poster_path, poster_gen) if poster_path else None,
                     "video_meta": video_meta,
                     "hidden": bool((video_meta or {}).get("hidden", False)),
                     "tags": list((video_meta or {}).get("tags") or []),
-                    "creator": str((video_meta or {}).get("creator") or ""),
-                    "title": str((video_meta or {}).get("title") or ""),
-                    "description": str((video_meta or {}).get("description") or ""),
-                    "aspect_ratio": str((video_meta or {}).get("aspect_ratio") or ""),
+                    "creator": str((meta_src or {}).get("creator") or "").strip(),
+                    "title": str((meta_src or {}).get("title") or "").strip(),
+                    "description": str((meta_src or {}).get("description") or "").strip(),
+                    "aspect_ratio": aspect_ratio,
                     "watermarked": bool((video_meta or {}).get("watermarked", wm_path is not None)),
                     "notebook_name": str(nb_meta.get("name") or "") if nb_meta else None,
                     "notebook_object_path": str(nb_meta.get("object_path") or "") if nb_meta else None,
@@ -8975,7 +9100,11 @@ class ChannelGCSStore:
 
         ep_id = normalized["episode_id"]
         obj_path = f"channels/{cid}/episodes/{ep_id}/episode.json"
-        saved = gcs.put_json(obj_path, normalized)
+        saved = gcs.put_json(
+            obj_path,
+            normalized,
+            custom_metadata=_build_episode_custom_metadata(normalized),
+        )
 
         watermark_logo_synced = False
         if bool(normalized.get("watermark_enabled", True)):

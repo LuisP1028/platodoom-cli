@@ -528,9 +528,14 @@ class TestColabDriveNotebookSync(unittest.TestCase):
             with opener.open(server.launch_url, timeout=5.0) as resp:
                 self.assertEqual(resp.status, 200)
                 studio_html = resp.read().decode("utf-8")
-            self.assertIn('id="kcConnectDriveColabBtn"', studio_html)
-            self.assertIn('id="swapConnectDriveColabBtn"', studio_html)
-            self.assertIn('id="batchConnectDriveColabBtn"', studio_html)
+            # FS-034 §2.2 / §4.2: Static runner panels retired; unified Connect Google Drive control preserved.
+            self.assertIn('id="connectDriveColabBtn"', studio_html)
+            self.assertIn("Connect Google Drive", studio_html)
+            self.assertNotIn('id="kcColabRunPanel"', studio_html)
+            self.assertNotIn('id="swapColabRunPanel"', studio_html)
+            self.assertNotIn('id="kcConnectDriveColabBtn"', studio_html)
+            self.assertNotIn('id="swapConnectDriveColabBtn"', studio_html)
+            self.assertNotIn('id="batchConnectDriveColabBtn"', studio_html)
 
             def _req(method: str, path: str, body: Optional[Mapping[str, Any]] = None) -> Tuple[int, Any]:
                 url = f"http://127.0.0.1:{server.port}{path}"

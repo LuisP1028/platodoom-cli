@@ -1259,11 +1259,12 @@ class BatchArchitectureAndStudioUITests(unittest.TestCase):
                 self.assertEqual(resp.status, 200)
                 studio_html = resp.read().decode("utf-8")
 
-            self.assertIn('id="batchQueuePanel"', studio_html)
-            self.assertIn('id="kcAddToBatchBtn"', studio_html)
-            self.assertIn('id="swapAddToBatchBtn"', studio_html)
-            self.assertIn('id="batchOpenColabBtn"', studio_html)
-            self.assertIn('id="batchAutorunColabBtn"', studio_html)
+            # FS-034 §2.1 #5: Studio Batch Queue UI chrome is retired while backend /api/batch/* routes remain active.
+            self.assertNotIn('id="batchQueuePanel"', studio_html)
+            self.assertNotIn('id="kcAddToBatchBtn"', studio_html)
+            self.assertNotIn('id="swapAddToBatchBtn"', studio_html)
+            self.assertNotIn('id="batchOpenColabBtn"', studio_html)
+            self.assertNotIn('id="batchAutorunColabBtn"', studio_html)
 
             def _api_req(method: str, path: str, body: Optional[Mapping[str, Any]] = None) -> Tuple[int, Any, Any]:
                 url = f"http://127.0.0.1:{server.port}{path}"
