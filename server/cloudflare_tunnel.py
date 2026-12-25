@@ -7,8 +7,9 @@ Supports:
   1. Ephemeral zero-cost Quick Tunnel (`cloudflared tunnel --url http://127.0.0.1:8787`),
      streaming logs and capturing the live `https://<slug>.trycloudflare.com` URL.
   2. Named persistent free Cloudflare Tunnel (`cloudflared tunnel run <tunnel_name_or_token>`).
-  3. Rendering or installing reboot-persistent macOS `launchd` LaunchAgent plists for both
-     `com.platodoom.web-api` and `com.platodoom.cloudflared` on the SSH Server Mac.
+  3. Rendering or installing reboot-persistent macOS `launchd` LaunchAgent plists for
+     `com.platodoom.web-api`, `com.platodoom.cloudflared`, and the 5-minute safety check
+     `com.platodoom.social-safety-check` (`StartInterval = 300`) on the SSH Server Mac.
 """
 
 from __future__ import annotations
@@ -144,6 +145,7 @@ def build_launchd_plists(
     Generates clean XML property-list (`plist`) bytes for macOS `~/Library/LaunchAgents/`:
       - `com.platodoom.web-api.plist`
       - `com.platodoom.cloudflared.plist`
+      - `com.platodoom.social-safety-check.plist` (5-minute `StartInterval = 300` safety check)
     """
     root = (repo_root or _REPO_ROOT).resolve()
     py_exec = _resolve_preferred_python_bin(python_bin)
@@ -198,9 +200,31 @@ def build_launchd_plists(
         "StandardErrorPath": str(logs / "cloudflared.err.log"),
     }
 
+    safety_args: List[str] = [
+        py_exec,
+        str(root / "scripts" / "batch_cron_orchestrator.py"),
+        "--social-safety-check",
+        "--headless",
+        "--json",
+    ]
+    if bucket:
+        safety_args.extend(["--bucket", str(bucket)])
+
+    safety_plist_dict: Dict[str, Any] = {
+        "Label": "com.platodoom.social-safety-check",
+        "ProgramArguments": safety_args,
+        "WorkingDirectory": str(root),
+        "EnvironmentVariables": dict(env_vars),
+        "StartInterval": 300,
+        "RunAtLoad": True,
+        "StandardOutPath": str(logs / "social_safety_check.out.log"),
+        "StandardErrorPath": str(logs / "social_safety_check.err.log"),
+    }
+
     return {
         "com.platodoom.web-api.plist": _dumps_xml_plist(api_plist_dict),
         "com.platodoom.cloudflared.plist": _dumps_xml_plist(cf_plist_dict),
+        "com.platodoom.social-safety-check.plist": _dumps_xml_plist(safety_plist_dict),
     }
 
 

@@ -48,13 +48,16 @@ python3 server/cloudflare_tunnel.py --port 8787 --url-file ~/.platodoom/tunnel_u
 ```
 Copy the printed `https://<slug>.trycloudflare.com` URL into `web/config.js` (`apiBaseUrl`).
 
-### Persistent Named Tunnel + Always-On `launchd` Agents
+### Persistent Named Tunnel + Always-On `launchd` Agents + 5-Minute Safety Check
 ```bash
 # Authenticate once on the SSH Server Mac (free Cloudflare account + custom domain or tunnel):
 cloudflared tunnel login
 cloudflared tunnel create platodoom-web-api
 
 # Install reboot-persistent macOS LaunchAgents (`~/Library/LaunchAgents/com.platodoom.*.plist`):
+#   1. com.platodoom.web-api.plist             (Public + Create API + immediate on-demand wake-up)
+#   2. com.platodoom.cloudflared.plist         (HTTPS Cloudflare Tunnel)
+#   3. com.platodoom.social-safety-check.plist (5-minute StartInterval=300 crash/race safety check)
 python3 server/cloudflare_tunnel.py --install-launchd \
   --bucket "$PLATODOOM_GCS_BUCKET" \
   --cors-origin "https://<your-github-username>.github.io" \
@@ -62,4 +65,13 @@ python3 server/cloudflare_tunnel.py --install-launchd \
 
 launchctl load -w ~/Library/LaunchAgents/com.platodoom.web-api.plist
 launchctl load -w ~/Library/LaunchAgents/com.platodoom.cloudflared.plist
+launchctl load -w ~/Library/LaunchAgents/com.platodoom.social-safety-check.plist
 ```
+
+---
+
+## 4. On-Demand Single-Notebook Rendering & 5-Minute Safety Check (FS-035)
+- **Personal Gemini API Key:** Configure `PLATODOOM_GEMINI_API_KEY` (or `GEMINI_API_KEY` / `~/.platodoom/config.json` `films.gemini_api_key`) on the SSH Server Mac. Zero `agy` CLI login is required on the Server Mac, and zero secrets are ever shipped in `web/`.
+- **Immediate On-Demand Wake-Up:** Every Platodoom Social submission writes `platodoomsocial/<YYYY-MM-DD>/<episode_id>/metadata.json` + manifest + `platodoomsocial/queue/<batch_job_id>.json`, then immediately signals `trigger_ondemand_orchestrator()` (`<= 2 s`, non-blocking) to boot **strictly `<= 1`** headless Colab notebook if idle.
+- **Warm FIFO Draining & Mixed Handoff:** Submissions arriving while Colab is already running wait in `platodoomsocial/queue/` with `0` extra notebooks booted and drain sequentially in the warm session (across `30-Step Realism`, `30-Step Base / Non-Realism`, and `8-Step Turbo`). Before releasing its host POSIX `flock`, the orchestrator re-checks the queue for mixed scene/swap handoff or shutdown-window arrivals.
+- **5-Minute Safety Check (`com.platodoom.social-safety-check.plist`):** Runs every `300 s`. Exits `NOOP_EMPTY_QUEUES` in `<= 3 s` (`0` Colab boots) when idle; reclaims expired leases (or fails exhausted poison leases on Server Mac with `0` GPU boots) and recovers stranded `PENDING_COMPILE` / `QUEUED` jobs automatically.

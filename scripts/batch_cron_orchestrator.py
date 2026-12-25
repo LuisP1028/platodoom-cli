@@ -54,6 +54,29 @@ def build_cron_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run compile sweep + <=3s queue demand pre-check without launching Brave/Colab",
     )
+    parser.add_argument(
+        "--social-safety-check",
+        action="store_true",
+        help="Enforce single-session (<=1 Colab notebook) + post-exit queue re-check for on-demand & 5-minute safety check",
+    )
+    parser.add_argument(
+        "--single-session",
+        action="store_true",
+        help="Enforce strictly <= 1 active Colab notebook session",
+    )
+    parser.add_argument(
+        "--queue-scope",
+        dest="queue_scope",
+        default=os.environ.get("PLATODOOM_BATCH_QUEUE_SCOPE", "all"),
+        choices=("all", "platodoomsocial", "studio"),
+        help="Queue namespace scope to inspect and drain (default: all)",
+    )
+    parser.add_argument(
+        "--bucket",
+        dest="bucket",
+        default=None,
+        help="Optional GCS bucket override (sets PLATODOOM_GCS_BUCKET)",
+    )
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument(
         "--headless",
@@ -86,8 +109,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         run_batch_orchestrator_tick,
     )
 
+    eff_env = dict(os.environ)
+    if args.bucket and str(args.bucket).strip():
+        eff_env["PLATODOOM_GCS_BUCKET"] = str(args.bucket).strip()
+
     if args.status or args.action == "status":
-        st = get_batch_orchestrator_status()
+        st = get_batch_orchestrator_status(env=eff_env)
         if args.json:
             print(json.dumps(st, indent=2, ensure_ascii=False))
         else:
@@ -95,12 +122,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     compile_only = bool(args.compile_only or args.action == "compile")
+    single_session = bool(args.social_safety_check or args.single_session)
     res = run_batch_orchestrator_tick(
         queue_filter=args.queue,
         compile_only=compile_only,
         dry_run=bool(args.dry_run),
         headless=args.headless,
+        env=eff_env,
         repo_dir=_REPO_ROOT,
+        max_concurrent_sessions_override=(1 if single_session else None),
+        recheck_after_exit=bool(args.social_safety_check),
+        queue_scope=str(args.queue_scope or "all"),
     )
     if args.json:
         print(json.dumps(res, indent=2, ensure_ascii=False))

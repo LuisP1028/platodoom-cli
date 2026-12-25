@@ -535,7 +535,19 @@ def _extract_visual_refs_from_submission(submission: Mapping[str, Any]) -> List[
     for key in ("visual_references", "references"):
         raw = submission.get(key)
         if isinstance(raw, list) and raw:
-            return [copy.deepcopy(dict(x)) for x in raw if isinstance(x, Mapping)]
+            out: List[Dict[str, Any]] = []
+            for x in raw:
+                if not isinstance(x, Mapping):
+                    continue
+                d = copy.deepcopy(dict(x))
+                obj_p = str(d.get("object_path") or "").strip()
+                cat_l = str(d.get("category") or "").strip().lower()
+                kind_l = str(d.get("kind") or "").strip().lower()
+                if kind_l == "style" or cat_l == "styles" or obj_p.startswith("refs/styles/"):
+                    d["kind"] = "style"
+                    d["category"] = "styles"
+                out.append(d)
+            return out
 
     combined: List[Dict[str, Any]] = []
     for k, kind_val, cat_val in (
@@ -544,6 +556,7 @@ def _extract_visual_refs_from_submission(submission: Mapping[str, Any]) -> List[
         ("items", "prop", "assets"),
         ("assets", "prop", "assets"),
         ("sets", "set", "sets"),
+        ("styles", "style", "styles"),
     ):
         arr = submission.get(k)
         if isinstance(arr, list):
@@ -567,27 +580,32 @@ def compile_website_custom_scene_submission(
     genai_client_fn: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
     """
-    Compiles a Spec 005 Website Custom Scene submission into a schema- and asset-validated
-    1-clip `realism_30step` MiniMax-H3 `episode.json` manifest via Gemini API.
+    Compiles a Platodoom Social / Website Custom Scene submission into a schema- and asset-validated
+    1-clip MiniMax-H3 `episode.json` manifest via direct personal Gemini API (zero `agy` CLI),
+    with full FS-028/030/031/033/035 feature parity (Visual Style, `refs/styles/`, per-ref Retention
+    Analysis, 3-way Render Profile, Dialogue toggle + voice auto-lock, and discrete frame counts).
     """
     from platodoom.channels import (
         CLIP_FPS,
         CLIP_NUM_FRAMES,
         DEFAULT_ASPECT_RATIO,
         KNIGHTCORE_CHANNEL_ID,
+        VALID_CLIP_NUM_FRAMES,
         build_default_channel_manifest,
         clip_duration_for_frames,
         generate_episode_id,
         get_channel_preferences,
         resolve_aspect_ratio_dimensions,
+        resolve_effective_render_profile_for_style,
         resolve_render_profile,
-        snap_clip_num_frames,
         validate_channel_id,
         validate_clip_reference_caps,
+        validate_dialogue_mode,
         validate_episode_manifest,
     )
     from platodoom.episode_compiler import compile_single_custom_clip
     from platodoom.films import FilmsValidationError
+    from platodoom.visual_styles import resolve_visual_style
     from platodoom.watermark import extract_watermark_enabled, normalize_watermark_config
 
     if not isinstance(submission, Mapping):
@@ -604,23 +622,102 @@ def compile_website_custom_scene_submission(
         ch_manifest = build_default_channel_manifest(cid, env=env)
     prefs = get_channel_preferences(cid, config=config, env=env)
 
-    # Enforce requested aspect ratio ("9:16" 768x1344 default or "16:9" 1344x768)
-    raw_aspect = submission.get("aspect_ratio") or ch_manifest.get("aspect_ratio") or prefs.get("aspect_ratio") or DEFAULT_ASPECT_RATIO
-    aspect_info = resolve_aspect_ratio_dimensions(raw_aspect, strict=True)
-    aspect_ratio = aspect_info["aspect_ratio"]
-    width = aspect_info["width"]
-    height = aspect_info["height"]
-
-    # Strictly 1 clip & highest quality realism_30step on website Custom Scenes
-    render_profile = resolve_render_profile("realism_30step", strict=True)
-    num_frames = snap_clip_num_frames(submission.get("num_frames"), default=CLIP_NUM_FRAMES)
+    # Validate discrete clip num_frames (56 / 73 / 90 / 107 / 124)
+    raw_frames = submission.get("num_frames")
+    if raw_frames is None or str(raw_frames).strip() == "":
+        num_frames = CLIP_NUM_FRAMES
+    else:
+        try:
+            num_frames = int(raw_frames)
+        except (TypeError, ValueError) as exc:
+            raise FilmsValidationError(
+                "INVALID_NUM_FRAMES",
+                f"Invalid num_frames {raw_frames!r}. Supported values: {list(VALID_CLIP_NUM_FRAMES)}.",
+                status_code=400,
+            ) from exc
+        if num_frames not in VALID_CLIP_NUM_FRAMES:
+            raise FilmsValidationError(
+                "INVALID_NUM_FRAMES",
+                f"Unsupported num_frames {num_frames}. Supported values: {list(VALID_CLIP_NUM_FRAMES)}.",
+                status_code=400,
+                details={"num_frames": num_frames, "valid_num_frames": list(VALID_CLIP_NUM_FRAMES)},
+            )
 
     visual_refs = _extract_visual_refs_from_submission(submission)
     voice_refs_raw = submission.get("voice_references") if submission.get("voice_references") is not None else submission.get("voices")
     voice_refs = [copy.deepcopy(dict(v)) for v in (voice_refs_raw or []) if isinstance(v, Mapping)]
 
-    # Pre-validate MiniMax-H3 reference caps (1..9 visual, 0..3 voice <= 15.0s, <= 12 total)
+    # Lock style refs deterministically to attribute_transfer and fail fast on incompatible overrides (FS-030)
+    style_slots: List[int] = []
+    for idx, vref in enumerate(visual_refs):
+        obj_p = str(vref.get("object_path") or "").strip()
+        is_style_ref = (
+            str(vref.get("kind") or "").strip().lower() == "style"
+            or str(vref.get("category") or "").strip().lower() == "styles"
+            or obj_p.startswith("refs/styles/")
+        )
+        if is_style_ref:
+            vref["kind"] = "style"
+            vref["category"] = "styles"
+            explicit_ret = vref.get("retention_mode") if "retention_mode" in vref else vref.get("retention_override")
+            if explicit_ret is not None and str(explicit_ret).strip().lower() not in ("", "auto", "attribute_transfer", "transfer"):
+                raise FilmsValidationError(
+                    "INVALID_RETENTION_MODE",
+                    f"Style reference '{vref.get('label') or obj_p}' is locked to 'attribute_transfer' and cannot use '{explicit_ret}'.",
+                    status_code=400,
+                    details={"retention_mode": explicit_ret, "allowed": ["attribute_transfer"]},
+                )
+            vref["retention_mode"] = "attribute_transfer"
+            style_slots.append(idx + 1)
+
+    # Pre-validate MiniMax-H3 reference caps & FS-030 retention markers (1..9 visual, 0..3 voice <= 15.0s, <= 12 total)
     validate_clip_reference_caps(visual_refs, voice_refs)
+
+    # Resolve Visual Style (FS-028) & 3-way Render Profile with stylized Realism lock-out
+    eff_visual_style = resolve_visual_style(
+        episode_style=submission.get("visual_style"),
+        channel_default_style=ch_manifest.get("default_visual_style"),
+        has_style_reference=bool(style_slots),
+        style_ref_slots=style_slots,
+    )
+
+    raw_rp = submission.get("render_profile") if submission.get("render_profile") is not None else submission.get("render_profile_id")
+    if isinstance(raw_rp, Mapping):
+        requested_rp_str = str(raw_rp.get("profile_id") or "").strip()
+    else:
+        requested_rp_str = str(raw_rp or "").strip()
+
+    if requested_rp_str:
+        norm_rp_alias = requested_rp_str.lower()
+        if norm_rp_alias in ("base_zero_lora", "non_realism", "base_non_realism", "30_step_base", "30-step-base"):
+            requested_rp_str = "base_30step"
+        parsed_requested_rp = resolve_render_profile(requested_rp_str, strict=True, channel_kind="ref2va")
+        if eff_visual_style.get("is_stylized") and parsed_requested_rp.get("profile_id") == "realism_30step":
+            raise FilmsValidationError(
+                "STYLIZED_REALISM_CONFLICT",
+                "30-Step Realism cannot be combined with a stylized Visual Style or Style Reference. Choose 'base_30step' (30-Step Base / Non-Realism) or 'turbo_8step' (8-Step Turbo).",
+                status_code=400,
+                details={
+                    "render_profile": "realism_30step",
+                    "visual_style": eff_visual_style.get("preset") or eff_visual_style.get("label"),
+                },
+            )
+
+    requested_or_default_rp = requested_rp_str or ("base_30step" if eff_visual_style.get("is_stylized") else "realism_30step")
+    render_profile = resolve_effective_render_profile_for_style(
+        requested_or_default_rp,
+        visual_style=eff_visual_style,
+        channel_id=cid,
+        env=env,
+        strict=True,
+    )
+
+    # Enforce requested aspect ratio & profile-aligned dimensions
+    raw_aspect = submission.get("aspect_ratio") or ch_manifest.get("aspect_ratio") or prefs.get("aspect_ratio") or DEFAULT_ASPECT_RATIO
+    aspect_info = resolve_aspect_ratio_dimensions(raw_aspect, render_profile=render_profile, strict=True)
+    aspect_ratio = aspect_info["aspect_ratio"]
+    width = aspect_info["width"]
+    height = aspect_info["height"]
 
     custom_scenario = str(
         submission.get("scenario")
@@ -643,12 +740,28 @@ def compile_website_custom_scene_submission(
         custom_scenario = str(drawn_seed.get("text") or "").strip()
         validate_clip_reference_caps(visual_refs, voice_refs)
 
-    dialogue_mode = str(
-        submission.get("dialogue_mode")
-        or ch_manifest.get("dialogue_mode")
-        or prefs.get("dialogue_mode")
-        or ("dialogue_allowed" if voice_refs else "non_verbal_only")
+    raw_dialogue = submission.get("dialogue_mode")
+    if isinstance(raw_dialogue, bool):
+        raw_dialogue = "dialogue_allowed" if raw_dialogue else "non_verbal_only"
+    elif isinstance(raw_dialogue, str) and raw_dialogue.strip().lower() in ("on", "true", "yes", "1"):
+        raw_dialogue = "dialogue_allowed"
+    elif isinstance(raw_dialogue, str) and raw_dialogue.strip().lower() in ("off", "false", "no", "0"):
+        raw_dialogue = "non_verbal_only"
+
+    requested_dialogue_mode = validate_dialogue_mode(
+        raw_dialogue
+        if (raw_dialogue is not None and str(raw_dialogue).strip() != "")
+        else (
+            ch_manifest.get("dialogue_mode")
+            or prefs.get("dialogue_mode")
+            or ("dialogue_allowed" if voice_refs else "non_verbal_only")
+        ),
+        field_label="dialogue_mode",
+        default=("dialogue_allowed" if voice_refs else "non_verbal_only"),
     )
+    # FS-031 precedence: >=1 attached voice reference unconditionally enforces dialogue_allowed
+    eff_dialogue_mode = "dialogue_allowed" if len(voice_refs) >= 1 else requested_dialogue_mode
+
     music_mode = str(
         submission.get("music_mode")
         or ch_manifest.get("music_mode")
@@ -664,10 +777,10 @@ def compile_website_custom_scene_submission(
         verbatim=False,
         num_frames=num_frames,
         camera_style_id=submission.get("camera_style_id"),
-        render_profile="realism_30step",
-        visual_style="photorealistic",
+        render_profile=render_profile,
+        visual_style=eff_visual_style,
         aspect_ratio=aspect_ratio,
-        dialogue_mode=dialogue_mode,
+        dialogue_mode=eff_dialogue_mode,
         music_mode=music_mode,
         clip_index=1,
         seed=submission.get("seed"),
@@ -681,10 +794,17 @@ def compile_website_custom_scene_submission(
     clip_obj = compiled_res["clip"]
     bound_refs = list(clip_obj.get("references") or [])
     bound_voices = list(clip_obj.get("voice_references") or [])
+    resolved_profile = compiled_res.get("render_profile") or render_profile
+    resolved_style = compiled_res.get("visual_style") or eff_visual_style
+    resolved_ref_img_size = str(compiled_res.get("ref_image_size") or "match")
+    final_dims = resolve_aspect_ratio_dimensions(aspect_ratio, render_profile=resolved_profile, strict=True)
+    width = final_dims["width"]
+    height = final_dims["height"]
 
     subjects_assets = [copy.deepcopy(r) for r in bound_refs if r.get("kind") == "person"]
     items_assets = [copy.deepcopy(r) for r in bound_refs if r.get("kind") in ("prop", "weapon", "vehicle")]
     sets_assets = [copy.deepcopy(r) for r in bound_refs if r.get("kind") == "set"]
+    styles_assets = [copy.deepcopy(r) for r in bound_refs if r.get("kind") == "style"]
     music_asset = copy.deepcopy(dict(submission["music"])) if isinstance(submission.get("music"), Mapping) else None
 
     # Honor channel's saved watermark preference unless explicitly specified by channel config
@@ -693,6 +813,9 @@ def compile_website_custom_scene_submission(
         submission.get("watermark") if "watermark" in submission else ch_wm_default,
         default_enabled=ch_wm_default,
     )
+
+    eff_source = str(submission.get("source") or "website").strip().lower() or "website"
+    eff_output_prefix = str(submission.get("gcs_output_prefix") or "").strip().strip("/") or None
 
     ep_id = str(submission.get("episode_id") or submission.get("target_id") or generate_episode_id()).strip()
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -704,16 +827,18 @@ def compile_website_custom_scene_submission(
         "creator": submission.get("creator"),
         "title": submission.get("title"),
         "description": submission.get("description"),
-        "source": "website",
+        "source": eff_source,
         "created_at": str(submission.get("created_at") or now_iso),
         "updated_at": now_iso,
         "premise": custom_scenario,
         "episode_mode": "custom_clip_builder",
-        "dialogue_mode": dialogue_mode,
+        "visual_style": resolved_style,
+        "ref_image_size": resolved_ref_img_size,
+        "dialogue_mode": eff_dialogue_mode,
         "music_mode": music_mode,
         "aspect_ratio": aspect_ratio,
         "clip_count": 1,
-        "render_profile": render_profile,
+        "render_profile": resolved_profile,
         "watermark_enabled": wm_cfg["enabled"],
         "post_processing": {"watermark": wm_cfg},
         "video_spec": {
@@ -729,25 +854,30 @@ def compile_website_custom_scene_submission(
             "subjects": subjects_assets,
             "items": items_assets,
             "sets": sets_assets,
+            "styles": styles_assets,
             "voices": bound_voices,
             "music": music_asset,
         },
         "clips": [clip_obj],
         "compiler_telemetry": {
             "backend": "gemini",
-            "source": "website",
+            "source": eff_source,
             "latency_ms": compiled_res["latency_ms"],
             "level2_enabled": True,
             "auto_seed_id": str(drawn_seed.get("id") or "") if drawn_seed else None,
             "auto_costar_filled": any(bool(r.get("auto_filled_costar")) for r in visual_refs),
         },
     }
+    if eff_output_prefix:
+        raw_manifest["gcs_output_prefix"] = eff_output_prefix
 
     validated_ep = validate_episode_manifest(raw_manifest, strict_profile=True, gcs_bucket=bucket)
-    validated_ep["source"] = "website"
+    validated_ep["source"] = eff_source
+    if eff_output_prefix:
+        validated_ep["gcs_output_prefix"] = eff_output_prefix
     tel_out = validated_ep.setdefault("compiler_telemetry", {})
     tel_out["backend"] = "gemini"
-    tel_out["source"] = "website"
+    tel_out["source"] = eff_source
     tel_out["auto_seed_id"] = str(drawn_seed.get("id") or "") if drawn_seed else None
     tel_out["auto_costar_filled"] = any(bool(r.get("auto_filled_costar")) for r in visual_refs)
     store.validate_episode_assets_on_gcs(validated_ep)
@@ -915,7 +1045,15 @@ def compile_website_swap_submission(
     )
 
     job_id = str(submission.get("job_id") or submission.get("target_id") or generate_swap_job_id()).strip()
-    hero_profile = resolve_character_swap_profile("swap_hero_30step", strict=True)
+    raw_swap_rp = submission.get("render_profile") if submission.get("render_profile") is not None else submission.get("render_profile_id")
+    if isinstance(raw_swap_rp, Mapping):
+        req_swap_rp_id = str(raw_swap_rp.get("profile_id") or "").strip()
+    else:
+        req_swap_rp_id = str(raw_swap_rp or "").strip()
+    swap_profile = resolve_character_swap_profile(req_swap_rp_id or "swap_hero_30step", strict=True)
+    eff_source = str(submission.get("source") or "website").strip().lower() or "website"
+    eff_output_prefix = str(submission.get("gcs_output_prefix") or "").strip().strip("/") or None
+
     raw_manifest: Dict[str, Any] = {
         "schema_version": 1,
         "job_id": job_id,
@@ -923,11 +1061,11 @@ def compile_website_swap_submission(
         "creator": submission.get("creator"),
         "title": submission.get("title"),
         "description": submission.get("description"),
-        "source": "website",
+        "source": eff_source,
         "execution_mode": "full_swap",
         "swap_style": compiled_prompt_res["swap_style"],
         "ref_image_size": compiled_prompt_res["ref_image_size"],
-        "render_profile": hero_profile,
+        "render_profile": swap_profile,
         "source_video": source_video_dict,
         "character_image": copy.deepcopy(dict(raw_char)),
         "prompt_mode": "refined",
@@ -941,10 +1079,14 @@ def compile_website_swap_submission(
         "watermark_enabled": wm_cfg["enabled"],
         "post_processing": {"watermark": wm_cfg},
     }
+    if eff_output_prefix:
+        raw_manifest["gcs_output_prefix"] = eff_output_prefix
 
     validated_swap = validate_swap_job_manifest(raw_manifest, channel_id=cid, gcs_bucket=bucket)
-    validated_swap["source"] = "website"
+    validated_swap["source"] = eff_source
     validated_swap["compiler_backend"] = "gemini"
+    if eff_output_prefix:
+        validated_swap["gcs_output_prefix"] = eff_output_prefix
     store.validate_swap_job_assets_on_gcs(validated_swap)
     return validated_swap
 
@@ -1076,18 +1218,21 @@ def sweep_pending_compile_jobs(
     config: Optional[Mapping[str, Any]] = None,
     env: Optional[Mapping[str, str]] = None,
     genai_client_fn: Optional[Callable[..., Any]] = None,
+    queue_scope: str = "all",
 ) -> Dict[str, Any]:
     """
-    Sweeps all `PENDING_COMPILE` website submissions across `queue/episodes/` and `queue/swap/`,
-    compiling via Gemini API on the SSH Server Mac, validating manifests & GCS assets, and
-    transitioning valid jobs to `QUEUED`.
+    Sweeps all `PENDING_COMPILE` website & Platodoom Social submissions across
+    `platodoomsocial/queue/`, `queue/episodes/`, and `queue/swap/`, compiling via Gemini API
+    on the SSH Server Mac, validating manifests & GCS assets, and transitioning valid jobs to `QUEUED`.
 
     Fail-Fast Circuit Breaker (`FatalGeminiAuthOrBillingError` `401`/`402`/`403`):
       Immediately aborts remaining Gemini calls in this sweep and returns `ok=False` with
       `fatal_gemini_error` populated so `batch_orchestrator` logs the auth error and STILL
       proceeds to inspect/launch already-compiled `QUEUED` GPU jobs!
     """
+    from platodoom.batch_queue import _list_and_partition_summaries
     from platodoom.films import FilmsError, FilmsValidationError
+    from platodoom.gcs_storage import write_social_metadata_json
 
     t0 = time.perf_counter()
     gcs = store._gcs()
@@ -1100,14 +1245,11 @@ def sweep_pending_compile_jobs(
 
     bridged_count = _bridge_raw_submissions_to_pending_queue(gcs)
 
+    part = _list_and_partition_summaries(gcs, queue_scope=queue_scope)
     pending_candidates: List[Dict[str, Any]] = []
     for qkind in VALID_QUEUE_KINDS:
-        listed = gcs.list_objects(queue_prefix_for_kind(qkind), delimiter="/", max_results=1000)
-        for item in listed.get("items") or []:
-            if not isinstance(item, Mapping):
-                continue
-            s = _extract_index_summary_from_list_item(gcs, item)
-            if s is not None and s["state"] == "PENDING_COMPILE":
+        for s in part[qkind]:
+            if s["state"] == "PENDING_COMPILE":
                 pending_candidates.append(s)
 
     pending_candidates.sort(key=lambda s: (str(s.get("created_at") or ""), str(s.get("batch_job_id") or "")))
@@ -1116,6 +1258,18 @@ def sweep_pending_compile_jobs(
     failed_jobs: List[Dict[str, Any]] = []
     skipped_locked_count = 0
     fatal_gemini_error: Optional[Dict[str, Any]] = None
+
+    def _sync_social_meta_status(job_doc: Mapping[str, Any], status_val: str) -> None:
+        out_pfx = str(job_doc.get("gcs_output_prefix") or "").strip().strip("/")
+        if out_pfx.startswith("platodoomsocial/"):
+            try:
+                write_social_metadata_json(
+                    gcs,
+                    gcs_output_prefix=out_pfx,
+                    updates={"status": status_val},
+                )
+            except Exception:
+                pass
 
     for cand in pending_candidates:
         jid = str(cand["batch_job_id"])
@@ -1148,6 +1302,7 @@ def sweep_pending_compile_jobs(
                     stage="pending_compile",
                     retryable=False,
                 )
+                _sync_social_meta_status(doc, "failed")
                 failed_jobs.append({"batch_job_id": jid, "queue_kind": qkind, "error_code": "MISSING_SUBMISSION_PAYLOAD"})
                 continue
 
@@ -1178,7 +1333,9 @@ def sweep_pending_compile_jobs(
                     jid,
                     queue_kind=qkind,
                     compiled_manifest=compiled_manifest,
+                    job_object_path_override=obj_path,
                 )
+                _sync_social_meta_status(doc, "queued")
                 compiled_ids.append(jid)
 
             except JobCancelledError:
@@ -1210,6 +1367,7 @@ def sweep_pending_compile_jobs(
                     stage="pending_compile",
                     retryable=False,
                 )
+                _sync_social_meta_status(doc, "failed")
                 failed_jobs.append({"batch_job_id": jid, "queue_kind": qkind, "error_code": err_code, "message": str(vexc)})
             except FilmsError as f_err:
                 err_code = str(getattr(f_err, "code", None) or "GEMINI_COMPILE_FAILED")
@@ -1224,6 +1382,7 @@ def sweep_pending_compile_jobs(
                         stage="pending_compile",
                         retryable=False,
                     )
+                    _sync_social_meta_status(doc, "failed")
                     failed_jobs.append({"batch_job_id": jid, "queue_kind": qkind, "error_code": err_code, "message": str(f_err)})
                 else:
                     _record_pending_compile_diagnostic(
@@ -1245,6 +1404,7 @@ def sweep_pending_compile_jobs(
                     stage="pending_compile",
                     retryable=False,
                 )
+                _sync_social_meta_status(doc, "failed")
                 failed_jobs.append({"batch_job_id": jid, "queue_kind": qkind, "error_code": err_code, "message": str(exc)})
         finally:
             _release_compile_lock(lock_fd)
