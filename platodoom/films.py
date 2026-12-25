@@ -5510,6 +5510,61 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 999px;
     background: var(--blue-soft); color: #bae6fd; font-family: var(--mono); font-size: 10px;
   }}
+  .video-meta-strip {{
+    border: 1px solid var(--border); border-radius: 8px; background: var(--bg-inset);
+    padding: 10px 11px; display: flex; flex-direction: column; gap: 8px;
+  }}
+  .video-meta-strip-head {{
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    font-size: 11px; font-weight: 600; color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.05em;
+  }}
+  .video-meta-grid {{
+    display: grid; grid-template-columns: 1.4fr 1fr; gap: 8px;
+  }}
+  @media (max-width: 720px) {{ .video-meta-grid {{ grid-template-columns: 1fr; }} }}
+  .video-meta-field {{
+    display: flex; flex-direction: column; gap: 4px; min-width: 0;
+  }}
+  .video-meta-field label {{
+    font-size: 10.5px; color: var(--text-dim); font-family: var(--mono); text-transform: uppercase; letter-spacing: 0.04em;
+  }}
+  .video-meta-field input,
+  .video-meta-field textarea {{
+    width: 100%; background: var(--bg-card); border: 1px solid var(--border-strong); border-radius: 6px;
+    color: var(--text); font-family: var(--sans); font-size: 12px; padding: 6px 8px;
+  }}
+  .video-meta-field textarea {{ resize: vertical; min-height: 46px; }}
+  .curation-wrap {{
+    display: flex; flex-direction: column; gap: 7px; padding-top: 7px; border-top: 1px solid var(--border); font-size: 11px;
+  }}
+  .curation-wrap .curation-bar {{ padding-top: 0; border-top: none; }}
+  .curation-meta-summary {{
+    display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 8px;
+    padding: 7px 9px; border-radius: 6px; background: var(--bg-inset); border: 1px solid var(--border);
+  }}
+  .curation-meta-fields {{
+    display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1;
+  }}
+  .curation-meta-line {{
+    display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; line-height: 1.35; word-break: break-word;
+  }}
+  .curation-meta-key {{
+    font-family: var(--mono); font-size: 10px; color: var(--text-dim); text-transform: uppercase; flex-shrink: 0;
+  }}
+  .curation-meta-val {{
+    color: var(--text); font-size: 11.5px; white-space: pre-line;
+  }}
+  .curation-meta-val.is-fallback {{
+    color: var(--text-muted); font-style: italic;
+  }}
+  .curation-meta-editor {{
+    display: none; flex-direction: column; gap: 7px; padding: 9px 10px; border-radius: 6px;
+    background: var(--bg-inset); border: 1px solid rgba(59, 130, 246, 0.45);
+  }}
+  .curation-meta-editor.open {{ display: flex; }}
+  .curation-meta-editor-actions {{
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  }}
 
   /* Automated Warm FIFO Batch Queue Panel & Controls */
   .btn-batch-queue {{
@@ -6381,6 +6436,27 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
                 <span id="kcBuilderModeHint" style="font-size:11px;color:var(--text-dim);font-family:var(--mono);">Choose independent single-clip authoring or Seed Bank montage</span>
               </div>
 
+              <div class="video-meta-strip" aria-label="Optional Video Metadata">
+                <div class="video-meta-strip-head">
+                  <span>Public Feed Metadata (Optional)</span>
+                  <span style="font-family:var(--mono);font-size:10px;font-weight:400;text-transform:none;color:var(--text-muted);">Blank Creator displays as Anonymous &middot; Blank Description displays as No description available</span>
+                </div>
+                <div class="video-meta-grid">
+                  <div class="video-meta-field">
+                    <label for="kcVideoTitleInput">Title (max 140)</label>
+                    <input id="kcVideoTitleInput" type="text" maxlength="140" placeholder="Optional human title (never auto-filled with prompts)">
+                  </div>
+                  <div class="video-meta-field">
+                    <label for="kcVideoCreatorInput">Creator (max 80)</label>
+                    <input id="kcVideoCreatorInput" type="text" maxlength="80" placeholder="Anonymous">
+                  </div>
+                </div>
+                <div class="video-meta-field">
+                  <label for="kcVideoDescriptionInput">Description (max 1000)</label>
+                  <textarea id="kcVideoDescriptionInput" rows="2" maxlength="1000" placeholder="No description available"></textarea>
+                </div>
+              </div>
+
               <div id="kcCustomClipComposer" class="custom-clip-card" style="display:none;" aria-label="Single-Clip Custom Builder">
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
                   <strong style="font-size:12.5px;">Author Independent Clip (1&ndash;9 Visuals, 0&ndash;3 Voices &le; 15s, &le; 12 Total)</strong>
@@ -6816,6 +6892,27 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
                 PLATODOOM Watermark (Last 3s Y-Axis CRT Glitch + Full-Frame CRT Shutdown)
               </label>
               <span id="swapWatermarkHint" style="font-family:var(--mono);font-size:10.5px;color:#fca5a5;">ON &middot; Applied automatically on Full Swap export</span>
+            </div>
+
+            <div class="video-meta-strip" aria-label="Optional Character Swap Video Metadata">
+              <div class="video-meta-strip-head">
+                <span>Public Feed Metadata (Optional)</span>
+                <span style="font-family:var(--mono);font-size:10px;font-weight:400;text-transform:none;color:var(--text-muted);">Blank Creator displays as Anonymous &middot; Blank Description displays as No description available</span>
+              </div>
+              <div class="video-meta-grid">
+                <div class="video-meta-field">
+                  <label for="swapVideoTitleInput">Title (max 140)</label>
+                  <input id="swapVideoTitleInput" type="text" maxlength="140" placeholder="Optional human title (never auto-filled with prompts)">
+                </div>
+                <div class="video-meta-field">
+                  <label for="swapVideoCreatorInput">Creator (max 80)</label>
+                  <input id="swapVideoCreatorInput" type="text" maxlength="80" placeholder="Anonymous">
+                </div>
+              </div>
+              <div class="video-meta-field">
+                <label for="swapVideoDescriptionInput">Description (max 1000)</label>
+                <textarea id="swapVideoDescriptionInput" rows="2" maxlength="1000" placeholder="No description available"></textarea>
+              </div>
             </div>
           </div>
 
@@ -9187,6 +9284,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     colabStatus: null,
     colabPollTimer: null,
     watermarkEnabled: true,
+    videoTitle: "",
+    videoCreator: "",
+    videoDescription: "",
     newChannelSlugTouched: false,
   }};
 
@@ -9224,6 +9324,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     seed: 42,
     maskPreviewOnly: false,
     watermarkEnabled: true,
+    videoTitle: "",
+    videoCreator: "",
+    videoDescription: "",
     channelColabUrl: null,
     compiling: false,
     launching: false,
@@ -10191,6 +10294,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       reindexKcDraftClips();
       syncKcDraftAssetsAndMusic();
       syncKcDraftDialogueMode();
+      syncKcDraftMetadata();
       // Reset single-clip composer cleanly — ZERO cross-clip carry-over!
       cc.visualRefs = [];
       cc.voiceRefs = [];
@@ -11826,6 +11930,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         syncDraftPromptsForProfile(kcState.profileId);
         syncKcDraftAssetsAndMusic();
         syncKcDraftDialogueMode();
+        syncKcDraftMetadata();
         kcState.draft.watermark_enabled = Boolean(kcState.watermarkEnabled);
         kcState.draft.post_processing = {{
           watermark: {{ enabled: Boolean(kcState.watermarkEnabled), duration_sec: 3.0 }},
@@ -11906,13 +12011,214 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }}
   }}
 
+  function syncKcDraftMetadata() {{
+    if (!kcState.draft) return;
+    kcState.draft.title = String(kcState.videoTitle || "").trim();
+    kcState.draft.creator = String(kcState.videoCreator || "").trim();
+    kcState.draft.description = String(kcState.videoDescription || "").trim();
+  }}
+
   function buildFeedCurationBar(opts) {{
     const cid = opts.channelId || kcState.channelId || "knightcore";
     const vid = opts.videoId || "";
     const vkind = opts.videoKind || "scene";
     let isHidden = Boolean(opts.hidden);
     let curTags = Array.isArray(opts.tags) ? opts.tags.slice() : [];
+    let curCreator = String(opts.creator || "");
+    let curTitle = String(opts.title || "");
+    let curDescription = String(opts.description || "");
 
+    const wrap = document.createElement("div");
+    wrap.className = "curation-wrap";
+    wrap.dataset.videoId = vid;
+
+    const emitPatch = () => {{
+      if (typeof opts.onMutated === "function") {{
+        opts.onMutated({{
+          hidden: isHidden,
+          tags: curTags,
+          creator: curCreator,
+          title: curTitle,
+          description: curDescription,
+        }});
+      }}
+    }};
+
+    // 1. Read-only Human Metadata Summary (100% textContent — zero XSS)
+    const metaSummary = document.createElement("div");
+    metaSummary.className = "curation-meta-summary";
+
+    const metaFields = document.createElement("div");
+    metaFields.className = "curation-meta-fields";
+
+    const makeMetaRow = (labelText, roleName) => {{
+      const line = document.createElement("div");
+      line.className = "curation-meta-line";
+      const kSpan = document.createElement("span");
+      kSpan.className = "curation-meta-key";
+      kSpan.textContent = `${{labelText}}:`;
+      const vSpan = document.createElement("span");
+      vSpan.className = "curation-meta-val";
+      vSpan.dataset.metaRole = roleName;
+      line.appendChild(kSpan);
+      line.appendChild(vSpan);
+      metaFields.appendChild(line);
+      return vSpan;
+    }};
+
+    const titleValEl = makeMetaRow("Title", "title");
+    const creatorValEl = makeMetaRow("Creator", "creator");
+    const descValEl = makeMetaRow("Description", "description");
+
+    const syncMetaSummary = () => {{
+      const tTrim = String(curTitle || "").trim();
+      titleValEl.textContent = tTrim || "Untitled";
+      titleValEl.classList.toggle("is-fallback", !tTrim);
+
+      const cTrim = String(curCreator || "").trim();
+      creatorValEl.textContent = cTrim || "Anonymous";
+      creatorValEl.classList.toggle("is-fallback", !cTrim);
+
+      const dTrim = String(curDescription || "").trim();
+      descValEl.textContent = dTrim || "No description available";
+      descValEl.classList.toggle("is-fallback", !dTrim);
+    }};
+    syncMetaSummary();
+
+    const editMetaBtn = document.createElement("button");
+    editMetaBtn.type = "button";
+    editMetaBtn.className = "btn-xs btn-ghost curation-edit-meta-btn";
+    editMetaBtn.dataset.action = "toggle-edit-meta";
+    editMetaBtn.textContent = "Edit Metadata";
+
+    metaSummary.appendChild(metaFields);
+    metaSummary.appendChild(editMetaBtn);
+    wrap.appendChild(metaSummary);
+
+    // 2. Collapsible Inline Metadata Editor
+    const editor = document.createElement("div");
+    editor.className = "curation-meta-editor";
+
+    const editorGrid = document.createElement("div");
+    editorGrid.className = "video-meta-grid";
+
+    const titleField = document.createElement("div");
+    titleField.className = "video-meta-field";
+    const titleLbl = document.createElement("label");
+    titleLbl.textContent = "Title (max 140)";
+    const titleIn = document.createElement("input");
+    titleIn.type = "text";
+    titleIn.maxLength = 140;
+    titleIn.placeholder = "Optional title (max 140 chars)";
+    titleIn.setAttribute("aria-label", `Title for ${{vid}}`);
+    titleIn.dataset.metaInput = "title";
+    titleField.appendChild(titleLbl);
+    titleField.appendChild(titleIn);
+
+    const creatorField = document.createElement("div");
+    creatorField.className = "video-meta-field";
+    const creatorLbl = document.createElement("label");
+    creatorLbl.textContent = "Creator (max 80)";
+    const creatorIn = document.createElement("input");
+    creatorIn.type = "text";
+    creatorIn.maxLength = 80;
+    creatorIn.placeholder = "Anonymous (max 80 chars)";
+    creatorIn.setAttribute("aria-label", `Creator for ${{vid}}`);
+    creatorIn.dataset.metaInput = "creator";
+    creatorField.appendChild(creatorLbl);
+    creatorField.appendChild(creatorIn);
+
+    editorGrid.appendChild(titleField);
+    editorGrid.appendChild(creatorField);
+    editor.appendChild(editorGrid);
+
+    const descField = document.createElement("div");
+    descField.className = "video-meta-field";
+    const descLbl = document.createElement("label");
+    descLbl.textContent = "Description (max 1000)";
+    const descIn = document.createElement("textarea");
+    descIn.rows = 2;
+    descIn.maxLength = 1000;
+    descIn.placeholder = "No description available (max 1000 chars)";
+    descIn.setAttribute("aria-label", `Description for ${{vid}}`);
+    descIn.dataset.metaInput = "description";
+    descField.appendChild(descLbl);
+    descField.appendChild(descIn);
+    editor.appendChild(descField);
+
+    const editorActions = document.createElement("div");
+    editorActions.className = "curation-meta-editor-actions";
+    const saveMetaBtn = document.createElement("button");
+    saveMetaBtn.type = "button";
+    saveMetaBtn.className = "btn-xs btn-blue";
+    saveMetaBtn.dataset.action = "save-meta";
+    saveMetaBtn.textContent = "Save Metadata";
+
+    const cancelMetaBtn = document.createElement("button");
+    cancelMetaBtn.type = "button";
+    cancelMetaBtn.className = "btn-xs btn-ghost";
+    cancelMetaBtn.dataset.action = "cancel-edit-meta";
+    cancelMetaBtn.textContent = "Cancel";
+
+    editorActions.appendChild(saveMetaBtn);
+    editorActions.appendChild(cancelMetaBtn);
+    editor.appendChild(editorActions);
+    wrap.appendChild(editor);
+
+    const populateEditorInputs = () => {{
+      titleIn.value = curTitle;
+      creatorIn.value = curCreator;
+      descIn.value = curDescription;
+    }};
+    populateEditorInputs();
+
+    const setEditorOpen = (open) => {{
+      editor.classList.toggle("open", open);
+      editMetaBtn.textContent = open ? "Close Editor" : "Edit Metadata";
+      if (open) {{
+        populateEditorInputs();
+        titleIn.focus();
+      }}
+    }};
+
+    editMetaBtn.addEventListener("click", () => {{
+      setEditorOpen(!editor.classList.contains("open"));
+    }});
+    cancelMetaBtn.addEventListener("click", () => {{
+      populateEditorInputs();
+      setEditorOpen(false);
+    }});
+    saveMetaBtn.addEventListener("click", async () => {{
+      saveMetaBtn.disabled = true;
+      cancelMetaBtn.disabled = true;
+      try {{
+        const res = await apiFetch(`/api/channels/${{encodeURIComponent(cid)}}/videos/${{encodeURIComponent(vid)}}/metadata`, {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify({{
+            video_kind: vkind,
+            title: titleIn.value,
+            creator: creatorIn.value,
+            description: descIn.value,
+          }}),
+        }});
+        curCreator = String(res && res.creator !== undefined ? res.creator : creatorIn.value.trim());
+        curTitle = String(res && res.title !== undefined ? res.title : titleIn.value.trim());
+        curDescription = String(res && res.description !== undefined ? res.description : descIn.value.trim());
+        syncMetaSummary();
+        populateEditorInputs();
+        setEditorOpen(false);
+        showAlert(`Saved metadata for ${{vid}} in GCS catalog.`, "success");
+        emitPatch();
+      }} catch (err) {{
+        showAlert(err.message || "Failed to save video metadata.", "error");
+      }} finally {{
+        saveMetaBtn.disabled = false;
+        cancelMetaBtn.disabled = false;
+      }}
+    }});
+
+    // 3. Existing Visibility, Tags & Delete Curation Bar
     const bar = document.createElement("div");
     bar.className = "curation-bar";
 
@@ -11939,7 +12245,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         isHidden = Boolean(res && res.hidden !== undefined ? res.hidden : nextHidden);
         syncVisBtn();
         showAlert(`${{vid}} is now ${{isHidden ? "Hidden from" : "Visible in"}} public catalog.`, "success");
-        if (typeof opts.onMutated === "function") opts.onMutated({{ hidden: isHidden, tags: curTags }});
+        emitPatch();
       }} catch (err) {{
         showAlert(err.message || "Failed to update visibility.", "error");
       }} finally {{
@@ -11990,7 +12296,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         tagIn.value = curTags.join(", ");
         renderTagChips();
         showAlert(`Saved ${{curTags.length}} tag(s) for ${{vid}} in GCS catalog.`, "success");
-        if (typeof opts.onMutated === "function") opts.onMutated({{ hidden: isHidden, tags: curTags }});
+        emitPatch();
       }} catch (err) {{
         showAlert(err.message || "Failed to save tags.", "error");
       }} finally {{
@@ -12021,7 +12327,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
     bar.appendChild(left);
     bar.appendChild(delBtn);
-    return bar;
+    wrap.appendChild(bar);
+    return wrap;
   }}
 
   function renderKcEpisodes() {{
@@ -12145,10 +12452,16 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           videoKind: "scene",
           hidden: Boolean(ep.hidden),
           tags: Array.isArray(ep.tags) ? ep.tags : [],
+          creator: ep.creator !== undefined ? ep.creator : ((ep.video_meta && ep.video_meta.creator) || ""),
+          title: ep.title !== undefined ? ep.title : ((ep.video_meta && ep.video_meta.title) || ""),
+          description: ep.description !== undefined ? ep.description : ((ep.video_meta && ep.video_meta.description) || ""),
           hasVideo: Boolean(ep.has_master || ep.has_web_video),
           onMutated: (patch) => {{
             ep.hidden = patch.hidden;
             ep.tags = patch.tags;
+            ep.creator = patch.creator;
+            ep.title = patch.title;
+            ep.description = patch.description;
           }},
         }}));
       }}
@@ -13768,6 +14081,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           aspect_ratio: kcState.aspectRatio,
           visual_style: getEpisodeVisualStyleInputJS(),
           premise: $("kcPremiseInput").value.trim(),
+          creator: String(kcState.videoCreator || "").trim(),
+          title: String(kcState.videoTitle || "").trim(),
+          description: String(kcState.videoDescription || "").trim(),
           level2_enabled: kcState.level2Enabled,
           backend: kcState.backend,
           render_profile: kcState.profileId,
@@ -13782,6 +14098,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         }}),
       }});
       kcState.draft = res.draft;
+      syncKcDraftMetadata();
       if (res && res.draft && res.draft.render_profile && res.draft.render_profile.profile_id) {{
         kcState.profileId = normalizeKcProfileId(res.draft.render_profile.profile_id);
         if (res.draft.render_profile.steps === 20 || res.draft.render_profile.steps === 30) {{
@@ -13864,6 +14181,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         }}),
       }});
       kcState.draft = res.draft;
+      syncKcDraftMetadata();
       syncVisualStyleAndAutoProfileUI({{ skipRailRender: true }});
       renderKcDraft();
       showAlert(`Re-rolled Clip ${{clipIndex}} in ${{(Number(res.latency_ms || 0) / 1000).toFixed(1)}}s (all sibling clips preserved).`, "success");
@@ -14671,10 +14989,34 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     $("wmApplyNowBtn").addEventListener("click", () => startOnDemandWatermark(null));
   }}
   $("kcGenerateBtn").addEventListener("click", compileKcEpisode);
+  if ($("kcVideoTitleInput")) {{
+    $("kcVideoTitleInput").addEventListener("input", () => {{
+      kcState.videoTitle = $("kcVideoTitleInput").value;
+      syncKcDraftMetadata();
+    }});
+  }}
+  if ($("kcVideoCreatorInput")) {{
+    $("kcVideoCreatorInput").addEventListener("input", () => {{
+      kcState.videoCreator = $("kcVideoCreatorInput").value;
+      syncKcDraftMetadata();
+    }});
+  }}
+  if ($("kcVideoDescriptionInput")) {{
+    $("kcVideoDescriptionInput").addEventListener("input", () => {{
+      kcState.videoDescription = $("kcVideoDescriptionInput").value;
+      syncKcDraftMetadata();
+    }});
+  }}
   $("kcResetDraftBtn").addEventListener("click", () => {{
     kcState.draft = null;
     kcState.attachingClipIndex = null;
     kcState.attachingVoiceClipIndex = null;
+    kcState.videoTitle = "";
+    kcState.videoCreator = "";
+    kcState.videoDescription = "";
+    if ($("kcVideoTitleInput")) $("kcVideoTitleInput").value = "";
+    if ($("kcVideoCreatorInput")) $("kcVideoCreatorInput").value = "";
+    if ($("kcVideoDescriptionInput")) $("kcVideoDescriptionInput").value = "";
     renderKcDraft();
   }});
   $("kcPublishBtn").addEventListener("click", async () => {{
@@ -14684,6 +15026,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       syncDraftPromptsForProfile(kcState.profileId);
       syncKcDraftAssetsAndMusic();
       syncKcDraftDialogueMode();
+      syncKcDraftMetadata();
       kcState.draft.watermark_enabled = Boolean(kcState.watermarkEnabled);
       kcState.draft.post_processing = {{
         watermark: {{ enabled: Boolean(kcState.watermarkEnabled), duration_sec: 3.0 }},
@@ -15422,6 +15765,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const effSwapStyle = swapState.swapStyle === "meld" ? "meld" : "true_replace";
     return {{
       channel_id: kcState.channelId || "character-swap",
+      creator: String(swapState.videoCreator || "").trim(),
+      title: String(swapState.videoTitle || "").trim(),
+      description: String(swapState.videoDescription || "").trim(),
       render_profile: swapState.profileId,
       execution_mode: swapState.maskPreviewOnly ? "mask_preview_only" : "full_swap",
       swap_style: effSwapStyle,
@@ -15658,6 +16004,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       ? m.post_processing.watermark.enabled
       : (m.watermark_enabled !== undefined ? m.watermark_enabled : true);
     swapState.watermarkEnabled = Boolean(jobWmRaw);
+    swapState.videoTitle = String(job.title !== undefined ? job.title : (m.title || ""));
+    swapState.videoCreator = String(job.creator !== undefined ? job.creator : (m.creator || ""));
+    swapState.videoDescription = String(job.description !== undefined ? job.description : (m.description || ""));
     swapState.lastJobId = "";
     if (m.render_profile && m.render_profile.profile_id) {{
       applySwapProfileUI(m.render_profile.profile_id);
@@ -15892,10 +16241,16 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           videoKind: "swap",
           hidden: Boolean(job.hidden),
           tags: Array.isArray(job.tags) ? job.tags : [],
+          creator: job.creator !== undefined ? job.creator : ((job.video_meta && job.video_meta.creator) || ""),
+          title: job.title !== undefined ? job.title : ((job.video_meta && job.video_meta.title) || ""),
+          description: job.description !== undefined ? job.description : ((job.video_meta && job.video_meta.description) || ""),
           hasVideo: Boolean(job.has_video || job.has_web_video),
           onMutated: (patch) => {{
             job.hidden = patch.hidden;
             job.tags = patch.tags;
+            job.creator = patch.creator;
+            job.title = patch.title;
+            job.description = patch.description;
           }},
         }}));
       }}
@@ -16047,6 +16402,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     if ($("swapSeedInput")) $("swapSeedInput").value = String(swapState.seed ?? 42);
     if ($("swapMaskPreviewOnlyCheck")) $("swapMaskPreviewOnlyCheck").checked = Boolean(swapState.maskPreviewOnly);
     if ($("swapWatermarkCheck")) $("swapWatermarkCheck").checked = Boolean(swapState.watermarkEnabled);
+    if ($("swapVideoTitleInput")) $("swapVideoTitleInput").value = swapState.videoTitle || "";
+    if ($("swapVideoCreatorInput")) $("swapVideoCreatorInput").value = swapState.videoCreator || "";
+    if ($("swapVideoDescriptionInput")) $("swapVideoDescriptionInput").value = swapState.videoDescription || "";
     if ($("swapWatermarkHint")) {{
       $("swapWatermarkHint").textContent = swapState.watermarkEnabled
         ? "ON · Applied automatically on Full Swap export"
@@ -16228,6 +16586,21 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   if ($("swapInstructionInput")) {{
     $("swapInstructionInput").addEventListener("input", () => {{
       swapState.instruction = $("swapInstructionInput").value;
+    }});
+  }}
+  if ($("swapVideoTitleInput")) {{
+    $("swapVideoTitleInput").addEventListener("input", () => {{
+      swapState.videoTitle = $("swapVideoTitleInput").value;
+    }});
+  }}
+  if ($("swapVideoCreatorInput")) {{
+    $("swapVideoCreatorInput").addEventListener("input", () => {{
+      swapState.videoCreator = $("swapVideoCreatorInput").value;
+    }});
+  }}
+  if ($("swapVideoDescriptionInput")) {{
+    $("swapVideoDescriptionInput").addEventListener("input", () => {{
+      swapState.videoDescription = $("swapVideoDescriptionInput").value;
     }});
   }}
   if ($("swapCompiledPromptInput")) {{
@@ -16631,6 +17004,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         syncDraftPromptsForProfile(kcState.profileId);
         syncKcDraftAssetsAndMusic();
         syncKcDraftDialogueMode();
+        syncKcDraftMetadata();
         kcState.draft.watermark_enabled = Boolean(kcState.watermarkEnabled);
         kcState.draft.post_processing = {{
           watermark: {{ enabled: Boolean(kcState.watermarkEnabled), duration_sec: 3.0 }},
@@ -19196,6 +19570,26 @@ class FilmsLocalServer:
                                 self._send_json(200, res)
                                 return
 
+                            ch_vid_meta_m = re.fullmatch(r"videos/([^/]+)/metadata", subpath)
+                            if method == "POST" and ch_vid_meta_m:
+                                from platodoom.gcs_storage import _MISSING_SENTINEL, curate_catalog_video
+
+                                vid = urllib.parse.unquote(ch_vid_meta_m.group(1))
+                                body = self._read_json_body()
+                                vkind = str(body.get("video_kind") or ("swap" if ch_kind == CHANNEL_KIND_CHARACTER_SWAP else "scene")).strip().lower()
+                                res = curate_catalog_video(
+                                    owner._get_gcs_store(),
+                                    channel_id=cid,
+                                    video_id=vid,
+                                    video_kind=vkind,
+                                    action="set_metadata",
+                                    creator=body["creator"] if "creator" in body else _MISSING_SENTINEL,
+                                    title=body["title"] if "title" in body else _MISSING_SENTINEL,
+                                    description=body["description"] if "description" in body else _MISSING_SENTINEL,
+                                )
+                                self._send_json(200, res)
+                                return
+
                             ch_vid_del_m = re.fullmatch(r"videos/([^/]+)", subpath)
                             if method == "DELETE" and ch_vid_del_m:
                                 from platodoom.gcs_storage import curate_catalog_video
@@ -20511,6 +20905,7 @@ def run_films_cli(
       - `platodoom films [open|swap|status|stop|modes] [--channel <cid>] [--port <n>] [--no-open] [--json]`
       - `platodoom films init-gcs [--bucket <name>] [--project <id>] [--credentials <path>] [--no-cors] [--json]`
       - `platodoom films migrate-gcs [--bucket <name>] [--project <id>] [--dry-run] [--skip-web-backfill] [--receipt-out <path>] [--json]`
+      - `platodoom films wipe-videos [--bucket <name>] [--project <id>] [--credentials <path>] [--dry-run] [--confirm-wipe] [--json]`
     """
     tokens = list(argv or [])
     action = "open"
@@ -20524,6 +20919,7 @@ def run_films_cli(
     gcs_creds_arg: Optional[str] = None
     configure_cors_flag: bool = True
     dry_run_flag: bool = False
+    confirm_wipe_flag: bool = False
     skip_web_backfill_flag: bool = False
     receipt_out_arg: Optional[str] = None
 
@@ -20531,7 +20927,7 @@ def run_films_cli(
     while idx < len(tokens):
         tok = str(tokens[idx]).strip()
         low = tok.lower()
-        if low in ("open", "status", "stop", "init-gcs", "migrate-gcs"):
+        if low in ("open", "status", "stop", "init-gcs", "migrate-gcs", "wipe-videos"):
             action = low
         elif low in ("modes", "list"):
             action = "modes"
@@ -20568,6 +20964,8 @@ def run_films_cli(
             configure_cors_flag = False
         elif low == "--dry-run":
             dry_run_flag = True
+        elif low == "--confirm-wipe":
+            confirm_wipe_flag = True
         elif low == "--skip-web-backfill":
             skip_web_backfill_flag = True
         elif low == "--no-open":
@@ -20671,6 +21069,56 @@ def run_films_cli(
                 print(json.dumps(err_payload, indent=2))
             else:
                 print(f"[platodoom films migrate-gcs error] {err_payload.get('message', exc)}", file=sys.stderr)
+            return 1
+
+    if action == "wipe-videos":
+        try:
+            from platodoom.gcs_storage import DEFAULT_GCP_PROJECT_ID, FilmsGCSStore, wipe_all_generated_videos
+
+            cfg = _load_user_cfg(env=env)
+            storage_block = dict(cfg.get("storage")) if isinstance(cfg.get("storage"), Mapping) else {}
+            eff_bucket = (
+                (gcs_bucket_arg[5:].split("/", 1)[0].strip() if gcs_bucket_arg.startswith("gs://") else gcs_bucket_arg)
+                if gcs_bucket_arg
+                else storage_block.get("gcs_bucket")
+            )
+            eff_project = gcs_project_arg or storage_block.get("gcs_project_id") or DEFAULT_GCP_PROJECT_ID
+            eff_creds = (
+                str(Path(gcs_creds_arg).expanduser().resolve())
+                if gcs_creds_arg
+                else storage_block.get("gcs_credentials_path")
+            )
+            eff_confirm = bool(confirm_wipe_flag) and not bool(dry_run_flag)
+            gcs = FilmsGCSStore(
+                bucket=eff_bucket,
+                project_id=eff_project,
+                credentials_path=eff_creds,
+                env=env,
+            )
+            receipt = wipe_all_generated_videos(gcs, confirm_wipe=eff_confirm)
+            if eff_json:
+                print(json.dumps(receipt, indent=2))
+            else:
+                mode_lbl = "DRY-RUN (0 mutations; pass --confirm-wipe to execute)" if receipt.get("dry_run") else "EXECUTED"
+                print(f"[platodoom films wipe-videos] {mode_lbl} -> gs://{receipt.get('bucket')}")
+                print(f"  Channels discovered  : {', '.join(receipt.get('channels_discovered') or []) or '(none)'}")
+                print(f"  Catalog reset        : {bool(receipt.get('catalog_reset'))} (entries {receipt.get('catalog_entries_before', 0)} -> {receipt.get('catalog_entries_after', 0)})")
+                if receipt.get("dry_run"):
+                    print(f"  Would delete objects : {receipt.get('would_delete_count', 0)}")
+                else:
+                    print(f"  Deleted objects      : {receipt.get('deleted_count', 0)}")
+                by_pfx = receipt.get("deleted_by_prefix") or {}
+                for pfx_k, pfx_cnt in sorted(by_pfx.items()):
+                    print(f"    - {pfx_k}: {pfx_cnt}")
+                print(f"  Preserved intact     : {bool(receipt.get('preserved_intact'))}")
+                print(f"  Elapsed              : {receipt.get('elapsed_sec', 0)}s")
+            return 0 if bool(receipt.get("ok")) else 1
+        except Exception as exc:
+            err_payload = exc.to_payload() if hasattr(exc, "to_payload") else {"ok": False, "code": "WIPE_FAILED", "message": str(exc)}
+            if eff_json:
+                print(json.dumps(err_payload, indent=2))
+            else:
+                print(f"[platodoom films wipe-videos error] {err_payload.get('message', exc)}", file=sys.stderr)
             return 1
 
     if action == "modes":

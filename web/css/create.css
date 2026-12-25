@@ -747,6 +747,52 @@
   text-overflow: ellipsis;
 }
 
+/* Optional Human Video Metadata Box (Title, Creator, Description) */
+.create-meta-box {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.create-meta-row {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.create-meta-input,
+.create-meta-textarea {
+  min-width: 0;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background-color: var(--pd-lcd-bg);
+  border: 1px solid rgba(123, 216, 230, 0.28);
+  box-shadow: var(--bevel-recessed);
+  font-family: var(--font-ui);
+  font-size: 11px;
+  line-height: 1.3;
+  color: #e4f3f6;
+}
+
+.create-meta-textarea {
+  resize: vertical;
+  min-height: 44px;
+}
+
+.create-meta-input::placeholder,
+.create-meta-textarea::placeholder {
+  color: #6b9099;
+}
+
+.create-meta-input:focus,
+.create-meta-textarea:focus {
+  outline: none;
+  border-color: rgba(123, 216, 230, 0.65);
+}
+
 /* Bottom Prompt Well + Glowing Crimson Submit Pod */
 .submit-row {
   min-width: 0;

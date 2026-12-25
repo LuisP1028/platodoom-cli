@@ -1239,11 +1239,21 @@ def apply_watermark_on_gcs_object(
                 if isinstance(existing_video_meta, Mapping) and existing_video_meta.get("master_video_path")
                 else valid_src
             )
-            eff_title = (
-                str(existing_video_meta.get("title") or "")
-                if isinstance(existing_video_meta, Mapping)
-                else ""
-            )
+            eff_creator: Optional[str] = None
+            eff_title: Optional[str] = None
+            eff_description: Optional[str] = None
+            if not isinstance(existing_video_meta, Mapping):
+                manifest_rel = "swap_job.json" if eff_kind == "swap" else "episode.json"
+                folder = "jobs" if eff_kind == "swap" else "episodes"
+                manifest_path = f"channels/{eff_cid}/{folder}/{eff_vid}/{manifest_rel}"
+                try:
+                    manifest_doc, _ = gcs.get_json(manifest_path, default=None)
+                except Exception:
+                    manifest_doc = None
+                if isinstance(manifest_doc, Mapping):
+                    eff_creator = manifest_doc.get("creator")
+                    eff_title = manifest_doc.get("title")
+                    eff_description = manifest_doc.get("description")
             eff_ch_title = (
                 channel_title
                 or (str(existing_video_meta.get("channel_title") or "") if isinstance(existing_video_meta, Mapping) else "")
@@ -1259,7 +1269,9 @@ def apply_watermark_on_gcs_object(
                 master_object_path=master_ref,
                 watermarked_object_path=final_out_path,
                 watermarked=True,
+                creator=eff_creator,
                 title=eff_title,
+                description=eff_description,
             )
 
         if progress_cb:

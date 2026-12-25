@@ -195,6 +195,9 @@ export function createApiClient(config) {
     music_ref,
     scenario,
     aspect_ratio,
+    creator,
+    title,
+    description,
   }) {
     return requestJson('/api/web/submit/scene', {
       method: 'POST',
@@ -205,18 +208,31 @@ export function createApiClient(config) {
         music_ref: music_ref || null,
         scenario: String(scenario || '').trim(),
         aspect_ratio: aspect_ratio === '16:9' ? '16:9' : '9:16',
+        creator: String(creator || '').trim(),
+        title: String(title || '').trim(),
+        description: String(description || '').trim(),
       },
       timeoutMs: 50000,
     });
   }
 
-  async function submitCharacterSwap({ character_image, source_video, target_description }) {
+  async function submitCharacterSwap({
+    character_image,
+    source_video,
+    target_description,
+    creator,
+    title,
+    description,
+  }) {
     return requestJson('/api/web/submit/swap', {
       method: 'POST',
       body: {
         character_image,
         source_video,
         target_description: String(target_description || '').trim(),
+        creator: String(creator || '').trim(),
+        title: String(title || '').trim(),
+        description: String(description || '').trim(),
       },
       timeoutMs: 50000,
     });

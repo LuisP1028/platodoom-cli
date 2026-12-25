@@ -5592,7 +5592,18 @@ def validate_episode_manifest(
         "reroll_history": copy.deepcopy(list(raw_tel.get("reroll_history") or [])),
     }
 
+    from platodoom.gcs_storage import GCSStorageError, normalize_video_metadata
     from platodoom.watermark import extract_watermark_enabled, normalize_watermark_config
+
+    try:
+        human_meta = normalize_video_metadata(manifest, strict=True)
+    except GCSStorageError as exc:
+        raise FilmsValidationError(
+            exc.code,
+            exc.message,
+            status_code=400,
+            details=exc.details,
+        ) from exc
 
     raw_pp = manifest.get("post_processing") if isinstance(manifest.get("post_processing"), Mapping) else {}
     wm_raw = raw_pp.get("watermark") if "watermark" in raw_pp else manifest.get("watermark_enabled")
@@ -5618,6 +5629,9 @@ def validate_episode_manifest(
         "schema_version": 2,
         "episode_id": episode_id,
         "channel_id": cid,
+        "creator": human_meta["creator"],
+        "title": human_meta["title"],
+        "description": human_meta["description"],
         "dialogue_mode": summary_dialogue_mode,
         "music_mode": music_mode,
         "episode_mode": episode_mode,
@@ -8800,7 +8814,9 @@ class ChannelGCSStore:
                     "video_meta": video_meta,
                     "hidden": bool((video_meta or {}).get("hidden", False)),
                     "tags": list((video_meta or {}).get("tags") or []),
+                    "creator": str((video_meta or {}).get("creator") or ""),
                     "title": str((video_meta or {}).get("title") or ""),
+                    "description": str((video_meta or {}).get("description") or ""),
                     "aspect_ratio": str((video_meta or {}).get("aspect_ratio") or ""),
                     "watermarked": bool((video_meta or {}).get("watermarked", wm_path is not None)),
                     "notebook_name": str(nb_meta.get("name") or "") if nb_meta else None,
@@ -9109,6 +9125,11 @@ class ChannelGCSStore:
 
             receipt_wm = (run_receipt or {}).get("watermark") if isinstance((run_receipt or {}).get("watermark"), Mapping) else {}
             watermark_applied = bool(receipt_wm.get("applied", False) or (video_meta or {}).get("watermarked", False))
+            meta_src: Mapping[str, Any] = (
+                video_meta
+                if isinstance(video_meta, Mapping)
+                else (job_manifest if isinstance(job_manifest, Mapping) else {})
+            )
 
             jobs.append(
                 {
@@ -9158,6 +9179,9 @@ class ChannelGCSStore:
                     "video_meta": video_meta,
                     "hidden": bool((video_meta or {}).get("hidden", False)),
                     "tags": list((video_meta or {}).get("tags") or []),
+                    "creator": str(meta_src.get("creator") or ""),
+                    "title": str(meta_src.get("title") or ""),
+                    "description": str(meta_src.get("description") or ""),
                     "colab_url": None,
                     "notebook_name": CHARACTER_SWAP_NOTEBOOK_NAME,
                     "notebook_download_url": f"/api/channels/{urllib.parse.quote(cid, safe='')}/notebooks/{urllib.parse.quote(job_id, safe='')}/{urllib.parse.quote(CHARACTER_SWAP_NOTEBOOK_NAME, safe='')}",

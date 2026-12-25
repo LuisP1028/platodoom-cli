@@ -942,12 +942,6 @@ def run_drive_to_gcs_migration(
                 try:
                     eff_gcs.download_to_path(active_obj, local_master_tmp)
                     m_doc = parsed_manifests_by_path.get(cand["manifest_object_path"]) or {}
-                    title_str = str(
-                        m_doc.get("premise")
-                        or m_doc.get("raw_instruction")
-                        or m_doc.get("prompt")
-                        or vid
-                    ).strip()[:160]
                     vspec = m_doc.get("video_spec") if isinstance(m_doc.get("video_spec"), Mapping) else {}
                     aspect = str(vspec.get("aspect_ratio") or "").strip() or None
                     created_ts = str(m_doc.get("created_at") or "").strip() or None
@@ -966,7 +960,9 @@ def run_drive_to_gcs_migration(
                         watermarked_object_path=wm_obj,
                         watermarked=is_wm,
                         source="studio",
-                        title=title_str,
+                        creator=m_doc.get("creator"),
+                        title=m_doc.get("title"),
+                        description=m_doc.get("description"),
                         aspect_ratio=aspect,
                         created_at=created_ts,
                     )
