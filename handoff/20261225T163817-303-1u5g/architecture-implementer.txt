@@ -1,0 +1,15 @@
+platodoom/visual_styles.py
+platodoom/channels.py
+platodoom/episode_compiler.py
+platodoom/films_colab.py
+platodoom/gemini_compiler.py
+platodoom/web_api.py
+platodoom/films.py
+web/js/api-client.js
+web/js/create-deck.js
+web/css/create.css
+notebooks/MiniMax_H3_Episode_Engine.ipynb
+notebooks/MiniMax_H3_Prompt_Lab_Turbo8.ipynb
+notebooks/MiniMax_H3_Episode_Batch.ipynb
+tests/test_fs035_social_full_parity.py
+tests/test_fs036_long_clips_keyframes_chaining.py

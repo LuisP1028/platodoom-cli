@@ -26,7 +26,28 @@ const RETENTION_OPTIONS = [
   { id: 'weak_reference', label: 'Weak' },
 ];
 
-const DEFAULT_FRAME_OPTIONS = [56, 73, 90, 107, 124];
+const DEFAULT_FRAME_OPTIONS = [124, 243, 362];
+
+const FRAME_PRESET_META = {
+  124: { frames: 124, pill: '5s', label: '5s (124f)', visibleSec: 5.0, midpointSec: 2.5 },
+  243: { frames: 243, pill: '10s', label: '10s (243f)', visibleSec: 10.12, midpointSec: 5.0 },
+  362: { frames: 362, pill: '15s', label: '15s (362f)', visibleSec: 15.08, midpointSec: 7.5 },
+};
+
+const FRAME_ROLE_OPTIONS = [
+  { id: 'reference', label: 'Reference' },
+  { id: 'start_frame', label: 'Start Frame' },
+  { id: 'middle_frame', label: 'Middle Frame' },
+  { id: 'end_frame', label: 'End Frame' },
+];
+
+function getFramePresetMeta(frames) {
+  const n = Number(frames) || 124;
+  if (FRAME_PRESET_META[n]) return FRAME_PRESET_META[n];
+  const vis = Number((n / 24).toFixed(2));
+  const mid = Number(Math.max(0.5, Math.min(vis - 0.5, Math.round((vis / 2) * 2) / 2)).toFixed(1));
+  return { frames: n, pill: `${Math.round(vis)}s`, label: `${Math.round(vis)}s (${n}f)`, visibleSec: vis, midpointSec: mid };
+}
 
 const SCENE_PROFILE_LABELS = {
   realism_30step: '30-STEP REALISM',
@@ -49,9 +70,7 @@ function isStyleReferenceItem(item) {
 }
 
 function formatFramesLabel(f) {
-  const n = Number(f) || 124;
-  const sec = (Math.max(1, n - 4) / 24).toFixed(1);
-  return `${n}f (${sec}s)`;
+  return getFramePresetMeta(f).label;
 }
 
 function escapeHtml(str) {
@@ -361,8 +380,12 @@ export class CreateDeckController {
       : [...DEFAULT_STYLE_PRESETS];
 
     const framesFromApi = Array.isArray(res?.frame_options) && res.frame_options.length > 0
-      ? res.frame_options.map((n) => Number(n)).filter((n) => Number.isFinite(n) && n > 0)
+      ? res.frame_options.map((n) => Number(n)).filter((n) => DEFAULT_FRAME_OPTIONS.includes(n))
       : [...DEFAULT_FRAME_OPTIONS];
+    const resolvedFrames = framesFromApi.length > 0 ? framesFromApi : [...DEFAULT_FRAME_OPTIONS];
+    if (!resolvedFrames.includes(Number(this.sceneDraft.numFrames))) {
+      this.sceneDraft.numFrames = resolvedFrames[0] || 124;
+    }
 
     this.library = {
       people: Array.isArray(res?.people) ? res.people : [],
@@ -376,7 +399,7 @@ export class CreateDeckController {
       music: Array.isArray(res?.music) ? res.music : [],
       videos: Array.isArray(res?.videos) ? res.videos : [],
       visualStylePresets: presetsFromApi,
-      frameOptions: framesFromApi,
+      frameOptions: resolvedFrames,
     };
   }
 
@@ -467,6 +490,9 @@ export class CreateDeckController {
       category: isStyle ? 'styles' : (item.category || (effKind === 'person' ? 'people' : effKind === 'set' ? 'sets' : 'assets')),
       label: item.label || stripExt(item.name),
       retention_mode: isStyle ? 'attribute_transfer' : 'auto',
+      frame_role: 'reference',
+      keyframe_time_sec: null,
+      _middleTimeTouched: false,
     });
     this._reconcileRenderProfileForStyle();
     this.inlineAlert = '';
@@ -1381,15 +1407,24 @@ export class CreateDeckController {
           </button>
 
           <div class="prod-frames-wrap">
-            <label class="prod-field-label" for="create-frames-select">LENGTH</label>
-            <select class="channel-select-ctrl prod-select" id="create-frames-select" aria-label="Clip frames length" ${online ? '' : 'disabled'}>
+            <span class="prod-field-label">LENGTH</span>
+            <div class="prod-frames-pills" id="create-frames-pills" role="group" aria-label="Clip duration preset">
               ${frameOpts
-                .map(
-                  (f) =>
-                    `<option value="${f}" ${Number(this.sceneDraft.numFrames) === Number(f) ? 'selected' : ''}>${escapeHtml(formatFramesLabel(f))}</option>`
-                )
+                .map((f) => {
+                  const meta = getFramePresetMeta(f);
+                  const active = Number(this.sceneDraft.numFrames) === Number(f);
+                  return `<button
+                    type="button"
+                    class="prod-frames-pill ${active ? 'is-active' : ''}"
+                    data-action="scene-frames"
+                    data-frames="${f}"
+                    aria-pressed="${String(active)}"
+                    title="${escapeHtml(meta.label)}"
+                    ${online ? '' : 'disabled'}
+                  >${escapeHtml(meta.pill)}</button>`;
+                })
                 .join('')}
-            </select>
+            </div>
           </div>
         </div>
       </div>
@@ -1437,11 +1472,18 @@ export class CreateDeckController {
         Boolean(this.sceneDraft.musicRef);
       if (!hasAny) return '';
 
+      const frameMeta = getFramePresetMeta(this.sceneDraft.numFrames);
+      const maxMidSec = Number(Math.max(0.5, frameMeta.visibleSec - 0.5).toFixed(1));
       const visualChipsHtml = this.sceneDraft.visualRefs
         .map((r, idx) => {
           const isStyle = isStyleReferenceItem(r);
           const label = stripExt(r.label || r.name);
           const curRet = isStyle ? 'attribute_transfer' : String(r.retention_mode || 'auto');
+          const curRole = isStyle ? 'reference' : String(r.frame_role || 'reference');
+          const curMidVal =
+            curRole === 'middle_frame'
+              ? Number(r.keyframe_time_sec !== null && r.keyframe_time_sec !== undefined && r.keyframe_time_sec !== '' ? r.keyframe_time_sec : frameMeta.midpointSec)
+              : null;
           const retentionCtrl = isStyle
             ? `<span class="chip-retention-fixed" data-retention-fixed="attribute_transfer" title="Style references are locked to attribute_transfer">TRANSFER</span>`
             : `<select
@@ -1455,10 +1497,39 @@ export class CreateDeckController {
                   (opt) => `<option value="${opt.id}" ${curRet === opt.id ? 'selected' : ''}>${escapeHtml(opt.label)}</option>`
                 ).join('')}
               </select>`;
+          const roleCtrl = isStyle
+            ? `<span class="chip-role-fixed" data-role-fixed="reference" title="Style references remain Reference only">REF</span>`
+            : `<select
+                class="chip-role-select"
+                data-action="chip-role"
+                data-path="${escapeHtml(r.object_path)}"
+                aria-label="Bridging role for ${escapeHtml(label)}"
+                title="Keyframe Role (Reference / Start / Middle / End)"
+              >
+                ${FRAME_ROLE_OPTIONS.map(
+                  (opt) => `<option value="${opt.id}" ${curRole === opt.id ? 'selected' : ''}>${escapeHtml(opt.label)}</option>`
+                ).join('')}
+              </select>`;
+          const midTimeCtrl =
+            !isStyle && curRole === 'middle_frame'
+              ? `<span class="chip-kf-time-wrap" title="Middle frame timestamp (${0.5}s – ${maxMidSec}s)"><input
+                  type="number"
+                  class="chip-keyframe-time-input"
+                  data-action="chip-keyframe-time"
+                  data-path="${escapeHtml(r.object_path)}"
+                  step="0.5"
+                  min="0.5"
+                  max="${maxMidSec}"
+                  value="${Number(curMidVal).toFixed(1)}"
+                  aria-label="Middle frame time in seconds for ${escapeHtml(label)}"
+                /><span>s</span></span>`
+              : '';
           return `
-            <div class="selected-chip has-retention ${isStyle ? 'is-style-chip' : ''}" data-chip-kind="${isStyle ? 'style' : 'visual'}">
+            <div class="selected-chip has-retention ${isStyle ? 'is-style-chip' : ''}" data-chip-kind="${isStyle ? 'style' : 'visual'}" data-frame-role="${escapeHtml(curRole)}">
               <span class="selected-chip-slot">P${idx + 1}</span>
               <span class="selected-chip-name">${escapeHtml(isStyle ? `STY:${label}` : label)}</span>
+              ${roleCtrl}
+              ${midTimeCtrl}
               ${retentionCtrl}
               <button type="button" class="selected-chip-remove" data-action="remove-chip" data-chip-type="visual" data-path="${escapeHtml(r.object_path)}" aria-label="Remove ${escapeHtml(label)}" title="Remove">×</button>
             </div>
@@ -1889,12 +1960,80 @@ export class CreateDeckController {
       this.render();
     });
 
-    q('#create-frames-select')?.addEventListener('change', (ev) => {
-      const parsed = Number(ev.target.value);
-      if (Number.isFinite(parsed) && parsed > 0) {
-        this.sceneDraft.numFrames = parsed;
-      }
-      this.render();
+    this.rootEl.querySelectorAll('[data-action="scene-frames"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const parsed = Number(btn.dataset.frames);
+        if (Number.isFinite(parsed) && parsed > 0) {
+          this.sceneDraft.numFrames = parsed;
+          const meta = getFramePresetMeta(parsed);
+          const maxMid = Number(Math.max(0.5, meta.visibleSec - 0.5).toFixed(1));
+          this.sceneDraft.visualRefs.forEach((r) => {
+            if (r.frame_role === 'middle_frame') {
+              if (!r._middleTimeTouched) {
+                r.keyframe_time_sec = meta.midpointSec;
+              } else {
+                const cur = Number(r.keyframe_time_sec);
+                r.keyframe_time_sec = Number.isFinite(cur)
+                  ? Number(Math.max(0.5, Math.min(maxMid, cur)).toFixed(1))
+                  : meta.midpointSec;
+              }
+            }
+          });
+        }
+        this.render();
+      });
+    });
+
+    this.rootEl.querySelectorAll('[data-action="chip-role"]').forEach((sel) => {
+      sel.addEventListener('change', (ev) => {
+        const path = sel.dataset.path;
+        const nextRole = String(ev.target.value || 'reference').trim().toLowerCase();
+        const target = this.sceneDraft.visualRefs.find((r) => r.object_path === path);
+        if (!target || isStyleReferenceItem(target)) return;
+        if (nextRole === 'start_frame' || nextRole === 'middle_frame' || nextRole === 'end_frame') {
+          this.sceneDraft.visualRefs.forEach((other) => {
+            if (other !== target && other.frame_role === nextRole) {
+              other.frame_role = 'reference';
+              other.keyframe_time_sec = null;
+              other._middleTimeTouched = false;
+            }
+          });
+        }
+        target.frame_role = nextRole;
+        if (nextRole === 'middle_frame') {
+          const meta = getFramePresetMeta(this.sceneDraft.numFrames);
+          target.keyframe_time_sec = meta.midpointSec;
+          target._middleTimeTouched = false;
+        } else {
+          target.keyframe_time_sec = null;
+          target._middleTimeTouched = false;
+        }
+        this.render();
+      });
+    });
+
+    this.rootEl.querySelectorAll('[data-action="chip-keyframe-time"]').forEach((inp) => {
+      const applyMid = (commitClamp) => {
+        if (!inp.isConnected) return;
+        const path = inp.dataset.path;
+        const target = this.sceneDraft.visualRefs.find((r) => r.object_path === path);
+        if (!target || target.frame_role !== 'middle_frame') return;
+        const meta = getFramePresetMeta(this.sceneDraft.numFrames);
+        const maxMid = Number(Math.max(0.5, meta.visibleSec - 0.5).toFixed(1));
+        const parsed = Number(inp.value);
+        if (Number.isFinite(parsed)) {
+          const clamped = Number(Math.max(0.5, Math.min(maxMid, parsed)).toFixed(1));
+          target.keyframe_time_sec = commitClamp ? clamped : parsed;
+          target._middleTimeTouched = true;
+          if (commitClamp) inp.value = clamped.toFixed(1);
+        } else if (commitClamp) {
+          target.keyframe_time_sec = meta.midpointSec;
+          target._middleTimeTouched = false;
+          inp.value = meta.midpointSec.toFixed(1);
+        }
+      };
+      inp.addEventListener('input', () => applyMid(false));
+      inp.addEventListener('change', () => applyMid(true));
     });
 
     this.rootEl.querySelectorAll('[data-action="chip-retention"]').forEach((sel) => {

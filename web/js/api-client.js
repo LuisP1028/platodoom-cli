@@ -213,9 +213,23 @@ export function createApiClient(config) {
         copy.kind = 'style';
         copy.category = 'styles';
         copy.retention_mode = 'attribute_transfer';
-      } else if (copy.retention_mode) {
-        copy.retention_mode = String(copy.retention_mode).trim();
+        copy.frame_role = 'reference';
+        copy.keyframe_time_sec = null;
+      } else {
+        if (copy.retention_mode) {
+          copy.retention_mode = String(copy.retention_mode).trim();
+        }
+        const role = String(copy.frame_role || 'reference').trim().toLowerCase() || 'reference';
+        copy.frame_role = role;
+        copy.keyframe_time_sec =
+          role === 'middle_frame' &&
+          copy.keyframe_time_sec !== undefined &&
+          copy.keyframe_time_sec !== null &&
+          copy.keyframe_time_sec !== ''
+            ? Number(copy.keyframe_time_sec)
+            : null;
       }
+      delete copy._middleTimeTouched;
       return copy;
     });
 

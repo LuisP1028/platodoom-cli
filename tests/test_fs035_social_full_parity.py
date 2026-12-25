@@ -389,7 +389,7 @@ class TestFS035SocialFullParity(unittest.TestCase):
         self.assertEqual(len(lib["styles"]), 1)
         self.assertEqual(lib["styles"][0]["locked_retention_mode"], "attribute_transfer")
         self.assertGreaterEqual(len(lib["visual_style_presets"]), 3)
-        self.assertEqual(lib["frame_options"], [56, 73, 90, 107, 124])
+        self.assertEqual(lib["frame_options"], [124, 243, 362])
         ret_ids = [r["id"] for r in lib["retention_modes"]]
         self.assertEqual(ret_ids, ["auto", "fully_preserved", "partially_preserved", "attribute_transfer", "weak_reference"])
         for forbidden_audio_marker in ("fully_copy", "partially_copy", "reference"):
@@ -496,7 +496,7 @@ class TestFS035SocialFullParity(unittest.TestCase):
 
         self.assertEqual(set(k for k in state.objects if "queue/" in k), before_queue_keys)
 
-        # 3. Stylized 30-Step Base (Non-Realism) + Style Ref + per-ref retention + Voice Ref auto-locking Dialogue ON + 90f
+        # 3. Stylized 30-Step Base (Non-Realism) + Style Ref + per-ref retention + Voice Ref auto-locking Dialogue ON + 243f (10s)
         c_ok, r_ok = _post_json(
             "/api/web/submit/scene",
             {
@@ -506,7 +506,7 @@ class TestFS035SocialFullParity(unittest.TestCase):
                 "visual_style": "low_poly_ps2",
                 "render_profile": "base_30step",
                 "dialogue_mode": "non_verbal_only",  # Must be unconditionally auto-locked to dialogue_allowed!
-                "num_frames": 90,
+                "num_frames": 243,
                 "scenario": "The knight delivers a battle vow at the gate.",
                 "creator": "PS2Creator",
                 "title": "PS2 Gate Vow",
@@ -523,7 +523,7 @@ class TestFS035SocialFullParity(unittest.TestCase):
         self.assertEqual(ep_doc["render_profile"]["profile_id"], "base_30step")
         self.assertFalse(ep_doc["render_profile"]["use_realism_lora"])
         self.assertEqual(ep_doc["dialogue_mode"], "dialogue_allowed")
-        self.assertEqual(ep_doc["video_spec"]["num_frames"], 90)
+        self.assertEqual(ep_doc["video_spec"]["num_frames"], 243)
         self.assertEqual(len(ep_doc["assets"]["styles"]), 1)
         self.assertNotIn("r34l1sm", ep_doc["clips"][0]["prompt"].lower())
         self.assertIn("<d>", ep_doc["clips"][0]["prompt"])

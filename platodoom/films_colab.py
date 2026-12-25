@@ -55,6 +55,8 @@ from platodoom.channels import (
     ChannelGCSStore,
     DEFAULT_ASPECT_RATIO,
     DEFAULT_RENDER_PROFILE_ID,
+    build_expected_summary_task_tags,
+    compute_visual_slot_layout,
     get_channel_kind,
     get_sticky_render_profile,
     resolve_aspect_ratio_dimensions,
@@ -1225,7 +1227,14 @@ def _align_manifest_for_target_profile(
             if not prompt:
                 continue
             has_voices = bool(clip.get("voice_references"))
-            ref_prefix = "[reference generation + audio reference]" if has_voices else "[reference generation]"
+            clip_layout = compute_visual_slot_layout(clip.get("references") or ())
+            expected_tags = build_expected_summary_task_tags(
+                chain_from_previous=bool(clip.get("chain_from_previous", False)),
+                has_normal_references=clip_layout["subject_count"] > 0,
+                has_keyframes=bool(clip_layout["keyframe_slots_set"]),
+                has_voices=has_voices,
+            )
+            ref_prefix = "[" + " + ".join(expected_tags) + "]"
             if not use_realism:
                 clip["prompt"] = re.sub(r"\br34l1sm\b[\.,:]*[ \t]*", "", prompt, flags=re.IGNORECASE).strip()
             else:
@@ -1238,7 +1247,7 @@ def _align_manifest_for_target_profile(
                             return f"{hdr}{bracket} r34l1sm "
 
                         clip["prompt"] = re.sub(
-                            r"(?im)(^summary:\s*\n)(\[reference generation[^\]]*\][ \t]*)?",
+                            r"(?im)(^summary:\s*\n)(\[[^\]]*\][ \t]*)?",
                             _inject_summary_trigger,
                             prompt,
                             count=1,
@@ -2849,7 +2858,7 @@ def build_configured_batch_notebook_dict(
     heartbeat_interval_sec: int = 60,
     session_soft_limit_sec: int = 36000,
     nvme_min_free_gb: float = 15.0,
-    precision: str = "bf16",
+    precision: str = "auto",
     repo_dir: Optional[Path | str] = None,
     env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[Dict[str, Any], str, str]:
@@ -2882,11 +2891,11 @@ def build_configured_batch_notebook_dict(
             status_code=400,
         )
     project_id = str(gcs_project_id or DEFAULT_GCS_PROJECT_ID).strip() or DEFAULT_GCS_PROJECT_ID
-    prec = str(precision or "bf16").strip().lower()
-    if prec not in ("auto", "int8_convrot", "fp8_scaled", "bf16"):
+    prec = str(precision or "auto").strip().lower()
+    if prec not in ("auto", "int8_convrot", "fp8_scaled", "bf16", "w6a8"):
         raise FilmsValidationError(
             "INVALID_PRECISION",
-            f"Unsupported precision '{precision}'. Allowed: auto, int8_convrot, fp8_scaled, bf16.",
+            f"Unsupported precision '{precision}'. Allowed: auto, int8_convrot, fp8_scaled, bf16, w6a8.",
             status_code=400,
         )
 
@@ -3058,7 +3067,7 @@ def stage_batch_colab_notebook(
     heartbeat_interval_sec: Optional[int] = None,
     session_soft_limit_sec: Optional[int] = None,
     nvme_min_free_gb: Optional[float] = None,
-    precision: str = "bf16",
+    precision: str = "auto",
     sync_to_drive: bool = False,
     drive_sync_fn: Optional[Callable[..., Dict[str, Any]]] = None,
     config: Optional[Mapping[str, Any]] = None,
