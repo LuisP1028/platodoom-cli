@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import atexit
 import base64
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import copy
 from datetime import datetime, timezone
 import hashlib
@@ -64,6 +65,12 @@ MAX_CONCURRENT_UPLOADS: int = 3
 MAX_UNIQUE_SUFFIX_ATTEMPTS: int = 12
 MAX_TRANSIENT_HTTP_RETRIES: int = 3
 
+MAX_VIDEO_CREATOR_LEN: int = 80
+MAX_VIDEO_TITLE_LEN: int = 140
+MAX_VIDEO_DESCRIPTION_LEN: int = 1000
+DEFAULT_DISPLAY_CREATOR: str = "Anonymous"
+DEFAULT_DISPLAY_DESCRIPTION: str = "No description available"
+
 STREAM_CHUNK_BYTES: int = 256 * 1024
 RESUMABLE_CHUNK_BYTES: int = 8 * 1024 * 1024
 MULTIPART_THRESHOLD_BYTES: int = 5 * 1024 * 1024
@@ -82,6 +89,15 @@ DEFAULT_GCS_SCOPES: Tuple[str, ...] = ("https://www.googleapis.com/auth/devstora
 _BUCKET_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$")
 _SAFE_TAG_RE = re.compile(r"[^a-z0-9_.:+-]+")
 _RANGE_HEADER_RE = re.compile(r"^\s*bytes=(\d*)-(\d*)\s*$", flags=re.IGNORECASE)
+_SINGLE_LINE_WS_CTRL_RE = re.compile(r"[\r\n\t]+")
+_CTRL_CHARS_SINGLE_LINE_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_CTRL_CHARS_MULTILINE_RE = re.compile(r"[\x00-\x09\x0b-\x1f\x7f]+")
+_TECHNICAL_VIDEO_ID_RE = re.compile(r"^(?:ep|swap|job|clip)_[0-9a-z_-]+$", re.IGNORECASE)
+_PROMPT_TEMPLATE_TOKEN_RE = re.compile(r"<(?:Video|Picture|Subject|Audio)\s+\d+>", re.IGNORECASE)
+_SEED_BANK_PREFIX_RE = re.compile(r"(?:^\[\d+\]\s+[a-z0-9_-]+:|\bkc-seed-\d+)", re.IGNORECASE)
+_DEFAULT_SWAP_PROMPT_RE = re.compile(r"^replace\s+the\s+selected\s+person\s+in\b", re.IGNORECASE)
+_WIPE_DELETABLE_PATH_RE = re.compile(r"^channels/[a-z0-9][a-z0-9_-]*/(?:episodes|jobs)/.+$")
+_SAFE_CHANNEL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 _MISSING_SENTINEL = object()
 
 _ACTIVE_TEMP_PATHS: Set[str] = set()
@@ -1503,15 +1519,56 @@ class FilmsGCSStore:
     ) -> Tuple[Dict[str, Any], str]:
         """
         Reads and parses a JSON document from GCS along with its `generation` string.
+        Attempts a single-RTT direct `GET ?alt=media` read first (using the `x-goog-generation`
+        header returned by GCS JSON API v1), falling back to `head_object()` only if the
+        header is absent (e.g., minimal local fake servers).
         When absent (`404`): raises `GCS_NOT_FOUND` unless `default` is supplied, in which case
         returns `(copy.deepcopy(default), "0")`.
         """
-        try:
-            raw_bytes, meta = self.get_bytes(object_path, max_bytes=MAX_IN_MEMORY_READ_BYTES)
-        except GCSStorageError as exc:
-            if exc.status_code == 404 and default is not _MISSING_SENTINEL:
+        bucket = self.require_bucket()
+        valid_path = validate_gcs_object_path(object_path)
+        encoded = urllib.parse.quote(valid_path, safe="")
+        url = f"{self.api_base}/b/{urllib.parse.quote(bucket, safe='')}/o/{encoded}?alt=media"
+        status, resp_headers, raw_body = self._gcs_request(
+            "GET",
+            url,
+            headers={"Cache-Control": "no-cache, no-store"},
+            expect_json=False,
+            allow_404=True,
+            timeout=30.0,
+        )
+        if status == 404:
+            if default is not _MISSING_SENTINEL:
                 return copy.deepcopy(default), "0"
-            raise
+            raise GCSStorageError(
+                "GCS_NOT_FOUND",
+                f"GCS object 'gs://{bucket}/{valid_path}' was not found.",
+                status_code=404,
+                details={"object_path": valid_path},
+            )
+
+        raw_bytes = bytes(raw_body)
+        if len(raw_bytes) > MAX_IN_MEMORY_READ_BYTES:
+            raise GCSStorageError(
+                "OBJECT_TOO_LARGE_FOR_MEMORY",
+                f"GCS object '{valid_path}' ({len(raw_bytes)} B) exceeds in-memory read limit ({MAX_IN_MEMORY_READ_BYTES} B).",
+                status_code=413,
+                details={"object_path": valid_path, "size": len(raw_bytes), "max_bytes": MAX_IN_MEMORY_READ_BYTES},
+            )
+
+        generation = str(resp_headers.get("x-goog-generation") or "").strip()
+        if not generation:
+            # Linearizability safeguard: never pair a body read with a later `head_object()` generation
+            # (which causes a TOCTOU race under concurrent CAS writers). Fall back to generation-pinned
+            # `get_bytes()` (`head_object` -> `GET ?alt=media&generation=G`) on servers omitting
+            # `x-goog-generation` from media responses.
+            try:
+                raw_bytes, meta = self.get_bytes(valid_path, max_bytes=MAX_IN_MEMORY_READ_BYTES)
+            except GCSStorageError as exc:
+                if exc.status_code == 404 and default is not _MISSING_SENTINEL:
+                    return copy.deepcopy(default), "0"
+                raise
+            generation = str(meta["generation"])
 
         try:
             parsed = json.loads(raw_bytes.decode("utf-8"))
@@ -1527,7 +1584,7 @@ class FilmsGCSStore:
                 f"GCS JSON object '{object_path}' must contain a top-level JSON object.",
                 status_code=502,
             )
-        return parsed, str(meta["generation"])
+        return parsed, generation
 
     def download_to_path(
         self,
@@ -2625,6 +2682,119 @@ def transcode_web_faststart_mp4(
         _cleanup_temp_path(tmp_mp4)
 
 
+def normalize_video_metadata_field(
+    field_name: str,
+    raw_value: Any,
+    *,
+    max_len: int,
+    allow_newlines: bool = False,
+    strict: bool = True,
+) -> str:
+    """
+    Canonical UTF-8 normalizer and fail-fast bounds validator for human video metadata fields
+    (`creator`, `title`, `description`). Returns `""` when omitted or whitespace-only so storage
+    always distinguishes absence from literal display fallbacks (`Anonymous` / `No description available`).
+    """
+    if raw_value is None:
+        return ""
+    if not isinstance(raw_value, str):
+        if strict:
+            raise GCSStorageError(
+                "INVALID_VIDEO_METADATA",
+                f"Field '{field_name}' must be a string.",
+                status_code=400,
+                details={"field": field_name},
+            )
+        text = str(raw_value)
+    else:
+        text = raw_value
+
+    if allow_newlines:
+        cleaned = text.replace("\r\n", "\n").replace("\r", "\n")
+        cleaned = _CTRL_CHARS_MULTILINE_RE.sub("", cleaned).strip()
+    else:
+        cleaned = _SINGLE_LINE_WS_CTRL_RE.sub(" ", text)
+        cleaned = _CTRL_CHARS_SINGLE_LINE_RE.sub("", cleaned).strip()
+
+    if len(cleaned) > max_len:
+        if strict:
+            raise GCSStorageError(
+                "INVALID_VIDEO_METADATA",
+                f"Field '{field_name}' exceeds maximum length of {max_len} characters (got {len(cleaned)}).",
+                status_code=400,
+                details={
+                    "field": field_name,
+                    "max_length": max_len,
+                    "actual_length": len(cleaned),
+                },
+            )
+        return cleaned[:max_len].strip()
+    return cleaned
+
+
+def normalize_video_metadata(
+    payload: Optional[Mapping[str, Any]] = None,
+    *,
+    creator: Any = _MISSING_SENTINEL,
+    title: Any = _MISSING_SENTINEL,
+    description: Any = _MISSING_SENTINEL,
+    strict: bool = True,
+) -> Dict[str, str]:
+    """
+    Normalizes and validates the canonical human video metadata triple (`creator`, `title`, `description`).
+    Explicit keyword arguments override keys in `payload`. Omitted/blank fields normalize to `""`.
+    """
+    src = payload if isinstance(payload, Mapping) else {}
+    raw_creator = src.get("creator") if creator is _MISSING_SENTINEL else creator
+    raw_title = src.get("title") if title is _MISSING_SENTINEL else title
+    raw_description = src.get("description") if description is _MISSING_SENTINEL else description
+    return {
+        "creator": normalize_video_metadata_field(
+            "creator",
+            raw_creator,
+            max_len=MAX_VIDEO_CREATOR_LEN,
+            allow_newlines=False,
+            strict=strict,
+        ),
+        "title": normalize_video_metadata_field(
+            "title",
+            raw_title,
+            max_len=MAX_VIDEO_TITLE_LEN,
+            allow_newlines=False,
+            strict=strict,
+        ),
+        "description": normalize_video_metadata_field(
+            "description",
+            raw_description,
+            max_len=MAX_VIDEO_DESCRIPTION_LEN,
+            allow_newlines=True,
+            strict=strict,
+        ),
+    }
+
+
+def is_technical_or_prompt_title(title: Any, *, video_id: str = "") -> bool:
+    """
+    Returns True if `title` is blank or matches a legacy technical video ID, prompt template token,
+    seed-bank prefix, or default swap prompt string that must never surface as a human title.
+    """
+    cleaned = str(title or "").strip()
+    if not cleaned:
+        return True
+    vid = str(video_id or "").strip()
+    if vid and cleaned.lower() == vid.lower():
+        return True
+    if _TECHNICAL_VIDEO_ID_RE.fullmatch(cleaned):
+        return True
+    if _PROMPT_TEMPLATE_TOKEN_RE.search(cleaned):
+        return True
+    if _SEED_BANK_PREFIX_RE.search(cleaned):
+        return True
+    if _DEFAULT_SWAP_PROMPT_RE.search(cleaned):
+        return True
+    return False
+
+
 def _normalize_tags(tags: Sequence[Any], *, max_tags: int = 24, max_len: int = 32) -> List[str]:
     out: List[str] = []
     seen: Set[str] = set()
@@ -2666,7 +2836,27 @@ def _build_catalog_entry_from_meta(meta: Mapping[str, Any], *, meta_path: str) -
         "duration_sec": float(meta.get("duration_sec") or 0.0),
         "fps": meta.get("fps") or 24,
         "watermarked": bool(meta.get("watermarked", False)),
-        "title": str(meta.get("title") or ""),
+        "creator": normalize_video_metadata_field(
+            "creator",
+            meta.get("creator"),
+            max_len=MAX_VIDEO_CREATOR_LEN,
+            allow_newlines=False,
+            strict=False,
+        ),
+        "title": normalize_video_metadata_field(
+            "title",
+            meta.get("title"),
+            max_len=MAX_VIDEO_TITLE_LEN,
+            allow_newlines=False,
+            strict=False,
+        ),
+        "description": normalize_video_metadata_field(
+            "description",
+            meta.get("description"),
+            max_len=MAX_VIDEO_DESCRIPTION_LEN,
+            allow_newlines=True,
+            strict=False,
+        ),
         "tags": list(meta.get("tags") or []),
         "hidden": bool(meta.get("hidden", False)),
         "created_at": str(meta.get("created_at") or _utc_now_iso()),
@@ -2682,14 +2872,20 @@ def _build_catalog_entry_from_meta(meta: Mapping[str, Any], *, meta_path: str) -
 def _recompute_catalog_channels(
     entries: Sequence[Mapping[str, Any]],
     existing_channels: Optional[Mapping[str, Any]] = None,
+    *,
+    preserve_empty_channels: bool = False,
 ) -> Dict[str, Dict[str, Any]]:
     channels_map: Dict[str, Dict[str, Any]] = {}
     if isinstance(existing_channels, Mapping):
         for cid, info in existing_channels.items():
             if isinstance(info, Mapping):
-                channels_map[str(cid)] = {
-                    "channel_id": str(cid),
-                    "display_title": str(info.get("display_title") or cid),
+                clean_cid = str(cid).strip()
+                if not clean_cid:
+                    continue
+                # Strictly emit clean channel summary keys only (clearing any stale video-specific poster refs)
+                channels_map[clean_cid] = {
+                    "channel_id": clean_cid,
+                    "display_title": str(info.get("display_title") or clean_cid),
                     "video_count": 0,
                     "total_video_count": 0,
                 }
@@ -2713,6 +2909,8 @@ def _recompute_catalog_channels(
         if not bool(entry.get("hidden", False)):
             ch_rec["video_count"] = int(ch_rec.get("video_count", 0)) + 1
 
+    if preserve_empty_channels:
+        return {cid: val for cid, val in sorted(channels_map.items())}
     return {cid: val for cid, val in sorted(channels_map.items()) if val["total_video_count"] > 0}
 
 
@@ -2750,6 +2948,7 @@ def _project_meta_into_catalog(
         channels_summary = _recompute_catalog_channels(
             sorted_entries,
             base.get("channels") if isinstance(base.get("channels"), Mapping) else None,
+            preserve_empty_channels=True,
         )
         return {
             "schema_version": 1,
@@ -2774,7 +2973,9 @@ def package_rendered_video_for_web(
     watermarked_object_path: Optional[str] = None,
     watermarked: bool = False,
     source: str = "studio",
-    title: str = "",
+    creator: Optional[str] = None,
+    title: Optional[str] = None,
+    description: Optional[str] = None,
     auto_tags: Sequence[str] = (),
     custom_tags: Sequence[str] = (),
     aspect_ratio: Optional[str] = None,
@@ -2783,7 +2984,8 @@ def package_rendered_video_for_web(
     """
     Produces `web_<video_id>.mp4` and non-black `poster_<video_id>.jpg` inside an ephemeral
     `0o700` temp directory, uploads both to GCS, commits `video_meta.json` via CAS (preserving
-    prior `hidden` state and operator `custom_tags`), and projects into `feeds/catalog.json` via CAS.
+    prior `hidden` state, operator `custom_tags`, and operator-edited `creator`/`title`/`description`),
+    and projects into `feeds/catalog.json` via CAS without injecting technical auto-tags.
     """
     bucket = gcs.require_bucket()
     kind_norm = str(video_kind or "scene").strip().lower()
@@ -2793,6 +2995,31 @@ def package_rendered_video_for_web(
             f"Unsupported video_kind '{video_kind}'; expected 'scene' or 'swap'.",
             status_code=400,
         )
+
+    # Pre-validate caller-supplied human metadata strictly BEFORE any media transcode/upload
+    clean_creator: Optional[str] = (
+        normalize_video_metadata_field(
+            "creator", creator, max_len=MAX_VIDEO_CREATOR_LEN, allow_newlines=False, strict=True
+        )
+        if creator is not None
+        else None
+    )
+    clean_title: Optional[str] = (
+        normalize_video_metadata_field(
+            "title", title, max_len=MAX_VIDEO_TITLE_LEN, allow_newlines=False, strict=True
+        )
+        if title is not None
+        else None
+    )
+    clean_description: Optional[str] = (
+        normalize_video_metadata_field(
+            "description", description, max_len=MAX_VIDEO_DESCRIPTION_LEN, allow_newlines=True, strict=True
+        )
+        if description is not None
+        else None
+    )
+    _ = auto_tags  # Retained in signature for backward compatibility; technical auto-tags are never injected.
+
     valid_master_path = validate_gcs_object_path(master_object_path)
     valid_wm_path = validate_gcs_object_path(watermarked_object_path) if watermarked_object_path else None
     prefix = _video_prefix_for_kind(channel_id, video_id, kind_norm)
@@ -2842,9 +3069,8 @@ def package_rendered_video_for_web(
             conflict_policy="replace",
         )
 
-        base_auto_tags = _normalize_tags([channel_id, kind_norm, eff_aspect, *list(auto_tags)])
+        base_auto_tags: List[str] = []
         explicit_custom = _normalize_tags(custom_tags)
-        clean_title = str(title or "").strip()[:180]
         now_iso = _utc_now_iso()
 
         # Topological Commit Step 3: Authority CAS on video_meta.json
@@ -2854,8 +3080,29 @@ def package_rendered_video_for_web(
             preserved_created = str(created_at or prev_dict.get("created_at") or now_iso)
             prev_custom = _normalize_tags(prev_dict.get("custom_tags") or [])
             merged_custom = _normalize_tags([*prev_custom, *explicit_custom])
-            merged_tags = _normalize_tags([*base_auto_tags, *(prev_dict.get("tags") or []), *merged_custom])
-            eff_title = clean_title or str(prev_dict.get("title") or video_id)
+
+            prev_creator = normalize_video_metadata_field(
+                "creator", prev_dict.get("creator"), max_len=MAX_VIDEO_CREATOR_LEN, strict=False
+            )
+            prev_title = normalize_video_metadata_field(
+                "title", prev_dict.get("title"), max_len=MAX_VIDEO_TITLE_LEN, strict=False
+            )
+            if is_technical_or_prompt_title(prev_title, video_id=str(video_id)):
+                prev_title = ""
+            prev_description = normalize_video_metadata_field(
+                "description",
+                prev_dict.get("description"),
+                max_len=MAX_VIDEO_DESCRIPTION_LEN,
+                allow_newlines=True,
+                strict=False,
+            )
+
+            eff_creator = prev_creator if (clean_creator is None or clean_creator == "") else clean_creator
+            eff_title = prev_title if (clean_title is None or clean_title == "") else clean_title
+            eff_description = (
+                prev_description if (clean_description is None or clean_description == "") else clean_description
+            )
+
             return {
                 "schema_version": 1,
                 "video_id": str(video_id),
@@ -2869,10 +3116,12 @@ def package_rendered_video_for_web(
                 "duration_sec": probe["duration_sec"],
                 "fps": probe["fps"],
                 "watermarked": bool(watermarked),
+                "creator": eff_creator,
                 "title": eff_title,
+                "description": eff_description,
                 "auto_tags": base_auto_tags,
                 "custom_tags": merged_custom,
-                "tags": merged_tags,
+                "tags": merged_custom,
                 "hidden": preserved_hidden,
                 "created_at": preserved_created,
                 "updated_at": now_iso,
@@ -2912,6 +3161,10 @@ def package_rendered_video_for_web(
         _cleanup_temp_path(tmp_dir)
 
 
+class _SkipMissingManifest(Exception):
+    """Internal control-flow sentinel to skip optional manifest sync without creating orphans."""
+
+
 def curate_catalog_video(
     gcs: FilmsGCSStore,
     *,
@@ -2921,11 +3174,18 @@ def curate_catalog_video(
     action: str,
     hidden: Optional[bool] = None,
     tags: Optional[Sequence[str]] = None,
+    creator: Any = _MISSING_SENTINEL,
+    title: Any = _MISSING_SENTINEL,
+    description: Any = _MISSING_SENTINEL,
 ) -> Dict[str, Any]:
     """
     Studio feed curation operations preventing cross-document write skew and dangling pointers:
       - `set_visibility`: Single-writer CAS on `video_meta.json`, then CAS projection to `feeds/catalog.json`.
       - `set_tags`: Sanitizes tags (`<= 24` tags x `32` chars), CAS on `video_meta.json`, then CAS projection.
+      - `set_metadata`: Strict bounds validation (creator<=80, title<=140, description<=1000),
+        authoritative CAS on `video_meta.json` (HTTP 404 if absent), then parallel CAS projection
+        to `feeds/catalog.json` and conditional manifest sync (`episode.json` / `swap_job.json`)
+        with 0 media downloads and <= 3 GCS JSON updates.
       - `delete`: Reverse-topological delete (`feeds/catalog.json` CAS removal -> `video_meta.json` delete ->
         episode/job media & manifest delete).
     """
@@ -2936,15 +3196,114 @@ def curate_catalog_video(
     act = str(action or "").strip().lower()
     if kind_norm not in ("scene", "swap"):
         raise GCSStorageError("INVALID_VIDEO_KIND", f"Invalid video_kind '{video_kind}'.", status_code=400)
-    if act not in ("set_visibility", "set_tags", "delete"):
+    if act not in ("set_visibility", "set_tags", "set_metadata", "delete"):
         raise GCSStorageError(
             "INVALID_CURATION_ACTION",
-            f"Unsupported curation action '{action}'. Expected set_visibility, set_tags, or delete.",
+            f"Unsupported curation action '{action}'. Expected set_visibility, set_tags, set_metadata, or delete.",
             status_code=400,
         )
 
     prefix = _video_prefix_for_kind(cid, vid, kind_norm)
     meta_object_path = f"{prefix}/video_meta.json"
+
+    if act == "set_metadata":
+        updates: Dict[str, str] = {}
+        if creator is not _MISSING_SENTINEL:
+            updates["creator"] = normalize_video_metadata_field(
+                "creator", creator, max_len=MAX_VIDEO_CREATOR_LEN, allow_newlines=False, strict=True
+            )
+        if title is not _MISSING_SENTINEL:
+            updates["title"] = normalize_video_metadata_field(
+                "title", title, max_len=MAX_VIDEO_TITLE_LEN, allow_newlines=False, strict=True
+            )
+        if description is not _MISSING_SENTINEL:
+            updates["description"] = normalize_video_metadata_field(
+                "description", description, max_len=MAX_VIDEO_DESCRIPTION_LEN, allow_newlines=True, strict=True
+            )
+        if not updates:
+            raise GCSStorageError(
+                "MISSING_METADATA_FIELDS",
+                "At least one of 'creator', 'title', or 'description' is required for set_metadata.",
+                status_code=400,
+            )
+
+        now_iso = _utc_now_iso()
+
+        def _mutate_existing_human_meta(prev: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+            if not isinstance(prev, dict):
+                raise GCSStorageError(
+                    "GCS_NOT_FOUND",
+                    f"Video metadata '{meta_object_path}' does not exist.",
+                    status_code=404,
+                    details={"channel_id": cid, "video_id": vid, "video_kind": kind_norm},
+                )
+            updated = copy.deepcopy(prev)
+            # Ensure canonical string fields exist cleanly before applying requested updates
+            updated["creator"] = normalize_video_metadata_field(
+                "creator", updated.get("creator"), max_len=MAX_VIDEO_CREATOR_LEN, strict=False
+            )
+            updated["title"] = normalize_video_metadata_field(
+                "title", updated.get("title"), max_len=MAX_VIDEO_TITLE_LEN, strict=False
+            )
+            updated["description"] = normalize_video_metadata_field(
+                "description",
+                updated.get("description"),
+                max_len=MAX_VIDEO_DESCRIPTION_LEN,
+                allow_newlines=True,
+                strict=False,
+            )
+            for k, v in updates.items():
+                updated[k] = v
+            updated["updated_at"] = now_iso
+            return updated
+
+        # Roundtrip 1 (Authoritative CAS): video_meta.json
+        winning_meta, _ = gcs.cas_update_json(meta_object_path, _mutate_existing_human_meta)
+
+        manifest_object_path = f"{prefix}/swap_job.json" if kind_norm == "swap" else f"{prefix}/episode.json"
+
+        def _sync_manifest_if_present() -> bool:
+            def _mutate_manifest(prev: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+                if not isinstance(prev, dict):
+                    raise _SkipMissingManifest()
+                m_updated = copy.deepcopy(prev)
+                m_updated["creator"] = winning_meta["creator"]
+                m_updated["title"] = winning_meta["title"]
+                m_updated["description"] = winning_meta["description"]
+                if kind_norm == "swap" or "updated_at" in m_updated:
+                    m_updated["updated_at"] = now_iso
+                return m_updated
+
+            try:
+                gcs.cas_update_json(manifest_object_path, _mutate_manifest)
+                return True
+            except _SkipMissingManifest:
+                return False
+
+        # Roundtrips 2 & 3 (Parallel Fan-Out): mandatory catalog projection + optional manifest sync
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            cat_future = pool.submit(_project_meta_into_catalog, gcs, winning_meta, meta_path=meta_object_path)
+            manifest_future = pool.submit(_sync_manifest_if_present)
+            projected_entry, cat_gen = cat_future.result()
+            manifest_synced = manifest_future.result()
+
+        return {
+            "ok": True,
+            "action": "set_metadata",
+            "channel_id": cid,
+            "video_id": vid,
+            "video_kind": kind_norm,
+            "creator": winning_meta["creator"],
+            "title": winning_meta["title"],
+            "description": winning_meta["description"],
+            "hidden": bool(winning_meta.get("hidden", False)),
+            "tags": list(winning_meta.get("tags") or []),
+            "manifest_synced": bool(manifest_synced),
+            "video_meta": winning_meta,
+            "catalog_entry": projected_entry,
+            "catalog_generation": cat_gen,
+            "deleted_objects": [],
+        }
 
     if act in ("set_visibility", "set_tags"):
         if act == "set_visibility" and hidden is None:
@@ -3009,6 +3368,7 @@ def curate_catalog_video(
         channels_summary = _recompute_catalog_channels(
             sorted_entries,
             base.get("channels") if isinstance(base.get("channels"), Mapping) else None,
+            preserve_empty_channels=True,
         )
         return {
             "schema_version": 1,
@@ -3044,4 +3404,240 @@ def curate_catalog_video(
         "catalog_entry": None,
         "catalog_generation": cat_gen,
         "deleted_objects": deleted_objects,
+    }
+
+
+def _is_safe_wipe_target(object_path: str) -> bool:
+    """
+    Strict path allowlist guard for `wipe_all_generated_videos()`.
+    Permits ONLY objects strictly inside `channels/<channel_id>/episodes/...` or
+    `channels/<channel_id>/jobs/...` and forbids all protected prefixes and channel assets.
+    """
+    p = str(object_path or "")
+    if not p or "\x00" in p or "\\" in p or ".." in p.split("/"):
+        return False
+    protected_prefixes = ("refs/", "studio_assets/", "feeds/", "queue/", "submissions/")
+    if p.startswith(protected_prefixes):
+        return False
+    return bool(_WIPE_DELETABLE_PATH_RE.fullmatch(p))
+
+
+def _audit_preserved_counts(gcs: FilmsGCSStore, channel_ids: Sequence[str]) -> Dict[str, int]:
+    """Counts non-generated studio objects that MUST remain 100% untouched by video wipe."""
+    counts: Dict[str, int] = {}
+    counts["refs/"] = len((gcs.list_objects("refs/", max_results=100000).get("items") or []))
+    counts["studio_assets/"] = len((gcs.list_objects("studio_assets/", max_results=100000).get("items") or []))
+    for cid in sorted(set(str(c).strip() for c in channel_ids if str(c).strip())):
+        ch_prefix = f"channels/{cid}/"
+        direct = gcs.list_objects(ch_prefix, delimiter="/", max_results=1000)
+        direct_items = direct.get("items") or []
+        has_channel_json = 0
+        root_ipynb_count = 0
+        for item in direct_items:
+            obj_p = str(item.get("object_path") or "")
+            if obj_p == f"{ch_prefix}channel.json":
+                has_channel_json = 1
+            elif obj_p.startswith(ch_prefix) and "/" not in obj_p[len(ch_prefix) :] and obj_p.endswith(".ipynb"):
+                root_ipynb_count += 1
+        counts[f"channels/{cid}/channel.json"] = has_channel_json
+        counts[f"channels/{cid}/sets/"] = len(
+            (gcs.list_objects(f"{ch_prefix}sets/", max_results=100000).get("items") or [])
+        )
+        counts[f"channels/{cid}/music/"] = len(
+            (gcs.list_objects(f"{ch_prefix}music/", max_results=100000).get("items") or [])
+        )
+        counts[f"channels/{cid}/*.ipynb"] = root_ipynb_count
+    return counts
+
+
+def wipe_all_generated_videos(
+    gcs: FilmsGCSStore,
+    *,
+    confirm_wipe: bool = False,
+    max_delete_workers: int = 8,
+) -> Dict[str, Any]:
+    """
+    Operator-safe, idempotent, reverse-topological full generated video wipe across `{GCS Single Source of Truth}`.
+    Defaults to dry-run (`confirm_wipe=False`, 0 GCS mutations).
+    When `confirm_wipe=True`:
+      1. Discovers active channels & audits preserved prefixes (`refs/`, `studio_assets/`, `channel.json`,
+         `sets/`, `music/`, root `*.ipynb`).
+      2. Enforces strict allowlist validation (`^channels/<cid>/(?:episodes|jobs)/.+$`) on every deletion target.
+      3. Atomically resets `feeds/catalog.json` FIRST via CAS (`entries: []`, active channels at `video_count: 0`,
+         zero stale poster refs) so public viewers never encounter dangling pointers.
+      4. Deletes validated objects under `channels/*/episodes/` and `channels/*/jobs/` concurrently & idempotently.
+      5. Re-audits preserved prefixes and confirms pre-wipe == post-wipe counts.
+    """
+    t0 = time.perf_counter()
+    bucket = gcs.require_bucket()
+
+    # Step 1: Discover active channels (merging channels/ prefixes and feeds/catalog.json)
+    listed_channels = gcs.list_objects("channels/", delimiter="/", max_results=1000)
+    discovered_ids: Set[str] = set()
+    for raw_pfx in listed_channels.get("prefixes") or []:
+        pfx_str = str(raw_pfx or "")
+        if pfx_str.startswith("channels/"):
+            rem = pfx_str[len("channels/") :].strip("/")
+            if rem and "/" not in rem and _SAFE_CHANNEL_ID_RE.fullmatch(rem):
+                discovered_ids.add(rem)
+    # Also scan items in case a fake GCS store doesn't populate `prefixes` on delimiter="/"
+    for item in listed_channels.get("items") or []:
+        obj_p = str(item.get("object_path") or "")
+        if obj_p.startswith("channels/"):
+            parts = obj_p[len("channels/") :].split("/", 1)
+            if parts and _SAFE_CHANNEL_ID_RE.fullmatch(parts[0]):
+                discovered_ids.add(parts[0])
+
+    current_catalog, current_cat_gen = gcs.get_json(CATALOG_OBJECT_PATH, default={})
+    current_entries = (
+        current_catalog.get("entries")
+        if isinstance(current_catalog, Mapping) and isinstance(current_catalog.get("entries"), list)
+        else []
+    )
+    existing_cat_channels = (
+        current_catalog.get("channels")
+        if isinstance(current_catalog, Mapping) and isinstance(current_catalog.get("channels"), Mapping)
+        else {}
+    )
+    for raw_cid in existing_cat_channels.keys():
+        clean_cid = str(raw_cid or "").strip().lower()
+        if clean_cid and _SAFE_CHANNEL_ID_RE.fullmatch(clean_cid):
+            discovered_ids.add(clean_cid)
+
+    sorted_channel_ids = sorted(discovered_ids)
+    reset_channels: Dict[str, Dict[str, Any]] = {}
+    for cid in sorted_channel_ids:
+        display_title = ""
+        try:
+            ch_doc, _ = gcs.get_json(f"channels/{cid}/channel.json", default=None)
+            if isinstance(ch_doc, Mapping):
+                display_title = str(ch_doc.get("display_title") or ch_doc.get("title") or "").strip()
+        except GCSStorageError:
+            display_title = ""
+        if not display_title and isinstance(existing_cat_channels.get(cid), Mapping):
+            display_title = str(existing_cat_channels[cid].get("display_title") or "").strip()
+        reset_channels[cid] = {
+            "channel_id": cid,
+            "display_title": display_title or cid,
+            "video_count": 0,
+            "total_video_count": 0,
+        }
+
+    # Step 2: Enumerate candidate deletion targets and enforce strict safety allowlist BEFORE any mutation
+    deletable_paths: List[str] = []
+    seen_targets: Set[str] = set()
+    counts_by_prefix: Dict[str, int] = {}
+
+    for cid in sorted_channel_ids:
+        for sub in ("episodes", "jobs"):
+            target_pfx = f"channels/{cid}/{sub}/"
+            listed = gcs.list_objects(target_pfx, max_results=100000)
+            pfx_count = 0
+            for item in listed.get("items") or []:
+                obj_p = str(item.get("object_path") or "")
+                if not obj_p:
+                    continue
+                if not _is_safe_wipe_target(obj_p):
+                    raise GCSStorageError(
+                        "WIPE_SAFETY_VIOLATION",
+                        f"Refusing wipe: object path '{obj_p}' failed strict generated-video allowlist check.",
+                        status_code=500,
+                        details={"object_path": obj_p, "prefix": target_pfx},
+                    )
+                if obj_p not in seen_targets:
+                    seen_targets.add(obj_p)
+                    deletable_paths.append(obj_p)
+                    pfx_count += 1
+            if pfx_count > 0:
+                counts_by_prefix[target_pfx] = pfx_count
+
+    # Audit preserved non-generated objects BEFORE any mutation
+    preserved_before = _audit_preserved_counts(gcs, sorted_channel_ids)
+
+    if not confirm_wipe:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "bucket": bucket,
+            "channels_discovered": sorted_channel_ids,
+            "catalog_reset": False,
+            "catalog_generation": str(current_cat_gen),
+            "catalog_entries_before": len(current_entries),
+            "catalog_entries_after": len(current_entries),
+            "would_delete_count": len(deletable_paths),
+            "deleted_count": 0,
+            "deleted_by_prefix": counts_by_prefix,
+            "preserved_counts_before": preserved_before,
+            "preserved_counts_after": copy.deepcopy(preserved_before),
+            "preserved_intact": True,
+            "elapsed_sec": round(time.perf_counter() - t0, 3),
+        }
+
+    # Step 3 (Reverse-Topological Phase A): Atomic CAS reset of feeds/catalog.json FIRST
+    _, cat_gen = gcs.cas_update_json(
+        CATALOG_OBJECT_PATH,
+        lambda _prev: {
+            "schema_version": 1,
+            "updated_at": _utc_now_iso(),
+            "channels": copy.deepcopy(reset_channels),
+            "entries": [],
+        },
+    )
+
+    # Step 4 (Reverse-Topological Phase B): Bounded concurrent idempotent deletion of validated objects
+    deleted_count = 0
+    deleted_by_prefix: Dict[str, int] = {}
+    failed_deletes: List[Dict[str, str]] = []
+
+    if deletable_paths:
+        workers = min(max(1, int(max_delete_workers)), 16)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            future_map = {
+                pool.submit(gcs.delete_object, obj_p, ignore_missing=True): obj_p for obj_p in deletable_paths
+            }
+            for fut in as_completed(future_map):
+                obj_p = future_map[fut]
+                try:
+                    did_delete = bool(fut.result())
+                    if did_delete:
+                        deleted_count += 1
+                        parts = obj_p.split("/")
+                        if len(parts) >= 3:
+                            pfx_key = f"{parts[0]}/{parts[1]}/{parts[2]}/"
+                            deleted_by_prefix[pfx_key] = deleted_by_prefix.get(pfx_key, 0) + 1
+                except Exception as exc:
+                    failed_deletes.append({"object_path": obj_p, "error": str(exc)})
+
+    if failed_deletes:
+        raise GCSStorageError(
+            "WIPE_DELETE_FAILED",
+            f"Wipe failed to delete {len(failed_deletes)} object(s); catalog was reset first so re-running wipe will finish safely.",
+            status_code=502,
+            details={
+                "deleted_count": deleted_count,
+                "failed_count": len(failed_deletes),
+                "failed_objects": failed_deletes[:20],
+            },
+        )
+
+    # Step 5: Post-wipe preservation verification
+    preserved_after = _audit_preserved_counts(gcs, sorted_channel_ids)
+    preserved_intact = preserved_before == preserved_after
+
+    return {
+        "ok": True,
+        "dry_run": False,
+        "bucket": bucket,
+        "channels_discovered": sorted_channel_ids,
+        "catalog_reset": True,
+        "catalog_generation": str(cat_gen),
+        "catalog_entries_before": len(current_entries),
+        "catalog_entries_after": 0,
+        "would_delete_count": len(deletable_paths),
+        "deleted_count": deleted_count,
+        "deleted_by_prefix": deleted_by_prefix,
+        "preserved_counts_before": preserved_before,
+        "preserved_counts_after": preserved_after,
+        "preserved_intact": preserved_intact,
+        "elapsed_sec": round(time.perf_counter() - t0, 3),
     }

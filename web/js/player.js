@@ -51,6 +51,24 @@ function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
+export function formatChannelPillLabel(entry) {
+  const raw = String(entry?.channel_title || entry?.channel_id || 'CHANNEL').trim();
+  const base = raw.replace(/\s+[—–-]{1,2}\s+.+$/, '').trim();
+  return (base || String(entry?.channel_id || 'CHANNEL').trim() || 'CHANNEL').toUpperCase();
+}
+
+export function resolveCleanDisplayTitle(rawTitle, videoId = '') {
+  const cleaned = String(rawTitle || '').trim();
+  if (!cleaned) return '';
+  const vid = String(videoId || '').trim();
+  if (vid && cleaned.toLowerCase() === vid.toLowerCase()) return '';
+  if (/^(?:ep|swap|job|clip)_[0-9a-z_-]+$/i.test(cleaned)) return '';
+  if (/<(?:Video|Picture|Subject|Audio)\s+\d+>/i.test(cleaned)) return '';
+  if (/^\[\d+\]\s+[a-z0-9_-]+:/i.test(cleaned) || /\bkc-seed-\d+/i.test(cleaned)) return '';
+  if (/^replace\s+the\s+selected\s+person\s+in\b/i.test(cleaned)) return '';
+  return cleaned;
+}
+
 export class FeedPlayerController {
   constructor(containerEl, opts = {}) {
     this.containerEl = containerEl;
@@ -216,18 +234,16 @@ export class FeedPlayerController {
     slide.dataset.videoId = entry.video_id;
     slide.dataset.aspect = entry.is_landscape ? '16:9' : '9:16';
 
-    const kindLabel = entry.video_kind === 'swap' ? 'SWAP' : 'SCENE';
-    const aspectLabel = entry.is_landscape ? '16:9' : '9:16';
-    const chLabel = String(entry.channel_title || entry.channel_id || 'CHANNEL').toUpperCase();
-    const hudLine1 = `CH: ${chLabel} // ${kindLabel} // ${aspectLabel}`;
-    const tagsPart =
-      entry.tags && entry.tags.length > 0
-        ? ` · ${entry.tags
-            .slice(0, 3)
-            .map((t) => `#${t}`)
-            .join(' ')}`
-        : '';
-    const hudLine2 = `${entry.title || entry.video_id}${tagsPart}`;
+    const channelLabel = formatChannelPillLabel(entry);
+    const rawCreator = String(entry.creator || '').trim();
+    const creatorLabel = rawCreator
+      ? rawCreator.startsWith('@')
+        ? rawCreator
+        : `@${rawCreator}`
+      : 'Anonymous';
+    const cleanTitle = resolveCleanDisplayTitle(entry.title, entry.video_id);
+    const rawDesc = String(entry.description || '').trim();
+    const descLabel = rawDesc || 'No description available';
     const isMuted = Boolean(this.store.getState().muted);
 
     slide.innerHTML = `
@@ -242,10 +258,14 @@ export class FeedPlayerController {
       <div class="feed-hud-overlay">
         <div class="lcd-hud-strip">
           <div class="lcd-well">
-            <button type="button" class="lcd-channel-jump" data-action="jump-channel" title="Open channel feed">
-              ${escapeHtml(hudLine1)}
-            </button>
-            <p class="lcd-title-line">${escapeHtml(hudLine2)}</p>
+            <div class="lcd-meta-top">
+              <button type="button" class="lcd-channel-jump" data-action="jump-channel" title="Open channel feed">
+                ${escapeHtml(channelLabel)}
+              </button>
+              <span class="lcd-creator-line${rawCreator ? '' : ' is-anonymous'}">${escapeHtml(creatorLabel)}</span>
+            </div>
+            ${cleanTitle ? `<p class="lcd-title-line">${escapeHtml(cleanTitle)}</p>` : ''}
+            <p class="lcd-description-line${rawDesc ? '' : ' is-fallback'}">${escapeHtml(descLabel)}</p>
           </div>
         </div>
         <div class="feed-side-controls">

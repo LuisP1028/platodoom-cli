@@ -2459,6 +2459,9 @@ def _validate_and_hydrate_compiled_clips(
     clip_refs_plan: Optional[Sequence[Sequence[Mapping[str, Any]]]] = None,
     clip_voices_plan: Optional[Sequence[Sequence[Mapping[str, Any]]]] = None,
     clip_dialogue_modes: Optional[Sequence[Optional[str]]] = None,
+    creator: Optional[str] = None,
+    title: Optional[str] = None,
+    description: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Validates raw compiler JSON output, compacts per-clip `1..K` visual references and `0..3`
@@ -2697,6 +2700,9 @@ def _validate_and_hydrate_compiled_clips(
         "schema_version": 2,
         "episode_id": episode_id or generate_episode_id(channel_id),
         "channel_id": channel_id,
+        "creator": creator,
+        "title": title,
+        "description": description,
         "dialogue_mode": eff_dialogue_mode,
         "music_mode": music_mode,
         "episode_mode": episode_mode,
@@ -2946,6 +2952,9 @@ def compile_verbatim_episode(
         visual_style=eff_visual_style,
         ref_image_size=request.get("ref_image_size"),
         clip_dialogue_modes=verb_clip_dms,
+        creator=request.get("creator"),
+        title=request.get("title"),
+        description=request.get("description"),
     )
 
 
@@ -3306,6 +3315,9 @@ def compile_episode_prompts(
         clip_refs_plan=clip_refs_plan,
         clip_voices_plan=clip_voices_plan,
         clip_dialogue_modes=clip_dialogue_modes,
+        creator=request.get("creator"),
+        title=request.get("title"),
+        description=request.get("description"),
     )
 
 

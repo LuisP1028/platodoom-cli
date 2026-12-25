@@ -58,6 +58,7 @@ from platodoom.batch_queue import (
 from platodoom.gcs_storage import (
     CATALOG_OBJECT_PATH,
     GCS_PUBLIC_HOST,
+    normalize_video_metadata,
     FilmsGCSStore,
     GCSStorageError,
     encode_object_id,
@@ -1557,6 +1558,11 @@ class WebApiService:
         raw_music = payload.get("music_ref") if payload.get("music_ref") is not None else payload.get("music")
         music_obj = copy.deepcopy(dict(raw_music)) if isinstance(raw_music, Mapping) else None
 
+        try:
+            human_meta = normalize_video_metadata(payload, strict=True)
+        except GCSStorageError as exc:
+            raise WebApiValidationError(exc.code, exc.message, status_code=400, details=exc.details) from exc
+
         scenario = str(
             payload.get("scenario")
             or payload.get("custom_scenario")
@@ -1574,6 +1580,9 @@ class WebApiService:
             "voice_references": voice_refs,
             "music": music_obj,
             "scenario": scenario,
+            "creator": human_meta["creator"],
+            "title": human_meta["title"],
+            "description": human_meta["description"],
             "source": "website",
         }
         if payload.get("rng_seed") is not None:
@@ -1727,6 +1736,11 @@ class WebApiService:
                     details={"duration_sec": dur_f, "max_duration_sec": self.max_video_duration_sec},
                 )
 
+        try:
+            human_meta = normalize_video_metadata(payload, strict=True)
+        except GCSStorageError as exc:
+            raise WebApiValidationError(exc.code, exc.message, status_code=400, details=exc.details) from exc
+
         normalized: Dict[str, Any] = {
             "channel_id": "character-swap",
             "character_image": copy.deepcopy(dict(raw_char)),
@@ -1735,6 +1749,9 @@ class WebApiService:
             "swap_style": "meld",
             "execution_mode": "full_swap",
             "render_profile": "swap_hero_30step",
+            "creator": human_meta["creator"],
+            "title": human_meta["title"],
+            "description": human_meta["description"],
             "source": "website",
         }
         if payload.get("instruction"):

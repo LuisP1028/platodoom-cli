@@ -1861,7 +1861,18 @@ def validate_swap_job_manifest(
         duration_sec=eff_clip_dur,
     )
 
+    from platodoom.gcs_storage import GCSStorageError, normalize_video_metadata
     from platodoom.watermark import extract_watermark_enabled, normalize_watermark_config
+
+    try:
+        human_meta = normalize_video_metadata(manifest, strict=True)
+    except GCSStorageError as exc:
+        raise FilmsValidationError(
+            exc.code,
+            exc.message,
+            status_code=400,
+            details=exc.details,
+        ) from exc
 
     raw_pp = manifest.get("post_processing") if isinstance(manifest.get("post_processing"), Mapping) else {}
     wm_raw = raw_pp.get("watermark") if "watermark" in raw_pp else manifest.get("watermark_enabled")
@@ -1876,6 +1887,9 @@ def validate_swap_job_manifest(
         "job_id": job_id,
         "channel_id": cid,
         "channel_kind": CHANNEL_KIND_CHARACTER_SWAP,
+        "creator": human_meta["creator"],
+        "title": human_meta["title"],
+        "description": human_meta["description"],
         "execution_mode": exec_mode,
         "swap_style": swap_style,
         "ref_image_size": ref_image_size,
