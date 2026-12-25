@@ -1210,9 +1210,9 @@ class WebApiService:
 
     def get_library(self, channel_id: Optional[str] = None) -> Dict[str, Any]:
         from platodoom.channels import (
+            CANONICAL_CLIP_NUM_FRAMES,
             CHARACTER_SWAP_CHANNEL_ID,
             KNIGHTCORE_CHANNEL_ID,
-            VALID_CLIP_NUM_FRAMES,
             get_channel_kind,
             merge_channel_sets_and_shared_scenes,
             validate_channel_id,
@@ -1353,7 +1353,13 @@ class WebApiService:
                     {"id": "swap_turbo_8step", "label": "8-Step Turbo", "steps": 8},
                 ],
             },
-            "frame_options": list(VALID_CLIP_NUM_FRAMES),
+            "frame_options": list(CANONICAL_CLIP_NUM_FRAMES),
+            "frame_roles": [
+                {"id": "reference", "label": "Reference"},
+                {"id": "start_frame", "label": "Start Frame"},
+                {"id": "middle_frame", "label": "Middle Frame"},
+                {"id": "end_frame", "label": "End Frame"},
+            ],
             "retention_modes": [
                 {"id": "auto", "label": "Auto"},
                 {"id": "fully_preserved", "label": "Full"},
@@ -1567,15 +1573,18 @@ class WebApiService:
 
     def _normalize_scene_submission_payload(self, payload: Mapping[str, Any]) -> Tuple[str, Dict[str, Any]]:
         from platodoom.channels import (
+            CANONICAL_CLIP_NUM_FRAMES,
             CHARACTER_SWAP_CHANNEL_ID,
             CLIP_NUM_FRAMES,
             KNIGHTCORE_CHANNEL_ID,
-            VALID_CLIP_NUM_FRAMES,
+            clip_duration_for_frames,
             get_channel_kind,
             resolve_aspect_ratio_dimensions,
             resolve_effective_render_profile_for_style,
             resolve_render_profile,
             validate_channel_id,
+            validate_clip_frame_roles,
+            validate_clip_num_frames,
             validate_clip_reference_caps,
             validate_dialogue_mode,
         )
@@ -1584,6 +1593,25 @@ class WebApiService:
 
         if not isinstance(payload, Mapping):
             raise WebApiValidationError("INVALID_JSON_PAYLOAD", "Request body must be a JSON object.", status_code=400)
+
+        # Public + Create strictly forbids multi-clip arrays and chaining (HTTP 400 PUBLIC_CHAINING_NOT_SUPPORTED).
+        # Legacy scalar `clip_count` is ignored and locked to 1 for Spec 005 backward compatibility.
+        if bool(payload.get("chain_from_previous")):
+            raise WebApiValidationError(
+                "PUBLIC_CHAINING_NOT_SUPPORTED",
+                "Clip chaining is only available in local platodoom films Studio; public + Create generates a single native clip (<= 15s).",
+                status_code=400,
+            )
+        raw_clips_arr = payload.get("clips")
+        if isinstance(raw_clips_arr, list) and (
+            len(raw_clips_arr) > 1
+            or any(isinstance(c, Mapping) and bool(c.get("chain_from_previous")) for c in raw_clips_arr)
+        ):
+            raise WebApiValidationError(
+                "PUBLIC_CHAINING_NOT_SUPPORTED",
+                "Multi-clip or chained episodes are not supported on public + Create; submit a single native clip (<= 15s).",
+                status_code=400,
+            )
 
         try:
             cid = validate_channel_id(str(payload.get("channel_id") or KNIGHTCORE_CHANNEL_ID))
@@ -1743,26 +1771,28 @@ class WebApiService:
         except FilmsValidationError as exc:
             raise WebApiValidationError(exc.code, exc.message, status_code=exc.status_code, details=exc.details) from exc
 
-        # Validate discrete num_frames (56 / 73 / 90 / 107 / 124)
-        raw_frames = payload.get("num_frames")
-        if raw_frames is None or str(raw_frames).strip() == "":
-            num_frames = CLIP_NUM_FRAMES
-        else:
-            try:
-                num_frames = int(raw_frames)
-            except (TypeError, ValueError) as exc:
-                raise WebApiValidationError(
-                    "INVALID_NUM_FRAMES",
-                    f"Invalid num_frames {raw_frames!r}. Allowed values: {list(VALID_CLIP_NUM_FRAMES)}.",
-                    status_code=400,
-                ) from exc
-            if num_frames not in VALID_CLIP_NUM_FRAMES:
-                raise WebApiValidationError(
-                    "INVALID_NUM_FRAMES",
-                    f"Unsupported num_frames {num_frames}. Allowed values: {list(VALID_CLIP_NUM_FRAMES)}.",
-                    status_code=400,
-                    details={"num_frames": num_frames, "valid_num_frames": list(VALID_CLIP_NUM_FRAMES)},
-                )
+        # Validate strict canonical num_frames (124 / 243 / 362; > 362 -> CLIP_DURATION_EXCEEDS_TRAINED_LIMIT)
+        try:
+            num_frames = validate_clip_num_frames(
+                payload.get("num_frames"),
+                allowed_frames=CANONICAL_CLIP_NUM_FRAMES,
+                default=CLIP_NUM_FRAMES,
+                allow_default_if_none=True,
+            )
+            visual_refs = validate_clip_frame_roles(
+                visual_refs,
+                visible_duration_sec=clip_duration_for_frames(num_frames),
+                num_frames=num_frames,
+                chain_from_previous=False,
+                clip_index=1,
+            )
+        except FilmsValidationError as exc:
+            raise WebApiValidationError(
+                exc.code,
+                exc.message,
+                status_code=exc.status_code,
+                details=exc.details,
+            ) from exc
 
         # Validate Dialogue Mode (FS-031) with unconditional voice-ref auto-lock ON
         raw_dialogue = payload.get("dialogue_mode")
@@ -2730,7 +2760,7 @@ class WebApiHTTPHandler(BaseHTTPRequestHandler):
                 self._send_json(200, res, validated_origin=validated_origin)
                 return
 
-            if route == "/api/web/submit/scene":
+            if route in ("/api/web/submit/scene", "/api/submissions/scene"):
                 body = self._read_json_body()
                 res = svc.submit_custom_scene(body)
                 http_status = int(res.pop("http_status", 200))

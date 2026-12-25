@@ -23,6 +23,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from platodoom.channels import (
     ASSET_SUBFOLDER_TO_KIND,
+    CANONICAL_CLIP_NUM_FRAMES,
     CANNED_SOUNDSCAPE_SPEECH_SUFFIX,
     CLIP_DURATION_SEC,
     CLIP_FPS,
@@ -36,13 +37,17 @@ from platodoom.channels import (
     KNIGHTCORE_CHANNEL_ID,
     KNIGHTCORE_DEFAULT_AESTHETIC_VIBE,
     KNIGHTCORE_STYLE_BIBLE_VERSION,
+    MAX_CHAIN_RUN_FRAMES,
+    MAX_CLIP_NUM_FRAMES,
     MAX_EPISODE_CLIPS,
     MAX_MIXED_REFS_PER_CLIP,
     MAX_REFS_PER_CLIP,
     MAX_SPOKEN_WORDS_PER_CLIP,
     MAX_VOICE_REFS_PER_CLIP,
     MIN_EPISODE_CLIPS,
+    PINNED_KEYFRAME_ROLES,
     SEED_AUTO_ASSET_BINDING_MAP,
+    SHOT_END_MIN_REMAINING_SEC,
     VALID_ASSET_SUBFOLDERS,
     VALID_CLIP_NUM_FRAMES,
     VALID_DIALOGUE_MODES,
@@ -54,10 +59,13 @@ from platodoom.channels import (
     clean_asset_label,
     clean_voice_label,
     clip_duration_for_frames,
+    compute_visual_slot_layout,
     count_spoken_words,
     draw_distinct_camera_styles,
     draw_distinct_seeds,
     draw_random_seed,
+    effective_clip_visible_duration_sec,
+    effective_clip_visible_frames,
     extract_dialogue_blocks,
     format_ref2va_prompt,
     generate_episode_id,
@@ -69,16 +77,20 @@ from platodoom.channels import (
     is_ref2va_prompt,
     load_channel_aesthetics_markdown,
     normalize_clip_picture_tokens,
+    normalize_frame_role,
     normalize_voice_language,
     normalize_voice_references,
     parse_ref2va_sections,
     resolve_aspect_ratio_dimensions,
+    resolve_clip_continuation,
     resolve_effective_clip_dialogue_mode,
     resolve_effective_render_profile_for_style,
     resolve_render_profile,
     snap_clip_num_frames,
     strip_canned_soundscape_suffix,
     validate_channel_id,
+    validate_clip_frame_roles,
+    validate_clip_num_frames,
     validate_clip_reference_caps,
     validate_dialogue_mode,
     validate_dialogue_tags_syntax,
@@ -114,31 +126,42 @@ MINIMAX_H3_REF2VA_SYSTEM_PROMPT: str = """You are the MiniMax-H3 Ref2VA prompt a
 
 Core Model Physics & Positive-Only Rule:
 - MiniMax-H3 runs guidance-distilled at CFG = 1.0 with NO negative prompt branch. NEVER write negative or prohibitive wording (such as "no photorealism", "not live-action", "no realistic skin", or "without camera grain"). Describe the active visual medium positively through concrete geometry, surface materials, shading, lighting, textures, color palette, and animation cadence.
-- Use `<Subject 1>` through `<Subject K>` strictly for the attached visual references (never invent out-of-range `<Subject N>` or `<Picture N>` tags) and `<Audio 1>` through `<Audio M>` strictly for attached voice references.
+- Independent `<Picture 1..K>` vs `<Subject 1..S>` Numbering: Every attached visual image has its exact 1-based `<Picture k>` attachment ordinal (`1..K`). Normal visual references (`role = reference`) receive independent sequential `<Subject 1..S>` labels citing their source `<Picture k>` (their `<Subject s>` ordinal does NOT need to equal `k` when pinned keyframes precede or interleave with references). Pinned keyframes (`Start Frame`, `Middle Frame`, `End Frame`) stand alone as `<Picture k>` lines and MUST NEVER be wrapped in an artificial `<Subject>` label. Use `<Audio 1>` through `<Audio M>` strictly for attached voice references.
 - Never place speaker IDs like `(S1)` inside `retention_analysis`.
 
 Required JSON fields per clip:
-1. `subject_definitions` (array of strings, 1 line per attached `<Subject 1..K>` and `<Audio 1..M>`):
-   - State what each `<Subject N>` denotes, its role, and which features to follow from `<Picture N>` (always cite both `<Subject N>` and `<Picture N>` on its line; never define a prop, weapon, vehicle, or style reference as a "location environment").
-   - Raw real-life photograph under a non-photorealistic style: scope `<Subject N>` strictly to identity anchors only (recognizable facial silhouette, hairstyle, build, and outfit color cues) rather than photographic skin texture or live-action lighting.
-   - Already-stylized upload matching the active target style: define `<Subject N>` as the stylized character or object from `<Picture N>`, preserving its appearance and existing stylized treatment.
-   - Style Reference (`<Picture S>`): define `<Subject S>` strictly as the visual rendering treatment of `<Picture S>` (form language, shading, texture, and color palette only), explicitly noting that its depicted cast, objects, and layout are not target scene content.
-   - Voice Reference (`<Audio j>`): define `<Audio j>` as the voice-timbre reference bound to `<Subject N> (Sx)` or the off-screen narrator `(Sx)` and its spoken language.
+1. `subject_definitions` (array of strings, 1 line per attached visual `<Picture 1..K>` and voice `<Audio 1..M>`):
+   - Normal references (`role = reference`): state what each `<Subject s>` denotes, its role, and which features to follow from `<Picture k>` (always cite both `<Subject s>` and `<Picture k>` on its line; never define a prop, weapon, vehicle, or style reference as a "location environment").
+   - Pinned Keyframes (`Start Frame`, `Middle Frame`, `End Frame`): write a standalone line starting directly with `<Picture k>` (NO `<Subject>` wrapper):
+     * Start Frame: `<Picture k> is the first frame of [Shot 1], showing ...`
+     * Middle Frame: `<Picture k> is the keyframe of [Shot 1], showing ...`
+     * End Frame: `<Picture k> is the last frame of [Shot N], showing ...`
+   - Raw real-life photograph under a non-photorealistic style: scope `<Subject s>` strictly to identity anchors only (recognizable facial silhouette, hairstyle, build, and outfit color cues) rather than photographic skin texture or live-action lighting.
+   - Already-stylized upload matching the active target style: define `<Subject s>` as the stylized character or object from `<Picture k>`, preserving its appearance and existing stylized treatment.
+   - Style Reference (`<Picture k>`): define `<Subject s>` strictly as the visual rendering treatment of `<Picture k>` (form language, shading, texture, and color palette only), explicitly noting that its depicted cast, objects, and layout are not target scene content.
+   - Voice Reference (`<Audio j>`): define `<Audio j>` as the voice-timbre reference bound to `<Subject s> (Sx)` or the off-screen narrator `(Sx)` and its spoken language.
 2. `summary` (string):
-   - Concise English overview of the main scene focus, participating `<Subject 1..K>` / `<Audio 1..M>` labels, and active visual style (explicitly linking visual treatment to `<Subject S>` if a Style Reference is attached). Do NOT write `[reference generation]` prefixes or `r34l1sm` — the structural wrapper inserts those automatically.
-3. `retention_analysis` (array of strings, 1 line per `<Subject 1..K>` and `<Audio 1..M>`):
-   - Format every visual line strictly as: `<Subject N> (appears in [Shot 1]): <locked_marker> - <concise explanation>` (list actual `[Shot k]` scopes if multi-shot; always include `- <explanation>`; never include `(Sx)` speaker IDs).
+   - Concise English overview of the main scene focus, participating `<Subject 1..S>` / pinned `<Picture k>` / `<Audio 1..M>` labels, and active visual style (explicitly linking visual treatment to `<Subject s>` if a Style Reference is attached). Do NOT write leading `[reference generation]`, `[video continuation]`, `[keyframe completion]`, or `[audio reference]` brackets or `r34l1sm` — the structural wrapper inserts those deterministically.
+3. `retention_analysis` (array of strings, 1 line per defined `<Subject 1..S>`, standalone pinned `<Picture k>`, and `<Audio 1..M>`):
+   - Normal reference lines: `<Subject s> (appears in [Shot 1]): <locked_marker> - <concise explanation>` (list actual `[Shot k]` scopes if multi-shot; always include `- <explanation>`; never include `(Sx)` speaker IDs).
+   - Pinned keyframe lines: `<Picture k> ([Shot 1] first frame | [Shot 1] keyframe | [Shot N] last frame): <locked_marker> - <concise explanation>` (preserve standalone `<Picture k>` label; never wrap in `<Subject>`).
    - **LOCKED VISUAL MARKERS (NEVER CHANGE OR INVENT):** Each visual reference in the user prompt states its exact **LOCKED** official MiniMax-H3 retention marker (`fully_preserved`, `partially_preserved`, `attribute_transfer`, or `weak_reference`), resolved deterministically before your call. Copy that exact locked marker token verbatim and author aligned `subject_definitions`, `summary`, `detailed_description`, and `- <concise explanation>` prose around it:
      * `fully_preserved`: depict the reference's appearance/features faithfully as attached.
      * `partially_preserved`: keep specified identity/layout anchors and explain what transforms or adapts (e.g. outfit, lighting, or visual medium) consistently in `detailed_description`.
-     * `attribute_transfer`: scope `<Subject N>` to the transferred attributes/style/traits and apply them onto the target scene or specified target `<Subject M>` without copying unrelated cast/objects/layout.
-     * `weak_reference`: treat `<Subject N>` strictly as loose mood, framing, aesthetic, or compositional inspiration.
+     * `attribute_transfer`: scope `<Subject s>` to the transferred attributes/style/traits and apply them onto the target scene or specified target `<Subject m>` without copying unrelated cast/objects/layout.
+     * `weak_reference`: treat `<Subject s>` strictly as loose mood, framing, aesthetic, or compositional inspiration.
    - Official audio marker for every `<Audio j>`: `<Audio j>: reference - <concise explanation>` (never `fully_copy`).
 4. `style_opening` (string):
-   - 1-2 concrete positive plain-English sentences establishing the active visual style (placed on its own dedicated line immediately above `[Shot 1]`). If a Style Reference `<Subject S>` is attached, explicitly bind the video's visual rendering treatment to `<Subject S>` alongside the medium description.
+   - 1-2 concrete positive plain-English sentences establishing the active visual style (placed on its own dedicated line immediately above `[Shot 1]`). If a Style Reference `<Subject s>` is attached, explicitly bind the video's visual rendering treatment to `<Subject s>` alongside the medium description.
 5. `detailed_description` (string):
-   - Start directly with `[Shot 1]` (no timestamp; use `[Shot N] At MM:SS.mmm, ...` only if cutting to a new shot).
-   - State camera framing/movement, setting, subject positions, and chronological action natively in the active visual medium using positive-only English. Honor the declared aspect ratio and dimensions.
+   - Start directly with `[Shot 1]` (NO timestamp on `[Shot 1]`).
+   - Multi-Shot Timed Cuts: Single continuous scenes and smooth Start -> End motion bridges default to `[Shot 1]` only. When the situation warrants distinct shots/angles/beats (especially on `10s` or `15s` clips), use strictly sequential `[Shot 2] At MM:SS.mmm, ...`, `[Shot 3] At MM:SS.mmm, ...` with strictly monotonically increasing timestamps that stay strictly below `visible_duration_sec - 0.50s` (leaving at least `0.50s` before the end of the clip).
+   - Official Keyframe Anchors: Whenever a pinned keyframe is attached, explicitly include the official anchor phrase in `detailed_description`:
+     * Start Frame `<Picture s>`: `the shot begins from <Picture s>` near the start of `[Shot 1]`.
+     * Middle Frame `<Picture m>`: `the shot's keyframe corresponds to <Picture m>` at the matching mid-clip beat.
+     * End Frame `<Picture e>`: `the shot ends on <Picture e>` at the conclusion of the final shot.
+   - Continuation Clips (`chain_from_previous = true`): Open `[Shot 1]` by continuing directly and seamlessly from the preceding clip's ending pose, camera motion, lighting, and atmosphere before progressing into the new beat or destination.
+   - Duration-Proportional Detail: Distribute concrete action, camera movement, staging, and lighting proportionally across the requested `5s`, `10s`, or `15s` timeline (target `~350-500` crisp English words for rich multi-beat `10s`/`15s` clips without padding). Honor the declared aspect ratio and dimensions.
 6. `overall_soundscape` (string):
    - 1-4 sentences summarizing continuous environmental ambience and diegetic physical sounds congruent with the scene and medium (never repeat spoken `<d>` dialogue here).
 7. `non_diegetic_music` (string, optional):
@@ -162,7 +185,7 @@ _CLIP_ITEM_SCHEMA: Dict[str, Any] = {
     "type": "object",
     "properties": {
         "clip_index": {"type": "integer", "minimum": 1, "maximum": MAX_EPISODE_CLIPS},
-        "num_frames": {"type": "integer", "enum": [56, 73, 90, 107, 124]},
+        "num_frames": {"type": "integer", "enum": [56, 73, 90, 107, 124, 243, 362]},
         "subject_definitions": {
             "type": "array",
             "items": {"type": "string"},
@@ -599,30 +622,37 @@ def _preserve_existing_clip_retention_modes(
     rebuilt_refs: List[Dict[str, Any]],
     existing_refs: Sequence[Mapping[str, Any]],
 ) -> List[Dict[str, Any]]:
-    """Carries per-clip manual `retention_mode` overrides from `existing_refs` onto `rebuilt_refs`."""
+    """Carries per-clip manual `retention_mode`, `frame_role`, and `keyframe_time_sec` from `existing_refs` onto `rebuilt_refs`."""
     if not rebuilt_refs or not existing_refs:
         return rebuilt_refs
-    by_key: Dict[str, str] = {}
+    ret_by_key: Dict[str, str] = {}
+    role_by_key: Dict[str, Tuple[str, Any]] = {}
     for er in existing_refs:
         if not isinstance(er, Mapping):
             continue
         rm = validate_visual_retention_mode(er.get("retention_mode"))
-        if rm == "auto":
-            continue
+        role = normalize_frame_role(er.get("frame_role"))
+        kf_t = er.get("keyframe_time_sec")
         for key in _ref_identity_keys(er):
-            by_key.setdefault(key, rm)
-    if not by_key:
-        return rebuilt_refs
+            if rm != "auto":
+                ret_by_key.setdefault(key, rm)
+            if role != "reference":
+                role_by_key.setdefault(key, (role, kf_t))
     for rr in rebuilt_refs:
         if not isinstance(rr, dict):
             continue
         existing_rm = validate_visual_retention_mode(rr.get("retention_mode"))
-        if existing_rm != "auto":
-            continue
-        for key in _ref_identity_keys(rr):
-            if key in by_key:
-                rr["retention_mode"] = by_key[key]
-                break
+        if existing_rm == "auto" and ret_by_key:
+            for key in _ref_identity_keys(rr):
+                if key in ret_by_key:
+                    rr["retention_mode"] = ret_by_key[key]
+                    break
+        existing_role = normalize_frame_role(rr.get("frame_role"))
+        if existing_role == "reference" and role_by_key:
+            for key in _ref_identity_keys(rr):
+                if key in role_by_key:
+                    rr["frame_role"], rr["keyframe_time_sec"] = role_by_key[key]
+                    break
     return rebuilt_refs
 
 
@@ -1187,11 +1217,13 @@ def _format_ref_slot_for_llm(
     r: Mapping[str, Any],
     *,
     visual_style: Optional[Mapping[str, Any]] = None,
+    subject_slot: Optional[int] = None,
 ) -> str:
-    """Formats a reference slot for the LLM with role, provenance, and deterministically locked retention marker."""
+    """Formats a reference slot for the LLM with role, independent `<Subject s>` vs pinned `<Picture k>`, provenance, and locked retention marker."""
     raw_k = str(r.get("kind") or "").strip().lower()
     raw_cat = str(r.get("category") or "").strip().lower()
     obj_path = str(r.get("object_path") or r.get("drive_rel_path") or "").strip().lower()
+    frame_role = normalize_frame_role(r.get("frame_role"))
     ret_info = resolve_effective_visual_retention(r, visual_style)
     locked_marker = ret_info["locked_marker"]
     pin_tag = "OPERATOR-PINNED OVERRIDE" if ret_info["is_manual_override"] else "AUTO-LOCKED"
@@ -1207,14 +1239,37 @@ def _format_ref_slot_for_llm(
         f"author subject_definitions, summary, detailed_description, and `- <explanation>` to {marker_guidance}]"
     )
 
+    if frame_role == "start_frame":
+        return (
+            f"    - <Picture {slot}> [PINNED START FRAME — standalone `<Picture {slot}>` line in subject_definitions & "
+            f"retention_analysis, NO `<Subject>` wrapper; anchor near start of `[Shot 1]` with "
+            f"`the shot begins from <Picture {slot}>`] {lock_clause}"
+        )
+    if frame_role == "middle_frame":
+        t_val = r.get("keyframe_time_sec")
+        t_str = f" @ {float(t_val):.1f}s" if t_val is not None else ""
+        return (
+            f"    - <Picture {slot}> [PINNED MIDDLE FRAME{t_str} — standalone `<Picture {slot}>` line in subject_definitions & "
+            f"retention_analysis, NO `<Subject>` wrapper; anchor at matching beat with "
+            f"`the shot's keyframe corresponds to <Picture {slot}>`] {lock_clause}"
+        )
+    if frame_role == "end_frame":
+        return (
+            f"    - <Picture {slot}> [PINNED END FRAME — standalone `<Picture {slot}>` line in subject_definitions & "
+            f"retention_analysis, NO `<Subject>` wrapper; anchor at final beat with "
+            f"`the shot ends on <Picture {slot}>`] {lock_clause}"
+        )
+
+    s_ord = subject_slot if subject_slot is not None else slot
+
     if raw_k == "style" or raw_cat == "styles" or "/styles/" in obj_path or obj_path.startswith("refs/styles/"):
         if ret_info["is_manual_override"] and locked_marker != "attribute_transfer":
             return (
-                f"    - <Subject {slot}> (bound to <Picture {slot}>): STYLE REFERENCE "
+                f"    - <Subject {s_ord}> (bound to <Picture {slot}>): STYLE REFERENCE "
                 f"{lock_clause}"
             )
         return (
-            f"    - <Subject {slot}> (bound to <Picture {slot}>): STYLE REFERENCE ONLY "
+            f"    - <Subject {s_ord}> (bound to <Picture {slot}>): STYLE REFERENCE ONLY "
             f"{lock_clause}"
         )
 
@@ -1224,39 +1279,39 @@ def _format_ref_slot_for_llm(
     if raw_k in ("weapon", "prop", "vehicle"):
         albl = str(r.get("asset_label") or r.get("label") or raw_k).strip()
         if not is_stylized:
-            return f"    - <Subject {slot}> (bound to <Picture {slot}>): {raw_k} ({albl}) {lock_clause}"
+            return f"    - <Subject {s_ord}> (bound to <Picture {slot}>): {raw_k} ({albl}) {lock_clause}"
         if prov_info["provenance"] == "stylized":
             return (
-                f"    - <Subject {slot}> (bound to <Picture {slot}>): {raw_k} ({albl}) "
+                f"    - <Subject {s_ord}> (bound to <Picture {slot}>): {raw_k} ({albl}) "
                 f"[ALREADY STYLIZED matching target style] {lock_clause}"
             )
         return (
-            f"    - <Subject {slot}> (bound to <Picture {slot}>): {raw_k} ({albl}) "
+            f"    - <Subject {s_ord}> (bound to <Picture {slot}>): {raw_k} ({albl}) "
             f"[RAW REAL-LIFE PHOTOGRAPH] {lock_clause}"
         )
 
     if raw_k == "set":
         if not is_stylized:
-            return f"    - <Subject {slot}> (bound to <Picture {slot}>): set (location environment) {lock_clause}"
+            return f"    - <Subject {s_ord}> (bound to <Picture {slot}>): set (location environment) {lock_clause}"
         if prov_info["provenance"] == "stylized":
             return (
-                f"    - <Subject {slot}> (bound to <Picture {slot}>): set (location environment) "
+                f"    - <Subject {s_ord}> (bound to <Picture {slot}>): set (location environment) "
                 f"[ALREADY STYLIZED matching target style] {lock_clause}"
             )
         return (
-            f"    - <Subject {slot}> (bound to <Picture {slot}>): set (location environment) "
+            f"    - <Subject {s_ord}> (bound to <Picture {slot}>): set (location environment) "
             f"[RAW PHOTOGRAPH ENVIRONMENT] {lock_clause}"
         )
 
     if not is_stylized:
-        return f"    - <Subject {slot}> (bound to <Picture {slot}>): person {lock_clause}"
+        return f"    - <Subject {s_ord}> (bound to <Picture {slot}>): person {lock_clause}"
     if prov_info["provenance"] == "stylized":
         return (
-            f"    - <Subject {slot}> (bound to <Picture {slot}>): person "
+            f"    - <Subject {s_ord}> (bound to <Picture {slot}>): person "
             f"[ALREADY STYLIZED matching target style] {lock_clause}"
         )
     return (
-        f"    - <Subject {slot}> (bound to <Picture {slot}>): person "
+        f"    - <Subject {s_ord}> (bound to <Picture {slot}>): person "
         f"[RAW REAL-LIFE PHOTOGRAPH] {lock_clause}"
     )
 
@@ -1272,20 +1327,81 @@ def _format_voice_slot_for_llm(v: Mapping[str, Any]) -> str:
     return f"    - <Audio {aslot}> -> off-screen narrator ({spk}), {lang}"
 
 
-def _dialogue_word_pacing_hint(num_frames: int) -> Tuple[int, float, str]:
-    c_frames = snap_clip_num_frames(num_frames, default=CLIP_NUM_FRAMES)
-    dur = clip_duration_for_frames(c_frames)
-    if c_frames <= 56:
-        hint = "~4-7 spoken words (1 short punchy line)"
-    elif c_frames <= 73:
-        hint = "~6-10 spoken words (1 crisp line)"
-    elif c_frames <= 90:
-        hint = "~8-13 spoken words (1 line or quick 2-beat exchange)"
-    elif c_frames <= 107:
-        hint = "~10-16 spoken words (1-2 crisp lines)"
+def _dialogue_word_pacing_hint(
+    num_frames: int,
+    *,
+    chain_from_previous: bool = False,
+) -> Tuple[int, float, str]:
+    if chain_from_previous:
+        vis_frames = effective_clip_visible_frames(int(num_frames), chain_from_previous=True)
     else:
+        vis_frames = snap_clip_num_frames(num_frames, default=CLIP_NUM_FRAMES)
+    dur = clip_duration_for_frames(vis_frames)
+    if vis_frames <= 56:
+        hint = "~4-7 spoken words (1 short punchy line)"
+    elif vis_frames <= 73:
+        hint = "~6-10 spoken words (1 crisp line)"
+    elif vis_frames <= 90:
+        hint = "~8-13 spoken words (1 line or quick 2-beat exchange)"
+    elif vis_frames <= 107:
+        hint = "~10-16 spoken words (1-2 crisp lines)"
+    elif vis_frames <= 124:
         hint = "~12-18 spoken words (1-2 crisp lines)"
-    return c_frames, dur, hint
+    elif vis_frames <= 243:
+        hint = "~22-34 spoken words (2-4 natural lines/exchanges)"
+    else:
+        hint = "~32-50 spoken words (3-6 natural lines/exchanges)"
+    return vis_frames, dur, hint
+
+
+def _format_previous_clip_continuity_block(
+    previous_clip: Optional[Mapping[str, Any]],
+    *,
+    prev_clip_index: int,
+) -> str:
+    """Builds a concise preceding-clip continuity block for chained clip compilation & re-roll."""
+    if not isinstance(previous_clip, Mapping):
+        return (
+            f"PRECEDING CLIP CONTINUITY CONTEXT (CLIP #{prev_clip_index}):\n"
+            f"- This clip chains seamlessly from Clip #{prev_clip_index}'s 22-frame latent tail.\n"
+            "- Open `[Shot 1]` by continuing directly from the preceding clip's ending character pose, "
+            "camera momentum, lighting, and atmosphere before progressing cleanly into the new beat."
+        )
+    prev_prompt = str(previous_clip.get("prompt") or "").strip()
+    prev_desc = ""
+    prev_sound = str(previous_clip.get("sfx_notes") or "").strip()
+    if prev_prompt and is_ref2va_prompt(prev_prompt):
+        try:
+            psec = parse_ref2va_sections(prev_prompt)
+            prev_desc = psec.get("detailed_description", "").strip()
+            prev_sound = psec.get("overall_soundscape", "").strip() or prev_sound
+        except Exception:
+            prev_desc = prev_prompt
+    else:
+        prev_desc = prev_prompt or str(previous_clip.get("situation") or "").strip()
+    if len(prev_desc) > 1400:
+        prev_desc = prev_desc[:1400].rstrip() + "..."
+    prev_refs_summary: List[str] = []
+    for r in (previous_clip.get("references") or []):
+        if not isinstance(r, Mapping):
+            continue
+        rname = str(r.get("name") or r.get("label") or r.get("drive_name") or "").strip()
+        rkind = str(r.get("kind") or "ref").strip()
+        rrole = normalize_frame_role(r.get("frame_role"))
+        prev_refs_summary.append(f"{rname or rkind} ({rkind}, {rrole})")
+    prev_dur = previous_clip.get("duration_sec") or clip_duration_for_frames(int(previous_clip.get("num_frames") or CLIP_NUM_FRAMES))
+    lines = [
+        f"PRECEDING CLIP CONTINUITY CONTEXT (CLIP #{prev_clip_index}, {prev_dur}s):",
+        "- This clip chains directly from Clip #{0}'s final 22 frames (latent-tail continuation).".format(prev_clip_index),
+        "- Open `[Shot 1]` seamlessly from Clip #{0}'s ending subject pose, camera momentum, lighting, and ambient sound before advancing into this clip's beat/destination.".format(prev_clip_index),
+    ]
+    if prev_refs_summary:
+        lines.append(f"- Preceding Clip References: {', '.join(prev_refs_summary)}")
+    if prev_desc:
+        lines.append(f"- Preceding Clip Visual Action (`detailed_description`):\n{prev_desc}")
+    if prev_sound:
+        lines.append(f"- Preceding Clip Soundscape: {prev_sound}")
+    return "\n".join(lines)
 
 
 def _build_dialogue_instructions(
@@ -1293,6 +1409,7 @@ def _build_dialogue_instructions(
     voice_items: Sequence[Mapping[str, Any]] = (),
     *,
     num_frames: int = CLIP_NUM_FRAMES,
+    chain_from_previous: bool = False,
 ) -> str:
     """
     Unified MiniMax-H3 Official Dialogue Instruction Builder (FS-031 §2 & §3.4) covering:
@@ -1300,7 +1417,10 @@ def _build_dialogue_instructions(
       - Branch 2: Voice-reference-free spoken dialogue (`0` `<Audio>` files, `dialogue_allowed`)
       - Branch 3: Non-verbal only (`non_verbal_only`, `0` `<Audio>` files)
     """
-    c_frames, dur, pacing_hint = _dialogue_word_pacing_hint(num_frames)
+    c_frames, dur, pacing_hint = _dialogue_word_pacing_hint(
+        num_frames,
+        chain_from_previous=chain_from_previous,
+    )
     voices = [v for v in (voice_items or ()) if isinstance(v, Mapping)]
     norm_dm = str(dialogue_mode or "non_verbal_only").strip().lower()
 
@@ -1682,11 +1802,16 @@ def _build_reroll_compiler_prompt(
         episode_dialogue_mode=dialogue_mode,
     )
 
-    reroll_style_slots = [
-        int(ref.get("picture_slot") or r_i)
-        for r_i, ref in enumerate(prev_refs, start=1)
-        if str(ref.get("kind") or "").lower() == "style"
-    ]
+    prev_layout = compute_visual_slot_layout(prev_refs) if prev_refs else None
+    reroll_style_slots = (
+        list(prev_layout["style_subject_slots"])
+        if prev_layout is not None
+        else [
+            int(ref.get("picture_slot") or r_i)
+            for r_i, ref in enumerate(prev_refs, start=1)
+            if str(ref.get("kind") or "").lower() == "style"
+        ]
+    )
     eff_visual_style = resolve_visual_style(
         episode_style=visual_style if visual_style is not None else draft.get("visual_style"),
         channel_default_style=channel_manifest.get("default_visual_style"),
@@ -1706,10 +1831,16 @@ def _build_reroll_compiler_prompt(
     eff_ar = str(ar_info["aspect_ratio"])
 
     ref_lines: List[str] = []
-    if prev_refs:
-        for r_i, ref in enumerate(prev_refs, start=1):
-            slot = int(ref.get("picture_slot") or r_i)
-            ref_lines.append(_format_ref_slot_for_llm(slot, ref, visual_style=eff_visual_style))
+    if prev_refs and prev_layout is not None:
+        for entry in prev_layout["entries"]:
+            ref_lines.append(
+                _format_ref_slot_for_llm(
+                    entry["picture_slot"],
+                    entry["ref"],
+                    visual_style=eff_visual_style,
+                    subject_slot=entry["subject_slot"],
+                )
+            )
     else:
         slot_cursor = 1
         for s in subjects:
@@ -1732,7 +1863,26 @@ def _build_reroll_compiler_prompt(
         voice_block = "\n- Attached Voice References:\n" + "\n".join(vlines)
 
     prev_frames = int((target_prev or {}).get("num_frames") or FAST_MONTAGE_NUM_FRAMES[0])
-    dialogue_line = _build_dialogue_instructions(eff_clip_dialogue, prev_voices, num_frames=prev_frames)
+    is_chained = bool((target_prev or {}).get("chain_from_previous", False)) and target_clip_index >= 2
+    vis_dur = effective_clip_visible_duration_sec(
+        prev_frames,
+        chain_from_previous=is_chained,
+        continuation=(target_prev or {}).get("continuation") if isinstance((target_prev or {}).get("continuation"), Mapping) else None,
+    )
+    dialogue_line = _build_dialogue_instructions(
+        eff_clip_dialogue,
+        prev_voices,
+        num_frames=prev_frames,
+        chain_from_previous=is_chained,
+    )
+    continuity_block = ""
+    if is_chained:
+        all_draft_clips = draft.get("clips") or []
+        prev_sibling = all_draft_clips[target_clip_index - 2] if (target_clip_index - 2) < len(all_draft_clips) else None
+        continuity_block = "\n\n" + _format_previous_clip_continuity_block(
+            prev_sibling if isinstance(prev_sibling, Mapping) else None,
+            prev_clip_index=target_clip_index - 1,
+        )
 
     raw_cam = (
         str(clip_camera_style.get("text") or "").strip()
@@ -1755,15 +1905,17 @@ def _build_reroll_compiler_prompt(
         if music_mode == "native_music_allowed"
         else "External bed only (`non_diegetic_music` must be `N/A`)."
     )
+    max_cut_sec = max(0.5, round(vis_dur - SHOT_END_MIN_REMAINING_SEC, 2))
+    chain_note = f" [CHAINED CONTINUATION from Clip {target_clip_index - 1}; visible={vis_dur:.2f}s]" if is_chained else ""
 
     return f"""{sys_prefix}{dialogue_block}Re-rolling Clip {target_clip_index} of `{cid}` (Mode: {episode_mode}, Frame: {frame_w}x{frame_h} {eff_ar}, Music: {music_rule}).
 
 {style_block}
 
 Channel Aesthetics (channels/{cid}/aesthetics.md):
-{aesthetics_md}
+{aesthetics_md}{continuity_block}
 
-Clip {target_clip_index} ({prev_frames}f / {clip_duration_for_frames(prev_frames):.2f}s @ {CLIP_FPS}fps, {frame_w}x{frame_h} {eff_ar}):
+Clip {target_clip_index} ({prev_frames}f / {vis_dur:.2f}s visible @ {CLIP_FPS}fps, {frame_w}x{frame_h} {eff_ar}; any `[Shot N] At MM:SS.mmm` cut MUST be <= {max_cut_sec:.2f}s){chain_note}:
 - Scenario / Premise: {scenario_text}
 {cam_line}- Direction: {instruction or 'Write fresh `subject_definitions`, `summary`, `retention_analysis`, `style_opening`, `detailed_description` (starting directly with `[Shot 1]`), and `overall_soundscape` matching the active visual style, camera framing, and aesthetics.'}
 - Attached References:
@@ -2042,6 +2194,31 @@ def _remap_episode_slots_to_clip_slots(
     if not text or not clip_refs:
         return text
 
+    layout = compute_visual_slot_layout(clip_refs)
+    if layout["keyframe_slots_set"]:
+        # Clip uses pinned keyframes with independent `<Picture 1..K>` vs `<Subject 1..S>` numbering.
+        # NEVER rewrite pinned `<Picture k>` tokens into `<Subject k>`!
+        if not target_tag:
+            return text
+        kf_set = layout["keyframe_slots_set"]
+        pic_to_subj = layout["pic_to_subject"]
+        subj_count = layout["subject_count"]
+
+        def _sub_kf_aware(m: re.Match[str]) -> str:
+            tok_kind = m.group(1).lower()
+            num = int(m.group(2))
+            if tok_kind == "picture":
+                if num in kf_set:
+                    return f"<Picture {num}>"
+                if target_tag.lower() == "subject" and num in pic_to_subj:
+                    return f"<Subject {pic_to_subj[num]}>"
+                return f"<Picture {num}>"
+            if 1 <= num <= subj_count:
+                return f"<Subject {num}>"
+            return m.group(0)
+
+        return re.sub(r"<\s*(Subject|Picture)\s+(\d+)\s*>", _sub_kf_aware, text, flags=re.IGNORECASE)
+
     def _ref_key(r: Mapping[str, Any]) -> Tuple[str, str, str]:
         return (
             str(r.get("kind") or "").lower(),
@@ -2215,6 +2392,8 @@ def _build_clip_ref2va_prompt(
     visual_style: Optional[Mapping[str, Any]] = None,
     prune_unused_voices: bool = True,
     verbatim: bool = False,
+    chain_from_previous: bool = False,
+    visible_duration_sec: Optional[float] = None,
 ) -> Tuple[str, str, str, int, List[Dict[str, Any]]]:
     """
     Step 4: Thin structural assembly of the canonical 6-section MiniMax-H3 `Ref2VA` prompt
@@ -2257,11 +2436,8 @@ def _build_clip_ref2va_prompt(
                 details={"dialogue_mode": "non_verbal_only", "verbatim": True},
             )
 
-    style_slots = [
-        int(r.get("picture_slot") or i)
-        for i, r in enumerate(refs or (), start=1)
-        if str(r.get("kind") or "").lower() == "style" or str(r.get("category") or "").lower() == "styles"
-    ]
+    layout = compute_visual_slot_layout(refs)
+    style_slots = list(layout["style_subject_slots"])
     eff_visual_style = resolve_visual_style(
         episode_style=visual_style,
         has_style_reference=bool(style_slots),
@@ -2294,6 +2470,8 @@ def _build_clip_ref2va_prompt(
             retention_analysis=sec["retention_analysis"],
             style_opening=raw_style_opening,
             visual_style=eff_visual_style,
+            chain_from_previous=chain_from_previous,
+            visible_duration_sec=visible_duration_sec,
         )
         validated_sec = validate_ref2va_prompt(
             assembled,
@@ -2303,6 +2481,8 @@ def _build_clip_ref2va_prompt(
             dialogue_mode=eff_dialogue_mode,
             visual_style=eff_visual_style,
             strict_style_sections=True,
+            chain_from_previous=chain_from_previous,
+            visible_duration_sec=visible_duration_sec,
         )
         if eff_dialogue_mode == "non_verbal_only" and not norm_voices:
             spoken = ""
@@ -2408,6 +2588,8 @@ def _build_clip_ref2va_prompt(
         retention_analysis=remapped_ret_analysis,
         style_opening=style_opening_text,
         visual_style=eff_visual_style,
+        chain_from_previous=chain_from_previous,
+        visible_duration_sec=visible_duration_sec,
     )
     validated_sec = validate_ref2va_prompt(
         assembled,
@@ -2417,6 +2599,8 @@ def _build_clip_ref2va_prompt(
         dialogue_mode=eff_dialogue_mode,
         visual_style=eff_visual_style,
         strict_style_sections=True,
+        chain_from_previous=chain_from_previous,
+        visible_duration_sec=visible_duration_sec,
     )
     if eff_dialogue_mode == "non_verbal_only" and not active_voices:
         spoken = ""
@@ -3442,6 +3626,23 @@ def reroll_single_clip(
             strict=True,
         )
         updated_draft["render_profile"] = copy.deepcopy(render_profile)
+    if request.get("num_frames") is not None and not (isinstance(request.get("num_frames"), str) and not str(request.get("num_frames")).strip()):
+        validate_clip_num_frames(
+            request.get("num_frames"),
+            allowed_frames=VALID_CLIP_NUM_FRAMES,
+            allow_default_if_none=False,
+        )
+
+    existing_chained = bool(existing_clip.get("chain_from_previous", False))
+    target_chained = bool(request.get("chain_from_previous")) if "chain_from_previous" in request else existing_chained
+    if target_idx == 1 and target_chained:
+        raise FilmsValidationError(
+            "INVALID_CHAIN_ON_FIRST_CLIP",
+            "Clip 1 cannot set chain_from_previous=true.",
+            status_code=400,
+            details={"clip_index": target_idx},
+        )
+
     t0 = time.perf_counter()
 
     if not level2_enabled:
@@ -3451,11 +3652,32 @@ def reroll_single_clip(
         raw_new_prompt = str(request.get("prompt") or existing_clip["prompt"]).strip()
         raw_req_frames = request.get("num_frames")
         c_frames = (
-            snap_clip_num_frames(raw_req_frames, default=int(existing_clip.get("num_frames") or CLIP_NUM_FRAMES))
-            if raw_req_frames is not None and not isinstance(raw_req_frames, bool)
-            else snap_clip_num_frames(existing_clip.get("num_frames"), default=CLIP_NUM_FRAMES)
+            validate_clip_num_frames(
+                raw_req_frames,
+                allowed_frames=VALID_CLIP_NUM_FRAMES,
+                allow_default_if_none=False,
+            )
+            if raw_req_frames is not None and not (isinstance(raw_req_frames, str) and not raw_req_frames.strip())
+            else validate_clip_num_frames(
+                existing_clip.get("num_frames"),
+                allowed_frames=VALID_CLIP_NUM_FRAMES,
+                default=CLIP_NUM_FRAMES,
+            )
+        )
+        c_cont = resolve_clip_continuation(c_frames, chain_from_previous=target_chained)
+        c_vis_dur = effective_clip_visible_duration_sec(
+            c_frames,
+            chain_from_previous=target_chained,
+            continuation=c_cont,
         )
         new_clip = copy.deepcopy(existing_clip)
+        new_clip["references"] = validate_clip_frame_roles(
+            new_clip["references"],
+            visible_duration_sec=c_vis_dur,
+            num_frames=c_frames,
+            chain_from_previous=target_chained,
+            clip_index=target_idx,
+        )
         hydrated_prompt, soundscape_out, new_spoken, words, active_voices = _build_clip_ref2va_prompt(
             {
                 "prompt": raw_new_prompt,
@@ -3474,6 +3696,8 @@ def reroll_single_clip(
             visual_style=eff_visual_style,
             prune_unused_voices=False,
             verbatim=True,
+            chain_from_previous=target_chained,
+            visible_duration_sec=c_vis_dur,
         )
         new_clip["prompt"] = hydrated_prompt
         new_clip["dialogue_mode"] = "dialogue_allowed" if active_voices else eff_clip_dialogue
@@ -3482,7 +3706,9 @@ def reroll_single_clip(
         new_clip["spoken_word_count"] = words
         new_clip["voice_references"] = active_voices
         new_clip["num_frames"] = c_frames
-        new_clip["duration_sec"] = clip_duration_for_frames(c_frames)
+        new_clip["duration_sec"] = c_vis_dur
+        new_clip["chain_from_previous"] = target_chained
+        new_clip["continuation"] = c_cont
         new_clip["seed"] = new_seed
         new_clip["style_signature"] = str(eff_visual_style.get("signature") or "")
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -3584,6 +3810,33 @@ def reroll_single_clip(
         ]
         new_terms = list(dict.fromkeys(new_terms))
 
+        existing_frames = validate_clip_num_frames(
+            existing_clip.get("num_frames"),
+            allowed_frames=VALID_CLIP_NUM_FRAMES,
+            default=CLIP_NUM_FRAMES,
+        )
+        raw_req_frames = request.get("num_frames")
+        if raw_req_frames is not None and not (isinstance(raw_req_frames, str) and not raw_req_frames.strip()):
+            c_frames = validate_clip_num_frames(
+                raw_req_frames,
+                allowed_frames=VALID_CLIP_NUM_FRAMES,
+                allow_default_if_none=False,
+            )
+        elif rc.get("num_frames") is not None and not isinstance(rc.get("num_frames"), bool):
+            c_frames = validate_clip_num_frames(
+                rc.get("num_frames"),
+                allowed_frames=VALID_CLIP_NUM_FRAMES,
+                default=existing_frames,
+            )
+        else:
+            c_frames = existing_frames
+        c_cont = resolve_clip_continuation(c_frames, chain_from_previous=target_chained)
+        c_dur = effective_clip_visible_duration_sec(
+            c_frames,
+            chain_from_previous=target_chained,
+            continuation=c_cont,
+        )
+
         refs = (
             _preserve_existing_clip_retention_modes(
                 _assign_clip_references(
@@ -3599,6 +3852,13 @@ def reroll_single_clip(
             )
             if (rc.get("subject_labels") or rc.get("item_ids") or rc.get("asset_ids") or rc.get("set_ids") or rc.get("references"))
             else copy.deepcopy(existing_clip["references"])
+        )
+        refs = validate_clip_frame_roles(
+            refs,
+            visible_duration_sec=c_dur,
+            num_frames=c_frames,
+            chain_from_previous=target_chained,
+            clip_index=target_idx,
         )
         planned_reroll_voices = (
             list(rc.get("voice_references") or [])
@@ -3619,20 +3879,13 @@ def reroll_single_clip(
             visual_style=eff_visual_style,
             prune_unused_voices=(not bool(existing_clip_voices)),
             verbatim=False,
+            chain_from_previous=target_chained,
+            visible_duration_sec=c_dur,
         )
 
         new_seed = secrets.randbelow(2**31 - 1) + 1
         if new_seed == existing_clip["seed"]:
             new_seed = (new_seed % (2**31 - 2)) + 1
-
-        existing_frames = snap_clip_num_frames(existing_clip.get("num_frames"), default=CLIP_NUM_FRAMES)
-        raw_reroll_frames = rc.get("num_frames") if rc.get("num_frames") is not None else request.get("num_frames")
-        c_frames = (
-            snap_clip_num_frames(raw_reroll_frames, default=existing_frames)
-            if raw_reroll_frames is not None and not isinstance(raw_reroll_frames, bool)
-            else existing_frames
-        )
-        c_dur = clip_duration_for_frames(c_frames)
 
         new_clip = {
             "clip_index": target_idx,
@@ -3644,6 +3897,8 @@ def reroll_single_clip(
             "duration_sec": c_dur,
             "num_frames": c_frames,
             "fps": CLIP_FPS,
+            "chain_from_previous": target_chained,
+            "continuation": c_cont,
             "seed": new_seed,
             "prompt": hydrated_prompt,
             "dialogue_mode": "dialogue_allowed" if active_voices else eff_clip_dialogue,
@@ -3704,10 +3959,15 @@ def reroll_single_clip(
 def reindex_custom_clips(clips: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
     """
     Deterministically renumbers `clip_index = 1..len(clips)` after delete or reorder
-    while keeping each clip's internal `<Subject 1..K>`, `references`, `voice_references`,
-    `num_frames`, `prompt`, `seed`, and `situation` intact.
+    while keeping each clip's internal slots/references intact and enforcing FS-036
+    chaining invariants cleanly:
+      - Clip #1 always resets `chain_from_previous=False`, `continuation=None`.
+      - Any chained clip that would push a continuous chain run past `MAX_CHAIN_RUN_FRAMES`
+        (`1,440` visible frames / `60.0s`) resets cleanly to `chain_from_previous=False`,
+        `continuation=None`, starting a fresh unchained segment.
     """
     out: List[Dict[str, Any]] = []
+    cur_chain_visible_frames = 0
     for new_idx, raw_clip in enumerate(clips or [], start=1):
         if not isinstance(raw_clip, Mapping):
             continue
@@ -3715,6 +3975,26 @@ def reindex_custom_clips(clips: Sequence[Mapping[str, Any]]) -> List[Dict[str, A
         clip_copy["clip_index"] = new_idx
         if not str(clip_copy.get("beat_role") or "").strip() or re.fullmatch(r"clip_\d+", str(clip_copy.get("beat_role") or "").strip()):
             clip_copy["beat_role"] = f"clip_{new_idx}"
+        c_frames = int(clip_copy.get("num_frames") or CLIP_NUM_FRAMES)
+        want_chain = bool(clip_copy.get("chain_from_previous", False))
+        if new_idx == 1 or not want_chain:
+            clip_copy["chain_from_previous"] = False
+            clip_copy["continuation"] = None
+            clip_copy["duration_sec"] = clip_duration_for_frames(c_frames)
+            cur_chain_visible_frames = c_frames
+        else:
+            cont = resolve_clip_continuation(c_frames, chain_from_previous=True)
+            assert cont is not None
+            if (cur_chain_visible_frames + cont["extension_frames"]) > MAX_CHAIN_RUN_FRAMES:
+                clip_copy["chain_from_previous"] = False
+                clip_copy["continuation"] = None
+                clip_copy["duration_sec"] = clip_duration_for_frames(c_frames)
+                cur_chain_visible_frames = c_frames
+            else:
+                clip_copy["chain_from_previous"] = True
+                clip_copy["continuation"] = cont
+                clip_copy["duration_sec"] = clip_duration_for_frames(cont["extension_frames"])
+                cur_chain_visible_frames += cont["extension_frames"]
         out.append(clip_copy)
     return out
 
@@ -3723,10 +4003,15 @@ def _normalize_single_clip_visual_references(
     visual_references: Sequence[Mapping[str, Any]],
     *,
     channel_id: str,
+    visible_duration_sec: float = CLIP_DURATION_SEC,
+    num_frames: int = CLIP_NUM_FRAMES,
+    chain_from_previous: bool = False,
+    clip_index: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     """
     Binds `1..9` operator-selected visual references strictly in exact selection order
-    to `<Subject 1..K>` (`picture_slot = 1..K`) with canonical GCS coordinates and provenance.
+    to `<Picture 1..K>` (`picture_slot = 1..K`) with canonical GCS coordinates, provenance,
+    `retention_mode`, and validated bridging roles (`frame_role`, `keyframe_time_sec`).
     """
     norm_refs: List[Dict[str, Any]] = []
     person_ord = 0
@@ -3841,8 +4126,18 @@ def _normalize_single_clip_visual_references(
                 status_code=400,
             )
         _copy_visual_retention_field(raw_ref, entry, field_label=f"Visual reference #{slot_idx} retention_mode")
+        if "frame_role" in raw_ref:
+            entry["frame_role"] = raw_ref.get("frame_role")
+        if "keyframe_time_sec" in raw_ref:
+            entry["keyframe_time_sec"] = raw_ref.get("keyframe_time_sec")
         norm_refs.append(entry)
-    return norm_refs
+    return validate_clip_frame_roles(
+        norm_refs,
+        visible_duration_sec=visible_duration_sec,
+        num_frames=num_frames,
+        chain_from_previous=chain_from_previous,
+        clip_index=clip_index,
+    )
 
 
 def compile_single_custom_clip(
@@ -3866,6 +4161,10 @@ def compile_single_custom_clip(
     aesthetic_vibe: Optional[str] = None,
     clip_index: int = 1,
     seed: Optional[int] = None,
+    chain_from_previous: bool = False,
+    previous_clip: Optional[Mapping[str, Any]] = None,
+    chain_run_prior_frames: int = 0,
+    strict_canonical_frames: bool = True,
     compiler_backend: str = "agy-local",
     timeout_sec: float = 55.0,
     repo_dir: Optional[Path] = None,
@@ -3877,19 +4176,66 @@ def compile_single_custom_clip(
     channel_manifest: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
-    Compiles a single completely independent clip for the Seed-Bank-Free Custom Clip Builder:
-      - Enforces MiniMax-H3 caps via `validate_clip_reference_caps` (`1..9` visual incl. Styles, `0..3` voice <= 15s, <= 12 total).
-      - Binds visual refs in exact selection order to `<Subject 1..K>` and voice refs to `<Audio 1..M>`.
-      - Resolves whole-episode visual style, auto-switches stylized runs to Base Zero-LoRA (unless explicit Turbo),
-        and conditions `aesthetics.md`, camera framing, and aspect ratio cleanly at the source.
-      - Verbatim mode (`verbatim=True`): `<= 10 ms`, 0 LLM calls, dedicated `style_opening` cleanly above `[Shot 1]`.
+    Compiles a single clip for the Seed-Bank-Free Custom Clip Builder & Public `+ Create`:
+      - Enforces strict frame presets (`{124, 243, 362}` by default; fails fast `> 362` with
+        `CLIP_DURATION_EXCEEDS_TRAINED_LIMIT`, never silently snapping/clamping).
+      - Enforces Clip #1 chaining ban (`INVALID_CHAIN_ON_FIRST_CLIP`), `<= 1,440f` continuous
+        chain cap (`CHAIN_RUN_DURATION_EXCEEDED`), and `Chain ON + Start Frame` exclusion
+        (`CHAIN_START_FRAME_CONFLICT`) before any LLM call.
+      - Enforces MiniMax-H3 caps (`1..9` visual, `0..3` voice <= 15s, <= 12 total) and
+        per-image bridging roles (`reference` / `start_frame` / `middle_frame` / `end_frame`).
+      - Verbatim mode (`verbatim=True`): `<= 200 ms`, 0 LLM calls.
     """
     _ = repo_dir
     t0 = time.perf_counter()
     eff_env = dict(env) if env is not None else dict(os.environ)
     cid = validate_channel_id(channel_id)
 
-    # 1. Hard MiniMax-H3 Reference Caps Gate (HTTP 400 on overflow/missing)
+    # 1. Fail-Fast Temporal & Chaining Gates (BEFORE any LLM call)
+    c_idx = max(1, min(MAX_EPISODE_CLIPS, int(clip_index or 1)))
+    is_chained = bool(chain_from_previous)
+    allowed_set = CANONICAL_CLIP_NUM_FRAMES if strict_canonical_frames else VALID_CLIP_NUM_FRAMES
+    c_frames = validate_clip_num_frames(
+        num_frames,
+        allowed_frames=allowed_set,
+        default=CLIP_NUM_FRAMES,
+        allow_default_if_none=True,
+    )
+    if c_idx == 1 and is_chained:
+        raise FilmsValidationError(
+            "INVALID_CHAIN_ON_FIRST_CLIP",
+            "Clip 1 cannot set chain_from_previous=true.",
+            status_code=400,
+            details={"clip_index": c_idx},
+        )
+    c_continuation = resolve_clip_continuation(c_frames, chain_from_previous=is_chained)
+    if is_chained:
+        assert c_continuation is not None
+        prior_f = max(0, int(chain_run_prior_frames or 0))
+        if (prior_f + c_continuation["extension_frames"]) > MAX_CHAIN_RUN_FRAMES:
+            raise FilmsValidationError(
+                "CHAIN_RUN_DURATION_EXCEEDED",
+                (
+                    f"Chaining Clip {c_idx} (+{c_continuation['extension_frames']}f) onto active chain run "
+                    f"({prior_f}f) totals {prior_f + c_continuation['extension_frames']} visible frames, "
+                    f"exceeding the {MAX_CHAIN_RUN_FRAMES}-frame (60.0s) continuous chain limit."
+                ),
+                status_code=400,
+                details={
+                    "clip_index": c_idx,
+                    "prior_frames": prior_f,
+                    "extension_frames": c_continuation["extension_frames"],
+                    "total_visible_frames": prior_f + c_continuation["extension_frames"],
+                    "max_chain_run_frames": MAX_CHAIN_RUN_FRAMES,
+                },
+            )
+    c_dur = effective_clip_visible_duration_sec(
+        c_frames,
+        chain_from_previous=is_chained,
+        continuation=c_continuation,
+    )
+
+    # 2. Hard MiniMax-H3 Reference Caps Gate (HTTP 400 on overflow/missing)
     validate_clip_reference_caps(visual_references, voice_references)
 
     situation_text = str(situation or "").strip()
@@ -3909,16 +4255,24 @@ def compile_single_custom_clip(
                 status_code=400,
             )
 
-    # 2. Deterministic Slot Binding in exact operator selection order
-    bound_refs = _normalize_single_clip_visual_references(visual_references, channel_id=cid)
+    # 3. Deterministic Slot Binding & Independent `<Picture 1..K>` vs `<Subject 1..S>` Layout
+    bound_refs = _normalize_single_clip_visual_references(
+        visual_references,
+        channel_id=cid,
+        visible_duration_sec=c_dur,
+        num_frames=c_frames,
+        chain_from_previous=is_chained,
+        clip_index=c_idx,
+    )
+    layout = compute_visual_slot_layout(bound_refs)
     bound_voices = (
         normalize_voice_references(voice_references, visual_references=bound_refs)
         if voice_references
         else []
     )
-    style_slots = [int(r["picture_slot"]) for r in bound_refs if r.get("kind") == "style"]
+    style_subject_slots = list(layout["style_subject_slots"])
 
-    # 3. Resolve visual style, render profile (auto-Base on stylized), aspect ratio, toggles, frames, camera, and seed
+    # 4. Resolve visual style, render profile (auto-Base on stylized), aspect ratio, toggles, camera, and seed
     ch_prefs = get_channel_preferences(cid, config=config, env=eff_env)
     ch_default_style = (
         channel_manifest.get("default_visual_style")
@@ -3928,8 +4282,8 @@ def compile_single_custom_clip(
     eff_visual_style = resolve_visual_style(
         episode_style=visual_style,
         channel_default_style=ch_default_style,
-        has_style_reference=bool(style_slots),
-        style_ref_slots=style_slots,
+        has_style_reference=bool(style_subject_slots),
+        style_ref_slots=style_subject_slots,
     )
     resolved_rp = resolve_effective_render_profile_for_style(
         render_profile,
@@ -3957,9 +4311,6 @@ def compile_single_custom_clip(
     if eff_music not in VALID_MUSIC_MODES:
         eff_music = "external_bed_only"
 
-    c_frames = snap_clip_num_frames(num_frames, default=CLIP_NUM_FRAMES)
-    c_dur = clip_duration_for_frames(c_frames)
-    c_idx = max(1, min(MAX_EPISODE_CLIPS, int(clip_index or 1)))
     try:
         c_seed = int(seed) if seed is not None and str(seed).strip() != "" else (secrets.randbelow(2**31 - 1) + 1)
         if c_seed < 0:
@@ -3981,10 +4332,10 @@ def compile_single_custom_clip(
         drawn = draw_distinct_camera_styles(cam_bank, 1)
         selected_cam = drawn[0] if drawn else None
 
-    subjects_only = [r for r in bound_refs if r.get("kind") == "person"]
-    items_only = [r for r in bound_refs if r.get("kind") in ("prop", "weapon", "vehicle")]
-    sets_only = [r for r in bound_refs if r.get("kind") == "set"]
-    styles_only = [r for r in bound_refs if r.get("kind") == "style"]
+    subjects_only = [r for r in bound_refs if r.get("kind") == "person" and r.get("frame_role") == "reference"]
+    items_only = [r for r in bound_refs if r.get("kind") in ("prop", "weapon", "vehicle") and r.get("frame_role") == "reference"]
+    sets_only = [r for r in bound_refs if r.get("kind") == "set" and r.get("frame_role") == "reference"]
+    styles_only = [r for r in bound_refs if r.get("kind") == "style" and r.get("frame_role") == "reference"]
     eff_ref_image_size = resolve_ref_image_size(
         bound_refs,
         requested_ref_image_size=ref_image_size,
@@ -3992,18 +4343,19 @@ def compile_single_custom_clip(
         visual_style=eff_visual_style,
     )
 
-    # 4. Fast Path: Verbatim Mode (<= 10 ms, 0 LLM calls, dedicated style_opening cleanly above [Shot 1])
+    # 5. Fast Path: Verbatim Mode (<= 200 ms, 0 LLM calls, dedicated style_opening cleanly above [Shot 1])
     if verbatim:
         verbatim_body = raw_prompt_text or situation_text
-        verbatim_style_opening = build_default_style_opening(eff_visual_style, style_ref_slots=style_slots)
+        verbatim_style_opening = build_default_style_opening(eff_visual_style, style_ref_slots=style_subject_slots)
         if not is_ref2va_prompt(verbatim_body):
-            # Ensure all non-style bound <Subject 1..K> tokens appear cleanly; style refs are cited in style_opening/summary
+            # Ensure all non-style normal `<Subject 1..S>` tokens appear cleanly (keyframes are anchored in format_ref2va_prompt)
             missing_tags = [
-                f"<Subject {int(r['picture_slot'])}>"
-                for r in bound_refs
-                if r.get("kind") != "style"
-                and f"<Subject {int(r['picture_slot'])}>" not in verbatim_body
-                and f"<Picture {int(r['picture_slot'])}>" not in verbatim_body
+                f"<Subject {entry['subject_slot']}>"
+                for entry in layout["entries"]
+                if entry["subject_slot"] is not None
+                and entry["kind"] != "style"
+                and f"<Subject {entry['subject_slot']}>" not in verbatim_body
+                and f"<Picture {entry['picture_slot']}>" not in verbatim_body
             ]
             if missing_tags:
                 verbatim_body = f"{', '.join(missing_tags)}: {verbatim_body}"
@@ -4036,6 +4388,8 @@ def compile_single_custom_clip(
             visual_style=eff_visual_style,
             prune_unused_voices=False,
             verbatim=True,
+            chain_from_previous=is_chained,
+            visible_duration_sec=c_dur,
         )
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         clip_dict: Dict[str, Any] = {
@@ -4047,6 +4401,8 @@ def compile_single_custom_clip(
             "duration_sec": c_dur,
             "num_frames": c_frames,
             "fps": CLIP_FPS,
+            "chain_from_previous": is_chained,
+            "continuation": c_continuation,
             "seed": c_seed,
             "prompt": hydrated_prompt,
             "dialogue_mode": "dialogue_allowed" if active_voices else eff_dialogue,
@@ -4078,7 +4434,7 @@ def compile_single_custom_clip(
             },
         }
 
-    # 5. Plain Headless `agy` / Gemini / Warm Qwen Single-Clip Mode (1 LLM call, contradiction-free inputs)
+    # 6. Plain Headless `agy` / Gemini / Warm Qwen Single-Clip Mode (1 LLM call, contradiction-free inputs)
     backend = str(compiler_backend or "agy-local").strip().lower()
     if backend not in COMPILER_BACKENDS:
         raise FilmsValidationError(
@@ -4095,8 +4451,13 @@ def compile_single_custom_clip(
     eff_aesthetics = condition_aesthetics_markdown_for_style(raw_aesthetics, eff_visual_style)
     eff_aesthetics = condition_aesthetics_markdown_for_dialogue(eff_aesthetics, eff_dialogue)
     ref_lines = [
-        _format_ref_slot_for_llm(slot_i, r, visual_style=eff_visual_style)
-        for slot_i, r in enumerate(bound_refs, start=1)
+        _format_ref_slot_for_llm(
+            entry["picture_slot"],
+            entry["ref"],
+            visual_style=eff_visual_style,
+            subject_slot=entry["subject_slot"],
+        )
+        for entry in layout["entries"]
     ]
     voice_slot_block = (
         "ATTACHED VOICE REFERENCES (EXACT `<Audio 1..M>` BINDINGS):\n"
@@ -4104,7 +4465,12 @@ def compile_single_custom_clip(
         if bound_voices
         else ""
     )
-    dialogue_instructions = _build_dialogue_instructions(eff_dialogue, bound_voices, num_frames=c_frames)
+    dialogue_instructions = _build_dialogue_instructions(
+        eff_dialogue,
+        bound_voices,
+        num_frames=c_frames,
+        chain_from_previous=is_chained,
+    )
     raw_cam_text = (
         str(selected_cam.get("text") or selected_cam.get("label") or "").strip()
         if selected_cam
@@ -4117,18 +4483,40 @@ def compile_single_custom_clip(
         if eff_music == "native_music_allowed"
         else "- Music: External bed only (keep `non_diegetic_music` strictly `N/A`)."
     )
-    style_block = _format_active_visual_style_block(eff_visual_style, style_ref_slots=style_slots)
+    style_block = _format_active_visual_style_block(eff_visual_style, style_ref_slots=style_subject_slots)
+    max_cut_sec = max(0.5, round(c_dur - SHOT_END_MIN_REMAINING_SEC, 2))
+    continuity_section = (
+        "\n\n" + _format_previous_clip_continuity_block(previous_clip, prev_clip_index=c_idx - 1)
+        if is_chained
+        else ""
+    )
+    chain_spec_line = (
+        f"- Continuation Mode: CHAINED from Clip #{c_idx - 1} "
+        f"(overlap={c_continuation['overlap_frames']}f, extension={c_continuation['extension_frames']}f, "
+        f"window={c_continuation['window_frames']}f, visible={c_dur:.2f}s)\n"
+        if is_chained and c_continuation
+        else ""
+    )
+    slot_header_note = (
+        f"ATTACHED VISUAL REFERENCES (EXACT `<Picture 1..{layout['pic_count']}>` ORDER; "
+        f"NORMAL REFS USE INDEPENDENT `<Subject 1..{layout['subject_count']}>`; "
+        f"PINNED KEYFRAMES USE STANDALONE `<Picture k>` WITH NO `<Subject>` WRAPPER):"
+        if layout["keyframe_slots_set"]
+        else f"ATTACHED VISUAL REFERENCES (EXACT SLOT ORDER — USE EVERY TAG `<Subject 1..{layout['subject_count']}>`):"
+    )
 
     user_prompt = (
         f"CHANNEL: {cid}\n"
         f"{style_block}\n\n"
-        f"AESTHETICS (`aesthetics.md`):\n{eff_aesthetics}\n\n"
-        f"CLIP SPECIFICATION (INDEPENDENT SINGLE CLIP #{c_idx}):\n"
-        f"- Frame & Duration: {c_frames}f ({c_dur}s @ {CLIP_FPS}fps, {frame_w}x{frame_h} {eff_ar})\n"
+        f"AESTHETICS (`aesthetics.md`):\n{eff_aesthetics}{continuity_section}\n\n"
+        f"CLIP SPECIFICATION ({'CHAINED CONTINUATION' if is_chained else 'INDEPENDENT SINGLE'} CLIP #{c_idx}):\n"
+        f"- Frame & Visible Duration: {c_frames}f preset ({c_dur:.2f}s visible @ {CLIP_FPS}fps, {frame_w}x{frame_h} {eff_ar}; "
+        f"any `[Shot N] At MM:SS.mmm` cut MUST be strictly <= {max_cut_sec:.2f}s)\n"
+        f"{chain_spec_line}"
         f"{cam_line}\n"
         f"{music_rule}\n\n"
         f"{dialogue_instructions}\n\n"
-        "ATTACHED VISUAL REFERENCES (EXACT SLOT ORDER — USE EVERY TAG `<Subject 1..K>`):\n"
+        f"{slot_header_note}\n"
         + "\n".join(ref_lines)
         + (f"\n\n{voice_slot_block}" if voice_slot_block else "")
         + f"\n\nSITUATION FOR THIS CLIP:\n{situation_text or raw_prompt_text}\n\n"
@@ -4202,6 +4590,8 @@ def compile_single_custom_clip(
         visual_style=eff_visual_style,
         prune_unused_voices=False,
         verbatim=False,
+        chain_from_previous=is_chained,
+        visible_duration_sec=c_dur,
     )
 
     clip_dict = {
@@ -4213,6 +4603,8 @@ def compile_single_custom_clip(
         "duration_sec": c_dur,
         "num_frames": c_frames,
         "fps": CLIP_FPS,
+        "chain_from_previous": is_chained,
+        "continuation": c_continuation,
         "seed": c_seed,
         "prompt": hydrated_prompt,
         "dialogue_mode": "dialogue_allowed" if active_voices else eff_dialogue,

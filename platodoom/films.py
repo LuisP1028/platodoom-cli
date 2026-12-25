@@ -5043,6 +5043,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   .toggle-pill.on-crimson {{ border-color: rgba(239, 68, 68, 0.55); background: rgba(220, 38, 38, 0.14); color: #fecaca; }}
   .toggle-pill.on-violet {{ border-color: rgba(167, 139, 250, 0.55); background: rgba(139, 92, 246, 0.16); color: #ede9fe; }}
   .toggle-pill.on-violet input {{ accent-color: #a78bfa; }}
+  .toggle-pill.on-cyan {{ border-color: rgba(56, 189, 248, 0.58); background: rgba(14, 116, 144, 0.22); color: #bae6fd; }}
+  .toggle-pill.on-cyan input {{ accent-color: #38bdf8; }}
   .toggle-pill.locked {{ cursor: default; opacity: 0.92; }}
   .clip-dialogue-toggle {{ padding: 3px 8px; font-size: 11px; }}
 
@@ -5408,6 +5410,12 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   .cc-ref-chip:disabled {{ opacity: 0.42; cursor: not-allowed; }}
   .cc-ref-chip img {{ width: 22px; height: 22px; border-radius: 4px; object-fit: cover; background: #000; }}
   .cc-controls-row {{ display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }}
+  .cc-role-select {{ background: var(--bg-panel); color: #fde68a; border: 1px solid rgba(245, 158, 11, 0.45); border-radius: 6px; font-family: var(--mono); font-size: 9.5px; padding: 1px 4px; cursor: pointer; }}
+  .cc-role-fixed {{ padding: 1px 5px; border-radius: 5px; background: rgba(148, 163, 184, 0.14); border: 1px solid rgba(148, 163, 184, 0.35); color: var(--text-muted); font-family: var(--mono); font-size: 9px; }}
+  .cc-kf-time-wrap {{ display: inline-flex; align-items: center; gap: 2px; font-family: var(--mono); font-size: 9.5px; color: #fde68a; }}
+  .cc-kf-time-input {{ width: 46px; background: var(--bg-panel); color: #fef3c7; border: 1px solid rgba(245, 158, 11, 0.5); border-radius: 5px; font-family: var(--mono); font-size: 9.5px; padding: 1px 4px; text-align: center; }}
+  .cc-chain-note {{ font-size: 10.5px; color: #fbbf24; font-family: var(--mono); display: none; }}
+  .clip-chain-pill {{ display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 999px; background: rgba(56, 189, 248, 0.16); border: 1px solid rgba(56, 189, 248, 0.55); color: #7dd3fc; font-family: var(--mono); font-size: 9.5px; font-weight: 700; letter-spacing: 0.04em; }}
   .cc-colab-warn {{
     margin: 0 14px 10px; padding: 9px 12px; border-radius: 7px;
     background: var(--amber-soft); border: 1px solid rgba(245, 158, 11, 0.45);
@@ -6304,18 +6312,21 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
                 <div class="cc-controls-row">
                   <div class="ctrl-group">
-                    <label for="ccFramesSelect" class="ctrl-label" style="margin:0;">Frames</label>
-                    <select id="ccFramesSelect" class="backend-select" aria-label="Custom Clip Frames">
-                      <option value="56">56f (2.33s)</option>
-                      <option value="73">73f (3.04s)</option>
-                      <option value="90">90f (3.75s)</option>
-                      <option value="107">107f (4.46s)</option>
-                      <option value="124" selected>124f (5.00s)</option>
+                    <label for="ccFramesSelect" class="ctrl-label" style="margin:0;">Length</label>
+                    <select id="ccFramesSelect" class="backend-select" aria-label="Custom Clip Length">
+                      <option value="124" selected>5s (124f)</option>
+                      <option value="243">10s (243f)</option>
+                      <option value="362">15s (362f)</option>
                     </select>
                     <label for="ccCameraStyleSelect" class="ctrl-label" style="margin:0;">Camera</label>
                     <select id="ccCameraStyleSelect" class="backend-select" aria-label="Custom Clip Camera Style">
                       <option value="" selected>Auto</option>
                     </select>
+                    <label id="ccChainLabel" class="toggle-pill" for="ccChainCheck" style="display:none;" title="Continue seamlessly from the previous clip's 22-frame latent tail (max 60s / 1,440f continuous chain run)">
+                      <input id="ccChainCheck" type="checkbox">
+                      <span id="ccChainLabelText">Chain from previous clip</span>
+                    </label>
+                    <span id="ccChainLimitNote" class="cc-chain-note" role="status"></span>
                     <label class="toggle-pill" for="ccVerbatimCheck" title="Skip LLM compilation and wrap your exact situation into the 6-section Ref2VA envelope">
                       <input id="ccVerbatimCheck" type="checkbox">
                       <span>Verbatim (Skip LLM)</span>
@@ -8672,18 +8683,21 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   function resolveEffectiveVisualRetentionJS(ref, effStyle) {{
     const r = ref || {{}};
     const kind = inferRefKindJS(r);
+    const role = String(r.frame_role || "reference").trim().toLowerCase() || "reference";
+    const isPinnedKf = role === "start_frame" || role === "middle_frame" || role === "end_frame";
     const mode = normalizeVisualRetentionModeJS(r.retention_mode);
     const vs = effStyle || {{ is_stylized: false }};
     const isStylized = Boolean(vs && vs.is_stylized);
     const prov = resolveEffectiveClipProvenanceJS(r, vs);
     let autoMarker = "fully_preserved";
-    if (kind === "style") autoMarker = "attribute_transfer";
+    if (isPinnedKf) autoMarker = "fully_preserved";
+    else if (kind === "style") autoMarker = "attribute_transfer";
     else if (isStylized) autoMarker = prov.keep_as_is ? "fully_preserved" : "partially_preserved";
     else if (kind === "set") autoMarker = "partially_preserved";
     const isManual = mode !== "auto";
     const lockedMarker = isManual ? mode : autoMarker;
     let physicsAdvisory = "";
-    if (isManual && lockedMarker === "fully_preserved") {{
+    if (isManual && lockedMarker === "fully_preserved" && !isPinnedKf) {{
       if (kind === "style") {{
         physicsAdvisory = "Physics advisory: forcing fully_preserved on a Style Reference encourages MiniMax-H3 to copy its literal cast and layout, not just its rendering style. Consider Auto (attribute_transfer).";
       }} else if (isStylized && prov.effective_provenance !== "stylized") {{
@@ -8703,9 +8717,28 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }};
   }}
 
-  function buildDefaultRetentionExplanationJS(kind, marker, provInfo, isStylized) {{
+  function buildDefaultRetentionExplanationJS(kind, marker, provInfo, isStylized, frameRole = "reference") {{
     const k = String(kind || "person").toLowerCase();
     const m = String(marker || "fully_preserved").toLowerCase();
+    const role = String(frameRole || "reference").trim().toLowerCase() || "reference";
+    if (role === "start_frame") {{
+      if (m === "fully_preserved") return "matches the opening framing, lighting, and initial subject posture directly as the first frame.";
+      if (m === "partially_preserved") return "anchors the opening composition and subject stance while adapting subtle details smoothly into the motion.";
+      if (m === "attribute_transfer") return "transfers the opening lighting, color palette, and tonal cues into the start of the shot.";
+      return "serves as loose opening compositional and atmospheric inspiration for the start of the shot.";
+    }}
+    if (role === "middle_frame") {{
+      if (m === "fully_preserved") return "anchors the mid-clip spatial layout, subject posture, and framing cleanly at the target keyframe timestamp.";
+      if (m === "partially_preserved") return "guides the mid-clip spatial layout and posture while allowing motion transitions to adapt naturally.";
+      if (m === "attribute_transfer") return "transfers mid-clip lighting, palette, and tonal styling at the keyframe beat.";
+      return "serves as loose mid-clip compositional and mood inspiration for the keyframe beat.";
+    }}
+    if (role === "end_frame") {{
+      if (m === "fully_preserved") return "resolves the concluding framing, environment, and final posture cleanly onto the final frame.";
+      if (m === "partially_preserved") return "guides the concluding composition and destination framing while adapting fine details cleanly.";
+      if (m === "attribute_transfer") return "transfers concluding lighting, palette, and atmospheric cues as the shot resolves.";
+      return "serves as loose concluding compositional and mood inspiration for the end of the shot.";
+    }}
     const prov = (provInfo && provInfo.effective_provenance) || "raw_photo";
     const assetWord = (k === "weapon" || k === "prop" || k === "vehicle") ? k : "object";
     if (m === "fully_preserved") {{
@@ -8845,25 +8878,34 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       return {{ updated: false, flatPrompt: true }};
     }}
     const effStyle = getActiveEpisodeVisualStyleJS();
+    const layout = kcComputeVisualSlotLayout(clip.references || []);
+    const role = kcNormalizeFrameRole(ref && ref.frame_role);
+    const isPinnedKf = role !== "reference";
+    const subjSlot = isPinnedKf ? null : (layout.picToSubject.get(slotNum) || slotNum);
+    const labelToken = isPinnedKf ? `<Picture ${{slotNum}}>` : `<Subject ${{subjSlot}}>`;
     const info = resolveEffectiveVisualRetentionJS(ref, effStyle);
-    const expl = buildDefaultRetentionExplanationJS(info.kind, info.locked_marker, info.prov_info, info.is_stylized);
-    const subRe = new RegExp(`<Subject\\\\s+${{slotNum}}>`, "i");
+    const expl = buildDefaultRetentionExplanationJS(info.kind, info.locked_marker, info.prov_info, info.is_stylized, role);
+    const headRe = isPinnedKf
+      ? new RegExp(`^<Picture\\\\s+${{slotNum}}>`, "i")
+      : new RegExp(`<Subject\\\\s+${{subjSlot}}>`, "i");
     const retLines = String(sections.retention_analysis || "").split(/\\r?\\n/).filter((ln) => ln.trim().length > 0);
+    const defaultRoleScope = role === "start_frame"
+      ? "[Shot 1] first frame"
+      : (role === "middle_frame" ? "[Shot 1] keyframe" : (role === "end_frame" ? "[Shot 1] last frame" : deriveShotScopeListJS(sections.detailed_description)));
     let replaced = false;
     const nextRetLines = retLines.map((ln) => {{
       if (replaced) return ln;
-      const headSeg = ln.split(":", 1)[0] || ln;
-      if (subRe.test(headSeg)) {{
+      const headSeg = (ln.split(":", 1)[0] || ln).trim();
+      if (headRe.test(headSeg)) {{
         replaced = true;
         const parsed = parseRetentionAnalysisLineJS(ln);
-        const scopeStr = parsed.scopeStr || deriveShotScopeListJS(sections.detailed_description);
-        return `<Subject ${{slotNum}}> (${{scopeStr}}): ${{info.locked_marker}} - ${{expl}}`;
+        const scopeStr = parsed.scopeStr || defaultRoleScope;
+        return `${{labelToken}} (${{scopeStr}}): ${{info.locked_marker}} - ${{expl}}`;
       }}
       return ln;
     }});
     if (!replaced) {{
-      const fallbackScope = deriveShotScopeListJS(sections.detailed_description);
-      const newLine = `<Subject ${{slotNum}}> (${{fallbackScope}}): ${{info.locked_marker}} - ${{expl}}`;
+      const newLine = `${{labelToken}} (${{defaultRoleScope}}): ${{info.locked_marker}} - ${{expl}}`;
       const firstAudioIdx = nextRetLines.findIndex((ln) => /^<Audio\\s+\\d+>/i.test(ln.trim()));
       if (firstAudioIdx >= 0) nextRetLines.splice(firstAudioIdx, 0, newLine);
       else nextRetLines.push(newLine);
@@ -8924,10 +8966,179 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     {{ frames: 124, sec: 5.00, label: "124f (5.00s)", ext: true }},
   ];
 
+  const KC_CUSTOM_FRAME_PRESETS = [
+    {{ frames: 124, sec: 5.00, label: "5s (124f)", ext: true }},
+    {{ frames: 243, sec: 10.12, label: "10s (243f)", ext: true }},
+    {{ frames: 362, sec: 15.08, label: "15s (362f)", ext: true }},
+  ];
+
+  const KC_CHAIN_CONTINUATION = {{
+    124: {{ overlap_frames: 22, extension_frames: 119, window_frames: 141 }},
+    243: {{ overlap_frames: 22, extension_frames: 238, window_frames: 260 }},
+    362: {{ overlap_frames: 22, extension_frames: 340, window_frames: 362 }},
+  }};
+
+  const KC_MAX_CHAIN_RUN_FRAMES = 1440;
+
+  const KC_FRAME_ROLES = [
+    {{ id: "reference", label: "Reference" }},
+    {{ id: "start_frame", label: "Start Frame" }},
+    {{ id: "middle_frame", label: "Middle Frame" }},
+    {{ id: "end_frame", label: "End Frame" }},
+  ];
+
   function kcDurationForFrames(frames) {{
     const f = Number(frames || 124);
     if (f === 124) return 5.0;
     return Number((f / 24.0).toFixed(2));
+  }}
+
+  function kcNormalizeFrameRole(rawRole) {{
+    const s = String(rawRole || "reference").trim().toLowerCase();
+    if (s === "start_frame" || s === "middle_frame" || s === "end_frame") return s;
+    return "reference";
+  }}
+
+  function kcResolveContinuation(frames, chained) {{
+    if (!chained) return null;
+    const f = Number(frames || 124);
+    const preset = KC_CHAIN_CONTINUATION[f] || KC_CHAIN_CONTINUATION[124];
+    return {{
+      overlap_frames: preset.overlap_frames,
+      extension_frames: preset.extension_frames,
+      window_frames: preset.window_frames,
+    }};
+  }}
+
+  function kcVisibleFramesForClip(frames, chained) {{
+    if (chained) {{
+      const cont = kcResolveContinuation(frames, true);
+      return cont ? cont.extension_frames : Number(frames || 124);
+    }}
+    return Number(frames || 124);
+  }}
+
+  function kcVisibleDurationForClip(frames, chained) {{
+    return kcDurationForFrames(kcVisibleFramesForClip(frames, chained));
+  }}
+
+  function kcDefaultMiddleSec(frames, chained) {{
+    const f = Number(frames || 124);
+    if (!chained) {{
+      if (f === 124) return 2.5;
+      if (f === 243) return 5.0;
+      if (f === 362) return 7.5;
+    }} else {{
+      if (f === 124) return 2.5;
+      if (f === 243) return 5.0;
+      if (f === 362) return 7.0;
+    }}
+    const vis = kcVisibleDurationForClip(f, chained);
+    const mid = Math.round((vis / 2.0) * 2.0) / 2.0;
+    return Number(Math.max(0.5, Math.min(vis - 0.5, mid)).toFixed(1));
+  }}
+
+  function kcComputeVisualSlotLayout(refs) {{
+    const entries = [];
+    const picToSubject = new Map();
+    const subjectToPic = new Map();
+    const keyframeSlotsSet = new Set();
+    let subjOrd = 0;
+    (refs || []).forEach((r, idx) => {{
+      if (!r || typeof r !== "object") return;
+      const picSlot = entries.length + 1;
+      const role = kcNormalizeFrameRole(r.frame_role);
+      const kind = inferRefKindJS(r);
+      let subjSlot = null;
+      if (role === "reference") {{
+        subjOrd += 1;
+        subjSlot = subjOrd;
+        picToSubject.set(picSlot, subjOrd);
+        subjectToPic.set(subjOrd, picSlot);
+      }} else {{
+        keyframeSlotsSet.add(picSlot);
+      }}
+      entries.push({{ pictureSlot: picSlot, subjectSlot: subjSlot, role, kind, ref: r }});
+    }});
+    return {{
+      entries,
+      picCount: entries.length,
+      subjectCount: subjOrd,
+      picToSubject,
+      subjectToPic,
+      keyframeSlotsSet,
+    }};
+  }}
+
+  function kcExpectedSummaryTaskTags(clip) {{
+    const refs = Array.isArray(clip && clip.references) ? clip.references : [];
+    const vrefs = Array.isArray(clip && clip.voice_references) ? clip.voice_references : [];
+    const chained = Boolean(clip && clip.chain_from_previous);
+    const layout = kcComputeVisualSlotLayout(refs);
+    const hasNormal = layout.subjectCount > 0;
+    const hasKf = layout.keyframeSlotsSet.size > 0;
+    const hasVoices = vrefs.length > 0;
+    const tags = [];
+    if (chained) tags.push("video continuation");
+    if (hasNormal || (!chained && !hasKf)) tags.push("reference generation");
+    if (hasKf) tags.push("keyframe completion");
+    if (hasVoices) tags.push("audio reference");
+    return tags;
+  }}
+
+  function kcComputeTrailingChainFrames(clips) {{
+    const arr = Array.isArray(clips) ? clips : [];
+    if (!arr.length) return 0;
+    let startIdx = arr.length - 1;
+    while (startIdx > 0 && Boolean(arr[startIdx] && arr[startIdx].chain_from_previous)) {{
+      startIdx -= 1;
+    }}
+    let total = 0;
+    for (let i = startIdx; i < arr.length; i++) {{
+      const c = arr[i];
+      const chained = i > startIdx && Boolean(c && c.chain_from_previous);
+      total += kcVisibleFramesForClip(Number((c && c.num_frames) || 124), chained);
+    }}
+    return total;
+  }}
+
+  function kcComputeChainRunFramesIfEnabled(clips, clipArrIdx) {{
+    const arr = Array.isArray(clips) ? clips : [];
+    if (clipArrIdx <= 0 || clipArrIdx >= arr.length) return 0;
+    // Walk back to start of preceding chain run
+    let startIdx = clipArrIdx - 1;
+    while (startIdx > 0 && Boolean(arr[startIdx] && arr[startIdx].chain_from_previous)) {{
+      startIdx -= 1;
+    }}
+    // Walk forward through any downstream clips already chained to clipArrIdx
+    let endIdx = clipArrIdx;
+    while (endIdx + 1 < arr.length && Boolean(arr[endIdx + 1] && arr[endIdx + 1].chain_from_previous)) {{
+      endIdx += 1;
+    }}
+    let total = 0;
+    for (let i = startIdx; i <= endIdx; i++) {{
+      const c = arr[i];
+      const chained = i > startIdx;
+      total += kcVisibleFramesForClip(Number((c && c.num_frames) || 124), chained);
+    }}
+    return total;
+  }}
+
+  function kcClampMiddleFramesForClip(refs, frames, chained) {{
+    const vis = kcVisibleDurationForClip(frames, chained);
+    const maxMid = Number(Math.max(0.5, vis - 0.5).toFixed(1));
+    const defMid = kcDefaultMiddleSec(frames, chained);
+    (refs || []).forEach((r) => {{
+      if (!r || kcNormalizeFrameRole(r.frame_role) !== "middle_frame") return;
+      if (!r._middleTimeTouched || r.keyframe_time_sec === null || r.keyframe_time_sec === undefined || r.keyframe_time_sec === "") {{
+        r.keyframe_time_sec = defMid;
+      }} else {{
+        const num = Number(r.keyframe_time_sec);
+        r.keyframe_time_sec = Number.isFinite(num)
+          ? Number(Math.max(0.5, Math.min(maxMid, num)).toFixed(1))
+          : defMid;
+      }}
+    }});
   }}
 
   const VOICE_LANGUAGES = [
@@ -9016,6 +9227,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       pickerTab: "people",
       frames: 124,
       cameraStyleId: "",
+      chainFromPrevious: false,
       verbatim: false,
       dialogueMode: "non_verbal_only",
       dialogueTouched: false,
@@ -9393,15 +9605,14 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }}
     for (const clip of kcState.draft.clips) {{
       if (!clip || typeof clip.prompt !== "string") continue;
-      const hasVoice = Array.isArray(clip.voice_references) && clip.voice_references.length > 0;
-      const refPrefix = hasVoice ? "[reference generation + audio reference]" : "[reference generation]";
+      const refPrefix = `[${{kcExpectedSummaryTaskTags(clip).join(" + ")}}]`;
       if (!p.loraOn) {{
         clip.prompt = clip.prompt.replace(/\\br34l1sm\\b[\\.,:]*[ \\t]*/gi, "").trim();
       }} else if (!/\\br34l1sm\\b/i.test(clip.prompt)) {{
         const sections = parseRef2vaSections(clip.prompt);
         if (sections && typeof sections.summary === "string") {{
           let sumBody = sections.summary.trim();
-          const bracketMatch = sumBody.match(/^(\\[reference generation[^\\]]*\\])\\s*(.*)$/is);
+          const bracketMatch = sumBody.match(/^(\\[[^\\]]*\\])\\s*(.*)$/is);
           if (bracketMatch) {{
             sumBody = `${{bracketMatch[1]}} r34l1sm ${{bracketMatch[2]}}`.trim();
           }} else {{
@@ -9515,29 +9726,157 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
     const strip = $("ccSelectedSlotsStrip");
     const effStyle = getActiveEpisodeVisualStyleJS();
+    const existingDraftClips = (kcState.draft && Array.isArray(kcState.draft.clips)) ? kcState.draft.clips : [];
+    const isFirstClip = existingDraftClips.length === 0;
+    const trailingChainFrames = kcComputeTrailingChainFrames(existingDraftClips);
+    const nextChainCont = kcResolveContinuation(cc.frames || 124, true);
+    const nextExtFrames = nextChainCont ? nextChainCont.extension_frames : 119;
+    const chainWouldExceedCap = !isFirstClip && (trailingChainFrames + nextExtFrames > KC_MAX_CHAIN_RUN_FRAMES);
+    if (isFirstClip || chainWouldExceedCap) {{
+      cc.chainFromPrevious = false;
+    }}
+    const chainLbl = $("ccChainLabel");
+    const chainCb = $("ccChainCheck");
+    const chainNote = $("ccChainLimitNote");
+    if (chainLbl && chainCb) {{
+      if (isFirstClip) {{
+        chainLbl.style.display = "none";
+        chainCb.checked = false;
+        chainCb.disabled = true;
+      }} else {{
+        chainLbl.style.display = "inline-flex";
+        chainCb.disabled = chainWouldExceedCap;
+        chainCb.checked = Boolean(cc.chainFromPrevious) && !chainWouldExceedCap;
+        chainLbl.classList.toggle("on-cyan", Boolean(cc.chainFromPrevious) && !chainWouldExceedCap);
+        chainLbl.classList.toggle("locked", chainWouldExceedCap);
+      }}
+    }}
+    if (chainNote) {{
+      if (chainWouldExceedCap) {{
+        chainNote.textContent = "Chain limit 60s reached — leave OFF for a fresh cut";
+        chainNote.style.display = "inline";
+      }} else {{
+        chainNote.textContent = "";
+        chainNote.style.display = "none";
+      }}
+    }}
+    const ccVisDur = kcVisibleDurationForClip(cc.frames || 124, Boolean(cc.chainFromPrevious));
+    const ccMaxMidSec = Number(Math.max(0.5, ccVisDur - 0.5).toFixed(1));
+    const ccLayout = kcComputeVisualSlotLayout(cc.visualRefs);
+
     if (strip) {{
       strip.textContent = "";
       if (!cc.visualRefs.length && !cc.voiceRefs.length) {{
         const hint = document.createElement("span");
         hint.style.cssText = "font-size:11px;color:var(--text-muted);";
-        hint.textContent = "Click GCS references below to assign <Subject 1..K> (1–9 visuals, including Style Refs) and optional <Voice 1..3> for this clip.";
+        hint.textContent = "Click GCS references below to assign <Picture 1..K> (Reference / Start / Middle / End, 1–9 visuals) and optional <Voice 1..3> for this clip.";
         strip.appendChild(hint);
       }} else {{
-        cc.visualRefs.forEach((vr, idx) => {{
-          const kind = String(vr.kind || "person").toLowerCase();
+        ccLayout.entries.forEach((entry, idx) => {{
+          const vr = entry.ref;
+          const kind = entry.kind;
+          const role = entry.role;
           const pill = document.createElement("span");
           pill.className = `ref-pill ${{kind}}`;
           const st = document.createElement("strong");
-          st.textContent = `<Subject ${{idx + 1}}>`;
+          const roleTag = role === "start_frame" ? "START" : (role === "middle_frame" ? "MID" : (role === "end_frame" ? "END" : `<Subject ${{entry.subjectSlot}}>`));
+          st.textContent = `<Picture ${{entry.pictureSlot}}> ${{roleTag}}`;
           pill.appendChild(st);
           pill.appendChild(document.createTextNode(` ${{vr.name || vr.label || ""}}`));
           if (kind === "style") {{
             const attrBadge = document.createElement("span");
             attrBadge.className = "attr-fixed-badge";
             attrBadge.textContent = "STYLE";
-            attrBadge.title = "Style Reference (defaults to attribute_transfer). Use the retention selector to override if desired.";
+            attrBadge.title = "Style Reference (locked to Reference role; defaults to attribute_transfer).";
             pill.appendChild(attrBadge);
-          }} else if (effStyle.is_stylized && (kind === "person" || kind === "prop" || kind === "weapon" || kind === "vehicle" || kind === "set")) {{
+            const roleFixed = document.createElement("span");
+            roleFixed.className = "cc-role-fixed";
+            roleFixed.textContent = "Reference";
+            roleFixed.title = "Style references remain Reference only.";
+            pill.appendChild(roleFixed);
+          }} else {{
+            const roleSel = document.createElement("select");
+            roleSel.className = "cc-role-select";
+            roleSel.setAttribute("aria-label", `Bridging role for <Picture ${{entry.pictureSlot}}>`);
+            KC_FRAME_ROLES.forEach((opt) => {{
+              const o = document.createElement("option");
+              o.value = opt.id;
+              o.textContent = opt.label;
+              if (opt.id === role) o.selected = true;
+              if (opt.id === "start_frame" && Boolean(cc.chainFromPrevious)) {{
+                o.disabled = true;
+                o.title = "Start Frame cannot be combined with Chain from previous clip";
+              }}
+              roleSel.appendChild(o);
+            }});
+            roleSel.addEventListener("change", () => {{
+              const nextRole = kcNormalizeFrameRole(roleSel.value);
+              if (nextRole === "start_frame" && Boolean(cc.chainFromPrevious)) {{
+                renderCustomClipComposer();
+                return;
+              }}
+              if (nextRole !== "reference") {{
+                cc.visualRefs.forEach((other, j) => {{
+                  if (j !== idx && kcNormalizeFrameRole(other.frame_role) === nextRole) {{
+                    other.frame_role = "reference";
+                    other.keyframe_time_sec = null;
+                    other._middleTimeTouched = false;
+                  }}
+                }});
+              }}
+              vr.frame_role = nextRole;
+              if (nextRole === "middle_frame") {{
+                vr.keyframe_time_sec = kcDefaultMiddleSec(cc.frames || 124, Boolean(cc.chainFromPrevious));
+                vr._middleTimeTouched = false;
+              }} else {{
+                vr.keyframe_time_sec = null;
+                vr._middleTimeTouched = false;
+              }}
+              renderCustomClipComposer();
+            }});
+            pill.appendChild(roleSel);
+            if (role === "middle_frame") {{
+              const kfWrap = document.createElement("span");
+              kfWrap.className = "cc-kf-time-wrap";
+              const kfInp = document.createElement("input");
+              kfInp.type = "number";
+              kfInp.className = "cc-kf-time-input";
+              kfInp.step = "0.5";
+              kfInp.min = "0.5";
+              kfInp.max = String(ccMaxMidSec);
+              const rawInitMid = (vr.keyframe_time_sec !== null && vr.keyframe_time_sec !== undefined && vr.keyframe_time_sec !== "")
+                ? Number(vr.keyframe_time_sec)
+                : kcDefaultMiddleSec(cc.frames || 124, Boolean(cc.chainFromPrevious));
+              const initMid = Number.isFinite(rawInitMid)
+                ? Number(Math.max(0.5, Math.min(ccMaxMidSec, rawInitMid)).toFixed(1))
+                : kcDefaultMiddleSec(cc.frames || 124, Boolean(cc.chainFromPrevious));
+              vr.keyframe_time_sec = initMid;
+              kfInp.value = initMid.toFixed(1);
+              kfInp.setAttribute("aria-label", `Middle frame timestamp for <Picture ${{entry.pictureSlot}}>`);
+              const _commitComposerKfTime = () => {{
+                if (!kfInp.isConnected) return;
+                const liveVis = kcVisibleDurationForClip(cc.frames || 124, Boolean(cc.chainFromPrevious));
+                const liveMaxMid = Number(Math.max(0.5, liveVis - 0.5).toFixed(1));
+                const parsed = Number(kfInp.value);
+                if (Number.isFinite(parsed)) {{
+                  const clamped = Number(Math.max(0.5, Math.min(liveMaxMid, parsed)).toFixed(1));
+                  vr.keyframe_time_sec = clamped;
+                  vr._middleTimeTouched = true;
+                  kfInp.value = clamped.toFixed(1);
+                }} else {{
+                  const defM = kcDefaultMiddleSec(cc.frames || 124, Boolean(cc.chainFromPrevious));
+                  vr.keyframe_time_sec = defM;
+                  vr._middleTimeTouched = false;
+                  kfInp.value = defM.toFixed(1);
+                }}
+              }};
+              kfInp.addEventListener("change", _commitComposerKfTime);
+              kfWrap.appendChild(kfInp);
+              kfWrap.appendChild(document.createTextNode("s"));
+              pill.appendChild(kfWrap);
+            }}
+          }}
+          if (kind !== "style" && effStyle.is_stylized && (kind === "person" || kind === "prop" || kind === "weapon" || kind === "vehicle" || kind === "set")) {{
             const prov = resolveEffectiveClipProvenanceJS(vr, effStyle);
             const pBtn = document.createElement("button");
             pBtn.type = "button";
@@ -9562,7 +9901,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
               vr.retention_mode = nextMode;
               renderCustomClipComposer();
             }},
-            `Retention mode for <Subject ${{idx + 1}}>`,
+            `Retention mode for <Picture ${{entry.pictureSlot}}>`,
           );
           pill.appendChild(ccRetSel);
           const rm = document.createElement("button");
@@ -9728,6 +10067,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
                   style_label: it.style_label || "",
                   provenance_override: null,
                   retention_mode: "auto",
+                  frame_role: "reference",
+                  keyframe_time_sec: null,
+                  _middleTimeTouched: false,
                   object_path: it.object_path || "",
                   gcs_uri: it.gcs_uri || "",
                   generation: it.generation || "",
@@ -9781,11 +10123,34 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
   function reindexKcDraftClips() {{
     if (!kcState.draft || !Array.isArray(kcState.draft.clips)) return;
+    let curChainRunFrames = 0;
     kcState.draft.clips.forEach((clip, idx) => {{
       clip.clip_index = idx + 1;
       clip.clip_id = `clip_${{String(idx + 1).padStart(2, "0")}}`;
+      const nf = Number(clip.num_frames || 124);
+      const wantChain = Boolean(clip.chain_from_previous);
+      if (idx === 0 || !wantChain) {{
+        clip.chain_from_previous = false;
+        clip.continuation = null;
+        clip.duration_sec = kcDurationForFrames(nf);
+        curChainRunFrames = nf;
+      }} else {{
+        const cont = kcResolveContinuation(nf, true);
+        if (curChainRunFrames + cont.extension_frames > KC_MAX_CHAIN_RUN_FRAMES) {{
+          clip.chain_from_previous = false;
+          clip.continuation = null;
+          clip.duration_sec = kcDurationForFrames(nf);
+          curChainRunFrames = nf;
+        }} else {{
+          clip.chain_from_previous = true;
+          clip.continuation = cont;
+          clip.duration_sec = kcVisibleDurationForClip(nf, true);
+          curChainRunFrames += cont.extension_frames;
+        }}
+      }}
     }});
     kcState.draft.clip_count = kcState.draft.clips.length;
+    kcState.draft.zero_cross_clip_carryover = !kcState.draft.clips.some((c) => Boolean(c.chain_from_previous));
     if ($("kcModePill") && kcState.builderMode === "custom") {{
       $("kcModePill").textContent = `Custom Clip Builder · ${{kcState.draft.clips.length}}/24 Clips`;
     }}
@@ -9801,6 +10166,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     arr[target] = tmp;
     reindexKcDraftClips();
     renderKcDraft();
+    if (kcState.builderMode === "custom") renderCustomClipComposer();
   }}
 
   function syncKcDraftAssetsAndMusic() {{
@@ -9906,15 +10272,27 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       const effStylePayload = getEpisodeVisualStyleInputJS();
       const curProf = KC_PROFILES[kcState.profileId] || KC_PROFILES.realism_30step;
       const clipDialogueMode = getCustomClipEffectiveDialogueMode();
+      const isChainedNext = Boolean(cc.chainFromPrevious) && existingClips.length > 0;
+      const cleanVisualPayload = (cc.visualRefs || []).map((r) => {{
+        const c = Object.assign({{}}, r);
+        const role = kcNormalizeFrameRole(c.frame_role);
+        c.frame_role = role;
+        c.keyframe_time_sec = role === "middle_frame" ? Number(c.keyframe_time_sec) : null;
+        delete c._middleTimeTouched;
+        return c;
+      }});
       const res = await apiFetch(chApi("/clips/compile"), {{
         method: "POST",
         headers: {{ "Content-Type": "application/json" }},
         body: JSON.stringify({{
-          visual_references: cc.visualRefs,
+          visual_references: cleanVisualPayload,
           voice_references: cc.voiceRefs,
           situation: sitText,
           verbatim: Boolean(cc.verbatim),
           num_frames: Number(cc.frames || 124),
+          chain_from_previous: isChainedNext,
+          previous_clip: isChainedNext ? existingClips[existingClips.length - 1] : null,
+          chain_run_prior_frames: isChainedNext ? kcComputeTrailingChainFrames(existingClips) : 0,
           camera_style_id: cc.cameraStyleId || null,
           aspect_ratio: normalizeAspectRatioJS(kcState.aspectRatio),
           visual_style: effStylePayload,
@@ -10004,9 +10382,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       syncKcDraftAssetsAndMusic();
       syncKcDraftDialogueMode();
       syncKcDraftMetadata();
-      // Reset single-clip composer cleanly — ZERO cross-clip carry-over!
+      // Reset single-clip composer cleanly — ZERO cross-clip carry-over (including Chain toggle reset OFF)!
       cc.visualRefs = [];
       cc.voiceRefs = [];
+      cc.chainFromPrevious = false;
       cc.dialogueMode = kcState.dialogueMode || "non_verbal_only";
       cc.dialogueTouched = false;
       if ($("ccSituationInput")) $("ccSituationInput").value = "";
@@ -12284,7 +12663,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const promptText = String((clip && clip.prompt) || "");
     const refs = Array.isArray(clip && clip.references) ? clip.references : [];
     const vrefs = Array.isArray(clip && clip.voice_references) ? clip.voice_references : [];
-    const K = refs.length;
+    const layout = kcComputeVisualSlotLayout(refs);
+    const K = layout.picCount;
+    const S = layout.subjectCount;
     const M = vrefs.length;
     const isStructured = /^subject_definitions:/i.test(promptText.trim());
     const sections = isStructured ? parseRef2vaSections(promptText) : null;
@@ -12298,12 +12679,12 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         if (!Number.isFinite(idx) || idx < 1 || idx > maxN) outOfRange++;
       }}
     }};
-    checkRange(/<Picture\\s+(\\d+)>/g, K);
-    checkRange(/<Subject\\s+(\\d+)>/g, K);
+    checkRange(/<Picture\\s+(\\d+)>/gi, K);
+    checkRange(/<Subject\\s+(\\d+)>/gi, S);
 
     let audioOutOfRange = 0;
     let am;
-    const audioRe = /<Audio\\s+(\\d+)>/g;
+    const audioRe = /<Audio\\s+(\\d+)>/gi;
     while ((am = audioRe.exec(promptText)) !== null) {{
       const idx = parseInt(am[1], 10);
       if (!Number.isFinite(idx) || idx < 1 || idx > M) audioOutOfRange++;
@@ -12311,13 +12692,27 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
     let ghostCount = 0;
     const sdText = sections ? sections.subject_definitions : promptText;
+    const sdLines = String(sdText || "").split(/\\r?\\n/).map((ln) => ln.trim()).filter(Boolean);
     const sumText = sections ? sections.summary : promptText;
     const retText = sections ? sections.retention_analysis : promptText;
     const bodyText = sections ? `${{sections.summary}}\\n${{sections.detailed_description}}` : promptText;
-    for (let slot = 1; slot <= K; slot++) {{
-      const boundInDefs = sdText.includes(`<Picture ${{slot}}>`) && (!sections || sdText.includes(`<Subject ${{slot}}>`));
-      const citedInBody = bodyText.includes(`<Subject ${{slot}}>`) || bodyText.includes(`<Picture ${{slot}}>`);
-      if (!boundInDefs || !citedInBody) ghostCount++;
+    for (const entry of layout.entries) {{
+      const pk = entry.pictureSlot;
+      const ss = entry.subjectSlot;
+      if (ss === null) {{
+        const leadPicRe = new RegExp(`^<Picture\\\\s+${{pk}}>`, "i");
+        const boundInDefs = !sections || sdLines.some((ln) => leadPicRe.test(ln));
+        const citedInBody = new RegExp(`<Picture\\\\s+${{pk}}>`, "i").test(bodyText);
+        if (!boundInDefs || !citedInBody) ghostCount++;
+      }} else {{
+        const subRe = new RegExp(`<Subject\\\\s+${{ss}}>`, "i");
+        const picRe = new RegExp(`<Picture\\\\s+${{pk}}>`, "i");
+        const boundInDefs = !sections
+          ? (subRe.test(sdText) || picRe.test(sdText))
+          : sdLines.some((ln) => subRe.test(ln) && picRe.test(ln));
+        const citedInBody = subRe.test(bodyText) || picRe.test(bodyText);
+        if (!boundInDefs || !citedInBody) ghostCount++;
+      }}
     }}
 
     let audioGhostCount = 0;
@@ -12329,6 +12724,23 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       if (!inDefs || !inRet || !inBody) audioGhostCount++;
     }}
 
+    const expectedTags = kcExpectedSummaryTaskTags(clip);
+    let summaryPrefixError = "";
+    if (sections) {{
+      const bm = String(sumText || "").match(/^\\s*\\[([^\\]]+)\\]/);
+      if (bm) {{
+        const foundTags = bm[1].split("+").map((t) => t.trim().toLowerCase().replace(/\\s+/g, " ")).filter(Boolean);
+        const uniq = new Set(foundTags);
+        const expSet = new Set(expectedTags);
+        const sameSize = uniq.size === foundTags.length && uniq.size === expSet.size;
+        const allMatch = sameSize && Array.from(expSet).every((t) => uniq.has(t));
+        if (!allMatch) {{
+          summaryPrefixError = `Summary bracket must be [${{expectedTags.join(" + ")}}]`;
+        }}
+      }} else if (Boolean(clip && clip.chain_from_previous) || layout.keyframeSlotsSet.size > 0 || M > 0) {{
+        summaryPrefixError = `Summary must start with [${{expectedTags.join(" + ")}}]`;
+      }}
+    }}
     const audioPrefixMissing = M >= 1 && Boolean(sections) && !/audio\\s+reference/i.test(sumText);
     const spuriousAudioPrefix = M === 0 && Boolean(sections) && /\\[[^\\]]*audio\\s+reference[^\\]]*\\]/i.test(sumText);
     const retentionSpeakerError = Boolean(sections) && SPEAKER_ID_RE_JS.test(retText);
@@ -12337,35 +12749,80 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       (M >= 1 && /<Audio\\s+\\d+>[^\\n]*\\bpartially_copy\\b/i.test(retText))
     );
 
+    // Validate [Shot N] At MM:SS.mmm sequential monotonic timecodes strictly < visibleDur - 0.50s
+    const shotTimecodeErrors = [];
+    if (sections && sections.detailed_description) {{
+      const desc = String(sections.detailed_description);
+      const visDur = kcVisibleDurationForClip(Number((clip && clip.num_frames) || 124), Boolean(clip && clip.chain_from_previous));
+      const shotRe = /\\[Shot\\s+(\\d+)\\]/gi;
+      let sm;
+      let pos = 0;
+      let prevShot = 0;
+      let prevTime = null;
+      while ((sm = shotRe.exec(desc)) !== null) {{
+        const sNum = parseInt(sm[1], 10);
+        const tail = desc.slice(sm.index + sm[0].length);
+        if (pos === 0) {{
+          if (sNum !== 1) shotTimecodeErrors.push(`First shot must be [Shot 1], got [Shot ${{sNum}}]`);
+          if (/^\\s+At\\s+\\d/i.test(tail)) shotTimecodeErrors.push("[Shot 1] must not carry an At timestamp");
+          prevShot = sNum;
+        }} else {{
+          if (sNum !== prevShot + 1) shotTimecodeErrors.push(`Expected [Shot ${{prevShot + 1}}], got [Shot ${{sNum}}]`);
+          const tm = tail.match(/^\\s+At\\s+(\\d{{2}}):(\\d{{2}})\\.(\\d{{3}})(?=$|[\\s,.;:!?])/i);
+          if (!tm) {{
+            shotTimecodeErrors.push(`[Shot ${{sNum}}] requires exact 'At MM:SS.mmm'`);
+          }} else {{
+            const mm = parseInt(tm[1], 10);
+            const ss = parseInt(tm[2], 10);
+            const mmm = parseInt(tm[3], 10);
+            const tSec = mm * 60 + ss + (mmm / 1000.0);
+            if (ss >= 60 || tSec <= 0) {{
+              shotTimecodeErrors.push(`[Shot ${{sNum}}] invalid timecode At ${{tm[1]}}:${{tm[2]}}.${{tm[3]}}`);
+            }} else if (prevTime !== null && tSec <= prevTime) {{
+              shotTimecodeErrors.push(`[Shot ${{sNum}}] timestamp must strictly increase`);
+            }} else if (tSec >= visDur || (visDur - tSec) < 0.499) {{
+              shotTimecodeErrors.push(`[Shot ${{sNum}}] timestamp ${{tSec.toFixed(2)}}s exceeds max cut ${{(visDur - 0.5).toFixed(2)}}s`);
+            }}
+            prevTime = tSec;
+          }}
+          prevShot = sNum;
+        }}
+        pos += 1;
+      }}
+    }}
+
     const effStyleGuards = getActiveEpisodeVisualStyleJS();
     const visualRetentionErrors = [];
     if (sections) {{
       const retLinesList = String(retText || "").split(/\\r?\\n/).map((ln) => ln.trim()).filter(Boolean);
-      refs.forEach((r, idx) => {{
-        const slot = Number(r.picture_slot || (idx + 1));
-        const subRe = new RegExp(`<Subject\\\\s+${{slot}}>`, "i");
-        const headMatches = retLinesList.filter((ln) => subRe.test((ln.split(":", 1)[0] || ln)));
-        const matched = headMatches.length ? headMatches : retLinesList.filter((ln) => subRe.test(ln));
+      layout.entries.forEach((entry) => {{
+        const r = entry.ref;
+        const pk = entry.pictureSlot;
+        const ss = entry.subjectSlot;
+        const labelStr = ss === null ? `<Picture ${{pk}}>` : `<Subject ${{ss}}>`;
+        const headRe = ss === null ? new RegExp(`^<Picture\\\\s+${{pk}}>`, "i") : new RegExp(`<Subject\\\\s+${{ss}}>`, "i");
+        const headMatches = retLinesList.filter((ln) => headRe.test((ln.split(":", 1)[0] || ln).trim()));
+        const matched = headMatches.length ? headMatches : (ss === null ? [] : retLinesList.filter((ln) => headRe.test(ln)));
         if (!matched.length) {{
-          visualRetentionErrors.push(`<Subject ${{slot}}> missing from retention_analysis`);
+          visualRetentionErrors.push(`${{labelStr}} missing from retention_analysis`);
           return;
         }}
         const parsed = parseRetentionAnalysisLineJS(matched[0]);
         const mk = parsed.rawMarker;
         if (FORBIDDEN_AUDIO_RETENTION_MARKERS_JS.has(mk)) {{
-          visualRetentionErrors.push(`<Subject ${{slot}}> uses audio-only marker '${{mk}}'`);
+          visualRetentionErrors.push(`${{labelStr}} uses audio-only marker '${{mk}}'`);
           return;
         }}
         if (!VALID_VISUAL_RETENTION_MARKERS_JS.includes(mk)) {{
-          visualRetentionErrors.push(`<Subject ${{slot}}> invalid marker '${{mk || "(missing)"}}'`);
+          visualRetentionErrors.push(`${{labelStr}} invalid marker '${{mk || "(missing)"}}'`);
           return;
         }}
         const retInfo = resolveEffectiveVisualRetentionJS(r, effStyleGuards);
         if (retInfo.is_manual && mk !== retInfo.locked_marker) {{
-          visualRetentionErrors.push(`<Subject ${{slot}}> marker '${{mk}}' ≠ override '${{retInfo.locked_marker}}'`);
+          visualRetentionErrors.push(`${{labelStr}} marker '${{mk}}' ≠ override '${{retInfo.locked_marker}}'`);
         }}
         if (!parsed.hasDashExplanation) {{
-          visualRetentionErrors.push(`<Subject ${{slot}}> missing '- <explanation>'`);
+          visualRetentionErrors.push(`${{labelStr}} missing '- <explanation>'`);
         }}
       }});
     }}
@@ -12379,6 +12836,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const refsValid = K >= 1 && K <= 9 && (K + M) <= 12 && ghostCount === 0 && outOfRange === 0;
     const voicesValid = M <= 3 && (K + M) <= 12 && audioGhostCount === 0 && audioOutOfRange === 0 && !audioPrefixMissing && !audioRetentionError;
     const retentionValid = visualRetentionErrors.length === 0;
+    const timecodesValid = shotTimecodeErrors.length === 0;
     return {{
       headersOk,
       refCount: K,
@@ -12389,6 +12847,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       audioOutOfRange,
       audioPrefixMissing,
       spuriousAudioPrefix,
+      summaryPrefixError,
+      shotTimecodeErrors,
+      timecodesValid,
       retentionSpeakerError,
       audioRetentionError,
       visualRetentionErrors,
@@ -12398,7 +12859,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       dialogueViolation,
       dialogueSyntaxErrors,
       turboViolation,
-      allOk: headersOk && refsValid && voicesValid && retentionValid && !spuriousAudioPrefix && !retentionSpeakerError && !dialogueViolation && dialogueSyntaxErrors.length === 0 && !turboViolation,
+      allOk: headersOk && refsValid && voicesValid && retentionValid && timecodesValid && !summaryPrefixError && !spuriousAudioPrefix && !retentionSpeakerError && !dialogueViolation && dialogueSyntaxErrors.length === 0 && !turboViolation,
     }};
   }}
 
@@ -12433,11 +12894,24 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       guardsEl.appendChild(vChip);
     }}
 
-    if (g.spuriousAudioPrefix) {{
+    if (g.summaryPrefixError) {{
+      const sumChip = document.createElement("span");
+      sumChip.className = "guard-err";
+      sumChip.textContent = g.summaryPrefixError;
+      guardsEl.appendChild(sumChip);
+    }} else if (g.spuriousAudioPrefix) {{
       const spChip = document.createElement("span");
       spChip.className = "guard-err";
       spChip.textContent = "Summary: Remove [+ audio reference] (0 voices)";
       guardsEl.appendChild(spChip);
+    }}
+
+    if (!g.timecodesValid && Array.isArray(g.shotTimecodeErrors) && g.shotTimecodeErrors.length) {{
+      const tcChip = document.createElement("span");
+      tcChip.className = "guard-err";
+      tcChip.textContent = `Shot Timecode: ${{g.shotTimecodeErrors[0]}}`;
+      tcChip.title = g.shotTimecodeErrors.join("\\n");
+      guardsEl.appendChild(tcChip);
     }}
 
     if (g.retentionSpeakerError) {{
@@ -12497,36 +12971,46 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
   function recompactClipReferencesAndPrompt(clip) {{
     if (!clip || !Array.isArray(clip.references)) return;
-    const oldSlotById = new Map();
-    const oldSlotToId = new Map();
-    clip.references.forEach((r, idx) => {{
-      const oldSlot = Number(r.picture_slot || (idx + 1));
-      if (r.drive_file_id) {{
-        oldSlotById.set(r.drive_file_id, oldSlot);
-        oldSlotToId.set(oldSlot, r.drive_file_id);
-      }}
+    const oldLayout = kcComputeVisualSlotLayout(clip.references);
+    const hasKeyframes = oldLayout.keyframeSlotsSet.size > 0;
+    const oldPicByRef = new Map();
+    const oldSubjByRef = new Map();
+    oldLayout.entries.forEach((e) => {{
+      oldPicByRef.set(e.ref, e.pictureSlot);
+      if (e.subjectSlot !== null) oldSubjByRef.set(e.ref, e.subjectSlot);
     }});
-    const rank = (k) => (k === "person" ? 0 : (k === "set" ? 2 : (k === "style" ? 3 : 1)));
-    clip.references.sort((a, b) => rank(a.kind) - rank(b.kind));
-    const newSlotById = new Map();
-    const newSlotByOldSlot = new Map();
-    const oldSlotByNewSlot = new Map();
+    if (!hasKeyframes) {{
+      const rank = (k) => (k === "person" ? 0 : (k === "set" ? 2 : (k === "style" ? 3 : 1)));
+      clip.references.sort((a, b) => rank(a.kind) - rank(b.kind));
+    }}
     clip.references.forEach((r, idx) => {{
-      const newSlot = idx + 1;
-      const prev = r.drive_file_id ? oldSlotById.get(r.drive_file_id) : Number(r.picture_slot || 0);
-      if (r.drive_file_id) {{
-        newSlotById.set(r.drive_file_id, newSlot);
+      r.picture_slot = idx + 1;
+    }});
+    const newLayout = kcComputeVisualSlotLayout(clip.references);
+    const newPicByOldPic = new Map();
+    const oldPicByNewPic = new Map();
+    const newSubjByOldSubj = new Map();
+    const oldSubjByNewSubj = new Map();
+    const newSubjById = new Map();
+    newLayout.entries.forEach((e) => {{
+      const prevPic = oldPicByRef.get(e.ref);
+      const prevSubj = oldSubjByRef.get(e.ref);
+      if (prevPic) {{
+        newPicByOldPic.set(prevPic, e.pictureSlot);
+        oldPicByNewPic.set(e.pictureSlot, prevPic);
       }}
-      if (prev) {{
-        newSlotByOldSlot.set(prev, newSlot);
-        oldSlotByNewSlot.set(newSlot, prev);
+      if (e.subjectSlot !== null) {{
+        if (prevSubj) {{
+          newSubjByOldSubj.set(prevSubj, e.subjectSlot);
+          oldSubjByNewSubj.set(e.subjectSlot, prevSubj);
+        }}
+        if (e.ref.drive_file_id) newSubjById.set(e.ref.drive_file_id, e.subjectSlot);
       }}
-      r.picture_slot = newSlot;
     }});
 
     const vrefs = Array.isArray(clip.voice_references) ? clip.voice_references : [];
-    const personSlotSet = new Set(
-      clip.references.filter((r) => (r.kind || "person") === "person").map((r) => r.picture_slot)
+    const personSubjSet = new Set(
+      newLayout.entries.filter((e) => e.subjectSlot !== null && e.kind === "person").map((e) => e.subjectSlot)
     );
     vrefs.forEach((v, idx) => {{
       v.audio_slot = idx + 1;
@@ -12534,14 +13018,14 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       v.language = v.language || "English";
       if (v.target_role === "subject") {{
         let resolvedSlot = null;
-        if (v.target_subject_id && newSlotById.has(v.target_subject_id)) {{
-          resolvedSlot = newSlotById.get(v.target_subject_id);
-        }} else if (v.target_subject_slot && newSlotByOldSlot.has(Number(v.target_subject_slot))) {{
-          resolvedSlot = newSlotByOldSlot.get(Number(v.target_subject_slot));
-        }} else if (v.target_subject_slot && personSlotSet.has(Number(v.target_subject_slot))) {{
+        if (v.target_subject_id && newSubjById.has(v.target_subject_id)) {{
+          resolvedSlot = newSubjById.get(v.target_subject_id);
+        }} else if (v.target_subject_slot && newSubjByOldSubj.has(Number(v.target_subject_slot))) {{
+          resolvedSlot = newSubjByOldSubj.get(Number(v.target_subject_slot));
+        }} else if (v.target_subject_slot && personSubjSet.has(Number(v.target_subject_slot))) {{
           resolvedSlot = Number(v.target_subject_slot);
         }}
-        if (resolvedSlot && personSlotSet.has(resolvedSlot)) {{
+        if (resolvedSlot && personSubjSet.has(resolvedSlot)) {{
           v.target_subject_slot = resolvedSlot;
         }} else {{
           v.target_role = "narrator";
@@ -12556,77 +13040,117 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
     const sections = parseRef2vaSections(clip.prompt || "");
     if (!sections) return;
-    // Atomic slot remap helper so <Subject 3> -> <Subject 2> never collides with <Subject 2> -> <Subject 1>
+    // Atomic slot remap helper keeping `<Picture 1..K>` and independent `<Subject 1..S>` distinct
     const remapTokensAtomic = (textIn) => {{
       const txt = String(textIn || "");
-      if (!newSlotByOldSlot.size) return txt;
       const tmpSub = (s) => `__PLATO_SUB_SLOT_${{s}}__`;
       const tmpPic = (s) => `__PLATO_PIC_SLOT_${{s}}__`;
       let out = txt.replace(/<Subject\\s+(\\d+)>/gi, (_m, nStr) => {{
         const oldN = parseInt(nStr, 10);
-        if (newSlotByOldSlot.has(oldN)) return tmpSub(newSlotByOldSlot.get(oldN));
+        if (newSubjByOldSubj.has(oldN)) return tmpSub(newSubjByOldSubj.get(oldN));
         return "";
       }});
       out = out.replace(/<Picture\\s+(\\d+)>/gi, (_m, nStr) => {{
         const oldN = parseInt(nStr, 10);
-        if (newSlotByOldSlot.has(oldN)) return tmpPic(newSlotByOldSlot.get(oldN));
+        if (newPicByOldPic.has(oldN)) return tmpPic(newPicByOldPic.get(oldN));
         return "";
       }});
       out = out.replace(/__PLATO_SUB_SLOT_(\\d+)__/g, (_m, nStr) => `<Subject ${{nStr}}>`);
       out = out.replace(/__PLATO_PIC_SLOT_(\\d+)__/g, (_m, nStr) => `<Picture ${{nStr}}>`);
       return out.replace(/[ \\t]{{2,}}/g, " ").replace(/\\s+([.,;:])/g, "$1").trim();
     }};
-    // Preserve existing LLM-authored definitions and retention explanations for surviving refs
-    const prevSdBySlot = new Map();
-    const prevRetBySlot = new Map();
+    const prevSdBySubj = new Map();
+    const prevSdByKfPic = new Map();
+    const prevRetBySubj = new Map();
+    const prevRetByKfPic = new Map();
     for (const ln of String(sections.subject_definitions || "").split(/\\r?\\n/)) {{
       const trimmed = ln.trim();
+      const leadPic = trimmed.match(/^<Picture\\s+(\\d+)>/i);
+      if (leadPic) {{
+        const pk = parseInt(leadPic[1], 10);
+        if (!prevSdByKfPic.has(pk)) prevSdByKfPic.set(pk, trimmed);
+        continue;
+      }}
       const headSeg = trimmed.split(":", 1)[0] || trimmed;
       const m = headSeg.match(/<Subject\\s+(\\d+)>/i);
-      if (m && !prevSdBySlot.has(parseInt(m[1], 10))) prevSdBySlot.set(parseInt(m[1], 10), trimmed);
+      if (m && !prevSdBySubj.has(parseInt(m[1], 10))) prevSdBySubj.set(parseInt(m[1], 10), trimmed);
     }}
     for (const ln of String(sections.retention_analysis || "").split(/\\r?\\n/)) {{
       const trimmed = ln.trim();
-      const headSeg = trimmed.split(":", 1)[0] || trimmed;
+      const headSeg = (trimmed.split(":", 1)[0] || trimmed).trim();
+      const leadPic = headSeg.match(/^<Picture\\s+(\\d+)>/i);
+      if (leadPic) {{
+        const pk = parseInt(leadPic[1], 10);
+        if (!prevRetByKfPic.has(pk)) prevRetByKfPic.set(pk, trimmed);
+        continue;
+      }}
       const m = headSeg.match(/<Subject\\s+(\\d+)>/i);
-      if (m && !prevRetBySlot.has(parseInt(m[1], 10))) prevRetBySlot.set(parseInt(m[1], 10), trimmed);
+      if (m && !prevRetBySubj.has(parseInt(m[1], 10))) prevRetBySubj.set(parseInt(m[1], 10), trimmed);
     }}
     const effStyle = getActiveEpisodeVisualStyleJS();
     const sdLines = [];
     const retLines = [];
     const fallbackShotScope = deriveShotScopeListJS(sections.detailed_description);
-    clip.references.forEach((r, idx) => {{
-      const slot = idx + 1;
-      const oldSlot = oldSlotByNewSlot.get(slot);
-      const k = inferRefKindJS(r);
+    newLayout.entries.forEach((entry) => {{
+      const r = entry.ref;
+      const picSlot = entry.pictureSlot;
+      const subjSlot = entry.subjectSlot;
+      const role = entry.role;
+      const k = entry.kind;
+      const oldPic = oldPicByNewPic.get(picSlot);
+      const oldSubj = subjSlot !== null ? oldSubjByNewSubj.get(subjSlot) : null;
       const retInfo = resolveEffectiveVisualRetentionJS(r, effStyle);
       const lockedMarker = retInfo.locked_marker;
-      const defaultExpl = buildDefaultRetentionExplanationJS(k, lockedMarker, retInfo.prov_info, retInfo.is_stylized);
-      if (oldSlot && prevSdBySlot.has(oldSlot)) {{
-        sdLines.push(remapTokensAtomic(prevSdBySlot.get(oldSlot)));
-      }} else if (k === "person") {{
-        sdLines.push(`<Subject ${{slot}}> is the person in <Picture ${{slot}}>.`);
-      }} else if (k === "set") {{
-        sdLines.push(`<Subject ${{slot}}> is the environment in <Picture ${{slot}}>.`);
-      }} else if (k === "style") {{
-        const lbl = r.asset_label || r.label || String(r.drive_name || "visual style").replace(/\\.[^.]+$/, "").replace(/[_-]+/g, " ");
-        sdLines.push(`<Subject ${{slot}}> is the visual style reference (${{lbl}}) in <Picture ${{slot}}>.`);
-      }} else {{
-        const lbl = r.asset_label || r.label || String(r.drive_name || "object").replace(/\\.[^.]+$/, "").replace(/[_-]+/g, " ");
-        sdLines.push(`<Subject ${{slot}}> is the ${{k}} (${{lbl}}) in <Picture ${{slot}}>.`);
+      const defaultExpl = buildDefaultRetentionExplanationJS(k, lockedMarker, retInfo.prov_info, retInfo.is_stylized, role);
+
+      if (subjSlot === null) {{
+        if (oldPic && prevSdByKfPic.has(oldPic)) {{
+          sdLines.push(remapTokensAtomic(prevSdByKfPic.get(oldPic)));
+        }} else if (role === "start_frame") {{
+          sdLines.push(`<Picture ${{picSlot}}> is the first frame of [Shot 1], establishing the opening framing and lighting.`);
+        }} else if (role === "middle_frame") {{
+          sdLines.push(`<Picture ${{picSlot}}> is the keyframe of [Shot 1], anchoring the mid-clip composition.`);
+        }} else {{
+          sdLines.push(`<Picture ${{picSlot}}> is the last frame of [Shot 1], establishing the concluding destination framing.`);
+        }}
+        const roleScope = role === "start_frame" ? "[Shot 1] first frame" : (role === "middle_frame" ? "[Shot 1] keyframe" : "[Shot 1] last frame");
+        if (oldPic && prevRetByKfPic.has(oldPic)) {{
+          const parsedPrev = parseRetentionAnalysisLineJS(prevRetByKfPic.get(oldPic));
+          const keptScope = parsedPrev.scopeStr || roleScope;
+          let expl = (parsedPrev.rawMarker === lockedMarker && parsedPrev.hasDashExplanation) ? remapTokensAtomic(parsedPrev.explanation) : "";
+          if (!expl) expl = defaultExpl;
+          retLines.push(`<Picture ${{picSlot}}> (${{keptScope}}): ${{lockedMarker}} - ${{expl}}`);
+        }} else {{
+          retLines.push(`<Picture ${{picSlot}}> (${{roleScope}}): ${{lockedMarker}} - ${{defaultExpl}}`);
+        }}
+        return;
       }}
 
-      if (oldSlot && prevRetBySlot.has(oldSlot)) {{
-        const parsedPrev = parseRetentionAnalysisLineJS(prevRetBySlot.get(oldSlot));
+      if (oldSubj && prevSdBySubj.has(oldSubj)) {{
+        sdLines.push(remapTokensAtomic(prevSdBySubj.get(oldSubj)));
+      }} else if (k === "person") {{
+        sdLines.push(`<Subject ${{subjSlot}}> is the person in <Picture ${{picSlot}}>.`);
+      }} else if (k === "set") {{
+        sdLines.push(`<Subject ${{subjSlot}}> is the environment in <Picture ${{picSlot}}>.`);
+      }} else if (k === "style") {{
+        const lbl = r.asset_label || r.label || String(r.drive_name || "visual style").replace(/\\.[^.]+$/, "").replace(/[_-]+/g, " ");
+        sdLines.push(`<Subject ${{subjSlot}}> is the visual style reference (${{lbl}}) in <Picture ${{picSlot}}>.`);
+      }} else {{
+        const lbl = r.asset_label || r.label || String(r.drive_name || "object").replace(/\\.[^.]+$/, "").replace(/[_-]+/g, " ");
+        sdLines.push(`<Subject ${{subjSlot}}> is the ${{k}} (${{lbl}}) in <Picture ${{picSlot}}>.`);
+      }}
+
+      if (oldSubj && prevRetBySubj.has(oldSubj)) {{
+        const parsedPrev = parseRetentionAnalysisLineJS(prevRetBySubj.get(oldSubj));
         const keptScope = parsedPrev.scopeStr || fallbackShotScope;
         let expl = "";
         if (parsedPrev.rawMarker === lockedMarker && parsedPrev.hasDashExplanation) {{
           expl = remapTokensAtomic(parsedPrev.explanation);
         }}
         if (!expl) expl = defaultExpl;
-        retLines.push(`<Subject ${{slot}}> (${{keptScope}}): ${{lockedMarker}} - ${{expl}}`);
+        retLines.push(`<Subject ${{subjSlot}}> (${{keptScope}}): ${{lockedMarker}} - ${{expl}}`);
       }} else {{
-        retLines.push(`<Subject ${{slot}}> (${{fallbackShotScope}}): ${{lockedMarker}} - ${{defaultExpl}}`);
+        retLines.push(`<Subject ${{subjSlot}}> (${{fallbackShotScope}}): ${{lockedMarker}} - ${{defaultExpl}}`);
       }}
     }});
     vrefs.forEach((v, idx) => {{
@@ -12642,11 +13166,11 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }}
     }});
 
-    // Remap summary & detailed_description slots atomically and keep [audio reference] prefix synced
+    // Remap summary & detailed_description slots atomically and keep dynamic summary task bracket synced
     let summaryText = remapTokensAtomic(sections.summary || "");
-    const expectedPrefix = vrefs.length > 0 ? "[reference generation + audio reference]" : "[reference generation]";
-    if (/^\\[reference generation[^\\]]*\\]/i.test(summaryText)) {{
-      summaryText = summaryText.replace(/^\\[reference generation[^\\]]*\\]/i, expectedPrefix);
+    const expectedPrefix = `[${{kcExpectedSummaryTaskTags(clip).join(" + ")}}]`;
+    if (/^\\[[^\\]]*\\]/i.test(summaryText)) {{
+      summaryText = summaryText.replace(/^\\[[^\\]]*\\]/i, expectedPrefix);
     }} else {{
       summaryText = `${{expectedPrefix}} ${{summaryText}}`.trim();
     }}
@@ -12703,10 +13227,26 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }}
 
     if (warnBanner) {{
-      if (draft.clips.length > 8) {{
-        const estTurboMin = Math.max(1, Math.round(draft.clips.length * 0.85));
-        const estHeroMin = Math.round(draft.clips.length * 11);
-        warnBanner.textContent = `Colab Runtime Advisory (${{draft.clips.length}} clips): Est. ~${{estTurboMin}}m in 8-Step Turbo or ~${{estHeroMin}}m in 30-Step Hero. Resume checkpoints in GCS are enabled automatically per clip.`;
+      let weightedUnits = 0;
+      let hasLongClip = false;
+      let hasChainedClip = false;
+      for (const c of draft.clips) {{
+        const cf = Number((c && c.num_frames) || 124);
+        const chained = Boolean(c && c.chain_from_previous);
+        if (cf > 124) hasLongClip = true;
+        if (chained) hasChainedClip = true;
+        const cont = chained ? kcResolveContinuation(cf, true) : null;
+        const passWin = cont ? cont.window_frames : cf;
+        if (passWin <= 124) weightedUnits += 1.0;
+        else if (passWin <= 141) weightedUnits += 1.2;
+        else if (passWin <= 243) weightedUnits += 3.47;
+        else if (passWin <= 260) weightedUnits += 3.9;
+        else weightedUnits += 7.43;
+      }}
+      if (draft.clips.length > 8 || hasLongClip || hasChainedClip) {{
+        const estTurboMin = Math.max(1, Math.round(weightedUnits * 0.85));
+        const estHeroMin = Math.max(1, Math.round(weightedUnits * 11));
+        warnBanner.textContent = `Colab Runtime Advisory (${{draft.clips.length}} clip(s)${{hasChainedClip ? " · Chained" : ""}}${{hasLongClip ? " · 10s/15s" : ""}}): Est. ~${{estTurboMin}}m in 8-Step Turbo or ~${{estHeroMin}}m in 30-Step Hero. Segment checkpoints in GCS are enabled automatically.`;
         warnBanner.style.display = "block";
       }} else {{
         warnBanner.style.display = "none";
@@ -12728,9 +13268,12 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const effStyleForDraft = getActiveEpisodeVisualStyleJS();
     draft.clips.forEach((c) => {{
       const cf = Number(c.num_frames || 124);
-      const cd = Number(c.duration_sec || kcDurationForFrames(cf));
+      const isCh = Boolean(c.chain_from_previous);
+      const cd = kcVisibleDurationForClip(cf, isCh);
       c.num_frames = cf;
       c.duration_sec = cd;
+      if (isCh && !c.continuation) c.continuation = kcResolveContinuation(cf, true);
+      if (!isCh) c.continuation = null;
       if (effectiveKcDialogueMode(c) === "non_verbal_only") {{
         c.spoken_dialogue = "";
         c.spoken_word_count = 0;
@@ -12749,9 +13292,12 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }}
 
     let cursorSec = 0;
+    const isCustomBuilderDraft = String(draft.episode_mode || "") === "custom_clip_builder";
     draft.clips.forEach((clip, clipArrIdx) => {{
       const cFrames = Number(clip.num_frames || 124);
-      const cDur = Number(clip.duration_sec || kcDurationForFrames(cFrames));
+      const isChained = Boolean(clip.chain_from_previous) && clipArrIdx > 0;
+      const cVisFrames = kcVisibleFramesForClip(cFrames, isChained);
+      const cDur = kcVisibleDurationForClip(cFrames, isChained);
       const startSec = cursorSec;
       const endSec = startSec + cDur;
       cursorSec = endSec;
@@ -12760,15 +13306,15 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
       const seg = document.createElement("div");
       seg.className = "arc-seg";
-      seg.style.flex = `${{cFrames}} 1 0`;
+      seg.style.flex = `${{cVisFrames}} 1 0`;
       seg.style.minWidth = "0";
       const segTop = document.createElement("div");
       segTop.className = "arc-seg-top";
       const segLbl = document.createElement("span");
-      segLbl.textContent = `C${{clipNumStr}} · ${{cDur.toFixed(1)}}s`;
+      segLbl.textContent = `C${{clipNumStr}} · ${{cDur.toFixed(1)}}s${{isChained ? " ⛓" : ""}}`;
       const segF = document.createElement("span");
       segF.className = `arc-seg-f ${{isExt ? "ext" : ""}}`;
-      segF.textContent = `${{cFrames}}f`;
+      segF.textContent = isChained ? `+${{cVisFrames}}f` : `${{cFrames}}f`;
       segTop.appendChild(segLbl);
       segTop.appendChild(segF);
 
@@ -12811,7 +13357,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       const frameSel = document.createElement("select");
       frameSel.className = `clip-frames-select ${{isExt ? "ext" : ""}}`;
       frameSel.setAttribute("aria-label", `Clip ${{clip.clip_index}} Frame Count`);
-      KC_FRAME_LADDER.forEach((opt) => {{
+      const ladderOpts = isCustomBuilderDraft ? KC_CUSTOM_FRAME_PRESETS : KC_FRAME_LADDER;
+      ladderOpts.forEach((opt) => {{
         const o = document.createElement("option");
         o.value = String(opt.frames);
         o.textContent = opt.label;
@@ -12821,8 +13368,12 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       frameSel.addEventListener("change", () => {{
         const nf = Number(frameSel.value);
         clip.num_frames = nf;
-        clip.duration_sec = kcDurationForFrames(nf);
+        clip.continuation = kcResolveContinuation(nf, Boolean(clip.chain_from_previous));
+        clip.duration_sec = kcVisibleDurationForClip(nf, Boolean(clip.chain_from_previous));
+        kcClampMiddleFramesForClip(clip.references || [], nf, Boolean(clip.chain_from_previous));
+        reindexKcDraftClips();
         renderKcDraft();
+        if (kcState.builderMode === "custom") renderCustomClipComposer();
       }});
 
       const seedPill = document.createElement("span");
@@ -12832,6 +13383,13 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       headLeft.appendChild(numSpan);
       headLeft.appendChild(tcSpan);
       headLeft.appendChild(frameSel);
+      if (isChained) {{
+        const chainBadge = document.createElement("span");
+        chainBadge.className = "clip-chain-pill";
+        chainBadge.textContent = "CHAIN";
+        chainBadge.title = `Chained continuation (overlap=22f, extension=${{cVisFrames}}f, window=${{(clip.continuation && clip.continuation.window_frames) || (22 + cVisFrames)}}f)`;
+        headLeft.appendChild(chainBadge);
+      }}
       headLeft.appendChild(seedPill);
       if (clip.style_signature && effStyleForDraft.signature && clip.style_signature !== effStyleForDraft.signature) {{
         const stalePill = document.createElement("span");
@@ -12904,6 +13462,43 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       headRight.appendChild(moveUpBtn);
       headRight.appendChild(moveDownBtn);
       headRight.appendChild(removeClipBtn);
+      if (isCustomBuilderDraft && clipArrIdx >= 1) {{
+        const mergedIfOn = kcComputeChainRunFramesIfEnabled(draft.clips, clipArrIdx);
+        const chainDisabled = !isChained && mergedIfOn > KC_MAX_CHAIN_RUN_FRAMES;
+        const clipChainLbl = document.createElement("label");
+        clipChainLbl.className = `toggle-pill ${{isChained ? "on-cyan" : ""}} ${{chainDisabled ? "locked" : ""}}`.trim();
+        clipChainLbl.title = chainDisabled
+          ? `Chain limit 60s (1,440f) would be exceeded (${{mergedIfOn}}f) — keep OFF for a fresh cut.`
+          : "Chain seamlessly from the previous clip's 22-frame latent tail (disables Start Frame on this clip).";
+        const clipChainCb = document.createElement("input");
+        clipChainCb.type = "checkbox";
+        clipChainCb.dataset.clipChainToggle = String(clip.clip_index);
+        clipChainCb.checked = isChained;
+        clipChainCb.disabled = chainDisabled;
+        const clipChainTxt = document.createElement("span");
+        clipChainTxt.textContent = isChained ? "Chain ON" : "Chain OFF";
+        clipChainLbl.appendChild(clipChainCb);
+        clipChainLbl.appendChild(clipChainTxt);
+        clipChainCb.addEventListener("change", () => {{
+          const nextCh = Boolean(clipChainCb.checked);
+          if (nextCh) {{
+            (clip.references || []).forEach((rr) => {{
+              if (kcNormalizeFrameRole(rr.frame_role) === "start_frame") {{
+                rr.frame_role = "reference";
+                rr.keyframe_time_sec = null;
+              }}
+            }});
+          }}
+          clip.chain_from_previous = nextCh;
+          clip.continuation = kcResolveContinuation(cFrames, nextCh);
+          clip.duration_sec = kcVisibleDurationForClip(cFrames, nextCh);
+          kcClampMiddleFramesForClip(clip.references || [], cFrames, nextCh);
+          reindexKcDraftClips();
+          renderKcDraft();
+          if (kcState.builderMode === "custom") renderCustomClipComposer();
+        }});
+        headRight.appendChild(clipChainLbl);
+      }}
       headRight.appendChild(clipDialLbl);
       headRight.appendChild(rerollBtn);
       head.appendChild(headLeft);
@@ -12956,15 +13551,105 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
       const pills = document.createElement("div");
       pills.className = "ref-pills";
-      (clip.references || []).forEach((r, refIdx) => {{
-        const slotNum = r.picture_slot || (refIdx + 1);
-        const kind = r.kind || "person";
+      const cardLayout = kcComputeVisualSlotLayout(clip.references || []);
+      const cardMaxMid = Number(Math.max(0.5, cDur - 0.5).toFixed(1));
+      cardLayout.entries.forEach((entry, refIdx) => {{
+        const r = entry.ref;
+        const slotNum = entry.pictureSlot;
+        const kind = entry.kind;
+        const role = entry.role;
         const rp = document.createElement("span");
         rp.className = `ref-pill ${{kind}}`;
         const slotStrong = document.createElement("strong");
         slotStrong.textContent = `<Picture ${{slotNum}}>`;
         rp.appendChild(slotStrong);
-        rp.appendChild(document.createTextNode(` <Subject ${{slotNum}}> ${{r.drive_name || r.label || ""}}`));
+        const slotRoleTxt = role === "start_frame" ? "START" : (role === "middle_frame" ? "MID" : (role === "end_frame" ? "END" : `<Subject ${{entry.subjectSlot}}>`));
+        rp.appendChild(document.createTextNode(` ${{slotRoleTxt}} ${{r.drive_name || r.label || ""}}`));
+        if (isCustomBuilderDraft) {{
+          if (kind === "style") {{
+            const rf = document.createElement("span");
+            rf.className = "cc-role-fixed";
+            rf.textContent = "Reference";
+            rf.title = "Style references remain Reference only.";
+            rp.appendChild(rf);
+          }} else {{
+            const cardRoleSel = document.createElement("select");
+            cardRoleSel.className = "cc-role-select";
+            cardRoleSel.setAttribute("aria-label", `Clip ${{clip.clip_index}} role for <Picture ${{slotNum}}>`);
+            KC_FRAME_ROLES.forEach((opt) => {{
+              const o = document.createElement("option");
+              o.value = opt.id;
+              o.textContent = opt.label;
+              if (opt.id === role) o.selected = true;
+              if (opt.id === "start_frame" && isChained) o.disabled = true;
+              cardRoleSel.appendChild(o);
+            }});
+            cardRoleSel.addEventListener("change", () => {{
+              const nextRole = kcNormalizeFrameRole(cardRoleSel.value);
+              if (nextRole === "start_frame" && isChained) {{
+                renderKcDraft();
+                return;
+              }}
+              if (nextRole !== "reference") {{
+                (clip.references || []).forEach((other, j) => {{
+                  if (j !== refIdx && kcNormalizeFrameRole(other.frame_role) === nextRole) {{
+                    other.frame_role = "reference";
+                    other.keyframe_time_sec = null;
+                    other._middleTimeTouched = false;
+                  }}
+                }});
+              }}
+              r.frame_role = nextRole;
+              if (nextRole === "middle_frame") {{
+                r.keyframe_time_sec = kcDefaultMiddleSec(cFrames, isChained);
+                r._middleTimeTouched = false;
+              }} else {{
+                r.keyframe_time_sec = null;
+                r._middleTimeTouched = false;
+              }}
+              renderKcDraft();
+            }});
+            rp.appendChild(cardRoleSel);
+            if (role === "middle_frame") {{
+              const kfWrap = document.createElement("span");
+              kfWrap.className = "cc-kf-time-wrap";
+              const kfInp = document.createElement("input");
+              kfInp.type = "number";
+              kfInp.className = "cc-kf-time-input";
+              kfInp.step = "0.5";
+              kfInp.min = "0.5";
+              kfInp.max = String(cardMaxMid);
+              const rawCardInitMid = (r.keyframe_time_sec !== null && r.keyframe_time_sec !== undefined && r.keyframe_time_sec !== "")
+                ? Number(r.keyframe_time_sec)
+                : kcDefaultMiddleSec(cFrames, isChained);
+              const initMid = Number.isFinite(rawCardInitMid)
+                ? Number(Math.max(0.5, Math.min(cardMaxMid, rawCardInitMid)).toFixed(1))
+                : kcDefaultMiddleSec(cFrames, isChained);
+              r.keyframe_time_sec = initMid;
+              kfInp.value = initMid.toFixed(1);
+              kfInp.addEventListener("change", () => {{
+                if (!kfInp.isConnected) return;
+                const liveVis = kcVisibleDurationForClip(clip.num_frames || 124, Boolean(clip.chain_from_previous));
+                const liveMaxMid = Number(Math.max(0.5, liveVis - 0.5).toFixed(1));
+                const parsed = Number(kfInp.value);
+                if (Number.isFinite(parsed)) {{
+                  const clamped = Number(Math.max(0.5, Math.min(liveMaxMid, parsed)).toFixed(1));
+                  r.keyframe_time_sec = clamped;
+                  r._middleTimeTouched = true;
+                  kfInp.value = clamped.toFixed(1);
+                }} else {{
+                  const defM = kcDefaultMiddleSec(clip.num_frames || 124, Boolean(clip.chain_from_previous));
+                  r.keyframe_time_sec = defM;
+                  r._middleTimeTouched = false;
+                  kfInp.value = defM.toFixed(1);
+                }}
+              }});
+              kfWrap.appendChild(kfInp);
+              kfWrap.appendChild(document.createTextNode("s"));
+              rp.appendChild(kfWrap);
+            }}
+          }}
+        }}
         const clipRetSel = createRetentionModeSelectJS(
           r,
           effStyleForDraft,
@@ -12979,7 +13664,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             updateClipGuardChips(guards, clip);
             syncCardRetentionMeta();
           }},
-          `Retention mode for Clip ${{clip.clip_index}} <Subject ${{slotNum}}>`,
+          `Retention mode for Clip ${{clip.clip_index}} <Picture ${{slotNum}}>`,
         );
         rp.appendChild(clipRetSel);
         if (kind === "weapon" || kind === "prop" || kind === "vehicle") {{
@@ -13948,6 +14633,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           draft: kcState.draft,
           clip_index: clipIndex,
           num_frames: targetClip ? targetClip.num_frames : undefined,
+          chain_from_previous: targetClip ? Boolean(targetClip.chain_from_previous) : false,
           dialogue_mode: targetClip ? effectiveKcDialogueMode(targetClip) : kcState.dialogueMode,
           visual_style: getEpisodeVisualStyleInputJS(),
           render_profile: kcState.profileId,
@@ -14129,6 +14815,33 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   if ($("ccFramesSelect")) {{
     $("ccFramesSelect").addEventListener("change", () => {{
       kcState.customClip.frames = Number($("ccFramesSelect").value || 124);
+      kcClampMiddleFramesForClip(
+        kcState.customClip.visualRefs,
+        kcState.customClip.frames,
+        Boolean(kcState.customClip.chainFromPrevious),
+      );
+      renderCustomClipComposer();
+    }});
+  }}
+  if ($("ccChainCheck")) {{
+    $("ccChainCheck").addEventListener("change", () => {{
+      const nextCh = Boolean($("ccChainCheck").checked);
+      kcState.customClip.chainFromPrevious = nextCh;
+      if (nextCh) {{
+        (kcState.customClip.visualRefs || []).forEach((vr) => {{
+          if (kcNormalizeFrameRole(vr.frame_role) === "start_frame") {{
+            vr.frame_role = "reference";
+            vr.keyframe_time_sec = null;
+            vr._middleTimeTouched = false;
+          }}
+        }});
+      }}
+      kcClampMiddleFramesForClip(
+        kcState.customClip.visualRefs,
+        kcState.customClip.frames,
+        nextCh,
+      );
+      renderCustomClipComposer();
     }});
   }}
   if ($("ccCameraStyleSelect")) {{
@@ -18628,6 +19341,12 @@ class FilmsLocalServer:
                                     if ("dialogue_mode" in body and body["dialogue_mode"] is not None)
                                     else (prefs_curr.get("dialogue_mode") or "non_verbal_only")
                                 )
+                                raw_req_frames = (
+                                    body.get("num_frames")
+                                    if ("num_frames" in body and body.get("num_frames") not in (None, ""))
+                                    else 124
+                                )
+                                raw_prev_clip = body.get("previous_clip")
                                 res = compile_single_custom_clip(
                                     channel_id=cid,
                                     visual_references=body.get("visual_references") or body.get("references") or [],
@@ -18635,7 +19354,11 @@ class FilmsLocalServer:
                                     situation=str(body.get("situation") or ""),
                                     raw_prompt=str(body.get("raw_prompt") or body.get("prompt") or ""),
                                     verbatim=bool(body.get("verbatim", False)),
-                                    num_frames=int(body.get("num_frames") or 124),
+                                    num_frames=raw_req_frames,
+                                    chain_from_previous=bool(body.get("chain_from_previous", False)),
+                                    previous_clip=raw_prev_clip if isinstance(raw_prev_clip, Mapping) else None,
+                                    chain_run_prior_frames=int(body.get("chain_run_prior_frames") or 0),
+                                    strict_canonical_frames=True,
                                     camera_style_id=body.get("camera_style_id"),
                                     camera_styles_bank=ch_manifest.get("camera_styles"),
                                     render_profile=body.get("render_profile") if body.get("render_profile") is not None else prefs_curr.get("sticky_render_profile"),
