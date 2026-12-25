@@ -43,7 +43,10 @@ BatchJobState = Literal[
 ]
 
 VALID_QUEUE_KINDS: Tuple[str, ...] = ("episodes", "swap")
-VALID_JOB_SOURCES: Tuple[str, ...] = ("studio", "website")
+VALID_JOB_SOURCES: Tuple[str, ...] = ("studio", "website", "platodoomsocial")
+SOCIAL_QUEUE_NAMESPACE: str = "platodoomsocial"
+SOCIAL_QUEUE_PREFIX: str = "platodoomsocial/queue/"
+VALID_QUEUE_SCOPES: Tuple[str, ...] = ("all", "platodoomsocial", "studio")
 VALID_JOB_STATES: Tuple[str, ...] = (
     "PENDING_COMPILE",
     "QUEUED",
@@ -193,18 +196,50 @@ def validate_batch_job_id(batch_job_id: Any) -> str:
     return cleaned
 
 
+def normalize_queue_scope(raw_scope: Optional[str]) -> str:
+    cleaned = str(raw_scope or "all").strip().lower()
+    if not cleaned or cleaned in ("*", "both"):
+        return "all"
+    if cleaned not in VALID_QUEUE_SCOPES:
+        raise BatchQueueError(
+            "INVALID_QUEUE_SCOPE",
+            f"Unsupported queue_scope {raw_scope!r}. Expected one of {list(VALID_QUEUE_SCOPES)}.",
+            status_code=400,
+        )
+    return cleaned
+
+
 def queue_prefix_for_kind(queue_kind: str) -> str:
     qkind = normalize_queue_kind(queue_kind)
     return f"queue/{qkind}/"
 
 
-def job_object_path(queue_kind: str, batch_job_id: str) -> str:
+def queue_prefixes_for_scope(queue_kind: str, *, queue_scope: str = "all") -> Tuple[str, ...]:
+    qkind = normalize_queue_kind(queue_kind)
+    scope = normalize_queue_scope(queue_scope)
+    if scope == "platodoomsocial":
+        return (SOCIAL_QUEUE_PREFIX,)
+    if scope == "studio":
+        return (f"queue/{qkind}/",)
+    return (SOCIAL_QUEUE_PREFIX, f"queue/{qkind}/")
+
+
+def job_object_path(queue_kind: str, batch_job_id: str, *, queue_namespace: str = "studio") -> str:
     qkind = normalize_queue_kind(queue_kind)
     jid = validate_batch_job_id(batch_job_id)
+    ns = str(queue_namespace or "studio").strip().lower()
+    if ns == SOCIAL_QUEUE_NAMESPACE:
+        return f"{SOCIAL_QUEUE_PREFIX}{jid}.json"
     return f"queue/{qkind}/{jid}.json"
 
 
-def archive_object_path(queue_kind: str, batch_job_id: str, *, timestamp_iso: Optional[str] = None) -> str:
+def archive_object_path(
+    queue_kind: str,
+    batch_job_id: str,
+    *,
+    timestamp_iso: Optional[str] = None,
+    queue_namespace: str = "studio",
+) -> str:
     qkind = normalize_queue_kind(queue_kind)
     jid = validate_batch_job_id(batch_job_id)
     ym = "1970-01"
@@ -213,6 +248,9 @@ def archive_object_path(queue_kind: str, batch_job_id: str, *, timestamp_iso: Op
         ym = ts[:7]
     else:
         ym = datetime.now(timezone.utc).strftime("%Y-%m")
+    ns = str(queue_namespace or "studio").strip().lower()
+    if ns == SOCIAL_QUEUE_NAMESPACE:
+        return f"{SOCIAL_QUEUE_PREFIX}archive/{ym}/{jid}.json"
     return f"queue/{qkind}/archive/{ym}/{jid}.json"
 
 
@@ -284,6 +322,19 @@ def _normalize_and_sync_job_record(raw: Mapping[str, Any]) -> Dict[str, Any]:
     if source not in VALID_JOB_SOURCES:
         source = "website" if state == "PENDING_COMPILE" else "studio"
 
+    raw_ns = str(doc.get("queue_namespace") or "").strip().lower()
+    queue_namespace = (
+        SOCIAL_QUEUE_NAMESPACE
+        if (source == SOCIAL_QUEUE_NAMESPACE or raw_ns == SOCIAL_QUEUE_NAMESPACE)
+        else "studio"
+    )
+    gcs_output_prefix = str(doc.get("gcs_output_prefix") or "").strip().rstrip("/") or None
+    metadata_object_path = (
+        str(doc.get("metadata_object_path") or "").strip()
+        or (f"{gcs_output_prefix}/metadata.json" if (gcs_output_prefix and gcs_output_prefix.startswith("platodoomsocial/")) else None)
+    )
+    episode_date = str(doc.get("episode_date") or "").strip() or None
+
     channel_id = str(doc.get("channel_id") or ("character-swap" if qkind == "swap" else "knightcore")).strip().lower()
     channel_title = str(doc.get("channel_title") or channel_id).strip() or channel_id
     aspect_ratio = str(doc.get("aspect_ratio") or "9:16").strip()
@@ -325,9 +376,13 @@ def _normalize_and_sync_job_record(raw: Mapping[str, Any]) -> Dict[str, Any]:
         completed_clips = []
 
     default_ckpt_prefix = (
-        f"channels/{channel_id}/episodes/{target_id}/"
-        if (qkind == "episodes" and target_id)
-        else (f"channels/{channel_id}/jobs/{target_id}/" if target_id else "")
+        f"{gcs_output_prefix}/"
+        if gcs_output_prefix
+        else (
+            f"channels/{channel_id}/episodes/{target_id}/"
+            if (qkind == "episodes" and target_id)
+            else (f"channels/{channel_id}/jobs/{target_id}/" if target_id else "")
+        )
     )
     checkpoint_prefix = str(doc.get("checkpoint_prefix") or default_ckpt_prefix)
 
@@ -412,6 +467,7 @@ def _normalize_and_sync_job_record(raw: Mapping[str, Any]) -> Dict[str, Any]:
         "schema_version": 1,
         "batch_job_id": jid,
         "queue_kind": qkind,
+        "queue_namespace": queue_namespace,
         "state": state,
         "source": source,
         "channel_id": channel_id,
@@ -427,6 +483,9 @@ def _normalize_and_sync_job_record(raw: Mapping[str, Any]) -> Dict[str, Any]:
         "updated_at": updated_at,
         "completed_at": completed_at,
         "target_id": target_id,
+        "gcs_output_prefix": gcs_output_prefix,
+        "metadata_object_path": metadata_object_path,
+        "episode_date": episode_date,
         "manifest_object_path": manifest_obj,
         "submission_object_path": submission_obj_path,
         "submission_payload": submission_payload,
@@ -466,6 +525,7 @@ def build_job_custom_metadata(job: Mapping[str, Any]) -> Dict[str, str]:
         "bj_schema": "1",
         "bj_id": str(norm["batch_job_id"]),
         "bj_queue": str(norm["queue_kind"]),
+        "bj_ns": str(norm["queue_namespace"]),
         "bj_state": str(norm["state"]),
         "bj_queued_at": str(norm["queued_at"] or ""),
         "bj_created_at": str(norm["created_at"] or ""),
@@ -478,6 +538,7 @@ def build_job_custom_metadata(job: Mapping[str, Any]) -> Dict[str, str]:
         "bj_profile": str(norm["render_profile_id"]),
         "bj_exec_mode": str(norm["execution_mode"]),
         "bj_target": str(norm["target_id"] or ""),
+        "bj_prefix": str(norm.get("gcs_output_prefix") or "")[:120],
         "bj_progress": str(prog.get("label") or norm["state"])[:64],
         "bj_error_code": str(err["code"])[:48] if isinstance(err, Mapping) and err.get("code") else "",
     }
@@ -499,7 +560,10 @@ def _extract_index_summary_from_list_item(
     bj_state = str(meta.get("bj_state") or "").strip().upper()
     if bj_state in VALID_JOB_STATES:
         jid_fallback = os.path.basename(obj_path)[:-5]
-        qkind_fallback = "swap" if obj_path.startswith("queue/swap/") else "episodes"
+        qkind_fallback = "swap" if (obj_path.startswith("queue/swap/") or jid_fallback.startswith("bjs_")) else "episodes"
+        raw_q = str(meta.get("bj_queue") or meta.get("bj_kind") or qkind_fallback).strip().lower()
+        qkind_norm = "swap" if raw_q in ("swap", "swaps", "character_swap", "character-swap") else "episodes"
+        q_ns = SOCIAL_QUEUE_NAMESPACE if obj_path.startswith(SOCIAL_QUEUE_PREFIX) else "studio"
         lease_exp_epoch = _parse_iso_or_epoch_to_float(meta.get("bj_lease_exp"))
         try:
             att = int(meta.get("bj_attempt") or 0)
@@ -514,7 +578,8 @@ def _extract_index_summary_from_list_item(
             "generation": gen,
             "updated_at": str(item.get("updated_at") or item.get("updated") or ""),
             "batch_job_id": str(meta.get("bj_id") or jid_fallback),
-            "queue_kind": str(meta.get("bj_queue") or qkind_fallback),
+            "queue_kind": qkind_norm,
+            "queue_namespace": q_ns,
             "state": bj_state,
             "queued_at": str(meta.get("bj_queued_at") or ""),
             "created_at": str(meta.get("bj_created_at") or item.get("created_at") or ""),
@@ -522,11 +587,12 @@ def _extract_index_summary_from_list_item(
             "attempt_count": att,
             "max_attempts": max_att,
             "channel_id": str(meta.get("bj_channel") or ""),
-            "source": str(meta.get("bj_source") or "studio"),
+            "source": str(meta.get("bj_source") or ("platodoomsocial" if q_ns == SOCIAL_QUEUE_NAMESPACE else "studio")),
             "aspect_ratio": str(meta.get("bj_aspect") or "9:16"),
             "render_profile_id": str(meta.get("bj_profile") or ""),
             "execution_mode": str(meta.get("bj_exec_mode") or ""),
             "target_id": str(meta.get("bj_target") or ""),
+            "gcs_output_prefix": str(meta.get("bj_prefix") or ""),
             "progress_label": str(meta.get("bj_progress") or bj_state),
             "error_code": str(meta.get("bj_error_code") or ""),
             "from_covering_metadata": True,
@@ -537,12 +603,14 @@ def _extract_index_summary_from_list_item(
     if doc is None:
         return None
     proj = build_job_custom_metadata(doc)
+    q_ns = SOCIAL_QUEUE_NAMESPACE if obj_path.startswith(SOCIAL_QUEUE_PREFIX) else str(doc.get("queue_namespace") or "studio")
     return {
         "object_path": obj_path,
         "generation": loaded_gen,
         "updated_at": str(doc.get("updated_at") or item.get("updated_at") or ""),
         "batch_job_id": proj["bj_id"],
         "queue_kind": proj["bj_queue"],
+        "queue_namespace": q_ns,
         "state": proj["bj_state"],
         "queued_at": proj["bj_queued_at"],
         "created_at": proj["bj_created_at"],
@@ -555,6 +623,7 @@ def _extract_index_summary_from_list_item(
         "render_profile_id": proj["bj_profile"],
         "execution_mode": proj["bj_exec_mode"],
         "target_id": proj["bj_target"],
+        "gcs_output_prefix": str(doc.get("gcs_output_prefix") or ""),
         "progress_label": proj["bj_progress"],
         "error_code": proj["bj_error_code"],
         "from_covering_metadata": False,
@@ -565,48 +634,56 @@ def _extract_index_summary_from_list_item(
 # ---------------------------------------------------------------------------
 # Fast Covering-Index Queue Demand Inspection (`<= 3 s`, Zero `get_json` Calls)
 # ---------------------------------------------------------------------------
-def _summarize_single_queue_demand(
-    gcs: FilmsGCSStore,
-    queue_kind: str,
+def _aggregate_queue_demand_from_summaries(
+    qkind: QueueKind,
+    summaries: Sequence[Mapping[str, Any]],
     *,
     now_epoch: float,
-) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
-    qkind = normalize_queue_kind(queue_kind)
-    listed = gcs.list_objects(queue_prefix_for_kind(qkind), delimiter="/", max_results=1000)
-    raw_items = listed.get("items") or []
-
+) -> Dict[str, Any]:
     pending_compile_count = 0
     queued_count = 0
-    stale_reclaimable_count = 0
+    stale_retryable_count = 0
+    stale_exhausted_count = 0
     active_leased_count = 0
     failed_count = 0
     completed_count = 0
     cancelled_count = 0
     required_profiles: Set[str] = set()
-    summaries: List[Dict[str, Any]] = []
+    earliest_queued_at: Optional[str] = None
+    eligible_signatures: List[Tuple[str, str, str]] = []
 
-    for item in raw_items:
-        if not isinstance(item, Mapping):
-            continue
-        s = _extract_index_summary_from_list_item(gcs, item)
-        if s is None:
-            continue
-        summaries.append(s)
-        st = s["state"]
-        prof = s["render_profile_id"]
+    for s in summaries:
+        st = str(s.get("state") or "")
+        prof = str(s.get("render_profile_id") or "")
         if st == "PENDING_COMPILE":
             pending_compile_count += 1
         elif st == "QUEUED":
             queued_count += 1
             if prof:
                 required_profiles.add(prof)
+            ts_key = str(s.get("queued_at") or s.get("created_at") or "")
+            if ts_key and (earliest_queued_at is None or ts_key < earliest_queued_at):
+                earliest_queued_at = ts_key
+            eligible_signatures.append(
+                (str(s.get("batch_job_id") or ""), str(s.get("generation") or ""), st)
+            )
         elif st in ACTIVE_LEASED_STATES:
-            exp = float(s["lease_expires_epoch"] or 0.0)
+            exp = float(s.get("lease_expires_epoch") or 0.0)
             if exp > 0.0 and exp < now_epoch:
-                # Reclaimable (or needs immediate max-retry fail cleanup by worker)
-                stale_reclaimable_count += 1
-                if prof:
-                    required_profiles.add(prof)
+                att = int(s.get("attempt_count") or 0)
+                max_att = max(1, int(s.get("max_attempts") or 3))
+                if att < max_att:
+                    stale_retryable_count += 1
+                    if prof:
+                        required_profiles.add(prof)
+                    ts_key = str(s.get("queued_at") or s.get("created_at") or "")
+                    if ts_key and (earliest_queued_at is None or ts_key < earliest_queued_at):
+                        earliest_queued_at = ts_key
+                    eligible_signatures.append(
+                        (str(s.get("batch_job_id") or ""), str(s.get("generation") or ""), st)
+                    )
+                else:
+                    stale_exhausted_count += 1
             else:
                 active_leased_count += 1
                 if prof:
@@ -618,59 +695,138 @@ def _summarize_single_queue_demand(
         elif st == "CANCELLED":
             cancelled_count += 1
 
-    eligible_gpu_count = queued_count + stale_reclaimable_count
-    return (
-        {
-            "queue_kind": qkind,
-            "pending_compile_count": pending_compile_count,
-            "queued_count": queued_count,
-            "stale_reclaimable_count": stale_reclaimable_count,
-            "active_leased_count": active_leased_count,
-            "failed_count": failed_count,
-            "completed_count": completed_count,
-            "cancelled_count": cancelled_count,
-            "eligible_gpu_count": eligible_gpu_count,
-            "required_profiles": sorted(required_profiles),
-            "needs_turbo_lora": any(
-                p in ("turbo_8step", "draft_turbo_8step", "swap_turbo_8step") for p in required_profiles
-            ),
-            "needs_realism_lora": (
-                qkind == "episodes"
-                and any(
-                    p in ("realism_30step", "final_30step_realism", "final_30step", "realism")
-                    for p in required_profiles
-                )
-            ),
-            "total_hot_objects": len(summaries),
-        },
-        summaries,
+    stale_reclaimable_count = stale_retryable_count + stale_exhausted_count
+    eligible_gpu_count = queued_count + stale_retryable_count
+    eligible_signatures.sort()
+    return {
+        "queue_kind": qkind,
+        "pending_compile_count": pending_compile_count,
+        "queued_count": queued_count,
+        "stale_reclaimable_count": stale_reclaimable_count,
+        "stale_retryable_count": stale_retryable_count,
+        "stale_exhausted_count": stale_exhausted_count,
+        "active_leased_count": active_leased_count,
+        "failed_count": failed_count,
+        "completed_count": completed_count,
+        "cancelled_count": cancelled_count,
+        "eligible_gpu_count": eligible_gpu_count,
+        "earliest_queued_at": earliest_queued_at,
+        "eligible_signatures": eligible_signatures,
+        "required_profiles": sorted(required_profiles),
+        "needs_turbo_lora": any(
+            p in ("turbo_8step", "draft_turbo_8step", "swap_turbo_8step") for p in required_profiles
+        ),
+        "needs_realism_lora": (
+            qkind == "episodes"
+            and any(
+                p in ("realism_30step", "final_30step_realism", "final_30step", "realism")
+                for p in required_profiles
+            )
+        ),
+        "total_hot_objects": len(summaries),
+    }
+
+
+def _list_and_partition_summaries(
+    gcs: FilmsGCSStore,
+    *,
+    queue_scope: str = "all",
+    queue_kind: Optional[str] = None,
+) -> Dict[QueueKind, List[Dict[str, Any]]]:
+    """
+    Lists active hot queue tickets across the requested `queue_scope` in parallel using
+    `delimiter="/"` (at most 3 parallel calls for `"all"`, 1 for `"platodoomsocial"`,
+    2 for `"studio"`) and partitions them into `{"episodes": [...], "swap": [...]}`.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    scope = normalize_queue_scope(queue_scope)
+    only_kind: Optional[QueueKind] = (
+        normalize_queue_kind(queue_kind)
+        if (queue_kind and str(queue_kind).strip().lower() not in ("all", "*"))
+        else None
     )
+
+    prefixes: List[str] = []
+    if scope in ("all", "platodoomsocial"):
+        prefixes.append(SOCIAL_QUEUE_PREFIX)
+    if scope in ("all", "studio"):
+        if only_kind is None:
+            prefixes.extend(["queue/episodes/", "queue/swap/"])
+        else:
+            prefixes.append(f"queue/{only_kind}/")
+
+    def _list_prefix(pfx: str) -> List[Dict[str, Any]]:
+        listed = gcs.list_objects(pfx, delimiter="/", max_results=1000)
+        out: List[Dict[str, Any]] = []
+        for item in listed.get("items") or []:
+            if not isinstance(item, Mapping):
+                continue
+            s = _extract_index_summary_from_list_item(gcs, item)
+            if s is not None:
+                out.append(s)
+        return out
+
+    all_summaries: List[Dict[str, Any]] = []
+    if len(prefixes) == 1:
+        all_summaries.extend(_list_prefix(prefixes[0]))
+    elif prefixes:
+        with ThreadPoolExecutor(max_workers=len(prefixes)) as pool:
+            futs = [pool.submit(_list_prefix, pfx) for pfx in prefixes]
+            for fut in futs:
+                all_summaries.extend(fut.result())
+
+    partitioned: Dict[QueueKind, List[Dict[str, Any]]] = {"episodes": [], "swap": []}
+    seen_paths: Set[str] = set()
+    for s in all_summaries:
+        p = str(s.get("object_path") or "")
+        if not p or p in seen_paths:
+            continue
+        seen_paths.add(p)
+        qk: QueueKind = "swap" if str(s.get("queue_kind") or "") == "swap" else "episodes"
+        if only_kind is not None and qk != only_kind:
+            continue
+        partitioned[qk].append(s)
+    return partitioned
+
+
+def _summarize_single_queue_demand(
+    gcs: FilmsGCSStore,
+    queue_kind: str,
+    *,
+    now_epoch: float,
+    queue_scope: str = "all",
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    qkind = normalize_queue_kind(queue_kind)
+    part = _list_and_partition_summaries(gcs, queue_scope=queue_scope, queue_kind=qkind)
+    summaries = part[qkind]
+    return _aggregate_queue_demand_from_summaries(qkind, summaries, now_epoch=now_epoch), summaries
 
 
 def inspect_queues_demand(
     gcs: FilmsGCSStore,
     *,
     now_epoch: Optional[float] = None,
+    queue_scope: str = "all",
 ) -> Dict[str, Any]:
     """
-    Executes 2 concurrent `list_objects(..., delimiter="/")` calls over `queue/episodes/`
-    and `queue/swap/` (`<= 3 s` budget, `0` `get_json` calls when covering metadata is present).
+    Executes up to 3 concurrent `list_objects(..., delimiter="/")` calls over
+    `platodoomsocial/queue/`, `queue/episodes/`, and `queue/swap/` (`<= 3 s` budget,
+    `0` `get_json` calls when covering metadata is present).
     """
-    from concurrent.futures import ThreadPoolExecutor
-
     t0 = time.perf_counter()
+    scope = normalize_queue_scope(queue_scope)
     eff_now = float(now_epoch) if now_epoch is not None else time.time()
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        fut_ep = pool.submit(_summarize_single_queue_demand, gcs, "episodes", now_epoch=eff_now)
-        fut_sw = pool.submit(_summarize_single_queue_demand, gcs, "swap", now_epoch=eff_now)
-        ep_demand, _ = fut_ep.result()
-        sw_demand, _ = fut_sw.result()
+    part = _list_and_partition_summaries(gcs, queue_scope=scope)
+    ep_demand = _aggregate_queue_demand_from_summaries("episodes", part["episodes"], now_epoch=eff_now)
+    sw_demand = _aggregate_queue_demand_from_summaries("swap", part["swap"], now_epoch=eff_now)
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     any_pending = (ep_demand["pending_compile_count"] + sw_demand["pending_compile_count"]) > 0
     any_gpu = (ep_demand["eligible_gpu_count"] + sw_demand["eligible_gpu_count"]) > 0
     return {
         "ok": True,
+        "queue_scope": scope,
         "elapsed_ms": elapsed_ms,
         "inspected_at": _monotonic_utc_iso(eff_now),
         "episodes": ep_demand,
@@ -755,12 +911,15 @@ def list_batch_queue_jobs(
     include_completed: bool = True,
     limit: int = 200,
     now_epoch: Optional[float] = None,
+    queue_scope: str = "all",
 ) -> Dict[str, Any]:
     """
-    Lists batch jobs in deterministic FIFO display order with generation-keyed LRU caching
-    so Studio UI polling incurs zero `get_json` roundtrips on unchanged jobs.
+    Lists batch jobs in deterministic FIFO display order across `platodoomsocial/queue/` and
+    `queue/{episodes,swap}/` with generation-keyed LRU caching so Studio UI polling incurs zero
+    `get_json` roundtrips on unchanged jobs.
     """
     t0 = time.perf_counter()
+    scope = normalize_queue_scope(queue_scope)
     eff_now = float(now_epoch) if now_epoch is not None else time.time()
     kinds: List[QueueKind] = (
         [normalize_queue_kind(queue_kind)]
@@ -768,52 +927,29 @@ def list_batch_queue_jobs(
         else ["episodes", "swap"]
     )
 
+    part = _list_and_partition_summaries(
+        gcs,
+        queue_scope=scope,
+        queue_kind=(kinds[0] if len(kinds) == 1 else None),
+    )
+
     counts_map: Dict[str, Dict[str, Any]] = {}
     jobs_map: Dict[str, List[Dict[str, Any]]] = {"episodes": [], "swap": []}
 
-    if len(kinds) == 2:
-        from concurrent.futures import ThreadPoolExecutor
-
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            f_ep = pool.submit(_summarize_single_queue_demand, gcs, "episodes", now_epoch=eff_now)
-            f_sw = pool.submit(_summarize_single_queue_demand, gcs, "swap", now_epoch=eff_now)
-            ep_cnt, ep_sums = f_ep.result()
-            sw_cnt, sw_sums = f_sw.result()
-        counts_map["episodes"] = ep_cnt
-        counts_map["swap"] = sw_cnt
-        jobs_map["episodes"] = _hydrate_queue_jobs_for_display(
-            gcs, ep_sums, include_completed=include_completed, limit=limit, now_epoch=eff_now
-        )
-        jobs_map["swap"] = _hydrate_queue_jobs_for_display(
-            gcs, sw_sums, include_completed=include_completed, limit=limit, now_epoch=eff_now
-        )
-    else:
-        only_k = kinds[0]
-        cnt, sums = _summarize_single_queue_demand(gcs, only_k, now_epoch=eff_now)
-        counts_map[only_k] = cnt
-        jobs_map[only_k] = _hydrate_queue_jobs_for_display(
-            gcs, sums, include_completed=include_completed, limit=limit, now_epoch=eff_now
-        )
-        other_k: QueueKind = "swap" if only_k == "episodes" else "episodes"
-        counts_map[other_k] = {
-            "queue_kind": other_k,
-            "pending_compile_count": 0,
-            "queued_count": 0,
-            "stale_reclaimable_count": 0,
-            "active_leased_count": 0,
-            "failed_count": 0,
-            "completed_count": 0,
-            "cancelled_count": 0,
-            "eligible_gpu_count": 0,
-            "required_profiles": [],
-            "needs_turbo_lora": False,
-            "needs_realism_lora": False,
-            "total_hot_objects": 0,
-        }
+    for qk in ("episodes", "swap"):
+        if qk in kinds:
+            sums = part[qk]
+            counts_map[qk] = _aggregate_queue_demand_from_summaries(qk, sums, now_epoch=eff_now)
+            jobs_map[qk] = _hydrate_queue_jobs_for_display(
+                gcs, sums, include_completed=include_completed, limit=limit, now_epoch=eff_now
+            )
+        else:
+            counts_map[qk] = _aggregate_queue_demand_from_summaries(qk, [], now_epoch=eff_now)
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     return {
         "ok": True,
+        "queue_scope": scope,
         "elapsed_ms": elapsed_ms,
         "episodes": jobs_map["episodes"],
         "swap": jobs_map["swap"],
@@ -838,7 +974,11 @@ def _write_new_job_record(
     job_record: Mapping[str, Any],
 ) -> Tuple[Dict[str, Any], str, str]:
     norm = _normalize_and_sync_job_record(job_record)
-    obj_path = job_object_path(norm["queue_kind"], norm["batch_job_id"])
+    obj_path = job_object_path(
+        norm["queue_kind"],
+        norm["batch_job_id"],
+        queue_namespace=norm["queue_namespace"],
+    )
     meta = build_job_custom_metadata(norm)
     written = gcs.put_json(obj_path, norm, if_generation_match=0, custom_metadata=meta)
     gen = str(written.get("generation") or "1")
@@ -1052,9 +1192,14 @@ def enqueue_website_submission_job(
     submission_id: Optional[str] = None,
     submission_object_path: Optional[str] = None,
     max_transient_retries: int = DEFAULT_MAX_TRANSIENT_RETRIES,
+    queue_namespace: str = "studio",
+    source: str = "website",
+    gcs_output_prefix: Optional[str] = None,
+    metadata_object_path: Optional[str] = None,
+    episode_date: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Idempotently creates a `PENDING_COMPILE` website submission job (`source="website"`)
+    Idempotently creates a `PENDING_COMPILE` website or Platodoom Social submission job
     awaiting SSH Server Mac Gemini API prompt compilation.
     """
     if not isinstance(submission_payload, Mapping):
@@ -1064,6 +1209,21 @@ def enqueue_website_submission_job(
     if not cid:
         raise BatchQueueError("INVALID_CHANNEL_ID", "channel_id is required.", status_code=400)
 
+    eff_source = str(source or submission_payload.get("source") or "website").strip().lower()
+    if eff_source not in VALID_JOB_SOURCES:
+        eff_source = "website"
+    eff_ns = (
+        SOCIAL_QUEUE_NAMESPACE
+        if (str(queue_namespace or "").strip().lower() == SOCIAL_QUEUE_NAMESPACE or eff_source == SOCIAL_QUEUE_NAMESPACE)
+        else "studio"
+    )
+    eff_output_prefix = str(gcs_output_prefix or submission_payload.get("gcs_output_prefix") or "").strip().rstrip("/") or None
+    eff_meta_path = (
+        str(metadata_object_path or submission_payload.get("metadata_object_path") or "").strip()
+        or (f"{eff_output_prefix}/metadata.json" if (eff_output_prefix and eff_output_prefix.startswith("platodoomsocial/")) else None)
+    )
+    eff_ep_date = str(episode_date or submission_payload.get("date") or "").strip() or None
+
     explicit_jid: Optional[str] = None
     if submission_id and str(submission_id).strip():
         clean_sub = re.sub(r"[^a-z0-9_-]+", "_", str(submission_id).strip().lower()).strip("_-")
@@ -1071,12 +1231,18 @@ def enqueue_website_submission_job(
         explicit_jid = clean_sub if clean_sub.startswith(("bje_", "bjs_", "bj_")) else f"{prefix}_{clean_sub}"
 
     jid = generate_batch_job_id(qkind, explicit_id=explicit_jid)
-    obj_path = job_object_path(qkind, jid)
+    obj_path = job_object_path(qkind, jid, queue_namespace=eff_ns)
 
     aspect = str(submission_payload.get("aspect_ratio") or "9:16").strip()
     if aspect not in ("9:16", "16:9"):
         aspect = "9:16"
-    rp_id = "swap_hero_30step" if qkind == "swap" else "realism_30step"
+    raw_rp = submission_payload.get("render_profile") or submission_payload.get("render_profile_id")
+    if isinstance(raw_rp, Mapping):
+        rp_id = str(raw_rp.get("profile_id") or "").strip()
+    else:
+        rp_id = str(raw_rp or "").strip()
+    if not rp_id:
+        rp_id = "swap_hero_30step" if qkind == "swap" else "realism_30step"
     exec_mode = "full_swap" if qkind == "swap" else "episode"
     wm_enabled = bool(submission_payload.get("watermark_enabled", True))
     now_iso = _monotonic_utc_iso()
@@ -1085,8 +1251,9 @@ def enqueue_website_submission_job(
         "schema_version": 1,
         "batch_job_id": jid,
         "queue_kind": qkind,
+        "queue_namespace": eff_ns,
         "state": "PENDING_COMPILE",
-        "source": "website",
+        "source": eff_source,
         "channel_id": cid,
         "channel_title": str(submission_payload.get("channel_title") or cid),
         "aspect_ratio": aspect,
@@ -1097,13 +1264,16 @@ def enqueue_website_submission_job(
         "queued_at": None,
         "updated_at": now_iso,
         "completed_at": None,
-        "target_id": str(submission_payload.get("target_id") or ""),
+        "target_id": str(submission_payload.get("target_id") or submission_payload.get("episode_id") or submission_payload.get("job_id") or ""),
+        "gcs_output_prefix": eff_output_prefix,
+        "metadata_object_path": eff_meta_path,
+        "episode_date": eff_ep_date,
         "manifest_object_path": None,
         "submission_object_path": submission_object_path or (
             str(submission_payload["submission_object_path"]) if submission_payload.get("submission_object_path") else None
         ),
         "submission_payload": copy.deepcopy(dict(submission_payload)),
-        "checkpoint_prefix": "",
+        "checkpoint_prefix": f"{eff_output_prefix}/" if eff_output_prefix else "",
         "completed_clips": [],
         "clip_count": 1,
         "progress": {
@@ -1166,6 +1336,7 @@ def transition_compiled_job_to_queued(
     *,
     queue_kind: str,
     compiled_manifest: Mapping[str, Any],
+    job_object_path_override: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Topological Commit Order for SSH Server Mac Gemini Compiler (`PENDING_COMPILE -> QUEUED`):
@@ -1175,8 +1346,11 @@ def transition_compiled_job_to_queued(
     """
     qkind = normalize_queue_kind(queue_kind)
     jid = validate_batch_job_id(batch_job_id)
-    obj_path = job_object_path(qkind, jid)
     gcs: FilmsGCSStore = store._gcs()
+    if job_object_path_override and str(job_object_path_override).strip():
+        obj_path = str(job_object_path_override).strip()
+    else:
+        _, obj_path = resolve_batch_job_location(gcs, jid, queue_kind=qkind)
 
     existing, _ = _get_job_json_cached(gcs, obj_path)
     if existing is None:
@@ -1200,8 +1374,12 @@ def transition_compiled_job_to_queued(
         )
 
     cid = str(compiled_manifest.get("channel_id") or existing["channel_id"])
+    eff_output_prefix = (
+        str(existing.get("gcs_output_prefix") or compiled_manifest.get("gcs_output_prefix") or "").strip().rstrip("/")
+        or None
+    )
     if qkind == "episodes":
-        pub = store.publish_episode_manifest(cid, compiled_manifest)
+        pub = store.publish_episode_manifest(cid, compiled_manifest, gcs_output_prefix=eff_output_prefix)
         norm_m = pub["episode"]
         target_id = str(pub["episode_id"])
         manifest_path = str(pub["object_path"])
@@ -1211,11 +1389,11 @@ def transition_compiled_job_to_queued(
         rp_id = str(rp.get("profile_id") or "realism_30step")
         clip_count = max(1, int(norm_m.get("clip_count") or 1))
         wm_enabled = bool(norm_m.get("watermark_enabled", True))
-        ckpt_prefix = f"channels/{pub['channel_id']}/episodes/{target_id}/"
+        ckpt_prefix = f"{eff_output_prefix}/" if eff_output_prefix else f"channels/{pub['channel_id']}/episodes/{target_id}/"
         exec_mode = "episode"
         win_est = 0
     else:
-        pub = store.publish_swap_job_manifest(cid, compiled_manifest)
+        pub = store.publish_swap_job_manifest(cid, compiled_manifest, gcs_output_prefix=eff_output_prefix)
         norm_m = pub["job"]
         target_id = str(pub["job_id"])
         manifest_path = str(pub["object_path"])
@@ -1226,7 +1404,7 @@ def transition_compiled_job_to_queued(
         rp_id = str(rp.get("profile_id") or "swap_hero_30step")
         clip_count = 1
         wm_enabled = bool(norm_m.get("watermark_enabled", True))
-        ckpt_prefix = f"channels/{pub['channel_id']}/jobs/{target_id}/"
+        ckpt_prefix = f"{eff_output_prefix}/" if eff_output_prefix else f"channels/{pub['channel_id']}/jobs/{target_id}/"
         exec_mode = str(norm_m.get("execution_mode") or "full_swap")
         win_est = int(est.get("estimated_windows") or 1)
 
@@ -1293,11 +1471,13 @@ def claim_next_fifo_job(
     worker_id: str,
     lease_ttl_sec: int = DEFAULT_LEASE_TTL_SEC,
     now_epoch: Optional[float] = None,
+    queue_scope: str = "all",
 ) -> Optional[Tuple[Dict[str, Any], str]]:
     """
-    Scans `queue/<queue_kind>/` (`delimiter="/"`), sorts eligible `QUEUED` + stale-leased jobs
-    strictly ascending by `(queued_at, batch_job_id)`, and atomically claims the head eligible job
-    via `ifGenerationMatch` (`<= 500 ms` budget, `0` duplicate claims under concurrent workers).
+    Scans `platodoomsocial/queue/` and/or `queue/<queue_kind>/` (`delimiter="/"`), sorts eligible
+    `QUEUED` + stale-leased jobs strictly ascending by `(queued_at, batch_job_id)`, and atomically
+    claims the head eligible job via `ifGenerationMatch` (`<= 500 ms` budget, `0` duplicate claims
+    under concurrent workers).
 
     If a crashed worker's stale lease has already exhausted `max_attempts` (`>= 3`), transitions
     that poison job cleanly to `FAILED` (`LEASE_EXPIRED_MAX_RETRIES`) and immediately claims
@@ -1310,14 +1490,9 @@ def claim_next_fifo_job(
     ttl = max(30, int(lease_ttl_sec))
     eff_now = float(now_epoch) if now_epoch is not None else time.time()
 
-    listed = gcs.list_objects(queue_prefix_for_kind(qkind), delimiter="/", max_results=1000)
+    part = _list_and_partition_summaries(gcs, queue_scope=queue_scope, queue_kind=qkind)
     candidates: List[Dict[str, Any]] = []
-    for item in listed.get("items") or []:
-        if not isinstance(item, Mapping):
-            continue
-        s = _extract_index_summary_from_list_item(gcs, item)
-        if s is None:
-            continue
+    for s in part[qkind]:
         st = s["state"]
         exp = float(s["lease_expires_epoch"] or 0.0)
         if st == "QUEUED" or (st in ACTIVE_LEASED_STATES and 0.0 < exp < eff_now):
@@ -1851,6 +2026,147 @@ def fail_or_requeue_batch_job(
     return updated
 
 
+def reclaim_or_fail_expired_leases(
+    gcs: FilmsGCSStore,
+    *,
+    queue_scope: str = "all",
+    now_epoch: Optional[float] = None,
+) -> Dict[str, Any]:
+    """
+    Server-side stale-lease reclamation executed by `batch_orchestrator.py` BEFORE cold-booting
+    any Colab GPU notebook:
+      - Expired leases with `attempt_count >= max_attempts` transition cleanly to terminal `FAILED`
+        (`LEASE_EXPIRED_MAX_RETRIES`) on the Server Mac (`0` wasted GPU units!).
+      - Expired leases with `attempt_count < max_attempts` transition back to `QUEUED` while
+        preserving original `queued_at` and `completed_clips` for immediate FIFO resumption.
+    """
+    from platodoom.gcs_storage import write_social_metadata_json
+
+    eff_now = float(now_epoch) if now_epoch is not None else time.time()
+    part = _list_and_partition_summaries(gcs, queue_scope=queue_scope)
+    bucket = str(getattr(gcs, "bucket", "") or "")
+    reclaimed_ids: List[str] = []
+    failed_ids: List[str] = []
+
+    for qkind in VALID_QUEUE_KINDS:
+        for s in part[qkind]:
+            st = str(s.get("state") or "")
+            exp = float(s.get("lease_expires_epoch") or 0.0)
+            if not (st in ACTIVE_LEASED_STATES and 0.0 < exp < eff_now):
+                continue
+            obj_path = str(s["object_path"])
+            try:
+                raw_doc, gen = gcs.get_json(obj_path, default=None)
+            except GCSStorageError as exc:
+                if exc.status_code == 404:
+                    continue
+                raise
+            if raw_doc is None:
+                continue
+            doc = _normalize_and_sync_job_record(raw_doc)
+            cur_st = doc["state"]
+            cur_exp = float(doc["lease"].get("lease_expires_epoch") or 0.0)
+            if doc["cancel_requested"] or cur_st not in ACTIVE_LEASED_STATES or not (0.0 < cur_exp < eff_now):
+                continue
+
+            now_iso = _monotonic_utc_iso(eff_now)
+            cur_attempts = int(doc["attempts"]["attempt_count"])
+            max_attempts = int(doc["attempts"]["max_attempts"])
+            prev_worker = doc["lease"].get("worker_id")
+            doc["lease"] = {
+                "worker_id": None,
+                "lease_token": None,
+                "claimed_at": None,
+                "heartbeat_at": None,
+                "lease_expires_at": None,
+                "lease_expires_epoch": 0.0,
+            }
+            doc["updated_at"] = now_iso
+
+            if cur_attempts >= max_attempts:
+                err_obj = {
+                    "code": "LEASE_EXPIRED_MAX_RETRIES",
+                    "message": (
+                        f"Worker '{prev_worker}' lease expired after {cur_attempts}/{max_attempts} "
+                        "attempts (session disconnected or timed out)."
+                    ),
+                    "stage": str(doc["progress"].get("stage") or cur_st.lower()),
+                    "retryable": False,
+                    "failed_at": now_iso,
+                }
+                doc["state"] = "FAILED"
+                doc["completed_at"] = now_iso
+                doc["error"] = err_obj
+                doc["progress"]["stage"] = "failed"
+                doc["progress"]["label"] = "FAILED (stale lease retries exhausted)"
+                doc["attempts"]["history"].append(
+                    {
+                        "attempt": cur_attempts,
+                        "worker_id": prev_worker,
+                        "outcome": "LEASE_EXPIRED_MAX_RETRIES",
+                        "timestamp": now_iso,
+                    }
+                )
+                norm_next = _normalize_and_sync_job_record(doc)
+                try:
+                    w_meta = gcs.put_json(
+                        obj_path,
+                        norm_next,
+                        if_generation_match=gen,
+                        custom_metadata=build_job_custom_metadata(norm_next),
+                    )
+                    _cache_put_job_doc(bucket, obj_path, str(w_meta.get("generation") or ""), norm_next)
+                    failed_ids.append(norm_next["batch_job_id"])
+                    out_pfx = str(norm_next.get("gcs_output_prefix") or "")
+                    if out_pfx.startswith("platodoomsocial/"):
+                        try:
+                            write_social_metadata_json(
+                                gcs,
+                                gcs_output_prefix=out_pfx,
+                                updates={"status": "failed", "updated_at": now_iso},
+                            )
+                        except Exception:
+                            pass
+                except GCSStorageError as exc:
+                    if exc.status_code != 412:
+                        raise
+            else:
+                doc["state"] = "QUEUED"
+                if not doc.get("queued_at"):
+                    doc["queued_at"] = doc["created_at"]
+                doc["progress"]["stage"] = "queued_retry"
+                doc["progress"]["label"] = f"QUEUED (stale lease reclaimed after attempt {cur_attempts}/{max_attempts})"
+                doc["attempts"]["history"].append(
+                    {
+                        "attempt": cur_attempts,
+                        "worker_id": prev_worker,
+                        "outcome": "STALE_LEASE_RECLAIMED",
+                        "timestamp": now_iso,
+                    }
+                )
+                norm_next = _normalize_and_sync_job_record(doc)
+                try:
+                    w_meta = gcs.put_json(
+                        obj_path,
+                        norm_next,
+                        if_generation_match=gen,
+                        custom_metadata=build_job_custom_metadata(norm_next),
+                    )
+                    _cache_put_job_doc(bucket, obj_path, str(w_meta.get("generation") or ""), norm_next)
+                    reclaimed_ids.append(norm_next["batch_job_id"])
+                except GCSStorageError as exc:
+                    if exc.status_code != 412:
+                        raise
+
+    return {
+        "ok": True,
+        "reclaimed_count": len(reclaimed_ids),
+        "failed_count": len(failed_ids),
+        "reclaimed_job_ids": reclaimed_ids,
+        "failed_job_ids": failed_ids,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Operator Controls: Cancel, Retry & Hot-to-Cold Archive Rotation
 # ---------------------------------------------------------------------------
@@ -1861,19 +2177,44 @@ def resolve_batch_job_location(
     queue_kind: Optional[str] = None,
 ) -> Tuple[QueueKind, str]:
     jid = validate_batch_job_id(batch_job_id)
-    if queue_kind and str(queue_kind).strip().lower() not in ("all", "*"):
-        qkind = normalize_queue_kind(queue_kind)
-        p = job_object_path(qkind, jid)
+    req_kind: Optional[QueueKind] = (
+        normalize_queue_kind(queue_kind)
+        if (queue_kind and str(queue_kind).strip().lower() not in ("all", "*"))
+        else None
+    )
+
+    # Probe platodoomsocial/queue/<batch_job_id>.json first
+    social_path = job_object_path(req_kind or "episodes", jid, queue_namespace=SOCIAL_QUEUE_NAMESPACE)
+    social_head = gcs.head_object(social_path)
+    if social_head is not None:
+        meta = social_head.get("metadata") if isinstance(social_head.get("metadata"), Mapping) else {}
+        raw_q = str(meta.get("bj_queue") or meta.get("bj_kind") or "").strip().lower()
+        if raw_q in ("swap", "swaps", "character_swap", "character-swap"):
+            found_qk: QueueKind = "swap"
+        elif raw_q in ("episode", "episodes", "scene", "scenes", "ref2va"):
+            found_qk = "episodes"
+        elif jid.startswith("bjs_"):
+            found_qk = "swap"
+        elif jid.startswith("bje_"):
+            found_qk = "episodes"
+        else:
+            doc, _ = _get_job_json_cached(gcs, social_path)
+            found_qk = "swap" if (doc and doc.get("queue_kind") == "swap") else "episodes"
+        if req_kind is None or req_kind == found_qk:
+            return found_qk, social_path
+
+    if req_kind is not None:
+        p = job_object_path(req_kind, jid, queue_namespace="studio")
         if gcs.head_object(p) is not None:
-            return qkind, p
-        raise BatchQueueError("BATCH_JOB_NOT_FOUND", f"Batch job '{jid}' was not found in queue '{qkind}'.", status_code=404)
+            return req_kind, p
+        raise BatchQueueError("BATCH_JOB_NOT_FOUND", f"Batch job '{jid}' was not found in queue '{req_kind}'.", status_code=404)
 
     # Fast prefix heuristic first (bje_* -> episodes, bjs_* -> swap), then fallback check
     ordered: Tuple[QueueKind, QueueKind] = (
         ("swap", "episodes") if jid.startswith("bjs_") else ("episodes", "swap")
     )
     for qk in ordered:
-        p = job_object_path(qk, jid)
+        p = job_object_path(qk, jid, queue_namespace="studio")
         if gcs.head_object(p) is not None:
             return qk, p
     raise BatchQueueError("BATCH_JOB_NOT_FOUND", f"Batch job '{jid}' was not found in episodes or swap queues.", status_code=404)
@@ -1955,7 +2296,7 @@ def retry_batch_job(
 
     manifest_path = existing.get("manifest_object_path")
     has_valid_manifest = bool(manifest_path and gcs.head_object(manifest_path) is not None)
-    if not has_valid_manifest and not (existing["source"] == "website" and existing.get("submission_payload")):
+    if not has_valid_manifest and not (existing["source"] in ("website", "platodoomsocial") and existing.get("submission_payload")):
         raise BatchQueueError(
             "MISSING_JOB_MANIFEST",
             f"Cannot retry job '{existing['batch_job_id']}': manifest '{manifest_path}' does not exist in GCS.",
@@ -2022,11 +2363,13 @@ def archive_expired_terminal_jobs(
     older_than_hours: float = DEFAULT_ARCHIVE_AFTER_HOURS,
     max_to_archive: int = 50,
     now_epoch: Optional[float] = None,
+    queue_scope: str = "all",
 ) -> int:
     """
     Compacts terminal `COMPLETED` and `CANCELLED` job records older than `older_than_hours`
-    (plus stale `FAILED` jobs older than 90 days) into `queue/<kind>/archive/<YYYY-MM>/<id>.json`
-    so hot `delimiter="/"` queue scans stay `O(active_hot_set)` indefinitely.
+    (plus stale `FAILED` jobs older than 90 days) into `platodoomsocial/queue/archive/<YYYY-MM>/<id>.json`
+    and `queue/<kind>/archive/<YYYY-MM>/<id>.json` so hot `delimiter="/"` queue scans stay
+    `O(active_hot_set)` indefinitely.
     """
     eff_now = float(now_epoch) if now_epoch is not None else time.time()
     cutoff_terminal = eff_now - max(0.0, float(older_than_hours)) * 3600.0
@@ -2034,18 +2377,13 @@ def archive_expired_terminal_jobs(
     remaining_budget = max(1, int(max_to_archive))
     archived_count = 0
 
+    part = _list_and_partition_summaries(gcs, queue_scope=queue_scope)
     for qkind in VALID_QUEUE_KINDS:
         if remaining_budget <= 0:
             break
-        listed = gcs.list_objects(queue_prefix_for_kind(qkind), delimiter="/", max_results=1000)
-        for item in listed.get("items") or []:
+        for s in part[qkind]:
             if remaining_budget <= 0:
                 break
-            if not isinstance(item, Mapping):
-                continue
-            s = _extract_index_summary_from_list_item(gcs, item)
-            if s is None:
-                continue
             st = s["state"]
             if st not in TERMINAL_STATES:
                 continue
@@ -2058,10 +2396,12 @@ def archive_expired_terminal_jobs(
                 continue
 
             src_path = str(s["object_path"])
+            q_ns = str(s.get("queue_namespace") or (SOCIAL_QUEUE_NAMESPACE if src_path.startswith(SOCIAL_QUEUE_PREFIX) else "studio"))
             dst_path = archive_object_path(
                 qkind,
                 str(s["batch_job_id"]),
                 timestamp_iso=str(s.get("created_at") or s.get("updated_at") or ""),
+                queue_namespace=q_ns,
             )
             gcs.copy_or_move_object(src_path, dst_path, delete_source=True, conflict_policy="skip")
             archived_count += 1

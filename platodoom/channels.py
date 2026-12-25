@@ -8955,6 +8955,87 @@ class ChannelGCSStore:
                     "drive_rel_path": f"{ep_prefix}episode.json",
                 }
             )
+
+        # Hydrate catalog-indexed platodoomsocial/<YYYY-MM-DD>/<episode_id> scene entries for this channel
+        for vid, cat_entry in catalog_by_vid.items():
+            if vid in grouped:
+                continue
+            if str(cat_entry.get("video_kind") or "scene").strip().lower() != "scene":
+                continue
+            raw_prefix = str(cat_entry.get("gcs_prefix") or "").strip().strip("/")
+            if not raw_prefix:
+                meta_p = str(cat_entry.get("meta_path") or "").strip()
+                if "/" in meta_p:
+                    raw_prefix = meta_p.rsplit("/", 1)[0].strip("/")
+            if not raw_prefix.startswith("platodoomsocial/"):
+                continue
+            ep_prefix = f"{raw_prefix}/"
+            m_path = str(cat_entry.get("master_video_path") or "").strip() or None
+            wm_path = str(cat_entry.get("watermarked_video_path") or "").strip() or None
+            web_path = str(cat_entry.get("web_video_path") or "").strip() or None
+            poster_path = str(cat_entry.get("poster_path") or "").strip() or None
+            master_media_url = self._build_media_url(m_path, "") if m_path else None
+            watermarked_media_url = self._build_media_url(wm_path, "") if wm_path else None
+            web_video_url = self._build_media_url(web_path, "") if web_path else None
+            preview_video_url = web_video_url or watermarked_media_url or master_media_url
+            created_at = str(cat_entry.get("created_at") or "").strip()
+            modified_time = str(cat_entry.get("updated_at") or created_at).strip()
+            episodes.append(
+                {
+                    "episode_id": vid,
+                    "video_id": vid,
+                    "channel_id": cid,
+                    "video_kind": "scene",
+                    "source": str(cat_entry.get("source") or "platodoomsocial"),
+                    "object_prefix": ep_prefix,
+                    "gcs_prefix": raw_prefix,
+                    "meta_path": str(cat_entry.get("meta_path") or f"{ep_prefix}video_meta.json"),
+                    "gcs_uri": f"gs://{bucket}/{ep_prefix}episode.json",
+                    "web_view_link": self.gcs_console_prefix_url(ep_prefix),
+                    "gcs_console_url": self.gcs_console_prefix_url(ep_prefix),
+                    "created_at": created_at,
+                    "modified_time": modified_time,
+                    "has_manifest": True,
+                    "manifest_object_path": f"{ep_prefix}episode.json",
+                    "rendered_clips": [],
+                    "rendered_clip_count": 1,
+                    "has_master": bool(m_path),
+                    "master_file_id": self._encode_id(m_path) if m_path else None,
+                    "master_object_path": m_path,
+                    "master_gcs_uri": f"gs://{bucket}/{m_path}" if m_path else None,
+                    "master_name": Path(m_path).name if m_path else None,
+                    "master_size_bytes": 0,
+                    "master_media_url": master_media_url,
+                    "master_web_view_link": self.gcs_console_object_url(m_path) if m_path else None,
+                    "has_watermarked_master": bool(wm_path),
+                    "watermarked_file_id": self._encode_id(wm_path) if wm_path else None,
+                    "watermarked_object_path": wm_path,
+                    "watermarked_name": Path(wm_path).name if wm_path else None,
+                    "watermarked_media_url": watermarked_media_url,
+                    "watermarked_web_view_link": self.gcs_console_object_url(wm_path) if wm_path else None,
+                    "has_web_video": bool(web_path),
+                    "web_video_object_path": web_path,
+                    "web_video_url": web_video_url,
+                    "preview_video_url": preview_video_url,
+                    "is_rendered": bool(preview_video_url),
+                    "has_poster": bool(poster_path),
+                    "poster_object_path": poster_path,
+                    "poster_url": self._build_thumb_url(poster_path, "") if poster_path else None,
+                    "video_meta": dict(cat_entry),
+                    "hidden": bool(cat_entry.get("hidden", False)),
+                    "tags": list(cat_entry.get("tags") or []),
+                    "creator": str(cat_entry.get("creator") or "").strip(),
+                    "title": str(cat_entry.get("title") or "").strip(),
+                    "description": str(cat_entry.get("description") or "").strip(),
+                    "aspect_ratio": str(cat_entry.get("aspect_ratio") or "9:16").strip(),
+                    "watermarked": bool(cat_entry.get("watermarked", wm_path is not None)),
+                    "notebook_name": None,
+                    "notebook_object_path": None,
+                    "notebook_download_url": None,
+                    "colab_url": None,
+                    "drive_rel_path": f"{ep_prefix}episode.json",
+                }
+            )
         episodes.sort(key=lambda e: str(e.get("modified_time") or ""), reverse=True)
         return episodes
 
@@ -8974,7 +9055,7 @@ class ChannelGCSStore:
         if not obj_path:
             raw_id = str(ref.get("id") or ref.get("drive_file_id") or "").strip()
             decoded = urllib.parse.unquote(raw_id)
-            if decoded.startswith(("refs/", "channels/", "studio_assets/", "feeds/")):
+            if decoded.startswith(("refs/", "channels/", "studio_assets/", "feeds/", "platodoomsocial/")):
                 obj_path = decoded
         name = str(ref.get("name") or ref.get("drive_name") or "").strip()
         if not obj_path and name:
@@ -9089,17 +9170,34 @@ class ChannelGCSStore:
         self,
         channel_id: str,
         manifest: Mapping[str, Any],
+        *,
+        gcs_output_prefix: Optional[str] = None,
     ) -> Dict[str, Any]:
+        from platodoom.gcs_storage import validate_gcs_object_path
+
         cid = validate_channel_id(channel_id)
         gcs = self._gcs()
         bucket = gcs.require_bucket()
         normalized = validate_episode_manifest(manifest, strict_profile=True, gcs_bucket=bucket)
         normalized["channel_id"] = cid
         normalized["gcs_bucket"] = bucket
-        verified_assets = self.validate_episode_assets_on_gcs(normalized)
+        raw_source = str(manifest.get("source") or "").strip()
+        if raw_source:
+            normalized["source"] = raw_source
 
         ep_id = normalized["episode_id"]
-        obj_path = f"channels/{cid}/episodes/{ep_id}/episode.json"
+        clean_output_prefix = str(gcs_output_prefix or manifest.get("gcs_output_prefix") or "").strip().strip("/")
+        if clean_output_prefix:
+            obj_path = validate_gcs_object_path(f"{clean_output_prefix}/episode.json")
+            normalized["gcs_output_prefix"] = clean_output_prefix
+            ep_prefix = f"{clean_output_prefix}/"
+        else:
+            obj_path = f"channels/{cid}/episodes/{ep_id}/episode.json"
+            ep_prefix = f"channels/{cid}/episodes/{ep_id}/"
+            clean_output_prefix = ep_prefix.rstrip("/")
+
+        verified_assets = self.validate_episode_assets_on_gcs(normalized)
+
         saved = gcs.put_json(
             obj_path,
             normalized,
@@ -9111,13 +9209,13 @@ class ChannelGCSStore:
             self.sync_watermark_logo_to_gcs()
             watermark_logo_synced = True
 
-        ep_prefix = f"channels/{cid}/episodes/{ep_id}/"
         return {
             "ok": True,
             "episode_id": ep_id,
             "channel_id": cid,
             "bucket": bucket,
             "object_path": obj_path,
+            "gcs_output_prefix": clean_output_prefix,
             "gcs_uri": saved.get("gcs_uri") or f"gs://{bucket}/{obj_path}",
             "generation": str(saved.get("generation") or ""),
             "episode_folder_link": self.gcs_console_prefix_url(ep_prefix),
@@ -9319,6 +9417,91 @@ class ChannelGCSStore:
                     "run_receipt": run_receipt,
                 }
             )
+
+        # Hydrate catalog-indexed platodoomsocial/<YYYY-MM-DD>/<episode_id> swap entries for this channel
+        for vid, cat_entry in catalog_by_vid.items():
+            if vid in grouped:
+                continue
+            if str(cat_entry.get("video_kind") or "scene").strip().lower() != "swap":
+                continue
+            raw_prefix = str(cat_entry.get("gcs_prefix") or "").strip().strip("/")
+            if not raw_prefix:
+                meta_p = str(cat_entry.get("meta_path") or "").strip()
+                if "/" in meta_p:
+                    raw_prefix = meta_p.rsplit("/", 1)[0].strip("/")
+            if not raw_prefix.startswith("platodoomsocial/"):
+                continue
+            job_prefix = f"{raw_prefix}/"
+            v_path = str(cat_entry.get("master_video_path") or "").strip() or None
+            wm_path = str(cat_entry.get("watermarked_video_path") or "").strip() or None
+            web_path = str(cat_entry.get("web_video_path") or "").strip() or None
+            poster_path = str(cat_entry.get("poster_path") or "").strip() or None
+            web_video_url = self._build_media_url(web_path, "") if web_path else None
+            video_media_url = self._build_media_url(v_path, "") if v_path else None
+            watermarked_media_url = self._build_media_url(wm_path, "") if wm_path else None
+            preview_video_url = web_video_url or watermarked_media_url or video_media_url
+            modified_time = str(cat_entry.get("updated_at") or cat_entry.get("created_at") or "").strip()
+            jobs.append(
+                {
+                    "job_id": vid,
+                    "video_id": vid,
+                    "channel_id": cid,
+                    "video_kind": "swap",
+                    "source": str(cat_entry.get("source") or "platodoomsocial"),
+                    "object_prefix": job_prefix,
+                    "gcs_prefix": raw_prefix,
+                    "meta_path": str(cat_entry.get("meta_path") or f"{job_prefix}video_meta.json"),
+                    "gcs_uri": f"gs://{bucket}/{job_prefix}swap_job.json",
+                    "web_view_link": self.gcs_console_prefix_url(job_prefix),
+                    "gcs_console_url": self.gcs_console_prefix_url(job_prefix),
+                    "modified_time": modified_time,
+                    "status": "rendered",
+                    "status_label": "Rendered",
+                    "has_manifest": True,
+                    "manifest_object_path": f"{job_prefix}swap_job.json",
+                    "has_mask_preview": False,
+                    "mask_preview_is_video": False,
+                    "mask_preview_object_path": None,
+                    "mask_preview_url": None,
+                    "mask_preview_media_url": None,
+                    "has_video": bool(v_path or web_path),
+                    "video_file_id": self._encode_id(v_path) if v_path else None,
+                    "video_object_path": v_path,
+                    "video_gcs_uri": f"gs://{bucket}/{v_path}" if v_path else None,
+                    "video_name": Path(v_path).name if v_path else None,
+                    "video_size_bytes": 0,
+                    "video_media_url": video_media_url,
+                    "video_web_view_link": self.gcs_console_object_url(v_path) if v_path else None,
+                    "watermark_applied": bool(cat_entry.get("watermarked", wm_path is not None)),
+                    "has_watermarked_video": bool(wm_path),
+                    "watermarked_file_id": self._encode_id(wm_path) if wm_path else None,
+                    "watermarked_object_path": wm_path,
+                    "watermarked_name": Path(wm_path).name if wm_path else None,
+                    "watermarked_media_url": watermarked_media_url,
+                    "watermarked_web_view_link": self.gcs_console_object_url(wm_path) if wm_path else None,
+                    "has_web_video": bool(web_path),
+                    "web_video_object_path": web_path,
+                    "web_video_url": web_video_url,
+                    "preview_video_url": preview_video_url,
+                    "is_rendered": bool(preview_video_url),
+                    "has_poster": bool(poster_path),
+                    "poster_object_path": poster_path,
+                    "poster_url": self._build_thumb_url(poster_path, "") if poster_path else None,
+                    "video_meta": dict(cat_entry),
+                    "hidden": bool(cat_entry.get("hidden", False)),
+                    "tags": list(cat_entry.get("tags") or []),
+                    "creator": str(cat_entry.get("creator") or "").strip(),
+                    "title": str(cat_entry.get("title") or "").strip(),
+                    "description": str(cat_entry.get("description") or "").strip(),
+                    "aspect_ratio": str(cat_entry.get("aspect_ratio") or "9:16").strip(),
+                    "colab_url": None,
+                    "notebook_name": CHARACTER_SWAP_NOTEBOOK_NAME,
+                    "notebook_download_url": None,
+                    "drive_rel_path": f"{job_prefix}swap_job.json",
+                    "job_manifest": None,
+                    "run_receipt": None,
+                }
+            )
         jobs.sort(key=lambda j: str(j.get("modified_time") or ""), reverse=True)
         return jobs
 
@@ -9392,8 +9575,11 @@ class ChannelGCSStore:
         self,
         channel_id: str,
         manifest: Mapping[str, Any],
+        *,
+        gcs_output_prefix: Optional[str] = None,
     ) -> Dict[str, Any]:
         from platodoom.character_swap import validate_swap_job_manifest
+        from platodoom.gcs_storage import validate_gcs_object_path
 
         cid = validate_channel_id(channel_id)
         if get_channel_kind(cid, env=self._eff_env()) != CHANNEL_KIND_CHARACTER_SWAP:
@@ -9405,10 +9591,22 @@ class ChannelGCSStore:
         gcs = self._gcs()
         bucket = gcs.require_bucket()
         normalized = validate_swap_job_manifest(manifest, channel_id=cid, gcs_bucket=bucket)
-        verified_assets = self.validate_swap_job_assets_on_gcs(normalized)
+        raw_source = str(manifest.get("source") or "").strip()
+        if raw_source:
+            normalized["source"] = raw_source
 
         job_id = normalized["job_id"]
-        obj_path = f"channels/{cid}/jobs/{job_id}/swap_job.json"
+        clean_output_prefix = str(gcs_output_prefix or manifest.get("gcs_output_prefix") or "").strip().strip("/")
+        if clean_output_prefix:
+            obj_path = validate_gcs_object_path(f"{clean_output_prefix}/swap_job.json")
+            normalized["gcs_output_prefix"] = clean_output_prefix
+            job_prefix = f"{clean_output_prefix}/"
+        else:
+            obj_path = f"channels/{cid}/jobs/{job_id}/swap_job.json"
+            job_prefix = f"channels/{cid}/jobs/{job_id}/"
+            clean_output_prefix = job_prefix.rstrip("/")
+
+        verified_assets = self.validate_swap_job_assets_on_gcs(normalized)
         saved = gcs.put_json(obj_path, normalized)
 
         watermark_logo_synced = False
@@ -9416,7 +9614,6 @@ class ChannelGCSStore:
             self.sync_watermark_logo_to_gcs()
             watermark_logo_synced = True
 
-        job_prefix = f"channels/{cid}/jobs/{job_id}/"
         return {
             "ok": True,
             "job_id": job_id,
@@ -9424,6 +9621,7 @@ class ChannelGCSStore:
             "channel_kind": CHANNEL_KIND_CHARACTER_SWAP,
             "bucket": bucket,
             "object_path": obj_path,
+            "gcs_output_prefix": clean_output_prefix,
             "gcs_uri": saved.get("gcs_uri") or f"gs://{bucket}/{obj_path}",
             "generation": str(saved.get("generation") or ""),
             "job_folder_link": self.gcs_console_prefix_url(job_prefix),

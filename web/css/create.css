@@ -547,9 +547,231 @@
   max-width: 120px;
 }
 
-.selected-chip-x {
+.selected-chip-x,
+.selected-chip-remove {
   color: #ff99a4;
   font-weight: 700;
+  background: transparent;
+  border: 0;
+  padding: 0 2px;
+  cursor: pointer;
+  line-height: 1;
+}
+
+.selected-chip.has-retention {
+  padding: 3px 6px;
+  gap: 5px;
+}
+
+.selected-chip.is-style-chip {
+  border-color: rgba(242, 184, 75, 0.58);
+}
+
+.selected-chip-slot {
+  font-size: 9px;
+  color: #82abb5;
+  font-weight: 700;
+}
+
+.chip-retention-select {
+  height: 20px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: #0d1d24;
+  border: 1px solid rgba(123, 216, 230, 0.42);
+  color: var(--pd-cyan-hot);
+  font-family: var(--font-lcd);
+  font-size: 9.5px;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  cursor: pointer;
+}
+
+.chip-retention-fixed {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(242, 184, 75, 0.16);
+  border: 1px solid rgba(242, 184, 75, 0.58);
+  color: #ffe29e;
+  font-family: var(--font-lcd);
+  font-size: 8.5px;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+/* FS-035 Production Controls Panel (Visual Style, 3-Way Render Profile, Dialogue, Frames) */
+.prod-controls-panel {
+  min-width: 0;
+  padding: 7px 8px;
+  border-radius: 9px;
+  background: rgba(9, 16, 20, 0.78);
+  border: 1px solid rgba(155, 168, 162, 0.24);
+  box-shadow: var(--bevel-recessed);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.prod-row {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.prod-field-label {
+  flex: 0 0 auto;
+  font-family: var(--font-lcd);
+  font-size: 9.5px;
+  letter-spacing: 0.07em;
+  color: #9fc0c7;
+  text-transform: uppercase;
+}
+
+.prod-select {
+  height: 26px;
+  font-size: 10.5px;
+}
+
+.prod-custom-style-input {
+  height: 28px;
+  padding: 4px 8px;
+  font-size: 10.5px;
+}
+
+.prod-profile-block {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.prod-sub-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.prod-lock-hint {
+  font-family: var(--font-lcd);
+  font-size: 8.5px;
+  letter-spacing: 0.05em;
+  color: #f2c66d;
+  text-transform: uppercase;
+  text-align: right;
+}
+
+.prod-profile-seg {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.prod-profile-seg-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.prod-seg-btn {
+  min-width: 0;
+  height: 27px;
+  padding: 0 4px;
+  border-radius: 6px;
+  font-family: var(--font-lcd);
+  font-size: clamp(8.5px, 2.25vw, 9.5px);
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: #b7cbd0;
+  background: linear-gradient(180deg, #434f54 0%, #242d31 100%);
+  border: 1px solid #12181b;
+  box-shadow: var(--bevel-raised);
+  transition: border-color 120ms ease, opacity 120ms ease;
+}
+
+.prod-seg-btn.is-active {
+  color: #04151a;
+  font-weight: 700;
+  background: linear-gradient(180deg, #d6feff 0%, #71dced 50%, #37b4ca 100%);
+  border-color: #166273;
+  box-shadow: var(--cyan-pod-shadow);
+}
+
+.prod-seg-btn.is-locked,
+.prod-seg-btn:disabled {
+  opacity: 0.36;
+  cursor: not-allowed;
+  filter: grayscale(0.45);
+}
+
+.prod-inline-grid {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+  gap: 6px;
+  align-items: center;
+}
+
+.prod-toggle-btn {
+  min-width: 0;
+  height: 27px;
+  padding: 0 7px;
+  border-radius: 6px;
+  background: linear-gradient(180deg, #354045 0%, #1c2428 100%);
+  border: 1px solid rgba(155, 168, 162, 0.32);
+  color: #b3c9ce;
+  font-family: var(--font-lcd);
+  font-size: clamp(8.5px, 2.25vw, 9.5px);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.prod-toggle-btn.is-on {
+  color: #d6feff;
+  border-color: rgba(123, 216, 230, 0.72);
+  background: linear-gradient(180deg, #164854 0%, #0b242c 100%);
+  box-shadow: 0 0 10px rgba(94, 224, 245, 0.25);
+}
+
+.prod-toggle-btn.is-voice-locked {
+  border-color: rgba(242, 184, 75, 0.72);
+  color: #ffe3a8;
+  opacity: 0.92;
+  cursor: not-allowed;
+}
+
+.prod-toggle-led {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #3a4c52;
+  flex-shrink: 0;
+}
+
+.prod-toggle-btn.is-on .prod-toggle-led {
+  background: var(--pd-cyan-hot);
+  box-shadow: 0 0 8px var(--pd-cyan-glow);
+}
+
+.prod-toggle-btn.is-voice-locked .prod-toggle-led {
+  background: var(--pd-amber);
+  box-shadow: 0 0 8px rgba(242, 184, 75, 0.85);
+}
+
+.prod-frames-wrap {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
 }
 
 /* 4-Column Riveted Pewter Reference Tray */
