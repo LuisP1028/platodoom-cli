@@ -444,6 +444,13 @@ class WebApiArchitectureAndDagTests(unittest.TestCase):
                 "non_diegetic_music": "None.",
             }
 
+        cls.triggered_queues: List[str] = []
+
+        def _fake_trigger(*, queue_kind: Optional[str] = None, **_kwargs: Any) -> Dict[str, Any]:
+            if queue_kind:
+                cls.triggered_queues.append(str(queue_kind))
+            return {"ok": True, "triggered": True, "reason": "test_stub", "queue_kind": queue_kind}
+
         cls.service = WebApiService(
             gcs_store=cls.gcs,
             config={
@@ -454,6 +461,7 @@ class WebApiArchitectureAndDagTests(unittest.TestCase):
             env=cls.env,
             ortho_generator_fn=lambda prompt, refs, view: cls.valid_ortho_png,
             genai_client_fn=_fake_genai_compiler,
+            orchestrator_trigger_fn=_fake_trigger,
         )
         cls.api_httpd = WebApiHTTPServer(
             ("127.0.0.1", 0),
@@ -764,7 +772,7 @@ class WebApiArchitectureAndDagTests(unittest.TestCase):
         )
         self.assertEqual(cvd, 400)
 
-        # Valid Custom Scene with blank scenario (auto Seed Bank draw) + 16:9 toggle + tampered profile/clip_count ignored
+        # Valid Custom Scene with blank scenario (auto Seed Bank draw) + 16:9 toggle + FS-035 turbo_8step profile & locked 1 clip
         valid_scene = json.dumps(
             {
                 "channel_id": "knightcore",
@@ -772,7 +780,7 @@ class WebApiArchitectureAndDagTests(unittest.TestCase):
                 "scenario": "",
                 "aspect_ratio": "16:9",
                 "clip_count": 5,  # Must be ignored -> locked to 1
-                "render_profile": "turbo_8step",  # Must be ignored -> locked to realism_30step
+                "render_profile": "turbo_8step",  # FS-035 honors 3-way profile selection
                 "rng_seed": 7,
             }
         ).encode("utf-8")
@@ -788,17 +796,19 @@ class WebApiArchitectureAndDagTests(unittest.TestCase):
         self.assertEqual(sc_res["queue_kind"], "episodes")
         self.assertGreaterEqual(sc_res["queue_position"], 1)
         self.assertIn("Queued — #", sc_res["status_label"])
-        self.assertEqual(sc_res["job"]["render_profile_id"], "realism_30step")
+        self.assertEqual(sc_res["job"]["render_profile_id"], "turbo_8step")
         self.assertEqual(sc_res["job"]["aspect_ratio"], "16:9")
+        self.assertTrue(str(sc_res.get("gcs_prefix") or "").startswith("platodoomsocial/"))
+        self.assertIn(sc_res["metadata_path"], self.gcs_state.objects)
 
         # Simulate Colab FIFO worker claiming, rendering, and completing job -> verify GET /api/web/jobs/<id>
         jid = sc_res["batch_job_id"]
         claimed_res = claim_next_fifo_job(self.gcs, "episodes", worker_id="test-colab-worker")
         self.assertIsNotNone(claimed_res)
         assert claimed_res is not None
-        claimed_doc = claimed_res[0] if isinstance(claimed_res, tuple) else claimed_res
+        claimed_doc, job_path = claimed_res
+        self.assertEqual(job_path, f"platodoomsocial/queue/{jid}.json")
         lease_token = claimed_doc["lease"]["lease_token"]
-        job_path = f"queue/episodes/{jid}.json"
 
         record_job_progress(
             self.gcs,
@@ -810,17 +820,19 @@ class WebApiArchitectureAndDagTests(unittest.TestCase):
         )
         r_code, _, r_raw = _http_request(f"{self.api_base}/api/web/jobs/{jid}")
         self.assertEqual(r_code, 200)
-        self.assertEqual(json.loads(r_raw.decode("utf-8"))["status_label"], "Rendering in Batch")
+        self.assertEqual(json.loads(r_raw.decode("utf-8"))["status_label"], "Rendering")
 
+        ep_prefix = sc_res["gcs_prefix"]
+        ep_id = sc_res["episode_id"]
         complete_batch_job(
             self.gcs,
             job_path,
             lease_token=lease_token,
             outputs={
-                "video_id": "ep_test_001",
+                "video_id": ep_id,
                 "channel_id": "knightcore",
-                "web_video_path": "channels/knightcore/episodes/ep_test_001/web_ep_test_001.mp4",
-                "poster_path": "channels/knightcore/episodes/ep_test_001/poster_ep_test_001.jpg",
+                "web_video_path": f"{ep_prefix}/web_{ep_id}.mp4",
+                "poster_path": f"{ep_prefix}/poster_{ep_id}.jpg",
             },
         )
         done_code, _, done_raw = _http_request(f"{self.api_base}/api/web/jobs/{jid}")
@@ -828,8 +840,8 @@ class WebApiArchitectureAndDagTests(unittest.TestCase):
         done_view = json.loads(done_raw.decode("utf-8"))
         self.assertEqual(done_view["state"], "COMPLETED")
         self.assertEqual(done_view["status_label"], "Live in Feed!")
-        self.assertTrue(done_view["outputs"]["public_web_video_url"].endswith("/web_ep_test_001.mp4"))
-        self.assertTrue(done_view["outputs"]["public_poster_url"].endswith("/poster_ep_test_001.jpg"))
+        self.assertTrue(done_view["outputs"]["public_web_video_url"].endswith(f"/web_{ep_id}.mp4"))
+        self.assertTrue(done_view["outputs"]["public_poster_url"].endswith(f"/poster_{ep_id}.jpg"))
 
     def test_07_character_swap_validation_and_pending_compile_fallback(self) -> None:
         """Verifies Character Swap single-character, <=15s, required target_description, and 202 PENDING_COMPILE fallback."""
@@ -929,10 +941,16 @@ class WebApiArchitectureAndDagTests(unittest.TestCase):
         )
         self.assertIn("com.platodoom.web-api.plist", plists)
         self.assertIn("com.platodoom.cloudflared.plist", plists)
+        self.assertIn("com.platodoom.social-safety-check.plist", plists)
         api_plist_xml = plists["com.platodoom.web-api.plist"].decode("utf-8")
         self.assertIn("<string>com.platodoom.web-api</string>", api_plist_xml)
         self.assertIn("<string>https://luisp1028.github.io</string>", api_plist_xml)
         self.assertTrue(api_plist_xml.startswith('<?xml version="1.0" encoding="UTF-8"?>'))
+        safety_plist_xml = plists["com.platodoom.social-safety-check.plist"].decode("utf-8")
+        self.assertIn("<string>com.platodoom.social-safety-check</string>", safety_plist_xml)
+        self.assertIn("<key>StartInterval</key>", safety_plist_xml)
+        self.assertIn("<integer>300</integer>", safety_plist_xml)
+        self.assertIn("<string>--social-safety-check</string>", safety_plist_xml)
 
         # Verify CLI entrypoints (`platodoom/cli.py web-api --help` & `server/app.py --help`) cold-boot cleanly
         for script_args in (

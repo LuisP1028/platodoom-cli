@@ -195,23 +195,64 @@ export function createApiClient(config) {
     music_ref,
     scenario,
     aspect_ratio,
+    visual_style,
+    render_profile,
+    dialogue_mode,
+    num_frames,
     creator,
     title,
     description,
   }) {
+    const cleanVisuals = (Array.isArray(visual_refs) ? visual_refs : []).map((ref) => {
+      const copy = { ...ref };
+      const isStyle =
+        String(copy.kind || '').toLowerCase() === 'style' ||
+        String(copy.category || '').toLowerCase() === 'styles' ||
+        String(copy.object_path || '').startsWith('refs/styles/');
+      if (isStyle) {
+        copy.kind = 'style';
+        copy.category = 'styles';
+        copy.retention_mode = 'attribute_transfer';
+      } else if (copy.retention_mode) {
+        copy.retention_mode = String(copy.retention_mode).trim();
+      }
+      return copy;
+    });
+
+    const cleanVoices = (Array.isArray(voice_refs) ? voice_refs : []).map((vref) => {
+      const copy = { ...vref };
+      delete copy.retention_mode;
+      delete copy.retention_override;
+      return copy;
+    });
+
+    const payload = {
+      channel_id,
+      visual_refs: cleanVisuals,
+      voice_refs: cleanVoices,
+      music_ref: music_ref || null,
+      scenario: String(scenario || '').trim(),
+      aspect_ratio: aspect_ratio === '16:9' ? '16:9' : '9:16',
+      creator: String(creator || '').trim(),
+      title: String(title || '').trim(),
+      description: String(description || '').trim(),
+    };
+    if (visual_style !== undefined && visual_style !== null && visual_style !== '') {
+      payload.visual_style = visual_style;
+    }
+    if (render_profile) {
+      payload.render_profile = String(render_profile).trim();
+    }
+    if (dialogue_mode) {
+      payload.dialogue_mode = String(dialogue_mode).trim();
+    }
+    if (num_frames !== undefined && num_frames !== null) {
+      payload.num_frames = Number(num_frames);
+    }
+
     return requestJson('/api/web/submit/scene', {
       method: 'POST',
-      body: {
-        channel_id,
-        visual_refs,
-        voice_refs,
-        music_ref: music_ref || null,
-        scenario: String(scenario || '').trim(),
-        aspect_ratio: aspect_ratio === '16:9' ? '16:9' : '9:16',
-        creator: String(creator || '').trim(),
-        title: String(title || '').trim(),
-        description: String(description || '').trim(),
-      },
+      body: payload,
       timeoutMs: 50000,
     });
   }
@@ -220,20 +261,25 @@ export function createApiClient(config) {
     character_image,
     source_video,
     target_description,
+    render_profile,
     creator,
     title,
     description,
   }) {
+    const payload = {
+      character_image,
+      source_video,
+      target_description: String(target_description || '').trim(),
+      creator: String(creator || '').trim(),
+      title: String(title || '').trim(),
+      description: String(description || '').trim(),
+    };
+    if (render_profile) {
+      payload.render_profile = String(render_profile).trim();
+    }
     return requestJson('/api/web/submit/swap', {
       method: 'POST',
-      body: {
-        character_image,
-        source_video,
-        target_description: String(target_description || '').trim(),
-        creator: String(creator || '').trim(),
-        title: String(title || '').trim(),
-        description: String(description || '').trim(),
-      },
+      body: payload,
       timeoutMs: 50000,
     });
   }

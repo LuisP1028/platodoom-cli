@@ -46,6 +46,8 @@ import urllib.parse
 from platodoom.batch_queue import (
     BatchQueueError,
     JobCancelledError,
+    SOCIAL_QUEUE_NAMESPACE,
+    SOCIAL_QUEUE_PREFIX,
     enqueue_website_submission_job,
     fail_or_requeue_batch_job,
     job_object_path,
@@ -58,11 +60,14 @@ from platodoom.batch_queue import (
 from platodoom.gcs_storage import (
     CATALOG_OBJECT_PATH,
     GCS_PUBLIC_HOST,
-    normalize_video_metadata,
     FilmsGCSStore,
     GCSStorageError,
+    build_social_episode_prefix,
     encode_object_id,
+    generate_social_episode_id,
+    normalize_video_metadata,
     resolve_gcs_runtime_config,
+    write_social_metadata_json,
 )
 from platodoom.gemini_compiler import (
     HARD_COMPILE_TIMEOUT_SEC,
@@ -71,6 +76,7 @@ from platodoom.gemini_compiler import (
     compile_website_swap_submission,
     resolve_compiler_gemini_api_key,
 )
+from platodoom.person_ortho import FatalGeminiAuthOrBillingError
 
 logger = logging.getLogger("platodoom.web_api")
 
@@ -121,8 +127,13 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _redact_secrets(text: str) -> str:
-    return _SECRET_REDACT_RE.sub("[REDACTED]", str(text or ""))
+def _redact_secrets(text: str, extra_secrets: Sequence[str] = ()) -> str:
+    redacted = _SECRET_REDACT_RE.sub("[REDACTED]", str(text or ""))
+    for sec in extra_secrets or ():
+        s = str(sec or "").strip()
+        if len(s) >= 8 and s in redacted:
+            redacted = redacted.replace(s, "[REDACTED]")
+    return redacted
 
 
 class WebApiError(RuntimeError):
@@ -1010,6 +1021,7 @@ class WebApiService:
         env: Optional[Mapping[str, str]] = None,
         ortho_generator_fn: Optional[Callable[..., bytes]] = None,
         genai_client_fn: Optional[Callable[..., Any]] = None,
+        orchestrator_trigger_fn: Optional[Callable[..., Dict[str, Any]]] = None,
     ) -> None:
         self._env: Dict[str, str] = dict(env) if env is not None else dict(os.environ)
         self._runtime_cfg = resolve_web_api_config(
@@ -1043,6 +1055,37 @@ class WebApiService:
         )
         self._ortho_generator_fn = ortho_generator_fn
         self._genai_client_fn = genai_client_fn
+        self._orchestrator_trigger_fn = orchestrator_trigger_fn
+
+    def _known_secrets(self) -> Tuple[str, ...]:
+        found: List[str] = []
+        for key_name in ("PLATODOOM_GEMINI_API_KEY", "GEMINI_API_KEY"):
+            val = str(self._env.get(key_name) or "").strip()
+            if len(val) >= 8 and val not in found:
+                found.append(val)
+        try:
+            resolved_k, _ = resolve_compiler_gemini_api_key(env=self._env)
+            if resolved_k and len(resolved_k) >= 8 and resolved_k not in found:
+                found.append(resolved_k)
+        except Exception:
+            pass
+        return tuple(found)
+
+    def _dispatch_ondemand_orchestrator(self, queue_kind: str) -> Dict[str, Any]:
+        """Non-blocking <= 2s wake-up of the Server Mac single-notebook orchestrator."""
+        try:
+            if self._orchestrator_trigger_fn is not None:
+                return dict(self._orchestrator_trigger_fn(queue_kind=queue_kind))
+            disabled = str(self._env.get("PLATODOOM_DISABLE_ONDEMAND_ORCHESTRATOR") or "").strip().lower()
+            if disabled in ("1", "true", "yes", "on"):
+                return {"ok": True, "triggered": False, "reason": "disabled_by_env", "queue_kind": queue_kind}
+            from platodoom.batch_orchestrator import trigger_ondemand_orchestrator
+
+            return dict(trigger_ondemand_orchestrator(queue_kind=queue_kind, env=self._env))
+        except Exception as exc:
+            msg = _redact_secrets(str(exc), self._known_secrets())
+            logger.warning("Non-fatal on-demand orchestrator wake-up error (%s): %s", queue_kind, msg)
+            return {"ok": False, "triggered": False, "reason": "trigger_error", "error": msg, "queue_kind": queue_kind}
 
     @property
     def bucket(self) -> Optional[str]:
@@ -1169,10 +1212,12 @@ class WebApiService:
         from platodoom.channels import (
             CHARACTER_SWAP_CHANNEL_ID,
             KNIGHTCORE_CHANNEL_ID,
+            VALID_CLIP_NUM_FRAMES,
             get_channel_kind,
             merge_channel_sets_and_shared_scenes,
             validate_channel_id,
         )
+        from platodoom.visual_styles import list_visual_style_presets
 
         ch_store = self._ch_store()
         bucket = self.gcs.require_bucket()
@@ -1220,6 +1265,13 @@ class WebApiService:
             enrich_public_gcs_item(it, bucket, gcs_public_host=self.gcs_public_host)
             for it in (categories.get("assets") or [])
         ]
+        styles_out: List[Dict[str, Any]] = []
+        for it in (categories.get("styles") or []):
+            enriched_style = enrich_public_gcs_item(it, bucket, gcs_public_host=self.gcs_public_host)
+            enriched_style["kind"] = "style"
+            enriched_style["category"] = "styles"
+            enriched_style["locked_retention_mode"] = "attribute_transfer"
+            styles_out.append(enriched_style)
         voices = [
             enrich_public_gcs_item(it, bucket, gcs_public_host=self.gcs_public_host)
             for it in (categories.get("voices") or [])
@@ -1267,9 +1319,48 @@ class WebApiService:
             },
             "all_assets": all_assets,
             "sets": sets_out,
+            "styles": styles_out,
             "voices": voices,
             "music": music_out,
             "videos": videos,
+            "visual_style_presets": list_visual_style_presets(),
+            "render_profiles": {
+                "scene": [
+                    {
+                        "id": "realism_30step",
+                        "label": "30-Step Realism",
+                        "steps": 30,
+                        "uses_realism_lora": True,
+                        "allows_stylized": False,
+                    },
+                    {
+                        "id": "base_30step",
+                        "label": "30-Step Base (Non-Realism)",
+                        "steps": 30,
+                        "uses_realism_lora": False,
+                        "allows_stylized": True,
+                    },
+                    {
+                        "id": "turbo_8step",
+                        "label": "8-Step Turbo",
+                        "steps": 8,
+                        "uses_realism_lora": False,
+                        "allows_stylized": True,
+                    },
+                ],
+                "swap": [
+                    {"id": "swap_hero_30step", "label": "30-Step Hero", "steps": 30},
+                    {"id": "swap_turbo_8step", "label": "8-Step Turbo", "steps": 8},
+                ],
+            },
+            "frame_options": list(VALID_CLIP_NUM_FRAMES),
+            "retention_modes": [
+                {"id": "auto", "label": "Auto"},
+                {"id": "fully_preserved", "label": "Full"},
+                {"id": "partially_preserved", "label": "Partial"},
+                {"id": "attribute_transfer", "label": "Transfer"},
+                {"id": "weak_reference", "label": "Weak"},
+            ],
         }
 
     def create_ortho_preview(
@@ -1477,13 +1568,19 @@ class WebApiService:
     def _normalize_scene_submission_payload(self, payload: Mapping[str, Any]) -> Tuple[str, Dict[str, Any]]:
         from platodoom.channels import (
             CHARACTER_SWAP_CHANNEL_ID,
+            CLIP_NUM_FRAMES,
             KNIGHTCORE_CHANNEL_ID,
+            VALID_CLIP_NUM_FRAMES,
             get_channel_kind,
             resolve_aspect_ratio_dimensions,
+            resolve_effective_render_profile_for_style,
+            resolve_render_profile,
             validate_channel_id,
             validate_clip_reference_caps,
+            validate_dialogue_mode,
         )
         from platodoom.films import FilmsValidationError
+        from platodoom.visual_styles import normalize_visual_retention_mode, resolve_visual_style
 
         if not isinstance(payload, Mapping):
             raise WebApiValidationError("INVALID_JSON_PAYLOAD", "Request body must be a JSON object.", status_code=400)
@@ -1497,13 +1594,10 @@ class WebApiService:
                     f"Channel '{cid}' is a Character Swap channel; select a Ref2VA scene channel for Custom Scene.",
                     status_code=400,
                 )
-
-            raw_aspect = payload.get("aspect_ratio") or "9:16"
-            aspect_info = resolve_aspect_ratio_dimensions(raw_aspect, strict=True)
         except FilmsValidationError as exc:
             raise WebApiValidationError(exc.code, exc.message, status_code=exc.status_code, details=exc.details) from exc
 
-        # Accept `visual_refs` / `visual_references` / `references` or split category arrays
+        # Accept `visual_refs` / `visual_references` / `references` or split category arrays (including `styles`)
         raw_visuals = (
             payload.get("visual_refs")
             if payload.get("visual_refs") is not None
@@ -1517,7 +1611,12 @@ class WebApiService:
         if isinstance(raw_visuals, list):
             for entry in raw_visuals:
                 if isinstance(entry, Mapping):
-                    visual_refs.append(copy.deepcopy(dict(entry)))
+                    d = copy.deepcopy(dict(entry))
+                    obj_p = str(d.get("object_path") or "").strip()
+                    if str(d.get("kind") or "").strip().lower() == "style" or str(d.get("category") or "").strip().lower() == "styles" or obj_p.startswith("refs/styles/"):
+                        d["kind"] = "style"
+                        d["category"] = "styles"
+                    visual_refs.append(d)
         else:
             for key, kind_val, cat_val in (
                 ("people", "person", "people"),
@@ -1525,6 +1624,7 @@ class WebApiService:
                 ("assets", "prop", "assets"),
                 ("items", "prop", "assets"),
                 ("sets", "set", "sets"),
+                ("styles", "style", "styles"),
             ):
                 arr = payload.get(key)
                 if isinstance(arr, list):
@@ -1548,12 +1648,143 @@ class WebApiService:
         if isinstance(raw_voices, list):
             for entry in raw_voices:
                 if isinstance(entry, Mapping):
-                    voice_refs.append(copy.deepcopy(dict(entry)))
+                    vd = copy.deepcopy(dict(entry))
+                    if vd.get("retention_mode") not in (None, "") or vd.get("retention_override") not in (None, ""):
+                        raise WebApiValidationError(
+                            "INVALID_RETENTION_MODE",
+                            "Voice references do not accept visual retention_mode overrides (they always follow official <Audio j>: reference).",
+                            status_code=400,
+                        )
+                    voice_refs.append(vd)
+
+        # Enforce FS-030 per-ref visual retention rules & lock style refs to attribute_transfer
+        style_slots: List[int] = []
+        for idx, vref in enumerate(visual_refs):
+            obj_p = str(vref.get("object_path") or "").strip()
+            is_style_ref = (
+                str(vref.get("kind") or "").strip().lower() == "style"
+                or str(vref.get("category") or "").strip().lower() == "styles"
+                or obj_p.startswith("refs/styles/")
+            )
+            raw_ret = vref.get("retention_mode") if "retention_mode" in vref else vref.get("retention_override")
+            if is_style_ref:
+                vref["kind"] = "style"
+                vref["category"] = "styles"
+                if raw_ret is not None and str(raw_ret).strip().lower() not in ("", "auto", "attribute_transfer", "transfer"):
+                    raise WebApiValidationError(
+                        "INVALID_RETENTION_MODE",
+                        f"Style reference '{vref.get('label') or obj_p}' is locked to 'attribute_transfer' and cannot use '{raw_ret}'.",
+                        status_code=400,
+                        details={"retention_mode": raw_ret, "allowed": ["attribute_transfer"]},
+                    )
+                vref["retention_mode"] = "attribute_transfer"
+                vref.pop("retention_override", None)
+                style_slots.append(idx + 1)
+            elif raw_ret is not None and str(raw_ret).strip() != "":
+                try:
+                    norm_ret = normalize_visual_retention_mode(raw_ret, allow_auto=True)
+                except ValueError as exc:
+                    raise WebApiValidationError(
+                        "INVALID_RETENTION_MODE",
+                        str(exc),
+                        status_code=400,
+                        details={"retention_mode": raw_ret},
+                    ) from exc
+                vref["retention_mode"] = norm_ret
+                vref.pop("retention_override", None)
 
         try:
             validate_clip_reference_caps(visual_refs, voice_refs)
         except FilmsValidationError as exc:
             raise WebApiValidationError(exc.code, exc.message, status_code=exc.status_code, details=exc.details) from exc
+
+        # Resolve Visual Style (FS-028) & 3-Way Render Profile with deterministic stylized Realism lock-out
+        try:
+            eff_visual_style = resolve_visual_style(
+                episode_style=payload.get("visual_style"),
+                has_style_reference=bool(style_slots),
+                style_ref_slots=style_slots,
+            )
+        except Exception as exc:
+            raise WebApiValidationError("INVALID_VISUAL_STYLE", str(exc), status_code=400) from exc
+
+        raw_rp = payload.get("render_profile") if payload.get("render_profile") is not None else payload.get("render_profile_id")
+        if isinstance(raw_rp, Mapping):
+            req_rp_str = str(raw_rp.get("profile_id") or "").strip()
+        else:
+            req_rp_str = str(raw_rp or "").strip()
+
+        if req_rp_str.lower() in ("base_zero_lora", "non_realism", "base_non_realism", "30_step_base", "30-step-base"):
+            req_rp_str = "base_30step"
+
+        try:
+            if req_rp_str:
+                parsed_req_rp = resolve_render_profile(req_rp_str, strict=True, channel_kind="ref2va")
+                if eff_visual_style.get("is_stylized") and parsed_req_rp.get("profile_id") == "realism_30step":
+                    raise WebApiValidationError(
+                        "STYLIZED_REALISM_CONFLICT",
+                        "30-Step Realism cannot be combined with a stylized Visual Style or Style Reference. Choose 'base_30step' (30-Step Base / Non-Realism) or 'turbo_8step' (8-Step Turbo).",
+                        status_code=400,
+                        details={
+                            "render_profile": "realism_30step",
+                            "visual_style": eff_visual_style.get("preset") or eff_visual_style.get("label"),
+                        },
+                    )
+            eff_rp_id_req = req_rp_str or ("base_30step" if eff_visual_style.get("is_stylized") else "realism_30step")
+            resolved_rp = resolve_effective_render_profile_for_style(
+                eff_rp_id_req,
+                visual_style=eff_visual_style,
+                channel_id=cid,
+                env=self._env,
+                strict=True,
+            )
+            raw_aspect = payload.get("aspect_ratio") or "9:16"
+            aspect_info = resolve_aspect_ratio_dimensions(raw_aspect, render_profile=resolved_rp, strict=True)
+        except FilmsValidationError as exc:
+            raise WebApiValidationError(exc.code, exc.message, status_code=exc.status_code, details=exc.details) from exc
+
+        # Validate discrete num_frames (56 / 73 / 90 / 107 / 124)
+        raw_frames = payload.get("num_frames")
+        if raw_frames is None or str(raw_frames).strip() == "":
+            num_frames = CLIP_NUM_FRAMES
+        else:
+            try:
+                num_frames = int(raw_frames)
+            except (TypeError, ValueError) as exc:
+                raise WebApiValidationError(
+                    "INVALID_NUM_FRAMES",
+                    f"Invalid num_frames {raw_frames!r}. Allowed values: {list(VALID_CLIP_NUM_FRAMES)}.",
+                    status_code=400,
+                ) from exc
+            if num_frames not in VALID_CLIP_NUM_FRAMES:
+                raise WebApiValidationError(
+                    "INVALID_NUM_FRAMES",
+                    f"Unsupported num_frames {num_frames}. Allowed values: {list(VALID_CLIP_NUM_FRAMES)}.",
+                    status_code=400,
+                    details={"num_frames": num_frames, "valid_num_frames": list(VALID_CLIP_NUM_FRAMES)},
+                )
+
+        # Validate Dialogue Mode (FS-031) with unconditional voice-ref auto-lock ON
+        raw_dialogue = payload.get("dialogue_mode")
+        if isinstance(raw_dialogue, bool):
+            raw_dialogue = "dialogue_allowed" if raw_dialogue else "non_verbal_only"
+        elif isinstance(raw_dialogue, str):
+            low_d = raw_dialogue.strip().lower()
+            if low_d in ("on", "true", "yes", "1"):
+                raw_dialogue = "dialogue_allowed"
+            elif low_d in ("off", "false", "no", "0"):
+                raw_dialogue = "non_verbal_only"
+        try:
+            requested_dialogue = validate_dialogue_mode(
+                raw_dialogue
+                if (raw_dialogue is not None and str(raw_dialogue).strip() != "")
+                else ("dialogue_allowed" if voice_refs else "non_verbal_only"),
+                field_label="dialogue_mode",
+                default=("dialogue_allowed" if voice_refs else "non_verbal_only"),
+            )
+        except FilmsValidationError as exc:
+            raise WebApiValidationError(exc.code, exc.message, status_code=exc.status_code, details=exc.details) from exc
+        eff_dialogue_mode = "dialogue_allowed" if len(voice_refs) >= 1 else requested_dialogue
 
         raw_music = payload.get("music_ref") if payload.get("music_ref") is not None else payload.get("music")
         music_obj = copy.deepcopy(dict(raw_music)) if isinstance(raw_music, Mapping) else None
@@ -1575,7 +1806,10 @@ class WebApiService:
             "channel_id": cid,
             "aspect_ratio": aspect_info["aspect_ratio"],
             "clip_count": 1,
-            "render_profile": "realism_30step",
+            "num_frames": num_frames,
+            "visual_style": eff_visual_style,
+            "render_profile": str(resolved_rp["profile_id"]),
+            "dialogue_mode": eff_dialogue_mode,
             "visual_references": visual_refs,
             "voice_references": voice_refs,
             "music": music_obj,
@@ -1583,7 +1817,7 @@ class WebApiService:
             "creator": human_meta["creator"],
             "title": human_meta["title"],
             "description": human_meta["description"],
-            "source": "website",
+            "source": "platodoomsocial",
         }
         if payload.get("rng_seed") is not None:
             normalized["rng_seed"] = int(payload["rng_seed"])
@@ -1598,6 +1832,50 @@ class WebApiService:
         ch_store = self._ch_store()
         cid, normalized_sub = self._normalize_scene_submission_payload(payload)
 
+        # Upfront < 1ms personal Gemini API key presence gate (0 junk GCS writes if unconfigured)
+        if self._genai_client_fn is None:
+            resolved_key, _ = resolve_compiler_gemini_api_key(env=self._env)
+            if not resolved_key:
+                raise WebApiError(
+                    "GEMINI_API_KEY_MISSING",
+                    "Personal Gemini API key is not configured on the SSH Server Mac.",
+                    status_code=503,
+                )
+
+        # Anchor collision-resistant episode_id and creation UTC date once (midnight-rollover safe)
+        episode_id, utc_date, utc_iso = generate_social_episode_id()
+        gcs_output_prefix = build_social_episode_prefix(episode_id, utc_date)
+        metadata_path = f"{gcs_output_prefix}/metadata.json"
+
+        normalized_sub["episode_id"] = episode_id
+        normalized_sub["target_id"] = episode_id
+        normalized_sub["date"] = utc_date
+        normalized_sub["created_at"] = utc_iso
+        normalized_sub["gcs_output_prefix"] = gcs_output_prefix
+        normalized_sub["metadata_object_path"] = metadata_path
+
+        # Topological Commit Step B: Write platodoomsocial/<YYYY-MM-DD>/<episode_id>/metadata.json
+        write_social_metadata_json(
+            self.gcs,
+            gcs_output_prefix=gcs_output_prefix,
+            updates={
+                "episode_id": episode_id,
+                "channel_id": cid,
+                "video_kind": "scene",
+                "creator": normalized_sub["creator"],
+                "title": normalized_sub["title"],
+                "description": normalized_sub["description"],
+                "time": utc_iso,
+                "date": utc_date,
+                "render_profile": normalized_sub["render_profile"],
+                "source": "platodoomsocial",
+                "gcs_prefix": gcs_output_prefix,
+                "status": "compiling",
+                "updated_at": utc_iso,
+            },
+        )
+
+        # Topological Commit Step C: Enqueue PENDING_COMPILE in platodoomsocial/queue/
         submission_id = str(payload.get("submission_id") or "").strip() or None
         enq = enqueue_website_submission_job(
             self.gcs,
@@ -1605,12 +1883,19 @@ class WebApiService:
             channel_id=cid,
             submission_payload=normalized_sub,
             submission_id=submission_id,
+            queue_namespace=SOCIAL_QUEUE_NAMESPACE,
+            source="platodoomsocial",
+            gcs_output_prefix=gcs_output_prefix,
+            metadata_object_path=metadata_path,
+            episode_date=utc_date,
         )
         batch_job_id = str(enq["batch_job_id"])
         job_path = str(enq["object_path"])
 
         http_status = 200
         compile_warning: Optional[str] = None
+        trigger_info: Optional[Dict[str, Any]] = None
+        known_secrets = self._known_secrets()
         try:
             compiled_ep = compile_website_custom_scene_submission(
                 ch_store,
@@ -1625,49 +1910,89 @@ class WebApiService:
                 batch_job_id,
                 queue_kind="episodes",
                 compiled_manifest=compiled_ep,
+                job_object_path_override=job_path,
             )
+            compiled_rp_id = str((compiled_ep.get("render_profile") or {}).get("profile_id") or normalized_sub["render_profile"])
+            write_social_metadata_json(
+                self.gcs,
+                gcs_output_prefix=gcs_output_prefix,
+                updates={"status": "queued", "render_profile": compiled_rp_id},
+            )
+            trigger_info = self._dispatch_ondemand_orchestrator("episodes")
+        except FatalGeminiAuthOrBillingError as exc:
+            redacted_msg = _redact_secrets(str(exc), known_secrets)
+            fail_or_requeue_batch_job(
+                self.gcs,
+                job_path,
+                lease_token=None,
+                error_code=str(getattr(exc, "code", None) or "GEMINI_AUTH_OR_BILLING_ERROR"),
+                message=redacted_msg,
+                stage="compiling",
+                retryable=False,
+            )
+            write_social_metadata_json(self.gcs, gcs_output_prefix=gcs_output_prefix, updates={"status": "failed"})
+            raise WebApiError(
+                str(getattr(exc, "code", None) or "GEMINI_AUTH_OR_BILLING_ERROR"),
+                redacted_msg,
+                status_code=int(getattr(exc, "status_code", 401) or 401),
+            ) from exc
         except FilmsValidationError as exc:
+            redacted_msg = _redact_secrets(exc.message, known_secrets)
             fail_or_requeue_batch_job(
                 self.gcs,
                 job_path,
                 lease_token=None,
                 error_code=exc.code,
-                message=exc.message,
+                message=redacted_msg,
                 stage="compiling",
                 retryable=False,
             )
-            raise WebApiValidationError(exc.code, exc.message, status_code=exc.status_code, details=exc.details) from exc
+            write_social_metadata_json(self.gcs, gcs_output_prefix=gcs_output_prefix, updates={"status": "failed"})
+            raise WebApiValidationError(exc.code, redacted_msg, status_code=exc.status_code, details=exc.details) from exc
         except FilmsError as exc:
+            redacted_msg = _redact_secrets(exc.message, known_secrets)
             if int(getattr(exc, "status_code", 500) or 500) < 500:
                 fail_or_requeue_batch_job(
                     self.gcs,
                     job_path,
                     lease_token=None,
                     error_code=exc.code,
-                    message=exc.message,
+                    message=redacted_msg,
                     stage="compiling",
                     retryable=False,
                 )
-                raise WebApiValidationError(exc.code, exc.message, status_code=exc.status_code, details=exc.details) from exc
+                write_social_metadata_json(self.gcs, gcs_output_prefix=gcs_output_prefix, updates={"status": "failed"})
+                raise WebApiValidationError(exc.code, redacted_msg, status_code=exc.status_code, details=exc.details) from exc
             http_status = 202
-            compile_warning = _redact_secrets(exc.message)
+            compile_warning = redacted_msg
+            write_social_metadata_json(self.gcs, gcs_output_prefix=gcs_output_prefix, updates={"status": "pending_compile"})
             logger.warning("Deferred inline Gemini compile for %s to PENDING_COMPILE sweep: %s", batch_job_id, compile_warning)
         except JobCancelledError as exc:
             raise WebApiError("JOB_CANCELLED", str(exc), status_code=409) from exc
         except Exception as exc:
-            # Leave safely in PENDING_COMPILE so `scripts/batch_cron_orchestrator.py` retries compilation
+            # Leave safely in PENDING_COMPILE so on-demand / 5-minute safety check retries compilation
             http_status = 202
-            compile_warning = _redact_secrets(str(exc))
+            compile_warning = _redact_secrets(str(exc), known_secrets)
+            write_social_metadata_json(self.gcs, gcs_output_prefix=gcs_output_prefix, updates={"status": "pending_compile"})
             logger.warning("Deferred inline Gemini scene compile for %s to PENDING_COMPILE sweep: %s", batch_job_id, compile_warning)
 
         status_view = self.get_job_status(batch_job_id, queue_kind="episodes")
         status_view["http_status"] = http_status
+        status_view["episode_id"] = episode_id
+        status_view["date"] = utc_date
+        status_view["gcs_prefix"] = gcs_output_prefix
+        status_view["metadata_path"] = metadata_path
+        if trigger_info is not None:
+            status_view["orchestrator_trigger"] = trigger_info
         if compile_warning:
             status_view["compile_deferred"] = True
             status_view["compile_warning"] = compile_warning
         return status_view
 
     def _normalize_swap_submission_payload(self, payload: Mapping[str, Any]) -> Dict[str, Any]:
+        from platodoom.character_swap import resolve_character_swap_profile
+        from platodoom.films import FilmsValidationError
+
         if not isinstance(payload, Mapping):
             raise WebApiValidationError("INVALID_JSON_PAYLOAD", "Request body must be a JSON object.", status_code=400)
 
@@ -1736,6 +2061,17 @@ class WebApiService:
                     details={"duration_sec": dur_f, "max_duration_sec": self.max_video_duration_sec},
                 )
 
+        # Validate optional render_profile (swap_hero_30step default or swap_turbo_8step; zero r34l1sm)
+        raw_rp = payload.get("render_profile") if payload.get("render_profile") is not None else payload.get("render_profile_id")
+        if isinstance(raw_rp, Mapping):
+            req_swap_rp = str(raw_rp.get("profile_id") or "").strip()
+        else:
+            req_swap_rp = str(raw_rp or "").strip()
+        try:
+            resolved_swap_rp = resolve_character_swap_profile(req_swap_rp or "swap_hero_30step", strict=True)
+        except FilmsValidationError as exc:
+            raise WebApiValidationError(exc.code, exc.message, status_code=exc.status_code, details=exc.details) from exc
+
         try:
             human_meta = normalize_video_metadata(payload, strict=True)
         except GCSStorageError as exc:
@@ -1748,11 +2084,11 @@ class WebApiService:
             "target_description": target_desc,
             "swap_style": "meld",
             "execution_mode": "full_swap",
-            "render_profile": "swap_hero_30step",
+            "render_profile": str(resolved_swap_rp["profile_id"]),
             "creator": human_meta["creator"],
             "title": human_meta["title"],
             "description": human_meta["description"],
-            "source": "website",
+            "source": "platodoomsocial",
         }
         if payload.get("instruction"):
             normalized["instruction"] = str(payload["instruction"]).strip()[:2000]
@@ -1767,6 +2103,47 @@ class WebApiService:
         ch_store = self._ch_store()
         normalized_sub = self._normalize_swap_submission_payload(payload)
 
+        if self._genai_client_fn is None:
+            resolved_key, _ = resolve_compiler_gemini_api_key(env=self._env)
+            if not resolved_key:
+                raise WebApiError(
+                    "GEMINI_API_KEY_MISSING",
+                    "Personal Gemini API key is not configured on the SSH Server Mac.",
+                    status_code=503,
+                )
+
+        episode_id, utc_date, utc_iso = generate_social_episode_id()
+        gcs_output_prefix = build_social_episode_prefix(episode_id, utc_date)
+        metadata_path = f"{gcs_output_prefix}/metadata.json"
+
+        normalized_sub["job_id"] = episode_id
+        normalized_sub["episode_id"] = episode_id
+        normalized_sub["target_id"] = episode_id
+        normalized_sub["date"] = utc_date
+        normalized_sub["created_at"] = utc_iso
+        normalized_sub["gcs_output_prefix"] = gcs_output_prefix
+        normalized_sub["metadata_object_path"] = metadata_path
+
+        write_social_metadata_json(
+            self.gcs,
+            gcs_output_prefix=gcs_output_prefix,
+            updates={
+                "episode_id": episode_id,
+                "channel_id": "character-swap",
+                "video_kind": "swap",
+                "creator": normalized_sub["creator"],
+                "title": normalized_sub["title"],
+                "description": normalized_sub["description"],
+                "time": utc_iso,
+                "date": utc_date,
+                "render_profile": normalized_sub["render_profile"],
+                "source": "platodoomsocial",
+                "gcs_prefix": gcs_output_prefix,
+                "status": "compiling",
+                "updated_at": utc_iso,
+            },
+        )
+
         submission_id = str(payload.get("submission_id") or "").strip() or None
         enq = enqueue_website_submission_job(
             self.gcs,
@@ -1774,12 +2151,19 @@ class WebApiService:
             channel_id="character-swap",
             submission_payload=normalized_sub,
             submission_id=submission_id,
+            queue_namespace=SOCIAL_QUEUE_NAMESPACE,
+            source="platodoomsocial",
+            gcs_output_prefix=gcs_output_prefix,
+            metadata_object_path=metadata_path,
+            episode_date=utc_date,
         )
         batch_job_id = str(enq["batch_job_id"])
         job_path = str(enq["object_path"])
 
         http_status = 200
         compile_warning: Optional[str] = None
+        trigger_info: Optional[Dict[str, Any]] = None
+        known_secrets = self._known_secrets()
         try:
             compiled_swap = compile_website_swap_submission(
                 ch_store,
@@ -1794,42 +2178,79 @@ class WebApiService:
                 batch_job_id,
                 queue_kind="swap",
                 compiled_manifest=compiled_swap,
+                job_object_path_override=job_path,
             )
+            compiled_rp_id = str((compiled_swap.get("render_profile") or {}).get("profile_id") or normalized_sub["render_profile"])
+            write_social_metadata_json(
+                self.gcs,
+                gcs_output_prefix=gcs_output_prefix,
+                updates={"status": "queued", "render_profile": compiled_rp_id},
+            )
+            trigger_info = self._dispatch_ondemand_orchestrator("swap")
+        except FatalGeminiAuthOrBillingError as exc:
+            redacted_msg = _redact_secrets(str(exc), known_secrets)
+            fail_or_requeue_batch_job(
+                self.gcs,
+                job_path,
+                lease_token=None,
+                error_code=str(getattr(exc, "code", None) or "GEMINI_AUTH_OR_BILLING_ERROR"),
+                message=redacted_msg,
+                stage="compiling",
+                retryable=False,
+            )
+            write_social_metadata_json(self.gcs, gcs_output_prefix=gcs_output_prefix, updates={"status": "failed"})
+            raise WebApiError(
+                str(getattr(exc, "code", None) or "GEMINI_AUTH_OR_BILLING_ERROR"),
+                redacted_msg,
+                status_code=int(getattr(exc, "status_code", 401) or 401),
+            ) from exc
         except FilmsValidationError as exc:
+            redacted_msg = _redact_secrets(exc.message, known_secrets)
             fail_or_requeue_batch_job(
                 self.gcs,
                 job_path,
                 lease_token=None,
                 error_code=exc.code,
-                message=exc.message,
+                message=redacted_msg,
                 stage="compiling",
                 retryable=False,
             )
-            raise WebApiValidationError(exc.code, exc.message, status_code=exc.status_code, details=exc.details) from exc
+            write_social_metadata_json(self.gcs, gcs_output_prefix=gcs_output_prefix, updates={"status": "failed"})
+            raise WebApiValidationError(exc.code, redacted_msg, status_code=exc.status_code, details=exc.details) from exc
         except FilmsError as exc:
+            redacted_msg = _redact_secrets(exc.message, known_secrets)
             if int(getattr(exc, "status_code", 500) or 500) < 500:
                 fail_or_requeue_batch_job(
                     self.gcs,
                     job_path,
                     lease_token=None,
                     error_code=exc.code,
-                    message=exc.message,
+                    message=redacted_msg,
                     stage="compiling",
                     retryable=False,
                 )
-                raise WebApiValidationError(exc.code, exc.message, status_code=exc.status_code, details=exc.details) from exc
+                write_social_metadata_json(self.gcs, gcs_output_prefix=gcs_output_prefix, updates={"status": "failed"})
+                raise WebApiValidationError(exc.code, redacted_msg, status_code=exc.status_code, details=exc.details) from exc
             http_status = 202
-            compile_warning = _redact_secrets(exc.message)
+            compile_warning = redacted_msg
+            write_social_metadata_json(self.gcs, gcs_output_prefix=gcs_output_prefix, updates={"status": "pending_compile"})
             logger.warning("Deferred inline Gemini compile for %s to PENDING_COMPILE sweep: %s", batch_job_id, compile_warning)
         except JobCancelledError as exc:
             raise WebApiError("JOB_CANCELLED", str(exc), status_code=409) from exc
         except Exception as exc:
             http_status = 202
-            compile_warning = _redact_secrets(str(exc))
+            compile_warning = _redact_secrets(str(exc), known_secrets)
+            write_social_metadata_json(self.gcs, gcs_output_prefix=gcs_output_prefix, updates={"status": "pending_compile"})
             logger.warning("Deferred inline Gemini swap compile for %s to PENDING_COMPILE sweep: %s", batch_job_id, compile_warning)
 
         status_view = self.get_job_status(batch_job_id, queue_kind="swap")
         status_view["http_status"] = http_status
+        status_view["episode_id"] = episode_id
+        status_view["date"] = utc_date
+        status_view["gcs_prefix"] = gcs_output_prefix
+        status_view["metadata_path"] = metadata_path
+        if trigger_info is not None:
+            status_view["orchestrator_trigger"] = trigger_info
         if compile_warning:
             status_view["compile_deferred"] = True
             status_view["compile_warning"] = compile_warning
@@ -1842,6 +2263,16 @@ class WebApiService:
             else (["swap", "episodes"] if jid.startswith("bjs_") else ["episodes", "swap"])
         )
         suffix = f"/{jid}.json"
+        # Probe platodoomsocial/queue/archive/ first
+        social_listed = self.gcs.list_objects(f"{SOCIAL_QUEUE_PREFIX}archive/", max_results=300)
+        for meta in social_listed.get("items") or []:
+            opath = str(meta.get("object_path") or "")
+            if opath.endswith(suffix):
+                doc, _ = self.gcs.get_json(opath, default=None)
+                if isinstance(doc, dict):
+                    found_qk = str(doc.get("queue_kind") or ("swap" if jid.startswith("bjs_") else "episodes"))
+                    if queue_kind is None or found_qk == candidates[0]:
+                        return found_qk, doc
         for qk in candidates:
             listed = self.gcs.list_objects(f"queue/{qk}/archive/", max_results=300)
             for meta in listed.get("items") or []:
@@ -1861,8 +2292,10 @@ class WebApiService:
             if queue_position and queue_position >= 1:
                 return f"Queued — #{queue_position} in line"
             return "Queued"
-        if st in ("CLAIMED", "RENDERING", "POST_PROCESSING"):
-            return "Rendering in Batch"
+        if st == "CLAIMED":
+            return "Booting Renderer"
+        if st in ("RENDERING", "POST_PROCESSING"):
+            return "Rendering"
         if st == "COMPLETED":
             return "Live in Feed!"
         if st == "FAILED":
@@ -1950,13 +2383,17 @@ class WebApiService:
         clean_job = {
             "batch_job_id": jid,
             "queue_kind": qkind,
+            "queue_namespace": str(job_doc.get("queue_namespace") or "studio"),
             "state": state,
-            "source": str(job_doc.get("source") or "website"),
+            "source": str(job_doc.get("source") or "platodoomsocial"),
             "channel_id": str(job_doc.get("channel_id") or ""),
             "channel_title": str(job_doc.get("channel_title") or ""),
             "aspect_ratio": str(job_doc.get("aspect_ratio") or "9:16"),
             "render_profile_id": str(job_doc.get("render_profile_id") or ""),
             "target_id": str(job_doc.get("target_id") or ""),
+            "gcs_output_prefix": job_doc.get("gcs_output_prefix"),
+            "metadata_object_path": job_doc.get("metadata_object_path"),
+            "episode_date": job_doc.get("episode_date"),
             "created_at": job_doc.get("created_at"),
             "queued_at": job_doc.get("queued_at"),
             "updated_at": job_doc.get("updated_at"),
@@ -1972,6 +2409,10 @@ class WebApiService:
             "status_label": status_label,
             "queue_position": queue_position,
             "queued_ahead": queued_ahead,
+            "episode_id": clean_job["target_id"] or None,
+            "date": clean_job["episode_date"],
+            "gcs_prefix": clean_job["gcs_output_prefix"],
+            "metadata_path": clean_job["metadata_object_path"],
             "progress": clean_job["progress"],
             "outputs": outputs_out,
             "error": err_out,

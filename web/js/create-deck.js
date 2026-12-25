@@ -12,6 +12,48 @@
 const ALLOWED_IMAGE_EXT = /\.(png|jpe?g|webp)$/i;
 const ALLOWED_VIDEO_EXT = /\.(mp4|mov)$/i;
 
+const DEFAULT_STYLE_PRESETS = [
+  { id: 'photorealistic', label: 'Photorealistic (Default)' },
+  { id: 'low_poly_ps2', label: 'Low-Poly PS2 3D CG' },
+  { id: 'claymation', label: 'Claymation Stop-Motion' },
+];
+
+const RETENTION_OPTIONS = [
+  { id: 'auto', label: 'Auto' },
+  { id: 'fully_preserved', label: 'Full' },
+  { id: 'partially_preserved', label: 'Partial' },
+  { id: 'attribute_transfer', label: 'Transfer' },
+  { id: 'weak_reference', label: 'Weak' },
+];
+
+const DEFAULT_FRAME_OPTIONS = [56, 73, 90, 107, 124];
+
+const SCENE_PROFILE_LABELS = {
+  realism_30step: '30-STEP REALISM',
+  base_30step: '30-STEP BASE',
+  turbo_8step: '8-STEP TURBO',
+};
+
+const SWAP_PROFILE_LABELS = {
+  swap_hero_30step: '30-STEP HERO',
+  swap_turbo_8step: '8-STEP TURBO',
+};
+
+function isStyleReferenceItem(item) {
+  if (!item || typeof item !== 'object') return false;
+  return (
+    String(item.kind || '').toLowerCase() === 'style' ||
+    String(item.category || '').toLowerCase() === 'styles' ||
+    String(item.object_path || '').startsWith('refs/styles/')
+  );
+}
+
+function formatFramesLabel(f) {
+  const n = Number(f) || 124;
+  const sec = (Math.max(1, n - 4) / 24).toFixed(1);
+  return `${n}f (${sec}s)`;
+}
+
 function escapeHtml(str) {
   return String(str || '')
     .replace(/&/g, '&amp;')
@@ -114,20 +156,28 @@ export class CreateDeckController {
       assets: { props: [], weapons: [], vehicles: [] },
       all_assets: [],
       sets: [],
+      styles: [],
       voices: [],
       music: [],
       videos: [],
+      visualStylePresets: [...DEFAULT_STYLE_PRESETS],
+      frameOptions: [...DEFAULT_FRAME_OPTIONS],
     };
     this.libraryLoaded = false;
     this.libraryLoading = false;
 
-    this.sceneTab = 'people'; // 'people' | 'items' | 'sets' | 'voices' | 'music'
+    this.sceneTab = 'people'; // 'people' | 'items' | 'sets' | 'styles' | 'voices' | 'music'
     this.swapTab = 'character'; // 'character' | 'video'
 
     this.sceneDraft = {
-      visualRefs: [], // max 9
+      visualRefs: [], // max 9 (includes refs/styles/)
       voiceRefs: [], // max 3, combined <= 15.0s (+0.25s)
       musicRef: null,
+      stylePreset: 'photorealistic', // 'photorealistic' | 'low_poly_ps2' | 'claymation' | 'custom'
+      customStyleText: '',
+      renderProfile: 'realism_30step', // 'realism_30step' | 'base_30step' | 'turbo_8step'
+      dialogueEnabled: false,
+      numFrames: 124,
       scenario: '',
       creator: '',
       title: '',
@@ -139,6 +189,7 @@ export class CreateDeckController {
       sourceVideo: null, // strictly 1 (<=15.0s)
       targetDescription: '',
       targetFromStarterDefault: false,
+      renderProfile: 'swap_hero_30step', // 'swap_hero_30step' | 'swap_turbo_8step'
       creator: '',
       title: '',
       description: '',
@@ -302,15 +353,71 @@ export class CreateDeckController {
           ...vehicles.map((x) => ({ ...x, kind: x.kind || 'vehicle' })),
         ];
 
+    const presetsFromApi = Array.isArray(res?.visual_style_presets) && res.visual_style_presets.length > 0
+      ? res.visual_style_presets.map((p) => ({
+          id: String(p.preset || p.id || '').trim(),
+          label: String(p.label || p.preset || p.id || '').trim(),
+        })).filter((p) => p.id)
+      : [...DEFAULT_STYLE_PRESETS];
+
+    const framesFromApi = Array.isArray(res?.frame_options) && res.frame_options.length > 0
+      ? res.frame_options.map((n) => Number(n)).filter((n) => Number.isFinite(n) && n > 0)
+      : [...DEFAULT_FRAME_OPTIONS];
+
     this.library = {
       people: Array.isArray(res?.people) ? res.people : [],
       assets: { props, weapons, vehicles },
       all_assets: allAssets,
       sets: Array.isArray(res?.sets) ? res.sets : [],
+      styles: Array.isArray(res?.styles)
+        ? res.styles.map((s) => ({ ...s, kind: 'style', category: 'styles', locked_retention_mode: 'attribute_transfer' }))
+        : [],
       voices: Array.isArray(res?.voices) ? res.voices : [],
       music: Array.isArray(res?.music) ? res.music : [],
       videos: Array.isArray(res?.videos) ? res.videos : [],
+      visualStylePresets: presetsFromApi,
+      frameOptions: framesFromApi,
     };
+  }
+
+  _hasStyleRefSelected() {
+    return this.sceneDraft.visualRefs.some((r) => isStyleReferenceItem(r));
+  }
+
+  _isSceneStylized() {
+    return (
+      this.sceneDraft.stylePreset !== 'photorealistic' ||
+      String(this.sceneDraft.customStyleText || '').trim().length > 0 ||
+      this._hasStyleRefSelected()
+    );
+  }
+
+  _reconcileRenderProfileForStyle() {
+    if (this._isSceneStylized() && this.sceneDraft.renderProfile === 'realism_30step') {
+      this.sceneDraft.renderProfile = 'base_30step';
+    }
+  }
+
+  _buildVisualStylePayload() {
+    const preset = String(this.sceneDraft.stylePreset || 'photorealistic').trim();
+    const customTxt = String(this.sceneDraft.customStyleText || '').trim();
+    if (preset === 'custom') {
+      return customTxt ? { preset: 'custom', prompt: customTxt } : 'photorealistic';
+    }
+    if (customTxt) {
+      return { preset, prompt: customTxt };
+    }
+    return preset;
+  }
+
+  _isDialogueLockedByVoice() {
+    return this.sceneDraft.voiceRefs.length >= 1;
+  }
+
+  _effectiveDialogueMode() {
+    return this._isDialogueLockedByVoice() || this.sceneDraft.dialogueEnabled
+      ? 'dialogue_allowed'
+      : 'non_verbal_only';
   }
 
   _isOnline() {
@@ -337,6 +444,7 @@ export class CreateDeckController {
     const idx = this.sceneDraft.visualRefs.findIndex((r) => r.object_path === item.object_path);
     if (idx >= 0) {
       this.sceneDraft.visualRefs.splice(idx, 1);
+      this._reconcileRenderProfileForStyle();
       this.inlineAlert = '';
       this.render();
       return;
@@ -351,11 +459,16 @@ export class CreateDeckController {
       this._flashCapWarn(`MAX ${maxTotal} COMBINED REFERENCES REACHED`);
       return;
     }
+    const effKind = isStyleReferenceItem(item) ? 'style' : (item.kind || kind || 'person');
+    const isStyle = effKind === 'style';
     this.sceneDraft.visualRefs.push({
       ...item,
-      kind: item.kind || kind || 'person',
+      kind: effKind,
+      category: isStyle ? 'styles' : (item.category || (effKind === 'person' ? 'people' : effKind === 'set' ? 'sets' : 'assets')),
       label: item.label || stripExt(item.name),
+      retention_mode: isStyle ? 'attribute_transfer' : 'auto',
     });
+    this._reconcileRenderProfileForStyle();
     this.inlineAlert = '';
     this.render();
   }
@@ -675,6 +788,7 @@ export class CreateDeckController {
       this.inlineAlert = '';
       this.render();
       try {
+        this._reconcileRenderProfileForStyle();
         const res = await this.apiClient.submitCustomScene({
           channel_id: this.selectedChannelId || 'knightcore',
           visual_refs: this.sceneDraft.visualRefs,
@@ -682,6 +796,10 @@ export class CreateDeckController {
           music_ref: this.sceneDraft.musicRef,
           scenario: this.sceneDraft.scenario,
           aspect_ratio: this.aspectRatio,
+          visual_style: this._buildVisualStylePayload(),
+          render_profile: this.sceneDraft.renderProfile,
+          dialogue_mode: this._effectiveDialogueMode(),
+          num_frames: this.sceneDraft.numFrames,
           creator: this.sceneDraft.creator,
           title: this.sceneDraft.title,
           description: this.sceneDraft.description,
@@ -721,6 +839,7 @@ export class CreateDeckController {
         character_image: this.swapDraft.character,
         source_video: this.swapDraft.sourceVideo,
         target_description: this.swapDraft.targetDescription.trim(),
+        render_profile: this.swapDraft.renderProfile,
         creator: this.swapDraft.creator,
         title: this.swapDraft.title,
         description: this.swapDraft.description,
@@ -738,9 +857,12 @@ export class CreateDeckController {
   _enterJobTelemetry(res) {
     this.stopAudioAudition();
     this._stopJobPolling();
+    const defaultRp = this.mode === 'swap' ? this.swapDraft.renderProfile : this.sceneDraft.renderProfile;
     this.activeJob = {
       batch_job_id: res.batch_job_id,
+      episode_id: res.episode_id || res.job?.target_id || '',
       queue_kind: res.queue_kind || (this.mode === 'swap' ? 'swap' : 'episodes'),
+      render_profile_id: res.job?.render_profile_id || defaultRp,
       state: res.state || 'QUEUED',
       status_label: res.status_label || (res.queue_position ? `Queued — #${res.queue_position} in line` : 'Queued'),
       queue_position: res.queue_position ?? null,
@@ -806,21 +928,28 @@ export class CreateDeckController {
     const isComplete = state === 'COMPLETED';
     const isFailed = state === 'FAILED' || state === 'CANCELLED';
 
+    // Truthful 4-stage lifecycle: Preparing Prompt (0) -> Queued (1) -> Booting/Rendering (2) -> Live in Feed (3)
     const stageIndex =
       state === 'PENDING_COMPILE'
-        ? 1
+        ? 0
         : state === 'QUEUED'
-          ? 0
+          ? 1
           : ['CLAIMED', 'RENDERING', 'POST_PROCESSING'].includes(state)
             ? 2
             : isComplete
               ? 3
               : 0;
 
+    const rpId = String(job.render_profile_id || '').toLowerCase();
+    const rpDisplay =
+      SCENE_PROFILE_LABELS[rpId] ||
+      SWAP_PROFILE_LABELS[rpId] ||
+      (job.queue_kind === 'swap' ? '30-STEP HERO' : '30-STEP REALISM');
+
     const steps = [
-      { label: job.queue_position ? `QUEUED — #${job.queue_position} IN LINE` : 'QUEUED IN FIFO BATCH' },
       { label: 'PREPARING PROMPT (GEMINI API)' },
-      { label: 'RENDERING IN BATCH (30-STEP HQ)' },
+      { label: job.queue_position ? `QUEUED — #${job.queue_position} IN LINE` : 'QUEUED IN FIFO BATCH' },
+      { label: state === 'CLAIMED' ? 'BOOTING RENDERER (COLAB GPU)' : `RENDERING (${rpDisplay})` },
       { label: 'LIVE IN FEED!' },
     ];
 
@@ -832,7 +961,9 @@ export class CreateDeckController {
     };
 
     const modeSummary =
-      job.queue_kind === 'swap' ? 'CHARACTER SWAP · SWAP HERO 30-STEP HQ' : 'CUSTOM SCENE · 1 CLIP · REALISM 30-STEP HQ';
+      job.queue_kind === 'swap'
+        ? `CHARACTER SWAP · ${rpDisplay}`
+        : `CUSTOM SCENE · 1 CLIP · ${rpDisplay}`;
 
     this.rootEl.innerHTML = `
       <div class="queue-telemetry-card">
@@ -901,13 +1032,16 @@ export class CreateDeckController {
         ? ref2vaChannels
         : [{ channel_id: 'knightcore', display_title: 'KNIGHTCORE' }];
 
+    this._reconcileRenderProfileForStyle();
     const visCount = this.sceneDraft.visualRefs.length;
     const voiceCount = this.sceneDraft.voiceRefs.length;
     const voiceSec = this._voiceTotalSec();
+    const sceneProfileShort = SCENE_PROFILE_LABELS[this.sceneDraft.renderProfile] || '30-STEP REALISM';
+    const swapProfileShort = SWAP_PROFILE_LABELS[this.swapDraft.renderProfile] || '30-STEP HERO';
     const capText =
       this.mode === 'scene'
-        ? `<span>VISUAL REFS [${pad2(visCount)}/09]</span><span>VOICES [${voiceCount}/3${voiceCount > 0 ? ` · ${voiceSec.toFixed(1)}S` : ''}]</span><span>30-STEP HQ</span>`
-        : `<span>CHAR [${this.swapDraft.character ? '1' : '0'}/1]</span><span>VID &lt;=15S</span><span>SWAP 30-STEP HQ</span>`;
+        ? `<span>VISUAL [${pad2(visCount)}/09]</span><span>VOICES [${voiceCount}/3${voiceCount > 0 ? ` · ${voiceSec.toFixed(1)}S` : ''}]</span><span>${escapeHtml(sceneProfileShort)} · ${this.sceneDraft.numFrames}F</span>`
+        : `<span>CHAR [${this.swapDraft.character ? '1' : '0'}/1]</span><span>VID &lt;=15S</span><span>${escapeHtml(swapProfileShort)}</span>`;
 
     const promptPlaceholder =
       this.mode === 'scene'
@@ -1004,8 +1138,9 @@ export class CreateDeckController {
                 .join('')}
             </select>
           </div>
+          ${this._renderSceneProductionControlsHtml(online)}
         `
-            : ''
+            : this._renderSwapProductionControlsHtml(online)
         }
 
         <!-- Curved CRT Selfie Ortho Viewport -->
@@ -1151,26 +1286,212 @@ export class CreateDeckController {
     `;
   }
 
+  _renderSceneProductionControlsHtml(online) {
+    const isStylized = this._isSceneStylized();
+    const voiceLocked = this._isDialogueLockedByVoice();
+    const dialogueOn = voiceLocked || this.sceneDraft.dialogueEnabled;
+    const presets = this.library.visualStylePresets || DEFAULT_STYLE_PRESETS;
+    const frameOpts = this.library.frameOptions || DEFAULT_FRAME_OPTIONS;
+
+    return `
+      <div class="prod-controls-panel" aria-label="Production controls">
+        <div class="prod-row">
+          <label class="prod-field-label" for="create-visual-style-select">VISUAL STYLE</label>
+          <select class="channel-select-ctrl prod-select" id="create-visual-style-select" ${online ? '' : 'disabled'}>
+            ${presets
+              .map(
+                (p) =>
+                  `<option value="${escapeHtml(p.id)}" ${this.sceneDraft.stylePreset === p.id ? 'selected' : ''}>${escapeHtml(p.label)}</option>`
+              )
+              .join('')}
+            <option value="custom" ${this.sceneDraft.stylePreset === 'custom' ? 'selected' : ''}>Custom...</option>
+          </select>
+        </div>
+
+        <div class="prod-row">
+          <input
+            type="text"
+            id="create-custom-style-input"
+            class="create-meta-input prod-custom-style-input"
+            maxlength="240"
+            placeholder="Custom visual style (optional — e.g. 1990s VHS anime cel shading)"
+            aria-label="Custom visual style description"
+            value="${escapeHtml(this.sceneDraft.customStyleText || '')}"
+            ${online ? '' : 'disabled'}
+          />
+        </div>
+
+        <div class="prod-profile-block">
+          <div class="prod-sub-header">
+            <span class="prod-field-label">RENDER PROFILE</span>
+            <span class="prod-lock-hint" id="create-realism-lock-hint">${
+              isStylized ? 'STYLIZED: REALISM LORA OFF' : 'ALL 3 PROFILES READY'
+            }</span>
+          </div>
+          <div class="prod-profile-seg" role="group" aria-label="Render profile">
+            <button
+              type="button"
+              class="prod-seg-btn ${this.sceneDraft.renderProfile === 'realism_30step' ? 'is-active' : ''} ${isStylized ? 'is-locked' : ''}"
+              data-action="scene-profile"
+              data-profile="realism_30step"
+              aria-pressed="${String(this.sceneDraft.renderProfile === 'realism_30step')}"
+              ${!online || isStylized ? 'disabled' : ''}
+              title="${isStylized ? '30-Step Realism is locked out while a Visual Style or Style Reference is active' : '30-Step Realism (Realism LoRA)'}"
+            >
+              30-STEP REALISM
+            </button>
+            <button
+              type="button"
+              class="prod-seg-btn ${this.sceneDraft.renderProfile === 'base_30step' ? 'is-active' : ''}"
+              data-action="scene-profile"
+              data-profile="base_30step"
+              aria-pressed="${String(this.sceneDraft.renderProfile === 'base_30step')}"
+              ${online ? '' : 'disabled'}
+              title="30-Step Base (Non-Realism / Zero-LoRA)"
+            >
+              30-STEP BASE
+            </button>
+            <button
+              type="button"
+              class="prod-seg-btn ${this.sceneDraft.renderProfile === 'turbo_8step' ? 'is-active' : ''}"
+              data-action="scene-profile"
+              data-profile="turbo_8step"
+              aria-pressed="${String(this.sceneDraft.renderProfile === 'turbo_8step')}"
+              ${online ? '' : 'disabled'}
+              title="8-Step Turbo (Fast Generation)"
+            >
+              8-STEP TURBO
+            </button>
+          </div>
+        </div>
+
+        <div class="prod-inline-grid">
+          <button
+            type="button"
+            role="switch"
+            id="create-dialogue-toggle"
+            class="prod-toggle-btn ${dialogueOn ? 'is-on' : ''} ${voiceLocked ? 'is-voice-locked' : ''}"
+            data-action="toggle-dialogue"
+            aria-checked="${String(dialogueOn)}"
+            ${!online || voiceLocked ? 'disabled' : ''}
+            title="${voiceLocked ? 'Dialogue is automatically locked ON while a voice reference is attached' : 'Toggle spoken dialogue conditioning'}"
+          >
+            <span class="prod-toggle-led" aria-hidden="true"></span>
+            <span>${voiceLocked ? 'DIALOGUE: ON (VOICE LOCKED)' : dialogueOn ? 'DIALOGUE: ON' : 'DIALOGUE: OFF'}</span>
+          </button>
+
+          <div class="prod-frames-wrap">
+            <label class="prod-field-label" for="create-frames-select">LENGTH</label>
+            <select class="channel-select-ctrl prod-select" id="create-frames-select" aria-label="Clip frames length" ${online ? '' : 'disabled'}>
+              ${frameOpts
+                .map(
+                  (f) =>
+                    `<option value="${f}" ${Number(this.sceneDraft.numFrames) === Number(f) ? 'selected' : ''}>${escapeHtml(formatFramesLabel(f))}</option>`
+                )
+                .join('')}
+            </select>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  _renderSwapProductionControlsHtml(online) {
+    return `
+      <div class="prod-controls-panel" aria-label="Character swap render profile">
+        <div class="prod-sub-header">
+          <span class="prod-field-label">SWAP RENDER PROFILE</span>
+          <span class="prod-lock-hint">ZERO REALISM LORA</span>
+        </div>
+        <div class="prod-profile-seg prod-profile-seg-2" role="group" aria-label="Character swap render profile">
+          <button
+            type="button"
+            class="prod-seg-btn ${this.swapDraft.renderProfile === 'swap_hero_30step' ? 'is-active' : ''}"
+            data-action="swap-profile"
+            data-profile="swap_hero_30step"
+            aria-pressed="${String(this.swapDraft.renderProfile === 'swap_hero_30step')}"
+            ${online ? '' : 'disabled'}
+          >
+            30-STEP HERO
+          </button>
+          <button
+            type="button"
+            class="prod-seg-btn ${this.swapDraft.renderProfile === 'swap_turbo_8step' ? 'is-active' : ''}"
+            data-action="swap-profile"
+            data-profile="swap_turbo_8step"
+            aria-pressed="${String(this.swapDraft.renderProfile === 'swap_turbo_8step')}"
+            ${online ? '' : 'disabled'}
+          >
+            8-STEP TURBO
+          </button>
+        </div>
+      </div>
+    `;
+  }
+
   _renderSelectedChipsHtml() {
     if (this.mode === 'scene') {
-      const chips = [
-        ...this.sceneDraft.visualRefs.map((r) => ({ type: 'visual', path: r.object_path, label: stripExt(r.label || r.name) })),
-        ...this.sceneDraft.voiceRefs.map((r) => ({ type: 'voice', path: r.object_path, label: `MIC:${stripExt(r.label || r.name)}` })),
-        ...(this.sceneDraft.musicRef ? [{ type: 'music', path: this.sceneDraft.musicRef.object_path, label: `BGM:${stripExt(this.sceneDraft.musicRef.name)}` }] : []),
-      ];
-      if (chips.length === 0) return '';
+      const hasAny =
+        this.sceneDraft.visualRefs.length > 0 ||
+        this.sceneDraft.voiceRefs.length > 0 ||
+        Boolean(this.sceneDraft.musicRef);
+      if (!hasAny) return '';
+
+      const visualChipsHtml = this.sceneDraft.visualRefs
+        .map((r, idx) => {
+          const isStyle = isStyleReferenceItem(r);
+          const label = stripExt(r.label || r.name);
+          const curRet = isStyle ? 'attribute_transfer' : String(r.retention_mode || 'auto');
+          const retentionCtrl = isStyle
+            ? `<span class="chip-retention-fixed" data-retention-fixed="attribute_transfer" title="Style references are locked to attribute_transfer">TRANSFER</span>`
+            : `<select
+                class="chip-retention-select"
+                data-action="chip-retention"
+                data-path="${escapeHtml(r.object_path)}"
+                aria-label="Retention analysis for ${escapeHtml(label)}"
+                title="Retention Analysis (FS-030)"
+              >
+                ${RETENTION_OPTIONS.map(
+                  (opt) => `<option value="${opt.id}" ${curRet === opt.id ? 'selected' : ''}>${escapeHtml(opt.label)}</option>`
+                ).join('')}
+              </select>`;
+          return `
+            <div class="selected-chip has-retention ${isStyle ? 'is-style-chip' : ''}" data-chip-kind="${isStyle ? 'style' : 'visual'}">
+              <span class="selected-chip-slot">P${idx + 1}</span>
+              <span class="selected-chip-name">${escapeHtml(isStyle ? `STY:${label}` : label)}</span>
+              ${retentionCtrl}
+              <button type="button" class="selected-chip-remove" data-action="remove-chip" data-chip-type="visual" data-path="${escapeHtml(r.object_path)}" aria-label="Remove ${escapeHtml(label)}" title="Remove">×</button>
+            </div>
+          `;
+        })
+        .join('');
+
+      const voiceChipsHtml = this.sceneDraft.voiceRefs
+        .map((r) => {
+          const label = stripExt(r.label || r.name);
+          return `
+            <div class="selected-chip is-voice-chip" data-chip-kind="voice">
+              <span class="selected-chip-name">MIC:${escapeHtml(label)}</span>
+              <button type="button" class="selected-chip-remove" data-action="remove-chip" data-chip-type="voice" data-path="${escapeHtml(r.object_path)}" aria-label="Remove voice ${escapeHtml(label)}" title="Remove">×</button>
+            </div>
+          `;
+        })
+        .join('');
+
+      const musicChipHtml = this.sceneDraft.musicRef
+        ? `
+          <div class="selected-chip is-music-chip" data-chip-kind="music">
+            <span class="selected-chip-name">BGM:${escapeHtml(stripExt(this.sceneDraft.musicRef.name))}</span>
+            <button type="button" class="selected-chip-remove" data-action="remove-chip" data-chip-type="music" data-path="${escapeHtml(this.sceneDraft.musicRef.object_path)}" aria-label="Remove music" title="Remove">×</button>
+          </div>
+        `
+        : '';
+
       return `
         <div class="selected-chips-bar">
-          ${chips
-            .map(
-              (c) => `
-            <button type="button" class="selected-chip" data-action="remove-chip" data-chip-type="${c.type}" data-path="${escapeHtml(c.path)}" title="Remove">
-              <span class="selected-chip-name">${escapeHtml(c.label)}</span>
-              <span class="selected-chip-x" aria-hidden="true">×</span>
-            </button>
-          `
-            )
-            .join('')}
+          ${visualChipsHtml}
+          ${voiceChipsHtml}
+          ${musicChipHtml}
         </div>
       `;
     }
@@ -1207,6 +1528,7 @@ export class CreateDeckController {
         { id: 'people', label: 'PEOPLE' },
         { id: 'items', label: 'ITEMS' },
         { id: 'sets', label: 'SETS' },
+        { id: 'styles', label: 'STYLES' },
         { id: 'voices', label: 'VOICES' },
         { id: 'music', label: 'MUSIC' },
       ];
@@ -1326,15 +1648,24 @@ export class CreateDeckController {
       this.sceneDraft.visualRefs.length >= (this.config.maxVisualRefs || 9) ||
       this.sceneDraft.visualRefs.length + this.sceneDraft.voiceRefs.length >= (this.config.maxCombinedRefs || 12);
 
-    if (this.sceneTab === 'people' || this.sceneTab === 'items' || this.sceneTab === 'sets') {
+    if (this.sceneTab === 'people' || this.sceneTab === 'items' || this.sceneTab === 'sets' || this.sceneTab === 'styles') {
       const items =
         this.sceneTab === 'people'
           ? this.library.people
           : this.sceneTab === 'items'
             ? this.library.all_assets
-            : this.library.sets;
+            : this.sceneTab === 'sets'
+              ? this.library.sets
+              : this.library.styles;
 
-      const defaultKind = this.sceneTab === 'people' ? 'person' : this.sceneTab === 'sets' ? 'set' : 'prop';
+      const defaultKind =
+        this.sceneTab === 'people'
+          ? 'person'
+          : this.sceneTab === 'sets'
+            ? 'set'
+            : this.sceneTab === 'styles'
+              ? 'style'
+              : 'prop';
       const uploadTile =
         this.sceneTab === 'people'
           ? `
@@ -1346,7 +1677,7 @@ export class CreateDeckController {
           : '';
 
       if (!uploadTile && items.length === 0) {
-        return `<div class="ref-tray-empty">NO ${escapeHtml(this.sceneTab.toUpperCase())} IN THIS CHANNEL YET</div>`;
+        return `<div class="ref-tray-empty">NO ${escapeHtml(this.sceneTab.toUpperCase())} IN LIBRARY YET</div>`;
       }
 
       const tiles = items
@@ -1354,7 +1685,12 @@ export class CreateDeckController {
           const selected = this.sceneDraft.visualRefs.some((r) => r.object_path === item.object_path);
           const disabled = !selected && visualAtCap;
           const imgUrl = item.public_thumbnail_url || item.public_url;
-          const subBadge = this.sceneTab === 'items' && item.kind ? String(item.kind).slice(0, 4).toUpperCase() : '';
+          const subBadge =
+            this.sceneTab === 'styles'
+              ? 'STYLE'
+              : this.sceneTab === 'items' && item.kind
+                ? String(item.kind).slice(0, 4).toUpperCase()
+                : '';
           return `
             <button
               type="button"
@@ -1477,6 +1813,100 @@ export class CreateDeckController {
       this._reloadChannelLibrary(ev.target.value);
     });
 
+    q('#create-visual-style-select')?.addEventListener('change', (ev) => {
+      this.sceneDraft.stylePreset = String(ev.target.value || 'photorealistic');
+      this._reconcileRenderProfileForStyle();
+      this.render();
+      if (this.sceneDraft.stylePreset === 'custom') {
+        const customInput = this.rootEl.querySelector('#create-custom-style-input');
+        if (customInput) customInput.focus();
+      }
+    });
+
+    q('#create-custom-style-input')?.addEventListener('input', (ev) => {
+      const prevStylized = this._isSceneStylized();
+      const prevProfile = this.sceneDraft.renderProfile;
+      this.sceneDraft.customStyleText = ev.target.value;
+      this._reconcileRenderProfileForStyle();
+      const nowStylized = this._isSceneStylized();
+      if (nowStylized !== prevStylized || this.sceneDraft.renderProfile !== prevProfile) {
+        const realismBtn = this.rootEl.querySelector('[data-action="scene-profile"][data-profile="realism_30step"]');
+        const baseBtn = this.rootEl.querySelector('[data-action="scene-profile"][data-profile="base_30step"]');
+        const turboBtn = this.rootEl.querySelector('[data-action="scene-profile"][data-profile="turbo_8step"]');
+        const hintEl = this.rootEl.querySelector('#create-realism-lock-hint');
+        if (realismBtn) {
+          realismBtn.disabled = !this._isOnline() || nowStylized;
+          realismBtn.classList.toggle('is-locked', nowStylized);
+          realismBtn.classList.toggle('is-active', this.sceneDraft.renderProfile === 'realism_30step');
+          realismBtn.setAttribute('aria-pressed', String(this.sceneDraft.renderProfile === 'realism_30step'));
+        }
+        if (baseBtn) {
+          baseBtn.classList.toggle('is-active', this.sceneDraft.renderProfile === 'base_30step');
+          baseBtn.setAttribute('aria-pressed', String(this.sceneDraft.renderProfile === 'base_30step'));
+        }
+        if (turboBtn) {
+          turboBtn.classList.toggle('is-active', this.sceneDraft.renderProfile === 'turbo_8step');
+          turboBtn.setAttribute('aria-pressed', String(this.sceneDraft.renderProfile === 'turbo_8step'));
+        }
+        if (hintEl) {
+          hintEl.textContent = nowStylized ? 'STYLIZED: REALISM LORA OFF' : 'ALL 3 PROFILES READY';
+        }
+        const lcdBar = this.rootEl.querySelector('.lcd-cap-bar');
+        if (lcdBar && this.mode === 'scene') {
+          const visCount = this.sceneDraft.visualRefs.length;
+          const voiceCount = this.sceneDraft.voiceRefs.length;
+          const voiceSec = this._voiceTotalSec();
+          const profLbl = SCENE_PROFILE_LABELS[this.sceneDraft.renderProfile] || '30-STEP REALISM';
+          lcdBar.innerHTML = `<span>VISUAL [${pad2(visCount)}/09]</span><span>VOICES [${voiceCount}/3${voiceCount > 0 ? ` · ${voiceSec.toFixed(1)}S` : ''}]</span><span>${escapeHtml(profLbl)} · ${this.sceneDraft.numFrames}F</span>`;
+        }
+      }
+    });
+
+    this.rootEl.querySelectorAll('[data-action="scene-profile"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const prof = btn.dataset.profile;
+        if (prof === 'realism_30step' && this._isSceneStylized()) {
+          this._flashCapWarn('REALISM LORA LOCKED OUT FOR STYLIZED SCENES');
+          return;
+        }
+        this.sceneDraft.renderProfile = prof;
+        this.inlineAlert = '';
+        this.render();
+      });
+    });
+
+    this.rootEl.querySelectorAll('[data-action="swap-profile"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.swapDraft.renderProfile = btn.dataset.profile || 'swap_hero_30step';
+        this.inlineAlert = '';
+        this.render();
+      });
+    });
+
+    q('[data-action="toggle-dialogue"]')?.addEventListener('click', () => {
+      if (this._isDialogueLockedByVoice()) return;
+      this.sceneDraft.dialogueEnabled = !this.sceneDraft.dialogueEnabled;
+      this.render();
+    });
+
+    q('#create-frames-select')?.addEventListener('change', (ev) => {
+      const parsed = Number(ev.target.value);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        this.sceneDraft.numFrames = parsed;
+      }
+      this.render();
+    });
+
+    this.rootEl.querySelectorAll('[data-action="chip-retention"]').forEach((sel) => {
+      sel.addEventListener('change', (ev) => {
+        const path = sel.dataset.path;
+        const target = this.sceneDraft.visualRefs.find((r) => r.object_path === path);
+        if (target && !isStyleReferenceItem(target)) {
+          target.retention_mode = String(ev.target.value || 'auto');
+        }
+      });
+    });
+
     q('[data-action="ortho-approve"]')?.addEventListener('click', () => this._handleOrthoApprove());
     q('[data-action="ortho-retry"]')?.addEventListener('click', () => this._handleOrthoRetry());
 
@@ -1508,6 +1938,7 @@ export class CreateDeckController {
         const path = btn.dataset.path;
         if (type === 'visual') {
           this.sceneDraft.visualRefs = this.sceneDraft.visualRefs.filter((r) => r.object_path !== path);
+          this._reconcileRenderProfileForStyle();
         } else if (type === 'voice') {
           this.sceneDraft.voiceRefs = this.sceneDraft.voiceRefs.filter((r) => r.object_path !== path);
         } else if (type === 'music') {
@@ -1523,7 +1954,7 @@ export class CreateDeckController {
       btn.addEventListener('click', () => {
         const path = btn.dataset.path;
         const kind = btn.dataset.kind;
-        const pool = [...this.library.people, ...this.library.all_assets, ...this.library.sets];
+        const pool = [...this.library.people, ...this.library.all_assets, ...this.library.sets, ...this.library.styles];
         const item = lookupItem(pool, path);
         if (item) this._toggleVisualRef(item, kind);
       });

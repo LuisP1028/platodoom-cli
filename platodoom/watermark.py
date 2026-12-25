@@ -1036,6 +1036,7 @@ def apply_platodoom_watermark(
 
 _EPISODE_OBJECT_RE = re.compile(r"^channels/([a-z0-9][a-z0-9_-]*)/episodes/([^/]+)/([^/]+)$")
 _SWAP_JOB_OBJECT_RE = re.compile(r"^channels/([a-z0-9][a-z0-9_-]*)/jobs/([^/]+)/([^/]+)$")
+_SOCIAL_OBJECT_RE = re.compile(r"^platodoomsocial/(\d{4}-\d{2}-\d{2})/([^/]+)/([^/]+)$")
 
 
 def _check_cancelled(cancel_event: Optional[threading.Event]) -> None:
@@ -1096,9 +1097,11 @@ def apply_watermark_on_gcs_object(
     eff_cid = str(channel_id or "").strip().lower() or None
     eff_vid = str(video_id or "").strip() or None
     eff_kind = str(video_kind or "").strip().lower() or None
+    eff_output_prefix: Optional[str] = None
 
     ep_m = _EPISODE_OBJECT_RE.match(valid_src)
     swap_m = _SWAP_JOB_OBJECT_RE.match(valid_src)
+    social_m = _SOCIAL_OBJECT_RE.match(valid_src)
     if ep_m:
         eff_cid = eff_cid or ep_m.group(1)
         eff_vid = eff_vid or ep_m.group(2)
@@ -1107,6 +1110,9 @@ def apply_watermark_on_gcs_object(
         eff_cid = eff_cid or swap_m.group(1)
         eff_vid = eff_vid or swap_m.group(2)
         eff_kind = eff_kind or "swap"
+    elif social_m:
+        eff_output_prefix = f"platodoomsocial/{social_m.group(1)}/{social_m.group(2)}"
+        eff_vid = eff_vid or social_m.group(2)
 
     try:
         src_meta = gcs.head_object(valid_src)
@@ -1131,7 +1137,34 @@ def apply_watermark_on_gcs_object(
         )
 
     existing_video_meta: Optional[Dict[str, Any]] = None
-    if eff_kind in ("scene", "swap") and eff_cid and eff_vid:
+    social_meta_doc: Optional[Dict[str, Any]] = None
+    if eff_output_prefix:
+        try:
+            existing_video_meta, _ = gcs.get_json(f"{eff_output_prefix}/video_meta.json", default=None)
+        except Exception:
+            existing_video_meta = None
+        try:
+            social_meta_doc, _ = gcs.get_json(f"{eff_output_prefix}/metadata.json", default=None)
+        except Exception:
+            social_meta_doc = None
+        if isinstance(existing_video_meta, Mapping):
+            eff_cid = eff_cid or (str(existing_video_meta.get("channel_id") or "").strip().lower() or None)
+            eff_kind = eff_kind or (str(existing_video_meta.get("video_kind") or "").strip().lower() or None)
+        if isinstance(social_meta_doc, Mapping):
+            eff_cid = eff_cid or (str(social_meta_doc.get("channel_id") or "").strip().lower() or None)
+            eff_kind = eff_kind or (str(social_meta_doc.get("video_kind") or "").strip().lower() or None)
+        if (
+            not allow_double_watermark
+            and isinstance(existing_video_meta, Mapping)
+            and bool(existing_video_meta.get("watermarked"))
+        ):
+            raise WatermarkError(
+                "WATERMARK_ALREADY_APPLIED",
+                f"Video '{eff_vid}' is already marked as watermarked in video_meta.json.",
+                status_code=409,
+                details={"object_path": valid_src, "video_id": eff_vid},
+            )
+    elif eff_kind in ("scene", "swap") and eff_cid and eff_vid:
         folder = "jobs" if eff_kind == "swap" else "episodes"
         meta_path = f"channels/{eff_cid}/{folder}/{eff_vid}/video_meta.json"
         try:
@@ -1244,8 +1277,11 @@ def apply_watermark_on_gcs_object(
             eff_description: Optional[str] = None
             if not isinstance(existing_video_meta, Mapping):
                 manifest_rel = "swap_job.json" if eff_kind == "swap" else "episode.json"
-                folder = "jobs" if eff_kind == "swap" else "episodes"
-                manifest_path = f"channels/{eff_cid}/{folder}/{eff_vid}/{manifest_rel}"
+                if eff_output_prefix:
+                    manifest_path = f"{eff_output_prefix}/{manifest_rel}"
+                else:
+                    folder = "jobs" if eff_kind == "swap" else "episodes"
+                    manifest_path = f"channels/{eff_cid}/{folder}/{eff_vid}/{manifest_rel}"
                 try:
                     manifest_doc, _ = gcs.get_json(manifest_path, default=None)
                 except Exception:
@@ -1254,10 +1290,19 @@ def apply_watermark_on_gcs_object(
                     eff_creator = manifest_doc.get("creator")
                     eff_title = manifest_doc.get("title")
                     eff_description = manifest_doc.get("description")
+                elif isinstance(social_meta_doc, Mapping):
+                    eff_creator = social_meta_doc.get("creator")
+                    eff_title = social_meta_doc.get("title")
+                    eff_description = social_meta_doc.get("description")
             eff_ch_title = (
                 channel_title
                 or (str(existing_video_meta.get("channel_title") or "") if isinstance(existing_video_meta, Mapping) else "")
                 or eff_cid
+            )
+            eff_source = (
+                "platodoomsocial"
+                if eff_output_prefix
+                else (str(existing_video_meta.get("source") or "studio") if isinstance(existing_video_meta, Mapping) else "studio")
             )
             web_pkg = package_rendered_video_for_web(
                 gcs,
@@ -1269,9 +1314,11 @@ def apply_watermark_on_gcs_object(
                 master_object_path=master_ref,
                 watermarked_object_path=final_out_path,
                 watermarked=True,
+                source=eff_source,
                 creator=eff_creator,
                 title=eff_title,
                 description=eff_description,
+                gcs_output_prefix=eff_output_prefix,
             )
 
         if progress_cb:

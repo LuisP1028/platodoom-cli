@@ -62,7 +62,7 @@ export function resolveCleanDisplayTitle(rawTitle, videoId = '') {
   if (!cleaned) return '';
   const vid = String(videoId || '').trim();
   if (vid && cleaned.toLowerCase() === vid.toLowerCase()) return '';
-  if (/^(?:ep|swap|job|clip)_[0-9a-z_-]+$/i.test(cleaned)) return '';
+  if (/^(?:ep|swap|job|clip|ps)_[0-9a-z_-]+$/i.test(cleaned)) return '';
   if (/<(?:Video|Picture|Subject|Audio)\s+\d+>/i.test(cleaned)) return '';
   if (/^\[\d+\]\s+[a-z0-9_-]+:/i.test(cleaned) || /\bkc-seed-\d+/i.test(cleaned)) return '';
   if (/^replace\s+the\s+selected\s+person\s+in\b/i.test(cleaned)) return '';

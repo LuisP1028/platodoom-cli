@@ -23,16 +23,22 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import errno
 import fcntl
+import inspect
 import json
 import os
 from pathlib import Path
 import secrets
+import subprocess
 import sys
 import threading
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from platodoom.config import atomic_write_json, resolve_platodoom_config
+
+_TRIGGER_SPAWN_LOCK = threading.Lock()
+_LAST_TRIGGER_PROC: Optional[Any] = None
+_LAST_TRIGGER_TS: float = 0.0
 
 MAX_ORCHESTRATOR_JSONL_BYTES: int = 10 * 1024 * 1024
 MAX_ORCHESTRATOR_JSONL_ROTATIONS: int = 5
@@ -392,8 +398,155 @@ def _build_channel_store(
     from platodoom.channels import ChannelGCSStore
     from platodoom.gcs_storage import FilmsGCSStore
 
-    gcs = FilmsGCSStore(config=dict(config) if isinstance(config, Mapping) else None, env=env)
+    storage_cfg = (
+        config.get("storage")
+        if isinstance(config, Mapping) and isinstance(config.get("storage"), Mapping)
+        else {}
+    )
+    bucket = str(storage_cfg.get("gcs_bucket") or "").strip() or None
+    project_id = str(storage_cfg.get("gcs_project_id") or "").strip() or None
+    credentials_path = str(storage_cfg.get("gcs_credentials_path") or "").strip() or None
+    gcs = FilmsGCSStore(
+        bucket=bucket,
+        project_id=project_id,
+        credentials_path=credentials_path,
+        env=env,
+    )
     return ChannelGCSStore(gcs_store=gcs, env=env)
+
+
+def _select_next_fifo_target(targets: List[Tuple[str, Mapping[str, Any]]]) -> Tuple[str, Mapping[str, Any]]:
+    """Selects 1 target queue by earliest FIFO `earliest_queued_at` (tie-break: `episodes` first)."""
+    if len(targets) == 1:
+        return targets[0]
+
+    def _sort_key(item: Tuple[str, Mapping[str, Any]]) -> Tuple[str, int]:
+        qk, q_info = item
+        ts = str(q_info.get("earliest_queued_at") or "").strip() or "9999-12-31T23:59:59.999999Z"
+        tie = 0 if qk == "episodes" else 1
+        return (ts, tie)
+
+    return min(targets, key=_sort_key)
+
+
+def trigger_ondemand_orchestrator(
+    *,
+    queue_kind: Optional[str] = None,
+    config: Optional[Mapping[str, Any]] = None,
+    env: Optional[Mapping[str, str]] = None,
+    repo_dir: Optional[Path | str] = None,
+    spawn_fn: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Non-blocking on-demand wake-up invoked by `platodoom/web_api.py` immediately after a
+    Platodoom Social submission enters `platodoomsocial/queue/` (`<= 2.0 s` budget):
+      1. Probes POSIX `fcntl.flock` (`< 5 ms`). If an active orchestrator/Colab session already
+         holds the lock, skips spawning (`0` extra notebooks; the warm notebook drains FIFO).
+      2. Debounces rapid concurrent spawns within a 2.0s in-flight window.
+      3. Spawns a detached `scripts/batch_cron_orchestrator.py --social-safety-check --headless --json`
+         process with daemon reaping (`0` `<defunct>` zombies) and returns immediately.
+    """
+    global _LAST_TRIGGER_PROC, _LAST_TRIGGER_TS
+
+    t0 = time.perf_counter()
+    eff_env = dict(env) if env is not None else dict(os.environ)
+    settings = resolve_batch_orchestrator_config(config=config, env=eff_env)
+    lock_path = Path(settings["cron_lock_path"])
+    log_dir = Path(settings["cron_log_dir"])
+
+    locked, holder = is_orchestrator_locked(lock_path)
+    if locked:
+        return {
+            "ok": True,
+            "triggered": False,
+            "reason": "already_running",
+            "queue_kind": queue_kind,
+            "lock_holder": holder,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+
+    with _TRIGGER_SPAWN_LOCK:
+        locked2, holder2 = is_orchestrator_locked(lock_path)
+        if locked2:
+            return {
+                "ok": True,
+                "triggered": False,
+                "reason": "already_running",
+                "queue_kind": queue_kind,
+                "lock_holder": holder2,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+
+        now_mono = time.monotonic()
+        if (
+            _LAST_TRIGGER_PROC is not None
+            and hasattr(_LAST_TRIGGER_PROC, "poll")
+            and _LAST_TRIGGER_PROC.poll() is None
+            and (now_mono - _LAST_TRIGGER_TS) < 2.0
+        ):
+            return {
+                "ok": True,
+                "triggered": False,
+                "reason": "spawn_in_progress",
+                "pid": getattr(_LAST_TRIGGER_PROC, "pid", None),
+                "queue_kind": queue_kind,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+
+        repo_root = (
+            Path(repo_dir).expanduser().resolve()
+            if repo_dir is not None
+            else Path(__file__).resolve().parent.parent
+        )
+        script_path = repo_root / "scripts" / "batch_cron_orchestrator.py"
+        cmd = [sys.executable, str(script_path), "--social-safety-check", "--headless", "--json"]
+
+        if spawn_fn is not None:
+            proc = spawn_fn(cmd, env=eff_env, cwd=str(repo_root))
+        else:
+            log_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(str(log_dir), 0o700)
+            except OSError:
+                pass
+            trigger_log = log_dir / "ondemand_trigger.log"
+            log_fh = open(str(trigger_log), "ab")
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_fh,
+                    stderr=subprocess.STDOUT,
+                    cwd=str(repo_root),
+                    env=eff_env,
+                    start_new_session=True,
+                    close_fds=True,
+                )
+            finally:
+                try:
+                    log_fh.close()
+                except Exception:
+                    pass
+
+            def _reap_child(p: subprocess.Popen[Any]) -> None:
+                try:
+                    p.wait()
+                except Exception:
+                    pass
+
+            threading.Thread(target=_reap_child, args=(proc,), name="platodoom-ondemand-reaper", daemon=True).start()
+
+        _LAST_TRIGGER_PROC = proc
+        _LAST_TRIGGER_TS = time.monotonic()
+
+    return {
+        "ok": True,
+        "triggered": True,
+        "reason": "spawned",
+        "pid": getattr(proc, "pid", None),
+        "queue_kind": queue_kind,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }
 
 
 def run_batch_orchestrator_tick(
@@ -408,6 +561,10 @@ def run_batch_orchestrator_tick(
     store: Optional[Any] = None,
     batch_worker_fn: Optional[Callable[..., Dict[str, Any]]] = None,
     compile_sweep_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+    max_concurrent_sessions_override: Optional[int] = None,
+    recheck_after_exit: bool = False,
+    max_recheck_rounds: int = 8,
+    queue_scope: str = "all",
 ) -> Dict[str, Any]:
     """
     Executes a single deterministic SSH Server Mac batch orchestrator tick:
@@ -475,45 +632,55 @@ def run_batch_orchestrator_tick(
         compile_sweep: Optional[Dict[str, Any]] = None
         compile_error: Optional[Dict[str, Any]] = None
 
-        try:
-            if compile_sweep_fn is not None:
-                compile_sweep = dict(
-                    compile_sweep_fn(
-                        ch_store,
-                        lock_dir=lock_path.parent,
-                        timeout_per_job_sec=float(settings["compile_timeout_sec"]),
-                        config=eff_cfg,
-                        env=eff_env,
-                    )
-                )
-            else:
-                from platodoom.gemini_compiler import sweep_pending_compile_jobs
+        def _run_compile_sweep_once() -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+            try:
+                if compile_sweep_fn is not None:
+                    sig_params = inspect.signature(compile_sweep_fn).parameters
+                    sw_kwargs: Dict[str, Any] = {
+                        "lock_dir": lock_path.parent,
+                        "timeout_per_job_sec": float(settings["compile_timeout_sec"]),
+                        "config": eff_cfg,
+                        "env": eff_env,
+                    }
+                    if "queue_scope" in sig_params:
+                        sw_kwargs["queue_scope"] = queue_scope
+                    res_sw = dict(compile_sweep_fn(ch_store, **sw_kwargs))
+                else:
+                    from platodoom.gemini_compiler import sweep_pending_compile_jobs
 
-                compile_sweep = dict(
-                    sweep_pending_compile_jobs(
-                        ch_store,
-                        lock_dir=lock_path.parent,
-                        timeout_per_job_sec=float(settings["compile_timeout_sec"]),
-                        config=eff_cfg,
-                        env=eff_env,
+                    res_sw = dict(
+                        sweep_pending_compile_jobs(
+                            ch_store,
+                            lock_dir=lock_path.parent,
+                            timeout_per_job_sec=float(settings["compile_timeout_sec"]),
+                            config=eff_cfg,
+                            env=eff_env,
+                            queue_scope=queue_scope,
+                        )
                     )
+                err_sw = (
+                    dict(res_sw["fatal_gemini_error"])
+                    if isinstance(res_sw.get("fatal_gemini_error"), Mapping)
+                    else None
                 )
-            if isinstance(compile_sweep.get("fatal_gemini_error"), Mapping):
-                compile_error = dict(compile_sweep["fatal_gemini_error"])
-        except Exception as exc:
-            err_code = getattr(exc, "code", None) or getattr(exc, "error_code", None) or type(exc).__name__
-            status_code = getattr(exc, "status_code", None)
-            compile_error = {
-                "code": str(err_code),
-                "status_code": status_code,
-                "message": str(exc),
-            }
-            compile_sweep = {
-                "ok": False,
-                "compiled_count": 0,
-                "failed_count": 0,
-                "fatal_gemini_error": compile_error,
-            }
+                return res_sw, err_sw
+            except Exception as exc:
+                err_code = getattr(exc, "code", None) or getattr(exc, "error_code", None) or type(exc).__name__
+                status_code = getattr(exc, "status_code", None)
+                err_sw = {
+                    "code": str(err_code),
+                    "status_code": status_code,
+                    "message": str(exc),
+                }
+                res_sw = {
+                    "ok": False,
+                    "compiled_count": 0,
+                    "failed_count": 0,
+                    "fatal_gemini_error": err_sw,
+                }
+                return res_sw, err_sw
+
+        compile_sweep, compile_error = _run_compile_sweep_once()
 
         if compile_only:
             ok_compile = compile_error is None and bool((compile_sweep or {}).get("ok", True))
@@ -547,8 +714,12 @@ def run_batch_orchestrator_tick(
             comp_receipt["receipt_path"] = _persist_run_receipt(log_dir, comp_receipt)
             return comp_receipt
 
-        # Step 3: Smart Conditional Queue Pre-Check (`<= 3 s`)
-        from platodoom.batch_queue import archive_expired_terminal_jobs, inspect_queues_demand
+        # Step 3: Smart Conditional Queue Pre-Check (`<= 3 s`) + Server-Side Stale-Lease Reclamation
+        from platodoom.batch_queue import (
+            archive_expired_terminal_jobs,
+            inspect_queues_demand,
+            reclaim_or_fail_expired_leases,
+        )
         from platodoom.films_colab import (
             _preflight_autorun_environment,
             _queue_requires_turbo_preload,
@@ -556,7 +727,15 @@ def run_batch_orchestrator_tick(
             stage_batch_colab_notebook,
         )
 
-        demand = inspect_queues_demand(gcs)
+        demand = inspect_queues_demand(gcs, queue_scope=queue_scope)
+        stale_reclaim_summary: Optional[Dict[str, Any]] = None
+        total_stale = int((demand.get("episodes") or {}).get("stale_reclaimable_count") or 0) + int(
+            (demand.get("swap") or {}).get("stale_reclaimable_count") or 0
+        )
+        if not dry_run and total_stale > 0:
+            stale_reclaim_summary = reclaim_or_fail_expired_leases(gcs, queue_scope=queue_scope)
+            demand = inspect_queues_demand(gcs, queue_scope=queue_scope)
+
         candidate_kinds: Tuple[str, ...] = ("episodes", "swap") if qfilter == "all" else (qfilter,)
         targets: List[Tuple[str, Mapping[str, Any]]] = []
         for qk in candidate_kinds:
@@ -572,6 +751,7 @@ def run_batch_orchestrator_tick(
                         archive_expired_terminal_jobs(
                             gcs,
                             older_than_hours=float(settings["archive_completed_after_hours"]),
+                            queue_scope=queue_scope,
                         )
                     )
                 except Exception:
@@ -592,12 +772,14 @@ def run_batch_orchestrator_tick(
                 "noop": True,
                 "exit_code": 0 if compile_error is None else 2,
                 "queue_filter": qfilter,
+                "queue_scope": queue_scope,
                 "compile_only": False,
                 "dry_run": bool(dry_run),
                 "headless": eff_headless,
                 "lock_path": str(lock_path),
                 "compile_sweep": compile_sweep,
                 "compile_error": compile_error,
+                "stale_reclaim": stale_reclaim_summary,
                 "demand": demand,
                 "launched_queues": [],
                 "colab_sessions_launched": 0,
@@ -611,10 +793,14 @@ def run_batch_orchestrator_tick(
             noop_receipt["receipt_path"] = _persist_run_receipt(log_dir, noop_receipt)
             return noop_receipt
 
-        max_sessions = max(1, int(settings["max_concurrent_sessions"]))
+        max_sessions = (
+            max(1, int(max_concurrent_sessions_override))
+            if max_concurrent_sessions_override is not None
+            else max(1, int(settings["max_concurrent_sessions"]))
+        )
         target_kinds = [qk for qk, _ in targets]
         execution_plan = (
-            "parallel" if (len(targets) == 2 and max_sessions >= 2) else ("sequential" if len(targets) == 2 else "single")
+            "parallel" if (len(targets) == 2 and max_sessions >= 2 and not recheck_after_exit) else ("sequential" if (len(targets) == 2 or recheck_after_exit) else "single")
         )
 
         if dry_run:
@@ -681,10 +867,20 @@ def run_batch_orchestrator_tick(
                 pf_receipt["receipt_path"] = _persist_run_receipt(log_dir, pf_receipt)
                 return pf_receipt
 
+        runner_fn = batch_worker_fn if batch_worker_fn is not None else run_selenium_colab_batch_worker
+        max_runtime_sec = float(settings["session_soft_limit_sec"]) + 3600.0
+        keepalive_sec = float(settings["keepalive_interval_sec"])
+
         staged_by_kind: Dict[str, Dict[str, Any]] = {}
-        for qk, q_info in targets:
+        worker_results: Dict[str, Dict[str, Any]] = {}
+        rounds_history: List[Dict[str, Any]] = []
+        launched_queues_seq: List[str] = []
+        sessions_launched_total = 0
+        sessions_written = True
+
+        def _stage_one(qk: str, q_info: Mapping[str, Any]) -> Dict[str, Any]:
             preload_turbo = _queue_requires_turbo_preload(qk, q_info)
-            staged_by_kind[qk] = stage_batch_colab_notebook(
+            return stage_batch_colab_notebook(
                 ch_store,
                 qk,
                 preload_turbo_lora=preload_turbo,
@@ -697,13 +893,8 @@ def run_batch_orchestrator_tick(
                 env=eff_env,
             )
 
-        runner_fn = batch_worker_fn if batch_worker_fn is not None else run_selenium_colab_batch_worker
-        max_runtime_sec = float(settings["session_soft_limit_sec"]) + 3600.0
-        keepalive_sec = float(settings["keepalive_interval_sec"])
-
-        def _execute_one_queue(qk: str) -> Dict[str, Any]:
-            st_obj = staged_by_kind[qk]
-            r_id = f"{orch_run_id}_{qk}"
+        def _execute_staged(qk: str, st_obj: Dict[str, Any], *, run_suffix: str = "") -> Dict[str, Any]:
+            r_id = f"{orch_run_id}_{qk}{run_suffix}"
             cancel_ev = threading.Event()
             return dict(
                 runner_fn(
@@ -717,28 +908,84 @@ def run_batch_orchestrator_tick(
                 )
             )
 
-        worker_results: Dict[str, Dict[str, Any]] = {}
-        sessions_written = True
+        if max_sessions == 1 and recheck_after_exit:
+            # Single-session on-demand / safety-check drain loop with post-exit re-check
+            # (enforces strictly <= 1 active Colab notebook while seamlessly handling mixed
+            # scene+swap queues and shutdown-window arrival races before releasing POSIX flock)
+            cur_targets = list(targets)
+            max_rounds = max(1, int(max_recheck_rounds))
+            for round_idx in range(max_rounds):
+                if not cur_targets:
+                    break
+                target_qk, target_q_info = _select_next_fifo_target(cur_targets)
+                pre_sig = frozenset(tuple(x) for x in (target_q_info.get("eligible_signatures") or []))
+                st_obj = _stage_one(target_qk, target_q_info)
+                staged_by_kind[target_qk] = st_obj
 
-        if len(targets) == 2 and max_sessions >= 2:
-            _write_sessions_ledger(
-                sessions_path,
-                [
+                _write_sessions_ledger(
+                    sessions_path,
+                    [
+                        {
+                            "queue_kind": target_qk,
+                            "worker_id": st_obj["worker_id"],
+                            "notebook_name": st_obj["notebook_name"],
+                            "round": round_idx + 1,
+                            "started_at": _utc_now_iso(),
+                        }
+                    ],
+                )
+                w_res = _execute_staged(target_qk, st_obj, run_suffix=f"_r{round_idx + 1}")
+                sessions_launched_total += 1
+                launched_queues_seq.append(target_qk)
+                worker_results[target_qk] = w_res
+                rounds_history.append(
                     {
-                        "queue_kind": qk,
-                        "worker_id": staged_by_kind[qk]["worker_id"],
-                        "notebook_name": staged_by_kind[qk]["notebook_name"],
-                        "started_at": _utc_now_iso(),
+                        "round": round_idx + 1,
+                        "queue_kind": target_qk,
+                        "worker_id": st_obj["worker_id"],
+                        "ok": bool(w_res.get("ok")),
+                        "result": w_res,
                     }
-                    for qk in target_kinds
-                ],
-            )
-            with ThreadPoolExecutor(max_workers=2, thread_name_prefix="platodoom-orch") as pool:
-                fut_map = {qk: pool.submit(_execute_one_queue, qk) for qk in target_kinds}
-                for qk, fut in fut_map.items():
-                    worker_results[qk] = fut.result()
+                )
+                if not w_res.get("ok"):
+                    break
+
+                # Immediate post-exit re-check while still holding POSIX flock
+                demand = inspect_queues_demand(gcs, queue_scope=queue_scope)
+                if demand.get("any_pending_compile"):
+                    sw_next, sw_err_next = _run_compile_sweep_once()
+                    if sw_next is not None:
+                        compile_sweep = sw_next
+                    if sw_err_next is not None:
+                        compile_error = sw_err_next
+                    demand = inspect_queues_demand(gcs, queue_scope=queue_scope)
+
+                post_stale = int((demand.get("episodes") or {}).get("stale_reclaimable_count") or 0) + int(
+                    (demand.get("swap") or {}).get("stale_reclaimable_count") or 0
+                )
+                if post_stale > 0:
+                    stale_reclaim_summary = reclaim_or_fail_expired_leases(gcs, queue_scope=queue_scope)
+                    demand = inspect_queues_demand(gcs, queue_scope=queue_scope)
+
+                next_targets: List[Tuple[str, Mapping[str, Any]]] = []
+                for qk in candidate_kinds:
+                    q_info = demand.get(qk) if isinstance(demand.get(qk), Mapping) else {}
+                    if int(q_info.get("eligible_gpu_count") or 0) > 0:
+                        next_targets.append((qk, q_info))
+                if not next_targets:
+                    break
+
+                next_qk, next_q_info = _select_next_fifo_target(next_targets)
+                post_sig = frozenset(tuple(x) for x in (next_q_info.get("eligible_signatures") or []))
+                # Forward-progress stagnation guard: break if same queue made zero generation/state progress
+                if next_qk == target_qk and pre_sig and post_sig == pre_sig:
+                    break
+                cur_targets = next_targets
         else:
-            for qk in target_kinds:
+            for qk, q_info in targets:
+                staged_by_kind[qk] = _stage_one(qk, q_info)
+
+            if len(targets) == 2 and max_sessions >= 2:
                 _write_sessions_ledger(
                     sessions_path,
                     [
@@ -748,9 +995,31 @@ def run_batch_orchestrator_tick(
                             "notebook_name": staged_by_kind[qk]["notebook_name"],
                             "started_at": _utc_now_iso(),
                         }
+                        for qk in target_kinds
                     ],
                 )
-                worker_results[qk] = _execute_one_queue(qk)
+                with ThreadPoolExecutor(max_workers=2, thread_name_prefix="platodoom-orch") as pool:
+                    fut_map = {qk: pool.submit(_execute_staged, qk, staged_by_kind[qk]) for qk in target_kinds}
+                    for qk, fut in fut_map.items():
+                        worker_results[qk] = fut.result()
+                        launched_queues_seq.append(qk)
+                        sessions_launched_total += 1
+            else:
+                for qk in target_kinds:
+                    _write_sessions_ledger(
+                        sessions_path,
+                        [
+                            {
+                                "queue_kind": qk,
+                                "worker_id": staged_by_kind[qk]["worker_id"],
+                                "notebook_name": staged_by_kind[qk]["notebook_name"],
+                                "started_at": _utc_now_iso(),
+                            }
+                        ],
+                    )
+                    worker_results[qk] = _execute_staged(qk, staged_by_kind[qk])
+                    launched_queues_seq.append(qk)
+                    sessions_launched_total += 1
 
         archived_count = 0
         try:
@@ -758,12 +1027,17 @@ def run_batch_orchestrator_tick(
                 archive_expired_terminal_jobs(
                     gcs,
                     older_than_hours=float(settings["archive_completed_after_hours"]),
+                    queue_scope=queue_scope,
                 )
             )
         except Exception:
             archived_count = 0
 
-        workers_ok = all(bool(w.get("ok")) for w in worker_results.values())
+        workers_ok = (
+            all(bool(r.get("ok")) for r in rounds_history)
+            if rounds_history
+            else all(bool(w.get("ok")) for w in worker_results.values())
+        )
         overall_ok = workers_ok and (compile_error is None)
         status_str = (
             "COMPLETED"
@@ -779,6 +1053,7 @@ def run_batch_orchestrator_tick(
             "noop": False,
             "exit_code": exit_code,
             "queue_filter": qfilter,
+            "queue_scope": queue_scope,
             "compile_only": False,
             "dry_run": False,
             "headless": eff_headless,
@@ -787,9 +1062,11 @@ def run_batch_orchestrator_tick(
             "lock_path": str(lock_path),
             "compile_sweep": compile_sweep,
             "compile_error": compile_error,
+            "stale_reclaim": stale_reclaim_summary,
             "demand": demand,
-            "launched_queues": target_kinds,
-            "colab_sessions_launched": len(worker_results),
+            "launched_queues": launched_queues_seq,
+            "colab_sessions_launched": sessions_launched_total,
+            "rounds": rounds_history,
             "staged_notebooks": {
                 qk: {
                     "worker_id": st["worker_id"],

@@ -56,7 +56,10 @@ CANONICAL_GCS_PREFIXES: Tuple[str, ...] = (
     "feeds/",
     "queue/",
     "submissions/",
+    "platodoomsocial/",
 )
+SOCIAL_NAMESPACE_PREFIX: str = "platodoomsocial"
+SOCIAL_QUEUE_PREFIX: str = "platodoomsocial/queue/"
 CATALOG_OBJECT_PATH: str = "feeds/catalog.json"
 STUDIO_LOGO_OBJECT_PATH: str = "studio_assets/platodoom_logo.png"
 
@@ -92,7 +95,10 @@ _RANGE_HEADER_RE = re.compile(r"^\s*bytes=(\d*)-(\d*)\s*$", flags=re.IGNORECASE)
 _SINGLE_LINE_WS_CTRL_RE = re.compile(r"[\r\n\t]+")
 _CTRL_CHARS_SINGLE_LINE_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _CTRL_CHARS_MULTILINE_RE = re.compile(r"[\x00-\x09\x0b-\x1f\x7f]+")
-_TECHNICAL_VIDEO_ID_RE = re.compile(r"^(?:ep|swap|job|clip)_[0-9a-z_-]+$", re.IGNORECASE)
+_TECHNICAL_VIDEO_ID_RE = re.compile(r"^(?:ep|swap|job|clip|ps)_[0-9a-z_-]+$", re.IGNORECASE)
+SOCIAL_EPISODE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{3,79}$")
+SOCIAL_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+SOCIAL_EPISODE_PREFIX_RE = re.compile(r"^platodoomsocial/(\d{4}-\d{2}-\d{2})/([a-z0-9][a-z0-9_-]{3,79})$")
 _PROMPT_TEMPLATE_TOKEN_RE = re.compile(r"<(?:Video|Picture|Subject|Audio)\s+\d+>", re.IGNORECASE)
 _SEED_BANK_PREFIX_RE = re.compile(r"(?:^\[\d+\]\s+[a-z0-9_-]+:|\bkc-seed-\d+)", re.IGNORECASE)
 _DEFAULT_SWAP_PROMPT_RE = re.compile(r"^replace\s+the\s+selected\s+person\s+in\b", re.IGNORECASE)
@@ -2811,6 +2817,158 @@ def _normalize_tags(tags: Sequence[Any], *, max_tags: int = 24, max_len: int = 3
     return out
 
 
+def generate_social_episode_id(*, created_dt: Optional[datetime] = None) -> Tuple[str, str, str]:
+    """
+    Generates a collision-resistant, URL-safe Platodoom Social episode identifier anchored to
+    creation UTC date and timestamp: `(episode_id, utc_date, utc_iso_time)`.
+    """
+    dt = created_dt.astimezone(timezone.utc) if created_dt is not None else datetime.now(timezone.utc)
+    utc_date = dt.strftime("%Y-%m-%d")
+    utc_iso_time = dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    episode_id = f"ps_{dt.strftime('%Y%m%d_%H%M%S')}_{secrets.token_hex(4)}"
+    return episode_id, utc_date, utc_iso_time
+
+
+def build_social_episode_prefix(episode_id: str, utc_date: str) -> str:
+    """
+    Builds and validates the canonical `platodoomsocial/<YYYY-MM-DD>/<episode_id>` storage prefix.
+    """
+    clean_date = str(utc_date or "").strip()
+    clean_ep = str(episode_id or "").strip().lower()
+    if not SOCIAL_DATE_RE.fullmatch(clean_date):
+        raise GCSStorageError(
+            "INVALID_OBJECT_PATH",
+            f"Invalid social UTC date '{utc_date}'; expected YYYY-MM-DD.",
+            status_code=400,
+        )
+    if not SOCIAL_EPISODE_ID_RE.fullmatch(clean_ep):
+        raise GCSStorageError(
+            "INVALID_OBJECT_PATH",
+            f"Invalid social episode_id '{episode_id}'.",
+            status_code=400,
+        )
+    prefix = f"{SOCIAL_NAMESPACE_PREFIX}/{clean_date}/{clean_ep}"
+    validate_gcs_object_path(f"{prefix}/metadata.json")
+    return prefix
+
+
+def build_social_metadata_doc(
+    *,
+    episode_id: str,
+    channel_id: str,
+    video_kind: str,
+    creator: Optional[str],
+    title: Optional[str],
+    description: Optional[str],
+    time_iso: str,
+    date_str: str,
+    render_profile: str,
+    gcs_prefix: str,
+    source: str = "platodoomsocial",
+    status: str = "queued",
+    extra_fields: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Builds a strict FS-035 `platodoomsocial/<YYYY-MM-DD>/<episode_id>/metadata.json` payload."""
+    clean_prefix = str(gcs_prefix or "").strip().strip("/")
+    validate_gcs_object_path(f"{clean_prefix}/metadata.json")
+    kind_norm = str(video_kind or "scene").strip().lower()
+    if kind_norm not in ("scene", "swap"):
+        raise GCSStorageError("INVALID_VIDEO_KIND", f"Invalid video_kind '{video_kind}'.", status_code=400)
+    clean_time = str(time_iso or _utc_now_iso()).strip()
+    clean_date = str(date_str or clean_time[:10]).strip()
+    doc: Dict[str, Any] = {
+        "schema_version": 1,
+        "episode_id": str(episode_id).strip(),
+        "channel_id": str(channel_id).strip().lower(),
+        "video_kind": kind_norm,
+        "creator": normalize_video_metadata_field(
+            "creator", creator, max_len=MAX_VIDEO_CREATOR_LEN, allow_newlines=False, strict=False
+        ),
+        "title": normalize_video_metadata_field(
+            "title", title, max_len=MAX_VIDEO_TITLE_LEN, allow_newlines=False, strict=False
+        ),
+        "description": normalize_video_metadata_field(
+            "description", description, max_len=MAX_VIDEO_DESCRIPTION_LEN, allow_newlines=True, strict=False
+        ),
+        "time": clean_time,
+        "date": clean_date,
+        "render_profile": str(render_profile or "").strip(),
+        "source": str(source or "platodoomsocial").strip() or "platodoomsocial",
+        "gcs_prefix": clean_prefix,
+        "status": str(status or "queued").strip().lower(),
+        "updated_at": _utc_now_iso(),
+    }
+    if isinstance(extra_fields, Mapping):
+        for k, v in extra_fields.items():
+            if k not in ("schema_version", "episode_id", "date", "time", "source", "gcs_prefix"):
+                doc[str(k)] = copy.deepcopy(v)
+    return doc
+
+
+def write_social_metadata_json(
+    gcs: FilmsGCSStore,
+    *,
+    gcs_output_prefix: str,
+    updates: Mapping[str, Any],
+) -> Tuple[Dict[str, Any], str]:
+    """
+    Atomically creates or CAS-updates `platodoomsocial/<YYYY-MM-DD>/<episode_id>/metadata.json`,
+    preserving immutable submission-time anchors (`schema_version`, `episode_id`, `date`, `time`,
+    `source="platodoomsocial"`, `gcs_prefix`) across compilation, rendering, and curation updates.
+    """
+    clean_prefix = _validate_gcs_prefix(str(gcs_output_prefix or "").strip()).rstrip("/")
+    meta_obj_path = validate_gcs_object_path(f"{clean_prefix}/metadata.json")
+    now_iso = _utc_now_iso()
+    m = SOCIAL_EPISODE_PREFIX_RE.fullmatch(clean_prefix)
+    parsed_date = m.group(1) if m else ""
+    parsed_ep = m.group(2) if m else ""
+
+    def _mutate(prev: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        prev_dict = copy.deepcopy(prev) if isinstance(prev, dict) else {}
+        ep_id = str(prev_dict.get("episode_id") or updates.get("episode_id") or parsed_ep).strip()
+        date_val = str(prev_dict.get("date") or updates.get("date") or parsed_date or now_iso[:10]).strip()
+        time_val = str(prev_dict.get("time") or updates.get("time") or now_iso).strip()
+        cid_val = str(updates.get("channel_id") or prev_dict.get("channel_id") or "").strip().lower()
+        kind_val = str(updates.get("video_kind") or prev_dict.get("video_kind") or "scene").strip().lower()
+        if kind_val not in ("scene", "swap"):
+            kind_val = "scene"
+        rp_val = str(updates.get("render_profile") or "").strip() or str(prev_dict.get("render_profile") or "").strip()
+
+        raw_creator = updates["creator"] if "creator" in updates else prev_dict.get("creator")
+        raw_title = updates["title"] if "title" in updates else prev_dict.get("title")
+        raw_desc = updates["description"] if "description" in updates else prev_dict.get("description")
+
+        merged = dict(prev_dict)
+        for k, v in updates.items():
+            if k in ("schema_version", "episode_id", "date", "time", "source", "gcs_prefix", "creator", "title", "description", "render_profile", "channel_id", "video_kind"):
+                continue
+            merged[str(k)] = copy.deepcopy(v)
+
+        merged["schema_version"] = 1
+        merged["episode_id"] = ep_id
+        merged["channel_id"] = cid_val
+        merged["video_kind"] = kind_val
+        merged["creator"] = normalize_video_metadata_field(
+            "creator", raw_creator, max_len=MAX_VIDEO_CREATOR_LEN, allow_newlines=False, strict=False
+        )
+        merged["title"] = normalize_video_metadata_field(
+            "title", raw_title, max_len=MAX_VIDEO_TITLE_LEN, allow_newlines=False, strict=False
+        )
+        merged["description"] = normalize_video_metadata_field(
+            "description", raw_desc, max_len=MAX_VIDEO_DESCRIPTION_LEN, allow_newlines=True, strict=False
+        )
+        merged["time"] = time_val
+        merged["date"] = date_val
+        merged["render_profile"] = rp_val
+        merged["source"] = str(prev_dict.get("source") or updates.get("source") or "platodoomsocial").strip() or "platodoomsocial"
+        merged["gcs_prefix"] = clean_prefix
+        merged["status"] = str(updates.get("status") or prev_dict.get("status") or "queued").strip().lower()
+        merged["updated_at"] = str(updates.get("updated_at") or now_iso)
+        return merged
+
+    return gcs.cas_update_json(meta_obj_path, _mutate)
+
+
 def _video_prefix_for_kind(channel_id: str, video_id: str, video_kind: str) -> str:
     cid = str(channel_id or "").strip().lower()
     vid = str(video_id or "").strip()
@@ -2821,6 +2979,51 @@ def _video_prefix_for_kind(channel_id: str, video_id: str, video_kind: str) -> s
     prefix = f"channels/{cid}/{folder}/{vid}"
     validate_gcs_object_path(f"{prefix}/video_meta.json")
     return prefix
+
+
+def _resolve_video_storage_prefix(
+    gcs: FilmsGCSStore,
+    *,
+    channel_id: str,
+    video_id: str,
+    video_kind: str,
+) -> str:
+    """
+    Resolves the authoritative GCS folder prefix for `(channel_id, video_id, video_kind)` by
+    checking `feeds/catalog.json` (`gcs_prefix` -> parent of `meta_path` -> parent of `web_video_path`)
+    so `platodoomsocial/<YYYY-MM-DD>/<episode_id>` videos curate seamlessly alongside `channels/`.
+    """
+    cid = str(channel_id or "").strip().lower()
+    vid = str(video_id or "").strip()
+    kind_norm = str(video_kind or "scene").strip().lower()
+    try:
+        catalog, _ = gcs.get_json(CATALOG_OBJECT_PATH, default={})
+        entries = catalog.get("entries") if isinstance(catalog, Mapping) else None
+        if isinstance(entries, list):
+            for entry in entries:
+                if not isinstance(entry, Mapping):
+                    continue
+                if (
+                    str(entry.get("channel_id") or "").strip().lower() == cid
+                    and str(entry.get("video_id") or "").strip() == vid
+                    and str(entry.get("video_kind") or "scene").strip().lower() == kind_norm
+                ):
+                    candidate = str(entry.get("gcs_prefix") or "").strip().rstrip("/")
+                    if not candidate:
+                        for key in ("meta_path", "web_video_path", "master_video_path"):
+                            raw_p = str(entry.get(key) or "").strip()
+                            if "/" in raw_p:
+                                candidate = raw_p.rsplit("/", 1)[0].rstrip("/")
+                                break
+                    if candidate:
+                        clean = _validate_gcs_prefix(candidate).rstrip("/")
+                        validate_gcs_object_path(f"{clean}/video_meta.json")
+                        return clean
+    except GCSStorageError:
+        pass
+    except Exception:
+        pass
+    return _video_prefix_for_kind(cid, vid, kind_norm)
 
 
 def _build_catalog_entry_from_meta(meta: Mapping[str, Any], *, meta_path: str) -> Dict[str, Any]:
@@ -2866,6 +3069,7 @@ def _build_catalog_entry_from_meta(meta: Mapping[str, Any], *, meta_path: str) -
         "master_video_path": str(meta["master_video_path"]),
         "watermarked_video_path": meta.get("watermarked_video_path"),
         "meta_path": meta_path,
+        "gcs_prefix": str(meta.get("gcs_prefix") or meta_path.rsplit("/", 1)[0]),
     }
 
 
@@ -2980,6 +3184,8 @@ def package_rendered_video_for_web(
     custom_tags: Sequence[str] = (),
     aspect_ratio: Optional[str] = None,
     created_at: Optional[str] = None,
+    gcs_output_prefix: Optional[str] = None,
+    render_profile: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Produces `web_<video_id>.mp4` and non-black `poster_<video_id>.jpg` inside an ephemeral
@@ -3022,7 +3228,11 @@ def package_rendered_video_for_web(
 
     valid_master_path = validate_gcs_object_path(master_object_path)
     valid_wm_path = validate_gcs_object_path(watermarked_object_path) if watermarked_object_path else None
-    prefix = _video_prefix_for_kind(channel_id, video_id, kind_norm)
+    if gcs_output_prefix is not None and str(gcs_output_prefix).strip():
+        prefix = _validate_gcs_prefix(str(gcs_output_prefix).strip()).rstrip("/")
+        validate_gcs_object_path(f"{prefix}/video_meta.json")
+    else:
+        prefix = _video_prefix_for_kind(channel_id, video_id, kind_norm)
     web_object_path = f"{prefix}/web_{video_id}.mp4"
     poster_object_path = f"{prefix}/poster_{video_id}.jpg"
     meta_object_path = f"{prefix}/video_meta.json"
@@ -3129,9 +3339,41 @@ def package_rendered_video_for_web(
                 "watermarked_video_path": valid_wm_path,
                 "web_video_path": web_object_path,
                 "poster_path": poster_object_path,
+                "gcs_prefix": prefix,
             }
 
         winning_meta, meta_gen = gcs.cas_update_json(meta_object_path, _mutate_meta)
+
+        social_metadata_path: Optional[str] = None
+        if prefix.startswith(f"{SOCIAL_NAMESPACE_PREFIX}/"):
+            social_updates: Dict[str, Any] = {
+                "episode_id": str(video_id),
+                "channel_id": str(channel_id).strip().lower(),
+                "video_kind": kind_norm,
+                "creator": winning_meta["creator"],
+                "title": winning_meta["title"],
+                "description": winning_meta["description"],
+                "time": winning_meta["created_at"],
+                "source": "platodoomsocial",
+                "gcs_prefix": prefix,
+                "status": "completed",
+                "updated_at": now_iso,
+                "master_video_path": valid_master_path,
+                "watermarked_video_path": valid_wm_path,
+                "web_video_path": web_object_path,
+                "poster_path": poster_object_path,
+                "video_meta_path": meta_object_path,
+                "watermarked": bool(watermarked),
+                "aspect_ratio": eff_aspect,
+                "width": probe["width"],
+                "height": probe["height"],
+                "fps": probe["fps"],
+                "duration_sec": probe["duration_sec"],
+            }
+            if render_profile is not None and str(render_profile).strip():
+                social_updates["render_profile"] = str(render_profile).strip()
+            write_social_metadata_json(gcs, gcs_output_prefix=prefix, updates=social_updates)
+            social_metadata_path = f"{prefix}/metadata.json"
 
         # Topological Commit Step 4: Project winning video_meta.json snapshot into feeds/catalog.json via CAS
         catalog_entry, cat_gen = _project_meta_into_catalog(gcs, winning_meta, meta_path=meta_object_path)
@@ -3141,6 +3383,8 @@ def package_rendered_video_for_web(
             "video_id": str(video_id),
             "channel_id": str(channel_id).strip().lower(),
             "video_kind": kind_norm,
+            "gcs_prefix": prefix,
+            "metadata_path": social_metadata_path,
             "master_video_path": valid_master_path,
             "watermarked_video_path": valid_wm_path,
             "web_video_path": web_object_path,
@@ -3203,7 +3447,7 @@ def curate_catalog_video(
             status_code=400,
         )
 
-    prefix = _video_prefix_for_kind(cid, vid, kind_norm)
+    prefix = _resolve_video_storage_prefix(gcs, channel_id=cid, video_id=vid, video_kind=kind_norm)
     meta_object_path = f"{prefix}/video_meta.json"
 
     if act == "set_metadata":
@@ -3281,11 +3525,35 @@ def curate_catalog_video(
                 return False
 
         # Roundtrips 2 & 3 (Parallel Fan-Out): mandatory catalog projection + optional manifest sync
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        # (+ metadata.json sync strictly for platodoomsocial/ clips, keeping <=3 writes for legacy channels/)
+        is_social_prefix = prefix.startswith(f"{SOCIAL_NAMESPACE_PREFIX}/")
+
+        def _sync_social_metadata_if_needed() -> bool:
+            if not is_social_prefix:
+                return False
+            write_social_metadata_json(
+                gcs,
+                gcs_output_prefix=prefix,
+                updates={
+                    "episode_id": vid,
+                    "channel_id": cid,
+                    "video_kind": kind_norm,
+                    "creator": winning_meta["creator"],
+                    "title": winning_meta["title"],
+                    "description": winning_meta["description"],
+                    "updated_at": now_iso,
+                },
+            )
+            return True
+
+        with ThreadPoolExecutor(max_workers=3 if is_social_prefix else 2) as pool:
             cat_future = pool.submit(_project_meta_into_catalog, gcs, winning_meta, meta_path=meta_object_path)
             manifest_future = pool.submit(_sync_manifest_if_present)
+            social_meta_future = pool.submit(_sync_social_metadata_if_needed) if is_social_prefix else None
             projected_entry, cat_gen = cat_future.result()
             manifest_synced = manifest_future.result()
+            if social_meta_future is not None:
+                social_meta_future.result()
 
         return {
             "ok": True,
