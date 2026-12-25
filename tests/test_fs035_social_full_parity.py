@@ -870,19 +870,31 @@ class TestFS035SocialFullParity(unittest.TestCase):
         cutoff = ep_c1_src.index("GCS_CLIENT = HeadlessGCSColabClient")
         cell1_mod_src = ep_c1_src[:cutoff]
         import types
-        from unittest.mock import patch
 
         ns: Dict[str, Any] = {}
         fake_mods = {
             "psutil": types.ModuleType("psutil"),
             "torch": types.ModuleType("torch"),
         }
-        with patch.dict(sys.modules, fake_mods):
+        # Only save/restore the stubbed keys; never use patch.dict(sys.modules, ...)
+        # because exiting patch.dict removes newly imported C-extensions (e.g. numpy),
+        # which cannot be loaded more than once per process in NumPy 2.x.
+        saved_mods = {k: sys.modules.get(k) for k in fake_mods}
+        try:
+            for k, v in fake_mods.items():
+                sys.modules[k] = v
             exec(compile(cell1_mod_src, "MiniMax_H3_Episode_Batch.ipynb#cell1", "exec"), ns)
+        finally:
+            for k, orig in saved_mods.items():
+                if orig is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = orig
 
         # Point HeadlessGCSColabClient at our fake GCS HTTP server!
         ns["GCS_API_BASE"] = env["PLATODOOM_GCS_API_BASE"]
         ns["GCS_UPLOAD_API_BASE"] = env["PLATODOOM_GCS_UPLOAD_API_BASE"]
+        prev_gcs_token = os.environ.get("PLATODOOM_GCS_ACCESS_TOKEN")
         os.environ["PLATODOOM_GCS_ACCESS_TOKEN"] = env["PLATODOOM_GCS_ACCESS_TOKEN"]
         try:
             nb_gcs = ns["HeadlessGCSColabClient"](gcs.bucket, "986841091516")
@@ -999,7 +1011,10 @@ class TestFS035SocialFullParity(unittest.TestCase):
                 )
             )
         finally:
-            os.environ.pop("PLATODOOM_GCS_ACCESS_TOKEN", None)
+            if prev_gcs_token is None:
+                os.environ.pop("PLATODOOM_GCS_ACCESS_TOKEN", None)
+            else:
+                os.environ["PLATODOOM_GCS_ACCESS_TOKEN"] = prev_gcs_token
 
         # Verify build_episode_clip_graph produces clean 3-way graphs (Turbo -> Realism -> Base Zero-LoRA) with zero bleed!
         ep_tree = ast.parse(ep_c5_src)
