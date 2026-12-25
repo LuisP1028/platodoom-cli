@@ -129,6 +129,9 @@ export class CreateDeckController {
       voiceRefs: [], // max 3, combined <= 15.0s (+0.25s)
       musicRef: null,
       scenario: '',
+      creator: '',
+      title: '',
+      description: '',
     };
 
     this.swapDraft = {
@@ -136,6 +139,9 @@ export class CreateDeckController {
       sourceVideo: null, // strictly 1 (<=15.0s)
       targetDescription: '',
       targetFromStarterDefault: false,
+      creator: '',
+      title: '',
+      description: '',
     };
 
     this.ortho = {
@@ -676,6 +682,9 @@ export class CreateDeckController {
           music_ref: this.sceneDraft.musicRef,
           scenario: this.sceneDraft.scenario,
           aspect_ratio: this.aspectRatio,
+          creator: this.sceneDraft.creator,
+          title: this.sceneDraft.title,
+          description: this.sceneDraft.description,
         });
         this._enterJobTelemetry(res);
       } catch (err) {
@@ -712,6 +721,9 @@ export class CreateDeckController {
         character_image: this.swapDraft.character,
         source_video: this.swapDraft.sourceVideo,
         target_description: this.swapDraft.targetDescription.trim(),
+        creator: this.swapDraft.creator,
+        title: this.swapDraft.title,
+        description: this.swapDraft.description,
       });
       this._enterJobTelemetry(res);
     } catch (err) {
@@ -781,6 +793,10 @@ export class CreateDeckController {
     this._stopJobPolling();
     this.activeJob = null;
     this.inlineAlert = '';
+    const activeDraft = this.mode === 'scene' ? this.sceneDraft : this.swapDraft;
+    activeDraft.creator = '';
+    activeDraft.title = '';
+    activeDraft.description = '';
     this.render();
   }
 
@@ -899,6 +915,7 @@ export class CreateDeckController {
         : "WHICH CHARACTER IN THE VIDEO SHOULD BE SWAPPED? (e.g. 'man in red hoodie on the left')";
 
     const promptValue = this.mode === 'scene' ? this.sceneDraft.scenario : this.swapDraft.targetDescription;
+    const activeDraft = this.mode === 'scene' ? this.sceneDraft : this.swapDraft;
     const needTargetHighlight =
       this.mode === 'swap' && this.swapDraft.sourceVideo && !this.swapDraft.targetDescription.trim();
 
@@ -1038,6 +1055,41 @@ export class CreateDeckController {
         ${this.mode === 'swap' && this.swapDraft.sourceVideo ? this._renderSwapVideoPreviewBarHtml() : ''}
 
         ${this.inlineAlert ? `<div class="create-inline-alert" role="alert">${escapeHtml(this.inlineAlert)}</div>` : ''}
+
+        <!-- Optional Human Video Metadata (Title, Creator, Description) -->
+        <div class="create-meta-box" aria-label="Optional video metadata">
+          <div class="create-meta-row">
+            <input
+              type="text"
+              id="create-title-input"
+              class="create-meta-input"
+              maxlength="140"
+              placeholder="Title (optional)"
+              aria-label="Video title (optional)"
+              value="${escapeHtml(activeDraft.title || '')}"
+              ${online ? '' : 'disabled'}
+            />
+            <input
+              type="text"
+              id="create-creator-input"
+              class="create-meta-input"
+              maxlength="80"
+              placeholder="Creator (optional — Anonymous)"
+              aria-label="Creator name (optional)"
+              value="${escapeHtml(activeDraft.creator || '')}"
+              ${online ? '' : 'disabled'}
+            />
+          </div>
+          <textarea
+            id="create-description-input"
+            class="create-meta-textarea"
+            rows="2"
+            maxlength="1000"
+            placeholder="Description (optional)"
+            aria-label="Video description (optional)"
+            ${online ? '' : 'disabled'}
+          >${escapeHtml(activeDraft.description || '')}</textarea>
+        </div>
 
         <!-- Prompt Well + Glowing Crimson Submit Pod -->
         <div class="submit-row">
@@ -1531,6 +1583,18 @@ export class CreateDeckController {
         if (submitBtn) submitBtn.disabled = !this._canSubmit();
       });
     }
+
+    const bindMetaField = (selector, field) => {
+      const el = q(selector);
+      if (!el) return;
+      el.addEventListener('input', (ev) => {
+        const targetDraft = this.mode === 'scene' ? this.sceneDraft : this.swapDraft;
+        targetDraft[field] = ev.target.value;
+      });
+    };
+    bindMetaField('#create-title-input', 'title');
+    bindMetaField('#create-creator-input', 'creator');
+    bindMetaField('#create-description-input', 'description');
 
     q('[data-action="toggle-swap-vid-play"]')?.addEventListener('click', (ev) => {
       const vidEl = q('#swap-inline-preview-vid');
