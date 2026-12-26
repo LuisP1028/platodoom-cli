@@ -31,6 +31,7 @@ DEFAULT_WATERMARK_DURATION_SEC: float = 3.0
 MIN_WATERMARK_DURATION_SEC: float = 0.5
 MAX_WATERMARK_DURATION_SEC: float = 10.0
 MIN_VIDEO_DURATION_SEC: float = 0.15
+MAX_AV_DURATION_DELTA_SEC: float = 0.10
 WATERMARK_METADATA_MARKER: str = "platodoom_watermark_v1"
 WATERMARK_LOGO_ASSET_REL: str = "platodoom/assets/platodoom_logo.png"
 WATERMARK_GCS_LOGO_OBJECT_PATH: str = "studio_assets/platodoom_logo.png"
@@ -232,6 +233,21 @@ def _parse_fps(raw_rate: Any) -> float:
     return val
 
 
+def _parse_positive_duration(raw: Any) -> Optional[float]:
+    if raw is None:
+        return None
+    txt = str(raw).strip()
+    if not txt or txt.upper() == "N/A":
+        return None
+    try:
+        val = float(txt)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or val <= 0.0:
+        return None
+    return val
+
+
 def probe_video_for_watermark(video_path: Path | str, *, source_name: Optional[str] = None) -> Dict[str, Any]:
     """Probes an input video via ffprobe and fails fast on missing/corrupt/invalid streams."""
     p = Path(video_path).expanduser().resolve()
@@ -255,7 +271,7 @@ def probe_video_for_watermark(video_path: Path | str, *, source_name: Optional[s
                 "-v",
                 "error",
                 "-show_entries",
-                "format=duration,size,format_name:format_tags=comment,description,encoder:stream=codec_type,codec_name,pix_fmt,width,height,r_frame_rate,avg_frame_rate,nb_frames,sample_rate,channels",
+                "format=duration,size,format_name:format_tags=comment,description,encoder:stream=codec_type,codec_name,pix_fmt,width,height,r_frame_rate,avg_frame_rate,nb_frames,sample_rate,channels,duration",
                 "-of",
                 "json",
                 str(p),
@@ -286,7 +302,10 @@ def probe_video_for_watermark(video_path: Path | str, *, source_name: Optional[s
 
     width = int(v_stream.get("width") or 0)
     height = int(v_stream.get("height") or 0)
-    duration = float(fmt.get("duration") or v_stream.get("duration") or 0.0)
+    video_duration_sec = _parse_positive_duration(v_stream.get("duration"))
+    audio_duration_sec = _parse_positive_duration(a_stream.get("duration")) if a_stream is not None else None
+    format_duration_sec = _parse_positive_duration(fmt.get("duration"))
+    duration = video_duration_sec if video_duration_sec is not None else (format_duration_sec or 0.0)
     if width <= 0 or height <= 0 or not math.isfinite(duration) or duration < MIN_VIDEO_DURATION_SEC:
         raise WatermarkError(
             "INVALID_VIDEO_GEOMETRY",
@@ -315,6 +334,8 @@ def probe_video_for_watermark(video_path: Path | str, *, source_name: Optional[s
         "even_height": max(2, height - (height % 2)),
         "fps": fps,
         "duration_sec": round(duration, 4),
+        "video_duration_sec": round(video_duration_sec, 6) if video_duration_sec is not None else None,
+        "audio_duration_sec": round(audio_duration_sec, 6) if audio_duration_sec is not None else None,
         "size_bytes": int(p.stat().st_size),
         "has_audio": a_stream is not None,
         "video_codec": str(v_stream.get("codec_name") or ""),
@@ -850,9 +871,12 @@ def apply_platodoom_watermark(
             details={"video": in_path.name, "marker": WATERMARK_METADATA_MARKER},
         )
 
-    eff_win = min(max(MIN_VIDEO_DURATION_SEC, float(duration_sec)), float(info["duration_sec"]))
+    src_video_dur = float(
+        info["video_duration_sec"] if info.get("video_duration_sec") is not None else info["duration_sec"]
+    )
+    eff_win = min(max(MIN_VIDEO_DURATION_SEC, float(duration_sec)), src_video_dur)
     shutdown_dur = max(1.0 / info["fps"], eff_win * 0.10)
-    tail_seek = max(0.0, float(info["duration_sec"]) - shutdown_dur)
+    tail_seek = max(0.0, src_video_dur - shutdown_dur)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_dir = Path(tempfile.mkdtemp(prefix="platodoom_wm_"))
@@ -868,7 +892,7 @@ def apply_platodoom_watermark(
             width=info["even_width"],
             height=info["even_height"],
             fps=info["fps"],
-            total_duration_sec=info["duration_sec"],
+            total_duration_sec=src_video_dur,
             tail_source_video=in_path,
             tail_source_seek_sec=tail_seek,
             logo_path=resolved_logo,
@@ -911,16 +935,18 @@ def apply_platodoom_watermark(
         if info["has_audio"]:
             filter_parts.append(
                 f"[0:a]aresample=48000,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
-                f"atrim=0:{total_dur:.6f},asetpts=PTS-STARTPTS,"
+                f"atrim=0:{total_dur:.6f},apad=whole_dur={total_dur:.6f},atrim=0:{total_dur:.6f},asetpts=PTS-STARTPTS,"
                 f"afade=t=out:st={fade_st:.6f}:d={fade_d:.6f}[abase]"
             )
         else:
             filter_parts.append(
-                f"anullsrc=channel_layout=stereo:sample_rate=48000,atrim=0:{total_dur:.6f},asetpts=PTS-STARTPTS[abase]"
+                f"anullsrc=channel_layout=stereo:sample_rate=48000,"
+                f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
+                f"atrim=0:{total_dur:.6f},apad=whole_dur={total_dur:.6f},atrim=0:{total_dur:.6f},asetpts=PTS-STARTPTS[abase]"
             )
 
         filter_parts.append(
-            "[abase][asfx]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95[aout]"
+            "[abase][asfx]amerge=inputs=2,pan=stereo|c0=c0+c2|c1=c1+c3,alimiter=limit=0.95:level=false[aout]"
         )
 
         tmp_mp4 = out_path.parent / f".{out_path.name}.{os.getpid()}.{threading.get_ident()}.part.mp4"
@@ -985,31 +1011,69 @@ def apply_platodoom_watermark(
         if progress_cb:
             progress_cb("encoding", "Compositing CRT watermark & encoding MP4...")
         try:
-            subprocess.run(cmd, capture_output=True, text=True, check=True)
-        except subprocess.CalledProcessError as exc:
+            try:
+                subprocess.run(cmd, capture_output=True, text=True, check=True)
+            except subprocess.CalledProcessError as exc:
+                stderr_tail = (exc.stderr or "").strip()[-800:]
+                raise WatermarkError(
+                    "WATERMARK_ENCODE_FAILED",
+                    f"FFmpeg watermark compositing failed: {stderr_tail or exc}",
+                    status_code=500,
+                ) from exc
+
+            out_probe = probe_video_for_watermark(tmp_mp4)
+            if not out_probe["has_audio"]:
+                raise WatermarkError(
+                    "WATERMARK_OUTPUT_INVALID",
+                    "Post-processed MP4 is missing the expected audio stream.",
+                    status_code=500,
+                    details={"output_path": str(out_path)},
+                )
+            out_v_dur = out_probe.get("video_duration_sec")
+            out_a_dur = out_probe.get("audio_duration_sec")
+            if (
+                out_v_dur is None
+                or out_a_dur is None
+                or not math.isfinite(float(out_v_dur))
+                or not math.isfinite(float(out_a_dur))
+                or float(out_v_dur) <= 0.0
+                or float(out_a_dur) <= 0.0
+            ):
+                raise WatermarkError(
+                    "WATERMARK_OUTPUT_INVALID",
+                    f"Post-processed MP4 has invalid stream durations (video={out_v_dur}, audio={out_a_dur}).",
+                    status_code=500,
+                    details={
+                        "output_path": str(out_path),
+                        "video_duration_sec": out_v_dur,
+                        "audio_duration_sec": out_a_dur,
+                    },
+                )
+            av_delta = abs(float(out_a_dur) - float(out_v_dur))
+            if av_delta > MAX_AV_DURATION_DELTA_SEC:
+                raise WatermarkError(
+                    "WATERMARK_AV_DURATION_MISMATCH",
+                    (
+                        f"Post-processed MP4 failed A/V duration parity gate: "
+                        f"video={float(out_v_dur):.4f}s, audio={float(out_a_dur):.4f}s, "
+                        f"delta={av_delta:.4f}s > {MAX_AV_DURATION_DELTA_SEC:.2f}s."
+                    ),
+                    status_code=500,
+                    details={
+                        "output_path": str(out_path),
+                        "video_duration_sec": round(float(out_v_dur), 6),
+                        "audio_duration_sec": round(float(out_a_dur), 6),
+                        "av_duration_delta_sec": round(av_delta, 6),
+                        "max_delta_sec": MAX_AV_DURATION_DELTA_SEC,
+                    },
+                )
+        except Exception:
             try:
                 if tmp_mp4.exists():
                     tmp_mp4.unlink()
             except OSError:
                 pass
-            stderr_tail = (exc.stderr or "").strip()[-800:]
-            raise WatermarkError(
-                "WATERMARK_ENCODE_FAILED",
-                f"FFmpeg watermark compositing failed: {stderr_tail or exc}",
-                status_code=500,
-            ) from exc
-
-        out_probe = probe_video_for_watermark(tmp_mp4)
-        if not out_probe["has_audio"]:
-            try:
-                tmp_mp4.unlink()
-            except OSError:
-                pass
-            raise WatermarkError(
-                "WATERMARK_OUTPUT_INVALID",
-                "Post-processed MP4 is missing the expected audio stream.",
-                status_code=500,
-            )
+            raise
 
         try:
             os.chmod(str(tmp_mp4), 0o600)
@@ -1024,6 +1088,9 @@ def apply_platodoom_watermark(
             "height": out_probe["height"],
             "fps": out_probe["fps"],
             "duration_sec": out_probe["duration_sec"],
+            "video_duration_sec": round(float(out_v_dur), 6),
+            "audio_duration_sec": round(float(out_a_dur), 6),
+            "av_duration_delta_sec": round(av_delta, 6),
             "size_bytes": out_probe["size_bytes"],
             "has_audio": out_probe["has_audio"],
             "watermark_window_sec": bundle["window_sec"],
