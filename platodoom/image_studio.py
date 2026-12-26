@@ -1,15 +1,17 @@
 """
-Live Interactive `Qwen/Qwen-Image-2.1` Image Studio Domain Engine & GCS Store (FS-037 Part 1).
+Live Interactive `Qwen/Qwen-Image-2.1` Image Studio Domain Engine & GCS Store (FS-037 / FS-040).
 
 Pure-stdlib domain validation and `{GCS Single Source of Truth}` orchestration under
-`gs://<bucket>/image_studio/` for the full, unquantized BF16 `Qwen/Qwen-Image-2.1`
-standard checkpoint via official Hugging Face `diffusers` `QwenImage21Pipeline`.
+`gs://<bucket>/image_studio/` for the native headless ComfyUI (`127.0.0.1:8188`)
+`Comfy-Org/Qwen-Image-2.1` worker (`bf16` / `int8_convrot` / `auto`, dynamic VRAM
+streaming via `comfy.model_management`, and native `QwenImage21Cache`).
 
 Design Invariants:
-  - Zero eager heavy imports (`PIL`, `numpy`, `torch`, `selenium`, `google.*`) so cold
-    import stays strictly <= 500 ms.
-  - Zero silent fallbacks or dimension clamping: every contract violation fails fast
-    with structured HTTP error codes (`FilmsValidationError` / `FilmsError`).
+  - Zero eager heavy imports (`PIL`, `numpy`, `torch`, `selenium`, `websocket`, `google.*`)
+    so cold import stays strictly <= 500 ms.
+  - Zero custom VRAM/token rejection math and zero silent fallbacks or dimension clamping:
+    every contract violation fails fast with structured HTTP error codes
+    (`FilmsValidationError` / `FilmsError`).
   - Strict `{GCS Single Source of Truth}` isolation under `image_studio/` with
     server-side GCS `rewriteTo` promotion into `refs/{people,scenes,assets,styles}/`.
   - Linearizable OCC CAS (`ifGenerationMatch`) for job cancellation, session fencing,
@@ -83,9 +85,22 @@ OFFICIAL_1K_ASPECT_RATIOS: Dict[str, Tuple[int, int]] = {
 }
 VALID_RESOLUTION_TIERS: Tuple[str, ...] = ("2k", "1k")
 MAX_REFERENCE_IMAGES: int = 10
-VALID_CONDITION_RESOLUTIONS: Tuple[int, ...] = (1024, 1536, 2048)
+VALID_CONDITION_RESOLUTIONS: Tuple[int, ...] = (0, 1024, 1536, 2048)
 DEFAULT_CONDITION_RESOLUTION: int = 1024
-MULTI_REF_COND_RES_THRESHOLD: int = 4
+
+VALID_KV_CACHE_DEVICES: Tuple[str, ...] = ("auto", "gpu", "cpu", "off")
+DEFAULT_KV_CACHE_DEVICE: str = "auto"
+VALID_KV_CACHE_DTYPES: Tuple[str, ...] = ("default", "int8")
+DEFAULT_KV_CACHE_DTYPE: str = "default"
+VALID_WEIGHT_PRECISIONS: Tuple[str, ...] = ("bf16", "int8_convrot", "auto")
+DEFAULT_WEIGHT_PRECISION: str = "bf16"
+VALID_PROMPT_MODES: Tuple[str, ...] = ("compiled", "raw")
+DEFAULT_PROMPT_MODE: str = "raw"
+VALID_COMPILER_BACKENDS: Tuple[str, ...] = ("agy-local", "gemini")
+VALID_SAMPLER_NAMES: Tuple[str, ...] = ("euler",)
+DEFAULT_SAMPLER_NAME: str = "euler"
+VALID_SCHEDULERS: Tuple[str, ...] = ("simple",)
+DEFAULT_SCHEDULER: str = "simple"
 
 MIN_INFERENCE_STEPS: int = 10
 MAX_INFERENCE_STEPS: int = 60
@@ -234,7 +249,7 @@ def inspect_studio_image_payload(
 
 def format_rgba_effective_prompt(prompt: str, transparent_background: bool) -> str:
     """
-    Returns the exact prompt sent to `QwenImage21Pipeline`:
+    Returns the exact prompt sent to ComfyUI `TextEncodeQwenImage21`:
       - When `transparent_background` is False: stripped user prompt verbatim.
       - When `transparent_background` is True: wraps in Qwen's official RGBA prompt
         format without double-wrapping if already present.
@@ -371,7 +386,7 @@ def resolve_and_validate_dimensions(
 ) -> Tuple[int, int, str, str]:
     """
     Resolves and validates explicit `(width, height, resolution_tier, aspect_ratio_spec)`.
-    Never allows `QwenImage21Pipeline` to silently infer dimensions from `image[-1]`.
+    Never allows the ComfyUI worker to silently infer dimensions from a reference image.
     """
     tier = str(resolution_tier if resolution_tier is not None else "2k").strip().lower()
     if tier not in VALID_RESOLUTION_TIERS:
@@ -588,8 +603,68 @@ def _normalize_single_reference_record(item: Mapping[str, Any], slot: int) -> Di
     return rec
 
 
+def validate_weight_precision(precision: Any = DEFAULT_WEIGHT_PRECISION) -> str:
+    """
+    Validates Image Studio Colab worker weight precision (`'bf16'`, `'int8_convrot'`, or `'auto'`).
+    Defaults `None` to `'bf16'`; fails fast with HTTP 400 (`INVALID_WEIGHT_PRECISION`) otherwise.
+    """
+    if precision is None:
+        return DEFAULT_WEIGHT_PRECISION
+    if not isinstance(precision, str):
+        raise FilmsValidationError(
+            "INVALID_WEIGHT_PRECISION",
+            f"precision must be a string in {VALID_WEIGHT_PRECISIONS} (got {precision!r}).",
+            status_code=400,
+        )
+    norm = precision.strip().lower()
+    if norm not in VALID_WEIGHT_PRECISIONS:
+        raise FilmsValidationError(
+            "INVALID_WEIGHT_PRECISION",
+            f"Unsupported weight precision '{precision}'. Expected one of {VALID_WEIGHT_PRECISIONS}.",
+            status_code=400,
+        )
+    return norm
+
+
+def normalize_job_record_for_read(doc: Mapping[str, Any]) -> Dict[str, Any]:
+    """
+    Non-destructively normalizes a `job.json` document on read so historical FS-037
+    records seamlessly expose defaults for all additive FS-040 §4.1 fields while
+    preserving every stored key intact.
+    """
+    out: Dict[str, Any] = dict(doc)
+    stored_prompt = str(out.get("prompt") or "")
+    if "raw_prompt" not in out or out.get("raw_prompt") is None:
+        out["raw_prompt"] = stored_prompt
+    if "compiled_prompt" not in out:
+        out["compiled_prompt"] = None
+    if "prompt_mode" not in out or not str(out.get("prompt_mode") or "").strip():
+        out["prompt_mode"] = DEFAULT_PROMPT_MODE
+    if "compiler_backend" not in out:
+        out["compiler_backend"] = None
+    if "compiler_ratio_suggestion" not in out:
+        out["compiler_ratio_suggestion"] = None
+    if "syntax_warnings" not in out or out.get("syntax_warnings") is None:
+        out["syntax_warnings"] = []
+
+    raw_kv_dev = out.get("kv_cache_device")
+    if raw_kv_dev is None or not str(raw_kv_dev).strip():
+        legacy_use_kv = out.get("use_kv_cache", True)
+        out["kv_cache_device"] = DEFAULT_KV_CACHE_DEVICE if bool(legacy_use_kv) else "off"
+    if "use_kv_cache" not in out or out.get("use_kv_cache") is None:
+        out["use_kv_cache"] = str(out["kv_cache_device"]).strip().lower() != "off"
+
+    if "kv_cache_dtype" not in out or not str(out.get("kv_cache_dtype") or "").strip():
+        out["kv_cache_dtype"] = DEFAULT_KV_CACHE_DTYPE
+    if "sampler_name" not in out or not str(out.get("sampler_name") or "").strip():
+        out["sampler_name"] = DEFAULT_SAMPLER_NAME
+    if "scheduler" not in out or not str(out.get("scheduler") or "").strip():
+        out["scheduler"] = DEFAULT_SCHEDULER
+    return out
+
+
 def _validate_non_reference_fields(payload: Mapping[str, Any], ref_count: int) -> Dict[str, Any]:
-    """Validates all scalar §2 fields fail-fast before or after GCS reference verification."""
+    """Validates all scalar §2 / §4.1 fields fail-fast before or after GCS reference verification."""
     if not isinstance(payload, Mapping):
         raise FilmsValidationError("INVALID_PAYLOAD", "Job payload must be a JSON object.", status_code=400)
 
@@ -598,14 +673,69 @@ def _validate_non_reference_fields(payload: Mapping[str, Any], ref_count: int) -
     if model_id != QWEN_IMAGE_MODEL_ID:
         raise FilmsValidationError(
             "UNSUPPORTED_MODEL_ID",
-            f"Unsupported model_id '{model_id}'. Only full unquantized BF16 '{QWEN_IMAGE_MODEL_ID}' is permitted.",
+            f"Unsupported model_id '{model_id}'. Only '{QWEN_IMAGE_MODEL_ID}' is permitted.",
             status_code=400,
         )
 
-    raw_prompt = payload.get("prompt")
-    if not isinstance(raw_prompt, str) or not raw_prompt.strip():
+    raw_prompt_mode = payload.get("prompt_mode", None)
+    if raw_prompt_mode is None:
+        prompt_mode = DEFAULT_PROMPT_MODE
+    elif not isinstance(raw_prompt_mode, str) or raw_prompt_mode.strip().lower() not in VALID_PROMPT_MODES:
+        raise FilmsValidationError(
+            "INVALID_PROMPT_MODE",
+            f"prompt_mode must be one of {VALID_PROMPT_MODES} (got {raw_prompt_mode!r}).",
+            status_code=400,
+        )
+    else:
+        prompt_mode = raw_prompt_mode.strip().lower()
+
+    cand_prompt = payload.get("prompt", None)
+    cand_raw_prompt = payload.get("raw_prompt", None)
+    cand_compiled = payload.get("compiled_prompt", None)
+
+    if cand_prompt is not None and not isinstance(cand_prompt, str):
         raise FilmsValidationError("EMPTY_PROMPT", "Prompt must be a non-empty string.", status_code=400)
-    prompt = raw_prompt.strip()
+    if cand_raw_prompt is not None and not isinstance(cand_raw_prompt, str):
+        raise FilmsValidationError("EMPTY_PROMPT", "raw_prompt must be a non-empty string.", status_code=400)
+
+    stripped_prompt = cand_prompt.strip() if isinstance(cand_prompt, str) else ""
+    stripped_raw = cand_raw_prompt.strip() if isinstance(cand_raw_prompt, str) else ""
+
+    if prompt_mode == "raw":
+        if cand_compiled is not None and not isinstance(cand_compiled, str):
+            raise FilmsValidationError(
+                "INVALID_COMPILED_PROMPT",
+                "compiled_prompt must be null or a string.",
+                status_code=400,
+            )
+        if not stripped_prompt and not stripped_raw:
+            raise FilmsValidationError("EMPTY_PROMPT", "Prompt must be a non-empty string.", status_code=400)
+        raw_prompt = stripped_raw if stripped_raw else stripped_prompt
+        prompt = stripped_prompt if stripped_prompt else raw_prompt
+        compiled_prompt: Optional[str] = None
+    else:
+        if cand_compiled is None:
+            raise FilmsValidationError(
+                "MISSING_COMPILED_PROMPT",
+                "compiled_prompt is required when prompt_mode is 'compiled'.",
+                status_code=400,
+            )
+        if not isinstance(cand_compiled, str):
+            raise FilmsValidationError(
+                "INVALID_COMPILED_PROMPT",
+                "compiled_prompt must be a non-empty string.",
+                status_code=400,
+            )
+        stripped_compiled = cand_compiled.strip()
+        if not stripped_compiled:
+            raise FilmsValidationError(
+                "MISSING_COMPILED_PROMPT",
+                "compiled_prompt must be a non-empty string when prompt_mode is 'compiled'.",
+                status_code=400,
+            )
+        compiled_prompt = stripped_compiled
+        prompt = compiled_prompt
+        raw_prompt = stripped_raw if stripped_raw else (stripped_prompt if stripped_prompt else compiled_prompt)
 
     raw_transparent = payload.get("transparent_background", False)
     if not isinstance(raw_transparent, bool):
@@ -615,6 +745,84 @@ def _validate_non_reference_fields(payload: Mapping[str, Any], ref_count: int) -
             status_code=400,
         )
     effective_prompt = format_rgba_effective_prompt(prompt, raw_transparent)
+
+    raw_compiler_backend = payload.get("compiler_backend", None)
+    if raw_compiler_backend is None or (isinstance(raw_compiler_backend, str) and not raw_compiler_backend.strip()):
+        compiler_backend: Optional[str] = None
+    elif not isinstance(raw_compiler_backend, str) or raw_compiler_backend.strip().lower() not in VALID_COMPILER_BACKENDS:
+        raise FilmsValidationError(
+            "INVALID_COMPILER_BACKEND",
+            f"compiler_backend must be null or one of {VALID_COMPILER_BACKENDS} (got {raw_compiler_backend!r}).",
+            status_code=400,
+        )
+    else:
+        compiler_backend = raw_compiler_backend.strip().lower()
+
+    raw_ratio_sugg = payload.get("compiler_ratio_suggestion", None)
+    if raw_ratio_sugg is None:
+        compiler_ratio_suggestion: Optional[Dict[str, str]] = None
+    elif not isinstance(raw_ratio_sugg, Mapping):
+        raise FilmsValidationError(
+            "INVALID_COMPILER_RATIO_SUGGESTION",
+            "compiler_ratio_suggestion must be null or an object with string 'wh_ratio' and 'ratio_follow' fields.",
+            status_code=400,
+        )
+    else:
+        wh_r = raw_ratio_sugg.get("wh_ratio", "")
+        rf_r = raw_ratio_sugg.get("ratio_follow", "")
+        if wh_r is None:
+            wh_r = ""
+        if rf_r is None:
+            rf_r = ""
+        if not isinstance(wh_r, str) or not isinstance(rf_r, str):
+            raise FilmsValidationError(
+                "INVALID_COMPILER_RATIO_SUGGESTION",
+                "compiler_ratio_suggestion 'wh_ratio' and 'ratio_follow' must be strings.",
+                status_code=400,
+            )
+        compiler_ratio_suggestion = {"wh_ratio": wh_r.strip(), "ratio_follow": rf_r.strip()}
+
+    raw_warnings = payload.get("syntax_warnings", None)
+    if raw_warnings is None:
+        syntax_warnings: List[Dict[str, str]] = []
+    elif not isinstance(raw_warnings, (list, tuple)):
+        raise FilmsValidationError(
+            "INVALID_SYNTAX_WARNINGS",
+            "syntax_warnings must be a list of {code, severity, message} objects.",
+            status_code=400,
+        )
+    else:
+        syntax_warnings = []
+        for idx, item in enumerate(raw_warnings):
+            if not isinstance(item, Mapping):
+                raise FilmsValidationError(
+                    "INVALID_SYNTAX_WARNINGS",
+                    f"syntax_warnings[{idx}] must be an object with non-empty 'code', 'severity', and 'message' strings.",
+                    status_code=400,
+                )
+            w_code = item.get("code")
+            w_sev = item.get("severity")
+            w_msg = item.get("message")
+            if (
+                not isinstance(w_code, str)
+                or not w_code.strip()
+                or not isinstance(w_sev, str)
+                or not w_sev.strip()
+                or not isinstance(w_msg, str)
+                or not w_msg.strip()
+            ):
+                raise FilmsValidationError(
+                    "INVALID_SYNTAX_WARNINGS",
+                    f"syntax_warnings[{idx}] must include non-empty string 'code', 'severity', and 'message' fields.",
+                    status_code=400,
+                )
+            syntax_warnings.append(
+                {
+                    "code": w_code.strip(),
+                    "severity": w_sev.strip(),
+                    "message": w_msg.strip(),
+                }
+            )
 
     raw_cond_res = payload.get("condition_resolution", DEFAULT_CONDITION_RESOLUTION)
     if raw_cond_res is None:
@@ -626,13 +834,6 @@ def _validate_non_reference_fields(payload: Mapping[str, Any], ref_count: int) -
             status_code=400,
         )
     condition_resolution = int(raw_cond_res)
-    if ref_count >= MULTI_REF_COND_RES_THRESHOLD and condition_resolution > DEFAULT_CONDITION_RESOLUTION:
-        raise FilmsValidationError(
-            "CONDITION_RES_TOO_HIGH_FOR_MULTI_REF",
-            f"condition_resolution={condition_resolution} is forbidden when {ref_count} (>= {MULTI_REF_COND_RES_THRESHOLD}) "
-            f"reference images are attached; cap at {DEFAULT_CONDITION_RESOLUTION} to stay within A100 VRAM headroom.",
-            status_code=400,
-        )
 
     raw_steps = payload.get("num_inference_steps", DEFAULT_INFERENCE_STEPS)
     if raw_steps is None:
@@ -718,18 +919,79 @@ def _validate_non_reference_fields(payload: Mapping[str, Any], ref_count: int) -
     else:
         seed = int(raw_seed)
 
-    raw_kv = payload.get("use_kv_cache", True)
-    if raw_kv is not True:
+    raw_use_kv = payload.get("use_kv_cache", None)
+    if raw_use_kv is not None and not isinstance(raw_use_kv, bool):
         raise FilmsValidationError(
             "INVALID_KV_CACHE_SETTING",
-            "use_kv_cache is fixed to True for Qwen/Qwen-Image-2.1 to guarantee prefix KV reuse and deterministic seeds.",
+            f"use_kv_cache must be a boolean when provided (got {raw_use_kv!r}).",
             status_code=400,
         )
+
+    raw_kv_device = payload.get("kv_cache_device", None)
+    if raw_kv_device is not None:
+        if not isinstance(raw_kv_device, str) or raw_kv_device.strip().lower() not in VALID_KV_CACHE_DEVICES:
+            raise FilmsValidationError(
+                "INVALID_KV_CACHE_DEVICE",
+                f"kv_cache_device must be one of {VALID_KV_CACHE_DEVICES} (got {raw_kv_device!r}).",
+                status_code=400,
+            )
+        kv_cache_device = raw_kv_device.strip().lower()
+        if (raw_use_kv is False and kv_cache_device != "off") or (raw_use_kv is True and kv_cache_device == "off"):
+            raise FilmsValidationError(
+                "INVALID_KV_CACHE_SETTING",
+                f"Contradictory KV cache settings: use_kv_cache={raw_use_kv!r} conflicts with kv_cache_device={kv_cache_device!r}.",
+                status_code=400,
+            )
+    else:
+        kv_cache_device = "off" if raw_use_kv is False else DEFAULT_KV_CACHE_DEVICE
+    use_kv_cache = kv_cache_device != "off"
+
+    raw_kv_dtype = payload.get("kv_cache_dtype", None)
+    if raw_kv_dtype is None:
+        kv_cache_dtype = DEFAULT_KV_CACHE_DTYPE
+    elif not isinstance(raw_kv_dtype, str) or raw_kv_dtype.strip().lower() not in VALID_KV_CACHE_DTYPES:
+        raise FilmsValidationError(
+            "INVALID_KV_CACHE_DTYPE",
+            f"kv_cache_dtype must be one of {VALID_KV_CACHE_DTYPES} (got {raw_kv_dtype!r}).",
+            status_code=400,
+        )
+    else:
+        kv_cache_dtype = raw_kv_dtype.strip().lower()
+
+    raw_sampler = payload.get("sampler_name", None)
+    if raw_sampler is None:
+        sampler_name = DEFAULT_SAMPLER_NAME
+    elif not isinstance(raw_sampler, str) or raw_sampler.strip().lower() not in VALID_SAMPLER_NAMES:
+        raise FilmsValidationError(
+            "INVALID_SAMPLER_NAME",
+            f"sampler_name must be one of {VALID_SAMPLER_NAMES} (got {raw_sampler!r}).",
+            status_code=400,
+        )
+    else:
+        sampler_name = raw_sampler.strip().lower()
+
+    raw_scheduler = payload.get("scheduler", None)
+    if raw_scheduler is None:
+        scheduler = DEFAULT_SCHEDULER
+    elif not isinstance(raw_scheduler, str) or raw_scheduler.strip().lower() not in VALID_SCHEDULERS:
+        raise FilmsValidationError(
+            "INVALID_SCHEDULER",
+            f"scheduler must be one of {VALID_SCHEDULERS} (got {raw_scheduler!r}).",
+            status_code=400,
+        )
+    else:
+        scheduler = raw_scheduler.strip().lower()
 
     return {
         "model_id": model_id,
         "prompt": prompt,
+        "raw_prompt": raw_prompt,
+        "compiled_prompt": compiled_prompt,
         "effective_prompt": effective_prompt,
+        "prompt_mode": prompt_mode,
+        "compiler_backend": compiler_backend,
+        "compiler_ratio_suggestion": compiler_ratio_suggestion,
+        "syntax_warnings": syntax_warnings,
         "transparent_background": raw_transparent,
         "condition_resolution": condition_resolution,
         "num_inference_steps": num_inference_steps,
@@ -737,7 +999,11 @@ def _validate_non_reference_fields(payload: Mapping[str, Any], ref_count: int) -
         "negative_prompt": negative_prompt,
         "num_images_per_prompt": num_images_per_prompt,
         "seed": seed,
-        "use_kv_cache": True,
+        "kv_cache_device": kv_cache_device,
+        "kv_cache_dtype": kv_cache_dtype,
+        "use_kv_cache": use_kv_cache,
+        "sampler_name": sampler_name,
+        "scheduler": scheduler,
     }
 
 
@@ -795,7 +1061,13 @@ def validate_job_request(
         "model_id": scalars["model_id"],
         "mode": mode,
         "prompt": scalars["prompt"],
+        "raw_prompt": scalars["raw_prompt"],
+        "compiled_prompt": scalars["compiled_prompt"],
         "effective_prompt": scalars["effective_prompt"],
+        "prompt_mode": scalars["prompt_mode"],
+        "compiler_backend": scalars["compiler_backend"],
+        "compiler_ratio_suggestion": scalars["compiler_ratio_suggestion"],
+        "syntax_warnings": scalars["syntax_warnings"],
         "negative_prompt": scalars["negative_prompt"],
         "transparent_background": scalars["transparent_background"],
         "references": normalized_refs,
@@ -808,7 +1080,11 @@ def validate_job_request(
         "true_cfg_scale": scalars["true_cfg_scale"],
         "num_images_per_prompt": scalars["num_images_per_prompt"],
         "seed": scalars["seed"],
-        "use_kv_cache": True,
+        "kv_cache_device": scalars["kv_cache_device"],
+        "kv_cache_dtype": scalars["kv_cache_dtype"],
+        "use_kv_cache": scalars["use_kv_cache"],
+        "sampler_name": scalars["sampler_name"],
+        "scheduler": scalars["scheduler"],
     }
 
 
@@ -1019,12 +1295,14 @@ class ImageStudioGCSStore:
         mode: str = "open_tab",
         idle_timeout_min: int = 30,
         session_soft_limit_sec: int = 28800,
+        precision: Any = DEFAULT_WEIGHT_PRECISION,
         headless: bool = False,
         repo_dir: Optional[Path | str] = None,
         worker_fn: Optional[Callable[..., Any]] = None,
         drive_sync_fn: Optional[Callable[..., Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """Stages and launches `Qwen_Image_2_1_Studio.ipynb` via isolated `films_colab` helpers."""
+        eff_precision = validate_weight_precision(precision)
         from platodoom.films_colab import launch_image_studio_on_colab
 
         return launch_image_studio_on_colab(
@@ -1032,6 +1310,7 @@ class ImageStudioGCSStore:
             mode=mode,
             idle_timeout_min=idle_timeout_min,
             session_soft_limit_sec=session_soft_limit_sec,
+            precision=eff_precision,
             headless=headless,
             config=self._config,
             repo_dir=repo_dir,
@@ -1295,7 +1574,13 @@ class ImageStudioGCSStore:
             "model_id": validated["model_id"],
             "mode": validated["mode"],
             "prompt": validated["prompt"],
+            "raw_prompt": validated["raw_prompt"],
+            "compiled_prompt": validated["compiled_prompt"],
             "effective_prompt": validated["effective_prompt"],
+            "prompt_mode": validated["prompt_mode"],
+            "compiler_backend": validated["compiler_backend"],
+            "compiler_ratio_suggestion": validated["compiler_ratio_suggestion"],
+            "syntax_warnings": validated["syntax_warnings"],
             "negative_prompt": validated["negative_prompt"],
             "transparent_background": validated["transparent_background"],
             "references": validated["references"],
@@ -1308,7 +1593,11 @@ class ImageStudioGCSStore:
             "true_cfg_scale": validated["true_cfg_scale"],
             "num_images_per_prompt": validated["num_images_per_prompt"],
             "seed": validated["seed"],
-            "use_kv_cache": True,
+            "kv_cache_device": validated["kv_cache_device"],
+            "kv_cache_dtype": validated["kv_cache_dtype"],
+            "use_kv_cache": validated["use_kv_cache"],
+            "sampler_name": validated["sampler_name"],
+            "scheduler": validated["scheduler"],
             "claimed_by_session_id": None,
             "progress": {
                 "step_current": 0,
@@ -1359,7 +1648,7 @@ class ImageStudioGCSStore:
         doc, _ = gcs.get_json(f"{JOBS_PREFIX}{jid}/job.json", default=None)
         if not isinstance(doc, dict):
             raise FilmsError("JOB_NOT_FOUND", f"Image Studio job '{jid}' was not found.", status_code=404)
-        return {"ok": True, "job": doc}
+        return {"ok": True, "job": normalize_job_record_for_read(doc)}
 
     def list_jobs(self, *, limit: int = 50) -> Dict[str, Any]:
         """
@@ -1391,7 +1680,7 @@ class ImageStudioGCSStore:
         if selected_ids:
             def _fetch_one(jid: str) -> Optional[Dict[str, Any]]:
                 doc, _ = gcs.get_json(f"{JOBS_PREFIX}{jid}/job.json", default=None)
-                return doc if isinstance(doc, dict) else None
+                return normalize_job_record_for_read(doc) if isinstance(doc, dict) else None
 
             workers = max(1, min(8, len(selected_ids)))
             with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -1411,7 +1700,7 @@ class ImageStudioGCSStore:
         """
         Cancels a queued or running job via OCC CAS:
           - `queued`: transitions immediately to `cancelled` + deletes `inbox/<job_id>.json`.
-          - `running`: sets `cancel_requested=True` for Colab `callback_on_step_end` (`pipe._interrupt = True`).
+          - `running`: sets `cancel_requested=True` for the Colab ComfyUI worker (`POST /interrupt`).
           - `cancelled`: idempotent no-op.
           - `completed` / `failed`: raises HTTP `409` (`JOB_ALREADY_TERMINAL`).
         """

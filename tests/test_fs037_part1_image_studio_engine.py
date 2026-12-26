@@ -504,13 +504,20 @@ class TestQwenImage21DomainContracts(unittest.TestCase):
         refs3 = [{"gcs_object_path": f"refs/people/p{i}.png", "width": 1024, "height": 1024} for i in range(3)]
         refs4 = refs3 + [{"gcs_object_path": "refs/people/p3.png", "width": 1024, "height": 1024}]
 
-        # 3 refs with 1536 allowed; 4 refs with 1536 or 2048 rejected
+        # 3 refs with 1536 and 4 refs with 0 or 2048 all allowed (FS-040 retired custom multi-ref VRAM clamp!)
         ok3 = validate_job_request({"prompt": "Combine <image1> <image2> <image3>", "references": refs3, "condition_resolution": 1536})
         self.assertEqual(ok3["condition_resolution"], 1536)
 
-        with self.assertRaises(FilmsValidationError) as ctx:
-            validate_job_request({"prompt": "4 refs", "references": refs4, "condition_resolution": 1536})
-        self.assertEqual(ctx.exception.code, "CONDITION_RES_TOO_HIGH_FOR_MULTI_REF")
+        ok4_native = validate_job_request({"prompt": "4 refs native", "references": refs4, "condition_resolution": 0})
+        self.assertEqual(ok4_native["condition_resolution"], 0)
+
+        ok4_2k = validate_job_request({"prompt": "4 refs 2048", "references": refs4, "condition_resolution": 2048})
+        self.assertEqual(ok4_2k["condition_resolution"], 2048)
+
+        # Legacy use_kv_cache=False maps cleanly to kv_cache_device="off"
+        ok_kv_off = validate_job_request({"prompt": "KV off", "use_kv_cache": False})
+        self.assertEqual(ok_kv_off["kv_cache_device"], "off")
+        self.assertFalse(ok_kv_off["use_kv_cache"])
 
         # Strict CFG pairing
         for bad_cfg in (
@@ -527,7 +534,7 @@ class TestQwenImage21DomainContracts(unittest.TestCase):
         self.assertEqual(ok_cfg["true_cfg_scale"], 4.0)
         self.assertEqual(ok_cfg["negative_prompt"], "blurry")
 
-        # Steps, num_images, seed, prompt, model_id, use_kv_cache
+        # Steps, num_images, seed, prompt, model_id, contradictory kv_cache settings
         for bad_payload, expected_code in [
             ({"prompt": "   "}, "EMPTY_PROMPT"),
             ({"prompt": "x", "num_inference_steps": 9}, "INVALID_STEPS"),
@@ -538,7 +545,8 @@ class TestQwenImage21DomainContracts(unittest.TestCase):
             ({"prompt": "x", "seed": 2 ** 31}, "INVALID_SEED"),
             ({"prompt": "x", "model_id": "Qwen/Qwen-Image-2.1-Turbo"}, "UNSUPPORTED_MODEL_ID"),
             ({"prompt": "x", "model_id": "Comfy-Org/Qwen-Image-2.1"}, "UNSUPPORTED_MODEL_ID"),
-            ({"prompt": "x", "use_kv_cache": False}, "INVALID_KV_CACHE_SETTING"),
+            ({"prompt": "x", "use_kv_cache": False, "kv_cache_device": "gpu"}, "INVALID_KV_CACHE_SETTING"),
+            ({"prompt": "x", "kv_cache_device": "invalid"}, "INVALID_KV_CACHE_DEVICE"),
         ]:
             with self.assertRaises(FilmsValidationError) as ctx:
                 validate_job_request(bad_payload)
@@ -877,6 +885,7 @@ class TestImageStudioColabStagingAndIsolation(unittest.TestCase):
         self.assertIn('SESSION_ID = "img_sess_20261226_abc123"', c1_src)
         self.assertIn("IDLE_TIMEOUT_MIN = 45", c1_src)
         self.assertIn("SESSION_SOFT_LIMIT_SEC = 14400", c1_src)
+        self.assertIn('WEIGHT_PRECISION = "bf16"', c1_src)
 
         # Secret leak guard rejects injected tokens
         for bad_secret in ("hf_" + "A" * 30, "AIzaSy" + "B" * 28, "-----BEGIN PRIVATE KEY-----"):
@@ -1197,7 +1206,17 @@ class TestQwenImage21NotebookExecution(unittest.TestCase):
 
         films_colab._assert_notebook_has_no_hardcoded_secrets(self.nb, "Qwen_Image_2_1_Studio.ipynb")
         raw_text = NOTEBOOK_PATH.read_text(encoding="utf-8")
-        for forbidden in ("Qwen-Image-2.1-Turbo", "mask_image=", "guidance_scale=", "ngrok", "cloudflared", "Comfy-Org"):
+        for forbidden in (
+            "QwenImage21Pipeline",
+            "enable_model_cpu_offload",
+            "TextEncodeQwenImageEdit",
+            "TextEncodeQwenImageEditPlus",
+            "Qwen-Image-2.1-Turbo",
+            "mask_image=",
+            "guidance_scale=",
+            "ngrok",
+            "cloudflared",
+        ):
             self.assertNotIn(forbidden, raw_text)
 
     def test_cell1_all_five_hardware_gates(self) -> None:
@@ -1220,6 +1239,7 @@ class TestQwenImage21NotebookExecution(unittest.TestCase):
         err_doc = self.state.read_json(SESSION_ACTIVE_PATH)
         assert err_doc is not None
         self.assertEqual(err_doc["state"], "error")
+        self.assertEqual(err_doc["backend"], "comfyui")
         self.assertIn("INSUFFICIENT_GPU_VRAM", err_doc["error"])
 
         # 2. A100-40GB + standard 12.7 GiB RAM -> INSUFFICIENT_HOST_RAM
@@ -1227,91 +1247,70 @@ class TestQwenImage21NotebookExecution(unittest.TestCase):
             eval_hw(gpu_name="NVIDIA A100-SXM4-40GB", gpu_vram_gb=40.0, host_ram_gb=12.7, nvme_free_gb=100.0)
         self.assertEqual(c2.exception.code, "INSUFFICIENT_HOST_RAM")
 
-        # 3. A100-40GB + 83.5 GiB High-RAM -> cpu_offload_vae_tiling
+        # 3. A100-40GB + 83.5 GiB High-RAM -> comfyui_dynamic_vram
         res_40 = eval_hw(gpu_name="NVIDIA A100-SXM4-40GB", gpu_vram_gb=40.0, host_ram_gb=83.5, nvme_free_gb=120.0)
-        self.assertEqual(res_40["execution_mode"], "cpu_offload_vae_tiling")
+        self.assertEqual(res_40["execution_mode"], "comfyui_dynamic_vram")
 
-        # 4. A100-80GB -> a100_80gb_resident
+        # 4. A100-80GB -> comfyui_highvram
         res_80 = eval_hw(gpu_name="NVIDIA A100-SXM4-80GB", gpu_vram_gb=79.3, host_ram_gb=167.0, nvme_free_gb=150.0)
-        self.assertEqual(res_80["execution_mode"], "a100_80gb_resident")
+        self.assertEqual(res_80["execution_mode"], "comfyui_highvram")
 
-        # 5. Low NVMe (< 45 GiB) -> INSUFFICIENT_NVME_SPACE
+        # 5. Low NVMe (< 45 GiB for bf16) -> INSUFFICIENT_NVME_SPACE
         with self.assertRaises(hw_err_cls) as c5:
             eval_hw(gpu_name="NVIDIA A100-SXM4-80GB", gpu_vram_gb=79.3, host_ram_gb=167.0, nvme_free_gb=30.0)
         self.assertEqual(c5.exception.code, "INSUFFICIENT_NVME_SPACE")
 
-    def test_cell3_pipeline_download_cache_hit_and_gpu_placement_modes(self) -> None:
-        dl_calls: List[str] = []
-        placement_events: List[str] = []
+    def test_cell3_comfy_weight_download_cache_hit_and_vram_mode_flags(self) -> None:
+        dl_calls: List[Tuple[str, str]] = []
 
-        class _FakeVAE:
-            def enable_tiling(self) -> None:
-                placement_events.append("vae.enable_tiling")
+        def _fake_hf_hub_download(*, repo_id: str, filename: str, local_dir: str, token: Any = None) -> str:
+            dl_calls.append((repo_id, filename))
+            dst = Path(local_dir) / filename
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(b"FAKE_SAFETENSORS_WEIGHTS")
+            return str(dst)
 
-        class _FakePipe:
-            def __init__(self) -> None:
-                self.vae = _FakeVAE()
+        models_dir = Path(self.tmp.name) / "ComfyUI" / "models"
+        # Cold run -> downloads exact 3 official Comfy-Org/Qwen-Image-2.1 bf16 files
+        mf1 = self.ns["download_qwen_comfy_weights"](
+            precision="bf16",
+            comfy_models_dir=models_dir,
+            hf_hub_download_fn=_fake_hf_hub_download,
+            min_file_bytes=4,
+        )
+        self.assertEqual(len(dl_calls), 3)
+        self.assertEqual(mf1["unet_name"], "qwen_image_2.1_bf16.safetensors")
 
-            def to(self, dev: str) -> "_FakePipe":
-                placement_events.append(f"to:{dev}")
-                return self
+        # Warm VM re-run -> skips download completely
+        self.ns["download_qwen_comfy_weights"](
+            precision="bf16",
+            comfy_models_dir=models_dir,
+            hf_hub_download_fn=_fake_hf_hub_download,
+            min_file_bytes=4,
+        )
+        self.assertEqual(len(dl_calls), 3)
 
-            def enable_model_cpu_offload(self) -> None:
-                placement_events.append("enable_model_cpu_offload")
+        cmd_hi, env_hi = self.ns["build_comfyui_launch_command_and_env"](execution_mode="comfyui_highvram")
+        self.assertIn("--highvram", cmd_hi)
+        self.assertEqual(env_hi["PYTORCH_CUDA_ALLOC_CONF"], "expandable_segments:True")
 
-        class _FakeQwenPipelineCls:
-            last_kwargs: Dict[str, Any] = {}
-
-            @classmethod
-            def from_pretrained(cls, model_path: str, **kwargs: Any) -> _FakePipe:
-                cls.last_kwargs = dict(kwargs)
-                return _FakePipe()
-
-        def _fake_snapshot_download(repo_id: str, local_dir: str, token: Any = None) -> str:
-            dl_calls.append(repo_id)
-            ld = Path(local_dir)
-            ld.mkdir(parents=True, exist_ok=True)
-            (ld / "model_index.json").write_text("{}", encoding="utf-8")
-            for k in range(3):
-                (ld / f"shard_{k}.safetensors").write_bytes(b"FAKE_WEIGHTS")
-            return str(ld)
-
-        fake_diffusers = types.ModuleType("diffusers")
-        fake_diffusers.QwenImage21Pipeline = _FakeQwenPipelineCls  # type: ignore[attr-defined]
-        fake_hf_constants = types.SimpleNamespace(HF_HUB_ENABLE_HF_TRANSFER=True)
-        fake_hf = types.ModuleType("huggingface_hub")
-        fake_hf.constants = fake_hf_constants  # type: ignore[attr-defined]
-        fake_hf.snapshot_download = _fake_snapshot_download  # type: ignore[attr-defined]
-        fake_torch_mod = types.ModuleType("torch")
-        fake_torch_mod.bfloat16 = "torch.bfloat16"  # type: ignore[attr-defined]
-
-        cache_dir = Path(self.tmp.name) / "hf_cache" / "Qwen--Qwen-Image-2.1"
-        with mock.patch.dict(
-            sys.modules,
-            {"torch": fake_torch_mod, "diffusers": fake_diffusers, "huggingface_hub": fake_hf},
-        ):
-            # Cold run (A100 80GB resident) -> downloads once, calls .to("cuda"), dtype=bfloat16
-            self.ns["download_and_load_qwen_image_21_pipeline"](
-                execution_mode="a100_80gb_resident",
-                local_dir=cache_dir,
-            )
-            self.assertEqual(dl_calls, ["Qwen/Qwen-Image-2.1"])
-            self.assertEqual(_FakeQwenPipelineCls.last_kwargs["dtype"], "torch.bfloat16")
-            self.assertEqual(placement_events, ["to:cuda"])
-
-            # Warm VM re-run (A100 40GB offload) -> skips download, enables CPU offload + VAE tiling!
-            placement_events.clear()
-            self.ns["download_and_load_qwen_image_21_pipeline"](
-                execution_mode="cpu_offload_vae_tiling",
-                local_dir=cache_dir,
-            )
-            self.assertEqual(len(dl_calls), 1)  # skipped re-download!
-            self.assertEqual(placement_events, ["enable_model_cpu_offload", "vae.enable_tiling"])
+        cmd_dyn, env_dyn = self.ns["build_comfyui_launch_command_and_env"](execution_mode="comfyui_dynamic_vram")
+        self.assertNotIn("--highvram", cmd_dyn)
+        self.assertEqual(env_dyn["PYTORCH_CUDA_ALLOC_CONF"], "expandable_segments:True")
 
     def test_cell4_live_worker_t2i_multiref_rgba_cancel_oom_shutdown_idle_and_superseded(self) -> None:
+        from tests.test_fs040_part1_comfyui_worker_and_store import _LoopbackComfyUIServer, _MockComfyProc
+
         nb_gcs = self._make_nb_gcs_client()
+        comfy_dir = Path(self.tmp.name) / "ComfyUI_fs037"
         work_dir = Path(self.tmp.name) / "work"
         cache_dir = Path(self.tmp.name) / "cache"
+        req_nodes = self.ns["REQUIRED_QWEN_COMFY_NODES"]
+        model_files = {
+            "unet_name": "qwen_image_2.1_bf16.safetensors",
+            "clip_name": "qwen3vl_8b_bf16.safetensors",
+            "vae_name": "qwen_image_2.1_vae_bf16.safetensors",
+        }
 
         # Upload 1 RGBA PNG & 1 opaque PNG via ImageStudioGCSStore
         up_rgba = self.store.upload_reference_image(_make_png(32, 32, color_type=6), "badge_rgba.png")
@@ -1343,14 +1342,13 @@ class TestQwenImage21NotebookExecution(unittest.TestCase):
                 "seed": 2000,
             }
         )["job"]
-        # Enqueue Job 3 (Will be cancelled mid-step via pipe._interrupt = True!)
+        # Enqueue Job 3 (Will be cancelled mid-step via ComfyUI POST /interrupt!)
         j3 = self.store.create_job({"prompt": "Cancel me mid-step", "num_inference_steps": 12, "seed": 3000})["job"]
-        # Enqueue Job 4 (Will hit simulated CUDA OOM -> failed, worker recovers to ready!)
+        # Enqueue Job 4 (Will hit simulated CUDA OOM -> failed, POST /free recovers worker to ready!)
         j4 = self.store.create_job({"prompt": "Trigger OOM error", "num_inference_steps": 12, "seed": 4000})["job"]
         # Enqueue Job 5 (Runs AFTER OOM -> proves worker stayed warm & ready, then triggers remote shutdown!)
         j5 = self.store.create_job({"prompt": "Post-OOM recovery job", "num_inference_steps": 12, "seed": 5000})["job"]
 
-        recorded_calls: List[Dict[str, Any]] = []
         session_id = "img_sess_live_01"
         worker_token = "wt_live_01"
         hw_info = {
@@ -1358,77 +1356,90 @@ class TestQwenImage21NotebookExecution(unittest.TestCase):
             "gpu_vram_gb": 40.0,
             "host_ram_gb": 83.5,
             "nvme_free_gb": 120.0,
-            "execution_mode": "cpu_offload_vae_tiling",
+            "backend": "comfyui",
+            "precision": "bf16",
+            "execution_mode": "comfyui_dynamic_vram",
         }
         self.ns["claim_image_studio_session"](nb_gcs, session_id=session_id, worker_token=worker_token, hw_info=hw_info)
         hb = self.ns["SessionHeartbeatThread"](nb_gcs, session_id=session_id, worker_token=worker_token, interval_sec=5.0)
         store_ref = self.store
 
-        class _FakeLiveQwenPipeline:
-            def __init__(self) -> None:
-                self._interrupt = False
-
-            def __call__(self, **kwargs: Any) -> Any:
-                # Assert ZERO fabricated kwargs
-                assert "mask_image" not in kwargs
-                assert "guidance_scale" not in kwargs
-                assert kwargs["num_images_per_prompt"] == 1
-                assert kwargs["use_kv_cache"] is True
-                recorded_calls.append(
+        def _on_prompt(srv: _LoopbackComfyUIServer, pid: str, cid: str, graph: Dict[str, Any]) -> None:
+            prompt = str(graph["5"]["inputs"]["prompt"])
+            steps = int(graph["7"]["inputs"]["steps"])
+            prefix = str(graph["9"]["inputs"]["filename_prefix"])
+            if "Trigger OOM error" in prompt:
+                srv.send_ws_json(
+                    cid,
                     {
-                        "prompt": kwargs["prompt"],
-                        "has_image": "image" in kwargs,
-                        "image_modes": [im.mode for im in kwargs.get("image", [])],
-                        "seed": kwargs["generator"].seed,
-                        "true_cfg_scale": kwargs["true_cfg_scale"],
-                        "negative_prompt": kwargs.get("negative_prompt"),
-                        "width": kwargs["width"],
-                        "height": kwargs["height"],
-                        "output_resolution": kwargs["output_resolution"],
-                    }
+                        "type": "execution_error",
+                        "data": {
+                            "prompt_id": pid,
+                            "node_type": "KSampler",
+                            "exception_type": "RuntimeError",
+                            "exception_message": "CUDA out of memory while allocating activations",
+                        },
+                    },
                 )
-                prompt = kwargs["prompt"]
-                if "Trigger OOM error" in prompt:
-                    raise RuntimeError("CUDA out of memory while allocating activations")
+                return
+            if "Cancel me mid-step" in prompt:
+                srv.send_ws_json(cid, {"type": "progress", "data": {"prompt_id": pid, "value": 1, "max": steps}})
+                store_ref.cancel_job(j3["job_id"])
+                srv.send_ws_json(cid, {"type": "progress", "data": {"prompt_id": pid, "value": 4, "max": steps}})
+                srv.interrupt_event.wait(timeout=3.0)
+                srv.send_ws_json(cid, {"type": "execution_interrupted", "data": {"prompt_id": pid}})
+                return
 
-                cb = kwargs["callback_on_step_end"]
-                steps = int(kwargs["num_inference_steps"])
-                for s in range(steps):
-                    if "Cancel me mid-step" in prompt and s == 2:
-                        # Operator clicks Cancel Job mid-denoising!
-                        store_ref.cancel_job(j3["job_id"])
-                    cb(self, s, 0, {})
-                    if self._interrupt:
-                        return types.SimpleNamespace(images=[])
+            for s in (1, 4, 8, steps):
+                srv.send_ws_json(cid, {"type": "progress", "data": {"prompt_id": pid, "value": s, "max": steps}})
+            out_name = f"{prefix}_00001_.png"
+            color_t = 6 if "RGBA image with transparency" in prompt else 2
+            (srv.comfy_dir / "output" / out_name).write_bytes(_make_png(16, 16, color_type=color_t))
+            img_desc = {"filename": out_name, "subfolder": "", "type": "output"}
+            with srv.lock:
+                srv.history[pid] = {"outputs": {"9": {"images": [img_desc]}}}
+            srv.send_ws_json(cid, {"type": "executed", "data": {"prompt_id": pid, "node": "9", "output": {"images": [img_desc]}}})
+            srv.send_ws_json(cid, {"type": "executing", "data": {"prompt_id": pid, "node": None}})
+            if "Post-OOM recovery job" in prompt:
+                def _shutdown_after_j5_commits() -> None:
+                    deadline = time.time() + 5.0
+                    while time.time() < deadline:
+                        doc = self.state.read_json(f"image_studio/jobs/{j5['job_id']}/job.json")
+                        if isinstance(doc, dict) and doc.get("status") == "completed":
+                            store_ref.request_shutdown(session_id=session_id)
+                            return
+                        time.sleep(0.01)
 
-                if "Post-OOM recovery job" in prompt:
-                    # Operator clicks Shut Down GPU right after final job finishes
-                    store_ref.request_shutdown(session_id=session_id)
+                threading.Thread(target=_shutdown_after_j5_commits, daemon=True).start()
 
-                out_mode = "RGBA" if "RGBA image with transparency" in prompt else "RGB"
-                return types.SimpleNamespace(images=[_FakePILImageObj(16, 16, mode=out_mode)])
-
+        comfy_srv = _LoopbackComfyUIServer(comfy_dir=comfy_dir, object_info_nodes=req_nodes, on_prompt_fn=_on_prompt)
+        fake_proc = _MockComfyProc()
         unassign_called: List[bool] = []
         stdout_buf = io.StringIO()
-        with contextlib.redirect_stdout(stdout_buf):
-            receipt = self.ns["run_image_studio_worker_loop"](
-                nb_gcs,
-                _FakeLiveQwenPipeline(),
-                session_id=session_id,
-                worker_token=worker_token,
-                session_started_epoch=time.time() - 1.0,
-                idle_timeout_sec=600.0,
-                soft_limit_sec=3600.0,
-                heartbeat=hb,
-                poll_interval_sec=0.01,
-                work_dir=work_dir,
-                cache_dir=cache_dir,
-                invoke_unassign=True,
-                unassign_fn=lambda: unassign_called.append(True),
-                torch_mod=_FakeTorch,
-                pil_image_mod=_FakePILImageMod,
-                flush_sleep_sec=0.0,
-            )
+        try:
+            with contextlib.redirect_stdout(stdout_buf):
+                receipt = self.ns["run_image_studio_worker_loop"](
+                    nb_gcs,
+                    comfy_url=comfy_srv.url,
+                    comfy_proc=fake_proc,
+                    comfy_dir=comfy_dir,
+                    model_files=model_files,
+                    session_id=session_id,
+                    worker_token=worker_token,
+                    session_started_epoch=time.time() - 1.0,
+                    idle_timeout_sec=600.0,
+                    soft_limit_sec=3600.0,
+                    heartbeat=hb,
+                    poll_interval_sec=0.01,
+                    work_dir=work_dir,
+                    cache_dir=cache_dir,
+                    invoke_unassign=True,
+                    unassign_fn=lambda: unassign_called.append(True),
+                    control_poll_sec=0.05,
+                    flush_sleep_sec=0.0,
+                )
+        finally:
+            comfy_srv.close()
 
         # Verify clean user_shutdown receipt + unassign + active.json offline
         self.assertEqual(receipt["stop_reason"], "user_shutdown")
@@ -1436,6 +1447,7 @@ class TestQwenImage21NotebookExecution(unittest.TestCase):
         self.assertEqual(receipt["jobs_failed"], 1)     # j4 (OOM)
         self.assertTrue(receipt["unassign_invoked"])
         self.assertEqual(unassign_called, [True])
+        self.assertTrue(fake_proc.terminated)
         parsed_stdout_receipt = films_colab.parse_image_studio_receipt_from_output(stdout_buf.getvalue())
         self.assertEqual(parsed_stdout_receipt["session_id"], session_id)
 
@@ -1455,13 +1467,14 @@ class TestQwenImage21NotebookExecution(unittest.TestCase):
         self.assertTrue(inspect_studio_image_payload(out1_bytes, "out_01.png")["has_alpha"])
         self.assertNotIn(f"image_studio/inbox/{j1['job_id']}.json", self.state.objects)
 
-        # Job 2: Multi-ref kept RGBA mode on slot 1 + RGB on slot 2 + forwarded CFG negative_prompt
+        # Job 2: Multi-ref routed RGBA slot 1 through JoinImageWithAlpha, RGB slot 2 through LoadImage + CFG ON
         j2_done = self.store.get_job(j2["job_id"])["job"]
         self.assertEqual(j2_done["status"], "completed")
-        j2_call = [c for c in recorded_calls if "Place <image1>" in c["prompt"]][0]
-        self.assertEqual(j2_call["image_modes"], ["RGBA", "RGB"])
-        self.assertEqual(j2_call["true_cfg_scale"], 4.0)
-        self.assertEqual(j2_call["negative_prompt"], "blurry, distorted")
+        j2_graph = [g for g in comfy_srv.submitted_graphs if "Place <image1>" in g["5"]["inputs"]["prompt"]][0]
+        self.assertEqual(j2_graph[j2_graph["5"]["inputs"]["images.image_1"][0]]["class_type"], "JoinImageWithAlpha")
+        self.assertEqual(j2_graph[j2_graph["5"]["inputs"]["images.image_2"][0]]["class_type"], "LoadImage")
+        self.assertEqual(j2_graph["7"]["inputs"]["cfg"], 4.0)
+        self.assertEqual(j2_graph["5"]["inputs"]["negative_prompt"], "blurry, distorted")
 
         # Job 3: Cancelled cleanly mid-step with zero outputs uploaded
         j3_done = self.store.get_job(j3["job_id"])["job"]
@@ -1469,15 +1482,15 @@ class TestQwenImage21NotebookExecution(unittest.TestCase):
         self.assertEqual(j3_done["outputs"], [])
         self.assertNotIn(f"image_studio/inbox/{j3['job_id']}.json", self.state.objects)
 
-        # Job 4: Isolated CUDA OOM failure; Job 5 succeeded right after!
+        # Job 4: Isolated CUDA OOM failure + POST /free(unload_models=True); Job 5 succeeded right after!
         j4_done = self.store.get_job(j4["job_id"])["job"]
         self.assertEqual(j4_done["status"], "failed")
         self.assertEqual(j4_done["error"]["code"], "CUDA_OOM")
         self.assertNotIn(f"image_studio/inbox/{j4['job_id']}.json", self.state.objects)
+        self.assertIn({"unload_models": True, "free_memory": True}, comfy_srv.free_calls)
 
         j5_done = self.store.get_job(j5["job_id"])["job"]
         self.assertEqual(j5_done["status"], "completed")
-        self.assertGreater(_FakeTorch.cuda.cleared, 0)
 
         # Verify idle_timeout exit path
         self.state.objects.pop(SESSION_CONTROL_PATH, None)
@@ -1487,7 +1500,10 @@ class TestQwenImage21NotebookExecution(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             rec_idle = self.ns["run_image_studio_worker_loop"](
                 nb_gcs,
-                _FakeLiveQwenPipeline(),
+                comfy_url="http://127.0.0.1:1",
+                comfy_proc=_MockComfyProc(),
+                comfy_dir=comfy_dir,
+                model_files=model_files,
                 session_id="img_sess_idle",
                 worker_token="wt_idle",
                 session_started_epoch=time.time(),
@@ -1499,8 +1515,6 @@ class TestQwenImage21NotebookExecution(unittest.TestCase):
                 cache_dir=cache_dir,
                 invoke_unassign=True,
                 unassign_fn=lambda: idle_unassign.append(True),
-                torch_mod=_FakeTorch,
-                pil_image_mod=_FakePILImageMod,
                 flush_sleep_sec=0.0,
             )
         self.assertEqual(rec_idle["stop_reason"], "idle_timeout")
@@ -1509,13 +1523,15 @@ class TestQwenImage21NotebookExecution(unittest.TestCase):
         # Verify superseded session detection (worker 1 exits without overwriting worker 2's active.json!)
         self.ns["claim_image_studio_session"](nb_gcs, session_id="img_sess_old", worker_token="wt_old", hw_info=hw_info)
         hb_old = self.ns["SessionHeartbeatThread"](nb_gcs, session_id="img_sess_old", worker_token="wt_old")
-        # Newer worker claims active.json
         self.ns["claim_image_studio_session"](nb_gcs, session_id="img_sess_new", worker_token="wt_new", hw_info=hw_info)
         sup_unassign: List[bool] = []
         with contextlib.redirect_stdout(io.StringIO()):
             rec_sup = self.ns["run_image_studio_worker_loop"](
                 nb_gcs,
-                _FakeLiveQwenPipeline(),
+                comfy_url="http://127.0.0.1:1",
+                comfy_proc=_MockComfyProc(),
+                comfy_dir=comfy_dir,
+                model_files=model_files,
                 session_id="img_sess_old",
                 worker_token="wt_old",
                 session_started_epoch=time.time(),
@@ -1527,13 +1543,10 @@ class TestQwenImage21NotebookExecution(unittest.TestCase):
                 cache_dir=cache_dir,
                 invoke_unassign=True,
                 unassign_fn=lambda: sup_unassign.append(True),
-                torch_mod=_FakeTorch,
-                pil_image_mod=_FakePILImageMod,
                 flush_sleep_sec=0.0,
             )
         self.assertEqual(rec_sup["stop_reason"], "superseded")
         self.assertEqual(sup_unassign, [True])
-        # Newer session's active.json remained intact & booting (NOT overwritten to offline!)
         newest_active = self.state.read_json(SESSION_ACTIVE_PATH)
         assert newest_active is not None
         self.assertEqual(newest_active["session_id"], "img_sess_new")
