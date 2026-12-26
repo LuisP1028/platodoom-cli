@@ -1,7 +1,0 @@
-platodoom/watermark.py
-notebooks/MiniMax_H3_Episode_Engine.ipynb
-notebooks/MiniMax_H3_Episode_Batch.ipynb
-notebooks/MiniMax_H3_Prompt_Lab_Turbo8.ipynb
-notebooks/MiniMax_H3_Character_Swap.ipynb
-notebooks/MiniMax_H3_Character_Swap_Batch.ipynb
-tests/test_fs038_part3_audio_mastering.py
