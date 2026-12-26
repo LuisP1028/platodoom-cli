@@ -57,6 +57,7 @@ CANONICAL_GCS_PREFIXES: Tuple[str, ...] = (
     "queue/",
     "submissions/",
     "platodoomsocial/",
+    "image_studio/",
 )
 SOCIAL_NAMESPACE_PREFIX: str = "platodoomsocial"
 SOCIAL_QUEUE_PREFIX: str = "platodoomsocial/queue/"
@@ -3684,7 +3685,7 @@ def _is_safe_wipe_target(object_path: str) -> bool:
     p = str(object_path or "")
     if not p or "\x00" in p or "\\" in p or ".." in p.split("/"):
         return False
-    protected_prefixes = ("refs/", "studio_assets/", "feeds/", "queue/", "submissions/")
+    protected_prefixes = ("refs/", "studio_assets/", "feeds/", "queue/", "submissions/", "image_studio/")
     if p.startswith(protected_prefixes):
         return False
     return bool(_WIPE_DELETABLE_PATH_RE.fullmatch(p))
@@ -3695,6 +3696,7 @@ def _audit_preserved_counts(gcs: FilmsGCSStore, channel_ids: Sequence[str]) -> D
     counts: Dict[str, int] = {}
     counts["refs/"] = len((gcs.list_objects("refs/", max_results=100000).get("items") or []))
     counts["studio_assets/"] = len((gcs.list_objects("studio_assets/", max_results=100000).get("items") or []))
+    counts["image_studio/"] = len((gcs.list_objects("image_studio/", max_results=100000).get("items") or []))
     for cid in sorted(set(str(c).strip() for c in channel_ids if str(c).strip())):
         ch_prefix = f"channels/{cid}/"
         direct = gcs.list_objects(ch_prefix, delimiter="/", max_results=1000)

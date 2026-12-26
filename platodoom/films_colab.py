@@ -4122,3 +4122,1151 @@ def launch_conditional_batch_on_colab(
         "batch_autorun": get_batch_colab_autorun_status(),
     }
 
+
+# ---------------------------------------------------------------------------
+# FS-037 Part 1: Strictly Isolated `Qwen/Qwen-Image-2.1` Image Studio Staging
+# & Live Worker Auto-Run (`films_image_studio` — ZERO shared MiniMax state!)
+# ---------------------------------------------------------------------------
+IMAGE_STUDIO_NOTEBOOK_NAME: str = "Qwen_Image_2_1_Studio.ipynb"
+IMAGE_STUDIO_BACKING_NOTEBOOK: str = "notebooks/Qwen_Image_2_1_Studio.ipynb"
+IMAGE_STUDIO_BROWSER_PROFILE_SLUG: str = "films_image_studio"
+IMAGE_STUDIO_GCS_LAUNCHER_PATH: str = "image_studio/launchers/Qwen_Image_2_1_Studio.ipynb"
+IMAGE_STUDIO_RECEIPT_SENTINEL_RE = re.compile(r"PLATODOOM_IMAGE_STUDIO_RECEIPT_JSON:(\{[^\r\n]+\})")
+
+DEFAULT_IMAGE_STUDIO_IDLE_TIMEOUT_MIN: int = 30
+MIN_IMAGE_STUDIO_IDLE_TIMEOUT_MIN: int = 5
+MAX_IMAGE_STUDIO_IDLE_TIMEOUT_MIN: int = 180
+DEFAULT_IMAGE_STUDIO_SOFT_LIMIT_SEC: int = 28800
+MIN_IMAGE_STUDIO_SOFT_LIMIT_SEC: int = 60
+MAX_IMAGE_STUDIO_SOFT_LIMIT_SEC: int = 86400
+
+_IMAGE_STUDIO_AUTORUN_LOCK = threading.Lock()
+_IMAGE_STUDIO_CANCEL_EVENT: Optional[threading.Event] = None
+_IMAGE_STUDIO_WORKER_THREAD: Optional[threading.Thread] = None
+_IMAGE_STUDIO_AUTORUN_STATE: Dict[str, Any] = {
+    "run_id": "",
+    "session_id": "",
+    "active": False,
+    "state": "idle",
+    "mode": "",
+    "notebook_name": IMAGE_STUDIO_NOTEBOOK_NAME,
+    "colab_url": "",
+    "download_url": "",
+    "idle_timeout_min": DEFAULT_IMAGE_STUDIO_IDLE_TIMEOUT_MIN,
+    "session_soft_limit_sec": DEFAULT_IMAGE_STUDIO_SOFT_LIMIT_SEC,
+    "cell_current": 0,
+    "cell_total": 0,
+    "kernel_state": "",
+    "message": "Idle — click Boot & Open in Colab or Boot & Auto-Run to start Qwen-Image-2.1.",
+    "error": None,
+    "error_code": None,
+    "output_tail": "",
+    "receipt": None,
+    "stop_reason": None,
+    "started_at": "",
+    "updated_at": "",
+    "finished_at": "",
+}
+
+
+def generate_image_studio_session_id() -> str:
+    """Generates a unique, UTC-sortable Image Studio worker session ID."""
+    return f"img_sess_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{secrets.token_hex(3)}"
+
+
+def validate_image_studio_session_params(
+    *,
+    idle_timeout_min: Any = DEFAULT_IMAGE_STUDIO_IDLE_TIMEOUT_MIN,
+    session_soft_limit_sec: Any = DEFAULT_IMAGE_STUDIO_SOFT_LIMIT_SEC,
+) -> Tuple[int, int]:
+    """Fail-fast validation for Image Studio idle timeout (5..180 min) and soft limit (60..86400 s)."""
+    eff_idle = DEFAULT_IMAGE_STUDIO_IDLE_TIMEOUT_MIN if idle_timeout_min is None else idle_timeout_min
+    if (
+        isinstance(eff_idle, bool)
+        or not isinstance(eff_idle, int)
+        or eff_idle < MIN_IMAGE_STUDIO_IDLE_TIMEOUT_MIN
+        or eff_idle > MAX_IMAGE_STUDIO_IDLE_TIMEOUT_MIN
+    ):
+        raise FilmsValidationError(
+            "INVALID_IDLE_TIMEOUT",
+            f"idle_timeout_min must be an integer in [{MIN_IMAGE_STUDIO_IDLE_TIMEOUT_MIN}, {MAX_IMAGE_STUDIO_IDLE_TIMEOUT_MIN}] (got {idle_timeout_min!r}).",
+            status_code=400,
+        )
+
+    eff_soft = DEFAULT_IMAGE_STUDIO_SOFT_LIMIT_SEC if session_soft_limit_sec is None else session_soft_limit_sec
+    if (
+        isinstance(eff_soft, bool)
+        or not isinstance(eff_soft, int)
+        or eff_soft < MIN_IMAGE_STUDIO_SOFT_LIMIT_SEC
+        or eff_soft > MAX_IMAGE_STUDIO_SOFT_LIMIT_SEC
+    ):
+        raise FilmsValidationError(
+            "INVALID_SESSION_SOFT_LIMIT",
+            f"session_soft_limit_sec must be an integer in [{MIN_IMAGE_STUDIO_SOFT_LIMIT_SEC}, {MAX_IMAGE_STUDIO_SOFT_LIMIT_SEC}] (got {session_soft_limit_sec!r}).",
+            status_code=400,
+        )
+
+    return int(eff_idle), int(eff_soft)
+
+
+def build_configured_image_studio_notebook_dict(
+    *,
+    gcs_bucket: str,
+    gcs_project_id: str = DEFAULT_GCS_PROJECT_ID,
+    session_id: str,
+    idle_timeout_min: int = DEFAULT_IMAGE_STUDIO_IDLE_TIMEOUT_MIN,
+    session_soft_limit_sec: int = DEFAULT_IMAGE_STUDIO_SOFT_LIMIT_SEC,
+    repo_dir: Optional[Path | str] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Tuple[Dict[str, Any], str, str]:
+    """
+    Loads tracked `notebooks/Qwen_Image_2_1_Studio.ipynb` into memory, stamps the exact
+    5 `@param` fields without mutating disk files, runs the secret leak guard, and
+    preserves `colab.gpuType="A100"` & `colab.machine_shape="hm"`.
+    """
+    bucket = str(gcs_bucket or "").strip()
+    if not bucket:
+        raise FilmsValidationError(
+            "GCS_NOT_CONFIGURED",
+            "A configured GCS bucket is required to stage Qwen_Image_2_1_Studio.ipynb.",
+            status_code=400,
+        )
+    sid = str(session_id or "").strip()
+    if not sid:
+        raise FilmsValidationError(
+            "MISSING_SESSION_ID",
+            "session_id is required to configure Qwen_Image_2_1_Studio.ipynb.",
+            status_code=400,
+        )
+    idle_min, soft_sec = validate_image_studio_session_params(
+        idle_timeout_min=idle_timeout_min,
+        session_soft_limit_sec=session_soft_limit_sec,
+    )
+    project_id = str(gcs_project_id or DEFAULT_GCS_PROJECT_ID).strip() or DEFAULT_GCS_PROJECT_ID
+
+    nb_name = IMAGE_STUDIO_NOTEBOOK_NAME
+    template_path = _resolve_notebook_template_path(
+        IMAGE_STUDIO_BACKING_NOTEBOOK,
+        repo_dir=repo_dir,
+        env=env,
+    )
+    try:
+        raw_nb = json.loads(template_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise FilmsError(
+            "NOTEBOOK_PARSE_ERROR",
+            f"Failed to parse tracked notebook template {template_path.name}: {exc}",
+            status_code=500,
+        ) from exc
+
+    if not isinstance(raw_nb, dict) or not isinstance(raw_nb.get("cells"), list):
+        raise FilmsError(
+            "NOTEBOOK_INVALID",
+            f"Notebook template {template_path.name} is missing a valid 'cells' array.",
+            status_code=500,
+        )
+
+    nb = copy.deepcopy(raw_nb)
+    replacements: Dict[str, str] = {
+        "GCS_BUCKET": json.dumps(bucket),
+        "GCS_PROJECT_ID": json.dumps(project_id),
+        "SESSION_ID": json.dumps(sid),
+        "IDLE_TIMEOUT_MIN": str(idle_min),
+        "SESSION_SOFT_LIMIT_SEC": str(soft_sec),
+    }
+
+    stamped_keys: set[str] = set()
+    for cell in nb.get("cells") or []:
+        if not isinstance(cell, dict) or cell.get("cell_type") != "code":
+            continue
+        src = cell.get("source")
+        if isinstance(src, str):
+            lines = src.splitlines(keepends=True)
+            as_str = True
+        elif isinstance(src, list):
+            lines = list(src)
+            as_str = False
+        else:
+            continue
+
+        new_lines = []
+        for line in lines:
+            updated = str(line)
+            if "#@param" in updated:
+                for key, py_lit in replacements.items():
+                    cand, matched = _stamp_param_line(updated, key, py_lit)
+                    if matched:
+                        updated = cand
+                        stamped_keys.add(key)
+                        break
+            new_lines.append(updated)
+        cell["source"] = "".join(new_lines) if as_str else new_lines
+
+    required_keys = {
+        "GCS_BUCKET",
+        "GCS_PROJECT_ID",
+        "SESSION_ID",
+        "IDLE_TIMEOUT_MIN",
+        "SESSION_SOFT_LIMIT_SEC",
+    }
+    missing_keys = sorted(required_keys - stamped_keys)
+    if missing_keys:
+        raise FilmsError(
+            "NOTEBOOK_STAMP_FAILED",
+            f"Tracked Image Studio notebook '{nb_name}' is missing expected @param field(s): {', '.join(missing_keys)}.",
+            status_code=500,
+        )
+
+    _assert_notebook_has_no_hardcoded_secrets(nb, nb_name)
+    meta = nb.setdefault("metadata", {})
+    meta.setdefault("accelerator", "GPU")
+    colab_meta = meta.setdefault("colab", {})
+    colab_meta["name"] = nb_name
+    colab_meta["gpuType"] = str(colab_meta.get("gpuType") or "A100")
+    colab_meta["machine_shape"] = str(colab_meta.get("machine_shape") or "hm")
+    return nb, nb_name, str(template_path)
+
+
+def resolve_staged_image_studio_notebook_path(
+    filename: str = IMAGE_STUDIO_NOTEBOOK_NAME,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> Path:
+    """
+    Strictly validates `filename` (no path separators, `..`, or control chars; must end in `.ipynb`)
+    and returns `(<PLATODOOM_HOME> / "staged_notebooks" / "image_studio" / filename).resolve()`.
+    """
+    if not isinstance(filename, str):
+        raise FilmsValidationError("INVALID_FILENAME", "Notebook filename must be a string.", status_code=400)
+    clean = filename.strip()
+    if (
+        not clean
+        or "/" in clean
+        or "\\" in clean
+        or ".." in clean
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in clean)
+        or not clean.lower().endswith(".ipynb")
+    ):
+        raise FilmsValidationError(
+            "INVALID_FILENAME",
+            f"Invalid staged Image Studio notebook filename '{filename}'.",
+            status_code=400,
+        )
+    home = _resolve_platodoom_home(env=env)
+    return (home / "staged_notebooks" / "image_studio" / clean).resolve()
+
+
+def write_local_configured_image_studio_notebook(
+    notebook_obj: Mapping[str, Any],
+    *,
+    filename: str = IMAGE_STUDIO_NOTEBOOK_NAME,
+    env: Optional[Mapping[str, str]] = None,
+) -> Path:
+    """Atomically writes the stamped Image Studio `.ipynb` locally with `0o600` permissions."""
+    out_path = resolve_staged_image_studio_notebook_path(filename, env=env)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(str(out_path.parent.parent), 0o700)
+        os.chmod(str(out_path.parent), 0o700)
+    except OSError:
+        pass
+
+    payload = json.dumps(notebook_obj, indent=1, ensure_ascii=False)
+    tmp_path = out_path.parent / f".{out_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+        except (AttributeError, OSError):
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(str(tmp_path), str(out_path))
+        try:
+            os.chmod(str(out_path), 0o600)
+        except OSError:
+            pass
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+    return out_path
+
+
+def stage_image_studio_colab_notebook(
+    gcs: Any,
+    *,
+    session_id: Optional[str] = None,
+    idle_timeout_min: int = DEFAULT_IMAGE_STUDIO_IDLE_TIMEOUT_MIN,
+    session_soft_limit_sec: int = DEFAULT_IMAGE_STUDIO_SOFT_LIMIT_SEC,
+    sync_to_drive: bool = False,
+    drive_sync_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+    config: Optional[Mapping[str, Any]] = None,
+    repo_dir: Optional[Path | str] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """
+    Stages `Qwen_Image_2_1_Studio.ipynb` locally (`0o600`) and to GCS
+    (`image_studio/launchers/Qwen_Image_2_1_Studio.ipynb`). When `sync_to_drive=True`
+    (`open_tab`), syncs ONLY the lightweight `.ipynb` shell to Google Drive
+    `PLATODOOM_COLAB_LAUNCHERS/` and fails fast with `DRIVE_AUTH_REQUIRED` (HTTP 401)
+    if Drive write scope is absent (never returning `#create=true`).
+    """
+    eff_env = dict(env) if env is not None else dict(os.environ)
+    gcs_bucket = gcs.require_bucket()
+    gcs_project_id = str(getattr(gcs, "project_id", DEFAULT_GCS_PROJECT_ID) or DEFAULT_GCS_PROJECT_ID)
+    idle_min, soft_sec = validate_image_studio_session_params(
+        idle_timeout_min=idle_timeout_min,
+        session_soft_limit_sec=session_soft_limit_sec,
+    )
+    sid = str(session_id or "").strip() or generate_image_studio_session_id()
+
+    nb_dict, nb_name, template_path = build_configured_image_studio_notebook_dict(
+        gcs_bucket=gcs_bucket,
+        gcs_project_id=gcs_project_id,
+        session_id=sid,
+        idle_timeout_min=idle_min,
+        session_soft_limit_sec=soft_sec,
+        repo_dir=repo_dir,
+        env=eff_env,
+    )
+
+    local_nb_path = write_local_configured_image_studio_notebook(
+        nb_dict,
+        filename=nb_name,
+        env=eff_env,
+    )
+
+    nb_bytes = json.dumps(nb_dict, indent=1, ensure_ascii=False).encode("utf-8")
+    uploaded_nb = gcs.put_bytes(
+        IMAGE_STUDIO_GCS_LAUNCHER_PATH,
+        nb_bytes,
+        content_type="application/x-ipynb+json",
+        conflict_policy="replace",
+    )
+
+    download_url = f"/api/image-studio/notebook/{urllib.parse.quote(nb_name, safe='')}"
+    gcs_nb_uri = str(uploaded_nb.get("gcs_uri") or f"gs://{gcs_bucket}/{IMAGE_STUDIO_GCS_LAUNCHER_PATH}")
+
+    colab_url = ""
+    drive_file_id: Optional[str] = None
+    drive_folder_name: Optional[str] = None
+    drive_notebook_name: Optional[str] = None
+    drive_sync_mode = "skipped"
+
+    if sync_to_drive:
+        drive_filename = _build_drive_launcher_filename(nb_name, "image_studio", sid)
+        sync_callable = drive_sync_fn or sync_notebook_shell_to_drive
+        try:
+            drive_res = sync_callable(
+                nb_bytes,
+                drive_filename=drive_filename,
+                config=config,
+                env=eff_env,
+            )
+        except FilmsError as exc:
+            merged_details = dict(exc.details) if isinstance(exc.details, Mapping) else {}
+            merged_details.update(
+                {
+                    "session_id": sid,
+                    "notebook_name": nb_name,
+                    "download_url": download_url,
+                    "local_notebook_path": str(local_nb_path),
+                    "gcs_notebook_uri": gcs_nb_uri,
+                }
+            )
+            raise FilmsError(exc.code, exc.message, status_code=exc.status_code, details=merged_details) from exc
+
+        colab_url = str((drive_res or {}).get("colab_url") or "").strip()
+        if not colab_url or "#create=true" in colab_url:
+            raise FilmsError(
+                "DRIVE_NOTEBOOK_SYNC_FAILED",
+                f"Drive notebook sync for '{drive_filename}' did not return a valid Colab URL.",
+                status_code=502,
+                details={
+                    "session_id": sid,
+                    "notebook_name": nb_name,
+                    "download_url": download_url,
+                    "local_notebook_path": str(local_nb_path),
+                    "gcs_notebook_uri": gcs_nb_uri,
+                },
+            )
+        drive_file_id = str((drive_res or {}).get("file_id") or "").strip() or None
+        drive_folder_name = str((drive_res or {}).get("folder_name") or DRIVE_COLAB_LAUNCHERS_FOLDER_NAME)
+        drive_notebook_name = str((drive_res or {}).get("name") or drive_filename)
+        drive_sync_mode = str((drive_res or {}).get("mode") or "create")
+
+    return {
+        "ok": True,
+        "storage_backend": "gcs",
+        "session_id": sid,
+        "gcs_bucket": gcs_bucket,
+        "gcs_project_id": gcs_project_id,
+        "idle_timeout_min": idle_min,
+        "session_soft_limit_sec": soft_sec,
+        "notebook_name": nb_name,
+        "backing_notebook": IMAGE_STUDIO_BACKING_NOTEBOOK,
+        "template_path": template_path,
+        "local_notebook_path": str(local_nb_path),
+        "gcs_notebook_object_path": IMAGE_STUDIO_GCS_LAUNCHER_PATH,
+        "gcs_notebook_uri": gcs_nb_uri,
+        "colab_url": colab_url,
+        "drive_file_id": drive_file_id,
+        "drive_folder_name": drive_folder_name,
+        "drive_notebook_name": drive_notebook_name,
+        "drive_sync_mode": drive_sync_mode,
+        "download_url": download_url,
+    }
+
+
+def parse_image_studio_receipt_from_output(combined_output: str) -> Optional[Dict[str, Any]]:
+    """
+    Extracts the latest structured JSON payload from `PLATODOOM_IMAGE_STUDIO_RECEIPT_JSON:<json>`
+    emitted by `Qwen_Image_2_1_Studio.ipynb` immediately prior to `runtime.unassign()`.
+    """
+    if not combined_output:
+        return None
+    matches = IMAGE_STUDIO_RECEIPT_SENTINEL_RE.findall(combined_output)
+    for raw_json in reversed(matches):
+        try:
+            parsed = json.loads(raw_json)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            continue
+    return None
+
+
+def get_image_studio_colab_autorun_status() -> Dict[str, Any]:
+    """Returns a thread-safe deep copy of the isolated Image Studio Auto-Run state."""
+    with _IMAGE_STUDIO_AUTORUN_LOCK:
+        return copy.deepcopy(_IMAGE_STUDIO_AUTORUN_STATE)
+
+
+def _update_image_studio_autorun_state(run_id: str, **updates: Any) -> bool:
+    """Updates `_IMAGE_STUDIO_AUTORUN_STATE` strictly iff `run_id` still matches."""
+    with _IMAGE_STUDIO_AUTORUN_LOCK:
+        if run_id and _IMAGE_STUDIO_AUTORUN_STATE.get("run_id") != run_id:
+            return False
+        _IMAGE_STUDIO_AUTORUN_STATE.update(updates)
+        _IMAGE_STUDIO_AUTORUN_STATE["updated_at"] = _utc_now_iso()
+        return True
+
+
+def stop_image_studio_colab_autorun(*, wait_sec: float = 0.0) -> Dict[str, Any]:
+    """
+    Signals cancellation strictly to the isolated Image Studio Auto-Run worker thread.
+    NEVER touches MiniMax `_AUTORUN_STATE` or `_BATCH_AUTORUN_STATE`.
+    """
+    global _IMAGE_STUDIO_CANCEL_EVENT, _IMAGE_STUDIO_WORKER_THREAD
+
+    with _IMAGE_STUDIO_AUTORUN_LOCK:
+        ev = _IMAGE_STUDIO_CANCEL_EVENT
+        worker = _IMAGE_STUDIO_WORKER_THREAD
+        if ev is not None:
+            ev.set()
+        if _IMAGE_STUDIO_AUTORUN_STATE.get("active"):
+            _IMAGE_STUDIO_AUTORUN_STATE["state"] = "stopping"
+            _IMAGE_STUDIO_AUTORUN_STATE["message"] = "Stopping Image Studio Colab Auto-Run browser..."
+            _IMAGE_STUDIO_AUTORUN_STATE["updated_at"] = _utc_now_iso()
+
+    if wait_sec > 0 and worker is not None and worker.is_alive() and worker is not threading.current_thread():
+        worker.join(timeout=float(wait_sec))
+
+    return get_image_studio_colab_autorun_status()
+
+
+def _run_selenium_colab_image_studio_worker(
+    run_id: str,
+    cancel_event: threading.Event,
+    staged: Mapping[str, Any],
+    *,
+    headless: bool = False,
+    repo_dir: Optional[Path | str] = None,
+    max_runtime_sec: float = 30600.0,
+    keepalive_interval_sec: float = 20.0,
+    poll_interval_sec: float = 2.5,
+    receipt_grace_sec: float = 3.0,
+    state_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+) -> Dict[str, Any]:
+    """
+    Executes staged `Qwen_Image_2_1_Studio.ipynb` in a dedicated Selenium profile
+    (`session_slug="films_image_studio"`) completely isolated from MiniMax-H3 runs.
+
+    Receipt-First Unassign Handling:
+      Calls `parse_image_studio_receipt_from_output(combinedOutput)` BEFORE checking
+      `dialogErrors` or browser disconnects so `google.colab.runtime.unassign()`
+      transitions cleanly to `state="offline"`, `error=None`, `ok=True`.
+    """
+    driver = None
+    sid = str(staged.get("session_id") or "")
+    nb_name = str(staged.get("notebook_name") or IMAGE_STUDIO_NOTEBOOK_NAME)
+    local_nb = Path(str(staged.get("local_notebook_path") or ""))
+    started_iso = _utc_now_iso()
+    run_started_mono = time.time()
+    observed_receipt: Optional[Dict[str, Any]] = None
+    receipt_first_seen_mono: Optional[float] = None
+    last_output_tail = ""
+    last_colab_url = str(staged.get("colab_url") or "")
+    final_state = "failed"
+    eff_poll = max(0.01, float(poll_interval_sec))
+
+    def _emit_state(**fields: Any) -> None:
+        _update_image_studio_autorun_state(run_id, **fields)
+        if callable(state_callback):
+            try:
+                state_callback({"run_id": run_id, "session_id": sid, **fields})
+            except Exception:
+                pass
+
+    try:
+        from selenium import webdriver
+        from selenium.webdriver.chrome.service import Service as ChromeService
+
+        pcs = _import_provision_colab_helpers()
+        _emit_state(
+            active=True,
+            state="launching",
+            session_id=sid,
+            notebook_name=nb_name,
+            message=f"Starting isolated Brave/Chrome session ({IMAGE_STUDIO_BROWSER_PROFILE_SLUG}) for {nb_name}...",
+            started_at=started_iso,
+        )
+
+        project_root = Path(repo_dir).resolve() if repo_dir else Path.cwd().resolve()
+        profile_dir = pcs._sync_headless_browser_profile(
+            project_root,
+            session_slug=IMAGE_STUDIO_BROWSER_PROFILE_SLUG,
+        )
+
+        options = webdriver.ChromeOptions()
+        detected_browser = pcs._detect_chromium_browser_binary()
+        if detected_browser:
+            options.binary_location = detected_browser
+        if headless:
+            options.add_argument("--headless=new")
+            options.add_argument("--disable-gpu")
+        options.add_argument("--no-sandbox")
+        options.add_argument("--disable-dev-shm-usage")
+        options.add_argument("--window-size=1440,960")
+        options.add_argument(f"--user-data-dir={profile_dir}")
+        options.add_argument("--profile-directory=Default")
+        options.add_argument("--disable-blink-features=AutomationControlled")
+        options.add_argument("--use-mock-keychain")
+        options.add_argument("--password-store=basic")
+        options.add_experimental_option("excludeSwitches", ["enable-automation"])
+
+        cd_bin = pcs._resolve_chromedriver_executable()
+        if cd_bin:
+            driver = webdriver.Chrome(service=ChromeService(executable_path=cd_bin), options=options)
+        else:
+            driver = webdriver.Chrome(options=options)
+
+        if cancel_event.is_set():
+            final_state = "stopped"
+            return {
+                "ok": False,
+                "run_id": run_id,
+                "session_id": sid,
+                "notebook_name": nb_name,
+                "state": "stopped",
+                "error_code": "CANCELLED",
+                "error": "Image Studio Auto-Run cancelled before notebook upload.",
+                "receipt": None,
+                "stop_reason": "cancelled",
+                "elapsed_sec": round(time.time() - run_started_mono, 2),
+            }
+
+        if not local_nb.is_file():
+            raise FilmsError(
+                "STAGED_NOTEBOOK_MISSING",
+                f"Locally staged Image Studio notebook '{local_nb}' is missing.",
+                status_code=500,
+            )
+
+        _emit_state(
+            state="opening",
+            message=f"Uploading stamped {nb_name} into Google Colab (zero Drive OAuth)...",
+        )
+
+        code_cell_count = 0
+        uploaded_ok = bool(pcs._upload_local_notebook_in_colab_browser(driver, local_nb, timeout_sec=35.0))
+        if uploaded_ok:
+            hydrate_deadline = time.time() + 30.0
+            while time.time() < hydrate_deadline:
+                if cancel_event.is_set():
+                    final_state = "stopped"
+                    return {
+                        "ok": False,
+                        "run_id": run_id,
+                        "session_id": sid,
+                        "notebook_name": nb_name,
+                        "state": "stopped",
+                        "error_code": "CANCELLED",
+                        "error": "Image Studio Auto-Run stopped during notebook hydration.",
+                        "receipt": None,
+                        "stop_reason": "cancelled",
+                        "elapsed_sec": round(time.time() - run_started_mono, 2),
+                    }
+                cur_url = str(driver.current_url or "")
+                if "accounts.google.com" in cur_url:
+                    raise FilmsError(
+                        "COLAB_AUTH_EXPIRED",
+                        "Google Colab redirected to sign-in (accounts.google.com). Run `platodoom auth` to refresh your Colab browser session.",
+                        status_code=503,
+                    )
+                try:
+                    info = driver.execute_script(COLAB_CELL_COUNT_JS) or {}
+                    code_cell_count = int(info.get("codeCells") or 0)
+                    if code_cell_count >= 4:
+                        cur_u = str(info.get("url") or cur_url)
+                        if cur_u:
+                            last_colab_url = cur_u
+                            _emit_state(colab_url=cur_u)
+                        break
+                except Exception:
+                    pass
+                cancel_event.wait(min(1.0, eff_poll))
+
+        if code_cell_count < 4:
+            cur_url = ""
+            try:
+                cur_url = str(driver.current_url or "")
+            except Exception:
+                pass
+            if "accounts.google.com" in cur_url:
+                raise FilmsError(
+                    "COLAB_AUTH_EXPIRED",
+                    "Google Colab redirected to sign-in (accounts.google.com). Run `platodoom auth` to refresh your Colab browser session.",
+                    status_code=503,
+                )
+            raise FilmsError(
+                "COLAB_HYDRATION_FAILED",
+                f"Colab did not finish loading '{nb_name}' code cells (detected {code_cell_count} of 4 code cells). Verify Colab login via `platodoom auth`.",
+                status_code=503,
+            )
+
+        _emit_state(
+            state="triggering",
+            cell_total=code_cell_count,
+            message=f"Loaded {code_cell_count} code cells in {nb_name}. Triggering Run All...",
+        )
+
+        triggered = False
+        for _attempt in range(1, 4):
+            if cancel_event.is_set():
+                final_state = "stopped"
+                return {
+                    "ok": False,
+                    "run_id": run_id,
+                    "session_id": sid,
+                    "notebook_name": nb_name,
+                    "state": "stopped",
+                    "error_code": "CANCELLED",
+                    "error": "Image Studio Auto-Run stopped while triggering Run All.",
+                    "receipt": None,
+                    "stop_reason": "cancelled",
+                    "elapsed_sec": round(time.time() - run_started_mono, 2),
+                }
+            try:
+                if bool(driver.execute_script(pcs.COLAB_RUN_ALL_JS)):
+                    triggered = True
+                    break
+            except Exception:
+                pass
+            cancel_event.wait(min(2.0, eff_poll))
+
+        if not triggered:
+            raise FilmsError(
+                "COLAB_RUN_ALL_FAILED",
+                f"Opened '{nb_name}' in Colab, but Run All could not be triggered automatically.",
+                status_code=502,
+            )
+
+        exec_started_mono = time.time()
+        last_keepalive_mono = exec_started_mono
+        eff_keepalive = max(5.0, float(keepalive_interval_sec or 20.0))
+
+        _emit_state(
+            state="running",
+            cell_current=1,
+            cell_total=code_cell_count,
+            message=f"Running {nb_name} live Qwen/Qwen-Image-2.1 worker (Cell 1/{code_cell_count})...",
+        )
+
+        while time.time() - exec_started_mono < float(max_runtime_sec):
+            if cancel_event.wait(eff_poll):
+                final_state = "stopped"
+                return {
+                    "ok": False,
+                    "run_id": run_id,
+                    "session_id": sid,
+                    "notebook_name": nb_name,
+                    "state": "stopped",
+                    "error_code": "CANCELLED",
+                    "error": "Image Studio Auto-Run browser stopped by operator.",
+                    "receipt": observed_receipt,
+                    "stop_reason": "cancelled",
+                    "elapsed_sec": round(time.time() - run_started_mono, 2),
+                }
+
+            try:
+                cur_url = str(driver.current_url or "")
+                if "accounts.google.com" in cur_url and observed_receipt is None:
+                    raise FilmsError(
+                        "COLAB_AUTH_EXPIRED",
+                        "Google Colab session redirected to accounts.google.com mid-run. Run `platodoom auth`.",
+                        status_code=503,
+                    )
+            except FilmsError:
+                raise
+            except Exception:
+                if observed_receipt is not None:
+                    break
+
+            try:
+                clicked = driver.execute_script(COLAB_AUTO_CONFIRM_DIALOGS_JS)
+                if clicked:
+                    _emit_state(message=f"Auto-confirmed Colab trust dialog ('{clicked}')...")
+            except Exception:
+                pass
+
+            try:
+                dom = driver.execute_script(pcs.COLAB_DOM_INSPECT_JS) or {}
+            except Exception as exc:
+                if observed_receipt is not None:
+                    break
+                raise FilmsError(
+                    "COLAB_BROWSER_DISCONNECTED",
+                    f"Lost connection to Colab browser window: {exc}",
+                    status_code=502,
+                ) from exc
+
+            kernel_state = str(dom.get("kernelState") or "")
+            active_idx = int(dom.get("activeIdx") if dom.get("activeIdx") is not None else -1)
+            completed_count = int(dom.get("completedCount") or 0)
+            cell_errors = [str(e) for e in (dom.get("cellErrors") or []) if str(e).strip()]
+            dialog_errors = [str(e) for e in (dom.get("dialogErrors") or []) if str(e).strip()]
+            outage_banners = [str(e) for e in (dom.get("outageBanners") or []) if str(e).strip()]
+            session_limit_dialogs = [str(e) for e in (dom.get("sessionLimitDialogs") or []) if str(e).strip()]
+            combined_out = str(dom.get("combinedOutput") or "")
+            if combined_out:
+                last_output_tail = combined_out[-2000:]
+
+            try:
+                cinfo = driver.execute_script(COLAB_CELL_COUNT_JS) or {}
+                detected_total = int(cinfo.get("codeCells") or 0)
+                if detected_total >= 4:
+                    code_cell_count = detected_total
+            except Exception:
+                pass
+
+            # 1. Receipt-First Unassign Check (MUST run BEFORE dialogErrors check!)
+            parsed_receipt = parse_image_studio_receipt_from_output(combined_out)
+            if parsed_receipt is not None:
+                observed_receipt = parsed_receipt
+                if receipt_first_seen_mono is None:
+                    receipt_first_seen_mono = time.time()
+
+            if observed_receipt is not None:
+                disconnected_signal = (
+                    kernel_state.lower() in ("disconnected", "dead", "not_connected")
+                    or any("disconnected" in d.lower() for d in dialog_errors)
+                    or (completed_count >= code_cell_count and active_idx == -1)
+                    or (
+                        bool(observed_receipt.get("unassign_invoked"))
+                        and receipt_first_seen_mono is not None
+                        and (time.time() - receipt_first_seen_mono) >= float(receipt_grace_sec)
+                    )
+                )
+                if disconnected_signal:
+                    final_state = "offline"
+                    stop_r = str(observed_receipt.get("stop_reason") or "user_shutdown")
+                    jobs_done = int(observed_receipt.get("jobs_completed") or 0)
+                    done_msg = (
+                        f"Image Studio worker shut down cleanly (stop={stop_r}, "
+                        f"jobs_completed={jobs_done}; runtime.unassign() verified)."
+                    )
+                    _emit_state(
+                        active=False,
+                        state="offline",
+                        cell_current=code_cell_count,
+                        cell_total=code_cell_count,
+                        kernel_state=kernel_state or "disconnected",
+                        output_tail=last_output_tail,
+                        receipt=observed_receipt,
+                        stop_reason=stop_r,
+                        error=None,
+                        error_code=None,
+                        message=done_msg,
+                        finished_at=_utc_now_iso(),
+                    )
+                    return {
+                        "ok": True,
+                        "run_id": run_id,
+                        "session_id": sid,
+                        "notebook_name": nb_name,
+                        "colab_url": last_colab_url,
+                        "state": "offline",
+                        "error_code": None,
+                        "error": None,
+                        "receipt": observed_receipt,
+                        "stop_reason": stop_r,
+                        "output_tail": last_output_tail,
+                        "elapsed_sec": round(time.time() - run_started_mono, 2),
+                    }
+
+            # 2. Pre-Receipt Genuine Error Classification
+            if cell_errors:
+                raise FilmsError(
+                    "COLAB_CELL_ERROR",
+                    f"Colab Image Studio cell error ({nb_name}): {cell_errors[0][:360]}",
+                    status_code=502,
+                )
+            if session_limit_dialogs:
+                raise FilmsError(
+                    "COLAB_SESSION_LIMIT",
+                    f"Colab session limit reached while running {nb_name}: {session_limit_dialogs[0][:280]}",
+                    status_code=503,
+                )
+            if outage_banners:
+                raise FilmsError(
+                    "COLAB_RUNTIME_OUTAGE",
+                    f"Colab GPU provisioning outage ({nb_name}): {outage_banners[0][:280]}",
+                    status_code=503,
+                )
+            if dialog_errors:
+                raise FilmsError(
+                    "COLAB_RUNTIME_ERROR",
+                    f"Colab runtime error ({nb_name}): {dialog_errors[0][:280]}",
+                    status_code=502,
+                )
+
+            display_cell = (active_idx + 1) if active_idx >= 0 else max(1, min(completed_count + 1, code_cell_count))
+            k_suffix = f" | kernel: {kernel_state}" if kernel_state else ""
+            _emit_state(
+                state="running",
+                cell_current=display_cell,
+                cell_total=code_cell_count,
+                kernel_state=kernel_state,
+                output_tail=last_output_tail,
+                message=f"Image Studio live worker — Cell {display_cell}/{code_cell_count} ({completed_count} done{k_suffix})...",
+            )
+
+            if time.time() - last_keepalive_mono >= eff_keepalive:
+                try:
+                    driver.execute_script(pcs.COLAB_KEEPALIVE_PING_JS)
+                except Exception:
+                    pass
+                last_keepalive_mono = time.time()
+
+        if observed_receipt is not None:
+            final_state = "offline"
+            stop_r = str(observed_receipt.get("stop_reason") or "user_shutdown")
+            done_msg = f"Image Studio worker shut down cleanly (stop={stop_r}; receipt verified)."
+            _emit_state(
+                active=False,
+                state="offline",
+                output_tail=last_output_tail,
+                receipt=observed_receipt,
+                stop_reason=stop_r,
+                error=None,
+                error_code=None,
+                message=done_msg,
+                finished_at=_utc_now_iso(),
+            )
+            return {
+                "ok": True,
+                "run_id": run_id,
+                "session_id": sid,
+                "notebook_name": nb_name,
+                "colab_url": last_colab_url,
+                "state": "offline",
+                "error_code": None,
+                "error": None,
+                "receipt": observed_receipt,
+                "stop_reason": stop_r,
+                "output_tail": last_output_tail,
+                "elapsed_sec": round(time.time() - run_started_mono, 2),
+            }
+
+        raise FilmsError(
+            "COLAB_MONITOR_TIMEOUT",
+            f"Image Studio Auto-Run ({nb_name}) exceeded the {int(max_runtime_sec // 60)}-minute monitor ceiling.",
+            status_code=504,
+        )
+
+    except FilmsError as exc:
+        final_state = "failed"
+        _emit_state(
+            active=False,
+            state="failed",
+            error=exc.message,
+            error_code=exc.code,
+            output_tail=last_output_tail,
+            message=f"Image Studio Auto-Run failed ({exc.code}): {exc.message}",
+            finished_at=_utc_now_iso(),
+        )
+        return {
+            "ok": False,
+            "run_id": run_id,
+            "session_id": sid,
+            "notebook_name": nb_name,
+            "colab_url": last_colab_url,
+            "state": "failed",
+            "error_code": exc.code,
+            "error": exc.message,
+            "receipt": observed_receipt,
+            "stop_reason": "error",
+            "output_tail": last_output_tail,
+            "elapsed_sec": round(time.time() - run_started_mono, 2),
+        }
+    except Exception as exc:
+        final_state = "failed"
+        err_str = str(exc)
+        _emit_state(
+            active=False,
+            state="failed",
+            error=err_str,
+            error_code="COLAB_WORKER_EXCEPTION",
+            output_tail=last_output_tail,
+            message=f"Image Studio Auto-Run failed: {err_str}",
+            finished_at=_utc_now_iso(),
+        )
+        return {
+            "ok": False,
+            "run_id": run_id,
+            "session_id": sid,
+            "notebook_name": nb_name,
+            "colab_url": last_colab_url,
+            "state": "failed",
+            "error_code": "COLAB_WORKER_EXCEPTION",
+            "error": err_str,
+            "receipt": observed_receipt,
+            "stop_reason": "error",
+            "output_tail": last_output_tail,
+            "elapsed_sec": round(time.time() - run_started_mono, 2),
+        }
+    finally:
+        if driver is not None:
+            try:
+                driver.quit()
+            except Exception:
+                pass
+        if final_state == "stopped":
+            _emit_state(
+                active=False,
+                state="stopped",
+                error=None,
+                error_code="CANCELLED",
+                stop_reason="cancelled",
+                message="Image Studio Auto-Run stopped by operator.",
+                finished_at=_utc_now_iso(),
+            )
+
+
+def launch_image_studio_on_colab(
+    gcs: Any,
+    *,
+    mode: str = "open_tab",
+    session_id: Optional[str] = None,
+    idle_timeout_min: int = DEFAULT_IMAGE_STUDIO_IDLE_TIMEOUT_MIN,
+    session_soft_limit_sec: int = DEFAULT_IMAGE_STUDIO_SOFT_LIMIT_SEC,
+    headless: bool = False,
+    config: Optional[Mapping[str, Any]] = None,
+    repo_dir: Optional[Path | str] = None,
+    env: Optional[Mapping[str, str]] = None,
+    worker_fn: Optional[Callable[..., Any]] = None,
+    drive_sync_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """
+    Stages and launches `Qwen_Image_2_1_Studio.ipynb` in either `open_tab` (Drive launcher
+    shell sync; fails fast on `DRIVE_AUTH_REQUIRED`, never `#create=true`) or `autorun`
+    (dedicated isolated `films_image_studio` Selenium profile, zero Drive API calls, zero
+    collision with MiniMax `_AUTORUN_STATE` or `_BATCH_AUTORUN_STATE`).
+    """
+    global _IMAGE_STUDIO_CANCEL_EVENT, _IMAGE_STUDIO_WORKER_THREAD
+
+    eff_mode = str(mode or "open_tab").strip().lower()
+    if eff_mode not in ("open_tab", "autorun"):
+        raise FilmsValidationError(
+            "INVALID_COLAB_MODE",
+            f"Unsupported Image Studio Colab launch mode '{mode}'. Use 'open_tab' or 'autorun'.",
+            status_code=400,
+        )
+
+    idle_min, soft_sec = validate_image_studio_session_params(
+        idle_timeout_min=idle_timeout_min,
+        session_soft_limit_sec=session_soft_limit_sec,
+    )
+    gcs.require_bucket()
+
+    if eff_mode == "autorun" and worker_fn is None:
+        _preflight_autorun_environment()
+
+    staged = stage_image_studio_colab_notebook(
+        gcs,
+        session_id=session_id,
+        idle_timeout_min=idle_min,
+        session_soft_limit_sec=soft_sec,
+        sync_to_drive=(eff_mode == "open_tab"),
+        drive_sync_fn=drive_sync_fn,
+        config=config,
+        repo_dir=repo_dir,
+        env=env,
+    )
+
+    now_iso = _utc_now_iso()
+    sid = str(staged["session_id"])
+
+    if eff_mode == "open_tab":
+        with _IMAGE_STUDIO_AUTORUN_LOCK:
+            if not _IMAGE_STUDIO_AUTORUN_STATE.get("active"):
+                _IMAGE_STUDIO_AUTORUN_STATE.update(
+                    {
+                        "run_id": f"imgtab_{secrets.token_hex(4)}",
+                        "session_id": sid,
+                        "active": False,
+                        "state": "opened",
+                        "mode": "open_tab",
+                        "notebook_name": staged["notebook_name"],
+                        "colab_url": staged["colab_url"],
+                        "download_url": staged["download_url"],
+                        "idle_timeout_min": idle_min,
+                        "session_soft_limit_sec": soft_sec,
+                        "message": (
+                            f"Synced {staged['notebook_name']} (session {sid}) to Google Drive. "
+                            "Opened in Colab — click Runtime -> Run all."
+                        ),
+                        "error": None,
+                        "error_code": None,
+                        "receipt": None,
+                        "stop_reason": None,
+                        "started_at": now_iso,
+                        "updated_at": now_iso,
+                        "finished_at": now_iso,
+                    }
+                )
+        return {
+            "ok": True,
+            "mode": "open_tab",
+            **staged,
+            "message": (
+                f"Synced {staged['notebook_name']} to Google Drive for session {sid}. "
+                "Click Runtime -> Run all in Colab."
+            ),
+            "autorun": get_image_studio_colab_autorun_status(),
+        }
+
+    # Stop ONLY any prior Image Studio Auto-Run worker (NEVER MiniMax direct or batch!)
+    stop_image_studio_colab_autorun(wait_sec=2.0)
+
+    run_id = f"imgrun_{secrets.token_hex(5)}"
+    cancel_ev = threading.Event()
+    max_runtime_sec = float(soft_sec) + 1800.0
+    target_runner = worker_fn if worker_fn is not None else _run_selenium_colab_image_studio_worker
+
+    with _IMAGE_STUDIO_AUTORUN_LOCK:
+        _IMAGE_STUDIO_CANCEL_EVENT = cancel_ev
+        _IMAGE_STUDIO_AUTORUN_STATE.update(
+            {
+                "run_id": run_id,
+                "session_id": sid,
+                "active": True,
+                "state": "launching",
+                "mode": "autorun",
+                "notebook_name": staged["notebook_name"],
+                "colab_url": staged["colab_url"],
+                "download_url": staged["download_url"],
+                "idle_timeout_min": idle_min,
+                "session_soft_limit_sec": soft_sec,
+                "cell_current": 0,
+                "cell_total": 0,
+                "kernel_state": "",
+                "message": f"Staged {staged['notebook_name']}. Launching isolated Image Studio Colab Auto-Run...",
+                "error": None,
+                "error_code": None,
+                "output_tail": "",
+                "receipt": None,
+                "stop_reason": None,
+                "started_at": now_iso,
+                "updated_at": now_iso,
+                "finished_at": "",
+            }
+        )
+
+    def _invoke_worker() -> None:
+        try:
+            res = target_runner(
+                run_id,
+                cancel_ev,
+                staged,
+                headless=bool(headless),
+                repo_dir=repo_dir,
+                max_runtime_sec=max_runtime_sec,
+                keepalive_interval_sec=20.0,
+            )
+        except Exception as exc:
+            _update_image_studio_autorun_state(
+                run_id,
+                active=False,
+                state="failed",
+                error=str(exc),
+                error_code="COLAB_WORKER_EXCEPTION",
+                stop_reason="error",
+                message=f"Image Studio Auto-Run failed: {exc}",
+                finished_at=_utc_now_iso(),
+            )
+            return
+
+        with _IMAGE_STUDIO_AUTORUN_LOCK:
+            if _IMAGE_STUDIO_AUTORUN_STATE.get("run_id") == run_id and _IMAGE_STUDIO_AUTORUN_STATE.get("active"):
+                ok_flag = True if not isinstance(res, Mapping) else bool(res.get("ok", True))
+                res_state = (
+                    str(res.get("state") or ("offline" if ok_flag else "failed"))
+                    if isinstance(res, Mapping)
+                    else ("offline" if ok_flag else "failed")
+                )
+                _IMAGE_STUDIO_AUTORUN_STATE["active"] = False
+                _IMAGE_STUDIO_AUTORUN_STATE["state"] = res_state
+                if isinstance(res, Mapping):
+                    if res.get("receipt") is not None:
+                        _IMAGE_STUDIO_AUTORUN_STATE["receipt"] = res.get("receipt")
+                    if res.get("stop_reason") is not None:
+                        _IMAGE_STUDIO_AUTORUN_STATE["stop_reason"] = res.get("stop_reason")
+                    if res.get("error"):
+                        _IMAGE_STUDIO_AUTORUN_STATE["error"] = str(res["error"])
+                    if res.get("error_code"):
+                        _IMAGE_STUDIO_AUTORUN_STATE["error_code"] = str(res["error_code"])
+                    _IMAGE_STUDIO_AUTORUN_STATE["message"] = str(
+                        res.get("message")
+                        or ("Image Studio worker completed cleanly." if ok_flag else f"Image Studio worker failed: {res.get('error')}")
+                    )
+                else:
+                    _IMAGE_STUDIO_AUTORUN_STATE["message"] = "Image Studio worker completed cleanly."
+                _IMAGE_STUDIO_AUTORUN_STATE["finished_at"] = _utc_now_iso()
+                _IMAGE_STUDIO_AUTORUN_STATE["updated_at"] = _utc_now_iso()
+
+    worker_thread = threading.Thread(
+        target=_invoke_worker,
+        name=f"films-image-studio-{run_id}",
+        daemon=True,
+    )
+    with _IMAGE_STUDIO_AUTORUN_LOCK:
+        _IMAGE_STUDIO_WORKER_THREAD = worker_thread
+    worker_thread.start()
+
+    return {
+        "ok": True,
+        "mode": "autorun",
+        "run_id": run_id,
+        **staged,
+        "message": f"Started isolated Image Studio Colab Auto-Run ({staged['notebook_name']}, session {sid}).",
+        "autorun": get_image_studio_colab_autorun_status(),
+    }
+
+
