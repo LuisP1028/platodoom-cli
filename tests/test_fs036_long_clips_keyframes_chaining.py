@@ -936,7 +936,6 @@ class TestFS036ColabNotebooksAndLiveFFmpegStitcher(unittest.TestCase):
             "MiniMaxH3ReferenceToVideo",
             "MiniMaxH3SigmaShift",
             "MiniMaxH3AddGuide",
-            "MiniMaxH3ContextWindows",
             "MiniMaxH3GuidedContinuationWindow",
             "MiniMaxH3LatentTailGuide",
             "MiniMaxH3AppendContinuation",
@@ -955,6 +954,7 @@ class TestFS036ColabNotebooksAndLiveFFmpegStitcher(unittest.TestCase):
                 full_code += "\n" + src
             self.assertIn("ComfyUI-Minimax-H3-Continuation", full_code, f"{name} missing continuation plugin clone")
             cell4_src = "".join(nb["cells"][4]["source"])
+            self.assertNotIn("MiniMaxH3ContextWindows", cell4_src, f"{name} Cell 4 must not require MiniMaxH3ContextWindows")
             for node_cls in required_nodes:
                 self.assertIn(node_cls, cell4_src, f"{name} Cell 4 missing /object_info/ probe for {node_cls}")
 
@@ -969,15 +969,15 @@ class TestFS036ColabNotebooksAndLiveFFmpegStitcher(unittest.TestCase):
             with self.assertRaises(RuntimeError, msg=f"{name} must fail < 21 GiB"):
                 resolver("auto", 16.0, {"int8_convrot_ok": True, "w6a8_ok": True})
 
-            # 24 GiB L4 -> w6a8 + int8_convrot VAE (or fp16 if int8_ok=False); fallback fp8_scaled if w6a8_ok=False
+            # 24 GiB L4 -> w6a8 + int8_convrot VAE (or fp16 if int8_ok=False); fallback fp8_scaled if w6a8_ok=False; Context Windows OFF (FS-038 §2.1)
             r24 = resolver("auto", 24.0, {"int8_convrot_ok": True, "w6a8_ok": True})
-            self.assertEqual((r24["precision"], r24["video_vae_file"], r24["context_windows_for_long"]), ("w6a8", int8_vae, True))
+            self.assertEqual((r24["precision"], r24["video_vae_file"], r24["context_windows_for_long"]), ("w6a8", int8_vae, False))
             r24_fb = resolver("auto", 24.0, {"int8_convrot_ok": True, "w6a8_ok": False})
             self.assertEqual((r24_fb["precision"], r24_fb["video_vae_file"]), ("fp8_scaled", fp16_vae))
 
-            # 40 GiB A100 -> int8_convrot; fallback fp8_scaled (NEVER bf16!)
+            # 40 GiB A100 -> int8_convrot; fallback fp8_scaled (NEVER bf16!); Context Windows OFF (FS-038 §2.1)
             r40 = resolver("auto", 40.0, {"int8_convrot_ok": True, "w6a8_ok": True})
-            self.assertEqual((r40["precision"], r40["video_vae_file"], r40["context_windows_for_long"]), ("int8_convrot", int8_vae, True))
+            self.assertEqual((r40["precision"], r40["video_vae_file"], r40["context_windows_for_long"]), ("int8_convrot", int8_vae, False))
             r40_fb = resolver("auto", 40.0, {"int8_convrot_ok": False, "w6a8_ok": True})
             self.assertEqual((r40_fb["precision"], r40_fb["video_vae_file"]), ("fp8_scaled", fp16_vae))
             self.assertNotEqual(r40_fb["precision"], "bf16")
@@ -1053,12 +1053,13 @@ class TestFS036ColabNotebooksAndLiveFFmpegStitcher(unittest.TestCase):
                 extra_globals=extra,
             )
 
-            # 1. Context Windows predicate
+            # 1. Context Windows predicate (FS-038 §2.1: unconditionally OFF for <= 362f across all GPU tiers)
             should_cw = ns["should_enable_context_windows"]
             self.assertFalse(should_cw(124, 40.0))
             self.assertFalse(should_cw(141, 24.0))
-            self.assertTrue(should_cw(243, 40.0))
-            self.assertTrue(should_cw(362, 24.0))
+            self.assertFalse(should_cw(243, 40.0))
+            self.assertFalse(should_cw(260, 40.0))
+            self.assertFalse(should_cw(362, 24.0))
             self.assertFalse(should_cw(362, 80.0))
 
             # 2. Host-RAM pre-flight gate (using real partition_episode_render_segments output)
@@ -1092,8 +1093,8 @@ class TestFS036ColabNotebooksAndLiveFFmpegStitcher(unittest.TestCase):
             )
             self.assertEqual(guides_chained, [(1, 22 + round(7.0 * 24)), (2, -1)])
 
-            # 4. Native 3-clip chained segment graph topology on 40 GiB (Context Windows ON) and 80 GiB (OFF)
-            for vram_gb in (40.0, 80.0):
+            # 4. Native 3-clip chained segment graph topology on 24 / 40 / 80 GiB (Context Windows OFF + shared chain root seed)
+            for vram_gb in (24.0, 40.0, 80.0):
                 kwargs: Dict[str, Any] = {"segment_clips": [clip1, clip2, clip3], "width": 768, "height": 1344, "vram_gb": vram_gb}
                 if name == "engine":
                     kwargs.update(steps=30, realism_strength=1.0, video_crf=18.0, segment_label="chain_01_to_03", use_realism_lora=False)
@@ -1136,13 +1137,14 @@ class TestFS036ColabNotebooksAndLiveFFmpegStitcher(unittest.TestCase):
                 guider_cond_sources = {nd["inputs"]["conditioning"][0] for _, nd in by_type["BasicGuider"]}
                 self.assertTrue(tail_ids.issubset(guider_cond_sources))
 
-                # Context Windows ON iff vram_gb < 70
+                # FS-038 §2.1: Context Windows unconditionally OFF across all GPU tiers (24 / 40 / 80 GiB)
                 cw_nodes = by_type.get("MiniMaxH3ContextWindows", [])
-                if vram_gb < 70.0:
-                    self.assertEqual(len(cw_nodes), 1)
-                    self.assertIs(cw_nodes[0][1]["inputs"]["split_conds_to_windows"], False)
-                else:
-                    self.assertEqual(len(cw_nodes), 0)
+                self.assertEqual(len(cw_nodes), 0, f"{name} ({vram_gb} GiB) must emit 0 MiniMaxH3ContextWindows nodes")
+
+                # FS-038 §2.2 #3: All continuation passes in a chained segment share C_start's exact seed
+                noise_nodes = by_type.get("RandomNoise", [])
+                self.assertEqual(len(noise_nodes), 3)
+                self.assertEqual([nd["inputs"]["noise_seed"] for _, nd in noise_nodes], [101, 101, 101])
 
             # 5. ensure_realism_trigger_in_prompt dynamic bracket preservation
             if name != "turbo8":
