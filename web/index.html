@@ -25,6 +25,7 @@
   <link rel="stylesheet" href="./css/feed.css" />
   <link rel="stylesheet" href="./css/create.css" />
   <link rel="stylesheet" href="./css/channels.css" />
+  <link rel="stylesheet" href="./css/profile.css" />
 </head>
 <body>
   <div class="theater-root">
@@ -112,9 +113,47 @@
             <div class="feed-stage" id="channel-feed-stage"></div>
           </div>
         </section>
+
+        <!-- FOURTH TAB: Profile, Accounts & Public Creator Profiles (?u=<handle>) -->
+        <section
+          class="deck-view"
+          id="view-profile"
+          data-view="profile"
+          aria-label="User Profile and Account"
+          hidden
+        >
+          <!-- Auth Deck / Signed-In Dashboard / Public Creator Profile -->
+          <div id="profile-main-panel" class="deck-view">
+            <header class="profile-lintel">
+              <div class="profile-lintel-plate">
+                <span class="profile-lintel-dot" aria-hidden="true"></span>
+                <span class="profile-lintel-title" id="profile-lintel-title">CREATOR DECK // PROFILE</span>
+              </div>
+            </header>
+            <div class="temple-body-frame">
+              <div class="column-rail left" aria-hidden="true"></div>
+              <div class="temple-scroll-well" id="profile-view-root"></div>
+              <div class="column-rail right" aria-hidden="true"></div>
+            </div>
+          </div>
+
+          <!-- Dedicated Creator Profile Vertical Feed Mode -->
+          <div id="profile-feed-panel" class="deck-view" hidden>
+            <button
+              type="button"
+              class="back-channels-btn"
+              id="btn-back-profile"
+              aria-label="Back to Profile"
+            >
+              <span class="back-channels-dot" aria-hidden="true"></span>
+              <span>BACK TO PROFILE</span>
+            </button>
+            <div class="feed-stage" id="profile-feed-stage"></div>
+          </div>
+        </section>
       </div>
 
-      <!-- Persistent 3-Tab Sculpted Hardware Bottom Dock -->
+      <!-- Persistent 4-Tab Sculpted Hardware Bottom Dock -->
       <nav class="hw-dock" aria-label="Primary Navigation">
         <button
           type="button"
@@ -142,6 +181,16 @@
           aria-pressed="false"
         >
           CHANNELS
+        </button>
+        <button
+          type="button"
+          class="dock-btn"
+          id="dock-btn-profile"
+          data-tab="profile"
+          aria-pressed="false"
+        >
+          <span class="dock-auth-dot" aria-hidden="true"></span>
+          <span>PROFILE</span>
         </button>
       </nav>
     </main>

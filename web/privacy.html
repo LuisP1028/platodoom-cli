@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#070d10" />
+  <meta name="description" content="PLATODOOM WORLD Privacy Policy — zero-email native accounts, optional Google Sign-In, host-only HttpOnly cookies, and public creator profiles." />
+  <title>Privacy Policy — PLATODOOM WORLD</title>
+  <link rel="icon" type="image/png" href="./assets/platodoom_logo.png" />
+  <link rel="stylesheet" href="./css/tokens.css" />
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100dvh;
+      background: radial-gradient(circle at 50% 15%, var(--pd-mist-dark) 0%, var(--pd-abyss) 78%);
+      color: #dbe8eb;
+      font-family: var(--font-ui);
+      padding: 24px 16px 48px;
+      line-height: 1.55;
+    }
+    .privacy-card {
+      max-width: 640px;
+      margin: 0 auto;
+      padding: 22px 20px;
+      border-radius: 14px;
+      background: linear-gradient(180deg, rgba(24, 36, 40, 0.96) 0%, rgba(10, 16, 19, 0.98) 100%);
+      border: 1.5px solid rgba(155, 168, 162, 0.36);
+      box-shadow: 0 18px 46px rgba(0, 0, 0, 0.84);
+    }
+    .privacy-brand {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid rgba(123, 216, 230, 0.24);
+    }
+    .privacy-brand img { width: 128px; height: auto; }
+    .privacy-back {
+      display: inline-flex;
+      align-items: center;
+      padding: 6px 12px;
+      border-radius: 8px;
+      background: rgba(123, 216, 230, 0.14);
+      border: 1px solid rgba(123, 216, 230, 0.45);
+      color: var(--pd-cyan-hot);
+      text-decoration: none;
+      font-family: var(--font-lcd);
+      font-size: 11px;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-family: var(--font-arch);
+      font-size: 20px;
+      letter-spacing: 0.08em;
+      color: #edf7f9;
+      text-transform: uppercase;
+    }
+    h2 {
+      margin: 18px 0 6px;
+      font-family: var(--font-lcd);
+      font-size: 13px;
+      letter-spacing: 0.06em;
+      color: var(--pd-cyan);
+      text-transform: uppercase;
+    }
+    p, li { font-size: 13.5px; color: #c7dade; margin: 0 0 8px; }
+    ul { padding-left: 20px; margin: 0 0 10px; }
+    code {
+      font-family: var(--font-lcd);
+      font-size: 12px;
+      color: var(--pd-cyan-hot);
+    }
+  </style>
+</head>
+<body>
+  <main class="privacy-card">
+    <div class="privacy-brand">
+      <img src="./assets/platodoom_logo.png" alt="PLATODOOM WORLD" width="944" height="355" />
+      <a class="privacy-back" href="./">Back to Deck</a>
+    </div>
+    <h1>Privacy Policy</h1>
+    <p>PLATODOOM WORLD is designed with strict data minimization. Public video browsing requires no account and sets no tracking cookies.</p>
+
+    <h2>1. Native Username Accounts (No Email Required)</h2>
+    <p>Creating a native account collects only your chosen <code>@username</code>, a salted password hash (<code>scrypt</code>), and any optional profile fields you enter (display name, bio, avatar). No email address or phone number is collected.</p>
+
+    <h2>2. Optional Sign In with Google</h2>
+    <p>If you choose <strong>Continue with Google</strong>, Google sends a signed ID token (<code>openid</code>, <code>email</code>, <code>profile</code>) to <code>api.platodoom.com</code> strictly to authenticate your account. We link your account by Google's immutable subject identifier (<code>sub</code>) and never publish your email address, Google ID, or authentication metadata.</p>
+
+    <h2>3. Session Cookies &amp; Rate Limiting</h2>
+    <ul>
+      <li>Signed-in sessions use a single host-only, <code>HttpOnly; SameSite=Lax</code> cookie (<code>pd_session</code>) scoped to <code>api.platodoom.com/api/web/</code>. Zero session tokens are stored in browser JavaScript storage.</li>
+      <li>Transient client IP keys are stored strictly on the private backend server to enforce fair guest and account render quotas.</li>
+    </ul>
+
+    <h2>4. Public Creator Profiles &amp; Private Storage Separation</h2>
+    <p>Only your public creator fields (<code>@username</code>, display name, bio, sanitized WebP avatar with EXIF/GPS metadata stripped, and published videos) are visible on <code>?u=&lt;handle&gt;</code>. Account credentials, session hashes, and rate-limit records remain exclusively on the private API server and are never uploaded to public cloud storage.</p>
+  </main>
+</body>
+</html>

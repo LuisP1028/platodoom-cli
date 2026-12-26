@@ -158,13 +158,15 @@ export function probeVideoFileDuration(file, timeoutMs = 2500) {
 }
 
 export class CreateDeckController {
-  constructor(rootEl, { apiClient, config, store, onToast, onWatchVideo }) {
+  constructor(rootEl, { apiClient, config, store, onToast, onWatchVideo, onOpenProfile, onAuthRefresh }) {
     this.rootEl = rootEl;
     this.apiClient = apiClient;
     this.config = config;
     this.store = store;
     this.onToast = onToast || (() => {});
     this.onWatchVideo = onWatchVideo || (() => {});
+    this.onOpenProfile = onOpenProfile || (() => {});
+    this.onAuthRefresh = onAuthRefresh || (() => Promise.resolve());
 
     this.mode = 'scene'; // 'scene' | 'swap'
     this.aspectRatio = '9:16';
@@ -226,6 +228,8 @@ export class CreateDeckController {
     this.uploadingVideo = false;
     this.submitting = false;
     this.inlineAlert = '';
+    this.inlineAlertAction = null;
+    this.orthoErrorAction = null;
     this.capWarnFlash = false;
 
     this.activeJob = null;
@@ -236,6 +240,15 @@ export class CreateDeckController {
     this.auditionPlayingPath = null;
 
     this.fileInputs = this._createHiddenInputs();
+    this._unsubscribe = this.store.subscribe((state, prev) => {
+      if (
+        state.auth !== prev.auth ||
+        state.quota !== prev.quota ||
+        state.backendHealth !== prev.backendHealth
+      ) {
+        this._patchAccountUi();
+      }
+    });
   }
 
   _createHiddenInputs() {
@@ -265,13 +278,118 @@ export class CreateDeckController {
   }
 
   async open() {
+    const wasOnline = this._isOnline();
     this.render();
-    const health = await this.apiClient.checkHealth();
+    const [health] = await Promise.all([
+      this.apiClient.checkHealth(),
+      Promise.resolve(this.onAuthRefresh()).catch(() => {}),
+    ]);
     this.store.setState({ backendHealth: health });
     if (health.online) {
-      await this._loadChannelsAndLibrary();
+      if (!this.libraryLoaded || !wasOnline) {
+        await this._loadChannelsAndLibrary();
+      } else {
+        this._patchAccountUi();
+      }
     } else {
       this.render();
+    }
+  }
+
+  _renderAccountBannerHtml() {
+    const state = this.store.getState();
+    const auth = state.auth || {};
+    const quota = state.quota || null;
+    const health = state.backendHealth || {};
+
+    if (auth.authenticated && auth.user) {
+      const handle = auth.user.username || auth.user.username_lower || 'creator';
+      const quotaSegment = quota
+        ? ` · ${quota.remaining}/${quota.limit} RENDERS LEFT TODAY`
+        : '';
+      const activeCount = Number(quota?.active_jobs || 0);
+      const maxActive = Number(quota?.max_active_jobs || 2);
+      return `
+        <div class="create-account-banner is-authenticated" id="create-account-banner" role="status">
+          <span class="create-account-led" aria-hidden="true"></span>
+          <span class="create-account-text">POSTING AS @${escapeHtml(handle)}${escapeHtml(quotaSegment)}</span>
+          ${
+            activeCount > 0
+              ? `<button type="button" class="create-banner-cta" data-action="open-profile-jobs">${activeCount}/${maxActive} ACTIVE</button>`
+              : ''
+          }
+        </div>
+      `;
+    }
+
+    const limit = Number(quota?.limit ?? health.anon_render_limit ?? 1);
+    const remaining = Number(quota?.remaining ?? limit);
+    const guestText =
+      remaining <= 0
+        ? `GUEST LIMIT REACHED (0/${limit}) · SIGN IN FOR @HANDLE CREDIT & HIGHER LIMITS`
+        : `GUEST MODE: ${remaining}/${limit} FREE RENDER${limit === 1 ? '' : 'S'} AVAILABLE · SIGN IN FOR @HANDLE CREDIT & HIGHER LIMITS`;
+
+    return `
+      <div class="create-account-banner is-guest${remaining <= 0 ? ' is-depleted' : ''}" id="create-account-banner" role="status">
+        <span class="create-account-led" aria-hidden="true"></span>
+        <span class="create-account-text">${escapeHtml(guestText)}</span>
+        <button type="button" class="create-banner-cta" data-action="open-auth">SIGN IN</button>
+      </div>
+    `;
+  }
+
+  _renderAttributionBadgeHtml() {
+    const auth = this.store.getState().auth || {};
+    if (auth.authenticated && auth.user) {
+      const handle = auth.user.username || auth.user.username_lower || 'creator';
+      return `
+        <div class="create-attribution-badge is-verified" id="create-attribution-badge">
+          <span>CREDIT: @${escapeHtml(handle)} (VERIFIED)</span>
+        </div>
+      `;
+    }
+    return `
+      <div class="create-attribution-badge is-anonymous" id="create-attribution-badge">
+        <span>CREDIT: ANONYMOUS</span>
+        <button type="button" class="create-attr-link" data-action="open-auth">SIGN IN FOR @HANDLE</button>
+      </div>
+    `;
+  }
+
+  _patchAccountUi() {
+    if (!this.rootEl || this.activeJob) return;
+    const banner = this.rootEl.querySelector('#create-account-banner');
+    if (banner) {
+      const tmp = document.createElement('div');
+      tmp.innerHTML = this._renderAccountBannerHtml().trim();
+      const freshBanner = tmp.firstElementChild;
+      if (freshBanner) {
+        banner.replaceWith(freshBanner);
+        freshBanner.querySelector('[data-action="open-auth"]')?.addEventListener('click', () => {
+          this.onOpenProfile({ fromCreate: true });
+        });
+        freshBanner.querySelector('[data-action="open-profile-jobs"]')?.addEventListener('click', () => {
+          this.onOpenProfile({ fromCreate: false, focusSection: 'jobs' });
+        });
+      }
+    }
+    const badge = this.rootEl.querySelector('#create-attribution-badge');
+    if (badge) {
+      const tmp = document.createElement('div');
+      tmp.innerHTML = this._renderAttributionBadgeHtml().trim();
+      const freshBadge = tmp.firstElementChild;
+      if (freshBadge) {
+        badge.replaceWith(freshBadge);
+        freshBadge.querySelector('[data-action="open-auth"]')?.addEventListener('click', () => {
+          this.onOpenProfile({ fromCreate: true });
+        });
+      }
+    }
+    if (this.store.getState().auth?.authenticated && this.inlineAlertAction?.action === 'open-auth') {
+      this.inlineAlert = '';
+      this.inlineAlertAction = null;
+      const alertBox = this.rootEl.querySelector('#create-inline-alert');
+      if (alertBox) alertBox.remove();
     }
   }
 
@@ -644,6 +762,7 @@ export class CreateDeckController {
         errorMessage: '',
       };
       this.onToast('ORTHO READY — APPROVE OR RETRY');
+      this.orthoErrorAction = null;
     } catch (err) {
       this.ortho = {
         status: 'error',
@@ -653,6 +772,10 @@ export class CreateDeckController {
         latencyMs: 0,
         errorMessage: err?.message || 'Gemini ortho failed — try a clearer frontal photo.',
       };
+      this.orthoErrorAction =
+        err?.status === 429 && !this.store.getState().auth?.authenticated
+          ? { action: 'open-auth', label: 'SIGN IN FOR HIGHER LIMITS' }
+          : null;
       this.onToast('ORTHO REJECTED — TRY ANOTHER PHOTO', true);
     }
     this.render();
@@ -799,6 +922,52 @@ export class CreateDeckController {
     );
   }
 
+  _handleSubmitError(err, fallbackMsg) {
+    this.inlineAlert = err?.message || fallbackMsg;
+    this.inlineAlertAction = null;
+
+    if (err?.code === 'ANONYMOUS_QUOTA_EXCEEDED') {
+      const curQuota = this.store.getState().quota || {
+        scope: 'anonymous',
+        remaining: 0,
+        limit: this.store.getState().backendHealth?.anon_render_limit ?? 1,
+        window_sec: this.store.getState().backendHealth?.anon_render_window_sec ?? 86400,
+        active_jobs: 0,
+        max_active_jobs: 1,
+      };
+      this.store.setState({ quota: { ...curQuota, remaining: 0 } });
+      this.inlineAlertAction = {
+        action: 'open-auth',
+        label: 'SIGN UP / CONTINUE WITH GOOGLE',
+      };
+      Promise.resolve(this.onAuthRefresh()).catch(() => {});
+    } else if (err?.code === 'USER_ACTIVE_JOB_LIMIT') {
+      this.inlineAlertAction = {
+        action: 'open-profile-jobs',
+        label: 'VIEW ACTIVE RENDERS',
+      };
+      Promise.resolve(this.onAuthRefresh()).catch(() => {});
+    } else if (err?.code === 'USER_QUOTA_EXCEEDED' || err?.status === 429) {
+      Promise.resolve(this.onAuthRefresh()).catch(() => {});
+    }
+    this.onToast(this.inlineAlert, true);
+  }
+
+  _syncQuotaAfterSubmit(res) {
+    if (res && typeof res.quota_remaining === 'number') {
+      const curQuota = this.store.getState().quota;
+      if (curQuota) {
+        this.store.setState({
+          quota: {
+            ...curQuota,
+            remaining: res.quota_remaining,
+          },
+        });
+      }
+    }
+    Promise.resolve(this.onAuthRefresh()).catch(() => {});
+  }
+
   async _handleSubmit() {
     if (!this._isOnline()) {
       this.onToast('CREATION SERVER OFFLINE', true);
@@ -812,6 +981,7 @@ export class CreateDeckController {
       }
       this.submitting = true;
       this.inlineAlert = '';
+      this.inlineAlertAction = null;
       this.render();
       try {
         this._reconcileRenderProfileForStyle();
@@ -826,14 +996,14 @@ export class CreateDeckController {
           render_profile: this.sceneDraft.renderProfile,
           dialogue_mode: this._effectiveDialogueMode(),
           num_frames: this.sceneDraft.numFrames,
-          creator: this.sceneDraft.creator,
+          creator: '',
           title: this.sceneDraft.title,
           description: this.sceneDraft.description,
         });
+        this._syncQuotaAfterSubmit(res);
         this._enterJobTelemetry(res);
       } catch (err) {
-        this.inlineAlert = err?.message || 'Submission failed.';
-        this.onToast(this.inlineAlert, true);
+        this._handleSubmitError(err, 'Submission failed.');
       } finally {
         this.submitting = false;
         this.render();
@@ -859,6 +1029,7 @@ export class CreateDeckController {
 
     this.submitting = true;
     this.inlineAlert = '';
+    this.inlineAlertAction = null;
     this.render();
     try {
       const res = await this.apiClient.submitCharacterSwap({
@@ -866,14 +1037,14 @@ export class CreateDeckController {
         source_video: this.swapDraft.sourceVideo,
         target_description: this.swapDraft.targetDescription.trim(),
         render_profile: this.swapDraft.renderProfile,
-        creator: this.swapDraft.creator,
+        creator: '',
         title: this.swapDraft.title,
         description: this.swapDraft.description,
       });
+      this._syncQuotaAfterSubmit(res);
       this._enterJobTelemetry(res);
     } catch (err) {
-      this.inlineAlert = err?.message || 'Character swap submission failed.';
-      this.onToast(this.inlineAlert, true);
+      this._handleSubmitError(err, 'Character swap submission failed.');
     } finally {
       this.submitting = false;
       this.render();
@@ -1094,6 +1265,8 @@ export class CreateDeckController {
       }
 
       <div class="console-plate">
+        ${this._renderAccountBannerHtml()}
+
         <!-- Top Hardware Controls: Mode Rockers + Aspect Rocker -->
         <div class="create-top-controls">
           <div class="mode-rocker-stack" role="group" aria-label="Creation mode">
@@ -1215,11 +1388,24 @@ export class CreateDeckController {
 
         ${this.mode === 'swap' && this.swapDraft.sourceVideo ? this._renderSwapVideoPreviewBarHtml() : ''}
 
-        ${this.inlineAlert ? `<div class="create-inline-alert" role="alert">${escapeHtml(this.inlineAlert)}</div>` : ''}
+        ${
+          this.inlineAlert
+            ? `
+          <div class="create-inline-alert" id="create-inline-alert" role="alert">
+            <span>${escapeHtml(this.inlineAlert)}</span>
+            ${
+              this.inlineAlertAction
+                ? `<button type="button" class="hw-pill-btn is-cyan create-alert-cta" data-action="${escapeHtml(this.inlineAlertAction.action)}">${escapeHtml(this.inlineAlertAction.label)}</button>`
+                : ''
+            }
+          </div>
+        `
+            : ''
+        }
 
-        <!-- Optional Human Video Metadata (Title, Creator, Description) -->
+        <!-- Optional Human Video Metadata (Title, Verified/Anonymous Attribution, Description) -->
         <div class="create-meta-box" aria-label="Optional video metadata">
-          <div class="create-meta-row">
+          <div class="create-meta-row create-meta-row-single">
             <input
               type="text"
               id="create-title-input"
@@ -1230,17 +1416,8 @@ export class CreateDeckController {
               value="${escapeHtml(activeDraft.title || '')}"
               ${online ? '' : 'disabled'}
             />
-            <input
-              type="text"
-              id="create-creator-input"
-              class="create-meta-input"
-              maxlength="80"
-              placeholder="Creator (optional — Anonymous)"
-              aria-label="Creator name (optional)"
-              value="${escapeHtml(activeDraft.creator || '')}"
-              ${online ? '' : 'disabled'}
-            />
           </div>
+          ${this._renderAttributionBadgeHtml()}
           <textarea
             id="create-description-input"
             class="create-meta-textarea"
@@ -1298,6 +1475,11 @@ export class CreateDeckController {
       return `
         <div class="crt-error-box">
           <div class="crt-error-msg">${escapeHtml(this.ortho.errorMessage)}</div>
+          ${
+            this.orthoErrorAction
+              ? `<button type="button" class="hw-pill-btn is-cyan" data-action="${escapeHtml(this.orthoErrorAction.action)}" style="height:28px;padding:0 12px;">${escapeHtml(this.orthoErrorAction.label)}</button>`
+              : ''
+          }
           <button type="button" class="hw-pill-btn is-cyan" data-action="trigger-selfie" style="height:28px;padding:0 12px;" ${online ? '' : 'disabled'}>
             TRY ANOTHER PHOTO
           </button>
@@ -2163,8 +2345,19 @@ export class CreateDeckController {
       });
     };
     bindMetaField('#create-title-input', 'title');
-    bindMetaField('#create-creator-input', 'creator');
     bindMetaField('#create-description-input', 'description');
+
+    this.rootEl.querySelectorAll('[data-action="open-auth"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.onOpenProfile({ fromCreate: true });
+      });
+    });
+
+    this.rootEl.querySelectorAll('[data-action="open-profile-jobs"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.onOpenProfile({ fromCreate: false, focusSection: 'jobs' });
+      });
+    });
 
     q('[data-action="toggle-swap-vid-play"]')?.addEventListener('click', (ev) => {
       const vidEl = q('#swap-inline-preview-vid');

@@ -13,14 +13,14 @@
     </linearGradient>
   </defs>
 
-  <!-- Sculpted asymmetrical Y2K Headspace silhouette -->
-  <path d="M0 32 C22 14 54 14 88 22 C116 28 134 24 156 13 C176 3 244 3 264 13 C286 24 304 28 332 22 C366 14 398 14 420 32 L420 92 L0 92 Z" fill="url(#dockMetal)"/>
+  <!-- Sculpted broad 4-tab Y2K Headspace silhouette -->
+  <path d="M0 31 C18 15 48 14 84 18 C108 11 130 6 210 6 C290 6 312 11 336 18 C372 14 402 15 420 31 L420 92 L0 92 Z" fill="url(#dockMetal)"/>
   <!-- Outer metallic rim stroke -->
-  <path d="M1 32.5 C22 14.5 54 14.5 88 22.5 C116 28.5 134 24.5 156 13.5 C176 3.5 244 3.5 264 13.5 C286 24.5 304 28.5 332 22.5 C366 14.5 398 14.5 419 32.5" stroke="url(#dockBevel)" stroke-width="2"/>
+  <path d="M1 31.5 C18 15.5 48 14.5 84 18.5 C108 11.5 130 6.5 210 6.5 C290 6.5 312 11.5 336 18.5 C372 14.5 402 15.5 419 31.5" stroke="url(#dockBevel)" stroke-width="2"/>
 
   <!-- Recessed inner chassis seam -->
-  <path d="M8 38 C28 24 56 23 90 30 C118 36 136 32 160 22 C178 14 242 14 260 22 C284 32 302 36 330 30 C364 23 392 24 412 38 L412 86 L8 86 Z" stroke="#141A1D" stroke-width="1.6" stroke-opacity="0.85"/>
-  <path d="M9 39.2 C28 25.2 56 24.2 90 31.2 C118 37.2 136 33.2 160 23.2 C178 15.2 242 15.2 260 23.2 C284 33.2 302 37.2 330 31.2 C364 24.2 392 25.2 411 39.2" stroke="#9DB0B5" stroke-width="0.9" stroke-opacity="0.35"/>
+  <path d="M8 37 C24 23 52 22 86 25 C110 18 134 14 210 14 C286 14 310 18 334 25 C368 22 396 23 412 37 L412 86 L8 86 Z" stroke="#141A1D" stroke-width="1.6" stroke-opacity="0.85"/>
+  <path d="M9 38.2 C24 24.2 52 23.2 86 26.2 C110 19.2 134 15.2 210 15.2 C286 15.2 310 19.2 334 26.2 C368 23.2 396 24.2 411 38.2" stroke="#9DB0B5" stroke-width="0.9" stroke-opacity="0.35"/>
 
   <!-- Left & right vertical hardware louver ribs -->
   <g fill="#12181B" stroke="#758489" stroke-opacity="0.25" stroke-width="0.7">
@@ -38,8 +38,8 @@
   <g>
     <circle cx="15" cy="40" r="3" fill="#232C30" stroke="#99AAB0" stroke-opacity="0.45" stroke-width="0.8"/>
     <circle cx="405" cy="40" r="3" fill="#232C30" stroke="#99AAB0" stroke-opacity="0.45" stroke-width="0.8"/>
-    <circle cx="144" cy="28" r="2.3" fill="#20282C" stroke="#8EA0A6" stroke-opacity="0.4" stroke-width="0.7"/>
-    <circle cx="276" cy="28" r="2.3" fill="#20282C" stroke="#8EA0A6" stroke-opacity="0.4" stroke-width="0.7"/>
+    <circle cx="96" cy="24" r="2.2" fill="#20282C" stroke="#8EA0A6" stroke-opacity="0.4" stroke-width="0.7"/>
+    <circle cx="324" cy="24" r="2.2" fill="#20282C" stroke="#8EA0A6" stroke-opacity="0.4" stroke-width="0.7"/>
   </g>
 
   <!-- Subtle crimson graffiti tag on bottom-right pewter bevel -->
