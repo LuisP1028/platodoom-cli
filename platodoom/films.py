@@ -8953,9 +8953,17 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     return String(raw || "").trim().replace(/\\s+/g, " ");
   }}
 
+  function sanitizeStylePromptJS(raw) {{
+    return String(raw || "")
+      .replace(/\\[\\s*cite\\s*:[^\\]]*\\]/gi, "")
+      .replace(/\\s+([.,;:!?])/g, "$1")
+      .trim()
+      .replace(/\\s+/g, " ");
+  }}
+
   function computeStyleSignatureJS(preset, isStylized, prompt) {{
     if (preset === "style_ref" && isStylized) return "style_ref|1|style_ref";
-    const p = isStylized ? cleanStyleWsJS(prompt).toLowerCase() : "";
+    const p = isStylized ? sanitizeStylePromptJS(prompt).toLowerCase() : "";
     return `${{preset}}|${{isStylized ? 1 : 0}}|${{p}}`;
   }}
 
@@ -8976,7 +8984,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
   function getEpisodeVisualStyleInputJS() {{
     const preset = String(kcState.visualStylePreset || "photorealistic").trim().toLowerCase();
-    const prompt = cleanStyleWsJS(kcState.visualStylePrompt || "");
+    const prompt = sanitizeStylePromptJS(kcState.visualStylePrompt || "");
     if (preset === "photorealistic" && !prompt) {{
       if (kcState.channelDefaultVisualStyle && kcState.channelDefaultVisualStyle.is_stylized && !kcState.visualStyleTouched) {{
         return null;
@@ -9091,7 +9099,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
   function getActiveEpisodeVisualStyleJS() {{
     const preset = String(kcState.visualStylePreset || "photorealistic").trim().toLowerCase();
-    const prompt = cleanStyleWsJS(kcState.visualStylePrompt || "");
+    const prompt = sanitizeStylePromptJS(kcState.visualStylePrompt || "");
     if (preset === "low_poly_ps2" || preset === "claymation") {{
       const pdef = KC_VISUAL_STYLE_PRESETS[preset];
       const effPrompt = prompt || pdef.prompt;
@@ -9160,21 +9168,26 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const styleLabel = cleanStyleWsJS(r.style_label || "");
     const rawProv = String(r.provenance || (r.already_stylized ? "stylized" : "raw_photo")).toLowerCase() === "stylized" ? "stylized" : "raw_photo";
     const overrideRaw = r.provenance_override || (kcState.castProvenanceOverrides && r.id ? kcState.castProvenanceOverrides[r.id] : null);
-    const override = overrideRaw ? String(overrideRaw).toLowerCase() : null;
+    let override = overrideRaw ? String(overrideRaw).toLowerCase() : null;
+    if (!override && typeof r.keep_as_is === "boolean") {{
+      override = r.keep_as_is ? "stylized" : "raw_photo";
+    }}
     if (!vs || !vs.is_stylized) {{
-      return {{ effective_provenance: rawProv, keep_as_is: false, auto_matched: false, style_label: styleLabel, mismatched: false }};
+      return {{ effective_provenance: rawProv, raw_provenance: rawProv, provenance_override: null, keep_as_is: false, auto_matched: false, style_label: styleLabel, mismatched: false }};
     }}
-    if (override === "stylized" || override === "keep_as_is") {{
-      return {{ effective_provenance: "stylized", keep_as_is: true, auto_matched: false, style_label: styleLabel, mismatched: false }};
+    if (override === "stylized" || override === "already_stylized" || override === "keep_as_is") {{
+      return {{ effective_provenance: "stylized", raw_provenance: rawProv, provenance_override: "stylized", keep_as_is: true, auto_matched: false, style_label: styleLabel, mismatched: false }};
     }}
-    if (override === "raw_photo" || override === "restyle") {{
-      return {{ effective_provenance: "raw_photo", keep_as_is: false, auto_matched: false, style_label: styleLabel, mismatched: false }};
+    if (override === "raw_photo" || override === "restyle" || override === "raw") {{
+      return {{ effective_provenance: "raw_photo", raw_provenance: rawProv, provenance_override: "raw_photo", keep_as_is: false, auto_matched: false, style_label: styleLabel, mismatched: false }};
     }}
     if (rawProv === "stylized" && styleLabel && styleLabelMatchesVisualStyleJS(styleLabel, vs)) {{
-      return {{ effective_provenance: "stylized", keep_as_is: true, auto_matched: true, style_label: styleLabel, mismatched: false }};
+      return {{ effective_provenance: "stylized", raw_provenance: rawProv, provenance_override: null, keep_as_is: true, auto_matched: true, style_label: styleLabel, mismatched: false }};
     }}
     return {{
       effective_provenance: "raw_photo",
+      raw_provenance: rawProv,
+      provenance_override: null,
       keep_as_is: false,
       auto_matched: false,
       style_label: styleLabel,
@@ -9239,12 +9252,19 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     else if (kind === "set") autoMarker = "partially_preserved";
     const isManual = mode !== "auto";
     const lockedMarker = isManual ? mode : autoMarker;
+    const underlyingIsRaw = prov.raw_provenance !== "stylized";
+    const keepAsIsOverride = prov.provenance_override === "stylized" || prov.provenance_override === "keep_as_is" || (r.keep_as_is === true && underlyingIsRaw);
     let physicsAdvisory = "";
-    if (isManual && lockedMarker === "fully_preserved" && !isPinnedKf) {{
+    let advisoryCode = null;
+    if (!isPinnedKf) {{
       if (kind === "style") {{
-        physicsAdvisory = "Physics advisory: forcing fully_preserved on a Style Reference encourages MiniMax-H3 to copy its literal cast and layout, not just its rendering style. Consider Auto (attribute_transfer).";
-      }} else if (isStylized && prov.effective_provenance !== "stylized") {{
-        physicsAdvisory = "Physics advisory: forcing fully_preserved on a raw photo during a stylized run injects real skin and photographic lighting latents via H3-VisualVAE. Consider Auto (partially_preserved) or mark the upload as stylized.";
+        if (isManual && lockedMarker === "fully_preserved") {{
+          advisoryCode = "STYLE_REF_FULLY_PRESERVED";
+          physicsAdvisory = "Physics advisory (STYLE_REF_FULLY_PRESERVED): forcing fully_preserved on a Style Reference encourages MiniMax-H3 to copy its literal cast and layout, not just its rendering style. Consider Auto (attribute_transfer).";
+        }}
+      }} else if (isStylized && underlyingIsRaw && (lockedMarker === "fully_preserved" || keepAsIsOverride)) {{
+        advisoryCode = "RAW_PHOTO_FULLY_PRESERVED_STYLIZED";
+        physicsAdvisory = "Physics advisory (RAW_PHOTO_FULLY_PRESERVED_STYLIZED): forcing full pixel/lighting preservation or Keep as-is on a raw photograph (especially studio/ortho portraits on white backdrops) can pull live-action skin, lighting, and white studio backgrounds into the stylized render. Consider Auto (partially_preserved / Restyle).";
       }}
     }}
     return {{
@@ -9256,6 +9276,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       short_label: VISUAL_RETENTION_SHORT_LABELS_JS[lockedMarker] || lockedMarker,
       prov_info: prov,
       is_stylized: isStylized,
+      advisory_code: advisoryCode,
       physics_advisory: physicsAdvisory,
     }};
   }}
@@ -9469,12 +9490,14 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
   function collectPhysicsAdvisoriesJS(refs, effStyle) {{
     const advisories = [];
-    (refs || []).forEach((r, idx) => {{
+    const layout = kcComputeVisualSlotLayout(refs || []);
+    layout.entries.forEach((entry) => {{
+      const r = entry.ref;
       const info = resolveEffectiveVisualRetentionJS(r, effStyle);
       if (info.physics_advisory) {{
-        const slot = r.picture_slot || (idx + 1);
-        const nm = r.drive_name || r.name || r.label || `image #${{slot}}`;
-        advisories.push(`<Subject ${{slot}}> (${{nm}}): ${{info.physics_advisory}}`);
+        const slotTag = entry.subjectSlot !== null ? `<Subject ${{entry.subjectSlot}}>` : `<Picture ${{entry.pictureSlot}}>`;
+        const nm = r.drive_name || r.name || r.label || `image #${{entry.pictureSlot}}`;
+        advisories.push(`${{slotTag}} (${{nm}}): ${{info.physics_advisory}}`);
       }}
     }});
     return advisories;
@@ -9563,6 +9586,14 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
   function kcVisibleDurationForClip(frames, chained) {{
     return kcDurationForFrames(kcVisibleFramesForClip(frames, chained));
+  }}
+
+  function kcWindowDurationForClip(frames, chained) {{
+    if (chained) {{
+      const cont = kcResolveContinuation(frames, true);
+      return kcDurationForFrames(cont ? cont.window_frames : Number(frames || 124));
+    }}
+    return kcDurationForFrames(Number(frames || 124));
   }}
 
   function kcDefaultMiddleSec(frames, chained) {{
@@ -10686,16 +10717,20 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   function reindexKcDraftClips() {{
     if (!kcState.draft || !Array.isArray(kcState.draft.clips)) return;
     let curChainRunFrames = 0;
+    let curChainRootSeed = null;
     kcState.draft.clips.forEach((clip, idx) => {{
       clip.clip_index = idx + 1;
       clip.clip_id = `clip_${{String(idx + 1).padStart(2, "0")}}`;
       const nf = Number(clip.num_frames || 124);
       const wantChain = Boolean(clip.chain_from_previous);
+      const parsedSeed = parseInt(clip.seed, 10);
+      const validSeed = (Number.isFinite(parsedSeed) && parsedSeed > 0) ? parsedSeed : null;
       if (idx === 0 || !wantChain) {{
         clip.chain_from_previous = false;
         clip.continuation = null;
         clip.duration_sec = kcDurationForFrames(nf);
         curChainRunFrames = nf;
+        curChainRootSeed = validSeed;
       }} else {{
         const cont = kcResolveContinuation(nf, true);
         if (curChainRunFrames + cont.extension_frames > KC_MAX_CHAIN_RUN_FRAMES) {{
@@ -10703,11 +10738,13 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           clip.continuation = null;
           clip.duration_sec = kcDurationForFrames(nf);
           curChainRunFrames = nf;
+          curChainRootSeed = validSeed;
         }} else {{
           clip.chain_from_previous = true;
           clip.continuation = cont;
           clip.duration_sec = kcVisibleDurationForClip(nf, true);
           curChainRunFrames += cont.extension_frames;
+          if (curChainRootSeed !== null) clip.seed = curChainRootSeed;
         }}
       }}
     }});
@@ -10761,26 +10798,36 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       const sets = [];
       const styles = [];
       const voices = [];
+      const cloneCleanAsset = (r, idField, idVal) => {{
+        const c = Object.assign({{}}, r);
+        delete c.picture_slot;
+        delete c.frame_role;
+        delete c.keyframe_time_sec;
+        delete c._middleTimeTouched;
+        delete c.selected;
+        if (idField) c[idField] = idVal;
+        return c;
+      }};
       for (const clip of kcState.draft.clips) {{
         for (const r of (clip && Array.isArray(clip.references) ? clip.references : [])) {{
-          const key = r.object_path || r.id || r.name;
+          const key = String(r.object_path || r.id || r.drive_file_id || r.name || "").trim().toLowerCase();
           if (!key) continue;
           const k = String(r.kind || "person").toLowerCase();
           if (k === "person") {{
-            if (!seenSubj.has(key)) {{ seenSubj.add(key); subjects.push(r); }}
+            if (!seenSubj.has(key)) {{ seenSubj.add(key); subjects.push(cloneCleanAsset(r, null, null)); }}
           }} else if (k === "set") {{
-            if (!seenSet.has(key)) {{ seenSet.add(key); sets.push(r); }}
+            if (!seenSet.has(key)) {{ seenSet.add(key); sets.push(cloneCleanAsset(r, "set_id", `set_${{sets.length + 1}}`)); }}
           }} else if (k === "style") {{
-            if (!seenStyle.has(key)) {{ seenStyle.add(key); styles.push(r); }}
+            if (!seenStyle.has(key)) {{ seenStyle.add(key); styles.push(cloneCleanAsset(r, "style_id", `style_${{styles.length + 1}}`)); }}
           }} else {{
-            if (!seenItem.has(key)) {{ seenItem.add(key); items.push(r); }}
+            if (!seenItem.has(key)) {{ seenItem.add(key); items.push(cloneCleanAsset(r, "item_id", `item_${{items.length + 1}}`)); }}
           }}
         }}
         for (const vr of (clip && Array.isArray(clip.voice_references) ? clip.voice_references : [])) {{
-          const vkey = vr.object_path || vr.id || vr.name;
+          const vkey = String(vr.object_path || vr.id || vr.name || "").trim().toLowerCase();
           if (!vkey || seenVoice.has(vkey)) continue;
           seenVoice.add(vkey);
-          voices.push(vr);
+          voices.push(Object.assign({{}}, vr));
         }}
       }}
       kcState.draft.assets.subjects = subjects;
@@ -11350,7 +11397,12 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const castAdvList = collectPhysicsAdvisoriesJS(
       kcState.selectedSubjectIds.map((sid) => {{
         const p = kcState.people.find((x) => x.id === sid);
-        return p ? Object.assign({{}}, p, {{ kind: "person", category: "people", retention_mode: (kcState.refRetentionOverrides && kcState.refRetentionOverrides[sid]) || "auto" }}) : null;
+        return p ? Object.assign({{}}, p, {{
+          kind: "person",
+          category: "people",
+          provenance_override: (kcState.castProvenanceOverrides && kcState.castProvenanceOverrides[sid]) || null,
+          retention_mode: (kcState.refRetentionOverrides && kcState.refRetentionOverrides[sid]) || "auto",
+        }}) : null;
       }}).filter(Boolean),
       getActiveEpisodeVisualStyleJS(),
     );
@@ -11520,7 +11572,12 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const assetAdvList = collectPhysicsAdvisoriesJS(
       (kcState.selectedItemIds || []).map((aid) => {{
         const a = allAssets.find((x) => x.id === aid);
-        return a ? Object.assign({{}}, a, {{ kind: a.kind || "prop", category: "assets", retention_mode: (kcState.refRetentionOverrides && kcState.refRetentionOverrides[aid]) || "auto" }}) : null;
+        return a ? Object.assign({{}}, a, {{
+          kind: a.kind || "prop",
+          category: "assets",
+          provenance_override: (kcState.castProvenanceOverrides && kcState.castProvenanceOverrides[aid]) || null,
+          retention_mode: (kcState.refRetentionOverrides && kcState.refRetentionOverrides[aid]) || "auto",
+        }}) : null;
       }}).filter(Boolean),
       getActiveEpisodeVisualStyleJS(),
     );
@@ -11685,6 +11742,30 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       tile.appendChild(foot);
       grid.appendChild(tile);
     }});
+    let setsAdvEl = $("kcSetsRetentionAdvisory");
+    const setsAdvList = collectPhysicsAdvisoriesJS(
+      (kcState.selectedSetIds || []).map((stid) => {{
+        const st = (kcState.sets || []).find((x) => x.id === stid);
+        return st ? Object.assign({{}}, st, {{
+          kind: "set",
+          category: st.category || "sets",
+          provenance_override: (kcState.castProvenanceOverrides && kcState.castProvenanceOverrides[stid]) || null,
+          retention_mode: (kcState.refRetentionOverrides && kcState.refRetentionOverrides[stid]) || "auto",
+        }}) : null;
+      }}).filter(Boolean),
+      getActiveEpisodeVisualStyleJS(),
+    );
+    if (setsAdvList.length && grid.parentNode) {{
+      if (!setsAdvEl) {{
+        setsAdvEl = document.createElement("div");
+        setsAdvEl.id = "kcSetsRetentionAdvisory";
+        setsAdvEl.className = "retention-advisory-strip";
+        grid.parentNode.insertBefore(setsAdvEl, grid.nextSibling);
+      }}
+      renderAdvisoryStripContentJS(setsAdvEl, setsAdvList);
+    }} else if (setsAdvEl) {{
+      renderAdvisoryStripContentJS(setsAdvEl, []);
+    }}
     updateKcApproveBar();
     renderStyleMismatchBannerJS();
   }}
@@ -13311,11 +13392,20 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       (M >= 1 && /<Audio\\s+\\d+>[^\\n]*\\bpartially_copy\\b/i.test(retText))
     );
 
-    // Validate [Shot N] At MM:SS.mmm sequential monotonic timecodes strictly < visibleDur - 0.50s
+    // Validate [Shot N] At MM:SS.mmm sequential monotonic timecodes on exact sampled-window bounds:
+    // unchained -> [0.50s, visDur - 0.50s]; chained -> [1.42s, windowDur - 0.50s] (FS-038 §2.2 #2)
     const shotTimecodeErrors = [];
     if (sections && sections.detailed_description) {{
       const desc = String(sections.detailed_description);
-      const visDur = kcVisibleDurationForClip(Number((clip && clip.num_frames) || 124), Boolean(clip && clip.chain_from_previous));
+      const isChainedClip = Boolean(clip && clip.chain_from_previous);
+      const clipNumFrames = Number((clip && clip.num_frames) || 124);
+      const clipCont = isChainedClip ? kcResolveContinuation(clipNumFrames, true) : null;
+      const ovFrames = isChainedClip && clipCont ? Number(clipCont.overlap_frames || 22) : 0;
+      const minCutSec = isChainedClip ? Number(((ovFrames / 24.0) + 0.5).toFixed(2)) : 0.5;
+      const axisDur = isChainedClip
+        ? kcWindowDurationForClip(clipNumFrames, true)
+        : kcVisibleDurationForClip(clipNumFrames, false);
+      const maxCutSec = Number((axisDur - 0.5).toFixed(2));
       const shotRe = /\\[Shot\\s+(\\d+)\\]/gi;
       let sm;
       let pos = 0;
@@ -13340,16 +13430,64 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             const tSec = mm * 60 + ss + (mmm / 1000.0);
             if (ss >= 60 || tSec <= 0) {{
               shotTimecodeErrors.push(`[Shot ${{sNum}}] invalid timecode At ${{tm[1]}}:${{tm[2]}}.${{tm[3]}}`);
+            }} else if (tSec < (minCutSec - 1e-6)) {{
+              shotTimecodeErrors.push(`[Shot ${{sNum}}] timestamp ${{tSec.toFixed(2)}}s precedes min cut ${{minCutSec.toFixed(2)}}s`);
             }} else if (prevTime !== null && tSec <= prevTime) {{
               shotTimecodeErrors.push(`[Shot ${{sNum}}] timestamp must strictly increase`);
-            }} else if (tSec >= visDur || (visDur - tSec) < 0.499) {{
-              shotTimecodeErrors.push(`[Shot ${{sNum}}] timestamp ${{tSec.toFixed(2)}}s exceeds max cut ${{(visDur - 0.5).toFixed(2)}}s`);
+            }} else if (tSec >= axisDur || tSec > (maxCutSec + 1e-6)) {{
+              shotTimecodeErrors.push(`[Shot ${{sNum}}] timestamp ${{tSec.toFixed(2)}}s exceeds max cut ${{maxCutSec.toFixed(2)}}s`);
             }}
             prevTime = tSec;
           }}
           prevShot = sNum;
         }}
         pos += 1;
+      }}
+    }}
+
+    // Semantic guards (FS-038 §2.3 #4): reject "location environment" on person/item/style and
+    // reject spoken speaker IDs (Sx) assigned to kind="set" or kind="style".
+    const semanticErrors = [];
+    if (sections) {{
+      const kindBySubj = new Map();
+      layout.entries.forEach((entry) => {{
+        if (entry.subjectSlot === null) return;
+        kindBySubj.set(entry.subjectSlot, entry.kind);
+        if (entry.kind === "person" || entry.kind === "weapon" || entry.kind === "prop" || entry.kind === "vehicle" || entry.kind === "style") {{
+          const subRe = new RegExp(`<Subject\\\\s+${{entry.subjectSlot}}>`, "i");
+          for (const dln of sdLines) {{
+            if (subRe.test(dln) && /location\\s+environment/i.test(dln)) {{
+              semanticErrors.push(`<Subject ${{entry.subjectSlot}}> (${{entry.kind}}) must not be defined as location environment`);
+              break;
+            }}
+          }}
+        }}
+      }});
+      const scanSpeakerKinds = (txt, secName) => {{
+        if (!txt) return;
+        const directRe = /<Subject\\s+(\\d+)>\\s*\\(\\s*S[1-9]\\d*(?:\\s*,\\s*S[1-9]\\d*)*\\s*\\)/gi;
+        let dm;
+        while ((dm = directRe.exec(txt)) !== null) {{
+          const sSlot = parseInt(dm[1], 10);
+          const sk = kindBySubj.get(sSlot);
+          if (sk === "set" || sk === "style") {{
+            semanticErrors.push(`INVALID_SPEAKER_SLOT_KIND: <Subject ${{sSlot}}> (${{sk}}) cannot speak in ${{secName}}`);
+          }}
+        }}
+        const compRe = /<Subject\\s+(\\d+)>\\s+(?:and|&)\\s+<Subject\\s+(\\d+)>\\s*\\(\\s*S[1-9]\\d*(?:\\s*,\\s*S[1-9]\\d*)+\\s*\\)/gi;
+        let cm;
+        while ((cm = compRe.exec(txt)) !== null) {{
+          [parseInt(cm[1], 10), parseInt(cm[2], 10)].forEach((sSlot) => {{
+            const sk = kindBySubj.get(sSlot);
+            if (sk === "set" || sk === "style") {{
+              semanticErrors.push(`INVALID_SPEAKER_SLOT_KIND: <Subject ${{sSlot}}> (${{sk}}) cannot speak in ${{secName}}`);
+            }}
+          }});
+        }}
+      }};
+      scanSpeakerKinds(sections.subject_definitions || "", "subject_definitions");
+      if (DIALOGUE_TAG_RE.test(sections.detailed_description || "")) {{
+        scanSpeakerKinds(sections.detailed_description || "", "detailed_description");
       }}
     }}
 
@@ -13380,8 +13518,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           return;
         }}
         const retInfo = resolveEffectiveVisualRetentionJS(r, effStyleGuards);
-        if (retInfo.is_manual && mk !== retInfo.locked_marker) {{
-          visualRetentionErrors.push(`${{labelStr}} marker '${{mk}}' ≠ override '${{retInfo.locked_marker}}'`);
+        if (mk !== retInfo.locked_marker) {{
+          visualRetentionErrors.push(`${{labelStr}} marker '${{mk}}' ≠ locked '${{retInfo.locked_marker}}'`);
         }}
         if (!parsed.hasDashExplanation) {{
           visualRetentionErrors.push(`${{labelStr}} missing '- <explanation>'`);
@@ -13399,6 +13537,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const voicesValid = M <= 3 && (K + M) <= 12 && audioGhostCount === 0 && audioOutOfRange === 0 && !audioPrefixMissing && !audioRetentionError;
     const retentionValid = visualRetentionErrors.length === 0;
     const timecodesValid = shotTimecodeErrors.length === 0;
+    const semanticValid = semanticErrors.length === 0;
     return {{
       headersOk,
       refCount: K,
@@ -13412,6 +13551,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       summaryPrefixError,
       shotTimecodeErrors,
       timecodesValid,
+      semanticErrors,
+      semanticValid,
       retentionSpeakerError,
       audioRetentionError,
       visualRetentionErrors,
@@ -13421,7 +13562,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       dialogueViolation,
       dialogueSyntaxErrors,
       turboViolation,
-      allOk: headersOk && refsValid && voicesValid && retentionValid && timecodesValid && !summaryPrefixError && !spuriousAudioPrefix && !retentionSpeakerError && !dialogueViolation && dialogueSyntaxErrors.length === 0 && !turboViolation,
+      allOk: headersOk && refsValid && voicesValid && retentionValid && timecodesValid && semanticValid && !summaryPrefixError && !spuriousAudioPrefix && !retentionSpeakerError && !dialogueViolation && dialogueSyntaxErrors.length === 0 && !turboViolation,
     }};
   }}
 
@@ -13474,6 +13615,14 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       tcChip.textContent = `Shot Timecode: ${{g.shotTimecodeErrors[0]}}`;
       tcChip.title = g.shotTimecodeErrors.join("\\n");
       guardsEl.appendChild(tcChip);
+    }}
+
+    if (!g.semanticValid && Array.isArray(g.semanticErrors) && g.semanticErrors.length) {{
+      const semChip = document.createElement("span");
+      semChip.className = "guard-err";
+      semChip.textContent = `Slot Guard: ${{g.semanticErrors[0]}}`;
+      semChip.title = g.semanticErrors.join("\\n");
+      guardsEl.appendChild(semChip);
     }}
 
     if (g.retentionSpeakerError) {{
@@ -13541,7 +13690,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       oldPicByRef.set(e.ref, e.pictureSlot);
       if (e.subjectSlot !== null) oldSubjByRef.set(e.ref, e.subjectSlot);
     }});
-    if (!hasKeyframes) {{
+    const isCustomBuilder = Boolean(kcState.draft && kcState.draft.episode_mode === "custom_clip_builder");
+    if (!hasKeyframes && !isCustomBuilder) {{
       const rank = (k) => (k === "person" ? 0 : (k === "set" ? 2 : (k === "style" ? 3 : 1)));
       clip.references.sort((a, b) => rank(a.kind) - rank(b.kind));
     }}
@@ -13969,9 +14119,18 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       const seedInput = document.createElement("input");
       seedInput.type = "text";
       seedInput.value = String(clip.seed || 1);
+      if (Boolean(clip.chain_from_previous)) {{
+        seedInput.title = "Inherited from chain root (edit the chain root clip's seed to update the entire continuous chain)";
+      }}
       seedInput.addEventListener("change", () => {{
         const parsed = parseInt(seedInput.value, 10);
-        if (Number.isFinite(parsed) && parsed > 0) clip.seed = parsed;
+        if (Number.isFinite(parsed) && parsed > 0) {{
+          clip.seed = parsed;
+          if (!clip.chain_from_previous) {{
+            reindexKcDraftClips();
+            renderKcDraft();
+          }}
+        }}
       }});
       seedLbl.appendChild(seedInput);
 
@@ -14630,7 +14789,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         if (kcState.channelDefaultVisualStyle && kcState.channelDefaultVisualStyle.is_stylized) {{
           const dp = kcState.channelDefaultVisualStyle.preset;
           kcState.visualStylePreset = (dp === "low_poly_ps2" || dp === "claymation") ? dp : "custom";
-          kcState.visualStylePrompt = kcState.channelDefaultVisualStyle.prompt || "";
+          kcState.visualStylePrompt = sanitizeStylePromptJS(kcState.channelDefaultVisualStyle.prompt || "");
         }} else {{
           kcState.visualStylePreset = "photorealistic";
           kcState.visualStylePrompt = "";
@@ -14743,7 +14902,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         if (kcState.channelDefaultVisualStyle && kcState.channelDefaultVisualStyle.is_stylized) {{
           const dp = kcState.channelDefaultVisualStyle.preset;
           kcState.visualStylePreset = (dp === "low_poly_ps2" || dp === "claymation") ? dp : "custom";
-          kcState.visualStylePrompt = kcState.channelDefaultVisualStyle.prompt || "";
+          kcState.visualStylePrompt = sanitizeStylePromptJS(kcState.channelDefaultVisualStyle.prompt || "");
         }} else {{
           kcState.visualStylePreset = "photorealistic";
           kcState.visualStylePrompt = "";
@@ -21758,15 +21917,38 @@ class FilmsLocalServer:
                                         )["manifest"]
                                     except Exception:
                                         pass
+                                    draft_obj = body.get("draft") or body.get("episode")
                                     draft_assets = (
-                                        (body.get("draft") or body.get("episode") or {}).get("assets")
-                                        if isinstance(body.get("draft") or body.get("episode"), Mapping)
+                                        draft_obj.get("assets")
+                                        if isinstance(draft_obj, Mapping)
                                         else {}
+                                    )
+                                    try:
+                                        req_clip_idx = int(body.get("clip_index") or body.get("target_clip_index") or 0)
+                                    except (TypeError, ValueError):
+                                        req_clip_idx = 0
+                                    target_clip_obj = (
+                                        draft_obj["clips"][req_clip_idx - 1]
+                                        if (
+                                            isinstance(draft_obj, Mapping)
+                                            and isinstance(draft_obj.get("clips"), list)
+                                            and 1 <= req_clip_idx <= len(draft_obj["clips"])
+                                            and isinstance(draft_obj["clips"][req_clip_idx - 1], Mapping)
+                                        )
+                                        else None
+                                    )
+                                    target_clip_has_refs = bool(
+                                        isinstance(target_clip_obj, Mapping) and target_clip_obj.get("references")
                                     )
                                     has_draft_items = bool(
                                         isinstance(draft_assets, Mapping) and (draft_assets.get("items") or [])
                                     )
-                                    if "items" not in body and "assets" not in body and not has_draft_items:
+                                    if (
+                                        "items" not in body
+                                        and "assets" not in body
+                                        and not has_draft_items
+                                        and not target_clip_has_refs
+                                    ):
                                         try:
                                             prefs_curr = get_channel_preferences(cid, env=owner.env)
                                             excl_items = set(prefs_curr.get("excluded_item_ids") or [])
@@ -21782,7 +21964,14 @@ class FilmsLocalServer:
                                     has_draft_voices = bool(
                                         isinstance(draft_assets, Mapping) and (draft_assets.get("voices") or [])
                                     )
-                                    if "voices" not in body and not has_draft_voices:
+                                    target_has_explicit_voices_key = isinstance(target_clip_obj, Mapping) and (
+                                        "voice_references" in target_clip_obj
+                                    )
+                                    if (
+                                        "voices" not in body
+                                        and not has_draft_voices
+                                        and not target_has_explicit_voices_key
+                                    ):
                                         try:
                                             vlist = store.list_reference_files(
                                                 category="voices",

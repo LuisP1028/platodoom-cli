@@ -235,7 +235,82 @@ class TestFS030VisualRetentionControls(unittest.TestCase):
             _make_ref("alley.png", kind="set", slot=3, retention_mode="weak_reference"),
             _make_ref("ps2_look.png", kind="style", slot=4, retention_mode="fully_preserved"),
         ]
-        # Intentionally feed DRIFTING / WRONG markers from mock LLM (e.g. fully_copy, swapped markers, reversed order)
+
+        # 1. FS-038 §2.3 #4: Explicit contradictory markers emitted by a drifting LLM MUST NOT be
+        # silently overwritten by format_ref2va_prompt — they must surface so validate_ref2va_prompt fails fast!
+        contradictory = format_ref2va_prompt(
+            summary="A stylized scene featuring <Subject 1>, <Subject 2>, <Subject 3>, and <Subject 4>.",
+            detailed_description="[Shot 1] Wide low-poly angle of <Subject 1> holding <Subject 2> near <Subject 3> styled by <Subject 4>.",
+            overall_soundscape="Crisp footsteps and metallic clanks.",
+            style_opening="An early-2000s low-poly 3D game cutscene with flat-shaded facets.",
+            references=refs,
+            retention_analysis=[
+                "<Subject 1> (appears in [Shot 1], [Shot 2]): fully_copy - wrong audio marker.",
+                "<Subject 2> (appears in [Shot 1]): fully_preserved - wrong marker.",
+                "<Subject 3> (appears in [Shot 1]): partially_preserved - wrong marker.",
+                "<Subject 4> (appears in [Shot 1]): weak_reference - wrong marker.",
+            ],
+            visual_style=ps2_vs,
+            render_profile={"workflow_mode": "final_base_zero_lora", "use_realism_lora": False},
+        )
+        secs_bad = parse_ref2va_sections(contradictory)
+        self.assertIn("fully_copy", secs_bad["retention_analysis"])
+        with self.assertRaises(FilmsValidationError) as ctx_drift:
+            validate_ref2va_prompt(
+                contradictory,
+                refs,
+                visual_style=ps2_vs,
+                render_profile={"workflow_mode": "final_base_zero_lora", "use_realism_lora": False},
+                strict_style_sections=True,
+            )
+        self.assertIn(ctx_drift.exception.code, ("INVALID_REF2VA_SCHEMA", "SLOT_SEMANTIC_MISMATCH"))
+
+        # Visual-marker contradiction (partially_preserved vs locked weak_reference) raises SLOT_SEMANTIC_MISMATCH
+        vis_mismatch = format_ref2va_prompt(
+            summary="A stylized scene featuring <Subject 1>, <Subject 2>, <Subject 3>, and <Subject 4>.",
+            detailed_description="[Shot 1] Wide low-poly angle of <Subject 1> holding <Subject 2> near <Subject 3> styled by <Subject 4>.",
+            overall_soundscape="Crisp footsteps and metallic clanks.",
+            style_opening="An early-2000s low-poly 3D game cutscene with flat-shaded facets.",
+            references=refs,
+            retention_analysis=[
+                "<Subject 1> (appears in [Shot 1], [Shot 2]): fully_preserved - keeps face.",
+                "<Subject 2> (appears in [Shot 1]): attribute_transfer - transfers blade gleam.",
+                "<Subject 3> (appears in [Shot 1]): partially_preserved - wrong marker.",
+                "<Subject 4> (appears in [Shot 1]): fully_preserved - keeps style elements.",
+            ],
+            visual_style=ps2_vs,
+            render_profile={"workflow_mode": "final_base_zero_lora", "use_realism_lora": False},
+        )
+        with self.assertRaises(FilmsValidationError) as ctx_vis:
+            validate_ref2va_prompt(
+                vis_mismatch,
+                refs,
+                visual_style=ps2_vs,
+                render_profile={"workflow_mode": "final_base_zero_lora", "use_realism_lora": False},
+                strict_style_sections=True,
+            )
+        self.assertEqual(ctx_vis.exception.code, "SLOT_SEMANTIC_MISMATCH")
+
+        # 2. Omitted retention_analysis (Verbatim default-fill) deterministically generates all 4 locked markers
+        default_assembled = format_ref2va_prompt(
+            summary="A stylized scene featuring <Subject 1>, <Subject 2>, <Subject 3>, and <Subject 4>.",
+            detailed_description="[Shot 1] Wide low-poly angle of <Subject 1> holding <Subject 2> near <Subject 3> styled by <Subject 4>.",
+            overall_soundscape="Crisp footsteps and metallic clanks.",
+            style_opening="An early-2000s low-poly 3D game cutscene with flat-shaded facets.",
+            references=refs,
+            retention_analysis=None,
+            visual_style=ps2_vs,
+            render_profile={"workflow_mode": "final_base_zero_lora", "use_realism_lora": False},
+        )
+        secs_def = parse_ref2va_sections(default_assembled)
+        def_ret_lines = [ln.strip() for ln in secs_def["retention_analysis"].splitlines() if ln.strip()]
+        self.assertEqual(len(def_ret_lines), 4)
+        self.assertTrue(def_ret_lines[0].startswith("<Subject 1> (appears in [Shot 1]): fully_preserved - "))
+        self.assertTrue(def_ret_lines[1].startswith("<Subject 2> (appears in [Shot 1]): attribute_transfer - "))
+        self.assertTrue(def_ret_lines[2].startswith("<Subject 3> (appears in [Shot 1]): weak_reference - "))
+        self.assertTrue(def_ret_lines[3].startswith("<Subject 4> (appears in [Shot 1]): fully_preserved - "))
+
+        # 3. Aligned LLM markers preserve custom prose & multi-shot scope (even when listed out of order!)
         assembled = format_ref2va_prompt(
             summary="A stylized scene featuring <Subject 1>, <Subject 2>, <Subject 3>, and <Subject 4>.",
             detailed_description="[Shot 1] Wide low-poly angle of <Subject 1> holding <Subject 2> near <Subject 3> styled by <Subject 4>.",
@@ -243,10 +318,10 @@ class TestFS030VisualRetentionControls(unittest.TestCase):
             style_opening="An early-2000s low-poly 3D game cutscene with flat-shaded facets.",
             references=refs,
             retention_analysis=[
-                "<Subject 2> (appears in [Shot 1]): fully_preserved - transfers finish onto <Subject 1>.",
-                "<Subject 1> (appears in [Shot 1], [Shot 2]): fully_copy - stale wrong explanation.",
-                "<Subject 3> (appears in [Shot 1]): partially_preserved - wrong marker.",
-                "<Subject 4> (appears in [Shot 1]): weak_reference - wrong marker.",
+                "<Subject 2> (appears in [Shot 1]): attribute_transfer - transfers finish onto <Subject 1>.",
+                "<Subject 1> (appears in [Shot 1], [Shot 2]): fully_preserved - preserves facial likeness and posture.",
+                "<Subject 3> (appears in [Shot 1]): weak_reference - loose alley mood inspiration.",
+                "<Subject 4> (appears in [Shot 1]): fully_preserved - retains style layout and faceted palette.",
             ],
             visual_style=ps2_vs,
             render_profile={"workflow_mode": "final_base_zero_lora", "use_realism_lora": False},
@@ -254,9 +329,7 @@ class TestFS030VisualRetentionControls(unittest.TestCase):
         secs = parse_ref2va_sections(assembled)
         ret_lines = [ln.strip() for ln in secs["retention_analysis"].splitlines() if ln.strip()]
         self.assertEqual(len(ret_lines), 4)
-        # Every locked marker was stamped deterministically, stale explanations discarded, multi-shot scope preserved!
         self.assertTrue(ret_lines[0].startswith("<Subject 1> (appears in [Shot 1], [Shot 2]): fully_preserved - "))
-        self.assertNotIn("stale wrong explanation", ret_lines[0])
         self.assertTrue(ret_lines[1].startswith("<Subject 2> (appears in [Shot 1]): attribute_transfer - "))
         self.assertTrue(ret_lines[2].startswith("<Subject 3> (appears in [Shot 1]): weak_reference - "))
         self.assertTrue(ret_lines[3].startswith("<Subject 4> (appears in [Shot 1]): fully_preserved - "))
@@ -331,7 +404,6 @@ class TestFS030VisualRetentionControls(unittest.TestCase):
         captured_prompts: List[str] = []
 
         def _drifting_llm(prompt: str, **kwargs: Any) -> Dict[str, Any]:
-            captured_prompts.append(prompt)
             mode = kwargs.get("mode", "episode")
             clip_obj = {
                 "clip_index": kwargs.get("clip_index", 1),
@@ -343,7 +415,6 @@ class TestFS030VisualRetentionControls(unittest.TestCase):
                     "<Audio 1> is the voice-timbre reference for <Subject 1> (S1), English.",
                 ],
                 "summary": "<Subject 1> holds <Subject 2> against <Subject 3> using <Audio 1>.",
-                # Deliberately emit wrong markers — code MUST stamp locked markers deterministically!
                 "retention_analysis": [
                     "<Subject 1> (appears in [Shot 1]): fully_preserved - WRONG MARKER.",
                     "<Subject 2> (appears in [Shot 1]): fully_copy - WRONG AUDIO MARKER.",
@@ -354,10 +425,56 @@ class TestFS030VisualRetentionControls(unittest.TestCase):
                 "detailed_description": "[Shot 1] <Subject 1> (S1), using <Audio 1>, swings <Subject 2> above <Subject 3>, saying <d>[English] Watch this.</d>",
                 "overall_soundscape": "Night wind and crisp wood crack.",
             }
+            return {"clip": clip_obj} if mode in ("single_clip", "reroll") else {"premise_summary": "test", "clips": [clip_obj]}
+
+        # 0. FS-038 §2.3 #4 fail-fast gate: drifting LLM returning wrong markers MUST abort loudly (no silent overwrite!)
+        from platodoom.films import FilmsValidationError
+        with self.assertRaises(FilmsValidationError) as ctx_bad_llm:
+            compile_single_custom_clip(
+                channel_id="knightcore",
+                visual_references=vis_refs,
+                voice_references=voice_refs,
+                situation="Alice swings the bat on the rooftop.",
+                compiler_backend="agy-local",
+                agy_runner_fn=_drifting_llm,
+            )
+        self.assertIn(ctx_bad_llm.exception.code, ("SLOT_SEMANTIC_MISMATCH", "INVALID_REF2VA_SCHEMA"))
+
+        def _aligned_llm(prompt: str, **kwargs: Any) -> Dict[str, Any]:
+            captured_prompts.append(prompt)
+            mode = kwargs.get("mode", "episode")
+            # Honor the LOCKED retention_analysis markers explicitly injected into the compiler prompt
+            locked_by_slot: Dict[int, str] = {}
+            for line in prompt.splitlines():
+                m_slot = re.search(r"<Subject\s+(\d+)>.*LOCKED retention_analysis marker:\s*`([a-z_]+)`", line)
+                if m_slot:
+                    locked_by_slot[int(m_slot.group(1))] = m_slot.group(2)
+            m1 = locked_by_slot.get(1, "fully_preserved")
+            m2 = locked_by_slot.get(2, "fully_preserved")
+            m3 = locked_by_slot.get(3, "partially_preserved")
+            clip_obj = {
+                "clip_index": kwargs.get("clip_index", 1),
+                "num_frames": 107,
+                "subject_definitions": [
+                    "<Subject 1> is the character from <Picture 1>.",
+                    "<Subject 2> supplies metallic texture from <Picture 2>.",
+                    "<Subject 3> inspires the rooftop silhouette from <Picture 3>.",
+                    "<Audio 1> is the voice-timbre reference for <Subject 1> (S1), English.",
+                ],
+                "summary": "<Subject 1> holds <Subject 2> against <Subject 3> using <Audio 1>.",
+                "retention_analysis": [
+                    f"<Subject 1> (appears in [Shot 1]): {m1} - preserves core character identity cleanly.",
+                    f"<Subject 2> (appears in [Shot 1]): {m2} - applies weapon appearance cleanly.",
+                    f"<Subject 3> (appears in [Shot 1]): {m3} - provides rooftop environmental framing.",
+                    "<Audio 1>: reference - guides the voice timbre of <Subject 1>.",
+                ],
+                "style_opening": "Candid live-action handheld scene under streetlights.",
+                "detailed_description": "[Shot 1] <Subject 1> (S1), using <Audio 1>, swings <Subject 2> above <Subject 3>, saying <d>[English] Watch this.</d>",
+                "overall_soundscape": "Night wind and crisp wood crack.",
+            }
             if mode == "single_clip":
                 return {"clip": clip_obj}
             if mode == "reroll":
-                # Also return subject_labels/item_ids/set_ids to verify reroll keeps existing clip manual overrides!
                 clip_obj["subject_labels"] = ["alice"]
                 clip_obj["item_ids"] = ["item_1"]
                 clip_obj["set_ids"] = ["set_1"]
@@ -377,7 +494,7 @@ class TestFS030VisualRetentionControls(unittest.TestCase):
             voice_references=voice_refs,
             situation="Alice swings the bat on the rooftop.",
             compiler_backend="agy-local",
-            agy_runner_fn=_drifting_llm,
+            agy_runner_fn=_aligned_llm,
         )
         self.assertEqual(len(captured_prompts), 1)
         self.assertIn("LOCKED retention_analysis marker: `partially_preserved` (OPERATOR-PINNED OVERRIDE)", captured_prompts[0])
@@ -388,7 +505,6 @@ class TestFS030VisualRetentionControls(unittest.TestCase):
         self.assertIn("<Subject 2> (appears in [Shot 1]): attribute_transfer - ", secs_cc["retention_analysis"])
         self.assertIn("<Subject 3> (appears in [Shot 1]): weak_reference - ", secs_cc["retention_analysis"])
         self.assertIn("<Audio 1>: reference - ", secs_cc["retention_analysis"])
-        self.assertNotIn("WRONG MARKER", secs_cc["retention_analysis"])
         self.assertNotIn("(S1)", secs_cc["retention_analysis"])
         self.assertEqual(res_cc["clip"]["references"][0]["retention_mode"], "partially_preserved")
         self.assertEqual(res_cc["clip"]["references"][1]["retention_mode"], "attribute_transfer")
@@ -397,7 +513,7 @@ class TestFS030VisualRetentionControls(unittest.TestCase):
         # 2. Multi-backend parity: warm qwen3.8-27b & gemini
         def _qwen_fn(*, messages: Any, warm_endpoint: Any, craft_terms: Any) -> Dict[str, Any]:
             user_prompt = messages[-1]["content"] if isinstance(messages, list) and messages else ""
-            return _drifting_llm(user_prompt, mode="single_clip", clip_index=1)
+            return _aligned_llm(user_prompt, mode="single_clip", clip_index=1)
 
         res_qwen = compile_single_custom_clip(
             channel_id="knightcore",
@@ -411,7 +527,7 @@ class TestFS030VisualRetentionControls(unittest.TestCase):
         self.assertIn("<Subject 2> (appears in [Shot 1]): attribute_transfer - ", secs_q["retention_analysis"])
 
         def _gemini_fn(system_prompt: str, user_prompt: str, **kwargs: Any) -> Dict[str, Any]:
-            return _drifting_llm(user_prompt, mode="single_clip", clip_index=1)
+            return _aligned_llm(user_prompt, mode="single_clip", clip_index=1)
 
         res_gem = compile_single_custom_clip(
             channel_id="knightcore",
@@ -465,7 +581,7 @@ class TestFS030VisualRetentionControls(unittest.TestCase):
                 "voices": voice_refs,
                 "premise": "Rooftop bat scene.",
             },
-            agy_runner_fn=_drifting_llm,
+            agy_runner_fn=_aligned_llm,
         )
         clip1_before = copy.deepcopy(draft["clips"][0])
         draft["clips"][1]["references"][0]["retention_mode"] = "attribute_transfer"
@@ -483,7 +599,7 @@ class TestFS030VisualRetentionControls(unittest.TestCase):
                 "instruction": "Make the rooftop swing faster.",
                 "backend": "agy-local",
             },
-            agy_runner_fn=_drifting_llm,
+            agy_runner_fn=_aligned_llm,
         )
         self.assertEqual(rerolled["draft"]["clips"][0], clip1_before)
         c2_refs = rerolled["draft"]["clips"][1]["references"]
