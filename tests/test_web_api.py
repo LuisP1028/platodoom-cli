@@ -787,7 +787,11 @@ class WebApiArchitectureAndDagTests(unittest.TestCase):
         sc_code, _, sc_raw = _http_request(
             f"{self.api_base}/api/web/submit/scene",
             method="POST",
-            headers={"Content-Type": "application/json", "Content-Length": str(len(valid_scene))},
+            headers={
+                "Content-Type": "application/json",
+                "Content-Length": str(len(valid_scene)),
+                "CF-Connecting-IP": "198.51.100.11",
+            },
             body=valid_scene,
         )
         self.assertEqual(sc_code, 200)
@@ -895,7 +899,11 @@ class WebApiArchitectureAndDagTests(unittest.TestCase):
         sw_code, _, sw_raw = _http_request(
             f"{self.api_base}/api/web/submit/swap",
             method="POST",
-            headers={"Content-Type": "application/json", "Content-Length": str(len(b_ok))},
+            headers={
+                "Content-Type": "application/json",
+                "Content-Length": str(len(b_ok)),
+                "CF-Connecting-IP": "198.51.100.12",
+            },
             body=b_ok,
         )
         self.assertEqual(sw_code, 200)
@@ -910,7 +918,11 @@ class WebApiArchitectureAndDagTests(unittest.TestCase):
             sw2_code, _, sw2_raw = _http_request(
                 f"{self.api_base}/api/web/submit/swap",
                 method="POST",
-                headers={"Content-Type": "application/json", "Content-Length": str(len(b_ok))},
+                headers={
+                    "Content-Type": "application/json",
+                    "Content-Length": str(len(b_ok)),
+                    "CF-Connecting-IP": "198.51.100.13",
+                },
                 body=b_ok,
             )
             self.assertEqual(sw2_code, 202)

@@ -31,6 +31,7 @@ import collections
 from concurrent.futures import ThreadPoolExecutor
 import copy
 from datetime import datetime, timezone
+import getpass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
@@ -62,6 +63,7 @@ from platodoom.batch_queue import (
     transition_compiled_job_to_queued,
     validate_batch_job_id,
 )
+from platodoom.config import resolve_platodoom_home
 from platodoom.gcs_storage import (
     CATALOG_OBJECT_PATH,
     GCS_PUBLIC_HOST,
@@ -70,6 +72,8 @@ from platodoom.gcs_storage import (
     build_social_episode_prefix,
     encode_object_id,
     generate_social_episode_id,
+    normalize_creator_handle,
+    normalize_creator_user_id,
     normalize_video_metadata,
     resolve_gcs_runtime_config,
     write_social_metadata_json,
@@ -82,6 +86,18 @@ from platodoom.gemini_compiler import (
     resolve_compiler_gemini_api_key,
 )
 from platodoom.person_ortho import FatalGeminiAuthOrBillingError
+from platodoom.social_auth import (
+    ACTIVE_JOB_STATUSES,
+    AuthQuotaConfig,
+    GOOGLE_JWKS_URL,
+    MAX_AVATAR_UPLOAD_BYTES,
+    QuotaReservation,
+    SESSION_TTL_SEC,
+    SocialAuthConfigError,
+    SocialAuthError,
+    SocialAuthStore,
+    _UNSET as _AUTH_UNSET,
+)
 
 logger = logging.getLogger("platodoom.web_api")
 
@@ -95,6 +111,8 @@ DEFAULT_ALLOWED_CORS_ORIGINS: Tuple[str, ...] = (
 )
 ALLOWED_CORS_METHODS: str = "GET, POST, PATCH, DELETE, OPTIONS"
 ALLOWED_CORS_HEADERS: str = "Content-Type, Accept, X-Upload-Filename, X-Requested-With, X-Platodoom-Request"
+SESSION_COOKIE_NAME: str = "pd_session"
+SESSION_COOKIE_PATH: str = "/api/web/"
 MAX_ORTHO_IMAGE_UPLOAD_BYTES: int = 25 * 1024 * 1024  # 25 MiB
 MAX_VIDEO_UPLOAD_FILE_BYTES: int = 250 * 1024 * 1024  # 250 MiB
 MULTIPART_OVERHEAD_ALLOWANCE_BYTES: int = 2 * 1024 * 1024  # 2 MiB
@@ -323,12 +341,76 @@ def _normalize_origin_token(raw_origin: str) -> str:
     return f"{scheme}://{parsed.netloc.lower()}"
 
 
+def parse_cookie_value(cookie_header: Optional[str], name: str = SESSION_COOKIE_NAME) -> Optional[str]:
+    """Safely extracts an opaque cookie value without failing on malformed sibling cookies."""
+    if not cookie_header or not isinstance(cookie_header, str):
+        return None
+    target = str(name or "").strip()
+    if not target:
+        return None
+    for part in cookie_header.split(";"):
+        chunk = part.strip()
+        if not chunk or "=" not in chunk:
+            continue
+        k, v = chunk.split("=", 1)
+        if k.strip() != target:
+            continue
+        val = v.strip()
+        if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+            val = val[1:-1]
+        return val if val else None
+    return None
+
+
+def build_session_set_cookie_header(
+    token: Optional[str],
+    *,
+    secure: bool,
+    max_age: int = SESSION_TTL_SEC,
+) -> str:
+    """
+    Constructs a strict host-only `pd_session` Set-Cookie header (NEVER emits `Domain=`).
+    Includes `Secure` whenever HTTPS is active; clears cookie via `Max-Age=0` when token is None/empty.
+    """
+    raw_val = str(token or "").strip()
+    eff_max_age = max(0, int(max_age)) if raw_val else 0
+    parts = [
+        f"{SESSION_COOKIE_NAME}={raw_val}",
+        "HttpOnly",
+    ]
+    if secure:
+        parts.append("Secure")
+    parts.extend(
+        [
+            "SameSite=Lax",
+            f"Path={SESSION_COOKIE_PATH}",
+            f"Max-Age={eff_max_age}",
+        ]
+    )
+    return "; ".join(parts)
+
+
+def _parse_int_env(eff_env: Mapping[str, str], key: str, default: int, *, min_value: int = 0) -> int:
+    raw = str(eff_env.get(key) or "").strip()
+    if not raw:
+        return int(default)
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise WebApiValidationError("INVALID_ENV_INT", f"Invalid integer value for {key}: {raw!r}", status_code=400) from exc
+    if val < min_value:
+        raise WebApiValidationError("INVALID_ENV_INT", f"{key} must be >= {min_value} (got {val}).", status_code=400)
+    return val
+
+
 def resolve_web_api_config(
     env: Optional[Mapping[str, str]] = None,
     host: Optional[str] = None,
     port: Optional[int] = None,
     bucket: Optional[str] = None,
     allowed_origins: Optional[Sequence[str]] = None,
+    auth_db_path: Optional[str | Path] = None,
+    google_client_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Resolves runtime configuration for the SSH Server Mac public Web API from explicit
@@ -410,6 +492,22 @@ def resolve_web_api_config(
         if norm not in origins_out:
             origins_out.append(norm)
 
+    raw_auth_db = str(auth_db_path or eff_env.get("PLATODOOM_AUTH_DB_PATH") or "").strip()
+    resolved_auth_db = (
+        Path(raw_auth_db).expanduser().resolve()
+        if raw_auth_db
+        else (resolve_platodoom_home(eff_env) / "social_auth.db").resolve()
+    )
+    raw_avatars_dir = str(eff_env.get("PLATODOOM_AVATARS_DIR") or "").strip()
+    resolved_avatars_dir = (
+        Path(raw_avatars_dir).expanduser().resolve()
+        if raw_avatars_dir
+        else (resolved_auth_db.parent / "avatars").resolve()
+    )
+    resolved_google_cid = str(
+        google_client_id if google_client_id is not None else (eff_env.get("PLATODOOM_GOOGLE_CLIENT_ID") or "")
+    ).strip()
+
     return {
         "host": resolved_host,
         "port": resolved_port,
@@ -425,6 +523,18 @@ def resolve_web_api_config(
         "ortho_ttl_sec": DEFAULT_ORTHO_PREVIEW_TTL_SEC,
         "ortho_max_items": DEFAULT_ORTHO_PREVIEW_MAX_ITEMS,
         "compile_timeout_sec": HARD_COMPILE_TIMEOUT_SEC,
+        "auth_db_path": str(resolved_auth_db),
+        "avatars_dir": str(resolved_avatars_dir),
+        "google_client_id": resolved_google_cid,
+        "anon_render_limit": _parse_int_env(eff_env, "PLATODOOM_ANON_RENDER_LIMIT", 1, min_value=1),
+        "anon_render_window_sec": _parse_int_env(eff_env, "PLATODOOM_ANON_RENDER_WINDOW_SEC", 86400, min_value=0),
+        "anon_ortho_limit": _parse_int_env(eff_env, "PLATODOOM_ANON_ORTHO_LIMIT", 5, min_value=1),
+        "native_register_limit": _parse_int_env(eff_env, "PLATODOOM_NATIVE_REGISTER_LIMIT", 3, min_value=1),
+        "login_fail_limit": _parse_int_env(eff_env, "PLATODOOM_LOGIN_FAIL_LIMIT", 10, min_value=1),
+        "google_auth_limit": _parse_int_env(eff_env, "PLATODOOM_GOOGLE_AUTH_LIMIT", 20, min_value=1),
+        "user_render_limit": _parse_int_env(eff_env, "PLATODOOM_USER_RENDER_LIMIT", 10, min_value=1),
+        "user_max_active_jobs": _parse_int_env(eff_env, "PLATODOOM_USER_MAX_ACTIVE_JOBS", 2, min_value=1),
+        "profile_update_limit": _parse_int_env(eff_env, "PLATODOOM_PROFILE_UPDATE_LIMIT", 10, min_value=1),
     }
 
 
@@ -1194,22 +1304,28 @@ class WebApiService:
         gcs_store: Optional[FilmsGCSStore] = None,
         channel_store: Optional[Any] = None,
         ortho_store: Optional[WebOrthoPreviewStore] = None,
+        auth_store: Optional[SocialAuthStore] = None,
         config: Optional[Mapping[str, Any]] = None,
         env: Optional[Mapping[str, str]] = None,
         ortho_generator_fn: Optional[Callable[..., bytes]] = None,
         genai_client_fn: Optional[Callable[..., Any]] = None,
         orchestrator_trigger_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+        jwks_fetcher_fn: Optional[Callable[..., Any]] = None,
     ) -> None:
         self._env: Dict[str, str] = dict(env) if env is not None else dict(os.environ)
         self._runtime_cfg = resolve_web_api_config(
             env=self._env,
             bucket=(config.get("bucket") if isinstance(config, Mapping) else None),
             allowed_origins=(config.get("allowed_origins") if isinstance(config, Mapping) else None),
+            auth_db_path=(config.get("auth_db_path") if isinstance(config, Mapping) else None),
+            google_client_id=(config.get("google_client_id") if isinstance(config, Mapping) else None),
         )
         if isinstance(config, Mapping):
             for k, v in config.items():
                 if v is not None:
                     self._runtime_cfg[str(k)] = v
+            if config.get("auth_db_path") and not config.get("avatars_dir") and not self._env.get("PLATODOOM_AVATARS_DIR"):
+                self._runtime_cfg["avatars_dir"] = str((Path(str(config["auth_db_path"])).expanduser().resolve().parent / "avatars"))
 
         if gcs_store is not None:
             self.gcs: FilmsGCSStore = gcs_store
@@ -1230,6 +1346,34 @@ class WebApiService:
             ttl_sec=float(self._runtime_cfg.get("ortho_ttl_sec") or DEFAULT_ORTHO_PREVIEW_TTL_SEC),
             max_items=int(self._runtime_cfg.get("ortho_max_items") or DEFAULT_ORTHO_PREVIEW_MAX_ITEMS),
         )
+        if auth_store is not None:
+            self.auth_store: SocialAuthStore = auth_store
+        else:
+            quota_cfg = AuthQuotaConfig(
+                anon_render_limit=int(self._runtime_cfg.get("anon_render_limit") or 1),
+                anon_render_window_sec=int(self._runtime_cfg.get("anon_render_window_sec", 86400)),
+                anon_ortho_limit=int(self._runtime_cfg.get("anon_ortho_limit") or 5),
+                native_register_limit=int(self._runtime_cfg.get("native_register_limit") or 3),
+                login_fail_limit=int(self._runtime_cfg.get("login_fail_limit") or 10),
+                google_auth_limit=int(self._runtime_cfg.get("google_auth_limit") or 20),
+                user_render_limit=int(self._runtime_cfg.get("user_render_limit") or 10),
+                user_max_active_jobs=int(self._runtime_cfg.get("user_max_active_jobs") or 2),
+                profile_update_limit=int(self._runtime_cfg.get("profile_update_limit") or 10),
+            )
+            eff_jwks_url = str(
+                self._runtime_cfg.get("google_jwks_url")
+                or self._env.get("PLATODOOM_GOOGLE_JWKS_URL")
+                or GOOGLE_JWKS_URL
+            ).strip()
+            self.auth_store = SocialAuthStore(
+                db_path=self._runtime_cfg["auth_db_path"],
+                avatars_dir=self._runtime_cfg["avatars_dir"],
+                google_client_id=str(self._runtime_cfg.get("google_client_id") or "").strip(),
+                quota_config=quota_cfg,
+                jwks_url=eff_jwks_url,
+                jwks_fetcher_fn=jwks_fetcher_fn,
+                env=self._env,
+            )
         self._ortho_generator_fn = ortho_generator_fn
         self._genai_client_fn = genai_client_fn
         self._orchestrator_trigger_fn = orchestrator_trigger_fn
@@ -1312,7 +1456,7 @@ class WebApiService:
         ffprobe_available = bool(shutil.which("ffprobe"))
         ready = bool(gcs_configured and gcs_reachable and gemini_configured)
         auth_enabled = bool(getattr(self, "auth_store", None))
-        google_auth_enabled = bool(auth_enabled and str(self._runtime_cfg.get("google_client_id") or "").strip())
+        google_auth_enabled = bool(auth_enabled and self.auth_store.google_auth_enabled)
 
         return {
             "ok": True,
@@ -1325,11 +1469,251 @@ class WebApiService:
             "ffprobe_available": ffprobe_available,
             "auth_enabled": auth_enabled,
             "google_auth_enabled": google_auth_enabled,
+            "anon_render_limit": int(self.auth_store.quota_config.anon_render_limit),
+            "anon_render_window_sec": int(self.auth_store.quota_config.anon_render_window_sec),
             "max_swap_video_sec": self.max_video_duration_sec,
             "max_image_upload_bytes": self.max_image_bytes,
             "max_video_upload_bytes": self.max_video_bytes,
             "timestamp": _utc_now_iso(),
         }
+
+    # -----------------------------------------------------------------------
+    # FS-039 Part 2: Accounts, Sessions, Profiles, Avatars & Owner Jobs
+    # -----------------------------------------------------------------------
+    def register_user(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        ip_key: str,
+        user_agent: str = "",
+    ) -> Tuple[str, Dict[str, Any]]:
+        if not isinstance(payload, Mapping):
+            raise WebApiValidationError("INVALID_JSON_PAYLOAD", "Request body must be a JSON object.", status_code=400)
+        raw_token, user = self.auth_store.register_native(
+            username=payload.get("username"),  # type: ignore[arg-type]
+            password=payload.get("password"),  # type: ignore[arg-type]
+            display_name=payload.get("display_name"),
+            ip_key=ip_key,
+            user_agent=user_agent,
+        )
+        return raw_token, {"ok": True, "user": user}
+
+    def login_user(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        ip_key: str,
+        user_agent: str = "",
+    ) -> Tuple[str, Dict[str, Any]]:
+        if not isinstance(payload, Mapping):
+            raise WebApiValidationError("INVALID_JSON_PAYLOAD", "Request body must be a JSON object.", status_code=400)
+        raw_token, user = self.auth_store.login_native(
+            username=payload.get("username"),  # type: ignore[arg-type]
+            password=payload.get("password"),  # type: ignore[arg-type]
+            ip_key=ip_key,
+            user_agent=user_agent,
+        )
+        return raw_token, {"ok": True, "user": user}
+
+    def auth_google(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        ip_key: str,
+        user_agent: str = "",
+    ) -> Tuple[Optional[str], Dict[str, Any]]:
+        if not isinstance(payload, Mapping):
+            raise WebApiValidationError("INVALID_JSON_PAYLOAD", "Request body must be a JSON object.", status_code=400)
+        res = self.auth_store.authenticate_google(
+            id_token=payload.get("id_token"),  # type: ignore[arg-type]
+            ip_key=ip_key,
+            user_agent=user_agent,
+        )
+        if res.get("status") == "authenticated":
+            return str(res["raw_token"]), {
+                "ok": True,
+                "status": "authenticated",
+                "user": res["user"],
+            }
+        return None, {
+            "ok": True,
+            "status": "needs_username",
+            "pending_token": res["pending_token"],
+            "suggested_username": res["suggested_username"],
+            "suggested_display_name": res["suggested_display_name"],
+        }
+
+    def complete_google_signup(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        ip_key: str,
+        user_agent: str = "",
+    ) -> Tuple[str, Dict[str, Any]]:
+        if not isinstance(payload, Mapping):
+            raise WebApiValidationError("INVALID_JSON_PAYLOAD", "Request body must be a JSON object.", status_code=400)
+        raw_token, user = self.auth_store.complete_google_signup(
+            pending_token=payload.get("pending_token"),  # type: ignore[arg-type]
+            username=payload.get("username"),  # type: ignore[arg-type]
+            display_name=payload.get("display_name"),
+            ip_key=ip_key,
+            user_agent=user_agent,
+        )
+        return raw_token, {"ok": True, "user": user}
+
+    def get_auth_me(
+        self,
+        *,
+        user: Optional[Mapping[str, Any]],
+        ip_key: str,
+    ) -> Dict[str, Any]:
+        uid = str(user["user_id"]) if isinstance(user, Mapping) and user.get("user_id") else None
+        quota = self.auth_store.get_quota_summary(user_id=uid, ip_key=ip_key)
+        return {
+            "ok": True,
+            "authenticated": bool(uid),
+            "user": dict(user) if uid and isinstance(user, Mapping) else None,
+            "quota": quota,
+        }
+
+    def logout_user(self, raw_token: Optional[str]) -> Dict[str, Any]:
+        self.auth_store.logout_session(raw_token)
+        return {"ok": True}
+
+    def logout_all_user_sessions(self, user: Mapping[str, Any]) -> Dict[str, Any]:
+        revoked = self.auth_store.logout_all_sessions(str(user["user_id"]))
+        return {"ok": True, "revoked_count": revoked}
+
+    def link_google_account(
+        self,
+        user: Mapping[str, Any],
+        payload: Mapping[str, Any],
+        *,
+        ip_key: str,
+    ) -> Dict[str, Any]:
+        if not isinstance(payload, Mapping):
+            raise WebApiValidationError("INVALID_JSON_PAYLOAD", "Request body must be a JSON object.", status_code=400)
+        providers = self.auth_store.link_google_identity(
+            user_id=str(user["user_id"]),
+            id_token=payload.get("id_token"),  # type: ignore[arg-type]
+            ip_key=ip_key,
+        )
+        return {"ok": True, "providers": providers}
+
+    def link_password_account(
+        self,
+        user: Mapping[str, Any],
+        payload: Mapping[str, Any],
+    ) -> Dict[str, Any]:
+        if not isinstance(payload, Mapping):
+            raise WebApiValidationError("INVALID_JSON_PAYLOAD", "Request body must be a JSON object.", status_code=400)
+        providers = self.auth_store.link_password_identity(
+            user_id=str(user["user_id"]),
+            password=payload.get("password"),  # type: ignore[arg-type]
+        )
+        return {"ok": True, "providers": providers}
+
+    def update_user_profile(
+        self,
+        user: Mapping[str, Any],
+        payload: Mapping[str, Any],
+    ) -> Dict[str, Any]:
+        if not isinstance(payload, Mapping):
+            raise WebApiValidationError("INVALID_JSON_PAYLOAD", "Request body must be a JSON object.", status_code=400)
+        if "username" in payload or "username_lower" in payload:
+            raise WebApiValidationError(
+                "VALIDATION_ERROR",
+                "Username (@handle) is immutable and cannot be changed.",
+                status_code=400,
+            )
+        updated = self.auth_store.update_profile(
+            user_id=str(user["user_id"]),
+            display_name=payload["display_name"] if "display_name" in payload else _AUTH_UNSET,
+            bio=payload["bio"] if "bio" in payload else _AUTH_UNSET,
+        )
+        return {"ok": True, "user": updated}
+
+    def upload_user_avatar(
+        self,
+        user: Mapping[str, Any],
+        *,
+        temp_path: Path,
+        file_size: int,
+    ) -> Dict[str, Any]:
+        actual_size = int(temp_path.stat().st_size) if temp_path.is_file() else int(file_size or 0)
+        if actual_size <= 0:
+            raise WebApiValidationError("INVALID_IMAGE", "Uploaded avatar file is empty.", status_code=400)
+        if actual_size > MAX_AVATAR_UPLOAD_BYTES:
+            raise WebApiValidationError(
+                "PAYLOAD_TOO_LARGE",
+                f"Avatar upload ({actual_size:,} bytes) exceeds the 5 MiB limit.",
+                status_code=413,
+            )
+        raw_bytes = temp_path.read_bytes()
+        res = self.auth_store.update_avatar(
+            user_id=str(user["user_id"]),
+            raw_image_bytes=raw_bytes,
+        )
+        return {
+            "ok": True,
+            "avatar_url": res["avatar_url"],
+            "user": res["user"],
+        }
+
+    def get_avatar_bytes(self, avatar_id: str) -> Tuple[bytes, str]:
+        return self.auth_store.get_avatar_bytes(avatar_id)
+
+    def get_public_user_profile(self, handle: str) -> Dict[str, Any]:
+        profile = self.auth_store.get_public_user(handle)
+        return {"ok": True, "profile": profile}
+
+    def _reconcile_user_active_jobs(self, user_id: str) -> None:
+        """
+        Reconciles active SQLite `user_jobs` rows against live GCS queue/archive state OUTSIDE
+        any SQLite lock so renders completed asynchronously by Colab immediately free active slots.
+        """
+        active_rows = self.auth_store.list_user_jobs(user_id, limit=10, active_only=True)
+        for row in active_rows:
+            jid = str(row.get("batch_job_id") or "")
+            if not jid or jid.startswith("res_"):
+                continue
+            try:
+                live = self.get_job_status(jid, queue_kind=str(row.get("job_kind") or "episodes"))
+                live_state = str(live.get("state") or "").strip().upper()
+                if live_state and live_state != str(row.get("status") or "").strip().upper():
+                    self.auth_store.update_user_job_status(jid, status=live_state)
+            except WebApiError as exc:
+                if exc.status_code == 404:
+                    continue
+            except Exception:
+                continue
+
+    def get_user_jobs(self, user: Mapping[str, Any], *, limit: int = 20) -> Dict[str, Any]:
+        eff_limit = max(1, min(50, int(limit or 20)))
+        rows = self.auth_store.list_user_jobs(str(user["user_id"]), limit=eff_limit, active_only=False)
+        out_jobs: List[Dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            jid = str(item.get("batch_job_id") or "")
+            cur_status = str(item.get("status") or "").strip().upper()
+            if jid and cur_status in ACTIVE_JOB_STATUSES:
+                try:
+                    live = self.get_job_status(jid, queue_kind=str(item.get("job_kind") or "episodes"))
+                    live_state = str(live.get("state") or cur_status).strip().upper()
+                    if live_state != cur_status:
+                        self.auth_store.update_user_job_status(jid, status=live_state)
+                    item["status"] = live_state
+                    item["status_label"] = live.get("status_label")
+                    item["queue_position"] = live.get("queue_position")
+                    item["progress"] = live.get("progress")
+                    if live.get("outputs") is not None:
+                        item["outputs"] = live.get("outputs")
+                    if live.get("error") is not None:
+                        item["error"] = live.get("error")
+                except Exception:
+                    pass
+            out_jobs.append(item)
+        return {"ok": True, "jobs": out_jobs}
 
     def list_channels(self) -> Dict[str, Any]:
         ch_store = self._ch_store()
@@ -1556,6 +1940,8 @@ class WebApiService:
         temp_path: Path,
         filename: str,
         pose: str = "standing_neutral",
+        user: Optional[Mapping[str, Any]] = None,
+        ip_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         file_size = int(temp_path.stat().st_size) if temp_path.is_file() else 0
         if file_size <= 0:
@@ -1567,13 +1953,28 @@ class WebApiService:
                 status_code=413,
             )
         image_bytes = temp_path.read_bytes()
-        return self.ortho_store.create_preview(
-            raw_filename=filename,
-            front_image_bytes=image_bytes,
-            pose=pose,
-            generator_fn=self._ortho_generator_fn,
-            env=self._env,
-        )
+
+        reservation: Optional[QuotaReservation] = None
+        if user is None:
+            eff_ip = str(ip_key or DEFAULT_WEB_API_HOST)
+            reservation = self.auth_store.reserve_anon_ortho_quota(eff_ip)
+
+        try:
+            return self.ortho_store.create_preview(
+                raw_filename=filename,
+                front_image_bytes=image_bytes,
+                pose=pose,
+                generator_fn=self._ortho_generator_fn,
+                env=self._env,
+            )
+        except BaseException as exc:
+            status = int(getattr(exc, "status_code", 500) or 500)
+            if reservation is not None and (status >= 500 or not isinstance(exc, WebApiValidationError)):
+                try:
+                    self.auth_store.refund_rate_limit(reservation)
+                except Exception:
+                    pass
+            raise
 
     def get_ortho_preview(self, preview_id: str) -> Tuple[bytes, Dict[str, Any]]:
         return self.ortho_store.get_preview_bytes(preview_id)
@@ -2028,14 +2429,20 @@ class WebApiService:
             normalized["seed"] = int(payload["seed"])
         return cid, normalized
 
-    def submit_custom_scene(self, payload: Mapping[str, Any]) -> Dict[str, Any]:
+    def submit_custom_scene(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        user: Optional[Mapping[str, Any]] = None,
+        ip_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
         from platodoom.films import FilmsError, FilmsValidationError
 
         self.gcs.require_bucket()
         ch_store = self._ch_store()
         cid, normalized_sub = self._normalize_scene_submission_payload(payload)
 
-        # Upfront < 1ms personal Gemini API key presence gate (0 junk GCS writes if unconfigured)
+        # Upfront < 1ms personal Gemini API key presence gate (0 SQLite/GCS writes if unconfigured)
         if self._genai_client_fn is None:
             resolved_key, _ = resolve_compiler_gemini_api_key(env=self._env)
             if not resolved_key:
@@ -2044,6 +2451,36 @@ class WebApiService:
                     "Personal Gemini API key is not configured on the SSH Server Mac.",
                     status_code=503,
                 )
+
+        # FS-039 §6.1 Anti-Impersonation Attribution Override (client-supplied creator is NEVER trusted on web)
+        if isinstance(user, Mapping) and user.get("user_id"):
+            eff_uid: Optional[str] = str(user["user_id"])
+            eff_handle: str = str(user.get("username_lower") or "").strip().lower()
+            eff_creator: str = str(user.get("username") or "").strip()
+        else:
+            eff_uid = None
+            eff_handle = ""
+            eff_creator = ""
+
+        normalized_sub["creator"] = eff_creator
+        normalized_sub["creator_user_id"] = eff_uid
+        normalized_sub["creator_handle"] = eff_handle
+
+        eff_ip = str(ip_key or DEFAULT_WEB_API_HOST)
+        if eff_uid is not None:
+            q_snap = self.auth_store.get_quota_summary(user_id=eff_uid, ip_key=eff_ip)
+            if int(q_snap.get("active_jobs", 0)) >= int(q_snap.get("max_active_jobs", 2)):
+                self._reconcile_user_active_jobs(eff_uid)
+
+        # Atomic SQLite BEGIN IMMEDIATE quota check-and-increment + provisional active-job reservation
+        reservation = self.auth_store.reserve_render_quota(
+            user_id=eff_uid,
+            ip_key=eff_ip,
+            job_kind="episodes",
+            channel_id=cid,
+            title=normalized_sub["title"],
+            creator_handle=eff_handle,
+        )
 
         # Anchor collision-resistant episode_id and creation UTC date once (midnight-rollover safe)
         episode_id, utc_date, utc_iso = generate_social_episode_id()
@@ -2057,43 +2494,67 @@ class WebApiService:
         normalized_sub["gcs_output_prefix"] = gcs_output_prefix
         normalized_sub["metadata_object_path"] = metadata_path
 
-        # Topological Commit Step B: Write platodoomsocial/<YYYY-MM-DD>/<episode_id>/metadata.json
-        write_social_metadata_json(
-            self.gcs,
-            gcs_output_prefix=gcs_output_prefix,
-            updates={
-                "episode_id": episode_id,
-                "channel_id": cid,
-                "video_kind": "scene",
-                "creator": normalized_sub["creator"],
-                "title": normalized_sub["title"],
-                "description": normalized_sub["description"],
-                "time": utc_iso,
-                "date": utc_date,
-                "render_profile": normalized_sub["render_profile"],
-                "source": "platodoomsocial",
-                "gcs_prefix": gcs_output_prefix,
-                "status": "compiling",
-                "updated_at": utc_iso,
-            },
-        )
+        # Topological Commit Steps B & C (OUTSIDE SQLite lock): stage metadata.json + enqueue PENDING_COMPILE.
+        # Refund reserved quota automatically on ANY infrastructure failure before durable enqueue (FS-039 §5.3 / E2).
+        try:
+            write_social_metadata_json(
+                self.gcs,
+                gcs_output_prefix=gcs_output_prefix,
+                updates={
+                    "episode_id": episode_id,
+                    "channel_id": cid,
+                    "video_kind": "scene",
+                    "creator": normalized_sub["creator"],
+                    "creator_user_id": eff_uid,
+                    "creator_handle": eff_handle,
+                    "title": normalized_sub["title"],
+                    "description": normalized_sub["description"],
+                    "time": utc_iso,
+                    "date": utc_date,
+                    "render_profile": normalized_sub["render_profile"],
+                    "source": "platodoomsocial",
+                    "gcs_prefix": gcs_output_prefix,
+                    "status": "compiling",
+                    "updated_at": utc_iso,
+                },
+            )
 
-        # Topological Commit Step C: Enqueue PENDING_COMPILE in platodoomsocial/queue/
-        submission_id = str(payload.get("submission_id") or "").strip() or None
-        enq = enqueue_website_submission_job(
-            self.gcs,
-            queue_kind="episodes",
-            channel_id=cid,
-            submission_payload=normalized_sub,
-            submission_id=submission_id,
-            queue_namespace=SOCIAL_QUEUE_NAMESPACE,
-            source="platodoomsocial",
-            gcs_output_prefix=gcs_output_prefix,
-            metadata_object_path=metadata_path,
-            episode_date=utc_date,
-        )
+            submission_id = str(payload.get("submission_id") or "").strip() or None
+            enq = enqueue_website_submission_job(
+                self.gcs,
+                queue_kind="episodes",
+                channel_id=cid,
+                submission_payload=normalized_sub,
+                submission_id=submission_id,
+                queue_namespace=SOCIAL_QUEUE_NAMESPACE,
+                source="platodoomsocial",
+                gcs_output_prefix=gcs_output_prefix,
+                metadata_object_path=metadata_path,
+                episode_date=utc_date,
+            )
+        except BaseException:
+            try:
+                self.auth_store.refund_render_quota(reservation)
+            except Exception:
+                pass
+            raise
+
         batch_job_id = str(enq["batch_job_id"])
         job_path = str(enq["object_path"])
+
+        self.auth_store.finalize_reserved_job(
+            reservation,
+            batch_job_id=batch_job_id,
+            episode_id=episode_id,
+            gcs_output_prefix=gcs_output_prefix,
+            status="PENDING_COMPILE",
+            user_id=eff_uid,
+            creator_handle=eff_handle,
+            ip_key=eff_ip,
+            job_kind="episodes",
+            channel_id=cid,
+            title=normalized_sub["title"],
+        )
 
         http_status = 200
         compile_warning: Optional[str] = None
@@ -2115,6 +2576,7 @@ class WebApiService:
                 compiled_manifest=compiled_ep,
                 job_object_path_override=job_path,
             )
+            self.auth_store.update_user_job_status(batch_job_id, status="QUEUED")
             compiled_rp_id = str((compiled_ep.get("render_profile") or {}).get("profile_id") or normalized_sub["render_profile"])
             write_social_metadata_json(
                 self.gcs,
@@ -2134,6 +2596,12 @@ class WebApiService:
                 retryable=False,
             )
             write_social_metadata_json(self.gcs, gcs_output_prefix=gcs_output_prefix, updates={"status": "failed"})
+            # Broken server Gemini key must never burn the visitor's render quota
+            try:
+                self.auth_store.refund_render_quota(reservation)
+            except Exception:
+                pass
+            self.auth_store.update_user_job_status(batch_job_id, status="FAILED")
             raise WebApiError(
                 str(getattr(exc, "code", None) or "GEMINI_AUTH_OR_BILLING_ERROR"),
                 redacted_msg,
@@ -2151,6 +2619,7 @@ class WebApiService:
                 retryable=False,
             )
             write_social_metadata_json(self.gcs, gcs_output_prefix=gcs_output_prefix, updates={"status": "failed"})
+            self.auth_store.update_user_job_status(batch_job_id, status="FAILED")
             raise WebApiValidationError(exc.code, redacted_msg, status_code=exc.status_code, details=exc.details) from exc
         except FilmsError as exc:
             redacted_msg = _redact_secrets(exc.message, known_secrets)
@@ -2165,12 +2634,14 @@ class WebApiService:
                     retryable=False,
                 )
                 write_social_metadata_json(self.gcs, gcs_output_prefix=gcs_output_prefix, updates={"status": "failed"})
+                self.auth_store.update_user_job_status(batch_job_id, status="FAILED")
                 raise WebApiValidationError(exc.code, redacted_msg, status_code=exc.status_code, details=exc.details) from exc
             http_status = 202
             compile_warning = redacted_msg
             write_social_metadata_json(self.gcs, gcs_output_prefix=gcs_output_prefix, updates={"status": "pending_compile"})
             logger.warning("Deferred inline Gemini compile for %s to PENDING_COMPILE sweep: %s", batch_job_id, compile_warning)
         except JobCancelledError as exc:
+            self.auth_store.update_user_job_status(batch_job_id, status="CANCELLED")
             raise WebApiError("JOB_CANCELLED", str(exc), status_code=409) from exc
         except Exception as exc:
             # Leave safely in PENDING_COMPILE so on-demand / 5-minute safety check retries compilation
@@ -2185,6 +2656,9 @@ class WebApiService:
         status_view["date"] = utc_date
         status_view["gcs_prefix"] = gcs_output_prefix
         status_view["metadata_path"] = metadata_path
+        status_view["creator_handle"] = eff_handle
+        status_view["creator_user_id"] = eff_uid
+        status_view["quota_remaining"] = reservation.remaining
         if trigger_info is not None:
             status_view["orchestrator_trigger"] = trigger_info
         if compile_warning:
@@ -2299,7 +2773,13 @@ class WebApiService:
             normalized["seed"] = int(payload["seed"])
         return normalized
 
-    def submit_character_swap(self, payload: Mapping[str, Any]) -> Dict[str, Any]:
+    def submit_character_swap(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        user: Optional[Mapping[str, Any]] = None,
+        ip_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
         from platodoom.films import FilmsError, FilmsValidationError
 
         self.gcs.require_bucket()
@@ -2315,6 +2795,35 @@ class WebApiService:
                     status_code=503,
                 )
 
+        # FS-039 §6.1 Anti-Impersonation Attribution Override
+        if isinstance(user, Mapping) and user.get("user_id"):
+            eff_uid: Optional[str] = str(user["user_id"])
+            eff_handle: str = str(user.get("username_lower") or "").strip().lower()
+            eff_creator: str = str(user.get("username") or "").strip()
+        else:
+            eff_uid = None
+            eff_handle = ""
+            eff_creator = ""
+
+        normalized_sub["creator"] = eff_creator
+        normalized_sub["creator_user_id"] = eff_uid
+        normalized_sub["creator_handle"] = eff_handle
+
+        eff_ip = str(ip_key or DEFAULT_WEB_API_HOST)
+        if eff_uid is not None:
+            q_snap = self.auth_store.get_quota_summary(user_id=eff_uid, ip_key=eff_ip)
+            if int(q_snap.get("active_jobs", 0)) >= int(q_snap.get("max_active_jobs", 2)):
+                self._reconcile_user_active_jobs(eff_uid)
+
+        reservation = self.auth_store.reserve_render_quota(
+            user_id=eff_uid,
+            ip_key=eff_ip,
+            job_kind="swap",
+            channel_id="character-swap",
+            title=normalized_sub["title"],
+            creator_handle=eff_handle,
+        )
+
         episode_id, utc_date, utc_iso = generate_social_episode_id()
         gcs_output_prefix = build_social_episode_prefix(episode_id, utc_date)
         metadata_path = f"{gcs_output_prefix}/metadata.json"
@@ -2327,41 +2836,65 @@ class WebApiService:
         normalized_sub["gcs_output_prefix"] = gcs_output_prefix
         normalized_sub["metadata_object_path"] = metadata_path
 
-        write_social_metadata_json(
-            self.gcs,
-            gcs_output_prefix=gcs_output_prefix,
-            updates={
-                "episode_id": episode_id,
-                "channel_id": "character-swap",
-                "video_kind": "swap",
-                "creator": normalized_sub["creator"],
-                "title": normalized_sub["title"],
-                "description": normalized_sub["description"],
-                "time": utc_iso,
-                "date": utc_date,
-                "render_profile": normalized_sub["render_profile"],
-                "source": "platodoomsocial",
-                "gcs_prefix": gcs_output_prefix,
-                "status": "compiling",
-                "updated_at": utc_iso,
-            },
-        )
+        try:
+            write_social_metadata_json(
+                self.gcs,
+                gcs_output_prefix=gcs_output_prefix,
+                updates={
+                    "episode_id": episode_id,
+                    "channel_id": "character-swap",
+                    "video_kind": "swap",
+                    "creator": normalized_sub["creator"],
+                    "creator_user_id": eff_uid,
+                    "creator_handle": eff_handle,
+                    "title": normalized_sub["title"],
+                    "description": normalized_sub["description"],
+                    "time": utc_iso,
+                    "date": utc_date,
+                    "render_profile": normalized_sub["render_profile"],
+                    "source": "platodoomsocial",
+                    "gcs_prefix": gcs_output_prefix,
+                    "status": "compiling",
+                    "updated_at": utc_iso,
+                },
+            )
 
-        submission_id = str(payload.get("submission_id") or "").strip() or None
-        enq = enqueue_website_submission_job(
-            self.gcs,
-            queue_kind="swap",
-            channel_id="character-swap",
-            submission_payload=normalized_sub,
-            submission_id=submission_id,
-            queue_namespace=SOCIAL_QUEUE_NAMESPACE,
-            source="platodoomsocial",
-            gcs_output_prefix=gcs_output_prefix,
-            metadata_object_path=metadata_path,
-            episode_date=utc_date,
-        )
+            submission_id = str(payload.get("submission_id") or "").strip() or None
+            enq = enqueue_website_submission_job(
+                self.gcs,
+                queue_kind="swap",
+                channel_id="character-swap",
+                submission_payload=normalized_sub,
+                submission_id=submission_id,
+                queue_namespace=SOCIAL_QUEUE_NAMESPACE,
+                source="platodoomsocial",
+                gcs_output_prefix=gcs_output_prefix,
+                metadata_object_path=metadata_path,
+                episode_date=utc_date,
+            )
+        except BaseException:
+            try:
+                self.auth_store.refund_render_quota(reservation)
+            except Exception:
+                pass
+            raise
+
         batch_job_id = str(enq["batch_job_id"])
         job_path = str(enq["object_path"])
+
+        self.auth_store.finalize_reserved_job(
+            reservation,
+            batch_job_id=batch_job_id,
+            episode_id=episode_id,
+            gcs_output_prefix=gcs_output_prefix,
+            status="PENDING_COMPILE",
+            user_id=eff_uid,
+            creator_handle=eff_handle,
+            ip_key=eff_ip,
+            job_kind="swap",
+            channel_id="character-swap",
+            title=normalized_sub["title"],
+        )
 
         http_status = 200
         compile_warning: Optional[str] = None
@@ -2383,6 +2916,7 @@ class WebApiService:
                 compiled_manifest=compiled_swap,
                 job_object_path_override=job_path,
             )
+            self.auth_store.update_user_job_status(batch_job_id, status="QUEUED")
             compiled_rp_id = str((compiled_swap.get("render_profile") or {}).get("profile_id") or normalized_sub["render_profile"])
             write_social_metadata_json(
                 self.gcs,
@@ -2402,6 +2936,11 @@ class WebApiService:
                 retryable=False,
             )
             write_social_metadata_json(self.gcs, gcs_output_prefix=gcs_output_prefix, updates={"status": "failed"})
+            try:
+                self.auth_store.refund_render_quota(reservation)
+            except Exception:
+                pass
+            self.auth_store.update_user_job_status(batch_job_id, status="FAILED")
             raise WebApiError(
                 str(getattr(exc, "code", None) or "GEMINI_AUTH_OR_BILLING_ERROR"),
                 redacted_msg,
@@ -2419,6 +2958,7 @@ class WebApiService:
                 retryable=False,
             )
             write_social_metadata_json(self.gcs, gcs_output_prefix=gcs_output_prefix, updates={"status": "failed"})
+            self.auth_store.update_user_job_status(batch_job_id, status="FAILED")
             raise WebApiValidationError(exc.code, redacted_msg, status_code=exc.status_code, details=exc.details) from exc
         except FilmsError as exc:
             redacted_msg = _redact_secrets(exc.message, known_secrets)
@@ -2433,12 +2973,14 @@ class WebApiService:
                     retryable=False,
                 )
                 write_social_metadata_json(self.gcs, gcs_output_prefix=gcs_output_prefix, updates={"status": "failed"})
+                self.auth_store.update_user_job_status(batch_job_id, status="FAILED")
                 raise WebApiValidationError(exc.code, redacted_msg, status_code=exc.status_code, details=exc.details) from exc
             http_status = 202
             compile_warning = redacted_msg
             write_social_metadata_json(self.gcs, gcs_output_prefix=gcs_output_prefix, updates={"status": "pending_compile"})
             logger.warning("Deferred inline Gemini compile for %s to PENDING_COMPILE sweep: %s", batch_job_id, compile_warning)
         except JobCancelledError as exc:
+            self.auth_store.update_user_job_status(batch_job_id, status="CANCELLED")
             raise WebApiError("JOB_CANCELLED", str(exc), status_code=409) from exc
         except Exception as exc:
             http_status = 202
@@ -2452,6 +2994,9 @@ class WebApiService:
         status_view["date"] = utc_date
         status_view["gcs_prefix"] = gcs_output_prefix
         status_view["metadata_path"] = metadata_path
+        status_view["creator_handle"] = eff_handle
+        status_view["creator_user_id"] = eff_uid
+        status_view["quota_remaining"] = reservation.remaining
         if trigger_info is not None:
             status_view["orchestrator_trigger"] = trigger_info
         if compile_warning:
@@ -2657,6 +3202,10 @@ class WebApiHTTPServer(ThreadingHTTPServer):
             self.service.ortho_store.close()
         except Exception:
             pass
+        try:
+            self.service.auth_store.close()
+        except Exception:
+            pass
         super().server_close()
 
 
@@ -2689,6 +3238,92 @@ class WebApiHTTPHandler(BaseHTTPRequestHandler):
 
     def _get_client_ip_key(self) -> str:
         return normalize_ip_key(self._get_client_ip())
+
+    def _parse_session_cookie(self) -> Optional[str]:
+        return parse_cookie_value(self.headers.get("Cookie"), SESSION_COOKIE_NAME)
+
+    def _is_https_request(self) -> bool:
+        xfp = str(self.headers.get("X-Forwarded-Proto") or "").strip().lower()
+        if xfp == "https":
+            return True
+        cf_vis = str(self.headers.get("CF-Visitor") or "").strip()
+        if cf_vis:
+            try:
+                vis_doc = json.loads(cf_vis)
+                if isinstance(vis_doc, Mapping) and str(vis_doc.get("scheme") or "").strip().lower() == "https":
+                    return True
+            except Exception:
+                pass
+        origin = str(self.headers.get("Origin") or "").strip().lower()
+        if origin.startswith("https://"):
+            return True
+        raw_host = str(self.headers.get("Host") or "").strip()
+        if raw_host:
+            host_only = raw_host
+            if host_only.startswith("[") and "]" in host_only:
+                host_only = host_only[1 : host_only.index("]")]
+            elif ":" in host_only:
+                host_only = host_only.split(":", 1)[0]
+            if host_only and not is_loopback_host(host_only):
+                return True
+        return False
+
+    def _build_session_cookie(self, token: Optional[str], *, max_age: int = SESSION_TTL_SEC) -> str:
+        return build_session_set_cookie_header(token, secure=self._is_https_request(), max_age=max_age)
+
+    def _resolve_session_user(self, raw_token: Optional[str]) -> Optional[Dict[str, Any]]:
+        if not raw_token:
+            return None
+        svc: WebApiService = self.server.service  # type: ignore[attr-defined]
+        return svc.auth_store.get_session_user(raw_token)
+
+    def _require_session_user(self, raw_token: Optional[str]) -> Dict[str, Any]:
+        user = self._resolve_session_user(raw_token)
+        if user is None:
+            raise WebApiError("AUTH_REQUIRED", "Authentication is required.", status_code=401)
+        return user
+
+    def _enforce_csrf_for_mutation(
+        self,
+        *,
+        validated_origin: Optional[str],
+        raw_session_token: Optional[str],
+        mode: str,
+        allow_empty_logout: bool = False,
+    ) -> None:
+        # Rule A: Every cookie-bearing mutation MUST carry a valid allowlisted Origin header
+        if raw_session_token is not None and validated_origin is None:
+            raise WebApiValidationError(
+                "CSRF_ORIGIN_REQUIRED",
+                "Missing Origin header on authenticated mutating request.",
+                status_code=403,
+            )
+        # Rule B: Non-simple request gate preventing cross-site HTML <form> submissions
+        has_custom_hdr = bool(str(self.headers.get("X-Platodoom-Request") or "").strip())
+        if mode == "json":
+            media_type = str(self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if media_type != "application/json":
+                if allow_empty_logout and has_custom_hdr:
+                    return
+                raise WebApiValidationError(
+                    "CSRF_CONTENT_TYPE_REQUIRED",
+                    "JSON endpoints require Content-Type: application/json.",
+                    status_code=403,
+                )
+        elif mode == "multipart_auth":
+            if raw_session_token is not None and not has_custom_hdr:
+                raise WebApiValidationError(
+                    "CSRF_HEADER_REQUIRED",
+                    "Authenticated multipart uploads require the X-Platodoom-Request header.",
+                    status_code=403,
+                )
+        elif mode == "multipart_optional":
+            if raw_session_token is not None and not has_custom_hdr:
+                raise WebApiValidationError(
+                    "CSRF_HEADER_REQUIRED",
+                    "Authenticated multipart uploads require the X-Platodoom-Request header.",
+                    status_code=403,
+                )
 
     def _verify_cors_origin(self) -> Optional[str]:
         """
@@ -2725,10 +3360,16 @@ class WebApiHTTPHandler(BaseHTTPRequestHandler):
         *,
         validated_origin: Optional[str] = None,
         cache_control: str = "no-store",
+        set_cookie: Optional[str] = None,
+        extra_headers: Optional[Sequence[Tuple[str, str]]] = None,
     ) -> None:
         body = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
         self.send_response(int(status_code))
         self._write_cors_and_security_headers(validated_origin)
+        if set_cookie:
+            self.send_header("Set-Cookie", set_cookie)
+        for hk, hv in extra_headers or ():
+            self.send_header(str(hk), str(hv))
         self.send_header("Content-Type", "application/json; charset=UTF-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", cache_control)
@@ -2752,9 +3393,11 @@ class WebApiHTTPHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def _read_json_body(self) -> Dict[str, Any]:
+    def _read_json_body(self, *, allow_empty: bool = False) -> Dict[str, Any]:
         raw_len = self.headers.get("Content-Length")
         if raw_len is None or not str(raw_len).strip():
+            if allow_empty:
+                return {}
             raise WebApiValidationError("EMPTY_JSON_BODY", "Missing Content-Length header on JSON request.", status_code=400)
         try:
             length = int(raw_len)
@@ -2765,6 +3408,8 @@ class WebApiHTTPHandler(BaseHTTPRequestHandler):
         if length > MAX_JSON_BODY_BYTES:
             raise WebApiValidationError("PAYLOAD_TOO_LARGE", "JSON request body exceeds 2 MiB limit.", status_code=413)
         raw_bytes = self.rfile.read(length)
+        if allow_empty and not raw_bytes.strip():
+            return {}
         try:
             parsed = json.loads(raw_bytes.decode("utf-8"))
         except Exception as exc:
@@ -2773,14 +3418,42 @@ class WebApiHTTPHandler(BaseHTTPRequestHandler):
             raise WebApiValidationError("INVALID_JSON_PAYLOAD", "JSON body must be an object.", status_code=400)
         return parsed
 
+    @staticmethod
+    def _retry_after_headers(status_code: int, details: Optional[Mapping[str, Any]]) -> List[Tuple[str, str]]:
+        if int(status_code) == 429 and isinstance(details, Mapping):
+            raw_ra = details.get("retry_after_sec")
+            if raw_ra is not None:
+                try:
+                    ra_int = int(raw_ra)
+                    if ra_int > 0:
+                        return [("Retry-After", str(ra_int))]
+                except (TypeError, ValueError):
+                    pass
+        return []
+
     def _handle_exception(self, exc: BaseException, validated_origin: Optional[str]) -> None:
         if isinstance(exc, (BrokenPipeError, ConnectionResetError, socket.timeout)):
             self.close_connection = True
             return
+        if isinstance(exc, SocialAuthError):
+            extra_hdrs = self._retry_after_headers(exc.status_code, exc.details)
+            self._send_json(
+                exc.status_code,
+                exc.to_payload(),
+                validated_origin=validated_origin,
+                extra_headers=extra_hdrs,
+            )
+            return
         if isinstance(exc, WebApiError):
             if exc.status_code in (413, 400) and "MULTIPART" in exc.code or exc.status_code == 413:
                 self.close_connection = True
-            self._send_json(exc.status_code, exc.to_payload(), validated_origin=validated_origin)
+            extra_hdrs = self._retry_after_headers(exc.status_code, exc.details)
+            self._send_json(
+                exc.status_code,
+                exc.to_payload(),
+                validated_origin=validated_origin,
+                extra_headers=extra_hdrs,
+            )
             return
         if isinstance(exc, (GCSStorageError, BatchQueueError)):
             self._send_json(exc.status_code, exc.to_payload(), validated_origin=validated_origin)
@@ -2799,7 +3472,8 @@ class WebApiHTTPHandler(BaseHTTPRequestHandler):
         }
         if isinstance(details, Mapping) and details:
             err_payload["details"] = dict(details)
-        self._send_json(status, err_payload, validated_origin=validated_origin)
+        extra_hdrs = self._retry_after_headers(status, details if isinstance(details, Mapping) else None)
+        self._send_json(status, err_payload, validated_origin=validated_origin, extra_headers=extra_hdrs)
 
     def do_OPTIONS(self) -> None:
         validated_origin: Optional[str] = None
@@ -2823,6 +3497,53 @@ class WebApiHTTPHandler(BaseHTTPRequestHandler):
 
             if route == "/api/web/health":
                 self._send_json(200, svc.get_health(), validated_origin=validated_origin)
+                return
+
+            if route == "/api/web/auth/me":
+                raw_tok = self._parse_session_cookie()
+                user = self._resolve_session_user(raw_tok)
+                ip_key = self._get_client_ip_key()
+                self._send_json(
+                    200,
+                    svc.get_auth_me(user=user, ip_key=ip_key),
+                    validated_origin=validated_origin,
+                )
+                return
+
+            if route == "/api/web/profile/jobs":
+                raw_tok = self._parse_session_cookie()
+                user = self._require_session_user(raw_tok)
+                raw_lim = (query.get("limit") or ["20"])[0]
+                try:
+                    lim = int(raw_lim)
+                except ValueError:
+                    lim = 20
+                self._send_json(
+                    200,
+                    svc.get_user_jobs(user, limit=lim),
+                    validated_origin=validated_origin,
+                )
+                return
+
+            if route.startswith("/api/web/users/"):
+                handle = urllib.parse.unquote(route[len("/api/web/users/") :])
+                self._send_json(
+                    200,
+                    svc.get_public_user_profile(handle),
+                    validated_origin=validated_origin,
+                )
+                return
+
+            if route.startswith("/api/web/avatars/"):
+                avatar_seg = urllib.parse.unquote(route[len("/api/web/avatars/") :])
+                img_bytes, ctype = svc.get_avatar_bytes(avatar_seg)
+                self._send_bytes(
+                    200,
+                    img_bytes,
+                    content_type=ctype,
+                    validated_origin=validated_origin,
+                    cache_control="public, max-age=86400, immutable",
+                )
                 return
 
             if route == "/api/web/channels":
@@ -2858,6 +3579,52 @@ class WebApiHTTPHandler(BaseHTTPRequestHandler):
         except BaseException as exc:
             self._handle_exception(exc, validated_origin)
 
+    def do_PATCH(self) -> None:
+        validated_origin: Optional[str] = None
+        try:
+            validated_origin = self._verify_cors_origin()
+            parsed = urllib.parse.urlsplit(self.path)
+            route = parsed.path.rstrip("/") or "/"
+            svc: WebApiService = self.server.service  # type: ignore[attr-defined]
+            raw_tok = self._parse_session_cookie()
+
+            if route == "/api/web/profile":
+                self._enforce_csrf_for_mutation(
+                    validated_origin=validated_origin,
+                    raw_session_token=raw_tok,
+                    mode="json",
+                )
+                user = self._require_session_user(raw_tok)
+                body = self._read_json_body()
+                res = svc.update_user_profile(user, body)
+                self._send_json(200, res, validated_origin=validated_origin)
+                return
+
+            self._enforce_csrf_for_mutation(
+                validated_origin=validated_origin,
+                raw_session_token=raw_tok,
+                mode="json",
+            )
+            raise WebApiValidationError("ROUTE_NOT_FOUND", f"Unknown PATCH endpoint '{route}'.", status_code=404)
+        except BaseException as exc:
+            self._handle_exception(exc, validated_origin)
+
+    def do_DELETE(self) -> None:
+        validated_origin: Optional[str] = None
+        try:
+            validated_origin = self._verify_cors_origin()
+            parsed = urllib.parse.urlsplit(self.path)
+            route = parsed.path.rstrip("/") or "/"
+            raw_tok = self._parse_session_cookie()
+            self._enforce_csrf_for_mutation(
+                validated_origin=validated_origin,
+                raw_session_token=raw_tok,
+                mode="delete",
+            )
+            raise WebApiValidationError("ROUTE_NOT_FOUND", f"Unknown DELETE endpoint '{route}'.", status_code=404)
+        except BaseException as exc:
+            self._handle_exception(exc, validated_origin)
+
     def do_POST(self) -> None:
         validated_origin: Optional[str] = None
         try:
@@ -2866,8 +3633,154 @@ class WebApiHTTPHandler(BaseHTTPRequestHandler):
             route = parsed.path.rstrip("/") or "/"
             query = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
             svc: WebApiService = self.server.service  # type: ignore[attr-defined]
+            raw_tok = self._parse_session_cookie()
+            ip_key = self._get_client_ip_key()
+            user_agent = str(self.headers.get("User-Agent") or "")
+
+            if route == "/api/web/auth/register":
+                self._enforce_csrf_for_mutation(validated_origin=validated_origin, raw_session_token=raw_tok, mode="json")
+                body = self._read_json_body()
+                new_tok, res = svc.register_user(body, ip_key=ip_key, user_agent=user_agent)
+                self._send_json(
+                    201,
+                    res,
+                    validated_origin=validated_origin,
+                    set_cookie=self._build_session_cookie(new_tok),
+                )
+                return
+
+            if route == "/api/web/auth/login":
+                self._enforce_csrf_for_mutation(validated_origin=validated_origin, raw_session_token=raw_tok, mode="json")
+                body = self._read_json_body()
+                new_tok, res = svc.login_user(body, ip_key=ip_key, user_agent=user_agent)
+                self._send_json(
+                    200,
+                    res,
+                    validated_origin=validated_origin,
+                    set_cookie=self._build_session_cookie(new_tok),
+                )
+                return
+
+            if route == "/api/web/auth/google":
+                self._enforce_csrf_for_mutation(validated_origin=validated_origin, raw_session_token=raw_tok, mode="json")
+                body = self._read_json_body()
+                new_tok, res = svc.auth_google(body, ip_key=ip_key, user_agent=user_agent)
+                self._send_json(
+                    200,
+                    res,
+                    validated_origin=validated_origin,
+                    set_cookie=(self._build_session_cookie(new_tok) if new_tok else None),
+                )
+                return
+
+            if route == "/api/web/auth/google/complete":
+                self._enforce_csrf_for_mutation(validated_origin=validated_origin, raw_session_token=raw_tok, mode="json")
+                body = self._read_json_body()
+                new_tok, res = svc.complete_google_signup(body, ip_key=ip_key, user_agent=user_agent)
+                self._send_json(
+                    201,
+                    res,
+                    validated_origin=validated_origin,
+                    set_cookie=self._build_session_cookie(new_tok),
+                )
+                return
+
+            if route == "/api/web/auth/logout":
+                self._enforce_csrf_for_mutation(
+                    validated_origin=validated_origin,
+                    raw_session_token=raw_tok,
+                    mode="json",
+                    allow_empty_logout=True,
+                )
+                _ = self._read_json_body(allow_empty=True)
+                res = svc.logout_user(raw_tok)
+                self._send_json(
+                    200,
+                    res,
+                    validated_origin=validated_origin,
+                    set_cookie=self._build_session_cookie(None, max_age=0),
+                )
+                return
+
+            if route == "/api/web/auth/logout-all":
+                self._enforce_csrf_for_mutation(
+                    validated_origin=validated_origin,
+                    raw_session_token=raw_tok,
+                    mode="json",
+                    allow_empty_logout=True,
+                )
+                user = self._require_session_user(raw_tok)
+                _ = self._read_json_body(allow_empty=True)
+                res = svc.logout_all_user_sessions(user)
+                self._send_json(
+                    200,
+                    res,
+                    validated_origin=validated_origin,
+                    set_cookie=self._build_session_cookie(None, max_age=0),
+                )
+                return
+
+            if route == "/api/web/auth/link/google":
+                self._enforce_csrf_for_mutation(validated_origin=validated_origin, raw_session_token=raw_tok, mode="json")
+                user = self._require_session_user(raw_tok)
+                body = self._read_json_body()
+                res = svc.link_google_account(user, body, ip_key=ip_key)
+                self._send_json(200, res, validated_origin=validated_origin)
+                return
+
+            if route == "/api/web/auth/link/password":
+                self._enforce_csrf_for_mutation(validated_origin=validated_origin, raw_session_token=raw_tok, mode="json")
+                user = self._require_session_user(raw_tok)
+                body = self._read_json_body()
+                res = svc.link_password_account(user, body)
+                self._send_json(200, res, validated_origin=validated_origin)
+                return
+
+            if route == "/api/web/profile/avatar":
+                self._enforce_csrf_for_mutation(
+                    validated_origin=validated_origin,
+                    raw_session_token=raw_tok,
+                    mode="multipart_auth",
+                )
+                user = self._require_session_user(raw_tok)
+                raw_cl = int(self.headers.get("Content-Length") or 0)
+                ctype = str(self.headers.get("Content-Type") or "")
+                hdr_fn = self.headers.get("X-Upload-Filename") or "avatar.png"
+                try:
+                    temp_path, _orig_name, _form_fields, fsize = stream_multipart_file_to_temp(
+                        self.rfile,
+                        ctype,
+                        raw_cl,
+                        max_bytes=MAX_AVATAR_UPLOAD_BYTES,
+                        expected_file_fields=("avatar", "image", "file"),
+                        fallback_filename=str(hdr_fn),
+                    )
+                except WebApiError as exc:
+                    if exc.status_code == 413:
+                        raise WebApiValidationError(
+                            "PAYLOAD_TOO_LARGE",
+                            exc.message,
+                            status_code=413,
+                            details=exc.details,
+                        ) from exc
+                    raise
+                try:
+                    res = svc.upload_user_avatar(user, temp_path=temp_path, file_size=fsize)
+                finally:
+                    try:
+                        temp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                self._send_json(200, res, validated_origin=validated_origin)
+                return
 
             if route == "/api/web/ortho/preview":
+                self._enforce_csrf_for_mutation(
+                    validated_origin=validated_origin,
+                    raw_session_token=raw_tok,
+                    mode="multipart_optional",
+                )
+                user = self._resolve_session_user(raw_tok)
                 raw_cl = int(self.headers.get("Content-Length") or 0)
                 ctype = str(self.headers.get("Content-Type") or "")
                 hdr_fn = (
@@ -2885,7 +3798,13 @@ class WebApiHTTPHandler(BaseHTTPRequestHandler):
                 )
                 try:
                     pose = str(form_fields.get("pose") or (query.get("pose") or ["standing_neutral"])[0] or "standing_neutral")
-                    res = svc.create_ortho_preview(temp_path=temp_path, filename=orig_name, pose=pose)
+                    res = svc.create_ortho_preview(
+                        temp_path=temp_path,
+                        filename=orig_name,
+                        pose=pose,
+                        user=user,
+                        ip_key=ip_key,
+                    )
                 finally:
                     try:
                         temp_path.unlink(missing_ok=True)
@@ -2895,6 +3814,7 @@ class WebApiHTTPHandler(BaseHTTPRequestHandler):
                 return
 
             if route == "/api/web/ortho/approve":
+                self._enforce_csrf_for_mutation(validated_origin=validated_origin, raw_session_token=raw_tok, mode="json")
                 body = self._read_json_body()
                 preview_id = str(body.get("preview_id") or "").strip()
                 if not preview_id:
@@ -2905,6 +3825,7 @@ class WebApiHTTPHandler(BaseHTTPRequestHandler):
                 return
 
             if route == "/api/web/ortho/cancel":
+                self._enforce_csrf_for_mutation(validated_origin=validated_origin, raw_session_token=raw_tok, mode="json")
                 body = self._read_json_body()
                 preview_id = str(body.get("preview_id") or "").strip()
                 if not preview_id:
@@ -2914,6 +3835,11 @@ class WebApiHTTPHandler(BaseHTTPRequestHandler):
                 return
 
             if route == "/api/web/upload/video":
+                self._enforce_csrf_for_mutation(
+                    validated_origin=validated_origin,
+                    raw_session_token=raw_tok,
+                    mode="multipart_optional",
+                )
                 raw_cl = int(self.headers.get("Content-Length") or 0)
                 ctype = str(self.headers.get("Content-Type") or "")
                 hdr_fn = (
@@ -2946,15 +3872,19 @@ class WebApiHTTPHandler(BaseHTTPRequestHandler):
                 return
 
             if route in ("/api/web/submit/scene", "/api/submissions/scene"):
+                self._enforce_csrf_for_mutation(validated_origin=validated_origin, raw_session_token=raw_tok, mode="json")
+                user = self._resolve_session_user(raw_tok)
                 body = self._read_json_body()
-                res = svc.submit_custom_scene(body)
+                res = svc.submit_custom_scene(body, user=user, ip_key=ip_key)
                 http_status = int(res.pop("http_status", 200))
                 self._send_json(http_status, res, validated_origin=validated_origin)
                 return
 
             if route == "/api/web/submit/swap":
+                self._enforce_csrf_for_mutation(validated_origin=validated_origin, raw_session_token=raw_tok, mode="json")
+                user = self._resolve_session_user(raw_tok)
                 body = self._read_json_body()
-                res = svc.submit_character_swap(body)
+                res = svc.submit_character_swap(body, user=user, ip_key=ip_key)
                 http_status = int(res.pop("http_status", 200))
                 self._send_json(http_status, res, validated_origin=validated_origin)
                 return
@@ -3004,6 +3934,39 @@ def build_web_api_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--port", type=int, default=None, help=f"Bind TCP port (default: {DEFAULT_WEB_API_PORT})")
     parser.add_argument("--bucket", type=str, default=None, help="Override GCS bucket name")
     parser.add_argument(
+        "--auth-db",
+        dest="auth_db_path",
+        type=str,
+        default=None,
+        help="Path to private SQLite WAL social auth database (default: ~/.platodoom/social_auth.db)",
+    )
+    parser.add_argument(
+        "--google-client-id",
+        dest="google_client_id",
+        type=str,
+        default=None,
+        help="Public Google OAuth 2.0 Web Client ID for RS256 ID token verification",
+    )
+    parser.add_argument(
+        "--reset-password",
+        dest="reset_password_username",
+        type=str,
+        default=None,
+        help="Operator-only recovery: reset password for <username> (reads PLATODOOM_RESET_PASSWORD or prompts) and revoke active sessions",
+    )
+    parser.add_argument(
+        "--backup-auth-db",
+        action="store_true",
+        help="Create a consistent online SQLite .backup() snapshot in ~/.platodoom/backups/ and exit",
+    )
+    parser.add_argument(
+        "--backup-gcs-bucket",
+        dest="backup_gcs_bucket",
+        type=str,
+        default=None,
+        help="Optional PRIVATE GCS bucket target for --backup-auth-db (refuses public allUsers/allAuthenticatedUsers buckets)",
+    )
+    parser.add_argument(
         "--cors-origin",
         dest="cors_origins",
         action="append",
@@ -3043,8 +4006,42 @@ def run_web_api_cli(argv: Optional[Sequence[str]] = None) -> int:
         port=args.port,
         bucket=args.bucket,
         allowed_origins=args.cors_origins,
+        auth_db_path=args.auth_db_path,
+        google_client_id=args.google_client_id,
     )
     service = WebApiService(config=cfg)
+
+    if args.reset_password_username:
+        new_pw = str(os.environ.get("PLATODOOM_RESET_PASSWORD") or "")
+        if not new_pw:
+            new_pw = getpass.getpass(f"New password for @{args.reset_password_username.lstrip('@')}: ")
+        reset_res = service.auth_store.admin_reset_password(args.reset_password_username, new_pw)
+        if args.json:
+            print(json.dumps(reset_res, indent=2))
+        else:
+            print(
+                f"[web-api] Password reset for @{reset_res['username_lower']} "
+                f"(revoked {reset_res['revoked_sessions']} active session(s))."
+            )
+        return 0
+
+    if args.backup_auth_db or args.backup_gcs_bucket:
+        bk_gcs_store: Optional[FilmsGCSStore] = None
+        if args.backup_gcs_bucket:
+            bk_gcs_store = FilmsGCSStore(
+                bucket=str(args.backup_gcs_bucket).strip(),
+                project_id=str(cfg.get("project_id") or "986841091516"),
+                credentials_path=cfg.get("credentials_path"),
+            )
+        bk_res = service.auth_store.backup_database(gcs_backup_store=bk_gcs_store)
+        if args.json:
+            print(json.dumps(bk_res, indent=2))
+        else:
+            print(
+                f"[web-api] Auth DB online backup saved: {bk_res['backup_path']} "
+                f"({bk_res['size_bytes']} bytes, integrity={bk_res['integrity_check']})"
+            )
+        return 0
 
     if args.init_bucket:
         init_res = service.gcs.initialize_bucket_backbone(configure_cors=True, ensure_public_read=True)

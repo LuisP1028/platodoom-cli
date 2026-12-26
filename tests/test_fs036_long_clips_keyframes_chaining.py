@@ -859,27 +859,47 @@ class TestFS036LiveHttpApiAndStateTransitions(unittest.TestCase):
         style_ref = {"name": "ps2_style.png", "object_path": "refs/styles/ps2_style.png", "kind": "style", "category": "styles"}
 
         # Test fail-fast gates identically on BOTH `/api/web/submit/scene` AND `/api/submissions/scene`
+        route_ips = {
+            "/api/web/submit/scene": "203.0.113.1",
+            "/api/submissions/scene": "203.0.113.2",
+        }
         for route in ("/api/web/submit/scene", "/api/submissions/scene"):
-            c, r = _post(route, {"channel_id": "knightcore", "visual_refs": [person_ref], "num_frames": 379, "scenario": "Test"})
+            route_ip = route_ips[route]
+
+            def _post_for_route(r_path: str, payload: Dict[str, Any], _ip: str = route_ip) -> Tuple[int, Dict[str, Any]]:
+                b = json.dumps(payload).encode("utf-8")
+                code, _, raw = _http_request(
+                    f"{api_base}{r_path}",
+                    method="POST",
+                    headers={
+                        "Content-Type": "application/json",
+                        "Content-Length": str(len(b)),
+                        "CF-Connecting-IP": _ip,
+                    },
+                    body=b,
+                )
+                return code, json.loads(raw.decode("utf-8"))
+
+            c, r = _post_for_route(route, {"channel_id": "knightcore", "visual_refs": [person_ref], "num_frames": 379, "scenario": "Test"})
             self.assertEqual((c, r["error"]), (400, "CLIP_DURATION_EXCEEDS_TRAINED_LIMIT"))
 
-            c, r = _post(route, {"channel_id": "knightcore", "visual_refs": [person_ref], "chain_from_previous": True, "scenario": "Test"})
+            c, r = _post_for_route(route, {"channel_id": "knightcore", "visual_refs": [person_ref], "chain_from_previous": True, "scenario": "Test"})
             self.assertEqual((c, r["error"]), (400, "PUBLIC_CHAINING_NOT_SUPPORTED"))
 
-            c, r = _post(route, {"channel_id": "knightcore", "visual_refs": [person_ref], "clips": [{"scenario": "A"}, {"scenario": "B"}], "scenario": "Test"})
+            c, r = _post_for_route(route, {"channel_id": "knightcore", "visual_refs": [person_ref], "clips": [{"scenario": "A"}, {"scenario": "B"}], "scenario": "Test"})
             self.assertEqual((c, r["error"]), (400, "PUBLIC_CHAINING_NOT_SUPPORTED"))
 
-            c, r = _post(route, {"channel_id": "knightcore", "visual_refs": [{**person_ref, "frame_role": "end_frame"}, {**set_ref, "frame_role": "end_frame"}], "scenario": "Test"})
+            c, r = _post_for_route(route, {"channel_id": "knightcore", "visual_refs": [{**person_ref, "frame_role": "end_frame"}, {**set_ref, "frame_role": "end_frame"}], "scenario": "Test"})
             self.assertEqual((c, r["error"]), (400, "DUPLICATE_KEYFRAME_ROLE"))
 
-            c, r = _post(route, {"channel_id": "knightcore", "visual_refs": [person_ref, {**style_ref, "frame_role": "start_frame"}], "scenario": "Test"})
+            c, r = _post_for_route(route, {"channel_id": "knightcore", "visual_refs": [person_ref, {**style_ref, "frame_role": "start_frame"}], "scenario": "Test"})
             self.assertEqual((c, r["error"]), (400, "INVALID_STYLE_FRAME_ROLE"))
 
-            c, r = _post(route, {"channel_id": "knightcore", "visual_refs": [{**person_ref, "frame_role": "middle_frame", "keyframe_time_sec": 4.9}], "num_frames": 124, "scenario": "Test"})
+            c, r = _post_for_route(route, {"channel_id": "knightcore", "visual_refs": [{**person_ref, "frame_role": "middle_frame", "keyframe_time_sec": 4.9}], "num_frames": 124, "scenario": "Test"})
             self.assertEqual((c, r["error"]), (400, "INVALID_KEYFRAME_TIMESTAMP"))
 
             # Valid 15s (362f) with start_frame + reference + end_frame succeeds on BOTH routes!
-            c_ok, r_ok = _post(
+            c_ok, r_ok = _post_for_route(
                 route,
                 {
                     "channel_id": "knightcore",
