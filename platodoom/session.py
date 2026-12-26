@@ -7668,6 +7668,8 @@ class PlatoSession:
                     films_action = "modes"
                 elif low_t == "swap":
                     films_action = "swap"
+                elif low_t == "image":
+                    films_action = "image"
                 elif low_t == "--channel" and tok_i + 1 < len(sub_tokens):
                     requested_channel = sub_tokens[tok_i + 1].strip()
                     tok_i += 1
@@ -7768,6 +7770,8 @@ class PlatoSession:
                         "output": f"[platodoom /films error] {exc.message}",
                     }
                 target_workspace = "channels"
+            elif films_action == "image":
+                target_workspace = "image"
 
             try:
                 st = ensure_films_server(
@@ -7792,6 +7796,7 @@ class PlatoSession:
                 "handled": True,
                 "command": "/films",
                 "action": films_action,
+                "workspace": target_workspace,
                 "channel_id": target_channel,
                 "films": st,
                 "output": format_films_status_text(st),
@@ -7880,7 +7885,7 @@ class PlatoSession:
                 "Built-in slash commands:\n"
                 "  /auth [status|reset|telegram|afk]             Sign into Colab, Telegram bot, or AFK factory onboarding\n"
                 "  /connect [<url>] [--token <tok>]              Connect or reconnect to a manually launched Colab HTTPS tunnel URL\n"
-                "  /films [open|swap|status|stop|modes]          Launch /films Studio GUI (or jump straight to Character Swap channel)\n"
+                "  /films [open|swap|image|status|stop|modes]    Launch /films Studio GUI (Character Swap or Qwen Image Studio)\n"
                 "  /plan [<prompt>]           Switch to read-only Plan Mode (inspect & design without modifying files)\n"
                 "  /build [<prompt>]          Switch to Build Mode (enable write_file, edit_file, and shell commands)\n"
                 "  /model [<alias>]           Show or switch the active model across catalog models\n"
