@@ -179,21 +179,21 @@ FILMS_MODES_REGISTRY: Dict[str, Dict[str, Any]] = {
         "cli_command": "platodoom films image",
         "backing_notebook": "notebooks/Qwen_Image_2_1_Studio.ipynb",
         "notebook_name": "Qwen_Image_2_1_Studio.ipynb",
-        "workflow_engine": "Live Qwen/Qwen-Image-2.1 Full BF16 Image Studio (No-Tunnel GCS Warm Worker)",
+        "workflow_engine": "Live ComfyUI Qwen/Qwen-Image-2.1 Image Studio (No-Tunnel GCS Warm Worker · BF16 / INT8 ConvRot)",
         "sampling_profile": {
-            "label": "40-Step Full BF16 QwenImage21Pipeline (FlowMatchEulerDiscreteScheduler, CFG 1.0 OFF default, 2K Native / 1K Fast)",
-            "sampler": "FlowMatchEulerDiscreteScheduler",
-            "scheduler": "dynamic_shifting",
+            "label": "40-Step ComfyUI Qwen/Qwen-Image-2.1 (euler / simple, CFG 1.0 OFF default, BF16 / INT8 ConvRot, 2K Native / 1K Fast)",
+            "sampler": "euler",
+            "scheduler": "simple",
             "cfg": 1.0,
             "steps": 40,
         },
         "active_adapter_stack": [],
         "required_inputs": [
-            "Prompt (required; wrap literal text in quotes)",
+            "Prompt (required; Compiled Qwen 2.1 default or Raw / Verbatim; wrap literal text in quotes)",
             "0..10 Ordered Reference Images (<image1>..<image10> from GCS refs/ or direct RGBA upload)",
         ],
         "sam_verification_required": False,
-        "primary_use_case": "Live interactive Qwen/Qwen-Image-2.1 text-to-image, single/multi-image editing (up to 10 refs), and native RGBA PNG asset creation",
+        "primary_use_case": "Live interactive ComfyUI Qwen/Qwen-Image-2.1 text-to-image, single/multi-image editing (up to 10 refs), authoritative local prompt compilation, and native RGBA PNG asset creation",
     },
 }
 
@@ -5854,6 +5854,88 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   .img-lightbox-img {{
     max-width: 100%; max-height: 68vh; object-fit: contain; display: block;
   }}
+  /* FS-040 Part 2: Prompt Compiler, Live Syntax Lint & Gallery Disclosure */
+  .img-prompt-mode-row {{
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 8px; margin-bottom: 10px;
+  }}
+  .img-prompt-mode-caption {{
+    font-family: var(--mono); font-size: 10.5px; color: var(--text-dim);
+  }}
+  .img-lint-bar {{
+    margin-top: 6px; padding: 8px 10px; border-radius: 7px;
+    background: rgba(245, 158, 11, 0.10); border: 1px solid rgba(245, 158, 11, 0.40);
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 10px;
+  }}
+  .img-lint-bar.has-error {{
+    background: rgba(220, 38, 38, 0.12); border-color: rgba(239, 68, 68, 0.45);
+  }}
+  .img-lint-messages {{
+    display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 0;
+  }}
+  .img-lint-item {{
+    font-size: 11px; line-height: 1.38; color: #fde68a; word-break: break-word;
+  }}
+  .img-lint-item.error {{
+    color: #fecaca;
+  }}
+  .img-lint-code {{
+    font-family: var(--mono); font-size: 10px; font-weight: 700; margin-right: 5px;
+    opacity: 0.9;
+  }}
+  .img-compiler-bar {{
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+    margin-bottom: 10px; padding: 8px 10px; border-radius: 7px;
+    background: var(--bg-inset); border: 1px solid var(--border);
+  }}
+  .img-compiler-badge-ready {{
+    border-color: rgba(34, 197, 94, 0.45); color: #bbf7d0; background: var(--green-soft);
+  }}
+  .img-compiler-badge-unavail {{
+    border-color: rgba(245, 158, 11, 0.45); color: #fde68a; background: var(--amber-soft);
+  }}
+  .img-compiled-wrap {{
+    margin-bottom: 12px; padding: 9px 10px; border-radius: 8px;
+    background: rgba(56, 189, 248, 0.06); border: 1px solid rgba(56, 189, 248, 0.30);
+    display: flex; flex-direction: column; gap: 7px;
+  }}
+  .img-compiled-head {{
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px;
+  }}
+  .img-compiled-head label {{
+    font-size: 11.5px; font-weight: 600; color: #bae6fd;
+  }}
+  .img-compiled-chips {{
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  }}
+  .img-stale-badge {{
+    font-family: var(--mono); font-size: 10px; font-weight: 700;
+    padding: 2px 7px; border-radius: 999px;
+    background: var(--amber-soft); color: #fde68a; border: 1px solid rgba(245, 158, 11, 0.45);
+  }}
+  .img-job-prompts-disclosure {{
+    border: 1px solid var(--border); border-radius: 7px;
+    background: var(--bg-card); padding: 6px 9px;
+  }}
+  .img-job-prompts-disclosure summary {{
+    cursor: pointer; font-family: var(--mono); font-size: 10.5px; font-weight: 600;
+    color: var(--text-dim); user-select: none;
+  }}
+  .img-job-prompts-disclosure[open] summary {{
+    color: var(--text); margin-bottom: 7px;
+  }}
+  .img-job-prompt-pair {{
+    display: flex; flex-direction: column; gap: 6px;
+  }}
+  .img-job-prompt-block {{
+    font-size: 11.5px; line-height: 1.42; color: var(--text);
+    background: var(--bg-inset); border: 1px solid var(--border); border-radius: 6px;
+    padding: 6px 8px; word-break: break-word;
+  }}
+  .img-job-prompt-block strong {{
+    display: block; font-family: var(--mono); font-size: 10px; color: var(--text-dim);
+    text-transform: uppercase; margin-bottom: 3px;
+  }}
 </style>
 </head>
 <body>
@@ -7039,7 +7121,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             </span>
             <span id="imgSessionMeta" class="img-session-meta">Checking live Colab session...</span>
           </div>
-          <span id="imgLicensePill" class="img-license-pill" title="Official full unquantized BF16 Qwen/Qwen-Image-2.1 checkpoint (Qwen Research License Agreement, Non-Commercial / Research Use Only)">Qwen/Qwen-Image-2.1 &middot; Full BF16 &middot; 40 Steps &middot; Non-Commercial Research License</span>
+          <span id="imgLicensePill" class="img-license-pill" title="ComfyUI Qwen/Qwen-Image-2.1 (BF16 / INT8 ConvRot · Qwen Research License Agreement, Non-Commercial / Research Use Only)">Qwen/Qwen-Image-2.1 &middot; ComfyUI &middot; 40 Steps &middot; Non-Commercial Research License</span>
         </div>
         <div class="img-session-row">
           <div class="img-session-controls">
@@ -7052,6 +7134,14 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
                 <option value="60">60m</option>
                 <option value="120">120m</option>
                 <option value="180">180m</option>
+              </select>
+            </label>
+            <label class="img-idle-wrap" for="imgWeightPrecisionSelect">
+              <span>Weights:</span>
+              <select id="imgWeightPrecisionSelect">
+                <option value="bf16" selected>BF16 (Default)</option>
+                <option value="int8_convrot">INT8 (Compact)</option>
+                <option value="auto">Auto</option>
               </select>
             </label>
             <button id="imgBootOpenColabBtn" type="button" class="btn-sm btn-colab">Boot &amp; Open in Colab &#8599;</button>
@@ -7114,9 +7204,44 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
               <span id="imgResolvedSizeBadge" class="meta-chip">2048 &times; 2048</span>
             </div>
             <div class="panel-body">
+              <div class="img-prompt-mode-row">
+                <div id="imgPromptModeGroup" class="img-tier-group" role="group" aria-label="Prompt Mode">
+                  <button id="imgPromptModeCompiledBtn" type="button" class="img-tier-btn active" data-prompt-mode="compiled">Compiled (Qwen 2.1)</button>
+                  <button id="imgPromptModeRawBtn" type="button" class="img-tier-btn" data-prompt-mode="raw">Raw / Verbatim</button>
+                </div>
+                <span id="imgPromptModeCaption" class="img-prompt-mode-caption">Local multimodal compile &middot; zero Colab GPU cost</span>
+              </div>
+
               <div class="field">
                 <label for="imgPromptInput">Prompt</label>
                 <textarea id="imgPromptInput" rows="4" placeholder="Describe the finished frame or edit instruction..."></textarea>
+                <div id="imgLintBar" class="img-lint-bar" role="status" aria-live="polite" style="display:none;">
+                  <div id="imgLintMessages" class="img-lint-messages"></div>
+                  <button id="imgFixTagsBtn" type="button" class="btn-xs btn-amber" style="display:none;">Fix Tags</button>
+                </div>
+              </div>
+
+              <div id="imgCompilerBar" class="img-compiler-bar">
+                <button id="imgCompilePromptBtn" type="button" class="btn-xs btn-blue">Compile Prompt</button>
+                <label class="img-idle-wrap" for="imgCompilerBackendSelect">
+                  <span>Compiler:</span>
+                  <select id="imgCompilerBackendSelect">
+                    <option value="agy-local" selected>Local agy</option>
+                    <option value="gemini">Gemini</option>
+                  </select>
+                </label>
+                <span id="imgCompilerBackendBadge" class="meta-chip">Local agy</span>
+              </div>
+
+              <div id="imgCompiledPreviewWrap" class="img-compiled-wrap" style="display:none;">
+                <div class="img-compiled-head">
+                  <label for="imgCompiledPromptInput">Compiled Qwen-Image-2.1 Prompt (Editable)</label>
+                  <div class="img-compiled-chips">
+                    <span id="imgCompiledRatioChip" class="meta-chip" style="display:none;"></span>
+                    <span id="imgCompiledStaleBadge" class="img-stale-badge" style="display:none;">Out of date &mdash; Recompile</span>
+                  </div>
+                </div>
+                <textarea id="imgCompiledPromptInput" rows="4" placeholder="Compiled Qwen-Image-2.1 prompt appears here..."></textarea>
               </div>
 
               <div class="img-size-line">
@@ -7170,14 +7295,33 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
                   <label for="imgNegativePromptInput">Negative Prompt (requires true_cfg_scale &gt; 1.0; 2&times; render time)</label>
                   <textarea id="imgNegativePromptInput" rows="2" placeholder="Set true_cfg_scale &gt; 1.0 to enable negative prompt..." disabled></textarea>
                 </div>
-                <div class="field" style="margin-bottom:0;">
+                <div class="field">
                   <label for="imgConditionResSelect">Condition Image Resolution</label>
                   <select id="imgConditionResSelect">
                     <option value="1024" selected>1024 px (Default)</option>
-                    <option value="1536">1536 px (1&ndash;3 refs only)</option>
-                    <option value="2048">2048 px (1&ndash;3 refs high-detail)</option>
+                    <option value="0">Native (0 &mdash; No Upscale)</option>
+                    <option value="1536">1536 px (High Detail)</option>
+                    <option value="2048">2048 px (Ultra Detail)</option>
                   </select>
-                  <div id="imgConditionResHint" style="margin-top:4px;font-size:11px;color:var(--text-dim);">Applies when reference images are attached; capped at 1024 px for 4+ references.</div>
+                  <div id="imgConditionResHint" style="margin-top:4px;font-size:11px;color:var(--text-dim);">Applies when 1&ndash;10 reference images are attached. Native (0) keeps small references un-upscaled.</div>
+                </div>
+                <div class="img-controls-row" style="margin-top:10px;">
+                  <div class="field" style="margin-bottom:0;">
+                    <label for="imgKvCacheDeviceSelect">KV Cache Device</label>
+                    <select id="imgKvCacheDeviceSelect">
+                      <option value="auto" selected>Auto (VRAM + RAM Spill)</option>
+                      <option value="gpu">GPU Only</option>
+                      <option value="cpu">System RAM</option>
+                      <option value="off">Off (Recompute)</option>
+                    </select>
+                  </div>
+                  <div class="field" style="margin-bottom:0;">
+                    <label for="imgKvCacheDtypeSelect">KV Cache Precision</label>
+                    <select id="imgKvCacheDtypeSelect">
+                      <option value="default" selected>Lossless (BF16)</option>
+                      <option value="int8">INT8 (Half Size)</option>
+                    </select>
+                  </div>
                 </div>
               </details>
 
@@ -17907,7 +18051,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }});
   }}
 
-  // --- FS-037 Part 2: Qwen/Qwen-Image-2.1 Live Image Studio Controller ---
+  // --- FS-037 / FS-040: ComfyUI Qwen/Qwen-Image-2.1 Live Image Studio Controller ---
   const IMG_ASPECT_PRESETS = {{
     "2k": [
       ["1:1", 2048, 2048],
@@ -17933,8 +18077,22 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     status: null,
     jobs: [],
     references: [],
+    weightPrecision: "bf16",
+    promptMode: "compiled",
+    compilerBackend: "agy-local",
+    compilerBackends: null,
+    compiling: false,
+    compiledPrompt: "",
+    compilerRatioSuggestion: null,
+    compiledRecommendedDims: null,
+    compiledSourceFingerprint: "",
+    compiledStale: false,
+    compiledManuallyEdited: false,
+    lintResult: {{ valid: true, warnings: [], suggested_prompt: null }},
+    lintDebounceTimer: null,
+    lintSeq: 0,
     resolutionTier: "2k",
-    aspectRatioSpec: "1:1",
+    aspectRatioSpec: "auto",
     aspectUserPickedFixed: false,
     transparentBackground: false,
     numImages: 1,
@@ -17943,6 +18101,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     trueCfgScale: 1.0,
     negativePrompt: "",
     conditionResolution: 1024,
+    kvCacheDevice: "auto",
+    kvCacheDtype: "default",
     activeJobId: null,
     submitting: false,
     uploading: false,
@@ -17958,6 +18118,11 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     lightboxTarget: null,
     promoteTarget: null,
   }};
+
+  function parseImgConditionResolution(rawVal) {{
+    const parsed = Number.parseInt(String(rawVal ?? ""), 10);
+    return [0, 1024, 1536, 2048].includes(parsed) ? parsed : 1024;
+  }}
 
   function buildImgMediaUrl(gcsPath, download = false) {{
     const base = `/api/image-studio/media?path=${{encodeURIComponent(String(gcsPath || ""))}}`;
@@ -17983,9 +18148,50 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     return [w, h];
   }}
 
+  function resolveImgAutoDimsForTier(tier) {{
+    const sugg = imgState.compilerRatioSuggestion;
+    const table = IMG_ASPECT_PRESETS[tier] || IMG_ASPECT_PRESETS["2k"];
+    if (sugg && typeof sugg === "object") {{
+      const rf = String(sugg.ratio_follow || "").trim();
+      const rfM = /^<image([1-9]|10)>$/.exec(rf);
+      if (rfM) {{
+        const idx = Number(rfM[1]) - 1;
+        const ref = imgState.references[idx];
+        if (ref && ref.width > 0 && ref.height > 0) {{
+          return computeImgMatchDims(ref.width, ref.height, tier);
+        }}
+        return tier === "1k" ? [1024, 1024] : [2048, 2048];
+      }}
+      const wh = String(sugg.wh_ratio || "").trim();
+      if (wh) {{
+        const found = table.find((row) => row[0] === wh);
+        if (found) return [found[1], found[2]];
+        const whM = /^([1-9]\\d*):([1-9]\\d*)$/.exec(wh);
+        if (whM) {{
+          return computeImgMatchDims(Number(whM[1]), Number(whM[2]), tier);
+        }}
+      }}
+    }}
+    if (imgState.compiledRecommendedDims && imgState.compiledRecommendedDims.resolution_tier === tier) {{
+      const cw = Number(imgState.compiledRecommendedDims.width || 0);
+      const ch = Number(imgState.compiledRecommendedDims.height || 0);
+      if (cw > 0 && ch > 0) return [cw, ch];
+    }}
+    if (imgState.references.length > 0) {{
+      const r0 = imgState.references[0];
+      if (r0 && r0.width > 0 && r0.height > 0) {{
+        return computeImgMatchDims(r0.width, r0.height, tier);
+      }}
+    }}
+    return tier === "1k" ? [1024, 1024] : [2048, 2048];
+  }}
+
   function resolveImgTargetDims() {{
     const tier = imgState.resolutionTier === "1k" ? "1k" : "2k";
-    const spec = String(imgState.aspectRatioSpec || "1:1");
+    const spec = String(imgState.aspectRatioSpec || (imgState.promptMode === "compiled" ? "auto" : "1:1"));
+    if (spec === "auto") {{
+      return resolveImgAutoDimsForTier(tier);
+    }}
     const matchRe = /^match_image_([1-9]|10)$/;
     const mm = matchRe.exec(spec);
     if (mm) {{
@@ -18001,6 +18207,395 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     return found ? [found[1], found[2]] : (tier === "1k" ? [1024, 1024] : [2048, 2048]);
   }}
 
+  function lintImgPromptClient(prompt, referenceCount) {{
+    const text = String(prompt || "");
+    const n = Number.isInteger(referenceCount) ? Math.max(0, Math.min(10, referenceCount)) : 0;
+    const mode = n === 0 ? "t2i" : (n === 1 ? "single_edit" : "multi_ref");
+    if (!text.trim()) {{
+      return {{ ok: true, valid: true, reference_count: n, mode, warnings: [], suggested_prompt: null }};
+    }}
+
+    const stripQuotes = (s) => s.replace(/"[^"\\r\\n]*"/g, " ");
+    const unquoted = stripQuotes(text);
+    const canonicalSlots = new Set();
+    const malformed = [];
+    const malformedSeen = new Set();
+    const outOfRange = [];
+    const oorSeen = new Set();
+
+    const bracketRe = /([<\\[])\\s*(image|picture)\\s*(\\d+)\\s*([>\\]])/gi;
+    let m;
+    while ((m = bracketRe.exec(text)) !== null) {{
+      const raw = m[0];
+      const numStr = m[3];
+      const k = Number.parseInt(numStr, 10);
+      const isCanonical = raw === `<image${{k}}>` && k >= 1 && numStr === String(k);
+      if (n === 0 || k < 1 || k > n) {{
+        if (!oorSeen.has(raw)) {{ oorSeen.add(raw); outOfRange.push(raw); }}
+        if (n >= 1 && !isCanonical && !malformedSeen.has(raw)) {{
+          malformedSeen.add(raw);
+          malformed.push(raw);
+        }}
+      }} else if (isCanonical) {{
+        canonicalSlots.add(k);
+      }} else if (!malformedSeen.has(raw)) {{
+        malformedSeen.add(raw);
+        malformed.push(raw);
+      }}
+    }}
+
+    if (n >= 1) {{
+      const picRe = /(?:^|[^<\\[])\\b(Picture\\s+(\\d+))\\b(?!\\s*[>\\]])/gi;
+      while ((m = picRe.exec(unquoted)) !== null) {{
+        const raw = m[1];
+        const k = Number.parseInt(m[2], 10);
+        if (!malformedSeen.has(raw)) {{ malformedSeen.add(raw); malformed.push(raw); }}
+        if ((k < 1 || k > n) && !oorSeen.has(raw)) {{ oorSeen.add(raw); outOfRange.push(raw); }}
+      }}
+    }}
+
+    const warnings = [];
+    let valid = true;
+    let suggested = null;
+
+    if (n >= 1 && malformed.length > 0) {{
+      if (n >= 2) {{
+        const quotedRanges = [];
+        const qRe = /"[^"\\r\\n]*"/g;
+        let qm;
+        while ((qm = qRe.exec(text)) !== null) quotedRanges.push([qm.index, qm.index + qm[0].length]);
+        const inQuoted = (pos) => quotedRanges.some(([s, e]) => pos >= s && pos < e);
+        const fixed = text.replace(
+          /([<\\[])\\s*(?:image|picture)\\s*(\\d+)\\s*([>\\]])|\\bPicture\\s+(\\d+)\\b/gi,
+          (full, _op, bnum, _cl, pnum, offset) => {{
+            if (bnum !== undefined) {{
+              const k = Number.parseInt(bnum, 10);
+              return (k >= 1 && k <= n) ? `<image${{k}}>` : full;
+            }}
+            if (pnum !== undefined && !inQuoted(offset)) {{
+              const k = Number.parseInt(pnum, 10);
+              return (k >= 1 && k <= n) ? `<image${{k}}>` : full;
+            }}
+            return full;
+          }}
+        );
+        if (fixed !== text) suggested = fixed;
+        warnings.push({{
+          code: "SPACED_IMAGE_TAG",
+          severity: "warning",
+          message: `Found malformed or legacy reference tag(s) (${{malformed.slice(0, 4).join(", ")}}). Qwen-Image-2.1 requires zero-space lowercase tags <image1>..<image${{n}}>.`,
+        }});
+      }} else {{
+        warnings.push({{
+          code: "SPACED_IMAGE_TAG",
+          severity: "warning",
+          message: `Found malformed reference tag(s) (${{malformed.slice(0, 4).join(", ")}}). Single-Image Edit should use natural phrasing ('the image', 'the person') without explicit slot tags.`,
+        }});
+      }}
+    }}
+
+    if (outOfRange.length > 0) {{
+      valid = false;
+      warnings.push({{
+        code: "OUT_OF_RANGE_IMAGE_TAG",
+        severity: "error",
+        message: n === 0
+          ? `Found reference slot tag(s) (${{outOfRange.slice(0, 4).join(", ")}}), but 0 reference images are attached.`
+          : `Found out-of-range reference tag(s) (${{outOfRange.slice(0, 4).join(", ")}}), but only ${{n}} reference image(s) are attached.`,
+      }});
+    }}
+
+    if (n >= 2) {{
+      const missing = [];
+      for (let k = 1; k <= n; k += 1) {{
+        if (!canonicalSlots.has(k)) missing.push(`<image${{k}}>`);
+      }}
+      if (missing.length > 0) {{
+        warnings.push({{
+          code: "UNREFERENCED_MULTI_REF_SLOTS",
+          severity: "warning",
+          message: `Attached multi-reference slot(s) not referenced with canonical tags: ${{missing.join(", ")}}.`,
+        }});
+      }}
+    }}
+
+    if (n === 1 && canonicalSlots.has(1)) {{
+      warnings.push({{
+        code: "SINGLE_EDIT_EXPLICIT_TAG",
+        severity: "warning",
+        message: "Single-Image Edit works best without <image1> — refer naturally to 'the image' or 'the person'.",
+      }});
+    }}
+
+    const ratioHits = [];
+    const ratioSeen = new Set();
+    const ratioPats = [
+      /(?<![\\d:.])(?:16:9|9:16|4:3|3:4|3:2|2:3|1:1|21:9|4:5|5:4)(?![\\d:.])(?!\\s*(?:am|pm|a\\.m\\.|p\\.m\\.))/gi,
+      /(?<!\\d)\\d{{3,4}}\\s*[xX×]\\s*\\d{{3,4}}(?!\\d)/g,
+      /(?<![\\$€£¥\\w])(?:1k|2k|4k|8k|1080p|1440p|2160p|4320p|uhd)\\b/gi,
+    ];
+    for (const pat of ratioPats) {{
+      while ((m = pat.exec(unquoted)) !== null) {{
+        const tok = m[0].trim();
+        const low = tok.toLowerCase();
+        if (tok && !ratioSeen.has(low)) {{
+          ratioSeen.add(low);
+          ratioHits.push(tok);
+        }}
+      }}
+    }}
+    if (ratioHits.length > 0) {{
+      warnings.push({{
+        code: "RATIO_OR_RES_IN_PROMPT",
+        severity: "warning",
+        message: `Prompt includes aspect-ratio or resolution text (${{ratioHits.slice(0, 4).join(", ")}}). Use the Aspect Ratio / Resolution selectors instead.`,
+      }});
+    }}
+
+    return {{ ok: true, valid, reference_count: n, mode, warnings, suggested_prompt: suggested }};
+  }}
+
+  function renderImgLintBar() {{
+    const bar = $("imgLintBar");
+    const msgs = $("imgLintMessages");
+    const fixBtn = $("imgFixTagsBtn");
+    if (!bar || !msgs) return;
+    const res = imgState.lintResult || {{ valid: true, warnings: [], suggested_prompt: null }};
+    const warnings = Array.isArray(res.warnings) ? res.warnings : [];
+    if (!warnings.length) {{
+      bar.style.display = "none";
+      bar.classList.remove("has-error");
+      msgs.textContent = "";
+      if (fixBtn) fixBtn.style.display = "none";
+      return;
+    }}
+    const hasErr = warnings.some((w) => String(w.severity || "").toLowerCase() === "error");
+    bar.style.display = "flex";
+    bar.classList.toggle("has-error", hasErr);
+    msgs.textContent = "";
+    warnings.forEach((w) => {{
+      const row = document.createElement("div");
+      const sev = String(w.severity || "warning").toLowerCase();
+      row.className = sev === "error" ? "img-lint-item error" : "img-lint-item";
+      row.dataset.lintCode = String(w.code || "");
+      const codeSpan = document.createElement("span");
+      codeSpan.className = "img-lint-code";
+      codeSpan.textContent = `[${{w.code || "LINT"}}]`;
+      row.appendChild(codeSpan);
+      row.appendChild(document.createTextNode(String(w.message || "")));
+      msgs.appendChild(row);
+    }});
+    if (fixBtn) {{
+      const curPrompt = $("imgPromptInput") ? $("imgPromptInput").value : "";
+      const canFix = Boolean(res.suggested_prompt && res.suggested_prompt !== curPrompt);
+      fixBtn.style.display = canFix ? "inline-flex" : "none";
+    }}
+  }}
+
+  function triggerImgPromptLint(immediateServerSync = false) {{
+    const promptVal = $("imgPromptInput") ? $("imgPromptInput").value : "";
+    const refCount = imgState.references.length;
+    imgState.lintResult = lintImgPromptClient(promptVal, refCount);
+    renderImgLintBar();
+
+    if (imgState.lintDebounceTimer) {{
+      clearTimeout(imgState.lintDebounceTimer);
+      imgState.lintDebounceTimer = null;
+    }}
+    const seq = ++imgState.lintSeq;
+    const runServerSync = async () => {{
+      imgState.lintDebounceTimer = null;
+      try {{
+        const res = await apiFetch("/api/image-studio/lint-prompt", {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify({{
+            prompt: promptVal,
+            reference_count: refCount,
+          }}),
+        }});
+        if (seq !== imgState.lintSeq) return;
+        if (res && res.ok) {{
+          imgState.lintResult = res;
+          renderImgLintBar();
+        }}
+      }} catch (_err) {{
+        // Preserve deterministic client mirror on transient error
+      }}
+    }};
+    if (immediateServerSync) {{
+      runServerSync();
+    }} else {{
+      imgState.lintDebounceTimer = setTimeout(runServerSync, 180);
+    }}
+  }}
+
+  function currentImgCompileFingerprint() {{
+    return JSON.stringify({{
+      prompt: ($("imgPromptInput") ? $("imgPromptInput").value : "").trim(),
+      refs: imgState.references.map((r) => r.gcs_object_path),
+      rgba: Boolean($("imgTransparentCheck") && $("imgTransparentCheck").checked),
+    }});
+  }}
+
+  function clearImgCompiledCache() {{
+    imgState.compiledPrompt = "";
+    imgState.compilerRatioSuggestion = null;
+    imgState.compiledRecommendedDims = null;
+    imgState.compiledSourceFingerprint = "";
+    imgState.compiledStale = false;
+    imgState.compiledManuallyEdited = false;
+    if ($("imgCompiledPromptInput")) $("imgCompiledPromptInput").value = "";
+    renderImgPromptCompilerControls();
+  }}
+
+  function refreshImgCompiledStaleness() {{
+    if (!imgState.compiledPrompt) {{
+      imgState.compiledStale = false;
+    }} else {{
+      imgState.compiledStale = currentImgCompileFingerprint() !== imgState.compiledSourceFingerprint;
+    }}
+    if ($("imgCompiledStaleBadge")) {{
+      $("imgCompiledStaleBadge").style.display = imgState.compiledStale ? "inline-flex" : "none";
+    }}
+  }}
+
+  function renderImgPromptCompilerControls() {{
+    const isCompiled = imgState.promptMode === "compiled";
+    if ($("imgPromptModeCompiledBtn")) $("imgPromptModeCompiledBtn").classList.toggle("active", isCompiled);
+    if ($("imgPromptModeRawBtn")) $("imgPromptModeRawBtn").classList.toggle("active", !isCompiled);
+    if ($("imgPromptModeCaption")) {{
+      $("imgPromptModeCaption").textContent = isCompiled
+        ? "Local multimodal compile · zero Colab GPU cost"
+        : "Direct verbatim prompt · zero LLM compile";
+    }}
+    if ($("imgCompilerBar")) {{
+      $("imgCompilerBar").style.display = isCompiled ? "flex" : "none";
+    }}
+    if ($("imgCompilerBackendSelect")) {{
+      $("imgCompilerBackendSelect").value = imgState.compilerBackend;
+    }}
+    if ($("imgCompilePromptBtn")) {{
+      $("imgCompilePromptBtn").disabled = Boolean(imgState.compiling);
+      $("imgCompilePromptBtn").textContent = imgState.compiling ? "Compiling..." : "Compile Prompt";
+    }}
+
+    const badge = $("imgCompilerBackendBadge");
+    if (badge) {{
+      const backends = (imgState.compilerBackends && imgState.compilerBackends.backends) || {{}};
+      const info = backends[imgState.compilerBackend] || null;
+      const baseLabel = imgState.compilerBackend === "gemini" ? "Gemini" : "Local agy";
+      badge.classList.remove("img-compiler-badge-ready", "img-compiler-badge-unavail");
+      if (info && info.available) {{
+        badge.textContent = `${{info.label || baseLabel}} · Ready`;
+        badge.classList.add("img-compiler-badge-ready");
+      }} else if (info && info.available === false) {{
+        badge.textContent = `${{info.label || baseLabel}} · Unavailable`;
+        badge.classList.add("img-compiler-badge-unavail");
+      }} else {{
+        badge.textContent = baseLabel;
+      }}
+    }}
+
+    const wrap = $("imgCompiledPreviewWrap");
+    if (wrap) {{
+      const showPreview = isCompiled && Boolean(imgState.compiledPrompt);
+      wrap.style.display = showPreview ? "flex" : "none";
+    }}
+    const ratioChip = $("imgCompiledRatioChip");
+    if (ratioChip) {{
+      const sugg = imgState.compilerRatioSuggestion;
+      const rf = sugg && sugg.ratio_follow ? String(sugg.ratio_follow) : "";
+      const wh = sugg && sugg.wh_ratio ? String(sugg.wh_ratio) : "";
+      const recLabel = rf ? `Match ${{rf}}` : (wh || "");
+      if (isCompiled && recLabel) {{
+        const locked = imgState.aspectRatioSpec !== "auto";
+        ratioChip.textContent = locked
+          ? `Recommended: ${{recLabel}} · Locked: ${{imgState.aspectRatioSpec}}`
+          : `Recommended: ${{recLabel}}`;
+        ratioChip.style.display = "inline-flex";
+      }} else {{
+        ratioChip.style.display = "none";
+      }}
+    }}
+    refreshImgCompiledStaleness();
+  }}
+
+  function setImgPromptMode(nextMode) {{
+    const norm = nextMode === "raw" ? "raw" : "compiled";
+    if (imgState.promptMode === norm) return;
+    imgState.promptMode = norm;
+    if (norm === "raw") {{
+      if (imgState.aspectRatioSpec === "auto") {{
+        imgState.aspectRatioSpec = imgState.references.length > 0 ? "match_image_1" : "1:1";
+      }}
+    }} else if (!imgState.aspectUserPickedFixed) {{
+      imgState.aspectRatioSpec = "auto";
+    }}
+    renderImgPromptCompilerControls();
+    renderImgSizingControls();
+    triggerImgPromptLint(false);
+  }}
+
+  async function compileImageStudioPrompt() {{
+    clearAlert();
+    const promptVal = ($("imgPromptInput") ? $("imgPromptInput").value : "").trim();
+    if (!promptVal) {{
+      showAlert("Enter a prompt before clicking Compile Prompt.", "warn");
+      if ($("imgPromptInput")) $("imgPromptInput").focus();
+      return null;
+    }}
+    imgState.compiling = true;
+    renderImgPromptCompilerControls();
+    try {{
+      const res = await apiFetch("/api/image-studio/compile-prompt", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{
+          prompt: promptVal,
+          references: imgState.references.map((r) => ({{
+            gcs_object_path: r.gcs_object_path,
+            source_kind: r.source_kind,
+            filename: r.filename,
+            width: r.width || undefined,
+            height: r.height || undefined,
+            has_alpha: Boolean(r.has_alpha),
+          }})),
+          transparent_background: Boolean($("imgTransparentCheck") && $("imgTransparentCheck").checked),
+          resolution_tier: imgState.resolutionTier,
+          backend: imgState.compilerBackend,
+        }}),
+      }});
+      imgState.compiledPrompt = String(res.compiled_prompt || "");
+      imgState.compilerRatioSuggestion = res.compiler_ratio_suggestion || {{
+        wh_ratio: String(res.wh_ratio || ""),
+        ratio_follow: String(res.ratio_follow || ""),
+      }};
+      imgState.compiledRecommendedDims = res.recommended_dimensions || null;
+      imgState.compiledSourceFingerprint = currentImgCompileFingerprint();
+      imgState.compiledStale = false;
+      imgState.compiledManuallyEdited = false;
+      if ($("imgCompiledPromptInput")) {{
+        $("imgCompiledPromptInput").value = imgState.compiledPrompt;
+      }}
+      renderImgPromptCompilerControls();
+      renderImgSizingControls();
+      const repairNote = res.repaired ? " (repaired once)" : "";
+      showAlert(
+        `Compiled prompt via ${{res.compiler_backend || imgState.compilerBackend}}${{repairNote}} in ${{Math.round(Number(res.elapsed_ms || 0))}} ms. Review/edit below or click Generate/Run Edit.`,
+        "success",
+        {{ autoHideMs: 5000 }}
+      );
+      return res;
+    }} catch (err) {{
+      showAlert(err.message || "Prompt compilation failed. Retry or switch to Raw / Verbatim mode.", "error");
+      return null;
+    }} finally {{
+      imgState.compiling = false;
+      renderImgPromptCompilerControls();
+    }}
+  }}
+
   function pauseImageStudioPolling() {{
     if (imgState.statusPollTimer) {{
       clearTimeout(imgState.statusPollTimer);
@@ -18009,6 +18604,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     if (imgState.jobPollTimer) {{
       clearTimeout(imgState.jobPollTimer);
       imgState.jobPollTimer = null;
+    }}
+    if (imgState.lintDebounceTimer) {{
+      clearTimeout(imgState.lintDebounceTimer);
+      imgState.lintDebounceTimer = null;
     }}
   }}
 
@@ -18042,11 +18641,20 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
   function enterImageStudioWorkspace() {{
     renderImgRefTray();
+    renderImgPromptCompilerControls();
     renderImgSizingControls();
     renderImgAdvancedControls();
     renderImgLibPicker();
+    triggerImgPromptLint(false);
     loadImageStudioStatus().then(() => scheduleImgStatusPoll());
     loadImageStudioJobs();
+  }}
+
+  function formatImgPrecisionLabel(rawPrec) {{
+    const p = String(rawPrec || "bf16").trim().toLowerCase();
+    if (p === "int8_convrot" || p === "int8") return "INT8";
+    if (p === "auto") return "AUTO";
+    return "BF16";
   }}
 
   function formatImgSessionLabel(st) {{
@@ -18054,28 +18662,32 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const eff = String(st.effective_state || st.state || "offline").toLowerCase();
     const sess = st.session || {{}};
     const ar = st.autorun || {{}};
+    const precLbl = formatImgPrecisionLabel(sess.precision || st.precision || "bf16");
+    const backendRaw = String(sess.backend || st.backend || "comfyui").trim().toLowerCase();
+    const engineLbl = backendRaw === "diffusers" ? "Diffusers" : "ComfyUI";
     if (st.is_stale || eff === "stale") {{
       return {{ text: "Offline (Session Lost)", dot: "warn" }};
     }}
     if (eff === "ready") {{
       const gpu = sess.gpu_name ? String(sess.gpu_name) : "GPU";
       const vram = Number(sess.gpu_vram_gb || 0);
-      const vramTxt = vram > 0 ? ` (${{Math.round(vram)}} GB)` : "";
-      return {{ text: `Ready · ${{gpu}}${{vramTxt}}`, dot: "online" }};
+      const vramTxt = vram > 0 ? ` (${{Math.round(vram)}} GiB)` : "";
+      return {{ text: `${{engineLbl}} · ${{precLbl}} · ${{gpu}}${{vramTxt}}`, dot: "online" }};
     }}
     if (eff === "generating") {{
       const activeJob = imgState.jobs.find((j) => j.job_id === (sess.active_job_id || imgState.activeJobId));
       const prog = activeJob && activeJob.progress ? activeJob.progress : null;
       if (prog && prog.step_total) {{
-        return {{ text: `Generating (Step ${{prog.step_current || 0}}/${{prog.step_total}})`, dot: "tally" }};
+        return {{ text: `${{engineLbl}} · ${{precLbl}} · Generating (Step ${{prog.step_current || 0}}/${{prog.step_total}})`, dot: "tally" }};
       }}
-      return {{ text: "Generating", dot: "tally" }};
+      return {{ text: `${{engineLbl}} · ${{precLbl}} · Generating`, dot: "tally" }};
     }}
     if (eff === "downloading_model") {{
-      return {{ text: "Downloading Model (33.2 GB)", dot: "warn" }};
+      const sizeTxt = precLbl === "INT8" ? "INT8 · 16.1 GiB" : "BF16 · 30.2 GiB";
+      return {{ text: `Downloading Weights (${{sizeTxt}})`, dot: "warn" }};
     }}
     if (eff === "loading_pipeline") {{
-      return {{ text: "Loading Pipeline", dot: "warn" }};
+      return {{ text: `Loading ${{engineLbl}}`, dot: "warn" }};
     }}
     if (eff === "booting") {{
       return {{ text: "Booting", dot: "warn" }};
@@ -18123,7 +18735,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       metaParts.push(String(ar.message));
     }} else {{
       const qCnt = Number((st && st.inbox_count) || 0);
-      metaParts.push(qCnt > 0 ? `${{qCnt}} job(s) queued — boot Colab to start processing.` : "Warm A100 Colab worker offline.");
+      metaParts.push(qCnt > 0 ? `${{qCnt}} job(s) queued — boot Colab to start processing.` : "ComfyUI Colab worker offline.");
     }}
     if ($("imgSessionMeta")) $("imgSessionMeta").textContent = metaParts.join(" · ");
 
@@ -18147,6 +18759,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     if ($("imgStopAutorunBtn")) {{
       $("imgStopAutorunBtn").style.display = arActive ? "inline-flex" : "none";
     }}
+    if ($("imgWeightPrecisionSelect")) {{
+      $("imgWeightPrecisionSelect").disabled = Boolean(isLive || arActive);
+      $("imgWeightPrecisionSelect").value = imgState.weightPrecision;
+    }}
     if ($("imgBootOpenColabBtn")) {{
       $("imgBootOpenColabBtn").disabled = Boolean(isLive || arActive);
     }}
@@ -18157,6 +18773,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       $("imgQueueHint").textContent = isLive
         ? "Worker online — jobs execute in strict FIFO order."
         : "Queue-before-boot enabled: jobs wait in GCS and run once Colab is Ready.";
+    }}
+    if (st && st.compiler_backends) {{
+      imgState.compilerBackends = st.compiler_backends;
+      renderImgPromptCompilerControls();
     }}
   }}
 
@@ -18182,6 +18802,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   async function bootImageStudioSession(mode) {{
     clearAlert();
     const idleMin = Number($("imgIdleTimeoutSelect") ? $("imgIdleTimeoutSelect").value : 30) || 30;
+    const precision = ($("imgWeightPrecisionSelect") ? $("imgWeightPrecisionSelect").value : imgState.weightPrecision) || "bf16";
+    imgState.weightPrecision = precision;
     let preopened = null;
     if (mode === "open_tab") {{
       preopened = window.open("", "_blank");
@@ -18195,6 +18817,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         body: JSON.stringify({{
           mode,
           idle_timeout_min: idleMin,
+          precision,
         }}),
       }});
       if (res.download_url) imgState.lastDownloadUrl = String(res.download_url);
@@ -18277,29 +18900,30 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const nextPos = (before + leadSpace + tag + trailSpace).length;
     ta.focus();
     try {{ ta.setSelectionRange(nextPos, nextPos); }} catch (_e) {{}}
+    refreshImgCompiledStaleness();
+    triggerImgPromptLint(false);
   }}
 
   function syncImgAfterRefMutation(prevCount) {{
     const n = imgState.references.length;
+    clearImgCompiledCache();
     if (n === 0) {{
       if (String(imgState.aspectRatioSpec || "").startsWith("match_image_")) {{
-        imgState.aspectRatioSpec = "1:1";
+        imgState.aspectRatioSpec = imgState.promptMode === "compiled" ? "auto" : "1:1";
       }}
       imgState.aspectUserPickedFixed = false;
     }} else if (prevCount === 0 && n >= 1 && !imgState.aspectUserPickedFixed) {{
-      imgState.aspectRatioSpec = "match_image_1";
+      imgState.aspectRatioSpec = imgState.promptMode === "compiled" ? "auto" : "match_image_1";
     }} else {{
       const mm = /^match_image_([1-9]|10)$/.exec(String(imgState.aspectRatioSpec || ""));
       if (mm && Number(mm[1]) > n) {{
-        imgState.aspectRatioSpec = "match_image_1";
+        imgState.aspectRatioSpec = imgState.promptMode === "compiled" ? "auto" : "match_image_1";
       }}
-    }}
-    if (n >= 4 && imgState.conditionResolution > 1024) {{
-      imgState.conditionResolution = 1024;
     }}
     renderImgRefTray();
     renderImgSizingControls();
     renderImgAdvancedControls();
+    triggerImgPromptLint(true);
   }}
 
   function reorderImgRefSlot(idx, delta) {{
@@ -18583,6 +19207,22 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const sel = $("imgAspectSelect");
     if (sel) {{
       sel.textContent = "";
+      if (imgState.promptMode === "compiled") {{
+        const autoOpt = document.createElement("option");
+        autoOpt.value = "auto";
+        const [aw, ah] = resolveImgAutoDimsForTier(tier);
+        const sugg = imgState.compilerRatioSuggestion;
+        const rf = sugg && sugg.ratio_follow ? String(sugg.ratio_follow) : "";
+        const wh = sugg && sugg.wh_ratio ? String(sugg.wh_ratio) : "";
+        if (rf) {{
+          autoOpt.textContent = `Auto (Compiler: Match ${{rf}} · ${{aw}}×${{ah}})`;
+        }} else if (wh) {{
+          autoOpt.textContent = `Auto (Compiler: ${{wh}} · ${{aw}}×${{ah}})`;
+        }} else {{
+          autoOpt.textContent = "Auto (Compiler Recommended)";
+        }}
+        sel.appendChild(autoOpt);
+      }}
       imgState.references.forEach((ref, idx) => {{
         const k = idx + 1;
         const opt = document.createElement("option");
@@ -18603,12 +19243,17 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         sel.appendChild(opt);
       }});
       const hasVal = Array.from(sel.options).some((o) => o.value === imgState.aspectRatioSpec);
-      if (!hasVal) imgState.aspectRatioSpec = imgState.references.length > 0 ? "match_image_1" : "1:1";
+      if (!hasVal) {{
+        imgState.aspectRatioSpec = imgState.promptMode === "compiled"
+          ? "auto"
+          : (imgState.references.length > 0 ? "match_image_1" : "1:1");
+      }}
       sel.value = imgState.aspectRatioSpec;
     }}
 
     const [rw, rh] = resolveImgTargetDims();
     if ($("imgResolvedSizeBadge")) $("imgResolvedSizeBadge").textContent = `${{rw}} × ${{rh}}`;
+    renderImgPromptCompilerControls();
   }}
 
   function renderImgAdvancedControls() {{
@@ -18628,24 +19273,23 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const condHint = $("imgConditionResHint");
     const n = imgState.references.length;
     if (condSel) {{
-      const multiCap = n >= 4;
       Array.from(condSel.options).forEach((opt) => {{
-        const v = Number(opt.value);
-        opt.disabled = multiCap && v > 1024;
+        opt.disabled = false;
       }});
-      if (multiCap && Number(condSel.value) > 1024) {{
-        condSel.value = "1024";
-        imgState.conditionResolution = 1024;
-      }}
+      condSel.value = String(parseImgConditionResolution(imgState.conditionResolution));
     }}
     if (condHint) {{
-      if (n >= 4) {{
-        condHint.textContent = "Locked to 1024 px with 4+ reference images for A100 VRAM headroom.";
-      }} else if (n === 0) {{
-        condHint.textContent = "Applies when 1–10 reference images are attached.";
+      if (n === 0) {{
+        condHint.textContent = "Applies when 1–10 reference images are attached. Native (0) keeps small references un-upscaled.";
       }} else {{
-        condHint.textContent = "1024 px default; 1536/2048 px available for 1–3 high-detail edit references.";
+        condHint.textContent = `Applies to all ${{n}} reference(s) (ComfyUI Dynamic VRAM + KV cache spill enabled). Native (0) preserves small reference sizes.`;
       }}
+    }}
+    if ($("imgKvCacheDeviceSelect")) {{
+      $("imgKvCacheDeviceSelect").value = imgState.kvCacheDevice;
+    }}
+    if ($("imgKvCacheDtypeSelect")) {{
+      $("imgKvCacheDtypeSelect").value = imgState.kvCacheDtype;
     }}
   }}
 
@@ -18688,6 +19332,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
   function editImageStudioOutput(out) {{
     if (!out || !out.gcs_object_path) return;
+    clearImgCompiledCache();
     imgState.references = [{{
       gcs_object_path: String(out.gcs_object_path),
       source_kind: "job_output",
@@ -18702,6 +19347,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     renderImgRefTray();
     renderImgSizingControls();
     renderImgAdvancedControls();
+    triggerImgPromptLint(true);
     closeImgLightbox();
     if ($("imgPromptInput")) {{
       $("imgPromptInput").focus();
@@ -18868,6 +19514,13 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         badges.appendChild(rgbaChip);
       }}
 
+      if (job.prompt_mode === "compiled" && job.compiled_prompt) {{
+        const compChip = document.createElement("span");
+        compChip.className = "meta-chip";
+        compChip.textContent = job.compiler_backend ? `Compiled · ${{job.compiler_backend}}` : "Compiled";
+        badges.appendChild(compChip);
+      }}
+
       const headActions = document.createElement("div");
       headActions.style.display = "flex";
       headActions.style.gap = "6px";
@@ -18908,6 +19561,36 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       promptEl.className = "img-job-prompt";
       promptEl.textContent = String(job.prompt || "");
       card.appendChild(promptEl);
+
+      if (job.prompt_mode === "compiled" && job.compiled_prompt) {{
+        const disc = document.createElement("details");
+        disc.className = "img-job-prompts-disclosure";
+        const sum = document.createElement("summary");
+        sum.textContent = "Raw & Compiled Prompts";
+        disc.appendChild(sum);
+
+        const pair = document.createElement("div");
+        pair.className = "img-job-prompt-pair";
+
+        const rawBlk = document.createElement("div");
+        rawBlk.className = "img-job-prompt-block";
+        const rawLbl = document.createElement("strong");
+        rawLbl.textContent = "Raw Prompt";
+        rawBlk.appendChild(rawLbl);
+        rawBlk.appendChild(document.createTextNode(String(job.raw_prompt || job.prompt || "")));
+        pair.appendChild(rawBlk);
+
+        const compBlk = document.createElement("div");
+        compBlk.className = "img-job-prompt-block";
+        const compLbl = document.createElement("strong");
+        compLbl.textContent = "Compiled Prompt";
+        compBlk.appendChild(compLbl);
+        compBlk.appendChild(document.createTextNode(String(job.compiled_prompt || "")));
+        pair.appendChild(compBlk);
+
+        disc.appendChild(pair);
+        card.appendChild(disc);
+      }}
 
       if (job.error && (job.error.message || job.error.code)) {{
         const errEl = document.createElement("div");
@@ -19076,12 +19759,17 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       seedVal = Number(seedStr);
     }}
     const numImages = Number($("imgNumImagesSelect") ? $("imgNumImagesSelect").value : 1) || 1;
-    const condRes = imgState.references.length >= 4
-      ? 1024
-      : (Number($("imgConditionResSelect") ? $("imgConditionResSelect").value : 1024) || 1024);
+    const condRes = parseImgConditionResolution($("imgConditionResSelect") ? $("imgConditionResSelect").value : imgState.conditionResolution);
+    imgState.conditionResolution = condRes;
+    const kvDevice = ($("imgKvCacheDeviceSelect") ? $("imgKvCacheDeviceSelect").value : imgState.kvCacheDevice) || "auto";
+    const kvDtype = ($("imgKvCacheDtypeSelect") ? $("imgKvCacheDtypeSelect").value : imgState.kvCacheDtype) || "default";
+    imgState.kvCacheDevice = kvDevice;
+    imgState.kvCacheDtype = kvDtype;
 
     const payload = {{
       prompt: promptVal,
+      raw_prompt: promptVal,
+      prompt_mode: imgState.promptMode,
       references: imgState.references.map((r) => ({{
         gcs_object_path: r.gcs_object_path,
         source_kind: r.source_kind,
@@ -19099,12 +19787,33 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       negative_prompt: cfgRaw > 1.0 ? negRaw : null,
       num_images_per_prompt: numImages,
       seed: seedVal,
-      use_kv_cache: true,
+      kv_cache_device: kvDevice,
+      kv_cache_dtype: kvDtype,
+      use_kv_cache: kvDevice !== "off",
     }};
+
+    if (imgState.promptMode === "compiled") {{
+      const editedCompiled = ($("imgCompiledPromptInput") ? $("imgCompiledPromptInput").value : imgState.compiledPrompt || "").trim();
+      payload.compiler_backend = imgState.compilerBackend;
+      if (editedCompiled && (!imgState.compiledStale || imgState.compiledManuallyEdited)) {{
+        payload.compiled_prompt = editedCompiled;
+        payload.prompt = editedCompiled;
+        if (imgState.compilerRatioSuggestion) {{
+          payload.compiler_ratio_suggestion = imgState.compilerRatioSuggestion;
+        }}
+        payload.syntax_warnings = lintImgPromptClient(editedCompiled, imgState.references.length).warnings;
+      }} else {{
+        payload.auto_compile = true;
+      }}
+    }} else {{
+      payload.syntax_warnings = (imgState.lintResult && Array.isArray(imgState.lintResult.warnings))
+        ? imgState.lintResult.warnings
+        : [];
+    }}
 
     imgState.submitting = true;
     const btn = $("imgSubmitBtn");
-    if (btn) {{ btn.disabled = true; btn.textContent = "Submitting..."; }}
+    if (btn) {{ btn.disabled = true; btn.textContent = payload.auto_compile ? "Compiling & Submitting..." : "Submitting..."; }}
     try {{
       const res = await apiFetch("/api/image-studio/jobs", {{
         method: "POST",
@@ -19112,6 +19821,15 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         body: JSON.stringify(payload),
       }});
       if (res && res.job) {{
+        if (res.job.prompt_mode === "compiled" && res.job.compiled_prompt) {{
+          imgState.compiledPrompt = String(res.job.compiled_prompt);
+          imgState.compilerRatioSuggestion = res.job.compiler_ratio_suggestion || imgState.compilerRatioSuggestion;
+          imgState.compiledSourceFingerprint = currentImgCompileFingerprint();
+          imgState.compiledStale = false;
+          imgState.compiledManuallyEdited = false;
+          if ($("imgCompiledPromptInput")) $("imgCompiledPromptInput").value = imgState.compiledPrompt;
+          renderImgPromptCompilerControls();
+        }}
         imgState.jobs.unshift(res.job);
         imgState.activeJobId = res.job.job_id;
         renderImgGallery();
@@ -19167,6 +19885,48 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   }}
 
   // Image Studio Event Bindings
+  if ($("imgWeightPrecisionSelect")) {{
+    $("imgWeightPrecisionSelect").addEventListener("change", () => {{
+      imgState.weightPrecision = $("imgWeightPrecisionSelect").value || "bf16";
+    }});
+  }}
+  if ($("imgPromptModeCompiledBtn")) $("imgPromptModeCompiledBtn").addEventListener("click", () => setImgPromptMode("compiled"));
+  if ($("imgPromptModeRawBtn")) $("imgPromptModeRawBtn").addEventListener("click", () => setImgPromptMode("raw"));
+  if ($("imgCompilerBackendSelect")) {{
+    $("imgCompilerBackendSelect").addEventListener("change", () => {{
+      imgState.compilerBackend = $("imgCompilerBackendSelect").value || "agy-local";
+      renderImgPromptCompilerControls();
+    }});
+  }}
+  if ($("imgCompilePromptBtn")) $("imgCompilePromptBtn").addEventListener("click", compileImageStudioPrompt);
+  if ($("imgPromptInput")) {{
+    $("imgPromptInput").addEventListener("input", () => {{
+      refreshImgCompiledStaleness();
+      triggerImgPromptLint(false);
+    }});
+  }}
+  if ($("imgCompiledPromptInput")) {{
+    $("imgCompiledPromptInput").addEventListener("input", () => {{
+      imgState.compiledPrompt = $("imgCompiledPromptInput").value;
+      imgState.compiledManuallyEdited = true;
+    }});
+  }}
+  if ($("imgFixTagsBtn")) {{
+    $("imgFixTagsBtn").addEventListener("click", () => {{
+      const suggested = imgState.lintResult && imgState.lintResult.suggested_prompt;
+      if (suggested && $("imgPromptInput")) {{
+        $("imgPromptInput").value = suggested;
+        refreshImgCompiledStaleness();
+        triggerImgPromptLint(true);
+      }}
+    }});
+  }}
+  if ($("imgTransparentCheck")) {{
+    $("imgTransparentCheck").addEventListener("change", () => {{
+      imgState.transparentBackground = Boolean($("imgTransparentCheck").checked);
+      refreshImgCompiledStaleness();
+    }});
+  }}
   if ($("imgBootOpenColabBtn")) $("imgBootOpenColabBtn").addEventListener("click", () => bootImageStudioSession("open_tab"));
   if ($("imgBootAutorunBtn")) $("imgBootAutorunBtn").addEventListener("click", () => bootImageStudioSession("autorun"));
   if ($("imgShutdownGpuBtn")) $("imgShutdownGpuBtn").addEventListener("click", () => shutdownImageStudioSession(false));
@@ -19236,16 +19996,26 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   }}
   if ($("imgAspectSelect")) {{
     $("imgAspectSelect").addEventListener("change", () => {{
-      const val = $("imgAspectSelect").value || "1:1";
+      const val = $("imgAspectSelect").value || (imgState.promptMode === "compiled" ? "auto" : "1:1");
       imgState.aspectRatioSpec = val;
-      imgState.aspectUserPickedFixed = !val.startsWith("match_image_");
+      imgState.aspectUserPickedFixed = val !== "auto" && !val.startsWith("match_image_");
       renderImgSizingControls();
     }});
   }}
   if ($("imgCfgScaleInput")) $("imgCfgScaleInput").addEventListener("input", renderImgAdvancedControls);
   if ($("imgConditionResSelect")) {{
     $("imgConditionResSelect").addEventListener("change", () => {{
-      imgState.conditionResolution = Number($("imgConditionResSelect").value || 1024);
+      imgState.conditionResolution = parseImgConditionResolution($("imgConditionResSelect").value);
+    }});
+  }}
+  if ($("imgKvCacheDeviceSelect")) {{
+    $("imgKvCacheDeviceSelect").addEventListener("change", () => {{
+      imgState.kvCacheDevice = $("imgKvCacheDeviceSelect").value || "auto";
+    }});
+  }}
+  if ($("imgKvCacheDtypeSelect")) {{
+    $("imgKvCacheDtypeSelect").addEventListener("change", () => {{
+      imgState.kvCacheDtype = $("imgKvCacheDtypeSelect").value || "default";
     }});
   }}
   if ($("imgSubmitBtn")) $("imgSubmitBtn").addEventListener("click", submitImageStudioJob);
@@ -19716,6 +20486,7 @@ class FilmsLocalServer:
         gcs_store: Optional[Any] = None,
         ortho_generator_fn: Optional[Callable[[str, Sequence[str], str], bytes]] = None,
         agy_runner_fn: Optional[Callable[..., Any]] = None,
+        genai_client_fn: Optional[Callable[..., Any]] = None,
         qwen_client_fn: Optional[Callable[..., Any]] = None,
         colab_worker_fn: Optional[Callable[..., None]] = None,
         batch_worker_fn: Optional[Callable[..., Any]] = None,
@@ -19732,6 +20503,7 @@ class FilmsLocalServer:
         self.watermark_jobs = WatermarkJobManager(self)
         self._ortho_generator_fn = ortho_generator_fn
         self._agy_runner_fn = agy_runner_fn
+        self._genai_client_fn = genai_client_fn
         self._qwen_client_fn = qwen_client_fn
         self._colab_worker_fn = colab_worker_fn
         self._batch_worker_fn = batch_worker_fn
@@ -22777,9 +23549,63 @@ class FilmsLocalServer:
                             )
                             return
 
-                        # --- FS-037 Part 2: Qwen/Qwen-Image-2.1 Live Image Studio Loopback API ---
+                        # --- FS-037 / FS-040: ComfyUI Qwen/Qwen-Image-2.1 Live Image Studio Loopback API ---
                         if method == "GET" and route == "/api/image-studio/status":
+                            from platodoom.image_prompt_compiler import get_image_compiler_backends_status
+
                             res = owner._get_image_studio_store().get_session_status(reconcile_stale_jobs=True)
+                            res["compiler_backends"] = get_image_compiler_backends_status(
+                                config=owner._config_override,
+                                env=owner.env,
+                            )
+                            sess_doc = res.get("session")
+                            if isinstance(sess_doc, Mapping):
+                                res["backend"] = sess_doc.get("backend")
+                                res["precision"] = sess_doc.get("precision")
+                                res["execution_mode"] = sess_doc.get("execution_mode")
+                            else:
+                                res["backend"] = None
+                                res["precision"] = None
+                                res["execution_mode"] = None
+                            self._send_json(200, res)
+                            return
+
+                        if method == "POST" and route == "/api/image-studio/lint-prompt":
+                            from platodoom.image_prompt_compiler import lint_qwen_image_prompt
+
+                            body = self._read_json_body()
+                            raw_prompt = body.get("prompt", "")
+                            if raw_prompt is None:
+                                raw_prompt = ""
+                            if not isinstance(raw_prompt, str):
+                                raise FilmsValidationError(
+                                    "INVALID_PROMPT",
+                                    "prompt must be a string.",
+                                    status_code=400,
+                                )
+                            ref_count = body.get("reference_count", 0)
+                            if ref_count is None:
+                                ref_count = 0
+                            res = lint_qwen_image_prompt(raw_prompt, reference_count=ref_count)
+                            self._send_json(200, res)
+                            return
+
+                        if method == "POST" and route == "/api/image-studio/compile-prompt":
+                            from platodoom.image_prompt_compiler import compile_qwen_image_prompt
+
+                            body = self._read_json_body()
+                            res = compile_qwen_image_prompt(
+                                prompt=body.get("prompt"),
+                                references=body.get("references") if body.get("references") is not None else (),
+                                transparent_background=body.get("transparent_background", False),
+                                resolution_tier=body.get("resolution_tier", "2k"),
+                                backend=body.get("backend"),
+                                store=owner._get_image_studio_store(),
+                                config=owner._config_override,
+                                env=owner.env,
+                                agy_runner_fn=owner._agy_runner_fn,
+                                genai_client_fn=owner._genai_client_fn,
+                            )
                             self._send_json(200, res)
                             return
 
@@ -22802,10 +23628,12 @@ class FilmsLocalServer:
                                 if ("session_soft_limit_sec" in body and body.get("session_soft_limit_sec") is not None)
                                 else 28800
                             )
+                            precision_arg = body.get("precision") if "precision" in body else "bf16"
                             res = owner._get_image_studio_store().boot_session(
                                 mode=raw_mode,
                                 idle_timeout_min=idle_arg,
                                 session_soft_limit_sec=soft_arg,
+                                precision=precision_arg,
                                 headless=bool(body.get("headless", False)),
                                 worker_fn=owner._image_studio_worker_fn,
                                 drive_sync_fn=owner._drive_sync_fn,
@@ -22931,7 +23759,125 @@ class FilmsLocalServer:
 
                         if method == "POST" and route == "/api/image-studio/jobs":
                             body = self._read_json_body()
-                            res = owner._get_image_studio_store().create_job(body)
+                            job_payload: Dict[str, Any] = dict(body)
+                            raw_auto_compile = job_payload.pop("auto_compile", None)
+                            if raw_auto_compile is not None and not isinstance(raw_auto_compile, bool):
+                                raise FilmsValidationError(
+                                    "INVALID_AUTO_COMPILE",
+                                    f"auto_compile must be a boolean when provided (got {raw_auto_compile!r}).",
+                                    status_code=400,
+                                )
+
+                            raw_pm = job_payload.get("prompt_mode")
+                            if raw_auto_compile is True:
+                                if raw_pm is None or (isinstance(raw_pm, str) and not raw_pm.strip()):
+                                    job_payload["prompt_mode"] = "compiled"
+                                    raw_pm = "compiled"
+                                elif isinstance(raw_pm, str) and raw_pm.strip().lower() == "raw":
+                                    raise FilmsValidationError(
+                                        "INVALID_AUTO_COMPILE",
+                                        "auto_compile=true cannot be combined with prompt_mode='raw'.",
+                                        status_code=400,
+                                    )
+
+                            eff_prompt_mode = (
+                                raw_pm.strip().lower()
+                                if isinstance(raw_pm, str) and raw_pm.strip()
+                                else "raw"
+                            )
+                            cand_refs = job_payload.get("references")
+                            ref_list = list(cand_refs) if isinstance(cand_refs, (list, tuple)) else []
+                            compiled_result: Optional[Dict[str, Any]] = None
+
+                            if eff_prompt_mode == "compiled":
+                                cand_compiled = job_payload.get("compiled_prompt")
+                                missing_compiled = (cand_compiled is None) or (
+                                    isinstance(cand_compiled, str) and not cand_compiled.strip()
+                                )
+                                if missing_compiled and raw_auto_compile is not False:
+                                    from platodoom.image_prompt_compiler import compile_qwen_image_prompt
+
+                                    raw_src = job_payload.get("raw_prompt")
+                                    src_prompt = (
+                                        raw_src
+                                        if (isinstance(raw_src, str) and raw_src.strip())
+                                        else job_payload.get("prompt")
+                                    )
+                                    compiled_result = compile_qwen_image_prompt(
+                                        prompt=src_prompt,
+                                        references=cand_refs if cand_refs is not None else (),
+                                        transparent_background=job_payload.get("transparent_background", False),
+                                        resolution_tier=job_payload.get("resolution_tier", "2k"),
+                                        backend=job_payload.get("compiler_backend"),
+                                        store=owner._get_image_studio_store(),
+                                        config=owner._config_override,
+                                        env=owner.env,
+                                        agy_runner_fn=owner._agy_runner_fn,
+                                        genai_client_fn=owner._genai_client_fn,
+                                    )
+                                    job_payload["prompt_mode"] = "compiled"
+                                    job_payload["raw_prompt"] = compiled_result["raw_prompt"]
+                                    job_payload["compiled_prompt"] = compiled_result["compiled_prompt"]
+                                    job_payload["prompt"] = compiled_result["compiled_prompt"]
+                                    job_payload["compiler_backend"] = compiled_result["compiler_backend"]
+                                    job_payload["compiler_ratio_suggestion"] = compiled_result["compiler_ratio_suggestion"]
+                                    job_payload["syntax_warnings"] = compiled_result["syntax_warnings"]
+                            elif eff_prompt_mode == "raw":
+                                if job_payload.get("syntax_warnings") is None:
+                                    cand_raw_p = job_payload.get("prompt")
+                                    if not (isinstance(cand_raw_p, str) and cand_raw_p.strip()):
+                                        cand_raw_p = job_payload.get("raw_prompt")
+                                    if (
+                                        isinstance(cand_raw_p, str)
+                                        and cand_raw_p.strip()
+                                        and (cand_refs is None or isinstance(cand_refs, (list, tuple)))
+                                        and len(ref_list) <= 10
+                                    ):
+                                        from platodoom.image_prompt_compiler import lint_qwen_image_prompt
+
+                                        job_payload["syntax_warnings"] = lint_qwen_image_prompt(
+                                            cand_raw_p,
+                                            reference_count=len(ref_list),
+                                        )["warnings"]
+
+                            raw_aspect = job_payload.get("aspect_ratio_spec")
+                            if isinstance(raw_aspect, str) and raw_aspect.strip().lower() == "auto":
+                                if job_payload.get("width") is not None and job_payload.get("height") is not None:
+                                    job_payload["aspect_ratio_spec"] = "custom"
+                                elif compiled_result is not None and isinstance(
+                                    compiled_result.get("recommended_dimensions"), Mapping
+                                ):
+                                    rec_dims = compiled_result["recommended_dimensions"]
+                                    rec_spec = str(rec_dims.get("aspect_ratio_spec") or "")
+                                    job_payload["aspect_ratio_spec"] = rec_spec
+                                    if rec_spec == "custom":
+                                        job_payload["width"] = int(rec_dims["width"])
+                                        job_payload["height"] = int(rec_dims["height"])
+                                else:
+                                    from platodoom.image_prompt_compiler import resolve_compiler_canvas_dimensions
+
+                                    sugg = (
+                                        job_payload.get("compiler_ratio_suggestion")
+                                        if isinstance(job_payload.get("compiler_ratio_suggestion"), Mapping)
+                                        else {}
+                                    )
+                                    rec_dims = resolve_compiler_canvas_dimensions(
+                                        wh_ratio=str(sugg.get("wh_ratio") or ""),
+                                        ratio_follow=str(sugg.get("ratio_follow") or ""),
+                                        resolution_tier=(
+                                            job_payload.get("resolution_tier")
+                                            if job_payload.get("resolution_tier") is not None
+                                            else "2k"
+                                        ),
+                                        references=ref_list,
+                                    )
+                                    rec_spec = str(rec_dims.get("aspect_ratio_spec") or "")
+                                    job_payload["aspect_ratio_spec"] = rec_spec
+                                    if rec_spec == "custom":
+                                        job_payload["width"] = int(rec_dims["width"])
+                                        job_payload["height"] = int(rec_dims["height"])
+
+                            res = owner._get_image_studio_store().create_job(job_payload)
                             if isinstance(res.get("job"), Mapping):
                                 res["job"] = _enrich_image_studio_job(res["job"])
                             self._send_json(200, res)
