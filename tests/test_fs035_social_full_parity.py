@@ -496,8 +496,39 @@ class TestFS035SocialFullParity(unittest.TestCase):
 
         self.assertEqual(set(k for k in state.objects if "queue/" in k), before_queue_keys)
 
-        # 3. Stylized 30-Step Base (Non-Realism) + Style Ref + per-ref retention + Voice Ref auto-locking Dialogue ON + 243f (10s)
-        c_ok, r_ok = _post_json(
+        # 3. Register verified @PS2Creator session (FS-039 §6.1 verified attribution & user quota)
+        reg_body = json.dumps({"username": "PS2Creator", "password": "StrongPassword123!"}).encode("utf-8")
+        c_reg, h_reg, raw_reg = _http_request(
+            f"{api_base}/api/web/auth/register",
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Content-Length": str(len(reg_body)),
+                "Origin": "https://luisp1028.github.io",
+            },
+            body=reg_body,
+        )
+        self.assertEqual(c_reg, 201, msg=raw_reg)
+        ps2_cookie = str(h_reg.get("set-cookie") or "").split(";", 1)[0]
+        self.assertTrue(ps2_cookie.startswith("pd_session="))
+
+        def _post_auth_json(path: str, payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+            body = json.dumps(payload).encode("utf-8")
+            code, _, raw = _http_request(
+                f"{api_base}{path}",
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "Content-Length": str(len(body)),
+                    "Origin": "https://luisp1028.github.io",
+                    "Cookie": ps2_cookie,
+                },
+                body=body,
+            )
+            return code, json.loads(raw.decode("utf-8"))
+
+        # Stylized 30-Step Base (Non-Realism) + Style Ref + per-ref retention + Voice Ref auto-locking Dialogue ON + 243f (10s)
+        c_ok, r_ok = _post_auth_json(
             "/api/web/submit/scene",
             {
                 "channel_id": "knightcore",
@@ -533,6 +564,8 @@ class TestFS035SocialFullParity(unittest.TestCase):
         self.assertEqual(meta_doc["status"], "queued")
         self.assertEqual(meta_doc["render_profile"], "base_30step")
         self.assertEqual(meta_doc["creator"], "PS2Creator")
+        self.assertEqual(meta_doc["creator_handle"], "ps2creator")
+        self.assertTrue(meta_doc["creator_user_id"])
 
         # 4. Character Swap with 8-Step Turbo profile routed into platodoomsocial/
         vid_ref = {
@@ -540,7 +573,7 @@ class TestFS035SocialFullParity(unittest.TestCase):
             "object_path": "refs/videos/starter_stage_solo_9x16.mp4",
             "duration_sec": 4.0,
         }
-        c_sw, r_sw = _post_json(
+        c_sw, r_sw = _post_auth_json(
             "/api/web/submit/swap",
             {
                 "character_image": person_ref,
@@ -593,7 +626,10 @@ class TestFS035SocialFullParity(unittest.TestCase):
             genai_client_fn=_fatal_auth_fn,
         )
         with self.assertRaises(Exception) as ctx_fatal:
-            svc_fatal.submit_custom_scene({"channel_id": "knightcore", "visual_refs": [person_ref], "scenario": "Test"})
+            svc_fatal.submit_custom_scene(
+                {"channel_id": "knightcore", "visual_refs": [person_ref], "scenario": "Test"},
+                ip_key="198.51.100.51",
+            )
         self.assertEqual(getattr(ctx_fatal.exception, "status_code", None), 401)
         err_msg = str(ctx_fatal.exception)
         self.assertNotIn(secret_aiza, err_msg)
@@ -609,7 +645,8 @@ class TestFS035SocialFullParity(unittest.TestCase):
             genai_client_fn=lambda **_k: (_ for _ in ()).throw(TimeoutError("Temporary 504 gateway timeout")),
         )
         res_202 = svc_trans.submit_custom_scene(
-            {"channel_id": "knightcore", "visual_refs": [person_ref], "scenario": "Retry me later", "render_profile": "turbo_8step"}
+            {"channel_id": "knightcore", "visual_refs": [person_ref], "scenario": "Retry me later", "render_profile": "turbo_8step"},
+            ip_key="198.51.100.52",
         )
         self.assertEqual(res_202["http_status"], 202)
         self.assertEqual(res_202["state"], "PENDING_COMPILE")

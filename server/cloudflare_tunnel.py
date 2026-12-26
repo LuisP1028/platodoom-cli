@@ -252,6 +252,9 @@ def build_launchd_plists(
     tunnel_token: Optional[str] = None,
     cloudflared_bin: Optional[str] = None,
     log_dir: Optional[Path] = None,
+    auth_db_path: Optional[str] = None,
+    google_client_id: Optional[str] = None,
+    anon_render_window_sec: Optional[int] = None,
 ) -> Dict[str, bytes]:
     """
     Generates clean XML property-list (`plist`) bytes for macOS `~/Library/LaunchAgents/`:
@@ -286,11 +289,19 @@ def build_launchd_plists(
     if bucket:
         env_vars["PLATODOOM_GCS_BUCKET"] = str(bucket)
 
+    api_env_vars: Dict[str, str] = dict(env_vars)
+    if auth_db_path:
+        api_env_vars["PLATODOOM_AUTH_DB_PATH"] = str(auth_db_path)
+    if google_client_id:
+        api_env_vars["PLATODOOM_GOOGLE_CLIENT_ID"] = str(google_client_id)
+    if anon_render_window_sec is not None:
+        api_env_vars["PLATODOOM_ANON_RENDER_WINDOW_SEC"] = str(int(anon_render_window_sec))
+
     api_plist_dict: Dict[str, Any] = {
         "Label": "com.platodoom.web-api",
         "ProgramArguments": api_args,
         "WorkingDirectory": str(root),
-        "EnvironmentVariables": env_vars,
+        "EnvironmentVariables": api_env_vars,
         "RunAtLoad": True,
         "KeepAlive": True,
         "StandardOutPath": str(logs / "web_api.out.log"),

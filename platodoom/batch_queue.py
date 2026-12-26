@@ -28,7 +28,12 @@ from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Sequen
 import uuid
 
 from platodoom.config import DEFAULT_USER_CONFIG_SCHEMA
-from platodoom.gcs_storage import FilmsGCSStore, GCSStorageError
+from platodoom.gcs_storage import (
+    FilmsGCSStore,
+    GCSStorageError,
+    normalize_creator_handle,
+    normalize_creator_user_id,
+)
 
 QueueKind = Literal["episodes", "swap"]
 BatchJobState = Literal[
@@ -368,6 +373,17 @@ def _normalize_and_sync_job_record(raw: Mapping[str, Any]) -> Dict[str, Any]:
     submission_payload = copy.deepcopy(dict(sub_payload)) if isinstance(sub_payload, Mapping) else None
     submission_obj_path = str(doc["submission_object_path"]).strip() if doc.get("submission_object_path") else None
 
+    creator_user_id = normalize_creator_user_id(
+        doc.get("creator_user_id")
+        if doc.get("creator_user_id") is not None
+        else (submission_payload.get("creator_user_id") if isinstance(submission_payload, Mapping) else None)
+    )
+    creator_handle = normalize_creator_handle(
+        doc.get("creator_handle")
+        if str(doc.get("creator_handle") or "").strip()
+        else (submission_payload.get("creator_handle") if isinstance(submission_payload, Mapping) else "")
+    )
+
     clip_count = max(1, int(doc.get("clip_count") or 1))
     completed_clips_raw = doc.get("completed_clips")
     if isinstance(completed_clips_raw, Sequence) and not isinstance(completed_clips_raw, (str, bytes)):
@@ -470,6 +486,8 @@ def _normalize_and_sync_job_record(raw: Mapping[str, Any]) -> Dict[str, Any]:
         "queue_namespace": queue_namespace,
         "state": state,
         "source": source,
+        "creator_user_id": creator_user_id,
+        "creator_handle": creator_handle,
         "channel_id": channel_id,
         "channel_title": channel_title,
         "aspect_ratio": aspect_ratio,
@@ -1254,6 +1272,8 @@ def enqueue_website_submission_job(
         "queue_namespace": eff_ns,
         "state": "PENDING_COMPILE",
         "source": eff_source,
+        "creator_user_id": normalize_creator_user_id(submission_payload.get("creator_user_id")),
+        "creator_handle": normalize_creator_handle(submission_payload.get("creator_handle")),
         "channel_id": cid,
         "channel_title": str(submission_payload.get("channel_title") or cid),
         "aspect_ratio": aspect,
@@ -1408,6 +1428,41 @@ def transition_compiled_job_to_queued(
         exec_mode = str(norm_m.get("execution_mode") or "full_swap")
         win_est = int(est.get("estimated_windows") or 1)
 
+    # Root-Cause Trap Mitigation (FS-039 §6.2): ChannelGCSStore.publish_*_manifest() re-runs
+    # fixed-key validators that strip creator_user_id & creator_handle. Re-attach and persist
+    # onto the published GCS manifest BEFORE CAS-transitioning the queue record to QUEUED.
+    existing_sub = existing.get("submission_payload") if isinstance(existing.get("submission_payload"), Mapping) else {}
+    eff_creator_uid = normalize_creator_user_id(
+        compiled_manifest.get("creator_user_id")
+        if compiled_manifest.get("creator_user_id") is not None
+        else (
+            existing.get("creator_user_id")
+            if existing.get("creator_user_id") is not None
+            else existing_sub.get("creator_user_id")
+        )
+    )
+    eff_creator_handle = normalize_creator_handle(
+        compiled_manifest.get("creator_handle")
+        or existing.get("creator_handle")
+        or existing_sub.get("creator_handle")
+    )
+    has_attribution_context = (
+        "creator_user_id" in compiled_manifest
+        or "creator_handle" in compiled_manifest
+        or eff_creator_uid is not None
+        or eff_creator_handle != ""
+        or str(existing.get("source") or "").strip().lower() in ("website", "platodoomsocial")
+    )
+    if has_attribution_context and (
+        "creator_user_id" not in norm_m
+        or "creator_handle" not in norm_m
+        or norm_m.get("creator_user_id") != eff_creator_uid
+        or norm_m.get("creator_handle") != eff_creator_handle
+    ):
+        norm_m["creator_user_id"] = eff_creator_uid
+        norm_m["creator_handle"] = eff_creator_handle
+        gcs.put_json(manifest_path, norm_m)
+
     def _mutate_to_queued(curr: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         if curr is None:
             raise BatchQueueError("BATCH_JOB_NOT_FOUND", f"Batch job '{jid}' disappeared during compile.", status_code=404)
@@ -1425,6 +1480,8 @@ def transition_compiled_job_to_queued(
         queued_ts = _monotonic_utc_iso()
         norm_curr["state"] = "QUEUED"
         norm_curr["channel_id"] = str(pub["channel_id"])
+        norm_curr["creator_user_id"] = eff_creator_uid
+        norm_curr["creator_handle"] = eff_creator_handle
         norm_curr["aspect_ratio"] = aspect
         norm_curr["render_profile_id"] = rp_id
         norm_curr["execution_mode"] = exec_mode
