@@ -159,6 +159,7 @@ def get_auth_status(
     config: Optional[Dict[str, Any]] = None,
     *,
     env: Optional[Mapping[str, str]] = None,
+    include_github: bool = False,
 ) -> Dict[str, Any]:
     """
     Inspects active authentication & onboarding state without ever returning raw secrets.
@@ -210,6 +211,15 @@ def get_auth_status(
     except Exception:
         afk_summary = None
 
+    github_summary: Optional[Dict[str, Any]] = None
+    if include_github:
+        try:
+            from platodoom.afk.onboarding import check_github_onboarding_status
+
+            github_summary = check_github_onboarding_status()
+        except Exception:
+            github_summary = None
+
     result: Dict[str, Any] = {
         "ok": True,
         "colab_logged_in": colab_logged_in,
@@ -230,6 +240,8 @@ def get_auth_status(
     }
     if afk_summary is not None:
         result["afk"] = afk_summary
+    if github_summary is not None:
+        result["github"] = github_summary
     return result
 
 
@@ -261,28 +273,32 @@ def format_auth_status(status: Mapping[str, Any]) -> str:
         f"  Google Colab browser session : {colab_mark}",
         f"  HuggingFace API token        : {hf_mark}",
         f"  Tunnel provider              : {tunnel_mark}",
-        f"  Config file (0600)           : {status.get('config_path')}",
     ]
     afk_info = status.get("afk") if isinstance(status.get("afk"), Mapping) else None
-    if afk_info is not None and (
-        afk_info.get("telegram_configured") or afk_info.get("webhook_tunnel_configured")
-    ):
+    if afk_info is not None:
         tg_mark = (
             f"✓ Configured ({afk_info.get('telegram_token_preview') or 'masked'})"
             if afk_info.get("telegram_configured")
-            else "○ Not configured"
+            else "○ Not configured (run `platodoom auth` or `platodoom auth telegram`)"
         )
-        wh_mark = (
-            f"✓ Configured ({afk_info.get('webhook_hostname')})"
-            if afk_info.get("webhook_tunnel_configured")
-            else "○ Local-only / skipped"
-        )
-        lines.append(f"  AFK Telegram control plane   : {tg_mark}")
-        lines.append(f"  AFK Webhook tunnel           : {wh_mark}")
+        lines.append(f"  Telegram Bot (AFK Factory)   : {tg_mark}")
+        if afk_info.get("webhook_tunnel_configured"):
+            lines.append(f"  AFK Webhook tunnel           : ✓ Configured ({afk_info.get('webhook_hostname')})")
+    gh_info = status.get("github") if isinstance(status.get("github"), Mapping) else None
+    if gh_info is not None:
+        if gh_info.get("authenticated"):
+            gh_scopes = ", ".join(str(s) for s in (gh_info.get("scopes") or ())) or "default"
+            gh_mark = f"✓ Signed in as {gh_info.get('username') or 'authenticated'} (scopes: {gh_scopes})"
+            if not gh_info.get("has_repo_scope"):
+                gh_mark += " — missing 'repo' scope"
+        else:
+            gh_mark = "○ Not signed in (run `platodoom auth` or `platodoom auth github`)"
+        lines.append(f"  GitHub CLI (AFK Factory)     : {gh_mark}")
+    lines.append(f"  Config file (0600)           : {status.get('config_path')}")
     lines.extend(
         [
             "",
-            "Run `platodoom auth` or `/auth` anytime to sign in, add/update tokens, or switch tunnel settings.",
+            "Run `platodoom auth` or `/auth` anytime to configure Colab, Telegram, GitHub, HuggingFace, or tunnels.",
         ]
     )
     return "\n".join(lines)
@@ -342,16 +358,19 @@ def run_interactive_onboarding(
     output_fn: Callable[[str], None] = print,
     open_url_fn: Optional[Callable[[str], Any]] = None,
     colab_login_fn: Optional[Callable[[], Dict[str, Any]]] = None,
+    gh_login_fn: Optional[Callable[[], Dict[str, Any]]] = None,
     env: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
     """
-    Runs the 3-step skippable onboarding & credential setup wizard:
+    Runs the 5-step skippable onboarding & credential setup wizard:
       1. Single Google Colab browser login (saves cookies to colab_auth_mock)
       2. Optional HuggingFace API token prompt (with [o] to open browser token page)
       3. Optional ngrok authtoken prompt (defaults to free Cloudflare Quick Tunnel)
+      4. Optional Telegram Bot setup for the AFK Factory (BotFather token + chat binding + live ping)
+      5. Optional GitHub CLI (`gh`) sign-in & scope verification for the AFK Factory
 
-    Persists saved secrets exclusively to `<platodoom_home>/config.json` (`0600`)
-    and marks `onboarding.completed` / `onboarding.skipped` so subsequent launches never nag.
+    Persists saved secrets exclusively with `0600` permissions and marks
+    `onboarding.completed` / `onboarding.skipped` so subsequent launches never nag.
     """
     eff_env_dict = dict(env) if env is not None else dict(os.environ)
     using_default_stdin = input_fn is None
@@ -400,9 +419,9 @@ def run_interactive_onboarding(
     colab_step_ok = bool(initial_status.get("colab_logged_in"))
 
     # ------------------------------------------------------------------
-    # Step 1/3: Single Google Colab Browser Sign-In
+    # Step 1/5: Single Google Colab Browser Sign-In
     # ------------------------------------------------------------------
-    output_fn("[Step 1/3] Google Colab Browser Sign-In (powers free & Pro GPU sessions)")
+    output_fn("[Step 1/5] Google Colab Browser Sign-In (powers free & Pro GPU sessions)")
     if initial_status.get("colab_logged_in"):
         output_fn("  Current status: ✓ Signed in")
         step1_choice = _safe_prompt("  [Enter] Keep current session | [r] Re-sign in via browser | [q] Skip remaining setup: ").lower()
@@ -438,11 +457,11 @@ def run_interactive_onboarding(
             output_fn("    You can retry anytime with `platodoom auth` or `/auth`.")
 
     # ------------------------------------------------------------------
-    # Step 2/3: Optional HuggingFace API Token
+    # Step 2/5: Optional HuggingFace API Token
     # ------------------------------------------------------------------
     if not skipped_all:
         output_fn("")
-        output_fn("[Step 2/3] HuggingFace API Token (optional — for gated models & faster downloads)")
+        output_fn("[Step 2/5] HuggingFace API Token (optional — for gated models & faster downloads)")
         if initial_status.get("hf_token_configured"):
             output_fn(f"  Current status: ✓ Configured ({initial_status.get('hf_token_preview')})")
         else:
@@ -486,11 +505,11 @@ def run_interactive_onboarding(
             break
 
     # ------------------------------------------------------------------
-    # Step 3/3: Optional Tunnel Provider (Cloudflare default vs ngrok)
+    # Step 3/5: Optional Tunnel Provider (Cloudflare default vs ngrok)
     # ------------------------------------------------------------------
     if not skipped_all:
         output_fn("")
-        output_fn("[Step 3/3] Tunnel Provider (optional — free Cloudflare Quick Tunnel works out of the box)")
+        output_fn("[Step 3/5] Tunnel Provider (optional — free Cloudflare Quick Tunnel works out of the box)")
         if initial_status.get("ngrok_token_configured"):
             output_fn(f"  Current status: ✓ ngrok configured ({initial_status.get('ngrok_token_preview')})")
         else:
@@ -502,6 +521,7 @@ def run_interactive_onboarding(
             )
             low_ng = ng_input.lower()
             if low_ng in ("q", "quit", "skip-all"):
+                skipped_all = True
                 break
             if low_ng in ("o", "open"):
                 opened = open_url(NGROK_TOKEN_URL)
@@ -538,6 +558,131 @@ def run_interactive_onboarding(
             output_fn(f"  ✓ Saved ngrok authtoken ({mask_secret_preview(ng_input)}) to config.json (0600).")
             break
 
+    # ------------------------------------------------------------------
+    # Step 4/5: Optional Telegram Bot (AFK Factory Control Plane)
+    # ------------------------------------------------------------------
+    if not skipped_all:
+        output_fn("")
+        output_fn("[Step 4/5] Telegram Bot (optional — control PlatoDoom AFK Factory from your phone)")
+        afk_init = initial_status.get("afk") if isinstance(initial_status.get("afk"), Mapping) else {}
+        tg_is_set = bool(afk_init.get("telegram_configured"))
+        if tg_is_set:
+            output_fn(f"  Current status: ✓ Configured ({afk_init.get('telegram_token_preview') or 'masked'})")
+            tg_prompt = "  Paste BotFather token | [y] Re-configure | [t] Test ping | [Enter] keep | [q] skip rest: "
+        else:
+            output_fn("  Current status: Not configured")
+            tg_prompt = "  Paste BotFather token | [y] Set up Telegram bot | [Enter] Skip | [q] Skip rest: "
+
+        raw_tg_choice = _safe_prompt(tg_prompt)
+        tg_choice = raw_tg_choice.lower()
+        looks_like_bot_token = (":" in raw_tg_choice and len(raw_tg_choice) >= 20 and " " not in raw_tg_choice)
+        if tg_choice in ("q", "quit", "skip-all"):
+            skipped_all = True
+        elif tg_choice in ("t", "test") and tg_is_set:
+            try:
+                from platodoom.afk.config_schema import ensure_default_afk_configs
+                from platodoom.afk.paths import resolve_afk_paths
+                from platodoom.afk.telegram import (
+                    resolve_telegram_credentials,
+                    send_telegram_message,
+                    verify_telegram_bot,
+                )
+
+                afk_paths = resolve_afk_paths(env=eff_env_dict)
+                afk_settings, _ = ensure_default_afk_configs(afk_paths)
+                creds = resolve_telegram_credentials(afk_settings, env=eff_env_dict, paths=afk_paths)
+                me = verify_telegram_bot(creds["token"], api_base_url=creds["api_base_url"])
+                send_telegram_message(
+                    creds["token"],
+                    creds["chat_id"],
+                    f"PlatoDoom auth check: connected to @{me.get('username') or 'bot'}!",
+                    api_base_url=creds["api_base_url"],
+                )
+                output_fn(f"  ✓ Telegram verified and live ping sent via @{me.get('username') or 'bot'}.")
+            except Exception as exc:
+                output_fn(f"  ! Telegram test failed: {exc}")
+        elif looks_like_bot_token or tg_choice in ("y", "yes", "r", "reconfigure", "setup"):
+            try:
+                from platodoom.afk.onboarding import setup_telegram_auth
+
+                tg_res = setup_telegram_auth(
+                    token=raw_tg_choice if looks_like_bot_token else None,
+                    capture_timeout_sec=120.0,
+                    input_fn=input_fn,
+                    output_fn=output_fn,
+                    env=eff_env_dict,
+                )
+                configured_anything = True
+                output_fn(
+                    f"  ✓ Telegram connected to @{tg_res['bot_username']} "
+                    f"(chat_id={tg_res['chat_id']}, token={tg_res['token_preview']})."
+                )
+            except Exception as exc:
+                output_fn(f"  ! Telegram setup did not complete: {exc}")
+                output_fn("    You can retry anytime with `platodoom auth` or `platodoom auth telegram`.")
+        else:
+            output_fn(
+                "  Kept existing Telegram configuration."
+                if tg_is_set
+                else "  Skipped Telegram setup. Run `platodoom auth` or `platodoom auth telegram` anytime."
+            )
+
+    # ------------------------------------------------------------------
+    # Step 5/5: Optional GitHub CLI (`gh`) for AFK Factory Projects & PRs
+    # ------------------------------------------------------------------
+    if not skipped_all:
+        output_fn("")
+        output_fn("[Step 5/5] GitHub CLI (`gh`) (optional — lets AFK Factory create & work on GitHub projects)")
+        try:
+            from platodoom.afk.onboarding import (
+                check_github_onboarding_status,
+                run_interactive_github_login,
+            )
+
+            gh_info = check_github_onboarding_status()
+            if gh_info.get("authenticated") and gh_info.get("has_repo_scope"):
+                gh_scopes = ", ".join(str(s) for s in (gh_info.get("scopes") or ())) or "default"
+                output_fn(f"  Current status: ✓ Signed in as {gh_info.get('username')} (scopes: {gh_scopes})")
+                gh_choice = _safe_prompt(
+                    "  [Enter] Keep current GitHub login | [r] Re-authenticate / refresh scopes: "
+                ).lower()
+                want_gh_login = gh_choice in ("r", "relogin", "refresh", "y", "yes")
+            else:
+                if gh_info.get("authenticated"):
+                    output_fn(
+                        f"  Current status: Signed in as {gh_info.get('username')}, but missing 'repo' scope"
+                    )
+                else:
+                    output_fn("  Current status: Not signed in")
+                gh_choice = _safe_prompt(
+                    "  [y] Sign into GitHub in browser now (`gh auth login`) | [Enter] Skip for now: "
+                ).lower()
+                want_gh_login = gh_choice in ("y", "yes", "login", "r")
+
+            if want_gh_login:
+                login_res = (
+                    gh_login_fn()
+                    if gh_login_fn is not None
+                    else run_interactive_github_login(output_fn=output_fn)
+                )
+                if isinstance(login_res, Mapping) and login_res.get("authenticated"):
+                    configured_anything = True
+                    output_fn(
+                        f"  ✓ GitHub authenticated as {login_res.get('username') or 'user'} "
+                        f"(scopes: {', '.join(str(s) for s in (login_res.get('scopes') or ())) or 'default'})."
+                    )
+                else:
+                    err_detail = (login_res or {}).get("detail") if isinstance(login_res, Mapping) else str(login_res)
+                    output_fn(f"  ! GitHub sign-in did not complete: {err_detail or 'cancelled'}")
+            else:
+                output_fn(
+                    "  Kept existing GitHub sign-in."
+                    if gh_info.get("authenticated")
+                    else "  Skipped GitHub sign-in. Run `platodoom auth` or `platodoom auth github` anytime."
+                )
+        except Exception as exc:
+            output_fn(f"  ! Could not check GitHub CLI status: {exc}")
+
     # Persist onboarding completion/skip marker with 0o600 permissions
     if configured_anything or colab_step_ok:
         user_cfg["onboarding"]["completed"] = True
@@ -549,12 +694,12 @@ def run_interactive_onboarding(
     save_env = dict(env) if env is not None else None
     cfg_path = save_user_config(user_cfg, env=save_env)
 
-    final_status = get_auth_status(env=eff_env_dict)
+    final_status = get_auth_status(env=eff_env_dict, include_github=True)
     output_fn("")
     output_fn(
         "Setup saved! You can revisit or update credentials anytime via `platodoom auth` or `/auth`."
         if (configured_anything or colab_step_ok)
-        else "Setup skipped for now. Run `platodoom auth` or `/auth` anytime to configure Google Colab or API tokens."
+        else "Setup skipped for now. Run `platodoom auth` or `/auth` anytime to configure Colab, Telegram, GitHub, or API tokens."
     )
     output_fn("")
 

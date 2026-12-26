@@ -2394,6 +2394,39 @@ class PlatoSession:
         _atomic_write_json_0600(colab_endpoint_file, endpoint_payload)
         _atomic_write_json_0600(messages_file, redacted_messages_payload)
         _atomic_write_json_0600(session_file, redacted_session_payload)
+
+        # Mirror active endpoint into user-global `~/.platodoom/active_endpoints/<slug>.json`
+        # so cross-directory tools (`platodoom afk`, `platodoom rsi`, other workspace shells)
+        # always discover and borrow live warm sessions regardless of working directory.
+        eff_env = self.env if getattr(self, "_explicit_env", False) and isinstance(getattr(self, "env", None), dict) else os.environ
+        allow_global_mirror = ("PYTEST_CURRENT_TEST" not in eff_env) or bool(str(eff_env.get("PLATODOOM_USER_HOME") or "").strip())
+        if allow_global_mirror:
+            try:
+                from platodoom.config import resolve_user_platodoom_home
+
+                user_home = resolve_user_platodoom_home(env=eff_env)
+                local_home = self.session_dir.parent.parent.resolve()
+                if user_home.resolve() != local_home:
+                    mirror_dir = user_home / "active_endpoints"
+                    mirror_file = mirror_dir / f"{self.session_slug}.json"
+                    if self.endpoint_url:
+                        _ensure_dir_0700(user_home)
+                        _ensure_dir_0700(mirror_dir)
+                        mirror_payload = {
+                            **endpoint_payload,
+                            "workspace_dir": str(self.workspace_dir),
+                            "source_endpoint_path": str(endpoint_file),
+                        }
+                        _atomic_write_json_0600(mirror_file, mirror_payload)
+                    else:
+                        mirror_file.unlink(missing_ok=True)
+            except OSError as exc:
+                logging.getLogger("platodoom.session").warning(
+                    "Unable to mirror active_endpoints/%s.json: %s",
+                    self.session_slug,
+                    exc,
+                )
+
         if self.session_type == "interactive" and "PYTEST_CURRENT_TEST" not in os.environ:
             try:
                 last_sel_file = self.session_dir.parent.parent / "last_cli_selection.json"
@@ -7507,7 +7540,7 @@ class PlatoSession:
                     "error": f"Invalid /auth arguments: {exc}",
                     "output": f"Invalid /auth arguments: {exc}",
                 }
-            if auth_argv and auth_argv[0].lower() in ("telegram", "afk"):
+            if auth_argv and auth_argv[0].lower() in ("telegram", "github", "afk"):
                 from platodoom.afk.onboarding import run_auth_afk_cli
 
                 captured_auth: List[str] = []

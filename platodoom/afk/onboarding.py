@@ -117,12 +117,14 @@ def _auto_capture_owner_chat(
     token: str,
     *,
     api_base_url: str,
-    timeout_sec: float = 30.0,
+    timeout_sec: float = 120.0,
     output_fn: Callable[[str], None] = print,
     questions_path: Optional[Path | str] = None,
 ) -> Dict[str, Any]:
     """Polls `getUpdates` in a bounded loop until the owner sends `/start` or a verification message."""
-    output_fn("Waiting for you to message your bot (send /start in Telegram)...")
+    output_fn(
+        f"Waiting for you to message your bot in Telegram (open your bot and tap Start or send /start — up to {int(timeout_sec)}s)..."
+    )
     deadline = time.monotonic() + max(1.0, float(timeout_sec))
     offset: Optional[int] = None
 
@@ -175,7 +177,7 @@ def setup_telegram_auth(
     chat_id: Optional[str] = None,
     allowed_user_ids: Optional[Sequence[str]] = None,
     auto_capture: bool = False,
-    capture_timeout_sec: float = 30.0,
+    capture_timeout_sec: float = 120.0,
     api_base_url: Optional[str] = None,
     send_confirmation: bool = True,
     non_interactive: bool = False,
@@ -319,6 +321,34 @@ def check_github_onboarding_status(*, gh_bin: Optional[str] = None) -> Dict[str,
     return {**info, "remediation": remediation}
 
 
+def run_interactive_github_login(
+    *,
+    gh_bin: Optional[str] = None,
+    output_fn: Callable[[str], None] = print,
+) -> Dict[str, Any]:
+    """Runs interactive `gh auth login --web --scopes repo,admin:repo_hook` and returns refreshed status."""
+    import subprocess
+
+    exe = str(gh_bin or resolve_afk_paths().gh_bin or "gh").strip()
+    output_fn(f"Launching `{exe} auth login --web --scopes repo,admin:repo_hook`...")
+    try:
+        subprocess.run(
+            [exe, "auth", "login", "--hostname", "github.com", "--git-protocol", "https", "--web", "--scopes", "repo,admin:repo_hook"],
+            check=False,
+        )
+    except OSError as exc:
+        return {
+            "ok": False,
+            "authenticated": False,
+            "username": None,
+            "scopes": [],
+            "has_repo_scope": False,
+            "has_admin_hook_scope": False,
+            "detail": f"Unable to run '{exe}': {exc}",
+        }
+    return check_github_onboarding_status(gh_bin=exe)
+
+
 def setup_webhook_tunnel_config(
     *,
     zone_domain: Optional[str] = None,
@@ -410,21 +440,26 @@ def run_interactive_afk_setup(
     else:
         summary["steps"]["telegram"] = {"skipped": True}
 
-    # Step 2: GitHub CLI check
+    # Step 2: GitHub CLI check / interactive sign-in
     gh_status = check_github_onboarding_status(gh_bin=resolved.gh_bin)
+    if gh_status["authenticated"] and gh_status.get("has_repo_scope"):
+        output_fn(
+            f"[2/5] GitHub CLI: ✓ authenticated as {gh_status['username']} "
+            f"(scopes: {', '.join(gh_status['scopes']) or 'default'})"
+        )
+    else:
+        output_fn(f"[2/5] GitHub CLI: ○ not fully authenticated ({gh_status.get('remediation')})")
+        gh_go = ask("  Sign into GitHub in browser now via `gh auth login`? [y/N]: ").strip().lower()
+        if gh_go in ("y", "yes"):
+            gh_status = run_interactive_github_login(gh_bin=resolved.gh_bin, output_fn=output_fn)
+            if gh_status.get("authenticated"):
+                output_fn(f"  ✓ GitHub authenticated as {gh_status['username']}")
     summary["steps"]["github"] = {
         "authenticated": gh_status["authenticated"],
         "username": gh_status["username"],
         "has_repo_scope": gh_status["has_repo_scope"],
         "has_admin_hook_scope": gh_status["has_admin_hook_scope"],
     }
-    if gh_status["authenticated"]:
-        output_fn(
-            f"[2/5] GitHub CLI: ✓ authenticated as {gh_status['username']} "
-            f"(scopes: {', '.join(gh_status['scopes']) or 'default'})"
-        )
-    else:
-        output_fn(f"[2/5] GitHub CLI: ○ not authenticated ({gh_status.get('remediation')})")
 
     # Step 3: Optional Cloudflare Tunnel
     zone = ask("[3/5] Optional Cloudflare webhook zone domain (e.g. example.com; Enter to skip): ").strip()
@@ -498,15 +533,46 @@ def run_auth_afk_cli(
     env: Optional[Mapping[str, str]] = None,
     output_fn: Callable[[str], None] = print,
 ) -> int:
-    """Entrypoint for `platodoom auth telegram [...]` and `platodoom auth afk [...]`."""
+    """Entrypoint for `platodoom auth telegram|github|afk [...]`."""
     args = list(argv or ())
     if not args:
-        output_fn("Usage: platodoom auth telegram [setup|status|test] | platodoom auth afk [setup|status]")
+        output_fn(
+            "Usage: platodoom auth telegram [setup|status|test] | "
+            "platodoom auth github [login|status] | platodoom auth afk [setup|status]"
+        )
         return 2
 
     target = args[0].strip().lower()
     rest = args[1:]
     as_json = "--json" in rest
+
+    if target == "github":
+        sub = next((a for a in rest if not a.startswith("-")), "login").lower()
+        if sub == "status":
+            gh = check_github_onboarding_status()
+            if as_json:
+                output_fn(json.dumps(gh, indent=2))
+            else:
+                if gh["authenticated"]:
+                    output_fn(
+                        f"GitHub CLI: ✓ signed in as {gh['username']} "
+                        f"(scopes: {', '.join(gh['scopes']) or 'default'})"
+                    )
+                else:
+                    output_fn(f"GitHub CLI: ○ not signed in ({gh.get('remediation')})")
+            return 0
+        gh = run_interactive_github_login(output_fn=output_fn)
+        if as_json:
+            output_fn(json.dumps(gh, indent=2))
+        elif gh.get("authenticated"):
+            output_fn(
+                f"✓ GitHub CLI signed in as {gh['username']} "
+                f"(scopes: {', '.join(gh['scopes']) or 'default'})"
+            )
+        else:
+            output_fn(f"! GitHub sign-in did not complete: {gh.get('detail')}")
+            return 1
+        return 0
 
     if target == "telegram":
         sub = next((a for a in rest if not a.startswith("-")), "setup").lower()

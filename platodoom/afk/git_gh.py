@@ -539,6 +539,100 @@ def list_authenticated_github_repos(
         return []
 
 
+_GITHUB_URL_PREFIX_RE = re.compile(r"^(?:https?://)?(?:www\.)?github\.com/", re.IGNORECASE)
+
+
+def normalize_github_repo_ref(raw_ref: str) -> str:
+    """Normalizes a GitHub repo reference or URL into `'owner/repo'` or `'repo'`."""
+    cleaned = str(raw_ref or "").strip().strip("/")
+    cleaned = _GITHUB_URL_PREFIX_RE.sub("", cleaned)
+    if cleaned.lower().endswith(".git"):
+        cleaned = cleaned[:-4]
+    parts = [p for p in cleaned.split("/") if p]
+    if len(parts) >= 2:
+        return f"{parts[0]}/{parts[1]}"
+    return parts[0] if parts else ""
+
+
+def resolve_github_repo_metadata(
+    repo_ref: str,
+    *,
+    gh_bin: Optional[str] = None,
+    owner_hint: Optional[str] = None,
+    timeout_sec: float = 15.0,
+) -> Optional[Dict[str, Any]]:
+    """Resolves an existing GitHub repository (`owner/repo`, short `repo`, or URL) via authenticated `gh`."""
+    exe = _gh_bin_or_default(gh_bin)
+    norm = normalize_github_repo_ref(repo_ref)
+    if not norm:
+        return None
+
+    def _view_slug(slug: str) -> Optional[Dict[str, Any]]:
+        res = exec_cmd(
+            [
+                exe,
+                "repo",
+                "view",
+                slug,
+                "--json",
+                "nameWithOwner,name,isPrivate,defaultBranchRef,url,description",
+            ],
+            timeout_sec=timeout_sec,
+        )
+        if res.get("code") != 0:
+            return None
+        try:
+            parsed = json.loads(res.get("stdout") or "{}")
+            return parsed if isinstance(parsed, dict) and parsed.get("nameWithOwner") else None
+        except json.JSONDecodeError:
+            return None
+
+    if "/" in norm:
+        return _view_slug(norm)
+
+    owner = str(owner_hint or "").strip()
+    if not owner:
+        auth = check_gh_auth_detailed(gh_bin=exe, timeout_sec=min(timeout_sec, 10.0))
+        if auth.get("authenticated") and auth.get("username"):
+            owner = str(auth["username"]).strip()
+    if owner:
+        direct = _view_slug(f"{owner}/{norm}")
+        if direct is not None:
+            return direct
+
+    # Fall back to case-insensitive match across accessible repositories (handles orgs/collaborator repos)
+    low = norm.lower()
+    for item in list_authenticated_github_repos(limit=200, gh_bin=exe, timeout_sec=timeout_sec):
+        if not isinstance(item, Mapping):
+            continue
+        iname = str(item.get("name") or "").strip().lower()
+        islug = str(item.get("nameWithOwner") or "").strip().lower()
+        if iname == low or islug == low:
+            return dict(item)
+    return None
+
+
+def clone_github_repo(
+    github_slug: str,
+    dest_dir: Path | str,
+    *,
+    gh_bin: Optional[str] = None,
+    timeout_sec: float = 120.0,
+) -> Path:
+    """Clones an existing GitHub repository into `dest_dir` using authenticated `gh repo clone`."""
+    exe = _gh_bin_or_default(gh_bin)
+    target = Path(dest_dir).expanduser().resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    res = exec_cmd(
+        [exe, "repo", "clone", github_slug, str(target)],
+        timeout_sec=timeout_sec,
+    )
+    if res.get("code") != 0:
+        detail = str(res.get("stderr") or res.get("stdout") or "").strip()[:300]
+        raise RuntimeError(f"gh repo clone {github_slug} failed: {detail}")
+    return target
+
+
 # =========================================================================
 # Committed-Only Git Inspection Helpers (Never reads uncommitted worktree)
 # =========================================================================

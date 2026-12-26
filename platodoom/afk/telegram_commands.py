@@ -27,6 +27,7 @@ from platodoom.afk.paths import (
 from platodoom.afk.project_bootstrap import (
     ProjectBootstrapError,
     create_and_bootstrap_project_from_telegram,
+    enroll_existing_github_repo_from_telegram,
 )
 from platodoom.afk.provider_status import (
     collect_live_colab_status_summary,
@@ -64,6 +65,8 @@ _NEW_PROJECT_RE = re.compile(
 )
 _SLASH_TASK_BARE_RE = re.compile(rf"^/task{_BOT_OPT}\s*$", re.IGNORECASE)
 _SLASH_TASK_BODY_RE = re.compile(rf"^/task{_BOT_OPT}\s+([\s\S]+)$", re.IGNORECASE)
+_SLASH_ENROLL_BARE_RE = re.compile(rf"^/(?:add|enroll|clone|import){_BOT_OPT}\s*$", re.IGNORECASE)
+_SLASH_ENROLL_BODY_RE = re.compile(rf"^/(?:add|enroll|clone|import){_BOT_OPT}\s+([\s\S]+)$", re.IGNORECASE)
 
 _REPO_FLAG_COLON_RE = re.compile(
     r"^([a-z0-9][a-z0-9._/-]{0,100})\s+((?:--|[\u2013\u2014])agents(?=[\s=:]|$)[^:]*)\s*:\s*([\s\S]*)$",
@@ -200,11 +203,12 @@ def format_telegram_help_reply(repos: Sequence[Mapping[str, Any]] = ()) -> str:
             "   new project: minimalist expense tracker with dark mode",
             f"   /new {example_repo} --agents 4: minimalist CLI productivity tool",
             "",
-            "2. View enrolled & GitHub repositories:",
+            "2. View & add GitHub repositories:",
             "   /repos — enrolled repos + paginated GitHub list",
             "   /repos 2 | /repos all | /repos <keyword>",
+            "   /add <github-repo> [--agents N] [--cli|--gui] — clone & enroll an existing GitHub repo",
             "",
-            f"3. Queue a task on an enrolled repo (optional --agents <1..{AFK_MAX_AGENTS_LIMIT}|off>):",
+            f"3. Queue a task on any enrolled OR existing GitHub repo (optional --agents <1..{AFK_MAX_AGENTS_LIMIT}|off>):",
             f"   {example_repo}: add unit tests and tighten validation",
             f"   /task {example_repo} --agents 4 add unit tests",
             "",
@@ -302,6 +306,7 @@ def format_telegram_repos_reply(
         if not is_all and not search_term and total_pages > 1:
             nxt = page + 1 if page < total_pages else 1
             lines.append(f"More: /repos {nxt} | /repos all | /repos <keyword>")
+        lines.append("Tip: send `/add <repo>` or `<repo>: <task>` to auto-clone & work on any GitHub repo.")
 
     return "\n".join(lines)[:4000]
 
@@ -636,6 +641,77 @@ def _parse_slash_task_body(raw_body: str) -> Dict[str, Any]:
     }
 
 
+def _parse_enroll_repo_body(raw_body: str) -> Dict[str, Any]:
+    """Parses `/add <repo> [--agents N] [--cli|--gui] [: <optional initial task>]`."""
+    body = str(raw_body or "").strip()
+    if not body:
+        return {
+            "intent": "enroll_repo_invalid",
+            "error": "Usage: /add <github-repo> [--agents <1..18>] [--cli|--gui] [: <optional task>]",
+        }
+
+    # Optional trailing `: <task>` (avoid splitting https:// URLs)
+    task_text: Optional[str] = None
+    head = body
+    m_url_colon = re.match(r"^(https?://[^\s:]+(?:/[^\s:]*)?)\s*(?::\s*([\s\S]+))?$", body, re.IGNORECASE)
+    if m_url_colon:
+        head = m_url_colon.group(1).strip()
+        if m_url_colon.group(2):
+            task_text = m_url_colon.group(2).strip() or None
+    elif ":" in body:
+        left, right = body.split(":", 1)
+        if not left.strip().lower().endswith(("http", "https")):
+            head = left.strip()
+            task_text = right.strip() or None
+
+    parts = head.split()
+    if not parts:
+        return {
+            "intent": "enroll_repo_invalid",
+            "error": "Usage: /add <github-repo> [--agents <1..18>] [--cli|--gui]",
+        }
+    repo_ref = parts[0].strip()
+    max_agents: Optional[int] = None
+    interface_type: Optional[str] = None
+    idx = 1
+    while idx < len(parts):
+        tok = parts[idx].strip()
+        low = tok.lower()
+        if low in ("--gui", "--cli"):
+            interface_type = low[2:]
+            idx += 1
+            continue
+        if low in ("--agents", "–agents", "—agents"):
+            if idx + 1 >= len(parts):
+                return {"intent": "enroll_repo_invalid", "error": f"--agents requires an integer between 1 and {AFK_MAX_AGENTS_LIMIT}."}
+            val_s = parts[idx + 1].strip()
+            if not val_s.isdigit() or not (1 <= int(val_s) <= AFK_MAX_AGENTS_LIMIT):
+                return {"intent": "enroll_repo_invalid", "error": f"Invalid --agents '{val_s}': expected 1..{AFK_MAX_AGENTS_LIMIT}."}
+            max_agents = int(val_s)
+            idx += 2
+            continue
+        if low.startswith(("--agents=", "–agents=", "—agents=")):
+            val_s = tok.split("=", 1)[1].strip()
+            if not val_s.isdigit() or not (1 <= int(val_s) <= AFK_MAX_AGENTS_LIMIT):
+                return {"intent": "enroll_repo_invalid", "error": f"Invalid --agents '{val_s}': expected 1..{AFK_MAX_AGENTS_LIMIT}."}
+            max_agents = int(val_s)
+            idx += 1
+            continue
+        # Treat remaining unflagged text as an optional inline task description
+        rem = " ".join(parts[idx:]).strip()
+        if rem:
+            task_text = f"{rem}: {task_text}" if task_text else rem
+        break
+
+    return {
+        "intent": "enroll_repo",
+        "repo_ref": repo_ref,
+        "max_agents": max_agents,
+        "interface_type": interface_type,
+        "request": task_text,
+    }
+
+
 def parse_owner_telegram_intent(
     message: Mapping[str, Any],
     repos: Sequence[Mapping[str, Any]] = (),
@@ -697,7 +773,16 @@ def parse_owner_telegram_intent(
     if m_rsi:
         return {"intent": "rsi", "note": (m_rsi.group(1) or "").strip()}
 
-    # Tier 4: /new or `new project:`
+    # Tier 4: /new or `new project:` and /add|/enroll|/clone|/import
+    if _SLASH_ENROLL_BARE_RE.match(text):
+        return {
+            "intent": "enroll_repo_invalid",
+            "error": "Usage: /add <github-repo> [--agents <1..18>] [--cli|--gui] [: <optional task>]",
+        }
+    m_senroll = _SLASH_ENROLL_BODY_RE.match(text)
+    if m_senroll:
+        return _parse_enroll_repo_body(m_senroll.group(1))
+
     if _SLASH_NEW_BARE_RE.match(text):
         return {
             "intent": "new_project_invalid",
@@ -1157,6 +1242,88 @@ def route_authorized_telegram_message(
         advance_offset(update_id + 1)
         return result
 
+    if intent == "enroll_repo_invalid":
+        reply_safe(str(parsed.get("error") or "Invalid /add command."), msg_id)
+        advance_offset(update_id + 1)
+        return result
+
+    if intent == "enroll_repo":
+        tun_cfg = runtime_hooks.get_tunnel_config() if (runtime_hooks and callable(runtime_hooks.get_tunnel_config)) else settings.get("tunnel")
+        wh_sec = runtime_hooks.get_webhook_secret() if (runtime_hooks and callable(runtime_hooks.get_webhook_secret)) else None
+        try:
+            enr = enroll_existing_github_repo_from_telegram(
+                repo_ref=parsed["repo_ref"],
+                max_agents=parsed.get("max_agents"),
+                interface_type=parsed.get("interface_type"),
+                settings=settings,
+                repos=repos,
+                tunnel_config=tun_cfg,
+                webhook_secret=wh_sec,
+                local_watchers=runtime_hooks.local_watchers if runtime_hooks else None,
+                on_webhook_synced=runtime_hooks.on_webhook_synced if runtime_hooks else None,
+                logger=logger,
+                repos_path=repos_path or paths.repos_path,
+                state_path=state_path or paths.afk_state_path,
+                env=env,
+            )
+            if not enr.get("already_enrolled"):
+                _trigger_hooks_refresh(runtime_hooks, repos_changed=True)
+                result["config_updated"] = True
+            result["enrolled_project"] = enr
+
+            req_opt = str(parsed.get("request") or "").strip()
+            if req_opt:
+                req_text = redact_text(req_opt)
+                sig_id = f"telegram-task:{enr['slug']}:{update_id}"
+                enq = eff_queue.enqueue(
+                    {
+                        "kind": "work_signal",
+                        "dedupe_key": sig_id,
+                        "priority": EVENT_PRIORITIES["telegram_task"],
+                        "repo_id": enr["slug"],
+                        "source": "telegram-task",
+                        "signal": {
+                            "signal_id": sig_id,
+                            "repo_id": enr["slug"],
+                            "source_type": "telegram-task",
+                            "priority_tier": 1,
+                            "priority_subrank": 0,
+                            "summary": f"Telegram task ({enr['slug']}): {req_text[:160]}",
+                            "raw_evidence_paths": [],
+                            "metadata": {
+                                "operator_request": req_text,
+                                "telegram_message_id": msg_id,
+                                "max_agents": parsed.get("max_agents"),
+                            },
+                            "discovered_at": _utc_now_iso(),
+                        },
+                    }
+                )
+                result["enqueued_task"] = {"repo_id": enr["slug"], "signal_id": sig_id, "enqueued": enq}
+                action_lbl = "Already enrolled" if enr.get("already_enrolled") else (
+                    "Cloned & enrolled" if enr.get("cloned") else "Enrolled existing local checkout of"
+                )
+                reply_safe(
+                    f"{action_lbl} '{enr['slug']}' ({enr['github_slug']}).\n"
+                    f"Local: {enr['local_path']}\n"
+                    f"Queued task: {req_text[:180]}",
+                    msg_id,
+                )
+            else:
+                action_lbl = "Already enrolled" if enr.get("already_enrolled") else (
+                    "Cloned & enrolled" if enr.get("cloned") else "Enrolled existing local checkout of"
+                )
+                reply_safe(
+                    f"{action_lbl} '{enr['slug']}' ({enr['github_slug']}, {enr['interface_type']}).\n"
+                    f"Local: {enr['local_path']}\n"
+                    f"Send `{enr['slug']}: <what to do>` anytime to queue work.",
+                    msg_id,
+                )
+        except ProjectBootstrapError as exc:
+            reply_safe(f"Could not add repository: {redact_text(str(exc))}", msg_id)
+        advance_offset(update_id + 1)
+        return result
+
     if intent == "repo_task_invalid":
         reply_safe(str(parsed.get("error") or "Invalid task command."), msg_id)
         advance_offset(update_id + 1)
@@ -1164,10 +1331,39 @@ def route_authorized_telegram_message(
 
     if intent == "repo_task":
         target = find_enrolled_repo_by_ref(parsed["repo_ref"], repos)
+        auto_enrolled_info: Optional[Dict[str, Any]] = None
+        if target is None:
+            # Automatically clone & enroll an existing repo on the authenticated GitHub account
+            tun_cfg = runtime_hooks.get_tunnel_config() if (runtime_hooks and callable(runtime_hooks.get_tunnel_config)) else settings.get("tunnel")
+            wh_sec = runtime_hooks.get_webhook_secret() if (runtime_hooks and callable(runtime_hooks.get_webhook_secret)) else None
+            try:
+                enr = enroll_existing_github_repo_from_telegram(
+                    repo_ref=parsed["repo_ref"],
+                    max_agents=parsed.get("max_agents") if parsed.get("agents_action") == "set" else None,
+                    settings=settings,
+                    repos=repos,
+                    tunnel_config=tun_cfg,
+                    webhook_secret=wh_sec,
+                    local_watchers=runtime_hooks.local_watchers if runtime_hooks else None,
+                    on_webhook_synced=runtime_hooks.on_webhook_synced if runtime_hooks else None,
+                    logger=logger,
+                    repos_path=repos_path or paths.repos_path,
+                    state_path=state_path or paths.afk_state_path,
+                    env=env,
+                )
+                target = dict(enr["repo"])
+                auto_enrolled_info = enr
+                result["enrolled_project"] = enr
+                if not enr.get("already_enrolled"):
+                    _trigger_hooks_refresh(runtime_hooks, repos_changed=True)
+                    result["config_updated"] = True
+            except ProjectBootstrapError:
+                target = None
+
         if target is None:
             closest = find_closest_repo_ids(parsed["repo_ref"], repos)
-            hint = f" Did you mean: {', '.join(closest)}?" if closest else " Use /repos to list enrolled projects."
-            reply_safe(f"Unknown enrolled repository '{parsed['repo_ref']}'.{hint}", msg_id)
+            hint = f" Did you mean: {', '.join(closest)}?" if closest else " Use /repos to list enrolled & GitHub projects."
+            reply_safe(f"Unknown repository '{parsed['repo_ref']}'.{hint}", msg_id)
             advance_offset(update_id + 1)
             return result
 
@@ -1176,7 +1372,7 @@ def route_authorized_telegram_message(
             advance_offset(update_id + 1)
             return result
 
-        if parsed.get("agents_action") in ("set", "clear"):
+        if parsed.get("agents_action") in ("set", "clear") and auto_enrolled_info is None:
             new_cap = parsed.get("max_agents") if parsed["agents_action"] == "set" else None
             update_enrolled_repo(
                 target["id"],
@@ -1216,7 +1412,16 @@ def route_authorized_telegram_message(
         )
         result["enqueued_task"] = {"repo_id": target["id"], "signal_id": sig_id, "enqueued": enq}
         cap_note = f" (max_agents={parsed['max_agents']})" if parsed.get("max_agents") else ""
-        reply_safe(f"Queued task for '{target['id']}'{cap_note}: {req_text[:180]}", msg_id)
+        if auto_enrolled_info is not None and not auto_enrolled_info.get("already_enrolled"):
+            verb = "Cloned & enrolled" if auto_enrolled_info.get("cloned") else "Enrolled"
+            reply_safe(
+                f"{verb} GitHub repo '{target['id']}' ({auto_enrolled_info.get('github_slug')}) at "
+                f"{auto_enrolled_info.get('local_path')}.\n"
+                f"Queued task{cap_note}: {req_text[:180]}",
+                msg_id,
+            )
+        else:
+            reply_safe(f"Queued task for '{target['id']}'{cap_note}: {req_text[:180]}", msg_id)
         advance_offset(update_id + 1)
         return result
 

@@ -26,6 +26,7 @@ TELEGRAM_BOT_COMMANDS: List[Dict[str, str]] = [
     {"command": "help", "description": "Show PlatoDoom AFK Factory commands"},
     {"command": "status", "description": "Show factory status, provider, queue, and questions"},
     {"command": "repos", "description": "List enrolled and GitHub repositories"},
+    {"command": "add", "description": "Clone and enroll an existing GitHub repository"},
     {"command": "new", "description": "Create and enroll a new project from scratch"},
     {"command": "task", "description": "Queue a task for an enrolled repository"},
     {"command": "agents", "description": "View or set global/per-repo agent caps (1..18)"},

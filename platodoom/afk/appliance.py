@@ -157,13 +157,15 @@ def run_catch_up_sync(
                 settings=settings,
                 repos=repos,
                 timeout_seconds=0,
-                hooks=runtime_hooks,
+                stop_event=cancel_event,
+                runtime_hooks=runtime_hooks,
                 questions_path=eff_paths.human_questions_path,
                 suggestions_path=eff_paths.suggestions_path,
                 state_path=eff_paths.afk_state_path,
                 repos_path=eff_paths.repos_path,
                 settings_path=eff_paths.settings_path,
                 queue_path=eff_paths.event_queue_path,
+                rsi_paths=resolve_rsi_paths(env=env),
                 env=env,
             )
             tg_updates = int(p_res.get("processed") or 0)
@@ -276,9 +278,11 @@ def run_appliance_foreground(
         )
 
     def _get_webhook_secret() -> Optional[str]:
-        return resolve_env_secret("AFK_GITHUB_WEBHOOK_SECRET", env=eff_env, paths=eff_paths).get("key") or resolve_env_secret(
-            "GITHUB_WEBHOOK_SECRET", env=eff_env, paths=eff_paths
-        ).get("key")
+        return (
+            resolve_env_secret("AFK_WEBHOOK_SECRET", env=eff_env, paths=eff_paths).get("key")
+            or resolve_env_secret("AFK_GITHUB_WEBHOOK_SECRET", env=eff_env, paths=eff_paths).get("key")
+            or resolve_env_secret("GITHUB_WEBHOOK_SECRET", env=eff_env, paths=eff_paths).get("key")
+        )
 
     runtime_hooks = TelegramRuntimeHooks(
         get_repos=_get_repos,
@@ -446,12 +450,17 @@ def run_appliance_foreground(
         sleep_mon = SleepWakeMonitor(on_wake=_on_wake, logger=logger)
         sleep_mon.start()
 
-        # 6. Telegram long-poll thread (if configured)
+        # 6. Telegram long-poll thread (auto-reloads config if Telegram is set up after daemon start)
         def _telegram_poll_loop() -> None:
+            last_err_logged = ""
             while not shutdown_event.is_set():
                 s_now = _get_settings()
                 creds = resolve_telegram_credentials(s_now, env=eff_env, paths=eff_paths)
                 if not (creds.get("enabled") and creds.get("token") and creds.get("chat_id")):
+                    try:
+                        _reload_configs()
+                    except Exception:
+                        pass
                     shutdown_event.wait(timeout=2.0)
                     continue
                 try:
@@ -459,18 +468,33 @@ def run_appliance_foreground(
                         settings=s_now,
                         repos=_get_repos(),
                         timeout_seconds=1,
-                        hooks=runtime_hooks,
+                        stop_event=shutdown_event,
+                        runtime_hooks=runtime_hooks,
                         questions_path=eff_paths.human_questions_path,
                         suggestions_path=eff_paths.suggestions_path,
                         state_path=eff_paths.afk_state_path,
                         repos_path=eff_paths.repos_path,
                         settings_path=eff_paths.settings_path,
                         queue_path=eff_paths.event_queue_path,
+                        rsi_paths=eff_rsi,
                         env=eff_env,
                     )
                     if poll_res.get("config_updated"):
                         _reload_configs()
-                except Exception:
+                    if not poll_res.get("ok") and poll_res.get("error"):
+                        err_txt = redact_text(str(poll_res.get("error")))
+                        if err_txt != last_err_logged:
+                            last_err_logged = err_txt
+                            sys.stderr.write(f"[afk-telegram] Poll error: {err_txt}\n")
+                            sys.stderr.flush()
+                    else:
+                        last_err_logged = ""
+                except Exception as exc:
+                    err_txt = redact_text(f"{type(exc).__name__}: {exc}")
+                    if err_txt != last_err_logged:
+                        last_err_logged = err_txt
+                        sys.stderr.write(f"[afk-telegram] Poller exception: {err_txt}\n")
+                        sys.stderr.flush()
                     shutdown_event.wait(timeout=1.5)
                     continue
                 shutdown_event.wait(timeout=0.3)
@@ -518,7 +542,17 @@ def run_appliance_foreground(
                 shutdown_event.wait(timeout=0.5)
                 continue
 
-            item = event_queue.wait_for_next(timeout_sec=1.0, cancel_event=shutdown_event)
+            item = event_queue.wait_for_next(
+                stop_event=shutdown_event,
+                is_paused=lambda: bool(state_box["paused"]),
+                get_context=lambda: {
+                    "paused": bool(state_box["paused"]),
+                    "repos": _get_repos(),
+                    "afk_state": load_afk_state(eff_paths.afk_state_path),
+                    "target_repo_id": target_repo_id,
+                },
+                timeout_sec=1.0,
+            )
             if shutdown_event.is_set():
                 break
 
@@ -721,6 +755,17 @@ def launch_detached_appliance(
     if ready_doc is None:
         raise TimeoutError(f"AFK daemon did not become ready within {timeout_sec:.1f}s (pid={proc.pid})")
 
+    # Verify daemon stays alive into its event loop (never report false success on immediate crash)
+    time.sleep(0.2)
+    early_rc = proc.poll()
+    if early_rc is not None:
+        tail = ""
+        try:
+            tail = log_path.read_text(encoding="utf-8", errors="replace")[-1000:]
+        except OSError:
+            pass
+        raise RuntimeError(f"AFK daemon crashed right after startup (code={early_rc}): {tail.strip()}")
+
     return {
         "ok": True,
         "pid": int(ready_doc.get("pid") or proc.pid),
@@ -796,6 +841,16 @@ def handle_afk_on_cli(
             output_fn(
                 f"✓ Started PlatoDoom AFK Factory daemon (pid={res['pid']}, pgid={res['pgid']}, log={res['log_path']})"
             )
+            try:
+                from platodoom.afk.onboarding import get_afk_auth_status_summary
+
+                auth_sum = get_afk_auth_status_summary(env=env, paths=paths)
+                if not auth_sum.get("telegram_configured"):
+                    output_fn(
+                        "  Note: Telegram is not configured yet — run `platodoom auth` or `platodoom auth telegram` to connect your bot."
+                    )
+            except Exception:
+                pass
         return 0
     except PidLockContentionError as exc:
         msg = redact_text(str(exc))

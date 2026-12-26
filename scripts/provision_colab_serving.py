@@ -6634,8 +6634,50 @@ def resolve_cross_registry_candidate_paths(
             scan_homes.append(extra_user_home)
 
     candidates: List[Tuple[str, Path]] = []
+    excluded = str(exclude_session_slug or "").strip()
     for sh in scan_homes:
         candidates.append(("standby", sh / "standby" / "endpoint.json"))
+        active_ep_dir = sh / "active_endpoints"
+        if active_ep_dir.is_dir():
+            ae_files: List[Tuple[float, Path]] = []
+            try:
+                for ep_file in active_ep_dir.glob("*.json"):
+                    if not ep_file.is_file():
+                        continue
+                    if excluded and ep_file.stem == excluded:
+                        continue
+                    try:
+                        mtime = ep_file.stat().st_mtime
+                    except OSError:
+                        mtime = 0.0
+                    ae_files.append((mtime, ep_file))
+            except OSError:
+                pass
+            ae_files.sort(key=lambda item: item[0], reverse=True)
+            for _, ep_file in ae_files[:16]:
+                candidates.append(("active_endpoint", ep_file))
+        leases_dir = sh / "leases"
+        if leases_dir.is_dir():
+            try:
+                for lfp in leases_dir.glob("*.json"):
+                    if ".corrupt." in lfp.name or not lfp.is_file():
+                        continue
+                    try:
+                        lrec = json.loads(lfp.read_text(encoding="utf-8"))
+                    except Exception:
+                        continue
+                    if not isinstance(lrec, dict):
+                        continue
+                    if str(lrec.get("status") or "active").strip().lower() == "offline":
+                        continue
+                    owner_ws = str(lrec.get("owner_workspace_dir") or "").strip()
+                    owner_slug = str(lrec.get("owner_session_slug") or "").strip()
+                    if owner_ws and owner_slug and (not excluded or owner_slug != excluded):
+                        ws_ep = Path(owner_ws).expanduser() / ".platodoom" / "sessions" / owner_slug / "endpoint.json"
+                        if ws_ep.is_file():
+                            candidates.append(("active_endpoint", ws_ep))
+            except OSError:
+                pass
 
     candidates.append(("workspace", project_root / ".sandcastle" / "colab_qwen_endpoint.json"))
     candidates.append(("workspace", project_root / ".sandcastle" / "colab_endpoint.json"))
@@ -6646,7 +6688,6 @@ def resolve_cross_registry_candidate_paths(
             ("daemon_mirror", Path.home() / ".sandcastle" / "daemons" / dir_slug / "colab_qwen_endpoint.json")
         )
 
-    excluded = str(exclude_session_slug or "").strip()
     for sh in scan_homes:
         sessions_root = sh / "sessions"
         has_authoritative_standby = (sh / "standby" / "endpoint.json").is_file()
@@ -6844,7 +6885,7 @@ def discover_warm_colab_endpoints(
         env=env,
     )
 
-    source_rank = {"standby": 0, "workspace": 1, "daemon_mirror": 2, "session": 3}
+    source_rank = {"standby": 0, "active_endpoint": 1, "workspace": 2, "daemon_mirror": 3, "session": 4}
     by_url: Dict[str, Dict[str, Any]] = {}
 
     for order_idx, (source_kind, path) in enumerate(cand_paths):

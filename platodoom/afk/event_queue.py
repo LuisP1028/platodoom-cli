@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import threading
+import time
 import uuid
 from collections import deque
 from pathlib import Path
@@ -357,7 +358,13 @@ class EventQueue:
         is_paused: Callable[[], bool] = lambda: False,
         get_context: Callable[[], Mapping[str, Any]] = lambda: {},
         poll_fallback_sec: Optional[float] = None,
+        timeout_sec: Optional[float] = None,
     ) -> Optional[Dict[str, Any]]:
+        deadline = (
+            time.monotonic() + max(0.05, float(timeout_sec))
+            if timeout_sec is not None
+            else None
+        )
         while not stop_event.is_set():
             if not is_paused():
                 ctx = dict(get_context() or {})
@@ -371,6 +378,9 @@ class EventQueue:
                 if nxt is not None:
                     return nxt
 
+            if deadline is not None and time.monotonic() >= deadline:
+                return None
+
             with self._cond:
                 if stop_event.is_set():
                     return None
@@ -379,6 +389,11 @@ class EventQueue:
                     if poll_fallback_sec is not None
                     else 0.5
                 )
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return None
+                    wait_timeout = min(wait_timeout, remaining)
                 self._cond.wait(timeout=wait_timeout)
         return None
 

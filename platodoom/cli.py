@@ -587,7 +587,7 @@ def _cmd_auth(
         return 0
 
     if action == "status" or as_json or non_interactive or not sys.stdin.isatty():
-        status = get_auth_status()
+        status = get_auth_status(include_github=True)
         if as_json:
             print(json.dumps(status, indent=2))
         else:
@@ -752,7 +752,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         return run_afk_cli(raw_argv[1:])
 
-    if len(raw_argv) >= 2 and raw_argv[0].lower() == "auth" and raw_argv[1].lower() in ("telegram", "afk"):
+    if len(raw_argv) >= 2 and raw_argv[0].lower() == "auth" and raw_argv[1].lower() in ("telegram", "github", "afk"):
         from platodoom.afk.onboarding import run_auth_afk_cli
 
         return run_auth_afk_cli(raw_argv[1:])

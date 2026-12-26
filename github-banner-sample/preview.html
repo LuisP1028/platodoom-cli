@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LuisP1028 / README.md — PLATODOOM GitHub Banner Sample</title>
+  <style>
+    :root {
+      --gh-bg: #0d1117;
+      --gh-card: #0d1117;
+      --gh-border: #30363d;
+      --gh-text: #e6edf3;
+      --gh-muted: #8b949e;
+      --amber: #f59e0b;
+    }
+    body.light {
+      --gh-bg: #ffffff;
+      --gh-card: #ffffff;
+      --gh-border: #d0d7de;
+      --gh-text: #1f2328;
+      --gh-muted: #656d76;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--gh-bg);
+      color: var(--gh-text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 36px 20px 60px;
+      transition: background 0.2s ease, color 0.2s ease;
+    }
+    .gh-readme-box {
+      width: 100%;
+      max-width: 960px;
+      border: 1px solid var(--gh-border);
+      border-radius: 12px;
+      background: var(--gh-card);
+      padding: 20px 26px 26px;
+    }
+    .gh-readme-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+      font-size: 13px;
+      color: var(--gh-muted);
+      margin-bottom: 16px;
+    }
+    .gh-readme-header strong {
+      color: var(--gh-text);
+      font-weight: 600;
+    }
+    .banner-link {
+      display: block;
+      width: 100%;
+      text-decoration: none;
+    }
+    .banner-img {
+      display: block;
+      width: 100%;
+      height: auto;
+      border-radius: 14px;
+    }
+    .badge-row {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 8px;
+      margin-top: 16px;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: stretch;
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.2px;
+      text-decoration: none;
+      border-radius: 3px;
+      overflow: hidden;
+      font-family: Verdana, Geneva, DejaVu Sans, sans-serif;
+      border: 1px solid rgba(251, 191, 36, 0.22);
+    }
+    .badge .lbl {
+      background: #1a120a;
+      color: #d6c5ae;
+      padding: 5px 9px;
+    }
+    .badge .val {
+      background: #2b1504;
+      color: #fef3c7;
+      padding: 5px 10px;
+    }
+    .badge.primary .val {
+      background: #d97706;
+      color: #140900;
+      font-weight: 700;
+    }
+    .controls {
+      width: 100%;
+      max-width: 960px;
+      margin-top: 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      color: var(--gh-muted);
+    }
+    .btn {
+      background: #161b22;
+      color: #fbbf24;
+      border: 1px solid #30363d;
+      border-radius: 6px;
+      padding: 6px 12px;
+      cursor: pointer;
+      font: inherit;
+    }
+    body.light .btn {
+      background: #f6f8fa;
+      color: #92400e;
+      border-color: #d0d7de;
+    }
+    .btn:hover { border-color: #f59e0b; }
+  </style>
+</head>
+<body>
+  <main class="gh-readme-box">
+    <div class="gh-readme-header">
+      <span>LuisP1028 / <strong>README.md</strong></span>
+      <span>Rendered via &lt;img src="banner.svg"&gt; (exact GitHub sandbox)</span>
+    </div>
+
+    <a class="banner-link" href="https://platodoom.com" target="_blank" rel="noopener noreferrer">
+      <img class="banner-img" src="./banner.svg" alt="LUIS // PLATODOOM — GitHub Profile Banner" />
+    </a>
+
+    <div class="badge-row">
+      <a class="badge primary" href="https://platodoom.com" target="_blank" rel="noopener noreferrer">
+        <span class="lbl">Portfolio</span><span class="val">platodoom.com</span>
+      </a>
+      <a class="badge" href="https://github.com/LuisP1028/platodoom-cli" target="_blank" rel="noopener noreferrer">
+        <span class="lbl">Flagship CLI</span><span class="val">platodoom-cli</span>
+      </a>
+      <a class="badge" href="https://github.com/LuisP1028/PLATODOOM-COPILOT" target="_blank" rel="noopener noreferrer">
+        <span class="lbl">Meeting AI</span><span class="val">PLATODOOM-COPILOT</span>
+      </a>
+      <a class="badge" href="https://github.com/LuisP1028" target="_blank" rel="noopener noreferrer">
+        <span class="lbl">GitHub</span><span class="val">@LuisP1028</span>
+      </a>
+    </div>
+  </main>
+
+  <div class="controls">
+    <span>Self-contained animated SVG · Zero JS · GitHub Camo compatible</span>
+    <button class="btn" onclick="document.body.classList.toggle('light')">Toggle GitHub Light / Dark</button>
+  </div>
+</body>
+</html>

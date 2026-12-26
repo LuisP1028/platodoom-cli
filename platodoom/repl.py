@@ -3269,7 +3269,11 @@ def run_interactive_repl(
 
                     sub_auth = cmd_arg.lower()
                     if sub_auth == "status":
-                        output_fn(format_auth_status(get_auth_status(getattr(session, "config", None))))
+                        output_fn(
+                            format_auth_status(
+                                get_auth_status(getattr(session, "config", None), include_github=True)
+                            )
+                        )
                         continue
                     if sub_auth == "reset":
                         reset_onboarding_state()
@@ -3279,7 +3283,7 @@ def run_interactive_repl(
                         auth_tokens = shlex.split(cmd_arg) if cmd_arg else []
                     except ValueError:
                         auth_tokens = []
-                    if auth_tokens and auth_tokens[0].lower() in ("telegram", "afk"):
+                    if auth_tokens and auth_tokens[0].lower() in ("telegram", "github", "afk"):
                         from platodoom.afk.onboarding import run_auth_afk_cli
 
                         afk_auth_env = (

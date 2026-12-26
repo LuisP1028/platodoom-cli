@@ -268,15 +268,21 @@ def collect_live_colab_status_summary(
     try:
         from platodoom import swarm as plato_swarm
 
-        raw_sessions = list(
-            plato_swarm.list_active_sessions(probe_live=False, redact_secrets=True) or ()
-        )
+        try:
+            raw_sessions = list(
+                plato_swarm.list_active_sessions(probe_live=False, redact_secrets=True, env=env) or ()
+            )
+        except TypeError:
+            raw_sessions = list(
+                plato_swarm.list_active_sessions(probe_live=False, redact_secrets=True) or ()
+            )
     except ImportError:
         # Bare stdlib environment without optional curation/pydantic deps: inspect session JSONs directly
         import json
-        from platodoom.config import resolve_sessions_root_dir
+        from platodoom.config import resolve_sessions_root_dir, resolve_user_platodoom_home
 
-        sess_root = resolve_sessions_root_dir(env=dict(env) if env is not None else None)
+        eff_env_dict = dict(env) if env is not None else None
+        sess_root = resolve_sessions_root_dir(env=eff_env_dict)
         if sess_root.is_dir():
             for ep_file in sorted(sess_root.glob("*/endpoint.json")):
                 try:
@@ -285,34 +291,95 @@ def collect_live_colab_status_summary(
                         raw_sessions.append(rec)
                 except Exception:
                     continue
+        user_home = resolve_user_platodoom_home(env=eff_env_dict)
+        active_ep_dir = user_home / "active_endpoints"
+        if active_ep_dir.is_dir():
+            for ep_file in sorted(active_ep_dir.glob("*.json")):
+                try:
+                    rec = json.loads(ep_file.read_text(encoding="utf-8"))
+                    if isinstance(rec, dict):
+                        raw_sessions.append(rec)
+                except Exception:
+                    continue
 
-    alive_sessions: List[Dict[str, Any]] = []
+    _DEAD_STATUSES = frozenset(
+        {"offline", "stale_daemon_dead", "error", "failed", "terminated", "provisioning", "recovering"}
+    )
+    _DEAD_LIVENESS = frozenset({"offline", "stale_daemon_dead", "manual_reboot_required"})
+
+    # Deduplicate by normalized endpoint URL so 1 live GPU endpoint never counts multiple old chat slugs.
+    by_endpoint: Dict[str, Tuple[Tuple[int, int, float], Dict[str, Any]]] = {}
+    url_less_sessions: List[Dict[str, Any]] = []
+
     for sess in raw_sessions or ():
         if not isinstance(sess, Mapping):
             continue
-        endpoint_url = str(sess.get("endpoint_url") or sess.get("url") or "").strip()
+        raw_url = str(sess.get("endpoint_url") or sess.get("url") or "").strip()
+        endpoint_url = plato_leases.normalize_lease_endpoint_url(raw_url) if raw_url else ""
         lease_info = leases_map.get(endpoint_url) if endpoint_url else None
+        if lease_info is None and raw_url:
+            lease_info = leases_map.get(raw_url)
+
         model_alias = str(
             sess.get("model_alias") or sess.get("model") or sess.get("served_model_name") or ""
         ).strip()
         status_val = str(sess.get("status") or ("alive" if sess.get("alive") else "unknown")).strip().lower()
-        is_alive = bool(sess.get("alive")) or status_val in ("alive", "running", "ready", "warm", "active")
+        liveness_val = str(sess.get("liveness_status") or "").strip().lower()
+
+        if status_val in _DEAD_STATUSES or status_val.startswith("offline") or liveness_val in _DEAD_LIVENESS:
+            continue
+        if isinstance(lease_info, Mapping) and str(lease_info.get("status") or "active").strip().lower() == "offline":
+            continue
+
+        lease_active_count = 0
+        if isinstance(lease_info, Mapping):
+            lease_active_count = int(
+                lease_info.get("active_lease_count")
+                or len(lease_info.get("active_leases") or ())
+                or 0
+            )
+        sess_lease_count = int(sess.get("active_lease_count") or 0)
+        eff_lease_count = max(lease_active_count, sess_lease_count)
+
+        is_alive = bool(sess.get("alive"))
+        if not is_alive and endpoint_url:
+            if status_val in ("alive", "running", "ready", "warm", "active"):
+                is_alive = liveness_val != "unattended" or bool(sess.get("daemon_alive")) or eff_lease_count > 0
+            elif status_val == "online":
+                # Manual or daemon-backed Colab sessions persist status="Online"; verify live daemon or active lease
+                # so stale historical chats reusing an old static tunnel URL are never counted as warm.
+                is_alive = bool(sess.get("daemon_alive")) or eff_lease_count > 0
         if not is_alive:
             continue
+
         borrower_count = 0
+        owner_slug = str(sess.get("owner_session_slug") or "").strip()
         if isinstance(lease_info, Mapping):
             borrower_count = int(lease_info.get("active_borrower_count") or len(lease_info.get("borrowers") or ()))
-        alive_sessions.append(
-            {
-                "session_slug": str(sess.get("session_slug") or sess.get("slug") or ""),
-                "model_alias": model_alias or "unknown",
-                "gpu_tier": str(sess.get("gpu_tier") or sess.get("gpu") or "unknown"),
-                "vision_capable": is_model_vision_capable(model_alias) if model_alias else False,
-                "status": status_val,
-                "gpu_role": str(sess.get("gpu_role") or "primary"),
-                "active_borrower_count": borrower_count,
-            }
-        )
+            owner_slug = str(lease_info.get("owner_session_slug") or owner_slug).strip()
+        session_slug = str(sess.get("session_slug") or sess.get("slug") or "").strip()
+
+        item = {
+            "session_slug": session_slug,
+            "model_alias": model_alias or "unknown",
+            "gpu_tier": str(sess.get("gpu_tier") or sess.get("gpu") or "unknown"),
+            "vision_capable": is_model_vision_capable(model_alias) if model_alias else False,
+            "status": status_val,
+            "gpu_role": str(sess.get("gpu_role") or "primary"),
+            "active_borrower_count": borrower_count,
+        }
+        if not endpoint_url:
+            url_less_sessions.append(item)
+            continue
+
+        is_owner = 1 if (owner_slug and session_slug and owner_slug == session_slug) else 0
+        hb_epoch = float(sess.get("heartbeat_epoch") or sess.get("updated_at_epoch") or 0.0)
+        rank = (is_owner, eff_lease_count, hb_epoch)
+        prev = by_endpoint.get(endpoint_url)
+        if prev is None or rank > prev[0]:
+            by_endpoint[endpoint_url] = (rank, item)
+
+    alive_sessions: List[Dict[str, Any]] = [entry[1] for entry in by_endpoint.values()] + url_less_sessions
 
     return {
         "active_session_count": len(alive_sessions),

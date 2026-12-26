@@ -44,6 +44,7 @@ from platodoom.config import (
     resolve_platodoom_home,
     resolve_response_cache_dir,
     resolve_session_state_dir,
+    resolve_user_platodoom_home,
 )
 from platodoom.leases import (
     inspect_endpoint_leases,
@@ -554,11 +555,25 @@ def list_active_sessions(
     probe_live: bool = False,
     include_ephemeral_stale: bool = False,
     redact_secrets: bool = True,
+    env: Optional[Mapping[str, str]] = None,
 ) -> List[Dict[str, Any]]:
-    """Scans ~/.platodoom/sessions/*/endpoint.json and ~/.sandcastle/daemons/*/colab_qwen_endpoint.json for `platodoom sessions`."""
-    platodoom_home = resolve_platodoom_home()
-    sessions_root = platodoom_home / "sessions"
-    sessions_root_is_ephemeral = _is_path_in_ephemeral_temp(sessions_root)
+    """Scans workspace and user-global sessions, `active_endpoints/*.json`, standby, and daemons for `platodoom sessions`."""
+    eff_env = dict(env) if env is not None else dict(os.environ)
+    platodoom_home = resolve_platodoom_home(env=eff_env)
+    user_home = resolve_user_platodoom_home(env=eff_env)
+    scan_homes: List[Path] = [platodoom_home]
+    try:
+        if user_home.resolve() != platodoom_home.resolve():
+            in_unisolated_pytest = (
+                "PYTEST_CURRENT_TEST" in eff_env
+                and not str(eff_env.get("PLATODOOM_USER_HOME") or "").strip()
+                and not _is_path_in_ephemeral_temp(user_home)
+            )
+            if not in_unisolated_pytest:
+                scan_homes.append(user_home)
+    except OSError:
+        pass
+
     discovered: Dict[str, Dict[str, Any]] = {}
     discovered_src_ephemeral: Dict[str, bool] = {}
 
@@ -568,7 +583,7 @@ def list_active_sessions(
         lease_info: Optional[Dict[str, Any]] = None
         if ep_url:
             try:
-                lease_info = inspect_endpoint_leases(ep_url, viewer_session_slug=s_slug)
+                lease_info = inspect_endpoint_leases(ep_url, viewer_session_slug=s_slug, env=eff_env)
             except Exception:
                 lease_info = None
 
@@ -630,6 +645,11 @@ def list_active_sessions(
             alive = _is_pid_alive(adopted_pid) or bool((lease_info or {}).get("owner_alive"))
         else:
             alive = _is_pid_alive(daemon_pid)
+            # Guard against OS PID recycling on stale historical daemon files (daemons heartbeat every ~20s)
+            if alive and not is_manual:
+                hb_ts = float(rec.get("heartbeat_epoch") or rec.get("updated_at_epoch") or 0.0)
+                if hb_ts > 0.0 and (time.time() - hb_ts) > 7200.0:
+                    alive = False
         rec["daemon_alive"] = False if is_manual else alive
         rec["has_bearer_token"] = bool(rec.get("bearer_token"))
         if is_manual:
@@ -644,71 +664,102 @@ def list_active_sessions(
         else:
             rec["liveness_status"] = "alive" if alive else "unattended"
 
-    if sessions_root.is_dir():
-        for child in sorted(sessions_root.iterdir()):
-            if not child.is_dir():
-                continue
-            slug = child.name
-            if slug.startswith("dir-"):
-                base_slug = slug[len("dir-") :]
-                if (sessions_root / base_slug).is_dir():
+    for scan_home in scan_homes:
+        home_is_ephemeral = _is_path_in_ephemeral_temp(scan_home)
+        active_ep_dir = scan_home / "active_endpoints"
+        if active_ep_dir.is_dir():
+            for ep_file in sorted(active_ep_dir.glob("*.json")):
+                if not ep_file.is_file():
                     continue
-            ep_file = child / "endpoint.json"
-            if not ep_file.is_file():
-                ep_file = child / "colab_endpoint.json"
-            sess_file = child / "session.json"
-            record: Dict[str, Any] = {}
-            if ep_file.is_file():
                 try:
                     loaded = json.loads(ep_file.read_text(encoding="utf-8"))
-                    if isinstance(loaded, dict):
-                        record.update(loaded)
-                        record["registry_path"] = str(ep_file)
                 except Exception:
-                    pass
-            if sess_file.is_file():
-                try:
-                    sess_loaded = json.loads(sess_file.read_text(encoding="utf-8"))
-                    if isinstance(sess_loaded, dict):
-                        for k, v in sess_loaded.items():
-                            if k != "messages" and k not in record:
-                                record[k] = v
-                        record["message_count"] = len(sess_loaded.get("messages", []))
-                        record.setdefault("registry_path", str(sess_file))
-                except Exception:
-                    pass
-            if not record:
-                continue
+                    continue
+                if not isinstance(loaded, dict):
+                    continue
+                slug = str(loaded.get("session_slug") or ep_file.stem).strip()
+                if not slug or slug in discovered:
+                    continue
+                loaded.setdefault("session_slug", slug)
+                loaded.setdefault("dir_slug", slug)
+                loaded.setdefault(
+                    "session_type",
+                    "interactive" if slug.startswith("platodoom-chat-") else "pipeline",
+                )
+                loaded.setdefault("registry_path", str(ep_file))
+                _enrich_daemon_liveness(loaded)
+                discovered[slug] = loaded
+                discovered_src_ephemeral[slug] = home_is_ephemeral
 
-            record.setdefault("session_slug", slug)
-            record.setdefault("dir_slug", slug)
-            record.setdefault(
-                "session_type",
-                "interactive" if slug.startswith("platodoom-chat-") else "pipeline",
-            )
-            _enrich_daemon_liveness(record)
-            discovered[slug] = record
-            discovered_src_ephemeral[slug] = sessions_root_is_ephemeral
+        sessions_root = scan_home / "sessions"
+        sessions_root_is_ephemeral = _is_path_in_ephemeral_temp(sessions_root)
+        if sessions_root.is_dir():
+            for child in sorted(sessions_root.iterdir()):
+                if not child.is_dir():
+                    continue
+                slug = child.name
+                if slug in discovered:
+                    continue
+                if slug.startswith("dir-"):
+                    base_slug = slug[len("dir-") :]
+                    if (sessions_root / base_slug).is_dir():
+                        continue
+                ep_file = child / "endpoint.json"
+                if not ep_file.is_file():
+                    ep_file = child / "colab_endpoint.json"
+                sess_file = child / "session.json"
+                record: Dict[str, Any] = {}
+                if ep_file.is_file():
+                    try:
+                        loaded = json.loads(ep_file.read_text(encoding="utf-8"))
+                        if isinstance(loaded, dict):
+                            record.update(loaded)
+                            record["registry_path"] = str(ep_file)
+                    except Exception:
+                        pass
+                if sess_file.is_file():
+                    try:
+                        sess_loaded = json.loads(sess_file.read_text(encoding="utf-8"))
+                        if isinstance(sess_loaded, dict):
+                            for k, v in sess_loaded.items():
+                                if k != "messages" and k not in record:
+                                    record[k] = v
+                            record["message_count"] = len(sess_loaded.get("messages", []))
+                            record.setdefault("registry_path", str(sess_file))
+                    except Exception:
+                        pass
+                if not record:
+                    continue
 
-    standby_ep = platodoom_home / "standby" / "endpoint.json"
-    if standby_ep.is_file():
-        try:
-            standby_loaded = json.loads(standby_ep.read_text(encoding="utf-8"))
-            if isinstance(standby_loaded, dict):
-                merged_standby = {**(discovered.get("platodoom-standby") or {}), **standby_loaded}
-                merged_standby["session_slug"] = "platodoom-standby"
-                merged_standby["dir_slug"] = "platodoom-standby"
-                merged_standby["session_type"] = "standby"
-                merged_standby["registry_path"] = str(standby_ep)
-                if merged_standby.get("failure_state") == "MANUAL_REBOOT_REQUIRED":
-                    merged_standby["liveness_status"] = "MANUAL_REBOOT_REQUIRED"
-                    merged_standby["status"] = "Offline [MANUAL_REBOOT_REQUIRED]"
-                else:
-                    _enrich_daemon_liveness(merged_standby)
-                discovered["platodoom-standby"] = merged_standby
-                discovered_src_ephemeral["platodoom-standby"] = sessions_root_is_ephemeral
-        except Exception:
-            pass
+                record.setdefault("session_slug", slug)
+                record.setdefault("dir_slug", slug)
+                record.setdefault(
+                    "session_type",
+                    "interactive" if slug.startswith("platodoom-chat-") else "pipeline",
+                )
+                _enrich_daemon_liveness(record)
+                discovered[slug] = record
+                discovered_src_ephemeral[slug] = sessions_root_is_ephemeral
+
+        standby_ep = scan_home / "standby" / "endpoint.json"
+        if standby_ep.is_file() and "platodoom-standby" not in discovered:
+            try:
+                standby_loaded = json.loads(standby_ep.read_text(encoding="utf-8"))
+                if isinstance(standby_loaded, dict):
+                    merged_standby = {**(discovered.get("platodoom-standby") or {}), **standby_loaded}
+                    merged_standby["session_slug"] = "platodoom-standby"
+                    merged_standby["dir_slug"] = "platodoom-standby"
+                    merged_standby["session_type"] = "standby"
+                    merged_standby["registry_path"] = str(standby_ep)
+                    if merged_standby.get("failure_state") == "MANUAL_REBOOT_REQUIRED":
+                        merged_standby["liveness_status"] = "MANUAL_REBOOT_REQUIRED"
+                        merged_standby["status"] = "Offline [MANUAL_REBOOT_REQUIRED]"
+                    else:
+                        _enrich_daemon_liveness(merged_standby)
+                    discovered["platodoom-standby"] = merged_standby
+                    discovered_src_ephemeral["platodoom-standby"] = sessions_root_is_ephemeral
+            except Exception:
+                pass
 
     if project_root is not None:
         resolved_proj = resolve_project_root(project_root)
@@ -734,7 +785,9 @@ def list_active_sessions(
                         pass
 
     if include_dir_swarms:
-        daemons_root = Path.home() / ".sandcastle" / "daemons"
+        home_override = str(eff_env.get("HOME") or "").strip()
+        base_home = Path(home_override).expanduser() if home_override else Path.home()
+        daemons_root = base_home / ".sandcastle" / "daemons"
         daemons_root_is_ephemeral = _is_path_in_ephemeral_temp(daemons_root)
         if daemons_root.is_dir():
             for child in sorted(daemons_root.iterdir()):

@@ -21,8 +21,11 @@ from platodoom.afk.event_queue import EVENT_PRIORITIES, EventQueue
 from platodoom.afk.git_gh import (
     check_gh_auth_detailed,
     check_github_repo_exists,
+    clone_github_repo,
     create_private_github_repo,
     git_get_blob_sha,
+    normalize_github_repo_ref,
+    resolve_github_repo_metadata,
 )
 from platodoom.afk.paths import AFK_MAX_AGENTS_LIMIT, resolve_afk_paths
 from platodoom.afk.quality_contract import STARTER_QUALITY_MD
@@ -443,5 +446,284 @@ def create_and_bootstrap_project_from_telegram(
         }
     except Exception:
         if created_dir and not enrolled_ok and local_path.exists():
+            shutil.rmtree(local_path, ignore_errors=True)
+        raise
+
+
+def _infer_interface_type_from_repo_dir(repo_dir: Path, default_type: str = "cli") -> str:
+    """Infers `'gui'` vs `'cli'` from checked-out files in an existing repository."""
+    gui_markers = (
+        "index.html",
+        "web/index.html",
+        "public/index.html",
+        "vite.config.ts",
+        "vite.config.js",
+        "vite.config.mjs",
+        "next.config.js",
+        "next.config.mjs",
+        "next.config.ts",
+        "svelte.config.js",
+        "angular.json",
+    )
+    for rel in gui_markers:
+        if (repo_dir / rel).is_file():
+            return "gui"
+    pkg_json = repo_dir / "package.json"
+    if pkg_json.is_file():
+        try:
+            raw = pkg_json.read_text(encoding="utf-8", errors="replace").lower()
+            if any(k in raw for k in ('"react"', '"next"', '"vue"', '"svelte"', '"vite"', '"electron"')):
+                return "gui"
+        except OSError:
+            pass
+    return "gui" if default_type == "gui" else "cli"
+
+
+def _local_git_origin_matches_slug(repo_dir: Path, github_slug: str) -> bool:
+    """Returns True when `repo_dir` is a git repo whose `origin` remote points to `github_slug`."""
+    if not (repo_dir / ".git").exists():
+        return False
+    res = exec_cmd(["git", "remote", "get-url", "origin"], cwd=str(repo_dir), timeout_sec=5.0)
+    if res.get("code") != 0:
+        return False
+    remote_url = str(res.get("stdout") or "").strip()
+    if not remote_url:
+        return False
+    norm_target = github_slug.strip().lower()
+    # Handle both https://github.com/owner/repo(.git) and git@github.com:owner/repo(.git)
+    cleaned = re.sub(r"^git@github\.com:", "", remote_url, flags=re.IGNORECASE)
+    cleaned = normalize_github_repo_ref(cleaned).lower()
+    return cleaned == norm_target
+
+
+def enroll_existing_github_repo_from_telegram(
+    *,
+    repo_ref: str,
+    max_agents: Optional[int] = None,
+    interface_type: Optional[str] = None,
+    settings: Mapping[str, Any],
+    repos: Sequence[Mapping[str, Any]] = (),
+    tunnel_config: Optional[Mapping[str, Any]] = None,
+    webhook_secret: Optional[str] = None,
+    local_watchers: Any = None,
+    on_repo_enrolled: Optional[Callable[[Dict[str, Any]], Any]] = None,
+    on_webhook_synced: Optional[Callable[[Dict[str, Any]], Any]] = None,
+    logger: Any = None,
+    repos_path: Optional[Path | str] = None,
+    state_path: Optional[Path | str] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """Transactionally clones (or reuses an existing local checkout of) and enrolls an existing GitHub repo."""
+    del logger
+    clean_ref = normalize_github_repo_ref(repo_ref)
+    if not clean_ref:
+        raise ProjectBootstrapError(
+            "Please specify a GitHub repository name (e.g., `/add my-repo` or `/add owner/repo`).",
+            code="INVALID_REPO_REF",
+        )
+
+    norm_max_agents: Optional[int] = None
+    if max_agents is not None:
+        if not isinstance(max_agents, int) or isinstance(max_agents, bool) or not (1 <= max_agents <= AFK_MAX_AGENTS_LIMIT):
+            raise ProjectBootstrapError(
+                f"Invalid max_agents '{max_agents}': must be an integer between 1 and {AFK_MAX_AGENTS_LIMIT}.",
+                code="INVALID_MAX_AGENTS",
+            )
+        norm_max_agents = max_agents
+
+    paths = resolve_afk_paths(env=env)
+    eff_repos_path = Path(repos_path).expanduser().resolve() if repos_path else paths.repos_path
+
+    disk_repos: Sequence[Mapping[str, Any]] = ()
+    try:
+        disk_repos = load_and_validate_repos(eff_repos_path, check_paths_exist=False).get("repos") or ()
+    except Exception:
+        disk_repos = ()
+
+    all_enrolled = [dict(r) for r in [*repos, *disk_repos] if isinstance(r, Mapping)]
+    low_ref = clean_ref.lower()
+    for r in all_enrolled:
+        rid = str(r.get("id") or "").strip().lower()
+        rslug = str(r.get("github_slug") or "").strip().lower()
+        rshort = rslug.split("/")[-1] if "/" in rslug else rslug
+        if low_ref in (rid, rslug, rshort):
+            return {
+                "ok": True,
+                "already_enrolled": True,
+                "cloned": False,
+                "slug": str(r.get("id") or ""),
+                "github_slug": r.get("github_slug"),
+                "github_url": f"https://github.com/{r['github_slug']}" if r.get("github_slug") else None,
+                "local_path": str(r.get("local_path") or ""),
+                "default_branch": str(r.get("default_branch") or "main"),
+                "interface_type": str(r.get("interface_type") or "cli"),
+                "max_agents": r.get("max_agents"),
+                "webhook_status": "already_enrolled",
+                "repo": r,
+            }
+
+    auth = check_gh_auth_detailed(gh_bin=paths.gh_bin)
+    if not auth.get("authenticated"):
+        raise ProjectBootstrapError(
+            "GitHub CLI is not signed in. Run `platodoom auth` or `gh auth login --scopes repo,admin:repo_hook` first.",
+            code="GITHUB_AUTH_FAILED",
+        )
+
+    gh_meta = resolve_github_repo_metadata(
+        clean_ref,
+        gh_bin=paths.gh_bin,
+        owner_hint=auth.get("username"),
+    )
+    if gh_meta is None:
+        raise ProjectBootstrapError(
+            f"GitHub repository '{clean_ref}' was not found on your authenticated GitHub account ({auth.get('username') or 'gh'}).",
+            code="GITHUB_REPO_NOT_FOUND",
+        )
+
+    github_slug = str(gh_meta.get("nameWithOwner") or clean_ref).strip()
+    github_url = str(gh_meta.get("url") or f"https://github.com/{github_slug}").strip()
+    repo_name = str(gh_meta.get("name") or github_slug.split("/")[-1]).strip()
+    branch_ref = gh_meta.get("defaultBranchRef")
+    default_branch = (
+        str(branch_ref.get("name") or "").strip()
+        if isinstance(branch_ref, Mapping)
+        else ""
+    )
+
+    slug = re.sub(r"[^a-z0-9]+", "-", repo_name.lower()).strip("-")[:36].rstrip("-") or "repo"
+    enrolled_ids = {str(r.get("id") or "").lower() for r in all_enrolled}
+    if slug.lower() in enrolled_ids:
+        for suffix in range(2, 50):
+            cand = f"{slug[:32]}-{suffix}"
+            if cand.lower() not in enrolled_ids:
+                slug = cand
+                break
+
+    projects_cfg = settings.get("projects") if isinstance(settings.get("projects"), Mapping) else {}
+    projects_dir = Path(
+        str(projects_cfg.get("default_projects_dir") or paths.default_projects_dir)
+    ).expanduser().resolve()
+    projects_dir.mkdir(parents=True, exist_ok=True)
+
+    # Reuse an existing local checkout if it already points at the same GitHub repository
+    local_path: Optional[Path] = None
+    reused_existing = False
+    for cand_dir in (projects_dir / repo_name, projects_dir / slug):
+        if cand_dir.is_dir() and _local_git_origin_matches_slug(cand_dir, github_slug):
+            local_path = cand_dir.resolve()
+            reused_existing = True
+            break
+
+    if local_path is None:
+        base_dir = projects_dir / repo_name
+        if not base_dir.exists():
+            local_path = base_dir
+        else:
+            for suffix in range(2, 50):
+                alt = projects_dir / f"{repo_name}-{suffix}"
+                if not alt.exists():
+                    local_path = alt
+                    break
+            else:
+                raise ProjectBootstrapError(
+                    f"Unable to allocate clone directory under '{projects_dir}' for '{repo_name}'.",
+                    code="PROJECT_COLLISION",
+                )
+
+    cloned_fresh = False
+    enrolled_ok = False
+    try:
+        if not reused_existing:
+            try:
+                clone_github_repo(github_slug, local_path, gh_bin=paths.gh_bin)
+            except Exception as exc:
+                raise ProjectBootstrapError(
+                    f"Failed to clone '{github_slug}': {exc}",
+                    code="GITHUB_CLONE_FAILED",
+                ) from exc
+            cloned_fresh = True
+
+        if not default_branch:
+            br_res = exec_cmd(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=str(local_path), timeout_sec=5.0)
+            br_out = str(br_res.get("stdout") or "").strip() if br_res.get("code") == 0 else ""
+            default_branch = br_out if (br_out and br_out != "HEAD") else "main"
+
+        eff_iface = (
+            interface_type
+            if interface_type in ("gui", "cli")
+            else _infer_interface_type_from_repo_dir(local_path, default_type="cli")
+        )
+
+        repo_entry: Dict[str, Any] = {
+            "id": slug,
+            "local_path": str(local_path),
+            "github_slug": github_slug,
+            "mode": "active",
+            "default_branch": default_branch,
+            "afk_branch": "afk",
+            "interface_type": eff_iface,
+            "runtime": {
+                "bootstrap": True,
+                "supports_ephemeral_port": True,
+            },
+            "goals_path": "GOALS.md",
+            "manual_queue_path": "AFK_QUEUE.md",
+            "specs_dir": "specs",
+            "quality_path": "QUALITY.md",
+            "suggestions_enabled": False,
+            "chores": [],
+        }
+        if norm_max_agents is not None:
+            repo_entry["max_agents"] = norm_max_agents
+
+        updated_registry = append_enrolled_repo(
+            repo_entry,
+            repos_path=eff_repos_path,
+            check_paths_exist=True,
+            validate_catalog=False,
+            paths=paths,
+        )
+        enrolled_ok = True
+
+        webhook_status = "skipped_unconfigured_tunnel"
+        if tunnel_config and tunnel_config.get("webhook_hostname") and webhook_secret:
+            try:
+                wh_res = sync_single_repo_webhook(
+                    repo_entry,
+                    tunnel_config=tunnel_config,
+                    webhook_secret=webhook_secret,
+                    state_path=state_path,
+                    gh_bin=paths.gh_bin,
+                )
+                webhook_status = str(wh_res.get("status") or "synced")
+                if callable(on_webhook_synced):
+                    on_webhook_synced(wh_res)
+            except Exception as exc:
+                webhook_status = f"error:{exc}"
+
+        if local_watchers is not None and hasattr(local_watchers, "sync_repos"):
+            try:
+                local_watchers.sync_repos(updated_registry["repos"])
+            except Exception:
+                pass
+        if callable(on_repo_enrolled):
+            on_repo_enrolled(repo_entry)
+
+        return {
+            "ok": True,
+            "already_enrolled": False,
+            "cloned": cloned_fresh,
+            "slug": slug,
+            "github_slug": github_slug,
+            "github_url": github_url,
+            "local_path": str(local_path),
+            "default_branch": default_branch,
+            "interface_type": eff_iface,
+            "max_agents": norm_max_agents,
+            "webhook_status": webhook_status,
+            "repo": repo_entry,
+        }
+    except Exception:
+        if cloned_fresh and not enrolled_ok and local_path is not None and local_path.exists():
             shutil.rmtree(local_path, ignore_errors=True)
         raise

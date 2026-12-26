@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Tech.Care — Patient Dashboard</title>
+  <link rel="icon" type="image/svg+xml" href="./assets/icons/techcare-logo.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;700;800&display=swap">
+  <link rel="stylesheet" href="./css/styles.css">
+</head>
+<body data-app-state="initializing">
+  <div class="app-shell">
+    <!-- Top Pill Navigation Header -->
+    <header class="top-header">
+      <div class="header-brand">
+        <img
+          src="./assets/icons/techcare-logo.svg"
+          alt="Tech.Care"
+          class="brand-logo"
+          width="211"
+          height="48"
+        >
+      </div>
+
+      <nav class="header-nav" aria-label="Primary Navigation">
+        <button type="button" class="nav-item" data-inert-control>
+          <img src="./assets/icons/icon-nav-overview.svg" alt="" aria-hidden="true" class="nav-icon" width="16" height="17">
+          <span>Overview</span>
+        </button>
+        <button type="button" class="nav-item is-active" aria-current="page" data-inert-control>
+          <img src="./assets/icons/icon-nav-patients.svg" alt="" aria-hidden="true" class="nav-icon" width="24" height="17">
+          <span>Patients</span>
+        </button>
+        <button type="button" class="nav-item" data-inert-control>
+          <img src="./assets/icons/icon-nav-schedule.svg" alt="" aria-hidden="true" class="nav-icon" width="15" height="17">
+          <span>Schedule</span>
+        </button>
+        <button type="button" class="nav-item" data-inert-control>
+          <img src="./assets/icons/icon-nav-message.svg" alt="" aria-hidden="true" class="nav-icon" width="19" height="17">
+          <span>Message</span>
+        </button>
+        <button type="button" class="nav-item" data-inert-control>
+          <img src="./assets/icons/icon-nav-transactions.svg" alt="" aria-hidden="true" class="nav-icon" width="22" height="17">
+          <span>Transactions</span>
+        </button>
+      </nav>
+
+      <div class="header-practitioner">
+        <div class="practitioner-info">
+          <img
+            src="./assets/images/dr-jose-simmons.png"
+            alt="Dr. Jose Simmons"
+            class="practitioner-avatar"
+            width="44"
+            height="44"
+          >
+          <div class="practitioner-text">
+            <span class="practitioner-name">Dr. Jose Simmons</span>
+            <span class="practitioner-role">General Practitioner</span>
+          </div>
+        </div>
+        <span class="header-divider" aria-hidden="true"></span>
+        <div class="header-actions">
+          <button type="button" class="icon-btn" aria-label="Settings" data-inert-control>
+            <img src="./assets/icons/icon-settings.svg" alt="" aria-hidden="true" width="19" height="20">
+          </button>
+          <button type="button" class="icon-btn icon-btn--narrow" aria-label="More options" data-inert-control>
+            <img src="./assets/icons/icon-more-vert.svg" alt="" aria-hidden="true" width="4" height="18">
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Fail-Fast Diagnostic Status Banner (Visible Only in Failed State) -->
+    <div id="status-banner" class="status-banner" role="alert" aria-live="assertive" hidden></div>
+
+    <!-- Main 3-Column Responsive Dashboard -->
+    <main class="dashboard-grid" id="dashboard-main">
+      <!-- Left Column: Patients Directory -->
+      <aside class="col-left" aria-label="Patients Directory">
+        <section class="card patients-card" aria-labelledby="patients-heading">
+          <div class="patients-header">
+            <h2 id="patients-heading" class="card-title">Patients</h2>
+            <button type="button" class="icon-btn" aria-label="Search patients" data-inert-control>
+              <img src="./assets/icons/icon-search.svg" alt="" aria-hidden="true" width="18" height="18">
+            </button>
+          </div>
+          <ul id="patients-list" class="patients-list custom-scroll" aria-label="Patients list"></ul>
+        </section>
+      </aside>
+
+      <!-- Center Column: Diagnosis History & Diagnostic List -->
+      <div class="col-center">
+        <section class="card diagnosis-history-card" aria-labelledby="diagnosis-history-heading">
+          <h2 id="diagnosis-history-heading" class="card-title diagnosis-history-title">Diagnosis History</h2>
+
+          <!-- Blood Pressure Sub-Panel -->
+          <div class="bp-panel">
+            <div class="bp-chart-col">
+              <div class="bp-chart-header">
+                <h3 class="bp-title">Blood Pressure</h3>
+                <button type="button" class="bp-range-btn" data-inert-control>
+                  <span>Last 6 months</span>
+                  <img src="./assets/icons/icon-expand-more.svg" alt="" aria-hidden="true" width="11" height="6">
+                </button>
+              </div>
+              <div id="bp-canvas-wrap" class="bp-canvas-wrap">
+                <canvas id="bp-chart" aria-label="Blood Pressure History Chart" role="img"></canvas>
+                <div id="bp-canvas-state" class="bp-canvas-state" hidden></div>
+              </div>
+            </div>
+
+            <div class="bp-summary" aria-label="Latest Blood Pressure Readings">
+              <div class="bp-metric">
+                <div class="bp-metric-label">
+                  <span class="bp-dot bp-dot--systolic" aria-hidden="true"></span>
+                  <span class="bp-metric-name">Systolic</span>
+                </div>
+                <div id="bp-systolic-value" class="bp-metric-value"></div>
+                <div id="bp-systolic-level" class="level-indicator"></div>
+              </div>
+
+              <hr class="bp-divider">
+
+              <div class="bp-metric">
+                <div class="bp-metric-label">
+                  <span class="bp-dot bp-dot--diastolic" aria-hidden="true"></span>
+                  <span class="bp-metric-name">Diastolic</span>
+                </div>
+                <div id="bp-diastolic-value" class="bp-metric-value"></div>
+                <div id="bp-diastolic-level" class="level-indicator"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 3 Equal-Width Vital Cards -->
+          <div class="vitals-grid">
+            <article class="vital-card vital-card--resp">
+              <img
+                src="./assets/icons/icon-respiratory.svg"
+                alt=""
+                aria-hidden="true"
+                class="vital-icon"
+                width="96"
+                height="96"
+              >
+              <h3 class="vital-label">Respiratory Rate</h3>
+              <div id="vital-resp-value" class="vital-value"></div>
+              <div id="vital-resp-level" class="level-indicator vital-level"></div>
+            </article>
+
+            <article class="vital-card vital-card--temp">
+              <img
+                src="./assets/icons/icon-temperature.svg"
+                alt=""
+                aria-hidden="true"
+                class="vital-icon"
+                width="96"
+                height="96"
+              >
+              <h3 class="vital-label">Temperature</h3>
+              <div id="vital-temp-value" class="vital-value"></div>
+              <div id="vital-temp-level" class="level-indicator vital-level"></div>
+            </article>
+
+            <article class="vital-card vital-card--heart">
+              <img
+                src="./assets/icons/icon-heart-bpm.svg"
+                alt=""
+                aria-hidden="true"
+                class="vital-icon"
+                width="96"
+                height="96"
+              >
+              <h3 class="vital-label">Heart Rate</h3>
+              <div id="vital-heart-value" class="vital-value"></div>
+              <div id="vital-heart-level" class="level-indicator vital-level"></div>
+            </article>
+          </div>
+        </section>
+
+        <!-- Diagnostic List Card -->
+        <section class="card diagnostic-list-card" aria-labelledby="diagnostic-list-heading">
+          <h2 id="diagnostic-list-heading" class="card-title diagnostic-list-title">Diagnostic List</h2>
+          <div class="diag-table" role="table" aria-label="Diagnostic List">
+            <div class="diag-header" role="rowgroup">
+              <div class="diag-header-row" role="row">
+                <span role="columnheader">Problem/Diagnosis</span>
+                <span role="columnheader">Description</span>
+                <span role="columnheader">Status</span>
+              </div>
+            </div>
+            <div id="diagnostic-list-body" class="diag-body-scroll custom-scroll" role="rowgroup"></div>
+          </div>
+        </section>
+      </div>
+
+      <!-- Right Column: Demographic Profile & Lab Results -->
+      <div class="col-right">
+        <section class="card profile-card" aria-labelledby="profile-name">
+          <div id="profile-portrait-wrap" class="profile-portrait-wrap"></div>
+          <h1 id="profile-name" class="profile-name"></h1>
+
+          <dl class="profile-details">
+            <div class="profile-detail-row">
+              <img
+                src="./assets/icons/icon-birth.svg"
+                alt=""
+                aria-hidden="true"
+                class="profile-badge-icon"
+                width="42"
+                height="42"
+              >
+              <div class="profile-detail-text">
+                <dt class="profile-detail-label">Date Of Birth</dt>
+                <dd id="profile-dob" class="profile-detail-value"></dd>
+              </div>
+            </div>
+
+            <div class="profile-detail-row">
+              <img
+                id="profile-gender-icon"
+                src="./assets/icons/icon-female.svg"
+                alt=""
+                aria-hidden="true"
+                class="profile-badge-icon"
+                width="42"
+                height="42"
+              >
+              <div class="profile-detail-text">
+                <dt class="profile-detail-label">Gender</dt>
+                <dd id="profile-gender" class="profile-detail-value"></dd>
+              </div>
+            </div>
+
+            <div class="profile-detail-row">
+              <img
+                src="./assets/icons/icon-phone.svg"
+                alt=""
+                aria-hidden="true"
+                class="profile-badge-icon"
+                width="42"
+                height="42"
+              >
+              <div class="profile-detail-text">
+                <dt class="profile-detail-label">Contact Info.</dt>
+                <dd id="profile-phone" class="profile-detail-value"></dd>
+              </div>
+            </div>
+
+            <div class="profile-detail-row">
+              <img
+                src="./assets/icons/icon-phone.svg"
+                alt=""
+                aria-hidden="true"
+                class="profile-badge-icon"
+                width="42"
+                height="42"
+              >
+              <div class="profile-detail-text">
+                <dt class="profile-detail-label">Emergency Contacts</dt>
+                <dd id="profile-emergency" class="profile-detail-value"></dd>
+              </div>
+            </div>
+
+            <div class="profile-detail-row">
+              <img
+                src="./assets/icons/icon-insurance.svg"
+                alt=""
+                aria-hidden="true"
+                class="profile-badge-icon"
+                width="42"
+                height="42"
+              >
+              <div class="profile-detail-text">
+                <dt class="profile-detail-label">Insurance Provider</dt>
+                <dd id="profile-insurance" class="profile-detail-value"></dd>
+              </div>
+            </div>
+          </dl>
+
+          <button type="button" class="profile-cta" data-inert-control>Show All Information</button>
+        </section>
+
+        <section class="card labs-card" aria-labelledby="lab-results-heading">
+          <h2 id="lab-results-heading" class="card-title labs-title">Lab Results</h2>
+          <ul id="lab-results-list" class="labs-list custom-scroll" aria-label="Lab Results"></ul>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <!-- Chart.js UMD + Unminified Classic Deferred Application Modules -->
+  <script defer src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.js"></script>
+  <script defer src="./js/config.js"></script>
+  <script defer src="./js/api.js"></script>
+  <script defer src="./js/data.js"></script>
+  <script defer src="./js/chart.js"></script>
+  <script defer src="./js/render.js"></script>
+  <script defer src="./js/app.js"></script>
+</body>
+</html>

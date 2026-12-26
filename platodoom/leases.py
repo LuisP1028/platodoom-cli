@@ -22,7 +22,7 @@ import sys
 import time
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Tuple
 
-from platodoom.config import atomic_write_json, resolve_platodoom_home
+from platodoom.config import atomic_write_json, resolve_platodoom_home, resolve_user_platodoom_home
 
 logger = logging.getLogger("platodoom.leases")
 
@@ -69,9 +69,9 @@ def compute_endpoint_lease_key(endpoint_url: str) -> Tuple[str, str]:
 
 
 def resolve_leases_dir(env: Optional[Mapping[str, str]] = None) -> Path:
-    """Resolves `<platodoom_home>/leases` and enforces `0o700` directory permissions."""
+    """Resolves user-global `<user_platodoom_home>/leases` (or isolated `PLATODOOM_HOME/leases`) with `0o700` perms."""
     eff_env = dict(env) if env is not None else None
-    home_dir = resolve_platodoom_home(env=eff_env)
+    home_dir = resolve_user_platodoom_home(env=eff_env)
     leases_dir = home_dir / "leases"
     try:
         home_dir.mkdir(parents=True, exist_ok=True)
@@ -81,6 +81,19 @@ def resolve_leases_dir(env: Optional[Mapping[str, str]] = None) -> Path:
     except OSError:
         pass
     return leases_dir
+
+
+def _resolve_fallback_workspace_leases_dir(env: Optional[Mapping[str, str]] = None) -> Optional[Path]:
+    """Returns `<workspace_home>/leases` when distinct from the primary user-global leases dir."""
+    eff_env = dict(env) if env is not None else None
+    primary = resolve_leases_dir(env=eff_env)
+    ws_leases = resolve_platodoom_home(env=eff_env) / "leases"
+    try:
+        if ws_leases.resolve() != primary.resolve() and ws_leases.is_dir():
+            return ws_leases
+    except OSError:
+        pass
+    return None
 
 
 def is_pid_alive(pid: Optional[int]) -> bool:
@@ -850,6 +863,31 @@ def inspect_endpoint_leases(
     leases_dir = resolve_leases_dir(env=env)
     json_path = leases_dir / f"{endpoint_key}.json"
     if not json_path.is_file():
+        fb_dir = _resolve_fallback_workspace_leases_dir(env=env)
+        fb_path = (fb_dir / f"{endpoint_key}.json") if fb_dir is not None else None
+        if fb_path is not None and fb_path.is_file():
+            now = time.time()
+            record, was_corrupt, corrupt_err, _ = _read_record_unlocked(fb_path, quarantine_on_corrupt=False)
+            if was_corrupt:
+                return _build_inspection_summary(
+                    None,
+                    norm_url=norm_url,
+                    endpoint_key=endpoint_key,
+                    viewer_session_slug=viewer_session_slug,
+                    corrupt=True,
+                    corrupt_error=corrupt_err,
+                    pid_alive_fn=pid_alive_fn,
+                )
+            if record is not None:
+                record, pruned = prune_stale_leases(record, now_epoch=now, pid_alive_fn=pid_alive_fn)
+                return _build_inspection_summary(
+                    record,
+                    norm_url=norm_url,
+                    endpoint_key=endpoint_key,
+                    viewer_session_slug=viewer_session_slug,
+                    pruned_entries=pruned,
+                    pid_alive_fn=pid_alive_fn,
+                )
         return _build_inspection_summary(
             None,
             norm_url=norm_url,
@@ -1151,26 +1189,33 @@ def list_all_endpoint_leases(
     env: Optional[Mapping[str, str]] = None,
     pid_alive_fn: Callable[[Optional[int]], bool] = is_pid_alive,
 ) -> Dict[str, Dict[str, Any]]:
-    """Scans `<platodoom_home>/leases/*.json` and returns `{normalized_endpoint_url: inspection_summary}`."""
-    leases_dir = resolve_leases_dir(env=env)
+    """Scans user-global and workspace-fallback `leases/*.json` returning `{normalized_endpoint_url: summary}`."""
+    leases_dirs: List[Path] = [resolve_leases_dir(env=env)]
+    fb_dir = _resolve_fallback_workspace_leases_dir(env=env)
+    if fb_dir is not None:
+        leases_dirs.append(fb_dir)
     out: Dict[str, Dict[str, Any]] = {}
-    if not leases_dir.is_dir():
-        return out
-    for fp in sorted(leases_dir.glob("*.json")):
-        if ".corrupt." in fp.name:
+    for leases_dir in leases_dirs:
+        if not leases_dir.is_dir():
             continue
-        try:
-            raw = json.loads(fp.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        if not isinstance(raw, dict):
-            continue
-        ep_url = str(raw.get("endpoint_url") or "").strip()
-        if not ep_url:
-            continue
-        try:
-            info = inspect_endpoint_leases(ep_url, env=env, pid_alive_fn=pid_alive_fn)
-            out[info["endpoint_url"]] = info
-        except Exception:
-            continue
+        for fp in sorted(leases_dir.glob("*.json")):
+            if ".corrupt." in fp.name:
+                continue
+            try:
+                raw = json.loads(fp.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(raw, dict):
+                continue
+            ep_url = str(raw.get("endpoint_url") or "").strip()
+            if not ep_url:
+                continue
+            try:
+                info = inspect_endpoint_leases(ep_url, env=env, pid_alive_fn=pid_alive_fn)
+                norm = info["endpoint_url"]
+                prev = out.get(norm)
+                if prev is None or int(info.get("active_lease_count") or 0) > int(prev.get("active_lease_count") or 0):
+                    out[norm] = info
+            except Exception:
+                continue
     return out
