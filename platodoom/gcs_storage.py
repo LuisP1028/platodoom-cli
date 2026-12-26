@@ -1294,6 +1294,77 @@ class FilmsGCSStore:
             "role": "roles/storage.objectViewer",
         }
 
+    def verify_bucket_is_private(self, bucket: Optional[str] = None) -> Dict[str, Any]:
+        """
+        Verifies via GCS bucket IAM policy (`GET /b/<bucket>/iam?optionsRequestedPolicyVersion=3`)
+        that the target bucket contains ZERO `allUsers` or `allAuthenticatedUsers` bindings.
+        Fails fast with `403 PUBLIC_BACKUP_BUCKET_FORBIDDEN` if any public principal is present.
+        """
+        target_bucket = str(bucket or "").strip() or self.require_bucket()
+        if target_bucket.startswith("gs://"):
+            target_bucket = target_bucket[len("gs://") :].split("/", 1)[0].strip()
+        b_enc = urllib.parse.quote(target_bucket, safe="")
+        iam_url = f"{self.api_base}/b/{b_enc}/iam?optionsRequestedPolicyVersion=3"
+        _, _, policy_raw = self._gcs_request("GET", iam_url, timeout=15.0)
+        policy = dict(policy_raw) if isinstance(policy_raw, Mapping) else {}
+        bindings = list(policy.get("bindings") or [])
+        for b in bindings:
+            if not isinstance(b, Mapping):
+                continue
+            for member in b.get("members") or ():
+                m_clean = str(member or "").strip()
+                if m_clean.lower() in ("allusers", "allauthenticatedusers"):
+                    raise GCSStorageError(
+                        "PUBLIC_BACKUP_BUCKET_FORBIDDEN",
+                        f"Refusing private auth backup upload to public GCS bucket '{target_bucket}' (IAM contains '{m_clean}').",
+                        status_code=403,
+                        details={"bucket": target_bucket, "public_member": m_clean, "role": str(b.get("role") or "")},
+                    )
+        return {
+            "ok": True,
+            "bucket": target_bucket,
+            "private": True,
+            "binding_count": len(bindings),
+        }
+
+    def upload_private_backup_file(
+        self,
+        object_path: str,
+        source_path: Path,
+        *,
+        content_type: str = "application/x-sqlite3",
+    ) -> Dict[str, Any]:
+        """
+        Uploads a private SQLite backup snapshot strictly under `backups/` ONLY AFTER verifying
+        via bucket IAM that ZERO `allUsers` or `allAuthenticatedUsers` bindings exist.
+        """
+        self.verify_bucket_is_private()
+        src = Path(source_path).expanduser().resolve()
+        if not src.is_file():
+            raise GCSStorageError(
+                "SOURCE_FILE_MISSING",
+                f"Local backup source file does not exist: {src}",
+                status_code=400,
+            )
+        valid_path = validate_gcs_object_path(object_path, allowed_prefixes=("backups/",))
+        bucket = self.require_bucket()
+        with self._upload_semaphore:
+            raw_uploaded = self._upload_resumable_file(
+                valid_path,
+                src,
+                content_type=str(content_type or "application/x-sqlite3"),
+                if_generation_match=None,
+            )
+            return {
+                "object_path": valid_path,
+                "gcs_uri": f"gs://{bucket}/{valid_path}",
+                "bucket": bucket,
+                "generation": str(raw_uploaded.get("generation") or ""),
+                "size": int(raw_uploaded.get("size") or src.stat().st_size),
+                "content_type": str(raw_uploaded.get("contentType") or content_type or "application/x-sqlite3"),
+                "mode": "replace",
+            }
+
     def initialize_bucket_backbone(
         self,
         *,
@@ -2780,6 +2851,32 @@ def normalize_video_metadata(
     }
 
 
+_CREATOR_USER_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_CREATOR_HANDLE_RE = re.compile(r"^[a-z0-9_]{3,24}$")
+
+
+def normalize_creator_user_id(raw: Any) -> Optional[str]:
+    """Normalizes an optional verified creator UUID/ID (`<= 64` safe chars) or returns `None`."""
+    if raw is None:
+        return None
+    cleaned = str(raw).strip()
+    if not cleaned:
+        return None
+    if not _CREATOR_USER_ID_RE.fullmatch(cleaned):
+        return None
+    return cleaned
+
+
+def normalize_creator_handle(raw: Any) -> str:
+    """Normalizes an optional verified canonical lowercase `@handle` (`^[a-z0-9_]{3,24}$`) or `""`."""
+    if raw is None:
+        return ""
+    cleaned = str(raw).strip().lstrip("@").lower()
+    if not cleaned or not _CREATOR_HANDLE_RE.fullmatch(cleaned):
+        return ""
+    return cleaned
+
+
 def is_technical_or_prompt_title(title: Any, *, video_id: str = "") -> bool:
     """
     Returns True if `title` is blank or matches a legacy technical video ID, prompt template token,
@@ -2867,6 +2964,8 @@ def build_social_metadata_doc(
     gcs_prefix: str,
     source: str = "platodoomsocial",
     status: str = "queued",
+    creator_user_id: Optional[str] = None,
+    creator_handle: Optional[str] = None,
     extra_fields: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Builds a strict FS-035 `platodoomsocial/<YYYY-MM-DD>/<episode_id>/metadata.json` payload."""
@@ -2885,6 +2984,8 @@ def build_social_metadata_doc(
         "creator": normalize_video_metadata_field(
             "creator", creator, max_len=MAX_VIDEO_CREATOR_LEN, allow_newlines=False, strict=False
         ),
+        "creator_user_id": normalize_creator_user_id(creator_user_id),
+        "creator_handle": normalize_creator_handle(creator_handle),
         "title": normalize_video_metadata_field(
             "title", title, max_len=MAX_VIDEO_TITLE_LEN, allow_newlines=False, strict=False
         ),
@@ -2915,7 +3016,8 @@ def write_social_metadata_json(
     """
     Atomically creates or CAS-updates `platodoomsocial/<YYYY-MM-DD>/<episode_id>/metadata.json`,
     preserving immutable submission-time anchors (`schema_version`, `episode_id`, `date`, `time`,
-    `source="platodoomsocial"`, `gcs_prefix`) across compilation, rendering, and curation updates.
+    `source="platodoomsocial"`, `gcs_prefix`) and verified attribution (`creator_user_id`,
+    `creator_handle`) across compilation, rendering, and curation updates.
     """
     clean_prefix = _validate_gcs_prefix(str(gcs_output_prefix or "").strip()).rstrip("/")
     meta_obj_path = validate_gcs_object_path(f"{clean_prefix}/metadata.json")
@@ -2936,12 +3038,29 @@ def write_social_metadata_json(
         rp_val = str(updates.get("render_profile") or "").strip() or str(prev_dict.get("render_profile") or "").strip()
 
         raw_creator = updates["creator"] if "creator" in updates else prev_dict.get("creator")
+        raw_creator_uid = updates["creator_user_id"] if "creator_user_id" in updates else prev_dict.get("creator_user_id")
+        raw_creator_handle = updates["creator_handle"] if "creator_handle" in updates else prev_dict.get("creator_handle")
         raw_title = updates["title"] if "title" in updates else prev_dict.get("title")
         raw_desc = updates["description"] if "description" in updates else prev_dict.get("description")
 
         merged = dict(prev_dict)
         for k, v in updates.items():
-            if k in ("schema_version", "episode_id", "date", "time", "source", "gcs_prefix", "creator", "title", "description", "render_profile", "channel_id", "video_kind"):
+            if k in (
+                "schema_version",
+                "episode_id",
+                "date",
+                "time",
+                "source",
+                "gcs_prefix",
+                "creator",
+                "creator_user_id",
+                "creator_handle",
+                "title",
+                "description",
+                "render_profile",
+                "channel_id",
+                "video_kind",
+            ):
                 continue
             merged[str(k)] = copy.deepcopy(v)
 
@@ -2952,6 +3071,8 @@ def write_social_metadata_json(
         merged["creator"] = normalize_video_metadata_field(
             "creator", raw_creator, max_len=MAX_VIDEO_CREATOR_LEN, allow_newlines=False, strict=False
         )
+        merged["creator_user_id"] = normalize_creator_user_id(raw_creator_uid)
+        merged["creator_handle"] = normalize_creator_handle(raw_creator_handle)
         merged["title"] = normalize_video_metadata_field(
             "title", raw_title, max_len=MAX_VIDEO_TITLE_LEN, allow_newlines=False, strict=False
         )
@@ -3047,6 +3168,8 @@ def _build_catalog_entry_from_meta(meta: Mapping[str, Any], *, meta_path: str) -
             allow_newlines=False,
             strict=False,
         ),
+        "creator_user_id": normalize_creator_user_id(meta.get("creator_user_id")),
+        "creator_handle": normalize_creator_handle(meta.get("creator_handle")),
         "title": normalize_video_metadata_field(
             "title",
             meta.get("title"),
@@ -3179,6 +3302,8 @@ def package_rendered_video_for_web(
     watermarked: bool = False,
     source: str = "studio",
     creator: Optional[str] = None,
+    creator_user_id: Optional[str] = None,
+    creator_handle: Optional[str] = None,
     title: Optional[str] = None,
     description: Optional[str] = None,
     auto_tags: Sequence[str] = (),
@@ -3210,6 +3335,12 @@ def package_rendered_video_for_web(
         )
         if creator is not None
         else None
+    )
+    clean_creator_uid: Optional[str] = (
+        normalize_creator_user_id(creator_user_id) if creator_user_id is not None else None
+    )
+    clean_creator_handle: Optional[str] = (
+        normalize_creator_handle(creator_handle) if creator_handle is not None else None
     )
     clean_title: Optional[str] = (
         normalize_video_metadata_field(
@@ -3295,6 +3426,8 @@ def package_rendered_video_for_web(
             prev_creator = normalize_video_metadata_field(
                 "creator", prev_dict.get("creator"), max_len=MAX_VIDEO_CREATOR_LEN, strict=False
             )
+            prev_creator_uid = normalize_creator_user_id(prev_dict.get("creator_user_id"))
+            prev_creator_handle = normalize_creator_handle(prev_dict.get("creator_handle"))
             prev_title = normalize_video_metadata_field(
                 "title", prev_dict.get("title"), max_len=MAX_VIDEO_TITLE_LEN, strict=False
             )
@@ -3309,6 +3442,12 @@ def package_rendered_video_for_web(
             )
 
             eff_creator = prev_creator if (clean_creator is None or clean_creator == "") else clean_creator
+            eff_creator_uid = clean_creator_uid if clean_creator_uid is not None else prev_creator_uid
+            eff_creator_handle = (
+                clean_creator_handle
+                if (clean_creator_handle is not None and clean_creator_handle != "")
+                else prev_creator_handle
+            )
             eff_title = prev_title if (clean_title is None or clean_title == "") else clean_title
             eff_description = (
                 prev_description if (clean_description is None or clean_description == "") else clean_description
@@ -3328,6 +3467,8 @@ def package_rendered_video_for_web(
                 "fps": probe["fps"],
                 "watermarked": bool(watermarked),
                 "creator": eff_creator,
+                "creator_user_id": eff_creator_uid,
+                "creator_handle": eff_creator_handle,
                 "title": eff_title,
                 "description": eff_description,
                 "auto_tags": base_auto_tags,
@@ -3352,6 +3493,8 @@ def package_rendered_video_for_web(
                 "channel_id": str(channel_id).strip().lower(),
                 "video_kind": kind_norm,
                 "creator": winning_meta["creator"],
+                "creator_user_id": winning_meta.get("creator_user_id"),
+                "creator_handle": winning_meta.get("creator_handle", ""),
                 "title": winning_meta["title"],
                 "description": winning_meta["description"],
                 "time": winning_meta["created_at"],
@@ -3420,6 +3563,8 @@ def curate_catalog_video(
     hidden: Optional[bool] = None,
     tags: Optional[Sequence[str]] = None,
     creator: Any = _MISSING_SENTINEL,
+    creator_user_id: Any = _MISSING_SENTINEL,
+    creator_handle: Any = _MISSING_SENTINEL,
     title: Any = _MISSING_SENTINEL,
     description: Any = _MISSING_SENTINEL,
 ) -> Dict[str, Any]:
@@ -3452,11 +3597,15 @@ def curate_catalog_video(
     meta_object_path = f"{prefix}/video_meta.json"
 
     if act == "set_metadata":
-        updates: Dict[str, str] = {}
+        updates: Dict[str, Any] = {}
         if creator is not _MISSING_SENTINEL:
             updates["creator"] = normalize_video_metadata_field(
                 "creator", creator, max_len=MAX_VIDEO_CREATOR_LEN, allow_newlines=False, strict=True
             )
+        if creator_user_id is not _MISSING_SENTINEL:
+            updates["creator_user_id"] = normalize_creator_user_id(creator_user_id)
+        if creator_handle is not _MISSING_SENTINEL:
+            updates["creator_handle"] = normalize_creator_handle(creator_handle)
         if title is not _MISSING_SENTINEL:
             updates["title"] = normalize_video_metadata_field(
                 "title", title, max_len=MAX_VIDEO_TITLE_LEN, allow_newlines=False, strict=True
@@ -3483,10 +3632,12 @@ def curate_catalog_video(
                     details={"channel_id": cid, "video_id": vid, "video_kind": kind_norm},
                 )
             updated = copy.deepcopy(prev)
-            # Ensure canonical string fields exist cleanly before applying requested updates
+            # Ensure canonical string fields & preserved verified attribution exist cleanly
             updated["creator"] = normalize_video_metadata_field(
                 "creator", updated.get("creator"), max_len=MAX_VIDEO_CREATOR_LEN, strict=False
             )
+            updated["creator_user_id"] = normalize_creator_user_id(updated.get("creator_user_id"))
+            updated["creator_handle"] = normalize_creator_handle(updated.get("creator_handle"))
             updated["title"] = normalize_video_metadata_field(
                 "title", updated.get("title"), max_len=MAX_VIDEO_TITLE_LEN, strict=False
             )
@@ -3513,6 +3664,8 @@ def curate_catalog_video(
                     raise _SkipMissingManifest()
                 m_updated = copy.deepcopy(prev)
                 m_updated["creator"] = winning_meta["creator"]
+                m_updated["creator_user_id"] = winning_meta.get("creator_user_id")
+                m_updated["creator_handle"] = winning_meta.get("creator_handle", "")
                 m_updated["title"] = winning_meta["title"]
                 m_updated["description"] = winning_meta["description"]
                 if kind_norm == "swap" or "updated_at" in m_updated:
@@ -3540,6 +3693,8 @@ def curate_catalog_video(
                     "channel_id": cid,
                     "video_kind": kind_norm,
                     "creator": winning_meta["creator"],
+                    "creator_user_id": winning_meta.get("creator_user_id"),
+                    "creator_handle": winning_meta.get("creator_handle", ""),
                     "title": winning_meta["title"],
                     "description": winning_meta["description"],
                     "updated_at": now_iso,
@@ -3563,6 +3718,8 @@ def curate_catalog_video(
             "video_id": vid,
             "video_kind": kind_norm,
             "creator": winning_meta["creator"],
+            "creator_user_id": winning_meta.get("creator_user_id"),
+            "creator_handle": winning_meta.get("creator_handle", ""),
             "title": winning_meta["title"],
             "description": winning_meta["description"],
             "hidden": bool(winning_meta.get("hidden", False)),

@@ -50,6 +50,7 @@ from platodoom.batch_queue import (
     transition_compiled_job_to_queued,
 )
 from platodoom.config import DEFAULT_USER_CONFIG_SCHEMA, load_user_config, resolve_platodoom_home
+from platodoom.gcs_storage import normalize_creator_handle, normalize_creator_user_id
 from platodoom.person_ortho import FatalGeminiAuthOrBillingError, _classify_gemini_fatal_error
 
 DEFAULT_GEMINI_COMPILER_MODEL: str = str(
@@ -852,6 +853,8 @@ def compile_website_custom_scene_submission(
 
     eff_source = str(submission.get("source") or "website").strip().lower() or "website"
     eff_output_prefix = str(submission.get("gcs_output_prefix") or "").strip().strip("/") or None
+    eff_creator_uid = normalize_creator_user_id(submission.get("creator_user_id"))
+    eff_creator_handle = normalize_creator_handle(submission.get("creator_handle"))
 
     ep_id = str(submission.get("episode_id") or submission.get("target_id") or generate_episode_id()).strip()
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -861,6 +864,8 @@ def compile_website_custom_scene_submission(
         "channel_id": cid,
         "channel_title": str(ch_manifest.get("display_title") or prefs.get("display_title") or cid),
         "creator": submission.get("creator"),
+        "creator_user_id": eff_creator_uid,
+        "creator_handle": eff_creator_handle,
         "title": submission.get("title"),
         "description": submission.get("description"),
         "source": eff_source,
@@ -911,6 +916,8 @@ def compile_website_custom_scene_submission(
 
     validated_ep = validate_episode_manifest(raw_manifest, strict_profile=True, gcs_bucket=bucket)
     validated_ep["source"] = eff_source
+    validated_ep["creator_user_id"] = eff_creator_uid
+    validated_ep["creator_handle"] = eff_creator_handle
     if eff_output_prefix:
         validated_ep["gcs_output_prefix"] = eff_output_prefix
     tel_out = validated_ep.setdefault("compiler_telemetry", {})
@@ -1091,12 +1098,16 @@ def compile_website_swap_submission(
     swap_profile = resolve_character_swap_profile(req_swap_rp_id or "swap_hero_30step", strict=True)
     eff_source = str(submission.get("source") or "website").strip().lower() or "website"
     eff_output_prefix = str(submission.get("gcs_output_prefix") or "").strip().strip("/") or None
+    eff_creator_uid = normalize_creator_user_id(submission.get("creator_user_id"))
+    eff_creator_handle = normalize_creator_handle(submission.get("creator_handle"))
 
     raw_manifest: Dict[str, Any] = {
         "schema_version": 1,
         "job_id": job_id,
         "channel_id": cid,
         "creator": submission.get("creator"),
+        "creator_user_id": eff_creator_uid,
+        "creator_handle": eff_creator_handle,
         "title": submission.get("title"),
         "description": submission.get("description"),
         "source": eff_source,
@@ -1123,6 +1134,8 @@ def compile_website_swap_submission(
     validated_swap = validate_swap_job_manifest(raw_manifest, channel_id=cid, gcs_bucket=bucket)
     validated_swap["source"] = eff_source
     validated_swap["compiler_backend"] = "gemini"
+    validated_swap["creator_user_id"] = eff_creator_uid
+    validated_swap["creator_handle"] = eff_creator_handle
     if eff_output_prefix:
         validated_swap["gcs_output_prefix"] = eff_output_prefix
     store.validate_swap_job_assets_on_gcs(validated_swap)

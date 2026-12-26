@@ -178,8 +178,10 @@ class FS039Part1DomainCorsAndTunnelTests(unittest.TestCase):
         self.assertEqual(g_hdrs.get("vary"), "Origin")
         health = json.loads(g_body.decode("utf-8"))
         self.assertTrue(health["ok"])
-        self.assertIs(health["auth_enabled"], False)
+        self.assertIs(health["auth_enabled"], True)
         self.assertIs(health["google_auth_enabled"], False)
+        self.assertEqual(health["anon_render_limit"], 1)
+        self.assertEqual(health["anon_render_window_sec"], 86400)
         for required_key in (
             "status",
             "bucket",
