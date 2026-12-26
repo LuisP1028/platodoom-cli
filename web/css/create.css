@@ -1069,6 +1069,113 @@
   gap: 6px;
 }
 
+.create-meta-row-single {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+/* Top Account & Quota Banner in + Create */
+.create-account-banner {
+  min-width: 0;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: var(--pd-lcd-bg);
+  border: 1px solid rgba(123, 216, 230, 0.36);
+  box-shadow: var(--bevel-recessed);
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-family: var(--font-lcd);
+  font-size: 10px;
+  line-height: 1.32;
+  letter-spacing: 0.04em;
+  color: var(--pd-cyan-hot);
+  text-transform: uppercase;
+}
+
+.create-account-banner.is-guest {
+  border-color: rgba(242, 184, 75, 0.45);
+  color: #f3dba4;
+}
+
+.create-account-banner.is-depleted {
+  background: rgba(58, 16, 20, 0.85);
+  border-color: rgba(230, 120, 133, 0.72);
+  color: #ffd9dd;
+}
+
+.create-account-led {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--pd-cyan-hot);
+  box-shadow: 0 0 8px var(--pd-cyan-glow);
+}
+
+.create-account-banner.is-guest .create-account-led {
+  background: var(--pd-amber);
+  box-shadow: 0 0 8px rgba(242, 184, 75, 0.8);
+}
+
+.create-account-banner.is-depleted .create-account-led {
+  background: var(--pd-spray-red);
+  box-shadow: 0 0 8px rgba(201, 40, 50, 0.85);
+}
+
+.create-account-text {
+  flex: 1;
+  min-width: 0;
+  word-break: break-word;
+}
+
+.create-banner-cta {
+  flex: 0 0 auto;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-family: var(--font-ui);
+  font-weight: 700;
+  font-size: 9.5px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #04151a;
+  background: linear-gradient(180deg, #d6feff 0%, #71dced 50%, #37b4ca 100%);
+  border: 1px solid #166273;
+  box-shadow: 0 0 8px rgba(94, 224, 245, 0.35);
+}
+
+/* Read-Only Authoritative Attribution Badge */
+.create-attribution-badge {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  background: rgba(6, 14, 18, 0.78);
+  border: 1px solid rgba(123, 216, 230, 0.24);
+  font-family: var(--font-lcd);
+  font-size: 9.5px;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: #9ec0c7;
+}
+
+.create-attribution-badge.is-verified {
+  border-color: rgba(123, 216, 230, 0.48);
+  color: var(--pd-cyan-hot);
+}
+
+.create-attr-link {
+  flex: 0 0 auto;
+  font-family: var(--font-lcd);
+  font-size: 9.5px;
+  color: var(--pd-cyan);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  text-transform: uppercase;
+}
+
 .create-meta-input,
 .create-meta-textarea {
   min-width: 0;
@@ -1164,7 +1271,7 @@
 
 /* Inline Validation / Error Banner */
 .create-inline-alert {
-  padding: 7px 9px;
+  padding: 8px 9px;
   border-radius: 7px;
   background: rgba(76, 11, 19, 0.86);
   border: 1px solid rgba(230, 120, 133, 0.7);
@@ -1172,6 +1279,15 @@
   font-size: 10.5px;
   line-height: 1.35;
   color: #ffd9dd;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.create-alert-cta {
+  height: 28px;
+  font-size: 10px;
+  align-self: flex-start;
 }
 
 /* Queue Telemetry Confirmation Card */

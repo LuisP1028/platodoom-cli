@@ -67,6 +67,7 @@ export function resolvePublicConfig() {
     catalogUrl,
     googleClientId,
     explicitBucket: Boolean(queryBucket || winCfg.gcsBucket),
+    maxAvatarBytes: 5 * 1024 * 1024,
     maxImageBytes: 25 * 1024 * 1024,
     maxVideoBytes: 250 * 1024 * 1024,
     maxSwapVideoSec: 15.0,

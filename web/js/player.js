@@ -69,12 +69,43 @@ export function resolveCleanDisplayTitle(rawTitle, videoId = '') {
   return cleaned;
 }
 
+export function formatCreatorAttribution(entry) {
+  const verifiedHandle = String(entry?.creator_handle || '').trim().replace(/^@+/, '').toLowerCase();
+  const rawCreator = String(entry?.creator || '').trim();
+  if (verifiedHandle) {
+    const cleanCreator = rawCreator.replace(/^@+/, '').trim();
+    const displayHandle =
+      cleanCreator && cleanCreator.toLowerCase() === verifiedHandle ? cleanCreator : verifiedHandle;
+    return {
+      clickable: true,
+      handle: verifiedHandle,
+      label: `@${displayHandle}`,
+      isAnonymous: false,
+    };
+  }
+  if (rawCreator) {
+    return {
+      clickable: false,
+      handle: '',
+      label: rawCreator.startsWith('@') ? rawCreator : `@${rawCreator}`,
+      isAnonymous: false,
+    };
+  }
+  return {
+    clickable: false,
+    handle: '',
+    label: 'Anonymous',
+    isAnonymous: true,
+  };
+}
+
 export class FeedPlayerController {
   constructor(containerEl, opts = {}) {
     this.containerEl = containerEl;
     this.store = opts.store;
-    this.mode = opts.mode || 'random'; // 'random' | 'channel'
+    this.mode = opts.mode || 'random'; // 'random' | 'channel' | 'profile'
     this.onChannelJump = opts.onChannelJump || null;
+    this.onProfileOpen = opts.onProfileOpen || null;
     this.onOpenCreate = opts.onOpenCreate || null;
     this.onNearEnd = opts.onNearEnd || null;
     this.onToast = opts.onToast || null;
@@ -108,7 +139,9 @@ export class FeedPlayerController {
         emptyMessage ||
           (this.mode === 'channel'
             ? 'NO VISIBLE CLIPS IN THIS CHANNEL YET.'
-            : 'NO CLIPS IN THE CLOUD FEED YET — LAUNCH THE FIRST ONE.')
+            : this.mode === 'profile'
+              ? 'NO PUBLISHED CLIPS FOR THIS CREATOR YET.'
+              : 'NO CLIPS IN THE CLOUD FEED YET — LAUNCH THE FIRST ONE.')
       );
       return;
     }
@@ -122,7 +155,14 @@ export class FeedPlayerController {
     const track = document.createElement('div');
     track.className = 'feed-track';
     track.setAttribute('role', 'region');
-    track.setAttribute('aria-label', this.mode === 'channel' ? 'Channel video feed' : 'Random video feed');
+    track.setAttribute(
+      'aria-label',
+      this.mode === 'channel'
+        ? 'Channel video feed'
+        : this.mode === 'profile'
+          ? 'Creator profile video feed'
+          : 'Random video feed'
+    );
     this.trackEl = track;
 
     this.entries.forEach((entry, idx) => {
@@ -235,12 +275,10 @@ export class FeedPlayerController {
     slide.dataset.aspect = entry.is_landscape ? '16:9' : '9:16';
 
     const channelLabel = formatChannelPillLabel(entry);
-    const rawCreator = String(entry.creator || '').trim();
-    const creatorLabel = rawCreator
-      ? rawCreator.startsWith('@')
-        ? rawCreator
-        : `@${rawCreator}`
-      : 'Anonymous';
+    const attr = formatCreatorAttribution(entry);
+    const creatorHtml = attr.clickable
+      ? `<button type="button" class="lcd-creator-line lcd-creator-btn" data-action="open-profile" data-handle="${escapeHtml(attr.handle)}" title="View ${escapeHtml(attr.label)} profile">${escapeHtml(attr.label)}</button>`
+      : `<span class="lcd-creator-line${attr.isAnonymous ? ' is-anonymous' : ''}">${escapeHtml(attr.label)}</span>`;
     const cleanTitle = resolveCleanDisplayTitle(entry.title, entry.video_id);
     const rawDesc = String(entry.description || '').trim();
     const descLabel = rawDesc || 'No description available';
@@ -262,7 +300,7 @@ export class FeedPlayerController {
               <button type="button" class="lcd-channel-jump" data-action="jump-channel" title="Open channel feed">
                 ${escapeHtml(channelLabel)}
               </button>
-              <span class="lcd-creator-line${rawCreator ? '' : ' is-anonymous'}">${escapeHtml(creatorLabel)}</span>
+              ${creatorHtml}
             </div>
             ${cleanTitle ? `<p class="lcd-title-line">${escapeHtml(cleanTitle)}</p>` : ''}
             <p class="lcd-description-line${rawDesc ? '' : ' is-fallback'}">${escapeHtml(descLabel)}</p>
@@ -302,8 +340,19 @@ export class FeedPlayerController {
     if (jumpBtn) {
       jumpBtn.addEventListener('click', (ev) => {
         ev.stopPropagation();
-        if (this.mode === 'random' && this.onChannelJump) {
+        if ((this.mode === 'random' || this.mode === 'profile') && this.onChannelJump) {
           this.onChannelJump(entry.channel_id);
+        }
+      });
+    }
+
+    const profileBtn = slide.querySelector('[data-action="open-profile"]');
+    if (profileBtn) {
+      profileBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        this.pauseAll();
+        if (this.onProfileOpen && attr.handle) {
+          this.onProfileOpen(attr.handle);
         }
       });
     }
@@ -644,6 +693,8 @@ export class FeedPlayerController {
 
   async _shareVideo(entry) {
     const url = new URL(window.location.href);
+    url.searchParams.delete('u');
+    url.searchParams.delete('tab');
     url.searchParams.set('v', entry.video_id);
     if (this.mode === 'channel') {
       url.searchParams.set('ch', entry.channel_id);
