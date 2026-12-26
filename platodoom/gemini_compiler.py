@@ -593,8 +593,10 @@ def compile_website_custom_scene_submission(
         KNIGHTCORE_CHANNEL_ID,
         build_default_channel_manifest,
         clip_duration_for_frames,
+        compute_visual_slot_layout,
         generate_episode_id,
         get_channel_preferences,
+        normalize_episode_level_assets,
         resolve_aspect_ratio_dimensions,
         resolve_effective_render_profile_for_style,
         resolve_render_profile,
@@ -656,8 +658,7 @@ def compile_website_custom_scene_submission(
     voice_refs = [copy.deepcopy(dict(v)) for v in (voice_refs_raw or []) if isinstance(v, Mapping)]
 
     # Lock style refs deterministically to attribute_transfer & reference role (FS-030 & FS-036)
-    style_slots: List[int] = []
-    for idx, vref in enumerate(visual_refs):
+    for vref in visual_refs:
         obj_p = str(vref.get("object_path") or "").strip()
         is_style_ref = (
             str(vref.get("kind") or "").strip().lower() == "style"
@@ -676,7 +677,6 @@ def compile_website_custom_scene_submission(
                     details={"retention_mode": explicit_ret, "allowed": ["attribute_transfer"]},
                 )
             vref["retention_mode"] = "attribute_transfer"
-            style_slots.append(idx + 1)
 
     # Pre-validate MiniMax-H3 reference caps, FS-030 retention markers, & FS-036 per-image bridging roles
     validate_clip_reference_caps(visual_refs, voice_refs)
@@ -687,6 +687,8 @@ def compile_website_custom_scene_submission(
         chain_from_previous=False,
         clip_index=1,
     )
+    init_layout = compute_visual_slot_layout(visual_refs)
+    style_slots: List[int] = list(init_layout["style_subject_slots"])
 
     # Resolve Visual Style (FS-028) & 3-way Render Profile with stylized Realism lock-out
     eff_visual_style = resolve_visual_style(
@@ -754,6 +756,23 @@ def compile_website_custom_scene_submission(
         )
         custom_scenario = str(drawn_seed.get("text") or "").strip()
         validate_clip_reference_caps(visual_refs, voice_refs)
+        visual_refs = validate_clip_frame_roles(
+            visual_refs,
+            visible_duration_sec=clip_duration_for_frames(num_frames),
+            num_frames=num_frames,
+            chain_from_previous=False,
+            clip_index=1,
+        )
+        post_layout = compute_visual_slot_layout(visual_refs)
+        post_style_slots = list(post_layout["style_subject_slots"])
+        if post_style_slots != style_slots:
+            style_slots = post_style_slots
+            eff_visual_style = resolve_visual_style(
+                episode_style=submission.get("visual_style"),
+                channel_default_style=ch_manifest.get("default_visual_style"),
+                has_style_reference=bool(style_slots),
+                style_ref_slots=style_slots,
+            )
 
     raw_dialogue = submission.get("dialogue_mode")
     if isinstance(raw_dialogue, bool):
@@ -867,14 +886,16 @@ def compile_website_custom_scene_submission(
             "clip_duration_sec": clip_duration_for_frames(num_frames),
             "video_crf": 14.0,
         },
-        "assets": {
-            "subjects": subjects_assets,
-            "items": items_assets,
-            "sets": sets_assets,
-            "styles": styles_assets,
-            "voices": bound_voices,
-            "music": music_asset,
-        },
+        "assets": normalize_episode_level_assets(
+            {
+                "subjects": subjects_assets,
+                "items": items_assets,
+                "sets": sets_assets,
+                "styles": styles_assets,
+                "voices": bound_voices,
+                "music": music_asset,
+            }
+        ),
         "clips": [clip_obj],
         "compiler_telemetry": {
             "backend": "gemini",

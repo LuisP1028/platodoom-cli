@@ -254,12 +254,22 @@ def _parse_bool(value: Any) -> bool:
     return False
 
 
+_CITATION_TAG_RE = re.compile(r"\[\s*cite\s*:[^\]]*\]", flags=re.IGNORECASE)
+
+
 def _clean_whitespace(text: Any) -> str:
     return re.sub(r"\s+", " ", str(text or "").strip())
 
 
+def sanitize_visual_style_text(text: Any) -> str:
+    """Deterministically strip pasted citation markup (e.g. `[cite: 11]`) without altering creative prose."""
+    cleaned = _CITATION_TAG_RE.sub("", str(text or ""))
+    cleaned = re.sub(r"\s+([.,;:!?])", r"\1", cleaned)
+    return _clean_whitespace(cleaned)
+
+
 def _short_custom_label(prompt: str) -> str:
-    cleaned = _clean_whitespace(prompt)
+    cleaned = sanitize_visual_style_text(prompt)
     if not cleaned:
         return "Custom Style"
     if len(cleaned) <= 44:
@@ -270,7 +280,7 @@ def _short_custom_label(prompt: str) -> str:
 def _compute_style_signature(preset: str, is_stylized: bool, prompt: str) -> str:
     if preset == "style_ref" and is_stylized:
         return "style_ref|1|style_ref"
-    norm_prompt = _clean_whitespace(prompt).lower()
+    norm_prompt = sanitize_visual_style_text(prompt).lower()
     return f"{preset}|{int(bool(is_stylized))}|{norm_prompt}"
 
 
@@ -282,10 +292,11 @@ def _make_style_spec(
     is_stylized: bool,
     triggered_by_style_ref: bool = False,
 ) -> Dict[str, Any]:
-    clean_prompt = _clean_whitespace(prompt) if is_stylized else ""
+    clean_prompt = sanitize_visual_style_text(prompt) if is_stylized else ""
+    clean_label = sanitize_visual_style_text(label) or ("Custom Style" if preset == "custom" else str(label or ""))
     return {
         "preset": preset,
-        "label": label,
+        "label": clean_label,
         "prompt": clean_prompt,
         "is_stylized": bool(is_stylized),
         "triggered_by_style_ref": bool(triggered_by_style_ref),
@@ -323,7 +334,7 @@ def normalize_visual_style_input(raw_style: Any) -> Optional[Dict[str, Any]]:
         return None
 
     if isinstance(raw_style, str):
-        cleaned = _clean_whitespace(raw_style)
+        cleaned = sanitize_visual_style_text(raw_style)
         if not cleaned:
             return None
         low = cleaned.lower()
@@ -354,19 +365,19 @@ def normalize_visual_style_input(raw_style: Any) -> Optional[Dict[str, Any]]:
         )
 
     if isinstance(raw_style, Mapping):
-        raw_preset = _clean_whitespace(
+        raw_preset = sanitize_visual_style_text(
             raw_style.get("preset")
             or raw_style.get("visual_style_preset")
             or raw_style.get("id")
             or ""
         ).lower()
-        raw_prompt = _clean_whitespace(
+        raw_prompt = sanitize_visual_style_text(
             raw_style.get("prompt")
             or raw_style.get("visual_style_prompt")
             or raw_style.get("text")
             or ""
         )
-        raw_label = _clean_whitespace(raw_style.get("label") or "")
+        raw_label = sanitize_visual_style_text(raw_style.get("label") or "")
         explicit_photo = _parse_bool(raw_style.get("explicit_photorealistic"))
         triggered_by_ref = _parse_bool(raw_style.get("triggered_by_style_ref"))
 
@@ -890,21 +901,26 @@ def resolve_effective_visual_retention(
     is_manual = mode != "auto"
     locked_marker = mode if is_manual else auto_marker
     is_stylized = bool(isinstance(visual_style, Mapping) and visual_style.get("is_stylized"))
+    stored_prov = str(prov_info.get("stored_provenance") or prov_info.get("provenance") or "raw_photo").strip().lower()
+    prov_override = prov_info.get("provenance_override")
+    underlying_is_raw = stored_prov != "stylized"
 
     high_conflict_advisory: Optional[str] = None
     advisory_message: str = ""
-    if is_manual and locked_marker == "fully_preserved" and not is_pinned_keyframe:
+    if not is_pinned_keyframe:
         if kind == "style":
-            high_conflict_advisory = "STYLE_REF_FULLY_PRESERVED"
-            advisory_message = (
-                "Style reference pinned to fully_preserved: MiniMax-H3 may copy the style image's "
-                "literal cast, objects, and layout instead of transferring only its visual treatment."
-            )
-        elif is_stylized and prov_info.get("provenance") != "stylized":
+            if is_manual and locked_marker == "fully_preserved":
+                high_conflict_advisory = "STYLE_REF_FULLY_PRESERVED"
+                advisory_message = (
+                    "Style reference pinned to fully_preserved: MiniMax-H3 may copy the style image's "
+                    "literal cast, objects, and layout instead of transferring only its visual treatment."
+                )
+        elif is_stylized and underlying_is_raw and (locked_marker == "fully_preserved" or prov_override == "stylized"):
             high_conflict_advisory = "RAW_PHOTO_FULLY_PRESERVED_STYLIZED"
             advisory_message = (
-                "Raw photo pinned to fully_preserved under active stylization: H3-VisualVAE "
-                "photographic pixel latents may pull live-action skin and lighting into the stylized render."
+                "Raw photo pinned to fully_preserved or Keep as-is under active stylization: "
+                "H3-VisualVAE photographic pixel latents (especially studio/ortho portraits on white backdrops) "
+                "may pull live-action skin, lighting, and white studio backgrounds into the stylized render."
             )
 
     return {
@@ -916,6 +932,8 @@ def resolve_effective_visual_retention(
         "short_label": VISUAL_RETENTION_SHORT_LABELS.get(locked_marker, locked_marker),
         "auto_short_label": VISUAL_RETENTION_SHORT_LABELS.get(auto_marker, auto_marker),
         "provenance": str(prov_info.get("provenance") or "photorealistic"),
+        "stored_provenance": stored_prov,
+        "provenance_override": prov_override,
         "already_in_target_style": bool(prov_info.get("already_in_target_style")),
         "high_conflict_advisory": high_conflict_advisory,
         "advisory_message": advisory_message,
@@ -1046,6 +1064,7 @@ def resolve_effective_clip_provenance(
     if kind == "style":
         return {
             "provenance": "style",
+            "stored_provenance": "style",
             "already_in_target_style": False,
             "style_label": "",
             "provenance_override": None,
@@ -1062,6 +1081,7 @@ def resolve_effective_clip_provenance(
     if not is_stylized:
         return {
             "provenance": "photorealistic",
+            "stored_provenance": stored_prov,
             "already_in_target_style": False,
             "style_label": style_label,
             "provenance_override": None,
@@ -1072,6 +1092,7 @@ def resolve_effective_clip_provenance(
     if raw_override in ("stylized", "already_stylized", "keep_as_is"):
         return {
             "provenance": "stylized",
+            "stored_provenance": stored_prov,
             "already_in_target_style": True,
             "style_label": style_label,
             "provenance_override": "stylized",
@@ -1080,6 +1101,7 @@ def resolve_effective_clip_provenance(
     if raw_override in ("raw_photo", "restyle", "raw"):
         return {
             "provenance": "raw_photo",
+            "stored_provenance": stored_prov,
             "already_in_target_style": False,
             "style_label": style_label,
             "provenance_override": "raw_photo",
@@ -1091,6 +1113,7 @@ def resolve_effective_clip_provenance(
         ov = "stylized" if keep_bool else "raw_photo"
         return {
             "provenance": ov,
+            "stored_provenance": stored_prov,
             "already_in_target_style": keep_bool,
             "style_label": style_label,
             "provenance_override": ov,
@@ -1101,6 +1124,7 @@ def resolve_effective_clip_provenance(
     if matched:
         return {
             "provenance": "stylized",
+            "stored_provenance": stored_prov,
             "already_in_target_style": True,
             "style_label": style_label,
             "provenance_override": None,
@@ -1109,6 +1133,7 @@ def resolve_effective_clip_provenance(
 
     return {
         "provenance": "raw_photo",
+        "stored_provenance": stored_prov,
         "already_in_target_style": False,
         "style_label": style_label,
         "provenance_override": None,
