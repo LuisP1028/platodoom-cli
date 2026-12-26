@@ -1578,6 +1578,7 @@ class WebApiService:
             CLIP_NUM_FRAMES,
             KNIGHTCORE_CHANNEL_ID,
             clip_duration_for_frames,
+            compute_visual_slot_layout,
             get_channel_kind,
             resolve_aspect_ratio_dimensions,
             resolve_effective_render_profile_for_style,
@@ -1686,8 +1687,7 @@ class WebApiService:
                     voice_refs.append(vd)
 
         # Enforce FS-030 per-ref visual retention rules & lock style refs to attribute_transfer
-        style_slots: List[int] = []
-        for idx, vref in enumerate(visual_refs):
+        for vref in visual_refs:
             obj_p = str(vref.get("object_path") or "").strip()
             is_style_ref = (
                 str(vref.get("kind") or "").strip().lower() == "style"
@@ -1707,7 +1707,6 @@ class WebApiService:
                     )
                 vref["retention_mode"] = "attribute_transfer"
                 vref.pop("retention_override", None)
-                style_slots.append(idx + 1)
             elif raw_ret is not None and str(raw_ret).strip() != "":
                 try:
                     norm_ret = normalize_visual_retention_mode(raw_ret, allow_auto=True)
@@ -1723,8 +1722,24 @@ class WebApiService:
 
         try:
             validate_clip_reference_caps(visual_refs, voice_refs)
+            num_frames = validate_clip_num_frames(
+                payload.get("num_frames"),
+                allowed_frames=CANONICAL_CLIP_NUM_FRAMES,
+                default=CLIP_NUM_FRAMES,
+                allow_default_if_none=True,
+            )
+            visual_refs = validate_clip_frame_roles(
+                visual_refs,
+                visible_duration_sec=clip_duration_for_frames(num_frames),
+                num_frames=num_frames,
+                chain_from_previous=False,
+                clip_index=1,
+            )
         except FilmsValidationError as exc:
             raise WebApiValidationError(exc.code, exc.message, status_code=exc.status_code, details=exc.details) from exc
+
+        layout = compute_visual_slot_layout(visual_refs)
+        style_slots: List[int] = list(layout["style_subject_slots"])
 
         # Resolve Visual Style (FS-028) & 3-Way Render Profile with deterministic stylized Realism lock-out
         try:
@@ -1770,29 +1785,6 @@ class WebApiService:
             aspect_info = resolve_aspect_ratio_dimensions(raw_aspect, render_profile=resolved_rp, strict=True)
         except FilmsValidationError as exc:
             raise WebApiValidationError(exc.code, exc.message, status_code=exc.status_code, details=exc.details) from exc
-
-        # Validate strict canonical num_frames (124 / 243 / 362; > 362 -> CLIP_DURATION_EXCEEDS_TRAINED_LIMIT)
-        try:
-            num_frames = validate_clip_num_frames(
-                payload.get("num_frames"),
-                allowed_frames=CANONICAL_CLIP_NUM_FRAMES,
-                default=CLIP_NUM_FRAMES,
-                allow_default_if_none=True,
-            )
-            visual_refs = validate_clip_frame_roles(
-                visual_refs,
-                visible_duration_sec=clip_duration_for_frames(num_frames),
-                num_frames=num_frames,
-                chain_from_previous=False,
-                clip_index=1,
-            )
-        except FilmsValidationError as exc:
-            raise WebApiValidationError(
-                exc.code,
-                exc.message,
-                status_code=exc.status_code,
-                details=exc.details,
-            ) from exc
 
         # Validate Dialogue Mode (FS-031) with unconditional voice-ref auto-lock ON
         raw_dialogue = payload.get("dialogue_mode")

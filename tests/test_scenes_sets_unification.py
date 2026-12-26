@@ -125,7 +125,7 @@ def test_shared_scene_compiles_validates_and_passes_gcs_head_check() -> None:
                     "summary:\n"
                     "Wide handheld shot of <Subject 1>.\n\n"
                     "retention_analysis:\n"
-                    "<Subject 1>: fully_preserved - Preserve the storefront architecture and lighting.\n\n"
+                    "<Subject 1>: partially_preserved - Preserve the storefront architecture and lighting.\n\n"
                     "detailed_description:\n"
                     "[Shot 1] Wide handheld camera tracks across <Subject 1> as headlights pass.\n\n"
                     "overall_soundscape:\n"
