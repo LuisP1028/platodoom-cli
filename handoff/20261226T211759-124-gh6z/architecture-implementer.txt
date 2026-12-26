@@ -1,5 +1,0 @@
-notebooks/MiniMax_H3_Episode_Engine.ipynb
-notebooks/MiniMax_H3_Prompt_Lab_Turbo8.ipynb
-notebooks/MiniMax_H3_Episode_Batch.ipynb
-tests/test_fs036_long_clips_keyframes_chaining.py
-tests/test_fs038_part2_colab_graphs.py
