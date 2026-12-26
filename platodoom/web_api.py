@@ -7,9 +7,13 @@ Architectural & Operational Invariants:
     runs its own independent `ThreadingHTTPServer` and converges solely via `{GCS Single Source of Truth}`
     (`gs://<bucket>/`) and shared domain modules (`gcs_storage`, `channels`, `person_ortho`,
     `character_swap`, `batch_queue`, `gemini_compiler`).
-  - Strict CORS allowlist (`https://<owner>.github.io`, `PLATODOOM_WEB_API_CORS_ORIGINS`, plus
-    `http://localhost:*` / `http://127.0.0.1:*` local dev origins); rejects disallowed cross-origin
-    preflights and requests fail-fast (`HTTP 403`).
+  - Strict credentialed HTTPS CORS allowlist (`https://world.platodoom.com`, `https://*.github.io`,
+    `PLATODOOM_WEB_API_CORS_ORIGINS`, plus `http://localhost:*` / `http://127.0.0.1:*` local dev origins);
+    rejects non-localhost HTTP, wildcard `*`, and disallowed cross-origin preflights/requests fail-fast
+    (`HTTP 403`) with zero `Access-Control-Allow-Origin` / `Access-Control-Allow-Credentials` headers.
+  - Strict loopback-only binding (`127.0.0.1`, `::1`, or `localhost`) behind Cloudflare Tunnel paired with
+    authoritative `CF-Connecting-IP` extraction (loopback peer only; never trusting `X-Forwarded-For`)
+    and IPv6 `/64` rate-limit key normalization.
   - Pure-stdlib streaming `multipart/form-data` & binary upload parser (`<= 1 MiB` chunk buffer,
     `<= 16 MiB` steady-state RAM, `0o600` isolated temp files, guaranteed `try/finally` + `atexit` cleanup).
   - Bounded `WebOrthoPreviewStore` (`TTL = 1200s`, `max_items = 64`) so abandoned browser tabs never
@@ -28,6 +32,7 @@ from concurrent.futures import ThreadPoolExecutor
 import copy
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
 import json
 import logging
 import os
@@ -82,6 +87,14 @@ logger = logging.getLogger("platodoom.web_api")
 
 DEFAULT_WEB_API_HOST: str = "127.0.0.1"
 DEFAULT_WEB_API_PORT: int = 8787
+DEFAULT_PRODUCTION_WEB_ORIGIN: str = "https://world.platodoom.com"
+DEFAULT_API_PUBLIC_HOSTNAME: str = "api.platodoom.com"
+DEFAULT_ALLOWED_CORS_ORIGINS: Tuple[str, ...] = (
+    DEFAULT_PRODUCTION_WEB_ORIGIN,
+    "https://*.github.io",
+)
+ALLOWED_CORS_METHODS: str = "GET, POST, PATCH, DELETE, OPTIONS"
+ALLOWED_CORS_HEADERS: str = "Content-Type, Accept, X-Upload-Filename, X-Requested-With, X-Platodoom-Request"
 MAX_ORTHO_IMAGE_UPLOAD_BYTES: int = 25 * 1024 * 1024  # 25 MiB
 MAX_VIDEO_UPLOAD_FILE_BYTES: int = 250 * 1024 * 1024  # 250 MiB
 MULTIPART_OVERHEAD_ALLOWANCE_BYTES: int = 2 * 1024 * 1024  # 2 MiB
@@ -97,7 +110,8 @@ DEFAULT_ORTHO_PREVIEW_MAX_ITEMS: int = 64
 
 _GITHUB_PAGES_ORIGIN_RE = re.compile(r"^https://[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?\.github\.io$")
 _LOCAL_DEV_ORIGIN_RE = re.compile(r"^https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$")
-_EXPLICIT_ORIGIN_RE = re.compile(r"^https?://[a-z0-9.-]+(?::\d{1,5})?$")
+_LOCAL_DEV_ORIGIN_RULE_RE = re.compile(r"^https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::(?:\*|\d{1,5}))?$")
+_EXPLICIT_ORIGIN_RE = re.compile(r"^https://[a-z0-9.-]+(?::\d{1,5})?$")
 _PREVIEW_ID_RE = re.compile(r"^ortho_[a-f0-9]{16,40}$")
 _SECRET_REDACT_RE = re.compile(r"(AIza[0-9A-Za-z_-]{20,}|ya29\.[0-9A-Za-z._-]+)")
 
@@ -173,18 +187,140 @@ class WebApiValidationError(WebApiError):
 
 
 # ---------------------------------------------------------------------------
-# Configuration & Strict HTTPS CORS Origin Validation
+# Authoritative Client IP Extraction, Loopback Guard & Strict HTTPS CORS
 # ---------------------------------------------------------------------------
+def _parse_canonical_ip(
+    raw_ip: Optional[str],
+) -> Optional[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    """
+    Parses a single raw IPv4 or IPv6 address into a canonical `ipaddress` object,
+    unwrapping IPv4-mapped IPv6 (`::ffff:a.b.c.d`) to `IPv4Address`.
+    Rejects comma-chained values, CIDR suffixes, zone IDs, brackets, or internal whitespace.
+    """
+    if raw_ip is None:
+        return None
+    text = str(raw_ip).strip()
+    if not text:
+        return None
+    if any(ch in text for ch in (",", "/", "%", "[", "]")) or any(ch.isspace() for ch in text):
+        return None
+    try:
+        addr = ipaddress.ip_address(text)
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped
+    return addr
+
+
+def is_loopback_host(host: Optional[str]) -> bool:
+    """
+    Returns True iff `host` is a strict loopback bind/peer target (`localhost`, `127.0.0.0/8`,
+    `::1`, `[::1]`, or IPv4-mapped `::ffff:127.x.x.x`). Rejects `0.0.0.0`, `::`, LAN/WAN IPs,
+    empty strings, and non-localhost hostnames.
+    """
+    s = str(host or "").strip().lower()
+    if not s:
+        return False
+    if s == "localhost":
+        return True
+    if s.startswith("[") and s.endswith("]") and len(s) > 2:
+        s = s[1:-1]
+    addr = _parse_canonical_ip(s)
+    return bool(addr is not None and addr.is_loopback)
+
+
+def _extract_single_header(
+    headers: Optional[Mapping[str, Any]],
+    header_name: str,
+) -> Optional[str]:
+    """
+    Case-insensitively extracts `header_name` from `http.client.HTTPMessage` or any Python
+    `Mapping`. Returns the stripped value strictly when exactly 1 occurrence exists and is
+    non-empty; returns `None` if absent, empty, or duplicated (blocks duplicate-header smuggling).
+    """
+    if headers is None:
+        return None
+    target = str(header_name or "").strip().lower()
+    if not target:
+        return None
+
+    get_all = getattr(headers, "get_all", None)
+    raw_matches: List[str] = []
+    if callable(get_all):
+        for v in get_all(header_name) or ():
+            raw_matches.append(str(v))
+    elif isinstance(headers, Mapping):
+        for k, v in headers.items():
+            if str(k).strip().lower() == target:
+                if isinstance(v, (list, tuple)):
+                    for item in v:
+                        raw_matches.append(str(item))
+                else:
+                    raw_matches.append(str(v))
+    else:
+        return None
+
+    if len(raw_matches) != 1:
+        return None
+    cleaned = raw_matches[0].strip()
+    return cleaned if cleaned else None
+
+
+def extract_client_ip(
+    remote_addr: Optional[str],
+    headers: Optional[Mapping[str, Any]] = None,
+) -> str:
+    """
+    Resolves the authoritative client IP behind Cloudflare Tunnel.
+    Trusts a single valid `CF-Connecting-IP` header STRICTLY when the direct peer socket
+    is loopback (`127.0.0.1`, `::1`, or `::ffff:127.0.0.1`). NEVER reads `X-Forwarded-For`.
+    """
+    peer = _parse_canonical_ip(remote_addr)
+    if peer is None:
+        raise ValueError(f"Invalid peer IP address: {remote_addr!r}")
+    if peer.is_loopback and headers is not None:
+        raw_cf = _extract_single_header(headers, "CF-Connecting-IP")
+        if raw_cf is not None:
+            cf_ip = _parse_canonical_ip(raw_cf)
+            if cf_ip is not None:
+                return str(cf_ip)
+    return str(peer)
+
+
+def normalize_ip_key(ip_str: str) -> str:
+    """
+    Normalizes an IP address into a deterministic rate-limit bucket key:
+      - IPv4 (including unwrapped `::ffff:a.b.c.d`): canonical dotted-quad (`a.b.c.d`)
+      - IPv6: canonical RFC 5952 `/64` prefix (`2001:db8:abcd:12::/64`)
+    """
+    addr = _parse_canonical_ip(ip_str)
+    if addr is None:
+        raise ValueError(f"Invalid IP address for key normalization: {ip_str!r}")
+    if isinstance(addr, ipaddress.IPv4Address):
+        return str(addr)
+    return str(ipaddress.IPv6Network((addr, 64), strict=False))
+
+
+def resolve_client_ip_key(
+    remote_addr: Optional[str],
+    headers: Optional[Mapping[str, Any]] = None,
+) -> str:
+    """Composes authoritative `CF-Connecting-IP` extraction with IPv6 `/64` normalization."""
+    return normalize_ip_key(extract_client_ip(remote_addr, headers))
+
+
 def _normalize_origin_token(raw_origin: str) -> str:
     cleaned = str(raw_origin or "").strip().rstrip("/")
-    if not cleaned:
+    if not cleaned or any(ch.isspace() for ch in cleaned):
         return ""
     parsed = urllib.parse.urlsplit(cleaned)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.netloc:
         return ""
     if parsed.path or parsed.query or parsed.fragment or "@" in parsed.netloc:
         return ""
-    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+    return f"{scheme}://{parsed.netloc.lower()}"
 
 
 def resolve_web_api_config(
@@ -197,9 +333,16 @@ def resolve_web_api_config(
     """
     Resolves runtime configuration for the SSH Server Mac public Web API from explicit
     overrides, environment variables, and `~/.platodoom/config.json`.
+    Enforces strict loopback-only binding and strict HTTPS CORS rules fail-fast.
     """
     eff_env: Dict[str, str] = dict(env) if env is not None else dict(os.environ)
     resolved_host = str(host or eff_env.get("PLATODOOM_WEB_API_HOST") or DEFAULT_WEB_API_HOST).strip() or DEFAULT_WEB_API_HOST
+    if not is_loopback_host(resolved_host):
+        raise WebApiValidationError(
+            "NON_LOOPBACK_BIND_HOST",
+            f"Web API must bind strictly to a loopback host (127.0.0.1, ::1, or localhost) behind Cloudflare Tunnel; got '{resolved_host}'.",
+            status_code=400,
+        )
 
     if port is not None:
         resolved_port = int(port)
@@ -220,18 +363,51 @@ def resolve_web_api_config(
         raw_origins = list(allowed_origins)
     else:
         csv_origins = str(eff_env.get("PLATODOOM_WEB_API_CORS_ORIGINS") or "").strip()
-        raw_origins = [tok.strip() for tok in csv_origins.split(",") if tok.strip()] if csv_origins else ["https://*.github.io"]
+        if csv_origins:
+            raw_origins = [tok.strip() for tok in csv_origins.split(",") if tok.strip()]
+        else:
+            pub_origin = str(eff_env.get("PLATODOOM_PUBLIC_WEB_ORIGIN") or "").strip() or DEFAULT_PRODUCTION_WEB_ORIGIN
+            raw_origins = [pub_origin, "https://*.github.io"]
 
     for item in raw_origins:
         tok = str(item or "").strip().rstrip("/")
         if not tok:
             continue
-        if tok.lower() == "https://*.github.io":
+        tok_lower = tok.lower()
+        if tok_lower == "*":
+            raise WebApiValidationError(
+                "INVALID_CORS_ORIGIN",
+                "Wildcard '*' CORS origin is forbidden when credentialed CORS is enabled.",
+                status_code=400,
+            )
+        if tok_lower == "https://*.github.io":
             if "https://*.github.io" not in origins_out:
                 origins_out.append("https://*.github.io")
             continue
+        if _LOCAL_DEV_ORIGIN_RULE_RE.fullmatch(tok_lower):
+            if tok_lower not in origins_out:
+                origins_out.append(tok_lower)
+            continue
         norm = _normalize_origin_token(tok)
-        if norm and norm not in origins_out:
+        if not norm:
+            raise WebApiValidationError(
+                "INVALID_CORS_ORIGIN",
+                f"Invalid CORS origin rule '{tok}'. Expected an explicit https:// origin or https://*.github.io.",
+                status_code=400,
+            )
+        if norm.startswith("http://"):
+            raise WebApiValidationError(
+                "INSECURE_CORS_ORIGIN",
+                f"Non-localhost HTTP CORS origin '{tok}' is forbidden; use https://.",
+                status_code=400,
+            )
+        if not _EXPLICIT_ORIGIN_RE.fullmatch(norm):
+            raise WebApiValidationError(
+                "INVALID_CORS_ORIGIN",
+                f"Invalid HTTPS CORS origin rule '{tok}'.",
+                status_code=400,
+            )
+        if norm not in origins_out:
             origins_out.append(norm)
 
     return {
@@ -254,11 +430,12 @@ def resolve_web_api_config(
 
 def is_origin_allowed(
     origin: Optional[str],
-    allowed_origins: Sequence[str] = ("https://*.github.io",),
+    allowed_origins: Sequence[str] = DEFAULT_ALLOWED_CORS_ORIGINS,
 ) -> bool:
     """
-    Strictly validates a browser `Origin` header against configured HTTPS GitHub Pages origin(s)
-    (`https://*.github.io` or explicit configured origin) plus localhost development origins.
+    Strictly validates a browser `Origin` header against configured HTTPS production origin(s)
+    (`https://world.platodoom.com`, `https://*.github.io`, or explicit configured `https://` origins)
+    plus loopback development origins. Never permits `*` or non-localhost `http://` origins.
     """
     if origin is None:
         return False
@@ -271,7 +448,7 @@ def is_origin_allowed(
 
     for rule in allowed_origins or ():
         clean_rule = str(rule or "").strip().rstrip("/").lower()
-        if not clean_rule:
+        if not clean_rule or clean_rule == "*":
             continue
         if clean_rule == "https://*.github.io":
             if _GITHUB_PAGES_ORIGIN_RE.fullmatch(norm):
@@ -1134,6 +1311,8 @@ class WebApiService:
         gemini_configured = bool(key) or (self._genai_client_fn is not None) or (self._ortho_generator_fn is not None)
         ffprobe_available = bool(shutil.which("ffprobe"))
         ready = bool(gcs_configured and gcs_reachable and gemini_configured)
+        auth_enabled = bool(getattr(self, "auth_store", None))
+        google_auth_enabled = bool(auth_enabled and str(self._runtime_cfg.get("google_client_id") or "").strip())
 
         return {
             "ok": True,
@@ -1144,6 +1323,8 @@ class WebApiService:
             "gcs_reachable": gcs_reachable,
             "gemini_configured": gemini_configured,
             "ffprobe_available": ffprobe_available,
+            "auth_enabled": auth_enabled,
+            "google_auth_enabled": google_auth_enabled,
             "max_swap_video_sec": self.max_video_duration_sec,
             "max_image_upload_bytes": self.max_image_bytes,
             "max_video_upload_bytes": self.max_video_bytes,
@@ -2464,9 +2645,16 @@ class WebApiHTTPServer(ThreadingHTTPServer):
         server_address: Tuple[str, int],
         service: WebApiService,
         *,
-        allowed_origins: Sequence[str] = ("https://*.github.io",),
+        allowed_origins: Sequence[str] = DEFAULT_ALLOWED_CORS_ORIGINS,
         quiet: bool = False,
     ) -> None:
+        bind_host = str(server_address[0] if server_address else "").strip()
+        if not is_loopback_host(bind_host):
+            raise WebApiValidationError(
+                "NON_LOOPBACK_BIND_HOST",
+                f"Web API must bind strictly to a loopback host (127.0.0.1, ::1, or localhost) behind Cloudflare Tunnel; got '{bind_host}'.",
+                status_code=400,
+            )
         self.service: WebApiService = service
         self.allowed_origins: Tuple[str, ...] = tuple(allowed_origins)
         self.quiet: bool = bool(quiet)
@@ -2503,6 +2691,13 @@ class WebApiHTTPHandler(BaseHTTPRequestHandler):
         stripped = raw.strip()
         return stripped if stripped else ""
 
+    def _get_client_ip(self) -> str:
+        peer = self.client_address[0] if getattr(self, "client_address", None) else DEFAULT_WEB_API_HOST
+        return extract_client_ip(peer, self.headers)
+
+    def _get_client_ip_key(self) -> str:
+        return normalize_ip_key(self._get_client_ip())
+
     def _verify_cors_origin(self) -> Optional[str]:
         """
         Returns normalized `Origin` if allowed, `None` if no `Origin` header was sent,
@@ -2511,7 +2706,7 @@ class WebApiHTTPHandler(BaseHTTPRequestHandler):
         origin = self._origin_header()
         if origin is None:
             return None
-        allowed_list = getattr(self.server, "allowed_origins", ("https://*.github.io",))
+        allowed_list = getattr(self.server, "allowed_origins", DEFAULT_ALLOWED_CORS_ORIGINS)
         if not is_origin_allowed(origin, allowed_list):
             raise WebApiValidationError(
                 "ORIGIN_NOT_ALLOWED",
@@ -2524,13 +2719,11 @@ class WebApiHTTPHandler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
         self.send_header("Vary", "Origin")
-        if validated_origin:
+        if validated_origin and validated_origin != "*":
             self.send_header("Access-Control-Allow-Origin", validated_origin)
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header(
-                "Access-Control-Allow-Headers",
-                "Content-Type, Accept, X-Upload-Filename, X-Requested-With",
-            )
+            self.send_header("Access-Control-Allow-Credentials", "true")
+            self.send_header("Access-Control-Allow-Methods", ALLOWED_CORS_METHODS)
+            self.send_header("Access-Control-Allow-Headers", ALLOWED_CORS_HEADERS)
             self.send_header("Access-Control-Max-Age", "3600")
 
     def _send_json(
@@ -2808,9 +3001,14 @@ def create_web_api_server(
 def build_web_api_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="platodoom web-api",
-        description="Standalone SSH Server Mac HTTP Backend API for the Public PLATODOOM TikTok-Style Website.",
+        description="Standalone SSH Server Mac HTTP Backend API for PLATODOOM WORLD (loopback-only behind Cloudflare Tunnel).",
     )
-    parser.add_argument("--host", type=str, default=None, help=f"Bind address (default: {DEFAULT_WEB_API_HOST})")
+    parser.add_argument(
+        "--host",
+        type=str,
+        default=None,
+        help=f"Loopback bind address only (127.0.0.1, ::1, or localhost; default: {DEFAULT_WEB_API_HOST})",
+    )
     parser.add_argument("--port", type=int, default=None, help=f"Bind TCP port (default: {DEFAULT_WEB_API_PORT})")
     parser.add_argument("--bucket", type=str, default=None, help="Override GCS bucket name")
     parser.add_argument(
@@ -2818,7 +3016,10 @@ def build_web_api_arg_parser() -> argparse.ArgumentParser:
         dest="cors_origins",
         action="append",
         default=None,
-        help="Allowed HTTPS CORS origin (repeatable; defaults to https://*.github.io + localhost)",
+        help=(
+            "Allowed HTTPS CORS origin for PLATODOOM WORLD "
+            f"(repeatable; defaults to {DEFAULT_PRODUCTION_WEB_ORIGIN}, https://*.github.io, plus localhost dev)"
+        ),
     )
     parser.add_argument(
         "--init-bucket",

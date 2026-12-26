@@ -31,16 +31,20 @@ export function resolvePublicConfig() {
       : {};
 
   const params =
-    typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : new URLSearchParams();
+    typeof window !== 'undefined' && window.location
+      ? new URLSearchParams(window.location.search || '')
+      : new URLSearchParams();
 
   const metaBucket = readMeta('platodoom-gcs-bucket');
   const metaHost = readMeta('platodoom-gcs-host');
   const metaApi = readMeta('platodoom-api-base');
+  const metaGoogleClientId = readMeta('platodoom-google-client-id');
 
   const queryBucket = String(params.get('bucket') || '').trim();
   const queryHost = String(params.get('gcsHost') || '').trim();
   const queryApi = String(params.get('api') || '').trim();
   const queryCatalogUrl = String(params.get('catalogUrl') || '').trim();
+  const queryGoogleClientId = String(params.get('googleClientId') || '').trim();
 
   const gcsBucket = queryBucket || String(winCfg.gcsBucket || '').trim() || metaBucket || DEFAULT_GCS_BUCKET;
   const gcsPublicHost = stripTrailingSlash(
@@ -48,17 +52,20 @@ export function resolvePublicConfig() {
   );
 
   let apiBaseUrl = stripTrailingSlash(queryApi || String(winCfg.apiBaseUrl || '').trim() || metaApi || '');
-  if (!apiBaseUrl && typeof window !== 'undefined' && isLocalhostHost(window.location.hostname)) {
+  if (!apiBaseUrl && typeof window !== 'undefined' && isLocalhostHost(window.location?.hostname)) {
     apiBaseUrl = DEFAULT_DEV_API_BASE;
   }
 
   const catalogUrl = queryCatalogUrl || String(winCfg.catalogUrl || '').trim() || '';
+  const googleClientId =
+    queryGoogleClientId || String(winCfg.googleClientId || '').trim() || metaGoogleClientId || '';
 
   return {
     gcsBucket,
     gcsPublicHost,
     apiBaseUrl,
     catalogUrl,
+    googleClientId,
     explicitBucket: Boolean(queryBucket || winCfg.gcsBucket),
     maxImageBytes: 25 * 1024 * 1024,
     maxVideoBytes: 250 * 1024 * 1024,

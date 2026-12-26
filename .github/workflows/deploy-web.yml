@@ -1,4 +1,4 @@
-name: Deploy PLATODOOM Public Web App (GitHub Pages)
+name: Deploy PLATODOOM WORLD Public Web App (GitHub Pages)
 
 on:
   push:
@@ -15,6 +15,10 @@ on:
         type: string
       api_base_url:
         description: 'Optional public Cloudflare Tunnel HTTPS API base URL (non-secret)'
+        required: false
+        type: string
+      google_client_id:
+        description: 'Optional public Google OAuth Web Client ID (non-secret; never pass GOCSPX client secret)'
         required: false
         type: string
 
@@ -41,9 +45,10 @@ jobs:
         env:
           PUBLIC_GCS_BUCKET: ${{ inputs.gcs_bucket || vars.PLATODOOM_GCS_BUCKET || '' }}
           PUBLIC_API_BASE_URL: ${{ inputs.api_base_url || vars.PLATODOOM_WEB_API_URL || '' }}
+          PUBLIC_GOOGLE_CLIENT_ID: ${{ inputs.google_client_id || vars.PLATODOOM_GOOGLE_CLIENT_ID || '' }}
         run: |
           python3 - <<'PY'
-          import html, os, re
+          import html, os, re, sys
           from pathlib import Path
 
           index_path = Path("web/index.html")
@@ -51,22 +56,37 @@ jobs:
 
           bucket = os.environ.get("PUBLIC_GCS_BUCKET", "").strip()
           api_url = os.environ.get("PUBLIC_API_BASE_URL", "").strip().rstrip("/")
+          google_client_id = os.environ.get("PUBLIC_GOOGLE_CLIENT_ID", "").strip()
+
+          def inject_meta(doc: str, meta_name: str, value: str) -> str:
+              pattern = rf'(<meta\s+name="{re.escape(meta_name)}"\s+content=")[^"]*(")'
+              escaped = html.escape(value, quote=True)
+              updated, count = re.subn(
+                  pattern,
+                  lambda m: f"{m.group(1)}{escaped}{m.group(2)}",
+                  doc,
+              )
+              if count != 1:
+                  print(
+                      f"FATAL: Expected exactly 1 <meta name=\"{meta_name}\"> placeholder in {index_path}; found {count}.",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              return updated
 
           if bucket:
-              content = re.sub(
-                  r'(<meta\s+name="platodoom-gcs-bucket"\s+content=")[^"]*(")',
-                  lambda m: f'{m.group(1)}{html.escape(bucket, quote=True)}{m.group(2)}',
-                  content,
-              )
+              content = inject_meta(content, "platodoom-gcs-bucket", bucket)
           if api_url:
-              content = re.sub(
-                  r'(<meta\s+name="platodoom-api-base"\s+content=")[^"]*(")',
-                  lambda m: f'{m.group(1)}{html.escape(api_url, quote=True)}{m.group(2)}',
-                  content,
-              )
+              content = inject_meta(content, "platodoom-api-base", api_url)
+          if google_client_id:
+              content = inject_meta(content, "platodoom-google-client-id", google_client_id)
 
           index_path.write_text(content, encoding="utf-8")
-          print(f"Configured public endpoints: bucket={bucket or '(default)'}, api={api_url or '(default)'}")
+          print(
+              f"Configured public endpoints: bucket={bucket or '(default)'}, "
+              f"api={api_url or '(default)'}, "
+              f"google_client_id={'(set)' if google_client_id else '(unset)'}"
+          )
           PY
 
       - name: Verify zero secrets in static web/ bundle
@@ -80,6 +100,7 @@ jobs:
               ("Private Key PEM", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
               ("GCP Service Account JSON", re.compile(r'"type"\s*:\s*"service_account"')),
               ("Bearer Secret Token", re.compile(r"Bearer\s+[A-Za-z0-9._\-]{24,}")),
+              ("Google OAuth Client Secret", re.compile(r"GOCSPX-[0-9A-Za-z\-_]{16,}")),
           ]
           violations = []
           for p in Path("web").rglob("*"):

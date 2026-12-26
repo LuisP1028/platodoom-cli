@@ -51,10 +51,14 @@ export function createApiClient(config) {
 
     try {
       const fetchOpts = {
-        method,
+        method: String(method || 'GET').toUpperCase(),
         mode: 'cors',
+        credentials: 'include',
         cache: 'no-store',
-        headers: { ...headers },
+        headers: {
+          'X-Platodoom-Request': '1',
+          ...headers,
+        },
         signal: controller.signal,
       };
       if (body instanceof FormData) {
