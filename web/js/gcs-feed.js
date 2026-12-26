@@ -73,6 +73,8 @@ export function normalizeCatalogEntry(raw, config) {
     duration_sec: Number(raw.duration_sec || 0) || null,
     fps: Number(raw.fps || 0) || null,
     creator: String(raw.creator ?? '').trim(),
+    creator_user_id: String(raw.creator_user_id ?? '').trim(),
+    creator_handle: String(raw.creator_handle ?? '').trim().replace(/^@+/, '').toLowerCase(),
     title: String(raw.title ?? '').trim(),
     description: String(raw.description ?? '').trim(),
     tags,
@@ -239,4 +241,32 @@ export function buildChannelDirectory(catalog, backendChannels = [], config = {}
   });
 
   return list;
+}
+
+/**
+ * Filters normalized catalog entries strictly by verified creator attribution
+ * (`creator_user_id` or canonical lowercase `creator_handle`).
+ * NEVER matches unverified free-text `entry.creator` strings.
+ * Returns a fresh array sorted newest-first (`created_at` DESC, `video_id` ASC).
+ */
+export function filterEntriesByCreator(entries, { userId = '', handle = '' } = {}) {
+  const normUid = String(userId || '').trim();
+  const normHandle = String(handle || '').trim().replace(/^@+/, '').toLowerCase();
+  if (!normUid && !normHandle) return [];
+
+  const list = Array.isArray(entries) ? entries : [];
+  const matched = list.filter((entry) => {
+    if (!entry || typeof entry !== 'object') return false;
+    const entryUid = String(entry.creator_user_id || '').trim();
+    const entryHandle = String(entry.creator_handle || '').trim().replace(/^@+/, '').toLowerCase();
+    return Boolean((normUid && entryUid === normUid) || (normHandle && entryHandle === normHandle));
+  });
+
+  matched.sort((a, b) => {
+    const cmp = String(b.created_at || '').localeCompare(String(a.created_at || ''));
+    if (cmp !== 0) return cmp;
+    return String(a.video_id || '').localeCompare(String(b.video_id || ''));
+  });
+
+  return matched;
 }

@@ -13,6 +13,19 @@
  *   - POST /api/web/submit/scene       ({ channel_id, visual_refs, voice_refs, music_ref, scenario, aspect_ratio })
  *   - POST /api/web/submit/swap        ({ character_image, source_video, target_description })
  *   - GET  /api/web/jobs/<batch_job_id>
+ *   - GET  /api/web/auth/me
+ *   - POST /api/web/auth/register
+ *   - POST /api/web/auth/login
+ *   - POST /api/web/auth/google
+ *   - POST /api/web/auth/google/complete
+ *   - POST /api/web/auth/logout
+ *   - POST /api/web/auth/logout-all
+ *   - POST /api/web/auth/link/google
+ *   - POST /api/web/auth/link/password
+ *   - PATCH /api/web/profile
+ *   - POST /api/web/profile/avatar
+ *   - GET  /api/web/profile/jobs?limit=<1..50>
+ *   - GET  /api/web/users/<handle>
  */
 
 export class ApiClientError extends Error {
@@ -42,6 +55,18 @@ export function createApiClient(config) {
       });
     }
     return `${base}${p.startsWith('/') ? p : `/${p}`}`;
+  }
+
+  function resolveAvatarUrl(avatarUrl) {
+    const raw = String(avatarUrl || '').trim();
+    if (!raw) return '';
+    if (/^(?:https?:\/\/|blob:)/i.test(raw)) return raw;
+    if (/^[a-z][a-z0-9+.-]*:/i.test(raw) || raw.startsWith('//')) return '';
+    if (raw.startsWith('/')) {
+      const base = getBaseUrl();
+      return base ? `${base}${raw}` : '';
+    }
+    return '';
   }
 
   async function requestJson(path, { method = 'GET', body = null, headers = {}, timeoutMs = 15000 } = {}) {
@@ -308,9 +333,146 @@ export function createApiClient(config) {
     });
   }
 
+  async function fetchMe() {
+    return requestJson('/api/web/auth/me', {
+      method: 'GET',
+      timeoutMs: 5000,
+    });
+  }
+
+  async function register({ username, password, display_name } = {}) {
+    const body = {
+      username: String(username || '').trim(),
+      password: String(password || ''),
+    };
+    const cleanDisplayName = String(display_name ?? '').trim();
+    if (cleanDisplayName) {
+      body.display_name = cleanDisplayName;
+    }
+    return requestJson('/api/web/auth/register', {
+      method: 'POST',
+      body,
+      timeoutMs: 15000,
+    });
+  }
+
+  async function login({ username, password } = {}) {
+    return requestJson('/api/web/auth/login', {
+      method: 'POST',
+      body: {
+        username: String(username || '').trim(),
+        password: String(password || ''),
+      },
+      timeoutMs: 15000,
+    });
+  }
+
+  async function loginWithGoogle(idToken) {
+    return requestJson('/api/web/auth/google', {
+      method: 'POST',
+      body: { id_token: String(idToken || '').trim() },
+      timeoutMs: 15000,
+    });
+  }
+
+  async function completeGoogleSignup({ pending_token, username, display_name } = {}) {
+    const body = {
+      pending_token: String(pending_token || '').trim(),
+      username: String(username || '').trim(),
+    };
+    const cleanDisplayName = String(display_name ?? '').trim();
+    if (cleanDisplayName) {
+      body.display_name = cleanDisplayName;
+    }
+    return requestJson('/api/web/auth/google/complete', {
+      method: 'POST',
+      body,
+      timeoutMs: 15000,
+    });
+  }
+
+  async function logout() {
+    return requestJson('/api/web/auth/logout', {
+      method: 'POST',
+      body: {},
+      timeoutMs: 8000,
+    });
+  }
+
+  async function logoutAll() {
+    return requestJson('/api/web/auth/logout-all', {
+      method: 'POST',
+      body: {},
+      timeoutMs: 10000,
+    });
+  }
+
+  async function linkGoogle(idToken) {
+    return requestJson('/api/web/auth/link/google', {
+      method: 'POST',
+      body: { id_token: String(idToken || '').trim() },
+      timeoutMs: 15000,
+    });
+  }
+
+  async function linkPassword(password) {
+    return requestJson('/api/web/auth/link/password', {
+      method: 'POST',
+      body: { password: String(password || '') },
+      timeoutMs: 15000,
+    });
+  }
+
+  async function updateProfile({ display_name, bio } = {}) {
+    const body = {};
+    if (display_name !== undefined) {
+      body.display_name = String(display_name);
+    }
+    if (bio !== undefined) {
+      body.bio = String(bio);
+    }
+    return requestJson('/api/web/profile', {
+      method: 'PATCH',
+      body,
+      timeoutMs: 10000,
+    });
+  }
+
+  async function uploadAvatar(file) {
+    const form = new FormData();
+    const safeName = String(file?.name || 'avatar.png').replace(/[\r\n]/g, '');
+    form.append('avatar', file, safeName);
+    return requestJson('/api/web/profile/avatar', {
+      method: 'POST',
+      body: form,
+      headers: {
+        'X-Upload-Filename': safeName,
+      },
+      timeoutMs: 25000,
+    });
+  }
+
+  async function fetchProfileJobs(limit = 20) {
+    const parsed = Number(limit);
+    const clamped = Number.isFinite(parsed) ? Math.max(1, Math.min(50, Math.round(parsed))) : 20;
+    return requestJson(`/api/web/profile/jobs?limit=${clamped}`, {
+      method: 'GET',
+      timeoutMs: 10000,
+    });
+  }
+
+  async function fetchPublicUser(handle) {
+    const cleanHandle = String(handle || '').trim().replace(/^@+/, '').toLowerCase();
+    return requestJson(`/api/web/users/${encodeURIComponent(cleanHandle)}`, {
+      method: 'GET',
+      timeoutMs: 5000,
+    });
+  }
+
   return {
     getBaseUrl,
     resolveUrl,
+    resolveAvatarUrl,
     checkHealth,
     fetchChannels,
     fetchLibrary,
@@ -321,5 +483,18 @@ export function createApiClient(config) {
     submitCustomScene,
     submitCharacterSwap,
     pollJobStatus,
+    fetchMe,
+    register,
+    login,
+    loginWithGoogle,
+    completeGoogleSignup,
+    logout,
+    logoutAll,
+    linkGoogle,
+    linkPassword,
+    updateProfile,
+    uploadAvatar,
+    fetchProfileJobs,
+    fetchPublicUser,
   };
 }

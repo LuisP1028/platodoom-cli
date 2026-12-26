@@ -299,6 +299,29 @@
   font-weight: 600;
 }
 
+.lcd-creator-btn {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  min-width: 0;
+  padding: 1px 5px;
+  margin-left: -4px;
+  border-radius: 4px;
+  color: var(--pd-cyan-hot);
+  text-shadow: 0 0 8px rgba(94, 224, 245, 0.45);
+  text-decoration: underline;
+  text-decoration-color: rgba(123, 216, 230, 0.45);
+  text-underline-offset: 2px;
+  transition: background-color 120ms ease, color 120ms ease, text-decoration-color 120ms ease;
+}
+
+.lcd-creator-btn:hover,
+.lcd-creator-btn:active {
+  background-color: rgba(94, 224, 245, 0.16);
+  color: #ffffff;
+  text-decoration-color: var(--pd-cyan-hot);
+}
+
 .lcd-title-line {
   margin: 4px 0 0;
   min-width: 0;
