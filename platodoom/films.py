@@ -109,7 +109,7 @@ _CONFLICT_POLICIES: Tuple[str, ...] = ("unique_suffix", "replace", "ask")
 VALID_CONFLICT_POLICIES: Tuple[str, ...] = _CONFLICT_POLICIES
 DEFAULT_CONFLICT_POLICY: str = "unique_suffix"
 
-CANONICAL_MODE_ORDER: Tuple[str, ...] = ("default", "swap")
+CANONICAL_MODE_ORDER: Tuple[str, ...] = ("default", "swap", "image")
 
 FILMS_MODES_REGISTRY: Dict[str, Dict[str, Any]] = {
     "default": {
@@ -172,6 +172,28 @@ FILMS_MODES_REGISTRY: Dict[str, Dict[str, Any]] = {
         ],
         "sam_verification_required": False,
         "primary_use_case": "Video-to-Video Character Swap channels with inline media picker, SAM 3.1 masking, and live Colab staging",
+    },
+    "image": {
+        "mode": "image",
+        "command": "/films image",
+        "cli_command": "platodoom films image",
+        "backing_notebook": "notebooks/Qwen_Image_2_1_Studio.ipynb",
+        "notebook_name": "Qwen_Image_2_1_Studio.ipynb",
+        "workflow_engine": "Live Qwen/Qwen-Image-2.1 Full BF16 Image Studio (No-Tunnel GCS Warm Worker)",
+        "sampling_profile": {
+            "label": "40-Step Full BF16 QwenImage21Pipeline (FlowMatchEulerDiscreteScheduler, CFG 1.0 OFF default, 2K Native / 1K Fast)",
+            "sampler": "FlowMatchEulerDiscreteScheduler",
+            "scheduler": "dynamic_shifting",
+            "cfg": 1.0,
+            "steps": 40,
+        },
+        "active_adapter_stack": [],
+        "required_inputs": [
+            "Prompt (required; wrap literal text in quotes)",
+            "0..10 Ordered Reference Images (<image1>..<image10> from GCS refs/ or direct RGBA upload)",
+        ],
+        "sam_verification_required": False,
+        "primary_use_case": "Live interactive Qwen/Qwen-Image-2.1 text-to-image, single/multi-image editing (up to 10 refs), and native RGBA PNG asset creation",
     },
 }
 
@@ -507,7 +529,7 @@ def list_films_modes(
     runtime_root: Optional[Path | str] = None,
     env: Optional[Mapping[str, str]] = None,
 ) -> List[Dict[str, Any]]:
-    """Returns all 5 canonical `/films` modes in deterministic order with resolved local notebook paths."""
+    """Returns all canonical `/films` modes in deterministic order with resolved local notebook paths."""
     root = _resolve_runtime_root(runtime_root=runtime_root, env=env)
     modes_out: List[Dict[str, Any]] = []
     for key in CANONICAL_MODE_ORDER:
@@ -588,7 +610,7 @@ def resolve_films_mode(
     runtime_root: Optional[Path | str] = None,
     env: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
-    """Resolves canonical `/films` modes (`default`, `swap`)."""
+    """Resolves canonical `/films` modes (`default`, `swap`, `image`)."""
     t0 = time.perf_counter()
     norm = str(mode_name or "").strip().lower()
     if norm not in FILMS_MODES_REGISTRY:
@@ -640,7 +662,10 @@ def format_films_modes_text(modes: Optional[Sequence[Mapping[str, Any]]] = None)
         lines.append(f"    Sampling : {sp.get('label', '')}")
         lines.append(f"    Adapters : {adapters}")
     lines.append("-" * 104)
-    lines.append("Run `/films` (Studio) or `/films swap` / `platodoom films swap` to open the active Character Swap channel.")
+    lines.append(
+        "Run `/films` (Studio), `/films swap` / `platodoom films swap` (Character Swap), "
+        "or `/films image` / `platodoom films image` (Image Studio)."
+    )
     return "\n".join(lines)
 
 
@@ -5562,6 +5587,273 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     border: 1px solid rgba(245, 158, 11, 0.45);
   }}
   .ep-empty-msg {{ font-size: 12px; color: var(--text-dim); padding: 4px 2px; }}
+
+  /* FS-037 Part 2: Qwen/Qwen-Image-2.1 Live Image Studio Workspace */
+  .img-session-bar {{
+    background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 12px 15px; display: flex; flex-direction: column; gap: 10px;
+  }}
+  .img-session-row {{
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+  }}
+  .img-session-left {{
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px; min-width: 0;
+  }}
+  .img-session-controls {{
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  }}
+  .img-session-meta {{
+    font-family: var(--mono); font-size: 11px; color: var(--text-dim);
+  }}
+  .img-license-pill {{
+    font-family: var(--mono); font-size: 10.5px; color: var(--text-muted);
+    background: var(--bg-inset); border: 1px solid var(--border);
+    padding: 3px 9px; border-radius: 999px; white-space: nowrap;
+  }}
+  .img-idle-wrap {{
+    display: inline-flex; align-items: center; gap: 6px;
+    font-family: var(--mono); font-size: 11px; color: var(--text-dim);
+  }}
+  .img-idle-wrap select {{
+    width: auto; padding: 4px 8px; font-size: 11px;
+  }}
+  .img-studio-grid {{
+    display: grid; grid-template-columns: minmax(360px, 470px) minmax(0, 1fr);
+    gap: 16px; align-items: start;
+  }}
+  @media (max-width: 980px) {{
+    .img-studio-grid {{ grid-template-columns: 1fr; }}
+  }}
+  .img-col-stack {{
+    display: flex; flex-direction: column; gap: 14px; min-width: 0;
+  }}
+  .img-checker {{
+    background-color: #1a1d26;
+    background-image:
+      linear-gradient(45deg, #272b38 25%, transparent 25%),
+      linear-gradient(-45deg, #272b38 25%, transparent 25%),
+      linear-gradient(45deg, transparent 75%, #272b38 75%),
+      linear-gradient(-45deg, transparent 75%, #272b38 75%);
+    background-size: 16px 16px;
+    background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+  }}
+  .img-ref-slots {{
+    display: flex; flex-direction: column; gap: 8px; margin-bottom: 10px;
+  }}
+  .img-ref-slot {{
+    display: flex; align-items: center; gap: 10px; padding: 8px 10px;
+    background: var(--bg-inset); border: 1px solid var(--border); border-radius: 8px;
+  }}
+  .img-ref-thumb {{
+    width: 52px; height: 52px; border-radius: 6px; overflow: hidden; flex-shrink: 0;
+    border: 1px solid var(--border-strong); display: flex; align-items: center; justify-content: center;
+  }}
+  .img-ref-thumb img {{
+    width: 100%; height: 100%; object-fit: contain; display: block;
+  }}
+  .img-ref-info {{
+    display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1;
+  }}
+  .img-ref-top {{
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  }}
+  .img-ref-name {{
+    font-size: 12px; font-weight: 600; color: var(--text);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 185px;
+  }}
+  .img-ref-tag-btn {{
+    font-family: var(--mono); font-size: 10.5px; font-weight: 700;
+    padding: 2px 7px; border-radius: 5px;
+    background: var(--blue-soft); color: #bae6fd; border: 1px solid rgba(56, 189, 248, 0.45);
+    cursor: pointer;
+  }}
+  .img-ref-tag-btn:hover:not(:disabled) {{
+    background: rgba(56, 189, 248, 0.25); border-color: var(--blue);
+  }}
+  .img-ref-tag-btn:disabled {{
+    opacity: 0.65; cursor: default;
+  }}
+  .img-rgba-pill {{
+    font-family: var(--mono); font-size: 9.5px; font-weight: 700;
+    padding: 1px 6px; border-radius: 999px;
+    background: var(--violet-soft); color: #ddd6fe; border: 1px solid rgba(167, 139, 250, 0.45);
+  }}
+  .img-dims-pill {{
+    font-family: var(--mono); font-size: 10px; color: var(--text-dim);
+  }}
+  .img-ref-actions {{
+    display: flex; align-items: center; gap: 4px; flex-shrink: 0;
+  }}
+  .img-lib-drawer {{
+    margin-bottom: 10px; padding: 10px; border-radius: 8px;
+    background: var(--bg-elev); border: 1px solid var(--border-strong);
+    display: none; flex-direction: column; gap: 8px;
+  }}
+  .img-lib-drawer.open {{ display: flex; }}
+  .img-lib-tabs {{
+    display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+  }}
+  .img-lib-grid {{
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
+    gap: 8px; max-height: 220px; overflow-y: auto; padding-right: 2px;
+  }}
+  .img-lib-card {{
+    display: flex; flex-direction: column; gap: 4px; padding: 5px;
+    background: var(--bg-inset); border: 1px solid var(--border); border-radius: 7px;
+    cursor: pointer; text-align: left; color: var(--text);
+  }}
+  .img-lib-card:hover {{ border-color: var(--crimson-bright); background: var(--bg-hover); }}
+  .img-lib-card-thumb {{
+    width: 100%; aspect-ratio: 1 / 1; border-radius: 5px; overflow: hidden;
+    display: flex; align-items: center; justify-content: center;
+  }}
+  .img-lib-card-thumb img {{ width: 100%; height: 100%; object-fit: cover; display: block; }}
+  .img-lib-card-name {{
+    font-size: 10.5px; color: var(--text-dim);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }}
+  .img-upload-zone {{
+    border: 1.5px dashed var(--border-strong); border-radius: 8px;
+    padding: 12px 14px; text-align: center; cursor: pointer;
+    background: rgba(11, 12, 16, 0.55); transition: border-color 0.15s, background 0.15s;
+  }}
+  .img-upload-zone:hover, .img-upload-zone.dragover {{
+    border-color: var(--crimson-bright); background: rgba(220, 38, 38, 0.08);
+  }}
+  .img-upload-zone strong {{ display: block; font-size: 12.5px; color: var(--text); }}
+  .img-upload-zone span {{ display: block; margin-top: 3px; font-size: 11px; color: var(--text-dim); }}
+  .img-mode-hint {{
+    margin-top: 9px; padding: 8px 10px; border-radius: 6px;
+    background: var(--bg-inset); border: 1px solid var(--border);
+    font-size: 11.5px; color: var(--text-dim); line-height: 1.4;
+  }}
+  .img-tier-group {{
+    display: inline-flex; border: 1px solid var(--border-strong); border-radius: 7px;
+    overflow: hidden; background: var(--bg-inset);
+  }}
+  .img-tier-btn {{
+    border: none; border-radius: 0; padding: 6px 12px; font-size: 12px; font-weight: 600;
+    background: transparent; color: var(--text-dim); cursor: pointer;
+  }}
+  .img-tier-btn.active {{
+    background: var(--crimson); color: #fff;
+  }}
+  .img-controls-row {{
+    display: grid; grid-template-columns: 1fr 1fr; gap: 10px;
+  }}
+  @media (max-width: 560px) {{
+    .img-controls-row {{ grid-template-columns: 1fr; }}
+  }}
+  .img-size-line {{
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+    margin-bottom: 10px;
+  }}
+  .img-rgba-toggle-row {{
+    display: flex; align-items: flex-start; gap: 8px; padding: 9px 10px;
+    background: var(--bg-inset); border: 1px solid var(--border); border-radius: 7px;
+    margin-bottom: 12px; cursor: pointer;
+  }}
+  .img-rgba-toggle-row input[type="checkbox"] {{
+    width: auto; margin-top: 2px; accent-color: var(--violet);
+  }}
+  .img-rgba-toggle-row strong {{ display: block; font-size: 12.5px; color: var(--text); }}
+  .img-rgba-toggle-row span {{ display: block; font-size: 11px; color: var(--text-dim); margin-top: 2px; }}
+  .img-advanced-details {{
+    margin-bottom: 12px; border: 1px solid var(--border); border-radius: 8px;
+    background: var(--bg-inset); padding: 8px 11px;
+  }}
+  .img-advanced-details summary {{
+    cursor: pointer; font-size: 12px; font-weight: 600; color: var(--text-dim);
+    user-select: none; list-style: none;
+  }}
+  .img-advanced-details[open] summary {{ color: var(--text); margin-bottom: 10px; }}
+  .img-submit-row {{
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+  }}
+  .img-progress-banner {{
+    margin-top: 12px; padding: 10px 12px; border-radius: 8px;
+    background: rgba(56, 189, 248, 0.08); border: 1px solid rgba(56, 189, 248, 0.35);
+    display: none; flex-direction: column; gap: 8px;
+  }}
+  .img-progress-banner.show {{ display: flex; }}
+  .img-progress-top {{
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    font-size: 12px; color: #e0f2fe;
+  }}
+  .img-progress-track {{
+    width: 100%; height: 6px; border-radius: 999px; background: rgba(15, 23, 42, 0.85); overflow: hidden;
+  }}
+  .img-progress-fill {{
+    height: 100%; width: 0%; background: linear-gradient(90deg, var(--blue), var(--violet));
+    transition: width 0.25s ease;
+  }}
+  .img-jobs-list {{
+    display: flex; flex-direction: column; gap: 14px;
+  }}
+  .img-job-card {{
+    background: var(--bg-inset); border: 1px solid var(--border); border-radius: 9px;
+    padding: 12px 13px; display: flex; flex-direction: column; gap: 10px;
+  }}
+  .img-job-head {{
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+  }}
+  .img-job-badges {{
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  }}
+  .img-status-badge {{
+    font-family: var(--mono); font-size: 10px; font-weight: 700; text-transform: uppercase;
+    padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border-strong);
+    background: var(--bg-card); color: var(--text-dim);
+  }}
+  .img-status-badge.queued {{ background: var(--amber-soft); color: #fde68a; border-color: rgba(245, 158, 11, 0.45); }}
+  .img-status-badge.running {{ background: var(--blue-soft); color: #bae6fd; border-color: rgba(56, 189, 248, 0.45); }}
+  .img-status-badge.completed {{ background: var(--green-soft); color: #bbf7d0; border-color: rgba(34, 197, 94, 0.45); }}
+  .img-status-badge.cancelled {{ background: rgba(148, 163, 184, 0.14); color: #cbd5e1; border-color: rgba(148, 163, 184, 0.35); }}
+  .img-status-badge.failed {{ background: var(--crimson-soft); color: #fecaca; border-color: rgba(239, 68, 68, 0.45); }}
+  .img-job-prompt {{
+    font-size: 12.5px; color: var(--text); line-height: 1.45; word-break: break-word;
+  }}
+  .img-job-error {{
+    font-family: var(--mono); font-size: 11px; color: #fecaca;
+    background: rgba(220, 38, 38, 0.12); border: 1px solid rgba(239, 68, 68, 0.35);
+    border-radius: 6px; padding: 7px 9px; word-break: break-word;
+  }}
+  .img-outputs-grid {{
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px;
+  }}
+  .img-output-card {{
+    background: var(--bg-card); border: 1px solid var(--border); border-radius: 8px;
+    overflow: hidden; display: flex; flex-direction: column;
+  }}
+  .img-output-thumb {{
+    position: relative; width: 100%; aspect-ratio: 1 / 1; cursor: pointer;
+    display: flex; align-items: center; justify-content: center; overflow: hidden;
+    border-bottom: 1px solid var(--border);
+  }}
+  .img-output-thumb img {{
+    width: 100%; height: 100%; object-fit: contain; display: block;
+  }}
+  .img-output-rgba-tag {{
+    position: absolute; top: 7px; right: 7px;
+  }}
+  .img-output-meta {{
+    padding: 7px 9px 4px; font-family: var(--mono); font-size: 10.5px; color: var(--text-dim);
+    display: flex; justify-content: space-between; gap: 6px;
+  }}
+  .img-output-actions {{
+    padding: 6px 8px 9px; display: flex; flex-wrap: wrap; gap: 5px;
+  }}
+  .img-lightbox-card {{
+    max-width: min(92vw, 1080px); width: auto;
+  }}
+  .img-lightbox-stage {{
+    display: flex; align-items: center; justify-content: center;
+    max-height: 72vh; overflow: auto; border-radius: 8px;
+    border: 1px solid var(--border-strong); padding: 8px;
+  }}
+  .img-lightbox-img {{
+    max-width: 100%; max-height: 68vh; object-fit: contain; display: block;
+  }}
 </style>
 </head>
 <body>
@@ -5615,6 +5907,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           <span class="dot tally"></span>
           Channels Studio &middot; <span id="wsActiveChannelSlug">knightcore</span>
         </button>
+        <button id="wsTabImageStudio" type="button" class="ws-tab" role="tab" aria-selected="false" data-ws="image">Image Studio</button>
       </div>
     </nav>
 
@@ -6735,6 +7028,191 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         </section>
       </div><!-- /#characterSwapWorkspaceBody -->
     </section>
+
+    <section id="imageStudioView" aria-label="Qwen Image Studio Workspace" style="display:none;flex-direction:column;gap:14px;">
+      <div id="imgSessionBar" class="img-session-bar">
+        <div class="img-session-row">
+          <div class="img-session-left">
+            <span id="imgSessionStatusPill" class="status-pill">
+              <span id="imgSessionDot" class="dot"></span>
+              <span id="imgSessionStatusText">Offline</span>
+            </span>
+            <span id="imgSessionMeta" class="img-session-meta">Checking live Colab session...</span>
+          </div>
+          <span id="imgLicensePill" class="img-license-pill" title="Official full unquantized BF16 Qwen/Qwen-Image-2.1 checkpoint (Qwen Research License Agreement, Non-Commercial / Research Use Only)">Qwen/Qwen-Image-2.1 &middot; Full BF16 &middot; 40 Steps &middot; Non-Commercial Research License</span>
+        </div>
+        <div class="img-session-row">
+          <div class="img-session-controls">
+            <label class="img-idle-wrap" for="imgIdleTimeoutSelect">
+              <span>Idle Auto-Off:</span>
+              <select id="imgIdleTimeoutSelect">
+                <option value="5">5m</option>
+                <option value="15">15m</option>
+                <option value="30" selected>30m</option>
+                <option value="60">60m</option>
+                <option value="120">120m</option>
+                <option value="180">180m</option>
+              </select>
+            </label>
+            <button id="imgBootOpenColabBtn" type="button" class="btn-sm btn-colab">Boot &amp; Open in Colab &#8599;</button>
+            <button id="imgBootAutorunBtn" type="button" class="btn-sm btn-autorun">Boot &amp; Auto-Run &#9654;</button>
+            <a id="imgDownloadNotebookLink" href="#" download class="btn-sm btn-ghost" style="display:none;text-decoration:none;">Download .ipynb</a>
+            <a id="imgOpenColabTabLink" href="#" target="_blank" rel="noopener noreferrer" class="btn-sm btn-ghost" style="display:none;text-decoration:none;">Open Colab Tab &#8599;</a>
+          </div>
+          <div class="img-session-controls">
+            <button id="imgStopAutorunBtn" type="button" class="btn-sm btn-ghost" style="display:none;">Stop Auto-Run Browser</button>
+            <button id="imgShutdownGpuBtn" type="button" class="btn-sm btn-danger" style="display:none;">Shut Down GPU</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="img-studio-grid">
+        <div class="img-col-stack">
+          <section id="imgRefTrayPanel" class="panel" aria-label="Reference and Edit Image Tray">
+            <div class="panel-header">
+              <div style="display:flex;align-items:center;gap:8px;">
+                <span class="panel-title">Reference &amp; Edit Tray</span>
+                <span id="imgRefCountBadge" class="accordion-count">0/10</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;">
+                <button id="imgToggleLibPickerBtn" type="button" class="btn-xs btn-blue">Pick from Reference Library</button>
+                <button id="imgClearRefsBtn" type="button" class="btn-xs btn-ghost" style="display:none;">Clear</button>
+              </div>
+            </div>
+            <div class="panel-body">
+              <div id="imgRefSlotsList" class="img-ref-slots"></div>
+
+              <div id="imgLibPickerDrawer" class="img-lib-drawer" aria-label="Reference Library Picker">
+                <div class="img-lib-tabs" id="imgLibCategoryTabs">
+                  <button type="button" class="btn-xs btn-primary" data-img-lib-cat="people">People</button>
+                  <button type="button" class="btn-xs btn-ghost" data-img-lib-cat="scenes">Scenes</button>
+                  <button type="button" class="btn-xs btn-ghost" data-img-lib-cat="assets">Assets</button>
+                  <button type="button" class="btn-xs btn-ghost" data-img-lib-cat="styles">Styles</button>
+                </div>
+                <div class="img-lib-tabs" id="imgLibSubfolderTabs" style="display:none;">
+                  <button type="button" class="btn-xs btn-amber" data-img-lib-sub="all">All</button>
+                  <button type="button" class="btn-xs btn-ghost" data-img-lib-sub="props">Props</button>
+                  <button type="button" class="btn-xs btn-ghost" data-img-lib-sub="weapons">Weapons</button>
+                  <button type="button" class="btn-xs btn-ghost" data-img-lib-sub="vehicles">Vehicles</button>
+                </div>
+                <div id="imgLibPickerGrid" class="img-lib-grid"></div>
+              </div>
+
+              <div id="imgUploadDropzone" class="img-upload-zone" tabindex="0" role="button" aria-label="Upload reference or edit images">
+                <strong>Upload Reference or Edit Image</strong>
+                <span>Drop PNG, JPEG, or WebP images (&le; 25 MiB; native RGBA preserved)</span>
+                <input id="imgUploadFileInput" type="file" accept="image/png,image/jpeg,image/webp" multiple style="display:none;">
+              </div>
+
+              <div id="imgModeHint" class="img-mode-hint">Text-to-Image mode &mdash; describe what is in the frame; wrap exact visible text in &quot;quotes&quot;.</div>
+            </div>
+          </section>
+
+          <section id="imgPromptPanel" class="panel" aria-label="Prompt and Generation Controls">
+            <div class="panel-header">
+              <span class="panel-title">Prompt &amp; Sizing</span>
+              <span id="imgResolvedSizeBadge" class="meta-chip">2048 &times; 2048</span>
+            </div>
+            <div class="panel-body">
+              <div class="field">
+                <label for="imgPromptInput">Prompt</label>
+                <textarea id="imgPromptInput" rows="4" placeholder="Describe the finished frame or edit instruction..."></textarea>
+              </div>
+
+              <div class="img-size-line">
+                <div class="img-tier-group" role="group" aria-label="Resolution Tier">
+                  <button id="imgTier2kBtn" type="button" class="img-tier-btn active" data-tier="2k">2K Native</button>
+                  <button id="imgTier1kBtn" type="button" class="img-tier-btn" data-tier="1k">1K Fast</button>
+                </div>
+                <div class="field" style="flex:1;min-width:190px;margin-bottom:0;">
+                  <label for="imgAspectSelect">Aspect Ratio</label>
+                  <select id="imgAspectSelect"></select>
+                </div>
+              </div>
+
+              <label class="img-rgba-toggle-row" for="imgTransparentCheck">
+                <input id="imgTransparentCheck" type="checkbox">
+                <div>
+                  <strong>Transparent Background (RGBA)</strong>
+                  <span>Uses Qwen official RGBA prompt format and saves a lossless transparent PNG.</span>
+                </div>
+              </label>
+
+              <div class="img-controls-row">
+                <div class="field">
+                  <label for="imgNumImagesSelect">Variations</label>
+                  <select id="imgNumImagesSelect">
+                    <option value="1" selected>1 image</option>
+                    <option value="2">2 images</option>
+                    <option value="3">3 images</option>
+                    <option value="4">4 images</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="imgSeedInput">Seed</label>
+                  <input id="imgSeedInput" type="text" placeholder="Random (or 0..2147483647)" autocomplete="off">
+                </div>
+              </div>
+
+              <details id="imgAdvancedDrawer" class="img-advanced-details">
+                <summary>Advanced Sampling &amp; Condition Controls</summary>
+                <div class="img-controls-row">
+                  <div class="field">
+                    <label for="imgStepsInput">Steps (10&ndash;60)</label>
+                    <input id="imgStepsInput" type="number" min="10" max="60" value="40">
+                  </div>
+                  <div class="field">
+                    <label for="imgCfgScaleInput">true_cfg_scale (1.0 = OFF)</label>
+                    <input id="imgCfgScaleInput" type="number" min="1.0" max="10.0" step="0.5" value="1.0">
+                  </div>
+                </div>
+                <div class="field">
+                  <label for="imgNegativePromptInput">Negative Prompt (requires true_cfg_scale &gt; 1.0; 2&times; render time)</label>
+                  <textarea id="imgNegativePromptInput" rows="2" placeholder="Set true_cfg_scale &gt; 1.0 to enable negative prompt..." disabled></textarea>
+                </div>
+                <div class="field" style="margin-bottom:0;">
+                  <label for="imgConditionResSelect">Condition Image Resolution</label>
+                  <select id="imgConditionResSelect">
+                    <option value="1024" selected>1024 px (Default)</option>
+                    <option value="1536">1536 px (1&ndash;3 refs only)</option>
+                    <option value="2048">2048 px (1&ndash;3 refs high-detail)</option>
+                  </select>
+                  <div id="imgConditionResHint" style="margin-top:4px;font-size:11px;color:var(--text-dim);">Applies when reference images are attached; capped at 1024 px for 4+ references.</div>
+                </div>
+              </details>
+
+              <div class="img-submit-row">
+                <button id="imgSubmitBtn" type="button" class="btn-primary">Generate Image</button>
+                <span id="imgQueueHint" style="font-size:11px;color:var(--text-dim);"></span>
+              </div>
+
+              <div id="imgActiveJobBanner" class="img-progress-banner" role="status" aria-live="polite">
+                <div class="img-progress-top">
+                  <span id="imgActiveJobText">Queued...</span>
+                  <button id="imgCancelActiveJobBtn" type="button" class="btn-xs btn-danger">Cancel Job</button>
+                </div>
+                <div class="img-progress-track">
+                  <div id="imgActiveJobBarFill" class="img-progress-fill"></div>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <section id="imgGalleryPanel" class="panel" aria-label="Image Studio Output Gallery">
+          <div class="panel-header">
+            <div style="display:flex;align-items:center;gap:8px;">
+              <span class="panel-title">Output Gallery</span>
+              <span id="imgGalleryCountBadge" class="accordion-count">0</span>
+            </div>
+            <button id="imgRefreshGalleryBtn" type="button" class="btn-xs btn-ghost">Refresh</button>
+          </div>
+          <div class="panel-body">
+            <div id="imgJobsList" class="img-jobs-list"></div>
+          </div>
+        </section>
+      </div>
+    </section>
   </main>
 
   <div id="newChannelModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="newChannelModalHeading">
@@ -6863,6 +7341,69 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       <div class="modal-footer">
         <button id="kcCancelNewChannelBtn" type="button" class="btn-ghost">Cancel</button>
         <button id="newChannelSubmitBtn" type="button" class="btn-primary" disabled>Create Channel Pack</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="imgLightboxModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="imgLightboxTitle">
+    <div class="modal-card img-lightbox-card">
+      <div class="modal-header">
+        <h2 id="imgLightboxTitle">Image Preview</h2>
+        <button id="imgLightboxCloseBtn" type="button" class="btn-xs btn-ghost" aria-label="Close Image Preview">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="img-lightbox-stage img-checker">
+          <img id="imgLightboxImg" class="img-lightbox-img" alt="Full resolution generated image">
+        </div>
+        <div id="imgLightboxMeta" style="font-family:var(--mono);font-size:11.5px;color:var(--text-dim);"></div>
+      </div>
+      <div class="modal-footer">
+        <button id="imgLightboxEditBtn" type="button" class="btn-sm btn-primary">Edit This Image</button>
+        <a id="imgLightboxDownloadLink" href="#" download class="btn-sm btn-ghost" style="text-decoration:none;">Download PNG</a>
+      </div>
+    </div>
+  </div>
+
+  <div id="imgPromoteModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="imgPromoteTitle">
+    <div class="modal-card" style="max-width:480px;">
+      <div class="modal-header">
+        <h2 id="imgPromoteTitle">Save to Reference Library</h2>
+        <button id="imgPromoteCloseBtn" type="button" class="btn-xs btn-ghost" aria-label="Close Save to Reference Library Modal">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="field">
+          <label for="imgPromoteCategorySelect">Reference Category</label>
+          <select id="imgPromoteCategorySelect">
+            <option value="people">people</option>
+            <option value="scenes">scenes</option>
+            <option value="assets" selected>assets</option>
+            <option value="styles">styles</option>
+          </select>
+        </div>
+        <div id="imgPromoteSubfolderWrap" class="field">
+          <label for="imgPromoteSubfolderSelect">Asset Subfolder</label>
+          <select id="imgPromoteSubfolderSelect">
+            <option value="props" selected>props</option>
+            <option value="weapons">weapons</option>
+            <option value="vehicles">vehicles</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="imgPromoteFilenameInput">Filename (.png)</label>
+          <input id="imgPromoteFilenameInput" type="text" placeholder="my_asset.png" autocomplete="off">
+        </div>
+        <div class="field" style="margin-bottom:0;">
+          <label for="imgPromoteConflictSelect">If Filename Exists</label>
+          <select id="imgPromoteConflictSelect">
+            <option value="unique_suffix" selected>Auto-rename with unique suffix</option>
+            <option value="replace">Replace existing file</option>
+            <option value="ask">Fail if duplicate exists</option>
+          </select>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="imgPromoteCancelBtn" type="button" class="btn-ghost">Cancel</button>
+        <button id="imgPromoteSubmitBtn" type="button" class="btn-primary">Save PNG to Library</button>
       </div>
     </div>
   </div>
@@ -7200,6 +7741,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         if (el) el.textContent = String(state.counts[cat] || 0);
       }}
       renderLibrary();
+      if (typeof renderImgLibPicker === "function") renderImgLibPicker();
     }} catch (err) {{
       if (err.status === 401 || err.code === "GCS_AUTH_REQUIRED" || err.code === "GCS_NOT_CONFIGURED") {{
         showAlert(err.message || "GCS credentials or bucket setup required.", "warn");
@@ -7999,8 +8541,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   async function beginGoogleSignIn(selectAccount = false) {{
     clearAlert();
     try {{
-      const activeWs = (typeof state !== "undefined" && state.workspace) || "channels";
-      const activeCh = (typeof kcState !== "undefined" && kcState.channelId) || "";
+      const wsMode = (typeof kcState !== "undefined" && kcState.activeWorkspace) || "refs";
+      const activeWs = wsMode === "image" ? "image" : (wsMode === "knightcore" ? "channels" : "library");
+      const activeCh = activeWs === "channels" && typeof kcState !== "undefined" && kcState.channelId ? kcState.channelId : "";
       const res = await apiFetch("/api/auth/start", {{
         method: "POST",
         headers: {{ "Content-Type": "application/json" }},
@@ -9499,18 +10042,37 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     if (typeof epHoverPreview !== "undefined" && epHoverPreview && typeof epHoverPreview.stop === "function") {{
       epHoverPreview.stop();
     }}
-    kcState.activeWorkspace = mode === "knightcore" || mode === "channels" ? "knightcore" : "refs";
+    const norm = String(mode || "").trim().toLowerCase();
+    if (norm === "image" || norm === "image_studio") {{
+      kcState.activeWorkspace = "image";
+    }} else if (norm === "knightcore" || norm === "channels") {{
+      kcState.activeWorkspace = "knightcore";
+    }} else {{
+      kcState.activeWorkspace = "refs";
+    }}
+    const isRefs = kcState.activeWorkspace === "refs";
     const isKc = kcState.activeWorkspace === "knightcore";
-    $("referenceLibraryView").style.display = isKc ? "none" : "block";
+    const isImg = kcState.activeWorkspace === "image";
+    $("referenceLibraryView").style.display = isRefs ? "block" : "none";
     $("knightcoreChannelView").style.display = isKc ? "flex" : "none";
-    $("wsTabRefs").classList.toggle("active", !isKc);
-    $("wsTabRefs").setAttribute("aria-selected", String(!isKc));
+    if ($("imageStudioView")) $("imageStudioView").style.display = isImg ? "flex" : "none";
+    $("wsTabRefs").classList.toggle("active", isRefs);
+    $("wsTabRefs").setAttribute("aria-selected", String(isRefs));
     $("wsTabKnightcore").classList.toggle("active", isKc);
     $("wsTabKnightcore").setAttribute("aria-selected", String(isKc));
-    if (isKc) {{
-      loadKnightcoreChannel(kcState.channelId);
-    }} else if (state.status && state.status.connected) {{
-      loadLibrary();
+    if ($("wsTabImageStudio")) {{
+      $("wsTabImageStudio").classList.toggle("active", isImg);
+      $("wsTabImageStudio").setAttribute("aria-selected", String(isImg));
+    }}
+    if (isImg) {{
+      if (typeof enterImageStudioWorkspace === "function") enterImageStudioWorkspace();
+    }} else {{
+      if (typeof pauseImageStudioPolling === "function") pauseImageStudioPolling();
+      if (isKc) {{
+        loadKnightcoreChannel(kcState.channelId);
+      }} else if (isGcsReady()) {{
+        loadLibrary();
+      }}
     }}
   }}
 
@@ -14657,6 +15219,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   // Multi-Channel Event Listeners
   $("wsTabRefs").addEventListener("click", () => setStudioWorkspace("refs"));
   $("wsTabKnightcore").addEventListener("click", () => setStudioWorkspace("knightcore"));
+  if ($("wsTabImageStudio")) {{
+    $("wsTabImageStudio").addEventListener("click", () => setStudioWorkspace("image"));
+  }}
   $("kcToggleBibleBtn").addEventListener("click", () => {{
     const drawer = $("chAestheticEditorDrawer");
     if (!drawer) return;
@@ -17183,29 +17748,1414 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }});
   }}
 
+  // --- FS-037 Part 2: Qwen/Qwen-Image-2.1 Live Image Studio Controller ---
+  const IMG_ASPECT_PRESETS = {{
+    "2k": [
+      ["1:1", 2048, 2048],
+      ["4:3", 2400, 1792],
+      ["3:4", 1792, 2400],
+      ["3:2", 2528, 1696],
+      ["2:3", 1696, 2528],
+      ["16:9", 2752, 1536],
+      ["9:16", 1536, 2752],
+    ],
+    "1k": [
+      ["1:1", 1024, 1024],
+      ["4:3", 1184, 896],
+      ["3:4", 896, 1184],
+      ["3:2", 1248, 832],
+      ["2:3", 832, 1248],
+      ["16:9", 1376, 768],
+      ["9:16", 768, 1376],
+    ],
+  }};
+
+  const imgState = {{
+    status: null,
+    jobs: [],
+    references: [],
+    resolutionTier: "2k",
+    aspectRatioSpec: "1:1",
+    aspectUserPickedFixed: false,
+    transparentBackground: false,
+    numImages: 1,
+    seedRaw: "",
+    steps: 40,
+    trueCfgScale: 1.0,
+    negativePrompt: "",
+    conditionResolution: 1024,
+    activeJobId: null,
+    submitting: false,
+    uploading: false,
+    libPickerOpen: false,
+    libPickerCategory: "people",
+    libPickerSubfolder: "all",
+    lastDownloadUrl: "",
+    lastColabUrl: "",
+    statusPollTimer: null,
+    jobPollTimer: null,
+    statusPollInFlight: false,
+    jobPollInFlight: false,
+    lightboxTarget: null,
+    promoteTarget: null,
+  }};
+
+  function buildImgMediaUrl(gcsPath, download = false) {{
+    const base = `/api/image-studio/media?path=${{encodeURIComponent(String(gcsPath || ""))}}`;
+    return download ? `${{base}}&download=1` : base;
+  }}
+
+  function computeImgMatchDims(srcW, srcH, tier) {{
+    if (!Number.isFinite(srcW) || !Number.isFinite(srcH) || srcW <= 0 || srcH <= 0) {{
+      return tier === "1k" ? [1024, 1024] : [2048, 2048];
+    }}
+    const targetR = tier === "1k" ? 1024 : 2048;
+    const ratio = Number(srcW) / Number(srcH);
+    const rawW = Math.round(Math.sqrt(targetR * targetR * ratio) / 32) * 32;
+    const effW = Math.max(rawW, 32);
+    const rawH = Math.round((effW / ratio) / 32) * 32;
+    let w = Math.max(512, Math.min(2752, rawW));
+    let h = Math.max(512, Math.min(2752, rawH));
+    while (w * h > 4300800) {{
+      if (w >= h && w > 512) w -= 32;
+      else if (h > 512) h -= 32;
+      else break;
+    }}
+    return [w, h];
+  }}
+
+  function resolveImgTargetDims() {{
+    const tier = imgState.resolutionTier === "1k" ? "1k" : "2k";
+    const spec = String(imgState.aspectRatioSpec || "1:1");
+    const matchRe = /^match_image_([1-9]|10)$/;
+    const mm = matchRe.exec(spec);
+    if (mm) {{
+      const idx = Number(mm[1]) - 1;
+      const ref = imgState.references[idx];
+      if (ref && ref.width > 0 && ref.height > 0) {{
+        return computeImgMatchDims(ref.width, ref.height, tier);
+      }}
+      return tier === "1k" ? [1024, 1024] : [2048, 2048];
+    }}
+    const table = IMG_ASPECT_PRESETS[tier] || IMG_ASPECT_PRESETS["2k"];
+    const found = table.find((row) => row[0] === spec);
+    return found ? [found[1], found[2]] : (tier === "1k" ? [1024, 1024] : [2048, 2048]);
+  }}
+
+  function pauseImageStudioPolling() {{
+    if (imgState.statusPollTimer) {{
+      clearTimeout(imgState.statusPollTimer);
+      imgState.statusPollTimer = null;
+    }}
+    if (imgState.jobPollTimer) {{
+      clearTimeout(imgState.jobPollTimer);
+      imgState.jobPollTimer = null;
+    }}
+  }}
+
+  function scheduleImgStatusPoll() {{
+    if (imgState.statusPollTimer) {{
+      clearTimeout(imgState.statusPollTimer);
+      imgState.statusPollTimer = null;
+    }}
+    if (kcState.activeWorkspace !== "image") return;
+    imgState.statusPollTimer = setTimeout(async () => {{
+      imgState.statusPollTimer = null;
+      if (kcState.activeWorkspace !== "image") return;
+      await loadImageStudioStatus();
+      if (kcState.activeWorkspace === "image") scheduleImgStatusPoll();
+    }}, 3000);
+  }}
+
+  function scheduleImgJobPoll() {{
+    if (imgState.jobPollTimer) {{
+      clearTimeout(imgState.jobPollTimer);
+      imgState.jobPollTimer = null;
+    }}
+    if (kcState.activeWorkspace !== "image" || !imgState.activeJobId) return;
+    imgState.jobPollTimer = setTimeout(async () => {{
+      imgState.jobPollTimer = null;
+      if (kcState.activeWorkspace !== "image" || !imgState.activeJobId) return;
+      await pollActiveImageStudioJob();
+      if (kcState.activeWorkspace === "image" && imgState.activeJobId) scheduleImgJobPoll();
+    }}, 2000);
+  }}
+
+  function enterImageStudioWorkspace() {{
+    renderImgRefTray();
+    renderImgSizingControls();
+    renderImgAdvancedControls();
+    renderImgLibPicker();
+    loadImageStudioStatus().then(() => scheduleImgStatusPoll());
+    loadImageStudioJobs();
+  }}
+
+  function formatImgSessionLabel(st) {{
+    if (!st || !st.configured) return {{ text: "Offline", dot: "" }};
+    const eff = String(st.effective_state || st.state || "offline").toLowerCase();
+    const sess = st.session || {{}};
+    const ar = st.autorun || {{}};
+    if (st.is_stale || eff === "stale") {{
+      return {{ text: "Offline (Session Lost)", dot: "warn" }};
+    }}
+    if (eff === "ready") {{
+      const gpu = sess.gpu_name ? String(sess.gpu_name) : "GPU";
+      const vram = Number(sess.gpu_vram_gb || 0);
+      const vramTxt = vram > 0 ? ` (${{Math.round(vram)}} GB)` : "";
+      return {{ text: `Ready · ${{gpu}}${{vramTxt}}`, dot: "online" }};
+    }}
+    if (eff === "generating") {{
+      const activeJob = imgState.jobs.find((j) => j.job_id === (sess.active_job_id || imgState.activeJobId));
+      const prog = activeJob && activeJob.progress ? activeJob.progress : null;
+      if (prog && prog.step_total) {{
+        return {{ text: `Generating (Step ${{prog.step_current || 0}}/${{prog.step_total}})`, dot: "tally" }};
+      }}
+      return {{ text: "Generating", dot: "tally" }};
+    }}
+    if (eff === "downloading_model") {{
+      return {{ text: "Downloading Model (33.2 GB)", dot: "warn" }};
+    }}
+    if (eff === "loading_pipeline") {{
+      return {{ text: "Loading Pipeline", dot: "warn" }};
+    }}
+    if (eff === "booting") {{
+      return {{ text: "Booting", dot: "warn" }};
+    }}
+    if (eff === "shutting_down") {{
+      return {{ text: "Shutting Down", dot: "warn" }};
+    }}
+    if (eff === "error") {{
+      return {{ text: "Error", dot: "warn" }};
+    }}
+    if (ar.active) {{
+      return {{ text: "Booting (Auto-Run)", dot: "warn" }};
+    }}
+    return {{ text: "Offline", dot: "" }};
+  }}
+
+  function renderImgSessionBar() {{
+    const st = imgState.status;
+    const sess = (st && st.session) || null;
+    const ar = (st && st.autorun) || {{}};
+    const isLive = Boolean(st && st.is_live);
+    const arActive = Boolean(ar && ar.active);
+
+    const lbl = formatImgSessionLabel(st);
+    if ($("imgSessionStatusText")) $("imgSessionStatusText").textContent = lbl.text;
+    if ($("imgSessionDot")) $("imgSessionDot").className = lbl.dot ? `dot ${{lbl.dot}}` : "dot";
+
+    const metaParts = [];
+    if (!st || !st.configured) {{
+      metaParts.push("Configure GCS bucket above to launch Colab Image Studio.");
+    }} else if (st.is_stale) {{
+      const age = Number(st.age_sec || 0);
+      metaParts.push(`Colab session disconnected or timed out (${{Math.round(age)}}s since last heartbeat). Boot a fresh session.`);
+    }} else if (isLive && sess) {{
+      if (sess.execution_mode) metaParts.push(String(sess.execution_mode));
+      if (Number.isFinite(Number(sess.jobs_completed))) metaParts.push(`${{sess.jobs_completed}} jobs done`);
+      if (sess.idle_remaining_sec !== null && sess.idle_remaining_sec !== undefined) {{
+        const mins = Math.max(0, Math.ceil(Number(sess.idle_remaining_sec) / 60));
+        metaParts.push(`idle auto-off ~${{mins}}m`);
+      }}
+      if (sess.message) metaParts.push(String(sess.message));
+    }} else if (sess && String(st.effective_state || "") === "error" && sess.error) {{
+      metaParts.push(String(sess.error));
+    }} else if (arActive && ar.message) {{
+      metaParts.push(String(ar.message));
+    }} else {{
+      const qCnt = Number((st && st.inbox_count) || 0);
+      metaParts.push(qCnt > 0 ? `${{qCnt}} job(s) queued — boot Colab to start processing.` : "Warm A100 Colab worker offline.");
+    }}
+    if ($("imgSessionMeta")) $("imgSessionMeta").textContent = metaParts.join(" · ");
+
+    const dlUrl = String(ar.download_url || imgState.lastDownloadUrl || "").trim();
+    const colabUrl = String(ar.colab_url || imgState.lastColabUrl || "").trim();
+    if (dlUrl) imgState.lastDownloadUrl = dlUrl;
+    if (colabUrl) imgState.lastColabUrl = colabUrl;
+
+    if ($("imgDownloadNotebookLink")) {{
+      $("imgDownloadNotebookLink").style.display = imgState.lastDownloadUrl ? "inline-flex" : "none";
+      if (imgState.lastDownloadUrl) $("imgDownloadNotebookLink").href = imgState.lastDownloadUrl;
+    }}
+    if ($("imgOpenColabTabLink")) {{
+      const showColab = Boolean(imgState.lastColabUrl && (isLive || ar.state === "opened" || arActive));
+      $("imgOpenColabTabLink").style.display = showColab ? "inline-flex" : "none";
+      if (imgState.lastColabUrl) $("imgOpenColabTabLink").href = imgState.lastColabUrl;
+    }}
+    if ($("imgShutdownGpuBtn")) {{
+      $("imgShutdownGpuBtn").style.display = (isLive || arActive) ? "inline-flex" : "none";
+    }}
+    if ($("imgStopAutorunBtn")) {{
+      $("imgStopAutorunBtn").style.display = arActive ? "inline-flex" : "none";
+    }}
+    if ($("imgBootOpenColabBtn")) {{
+      $("imgBootOpenColabBtn").disabled = Boolean(isLive || arActive);
+    }}
+    if ($("imgBootAutorunBtn")) {{
+      $("imgBootAutorunBtn").disabled = Boolean(isLive || arActive);
+    }}
+    if ($("imgQueueHint")) {{
+      $("imgQueueHint").textContent = isLive
+        ? "Worker online — jobs execute in strict FIFO order."
+        : "Queue-before-boot enabled: jobs wait in GCS and run once Colab is Ready.";
+    }}
+  }}
+
+  async function loadImageStudioStatus() {{
+    if (imgState.statusPollInFlight) return;
+    imgState.statusPollInFlight = true;
+    try {{
+      const st = await apiFetch("/api/image-studio/status");
+      imgState.status = st;
+      renderImgSessionBar();
+      if (Array.isArray(st.reconciled_job_ids) && st.reconciled_job_ids.length > 0) {{
+        await loadImageStudioJobs();
+      }}
+    }} catch (err) {{
+      if (kcState.activeWorkspace === "image") {{
+        if ($("imgSessionMeta")) $("imgSessionMeta").textContent = err.message || "Unable to read Image Studio status.";
+      }}
+    }} finally {{
+      imgState.statusPollInFlight = false;
+    }}
+  }}
+
+  async function bootImageStudioSession(mode) {{
+    clearAlert();
+    const idleMin = Number($("imgIdleTimeoutSelect") ? $("imgIdleTimeoutSelect").value : 30) || 30;
+    let preopened = null;
+    if (mode === "open_tab") {{
+      preopened = window.open("", "_blank");
+    }}
+    const btn = mode === "autorun" ? $("imgBootAutorunBtn") : $("imgBootOpenColabBtn");
+    if (btn) btn.disabled = true;
+    try {{
+      const res = await apiFetch("/api/image-studio/session/boot", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{
+          mode,
+          idle_timeout_min: idleMin,
+        }}),
+      }});
+      if (res.download_url) imgState.lastDownloadUrl = String(res.download_url);
+      if (res.colab_url) imgState.lastColabUrl = String(res.colab_url);
+      if (mode === "open_tab" && res.colab_url) {{
+        const opened = openColabTabWithFallback(res.colab_url, preopened);
+        showAlert(
+          opened
+            ? (res.message || "Opened Qwen_Image_2_1_Studio.ipynb in Colab. Click Runtime -> Run all.")
+            : "Popup blocked — click Open Colab below to launch your staged notebook.",
+          opened ? "success" : "warn",
+          {{ linkUrl: res.colab_url, linkLabel: "Open Colab ↗", autoHideMs: opened ? 6000 : 0 }}
+        );
+      }} else {{
+        if (preopened && !preopened.closed) preopened.close();
+        showAlert(res.message || "Started isolated Image Studio Colab Auto-Run.", "success", {{ autoHideMs: 5000 }});
+      }}
+      await loadImageStudioStatus();
+    }} catch (err) {{
+      if (preopened && !preopened.closed) preopened.close();
+      const details = (err.payload && err.payload.details) || {{}};
+      if (details.download_url) imgState.lastDownloadUrl = String(details.download_url);
+      if (err.code === "DRIVE_AUTH_REQUIRED" || err.status === 401) {{
+        showAlert(
+          err.message || "Connect Google Drive to open Qwen_Image_2_1_Studio.ipynb in 1 click, or download the staged .ipynb.",
+          "warn",
+          {{
+            persistent: true,
+            actionLabel: "Connect Google Drive",
+            onAction: () => beginGoogleSignIn(false),
+            linkUrl: details.download_url || "",
+            linkLabel: details.download_url ? "Download .ipynb" : "",
+          }}
+        );
+      }} else {{
+        showAlert(err.message || "Failed to boot Image Studio Colab session.", "error");
+      }}
+      renderImgSessionBar();
+    }} finally {{
+      renderImgSessionBar();
+    }}
+  }}
+
+  async function shutdownImageStudioSession(stopAutorunOnly = false) {{
+    clearAlert();
+    try {{
+      const sess = imgState.status && imgState.status.session ? imgState.status.session : null;
+      const payload = stopAutorunOnly
+        ? {{ stop_autorun_only: true }}
+        : {{ session_id: (sess && sess.session_id) || undefined }};
+      const res = await apiFetch("/api/image-studio/session/shutdown", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify(payload),
+      }});
+      showAlert(
+        stopAutorunOnly
+          ? "Stopped local Image Studio Auto-Run browser."
+          : `Shutdown signal written for session ${{res.session_id || "*"}}. Colab worker will release the GPU cleanly.`,
+        "success",
+        {{ autoHideMs: 5000 }}
+      );
+      await loadImageStudioStatus();
+    }} catch (err) {{
+      showAlert(err.message || "Failed to send shutdown command.", "error");
+    }}
+  }}
+
+  function insertImgTagAtCursor(slotNum) {{
+    const ta = $("imgPromptInput");
+    if (!ta) return;
+    const tag = `<image${{slotNum}}>`;
+    const start = Number.isInteger(ta.selectionStart) ? ta.selectionStart : ta.value.length;
+    const end = Number.isInteger(ta.selectionEnd) ? ta.selectionEnd : ta.value.length;
+    const before = ta.value.slice(0, start);
+    const after = ta.value.slice(end);
+    const leadSpace = before && !/\\s$/.test(before) ? " " : "";
+    const trailSpace = after && !/^\\s/.test(after) ? " " : "";
+    ta.value = `${{before}}${{leadSpace}}${{tag}}${{trailSpace}}${{after}}`;
+    const nextPos = (before + leadSpace + tag + trailSpace).length;
+    ta.focus();
+    try {{ ta.setSelectionRange(nextPos, nextPos); }} catch (_e) {{}}
+  }}
+
+  function syncImgAfterRefMutation(prevCount) {{
+    const n = imgState.references.length;
+    if (n === 0) {{
+      if (String(imgState.aspectRatioSpec || "").startsWith("match_image_")) {{
+        imgState.aspectRatioSpec = "1:1";
+      }}
+      imgState.aspectUserPickedFixed = false;
+    }} else if (prevCount === 0 && n >= 1 && !imgState.aspectUserPickedFixed) {{
+      imgState.aspectRatioSpec = "match_image_1";
+    }} else {{
+      const mm = /^match_image_([1-9]|10)$/.exec(String(imgState.aspectRatioSpec || ""));
+      if (mm && Number(mm[1]) > n) {{
+        imgState.aspectRatioSpec = "match_image_1";
+      }}
+    }}
+    if (n >= 4 && imgState.conditionResolution > 1024) {{
+      imgState.conditionResolution = 1024;
+    }}
+    renderImgRefTray();
+    renderImgSizingControls();
+    renderImgAdvancedControls();
+  }}
+
+  function reorderImgRefSlot(idx, delta) {{
+    const target = idx + delta;
+    if (idx < 0 || target < 0 || idx >= imgState.references.length || target >= imgState.references.length) return;
+    const prevCount = imgState.references.length;
+    const tmp = imgState.references[idx];
+    imgState.references[idx] = imgState.references[target];
+    imgState.references[target] = tmp;
+    syncImgAfterRefMutation(prevCount);
+  }}
+
+  function removeImgRefSlot(idx) {{
+    if (idx < 0 || idx >= imgState.references.length) return;
+    const prevCount = imgState.references.length;
+    imgState.references.splice(idx, 1);
+    syncImgAfterRefMutation(prevCount);
+  }}
+
+  function renderImgRefTray() {{
+    const list = $("imgRefSlotsList");
+    const countBadge = $("imgRefCountBadge");
+    const clearBtn = $("imgClearRefsBtn");
+    const hintEl = $("imgModeHint");
+    const submitBtn = $("imgSubmitBtn");
+    if (!list) return;
+
+    const refs = imgState.references;
+    const n = refs.length;
+    if (countBadge) countBadge.textContent = `${{n}}/10`;
+    if (clearBtn) clearBtn.style.display = n > 0 ? "inline-flex" : "none";
+    if (submitBtn && !imgState.submitting) {{
+      submitBtn.textContent = n === 0 ? "Generate Image" : "Run Edit";
+    }}
+
+    list.textContent = "";
+    refs.forEach((slot, idx) => {{
+      const slotNum = idx + 1;
+      const card = document.createElement("div");
+      card.className = "img-ref-slot";
+      card.dataset.slotIndex = String(idx);
+
+      const thumbWrap = document.createElement("div");
+      thumbWrap.className = "img-ref-thumb img-checker";
+      const img = document.createElement("img");
+      img.src = slot.preview_url || buildImgMediaUrl(slot.gcs_object_path);
+      img.alt = slot.filename || `Reference ${{slotNum}}`;
+      img.addEventListener("load", () => {{
+        if ((!slot.width || !slot.height) && img.naturalWidth > 0 && img.naturalHeight > 0) {{
+          slot.width = img.naturalWidth;
+          slot.height = img.naturalHeight;
+          const dimEl = card.querySelector(".img-dims-pill");
+          if (dimEl) dimEl.textContent = `${{slot.width}}×${{slot.height}}`;
+          renderImgSizingControls();
+        }}
+      }});
+      thumbWrap.appendChild(img);
+
+      const info = document.createElement("div");
+      info.className = "img-ref-info";
+
+      const topRow = document.createElement("div");
+      topRow.className = "img-ref-top";
+
+      const tagBtn = document.createElement("button");
+      tagBtn.type = "button";
+      tagBtn.className = "img-ref-tag-btn";
+      tagBtn.dataset.action = "insert-tag";
+      tagBtn.dataset.slotNum = String(slotNum);
+      tagBtn.textContent = `<image${{slotNum}}>`;
+      tagBtn.disabled = n < 2;
+      tagBtn.title = n >= 2
+        ? `Click to insert <image${{slotNum}}> at cursor in prompt`
+        : "Single-Image Edit uses natural phrasing without <image1>";
+      tagBtn.addEventListener("click", () => insertImgTagAtCursor(slotNum));
+      topRow.appendChild(tagBtn);
+
+      if (slot.has_alpha) {{
+        const alphaPill = document.createElement("span");
+        alphaPill.className = "img-rgba-pill";
+        alphaPill.textContent = "RGBA";
+        topRow.appendChild(alphaPill);
+      }}
+
+      const dimsPill = document.createElement("span");
+      dimsPill.className = "img-dims-pill";
+      dimsPill.textContent = (slot.width > 0 && slot.height > 0) ? `${{slot.width}}×${{slot.height}}` : "loading dims...";
+      topRow.appendChild(dimsPill);
+
+      const nameEl = document.createElement("div");
+      nameEl.className = "img-ref-name";
+      nameEl.textContent = slot.filename || slot.gcs_object_path;
+      nameEl.title = slot.gcs_object_path || "";
+
+      info.appendChild(topRow);
+      info.appendChild(nameEl);
+
+      const actions = document.createElement("div");
+      actions.className = "img-ref-actions";
+
+      const leftBtn = document.createElement("button");
+      leftBtn.type = "button";
+      leftBtn.className = "btn-xs btn-ghost";
+      leftBtn.dataset.action = "move-left";
+      leftBtn.textContent = "←";
+      leftBtn.title = "Move Earlier";
+      leftBtn.disabled = idx === 0;
+      leftBtn.addEventListener("click", () => reorderImgRefSlot(idx, -1));
+
+      const rightBtn = document.createElement("button");
+      rightBtn.type = "button";
+      rightBtn.className = "btn-xs btn-ghost";
+      rightBtn.dataset.action = "move-right";
+      rightBtn.textContent = "→";
+      rightBtn.title = "Move Later";
+      rightBtn.disabled = idx === n - 1;
+      rightBtn.addEventListener("click", () => reorderImgRefSlot(idx, 1));
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn-xs btn-ghost";
+      delBtn.dataset.action = "remove-ref";
+      delBtn.textContent = "×";
+      delBtn.title = "Remove from Tray";
+      delBtn.addEventListener("click", () => removeImgRefSlot(idx));
+
+      actions.appendChild(leftBtn);
+      actions.appendChild(rightBtn);
+      actions.appendChild(delBtn);
+
+      card.appendChild(thumbWrap);
+      card.appendChild(info);
+      card.appendChild(actions);
+      list.appendChild(card);
+    }});
+
+    if (hintEl) {{
+      if (n === 0) {{
+        hintEl.textContent = 'Text-to-Image mode — describe what is in the frame; wrap exact visible text in "quotes".';
+      }} else if (n === 1) {{
+        hintEl.textContent = "Single-Image Edit mode — describe your edit naturally (no <image1> tag needed).";
+      }} else {{
+        hintEl.textContent = `Multi-Reference mode (${{n}}/10) — refer to images in your prompt as <image1>, <image2>${{n >= 3 ? ", ..." : ""}}. Click any <imageN> chip to insert.`;
+      }}
+    }}
+  }}
+
+  function attachLibraryItemToImageStudio(item) {{
+    if (!item || !item.object_path) return;
+    if (imgState.references.length >= 10) {{
+      showAlert("Maximum 10 reference images allowed per Qwen/Qwen-Image-2.1 job.", "warn");
+      return;
+    }}
+    const prevCount = imgState.references.length;
+    imgState.references.push({{
+      gcs_object_path: String(item.object_path),
+      source_kind: "library_ref",
+      filename: String(item.name || item.object_path.split("/").pop() || "ref.png"),
+      width: Number(item.width || 0) || null,
+      height: Number(item.height || 0) || null,
+      has_alpha: Boolean(item.has_alpha),
+      preview_url: item.thumbnail_url || buildImgMediaUrl(item.object_path),
+    }});
+    syncImgAfterRefMutation(prevCount);
+  }}
+
+  function renderImgLibPicker() {{
+    const drawer = $("imgLibPickerDrawer");
+    const grid = $("imgLibPickerGrid");
+    const catTabs = $("imgLibCategoryTabs");
+    const subTabs = $("imgLibSubfolderTabs");
+    if (!drawer || !grid) return;
+
+    drawer.classList.toggle("open", imgState.libPickerOpen);
+    if (catTabs) {{
+      catTabs.querySelectorAll("button[data-img-lib-cat]").forEach((btn) => {{
+        const active = btn.dataset.imgLibCat === imgState.libPickerCategory;
+        btn.className = active ? "btn-xs btn-primary" : "btn-xs btn-ghost";
+      }});
+    }}
+    if (subTabs) {{
+      const isAssets = imgState.libPickerCategory === "assets";
+      subTabs.style.display = isAssets ? "flex" : "none";
+      subTabs.querySelectorAll("button[data-img-lib-sub]").forEach((btn) => {{
+        const active = btn.dataset.imgLibSub === imgState.libPickerSubfolder;
+        btn.className = active ? "btn-xs btn-amber" : "btn-xs btn-ghost";
+      }});
+    }}
+
+    grid.textContent = "";
+    let items = (state.library && state.library[imgState.libPickerCategory]) || [];
+    if (imgState.libPickerCategory === "assets" && imgState.libPickerSubfolder !== "all") {{
+      items = items.filter((it) => normalizeAssetSubfolder(it.asset_subfolder || (it.kind === "weapon" ? "weapons" : (it.kind === "vehicle" ? "vehicles" : "props"))) === imgState.libPickerSubfolder);
+    }}
+    if (!items.length) {{
+      const empty = document.createElement("div");
+      empty.style.gridColumn = "1 / -1";
+      empty.style.fontSize = "11.5px";
+      empty.style.color = "var(--text-dim)";
+      empty.style.padding = "8px 4px";
+      empty.textContent = `No images in Reference Library (${{imgState.libPickerCategory}}) yet.`;
+      grid.appendChild(empty);
+      return;
+    }}
+    items.forEach((it) => {{
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "img-lib-card";
+      btn.dataset.objectPath = String(it.object_path || "");
+      btn.title = `Attach ${{it.name || it.object_path}} (zero re-upload)`;
+
+      const thumb = document.createElement("div");
+      thumb.className = "img-lib-card-thumb img-checker";
+      const img = document.createElement("img");
+      img.src = it.thumbnail_url || buildImgMediaUrl(it.object_path);
+      img.alt = it.name || "Reference image";
+      thumb.appendChild(img);
+
+      const nameEl = document.createElement("div");
+      nameEl.className = "img-lib-card-name";
+      nameEl.textContent = it.name || it.object_path;
+
+      btn.appendChild(thumb);
+      btn.appendChild(nameEl);
+      btn.addEventListener("click", () => attachLibraryItemToImageStudio(it));
+      grid.appendChild(btn);
+    }});
+  }}
+
+  async function uploadImageStudioFiles(fileList) {{
+    const files = Array.from(fileList || []);
+    if (!files.length || imgState.uploading) return;
+    clearAlert();
+    const remaining = 10 - imgState.references.length;
+    if (remaining <= 0) {{
+      showAlert("Maximum 10 reference images reached. Remove a slot before uploading.", "warn");
+      return;
+    }}
+    if (files.length > remaining) {{
+      showAlert(`You can attach at most ${{remaining}} more image(s) (10-slot limit).`, "warn");
+      return;
+    }}
+    imgState.uploading = true;
+    const prevCount = imgState.references.length;
+    try {{
+      for (const file of files) {{
+        if (file.size > MAX_BYTES) {{
+          showAlert(`${{file.name}} exceeds the 25 MiB per-file upload limit.`, "error");
+          continue;
+        }}
+        const fd = new FormData();
+        fd.append("file", file, file.name);
+        const res = await apiFetch("/api/image-studio/uploads", {{
+          method: "POST",
+          body: fd,
+        }});
+        imgState.references.push({{
+          gcs_object_path: res.gcs_object_path,
+          source_kind: "studio_upload",
+          filename: res.filename || file.name,
+          width: Number(res.width || 0) || null,
+          height: Number(res.height || 0) || null,
+          has_alpha: Boolean(res.has_alpha),
+          preview_url: res.preview_url || buildImgMediaUrl(res.gcs_object_path),
+        }});
+      }}
+      syncImgAfterRefMutation(prevCount);
+    }} catch (err) {{
+      showAlert(err.message || "Failed to upload reference image.", "error");
+    }} finally {{
+      imgState.uploading = false;
+      if ($("imgUploadFileInput")) $("imgUploadFileInput").value = "";
+    }}
+  }}
+
+  function renderImgSizingControls() {{
+    const tier = imgState.resolutionTier === "1k" ? "1k" : "2k";
+    if ($("imgTier2kBtn")) $("imgTier2kBtn").classList.toggle("active", tier === "2k");
+    if ($("imgTier1kBtn")) $("imgTier1kBtn").classList.toggle("active", tier === "1k");
+
+    const sel = $("imgAspectSelect");
+    if (sel) {{
+      sel.textContent = "";
+      imgState.references.forEach((ref, idx) => {{
+        const k = idx + 1;
+        const opt = document.createElement("option");
+        opt.value = `match_image_${{k}}`;
+        if (ref.width > 0 && ref.height > 0) {{
+          const [mw, mh] = computeImgMatchDims(ref.width, ref.height, tier);
+          opt.textContent = `Match <image${{k}}> (${{mw}}×${{mh}})`;
+        }} else {{
+          opt.textContent = `Match <image${{k}}>`;
+        }}
+        sel.appendChild(opt);
+      }});
+      const presets = IMG_ASPECT_PRESETS[tier] || IMG_ASPECT_PRESETS["2k"];
+      presets.forEach(([ratio, w, h]) => {{
+        const opt = document.createElement("option");
+        opt.value = ratio;
+        opt.textContent = `${{ratio}} (${{w}}×${{h}})`;
+        sel.appendChild(opt);
+      }});
+      const hasVal = Array.from(sel.options).some((o) => o.value === imgState.aspectRatioSpec);
+      if (!hasVal) imgState.aspectRatioSpec = imgState.references.length > 0 ? "match_image_1" : "1:1";
+      sel.value = imgState.aspectRatioSpec;
+    }}
+
+    const [rw, rh] = resolveImgTargetDims();
+    if ($("imgResolvedSizeBadge")) $("imgResolvedSizeBadge").textContent = `${{rw}} × ${{rh}}`;
+  }}
+
+  function renderImgAdvancedControls() {{
+    const cfgVal = Number($("imgCfgScaleInput") ? $("imgCfgScaleInput").value : imgState.trueCfgScale);
+    const effCfg = Number.isFinite(cfgVal) ? cfgVal : 1.0;
+    imgState.trueCfgScale = effCfg;
+    const negEl = $("imgNegativePromptInput");
+    if (negEl) {{
+      const cfgOn = effCfg > 1.0;
+      negEl.disabled = !cfgOn;
+      negEl.placeholder = cfgOn
+        ? "Required when true_cfg_scale > 1.0 (e.g. blurry, distorted text)..."
+        : "Set true_cfg_scale > 1.0 to enable negative prompt...";
+    }}
+
+    const condSel = $("imgConditionResSelect");
+    const condHint = $("imgConditionResHint");
+    const n = imgState.references.length;
+    if (condSel) {{
+      const multiCap = n >= 4;
+      Array.from(condSel.options).forEach((opt) => {{
+        const v = Number(opt.value);
+        opt.disabled = multiCap && v > 1024;
+      }});
+      if (multiCap && Number(condSel.value) > 1024) {{
+        condSel.value = "1024";
+        imgState.conditionResolution = 1024;
+      }}
+    }}
+    if (condHint) {{
+      if (n >= 4) {{
+        condHint.textContent = "Locked to 1024 px with 4+ reference images for A100 VRAM headroom.";
+      }} else if (n === 0) {{
+        condHint.textContent = "Applies when 1–10 reference images are attached.";
+      }} else {{
+        condHint.textContent = "1024 px default; 1536/2048 px available for 1–3 high-detail edit references.";
+      }}
+    }}
+  }}
+
+  function renderImgActiveJobBanner() {{
+    const banner = $("imgActiveJobBanner");
+    const textEl = $("imgActiveJobText");
+    const fillEl = $("imgActiveJobBarFill");
+    const cancelBtn = $("imgCancelActiveJobBtn");
+    if (!banner || !textEl) return;
+
+    const active = imgState.activeJobId
+      ? imgState.jobs.find((j) => j.job_id === imgState.activeJobId)
+      : imgState.jobs.find((j) => j.status === "running" || j.status === "queued");
+
+    if (!active || (active.status !== "queued" && active.status !== "running")) {{
+      banner.classList.remove("show");
+      return;
+    }}
+
+    imgState.activeJobId = active.job_id;
+    banner.classList.add("show");
+    const prog = active.progress || {{}};
+    const stepCur = Number(prog.step_current || 0);
+    const stepTot = Number(prog.step_total || active.num_inference_steps || 40);
+    const imgIdx = Number(prog.image_index || 1);
+    const imgTot = Number(prog.image_total || active.num_images_per_prompt || 1);
+    const elapsed = Number(prog.elapsed_sec || 0);
+
+    if (active.status === "queued") {{
+      textEl.textContent = `Queued (${{active.job_id}}) — ${{prog.message || "waiting for live Colab worker"}}`;
+      if (fillEl) fillEl.style.width = "8%";
+    }} else {{
+      const cancelNote = active.cancel_requested ? " · Cancelling..." : "";
+      textEl.textContent = `Running · Image ${{imgIdx}}/${{imgTot}} · Step ${{stepCur}}/${{stepTot}} · ${{Math.round(elapsed)}}s elapsed${{cancelNote}}`;
+      const pct = stepTot > 0 ? Math.max(5, Math.min(100, Math.round((stepCur / stepTot) * 100))) : 25;
+      if (fillEl) fillEl.style.width = `${{pct}}%`;
+    }}
+    if (cancelBtn) cancelBtn.disabled = Boolean(active.cancel_requested && active.status === "running");
+  }}
+
+  function editImageStudioOutput(out) {{
+    if (!out || !out.gcs_object_path) return;
+    imgState.references = [{{
+      gcs_object_path: String(out.gcs_object_path),
+      source_kind: "job_output",
+      filename: String(out.filename || "output.png"),
+      width: Number(out.width || 0) || null,
+      height: Number(out.height || 0) || null,
+      has_alpha: Boolean(out.has_alpha),
+      preview_url: out.preview_url || buildImgMediaUrl(out.gcs_object_path),
+    }}];
+    imgState.aspectRatioSpec = "match_image_1";
+    imgState.aspectUserPickedFixed = false;
+    renderImgRefTray();
+    renderImgSizingControls();
+    renderImgAdvancedControls();
+    closeImgLightbox();
+    if ($("imgPromptInput")) {{
+      $("imgPromptInput").focus();
+      $("imgPromptInput").scrollIntoView({{ behavior: "smooth", block: "center" }});
+    }}
+    showAlert("Loaded output into Slot 1 (<image1>) with Match <image1>. Describe your edit and click Run Edit.", "info", {{ autoHideMs: 4000 }});
+  }}
+
+  function addImageStudioOutputAsRef(out) {{
+    if (!out || !out.gcs_object_path) return;
+    if (imgState.references.length >= 10) {{
+      showAlert("Maximum 10 reference images reached.", "warn");
+      return;
+    }}
+    const prevCount = imgState.references.length;
+    imgState.references.push({{
+      gcs_object_path: String(out.gcs_object_path),
+      source_kind: "job_output",
+      filename: String(out.filename || "output.png"),
+      width: Number(out.width || 0) || null,
+      height: Number(out.height || 0) || null,
+      has_alpha: Boolean(out.has_alpha),
+      preview_url: out.preview_url || buildImgMediaUrl(out.gcs_object_path),
+    }});
+    syncImgAfterRefMutation(prevCount);
+    showAlert(`Added output as <image${{imgState.references.length}}>.`, "info", {{ autoHideMs: 3000 }});
+  }}
+
+  function openImgLightbox(job, out) {{
+    if (!out) return;
+    imgState.lightboxTarget = {{ job, out }};
+    if ($("imgLightboxTitle")) $("imgLightboxTitle").textContent = out.filename || "Image Preview";
+    if ($("imgLightboxImg")) {{
+      $("imgLightboxImg").src = out.preview_url || buildImgMediaUrl(out.gcs_object_path);
+      $("imgLightboxImg").alt = (job && job.prompt) || out.filename || "Image preview";
+    }}
+    if ($("imgLightboxMeta")) {{
+      const parts = [
+        `${{out.width || (job && job.width) || "?"}}×${{out.height || (job && job.height) || "?"}}`,
+        out.has_alpha ? "RGBA (transparent)" : "RGB",
+        out.size_bytes ? fmtBytes(out.size_bytes) : "",
+        out.seed_used !== undefined ? `seed ${{out.seed_used}}` : "",
+      ].filter(Boolean);
+      $("imgLightboxMeta").textContent = parts.join(" · ");
+    }}
+    if ($("imgLightboxDownloadLink")) {{
+      $("imgLightboxDownloadLink").href = out.download_url || buildImgMediaUrl(out.gcs_object_path, true);
+    }}
+    if ($("imgLightboxModal")) $("imgLightboxModal").classList.add("open");
+  }}
+
+  function closeImgLightbox() {{
+    imgState.lightboxTarget = null;
+    if ($("imgLightboxModal")) $("imgLightboxModal").classList.remove("open");
+  }}
+
+  function openImgPromoteModal(job, out) {{
+    if (!job || !out) return;
+    imgState.promoteTarget = {{ job, out }};
+    const catSel = $("imgPromoteCategorySelect");
+    const subWrap = $("imgPromoteSubfolderWrap");
+    const fnInput = $("imgPromoteFilenameInput");
+    if (catSel) catSel.value = out.has_alpha ? "assets" : "people";
+    if (subWrap && catSel) subWrap.style.display = catSel.value === "assets" ? "block" : "none";
+    if (fnInput) {{
+      const base = String(out.filename || `out_${{out.index || 0}}.png`).replace(/\\.png$/i, "");
+      fnInput.value = `${{job.job_id}}_${{base}}.png`;
+    }}
+    if ($("imgPromoteModal")) $("imgPromoteModal").classList.add("open");
+  }}
+
+  function closeImgPromoteModal() {{
+    imgState.promoteTarget = null;
+    if ($("imgPromoteModal")) $("imgPromoteModal").classList.remove("open");
+  }}
+
+  async function submitImgPromote() {{
+    const target = imgState.promoteTarget;
+    if (!target || !target.job || !target.out) return;
+    const btn = $("imgPromoteSubmitBtn");
+    const cat = $("imgPromoteCategorySelect") ? $("imgPromoteCategorySelect").value : "assets";
+    const sub = cat === "assets" && $("imgPromoteSubfolderSelect") ? $("imgPromoteSubfolderSelect").value : null;
+    const fname = $("imgPromoteFilenameInput") ? $("imgPromoteFilenameInput").value.trim() : "";
+    const policy = $("imgPromoteConflictSelect") ? $("imgPromoteConflictSelect").value : "unique_suffix";
+    if (btn) {{ btn.disabled = true; btn.textContent = "Saving..."; }}
+    try {{
+      const res = await apiFetch(`/api/image-studio/jobs/${{encodeURIComponent(target.job.job_id)}}/promote`, {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{
+          output_index: Number(target.out.index || 0),
+          category: cat,
+          asset_subfolder: sub,
+          filename: fname || undefined,
+          conflict_policy: policy,
+        }}),
+      }});
+      closeImgPromoteModal();
+      showAlert(`Saved ${{res.filename}} to Reference Library (${{res.destination_gcs_path}}).`, "success", {{ autoHideMs: 5000 }});
+      await loadLibrary();
+      renderImgLibPicker();
+    }} catch (err) {{
+      showAlert(err.message || "Failed to save image to Reference Library.", "error");
+    }} finally {{
+      if (btn) {{ btn.disabled = false; btn.textContent = "Save PNG to Library"; }}
+    }}
+  }}
+
+  function renderImgGallery() {{
+    const list = $("imgJobsList");
+    const badge = $("imgGalleryCountBadge");
+    if (!list) return;
+    const jobs = imgState.jobs || [];
+    if (badge) badge.textContent = String(jobs.length);
+    list.textContent = "";
+
+    if (!jobs.length) {{
+      const empty = document.createElement("div");
+      empty.className = "empty-state";
+      const h3 = document.createElement("h3");
+      h3.textContent = "No Image Studio jobs yet";
+      const p = document.createElement("p");
+      p.textContent = "Enter a prompt on the left (optionally attaching 1–10 reference images) and click Generate Image.";
+      empty.appendChild(h3);
+      empty.appendChild(p);
+      list.appendChild(empty);
+      renderImgActiveJobBanner();
+      return;
+    }}
+
+    jobs.forEach((job) => {{
+      const card = document.createElement("article");
+      card.className = "img-job-card";
+      card.dataset.jobId = String(job.job_id || "");
+
+      const head = document.createElement("div");
+      head.className = "img-job-head";
+
+      const badges = document.createElement("div");
+      badges.className = "img-job-badges";
+
+      const stBadge = document.createElement("span");
+      const stLower = String(job.status || "queued").toLowerCase();
+      stBadge.className = `img-status-badge ${{stLower}}`;
+      stBadge.textContent = stLower;
+      badges.appendChild(stBadge);
+
+      const modeLbl = job.mode === "multi_ref" ? "Multi-Ref" : (job.mode === "single_edit" ? "Single Edit" : "T2I");
+      const modeChip = document.createElement("span");
+      modeChip.className = "meta-chip";
+      modeChip.textContent = `${{modeLbl}} · ${{job.width || "?"}}×${{job.height || "?"}}`;
+      badges.appendChild(modeChip);
+
+      const paramChip = document.createElement("span");
+      paramChip.className = "meta-chip";
+      const dur = job.timings && Number(job.timings.total_sec) > 0 ? ` · ${{Number(job.timings.total_sec).toFixed(1)}}s` : "";
+      paramChip.textContent = `${{job.num_inference_steps || 40}} steps · seed ${{job.seed ?? "?"}}${{dur}}`;
+      badges.appendChild(paramChip);
+
+      if (job.transparent_background) {{
+        const rgbaChip = document.createElement("span");
+        rgbaChip.className = "img-rgba-pill";
+        rgbaChip.textContent = "RGBA";
+        badges.appendChild(rgbaChip);
+      }}
+
+      const headActions = document.createElement("div");
+      headActions.style.display = "flex";
+      headActions.style.gap = "6px";
+      headActions.style.alignItems = "center";
+
+      if (job.created_at) {{
+        const dt = document.createElement("span");
+        dt.style.fontSize = "11px";
+        dt.style.color = "var(--text-muted)";
+        dt.textContent = fmtDate(job.created_at);
+        headActions.appendChild(dt);
+      }}
+
+      if (stLower === "queued" || stLower === "running") {{
+        const cBtn = document.createElement("button");
+        cBtn.type = "button";
+        cBtn.className = "btn-xs btn-amber";
+        cBtn.dataset.action = "cancel-job";
+        cBtn.textContent = job.cancel_requested ? "Cancelling..." : "Cancel";
+        cBtn.disabled = Boolean(job.cancel_requested && stLower === "running");
+        cBtn.addEventListener("click", () => cancelImageStudioJob(job.job_id));
+        headActions.appendChild(cBtn);
+      }}
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn-xs btn-ghost";
+      delBtn.dataset.action = "delete-job";
+      delBtn.textContent = "Delete Job";
+      delBtn.addEventListener("click", () => deleteImageStudioJob(job.job_id));
+      headActions.appendChild(delBtn);
+
+      head.appendChild(badges);
+      head.appendChild(headActions);
+      card.appendChild(head);
+
+      const promptEl = document.createElement("div");
+      promptEl.className = "img-job-prompt";
+      promptEl.textContent = String(job.prompt || "");
+      card.appendChild(promptEl);
+
+      if (job.error && (job.error.message || job.error.code)) {{
+        const errEl = document.createElement("div");
+        errEl.className = "img-job-error";
+        errEl.textContent = `[${{job.error.code || "ERROR"}}] ${{job.error.message || ""}}`;
+        card.appendChild(errEl);
+      }}
+
+      const outputs = Array.isArray(job.outputs) ? job.outputs : [];
+      if (outputs.length) {{
+        const grid = document.createElement("div");
+        grid.className = "img-outputs-grid";
+
+        outputs.forEach((out) => {{
+          const oCard = document.createElement("div");
+          oCard.className = "img-output-card";
+
+          const thumb = document.createElement("div");
+          thumb.className = "img-output-thumb img-checker";
+          thumb.title = "Click to inspect full-resolution PNG";
+          const oImg = document.createElement("img");
+          oImg.src = out.preview_url || buildImgMediaUrl(out.gcs_object_path);
+          oImg.alt = out.filename || "Generated output";
+          thumb.appendChild(oImg);
+          if (out.has_alpha) {{
+            const aPill = document.createElement("span");
+            aPill.className = "img-rgba-pill img-output-rgba-tag";
+            aPill.textContent = "RGBA";
+            thumb.appendChild(aPill);
+          }}
+          thumb.addEventListener("click", () => openImgLightbox(job, out));
+          oCard.appendChild(thumb);
+
+          const metaRow = document.createElement("div");
+          metaRow.className = "img-output-meta";
+          const mLeft = document.createElement("span");
+          mLeft.textContent = `${{out.width || job.width || "?"}}×${{out.height || job.height || "?"}}`;
+          const mRight = document.createElement("span");
+          mRight.textContent = out.size_bytes ? fmtBytes(out.size_bytes) : "";
+          metaRow.appendChild(mLeft);
+          metaRow.appendChild(mRight);
+          oCard.appendChild(metaRow);
+
+          const actRow = document.createElement("div");
+          actRow.className = "img-output-actions";
+
+          const editBtn = document.createElement("button");
+          editBtn.type = "button";
+          editBtn.className = "btn-xs btn-primary";
+          editBtn.dataset.action = "edit-output";
+          editBtn.textContent = "Edit This Image";
+          editBtn.addEventListener("click", () => editImageStudioOutput(out));
+          actRow.appendChild(editBtn);
+
+          const addRefBtn = document.createElement("button");
+          addRefBtn.type = "button";
+          addRefBtn.className = "btn-xs btn-blue";
+          addRefBtn.dataset.action = "add-ref-output";
+          addRefBtn.textContent = "Add as Reference";
+          addRefBtn.addEventListener("click", () => addImageStudioOutputAsRef(out));
+          actRow.appendChild(addRefBtn);
+
+          const promBtn = document.createElement("button");
+          promBtn.type = "button";
+          promBtn.className = "btn-xs btn-success";
+          promBtn.dataset.action = "promote-output";
+          promBtn.textContent = "Save to Reference Library";
+          promBtn.addEventListener("click", () => openImgPromoteModal(job, out));
+          actRow.appendChild(promBtn);
+
+          const dlLink = document.createElement("a");
+          dlLink.className = "btn-xs btn-ghost";
+          dlLink.style.textDecoration = "none";
+          dlLink.href = out.download_url || buildImgMediaUrl(out.gcs_object_path, true);
+          dlLink.download = out.filename || "output.png";
+          dlLink.textContent = "Download PNG";
+          actRow.appendChild(dlLink);
+
+          oCard.appendChild(actRow);
+          grid.appendChild(oCard);
+        }});
+
+        card.appendChild(grid);
+      }}
+
+      list.appendChild(card);
+    }});
+
+    renderImgActiveJobBanner();
+  }}
+
+  async function loadImageStudioJobs() {{
+    try {{
+      const res = await apiFetch("/api/image-studio/jobs?limit=50");
+      imgState.jobs = Array.isArray(res.jobs) ? res.jobs : [];
+      const active = imgState.jobs.find((j) => j.status === "running" || j.status === "queued");
+      imgState.activeJobId = active ? active.job_id : null;
+      renderImgGallery();
+      renderImgSessionBar();
+      if (imgState.activeJobId && kcState.activeWorkspace === "image") {{
+        scheduleImgJobPoll();
+      }}
+    }} catch (err) {{
+      if (kcState.activeWorkspace === "image") {{
+        showAlert(err.message || "Failed to load Image Studio jobs.", "error");
+      }}
+    }}
+  }}
+
+  async function pollActiveImageStudioJob() {{
+    if (!imgState.activeJobId || imgState.jobPollInFlight) return;
+    imgState.jobPollInFlight = true;
+    const jid = imgState.activeJobId;
+    try {{
+      const res = await apiFetch(`/api/image-studio/jobs/${{encodeURIComponent(jid)}}`);
+      const updated = res && res.job;
+      if (updated) {{
+        const idx = imgState.jobs.findIndex((j) => j.job_id === jid);
+        if (idx >= 0) imgState.jobs[idx] = updated;
+        else imgState.jobs.unshift(updated);
+        if (updated.status !== "queued" && updated.status !== "running") {{
+          imgState.activeJobId = null;
+          await loadImageStudioJobs();
+          return;
+        }}
+        renderImgActiveJobBanner();
+        renderImgSessionBar();
+      }}
+    }} catch (_err) {{
+      // Keep quiet on transient poll miss
+    }} finally {{
+      imgState.jobPollInFlight = false;
+    }}
+  }}
+
+  async function submitImageStudioJob() {{
+    clearAlert();
+    const promptVal = ($("imgPromptInput") ? $("imgPromptInput").value : "").trim();
+    if (!promptVal) {{
+      showAlert("Prompt is required before generating or editing an image.", "warn");
+      if ($("imgPromptInput")) $("imgPromptInput").focus();
+      return;
+    }}
+    const stepsRaw = Number($("imgStepsInput") ? $("imgStepsInput").value : 40);
+    if (!Number.isInteger(stepsRaw) || stepsRaw < 10 || stepsRaw > 60) {{
+      showAlert("Steps must be an integer between 10 and 60.", "warn");
+      return;
+    }}
+    const cfgRaw = Number($("imgCfgScaleInput") ? $("imgCfgScaleInput").value : 1.0);
+    if (!Number.isFinite(cfgRaw) || cfgRaw < 1.0 || cfgRaw > 10.0) {{
+      showAlert("true_cfg_scale must be between 1.0 and 10.0.", "warn");
+      return;
+    }}
+    const negRaw = ($("imgNegativePromptInput") ? $("imgNegativePromptInput").value : "").trim();
+    if (cfgRaw > 1.0 && !negRaw) {{
+      showAlert("Enter a Negative Prompt when true_cfg_scale > 1.0 (or set true_cfg_scale back to 1.0).", "warn");
+      return;
+    }}
+    const seedStr = ($("imgSeedInput") ? $("imgSeedInput").value : "").trim();
+    let seedVal = null;
+    if (seedStr !== "") {{
+      if (!/^\\d+$/.test(seedStr)) {{
+        showAlert("Seed must be blank (random) or a non-negative integer (0..2147483647).", "warn");
+        return;
+      }}
+      seedVal = Number(seedStr);
+    }}
+    const numImages = Number($("imgNumImagesSelect") ? $("imgNumImagesSelect").value : 1) || 1;
+    const condRes = imgState.references.length >= 4
+      ? 1024
+      : (Number($("imgConditionResSelect") ? $("imgConditionResSelect").value : 1024) || 1024);
+
+    const payload = {{
+      prompt: promptVal,
+      references: imgState.references.map((r) => ({{
+        gcs_object_path: r.gcs_object_path,
+        source_kind: r.source_kind,
+        filename: r.filename,
+        width: r.width || undefined,
+        height: r.height || undefined,
+        has_alpha: Boolean(r.has_alpha),
+      }})),
+      resolution_tier: imgState.resolutionTier,
+      aspect_ratio_spec: imgState.aspectRatioSpec,
+      transparent_background: Boolean($("imgTransparentCheck") && $("imgTransparentCheck").checked),
+      condition_resolution: condRes,
+      num_inference_steps: stepsRaw,
+      true_cfg_scale: cfgRaw,
+      negative_prompt: cfgRaw > 1.0 ? negRaw : null,
+      num_images_per_prompt: numImages,
+      seed: seedVal,
+      use_kv_cache: true,
+    }};
+
+    imgState.submitting = true;
+    const btn = $("imgSubmitBtn");
+    if (btn) {{ btn.disabled = true; btn.textContent = "Submitting..."; }}
+    try {{
+      const res = await apiFetch("/api/image-studio/jobs", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify(payload),
+      }});
+      if (res && res.job) {{
+        imgState.jobs.unshift(res.job);
+        imgState.activeJobId = res.job.job_id;
+        renderImgGallery();
+        renderImgSessionBar();
+        scheduleImgJobPoll();
+        showAlert(`Queued ${{res.job.job_id}} (${{res.job.width}}×${{res.job.height}}, ${{res.job.num_inference_steps}} steps).`, "success", {{ autoHideMs: 4000 }});
+      }}
+    }} catch (err) {{
+      showAlert(err.message || "Failed to enqueue Image Studio job.", "error");
+    }} finally {{
+      imgState.submitting = false;
+      if (btn) {{
+        btn.disabled = false;
+        btn.textContent = imgState.references.length === 0 ? "Generate Image" : "Run Edit";
+      }}
+    }}
+  }}
+
+  async function cancelImageStudioJob(jobId) {{
+    if (!jobId) return;
+    try {{
+      const res = await apiFetch(`/api/image-studio/jobs/${{encodeURIComponent(jobId)}}/cancel`, {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{}}),
+      }});
+      showAlert(
+        res && res.cancelled_immediately
+          ? `Cancelled queued job ${{jobId}}.`
+          : `Cancel signal sent to running job ${{jobId}}.`,
+        "info",
+        {{ autoHideMs: 4000 }}
+      );
+      await loadImageStudioJobs();
+    }} catch (err) {{
+      showAlert(err.message || "Failed to cancel job.", "error");
+    }}
+  }}
+
+  async function deleteImageStudioJob(jobId) {{
+    if (!jobId) return;
+    try {{
+      await apiFetch(`/api/image-studio/jobs/${{encodeURIComponent(jobId)}}`, {{
+        method: "DELETE",
+      }});
+      imgState.jobs = imgState.jobs.filter((j) => j.job_id !== jobId);
+      if (imgState.activeJobId === jobId) imgState.activeJobId = null;
+      renderImgGallery();
+      showAlert(`Deleted job ${{jobId}} (promoted Reference Library assets untouched).`, "info", {{ autoHideMs: 3500 }});
+    }} catch (err) {{
+      showAlert(err.message || "Failed to delete job.", "error");
+    }}
+  }}
+
+  // Image Studio Event Bindings
+  if ($("imgBootOpenColabBtn")) $("imgBootOpenColabBtn").addEventListener("click", () => bootImageStudioSession("open_tab"));
+  if ($("imgBootAutorunBtn")) $("imgBootAutorunBtn").addEventListener("click", () => bootImageStudioSession("autorun"));
+  if ($("imgShutdownGpuBtn")) $("imgShutdownGpuBtn").addEventListener("click", () => shutdownImageStudioSession(false));
+  if ($("imgStopAutorunBtn")) $("imgStopAutorunBtn").addEventListener("click", () => shutdownImageStudioSession(true));
+  if ($("imgToggleLibPickerBtn")) {{
+    $("imgToggleLibPickerBtn").addEventListener("click", () => {{
+      imgState.libPickerOpen = !imgState.libPickerOpen;
+      renderImgLibPicker();
+      if (imgState.libPickerOpen && isGcsReady() && !(state.counts && state.counts.total > 0)) {{
+        loadLibrary();
+      }}
+    }});
+  }}
+  if ($("imgClearRefsBtn")) {{
+    $("imgClearRefsBtn").addEventListener("click", () => {{
+      const prev = imgState.references.length;
+      imgState.references = [];
+      syncImgAfterRefMutation(prev);
+    }});
+  }}
+  if ($("imgLibCategoryTabs")) {{
+    $("imgLibCategoryTabs").addEventListener("click", (ev) => {{
+      const btn = ev.target.closest("button[data-img-lib-cat]");
+      if (!btn) return;
+      imgState.libPickerCategory = btn.dataset.imgLibCat || "people";
+      imgState.libPickerSubfolder = "all";
+      renderImgLibPicker();
+    }});
+  }}
+  if ($("imgLibSubfolderTabs")) {{
+    $("imgLibSubfolderTabs").addEventListener("click", (ev) => {{
+      const btn = ev.target.closest("button[data-img-lib-sub]");
+      if (!btn) return;
+      imgState.libPickerSubfolder = btn.dataset.imgLibSub || "all";
+      renderImgLibPicker();
+    }});
+  }}
+  if ($("imgUploadDropzone") && $("imgUploadFileInput")) {{
+    const dz = $("imgUploadDropzone");
+    const fi = $("imgUploadFileInput");
+    dz.addEventListener("click", () => fi.click());
+    dz.addEventListener("keydown", (ev) => {{
+      if (ev.key === "Enter" || ev.key === " ") {{ ev.preventDefault(); fi.click(); }}
+    }});
+    dz.addEventListener("dragover", (ev) => {{ ev.preventDefault(); dz.classList.add("dragover"); }});
+    dz.addEventListener("dragleave", () => dz.classList.remove("dragover"));
+    dz.addEventListener("drop", (ev) => {{
+      ev.preventDefault();
+      dz.classList.remove("dragover");
+      if (ev.dataTransfer && ev.dataTransfer.files) uploadImageStudioFiles(ev.dataTransfer.files);
+    }});
+    fi.addEventListener("change", () => {{
+      if (fi.files && fi.files.length) uploadImageStudioFiles(fi.files);
+    }});
+  }}
+  if ($("imgTier2kBtn")) {{
+    $("imgTier2kBtn").addEventListener("click", () => {{
+      imgState.resolutionTier = "2k";
+      renderImgSizingControls();
+    }});
+  }}
+  if ($("imgTier1kBtn")) {{
+    $("imgTier1kBtn").addEventListener("click", () => {{
+      imgState.resolutionTier = "1k";
+      renderImgSizingControls();
+    }});
+  }}
+  if ($("imgAspectSelect")) {{
+    $("imgAspectSelect").addEventListener("change", () => {{
+      const val = $("imgAspectSelect").value || "1:1";
+      imgState.aspectRatioSpec = val;
+      imgState.aspectUserPickedFixed = !val.startsWith("match_image_");
+      renderImgSizingControls();
+    }});
+  }}
+  if ($("imgCfgScaleInput")) $("imgCfgScaleInput").addEventListener("input", renderImgAdvancedControls);
+  if ($("imgConditionResSelect")) {{
+    $("imgConditionResSelect").addEventListener("change", () => {{
+      imgState.conditionResolution = Number($("imgConditionResSelect").value || 1024);
+    }});
+  }}
+  if ($("imgSubmitBtn")) $("imgSubmitBtn").addEventListener("click", submitImageStudioJob);
+  if ($("imgCancelActiveJobBtn")) {{
+    $("imgCancelActiveJobBtn").addEventListener("click", () => cancelImageStudioJob(imgState.activeJobId));
+  }}
+  if ($("imgRefreshGalleryBtn")) $("imgRefreshGalleryBtn").addEventListener("click", loadImageStudioJobs);
+  if ($("imgLightboxCloseBtn")) $("imgLightboxCloseBtn").addEventListener("click", closeImgLightbox);
+  if ($("imgLightboxEditBtn")) {{
+    $("imgLightboxEditBtn").addEventListener("click", () => {{
+      if (imgState.lightboxTarget && imgState.lightboxTarget.out) {{
+        editImageStudioOutput(imgState.lightboxTarget.out);
+      }}
+    }});
+  }}
+  if ($("imgLightboxModal")) {{
+    $("imgLightboxModal").addEventListener("click", (ev) => {{
+      if (ev.target === $("imgLightboxModal")) closeImgLightbox();
+    }});
+  }}
+  if ($("imgPromoteCloseBtn")) $("imgPromoteCloseBtn").addEventListener("click", closeImgPromoteModal);
+  if ($("imgPromoteCancelBtn")) $("imgPromoteCancelBtn").addEventListener("click", closeImgPromoteModal);
+  if ($("imgPromoteSubmitBtn")) $("imgPromoteSubmitBtn").addEventListener("click", submitImgPromote);
+  if ($("imgPromoteCategorySelect")) {{
+    $("imgPromoteCategorySelect").addEventListener("change", () => {{
+      const isAssets = $("imgPromoteCategorySelect").value === "assets";
+      if ($("imgPromoteSubfolderWrap")) $("imgPromoteSubfolderWrap").style.display = isAssets ? "block" : "none";
+    }});
+  }}
+  if ($("imgPromoteModal")) {{
+    $("imgPromoteModal").addEventListener("click", (ev) => {{
+      if (ev.target === $("imgPromoteModal")) closeImgPromoteModal();
+    }});
+  }}
+  document.addEventListener("keydown", (ev) => {{
+    if (ev.key === "Escape") {{
+      if ($("imgLightboxModal") && $("imgLightboxModal").classList.contains("open")) closeImgLightbox();
+      if ($("imgPromoteModal") && $("imgPromoteModal").classList.contains("open")) closeImgPromoteModal();
+    }}
+  }});
+
   // Inspect post-OAuth query notices & optional workspace/channel deep link
   const qs = new URLSearchParams(window.location.search);
+  const initialWsParam = (qs.get("workspace") || qs.get("ws") || "").trim().toLowerCase();
+  const cleanUrlAfterNotice = initialWsParam === "image" ? "/?workspace=image" : "/";
   if (qs.get("auth_notice") === "connected") {{
     showAlert("Google Drive connected! Publish & Open in Colab will now open your pre-filled notebook in 1 click.", "success", {{ autoHideMs: 6000 }});
-    window.history.replaceState({{}}, "", "/");
+    window.history.replaceState({{}}, "", cleanUrlAfterNotice);
   }} else if (qs.get("auth_notice") === "cancelled") {{
     showAlert("Google sign-in was cancelled or denied. Click Connect Google Drive to try again.", "warn");
-    window.history.replaceState({{}}, "", "/");
+    window.history.replaceState({{}}, "", cleanUrlAfterNotice);
   }} else if (qs.get("auth_notice") === "error") {{
     showAlert(qs.get("auth_message") || "Google sign-in failed. Please try again.", "error", {{ persistent: true }});
-    window.history.replaceState({{}}, "", "/");
+    window.history.replaceState({{}}, "", cleanUrlAfterNotice);
   }}
 
   loadStatus();
+  if (initialWsParam === "image") {{
+    setStudioWorkspace("image");
+  }}
   loadChannelList().then(() => {{
-    const wsParam = qs.get("ws");
+    if (initialWsParam === "image") return;
     const channelParam = (qs.get("channel") || "").trim().toLowerCase();
     if (channelParam) {{
       kcState.channelId = channelParam;
       const foundCh = (kcState.channels || []).find((c) => c.channel_id === channelParam);
       if (foundCh && foundCh.channel_kind) kcState.channelKind = foundCh.channel_kind;
     }}
-    if (wsParam === "channels" || wsParam === "knightcore" || channelParam) {{
+    if (initialWsParam === "channels" || initialWsParam === "knightcore" || channelParam) {{
       setStudioWorkspace("knightcore");
       return;
     }}
@@ -17559,6 +19509,33 @@ class WatermarkJobManager:
                 self._active_count = max(0, self._active_count - 1)
 
 
+def _build_image_studio_media_url(gcs_object_path: str, *, download: bool = False) -> str:
+    url = f"/api/image-studio/media?path={urllib.parse.quote(str(gcs_object_path), safe='')}"
+    if download:
+        url += "&download=1"
+    return url
+
+
+def _enrich_image_studio_job(job_doc: Mapping[str, Any]) -> Dict[str, Any]:
+    enriched = _deep_clone_json_obj(job_doc)
+    refs = enriched.get("references")
+    if isinstance(refs, list):
+        for ref in refs:
+            if isinstance(ref, dict):
+                obj_p = str(ref.get("gcs_object_path") or "").strip()
+                if obj_p:
+                    ref["preview_url"] = _build_image_studio_media_url(obj_p)
+    outs = enriched.get("outputs")
+    if isinstance(outs, list):
+        for out in outs:
+            if isinstance(out, dict):
+                obj_p = str(out.get("gcs_object_path") or "").strip()
+                if obj_p:
+                    out["preview_url"] = _build_image_studio_media_url(obj_p)
+                    out["download_url"] = _build_image_studio_media_url(obj_p, download=True)
+    return enriched
+
+
 class FilmsLocalServer:
     """
     Loopback-only (`127.0.0.1`) multi-threaded HTTP server backed by GCS Single Source of Truth:
@@ -17584,6 +19561,8 @@ class FilmsLocalServer:
         colab_worker_fn: Optional[Callable[..., None]] = None,
         batch_worker_fn: Optional[Callable[..., Any]] = None,
         drive_sync_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+        image_studio_worker_fn: Optional[Callable[..., Any]] = None,
+        image_studio_now_fn: Optional[Callable[[], float]] = None,
     ) -> None:
         self.env: Optional[Dict[str, str]] = dict(env) if env is not None else None
         self._config_override: Optional[Dict[str, Any]] = dict(config) if isinstance(config, Mapping) else None
@@ -17598,8 +19577,11 @@ class FilmsLocalServer:
         self._colab_worker_fn = colab_worker_fn
         self._batch_worker_fn = batch_worker_fn
         self._drive_sync_fn = drive_sync_fn
+        self._image_studio_worker_fn = image_studio_worker_fn
+        self._image_studio_now_fn = image_studio_now_fn
         self._gcs_store: Any = gcs_store
         self._channel_store: Any = None
+        self._image_studio_store: Any = None
         self._upload_semaphore = threading.BoundedSemaphore(MAX_CONCURRENT_UPLOADS)
 
         self.bootstrap_token: str = secrets.token_urlsafe(32)
@@ -17647,9 +19629,10 @@ class FilmsLocalServer:
             except Exception:
                 pass
             try:
-                from platodoom.films_colab import stop_episode_colab_autorun
+                from platodoom.films_colab import stop_episode_colab_autorun, stop_image_studio_colab_autorun
 
                 stop_episode_colab_autorun(wait_sec=0.5)
+                stop_image_studio_colab_autorun(wait_sec=0.5)
             except Exception:
                 pass
             try:
@@ -17689,7 +19672,20 @@ class FilmsLocalServer:
     def _reset_gcs_clients(self) -> None:
         self._gcs_store = None
         self._channel_store = None
+        self._image_studio_store = None
         self.thumbnail_cache.clear()
+
+    def _get_image_studio_store(self) -> Any:
+        if self._image_studio_store is None:
+            from platodoom.image_studio import ImageStudioGCSStore
+
+            self._image_studio_store = ImageStudioGCSStore(
+                self._get_gcs_store(),
+                config=self._config_override,
+                env=self.env,
+                now_fn=self._image_studio_now_fn,
+            )
+        return self._image_studio_store
 
     def _get_channel_store(self) -> Any:
         if self._channel_store is None:
@@ -18207,12 +20203,14 @@ class FilmsLocalServer:
         workspace: Optional[str] = None,
         channel_id: Optional[str] = None,
     ) -> str:
-        params: List[Tuple[str, str]] = [("token", self.bootstrap_token)]
-        if workspace:
-            ws = str(workspace).strip().lower()
+        ws = str(workspace or "").strip().lower()
+        if ws == "image":
+            params: List[Tuple[str, str]] = [("workspace", "image"), ("token", self.bootstrap_token)]
+        else:
+            params = [("token", self.bootstrap_token)]
             if ws in ("channels", "knightcore", "library"):
                 params.append(("ws", ws))
-        if channel_id:
+        if channel_id and ws != "image":
             params.append(("channel", str(channel_id).strip().lower()))
         return f"http://127.0.0.1:{self.port}/launch?{urllib.parse.urlencode(params)}"
 
@@ -18285,6 +20283,7 @@ class FilmsLocalServer:
             "character_swap_notebook": "notebooks/MiniMax_H3_Character_Swap.ipynb",
             "episode_batch_notebook": "notebooks/MiniMax_H3_Episode_Batch.ipynb",
             "character_swap_batch_notebook": "notebooks/MiniMax_H3_Character_Swap_Batch.ipynb",
+            "image_studio_notebook": "notebooks/Qwen_Image_2_1_Studio.ipynb",
             "root_web_link": gcs_console_url,
             "default_conflict_policy": self._get_default_conflict_policy(),
         }
@@ -18477,11 +20476,13 @@ class FilmsLocalServer:
                             )
                             return
                         redir_params: List[Tuple[str, str]] = []
-                        ws_q = str(query.get("ws") or "").strip().lower()
-                        if ws_q in ("channels", "knightcore", "library"):
+                        ws_q = str(query.get("workspace") or query.get("ws") or "").strip().lower()
+                        if ws_q == "image":
+                            redir_params.append(("workspace", "image"))
+                        elif ws_q in ("channels", "knightcore", "library"):
                             redir_params.append(("ws", ws_q))
                         ch_q = str(query.get("channel") or "").strip().lower()
-                        if ch_q:
+                        if ch_q and ws_q != "image":
                             try:
                                 from platodoom.channels import validate_channel_id
 
@@ -18502,9 +20503,11 @@ class FilmsLocalServer:
                         ]
                         ret_ws = str(res.get("return_ws") or "").strip().lower()
                         ret_ch = str(res.get("return_channel") or "").strip().lower()
-                        if ret_ws in ("channels", "knightcore", "library"):
+                        if ret_ws == "image":
+                            cb_params.append(("workspace", "image"))
+                        elif ret_ws in ("channels", "knightcore", "library"):
                             cb_params.append(("ws", ret_ws))
-                        if ret_ch:
+                        if ret_ch and ret_ws != "image":
                             try:
                                 from platodoom.channels import validate_channel_id
 
@@ -20585,6 +22588,278 @@ class FilmsLocalServer:
                             )
                             return
 
+                        # --- FS-037 Part 2: Qwen/Qwen-Image-2.1 Live Image Studio Loopback API ---
+                        if method == "GET" and route == "/api/image-studio/status":
+                            res = owner._get_image_studio_store().get_session_status(reconcile_stale_jobs=True)
+                            self._send_json(200, res)
+                            return
+
+                        if method == "POST" and route == "/api/image-studio/session/boot":
+                            body = self._read_json_body()
+                            raw_mode = body.get("mode") if ("mode" in body and body.get("mode") is not None) else "open_tab"
+                            if not isinstance(raw_mode, str) or not raw_mode.strip():
+                                raise FilmsValidationError(
+                                    "INVALID_COLAB_MODE",
+                                    f"Unsupported Image Studio Colab launch mode {raw_mode!r}. Use 'open_tab' or 'autorun'.",
+                                    status_code=400,
+                                )
+                            idle_arg = (
+                                body["idle_timeout_min"]
+                                if ("idle_timeout_min" in body and body.get("idle_timeout_min") is not None)
+                                else 30
+                            )
+                            soft_arg = (
+                                body["session_soft_limit_sec"]
+                                if ("session_soft_limit_sec" in body and body.get("session_soft_limit_sec") is not None)
+                                else 28800
+                            )
+                            res = owner._get_image_studio_store().boot_session(
+                                mode=raw_mode,
+                                idle_timeout_min=idle_arg,
+                                session_soft_limit_sec=soft_arg,
+                                headless=bool(body.get("headless", False)),
+                                worker_fn=owner._image_studio_worker_fn,
+                                drive_sync_fn=owner._drive_sync_fn,
+                            )
+                            self._send_json(200, res)
+                            return
+
+                        if method == "POST" and route == "/api/image-studio/session/shutdown":
+                            body = self._read_json_body()
+                            if body.get("stop_autorun_only") is True:
+                                from platodoom.films_colab import stop_image_studio_colab_autorun
+
+                                ar = stop_image_studio_colab_autorun(wait_sec=1.0)
+                                self._send_json(
+                                    200,
+                                    {
+                                        "ok": True,
+                                        "action": "stop_autorun",
+                                        "autorun_stopped": True,
+                                        "autorun": ar,
+                                    },
+                                )
+                                return
+                            store = owner._get_image_studio_store()
+                            if "stop_autorun" in body and body.get("stop_autorun") is not None:
+                                stop_ar = bool(body["stop_autorun"])
+                            else:
+                                st_now = store.get_session_status(reconcile_stale_jobs=False)
+                                stop_ar = (not bool(st_now.get("is_live"))) and bool(
+                                    (st_now.get("autorun") or {}).get("active")
+                                )
+                            res = store.request_shutdown(
+                                session_id=body.get("session_id"),
+                                stop_autorun=stop_ar,
+                            )
+                            self._send_json(200, res)
+                            return
+
+                        if method == "POST" and route == "/api/image-studio/uploads":
+                            ctype = str(self.headers.get("Content-Type") or "")
+                            cl_raw = self.headers.get("Content-Length")
+                            try:
+                                content_len = int(cl_raw) if cl_raw is not None else 0
+                            except ValueError as exc:
+                                raise FilmsValidationError(
+                                    "INVALID_CONTENT_LENGTH", "Malformed Content-Length header."
+                                ) from exc
+                            if content_len < 0:
+                                raise FilmsValidationError("INVALID_CONTENT_LENGTH", "Negative Content-Length header.")
+                            if content_len == 0:
+                                raise FilmsValidationError(
+                                    "MISSING_FILE", "No image file provided for Image Studio upload.", status_code=400
+                                )
+                            raw_hdr_fname = str(
+                                self.headers.get("X-Platodoom-Filename") or query.get("filename") or "reference.png"
+                            )
+                            fallback_fname = urllib.parse.unquote(raw_hdr_fname)
+                            _fields, streamed_files = _stream_upload_to_temp_files(
+                                self.rfile,
+                                ctype,
+                                content_len,
+                                max_body_bytes=MAX_UPLOAD_BODY_BYTES,
+                                max_file_bytes=MAX_UPLOAD_FILE_BYTES,
+                                fallback_filename=fallback_fname,
+                            )
+                            try:
+                                uploaded_entry = streamed_files.get("file") or (
+                                    next(iter(streamed_files.values())) if streamed_files else None
+                                )
+                                if uploaded_entry is None:
+                                    raise FilmsValidationError(
+                                        "MISSING_FILE",
+                                        "No image file provided in Image Studio upload.",
+                                        status_code=400,
+                                    )
+                                filename, temp_path, _file_size = uploaded_entry
+                                raw_bytes = temp_path.read_bytes()
+                            finally:
+                                for _fn, tp, _sz in streamed_files.values():
+                                    try:
+                                        tp.unlink(missing_ok=True)
+                                    except OSError:
+                                        pass
+                            res = owner._get_image_studio_store().upload_reference_image(raw_bytes, filename)
+                            res["preview_url"] = _build_image_studio_media_url(res["gcs_object_path"])
+                            self._send_json(200, res)
+                            return
+
+                        if method == "GET" and route == "/api/image-studio/jobs":
+                            raw_limit = str(query.get("limit") or "").strip()
+                            eff_limit = 50
+                            if raw_limit:
+                                try:
+                                    eff_limit = int(raw_limit)
+                                except ValueError as exc:
+                                    raise FilmsValidationError(
+                                        "INVALID_LIMIT",
+                                        f"limit must be an integer (got {raw_limit!r}).",
+                                        status_code=400,
+                                    ) from exc
+                                if eff_limit < 1 or eff_limit > 200:
+                                    raise FilmsValidationError(
+                                        "INVALID_LIMIT",
+                                        f"limit must be between 1 and 200 (got {eff_limit}).",
+                                        status_code=400,
+                                    )
+                            if not owner._get_gcs_store().configured:
+                                self._send_json(
+                                    200,
+                                    {
+                                        "ok": True,
+                                        "configured": False,
+                                        "jobs": [],
+                                        "count": 0,
+                                        "limit": eff_limit,
+                                    },
+                                )
+                                return
+                            res = owner._get_image_studio_store().list_jobs(limit=eff_limit)
+                            res["jobs"] = [_enrich_image_studio_job(j) for j in (res.get("jobs") or [])]
+                            self._send_json(200, res)
+                            return
+
+                        if method == "POST" and route == "/api/image-studio/jobs":
+                            body = self._read_json_body()
+                            res = owner._get_image_studio_store().create_job(body)
+                            if isinstance(res.get("job"), Mapping):
+                                res["job"] = _enrich_image_studio_job(res["job"])
+                            self._send_json(200, res)
+                            return
+
+                        img_cancel_m = re.fullmatch(r"/api/image-studio/jobs/([^/]+)/cancel", route)
+                        if method == "POST" and img_cancel_m:
+                            self._read_json_body()
+                            jid = urllib.parse.unquote(img_cancel_m.group(1)).strip()
+                            res = owner._get_image_studio_store().cancel_job(jid)
+                            if isinstance(res.get("job"), Mapping):
+                                res["job"] = _enrich_image_studio_job(res["job"])
+                            self._send_json(200, res)
+                            return
+
+                        img_promote_m = re.fullmatch(r"/api/image-studio/jobs/([^/]+)/promote", route)
+                        if method == "POST" and img_promote_m:
+                            from platodoom.gcs_storage import encode_object_id
+
+                            jid = urllib.parse.unquote(img_promote_m.group(1)).strip()
+                            body = self._read_json_body()
+                            out_idx = (
+                                body["output_index"]
+                                if ("output_index" in body and body.get("output_index") is not None)
+                                else 0
+                            )
+                            res = owner._get_image_studio_store().promote_output_to_reference_library(
+                                jid,
+                                output_index=out_idx,
+                                category=str(body.get("category") or ""),
+                                asset_subfolder=body.get("asset_subfolder"),
+                                filename=body.get("filename"),
+                                conflict_policy=str(
+                                    body.get("conflict_policy") or owner._get_default_conflict_policy()
+                                ),
+                            )
+                            dst_path = str(res.get("destination_gcs_path") or "")
+                            if dst_path:
+                                enc_id = encode_object_id(dst_path)
+                                owner.thumbnail_cache.invalidate_file(dst_path)
+                                owner.thumbnail_cache.invalidate_file(enc_id)
+                                res["preview_url"] = _build_image_studio_media_url(dst_path)
+                                res["thumbnail_url"] = f"/api/files/{urllib.parse.quote(enc_id, safe='')}/thumbnail"
+                            self._send_json(200, res)
+                            return
+
+                        img_job_m = re.fullmatch(r"/api/image-studio/jobs/([^/]+)", route)
+                        if img_job_m:
+                            jid = urllib.parse.unquote(img_job_m.group(1)).strip()
+                            if method == "GET":
+                                res = owner._get_image_studio_store().get_job(jid)
+                                if isinstance(res.get("job"), Mapping):
+                                    res["job"] = _enrich_image_studio_job(res["job"])
+                                self._send_json(200, res)
+                                return
+                            if method == "DELETE":
+                                if self.headers.get("Content-Length"):
+                                    self._read_bounded_body(MAX_JSON_BODY_BYTES)
+                                res = owner._get_image_studio_store().delete_job(jid)
+                                self._send_json(200, res)
+                                return
+
+                        if method in ("GET", "HEAD") and route == "/api/image-studio/media":
+                            raw_path = str(query.get("path") or "")
+                            raw_bytes, meta = owner._get_image_studio_store().read_media_bytes(raw_path)
+                            meta_ct = str((meta or {}).get("content_type") or "").strip().lower()
+                            eff_mime = (
+                                meta_ct if meta_ct.startswith("image/") else _infer_mime_from_bytes(raw_bytes, "image/png")
+                            )
+                            obj_p = str((meta or {}).get("object_path") or raw_path).lstrip("/")
+                            cache_ctl = (
+                                "private, max-age=300" if obj_p.startswith("image_studio/") else "private, max-age=60"
+                            )
+                            extra_hdrs: Dict[str, str] = {"Cache-Control": cache_ctl}
+                            dl_flag = str(query.get("download") or "").strip().lower() in ("1", "true", "yes")
+                            if dl_flag:
+                                safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(obj_p).name or "image.png")
+                                extra_hdrs["Content-Disposition"] = f'attachment; filename="{safe_name}"'
+                            self._send_bytes(200, raw_bytes, content_type=eff_mime, extra_headers=extra_hdrs)
+                            return
+
+                        img_nb_m = re.fullmatch(r"/api/image-studio/notebook/([^/]+)", route)
+                        if method in ("GET", "HEAD") and img_nb_m:
+                            from platodoom.films_colab import resolve_staged_image_studio_notebook_path
+
+                            fname = urllib.parse.unquote(img_nb_m.group(1))
+                            local_p = resolve_staged_image_studio_notebook_path(fname, env=owner.env)
+                            raw_nb_bytes: Optional[bytes] = None
+                            if local_p.is_file():
+                                raw_nb_bytes = local_p.read_bytes()
+                            elif owner._get_gcs_store().configured:
+                                try:
+                                    fetched_nb, _nb_meta = owner._get_gcs_store().get_bytes(
+                                        f"image_studio/launchers/{fname}"
+                                    )
+                                    if fetched_nb:
+                                        raw_nb_bytes = fetched_nb
+                                except Exception:
+                                    pass
+                            if not raw_nb_bytes:
+                                raise FilmsError(
+                                    "NOTEBOOK_NOT_FOUND",
+                                    f"Staged Image Studio notebook '{fname}' was not found locally or in GCS. Boot a session first.",
+                                    status_code=404,
+                                )
+                            safe_nb_name = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(fname).name)
+                            self._send_bytes(
+                                200,
+                                raw_nb_bytes,
+                                content_type="application/x-ipynb+json",
+                                extra_headers={
+                                    "Cache-Control": "no-store",
+                                    "Content-Disposition": f'attachment; filename="{safe_nb_name}"',
+                                },
+                            )
+                            return
+
                         if method == "POST" and route == "/api/server/stop":
                             owner.stop_requested.set()
                             self._send_json(200, {"ok": True, "stopping": True})
@@ -20905,6 +23180,8 @@ def format_films_status_text(status: Mapping[str, Any]) -> str:
         lines.append(f"  Studio URL  : {status.get('launch_url')}")
         if status.get("target_channel_id"):
             lines.append(f"  Channel     : {status.get('target_channel_id')} (Character Swap V1.5 Studio)")
+        if status.get("workspace") == "image":
+            lines.append("  Workspace   : image (Qwen/Qwen-Image-2.1 Image Studio)")
         if status.get("headless") or not status.get("browser_opened"):
             if status.get("ssh_forwarding_hint"):
                 lines.append(f"  SSH Forward : {status.get('ssh_forwarding_hint')}")
@@ -20933,7 +23210,7 @@ def run_films_cli(
 ) -> int:
     """
     Top-level CLI entrypoint:
-      - `platodoom films [open|swap|status|stop|modes] [--channel <cid>] [--port <n>] [--no-open] [--json]`
+      - `platodoom films [open|swap|image|status|stop|modes] [--channel <cid>] [--port <n>] [--no-open] [--json]`
       - `platodoom films init-gcs [--bucket <name>] [--project <id>] [--credentials <path>] [--no-cors] [--json]`
       - `platodoom films migrate-gcs [--bucket <name>] [--project <id>] [--dry-run] [--skip-web-backfill] [--receipt-out <path>] [--json]`
       - `platodoom films wipe-videos [--bucket <name>] [--project <id>] [--credentials <path>] [--dry-run] [--confirm-wipe] [--json]`
@@ -20964,6 +23241,8 @@ def run_films_cli(
             action = "modes"
         elif low == "swap":
             action = "swap"
+        elif low == "image":
+            action = "image"
         elif low == "--channel" and idx + 1 < len(tokens):
             requested_channel = str(tokens[idx + 1]).strip()
             idx += 1
@@ -21207,6 +23486,8 @@ def run_films_cli(
                 print(f"[platodoom films error] {exc.message}", file=sys.stderr)
             return 1
         target_workspace = "channels"
+    elif action == "image":
+        target_workspace = "image"
 
     try:
         st = ensure_films_server(
