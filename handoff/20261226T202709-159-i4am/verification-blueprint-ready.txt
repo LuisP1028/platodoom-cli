@@ -1,2 +1,0 @@
-AUTO_BRIDGED_STAGE3 runId=20261226T202709-159-i4am
-wayfinder/20261226T202709-159-i4am/verification-blueprint.md

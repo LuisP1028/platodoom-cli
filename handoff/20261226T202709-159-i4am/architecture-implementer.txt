@@ -1,9 +1,0 @@
-platodoom/visual_styles.py
-platodoom/channels.py
-platodoom/episode_compiler.py
-platodoom/gemini_compiler.py
-platodoom/web_api.py
-platodoom/films.py
-tests/test_fs030_visual_retention_controls.py
-tests/test_scenes_sets_unification.py
-tests/test_fs038_part1_compiler_and_studio.py
