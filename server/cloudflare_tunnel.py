@@ -31,9 +31,69 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from platodoom.web_api import DEFAULT_WEB_API_HOST, DEFAULT_WEB_API_PORT  # noqa: E402
+from platodoom.web_api import (  # noqa: E402
+    DEFAULT_ALLOWED_CORS_ORIGINS,
+    DEFAULT_API_PUBLIC_HOSTNAME,
+    DEFAULT_PRODUCTION_WEB_ORIGIN,
+    DEFAULT_WEB_API_HOST,
+    DEFAULT_WEB_API_PORT,
+    _EXPLICIT_ORIGIN_RE,
+    _LOCAL_DEV_ORIGIN_RULE_RE,
+    _normalize_origin_token,
+    is_loopback_host,
+)
 
+DEFAULT_NAMED_TUNNEL_NAME: str = "platodoom-web-api"
+DEFAULT_TUNNEL_HOSTNAME: str = DEFAULT_API_PUBLIC_HOSTNAME
 TRYCLOUDFLARE_URL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com", re.IGNORECASE)
+_TUNNEL_HOSTNAME_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
+)
+
+
+def _validate_cors_origins_for_plist(cors_origins: Optional[Sequence[str]]) -> List[str]:
+    if cors_origins is None:
+        return list(DEFAULT_ALLOWED_CORS_ORIGINS)
+    validated: List[str] = []
+    for item in cors_origins:
+        tok = str(item or "").strip().rstrip("/")
+        if not tok:
+            continue
+        tok_lower = tok.lower()
+        if tok_lower == "*":
+            raise ValueError("Wildcard '*' CORS origin is forbidden when credentialed CORS is enabled.")
+        if tok_lower == "https://*.github.io":
+            if "https://*.github.io" not in validated:
+                validated.append("https://*.github.io")
+            continue
+        if _LOCAL_DEV_ORIGIN_RULE_RE.fullmatch(tok_lower):
+            if tok_lower not in validated:
+                validated.append(tok_lower)
+            continue
+        norm = _normalize_origin_token(tok)
+        if not norm:
+            raise ValueError(f"Invalid CORS origin rule '{tok}'.")
+        if norm.startswith("http://"):
+            raise ValueError(f"Non-localhost HTTP CORS origin '{tok}' is forbidden; use https://.")
+        if not _EXPLICIT_ORIGIN_RE.fullmatch(norm):
+            raise ValueError(f"Invalid HTTPS CORS origin rule '{tok}'.")
+        if norm not in validated:
+            validated.append(norm)
+    return validated
+
+
+def _format_loopback_http_url(host: str, port: int) -> str:
+    clean_host = str(host or "").strip()
+    if not is_loopback_host(clean_host):
+        raise ValueError(
+            f"Web API and Cloudflare Tunnel target host must be loopback (127.0.0.1, ::1, or localhost); got '{clean_host}'."
+        )
+    int_port = int(port)
+    if int_port <= 0 or int_port > 65535:
+        raise ValueError(f"Invalid TCP port: {int_port} (must be 1..65535).")
+    if ":" in clean_host and not (clean_host.startswith("[") and clean_host.endswith("]")):
+        return f"http://[{clean_host}]:{int_port}"
+    return f"http://{clean_host}:{int_port}"
 
 
 def find_cloudflared_binary(explicit_path: Optional[str] = None) -> str:
@@ -55,17 +115,66 @@ def build_cloudflared_command(
     local_url: str = f"http://{DEFAULT_WEB_API_HOST}:{DEFAULT_WEB_API_PORT}",
     tunnel_name: Optional[str] = None,
     tunnel_token: Optional[str] = None,
+    tunnel_config: Optional[str] = None,
     cloudflared_bin: Optional[str] = None,
 ) -> List[str]:
     binary = find_cloudflared_binary(cloudflared_bin)
     cmd = [binary, "tunnel", "--no-autoupdate"]
-    if tunnel_token and str(tunnel_token).strip():
-        cmd.extend(["run", "--token", str(tunnel_token).strip()])
-    elif tunnel_name and str(tunnel_name).strip():
-        cmd.extend(["run", str(tunnel_name).strip()])
+    clean_token = str(tunnel_token or "").strip()
+    clean_config = str(tunnel_config or "").strip()
+    clean_name = str(tunnel_name or "").strip()
+    if clean_token:
+        cmd.extend(["run", "--token", clean_token])
+    elif clean_config:
+        cmd.extend(["--config", str(Path(clean_config).expanduser())])
+        if clean_name:
+            cmd.extend(["run", clean_name])
+        else:
+            cmd.append("run")
+    elif clean_name:
+        cmd.extend(["run", clean_name])
     else:
         cmd.extend(["--url", str(local_url).strip()])
     return cmd
+
+
+def build_cloudflared_ingress_config(
+    *,
+    tunnel: str,
+    hostname: str = DEFAULT_TUNNEL_HOSTNAME,
+    host: str = DEFAULT_WEB_API_HOST,
+    port: int = DEFAULT_WEB_API_PORT,
+    credentials_file: Optional[str] = None,
+) -> str:
+    """
+    Generates a deterministic UTF-8 `~/.cloudflared/config.yml` ingress configuration mapping
+    a custom public hostname (default `api.platodoom.com`) strictly to the loopback Web API
+    (`http://127.0.0.1:8787`) with a mandatory `http_status:404` catch-all rule.
+    """
+    clean_tunnel = str(tunnel or "").strip()
+    if not clean_tunnel or any(ch in clean_tunnel for ch in ("\r", "\n")):
+        raise ValueError("Named Cloudflare Tunnel identifier (--tunnel-name) must be a non-empty single-line string.")
+    clean_hostname = str(hostname or "").strip().lower()
+    if not _TUNNEL_HOSTNAME_RE.fullmatch(clean_hostname):
+        raise ValueError(f"Invalid public tunnel hostname '{hostname}'. Expected a valid DNS hostname such as '{DEFAULT_TUNNEL_HOSTNAME}'.")
+    service_url = _format_loopback_http_url(host, port)
+
+    lines: List[str] = [f"tunnel: {clean_tunnel}"]
+    clean_creds = str(credentials_file or "").strip()
+    if clean_creds:
+        if any(ch in clean_creds for ch in ("\r", "\n")):
+            raise ValueError("credentials_file must not contain newline characters.")
+        lines.append(f"credentials-file: {Path(clean_creds).expanduser()}")
+    lines.extend(
+        [
+            "ingress:",
+            f"  - hostname: {clean_hostname}",
+            f"    service: {service_url}",
+            "  - service: http_status:404",
+            "",
+        ]
+    )
+    return "\n".join(lines)
 
 
 def extract_trycloudflare_url(log_text: str) -> Optional[str]:
@@ -139,6 +248,9 @@ def build_launchd_plists(
     bucket: Optional[str] = None,
     cors_origins: Optional[Sequence[str]] = None,
     tunnel_name: Optional[str] = None,
+    tunnel_config: Optional[str] = None,
+    tunnel_token: Optional[str] = None,
+    cloudflared_bin: Optional[str] = None,
     log_dir: Optional[Path] = None,
 ) -> Dict[str, bytes]:
     """
@@ -147,24 +259,25 @@ def build_launchd_plists(
       - `com.platodoom.cloudflared.plist`
       - `com.platodoom.social-safety-check.plist` (5-minute `StartInterval = 300` safety check)
     """
+    local_url = _format_loopback_http_url(host, port)
+    effective_origins = _validate_cors_origins_for_plist(cors_origins)
     root = (repo_root or _REPO_ROOT).resolve()
     py_exec = _resolve_preferred_python_bin(python_bin)
     logs = (log_dir or (Path.home() / ".platodoom" / "logs")).expanduser().resolve()
-    cf_bin = find_cloudflared_binary()
+    cf_bin = find_cloudflared_binary(cloudflared_bin)
 
     api_args: List[str] = [
         py_exec,
         str(root / "scripts" / "web_api_server.py"),
         "--host",
-        str(host),
+        str(host).strip(),
         "--port",
         str(int(port)),
     ]
     if bucket:
         api_args.extend(["--bucket", str(bucket)])
-    for origin in cors_origins or ():
-        if str(origin).strip():
-            api_args.extend(["--cors-origin", str(origin).strip()])
+    for origin in effective_origins:
+        api_args.extend(["--cors-origin", origin])
 
     env_vars: Dict[str, str] = {
         "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
@@ -184,16 +297,20 @@ def build_launchd_plists(
         "StandardErrorPath": str(logs / "web_api.err.log"),
     }
 
-    local_url = f"http://{host}:{int(port)}"
     cf_args = build_cloudflared_command(
         local_url=local_url,
         tunnel_name=tunnel_name,
+        tunnel_config=tunnel_config,
+        tunnel_token=tunnel_token,
         cloudflared_bin=cf_bin,
     )
     cf_plist_dict: Dict[str, Any] = {
         "Label": "com.platodoom.cloudflared",
         "ProgramArguments": cf_args,
         "WorkingDirectory": str(root),
+        "EnvironmentVariables": {
+            "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        },
         "RunAtLoad": True,
         "KeepAlive": True,
         "StandardOutPath": str(logs / "cloudflared.out.log"),
@@ -232,12 +349,14 @@ def run_cloudflare_tunnel_foreground(
     *,
     local_url: str,
     tunnel_name: Optional[str] = None,
+    tunnel_config: Optional[str] = None,
     tunnel_token: Optional[str] = None,
     url_out_file: Optional[Path] = None,
 ) -> int:
     cmd = build_cloudflared_command(
         local_url=local_url,
         tunnel_name=tunnel_name,
+        tunnel_config=tunnel_config,
         tunnel_token=tunnel_token,
     )
     proc = subprocess.Popen(
@@ -279,13 +398,50 @@ def run_cloudflare_tunnel_foreground(
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Free HTTPS Cloudflare Tunnel helper & launchd generator for the SSH Server Mac Web API."
+        description=(
+            "Free HTTPS Cloudflare Tunnel helper, named ingress config builder, & launchd generator "
+            "for the PLATODOOM WORLD SSH Server Mac Web API."
+        )
     )
-    parser.add_argument("--host", type=str, default=DEFAULT_WEB_API_HOST, help="Local Web API bind host")
+    parser.add_argument(
+        "--host",
+        type=str,
+        default=DEFAULT_WEB_API_HOST,
+        help=f"Loopback Web API bind host only (default: {DEFAULT_WEB_API_HOST})",
+    )
     parser.add_argument("--port", type=int, default=DEFAULT_WEB_API_PORT, help="Local Web API bind port")
     parser.add_argument("--bucket", type=str, default=None, help="GCS bucket for launchd config")
-    parser.add_argument("--cors-origin", dest="cors_origins", action="append", default=None, help="Allowed HTTPS origin")
-    parser.add_argument("--tunnel-name", type=str, default=None, help="Optional named Cloudflare Tunnel")
+    parser.add_argument(
+        "--cors-origin",
+        dest="cors_origins",
+        action="append",
+        default=None,
+        help=f"Allowed HTTPS origin (repeatable; defaults to {DEFAULT_PRODUCTION_WEB_ORIGIN}, https://*.github.io)",
+    )
+    parser.add_argument("--tunnel-name", type=str, default=None, help="Named Cloudflare Tunnel name or UUID")
+    parser.add_argument(
+        "--tunnel-config",
+        type=str,
+        default=None,
+        help="Path to ~/.cloudflared/config.yml passed via `cloudflared tunnel --config <path> run`",
+    )
+    parser.add_argument(
+        "--hostname",
+        type=str,
+        default=DEFAULT_TUNNEL_HOSTNAME,
+        help=f"Public tunnel hostname for --print-tunnel-config (default: {DEFAULT_TUNNEL_HOSTNAME})",
+    )
+    parser.add_argument(
+        "--credentials-file",
+        type=str,
+        default=None,
+        help="Optional tunnel credentials JSON path for --print-tunnel-config",
+    )
+    parser.add_argument(
+        "--print-tunnel-config",
+        action="store_true",
+        help="Print ~/.cloudflared/config.yml ingress YAML for a named tunnel and exit",
+    )
     parser.add_argument("--url-file", type=str, default=None, help="Write discovered trycloudflare URL to file")
     parser.add_argument("--print-launchd", action="store_true", help="Print macOS launchd plist files and exit")
     parser.add_argument("--install-launchd", action="store_true", help="Write launchd plists into ~/Library/LaunchAgents")
@@ -311,14 +467,40 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
             return 1
 
+    if args.print_tunnel_config:
+        if not args.tunnel_name or not str(args.tunnel_name).strip():
+            print(
+                "Error: --tunnel-name <name-or-uuid> is required with --print-tunnel-config.",
+                file=sys.stderr,
+            )
+            return 1
+        try:
+            yaml_text = build_cloudflared_ingress_config(
+                tunnel=args.tunnel_name,
+                hostname=args.hostname,
+                host=args.host,
+                port=args.port,
+                credentials_file=args.credentials_file,
+            )
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        sys.stdout.write(yaml_text)
+        return 0
+
     if args.print_launchd or args.install_launchd:
-        plists = build_launchd_plists(
-            host=args.host,
-            port=args.port,
-            bucket=args.bucket,
-            cors_origins=args.cors_origins,
-            tunnel_name=args.tunnel_name,
-        )
+        try:
+            plists = build_launchd_plists(
+                host=args.host,
+                port=args.port,
+                bucket=args.bucket,
+                cors_origins=args.cors_origins,
+                tunnel_name=args.tunnel_name,
+                tunnel_config=args.tunnel_config,
+            )
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
         if args.install_launchd:
             agents_dir = (Path.home() / "Library" / "LaunchAgents").expanduser()
             agents_dir.mkdir(parents=True, exist_ok=True)
@@ -328,6 +510,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             for name, content in plists.items():
                 dest = agents_dir / name
                 dest.write_bytes(content)
+                try:
+                    os.chmod(dest, 0o600)
+                except OSError:
+                    pass
                 written.append(str(dest))
             print(json.dumps({"ok": True, "installed_plists": written}, indent=2))
             return 0
@@ -336,12 +522,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(content.decode("utf-8"))
         return 0
 
+    try:
+        local_url = _format_loopback_http_url(args.host, args.port)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
     tunnel_token = os.environ.get("PLATODOOM_CLOUDFLARE_TUNNEL_TOKEN")
-    local_url = f"http://{args.host}:{int(args.port)}"
     out_file = Path(args.url_file).expanduser().resolve() if args.url_file else None
     return run_cloudflare_tunnel_foreground(
         local_url=local_url,
         tunnel_name=args.tunnel_name,
+        tunnel_config=args.tunnel_config,
         tunnel_token=tunnel_token,
         url_out_file=out_file,
     )

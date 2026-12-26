@@ -4,12 +4,13 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#070d10" />
-  <meta name="description" content="PLATODOOM — Public vertical video showcase, channel cartridges, and instant AI scene & character-swap creation deck." />
+  <meta name="description" content="PLATODOOM WORLD — Public vertical video platform, channel cartridges, and instant AI scene & character-swap creation deck." />
   <!-- Zero-secret public endpoints (can be overridden by deployment or query params ?bucket=...&api=...) -->
   <meta name="platodoom-gcs-bucket" content="platodoom-films" />
   <meta name="platodoom-gcs-host" content="https://storage.googleapis.com" />
   <meta name="platodoom-api-base" content="" />
-  <title>PLATODOOM // Vertical Video Showcase & Creation Deck</title>
+  <meta name="platodoom-google-client-id" content="" />
+  <title>PLATODOOM WORLD</title>
   <link rel="icon" type="image/png" href="./assets/platodoom_logo.png" />
 
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -27,15 +28,15 @@
 </head>
 <body>
   <div class="theater-root">
-    <main class="deck-shell" id="deck-shell" aria-label="PLATODOOM Media Deck">
+    <main class="deck-shell" id="deck-shell" aria-label="PLATODOOM WORLD Media Deck">
       <!-- Global LCD Toast -->
       <div class="lcd-toast" id="lcd-toast" role="status" aria-live="polite"></div>
 
       <!-- Initial Boot Splash -->
-      <div class="splash-overlay" id="splash-overlay" aria-label="Loading PLATODOOM">
+      <div class="splash-overlay" id="splash-overlay" aria-label="Loading PLATODOOM WORLD">
         <img
           src="./assets/platodoom_logo.png"
-          alt="PLATODOOM"
+          alt="PLATODOOM WORLD"
           class="splash-logo"
           width="944"
           height="355"
@@ -84,7 +85,7 @@
             <header class="channels-pediment">
               <img
                 src="./assets/platodoom_logo.png"
-                alt="PLATODOOM"
+                alt="PLATODOOM WORLD"
                 class="channels-pediment-logo"
                 width="944"
                 height="355"
