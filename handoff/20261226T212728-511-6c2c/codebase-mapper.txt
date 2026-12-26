@@ -1,0 +1,14 @@
+functional_specification_040.md
+LANGUAGE.md
+docs/qwen_image_2_1_prompt_syntax_research.md
+notebooks/Qwen_Image_2_1_Studio.ipynb
+notebooks/MiniMax_H3_Prompt_Lab_Turbo8.ipynb
+platodoom/image_studio.py
+platodoom/films_colab.py
+platodoom/films.py
+platodoom/gcs_storage.py
+platodoom/bundle.py
+package.json
+tests/test_fs037_part1_image_studio_engine.py
+tests/test_fs037_part2_films_api_and_ui.py
+wayfinder/20261226T212728-511-6c2c/codebase-map.md
