@@ -699,9 +699,9 @@ class TestFS026Part2AfkFactoryE2E(unittest.TestCase):
     # =====================================================================
 
     def test_group1_standalone_packaging_prompts_onboarding_and_repl(self) -> None:
-        # 1. Exact 177-entry lockstep manifest parity & all files exist on disk
+        # 1. Exact 179-entry lockstep manifest parity & all files exist on disk
         py_manifest = list(plato_bundle.RUNTIME_BUNDLE_MANIFEST)
-        self.assertEqual(len(py_manifest), 177)
+        self.assertEqual(len(py_manifest), 179)
         mjs_text = (REPO_ROOT / "bin" / "platodoom.mjs").read_text(encoding="utf-8")
         m = re.search(r"const RUNTIME_BUNDLE_MANIFEST = \[(.*?)\];", mjs_text, re.DOTALL)
         self.assertIsNotNone(m)

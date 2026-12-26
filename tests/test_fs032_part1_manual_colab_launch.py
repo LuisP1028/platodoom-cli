@@ -437,7 +437,7 @@ class TestFS032Part1ConfigAndCliParity(unittest.TestCase):
         self.assertEqual(parsed, {"d": "ask", "d2": "ask", "e": "manual", "cli": "background"})
 
     def test_runtime_bundle_manifest_stays_177_and_in_sync(self) -> None:
-        self.assertEqual(len(plato_bundle.RUNTIME_BUNDLE_MANIFEST), 177)
+        self.assertEqual(len(plato_bundle.RUNTIME_BUNDLE_MANIFEST), 179)
         mjs_text = (REPO_ROOT / "bin" / "platodoom.mjs").read_text(encoding="utf-8")
         self.assertIn('launch_mode: "ask"', mjs_text)
 

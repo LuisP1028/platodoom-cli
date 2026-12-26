@@ -1427,9 +1427,9 @@ for line in sys.stdin:
         self.assertEqual(proc_tl.returncode, 0, proc_tl.stderr)
         self.assertTrue(json.loads(proc_tl.stdout)["ok"])
 
-        # Exact 177-entry parity between platodoom/bundle.py and bin/platodoom.mjs
+        # Exact 179-entry parity between platodoom/bundle.py and bin/platodoom.mjs
         py_manifest = list(plato_bundle.RUNTIME_BUNDLE_MANIFEST)
-        self.assertEqual(len(py_manifest), 177)
+        self.assertEqual(len(py_manifest), 179)
         mjs_text = (REPO_ROOT / "bin" / "platodoom.mjs").read_text(encoding="utf-8")
         m = re.search(r"const RUNTIME_BUNDLE_MANIFEST = \[(.*?)\];", mjs_text, re.DOTALL)
         self.assertIsNotNone(m)
