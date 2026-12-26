@@ -712,9 +712,9 @@ class TestFS037Part2LoopbackHttpApiAndHtml(unittest.TestCase):
                 {
                     "prompt": "x",
                     "references": [{"gcs_object_path": "refs/people/hero_knight.png"}] * 4,
-                    "condition_resolution": 2048,
+                    "condition_resolution": 999,
                 },
-                "CONDITION_RES_TOO_HIGH_FOR_MULTI_REF",
+                "INVALID_CONDITION_RESOLUTION",
             ),
         ]
         for payload, exp_code in invalid_cases:

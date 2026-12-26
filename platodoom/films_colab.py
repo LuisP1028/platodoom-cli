@@ -4139,6 +4139,8 @@ MAX_IMAGE_STUDIO_IDLE_TIMEOUT_MIN: int = 180
 DEFAULT_IMAGE_STUDIO_SOFT_LIMIT_SEC: int = 28800
 MIN_IMAGE_STUDIO_SOFT_LIMIT_SEC: int = 60
 MAX_IMAGE_STUDIO_SOFT_LIMIT_SEC: int = 86400
+VALID_IMAGE_STUDIO_WEIGHT_PRECISIONS: Tuple[str, ...] = ("bf16", "int8_convrot", "auto")
+DEFAULT_IMAGE_STUDIO_WEIGHT_PRECISION: str = "bf16"
 
 _IMAGE_STUDIO_AUTORUN_LOCK = threading.Lock()
 _IMAGE_STUDIO_CANCEL_EVENT: Optional[threading.Event] = None
@@ -4149,6 +4151,7 @@ _IMAGE_STUDIO_AUTORUN_STATE: Dict[str, Any] = {
     "active": False,
     "state": "idle",
     "mode": "",
+    "precision": DEFAULT_IMAGE_STUDIO_WEIGHT_PRECISION,
     "notebook_name": IMAGE_STUDIO_NOTEBOOK_NAME,
     "colab_url": "",
     "download_url": "",
@@ -4209,6 +4212,31 @@ def validate_image_studio_session_params(
     return int(eff_idle), int(eff_soft)
 
 
+def validate_image_studio_weight_precision(
+    precision: Any = DEFAULT_IMAGE_STUDIO_WEIGHT_PRECISION,
+) -> str:
+    """
+    Fail-fast validation for Image Studio ComfyUI weight precision (`'bf16'`, `'int8_convrot'`, `'auto'`).
+    Defaults `None` to `'bf16'`; raises HTTP 400 (`INVALID_WEIGHT_PRECISION`) otherwise.
+    """
+    if precision is None:
+        return DEFAULT_IMAGE_STUDIO_WEIGHT_PRECISION
+    if not isinstance(precision, str):
+        raise FilmsValidationError(
+            "INVALID_WEIGHT_PRECISION",
+            f"precision must be a string in {VALID_IMAGE_STUDIO_WEIGHT_PRECISIONS} (got {precision!r}).",
+            status_code=400,
+        )
+    norm = precision.strip().lower()
+    if norm not in VALID_IMAGE_STUDIO_WEIGHT_PRECISIONS:
+        raise FilmsValidationError(
+            "INVALID_WEIGHT_PRECISION",
+            f"Unsupported weight precision '{precision}'. Expected one of {VALID_IMAGE_STUDIO_WEIGHT_PRECISIONS}.",
+            status_code=400,
+        )
+    return norm
+
+
 def build_configured_image_studio_notebook_dict(
     *,
     gcs_bucket: str,
@@ -4216,13 +4244,15 @@ def build_configured_image_studio_notebook_dict(
     session_id: str,
     idle_timeout_min: int = DEFAULT_IMAGE_STUDIO_IDLE_TIMEOUT_MIN,
     session_soft_limit_sec: int = DEFAULT_IMAGE_STUDIO_SOFT_LIMIT_SEC,
+    precision: Any = DEFAULT_IMAGE_STUDIO_WEIGHT_PRECISION,
     repo_dir: Optional[Path | str] = None,
     env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[Dict[str, Any], str, str]:
     """
-    Loads tracked `notebooks/Qwen_Image_2_1_Studio.ipynb` into memory, stamps the exact
-    5 `@param` fields without mutating disk files, runs the secret leak guard, and
-    preserves `colab.gpuType="A100"` & `colab.machine_shape="hm"`.
+    Loads tracked `notebooks/Qwen_Image_2_1_Studio.ipynb` into memory, stamps all
+    6 `@param` fields (including `WEIGHT_PRECISION`) without mutating disk files,
+    runs the secret leak guard, and preserves `colab.gpuType="A100"` &
+    `colab.machine_shape="hm"`.
     """
     bucket = str(gcs_bucket or "").strip()
     if not bucket:
@@ -4242,6 +4272,7 @@ def build_configured_image_studio_notebook_dict(
         idle_timeout_min=idle_timeout_min,
         session_soft_limit_sec=session_soft_limit_sec,
     )
+    eff_precision = validate_image_studio_weight_precision(precision)
     project_id = str(gcs_project_id or DEFAULT_GCS_PROJECT_ID).strip() or DEFAULT_GCS_PROJECT_ID
 
     nb_name = IMAGE_STUDIO_NOTEBOOK_NAME
@@ -4273,6 +4304,7 @@ def build_configured_image_studio_notebook_dict(
         "SESSION_ID": json.dumps(sid),
         "IDLE_TIMEOUT_MIN": str(idle_min),
         "SESSION_SOFT_LIMIT_SEC": str(soft_sec),
+        "WEIGHT_PRECISION": json.dumps(eff_precision),
     }
 
     stamped_keys: set[str] = set()
@@ -4308,6 +4340,7 @@ def build_configured_image_studio_notebook_dict(
         "SESSION_ID",
         "IDLE_TIMEOUT_MIN",
         "SESSION_SOFT_LIMIT_SEC",
+        "WEIGHT_PRECISION",
     }
     missing_keys = sorted(required_keys - stamped_keys)
     if missing_keys:
@@ -4403,6 +4436,7 @@ def stage_image_studio_colab_notebook(
     session_id: Optional[str] = None,
     idle_timeout_min: int = DEFAULT_IMAGE_STUDIO_IDLE_TIMEOUT_MIN,
     session_soft_limit_sec: int = DEFAULT_IMAGE_STUDIO_SOFT_LIMIT_SEC,
+    precision: Any = DEFAULT_IMAGE_STUDIO_WEIGHT_PRECISION,
     sync_to_drive: bool = False,
     drive_sync_fn: Optional[Callable[..., Dict[str, Any]]] = None,
     config: Optional[Mapping[str, Any]] = None,
@@ -4423,6 +4457,7 @@ def stage_image_studio_colab_notebook(
         idle_timeout_min=idle_timeout_min,
         session_soft_limit_sec=session_soft_limit_sec,
     )
+    eff_precision = validate_image_studio_weight_precision(precision)
     sid = str(session_id or "").strip() or generate_image_studio_session_id()
 
     nb_dict, nb_name, template_path = build_configured_image_studio_notebook_dict(
@@ -4431,6 +4466,7 @@ def stage_image_studio_colab_notebook(
         session_id=sid,
         idle_timeout_min=idle_min,
         session_soft_limit_sec=soft_sec,
+        precision=eff_precision,
         repo_dir=repo_dir,
         env=eff_env,
     )
@@ -4508,6 +4544,7 @@ def stage_image_studio_colab_notebook(
         "gcs_project_id": gcs_project_id,
         "idle_timeout_min": idle_min,
         "session_soft_limit_sec": soft_sec,
+        "precision": eff_precision,
         "notebook_name": nb_name,
         "backing_notebook": IMAGE_STUDIO_BACKING_NOTEBOOK,
         "template_path": template_path,
@@ -5076,6 +5113,7 @@ def launch_image_studio_on_colab(
     session_id: Optional[str] = None,
     idle_timeout_min: int = DEFAULT_IMAGE_STUDIO_IDLE_TIMEOUT_MIN,
     session_soft_limit_sec: int = DEFAULT_IMAGE_STUDIO_SOFT_LIMIT_SEC,
+    precision: Any = DEFAULT_IMAGE_STUDIO_WEIGHT_PRECISION,
     headless: bool = False,
     config: Optional[Mapping[str, Any]] = None,
     repo_dir: Optional[Path | str] = None,
@@ -5103,6 +5141,7 @@ def launch_image_studio_on_colab(
         idle_timeout_min=idle_timeout_min,
         session_soft_limit_sec=session_soft_limit_sec,
     )
+    eff_precision = validate_image_studio_weight_precision(precision)
     gcs.require_bucket()
 
     if eff_mode == "autorun" and worker_fn is None:
@@ -5113,6 +5152,7 @@ def launch_image_studio_on_colab(
         session_id=session_id,
         idle_timeout_min=idle_min,
         session_soft_limit_sec=soft_sec,
+        precision=eff_precision,
         sync_to_drive=(eff_mode == "open_tab"),
         drive_sync_fn=drive_sync_fn,
         config=config,
@@ -5133,6 +5173,7 @@ def launch_image_studio_on_colab(
                         "active": False,
                         "state": "opened",
                         "mode": "open_tab",
+                        "precision": eff_precision,
                         "notebook_name": staged["notebook_name"],
                         "colab_url": staged["colab_url"],
                         "download_url": staged["download_url"],
@@ -5179,6 +5220,7 @@ def launch_image_studio_on_colab(
                 "active": True,
                 "state": "launching",
                 "mode": "autorun",
+                "precision": eff_precision,
                 "notebook_name": staged["notebook_name"],
                 "colab_url": staged["colab_url"],
                 "download_url": staged["download_url"],
