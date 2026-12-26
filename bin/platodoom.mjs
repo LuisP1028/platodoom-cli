@@ -118,6 +118,7 @@ const RUNTIME_BUNDLE_MANIFEST = [
   "platodoom/films_colab.py",
   "platodoom/gcs_storage.py",
   "platodoom/gemini_compiler.py",
+  "platodoom/image_prompt_compiler.py",
   "platodoom/image_studio.py",
   "platodoom/leases.py",
   "platodoom/mcp_bridge.py",
