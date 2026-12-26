@@ -1,0 +1,15 @@
+functional_specification_040.md
+LANGUAGE.md
+docs/qwen_image_2_1_prompt_syntax_research.md
+platodoom/image_studio.py
+platodoom/episode_compiler.py
+platodoom/gemini_compiler.py
+platodoom/person_ortho.py
+platodoom/rsi/agy_runner.py
+platodoom/films.py
+platodoom/bundle.py
+bin/platodoom.mjs
+tests/test_fs037_part2_films_api_and_ui.py
+tests/test_fs040_part1_comfyui_worker_and_store.py
+tests/test_fs034_studio_declutter_and_previews.py
+wayfinder/20261226T215932-441-4c52/codebase-map.md
