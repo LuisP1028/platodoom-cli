@@ -11,7 +11,9 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import copy
 from datetime import datetime, timezone
+import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -156,6 +158,39 @@ SUPPORTED_VOICE_LANGUAGES: Tuple[str, ...] = (
     "Russian",
     "Arabic",
 )
+
+# FS-043 Part 2: Per-Clip Multi-Character Dialogue Timeline & Audio-Guided Contracts (§4.1–§4.2)
+DIALOGUE_TRACK_SCHEMA_VERSION: str = "1.0"
+VALID_DIALOGUE_TRACK_MODES: Tuple[str, ...] = ("none", "voice_studio_locked")
+VALID_DIALOGUE_AUDIO_POLICIES: Tuple[str, ...] = ("studio_dialogue_only",)
+VALID_DIALOGUE_SPEAKER_TYPES: Tuple[str, ...] = ("character", "off_screen_narrator")
+AUDIO_LATENT_HZ: int = 40
+DIALOGUE_GUIDE_SAMPLE_RATE: int = 32000
+DIALOGUE_MASTER_SAMPLE_RATE: int = 48000
+DIALOGUE_GUIDE_SAMPLES_PER_TOKEN: int = 800
+DIALOGUE_MASTER_SAMPLES_PER_TOKEN: int = 1200
+DIALOGUE_TAIL_SAFETY_MARGIN_SEC: float = 0.15
+DIALOGUE_MAX_LINES_PER_CLIP: int = 16
+DIALOGUE_MIN_GAIN_DB: float = -6.0
+DIALOGUE_MAX_GAIN_DB: float = 6.0
+DIALOGUE_DURATION_PROBE_TOLERANCE_SEC: float = 0.050
+DIALOGUE_DEFAULT_LINE1_OFFSET_SEC: float = 0.25
+DIALOGUE_DEFAULT_TURN_GAP_SEC: float = 0.30
+DIALOGUE_OPENING_SILENCE_CUE_THRESHOLD_SEC: float = 0.50
+DIALOGUE_GAP_LIP_CLOSURE_THRESHOLD_SEC: float = 0.40
+
+STANDALONE_AUDIO_TOKENS_BY_FRAMES: Dict[int, int] = {
+    124: 207,
+    243: 405,
+    362: 603,
+}
+CHAINED_AUDIO_TOKENS_BY_FRAMES: Dict[int, int] = {
+    102: 170,
+    153: 255,
+    204: 340,
+    255: 425,
+    306: 510,
+}
 
 MIN_TARGET_KNIGHT_COUNT: int = 1
 MAX_TARGET_KNIGHT_COUNT: int = MAX_REFS_PER_CLIP
@@ -2668,6 +2703,1224 @@ _CANNED_SOUNDSCAPE_RE = re.compile(
     r"\s*" + re.escape(CANNED_SOUNDSCAPE_SPEECH_SUFFIX) + r"\s*",
     flags=re.IGNORECASE,
 )
+_NEGATIVE_SUBTITLE_PHRASE_RE = re.compile(
+    r"\b(?:no|without|zero|avoid(?:ing)?|free\s+of)\s+"
+    r"(?:any\s+)?"
+    r"(?:(?:on[\-\s]?screen|burned[\-\s]?in|embedded|hard[\-\s]?coded)\s+)?"
+    r"(?:subtitles?|captions?)\b",
+    flags=re.IGNORECASE,
+)
+_DIALOGUE_EPISODE_AUDIO_PATH_RE = re.compile(
+    r"^channels/([a-z0-9][a-z0-9_-]{1,39})/episodes/([^/]+)/dialogue/([^/]+)$"
+)
+_DIALOGUE_CANONICAL_CHANNEL_PREFIX_RE = re.compile(
+    r"^channels/([a-z0-9][a-z0-9_-]{1,39})/"
+)
+
+
+def is_dialogue_track_locked(dialogue_track: Optional[Mapping[str, Any]]) -> bool:
+    """Returns True iff `dialogue_track` is a mapping with `mode == 'voice_studio_locked'`."""
+    return (
+        isinstance(dialogue_track, Mapping)
+        and str(dialogue_track.get("mode") or "").strip().lower() == "voice_studio_locked"
+    )
+
+
+def resolve_dialogue_timeline_spec(
+    target_frame_count: int,
+    *,
+    chain_from_previous: bool = False,
+) -> Dict[str, Any]:
+    """
+    Maps an exact standalone (`124`, `243`, `362`) or FS-042 chained (`102`, `153`, `204`, `255`, `306`)
+    visible video frame count to MiniMax-H3's exact §4.1 audio-token grid (`40 Hz`, `800` samples/token
+    at `32 kHz`, `1,200` samples/token at `48 kHz`) and `max_spoken_end_sec`.
+    """
+    if isinstance(target_frame_count, bool) or not isinstance(target_frame_count, int):
+        raise FilmsValidationError(
+            "INVALID_DIALOGUE_TIMELINE_FRAME_COUNT",
+            f"Dialogue timeline target_frame_count must be an integer; got {target_frame_count!r}.",
+            status_code=400,
+            details={
+                "target_frame_count": repr(target_frame_count),
+                "chain_from_previous": bool(chain_from_previous),
+            },
+        )
+    is_chained = bool(chain_from_previous)
+    table = CHAINED_AUDIO_TOKENS_BY_FRAMES if is_chained else STANDALONE_AUDIO_TOKENS_BY_FRAMES
+    if target_frame_count not in table:
+        mode_label = "chained (51m extension)" if is_chained else "standalone"
+        raise FilmsValidationError(
+            "INVALID_DIALOGUE_TIMELINE_FRAME_COUNT",
+            (
+                f"Unsupported {mode_label} frame count {target_frame_count} for voice_studio_locked dialogue timeline. "
+                f"Supported {mode_label} frame counts: {list(table.keys())}."
+            ),
+            status_code=400,
+            details={
+                "target_frame_count": target_frame_count,
+                "chain_from_previous": is_chained,
+                "valid_frame_counts": list(table.keys()),
+            },
+        )
+    t_aud = int(table[target_frame_count])
+    video_dur_exact = float(target_frame_count) / float(CLIP_FPS)
+    audio_dur_exact = float(t_aud) / float(AUDIO_LATENT_HZ)
+    max_spoken_end_sec = round(min(video_dur_exact, audio_dur_exact) - DIALOGUE_TAIL_SAFETY_MARGIN_SEC, 4)
+    return {
+        "target_frame_count": int(target_frame_count),
+        "chain_from_previous": is_chained,
+        "target_audio_tokens": t_aud,
+        "video_duration_sec": round(video_dur_exact, 4),
+        "clip_duration_sec": round(audio_dur_exact, 4),
+        "guide_sample_rate": DIALOGUE_GUIDE_SAMPLE_RATE,
+        "master_sample_rate": DIALOGUE_MASTER_SAMPLE_RATE,
+        "guide_sample_count": int(t_aud * DIALOGUE_GUIDE_SAMPLES_PER_TOKEN),
+        "master_sample_count": int(t_aud * DIALOGUE_MASTER_SAMPLES_PER_TOKEN),
+        "max_spoken_end_sec": max_spoken_end_sec,
+        "tail_safety_margin_sec": DIALOGUE_TAIL_SAFETY_MARGIN_SEC,
+        "guide_frame_idx": CONTINUATION_OVERLAP_FRAMES if is_chained else 0,
+        "window_frames": (CONTINUATION_OVERLAP_FRAMES + target_frame_count) if is_chained else int(target_frame_count),
+        "chain_multiplier": (target_frame_count // CONTINUATION_EXTENSION_STRIDE_FRAMES) if is_chained else None,
+    }
+
+
+def recommend_fitting_frame_tier(
+    required_end_sec: float,
+    *,
+    chain_from_previous: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """
+    Finds the smallest valid standalone (`124 -> 243 -> 362`) or FS-042 `51m` chained
+    (`102 -> 153 -> 204 -> 255 -> 306`) timeline tier satisfying `max_spoken_end_sec + 1e-6 >= required_end_sec`.
+    Returns `None` if `required_end_sec` exceeds the maximum tier.
+    """
+    if isinstance(required_end_sec, bool):
+        return None
+    try:
+        req_val = float(required_end_sec)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(req_val) or req_val < 0.0:
+        return None
+    is_chained = bool(chain_from_previous)
+    table = CHAINED_AUDIO_TOKENS_BY_FRAMES if is_chained else STANDALONE_AUDIO_TOKENS_BY_FRAMES
+    standalone_labels = {124: "5s (124f)", 243: "10s (243f)", 362: "15s (362f)"}
+    for frame_count in sorted(table.keys()):
+        spec = resolve_dialogue_timeline_spec(frame_count, chain_from_previous=is_chained)
+        if spec["max_spoken_end_sec"] + 1e-6 >= req_val:
+            if is_chained:
+                label = f"Chained m={spec['chain_multiplier']} (+{frame_count}f, window {spec['window_frames']}f)"
+            else:
+                label = standalone_labels.get(frame_count, f"{frame_count}f")
+            return {
+                **spec,
+                "preset_label": label,
+                "recommended_frame_count": frame_count,
+            }
+    return None
+
+
+def canonicalize_dialogue_spoken_text(text: str) -> str:
+    """
+    Applies the exact deterministic normalization performed by `format_ref2va_prompt`'s
+    `_normalize_valid_dialogue_block`: strip decorative marks, collapse whitespace, and
+    append `.` when missing terminal `.!?…。？！` (before optional closing quotes).
+    """
+    body = str(text or "").strip()
+    if not body:
+        return ""
+    body = _DIALOGUE_DECORATIVE_RE.sub("", body)
+    body = re.sub(r"\s+", " ", body).strip()
+    if not body:
+        return ""
+    if not re.search(r'[.!?…\u3002\uff1f\uff01]["\'\u201d\u2019]*$', body):
+        body = (
+            re.sub(r'(["\'\u201d\u2019]+)$', r'.\1', body)
+            if re.search(r'["\'\u201d\u2019]+$', body)
+            else (body + ".")
+        )
+    return body
+
+
+def compute_dialogue_track_hash(
+    *,
+    target_frame_count: int,
+    target_audio_tokens: int,
+    audio_policy: str,
+    lines: Sequence[Mapping[str, Any]],
+) -> str:
+    """
+    Computes the deterministic 64-char lowercase SHA-256 hex digest over FS-043 §4.2's
+    exact canonical tuple:
+      `[target_frame_count, target_audio_tokens, audio_policy, [[line_id, speaker_type,
+        character_ref, audio_gcs_path, audio_generation, spoken_text, language,
+        round(start_offset_sec, 6), round(gain_db, 4)], ...]]`
+    """
+    canonical_lines: List[List[Any]] = []
+    for ln in (lines or ()):
+        if not isinstance(ln, Mapping):
+            continue
+        raw_char = ln.get("character_ref")
+        char_val = str(raw_char).strip() if (raw_char is not None and str(raw_char).strip()) else None
+        raw_gen = ln.get("audio_generation")
+        gen_val = str(raw_gen).strip() if (raw_gen is not None and str(raw_gen).strip()) else None
+        start_val = ln.get("start_offset_sec")
+        start_num = round(float(start_val), 6) if start_val is not None else 0.0
+        gain_val = ln.get("gain_db")
+        gain_num = round(float(gain_val), 4) if gain_val is not None else 0.0
+        canonical_lines.append(
+            [
+                str(ln.get("line_id") or ""),
+                str(ln.get("speaker_type") or ""),
+                char_val,
+                str(ln.get("audio_gcs_path") or ""),
+                gen_val,
+                str(ln.get("spoken_text") or ""),
+                str(ln.get("language") or ""),
+                start_num,
+                gain_num,
+            ]
+        )
+    payload = [
+        int(target_frame_count),
+        int(target_audio_tokens),
+        str(audio_policy),
+        canonical_lines,
+    ]
+    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _normalize_canonical_character_ref_str(raw_ref: Any) -> str:
+    s = str(raw_ref or "").strip()
+    if s.startswith("gs://"):
+        rest = s[5:]
+        if "/" in rest:
+            s = rest.split("/", 1)[1].strip()
+    s = s.lstrip("/")
+    if not s or "\x00" in s or "\\" in s or ".." in s.split("/"):
+        return ""
+    return s
+
+
+def resolve_dialogue_track_speakers(
+    lines: Sequence[Mapping[str, Any]],
+    visual_references: Sequence[Mapping[str, Any]],
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """
+    Resolves every `"character"` line's `character_ref` against normal (`frame_role == 'reference'`,
+    `subject_slot is not None`, `kind == 'person'`) visual references, sorts lines stably in
+    chronological order `(round(start_offset_sec, 6), orig_idx)`, assigns deterministic global
+    speaker tags (`S1`, `S2`, ...) by chronological first vocal appearance, and computes
+    simultaneous overlap metadata (`overlapping_line_indices`, `line_overlaps`, `overlap_groups`).
+    """
+    layout = compute_visual_slot_layout(visual_references or ())
+    eligible_by_path: Dict[str, Tuple[str, int]] = {}
+    available_character_refs: List[str] = []
+    for entry in layout["entries"]:
+        if entry["frame_role"] != "reference" or entry["subject_slot"] is None or entry["kind"] != "person":
+            continue
+        coords = _extract_canonical_ref_coords(
+            entry["ref"],
+            default_gcs_prefix="refs/people",
+            default_drive_rel_prefix="PLATODOOM_FILMS_REFS/people",
+        )
+        canon_path = _normalize_canonical_character_ref_str(coords.get("object_path") or coords.get("id") or "")
+        if canon_path:
+            if canon_path not in eligible_by_path:
+                eligible_by_path[canon_path] = (canon_path, int(entry["subject_slot"]))
+                available_character_refs.append(canon_path)
+
+    indexed: List[Tuple[Tuple[float, int], Dict[str, Any]]] = []
+    for orig_idx, raw_ln in enumerate(lines or ()):
+        if not isinstance(raw_ln, Mapping):
+            continue
+        ln = dict(raw_ln)
+        line_id = str(ln.get("line_id") or f"line_{orig_idx + 1:02d}")
+        speaker_type = str(ln.get("speaker_type") or "").strip().lower()
+        if speaker_type == "character":
+            raw_char_ref = ln.get("character_ref")
+            norm_char_ref = _normalize_canonical_character_ref_str(raw_char_ref)
+            matched = eligible_by_path.get(norm_char_ref) if norm_char_ref else None
+            if matched is None:
+                raise FilmsValidationError(
+                    "DIALOGUE_SPEAKER_NOT_IN_CLIP",
+                    (
+                        f"Dialogue line '{line_id}' references character '{raw_char_ref}', which is not an active "
+                        f"on-screen person reference in this clip (pinned keyframes and non-person refs cannot speak). "
+                        f"Available character refs: {available_character_refs}."
+                    ),
+                    status_code=400,
+                    details={
+                        "line_id": line_id,
+                        "character_ref": raw_char_ref,
+                        "available_character_refs": list(available_character_refs),
+                    },
+                )
+            ln["character_ref"] = matched[0]
+            ln["subject_slot"] = int(matched[1])
+        else:
+            ln["character_ref"] = None
+            ln["subject_slot"] = None
+
+        raw_start = ln.get("start_offset_sec")
+        sort_start = round(float(raw_start), 6) if raw_start is not None else float("inf")
+        indexed.append(((sort_start, orig_idx), ln))
+
+    indexed.sort(key=lambda item: item[0])
+    ordered_lines: List[Dict[str, Any]] = [item[1] for item in indexed]
+
+    speaker_key_to_tag: Dict[Tuple[str, str], str] = {}
+    speaker_registry: Dict[str, Dict[str, Any]] = {}
+    next_speaker_num = 1
+    for ln in ordered_lines:
+        stype = str(ln.get("speaker_type") or "")
+        if stype == "character":
+            skey = ("character", str(ln.get("character_ref") or ""))
+        else:
+            skey = ("off_screen_narrator", str(ln.get("voice_id") or "").strip().lower())
+        tag = speaker_key_to_tag.get(skey)
+        if tag is None:
+            tag = f"S{next_speaker_num}"
+            next_speaker_num += 1
+            speaker_key_to_tag[skey] = tag
+            speaker_registry[tag] = {
+                "speaker_tag": tag,
+                "speaker_type": stype,
+                "character_ref": ln.get("character_ref"),
+                "subject_slot": ln.get("subject_slot"),
+                "voice_id": ln.get("voice_id"),
+            }
+        ln["speaker_tag"] = tag
+
+    # Compute pairwise and connected simultaneous overlap intervals (`max(s_i, s_j) < min(e_i, e_j) - 1e-4`)
+    def _tag_sort_key(tag_str: str) -> Tuple[int, str]:
+        m = re.match(r"^S(\d+)$", tag_str)
+        return (int(m.group(1)), tag_str) if m else (10**9, tag_str)
+
+    n_lines = len(ordered_lines)
+    adj: Dict[int, List[int]] = {i: [] for i in range(n_lines)}
+    for i in range(n_lines):
+        si = ordered_lines[i].get("start_offset_sec")
+        ei = ordered_lines[i].get("end_offset_sec")
+        if si is None or ei is None:
+            continue
+        si_f = float(si)
+        ei_f = float(ei)
+        for j in range(i + 1, n_lines):
+            sj = ordered_lines[j].get("start_offset_sec")
+            ej = ordered_lines[j].get("end_offset_sec")
+            if sj is None or ej is None:
+                continue
+            sj_f = float(sj)
+            ej_f = float(ej)
+            if max(si_f, sj_f) < min(ei_f, ej_f) - 1e-4:
+                adj[i].append(j)
+                adj[j].append(i)
+
+    overlapping_line_indices = sorted(i for i, nbrs in adj.items() if nbrs)
+    line_overlaps: Dict[int, Dict[str, Any]] = {}
+    for i in overlapping_line_indices:
+        involved = sorted({i, *adj[i]})
+        tags = sorted({str(ordered_lines[k]["speaker_tag"]) for k in involved}, key=_tag_sort_key)
+        compound = "(" + ",".join(tags) + ")"
+        line_overlaps[i] = {
+            "overlapping_indices": [k for k in involved if k != i],
+            "speaker_tags": tags,
+            "compound_speaker_tag": compound,
+        }
+
+    # Connected overlap groups
+    visited: set[int] = set()
+    overlap_groups: List[Dict[str, Any]] = []
+    for i in overlapping_line_indices:
+        if i in visited:
+            continue
+        stack = [i]
+        comp: List[int] = []
+        while stack:
+            cur = stack.pop()
+            if cur in visited:
+                continue
+            visited.add(cur)
+            comp.append(cur)
+            for nb in adj[cur]:
+                if nb not in visited:
+                    stack.append(nb)
+        comp.sort()
+        tags = sorted({str(ordered_lines[k]["speaker_tag"]) for k in comp}, key=_tag_sort_key)
+        overlap_groups.append(
+            {
+                "line_indices": comp,
+                "line_ids": [str(ordered_lines[k].get("line_id") or "") for k in comp],
+                "speaker_tags": tags,
+                "compound_speaker_tag": "(" + ",".join(tags) + ")",
+                "start_sec": round(min(float(ordered_lines[k]["start_offset_sec"]) for k in comp), 6),
+                "end_sec": round(max(float(ordered_lines[k]["end_offset_sec"]) for k in comp), 6),
+            }
+        )
+
+    overlap_metadata: Dict[str, Any] = {
+        "has_overlaps": bool(overlapping_line_indices),
+        "overlapping_line_indices": overlapping_line_indices,
+        "line_overlaps": line_overlaps,
+        "overlap_groups": overlap_groups,
+        "speakers": speaker_registry,
+    }
+    return ordered_lines, overlap_metadata
+
+
+def _validate_dialogue_audio_gcs_path(
+    raw_path: Any,
+    *,
+    line_id: str,
+    channel_id: Optional[str] = None,
+    episode_id: Optional[str] = None,
+    gcs_output_prefix: Optional[str] = None,
+    clip_prefix: str = "",
+) -> str:
+    if isinstance(raw_path, bool) or not isinstance(raw_path, str):
+        raise FilmsValidationError(
+            "INVALID_DIALOGUE_LINE",
+            f"{clip_prefix}Dialogue line '{line_id}' audio_gcs_path must be a canonical GCS path string.",
+            status_code=400,
+            details={"line_id": line_id, "audio_gcs_path": repr(raw_path)},
+        )
+    p = raw_path.strip()
+    if (
+        not p
+        or p.startswith("/")
+        or p.endswith("/")
+        or p.startswith("gs://")
+        or "\x00" in p
+        or "\\" in p
+        or ".." in p.split("/")
+    ):
+        raise FilmsValidationError(
+            "INVALID_DIALOGUE_LINE",
+            f"{clip_prefix}Dialogue line '{line_id}' has invalid audio_gcs_path '{raw_path}'.",
+            status_code=400,
+            details={"line_id": line_id, "audio_gcs_path": raw_path},
+        )
+
+    if p.startswith("voice_studio/jobs/"):
+        tail = p[len("voice_studio/jobs/") :]
+        if not tail or "/" not in tail:
+            raise FilmsValidationError(
+                "INVALID_DIALOGUE_LINE",
+                f"{clip_prefix}Dialogue line '{line_id}' Voice Studio audio_gcs_path '{p}' must point to a job output object.",
+                status_code=400,
+                details={"line_id": line_id, "audio_gcs_path": p},
+            )
+        return p
+
+    clean_out_prefix = str(gcs_output_prefix or "").strip().strip("/")
+    if clean_out_prefix and p.startswith(f"{clean_out_prefix}/dialogue/"):
+        tail = p[len(f"{clean_out_prefix}/dialogue/") :]
+        if tail and "/" not in tail:
+            return p
+
+    m_ep = _DIALOGUE_EPISODE_AUDIO_PATH_RE.fullmatch(p)
+    if m_ep is not None:
+        path_cid = m_ep.group(1)
+        path_ep = m_ep.group(2)
+        if channel_id and path_cid != channel_id:
+            raise FilmsValidationError(
+                "INVALID_DIALOGUE_LINE",
+                f"{clip_prefix}Dialogue line '{line_id}' audio_gcs_path '{p}' belongs to channel '{path_cid}', expected '{channel_id}'.",
+                status_code=400,
+                details={"line_id": line_id, "audio_gcs_path": p, "channel_id": channel_id},
+            )
+        if episode_id and path_ep != episode_id:
+            raise FilmsValidationError(
+                "INVALID_DIALOGUE_LINE",
+                f"{clip_prefix}Dialogue line '{line_id}' audio_gcs_path '{p}' belongs to episode '{path_ep}', expected '{episode_id}'.",
+                status_code=400,
+                details={"line_id": line_id, "audio_gcs_path": p, "episode_id": episode_id},
+            )
+        return p
+
+    raise FilmsValidationError(
+        "INVALID_DIALOGUE_LINE",
+        (
+            f"{clip_prefix}Dialogue line '{line_id}' audio_gcs_path '{p}' must reside under "
+            "'voice_studio/jobs/...' or 'channels/<channel_id>/episodes/<episode_id>/dialogue/...'."
+        ),
+        status_code=400,
+        details={"line_id": line_id, "audio_gcs_path": p},
+    )
+
+
+def _validate_optional_assembled_wav_path(raw_path: Any, *, field_name: str, clip_prefix: str = "") -> Optional[str]:
+    if raw_path is None:
+        return None
+    if isinstance(raw_path, bool) or not isinstance(raw_path, str):
+        raise FilmsValidationError(
+            "INVALID_DIALOGUE_TRACK",
+            f"{clip_prefix}{field_name} must be a canonical GCS path string or null.",
+            status_code=400,
+            details={"field": field_name, "value": repr(raw_path)},
+        )
+    p = raw_path.strip()
+    if not p:
+        return None
+    if p.startswith("/") or p.endswith("/") or p.startswith("gs://") or "\x00" in p or "\\" in p or ".." in p.split("/"):
+        raise FilmsValidationError(
+            "INVALID_DIALOGUE_TRACK",
+            f"{clip_prefix}{field_name} has invalid GCS path '{raw_path}'.",
+            status_code=400,
+            details={"field": field_name, "value": raw_path},
+        )
+    if not _DIALOGUE_CANONICAL_CHANNEL_PREFIX_RE.match(p):
+        raise FilmsValidationError(
+            "INVALID_DIALOGUE_TRACK",
+            f"{clip_prefix}{field_name} '{p}' must reside under 'channels/<channel_id>/...'.",
+            status_code=400,
+            details={"field": field_name, "value": p},
+        )
+    return p
+
+
+def validate_dialogue_track(
+    raw_track: Optional[Mapping[str, Any]],
+    *,
+    visual_references: Sequence[Mapping[str, Any]],
+    num_frames: int,
+    chain_from_previous: bool = False,
+    continuation: Optional[Mapping[str, Any]] = None,
+    channel_id: Optional[str] = None,
+    episode_id: Optional[str] = None,
+    clip_index: Optional[int] = None,
+    gcs_output_prefix: Optional[str] = None,
+    require_assembled: bool = False,
+    allow_unprobed_duration: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """
+    Authoritative FS-043 §4.2 `dialogue_track` schema normalizer & validator.
+      - Returns `None` if `raw_track is None` (100% backward-compatible).
+      - Returns `{"schema_version": "1.0", "mode": "none", "lines": []}` if `mode == "none"`
+        (rejecting non-empty `lines` with `INVALID_DIALOGUE_TRACK`).
+      - For `mode == "voice_studio_locked"`: enforces §4.1 exact timeline grid, `1..16` lines,
+        strict `SUPPORTED_VOICE_LANGUAGES`, canonical `audio_gcs_path`, `gain_db in [-6.0, +6.0]`,
+        EC-08 speaker resolution (`DIALOGUE_SPEAKER_NOT_IN_CLIP`), chronological ordering & `S1..SK`,
+        EC-05 hard fit gate (`DIALOGUE_EXCEEDS_CLIP_WINDOW` with exact `overflow_sec` & `recommended_tier`),
+        SHA-256 `dialogue_track_hash`, and exact sample-count verification (`T_aud * 800`, `T_aud * 1200`).
+    """
+    if raw_track is None:
+        return None
+    clip_prefix = f"Clip {clip_index}: " if clip_index is not None else ""
+    if not isinstance(raw_track, Mapping):
+        raise FilmsValidationError(
+            "INVALID_DIALOGUE_TRACK",
+            f"{clip_prefix}dialogue_track must be a JSON object or null.",
+            status_code=400,
+            details={"clip_index": clip_index},
+        )
+
+    raw_sv = raw_track.get("schema_version")
+    if raw_sv is None:
+        schema_version = DIALOGUE_TRACK_SCHEMA_VERSION
+    elif isinstance(raw_sv, str) and raw_sv.strip() == DIALOGUE_TRACK_SCHEMA_VERSION:
+        schema_version = DIALOGUE_TRACK_SCHEMA_VERSION
+    else:
+        raise FilmsValidationError(
+            "INVALID_DIALOGUE_TRACK",
+            f"{clip_prefix}Unsupported dialogue_track schema_version {raw_sv!r}; expected '{DIALOGUE_TRACK_SCHEMA_VERSION}'.",
+            status_code=400,
+            details={"clip_index": clip_index, "schema_version": raw_sv},
+        )
+
+    raw_mode = raw_track.get("mode")
+    if isinstance(raw_mode, bool) or not isinstance(raw_mode, str):
+        raise FilmsValidationError(
+            "INVALID_DIALOGUE_TRACK",
+            f"{clip_prefix}dialogue_track.mode must be one of {VALID_DIALOGUE_TRACK_MODES}; got {raw_mode!r}.",
+            status_code=400,
+            details={"clip_index": clip_index, "mode": repr(raw_mode)},
+        )
+    mode = raw_mode.strip().lower()
+    if mode not in VALID_DIALOGUE_TRACK_MODES:
+        raise FilmsValidationError(
+            "INVALID_DIALOGUE_TRACK",
+            f"{clip_prefix}Unsupported dialogue_track.mode {raw_mode!r}. Valid values: {', '.join(VALID_DIALOGUE_TRACK_MODES)}.",
+            status_code=400,
+            details={"clip_index": clip_index, "mode": raw_mode},
+        )
+
+    if mode == "none":
+        raw_lines = raw_track.get("lines")
+        if raw_lines is not None:
+            if not isinstance(raw_lines, (list, tuple)) or len(raw_lines) > 0:
+                raise FilmsValidationError(
+                    "INVALID_DIALOGUE_TRACK",
+                    f"{clip_prefix}dialogue_track with mode='none' must have an empty 'lines' list.",
+                    status_code=400,
+                    details={"clip_index": clip_index},
+                )
+        return {
+            "schema_version": schema_version,
+            "mode": "none",
+            "lines": [],
+        }
+
+    # mode == "voice_studio_locked"
+    raw_policy = raw_track.get("audio_policy")
+    if raw_policy is None:
+        audio_policy = VALID_DIALOGUE_AUDIO_POLICIES[0]
+    elif isinstance(raw_policy, str) and raw_policy.strip().lower() in VALID_DIALOGUE_AUDIO_POLICIES:
+        audio_policy = raw_policy.strip().lower()
+    else:
+        raise FilmsValidationError(
+            "INVALID_DIALOGUE_TRACK",
+            (
+                f"{clip_prefix}Unsupported dialogue_track.audio_policy {raw_policy!r}. "
+                f"Valid values: {', '.join(VALID_DIALOGUE_AUDIO_POLICIES)}."
+            ),
+            status_code=400,
+            details={"clip_index": clip_index, "audio_policy": raw_policy},
+        )
+
+    expected_target_frames = effective_clip_visible_frames(
+        int(num_frames),
+        chain_from_previous=bool(chain_from_previous),
+        continuation=continuation,
+    )
+    raw_target_frames = raw_track.get("target_frame_count")
+    if raw_target_frames is not None:
+        if isinstance(raw_target_frames, bool) or not isinstance(raw_target_frames, int):
+            raise FilmsValidationError(
+                "INVALID_DIALOGUE_TIMELINE_FRAME_COUNT",
+                f"{clip_prefix}dialogue_track.target_frame_count must be an integer; got {raw_target_frames!r}.",
+                status_code=400,
+                details={"clip_index": clip_index, "target_frame_count": repr(raw_target_frames)},
+            )
+        if int(raw_target_frames) != int(expected_target_frames):
+            raise FilmsValidationError(
+                "INVALID_DIALOGUE_TIMELINE_FRAME_COUNT",
+                (
+                    f"{clip_prefix}dialogue_track.target_frame_count ({raw_target_frames}) does not match "
+                    f"clip visible frame count ({expected_target_frames})."
+                ),
+                status_code=400,
+                details={
+                    "clip_index": clip_index,
+                    "target_frame_count": raw_target_frames,
+                    "expected_target_frame_count": expected_target_frames,
+                    "chain_from_previous": bool(chain_from_previous),
+                },
+            )
+
+    timeline = resolve_dialogue_timeline_spec(
+        expected_target_frames,
+        chain_from_previous=bool(chain_from_previous),
+    )
+
+    raw_t_aud = raw_track.get("target_audio_tokens")
+    if raw_t_aud is not None:
+        if isinstance(raw_t_aud, bool) or not isinstance(raw_t_aud, int) or int(raw_t_aud) != timeline["target_audio_tokens"]:
+            raise FilmsValidationError(
+                "INVALID_DIALOGUE_TIMELINE_FRAME_COUNT",
+                (
+                    f"{clip_prefix}dialogue_track.target_audio_tokens ({raw_t_aud!r}) does not match "
+                    f"expected T_aud={timeline['target_audio_tokens']} for {expected_target_frames}f."
+                ),
+                status_code=400,
+                details={
+                    "clip_index": clip_index,
+                    "target_audio_tokens": raw_t_aud,
+                    "expected_audio_tokens": timeline["target_audio_tokens"],
+                },
+            )
+
+    raw_lines = raw_track.get("lines")
+    if not isinstance(raw_lines, (list, tuple)) or len(raw_lines) == 0:
+        raise FilmsValidationError(
+            "DIALOGUE_TRACK_EMPTY",
+            f"{clip_prefix}dialogue_track with mode='voice_studio_locked' requires 1..{DIALOGUE_MAX_LINES_PER_CLIP} dialogue lines.",
+            status_code=400,
+            details={"clip_index": clip_index},
+        )
+    if len(raw_lines) > DIALOGUE_MAX_LINES_PER_CLIP:
+        raise FilmsValidationError(
+            "DIALOGUE_LINE_LIMIT_EXCEEDED",
+            f"{clip_prefix}dialogue_track has {len(raw_lines)} lines, exceeding maximum {DIALOGUE_MAX_LINES_PER_CLIP} lines per clip.",
+            status_code=400,
+            details={
+                "clip_index": clip_index,
+                "line_count": len(raw_lines),
+                "max_lines": DIALOGUE_MAX_LINES_PER_CLIP,
+            },
+        )
+
+    valid_langs_lower = {lang.lower(): lang for lang in SUPPORTED_VOICE_LANGUAGES}
+    seen_line_ids: set[str] = set()
+    parsed_lines: List[Dict[str, Any]] = []
+    prev_end_sec: Optional[float] = None
+
+    for idx, raw_ln in enumerate(raw_lines, start=1):
+        if not isinstance(raw_ln, Mapping):
+            raise FilmsValidationError(
+                "INVALID_DIALOGUE_LINE",
+                f"{clip_prefix}Dialogue line #{idx} must be a JSON object.",
+                status_code=400,
+                details={"clip_index": clip_index, "line_index": idx},
+            )
+
+        raw_lid = raw_ln.get("line_id")
+        if raw_lid is None:
+            line_id = f"line_{idx:02d}"
+        elif isinstance(raw_lid, str) and raw_lid.strip() and "\x00" not in raw_lid and "\n" not in raw_lid and "\r" not in raw_lid:
+            line_id = raw_lid.strip()
+        else:
+            raise FilmsValidationError(
+                "INVALID_DIALOGUE_LINE",
+                f"{clip_prefix}Dialogue line #{idx} has invalid line_id {raw_lid!r}.",
+                status_code=400,
+                details={"clip_index": clip_index, "line_index": idx, "line_id": repr(raw_lid)},
+            )
+        if line_id in seen_line_ids:
+            raise FilmsValidationError(
+                "INVALID_DIALOGUE_LINE",
+                f"{clip_prefix}Duplicate dialogue line_id '{line_id}'. Every line_id within a clip must be unique.",
+                status_code=400,
+                details={"clip_index": clip_index, "line_id": line_id},
+            )
+        seen_line_ids.add(line_id)
+
+        raw_stype = raw_ln.get("speaker_type")
+        if isinstance(raw_stype, bool) or not isinstance(raw_stype, str):
+            raise FilmsValidationError(
+                "INVALID_DIALOGUE_LINE",
+                f"{clip_prefix}Dialogue line '{line_id}' speaker_type must be one of {VALID_DIALOGUE_SPEAKER_TYPES}.",
+                status_code=400,
+                details={"clip_index": clip_index, "line_id": line_id, "speaker_type": repr(raw_stype)},
+            )
+        speaker_type = raw_stype.strip().lower()
+        if speaker_type not in VALID_DIALOGUE_SPEAKER_TYPES:
+            raise FilmsValidationError(
+                "INVALID_DIALOGUE_LINE",
+                f"{clip_prefix}Dialogue line '{line_id}' unsupported speaker_type {raw_stype!r}. Valid: {', '.join(VALID_DIALOGUE_SPEAKER_TYPES)}.",
+                status_code=400,
+                details={"clip_index": clip_index, "line_id": line_id, "speaker_type": raw_stype},
+            )
+
+        raw_char = raw_ln.get("character_ref")
+        if speaker_type == "character":
+            if raw_char is not None and not isinstance(raw_char, str):
+                raise FilmsValidationError(
+                    "INVALID_DIALOGUE_LINE",
+                    f"{clip_prefix}Dialogue line '{line_id}' character_ref must be a string.",
+                    status_code=400,
+                    details={"clip_index": clip_index, "line_id": line_id},
+                )
+            char_ref_val: Optional[str] = raw_char.strip() if isinstance(raw_char, str) else None
+        else:
+            if raw_char is not None and (not isinstance(raw_char, str) or raw_char.strip() != ""):
+                raise FilmsValidationError(
+                    "INVALID_DIALOGUE_LINE",
+                    f"{clip_prefix}Dialogue line '{line_id}' has speaker_type='off_screen_narrator' and must have character_ref=null.",
+                    status_code=400,
+                    details={"clip_index": clip_index, "line_id": line_id, "character_ref": raw_char},
+                )
+            char_ref_val = None
+
+        raw_vid = raw_ln.get("voice_id")
+        if raw_vid is not None and (isinstance(raw_vid, bool) or not isinstance(raw_vid, str)):
+            raise FilmsValidationError(
+                "INVALID_DIALOGUE_LINE",
+                f"{clip_prefix}Dialogue line '{line_id}' voice_id must be a string or null.",
+                status_code=400,
+                details={"clip_index": clip_index, "line_id": line_id},
+            )
+        voice_id_val = raw_vid.strip() if isinstance(raw_vid, str) and raw_vid.strip() else None
+
+        raw_tid = raw_ln.get("take_id")
+        if raw_tid is not None and (isinstance(raw_tid, bool) or not isinstance(raw_tid, str)):
+            raise FilmsValidationError(
+                "INVALID_DIALOGUE_LINE",
+                f"{clip_prefix}Dialogue line '{line_id}' take_id must be a string or null.",
+                status_code=400,
+                details={"clip_index": clip_index, "line_id": line_id},
+            )
+        take_id_val = raw_tid.strip() if isinstance(raw_tid, str) and raw_tid.strip() else None
+
+        audio_gcs_path = _validate_dialogue_audio_gcs_path(
+            raw_ln.get("audio_gcs_path"),
+            line_id=line_id,
+            channel_id=channel_id,
+            episode_id=episode_id,
+            gcs_output_prefix=gcs_output_prefix,
+            clip_prefix=clip_prefix,
+        )
+
+        raw_gen = raw_ln.get("audio_generation")
+        if raw_gen is not None and (isinstance(raw_gen, bool) or not isinstance(raw_gen, (str, int))):
+            raise FilmsValidationError(
+                "INVALID_DIALOGUE_LINE",
+                f"{clip_prefix}Dialogue line '{line_id}' audio_generation must be a string or null.",
+                status_code=400,
+                details={"clip_index": clip_index, "line_id": line_id},
+            )
+        audio_gen_val = str(raw_gen).strip() if (raw_gen is not None and str(raw_gen).strip()) else None
+
+        raw_spoken = raw_ln.get("spoken_text")
+        if isinstance(raw_spoken, bool) or not isinstance(raw_spoken, str) or not raw_spoken.strip():
+            raise FilmsValidationError(
+                "INVALID_DIALOGUE_LINE",
+                f"{clip_prefix}Dialogue line '{line_id}' requires non-empty spoken_text.",
+                status_code=400,
+                details={"clip_index": clip_index, "line_id": line_id},
+            )
+        spoken_text = re.sub(r"\s+", " ", raw_spoken).strip()
+
+        raw_lang = raw_ln.get("language")
+        if isinstance(raw_lang, bool) or not isinstance(raw_lang, str) or not raw_lang.strip():
+            raise FilmsValidationError(
+                "INVALID_DIALOGUE_LANGUAGE",
+                (
+                    f"{clip_prefix}Dialogue line '{line_id}' requires a valid language from "
+                    f"{list(SUPPORTED_VOICE_LANGUAGES)}; got {raw_lang!r}."
+                ),
+                status_code=400,
+                details={"clip_index": clip_index, "line_id": line_id, "language": repr(raw_lang)},
+            )
+        canon_lang = valid_langs_lower.get(raw_lang.strip().lower())
+        if canon_lang is None:
+            raise FilmsValidationError(
+                "INVALID_DIALOGUE_LANGUAGE",
+                (
+                    f"{clip_prefix}Dialogue line '{line_id}' unsupported language {raw_lang!r}. "
+                    f"Supported MiniMax-H3 languages: {', '.join(SUPPORTED_VOICE_LANGUAGES)}."
+                ),
+                status_code=400,
+                details={
+                    "clip_index": clip_index,
+                    "line_id": line_id,
+                    "language": raw_lang,
+                    "supported_languages": list(SUPPORTED_VOICE_LANGUAGES),
+                },
+            )
+
+        raw_gain = raw_ln.get("gain_db")
+        if raw_gain is None:
+            gain_db = 0.0
+        else:
+            if isinstance(raw_gain, bool):
+                raise FilmsValidationError(
+                    "INVALID_DIALOGUE_GAIN",
+                    f"{clip_prefix}Dialogue line '{line_id}' gain_db must be numeric within [{DIALOGUE_MIN_GAIN_DB}, {DIALOGUE_MAX_GAIN_DB}].",
+                    status_code=400,
+                    details={"clip_index": clip_index, "line_id": line_id, "gain_db": raw_gain},
+                )
+            try:
+                gain_db = float(raw_gain)
+            except (TypeError, ValueError) as exc:
+                raise FilmsValidationError(
+                    "INVALID_DIALOGUE_GAIN",
+                    f"{clip_prefix}Dialogue line '{line_id}' gain_db must be numeric; got {raw_gain!r}.",
+                    status_code=400,
+                    details={"clip_index": clip_index, "line_id": line_id, "gain_db": repr(raw_gain)},
+                ) from exc
+            if not math.isfinite(gain_db) or gain_db < DIALOGUE_MIN_GAIN_DB - 1e-9 or gain_db > DIALOGUE_MAX_GAIN_DB + 1e-9:
+                raise FilmsValidationError(
+                    "INVALID_DIALOGUE_GAIN",
+                    (
+                        f"{clip_prefix}Dialogue line '{line_id}' gain_db={gain_db} is outside allowed range "
+                        f"[{DIALOGUE_MIN_GAIN_DB}, +{DIALOGUE_MAX_GAIN_DB}] dB."
+                    ),
+                    status_code=400,
+                    details={
+                        "clip_index": clip_index,
+                        "line_id": line_id,
+                        "gain_db": gain_db,
+                        "min_gain_db": DIALOGUE_MIN_GAIN_DB,
+                        "max_gain_db": DIALOGUE_MAX_GAIN_DB,
+                    },
+                )
+            gain_db = round(gain_db, 4)
+
+        raw_dur = raw_ln.get("duration_sec")
+        if raw_dur is None:
+            if not allow_unprobed_duration:
+                raise FilmsValidationError(
+                    "INVALID_DIALOGUE_TIMING",
+                    f"{clip_prefix}Dialogue line '{line_id}' requires positive duration_sec > 0.0.",
+                    status_code=400,
+                    details={"clip_index": clip_index, "line_id": line_id},
+                )
+            duration_sec: Optional[float] = None
+        else:
+            if isinstance(raw_dur, bool):
+                raise FilmsValidationError(
+                    "INVALID_DIALOGUE_TIMING",
+                    f"{clip_prefix}Dialogue line '{line_id}' duration_sec must be numeric > 0.0.",
+                    status_code=400,
+                    details={"clip_index": clip_index, "line_id": line_id, "duration_sec": raw_dur},
+                )
+            try:
+                dur_f = float(raw_dur)
+            except (TypeError, ValueError) as exc:
+                raise FilmsValidationError(
+                    "INVALID_DIALOGUE_TIMING",
+                    f"{clip_prefix}Dialogue line '{line_id}' duration_sec must be numeric > 0.0; got {raw_dur!r}.",
+                    status_code=400,
+                    details={"clip_index": clip_index, "line_id": line_id, "duration_sec": repr(raw_dur)},
+                ) from exc
+            if not math.isfinite(dur_f) or dur_f <= 0.0:
+                raise FilmsValidationError(
+                    "INVALID_DIALOGUE_TIMING",
+                    f"{clip_prefix}Dialogue line '{line_id}' duration_sec ({dur_f}) must be strictly > 0.0.",
+                    status_code=400,
+                    details={"clip_index": clip_index, "line_id": line_id, "duration_sec": dur_f},
+                )
+            duration_sec = round(dur_f, 6)
+
+        raw_start = raw_ln.get("start_offset_sec")
+        if raw_start is None:
+            if idx == 1:
+                start_offset_sec: Optional[float] = DIALOGUE_DEFAULT_LINE1_OFFSET_SEC
+            elif prev_end_sec is not None:
+                start_offset_sec = round(prev_end_sec + DIALOGUE_DEFAULT_TURN_GAP_SEC, 6)
+            elif allow_unprobed_duration:
+                start_offset_sec = None
+            else:
+                raise FilmsValidationError(
+                    "INVALID_DIALOGUE_TIMING",
+                    f"{clip_prefix}Dialogue line '{line_id}' missing start_offset_sec.",
+                    status_code=400,
+                    details={"clip_index": clip_index, "line_id": line_id},
+                )
+        else:
+            if isinstance(raw_start, bool):
+                raise FilmsValidationError(
+                    "INVALID_DIALOGUE_TIMING",
+                    f"{clip_prefix}Dialogue line '{line_id}' start_offset_sec must be numeric >= 0.0.",
+                    status_code=400,
+                    details={"clip_index": clip_index, "line_id": line_id, "start_offset_sec": raw_start},
+                )
+            try:
+                start_f = float(raw_start)
+            except (TypeError, ValueError) as exc:
+                raise FilmsValidationError(
+                    "INVALID_DIALOGUE_TIMING",
+                    f"{clip_prefix}Dialogue line '{line_id}' start_offset_sec must be numeric >= 0.0; got {raw_start!r}.",
+                    status_code=400,
+                    details={"clip_index": clip_index, "line_id": line_id, "start_offset_sec": repr(raw_start)},
+                ) from exc
+            if not math.isfinite(start_f) or start_f < 0.0:
+                raise FilmsValidationError(
+                    "INVALID_DIALOGUE_TIMING",
+                    f"{clip_prefix}Dialogue line '{line_id}' start_offset_sec ({start_f}) must be >= 0.0.",
+                    status_code=400,
+                    details={"clip_index": clip_index, "line_id": line_id, "start_offset_sec": start_f},
+                )
+            start_offset_sec = round(start_f, 6)
+
+        end_offset_sec = (
+            round(start_offset_sec + duration_sec, 6)
+            if (start_offset_sec is not None and duration_sec is not None)
+            else None
+        )
+        prev_end_sec = end_offset_sec
+
+        norm_line: Dict[str, Any] = {
+            "line_id": line_id,
+            "speaker_type": speaker_type,
+            "character_ref": char_ref_val,
+            "subject_slot": None,
+            "speaker_tag": "",
+            "voice_id": voice_id_val,
+            "take_id": take_id_val,
+            "audio_gcs_path": audio_gcs_path,
+            "spoken_text": spoken_text,
+            "language": canon_lang,
+            "start_offset_sec": start_offset_sec,
+            "duration_sec": duration_sec,
+            "end_offset_sec": end_offset_sec,
+            "gain_db": gain_db,
+        }
+        if audio_gen_val is not None:
+            norm_line["audio_generation"] = audio_gen_val
+        parsed_lines.append(norm_line)
+
+    ordered_lines, _overlap_meta = resolve_dialogue_track_speakers(parsed_lines, visual_references)
+
+    # EC-05 Hard Duration Fit Gate (never silently truncate spoken audio!)
+    known_ends = [float(ln["end_offset_sec"]) for ln in ordered_lines if ln.get("end_offset_sec") is not None]
+    if known_ends:
+        max_end_sec = max(known_ends)
+        max_allowed = float(timeline["max_spoken_end_sec"])
+        if max_end_sec > max_allowed + 1e-6:
+            overflow_sec = round(max_end_sec - max_allowed, 4)
+            recommended_tier = recommend_fitting_frame_tier(
+                max_end_sec,
+                chain_from_previous=bool(chain_from_previous),
+            )
+            rec_msg = (
+                f" Smallest fitting tier: {recommended_tier['preset_label']} "
+                f"(max spoken end {recommended_tier['max_spoken_end_sec']:.4f}s)."
+                if recommended_tier is not None
+                else " Dialogue exceeds the maximum supported clip tier; split lines across multiple clips or tighten timing."
+            )
+            raise FilmsValidationError(
+                "DIALOGUE_EXCEEDS_CLIP_WINDOW",
+                (
+                    f"{clip_prefix}Dialogue track ends at {max_end_sec:.4f}s, exceeding clip window ceiling "
+                    f"{max_allowed:.4f}s (target {timeline['target_frame_count']}f / {timeline['clip_duration_sec']:.3f}s "
+                    f"minus {DIALOGUE_TAIL_SAFETY_MARGIN_SEC:.2f}s tail margin) by +{overflow_sec:.4f}s.{rec_msg}"
+                ),
+                status_code=400,
+                details={
+                    "clip_index": clip_index,
+                    "target_frame_count": timeline["target_frame_count"],
+                    "chain_from_previous": bool(chain_from_previous),
+                    "clip_duration_sec": timeline["clip_duration_sec"],
+                    "max_spoken_end_sec": max_allowed,
+                    "actual_end_sec": round(max_end_sec, 6),
+                    "overflow_sec": overflow_sec,
+                    "tail_safety_margin_sec": DIALOGUE_TAIL_SAFETY_MARGIN_SEC,
+                    "recommended_tier": recommended_tier,
+                    "recommended_frame_count": (
+                        recommended_tier["recommended_frame_count"] if recommended_tier is not None else None
+                    ),
+                },
+            )
+
+    computed_hash = compute_dialogue_track_hash(
+        target_frame_count=timeline["target_frame_count"],
+        target_audio_tokens=timeline["target_audio_tokens"],
+        audio_policy=audio_policy,
+        lines=ordered_lines,
+    )
+
+    assembled_master_path = _validate_optional_assembled_wav_path(
+        raw_track.get("assembled_master_48k_gcs_path"),
+        field_name="assembled_master_48k_gcs_path",
+        clip_prefix=clip_prefix,
+    )
+    assembled_guide_path = _validate_optional_assembled_wav_path(
+        raw_track.get("assembled_guide_32k_gcs_path"),
+        field_name="assembled_guide_32k_gcs_path",
+        clip_prefix=clip_prefix,
+    )
+
+    raw_guide_samples = raw_track.get("assembled_guide_sample_count")
+    if raw_guide_samples is not None:
+        if (
+            isinstance(raw_guide_samples, bool)
+            or not isinstance(raw_guide_samples, int)
+            or raw_guide_samples != timeline["guide_sample_count"]
+            or (raw_guide_samples % DIALOGUE_GUIDE_SAMPLES_PER_TOKEN) != 0
+        ):
+            raise FilmsValidationError(
+                "DIALOGUE_GUIDE_SAMPLE_MISMATCH",
+                (
+                    f"{clip_prefix}assembled_guide_sample_count ({raw_guide_samples!r}) does not match "
+                    f"exact T_aud * 800 = {timeline['guide_sample_count']}."
+                ),
+                status_code=400,
+                details={
+                    "clip_index": clip_index,
+                    "assembled_guide_sample_count": raw_guide_samples,
+                    "expected_guide_sample_count": timeline["guide_sample_count"],
+                    "target_audio_tokens": timeline["target_audio_tokens"],
+                },
+            )
+        assembled_guide_samples: Optional[int] = int(raw_guide_samples)
+    else:
+        assembled_guide_samples = None
+
+    raw_master_samples = raw_track.get("assembled_master_sample_count")
+    if raw_master_samples is not None:
+        if (
+            isinstance(raw_master_samples, bool)
+            or not isinstance(raw_master_samples, int)
+            or raw_master_samples != timeline["master_sample_count"]
+        ):
+            raise FilmsValidationError(
+                "DIALOGUE_GUIDE_SAMPLE_MISMATCH",
+                (
+                    f"{clip_prefix}assembled_master_sample_count ({raw_master_samples!r}) does not match "
+                    f"exact T_aud * 1200 = {timeline['master_sample_count']}."
+                ),
+                status_code=400,
+                details={
+                    "clip_index": clip_index,
+                    "assembled_master_sample_count": raw_master_samples,
+                    "expected_master_sample_count": timeline["master_sample_count"],
+                    "target_audio_tokens": timeline["target_audio_tokens"],
+                },
+            )
+        assembled_master_samples: Optional[int] = int(raw_master_samples)
+    else:
+        assembled_master_samples = None
+
+    if require_assembled:
+        if (
+            not assembled_master_path
+            or not assembled_guide_path
+            or assembled_guide_samples != timeline["guide_sample_count"]
+            or assembled_master_samples != timeline["master_sample_count"]
+        ):
+            raise FilmsValidationError(
+                "DIALOGUE_NOT_ASSEMBLED",
+                (
+                    f"{clip_prefix}voice_studio_locked dialogue_track requires assembled 48 kHz master and "
+                    "32 kHz guide GCS WAV paths and exact sample counts before publishing."
+                ),
+                status_code=400,
+                details={
+                    "clip_index": clip_index,
+                    "assembled_master_48k_gcs_path": assembled_master_path,
+                    "assembled_guide_32k_gcs_path": assembled_guide_path,
+                    "assembled_guide_sample_count": assembled_guide_samples,
+                    "assembled_master_sample_count": assembled_master_samples,
+                },
+            )
+        raw_hash = str(raw_track.get("dialogue_track_hash") or "").strip().lower()
+        if raw_hash and raw_hash != computed_hash:
+            raise FilmsValidationError(
+                "DIALOGUE_NOT_ASSEMBLED",
+                (
+                    f"{clip_prefix}dialogue_track_hash '{raw_hash}' is stale (expected '{computed_hash}'); "
+                    "re-assemble clip dialogue track before publishing."
+                ),
+                status_code=400,
+                details={
+                    "clip_index": clip_index,
+                    "provided_hash": raw_hash,
+                    "expected_hash": computed_hash,
+                },
+            )
+
+    return {
+        "schema_version": schema_version,
+        "mode": "voice_studio_locked",
+        "audio_policy": audio_policy,
+        "target_frame_count": timeline["target_frame_count"],
+        "target_audio_tokens": timeline["target_audio_tokens"],
+        "clip_duration_sec": timeline["clip_duration_sec"],
+        "lines": ordered_lines,
+        "assembled_master_48k_gcs_path": assembled_master_path,
+        "assembled_guide_32k_gcs_path": assembled_guide_path,
+        "assembled_guide_sample_count": assembled_guide_samples,
+        "assembled_master_sample_count": assembled_master_samples,
+        "dialogue_track_hash": computed_hash,
+    }
+
+
+def find_negative_subtitle_phrasing(
+    prompt_or_sections: Union[str, Mapping[str, str]],
+) -> Optional[Tuple[str, str]]:
+    """
+    Scans a Ref2VA prompt or section mapping for negative subtitle/caption phrasing
+    (`'no subtitles'`, `'without captions'`, etc., per ComfyUI `#18311`), strictly
+    stripping `<d>...</d>` spoken dialogue spans BEFORE scanning so character speech
+    mentioning subtitles is never rejected.
+    Returns `(section_name, matched_phrase)` on violation, or `None` if clean.
+    """
+    if isinstance(prompt_or_sections, Mapping):
+        sec_map = {str(k): str(v or "") for k, v in prompt_or_sections.items()}
+    else:
+        raw_str = str(prompt_or_sections or "")
+        if is_ref2va_prompt(raw_str):
+            try:
+                sec_map = parse_ref2va_sections(raw_str)
+            except Exception:
+                sec_map = {"prompt": raw_str}
+        else:
+            sec_map = {"prompt": raw_str}
+
+    for sec_name, sec_text in sec_map.items():
+        if not sec_text:
+            continue
+        outside_dialogue = _DIALOGUE_BLOCK_RE.sub(" ", sec_text)
+        m = _NEGATIVE_SUBTITLE_PHRASE_RE.search(outside_dialogue)
+        if m is not None:
+            return (sec_name, m.group(0))
+    return None
+
+
+def validate_dialogue_locked_prompt_integrity(
+    detailed_description: str,
+    dialogue_track: Mapping[str, Any],
+    *,
+    clip_index: Optional[int] = None,
+) -> List[Dict[str, str]]:
+    """
+    Post-compile FS-043 §5 #4 verbatim integrity gate: extracts every `<d>[Language] ...</d>`
+    block from `detailed_description` and verifies exact 1-to-1 chronological alignment with
+    `dialogue_track["lines"]` (exact count, exact language, exact canonicalized spoken_text).
+    """
+    clip_prefix = f"Clip {clip_index}: " if clip_index is not None else ""
+    blocks = validate_dialogue_tags_syntax(
+        detailed_description,
+        section_name="detailed_description",
+        clip_index=clip_index,
+    )
+    expected_lines = [ln for ln in (dialogue_track.get("lines") or ()) if isinstance(ln, Mapping)]
+
+    if len(blocks) != len(expected_lines):
+        mismatch_idx = min(len(blocks), len(expected_lines))
+        exp_ln = expected_lines[mismatch_idx] if mismatch_idx < len(expected_lines) else None
+        raise FilmsValidationError(
+            "DIALOGUE_VERBATIM_MISMATCH",
+            (
+                f"{clip_prefix}Compiled detailed_description contains {len(blocks)} <d> dialogue block(s), "
+                f"but dialogue_track requires exactly {len(expected_lines)} chronological verbatim line(s)."
+            ),
+            status_code=400,
+            details={
+                "clip_index": clip_index,
+                "expected_count": len(expected_lines),
+                "found_count": len(blocks),
+                "mismatch_index": mismatch_idx,
+                "line_id": exp_ln.get("line_id") if exp_ln else None,
+                "expected_language": normalize_voice_language(exp_ln.get("language")) if exp_ln else None,
+                "found_language": None,
+                "expected_text": canonicalize_dialogue_spoken_text(str(exp_ln.get("spoken_text") or "")) if exp_ln else None,
+                "found_text": None,
+            },
+        )
+
+    verified: List[Dict[str, str]] = []
+    for idx, (raw_block, exp_ln) in enumerate(zip(blocks, expected_lines)):
+        lm = _DIALOGUE_LANG_PREFIX_RE.match(raw_block)
+        assert lm is not None
+        found_lang = normalize_voice_language(lm.group(1).strip())
+        found_text = canonicalize_dialogue_spoken_text(lm.group(2).strip())
+        exp_lang = normalize_voice_language(exp_ln.get("language"))
+        exp_text = canonicalize_dialogue_spoken_text(str(exp_ln.get("spoken_text") or ""))
+        line_id = str(exp_ln.get("line_id") or f"line_{idx + 1:02d}")
+        if found_lang != exp_lang or found_text != exp_text:
+            raise FilmsValidationError(
+                "DIALOGUE_VERBATIM_MISMATCH",
+                (
+                    f"{clip_prefix}Dialogue line #{idx + 1} ('{line_id}') failed verbatim integrity check: "
+                    f"expected <d>[{exp_lang}] {exp_text}</d>, found <d>[{found_lang}] {found_text}</d>."
+                ),
+                status_code=400,
+                details={
+                    "clip_index": clip_index,
+                    "expected_count": len(expected_lines),
+                    "found_count": len(blocks),
+                    "mismatch_index": idx,
+                    "line_id": line_id,
+                    "expected_language": exp_lang,
+                    "found_language": found_lang,
+                    "expected_text": exp_text,
+                    "found_text": found_text,
+                },
+            )
+        verified.append(
+            {
+                "line_id": line_id,
+                "language": found_lang,
+                "spoken_text": found_text,
+            }
+        )
+    return verified
 
 
 def validate_dialogue_mode(
@@ -2710,7 +3963,8 @@ def resolve_effective_clip_dialogue_mode(
     episode_dialogue_mode: str = "non_verbal_only",
 ) -> str:
     """
-    Deterministic 3-tier per-clip `dialogue_mode` resolver (FS-031):
+    Deterministic 4-tier per-clip `dialogue_mode` resolver (FS-031 + FS-043 Part 2):
+      0. Locked `clip["dialogue_track"]` (`mode == "voice_studio_locked"`) -> `"dialogue_allowed"` (unconditional)
       1. `>= 1` attached `<Audio 1..3>` voice_references -> `"dialogue_allowed"` (unconditional)
       2. Explicit `clip["dialogue_mode"]` in `VALID_DIALOGUE_MODES` -> honor clip override
       3. Fallback (legacy pre-FS-031 clips lacking per-clip `dialogue_mode`) -> `episode_dialogue_mode`
@@ -2721,6 +3975,8 @@ def resolve_effective_clip_dialogue_mode(
         default="non_verbal_only",
     ) or "non_verbal_only"
     if isinstance(clip, Mapping):
+        if is_dialogue_track_locked(clip.get("dialogue_track")):
+            return "dialogue_allowed"
         raw_voices = clip.get("voice_references")
         if isinstance(raw_voices, (list, tuple)) and len(raw_voices) > 0:
             return "dialogue_allowed"
@@ -3330,6 +4586,7 @@ def format_ref2va_prompt(
     chain_from_previous: bool = False,
     visible_duration_sec: Optional[float] = None,
     auto_anchor_missing_subjects: bool = True,
+    dialogue_track: Optional[Mapping[str, Any]] = None,
 ) -> str:
     """
     Thin structural 6-section MiniMax-H3 `Ref2VA` prompt assembler.
@@ -3338,8 +4595,8 @@ def format_ref2va_prompt(
     `middle_frame` / `end_frame` stand alone as `<Picture k>` with zero `<Subject>` wrapper),
     dynamic `summary:` task-type tags (`video continuation`, `reference generation`,
     `keyframe completion`, `audio reference`), official retention markers + explanations,
-    conditional `r34l1sm` trigger injection ONLY when `use_realism_lora=True`, and
-    `non_diegetic_music: N/A` lock.
+    conditional `r34l1sm` trigger injection ONLY when `use_realism_lora=True` (unconditionally
+    suppressed when `dialogue_track.mode == 'voice_studio_locked'`), and `non_diegetic_music: N/A` lock.
     """
     refs_list = [dict(r) for r in (references or []) if isinstance(r, Mapping)]
     if not (1 <= len(refs_list) <= MAX_REFS_PER_CLIP):
@@ -3349,8 +4606,34 @@ def format_ref2va_prompt(
             status_code=400,
         )
     layout = compute_visual_slot_layout(refs_list)
-    voices_list = normalize_voice_references(voice_references, visual_references=refs_list) if voice_references else []
-    has_voices = len(voices_list) > 0
+    dialogue_locked = is_dialogue_track_locked(dialogue_track)
+    if dialogue_locked:
+        voices_list: List[Dict[str, Any]] = []
+        has_voices = False
+        # Fail fast if any leaked `<Audio N>` token appears in any raw section on a dialogue-locked clip (EC-09)
+        for _sec_lbl, _raw_val in (
+            ("subject_definitions", "\n".join(_flatten_section_lines(subject_definitions))),
+            ("summary", str(summary or "")),
+            ("retention_analysis", "\n".join(_flatten_section_lines(retention_analysis))),
+            ("style_opening", str(style_opening or "")),
+            ("detailed_description", str(detailed_description or "")),
+            ("overall_soundscape", str(overall_soundscape or "")),
+            ("non_diegetic_music", str(non_diegetic_music or "")),
+        ):
+            _am_leak = _AUDIO_TOKEN_RE.search(_raw_val)
+            if _am_leak is not None:
+                raise FilmsValidationError(
+                    "INVALID_AUDIO_SLOT",
+                    (
+                        f"Dialogue-locked clip forbids legacy <Audio {int(_am_leak.group(1))}> references "
+                        f"(found in {_sec_lbl}:). Voice Studio dialogue locks emit 0 <Audio N> references."
+                    ),
+                    status_code=400,
+                    details={"audio_slot": int(_am_leak.group(1)), "voice_count": 0, "section": _sec_lbl},
+                )
+    else:
+        voices_list = normalize_voice_references(voice_references, visual_references=refs_list) if voice_references else []
+        has_voices = len(voices_list) > 0
 
     style_subject_slots = list(layout["style_subject_slots"])
     eff_visual_style = resolve_visual_style(
@@ -3370,7 +4653,9 @@ def format_ref2va_prompt(
         )
         ret_info_by_pic[pic_slot] = resolve_effective_visual_retention(ref, eff_visual_style)
 
-    if isinstance(render_profile, Mapping):
+    if dialogue_locked:
+        use_realism = False
+    elif isinstance(render_profile, Mapping):
         wf = str(render_profile.get("workflow_mode") or "").strip().lower()
         use_realism = (
             False
@@ -4142,6 +5427,7 @@ def validate_ref2va_prompt(
     visible_duration_sec: Optional[float] = None,
     window_duration_sec: Optional[float] = None,
     overlap_frames: int = CONTINUATION_OVERLAP_FRAMES,
+    dialogue_track: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, str]:
     """
     Technical-only MiniMax-H3 `Ref2VA` prompt validator (zero creative-prose keyword blacklists):
@@ -4160,8 +5446,10 @@ def validate_ref2va_prompt(
          duration bounds (`INVALID_SHOT_TIMECODE`).
       6. `0 <= len(voice_references) <= 3` and `len(references) + len(voice_references) <= 12`:
          100% `<Audio 1..M>` bijection (`reference` marker, never `fully_copy`).
-      7. Turbo / Base Zero-LoRA / Realism-off guard forbidding `r34l1sm` (`FORBIDDEN_PROFILE_COMBO`).
-      8. Channel-scoped `dialogue_mode` guard.
+      7. Turbo / Base Zero-LoRA / Realism-off / Dialogue-locked guard forbidding `r34l1sm`
+         (`FORBIDDEN_PROFILE_COMBO`).
+      8. Channel-scoped `dialogue_mode` guard plus FS-043 Part 2 dialogue-locked checks
+         (0 `<Audio N>`, ComfyUI `#18311` clean-frame guard, and verbatim `<d>` alignment).
     """
     dm = validate_dialogue_mode(dialogue_mode, field_label="dialogue_mode") or "non_verbal_only"
     sections = parse_ref2va_sections(prompt)
@@ -4176,7 +5464,12 @@ def validate_ref2va_prompt(
     layout = compute_visual_slot_layout(refs_list)
     subject_count = layout["subject_count"]
     keyframe_slots_set = layout["keyframe_slots_set"]
-    voices_list = normalize_voice_references(voice_references, visual_references=refs_list) if voice_references else []
+    dialogue_locked = is_dialogue_track_locked(dialogue_track)
+    voices_list = (
+        []
+        if dialogue_locked
+        else (normalize_voice_references(voice_references, visual_references=refs_list) if voice_references else [])
+    )
     voice_count = len(voices_list)
     clip_prefix = f"Clip {clip_index}: " if clip_index is not None else ""
 
@@ -4528,7 +5821,7 @@ def validate_ref2va_prompt(
                 details={"expected_tags": expected_tags, "found_tags": raw_tags},
             )
     else:
-        if chain_from_previous or bool(keyframe_slots_set) or voice_count > 0:
+        if chain_from_previous or bool(keyframe_slots_set) or voice_count > 0 or dialogue_locked:
             raise FilmsValidationError(
                 "INVALID_REF2VA_SCHEMA",
                 f"{clip_prefix}summary: must start with '[{' + '.join(expected_tags)}]'.",
@@ -4596,7 +5889,14 @@ def validate_ref2va_prompt(
                     details={"audio_slot": aslot, "voice_count": voice_count},
                 )
 
-    # 4. 8-Step Turbo / Base Zero-LoRA / Realism-off guard
+    # 4. 8-Step Turbo / Base Zero-LoRA / Realism-off / Dialogue-locked guard
+    if dialogue_locked and re.search(r"\br34l1sm\b", prompt, flags=re.IGNORECASE):
+        raise FilmsValidationError(
+            "FORBIDDEN_PROFILE_COMBO",
+            f"{clip_prefix}Realism trigger token `r34l1sm` is forbidden on voice_studio_locked dialogue clips (Realism LoRA is bypassed).",
+            status_code=400,
+            details={"clip_index": clip_index, "dialogue_locked": True},
+        )
     if isinstance(render_profile, Mapping):
         wf = str(render_profile.get("workflow_mode") or "").strip().lower()
         use_lora = render_profile.get("use_realism_lora")
@@ -4616,7 +5916,7 @@ def validate_ref2va_prompt(
         )
 
     # 5. Per-clip dialogue guard & official MiniMax-H3 `<d>[Language] ...</d>` technical checks
-    eff_dm = "dialogue_allowed" if voice_count > 0 else dm
+    eff_dm = "dialogue_allowed" if (voice_count > 0 or dialogue_locked) else dm
     if eff_dm == "non_verbal_only":
         if _DIALOGUE_TAG_RE.search(prompt):
             raise FilmsValidationError(
@@ -4643,6 +5943,26 @@ def validate_ref2va_prompt(
         validate_dialogue_tags_syntax(
             sections["detailed_description"],
             section_name="detailed_description",
+            clip_index=clip_index,
+        )
+
+    # 6. FS-043 Part 2 dialogue-locked checks: ComfyUI #18311 clean-frame guard & verbatim <d> alignment
+    if dialogue_locked and isinstance(dialogue_track, Mapping):
+        bad_sub = find_negative_subtitle_phrasing(sections)
+        if bad_sub is not None:
+            bad_sec, bad_phrase = bad_sub
+            raise FilmsValidationError(
+                "FORBIDDEN_NEGATIVE_SUBTITLE_PHRASING",
+                (
+                    f"{clip_prefix}{bad_sec}: contains forbidden negative subtitle phrasing '{bad_phrase}' "
+                    "(ComfyUI #18311). Use positive clean-frame wording instead."
+                ),
+                status_code=400,
+                details={"clip_index": clip_index, "section": bad_sec, "phrase": bad_phrase},
+            )
+        validate_dialogue_locked_prompt_integrity(
+            sections["detailed_description"],
+            dialogue_track,
             clip_index=clip_index,
         )
 
@@ -6640,6 +7960,7 @@ def validate_episode_manifest(
     *,
     strict_profile: bool = True,
     gcs_bucket: Optional[str] = None,
+    require_assembled_dialogue: bool = False,
 ) -> Dict[str, Any]:
     """
     Validates and returns a normalized deep copy of `episode.json` enforcing technical contracts:
@@ -6888,7 +8209,9 @@ def validate_episode_manifest(
         if raw_voice_refs is not None and not isinstance(raw_voice_refs, list):
             raise FilmsValidationError("INVALID_EPISODE_MANIFEST", f"Clip {expected_idx} voice_references must be a list.")
 
-        validate_clip_reference_caps(raw_refs, raw_voice_refs or ())
+        raw_dialogue_track = raw_clip.get("dialogue_track")
+        clip_dialogue_locked = is_dialogue_track_locked(raw_dialogue_track)
+        validate_clip_reference_caps(raw_refs, () if clip_dialogue_locked else (raw_voice_refs or ()))
 
         norm_refs: List[Dict[str, Any]] = []
         person_ord = 0
@@ -7076,14 +8399,31 @@ def validate_episode_manifest(
         )
 
         norm_voice_refs = (
-            normalize_voice_references(raw_voice_refs or [], visual_references=norm_refs)
-            if raw_voice_refs
-            else []
+            []
+            if clip_dialogue_locked
+            else (
+                normalize_voice_references(raw_voice_refs or [], visual_references=norm_refs)
+                if raw_voice_refs
+                else []
+            )
         )
         if eff_bucket:
             for vr in norm_voice_refs:
                 if vr.get("object_path") and not vr.get("gcs_uri"):
                     vr["gcs_uri"] = f"gs://{eff_bucket}/{vr['object_path']}"
+
+        norm_dialogue_track = validate_dialogue_track(
+            raw_dialogue_track,
+            visual_references=norm_refs,
+            num_frames=c_frames,
+            chain_from_previous=chain_from_prev,
+            continuation=c_continuation,
+            channel_id=cid,
+            episode_id=episode_id,
+            clip_index=expected_idx,
+            gcs_output_prefix=str(manifest.get("gcs_output_prefix") or "").strip() or None,
+            require_assembled=require_assembled_dialogue,
+        )
 
         explicit_clip_dm = (
             validate_dialogue_mode(
@@ -7095,7 +8435,11 @@ def validate_episode_manifest(
             else None
         )
         clip_dialogue_mode = resolve_effective_clip_dialogue_mode(
-            {"dialogue_mode": explicit_clip_dm, "voice_references": norm_voice_refs},
+            {
+                "dialogue_mode": explicit_clip_dm,
+                "voice_references": norm_voice_refs,
+                "dialogue_track": norm_dialogue_track,
+            },
             episode_dialogue_mode=raw_ep_dialogue_mode,
         )
 
@@ -7147,9 +8491,33 @@ def validate_episode_manifest(
                 visible_duration_sec=expected_c_dur,
                 window_duration_sec=c_window_dur,
                 overlap_frames=c_ov_frames,
+                dialogue_track=norm_dialogue_track,
             )
         else:
             validate_picture_tokens(prompt_text, len(norm_refs))
+            if clip_dialogue_locked:
+                m_aud_flat = _AUDIO_TOKEN_RE.search(prompt_text)
+                if m_aud_flat is not None:
+                    raise FilmsValidationError(
+                        "INVALID_AUDIO_SLOT",
+                        f"Clip {expected_idx}: Dialogue-locked clip forbids <Audio {int(m_aud_flat.group(1))}> references.",
+                        status_code=400,
+                        details={"audio_slot": int(m_aud_flat.group(1)), "voice_count": 0},
+                    )
+                if re.search(r"\br34l1sm\b", prompt_text, flags=re.IGNORECASE):
+                    raise FilmsValidationError(
+                        "FORBIDDEN_PROFILE_COMBO",
+                        f"Clip {expected_idx}: Realism trigger token `r34l1sm` is forbidden on voice_studio_locked dialogue clips.",
+                        status_code=400,
+                    )
+                bad_sub_flat = find_negative_subtitle_phrasing({"prompt": prompt_text})
+                if bad_sub_flat is not None:
+                    raise FilmsValidationError(
+                        "FORBIDDEN_NEGATIVE_SUBTITLE_PHRASING",
+                        f"Clip {expected_idx}: prompt contains forbidden negative subtitle phrasing '{bad_sub_flat[1]}' (ComfyUI #18311).",
+                        status_code=400,
+                        details={"clip_index": expected_idx, "section": "prompt", "phrase": bad_sub_flat[1]},
+                    )
             if (resolved_rp["workflow_mode"] in ("draft_turbo_8step", "draft_turbo_4step", "final_base_zero_lora") or not resolved_rp["use_realism_lora"]) and re.search(
                 r"\br34l1sm\b", prompt_text, flags=re.IGNORECASE
             ):
@@ -7172,6 +8540,12 @@ def validate_episode_manifest(
                     section_name="prompt",
                     clip_index=expected_idx,
                 )
+                if clip_dialogue_locked and norm_dialogue_track is not None:
+                    validate_dialogue_locked_prompt_integrity(
+                        prompt_text,
+                        norm_dialogue_track,
+                        clip_index=expected_idx,
+                    )
 
         if clip_dialogue_mode == "dialogue_allowed":
             d_source = validated_secs["detailed_description"] if validated_secs is not None else prompt_text
@@ -7220,6 +8594,8 @@ def validate_episode_manifest(
             clip_out["camera_style_label"] = str(raw_clip.get("camera_style_label"))
         if raw_clip.get("style_signature"):
             clip_out["style_signature"] = str(raw_clip.get("style_signature"))
+        if norm_dialogue_track is not None:
+            clip_out["dialogue_track"] = norm_dialogue_track
         normalized_clips.append(clip_out)
 
     # Partition & validate render segments (unlimited chain length under FS-042 Choice A relay)
@@ -10997,6 +12373,18 @@ class ChannelGCSStore:
                 if isinstance(vref, Mapping):
                     p, lbl = self._collect_object_path_from_ref(vref, "refs/voices")
                     refs_to_verify.append((p, lbl, "voice"))
+            dt = clip.get("dialogue_track")
+            if is_dialogue_track_locked(dt):
+                c_idx_lbl = clip.get("clip_index")
+                master_p = str(dt.get("assembled_master_48k_gcs_path") or "").strip()
+                guide_p = str(dt.get("assembled_guide_32k_gcs_path") or "").strip()
+                refs_to_verify.append((master_p, f"Clip {c_idx_lbl} assembled master_48k.wav", "dialogue_master_48k"))
+                refs_to_verify.append((guide_p, f"Clip {c_idx_lbl} assembled guide_32k.wav", "dialogue_guide_32k"))
+                for ln in dt.get("lines") or []:
+                    if isinstance(ln, Mapping):
+                        lp = str(ln.get("audio_gcs_path") or "").strip()
+                        lid = str(ln.get("line_id") or "")
+                        refs_to_verify.append((lp, f"Clip {c_idx_lbl} dialogue line '{lid}'", "dialogue_line"))
 
         if not refs_to_verify:
             raise FilmsValidationError(
@@ -11007,9 +12395,11 @@ class ChannelGCSStore:
 
         checked: Dict[str, Dict[str, Any]] = {}
         for obj_path, lbl, kind in refs_to_verify:
+            is_dialogue_kind = kind in ("dialogue_master_48k", "dialogue_guide_32k", "dialogue_line")
+            err_code = "DIALOGUE_AUDIO_MISSING" if is_dialogue_kind else "MISSING_ASSET"
             if not obj_path:
                 raise FilmsValidationError(
-                    "MISSING_ASSET",
+                    err_code,
                     f"Missing GCS object_path for {kind} asset '{lbl}'.",
                     status_code=400,
                     details={"asset_kind": kind, "asset_label": lbl},
@@ -11019,7 +12409,7 @@ class ChannelGCSStore:
             meta = gcs.head_object(obj_path)
             if meta is None:
                 raise FilmsValidationError(
-                    "MISSING_ASSET",
+                    err_code,
                     f"Referenced {kind} asset '{obj_path}' was not found in GCS bucket '{gcs.bucket}'.",
                     status_code=400,
                     details={"asset_kind": kind, "object_path": obj_path},
@@ -11027,7 +12417,7 @@ class ChannelGCSStore:
             size_val = int(meta.get("size_bytes") or meta.get("size") or 0)
             if size_val <= 0:
                 raise FilmsValidationError(
-                    "MISSING_ASSET",
+                    err_code,
                     f"Referenced {kind} asset '{obj_path}' is empty (0 bytes) in GCS.",
                     status_code=400,
                     details={"asset_kind": kind, "object_path": obj_path, "size_bytes": size_val},
@@ -11062,6 +12452,7 @@ class ChannelGCSStore:
 
         ep_id = normalized["episode_id"]
         clean_output_prefix = str(gcs_output_prefix or manifest.get("gcs_output_prefix") or "").strip().strip("/")
+        has_custom_prefix = bool(clean_output_prefix)
         if clean_output_prefix:
             obj_path = validate_gcs_object_path(f"{clean_output_prefix}/episode.json")
             normalized["gcs_output_prefix"] = clean_output_prefix
@@ -11070,6 +12461,31 @@ class ChannelGCSStore:
             obj_path = f"channels/{cid}/episodes/{ep_id}/episode.json"
             ep_prefix = f"channels/{cid}/episodes/{ep_id}/"
             clean_output_prefix = ep_prefix.rstrip("/")
+
+        if any(
+            is_dialogue_track_locked(c.get("dialogue_track"))
+            for c in (normalized.get("clips") or [])
+            if isinstance(c, Mapping)
+        ):
+            from platodoom.dialogue_assembler import ensure_episode_dialogue_tracks_assembled
+
+            normalized = ensure_episode_dialogue_tracks_assembled(
+                gcs,
+                normalized,
+                gcs_output_prefix=clean_output_prefix,
+            )
+            normalized = validate_episode_manifest(
+                normalized,
+                strict_profile=True,
+                gcs_bucket=bucket,
+                require_assembled_dialogue=True,
+            )
+            normalized["channel_id"] = cid
+            normalized["gcs_bucket"] = bucket
+            if raw_source:
+                normalized["source"] = raw_source
+            if has_custom_prefix:
+                normalized["gcs_output_prefix"] = clean_output_prefix
 
         verified_assets = self.validate_episode_assets_on_gcs(normalized)
 
