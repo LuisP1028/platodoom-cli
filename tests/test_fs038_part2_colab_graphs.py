@@ -103,12 +103,23 @@ def _extract_cell_defs(
         "MAX_VOICE_REFS_PER_CLIP": 3,
         "MAX_MIXED_REFS_PER_CLIP": 12,
         "MAX_CLIP_NUM_FRAMES": 362,
-        "MAX_CHAIN_RUN_FRAMES": 1440,
-        "CONTINUATION_OVERLAP_FRAMES": 22,
+        "CONTINUATION_OVERLAP_FRAMES": 39,
+        "LEGACY_CONTINUATION_OVERLAP_FRAMES": 22,
+        "CONTINUATION_OVERLAP_VIDEO_TOKENS": 12,
+        "CONTINUATION_OVERLAP_AUDIO_TOKENS": 65,
+        "CONTINUATION_SEAM_VIDEO_HOLDBACK_FRAMES": 5,
+        "CONTINUATION_EXTENSION_STRIDE_FRAMES": 51,
+        "VALID_CHAIN_EXTENSION_FRAMES": (102, 153, 204, 255, 306),
+        "LEGACY_CHAIN_EXTENSION_FRAMES": (119, 238, 340),
+        "MIN_RELAY_HOST_RAM_GB": 12.0,
+        "RELAY_AUDIO_SAMPLE_RATE": 32000,
+        "RELAY_AUDIO_CHANNELS": 2,
+        "RELAY_AUDIO_SAMPLES_PER_TOKEN": 800,
+        "RELAY_VIDEO_MAX_CRF": 12.0,
         "CHAIN_CONTINUATION_PRESETS": {
-            124: {"overlap_frames": 22, "extension_frames": 119, "window_frames": 141},
-            243: {"overlap_frames": 22, "extension_frames": 238, "window_frames": 260},
-            362: {"overlap_frames": 22, "extension_frames": 340, "window_frames": 362},
+            124: {"overlap_frames": 39, "extension_frames": 102, "window_frames": 141, "overlap_video_tokens": 12, "overlap_audio_tokens": 65, "seam_video_holdback_frames": 5},
+            243: {"overlap_frames": 39, "extension_frames": 204, "window_frames": 243, "overlap_video_tokens": 12, "overlap_audio_tokens": 65, "seam_video_holdback_frames": 5},
+            362: {"overlap_frames": 39, "extension_frames": 306, "window_frames": 345, "overlap_video_tokens": 12, "overlap_audio_tokens": 65, "seam_video_holdback_frames": 5},
         },
         "ACTIVE_PRECISION": "int8_convrot",
         "DIFFUSION_FILES": {
@@ -161,9 +172,9 @@ def _extract_c5_graph_ns(
         "batch": "build_episode_clip_graph",
     }[nb_name]
     seg_name = {
-        "engine": "build_realism_segment_graph",
-        "turbo8": "build_turbo8_segment_graph",
-        "batch": "build_episode_segment_graph",
+        "engine": "build_realism_relay_clip_graph",
+        "turbo8": "build_turbo8_relay_clip_graph",
+        "batch": "build_episode_relay_clip_graph",
     }[nb_name]
     extra: Dict[str, Any] = {}
     if nb_name == "batch":
@@ -209,9 +220,9 @@ def _make_sample_clip(
     cont = None
     if chain_from_previous:
         presets = {
-            124: {"overlap_frames": 22, "extension_frames": 119, "window_frames": 141},
-            243: {"overlap_frames": 22, "extension_frames": 238, "window_frames": 260},
-            362: {"overlap_frames": 22, "extension_frames": 340, "window_frames": 362},
+            124: {"overlap_frames": 39, "extension_frames": 102, "window_frames": 141, "overlap_video_tokens": 12, "overlap_audio_tokens": 65, "seam_video_holdback_frames": 5},
+            243: {"overlap_frames": 39, "extension_frames": 204, "window_frames": 243, "overlap_video_tokens": 12, "overlap_audio_tokens": 65, "seam_video_holdback_frames": 5},
+            362: {"overlap_frames": 39, "extension_frames": 306, "window_frames": 345, "overlap_video_tokens": 12, "overlap_audio_tokens": 65, "seam_video_holdback_frames": 5},
         }
         cont = dict(presets[num_frames])
     return {
@@ -302,33 +313,74 @@ def _call_segment_builder(
     pass_vram_kwarg: bool = True,
     mode: str = "realism",
 ) -> Tuple[dict, str]:
-    kwargs: Dict[str, Any] = {
-        "segment_clips": segment_clips,
-        "width": width,
-        "height": height,
-    }
-    if pass_vram_kwarg:
-        kwargs["vram_gb"] = vram_gb
-    if nb_name == "engine":
-        kwargs.update(
-            steps=30,
-            realism_strength=0.75 if mode == "realism" else 0.0,
-            video_crf=14.0,
-            segment_label="chain_01_to_02",
-            use_realism_lora=(mode == "realism"),
-        )
-    elif nb_name == "turbo8":
-        kwargs.update(segment_prefix="draft_chain_01_to_02")
-    else:
-        kwargs.update(
-            use_turbo=(mode == "turbo"),
-            steps=8 if mode == "turbo" else 30,
-            realism_strength=0.75 if mode == "realism" else 0.0,
-            video_crf=14.0,
-            segment_label="chain_01_to_02",
-            use_realism_lora=(mode == "realism"),
-        )
-    return ns[seg_name](**kwargs)
+    """
+    Executes the FS-042 Choice A per-clip relay graph builder for every pass in `segment_clips`
+    (`unchained` for 1-clip segments; `chain_root` -> `chain_interior` -> `chain_terminal` for
+    chained segments) and merges their node graphs under distinct pass-prefixed IDs for aggregate
+    FS-038 Part 2 invariant assertions (0 ContextWindows, shared chain_root_seed, shared LoadImage IDs).
+    """
+    if not segment_clips:
+        raise ValueError("segment_clips must contain at least one clip.")
+    raw_root_seed = segment_clips[0].get("seed")
+    if raw_root_seed is None or isinstance(raw_root_seed, bool) or int(raw_root_seed) <= 0:
+        raise ValueError(f"Chain root clip seed must be a positive integer; got {raw_root_seed!r}.")
+    chain_root_seed = int(raw_root_seed)
+
+    merged_graph: Dict[str, dict] = {}
+    last_save_id = "15"
+    total = len(segment_clips)
+    for pos, clip in enumerate(segment_clips):
+        if total == 1:
+            role = "unchained"
+            prev_v, prev_a = None, None
+        elif pos == 0:
+            role = "chain_root"
+            prev_v, prev_a = None, None
+        elif pos == total - 1:
+            role = "chain_terminal"
+            prev_v, prev_a = f"relay_{pos:02d}_tail_video.latent", f"relay_{pos:02d}_tail_audio.latent"
+        else:
+            role = "chain_interior"
+            prev_v, prev_a = f"relay_{pos:02d}_tail_video.latent", f"relay_{pos:02d}_tail_audio.latent"
+
+        kwargs: Dict[str, Any] = {
+            "clip": clip,
+            "relay_role": role,
+            "width": width,
+            "height": height,
+            "output_prefix": f"chain_pass_{pos:02d}",
+            "chain_root_seed": chain_root_seed,
+            "prev_tail_video_latent": prev_v,
+            "prev_tail_audio_latent": prev_a,
+        }
+        if pass_vram_kwarg:
+            kwargs["vram_gb"] = vram_gb
+        if nb_name == "engine":
+            kwargs.update(
+                steps=30,
+                realism_strength=0.75 if mode == "realism" else 0.0,
+                video_crf=14.0,
+                use_realism_lora=(mode == "realism"),
+            )
+        elif nb_name == "batch":
+            kwargs.update(
+                use_turbo=(mode == "turbo"),
+                steps=8 if mode == "turbo" else 30,
+                realism_strength=0.75 if mode == "realism" else 0.0,
+                video_crf=14.0,
+                use_realism_lora=(mode == "realism"),
+            )
+        pass_g, out_nodes = ns[seg_name](**kwargs)
+        last_save_id = out_nodes["video"]
+        pfx = f"p{pos}_" if total > 1 else ""
+        for nid, nd in pass_g.items():
+            nd_copy = copy.deepcopy(nd)
+            if pfx:
+                for k, v in list(nd_copy.get("inputs", {}).items()):
+                    if isinstance(v, list) and len(v) == 2 and isinstance(v[0], str):
+                        nd_copy["inputs"][k] = [pfx + v[0], v[1]]
+            merged_graph[pfx + nid] = nd_copy
+    return merged_graph, (f"p{total - 1}_{last_save_id}" if total > 1 else last_save_id)
 
 
 class TestFS038Part2ColabGraphs(unittest.TestCase):
@@ -451,13 +503,26 @@ class TestFS038Part2ColabGraphs(unittest.TestCase):
             c2_src = _cell_src(_load_nb(name), 2)
             self.assertNotIn("or 0.0", c2_src, f"{name} Cell 2 must not silently coerce missing VRAM_GB via `or 0.0`")
 
-            # Cell 4 REQUIRED_EPISODE_NODES == 21, excludes MiniMaxH3ContextWindows, includes all 6 H3 nodes
+            # Cell 4 REQUIRED_EPISODE_NODES == 29 (FS-042 Choice A), excludes MiniMaxH3ContextWindows & VAEDecodeAudio
             c4_ns = _extract_cell_defs(name, 4, ["REQUIRED_EPISODE_NODES"])
             req_nodes = tuple(c4_ns["REQUIRED_EPISODE_NODES"])
-            self.assertEqual(len(req_nodes), 21, f"{name} Cell 4 expected 21 required nodes, got {len(req_nodes)}")
+            self.assertEqual(len(req_nodes), 29, f"{name} Cell 4 expected 29 required nodes, got {len(req_nodes)}")
             self.assertNotIn("MiniMaxH3ContextWindows", req_nodes)
+            self.assertNotIn("VAEDecodeAudio", req_nodes)
             for req_h3 in REQUIRED_MINIMAX_NODES:
                 self.assertIn(req_h3, req_nodes, f"{name} Cell 4 missing {req_h3}")
+            for req_relay in (
+                "LTXVSeparateAVLatent",
+                "LTXVConcatAVLatent",
+                "LatentCut",
+                "SaveLatent",
+                "LoadLatent",
+                "LTXVAudioVAEDecode",
+                "ImageFromBatch",
+                "TrimAudioDuration",
+                "SaveAudioAdvanced",
+            ):
+                self.assertIn(req_relay, req_nodes, f"{name} Cell 4 missing {req_relay}")
 
             # Cell 5 should_enable_context_windows & graph builders (single + chained) across 24 / 40 / 80 GiB
             c5_ns, single_name, seg_name = _extract_c5_graph_ns(name, include_vram_global=True, vram_global_value=40.0)
@@ -829,7 +894,7 @@ class TestFS038Part2ColabGraphs(unittest.TestCase):
                     seed=506627515,
                     chain_from_previous=True,
                     ref_image_names=["char_a.jpg", "p1_mid_crop.jpg", "p1_end_crop.jpg"],
-                    ref_guides=[(1, 190), (2, -1)],
+                    ref_guides=[(1, 207), (2, -1)],
                 )
                 g_ch, _ = _call_segment_builder(name, c5_ns, seg_name, segment_clips=[seg_c1, seg_c2], vram_gb=40.0)
                 ref2va_nodes = [nd for nd in g_ch.values() if nd.get("class_type") == "MiniMaxH3ReferenceToVideo"]
