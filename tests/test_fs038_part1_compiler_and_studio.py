@@ -829,13 +829,13 @@ class TestFS038Part1CompilerAndStudio(unittest.TestCase):
         )
         from platodoom.films import FilmsValidationError
 
-        # 1. Exact sampled-window durations & shot timecode boundary matrix (EC-06)
+        # 1. Exact sampled-window durations & shot timecode boundary matrix (EC-06 / FS-042 39f/51m grid)
         self.assertEqual(effective_clip_window_duration_sec(124, chain_from_previous=False), 5.0)
         self.assertEqual(effective_clip_window_duration_sec(243, chain_from_previous=False), 10.12)
         self.assertEqual(effective_clip_window_duration_sec(362, chain_from_previous=False), 15.08)
         self.assertEqual(effective_clip_window_duration_sec(124, chain_from_previous=True), 5.88)
-        self.assertEqual(effective_clip_window_duration_sec(243, chain_from_previous=True), 10.83)
-        self.assertEqual(effective_clip_window_duration_sec(362, chain_from_previous=True), 15.08)
+        self.assertEqual(effective_clip_window_duration_sec(243, chain_from_previous=True), 10.12)
+        self.assertEqual(effective_clip_window_duration_sec(362, chain_from_previous=True), 14.38)
 
         # Unchained valid boundaries & failures
         for nf, vis, max_ok in ((124, 5.0, "00:04.500"), (243, 10.12, "00:09.620"), (362, 15.08, "00:14.580")):
@@ -852,19 +852,19 @@ class TestFS038Part1CompilerAndStudio(unittest.TestCase):
                 )
             self.assertEqual(ctx_lo.exception.code, "INVALID_SHOT_TIMECODE")
 
-        # Chained valid boundaries `[1.42s, 5.38s|10.33s|14.58s]` & failures `< 1.42s` or `> max_cut`
+        # Chained valid boundaries `[2.125s, 5.38s|9.62s|13.88s]` & failures `< 2.125s` or `> max_cut`
         for nf, vis, win, max_ok, max_bad in (
-            (124, 4.96, 5.88, "00:05.380", "00:05.390"),
-            (243, 9.92, 10.83, "00:10.330", "00:10.500"),
-            (362, 14.17, 15.08, "00:14.580", "00:14.600"),
+            (124, 4.25, 5.88, "00:05.380", "00:05.390"),
+            (243, 8.50, 10.12, "00:09.620", "00:09.630"),
+            (362, 12.75, 14.38, "00:13.880", "00:13.890"),
         ):
             validate_detailed_description_shot_timecodes(
-                f"[Shot 1] Continue. [Shot 2] At 00:01.420 Beat. [Shot 3] At {max_ok} End.",
+                f"[Shot 1] Continue. [Shot 2] At 00:02.125 Beat. [Shot 3] At {max_ok} End.",
                 visible_duration_sec=vis,
                 window_duration_sec=win,
                 chain_from_previous=True,
             )
-            for bad_tc in ("00:00.800", "00:01.410", max_bad):
+            for bad_tc in ("00:00.800", "00:01.800", "00:02.120", "00:02.124", max_bad):
                 with self.assertRaises(FilmsValidationError, msg=f"Should reject chained {nf}f at {bad_tc}") as ctx_c:
                     validate_detailed_description_shot_timecodes(
                         f"[Shot 1] Continue. [Shot 2] At {bad_tc} Invalid.",
@@ -925,9 +925,9 @@ class TestFS038Part1CompilerAndStudio(unittest.TestCase):
         )["clip"]
         self.assertEqual(clip2["camera_style_id"], "handheld_34")
         self.assertEqual(clip2["seed"], 2097670040)
-        self.assertIn("00:00.000–00:00.917", captured[0])
-        self.assertIn("00:01.420", captured[0])
-        self.assertIn("10.33s", captured[0])
+        self.assertIn("00:00.000–00:01.625", captured[0])
+        self.assertIn("00:02.125", captured[0])
+        self.assertIn("9.62s", captured[0])
         self.assertIn("Handheld 3/4 Angled View", captured[0])
         self.assertIn("Do not teleport instantaneously", captured[0])
 
