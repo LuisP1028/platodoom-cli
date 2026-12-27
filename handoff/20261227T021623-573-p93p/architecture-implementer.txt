@@ -1,0 +1,3 @@
+platodoom/films.py
+tests/test_fs038_part1_compiler_and_studio.py
+tests/test_fs042_part2_custom_clip_builder_ui.py

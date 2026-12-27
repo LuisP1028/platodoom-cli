@@ -1109,6 +1109,9 @@ class TestFS038Part1CompilerAndStudio(unittest.TestCase):
             self.assertIsNotNone(m, f"Missing JS const {name}")
             return m.group(0)
 
+        # FS-042 Part 2: KC_MAX_CHAIN_RUN_FRAMES must be removed (unlimited continuous chaining)
+        self.assertNotIn("KC_MAX_CHAIN_RUN_FRAMES", js_src)
+
         harness = "\n".join(
             [
                 "const kcState = { castProvenanceOverrides: {}, profileId: 'realism_30step', draft: null, music: [], selectedMusicId: null, builderMode: 'custom', visualStylePreset: 'custom', visualStylePrompt: 'Dark surrealism[cite: 11].', selectedStyleIds: [], customClip: { visualRefs: [] } };",
@@ -1123,8 +1126,13 @@ class TestFS038Part1CompilerAndStudio(unittest.TestCase):
                 _extract_const("VALID_VISUAL_RETENTION_MARKERS_JS"),
                 _extract_const("FORBIDDEN_AUDIO_RETENTION_MARKERS_JS"),
                 _extract_const("VISUAL_RETENTION_SHORT_LABELS_JS"),
+                _extract_const("KC_CONTINUATION_OVERLAP_FRAMES"),
+                _extract_const("KC_LEGACY_CONTINUATION_OVERLAP_FRAMES"),
+                _extract_const("KC_CONTINUATION_OVERLAP_VIDEO_TOKENS"),
+                _extract_const("KC_CONTINUATION_OVERLAP_AUDIO_TOKENS"),
+                _extract_const("KC_CONTINUATION_SEAM_VIDEO_HOLDBACK_FRAMES"),
+                _extract_const("KC_VALID_CHAIN_EXTENSION_FRAMES"),
                 _extract_const("KC_CHAIN_CONTINUATION"),
-                _extract_const("KC_MAX_CHAIN_RUN_FRAMES"),
                 _extract_const("REF2VA_HEADERS"),
                 _extract_fn("cleanStyleWsJS"),
                 _extract_fn("sanitizeStylePromptJS"),
@@ -1136,12 +1144,17 @@ class TestFS038Part1CompilerAndStudio(unittest.TestCase):
                 _extract_fn("normalizeVisualRetentionModeJS"),
                 _extract_fn("resolveEffectiveClipProvenanceJS"),
                 _extract_fn("resolveEffectiveVisualRetentionJS"),
+                _extract_fn("kcRoundHalfToEven"),
                 _extract_fn("kcDurationForFrames"),
                 _extract_fn("kcNormalizeFrameRole"),
+                _extract_fn("kcIsLegacyContinuation"),
                 _extract_fn("kcResolveContinuation"),
                 _extract_fn("kcVisibleFramesForClip"),
                 _extract_fn("kcVisibleDurationForClip"),
                 _extract_fn("kcWindowDurationForClip"),
+                _extract_fn("kcMaxMiddleSecForClip"),
+                _extract_fn("kcDefaultMiddleSec"),
+                _extract_fn("kcFormatCustomModePill"),
                 _extract_fn("kcComputeVisualSlotLayout"),
                 _extract_fn("kcExpectedSummaryTaskTags"),
                 _extract_fn("parseRef2vaSections"),
@@ -1155,7 +1168,8 @@ const vs = getActiveEpisodeVisualStyleJS();
 const rawKeepRef = { id: 'p1', name: 'me_suit.jpeg', kind: 'person', provenance: 'raw_photo', already_stylized: false, provenance_override: 'stylized', retention_mode: 'auto' };
 const retInfo = resolveEffectiveVisualRetentionJS(rawKeepRef, vs);
 
-// Chained 10s guard check: 00:00.800 rejected, 00:01.420 & 00:10.330 accepted, 00:10.500 rejected
+// FS-042 Choice A 39f/51m Chained 10s (243f window = 10.12s):
+// 00:01.800 rejected (< 2.125s), 00:02.125 & 00:09.620 accepted, 00:09.630 & 00:09.800 rejected (> 9.62s)
 const baseRefs = [
   { id: 'p1', name: 'me_suit.jpeg', kind: 'person', picture_slot: 1, frame_role: 'reference' },
   { id: 's1', name: 'IMG_2608.jpg', kind: 'set', picture_slot: 2, frame_role: 'reference' },
@@ -1183,9 +1197,10 @@ const mkPrompt = (desc, def1 = '<Subject 1> is the character from <Picture 1>.')
   'N/A',
 ].join('\\n');
 
-const gEarly = checkRef2vaTechnicalGuards({ num_frames: 243, chain_from_previous: true, references: baseRefs, prompt: mkPrompt('[Shot 1] Cont. [Shot 2] At 00:00.800 Cut.') });
-const gValid = checkRef2vaTechnicalGuards({ num_frames: 243, chain_from_previous: true, references: baseRefs, prompt: mkPrompt('[Shot 1] Cont. [Shot 2] At 00:01.420 Cut. [Shot 3] At 00:10.330 End.') });
-const gLate = checkRef2vaTechnicalGuards({ num_frames: 243, chain_from_previous: true, references: baseRefs, prompt: mkPrompt('[Shot 1] Cont. [Shot 2] At 00:10.500 Late.') });
+const gEarly = checkRef2vaTechnicalGuards({ num_frames: 243, chain_from_previous: true, references: baseRefs, prompt: mkPrompt('[Shot 1] Cont. [Shot 2] At 00:01.800 Cut.') });
+const gValid = checkRef2vaTechnicalGuards({ num_frames: 243, chain_from_previous: true, references: baseRefs, prompt: mkPrompt('[Shot 1] Cont. [Shot 2] At 00:02.125 Cut. [Shot 3] At 00:09.620 End.') });
+const gLateTick = checkRef2vaTechnicalGuards({ num_frames: 243, chain_from_previous: true, references: baseRefs, prompt: mkPrompt('[Shot 1] Cont. [Shot 2] At 00:09.630 LateTick.') });
+const gLate = checkRef2vaTechnicalGuards({ num_frames: 243, chain_from_previous: true, references: baseRefs, prompt: mkPrompt('[Shot 1] Cont. [Shot 2] At 00:09.800 Late.') });
 const gPersonEnv = checkRef2vaTechnicalGuards({ num_frames: 124, chain_from_previous: false, references: baseRefs, prompt: mkPrompt('[Shot 1] Walk.', '<Subject 1> is the location environment from <Picture 1>.').replace('[video continuation + reference generation]', '[reference generation]') });
 const gSetSpeak = checkRef2vaTechnicalGuards({ num_frames: 124, chain_from_previous: false, dialogue_mode: 'dialogue_allowed', references: baseRefs, prompt: mkPrompt('[Shot 1] <Subject 2> (S1) says <d>[English] Hi.</d>').replace('[video continuation + reference generation]', '[reference generation]') });
 
@@ -1219,6 +1234,7 @@ console.log(JSON.stringify({
   hasAdvisoryMsg: Boolean(retInfo.physics_advisory),
   gEarlyOk: gEarly.timecodesValid,
   gValidOk: gValid.timecodesValid,
+  gLateTickOk: gLateTick.timecodesValid,
   gLateOk: gLate.timecodesValid,
   gPersonEnvOk: gPersonEnv.semanticValid,
   gSetSpeakOk: gSetSpeak.semanticValid,
@@ -1240,6 +1256,7 @@ console.log(JSON.stringify({
         self.assertTrue(res["hasAdvisoryMsg"])
         self.assertFalse(res["gEarlyOk"])
         self.assertTrue(res["gValidOk"])
+        self.assertFalse(res["gLateTickOk"])
         self.assertFalse(res["gLateOk"])
         self.assertFalse(res["gPersonEnvOk"])
         self.assertFalse(res["gSetSpeakOk"])
