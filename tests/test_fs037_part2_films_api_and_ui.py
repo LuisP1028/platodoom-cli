@@ -114,12 +114,12 @@ class TestFS037Part2ModeRegistryCliAndRepl(unittest.TestCase):
         stop_films_server()
 
     def test_01_mode_registry_includes_image_mode(self) -> None:
-        self.assertEqual(CANONICAL_MODE_ORDER, ("default", "swap", "image"))
+        self.assertEqual(CANONICAL_MODE_ORDER, ("default", "swap", "image", "voice"))
         self.assertIn("image", FILMS_MODES_REGISTRY)
 
         modes = list_films_modes()
         mode_names = [m["mode"] for m in modes]
-        self.assertEqual(mode_names, ["default", "swap", "image"])
+        self.assertEqual(mode_names, ["default", "swap", "image", "voice"])
 
         img_mode = resolve_films_mode("image")
         self.assertTrue(img_mode["ok"])
@@ -179,7 +179,7 @@ class TestFS037Part2ModeRegistryCliAndRepl(unittest.TestCase):
             )
             help_res = sess.handle_slash_command("/help")
             self.assertTrue(help_res["handled"])
-            self.assertIn("/films [open|swap|image|status|stop|modes]", help_res["output"])
+            self.assertIn("/films [open|swap|image|voice|status|stop|modes]", help_res["output"])
 
             fake_status = {
                 "ok": True,
