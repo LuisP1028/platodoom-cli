@@ -115,11 +115,17 @@ function findAndClickButton(rootNode, maxDepth = 10, depth = 0) {
             : [];
         for (const el of candidates) {
             const txt = String(el.innerText || el.textContent || el.getAttribute("aria-label") || "").trim().toLowerCase();
-            if (txt === "run anyway" || txt === "ok") {
+            if (txt === "run anyway" || txt === "ok" || txt === "grant access") {
                 if (txt === "ok") {
                     const host = el.closest && el.closest("colab-dialog, mwc-dialog, md-dialog, [role='dialog']");
                     const hostTxt = String((host && (host.innerText || host.textContent)) || "").toLowerCase();
                     if (!/not authored by google|warning|permit this notebook/i.test(hostTxt)) {
+                        continue;
+                    }
+                } else if (txt === "grant access") {
+                    const host = el.closest && el.closest("colab-dialog, mwc-dialog, md-dialog, [role='dialog']");
+                    const hostTxt = String((host && (host.innerText || host.textContent)) || "").toLowerCase();
+                    if (hostTxt && !/secret|platodoom_gcs|hf_token|access/i.test(hostTxt)) {
                         continue;
                     }
                 }

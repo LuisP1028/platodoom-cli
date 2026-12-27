@@ -950,6 +950,14 @@ class TestGroup3Cell2CoexistenceAndDependencyGate(unittest.TestCase):
                 self.assertIn("-c", scmd)
                 self.assertIn(str(cpath), scmd)
 
+            hyg_cmd = [c["cmd"] for c in cmds_no_lora if c["step"] == "pip_audio_hygiene"][0]
+            self.assertIn("audio-separator", hyg_cmd)
+            self.assertNotIn("deepfilternet", hyg_cmd)
+            self.assertIn("install_deepfilter_cli", steps)
+            df_cmd = [c["cmd"] for c in cmds_no_lora if c["step"] == "install_deepfilter_cli"][0]
+            self.assertIn("DeepFilterNet/releases/download/v0.5.6", " ".join(df_cmd))
+            self.assertIn("/usr/local/bin/deep-filter", " ".join(df_cmd))
+
             cmds_lora = self.ns["build_voice_studio_install_commands"](
                 enable_lora_training=True, constraints_path=cpath
             )
@@ -1021,6 +1029,54 @@ class TestGroup3Cell2CoexistenceAndDependencyGate(unittest.TestCase):
                 has_gcc=True,
             )
         self.assertEqual(c3.exception.code, "OUTDATED_VOXCPM_BUILD")
+
+        # Colab Python 3.13 is supported (< 3.14); Python 3.14 fails fast
+        rep_py313 = verify(
+            python_version="3.13.7",
+            torch_version="2.6.0+cu124",
+            transformers_version="4.57.3",
+            accelerate_version="1.12.0",
+            cuda_available=True,
+            voxcpm_generate_callable=_gen_with_seed,
+            qwen_tts_import_ok=True,
+            has_gcc=True,
+        )
+        self.assertTrue(rep_py313["ok"])
+        self.assertEqual(rep_py313["python_version"], "3.13.7")
+
+        with self.assertRaises(EnvErr) as c_py314:
+            verify(
+                python_version="3.14.0",
+                torch_version="2.6.0+cu124",
+                transformers_version="4.57.3",
+                accelerate_version="1.12.0",
+                cuda_available=True,
+                voxcpm_generate_callable=_gen_with_seed,
+                qwen_tts_import_ok=True,
+                has_gcc=True,
+            )
+        self.assertEqual(c_py314.exception.code, "UNSUPPORTED_PYTHON_VERSION")
+
+        # Real OpenBMB/VoxCPM@300e4260 wrapper: generate(self, *args, **kwargs) delegating to _generate(..., seed=None)
+        class _FakeVoxCPM300e4260:
+            def generate(self, *args, **kwargs):
+                return self._generate(*args, **kwargs)
+
+            def _generate(self, text, seed=None):
+                return []
+
+        rep_wrapper = verify(
+            python_version="3.13.7",
+            torch_version="2.6.0+cu124",
+            transformers_version="4.57.3",
+            accelerate_version="1.12.0",
+            cuda_available=True,
+            voxcpm_generate_callable=_FakeVoxCPM300e4260().generate,
+            qwen_tts_import_ok=True,
+            has_gcc=True,
+        )
+        self.assertTrue(rep_wrapper["ok"])
+        self.assertTrue(rep_wrapper["voxcpm_has_seed"])
 
         # EC-15: missing gcc -> deterministic effective_voxcpm_optimize=False fallback
         rep_no_gcc = verify(

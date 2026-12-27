@@ -105,7 +105,7 @@ REQUIRED_ACCELERATE_VERSION: str = "1.12.0"
 MIN_TORCH_VERSION: Tuple[int, int, int] = (2, 5, 0)
 MAX_TORCH_VERSION_EXCLUSIVE: Tuple[int, int, int] = (2, 16, 0)
 MIN_PYTHON_VERSION: Tuple[int, int] = (3, 10)
-MAX_PYTHON_VERSION_EXCLUSIVE: Tuple[int, int] = (3, 13)
+MAX_PYTHON_VERSION_EXCLUSIVE: Tuple[int, int] = (3, 14)
 
 MIN_GPU_VRAM_GIB: float = 14.5
 LORA_MIN_VRAM_GIB: float = 21.0
