@@ -599,6 +599,12 @@ class TestFS038Part3AudioMastering(unittest.TestCase):
                 if "-filter_complex" in cmd:
                     idx = cmd.index("-filter_complex")
                     captured_filters.append(str(cmd[idx + 1]))
+                else:
+                    for flag in ("-filter_complex_script", "-/filter_complex"):
+                        if flag in cmd:
+                            idx = cmd.index(flag)
+                            captured_filters.append(Path(str(cmd[idx + 1])).read_text(encoding="utf-8"))
+                            break
             return real_run(cmd, *args, **kwargs)
 
         sub_proxy = types.SimpleNamespace(
