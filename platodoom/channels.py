@@ -20,7 +20,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 import urllib.parse
 
 from platodoom.config import load_user_config, save_user_config
@@ -81,7 +81,6 @@ MAX_TOTAL_VOICE_DURATION_SEC: float = 15.0
 VOICE_DURATION_TOLERANCE_SEC: float = 0.25
 
 MIN_EPISODE_CLIPS: int = 1
-MAX_EPISODE_CLIPS: int = 24
 DEFAULT_EPISODE_CLIPS: int = 6
 SEED_BANK_MONTAGE_MIN_CLIPS: int = 3
 SEED_BANK_MONTAGE_MAX_CLIPS: int = 8
@@ -100,12 +99,38 @@ LEGACY_MONTAGE_CLIP_NUM_FRAMES: Tuple[int, ...] = (56, 73, 90, 107, 124)
 VALID_CLIP_NUM_FRAMES: Tuple[int, ...] = (56, 73, 90, 107, 124, 243, 362)
 FAST_MONTAGE_NUM_FRAMES: Tuple[int, ...] = (107, 124)
 MAX_CLIP_NUM_FRAMES: int = 362
-MAX_CHAIN_RUN_FRAMES: int = 1440
-CONTINUATION_OVERLAP_FRAMES: int = 22
+CONTINUATION_OVERLAP_FRAMES: int = 39
+LEGACY_CONTINUATION_OVERLAP_FRAMES: int = 22
+CONTINUATION_OVERLAP_VIDEO_TOKENS: int = 12
+CONTINUATION_OVERLAP_AUDIO_TOKENS: int = 65
+CONTINUATION_SEAM_VIDEO_HOLDBACK_FRAMES: int = 5
+CONTINUATION_EXTENSION_STRIDE_FRAMES: int = 51
+VALID_CHAIN_EXTENSION_FRAMES: Tuple[int, ...] = (102, 153, 204, 255, 306)
 CHAIN_CONTINUATION_PRESETS: Dict[int, Dict[str, int]] = {
-    124: {"overlap_frames": 22, "extension_frames": 119, "window_frames": 141},
-    243: {"overlap_frames": 22, "extension_frames": 238, "window_frames": 260},
-    362: {"overlap_frames": 22, "extension_frames": 340, "window_frames": 362},
+    124: {
+        "overlap_frames": 39,
+        "extension_frames": 102,
+        "window_frames": 141,
+        "overlap_video_tokens": 12,
+        "overlap_audio_tokens": 65,
+        "seam_video_holdback_frames": 5,
+    },
+    243: {
+        "overlap_frames": 39,
+        "extension_frames": 204,
+        "window_frames": 243,
+        "overlap_video_tokens": 12,
+        "overlap_audio_tokens": 65,
+        "seam_video_holdback_frames": 5,
+    },
+    362: {
+        "overlap_frames": 39,
+        "extension_frames": 306,
+        "window_frames": 345,
+        "overlap_video_tokens": 12,
+        "overlap_audio_tokens": 65,
+        "seam_video_holdback_frames": 5,
+    },
 }
 VALID_FRAME_ROLES: Tuple[str, ...] = ("reference", "start_frame", "middle_frame", "end_frame")
 PINNED_KEYFRAME_ROLES: Tuple[str, ...] = ("start_frame", "middle_frame", "end_frame")
@@ -821,9 +846,16 @@ def resolve_clip_continuation(
     raw_continuation: Optional[Mapping[str, Any]] = None,
 ) -> Optional[Dict[str, int]]:
     """
-    Deterministically resolves the official MiniMax-H3 latent-tail continuation window for
-    chained clips (`overlap_frames=22`, `extension_frames` in `{119, 238, 340}`, `window_frames <= 362`).
-    Fails fast with `CLIP_DURATION_EXCEEDS_TRAINED_LIMIT` (`400`) on any single-pass window `> 362`.
+    Deterministically resolves the official Choice A MiniMax-H3 latent-space relay continuation
+    window (`overlap_frames=39`, `extension_frames` in `{102, 153, 204, 255, 306}`,
+    `window_frames = 39 + extension_frames <= 345 <= 362`, `overlap_video_tokens=12`,
+    `overlap_audio_tokens=65`, `seam_video_holdback_frames=5`).
+
+    Fail-fast precedence on explicit `raw_continuation`:
+      1. `(overlap + extension) > 362` or `window_frames > 362` -> `CLIP_DURATION_EXCEEDS_TRAINED_LIMIT` (`400`)
+      2. `overlap_frames == 22` -> `LEGACY_CHAIN_OVERLAP_RECOMPILE_REQUIRED` (`400`)
+      3. Non-`39f` overlap, non-`51m` extension, mismatched `window_frames`, or mismatched token/holdback fields ->
+         `INVALID_RELAY_CONTINUATION_GRID` (`400`).
     """
     if not chain_from_previous:
         return None
@@ -836,57 +868,170 @@ def resolve_clip_continuation(
             status_code=400,
             details={"num_frames": n, "allowed_frames": list(CANONICAL_CLIP_NUM_FRAMES)},
         )
-    if raw_continuation is not None:
-        if not isinstance(raw_continuation, Mapping):
+    if raw_continuation is None:
+        return dict(preset)
+    if not isinstance(raw_continuation, Mapping):
+        raise FilmsValidationError(
+            "INVALID_RELAY_CONTINUATION_GRID",
+            "Clip continuation descriptor must be a JSON object when provided.",
+            status_code=400,
+            details={
+                "expected_overlap_frames": CONTINUATION_OVERLAP_FRAMES,
+                "valid_extension_frames": list(VALID_CHAIN_EXTENSION_FRAMES),
+                "actual": repr(raw_continuation),
+            },
+        )
+
+    def _parse_strict_int(raw_val: Any, field_name: str) -> int:
+        if isinstance(raw_val, bool):
             raise FilmsValidationError(
-                "INVALID_VIDEO_SPEC",
-                "Clip continuation descriptor must be a JSON object when provided.",
-                status_code=400,
-            )
-        try:
-            raw_ov = int(raw_continuation.get("overlap_frames", preset["overlap_frames"]))
-            raw_ext = int(raw_continuation.get("extension_frames", preset["extension_frames"]))
-            raw_win = int(raw_continuation.get("window_frames", raw_ov + raw_ext))
-        except (TypeError, ValueError) as exc:
-            raise FilmsValidationError(
-                "INVALID_VIDEO_SPEC",
-                f"Clip continuation frame fields must be integers; got {dict(raw_continuation)!r}.",
-                status_code=400,
-            ) from exc
-        if (raw_ov + raw_ext) > MAX_CLIP_NUM_FRAMES or raw_win > MAX_CLIP_NUM_FRAMES:
-            raise FilmsValidationError(
-                "CLIP_DURATION_EXCEEDS_TRAINED_LIMIT",
-                (
-                    f"Chained continuation window ({raw_ov} + {raw_ext} = {raw_ov + raw_ext}f, "
-                    f"window_frames={raw_win}f) exceeds MiniMax-H3's maximum trained pass ceiling of "
-                    f"{MAX_CLIP_NUM_FRAMES} frames."
-                ),
+                "INVALID_RELAY_CONTINUATION_GRID",
+                f"Continuation field '{field_name}' must be an integer; got boolean {raw_val!r}.",
                 status_code=400,
                 details={
-                    "overlap_frames": raw_ov,
-                    "extension_frames": raw_ext,
-                    "window_frames": raw_win,
-                    "max_clip_num_frames": MAX_CLIP_NUM_FRAMES,
+                    "field": field_name,
+                    "expected_overlap_frames": CONTINUATION_OVERLAP_FRAMES,
+                    "valid_extension_frames": list(VALID_CHAIN_EXTENSION_FRAMES),
+                    "actual": dict(raw_continuation),
                 },
             )
-        if (
-            raw_ov != preset["overlap_frames"]
-            or raw_ext != preset["extension_frames"]
-            or raw_win != preset["window_frames"]
-        ):
-            raise FilmsValidationError(
-                "INVALID_VIDEO_SPEC",
-                (
-                    f"Chained continuation for num_frames={n} must match canonical preset "
-                    f"{preset}; got {{overlap_frames: {raw_ov}, extension_frames: {raw_ext}, window_frames: {raw_win}}}."
-                ),
-                status_code=400,
-                details={"expected": dict(preset), "actual": dict(raw_continuation)},
-            )
+        if isinstance(raw_val, int):
+            return raw_val
+        if isinstance(raw_val, float):
+            if raw_val != raw_val or raw_val in (float("inf"), float("-inf")) or not raw_val.is_integer():
+                raise FilmsValidationError(
+                    "INVALID_RELAY_CONTINUATION_GRID",
+                    f"Continuation field '{field_name}' must be an integer; got {raw_val!r}.",
+                    status_code=400,
+                    details={
+                        "field": field_name,
+                        "expected_overlap_frames": CONTINUATION_OVERLAP_FRAMES,
+                        "valid_extension_frames": list(VALID_CHAIN_EXTENSION_FRAMES),
+                        "actual": dict(raw_continuation),
+                    },
+                )
+            return int(raw_val)
+        if isinstance(raw_val, str):
+            s = raw_val.strip()
+            if re.fullmatch(r"[+-]?\d+", s):
+                return int(s)
+        raise FilmsValidationError(
+            "INVALID_RELAY_CONTINUATION_GRID",
+            f"Continuation field '{field_name}' must be an integer; got {raw_val!r}.",
+            status_code=400,
+            details={
+                "field": field_name,
+                "expected_overlap_frames": CONTINUATION_OVERLAP_FRAMES,
+                "valid_extension_frames": list(VALID_CHAIN_EXTENSION_FRAMES),
+                "actual": dict(raw_continuation),
+            },
+        )
+
+    raw_ov = (
+        _parse_strict_int(raw_continuation["overlap_frames"], "overlap_frames")
+        if ("overlap_frames" in raw_continuation and raw_continuation["overlap_frames"] is not None)
+        else CONTINUATION_OVERLAP_FRAMES
+    )
+    raw_ext = (
+        _parse_strict_int(raw_continuation["extension_frames"], "extension_frames")
+        if ("extension_frames" in raw_continuation and raw_continuation["extension_frames"] is not None)
+        else int(preset["extension_frames"])
+    )
+    raw_win = (
+        _parse_strict_int(raw_continuation["window_frames"], "window_frames")
+        if ("window_frames" in raw_continuation and raw_continuation["window_frames"] is not None)
+        else (raw_ov + raw_ext)
+    )
+    raw_v_tok = (
+        _parse_strict_int(raw_continuation["overlap_video_tokens"], "overlap_video_tokens")
+        if ("overlap_video_tokens" in raw_continuation and raw_continuation["overlap_video_tokens"] is not None)
+        else None
+    )
+    raw_a_tok = (
+        _parse_strict_int(raw_continuation["overlap_audio_tokens"], "overlap_audio_tokens")
+        if ("overlap_audio_tokens" in raw_continuation and raw_continuation["overlap_audio_tokens"] is not None)
+        else None
+    )
+    raw_holdback = (
+        _parse_strict_int(raw_continuation["seam_video_holdback_frames"], "seam_video_holdback_frames")
+        if ("seam_video_holdback_frames" in raw_continuation and raw_continuation["seam_video_holdback_frames"] is not None)
+        else None
+    )
+
+    # Precedence #1: Trained MiniMax-H3 single-pass ceiling (<= 362f)
+    if (raw_ov + raw_ext) > MAX_CLIP_NUM_FRAMES or raw_win > MAX_CLIP_NUM_FRAMES:
+        raise FilmsValidationError(
+            "CLIP_DURATION_EXCEEDS_TRAINED_LIMIT",
+            (
+                f"Chained continuation window ({raw_ov} + {raw_ext} = {raw_ov + raw_ext}f, "
+                f"window_frames={raw_win}f) exceeds MiniMax-H3's maximum trained pass ceiling of "
+                f"{MAX_CLIP_NUM_FRAMES} frames."
+            ),
+            status_code=400,
+            details={
+                "overlap_frames": raw_ov,
+                "extension_frames": raw_ext,
+                "window_frames": raw_win,
+                "max_clip_num_frames": MAX_CLIP_NUM_FRAMES,
+            },
+        )
+
+    # Precedence #2: Fail-fast guard against legacy pre-FS-042 22-frame overlap manifests
+    if raw_ov == LEGACY_CONTINUATION_OVERLAP_FRAMES:
+        raise FilmsValidationError(
+            "LEGACY_CHAIN_OVERLAP_RECOMPILE_REQUIRED",
+            (
+                "Legacy pre-FS-042 continuation manifest uses overlap_frames=22; cannot silently shift to "
+                "overlap_frames=39 over existing [Shot N] cut timecodes. Recompile the chained clip(s) on the "
+                "FS-042 39f/51m relay grid or reuse an already-checkpointed chain_<SS>_to_<EE>.mp4."
+            ),
+            status_code=400,
+            details={
+                "overlap_frames": raw_ov,
+                "required_overlap_frames": CONTINUATION_OVERLAP_FRAMES,
+                "extension_frames": raw_ext,
+                "window_frames": raw_win,
+                "actual": dict(raw_continuation),
+            },
+        )
+
+    # Precedence #3: Exact Choice A 39f / 51m relay grid & exact token/holdback parity
+    if (
+        raw_ov != CONTINUATION_OVERLAP_FRAMES
+        or raw_ext not in VALID_CHAIN_EXTENSION_FRAMES
+        or raw_win != (raw_ov + raw_ext)
+        or (raw_v_tok is not None and raw_v_tok != CONTINUATION_OVERLAP_VIDEO_TOKENS)
+        or (raw_a_tok is not None and raw_a_tok != CONTINUATION_OVERLAP_AUDIO_TOKENS)
+        or (raw_holdback is not None and raw_holdback != CONTINUATION_SEAM_VIDEO_HOLDBACK_FRAMES)
+    ):
+        raise FilmsValidationError(
+            "INVALID_RELAY_CONTINUATION_GRID",
+            (
+                f"Chained continuation must align to FS-042 Choice A relay grid: overlap_frames="
+                f"{CONTINUATION_OVERLAP_FRAMES}, extension_frames in {list(VALID_CHAIN_EXTENSION_FRAMES)}, "
+                f"window_frames=39+extension_frames, overlap_video_tokens={CONTINUATION_OVERLAP_VIDEO_TOKENS}, "
+                f"overlap_audio_tokens={CONTINUATION_OVERLAP_AUDIO_TOKENS}, "
+                f"seam_video_holdback_frames={CONTINUATION_SEAM_VIDEO_HOLDBACK_FRAMES}; "
+                f"got {dict(raw_continuation)!r}."
+            ),
+            status_code=400,
+            details={
+                "expected_overlap_frames": CONTINUATION_OVERLAP_FRAMES,
+                "valid_extension_frames": list(VALID_CHAIN_EXTENSION_FRAMES),
+                "expected_overlap_video_tokens": CONTINUATION_OVERLAP_VIDEO_TOKENS,
+                "expected_overlap_audio_tokens": CONTINUATION_OVERLAP_AUDIO_TOKENS,
+                "expected_seam_video_holdback_frames": CONTINUATION_SEAM_VIDEO_HOLDBACK_FRAMES,
+                "actual": dict(raw_continuation),
+            },
+        )
+
     return {
-        "overlap_frames": int(preset["overlap_frames"]),
-        "extension_frames": int(preset["extension_frames"]),
-        "window_frames": int(preset["window_frames"]),
+        "overlap_frames": CONTINUATION_OVERLAP_FRAMES,
+        "extension_frames": raw_ext,
+        "window_frames": CONTINUATION_OVERLAP_FRAMES + raw_ext,
+        "overlap_video_tokens": CONTINUATION_OVERLAP_VIDEO_TOKENS,
+        "overlap_audio_tokens": CONTINUATION_OVERLAP_AUDIO_TOKENS,
+        "seam_video_holdback_frames": CONTINUATION_SEAM_VIDEO_HOLDBACK_FRAMES,
     }
 
 
@@ -914,7 +1059,7 @@ def effective_clip_visible_duration_sec(
     chain_from_previous: bool = False,
     continuation: Optional[Mapping[str, Any]] = None,
 ) -> float:
-    """Returns net visible duration in seconds (`5.0`/`10.12`/`15.08` unchained; `4.96`/`9.92`/`14.17` chained)."""
+    """Returns net visible duration in seconds (`5.0`/`10.12`/`15.08` unchained; `4.25`/`6.38`/`8.50`/`10.62`/`12.75` chained)."""
     return clip_duration_for_frames(
         effective_clip_visible_frames(
             num_frames,
@@ -933,8 +1078,8 @@ def effective_clip_window_duration_sec(
     """
     Returns total sampled window duration in seconds on MiniMax-H3's temporal axis:
       - Unchained: `clip_duration_for_frames(num_frames)` (`5.0` / `10.12` / `15.08`).
-      - Chained: `clip_duration_for_frames(window_frames)` (`5.88` / `10.83` / `15.08`),
-        spanning `overlap_frames` (`0..0.917s`) + `extension_frames`.
+      - Chained: `clip_duration_for_frames(window_frames)` (`5.88` / `8.00` / `10.12` / `12.25` / `14.38`),
+        spanning `overlap_frames` (`0..1.625s`, `39f`) + `extension_frames` (`51m`).
     """
     if chain_from_previous:
         cont = (
@@ -947,8 +1092,13 @@ def effective_clip_window_duration_sec(
     return clip_duration_for_frames(int(num_frames))
 
 
-def default_middle_keyframe_sec(num_frames: int, *, chain_from_previous: bool = False) -> float:
-    """Deterministic 0.5s-grid midpoint for a pinned `middle_frame`."""
+def default_middle_keyframe_sec(
+    num_frames: int,
+    *,
+    chain_from_previous: bool = False,
+    continuation: Optional[Mapping[str, Any]] = None,
+) -> float:
+    """Deterministic 0.5s-grid midpoint for a pinned `middle_frame` (`2.0/3.0/4.0/5.5/6.5s` chained)."""
     n = int(num_frames)
     if not chain_from_previous:
         if n == 124:
@@ -957,18 +1107,30 @@ def default_middle_keyframe_sec(num_frames: int, *, chain_from_previous: bool = 
             return 5.0
         if n == 362:
             return 7.5
-    else:
-        if n == 124:
-            return 2.5
-        if n == 243:
-            return 5.0
-        if n == 362:
-            return 7.0
-    vis_dur = effective_clip_visible_duration_sec(n, chain_from_previous=chain_from_previous)
+    vis_dur = effective_clip_visible_duration_sec(
+        n,
+        chain_from_previous=chain_from_previous,
+        continuation=continuation,
+    )
     lo = KEYFRAME_EDGE_MARGIN_SEC
     hi = max(lo, vis_dur - KEYFRAME_EDGE_MARGIN_SEC)
     mid = round((vis_dur / 2.0) * 2.0) / 2.0
     return round(max(lo, min(hi, mid)), 2)
+
+
+def keyframe_time_to_frame_index(
+    keyframe_time_sec: float,
+    *,
+    chain_from_previous: bool = False,
+    overlap_frames: int = CONTINUATION_OVERLAP_FRAMES,
+) -> int:
+    """
+    Converts a validated `middle_frame` `keyframe_time_sec` into MiniMax-H3's exact 0-based
+    `MiniMaxH3AddGuide` `frame_idx`. On chained clips (`overlap_frames=39`, `t >= 0.5s`),
+    returns `39 + round(t * 24) >= 51`, strictly outside the `[0, 39)` hidden overlap tail.
+    """
+    offset = int(overlap_frames) if chain_from_previous else 0
+    return offset + int(round(float(keyframe_time_sec) * float(CLIP_FPS)))
 
 
 def normalize_frame_role(raw_role: Any, *, field_label: str = "frame_role") -> str:
@@ -1001,6 +1163,7 @@ def validate_clip_frame_roles(
     visible_duration_sec: float,
     num_frames: int = CLIP_NUM_FRAMES,
     chain_from_previous: bool = False,
+    continuation: Optional[Mapping[str, Any]] = None,
     clip_index: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     """
@@ -1057,7 +1220,7 @@ def validate_clip_frame_roles(
                 "CHAIN_START_FRAME_CONFLICT",
                 (
                     f"{clip_prefix}Cannot combine chain_from_previous=true with frame_role='start_frame' "
-                    f"(slot {slot}), because the previous clip's 22-frame latent tail occupies the clip opening."
+                    f"(slot {slot}), because the previous clip's 39-frame latent tail occupies the clip opening."
                 ),
                 status_code=400,
                 details={"clip_index": clip_index, "slot": slot, "frame_role": role},
@@ -1066,7 +1229,11 @@ def validate_clip_frame_roles(
         raw_t = entry.get("keyframe_time_sec")
         if role == "middle_frame":
             if raw_t is None or (isinstance(raw_t, str) and not raw_t.strip()):
-                kf_t = default_middle_keyframe_sec(num_frames, chain_from_previous=chain_from_previous)
+                kf_t = default_middle_keyframe_sec(
+                    num_frames,
+                    chain_from_previous=chain_from_previous,
+                    continuation=continuation,
+                )
             else:
                 if isinstance(raw_t, bool):
                     raise FilmsValidationError(
@@ -1226,11 +1393,12 @@ def validate_detailed_description_shot_timecodes(
         with exact `At MM:SS.mmm` (`SS` in `00..59`), strictly monotonically increasing (`t_N > t_{N-1}`).
       - Lower cut bound (`min_cut_sec`):
           * Unchained (`chain_from_previous == False`): `0.50s` (`SHOT_END_MIN_REMAINING_SEC`).
-          * Chained (`chain_from_previous == True`): `round(overlap_frames / CLIP_FPS + 0.50, 2)` (`1.42s`)
-            so cuts never collide with Clip `i-1`'s `00:00.000–00:00.917` discarded latent tail.
+          * Chained (`chain_from_previous == True`): `round(overlap_frames / CLIP_FPS + 0.50, 3)` (`2.125s`
+            exact for `overlap_frames=39`) so cuts never collide with Clip `i-1`'s `00:00.000–00:01.625`
+            discarded latent tail.
       - Upper cut bound (`max_cut_sec = round(axis_dur - 0.50, 2)`):
           * Unchained: `axis_dur = visible_duration_sec` (`[0.50s, 4.50s|9.62s|14.58s]`).
-          * Chained: `axis_dur = window_duration_sec` (`[1.42s, 5.38s|10.33s|14.58s]`).
+          * Chained: `axis_dur = window_duration_sec` (`[2.125s, 5.38s|7.50s|9.62s|11.75s|13.88s]`).
     Raises `FilmsValidationError("INVALID_SHOT_TIMECODE", status_code=400)` on any violation.
     """
     text = str(detailed_description or "")
@@ -1243,7 +1411,7 @@ def validate_detailed_description_shot_timecodes(
     eff_overlap_frames = int(overlap_frames) if overlap_frames is not None else CONTINUATION_OVERLAP_FRAMES
     overlap_sec = float(eff_overlap_frames) / float(CLIP_FPS)
     min_cut_sec = (
-        round(overlap_sec + SHOT_END_MIN_REMAINING_SEC, 2)
+        round(overlap_sec + SHOT_END_MIN_REMAINING_SEC, 3)
         if is_chained
         else SHOT_END_MIN_REMAINING_SEC
     )
@@ -1254,7 +1422,13 @@ def validate_detailed_description_shot_timecodes(
             eff_axis_dur = float(window_duration_sec)
         elif visible_duration_sec is not None:
             vis_val = float(visible_duration_sec)
-            canonical_vis_to_win = ((4.96, 5.88), (9.92, 10.83), (14.17, 15.08))
+            canonical_vis_to_win = (
+                (4.25, 5.88),
+                (6.38, 8.00),
+                (8.50, 10.12),
+                (10.62, 12.25),
+                (12.75, 14.38),
+            )
             matched_win = next((w for v, w in canonical_vis_to_win if abs(vis_val - v) <= 0.02), None)
             eff_axis_dur = matched_win if matched_win is not None else round(vis_val + overlap_sec, 2)
     elif visible_duration_sec is not None:
@@ -1322,17 +1496,18 @@ def validate_detailed_description_shot_timecodes(
                 details={"clip_index": clip_index, "shot_index": shot_num, "time_sec": t_sec},
             )
         if t_sec < (min_cut_sec - 1e-6):
+            min_cut_label = f"{min_cut_sec:.3f}s" if is_chained else f"{min_cut_sec:.2f}s"
             overlap_note = (
                 f" (chained clip overlap occupies 00:00.000–00:{overlap_sec:06.3f}; "
-                f"first cut must be >= {min_cut_sec:.2f}s)"
+                f"first cut must be >= {min_cut_label})"
                 if is_chained
-                else f" (minimum opening shot length is {min_cut_sec:.2f}s)"
+                else f" (minimum opening shot length is {min_cut_label})"
             )
             raise FilmsValidationError(
                 "INVALID_SHOT_TIMECODE",
                 (
                     f"{clip_prefix}[Shot {shot_num}] timestamp 'At {raw_tc}' ({t_sec:.3f}s) is earlier than "
-                    f"minimum valid cut time {min_cut_sec:.2f}s{overlap_note}."
+                    f"minimum valid cut time {min_cut_label}{overlap_note}."
                 ),
                 status_code=400,
                 details={
@@ -1384,14 +1559,127 @@ def validate_detailed_description_shot_timecodes(
     return parsed
 
 
+_SINGLE_CLIP_CKPT_RE = re.compile(r"^(draft_)?clip_(\d{2,})\.mp4$")
+_CHAIN_SEG_CKPT_RE = re.compile(r"^(draft_)?chain_(\d{2,})_to_(\d{2,})\.mp4$")
+
+
+def format_clip_index_token(clip_index: int) -> str:
+    """
+    Formats a 1-based positive integer `clip_index` as 2-digit zero-padded for `1..99`
+    (`"01".."99"`) and natural width for `>= 100` (`"100"`, `"105"`, `"1000"`).
+    """
+    if isinstance(clip_index, bool) or not isinstance(clip_index, int) or clip_index < 1:
+        raise FilmsValidationError(
+            "INVALID_CLIP_INDEX",
+            f"clip_index must be a positive integer >= 1; got {clip_index!r}.",
+            status_code=400,
+            details={"clip_index": repr(clip_index)},
+        )
+    return f"{clip_index:02d}"
+
+
+def clip_checkpoint_filename(clip_index: int, *, draft: bool = False) -> str:
+    """Returns canonical single-clip checkpoint filename (`clip_01.mp4`, `clip_100.mp4`, or `draft_` prefix)."""
+    tok = format_clip_index_token(clip_index)
+    return f"{'draft_' if draft else ''}clip_{tok}.mp4"
+
+
+def chain_checkpoint_filename(start_clip_index: int, end_clip_index: int, *, draft: bool = False) -> str:
+    """Returns canonical chain-segment checkpoint filename (`chain_02_to_06.mp4`, `chain_98_to_105.mp4`, or `draft_` prefix)."""
+    s_tok = format_clip_index_token(start_clip_index)
+    e_tok = format_clip_index_token(end_clip_index)
+    if end_clip_index <= start_clip_index:
+        raise FilmsValidationError(
+            "INVALID_CLIP_INDEX",
+            f"Chain checkpoint requires end_clip_index > start_clip_index >= 1; got {start_clip_index}..{end_clip_index}.",
+            status_code=400,
+            details={"start_clip_index": start_clip_index, "end_clip_index": end_clip_index},
+        )
+    return f"{'draft_' if draft else ''}chain_{s_tok}_to_{e_tok}.mp4"
+
+
+def relay_checkpoint_paths(
+    clip_index: int,
+    *,
+    is_terminal: bool = False,
+    draft: bool = False,
+) -> Dict[str, Optional[str]]:
+    """
+    Returns canonical FS-042 §4.2 relative GCS paths under `relay/` (or `draft_relay/` when `draft=True`)
+    for a Choice A relay-race clip checkpoint and its tail `.latent` baton.
+    """
+    tok = format_clip_index_token(clip_index)
+    pfx = "draft_relay" if draft else "relay"
+    return {
+        "video": f"{pfx}/relay_{tok}_video.mp4",
+        "audio": f"{pfx}/relay_{tok}_audio.flac",
+        "tail_video": None if is_terminal else f"{pfx}/relay_{tok}_tail_video.latent",
+        "tail_audio": None if is_terminal else f"{pfx}/relay_{tok}_tail_audio.latent",
+    }
+
+
+def parse_checkpoint_segment_sort_key(filename: str) -> Optional[Tuple[int, int, int, str]]:
+    """
+    Parses a rendered single-clip (`clip_<tok>.mp4`) or chain-segment (`chain_<s_tok>_to_<e_tok>.mp4`)
+    checkpoint filename (including `draft_` variants) into an integer sort key
+    `(start_clip_index, end_clip_index, draft_ord, filename)`, or `None` if unrecognized/invalid.
+    """
+    fname = str(filename or "")
+    m_single = _SINGLE_CLIP_CKPT_RE.match(fname)
+    if m_single is not None:
+        idx = int(m_single.group(2))
+        if idx < 1:
+            return None
+        return (idx, idx, 1 if m_single.group(1) else 0, fname)
+    m_chain = _CHAIN_SEG_CKPT_RE.match(fname)
+    if m_chain is not None:
+        s_idx = int(m_chain.group(2))
+        e_idx = int(m_chain.group(3))
+        if s_idx < 1 or e_idx <= s_idx:
+            return None
+        return (s_idx, e_idx, 1 if m_chain.group(1) else 0, fname)
+    return None
+
+
+def sort_rendered_checkpoint_filenames(filenames: Iterable[str]) -> List[str]:
+    """
+    Filters valid rendered checkpoint filenames (`clip_*` and `chain_*`, `1..99` and `>= 100`) and
+    sorts strictly by integer `(start_clip_index, end_clip_index, draft_ord, filename)` so
+    `clip_100.mp4` always sorts after `clip_99.mp4` and never before `clip_20.mp4` (EC-10).
+    """
+    keyed: List[Tuple[Tuple[int, int, int, str], str]] = []
+    for name in filenames or ():
+        s = str(name or "")
+        k = parse_checkpoint_segment_sort_key(s)
+        if k is not None:
+            keyed.append((k, s))
+    keyed.sort(key=lambda item: item[0])
+    return [item[1] for item in keyed]
+
+
+def count_covered_clips_from_checkpoints(filenames: Iterable[str]) -> int:
+    """Computes exact count of distinct 1-based clip indices covered by rendered checkpoint files."""
+    covered: set[int] = set()
+    for name in filenames or ():
+        k = parse_checkpoint_segment_sort_key(str(name or ""))
+        if k is None:
+            continue
+        start_idx, end_idx = k[0], k[1]
+        covered.update(range(start_idx, end_idx + 1))
+    return len(covered)
+
+
 def partition_episode_render_segments(clips: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
     """
-    Deterministically partitions ordered episode clips `1..N` into `single` (`clip_<NN>.mp4`)
-    and maximal `chain` (`chain_<SS>_to_<EE>.mp4`) render segments while strictly enforcing:
+    Deterministically partitions ordered episode clips `1..N` (unlimited `N >= 1`) into `single`
+    (`clip_<tok>.mp4`) and maximal `chain` (`chain_<start_tok>_to_<end_tok>.mp4`) render segments
+    with zero cumulative chain-frame ceiling under FS-042 Choice A relay execution, while strictly
+    enforcing:
       - Clip #1 never sets `chain_from_previous=True` (`INVALID_CHAIN_ON_FIRST_CLIP`)
       - Every single pass (`num_frames` unchained or `window_frames` chained) `<= 362`
         (`CLIP_DURATION_EXCEEDS_TRAINED_LIMIT`)
-      - Every continuous chain run total visible frames `<= 1,440` (`CHAIN_RUN_DURATION_EXCEEDED`).
+      - Every chained clip aligns strictly to the `39f`/`51m` Choice A relay grid
+        (`LEGACY_CHAIN_OVERLAP_RECOMPILE_REQUIRED` / `INVALID_RELAY_CONTINUATION_GRID`).
     """
     ordered = [dict(c) for c in (clips or []) if isinstance(c, Mapping)]
     if not ordered:
@@ -1409,8 +1697,16 @@ def partition_episode_render_segments(clips: Sequence[Mapping[str, Any]]) -> Lis
         start_idx = cur_indices[0]
         end_idx = cur_indices[-1]
         is_chain = len(cur_clips) > 1
-        ckpt = f"chain_{start_idx:02d}_to_{end_idx:02d}.mp4" if is_chain else f"clip_{start_idx:02d}.mp4"
-        draft_ckpt = f"draft_chain_{start_idx:02d}_to_{end_idx:02d}.mp4" if is_chain else f"draft_clip_{start_idx:02d}.mp4"
+        ckpt = (
+            chain_checkpoint_filename(start_idx, end_idx, draft=False)
+            if is_chain
+            else clip_checkpoint_filename(start_idx, draft=False)
+        )
+        draft_ckpt = (
+            chain_checkpoint_filename(start_idx, end_idx, draft=True)
+            if is_chain
+            else clip_checkpoint_filename(start_idx, draft=True)
+        )
         segments.append(
             {
                 "kind": "chain" if is_chain else "single",
@@ -1447,27 +1743,10 @@ def partition_episode_render_segments(clips: Sequence[Mapping[str, Any]]) -> Lis
             cont = resolve_clip_continuation(
                 c_frames,
                 chain_from_previous=True,
-                raw_continuation=clip.get("continuation") if isinstance(clip.get("continuation"), Mapping) else None,
+                raw_continuation=clip.get("continuation"),
             )
             assert cont is not None
             vis_add = int(cont["extension_frames"])
-            if (cur_visible_frames + vis_add) > MAX_CHAIN_RUN_FRAMES:
-                raise FilmsValidationError(
-                    "CHAIN_RUN_DURATION_EXCEEDED",
-                    (
-                        f"Continuous chain run starting at Clip {cur_indices[0]} through Clip {c_idx} "
-                        f"totals {cur_visible_frames + vis_add} visible frames "
-                        f"({(cur_visible_frames + vis_add) / float(CLIP_FPS):.2f}s), exceeding the "
-                        f"{MAX_CHAIN_RUN_FRAMES}-frame (60.0s) continuous chain limit."
-                    ),
-                    status_code=400,
-                    details={
-                        "start_clip_index": cur_indices[0],
-                        "clip_index": c_idx,
-                        "total_visible_frames": cur_visible_frames + vis_add,
-                        "max_chain_run_frames": MAX_CHAIN_RUN_FRAMES,
-                    },
-                )
             cur_clips.append(clip)
             cur_indices.append(c_idx)
             cur_visible_frames += vis_add
@@ -5141,7 +5420,7 @@ def get_channel_preferences(
         clip_count = int(raw_ch.get("default_clip_count") or DEFAULT_EPISODE_CLIPS)
     except (TypeError, ValueError):
         clip_count = DEFAULT_EPISODE_CLIPS
-    clip_count = max(MIN_EPISODE_CLIPS, min(MAX_EPISODE_CLIPS, clip_count))
+    clip_count = max(MIN_EPISODE_CLIPS, min(SEED_BANK_MONTAGE_MAX_CLIPS, clip_count))
 
     autopilot = bool(raw_ch.get("autopilot", False))
 
@@ -5435,17 +5714,26 @@ def save_channel_preferences(
             current_ch["aspect_ratio"] = ar_info["aspect_ratio"]
 
         if "default_clip_count" in patch and patch.get("default_clip_count") is not None:
+            raw_cc = patch["default_clip_count"]
+            if isinstance(raw_cc, bool):
+                raise FilmsValidationError(
+                    "CLIP_LIMIT_EXCEEDED",
+                    f"default_clip_count must be an integer between {MIN_EPISODE_CLIPS} and {SEED_BANK_MONTAGE_MAX_CLIPS}.",
+                    status_code=400,
+                )
             try:
-                cc = int(patch["default_clip_count"])
+                cc = int(raw_cc)
             except (TypeError, ValueError) as exc:
                 raise FilmsValidationError(
                     "CLIP_LIMIT_EXCEEDED",
-                    f"default_clip_count must be an integer between {MIN_EPISODE_CLIPS} and {MAX_EPISODE_CLIPS}.",
+                    f"default_clip_count must be an integer between {MIN_EPISODE_CLIPS} and {SEED_BANK_MONTAGE_MAX_CLIPS}.",
+                    status_code=400,
                 ) from exc
-            if cc < MIN_EPISODE_CLIPS or cc > MAX_EPISODE_CLIPS:
+            if cc < MIN_EPISODE_CLIPS or cc > SEED_BANK_MONTAGE_MAX_CLIPS:
                 raise FilmsValidationError(
                     "CLIP_LIMIT_EXCEEDED",
-                    f"default_clip_count must be between {MIN_EPISODE_CLIPS} and {MAX_EPISODE_CLIPS}; got {cc}.",
+                    f"default_clip_count must be between {MIN_EPISODE_CLIPS} and {SEED_BANK_MONTAGE_MAX_CLIPS}; got {cc}.",
+                    status_code=400,
                 )
             current_ch["default_clip_count"] = cc
 
@@ -5737,7 +6025,9 @@ def build_default_channel_manifest(
         "episode_mode": episode_mode,
         "default_clip_count": int(ov.get("default_clip_count") or prefs["default_clip_count"]),
         "min_clips": MIN_EPISODE_CLIPS,
-        "max_clips": MAX_EPISODE_CLIPS,
+        "max_clips": None,
+        "seed_bank_montage_min_clips": SEED_BANK_MONTAGE_MIN_CLIPS,
+        "seed_bank_montage_max_clips": SEED_BANK_MONTAGE_MAX_CLIPS,
         "clip_duration_sec": CLIP_DURATION_SEC,
         "clip_num_frames": CLIP_NUM_FRAMES,
         "fps": CLIP_FPS,
@@ -6353,10 +6643,11 @@ def validate_episode_manifest(
 ) -> Dict[str, Any]:
     """
     Validates and returns a normalized deep copy of `episode.json` enforcing technical contracts:
-      - Valid `channel_id` slug (`CHANNEL_ID_RE`), `1 <= clip_count <= 24`, contiguous `clip_index == 1..N`
+      - Valid `channel_id` slug (`CHANNEL_ID_RE`), unbounded `clip_count >= 1`, contiguous `clip_index == 1..N`
       - Valid `aspect_ratio` (`"9:16"` default -> `768x1344` / `544x960`; `"16:9"` -> `1344x768` / `960x544`),
         32-pixel alignment, preserving pre-existing `16:9` episodes without forced mutation
-      - Every clip: `num_frames` in `(56, 73, 90, 107, 124)`, `fps == 24`, non-empty `prompt`
+      - Every clip: `num_frames` in `VALID_CLIP_NUM_FRAMES` (`<= 362`), `fps == 24`, non-empty `prompt`,
+        and exact FS-042 `39f`/`51m` relay continuation when `chain_from_previous=True` (unlimited chain runs)
       - Per-clip caps via `validate_clip_reference_caps`: `1..9` visual refs, `0..3` voice refs (`<= 15.0s`),
         `<= 12` mixed total refs
       - Channel-scoped `dialogue_mode`: `"non_verbal_only"` enforces 0 spoken words & zero `<d>` tags
@@ -6396,18 +6687,25 @@ def validate_episode_manifest(
         raise FilmsValidationError("CLIP_LIMIT_EXCEEDED", "Episode manifest must contain a 'clips' list.")
 
     clip_count_raw = manifest.get("clip_count", len(raw_clips))
+    if isinstance(clip_count_raw, bool):
+        raise FilmsValidationError(
+            "CLIP_LIMIT_EXCEEDED",
+            f"Episode clip_count must be an integer >= {MIN_EPISODE_CLIPS}; got {clip_count_raw!r}.",
+            status_code=400,
+        )
     try:
         clip_count = int(clip_count_raw)
     except (TypeError, ValueError) as exc:
         raise FilmsValidationError(
             "CLIP_LIMIT_EXCEEDED",
-            f"clip_count must be an integer between {MIN_EPISODE_CLIPS} and {MAX_EPISODE_CLIPS}.",
+            f"Episode clip_count must be an integer >= {MIN_EPISODE_CLIPS}; got {clip_count_raw!r}.",
+            status_code=400,
         ) from exc
 
-    if clip_count < MIN_EPISODE_CLIPS or clip_count > MAX_EPISODE_CLIPS:
+    if clip_count < MIN_EPISODE_CLIPS:
         raise FilmsValidationError(
             "CLIP_LIMIT_EXCEEDED",
-            f"Episode clip_count must be between {MIN_EPISODE_CLIPS} and {MAX_EPISODE_CLIPS}; got {clip_count}.",
+            f"Episode clip_count must be an integer >= {MIN_EPISODE_CLIPS}; got {clip_count_raw!r}.",
             status_code=400,
         )
     if len(raw_clips) != clip_count:
@@ -6564,7 +6862,7 @@ def validate_episode_manifest(
         c_continuation = resolve_clip_continuation(
             c_frames,
             chain_from_previous=chain_from_prev,
-            raw_continuation=raw_cont if isinstance(raw_cont, Mapping) else None,
+            raw_continuation=raw_cont,
         )
         expected_c_dur = effective_clip_visible_duration_sec(
             c_frames,
@@ -6773,6 +7071,7 @@ def validate_episode_manifest(
             visible_duration_sec=expected_c_dur,
             num_frames=c_frames,
             chain_from_previous=chain_from_prev,
+            continuation=c_continuation,
             clip_index=expected_idx,
         )
 
@@ -6923,7 +7222,7 @@ def validate_episode_manifest(
             clip_out["style_signature"] = str(raw_clip.get("style_signature"))
         normalized_clips.append(clip_out)
 
-    # Enforce continuous chain-run cumulative visible frames <= 1,440 (60.0s) across the entire episode
+    # Partition & validate render segments (unlimited chain length under FS-042 Choice A relay)
     partition_episode_render_segments(normalized_clips)
 
     # Synchronize shared chain-run root seed across every contiguous chained run (FS-038 §2.2 #3)
@@ -8449,7 +8748,8 @@ class ChannelDriveStore:
             ef_id = str(ef.get("id") or "")
             children = self._list_folder_files(ef_id)
             names = {str(c.get("name") or ""): c for c in children}
-            clips_present = sorted(n for n in names if re.fullmatch(r"(?:draft_)?clip_\d{2}\.mp4", n))
+            clips_present = sort_rendered_checkpoint_filenames(names.keys())
+            rendered_clip_count = count_covered_clips_from_checkpoints(clips_present)
             master_name = f"master_{ep_id}.mp4"
             draft_master_name = f"draft_master_{ep_id}.mp4"
             master_file = names.get(master_name) or names.get(draft_master_name)
@@ -8480,7 +8780,7 @@ class ChannelDriveStore:
                     "has_manifest": manifest_file is not None,
                     "manifest_file_id": str(manifest_file["id"]) if manifest_file else None,
                     "rendered_clips": clips_present,
-                    "rendered_clip_count": len(clips_present),
+                    "rendered_clip_count": rendered_clip_count,
                     "has_master": master_file is not None,
                     "master_file_id": mf_id,
                     "master_name": str(master_file.get("name") or "") if master_file else None,
@@ -9645,9 +9945,16 @@ class ChannelGCSStore:
                 merged["height"] = ar_info["production_height"]
                 merged["draft_width"] = ar_info["draft_width"]
                 merged["draft_height"] = ar_info["draft_height"]
-                if int(merged.get("min_clips") or 0) != MIN_EPISODE_CLIPS or int(merged.get("max_clips") or 0) != MAX_EPISODE_CLIPS:
+                if (
+                    int(merged.get("min_clips") or 0) != MIN_EPISODE_CLIPS
+                    or merged.get("max_clips") is not None
+                    or int(merged.get("seed_bank_montage_min_clips") or 0) != SEED_BANK_MONTAGE_MIN_CLIPS
+                    or int(merged.get("seed_bank_montage_max_clips") or 0) != SEED_BANK_MONTAGE_MAX_CLIPS
+                ):
                     merged["min_clips"] = MIN_EPISODE_CLIPS
-                    merged["max_clips"] = MAX_EPISODE_CLIPS
+                    merged["max_clips"] = None
+                    merged["seed_bank_montage_min_clips"] = SEED_BANK_MONTAGE_MIN_CLIPS
+                    merged["seed_bank_montage_max_clips"] = SEED_BANK_MONTAGE_MAX_CLIPS
                     upgraded = True
                 if cid == KNIGHTCORE_CHANNEL_ID:
                     if "seed_bank" not in loaded or loaded["seed_bank"] is None:
@@ -10385,7 +10692,8 @@ class ChannelGCSStore:
 
         episodes: List[Dict[str, Any]] = []
         for ep_id, names in grouped.items():
-            clips_present = sorted(n for n in names if re.fullmatch(r"(?:draft_)?clip_\d{2}\.mp4", n))
+            clips_present = sort_rendered_checkpoint_filenames(names.keys())
+            rendered_clip_count = count_covered_clips_from_checkpoints(clips_present)
             master_meta = names.get(f"master_{ep_id}.mp4") or names.get(f"draft_master_{ep_id}.mp4")
             wm_meta = (
                 names.get(f"master_{ep_id}_watermarked.mp4")
@@ -10469,7 +10777,7 @@ class ChannelGCSStore:
                     "has_manifest": manifest_meta is not None,
                     "manifest_object_path": manifest_meta["object_path"] if manifest_meta else None,
                     "rendered_clips": clips_present,
-                    "rendered_clip_count": len(clips_present),
+                    "rendered_clip_count": rendered_clip_count,
                     "has_master": master_meta is not None,
                     "master_file_id": self._encode_id(m_path) if m_path else None,
                     "master_object_path": m_path,

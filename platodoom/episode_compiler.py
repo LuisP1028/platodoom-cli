@@ -38,9 +38,7 @@ from platodoom.channels import (
     KNIGHTCORE_CHANNEL_ID,
     KNIGHTCORE_DEFAULT_AESTHETIC_VIBE,
     KNIGHTCORE_STYLE_BIBLE_VERSION,
-    MAX_CHAIN_RUN_FRAMES,
     MAX_CLIP_NUM_FRAMES,
-    MAX_EPISODE_CLIPS,
     MAX_MIXED_REFS_PER_CLIP,
     MAX_REFS_PER_CLIP,
     MAX_SPOKEN_WORDS_PER_CLIP,
@@ -157,12 +155,12 @@ Required JSON fields per clip:
    - 1-2 concrete positive plain-English sentences establishing the active visual style (placed on its own dedicated line immediately above `[Shot 1]`). If a Style Reference `<Subject s>` is attached, explicitly bind the video's visual rendering treatment to `<Subject s>` alongside the medium description.
 5. `detailed_description` (string):
    - Start directly with `[Shot 1]` (NO timestamp on `[Shot 1]`).
-   - Multi-Shot Timed Cuts: Single continuous scenes and smooth Start -> End motion bridges default to `[Shot 1]` only. When the situation warrants distinct shots/angles/beats (especially on `10s` or `15s` clips), use strictly sequential `[Shot 2] At MM:SS.mmm, ...`, `[Shot 3] At MM:SS.mmm, ...` with strictly monotonically increasing timestamps: on unchained clips every cut stays within `[00:00.500, visible_duration_sec - 0.50s]`; on chained clips (`chain_from_previous = true`), `[Shot 1]` spans the hidden `00:00.000–00:00.917` (`22f`) overlap inherited from the preceding clip before progressing, and every cut `[Shot N] At MM:SS.mmm` (`N >= 2`) must lie within `[00:01.420, window_duration_sec - 0.50s]`.
+   - Multi-Shot Timed Cuts: Single continuous scenes and smooth Start -> End motion bridges default to `[Shot 1]` only. When the situation warrants distinct shots/angles/beats (especially on `10s` or `15s` clips), use strictly sequential `[Shot 2] At MM:SS.mmm, ...`, `[Shot 3] At MM:SS.mmm, ...` with strictly monotonically increasing timestamps: on unchained clips every cut stays within `[00:00.500, visible_duration_sec - 0.50s]`; on chained clips (`chain_from_previous = true`), `[Shot 1]` spans the hidden `00:00.000–00:01.625` (`39f`) overlap inherited from the preceding clip before progressing, and every cut `[Shot N] At MM:SS.mmm` (`N >= 2`) must lie within `[00:02.125, window_duration_sec - 0.50s]`.
    - Official Keyframe Anchors: Whenever a pinned keyframe is attached, explicitly include the official anchor phrase in `detailed_description`:
      * Start Frame `<Picture s>`: `the shot begins from <Picture s>` near the start of `[Shot 1]`. When a pinned `start_frame` `<Picture s>` is combined with character `<Subject m>` references, open `[Shot 1]` continuously inside `<Picture s>`'s exact environment, lighting, and palette, and bring characters closer via smooth physical movement or camera push-in inside `<Picture s>`'s world.
      * Middle Frame `<Picture m>`: `the shot's keyframe corresponds to <Picture m>` at the matching mid-clip beat.
      * End Frame `<Picture e>`: `the shot ends on <Picture e>` at the conclusion of the final shot.
-   - Continuation Clips (`chain_from_previous = true`): Open `[Shot 1]` by continuing directly and seamlessly from the preceding clip's ending pose, camera framing, lighting, and location across the hidden `00:00.000–00:00.917` overlap before progressing into the new beat or destination.
+   - Continuation Clips (`chain_from_previous = true`): Open `[Shot 1]` by continuing directly and seamlessly from the preceding clip's ending pose, camera framing, lighting, and location across the hidden `00:00.000–00:01.625` (`39f`) overlap before progressing into the new beat or destination.
    - Duration-Proportional Detail: Distribute concrete action, camera movement, staging, and lighting proportionally across the requested `5s`, `10s`, or `15s` timeline (target `~350-500` crisp English words for rich multi-beat `10s`/`15s` clips without padding). Honor the declared aspect ratio and dimensions.
 6. `overall_soundscape` (string):
    - 1-4 sentences summarizing continuous environmental ambience and diegetic physical sounds grounded strictly in the visible on-screen scene location and medium (reflecting `<Picture k>` / set acoustics rather than unrequested photo-studio or `"studio-like space"` cues when character portraits are attached; never repeat spoken `<d>` dialogue here).
@@ -186,7 +184,7 @@ REF2VA_PROMPT_REFINER_SYSTEM_PROMPT: str = MINIMAX_H3_REF2VA_SYSTEM_PROMPT
 _CLIP_ITEM_SCHEMA: Dict[str, Any] = {
     "type": "object",
     "properties": {
-        "clip_index": {"type": "integer", "minimum": 1, "maximum": MAX_EPISODE_CLIPS},
+        "clip_index": {"type": "integer", "minimum": 1},
         "num_frames": {"type": "integer", "enum": [56, 73, 90, 107, 124, 243, 362]},
         "subject_definitions": {
             "type": "array",
@@ -221,7 +219,6 @@ EPISODE_COMPILE_JSON_SCHEMA: Dict[str, Any] = {
         "clips": {
             "type": "array",
             "minItems": MIN_EPISODE_CLIPS,
-            "maxItems": MAX_EPISODE_CLIPS,
             "items": _CLIP_ITEM_SCHEMA,
         },
     },
@@ -1333,9 +1330,14 @@ def _dialogue_word_pacing_hint(
     num_frames: int,
     *,
     chain_from_previous: bool = False,
+    continuation: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[int, float, str]:
     if chain_from_previous:
-        vis_frames = effective_clip_visible_frames(int(num_frames), chain_from_previous=True)
+        vis_frames = effective_clip_visible_frames(
+            int(num_frames),
+            chain_from_previous=True,
+            continuation=continuation,
+        )
     else:
         vis_frames = snap_clip_num_frames(num_frames, default=CLIP_NUM_FRAMES)
     dur = clip_duration_for_frames(vis_frames)
@@ -1346,11 +1348,17 @@ def _dialogue_word_pacing_hint(
     elif vis_frames <= 90:
         hint = "~8-13 spoken words (1 line or quick 2-beat exchange)"
     elif vis_frames <= 107:
-        hint = "~10-16 spoken words (1-2 crisp lines)"
+        hint = "~9-15 spoken words (1-2 crisp lines)"
     elif vis_frames <= 124:
         hint = "~12-18 spoken words (1-2 crisp lines)"
-    elif vis_frames <= 243:
+    elif vis_frames <= 170:
+        hint = "~14-22 spoken words (2 crisp lines)"
+    elif vis_frames <= 215:
+        hint = "~18-28 spoken words (2-3 natural lines/exchanges)"
+    elif vis_frames <= 265:
         hint = "~22-34 spoken words (2-4 natural lines/exchanges)"
+    elif vis_frames <= 320:
+        hint = "~28-42 spoken words (3-5 natural lines/exchanges)"
     else:
         hint = "~32-50 spoken words (3-6 natural lines/exchanges)"
     return vis_frames, dur, hint
@@ -1433,7 +1441,7 @@ def _format_previous_clip_continuity_block(
     eff_ov = int(overlap_frames) if overlap_frames is not None else CONTINUATION_OVERLAP_FRAMES
     ov_sec = float(eff_ov) / float(CLIP_FPS)
     ov_tc = f"00:{ov_sec:06.3f}"
-    min_cut_sec = round(ov_sec + SHOT_END_MIN_REMAINING_SEC, 2)
+    min_cut_sec = round(ov_sec + SHOT_END_MIN_REMAINING_SEC, 3)
     min_cut_tc = f"00:{min_cut_sec:06.3f}"
 
     timeline_lines = [
@@ -1559,6 +1567,7 @@ def _build_dialogue_instructions(
     *,
     num_frames: int = CLIP_NUM_FRAMES,
     chain_from_previous: bool = False,
+    continuation: Optional[Mapping[str, Any]] = None,
 ) -> str:
     """
     Unified MiniMax-H3 Official Dialogue Instruction Builder (FS-031 §2 & §3.4) covering:
@@ -1569,6 +1578,7 @@ def _build_dialogue_instructions(
     c_frames, dur, pacing_hint = _dialogue_word_pacing_hint(
         num_frames,
         chain_from_previous=chain_from_previous,
+        continuation=continuation,
     )
     voices = [v for v in (voice_items or ()) if isinstance(v, Mapping)]
     norm_dm = str(dialogue_mode or "non_verbal_only").strip().lower()
@@ -1940,6 +1950,7 @@ def _build_reroll_compiler_prompt(
     overlap_frames: int = CONTINUATION_OVERLAP_FRAMES,
     target_chained_override: Optional[bool] = None,
     target_num_frames_override: Optional[int] = None,
+    target_continuation_override: Optional[Mapping[str, Any]] = None,
     include_system_prompt: bool = True,
 ) -> str:
     cid = str(channel_manifest.get("channel_id") or draft.get("channel_id") or KNIGHTCORE_CHANNEL_ID)
@@ -2043,8 +2054,24 @@ def _build_reroll_compiler_prompt(
         if target_chained_override is not None
         else (bool((target_prev or {}).get("chain_from_previous", False)) and target_clip_index >= 2)
     )
+    raw_target_cont = (
+        target_continuation_override
+        if target_continuation_override is not None
+        else (
+            (target_prev or {}).get("continuation")
+            if (
+                target_num_frames_override is None
+                or int(target_num_frames_override) == int((target_prev or {}).get("num_frames") or 0)
+            )
+            else None
+        )
+    )
     target_cont = (
-        resolve_clip_continuation(prev_frames, chain_from_previous=True)
+        resolve_clip_continuation(
+            prev_frames,
+            chain_from_previous=True,
+            raw_continuation=raw_target_cont,
+        )
         if is_chained
         else None
     )
@@ -2068,6 +2095,7 @@ def _build_reroll_compiler_prompt(
         prev_voices,
         num_frames=prev_frames,
         chain_from_previous=is_chained,
+        continuation=target_cont,
     )
     continuity_block = ""
     if is_chained:
@@ -2115,7 +2143,7 @@ def _build_reroll_compiler_prompt(
         if music_mode == "native_music_allowed"
         else "External bed only (`non_diegetic_music` must be `N/A`)."
     )
-    min_cut_sec = round((float(eff_ov) / float(CLIP_FPS)) + SHOT_END_MIN_REMAINING_SEC, 2) if is_chained else SHOT_END_MIN_REMAINING_SEC
+    min_cut_sec = round((float(eff_ov) / float(CLIP_FPS)) + SHOT_END_MIN_REMAINING_SEC, 3) if is_chained else SHOT_END_MIN_REMAINING_SEC
     max_cut_sec = max(min_cut_sec, round((eff_win_dur if is_chained else vis_dur) - SHOT_END_MIN_REMAINING_SEC, 2))
     cut_window_desc = (
         f"window={eff_win_dur:.2f}s; any `[Shot N] At MM:SS.mmm` cut MUST be within [00:{min_cut_sec:06.3f}, {max_cut_sec:.2f}s]"
@@ -3031,6 +3059,66 @@ def _validate_and_hydrate_compiled_clips(
             planned_clip_voices = []
             prune_flag = False
 
+        c_chained = bool(rc.get("chain_from_previous", False))
+        if c_chained and idx == 1:
+            raise FilmsValidationError(
+                "INVALID_CHAIN_ON_FIRST_CLIP",
+                "Clip 1 cannot set chain_from_previous=true.",
+                status_code=400,
+                details={"clip_index": 1},
+            )
+        fallback_frames = (
+            (56 if (idx % 2 == 1) else 73)
+            if fast_cuts
+            else snap_clip_num_frames(default_num_frames, default=CLIP_NUM_FRAMES)
+        )
+        raw_c_frames = rc.get("num_frames")
+        if c_chained:
+            c_frames = validate_clip_num_frames(
+                raw_c_frames if raw_c_frames is not None else fallback_frames,
+                allowed_frames=CANONICAL_CLIP_NUM_FRAMES,
+                allow_default_if_none=False,
+            )
+        elif not level2_enabled and raw_c_frames is not None:
+            c_frames = validate_clip_num_frames(
+                raw_c_frames,
+                allowed_frames=VALID_CLIP_NUM_FRAMES,
+                allow_default_if_none=False,
+            )
+        elif raw_c_frames is not None and not isinstance(raw_c_frames, bool):
+            c_frames = snap_clip_num_frames(raw_c_frames, default=fallback_frames)
+        else:
+            c_frames = fallback_frames
+        c_continuation = resolve_clip_continuation(
+            c_frames,
+            chain_from_previous=c_chained,
+            raw_continuation=rc.get("continuation"),
+        )
+        c_dur = effective_clip_visible_duration_sec(
+            c_frames,
+            chain_from_previous=c_chained,
+            continuation=c_continuation,
+        )
+        c_window_dur = effective_clip_window_duration_sec(
+            c_frames,
+            chain_from_previous=c_chained,
+            continuation=c_continuation,
+        )
+        c_ov_frames = (
+            int(c_continuation["overlap_frames"])
+            if (c_chained and c_continuation)
+            else CONTINUATION_OVERLAP_FRAMES
+        )
+        if c_chained:
+            refs = validate_clip_frame_roles(
+                refs,
+                visible_duration_sec=c_dur,
+                num_frames=c_frames,
+                chain_from_previous=True,
+                continuation=c_continuation,
+                clip_index=idx,
+            )
+
         clip_layout = compute_visual_slot_layout(refs)
         clip_style_slots = list(clip_layout["style_subject_slots"])
         eff_clip_style = resolve_visual_style(
@@ -3094,8 +3182,12 @@ def _validate_and_hydrate_compiled_clips(
             visual_style=eff_clip_style,
             prune_unused_voices=prune_flag,
             verbatim=(not level2_enabled),
+            chain_from_previous=c_chained,
+            visible_duration_sec=c_dur,
             clip_local_slots=use_clip_local,
             source_clip_refs=(planned_refs if (planned_refs and not use_clip_local) else None),
+            window_duration_sec=c_window_dur,
+            overlap_frames=c_ov_frames,
         )
         eff_clip_dm = "dialogue_allowed" if active_voice_refs else clip_dm
         if active_voice_refs:
@@ -3109,18 +3201,6 @@ def _validate_and_hydrate_compiled_clips(
             seed_val = int(raw_seed) if raw_seed is not None and int(raw_seed) > 0 else secrets.randbelow(2**31 - 1) + 1
         except (TypeError, ValueError):
             seed_val = secrets.randbelow(2**31 - 1) + 1
-
-        fallback_frames = (
-            (56 if (idx % 2 == 1) else 73)
-            if fast_cuts
-            else snap_clip_num_frames(default_num_frames, default=CLIP_NUM_FRAMES)
-        )
-        raw_c_frames = rc.get("num_frames")
-        if raw_c_frames is not None and not isinstance(raw_c_frames, bool):
-            c_frames = snap_clip_num_frames(raw_c_frames, default=fallback_frames)
-        else:
-            c_frames = fallback_frames
-        c_dur = clip_duration_for_frames(c_frames)
 
         c_cam_style = (
             clip_camera_styles[idx - 1]
@@ -3137,6 +3217,8 @@ def _validate_and_hydrate_compiled_clips(
             "duration_sec": c_dur,
             "num_frames": c_frames,
             "fps": CLIP_FPS,
+            "chain_from_previous": c_chained,
+            "continuation": c_continuation,
             "seed": seed_val,
             "prompt": prompt_text,
             "dialogue_mode": eff_clip_dm,
@@ -3279,24 +3361,55 @@ def compile_verbatim_episode(
 
     raw_clips = request.get("clips")
     if isinstance(raw_clips, list) and len(raw_clips) > 0:
-        clip_count = int(request.get("clip_count") or len(raw_clips))
-        if clip_count < MIN_EPISODE_CLIPS or clip_count > MAX_EPISODE_CLIPS:
+        raw_cc = request.get("clip_count") if request.get("clip_count") is not None else len(raw_clips)
+        if isinstance(raw_cc, bool):
             raise FilmsValidationError(
                 "CLIP_LIMIT_EXCEEDED",
-                f"Episode clip_count must be between {MIN_EPISODE_CLIPS} and {MAX_EPISODE_CLIPS}; got {clip_count}.",
+                f"Episode clip_count must be an integer >= {MIN_EPISODE_CLIPS}; got {raw_cc!r}.",
+                status_code=400,
+            )
+        try:
+            clip_count = int(raw_cc)
+        except (TypeError, ValueError) as exc:
+            raise FilmsValidationError(
+                "CLIP_LIMIT_EXCEEDED",
+                f"Episode clip_count must be an integer >= {MIN_EPISODE_CLIPS}; got {raw_cc!r}.",
+                status_code=400,
+            ) from exc
+        if clip_count < MIN_EPISODE_CLIPS:
+            raise FilmsValidationError(
+                "CLIP_LIMIT_EXCEEDED",
+                f"Episode clip_count must be an integer >= {MIN_EPISODE_CLIPS}; got {clip_count}.",
+                status_code=400,
             )
         if len(raw_clips) != clip_count:
             raise FilmsValidationError(
                 "CLIP_LIMIT_EXCEEDED",
                 f"Expected {clip_count} verbatim clips; received {len(raw_clips)}.",
+                status_code=400,
             )
         prepared_clips = list(raw_clips)
     else:
-        clip_count = int(request.get("clip_count") or DEFAULT_EPISODE_CLIPS)
-        if clip_count < MIN_EPISODE_CLIPS or clip_count > MAX_EPISODE_CLIPS:
+        raw_cc = request.get("clip_count") if request.get("clip_count") is not None else DEFAULT_EPISODE_CLIPS
+        if isinstance(raw_cc, bool):
             raise FilmsValidationError(
                 "CLIP_LIMIT_EXCEEDED",
-                f"Episode clip_count must be between {MIN_EPISODE_CLIPS} and {MAX_EPISODE_CLIPS}; got {clip_count}.",
+                f"Episode clip_count must be an integer >= {MIN_EPISODE_CLIPS}; got {raw_cc!r}.",
+                status_code=400,
+            )
+        try:
+            clip_count = int(raw_cc)
+        except (TypeError, ValueError) as exc:
+            raise FilmsValidationError(
+                "CLIP_LIMIT_EXCEEDED",
+                f"Episode clip_count must be an integer >= {MIN_EPISODE_CLIPS}; got {raw_cc!r}.",
+                status_code=400,
+            ) from exc
+        if clip_count < MIN_EPISODE_CLIPS:
+            raise FilmsValidationError(
+                "CLIP_LIMIT_EXCEEDED",
+                f"Episode clip_count must be an integer >= {MIN_EPISODE_CLIPS}; got {clip_count}.",
+                status_code=400,
             )
         bound_items = _resolve_seed_bound_items(seed=None, premise_text=premise, available_items=items)
         total_refs = len(subjects) + len(bound_items) + len(sets) + len(styles)
@@ -3541,7 +3654,7 @@ def compile_episode_prompts(
     mcp_probe_fn: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
     """
-    Compiles a `1..24` clip episode draft (`3..8` default for Seed Bank Montage) for any valid channel:
+    Compiles a `1..N` (unlimited) clip episode draft (`3..8` default for Seed Bank Montage) for any valid channel:
       - `level2_enabled=False`: Verbatim pass-through (`< 200 ms`, `0` agy/LLM calls).
       - `backend="agy-local"` (default): Preflights plain local headless `agy` (zero MCP dependencies)
         and invokes headless `agy` with `MINIMAX_H3_REF2VA_SYSTEM_PROMPT`.
@@ -3559,17 +3672,26 @@ def compile_episode_prompts(
             f"Unsupported compiler backend '{backend}'. Choose one of: {', '.join(COMPILER_BACKENDS)}.",
         )
 
+    raw_cc = request.get("clip_count") if request.get("clip_count") is not None else DEFAULT_EPISODE_CLIPS
+    if isinstance(raw_cc, bool):
+        raise FilmsValidationError(
+            "CLIP_LIMIT_EXCEEDED",
+            f"clip_count must be an integer >= {MIN_EPISODE_CLIPS}; got {raw_cc!r}.",
+            status_code=400,
+        )
     try:
-        clip_count = int(request.get("clip_count") or DEFAULT_EPISODE_CLIPS)
+        clip_count = int(raw_cc)
     except (TypeError, ValueError) as exc:
         raise FilmsValidationError(
             "CLIP_LIMIT_EXCEEDED",
-            f"clip_count must be an integer between {MIN_EPISODE_CLIPS} and {MAX_EPISODE_CLIPS}.",
+            f"clip_count must be an integer >= {MIN_EPISODE_CLIPS}; got {raw_cc!r}.",
+            status_code=400,
         ) from exc
-    if clip_count < MIN_EPISODE_CLIPS or clip_count > MAX_EPISODE_CLIPS:
+    if clip_count < MIN_EPISODE_CLIPS:
         raise FilmsValidationError(
             "CLIP_LIMIT_EXCEEDED",
-            f"clip_count must be between {MIN_EPISODE_CLIPS} and {MAX_EPISODE_CLIPS}; got {clip_count}.",
+            f"clip_count must be an integer >= {MIN_EPISODE_CLIPS}; got {clip_count}.",
+            status_code=400,
         )
 
     subjects = _normalize_subject_inputs(request.get("subjects") or [])
@@ -3958,6 +4080,8 @@ def reroll_single_clip(
         else None
     )
 
+    raw_req_cont = request.get("continuation") if "continuation" in request else None
+
     if not level2_enabled:
         if req_seed is not None:
             new_seed = req_seed
@@ -3982,7 +4106,20 @@ def reroll_single_clip(
                 default=CLIP_NUM_FRAMES,
             )
         )
-        c_cont = resolve_clip_continuation(c_frames, chain_from_previous=target_chained)
+        eff_raw_cont = (
+            raw_req_cont
+            if raw_req_cont is not None
+            else (
+                existing_clip.get("continuation")
+                if (target_chained and int(c_frames) == int(existing_clip.get("num_frames") or 0))
+                else None
+            )
+        )
+        c_cont = resolve_clip_continuation(
+            c_frames,
+            chain_from_previous=target_chained,
+            raw_continuation=eff_raw_cont,
+        )
         c_vis_dur = effective_clip_visible_duration_sec(
             c_frames,
             chain_from_previous=target_chained,
@@ -4004,6 +4141,7 @@ def reroll_single_clip(
             visible_duration_sec=c_vis_dur,
             num_frames=c_frames,
             chain_from_previous=target_chained,
+            continuation=c_cont,
             clip_index=target_idx,
         )
         hydrated_prompt, soundscape_out, new_spoken, words, active_voices = _build_clip_ref2va_prompt(
@@ -4106,7 +4244,20 @@ def reroll_single_clip(
             if raw_req_frames_preview is not None and not (isinstance(raw_req_frames_preview, str) and not raw_req_frames_preview.strip())
             else existing_frames_preview
         )
-        preview_cont = resolve_clip_continuation(preview_frames, chain_from_previous=target_chained)
+        preview_raw_cont = (
+            raw_req_cont
+            if raw_req_cont is not None
+            else (
+                existing_clip.get("continuation")
+                if (target_chained and int(preview_frames) == int(existing_clip.get("num_frames") or 0))
+                else None
+            )
+        )
+        preview_cont = resolve_clip_continuation(
+            preview_frames,
+            chain_from_previous=target_chained,
+            raw_continuation=preview_raw_cont,
+        )
         preview_win_dur = effective_clip_window_duration_sec(
             preview_frames,
             chain_from_previous=target_chained,
@@ -4141,6 +4292,7 @@ def reroll_single_clip(
             overlap_frames=preview_ov_frames,
             target_chained_override=target_chained,
             target_num_frames_override=preview_frames,
+            target_continuation_override=preview_cont,
             include_system_prompt=(backend == "agy-local"),
         )
         if backend == "agy-local":
@@ -4219,7 +4371,20 @@ def reroll_single_clip(
             )
         else:
             c_frames = existing_frames
-        c_cont = resolve_clip_continuation(c_frames, chain_from_previous=target_chained)
+        post_raw_cont = (
+            raw_req_cont
+            if raw_req_cont is not None
+            else (
+                existing_clip.get("continuation")
+                if (target_chained and int(c_frames) == int(existing_clip.get("num_frames") or 0))
+                else None
+            )
+        )
+        c_cont = resolve_clip_continuation(
+            c_frames,
+            chain_from_previous=target_chained,
+            raw_continuation=post_raw_cont,
+        )
         c_dur = effective_clip_visible_duration_sec(
             c_frames,
             chain_from_previous=target_chained,
@@ -4255,6 +4420,7 @@ def reroll_single_clip(
             visible_duration_sec=c_dur,
             num_frames=c_frames,
             chain_from_previous=target_chained,
+            continuation=c_cont,
             clip_index=target_idx,
         )
         planned_reroll_voices = (
@@ -4385,16 +4551,15 @@ def reroll_single_clip(
 # ---------------------------------------------------------------------------
 def reindex_custom_clips(clips: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
     """
-    Deterministically renumbers `clip_index = 1..len(clips)` after delete or reorder
-    while keeping each clip's internal slots/references intact and enforcing FS-036
+    Deterministically renumbers `clip_index = 1..len(clips)` (unbounded) after delete or reorder
+    while keeping each clip's internal slots/references intact and enforcing FS-042 Choice A
     chaining invariants cleanly:
       - Clip #1 always resets `chain_from_previous=False`, `continuation=None`.
-      - Any chained clip that would push a continuous chain run past `MAX_CHAIN_RUN_FRAMES`
-        (`1,440` visible frames / `60.0s`) resets cleanly to `chain_from_previous=False`,
-        `continuation=None`, starting a fresh unchained segment.
+      - Continuous chain runs have ZERO cumulative frame ceiling; every chained clip at position
+        `2..N` preserves valid `39f`/`51m` continuation (failing fast on explicit legacy `22f`
+        without silent mutation) and propagates the chain root's shared seed.
     """
     out: List[Dict[str, Any]] = []
-    cur_chain_visible_frames = 0
     cur_chain_root_seed: Optional[int] = None
     for new_idx, raw_clip in enumerate(clips or [], start=1):
         if not isinstance(raw_clip, Mapping):
@@ -4419,24 +4584,19 @@ def reindex_custom_clips(clips: Sequence[Mapping[str, Any]]) -> List[Dict[str, A
             clip_copy["chain_from_previous"] = False
             clip_copy["continuation"] = None
             clip_copy["duration_sec"] = clip_duration_for_frames(c_frames)
-            cur_chain_visible_frames = c_frames
             cur_chain_root_seed = _parse_pos_seed(clip_copy.get("seed"))
         else:
-            cont = resolve_clip_continuation(c_frames, chain_from_previous=True)
+            cont = resolve_clip_continuation(
+                c_frames,
+                chain_from_previous=True,
+                raw_continuation=clip_copy.get("continuation"),
+            )
             assert cont is not None
-            if (cur_chain_visible_frames + cont["extension_frames"]) > MAX_CHAIN_RUN_FRAMES:
-                clip_copy["chain_from_previous"] = False
-                clip_copy["continuation"] = None
-                clip_copy["duration_sec"] = clip_duration_for_frames(c_frames)
-                cur_chain_visible_frames = c_frames
-                cur_chain_root_seed = _parse_pos_seed(clip_copy.get("seed"))
-            else:
-                clip_copy["chain_from_previous"] = True
-                clip_copy["continuation"] = cont
-                clip_copy["duration_sec"] = clip_duration_for_frames(cont["extension_frames"])
-                cur_chain_visible_frames += cont["extension_frames"]
-                if cur_chain_root_seed is not None:
-                    clip_copy["seed"] = cur_chain_root_seed
+            clip_copy["chain_from_previous"] = True
+            clip_copy["continuation"] = cont
+            clip_copy["duration_sec"] = clip_duration_for_frames(cont["extension_frames"])
+            if cur_chain_root_seed is not None:
+                clip_copy["seed"] = cur_chain_root_seed
         out.append(clip_copy)
     return out
 
@@ -4448,6 +4608,7 @@ def _normalize_single_clip_visual_references(
     visible_duration_sec: float = CLIP_DURATION_SEC,
     num_frames: int = CLIP_NUM_FRAMES,
     chain_from_previous: bool = False,
+    continuation: Optional[Mapping[str, Any]] = None,
     clip_index: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     """
@@ -4578,6 +4739,7 @@ def _normalize_single_clip_visual_references(
         visible_duration_sec=visible_duration_sec,
         num_frames=num_frames,
         chain_from_previous=chain_from_previous,
+        continuation=continuation,
         clip_index=clip_index,
     )
 
@@ -4606,6 +4768,7 @@ def compile_single_custom_clip(
     chain_from_previous: bool = False,
     previous_clip: Optional[Mapping[str, Any]] = None,
     chain_run_prior_frames: int = 0,
+    continuation: Optional[Mapping[str, Any]] = None,
     strict_canonical_frames: bool = True,
     compiler_backend: str = "agy-local",
     timeout_sec: float = 55.0,
@@ -4621,20 +4784,23 @@ def compile_single_custom_clip(
     Compiles a single clip for the Seed-Bank-Free Custom Clip Builder & Public `+ Create`:
       - Enforces strict frame presets (`{124, 243, 362}` by default; fails fast `> 362` with
         `CLIP_DURATION_EXCEEDS_TRAINED_LIMIT`, never silently snapping/clamping).
-      - Enforces Clip #1 chaining ban (`INVALID_CHAIN_ON_FIRST_CLIP`), `<= 1,440f` continuous
-        chain cap (`CHAIN_RUN_DURATION_EXCEEDED`), and `Chain ON + Start Frame` exclusion
-        (`CHAIN_START_FRAME_CONFLICT`) before any LLM call.
+      - Supports unlimited `clip_index >= 1` and unlimited continuous chains (`chain_run_prior_frames`
+        retained strictly as a backward-compatible no-op until Part 2 updates `films.py`).
+      - Enforces Clip #1 chaining ban (`INVALID_CHAIN_ON_FIRST_CLIP`), Choice A `39f`/`51m` relay grid
+        (`LEGACY_CHAIN_OVERLAP_RECOMPILE_REQUIRED` / `INVALID_RELAY_CONTINUATION_GRID`), and
+        `Chain ON + Start Frame` exclusion (`CHAIN_START_FRAME_CONFLICT`) before any LLM call.
       - Enforces MiniMax-H3 caps (`1..9` visual, `0..3` voice <= 15s, <= 12 total) and
         per-image bridging roles (`reference` / `start_frame` / `middle_frame` / `end_frame`).
       - Verbatim mode (`verbatim=True`): `<= 200 ms`, 0 LLM calls.
     """
     _ = repo_dir
+    _ = chain_run_prior_frames
     t0 = time.perf_counter()
     eff_env = dict(env) if env is not None else dict(os.environ)
     cid = validate_channel_id(channel_id)
 
     # 1. Fail-Fast Temporal & Chaining Gates (BEFORE any LLM call)
-    c_idx = max(1, min(MAX_EPISODE_CLIPS, int(clip_index or 1)))
+    c_idx = max(1, int(clip_index or 1))
     is_chained = bool(chain_from_previous)
     allowed_set = CANONICAL_CLIP_NUM_FRAMES if strict_canonical_frames else VALID_CLIP_NUM_FRAMES
     c_frames = validate_clip_num_frames(
@@ -4650,27 +4816,11 @@ def compile_single_custom_clip(
             status_code=400,
             details={"clip_index": c_idx},
         )
-    c_continuation = resolve_clip_continuation(c_frames, chain_from_previous=is_chained)
-    if is_chained:
-        assert c_continuation is not None
-        prior_f = max(0, int(chain_run_prior_frames or 0))
-        if (prior_f + c_continuation["extension_frames"]) > MAX_CHAIN_RUN_FRAMES:
-            raise FilmsValidationError(
-                "CHAIN_RUN_DURATION_EXCEEDED",
-                (
-                    f"Chaining Clip {c_idx} (+{c_continuation['extension_frames']}f) onto active chain run "
-                    f"({prior_f}f) totals {prior_f + c_continuation['extension_frames']} visible frames, "
-                    f"exceeding the {MAX_CHAIN_RUN_FRAMES}-frame (60.0s) continuous chain limit."
-                ),
-                status_code=400,
-                details={
-                    "clip_index": c_idx,
-                    "prior_frames": prior_f,
-                    "extension_frames": c_continuation["extension_frames"],
-                    "total_visible_frames": prior_f + c_continuation["extension_frames"],
-                    "max_chain_run_frames": MAX_CHAIN_RUN_FRAMES,
-                },
-            )
+    c_continuation = resolve_clip_continuation(
+        c_frames,
+        chain_from_previous=is_chained,
+        raw_continuation=continuation,
+    )
     c_dur = effective_clip_visible_duration_sec(
         c_frames,
         chain_from_previous=is_chained,
@@ -4704,6 +4854,7 @@ def compile_single_custom_clip(
         visible_duration_sec=c_dur,
         num_frames=c_frames,
         chain_from_previous=is_chained,
+        continuation=c_continuation,
         clip_index=c_idx,
     )
     layout = compute_visual_slot_layout(bound_refs)
@@ -4953,6 +5104,7 @@ def compile_single_custom_clip(
         bound_voices,
         num_frames=c_frames,
         chain_from_previous=is_chained,
+        continuation=c_continuation,
     )
     raw_cam_text = (
         str(selected_cam.get("text") or selected_cam.get("label") or "").strip()
@@ -4967,7 +5119,7 @@ def compile_single_custom_clip(
         else "- Music: External bed only (keep `non_diegetic_music` strictly `N/A`)."
     )
     style_block = _format_active_visual_style_block(eff_visual_style, style_ref_slots=style_subject_slots)
-    min_cut_sec = round((float(c_ov_frames) / float(CLIP_FPS)) + SHOT_END_MIN_REMAINING_SEC, 2) if is_chained else SHOT_END_MIN_REMAINING_SEC
+    min_cut_sec = round((float(c_ov_frames) / float(CLIP_FPS)) + SHOT_END_MIN_REMAINING_SEC, 3) if is_chained else SHOT_END_MIN_REMAINING_SEC
     max_cut_sec = max(min_cut_sec, round((c_window_dur if is_chained else c_dur) - SHOT_END_MIN_REMAINING_SEC, 2))
     continuity_section = (
         "\n\n"
