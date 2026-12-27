@@ -1,5 +1,0 @@
-platodoom/channels.py
-platodoom/episode_compiler.py
-tests/test_fs042_part1_relay_grid_and_caps.py
-tests/test_fs036_long_clips_keyframes_chaining.py
-tests/test_fs038_part1_compiler_and_studio.py
