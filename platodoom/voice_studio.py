@@ -44,6 +44,9 @@ import tempfile
 import threading
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+import unicodedata
+import urllib.parse
+import wave
 
 from platodoom.channels import (
     CANONICAL_CLIP_NUM_FRAMES,
@@ -90,6 +93,7 @@ VOXCPM2_MAX_CONTEXT_TOKENS: int = 8192
 QWEN_VOICE_DESIGN_MODEL_ID: str = "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
 QWEN_BASE_1B7_MODEL_ID: str = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
 QWEN_BASE_0B6_MODEL_ID: str = "Qwen/Qwen3-TTS-12Hz-0.6B-Base"
+WHISPER_ASR_MODEL_ID: str = "openai/whisper-small"
 QWEN_OUTPUT_SAMPLE_RATE: int = 24000
 QWEN_MODEL_SIZE_BY_ID: Dict[str, str] = {
     QWEN_BASE_1B7_MODEL_ID: "1b7",
@@ -120,8 +124,9 @@ VALID_VOICE_JOB_TYPES: Tuple[str, ...] = (
     "voice_synthesize",
     "voice_cleanup",
     "voice_lora_train",
+    "voice_transcribe",
 )
-VALID_VOICE_ENGINES: Tuple[str, ...] = ("voxcpm2", "qwen3_tts", "audio_hygiene")
+VALID_VOICE_ENGINES: Tuple[str, ...] = ("voxcpm2", "qwen3_tts", "audio_hygiene", "whisper_asr")
 VALID_VOXCPM2_MODES: Tuple[str, ...] = ("voice_design", "controllable_clone", "ultimate_clone")
 VALID_SYNTHESIS_MODES: Tuple[str, ...] = (
     "voice_design",
@@ -130,6 +135,7 @@ VALID_SYNTHESIS_MODES: Tuple[str, ...] = (
     "voice_clone",
     "audio_cleanup",
     "lora_train",
+    "transcribe",
 )
 
 VOXCPM2_INLINE_TAGS: Tuple[str, ...] = (
@@ -161,6 +167,19 @@ QWEN3_TTS_LANGUAGES: Tuple[str, ...] = (
     "Spanish",
 )
 _QWEN_LANG_BY_LOWER: Dict[str, str] = {lang.lower(): lang for lang in QWEN3_TTS_LANGUAGES}
+_WHISPER_LANG_CODE_TO_CANONICAL: Dict[str, str] = {
+    "en": "English",
+    "zh": "Chinese",
+    "ja": "Japanese",
+    "ko": "Korean",
+    "fr": "French",
+    "de": "German",
+    "es": "Spanish",
+    "it": "Italian",
+    "pt": "Portuguese",
+    "ru": "Russian",
+    "ar": "Arabic",
+}
 
 VALID_VOICE_ORIGINS: Tuple[str, ...] = (
     "designed_voxcpm2",
@@ -177,7 +196,87 @@ MINIMAX_H3_CLIP_TIERS: Tuple[Tuple[float, int], ...] = (
     (10.0, 243),
     (15.0, 362),
 )
+MINIMAX_H3_CONTINUATION_CLIP_TIERS: Tuple[Tuple[float, int], ...] = (
+    (4.25, 102),
+    (6.375, 153),
+    (8.5, 204),
+    (10.625, 255),
+    (12.75, 306),
+)
+MINIMAX_H3_ALL_CLIP_TIERS: Tuple[Dict[str, Any], ...] = (
+    {
+        "mode": "standalone",
+        "duration_sec": 5.0,
+        "num_frames": 124,
+        "max_audio_sec": 4.85,
+        "label": "5s (124f)",
+        "aliases_sec": (5.0,),
+    },
+    {
+        "mode": "standalone",
+        "duration_sec": 10.0,
+        "num_frames": 243,
+        "max_audio_sec": 9.85,
+        "label": "10s (243f)",
+        "aliases_sec": (10.0,),
+    },
+    {
+        "mode": "standalone",
+        "duration_sec": 15.0,
+        "num_frames": 362,
+        "max_audio_sec": 14.85,
+        "label": "15s (362f)",
+        "aliases_sec": (15.0,),
+    },
+    {
+        "mode": "continuation",
+        "duration_sec": 4.25,
+        "num_frames": 102,
+        "max_audio_sec": 4.10,
+        "label": "4.25s (102f)",
+        "aliases_sec": (4.25,),
+    },
+    {
+        "mode": "continuation",
+        "duration_sec": 6.375,
+        "num_frames": 153,
+        "max_audio_sec": 6.225,
+        "label": "6.38s (153f)",
+        "aliases_sec": (6.375, 6.38),
+    },
+    {
+        "mode": "continuation",
+        "duration_sec": 8.5,
+        "num_frames": 204,
+        "max_audio_sec": 8.35,
+        "label": "8.50s (204f)",
+        "aliases_sec": (8.5,),
+    },
+    {
+        "mode": "continuation",
+        "duration_sec": 10.625,
+        "num_frames": 255,
+        "max_audio_sec": 10.475,
+        "label": "10.63s (255f)",
+        "aliases_sec": (10.625, 10.63),
+    },
+    {
+        "mode": "continuation",
+        "duration_sec": 12.75,
+        "num_frames": 306,
+        "max_audio_sec": 12.60,
+        "label": "12.75s (306f)",
+        "aliases_sec": (12.75,),
+    },
+)
 MINIMAX_H3_DIALOGUE_SAFETY_MARGIN_SEC: float = 0.15
+
+TRANSCRIPT_SANITY_MIN_DURATION_SEC: float = 6.0
+TRANSCRIPT_LATIN_MIN_WPS: float = 0.75
+TRANSCRIPT_LATIN_MAX_WPS: float = 5.5
+TRANSCRIPT_CJK_MIN_CPS: float = 1.2
+TRANSCRIPT_CJK_MAX_CPS: float = 11.0
+LEGACY_MINIMAX_H3_MAX_VOICE_REF_SEC: float = 15.0
 
 LIVE_VOICE_SESSION_STATES: Tuple[str, ...] = (
     "booting",
@@ -187,6 +286,7 @@ LIVE_VOICE_SESSION_STATES: Tuple[str, ...] = (
     "ready",
     "synthesizing",
     "cleaning_audio",
+    "transcribing",
     "training_lora",
     "shutting_down",
 )
@@ -267,6 +367,7 @@ _COMPOUND_JOB_ALIASES: Dict[str, Tuple[str, str, str]] = {
     "qwen3_voice_clone": ("voice_synthesize", "qwen3_tts", "voice_clone"),
     "audio_cleanup": ("voice_cleanup", "audio_hygiene", "audio_cleanup"),
     "voxcpm2_lora_train": ("voice_lora_train", "voxcpm2", "lora_train"),
+    "whisper_transcribe": ("voice_transcribe", "whisper_asr", "transcribe"),
 }
 
 
@@ -419,6 +520,16 @@ def validate_voice_media_proxy_path(object_path: str) -> str:
     if len(p) <= len(matched_prefix):
         raise FilmsValidationError("INVALID_MEDIA_PATH", f"Incomplete media object path: '{p}'.", status_code=400)
     return p
+
+
+def build_voice_studio_media_url(gcs_object_path: str, *, download: bool = False) -> str:
+    """
+    Pure URL helper matching `platodoom/films.py` `/api/voice-studio/media` endpoint
+    for previewing or downloading strictly scoped `voice_studio/` and `refs/voices/` media.
+    """
+    valid = validate_voice_media_proxy_path(gcs_object_path)
+    base = f"/api/voice-studio/media?path={urllib.parse.quote(valid, safe='')}"
+    return f"{base}&download=1" if download else base
 
 
 # ===========================================================================
@@ -717,6 +828,205 @@ def sanitize_voxcpm_control(control: Optional[str]) -> str:
     return re.sub(r"\s+", " ", stripped).strip()
 
 
+def normalize_voxcpm_text_whitespace(text: str) -> str:
+    """
+    BUG-04: Deterministically collapses embedded CR/LF newlines, tabs, and runs of
+    Unicode whitespace to single ASCII spaces so single-take `VoxCPM.generate` and
+    multi-take/chunk `generate_with_prompt_cache` are bit-consistent.
+    """
+    return re.sub(r"\s+", " ", str(text or "")).strip()
+
+
+def _is_cjk_no_space_boundary_char(ch: str) -> bool:
+    if not ch:
+        return False
+    cp = ord(ch)
+    return (
+        (0x3000 <= cp <= 0x30FF)
+        or (0x3400 <= cp <= 0x4DBF)
+        or (0x4E00 <= cp <= 0x9FFF)
+        or (0xF900 <= cp <= 0xFAFF)
+        or (0xFF00 <= cp <= 0xFFEF)
+        or (0x20000 <= cp <= 0x2EBEF)
+    )
+
+
+def _is_cjk_or_hangul_char(ch: str) -> bool:
+    if not ch:
+        return False
+    cp = ord(ch)
+    return (
+        (0x3040 <= cp <= 0x309F)
+        or (0x30A0 <= cp <= 0x30FF)
+        or (0x31F0 <= cp <= 0x31FF)
+        or (0x3400 <= cp <= 0x4DBF)
+        or (0x4E00 <= cp <= 0x9FFF)
+        or (0xF900 <= cp <= 0xFAFF)
+        or (0x20000 <= cp <= 0x2EBEF)
+        or (0xAC00 <= cp <= 0xD7AF)
+        or (0x1100 <= cp <= 0x11FF)
+        or (0x3130 <= cp <= 0x318F)
+    )
+
+
+def format_voxcpm_wire_prompt_text(prompt_text: Optional[str]) -> Optional[str]:
+    """
+    BUG-01 + BUG-04: Normalizes whitespace on `prompt_text` and ensures non-CJK
+    prompts end with a single ASCII space `' '` on the wire so upstream
+    `OpenBMB/VoxCPM` (`prompt_text + target_text`) never fuses boundary words
+    (e.g., `democratsStarling`), while persisted metadata keeps trimmed `prompt_text`.
+    """
+    if prompt_text is None:
+        return None
+    clean = normalize_voxcpm_text_whitespace(str(prompt_text))
+    if not clean:
+        return None
+    if _is_cjk_no_space_boundary_char(clean[-1]):
+        return clean
+    return clean + " "
+
+
+def evaluate_transcript_duration_sanity(
+    transcript: str,
+    reference_duration_sec: Optional[float],
+) -> Dict[str, Any]:
+    """
+    Pure deterministic Transcript-vs-Duration Sanity Guard (FS-043 §2.2 #3, EC-01, EC-02).
+    Enforced on `VoxCPM2 Ultimate` (`ultimate_clone`) and `Qwen3-TTS Base` ICL
+    (`x_vector_only_mode=False`) whenever `reference_duration_sec >= 6.0s`:
+      - Latin / space-delimited alphabetic scripts (`>= 50%` Latin letters):
+        `words_per_sec` must lie in `[0.75, 5.5]`.
+      - CJK / non-space-delimited scripts:
+        `chars_per_sec` must lie in `[1.2, 11.0]`.
+    """
+    raw = str(transcript or "")
+    stripped = _BRACKET_TOKEN_RE.sub(" ", raw)
+    stripped = _PHONEME_OVERRIDE_RE.sub(" ", stripped)
+    plain = re.sub(r"\s+", " ", stripped).strip()
+
+    total_letters = 0
+    latin_letters = 0
+    cjk_chars = 0
+    for ch in plain:
+        if ch.isalpha():
+            total_letters += 1
+            if "LATIN" in unicodedata.name(ch, ""):
+                latin_letters += 1
+            if _is_cjk_or_hangul_char(ch):
+                cjk_chars += 1
+
+    if total_letters > 0 and (latin_letters / float(total_letters)) >= 0.50:
+        script_class = "latin"
+        unit = "words_per_sec"
+        count = len(re.findall(r"[^\W_]+(?:['’\-][^\W_]+)*", plain, flags=re.UNICODE))
+        min_rate = TRANSCRIPT_LATIN_MIN_WPS
+        max_rate = TRANSCRIPT_LATIN_MAX_WPS
+    elif cjk_chars > 0 and (cjk_chars / float(max(1, total_letters))) >= 0.50:
+        script_class = "cjk"
+        unit = "chars_per_sec"
+        count = sum(1 for ch in plain if ch.isalnum())
+        min_rate = TRANSCRIPT_CJK_MIN_CPS
+        max_rate = TRANSCRIPT_CJK_MAX_CPS
+    elif len(plain.split()) <= 2 and total_letters >= 10:
+        script_class = "non_space_other"
+        unit = "chars_per_sec"
+        count = sum(1 for ch in plain if ch.isalnum())
+        min_rate = TRANSCRIPT_CJK_MIN_CPS
+        max_rate = TRANSCRIPT_CJK_MAX_CPS
+    else:
+        script_class = "alphabetic_other"
+        unit = "words_per_sec"
+        count = len(re.findall(r"[^\W_]+(?:['’\-][^\W_]+)*", plain, flags=re.UNICODE))
+        min_rate = TRANSCRIPT_LATIN_MIN_WPS
+        max_rate = TRANSCRIPT_LATIN_MAX_WPS
+
+    dur: Optional[float] = None
+    if (
+        reference_duration_sec is not None
+        and not isinstance(reference_duration_sec, bool)
+        and isinstance(reference_duration_sec, (int, float))
+        and math.isfinite(float(reference_duration_sec))
+        and float(reference_duration_sec) > 0.0
+    ):
+        dur = float(reference_duration_sec)
+
+    if dur is None or dur < TRANSCRIPT_SANITY_MIN_DURATION_SEC:
+        return {
+            "ok": True,
+            "enforced": False,
+            "code": None,
+            "direction": None,
+            "reference_duration_sec": round(dur, 4) if dur is not None else None,
+            "script_class": script_class,
+            "unit": unit,
+            "count": int(count),
+            "rate": round(float(count) / dur, 4) if (dur is not None and dur > 0.0) else None,
+            "min_rate": min_rate,
+            "max_rate": max_rate,
+            "message": None,
+        }
+
+    rate = float(count) / dur
+    eps = 1e-9
+    if (rate + eps) >= min_rate and (rate - eps) <= max_rate:
+        return {
+            "ok": True,
+            "enforced": True,
+            "code": None,
+            "direction": None,
+            "reference_duration_sec": round(dur, 4),
+            "script_class": script_class,
+            "unit": unit,
+            "count": int(count),
+            "rate": round(rate, 4),
+            "min_rate": min_rate,
+            "max_rate": max_rate,
+            "message": None,
+        }
+
+    direction = "too_short" if rate < min_rate else "too_long"
+    unit_label = "words/sec" if unit == "words_per_sec" else "chars/sec"
+    count_label = "words" if unit == "words_per_sec" else "chars"
+    qual = "too short for" if direction == "too_short" else "too long/dense for"
+    message = (
+        f"Reference transcript ({count} {count_label}) is {qual} the {dur:.2f}s reference audio "
+        f"(computed rate {rate:.2f} {unit_label}; expected [{min_rate:.2f}, {max_rate:.2f}] {unit_label}). "
+        "A mismatched or partial reference transcript causes garbled or cut-off cloning. "
+        "Remedies: (a) switch to VoxCPM2 Controllable (no reference transcript required), or "
+        "(b) run Auto-Transcribe / provide the complete verbatim transcript of the entire reference clip (0.0s to end)."
+    )
+    return {
+        "ok": False,
+        "enforced": True,
+        "code": "TRANSCRIPT_DURATION_MISMATCH",
+        "direction": direction,
+        "reference_duration_sec": round(dur, 4),
+        "script_class": script_class,
+        "unit": unit,
+        "count": int(count),
+        "rate": round(rate, 4),
+        "min_rate": min_rate,
+        "max_rate": max_rate,
+        "message": message,
+    }
+
+
+def validate_transcript_duration_sanity(
+    transcript: str,
+    reference_duration_sec: Optional[float],
+) -> Dict[str, Any]:
+    """Fail-fast wrapper raising `HTTP 400` `TRANSCRIPT_DURATION_MISMATCH` on speaking-rate violations."""
+    res = evaluate_transcript_duration_sanity(transcript, reference_duration_sec)
+    if not res["ok"]:
+        raise FilmsValidationError(
+            "TRANSCRIPT_DURATION_MISMATCH",
+            str(res["message"]),
+            status_code=400,
+            details=res,
+        )
+    return res
+
+
 def format_voxcpm_wire_text(
     mode: str,
     target_text: str,
@@ -741,7 +1051,7 @@ def format_voxcpm_wire_text(
             "VoxCPM2 target text must be a non-empty string.",
             status_code=400,
         )
-    clean_text = target_text.strip()
+    clean_text = normalize_voxcpm_text_whitespace(target_text)
 
     if norm_mode == "ultimate_clone":
         if control is not None and str(control).strip():
@@ -976,7 +1286,7 @@ def validate_voxcpm2_request(payload: Mapping[str, Any]) -> Dict[str, Any]:
     raw_text = payload.get("text") if payload.get("text") is not None else payload.get("target_text")
     if not isinstance(raw_text, str) or not raw_text.strip():
         raise FilmsValidationError("MISSING_TEXT", "VoxCPM2 synthesis requires non-empty 'text'.", status_code=400)
-    target_text = raw_text.strip()
+    target_text = normalize_voxcpm_text_whitespace(raw_text)
 
     raw_control = payload.get("control")
     if raw_control is not None and not isinstance(raw_control, str):
@@ -990,7 +1300,12 @@ def validate_voxcpm2_request(payload: Mapping[str, Any]) -> Dict[str, Any]:
     prompt_wav = str(raw_prompt_wav).strip() if raw_prompt_wav is not None and str(raw_prompt_wav).strip() else None
 
     raw_prompt_text = payload.get("prompt_text")
-    prompt_text = str(raw_prompt_text).strip() if raw_prompt_text is not None and str(raw_prompt_text).strip() else None
+    prompt_text = (
+        normalize_voxcpm_text_whitespace(str(raw_prompt_text))
+        if raw_prompt_text is not None and str(raw_prompt_text).strip()
+        else None
+    )
+    wire_prompt_text = format_voxcpm_wire_prompt_text(prompt_text)
 
     # Universal EC-05 mutual-exclusion guard: NEVER combine (control) with prompt_wav_path or prompt_text
     if has_raw_control and (prompt_wav is not None or prompt_text is not None):
@@ -1125,6 +1440,25 @@ def validate_voxcpm2_request(payload: Mapping[str, Any]) -> Dict[str, Any]:
     max_len = int(raw_max_len)
 
     # StaticKVCache context-window guard (`estimated_prefix_tokens + max_len < 8192`)
+    # BUG-03: Ultimate cloning encodes BOTH ref_audio_feat and prompt_audio_feat -> 2 * audio_patches
+    audio_dur = 0.0
+    for d_key in ("prompt_duration_sec", "reference_duration_sec"):
+        dv = payload.get(d_key)
+        if not isinstance(dv, bool) and isinstance(dv, (int, float)) and math.isfinite(float(dv)) and float(dv) > 0:
+            audio_dur = max(audio_dur, float(dv))
+
+    # FS-043 EC-01/EC-02: Enforce transcript-vs-duration sanity guard for Ultimate Cloning (>= 6.0s)
+    if mode == "ultimate_clone" and prompt_text is not None and audio_dur >= TRANSCRIPT_SANITY_MIN_DURATION_SEC:
+        validate_transcript_duration_sanity(prompt_text, audio_dur)
+
+    base_audio_patches = int(math.ceil(audio_dur * VOXCPM2_LM_PATCH_HZ)) if audio_dur > 0 else 0
+    if mode == "ultimate_clone":
+        effective_audio_patches = 2 * base_audio_patches
+    elif mode == "controllable_clone":
+        effective_audio_patches = base_audio_patches
+    else:
+        effective_audio_patches = 0
+
     raw_prefix_toks = payload.get("estimated_prefix_tokens")
     if raw_prefix_toks is not None:
         if isinstance(raw_prefix_toks, bool) or not isinstance(raw_prefix_toks, int) or raw_prefix_toks < 0:
@@ -1135,14 +1469,8 @@ def validate_voxcpm2_request(payload: Mapping[str, Any]) -> Dict[str, Any]:
             )
         estimated_prefix_tokens = int(raw_prefix_toks)
     else:
-        audio_dur = 0.0
-        for d_key in ("prompt_duration_sec", "reference_duration_sec"):
-            dv = payload.get(d_key)
-            if not isinstance(dv, bool) and isinstance(dv, (int, float)) and float(dv) > 0:
-                audio_dur = max(audio_dur, float(dv))
-        audio_patches = int(math.ceil(audio_dur * VOXCPM2_LM_PATCH_HZ)) if audio_dur > 0 else 0
-        text_chars = len(prompt_text or "") + len(wire_text)
-        estimated_prefix_tokens = audio_patches + max(1, int(math.ceil(text_chars / 2.0)))
+        text_chars = len(wire_prompt_text or "") + len(wire_text)
+        estimated_prefix_tokens = effective_audio_patches + max(1, int(math.ceil(text_chars / 2.0)))
 
     if estimated_prefix_tokens + max_len >= VOXCPM2_MAX_CONTEXT_TOKENS:
         raise FilmsValidationError(
@@ -1243,6 +1571,9 @@ def validate_voxcpm2_request(payload: Mapping[str, Any]) -> Dict[str, Any]:
         "reference_wav_path": ref_wav,
         "prompt_wav_path": prompt_wav,
         "prompt_text": prompt_text,
+        "wire_prompt_text": wire_prompt_text,
+        "reference_duration_sec": audio_dur if audio_dur > 0 else None,
+        "audio_patches": effective_audio_patches,
         "lora_gcs_prefix": lora_gcs_prefix,
         "load_denoiser": False,
         "denoise": False,
@@ -2123,8 +2454,26 @@ def validate_qwen3_base_clone_request(payload: Mapping[str, Any]) -> Dict[str, A
     if not isinstance(raw_xvec, bool):
         raise FilmsValidationError("INVALID_PAYLOAD", "x_vector_only_mode must be a boolean.", status_code=400)
 
+    # BUG-02: Qwen3-TTS Base cloning MUST use non_streaming_mode=True
+    raw_non_streaming = payload.get("non_streaming_mode", True)
+    if raw_non_streaming is not True:
+        raise FilmsValidationError(
+            "QWEN_STREAMING_MODE_UNSUPPORTED",
+            (
+                "Qwen3-TTS Base cloning requires non_streaming_mode=True (upstream default streaming mode "
+                "overlays and exhausts short target_text + eos tokens inside long reference audio frames — BUG-02)."
+            ),
+            status_code=400,
+        )
+
     raw_ref_text = payload.get("ref_text") if payload.get("ref_text") is not None else payload.get("prompt_text")
     ref_text = str(raw_ref_text).strip() if raw_ref_text is not None and str(raw_ref_text).strip() else None
+
+    audio_dur = 0.0
+    for d_key in ("reference_duration_sec", "prompt_duration_sec"):
+        dv = payload.get(d_key)
+        if not isinstance(dv, bool) and isinstance(dv, (int, float)) and math.isfinite(float(dv)) and float(dv) > 0:
+            audio_dur = max(audio_dur, float(dv))
 
     warnings: List[str] = []
     if not raw_xvec:
@@ -2134,6 +2483,8 @@ def validate_qwen3_base_clone_request(payload: Mapping[str, Any]) -> Dict[str, A
                 "Qwen3-TTS Base ICL mode (x_vector_only_mode=False) requires non-empty verbatim 'ref_text'.",
                 status_code=400,
             )
+        if audio_dur >= TRANSCRIPT_SANITY_MIN_DURATION_SEC:
+            validate_transcript_duration_sanity(ref_text, audio_dur)
     else:
         warnings.append(
             "x_vector_only_mode=True skips ICL transcript conditioning and produces noticeably reduced speaker likeness."
@@ -2234,7 +2585,9 @@ def validate_qwen3_base_clone_request(payload: Mapping[str, Any]) -> Dict[str, A
         "languages": languages,
         "x_vector_only_mode": bool(raw_xvec),
         "icl_mode": not bool(raw_xvec),
+        "non_streaming_mode": True,
         "ref_text": ref_text,
+        "reference_duration_sec": audio_dur if audio_dur > 0 else None,
         "ref_audio_gcs_path": ref_audio_path,
         "ref_audio_data_uri": ref_audio_data_uri,
         "voice_clone_prompt_gcs_path": prompt_gcs_path,
@@ -2344,6 +2697,91 @@ def validate_voice_cleanup_request(payload: Mapping[str, Any]) -> Dict[str, Any]
     }
 
 
+def validate_voice_transcribe_request(payload: Mapping[str, Any]) -> Dict[str, Any]:
+    """
+    Pure side-effect-free validator for FS-043 §2.2 #2 `voice_transcribe` jobs
+    (native `transformers==4.57.3` `openai/whisper-small` ASR).
+    """
+    if not isinstance(payload, Mapping):
+        raise FilmsValidationError("INVALID_PAYLOAD", "Transcribe payload must be a JSON object.", status_code=400)
+
+    voice_id: Optional[str] = None
+    if payload.get("voice_id") is not None and str(payload.get("voice_id")).strip():
+        voice_id = validate_voice_id(str(payload["voice_id"]))
+
+    raw_src = payload.get("source_gcs_path") or payload.get("audio_gcs_path") or payload.get("ref_audio_gcs_path")
+    if raw_src is not None and str(raw_src).strip():
+        src_path = validate_voice_media_proxy_path(str(raw_src))
+    elif voice_id is not None:
+        src_path = build_structured_voice_paths(voice_id)["master_ref"]
+    else:
+        raise FilmsValidationError(
+            "MISSING_TRANSCRIBE_SOURCE",
+            "voice_transcribe requires either 'voice_id' or a valid 'source_gcs_path' under 'voice_studio/' or 'refs/voices/'.",
+            status_code=400,
+        )
+
+    raw_apply = payload.get("apply_to_voice_meta", False)
+    if not isinstance(raw_apply, bool):
+        raise FilmsValidationError("INVALID_PAYLOAD", "apply_to_voice_meta must be a boolean.", status_code=400)
+    if raw_apply and voice_id is None:
+        raise FilmsValidationError(
+            "MISSING_VOICE_ID_FOR_META_UPDATE",
+            "apply_to_voice_meta=True requires 'voice_id' so refs/voices/<voice_id>/voice_meta.json can be updated atomically.",
+            status_code=400,
+        )
+
+    raw_lang = payload.get("language")
+    eff_lang: Optional[str] = None
+    if raw_lang is not None:
+        if not isinstance(raw_lang, str):
+            raise FilmsValidationError("INVALID_LANGUAGE", f"language must be a string or null (got {raw_lang!r}).", status_code=400)
+        clean_l = raw_lang.strip()
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in clean_l):
+            raise FilmsValidationError("INVALID_LANGUAGE", "language contains invalid control characters.", status_code=400)
+        low_l = clean_l.lower()
+        if low_l in ("", "auto"):
+            eff_lang = None
+        elif low_l in _QWEN_LANG_BY_LOWER:
+            eff_lang = _QWEN_LANG_BY_LOWER[low_l]
+        elif low_l in _WHISPER_LANG_CODE_TO_CANONICAL:
+            eff_lang = _WHISPER_LANG_CODE_TO_CANONICAL[low_l]
+        else:
+            raise FilmsValidationError(
+                "INVALID_LANGUAGE",
+                f"Unsupported transcription language hint '{raw_lang}'. Expected null/'Auto', a canonical language name, or ISO-639-1 code.",
+                status_code=400,
+            )
+
+    return {
+        "asr_model_id": WHISPER_ASR_MODEL_ID,
+        "voice_id": voice_id,
+        "source_gcs_path": src_path,
+        "apply_to_voice_meta": bool(raw_apply),
+        "language": eff_lang,
+        "warnings": [],
+    }
+
+
+def _find_clip_tier_entry(
+    *,
+    duration_sec: Optional[float] = None,
+    num_frames: Optional[int] = None,
+) -> Optional[Dict[str, Any]]:
+    if num_frames is not None:
+        for entry in MINIMAX_H3_ALL_CLIP_TIERS:
+            if int(entry["num_frames"]) == int(num_frames):
+                return entry
+        return None
+    if duration_sec is not None:
+        for entry in MINIMAX_H3_ALL_CLIP_TIERS:
+            for alias in entry["aliases_sec"]:
+                if abs(float(duration_sec) - float(alias)) <= 1e-6:
+                    return entry
+        return None
+    return None
+
+
 def _resolve_optional_clip_tier(
     *,
     target_clip_duration_sec: Any = None,
@@ -2352,53 +2790,62 @@ def _resolve_optional_clip_tier(
     if target_clip_duration_sec is None and target_num_frames is None:
         return None, None
 
-    tier_by_sec = {sec: frames for sec, frames in MINIMAX_H3_CLIP_TIERS}
-    tier_by_frames = {frames: sec for sec, frames in MINIMAX_H3_CLIP_TIERS}
-
-    resolved_sec: Optional[float] = None
-    resolved_frames: Optional[int] = None
+    resolved_entry_sec: Optional[Dict[str, Any]] = None
+    resolved_entry_frames: Optional[Dict[str, Any]] = None
 
     if target_clip_duration_sec is not None:
-        if isinstance(target_clip_duration_sec, bool) or not isinstance(target_clip_duration_sec, (int, float)):
+        if (
+            isinstance(target_clip_duration_sec, bool)
+            or not isinstance(target_clip_duration_sec, (int, float))
+            or not math.isfinite(float(target_clip_duration_sec))
+        ):
             raise FilmsValidationError(
                 "INVALID_CLIP_DURATION",
-                f"target_clip_duration_sec must be one of (5.0, 10.0, 15.0) (got {target_clip_duration_sec!r}).",
+                f"target_clip_duration_sec must be a valid MiniMax-H3 standalone or continuation tier (got {target_clip_duration_sec!r}).",
                 status_code=400,
             )
         cand_sec = float(target_clip_duration_sec)
-        if cand_sec not in tier_by_sec:
+        resolved_entry_sec = _find_clip_tier_entry(duration_sec=cand_sec)
+        if resolved_entry_sec is None:
+            valid_labels = ", ".join(str(e["label"]) for e in MINIMAX_H3_ALL_CLIP_TIERS)
             raise FilmsValidationError(
                 "INVALID_CLIP_DURATION",
-                f"Unsupported MiniMax-H3 clip duration {cand_sec}s. Expected 5.0s (124f), 10.0s (243f), or 15.0s (362f).",
+                f"Unsupported MiniMax-H3 clip duration {cand_sec}s. Expected one of: {valid_labels}.",
                 status_code=400,
             )
-        resolved_sec = cand_sec
-        resolved_frames = tier_by_sec[cand_sec]
 
     if target_num_frames is not None:
         if isinstance(target_num_frames, bool) or not isinstance(target_num_frames, int):
+            valid_frames = tuple(int(e["num_frames"]) for e in MINIMAX_H3_ALL_CLIP_TIERS)
             raise FilmsValidationError(
                 "INVALID_CLIP_DURATION",
-                f"target_num_frames must be one of {CANONICAL_CLIP_NUM_FRAMES} (got {target_num_frames!r}).",
+                f"target_num_frames must be one of {valid_frames} (got {target_num_frames!r}).",
                 status_code=400,
             )
-        if target_num_frames not in tier_by_frames:
+        resolved_entry_frames = _find_clip_tier_entry(num_frames=int(target_num_frames))
+        if resolved_entry_frames is None:
+            valid_frames = tuple(int(e["num_frames"]) for e in MINIMAX_H3_ALL_CLIP_TIERS)
             raise FilmsValidationError(
                 "INVALID_CLIP_DURATION",
-                f"Unsupported MiniMax-H3 target_num_frames {target_num_frames}. Expected one of {CANONICAL_CLIP_NUM_FRAMES}.",
+                f"Unsupported MiniMax-H3 target_num_frames {target_num_frames}. Expected one of {valid_frames}.",
                 status_code=400,
             )
-        sec_from_f = tier_by_frames[target_num_frames]
-        if resolved_sec is not None and resolved_sec != sec_from_f:
-            raise FilmsValidationError(
-                "INVALID_CLIP_DURATION",
-                f"Conflicting clip tier: target_clip_duration_sec={resolved_sec}s does not match target_num_frames={target_num_frames} ({sec_from_f}s).",
-                status_code=400,
-            )
-        resolved_sec = sec_from_f
-        resolved_frames = int(target_num_frames)
 
-    return resolved_sec, resolved_frames
+    if resolved_entry_sec is not None and resolved_entry_frames is not None:
+        if int(resolved_entry_sec["num_frames"]) != int(resolved_entry_frames["num_frames"]):
+            raise FilmsValidationError(
+                "INVALID_CLIP_DURATION",
+                (
+                    f"Conflicting clip tier: target_clip_duration_sec={resolved_entry_sec['duration_sec']}s "
+                    f"({resolved_entry_sec['num_frames']}f) does not match target_num_frames={target_num_frames} "
+                    f"({resolved_entry_frames['duration_sec']}s)."
+                ),
+                status_code=400,
+            )
+
+    chosen = resolved_entry_frames or resolved_entry_sec
+    assert chosen is not None
+    return float(chosen["duration_sec"]), int(chosen["num_frames"])
 
 
 def validate_voice_studio_job_request(payload: Mapping[str, Any]) -> Dict[str, Any]:
@@ -2500,6 +2947,21 @@ def validate_voice_studio_job_request(payload: Mapping[str, Any]) -> Dict[str, A
                     status_code=400,
                 )
             synthesis_mode = "audio_cleanup"
+        elif job_type == "voice_transcribe":
+            engine = raw_eng or "whisper_asr"
+            if engine != "whisper_asr":
+                raise FilmsValidationError(
+                    "INVALID_ENGINE",
+                    f"voice_transcribe requires engine='whisper_asr' (got '{engine}').",
+                    status_code=400,
+                )
+            if raw_mode and raw_mode != "transcribe":
+                raise FilmsValidationError(
+                    "INVALID_JOB_TYPE",
+                    f"voice_transcribe requires synthesis_mode='transcribe' (got '{raw_mode}').",
+                    status_code=400,
+                )
+            synthesis_mode = "transcribe"
         else:  # voice_lora_train
             engine = raw_eng or "voxcpm2"
             if engine != "voxcpm2":
@@ -2555,6 +3017,8 @@ def validate_voice_studio_job_request(payload: Mapping[str, Any]) -> Dict[str, A
         params = validate_qwen3_base_clone_request(merged)
     elif job_type == "voice_cleanup":
         params = validate_voice_cleanup_request(merged)
+    elif job_type == "voice_transcribe":
+        params = validate_voice_transcribe_request(merged)
     else:  # voice_lora_train
         ds = validate_voxcpm2_lora_dataset(
             merged.get("train_rows") or [],
@@ -2965,18 +3429,18 @@ def measure_wav_duration_exact(
     )
 
 
-def validate_dialogue_clip_duration(
+def evaluate_clip_duration_compatibility(
     audio_duration_sec: float,
     *,
     target_clip_duration_sec: Optional[float] = None,
     target_num_frames: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
-    Downstream MiniMax-H3 Clip-Duration Compatibility Gate (§5.3, EC-14):
-      - Canonical tiers: `5.0s` (`124f`), `10.0s` (`243f`), `15.0s` (`362f`) @ `24 fps`.
-      - Enforces `audio_duration_sec <= target_clip_duration_sec - 0.15s` at full precision.
-      - Fails fast with `DIALOGUE_EXCEEDS_CLIP_DURATION` recommending the next valid clip tier
-        (or tighter wording above `14.85s`) — NEVER silently truncating spoken dialogue.
+    Non-destructive standalone Voice Studio clip-fit evaluator (FS-043 §2.1 #2, EC-04).
+    Supports BOTH standalone tiers (`5s/124f`, `10s/243f`, `15s/362f`) AND FS-042 `51m`
+    continuation tiers (`4.25s/102f`, `6.375s[6.38s]/153f`, `8.5s/204f`,
+    `10.625s[10.63s]/255f`, `12.75s/306f`). Never throws on duration overflow so
+    generated WAV audio is always preserved.
     """
     if (
         isinstance(audio_duration_sec, bool)
@@ -2991,27 +3455,150 @@ def validate_dialogue_clip_duration(
         )
 
     dur = float(audio_duration_sec)
-    if target_clip_duration_sec is None and target_num_frames is None:
-        target_clip_duration_sec = 5.0
-
     target_sec, target_frames = _resolve_optional_clip_tier(
         target_clip_duration_sec=target_clip_duration_sec,
         target_num_frames=target_num_frames,
     )
-    assert target_sec is not None and target_frames is not None
+    if target_sec is None or target_frames is None:
+        return {
+            "ok": True,
+            "gated": False,
+            "fits": True,
+            "audio_duration_sec": dur,
+            "target_clip_duration_sec": None,
+            "target_num_frames": None,
+            "target_tier_mode": None,
+            "target_tier_label": None,
+            "max_allowed_sec": None,
+            "safety_margin_sec": MINIMAX_H3_DIALOGUE_SAFETY_MARGIN_SEC,
+            "excess_sec": 0.0,
+            "headroom_sec": None,
+            "recommended_clip_duration_sec": None,
+            "recommended_num_frames": None,
+            "recommended_tier_label": None,
+            "warning_code": None,
+            "message": None,
+        }
+
+    tier_entry = _find_clip_tier_entry(num_frames=target_frames)
+    assert tier_entry is not None
+    tier_mode = str(tier_entry["mode"])
+    tier_label = str(tier_entry["label"])
     max_allowed = round(target_sec - MINIMAX_H3_DIALOGUE_SAFETY_MARGIN_SEC, 6)
 
-    if dur > max_allowed:
-        rec_sec: Optional[float] = None
-        rec_frames: Optional[int] = None
-        for tier_sec, tier_frames in MINIMAX_H3_CLIP_TIERS:
-            if tier_sec > target_sec and dur <= round(tier_sec - MINIMAX_H3_DIALOGUE_SAFETY_MARGIN_SEC, 6):
-                rec_sec = tier_sec
-                rec_frames = tier_frames
+    if dur <= max_allowed:
+        return {
+            "ok": True,
+            "gated": True,
+            "fits": True,
+            "audio_duration_sec": dur,
+            "target_clip_duration_sec": target_sec,
+            "target_num_frames": target_frames,
+            "target_tier_mode": tier_mode,
+            "target_tier_label": tier_label,
+            "max_allowed_sec": max_allowed,
+            "safety_margin_sec": MINIMAX_H3_DIALOGUE_SAFETY_MARGIN_SEC,
+            "excess_sec": 0.0,
+            "headroom_sec": round(max_allowed - dur, 6),
+            "recommended_clip_duration_sec": None,
+            "recommended_num_frames": None,
+            "recommended_tier_label": None,
+            "warning_code": None,
+            "message": None,
+        }
+
+    rec_entry: Optional[Dict[str, Any]] = None
+    same_family = sorted(
+        (e for e in MINIMAX_H3_ALL_CLIP_TIERS if e["mode"] == tier_mode),
+        key=lambda e: float(e["duration_sec"]),
+    )
+    for cand in same_family:
+        if float(cand["duration_sec"]) > target_sec and dur <= round(
+            float(cand["duration_sec"]) - MINIMAX_H3_DIALOGUE_SAFETY_MARGIN_SEC, 6
+        ):
+            rec_entry = cand
+            break
+    if rec_entry is None and tier_mode == "continuation":
+        standalone_sorted = sorted(
+            (e for e in MINIMAX_H3_ALL_CLIP_TIERS if e["mode"] == "standalone"),
+            key=lambda e: float(e["duration_sec"]),
+        )
+        for cand in standalone_sorted:
+            if dur <= round(float(cand["duration_sec"]) - MINIMAX_H3_DIALOGUE_SAFETY_MARGIN_SEC, 6):
+                rec_entry = cand
                 break
+
+    excess = round(dur - max_allowed, 6)
+    if rec_entry is not None:
+        rec_sec: Optional[float] = float(rec_entry["duration_sec"])
+        rec_frames: Optional[int] = int(rec_entry["num_frames"])
+        rec_label = str(rec_entry["label"])
+        rec_hint = f"Select {rec_label} or shorten the dialogue line."
+    else:
+        rec_sec = None
+        rec_frames = None
+        rec_label = "Split across chained clips"
+        rec_hint = "Audio exceeds the 15s (362f) standalone ceiling (14.85s); split across chained clips or tighten wording."
+
+    msg = (
+        f"Synthesized dialogue ({dur:.3f}s) exceeds target {tier_label} window "
+        f"(ceiling {max_allowed:.3f}s with 0.15s safety margin; +{excess:.3f}s over). "
+        f"Audio was preserved. {rec_hint}"
+    )
+    return {
+        "ok": True,
+        "gated": True,
+        "fits": False,
+        "audio_duration_sec": dur,
+        "target_clip_duration_sec": target_sec,
+        "target_num_frames": target_frames,
+        "target_tier_mode": tier_mode,
+        "target_tier_label": tier_label,
+        "max_allowed_sec": max_allowed,
+        "safety_margin_sec": MINIMAX_H3_DIALOGUE_SAFETY_MARGIN_SEC,
+        "excess_sec": excess,
+        "headroom_sec": 0.0,
+        "recommended_clip_duration_sec": rec_sec,
+        "recommended_num_frames": rec_frames,
+        "recommended_tier_label": rec_label,
+        "warning_code": "DIALOGUE_EXCEEDS_TARGET_WINDOW",
+        "message": msg,
+    }
+
+
+def validate_dialogue_clip_duration(
+    audio_duration_sec: float,
+    *,
+    target_clip_duration_sec: Optional[float] = None,
+    target_num_frames: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Downstream MiniMax-H3 Clip-Duration Compatibility Gate (§5.3, EC-14):
+      - Canonical standalone tiers: `5.0s` (`124f`), `10.0s` (`243f`), `15.0s` (`362f`) @ `24 fps`,
+        plus FS-042 `51m` continuation tiers (`102f`, `153f`, `204f`, `255f`, `306f`).
+      - Enforces `audio_duration_sec <= target_clip_duration_sec - 0.15s` at full precision.
+      - Fails fast with `DIALOGUE_EXCEEDS_CLIP_DURATION` recommending the next valid clip tier
+        (or tighter wording above `14.85s`) — NEVER silently truncating spoken dialogue.
+    """
+    if target_clip_duration_sec is None and target_num_frames is None:
+        target_clip_duration_sec = 5.0
+
+    fit = evaluate_clip_duration_compatibility(
+        audio_duration_sec,
+        target_clip_duration_sec=target_clip_duration_sec,
+        target_num_frames=target_num_frames,
+    )
+    target_sec = float(fit["target_clip_duration_sec"])
+    target_frames = int(fit["target_num_frames"])
+    max_allowed = float(fit["max_allowed_sec"])
+    dur = float(fit["audio_duration_sec"])
+
+    if not fit["fits"]:
+        rec_sec = fit["recommended_clip_duration_sec"]
+        rec_frames = fit["recommended_num_frames"]
         if rec_sec is not None and rec_frames is not None:
             recommendation = (
-                f"Upsize target MiniMax-H3 clip to {rec_sec:.0f}s ({rec_frames} frames @ {CLIP_FPS} fps) "
+                f"Upsize target MiniMax-H3 clip to {fit['recommended_tier_label']} (@ {CLIP_FPS} fps) "
                 "or shorten the dialogue line."
             )
         else:
@@ -3019,12 +3606,11 @@ def validate_dialogue_clip_duration(
                 "Dialogue exceeds the maximum 15s (362f) MiniMax-H3 clip window (14.85s audio ceiling). "
                 "Split into two clips or tighten the wording."
             )
-
-        excess = round(dur - max_allowed, 6)
+        excess = float(fit["excess_sec"])
         raise FilmsValidationError(
             "DIALOGUE_EXCEEDS_CLIP_DURATION",
             (
-                f"Synthesized dialogue ({dur:.3f}s) exceeds the {target_sec:.0f}s ({target_frames}f) "
+                f"Synthesized dialogue ({dur:.3f}s) exceeds the {fit['target_tier_label']} "
                 f"MiniMax-H3 clip audio ceiling of {max_allowed:.2f}s (0.15s safety margin; +{excess:.3f}s over). "
                 f"{recommendation}"
             ),
@@ -3038,6 +3624,7 @@ def validate_dialogue_clip_duration(
                 "excess_sec": excess,
                 "recommended_clip_duration_sec": rec_sec,
                 "recommended_num_frames": rec_frames,
+                "recommended_tier_label": fit["recommended_tier_label"],
                 "recommendation": recommendation,
             },
         )
@@ -3049,8 +3636,296 @@ def validate_dialogue_clip_duration(
         "target_num_frames": target_frames,
         "max_allowed_sec": max_allowed,
         "safety_margin_sec": MINIMAX_H3_DIALOGUE_SAFETY_MARGIN_SEC,
-        "headroom_sec": round(max_allowed - dur, 6),
+        "headroom_sec": float(fit["headroom_sec"]),
         "clip_duration_sec_exact": clip_duration_for_frames(target_frames),
+    }
+
+
+def resolve_default_voice_for_character(
+    voices: Sequence[Mapping[str, Any]],
+    character_ref: str,
+) -> Dict[str, Any]:
+    """
+    FS-043 §3.1 deterministic resolver for a character's default Voice Studio voice.
+    Selects the most recently `updated_at` voice claiming `character_ref` and emits
+    a non-silent warning + `duplicate_voice_ids` list if multiple legacy bindings exist.
+    """
+    clean_ref = str(character_ref or "").strip()
+    if not _SAFE_PEOPLE_REF_RE.fullmatch(clean_ref) or ".." in clean_ref.split("/"):
+        raise FilmsValidationError(
+            "INVALID_CHARACTER_REF",
+            f"character_ref must match 'refs/people/<filename>' (got '{character_ref}').",
+            status_code=400,
+        )
+
+    matches: List[Mapping[str, Any]] = []
+    for item in voices:
+        if not isinstance(item, Mapping):
+            continue
+        if str(item.get("default_character_ref") or "").strip() == clean_ref:
+            matches.append(item)
+
+    matches.sort(
+        key=lambda v: (
+            _parse_utc_iso_epoch(v.get("updated_at")) or 0.0,
+            str(v.get("voice_id") or v.get("object_path") or ""),
+        ),
+        reverse=True,
+    )
+
+    winner = dict(matches[0]) if matches else None
+    winner_vid = str(winner.get("voice_id") or "").strip() or None if winner is not None else None
+    dup_vids = [
+        str(v.get("voice_id") or v.get("object_path") or "").strip()
+        for v in matches[1:]
+        if str(v.get("voice_id") or v.get("object_path") or "").strip()
+    ]
+    warning: Optional[str] = None
+    if dup_vids:
+        warning = (
+            f"Multiple voices ({len(matches)}) claim default_character_ref='{clean_ref}'; "
+            f"deterministically selected most recently updated voice '{winner_vid}' "
+            f"(older duplicates: {', '.join(dup_vids)})."
+        )
+
+    return {
+        "character_ref": clean_ref,
+        "voice": winner,
+        "voice_id": winner_vid,
+        "duplicate_voice_ids": dup_vids,
+        "warning": warning,
+    }
+
+
+def _trim_pcm16_wav_bytes_stdlib(
+    raw_wav: bytes,
+    *,
+    start_sec: float,
+    end_sec: float,
+    target_sample_rate: int,
+) -> bytes:
+    """Pure-stdlib PCM16 WAV excerpt slicer with 10 ms linear edge fades (fallback when ffmpeg is absent)."""
+    with tempfile.NamedTemporaryFile(prefix="platodoom_trim_in_", suffix=".wav", delete=False) as tf:
+        tf.write(raw_wav)
+        in_path = tf.name
+    try:
+        with wave.open(in_path, "rb") as wf:
+            ch = wf.getnchannels()
+            sw = wf.getsampwidth()
+            sr = wf.getframerate()
+            nframes = wf.getnframes()
+            if sw != 2:
+                raise FilmsError(
+                    "WAV_TRIM_FAILED",
+                    f"Pure-stdlib trim fallback requires 16-bit PCM WAV (got sampwidth={sw}) and ffmpeg is unavailable.",
+                    status_code=500,
+                )
+            if sr != target_sample_rate:
+                raise FilmsError(
+                    "WAV_TRIM_FAILED",
+                    f"Pure-stdlib trim fallback cannot resample {sr} Hz -> {target_sample_rate} Hz without ffmpeg.",
+                    status_code=500,
+                )
+            start_frame = max(0, min(nframes, int(round(start_sec * sr))))
+            end_frame = max(start_frame, min(nframes, int(round(end_sec * sr))))
+            wf.setpos(start_frame)
+            raw_slice = wf.readframes(end_frame - start_frame)
+    finally:
+        try:
+            os.unlink(in_path)
+        except OSError:
+            pass
+
+    total_ints = len(raw_slice) // 2
+    samples = struct.unpack(f"<{total_ints}h", raw_slice[: total_ints * 2])
+    if ch > 1:
+        mono = [
+            int(round(sum(samples[i : i + ch]) / float(ch)))
+            for i in range(0, len(samples), ch)
+        ]
+    else:
+        mono = list(samples)
+
+    n = len(mono)
+    fade_n = min(n // 4, max(0, int(round(0.010 * target_sample_rate))))
+    if fade_n > 1:
+        for i in range(fade_n):
+            g = float(i) / float(fade_n - 1)
+            mono[i] = int(round(mono[i] * g))
+            mono[n - 1 - i] = int(round(mono[n - 1 - i] * g))
+
+    pcm_out = struct.pack(f"<{n}h", *(max(-32768, min(32767, v)) for v in mono))
+    with tempfile.NamedTemporaryFile(prefix="platodoom_trim_out_", suffix=".wav", delete=False) as tf_out:
+        out_path = tf_out.name
+    try:
+        with wave.open(out_path, "wb") as wf_out:
+            wf_out.setnchannels(1)
+            wf_out.setsampwidth(2)
+            wf_out.setframerate(target_sample_rate)
+            wf_out.writeframes(pcm_out)
+        return Path(out_path).read_bytes()
+    finally:
+        try:
+            os.unlink(out_path)
+        except OSError:
+            pass
+
+
+def trim_wav_bytes_excerpt(
+    raw_wav: bytes,
+    *,
+    trim_start_sec: Optional[float] = None,
+    trim_end_sec: Optional[float] = None,
+    target_sample_rate: Optional[int] = None,
+    ffmpeg_bin: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    FS-043 §2.1 #3 lock-time excerpt trimmer.
+    Validates `[trim_start_sec, trim_end_sec]` fail-fast (`3.0..30.0s` resulting excerpt),
+    executes real local `ffmpeg` with 10 ms click-free edge fades (mono PCM16), and falls
+    back to pure-stdlib PCM16 slicing only if no `ffmpeg` binary is installed.
+    """
+    src_info = measure_wav_duration_exact(bytes(raw_wav), filename="source.wav")
+    src_dur = float(src_info["duration_sec"])
+    src_sr = int(src_info["sample_rate"])
+
+    for name, val in (("trim_start_sec", trim_start_sec), ("trim_end_sec", trim_end_sec)):
+        if val is not None and (
+            isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val))
+        ):
+            raise FilmsValidationError(
+                "INVALID_TRIM_RANGE",
+                f"{name} must be a finite number in seconds (got {val!r}).",
+                status_code=400,
+            )
+
+    eff_start = 0.0 if trim_start_sec is None else float(trim_start_sec)
+    eff_end = src_dur if trim_end_sec is None else float(trim_end_sec)
+
+    if eff_start < 0.0:
+        raise FilmsValidationError(
+            "INVALID_TRIM_RANGE",
+            f"trim_start_sec ({eff_start:.3f}s) must be >= 0.0s.",
+            status_code=400,
+        )
+    if eff_end <= eff_start:
+        raise FilmsValidationError(
+            "INVALID_TRIM_RANGE",
+            f"trim_end_sec ({eff_end:.3f}s) must be strictly greater than trim_start_sec ({eff_start:.3f}s).",
+            status_code=400,
+        )
+    if eff_end > src_dur + 1e-3:
+        raise FilmsValidationError(
+            "INVALID_TRIM_RANGE",
+            f"trim_end_sec ({eff_end:.3f}s) exceeds source audio duration ({src_dur:.3f}s).",
+            status_code=400,
+        )
+
+    clamped_end = min(eff_end, src_dur)
+    excerpt_dur = clamped_end - eff_start
+    if excerpt_dur < MIN_VOICE_REF_DURATION_SEC - 1e-6 or excerpt_dur > MAX_VOICE_REF_DURATION_SEC + 1e-6:
+        raise FilmsValidationError(
+            "INVALID_TRIM_RANGE",
+            (
+                f"Trimmed excerpt duration ({excerpt_dur:.3f}s) must be within "
+                f"[{MIN_VOICE_REF_DURATION_SEC:.1f}s, {MAX_VOICE_REF_DURATION_SEC:.1f}s] (5-12s recommended)."
+            ),
+            status_code=400,
+            details={
+                "trim_start_sec": eff_start,
+                "trim_end_sec": clamped_end,
+                "excerpt_duration_sec": round(excerpt_dur, 6),
+                "source_duration_sec": round(src_dur, 6),
+            },
+        )
+
+    if target_sample_rate is not None:
+        if isinstance(target_sample_rate, bool) or not isinstance(target_sample_rate, int) or target_sample_rate not in VALID_MASTER_REF_SAMPLE_RATES:
+            raise FilmsValidationError(
+                "INVALID_VOICE_META",
+                f"target_sample_rate must be one of {VALID_MASTER_REF_SAMPLE_RATES} (got {target_sample_rate!r}).",
+                status_code=400,
+            )
+        eff_sr = int(target_sample_rate)
+    else:
+        eff_sr = src_sr if src_sr in VALID_MASTER_REF_SAMPLE_RATES else VOXCPM2_OUTPUT_SAMPLE_RATE
+
+    ff_candidate = ffmpeg_bin if ffmpeg_bin is not None else "ffmpeg"
+    ff_path = shutil.which(ff_candidate) if str(ff_candidate).strip() else None
+
+    if ff_path:
+        with tempfile.TemporaryDirectory(prefix="platodoom_voice_trim_") as td:
+            in_p = Path(td) / "source.wav"
+            out_p = Path(td) / "trimmed.wav"
+            in_p.write_bytes(bytes(raw_wav))
+            fade_d = min(0.010, max(0.001, excerpt_dur / 4.0))
+            fade_out_st = max(0.0, excerpt_dur - fade_d)
+            af = (
+                f"atrim=start={eff_start:.6f}:end={clamped_end:.6f},"
+                "asetpts=PTS-STARTPTS,"
+                f"afade=t=in:st=0:d={fade_d:.6f},"
+                f"afade=t=out:st={fade_out_st:.6f}:d={fade_d:.6f}"
+            )
+            proc = subprocess.run(
+                [
+                    ff_path,
+                    "-hide_banner",
+                    "-nostats",
+                    "-v",
+                    "error",
+                    "-y",
+                    "-i",
+                    str(in_p),
+                    "-ac",
+                    "1",
+                    "-ar",
+                    str(eff_sr),
+                    "-af",
+                    af,
+                    "-c:a",
+                    "pcm_s16le",
+                    str(out_p),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            if proc.returncode != 0 or not out_p.is_file():
+                raise FilmsError(
+                    "WAV_TRIM_FAILED",
+                    f"ffmpeg excerpt trim failed (exit {proc.returncode}): {(proc.stderr or '')[-400:]}",
+                    status_code=500,
+                )
+            trimmed_bytes = out_p.read_bytes()
+            backend = "ffmpeg"
+    else:
+        trimmed_bytes = _trim_pcm16_wav_bytes_stdlib(
+            bytes(raw_wav),
+            start_sec=eff_start,
+            end_sec=clamped_end,
+            target_sample_rate=eff_sr,
+        )
+        backend = "stdlib_pcm16"
+
+    out_info = measure_wav_duration_exact(trimmed_bytes, filename="master_ref.wav")
+    out_dur = float(out_info["duration_sec"])
+    if out_dur < MIN_VOICE_REF_DURATION_SEC - 1e-3 or out_dur > MAX_VOICE_REF_DURATION_SEC + 1e-3:
+        raise FilmsValidationError(
+            "INVALID_TRIM_RANGE",
+            f"Produced trimmed WAV duration ({out_dur:.3f}s) fell outside [{MIN_VOICE_REF_DURATION_SEC:.1f}s, {MAX_VOICE_REF_DURATION_SEC:.1f}s].",
+            status_code=400,
+        )
+
+    return {
+        "wav_bytes": trimmed_bytes,
+        "duration_sec": out_dur,
+        "sample_rate": int(out_info["sample_rate"]),
+        "channels": int(out_info["channels"]),
+        "sample_count": int(out_info["sample_count"]),
+        "trim_start_sec": round(eff_start, 6),
+        "trim_end_sec": round(clamped_end, 6),
+        "backend": backend,
     }
 
 
@@ -3519,40 +4394,153 @@ class VoiceStudioGCSStore:
 
     def create_job(self, payload: Mapping[str, Any]) -> Dict[str, Any]:
         """
-        Enforces all Voice Studio contracts fail-fast (zero RTTs on invalid payloads),
-        resolves optional `voice_id` from `refs/voices/<voice_id>/`, verifies referenced
-        GCS objects exist via `head_object()`, and commits topologically:
+        Enforces all Voice Studio contracts fail-fast (zero RTTs on structurally invalid
+        payloads), ALWAYS hydrates `refs/voices/<voice_id>/voice_meta.json` when `voice_id`
+        is supplied (BUG-03 + EC-01/EC-02), verifies referenced GCS objects exist via
+        `head_object()`, and commits topologically:
           1. `voice_studio/jobs/<job_id>/job.json` (`if_generation_match=0`) FIRST
           2. `voice_studio/inbox/<job_id>.json` (`if_generation_match=0`) SECOND
         """
         if not isinstance(payload, Mapping):
             raise FilmsValidationError("INVALID_PAYLOAD", "Job payload must be a JSON object.", status_code=400)
 
-        # Hydrate voice_meta `ref_text` when caller passes `voice_id` without repeating `prompt_text`/`ref_text`
+        # Structural fail-fast check BEFORE any GCS roundtrip (0 RTTs on invalid payloads)
+        raw_jt = str(payload.get("job_type") or "").strip().lower()
+        raw_eng = str(payload.get("engine") or "").strip().lower()
+        raw_mode = str(payload.get("synthesis_mode") or payload.get("mode") or "").strip().lower()
+        if (
+            raw_jt in ("qwen3_sft", "qwen_sft", "sft_12hz")
+            or raw_mode in ("qwen3_sft", "qwen_sft", "sft_12hz")
+            or (raw_jt in ("voice_lora_train", "lora_train", "fine_tune", "sft") and raw_eng in ("qwen3_tts", "qwen3", "qwen"))
+        ):
+            raise FilmsValidationError(
+                "QWEN_SFT_PROHIBITED",
+                (
+                    "Upstream Qwen3-TTS SFT (finetuning/sft_12hz.py) is broken upstream (triple-shift causal loss #371/#179, "
+                    "missing text_projection #198, hardcoded flash_attention_2 #372) and is strictly prohibited. "
+                    "Use VoxCPM2 LoRA ('voice_lora_train' / 'voxcpm2_lora_train') instead."
+                ),
+                status_code=400,
+            )
+
+        if raw_jt in _COMPOUND_JOB_ALIASES:
+            resolved_jt, resolved_eng, resolved_mode = _COMPOUND_JOB_ALIASES[raw_jt]
+        elif raw_jt in VALID_VOICE_JOB_TYPES:
+            resolved_jt = raw_jt
+            if resolved_jt == "voice_design":
+                resolved_eng = raw_eng or "voxcpm2"
+                resolved_mode = "voice_design"
+            elif resolved_jt == "voice_synthesize":
+                resolved_eng = raw_eng or "voxcpm2"
+                if resolved_eng == "voxcpm2":
+                    if raw_mode:
+                        resolved_mode = raw_mode
+                    else:
+                        has_prompt = bool(payload.get("prompt_wav_path") or payload.get("prompt_text"))
+                        resolved_mode = "ultimate_clone" if has_prompt else "controllable_clone"
+                else:
+                    resolved_mode = raw_mode or "voice_clone"
+            elif resolved_jt == "voice_cleanup":
+                resolved_eng = raw_eng or "audio_hygiene"
+                resolved_mode = "audio_cleanup"
+            elif resolved_jt == "voice_transcribe":
+                resolved_eng = raw_eng or "whisper_asr"
+                resolved_mode = "transcribe"
+            else:
+                resolved_eng = raw_eng or "voxcpm2"
+                resolved_mode = "lora_train"
+        else:
+            raise FilmsValidationError(
+                "INVALID_JOB_TYPE",
+                f"Unsupported job_type '{payload.get('job_type')}'. Expected one of {VALID_VOICE_JOB_TYPES} or supported compound aliases.",
+                status_code=400,
+            )
+
         effective_payload: Dict[str, Any] = dict(payload)
+        nested_in = effective_payload.get("params") if isinstance(effective_payload.get("params"), Mapping) else {}
         raw_vid = effective_payload.get("voice_id")
         hydrated_meta: Optional[Dict[str, Any]] = None
         if raw_vid is not None and str(raw_vid).strip():
             vid = validate_voice_id(str(raw_vid))
-            # Check if we need GCS hydration for omitted ref_text/prompt_text before strict validation
-            raw_jt = str(effective_payload.get("job_type") or "").strip().lower()
-            raw_mode = str(effective_payload.get("synthesis_mode") or effective_payload.get("mode") or "").strip().lower()
-            needs_text_hydrate = (
-                raw_jt in ("voxcpm2_ultimate_clone", "qwen3_voice_clone")
-                or (raw_jt == "voice_synthesize" and raw_mode in ("ultimate_clone", "voice_clone"))
+            gcs = self._gcs()
+            gcs.require_bucket()
+            vpaths = build_structured_voice_paths(vid)
+            # BUG-03: ALWAYS hydrate voice_meta.json whenever voice_id is supplied (even if prompt_text/ref_text was passed!)
+            meta_doc, _ = gcs.get_json(vpaths["voice_meta"], default=None)
+            has_prompt_in = bool(
+                effective_payload.get("prompt_text")
+                or effective_payload.get("ref_text")
+                or nested_in.get("prompt_text")
+                or nested_in.get("ref_text")
             )
-            if needs_text_hydrate and not effective_payload.get("prompt_text") and not effective_payload.get("ref_text"):
-                gcs = self._gcs()
-                gcs.require_bucket()
-                vpaths = build_structured_voice_paths(vid)
-                meta_doc, _ = gcs.get_json(vpaths["voice_meta"], default=None)
-                if isinstance(meta_doc, dict):
-                    hydrated_meta = meta_doc
-                    if str(meta_doc.get("ref_text") or "").strip():
-                        effective_payload.setdefault("prompt_text", str(meta_doc["ref_text"]).strip())
-                        effective_payload.setdefault("ref_text", str(meta_doc["ref_text"]).strip())
-                    if meta_doc.get("duration_sec") is not None:
-                        effective_payload.setdefault("prompt_duration_sec", meta_doc["duration_sec"])
+            has_dur_ref = (
+                effective_payload.get("reference_duration_sec") is not None
+                or nested_in.get("reference_duration_sec") is not None
+            )
+            has_dur_prompt = (
+                effective_payload.get("prompt_duration_sec") is not None
+                or nested_in.get("prompt_duration_sec") is not None
+            )
+            eff_xvec = (
+                effective_payload.get("x_vector_only_mode")
+                if "x_vector_only_mode" in effective_payload
+                else nested_in.get("x_vector_only_mode")
+            )
+            eff_use_lora = (
+                effective_payload.get("use_lora")
+                if "use_lora" in effective_payload
+                else nested_in.get("use_lora")
+            )
+            has_lora_pfx = bool(effective_payload.get("lora_gcs_prefix") or nested_in.get("lora_gcs_prefix"))
+            has_src_gcs = bool(effective_payload.get("source_gcs_path") or nested_in.get("source_gcs_path"))
+
+            if isinstance(meta_doc, dict):
+                hydrated_meta = meta_doc
+                if meta_doc.get("duration_sec") is not None:
+                    if not has_dur_ref:
+                        effective_payload["reference_duration_sec"] = meta_doc["duration_sec"]
+                    if not has_dur_prompt:
+                        effective_payload["prompt_duration_sec"] = meta_doc["duration_sec"]
+
+                # Hydrate reference transcript ONLY for transcript-accepting modes when caller omitted it
+                accepts_ref_transcript = (
+                    (resolved_jt == "voice_synthesize" and resolved_eng == "voxcpm2" and resolved_mode == "ultimate_clone")
+                    or (
+                        resolved_jt == "voice_synthesize"
+                        and resolved_eng == "qwen3_tts"
+                        and eff_xvec is not True
+                    )
+                )
+                if accepts_ref_transcript and not has_prompt_in:
+                    meta_ref_text = str(meta_doc.get("ref_text") or "").strip()
+                    if meta_ref_text:
+                        if resolved_eng == "voxcpm2":
+                            effective_payload["prompt_text"] = meta_ref_text
+                        else:
+                            effective_payload["ref_text"] = meta_ref_text
+
+                # Hydrate LoRA prefix strictly when caller requested use_lora=True
+                if eff_use_lora is True and not has_lora_pfx:
+                    lora_pfx = str(meta_doc.get("lora_gcs_prefix") or "").strip()
+                    if meta_doc.get("has_lora") is True and lora_pfx:
+                        effective_payload["lora_gcs_prefix"] = lora_pfx
+                    else:
+                        raise FilmsValidationError(
+                            "LORA_NOT_AVAILABLE",
+                            f"Voice '{vid}' does not have a trained LoRA adapter in voice_meta.json.",
+                            status_code=400,
+                            details={"voice_id": vid},
+                        )
+
+                if resolved_jt == "voice_transcribe" and not has_src_gcs:
+                    effective_payload["source_gcs_path"] = vpaths["master_ref"]
+            elif eff_use_lora is True and not has_lora_pfx:
+                raise FilmsValidationError(
+                    "LORA_NOT_AVAILABLE",
+                    f"Voice '{vid}' metadata was not found; cannot enable LoRA.",
+                    status_code=400,
+                    details={"voice_id": vid},
+                )
 
         validated = validate_voice_studio_job_request(effective_payload)
 
@@ -3579,14 +4567,37 @@ class VoiceStudioGCSStore:
                         if vp not in refs_to_verify:
                             refs_to_verify.append(vp)
 
+        head_meta_by_path: Dict[str, Dict[str, Any]] = {}
         for ref_path in refs_to_verify:
-            if gcs.head_object(ref_path) is None:
+            h_meta = gcs.head_object(ref_path)
+            if h_meta is None:
                 raise FilmsValidationError(
                     "REFERENCE_NOT_FOUND",
                     f"Referenced GCS object '{ref_path}' does not exist.",
                     status_code=400,
                     details={"gcs_object_path": ref_path},
                 )
+            head_meta_by_path[ref_path] = h_meta
+
+        # Defense-in-depth transcript sanity guard for flat `refs/voices/<file>` references (no structured voice_id)
+        if validated["job_type"] == "voice_synthesize" and params.get("reference_duration_sec") is None:
+            flat_ref_key = (
+                params.get("reference_wav_path")
+                if validated["engine"] == "voxcpm2"
+                else params.get("ref_audio_gcs_path")
+            )
+            if isinstance(flat_ref_key, str) and flat_ref_key in head_meta_by_path:
+                md = head_meta_by_path[flat_ref_key].get("metadata")
+                if isinstance(md, Mapping) and md.get("duration_sec") not in (None, ""):
+                    try:
+                        flat_dur = float(md["duration_sec"])
+                    except (TypeError, ValueError):
+                        flat_dur = 0.0
+                    if math.isfinite(flat_dur) and flat_dur >= TRANSCRIPT_SANITY_MIN_DURATION_SEC:
+                        if validated["engine"] == "voxcpm2" and validated["synthesis_mode"] == "ultimate_clone":
+                            validate_transcript_duration_sanity(str(params.get("prompt_text") or ""), flat_dur)
+                        elif validated["engine"] == "qwen3_tts" and not params.get("x_vector_only_mode") and params.get("ref_text"):
+                            validate_transcript_duration_sanity(str(params.get("ref_text") or ""), flat_dur)
 
         now_epoch = float(self._now_fn())
         job_id = generate_voice_job_id(now_epoch)
@@ -3627,6 +4638,9 @@ class VoiceStudioGCSStore:
                 "voice_id": hydrated_meta.get("voice_id"),
                 "display_name": hydrated_meta.get("display_name"),
                 "origin": hydrated_meta.get("origin"),
+                "duration_sec": hydrated_meta.get("duration_sec"),
+                "default_character_ref": hydrated_meta.get("default_character_ref"),
+                "has_lora": bool(hydrated_meta.get("has_lora", False)),
             }
 
         # Topological write order: job.json FIRST, inbox pointer SECOND
@@ -3792,6 +4806,218 @@ class VoiceStudioGCSStore:
         jobs.sort(key=lambda d: (str(d.get("created_at") or ""), str(d.get("job_id") or "")), reverse=True)
         return {"ok": True, "jobs": jobs, "count": len(jobs), "limit": eff_limit}
 
+    def list_dialogue_takes(
+        self,
+        *,
+        voice_id: Optional[str] = None,
+        character_ref: Optional[str] = None,
+        q: Optional[str] = None,
+        limit: int = 50,
+    ) -> Dict[str, Any]:
+        """
+        FS-043 §3.2 Persistent Voice Studio Dialogue Takes Library query.
+        Bounded single `list_voices()` join + `list_jobs()` scan (zero `head_object()` fan-out),
+        returning standardized take records strictly from completed `voice_synthesize` jobs.
+        """
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            eff_limit = 50
+        else:
+            eff_limit = max(1, min(200, int(limit)))
+
+        filter_vid: Optional[str] = None
+        if voice_id is not None and str(voice_id).strip():
+            filter_vid = validate_voice_id(str(voice_id))
+
+        filter_char_ref: Optional[str] = None
+        if character_ref is not None and str(character_ref).strip():
+            cand_ref = str(character_ref).strip()
+            if not _SAFE_PEOPLE_REF_RE.fullmatch(cand_ref) or ".." in cand_ref.split("/"):
+                raise FilmsValidationError(
+                    "INVALID_CHARACTER_REF",
+                    f"character_ref must match 'refs/people/<filename>' (got '{character_ref}').",
+                    status_code=400,
+                )
+            filter_char_ref = cand_ref
+
+        query_lower = str(q or "").strip().lower()
+
+        voices_res = self.list_voices()
+        voice_by_id: Dict[str, Mapping[str, Any]] = {}
+        for v in voices_res.get("voices") or []:
+            if isinstance(v, Mapping) and v.get("structured") and str(v.get("voice_id") or "").strip():
+                voice_by_id[str(v["voice_id"]).strip()] = v
+
+        job_scan_limit = min(200, max(eff_limit * 3, 100))
+        jobs_res = self.list_jobs(limit=job_scan_limit)
+
+        matched_takes: List[Dict[str, Any]] = []
+        for job in jobs_res.get("jobs") or []:
+            if not isinstance(job, Mapping):
+                continue
+            if str(job.get("status") or "") != "completed":
+                continue
+            if str(job.get("job_type") or "") != "voice_synthesize":
+                continue
+
+            jid = str(job.get("job_id") or "").strip()
+            if not jid:
+                continue
+            expected_prefix = f"{VOICE_JOBS_PREFIX}{jid}/outputs/"
+            j_vid = str(job.get("voice_id") or "").strip() or None
+            j_params = job.get("params") if isinstance(job.get("params"), Mapping) else {}
+            j_snap = job.get("voice_meta_snapshot") if isinstance(job.get("voice_meta_snapshot"), Mapping) else {}
+            v_info = voice_by_id.get(j_vid) if j_vid else None
+
+            v_display = (
+                str(v_info.get("display_name") or "").strip()
+                if isinstance(v_info, Mapping) and str(v_info.get("display_name") or "").strip()
+                else (
+                    str(j_snap.get("display_name") or "").strip()
+                    if str(j_snap.get("display_name") or "").strip()
+                    else j_vid
+                )
+            )
+            v_char_ref = (
+                (str(v_info.get("default_character_ref") or "").strip() or None)
+                if isinstance(v_info, Mapping)
+                else (str(j_snap.get("default_character_ref") or "").strip() or None)
+            )
+
+            default_text_raw = j_params.get("text")
+            if isinstance(default_text_raw, list):
+                default_text = " ".join(str(x).strip() for x in default_text_raw if str(x).strip())
+            else:
+                default_text = str(default_text_raw or "").strip()
+
+            j_created = str(job.get("created_at") or job.get("finished_at") or "").strip()
+            j_engine = str(job.get("engine") or "").strip()
+            j_mode = str(job.get("synthesis_mode") or "").strip()
+
+            outputs = job.get("outputs") if isinstance(job.get("outputs"), list) else []
+            for pos, out in enumerate(outputs):
+                if not isinstance(out, Mapping):
+                    continue
+                obj_path = str(out.get("gcs_object_path") or "").strip()
+                if not obj_path.startswith(expected_prefix) or not obj_path.lower().endswith(".wav"):
+                    continue
+                raw_idx = out.get("index", pos)
+                take_idx = int(raw_idx) if (isinstance(raw_idx, int) and not isinstance(raw_idx, bool) and raw_idx >= 0) else pos
+                take_id = f"{jid}:take_{take_idx:02d}"
+
+                spoken_text = str(out.get("ref_text") or default_text or "").strip()
+                lang = str(out.get("language") or j_params.get("language") or "Auto").strip() or "Auto"
+                audio_metrics = out.get("audio_metrics") if isinstance(out.get("audio_metrics"), Mapping) else {}
+                measured_lufs = (
+                    out.get("measured_lufs")
+                    if out.get("measured_lufs") is not None
+                    else audio_metrics.get("measured_lufs")
+                )
+                measured_tp = (
+                    out.get("measured_true_peak_dbfs")
+                    if out.get("measured_true_peak_dbfs") is not None
+                    else audio_metrics.get("measured_true_peak_dbfs")
+                )
+                clip_fit = out.get("clip_fit") if isinstance(out.get("clip_fit"), Mapping) else None
+
+                rec: Dict[str, Any] = {
+                    "take_id": take_id,
+                    "job_id": jid,
+                    "take_index": take_idx,
+                    "gcs_object_path": obj_path,
+                    "preview_url": build_voice_studio_media_url(obj_path, download=False),
+                    "download_url": build_voice_studio_media_url(obj_path, download=True),
+                    "voice_id": j_vid,
+                    "voice_display_name": v_display,
+                    "default_character_ref": v_char_ref,
+                    "engine": j_engine,
+                    "synthesis_mode": j_mode,
+                    "spoken_text": spoken_text,
+                    "language": lang,
+                    "duration_sec": float(out["duration_sec"]) if out.get("duration_sec") is not None else None,
+                    "sample_rate": int(out["sample_rate"]) if out.get("sample_rate") is not None else None,
+                    "measured_lufs": float(measured_lufs) if measured_lufs is not None else None,
+                    "measured_true_peak_dbfs": float(measured_tp) if measured_tp is not None else None,
+                    "clip_fit": dict(clip_fit) if clip_fit is not None else None,
+                    "created_at": j_created,
+                }
+
+                if filter_vid is not None and rec["voice_id"] != filter_vid:
+                    continue
+                if filter_char_ref is not None and rec["default_character_ref"] != filter_char_ref:
+                    continue
+                if query_lower:
+                    haystack = " ".join(
+                        str(rec.get(k) or "")
+                        for k in ("spoken_text", "voice_display_name", "voice_id", "take_id")
+                    ).lower()
+                    if query_lower not in haystack:
+                        continue
+
+                matched_takes.append(rec)
+
+        # Deterministic ordering: created_at DESC, job_id DESC, take_index ASC
+        matched_takes.sort(key=lambda r: int(r["take_index"]))
+        matched_takes.sort(
+            key=lambda r: (str(r.get("created_at") or ""), str(r.get("job_id") or "")),
+            reverse=True,
+        )
+        sliced = matched_takes[:eff_limit]
+        return {
+            "ok": True,
+            "takes": sliced,
+            "count": len(sliced),
+            "total_matched": len(matched_takes),
+            "limit": eff_limit,
+        }
+
+    def _clear_previous_character_owners(self, owner_voice_id: str, character_ref: str) -> List[str]:
+        """
+        Atomically clears `default_character_ref` via OCC CAS on every OTHER structured voice
+        still claiming `character_ref`. Re-verifies ownership inside the CAS mutator so
+        concurrent reassignments to a different character are never clobbered.
+        """
+        clean_ref = str(character_ref or "").strip()
+        if not clean_ref:
+            return []
+
+        gcs = self._gcs()
+        voices = self.list_voices().get("voices") or []
+        cleared: List[str] = []
+
+        class _NoopClear(Exception):
+            pass
+
+        for item in voices:
+            if not isinstance(item, Mapping) or not item.get("structured"):
+                continue
+            other_vid = str(item.get("voice_id") or "").strip()
+            if not other_vid or other_vid == owner_voice_id:
+                continue
+            if str(item.get("default_character_ref") or "").strip() != clean_ref:
+                continue
+
+            other_paths = build_structured_voice_paths(other_vid)
+            now_iso = _utc_now_iso(self._now_fn())
+
+            def _clear_mut(curr: Optional[Dict[str, Any]], _vid: str = other_vid, _now: str = now_iso) -> Dict[str, Any]:
+                if not isinstance(curr, dict):
+                    raise _NoopClear()
+                if str(curr.get("default_character_ref") or "").strip() != clean_ref:
+                    raise _NoopClear()
+                updated = dict(curr)
+                updated["default_character_ref"] = None
+                updated["voice_id"] = _vid
+                updated["updated_at"] = _now
+                return validate_voice_meta(updated, require_timestamps=True)
+
+            try:
+                gcs.cas_update_json(other_paths["voice_meta"], _clear_mut)
+                cleared.append(other_vid)
+            except _NoopClear:
+                continue
+
+        return cleared
+
     def cancel_job(self, job_id: str) -> Dict[str, Any]:
         """
         OCC CAS cancellation:
@@ -3902,11 +5128,22 @@ class VoiceStudioGCSStore:
         default_character_ref: Optional[str] = None,
         raw_upload_gcs_path: Optional[str] = None,
         overwrite: bool = False,
+        trim_start_sec: Optional[float] = None,
+        trim_end_sec: Optional[float] = None,
+        clear_previous_owner: bool = False,
+        ffmpeg_bin: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        Zero-download server-side GCS copy promoting a winning take from a completed
-        Voice Studio job into canonical `refs/voices/<voice_id>/master_ref.wav` (+ optional
-        `raw_upload.<ext>`, `qwen_prompt_<size>.pt`, `lora/*`), committing `voice_meta.json` LAST.
+        Promotes a winning take from a completed Voice Studio job into canonical
+        `refs/voices/<voice_id>/master_ref.wav` (+ optional `raw_upload.<ext>`,
+        `qwen_prompt_<size>.pt`, `lora/*`), committing `voice_meta.json` LAST:
+          - Untrimmed (`trim_start_sec is None and trim_end_sec is None`): zero-download
+            server-side GCS `rewriteTo` copy.
+          - Trimmed (`trim_start_sec` or `trim_end_sec` provided): validates `[3.0, 30.0]s`
+            excerpt fail-fast, trims via local `ffmpeg` (with 10 ms edge fades), skips
+            stale `.pt` copy, and uploads trimmed `master_ref.wav`.
+          - Optional `clear_previous_owner=True`: atomically clears prior owner(s) of
+            `default_character_ref` after committing the new owner.
         """
         jid = validate_voice_job_id(job_id)
         vpaths = build_structured_voice_paths(voice_id)
@@ -3918,6 +5155,8 @@ class VoiceStudioGCSStore:
                 f"output_index must be a non-negative integer (got {output_index!r}).",
                 status_code=400,
             )
+        if not isinstance(clear_previous_owner, bool):
+            raise FilmsValidationError("INVALID_VOICE_META", "clear_previous_owner must be a boolean.", status_code=400)
 
         gcs = self._gcs()
         bucket = gcs.require_bucket()
@@ -3966,8 +5205,29 @@ class VoiceStudioGCSStore:
         else:
             origin = "cloned_recording"
 
-        eff_ref_text = str(ref_text if ref_text is not None else (target_out.get("ref_text") or j_params.get("text") or "")).strip()
-        eff_language = str(language if language is not None else (target_out.get("language") or j_params.get("language") or "English")).strip() or "English"
+        eff_ref_text = str(
+            ref_text
+            if ref_text is not None
+            else (
+                target_out.get("ref_text")
+                or target_out.get("detected_transcript")
+                or j_params.get("text")
+                or ""
+            )
+        ).strip()
+        eff_language = (
+            str(
+                language
+                if language is not None
+                else (
+                    target_out.get("language")
+                    or target_out.get("detected_language")
+                    or j_params.get("language")
+                    or "English"
+                )
+            ).strip()
+            or "English"
+        )
         eff_design_instruct = str(j_params.get("instruct") or j_params.get("control") or "").strip() if j_type == "voice_design" else ""
         eff_sr = int(target_out.get("sample_rate") or j_params.get("output_sample_rate") or (QWEN_OUTPUT_SAMPLE_RATE if j_engine == "qwen3_tts" else VOXCPM2_OUTPUT_SAMPLE_RATE))
         eff_dur = target_out.get("duration_sec")
@@ -3975,15 +5235,36 @@ class VoiceStudioGCSStore:
             src_head = gcs.head_object(src_path)
             if src_head and isinstance(src_head.get("metadata"), Mapping) and src_head["metadata"].get("duration_sec"):
                 eff_dur = float(src_head["metadata"]["duration_sec"])
-        if eff_dur is None:
+
+        is_trimmed = (trim_start_sec is not None) or (trim_end_sec is not None)
+        trim_result: Optional[Dict[str, Any]] = None
+        lock_warnings: List[str] = []
+
+        if is_trimmed:
+            raw_src_bytes, _ = gcs.get_bytes(src_path, max_bytes=MAX_UPLOAD_FILE_BYTES)
+            trim_result = trim_wav_bytes_excerpt(
+                raw_src_bytes,
+                trim_start_sec=trim_start_sec,
+                trim_end_sec=trim_end_sec,
+                target_sample_rate=eff_sr if eff_sr in VALID_MASTER_REF_SAMPLE_RATES else None,
+                ffmpeg_bin=ffmpeg_bin,
+            )
+            eff_dur = float(trim_result["duration_sec"])
+            eff_sr = int(trim_result["sample_rate"])
+            if ref_text is None and eff_ref_text:
+                lock_warnings.append(
+                    "Voice audio was trimmed to an excerpt while ref_text was inherited from the untrimmed source; "
+                    "verify or run Auto-Transcribe on this locked voice before using transcript-aligned cloning."
+                )
+        elif eff_dur is None:
             raise FilmsValidationError(
                 "INVALID_VOICE_META",
                 f"Output '{src_path}' is missing measured 'duration_sec' required to lock voice '{vid}'.",
                 status_code=400,
             )
 
-        qwen_prompt_src = str(target_out.get("qwen_prompt_gcs_path") or "").strip() or None
-        qwen_prompt_size = str(target_out.get("qwen_prompt_model_size") or "").strip().lower() or None
+        qwen_prompt_src = None if is_trimmed else (str(target_out.get("qwen_prompt_gcs_path") or "").strip() or None)
+        qwen_prompt_size = None if is_trimmed else (str(target_out.get("qwen_prompt_model_size") or "").strip().lower() or None)
         if qwen_prompt_src and not qwen_prompt_size:
             qwen_prompt_size = "0b6" if qwen_prompt_src.lower().endswith("0b6.pt") else "1b7"
 
@@ -4021,21 +5302,39 @@ class VoiceStudioGCSStore:
                 raise FilmsValidationError("REFERENCE_NOT_FOUND", f"raw_upload_gcs_path '{eff_raw_src}' not found.", status_code=400)
 
         copy_policy = "replace" if overwrite else "ask"
-        try:
-            copied_master = gcs.copy_or_move_object(
-                src_path,
+        if is_trimmed and trim_result is not None:
+            copied_master = gcs.put_bytes(
                 vpaths["master_ref"],
-                delete_source=False,
-                conflict_policy=copy_policy,
+                trim_result["wav_bytes"],
+                content_type="audio/wav",
+                custom_metadata={
+                    "category": "voices",
+                    "format": "WAV",
+                    "display_name": validated_meta["display_name"],
+                    "origin": validated_meta["origin"],
+                    "language": validated_meta["language"],
+                    "sample_rate": str(eff_sr),
+                    "channels": str(trim_result["channels"]),
+                    "duration_sec": str(round(float(eff_dur), 6)),
+                },
+                conflict_policy="replace",
             )
-        except GCSStorageError as exc:
-            if not overwrite and exc.status_code in (409, 412):
-                raise FilmsError(
-                    "VOICE_ALREADY_EXISTS",
-                    f"Structured voice '{vid}' already exists in refs/voices/{vid}/. Pass overwrite=True to replace.",
-                    status_code=409,
-                ) from exc
-            raise
+        else:
+            try:
+                copied_master = gcs.copy_or_move_object(
+                    src_path,
+                    vpaths["master_ref"],
+                    delete_source=False,
+                    conflict_policy=copy_policy,
+                )
+            except GCSStorageError as exc:
+                if not overwrite and exc.status_code in (409, 412):
+                    raise FilmsError(
+                        "VOICE_ALREADY_EXISTS",
+                        f"Structured voice '{vid}' already exists in refs/voices/{vid}/. Pass overwrite=True to replace.",
+                        status_code=409,
+                    ) from exc
+                raise
 
         copied_sidecars: Dict[str, str] = {}
         if eff_raw_src:
@@ -4065,7 +5364,11 @@ class VoiceStudioGCSStore:
             cache_control="no-cache, max-age=0",
         )
 
-        return {
+        cleared_owners: List[str] = []
+        if clear_previous_owner and validated_meta.get("default_character_ref"):
+            cleared_owners = self._clear_previous_character_owners(vid, str(validated_meta["default_character_ref"]))
+
+        resp: Dict[str, Any] = {
             "ok": True,
             "voice_id": vid,
             "job_id": jid,
@@ -4075,7 +5378,18 @@ class VoiceStudioGCSStore:
             "voice_meta_object_path": vpaths["voice_meta"],
             "sidecars": copied_sidecars,
             "voice_meta": validated_meta,
+            "trimmed": is_trimmed,
+            "warnings": lock_warnings,
+            "cleared_previous_owner_voice_ids": cleared_owners,
         }
+        if trim_result is not None:
+            resp["trim_info"] = {
+                "trim_start_sec": trim_result["trim_start_sec"],
+                "trim_end_sec": trim_result["trim_end_sec"],
+                "duration_sec": trim_result["duration_sec"],
+                "backend": trim_result["backend"],
+            }
+        return resp
 
     def save_structured_voice(
         self,
@@ -4092,12 +5406,15 @@ class VoiceStudioGCSStore:
         raw_upload_bytes: Optional[bytes] = None,
         raw_upload_filename: Optional[str] = None,
         overwrite: bool = False,
+        clear_previous_owner: bool = False,
     ) -> Dict[str, Any]:
         """
         Directly validates and persists a canonical structured character voice into
         `refs/voices/<voice_id>/{master_ref.wav, [raw_upload.<ext>], voice_meta.json}`
         with `master_ref.wav` written FIRST and `voice_meta.json` LAST.
         """
+        if not isinstance(clear_previous_owner, bool):
+            raise FilmsValidationError("INVALID_VOICE_META", "clear_previous_owner must be a boolean.", status_code=400)
         vpaths = build_structured_voice_paths(voice_id)
         vid = vpaths["voice_id"]
 
@@ -4174,6 +5491,10 @@ class VoiceStudioGCSStore:
             cache_control="no-cache, max-age=0",
         )
 
+        cleared_owners: List[str] = []
+        if clear_previous_owner and validated_meta.get("default_character_ref"):
+            cleared_owners = self._clear_previous_character_owners(vid, str(validated_meta["default_character_ref"]))
+
         return {
             "ok": True,
             "voice_id": vid,
@@ -4182,6 +5503,7 @@ class VoiceStudioGCSStore:
             "voice_meta_object_path": vpaths["voice_meta"],
             "raw_upload_object_path": raw_dst,
             "voice_meta": validated_meta,
+            "cleared_previous_owner_voice_ids": cleared_owners,
         }
 
     def list_voices(self) -> Dict[str, Any]:
@@ -4189,13 +5511,29 @@ class VoiceStudioGCSStore:
         Single `list_objects("refs/voices/")` pass (ZERO `head_object()` calls) returning
         BOTH structured `refs/voices/<voice_id>/master_ref.wav` voices (with hydrated
         `voice_meta.json` + sidecars) AND legacy flat `refs/voices/*.<ext>` voices.
+        Attaches non-blocking EC-16 metadata flags (`exceeds_legacy_h3_voice_ref_cap`,
+        `valid_for_voice_studio_dialogue`).
         """
         listed = self._channel_store().list_reference_files(
             category="voices",
             include_voices=True,
             include_asset_subfolders=False,
         )
-        voices = list((listed.get("categories") or {}).get("voices") or [])
+        raw_voices = list((listed.get("categories") or {}).get("voices") or [])
+        voices: List[Dict[str, Any]] = []
+        for raw_v in raw_voices:
+            v = dict(raw_v) if isinstance(raw_v, Mapping) else {}
+            dur_val = v.get("duration_sec")
+            exceeds_cap = bool(
+                dur_val is not None
+                and not isinstance(dur_val, bool)
+                and isinstance(dur_val, (int, float))
+                and math.isfinite(float(dur_val))
+                and float(dur_val) > LEGACY_MINIMAX_H3_MAX_VOICE_REF_SEC
+            )
+            v["exceeds_legacy_h3_voice_ref_cap"] = exceeds_cap
+            v["valid_for_voice_studio_dialogue"] = True
+            voices.append(v)
         return {
             "ok": True,
             "bucket": listed.get("bucket"),
@@ -4222,35 +5560,66 @@ class VoiceStudioGCSStore:
 
         raise FilmsError("VOICE_NOT_FOUND", f"Voice '{key}' was not found under refs/voices/.", status_code=404)
 
-    def update_voice_meta(self, voice_id: str, updates: Mapping[str, Any]) -> Dict[str, Any]:
+    def update_voice_meta(
+        self,
+        voice_id: str,
+        updates: Mapping[str, Any],
+        *,
+        clear_previous_owner: Optional[bool] = None,
+    ) -> Dict[str, Any]:
         """
         Linearizable OCC CAS update on `refs/voices/<voice_id>/voice_meta.json`
-        enforcing full 15-field schema validity and refreshing `updated_at`.
+        enforcing full 15-field schema validity, refreshing `updated_at`, invalidating
+        stale cached Qwen3 `.pt` prompts whenever `ref_text` changes, and optionally
+        enforcing one-to-one `default_character_ref` ownership (`clear_previous_owner=True`).
         """
         if not isinstance(updates, Mapping):
             raise FilmsValidationError("INVALID_VOICE_META", "updates must be a JSON object.", status_code=400)
         vpaths = build_structured_voice_paths(voice_id)
         vid = vpaths["voice_id"]
 
-        if "voice_id" in updates and str(updates["voice_id"]).strip() != vid:
+        clean_updates: Dict[str, Any] = dict(updates)
+        raw_clear_in_updates = clean_updates.pop("clear_previous_owner", None)
+        if clear_previous_owner is not None:
+            if not isinstance(clear_previous_owner, bool):
+                raise FilmsValidationError("INVALID_VOICE_META", "clear_previous_owner must be a boolean.", status_code=400)
+            eff_clear_prev = clear_previous_owner
+        elif raw_clear_in_updates is not None:
+            if not isinstance(raw_clear_in_updates, bool):
+                raise FilmsValidationError("INVALID_VOICE_META", "clear_previous_owner must be a boolean.", status_code=400)
+            eff_clear_prev = raw_clear_in_updates
+        else:
+            eff_clear_prev = False
+
+        if "voice_id" in clean_updates and str(clean_updates["voice_id"]).strip() != vid:
             raise FilmsValidationError(
                 "INVALID_VOICE_META",
-                f"Cannot rename immutable voice_id '{vid}' to '{updates['voice_id']}'.",
+                f"Cannot rename immutable voice_id '{vid}' to '{clean_updates['voice_id']}'.",
                 status_code=400,
             )
 
         gcs = self._gcs()
         gcs.require_bucket()
         now_iso = _utc_now_iso(self._now_fn())
+        cas_state: Dict[str, Any] = {"ref_text_changed": False}
 
         def _meta_mut(curr: Optional[Dict[str, Any]]) -> Dict[str, Any]:
             if not isinstance(curr, dict):
                 raise FilmsError("VOICE_NOT_FOUND", f"Structured voice '{vid}' metadata was not found.", status_code=404)
             merged = dict(curr)
-            for k, v in updates.items():
+            for k, v in clean_updates.items():
                 if k in ("voice_id", "created_at"):
                     continue
                 merged[k] = v
+
+            ref_changed = (
+                "ref_text" in clean_updates
+                and str(clean_updates.get("ref_text") or "").strip() != str(curr.get("ref_text") or "").strip()
+            )
+            cas_state["ref_text_changed"] = ref_changed
+            if ref_changed:
+                merged["qwen_prompt_model_size"] = None
+
             merged["voice_id"] = vid
             merged["updated_at"] = now_iso
             return validate_voice_meta(merged, require_timestamps=True)
@@ -4259,11 +5628,26 @@ class VoiceStudioGCSStore:
             vpaths["voice_meta"],
             _meta_mut,
         )
+
+        invalidated_prompts: List[str] = []
+        if cas_state["ref_text_changed"]:
+            for pt_key in ("qwen_prompt_1b7", "qwen_prompt_0b6"):
+                pt_path = vpaths[pt_key]
+                if gcs.delete_object(pt_path, ignore_missing=True):
+                    invalidated_prompts.append(pt_path)
+
+        cleared_owners: List[str] = []
+        if eff_clear_prev and updated_meta.get("default_character_ref"):
+            cleared_owners = self._clear_previous_character_owners(vid, str(updated_meta["default_character_ref"]))
+
         return {
             "ok": True,
             "voice_id": vid,
             "voice_meta": updated_meta,
             "generation": gen,
+            "ref_text_changed": bool(cas_state["ref_text_changed"]),
+            "invalidated_qwen_prompt_paths": invalidated_prompts,
+            "cleared_previous_owner_voice_ids": cleared_owners,
         }
 
     def delete_voice(self, voice_id_or_path: str) -> Dict[str, Any]:

@@ -659,6 +659,7 @@ class _FakeQwenModel:
         text: List[str],
         language: List[str],
         voice_clone_prompt: List[Any],
+        non_streaming_mode: bool = False,
         max_new_tokens: int = 2048,
     ) -> Tuple[List[List[float]], int]:
         if not isinstance(voice_clone_prompt, list) or not voice_clone_prompt or isinstance(voice_clone_prompt[0], dict):
@@ -668,6 +669,7 @@ class _FakeQwenModel:
                 "text": list(text),
                 "language": list(language),
                 "prompt_type": type(voice_clone_prompt[0]).__name__,
+                "non_streaming_mode": bool(non_streaming_mode),
                 "max_new_tokens": max_new_tokens,
             }
         )
@@ -1453,6 +1455,8 @@ class TestGroup5Cell4EnginesAudioHygieneAndLoRA(unittest.TestCase):
             pt_path = res_base["prompt_pt_path"]
             self.assertIsNotNone(pt_path)
             self.assertTrue(Path(pt_path).is_file())
+            # FS-043 BUG-02: Qwen3-TTS Base clone MUST explicitly pass non_streaming_mode=True
+            self.assertTrue(base_model.clone_calls[-1]["non_streaming_mode"])
 
             # Reloading into matching 1b7 works and passes typed items (not raw dicts!)
             reloaded = self.ns["load_qwen_voice_clone_prompt"](
@@ -1963,7 +1967,8 @@ class TestGroup6Cell5LoopbackGCSWorkerE2E(unittest.TestCase):
                 )
                 mgr.heartbeat = hb3
 
-                # 7a. Clip-duration overflow -> DIALOGUE_EXCEEDS_CLIP_DURATION
+                # 7a. FS-043 EC-04: Standalone clip-duration overflow (4.90s > 4.85s for 5.0s tier)
+                # MUST complete non-destructively, persist WAV to GCS, and attach clip_fit warning metadata.
                 fake_vox.duration_sec = 4.90
                 j_over = vs_store.create_job(
                     {
@@ -1994,10 +1999,16 @@ class TestGroup6Cell5LoopbackGCSWorkerE2E(unittest.TestCase):
                         flush_sleep_sec=0.0,
                     )
                 over_doc = vs_store.get_job(j_over["job_id"])["job"]
-                self.assertEqual(over_doc["status"], "failed")
-                self.assertEqual(over_doc["error"]["code"], "DIALOGUE_EXCEEDS_CLIP_DURATION")
-                self.assertEqual(over_doc["error"]["details"]["recommended_clip_duration_sec"], 10.0)
-                self.assertEqual(over_doc["outputs"], [])
+                self.assertEqual(over_doc["status"], "completed")
+                self.assertEqual(len(over_doc["outputs"]), 1)
+                self.assertTrue(state.exists(over_doc["outputs"][0]["gcs_object_path"]))
+                clip_fit = over_doc["outputs"][0]["clip_fit"]
+                self.assertTrue(clip_fit["gated"])
+                self.assertFalse(clip_fit["fits"])
+                self.assertEqual(clip_fit["warning_code"], "DIALOGUE_EXCEEDS_TARGET_WINDOW")
+                self.assertEqual(clip_fit["recommended_clip_duration_sec"], 10.0)
+                self.assertEqual(clip_fit["recommended_num_frames"], 243)
+                self.assertTrue(any("DIALOGUE_EXCEEDS_TARGET_WINDOW" in w for w in (over_doc.get("warnings") or [])))
 
                 # 7b. Single-job CUDA OOM recovery -> returns to ready -> immediately following job succeeds!
                 self.ns["claim_voice_studio_session"](
