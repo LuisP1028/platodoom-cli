@@ -1,0 +1,12 @@
+LANGUAGE.md
+functional_specification_043.md
+platodoom/films.py
+platodoom/films_colab.py
+platodoom/voice_studio.py
+platodoom/dialogue_assembler.py
+platodoom/channels.py
+platodoom/episode_compiler.py
+platodoom/batch_queue.py
+tests/test_fs041_part3_voice_studio_api_and_ui.py
+tests/test_fs042_part2_custom_clip_builder_ui.py
+wayfinder/20261227T215018-258-wcsm/codebase-map.md
