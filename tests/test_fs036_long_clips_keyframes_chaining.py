@@ -37,7 +37,6 @@ from platodoom.channels import (
     CHAIN_CONTINUATION_PRESETS,
     CONTINUATION_OVERLAP_FRAMES,
     LEGACY_MONTAGE_CLIP_NUM_FRAMES,
-    MAX_CHAIN_RUN_FRAMES,
     MAX_CLIP_NUM_FRAMES,
     ChannelGCSStore,
     build_expected_summary_task_tags,
@@ -221,8 +220,7 @@ class TestFS036FrameGridAndChainingMath(unittest.TestCase):
         self.assertEqual(CANONICAL_CLIP_NUM_FRAMES, (124, 243, 362))
         self.assertEqual(LEGACY_MONTAGE_CLIP_NUM_FRAMES, (56, 73, 90, 107, 124))
         self.assertEqual(MAX_CLIP_NUM_FRAMES, 362)
-        self.assertEqual(MAX_CHAIN_RUN_FRAMES, 1440)
-        self.assertEqual(CONTINUATION_OVERLAP_FRAMES, 22)
+        self.assertEqual(CONTINUATION_OVERLAP_FRAMES, 39)
 
         for f in (124, 243, 362):
             self.assertEqual(validate_clip_num_frames(f, allowed_frames=CANONICAL_CLIP_NUM_FRAMES), f)
@@ -247,29 +245,50 @@ class TestFS036FrameGridAndChainingMath(unittest.TestCase):
     def test_continuation_window_math_and_overflow_rejection(self) -> None:
         self.assertEqual(
             resolve_clip_continuation(124, chain_from_previous=True),
-            {"overlap_frames": 22, "extension_frames": 119, "window_frames": 141},
+            {
+                "overlap_frames": 39,
+                "extension_frames": 102,
+                "window_frames": 141,
+                "overlap_video_tokens": 12,
+                "overlap_audio_tokens": 65,
+                "seam_video_holdback_frames": 5,
+            },
         )
         self.assertEqual(
             resolve_clip_continuation(243, chain_from_previous=True),
-            {"overlap_frames": 22, "extension_frames": 238, "window_frames": 260},
+            {
+                "overlap_frames": 39,
+                "extension_frames": 204,
+                "window_frames": 243,
+                "overlap_video_tokens": 12,
+                "overlap_audio_tokens": 65,
+                "seam_video_holdback_frames": 5,
+            },
         )
         self.assertEqual(
             resolve_clip_continuation(362, chain_from_previous=True),
-            {"overlap_frames": 22, "extension_frames": 340, "window_frames": 362},
+            {
+                "overlap_frames": 39,
+                "extension_frames": 306,
+                "window_frames": 345,
+                "overlap_video_tokens": 12,
+                "overlap_audio_tokens": 65,
+                "seam_video_holdback_frames": 5,
+            },
         )
         self.assertIsNone(resolve_clip_continuation(362, chain_from_previous=False))
 
-        self.assertAlmostEqual(effective_clip_visible_duration_sec(124, chain_from_previous=True), 4.96, places=2)
-        self.assertAlmostEqual(effective_clip_visible_duration_sec(243, chain_from_previous=True), 9.92, places=2)
-        self.assertAlmostEqual(effective_clip_visible_duration_sec(362, chain_from_previous=True), 14.17, places=2)
-        self.assertEqual(effective_clip_visible_frames(362, chain_from_previous=True), 340)
+        self.assertAlmostEqual(effective_clip_visible_duration_sec(124, chain_from_previous=True), 4.25, places=2)
+        self.assertAlmostEqual(effective_clip_visible_duration_sec(243, chain_from_previous=True), 8.50, places=2)
+        self.assertAlmostEqual(effective_clip_visible_duration_sec(362, chain_from_previous=True), 12.75, places=2)
+        self.assertEqual(effective_clip_visible_frames(362, chain_from_previous=True), 306)
 
-        # Raw continuation with overlap + extension = 22 + 357 = 379 > 362 -> CLIP_DURATION_EXCEEDS_TRAINED_LIMIT
+        # Raw continuation with overlap + extension = 39 + 357 = 396 > 362 -> CLIP_DURATION_EXCEEDS_TRAINED_LIMIT
         with self.assertRaises(FilmsValidationError) as ctx:
             resolve_clip_continuation(
                 362,
                 chain_from_previous=True,
-                raw_continuation={"overlap_frames": 22, "extension_frames": 357},
+                raw_continuation={"overlap_frames": 39, "extension_frames": 357},
             )
         self.assertEqual(ctx.exception.code, "CLIP_DURATION_EXCEEDS_TRAINED_LIMIT")
 
@@ -319,17 +338,19 @@ class TestFS036FrameGridAndChainingMath(unittest.TestCase):
                 "clips": clips,
             }
 
-        # 4 chained 15s clips: 362 + 340*3 = 1,382f <= 1,440f -> PASS
+        # 4 chained 15s clips: 362 + 306*3 = 1,280f -> PASS
         clips_4 = [_make_clip(1, chained=False)] + [_make_clip(i, chained=True) for i in (2, 3, 4)]
         validate_episode_manifest(_manifest_for(clips_4))
 
-        # 5th chained 15s clip: 1,722f > 1,440f -> CHAIN_RUN_DURATION_EXCEEDED
-        clips_5_over = clips_4 + [_make_clip(5, chained=True)]
-        with self.assertRaises(FilmsValidationError) as ctx:
-            validate_episode_manifest(_manifest_for(clips_5_over))
-        self.assertEqual(ctx.exception.code, "CHAIN_RUN_DURATION_EXCEEDED")
+        # FS-042: 5+ continuous chained 15s clips (362 + 306*4 = 1,586f > old 1,440f cap) now validate cleanly!
+        clips_5_long = clips_4 + [_make_clip(5, chained=True)]
+        validate_episode_manifest(_manifest_for(clips_5_long))
+        segs_5 = partition_episode_render_segments(clips_5_long)
+        self.assertEqual(len(segs_5), 1)
+        self.assertEqual(segs_5[0]["checkpoint_filename"], "chain_01_to_05.mp4")
+        self.assertEqual(segs_5[0]["total_visible_frames"], 1586)
 
-        # 24 clips structured as six 4-clip continuous chain runs (each 1,382f, unchained boundary resets run)
+        # 24 clips structured as six 4-clip continuous chain runs (each 1,280f, unchained boundary resets run)
         clips_24: List[Dict[str, Any]] = []
         for idx in range(1, 25):
             is_chained = ((idx - 1) % 4) != 0
@@ -343,7 +364,7 @@ class TestFS036FrameGridAndChainingMath(unittest.TestCase):
         segs = partition_episode_render_segments(clips_24)
         self.assertEqual(len(segs), 6)
         self.assertEqual(segs[0]["checkpoint_filename"], "chain_01_to_04.mp4")
-        self.assertEqual(segs[0]["total_visible_frames"], 1382)
+        self.assertEqual(segs[0]["total_visible_frames"], 1280)
         self.assertEqual(segs[-1]["checkpoint_filename"], "chain_21_to_24.mp4")
 
         # Legacy Seed Bank Montage 73f clip still validates cleanly
@@ -523,8 +544,18 @@ class TestFS036Ref2VAGrammarAndAllFourCompilers(unittest.TestCase):
         v_ms = (time.perf_counter() - t0) * 1000.0
         self.assertLess(v_ms, 200.0, f"Verbatim compile took {v_ms:.2f}ms (budget <= 200ms)")
         self.assertTrue(v_res["clip"]["chain_from_previous"])
-        self.assertEqual(v_res["clip"]["continuation"], {"overlap_frames": 22, "extension_frames": 340, "window_frames": 362})
-        self.assertAlmostEqual(v_res["clip"]["duration_sec"], 14.17, places=2)
+        self.assertEqual(
+            v_res["clip"]["continuation"],
+            {
+                "overlap_frames": 39,
+                "extension_frames": 306,
+                "window_frames": 345,
+                "overlap_video_tokens": 12,
+                "overlap_audio_tokens": 65,
+                "seam_video_holdback_frames": 5,
+            },
+        )
+        self.assertAlmostEqual(v_res["clip"]["duration_sec"], 12.75, places=2)
         self.assertIn("[video continuation + reference generation + keyframe completion + audio reference]", v_res["clip"]["prompt"])
 
         # 2. All 3 LLM backends (`agy-local`, `qwen3.8-27b`, `gemini`) verify Template B + continuity injection
@@ -595,7 +626,7 @@ class TestFS036Ref2VAGrammarAndAllFourCompilers(unittest.TestCase):
             self.assertIn("PRECEDING CLIP CONTINUITY CONTEXT", captured_prompts[0])
             self.assertIn("halts beside the fountain", captured_prompts[0])
             self.assertIn("[video continuation + reference generation + keyframe completion + audio reference]", res["clip"]["prompt"])
-            self.assertEqual(res["clip"]["continuation"]["window_frames"], 362)
+            self.assertEqual(res["clip"]["continuation"]["window_frames"], 345)
 
         # 3. reroll_single_clip also injects previous_clip continuity and enforces > 362 rejection
         ep_doc = {
@@ -730,13 +761,14 @@ class TestFS036LiveHttpApiAndStateTransitions(unittest.TestCase):
         self.assertEqual(code, 400, msg=body)
         self.assertEqual(body["code"], "INVALID_KEYFRAME_TIMESTAMP")
 
-        # 7. Chain cumulative run cap (> 1,440f) -> 400 CHAIN_RUN_DURATION_EXCEEDED
+        # 7. FS-042: Unlimited clip_index (> 24) and unlimited continuous chain (> 1,440f) -> 200 OK
         code, body = _post_compile({
-            "clip_index": 5, "visual_references": [person], "situation": "Keep running",
-            "num_frames": 362, "chain_from_previous": True, "chain_run_prior_frames": 1382, "verbatim": True,
+            "clip_index": 30, "visual_references": [person], "situation": "Keep running",
+            "num_frames": 362, "chain_from_previous": True, "chain_run_prior_frames": 5000, "verbatim": True,
         })
-        self.assertEqual(code, 400, msg=body)
-        self.assertEqual(body["code"], "CHAIN_RUN_DURATION_EXCEEDED")
+        self.assertEqual(code, 200, msg=body)
+        self.assertEqual(body["clip"]["clip_index"], 30)
+        self.assertTrue(body["clip"]["chain_from_previous"])
 
         # 8. Valid chained 15s Verbatim compile with middle_frame + end_frame -> 200 OK
         code, body = _post_compile({
@@ -745,11 +777,29 @@ class TestFS036LiveHttpApiAndStateTransitions(unittest.TestCase):
         })
         self.assertEqual(code, 200, msg=body)
         self.assertTrue(body["clip"]["chain_from_previous"])
-        self.assertEqual(body["clip"]["continuation"], {"overlap_frames": 22, "extension_frames": 340, "window_frames": 362})
+        self.assertEqual(
+            body["clip"]["continuation"],
+            {
+                "overlap_frames": 39,
+                "extension_frames": 306,
+                "window_frames": 345,
+                "overlap_video_tokens": 12,
+                "overlap_audio_tokens": 65,
+                "seam_video_holdback_frames": 5,
+            },
+        )
 
-        # 9. reindex_custom_clips resets chain_from_previous when moved to #1 or exceeding 1,440f
+        # 9. reindex_custom_clips resets chain_from_previous when moved to #1 while preserving unlimited chain runs
+        fs042_cont_362 = {
+            "overlap_frames": 39,
+            "extension_frames": 306,
+            "window_frames": 345,
+            "overlap_video_tokens": 12,
+            "overlap_audio_tokens": 65,
+            "seam_video_holdback_frames": 5,
+        }
         reindexed = reindex_custom_clips([
-            {"clip_index": 2, "num_frames": 362, "chain_from_previous": True, "continuation": {"overlap_frames": 22, "extension_frames": 340, "window_frames": 362}, "references": [person]},
+            {"clip_index": 2, "num_frames": 362, "chain_from_previous": True, "continuation": fs042_cont_362, "references": [person]},
             {"clip_index": 3, "num_frames": 362, "chain_from_previous": True, "references": [person]},
             {"clip_index": 4, "num_frames": 362, "chain_from_previous": True, "references": [person]},
             {"clip_index": 5, "num_frames": 362, "chain_from_previous": True, "references": [person]},
@@ -759,9 +809,9 @@ class TestFS036LiveHttpApiAndStateTransitions(unittest.TestCase):
         self.assertIsNone(reindexed[0]["continuation"])
         self.assertTrue(reindexed[1]["chain_from_previous"])
         self.assertTrue(reindexed[2]["chain_from_previous"])
-        self.assertTrue(reindexed[3]["chain_from_previous"])   # 362 + 340*3 = 1,382f OK
-        self.assertFalse(reindexed[4]["chain_from_previous"])  # 5th would be 1,722f > 1,440f -> auto-reset!
-        self.assertIsNone(reindexed[4]["continuation"])
+        self.assertTrue(reindexed[3]["chain_from_previous"])
+        self.assertTrue(reindexed[4]["chain_from_previous"])   # FS-042: unlimited continuous chains (no 1,440f reset!)
+        self.assertEqual(reindexed[4]["continuation"], fs042_cont_362)
 
     def test_web_api_both_routes_and_public_chaining_ban_and_keyframe_submission(self) -> None:
         bucket = "platodoom-fs036-webapi-test"
