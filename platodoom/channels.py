@@ -8,6 +8,7 @@ without mutating Spec 877's 4-folder `ensure_reference_folders()` invariant.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import copy
 from datetime import datetime, timezone
 import json
@@ -1543,6 +1544,16 @@ def resolve_aspect_ratio_dimensions(
     }
 
 
+_STRUCTURED_VOICE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
+_STRUCTURED_VOICE_MASTER_RE = re.compile(r"^refs/voices/([^/]+)/master_ref\.wav$", flags=re.IGNORECASE)
+_GENERIC_VOICE_SLOT_ID_RE = re.compile(r"^(?:voice|audio)[_\-\s]*\d+$", flags=re.IGNORECASE)
+
+
+def _humanize_voice_slug(slug: str) -> str:
+    cleaned = re.sub(r"[_\-]+", " ", str(slug or ""))
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 def _extract_canonical_ref_coords(
     raw_ref: Mapping[str, Any],
     *,
@@ -1579,7 +1590,9 @@ def _extract_canonical_ref_coords(
                 b_part, o_part = rest.split("/", 1)
                 uri_bucket = uri_bucket or (b_part.strip() or None)
                 object_path = o_part.strip()
-        elif decoded.startswith(("refs/", "channels/", "studio_assets/", "feeds/", "queue/", "submissions/")):
+        elif decoded.startswith(
+            ("refs/", "channels/", "studio_assets/", "feeds/", "queue/", "submissions/", "voice_studio/")
+        ):
             object_path = decoded
 
     if object_path:
@@ -1593,6 +1606,15 @@ def _extract_canonical_ref_coords(
         object_path = cleaned
 
     name = raw_name or (Path(object_path).name if object_path else "")
+    if not object_path and default_gcs_prefix.rstrip("/") == "refs/voices":
+        raw_voice_id = str(raw_ref.get("voice_id") or "").strip()
+        if raw_voice_id and _STRUCTURED_VOICE_ID_RE.fullmatch(raw_voice_id) and (
+            raw_ref.get("structured") is True
+            or name.lower() == "master_ref.wav"
+            or (not name and not _GENERIC_VOICE_SLOT_ID_RE.fullmatch(raw_voice_id))
+        ):
+            name = name or "master_ref.wav"
+            object_path = f"refs/voices/{raw_voice_id}/master_ref.wav"
     if not object_path and name:
         object_path = f"{default_gcs_prefix.rstrip('/')}/{name}"
 
@@ -2572,14 +2594,34 @@ def normalize_voice_language(raw_lang: Any) -> str:
 
 
 def clean_voice_label(ref: Mapping[str, Any], *, fallback: str = "voice") -> str:
-    """Derives a clean human-readable voice reference label (e.g. 'duke raspy')."""
+    """Derives a clean human-readable voice reference label (e.g. 'duke raspy' or 'Sir Galahad')."""
     explicit = str(ref.get("voice_label") or "").strip()
     if explicit:
         return explicit
+    display_name = str(ref.get("display_name") or "").strip()
+    if display_name:
+        return display_name
     raw_label = str(ref.get("label") or "").strip()
     if raw_label and not re.fullmatch(r"(?:voice|audio)\s*\d+", raw_label, flags=re.IGNORECASE):
         return raw_label
+
+    obj_path = str(ref.get("object_path") or "").strip()
+    if not obj_path:
+        gcs_uri = str(ref.get("gcs_uri") or "").strip()
+        if gcs_uri.startswith("gs://") and "/" in gcs_uri[5:]:
+            obj_path = gcs_uri[5:].split("/", 1)[1].strip()
+    m_struct = _STRUCTURED_VOICE_MASTER_RE.fullmatch(obj_path) if obj_path else None
+    if m_struct is not None:
+        humanized = _humanize_voice_slug(m_struct.group(1))
+        if humanized:
+            return humanized
+
     fname = os.path.basename(str(ref.get("drive_name") or ref.get("name") or "")).strip()
+    raw_voice_id = str(ref.get("voice_id") or "").strip()
+    if fname.lower() == "master_ref.wav" and raw_voice_id:
+        humanized = _humanize_voice_slug(raw_voice_id)
+        if humanized:
+            return humanized
     if fname:
         stem = os.path.splitext(fname)[0]
         cleaned = re.sub(r"[_\-]+", " ", stem)
@@ -6157,10 +6199,14 @@ def inspect_voice_audio_payload(
     filename: str = "voice.wav",
     *,
     max_bytes: int = MAX_VOICE_UPLOAD_BYTES,
+    min_duration_sec: float = MIN_VOICE_DURATION_SEC,
+    max_duration_sec: float = MAX_VOICE_DURATION_SEC,
+    tolerance_sec: float = VOICE_DURATION_TOLERANCE_SEC,
 ) -> Dict[str, Any]:
     """
-    Validates a MiniMax-H3 Voice Reference audio file (`.wav`, `.mp3`, `.m4a`, `.flac`, `.ogg`,
-    `<= 25 MiB`) and strictly enforces MiniMax-H3's `2–15s` voice sample window.
+    Validates a Voice Reference audio file (`.wav`, `.mp3`, `.m4a`, `.flac`, `.ogg`,
+    `<= max_bytes`) and enforces the configured duration window (defaults to MiniMax-H3's
+    `2–15s` ± `0.25s` voice sample window).
     """
     info = inspect_audio_payload(
         data,
@@ -6169,26 +6215,28 @@ def inspect_voice_audio_payload(
         allow_extended_formats=True,
     )
     dur = info.get("duration_sec")
+    min_dur = float(min_duration_sec)
+    max_dur = float(max_duration_sec)
+    tol = max(0.0, float(tolerance_sec))
     if dur is None or dur <= 0:
         raise FilmsValidationError(
             "INVALID_VOICE_DURATION",
             (
                 f"Could not determine duration of voice sample '{info['filename']}'. "
-                f"Upload a clean 2–15s .wav, .mp3, .m4a, .flac, or .ogg recording (install ffmpeg/ffprobe for compressed formats)."
+                f"Upload a clean {min_dur:.0f}–{max_dur:.0f}s .wav, .mp3, .m4a, .flac, or .ogg recording "
+                "(install ffmpeg/ffprobe for compressed formats)."
             ),
             status_code=400,
         )
-    if dur < (MIN_VOICE_DURATION_SEC - VOICE_DURATION_TOLERANCE_SEC) or dur > (
-        MAX_VOICE_DURATION_SEC + VOICE_DURATION_TOLERANCE_SEC
-    ):
+    if dur < (min_dur - tol) or dur > (max_dur + tol):
         raise FilmsValidationError(
             "INVALID_VOICE_DURATION",
             (
                 f"Voice sample '{info['filename']}' is {dur:.2f}s. "
-                f"MiniMax-H3 requires voice references between {MIN_VOICE_DURATION_SEC:.0f} and {MAX_VOICE_DURATION_SEC:.0f} seconds."
+                f"MiniMax-H3 requires voice references between {min_dur:.0f} and {max_dur:.0f} seconds."
             ),
             status_code=400,
-            details={"duration_sec": dur, "min_sec": MIN_VOICE_DURATION_SEC, "max_sec": MAX_VOICE_DURATION_SEC},
+            details={"duration_sec": dur, "min_sec": min_dur, "max_sec": max_dur},
         )
     return info
 
@@ -9706,6 +9754,9 @@ class ChannelGCSStore:
         *,
         category: str,
         asset_subfolder: Optional[str] = None,
+        structured_voice_id: Optional[str] = None,
+        voice_meta: Optional[Mapping[str, Any]] = None,
+        voice_sidecars: Optional[Mapping[str, Any]] = None,
     ) -> Dict[str, Any]:
         obj_path = str(meta.get("object_path") or "")
         enc_id = str(meta.get("id") or self._encode_id(obj_path))
@@ -9807,8 +9858,56 @@ class ChannelGCSStore:
             item["kind"] = "style"
         elif category == "voices":
             item["kind"] = "voice"
-            item["voice_label"] = clean_voice_label({"name": name})
             item["format"] = str(custom_md.get("format") or Path(name).suffix.lstrip(".").upper() or "AUDIO")
+            if structured_voice_id:
+                vmeta = voice_meta if isinstance(voice_meta, Mapping) else {}
+                vside = voice_sidecars if isinstance(voice_sidecars, Mapping) else {}
+                disp = str(vmeta.get("display_name") or custom_md.get("display_name") or "").strip()
+                humanized = _humanize_voice_slug(structured_voice_id) or structured_voice_id
+                eff_label = disp or humanized
+                item["structured"] = True
+                item["voice_id"] = structured_voice_id
+                item["display_name"] = disp or eff_label
+                item["voice_label"] = eff_label
+                item["origin"] = str(vmeta.get("origin") or custom_md.get("origin") or "").strip() or None
+                item["language"] = str(vmeta.get("language") or custom_md.get("language") or "").strip() or None
+                item["ref_text"] = str(vmeta.get("ref_text") or "")
+                item["design_instruct"] = str(vmeta.get("design_instruct") or "")
+
+                meta_has_lora = vmeta.get("has_lora") if "has_lora" in vmeta else None
+                side_has_lora = bool(vside.get("has_lora"))
+                has_lora = bool(meta_has_lora) if isinstance(meta_has_lora, bool) else side_has_lora
+                lora_pfx = str(vmeta.get("lora_gcs_prefix") or vside.get("lora_gcs_prefix") or "").strip() or None
+                if has_lora and not lora_pfx:
+                    lora_pfx = f"refs/voices/{structured_voice_id}/lora/"
+                item["has_lora"] = has_lora
+                item["lora_gcs_prefix"] = lora_pfx if has_lora else None
+
+                q_size = vmeta.get("qwen_prompt_model_size")
+                if not q_size:
+                    q_size = vside.get("qwen_prompt_model_size")
+                item["qwen_prompt_model_size"] = str(q_size).strip() if q_size else None
+
+                raw_char_ref = vmeta.get("default_character_ref")
+                item["default_character_ref"] = str(raw_char_ref).strip() if raw_char_ref else None
+                item["cleanup_applied"] = bool(vmeta.get("cleanup_applied", False))
+                item["meta_object_path"] = vside.get("meta_object_path")
+                item["raw_upload_object_path"] = vside.get("raw_upload_object_path")
+                item["qwen_prompt_object_path"] = vside.get("qwen_prompt_object_path")
+
+                raw_dur = vmeta.get("duration_sec")
+                if not isinstance(raw_dur, bool) and isinstance(raw_dur, (int, float)) and float(raw_dur) > 0:
+                    item["duration_sec"] = round(float(raw_dur), 6)
+                raw_sr = vmeta.get("sample_rate")
+                if not isinstance(raw_sr, bool) and isinstance(raw_sr, (int, float)) and int(raw_sr) > 0:
+                    item["sample_rate"] = int(raw_sr)
+                if vmeta.get("created_at"):
+                    item["created_at"] = str(vmeta["created_at"])
+                if vmeta.get("updated_at"):
+                    item["updated_at"] = str(vmeta["updated_at"])
+            else:
+                item["structured"] = False
+                item["voice_label"] = clean_voice_label({"name": name, "object_path": obj_path})
         elif category == "videos":
             item["kind"] = "video"
             if custom_md.get("default_target_description"):
@@ -9824,7 +9923,10 @@ class ChannelGCSStore:
         include_asset_subfolders: bool = True,
     ) -> Dict[str, Any]:
         """
-        Lists shared `gs://<bucket>/refs/` objects in a single GCS prefix listing call.
+        Lists shared `gs://<bucket>/refs/` objects in a single GCS prefix listing call
+        with zero `head_object()` calls. Supports both legacy flat `refs/voices/*.<ext>`
+        and FS-041 structured `refs/voices/<voice_id>/master_ref.wav` folders without
+        leaking sidecars (`voice_meta.json`, `raw_upload.*`, `qwen_prompt_*.pt`, `lora/*`).
         """
         gcs = self._gcs()
         bucket = gcs.require_bucket()
@@ -9843,6 +9945,8 @@ class ChannelGCSStore:
         if include_voices or cat_filter == "voices":
             categories["voices"] = []
         asset_subfolders: Dict[str, List[Dict[str, Any]]] = {sub: [] for sub in VALID_ASSET_SUBFOLDERS}
+
+        structured_voices: Dict[str, Dict[str, Any]] = {}
 
         for meta in listed.get("items") or []:
             obj_path = str(meta.get("object_path") or "")
@@ -9864,9 +9968,95 @@ class ChannelGCSStore:
                     item = self._item_from_gcs_ref_meta(meta, category="assets", asset_subfolder="props")
                     categories["assets"].append(item)
                     asset_subfolders["props"].append(item)
+            elif cat == "voices":
+                if len(parts) == 3:
+                    fname = parts[2]
+                    if fname.startswith(".") or Path(fname).suffix.lower() not in _EXTENDED_VOICE_AUDIO_EXTS:
+                        continue
+                    item = self._item_from_gcs_ref_meta(meta, category="voices")
+                    categories["voices"].append(item)
+                else:
+                    vid = parts[2]
+                    if not vid or vid.startswith("."):
+                        continue
+                    bucket_entry = structured_voices.setdefault(
+                        vid,
+                        {
+                            "master_meta": None,
+                            "meta_object_path": None,
+                            "raw_upload_object_path": None,
+                            "qwen_prompt_1b7_path": None,
+                            "qwen_prompt_0b6_path": None,
+                            "has_lora_weights": False,
+                            "has_lora_config": False,
+                        },
+                    )
+                    if len(parts) == 4:
+                        leaf_l = parts[3].lower()
+                        if leaf_l == "master_ref.wav":
+                            bucket_entry["master_meta"] = meta
+                        elif leaf_l == "voice_meta.json":
+                            bucket_entry["meta_object_path"] = obj_path
+                        elif leaf_l.startswith("raw_upload."):
+                            bucket_entry["raw_upload_object_path"] = obj_path
+                        elif leaf_l == "qwen_prompt_1b7.pt":
+                            bucket_entry["qwen_prompt_1b7_path"] = obj_path
+                        elif leaf_l == "qwen_prompt_0b6.pt":
+                            bucket_entry["qwen_prompt_0b6_path"] = obj_path
+                    elif len(parts) == 5 and parts[3].lower() == "lora":
+                        leaf_l = parts[4].lower()
+                        if leaf_l == "lora_weights.safetensors":
+                            bucket_entry["has_lora_weights"] = True
+                        elif leaf_l == "lora_config.json":
+                            bucket_entry["has_lora_config"] = True
             else:
                 item = self._item_from_gcs_ref_meta(meta, category=cat)
                 categories[cat].append(item)
+
+        if "voices" in categories and structured_voices:
+            valid_structured = {
+                vid: rec for vid, rec in structured_voices.items() if rec.get("master_meta") is not None
+            }
+            meta_targets: List[Tuple[str, str]] = [
+                (vid, str(rec["meta_object_path"]))
+                for vid, rec in valid_structured.items()
+                if rec.get("meta_object_path")
+            ]
+            hydrated_metas: Dict[str, Optional[Dict[str, Any]]] = {}
+            if meta_targets:
+                def _fetch_voice_meta(pair: Tuple[str, str]) -> Tuple[str, Optional[Dict[str, Any]]]:
+                    v_id, m_path = pair
+                    try:
+                        doc, _ = gcs.get_json(m_path, default=None)
+                        return v_id, (doc if isinstance(doc, dict) else None)
+                    except Exception:
+                        return v_id, None
+
+                workers = max(1, min(8, len(meta_targets)))
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    for v_id, doc in pool.map(_fetch_voice_meta, meta_targets):
+                        hydrated_metas[v_id] = doc
+
+            for vid, rec in valid_structured.items():
+                has_lora = bool(rec.get("has_lora_weights") and rec.get("has_lora_config"))
+                q_path = rec.get("qwen_prompt_1b7_path") or rec.get("qwen_prompt_0b6_path")
+                q_size = "1b7" if rec.get("qwen_prompt_1b7_path") else ("0b6" if rec.get("qwen_prompt_0b6_path") else None)
+                sidecars = {
+                    "meta_object_path": rec.get("meta_object_path"),
+                    "raw_upload_object_path": rec.get("raw_upload_object_path"),
+                    "qwen_prompt_object_path": q_path,
+                    "qwen_prompt_model_size": q_size,
+                    "has_lora": has_lora,
+                    "lora_gcs_prefix": f"refs/voices/{vid}/lora/" if has_lora else None,
+                }
+                item = self._item_from_gcs_ref_meta(
+                    rec["master_meta"],
+                    category="voices",
+                    structured_voice_id=vid,
+                    voice_meta=hydrated_metas.get(vid),
+                    voice_sidecars=sidecars,
+                )
+                categories["voices"].append(item)
 
         for key in categories:
             categories[key].sort(key=lambda x: str(x.get("modified_time") or ""), reverse=True)
@@ -10421,12 +10611,23 @@ class ChannelGCSStore:
         if not obj_path:
             raw_id = str(ref.get("id") or ref.get("drive_file_id") or "").strip()
             decoded = urllib.parse.unquote(raw_id)
-            if decoded.startswith(("refs/", "channels/", "studio_assets/", "feeds/", "platodoomsocial/")):
+            if decoded.startswith(
+                ("refs/", "channels/", "studio_assets/", "feeds/", "platodoomsocial/", "voice_studio/")
+            ):
                 obj_path = decoded
         name = str(ref.get("name") or ref.get("drive_name") or "").strip()
+        if not obj_path and default_prefix.rstrip("/") == "refs/voices":
+            raw_voice_id = str(ref.get("voice_id") or "").strip()
+            if raw_voice_id and _STRUCTURED_VOICE_ID_RE.fullmatch(raw_voice_id) and (
+                ref.get("structured") is True
+                or name.lower() == "master_ref.wav"
+                or (not name and not _GENERIC_VOICE_SLOT_ID_RE.fullmatch(raw_voice_id))
+            ):
+                name = name or "master_ref.wav"
+                obj_path = f"refs/voices/{raw_voice_id}/master_ref.wav"
         if not obj_path and name:
             obj_path = f"{default_prefix.rstrip('/')}/{name}"
-        label = str(ref.get("label") or name or obj_path or "asset")
+        label = str(ref.get("label") or ref.get("display_name") or ref.get("voice_label") or name or obj_path or "asset")
         return obj_path, label
 
     def validate_episode_assets_on_gcs(self, manifest: Mapping[str, Any]) -> Dict[str, Any]:

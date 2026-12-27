@@ -179,6 +179,7 @@ RUNTIME_BUNDLE_MANIFEST: Tuple[str, ...] = (
     "platodoom/tools.py",
     "platodoom/vision.py",
     "platodoom/visual_styles.py",
+    "platodoom/voice_studio.py",
     "platodoom/watermark.py",
     "platodoom/web_api.py",
     "platodoom/assets/platodoom_logo.png",
