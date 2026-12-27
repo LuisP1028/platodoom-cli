@@ -6111,6 +6111,184 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   .voc-tier-badge-t4 {{ background: var(--amber-soft); color: #fde68a; border-color: rgba(245, 158, 11, 0.45); }}
   .voc-tier-badge-l4 {{ background: var(--green-soft); color: #bbf7d0; border-color: rgba(34, 197, 94, 0.45); }}
   .voc-tier-badge-a100 {{ background: var(--violet-soft); color: #ddd6fe; border-color: rgba(167, 139, 250, 0.45); }}
+
+  /* FS-043 Part 3: Voice Studio Hardening + Episode Studio Dialogue Bridge UI */
+  .voc-workflow-card {{
+    padding: 12px; border-radius: 9px; background: var(--bg-inset);
+    border: 1px solid var(--border-strong); display: flex; flex-direction: column; gap: 8px;
+  }}
+  .voc-workflow-card + .voc-workflow-card {{ margin-top: 12px; }}
+  .voc-workflow-card-head {{
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+  }}
+  .voc-rate-pill {{
+    margin-top: 5px; padding: 5px 8px; border-radius: 6px;
+    font-family: var(--mono); font-size: 10.5px; line-height: 1.38;
+    border: 1px solid var(--border); background: var(--bg-inset); color: var(--text-dim);
+  }}
+  .voc-rate-pill.ok {{
+    background: var(--green-soft); border-color: rgba(34, 197, 94, 0.45); color: #bbf7d0;
+  }}
+  .voc-rate-pill.warn {{
+    background: var(--amber-soft); border-color: rgba(245, 158, 11, 0.45); color: #fde68a;
+  }}
+  .voc-rate-pill.error {{
+    background: rgba(220, 38, 38, 0.16); border-color: rgba(239, 68, 68, 0.55); color: #fecaca;
+  }}
+  .voc-asr-banner {{
+    margin-bottom: 8px; padding: 7px 9px; border-radius: 6px;
+    font-size: 11px; line-height: 1.4; border: 1px solid var(--border);
+  }}
+  .voc-asr-banner.ok {{
+    background: rgba(56, 189, 248, 0.10); border-color: rgba(56, 189, 248, 0.40); color: #bae6fd;
+  }}
+  .voc-asr-banner.warn {{
+    background: var(--amber-soft); border-color: rgba(245, 158, 11, 0.50); color: #fde68a;
+  }}
+  .voc-ec16-badge {{
+    background: var(--amber-soft); color: #fde68a; border-color: rgba(245, 158, 11, 0.45);
+  }}
+  .kc-char-voice-wrap {{
+    display: inline-flex; align-items: center; gap: 4px; margin-left: 4px;
+    padding: 1px 5px; border-radius: 5px;
+    background: rgba(167, 139, 250, 0.14); border: 1px solid rgba(167, 139, 250, 0.35);
+    font-size: 10px; color: #ddd6fe;
+  }}
+  .kc-char-voice-wrap.unbound {{
+    background: rgba(148, 163, 184, 0.10); border-color: rgba(148, 163, 184, 0.30); color: var(--text-dim);
+  }}
+  .kc-char-voice-select {{
+    max-width: 145px; padding: 1px 4px; border-radius: 4px; font-size: 10px;
+    background: var(--bg-inset); color: var(--text); border: 1px solid var(--border-strong);
+    cursor: pointer;
+  }}
+  .kc-ec16-notice {{
+    margin-top: 6px; padding: 7px 10px; border-radius: 6px;
+    background: var(--amber-soft); border: 1px solid rgba(245, 158, 11, 0.45);
+    font-size: 11px; color: #fde68a; line-height: 1.4;
+  }}
+  .kc-dialogue-track-box {{
+    margin: 8px 0; border-radius: 8px; border: 1px solid var(--border-strong);
+    background: rgba(15, 23, 42, 0.55); overflow: hidden;
+  }}
+  .kc-dialogue-track-box.is-locked {{
+    border-color: rgba(56, 189, 248, 0.50);
+  }}
+  .kc-dt-summary {{
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 8px; padding: 8px 11px; cursor: pointer; list-style: none;
+    background: rgba(30, 41, 59, 0.55); font-size: 12px; font-weight: 600; color: var(--text);
+  }}
+  .kc-dt-summary::-webkit-details-marker {{ display: none; }}
+  .kc-dt-summary-left {{ display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }}
+  .kc-dt-lock-badge {{
+    display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 999px;
+    background: rgba(34, 197, 94, 0.16); border: 1px solid rgba(34, 197, 94, 0.50);
+    font-family: var(--mono); font-size: 10px; font-weight: 700; color: #bbf7d0;
+  }}
+  .kc-dt-body {{
+    padding: 10px 11px; display: flex; flex-direction: column; gap: 9px;
+    border-top: 1px solid var(--border);
+  }}
+  .kc-dt-add-bar {{
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+    padding: 7px 8px; border-radius: 6px; background: var(--bg-inset); border: 1px solid var(--border);
+  }}
+  .kc-dt-add-bar select {{
+    padding: 4px 6px; border-radius: 5px; font-size: 11px;
+    background: var(--bg-card); color: var(--text); border: 1px solid var(--border-strong);
+  }}
+  .kc-dt-inline-gen {{
+    padding: 9px 10px; border-radius: 7px; background: var(--bg-inset);
+    border: 1px solid rgba(56, 189, 248, 0.35); display: flex; flex-direction: column; gap: 7px;
+  }}
+  .kc-dt-offline-banner {{
+    padding: 8px 10px; border-radius: 6px;
+    background: var(--amber-soft); border: 1px solid rgba(245, 158, 11, 0.45);
+    font-size: 11px; color: #fde68a; display: flex; flex-wrap: wrap;
+    align-items: center; justify-content: space-between; gap: 8px;
+  }}
+  .kc-dt-lines {{ display: flex; flex-direction: column; gap: 7px; }}
+  .kc-dt-line-row {{
+    padding: 8px 9px; border-radius: 7px; background: var(--bg-card);
+    border: 1px solid var(--border); display: flex; flex-direction: column; gap: 6px;
+  }}
+  .kc-dt-line-row.has-error {{ border-color: rgba(239, 68, 68, 0.55); }}
+  .kc-dt-line-top {{
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px;
+  }}
+  .kc-dt-line-controls {{
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+    font-family: var(--mono); font-size: 10.5px; color: var(--text-dim);
+  }}
+  .kc-dt-line-controls input[type="number"] {{
+    width: 68px; padding: 3px 5px; border-radius: 4px; font-family: var(--mono); font-size: 11px;
+    background: var(--bg-inset); color: var(--text); border: 1px solid var(--border-strong);
+  }}
+  .kc-dt-line-controls select {{
+    padding: 3px 6px; border-radius: 4px; font-size: 11px;
+    background: var(--bg-inset); color: var(--text); border: 1px solid var(--border-strong);
+  }}
+  .kc-dt-text-input {{
+    width: 100%; padding: 5px 7px; border-radius: 5px; font-size: 12px;
+    background: var(--bg-inset); color: var(--text); border: 1px solid var(--border-strong);
+  }}
+  .kc-dt-overlap-pill {{
+    padding: 1px 6px; border-radius: 999px; font-family: var(--mono); font-size: 10px;
+    background: var(--amber-soft); border: 1px solid rgba(245, 158, 11, 0.50); color: #fde68a;
+  }}
+  .kc-dt-missing-pill {{
+    padding: 1px 6px; border-radius: 999px; font-family: var(--mono); font-size: 10px;
+    background: rgba(220, 38, 38, 0.18); border: 1px solid rgba(239, 68, 68, 0.55); color: #fecaca;
+  }}
+  .kc-dt-timeline-wrap {{
+    padding: 8px 9px; border-radius: 7px; background: var(--bg-inset); border: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 6px;
+  }}
+  .kc-dt-timeline-bar {{
+    position: relative; height: 26px; border-radius: 5px; overflow: hidden;
+    background: rgba(15, 23, 42, 0.85); border: 1px solid var(--border-strong);
+  }}
+  .kc-dt-timeline-seg {{
+    position: absolute; top: 3px; bottom: 3px; border-radius: 4px;
+    font-family: var(--mono); font-size: 9.5px; font-weight: 700; color: #0f172a;
+    padding: 0 4px; display: flex; align-items: center; overflow: hidden;
+    white-space: nowrap; text-overflow: ellipsis; opacity: 0.92;
+  }}
+  .kc-dt-timeline-seg.overflow {{
+    background: #f87171 !important; color: #450a0a; border: 1px solid #fecaca;
+  }}
+  .kc-dt-timeline-margin {{
+    position: absolute; top: 0; bottom: 0; width: 0;
+    border-left: 2px dashed rgba(245, 158, 11, 0.85); pointer-events: none;
+  }}
+  .kc-dt-timeline-meta {{
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 8px; font-family: var(--mono); font-size: 11px; color: var(--text-dim);
+  }}
+  .kc-dt-timeline-meta.fits {{ color: #bbf7d0; }}
+  .kc-dt-timeline-meta.overflow {{ color: #fecaca; }}
+  .kc-dt-assemble-row {{
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  }}
+  .kc-dt-status-box {{
+    padding: 7px 9px; border-radius: 6px; font-family: var(--mono); font-size: 10.5px;
+    line-height: 1.4; background: var(--bg-inset); border: 1px solid var(--border); color: var(--text-dim);
+  }}
+  .kc-dt-status-box.ok {{
+    background: var(--green-soft); border-color: rgba(34, 197, 94, 0.45); color: #bbf7d0;
+  }}
+  .kc-dt-status-box.error {{
+    background: rgba(220, 38, 38, 0.16); border-color: rgba(239, 68, 68, 0.55); color: #fecaca;
+  }}
+  .kc-dt-assembled-audio {{ width: 100%; height: 34px; display: block; }}
+  .kc-pick-take-list {{
+    display: flex; flex-direction: column; gap: 8px; max-height: 52vh; overflow-y: auto;
+  }}
+  .kc-pick-take-card {{
+    padding: 9px 10px; border-radius: 7px; background: var(--bg-inset);
+    border: 1px solid var(--border); display: flex; flex-direction: column; gap: 6px;
+  }}
 </style>
 </head>
 <body>
@@ -7693,21 +7871,24 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
               <div class="field">
                 <label>Cloning &amp; Synthesis Mode</label>
                 <div class="img-tier-group" role="group" aria-label="Synthesis Mode" style="display:flex;width:100%;">
-                  <button id="vocSynthModeUltimateBtn" type="button" class="img-tier-btn active" style="flex:1;" data-voc-synth="ultimate_clone">VoxCPM2 Ultimate</button>
-                  <button id="vocSynthModeControllableBtn" type="button" class="img-tier-btn" style="flex:1;" data-voc-synth="controllable_clone">VoxCPM2 Controllable</button>
+                  <button id="vocSynthModeUltimateBtn" type="button" class="img-tier-btn" style="flex:1;" data-voc-synth="ultimate_clone">VoxCPM2 Ultimate</button>
+                  <button id="vocSynthModeControllableBtn" type="button" class="img-tier-btn active" style="flex:1;" data-voc-synth="controllable_clone">VoxCPM2 Controllable</button>
                   <button id="vocSynthModeQwenBaseBtn" type="button" class="img-tier-btn" style="flex:1;" data-voc-synth="voice_clone">Qwen3-TTS 1.7B-Base</button>
                 </div>
+                <div class="voc-formula-hint" style="margin-top:4px;">Default <strong>VoxCPM2 Controllable</strong> requires zero reference transcript &amp; supports acting mood cues. Switch to Ultimate or Qwen3-TTS ICL only when you have an exact word-for-word transcript (0.0s to end).</div>
               </div>
 
               <div id="vocSynthControlWrap" class="field">
-                <label id="vocSynthControlLabel" for="vocSynthControlInput" style="display:none;">Acting / Mood Cue (VoxCPM2 Controllable Cloning)</label>
-                <input id="vocSynthControlInput" type="text" placeholder="e.g. whispering, slightly faster, tense" disabled style="display:none;">
-                <div id="vocSynthControlGuardNote" class="voc-guard-note" role="status">Mood cue disabled in Ultimate Cloning (prevents VoxCPM2 from speaking control text aloud &mdash; switch to Controllable Cloning for acting cues).</div>
+                <label id="vocSynthControlLabel" for="vocSynthControlInput">Acting / Mood Cue (VoxCPM2 Controllable Cloning)</label>
+                <input id="vocSynthControlInput" type="text" placeholder="e.g. whispering, slightly faster, tense">
+                <div id="vocSynthControlGuardNote" class="voc-guard-note" role="status" style="display:none;">Mood cue disabled in Ultimate Cloning (prevents VoxCPM2 from speaking control text aloud &mdash; switch to Controllable Cloning for acting cues).</div>
               </div>
 
-              <div id="vocSynthRefTextWrap" class="field">
+              <div id="vocSynthRefTextWrap" class="field" style="display:none;">
                 <label for="vocSynthRefTextInput">Verbatim Reference Transcript (ref_text)</label>
+                <div class="voc-formula-hint" style="margin-bottom:4px;">Required for Ultimate / Qwen3-TTS ICL: exact word-for-word transcript from 0.0s to end</div>
                 <textarea id="vocSynthRefTextInput" rows="2" placeholder="Exact spoken transcript of the reference voice clip..."></textarea>
+                <div id="vocSynthRefRatePill" class="voc-rate-pill" style="display:none;" role="status" aria-live="polite"></div>
               </div>
 
               <div id="vocSynthLangWrap" class="field" style="display:none;">
@@ -7750,12 +7931,21 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
               <div class="field">
                 <label for="vocSynthClipTierSelect">Target MiniMax-H3 Clip Window</label>
                 <select id="vocSynthClipTierSelect">
-                  <option value="">None (No clip gate)</option>
-                  <option value="5" selected>5s (124f &middot; max 4.85s)</option>
-                  <option value="10">10s (243f &middot; max 9.85s)</option>
-                  <option value="15">15s (362f &middot; max 14.85s)</option>
+                  <option value="" selected>None (No clip gate)</option>
+                  <optgroup label="Standalone (MiniMax-H3)">
+                    <option value="5">5s (124f &middot; max 4.85s)</option>
+                    <option value="10">10s (243f &middot; max 9.85s)</option>
+                    <option value="15">15s (362f &middot; max 14.85s)</option>
+                  </optgroup>
+                  <optgroup label="Chained Continuation (FS-042 51m)">
+                    <option value="4.25">4.25s (102f &middot; max 4.10s)</option>
+                    <option value="6.375">6.38s (153f &middot; max 6.22s)</option>
+                    <option value="8.5">8.50s (204f &middot; max 8.35s)</option>
+                    <option value="10.625">10.63s (255f &middot; max 10.48s)</option>
+                    <option value="12.75">12.75s (306f &middot; max 12.60s)</option>
+                  </optgroup>
                 </select>
-                <div id="vocSynthClipFitPreview" class="voc-clip-fit-box" role="status" aria-live="polite">5s (124f) window &middot; max 4.85s dialogue (0.15s safety margin).</div>
+                <div id="vocSynthClipFitPreview" class="voc-clip-fit-box" role="status" aria-live="polite">No clip duration gate selected &mdash; full-length WAV preserved.</div>
               </div>
 
               <div class="img-submit-row">
@@ -7770,32 +7960,52 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
               <span class="meta-chip">VoxCPM2 &middot; 16 kHz in &rarr; 48 kHz out</span>
             </div>
             <div class="panel-body">
-              <div style="font-size:12px;font-weight:700;color:var(--text);margin-bottom:8px;">1. Pre-Clone Audio Hygiene Cleanup</div>
-              <div id="vocCleanupUploadZone" class="img-upload-zone" tabindex="0" role="button" aria-label="Upload raw voice recording for cleanup">
-                <strong>Upload Raw Voice Recording</strong>
-                <span>WAV, MP3, M4A, FLAC, or OGG (3&ndash;30s clone ref &le; 25 MiB; dereverb + DeepFilterNet + -17 LUFS FFmpeg mastering)</span>
-                <input id="vocCleanupFileInput" type="file" accept="audio/*,.wav,.mp3,.m4a,.flac,.ogg" style="display:none;">
-              </div>
-              <div id="vocCleanupUploadedMeta" class="voc-formula-hint" style="margin-top:6px;">No raw audio uploaded yet.</div>
-              <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:8px;">
-                <button id="vocCleanupRunBtn" type="button" class="btn-sm btn-primary" disabled>Clean Audio on Colab</button>
+              <div id="vocQuickCloneCard" class="voc-workflow-card">
+                <div class="voc-workflow-card-head">
+                  <span style="font-size:12.5px;font-weight:700;color:var(--text);">Quick Voice Clone (No LoRA Needed)</span>
+                  <span class="meta-chip voc-tier-badge-l4">1 Clip &middot; 3&ndash;30s (5&ndash;12s recommended)</span>
+                </div>
+                <div class="voc-formula-hint">Clean one raw voice clip with dereverb + DeepFilterNet + Whisper auto-transcription, then lock directly to <code>refs/voices/</code> for instant zero-shot cloning.</div>
+                <div id="vocCleanupUploadZone" class="img-upload-zone" tabindex="0" role="button" aria-label="Upload raw voice recording for cleanup">
+                  <strong>Upload Raw Voice Recording</strong>
+                  <span>WAV, MP3, M4A, FLAC, or OGG (3&ndash;30s clone ref &le; 25 MiB; dereverb + DeepFilterNet + -17 LUFS FFmpeg mastering)</span>
+                  <input id="vocCleanupFileInput" type="file" accept="audio/*,.wav,.mp3,.m4a,.flac,.ogg" style="display:none;">
+                </div>
+                <div id="vocCleanupUploadedMeta" class="voc-formula-hint">No raw audio uploaded yet.</div>
+                <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+                  <button id="vocCleanupRunBtn" type="button" class="btn-sm btn-primary" disabled>Clean Audio on Colab</button>
+                </div>
+
+                <div id="vocCleanupResultWrap" style="display:none;padding:9px;border-radius:7px;background:var(--bg-card);border:1px solid var(--border);">
+                  <div id="vocCleanupAsrStatusBanner" class="voc-asr-banner" style="display:none;" role="status" aria-live="polite"></div>
+                  <div id="vocCleanupMetricsRow" class="voc-chip-row" style="margin-bottom:6px;"></div>
+                  <audio id="vocCleanupPreviewAudio" class="voc-audio-player" controls preload="none"></audio>
+                  <div class="field" style="margin-top:8px;margin-bottom:8px;">
+                    <label for="vocCleanupRefTextInput">Editable Verbatim Transcript (ref_text)</label>
+                    <textarea id="vocCleanupRefTextInput" rows="2" placeholder="Enter exact verbatim words spoken in the cleaned clip..."></textarea>
+                    <div id="vocCleanupRefRatePill" class="voc-rate-pill" style="display:none;" role="status" aria-live="polite"></div>
+                  </div>
+                  <div class="img-controls-row" style="margin-bottom:6px;">
+                    <div class="field" style="margin-bottom:0;">
+                      <label for="vocCleanupTrimStartInput">Optional Trim Start (s)</label>
+                      <input id="vocCleanupTrimStartInput" type="number" min="0" step="0.1" placeholder="0.0">
+                    </div>
+                    <div class="field" style="margin-bottom:0;">
+                      <label for="vocCleanupTrimEndInput">Optional Trim End (s)</label>
+                      <input id="vocCleanupTrimEndInput" type="number" min="3" step="0.1" placeholder="e.g. 10.0">
+                    </div>
+                  </div>
+                  <div class="voc-formula-hint" style="margin-bottom:8px;">Optional 3.0&ndash;30.0s excerpt on lock; 5&ndash;12s recommended for cleanest cloning.</div>
+                  <button id="vocCleanupLockBtn" type="button" class="btn-sm btn-success">Lock Cleaned Voice</button>
+                </div>
               </div>
 
-              <div id="vocCleanupResultWrap" style="display:none;margin-top:10px;padding:9px;border-radius:7px;background:var(--bg-inset);border:1px solid var(--border);">
-                <div id="vocCleanupMetricsRow" class="voc-chip-row" style="margin-bottom:6px;"></div>
-                <audio id="vocCleanupPreviewAudio" class="voc-audio-player" controls preload="none"></audio>
-                <div class="field" style="margin-top:8px;margin-bottom:8px;">
-                  <label for="vocCleanupRefTextInput">Editable Verbatim Transcript (ref_text)</label>
-                  <textarea id="vocCleanupRefTextInput" rows="2" placeholder="Enter exact verbatim words spoken in the cleaned clip..."></textarea>
+              <div id="vocOptionalLoraCard" class="voc-workflow-card">
+                <div class="voc-workflow-card-head">
+                  <span style="font-size:12.5px;font-weight:700;color:var(--text);">Optional Own-Voice LoRA Fine-Tuning</span>
+                  <span class="meta-chip">Optional &middot; Multiple Clips (1&ndash;10 min) &middot; L4 / A100</span>
                 </div>
-                <button id="vocCleanupLockBtn" type="button" class="btn-sm btn-success">Lock Cleaned Voice</button>
-              </div>
-
-              <div class="voc-sub-section">
-                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">
-                  <span style="font-size:12px;font-weight:700;color:var(--text);">2. Train VoxCPM2 Own-Voice LoRA</span>
-                  <span class="meta-chip">VoxCPM2 Only &middot; L4 / A100</span>
-                </div>
+                <div class="voc-formula-hint">Only needed when you want to fine-tune a dedicated VoxCPM2 adapter on 1&ndash;10 minutes of multi-clip speech (&ge; 60s hard minimum). Not required for standard voice cloning.</div>
 
                 <div id="vocLoraT4GuardBanner" class="voc-t4-banner" role="alert" style="display:none;">
                   VoxCPM2 LoRA training is disabled on NVIDIA T4 (16 GiB, inference only). Switch Colab runtime to L4 (24 GiB) or A100 (40+ GiB) to train LoRA adapters.
@@ -8102,6 +8312,17 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         <div class="field">
           <label for="vocLockRefTextInput">Verbatim Reference Transcript (ref_text)</label>
           <textarea id="vocLockRefTextInput" rows="2" placeholder="Exact spoken words in the locked master_ref.wav..."></textarea>
+          <div id="vocLockRefRatePill" class="voc-rate-pill" style="display:none;" role="status" aria-live="polite"></div>
+        </div>
+        <div class="modal-row-2">
+          <div class="field">
+            <label for="vocLockTrimStartInput">Optional Trim Start (s)</label>
+            <input id="vocLockTrimStartInput" type="number" min="0" step="0.1" placeholder="Leave blank for full clip">
+          </div>
+          <div class="field">
+            <label for="vocLockTrimEndInput">Optional Trim End (s)</label>
+            <input id="vocLockTrimEndInput" type="number" min="3" step="0.1" placeholder="3.0–30.0s (5–12s best)">
+          </div>
         </div>
         <div class="modal-row-2">
           <div class="field">
@@ -8127,10 +8348,16 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             </select>
           </div>
         </div>
-        <label class="voc-check-pill" for="vocLockOverwriteCheck">
-          <input id="vocLockOverwriteCheck" type="checkbox">
-          <span>Overwrite existing voice_id if present</span>
-        </label>
+        <div style="display:flex;flex-wrap:wrap;gap:8px;">
+          <label class="voc-check-pill" for="vocLockOverwriteCheck">
+            <input id="vocLockOverwriteCheck" type="checkbox">
+            <span>Overwrite existing voice_id if present</span>
+          </label>
+          <label class="voc-check-pill" for="vocLockClearPrevOwnerCheck">
+            <input id="vocLockClearPrevOwnerCheck" type="checkbox" checked>
+            <span>Reassign character if another voice owns it</span>
+          </label>
+        </div>
       </div>
       <div class="modal-footer">
         <button id="vocLockCancelBtn" type="button" class="btn-ghost">Cancel</button>
@@ -8140,7 +8367,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   </div>
 
   <div id="vocEditVoiceModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="vocEditVoiceModalTitle">
-    <div class="modal-card" style="max-width:500px;">
+    <div class="modal-card" style="max-width:520px;">
       <div class="modal-header">
         <h2 id="vocEditVoiceModalTitle">Edit Structured Voice Metadata</h2>
         <button id="vocEditCloseBtn" type="button" class="btn-xs btn-ghost" aria-label="Close Edit Voice Modal">&times;</button>
@@ -8151,8 +8378,12 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           <input id="vocEditDisplayNameInput" type="text">
         </div>
         <div class="field">
-          <label for="vocEditRefTextInput">Verbatim Reference Transcript (ref_text)</label>
+          <div class="voc-field-head">
+            <label for="vocEditRefTextInput" style="margin:0;">Verbatim Reference Transcript (ref_text)</label>
+            <button id="vocEditAutoTranscribeBtn" type="button" class="btn-xs btn-blue">Auto-Transcribe (Whisper)</button>
+          </div>
           <textarea id="vocEditRefTextInput" rows="2"></textarea>
+          <div id="vocEditRefRatePill" class="voc-rate-pill" style="display:none;" role="status" aria-live="polite"></div>
         </div>
         <div class="modal-row-2">
           <div class="field">
@@ -8178,10 +8409,79 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             </select>
           </div>
         </div>
+        <label class="voc-check-pill" for="vocEditClearPrevOwnerCheck">
+          <input id="vocEditClearPrevOwnerCheck" type="checkbox" checked>
+          <span>Reassign character if another voice owns it</span>
+        </label>
       </div>
       <div class="modal-footer">
         <button id="vocEditCancelBtn" type="button" class="btn-ghost">Cancel</button>
         <button id="vocEditSaveBtn" type="button" class="btn-primary">Save Metadata</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="vocSendToClipModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="vocSendToClipModalTitle">
+    <div class="modal-card" style="max-width:520px;">
+      <div class="modal-header">
+        <h2 id="vocSendToClipModalTitle">Send Synthesized Take to Episode Clip</h2>
+        <button id="vocSendCloseBtn" type="button" class="btn-xs btn-ghost" aria-label="Close Send to Episode Clip Modal">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div id="vocSendTakeSummary" class="voc-formula-hint"></div>
+        <div id="vocSendNoClipsNotice" class="voc-asr-banner warn" style="display:none;">
+          No clips exist in the active Episode Studio draft yet. Open Custom Clip Builder to author Clip #1 &mdash; this take will stay staged for 1-click attachment.
+        </div>
+        <div id="vocSendClipFields">
+          <div class="field">
+            <label for="vocSendClipSelect">Target Episode Clip</label>
+            <select id="vocSendClipSelect"></select>
+          </div>
+          <div class="modal-row-2">
+            <div class="field">
+              <label for="vocSendSpeakerSelect">Speaker Slot</label>
+              <select id="vocSendSpeakerSelect"></select>
+            </div>
+            <div class="field">
+              <label for="vocSendStartOffsetInput">Start Offset (sec)</label>
+              <input id="vocSendStartOffsetInput" type="number" min="0" step="0.05" value="0.25">
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="vocSendCancelBtn" type="button" class="btn-ghost">Cancel</button>
+        <button id="vocSendOpenBuilderBtn" type="button" class="btn-blue" style="display:none;">Open Custom Clip Builder</button>
+        <button id="vocSendConfirmBtn" type="button" class="btn-primary">Attach Take &amp; Open Clip</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="kcPickTakeModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="kcPickTakeModalTitle">
+    <div class="modal-card" style="max-width:640px;">
+      <div class="modal-header">
+        <h2 id="kcPickTakeModalTitle">Pick Existing Voice Studio Take (Offline-Capable)</h2>
+        <button id="kcPickTakeCloseBtn" type="button" class="btn-xs btn-ghost" aria-label="Close Pick Existing Take Modal">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="modal-row-2">
+          <div class="field">
+            <label for="kcPickTakeVoiceFilter">Filter by Voice</label>
+            <select id="kcPickTakeVoiceFilter"><option value="">All Voices</option></select>
+          </div>
+          <div class="field">
+            <label for="kcPickTakeCharFilter">Filter by Character</label>
+            <select id="kcPickTakeCharFilter"><option value="">All Characters</option></select>
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px;">
+          <input id="kcPickTakeSearchInput" type="text" placeholder="Search spoken line text or voice name..." style="flex:1;">
+          <button id="kcPickTakeRefreshBtn" type="button" class="btn-sm btn-ghost">Refresh</button>
+        </div>
+        <div id="kcPickTakeList" class="kc-pick-take-list"></div>
+      </div>
+      <div class="modal-footer">
+        <button id="kcPickTakeCancelBtn" type="button" class="btn-ghost">Close</button>
       </div>
     </div>
   </div>
@@ -10564,17 +10864,571 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   function kcExpectedSummaryTaskTags(clip) {{
     const refs = Array.isArray(clip && clip.references) ? clip.references : [];
     const vrefs = Array.isArray(clip && clip.voice_references) ? clip.voice_references : [];
+    const _dtLocked = Boolean(
+      clip &&
+      clip.dialogue_track &&
+      typeof clip.dialogue_track === "object" &&
+      String(clip.dialogue_track.mode || "").trim().toLowerCase() === "voice_studio_locked"
+    );
     const chained = Boolean(clip && clip.chain_from_previous);
     const layout = kcComputeVisualSlotLayout(refs);
     const hasNormal = layout.subjectCount > 0;
     const hasKf = layout.keyframeSlotsSet.size > 0;
-    const hasVoices = vrefs.length > 0;
+    const hasVoices = !_dtLocked && vrefs.length > 0;
     const tags = [];
     if (chained) tags.push("video continuation");
     if (hasNormal || (!chained && !hasKf)) tags.push("reference generation");
     if (hasKf) tags.push("keyframe completion");
     if (hasVoices) tags.push("audio reference");
     return tags;
+  }}
+
+  // FS-043 Part 3: Exact §4.1 Timeline Constants, Character<->Voice Resolver & Prompt Sync
+  const KC_DIALOGUE_STANDALONE_TOKENS = {{ 124: 207, 243: 405, 362: 603 }};
+  const KC_DIALOGUE_CHAINED_TOKENS = {{ 102: 170, 153: 255, 204: 340, 255: 425, 306: 510 }};
+  const KC_DIALOGUE_CHAINED_CANONICAL_NUM_FRAMES = {{ 102: 124, 153: 243, 204: 243, 255: 362, 306: 362 }};
+  const KC_DIALOGUE_TAIL_MARGIN_SEC = 0.15;
+  const MINIMAX_H3_DIALOGUE_LANGUAGES = [
+    "Arabic", "Chinese", "English", "French", "German",
+    "Italian", "Japanese", "Korean", "Portuguese", "Russian", "Spanish",
+  ];
+  const KC_SPEAKER_COLORS = ["#38bdf8", "#a78bfa", "#34d399", "#fbbf24", "#f472b6", "#fb923c"];
+
+  function isDialogueTrackLockedJS(dt) {{
+    return Boolean(
+      dt &&
+      typeof dt === "object" &&
+      String(dt.mode || "").trim().toLowerCase() === "voice_studio_locked"
+    );
+  }}
+
+  function canonicalizeDialogueSpokenTextJS(text) {{
+    let body = String(text || "").trim();
+    if (!body) return "";
+    body = body.replace(/(?:~{{2,}}|[•▪◦])/g, "");
+    body = body.replace(/\\s+/g, " ").trim();
+    if (!body) return "";
+    if (!/[.!?…\\u3002\\uff1f\\uff01]["'\\u201d\\u2019]*$/.test(body)) {{
+      if (/["'\\u201d\\u2019]+$/.test(body)) {{
+        body = body.replace(/(["'\\u201d\\u2019]+)$/, ".$1");
+      }} else {{
+        body = `${{body}}.`;
+      }}
+    }}
+    return body;
+  }}
+
+  function normalizeDialogueTrackLanguageJS(rawLang, spokenText = "") {{
+    const s = String(rawLang || "").trim();
+    const low = s.toLowerCase();
+    if (low === "mandarin" || low === "zh" || low === "zh-cn" || low === "zh-tw") return "Chinese";
+    const exact = MINIMAX_H3_DIALOGUE_LANGUAGES.find((l) => l.toLowerCase() === low);
+    if (exact) return exact;
+    const txt = String(spokenText || "");
+    if (/[\\p{{Script=Hiragana}}\\p{{Script=Katakana}}]/u.test(txt)) return "Japanese";
+    if (/\\p{{Script=Hangul}}/u.test(txt)) return "Korean";
+    if (/\\p{{Script=Han}}/u.test(txt)) return "Chinese";
+    if (/\\p{{Script=Arabic}}/u.test(txt)) return "Arabic";
+    if (/\\p{{Script=Cyrillic}}/u.test(txt)) return "Russian";
+    return "English";
+  }}
+
+  function resolveDialogueTimelineSpecJS(clip) {{
+    const isChained = Boolean(clip && clip.chain_from_previous);
+    const table = isChained ? KC_DIALOGUE_CHAINED_TOKENS : KC_DIALOGUE_STANDALONE_TOKENS;
+    let tf = null;
+    if (isChained) {{
+      const contExt = clip && clip.continuation ? Number(clip.continuation.extension_frames) : NaN;
+      const dtTf = clip && clip.dialogue_track ? Number(clip.dialogue_track.target_frame_count) : NaN;
+      if (Number.isInteger(contExt) && table[contExt]) tf = contExt;
+      else if (Number.isInteger(dtTf) && table[dtTf]) tf = dtTf;
+      else {{
+        const visF = kcVisibleFramesForClip(Number((clip && clip.num_frames) || 124), true, clip && clip.continuation);
+        tf = table[visF] ? visF : 102;
+      }}
+    }} else {{
+      const nf = Number((clip && clip.num_frames) || 124);
+      const dtTf = clip && clip.dialogue_track ? Number(clip.dialogue_track.target_frame_count) : NaN;
+      if (Number.isInteger(nf) && table[nf]) tf = nf;
+      else if (Number.isInteger(dtTf) && table[dtTf]) tf = dtTf;
+      else tf = 124;
+    }}
+    const tAud = Number(table[tf]);
+    const videoDurExact = tf / 24.0;
+    const audioDurExact = tAud / 40.0;
+    const maxSpokenEnd = Number((Math.min(videoDurExact, audioDurExact) - KC_DIALOGUE_TAIL_MARGIN_SEC).toFixed(4));
+    return {{
+      target_frame_count: tf,
+      chain_from_previous: isChained,
+      target_audio_tokens: tAud,
+      video_duration_sec: Number(videoDurExact.toFixed(4)),
+      clip_duration_sec: Number(audioDurExact.toFixed(4)),
+      guide_sample_count: tAud * 800,
+      master_sample_count: tAud * 1200,
+      max_spoken_end_sec: maxSpokenEnd,
+      tail_safety_margin_sec: KC_DIALOGUE_TAIL_MARGIN_SEC,
+      window_frames: isChained ? (KC_CONTINUATION_OVERLAP_FRAMES + tf) : tf,
+      chain_multiplier: isChained ? Math.round(tf / 51) : null,
+    }};
+  }}
+
+  function recommendFittingFrameTierJS(requiredEndSec, chainFromPrevious = false) {{
+    if (typeof requiredEndSec === "boolean") return null;
+    const reqVal = Number(requiredEndSec);
+    if (!Number.isFinite(reqVal) || reqVal < 0) return null;
+    const isChained = Boolean(chainFromPrevious);
+    const table = isChained ? KC_DIALOGUE_CHAINED_TOKENS : KC_DIALOGUE_STANDALONE_TOKENS;
+    const standaloneLabels = {{ 124: "5s (124f)", 243: "10s (243f)", 362: "15s (362f)" }};
+    const keys = Object.keys(table).map((k) => Number(k)).sort((a, b) => a - b);
+    for (const fc of keys) {{
+      const tAud = table[fc];
+      const videoDurExact = fc / 24.0;
+      const audioDurExact = tAud / 40.0;
+      const maxSpokenEnd = Number((Math.min(videoDurExact, audioDurExact) - KC_DIALOGUE_TAIL_MARGIN_SEC).toFixed(4));
+      if (maxSpokenEnd + 1e-6 >= reqVal) {{
+        const mult = isChained ? Math.round(fc / 51) : null;
+        const winF = isChained ? (KC_CONTINUATION_OVERLAP_FRAMES + fc) : fc;
+        const label = isChained
+          ? `Chained m=${{mult}} (+${{fc}}f, window ${{winF}}f)`
+          : (standaloneLabels[fc] || `${{fc}}f`);
+        return {{
+          target_frame_count: fc,
+          chain_from_previous: isChained,
+          target_audio_tokens: tAud,
+          video_duration_sec: Number(videoDurExact.toFixed(4)),
+          clip_duration_sec: Number(audioDurExact.toFixed(4)),
+          max_spoken_end_sec: maxSpokenEnd,
+          tail_safety_margin_sec: KC_DIALOGUE_TAIL_MARGIN_SEC,
+          window_frames: winF,
+          chain_multiplier: mult,
+          preset_label: label,
+          recommended_frame_count: fc,
+          canonical_num_frames: isChained ? (KC_DIALOGUE_CHAINED_CANONICAL_NUM_FRAMES[fc] || 362) : fc,
+        }};
+      }}
+    }}
+    return null;
+  }}
+
+  function applyDialogueClipResizeJS(clip, recSpec) {{
+    if (!clip || !recSpec) return;
+    const isChained = Boolean(recSpec.chain_from_previous);
+    const targetFc = Number(recSpec.target_frame_count || recSpec.recommended_frame_count);
+    const canonicalNf = isChained
+      ? (KC_DIALOGUE_CHAINED_CANONICAL_NUM_FRAMES[targetFc] || Number(recSpec.canonical_num_frames || 362))
+      : targetFc;
+    clip.num_frames = canonicalNf;
+    if (isChained) {{
+      clip.chain_from_previous = true;
+      clip.continuation = {{
+        overlap_frames: KC_CONTINUATION_OVERLAP_FRAMES,
+        extension_frames: targetFc,
+        window_frames: KC_CONTINUATION_OVERLAP_FRAMES + targetFc,
+        overlap_video_tokens: KC_CONTINUATION_OVERLAP_VIDEO_TOKENS,
+        overlap_audio_tokens: KC_CONTINUATION_OVERLAP_AUDIO_TOKENS,
+        seam_video_holdback_frames: KC_CONTINUATION_SEAM_VIDEO_HOLDBACK_FRAMES,
+      }};
+    }} else {{
+      clip.chain_from_previous = false;
+      clip.continuation = null;
+    }}
+    if (clip.dialogue_track && typeof clip.dialogue_track === "object") {{
+      clip.dialogue_track.schema_version = "1.0";
+      clip.dialogue_track.target_frame_count = targetFc;
+      clip.dialogue_track.target_audio_tokens = Number(recSpec.target_audio_tokens);
+      clip.dialogue_track.dialogue_track_hash = null;
+      clip.dialogue_track.assembled_master_48k_gcs_path = null;
+      clip.dialogue_track.assembled_guide_32k_gcs_path = null;
+      clip.dialogue_track.assembled_master_sample_count = null;
+      clip.dialogue_track.assembled_guide_sample_count = null;
+    }}
+    kcClampMiddleFramesForClip(clip.references || [], clip.num_frames, Boolean(clip.chain_from_previous), clip.continuation);
+    reindexKcDraftClips();
+    const prevKey = String(clip.clip_id || clip.clip_index);
+    if (kcState.assembledPreviewByClip && kcState.assembledPreviewByClip[prevKey]) {{
+      kcState.assembledPreviewByClip[prevKey].errorText = "";
+      kcState.assembledPreviewByClip[prevKey].recommendedTier = null;
+    }}
+    renderKcDraft();
+    if (kcState.builderMode === "custom") renderCustomClipComposer();
+  }}
+
+  function resolveDefaultVoiceForCharacterJS(characterRef) {{
+    const refStr = String(characterRef || "").trim();
+    if (!refStr) return {{ voice: null, conflictCount: 0 }};
+    const pool = (kcState.voices && kcState.voices.length ? kcState.voices : (vocState.voices || []));
+    const matches = pool.filter(
+      (v) => v && v.structured && String(v.default_character_ref || "").trim() === refStr
+    );
+    if (!matches.length) return {{ voice: null, conflictCount: 0 }};
+    matches.sort((a, b) => {{
+      const ua = String(a.updated_at || "");
+      const ub = String(b.updated_at || "");
+      if (ub !== ua) return ub.localeCompare(ua);
+      return String(a.voice_id || "").localeCompare(String(b.voice_id || ""));
+    }});
+    return {{ voice: matches[0], conflictCount: matches.length }};
+  }}
+
+  async function assignVoiceToCharacterInlineJS(nextVoiceId, characterRef, prevVoiceId = null) {{
+    const charPath = String(characterRef || "").trim();
+    if (!charPath) return;
+    const cleanNext = String(nextVoiceId || "").trim();
+    const cleanPrev = String(prevVoiceId || "").trim();
+    try {{
+      if (cleanNext) {{
+        await apiFetch(`/api/voice-studio/voices/${{encodeURIComponent(cleanNext)}}`, {{
+          method: "PATCH",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify({{
+            default_character_ref: charPath,
+            clear_previous_owner: true,
+          }}),
+        }});
+        const nowIso = new Date().toISOString();
+        [kcState.voices, vocState.voices].forEach((arr) => {{
+          if (!Array.isArray(arr)) return;
+          arr.forEach((v) => {{
+            if (!v || !v.structured) return;
+            if (v.voice_id === cleanNext) {{
+              v.default_character_ref = charPath;
+              v.updated_at = nowIso;
+            }} else if (v.default_character_ref === charPath) {{
+              v.default_character_ref = null;
+            }}
+          }});
+        }});
+        const linked = (kcState.voices || []).find((v) => v && v.voice_id === cleanNext);
+        const vName = (linked && (linked.display_name || linked.voice_id)) || cleanNext;
+        showAlert(`Linked voice "${{vName}}" to ${{charPath.split("/").pop()}} (saved to voice_meta.json).`, "success", {{ autoHideMs: 3500 }});
+      }} else if (cleanPrev) {{
+        await apiFetch(`/api/voice-studio/voices/${{encodeURIComponent(cleanPrev)}}`, {{
+          method: "PATCH",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify({{ default_character_ref: null }}),
+        }});
+        [kcState.voices, vocState.voices].forEach((arr) => {{
+          if (!Array.isArray(arr)) return;
+          arr.forEach((v) => {{
+            if (v && v.structured && v.voice_id === cleanPrev) {{
+              v.default_character_ref = null;
+            }}
+          }});
+        }});
+        showAlert(`Unlinked voice from ${{charPath.split("/").pop()}}.`, "info", {{ autoHideMs: 3000 }});
+      }}
+      if (kcState.builderMode === "custom") renderCustomClipComposer();
+      if (kcState.draft) renderKcDraft();
+      if (typeof renderVocVoicesList === "function") renderVocVoicesList();
+    }} catch (err) {{
+      showAlert(err.message || "Failed to update character voice binding.", "error");
+    }}
+  }}
+
+  function createInlineCharVoiceBadgeJS(personRef) {{
+    const charPath = String((personRef && (personRef.object_path || personRef.drive_rel_path)) || "").trim();
+    const resolved = resolveDefaultVoiceForCharacterJS(charPath);
+    const linked = resolved.voice;
+    const wrap = document.createElement("span");
+    wrap.className = `kc-char-voice-wrap ${{linked ? "" : "unbound"}}`.trim();
+    wrap.dataset.charVoiceBadge = charPath;
+    wrap.addEventListener("click", (ev) => ev.stopPropagation());
+
+    const lbl = document.createElement("span");
+    lbl.textContent = linked ? "Voice:" : "Voice:";
+    wrap.appendChild(lbl);
+
+    const sel = document.createElement("select");
+    sel.className = "kc-char-voice-select";
+    sel.dataset.charRef = charPath;
+    sel.setAttribute("aria-label", `Linked voice for ${{(personRef && (personRef.drive_name || personRef.name || personRef.label)) || charPath}}`);
+    const noneOpt = document.createElement("option");
+    noneOpt.value = "";
+    noneOpt.textContent = linked ? "Unlink voice" : "No voice linked";
+    if (!linked) noneOpt.selected = true;
+    sel.appendChild(noneOpt);
+
+    const structuredVoices = (kcState.voices || []).filter((v) => v && v.structured && v.voice_id);
+    structuredVoices.forEach((v) => {{
+      const opt = document.createElement("option");
+      opt.value = v.voice_id;
+      const dName = v.display_name || v.voice_label || v.voice_id;
+      const durBit = Number(v.duration_sec) > 0 ? ` (${{Number(v.duration_sec).toFixed(1)}}s${{Number(v.duration_sec) > 15.0 ? " >15s" : ""}})` : "";
+      opt.textContent = `${{dName}}${{durBit}}`;
+      if (linked && linked.voice_id === v.voice_id) opt.selected = true;
+      sel.appendChild(opt);
+    }});
+
+    sel.addEventListener("change", (ev) => {{
+      ev.stopPropagation();
+      const prevVid = linked ? linked.voice_id : null;
+      assignVoiceToCharacterInlineJS(sel.value, charPath, prevVid);
+    }});
+    wrap.appendChild(sel);
+    return wrap;
+  }}
+
+  function computeDialogueLinesMetricsJS(clip) {{
+    const spec = resolveDialogueTimelineSpecJS(clip);
+    const layout = kcComputeVisualSlotLayout((clip && clip.references) || []);
+    const personByPath = new Map();
+    layout.entries.forEach((e) => {{
+      if (e.subjectSlot !== null && e.kind === "person") {{
+        const p = String(e.ref.object_path || e.ref.drive_rel_path || "").trim();
+        if (p) personByPath.set(p, {{ subjectSlot: e.subjectSlot, name: e.ref.drive_name || e.ref.name || e.ref.label || p, ref: e.ref }});
+      }}
+    }});
+    const rawLines = (clip && clip.dialogue_track && Array.isArray(clip.dialogue_track.lines))
+      ? clip.dialogue_track.lines
+      : [];
+    const indexed = rawLines.map((ln, origIdx) => ({{ ln, origIdx }}));
+    indexed.sort((a, b) => {{
+      const sa = Number(a.ln.start_offset_sec || 0);
+      const sb = Number(b.ln.start_offset_sec || 0);
+      if (sa !== sb) return sa - sb;
+      return a.origIdx - b.origIdx;
+    }});
+    const speakerTagByKey = new Map();
+    let nextSpeakerOrd = 1;
+    const items = indexed.map(({{ ln, origIdx }}) => {{
+      const isNarr = String(ln.speaker_type || "").toLowerCase() === "off_screen_narrator" || !ln.character_ref;
+      const charRef = isNarr ? null : String(ln.character_ref || "").trim();
+      const spkKey = isNarr ? "off_screen_narrator" : `character:${{charRef}}`;
+      if (!speakerTagByKey.has(spkKey)) {{
+        speakerTagByKey.set(spkKey, `S${{nextSpeakerOrd}}`);
+        nextSpeakerOrd += 1;
+      }}
+      const speakerTag = speakerTagByKey.get(spkKey);
+      const personInfo = !isNarr ? (personByPath.get(charRef) || null) : null;
+      const missingCharacter = !isNarr && !personInfo;
+      const startSec = Math.max(0, Number(ln.start_offset_sec || 0));
+      const durSec = Math.max(0, Number(ln.duration_sec || 0));
+      const endSec = Number((startSec + durSec).toFixed(4));
+      return {{
+        ln,
+        origIdx,
+        isNarr,
+        charRef,
+        spkKey,
+        speakerTag,
+        speakerColor: KC_SPEAKER_COLORS[(parseInt(speakerTag.slice(1), 10) - 1) % KC_SPEAKER_COLORS.length],
+        personInfo,
+        missingCharacter,
+        startSec,
+        durSec,
+        endSec,
+        overlapsWith: [],
+        compoundTag: null,
+      }};
+    }});
+    for (let i = 0; i < items.length; i++) {{
+      const overlapTags = new Set([items[i].speakerTag]);
+      for (let j = 0; j < items.length; j++) {{
+        if (i === j) continue;
+        if (items[i].startSec < items[j].endSec - 1e-4 && items[j].startSec < items[i].endSec - 1e-4) {{
+          items[i].overlapsWith.push(items[j].speakerTag);
+          overlapTags.add(items[j].speakerTag);
+        }}
+      }}
+      if (items[i].overlapsWith.length > 0) {{
+        const orderedTags = Array.from(overlapTags).sort((a, b) => parseInt(a.slice(1), 10) - parseInt(b.slice(1), 10));
+        items[i].compoundTag = `(${{orderedTags.join(",")}})`;
+      }}
+    }}
+    const totalSpokenEndSec = items.length ? Math.max(...items.map((x) => x.endSec)) : 0;
+    const fits = totalSpokenEndSec <= (spec.max_spoken_end_sec + 1e-6);
+    const excessSec = fits ? 0 : Number((totalSpokenEndSec - spec.max_spoken_end_sec).toFixed(4));
+    const headroomSec = fits ? Number((spec.max_spoken_end_sec - totalSpokenEndSec).toFixed(4)) : 0;
+    const recommendedTier = fits ? null : recommendFittingFrameTierJS(totalSpokenEndSec, spec.chain_from_previous);
+    const missingSpeakers = items.filter((x) => x.missingCharacter);
+    return {{
+      spec,
+      items,
+      personByPath,
+      totalSpokenEndSec,
+      fits,
+      excessSec,
+      headroomSec,
+      recommendedTier,
+      missingSpeakers,
+    }};
+  }}
+
+  function ensureClipDialogueTrackJS(clip) {{
+    if (!clip || typeof clip !== "object") return null;
+    const spec = resolveDialogueTimelineSpecJS(clip);
+    if (!clip.dialogue_track || typeof clip.dialogue_track !== "object") {{
+      clip.dialogue_track = {{
+        schema_version: "1.0",
+        mode: "voice_studio_locked",
+        audio_policy: "studio_dialogue_only",
+        target_frame_count: spec.target_frame_count,
+        target_audio_tokens: spec.target_audio_tokens,
+        lines: [],
+      }};
+    }} else {{
+      clip.dialogue_track.schema_version = "1.0";
+      clip.dialogue_track.mode = "voice_studio_locked";
+      clip.dialogue_track.audio_policy = clip.dialogue_track.audio_policy || "studio_dialogue_only";
+      clip.dialogue_track.target_frame_count = spec.target_frame_count;
+      clip.dialogue_track.target_audio_tokens = spec.target_audio_tokens;
+      if (!Array.isArray(clip.dialogue_track.lines)) clip.dialogue_track.lines = [];
+    }}
+    // EC-09 mutual exclusion: clear legacy <Audio 1..3> refs & force dialogue_allowed
+    clip.voice_references = [];
+    clip.dialogue_mode = "dialogue_allowed";
+    return clip.dialogue_track;
+  }}
+
+  function invalidateDialogueTrackAssemblyJS(clip) {{
+    if (!clip || !clip.dialogue_track || typeof clip.dialogue_track !== "object") return;
+    clip.dialogue_track.dialogue_track_hash = null;
+    clip.dialogue_track.assembled_master_48k_gcs_path = null;
+    clip.dialogue_track.assembled_guide_32k_gcs_path = null;
+    clip.dialogue_track.assembled_master_sample_count = null;
+    clip.dialogue_track.assembled_guide_sample_count = null;
+  }}
+
+  function syncClipPromptToDialogueTrackJS(clip) {{
+    if (!clip || !isDialogueTrackLockedJS(clip.dialogue_track)) return;
+    const dt = clip.dialogue_track;
+    const lines = Array.isArray(dt.lines) ? dt.lines : [];
+    if (!lines.length) return;
+    clip.voice_references = [];
+    clip.dialogue_mode = "dialogue_allowed";
+    recompactClipReferencesAndPrompt(clip);
+    // Strip r34l1sm unconditionally on voice_studio_locked clips
+    if (typeof clip.prompt === "string") {{
+      clip.prompt = clip.prompt.replace(/\\br34l1sm\\b[\\.,:]*[ \\t]*/gi, "").trim();
+    }}
+    const sections = parseRef2vaSections(clip.prompt || "");
+    if (!sections) return;
+
+    const stripNegSubtitlesOutsideD = (txt) => {{
+      const s = String(txt || "");
+      const negRe = /\\b(?:no|without|zero|avoid(?:ing)?|free\\s+of)\\s+(?:any\\s+)?(?:(?:on[\\-\\s]?screen|burned[\\-\\s]?in|embedded|hard[\\-\\s]?coded)\\s+)?(?:subtitles?|captions?)\\b[.,;:]*/gi;
+      const parts = s.split(/(<\\s*d\\s*>[\\s\\S]*?<\\s*\\/\\s*d\\s*>)/gi);
+      return parts.map((part, i) => (i % 2 === 1 ? part : part.replace(negRe, ""))).join("").replace(/[ \\t]{{2,}}/g, " ").trim();
+    }};
+
+    const stripLegacyAudioRefs = (txt) => {{
+      let s = String(txt || "");
+      s = s.replace(/\\s*Uses\\s+<\\s*Audio\\s+\\d+\\s*>[^\\n.]*\\.?/gi, "");
+      s = s.replace(/,?\\s*using\\s+the\\s+voice\\s+timbre\\s+referenced\\s+from\\s+<\\s*Audio\\s+\\d+\\s*>\\s*,?/gi, " ");
+      s = s.replace(/<\\s*Audio\\s+\\d+\\s*>/gi, "");
+      return s.replace(/[ \\t]{{2,}}/g, " ").replace(/\\s+([.,;:])/g, "$1").trim();
+    }};
+
+    const rawDetailLines = String(sections.detailed_description || "").split(/\\r?\\n/);
+    const keptDetailLines = [];
+    for (const rawLn of rawDetailLines) {{
+      const t = rawLn.trim();
+      if (!t) continue;
+      if (/^\\[Voice Studio Dialogue Lock\\]/i.test(t)) continue;
+      if (/<\\s*d\\s*>/i.test(t) || /<\\s*\\/\\s*d\\s*>/i.test(t)) continue;
+      if (/^(?:From\\s+0\\.00s\\s+to|At\\s+\\d+\\.\\d+s,|Between\\s+\\d+\\.\\d+s\\s+and|After\\s+\\d+\\.\\d+s,)\\s+/i.test(t)) continue;
+      const cleaned = stripNegSubtitlesOutsideD(stripLegacyAudioRefs(t));
+      if (cleaned) keptDetailLines.push(cleaned);
+    }}
+    const cleanedDetail = keptDetailLines.join("\\n").trim();
+    const metrics = computeDialogueLinesMetricsJS(clip);
+
+    const cueLines = [];
+    if (metrics.items.length && metrics.items[0].startSec >= 0.50) {{
+      cueLines.push(`From 0.00s to ${{metrics.items[0].startSec.toFixed(2)}}s, on-screen characters' lips remain closed in silent visual anticipation.`);
+    }}
+    metrics.items.forEach((it, idx) => {{
+      const canonText = canonicalizeDialogueSpokenTextJS(it.ln.spoken_text || "Spoken line.");
+      const lang = normalizeDialogueTrackLanguageJS(it.ln.language, canonText);
+      const tagStr = it.compoundTag || `(${{it.speakerTag}})`;
+      if (it.isNarr) {{
+        cueLines.push(`At ${{it.startSec.toFixed(2)}}s, the off-screen narrator ${{tagStr}} says in an off-screen voiceover: <d>[${{lang}}] ${{canonText}}</d> while on-screen characters' lips remain closed.`);
+      }} else if (it.personInfo) {{
+        const overlapNote = it.compoundTag ? ` (overlapping ${{it.compoundTag}})` : "";
+        cueLines.push(`At ${{it.startSec.toFixed(2)}}s, <Subject ${{it.personInfo.subjectSlot}}> (${{it.speakerTag}})${{overlapNote}} says, <d>[${{lang}}] ${{canonText}}</d>`);
+      }} else {{
+        cueLines.push(`At ${{it.startSec.toFixed(2)}}s, the speaker (${{it.speakerTag}}) says, <d>[${{lang}}] ${{canonText}}</d>`);
+      }}
+      const nextIt = metrics.items[idx + 1];
+      if (nextIt && (nextIt.startSec - it.endSec) >= 0.40) {{
+        cueLines.push(`Between ${{it.endSec.toFixed(2)}}s and ${{nextIt.startSec.toFixed(2)}}s, on-screen characters' lips remain closed during the pause.`);
+      }}
+    }});
+    if (metrics.items.length && (metrics.spec.clip_duration_sec - metrics.totalSpokenEndSec) >= 0.15) {{
+      cueLines.push(`After ${{metrics.totalSpokenEndSec.toFixed(2)}}s, on-screen characters' lips remain closed through the final beat.`);
+    }}
+
+    const nextDetail = `${{cleanedDetail ? `${{cleanedDetail}}\\n` : ""}}${{cueLines.join("\\n")}}`.trim();
+    const expectedPrefix = `[${{kcExpectedSummaryTaskTags(clip).join(" + ")}}]`;
+    let nextSummary = stripNegSubtitlesOutsideD(stripLegacyAudioRefs(sections.summary || "")).replace(/\\br34l1sm\\b[\\.,:]*[ \\t]*/gi, "").trim();
+    if (/^\\[[^\\]]*\\]/i.test(nextSummary)) {{
+      nextSummary = nextSummary.replace(/^\\[[^\\]]*\\]/i, expectedPrefix);
+    }} else {{
+      nextSummary = `${{expectedPrefix}} ${{nextSummary}}`.trim();
+    }}
+
+    clip.prompt = [
+      `subject_definitions:\\n${{stripNegSubtitlesOutsideD(stripLegacyAudioRefs(sections.subject_definitions))}}`,
+      `summary:\\n${{nextSummary}}`,
+      `retention_analysis:\\n${{stripNegSubtitlesOutsideD(stripLegacyAudioRefs(sections.retention_analysis))}}`,
+      `detailed_description:\\n${{nextDetail}}`,
+      `overall_soundscape:\\n${{stripNegSubtitlesOutsideD(stripLegacyAudioRefs(sections.overall_soundscape))}}`,
+      `non_diegetic_music:\\n${{stripNegSubtitlesOutsideD(stripLegacyAudioRefs(sections.non_diegetic_music))}}`,
+    ].join("\\n\\n");
+    clip.spoken_dialogue = metrics.items.map((it) => canonicalizeDialogueSpokenTextJS(it.ln.spoken_text)).join(" ");
+  }}
+
+  function attachTakeToClipDialogueTrackJS(clip, take, opts = {{}}) {{
+    if (!clip || !take || !take.gcs_object_path) return;
+    const dt = ensureClipDialogueTrackJS(clip);
+    if (!dt) return;
+    if (dt.lines.length >= 16) {{
+      showAlert("Maximum 16 dialogue lines per clip reached.", "warn");
+      return;
+    }}
+    let startOff = (opts.startOffsetSec !== undefined && opts.startOffsetSec !== null && Number.isFinite(Number(opts.startOffsetSec)))
+      ? Math.max(0, Number(opts.startOffsetSec))
+      : null;
+    if (startOff === null) {{
+      if (!dt.lines.length) {{
+        startOff = 0.25;
+      }} else {{
+        let maxEnd = 0;
+        dt.lines.forEach((ln) => {{
+          const e = Number(ln.end_offset_sec || (Number(ln.start_offset_sec || 0) + Number(ln.duration_sec || 0)));
+          if (Number.isFinite(e) && e > maxEnd) maxEnd = e;
+        }});
+        startOff = Number((maxEnd + 0.30).toFixed(2));
+      }}
+    }}
+    const durSec = Math.max(0.05, Number(take.duration_sec || 0));
+    const endOff = Number((startOff + durSec).toFixed(4));
+    const spkType = opts.speakerType === "off_screen_narrator" || !opts.characterRef ? "off_screen_narrator" : "character";
+    const spokenText = String(opts.spokenText || take.spoken_text || "Spoken line.").trim();
+    const lang = normalizeDialogueTrackLanguageJS(opts.language || take.language || "English", spokenText);
+    const nextIdx = dt.lines.length + 1;
+    dt.lines.push({{
+      line_id: `line_${{String(nextIdx).padStart(2, "0")}}`,
+      speaker_type: spkType,
+      character_ref: spkType === "character" ? String(opts.characterRef).trim() : null,
+      voice_id: take.voice_id || null,
+      take_id: take.take_id || null,
+      audio_gcs_path: String(take.gcs_object_path).trim(),
+      spoken_text: spokenText,
+      language: lang,
+      start_offset_sec: Number(startOff.toFixed(3)),
+      duration_sec: Number(durSec.toFixed(4)),
+      end_offset_sec: endOff,
+      gain_db: 0.0,
+      source_sample_rate: Number(take.sample_rate || 48000),
+      preview_url: take.preview_url || buildVocMediaUrl(take.gcs_object_path),
+    }});
+    invalidateDialogueTrackAssemblyJS(clip);
+    kcState.openDialogueClipIds.add(Number(clip.clip_index));
+    syncClipPromptToDialogueTrackJS(clip);
+    syncKcDraftDialogueMode();
+    syncKcDraftAssetsAndMusic();
+    renderKcDraft();
   }}
 
   function kcClampMiddleFramesForClip(refs, frames, chained, existingCont = null) {{
@@ -10684,7 +11538,14 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       dialogueMode: "non_verbal_only",
       dialogueTouched: false,
       compiling: false,
+      ec16Notice: "",
     }},
+    openDialogueClipIds: new Set(),
+    dialogueTakesCache: [],
+    pickTakeTarget: null,
+    pendingDialogueTake: null,
+    inlineGenByClip: {{}},
+    assembledPreviewByClip: {{}},
     profileId: "realism_30step",
     clipCount: 6,
     multiScenario: true,
@@ -10795,6 +11656,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
   function effectiveKcDialogueMode(clip = null) {{
     if (clip && typeof clip === "object") {{
+      if (isDialogueTrackLockedJS(clip.dialogue_track)) {{
+        return "dialogue_allowed";
+      }}
       if (Array.isArray(clip.voice_references) && clip.voice_references.length > 0) {{
         return "dialogue_allowed";
       }}
@@ -11085,8 +11949,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }}
     for (const clip of kcState.draft.clips) {{
       if (!clip || typeof clip.prompt !== "string") continue;
+      const clipLocked = isDialogueTrackLockedJS(clip.dialogue_track);
       const refPrefix = `[${{kcExpectedSummaryTaskTags(clip).join(" + ")}}]`;
-      if (!p.loraOn) {{
+      if (!p.loraOn || clipLocked) {{
         clip.prompt = clip.prompt.replace(/\\br34l1sm\\b[\\.,:]*[ \\t]*/gi, "").trim();
       }} else if (!/\\br34l1sm\\b/i.test(clip.prompt)) {{
         const sections = parseRef2vaSections(clip.prompt);
@@ -11383,6 +12248,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             `Retention mode for <Picture ${{entry.pictureSlot}}>`,
           );
           pill.appendChild(ccRetSel);
+          if (kind === "person" && (vr.object_path || vr.drive_rel_path)) {{
+            pill.appendChild(createInlineCharVoiceBadgeJS(vr));
+          }}
           const rm = document.createElement("button");
           rm.type = "button";
           rm.className = "ref-pill-rm";
@@ -11417,6 +12285,21 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           pill.appendChild(rm);
           strip.appendChild(pill);
         }});
+      }}
+      let ccEc16 = $("ccLegacyVoiceCapNotice");
+      if (cc.ec16Notice && strip.parentNode) {{
+        if (!ccEc16) {{
+          ccEc16 = document.createElement("div");
+          ccEc16.id = "ccLegacyVoiceCapNotice";
+          ccEc16.className = "kc-ec16-notice";
+          ccEc16.setAttribute("role", "status");
+          strip.parentNode.insertBefore(ccEc16, strip.nextSibling);
+        }}
+        ccEc16.style.display = "block";
+        ccEc16.textContent = cc.ec16Notice;
+      }} else if (ccEc16) {{
+        ccEc16.style.display = "none";
+        ccEc16.textContent = "";
       }}
       let ccAdv = $("ccRetentionAdvisoryStrip");
       const ccAdvisories = collectPhysicsAdvisoriesJS(cc.visualRefs, effStyle);
@@ -11496,8 +12379,11 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           chip.type = "button";
           chip.className = `cc-ref-chip ${{already ? "selected" : ""}}`.trim();
           chip.disabled = disabled;
+          const isVoiceOver15s = isVoice && (Boolean(it.exceeds_legacy_h3_voice_ref_cap) || itemDur > 15.0);
           if (disabled && voiceWouldExceedDur) {{
-            chip.title = `Adding this voice (${{itemDur.toFixed(1)}}s) exceeds the 15.0s total voice budget.`;
+            chip.title = isVoiceOver15s
+              ? `${{it.display_name || it.name}} (${{itemDur.toFixed(1)}}s) exceeds legacy 15.0s <Audio> cap — attach via Clip Dialogue Track (Voice Studio) for Audio-Guided Dialogue Lock of any length.`
+              : `Adding this voice (${{itemDur.toFixed(1)}}s) exceeds the 15.0s total legacy <Audio> voice budget.`;
           }} else if (disabled) {{
             chip.title = isVoice ? "Voice or combined 12-reference cap reached." : "Visual (9) or combined (12) reference cap reached.";
           }}
@@ -11509,11 +12395,12 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           }}
           const lblSpan = document.createElement("span");
           const durSuffix = isVoice && itemDur > 0 ? ` · ${{itemDur.toFixed(1)}}s` : "";
+          const ec16Suffix = isVoiceOver15s ? " · >15s (Use Dialogue Track)" : "";
           const loraSuffix = isVoice && it.has_lora ? " · LoRA" : "";
           const chipLabel = isVoice
             ? (it.structured ? (it.display_name || it.voice_label || it.name || it.id) : (it.display_name || it.name || it.id))
             : (it.name || it.label || it.id);
-          lblSpan.textContent = `${{already ? "✓ " : "+ "}}${{chipLabel}}${{durSuffix}}${{loraSuffix}}`;
+          lblSpan.textContent = `${{already ? "✓ " : "+ "}}${{chipLabel}}${{durSuffix}}${{ec16Suffix}}${{loraSuffix}}`;
           chip.appendChild(lblSpan);
           chip.addEventListener("click", () => {{
             if (isVoice) {{
@@ -11568,16 +12455,17 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
                   drive_rel_path: it.object_path || it.drive_rel_path || "",
                   size_bytes: it.size_bytes || 0,
                 }}]);
-                // FS-041 §5.2: Auto-bind linked default_character_ref voice (removable via × override)
+                // FS-041 §5.2 + FS-043 EC-16: Auto-bind linked default_character_ref voice (never silently drop >15s voices)
                 if ((it._ccKind || "person") === "person" && it.object_path) {{
-                  const linkedVoice = (kcState.voices || []).find(
-                    (v) => v && v.default_character_ref && v.default_character_ref === it.object_path
-                  );
+                  const linkedVoice = resolveDefaultVoiceForCharacterJS(it.object_path).voice;
                   if (linkedVoice && !cc.voiceRefs.some((vr) => vr.id === linkedVoice.id)) {{
+                    const lvDur = Math.max(0, Number(linkedVoice.duration_sec || 0));
                     const curVoiceDur = cc.voiceRefs.reduce((acc, x) => acc + Math.max(0, Number(x.duration_sec || 0)), 0);
-                    const nextDur = curVoiceDur + Math.max(0, Number(linkedVoice.duration_sec || 0));
+                    const nextDur = curVoiceDur + lvDur;
                     const nextTotal = cc.visualRefs.length + cc.voiceRefs.length + 1;
-                    if (cc.voiceRefs.length < 3 && nextTotal <= 12 && nextDur <= 15.25) {{
+                    if (Boolean(linkedVoice.exceeds_legacy_h3_voice_ref_cap) || lvDur > 15.0) {{
+                      cc.ec16Notice = `Linked voice "${{linkedVoice.display_name || linkedVoice.name}}" (${{lvDur.toFixed(1)}}s) exceeds the legacy 15.0s <Audio> cap — not auto-attached to legacy <Audio>; attach via Clip Dialogue Track (Voice Studio) for Audio-Guided Dialogue Lock of any length.`;
+                    }} else if (cc.voiceRefs.length < 3 && nextTotal <= 12 && nextDur <= 15.25) {{
                       cc.voiceRefs = cc.voiceRefs.concat([{{
                         id: linkedVoice.id,
                         name: linkedVoice.name,
@@ -11673,6 +12561,25 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         clip.continuation = cont;
         clip.duration_sec = kcVisibleDurationForClip(nf, true, cont);
         if (curChainRootSeed !== null) clip.seed = curChainRootSeed;
+      }}
+      if (
+        clip.dialogue_track &&
+        typeof clip.dialogue_track === "object" &&
+        String(clip.dialogue_track.mode || "").trim().toLowerCase() === "voice_studio_locked"
+      ) {{
+        const _dtVisF = kcVisibleFramesForClip(nf, Boolean(clip.chain_from_previous), clip.continuation);
+        const _dtTokTbl = Boolean(clip.chain_from_previous)
+          ? {{ 102: 170, 153: 255, 204: 340, 255: 425, 306: 510 }}
+          : {{ 124: 207, 243: 405, 362: 603 }};
+        if (Number(clip.dialogue_track.target_frame_count) !== _dtVisF) {{
+          clip.dialogue_track.target_frame_count = _dtVisF;
+          clip.dialogue_track.target_audio_tokens = _dtTokTbl[_dtVisF] || null;
+          clip.dialogue_track.dialogue_track_hash = null;
+          clip.dialogue_track.assembled_master_48k_gcs_path = null;
+          clip.dialogue_track.assembled_guide_32k_gcs_path = null;
+          clip.dialogue_track.assembled_master_sample_count = null;
+          clip.dialogue_track.assembled_guide_sample_count = null;
+        }}
       }}
     }});
     kcState.draft.clip_count = kcState.draft.clips.length;
@@ -11916,6 +12823,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       // Reset single-clip composer cleanly — ZERO cross-clip carry-over (including Chain toggle reset OFF)!
       cc.visualRefs = [];
       cc.voiceRefs = [];
+      cc.ec16Notice = "";
       cc.chainFromPrevious = false;
       cc.dialogueMode = kcState.dialogueMode || "non_verbal_only";
       cc.dialogueTouched = false;
@@ -12914,10 +13822,13 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       nm.textContent = vDisplayTitle;
       nm.title = `Click to bind/unbind, or mention @${{vMentionSlug}} in a seed`;
       const durPart = Number.isFinite(Number(voice.duration_sec)) ? `${{Number(voice.duration_sec).toFixed(1)}}s · ` : "";
+      const ec16Part = (voice.exceeds_legacy_h3_voice_ref_cap || Number(voice.duration_sec) > 15.0)
+        ? " · >15s (Voice Studio / Dialogue Lock OK; exceeds legacy 15s <Audio> cap)"
+        : "";
       const loraPart = voice.has_lora ? " · LoRA" : "";
       const sub = document.createElement("div");
       sub.className = "music-sub";
-      sub.textContent = `${{voice.format || "AUDIO"}} · ${{durPart}}${{fmtBytes(voice.size_bytes || 0)}} · @${{vMentionSlug}}${{loraPart}}`;
+      sub.textContent = `${{voice.format || "AUDIO"}} · ${{durPart}}${{fmtBytes(voice.size_bytes || 0)}} · @${{vMentionSlug}}${{loraPart}}${{ec16Part}}`;
       meta.appendChild(nm);
       meta.appendChild(sub);
       left.appendChild(slotPill);
@@ -14468,7 +15379,58 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }});
     }}
 
-    const effDialMode = effectiveKcDialogueMode(clip);
+    const _dtLocked = Boolean(
+      clip &&
+      clip.dialogue_track &&
+      typeof clip.dialogue_track === "object" &&
+      String(clip.dialogue_track.mode || "").trim().toLowerCase() === "voice_studio_locked"
+    );
+    const dialogueLockErrors = [];
+    if (_dtLocked) {{
+      if (M > 0) {{
+        dialogueLockErrors.push("DIALOGUE_VOICE_REF_CONFLICT: Remove legacy <Audio> voice references while Dialogue Track is locked");
+      }}
+      if (REALISM_TOKEN_RE.test(promptText)) {{
+        dialogueLockErrors.push("FORBIDDEN_PROFILE_COMBO: Remove r34l1sm on Audio-Guided Dialogue Lock clip");
+      }}
+      const _noDText = promptText.replace(/<\\s*d\\s*>[\\s\\S]*?<\\s*\\/\\s*d\\s*>/gi, " ");
+      if (/\\b(?:no|without|zero|avoid(?:ing)?|free\\s+of)\\s+(?:any\\s+)?(?:(?:on[\\-\\s]?screen|burned[\\-\\s]?in|embedded|hard[\\-\\s]?coded)\\s+)?(?:subtitles?|captions?)\\b/i.test(_noDText)) {{
+        dialogueLockErrors.push("FORBIDDEN_NEGATIVE_SUBTITLE_PHRASING: Remove negative subtitle/caption phrasing");
+      }}
+      const _dtLines = Array.isArray(clip.dialogue_track.lines) ? clip.dialogue_track.lines : [];
+      const _personPaths = new Set();
+      layout.entries.forEach((entry) => {{
+        if (entry.subjectSlot !== null && entry.kind === "person") {{
+          const _pp = String(entry.ref.object_path || entry.ref.drive_rel_path || "").trim();
+          if (_pp) _personPaths.add(_pp);
+        }}
+      }});
+      let _dtMaxEnd = 0;
+      for (const _dln of _dtLines) {{
+        if (!_dln || typeof _dln !== "object") continue;
+        if (String(_dln.speaker_type || "").toLowerCase() === "character" && _dln.character_ref) {{
+          const _cref = String(_dln.character_ref).trim();
+          if (_cref && !_personPaths.has(_cref)) {{
+            dialogueLockErrors.push(`DIALOGUE_SPEAKER_NOT_IN_CLIP: Character '${{_cref.split("/").pop()}}' is not attached to this clip`);
+          }}
+        }}
+        const _endS = Number(_dln.start_offset_sec || 0) + Number(_dln.duration_sec || 0);
+        if (Number.isFinite(_endS) && _endS > _dtMaxEnd) _dtMaxEnd = _endS;
+      }}
+      const _isChDt = Boolean(clip && clip.chain_from_previous);
+      const _tokTbl = _isChDt ? {{ 102: 170, 153: 255, 204: 340, 255: 425, 306: 510 }} : {{ 124: 207, 243: 405, 362: 603 }};
+      const _tfRaw = _isChDt
+        ? Number((clip.continuation && clip.continuation.extension_frames) || clip.dialogue_track.target_frame_count || 102)
+        : Number(clip.num_frames || clip.dialogue_track.target_frame_count || 124);
+      const _tfKey = _tokTbl[_tfRaw] ? _tfRaw : (_isChDt ? 102 : 124);
+      const _tAud = _tokTbl[_tfKey];
+      const _maxSpoken = Number((Math.min(_tfKey / 24.0, _tAud / 40.0) - 0.15).toFixed(4));
+      if (_dtMaxEnd > _maxSpoken + 1e-6) {{
+        dialogueLockErrors.push(`DIALOGUE_EXCEEDS_CLIP_WINDOW: Dialogue ends at ${{_dtMaxEnd.toFixed(2)}}s > max ${{_maxSpoken.toFixed(2)}}s`);
+      }}
+    }}
+
+    const effDialMode = _dtLocked ? "dialogue_allowed" : effectiveKcDialogueMode(clip);
     const dialogueViolation = effDialMode === "non_verbal_only" && DIALOGUE_TAG_RE.test(promptText);
     const dialogueSyntaxErrors = effDialMode === "dialogue_allowed" ? validateDialogueTagsSyntaxJS(promptText, sections) : [];
     const curProfile = KC_PROFILES[kcState.profileId] || KC_PROFILES.realism_30step;
@@ -14501,10 +15463,12 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       retentionValid,
       refsValid,
       voicesValid,
+      dialogueLocked: _dtLocked,
+      dialogueLockErrors,
       dialogueViolation,
       dialogueSyntaxErrors,
       turboViolation,
-      allOk: headersOk && refsValid && voicesValid && retentionValid && timecodesValid && semanticValid && !legacyOverlapError && !summaryPrefixError && !spuriousAudioPrefix && !retentionSpeakerError && !dialogueViolation && dialogueSyntaxErrors.length === 0 && !turboViolation,
+      allOk: headersOk && refsValid && voicesValid && retentionValid && timecodesValid && semanticValid && !legacyOverlapError && !summaryPrefixError && !spuriousAudioPrefix && !retentionSpeakerError && !dialogueViolation && dialogueSyntaxErrors.length === 0 && dialogueLockErrors.length === 0 && !turboViolation,
     }};
   }}
 
@@ -14627,6 +15591,23 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       retOkChip.className = "guard-ok";
       retOkChip.textContent = "Retention OK";
       guardsEl.appendChild(retOkChip);
+    }}
+
+    if (g.dialogueLocked) {{
+      if (Array.isArray(g.dialogueLockErrors) && g.dialogueLockErrors.length) {{
+        g.dialogueLockErrors.forEach((errTxt) => {{
+          const dtErr = document.createElement("span");
+          dtErr.className = "guard-err";
+          dtErr.textContent = errTxt;
+          dtErr.title = errTxt;
+          guardsEl.appendChild(dtErr);
+        }});
+      }} else {{
+        const dtOk = document.createElement("span");
+        dtOk.className = "guard-ok";
+        dtOk.textContent = "Audio-Guided Dialogue Lock OK";
+        guardsEl.appendChild(dtOk);
+      }}
     }}
   }}
 
@@ -14866,6 +15847,857 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       `overall_soundscape:\\n${{sections.overall_soundscape}}`,
       `non_diegetic_music:\\n${{sections.non_diegetic_music}}`,
     ].join("\\n\\n");
+  }}
+
+  function closeKcPickTakeModal() {{
+    kcState.pickTakeTarget = null;
+    if ($("kcPickTakeModal")) $("kcPickTakeModal").classList.remove("open");
+  }}
+
+  async function loadKcPickTakes() {{
+    const list = $("kcPickTakeList");
+    if (!list) return;
+    list.textContent = "";
+    const loading = document.createElement("div");
+    loading.className = "voc-formula-hint";
+    loading.textContent = "Loading Voice Studio takes from GCS...";
+    list.appendChild(loading);
+
+    const params = new URLSearchParams();
+    const vf = $("kcPickTakeVoiceFilter") ? $("kcPickTakeVoiceFilter").value.trim() : "";
+    const cf = $("kcPickTakeCharFilter") ? $("kcPickTakeCharFilter").value.trim() : "";
+    const q = $("kcPickTakeSearchInput") ? $("kcPickTakeSearchInput").value.trim() : "";
+    if (vf) params.set("voice_id", vf);
+    if (cf) params.set("character_ref", cf);
+    if (q) params.set("q", q);
+    params.set("limit", "100");
+
+    try {{
+      const res = await apiFetch(`/api/voice-studio/dialogue-takes?${{params.toString()}}`);
+      const takes = Array.isArray(res && res.takes) ? res.takes : [];
+      kcState.dialogueTakesCache = takes;
+      list.textContent = "";
+      if (!takes.length) {{
+        const emp = document.createElement("div");
+        emp.className = "empty-state";
+        emp.innerHTML = "<h3>No matching Voice Studio takes</h3><p>Synthesize dialogue takes in Voice Studio or clear filters above.</p>";
+        list.appendChild(emp);
+        return;
+      }}
+      takes.forEach((tk) => {{
+        const card = document.createElement("div");
+        card.className = "kc-pick-take-card";
+        card.dataset.takeId = String(tk.take_id || "");
+
+        const head = document.createElement("div");
+        head.className = "kc-dt-line-top";
+        const meta = document.createElement("div");
+        meta.className = "voc-chip-row";
+        const strong = document.createElement("strong");
+        strong.style.fontSize = "12px";
+        strong.textContent = tk.voice_display_name || tk.voice_id || "Voice Studio Take";
+        meta.appendChild(strong);
+        [
+          Number(tk.duration_sec) > 0 ? `${{Number(tk.duration_sec).toFixed(2)}}s` : "",
+          Number(tk.sample_rate) > 0 ? `${{Math.round(Number(tk.sample_rate) / 1000)}} kHz` : "",
+          tk.language || "",
+          tk.engine || "",
+        ].filter(Boolean).forEach((b) => {{
+          const ch = document.createElement("span");
+          ch.className = "meta-chip";
+          ch.textContent = b;
+          meta.appendChild(ch);
+        }});
+        const attBtn = document.createElement("button");
+        attBtn.type = "button";
+        attBtn.className = "btn-xs btn-primary";
+        attBtn.dataset.action = "attach-existing-take";
+        attBtn.textContent = "Attach Take";
+        attBtn.addEventListener("click", () => {{
+          const tgt = kcState.pickTakeTarget;
+          if (!tgt || !tgt.clip) return;
+          attachTakeToClipDialogueTrackJS(tgt.clip, tk, {{
+            speakerType: tgt.speakerType,
+            characterRef: tgt.characterRef,
+          }});
+          closeKcPickTakeModal();
+          showAlert(`Attached take (${{Number(tk.duration_sec || 0).toFixed(2)}}s) to Clip #${{tgt.clip.clip_index}}.`, "success", {{ autoHideMs: 3500 }});
+        }});
+        head.appendChild(meta);
+        head.appendChild(attBtn);
+        card.appendChild(head);
+
+        const txtDiv = document.createElement("div");
+        txtDiv.style.cssText = "font-size:12px;color:var(--text);";
+        txtDiv.textContent = `"${{tk.spoken_text || ""}}"`;
+        card.appendChild(txtDiv);
+
+        const audio = document.createElement("audio");
+        audio.className = "voc-audio-player";
+        audio.controls = true;
+        audio.preload = "none";
+        audio.src = tk.preview_url || buildVocMediaUrl(tk.gcs_object_path);
+        card.appendChild(audio);
+
+        list.appendChild(card);
+      }});
+    }} catch (err) {{
+      list.textContent = "";
+      const errDiv = document.createElement("div");
+      errDiv.className = "kc-dt-status-box error";
+      errDiv.textContent = err.message || "Failed to load Voice Studio dialogue takes.";
+      list.appendChild(errDiv);
+    }}
+  }}
+
+  function openKcPickTakeModal(clip, opts = {{}}) {{
+    if (!clip) return;
+    kcState.pickTakeTarget = {{
+      clip,
+      speakerType: opts.speakerType || "off_screen_narrator",
+      characterRef: opts.characterRef || null,
+    }};
+    const vSel = $("kcPickTakeVoiceFilter");
+    if (vSel) {{
+      vSel.textContent = "";
+      const allOpt = document.createElement("option");
+      allOpt.value = "";
+      allOpt.textContent = "All Voices";
+      vSel.appendChild(allOpt);
+      (kcState.voices || []).filter((v) => v && v.structured && v.voice_id).forEach((v) => {{
+        const opt = document.createElement("option");
+        opt.value = v.voice_id;
+        opt.textContent = v.display_name || v.voice_id;
+        if (opts.voiceId && opts.voiceId === v.voice_id) opt.selected = true;
+        vSel.appendChild(opt);
+      }});
+    }}
+    const cSel = $("kcPickTakeCharFilter");
+    if (cSel) {{
+      cSel.textContent = "";
+      const allC = document.createElement("option");
+      allC.value = "";
+      allC.textContent = "All Characters";
+      cSel.appendChild(allC);
+      (kcState.people || []).forEach((p) => {{
+        if (!p || !p.object_path) return;
+        const opt = document.createElement("option");
+        opt.value = p.object_path;
+        opt.textContent = p.name || p.object_path;
+        cSel.appendChild(opt);
+      }});
+    }}
+    if ($("kcPickTakeSearchInput")) $("kcPickTakeSearchInput").value = "";
+    if ($("kcPickTakeModal")) $("kcPickTakeModal").classList.add("open");
+    loadKcPickTakes();
+  }}
+
+  function renderClipDialogueTrackEditorJS(clip, clipArrIdx, promptArea, guardsEl) {{
+    const clipKey = String(clip.clip_id || clip.clip_index);
+    const dtLocked = isDialogueTrackLockedJS(clip.dialogue_track);
+    const metrics = computeDialogueLinesMetricsJS(clip);
+    const spec = metrics.spec;
+    const linesCount = metrics.items.length;
+
+    const details = document.createElement("details");
+    details.className = `kc-dialogue-track-box ${{dtLocked ? "is-locked" : ""}}`.trim();
+    details.dataset.clipDialogueEditor = String(clip.clip_index);
+    if (kcState.openDialogueClipIds.has(Number(clip.clip_index)) || dtLocked) {{
+      details.open = true;
+    }}
+    details.addEventListener("toggle", () => {{
+      if (details.open) kcState.openDialogueClipIds.add(Number(clip.clip_index));
+      else kcState.openDialogueClipIds.delete(Number(clip.clip_index));
+    }});
+
+    const summary = document.createElement("summary");
+    summary.className = "kc-dt-summary";
+    const sumLeft = document.createElement("span");
+    sumLeft.className = "kc-dt-summary-left";
+    const titleSpan = document.createElement("span");
+    titleSpan.textContent = "Dialogue Track (Voice Studio)";
+    sumLeft.appendChild(titleSpan);
+    const cntPill = document.createElement("span");
+    cntPill.className = "meta-chip";
+    cntPill.textContent = `${{linesCount}} line${{linesCount === 1 ? "" : "s"}} · max ${{spec.max_spoken_end_sec.toFixed(2)}}s`;
+    sumLeft.appendChild(cntPill);
+    if (dtLocked) {{
+      const lockBadge = document.createElement("span");
+      lockBadge.className = "kc-dt-lock-badge";
+      lockBadge.dataset.audioGuidedLockBadge = String(clip.clip_index);
+      lockBadge.textContent = "Audio-Guided Dialogue Lock Active";
+      lockBadge.title = "Legacy <Audio> timbre slot bypassed · Pristine 48 kHz export";
+      sumLeft.appendChild(lockBadge);
+    }}
+    summary.appendChild(sumLeft);
+    const sumRight = document.createElement("span");
+    sumRight.className = "voc-formula-hint";
+    sumRight.textContent = dtLocked ? "Legacy <Audio> bypassed · 48 kHz master" : "Expand to attach Voice Studio dialogue";
+    summary.appendChild(sumRight);
+    details.appendChild(summary);
+
+    const body = document.createElement("div");
+    body.className = "kc-dt-body";
+
+    // Optional staged take from Voice Studio Send to Episode Clip
+    if (kcState.pendingDialogueTake && kcState.pendingDialogueTake.gcs_object_path) {{
+      const stgBar = document.createElement("div");
+      stgBar.className = "kc-dt-offline-banner";
+      const stgTxt = document.createElement("span");
+      stgTxt.textContent = `Staged Voice Studio take ready: "${{kcState.pendingDialogueTake.spoken_text}}" (${{Number(kcState.pendingDialogueTake.duration_sec || 0).toFixed(2)}}s)`;
+      const stgBtn = document.createElement("button");
+      stgBtn.type = "button";
+      stgBtn.className = "btn-xs btn-primary";
+      stgBtn.textContent = "Attach Staged Take";
+      stgBtn.addEventListener("click", () => {{
+        const tk = kcState.pendingDialogueTake;
+        kcState.pendingDialogueTake = null;
+        const firstPerson = Array.from(metrics.personByPath.keys())[0] || null;
+        const matchedChar = (tk.default_character_ref && metrics.personByPath.has(tk.default_character_ref))
+          ? tk.default_character_ref
+          : firstPerson;
+        attachTakeToClipDialogueTrackJS(clip, tk, {{
+          speakerType: matchedChar ? "character" : "off_screen_narrator",
+          characterRef: matchedChar,
+        }});
+      }});
+      stgBar.appendChild(stgTxt);
+      stgBar.appendChild(stgBtn);
+      body.appendChild(stgBar);
+    }}
+
+    // + Add Line toolbar
+    const addBar = document.createElement("div");
+    addBar.className = "kc-dt-add-bar";
+
+    const spkSel = document.createElement("select");
+    spkSel.setAttribute("aria-label", `Speaker for Clip ${{clip.clip_index}} new dialogue line`);
+    const layout = kcComputeVisualSlotLayout(clip.references || []);
+    const attachedPeople = layout.entries.filter((e) => e.subjectSlot !== null && e.kind === "person");
+    attachedPeople.forEach((pe) => {{
+      const cPath = String(pe.ref.object_path || pe.ref.drive_rel_path || "").trim();
+      const opt = document.createElement("option");
+      opt.value = `character:${{cPath}}`;
+      opt.textContent = `<Subject ${{pe.subjectSlot}}> · ${{pe.ref.drive_name || pe.ref.name || pe.ref.label || cPath}}`;
+      spkSel.appendChild(opt);
+    }});
+    const narrOpt = document.createElement("option");
+    narrOpt.value = "off_screen_narrator";
+    narrOpt.textContent = "Off-screen Narrator";
+    spkSel.appendChild(narrOpt);
+
+    const voiceSel = document.createElement("select");
+    voiceSel.setAttribute("aria-label", `Voice for Clip ${{clip.clip_index}} new dialogue line`);
+    const anyVOpt = document.createElement("option");
+    anyVOpt.value = "";
+    anyVOpt.textContent = "Any Voice (filter)";
+    voiceSel.appendChild(anyVOpt);
+    (kcState.voices || []).filter((v) => v && v.structured && v.voice_id).forEach((v) => {{
+      const opt = document.createElement("option");
+      opt.value = v.voice_id;
+      opt.textContent = `${{v.display_name || v.voice_id}}${{Number(v.duration_sec) > 0 ? ` (${{Number(v.duration_sec).toFixed(1)}}s)` : ""}}`;
+      voiceSel.appendChild(opt);
+    }});
+
+    const syncVoiceForSelectedSpeaker = () => {{
+      const v = String(spkSel.value || "");
+      if (v.startsWith("character:")) {{
+        const cPath = v.slice("character:".length);
+        const linked = resolveDefaultVoiceForCharacterJS(cPath).voice;
+        if (linked && linked.voice_id) {{
+          voiceSel.value = linked.voice_id;
+          return;
+        }}
+      }}
+      voiceSel.value = "";
+    }};
+    syncVoiceForSelectedSpeaker();
+    spkSel.addEventListener("change", syncVoiceForSelectedSpeaker);
+
+    const pickBtn = document.createElement("button");
+    pickBtn.type = "button";
+    pickBtn.className = "btn-xs btn-blue";
+    pickBtn.dataset.action = "pick-existing-take";
+    pickBtn.textContent = "Pick Existing Take";
+    pickBtn.addEventListener("click", () => {{
+      const sv = String(spkSel.value || "off_screen_narrator");
+      const isNarr = sv === "off_screen_narrator";
+      openKcPickTakeModal(clip, {{
+        speakerType: isNarr ? "off_screen_narrator" : "character",
+        characterRef: isNarr ? null : sv.slice("character:".length),
+        voiceId: voiceSel.value || null,
+      }});
+    }});
+
+    if (!kcState.inlineGenByClip[clipKey]) {{
+      kcState.inlineGenByClip[clipKey] = {{
+        open: false,
+        loadingStatus: false,
+        isLive: false,
+        checkedOnce: false,
+        text: "",
+        language: "English",
+        control: "",
+        submitting: false,
+        statusMsg: "",
+      }};
+    }}
+    const genSt = kcState.inlineGenByClip[clipKey];
+
+    const inlineGenBtn = document.createElement("button");
+    inlineGenBtn.type = "button";
+    inlineGenBtn.className = "btn-xs btn-violet";
+    inlineGenBtn.dataset.action = "toggle-inline-gen";
+    inlineGenBtn.textContent = genSt.open ? "Hide Inline Generator" : "Generate Line Inline";
+    inlineGenBtn.addEventListener("click", async () => {{
+      genSt.open = !genSt.open;
+      if (genSt.open) {{
+        genSt.loadingStatus = true;
+        renderKcDraft();
+        try {{
+          const st = await apiFetch("/api/voice-studio/status");
+          vocState.status = st;
+          genSt.isLive = Boolean(st && st.is_live);
+          genSt.checkedOnce = true;
+        }} catch (_err) {{
+          genSt.isLive = false;
+          genSt.checkedOnce = true;
+        }} finally {{
+          genSt.loadingStatus = false;
+          renderKcDraft();
+        }}
+      }} else {{
+        renderKcDraft();
+      }}
+    }});
+
+    addBar.appendChild(spkSel);
+    addBar.appendChild(voiceSel);
+    addBar.appendChild(pickBtn);
+    addBar.appendChild(inlineGenBtn);
+    body.appendChild(addBar);
+
+    // Inline generation drawer (EC-13 offline-safe!)
+    if (genSt.open) {{
+      const genBox = document.createElement("div");
+      genBox.className = "kc-dt-inline-gen";
+      genBox.dataset.inlineGenDrawer = String(clip.clip_index);
+      if (genSt.loadingStatus) {{
+        const ld = document.createElement("div");
+        ld.className = "voc-formula-hint";
+        ld.textContent = "Checking Voice Studio Colab worker status...";
+        genBox.appendChild(ld);
+      }} else if (!genSt.isLive) {{
+        const off = document.createElement("div");
+        off.className = "kc-dt-offline-banner";
+        off.dataset.inlineOfflineBanner = String(clip.clip_index);
+        const msg = document.createElement("span");
+        msg.textContent = "Voice Studio Colab worker is offline — Pick Existing Take works 100% offline with your GCS takes, or boot Voice Studio Colab to generate new lines.";
+        const bootBtn = document.createElement("button");
+        bootBtn.type = "button";
+        bootBtn.className = "btn-xs btn-colab";
+        bootBtn.textContent = "Open Voice Studio & Boot Colab";
+        bootBtn.addEventListener("click", () => setStudioWorkspace("voice"));
+        off.appendChild(msg);
+        off.appendChild(bootBtn);
+        genBox.appendChild(off);
+      }} else {{
+        const ta = document.createElement("textarea");
+        ta.rows = 2;
+        ta.placeholder = "Type spoken dialogue line to synthesize via VoxCPM2 Controllable (48 kHz)...";
+        ta.value = genSt.text || "";
+        ta.addEventListener("input", () => {{ genSt.text = ta.value; }});
+        genBox.appendChild(ta);
+
+        const row2 = document.createElement("div");
+        row2.className = "kc-dt-line-controls";
+        const lSel = document.createElement("select");
+        MINIMAX_H3_DIALOGUE_LANGUAGES.forEach((lg) => {{
+          const o = document.createElement("option");
+          o.value = lg;
+          o.textContent = lg;
+          if (lg === (genSt.language || "English")) o.selected = true;
+          lSel.appendChild(o);
+        }});
+        lSel.addEventListener("change", () => {{ genSt.language = lSel.value; }});
+
+        const ctrlInp = document.createElement("input");
+        ctrlInp.type = "text";
+        ctrlInp.style.cssText = "flex:1;min-width:140px;padding:4px 6px;border-radius:4px;font-size:11px;background:var(--bg-card);color:var(--text);border:1px solid var(--border-strong);";
+        ctrlInp.placeholder = "Optional mood cue (e.g. tense whisper, urgent)";
+        ctrlInp.value = genSt.control || "";
+        ctrlInp.addEventListener("input", () => {{ genSt.control = ctrlInp.value; }});
+
+        const runBtn = document.createElement("button");
+        runBtn.type = "button";
+        runBtn.className = "btn-xs btn-primary";
+        runBtn.disabled = Boolean(genSt.submitting);
+        runBtn.textContent = genSt.submitting ? "Generating..." : "Generate & Attach Line";
+        runBtn.addEventListener("click", async () => {{
+          const spoken = String(genSt.text || "").trim();
+          if (!spoken) {{ showAlert("Enter dialogue text before generating.", "warn"); return; }}
+          const chosenVid = voiceSel.value || "";
+          if (!chosenVid) {{ showAlert("Select a structured voice in the bar above before generating inline.", "warn"); return; }}
+          genSt.submitting = true;
+          genSt.statusMsg = "Checking worker & submitting job...";
+          renderKcDraft();
+          try {{
+            const liveSt = await apiFetch("/api/voice-studio/status");
+            if (!liveSt || !liveSt.is_live) {{
+              genSt.isLive = false;
+              genSt.submitting = false;
+              genSt.statusMsg = "";
+              renderKcDraft();
+              return;
+            }}
+            const res = await apiFetch("/api/voice-studio/jobs", {{
+              method: "POST",
+              headers: {{ "Content-Type": "application/json" }},
+              body: JSON.stringify({{
+                job_type: "voice_synthesize",
+                engine: "voxcpm2",
+                synthesis_mode: "controllable_clone",
+                voice_id: chosenVid,
+                text: spoken,
+                control: String(genSt.control || "").trim() || undefined,
+                target_clip_duration_sec: null,
+              }}),
+            }});
+            const jobId = res && res.job && res.job.job_id;
+            if (!jobId) throw new Error("Voice Studio did not return a job_id.");
+            genSt.statusMsg = `Queued ${{jobId}} — waiting for Colab worker...`;
+            renderKcDraft();
+            let finalJob = res.job;
+            for (let attempt = 0; attempt < 120; attempt++) {{
+              if (finalJob.status === "completed" || finalJob.status === "failed" || finalJob.status === "cancelled") break;
+              await new Promise((r) => setTimeout(r, 1500));
+              const pollRes = await apiFetch(`/api/voice-studio/jobs/${{encodeURIComponent(jobId)}}`);
+              if (pollRes && pollRes.job) finalJob = pollRes.job;
+            }}
+            if (finalJob.status !== "completed" || !Array.isArray(finalJob.outputs) || !finalJob.outputs.length) {{
+              throw new Error((finalJob.error && finalJob.error.message) || `Inline synthesis ended with status: ${{finalJob.status}}`);
+            }}
+            const tk = buildTakeObjectFromVocJobOutput(finalJob, 0);
+            const sv = String(spkSel.value || "off_screen_narrator");
+            const isNarr = sv === "off_screen_narrator";
+            genSt.text = "";
+            genSt.statusMsg = "";
+            genSt.submitting = false;
+            attachTakeToClipDialogueTrackJS(clip, tk, {{
+              speakerType: isNarr ? "off_screen_narrator" : "character",
+              characterRef: isNarr ? null : sv.slice("character:".length),
+              spokenText: spoken,
+              language: genSt.language || "English",
+            }});
+            showAlert(`Generated & attached line to Clip #${{clip.clip_index}}.`, "success", {{ autoHideMs: 4000 }});
+          }} catch (err) {{
+            genSt.submitting = false;
+            genSt.statusMsg = err.message || "Inline generation failed.";
+            showAlert(genSt.statusMsg, "error");
+            renderKcDraft();
+          }}
+        }});
+        row2.appendChild(lSel);
+        row2.appendChild(ctrlInp);
+        row2.appendChild(runBtn);
+        genBox.appendChild(row2);
+        if (genSt.statusMsg) {{
+          const stLine = document.createElement("div");
+          stLine.className = "voc-formula-hint";
+          stLine.textContent = genSt.statusMsg;
+          genBox.appendChild(stLine);
+        }}
+      }}
+      body.appendChild(genBox);
+    }}
+
+    // Ordered dialogue line rows
+    if (metrics.items.length) {{
+      const linesWrap = document.createElement("div");
+      linesWrap.className = "kc-dt-lines";
+      const dtLines = clip.dialogue_track.lines;
+      metrics.items.forEach((it, sortedPos) => {{
+        const ln = it.ln;
+        const row = document.createElement("div");
+        row.className = `kc-dt-line-row ${{it.missingCharacter ? "has-error" : ""}}`.trim();
+        row.dataset.lineId = String(ln.line_id || "");
+
+        const top = document.createElement("div");
+        top.className = "kc-dt-line-top";
+        const leftChips = document.createElement("div");
+        leftChips.className = "voc-chip-row";
+
+        const spkBadge = document.createElement("span");
+        spkBadge.className = "meta-chip";
+        spkBadge.style.borderColor = it.speakerColor;
+        spkBadge.style.color = it.speakerColor;
+        spkBadge.textContent = it.isNarr
+          ? `Off-screen Narrator (${{it.speakerTag}})`
+          : (it.personInfo ? `<Subject ${{it.personInfo.subjectSlot}}> (${{it.speakerTag}}) · ${{it.personInfo.name}}` : `${{String(it.charRef || "").split("/").pop()}} (${{it.speakerTag}})`);
+        leftChips.appendChild(spkBadge);
+
+        if (it.missingCharacter) {{
+          const miss = document.createElement("span");
+          miss.className = "kc-dt-missing-pill";
+          miss.textContent = "DIALOGUE_SPEAKER_NOT_IN_CLIP";
+          miss.title = `Character '${{it.charRef}}' is not attached to this clip's visual references.`;
+          leftChips.appendChild(miss);
+        }}
+        if (it.compoundTag) {{
+          const ov = document.createElement("span");
+          ov.className = "kc-dt-overlap-pill";
+          ov.textContent = `OVERLAP ${{it.compoundTag}}`;
+          ov.title = `Deliberate overlapping speech with ${{it.overlapsWith.join(", ")}} (EC-07).`;
+          leftChips.appendChild(ov);
+        }}
+        if (ln.voice_id) {{
+          const vChip = document.createElement("span");
+          vChip.className = "meta-chip";
+          vChip.textContent = `@${{ln.voice_id}}`;
+          leftChips.appendChild(vChip);
+        }}
+
+        const rightBtns = document.createElement("div");
+        rightBtns.className = "voc-chip-row";
+        const upBtn = document.createElement("button");
+        upBtn.type = "button";
+        upBtn.className = "btn-xs btn-ghost";
+        upBtn.textContent = "↑";
+        upBtn.title = "Move line earlier";
+        upBtn.disabled = sortedPos === 0;
+        upBtn.addEventListener("click", () => {{
+          const prevItem = metrics.items[sortedPos - 1];
+          if (!prevItem) return;
+          const tmpStart = Number(prevItem.ln.start_offset_sec || 0);
+          prevItem.ln.start_offset_sec = Number((tmpStart + Number(ln.duration_sec || 0) + 0.30).toFixed(3));
+          prevItem.ln.end_offset_sec = Number((prevItem.ln.start_offset_sec + Number(prevItem.ln.duration_sec || 0)).toFixed(4));
+          ln.start_offset_sec = tmpStart;
+          ln.end_offset_sec = Number((tmpStart + Number(ln.duration_sec || 0)).toFixed(4));
+          invalidateDialogueTrackAssemblyJS(clip);
+          syncClipPromptToDialogueTrackJS(clip);
+          renderKcDraft();
+        }});
+        const dnBtn = document.createElement("button");
+        dnBtn.type = "button";
+        dnBtn.className = "btn-xs btn-ghost";
+        dnBtn.textContent = "↓";
+        dnBtn.title = "Move line later";
+        dnBtn.disabled = sortedPos >= metrics.items.length - 1;
+        dnBtn.addEventListener("click", () => {{
+          const nextItem = metrics.items[sortedPos + 1];
+          if (!nextItem) return;
+          const curStart = Number(ln.start_offset_sec || 0);
+          nextItem.ln.start_offset_sec = curStart;
+          nextItem.ln.end_offset_sec = Number((curStart + Number(nextItem.ln.duration_sec || 0)).toFixed(4));
+          ln.start_offset_sec = Number((nextItem.ln.end_offset_sec + 0.30).toFixed(3));
+          ln.end_offset_sec = Number((ln.start_offset_sec + Number(ln.duration_sec || 0)).toFixed(4));
+          invalidateDialogueTrackAssemblyJS(clip);
+          syncClipPromptToDialogueTrackJS(clip);
+          renderKcDraft();
+        }});
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "btn-xs btn-danger";
+        delBtn.textContent = "×";
+        delBtn.title = "Remove dialogue line";
+        delBtn.addEventListener("click", () => {{
+          dtLines.splice(it.origIdx, 1);
+          if (!dtLines.length) {{
+            clip.dialogue_track = null;
+          }} else {{
+            dtLines.forEach((l, k) => {{ l.line_id = `line_${{String(k + 1).padStart(2, "0")}}`; }});
+            invalidateDialogueTrackAssemblyJS(clip);
+            syncClipPromptToDialogueTrackJS(clip);
+          }}
+          syncKcDraftDialogueMode();
+          renderKcDraft();
+        }});
+        rightBtns.appendChild(upBtn);
+        rightBtns.appendChild(dnBtn);
+        rightBtns.appendChild(delBtn);
+
+        top.appendChild(leftChips);
+        top.appendChild(rightBtns);
+        row.appendChild(top);
+
+        const textInp = document.createElement("input");
+        textInp.type = "text";
+        textInp.className = "kc-dt-text-input";
+        textInp.value = ln.spoken_text || "";
+        textInp.setAttribute("aria-label", `Spoken text for ${{ln.line_id}}`);
+        textInp.addEventListener("change", () => {{
+          ln.spoken_text = textInp.value.trim() || "Spoken line.";
+          invalidateDialogueTrackAssemblyJS(clip);
+          syncClipPromptToDialogueTrackJS(clip);
+          if (promptArea) promptArea.value = clip.prompt || "";
+          if (guardsEl) updateClipGuardChips(guardsEl, clip);
+        }});
+        row.appendChild(textInp);
+
+        const ctrls = document.createElement("div");
+        ctrls.className = "kc-dt-line-controls";
+
+        const lSel = document.createElement("select");
+        lSel.setAttribute("aria-label", `Language for ${{ln.line_id}}`);
+        const curLang = normalizeDialogueTrackLanguageJS(ln.language, ln.spoken_text);
+        MINIMAX_H3_DIALOGUE_LANGUAGES.forEach((lg) => {{
+          const o = document.createElement("option");
+          o.value = lg;
+          o.textContent = lg;
+          if (lg === curLang) o.selected = true;
+          lSel.appendChild(o);
+        }});
+        lSel.addEventListener("change", () => {{
+          ln.language = lSel.value;
+          invalidateDialogueTrackAssemblyJS(clip);
+          syncClipPromptToDialogueTrackJS(clip);
+          if (promptArea) promptArea.value = clip.prompt || "";
+          if (guardsEl) updateClipGuardChips(guardsEl, clip);
+        }});
+
+        const startLbl = document.createElement("label");
+        startLbl.textContent = "Start(s) ";
+        const startInp = document.createElement("input");
+        startInp.type = "number";
+        startInp.step = "0.05";
+        startInp.min = "0";
+        startInp.value = Number(ln.start_offset_sec || 0).toFixed(2);
+        startInp.setAttribute("aria-label", `Start offset seconds for ${{ln.line_id}}`);
+        startInp.addEventListener("change", () => {{
+          const v = Math.max(0, Number(startInp.value || 0));
+          ln.start_offset_sec = Number.isFinite(v) ? Number(v.toFixed(3)) : 0;
+          ln.end_offset_sec = Number((ln.start_offset_sec + Number(ln.duration_sec || 0)).toFixed(4));
+          invalidateDialogueTrackAssemblyJS(clip);
+          syncClipPromptToDialogueTrackJS(clip);
+          renderKcDraft();
+        }});
+        startLbl.appendChild(startInp);
+
+        const spanInfo = document.createElement("span");
+        spanInfo.textContent = `→ ${{it.endSec.toFixed(2)}}s (${{it.durSec.toFixed(2)}}s)`;
+
+        const gainLbl = document.createElement("label");
+        gainLbl.textContent = "Gain(dB) ";
+        const gainInp = document.createElement("input");
+        gainInp.type = "number";
+        gainInp.min = "-6";
+        gainInp.max = "6";
+        gainInp.step = "0.5";
+        gainInp.value = Number(ln.gain_db || 0).toFixed(1);
+        gainInp.setAttribute("aria-label", `Gain dB for ${{ln.line_id}}`);
+        gainInp.addEventListener("change", () => {{
+          const g = Number(gainInp.value || 0);
+          ln.gain_db = Number.isFinite(g) ? Math.max(-6, Math.min(6, g)) : 0;
+          invalidateDialogueTrackAssemblyJS(clip);
+        }});
+        gainLbl.appendChild(gainInp);
+
+        ctrls.appendChild(lSel);
+        ctrls.appendChild(startLbl);
+        ctrls.appendChild(spanInfo);
+        ctrls.appendChild(gainLbl);
+        row.appendChild(ctrls);
+
+        if (ln.audio_gcs_path) {{
+          const srcAudio = document.createElement("audio");
+          srcAudio.className = "voc-audio-player";
+          srcAudio.controls = true;
+          srcAudio.preload = "none";
+          srcAudio.src = ln.preview_url || buildVocMediaUrl(ln.audio_gcs_path);
+          row.appendChild(srcAudio);
+        }}
+
+        linesWrap.appendChild(row);
+      }});
+      body.appendChild(linesWrap);
+
+      // Visual Timeline Fit Bar + 1-Click Resize Clip to Fit
+      const tlWrap = document.createElement("div");
+      tlWrap.className = "kc-dt-timeline-wrap";
+      tlWrap.dataset.dialogueTimeline = String(clip.clip_index);
+
+      const bar = document.createElement("div");
+      bar.className = "kc-dt-timeline-bar";
+      const scaleDur = Math.max(spec.clip_duration_sec, metrics.totalSpokenEndSec, 0.1);
+      metrics.items.forEach((it) => {{
+        const seg = document.createElement("div");
+        seg.className = `kc-dt-timeline-seg ${{it.endSec > spec.max_spoken_end_sec + 1e-6 ? "overflow" : ""}}`.trim();
+        const leftPct = Math.min(100, Math.max(0, (it.startSec / scaleDur) * 100));
+        const widthPct = Math.max(2, Math.min(100 - leftPct, (it.durSec / scaleDur) * 100));
+        seg.style.left = `${{leftPct.toFixed(2)}}%`;
+        seg.style.width = `${{widthPct.toFixed(2)}}%`;
+        seg.style.background = it.speakerColor;
+        seg.textContent = `${{it.speakerTag}} · ${{it.durSec.toFixed(1)}}s`;
+        seg.title = `${{it.speakerTag}}: ${{it.startSec.toFixed(2)}}s → ${{it.endSec.toFixed(2)}}s`;
+        bar.appendChild(seg);
+      }});
+      const marginPct = Math.min(100, Math.max(0, (spec.max_spoken_end_sec / scaleDur) * 100));
+      const marginLine = document.createElement("div");
+      marginLine.className = "kc-dt-timeline-margin";
+      marginLine.style.left = `${{marginPct.toFixed(2)}}%`;
+      marginLine.title = `0.15s safety margin ceiling: ${{spec.max_spoken_end_sec.toFixed(2)}}s / ${{spec.clip_duration_sec.toFixed(2)}}s`;
+      bar.appendChild(marginLine);
+      tlWrap.appendChild(bar);
+
+      const tlMeta = document.createElement("div");
+      tlMeta.className = `kc-dt-timeline-meta ${{metrics.fits ? "fits" : "overflow"}}`;
+      const tlMsg = document.createElement("span");
+      if (metrics.fits) {{
+        tlMsg.textContent = `Fits ${{spec.target_frame_count}}f (${{spec.clip_duration_sec.toFixed(2)}}s) · Ends ${{metrics.totalSpokenEndSec.toFixed(2)}}s · ${{metrics.headroomSec.toFixed(2)}}s headroom (0.15s tail margin)`;
+      }} else {{
+        tlMsg.textContent = `OVERFLOW +${{metrics.excessSec.toFixed(2)}}s · Ends ${{metrics.totalSpokenEndSec.toFixed(2)}}s > max ${{spec.max_spoken_end_sec.toFixed(2)}}s (${{spec.target_frame_count}}f)`;
+      }}
+      tlMeta.appendChild(tlMsg);
+      if (!metrics.fits) {{
+        if (metrics.recommendedTier) {{
+          const rszBtn = document.createElement("button");
+          rszBtn.type = "button";
+          rszBtn.className = "btn-xs btn-amber";
+          rszBtn.dataset.action = "resize-clip-to-fit";
+          rszBtn.textContent = `Resize Clip to Fit (${{metrics.recommendedTier.preset_label}})`;
+          rszBtn.addEventListener("click", () => {{
+            applyDialogueClipResizeJS(clip, metrics.recommendedTier);
+            showAlert(`Resized Clip #${{clip.clip_index}} to ${{metrics.recommendedTier.preset_label}}.`, "success", {{ autoHideMs: 3500 }});
+          }});
+          tlMeta.appendChild(rszBtn);
+        }} else {{
+          const splitNote = document.createElement("span");
+          splitNote.textContent = "Exceeds max 15s (362f) ceiling — split across chained clips.";
+          tlMeta.appendChild(splitNote);
+        }}
+      }}
+      tlWrap.appendChild(tlMeta);
+      body.appendChild(tlWrap);
+
+      // Assemble & Preview Row
+      const prevSt = kcState.assembledPreviewByClip[clipKey] || {{}};
+      const asmRow = document.createElement("div");
+      asmRow.className = "kc-dt-assemble-row";
+
+      const asmBtn = document.createElement("button");
+      asmBtn.type = "button";
+      asmBtn.className = "btn-sm btn-success";
+      asmBtn.dataset.action = "assemble-dialogue";
+      asmBtn.disabled = Boolean(prevSt.assembling);
+      asmBtn.textContent = prevSt.assembling ? "Assembling 48 kHz + 32 kHz..." : "Assemble & Preview Clip Dialogue";
+      asmBtn.addEventListener("click", async () => {{
+        const epId = (kcState.draft && kcState.draft.episode_id) ? kcState.draft.episode_id : `ep_draft_${{Date.now()}}`;
+        kcState.assembledPreviewByClip[clipKey] = Object.assign({{}}, prevSt, {{ assembling: true, errorText: "", recommendedTier: null }});
+        renderKcDraft();
+        try {{
+          const res = await apiFetch(chApi("/dialogue/assemble"), {{
+            method: "POST",
+            headers: {{ "Content-Type": "application/json" }},
+            body: JSON.stringify({{
+              episode_id: epId,
+              clip_index: Number(clip.clip_index || (clipArrIdx + 1)),
+              visual_references: clip.references || [],
+              lines: (clip.dialogue_track && clip.dialogue_track.lines) || [],
+              target_frame_count: spec.target_frame_count,
+              num_frames: Number(clip.num_frames || 124),
+              chain_from_previous: Boolean(clip.chain_from_previous),
+              continuation: clip.continuation || null,
+              audio_policy: (clip.dialogue_track && clip.dialogue_track.audio_policy) || "studio_dialogue_only",
+            }}),
+          }});
+          clip.dialogue_track = res.dialogue_track;
+          clip.voice_references = [];
+          clip.dialogue_mode = "dialogue_allowed";
+          syncClipPromptToDialogueTrackJS(clip);
+          syncKcDraftDialogueMode();
+          const lufsBit = Number.isFinite(Number(res.measured_lufs)) ? `${{Number(res.measured_lufs).toFixed(1)}} LUFS` : "-17.0 LUFS";
+          const tpBit = Number.isFinite(Number(res.measured_true_peak_dbfs)) ? ` · TP ${{Number(res.measured_true_peak_dbfs).toFixed(1)}} dBFS` : "";
+          const hitBit = res.cache_hit ? " · GCS cache hit" : ` · ${{Math.round(Number(res.assembly_ms || 0))}} ms`;
+          kcState.assembledPreviewByClip[clipKey] = {{
+            assembling: false,
+            previewUrl: res.preview_url || "",
+            downloadUrl: res.download_url || "",
+            guidePreviewUrl: res.guide_preview_url || "",
+            metricsText: `Assembled 48 kHz master + 32 kHz guide · ${{lufsBit}}${{tpBit}} · headroom ${{Number(res.remaining_margin_sec || 0).toFixed(2)}}s${{hitBit}}`,
+            errorText: "",
+            recommendedTier: null,
+          }};
+          renderKcDraft();
+          showAlert(`Assembled Clip #${{clip.clip_index}} dialogue track (48 kHz master + 32 kHz guide).`, "success", {{ autoHideMs: 4000 }});
+        }} catch (err) {{
+          const det = (err.payload && err.payload.details) || {{}};
+          let recFromErr = null;
+          if (det.recommended_frame_count) {{
+            recFromErr = recommendFittingFrameTierJS(
+              Number(det.total_spoken_end_sec || metrics.totalSpokenEndSec || 0),
+              Boolean(clip.chain_from_previous)
+            );
+          }}
+          kcState.assembledPreviewByClip[clipKey] = Object.assign({{}}, kcState.assembledPreviewByClip[clipKey] || {{}}, {{
+            assembling: false,
+            errorText: `[${{err.code || "ASSEMBLE_ERROR"}}] ${{err.message || "Failed to assemble clip dialogue."}}`,
+            recommendedTier: recFromErr,
+          }});
+          renderKcDraft();
+          showAlert(err.message || "Clip dialogue assembly failed.", "error");
+        }}
+      }});
+      asmRow.appendChild(asmBtn);
+
+      const syncBtn = document.createElement("button");
+      syncBtn.type = "button";
+      syncBtn.className = "btn-xs btn-ghost";
+      syncBtn.dataset.action = "sync-dialogue-prompt";
+      syncBtn.textContent = "Sync Prompt to Dialogue";
+      syncBtn.addEventListener("click", () => {{
+        syncClipPromptToDialogueTrackJS(clip);
+        renderKcDraft();
+        showAlert(`Synced Clip #${{clip.clip_index}} prompt verbatim to Dialogue Track (0 LLM calls).`, "success", {{ autoHideMs: 3000 }});
+      }});
+      asmRow.appendChild(syncBtn);
+
+      const clrBtn = document.createElement("button");
+      clrBtn.type = "button";
+      clrBtn.className = "btn-xs btn-ghost";
+      clrBtn.dataset.action = "clear-dialogue-track";
+      clrBtn.textContent = "Clear Track";
+      clrBtn.addEventListener("click", () => {{
+        clip.dialogue_track = null;
+        delete kcState.assembledPreviewByClip[clipKey];
+        syncKcDraftDialogueMode();
+        renderKcDraft();
+      }});
+      asmRow.appendChild(clrBtn);
+      body.appendChild(asmRow);
+
+      if (prevSt.errorText) {{
+        const errBox = document.createElement("div");
+        errBox.className = "kc-dt-status-box error";
+        errBox.textContent = prevSt.errorText;
+        if (prevSt.recommendedTier) {{
+          const rBtn = document.createElement("button");
+          rBtn.type = "button";
+          rBtn.className = "btn-xs btn-amber";
+          rBtn.style.marginLeft = "8px";
+          rBtn.textContent = `Resize to ${{prevSt.recommendedTier.preset_label}}`;
+          rBtn.addEventListener("click", () => applyDialogueClipResizeJS(clip, prevSt.recommendedTier));
+          errBox.appendChild(rBtn);
+        }}
+        body.appendChild(errBox);
+      }}
+      if (prevSt.previewUrl) {{
+        const okBox = document.createElement("div");
+        okBox.className = "kc-dt-status-box ok";
+        okBox.textContent = prevSt.metricsText || "Assembled 48 kHz master + 32 kHz guide ready.";
+        body.appendChild(okBox);
+
+        const mixAudio = document.createElement("audio");
+        mixAudio.className = "kc-dt-assembled-audio";
+        mixAudio.dataset.assembledDialogueAudio = String(clip.clip_index);
+        mixAudio.controls = true;
+        mixAudio.preload = "none";
+        mixAudio.src = prevSt.previewUrl;
+        body.appendChild(mixAudio);
+      }}
+    }}
+
+    details.appendChild(body);
+    return details;
   }}
 
   function renderKcDraft() {{
@@ -15160,19 +16992,24 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       removeClipBtn.addEventListener("click", () => removeKcDraftClip(clipArrIdx));
 
       const hasClipVoices = Array.isArray(clip.voice_references) && clip.voice_references.length > 0;
+      const isClipDialogueLocked = isDialogueTrackLockedJS(clip.dialogue_track);
       const clipDialOn = effectiveKcDialogueMode(clip) === "dialogue_allowed";
       const clipDialLbl = document.createElement("label");
-      clipDialLbl.className = `toggle-pill clip-dialogue-toggle ${{clipDialOn ? "on-violet" : ""}} ${{hasClipVoices ? "locked" : ""}}`.trim();
-      clipDialLbl.title = hasClipVoices
-        ? "Auto-locked ON while <Audio> voice reference(s) are attached to this clip."
-        : "Toggle spoken dialogue for THIS clip only (does not change channel default).";
+      clipDialLbl.className = `toggle-pill clip-dialogue-toggle ${{clipDialOn ? "on-violet" : ""}} ${{(hasClipVoices || isClipDialogueLocked) ? "locked" : ""}}`.trim();
+      clipDialLbl.title = isClipDialogueLocked
+        ? "Auto-locked ON while Audio-Guided Dialogue Lock (Voice Studio) is active."
+        : (hasClipVoices
+          ? "Auto-locked ON while <Audio> voice reference(s) are attached to this clip."
+          : "Toggle spoken dialogue for THIS clip only (does not change channel default).");
       const clipDialCb = document.createElement("input");
       clipDialCb.type = "checkbox";
       clipDialCb.dataset.clipDialogueToggle = String(clip.clip_index);
       clipDialCb.checked = clipDialOn;
-      clipDialCb.disabled = hasClipVoices;
+      clipDialCb.disabled = hasClipVoices || isClipDialogueLocked;
       const clipDialTxt = document.createElement("span");
-      clipDialTxt.textContent = hasClipVoices ? "Dialogue ON (Voice)" : (clipDialOn ? "Dialogue ON" : "Dialogue OFF");
+      clipDialTxt.textContent = isClipDialogueLocked
+        ? "Dialogue ON (Audio-Guided)"
+        : (hasClipVoices ? "Dialogue ON (Voice)" : (clipDialOn ? "Dialogue ON" : "Dialogue OFF"));
       clipDialLbl.appendChild(clipDialCb);
       clipDialLbl.appendChild(clipDialTxt);
 
@@ -15385,6 +17222,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           `Retention mode for Clip ${{clip.clip_index}} <Picture ${{slotNum}}>`,
         );
         rp.appendChild(clipRetSel);
+        if (kind === "person" && (r.object_path || r.drive_rel_path)) {{
+          rp.appendChild(createInlineCharVoiceBadgeJS(r));
+        }}
         if (kind === "weapon" || kind === "prop" || kind === "vehicle") {{
           const rmBtn = document.createElement("button");
           rmBtn.type = "button";
@@ -15445,8 +17285,14 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       const attachVoiceBtn = document.createElement("button");
       attachVoiceBtn.type = "button";
       attachVoiceBtn.className = "btn-xs btn-violet";
+      attachVoiceBtn.dataset.action = "attach-legacy-voice";
       attachVoiceBtn.textContent = "+ Attach Voice";
+      if (isClipDialogueLocked) {{
+        attachVoiceBtn.disabled = true;
+        attachVoiceBtn.title = "Disabled while Audio-Guided Dialogue Lock is active (EC-09: legacy <Audio> slot bypassed).";
+      }}
       attachVoiceBtn.addEventListener("click", () => {{
+        if (isDialogueTrackLockedJS(clip.dialogue_track)) return;
         kcState.attachingClipIndex = null;
         kcState.attachingVoiceClipIndex = kcState.attachingVoiceClipIndex === clip.clip_index ? null : clip.clip_index;
         renderKcDraft();
@@ -15461,6 +17307,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       body.appendChild(refsRow);
       body.appendChild(cardAdvStrip);
       body.appendChild(cardRetHint);
+      body.appendChild(renderClipDialogueTrackEditorJS(clip, clipArrIdx, promptArea, guards));
 
       if (kcState.attachingClipIndex === clip.clip_index) {{
         const bar = document.createElement("div");
@@ -16376,6 +18223,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             !kcIsLegacyContinuation(targetClip.continuation)
           ) ? targetClip.continuation : undefined,
           dialogue_mode: targetClip ? effectiveKcDialogueMode(targetClip) : kcState.dialogueMode,
+          dialogue_track: (targetClip && targetClip.dialogue_track) ? targetClip.dialogue_track : undefined,
           visual_style: getEpisodeVisualStyleInputJS(),
           render_profile: kcState.profileId,
           steps: curProf.isBaseZeroLora ? normalizeBaseStepsJS(kcState.baseSteps) : undefined,
@@ -20948,14 +22796,182 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     "[Surprise-wa]", "[Surprise-yo]", "[Dissatisfaction-hnn]",
   ];
   const VOC_CLIP_LIMITS = {{
-    "5": {{ durationSec: 5.0, frames: 124, maxSec: 4.85 }},
-    "10": {{ durationSec: 10.0, frames: 243, maxSec: 9.85 }},
-    "15": {{ durationSec: 15.0, frames: 362, maxSec: 14.85 }},
+    "5": {{ durationSec: 5.0, frames: 124, maxSec: 4.85, mode: "standalone", label: "5s (124f)" }},
+    "10": {{ durationSec: 10.0, frames: 243, maxSec: 9.85, mode: "standalone", label: "10s (243f)" }},
+    "15": {{ durationSec: 15.0, frames: 362, maxSec: 14.85, mode: "standalone", label: "15s (362f)" }},
+    "4.25": {{ durationSec: 4.25, frames: 102, maxSec: 4.10, mode: "continuation", label: "4.25s (102f)" }},
+    "6.375": {{ durationSec: 6.375, frames: 153, maxSec: 6.225, mode: "continuation", label: "6.38s (153f)" }},
+    "8.5": {{ durationSec: 8.5, frames: 204, maxSec: 8.35, mode: "continuation", label: "8.50s (204f)" }},
+    "10.625": {{ durationSec: 10.625, frames: 255, maxSec: 10.475, mode: "continuation", label: "10.63s (255f)" }},
+    "12.75": {{ durationSec: 12.75, frames: 306, maxSec: 12.60, mode: "continuation", label: "12.75s (306f)" }},
   }};
   const VOC_CELEB_RE = /(?:\\b(?:sound\\s+like|voice\\s+of|imitate|impersonate|mimic|impression\\s+of)\\s+(?:a\\s+celebrity|a\\s+famous\\s+actor|[A-Z][a-z]+\\s+[A-Z][a-z]+)|\\b(?:morgan\\s+freeman|scarlett\\s+johansson|david\\s+attenborough|james\\s+earl\\s+jones|samuel\\s+l\\.?\\s+jackson|keanu\\s+reeves|taylor\\s+swift|elon\\s+musk|barack\\s+obama|donald\\s+trump|arnold\\s+schwarzenegger|christopher\\s+walken|celebrity\\s+voice|famous\\s+actor)\\b)/i;
   const VOC_VAGUE_RE = /\\b(?:nice|pleasant|good|great|awesome|cool\\s+voice|my\\s+favorite)\\b/i;
   const VOC_CHEERFUL_RE = /\\b(?:cheerful|happy|excited|joyful|lively|upbeat|bubbly)\\b/i;
   const VOC_NOLAUGH_RE = /\\b(?:without\\s+laughing|no\\s+laughing|no\\s+laughter|do\\s+not\\s+laugh)\\b/i;
+
+  function evaluateTranscriptSanityJS(transcript, referenceDurationSec) {{
+    const raw = String(transcript || "");
+    const stripped = raw
+      .replace(/\\[[^\\[\\]]{{1,48}}\\]/g, " ")
+      .replace(/\\{{[^{{}}]{{1,64}}\\}}/g, " ");
+    const plain = stripped.replace(/\\s+/g, " ").trim();
+
+    let totalLetters = 0;
+    let latinLetters = 0;
+    let cjkChars = 0;
+    const isLetterRe = /\\p{{L}}/u;
+    const isLatinRe = /\\p{{Script=Latin}}/u;
+    const isCjkRe = /[\\p{{Script=Han}}\\p{{Script=Hiragana}}\\p{{Script=Katakana}}\\p{{Script=Hangul}}]/u;
+    const isAlnumRe = /[\\p{{L}}\\p{{N}}]/u;
+    for (const ch of plain) {{
+      if (isLetterRe.test(ch)) {{
+        totalLetters += 1;
+        if (isLatinRe.test(ch)) latinLetters += 1;
+        if (isCjkRe.test(ch)) cjkChars += 1;
+      }}
+    }}
+
+    const countWords = () => {{
+      const m = plain.match(/[\\p{{L}}\\p{{N}}]+(?:['’\\-][\\p{{L}}\\p{{N}}]+)*/gu);
+      return m ? m.length : 0;
+    }};
+    const countAlnum = () => {{
+      let c = 0;
+      for (const ch of plain) {{
+        if (isAlnumRe.test(ch)) c += 1;
+      }}
+      return c;
+    }};
+
+    let scriptClass = "alphabetic_other";
+    let unit = "words_per_sec";
+    let count = 0;
+    let minRate = 0.75;
+    let maxRate = 5.5;
+    if (totalLetters > 0 && (latinLetters / totalLetters) >= 0.50) {{
+      scriptClass = "latin";
+      unit = "words_per_sec";
+      count = countWords();
+      minRate = 0.75;
+      maxRate = 5.5;
+    }} else if (cjkChars > 0 && (cjkChars / Math.max(1, totalLetters)) >= 0.50) {{
+      scriptClass = "cjk";
+      unit = "chars_per_sec";
+      count = countAlnum();
+      minRate = 1.2;
+      maxRate = 11.0;
+    }} else if (plain.split(/\\s+/).filter(Boolean).length <= 2 && totalLetters >= 10) {{
+      scriptClass = "non_space_other";
+      unit = "chars_per_sec";
+      count = countAlnum();
+      minRate = 1.2;
+      maxRate = 11.0;
+    }} else {{
+      scriptClass = "alphabetic_other";
+      unit = "words_per_sec";
+      count = countWords();
+      minRate = 0.75;
+      maxRate = 5.5;
+    }}
+
+    const durNum = (referenceDurationSec !== null && referenceDurationSec !== undefined && typeof referenceDurationSec !== "boolean")
+      ? Number(referenceDurationSec)
+      : NaN;
+    const dur = (Number.isFinite(durNum) && durNum > 0) ? durNum : null;
+    if (dur === null || dur < 6.0) {{
+      return {{
+        ok: true,
+        enforced: false,
+        code: null,
+        direction: null,
+        reference_duration_sec: dur !== null ? Number(dur.toFixed(4)) : null,
+        script_class: scriptClass,
+        unit,
+        count,
+        rate: dur !== null ? Number((count / dur).toFixed(4)) : null,
+        min_rate: minRate,
+        max_rate: maxRate,
+        message: null,
+      }};
+    }}
+
+    const rate = count / dur;
+    const eps = 1e-9;
+    if ((rate + eps) >= minRate && (rate - eps) <= maxRate) {{
+      return {{
+        ok: true,
+        enforced: true,
+        code: null,
+        direction: null,
+        reference_duration_sec: Number(dur.toFixed(4)),
+        script_class: scriptClass,
+        unit,
+        count,
+        rate: Number(rate.toFixed(4)),
+        min_rate: minRate,
+        max_rate: maxRate,
+        message: null,
+      }};
+    }}
+
+    const direction = rate < minRate ? "too_short" : "too_long";
+    const unitLabel = unit === "words_per_sec" ? "words/sec" : "chars/sec";
+    const countLabel = unit === "words_per_sec" ? "words" : "chars";
+    const qual = direction === "too_short" ? "too short for" : "too long/dense for";
+    const message = `Reference transcript (${{count}} ${{countLabel}}) is ${{qual}} the ${{dur.toFixed(2)}}s reference audio (computed rate ${{rate.toFixed(2)}} ${{unitLabel}}; expected [${{minRate.toFixed(2)}}, ${{maxRate.toFixed(2)}}] ${{unitLabel}}). Switch to VoxCPM2 Controllable or run Auto-Transcribe.`;
+    return {{
+      ok: false,
+      enforced: true,
+      code: "TRANSCRIPT_DURATION_MISMATCH",
+      direction,
+      reference_duration_sec: Number(dur.toFixed(4)),
+      script_class: scriptClass,
+      unit,
+      count,
+      rate: Number(rate.toFixed(4)),
+      min_rate: minRate,
+      max_rate: maxRate,
+      message,
+    }};
+  }}
+
+  function renderTranscriptRatePillJS(pillEl, transcript, durationSec, modeRequiresTranscript = false) {{
+    if (!pillEl) return;
+    const txt = String(transcript || "").trim();
+    const dur = Number(durationSec);
+    pillEl.classList.remove("ok", "warn", "error");
+    if (!txt) {{
+      if (modeRequiresTranscript) {{
+        pillEl.style.display = "block";
+        pillEl.classList.add("warn");
+        pillEl.textContent = "Transcript required for Ultimate / Qwen3-TTS ICL (0.0s to end) — or switch to VoxCPM2 Controllable.";
+      }} else {{
+        pillEl.style.display = "none";
+        pillEl.textContent = "";
+      }}
+      return;
+    }}
+    if (!Number.isFinite(dur) || dur <= 0) {{
+      pillEl.style.display = "none";
+      pillEl.textContent = "";
+      return;
+    }}
+    const ev = evaluateTranscriptSanityJS(txt, dur);
+    const unitLbl = ev.unit === "words_per_sec" ? "wps" : "cps";
+    const cntLbl = ev.unit === "words_per_sec" ? "words" : "chars";
+    pillEl.style.display = "block";
+    if (!ev.ok) {{
+      pillEl.classList.add("error");
+      pillEl.textContent = `TRANSCRIPT_DURATION_MISMATCH · ${{ev.count}} ${{cntLbl}} / ${{dur.toFixed(1)}}s (${{Number(ev.rate || 0).toFixed(2)}} ${{unitLbl}}; expected ${{ev.min_rate.toFixed(2)}}–${{ev.max_rate.toFixed(2)}}) — switch to VoxCPM2 Controllable or Auto-Transcribe.`;
+    }} else if (ev.enforced) {{
+      pillEl.classList.add("ok");
+      pillEl.textContent = `Speaking rate OK · ${{ev.count}} ${{cntLbl}} / ${{dur.toFixed(1)}}s (${{Number(ev.rate || 0).toFixed(2)}} ${{unitLbl}} within ${{ev.min_rate.toFixed(2)}}–${{ev.max_rate.toFixed(2)}})`;
+    }} else {{
+      pillEl.classList.add("ok");
+      pillEl.textContent = `${{ev.count}} ${{cntLbl}} / ${{dur.toFixed(1)}}s (< 6.0s clip — rate check informational)`;
+    }}
+  }}
 
   const vocState = {{
     status: null,
@@ -20963,7 +22979,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     voices: [],
     activeTab: "design",
     designEngine: "qwen3_tts",
-    synthMode: "ultimate_clone",
+    synthMode: "controllable_clone",
     activeJobId: null,
     statusPollTimer: null,
     jobPollTimer: null,
@@ -20973,9 +22989,12 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     submitting: false,
     cleanupUpload: null,
     cleanupLatestJob: null,
+    lastAutoFilledCleanupJobId: null,
+    transcribingVoiceId: null,
     loraClips: [],
     lockTarget: null,
     editTarget: null,
+    sendToClipTarget: null,
     lastDownloadUrl: "",
     lastColabUrl: "",
   }};
@@ -21122,6 +23141,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     if (eff === "ready") return {{ text: "Ready", dot: "online" }};
     if (eff === "synthesizing") return {{ text: "Synthesizing", dot: "tally" }};
     if (eff === "cleaning_audio") return {{ text: "Cleaning Audio", dot: "tally" }};
+    if (eff === "transcribing") return {{ text: "Transcribing (Whisper)", dot: "tally" }};
     if (eff === "training_lora") return {{ text: "Training LoRA", dot: "tally" }};
     if (eff === "loading_model") return {{ text: "Loading Model", dot: "warn" }};
     if (eff === "downloading_models") return {{ text: "Downloading Models", dot: "warn" }};
@@ -21449,6 +23469,13 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       $("vocSynthUseLoraCheck").disabled = !canLora;
       if (!canLora) $("vocSynthUseLoraCheck").checked = false;
     }}
+    const requiresTranscript = isUltimate || (isQwenBase && !xvecChecked);
+    renderTranscriptRatePillJS(
+      $("vocSynthRefRatePill"),
+      $("vocSynthRefTextInput") ? $("vocSynthRefTextInput").value : "",
+      v ? v.duration_sec : null,
+      requiresTranscript
+    );
     renderVocClipFitPreview();
   }}
 
@@ -21459,7 +23486,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const tierKey = sel.value || "";
     box.classList.remove("fits", "overflow");
     if (!tierKey || !VOC_CLIP_LIMITS[tierKey]) {{
-      box.textContent = "No MiniMax-H3 clip duration gate selected.";
+      box.textContent = "No clip duration gate selected — full-length WAV preserved.";
       return;
     }}
     const tier = VOC_CLIP_LIMITS[tierKey];
@@ -21476,16 +23503,31 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         srcLabel = `Latest synth (${{latestSynth.job_id}})`;
       }}
     }}
+    const recommendVocTierLabel = (durSec) => {{
+      const sameMode = Object.values(VOC_CLIP_LIMITS)
+        .filter((t) => t.mode === tier.mode)
+        .sort((a, b) => a.durationSec - b.durationSec);
+      const hitSame = sameMode.find((t) => t.durationSec > tier.durationSec && durSec <= t.maxSec + 1e-6);
+      if (hitSame) return hitSame.label;
+      if (tier.mode === "continuation") {{
+        const hitStd = Object.values(VOC_CLIP_LIMITS)
+          .filter((t) => t.mode === "standalone")
+          .sort((a, b) => a.durationSec - b.durationSec)
+          .find((t) => durSec <= t.maxSec + 1e-6);
+        if (hitStd) return hitStd.label;
+      }}
+      return "split across chained clips";
+    }};
     if (measSec !== null) {{
-      if (measSec <= tier.maxSec) {{
-        const headroom = (tier.maxSec - measSec).toFixed(2);
+      if (measSec <= tier.maxSec + 1e-6) {{
+        const headroom = Math.max(0, tier.maxSec - measSec).toFixed(2);
         box.classList.add("fits");
-        box.textContent = `Fits ${{tier.durationSec}}s (${{tier.frames}}f) · ${{srcLabel}}: ${{measSec.toFixed(2)}}s (${{headroom}}s headroom under ${{tier.maxSec.toFixed(2)}}s ceiling)`;
+        box.textContent = `Fits ${{tier.label}} · ${{srcLabel}}: ${{measSec.toFixed(2)}}s (${{headroom}}s headroom under ${{tier.maxSec.toFixed(2)}}s ceiling)`;
       }} else {{
         const excess = (measSec - tier.maxSec).toFixed(2);
-        const recTier = measSec <= 9.85 ? "10s (243f)" : (measSec <= 14.85 ? "15s (362f)" : "split into 2 clips");
+        const recTier = recommendVocTierLabel(measSec);
         box.classList.add("overflow");
-        box.textContent = `DIALOGUE_EXCEEDS_CLIP_DURATION · ${{srcLabel}}: ${{measSec.toFixed(2)}}s exceeds ${{tier.durationSec}}s (${{tier.maxSec.toFixed(2)}}s max) by +${{excess}}s — recommend ${{recTier}}.`;
+        box.textContent = `Overflow +${{excess}}s (non-blocking — WAV preserved) · ${{srcLabel}}: ${{measSec.toFixed(2)}}s exceeds ${{tier.label}} (${{tier.maxSec.toFixed(2)}}s max) — Recommend ${{recTier}}.`;
       }}
       return;
     }}
@@ -21495,13 +23537,13 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       const estSec = words / 2.6;
       if (estSec > tier.maxSec) {{
         box.classList.add("overflow");
-        box.textContent = `Estimated ~${{estSec.toFixed(1)}}s (${{words}} words) may exceed ${{tier.durationSec}}s (${{tier.maxSec.toFixed(2)}}s ceiling) — consider ${{estSec <= 9.85 ? "10s (243f)" : "15s (362f)"}}.`;
+        box.textContent = `Estimated ~${{estSec.toFixed(1)}}s (${{words}} words) may exceed ${{tier.label}} (${{tier.maxSec.toFixed(2)}}s ceiling) — Recommend ${{recommendVocTierLabel(estSec)}}.`;
       }} else {{
         box.classList.add("fits");
-        box.textContent = `Estimated ~${{estSec.toFixed(1)}}s (${{words}} words) fits ${{tier.durationSec}}s (${{tier.frames}}f · max ${{tier.maxSec.toFixed(2)}}s).`;
+        box.textContent = `Estimated ~${{estSec.toFixed(1)}}s (${{words}} words) fits ${{tier.label}} (max ${{tier.maxSec.toFixed(2)}}s).`;
       }}
     }} else {{
-      box.textContent = `${{tier.durationSec}}s (${{tier.frames}}f) window · max ${{tier.maxSec.toFixed(2)}}s dialogue (0.15s safety margin).`;
+      box.textContent = `${{tier.label}} window · max ${{tier.maxSec.toFixed(2)}}s dialogue (0.15s safety margin).`;
     }}
   }}
 
@@ -21522,6 +23564,36 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       if (cleanJob && cleanJob.outputs && cleanJob.outputs[0]) {{
         const out0 = cleanJob.outputs[0];
         resWrap.style.display = "block";
+        if (vocState.lastAutoFilledCleanupJobId !== cleanJob.job_id) {{
+          vocState.lastAutoFilledCleanupJobId = cleanJob.job_id;
+          if ($("vocCleanupRefTextInput")) {{
+            $("vocCleanupRefTextInput").value = String(out0.detected_transcript || "");
+          }}
+        }}
+        const asrBanner = $("vocCleanupAsrStatusBanner");
+        if (asrBanner) {{
+          asrBanner.classList.remove("ok", "warn");
+          if (out0.asr_warning_code) {{
+            asrBanner.style.display = "block";
+            asrBanner.classList.add("warn");
+            asrBanner.textContent = `[${{out0.asr_warning_code}}] ${{out0.asr_warning_message || "No speech detected — enter transcript manually or use VoxCPM2 Controllable mode."}}`;
+          }} else if (out0.detected_transcript) {{
+            asrBanner.style.display = "block";
+            asrBanner.classList.add("ok");
+            const langBit = out0.detected_language ? ` · ${{out0.detected_language}}` : "";
+            const wcBit = Number(out0.detected_word_count) > 0 ? ` · ${{out0.detected_word_count}} words` : "";
+            asrBanner.textContent = `Auto-transcribed (Whisper${{langBit}}${{wcBit}}) — editable before locking.`;
+          }} else {{
+            asrBanner.style.display = "none";
+            asrBanner.textContent = "";
+          }}
+        }}
+        renderTranscriptRatePillJS(
+          $("vocCleanupRefRatePill"),
+          $("vocCleanupRefTextInput") ? $("vocCleanupRefTextInput").value : "",
+          out0.duration_sec,
+          false
+        );
         if ($("vocCleanupPreviewAudio")) {{
           const srcUrl = out0.preview_url || buildVocMediaUrl(out0.gcs_object_path);
           if ($("vocCleanupPreviewAudio").getAttribute("src") !== srcUrl) {{
@@ -21711,7 +23783,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       card.appendChild(head);
 
       const params = job.params || {{}};
-      const summaryText = params.instruct || params.control || params.text || params.source_gcs_path || job.job_id;
+      const summaryText = job.job_type === "voice_transcribe"
+        ? `Auto-Transcribe: ${{job.voice_id || params.voice_id || params.source_gcs_path || job.job_id}}`
+        : (params.instruct || params.control || params.text || params.source_gcs_path || job.job_id);
       const promptEl = document.createElement("div");
       promptEl.className = "img-job-prompt";
       promptEl.textContent = String(Array.isArray(summaryText) ? summaryText.join(" ") : summaryText);
@@ -21725,7 +23799,23 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }}
 
       const outputs = Array.isArray(job.outputs) ? job.outputs : [];
-      if (outputs.length) {{
+      if (job.job_type === "voice_transcribe") {{
+        const tOut = outputs[0] || job.result || {{}};
+        if (tOut && (tOut.detected_transcript || tOut.asr_warning_code)) {{
+          const asrDiv = document.createElement("div");
+          asrDiv.className = `voc-asr-banner ${{tOut.asr_warning_code ? "warn" : "ok"}}`;
+          if (tOut.asr_warning_code) {{
+            asrDiv.textContent = `[${{tOut.asr_warning_code}}] ${{tOut.asr_warning_message || "No speech detected in audio."}}`;
+          }} else {{
+            const metaBits = [
+              tOut.detected_language ? String(tOut.detected_language) : "",
+              Number(tOut.detected_word_count) > 0 ? `${{tOut.detected_word_count}} words` : "",
+            ].filter(Boolean).join(" · ");
+            asrDiv.textContent = `Whisper ASR${{metaBits ? ` (${{metaBits}})` : ""}}: "${{tOut.detected_transcript}}"`;
+          }}
+          card.appendChild(asrDiv);
+        }}
+      }} else if (outputs.length) {{
         const takesWrap = document.createElement("div");
         takesWrap.className = "voc-takes-list";
         outputs.forEach((out, idx) => {{
@@ -21759,42 +23849,80 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             sdChip.textContent = `seed ${{out.seed}}`;
             tChips.appendChild(sdChip);
           }}
-          if (out.clip_duration_check) {{
-            const cc = out.clip_duration_check;
+          const fitObj = out.clip_fit || out.clip_duration_check;
+          if (fitObj && fitObj.gated !== false) {{
             const fitChip = document.createElement("span");
             fitChip.className = "meta-chip";
-            if (cc.fits) {{
+            if (fitObj.fits) {{
               fitChip.classList.add("voc-tier-badge-l4");
-              fitChip.textContent = `Fits ${{cc.target_clip_duration_sec}}s (${{cc.target_num_frames}}f)`;
+              const tLbl = fitObj.target_tier_label || `${{fitObj.target_clip_duration_sec}}s (${{fitObj.target_num_frames}}f)`;
+              fitChip.textContent = `Fits ${{tLbl}}`;
             }} else {{
               fitChip.style.cssText = "background:rgba(220,38,38,0.16);color:#fecaca;border-color:rgba(239,68,68,0.5);";
-              fitChip.textContent = `Overflow +${{Number(cc.excess_sec || 0).toFixed(2)}}s`;
-              fitChip.title = cc.message || "DIALOGUE_EXCEEDS_CLIP_DURATION";
+              const recLbl = fitObj.recommended_tier_label || (fitObj.recommended_clip_duration_sec ? `${{fitObj.recommended_clip_duration_sec}}s` : "");
+              fitChip.textContent = `Overflow +${{Number(fitObj.excess_sec || 0).toFixed(2)}}s${{recLbl ? ` · Recommend ${{recLbl}}` : ""}}`;
+              fitChip.title = fitObj.message || fitObj.warning_code || "DIALOGUE_EXCEEDS_TARGET_WINDOW";
             }}
             tChips.appendChild(fitChip);
           }}
 
           const tBtns = document.createElement("div");
           tBtns.className = "voc-chip-row";
-          const lockBtn = document.createElement("button");
-          lockBtn.type = "button";
-          lockBtn.className = "btn-xs btn-success";
-          lockBtn.dataset.action = "lock-voice";
-          lockBtn.textContent = "Lock Voice to Character";
-          lockBtn.addEventListener("click", () => openVocLockModal(job, outIdx));
-          tBtns.appendChild(lockBtn);
+          if (job.job_type === "voice_synthesize") {{
+            const sendBtn = document.createElement("button");
+            sendBtn.type = "button";
+            sendBtn.className = "btn-xs btn-primary";
+            sendBtn.dataset.action = "send-to-episode-clip";
+            sendBtn.textContent = "Send to Episode Clip";
+            sendBtn.addEventListener("click", () => openVocSendToClipModal(job, outIdx));
+            tBtns.appendChild(sendBtn);
 
-          const dlLink = document.createElement("a");
-          dlLink.className = "btn-xs btn-ghost";
-          dlLink.style.textDecoration = "none";
-          dlLink.href = out.download_url || buildVocMediaUrl(out.gcs_object_path, true);
-          dlLink.download = out.filename || "take.wav";
-          dlLink.textContent = "Download WAV";
-          tBtns.appendChild(dlLink);
+            const dlLink = document.createElement("a");
+            dlLink.className = "btn-xs btn-ghost";
+            dlLink.style.textDecoration = "none";
+            dlLink.href = out.download_url || buildVocMediaUrl(out.gcs_object_path, true);
+            dlLink.download = out.filename || "take.wav";
+            dlLink.textContent = "Download WAV";
+            tBtns.appendChild(dlLink);
+
+            const saveRefBtn = document.createElement("button");
+            saveRefBtn.type = "button";
+            saveRefBtn.className = "btn-xs btn-ghost";
+            saveRefBtn.dataset.action = "lock-voice";
+            saveRefBtn.textContent = "Save Take as New Voice Ref";
+            saveRefBtn.addEventListener("click", () => openVocLockModal(job, outIdx));
+            tBtns.appendChild(saveRefBtn);
+          }} else {{
+            const lockBtn = document.createElement("button");
+            lockBtn.type = "button";
+            lockBtn.className = "btn-xs btn-success";
+            lockBtn.dataset.action = "lock-voice";
+            lockBtn.textContent = "Lock Voice to Character";
+            lockBtn.addEventListener("click", () => openVocLockModal(job, outIdx));
+            tBtns.appendChild(lockBtn);
+
+            const dlLink = document.createElement("a");
+            dlLink.className = "btn-xs btn-ghost";
+            dlLink.style.textDecoration = "none";
+            dlLink.href = out.download_url || buildVocMediaUrl(out.gcs_object_path, true);
+            dlLink.download = out.filename || "take.wav";
+            dlLink.textContent = "Download WAV";
+            tBtns.appendChild(dlLink);
+          }}
 
           tHead.appendChild(tChips);
           tHead.appendChild(tBtns);
           tc.appendChild(tHead);
+
+          if (job.job_type === "voice_cleanup" && (out.detected_transcript || out.asr_warning_code)) {{
+            const asrLine = document.createElement("div");
+            asrLine.className = `voc-asr-banner ${{out.asr_warning_code ? "warn" : "ok"}}`;
+            asrLine.style.marginBottom = "0";
+            asrLine.textContent = out.asr_warning_code
+              ? `[${{out.asr_warning_code}}] ${{out.asr_warning_message || "No speech detected."}}`
+              : `Auto-transcribed (Whisper): "${{out.detected_transcript}}"`;
+            tc.appendChild(asrLine);
+          }}
 
           const audioEl = document.createElement("audio");
           audioEl.className = "voc-audio-player";
@@ -21871,6 +23999,17 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       acts.appendChild(useBtn);
 
       if (v.structured) {{
+        const asrBtn = document.createElement("button");
+        asrBtn.type = "button";
+        asrBtn.className = "btn-xs btn-ghost";
+        asrBtn.dataset.action = "auto-transcribe";
+        asrBtn.dataset.voiceId = String(v.voice_id || "");
+        asrBtn.textContent = vocState.transcribingVoiceId === v.voice_id ? "Transcribing..." : "Auto-Transcribe";
+        asrBtn.title = "Run Whisper ASR on master_ref.wav and save verbatim ref_text to voice_meta.json";
+        asrBtn.disabled = vocState.submitting || vocState.transcribingVoiceId === v.voice_id;
+        asrBtn.addEventListener("click", () => submitVocTranscribeJob(v.voice_id));
+        acts.appendChild(asrBtn);
+
         const editBtn = document.createElement("button");
         editBtn.type = "button";
         editBtn.className = "btn-xs btn-ghost";
@@ -21907,6 +24046,13 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         sp.textContent = txt;
         chips.appendChild(sp);
       }});
+      if (v.exceeds_legacy_h3_voice_ref_cap || Number(v.duration_sec) > 15.0) {{
+        const ec16Chip = document.createElement("span");
+        ec16Chip.className = "meta-chip voc-ec16-badge";
+        ec16Chip.textContent = ">15s · Voice Studio / Dialogue Lock OK (exceeds legacy 15s <Audio> cap)";
+        ec16Chip.title = "Valid for Voice Studio synthesis & Audio-Guided Dialogue Lock of any length; exceeds legacy 15.0s MiniMax-H3 <Audio 1..3> slot cap.";
+        chips.appendChild(ec16Chip);
+      }}
       card.appendChild(chips);
 
       const audioEl = document.createElement("audio");
@@ -21982,6 +24128,31 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           vocState.activeJobId = null;
           if (updated.job_type === "voice_cleanup" && updated.status === "completed") {{
             vocState.cleanupLatestJob = updated;
+          }}
+          if (updated.job_type === "voice_transcribe") {{
+            const transVid = vocState.transcribingVoiceId || updated.voice_id || (updated.params && updated.params.voice_id) || null;
+            vocState.transcribingVoiceId = null;
+            if (updated.status === "completed") {{
+              await loadVoiceStudioVoices();
+              const out0 = (Array.isArray(updated.outputs) && updated.outputs[0]) || updated.result || {{}};
+              if (vocState.editTarget && transVid && vocState.editTarget.voice_id === transVid) {{
+                const refreshed = (vocState.voices || []).find((vx) => vx.voice_id === transVid);
+                if (refreshed) vocState.editTarget = refreshed;
+                const nextRefTxt = (refreshed && refreshed.ref_text) || out0.detected_transcript || "";
+                if ($("vocEditRefTextInput")) $("vocEditRefTextInput").value = String(nextRefTxt);
+                renderTranscriptRatePillJS(
+                  $("vocEditRefRatePill"),
+                  nextRefTxt,
+                  vocState.editTarget ? vocState.editTarget.duration_sec : null,
+                  false
+                );
+              }}
+              if (out0.asr_warning_code) {{
+                showAlert(`[${{out0.asr_warning_code}}] ${{out0.asr_warning_message || "Auto-Transcribe detected no speech."}}`, "warn");
+              }} else {{
+                showAlert(`Auto-Transcribe updated ref_text for @${{transVid || "voice"}}.`, "success", {{ autoHideMs: 4500 }});
+              }}
+            }}
           }}
           await loadVoiceStudioJobs();
           return;
@@ -22164,7 +24335,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     if (!text) {{ showAlert("Enter a dialogue line to synthesize.", "warn"); return; }}
     const mode = vocState.synthMode;
     const tierVal = $("vocSynthClipTierSelect") ? $("vocSynthClipTierSelect").value : "";
-    const targetClipSec = tierVal ? Number(tierVal) : undefined;
+    const tierSpec = tierVal && VOC_CLIP_LIMITS[tierVal] ? VOC_CLIP_LIMITS[tierVal] : null;
+    const targetClipSec = tierSpec ? tierSpec.durationSec : undefined;
+    const targetNumFrames = tierSpec ? tierSpec.frames : undefined;
     const refText = ($("vocSynthRefTextInput") ? $("vocSynthRefTextInput").value : "").trim();
     const useLora = Boolean($("vocSynthUseLoraCheck") && $("vocSynthUseLoraCheck").checked && v.has_lora);
 
@@ -22178,6 +24351,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         prompt_text: refText || undefined,
         use_lora: useLora,
         target_clip_duration_sec: targetClipSec,
+        target_num_frames: targetNumFrames,
       }};
       if (v.structured) payload.voice_id = v.voice_id;
       else {{
@@ -22194,6 +24368,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         control: ctrl || undefined,
         use_lora: useLora,
         target_clip_duration_sec: targetClipSec,
+        target_num_frames: targetNumFrames,
       }};
       if (v.structured) payload.voice_id = v.voice_id;
       else payload.reference_wav_path = v.object_path;
@@ -22209,6 +24384,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         ref_text: xvec ? undefined : (refText || undefined),
         use_cached_prompt: Boolean(v.structured && v.qwen_prompt_object_path),
         target_clip_duration_sec: targetClipSec,
+        target_num_frames: targetNumFrames,
       }};
       if (v.structured) payload.voice_id = v.voice_id;
       else payload.ref_audio_gcs_path = v.object_path;
@@ -22389,6 +24565,48 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }}
   }}
 
+  async function submitVocTranscribeJob(voiceId, opts = {{}}) {{
+    const cleanVid = String(voiceId || "").trim();
+    if (!cleanVid) return;
+    clearAlert();
+    vocState.submitting = true;
+    vocState.transcribingVoiceId = cleanVid;
+    renderVocVoicesList();
+    if (opts.fromEditModal && $("vocEditAutoTranscribeBtn")) {{
+      $("vocEditAutoTranscribeBtn").disabled = true;
+      $("vocEditAutoTranscribeBtn").textContent = "Transcribing...";
+    }}
+    try {{
+      const res = await apiFetch("/api/voice-studio/jobs", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{
+          job_type: "voice_transcribe",
+          engine: "whisper_asr",
+          voice_id: cleanVid,
+          apply_to_voice_meta: true,
+        }}),
+      }});
+      if (res && res.job) {{
+        vocState.jobs.unshift(res.job);
+        vocState.activeJobId = res.job.job_id;
+        renderVocJobsList();
+        scheduleVocJobPoll();
+        showAlert(`Queued Auto-Transcribe (${{res.job.job_id}}) for @${{cleanVid}}.`, "success", {{ autoHideMs: 4000 }});
+      }}
+    }} catch (err) {{
+      vocState.transcribingVoiceId = null;
+      showAlert(err.message || "Auto-Transcribe job rejected.", "error");
+    }} finally {{
+      vocState.submitting = false;
+      renderVocVoicesList();
+      if ($("vocEditAutoTranscribeBtn")) {{
+        $("vocEditAutoTranscribeBtn").disabled = false;
+        $("vocEditAutoTranscribeBtn").textContent = "Auto-Transcribe (Whisper)";
+      }}
+    }}
+  }}
+
   function openVocLockModal(job, outIdx, opts = {{}}) {{
     if (!job) return;
     const outs = Array.isArray(job.outputs) ? job.outputs : [];
@@ -22400,15 +24618,21 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const suggestedSlug = slugifyVocId(job.voice_id || (job.job_type === "voice_cleanup" ? "cleaned_voice" : `voice_${{outIdx + 1}}`));
     if ($("vocLockVoiceIdInput")) $("vocLockVoiceIdInput").value = suggestedSlug;
     if ($("vocLockDisplayNameInput")) $("vocLockDisplayNameInput").value = suggestedSlug.replace(/[_-]+/g, " ").replace(/\\b\\w/g, (c) => c.toUpperCase());
-    const initRefText = opts.refText || out.ref_text || (Array.isArray(params.text) ? params.text[0] : params.text) || "";
+    const initRefText = opts.refText !== undefined
+      ? opts.refText
+      : (out.detected_transcript || out.ref_text || (Array.isArray(params.text) ? params.text[0] : params.text) || "");
     if ($("vocLockRefTextInput")) $("vocLockRefTextInput").value = String(initRefText || "");
+    if ($("vocLockTrimStartInput")) $("vocLockTrimStartInput").value = opts.trimStart !== undefined && opts.trimStart !== null ? String(opts.trimStart) : "";
+    if ($("vocLockTrimEndInput")) $("vocLockTrimEndInput").value = opts.trimEnd !== undefined && opts.trimEnd !== null ? String(opts.trimEnd) : "";
     if ($("vocLockLangSelect")) {{
-      const lVal = out.language || params.language || "English";
+      const lVal = out.detected_language || out.language || params.language || "English";
       const hasL = Array.from($("vocLockLangSelect").options).some((o) => o.value === lVal);
       $("vocLockLangSelect").value = hasL ? lVal : "English";
     }}
     if ($("vocLockCharRefSelect")) $("vocLockCharRefSelect").value = "";
     if ($("vocLockOverwriteCheck")) $("vocLockOverwriteCheck").checked = false;
+    if ($("vocLockClearPrevOwnerCheck")) $("vocLockClearPrevOwnerCheck").checked = true;
+    renderTranscriptRatePillJS($("vocLockRefRatePill"), String(initRefText || ""), out.duration_sec, false);
     if ($("vocLockModal")) $("vocLockModal").classList.add("open");
   }}
 
@@ -22426,6 +24650,11 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const lang = ($("vocLockLangSelect") ? $("vocLockLangSelect").value : "English") || "English";
     const charRef = ($("vocLockCharRefSelect") ? $("vocLockCharRefSelect").value : "").trim() || null;
     const overwrite = Boolean($("vocLockOverwriteCheck") && $("vocLockOverwriteCheck").checked);
+    const clearPrev = Boolean(!$("vocLockClearPrevOwnerCheck") || $("vocLockClearPrevOwnerCheck").checked);
+    const rawTrimStart = ($("vocLockTrimStartInput") ? $("vocLockTrimStartInput").value : "").trim();
+    const rawTrimEnd = ($("vocLockTrimEndInput") ? $("vocLockTrimEndInput").value : "").trim();
+    const trimStartSec = rawTrimStart !== "" ? Number(rawTrimStart) : undefined;
+    const trimEndSec = rawTrimEnd !== "" ? Number(rawTrimEnd) : undefined;
     if (!vid) {{ showAlert("Enter a lowercase voice_id slug.", "warn"); return; }}
     const btn = $("vocLockSubmitBtn");
     if (btn) {{ btn.disabled = true; btn.textContent = "Locking..."; }}
@@ -22442,6 +24671,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           default_character_ref: charRef,
           raw_upload_gcs_path: t.rawUploadPath || undefined,
           overwrite,
+          clear_previous_owner: clearPrev,
+          trim_start_sec: Number.isFinite(trimStartSec) ? trimStartSec : undefined,
+          trim_end_sec: Number.isFinite(trimEndSec) ? trimEndSec : undefined,
         }}),
       }});
       closeVocLockModal();
@@ -22466,6 +24698,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       $("vocEditLangSelect").value = hasL ? voice.language : "English";
     }}
     if ($("vocEditCharRefSelect")) $("vocEditCharRefSelect").value = voice.default_character_ref || "";
+    if ($("vocEditClearPrevOwnerCheck")) $("vocEditClearPrevOwnerCheck").checked = true;
+    renderTranscriptRatePillJS($("vocEditRefRatePill"), voice.ref_text || "", voice.duration_sec, false);
     if ($("vocEditVoiceModal")) $("vocEditVoiceModal").classList.add("open");
   }}
 
@@ -22480,6 +24714,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const btn = $("vocEditSaveBtn");
     if (btn) {{ btn.disabled = true; btn.textContent = "Saving..."; }}
     try {{
+      const clearPrev = Boolean(!$("vocEditClearPrevOwnerCheck") || $("vocEditClearPrevOwnerCheck").checked);
       await apiFetch(`/api/voice-studio/voices/${{encodeURIComponent(v.voice_id)}}`, {{
         method: "PATCH",
         headers: {{ "Content-Type": "application/json" }},
@@ -22488,6 +24723,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           ref_text: ($("vocEditRefTextInput") ? $("vocEditRefTextInput").value : "").trim(),
           language: ($("vocEditLangSelect") ? $("vocEditLangSelect").value : "English") || "English",
           default_character_ref: ($("vocEditCharRefSelect") ? $("vocEditCharRefSelect").value : "").trim() || null,
+          clear_previous_owner: clearPrev,
         }}),
       }});
       closeVocEditVoiceModal();
@@ -22499,6 +24735,131 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }} finally {{
       if (btn) {{ btn.disabled = false; btn.textContent = "Save Metadata"; }}
     }}
+  }}
+
+  function buildTakeObjectFromVocJobOutput(job, outIdx) {{
+    const outs = Array.isArray(job && job.outputs) ? job.outputs : [];
+    const out = outs.find((o) => o && o.index === outIdx) || outs[outIdx] || null;
+    if (!out) return null;
+    const params = (job && job.params) || {{}};
+    const rawTxt = Array.isArray(params.text) ? params.text.join(" ") : (params.text || "");
+    const vid = job.voice_id || params.voice_id || null;
+    const matchedV = vid ? (vocState.voices || kcState.voices || []).find((vx) => vx && vx.voice_id === vid) : null;
+    return {{
+      take_id: `${{job.job_id}}:take_${{String(outIdx).padStart(2, "0")}}`,
+      job_id: job.job_id,
+      take_index: outIdx,
+      gcs_object_path: out.gcs_object_path || "",
+      preview_url: out.preview_url || buildVocMediaUrl(out.gcs_object_path),
+      download_url: out.download_url || buildVocMediaUrl(out.gcs_object_path, true),
+      voice_id: vid,
+      voice_display_name: (matchedV && (matchedV.display_name || matchedV.name)) || vid || "Voice Studio Take",
+      default_character_ref: (matchedV && matchedV.default_character_ref) || null,
+      engine: job.engine || "voxcpm2",
+      synthesis_mode: job.synthesis_mode || "controllable_clone",
+      spoken_text: String(rawTxt || "").trim() || "Spoken line.",
+      language: out.language || params.language || (matchedV && matchedV.language) || "English",
+      duration_sec: Number(out.duration_sec || 0),
+      sample_rate: Number(out.sample_rate || 48000),
+    }};
+  }}
+
+  function populateVocSendSpeakerOptions() {{
+    const clipSel = $("vocSendClipSelect");
+    const spkSel = $("vocSendSpeakerSelect");
+    const offInp = $("vocSendStartOffsetInput");
+    if (!clipSel || !spkSel) return;
+    const clips = (kcState.draft && Array.isArray(kcState.draft.clips)) ? kcState.draft.clips : [];
+    const clipIdx = Number(clipSel.value || 0);
+    const clip = clips.find((c) => Number(c.clip_index) === clipIdx) || clips[0] || null;
+    spkSel.textContent = "";
+    const t = vocState.sendToClipTarget;
+    const defaultCharRef = (t && t.take && t.take.default_character_ref) || "";
+    let matchedDefault = false;
+    if (clip) {{
+      const layout = kcComputeVisualSlotLayout(clip.references || []);
+      layout.entries.forEach((e) => {{
+        if (e.subjectSlot === null || e.kind !== "person") return;
+        const cRef = e.ref.object_path || e.ref.drive_rel_path || "";
+        const opt = document.createElement("option");
+        opt.value = `character:${{cRef}}`;
+        opt.textContent = `<Subject ${{e.subjectSlot}}> · ${{e.ref.drive_name || e.ref.label || cRef}}`;
+        if (defaultCharRef && cRef === defaultCharRef) {{
+          opt.selected = true;
+          matchedDefault = true;
+        }}
+        spkSel.appendChild(opt);
+      }});
+      if (offInp) {{
+        const curLines = (clip.dialogue_track && Array.isArray(clip.dialogue_track.lines)) ? clip.dialogue_track.lines : [];
+        let maxEnd = 0;
+        curLines.forEach((ln) => {{
+          const e = Number(ln.end_offset_sec || (Number(ln.start_offset_sec || 0) + Number(ln.duration_sec || 0)));
+          if (Number.isFinite(e) && e > maxEnd) maxEnd = e;
+        }});
+        offInp.value = curLines.length ? (maxEnd + 0.30).toFixed(2) : "0.25";
+      }}
+    }}
+    const narrOpt = document.createElement("option");
+    narrOpt.value = "off_screen_narrator";
+    narrOpt.textContent = "Off-screen Narrator";
+    if (!matchedDefault && spkSel.options.length === 0) narrOpt.selected = true;
+    spkSel.appendChild(narrOpt);
+  }}
+
+  function openVocSendToClipModal(job, outIdx) {{
+    const take = buildTakeObjectFromVocJobOutput(job, outIdx);
+    if (!take || !take.gcs_object_path) return;
+    vocState.sendToClipTarget = {{ job, outIdx, take }};
+    if ($("vocSendTakeSummary")) {{
+      $("vocSendTakeSummary").textContent = `"${{take.spoken_text}}" (${{Number(take.duration_sec || 0).toFixed(2)}}s · ${{take.voice_display_name}})`;
+    }}
+    const clips = (kcState.draft && Array.isArray(kcState.draft.clips)) ? kcState.draft.clips : [];
+    const hasClips = clips.length > 0;
+    if ($("vocSendNoClipsNotice")) $("vocSendNoClipsNotice").style.display = hasClips ? "none" : "block";
+    if ($("vocSendClipFields")) $("vocSendClipFields").style.display = hasClips ? "block" : "none";
+    if ($("vocSendOpenBuilderBtn")) $("vocSendOpenBuilderBtn").style.display = hasClips ? "none" : "inline-flex";
+    if ($("vocSendConfirmBtn")) $("vocSendConfirmBtn").style.display = hasClips ? "inline-flex" : "none";
+    const clipSel = $("vocSendClipSelect");
+    if (clipSel && hasClips) {{
+      clipSel.textContent = "";
+      clips.forEach((c) => {{
+        const opt = document.createElement("option");
+        opt.value = String(c.clip_index);
+        opt.textContent = `Clip #${{c.clip_index}} (${{Number(c.num_frames || 124)}}f${{c.chain_from_previous ? " · Chained" : ""}})`;
+        clipSel.appendChild(opt);
+      }});
+      populateVocSendSpeakerOptions();
+    }}
+    if ($("vocSendToClipModal")) $("vocSendToClipModal").classList.add("open");
+  }}
+
+  function closeVocSendToClipModal() {{
+    vocState.sendToClipTarget = null;
+    if ($("vocSendToClipModal")) $("vocSendToClipModal").classList.remove("open");
+  }}
+
+  function confirmVocSendToClip() {{
+    const t = vocState.sendToClipTarget;
+    if (!t || !t.take) return;
+    const clips = (kcState.draft && Array.isArray(kcState.draft.clips)) ? kcState.draft.clips : [];
+    const clipIdx = Number($("vocSendClipSelect") ? $("vocSendClipSelect").value : 0);
+    const clip = clips.find((c) => Number(c.clip_index) === clipIdx) || clips[0] || null;
+    if (!clip) return;
+    const spkVal = String($("vocSendSpeakerSelect") ? $("vocSendSpeakerSelect").value : "off_screen_narrator");
+    const isNarr = spkVal === "off_screen_narrator";
+    const charRef = isNarr ? null : spkVal.replace(/^character:/, "");
+    const rawOff = Number($("vocSendStartOffsetInput") ? $("vocSendStartOffsetInput").value : NaN);
+    if (typeof attachTakeToClipDialogueTrackJS === "function") {{
+      attachTakeToClipDialogueTrackJS(clip, t.take, {{
+        speakerType: isNarr ? "off_screen_narrator" : "character",
+        characterRef: charRef,
+        startOffsetSec: Number.isFinite(rawOff) && rawOff >= 0 ? rawOff : null,
+      }});
+    }}
+    closeVocSendToClipModal();
+    setStudioWorkspace("knightcore");
+    showAlert(`Attached take to Clip #${{clip.clip_index}} Dialogue Track (Audio-Guided Dialogue Lock Active).`, "success", {{ autoHideMs: 5000 }});
   }}
 
   async function deleteVoiceStudioVoice(voice) {{
@@ -22572,6 +24933,42 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }});
   }}
   if ($("vocSynthXvecCheck")) $("vocSynthXvecCheck").addEventListener("change", renderVocSynthPanel);
+  if ($("vocSynthRefTextInput")) {{
+    $("vocSynthRefTextInput").addEventListener("input", () => {{
+      const v = getSelectedVocSynthVoice();
+      const xvecChecked = Boolean($("vocSynthXvecCheck") && $("vocSynthXvecCheck").checked);
+      const req = vocState.synthMode === "ultimate_clone" || (vocState.synthMode === "voice_clone" && !xvecChecked);
+      renderTranscriptRatePillJS($("vocSynthRefRatePill"), $("vocSynthRefTextInput").value, v ? v.duration_sec : null, req);
+    }});
+  }}
+  if ($("vocCleanupRefTextInput")) {{
+    $("vocCleanupRefTextInput").addEventListener("input", () => {{
+      const cj = vocState.cleanupLatestJob || (vocState.jobs || []).find(
+        (j) => j.job_type === "voice_cleanup" && j.status === "completed" && Array.isArray(j.outputs) && j.outputs.length
+      );
+      const dSec = cj && cj.outputs && cj.outputs[0] ? cj.outputs[0].duration_sec : null;
+      renderTranscriptRatePillJS($("vocCleanupRefRatePill"), $("vocCleanupRefTextInput").value, dSec, false);
+    }});
+  }}
+  if ($("vocLockRefTextInput")) {{
+    $("vocLockRefTextInput").addEventListener("input", () => {{
+      const dSec = vocState.lockTarget && vocState.lockTarget.out ? vocState.lockTarget.out.duration_sec : null;
+      renderTranscriptRatePillJS($("vocLockRefRatePill"), $("vocLockRefTextInput").value, dSec, false);
+    }});
+  }}
+  if ($("vocEditRefTextInput")) {{
+    $("vocEditRefTextInput").addEventListener("input", () => {{
+      const dSec = vocState.editTarget ? vocState.editTarget.duration_sec : null;
+      renderTranscriptRatePillJS($("vocEditRefRatePill"), $("vocEditRefTextInput").value, dSec, false);
+    }});
+  }}
+  if ($("vocEditAutoTranscribeBtn")) {{
+    $("vocEditAutoTranscribeBtn").addEventListener("click", () => {{
+      if (vocState.editTarget && vocState.editTarget.voice_id) {{
+        submitVocTranscribeJob(vocState.editTarget.voice_id, {{ fromEditModal: true }});
+      }}
+    }});
+  }}
   if ($("vocSynthClipTierSelect")) $("vocSynthClipTierSelect").addEventListener("change", () => renderVocClipFitPreview());
   if ($("vocSynthTextInput")) $("vocSynthTextInput").addEventListener("input", () => renderVocClipFitPreview());
   if ($("vocSynthSubmitBtn")) $("vocSynthSubmitBtn").addEventListener("click", submitVocSynthJob);
@@ -22596,8 +24993,12 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         (j) => j.job_type === "voice_cleanup" && j.status === "completed" && Array.isArray(j.outputs) && j.outputs.length
       );
       if (!cleanJob) return;
+      const tsStr = ($("vocCleanupTrimStartInput") ? $("vocCleanupTrimStartInput").value : "").trim();
+      const teStr = ($("vocCleanupTrimEndInput") ? $("vocCleanupTrimEndInput").value : "").trim();
       openVocLockModal(cleanJob, 0, {{
         refText: ($("vocCleanupRefTextInput") ? $("vocCleanupRefTextInput").value : "").trim(),
+        trimStart: tsStr !== "" ? tsStr : null,
+        trimEnd: teStr !== "" ? teStr : null,
         rawUploadPath: (cleanJob.params && cleanJob.params.source_gcs_path) || (vocState.cleanupUpload && vocState.cleanupUpload.gcs_object_path) || null,
       }});
     }});
@@ -22628,6 +25029,35 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   if ($("vocEditCancelBtn")) $("vocEditCancelBtn").addEventListener("click", closeVocEditVoiceModal);
   if ($("vocEditSaveBtn")) $("vocEditSaveBtn").addEventListener("click", submitVocEditVoice);
   if ($("vocEditVoiceModal")) $("vocEditVoiceModal").addEventListener("click", (ev) => {{ if (ev.target === $("vocEditVoiceModal")) closeVocEditVoiceModal(); }});
+  if ($("vocSendCloseBtn")) $("vocSendCloseBtn").addEventListener("click", closeVocSendToClipModal);
+  if ($("vocSendCancelBtn")) $("vocSendCancelBtn").addEventListener("click", closeVocSendToClipModal);
+  if ($("vocSendClipSelect")) $("vocSendClipSelect").addEventListener("change", populateVocSendSpeakerOptions);
+  if ($("vocSendConfirmBtn")) $("vocSendConfirmBtn").addEventListener("click", confirmVocSendToClip);
+  if ($("vocSendOpenBuilderBtn")) {{
+    $("vocSendOpenBuilderBtn").addEventListener("click", () => {{
+      if (vocState.sendToClipTarget && vocState.sendToClipTarget.take) {{
+        kcState.pendingDialogueTake = vocState.sendToClipTarget.take;
+      }}
+      closeVocSendToClipModal();
+      setStudioWorkspace("knightcore");
+      setKcBuilderMode("custom", {{ skipConfirm: true }});
+      showAlert("Take staged — author Clip #1 in Custom Clip Builder and click Attach Staged Take.", "info", {{ autoHideMs: 6000 }});
+    }});
+  }}
+  if ($("vocSendToClipModal")) $("vocSendToClipModal").addEventListener("click", (ev) => {{ if (ev.target === $("vocSendToClipModal")) closeVocSendToClipModal(); }});
+  if ($("kcPickTakeCloseBtn")) $("kcPickTakeCloseBtn").addEventListener("click", closeKcPickTakeModal);
+  if ($("kcPickTakeCancelBtn")) $("kcPickTakeCancelBtn").addEventListener("click", closeKcPickTakeModal);
+  if ($("kcPickTakeVoiceFilter")) $("kcPickTakeVoiceFilter").addEventListener("change", loadKcPickTakes);
+  if ($("kcPickTakeCharFilter")) $("kcPickTakeCharFilter").addEventListener("change", loadKcPickTakes);
+  if ($("kcPickTakeRefreshBtn")) $("kcPickTakeRefreshBtn").addEventListener("click", loadKcPickTakes);
+  if ($("kcPickTakeSearchInput")) {{
+    let _kcPickSearchTimer = null;
+    $("kcPickTakeSearchInput").addEventListener("input", () => {{
+      if (_kcPickSearchTimer) clearTimeout(_kcPickSearchTimer);
+      _kcPickSearchTimer = setTimeout(loadKcPickTakes, 200);
+    }});
+  }}
+  if ($("kcPickTakeModal")) $("kcPickTakeModal").addEventListener("click", (ev) => {{ if (ev.target === $("kcPickTakeModal")) closeKcPickTakeModal(); }});
 
   // Inspect post-OAuth query notices & optional workspace/channel deep link
   const qs = new URLSearchParams(window.location.search);
@@ -23066,12 +25496,19 @@ def _normalize_voice_studio_gpu_status(status_res: Mapping[str, Any]) -> Dict[st
     `res["session"]` 100% unmodified.
     """
     from platodoom.voice_studio import (
+        LEGACY_MINIMAX_H3_MAX_VOICE_REF_SEC,
         LORA_MIN_VRAM_GIB,
         MAX_VOICE_DESIGN_INSTRUCT_CHARS,
+        MINIMAX_H3_ALL_CLIP_TIERS,
         MINIMAX_H3_CLIP_TIERS,
         MINIMAX_H3_DIALOGUE_SAFETY_MARGIN_SEC,
         MIN_LORA_TOTAL_DURATION_SEC,
         QWEN3_TTS_LANGUAGES,
+        TRANSCRIPT_CJK_MAX_CPS,
+        TRANSCRIPT_CJK_MIN_CPS,
+        TRANSCRIPT_LATIN_MAX_WPS,
+        TRANSCRIPT_LATIN_MIN_WPS,
+        TRANSCRIPT_SANITY_MIN_DURATION_SEC,
         VOXCPM2_INLINE_TAGS,
     )
 
@@ -23167,7 +25604,7 @@ def _normalize_voice_studio_gpu_status(status_res: Mapping[str, Any]) -> Dict[st
         is_live
         and (
             active_job_id is not None
-            or eff_state in ("synthesizing", "cleaning_audio", "training_lora")
+            or eff_state in ("synthesizing", "cleaning_audio", "training_lora", "transcribing")
         )
     )
 
@@ -23194,6 +25631,24 @@ def _normalize_voice_studio_gpu_status(status_res: Mapping[str, Any]) -> Dict[st
             }
             for sec, frames in MINIMAX_H3_CLIP_TIERS
         ],
+        "minimax_all_clip_tiers": [
+            {
+                "mode": str(t["mode"]),
+                "duration_sec": float(t["duration_sec"]),
+                "num_frames": int(t["num_frames"]),
+                "max_audio_sec": float(t["max_audio_sec"]),
+                "label": str(t["label"]),
+            }
+            for t in MINIMAX_H3_ALL_CLIP_TIERS
+        ],
+        "legacy_h3_max_voice_ref_sec": float(LEGACY_MINIMAX_H3_MAX_VOICE_REF_SEC),
+        "transcript_sanity": {
+            "min_duration_sec": float(TRANSCRIPT_SANITY_MIN_DURATION_SEC),
+            "latin_min_wps": float(TRANSCRIPT_LATIN_MIN_WPS),
+            "latin_max_wps": float(TRANSCRIPT_LATIN_MAX_WPS),
+            "cjk_min_cps": float(TRANSCRIPT_CJK_MIN_CPS),
+            "cjk_max_cps": float(TRANSCRIPT_CJK_MAX_CPS),
+        },
         "max_voice_design_instruct_chars": int(MAX_VOICE_DESIGN_INSTRUCT_CHARS),
         "min_lora_total_duration_sec": float(MIN_LORA_TOTAL_DURATION_SEC),
     }
@@ -23203,10 +25658,11 @@ def _normalize_voice_studio_gpu_status(status_res: Mapping[str, Any]) -> Dict[st
 def _enrich_voice_studio_job(job_doc: Mapping[str, Any]) -> Dict[str, Any]:
     """
     Non-mutating job clone attaching `preview_url` / `download_url` on `outputs[]` and
-    GCS reference params, plus non-throwing `clip_duration_check` per output when
-    `target_clip_duration_sec` or `target_num_frames` is set on the job.
+    GCS reference params, plus non-destructive `clip_fit` and backward-compatible
+    `clip_duration_check` per output when `target_clip_duration_sec` or
+    `target_num_frames` is set on the job.
     """
-    from platodoom.voice_studio import validate_dialogue_clip_duration
+    from platodoom.voice_studio import evaluate_clip_duration_compatibility
 
     enriched = _deep_clone_json_obj(job_doc)
     params = enriched.get("params")
@@ -23229,7 +25685,13 @@ def _enrich_voice_studio_job(job_doc: Mapping[str, Any]) -> Dict[str, Any]:
             if obj_p:
                 out["preview_url"] = _build_voice_studio_media_url(obj_p)
                 out["download_url"] = _build_voice_studio_media_url(obj_p, download=True)
-            if (target_sec is not None or target_frames is not None) and out.get("duration_sec") is not None:
+            existing_fit = out.get("clip_fit")
+            fit_eval: Optional[Dict[str, Any]] = (
+                dict(existing_fit)
+                if (isinstance(existing_fit, Mapping) and "fits" in existing_fit)
+                else None
+            )
+            if fit_eval is None and (target_sec is not None or target_frames is not None) and out.get("duration_sec") is not None:
                 raw_dur = out.get("duration_sec")
                 if not isinstance(raw_dur, bool):
                     try:
@@ -23238,26 +25700,41 @@ def _enrich_voice_studio_job(job_doc: Mapping[str, Any]) -> Dict[str, Any]:
                         dur_f = 0.0
                     if math.isfinite(dur_f) and dur_f > 0:
                         try:
-                            fit_res = validate_dialogue_clip_duration(
+                            fit_eval = evaluate_clip_duration_compatibility(
                                 dur_f,
                                 target_clip_duration_sec=target_sec,
                                 target_num_frames=target_frames,
                             )
-                            out["clip_duration_check"] = {"fits": True, **fit_res}
                         except FilmsValidationError as exc:
-                            out["clip_duration_check"] = {
+                            fit_eval = {
+                                "ok": False,
+                                "gated": True,
                                 "fits": False,
-                                "code": exc.code,
+                                "warning_code": exc.code,
                                 "message": exc.message,
                                 **(dict(exc.details) if isinstance(exc.details, Mapping) else {}),
                             }
+            if fit_eval is not None:
+                out["clip_fit"] = dict(fit_eval)
+                if fit_eval.get("fits") is False:
+                    out["clip_duration_check"] = {
+                        **fit_eval,
+                        "fits": False,
+                        "code": "DIALOGUE_EXCEEDS_CLIP_DURATION",
+                    }
+                else:
+                    out["clip_duration_check"] = {
+                        **fit_eval,
+                        "fits": True,
+                    }
     return enriched
 
 
 def _enrich_voice_studio_voice(voice_doc: Mapping[str, Any]) -> Dict[str, Any]:
     """
     Non-mutating voice clone attaching consistent `preview_url`, `download_url`,
-    `display_label`, and preserving `media_url` across structured and flat voices.
+    `display_label`, EC-16 `exceeds_legacy_h3_voice_ref_cap` / `valid_for_voice_studio_dialogue`,
+    and preserving `media_url` across structured and flat voices.
     """
     enriched = _deep_clone_json_obj(voice_doc)
     obj_p = str(enriched.get("object_path") or "").strip()
@@ -23267,6 +25744,18 @@ def _enrich_voice_studio_voice(voice_doc: Mapping[str, Any]) -> Dict[str, Any]:
     enriched["display_label"] = str(
         enriched.get("display_name") or enriched.get("voice_label") or enriched.get("name") or enriched.get("voice_id") or ""
     )
+    dur_val: Optional[float] = None
+    raw_dur = enriched.get("duration_sec")
+    if raw_dur is not None and not isinstance(raw_dur, bool):
+        try:
+            df = float(raw_dur)
+            if math.isfinite(df) and df > 0:
+                dur_val = df
+        except (TypeError, ValueError):
+            dur_val = None
+    if "exceeds_legacy_h3_voice_ref_cap" not in enriched or enriched.get("exceeds_legacy_h3_voice_ref_cap") is None:
+        enriched["exceeds_legacy_h3_voice_ref_cap"] = bool(dur_val is not None and dur_val > 15.0)
+    enriched.setdefault("valid_for_voice_studio_dialogue", True)
     return enriched
 
 
@@ -23913,6 +26402,7 @@ class FilmsLocalServer:
         method: str = "GET",
         range_header: Optional[str] = None,
         if_range: Optional[str] = None,
+        download: bool = False,
     ) -> None:
         from platodoom.gcs_storage import GCSStorageError, decode_object_id
 
@@ -23944,6 +26434,9 @@ class FilmsLocalServer:
             handler.send_header("X-Content-Type-Options", "nosniff")
             handler.send_header("X-Frame-Options", "DENY")
             handler.send_header("Referrer-Policy", "no-referrer")
+            if download:
+                safe_dl_name = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(obj_path).name or "media.bin")
+                handler.send_header("Content-Disposition", f'attachment; filename="{safe_dl_name}"')
             if "Accept-Ranges" not in resp_headers and "accept-ranges" not in {k.lower() for k in resp_headers}:
                 handler.send_header("Accept-Ranges", "bytes")
             if "Cache-Control" not in resp_headers and "cache-control" not in {k.lower() for k in resp_headers}:
@@ -24140,6 +26633,38 @@ class FilmsLocalServer:
         if not isinstance(raw_overwrite, bool):
             raise FilmsValidationError("INVALID_PAYLOAD", "overwrite must be a boolean.", status_code=400)
 
+        raw_clear_prev = body.get("clear_previous_owner", False)
+        if raw_clear_prev is None:
+            raw_clear_prev = False
+        if not isinstance(raw_clear_prev, bool):
+            raise FilmsValidationError("INVALID_PAYLOAD", "clear_previous_owner must be a boolean.", status_code=400)
+
+        trim_start_val: Optional[float] = None
+        if "trim_start_sec" in body and body.get("trim_start_sec") not in (None, ""):
+            raw_ts = body.get("trim_start_sec")
+            if isinstance(raw_ts, bool):
+                raise FilmsValidationError("INVALID_TRIM_WINDOW", "trim_start_sec must be a number >= 0.", status_code=400)
+            try:
+                ts_f = float(raw_ts)
+            except (TypeError, ValueError) as exc:
+                raise FilmsValidationError("INVALID_TRIM_WINDOW", f"Invalid trim_start_sec {raw_ts!r}.", status_code=400) from exc
+            if not math.isfinite(ts_f) or ts_f < 0.0:
+                raise FilmsValidationError("INVALID_TRIM_WINDOW", f"trim_start_sec must be >= 0 (got {raw_ts!r}).", status_code=400)
+            trim_start_val = ts_f
+
+        trim_end_val: Optional[float] = None
+        if "trim_end_sec" in body and body.get("trim_end_sec") not in (None, ""):
+            raw_te = body.get("trim_end_sec")
+            if isinstance(raw_te, bool):
+                raise FilmsValidationError("INVALID_TRIM_WINDOW", "trim_end_sec must be a positive number.", status_code=400)
+            try:
+                te_f = float(raw_te)
+            except (TypeError, ValueError) as exc:
+                raise FilmsValidationError("INVALID_TRIM_WINDOW", f"Invalid trim_end_sec {raw_te!r}.", status_code=400) from exc
+            if not math.isfinite(te_f) or te_f <= 0.0:
+                raise FilmsValidationError("INVALID_TRIM_WINDOW", f"trim_end_sec must be > 0 (got {raw_te!r}).", status_code=400)
+            trim_end_val = te_f
+
         res = self._get_voice_studio_store().lock_voice_from_job(
             clean_jid,
             voice_id=clean_vid,
@@ -24150,6 +26675,9 @@ class FilmsLocalServer:
             default_character_ref=body.get("default_character_ref"),
             raw_upload_gcs_path=body.get("raw_upload_gcs_path"),
             overwrite=raw_overwrite,
+            trim_start_sec=trim_start_val,
+            trim_end_sec=trim_end_val,
+            clear_previous_owner=raw_clear_prev,
         )
         master_path = str(res.get("master_ref_object_path") or "")
         if master_path:
@@ -24962,6 +27490,8 @@ class FilmsLocalServer:
                                 if gcs_ready:
                                     store = owner._get_channel_store()
                                     payload = store.list_channel_assets(cid, env=owner.env)
+                                    if isinstance(payload.get("voices"), list):
+                                        payload["voices"] = [_enrich_voice_studio_voice(v) for v in payload["voices"]]
                                     payload["authenticated"] = True
                                     payload["gcs_ready"] = True
                                     payload["gcs_status"] = gcs_st
@@ -25284,6 +27814,123 @@ class FilmsLocalServer:
                                 )
                                 return
 
+                            if method == "POST" and subpath == "dialogue/assemble":
+                                if ch_kind == CHANNEL_KIND_CHARACTER_SWAP:
+                                    raise FilmsValidationError(
+                                        "CHANNEL_KIND_MISMATCH",
+                                        f"Voice Studio dialogue assembly is only supported on Ref2VA Episode channels (channel '{cid}' is a Character Swap channel).",
+                                        status_code=400,
+                                    )
+                                from platodoom.dialogue_assembler import assemble_clip_dialogue_track
+                                from platodoom.gcs_storage import encode_object_id
+
+                                body = dict(self._read_json_body(max_bytes=MAX_EPISODE_JSON_BODY_BYTES))
+                                req_ep_id = str(body.get("episode_id") or "").strip()
+                                if not req_ep_id:
+                                    raise FilmsValidationError(
+                                        "INVALID_EPISODE_ID",
+                                        "episode_id is required to assemble a clip dialogue track.",
+                                        status_code=400,
+                                    )
+                                req_clip_idx = _parse_strict_clip_index(body.get("clip_index"))
+                                raw_vis_refs = (
+                                    body["visual_references"]
+                                    if "visual_references" in body
+                                    else body.get("references")
+                                )
+                                if not isinstance(raw_vis_refs, list):
+                                    raise FilmsValidationError(
+                                        "INVALID_DIALOGUE_TRACK",
+                                        "visual_references (or references) must be a JSON array.",
+                                        status_code=400,
+                                    )
+                                raw_lines = body.get("lines")
+                                if not isinstance(raw_lines, list):
+                                    raise FilmsValidationError(
+                                        "INVALID_DIALOGUE_TRACK",
+                                        "lines must be a JSON array of dialogue line objects.",
+                                        status_code=400,
+                                    )
+                                raw_chain = body.get("chain_from_previous", False)
+                                if not isinstance(raw_chain, bool):
+                                    raise FilmsValidationError(
+                                        "INVALID_PAYLOAD",
+                                        "chain_from_previous must be a boolean.",
+                                        status_code=400,
+                                    )
+                                raw_force = body.get("force_reassemble", False)
+                                if not isinstance(raw_force, bool):
+                                    raise FilmsValidationError(
+                                        "INVALID_PAYLOAD",
+                                        "force_reassemble must be a boolean.",
+                                        status_code=400,
+                                    )
+                                raw_cont = body.get("continuation")
+                                if raw_cont is not None and not isinstance(raw_cont, Mapping):
+                                    raise FilmsValidationError(
+                                        "INVALID_PAYLOAD",
+                                        "continuation must be a JSON object when provided.",
+                                        status_code=400,
+                                    )
+                                asm_res = assemble_clip_dialogue_track(
+                                    owner._get_gcs_store(),
+                                    channel_id=cid,
+                                    episode_id=req_ep_id,
+                                    clip_index=req_clip_idx,
+                                    visual_references=raw_vis_refs,
+                                    lines=raw_lines,
+                                    target_frame_count=body.get("target_frame_count"),
+                                    num_frames=body.get("num_frames"),
+                                    chain_from_previous=raw_chain,
+                                    continuation=raw_cont,
+                                    audio_policy=str(body.get("audio_policy") or "studio_dialogue_only"),
+                                    force_reassemble=raw_force,
+                                    gcs_output_prefix=body.get("gcs_output_prefix"),
+                                )
+                                dt_obj = asm_res["dialogue_track"]
+                                cid_q = urllib.parse.quote(cid, safe="")
+                                master_path = str(dt_obj.get("assembled_master_48k_gcs_path") or "")
+                                guide_path = str(dt_obj.get("assembled_guide_32k_gcs_path") or "")
+                                m_meta = asm_res.get("master_meta") if isinstance(asm_res.get("master_meta"), Mapping) else {}
+                                g_meta = asm_res.get("guide_meta") if isinstance(asm_res.get("guide_meta"), Mapping) else {}
+                                m_gen = str(m_meta.get("generation") or asm_res.get("dialogue_track_hash") or "1")
+                                g_gen = str(g_meta.get("generation") or asm_res.get("dialogue_track_hash") or "1")
+                                master_enc_q = urllib.parse.quote(encode_object_id(master_path), safe="") if master_path else ""
+                                guide_enc_q = urllib.parse.quote(encode_object_id(guide_path), safe="") if guide_path else ""
+                                preview_url = (
+                                    f"/api/channels/{cid_q}/assets/{master_enc_q}/media?v={urllib.parse.quote(m_gen, safe='')}"
+                                    if master_enc_q
+                                    else None
+                                )
+                                download_url = f"{preview_url}&download=1" if preview_url else None
+                                guide_preview_url = (
+                                    f"/api/channels/{cid_q}/assets/{guide_enc_q}/media?v={urllib.parse.quote(g_gen, safe='')}"
+                                    if guide_enc_q
+                                    else None
+                                )
+                                self._send_json(
+                                    200,
+                                    {
+                                        "ok": True,
+                                        "channel_id": cid,
+                                        "episode_id": req_ep_id,
+                                        "clip_index": req_clip_idx,
+                                        "dialogue_track": dt_obj,
+                                        "preview_url": preview_url,
+                                        "download_url": download_url,
+                                        "guide_preview_url": guide_preview_url,
+                                        "total_spoken_end_sec": asm_res["total_spoken_end_sec"],
+                                        "clip_duration_sec": asm_res["clip_duration_sec"],
+                                        "remaining_margin_sec": asm_res["remaining_margin_sec"],
+                                        "dialogue_track_hash": asm_res["dialogue_track_hash"],
+                                        "cache_hit": bool(asm_res.get("cache_hit", False)),
+                                        "measured_lufs": asm_res.get("measured_lufs"),
+                                        "measured_true_peak_dbfs": asm_res.get("measured_true_peak_dbfs"),
+                                        "assembly_ms": asm_res.get("assembly_ms"),
+                                    },
+                                )
+                                return
+
                             if method == "POST" and subpath == "clips/compile":
                                 if ch_kind == CHANNEL_KIND_CHARACTER_SWAP:
                                     raise FilmsValidationError(
@@ -25291,9 +27938,10 @@ class FilmsLocalServer:
                                         f"Custom Clip Builder is only supported on Ref2VA Episode channels (channel '{cid}' is a Character Swap channel).",
                                         status_code=400,
                                     )
+                                from platodoom.channels import is_dialogue_track_locked
                                 from platodoom.episode_compiler import compile_single_custom_clip
 
-                                body = dict(self._read_json_body())
+                                body = dict(self._read_json_body(max_bytes=MAX_EPISODE_JSON_BODY_BYTES))
                                 prefs_curr = get_channel_preferences(cid, env=owner.env)
                                 ch_manifest = build_default_channel_manifest(cid, env=owner.env)
                                 if owner._get_gcs_status(probe_remote=False).get("ready"):
@@ -25303,11 +27951,18 @@ class FilmsLocalServer:
                                         )["manifest"]
                                     except Exception:
                                         pass
+                                raw_dialogue_track = body.get("dialogue_track")
+                                req_dt_locked = is_dialogue_track_locked(raw_dialogue_track)
                                 raw_req_dm = (
-                                    body["dialogue_mode"]
-                                    if ("dialogue_mode" in body and body["dialogue_mode"] is not None)
-                                    else (prefs_curr.get("dialogue_mode") or "non_verbal_only")
+                                    "dialogue_allowed"
+                                    if req_dt_locked
+                                    else (
+                                        body["dialogue_mode"]
+                                        if ("dialogue_mode" in body and body["dialogue_mode"] is not None)
+                                        else (prefs_curr.get("dialogue_mode") or "non_verbal_only")
+                                    )
                                 )
+                                eff_voice_refs = [] if req_dt_locked else (body.get("voice_references") or [])
                                 raw_req_frames = (
                                     body.get("num_frames")
                                     if ("num_frames" in body and body.get("num_frames") not in (None, ""))
@@ -25319,7 +27974,7 @@ class FilmsLocalServer:
                                 res = compile_single_custom_clip(
                                     channel_id=cid,
                                     visual_references=body.get("visual_references") or body.get("references") or [],
-                                    voice_references=body.get("voice_references") or [],
+                                    voice_references=eff_voice_refs,
                                     situation=str(body.get("situation") or ""),
                                     raw_prompt=str(body.get("raw_prompt") or body.get("prompt") or ""),
                                     verbatim=bool(body.get("verbatim", False)),
@@ -25337,6 +27992,7 @@ class FilmsLocalServer:
                                     steps=body.get("steps"),
                                     ref_image_size=body.get("ref_image_size"),
                                     dialogue_mode=raw_req_dm,
+                                    dialogue_track=raw_dialogue_track,
                                     music_mode=str(body.get("music_mode") or prefs_curr.get("music_mode") or "external_bed_only"),
                                     aesthetic_vibe=body.get("aesthetic_vibe") or ch_manifest.get("aesthetics_markdown") or ch_manifest.get("aesthetic_vibe"),
                                     clip_index=req_clip_index,
@@ -25475,12 +28131,14 @@ class FilmsLocalServer:
                             ch_media_m = re.fullmatch(r"assets/([^/]+)/media", subpath)
                             if method in ("GET", "HEAD") and ch_media_m:
                                 fid = urllib.parse.unquote(ch_media_m.group(1))
+                                dl_flag = str(query.get("download") or "").strip().lower() in ("1", "true", "yes")
                                 owner._stream_gcs_media_to_handler(
                                     fid,
                                     self,
                                     method=method,
                                     range_header=self.headers.get("Range"),
                                     if_range=self.headers.get("If-Range"),
+                                    download=dl_flag,
                                 )
                                 return
 
@@ -25713,6 +28371,7 @@ class FilmsLocalServer:
                                         f"Ref2VA clip reroll is not supported on Character Swap channel '{cid}'.",
                                         status_code=400,
                                     )
+                                from platodoom.channels import is_dialogue_track_locked
                                 from platodoom.episode_compiler import reroll_single_clip
 
                                 body = dict(self._read_json_body(max_bytes=MAX_EPISODE_JSON_BODY_BYTES))
@@ -25745,6 +28404,18 @@ class FilmsLocalServer:
                                         )
                                         else None
                                     )
+                                    if (
+                                        "dialogue_track" in body
+                                        and isinstance(target_clip_obj, dict)
+                                    ):
+                                        target_clip_obj["dialogue_track"] = body.get("dialogue_track")
+                                    target_is_dialogue_locked = (
+                                        (isinstance(target_clip_obj, Mapping) and is_dialogue_track_locked(target_clip_obj.get("dialogue_track")))
+                                        or is_dialogue_track_locked(body.get("dialogue_track"))
+                                    )
+                                    if target_is_dialogue_locked and isinstance(target_clip_obj, dict):
+                                        target_clip_obj["voice_references"] = []
+                                        target_clip_obj["dialogue_mode"] = "dialogue_allowed"
                                     target_clip_has_refs = bool(
                                         isinstance(target_clip_obj, Mapping) and target_clip_obj.get("references")
                                     )
@@ -25779,6 +28450,7 @@ class FilmsLocalServer:
                                         "voices" not in body
                                         and not has_draft_voices
                                         and not target_has_explicit_voices_key
+                                        and not target_is_dialogue_locked
                                     ):
                                         try:
                                             vlist = store.list_reference_files(
@@ -27112,6 +29784,7 @@ class FilmsLocalServer:
 
                         if method == "POST" and route == "/api/voice-studio/validate":
                             from platodoom.voice_studio import (
+                                evaluate_transcript_duration_sanity,
                                 validate_dialogue_clip_duration,
                                 validate_voice_studio_job_request,
                             )
@@ -27131,9 +29804,44 @@ class FilmsLocalServer:
                             out_val: Dict[str, Any] = {"ok": True, "valid": True, "warnings": []}
                             validated_job: Optional[Dict[str, Any]] = None
                             if has_job_fields:
-                                validated_job = validate_voice_studio_job_request(body)
+                                val_body = dict(body)
+                                # Read-only duration hydration from voice_meta.json (0 GCS writes)
+                                if (
+                                    owner._get_gcs_store().configured
+                                    and val_body.get("reference_duration_sec") is None
+                                    and val_body.get("prompt_duration_sec") is None
+                                ):
+                                    lookup_key = str(val_body.get("voice_id") or "").strip()
+                                    if not lookup_key:
+                                        for p_k in ("ref_audio_gcs_path", "reference_wav_path"):
+                                            cand_p = str(val_body.get(p_k) or "").strip()
+                                            if cand_p.startswith("refs/voices/"):
+                                                lookup_key = cand_p
+                                                break
+                                    if lookup_key:
+                                        try:
+                                            v_res = owner._get_voice_studio_store().get_voice(lookup_key)
+                                            v_doc = v_res.get("voice") if isinstance(v_res, Mapping) else {}
+                                            raw_vdur = v_doc.get("duration_sec") if isinstance(v_doc, Mapping) else None
+                                            if raw_vdur is not None and not isinstance(raw_vdur, bool):
+                                                vdur_f = float(raw_vdur)
+                                                if math.isfinite(vdur_f) and vdur_f > 0:
+                                                    val_body["reference_duration_sec"] = vdur_f
+                                                    val_body["prompt_duration_sec"] = vdur_f
+                                        except Exception:
+                                            pass
+                                validated_job = validate_voice_studio_job_request(val_body)
                                 out_val["validated"] = validated_job
                                 out_val["warnings"] = list(validated_job.get("warnings") or [])
+                                sanity_txt = val_body.get("ref_text") or val_body.get("prompt_text")
+                                sanity_dur = val_body.get("reference_duration_sec") or val_body.get("prompt_duration_sec")
+                                if isinstance(sanity_txt, str) and sanity_txt.strip() and sanity_dur is not None:
+                                    try:
+                                        out_val["transcript_sanity"] = evaluate_transcript_duration_sanity(
+                                            sanity_txt, float(sanity_dur)
+                                        )
+                                    except (TypeError, ValueError):
+                                        pass
                             if has_clip_dur:
                                 eff_t_sec = body.get("target_clip_duration_sec")
                                 eff_t_frames = body.get("target_num_frames")
@@ -27450,6 +30158,49 @@ class FilmsLocalServer:
                                 res = owner._get_voice_studio_store().delete_job(jid)
                                 self._send_json(200, res)
                                 return
+
+                        if method == "GET" and route == "/api/voice-studio/dialogue-takes":
+                            raw_limit = str(query.get("limit") or "").strip()
+                            eff_limit = 50
+                            if raw_limit:
+                                try:
+                                    eff_limit = int(raw_limit)
+                                except ValueError as exc:
+                                    raise FilmsValidationError(
+                                        "INVALID_LIMIT",
+                                        f"limit must be an integer (got {raw_limit!r}).",
+                                        status_code=400,
+                                    ) from exc
+                                if eff_limit < 1 or eff_limit > 200:
+                                    raise FilmsValidationError(
+                                        "INVALID_LIMIT",
+                                        f"limit must be between 1 and 200 (got {eff_limit}).",
+                                        status_code=400,
+                                    )
+                            if not owner._get_gcs_store().configured:
+                                self._send_json(
+                                    200,
+                                    {
+                                        "ok": True,
+                                        "configured": False,
+                                        "takes": [],
+                                        "count": 0,
+                                        "total_matched": 0,
+                                        "limit": eff_limit,
+                                    },
+                                )
+                                return
+                            req_vid = str(query.get("voice_id") or "").strip() or None
+                            req_cref = str(query.get("character_ref") or "").strip() or None
+                            req_q = str(query.get("q") or "").strip() or None
+                            res = owner._get_voice_studio_store().list_dialogue_takes(
+                                voice_id=req_vid,
+                                character_ref=req_cref,
+                                q=req_q,
+                                limit=eff_limit,
+                            )
+                            self._send_json(200, res)
+                            return
 
                         if method == "GET" and route == "/api/voice-studio/voices":
                             if not owner._get_gcs_store().configured:
