@@ -1,0 +1,4 @@
+platodoom/films.py
+platodoom/session.py
+tests/test_fs037_part2_films_api_and_ui.py
+tests/test_fs041_part3_voice_studio_api_and_ui.py
