@@ -107,9 +107,22 @@ def _extract_notebook_defs(nb_path: Path, cell_idx: int, names: List[str], extra
                 or t.startswith("_WM_")
                 or t in {
                     "VIDEO_VAE_FILES",
+                    "MAX_VOICE_REFS_PER_CLIP",
+                    "MAX_MIXED_REFS_PER_CLIP",
                     "MAX_CLIP_NUM_FRAMES",
-                    "MAX_CHAIN_RUN_FRAMES",
                     "CONTINUATION_OVERLAP_FRAMES",
+                    "LEGACY_CONTINUATION_OVERLAP_FRAMES",
+                    "CONTINUATION_OVERLAP_VIDEO_TOKENS",
+                    "CONTINUATION_OVERLAP_AUDIO_TOKENS",
+                    "CONTINUATION_SEAM_VIDEO_HOLDBACK_FRAMES",
+                    "CONTINUATION_EXTENSION_STRIDE_FRAMES",
+                    "VALID_CHAIN_EXTENSION_FRAMES",
+                    "LEGACY_CHAIN_EXTENSION_FRAMES",
+                    "MIN_RELAY_HOST_RAM_GB",
+                    "RELAY_AUDIO_SAMPLE_RATE",
+                    "RELAY_AUDIO_CHANNELS",
+                    "RELAY_AUDIO_SAMPLES_PER_TOKEN",
+                    "RELAY_VIDEO_MAX_CRF",
                     "CHAIN_CONTINUATION_PRESETS",
                 }
                 for t in targets
@@ -1080,9 +1093,16 @@ class TestFS036ColabNotebooksAndLiveFFmpegStitcher(unittest.TestCase):
             "num_frames": 362,
             "seed": 102,
             "chain_from_previous": True,
-            "continuation": {"overlap_frames": 22, "extension_frames": 340, "window_frames": 362},
+            "continuation": {
+                "overlap_frames": 39,
+                "extension_frames": 306,
+                "window_frames": 345,
+                "overlap_video_tokens": 12,
+                "overlap_audio_tokens": 65,
+                "seam_video_holdback_frames": 5,
+            },
             "ref_guides": [
-                (1, 22 + round(7.0 * 24)),
+                (1, 39 + round(7.0 * 24)),
                 (2, -1),
             ],
         }
@@ -1101,10 +1121,10 @@ class TestFS036ColabNotebooksAndLiveFFmpegStitcher(unittest.TestCase):
                 "turbo8": "build_turbo8_clip_graph",
                 "batch": "build_episode_clip_graph",
             }[name]
-            builder_seg = {
-                "engine": "build_realism_segment_graph",
-                "turbo8": "build_turbo8_segment_graph",
-                "batch": "build_episode_segment_graph",
+            builder_relay = {
+                "engine": "build_realism_relay_clip_graph",
+                "turbo8": "build_turbo8_relay_clip_graph",
+                "batch": "build_episode_relay_clip_graph",
             }[name]
             ns = _extract_notebook_defs(
                 nb_path,
@@ -1113,11 +1133,12 @@ class TestFS036ColabNotebooksAndLiveFFmpegStitcher(unittest.TestCase):
                     "resolve_clip_continuation_nb",
                     "partition_episode_render_segments",
                     "should_enable_context_windows",
+                    "require_probed_vram_gb",
                     "check_host_ram_preflight",
                     "extract_clip_ref_guides",
                     "find_save_video_node_id",
                     builder_single,
-                    builder_seg,
+                    builder_relay,
                     *(["strip_realism_trigger_from_prompt", "ensure_realism_trigger_in_prompt"] if name != "turbo8" else []),
                 ],
                 extra_globals=extra,
@@ -1128,29 +1149,30 @@ class TestFS036ColabNotebooksAndLiveFFmpegStitcher(unittest.TestCase):
             self.assertFalse(should_cw(124, 40.0))
             self.assertFalse(should_cw(141, 24.0))
             self.assertFalse(should_cw(243, 40.0))
-            self.assertFalse(should_cw(260, 40.0))
+            self.assertFalse(should_cw(345, 40.0))
             self.assertFalse(should_cw(362, 24.0))
             self.assertFalse(should_cw(362, 80.0))
 
-            # 2. Host-RAM pre-flight gate (using real partition_episode_render_segments output)
+            # 2. FS-042 Choice A O(1) Host-RAM pre-flight gate:
+            #    53 GiB L4, 83.5 GiB A100, and 544x960 ALL pass for long chains; < 12 GiB fails fast.
             ram_gate = ns["check_host_ram_preflight"]
             clip4 = copy.deepcopy(clip3)
             clip4["clip_index"] = 4
             long_segs = ns["partition_episode_render_segments"]([clip1, clip2, clip3, clip4])
             self.assertEqual(long_segs[0]["kind"], "chain")
-            self.assertEqual(long_segs[0]["total_visible_frames"], 1382)
-            expected_exc = extra.get("StructuralJobError", RuntimeError)
-            with self.assertRaises(expected_exc) as ctx:
-                ram_gate(long_segs, width=768, height=1344, ram_gb=53.0)
-            if name == "batch":
-                self.assertEqual(getattr(ctx.exception, "code", ""), "INSUFFICIENT_HOST_RAM_FOR_LONG_CHAIN")
-            else:
-                self.assertIn("INSUFFICIENT_HOST_RAM_FOR_LONG_CHAIN", str(ctx.exception))
-            # 83.5 GiB at 768p passes; 53 GiB at 544x960 passes
+            self.assertEqual(long_segs[0]["total_visible_frames"], 362 + 3 * 306)
+            ram_gate(long_segs, width=768, height=1344, ram_gb=53.0)
             ram_gate(long_segs, width=768, height=1344, ram_gb=83.5)
             ram_gate(long_segs, width=544, height=960, ram_gb=53.0)
+            expected_exc = extra.get("StructuralJobError", RuntimeError)
+            with self.assertRaises(expected_exc) as ctx:
+                ram_gate(long_segs, width=768, height=1344, ram_gb=8.0)
+            if name == "batch":
+                self.assertEqual(getattr(ctx.exception, "code", ""), "INSUFFICIENT_HOST_RAM_FOR_SINGLE_CLIP")
+            else:
+                self.assertIn("INSUFFICIENT_HOST_RAM_FOR_SINGLE_CLIP", str(ctx.exception))
 
-            # 3. extract_clip_ref_guides offset check (+22 for chained middle_frame, -1 for end_frame)
+            # 3. extract_clip_ref_guides offset check (+39 for chained middle_frame, -1 for end_frame)
             guides_chained = ns["extract_clip_ref_guides"](
                 [
                     {"frame_role": "reference"},
@@ -1159,62 +1181,88 @@ class TestFS036ColabNotebooksAndLiveFFmpegStitcher(unittest.TestCase):
                 ],
                 num_frames=362,
                 chain_from_previous=True,
-                continuation={"overlap_frames": 22, "extension_frames": 340, "window_frames": 362},
+                continuation={
+                    "overlap_frames": 39,
+                    "extension_frames": 306,
+                    "window_frames": 345,
+                    "overlap_video_tokens": 12,
+                    "overlap_audio_tokens": 65,
+                    "seam_video_holdback_frames": 5,
+                },
             )
-            self.assertEqual(guides_chained, [(1, 22 + round(7.0 * 24)), (2, -1)])
+            self.assertEqual(guides_chained, [(1, 39 + round(7.0 * 24)), (2, -1)])
 
-            # 4. Native 3-clip chained segment graph topology on 24 / 40 / 80 GiB (Context Windows OFF + shared chain root seed)
+            # 4. Official Choice A 3-clip per-clip relay graphs (chain_root -> chain_interior -> chain_terminal)
+            #    across 24 / 40 / 80 GiB (Context Windows OFF + LTXVAudioVAEDecode + shared chain root seed)
             for vram_gb in (24.0, 40.0, 80.0):
-                kwargs: Dict[str, Any] = {"segment_clips": [clip1, clip2, clip3], "width": 768, "height": 1344, "vram_gb": vram_gb}
-                if name == "engine":
-                    kwargs.update(steps=30, realism_strength=1.0, video_crf=18.0, segment_label="chain_01_to_03", use_realism_lora=False)
-                elif name == "turbo8":
-                    kwargs.update(segment_prefix="draft_chain_01_to_03")
-                else:
-                    kwargs.update(use_turbo=False, steps=30, realism_strength=1.0, video_crf=18.0, segment_label="chain_01_to_03", use_realism_lora=False)
-                graph, save_id = ns[builder_seg](**kwargs)
-
-                self.assertEqual(ns["find_save_video_node_id"](graph), save_id)
-                self.assertEqual(graph[save_id]["class_type"], "SaveVideo")
-                self.assertNotEqual(save_id, "15")  # Dynamic node ID, not hardcoded "15"
-
-                by_type: Dict[str, List[Tuple[str, dict]]] = {}
-                for nid, nd in graph.items():
-                    by_type.setdefault(nd["class_type"], []).append((nid, nd))
-
-                # Single terminal decode/save
-                self.assertEqual(len(by_type.get("SaveVideo", [])), 1)
-                self.assertEqual(len(by_type.get("VAEDecode", [])), 1)
-                self.assertEqual(len(by_type.get("VAEDecodeAudio", [])), 1)
-                # 2 continuation windows (Clip 2 + Clip 3), 2 appends, 2 tail guides, 3 samplers
-                self.assertEqual(len(by_type.get("MiniMaxH3GuidedContinuationWindow", [])), 2)
-                self.assertEqual(len(by_type.get("MiniMaxH3LatentTailGuide", [])), 2)
-                self.assertEqual(len(by_type.get("MiniMaxH3AppendContinuation", [])), 2)
-                self.assertEqual(len(by_type.get("SamplerCustomAdvanced", [])), 3)
-                # AddGuide nodes: 1 on clip1 + 2 on clip2 + 1 on clip3 = 4
-                add_guides = by_type.get("MiniMaxH3AddGuide", [])
-                self.assertEqual(len(add_guides), 4)
-                # Verify chained AddGuide nodes bind latent=[win_node, 0] and include 22+168=190 and -1
-                win_ids = {nid for nid, _ in by_type["MiniMaxH3GuidedContinuationWindow"]}
-                chained_frame_indices = [
-                    nd["inputs"]["frame_idx"] for _, nd in add_guides if nd["inputs"]["latent"][0] in win_ids
+                relay_roles = [
+                    ("chain_root", clip1, None, None),
+                    ("chain_interior", clip2, "relay_01_tail_video.latent", "relay_01_tail_audio.latent"),
+                    ("chain_terminal", clip3, "relay_02_tail_video.latent", "relay_02_tail_audio.latent"),
                 ]
-                self.assertIn(190, chained_frame_indices)
-                self.assertIn(-1, chained_frame_indices)
+                for role, rc, prev_v, prev_a in relay_roles:
+                    kwargs: Dict[str, Any] = {
+                        "clip": rc,
+                        "relay_role": role,
+                        "width": 768,
+                        "height": 1344,
+                        "output_prefix": f"relay_c{rc['clip_index']:02d}",
+                        "chain_root_seed": clip1["seed"],
+                        "prev_tail_video_latent": prev_v,
+                        "prev_tail_audio_latent": prev_a,
+                        "vram_gb": vram_gb,
+                    }
+                    if name == "engine":
+                        kwargs.update(steps=30, realism_strength=1.0, video_crf=18.0, use_realism_lora=False)
+                    elif name == "batch":
+                        kwargs.update(use_turbo=False, steps=30, realism_strength=1.0, video_crf=18.0, use_realism_lora=False)
+                    graph, out_nodes = ns[builder_relay](**kwargs)
 
-                # Verify LatentTailGuide sits on active conditioning edge feeding BasicGuider
-                tail_ids = {nid for nid, _ in by_type["MiniMaxH3LatentTailGuide"]}
-                guider_cond_sources = {nd["inputs"]["conditioning"][0] for _, nd in by_type["BasicGuider"]}
-                self.assertTrue(tail_ids.issubset(guider_cond_sources))
+                    save_id = out_nodes["video"]
+                    self.assertEqual(ns["find_save_video_node_id"](graph), save_id)
+                    self.assertEqual(graph[save_id]["class_type"], "SaveVideo")
+                    self.assertNotEqual(save_id, "15")
 
-                # FS-038 §2.1: Context Windows unconditionally OFF across all GPU tiers (24 / 40 / 80 GiB)
-                cw_nodes = by_type.get("MiniMaxH3ContextWindows", [])
-                self.assertEqual(len(cw_nodes), 0, f"{name} ({vram_gb} GiB) must emit 0 MiniMaxH3ContextWindows nodes")
+                    by_type: Dict[str, List[Tuple[str, dict]]] = {}
+                    for nid, nd in graph.items():
+                        by_type.setdefault(nd["class_type"], []).append((nid, nd))
 
-                # FS-038 §2.2 #3: All continuation passes in a chained segment share C_start's exact seed
-                noise_nodes = by_type.get("RandomNoise", [])
-                self.assertEqual(len(noise_nodes), 3)
-                self.assertEqual([nd["inputs"]["noise_seed"] for _, nd in noise_nodes], [101, 101, 101])
+                    self.assertEqual(len(by_type.get("SaveVideo", [])), 1)
+                    self.assertEqual(len(by_type.get("VAEDecode", [])), 1)
+                    self.assertEqual(len(by_type.get("LTXVAudioVAEDecode", [])), 1)
+                    self.assertEqual(len(by_type.get("VAEDecodeAudio", [])), 0)
+                    self.assertEqual(len(by_type.get("SaveAudioAdvanced", [])), 1)
+                    self.assertEqual(len(by_type.get("SamplerCustomAdvanced", [])), 1)
+                    self.assertEqual(len(by_type.get("MiniMaxH3ContextWindows", [])), 0)
+                    noise_nodes = by_type.get("RandomNoise", [])
+                    self.assertEqual([nd["inputs"]["noise_seed"] for _, nd in noise_nodes], [101])
+
+                    if role == "chain_root":
+                        self.assertEqual(len(by_type.get("SaveLatent", [])), 2)
+                        self.assertEqual(by_type["ImageFromBatch"][0][1]["inputs"]["batch_index"], 0)
+                        self.assertEqual(by_type["ImageFromBatch"][0][1]["inputs"]["length"], 357)
+                    else:
+                        self.assertEqual(len(by_type.get("LoadLatent", [])), 2)
+                        self.assertEqual(len(by_type.get("LTXVConcatAVLatent", [])), 1)
+                        self.assertEqual(len(by_type.get("MiniMaxH3GuidedContinuationWindow", [])), 1)
+                        self.assertEqual(len(by_type.get("MiniMaxH3LatentTailGuide", [])), 1)
+                        self.assertEqual(len(by_type.get("MiniMaxH3AppendContinuation", [])), 1)
+                        self.assertEqual(len(by_type.get("TrimAudioDuration", [])), 1)
+                        tail_ids = {nid for nid, _ in by_type["MiniMaxH3LatentTailGuide"]}
+                        guider_cond_sources = {nd["inputs"]["conditioning"][0] for _, nd in by_type["BasicGuider"]}
+                        self.assertTrue(tail_ids.issubset(guider_cond_sources))
+                        win_ids = {nid for nid, _ in by_type["MiniMaxH3GuidedContinuationWindow"]}
+                        chained_frame_indices = [
+                            nd["inputs"]["frame_idx"] for _, nd in by_type.get("MiniMaxH3AddGuide", []) if nd["inputs"]["latent"][0] in win_ids
+                        ]
+                        self.assertIn(-1, chained_frame_indices)
+                        if role == "chain_interior":
+                            self.assertIn(207, chained_frame_indices)  # 39 + round(7.0 * 24) = 207
+                            self.assertEqual(len(by_type.get("SaveLatent", [])), 2)
+                            self.assertEqual(by_type["ImageFromBatch"][0][1]["inputs"]["length"], 306)
+                        else:
+                            self.assertEqual(len(by_type.get("SaveLatent", [])), 0)
+                            self.assertEqual(by_type["ImageFromBatch"][0][1]["inputs"]["length"], 311)
 
             # 5. ensure_realism_trigger_in_prompt dynamic bracket preservation
             if name != "turbo8":
@@ -1362,7 +1410,7 @@ class TestFS036ColabNotebooksAndLiveFFmpegStitcher(unittest.TestCase):
             "watermark_enabled": False,
             "clips": [
                 {"clip_index": 1, "num_frames": 124, "chain_from_previous": False},
-                {"clip_index": 2, "num_frames": 124, "chain_from_previous": True, "continuation": {"overlap_frames": 22, "extension_frames": 119, "window_frames": 141}},
+                {"clip_index": 2, "num_frames": 124, "chain_from_previous": True, "continuation": {"overlap_frames": 39, "extension_frames": 102, "window_frames": 141}},
                 {"clip_index": 3, "num_frames": 124, "chain_from_previous": False},
             ],
         }
