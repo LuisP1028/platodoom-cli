@@ -1,0 +1,4 @@
+notebooks/MiniMax_H3_Episode_Engine.ipynb
+notebooks/MiniMax_H3_Prompt_Lab_Turbo8.ipynb
+notebooks/MiniMax_H3_Episode_Batch.ipynb
+tests/test_fs043_part4_colab_audio_guided_rendering.py
