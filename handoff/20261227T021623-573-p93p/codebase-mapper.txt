@@ -1,0 +1,11 @@
+wayfinder/20261227T021623-573-p93p/codebase-map.md
+LANGUAGE.md
+functional_specification_042.md
+platodoom/films.py
+platodoom/channels.py
+platodoom/episode_compiler.py
+tests/test_fs034_studio_declutter_and_previews.py
+tests/test_fs036_long_clips_keyframes_chaining.py
+tests/test_fs038_part1_compiler_and_studio.py
+tests/test_fs039_part3_profile_ui_and_e2e.py
+tests/test_fs042_part1_relay_grid_and_caps.py
