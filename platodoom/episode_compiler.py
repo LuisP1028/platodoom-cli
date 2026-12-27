@@ -33,6 +33,8 @@ from platodoom.channels import (
     CONTINUATION_OVERLAP_FRAMES,
     DEFAULT_ASPECT_RATIO,
     DEFAULT_EPISODE_CLIPS,
+    DIALOGUE_GAP_LIP_CLOSURE_THRESHOLD_SEC,
+    DIALOGUE_OPENING_SILENCE_CUE_THRESHOLD_SEC,
     FAST_MONTAGE_NUM_FRAMES,
     KIND_TO_ASSET_SUBFOLDER,
     KNIGHTCORE_CHANNEL_ID,
@@ -53,11 +55,14 @@ from platodoom.channels import (
     VALID_EPISODE_MODES,
     VALID_MUSIC_MODES,
     _DIALOGUE_TAG_RE,
+    _NEGATIVE_SUBTITLE_PHRASE_RE,
     _extract_canonical_ref_coords,
     build_default_channel_manifest,
+    canonicalize_dialogue_spoken_text,
     clean_asset_label,
     clean_voice_label,
     clip_duration_for_frames,
+    compute_dialogue_track_hash,
     compute_visual_slot_layout,
     count_spoken_words,
     draw_distinct_camera_styles,
@@ -67,6 +72,7 @@ from platodoom.channels import (
     effective_clip_visible_frames,
     effective_clip_window_duration_sec,
     extract_dialogue_blocks,
+    find_negative_subtitle_phrasing,
     format_ref2va_prompt,
     generate_episode_id,
     get_channel_preferences,
@@ -74,6 +80,7 @@ from platodoom.channels import (
     get_knightcore_music_mix_defaults,
     get_knightcore_style_bible,
     get_sticky_render_profile,
+    is_dialogue_track_locked,
     is_ref2va_prompt,
     load_channel_aesthetics_markdown,
     normalize_clip_picture_tokens,
@@ -83,6 +90,8 @@ from platodoom.channels import (
     parse_ref2va_sections,
     resolve_aspect_ratio_dimensions,
     resolve_clip_continuation,
+    resolve_dialogue_timeline_spec,
+    resolve_dialogue_track_speakers,
     resolve_effective_clip_dialogue_mode,
     resolve_effective_render_profile_for_style,
     resolve_render_profile,
@@ -92,8 +101,10 @@ from platodoom.channels import (
     validate_clip_frame_roles,
     validate_clip_num_frames,
     validate_clip_reference_caps,
+    validate_dialogue_locked_prompt_integrity,
     validate_dialogue_mode,
     validate_dialogue_tags_syntax,
+    validate_dialogue_track,
     validate_episode_manifest,
     validate_picture_tokens,
     validate_ref2va_prompt,
@@ -1561,6 +1572,212 @@ def _format_previous_clip_continuity_block(
     return "\n".join(lines)
 
 
+def _compute_dialogue_line_overlaps(lines: Sequence[Mapping[str, Any]]) -> Dict[int, Dict[str, Any]]:
+    """Computes per-line simultaneous overlap metadata (`compound_speaker_tag` like `(S1,S2)`)."""
+    def _tag_sort_key(tag: str) -> Tuple[int, str]:
+        m = re.match(r"^S(\d+)$", tag)
+        return (int(m.group(1)), tag) if m else (10**9, tag)
+
+    n = len(lines)
+    adj: Dict[int, List[int]] = {i: [] for i in range(n)}
+    for i in range(n):
+        si = lines[i].get("start_offset_sec")
+        ei = lines[i].get("end_offset_sec")
+        if ei is None and si is not None and lines[i].get("duration_sec") is not None:
+            ei = float(si) + float(lines[i]["duration_sec"])
+        if si is None or ei is None:
+            continue
+        si_f, ei_f = float(si), float(ei)
+        for j in range(i + 1, n):
+            sj = lines[j].get("start_offset_sec")
+            ej = lines[j].get("end_offset_sec")
+            if ej is None and sj is not None and lines[j].get("duration_sec") is not None:
+                ej = float(sj) + float(lines[j]["duration_sec"])
+            if sj is None or ej is None:
+                continue
+            sj_f, ej_f = float(sj), float(ej)
+            if max(si_f, sj_f) < min(ei_f, ej_f) - 1e-4:
+                adj[i].append(j)
+                adj[j].append(i)
+
+    out: Dict[int, Dict[str, Any]] = {}
+    for i, nbrs in adj.items():
+        if not nbrs:
+            continue
+        involved = sorted({i, *nbrs})
+        tags = sorted({str(lines[k].get("speaker_tag") or f"S{k + 1}") for k in involved}, key=_tag_sort_key)
+        out[i] = {
+            "overlapping_indices": [k for k in involved if k != i],
+            "speaker_tags": tags,
+            "compound_speaker_tag": "(" + ",".join(tags) + ")",
+        }
+    return out
+
+
+def build_locked_dialogue_prose_lines(
+    dialogue_track: Mapping[str, Any],
+    *,
+    overlap_metadata: Optional[Mapping[str, Any]] = None,
+) -> str:
+    """
+    Deterministic chronological prose composer for `dialogue_track.mode == 'voice_studio_locked'`
+    (FS-043 §5 #2–#3):
+      - Opening closed-mouth cue when `lines[0].start_offset_sec >= 0.50s`
+      - Exact `<Subject N> (Sx)` or `The off-screen narrator (Sx)` attribution with compound
+        `(S1,S2)` overlap notation and verbatim `<d>[Language] ...</d>` blocks
+      - Explicit lip-closure cues on every silent gap `>= 0.40s` and at clip tail
+      - Zero `<Audio N>` tokens and positive clean-frame wording (ComfyUI `#18311`)
+    """
+    lines = [ln for ln in (dialogue_track.get("lines") or ()) if isinstance(ln, Mapping)]
+    if not lines:
+        return ""
+    if isinstance(overlap_metadata, Mapping) and isinstance(overlap_metadata.get("line_overlaps"), Mapping):
+        line_overlaps = dict(overlap_metadata["line_overlaps"])
+    else:
+        line_overlaps = _compute_dialogue_line_overlaps(lines)
+
+    clip_dur = float(dialogue_track.get("clip_duration_sec") or 0.0)
+    parts: List[str] = []
+
+    start0 = float(lines[0].get("start_offset_sec") or 0.0)
+    if start0 >= DIALOGUE_OPENING_SILENCE_CUE_THRESHOLD_SEC - 1e-6:
+        first_spk = (
+            f"<Subject {int(lines[0]['subject_slot'])}>"
+            if lines[0].get("speaker_type") == "character" and lines[0].get("subject_slot") is not None
+            else "the dialogue"
+        )
+        parts.append(
+            f"[t=0.00..{start0:.2f}s] During the opening beat, on-screen characters keep their mouths closed "
+            f"in silence before {first_spk} begins speaking."
+        )
+
+    running_max_end = 0.0
+    had_on_screen_before_gap = False
+    for i, ln in enumerate(lines):
+        start_i = float(ln.get("start_offset_sec") or 0.0)
+        end_i = float(
+            ln.get("end_offset_sec")
+            if ln.get("end_offset_sec") is not None
+            else (start_i + float(ln.get("duration_sec") or 0.0))
+        )
+        running_max_end = max(running_max_end, end_i)
+        spk_tag = str(ln.get("speaker_tag") or f"S{i + 1}")
+        lang = normalize_voice_language(ln.get("language"))
+        canon_text = canonicalize_dialogue_spoken_text(str(ln.get("spoken_text") or ""))
+        ov = line_overlaps.get(i)
+        ov_clause = f", speaking in overlapping dialogue {ov['compound_speaker_tag']}," if ov else ""
+
+        if str(ln.get("speaker_type") or "") == "character" and ln.get("subject_slot") is not None:
+            subj = int(ln["subject_slot"])
+            had_on_screen_before_gap = True
+            if ov_clause:
+                parts.append(
+                    f"[t={start_i:.2f}..{end_i:.2f}s] <Subject {subj}> ({spk_tag}){ov_clause} "
+                    f"says, <d>[{lang}] {canon_text}</d>"
+                )
+            else:
+                parts.append(
+                    f"[t={start_i:.2f}..{end_i:.2f}s] <Subject {subj}> ({spk_tag}) "
+                    f"says, <d>[{lang}] {canon_text}</d>"
+                )
+        else:
+            if ov_clause:
+                parts.append(
+                    f"[t={start_i:.2f}..{end_i:.2f}s] The off-screen narrator ({spk_tag}){ov_clause} "
+                    f"says in an off-screen voiceover: <d>[{lang}] {canon_text}</d> "
+                    "while on-screen characters' lips remain closed."
+                )
+            else:
+                parts.append(
+                    f"[t={start_i:.2f}..{end_i:.2f}s] The off-screen narrator ({spk_tag}) "
+                    f"says in an off-screen voiceover: <d>[{lang}] {canon_text}</d> "
+                    "while on-screen characters' lips remain closed."
+                )
+
+        if i + 1 < len(lines):
+            next_start = float(lines[i + 1].get("start_offset_sec") or 0.0)
+            gap = next_start - running_max_end
+            if had_on_screen_before_gap and gap >= DIALOGUE_GAP_LIP_CLOSURE_THRESHOLD_SEC - 1e-6:
+                parts.append(
+                    f"[t={running_max_end:.2f}..{next_start:.2f}s] On-screen characters close their lips "
+                    "naturally during the silent pause."
+                )
+                had_on_screen_before_gap = False
+
+    tail_end = max(clip_dur, running_max_end)
+    if tail_end > running_max_end + 1e-4:
+        parts.append(
+            f"[t={running_max_end:.2f}..{tail_end:.2f}s] After finishing speech, on-screen characters close "
+            "their lips naturally through the end of the clip in a clean unobstructed frame."
+        )
+    else:
+        parts.append(
+            "After finishing speech, on-screen characters close their lips naturally in a clean unobstructed frame."
+        )
+    return " ".join(parts)
+
+
+def _sanitize_negative_subtitle_phrasing(text: str) -> str:
+    """
+    Replaces negative subtitle/caption phrasing (`'no subtitles'`, `'without captions'`, etc.,
+    ComfyUI `#18311`) with positive `'clean unobstructed frame'` wording strictly OUTSIDE
+    `<d>...</d>` spoken dialogue spans so character speech is preserved byte-for-byte.
+    """
+    raw = str(text or "")
+    if not raw:
+        return raw
+
+    out_chunks: List[str] = []
+    cursor = 0
+    for m in _DIALOGUE_TAG_BLOCK_RE.finditer(raw):
+        outside = raw[cursor : m.start()]
+        if outside:
+            cleaned = _NEGATIVE_SUBTITLE_PHRASE_RE.sub("clean unobstructed frame", outside)
+            cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+            out_chunks.append(cleaned)
+        out_chunks.append(m.group(0))
+        cursor = m.end()
+
+    tail = raw[cursor:]
+    if tail:
+        cleaned = _NEGATIVE_SUBTITLE_PHRASE_RE.sub("clean unobstructed frame", tail)
+        cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+        out_chunks.append(cleaned)
+    return "".join(out_chunks)
+
+
+def _sanitize_section_negative_subtitle(raw_val: Any) -> Any:
+    if raw_val is None:
+        return None
+    if isinstance(raw_val, str):
+        return _sanitize_negative_subtitle_phrasing(raw_val)
+    if isinstance(raw_val, (list, tuple)):
+        return [_sanitize_negative_subtitle_phrasing(str(item)) for item in raw_val]
+    return raw_val
+
+
+def _extract_request_clip_dialogue_tracks(
+    request: Mapping[str, Any],
+    clip_count: int,
+) -> List[Optional[Mapping[str, Any]]]:
+    raw_by_list = request.get("clip_dialogue_tracks")
+    raw_clips = request.get("clips")
+    out: List[Optional[Mapping[str, Any]]] = []
+    for i in range(int(clip_count)):
+        dt: Optional[Mapping[str, Any]] = None
+        if isinstance(raw_by_list, (list, tuple)) and i < len(raw_by_list) and raw_by_list[i] is not None:
+            dt = raw_by_list[i]
+        elif (
+            isinstance(raw_clips, (list, tuple))
+            and i < len(raw_clips)
+            and isinstance(raw_clips[i], Mapping)
+            and raw_clips[i].get("dialogue_track") is not None
+        ):
+            dt = raw_clips[i].get("dialogue_track")
+        out.append(dt)
+    return out
+
+
 def _build_dialogue_instructions(
     dialogue_mode: str,
     voice_items: Sequence[Mapping[str, Any]] = (),
@@ -1568,9 +1785,11 @@ def _build_dialogue_instructions(
     num_frames: int = CLIP_NUM_FRAMES,
     chain_from_previous: bool = False,
     continuation: Optional[Mapping[str, Any]] = None,
+    dialogue_track: Optional[Mapping[str, Any]] = None,
 ) -> str:
     """
-    Unified MiniMax-H3 Official Dialogue Instruction Builder (FS-031 §2 & §3.4) covering:
+    Unified MiniMax-H3 Official Dialogue Instruction Builder (FS-031 §2 & §3.4 + FS-043 §5):
+      - Branch 0 (Highest Precedence): Voice Studio Locked Audio-Guided Dialogue (`dialogue_track.mode == 'voice_studio_locked'`)
       - Branch 1: Attached `<Audio 1..M>` voice-bound speakers + optional voice-ref-free co-speakers
       - Branch 2: Voice-reference-free spoken dialogue (`0` `<Audio>` files, `dialogue_allowed`)
       - Branch 3: Non-verbal only (`non_verbal_only`, `0` `<Audio>` files)
@@ -1580,6 +1799,65 @@ def _build_dialogue_instructions(
         chain_from_previous=chain_from_previous,
         continuation=continuation,
     )
+    if is_dialogue_track_locked(dialogue_track):
+        assert dialogue_track is not None
+        dt_lines = [ln for ln in (dialogue_track.get("lines") or ()) if isinstance(ln, Mapping)]
+        line_overlaps = _compute_dialogue_line_overlaps(dt_lines)
+        clip_dur = float(dialogue_track.get("clip_duration_sec") or dur)
+        inst: List[str] = [
+            f"AUDIO-GUIDED DIALOGUE LOCK ACTIVE (Voice Studio Locked — 0 <Audio N> References, {c_frames}f / {clip_dur:.3f}s):",
+            "- ZERO `<Audio N>` references are attached: NEVER write `<Audio 1>`, `<Audio 2>`, or any `<Audio N>` token in ANY of the 6 sections (`subject_definitions`, `summary`, `retention_analysis`, `detailed_description`, `overall_soundscape`, `non_diegetic_music`).",
+            "- `summary:` MUST begin with `[reference generation]` (or `[video continuation + reference generation]` when chained) — NEVER `+ audio reference`, and NEVER emit `r34l1sm` (Realism LoRA is bypassed on dialogue-locked clips).",
+            "- Positive clean-frame wording ONLY (ComfyUI #18311 guard): NEVER write negative phrases such as 'no subtitles', 'without subtitles', 'no captions', or 'without captions' anywhere outside `<d>...</d>`; use positive phrasing such as 'clean unobstructed frame'.",
+            "- NEVER write speaker IDs `(S1)` or `(S1,S2)` inside `retention_analysis:`.",
+            "- Exact Chronological Dialogue Timeline (EVERY `<d>[Language] ...</d>` line MUST appear verbatim in `detailed_description` in exact chronological order, with ZERO paraphrasing, ZERO dropped lines, and ZERO extra `<d>` blocks):",
+        ]
+        if dt_lines:
+            start0 = float(dt_lines[0].get("start_offset_sec") or 0.0)
+            if start0 >= DIALOGUE_OPENING_SILENCE_CUE_THRESHOLD_SEC - 1e-6:
+                inst.append(
+                    f"  * Opening silence [t=0.00..{start0:.2f}s]: explicitly describe on-screen characters keeping their mouths closed before the first spoken line begins."
+                )
+            running_max_end = 0.0
+            had_on_screen = False
+            for i, ln in enumerate(dt_lines):
+                start_i = float(ln.get("start_offset_sec") or 0.0)
+                end_i = float(
+                    ln.get("end_offset_sec")
+                    if ln.get("end_offset_sec") is not None
+                    else (start_i + float(ln.get("duration_sec") or 0.0))
+                )
+                running_max_end = max(running_max_end, end_i)
+                spk_tag = str(ln.get("speaker_tag") or f"S{i + 1}")
+                lang = normalize_voice_language(ln.get("language"))
+                canon_text = canonicalize_dialogue_spoken_text(str(ln.get("spoken_text") or ""))
+                ov = line_overlaps.get(i)
+                ov_note = f" [OVERLAPPING DIALOGUE — annotate with compound speaker ID {ov['compound_speaker_tag']}]" if ov else ""
+                if str(ln.get("speaker_type") or "") == "character" and ln.get("subject_slot") is not None:
+                    had_on_screen = True
+                    subj = int(ln["subject_slot"])
+                    inst.append(
+                        f"  * Line {i + 1} [t={start_i:.2f}..{end_i:.2f}s] <Subject {subj}> ({spk_tag}){ov_note}: "
+                        f"attribute to `<Subject {subj}> ({spk_tag})` with concise facial/lip/acting direction and exact verbatim `<d>[{lang}] {canon_text}</d>`."
+                    )
+                else:
+                    inst.append(
+                        f"  * Line {i + 1} [t={start_i:.2f}..{end_i:.2f}s] The off-screen narrator ({spk_tag}){ov_note}: "
+                        f"use `The off-screen narrator ({spk_tag}) says in an off-screen voiceover: <d>[{lang}] {canon_text}</d> while on-screen characters' lips remain closed.`"
+                    )
+                if i + 1 < len(dt_lines):
+                    next_start = float(dt_lines[i + 1].get("start_offset_sec") or 0.0)
+                    gap = next_start - running_max_end
+                    if had_on_screen and gap >= DIALOGUE_GAP_LIP_CLOSURE_THRESHOLD_SEC - 1e-6:
+                        inst.append(
+                            f"  * Silent pause [t={running_max_end:.2f}..{next_start:.2f}s]: explicitly describe on-screen characters closing their lips naturally."
+                        )
+                        had_on_screen = False
+            inst.append(
+                f"  * Clip tail [t={running_max_end:.2f}..{max(clip_dur, running_max_end):.2f}s]: explicitly describe on-screen characters closing their lips naturally after finishing speech."
+            )
+        return "\n".join(inst)
+
     voices = [v for v in (voice_items or ()) if isinstance(v, Mapping)]
     norm_dm = str(dialogue_mode or "non_verbal_only").strip().lower()
 
@@ -1754,6 +2032,7 @@ def _build_episode_compiler_prompt(
     clip_voices_plan: Optional[Sequence[Sequence[Mapping[str, Any]]]] = None,
     clip_frame_targets: Optional[Sequence[int]] = None,
     clip_dialogue_modes: Optional[Sequence[str]] = None,
+    clip_dialogue_tracks: Optional[Sequence[Optional[Mapping[str, Any]]]] = None,
     fast_cuts: bool = False,
     include_system_prompt: bool = True,
 ) -> str:
@@ -1776,10 +2055,19 @@ def _build_episode_compiler_prompt(
     )
     eff_clip_dms: List[str] = []
     for idx in range(1, int(clip_count) + 1):
+        c_dt_i = (
+            clip_dialogue_tracks[idx - 1]
+            if (clip_dialogue_tracks and idx - 1 < len(clip_dialogue_tracks))
+            else None
+        )
         c_voices_i = (
-            list(clip_voices_plan[idx - 1])
-            if (clip_voices_plan and idx - 1 < len(clip_voices_plan) and clip_voices_plan[idx - 1])
-            else []
+            []
+            if is_dialogue_track_locked(c_dt_i)
+            else (
+                list(clip_voices_plan[idx - 1])
+                if (clip_voices_plan and idx - 1 < len(clip_voices_plan) and clip_voices_plan[idx - 1])
+                else []
+            )
         )
         sd_i = clip_seeds[idx - 1] if (clip_seeds and idx - 1 < len(clip_seeds)) else None
         explicit_dm_i = (
@@ -1789,19 +2077,25 @@ def _build_episode_compiler_prompt(
         )
         eff_clip_dms.append(
             resolve_effective_clip_dialogue_mode(
-                {"dialogue_mode": explicit_dm_i, "voice_references": c_voices_i},
+                {"dialogue_mode": explicit_dm_i, "voice_references": c_voices_i, "dialogue_track": c_dt_i},
                 episode_dialogue_mode=dialogue_mode,
             )
         )
 
     planned_voice_items: List[Mapping[str, Any]] = []
-    for cv in (clip_voices_plan or ()):
-        if cv:
+    for v_idx, cv in enumerate(clip_voices_plan or ()):
+        c_dt_v = (
+            clip_dialogue_tracks[v_idx]
+            if (clip_dialogue_tracks and v_idx < len(clip_dialogue_tracks))
+            else None
+        )
+        if cv and not is_dialogue_track_locked(c_dt_v):
             planned_voice_items.extend(cv)
-    if not planned_voice_items:
+    any_locked_track = any(is_dialogue_track_locked(dt) for dt in (clip_dialogue_tracks or ()))
+    if not planned_voice_items and not any_locked_track:
         planned_voice_items = [v for v in (voices or ()) if bool(v.get("selected", True))]
 
-    any_clip_dialogue = any(dm == "dialogue_allowed" for dm in eff_clip_dms) or bool(planned_voice_items)
+    any_clip_dialogue = any(dm == "dialogue_allowed" for dm in eff_clip_dms) or bool(planned_voice_items) or any_locked_track
     aesthetics_md = condition_aesthetics_markdown_for_style(raw_aesthetics_md, eff_visual_style)
     if any_clip_dialogue:
         aesthetics_md = condition_aesthetics_markdown_for_dialogue(aesthetics_md, "dialogue_allowed")
@@ -1839,10 +2133,19 @@ def _build_episode_compiler_prompt(
             if (clip_refs_plan and idx - 1 < len(clip_refs_plan) and clip_refs_plan[idx - 1])
             else []
         )
+        c_dt = (
+            clip_dialogue_tracks[idx - 1]
+            if (clip_dialogue_tracks and idx - 1 < len(clip_dialogue_tracks))
+            else None
+        )
         c_voices = (
-            list(clip_voices_plan[idx - 1])
-            if (clip_voices_plan and idx - 1 < len(clip_voices_plan) and clip_voices_plan[idx - 1])
-            else []
+            []
+            if is_dialogue_track_locked(c_dt)
+            else (
+                list(clip_voices_plan[idx - 1])
+                if (clip_voices_plan and idx - 1 < len(clip_voices_plan) and clip_voices_plan[idx - 1])
+                else []
+            )
         )
         scenario_text = _adapt_scenario_for_attached_refs(raw_scenario, c_refs, c_voices) if (c_refs or c_voices) else raw_scenario
 
@@ -1863,7 +2166,16 @@ def _build_episode_compiler_prompt(
         c_dm = eff_clip_dms[idx - 1]
         lines = [f"Clip {idx} ({target_f}f / {target_dur:.2f}s @ {CLIP_FPS}fps, {frame_w}x{frame_h} {eff_ar}):"]
         lines.append(f"- Scenario: {scenario_text}")
-        if c_dm == "dialogue_allowed":
+        if is_dialogue_track_locked(c_dt):
+            lines.append(
+                _build_dialogue_instructions(
+                    "dialogue_allowed",
+                    (),
+                    num_frames=target_f,
+                    dialogue_track=c_dt,
+                )
+            )
+        elif c_dm == "dialogue_allowed":
             if c_voices:
                 lines.append(
                     "- Spoken Dialogue: ALLOWED (bound voice reference(s) attached — follow Official MiniMax-H3 dialogue contract)."
@@ -1951,6 +2263,7 @@ def _build_reroll_compiler_prompt(
     target_chained_override: Optional[bool] = None,
     target_num_frames_override: Optional[int] = None,
     target_continuation_override: Optional[Mapping[str, Any]] = None,
+    dialogue_track: Optional[Mapping[str, Any]] = None,
     include_system_prompt: bool = True,
 ) -> str:
     cid = str(channel_manifest.get("channel_id") or draft.get("channel_id") or KNIGHTCORE_CHANNEL_ID)
@@ -1964,13 +2277,18 @@ def _build_reroll_compiler_prompt(
             break
 
     prev_refs = list((target_prev or {}).get("references") or [])
+    eff_dt = dialogue_track if dialogue_track is not None else ((target_prev or {}).get("dialogue_track") if isinstance(target_prev, Mapping) else None)
+    dt_locked = is_dialogue_track_locked(eff_dt)
     has_explicit_clip_voices_key = isinstance(target_prev, Mapping) and ("voice_references" in target_prev)
-    prev_voices = list((target_prev or {}).get("voice_references") or [])
-    if not prev_voices and not has_explicit_clip_voices_key and voices:
-        prev_voices = normalize_voice_references(
-            [v for v in voices if v.get("selected", True)],
-            visual_references=prev_refs,
-        )
+    if dt_locked:
+        prev_voices: List[Mapping[str, Any]] = []
+    else:
+        prev_voices = list((target_prev or {}).get("voice_references") or [])
+        if not prev_voices and not has_explicit_clip_voices_key and voices:
+            prev_voices = normalize_voice_references(
+                [v for v in voices if v.get("selected", True)],
+                visual_references=prev_refs,
+            )
 
     eff_clip_dialogue = resolve_effective_clip_dialogue_mode(
         {
@@ -1980,6 +2298,7 @@ def _build_reroll_compiler_prompt(
                 else ((target_prev or {}).get("dialogue_mode") if isinstance(target_prev, Mapping) else None)
             ),
             "voice_references": prev_voices,
+            "dialogue_track": eff_dt,
         },
         episode_dialogue_mode=dialogue_mode,
     )
@@ -2096,6 +2415,7 @@ def _build_reroll_compiler_prompt(
         num_frames=prev_frames,
         chain_from_previous=is_chained,
         continuation=target_cont,
+        dialogue_track=eff_dt,
     )
     continuity_block = ""
     if is_chained:
@@ -2685,6 +3005,7 @@ def _build_clip_ref2va_prompt(
     source_clip_refs: Optional[Sequence[Mapping[str, Any]]] = None,
     window_duration_sec: Optional[float] = None,
     overlap_frames: int = CONTINUATION_OVERLAP_FRAMES,
+    dialogue_track: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[str, str, str, int, List[Dict[str, Any]]]:
     """
     Step 4: Thin structural assembly of the canonical 6-section MiniMax-H3 `Ref2VA` prompt
@@ -2700,15 +3021,21 @@ def _build_clip_ref2va_prompt(
     raw_ret_analysis = rc.get("retention_analysis")
     raw_soundscape = str(rc.get("overall_soundscape") or rc.get("sfx_notes") or "").strip()
     raw_music = str(rc.get("non_diegetic_music") or "N/A").strip() or "N/A"
+    dialogue_locked = is_dialogue_track_locked(dialogue_track)
     wf = str((render_profile or {}).get("workflow_mode") or "").strip().lower()
     use_realism = (
         False
-        if wf in ("draft_turbo_8step", "draft_turbo_4step", "final_base_zero_lora")
+        if (dialogue_locked or wf in ("draft_turbo_8step", "draft_turbo_4step", "final_base_zero_lora"))
         else bool((render_profile or {}).get("use_realism_lora", True))
     )
     validated_dm = validate_dialogue_mode(dialogue_mode, field_label="clip dialogue_mode") or "non_verbal_only"
-    norm_voices = normalize_voice_references(voice_refs, visual_references=refs) if voice_refs else []
-    eff_dialogue_mode = "dialogue_allowed" if norm_voices else validated_dm
+    if dialogue_locked:
+        norm_voices: List[Dict[str, Any]] = []
+        eff_dialogue_mode = "dialogue_allowed"
+        prune_unused_voices = False
+    else:
+        norm_voices = normalize_voice_references(voice_refs, visual_references=refs) if voice_refs else []
+        eff_dialogue_mode = "dialogue_allowed" if norm_voices else validated_dm
 
     # Verbatim silent fail-fast gate: NEVER silently delete user-authored Verbatim `<d>...</d>` dialogue!
     if verbatim and eff_dialogue_mode == "non_verbal_only" and not norm_voices:
@@ -2747,6 +3074,14 @@ def _build_clip_ref2va_prompt(
             for k in ("summary", "detailed_description", "overall_soundscape"):
                 sec[k] = _strip_dialogue_tags(sec[k])
         sec["overall_soundscape"] = strip_canned_soundscape_suffix(sec["overall_soundscape"]) or sec["overall_soundscape"]
+        if dialogue_locked and isinstance(dialogue_track, Mapping):
+            if verbatim and not _DIALOGUE_TAG_ANY_RE.search(sec["detailed_description"]):
+                locked_prose = build_locked_dialogue_prose_lines(dialogue_track)
+                if locked_prose:
+                    sec["detailed_description"] = (sec["detailed_description"].rstrip() + " " + locked_prose).strip()
+            for k in list(sec.keys()):
+                sec[k] = _sanitize_negative_subtitle_phrasing(sec[k])
+            raw_style_opening = _sanitize_negative_subtitle_phrasing(raw_style_opening)
 
         assembled = format_ref2va_prompt(
             detailed_description=sec["detailed_description"],
@@ -2764,6 +3099,7 @@ def _build_clip_ref2va_prompt(
             chain_from_previous=chain_from_previous,
             visible_duration_sec=visible_duration_sec,
             auto_anchor_missing_subjects=bool(verbatim),
+            dialogue_track=dialogue_track,
         )
         validated_sec = validate_ref2va_prompt(
             assembled,
@@ -2777,6 +3113,7 @@ def _build_clip_ref2va_prompt(
             visible_duration_sec=visible_duration_sec,
             window_duration_sec=window_duration_sec,
             overlap_frames=overlap_frames,
+            dialogue_track=dialogue_track,
         )
         if eff_dialogue_mode == "non_verbal_only" and not norm_voices:
             spoken = ""
@@ -2879,6 +3216,18 @@ def _build_clip_ref2va_prompt(
     else:
         soundscape_text = raw_soundscape
 
+    if dialogue_locked and isinstance(dialogue_track, Mapping):
+        if verbatim and not _DIALOGUE_TAG_ANY_RE.search(desc_text):
+            locked_prose = build_locked_dialogue_prose_lines(dialogue_track)
+            if locked_prose:
+                desc_text = (desc_text.rstrip() + " " + locked_prose).strip()
+        desc_text = _sanitize_negative_subtitle_phrasing(desc_text)
+        summary_text = _sanitize_negative_subtitle_phrasing(summary_text)
+        style_opening_text = _sanitize_negative_subtitle_phrasing(style_opening_text)
+        soundscape_text = _sanitize_negative_subtitle_phrasing(soundscape_text)
+        remapped_subj_defs = _sanitize_section_negative_subtitle(remapped_subj_defs)
+        remapped_ret_analysis = _sanitize_section_negative_subtitle(remapped_ret_analysis)
+
     assembled = format_ref2va_prompt(
         detailed_description=desc_text,
         overall_soundscape=soundscape_text,
@@ -2895,6 +3244,7 @@ def _build_clip_ref2va_prompt(
         chain_from_previous=chain_from_previous,
         visible_duration_sec=visible_duration_sec,
         auto_anchor_missing_subjects=bool(verbatim),
+        dialogue_track=dialogue_track,
     )
     validated_sec = validate_ref2va_prompt(
         assembled,
@@ -2908,6 +3258,7 @@ def _build_clip_ref2va_prompt(
         visible_duration_sec=visible_duration_sec,
         window_duration_sec=window_duration_sec,
         overlap_frames=overlap_frames,
+        dialogue_track=dialogue_track,
     )
     if eff_dialogue_mode == "non_verbal_only" and not active_voices:
         spoken = ""
@@ -2950,6 +3301,7 @@ def _validate_and_hydrate_compiled_clips(
     clip_refs_plan: Optional[Sequence[Sequence[Mapping[str, Any]]]] = None,
     clip_voices_plan: Optional[Sequence[Sequence[Mapping[str, Any]]]] = None,
     clip_dialogue_modes: Optional[Sequence[Optional[str]]] = None,
+    clip_dialogue_tracks: Optional[Sequence[Optional[Mapping[str, Any]]]] = None,
     creator: Optional[str] = None,
     title: Optional[str] = None,
     description: Optional[str] = None,
@@ -3119,6 +3471,27 @@ def _validate_and_hydrate_compiled_clips(
                 clip_index=idx,
             )
 
+        raw_clip_dt = (
+            clip_dialogue_tracks[idx - 1]
+            if (clip_dialogue_tracks and idx - 1 < len(clip_dialogue_tracks) and clip_dialogue_tracks[idx - 1] is not None)
+            else rc.get("dialogue_track")
+        )
+        norm_clip_dt = validate_dialogue_track(
+            raw_clip_dt,
+            visual_references=refs,
+            num_frames=c_frames,
+            chain_from_previous=c_chained,
+            continuation=c_continuation,
+            channel_id=channel_id,
+            episode_id=episode_id,
+            clip_index=idx,
+            require_assembled=False,
+        )
+        clip_dt_locked = is_dialogue_track_locked(norm_clip_dt)
+        if clip_dt_locked:
+            planned_clip_voices = []
+            prune_flag = False
+
         clip_layout = compute_visual_slot_layout(refs)
         clip_style_slots = list(clip_layout["style_subject_slots"])
         eff_clip_style = resolve_visual_style(
@@ -3145,6 +3518,7 @@ def _validate_and_hydrate_compiled_clips(
             {
                 "dialogue_mode": explicit_rc_dm if explicit_rc_dm is not None else planned_dm,
                 "voice_references": planned_clip_voices,
+                "dialogue_track": norm_clip_dt,
             },
             episode_dialogue_mode=dialogue_mode,
         )
@@ -3188,8 +3562,9 @@ def _validate_and_hydrate_compiled_clips(
             source_clip_refs=(planned_refs if (planned_refs and not use_clip_local) else None),
             window_duration_sec=c_window_dur,
             overlap_frames=c_ov_frames,
+            dialogue_track=norm_clip_dt,
         )
-        eff_clip_dm = "dialogue_allowed" if active_voice_refs else clip_dm
+        eff_clip_dm = "dialogue_allowed" if (active_voice_refs or clip_dt_locked) else clip_dm
         if active_voice_refs:
             any_voices_used = True
             for v in active_voice_refs:
@@ -3231,6 +3606,8 @@ def _validate_and_hydrate_compiled_clips(
             clip_entry["camera_style_id"] = str(c_cam_style.get("id") or "")
             clip_entry["camera_style_label"] = str(c_cam_style.get("label") or "")
         clip_entry["style_signature"] = str(eff_clip_style.get("signature") or "")
+        if norm_clip_dt is not None:
+            clip_entry["dialogue_track"] = norm_clip_dt
         hydrated_clips.append(clip_entry)
 
     manifest_items = list(used_items_by_key.values()) if used_items_by_key else []
@@ -3484,28 +3861,36 @@ def compile_verbatim_episode(
         )
         verbatim_style_opening = build_default_style_opening(eff_visual_style, style_ref_slots=style_slots_preview)
 
+        verb_dt_list = _extract_request_clip_dialogue_tracks(request, clip_count)
         prepared_clips = []
         for idx in range(1, clip_count + 1):
             role = f"Clip {idx}"
+            c_dt = verb_dt_list[idx - 1] if idx - 1 < len(verb_dt_list) else None
+            c_dt_locked = is_dialogue_track_locked(c_dt)
+            c_voice_suffix = "" if c_dt_locked else voice_desc_suffix
+            c_voice_refs = [] if c_dt_locked else copy.deepcopy(norm_clip_voices)
             base_desc = (
                 f"[Shot 1] Verbatim Clip {idx}: {subjs_tag}{item_suffix}{set_suffix}, "
-                f"{premise or default_verbatim_action}.{voice_desc_suffix}"
+                f"{premise or default_verbatim_action}.{c_voice_suffix}"
             )
-            prepared_clips.append(
-                {
-                    "clip_index": idx,
-                    "beat_role": role,
-                    "style_opening": verbatim_style_opening,
-                    "detailed_description": base_desc,
-                    "overall_soundscape": "Natural ambient room tone and physical impact sounds matching the visible action.",
-                    "spoken_dialogue": "",
-                    "subject_labels": [s["label"] for s in subjects],
-                    "item_ids": [it["item_id"] for it in bound_items],
-                    "set_ids": [st["set_id"] for st in sets],
-                    "voice_references": copy.deepcopy(norm_clip_voices),
-                    "craft_lookup_terms": [],
-                }
-            )
+            clip_prep: Dict[str, Any] = {
+                "clip_index": idx,
+                "beat_role": role,
+                "style_opening": verbatim_style_opening,
+                "detailed_description": base_desc,
+                "overall_soundscape": "Natural ambient room tone and physical impact sounds matching the visible action.",
+                "spoken_dialogue": "",
+                "subject_labels": [s["label"] for s in subjects],
+                "item_ids": [it["item_id"] for it in bound_items],
+                "set_ids": [st["set_id"] for st in sets],
+                "voice_references": c_voice_refs,
+                "craft_lookup_terms": [],
+            }
+            if c_dt is not None:
+                clip_prep["dialogue_track"] = c_dt
+                if isinstance(c_dt, Mapping) and isinstance(c_dt.get("target_frame_count"), int) and not isinstance(c_dt.get("target_frame_count"), bool):
+                    clip_prep["num_frames"] = int(c_dt["target_frame_count"])
+            prepared_clips.append(clip_prep)
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     req_default_frames = (
@@ -3521,6 +3906,7 @@ def compile_verbatim_episode(
             validate_dialogue_mode(dm_i, field_label=f"clip_dialogue_modes[{i}]", allow_none=True)
             for i, dm_i in enumerate(raw_verb_dms)
         ]
+    verb_clip_dts = _extract_request_clip_dialogue_tracks(request, clip_count)
     return _validate_and_hydrate_compiled_clips(
         {"clips": prepared_clips},
         subjects=subjects,
@@ -3546,6 +3932,7 @@ def compile_verbatim_episode(
         visual_style=eff_visual_style,
         ref_image_size=request.get("ref_image_size"),
         clip_dialogue_modes=verb_clip_dms,
+        clip_dialogue_tracks=verb_clip_dts,
         creator=request.get("creator"),
         title=request.get("title"),
         description=request.get("description"),
@@ -3792,6 +4179,38 @@ def compile_episode_prompts(
         voices=voices,
         clip_refs_plan=clip_refs_plan,
     )
+    raw_clip_dialogue_tracks = _extract_request_clip_dialogue_tracks(request, clip_count)
+    clip_frame_targets: List[int] = []
+    for i in range(1, clip_count + 1):
+        c_dt_raw = raw_clip_dialogue_tracks[i - 1]
+        if is_dialogue_track_locked(c_dt_raw) and isinstance(c_dt_raw, Mapping):
+            raw_tf = c_dt_raw.get("target_frame_count")
+            if isinstance(raw_tf, int) and not isinstance(raw_tf, bool):
+                clip_frame_targets.append(int(raw_tf))
+            else:
+                clip_frame_targets.append(CLIP_NUM_FRAMES)
+        else:
+            clip_frame_targets.append(
+                FAST_MONTAGE_NUM_FRAMES[(i - 1) % len(FAST_MONTAGE_NUM_FRAMES)] if fast_cuts else CLIP_NUM_FRAMES
+            )
+
+    norm_clip_dialogue_tracks: List[Optional[Dict[str, Any]]] = []
+    for idx in range(1, clip_count + 1):
+        norm_dt_i = validate_dialogue_track(
+            raw_clip_dialogue_tracks[idx - 1],
+            visual_references=clip_refs_plan[idx - 1],
+            num_frames=clip_frame_targets[idx - 1],
+            chain_from_previous=False,
+            continuation=None,
+            channel_id=cid,
+            episode_id=request.get("episode_id"),
+            clip_index=idx,
+            require_assembled=False,
+        )
+        norm_clip_dialogue_tracks.append(norm_dt_i)
+        if is_dialogue_track_locked(norm_dt_i):
+            clip_voices_plan[idx - 1] = []
+
     raw_clip_dms = request.get("clip_dialogue_modes")
     clip_dialogue_modes: List[str] = []
     for idx in range(1, clip_count + 1):
@@ -3810,15 +4229,14 @@ def compile_episode_prompts(
             )
         clip_dialogue_modes.append(
             resolve_effective_clip_dialogue_mode(
-                {"dialogue_mode": explicit_dm, "voice_references": clip_voices_plan[idx - 1]},
+                {
+                    "dialogue_mode": explicit_dm,
+                    "voice_references": clip_voices_plan[idx - 1],
+                    "dialogue_track": norm_clip_dialogue_tracks[idx - 1],
+                },
                 episode_dialogue_mode=dialogue_mode,
             )
         )
-
-    clip_frame_targets = [
-        FAST_MONTAGE_NUM_FRAMES[(i - 1) % len(FAST_MONTAGE_NUM_FRAMES)] if fast_cuts else CLIP_NUM_FRAMES
-        for i in range(1, clip_count + 1)
-    ]
 
     req_aspect = request.get("aspect_ratio") or eff_manifest.get("aspect_ratio") or DEFAULT_ASPECT_RATIO
     prompt_text = _build_episode_compiler_prompt(
@@ -3839,6 +4257,7 @@ def compile_episode_prompts(
         clip_voices_plan=clip_voices_plan,
         clip_frame_targets=clip_frame_targets,
         clip_dialogue_modes=clip_dialogue_modes,
+        clip_dialogue_tracks=norm_clip_dialogue_tracks,
         fast_cuts=fast_cuts,
         include_system_prompt=(backend == "agy-local"),
     )
@@ -3918,6 +4337,7 @@ def compile_episode_prompts(
         clip_refs_plan=clip_refs_plan,
         clip_voices_plan=clip_voices_plan,
         clip_dialogue_modes=clip_dialogue_modes,
+        clip_dialogue_tracks=norm_clip_dialogue_tracks,
         creator=request.get("creator"),
         title=request.get("title"),
         description=request.get("description"),
@@ -3952,29 +4372,39 @@ def reroll_single_clip(
     except (TypeError, ValueError) as exc:
         raise FilmsValidationError("CLIP_LIMIT_EXCEEDED", "clip_index must be an integer within 1..N.") from exc
 
-    # When re-rolling via LLM after operator toggled a talking clip OFF on the Draft Card,
-    # allow pre-reroll validation of the outgoing clip's old prompt while strictly validating all sibling clips.
+    # When re-rolling after operator toggled a talking clip OFF OR edited `dialogue_track` on the
+    # target clip relative to its stale outgoing prompt, relax ONLY the outgoing target clip during
+    # pre-reroll validation while strictly validating all sibling clips.
     raw_level2 = bool(request.get("level2_enabled", ((raw_draft.get("compiler_telemetry") or {}).get("level2_enabled", True) if isinstance(raw_draft.get("compiler_telemetry"), Mapping) else True)))
     raw_backend = str(request.get("backend") or ((raw_draft.get("compiler_telemetry") or {}).get("backend") if isinstance(raw_draft.get("compiler_telemetry"), Mapping) else None) or "agy-local").strip().lower()
     draft_for_validation: Any = raw_draft
     raw_target_explicit_dm: Optional[str] = None
+    raw_target_prev_dt: Optional[Mapping[str, Any]] = None
     if isinstance(raw_draft.get("clips"), list) and 1 <= target_idx <= len(raw_draft["clips"]):
         raw_target_clip = raw_draft["clips"][target_idx - 1]
-        if isinstance(raw_target_clip, Mapping) and "dialogue_mode" in raw_target_clip:
-            raw_target_explicit_dm = validate_dialogue_mode(
-                raw_target_clip["dialogue_mode"],
-                field_label=f"Clip {target_idx} dialogue_mode",
-                allow_none=True,
-            )
-            if (
+        if isinstance(raw_target_clip, Mapping):
+            if isinstance(raw_target_clip.get("dialogue_track"), Mapping):
+                raw_target_prev_dt = copy.deepcopy(dict(raw_target_clip["dialogue_track"]))
+            if "dialogue_mode" in raw_target_clip:
+                raw_target_explicit_dm = validate_dialogue_mode(
+                    raw_target_clip["dialogue_mode"],
+                    field_label=f"Clip {target_idx} dialogue_mode",
+                    allow_none=True,
+                )
+            need_relax_dm = (
                 raw_level2
                 and raw_backend != "verbatim"
                 and raw_target_explicit_dm == "non_verbal_only"
                 and not raw_target_clip.get("voice_references")
                 and _DIALOGUE_TAG_ANY_RE.search(str(raw_target_clip.get("prompt") or ""))
-            ):
+            )
+            need_relax_dt = is_dialogue_track_locked(raw_target_prev_dt)
+            if need_relax_dm or need_relax_dt:
                 draft_for_validation = copy.deepcopy(dict(raw_draft))
-                draft_for_validation["clips"][target_idx - 1]["dialogue_mode"] = "dialogue_allowed"
+                if need_relax_dm or (need_relax_dt and _DIALOGUE_TAG_ANY_RE.search(str(raw_target_clip.get("prompt") or ""))):
+                    draft_for_validation["clips"][target_idx - 1]["dialogue_mode"] = "dialogue_allowed"
+                if need_relax_dt:
+                    draft_for_validation["clips"][target_idx - 1].pop("dialogue_track", None)
 
     validated_draft = validate_episode_manifest(draft_for_validation, strict_profile=True)
     clip_count = int(validated_draft["clip_count"])
@@ -4012,8 +4442,16 @@ def reroll_single_clip(
 
     updated_draft = copy.deepcopy(validated_draft)
     existing_clip = updated_draft["clips"][target_idx - 1]
-    existing_clip_voices = list(existing_clip.get("voice_references") or [])
-    if existing_clip_voices:
+    if raw_target_prev_dt is not None and "dialogue_track" not in existing_clip:
+        existing_clip["dialogue_track"] = copy.deepcopy(dict(raw_target_prev_dt))
+    target_raw_dt: Optional[Mapping[str, Any]] = (
+        request.get("dialogue_track")
+        if "dialogue_track" in request
+        else existing_clip.get("dialogue_track")
+    )
+    target_dt_locked = is_dialogue_track_locked(target_raw_dt)
+    existing_clip_voices = [] if target_dt_locked else list(existing_clip.get("voice_references") or [])
+    if target_dt_locked or existing_clip_voices:
         eff_clip_dialogue = "dialogue_allowed"
     elif req_clip_dm is not None:
         eff_clip_dialogue = req_clip_dm
@@ -4082,6 +4520,41 @@ def reroll_single_clip(
 
     raw_req_cont = request.get("continuation") if "continuation" in request else None
 
+    def _finalize_reroll_dialogue_track(
+        raw_dt_in: Optional[Mapping[str, Any]],
+        *,
+        clip_refs_in: Sequence[Mapping[str, Any]],
+        clip_frames_in: int,
+        clip_chained_in: bool,
+        clip_cont_in: Optional[Mapping[str, Any]],
+    ) -> Optional[Dict[str, Any]]:
+        norm_dt = validate_dialogue_track(
+            raw_dt_in,
+            visual_references=clip_refs_in,
+            num_frames=clip_frames_in,
+            chain_from_previous=clip_chained_in,
+            continuation=clip_cont_in,
+            channel_id=cid,
+            episode_id=validated_draft.get("episode_id"),
+            clip_index=target_idx,
+            require_assembled=False,
+        )
+        if norm_dt is not None and is_dialogue_track_locked(norm_dt):
+            prev_hash = str((raw_target_prev_dt or {}).get("dialogue_track_hash") or "").strip()
+            prev_frames_dt = (raw_target_prev_dt or {}).get("target_frame_count")
+            same_hash = (
+                is_dialogue_track_locked(raw_target_prev_dt)
+                and bool(prev_hash)
+                and prev_hash == norm_dt["dialogue_track_hash"]
+                and prev_frames_dt == norm_dt["target_frame_count"]
+            )
+            if not same_hash:
+                norm_dt["assembled_master_48k_gcs_path"] = None
+                norm_dt["assembled_guide_32k_gcs_path"] = None
+                norm_dt["assembled_guide_sample_count"] = None
+                norm_dt["assembled_master_sample_count"] = None
+        return norm_dt
+
     if not level2_enabled:
         if req_seed is not None:
             new_seed = req_seed
@@ -4144,6 +4617,13 @@ def reroll_single_clip(
             continuation=c_cont,
             clip_index=target_idx,
         )
+        norm_target_dt = _finalize_reroll_dialogue_track(
+            target_raw_dt,
+            clip_refs_in=new_clip["references"],
+            clip_frames_in=c_frames,
+            clip_chained_in=target_chained,
+            clip_cont_in=c_cont,
+        )
         hydrated_prompt, soundscape_out, new_spoken, words, active_voices = _build_clip_ref2va_prompt(
             {
                 "prompt": raw_new_prompt,
@@ -4151,7 +4631,7 @@ def reroll_single_clip(
                 "spoken_dialogue": request.get("spoken_dialogue") or existing_clip.get("spoken_dialogue") or "",
             },
             refs=new_clip["references"],
-            voice_refs=existing_clip_voices,
+            voice_refs=[] if is_dialogue_track_locked(norm_target_dt) else existing_clip_voices,
             subjects=subjects,
             items=items,
             sets=sets,
@@ -4167,9 +4647,10 @@ def reroll_single_clip(
             clip_local_slots=True,
             window_duration_sec=c_window_dur,
             overlap_frames=c_ov_frames,
+            dialogue_track=norm_target_dt,
         )
         new_clip["prompt"] = hydrated_prompt
-        new_clip["dialogue_mode"] = "dialogue_allowed" if active_voices else eff_clip_dialogue
+        new_clip["dialogue_mode"] = "dialogue_allowed" if (active_voices or is_dialogue_track_locked(norm_target_dt)) else eff_clip_dialogue
         new_clip["sfx_notes"] = soundscape_out
         new_clip["spoken_dialogue"] = new_spoken
         new_clip["spoken_word_count"] = words
@@ -4180,6 +4661,10 @@ def reroll_single_clip(
         new_clip["continuation"] = c_cont
         new_clip["seed"] = new_seed
         new_clip["style_signature"] = str(eff_visual_style.get("signature") or "")
+        if norm_target_dt is not None:
+            new_clip["dialogue_track"] = norm_target_dt
+        else:
+            new_clip.pop("dialogue_track", None)
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         used_backend = "verbatim"
         new_terms: List[str] = []
@@ -4269,6 +4754,15 @@ def reroll_single_clip(
             else CONTINUATION_OVERLAP_FRAMES
         )
 
+        # Pre-LLM fail-fast gate for target clip's dialogue_track
+        pre_norm_target_dt = _finalize_reroll_dialogue_track(
+            target_raw_dt,
+            clip_refs_in=existing_clip.get("references") or (),
+            clip_frames_in=preview_frames,
+            clip_chained_in=target_chained,
+            clip_cont_in=preview_cont,
+        )
+
         reroll_prompt = _build_reroll_compiler_prompt(
             channel_manifest=eff_manifest,
             draft=validated_draft,
@@ -4279,9 +4773,13 @@ def reroll_single_clip(
             items=items,
             styles=styles,
             voices=(
-                _normalize_voice_inputs(request.get("voices") or [])
-                if request.get("voices")
-                else existing_clip_voices
+                []
+                if is_dialogue_track_locked(pre_norm_target_dt)
+                else (
+                    _normalize_voice_inputs(request.get("voices") or [])
+                    if request.get("voices")
+                    else existing_clip_voices
+                )
             ),
             render_profile=render_profile,
             visual_style=eff_visual_style,
@@ -4293,6 +4791,7 @@ def reroll_single_clip(
             target_chained_override=target_chained,
             target_num_frames_override=preview_frames,
             target_continuation_override=preview_cont,
+            dialogue_track=pre_norm_target_dt,
             include_system_prompt=(backend == "agy-local"),
         )
         if backend == "agy-local":
@@ -4423,10 +4922,21 @@ def reroll_single_clip(
             continuation=c_cont,
             clip_index=target_idx,
         )
+        norm_target_dt = _finalize_reroll_dialogue_track(
+            target_raw_dt,
+            clip_refs_in=refs,
+            clip_frames_in=c_frames,
+            clip_chained_in=target_chained,
+            clip_cont_in=c_cont,
+        )
         planned_reroll_voices = (
-            list(rc.get("voice_references") or [])
-            if isinstance(rc.get("voice_references"), list)
-            else copy.deepcopy(existing_clip_voices)
+            []
+            if is_dialogue_track_locked(norm_target_dt)
+            else (
+                list(rc.get("voice_references") or [])
+                if isinstance(rc.get("voice_references"), list)
+                else copy.deepcopy(existing_clip_voices)
+            )
         )
         hydrated_prompt, soundscape_out, spoken, words, active_voices = _build_clip_ref2va_prompt(
             rc,
@@ -4440,13 +4950,14 @@ def reroll_single_clip(
             dialogue_mode=eff_clip_dialogue,
             music_mode=music_mode,
             visual_style=eff_visual_style,
-            prune_unused_voices=(not bool(existing_clip_voices)),
+            prune_unused_voices=(False if is_dialogue_track_locked(norm_target_dt) else (not bool(existing_clip_voices))),
             verbatim=False,
             chain_from_previous=target_chained,
             visible_duration_sec=c_dur,
             clip_local_slots=True,
             window_duration_sec=c_window_dur,
             overlap_frames=c_ov_frames,
+            dialogue_track=norm_target_dt,
         )
 
         if req_seed is not None:
@@ -4477,13 +4988,15 @@ def reroll_single_clip(
             "continuation": c_cont,
             "seed": new_seed,
             "prompt": hydrated_prompt,
-            "dialogue_mode": "dialogue_allowed" if active_voices else eff_clip_dialogue,
+            "dialogue_mode": "dialogue_allowed" if (active_voices or is_dialogue_track_locked(norm_target_dt)) else eff_clip_dialogue,
             "spoken_dialogue": spoken,
             "spoken_word_count": words,
             "references": refs,
             "voice_references": active_voices,
             "style_signature": str(eff_visual_style.get("signature") or ""),
         }
+        if norm_target_dt is not None:
+            new_clip["dialogue_track"] = norm_target_dt
         if isinstance(reroll_cam_style, Mapping):
             if reroll_cam_style.get("id"):
                 new_clip["camera_style_id"] = str(reroll_cam_style["id"])
@@ -4565,6 +5078,8 @@ def reindex_custom_clips(clips: Sequence[Mapping[str, Any]]) -> List[Dict[str, A
         if not isinstance(raw_clip, Mapping):
             continue
         clip_copy = copy.deepcopy(dict(raw_clip))
+        old_clip_idx = clip_copy.get("clip_index")
+        was_chained = bool(clip_copy.get("chain_from_previous", False))
         clip_copy["clip_index"] = new_idx
         if not str(clip_copy.get("beat_role") or "").strip() or re.fullmatch(r"clip_\d+", str(clip_copy.get("beat_role") or "").strip()):
             clip_copy["beat_role"] = f"clip_{new_idx}"
@@ -4597,6 +5112,32 @@ def reindex_custom_clips(clips: Sequence[Mapping[str, Any]]) -> List[Dict[str, A
             clip_copy["duration_sec"] = clip_duration_for_frames(cont["extension_frames"])
             if cur_chain_root_seed is not None:
                 clip_copy["seed"] = cur_chain_root_seed
+
+        dt = clip_copy.get("dialogue_track")
+        if is_dialogue_track_locked(dt) and isinstance(dt, dict):
+            unchained_at_pos1 = bool(new_idx == 1 and was_chained)
+            idx_changed = False
+            if old_clip_idx is not None and not isinstance(old_clip_idx, bool):
+                try:
+                    idx_changed = int(old_clip_idx) != new_idx
+                except (TypeError, ValueError):
+                    idx_changed = True
+            if unchained_at_pos1:
+                new_spec = resolve_dialogue_timeline_spec(c_frames, chain_from_previous=False)
+                dt["target_frame_count"] = new_spec["target_frame_count"]
+                dt["target_audio_tokens"] = new_spec["target_audio_tokens"]
+                dt["clip_duration_sec"] = new_spec["clip_duration_sec"]
+                dt["dialogue_track_hash"] = compute_dialogue_track_hash(
+                    target_frame_count=dt["target_frame_count"],
+                    target_audio_tokens=dt["target_audio_tokens"],
+                    audio_policy=str(dt.get("audio_policy") or "studio_dialogue_only"),
+                    lines=dt.get("lines") or (),
+                )
+            if unchained_at_pos1 or idx_changed:
+                dt["assembled_master_48k_gcs_path"] = None
+                dt["assembled_guide_32k_gcs_path"] = None
+                dt["assembled_guide_sample_count"] = None
+                dt["assembled_master_sample_count"] = None
         out.append(clip_copy)
     return out
 
@@ -4761,6 +5302,7 @@ def compile_single_custom_clip(
     steps: Optional[int] = None,
     ref_image_size: Optional[str] = None,
     dialogue_mode: str = "non_verbal_only",
+    dialogue_track: Optional[Mapping[str, Any]] = None,
     music_mode: str = "external_bed_only",
     aesthetic_vibe: Optional[str] = None,
     clip_index: int = 1,
@@ -4828,7 +5370,8 @@ def compile_single_custom_clip(
     )
 
     # 2. Hard MiniMax-H3 Reference Caps Gate (HTTP 400 on overflow/missing)
-    validate_clip_reference_caps(visual_references, voice_references)
+    req_dialogue_locked = is_dialogue_track_locked(dialogue_track)
+    validate_clip_reference_caps(visual_references, () if req_dialogue_locked else voice_references)
 
     situation_text = str(situation or "").strip()
     raw_prompt_text = str(raw_prompt or "").strip()
@@ -4858,10 +5401,21 @@ def compile_single_custom_clip(
         clip_index=c_idx,
     )
     layout = compute_visual_slot_layout(bound_refs)
+    norm_dialogue_track = validate_dialogue_track(
+        dialogue_track,
+        visual_references=bound_refs,
+        num_frames=c_frames,
+        chain_from_previous=is_chained,
+        continuation=c_continuation,
+        channel_id=cid,
+        clip_index=c_idx,
+        require_assembled=False,
+    )
+    clip_dialogue_locked = is_dialogue_track_locked(norm_dialogue_track)
     bound_voices = (
-        normalize_voice_references(voice_references, visual_references=bound_refs)
-        if voice_references
-        else []
+        []
+        if clip_dialogue_locked
+        else (normalize_voice_references(voice_references, visual_references=bound_refs) if voice_references else [])
     )
     style_subject_slots = list(layout["style_subject_slots"])
 
@@ -4898,7 +5452,7 @@ def compile_single_custom_clip(
     eff_ar = str(ar_info["aspect_ratio"])
 
     validated_dialogue = validate_dialogue_mode(dialogue_mode, field_label="dialogue_mode") or "non_verbal_only"
-    eff_dialogue = "dialogue_allowed" if bound_voices else validated_dialogue
+    eff_dialogue = "dialogue_allowed" if (bound_voices or clip_dialogue_locked) else validated_dialogue
 
     eff_music = str(music_mode or "external_bed_only").strip().lower()
     if eff_music not in VALID_MUSIC_MODES:
@@ -5024,6 +5578,7 @@ def compile_single_custom_clip(
             clip_local_slots=True,
             window_duration_sec=c_window_dur,
             overlap_frames=c_ov_frames,
+            dialogue_track=norm_dialogue_track,
         )
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         clip_dict: Dict[str, Any] = {
@@ -5039,7 +5594,7 @@ def compile_single_custom_clip(
             "continuation": c_continuation,
             "seed": c_seed,
             "prompt": hydrated_prompt,
-            "dialogue_mode": "dialogue_allowed" if active_voices else eff_dialogue,
+            "dialogue_mode": "dialogue_allowed" if (active_voices or clip_dialogue_locked) else eff_dialogue,
             "situation": situation_text or raw_prompt_text,
             "spoken_dialogue": spoken,
             "spoken_word_count": words,
@@ -5047,6 +5602,8 @@ def compile_single_custom_clip(
             "voice_references": active_voices,
             "style_signature": str(eff_visual_style.get("signature") or ""),
         }
+        if norm_dialogue_track is not None:
+            clip_dict["dialogue_track"] = norm_dialogue_track
         if selected_cam:
             clip_dict["camera_style_id"] = str(selected_cam.get("id") or "")
             clip_dict["camera_style_label"] = str(selected_cam.get("label") or "")
@@ -5105,6 +5662,7 @@ def compile_single_custom_clip(
         num_frames=c_frames,
         chain_from_previous=is_chained,
         continuation=c_continuation,
+        dialogue_track=norm_dialogue_track,
     )
     raw_cam_text = (
         str(selected_cam.get("text") or selected_cam.get("label") or "").strip()
@@ -5247,6 +5805,7 @@ def compile_single_custom_clip(
         clip_local_slots=True,
         window_duration_sec=c_window_dur,
         overlap_frames=c_ov_frames,
+        dialogue_track=norm_dialogue_track,
     )
 
     clip_dict = {
@@ -5262,7 +5821,7 @@ def compile_single_custom_clip(
         "continuation": c_continuation,
         "seed": c_seed,
         "prompt": hydrated_prompt,
-        "dialogue_mode": "dialogue_allowed" if active_voices else eff_dialogue,
+        "dialogue_mode": "dialogue_allowed" if (active_voices or clip_dialogue_locked) else eff_dialogue,
         "situation": situation_text or raw_prompt_text,
         "spoken_dialogue": spoken,
         "spoken_word_count": words,
@@ -5270,6 +5829,8 @@ def compile_single_custom_clip(
         "voice_references": active_voices,
         "style_signature": str(eff_visual_style.get("signature") or ""),
     }
+    if norm_dialogue_track is not None:
+        clip_dict["dialogue_track"] = norm_dialogue_track
     if selected_cam:
         clip_dict["camera_style_id"] = str(selected_cam.get("id") or "")
         clip_dict["camera_style_label"] = str(selected_cam.get("label") or "")
