@@ -7703,6 +7703,8 @@ class PlatoSession:
                     films_action = "swap"
                 elif low_t == "image":
                     films_action = "image"
+                elif low_t == "voice":
+                    films_action = "voice"
                 elif low_t == "--channel" and tok_i + 1 < len(sub_tokens):
                     requested_channel = sub_tokens[tok_i + 1].strip()
                     tok_i += 1
@@ -7805,6 +7807,8 @@ class PlatoSession:
                 target_workspace = "channels"
             elif films_action == "image":
                 target_workspace = "image"
+            elif films_action == "voice":
+                target_workspace = "voice"
 
             try:
                 st = ensure_films_server(
@@ -7918,7 +7922,7 @@ class PlatoSession:
                 "Built-in slash commands:\n"
                 "  /auth [status|reset|telegram|afk]             Sign into Colab, Telegram bot, or AFK factory onboarding\n"
                 "  /connect [<url>] [--token <tok>]              Connect or reconnect to a manually launched Colab HTTPS tunnel URL\n"
-                "  /films [open|swap|image|status|stop|modes]    Launch /films Studio GUI (Character Swap or Qwen Image Studio)\n"
+                "  /films [open|swap|image|voice|status|stop|modes]  Launch /films Studio GUI (Character Swap, Qwen Image, or Voice Studio)\n"
                 "  /plan [<prompt>]           Switch to read-only Plan Mode (inspect & design without modifying files)\n"
                 "  /build [<prompt>]          Switch to Build Mode (enable write_file, edit_file, and shell commands)\n"
                 "  /model [<alias>]           Show or switch the active model across catalog models\n"

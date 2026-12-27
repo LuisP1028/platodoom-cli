@@ -20,6 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -58,6 +59,7 @@ DRIVE_UPLOAD_API_BASE: str = "https://www.googleapis.com/upload/drive/v3"
 MAX_UPLOAD_FILE_BYTES: int = 25 * 1024 * 1024  # 25 MiB
 MAX_VIDEO_UPLOAD_FILE_BYTES: int = 250 * 1024 * 1024  # 250 MiB
 MAX_VOICE_UPLOAD_FILE_BYTES: int = 25 * 1024 * 1024  # 25 MiB
+MAX_LONG_AUDIO_UPLOAD_FILE_BYTES: int = 50 * 1024 * 1024  # 50 MiB (long_raw_for_slicing)
 MULTIPART_THRESHOLD_BYTES: int = 5 * 1024 * 1024  # 5 MiB
 RESUMABLE_CHUNK_BYTES: int = 8 * 1024 * 1024  # 8 MiB (multiple of 256 KiB for Drive resumable API)
 STREAM_IO_CHUNK_BYTES: int = 256 * 1024  # 256 KiB streaming buffer
@@ -73,6 +75,7 @@ MAX_JSON_BODY_BYTES: int = 256 * 1024  # 256 KiB
 MAX_UPLOAD_BODY_BYTES: int = MAX_UPLOAD_FILE_BYTES + (2 * 1024 * 1024)
 MAX_VIDEO_UPLOAD_BODY_BYTES: int = MAX_VIDEO_UPLOAD_FILE_BYTES + (2 * 1024 * 1024)
 MAX_VOICE_UPLOAD_BODY_BYTES: int = MAX_VOICE_UPLOAD_FILE_BYTES + (2 * 1024 * 1024)
+MAX_LONG_AUDIO_UPLOAD_BODY_BYTES: int = MAX_LONG_AUDIO_UPLOAD_FILE_BYTES + (2 * 1024 * 1024)
 
 DEFAULT_GEMINI_MODEL_ID: str = "gemini-3.1-flash-image-preview"
 VALID_ORTHO_POSES: Tuple[str, ...] = ("neutral", "apose", "tpose")
@@ -109,7 +112,7 @@ _CONFLICT_POLICIES: Tuple[str, ...] = ("unique_suffix", "replace", "ask")
 VALID_CONFLICT_POLICIES: Tuple[str, ...] = _CONFLICT_POLICIES
 DEFAULT_CONFLICT_POLICY: str = "unique_suffix"
 
-CANONICAL_MODE_ORDER: Tuple[str, ...] = ("default", "swap", "image")
+CANONICAL_MODE_ORDER: Tuple[str, ...] = ("default", "swap", "image", "voice")
 
 FILMS_MODES_REGISTRY: Dict[str, Dict[str, Any]] = {
     "default": {
@@ -194,6 +197,28 @@ FILMS_MODES_REGISTRY: Dict[str, Dict[str, Any]] = {
         ],
         "sam_verification_required": False,
         "primary_use_case": "Live interactive ComfyUI Qwen/Qwen-Image-2.1 text-to-image, single/multi-image editing (up to 10 refs), authoritative local prompt compilation, and native RGBA PNG asset creation",
+    },
+    "voice": {
+        "mode": "voice",
+        "command": "/films voice",
+        "cli_command": "platodoom films voice",
+        "backing_notebook": "notebooks/Voice_Studio_VoxCPM2_Qwen3TTS.ipynb",
+        "notebook_name": "Voice_Studio_VoxCPM2_Qwen3TTS.ipynb",
+        "workflow_engine": "Dual-Engine Colab Voice Studio (openbmb/VoxCPM2 48 kHz + Qwen3-TTS 1.7B VoiceDesign & Base 24 kHz + Audio Hygiene + VoxCPM2 LoRA)",
+        "sampling_profile": {
+            "label": "VoxCPM2 (48 kHz, CFG 2.0, 10 steps) / Qwen3-TTS (24 kHz, SDPA, max_new_tokens=2048)",
+            "sampler": "voxcpm2_flow / qwen3_tts_sdpa",
+            "scheduler": "deterministic",
+            "cfg": 2.0,
+            "steps": 10,
+        },
+        "active_adapter_stack": [],
+        "required_inputs": [
+            "Voice description (Qwen3-TTS VoiceDesign <= 500 chars or VoxCPM2 control) OR clean 3-30s voice reference audio",
+            "Target spoken dialogue script (+ verbatim ref_text for Ultimate Cloning / Qwen3 Base ICL)",
+        ],
+        "sam_verification_required": False,
+        "primary_use_case": "Design character voices from text (audition 1-4 takes -> lock to refs/voices/), clean/clone real voices, train VoxCPM2 own-voice LoRA, and synthesize MiniMax-H3 clip-fitted dialogue",
     },
 }
 
@@ -664,7 +689,8 @@ def format_films_modes_text(modes: Optional[Sequence[Mapping[str, Any]]] = None)
     lines.append("-" * 104)
     lines.append(
         "Run `/films` (Studio), `/films swap` / `platodoom films swap` (Character Swap), "
-        "or `/films image` / `platodoom films image` (Image Studio)."
+        "`/films image` / `platodoom films image` (Image Studio), "
+        "or `/films voice` / `platodoom films voice` (Voice Studio)."
     )
     return "\n".join(lines)
 
@@ -5936,6 +5962,154 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     display: block; font-family: var(--mono); font-size: 10px; color: var(--text-dim);
     text-transform: uppercase; margin-bottom: 3px;
   }}
+
+  /* FS-041 Part 3: VoxCPM2 + Qwen3-TTS Voice Studio Workspace */
+  .voc-session-bar {{
+    background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 12px 15px; display: flex; flex-direction: column; gap: 10px;
+  }}
+  .voc-session-row {{
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+  }}
+  .voc-session-left {{
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0;
+  }}
+  .voc-session-controls {{
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  }}
+  .voc-session-meta {{
+    font-family: var(--mono); font-size: 11px; color: var(--text-dim);
+  }}
+  .voc-check-pill {{
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 9px;
+    border-radius: 6px; border: 1px solid var(--border-strong); background: var(--bg-inset);
+    font-family: var(--mono); font-size: 11px; color: var(--text-dim); cursor: pointer;
+  }}
+  .voc-check-pill input[type="checkbox"] {{ width: auto; margin: 0; accent-color: var(--xenon); }}
+  .voc-check-pill.is-disabled {{ opacity: 0.55; cursor: not-allowed; }}
+  .voc-studio-grid {{
+    display: grid; grid-template-columns: minmax(380px, 495px) minmax(0, 1fr);
+    gap: 16px; align-items: start;
+  }}
+  @media (max-width: 980px) {{
+    .voc-studio-grid {{ grid-template-columns: 1fr; }}
+  }}
+  .voc-col-stack {{
+    display: flex; flex-direction: column; gap: 14px; min-width: 0;
+  }}
+  .voc-workflow-tabs {{
+    display: flex; border: 1px solid var(--border-strong); border-radius: 8px;
+    overflow: hidden; background: var(--bg-inset);
+  }}
+  .voc-workflow-btn {{
+    flex: 1; border: none; border-radius: 0; padding: 8px 10px;
+    font-size: 12px; font-weight: 600; background: transparent; color: var(--text-dim); cursor: pointer;
+  }}
+  .voc-workflow-btn.active {{ background: var(--crimson); color: #fff; }}
+  .voc-field-head {{
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px;
+  }}
+  .voc-char-counter {{
+    font-family: var(--mono); font-size: 10.5px; color: var(--text-dim);
+  }}
+  .voc-char-counter.over {{ color: #fecaca; font-weight: 700; }}
+  .voc-formula-row {{
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 6px; margin-top: 5px;
+  }}
+  .voc-formula-hint {{
+    font-family: var(--mono); font-size: 10.5px; color: var(--text-muted);
+  }}
+  .voc-inline-chips {{
+    display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px;
+  }}
+  .voc-tag-chip {{
+    font-family: var(--mono); font-size: 10px; padding: 2px 7px; border-radius: 5px;
+    background: var(--bg-inset); color: #bae6fd; border: 1px solid rgba(56, 189, 248, 0.35);
+    cursor: pointer;
+  }}
+  .voc-tag-chip:hover {{ background: rgba(56, 189, 248, 0.2); border-color: var(--blue); }}
+  .voc-guard-note {{
+    margin-top: 6px; padding: 7px 9px; border-radius: 6px;
+    background: rgba(245, 158, 11, 0.08); border: 1px solid rgba(245, 158, 11, 0.35);
+    font-size: 11px; color: #fde68a; line-height: 1.4;
+  }}
+  .voc-t4-banner {{
+    margin-bottom: 10px; padding: 9px 11px; border-radius: 7px;
+    background: rgba(220, 38, 38, 0.12); border: 1px solid rgba(239, 68, 68, 0.45);
+    font-size: 11.5px; color: #fecaca; line-height: 1.42;
+  }}
+  .voc-clip-fit-box {{
+    margin-top: 6px; padding: 7px 10px; border-radius: 6px;
+    font-family: var(--mono); font-size: 11px; line-height: 1.4;
+    background: var(--bg-inset); border: 1px solid var(--border); color: var(--text-dim);
+  }}
+  .voc-clip-fit-box.fits {{
+    background: var(--green-soft); border-color: rgba(34, 197, 94, 0.45); color: #bbf7d0;
+  }}
+  .voc-clip-fit-box.overflow {{
+    background: rgba(220, 38, 38, 0.14); border-color: rgba(239, 68, 68, 0.5); color: #fecaca;
+  }}
+  .voc-takes-list {{
+    display: flex; flex-direction: column; gap: 8px;
+  }}
+  .voc-take-card {{
+    background: var(--bg-card); border: 1px solid var(--border); border-radius: 7px;
+    padding: 8px 10px; display: flex; flex-direction: column; gap: 6px;
+  }}
+  .voc-take-head {{
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px;
+  }}
+  .voc-audio-player {{
+    width: 100%; height: 34px; display: block;
+  }}
+  .voc-voices-list {{
+    display: flex; flex-direction: column; gap: 9px;
+  }}
+  .voc-voice-card {{
+    background: var(--bg-inset); border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px 11px; display: flex; flex-direction: column; gap: 7px;
+  }}
+  .voc-voice-head {{
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+  }}
+  .voc-voice-title {{
+    font-size: 13px; font-weight: 700; color: var(--text);
+  }}
+  .voc-voice-slug {{
+    font-family: var(--mono); font-size: 10.5px; color: var(--text-muted); margin-left: 6px;
+  }}
+  .voc-chip-row {{
+    display: flex; flex-wrap: wrap; gap: 5px; align-items: center;
+  }}
+  .voc-lora-clips-list {{
+    display: flex; flex-direction: column; gap: 7px; margin: 8px 0;
+  }}
+  .voc-lora-row {{
+    display: flex; flex-direction: column; gap: 5px; padding: 8px;
+    background: var(--bg-inset); border: 1px solid var(--border); border-radius: 7px;
+  }}
+  .voc-lora-row-top {{
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    font-family: var(--mono); font-size: 11px; color: var(--text-dim);
+  }}
+  .voc-duration-meter {{
+    padding: 7px 10px; border-radius: 6px; margin-bottom: 10px;
+    font-family: var(--mono); font-size: 11px;
+    background: var(--bg-inset); border: 1px solid var(--border); color: var(--text-dim);
+  }}
+  .voc-duration-meter.ready {{
+    background: var(--green-soft); border-color: rgba(34, 197, 94, 0.45); color: #bbf7d0;
+  }}
+  .voc-duration-meter.short {{
+    background: var(--amber-soft); border-color: rgba(245, 158, 11, 0.45); color: #fde68a;
+  }}
+  .voc-sub-section {{
+    padding-top: 12px; margin-top: 12px; border-top: 1px solid var(--border);
+  }}
+  .voc-tier-badge-t4 {{ background: var(--amber-soft); color: #fde68a; border-color: rgba(245, 158, 11, 0.45); }}
+  .voc-tier-badge-l4 {{ background: var(--green-soft); color: #bbf7d0; border-color: rgba(34, 197, 94, 0.45); }}
+  .voc-tier-badge-a100 {{ background: var(--violet-soft); color: #ddd6fe; border-color: rgba(167, 139, 250, 0.45); }}
 </style>
 </head>
 <body>
@@ -5990,6 +6164,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           Channels Studio &middot; <span id="wsActiveChannelSlug">knightcore</span>
         </button>
         <button id="wsTabImageStudio" type="button" class="ws-tab" role="tab" aria-selected="false" data-ws="image">Image Studio</button>
+        <button id="wsTabVoiceStudio" type="button" class="ws-tab" role="tab" aria-selected="false" data-ws="voice">Voice Studio</button>
       </div>
     </nav>
 
@@ -7357,6 +7532,360 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         </section>
       </div>
     </section>
+
+    <section id="voiceStudioView" aria-label="Voice Studio Workspace" style="display:none;flex-direction:column;gap:14px;">
+      <div id="vocSessionBar" class="voc-session-bar">
+        <div class="voc-session-row">
+          <div class="voc-session-left">
+            <span id="vocSessionStatusPill" class="status-pill">
+              <span id="vocSessionDot" class="dot"></span>
+              <span id="vocSessionStatusText">Offline</span>
+            </span>
+            <span id="vocGpuTierBadge" class="meta-chip">GPU: Offline</span>
+            <span id="vocActiveEngineBadge" class="meta-chip" style="display:none;"></span>
+            <span id="vocLoraAvailBadge" class="meta-chip">LoRA: Requires L4/A100</span>
+            <span id="vocSessionMeta" class="voc-session-meta">Checking live Colab Voice Studio session...</span>
+          </div>
+        </div>
+        <div class="voc-session-row">
+          <div class="voc-session-controls">
+            <label class="img-idle-wrap" for="vocIdleTimeoutSelect">
+              <span>Idle Auto-Off:</span>
+              <select id="vocIdleTimeoutSelect">
+                <option value="5">5m</option>
+                <option value="15">15m</option>
+                <option value="30" selected>30m</option>
+                <option value="60">60m</option>
+                <option value="120">120m</option>
+                <option value="180">180m</option>
+              </select>
+            </label>
+            <label id="vocEnableLoraLabel" class="voc-check-pill" for="vocEnableLoraCheck" title="Enable VoxCPM2 LoRA training support on L4 (24 GiB) or A100 (40+ GiB)">
+              <input id="vocEnableLoraCheck" type="checkbox">
+              <span>Enable LoRA</span>
+            </label>
+            <label class="voc-check-pill" for="vocOptimizeCheck" title="Use torch.compile optimization for VoxCPM2 when gcc is available on Colab">
+              <input id="vocOptimizeCheck" type="checkbox" checked>
+              <span>VoxCPM Optimize</span>
+            </label>
+            <button id="vocBootOpenColabBtn" type="button" class="btn-sm btn-colab">Boot &amp; Open in Colab &#8599;</button>
+            <button id="vocBootAutorunBtn" type="button" class="btn-sm btn-autorun">Boot &amp; Auto-Run &#9654;</button>
+            <a id="vocDownloadNotebookLink" href="#" download class="btn-sm btn-ghost" style="display:none;text-decoration:none;">Download .ipynb</a>
+            <a id="vocOpenColabTabLink" href="#" target="_blank" rel="noopener noreferrer" class="btn-sm btn-ghost" style="display:none;text-decoration:none;">Open Colab Tab &#8599;</a>
+          </div>
+          <div class="voc-session-controls">
+            <button id="vocStopAutorunBtn" type="button" class="btn-sm btn-ghost" style="display:none;">Stop Auto-Run Browser</button>
+            <button id="vocShutdownGpuBtn" type="button" class="btn-sm btn-danger" style="display:none;">Shut Down GPU</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="voc-studio-grid">
+        <div class="voc-col-stack">
+          <div id="vocWorkflowTabs" class="voc-workflow-tabs" role="tablist" aria-label="Voice Studio Workflows">
+            <button id="vocModeDesignBtn" type="button" class="voc-workflow-btn active" role="tab" aria-selected="true" data-voc-tab="design">Create Voice from Text</button>
+            <button id="vocModeSynthBtn" type="button" class="voc-workflow-btn" role="tab" aria-selected="false" data-voc-tab="synthesize">Synthesize &amp; Clip Fit</button>
+            <button id="vocModeCleanLoraBtn" type="button" class="voc-workflow-btn" role="tab" aria-selected="false" data-voc-tab="clean_lora">Clone, Clean &amp; LoRA</button>
+          </div>
+
+          <section id="vocPanelDesign" class="panel" aria-label="Create Voice from Text">
+            <div class="panel-header">
+              <span class="panel-title">Create Voice from Text</span>
+              <span id="vocDesignRateBadge" class="meta-chip">Qwen3-TTS &middot; 24 kHz</span>
+            </div>
+            <div class="panel-body">
+              <div class="field">
+                <label>Voice Design Engine</label>
+                <div class="img-tier-group" role="group" aria-label="Voice Design Engine">
+                  <button id="vocDesignEngineQwenBtn" type="button" class="img-tier-btn active" data-voc-engine="qwen3_tts">Qwen3-TTS 1.7B-VoiceDesign</button>
+                  <button id="vocDesignEngineVoxBtn" type="button" class="img-tier-btn" data-voc-engine="voxcpm2">VoxCPM2 Voice Design</button>
+                </div>
+              </div>
+
+              <div id="vocDesignLangWrap" class="field">
+                <label for="vocDesignLangSelect">Language (Qwen3-TTS Official 11-Language Enum)</label>
+                <select id="vocDesignLangSelect">
+                  <option value="Auto">Auto</option>
+                  <option value="Chinese">Chinese</option>
+                  <option value="English" selected>English</option>
+                  <option value="French">French</option>
+                  <option value="German">German</option>
+                  <option value="Italian">Italian</option>
+                  <option value="Japanese">Japanese</option>
+                  <option value="Korean">Korean</option>
+                  <option value="Portuguese">Portuguese</option>
+                  <option value="Russian">Russian</option>
+                  <option value="Spanish">Spanish</option>
+                </select>
+              </div>
+
+              <div class="field">
+                <div class="voc-field-head">
+                  <label for="vocDesignInstructInput" style="margin:0;">Voice Description</label>
+                  <span id="vocDesignCharCounter" class="voc-char-counter">0 / 500</span>
+                </div>
+                <textarea id="vocDesignInstructInput" rows="3" placeholder="e.g. Middle-aged male, baritone pitch, steady measured pace, gravelly weathered timbre, calm commanding tone without laughing"></textarea>
+                <div class="voc-formula-row">
+                  <span id="vocDesignFormulaHint" class="voc-formula-hint">Formula: Gender &middot; Age &middot; Pitch &middot; Rate &middot; Timbre/Emotion</span>
+                  <button id="vocNoLaughHelperBtn" type="button" class="btn-xs btn-ghost">+ without laughing</button>
+                </div>
+                <div id="vocDesignLintBar" class="img-lint-bar" role="status" aria-live="polite" style="display:none;">
+                  <div id="vocDesignLintMessages" class="img-lint-messages"></div>
+                </div>
+              </div>
+
+              <div class="field">
+                <label for="vocDesignTextInput">Audition Script (6&ndash;10s natural prose)</label>
+                <textarea id="vocDesignTextInput" rows="3" placeholder="Hold the gate until dawn. When the signal flares over the ridge, no one moves before my word."></textarea>
+                <div id="vocDesignTagChips" class="voc-inline-chips" style="display:none;" aria-label="VoxCPM2 Inline Non-Verbal Tags"></div>
+              </div>
+
+              <div class="img-controls-row">
+                <div class="field">
+                  <label for="vocDesignTakesSelect">Audition Takes (1&ndash;4)</label>
+                  <select id="vocDesignTakesSelect">
+                    <option value="1">1 take</option>
+                    <option value="2" selected>2 takes</option>
+                    <option value="3">3 takes</option>
+                    <option value="4">4 takes</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="vocDesignSeedInput">Seed (Optional)</label>
+                  <input id="vocDesignSeedInput" type="text" placeholder="Random (or 0..2147483647)" autocomplete="off">
+                </div>
+              </div>
+
+              <details id="vocDesignAdvancedDetails" class="img-advanced-details" style="display:none;">
+                <summary>VoxCPM2 Sampling Controls</summary>
+                <div class="img-controls-row">
+                  <div class="field" style="margin-bottom:0;">
+                    <label for="vocDesignCfgInput">cfg_value (0.1&ndash;10.0)</label>
+                    <input id="vocDesignCfgInput" type="number" min="0.1" max="10.0" step="0.1" value="2.0">
+                  </div>
+                  <div class="field" style="margin-bottom:0;">
+                    <label for="vocDesignStepsInput">inference_timesteps (1&ndash;100)</label>
+                    <input id="vocDesignStepsInput" type="number" min="1" max="100" value="10">
+                  </div>
+                </div>
+              </details>
+
+              <div class="img-submit-row">
+                <button id="vocDesignSubmitBtn" type="button" class="btn-primary">Generate Audition Takes</button>
+                <span id="vocDesignQueueHint" style="font-size:11px;color:var(--text-dim);">Audition 1&ndash;4 takes, then lock winner to refs/voices/.</span>
+              </div>
+            </div>
+          </section>
+
+          <section id="vocPanelSynthesize" class="panel" aria-label="Voice Line Synthesis and Clip Fit" style="display:none;">
+            <div class="panel-header">
+              <span class="panel-title">Synthesize &amp; MiniMax-H3 Clip Fit</span>
+              <span id="vocSynthRateBadge" class="meta-chip">VoxCPM2 &middot; 48 kHz</span>
+            </div>
+            <div class="panel-body">
+              <div class="field">
+                <label for="vocSynthVoiceSelect">Character Voice (Structured + Legacy Flat)</label>
+                <select id="vocSynthVoiceSelect"></select>
+                <div id="vocSynthVoiceMeta" class="voc-formula-hint" style="margin-top:4px;">Select a voice from refs/voices/</div>
+              </div>
+
+              <div class="field">
+                <label>Cloning &amp; Synthesis Mode</label>
+                <div class="img-tier-group" role="group" aria-label="Synthesis Mode" style="display:flex;width:100%;">
+                  <button id="vocSynthModeUltimateBtn" type="button" class="img-tier-btn active" style="flex:1;" data-voc-synth="ultimate_clone">VoxCPM2 Ultimate</button>
+                  <button id="vocSynthModeControllableBtn" type="button" class="img-tier-btn" style="flex:1;" data-voc-synth="controllable_clone">VoxCPM2 Controllable</button>
+                  <button id="vocSynthModeQwenBaseBtn" type="button" class="img-tier-btn" style="flex:1;" data-voc-synth="voice_clone">Qwen3-TTS 1.7B-Base</button>
+                </div>
+              </div>
+
+              <div id="vocSynthControlWrap" class="field">
+                <label id="vocSynthControlLabel" for="vocSynthControlInput" style="display:none;">Acting / Mood Cue (VoxCPM2 Controllable Cloning)</label>
+                <input id="vocSynthControlInput" type="text" placeholder="e.g. whispering, slightly faster, tense" disabled style="display:none;">
+                <div id="vocSynthControlGuardNote" class="voc-guard-note" role="status">Mood cue disabled in Ultimate Cloning (prevents VoxCPM2 from speaking control text aloud &mdash; switch to Controllable Cloning for acting cues).</div>
+              </div>
+
+              <div id="vocSynthRefTextWrap" class="field">
+                <label for="vocSynthRefTextInput">Verbatim Reference Transcript (ref_text)</label>
+                <textarea id="vocSynthRefTextInput" rows="2" placeholder="Exact spoken transcript of the reference voice clip..."></textarea>
+              </div>
+
+              <div id="vocSynthLangWrap" class="field" style="display:none;">
+                <label for="vocSynthLangSelect">Language (Qwen3-TTS Official 11-Language Enum)</label>
+                <select id="vocSynthLangSelect">
+                  <option value="Auto">Auto</option>
+                  <option value="Chinese">Chinese</option>
+                  <option value="English" selected>English</option>
+                  <option value="French">French</option>
+                  <option value="German">German</option>
+                  <option value="Italian">Italian</option>
+                  <option value="Japanese">Japanese</option>
+                  <option value="Korean">Korean</option>
+                  <option value="Portuguese">Portuguese</option>
+                  <option value="Russian">Russian</option>
+                  <option value="Spanish">Spanish</option>
+                </select>
+              </div>
+
+              <div id="vocSynthXvecWrap" class="field" style="display:none;">
+                <label class="voc-check-pill" for="vocSynthXvecCheck">
+                  <input id="vocSynthXvecCheck" type="checkbox">
+                  <span>x_vector_only_mode (skip ref_text &mdash; noticeably lower speaker likeness)</span>
+                </label>
+              </div>
+
+              <div id="vocSynthUseLoraWrap" class="field" style="display:none;">
+                <label class="voc-check-pill" for="vocSynthUseLoraCheck">
+                  <input id="vocSynthUseLoraCheck" type="checkbox">
+                  <span>Use Trained VoxCPM2 LoRA Adapter</span>
+                </label>
+              </div>
+
+              <div class="field">
+                <label for="vocSynthTextInput">Dialogue Line</label>
+                <textarea id="vocSynthTextInput" rows="3" placeholder="Enter spoken dialogue line (1-3 sentences per chunk)..."></textarea>
+                <div id="vocSynthTagChips" class="voc-inline-chips" aria-label="VoxCPM2 Inline Non-Verbal Tags"></div>
+              </div>
+
+              <div class="field">
+                <label for="vocSynthClipTierSelect">Target MiniMax-H3 Clip Window</label>
+                <select id="vocSynthClipTierSelect">
+                  <option value="">None (No clip gate)</option>
+                  <option value="5" selected>5s (124f &middot; max 4.85s)</option>
+                  <option value="10">10s (243f &middot; max 9.85s)</option>
+                  <option value="15">15s (362f &middot; max 14.85s)</option>
+                </select>
+                <div id="vocSynthClipFitPreview" class="voc-clip-fit-box" role="status" aria-live="polite">5s (124f) window &middot; max 4.85s dialogue (0.15s safety margin).</div>
+              </div>
+
+              <div class="img-submit-row">
+                <button id="vocSynthSubmitBtn" type="button" class="btn-primary">Synthesize Voice Line</button>
+              </div>
+            </div>
+          </section>
+
+          <section id="vocPanelCleanLora" class="panel" aria-label="Clone, Clean Real Voice and VoxCPM2 LoRA" style="display:none;">
+            <div class="panel-header">
+              <span class="panel-title">Clone, Clean &amp; VoxCPM2 Own-Voice LoRA</span>
+              <span class="meta-chip">VoxCPM2 &middot; 16 kHz in &rarr; 48 kHz out</span>
+            </div>
+            <div class="panel-body">
+              <div style="font-size:12px;font-weight:700;color:var(--text);margin-bottom:8px;">1. Pre-Clone Audio Hygiene Cleanup</div>
+              <div id="vocCleanupUploadZone" class="img-upload-zone" tabindex="0" role="button" aria-label="Upload raw voice recording for cleanup">
+                <strong>Upload Raw Voice Recording</strong>
+                <span>WAV, MP3, M4A, FLAC, or OGG (3&ndash;30s clone ref &le; 25 MiB; dereverb + DeepFilterNet + -17 LUFS FFmpeg mastering)</span>
+                <input id="vocCleanupFileInput" type="file" accept="audio/*,.wav,.mp3,.m4a,.flac,.ogg" style="display:none;">
+              </div>
+              <div id="vocCleanupUploadedMeta" class="voc-formula-hint" style="margin-top:6px;">No raw audio uploaded yet.</div>
+              <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:8px;">
+                <button id="vocCleanupRunBtn" type="button" class="btn-sm btn-primary" disabled>Clean Audio on Colab</button>
+              </div>
+
+              <div id="vocCleanupResultWrap" style="display:none;margin-top:10px;padding:9px;border-radius:7px;background:var(--bg-inset);border:1px solid var(--border);">
+                <div id="vocCleanupMetricsRow" class="voc-chip-row" style="margin-bottom:6px;"></div>
+                <audio id="vocCleanupPreviewAudio" class="voc-audio-player" controls preload="none"></audio>
+                <div class="field" style="margin-top:8px;margin-bottom:8px;">
+                  <label for="vocCleanupRefTextInput">Editable Verbatim Transcript (ref_text)</label>
+                  <textarea id="vocCleanupRefTextInput" rows="2" placeholder="Enter exact verbatim words spoken in the cleaned clip..."></textarea>
+                </div>
+                <button id="vocCleanupLockBtn" type="button" class="btn-sm btn-success">Lock Cleaned Voice</button>
+              </div>
+
+              <div class="voc-sub-section">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">
+                  <span style="font-size:12px;font-weight:700;color:var(--text);">2. Train VoxCPM2 Own-Voice LoRA</span>
+                  <span class="meta-chip">VoxCPM2 Only &middot; L4 / A100</span>
+                </div>
+
+                <div id="vocLoraT4GuardBanner" class="voc-t4-banner" role="alert" style="display:none;">
+                  VoxCPM2 LoRA training is disabled on NVIDIA T4 (16 GiB, inference only). Switch Colab runtime to L4 (24 GiB) or A100 (40+ GiB) to train LoRA adapters.
+                </div>
+
+                <div id="vocLoraClipUploadZone" class="img-upload-zone" tabindex="0" role="button" aria-label="Upload clean clips for VoxCPM2 LoRA training">
+                  <strong>Upload Clean Speech Clips (3&ndash;30s each)</strong>
+                  <span>Recommended 5&ndash;10 min total clean speech (&ge; 60s hard minimum; sentence-cased verbatim transcripts)</span>
+                  <input id="vocLoraClipFileInput" type="file" accept="audio/*,.wav,.mp3,.m4a,.flac,.ogg" multiple style="display:none;">
+                </div>
+
+                <div id="vocLoraClipsList" class="voc-lora-clips-list"></div>
+                <div id="vocLoraDurationMeter" class="voc-duration-meter short">0.0s / 60s min (recommended 5&ndash;10 min clean speech)</div>
+
+                <div class="img-controls-row">
+                  <div class="field">
+                    <label for="vocLoraVoiceIdInput">Target voice_id (Optional)</label>
+                    <input id="vocLoraVoiceIdInput" class="mono" type="text" placeholder="e.g. my_narrator_voice" autocomplete="off">
+                  </div>
+                  <div class="field">
+                    <label for="vocLoraRankSelect">LoRA Rank (r)</label>
+                    <select id="vocLoraRankSelect">
+                      <option value="8">r = 8</option>
+                      <option value="16">r = 16</option>
+                      <option value="32" selected>r = 32 (Default)</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="img-controls-row">
+                  <div class="field">
+                    <label for="vocLoraEpochsSelect">Epochs (1&ndash;3)</label>
+                    <select id="vocLoraEpochsSelect">
+                      <option value="1">1 epoch</option>
+                      <option value="2" selected>2 epochs (Default)</option>
+                      <option value="3">3 epochs</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="vocLoraStepsInput">Max Steps (100&ndash;500)</label>
+                    <input id="vocLoraStepsInput" type="number" min="100" max="500" value="300">
+                  </div>
+                </div>
+
+                <div class="img-submit-row">
+                  <button id="vocLoraSubmitBtn" type="button" class="btn-primary">Train VoxCPM2 LoRA</button>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <div class="voc-col-stack">
+          <div id="vocActiveJobBanner" class="img-progress-banner" role="status" aria-live="polite" style="margin-top:0;">
+            <div class="img-progress-top">
+              <span id="vocActiveJobText">Queued...</span>
+              <button id="vocCancelActiveJobBtn" type="button" class="btn-xs btn-danger">Cancel Job</button>
+            </div>
+            <div class="img-progress-track">
+              <div id="vocActiveJobBarFill" class="img-progress-fill"></div>
+            </div>
+          </div>
+
+          <section id="vocJobsPanel" class="panel" aria-label="Voice Studio Jobs and Audition Deck">
+            <div class="panel-header">
+              <div style="display:flex;align-items:center;gap:8px;">
+                <span class="panel-title">Jobs &amp; Audition Deck</span>
+                <span id="vocJobsCountBadge" class="accordion-count">0</span>
+              </div>
+              <button id="vocRefreshJobsBtn" type="button" class="btn-xs btn-ghost">Refresh</button>
+            </div>
+            <div class="panel-body">
+              <div id="vocJobsList" class="img-jobs-list"></div>
+            </div>
+          </section>
+
+          <section id="vocVoicesPanel" class="panel" aria-label="GCS Voice Library">
+            <div class="panel-header">
+              <div style="display:flex;align-items:center;gap:8px;">
+                <span class="panel-title">Voice Library (Structured + Flat)</span>
+                <span id="vocVoicesCountBadge" class="accordion-count">0</span>
+              </div>
+              <button id="vocRefreshVoicesBtn" type="button" class="btn-xs btn-ghost">Refresh</button>
+            </div>
+            <div class="panel-body">
+              <div id="vocVoicesList" class="voc-voices-list"></div>
+            </div>
+          </section>
+        </div>
+      </div>
+    </section>
   </main>
 
   <div id="newChannelModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="newChannelModalHeading">
@@ -7548,6 +8077,110 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       <div class="modal-footer">
         <button id="imgPromoteCancelBtn" type="button" class="btn-ghost">Cancel</button>
         <button id="imgPromoteSubmitBtn" type="button" class="btn-primary">Save PNG to Library</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="vocLockModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="vocLockModalTitle">
+    <div class="modal-card" style="max-width:520px;">
+      <div class="modal-header">
+        <h2 id="vocLockModalTitle">Lock Voice to Character Library</h2>
+        <button id="vocLockCloseBtn" type="button" class="btn-xs btn-ghost" aria-label="Close Lock Voice Modal">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="modal-row-2">
+          <div class="field">
+            <label for="vocLockVoiceIdInput">Voice Slug (voice_id)</label>
+            <input id="vocLockVoiceIdInput" class="mono" type="text" placeholder="e.g. gravelly_knight" autocomplete="off">
+          </div>
+          <div class="field">
+            <label for="vocLockDisplayNameInput">Display Name</label>
+            <input id="vocLockDisplayNameInput" type="text" placeholder="e.g. Gravelly Knight">
+          </div>
+        </div>
+        <div class="field">
+          <label for="vocLockRefTextInput">Verbatim Reference Transcript (ref_text)</label>
+          <textarea id="vocLockRefTextInput" rows="2" placeholder="Exact spoken words in the locked master_ref.wav..."></textarea>
+        </div>
+        <div class="modal-row-2">
+          <div class="field">
+            <label for="vocLockLangSelect">Language</label>
+            <select id="vocLockLangSelect">
+              <option value="Auto">Auto</option>
+              <option value="Chinese">Chinese</option>
+              <option value="English" selected>English</option>
+              <option value="French">French</option>
+              <option value="German">German</option>
+              <option value="Italian">Italian</option>
+              <option value="Japanese">Japanese</option>
+              <option value="Korean">Korean</option>
+              <option value="Portuguese">Portuguese</option>
+              <option value="Russian">Russian</option>
+              <option value="Spanish">Spanish</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="vocLockCharRefSelect">Default Character Ref (Optional)</label>
+            <select id="vocLockCharRefSelect">
+              <option value="">None (Unbound)</option>
+            </select>
+          </div>
+        </div>
+        <label class="voc-check-pill" for="vocLockOverwriteCheck">
+          <input id="vocLockOverwriteCheck" type="checkbox">
+          <span>Overwrite existing voice_id if present</span>
+        </label>
+      </div>
+      <div class="modal-footer">
+        <button id="vocLockCancelBtn" type="button" class="btn-ghost">Cancel</button>
+        <button id="vocLockSubmitBtn" type="button" class="btn-primary">Lock Voice to refs/voices/</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="vocEditVoiceModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="vocEditVoiceModalTitle">
+    <div class="modal-card" style="max-width:500px;">
+      <div class="modal-header">
+        <h2 id="vocEditVoiceModalTitle">Edit Structured Voice Metadata</h2>
+        <button id="vocEditCloseBtn" type="button" class="btn-xs btn-ghost" aria-label="Close Edit Voice Modal">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="field">
+          <label for="vocEditDisplayNameInput">Display Name</label>
+          <input id="vocEditDisplayNameInput" type="text">
+        </div>
+        <div class="field">
+          <label for="vocEditRefTextInput">Verbatim Reference Transcript (ref_text)</label>
+          <textarea id="vocEditRefTextInput" rows="2"></textarea>
+        </div>
+        <div class="modal-row-2">
+          <div class="field">
+            <label for="vocEditLangSelect">Language</label>
+            <select id="vocEditLangSelect">
+              <option value="Auto">Auto</option>
+              <option value="Chinese">Chinese</option>
+              <option value="English" selected>English</option>
+              <option value="French">French</option>
+              <option value="German">German</option>
+              <option value="Italian">Italian</option>
+              <option value="Japanese">Japanese</option>
+              <option value="Korean">Korean</option>
+              <option value="Portuguese">Portuguese</option>
+              <option value="Russian">Russian</option>
+              <option value="Spanish">Spanish</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="vocEditCharRefSelect">Default Character Ref</label>
+            <select id="vocEditCharRefSelect">
+              <option value="">None (Unbound)</option>
+            </select>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="vocEditCancelBtn" type="button" class="btn-ghost">Cancel</button>
+        <button id="vocEditSaveBtn" type="button" class="btn-primary">Save Metadata</button>
       </div>
     </div>
   </div>
@@ -7886,6 +8519,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }}
       renderLibrary();
       if (typeof renderImgLibPicker === "function") renderImgLibPicker();
+      if (typeof populateVocCharacterSelects === "function") populateVocCharacterSelects();
     }} catch (err) {{
       if (err.status === 401 || err.code === "GCS_AUTH_REQUIRED" || err.code === "GCS_NOT_CONFIGURED") {{
         showAlert(err.message || "GCS credentials or bucket setup required.", "warn");
@@ -8018,10 +8652,17 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       const body = document.createElement("div");
       body.className = "ref-body";
 
+      const voiceTitle = isVoiceItem
+        ? (item.structured ? (item.display_name || item.voice_label || item.name) : (item.display_name || item.name))
+        : item.name;
+      const voiceMentionSlug = isVoiceItem
+        ? (item.voice_id || String(item.name || "").replace(/\\.[^.]+$/, ""))
+        : "";
+
       const nameEl = document.createElement("div");
       nameEl.className = "ref-name";
-      nameEl.title = item.name;
-      nameEl.textContent = item.name;
+      nameEl.title = isVoiceItem ? (item.object_path || item.name) : item.name;
+      nameEl.textContent = voiceTitle;
       body.appendChild(nameEl);
 
       const dimStr = item.width && item.height ? `${{item.width}}x${{item.height}} · ` : "";
@@ -8031,11 +8672,34 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         : "";
       const lblStr = item.asset_label
         ? ` · label: ${{item.asset_label}}`
-        : (isVoiceItem ? ` · @${{String(item.name || "").replace(/\\.[^.]+$/, "")}}` : (vidExtra ? ` · ${{vidExtra}}` : ""));
+        : (isVoiceItem ? ` · @${{voiceMentionSlug}}` : (vidExtra ? ` · ${{vidExtra}}` : ""));
       const infoEl = document.createElement("div");
       infoEl.className = "ref-info";
       infoEl.textContent = `${{dimStr}}${{durStr}}${{fmtBytes(item.size_bytes)}}${{lblStr}} · ${{fmtDate(item.modified_time)}}`;
       body.appendChild(infoEl);
+
+      if (isVoiceItem && item.structured) {{
+        const chipRow = document.createElement("div");
+        chipRow.className = "voc-chip-row";
+        chipRow.style.marginTop = "4px";
+        const srKhz = Number(item.sample_rate) > 0 ? `${{Math.round(Number(item.sample_rate) / 1000)}} kHz` : "";
+        const vChips = [
+          item.origin ? String(item.origin) : "",
+          srKhz,
+          item.language ? String(item.language) : "",
+          item.has_lora ? "LoRA" : "",
+          item.cleanup_applied ? "Cleaned" : "",
+          item.default_character_ref ? `Char: ${{String(item.default_character_ref).split("/").pop()}}` : "",
+        ].filter(Boolean);
+        for (const vc of vChips) {{
+          const cEl = document.createElement("span");
+          cEl.className = "meta-chip";
+          cEl.textContent = vc;
+          chipRow.appendChild(cEl);
+        }}
+        if (item.ref_text) chipRow.title = `ref_text: ${{item.ref_text}}`;
+        body.appendChild(chipRow);
+      }}
 
       if ((item.category === "people" || item.category === "assets") && (item.already_stylized || item.provenance === "stylized")) {{
         const pb = document.createElement("span");
@@ -10218,7 +10882,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       epHoverPreview.stop();
     }}
     const norm = String(mode || "").trim().toLowerCase();
-    if (norm === "image" || norm === "image_studio") {{
+    if (norm === "voice" || norm === "voice_studio") {{
+      kcState.activeWorkspace = "voice";
+    }} else if (norm === "image" || norm === "image_studio") {{
       kcState.activeWorkspace = "image";
     }} else if (norm === "knightcore" || norm === "channels") {{
       kcState.activeWorkspace = "knightcore";
@@ -10228,9 +10894,11 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const isRefs = kcState.activeWorkspace === "refs";
     const isKc = kcState.activeWorkspace === "knightcore";
     const isImg = kcState.activeWorkspace === "image";
+    const isVoc = kcState.activeWorkspace === "voice";
     $("referenceLibraryView").style.display = isRefs ? "block" : "none";
     $("knightcoreChannelView").style.display = isKc ? "flex" : "none";
     if ($("imageStudioView")) $("imageStudioView").style.display = isImg ? "flex" : "none";
+    if ($("voiceStudioView")) $("voiceStudioView").style.display = isVoc ? "flex" : "none";
     $("wsTabRefs").classList.toggle("active", isRefs);
     $("wsTabRefs").setAttribute("aria-selected", String(isRefs));
     $("wsTabKnightcore").classList.toggle("active", isKc);
@@ -10239,15 +10907,20 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       $("wsTabImageStudio").classList.toggle("active", isImg);
       $("wsTabImageStudio").setAttribute("aria-selected", String(isImg));
     }}
+    if ($("wsTabVoiceStudio")) {{
+      $("wsTabVoiceStudio").classList.toggle("active", isVoc);
+      $("wsTabVoiceStudio").setAttribute("aria-selected", String(isVoc));
+    }}
+    if (!isImg && typeof pauseImageStudioPolling === "function") pauseImageStudioPolling();
+    if (!isVoc && typeof pauseVoiceStudioPolling === "function") pauseVoiceStudioPolling();
     if (isImg) {{
       if (typeof enterImageStudioWorkspace === "function") enterImageStudioWorkspace();
-    }} else {{
-      if (typeof pauseImageStudioPolling === "function") pauseImageStudioPolling();
-      if (isKc) {{
-        loadKnightcoreChannel(kcState.channelId);
-      }} else if (isGcsReady()) {{
-        loadLibrary();
-      }}
+    }} else if (isVoc) {{
+      if (typeof enterVoiceStudioWorkspace === "function") enterVoiceStudioWorkspace();
+    }} else if (isKc) {{
+      loadKnightcoreChannel(kcState.channelId);
+    }} else if (isGcsReady()) {{
+      loadLibrary();
     }}
   }}
 
@@ -10661,7 +11334,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           st.textContent = `<Voice ${{idx + 1}}>`;
           pill.appendChild(st);
           const durStr = ar.duration_sec ? ` (${{Number(ar.duration_sec).toFixed(1)}}s)` : "";
-          pill.appendChild(document.createTextNode(` ${{ar.name || ar.voice_label || ""}}${{durStr}}`));
+          const autoCue = ar.auto_bound_character_ref ? " · auto-linked" : "";
+          pill.appendChild(document.createTextNode(` ${{ar.display_name || ar.voice_label || ar.name || ""}}${{durStr}}${{autoCue}}`));
           const rm = document.createElement("button");
           rm.type = "button";
           rm.className = "ref-pill-rm";
@@ -10766,7 +11440,11 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           }}
           const lblSpan = document.createElement("span");
           const durSuffix = isVoice && itemDur > 0 ? ` · ${{itemDur.toFixed(1)}}s` : "";
-          lblSpan.textContent = `${{already ? "✓ " : "+ "}}${{it.name || it.label || it.id}}${{durSuffix}}`;
+          const loraSuffix = isVoice && it.has_lora ? " · LoRA" : "";
+          const chipLabel = isVoice
+            ? (it.structured ? (it.display_name || it.voice_label || it.name || it.id) : (it.display_name || it.name || it.id))
+            : (it.name || it.label || it.id);
+          lblSpan.textContent = `${{already ? "✓ " : "+ "}}${{chipLabel}}${{durSuffix}}${{loraSuffix}}`;
           chip.appendChild(lblSpan);
           chip.addEventListener("click", () => {{
             if (isVoice) {{
@@ -10776,15 +11454,21 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
                 cc.voiceRefs = cc.voiceRefs.concat([{{
                   id: it.id,
                   name: it.name,
+                  voice_id: it.voice_id || null,
+                  display_name: it.display_name || null,
+                  structured: Boolean(it.structured),
+                  ref_text: it.ref_text || "",
+                  has_lora: Boolean(it.has_lora),
+                  default_character_ref: it.default_character_ref || null,
                   object_path: it.object_path || "",
                   gcs_uri: it.gcs_uri || "",
                   generation: it.generation || "",
                   drive_file_id: it.id,
                   drive_name: it.name,
                   drive_rel_path: it.object_path || it.drive_rel_path || "",
-                  voice_label: it.voice_label || String(it.name || "voice").replace(/\\.[^.]+$/, "").replace(/[_-]+/g, " "),
+                  voice_label: it.display_name || it.voice_label || String(it.name || "voice").replace(/\\.[^.]+$/, "").replace(/[_-]+/g, " "),
                   duration_sec: it.duration_sec || null,
-                  language: "English",
+                  language: it.language || "English",
                   target_role: "narrator",
                 }}]);
               }}
@@ -10815,6 +11499,40 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
                   drive_rel_path: it.object_path || it.drive_rel_path || "",
                   size_bytes: it.size_bytes || 0,
                 }}]);
+                // FS-041 §5.2: Auto-bind linked default_character_ref voice (removable via × override)
+                if ((it._ccKind || "person") === "person" && it.object_path) {{
+                  const linkedVoice = (kcState.voices || []).find(
+                    (v) => v && v.default_character_ref && v.default_character_ref === it.object_path
+                  );
+                  if (linkedVoice && !cc.voiceRefs.some((vr) => vr.id === linkedVoice.id)) {{
+                    const curVoiceDur = cc.voiceRefs.reduce((acc, x) => acc + Math.max(0, Number(x.duration_sec || 0)), 0);
+                    const nextDur = curVoiceDur + Math.max(0, Number(linkedVoice.duration_sec || 0));
+                    const nextTotal = cc.visualRefs.length + cc.voiceRefs.length + 1;
+                    if (cc.voiceRefs.length < 3 && nextTotal <= 12 && nextDur <= 15.25) {{
+                      cc.voiceRefs = cc.voiceRefs.concat([{{
+                        id: linkedVoice.id,
+                        name: linkedVoice.name,
+                        voice_id: linkedVoice.voice_id || null,
+                        display_name: linkedVoice.display_name || null,
+                        structured: Boolean(linkedVoice.structured),
+                        ref_text: linkedVoice.ref_text || "",
+                        has_lora: Boolean(linkedVoice.has_lora),
+                        default_character_ref: linkedVoice.default_character_ref || null,
+                        auto_bound_character_ref: it.object_path,
+                        object_path: linkedVoice.object_path || "",
+                        gcs_uri: linkedVoice.gcs_uri || "",
+                        generation: linkedVoice.generation || "",
+                        drive_file_id: linkedVoice.id,
+                        drive_name: linkedVoice.name,
+                        drive_rel_path: linkedVoice.object_path || linkedVoice.drive_rel_path || "",
+                        voice_label: linkedVoice.display_name || linkedVoice.voice_label || String(linkedVoice.name || "voice").replace(/\\.[^.]+$/, "").replace(/[_-]+/g, " "),
+                        duration_sec: linkedVoice.duration_sec || null,
+                        language: linkedVoice.language || "English",
+                        target_role: "subject",
+                      }}]);
+                    }}
+                  }}
+                }}
               }}
               syncVisualStyleAndAutoProfileUI({{ skipComposerRender: true }});
             }}
@@ -12109,7 +12827,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             id: voice.id,
             targetRole: nextFreeSubj ? "subject" : "narrator",
             targetSubjectId: nextFreeSubj ? nextFreeSubj.id : null,
-            language: "English",
+            language: voice.language || "English",
           }});
         }}
         renderKcVoices();
@@ -12127,14 +12845,19 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
       const meta = document.createElement("div");
       meta.className = "music-meta";
+      const vDisplayTitle = voice.structured
+        ? (voice.display_name || voice.voice_label || voice.name)
+        : (voice.display_name || voice.name);
+      const vMentionSlug = voice.voice_id || String(voice.name || "").replace(/\\.[^.]+$/, "");
       const nm = document.createElement("div");
       nm.className = "music-name";
-      nm.textContent = voice.name;
-      nm.title = `Click to bind/unbind, or mention @${{String(voice.name || "").replace(/\\.[^.]+$/, "")}} in a seed`;
+      nm.textContent = vDisplayTitle;
+      nm.title = `Click to bind/unbind, or mention @${{vMentionSlug}} in a seed`;
       const durPart = Number.isFinite(Number(voice.duration_sec)) ? `${{Number(voice.duration_sec).toFixed(1)}}s · ` : "";
+      const loraPart = voice.has_lora ? " · LoRA" : "";
       const sub = document.createElement("div");
       sub.className = "music-sub";
-      sub.textContent = `${{voice.format || "AUDIO"}} · ${{durPart}}${{fmtBytes(voice.size_bytes || 0)}} · @${{String(voice.name || "").replace(/\\.[^.]+$/, "")}}`;
+      sub.textContent = `${{voice.format || "AUDIO"}} · ${{durPart}}${{fmtBytes(voice.size_bytes || 0)}} · @${{vMentionSlug}}${{loraPart}}`;
       meta.appendChild(nm);
       meta.appendChild(sub);
       left.appendChild(slotPill);
@@ -14559,7 +15282,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         const vStrong = document.createElement("strong");
         vStrong.textContent = `<Audio ${{aslot}}>`;
         vp.appendChild(vStrong);
-        vp.appendChild(document.createTextNode(` → ${{targetText}} (${{stag}}) ${{vr.drive_name || vr.voice_label || ""}}`));
+        vp.appendChild(document.createTextNode(` → ${{targetText}} (${{stag}}) ${{vr.display_name || vr.voice_label || vr.drive_name || ""}}`));
         const rmVBtn = document.createElement("button");
         rmVBtn.type = "button";
         rmVBtn.className = "ref-pill-rm";
@@ -14680,7 +15403,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           for (const v of vCandidates) {{
             const opt = document.createElement("option");
             opt.value = v.id;
-            opt.textContent = `${{v.name}} (${{v.format || "AUDIO"}})`;
+            const vLbl = v.display_name || v.voice_label || v.name;
+            opt.textContent = `${{vLbl}} (${{v.format || "AUDIO"}})`;
             vSel.appendChild(opt);
           }}
           const targetSel = document.createElement("select");
@@ -14722,21 +15446,26 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
               tSlot = parseInt(parts[1], 10) || 1;
               tSubjId = parts.slice(2).join(":") || null;
             }}
-            const cleanLbl = chosen.voice_label || String(chosen.name || "voice").replace(/\\.[^.]+$/, "").replace(/[_-]+/g, " ");
+            const cleanLbl = chosen.display_name || chosen.voice_label || String(chosen.name || "voice").replace(/\\.[^.]+$/, "").replace(/[_-]+/g, " ");
             clip.voice_references = (clip.voice_references || []).slice();
             clip.voice_references.push({{
               audio_slot: clip.voice_references.length + 1,
               speaker_tag: `S${{clip.voice_references.length + 1}}`,
               kind: "voice",
               category: "voices",
+              voice_id: chosen.voice_id || null,
+              display_name: chosen.display_name || null,
+              structured: Boolean(chosen.structured),
               voice_label: cleanLbl,
               target_role: tRole,
               target_subject_slot: tSlot,
               target_subject_id: tSubjId,
-              language: langSel.value || "English",
+              language: langSel.value || chosen.language || "English",
+              object_path: chosen.object_path || "",
+              gcs_uri: chosen.gcs_uri || "",
               drive_file_id: chosen.id,
               drive_name: chosen.name,
-              drive_rel_path: chosen.drive_rel_path || `${{(state.status && state.status.refs_root_name) || "{DEFAULT_REFS_ROOT_NAME}"}}/voices/${{chosen.name}}`,
+              drive_rel_path: chosen.object_path || chosen.drive_rel_path || `${{(state.status && state.status.refs_root_name) || "{DEFAULT_REFS_ROOT_NAME}"}}/voices/${{chosen.name}}`,
               duration_sec: chosen.duration_sec || null,
             }});
             clip.dialogue_mode = "dialogue_allowed";
@@ -15333,13 +16062,17 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         speaker_tag: `S${{idx + 1}}`,
         id: v.id,
         name: v.name,
+        voice_id: v.voice_id || null,
+        display_name: v.display_name || null,
+        structured: Boolean(v.structured),
+        default_character_ref: v.default_character_ref || null,
         kind: "voice",
         category: "voices",
-        voice_label: v.voice_label || String(v.name || "voice").replace(/\\.[^.]+$/, "").replace(/[_-]+/g, " "),
+        voice_label: v.display_name || v.voice_label || String(v.name || "voice").replace(/\\.[^.]+$/, "").replace(/[_-]+/g, " "),
         target_role: targetRole,
         target_subject_slot: subjIdx >= 0 ? (subjIdx + 1) : null,
         target_subject_id: subjIdx >= 0 ? sv.targetSubjectId : null,
-        language: sv.language || "English",
+        language: sv.language || v.language || "English",
         object_path: v.object_path || "",
         gcs_uri: v.gcs_uri || "",
         generation: v.generation || "",
@@ -15357,12 +16090,16 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       voices.push({{
         id: v.id,
         name: v.name,
+        voice_id: v.voice_id || null,
+        display_name: v.display_name || null,
+        structured: Boolean(v.structured),
+        default_character_ref: v.default_character_ref || null,
         kind: "voice",
         category: "voices",
-        voice_label: v.voice_label || String(v.name || "voice").replace(/\\.[^.]+$/, "").replace(/[_-]+/g, " "),
+        voice_label: v.display_name || v.voice_label || String(v.name || "voice").replace(/\\.[^.]+$/, "").replace(/[_-]+/g, " "),
         target_role: "narrator",
         target_subject_slot: null,
-        language: "English",
+        language: v.language || "English",
         object_path: v.object_path || "",
         gcs_uri: v.gcs_uri || "",
         generation: v.generation || "",
@@ -15524,6 +16261,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   $("wsTabKnightcore").addEventListener("click", () => setStudioWorkspace("knightcore"));
   if ($("wsTabImageStudio")) {{
     $("wsTabImageStudio").addEventListener("click", () => setStudioWorkspace("image"));
+  }}
+  if ($("wsTabVoiceStudio")) {{
+    $("wsTabVoiceStudio").addEventListener("click", () => setStudioWorkspace("voice"));
   }}
   $("kcToggleBibleBtn").addEventListener("click", () => {{
     const drawer = $("chAestheticEditorDrawer");
@@ -20054,13 +20794,1707 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     if (ev.key === "Escape") {{
       if ($("imgLightboxModal") && $("imgLightboxModal").classList.contains("open")) closeImgLightbox();
       if ($("imgPromoteModal") && $("imgPromoteModal").classList.contains("open")) closeImgPromoteModal();
+      if ($("vocLockModal") && $("vocLockModal").classList.contains("open")) closeVocLockModal();
+      if ($("vocEditVoiceModal") && $("vocEditVoiceModal").classList.contains("open")) closeVocEditVoiceModal();
     }}
   }});
+
+  // =========================================================================
+  // FS-041 Part 3: VoxCPM2 + Qwen3-TTS Voice Studio Workspace Controller
+  // =========================================================================
+  const VOC_INLINE_TAGS = [
+    "[laughing]", "[sigh]", "[Uhm]", "[Shh]",
+    "[Question-ah]", "[Question-ei]", "[Question-en]", "[Question-oh]",
+    "[Surprise-wa]", "[Surprise-yo]", "[Dissatisfaction-hnn]",
+  ];
+  const VOC_CLIP_LIMITS = {{
+    "5": {{ durationSec: 5.0, frames: 124, maxSec: 4.85 }},
+    "10": {{ durationSec: 10.0, frames: 243, maxSec: 9.85 }},
+    "15": {{ durationSec: 15.0, frames: 362, maxSec: 14.85 }},
+  }};
+  const VOC_CELEB_RE = /(?:\\b(?:sound\\s+like|voice\\s+of|imitate|impersonate|mimic|impression\\s+of)\\s+(?:a\\s+celebrity|a\\s+famous\\s+actor|[A-Z][a-z]+\\s+[A-Z][a-z]+)|\\b(?:morgan\\s+freeman|scarlett\\s+johansson|david\\s+attenborough|james\\s+earl\\s+jones|samuel\\s+l\\.?\\s+jackson|keanu\\s+reeves|taylor\\s+swift|elon\\s+musk|barack\\s+obama|donald\\s+trump|arnold\\s+schwarzenegger|christopher\\s+walken|celebrity\\s+voice|famous\\s+actor)\\b)/i;
+  const VOC_VAGUE_RE = /\\b(?:nice|pleasant|good|great|awesome|cool\\s+voice|my\\s+favorite)\\b/i;
+  const VOC_CHEERFUL_RE = /\\b(?:cheerful|happy|excited|joyful|lively|upbeat|bubbly)\\b/i;
+  const VOC_NOLAUGH_RE = /\\b(?:without\\s+laughing|no\\s+laughing|no\\s+laughter|do\\s+not\\s+laugh)\\b/i;
+
+  const vocState = {{
+    status: null,
+    jobs: [],
+    voices: [],
+    activeTab: "design",
+    designEngine: "qwen3_tts",
+    synthMode: "ultimate_clone",
+    activeJobId: null,
+    statusPollTimer: null,
+    jobPollTimer: null,
+    statusPollInFlight: false,
+    jobPollInFlight: false,
+    uploading: false,
+    submitting: false,
+    cleanupUpload: null,
+    cleanupLatestJob: null,
+    loraClips: [],
+    lockTarget: null,
+    editTarget: null,
+    lastDownloadUrl: "",
+    lastColabUrl: "",
+  }};
+
+  function buildVocMediaUrl(objPath, download = false) {{
+    if (!objPath) return "";
+    let u = `/api/voice-studio/media?path=${{encodeURIComponent(String(objPath))}}`;
+    if (download) u += "&download=1";
+    return u;
+  }}
+
+  function slugifyVocId(raw) {{
+    let s = String(raw || "").toLowerCase().replace(/[^a-z0-9_-]+/g, "_").replace(/^[^a-z0-9]+/, "").replace(/_+/g, "_");
+    s = s.slice(0, 64).replace(/_+$/, "");
+    if (s.length < 2) s = "custom_voice";
+    return s;
+  }}
+
+  function pauseVoiceStudioPolling() {{
+    if (vocState.statusPollTimer) {{
+      clearTimeout(vocState.statusPollTimer);
+      vocState.statusPollTimer = null;
+    }}
+    if (vocState.jobPollTimer) {{
+      clearTimeout(vocState.jobPollTimer);
+      vocState.jobPollTimer = null;
+    }}
+  }}
+
+  function scheduleVocStatusPoll() {{
+    if (vocState.statusPollTimer) {{
+      clearTimeout(vocState.statusPollTimer);
+      vocState.statusPollTimer = null;
+    }}
+    if (kcState.activeWorkspace !== "voice") return;
+    vocState.statusPollTimer = setTimeout(async () => {{
+      vocState.statusPollTimer = null;
+      if (kcState.activeWorkspace !== "voice") return;
+      await loadVoiceStudioStatus();
+      if (kcState.activeWorkspace === "voice") scheduleVocStatusPoll();
+    }}, 3000);
+  }}
+
+  function scheduleVocJobPoll() {{
+    if (vocState.jobPollTimer) {{
+      clearTimeout(vocState.jobPollTimer);
+      vocState.jobPollTimer = null;
+    }}
+    if (kcState.activeWorkspace !== "voice" || !vocState.activeJobId) return;
+    vocState.jobPollTimer = setTimeout(async () => {{
+      vocState.jobPollTimer = null;
+      if (kcState.activeWorkspace !== "voice" || !vocState.activeJobId) return;
+      await pollActiveVoiceStudioJob();
+      if (kcState.activeWorkspace === "voice" && vocState.activeJobId) scheduleVocJobPoll();
+    }}, 2000);
+  }}
+
+  function insertVocInlineTag(targetInputId, tag) {{
+    const ta = $(targetInputId);
+    if (!ta) return;
+    const start = Number.isInteger(ta.selectionStart) ? ta.selectionStart : ta.value.length;
+    const end = Number.isInteger(ta.selectionEnd) ? ta.selectionEnd : ta.value.length;
+    const before = ta.value.slice(0, start);
+    const after = ta.value.slice(end);
+    const lead = before && !/\\s$/.test(before) ? " " : "";
+    const trail = after && !/^\\s/.test(after) ? " " : "";
+    ta.value = `${{before}}${{lead}}${{tag}}${{trail}}${{after}}`;
+    const pos = (before + lead + tag + trail).length;
+    ta.focus();
+    try {{ ta.setSelectionRange(pos, pos); }} catch (_e) {{}}
+    if (targetInputId === "vocSynthTextInput") renderVocClipFitPreview();
+  }}
+
+  function renderVocTagChipBars() {{
+    [
+      ["vocDesignTagChips", "vocDesignTextInput"],
+      ["vocSynthTagChips", "vocSynthTextInput"],
+    ].forEach(([containerId, inputId]) => {{
+      const box = $(containerId);
+      if (!box || box.dataset.hydrated === "1") return;
+      box.dataset.hydrated = "1";
+      box.textContent = "";
+      VOC_INLINE_TAGS.forEach((tag) => {{
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "voc-tag-chip";
+        btn.textContent = tag;
+        btn.title = `Insert VoxCPM2 non-verbal tag ${{tag}}`;
+        btn.addEventListener("click", () => insertVocInlineTag(inputId, tag));
+        box.appendChild(btn);
+      }});
+    }});
+  }}
+
+  function populateVocCharacterSelects() {{
+    const people = (state.library && Array.isArray(state.library.people)) ? state.library.people : [];
+    ["vocLockCharRefSelect", "vocEditCharRefSelect"].forEach((selId) => {{
+      const sel = $(selId);
+      if (!sel) return;
+      const prev = sel.value || "";
+      sel.textContent = "";
+      const noneOpt = document.createElement("option");
+      noneOpt.value = "";
+      noneOpt.textContent = "None (Unbound)";
+      sel.appendChild(noneOpt);
+      people.forEach((p) => {{
+        if (!p || !p.object_path) return;
+        const opt = document.createElement("option");
+        opt.value = p.object_path;
+        opt.textContent = p.name || p.object_path;
+        if (p.object_path === prev) opt.selected = true;
+        sel.appendChild(opt);
+      }});
+    }});
+  }}
+
+  function setVocWorkflowTab(tab) {{
+    const norm = (tab === "synthesize" || tab === "clean_lora") ? tab : "design";
+    vocState.activeTab = norm;
+    if ($("vocModeDesignBtn")) {{
+      $("vocModeDesignBtn").classList.toggle("active", norm === "design");
+      $("vocModeDesignBtn").setAttribute("aria-selected", String(norm === "design"));
+    }}
+    if ($("vocModeSynthBtn")) {{
+      $("vocModeSynthBtn").classList.toggle("active", norm === "synthesize");
+      $("vocModeSynthBtn").setAttribute("aria-selected", String(norm === "synthesize"));
+    }}
+    if ($("vocModeCleanLoraBtn")) {{
+      $("vocModeCleanLoraBtn").classList.toggle("active", norm === "clean_lora");
+      $("vocModeCleanLoraBtn").setAttribute("aria-selected", String(norm === "clean_lora"));
+    }}
+    if ($("vocPanelDesign")) $("vocPanelDesign").style.display = norm === "design" ? "block" : "none";
+    if ($("vocPanelSynthesize")) $("vocPanelSynthesize").style.display = norm === "synthesize" ? "block" : "none";
+    if ($("vocPanelCleanLora")) $("vocPanelCleanLora").style.display = norm === "clean_lora" ? "block" : "none";
+    if (norm === "synthesize") renderVocSynthPanel();
+    if (norm === "clean_lora") renderVocCleanLoraPanel();
+  }}
+
+  function formatVocSessionLabel(st) {{
+    if (!st || !st.configured) return {{ text: "Offline", dot: "" }};
+    const eff = String(st.effective_state || st.state || "offline").toLowerCase();
+    const ar = st.autorun || {{}};
+    if (st.is_stale || eff === "stale") return {{ text: "Offline (Session Lost)", dot: "warn" }};
+    if (eff === "ready") return {{ text: "Ready", dot: "online" }};
+    if (eff === "synthesizing") return {{ text: "Synthesizing", dot: "tally" }};
+    if (eff === "cleaning_audio") return {{ text: "Cleaning Audio", dot: "tally" }};
+    if (eff === "training_lora") return {{ text: "Training LoRA", dot: "tally" }};
+    if (eff === "loading_model") return {{ text: "Loading Model", dot: "warn" }};
+    if (eff === "downloading_models") return {{ text: "Downloading Models", dot: "warn" }};
+    if (eff === "installing_deps") return {{ text: "Installing Deps", dot: "warn" }};
+    if (eff === "booting") return {{ text: "Booting", dot: "warn" }};
+    if (eff === "shutting_down") return {{ text: "Shutting Down", dot: "warn" }};
+    if (eff === "error") return {{ text: "Error", dot: "warn" }};
+    if (ar.active) return {{ text: "Booting (Auto-Run)", dot: "warn" }};
+    return {{ text: "Offline", dot: "" }};
+  }}
+
+  function isVocLiveT4Blocked() {{
+    const st = vocState.status;
+    return Boolean(st && st.is_live && (st.gpu_tier === "t4_fp16_infer_only" || st.lora_training_available === false));
+  }}
+
+  function renderVocSessionBar() {{
+    const st = vocState.status;
+    const sess = (st && st.session) || null;
+    const ar = (st && st.autorun) || {{}};
+    const isLive = Boolean(st && st.is_live);
+    const arActive = Boolean(ar && ar.active);
+
+    const lbl = formatVocSessionLabel(st);
+    if ($("vocSessionStatusText")) $("vocSessionStatusText").textContent = lbl.text;
+    if ($("vocSessionDot")) $("vocSessionDot").className = lbl.dot ? `dot ${{lbl.dot}}` : "dot";
+
+    const tierBadge = $("vocGpuTierBadge");
+    if (tierBadge) {{
+      tierBadge.classList.remove("voc-tier-badge-t4", "voc-tier-badge-l4", "voc-tier-badge-a100");
+      if (isLive && st.gpu_tier) {{
+        const vramTxt = Number(st.gpu_vram_gib) > 0 ? ` · ${{Number(st.gpu_vram_gib).toFixed(1)}} GiB` : "";
+        tierBadge.textContent = `${{st.gpu_tier}}${{vramTxt}}`;
+        if (st.gpu_tier === "t4_fp16_infer_only") tierBadge.classList.add("voc-tier-badge-t4");
+        else if (st.gpu_tier === "l4_bf16_lora") tierBadge.classList.add("voc-tier-badge-l4");
+        else if (st.gpu_tier === "a100_bf16_full") tierBadge.classList.add("voc-tier-badge-a100");
+      }} else {{
+        tierBadge.textContent = "GPU: Offline";
+      }}
+    }}
+
+    const engBadge = $("vocActiveEngineBadge");
+    if (engBadge) {{
+      if (isLive && st.active_engine) {{
+        engBadge.textContent = `Engine: ${{st.active_engine}}`;
+        engBadge.style.display = "inline-flex";
+      }} else {{
+        engBadge.style.display = "none";
+      }}
+    }}
+
+    const loraBadge = $("vocLoraAvailBadge");
+    const t4Blocked = isVocLiveT4Blocked();
+    if (loraBadge) {{
+      loraBadge.classList.remove("voc-tier-badge-t4", "voc-tier-badge-l4");
+      if (isLive && st.lora_training_available) {{
+        loraBadge.textContent = "LoRA: Ready";
+        loraBadge.classList.add("voc-tier-badge-l4");
+      }} else if (t4Blocked) {{
+        loraBadge.textContent = "LoRA: Disabled (T4 16 GiB)";
+        loraBadge.classList.add("voc-tier-badge-t4");
+      }} else {{
+        loraBadge.textContent = "LoRA: Requires L4/A100";
+      }}
+    }}
+
+    const metaParts = [];
+    if (!st || !st.configured) {{
+      metaParts.push("Configure GCS bucket above to launch Colab Voice Studio.");
+    }} else if (st.is_stale) {{
+      metaParts.push(`Session heartbeat stale (${{Math.round(Number(st.age_sec || 0))}}s). Boot a fresh Colab session.`);
+    }} else if (isLive && sess) {{
+      if (st.gpu_name) metaParts.push(String(st.gpu_name));
+      const q = st.queue_summary || {{}};
+      if (q.inbox_count > 0) metaParts.push(`${{q.inbox_count}} queued`);
+      if (q.active_job_id) metaParts.push(`active: ${{q.active_job_id}}`);
+    }} else if (arActive && ar.message) {{
+      metaParts.push(String(ar.message));
+    }} else {{
+      const qCnt = Number((st && st.inbox_count) || 0);
+      metaParts.push(qCnt > 0 ? `${{qCnt}} job(s) queued — boot Colab to start.` : "Voice Studio Colab worker offline.");
+    }}
+    if ($("vocSessionMeta")) $("vocSessionMeta").textContent = metaParts.join(" · ");
+
+    const dlUrl = String(ar.download_url || vocState.lastDownloadUrl || "").trim();
+    const colabUrl = String(ar.colab_url || vocState.lastColabUrl || "").trim();
+    if (dlUrl) vocState.lastDownloadUrl = dlUrl;
+    if (colabUrl) vocState.lastColabUrl = colabUrl;
+
+    if ($("vocDownloadNotebookLink")) {{
+      $("vocDownloadNotebookLink").style.display = vocState.lastDownloadUrl ? "inline-flex" : "none";
+      if (vocState.lastDownloadUrl) $("vocDownloadNotebookLink").href = vocState.lastDownloadUrl;
+    }}
+    if ($("vocOpenColabTabLink")) {{
+      const showColab = Boolean(vocState.lastColabUrl && (isLive || ar.state === "opened" || arActive));
+      $("vocOpenColabTabLink").style.display = showColab ? "inline-flex" : "none";
+      if (vocState.lastColabUrl) $("vocOpenColabTabLink").href = vocState.lastColabUrl;
+    }}
+    if ($("vocShutdownGpuBtn")) $("vocShutdownGpuBtn").style.display = (isLive || arActive) ? "inline-flex" : "none";
+    if ($("vocStopAutorunBtn")) $("vocStopAutorunBtn").style.display = arActive ? "inline-flex" : "none";
+    if ($("vocBootOpenColabBtn")) $("vocBootOpenColabBtn").disabled = Boolean(isLive || arActive);
+    if ($("vocBootAutorunBtn")) $("vocBootAutorunBtn").disabled = Boolean(isLive || arActive);
+
+    if ($("vocEnableLoraCheck") && $("vocEnableLoraLabel")) {{
+      if (t4Blocked) {{
+        $("vocEnableLoraCheck").checked = false;
+        $("vocEnableLoraCheck").disabled = true;
+        $("vocEnableLoraLabel").classList.add("is-disabled");
+        $("vocEnableLoraLabel").title = st.lora_unavailable_reason || "LoRA disabled on T4 (16 GiB)";
+      }} else {{
+        $("vocEnableLoraCheck").disabled = Boolean(isLive || arActive);
+        $("vocEnableLoraLabel").classList.toggle("is-disabled", Boolean(isLive || arActive));
+      }}
+    }}
+    if ($("vocOptimizeCheck")) $("vocOptimizeCheck").disabled = Boolean(isLive || arActive);
+
+    renderVocCleanLoraPanel();
+  }}
+
+  function renderVocDesignPanel() {{
+    const isQwen = vocState.designEngine === "qwen3_tts";
+    if ($("vocDesignEngineQwenBtn")) $("vocDesignEngineQwenBtn").classList.toggle("active", isQwen);
+    if ($("vocDesignEngineVoxBtn")) $("vocDesignEngineVoxBtn").classList.toggle("active", !isQwen);
+    if ($("vocDesignRateBadge")) {{
+      $("vocDesignRateBadge").textContent = isQwen ? "Qwen3-TTS · 24 kHz" : "VoxCPM2 · 48 kHz";
+    }}
+    if ($("vocDesignLangWrap")) $("vocDesignLangWrap").style.display = isQwen ? "block" : "none";
+    if ($("vocNoLaughHelperBtn")) $("vocNoLaughHelperBtn").style.display = isQwen ? "inline-flex" : "none";
+    if ($("vocDesignTagChips")) $("vocDesignTagChips").style.display = isQwen ? "none" : "flex";
+    if ($("vocDesignAdvancedDetails")) $("vocDesignAdvancedDetails").style.display = isQwen ? "none" : "block";
+    if ($("vocDesignFormulaHint")) {{
+      $("vocDesignFormulaHint").textContent = isQwen
+        ? "Formula: Gender · Age · Pitch · Rate · Timbre/Emotion (<= 500 chars)"
+        : "VoxCPM2 control prompt (inner () stripped automatically; normalize=False)";
+    }}
+    updateVocDesignLint();
+  }}
+
+  function updateVocDesignLint() {{
+    const isQwen = vocState.designEngine === "qwen3_tts";
+    const raw = $("vocDesignInstructInput") ? $("vocDesignInstructInput").value : "";
+    const trimmed = raw.trim();
+    const counter = $("vocDesignCharCounter");
+    const lintBar = $("vocDesignLintBar");
+    const lintMsgs = $("vocDesignLintMessages");
+
+    if (counter) {{
+      if (isQwen) {{
+        counter.style.display = "inline";
+        counter.textContent = `${{trimmed.length}} / 500`;
+        counter.classList.toggle("over", trimmed.length > 500);
+      }} else {{
+        counter.style.display = "inline";
+        counter.textContent = `${{trimmed.length}} chars`;
+        counter.classList.remove("over");
+      }}
+    }}
+
+    const warnings = [];
+    let hasError = false;
+    if (isQwen) {{
+      if (trimmed.length > 500) {{
+        hasError = true;
+        warnings.push({{ code: "INVALID_VOICE_DESIGN_INSTRUCT", sev: "error", msg: `Description is ${{trimmed.length}} chars (exceeds 500-char official Qwen3-TTS limit).` }});
+      }}
+      if (VOC_CELEB_RE.test(trimmed)) {{
+        hasError = true;
+        warnings.push({{ code: "INVALID_VOICE_DESIGN_INSTRUCT", sev: "error", msg: "Do not request celebrity or real-actor imitation; describe original vocal qualities." }});
+      }}
+      if (VOC_VAGUE_RE.test(trimmed)) {{
+        warnings.push({{ code: "VAGUE_INSTRUCT", sev: "warn", msg: "Avoid vague adjectives ('nice', 'pleasant'); use concrete pitch, pace, age, and timbre." }});
+      }}
+      if (VOC_CHEERFUL_RE.test(trimmed) && !VOC_NOLAUGH_RE.test(trimmed)) {{
+        warnings.push({{ code: "LAUGH_GUARD", sev: "warn", msg: "Cheerful/excited VoiceDesign prompts without 'without laughing' may trigger spontaneous laughter." }});
+      }}
+    }} else {{
+      if (/[()（）]/.test(trimmed)) {{
+        const stripped = trimmed.replace(/[()（）]+/g, "").replace(/\\s+/g, " ").trim();
+        warnings.push({{ code: "PAREN_STRIP", sev: "warn", msg: `Parentheses will be stripped before VoxCPM2 wire formatting -> "(${{stripped}})"` }});
+      }}
+    }}
+
+    if (lintBar && lintMsgs) {{
+      if (!warnings.length) {{
+        lintBar.style.display = "none";
+        lintBar.classList.remove("has-error");
+        lintMsgs.textContent = "";
+      }} else {{
+        lintBar.style.display = "flex";
+        lintBar.classList.toggle("has-error", hasError);
+        lintMsgs.textContent = "";
+        warnings.forEach((w) => {{
+          const row = document.createElement("div");
+          row.className = w.sev === "error" ? "img-lint-item error" : "img-lint-item";
+          const codeEl = document.createElement("span");
+          codeEl.className = "img-lint-code";
+          codeEl.textContent = `[${{w.code}}]`;
+          row.appendChild(codeEl);
+          row.appendChild(document.createTextNode(w.msg));
+          lintMsgs.appendChild(row);
+        }});
+      }}
+    }}
+  }}
+
+  function getSelectedVocSynthVoice() {{
+    const sel = $("vocSynthVoiceSelect");
+    if (!sel || !sel.value) return null;
+    return (vocState.voices || []).find((v) => (v.structured ? v.voice_id : v.object_path) === sel.value) || null;
+  }}
+
+  function renderVocSynthVoiceSelect() {{
+    const sel = $("vocSynthVoiceSelect");
+    if (!sel) return;
+    const prev = sel.value || "";
+    sel.textContent = "";
+    const voices = vocState.voices || [];
+    if (!voices.length) {{
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "No voices in refs/voices/ yet";
+      sel.appendChild(opt);
+      renderVocSynthPanel();
+      return;
+    }}
+    voices.forEach((v) => {{
+      const key = v.structured ? v.voice_id : v.object_path;
+      const opt = document.createElement("option");
+      opt.value = key;
+      const lbl = v.structured ? (v.display_name || v.voice_label || v.name) : (v.display_name || v.name);
+      const kindTag = v.structured ? (v.has_lora ? "[Structured · LoRA]" : "[Structured]") : "[Flat Legacy]";
+      const durTxt = Number.isFinite(Number(v.duration_sec)) ? ` · ${{Number(v.duration_sec).toFixed(1)}}s` : "";
+      opt.textContent = `${{lbl}} ${{kindTag}}${{durTxt}}`;
+      if (key === prev) opt.selected = true;
+      sel.appendChild(opt);
+    }});
+    if (!sel.value && sel.options.length) sel.selectedIndex = 0;
+    hydrateVocSynthFromSelectedVoice();
+    renderVocSynthPanel();
+  }}
+
+  function hydrateVocSynthFromSelectedVoice() {{
+    const v = getSelectedVocSynthVoice();
+    if (!v) return;
+    if ($("vocSynthRefTextInput") && v.ref_text) {{
+      $("vocSynthRefTextInput").value = v.ref_text;
+    }}
+    if ($("vocSynthLangSelect") && v.language) {{
+      const opts = Array.from($("vocSynthLangSelect").options).map((o) => o.value);
+      if (opts.includes(v.language)) $("vocSynthLangSelect").value = v.language;
+    }}
+  }}
+
+  function renderVocSynthPanel() {{
+    const mode = vocState.synthMode;
+    const isUltimate = mode === "ultimate_clone";
+    const isControllable = mode === "controllable_clone";
+    const isQwenBase = mode === "voice_clone";
+
+    if ($("vocSynthModeUltimateBtn")) $("vocSynthModeUltimateBtn").classList.toggle("active", isUltimate);
+    if ($("vocSynthModeControllableBtn")) $("vocSynthModeControllableBtn").classList.toggle("active", isControllable);
+    if ($("vocSynthModeQwenBaseBtn")) $("vocSynthModeQwenBaseBtn").classList.toggle("active", isQwenBase);
+    if ($("vocSynthRateBadge")) {{
+      $("vocSynthRateBadge").textContent = isQwenBase ? "Qwen3-TTS 1.7B-Base · 24 kHz" : "VoxCPM2 · 48 kHz";
+    }}
+
+    const ctrlLbl = $("vocSynthControlLabel");
+    const ctrlInput = $("vocSynthControlInput");
+    const guardNote = $("vocSynthControlGuardNote");
+    if (ctrlInput && ctrlLbl && guardNote) {{
+      if (isControllable) {{
+        ctrlLbl.style.display = "block";
+        ctrlInput.style.display = "block";
+        ctrlInput.disabled = false;
+        guardNote.style.display = "none";
+      }} else if (isUltimate) {{
+        ctrlLbl.style.display = "none";
+        ctrlInput.style.display = "none";
+        ctrlInput.disabled = true;
+        ctrlInput.value = "";
+        guardNote.style.display = "block";
+        guardNote.textContent = "Mood cue disabled in Ultimate Cloning (prevents VoxCPM2 from speaking control text aloud — switch to Controllable Cloning for acting cues).";
+        guardNote.title = guardNote.textContent;
+      }} else {{
+        ctrlLbl.style.display = "none";
+        ctrlInput.style.display = "none";
+        ctrlInput.disabled = true;
+        ctrlInput.value = "";
+        guardNote.style.display = "block";
+        guardNote.textContent = "Qwen3-TTS 1.7B-Base does not support instruct mood steering — switch to VoxCPM2 Controllable Cloning.";
+        guardNote.title = guardNote.textContent;
+      }}
+    }}
+
+    const xvecChecked = Boolean($("vocSynthXvecCheck") && $("vocSynthXvecCheck").checked);
+    if ($("vocSynthRefTextWrap")) {{
+      $("vocSynthRefTextWrap").style.display = isControllable ? "none" : "block";
+    }}
+    if ($("vocSynthRefTextInput")) {{
+      $("vocSynthRefTextInput").disabled = isQwenBase && xvecChecked;
+    }}
+    if ($("vocSynthLangWrap")) $("vocSynthLangWrap").style.display = isQwenBase ? "block" : "none";
+    if ($("vocSynthXvecWrap")) $("vocSynthXvecWrap").style.display = isQwenBase ? "block" : "none";
+    if ($("vocSynthTagChips")) $("vocSynthTagChips").style.display = isQwenBase ? "none" : "flex";
+
+    const v = getSelectedVocSynthVoice();
+    if ($("vocSynthVoiceMeta")) {{
+      if (!v) {{
+        $("vocSynthVoiceMeta").textContent = "Select a voice from refs/voices/";
+      }} else {{
+        const bits = [
+          v.structured ? `voice_id: ${{v.voice_id}}` : `flat: ${{v.name}}`,
+          v.origin ? String(v.origin) : "",
+          Number(v.sample_rate) > 0 ? `${{Math.round(Number(v.sample_rate) / 1000)}} kHz` : "",
+          v.language ? String(v.language) : "",
+          v.has_lora ? "LoRA ready" : "",
+          v.default_character_ref ? `linked: ${{String(v.default_character_ref).split("/").pop()}}` : "",
+        ].filter(Boolean);
+        $("vocSynthVoiceMeta").textContent = bits.join(" · ");
+      }}
+    }}
+    if ($("vocSynthUseLoraWrap") && $("vocSynthUseLoraCheck")) {{
+      const canLora = Boolean(!isQwenBase && v && v.has_lora);
+      $("vocSynthUseLoraWrap").style.display = canLora ? "block" : "none";
+      $("vocSynthUseLoraCheck").disabled = !canLora;
+      if (!canLora) $("vocSynthUseLoraCheck").checked = false;
+    }}
+    renderVocClipFitPreview();
+  }}
+
+  function renderVocClipFitPreview(explicitDurationSec = null) {{
+    const box = $("vocSynthClipFitPreview");
+    const sel = $("vocSynthClipTierSelect");
+    if (!box || !sel) return;
+    const tierKey = sel.value || "";
+    box.classList.remove("fits", "overflow");
+    if (!tierKey || !VOC_CLIP_LIMITS[tierKey]) {{
+      box.textContent = "No MiniMax-H3 clip duration gate selected.";
+      return;
+    }}
+    const tier = VOC_CLIP_LIMITS[tierKey];
+    let measSec = (typeof explicitDurationSec === "number" && Number.isFinite(explicitDurationSec) && explicitDurationSec > 0)
+      ? explicitDurationSec
+      : null;
+    let srcLabel = "Measured audio";
+    if (measSec === null) {{
+      const latestSynth = (vocState.jobs || []).find(
+        (j) => j.job_type === "voice_synthesize" && j.status === "completed" && Array.isArray(j.outputs) && j.outputs.length && Number(j.outputs[0].duration_sec) > 0
+      );
+      if (latestSynth) {{
+        measSec = Number(latestSynth.outputs[0].duration_sec);
+        srcLabel = `Latest synth (${{latestSynth.job_id}})`;
+      }}
+    }}
+    if (measSec !== null) {{
+      if (measSec <= tier.maxSec) {{
+        const headroom = (tier.maxSec - measSec).toFixed(2);
+        box.classList.add("fits");
+        box.textContent = `Fits ${{tier.durationSec}}s (${{tier.frames}}f) · ${{srcLabel}}: ${{measSec.toFixed(2)}}s (${{headroom}}s headroom under ${{tier.maxSec.toFixed(2)}}s ceiling)`;
+      }} else {{
+        const excess = (measSec - tier.maxSec).toFixed(2);
+        const recTier = measSec <= 9.85 ? "10s (243f)" : (measSec <= 14.85 ? "15s (362f)" : "split into 2 clips");
+        box.classList.add("overflow");
+        box.textContent = `DIALOGUE_EXCEEDS_CLIP_DURATION · ${{srcLabel}}: ${{measSec.toFixed(2)}}s exceeds ${{tier.durationSec}}s (${{tier.maxSec.toFixed(2)}}s max) by +${{excess}}s — recommend ${{recTier}}.`;
+      }}
+      return;
+    }}
+    const typedText = ($("vocSynthTextInput") ? $("vocSynthTextInput").value : "").trim();
+    const words = typedText ? typedText.split(/\\s+/).filter(Boolean).length : 0;
+    if (words > 0) {{
+      const estSec = words / 2.6;
+      if (estSec > tier.maxSec) {{
+        box.classList.add("overflow");
+        box.textContent = `Estimated ~${{estSec.toFixed(1)}}s (${{words}} words) may exceed ${{tier.durationSec}}s (${{tier.maxSec.toFixed(2)}}s ceiling) — consider ${{estSec <= 9.85 ? "10s (243f)" : "15s (362f)"}}.`;
+      }} else {{
+        box.classList.add("fits");
+        box.textContent = `Estimated ~${{estSec.toFixed(1)}}s (${{words}} words) fits ${{tier.durationSec}}s (${{tier.frames}}f · max ${{tier.maxSec.toFixed(2)}}s).`;
+      }}
+    }} else {{
+      box.textContent = `${{tier.durationSec}}s (${{tier.frames}}f) window · max ${{tier.maxSec.toFixed(2)}}s dialogue (0.15s safety margin).`;
+    }}
+  }}
+
+  function renderVocCleanLoraPanel() {{
+    const up = vocState.cleanupUpload;
+    if ($("vocCleanupUploadedMeta")) {{
+      $("vocCleanupUploadedMeta").textContent = up
+        ? `Uploaded: ${{up.filename}} (${{Number(up.duration_sec || 0).toFixed(2)}}s · ${{up.gcs_object_path}})`
+        : "No raw audio uploaded yet.";
+    }}
+    if ($("vocCleanupRunBtn")) $("vocCleanupRunBtn").disabled = !up || vocState.submitting;
+
+    const cleanJob = vocState.cleanupLatestJob || (vocState.jobs || []).find(
+      (j) => j.job_type === "voice_cleanup" && j.status === "completed" && Array.isArray(j.outputs) && j.outputs.length
+    );
+    const resWrap = $("vocCleanupResultWrap");
+    if (resWrap) {{
+      if (cleanJob && cleanJob.outputs && cleanJob.outputs[0]) {{
+        const out0 = cleanJob.outputs[0];
+        resWrap.style.display = "block";
+        if ($("vocCleanupPreviewAudio")) {{
+          const srcUrl = out0.preview_url || buildVocMediaUrl(out0.gcs_object_path);
+          if ($("vocCleanupPreviewAudio").getAttribute("src") !== srcUrl) {{
+            $("vocCleanupPreviewAudio").src = srcUrl;
+          }}
+        }}
+        const mRow = $("vocCleanupMetricsRow");
+        if (mRow) {{
+          mRow.textContent = "";
+          const m = out0.audio_metrics || {{}};
+          const chips = [
+            Number(out0.duration_sec) > 0 ? `${{Number(out0.duration_sec).toFixed(2)}}s` : "",
+            Number(out0.sample_rate) > 0 ? `${{Math.round(Number(out0.sample_rate) / 1000)}} kHz` : "",
+            m.measured_lufs !== undefined ? `${{Number(m.measured_lufs).toFixed(1)}} LUFS` : "",
+            m.measured_true_peak_dbfs !== undefined ? `Peak ${{Number(m.measured_true_peak_dbfs).toFixed(1)}} dBFS` : "",
+            m.measured_trailing_silence_sec !== undefined ? `Tail ${{Number(m.measured_trailing_silence_sec).toFixed(2)}}s` : "",
+          ].filter(Boolean);
+          chips.forEach((c) => {{
+            const sp = document.createElement("span");
+            sp.className = "meta-chip";
+            sp.textContent = c;
+            mRow.appendChild(sp);
+          }});
+        }}
+      }} else {{
+        resWrap.style.display = "none";
+      }}
+    }}
+
+    // LoRA T4 guard & clip duration meter
+    const t4Blocked = isVocLiveT4Blocked();
+    const t4Banner = $("vocLoraT4GuardBanner");
+    if (t4Banner) {{
+      t4Banner.style.display = t4Blocked ? "block" : "none";
+      if (t4Blocked && vocState.status && vocState.status.lora_unavailable_reason) {{
+        t4Banner.textContent = vocState.status.lora_unavailable_reason;
+      }}
+    }}
+
+    const clipsList = $("vocLoraClipsList");
+    if (clipsList) {{
+      clipsList.textContent = "";
+      vocState.loraClips.forEach((clip, idx) => {{
+        const row = document.createElement("div");
+        row.className = "voc-lora-row";
+        const top = document.createElement("div");
+        top.className = "voc-lora-row-top";
+        const info = document.createElement("span");
+        info.textContent = `#${{idx + 1}} · ${{clip.filename}} (${{Number(clip.duration || 0).toFixed(1)}}s)`;
+        const rmBtn = document.createElement("button");
+        rmBtn.type = "button";
+        rmBtn.className = "btn-xs btn-ghost";
+        rmBtn.textContent = "×";
+        rmBtn.addEventListener("click", () => {{
+          vocState.loraClips.splice(idx, 1);
+          renderVocCleanLoraPanel();
+        }});
+        top.appendChild(info);
+        top.appendChild(rmBtn);
+        const inp = document.createElement("input");
+        inp.type = "text";
+        inp.value = clip.text || "";
+        inp.placeholder = "Sentence-cased verbatim transcript for this clip...";
+        inp.addEventListener("input", () => {{ clip.text = inp.value; }});
+        row.appendChild(top);
+        row.appendChild(inp);
+        clipsList.appendChild(row);
+      }});
+    }}
+
+    const totalSec = vocState.loraClips.reduce((acc, c) => acc + Math.max(0, Number(c.duration || 0)), 0);
+    const meter = $("vocLoraDurationMeter");
+    if (meter) {{
+      const okDur = totalSec >= 60.0;
+      meter.classList.toggle("ready", okDur);
+      meter.classList.toggle("short", !okDur);
+      meter.textContent = okDur
+        ? `${{totalSec.toFixed(1)}}s total across ${{vocState.loraClips.length}} clip(s) — meets >= 60s minimum (recommended 5–10 min).`
+        : `${{totalSec.toFixed(1)}}s / 60s min (${{vocState.loraClips.length}} clips; add at least ${{(60.0 - totalSec).toFixed(1)}}s more clean speech).`;
+    }}
+    if ($("vocLoraSubmitBtn")) {{
+      $("vocLoraSubmitBtn").disabled = Boolean(t4Blocked || vocState.submitting || totalSec < 60.0);
+    }}
+  }}
+
+  function renderVocActiveJobBanner() {{
+    const banner = $("vocActiveJobBanner");
+    const textEl = $("vocActiveJobText");
+    const fillEl = $("vocActiveJobBarFill");
+    const cancelBtn = $("vocCancelActiveJobBtn");
+    if (!banner || !textEl) return;
+
+    const active = vocState.activeJobId
+      ? vocState.jobs.find((j) => j.job_id === vocState.activeJobId)
+      : vocState.jobs.find((j) => j.status === "running" || j.status === "queued");
+
+    if (!active || (active.status !== "queued" && active.status !== "running")) {{
+      banner.classList.remove("show");
+      return;
+    }}
+    vocState.activeJobId = active.job_id;
+    banner.classList.add("show");
+    const prog = active.progress || {{}};
+    if (active.status === "queued") {{
+      textEl.textContent = `Queued (${{active.job_id}} · ${{active.job_type}}) — ${{prog.message || "waiting for Colab worker"}}`;
+      if (fillEl) fillEl.style.width = "10%";
+    }} else {{
+      const cur = Number(prog.step_current || 0);
+      const tot = Number(prog.step_total || 1);
+      const pct = tot > 0 ? Math.max(8, Math.min(100, Math.round((cur / tot) * 100))) : 35;
+      textEl.textContent = `Running (${{active.job_type}} · ${{active.engine}}) — ${{prog.message || `${{cur}}/${{tot}}`}}${{active.cancel_requested ? " · Cancelling..." : ""}}`;
+      if (fillEl) fillEl.style.width = `${{pct}}%`;
+    }}
+    if (cancelBtn) cancelBtn.disabled = Boolean(active.cancel_requested && active.status === "running");
+  }}
+
+  function renderVocJobsList() {{
+    const list = $("vocJobsList");
+    const badge = $("vocJobsCountBadge");
+    if (!list) return;
+    const jobs = vocState.jobs || [];
+    if (badge) badge.textContent = String(jobs.length);
+    list.textContent = "";
+
+    if (!jobs.length) {{
+      const empty = document.createElement("div");
+      empty.className = "empty-state";
+      const h3 = document.createElement("h3");
+      h3.textContent = "No Voice Studio jobs yet";
+      const p = document.createElement("p");
+      p.textContent = "Design a voice from text, synthesize dialogue, or clean/train your own voice on the left.";
+      empty.appendChild(h3);
+      empty.appendChild(p);
+      list.appendChild(empty);
+      renderVocActiveJobBanner();
+      return;
+    }}
+
+    jobs.forEach((job) => {{
+      const card = document.createElement("article");
+      card.className = "img-job-card";
+      card.dataset.vocJobId = String(job.job_id || "");
+
+      const head = document.createElement("div");
+      head.className = "img-job-head";
+
+      const badges = document.createElement("div");
+      badges.className = "img-job-badges";
+      const stLower = String(job.status || "queued").toLowerCase();
+      const stBadge = document.createElement("span");
+      stBadge.className = `img-status-badge ${{stLower}}`;
+      stBadge.textContent = stLower;
+      badges.appendChild(stBadge);
+
+      const typeChip = document.createElement("span");
+      typeChip.className = "meta-chip";
+      typeChip.textContent = `${{job.job_type}} · ${{job.engine}}`;
+      badges.appendChild(typeChip);
+
+      if (job.synthesis_mode) {{
+        const modeChip = document.createElement("span");
+        modeChip.className = "meta-chip";
+        modeChip.textContent = String(job.synthesis_mode);
+        badges.appendChild(modeChip);
+      }}
+
+      const headActions = document.createElement("div");
+      headActions.style.cssText = "display:flex;gap:6px;align-items:center;";
+      if (stLower === "queued" || stLower === "running") {{
+        const cBtn = document.createElement("button");
+        cBtn.type = "button";
+        cBtn.className = "btn-xs btn-amber";
+        cBtn.textContent = job.cancel_requested ? "Cancelling..." : "Cancel";
+        cBtn.disabled = Boolean(job.cancel_requested && stLower === "running");
+        cBtn.addEventListener("click", () => cancelVoiceStudioJob(job.job_id));
+        headActions.appendChild(cBtn);
+      }}
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn-xs btn-ghost";
+      delBtn.textContent = "Delete";
+      delBtn.addEventListener("click", () => deleteVoiceStudioJob(job.job_id));
+      headActions.appendChild(delBtn);
+
+      head.appendChild(badges);
+      head.appendChild(headActions);
+      card.appendChild(head);
+
+      const params = job.params || {{}};
+      const summaryText = params.instruct || params.control || params.text || params.source_gcs_path || job.job_id;
+      const promptEl = document.createElement("div");
+      promptEl.className = "img-job-prompt";
+      promptEl.textContent = String(Array.isArray(summaryText) ? summaryText.join(" ") : summaryText);
+      card.appendChild(promptEl);
+
+      if (job.error && (job.error.message || job.error.code)) {{
+        const errEl = document.createElement("div");
+        errEl.className = "img-job-error";
+        errEl.textContent = `[${{job.error.code || "ERROR"}}] ${{job.error.message || ""}}`;
+        card.appendChild(errEl);
+      }}
+
+      const outputs = Array.isArray(job.outputs) ? job.outputs : [];
+      if (outputs.length) {{
+        const takesWrap = document.createElement("div");
+        takesWrap.className = "voc-takes-list";
+        outputs.forEach((out, idx) => {{
+          const outIdx = Number.isInteger(out.index) ? out.index : idx;
+          const tc = document.createElement("div");
+          tc.className = "voc-take-card";
+
+          const tHead = document.createElement("div");
+          tHead.className = "voc-take-head";
+          const tChips = document.createElement("div");
+          tChips.className = "voc-chip-row";
+          const lbl = document.createElement("strong");
+          lbl.style.fontSize = "12px";
+          lbl.textContent = `Take ${{outIdx + 1}} · ${{out.filename || `take_${{outIdx}}.wav`}}`;
+          tChips.appendChild(lbl);
+          if (Number(out.duration_sec) > 0) {{
+            const dChip = document.createElement("span");
+            dChip.className = "meta-chip";
+            dChip.textContent = `${{Number(out.duration_sec).toFixed(2)}}s`;
+            tChips.appendChild(dChip);
+          }}
+          if (Number(out.sample_rate) > 0) {{
+            const srChip = document.createElement("span");
+            srChip.className = "meta-chip";
+            srChip.textContent = `${{Math.round(Number(out.sample_rate) / 1000)}} kHz`;
+            tChips.appendChild(srChip);
+          }}
+          if (out.seed !== undefined && out.seed !== null) {{
+            const sdChip = document.createElement("span");
+            sdChip.className = "meta-chip";
+            sdChip.textContent = `seed ${{out.seed}}`;
+            tChips.appendChild(sdChip);
+          }}
+          if (out.clip_duration_check) {{
+            const cc = out.clip_duration_check;
+            const fitChip = document.createElement("span");
+            fitChip.className = "meta-chip";
+            if (cc.fits) {{
+              fitChip.classList.add("voc-tier-badge-l4");
+              fitChip.textContent = `Fits ${{cc.target_clip_duration_sec}}s (${{cc.target_num_frames}}f)`;
+            }} else {{
+              fitChip.style.cssText = "background:rgba(220,38,38,0.16);color:#fecaca;border-color:rgba(239,68,68,0.5);";
+              fitChip.textContent = `Overflow +${{Number(cc.excess_sec || 0).toFixed(2)}}s`;
+              fitChip.title = cc.message || "DIALOGUE_EXCEEDS_CLIP_DURATION";
+            }}
+            tChips.appendChild(fitChip);
+          }}
+
+          const tBtns = document.createElement("div");
+          tBtns.className = "voc-chip-row";
+          const lockBtn = document.createElement("button");
+          lockBtn.type = "button";
+          lockBtn.className = "btn-xs btn-success";
+          lockBtn.dataset.action = "lock-voice";
+          lockBtn.textContent = "Lock Voice to Character";
+          lockBtn.addEventListener("click", () => openVocLockModal(job, outIdx));
+          tBtns.appendChild(lockBtn);
+
+          const dlLink = document.createElement("a");
+          dlLink.className = "btn-xs btn-ghost";
+          dlLink.style.textDecoration = "none";
+          dlLink.href = out.download_url || buildVocMediaUrl(out.gcs_object_path, true);
+          dlLink.download = out.filename || "take.wav";
+          dlLink.textContent = "Download WAV";
+          tBtns.appendChild(dlLink);
+
+          tHead.appendChild(tChips);
+          tHead.appendChild(tBtns);
+          tc.appendChild(tHead);
+
+          const audioEl = document.createElement("audio");
+          audioEl.className = "voc-audio-player";
+          audioEl.controls = true;
+          audioEl.preload = "none";
+          audioEl.src = out.preview_url || buildVocMediaUrl(out.gcs_object_path);
+          tc.appendChild(audioEl);
+
+          takesWrap.appendChild(tc);
+        }});
+        card.appendChild(takesWrap);
+      }}
+
+      list.appendChild(card);
+    }});
+
+    renderVocActiveJobBanner();
+    renderVocClipFitPreview();
+    renderVocCleanLoraPanel();
+  }}
+
+  function renderVocVoicesList() {{
+    const list = $("vocVoicesList");
+    const badge = $("vocVoicesCountBadge");
+    if (!list) return;
+    const voices = vocState.voices || [];
+    if (badge) badge.textContent = String(voices.length);
+    list.textContent = "";
+
+    if (!voices.length) {{
+      const empty = document.createElement("div");
+      empty.className = "empty-state";
+      const h3 = document.createElement("h3");
+      h3.textContent = "No voices in refs/voices/ yet";
+      const p = document.createElement("p");
+      p.textContent = "Lock a designed or cleaned take, or upload a voice sample in Reference Library -> Voices.";
+      empty.appendChild(h3);
+      empty.appendChild(p);
+      list.appendChild(empty);
+      return;
+    }}
+
+    voices.forEach((v) => {{
+      const card = document.createElement("div");
+      card.className = "voc-voice-card";
+      card.dataset.voiceKey = String(v.structured ? v.voice_id : v.object_path);
+
+      const head = document.createElement("div");
+      head.className = "voc-voice-head";
+      const titleWrap = document.createElement("div");
+      const tSpan = document.createElement("span");
+      tSpan.className = "voc-voice-title";
+      tSpan.textContent = v.structured ? (v.display_name || v.voice_label || v.name) : (v.display_name || v.name);
+      titleWrap.appendChild(tSpan);
+      const slugSpan = document.createElement("span");
+      slugSpan.className = "voc-voice-slug";
+      slugSpan.textContent = v.structured ? `@${{v.voice_id}}` : `(flat: ${{v.name}})`;
+      titleWrap.appendChild(slugSpan);
+
+      const acts = document.createElement("div");
+      acts.className = "voc-chip-row";
+      const useBtn = document.createElement("button");
+      useBtn.type = "button";
+      useBtn.className = "btn-xs btn-blue";
+      useBtn.textContent = "Use in Synthesize";
+      useBtn.addEventListener("click", () => {{
+        setVocWorkflowTab("synthesize");
+        if ($("vocSynthVoiceSelect")) {{
+          $("vocSynthVoiceSelect").value = v.structured ? v.voice_id : v.object_path;
+          hydrateVocSynthFromSelectedVoice();
+          renderVocSynthPanel();
+        }}
+      }});
+      acts.appendChild(useBtn);
+
+      if (v.structured) {{
+        const editBtn = document.createElement("button");
+        editBtn.type = "button";
+        editBtn.className = "btn-xs btn-ghost";
+        editBtn.textContent = "Edit";
+        editBtn.addEventListener("click", () => openVocEditVoiceModal(v));
+        acts.appendChild(editBtn);
+      }}
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn-xs btn-danger";
+      delBtn.textContent = "Delete";
+      delBtn.addEventListener("click", () => deleteVoiceStudioVoice(v));
+      acts.appendChild(delBtn);
+
+      head.appendChild(titleWrap);
+      head.appendChild(acts);
+      card.appendChild(head);
+
+      const chips = document.createElement("div");
+      chips.className = "voc-chip-row";
+      [
+        v.structured ? "Structured" : "Legacy Flat",
+        v.origin || "",
+        Number(v.duration_sec) > 0 ? `${{Number(v.duration_sec).toFixed(1)}}s` : "",
+        Number(v.sample_rate) > 0 ? `${{Math.round(Number(v.sample_rate) / 1000)}} kHz` : "",
+        v.language || "",
+        v.has_lora ? "LoRA" : "",
+        v.cleanup_applied ? "Cleaned" : "",
+        v.default_character_ref ? `Char: ${{String(v.default_character_ref).split("/").pop()}}` : "",
+      ].filter(Boolean).forEach((txt) => {{
+        const sp = document.createElement("span");
+        sp.className = "meta-chip";
+        sp.textContent = txt;
+        chips.appendChild(sp);
+      }});
+      card.appendChild(chips);
+
+      const audioEl = document.createElement("audio");
+      audioEl.className = "voc-audio-player";
+      audioEl.controls = true;
+      audioEl.preload = "none";
+      audioEl.src = v.preview_url || v.media_url || buildVocMediaUrl(v.object_path);
+      card.appendChild(audioEl);
+
+      list.appendChild(card);
+    }});
+  }}
+
+  async function loadVoiceStudioStatus() {{
+    if (vocState.statusPollInFlight) return;
+    vocState.statusPollInFlight = true;
+    try {{
+      const st = await apiFetch("/api/voice-studio/status");
+      vocState.status = st;
+      renderVocSessionBar();
+      if (Array.isArray(st.reconciled_job_ids) && st.reconciled_job_ids.length > 0) {{
+        await loadVoiceStudioJobs();
+      }}
+    }} catch (err) {{
+      if (kcState.activeWorkspace === "voice" && $("vocSessionMeta")) {{
+        $("vocSessionMeta").textContent = err.message || "Unable to read Voice Studio status.";
+      }}
+    }} finally {{
+      vocState.statusPollInFlight = false;
+    }}
+  }}
+
+  async function loadVoiceStudioJobs() {{
+    try {{
+      const res = await apiFetch("/api/voice-studio/jobs?limit=50");
+      vocState.jobs = Array.isArray(res.jobs) ? res.jobs : [];
+      const active = vocState.jobs.find((j) => j.status === "running" || j.status === "queued");
+      vocState.activeJobId = active ? active.job_id : null;
+      renderVocJobsList();
+      renderVocSessionBar();
+      if (vocState.activeJobId && kcState.activeWorkspace === "voice") {{
+        scheduleVocJobPoll();
+      }}
+    }} catch (err) {{
+      if (kcState.activeWorkspace === "voice") showAlert(err.message || "Failed to load Voice Studio jobs.", "error");
+    }}
+  }}
+
+  async function loadVoiceStudioVoices() {{
+    try {{
+      const res = await apiFetch("/api/voice-studio/voices");
+      vocState.voices = Array.isArray(res.voices) ? res.voices : [];
+      kcState.voices = vocState.voices.slice();
+      renderVocVoicesList();
+      renderVocSynthVoiceSelect();
+    }} catch (err) {{
+      if (kcState.activeWorkspace === "voice") showAlert(err.message || "Failed to load Voice Studio voices.", "error");
+    }}
+  }}
+
+  async function pollActiveVoiceStudioJob() {{
+    if (!vocState.activeJobId || vocState.jobPollInFlight) return;
+    vocState.jobPollInFlight = true;
+    const jid = vocState.activeJobId;
+    try {{
+      const res = await apiFetch(`/api/voice-studio/jobs/${{encodeURIComponent(jid)}}`);
+      const updated = res && res.job;
+      if (updated) {{
+        const idx = vocState.jobs.findIndex((j) => j.job_id === jid);
+        if (idx >= 0) vocState.jobs[idx] = updated;
+        else vocState.jobs.unshift(updated);
+        if (updated.status !== "queued" && updated.status !== "running") {{
+          vocState.activeJobId = null;
+          if (updated.job_type === "voice_cleanup" && updated.status === "completed") {{
+            vocState.cleanupLatestJob = updated;
+          }}
+          await loadVoiceStudioJobs();
+          return;
+        }}
+        renderVocActiveJobBanner();
+        renderVocSessionBar();
+      }}
+    }} catch (_err) {{
+    }} finally {{
+      vocState.jobPollInFlight = false;
+    }}
+  }}
+
+  function enterVoiceStudioWorkspace() {{
+    renderVocTagChipBars();
+    populateVocCharacterSelects();
+    renderVocDesignPanel();
+    renderVocSynthPanel();
+    renderVocCleanLoraPanel();
+    loadVoiceStudioStatus().then(() => scheduleVocStatusPoll());
+    loadVoiceStudioJobs();
+    loadVoiceStudioVoices();
+    if (isGcsReady() && !(state.library && state.library.people && state.library.people.length)) {{
+      loadLibrary();
+    }}
+  }}
+
+  async function bootVoiceStudioSession(mode) {{
+    clearAlert();
+    const idleMin = Number($("vocIdleTimeoutSelect") ? $("vocIdleTimeoutSelect").value : 30) || 30;
+    const enableLora = Boolean($("vocEnableLoraCheck") && $("vocEnableLoraCheck").checked);
+    const voxOpt = Boolean(!$("vocOptimizeCheck") || $("vocOptimizeCheck").checked);
+    let preopened = null;
+    if (mode === "open_tab") preopened = window.open("", "_blank");
+    const btn = mode === "autorun" ? $("vocBootAutorunBtn") : $("vocBootOpenColabBtn");
+    if (btn) btn.disabled = true;
+    try {{
+      const res = await apiFetch("/api/voice-studio/session/boot", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{
+          mode,
+          idle_timeout_min: idleMin,
+          enable_lora_training: enableLora,
+          voxcpm_optimize: voxOpt,
+        }}),
+      }});
+      if (res.download_url) vocState.lastDownloadUrl = String(res.download_url);
+      if (res.colab_url) vocState.lastColabUrl = String(res.colab_url);
+      if (mode === "open_tab" && res.colab_url) {{
+        const opened = openColabTabWithFallback(res.colab_url, preopened);
+        showAlert(
+          opened
+            ? (res.message || "Opened Voice_Studio_VoxCPM2_Qwen3TTS.ipynb in Colab. Click Runtime -> Run all.")
+            : "Popup blocked — click Open Colab below to launch your staged Voice Studio notebook.",
+          opened ? "success" : "warn",
+          {{ linkUrl: res.colab_url, linkLabel: "Open Colab ↗", autoHideMs: opened ? 6000 : 0 }}
+        );
+      }} else {{
+        if (preopened && !preopened.closed) preopened.close();
+        showAlert(res.message || "Started isolated Voice Studio Colab Auto-Run.", "success", {{ autoHideMs: 5000 }});
+      }}
+      await loadVoiceStudioStatus();
+    }} catch (err) {{
+      if (preopened && !preopened.closed) preopened.close();
+      const details = (err.payload && err.payload.details) || {{}};
+      if (details.download_url) vocState.lastDownloadUrl = String(details.download_url);
+      if (err.code === "DRIVE_AUTH_REQUIRED" || err.status === 401) {{
+        showAlert(
+          err.message || "Connect Google Drive to open Voice_Studio_VoxCPM2_Qwen3TTS.ipynb in 1 click, or download the staged .ipynb.",
+          "warn",
+          {{
+            persistent: true,
+            actionLabel: "Connect Google Drive",
+            onAction: () => beginGoogleSignIn(false),
+            linkUrl: details.download_url || "",
+            linkLabel: details.download_url ? "Download .ipynb" : "",
+          }}
+        );
+      }} else {{
+        showAlert(err.message || "Failed to boot Voice Studio Colab session.", "error");
+      }}
+      renderVocSessionBar();
+    }} finally {{
+      renderVocSessionBar();
+    }}
+  }}
+
+  async function shutdownVoiceStudioSession(stopAutorunOnly = false) {{
+    clearAlert();
+    try {{
+      const sess = vocState.status && vocState.status.session ? vocState.status.session : null;
+      const payload = stopAutorunOnly
+        ? {{ stop_autorun_only: true }}
+        : {{ session_id: (sess && sess.session_id) || undefined }};
+      const res = await apiFetch("/api/voice-studio/session/shutdown", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify(payload),
+      }});
+      showAlert(
+        stopAutorunOnly
+          ? "Stopped local Voice Studio Auto-Run browser."
+          : `Shutdown signal written for Voice Studio session ${{res.session_id || "*"}}.`,
+        "success",
+        {{ autoHideMs: 5000 }}
+      );
+      await loadVoiceStudioStatus();
+    }} catch (err) {{
+      showAlert(err.message || "Failed to shut down Voice Studio session.", "error");
+    }}
+  }}
+
+  async function submitVocDesignJob() {{
+    clearAlert();
+    const engine = vocState.designEngine;
+    const desc = ($("vocDesignInstructInput") ? $("vocDesignInstructInput").value : "").trim();
+    const text = ($("vocDesignTextInput") ? $("vocDesignTextInput").value : "").trim();
+    if (!desc) {{ showAlert("Enter a voice description before generating audition takes.", "warn"); return; }}
+    if (!text) {{ showAlert("Enter an audition script before generating takes.", "warn"); return; }}
+    const takes = Number($("vocDesignTakesSelect") ? $("vocDesignTakesSelect").value : 2) || 2;
+    const seedStr = ($("vocDesignSeedInput") ? $("vocDesignSeedInput").value : "").trim();
+    let seedVal = null;
+    if (seedStr !== "") {{
+      if (!/^\\d+$/.test(seedStr)) {{ showAlert("Seed must be blank or a non-negative integer.", "warn"); return; }}
+      seedVal = Number(seedStr);
+    }}
+    let payload;
+    if (engine === "qwen3_tts") {{
+      payload = {{
+        job_type: "voice_design",
+        engine: "qwen3_tts",
+        synthesis_mode: "voice_design",
+        language: ($("vocDesignLangSelect") ? $("vocDesignLangSelect").value : "English") || "English",
+        instruct: desc,
+        text,
+        audition_count: takes,
+      }};
+    }} else {{
+      payload = {{
+        job_type: "voice_design",
+        engine: "voxcpm2",
+        synthesis_mode: "voice_design",
+        control: desc,
+        text,
+        num_takes: takes,
+        seed: seedVal,
+        cfg_value: Number($("vocDesignCfgInput") ? $("vocDesignCfgInput").value : 2.0) || 2.0,
+        inference_timesteps: Number($("vocDesignStepsInput") ? $("vocDesignStepsInput").value : 10) || 10,
+      }};
+    }}
+    vocState.submitting = true;
+    if ($("vocDesignSubmitBtn")) $("vocDesignSubmitBtn").disabled = true;
+    try {{
+      const res = await apiFetch("/api/voice-studio/jobs", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify(payload),
+      }});
+      if (res && res.job) {{
+        vocState.jobs.unshift(res.job);
+        vocState.activeJobId = res.job.job_id;
+        renderVocJobsList();
+        scheduleVocJobPoll();
+        showAlert(`Queued ${{res.job.job_id}} (${{takes}} take(s) via ${{engine}}).`, "success", {{ autoHideMs: 4000 }});
+      }}
+    }} catch (err) {{
+      showAlert(err.message || "Voice design job rejected.", "error");
+    }} finally {{
+      vocState.submitting = false;
+      if ($("vocDesignSubmitBtn")) $("vocDesignSubmitBtn").disabled = false;
+    }}
+  }}
+
+  async function submitVocSynthJob() {{
+    clearAlert();
+    const v = getSelectedVocSynthVoice();
+    if (!v) {{ showAlert("Select a character voice from refs/voices/ first.", "warn"); return; }}
+    const text = ($("vocSynthTextInput") ? $("vocSynthTextInput").value : "").trim();
+    if (!text) {{ showAlert("Enter a dialogue line to synthesize.", "warn"); return; }}
+    const mode = vocState.synthMode;
+    const tierVal = $("vocSynthClipTierSelect") ? $("vocSynthClipTierSelect").value : "";
+    const targetClipSec = tierVal ? Number(tierVal) : undefined;
+    const refText = ($("vocSynthRefTextInput") ? $("vocSynthRefTextInput").value : "").trim();
+    const useLora = Boolean($("vocSynthUseLoraCheck") && $("vocSynthUseLoraCheck").checked && v.has_lora);
+
+    let payload;
+    if (mode === "ultimate_clone") {{
+      payload = {{
+        job_type: "voice_synthesize",
+        engine: "voxcpm2",
+        synthesis_mode: "ultimate_clone",
+        text,
+        prompt_text: refText || undefined,
+        use_lora: useLora,
+        target_clip_duration_sec: targetClipSec,
+      }};
+      if (v.structured) payload.voice_id = v.voice_id;
+      else {{
+        payload.reference_wav_path = v.object_path;
+        payload.prompt_wav_path = v.object_path;
+      }}
+    }} else if (mode === "controllable_clone") {{
+      const ctrl = ($("vocSynthControlInput") ? $("vocSynthControlInput").value : "").trim();
+      payload = {{
+        job_type: "voice_synthesize",
+        engine: "voxcpm2",
+        synthesis_mode: "controllable_clone",
+        text,
+        control: ctrl || undefined,
+        use_lora: useLora,
+        target_clip_duration_sec: targetClipSec,
+      }};
+      if (v.structured) payload.voice_id = v.voice_id;
+      else payload.reference_wav_path = v.object_path;
+    }} else {{
+      const xvec = Boolean($("vocSynthXvecCheck") && $("vocSynthXvecCheck").checked);
+      payload = {{
+        job_type: "voice_synthesize",
+        engine: "qwen3_tts",
+        synthesis_mode: "voice_clone",
+        text,
+        language: ($("vocSynthLangSelect") ? $("vocSynthLangSelect").value : "English") || "English",
+        x_vector_only_mode: xvec,
+        ref_text: xvec ? undefined : (refText || undefined),
+        use_cached_prompt: Boolean(v.structured && v.qwen_prompt_object_path),
+        target_clip_duration_sec: targetClipSec,
+      }};
+      if (v.structured) payload.voice_id = v.voice_id;
+      else payload.ref_audio_gcs_path = v.object_path;
+    }}
+
+    vocState.submitting = true;
+    if ($("vocSynthSubmitBtn")) $("vocSynthSubmitBtn").disabled = true;
+    try {{
+      const res = await apiFetch("/api/voice-studio/jobs", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify(payload),
+      }});
+      if (res && res.job) {{
+        vocState.jobs.unshift(res.job);
+        vocState.activeJobId = res.job.job_id;
+        renderVocJobsList();
+        scheduleVocJobPoll();
+        showAlert(`Queued synthesis job ${{res.job.job_id}}.`, "success", {{ autoHideMs: 4000 }});
+      }}
+    }} catch (err) {{
+      showAlert(err.message || "Synthesis job rejected.", "error");
+    }} finally {{
+      vocState.submitting = false;
+      if ($("vocSynthSubmitBtn")) $("vocSynthSubmitBtn").disabled = false;
+    }}
+  }}
+
+  async function uploadVocAudioFiles(fileList, purpose) {{
+    const files = Array.from(fileList || []);
+    if (!files.length || vocState.uploading) return;
+    clearAlert();
+    vocState.uploading = true;
+    try {{
+      for (const file of files) {{
+        const fd = new FormData();
+        fd.append("purpose", purpose);
+        fd.append("file", file, file.name);
+        const res = await apiFetch(`/api/voice-studio/uploads?purpose=${{encodeURIComponent(purpose)}}`, {{
+          method: "POST",
+          body: fd,
+        }});
+        if (purpose === "lora_clip") {{
+          vocState.loraClips.push({{
+            audio: res.gcs_object_path,
+            filename: res.filename || file.name,
+            duration: Number(res.duration_sec || 0),
+            text: "",
+          }});
+        }} else {{
+          vocState.cleanupUpload = res;
+        }}
+      }}
+      renderVocCleanLoraPanel();
+      showAlert(`Uploaded ${{files.length}} audio file(s) to Voice Studio.`, "success", {{ autoHideMs: 4000 }});
+    }} catch (err) {{
+      showAlert(err.message || "Voice audio upload failed.", "error");
+    }} finally {{
+      vocState.uploading = false;
+      if ($("vocCleanupFileInput")) $("vocCleanupFileInput").value = "";
+      if ($("vocLoraClipFileInput")) $("vocLoraClipFileInput").value = "";
+    }}
+  }}
+
+  async function submitVocCleanupJob() {{
+    clearAlert();
+    if (!vocState.cleanupUpload || !vocState.cleanupUpload.gcs_object_path) {{
+      showAlert("Upload a raw voice recording first.", "warn");
+      return;
+    }}
+    vocState.submitting = true;
+    renderVocCleanLoraPanel();
+    try {{
+      const res = await apiFetch("/api/voice-studio/jobs", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{
+          job_type: "voice_cleanup",
+          engine: "audio_hygiene",
+          source_gcs_path: vocState.cleanupUpload.gcs_object_path,
+        }}),
+      }});
+      if (res && res.job) {{
+        vocState.jobs.unshift(res.job);
+        vocState.activeJobId = res.job.job_id;
+        renderVocJobsList();
+        scheduleVocJobPoll();
+        showAlert(`Queued audio hygiene cleanup job ${{res.job.job_id}}.`, "success", {{ autoHideMs: 4000 }});
+      }}
+    }} catch (err) {{
+      showAlert(err.message || "Audio cleanup job rejected.", "error");
+    }} finally {{
+      vocState.submitting = false;
+      renderVocCleanLoraPanel();
+    }}
+  }}
+
+  async function submitVocLoraJob() {{
+    clearAlert();
+    if (isVocLiveT4Blocked()) {{
+      showAlert("VoxCPM2 LoRA training is disabled on NVIDIA T4 (16 GiB). Switch to Colab L4 or A100.", "error");
+      return;
+    }}
+    const totalSec = vocState.loraClips.reduce((acc, c) => acc + Math.max(0, Number(c.duration || 0)), 0);
+    if (totalSec < 60.0) {{
+      showAlert(`Total clean LoRA audio is ${{totalSec.toFixed(1)}}s (< 60.0s hard minimum). Upload more clean clips.`, "error");
+      return;
+    }}
+    const rows = vocState.loraClips.map((c) => ({{
+      audio: c.audio,
+      text: String(c.text || "").trim(),
+      duration: Number(c.duration || 0),
+    }}));
+    if (rows.some((r) => !r.text)) {{
+      showAlert("Enter a sentence-cased verbatim transcript for every uploaded LoRA clip.", "warn");
+      return;
+    }}
+    const payload = {{
+      job_type: "voice_lora_train",
+      engine: "voxcpm2",
+      voice_id: ($("vocLoraVoiceIdInput") ? $("vocLoraVoiceIdInput").value.trim() : "") || undefined,
+      train_rows: rows,
+      auto_split_val: true,
+      auto_populate_ref_pairs: true,
+      num_epochs: Number($("vocLoraEpochsSelect") ? $("vocLoraEpochsSelect").value : 2) || 2,
+      max_steps: Number($("vocLoraStepsInput") ? $("vocLoraStepsInput").value : 300) || 300,
+      lora_r: Number($("vocLoraRankSelect") ? $("vocLoraRankSelect").value : 32) || 32,
+      lora_alpha: Number($("vocLoraRankSelect") ? $("vocLoraRankSelect").value : 32) || 32,
+    }};
+    vocState.submitting = true;
+    renderVocCleanLoraPanel();
+    try {{
+      const res = await apiFetch("/api/voice-studio/jobs", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify(payload),
+      }});
+      if (res && res.job) {{
+        vocState.jobs.unshift(res.job);
+        vocState.activeJobId = res.job.job_id;
+        renderVocJobsList();
+        scheduleVocJobPoll();
+        showAlert(`Queued VoxCPM2 LoRA training job ${{res.job.job_id}}.`, "success", {{ autoHideMs: 4000 }});
+      }}
+    }} catch (err) {{
+      showAlert(err.message || "VoxCPM2 LoRA training job rejected.", "error");
+    }} finally {{
+      vocState.submitting = false;
+      renderVocCleanLoraPanel();
+    }}
+  }}
+
+  async function cancelVoiceStudioJob(jobId) {{
+    if (!jobId) return;
+    try {{
+      await apiFetch(`/api/voice-studio/jobs/${{encodeURIComponent(jobId)}}/cancel`, {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{}}),
+      }});
+      showAlert(`Cancelled Voice Studio job ${{jobId}}.`, "info", {{ autoHideMs: 4000 }});
+      await loadVoiceStudioJobs();
+    }} catch (err) {{
+      showAlert(err.message || "Failed to cancel job.", "error");
+    }}
+  }}
+
+  async function deleteVoiceStudioJob(jobId) {{
+    if (!jobId) return;
+    try {{
+      await apiFetch(`/api/voice-studio/jobs/${{encodeURIComponent(jobId)}}`, {{ method: "DELETE" }});
+      vocState.jobs = vocState.jobs.filter((j) => j.job_id !== jobId);
+      if (vocState.activeJobId === jobId) vocState.activeJobId = null;
+      renderVocJobsList();
+      showAlert(`Deleted Voice Studio job ${{jobId}}.`, "info", {{ autoHideMs: 3500 }});
+    }} catch (err) {{
+      showAlert(err.message || "Failed to delete job.", "error");
+    }}
+  }}
+
+  function openVocLockModal(job, outIdx, opts = {{}}) {{
+    if (!job) return;
+    const outs = Array.isArray(job.outputs) ? job.outputs : [];
+    const out = outs.find((o) => o && o.index === outIdx) || outs[outIdx] || null;
+    if (!out) return;
+    vocState.lockTarget = {{ job, outIdx, out, rawUploadPath: opts.rawUploadPath || null }};
+    populateVocCharacterSelects();
+    const params = job.params || {{}};
+    const suggestedSlug = slugifyVocId(job.voice_id || (job.job_type === "voice_cleanup" ? "cleaned_voice" : `voice_${{outIdx + 1}}`));
+    if ($("vocLockVoiceIdInput")) $("vocLockVoiceIdInput").value = suggestedSlug;
+    if ($("vocLockDisplayNameInput")) $("vocLockDisplayNameInput").value = suggestedSlug.replace(/[_-]+/g, " ").replace(/\\b\\w/g, (c) => c.toUpperCase());
+    const initRefText = opts.refText || out.ref_text || (Array.isArray(params.text) ? params.text[0] : params.text) || "";
+    if ($("vocLockRefTextInput")) $("vocLockRefTextInput").value = String(initRefText || "");
+    if ($("vocLockLangSelect")) {{
+      const lVal = out.language || params.language || "English";
+      const hasL = Array.from($("vocLockLangSelect").options).some((o) => o.value === lVal);
+      $("vocLockLangSelect").value = hasL ? lVal : "English";
+    }}
+    if ($("vocLockCharRefSelect")) $("vocLockCharRefSelect").value = "";
+    if ($("vocLockOverwriteCheck")) $("vocLockOverwriteCheck").checked = false;
+    if ($("vocLockModal")) $("vocLockModal").classList.add("open");
+  }}
+
+  function closeVocLockModal() {{
+    vocState.lockTarget = null;
+    if ($("vocLockModal")) $("vocLockModal").classList.remove("open");
+  }}
+
+  async function submitVocLockVoice() {{
+    const t = vocState.lockTarget;
+    if (!t || !t.job) return;
+    const vid = ($("vocLockVoiceIdInput") ? $("vocLockVoiceIdInput").value : "").trim();
+    const dName = ($("vocLockDisplayNameInput") ? $("vocLockDisplayNameInput").value : "").trim();
+    const refText = ($("vocLockRefTextInput") ? $("vocLockRefTextInput").value : "").trim();
+    const lang = ($("vocLockLangSelect") ? $("vocLockLangSelect").value : "English") || "English";
+    const charRef = ($("vocLockCharRefSelect") ? $("vocLockCharRefSelect").value : "").trim() || null;
+    const overwrite = Boolean($("vocLockOverwriteCheck") && $("vocLockOverwriteCheck").checked);
+    if (!vid) {{ showAlert("Enter a lowercase voice_id slug.", "warn"); return; }}
+    const btn = $("vocLockSubmitBtn");
+    if (btn) {{ btn.disabled = true; btn.textContent = "Locking..."; }}
+    try {{
+      const res = await apiFetch(`/api/voice-studio/voices/${{encodeURIComponent(vid)}}/lock`, {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{
+          job_id: t.job.job_id,
+          output_index: t.outIdx,
+          display_name: dName || undefined,
+          ref_text: refText,
+          language: lang,
+          default_character_ref: charRef,
+          raw_upload_gcs_path: t.rawUploadPath || undefined,
+          overwrite,
+        }}),
+      }});
+      closeVocLockModal();
+      showAlert(`Locked voice "@${{res.voice_id}}" to ${{res.master_ref_object_path}}.`, "success", {{ autoHideMs: 5000 }});
+      await loadVoiceStudioVoices();
+      if (isGcsReady()) await loadLibrary();
+    }} catch (err) {{
+      showAlert(err.message || "Failed to lock voice.", "error");
+    }} finally {{
+      if (btn) {{ btn.disabled = false; btn.textContent = "Lock Voice to refs/voices/"; }}
+    }}
+  }}
+
+  function openVocEditVoiceModal(voice) {{
+    if (!voice || !voice.structured) return;
+    vocState.editTarget = voice;
+    populateVocCharacterSelects();
+    if ($("vocEditDisplayNameInput")) $("vocEditDisplayNameInput").value = voice.display_name || voice.voice_label || "";
+    if ($("vocEditRefTextInput")) $("vocEditRefTextInput").value = voice.ref_text || "";
+    if ($("vocEditLangSelect")) {{
+      const hasL = Array.from($("vocEditLangSelect").options).some((o) => o.value === voice.language);
+      $("vocEditLangSelect").value = hasL ? voice.language : "English";
+    }}
+    if ($("vocEditCharRefSelect")) $("vocEditCharRefSelect").value = voice.default_character_ref || "";
+    if ($("vocEditVoiceModal")) $("vocEditVoiceModal").classList.add("open");
+  }}
+
+  function closeVocEditVoiceModal() {{
+    vocState.editTarget = null;
+    if ($("vocEditVoiceModal")) $("vocEditVoiceModal").classList.remove("open");
+  }}
+
+  async function submitVocEditVoice() {{
+    const v = vocState.editTarget;
+    if (!v || !v.voice_id) return;
+    const btn = $("vocEditSaveBtn");
+    if (btn) {{ btn.disabled = true; btn.textContent = "Saving..."; }}
+    try {{
+      await apiFetch(`/api/voice-studio/voices/${{encodeURIComponent(v.voice_id)}}`, {{
+        method: "PATCH",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{
+          display_name: ($("vocEditDisplayNameInput") ? $("vocEditDisplayNameInput").value : "").trim(),
+          ref_text: ($("vocEditRefTextInput") ? $("vocEditRefTextInput").value : "").trim(),
+          language: ($("vocEditLangSelect") ? $("vocEditLangSelect").value : "English") || "English",
+          default_character_ref: ($("vocEditCharRefSelect") ? $("vocEditCharRefSelect").value : "").trim() || null,
+        }}),
+      }});
+      closeVocEditVoiceModal();
+      showAlert(`Updated metadata for @${{v.voice_id}}.`, "success", {{ autoHideMs: 4000 }});
+      await loadVoiceStudioVoices();
+      if (isGcsReady()) await loadLibrary();
+    }} catch (err) {{
+      showAlert(err.message || "Failed to update voice metadata.", "error");
+    }} finally {{
+      if (btn) {{ btn.disabled = false; btn.textContent = "Save Metadata"; }}
+    }}
+  }}
+
+  async function deleteVoiceStudioVoice(voice) {{
+    if (!voice) return;
+    const key = voice.structured ? voice.voice_id : voice.object_path;
+    try {{
+      await apiFetch(`/api/voice-studio/voices/${{encodeURIComponent(key)}}`, {{ method: "DELETE" }});
+      showAlert(`Deleted voice "${{voice.display_name || voice.name}}".`, "info", {{ autoHideMs: 3500 }});
+      await loadVoiceStudioVoices();
+      if (isGcsReady()) await loadLibrary();
+    }} catch (err) {{
+      showAlert(err.message || "Failed to delete voice.", "error");
+    }}
+  }}
+
+  // Voice Studio Event Listeners
+  if ($("vocBootOpenColabBtn")) $("vocBootOpenColabBtn").addEventListener("click", () => bootVoiceStudioSession("open_tab"));
+  if ($("vocBootAutorunBtn")) $("vocBootAutorunBtn").addEventListener("click", () => bootVoiceStudioSession("autorun"));
+  if ($("vocShutdownGpuBtn")) $("vocShutdownGpuBtn").addEventListener("click", () => shutdownVoiceStudioSession(false));
+  if ($("vocStopAutorunBtn")) $("vocStopAutorunBtn").addEventListener("click", () => shutdownVoiceStudioSession(true));
+  if ($("vocModeDesignBtn")) $("vocModeDesignBtn").addEventListener("click", () => setVocWorkflowTab("design"));
+  if ($("vocModeSynthBtn")) $("vocModeSynthBtn").addEventListener("click", () => setVocWorkflowTab("synthesize"));
+  if ($("vocModeCleanLoraBtn")) $("vocModeCleanLoraBtn").addEventListener("click", () => setVocWorkflowTab("clean_lora"));
+  if ($("vocDesignEngineQwenBtn")) {{
+    $("vocDesignEngineQwenBtn").addEventListener("click", () => {{
+      vocState.designEngine = "qwen3_tts";
+      renderVocDesignPanel();
+    }});
+  }}
+  if ($("vocDesignEngineVoxBtn")) {{
+    $("vocDesignEngineVoxBtn").addEventListener("click", () => {{
+      vocState.designEngine = "voxcpm2";
+      renderVocDesignPanel();
+    }});
+  }}
+  if ($("vocDesignInstructInput")) $("vocDesignInstructInput").addEventListener("input", updateVocDesignLint);
+  if ($("vocNoLaughHelperBtn")) {{
+    $("vocNoLaughHelperBtn").addEventListener("click", () => {{
+      const ta = $("vocDesignInstructInput");
+      if (!ta) return;
+      const cur = ta.value.trim();
+      if (!VOC_NOLAUGH_RE.test(cur)) {{
+        ta.value = cur ? `${{cur}}, without laughing` : "without laughing";
+      }}
+      updateVocDesignLint();
+    }});
+  }}
+  if ($("vocDesignSubmitBtn")) $("vocDesignSubmitBtn").addEventListener("click", submitVocDesignJob);
+  if ($("vocSynthVoiceSelect")) {{
+    $("vocSynthVoiceSelect").addEventListener("change", () => {{
+      hydrateVocSynthFromSelectedVoice();
+      renderVocSynthPanel();
+    }});
+  }}
+  if ($("vocSynthModeUltimateBtn")) {{
+    $("vocSynthModeUltimateBtn").addEventListener("click", () => {{
+      vocState.synthMode = "ultimate_clone";
+      renderVocSynthPanel();
+    }});
+  }}
+  if ($("vocSynthModeControllableBtn")) {{
+    $("vocSynthModeControllableBtn").addEventListener("click", () => {{
+      vocState.synthMode = "controllable_clone";
+      renderVocSynthPanel();
+    }});
+  }}
+  if ($("vocSynthModeQwenBaseBtn")) {{
+    $("vocSynthModeQwenBaseBtn").addEventListener("click", () => {{
+      vocState.synthMode = "voice_clone";
+      renderVocSynthPanel();
+    }});
+  }}
+  if ($("vocSynthXvecCheck")) $("vocSynthXvecCheck").addEventListener("change", renderVocSynthPanel);
+  if ($("vocSynthClipTierSelect")) $("vocSynthClipTierSelect").addEventListener("change", () => renderVocClipFitPreview());
+  if ($("vocSynthTextInput")) $("vocSynthTextInput").addEventListener("input", () => renderVocClipFitPreview());
+  if ($("vocSynthSubmitBtn")) $("vocSynthSubmitBtn").addEventListener("click", submitVocSynthJob);
+  if ($("vocCleanupUploadZone") && $("vocCleanupFileInput")) {{
+    const dz = $("vocCleanupUploadZone");
+    const fi = $("vocCleanupFileInput");
+    dz.addEventListener("click", () => fi.click());
+    dz.addEventListener("keydown", (ev) => {{ if (ev.key === "Enter" || ev.key === " ") {{ ev.preventDefault(); fi.click(); }} }});
+    dz.addEventListener("dragover", (ev) => {{ ev.preventDefault(); dz.classList.add("dragover"); }});
+    dz.addEventListener("dragleave", () => dz.classList.remove("dragover"));
+    dz.addEventListener("drop", (ev) => {{
+      ev.preventDefault();
+      dz.classList.remove("dragover");
+      if (ev.dataTransfer && ev.dataTransfer.files) uploadVocAudioFiles(ev.dataTransfer.files, "clone_ref");
+    }});
+    fi.addEventListener("change", () => {{ if (fi.files && fi.files.length) uploadVocAudioFiles(fi.files, "clone_ref"); }});
+  }}
+  if ($("vocCleanupRunBtn")) $("vocCleanupRunBtn").addEventListener("click", submitVocCleanupJob);
+  if ($("vocCleanupLockBtn")) {{
+    $("vocCleanupLockBtn").addEventListener("click", () => {{
+      const cleanJob = vocState.cleanupLatestJob || (vocState.jobs || []).find(
+        (j) => j.job_type === "voice_cleanup" && j.status === "completed" && Array.isArray(j.outputs) && j.outputs.length
+      );
+      if (!cleanJob) return;
+      openVocLockModal(cleanJob, 0, {{
+        refText: ($("vocCleanupRefTextInput") ? $("vocCleanupRefTextInput").value : "").trim(),
+        rawUploadPath: (cleanJob.params && cleanJob.params.source_gcs_path) || (vocState.cleanupUpload && vocState.cleanupUpload.gcs_object_path) || null,
+      }});
+    }});
+  }}
+  if ($("vocLoraClipUploadZone") && $("vocLoraClipFileInput")) {{
+    const dz = $("vocLoraClipUploadZone");
+    const fi = $("vocLoraClipFileInput");
+    dz.addEventListener("click", () => fi.click());
+    dz.addEventListener("keydown", (ev) => {{ if (ev.key === "Enter" || ev.key === " ") {{ ev.preventDefault(); fi.click(); }} }});
+    dz.addEventListener("dragover", (ev) => {{ ev.preventDefault(); dz.classList.add("dragover"); }});
+    dz.addEventListener("dragleave", () => dz.classList.remove("dragover"));
+    dz.addEventListener("drop", (ev) => {{
+      ev.preventDefault();
+      dz.classList.remove("dragover");
+      if (ev.dataTransfer && ev.dataTransfer.files) uploadVocAudioFiles(ev.dataTransfer.files, "lora_clip");
+    }});
+    fi.addEventListener("change", () => {{ if (fi.files && fi.files.length) uploadVocAudioFiles(fi.files, "lora_clip"); }});
+  }}
+  if ($("vocLoraSubmitBtn")) $("vocLoraSubmitBtn").addEventListener("click", submitVocLoraJob);
+  if ($("vocCancelActiveJobBtn")) $("vocCancelActiveJobBtn").addEventListener("click", () => cancelVoiceStudioJob(vocState.activeJobId));
+  if ($("vocRefreshJobsBtn")) $("vocRefreshJobsBtn").addEventListener("click", loadVoiceStudioJobs);
+  if ($("vocRefreshVoicesBtn")) $("vocRefreshVoicesBtn").addEventListener("click", loadVoiceStudioVoices);
+  if ($("vocLockCloseBtn")) $("vocLockCloseBtn").addEventListener("click", closeVocLockModal);
+  if ($("vocLockCancelBtn")) $("vocLockCancelBtn").addEventListener("click", closeVocLockModal);
+  if ($("vocLockSubmitBtn")) $("vocLockSubmitBtn").addEventListener("click", submitVocLockVoice);
+  if ($("vocLockModal")) $("vocLockModal").addEventListener("click", (ev) => {{ if (ev.target === $("vocLockModal")) closeVocLockModal(); }});
+  if ($("vocEditCloseBtn")) $("vocEditCloseBtn").addEventListener("click", closeVocEditVoiceModal);
+  if ($("vocEditCancelBtn")) $("vocEditCancelBtn").addEventListener("click", closeVocEditVoiceModal);
+  if ($("vocEditSaveBtn")) $("vocEditSaveBtn").addEventListener("click", submitVocEditVoice);
+  if ($("vocEditVoiceModal")) $("vocEditVoiceModal").addEventListener("click", (ev) => {{ if (ev.target === $("vocEditVoiceModal")) closeVocEditVoiceModal(); }});
 
   // Inspect post-OAuth query notices & optional workspace/channel deep link
   const qs = new URLSearchParams(window.location.search);
   const initialWsParam = (qs.get("workspace") || qs.get("ws") || "").trim().toLowerCase();
-  const cleanUrlAfterNotice = initialWsParam === "image" ? "/?workspace=image" : "/";
+  const cleanUrlAfterNotice = initialWsParam === "image"
+    ? "/?workspace=image"
+    : (initialWsParam === "voice" ? "/?workspace=voice" : "/");
   if (qs.get("auth_notice") === "connected") {{
     showAlert("Google Drive connected! Publish & Open in Colab will now open your pre-filled notebook in 1 click.", "success", {{ autoHideMs: 6000 }});
     window.history.replaceState({{}}, "", cleanUrlAfterNotice);
@@ -20075,9 +22509,11 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   loadStatus();
   if (initialWsParam === "image") {{
     setStudioWorkspace("image");
+  }} else if (initialWsParam === "voice") {{
+    setStudioWorkspace("voice");
   }}
   loadChannelList().then(() => {{
-    if (initialWsParam === "image") return;
+    if (initialWsParam === "image" || initialWsParam === "voice") return;
     const channelParam = (qs.get("channel") || "").trim().toLowerCase();
     if (channelParam) {{
       kcState.channelId = channelParam;
@@ -20465,6 +22901,235 @@ def _enrich_image_studio_job(job_doc: Mapping[str, Any]) -> Dict[str, Any]:
     return enriched
 
 
+_VOICE_STRUCTURED_MASTER_RE = re.compile(r"^refs/voices/([a-z0-9][a-z0-9_-]{1,63})/master_ref\.wav$")
+_VOICE_AUDIO_MIME_BY_EXT: Dict[str, str] = {
+    ".wav": "audio/wav",
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".flac": "audio/flac",
+    ".ogg": "audio/ogg",
+}
+
+
+def _build_voice_studio_media_url(gcs_object_path: str, *, download: bool = False) -> str:
+    url = f"/api/voice-studio/media?path={urllib.parse.quote(str(gcs_object_path), safe='')}"
+    if download:
+        url += "&download=1"
+    return url
+
+
+def _normalize_voice_studio_gpu_status(status_res: Mapping[str, Any]) -> Dict[str, Any]:
+    """
+    Non-mutating status normalizer bridging Part 1/2 short GPU tiers (`t4`/`l4`/`a100_h100`)
+    to descriptive Part 3 tiers (`t4_fp16_infer_only`/`l4_bf16_lora`/`a100_bf16_full`),
+    LoRA availability, queue summary, and static UI contract constants while keeping
+    `res["session"]` 100% unmodified.
+    """
+    from platodoom.voice_studio import (
+        LORA_MIN_VRAM_GIB,
+        MAX_VOICE_DESIGN_INSTRUCT_CHARS,
+        MINIMAX_H3_CLIP_TIERS,
+        MINIMAX_H3_DIALOGUE_SAFETY_MARGIN_SEC,
+        MIN_LORA_TOTAL_DURATION_SEC,
+        QWEN3_TTS_LANGUAGES,
+        VOXCPM2_INLINE_TAGS,
+    )
+
+    out: Dict[str, Any] = dict(status_res)
+    sess = out.get("session") if isinstance(out.get("session"), Mapping) else None
+    is_live = bool(out.get("is_live"))
+    eff_state = str(out.get("effective_state") or out.get("state") or "offline").strip().lower()
+
+    gpu_tier: Optional[str] = None
+    gpu_tier_short: Optional[str] = None
+    gpu_name: Optional[str] = None
+    gpu_vram_gib: Optional[float] = None
+    active_engine: Optional[str] = None
+    lora_training_available = False
+    lora_unavailable_reason: Optional[str] = (
+        "Colab Voice Studio session is offline — boot an L4 (24 GiB) or A100 (40+ GiB) runtime for VoxCPM2 LoRA training."
+    )
+
+    if is_live and sess is not None:
+        raw_name = sess.get("gpu_name")
+        gpu_name = str(raw_name).strip() if raw_name is not None and str(raw_name).strip() else None
+        raw_vram = sess.get("gpu_vram_gib")
+        if raw_vram is not None and not isinstance(raw_vram, bool):
+            try:
+                vram_f = float(raw_vram)
+                if math.isfinite(vram_f) and vram_f > 0:
+                    gpu_vram_gib = round(vram_f, 2)
+            except (TypeError, ValueError):
+                gpu_vram_gib = None
+        raw_eng = sess.get("active_engine")
+        active_engine = str(raw_eng).strip() if raw_eng is not None and str(raw_eng).strip() else None
+
+        raw_tier = str(sess.get("gpu_tier") or "").strip().lower()
+        if raw_tier in ("t4", "t4_fp16_infer_only"):
+            gpu_tier = "t4_fp16_infer_only"
+            gpu_tier_short = "t4"
+        elif raw_tier in ("l4", "l4_bf16_lora"):
+            gpu_tier = "l4_bf16_lora"
+            gpu_tier_short = "l4"
+        elif raw_tier in ("a100_h100", "a100_bf16_full", "a100", "h100"):
+            gpu_tier = "a100_bf16_full"
+            gpu_tier_short = "a100_h100"
+        elif gpu_vram_gib is not None:
+            if gpu_vram_gib < LORA_MIN_VRAM_GIB:
+                gpu_tier = "t4_fp16_infer_only"
+                gpu_tier_short = "t4"
+            elif gpu_vram_gib < 35.0:
+                gpu_tier = "l4_bf16_lora"
+                gpu_tier_short = "l4"
+            else:
+                gpu_tier = "a100_bf16_full"
+                gpu_tier_short = "a100_h100"
+        elif gpu_name:
+            low_gn = gpu_name.lower()
+            if "t4" in low_gn:
+                gpu_tier = "t4_fp16_infer_only"
+                gpu_tier_short = "t4"
+            elif "l4" in low_gn:
+                gpu_tier = "l4_bf16_lora"
+                gpu_tier_short = "l4"
+            elif "a100" in low_gn or "h100" in low_gn:
+                gpu_tier = "a100_bf16_full"
+                gpu_tier_short = "a100_h100"
+
+        details = sess.get("details") if isinstance(sess.get("details"), Mapping) else {}
+        explicit_allow = details.get("allow_lora") if isinstance(details.get("allow_lora"), bool) else None
+        is_t4_blocked = (
+            gpu_tier == "t4_fp16_infer_only"
+            or (gpu_vram_gib is not None and gpu_vram_gib < LORA_MIN_VRAM_GIB)
+            or explicit_allow is False
+        )
+        if is_t4_blocked:
+            lora_training_available = False
+            vram_txt = f"{gpu_vram_gib:.1f} GiB" if gpu_vram_gib is not None else "16 GiB class"
+            lora_unavailable_reason = (
+                f"{gpu_name or 'NVIDIA T4'} ({vram_txt}) is inference-only (FP16/BF16); "
+                f"VoxCPM2 LoRA training requires >= {LORA_MIN_VRAM_GIB:.1f} GiB VRAM (Colab L4 or A100)."
+            )
+        elif gpu_tier in ("l4_bf16_lora", "a100_bf16_full") or explicit_allow is True:
+            lora_training_available = True
+            lora_unavailable_reason = None
+        else:
+            lora_training_available = False
+            lora_unavailable_reason = "GPU VRAM tier not yet reported by Colab worker."
+
+    inbox_count = int(out.get("inbox_count") or 0)
+    active_job_id = (
+        str(sess.get("active_job_id") or "").strip() or None
+        if (is_live and sess is not None)
+        else None
+    )
+    is_busy = bool(
+        is_live
+        and (
+            active_job_id is not None
+            or eff_state in ("synthesizing", "cleaning_audio", "training_lora")
+        )
+    )
+
+    out["gpu_tier"] = gpu_tier
+    out["gpu_tier_short"] = gpu_tier_short
+    out["gpu_name"] = gpu_name
+    out["gpu_vram_gib"] = gpu_vram_gib
+    out["active_engine"] = active_engine
+    out["lora_training_available"] = bool(lora_training_available)
+    out["lora_unavailable_reason"] = lora_unavailable_reason
+    out["queue_summary"] = {
+        "inbox_count": inbox_count,
+        "active_job_id": active_job_id,
+        "is_busy": is_busy,
+    }
+    out["contracts"] = {
+        "voxcpm2_inline_tags": list(VOXCPM2_INLINE_TAGS),
+        "qwen3_languages": list(QWEN3_TTS_LANGUAGES),
+        "minimax_clip_tiers": [
+            {
+                "duration_sec": float(sec),
+                "num_frames": int(frames),
+                "max_audio_sec": round(float(sec) - MINIMAX_H3_DIALOGUE_SAFETY_MARGIN_SEC, 2),
+            }
+            for sec, frames in MINIMAX_H3_CLIP_TIERS
+        ],
+        "max_voice_design_instruct_chars": int(MAX_VOICE_DESIGN_INSTRUCT_CHARS),
+        "min_lora_total_duration_sec": float(MIN_LORA_TOTAL_DURATION_SEC),
+    }
+    return out
+
+
+def _enrich_voice_studio_job(job_doc: Mapping[str, Any]) -> Dict[str, Any]:
+    """
+    Non-mutating job clone attaching `preview_url` / `download_url` on `outputs[]` and
+    GCS reference params, plus non-throwing `clip_duration_check` per output when
+    `target_clip_duration_sec` or `target_num_frames` is set on the job.
+    """
+    from platodoom.voice_studio import validate_dialogue_clip_duration
+
+    enriched = _deep_clone_json_obj(job_doc)
+    params = enriched.get("params")
+    if isinstance(params, dict):
+        src_p = str(params.get("source_gcs_path") or "").strip()
+        if src_p and (src_p.startswith("voice_studio/") or src_p.startswith("refs/voices/")):
+            params["source_preview_url"] = _build_voice_studio_media_url(src_p)
+        ref_p = str(params.get("reference_wav_path") or params.get("ref_audio_gcs_path") or "").strip()
+        if ref_p and (ref_p.startswith("voice_studio/") or ref_p.startswith("refs/voices/")):
+            params["reference_preview_url"] = _build_voice_studio_media_url(ref_p)
+
+    target_sec = enriched.get("target_clip_duration_sec")
+    target_frames = enriched.get("target_num_frames")
+    outs = enriched.get("outputs")
+    if isinstance(outs, list):
+        for out in outs:
+            if not isinstance(out, dict):
+                continue
+            obj_p = str(out.get("gcs_object_path") or "").strip()
+            if obj_p:
+                out["preview_url"] = _build_voice_studio_media_url(obj_p)
+                out["download_url"] = _build_voice_studio_media_url(obj_p, download=True)
+            if (target_sec is not None or target_frames is not None) and out.get("duration_sec") is not None:
+                raw_dur = out.get("duration_sec")
+                if not isinstance(raw_dur, bool):
+                    try:
+                        dur_f = float(raw_dur)
+                    except (TypeError, ValueError):
+                        dur_f = 0.0
+                    if math.isfinite(dur_f) and dur_f > 0:
+                        try:
+                            fit_res = validate_dialogue_clip_duration(
+                                dur_f,
+                                target_clip_duration_sec=target_sec,
+                                target_num_frames=target_frames,
+                            )
+                            out["clip_duration_check"] = {"fits": True, **fit_res}
+                        except FilmsValidationError as exc:
+                            out["clip_duration_check"] = {
+                                "fits": False,
+                                "code": exc.code,
+                                "message": exc.message,
+                                **(dict(exc.details) if isinstance(exc.details, Mapping) else {}),
+                            }
+    return enriched
+
+
+def _enrich_voice_studio_voice(voice_doc: Mapping[str, Any]) -> Dict[str, Any]:
+    """
+    Non-mutating voice clone attaching consistent `preview_url`, `download_url`,
+    `display_label`, and preserving `media_url` across structured and flat voices.
+    """
+    enriched = _deep_clone_json_obj(voice_doc)
+    obj_p = str(enriched.get("object_path") or "").strip()
+    if obj_p:
+        enriched["preview_url"] = _build_voice_studio_media_url(obj_p)
+        enriched["download_url"] = _build_voice_studio_media_url(obj_p, download=True)
+    enriched["display_label"] = str(
+        enriched.get("display_name") or enriched.get("voice_label") or enriched.get("name") or enriched.get("voice_id") or ""
+    )
+    return enriched
+
+
 class FilmsLocalServer:
     """
     Loopback-only (`127.0.0.1`) multi-threaded HTTP server backed by GCS Single Source of Truth:
@@ -20493,6 +23158,8 @@ class FilmsLocalServer:
         drive_sync_fn: Optional[Callable[..., Dict[str, Any]]] = None,
         image_studio_worker_fn: Optional[Callable[..., Any]] = None,
         image_studio_now_fn: Optional[Callable[[], float]] = None,
+        voice_studio_worker_fn: Optional[Callable[..., Any]] = None,
+        voice_studio_now_fn: Optional[Callable[[], float]] = None,
     ) -> None:
         self.env: Optional[Dict[str, str]] = dict(env) if env is not None else None
         self._config_override: Optional[Dict[str, Any]] = dict(config) if isinstance(config, Mapping) else None
@@ -20510,9 +23177,12 @@ class FilmsLocalServer:
         self._drive_sync_fn = drive_sync_fn
         self._image_studio_worker_fn = image_studio_worker_fn
         self._image_studio_now_fn = image_studio_now_fn
+        self._voice_studio_worker_fn = voice_studio_worker_fn
+        self._voice_studio_now_fn = voice_studio_now_fn
         self._gcs_store: Any = gcs_store
         self._channel_store: Any = None
         self._image_studio_store: Any = None
+        self._voice_studio_store: Any = None
         self._upload_semaphore = threading.BoundedSemaphore(MAX_CONCURRENT_UPLOADS)
 
         self.bootstrap_token: str = secrets.token_urlsafe(32)
@@ -20560,10 +23230,15 @@ class FilmsLocalServer:
             except Exception:
                 pass
             try:
-                from platodoom.films_colab import stop_episode_colab_autorun, stop_image_studio_colab_autorun
+                from platodoom.films_colab import (
+                    stop_episode_colab_autorun,
+                    stop_image_studio_colab_autorun,
+                    stop_voice_studio_colab_autorun,
+                )
 
                 stop_episode_colab_autorun(wait_sec=0.5)
                 stop_image_studio_colab_autorun(wait_sec=0.5)
+                stop_voice_studio_colab_autorun(wait_sec=0.5)
             except Exception:
                 pass
             try:
@@ -20604,6 +23279,7 @@ class FilmsLocalServer:
         self._gcs_store = None
         self._channel_store = None
         self._image_studio_store = None
+        self._voice_studio_store = None
         self.thumbnail_cache.clear()
 
     def _get_image_studio_store(self) -> Any:
@@ -20617,6 +23293,18 @@ class FilmsLocalServer:
                 now_fn=self._image_studio_now_fn,
             )
         return self._image_studio_store
+
+    def _get_voice_studio_store(self) -> Any:
+        if self._voice_studio_store is None:
+            from platodoom.voice_studio import VoiceStudioGCSStore
+
+            self._voice_studio_store = VoiceStudioGCSStore(
+                self._get_gcs_store(),
+                config=self._config_override,
+                env=self.env,
+                now_fn=self._voice_studio_now_fn,
+            )
+        return self._voice_studio_store
 
     def _get_channel_store(self) -> Any:
         if self._channel_store is None:
@@ -21123,10 +23811,161 @@ class FilmsLocalServer:
         from platodoom.gcs_storage import decode_object_id
 
         obj_path = decode_object_id(encoded_id)
+        if _VOICE_STRUCTURED_MASTER_RE.fullmatch(obj_path):
+            res = self._get_voice_studio_store().delete_voice(obj_path)
+            self.thumbnail_cache.invalidate_file(obj_path)
+            self.thumbnail_cache.invalidate_file(encoded_id)
+            return {
+                "ok": True,
+                "deleted": True,
+                "structured": True,
+                "voice_id": res.get("voice_id"),
+                "object_path": obj_path,
+                "id": encoded_id,
+                "deleted_count": int(res.get("deleted_count") or 0),
+                "deleted_objects": list(res.get("deleted_objects") or []),
+            }
         deleted = self._get_gcs_store().delete_object(obj_path, ignore_missing=True)
         self.thumbnail_cache.invalidate_file(obj_path)
         self.thumbnail_cache.invalidate_file(encoded_id)
         return {"ok": True, "deleted": bool(deleted), "object_path": obj_path, "id": encoded_id}
+
+    def _stream_voice_studio_media_to_handler(
+        self,
+        raw_path: str,
+        handler: BaseHTTPRequestHandler,
+        *,
+        method: str = "GET",
+        range_header: Optional[str] = None,
+        if_range: Optional[str] = None,
+        download: bool = False,
+    ) -> None:
+        from platodoom.gcs_storage import GCSStorageError
+        from platodoom.voice_studio import validate_voice_media_proxy_path
+
+        valid_path = validate_voice_media_proxy_path(raw_path)
+        gcs = self._get_gcs_store()
+        try:
+            opened = gcs.open_range_stream(valid_path, range_header=range_header, if_range=if_range)
+        except GCSStorageError as exc:
+            if exc.status_code == 416:
+                cr = str((exc.details or {}).get("content_range") or "bytes */*")
+                body = json.dumps({**exc.to_payload(), "code": exc.code}).encode("utf-8")
+                handler.send_response(416)
+                handler.send_header("Content-Type", "application/json; charset=utf-8")
+                handler.send_header("Content-Length", str(len(body)))
+                handler.send_header("Content-Range", cr)
+                handler.send_header("Accept-Ranges", "bytes")
+                handler.send_header("X-Content-Type-Options", "nosniff")
+                handler.send_header("Cache-Control", "no-store")
+                handler.end_headers()
+                if method != "HEAD":
+                    handler.wfile.write(body)
+                return
+            raise
+
+        close_fn = opened.get("close")
+        try:
+            status_code = int(opened.get("status_code") or 200)
+            resp_headers = dict(opened.get("headers") or {})
+            lower_keys = {k.lower(): k for k in resp_headers}
+            ext = Path(valid_path).suffix.lower()
+            ct_key = lower_keys.get("content-type")
+            cur_ct = str(resp_headers.get(ct_key) or "").strip().lower() if ct_key else ""
+            if (not cur_ct or cur_ct == "application/octet-stream") and ext in _VOICE_AUDIO_MIME_BY_EXT:
+                if ct_key:
+                    resp_headers[ct_key] = _VOICE_AUDIO_MIME_BY_EXT[ext]
+                else:
+                    resp_headers["Content-Type"] = _VOICE_AUDIO_MIME_BY_EXT[ext]
+
+            handler.send_response(status_code)
+            handler.send_header("X-Content-Type-Options", "nosniff")
+            handler.send_header("X-Frame-Options", "DENY")
+            handler.send_header("Referrer-Policy", "no-referrer")
+            if "accept-ranges" not in lower_keys:
+                handler.send_header("Accept-Ranges", "bytes")
+            if "cache-control" not in lower_keys:
+                cache_ctl = "private, max-age=300" if valid_path.startswith("voice_studio/") else "private, max-age=60"
+                handler.send_header("Cache-Control", cache_ctl)
+            if download:
+                safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(valid_path).name or "voice.wav")
+                handler.send_header("Content-Disposition", f'attachment; filename="{safe_name}"')
+            for k, v in resp_headers.items():
+                handler.send_header(str(k), str(v))
+            handler.end_headers()
+            if method != "HEAD":
+                stream_iter = opened.get("stream")
+                if stream_iter is not None:
+                    for chunk in stream_iter:
+                        if chunk:
+                            try:
+                                handler.wfile.write(chunk)
+                            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                                break
+        finally:
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
+    def _lock_voice_from_job_enriched(
+        self,
+        *,
+        job_id: str,
+        voice_id: str,
+        body: Mapping[str, Any],
+    ) -> Dict[str, Any]:
+        from platodoom.gcs_storage import encode_object_id
+
+        clean_jid = str(job_id or "").strip()
+        if not clean_jid:
+            raise FilmsValidationError("MISSING_JOB_ID", "job_id is required to lock a voice.", status_code=400)
+        clean_vid = str(voice_id or "").strip()
+        if not clean_vid:
+            raise FilmsValidationError("INVALID_VOICE_ID", "voice_id is required to lock a voice.", status_code=400)
+
+        raw_out_idx = (
+            body["output_index"]
+            if ("output_index" in body and body.get("output_index") is not None)
+            else (body["take_index"] if ("take_index" in body and body.get("take_index") is not None) else 0)
+        )
+        if isinstance(raw_out_idx, bool) or not isinstance(raw_out_idx, int) or raw_out_idx < 0:
+            raise FilmsValidationError(
+                "INVALID_OUTPUT_INDEX",
+                f"output_index must be a non-negative integer (got {raw_out_idx!r}).",
+                status_code=400,
+            )
+
+        raw_display = body.get("display_name")
+        if raw_display is not None and str(raw_display).strip():
+            display_name = str(raw_display).strip()
+        else:
+            display_name = re.sub(r"[_-]+", " ", clean_vid).strip().title() or clean_vid
+
+        raw_overwrite = body.get("overwrite", False)
+        if not isinstance(raw_overwrite, bool):
+            raise FilmsValidationError("INVALID_PAYLOAD", "overwrite must be a boolean.", status_code=400)
+
+        res = self._get_voice_studio_store().lock_voice_from_job(
+            clean_jid,
+            voice_id=clean_vid,
+            display_name=display_name,
+            output_index=raw_out_idx,
+            ref_text=body.get("ref_text"),
+            language=body.get("language"),
+            default_character_ref=body.get("default_character_ref"),
+            raw_upload_gcs_path=body.get("raw_upload_gcs_path"),
+            overwrite=raw_overwrite,
+        )
+        master_path = str(res.get("master_ref_object_path") or "")
+        if master_path:
+            enc_id = encode_object_id(master_path)
+            res["id"] = enc_id
+            res["media_url"] = f"/api/files/{urllib.parse.quote(enc_id, safe='')}/media"
+            res["preview_url"] = _build_voice_studio_media_url(master_path)
+            res["download_url"] = _build_voice_studio_media_url(master_path, download=True)
+        return res
 
     def build_launch_url(
         self,
@@ -21135,13 +23974,13 @@ class FilmsLocalServer:
         channel_id: Optional[str] = None,
     ) -> str:
         ws = str(workspace or "").strip().lower()
-        if ws == "image":
-            params: List[Tuple[str, str]] = [("workspace", "image"), ("token", self.bootstrap_token)]
+        if ws in ("image", "voice"):
+            params: List[Tuple[str, str]] = [("workspace", ws), ("token", self.bootstrap_token)]
         else:
             params = [("token", self.bootstrap_token)]
             if ws in ("channels", "knightcore", "library"):
                 params.append(("ws", ws))
-        if channel_id and ws != "image":
+        if channel_id and ws not in ("image", "voice"):
             params.append(("channel", str(channel_id).strip().lower()))
         return f"http://127.0.0.1:{self.port}/launch?{urllib.parse.urlencode(params)}"
 
@@ -21215,6 +24054,7 @@ class FilmsLocalServer:
             "episode_batch_notebook": "notebooks/MiniMax_H3_Episode_Batch.ipynb",
             "character_swap_batch_notebook": "notebooks/MiniMax_H3_Character_Swap_Batch.ipynb",
             "image_studio_notebook": "notebooks/Qwen_Image_2_1_Studio.ipynb",
+            "voice_studio_notebook": "notebooks/Voice_Studio_VoxCPM2_Qwen3TTS.ipynb",
             "root_web_link": gcs_console_url,
             "default_conflict_policy": self._get_default_conflict_policy(),
         }
@@ -21408,12 +24248,12 @@ class FilmsLocalServer:
                             return
                         redir_params: List[Tuple[str, str]] = []
                         ws_q = str(query.get("workspace") or query.get("ws") or "").strip().lower()
-                        if ws_q == "image":
-                            redir_params.append(("workspace", "image"))
+                        if ws_q in ("image", "voice"):
+                            redir_params.append(("workspace", ws_q))
                         elif ws_q in ("channels", "knightcore", "library"):
                             redir_params.append(("ws", ws_q))
                         ch_q = str(query.get("channel") or "").strip().lower()
-                        if ch_q and ws_q != "image":
+                        if ch_q and ws_q not in ("image", "voice"):
                             try:
                                 from platodoom.channels import validate_channel_id
 
@@ -21434,11 +24274,11 @@ class FilmsLocalServer:
                         ]
                         ret_ws = str(res.get("return_ws") or "").strip().lower()
                         ret_ch = str(res.get("return_channel") or "").strip().lower()
-                        if ret_ws == "image":
-                            cb_params.append(("workspace", "image"))
+                        if ret_ws in ("image", "voice"):
+                            cb_params.append(("workspace", ret_ws))
                         elif ret_ws in ("channels", "knightcore", "library"):
                             cb_params.append(("ws", ret_ws))
-                        if ret_ch and ret_ws != "image":
+                        if ret_ch and ret_ws not in ("image", "voice"):
                             try:
                                 from platodoom.channels import validate_channel_id
 
@@ -23995,6 +26835,537 @@ class FilmsLocalServer:
                             )
                             return
 
+                        # --- FS-041 Part 3: VoxCPM2 + Qwen3-TTS Live Voice Studio Loopback API ---
+                        if method == "GET" and route == "/api/voice-studio/status":
+                            raw_st = owner._get_voice_studio_store().get_session_status(reconcile_stale_jobs=True)
+                            self._send_json(200, _normalize_voice_studio_gpu_status(raw_st))
+                            return
+
+                        if method == "POST" and route == "/api/voice-studio/session/boot":
+                            body = self._read_json_body()
+                            raw_mode = body.get("mode") if ("mode" in body and body.get("mode") is not None) else "open_tab"
+                            if not isinstance(raw_mode, str) or not raw_mode.strip():
+                                raise FilmsValidationError(
+                                    "INVALID_COLAB_MODE",
+                                    f"Unsupported Voice Studio Colab launch mode {raw_mode!r}. Use 'open_tab' or 'autorun'.",
+                                    status_code=400,
+                                )
+                            idle_arg = (
+                                body["idle_timeout_min"]
+                                if ("idle_timeout_min" in body and body.get("idle_timeout_min") is not None)
+                                else 30
+                            )
+                            soft_arg = (
+                                body["session_soft_limit_sec"]
+                                if ("session_soft_limit_sec" in body and body.get("session_soft_limit_sec") is not None)
+                                else 28800
+                            )
+                            enable_lora_arg = (
+                                body["enable_lora_training"]
+                                if ("enable_lora_training" in body and body.get("enable_lora_training") is not None)
+                                else False
+                            )
+                            opt_arg = (
+                                body["voxcpm_optimize"]
+                                if ("voxcpm_optimize" in body and body.get("voxcpm_optimize") is not None)
+                                else True
+                            )
+                            res = owner._get_voice_studio_store().boot_session(
+                                mode=raw_mode,
+                                idle_timeout_min=idle_arg,
+                                session_soft_limit_sec=soft_arg,
+                                enable_lora_training=enable_lora_arg,
+                                voxcpm_optimize=opt_arg,
+                                headless=bool(body.get("headless", False)),
+                                worker_fn=owner._voice_studio_worker_fn,
+                                drive_sync_fn=owner._drive_sync_fn,
+                            )
+                            self._send_json(200, res)
+                            return
+
+                        if method == "POST" and route == "/api/voice-studio/session/shutdown":
+                            body = self._read_json_body()
+                            if body.get("stop_autorun_only") is True:
+                                from platodoom.films_colab import stop_voice_studio_colab_autorun
+
+                                ar = stop_voice_studio_colab_autorun(wait_sec=1.0)
+                                self._send_json(
+                                    200,
+                                    {
+                                        "ok": True,
+                                        "action": "stop_autorun",
+                                        "autorun_stopped": True,
+                                        "autorun": ar,
+                                    },
+                                )
+                                return
+                            store = owner._get_voice_studio_store()
+                            if "stop_autorun" in body and body.get("stop_autorun") is not None:
+                                stop_ar = bool(body["stop_autorun"])
+                            else:
+                                st_now = store.get_session_status(reconcile_stale_jobs=False)
+                                stop_ar = (not bool(st_now.get("is_live"))) and bool(
+                                    (st_now.get("autorun") or {}).get("active")
+                                )
+                            res = store.request_shutdown(
+                                session_id=body.get("session_id"),
+                                stop_autorun=stop_ar,
+                            )
+                            self._send_json(200, res)
+                            return
+
+                        if method == "POST" and route == "/api/voice-studio/validate":
+                            from platodoom.voice_studio import (
+                                validate_dialogue_clip_duration,
+                                validate_voice_studio_job_request,
+                            )
+
+                            body = self._read_json_body()
+                            has_job_fields = any(
+                                body.get(k) is not None and str(body.get(k)).strip() != ""
+                                for k in ("job_type", "engine", "synthesis_mode", "mode")
+                            )
+                            has_clip_dur = body.get("audio_duration_sec") is not None
+                            if not has_job_fields and not has_clip_dur:
+                                raise FilmsValidationError(
+                                    "INVALID_PAYLOAD",
+                                    "Provide a Voice Studio job payload (job_type/engine/synthesis_mode) and/or audio_duration_sec.",
+                                    status_code=400,
+                                )
+                            out_val: Dict[str, Any] = {"ok": True, "valid": True, "warnings": []}
+                            validated_job: Optional[Dict[str, Any]] = None
+                            if has_job_fields:
+                                validated_job = validate_voice_studio_job_request(body)
+                                out_val["validated"] = validated_job
+                                out_val["warnings"] = list(validated_job.get("warnings") or [])
+                            if has_clip_dur:
+                                eff_t_sec = body.get("target_clip_duration_sec")
+                                eff_t_frames = body.get("target_num_frames")
+                                if eff_t_sec is None and eff_t_frames is None and validated_job is not None:
+                                    eff_t_sec = validated_job.get("target_clip_duration_sec")
+                                    eff_t_frames = validated_job.get("target_num_frames")
+                                clip_res = validate_dialogue_clip_duration(
+                                    body.get("audio_duration_sec"),
+                                    target_clip_duration_sec=eff_t_sec,
+                                    target_num_frames=eff_t_frames,
+                                )
+                                out_val["clip_duration_check"] = {"fits": True, **clip_res}
+                            self._send_json(200, out_val)
+                            return
+
+                        if method == "POST" and route == "/api/voice-studio/check-clip-duration":
+                            from platodoom.voice_studio import validate_dialogue_clip_duration
+
+                            body = self._read_json_body()
+                            eff_dur = body.get("audio_duration_sec")
+                            if eff_dur is None:
+                                raw_jid = str(body.get("job_id") or "").strip()
+                                raw_vid = str(body.get("voice_id") or "").strip()
+                                if raw_jid:
+                                    jres = owner._get_voice_studio_store().get_job(raw_jid)
+                                    jdoc = jres.get("job") if isinstance(jres, Mapping) else {}
+                                    outs = jdoc.get("outputs") if isinstance(jdoc.get("outputs"), list) else []
+                                    raw_oi = body.get("output_index", 0)
+                                    if isinstance(raw_oi, bool) or not isinstance(raw_oi, int) or raw_oi < 0:
+                                        raise FilmsValidationError(
+                                            "INVALID_OUTPUT_INDEX",
+                                            f"output_index must be a non-negative integer (got {raw_oi!r}).",
+                                            status_code=400,
+                                        )
+                                    target_out = next(
+                                        (o for o in outs if isinstance(o, Mapping) and o.get("index") == raw_oi),
+                                        outs[raw_oi] if 0 <= raw_oi < len(outs) else None,
+                                    )
+                                    if not isinstance(target_out, Mapping):
+                                        raise FilmsError(
+                                            "OUTPUT_NOT_FOUND",
+                                            f"Output index {raw_oi} was not found on job '{raw_jid}'.",
+                                            status_code=404,
+                                        )
+                                    eff_dur = target_out.get("duration_sec")
+                                elif raw_vid:
+                                    vres = owner._get_voice_studio_store().get_voice(raw_vid)
+                                    vdoc = vres.get("voice") if isinstance(vres, Mapping) else {}
+                                    eff_dur = vdoc.get("duration_sec")
+                                else:
+                                    raise FilmsValidationError(
+                                        "INVALID_AUDIO_FORMAT",
+                                        "Provide audio_duration_sec, job_id, or voice_id.",
+                                        status_code=400,
+                                    )
+                            clip_res = validate_dialogue_clip_duration(
+                                eff_dur,
+                                target_clip_duration_sec=body.get("target_clip_duration_sec"),
+                                target_num_frames=body.get("target_num_frames"),
+                            )
+                            self._send_json(200, {"ok": True, "fits": True, **clip_res})
+                            return
+
+                        if method == "POST" and route == "/api/voice-studio/uploads":
+                            from platodoom.voice_studio import VALID_UPLOAD_PURPOSES
+
+                            ctype = str(self.headers.get("Content-Type") or "")
+                            cl_raw = self.headers.get("Content-Length")
+                            try:
+                                content_len = int(cl_raw) if cl_raw is not None else 0
+                            except ValueError as exc:
+                                raise FilmsValidationError(
+                                    "INVALID_CONTENT_LENGTH", "Malformed Content-Length header."
+                                ) from exc
+                            if content_len < 0:
+                                raise FilmsValidationError("INVALID_CONTENT_LENGTH", "Negative Content-Length header.")
+                            if content_len == 0:
+                                raise FilmsValidationError(
+                                    "MISSING_FILE", "No audio file provided for Voice Studio upload.", status_code=400
+                                )
+
+                            hint_purpose = str(
+                                self.headers.get("X-Platodoom-Purpose") or query.get("purpose") or ""
+                            ).strip().lower()
+                            if hint_purpose and hint_purpose not in VALID_UPLOAD_PURPOSES:
+                                raise FilmsValidationError(
+                                    "INVALID_UPLOAD_PURPOSE",
+                                    f"Unsupported upload purpose '{hint_purpose}'. Expected one of {VALID_UPLOAD_PURPOSES}.",
+                                    status_code=400,
+                                )
+                            if hint_purpose in ("clone_ref", "lora_clip"):
+                                stream_max_body = MAX_VOICE_UPLOAD_BODY_BYTES
+                                stream_max_file = MAX_VOICE_UPLOAD_FILE_BYTES
+                            else:
+                                stream_max_body = MAX_LONG_AUDIO_UPLOAD_BODY_BYTES
+                                stream_max_file = MAX_LONG_AUDIO_UPLOAD_FILE_BYTES
+
+                            raw_hdr_fname = str(
+                                self.headers.get("X-Platodoom-Filename") or query.get("filename") or "voice.wav"
+                            )
+                            fallback_fname = urllib.parse.unquote(raw_hdr_fname)
+                            fields, streamed_files = _stream_upload_to_temp_files(
+                                self.rfile,
+                                ctype,
+                                content_len,
+                                max_body_bytes=stream_max_body,
+                                max_file_bytes=stream_max_file,
+                                fallback_filename=fallback_fname,
+                            )
+                            try:
+                                uploaded_entry = streamed_files.get("file") or (
+                                    next(iter(streamed_files.values())) if streamed_files else None
+                                )
+                                if uploaded_entry is None:
+                                    raise FilmsValidationError(
+                                        "MISSING_FILE",
+                                        "No audio file provided in Voice Studio upload.",
+                                        status_code=400,
+                                    )
+                                eff_purpose = str(fields.get("purpose") or hint_purpose or "clone_ref").strip().lower()
+                                if eff_purpose not in VALID_UPLOAD_PURPOSES:
+                                    raise FilmsValidationError(
+                                        "INVALID_UPLOAD_PURPOSE",
+                                        f"Unsupported upload purpose '{eff_purpose}'. Expected one of {VALID_UPLOAD_PURPOSES}.",
+                                        status_code=400,
+                                    )
+                                filename, temp_path, file_size = uploaded_entry
+                                if eff_purpose in ("clone_ref", "lora_clip") and file_size > MAX_VOICE_UPLOAD_FILE_BYTES:
+                                    raise FilmsValidationError(
+                                        "FILE_TOO_LARGE",
+                                        f"Voice file '{filename}' ({file_size:,} bytes) exceeds 25 MiB limit for purpose '{eff_purpose}'.",
+                                        status_code=413,
+                                    )
+                                raw_bytes = temp_path.read_bytes()
+                            finally:
+                                for _fn, tp, _sz in streamed_files.values():
+                                    try:
+                                        tp.unlink(missing_ok=True)
+                                    except OSError:
+                                        pass
+                            res = owner._get_voice_studio_store().upload_raw_voice_audio(
+                                raw_bytes, filename, purpose=eff_purpose
+                            )
+                            res["preview_url"] = _build_voice_studio_media_url(res["gcs_object_path"])
+                            res["download_url"] = _build_voice_studio_media_url(res["gcs_object_path"], download=True)
+                            self._send_json(200, res)
+                            return
+
+                        if method == "GET" and route == "/api/voice-studio/jobs":
+                            raw_limit = str(query.get("limit") or "").strip()
+                            eff_limit = 50
+                            if raw_limit:
+                                try:
+                                    eff_limit = int(raw_limit)
+                                except ValueError as exc:
+                                    raise FilmsValidationError(
+                                        "INVALID_LIMIT",
+                                        f"limit must be an integer (got {raw_limit!r}).",
+                                        status_code=400,
+                                    ) from exc
+                                if eff_limit < 1 or eff_limit > 200:
+                                    raise FilmsValidationError(
+                                        "INVALID_LIMIT",
+                                        f"limit must be between 1 and 200 (got {eff_limit}).",
+                                        status_code=400,
+                                    )
+                            if not owner._get_gcs_store().configured:
+                                self._send_json(
+                                    200,
+                                    {
+                                        "ok": True,
+                                        "configured": False,
+                                        "jobs": [],
+                                        "count": 0,
+                                        "limit": eff_limit,
+                                    },
+                                )
+                                return
+                            res = owner._get_voice_studio_store().list_jobs(limit=eff_limit)
+                            res["jobs"] = [_enrich_voice_studio_job(j) for j in (res.get("jobs") or [])]
+                            self._send_json(200, res)
+                            return
+
+                        if method == "POST" and route == "/api/voice-studio/jobs":
+                            body = self._read_json_body()
+                            job_payload: Dict[str, Any] = dict(body)
+                            store = owner._get_voice_studio_store()
+
+                            raw_use_lora = job_payload.pop("use_lora", False)
+                            if raw_use_lora is None:
+                                raw_use_lora = False
+                            if not isinstance(raw_use_lora, bool):
+                                raise FilmsValidationError("INVALID_PAYLOAD", "use_lora must be a boolean.", status_code=400)
+
+                            raw_use_cached = job_payload.pop("use_cached_prompt", False)
+                            if raw_use_cached is None:
+                                raw_use_cached = False
+                            if not isinstance(raw_use_cached, bool):
+                                raise FilmsValidationError(
+                                    "INVALID_PAYLOAD", "use_cached_prompt must be a boolean.", status_code=400
+                                )
+
+                            raw_jt = str(job_payload.get("job_type") or "").strip().lower()
+                            raw_eng = str(job_payload.get("engine") or "").strip().lower()
+                            # Pre-enqueue T4 VRAM gate for VoxCPM2 LoRA (0 GCS writes on T4 reject)
+                            if (
+                                raw_jt in ("voice_lora_train", "voxcpm2_lora_train")
+                                and raw_eng not in ("qwen3_tts", "qwen3", "qwen")
+                                and job_payload.get("gpu_vram_gib") is None
+                                and owner._get_gcs_store().configured
+                            ):
+                                live_st = _normalize_voice_studio_gpu_status(
+                                    store.get_session_status(reconcile_stale_jobs=False)
+                                )
+                                if live_st.get("is_live") and not live_st.get("lora_training_available"):
+                                    raise FilmsValidationError(
+                                        "INSUFFICIENT_VRAM_FOR_LORA",
+                                        str(
+                                            live_st.get("lora_unavailable_reason")
+                                            or "Active Colab GPU is T4 (< 21.0 GiB VRAM); VoxCPM2 LoRA training requires L4 or A100."
+                                        ),
+                                        status_code=400,
+                                        details={
+                                            "gpu_tier": live_st.get("gpu_tier"),
+                                            "gpu_name": live_st.get("gpu_name"),
+                                            "gpu_vram_gib": live_st.get("gpu_vram_gib"),
+                                            "required_vram_gib": 21.0,
+                                        },
+                                    )
+
+                            # Auto-hydrate lora_gcs_prefix when use_lora=True
+                            if raw_use_lora and not job_payload.get("lora_gcs_prefix"):
+                                if raw_eng in ("qwen3_tts", "qwen3", "qwen") or raw_jt == "qwen3_voice_clone":
+                                    raise FilmsValidationError(
+                                        "LORA_NOT_AVAILABLE",
+                                        "VoxCPM2 LoRA adapters are only supported with engine='voxcpm2'.",
+                                        status_code=400,
+                                    )
+                                req_vid = str(job_payload.get("voice_id") or "").strip()
+                                if not req_vid:
+                                    raise FilmsValidationError(
+                                        "LORA_NOT_AVAILABLE",
+                                        "use_lora=true requires a structured voice_id with a trained VoxCPM2 LoRA adapter.",
+                                        status_code=400,
+                                    )
+                                vdoc = store.get_voice(req_vid).get("voice") or {}
+                                if not vdoc.get("has_lora") or not vdoc.get("lora_gcs_prefix"):
+                                    raise FilmsValidationError(
+                                        "LORA_NOT_AVAILABLE",
+                                        f"Voice '{req_vid}' does not have a trained VoxCPM2 LoRA adapter.",
+                                        status_code=400,
+                                        details={"voice_id": req_vid},
+                                    )
+                                job_payload["lora_gcs_prefix"] = str(vdoc["lora_gcs_prefix"])
+
+                            # Auto-hydrate cached Qwen3-TTS .pt prompt when use_cached_prompt=True
+                            if (
+                                raw_use_cached
+                                and not job_payload.get("voice_clone_prompt_gcs_path")
+                                and str(job_payload.get("voice_id") or "").strip()
+                            ):
+                                vdoc = store.get_voice(str(job_payload["voice_id"]).strip()).get("voice") or {}
+                                if vdoc.get("qwen_prompt_object_path"):
+                                    job_payload["voice_clone_prompt_gcs_path"] = str(vdoc["qwen_prompt_object_path"])
+                                    if not job_payload.get("prompt_model_size") and vdoc.get("qwen_prompt_model_size"):
+                                        job_payload["prompt_model_size"] = str(vdoc["qwen_prompt_model_size"])
+
+                            res = store.create_job(job_payload)
+                            if isinstance(res.get("job"), Mapping):
+                                res["job"] = _enrich_voice_studio_job(res["job"])
+                            self._send_json(200, res)
+                            return
+
+                        voc_cancel_m = re.fullmatch(r"/api/voice-studio/jobs/([^/]+)/cancel", route)
+                        if method == "POST" and voc_cancel_m:
+                            self._read_json_body()
+                            jid = urllib.parse.unquote(voc_cancel_m.group(1)).strip()
+                            res = owner._get_voice_studio_store().cancel_job(jid)
+                            if isinstance(res.get("job"), Mapping):
+                                res["job"] = _enrich_voice_studio_job(res["job"])
+                            self._send_json(200, res)
+                            return
+
+                        voc_job_lock_m = re.fullmatch(r"/api/voice-studio/jobs/([^/]+)/lock-voice", route)
+                        if method == "POST" and voc_job_lock_m:
+                            url_jid = urllib.parse.unquote(voc_job_lock_m.group(1)).strip()
+                            body = self._read_json_body()
+                            if body.get("job_id") is not None and str(body.get("job_id")).strip() and str(body["job_id"]).strip() != url_jid:
+                                raise FilmsValidationError(
+                                    "INVALID_JOB_ID",
+                                    f"Mismatched job_id between URL ('{url_jid}') and request body ('{body['job_id']}').",
+                                    status_code=400,
+                                )
+                            res = owner._lock_voice_from_job_enriched(
+                                job_id=url_jid,
+                                voice_id=str(body.get("voice_id") or ""),
+                                body=body,
+                            )
+                            self._send_json(200, res)
+                            return
+
+                        voc_job_m = re.fullmatch(r"/api/voice-studio/jobs/([^/]+)", route)
+                        if voc_job_m:
+                            jid = urllib.parse.unquote(voc_job_m.group(1)).strip()
+                            if method == "GET":
+                                res = owner._get_voice_studio_store().get_job(jid)
+                                if isinstance(res.get("job"), Mapping):
+                                    res["job"] = _enrich_voice_studio_job(res["job"])
+                                self._send_json(200, res)
+                                return
+                            if method == "DELETE":
+                                if self.headers.get("Content-Length"):
+                                    self._read_bounded_body(MAX_JSON_BODY_BYTES)
+                                res = owner._get_voice_studio_store().delete_job(jid)
+                                self._send_json(200, res)
+                                return
+
+                        if method == "GET" and route == "/api/voice-studio/voices":
+                            if not owner._get_gcs_store().configured:
+                                self._send_json(
+                                    200,
+                                    {
+                                        "ok": True,
+                                        "configured": False,
+                                        "voices": [],
+                                        "count": 0,
+                                        "structured_count": 0,
+                                        "flat_count": 0,
+                                    },
+                                )
+                                return
+                            res = owner._get_voice_studio_store().list_voices()
+                            res["voices"] = [_enrich_voice_studio_voice(v) for v in (res.get("voices") or [])]
+                            self._send_json(200, res)
+                            return
+
+                        voc_voice_lock_m = re.fullmatch(r"/api/voice-studio/voices/([^/]+)/lock", route)
+                        if method == "POST" and voc_voice_lock_m:
+                            url_vid = urllib.parse.unquote(voc_voice_lock_m.group(1)).strip()
+                            body = self._read_json_body()
+                            if (
+                                body.get("voice_id") is not None
+                                and str(body.get("voice_id")).strip()
+                                and str(body["voice_id"]).strip() != url_vid
+                            ):
+                                raise FilmsValidationError(
+                                    "INVALID_VOICE_ID",
+                                    f"Mismatched voice_id between URL ('{url_vid}') and request body ('{body['voice_id']}').",
+                                    status_code=400,
+                                )
+                            res = owner._lock_voice_from_job_enriched(
+                                job_id=str(body.get("job_id") or ""),
+                                voice_id=url_vid,
+                                body=body,
+                            )
+                            self._send_json(200, res)
+                            return
+
+                        voc_voice_m = re.fullmatch(r"/api/voice-studio/voices/(.+)", route)
+                        if voc_voice_m:
+                            key = urllib.parse.unquote(voc_voice_m.group(1)).strip()
+                            if method == "GET":
+                                res = owner._get_voice_studio_store().get_voice(key)
+                                if isinstance(res.get("voice"), Mapping):
+                                    res["voice"] = _enrich_voice_studio_voice(res["voice"])
+                                self._send_json(200, res)
+                                return
+                            if method == "PATCH":
+                                body = self._read_json_body()
+                                res = owner._get_voice_studio_store().update_voice_meta(key, body)
+                                self._send_json(200, res)
+                                return
+                            if method == "DELETE":
+                                if self.headers.get("Content-Length"):
+                                    self._read_bounded_body(MAX_JSON_BODY_BYTES)
+                                res = owner._get_voice_studio_store().delete_voice(key)
+                                self._send_json(200, res)
+                                return
+
+                        if method in ("GET", "HEAD") and route == "/api/voice-studio/media":
+                            raw_path = str(query.get("path") or "")
+                            dl_flag = str(query.get("download") or "").strip().lower() in ("1", "true", "yes")
+                            owner._stream_voice_studio_media_to_handler(
+                                raw_path,
+                                self,
+                                method=method,
+                                range_header=self.headers.get("Range"),
+                                if_range=self.headers.get("If-Range"),
+                                download=dl_flag,
+                            )
+                            return
+
+                        voc_nb_m = re.fullmatch(r"/api/voice-studio/notebook/([^/]+)", route)
+                        if method in ("GET", "HEAD") and voc_nb_m:
+                            from platodoom.films_colab import resolve_staged_voice_studio_notebook_path
+
+                            fname = urllib.parse.unquote(voc_nb_m.group(1))
+                            local_p = resolve_staged_voice_studio_notebook_path(fname, env=owner.env)
+                            raw_nb_bytes: Optional[bytes] = None
+                            if local_p.is_file():
+                                raw_nb_bytes = local_p.read_bytes()
+                            elif owner._get_gcs_store().configured:
+                                try:
+                                    fetched_nb, _nb_meta = owner._get_gcs_store().get_bytes(
+                                        f"voice_studio/launchers/{fname}"
+                                    )
+                                    if fetched_nb:
+                                        raw_nb_bytes = fetched_nb
+                                except Exception:
+                                    pass
+                            if not raw_nb_bytes:
+                                raise FilmsError(
+                                    "NOTEBOOK_NOT_FOUND",
+                                    f"Staged Voice Studio notebook '{fname}' was not found locally or in GCS. Boot a session first.",
+                                    status_code=404,
+                                )
+                            safe_nb_name = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(fname).name)
+                            self._send_bytes(
+                                200,
+                                raw_nb_bytes,
+                                content_type="application/x-ipynb+json",
+                                extra_headers={
+                                    "Cache-Control": "no-store",
+                                    "Content-Disposition": f'attachment; filename="{safe_nb_name}"',
+                                },
+                            )
+                            return
+
                         if method == "POST" and route == "/api/server/stop":
                             owner.stop_requested.set()
                             self._send_json(200, {"ok": True, "stopping": True})
@@ -24317,6 +27688,8 @@ def format_films_status_text(status: Mapping[str, Any]) -> str:
             lines.append(f"  Channel     : {status.get('target_channel_id')} (Character Swap V1.5 Studio)")
         if status.get("workspace") == "image":
             lines.append("  Workspace   : image (Qwen/Qwen-Image-2.1 Image Studio)")
+        elif status.get("workspace") == "voice":
+            lines.append("  Workspace   : voice (VoxCPM2 + Qwen3-TTS Colab Voice Studio)")
         if status.get("headless") or not status.get("browser_opened"):
             if status.get("ssh_forwarding_hint"):
                 lines.append(f"  SSH Forward : {status.get('ssh_forwarding_hint')}")
@@ -24345,7 +27718,7 @@ def run_films_cli(
 ) -> int:
     """
     Top-level CLI entrypoint:
-      - `platodoom films [open|swap|image|status|stop|modes] [--channel <cid>] [--port <n>] [--no-open] [--json]`
+      - `platodoom films [open|swap|image|voice|status|stop|modes] [--channel <cid>] [--port <n>] [--no-open] [--json]`
       - `platodoom films init-gcs [--bucket <name>] [--project <id>] [--credentials <path>] [--no-cors] [--json]`
       - `platodoom films migrate-gcs [--bucket <name>] [--project <id>] [--dry-run] [--skip-web-backfill] [--receipt-out <path>] [--json]`
       - `platodoom films wipe-videos [--bucket <name>] [--project <id>] [--credentials <path>] [--dry-run] [--confirm-wipe] [--json]`
@@ -24378,6 +27751,8 @@ def run_films_cli(
             action = "swap"
         elif low == "image":
             action = "image"
+        elif low == "voice":
+            action = "voice"
         elif low == "--channel" and idx + 1 < len(tokens):
             requested_channel = str(tokens[idx + 1]).strip()
             idx += 1
@@ -24623,6 +27998,8 @@ def run_films_cli(
         target_workspace = "channels"
     elif action == "image":
         target_workspace = "image"
+    elif action == "voice":
+        target_workspace = "voice"
 
     try:
         st = ensure_films_server(
