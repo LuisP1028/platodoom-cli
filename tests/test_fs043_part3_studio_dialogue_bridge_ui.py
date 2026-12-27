@@ -1833,6 +1833,50 @@ class TestFS043Part3PlaywrightChromiumE2E(unittest.TestCase):
                 self.assertIn("<d>[English] Hold the line right here!</d>", prompt_val)
                 self.assertIn("<d>[English] Right behind you, Sir Todd!</d>", prompt_val)
 
+                # Regression check: stylized prompt where [Shot 1] shares a line with stale inline <d>...</d>
+                # MUST preserve BOTH the style opening line and [Shot 1] (never triggering missing [Shot 1] error!)
+                from platodoom.channels import validate_ref2va_prompt
+
+                stylized_inline_prompt = (
+                    "subject_definitions:\n"
+                    "<Subject 1> is the person referenced from <Picture 1>.\n"
+                    "<Subject 2> is the person referenced from <Picture 2>.\n\n"
+                    "summary:\n"
+                    "[reference generation] Stylized liminal hallway confrontation.\n\n"
+                    "retention_analysis:\n"
+                    "<Subject 1>: partially_preserved - identity retained under stylized lighting.\n"
+                    "<Subject 2>: partially_preserved - identity retained under stylized lighting.\n\n"
+                    "detailed_description:\n"
+                    "Liminal, fever-dream backrooms aesthetic with cold off-kilter lighting and hard-edged shadows.\n"
+                    "[Shot 1] <Subject 1> (S1) emerges from the green pipe, runs at the screen, and shouts, <d>[English] Old placeholder line!</d>\n\n"
+                    "overall_soundscape:\n"
+                    "Echoing concrete footsteps and tense room tone.\n\n"
+                    "non_diegetic_music:\n"
+                    "None."
+                )
+                page.locator("#kcClipList .clip-card textarea.clip-prompt").fill(stylized_inline_prompt)
+                page.locator("#kcClipList .clip-card textarea.clip-prompt").dispatch_event("input")
+                page.locator('details[data-clip-dialogue-editor="1"] button[data-action="sync-dialogue-prompt"]').click()
+                synced_prompt = page.locator("#kcClipList .clip-card textarea.clip-prompt").input_value()
+                self.assertIn("Liminal, fever-dream backrooms aesthetic", synced_prompt)
+                self.assertIn("[Shot 1]", synced_prompt)
+                self.assertIn("emerges from the green pipe, runs at the screen", synced_prompt)
+                self.assertNotIn("Old placeholder line!", synced_prompt)
+                self.assertIn("<d>[English] Hold the line right here!</d>", synced_prompt)
+                self.assertIn("<d>[English] Right behind you, Sir Todd!</d>", synced_prompt)
+                validate_ref2va_prompt(
+                    synced_prompt,
+                    references=[
+                        {"slot": 1, "kind": "person", "retention_mode": "auto"},
+                        {"slot": 2, "kind": "person", "retention_mode": "auto"},
+                    ],
+                    dialogue_mode="dialogue_allowed",
+                    strict_style_sections=True,
+                )
+                # Restore original non-stylized knightcore prompt before publishing Step 10
+                page.locator("#kcClipList .clip-card textarea.clip-prompt").fill(prompt_val)
+                page.locator("#kcClipList .clip-card textarea.clip-prompt").dispatch_event("input")
+
                 # 10. Publish to GCS -> verify episode.json written cleanly with assembled dialogue_track
                 page.click("#kcPublishBtn")
                 page.wait_for_function(

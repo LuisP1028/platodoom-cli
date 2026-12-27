@@ -11325,9 +11325,31 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       const t = rawLn.trim();
       if (!t) continue;
       if (/^\\[Voice Studio Dialogue Lock\\]/i.test(t)) continue;
-      if (/<\\s*d\\s*>/i.test(t) || /<\\s*\\/\\s*d\\s*>/i.test(t)) continue;
       if (/^(?:From\\s+0\\.00s\\s+to|At\\s+\\d+\\.\\d+s,|Between\\s+\\d+\\.\\d+s\\s+and|After\\s+\\d+\\.\\d+s,)\\s+/i.test(t)) continue;
-      const cleaned = stripNegSubtitlesOutsideD(stripLegacyAudioRefs(t));
+      let cleaned = stripNegSubtitlesOutsideD(stripLegacyAudioRefs(t));
+      const hadDialogueTag = /<\\s*d\\s*>/i.test(cleaned) || /<\\s*\\/\\s*d\\s*>/i.test(cleaned);
+      if (hadDialogueTag) {{
+        // Strip stale inline <d>...</d> spans WITHOUT deleting [Shot N] or scene-action lines
+        cleaned = cleaned
+          .replace(/,?\\s*(?:and\\s+|then\\s+)?(?:says|shouts|yells|whispers|asks|replies|mutters|speaks|exclaims|calls\\s+out|declares|cries|screams)\\s*(?:in\\s+[^,:<]{{1,90}})?\\s*[,:]?\\s*<\\s*d\\s*>[\\s\\S]*?<\\s*\\/\\s*d\\s*>/gi, "")
+          .replace(/<\\s*d\\s*>[\\s\\S]*?<\\s*\\/\\s*d\\s*>/gi, "")
+          .replace(/<\\s*\\/?\\s*d\\s*>/gi, "")
+          .replace(/\\(\\s*S\\d+(?:\\s*,\\s*S\\d+)*\\s*\\)/gi, "")
+          .replace(/[ \\t]{{2,}}/g, " ")
+          .replace(/\\s+([.,;:])/g, "$1")
+          .replace(/,?\\s+(?:and|then|as)\\s*$/i, "")
+          .replace(/[,;:]\\s*$/, ".")
+          .trim();
+        if (/^\\[Shot\\s+\\d+\\]\\s*(?:\\d{{2}}:\\d{{2}}(?:\\.\\d+)?(?:\\s*[-–—]\\s*\\d{{2}}:\\d{{2}}(?:\\.\\d+)?)?\\s*[:]?)?$/i.test(cleaned)) {{
+          cleaned = `${{cleaned}} The scene unfolds with natural character motion and framing.`;
+        }}
+      }} else {{
+        cleaned = cleaned
+          .replace(/\\(\\s*S\\d+(?:\\s*,\\s*S\\d+)*\\s*\\)/gi, "")
+          .replace(/[ \\t]{{2,}}/g, " ")
+          .replace(/\\s+([.,;:])/g, "$1")
+          .trim();
+      }}
       if (cleaned) keptDetailLines.push(cleaned);
     }}
     const cleanedDetail = keptDetailLines.join("\\n").trim();
