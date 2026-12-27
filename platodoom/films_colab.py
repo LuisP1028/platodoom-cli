@@ -59,9 +59,11 @@ from platodoom.channels import (
     compute_visual_slot_layout,
     get_channel_kind,
     get_sticky_render_profile,
+    is_dialogue_track_locked,
     resolve_aspect_ratio_dimensions,
     resolve_render_profile,
     validate_channel_id,
+    validate_episode_manifest,
 )
 from platodoom.character_swap import (
     CHARACTER_SWAP_BACKING_NOTEBOOK,
@@ -1229,10 +1231,15 @@ def _align_manifest_for_target_profile(
         for clip in clips:
             if not isinstance(clip, dict):
                 continue
+            clip_locked = is_dialogue_track_locked(clip.get("dialogue_track"))
+            if clip_locked:
+                clip["voice_references"] = []
+                clip["dialogue_mode"] = "dialogue_allowed"
             prompt = str(clip.get("prompt") or "")
             if not prompt:
                 continue
-            has_voices = bool(clip.get("voice_references"))
+            clip_use_realism = False if clip_locked else use_realism
+            has_voices = False if clip_locked else bool(clip.get("voice_references"))
             clip_layout = compute_visual_slot_layout(clip.get("references") or ())
             expected_tags = build_expected_summary_task_tags(
                 chain_from_previous=bool(clip.get("chain_from_previous", False)),
@@ -1241,7 +1248,14 @@ def _align_manifest_for_target_profile(
                 has_voices=has_voices,
             )
             ref_prefix = "[" + " + ".join(expected_tags) + "]"
-            if not use_realism:
+            if clip_locked:
+                prompt = re.sub(
+                    r"(?im)(^summary:\s*\n)\[[^\]]*\]",
+                    lambda m: f"{m.group(1)}{ref_prefix}",
+                    prompt,
+                    count=1,
+                )
+            if not clip_use_realism:
                 clip["prompt"] = re.sub(r"\br34l1sm\b[\.,:]*[ \t]*", "", prompt, flags=re.IGNORECASE).strip()
             else:
                 if not re.search(r"\br34l1sm\b", prompt, flags=re.IGNORECASE):
@@ -1370,6 +1384,39 @@ def stage_episode_colab_notebook(
                 f"Episode '{ep_id}' was not found in GCS at gs://{gcs_bucket}/{manifest_object_path}. Publish it first.",
                 status_code=404,
             )
+        if any(
+            is_dialogue_track_locked(c.get("dialogue_track"))
+            for c in (loaded_ep.get("clips") or [])
+            if isinstance(c, Mapping)
+        ):
+            from platodoom.dialogue_assembler import ensure_episode_dialogue_tracks_assembled
+
+            working_ep = copy.deepcopy(dict(loaded_ep))
+            working_ep.setdefault("channel_id", cid)
+            working_ep.setdefault("episode_id", ep_id)
+            assembled_ep = ensure_episode_dialogue_tracks_assembled(gcs, working_ep)
+            orig_tracks = [
+                c.get("dialogue_track")
+                for c in (loaded_ep.get("clips") or [])
+                if isinstance(c, Mapping)
+            ]
+            new_tracks = [
+                c.get("dialogue_track")
+                for c in (assembled_ep.get("clips") or [])
+                if isinstance(c, Mapping)
+            ]
+            if new_tracks != orig_tracks:
+                publish_result = store.publish_episode_manifest(cid, assembled_ep)
+                published_now = True
+                if isinstance(publish_result.get("episode"), Mapping):
+                    loaded_ep = publish_result["episode"]
+            else:
+                validate_episode_manifest(
+                    loaded_ep,
+                    strict_profile=True,
+                    gcs_bucket=gcs_bucket,
+                    require_assembled_dialogue=True,
+                )
         store.validate_episode_assets_on_gcs(loaded_ep)
         ep_folder_link = store.gcs_console_prefix_url(f"channels/{cid}/episodes/{ep_id}/") or ""
         vs = loaded_ep.get("video_spec") if isinstance(loaded_ep.get("video_spec"), Mapping) else {}
