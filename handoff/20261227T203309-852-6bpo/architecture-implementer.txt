@@ -1,0 +1,4 @@
+platodoom/voice_studio.py
+notebooks/Voice_Studio_VoxCPM2_Qwen3TTS.ipynb
+tests/test_fs041_part2_colab_voice_notebook.py
+tests/test_fs043_part1_voice_studio_hardening_and_asr.py
