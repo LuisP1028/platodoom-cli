@@ -1,2 +1,0 @@
-AUTO_BRIDGED_STAGE3 runId=20261227T215018-258-wcsm
-wayfinder/20261227T215018-258-wcsm/verification-blueprint.md
