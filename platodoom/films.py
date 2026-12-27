@@ -72,6 +72,7 @@ MAX_SINGLE_THUMBNAIL_CACHE_BYTES: int = 8 * 1024 * 1024  # 8 MiB
 OAUTH_STATE_TTL_SECONDS: float = 600.0
 PROACTIVE_REFRESH_MARGIN_SECONDS: float = 60.0
 MAX_JSON_BODY_BYTES: int = 256 * 1024  # 256 KiB
+MAX_EPISODE_JSON_BODY_BYTES: int = 16 * 1024 * 1024  # 16 MiB (unlimited 1..N episode manifests)
 MAX_UPLOAD_BODY_BYTES: int = MAX_UPLOAD_FILE_BYTES + (2 * 1024 * 1024)
 MAX_VIDEO_UPLOAD_BODY_BYTES: int = MAX_VIDEO_UPLOAD_FILE_BYTES + (2 * 1024 * 1024)
 MAX_VOICE_UPLOAD_BODY_BYTES: int = MAX_VOICE_UPLOAD_FILE_BYTES + (2 * 1024 * 1024)
@@ -4441,7 +4442,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
   .panel {{
     background: var(--bg-elev); border: 1px solid var(--border); border-radius: var(--radius);
-    overflow: hidden;
+    overflow: hidden; min-width: 0;
   }}
   .panel-header {{
     padding: 14px 18px; border-bottom: 1px solid var(--border);
@@ -5111,7 +5112,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   }}
   .cc-telemetry-err.error {{ display: block; }}
 
-  .arc-strip {{ display: flex; gap: 5px; padding: 10px 15px; background: var(--bg-inset); border-bottom: 1px solid var(--border); overflow-x: auto; }}
+  .arc-strip {{ display: flex; gap: 5px; padding: 10px 15px; background: var(--bg-inset); border-bottom: 1px solid var(--border); overflow-x: auto; max-width: 100%; overscroll-behavior-x: contain; }}
   .arc-strip:empty {{ display: none; }}
   .arc-seg {{ min-width: 0; padding: 6px 8px; border-radius: 6px; background: var(--bg-card); border: 1px solid var(--border); display: flex; flex-direction: column; gap: 3px; }}
   .arc-seg-top {{ display: flex; justify-content: space-between; align-items: center; font-family: var(--mono); font-size: 9.5px; color: var(--text-muted); gap: 4px; white-space: nowrap; }}
@@ -5130,8 +5131,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   .full-premise-strip strong {{ color: #86efac; }}
 
   /* Native 6-Section Ref2VA Clip Cards */
-  .clip-list {{ display: flex; flex-direction: column; gap: 12px; }}
-  .clip-card {{ background: var(--bg-card); border: 1px solid var(--border-strong); border-radius: 9px; overflow: hidden; display: flex; flex-direction: column; }}
+  .clip-list {{ display: flex; flex-direction: column; gap: 12px; max-height: min(72vh, 860px); overflow-y: auto; overscroll-behavior: contain; padding-right: 6px; }}
+  .clip-card {{ background: var(--bg-card); border: 1px solid var(--border-strong); border-radius: 9px; overflow: hidden; display: flex; flex-direction: column; flex-shrink: 0; }}
   .clip-card-head {{ padding: 8px 12px; background: rgba(12, 13, 17, 0.65); border-bottom: 1px solid var(--border); display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 7px; }}
   .clip-head-left {{ display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }}
   .clip-num {{ font-family: var(--mono); font-size: 11px; font-weight: 800; padding: 2px 7px; border-radius: 4px; background: var(--crimson); color: #fff; }}
@@ -6491,11 +6492,11 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             <div class="toggle-card">
               <label for="chEpisodeModeToggle">Episode Mode</label>
               <select id="chEpisodeModeToggle">
-                <option value="custom_clip_builder">Custom Clip Builder (1&ndash;24 Clips)</option>
+                <option value="custom_clip_builder">Custom Clip Builder (Unlimited Clips)</option>
                 <option value="multi_scenario_montage" selected>Multi-Scenario Montage</option>
                 <option value="continuous_narrative">Continuous Narrative</option>
               </select>
-              <div class="toggle-hint">Custom Builder authors 1&ndash;24 independent clips directly. Montage draws 1 distinct seed per clip. Continuous builds around one shared premise.</div>
+              <div class="toggle-hint">Custom Builder authors unlimited independent or chained clips directly. Montage draws 1 distinct seed per clip. Continuous builds around one shared premise.</div>
             </div>
           </div>
           <div class="editor-footer">
@@ -6798,7 +6799,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             <div class="panel-body composer-controls">
               <div class="workspace-mode-bar" aria-label="Episode Composer Mode">
                 <div id="kcBuilderModeGroup" class="ws-mode-group" role="tablist">
-                  <button id="kcBuilderModeCustomBtn" type="button" class="ws-mode-btn" role="tab" aria-selected="false" data-bmode="custom">Custom Clip Builder (1&ndash;24 Clips)</button>
+                  <button id="kcBuilderModeCustomBtn" type="button" class="ws-mode-btn" role="tab" aria-selected="false" data-bmode="custom">Custom Clip Builder</button>
                   <button id="kcBuilderModeMontageBtn" type="button" class="ws-mode-btn active" role="tab" aria-selected="true" data-bmode="montage">Seed Bank Montage</button>
                 </div>
                 <span id="kcBuilderModeHint" style="font-size:11px;color:var(--text-dim);font-family:var(--mono);">Choose independent single-clip authoring or Seed Bank montage</span>
@@ -6872,7 +6873,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
                     <select id="ccCameraStyleSelect" class="backend-select" aria-label="Custom Clip Camera Style">
                       <option value="" selected>Auto</option>
                     </select>
-                    <label id="ccChainLabel" class="toggle-pill" for="ccChainCheck" style="display:none;" title="Continue seamlessly from the previous clip's 22-frame latent tail (max 60s / 1,440f continuous chain run)">
+                    <label id="ccChainLabel" class="toggle-pill" for="ccChainCheck" style="display:none;" title="Continue seamlessly from the previous clip's 39-frame latent tail (unlimited continuous relay chain; net +4.25s / +8.50s / +12.75s)">
                       <input id="ccChainCheck" type="checkbox">
                       <span id="ccChainLabelText">Chain from previous clip</span>
                     </label>
@@ -6999,8 +7000,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             <div id="kcFullPremiseStrip" class="full-premise-strip"></div>
             <div id="kcClipList" class="panel-body clip-list">
               <div class="empty-state">
-                <h3>Compile or Author a 1&ndash;24 Clip Ref2VA Episode</h3>
-                <p>Use <strong>Custom Clip Builder</strong> to author 1&ndash;24 independent clips directly, or <strong>Seed Bank Montage</strong> to generate a multi-clip montage from GCS <code>refs/</code>.</p>
+                <h3>Compile or Author a Ref2VA Episode</h3>
+                <p>Use <strong>Custom Clip Builder</strong> to author unlimited independent or chained clips directly, or <strong>Seed Bank Montage</strong> to generate a multi-clip montage from GCS <code>refs/</code>.</p>
               </div>
             </div>
             <div class="approve-bar">
@@ -7900,7 +7901,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           <div id="newChannelKindChooser" class="kind-chooser" role="radiogroup" aria-label="Channel Kind">
             <button type="button" class="kind-opt-btn active" data-kind="ref2va">
               <strong>Ref2VA Episode Channel</strong>
-              <span>1&ndash;24 clip Custom Builder or Seed Bank Montage, 9:16 default, 30-Step Realism / 8-Step Ref2V Turbo</span>
+              <span>Unlimited Custom Clip Builder or Seed Bank Montage, 9:16 default, 30-Step Realism / 8-Step Ref2V Turbo</span>
             </button>
             <button type="button" class="kind-opt-btn" data-kind="character_swap">
               <strong>Character Swap (Video-to-Video)</strong>
@@ -10341,18 +10342,44 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   ];
 
   const KC_CUSTOM_FRAME_PRESETS = [
-    {{ frames: 124, sec: 5.00, label: "5s (124f)", ext: true }},
-    {{ frames: 243, sec: 10.12, label: "10s (243f)", ext: true }},
-    {{ frames: 362, sec: 15.08, label: "15s (362f)", ext: true }},
+    {{ frames: 124, sec: 5.00, label: "5s (124f)", chainedLabel: "5s (4.25s chained) · 102f", ext: true }},
+    {{ frames: 243, sec: 10.12, label: "10s (243f)", chainedLabel: "10s (8.50s chained) · 204f", ext: true }},
+    {{ frames: 362, sec: 15.08, label: "15s (362f)", chainedLabel: "15s (12.75s chained) · 306f", ext: true }},
   ];
 
-  const KC_CHAIN_CONTINUATION = {{
-    124: {{ overlap_frames: 22, extension_frames: 119, window_frames: 141 }},
-    243: {{ overlap_frames: 22, extension_frames: 238, window_frames: 260 }},
-    362: {{ overlap_frames: 22, extension_frames: 340, window_frames: 362 }},
-  }};
+  const KC_CONTINUATION_OVERLAP_FRAMES = 39;
+  const KC_LEGACY_CONTINUATION_OVERLAP_FRAMES = 22;
+  const KC_CONTINUATION_OVERLAP_VIDEO_TOKENS = 12;
+  const KC_CONTINUATION_OVERLAP_AUDIO_TOKENS = 65;
+  const KC_CONTINUATION_SEAM_VIDEO_HOLDBACK_FRAMES = 5;
+  const KC_VALID_CHAIN_EXTENSION_FRAMES = [102, 153, 204, 255, 306];
 
-  const KC_MAX_CHAIN_RUN_FRAMES = 1440;
+  const KC_CHAIN_CONTINUATION = {{
+    124: {{
+      overlap_frames: KC_CONTINUATION_OVERLAP_FRAMES,
+      extension_frames: 102,
+      window_frames: 141,
+      overlap_video_tokens: KC_CONTINUATION_OVERLAP_VIDEO_TOKENS,
+      overlap_audio_tokens: KC_CONTINUATION_OVERLAP_AUDIO_TOKENS,
+      seam_video_holdback_frames: KC_CONTINUATION_SEAM_VIDEO_HOLDBACK_FRAMES,
+    }},
+    243: {{
+      overlap_frames: KC_CONTINUATION_OVERLAP_FRAMES,
+      extension_frames: 204,
+      window_frames: 243,
+      overlap_video_tokens: KC_CONTINUATION_OVERLAP_VIDEO_TOKENS,
+      overlap_audio_tokens: KC_CONTINUATION_OVERLAP_AUDIO_TOKENS,
+      seam_video_holdback_frames: KC_CONTINUATION_SEAM_VIDEO_HOLDBACK_FRAMES,
+    }},
+    362: {{
+      overlap_frames: KC_CONTINUATION_OVERLAP_FRAMES,
+      extension_frames: 306,
+      window_frames: 345,
+      overlap_video_tokens: KC_CONTINUATION_OVERLAP_VIDEO_TOKENS,
+      overlap_audio_tokens: KC_CONTINUATION_OVERLAP_AUDIO_TOKENS,
+      seam_video_holdback_frames: KC_CONTINUATION_SEAM_VIDEO_HOLDBACK_FRAMES,
+    }},
+  }};
 
   const KC_FRAME_ROLES = [
     {{ id: "reference", label: "Reference" }},
@@ -10361,10 +10388,28 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     {{ id: "end_frame", label: "End Frame" }},
   ];
 
+  function kcRoundHalfToEven(val, decimals = 2) {{
+    const num = Number(val);
+    if (!Number.isFinite(num)) return 0;
+    const sign = num < 0 ? -1 : 1;
+    const absVal = Math.abs(num);
+    const factor = Math.pow(10, decimals);
+    const scaled = Number((absVal * factor).toPrecision(12));
+    const floored = Math.floor(scaled);
+    const diff = scaled - floored;
+    let rounded;
+    if (Math.abs(diff - 0.5) < 1e-9) {{
+      rounded = (floored % 2 === 0) ? floored : (floored + 1);
+    }} else {{
+      rounded = Math.round(scaled);
+    }}
+    return sign * (rounded / factor);
+  }}
+
   function kcDurationForFrames(frames) {{
     const f = Number(frames || 124);
     if (f === 124) return 5.0;
-    return Number((f / 24.0).toFixed(2));
+    return kcRoundHalfToEven(f / 24.0, 2);
   }}
 
   function kcNormalizeFrameRole(rawRole) {{
@@ -10373,51 +10418,115 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     return "reference";
   }}
 
-  function kcResolveContinuation(frames, chained) {{
+  function kcIsLegacyContinuation(cont) {{
+    return Boolean(cont && typeof cont === "object" && Number(cont.overlap_frames) === KC_LEGACY_CONTINUATION_OVERLAP_FRAMES);
+  }}
+
+  function kcResolveContinuation(frames, chained, existingCont = null) {{
     if (!chained) return null;
+    if (existingCont && typeof existingCont === "object") {{
+      const ov = Number(existingCont.overlap_frames);
+      const ext = Number(existingCont.extension_frames);
+      if (
+        ov === KC_CONTINUATION_OVERLAP_FRAMES &&
+        KC_VALID_CHAIN_EXTENSION_FRAMES.includes(ext) &&
+        (ov + ext) <= 362
+      ) {{
+        return {{
+          overlap_frames: KC_CONTINUATION_OVERLAP_FRAMES,
+          extension_frames: ext,
+          window_frames: KC_CONTINUATION_OVERLAP_FRAMES + ext,
+          overlap_video_tokens: KC_CONTINUATION_OVERLAP_VIDEO_TOKENS,
+          overlap_audio_tokens: KC_CONTINUATION_OVERLAP_AUDIO_TOKENS,
+          seam_video_holdback_frames: KC_CONTINUATION_SEAM_VIDEO_HOLDBACK_FRAMES,
+        }};
+      }}
+    }}
     const f = Number(frames || 124);
     const preset = KC_CHAIN_CONTINUATION[f] || KC_CHAIN_CONTINUATION[124];
     return {{
       overlap_frames: preset.overlap_frames,
       extension_frames: preset.extension_frames,
       window_frames: preset.window_frames,
+      overlap_video_tokens: preset.overlap_video_tokens,
+      overlap_audio_tokens: preset.overlap_audio_tokens,
+      seam_video_holdback_frames: preset.seam_video_holdback_frames,
     }};
   }}
 
-  function kcVisibleFramesForClip(frames, chained) {{
+  function kcVisibleFramesForClip(frames, chained, existingCont = null) {{
     if (chained) {{
-      const cont = kcResolveContinuation(frames, true);
+      const cont = kcResolveContinuation(frames, true, existingCont);
       return cont ? cont.extension_frames : Number(frames || 124);
     }}
     return Number(frames || 124);
   }}
 
-  function kcVisibleDurationForClip(frames, chained) {{
-    return kcDurationForFrames(kcVisibleFramesForClip(frames, chained));
+  function kcVisibleDurationForClip(frames, chained, existingCont = null) {{
+    return kcDurationForFrames(kcVisibleFramesForClip(frames, chained, existingCont));
   }}
 
-  function kcWindowDurationForClip(frames, chained) {{
+  function kcWindowDurationForClip(frames, chained, existingCont = null) {{
     if (chained) {{
-      const cont = kcResolveContinuation(frames, true);
+      const cont = kcResolveContinuation(frames, true, existingCont);
       return kcDurationForFrames(cont ? cont.window_frames : Number(frames || 124));
     }}
     return kcDurationForFrames(Number(frames || 124));
   }}
 
-  function kcDefaultMiddleSec(frames, chained) {{
+  function kcMaxMiddleSecForClip(frames, chained, existingCont = null) {{
+    const vis = kcVisibleDurationForClip(frames, chained, existingCont);
+    return kcRoundHalfToEven(Math.max(0.5, vis - 0.5), 2);
+  }}
+
+  function kcDefaultMiddleSec(frames, chained, existingCont = null) {{
     const f = Number(frames || 124);
     if (!chained) {{
       if (f === 124) return 2.5;
       if (f === 243) return 5.0;
       if (f === 362) return 7.5;
-    }} else {{
-      if (f === 124) return 2.5;
-      if (f === 243) return 5.0;
-      if (f === 362) return 7.0;
     }}
-    const vis = kcVisibleDurationForClip(f, chained);
-    const mid = Math.round((vis / 2.0) * 2.0) / 2.0;
-    return Number(Math.max(0.5, Math.min(vis - 0.5, mid)).toFixed(1));
+    const vis = kcVisibleDurationForClip(f, chained, existingCont);
+    const maxMid = kcMaxMiddleSecForClip(f, chained, existingCont);
+    const mid = kcRoundHalfToEven(vis, 0) / 2.0;
+    return kcRoundHalfToEven(Math.max(0.5, Math.min(maxMid, mid)), 2);
+  }}
+
+  function kcCustomFrameOptionLabel(frames, chained, existingCont = null) {{
+    const f = Number(frames || 124);
+    const preset = KC_CUSTOM_FRAME_PRESETS.find((p) => p.frames === f) || KC_CUSTOM_FRAME_PRESETS[0];
+    if (!chained) {{
+      return preset ? preset.label : `${{kcDurationForFrames(f).toFixed(2)}}s (${{f}}f)`;
+    }}
+    if (existingCont && typeof existingCont === "object" && Number(existingCont.overlap_frames) === KC_CONTINUATION_OVERLAP_FRAMES) {{
+      const ext = Number(existingCont.extension_frames);
+      if (KC_VALID_CHAIN_EXTENSION_FRAMES.includes(ext) && ![102, 204, 306].includes(ext)) {{
+        const visDur = kcDurationForFrames(ext);
+        return `${{visDur.toFixed(2)}}s chained · ${{ext}}f`;
+      }}
+    }}
+    return preset ? preset.chainedLabel : `${{kcVisibleDurationForClip(f, true, existingCont).toFixed(2)}}s chained · ${{kcVisibleFramesForClip(f, true, existingCont)}}f`;
+  }}
+
+  function kcFormatCustomModePill(clipCount) {{
+    const cnt = Math.max(0, Number(clipCount || 0));
+    return `Custom Clip Builder · ${{cnt}} ${{cnt === 1 ? "Clip" : "Clips"}}`;
+  }}
+
+  function kcFormatRuntimeSummary(totalSec) {{
+    const sec = Math.max(0, Number(totalSec || 0));
+    const roundedTenths = Math.round(sec * 10) / 10;
+    if (roundedTenths < 60) return `${{roundedTenths.toFixed(1)}}s`;
+    if (roundedTenths < 3600) {{
+      const m = Math.floor(roundedTenths / 60);
+      const rem = Math.max(0, roundedTenths - (m * 60));
+      return `${{m}}m ${{rem.toFixed(1)}}s`;
+    }}
+    const roundedWhole = Math.round(sec);
+    const h = Math.floor(roundedWhole / 3600);
+    const m = Math.floor((roundedWhole % 3600) / 60);
+    const s = roundedWhole % 60;
+    return `${{h}}h ${{String(m).padStart(2, "0")}}m ${{String(s).padStart(2, "0")}}s`;
   }}
 
   function kcComputeVisualSlotLayout(refs) {{
@@ -10468,48 +10577,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     return tags;
   }}
 
-  function kcComputeTrailingChainFrames(clips) {{
-    const arr = Array.isArray(clips) ? clips : [];
-    if (!arr.length) return 0;
-    let startIdx = arr.length - 1;
-    while (startIdx > 0 && Boolean(arr[startIdx] && arr[startIdx].chain_from_previous)) {{
-      startIdx -= 1;
-    }}
-    let total = 0;
-    for (let i = startIdx; i < arr.length; i++) {{
-      const c = arr[i];
-      const chained = i > startIdx && Boolean(c && c.chain_from_previous);
-      total += kcVisibleFramesForClip(Number((c && c.num_frames) || 124), chained);
-    }}
-    return total;
-  }}
-
-  function kcComputeChainRunFramesIfEnabled(clips, clipArrIdx) {{
-    const arr = Array.isArray(clips) ? clips : [];
-    if (clipArrIdx <= 0 || clipArrIdx >= arr.length) return 0;
-    // Walk back to start of preceding chain run
-    let startIdx = clipArrIdx - 1;
-    while (startIdx > 0 && Boolean(arr[startIdx] && arr[startIdx].chain_from_previous)) {{
-      startIdx -= 1;
-    }}
-    // Walk forward through any downstream clips already chained to clipArrIdx
-    let endIdx = clipArrIdx;
-    while (endIdx + 1 < arr.length && Boolean(arr[endIdx + 1] && arr[endIdx + 1].chain_from_previous)) {{
-      endIdx += 1;
-    }}
-    let total = 0;
-    for (let i = startIdx; i <= endIdx; i++) {{
-      const c = arr[i];
-      const chained = i > startIdx;
-      total += kcVisibleFramesForClip(Number((c && c.num_frames) || 124), chained);
-    }}
-    return total;
-  }}
-
-  function kcClampMiddleFramesForClip(refs, frames, chained) {{
-    const vis = kcVisibleDurationForClip(frames, chained);
-    const maxMid = Number(Math.max(0.5, vis - 0.5).toFixed(1));
-    const defMid = kcDefaultMiddleSec(frames, chained);
+  function kcClampMiddleFramesForClip(refs, frames, chained, existingCont = null) {{
+    const maxMid = kcMaxMiddleSecForClip(frames, chained, existingCont);
+    const defMid = kcDefaultMiddleSec(frames, chained, existingCont);
     (refs || []).forEach((r) => {{
       if (!r || kcNormalizeFrameRole(r.frame_role) !== "middle_frame") return;
       if (!r._middleTimeTouched || r.keyframe_time_sec === null || r.keyframe_time_sec === undefined || r.keyframe_time_sec === "") {{
@@ -10517,7 +10587,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }} else {{
         const num = Number(r.keyframe_time_sec);
         r.keyframe_time_sec = Number.isFinite(num)
-          ? Number(Math.max(0.5, Math.min(maxMid, num)).toFixed(1))
+          ? kcRoundHalfToEven(Math.max(0.5, Math.min(maxMid, num)), 2)
           : defMid;
       }}
     }});
@@ -11090,7 +11160,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       if (isCustom) {{
         const cnt = (kcState.draft && Array.isArray(kcState.draft.clips)) ? kcState.draft.clips.length : 0;
         $("kcModePill").className = "meta-chip accent-blue";
-        $("kcModePill").textContent = `Custom Clip Builder · ${{cnt}}/24 Clips`;
+        $("kcModePill").textContent = kcFormatCustomModePill(cnt);
       }}
     }}
     renderChannelIdentityAndSettings();
@@ -11138,11 +11208,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const effStyle = getActiveEpisodeVisualStyleJS();
     const existingDraftClips = (kcState.draft && Array.isArray(kcState.draft.clips)) ? kcState.draft.clips : [];
     const isFirstClip = existingDraftClips.length === 0;
-    const trailingChainFrames = kcComputeTrailingChainFrames(existingDraftClips);
-    const nextChainCont = kcResolveContinuation(cc.frames || 124, true);
-    const nextExtFrames = nextChainCont ? nextChainCont.extension_frames : 119;
-    const chainWouldExceedCap = !isFirstClip && (trailingChainFrames + nextExtFrames > KC_MAX_CHAIN_RUN_FRAMES);
-    if (isFirstClip || chainWouldExceedCap) {{
+    if (isFirstClip) {{
       cc.chainFromPrevious = false;
     }}
     const chainLbl = $("ccChainLabel");
@@ -11153,25 +11219,29 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         chainLbl.style.display = "none";
         chainCb.checked = false;
         chainCb.disabled = true;
+        chainLbl.classList.remove("on-cyan", "locked");
       }} else {{
         chainLbl.style.display = "inline-flex";
-        chainCb.disabled = chainWouldExceedCap;
-        chainCb.checked = Boolean(cc.chainFromPrevious) && !chainWouldExceedCap;
-        chainLbl.classList.toggle("on-cyan", Boolean(cc.chainFromPrevious) && !chainWouldExceedCap);
-        chainLbl.classList.toggle("locked", chainWouldExceedCap);
+        chainCb.disabled = false;
+        chainCb.checked = Boolean(cc.chainFromPrevious);
+        chainLbl.classList.toggle("on-cyan", Boolean(cc.chainFromPrevious));
+        chainLbl.classList.remove("locked");
       }}
     }}
     if (chainNote) {{
-      if (chainWouldExceedCap) {{
-        chainNote.textContent = "Chain limit 60s reached — leave OFF for a fresh cut";
-        chainNote.style.display = "inline";
-      }} else {{
-        chainNote.textContent = "";
-        chainNote.style.display = "none";
-      }}
+      chainNote.textContent = "";
+      chainNote.style.display = "none";
     }}
-    const ccVisDur = kcVisibleDurationForClip(cc.frames || 124, Boolean(cc.chainFromPrevious));
-    const ccMaxMidSec = Number(Math.max(0.5, ccVisDur - 0.5).toFixed(1));
+    const framesSel = $("ccFramesSelect");
+    if (framesSel) {{
+      const isChainOn = Boolean(cc.chainFromPrevious);
+      Array.from(framesSel.options).forEach((opt) => {{
+        const fVal = Number(opt.value || 124);
+        opt.textContent = kcCustomFrameOptionLabel(fVal, isChainOn);
+      }});
+      framesSel.value = String(cc.frames || 124);
+    }}
+    const ccMaxMidSec = kcMaxMiddleSecForClip(cc.frames || 124, Boolean(cc.chainFromPrevious));
     const ccLayout = kcComputeVisualSlotLayout(cc.visualRefs);
 
     if (strip) {{
@@ -11251,33 +11321,32 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
               const kfInp = document.createElement("input");
               kfInp.type = "number";
               kfInp.className = "cc-kf-time-input";
-              kfInp.step = "0.5";
-              kfInp.min = "0.5";
-              kfInp.max = String(ccMaxMidSec);
+              kfInp.step = "0.01";
+              kfInp.min = "0.50";
+              kfInp.max = ccMaxMidSec.toFixed(2);
               const rawInitMid = (vr.keyframe_time_sec !== null && vr.keyframe_time_sec !== undefined && vr.keyframe_time_sec !== "")
                 ? Number(vr.keyframe_time_sec)
                 : kcDefaultMiddleSec(cc.frames || 124, Boolean(cc.chainFromPrevious));
               const initMid = Number.isFinite(rawInitMid)
-                ? Number(Math.max(0.5, Math.min(ccMaxMidSec, rawInitMid)).toFixed(1))
+                ? kcRoundHalfToEven(Math.max(0.5, Math.min(ccMaxMidSec, rawInitMid)), 2)
                 : kcDefaultMiddleSec(cc.frames || 124, Boolean(cc.chainFromPrevious));
               vr.keyframe_time_sec = initMid;
-              kfInp.value = initMid.toFixed(1);
+              kfInp.value = initMid.toFixed(2);
               kfInp.setAttribute("aria-label", `Middle frame timestamp for <Picture ${{entry.pictureSlot}}>`);
               const _commitComposerKfTime = () => {{
                 if (!kfInp.isConnected) return;
-                const liveVis = kcVisibleDurationForClip(cc.frames || 124, Boolean(cc.chainFromPrevious));
-                const liveMaxMid = Number(Math.max(0.5, liveVis - 0.5).toFixed(1));
+                const liveMaxMid = kcMaxMiddleSecForClip(cc.frames || 124, Boolean(cc.chainFromPrevious));
                 const parsed = Number(kfInp.value);
                 if (Number.isFinite(parsed)) {{
-                  const clamped = Number(Math.max(0.5, Math.min(liveMaxMid, parsed)).toFixed(1));
+                  const clamped = kcRoundHalfToEven(Math.max(0.5, Math.min(liveMaxMid, parsed)), 2);
                   vr.keyframe_time_sec = clamped;
                   vr._middleTimeTouched = true;
-                  kfInp.value = clamped.toFixed(1);
+                  kfInp.value = clamped.toFixed(2);
                 }} else {{
                   const defM = kcDefaultMiddleSec(cc.frames || 124, Boolean(cc.chainFromPrevious));
                   vr.keyframe_time_sec = defM;
                   vr._middleTimeTouched = false;
-                  kfInp.value = defM.toFixed(1);
+                  kfInp.value = defM.toFixed(2);
                 }}
               }};
               kfInp.addEventListener("change", _commitComposerKfTime);
@@ -11567,18 +11636,16 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const curDraftLen = (kcState.draft && Array.isArray(kcState.draft.clips)) ? kcState.draft.clips.length : 0;
     const addBtn = $("ccCompileAddBtn");
     if (addBtn) {{
-      const atMaxClips = curDraftLen >= 24;
-      addBtn.disabled = cc.compiling || counts.visualCount < 1 || !sitText || atMaxClips;
+      addBtn.disabled = cc.compiling || counts.visualCount < 1 || !sitText;
       addBtn.textContent = cc.compiling
         ? "Compiling Clip..."
-        : (atMaxClips ? "Max 24 Clips Reached" : (cc.verbatim ? `Add Verbatim Clip #${{curDraftLen + 1}}` : `Compile & Add Clip #${{curDraftLen + 1}}`));
+        : (cc.verbatim ? `Add Verbatim Clip #${{curDraftLen + 1}}` : `Compile & Add Clip #${{curDraftLen + 1}}`);
     }}
     renderStyleMismatchBannerJS();
   }}
 
   function reindexKcDraftClips() {{
     if (!kcState.draft || !Array.isArray(kcState.draft.clips)) return;
-    let curChainRunFrames = 0;
     let curChainRootSeed = null;
     kcState.draft.clips.forEach((clip, idx) => {{
       clip.clip_index = idx + 1;
@@ -11591,29 +11658,27 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         clip.chain_from_previous = false;
         clip.continuation = null;
         clip.duration_sec = kcDurationForFrames(nf);
-        curChainRunFrames = nf;
         curChainRootSeed = validSeed;
+      }} else if (kcIsLegacyContinuation(clip.continuation)) {{
+        // Fail-fast EC-03 preservation: never silently mutate legacy 22f overlap to 39f
+        clip.chain_from_previous = true;
+        const legacyExt = Number(clip.continuation.extension_frames);
+        clip.duration_sec = (Number.isFinite(legacyExt) && legacyExt > 0)
+          ? kcDurationForFrames(legacyExt)
+          : kcDurationForFrames(nf);
+        if (curChainRootSeed !== null) clip.seed = curChainRootSeed;
       }} else {{
-        const cont = kcResolveContinuation(nf, true);
-        if (curChainRunFrames + cont.extension_frames > KC_MAX_CHAIN_RUN_FRAMES) {{
-          clip.chain_from_previous = false;
-          clip.continuation = null;
-          clip.duration_sec = kcDurationForFrames(nf);
-          curChainRunFrames = nf;
-          curChainRootSeed = validSeed;
-        }} else {{
-          clip.chain_from_previous = true;
-          clip.continuation = cont;
-          clip.duration_sec = kcVisibleDurationForClip(nf, true);
-          curChainRunFrames += cont.extension_frames;
-          if (curChainRootSeed !== null) clip.seed = curChainRootSeed;
-        }}
+        const cont = kcResolveContinuation(nf, true, clip.continuation);
+        clip.chain_from_previous = true;
+        clip.continuation = cont;
+        clip.duration_sec = kcVisibleDurationForClip(nf, true, cont);
+        if (curChainRootSeed !== null) clip.seed = curChainRootSeed;
       }}
     }});
     kcState.draft.clip_count = kcState.draft.clips.length;
     kcState.draft.zero_cross_clip_carryover = !kcState.draft.clips.some((c) => Boolean(c.chain_from_previous));
     if ($("kcModePill") && kcState.builderMode === "custom") {{
-      $("kcModePill").textContent = `Custom Clip Builder · ${{kcState.draft.clips.length}}/24 Clips`;
+      $("kcModePill").textContent = kcFormatCustomModePill(kcState.draft.clips.length);
     }}
   }}
 
@@ -11727,10 +11792,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       return;
     }}
     const existingClips = (kcState.draft && Array.isArray(kcState.draft.clips)) ? kcState.draft.clips : [];
-    if (existingClips.length >= 24) {{
-      showAlert("Maximum 24 clips per episode reached.", "error");
-      return;
-    }}
     const nextIdx = existingClips.length + 1;
     const tel = $("ccTelemetryLine");
     cc.compiling = true;
@@ -11763,7 +11824,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           num_frames: Number(cc.frames || 124),
           chain_from_previous: isChainedNext,
           previous_clip: isChainedNext ? existingClips[existingClips.length - 1] : null,
-          chain_run_prior_frames: isChainedNext ? kcComputeTrailingChainFrames(existingClips) : 0,
           camera_style_id: cc.cameraStyleId || null,
           aspect_ratio: normalizeAspectRatioJS(kcState.aspectRatio),
           visual_style: effStylePayload,
@@ -12015,7 +12075,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       if (kcState.builderMode === "custom") {{
         const cnt = (kcState.draft && Array.isArray(kcState.draft.clips)) ? kcState.draft.clips.length : 0;
         modePill.className = "meta-chip accent-blue";
-        modePill.textContent = `Custom Clip Builder · ${{cnt}}/24 Clips`;
+        modePill.textContent = kcFormatCustomModePill(cnt);
       }} else if (kcState.multiScenario) {{
         modePill.className = "meta-chip accent-crimson";
         modePill.textContent = `Multi-Scenario Montage · ${{kcState.clipCount}} Clips`;
@@ -14259,20 +14319,34 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       (M >= 1 && /<Audio\\s+\\d+>[^\\n]*\\bpartially_copy\\b/i.test(retText))
     );
 
+    // Fail-fast EC-03 check for uncompiled legacy pre-FS-042 22-frame overlap manifests
+    const isChainedClipGlobal = Boolean(clip && clip.chain_from_previous);
+    const legacyOverlapError = (isChainedClipGlobal && kcIsLegacyContinuation(clip && clip.continuation))
+      ? "LEGACY_CHAIN_OVERLAP_RECOMPILE_REQUIRED: Legacy 22f overlap — Re-Roll Clip to recompile on FS-042 39f/51m grid"
+      : "";
+
     // Validate [Shot N] At MM:SS.mmm sequential monotonic timecodes on exact sampled-window bounds:
-    // unchained -> [0.50s, visDur - 0.50s]; chained -> [1.42s, windowDur - 0.50s] (FS-038 §2.2 #2)
+    // unchained -> [0.50s, visDur - 0.50s]; chained -> [2.125s, windowDur - 0.50s] (FS-042 §2.1 & §3.1 #3)
     const shotTimecodeErrors = [];
     if (sections && sections.detailed_description) {{
       const desc = String(sections.detailed_description);
-      const isChainedClip = Boolean(clip && clip.chain_from_previous);
+      const isChainedClip = isChainedClipGlobal;
       const clipNumFrames = Number((clip && clip.num_frames) || 124);
-      const clipCont = isChainedClip ? kcResolveContinuation(clipNumFrames, true) : null;
-      const ovFrames = isChainedClip && clipCont ? Number(clipCont.overlap_frames || 22) : 0;
-      const minCutSec = isChainedClip ? Number(((ovFrames / 24.0) + 0.5).toFixed(2)) : 0.5;
+      const isLegacyCont = isChainedClip && kcIsLegacyContinuation(clip && clip.continuation);
+      const clipCont = isChainedClip
+        ? (isLegacyCont ? clip.continuation : kcResolveContinuation(clipNumFrames, true, clip && clip.continuation))
+        : null;
+      const ovFrames = isChainedClip && clipCont
+        ? Number(clipCont.overlap_frames || KC_CONTINUATION_OVERLAP_FRAMES)
+        : 0;
+      const minCutSec = isChainedClip ? Number(((ovFrames / 24.0) + 0.5).toFixed(3)) : 0.5;
       const axisDur = isChainedClip
-        ? kcWindowDurationForClip(clipNumFrames, true)
+        ? (isLegacyCont
+          ? kcDurationForFrames(Number((clipCont && clipCont.window_frames) || (ovFrames + Number((clipCont && clipCont.extension_frames) || 119))))
+          : kcWindowDurationForClip(clipNumFrames, true, clipCont))
         : kcVisibleDurationForClip(clipNumFrames, false);
-      const maxCutSec = Number((axisDur - 0.5).toFixed(2));
+      const maxCutSec = kcRoundHalfToEven(axisDur - 0.5, 2);
+      const minCutFmt = isChainedClip ? minCutSec.toFixed(3) : minCutSec.toFixed(2);
       const shotRe = /\\[Shot\\s+(\\d+)\\]/gi;
       let sm;
       let pos = 0;
@@ -14298,7 +14372,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             if (ss >= 60 || tSec <= 0) {{
               shotTimecodeErrors.push(`[Shot ${{sNum}}] invalid timecode At ${{tm[1]}}:${{tm[2]}}.${{tm[3]}}`);
             }} else if (tSec < (minCutSec - 1e-6)) {{
-              shotTimecodeErrors.push(`[Shot ${{sNum}}] timestamp ${{tSec.toFixed(2)}}s precedes min cut ${{minCutSec.toFixed(2)}}s`);
+              shotTimecodeErrors.push(`[Shot ${{sNum}}] timestamp ${{tSec.toFixed(2)}}s precedes min cut ${{minCutFmt}}s`);
             }} else if (prevTime !== null && tSec <= prevTime) {{
               shotTimecodeErrors.push(`[Shot ${{sNum}}] timestamp must strictly increase`);
             }} else if (tSec >= axisDur || tSec > (maxCutSec + 1e-6)) {{
@@ -14416,6 +14490,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       audioPrefixMissing,
       spuriousAudioPrefix,
       summaryPrefixError,
+      legacyOverlapError,
       shotTimecodeErrors,
       timecodesValid,
       semanticErrors,
@@ -14429,7 +14504,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       dialogueViolation,
       dialogueSyntaxErrors,
       turboViolation,
-      allOk: headersOk && refsValid && voicesValid && retentionValid && timecodesValid && semanticValid && !summaryPrefixError && !spuriousAudioPrefix && !retentionSpeakerError && !dialogueViolation && dialogueSyntaxErrors.length === 0 && !turboViolation,
+      allOk: headersOk && refsValid && voicesValid && retentionValid && timecodesValid && semanticValid && !legacyOverlapError && !summaryPrefixError && !spuriousAudioPrefix && !retentionSpeakerError && !dialogueViolation && dialogueSyntaxErrors.length === 0 && !turboViolation,
     }};
   }}
 
@@ -14474,6 +14549,14 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       spChip.className = "guard-err";
       spChip.textContent = "Summary: Remove [+ audio reference] (0 voices)";
       guardsEl.appendChild(spChip);
+    }}
+
+    if (g.legacyOverlapError) {{
+      const legChip = document.createElement("span");
+      legChip.className = "guard-err";
+      legChip.textContent = g.legacyOverlapError;
+      legChip.title = g.legacyOverlapError;
+      guardsEl.appendChild(legChip);
     }}
 
     if (!g.timecodesValid && Array.isArray(g.shotTimecodeErrors) && g.shotTimecodeErrors.length) {{
@@ -14800,7 +14883,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     if (!draft || !Array.isArray(draft.clips) || !draft.clips.length) {{
       if (warnBanner) warnBanner.style.display = "none";
       if ($("kcDraftEpisodeId")) $("kcDraftEpisodeId").textContent = "No draft compiled yet";
-      list.innerHTML = `<div class="empty-state"><h3>Compile or Author a 1&ndash;24 Clip Ref2VA Episode</h3><p>Use <strong>Custom Clip Builder</strong> to author 1&ndash;24 independent clips directly, or <strong>Seed Bank Montage</strong> to generate a multi-clip montage from GCS <code>refs/</code>.</p></div>`;
+      if ($("kcModePill") && kcState.builderMode === "custom") {{
+        $("kcModePill").textContent = kcFormatCustomModePill(0);
+      }}
+      list.innerHTML = `<div class="empty-state"><h3>Compile or Author a Ref2VA Episode</h3><p>Use <strong>Custom Clip Builder</strong> to author unlimited independent or chained clips directly, or <strong>Seed Bank Montage</strong> to generate a multi-clip montage from GCS <code>refs/</code>.</p></div>`;
       updateKcApproveBar();
       return;
     }}
@@ -14814,18 +14900,28 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         const chained = Boolean(c && c.chain_from_previous);
         if (cf > 124) hasLongClip = true;
         if (chained) hasChainedClip = true;
-        const cont = chained ? kcResolveContinuation(cf, true) : null;
-        const passWin = cont ? cont.window_frames : cf;
+        const cont = chained
+          ? (kcIsLegacyContinuation(c.continuation) ? c.continuation : kcResolveContinuation(cf, true, c.continuation))
+          : null;
+        const passWin = cont ? Number(cont.window_frames || cf) : cf;
         if (passWin <= 124) weightedUnits += 1.0;
         else if (passWin <= 141) weightedUnits += 1.2;
+        else if (passWin <= 192) weightedUnits += 2.1;
         else if (passWin <= 243) weightedUnits += 3.47;
-        else if (passWin <= 260) weightedUnits += 3.9;
+        else if (passWin <= 294) weightedUnits += 5.2;
         else weightedUnits += 7.43;
       }}
       if (draft.clips.length > 8 || hasLongClip || hasChainedClip) {{
+        const fmtEstMin = (mins) => {{
+          const m = Math.max(1, Math.round(mins));
+          if (m < 60) return `${{m}}m`;
+          const h = Math.floor(m / 60);
+          const r = m % 60;
+          return r > 0 ? `${{h}}h ${{r}}m` : `${{h}}h`;
+        }};
         const estTurboMin = Math.max(1, Math.round(weightedUnits * 0.85));
         const estHeroMin = Math.max(1, Math.round(weightedUnits * 11));
-        warnBanner.textContent = `Colab Runtime Advisory (${{draft.clips.length}} clip(s)${{hasChainedClip ? " · Chained" : ""}}${{hasLongClip ? " · 10s/15s" : ""}}): Est. ~${{estTurboMin}}m in 8-Step Turbo or ~${{estHeroMin}}m in 30-Step Hero. Segment checkpoints in GCS are enabled automatically.`;
+        warnBanner.textContent = `Colab Runtime Advisory (${{draft.clips.length}} clip(s)${{hasChainedClip ? " · Chained Relay" : ""}}${{hasLongClip ? " · 10s/15s" : ""}}): Est. ~${{fmtEstMin(estTurboMin)}} in 8-Step Turbo or ~${{fmtEstMin(estHeroMin)}} in 30-Step Hero. Per-clip GCS relay checkpoints are enabled automatically.`;
         warnBanner.style.display = "block";
       }} else {{
         warnBanner.style.display = "none";
@@ -14840,7 +14936,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const draftTurboH = (draft.video_spec && Number(draft.video_spec.draft_height)) || draftArp.draft_height;
 
     let totalSec = 0;
-    let allClipsHealthy = true;
     const activeProf = KC_PROFILES[kcState.profileId] || KC_PROFILES.realism_30step;
     const isRealismOn = Boolean(activeProf.loraOn);
     const isBaseZeroLora = Boolean(activeProf.isBaseZeroLora);
@@ -14848,19 +14943,27 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     draft.clips.forEach((c) => {{
       const cf = Number(c.num_frames || 124);
       const isCh = Boolean(c.chain_from_previous);
-      const cd = kcVisibleDurationForClip(cf, isCh);
-      c.num_frames = cf;
-      c.duration_sec = cd;
+      const isLegCont = isCh && kcIsLegacyContinuation(c.continuation);
       if (isCh && !c.continuation) c.continuation = kcResolveContinuation(cf, true);
       if (!isCh) c.continuation = null;
+      const cd = isLegCont && c.continuation && Number(c.continuation.extension_frames) > 0
+        ? kcDurationForFrames(Number(c.continuation.extension_frames))
+        : kcVisibleDurationForClip(cf, isCh, c.continuation);
+      c.num_frames = cf;
+      c.duration_sec = cd;
       if (effectiveKcDialogueMode(c) === "non_verbal_only") {{
         c.spoken_dialogue = "";
         c.spoken_word_count = 0;
       }}
       totalSec += cd;
-      if (!checkRef2vaTechnicalGuards(c).allOk) allClipsHealthy = false;
     }});
-    if ($("kcDraftEpisodeId")) $("kcDraftEpisodeId").textContent = draft.episode_id || "draft";
+    if ($("kcDraftEpisodeId")) {{
+      const clipWord = draft.clips.length === 1 ? "clip" : "clips";
+      $("kcDraftEpisodeId").textContent = `${{draft.episode_id || "draft"}} · ${{draft.clips.length}} ${{clipWord}} · ${{kcFormatRuntimeSummary(totalSec)}}`;
+    }}
+    if ($("kcModePill") && kcState.builderMode === "custom") {{
+      $("kcModePill").textContent = kcFormatCustomModePill(draft.clips.length);
+    }}
 
     if (premStrip && draft.premise) {{
       const lbl = document.createElement("strong");
@@ -14872,11 +14975,21 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
     let cursorSec = 0;
     const isCustomBuilderDraft = String(draft.episode_mode || "") === "custom_clip_builder";
+    const scrollArcSegments = draft.clips.length > 8;
     draft.clips.forEach((clip, clipArrIdx) => {{
       const cFrames = Number(clip.num_frames || 124);
       const isChained = Boolean(clip.chain_from_previous) && clipArrIdx > 0;
-      const cVisFrames = kcVisibleFramesForClip(cFrames, isChained);
-      const cDur = kcVisibleDurationForClip(cFrames, isChained);
+      const isLegacyChained = isChained && kcIsLegacyContinuation(clip.continuation);
+      const cVisFrames = isLegacyChained && clip.continuation && Number(clip.continuation.extension_frames) > 0
+        ? Number(clip.continuation.extension_frames)
+        : kcVisibleFramesForClip(cFrames, isChained, clip.continuation);
+      const cDur = kcDurationForFrames(cVisFrames);
+      const cOvFrames = isChained
+        ? Number((clip.continuation && clip.continuation.overlap_frames) || KC_CONTINUATION_OVERLAP_FRAMES)
+        : 0;
+      const cWinFrames = isChained
+        ? Number((clip.continuation && clip.continuation.window_frames) || (cOvFrames + cVisFrames))
+        : cFrames;
       const startSec = cursorSec;
       const endSec = startSec + cDur;
       cursorSec = endSec;
@@ -14885,8 +14998,13 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
       const seg = document.createElement("div");
       seg.className = "arc-seg";
-      seg.style.flex = `${{cVisFrames}} 1 0`;
-      seg.style.minWidth = "0";
+      if (scrollArcSegments) {{
+        seg.style.flex = "0 0 auto";
+        seg.style.minWidth = `${{Math.round(96 + (cVisFrames / 362) * 72)}}px`;
+      }} else {{
+        seg.style.flex = `${{cVisFrames}} 1 0`;
+        seg.style.minWidth = "0";
+      }}
       const segTop = document.createElement("div");
       segTop.className = "arc-seg-top";
       const segLbl = document.createElement("span");
@@ -14937,19 +15055,36 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       frameSel.className = `clip-frames-select ${{isExt ? "ext" : ""}}`;
       frameSel.setAttribute("aria-label", `Clip ${{clip.clip_index}} Frame Count`);
       const ladderOpts = isCustomBuilderDraft ? KC_CUSTOM_FRAME_PRESETS : KC_FRAME_LADDER;
+      const customExtFrames = (
+        isCustomBuilderDraft &&
+        isChained &&
+        !isLegacyChained &&
+        clip.continuation &&
+        Number(clip.continuation.overlap_frames) === KC_CONTINUATION_OVERLAP_FRAMES &&
+        KC_VALID_CHAIN_EXTENSION_FRAMES.includes(Number(clip.continuation.extension_frames)) &&
+        ![102, 204, 306].includes(Number(clip.continuation.extension_frames))
+      ) ? Number(clip.continuation.extension_frames) : null;
+      if (customExtFrames !== null) {{
+        const customOpt = document.createElement("option");
+        customOpt.value = "custom_ext";
+        customOpt.textContent = kcCustomFrameOptionLabel(cFrames, true, clip.continuation);
+        customOpt.selected = true;
+        frameSel.appendChild(customOpt);
+      }}
       ladderOpts.forEach((opt) => {{
         const o = document.createElement("option");
         o.value = String(opt.frames);
-        o.textContent = opt.label;
-        if (opt.frames === cFrames) o.selected = true;
+        o.textContent = isCustomBuilderDraft ? kcCustomFrameOptionLabel(opt.frames, isChained) : opt.label;
+        if (customExtFrames === null && opt.frames === cFrames) o.selected = true;
         frameSel.appendChild(o);
       }});
       frameSel.addEventListener("change", () => {{
+        if (frameSel.value === "custom_ext") return;
         const nf = Number(frameSel.value);
         clip.num_frames = nf;
-        clip.continuation = kcResolveContinuation(nf, Boolean(clip.chain_from_previous));
-        clip.duration_sec = kcVisibleDurationForClip(nf, Boolean(clip.chain_from_previous));
-        kcClampMiddleFramesForClip(clip.references || [], nf, Boolean(clip.chain_from_previous));
+        clip.continuation = kcResolveContinuation(nf, Boolean(clip.chain_from_previous), null);
+        clip.duration_sec = kcVisibleDurationForClip(nf, Boolean(clip.chain_from_previous), clip.continuation);
+        kcClampMiddleFramesForClip(clip.references || [], nf, Boolean(clip.chain_from_previous), clip.continuation);
         reindexKcDraftClips();
         renderKcDraft();
         if (kcState.builderMode === "custom") renderCustomClipComposer();
@@ -14966,7 +15101,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         const chainBadge = document.createElement("span");
         chainBadge.className = "clip-chain-pill";
         chainBadge.textContent = "CHAIN";
-        chainBadge.title = `Chained continuation (overlap=22f, extension=${{cVisFrames}}f, window=${{(clip.continuation && clip.continuation.window_frames) || (22 + cVisFrames)}}f)`;
+        chainBadge.title = `Chained continuation (overlap=${{cOvFrames}}f, extension=${{cVisFrames}}f, window=${{cWinFrames}}f)`;
         headLeft.appendChild(chainBadge);
       }}
       headLeft.appendChild(seedPill);
@@ -15051,18 +15186,14 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       headRight.appendChild(moveDownBtn);
       headRight.appendChild(removeClipBtn);
       if (isCustomBuilderDraft && clipArrIdx >= 1) {{
-        const mergedIfOn = kcComputeChainRunFramesIfEnabled(draft.clips, clipArrIdx);
-        const chainDisabled = !isChained && mergedIfOn > KC_MAX_CHAIN_RUN_FRAMES;
         const clipChainLbl = document.createElement("label");
-        clipChainLbl.className = `toggle-pill ${{isChained ? "on-cyan" : ""}} ${{chainDisabled ? "locked" : ""}}`.trim();
-        clipChainLbl.title = chainDisabled
-          ? `Chain limit 60s (1,440f) would be exceeded (${{mergedIfOn}}f) — keep OFF for a fresh cut.`
-          : "Chain seamlessly from the previous clip's 22-frame latent tail (disables Start Frame on this clip).";
+        clipChainLbl.className = `toggle-pill ${{isChained ? "on-cyan" : ""}}`.trim();
+        clipChainLbl.title = "Chain seamlessly from the previous clip's 39-frame latent tail (unlimited continuous relay chain; disables Start Frame on this clip).";
         const clipChainCb = document.createElement("input");
         clipChainCb.type = "checkbox";
         clipChainCb.dataset.clipChainToggle = String(clip.clip_index);
         clipChainCb.checked = isChained;
-        clipChainCb.disabled = chainDisabled;
+        clipChainCb.disabled = false;
         const clipChainTxt = document.createElement("span");
         clipChainTxt.textContent = isChained ? "Chain ON" : "Chain OFF";
         clipChainLbl.appendChild(clipChainCb);
@@ -15078,9 +15209,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             }});
           }}
           clip.chain_from_previous = nextCh;
-          clip.continuation = kcResolveContinuation(cFrames, nextCh);
-          clip.duration_sec = kcVisibleDurationForClip(cFrames, nextCh);
-          kcClampMiddleFramesForClip(clip.references || [], cFrames, nextCh);
+          clip.continuation = kcResolveContinuation(cFrames, nextCh, null);
+          clip.duration_sec = kcVisibleDurationForClip(cFrames, nextCh, clip.continuation);
+          kcClampMiddleFramesForClip(clip.references || [], cFrames, nextCh, clip.continuation);
           reindexKcDraftClips();
           renderKcDraft();
           if (kcState.builderMode === "custom") renderCustomClipComposer();
@@ -15140,7 +15271,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       const pills = document.createElement("div");
       pills.className = "ref-pills";
       const cardLayout = kcComputeVisualSlotLayout(clip.references || []);
-      const cardMaxMid = Number(Math.max(0.5, cDur - 0.5).toFixed(1));
+      const cardMaxMid = kcMaxMiddleSecForClip(cFrames, isChained, clip.continuation);
       cardLayout.entries.forEach((entry, refIdx) => {{
         const r = entry.ref;
         const slotNum = entry.pictureSlot;
@@ -15189,7 +15320,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
               }}
               r.frame_role = nextRole;
               if (nextRole === "middle_frame") {{
-                r.keyframe_time_sec = kcDefaultMiddleSec(cFrames, isChained);
+                r.keyframe_time_sec = kcDefaultMiddleSec(cFrames, isChained, clip.continuation);
                 r._middleTimeTouched = false;
               }} else {{
                 r.keyframe_time_sec = null;
@@ -15204,32 +15335,31 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
               const kfInp = document.createElement("input");
               kfInp.type = "number";
               kfInp.className = "cc-kf-time-input";
-              kfInp.step = "0.5";
-              kfInp.min = "0.5";
-              kfInp.max = String(cardMaxMid);
+              kfInp.step = "0.01";
+              kfInp.min = "0.50";
+              kfInp.max = cardMaxMid.toFixed(2);
               const rawCardInitMid = (r.keyframe_time_sec !== null && r.keyframe_time_sec !== undefined && r.keyframe_time_sec !== "")
                 ? Number(r.keyframe_time_sec)
-                : kcDefaultMiddleSec(cFrames, isChained);
+                : kcDefaultMiddleSec(cFrames, isChained, clip.continuation);
               const initMid = Number.isFinite(rawCardInitMid)
-                ? Number(Math.max(0.5, Math.min(cardMaxMid, rawCardInitMid)).toFixed(1))
-                : kcDefaultMiddleSec(cFrames, isChained);
+                ? kcRoundHalfToEven(Math.max(0.5, Math.min(cardMaxMid, rawCardInitMid)), 2)
+                : kcDefaultMiddleSec(cFrames, isChained, clip.continuation);
               r.keyframe_time_sec = initMid;
-              kfInp.value = initMid.toFixed(1);
+              kfInp.value = initMid.toFixed(2);
               kfInp.addEventListener("change", () => {{
                 if (!kfInp.isConnected) return;
-                const liveVis = kcVisibleDurationForClip(clip.num_frames || 124, Boolean(clip.chain_from_previous));
-                const liveMaxMid = Number(Math.max(0.5, liveVis - 0.5).toFixed(1));
+                const liveMaxMid = kcMaxMiddleSecForClip(clip.num_frames || 124, Boolean(clip.chain_from_previous), clip.continuation);
                 const parsed = Number(kfInp.value);
                 if (Number.isFinite(parsed)) {{
-                  const clamped = Number(Math.max(0.5, Math.min(liveMaxMid, parsed)).toFixed(1));
+                  const clamped = kcRoundHalfToEven(Math.max(0.5, Math.min(liveMaxMid, parsed)), 2);
                   r.keyframe_time_sec = clamped;
                   r._middleTimeTouched = true;
-                  kfInp.value = clamped.toFixed(1);
+                  kfInp.value = clamped.toFixed(2);
                 }} else {{
-                  const defM = kcDefaultMiddleSec(clip.num_frames || 124, Boolean(clip.chain_from_previous));
+                  const defM = kcDefaultMiddleSec(clip.num_frames || 124, Boolean(clip.chain_from_previous), clip.continuation);
                   r.keyframe_time_sec = defM;
                   r._middleTimeTouched = false;
-                  kfInp.value = defM.toFixed(1);
+                  kfInp.value = defM.toFixed(2);
                 }}
               }});
               kfWrap.appendChild(kfInp);
@@ -15506,7 +15636,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       const effDims = isBaseZeroLora
         ? `${{draftW}}×${{draftH}} Base ${{activeProf.steps}}-Step (Zero LoRA)`
         : (isRealismOn ? `${{draftW}}×${{draftH}} Realism 30-Step` : `${{draftTurboW}}×${{draftTurboH}} Turbo (Prod ${{draftW}}×${{draftH}})`);
-      specSpan.textContent = `${{effDims}} ${{draftAr}} · ${{cFrames}}f @ 24fps · r34l1sm ${{isRealismOn ? "ON" : "OFF"}} · Technical Guards Only`;
+      const frameTimingSpec = isChained
+        ? `+${{cVisFrames}}f (${{cDur.toFixed(2)}}s chained · ${{cWinFrames}}f win) @ 24fps`
+        : `${{cFrames}}f @ 24fps`;
+      specSpan.textContent = `${{effDims}} ${{draftAr}} · ${{frameTimingSpec}} · r34l1sm ${{isRealismOn ? "ON" : "OFF"}} · Technical Guards Only`;
       const termsSpan = document.createElement("span");
       termsSpan.textContent = clip.compiler_backend
         ? `Compiler: ${{clip.compiler_backend}}`
@@ -16236,6 +16369,12 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           clip_index: clipIndex,
           num_frames: targetClip ? targetClip.num_frames : undefined,
           chain_from_previous: targetClip ? Boolean(targetClip.chain_from_previous) : false,
+          continuation: (
+            targetClip &&
+            targetClip.chain_from_previous &&
+            targetClip.continuation &&
+            !kcIsLegacyContinuation(targetClip.continuation)
+          ) ? targetClip.continuation : undefined,
           dialogue_mode: targetClip ? effectiveKcDialogueMode(targetClip) : kcState.dialogueMode,
           visual_style: getEpisodeVisualStyleInputJS(),
           render_profile: kcState.profileId,
@@ -17104,6 +17243,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     if ($("kcVideoCreatorInput")) $("kcVideoCreatorInput").value = "";
     if ($("kcVideoDescriptionInput")) $("kcVideoDescriptionInput").value = "";
     renderKcDraft();
+    if (kcState.builderMode === "custom") renderCustomClipComposer();
   }});
   $("kcPublishBtn").addEventListener("click", async () => {{
     if (!kcState.draft) return;
@@ -23130,6 +23270,59 @@ def _enrich_voice_studio_voice(voice_doc: Mapping[str, Any]) -> Dict[str, Any]:
     return enriched
 
 
+def _parse_strict_clip_index(raw_val: Any) -> int:
+    """
+    Fail-fast parser for Custom Clip Builder `clip_index` (>= 1, unlimited upper bound).
+      - None / empty string -> 1
+      - bool / non-integer / < 1 / malformed string -> HTTP 400 INVALID_CLIP_INDEX
+    """
+    if raw_val is None or (isinstance(raw_val, str) and not raw_val.strip()):
+        return 1
+    if isinstance(raw_val, bool):
+        raise FilmsValidationError(
+            "INVALID_CLIP_INDEX",
+            f"clip_index must be an integer >= 1; got boolean {raw_val!r}.",
+            status_code=400,
+            details={"clip_index": raw_val},
+        )
+    if isinstance(raw_val, int):
+        n = raw_val
+    elif isinstance(raw_val, float):
+        if raw_val != raw_val or raw_val in (float("inf"), float("-inf")) or not raw_val.is_integer():
+            raise FilmsValidationError(
+                "INVALID_CLIP_INDEX",
+                f"clip_index must be an integer >= 1; got {raw_val!r}.",
+                status_code=400,
+                details={"clip_index": raw_val},
+            )
+        n = int(raw_val)
+    elif isinstance(raw_val, str):
+        s = raw_val.strip()
+        if not re.fullmatch(r"[+-]?\d+", s):
+            raise FilmsValidationError(
+                "INVALID_CLIP_INDEX",
+                f"clip_index must be an integer >= 1; got {raw_val!r}.",
+                status_code=400,
+                details={"clip_index": raw_val},
+            )
+        n = int(s)
+    else:
+        raise FilmsValidationError(
+            "INVALID_CLIP_INDEX",
+            f"clip_index must be an integer >= 1; got {raw_val!r}.",
+            status_code=400,
+            details={"clip_index": repr(raw_val)},
+        )
+    if n < 1:
+        raise FilmsValidationError(
+            "INVALID_CLIP_INDEX",
+            f"clip_index must be an integer >= 1; got {n}.",
+            status_code=400,
+            details={"clip_index": n},
+        )
+    return n
+
+
 class FilmsLocalServer:
     """
     Loopback-only (`127.0.0.1`) multi-threaded HTTP server backed by GCS Single Source of Truth:
@@ -24177,8 +24370,8 @@ class FilmsLocalServer:
                     return b""
                 return self.rfile.read(cl)
 
-            def _read_json_body(self) -> Dict[str, Any]:
-                raw = self._read_bounded_body(MAX_JSON_BODY_BYTES)
+            def _read_json_body(self, *, max_bytes: int = MAX_JSON_BODY_BYTES) -> Dict[str, Any]:
+                raw = self._read_bounded_body(max_bytes)
                 if not raw.strip():
                     return {}
                 try:
@@ -25121,6 +25314,8 @@ class FilmsLocalServer:
                                     else 124
                                 )
                                 raw_prev_clip = body.get("previous_clip")
+                                req_clip_index = _parse_strict_clip_index(body.get("clip_index"))
+                                raw_continuation = body["continuation"] if "continuation" in body else None
                                 res = compile_single_custom_clip(
                                     channel_id=cid,
                                     visual_references=body.get("visual_references") or body.get("references") or [],
@@ -25131,7 +25326,8 @@ class FilmsLocalServer:
                                     num_frames=raw_req_frames,
                                     chain_from_previous=bool(body.get("chain_from_previous", False)),
                                     previous_clip=raw_prev_clip if isinstance(raw_prev_clip, Mapping) else None,
-                                    chain_run_prior_frames=int(body.get("chain_run_prior_frames") or 0),
+                                    chain_run_prior_frames=0,
+                                    continuation=raw_continuation,
                                     strict_canonical_frames=True,
                                     camera_style_id=body.get("camera_style_id"),
                                     camera_styles_bank=ch_manifest.get("camera_styles"),
@@ -25143,7 +25339,7 @@ class FilmsLocalServer:
                                     dialogue_mode=raw_req_dm,
                                     music_mode=str(body.get("music_mode") or prefs_curr.get("music_mode") or "external_bed_only"),
                                     aesthetic_vibe=body.get("aesthetic_vibe") or ch_manifest.get("aesthetics_markdown") or ch_manifest.get("aesthetic_vibe"),
-                                    clip_index=int(body.get("clip_index") or 1),
+                                    clip_index=req_clip_index,
                                     seed=body.get("seed"),
                                     compiler_backend=str(body.get("compiler_backend") or body.get("backend") or prefs_curr.get("compiler_backend") or "agy-local"),
                                     timeout_sec=float(body.get("timeout_sec") or 55.0),
@@ -25519,7 +25715,7 @@ class FilmsLocalServer:
                                     )
                                 from platodoom.episode_compiler import reroll_single_clip
 
-                                body = dict(self._read_json_body())
+                                body = dict(self._read_json_body(max_bytes=MAX_EPISODE_JSON_BODY_BYTES))
                                 ch_manifest = build_default_channel_manifest(cid, env=owner.env)
                                 if owner._get_gcs_status(probe_remote=False).get("ready"):
                                     store = owner._get_channel_store()
@@ -25614,7 +25810,7 @@ class FilmsLocalServer:
                                         f"Ref2VA episode publish is forbidden on Character Swap channel '{cid}'. Use /api/channels/{cid}/swap/jobs.",
                                         status_code=400,
                                     )
-                                body = self._read_json_body()
+                                body = self._read_json_body(max_bytes=MAX_EPISODE_JSON_BODY_BYTES)
                                 manifest_obj = body.get("episode") or body.get("draft") or body.get("manifest") or body
                                 res = owner._get_channel_store().publish_episode_manifest(cid, manifest_obj)
                                 self._send_json(200, res)
@@ -25842,7 +26038,7 @@ class FilmsLocalServer:
                                 return
 
                             if method == "POST" and subpath == "colab/launch":
-                                body = dict(self._read_json_body())
+                                body = dict(self._read_json_body(max_bytes=MAX_EPISODE_JSON_BODY_BYTES))
                                 if ch_kind == CHANNEL_KIND_CHARACTER_SWAP:
                                     from platodoom.films_colab import launch_swap_on_colab
 
@@ -25919,7 +26115,7 @@ class FilmsLocalServer:
                                     inspect_queues_demand,
                                 )
 
-                                body = dict(self._read_json_body())
+                                body = dict(self._read_json_body(max_bytes=MAX_EPISODE_JSON_BODY_BYTES))
                                 store = owner._get_channel_store()
                                 gcs = store._gcs()
                                 gcs_bucket = gcs.require_bucket()
@@ -26262,7 +26458,7 @@ class FilmsLocalServer:
                                 validate_channel_id,
                             )
 
-                            body = dict(self._read_json_body())
+                            body = dict(self._read_json_body(max_bytes=MAX_EPISODE_JSON_BODY_BYTES))
                             cid_req = validate_channel_id(str(body.get("channel_id") or "knightcore"))
                             ch_kind_req = get_channel_kind(cid_req, env=owner.env)
                             store = owner._get_channel_store()
