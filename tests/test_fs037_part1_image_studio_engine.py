@@ -1559,7 +1559,7 @@ class TestQwenImage21NotebookExecution(unittest.TestCase):
 class TestPackagingParityAndPerformance(unittest.TestCase):
     def test_179_entry_bundle_manifest_parity_and_package_json(self) -> None:
         py_manifest = list(plato_bundle.RUNTIME_BUNDLE_MANIFEST)
-        self.assertEqual(len(py_manifest), 182)
+        self.assertEqual(len(py_manifest), 183)
         self.assertIn("platodoom/image_studio.py", py_manifest)
         self.assertIn("notebooks/Qwen_Image_2_1_Studio.ipynb", py_manifest)
 
