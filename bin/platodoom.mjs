@@ -182,6 +182,7 @@ const RUNTIME_BUNDLE_MANIFEST = [
   "notebooks/MiniMax_H3_Episode_Engine.ipynb",
   "notebooks/MiniMax_H3_Prompt_Lab_Turbo8.ipynb",
   "notebooks/Qwen_Image_2_1_Studio.ipynb",
+  "notebooks/Voice_Studio_VoxCPM2_Qwen3TTS.ipynb",
   "notebooks/serve_sandcastle_vllm.ipynb",
   "scripts/__init__.py",
   "scripts/batch_cron_orchestrator.py",

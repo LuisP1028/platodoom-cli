@@ -4,7 +4,7 @@ Official `VoxCPM2` & `Qwen3-TTS` (`VoiceDesign` + `Base`) Colab Voice Studio
 Domain Engine, Input Contracts, LoRA Manifest/YAML Builders, MiniMax-H3 Clip-Duration
 Gate, `{GCS Single Source of Truth}` `VoiceStudioGCSStore`, Backward-Compatible
 Flat + Structured `refs/voices/` Resolution, Isolated `films_voice_studio` Colab
-Staging / Auto-Run, Wipe Safety & 181-Entry Bundle Parity.
+Staging / Auto-Run, Wipe Safety & 182-Entry Bundle Parity.
 
 Runs 100% locally against a real linearizable loopback fake GCS HTTP server supporting
 GET/HEAD/LIST(delimiter)/PUT(multipart+ifGenerationMatch 412)/POST(rewriteTo)/DELETE
@@ -1587,14 +1587,14 @@ class TestFilmsColabVoiceStudioStagingAndAutoRun(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# Group 10: Bundle Manifest Parity (181 Entries, All On Disk)
+# Group 10: Bundle Manifest Parity (182 Entries, All On Disk)
 # ---------------------------------------------------------------------------
-class TestBundleManifestParity181(unittest.TestCase):
-    def test_181_entry_lockstep_parity_and_digest(self) -> None:
+class TestBundleManifestParity182(unittest.TestCase):
+    def test_182_entry_lockstep_parity_and_digest(self) -> None:
         py_manifest = list(plato_bundle.RUNTIME_BUNDLE_MANIFEST)
-        self.assertEqual(len(py_manifest), 181)
+        self.assertEqual(len(py_manifest), 182)
         self.assertIn("platodoom/voice_studio.py", py_manifest)
-        self.assertNotIn("notebooks/Voice_Studio_VoxCPM2_Qwen3TTS.ipynb", py_manifest)
+        self.assertIn("notebooks/Voice_Studio_VoxCPM2_Qwen3TTS.ipynb", py_manifest)
 
         mjs_text = (REPO_ROOT / "bin" / "platodoom.mjs").read_text(encoding="utf-8")
         m = re.search(r"const RUNTIME_BUNDLE_MANIFEST = \[(.*?)\];", mjs_text, re.DOTALL)
