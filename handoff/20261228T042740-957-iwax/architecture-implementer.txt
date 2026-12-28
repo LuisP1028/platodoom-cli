@@ -1,0 +1,3 @@
+platodoom/films.py
+tests/test_fs043_part3_studio_dialogue_bridge_ui.py
+tests/test_fs044_part6_studio_backlog_and_dialogue_ui.py
