@@ -1,0 +1,10 @@
+platodoom/visual_styles.py
+platodoom/voice_studio.py
+platodoom/channels.py
+platodoom/dialogue_assembler.py
+platodoom/episode_compiler.py
+tests/test_fs046_part1_neutral_compiler_and_voice_contracts.py
+tests/test_fs028_visual_styles_and_zero_lora.py
+tests/test_fs030_visual_retention_controls.py
+tests/test_fs031_per_clip_dialogue_controls.py
+tests/test_fs043_part2_dialogue_timeline_and_compiler.py

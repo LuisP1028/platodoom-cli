@@ -188,18 +188,21 @@ class TestFS030VisualRetentionControls(unittest.TestCase):
         self.assertEqual(resolve_effective_visual_retention(_make_ref("sword.png", kind="weapon"), photo_vs)["locked_marker"], "fully_preserved")
         self.assertEqual(resolve_effective_visual_retention(_make_ref("alley.png", kind="set"), photo_vs)["locked_marker"], "partially_preserved")
 
-        # Auto rules: stylized
+        # Auto rules: stylized (FS-046 §2.2: character refs default to fully_preserved; raw sets stay partially_preserved)
         ps2_vs = resolve_visual_style(episode_style={"preset": "low_poly_ps2"})
         raw_p = _make_ref("alice.png", kind="person", provenance="raw_photo")
         styl_p = _make_ref("knight.png", kind="person", provenance="stylized", style_label="low poly ps2")
+        raw_set = _make_ref("alley.png", kind="set", provenance="raw_photo")
         style_r = _make_ref("ps2_ref.png", kind="style")
-        self.assertEqual(resolve_effective_visual_retention(raw_p, ps2_vs)["locked_marker"], "partially_preserved")
+        self.assertEqual(resolve_effective_visual_retention(raw_p, ps2_vs)["locked_marker"], "fully_preserved")
+        self.assertIsNone(resolve_effective_visual_retention(raw_p, ps2_vs)["high_conflict_advisory"])
         self.assertEqual(resolve_effective_visual_retention(styl_p, ps2_vs)["locked_marker"], "fully_preserved")
+        self.assertEqual(resolve_effective_visual_retention(raw_set, ps2_vs)["locked_marker"], "partially_preserved")
         self.assertEqual(resolve_effective_visual_retention(style_r, ps2_vs)["locked_marker"], "attribute_transfer")
 
-        # Manual override + non-blocking physics advisories
-        raw_forced = _make_ref("alice.png", kind="person", provenance="raw_photo", retention_mode="fully_preserved")
-        r_info = resolve_effective_visual_retention(raw_forced, ps2_vs)
+        # Manual override + non-blocking physics advisories (non-person raw set locked to fully_preserved still emits advisory)
+        raw_set_forced = _make_ref("alley.png", kind="set", provenance="raw_photo", retention_mode="fully_preserved")
+        r_info = resolve_effective_visual_retention(raw_set_forced, ps2_vs)
         self.assertTrue(r_info["is_manual_override"])
         self.assertEqual(r_info["locked_marker"], "fully_preserved")
         self.assertEqual(r_info["high_conflict_advisory"], "RAW_PHOTO_FULLY_PRESERVED_STYLIZED")
@@ -370,11 +373,11 @@ class TestFS030VisualRetentionControls(unittest.TestCase):
             strict_style_sections=True,
         )
 
-        # Auto-mode FS-028 enforcement MUST still reject raw photo fully_preserved under active style
-        auto_refs = [_make_ref("alice.png", kind="person", slot=1, provenance="raw_photo", retention_mode="auto")]
+        # Auto-mode FS-028 enforcement MUST still reject raw photo set/prop fully_preserved under active style
+        auto_refs = [_make_ref("alley.png", kind="set", slot=1, provenance="raw_photo", retention_mode="auto")]
         bad_auto_prompt = format_ref2va_prompt(
             summary="<Subject 1> stands in frame.",
-            detailed_description="[Shot 1] <Subject 1> walks forward.",
+            detailed_description="[Shot 1] Camera glides across <Subject 1>.",
             overall_soundscape="Footsteps.",
             style_opening="Low-poly 3D game cutscene.",
             references=auto_refs,
@@ -622,7 +625,7 @@ class TestFS030VisualRetentionControls(unittest.TestCase):
                 "clip": {
                     "clip_index": 1,
                     "num_frames": 107,
-                    "subject_definitions": ["<Subject 1> is the person in <Picture 1>."],
+                    "subject_definitions": ["<Subject 1> is the character in <Picture 1>."],
                     "summary": "<Subject 1> moves quickly.",
                     "retention_analysis": ["<Subject 1> (appears in [Shot 1]): partially_preserved - identity retained."],
                     "style_opening": "Candid live-action handheld shot.",
@@ -740,6 +743,7 @@ class TestFS030VisualRetentionControls(unittest.TestCase):
                     "episode_id": "ep_20261201_000000_old1",
                     "channel_id": "knightcore",
                     "episode_mode": "multi_scenario_montage",
+                    "render_profile": "realism_30step",
                     "clip_count": 1,
                     "assets": {"subjects": [legacy_ref], "items": [], "sets": [], "voices": []},
                     "clips": [
