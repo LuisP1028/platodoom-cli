@@ -455,13 +455,22 @@ class TestFS042Part3ColabRelayEngine(unittest.TestCase):
             self.assertNotIn("VAEDecodeAudio", req_nodes)
             self.assertNotIn("MiniMaxH3ContextWindows", req_nodes)
 
-            # Cells 4 & 5: zero forbidden tokens
+            # Cells 4 & 5: zero forbidden tokens (FS-046 Part 3 scopes /free, free_memory, unload_models
+            # strictly inside `offload_minimax_vram_for_voice_swap` for L4 cross-model voice-swap handoff)
             c5 = _cell_src(nb, 5)
+            c5_lines = c5.splitlines()
+            c5_tree = ast.parse(c5, filename=f"{name}:cell5")
+            offload_fn_nodes = [
+                n for n in c5_tree.body
+                if isinstance(n, ast.FunctionDef) and n.name == "offload_minimax_vram_for_voice_swap"
+            ]
+            self.assertEqual(len(offload_fn_nodes), 1, f"{name} Cell 5 must define exactly 1 offload_minimax_vram_for_voice_swap")
+            offload_span = set(range(offload_fn_nodes[0].lineno, offload_fn_nodes[0].end_lineno + 1))
+            c5_without_offload = "\n".join(
+                line for idx, line in enumerate(c5_lines, start=1) if idx not in offload_span
+            )
             for label, src in (("cell4", c4), ("cell5", c5)):
                 for tok in (
-                    "/free",
-                    "free_memory",
-                    "unload_models",
                     "VAEDecodeAudio",
                     "MiniMaxH3ContextWindows",
                     "MAX_CHAIN_RUN_FRAMES",
@@ -471,6 +480,9 @@ class TestFS042Part3ColabRelayEngine(unittest.TestCase):
                 ):
                     self.assertNotIn(tok, src, f"{name} {label} contains forbidden token {tok!r}")
                 self.assertEqual(re.findall(r"amix", src, flags=re.IGNORECASE), [])
+            for label, src in (("cell4", c4), ("cell5_outside_voice_swap_offload", c5_without_offload)):
+                for tok in ("/free", "free_memory", "unload_models"):
+                    self.assertNotIn(tok, src, f"{name} {label} contains forbidden token {tok!r}")
 
             # Monolithic segment graph builders are fully removed
             for dead_fn in ("build_realism_segment_graph", "build_turbo8_segment_graph", "build_episode_segment_graph"):

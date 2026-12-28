@@ -11,8 +11,10 @@ MiniMax-H3 Direct Studio Colab notebooks WITHOUT mutating tracked `.ipynb` files
     (`https://colab.research.google.com/drive/<file_id>`), ready for `Runtime -> Run all`.
 
   Ref2VA Episode Channels:
-  - `realism_30step`   -> `notebooks/MiniMax_H3_Episode_Engine.ipynb`
-  - `turbo_8step`      -> `notebooks/MiniMax_H3_Prompt_Lab_Turbo8.ipynb`
+  - `turbo_8step`      -> `notebooks/MiniMax_H3_Prompt_Lab_Turbo8.ipynb` (default)
+  - `base_20step`      -> `notebooks/MiniMax_H3_Episode_Engine.ipynb` (20-step stock base, `simple`, zero LoRA)
+  - `base_30step`      -> `notebooks/MiniMax_H3_Episode_Engine.ipynb` (30-step stock base, zero LoRA)
+  - `realism_30step`   -> `notebooks/MiniMax_H3_Episode_Engine.ipynb` (non-talking realism only)
 
   Character Swap (Video-to-Video) Channels:
   - `swap_turbo_8step` -> `notebooks/MiniMax_H3_Character_Swap.ipynb`
@@ -58,16 +60,19 @@ from platodoom.channels import (
     ChannelGCSStore,
     DEFAULT_ASPECT_RATIO,
     DEFAULT_RENDER_PROFILE_ID,
+    REF_IMAGE_MAX_EDGE_PX,
     build_expected_summary_task_tags,
     compute_visual_slot_layout,
     get_channel_kind,
     get_sticky_render_profile,
     is_dialogue_track_locked,
     resolve_aspect_ratio_dimensions,
+    resolve_clip_voice_mode,
     resolve_render_profile,
     validate_channel_id,
     validate_episode_manifest,
 )
+from platodoom.visual_styles import validate_ref_image_max_edge_px
 from platodoom.character_swap import (
     CHARACTER_SWAP_BACKING_NOTEBOOK,
     CHARACTER_SWAP_NOTEBOOK_NAME,
@@ -1112,6 +1117,13 @@ def build_configured_episode_notebook_dict(
         else (f"{realism_strength:.2f}".rstrip("0").rstrip(".") if "." in f"{realism_strength:.2f}" else str(realism_strength))
     )
 
+    scheduler_str = str(
+        resolved_profile.get("scheduler")
+        or ("simple" if not use_realism_lora else "beta")
+    ).strip().lower()
+    if scheduler_str not in ("simple", "beta"):
+        scheduler_str = "simple" if not use_realism_lora else "beta"
+
     replacements: Dict[str, str] = {
         "GCS_BUCKET": json.dumps(bucket),
         "GCS_PROJECT_ID": json.dumps(project_id),
@@ -1121,6 +1133,7 @@ def build_configured_episode_notebook_dict(
         "REROLL_CLIP": str(reroll_int),
         "PRODUCTION_STEPS": str(steps_int),
         "STEPS": str(steps_int),
+        "SCHEDULER": json.dumps(scheduler_str),
         "REALISM_LORA_STRENGTH": strength_lit,
         "DRAFT_RESOLUTION": json.dumps(ar_info["draft_resolution"]),
         "ASPECT_RATIO": json.dumps(ar_info["aspect_ratio"]),
@@ -1234,15 +1247,22 @@ def _align_manifest_for_target_profile(
         for clip in clips:
             if not isinstance(clip, dict):
                 continue
-            clip_locked = is_dialogue_track_locked(clip.get("dialogue_track"))
-            if clip_locked:
+            clip_voice_mode = resolve_clip_voice_mode(clip)
+            clip_locked = (clip_voice_mode == "precision_override") or is_dialogue_track_locked(clip.get("dialogue_track"))
+            clip_voice_swap = clip_voice_mode == "voice_swap"
+            clip_is_talking = (
+                clip_locked
+                or clip_voice_swap
+                or (str(clip.get("dialogue_mode") or "").strip().lower() == "dialogue_allowed")
+            )
+            if clip_locked or clip_voice_swap:
                 clip["voice_references"] = []
                 clip["dialogue_mode"] = "dialogue_allowed"
             prompt = str(clip.get("prompt") or "")
             if not prompt:
                 continue
-            clip_use_realism = False if clip_locked else use_realism
-            has_voices = False if clip_locked else bool(clip.get("voice_references"))
+            clip_use_realism = False if clip_is_talking else use_realism
+            has_voices = False if (clip_locked or clip_voice_swap) else bool(clip.get("voice_references"))
             clip_layout = compute_visual_slot_layout(clip.get("references") or ())
             expected_tags = build_expected_summary_task_tags(
                 chain_from_previous=bool(clip.get("chain_from_previous", False)),
@@ -1251,7 +1271,7 @@ def _align_manifest_for_target_profile(
                 has_voices=has_voices,
             )
             ref_prefix = "[" + " + ".join(expected_tags) + "]"
-            if clip_locked:
+            if clip_locked or clip_voice_swap:
                 prompt = re.sub(
                     r"(?im)(^summary:\s*\n)\[[^\]]*\]",
                     lambda m: f"{m.group(1)}{ref_prefix}",
@@ -1341,6 +1361,7 @@ def stage_episode_colab_notebook(
     manifest_object_path = ""
     aspect_ratio = DEFAULT_ASPECT_RATIO
     effective_profile: Optional[Dict[str, Any]] = explicit_profile
+    staged_episode_doc: Optional[Mapping[str, Any]] = None
 
     if isinstance(manifest, Mapping) and manifest:
         prepared_manifest = copy.deepcopy(dict(manifest))
@@ -1358,6 +1379,7 @@ def stage_episode_colab_notebook(
         if effective_profile is None:
             effective_profile = get_sticky_render_profile(cid, env=eff_env)
         prepared_manifest = _align_manifest_for_target_profile(prepared_manifest, effective_profile)
+        staged_episode_doc = prepared_manifest
         vs = prepared_manifest.get("video_spec") if isinstance(prepared_manifest.get("video_spec"), Mapping) else {}
         aspect_ratio = str(vs.get("aspect_ratio") or prepared_manifest.get("aspect_ratio") or DEFAULT_ASPECT_RATIO)
 
@@ -1368,6 +1390,8 @@ def stage_episode_colab_notebook(
             ep_folder_link = str(publish_result.get("episode_folder_link") or "")
             manifest_object_path = str(publish_result.get("object_path") or "")
             ep_obj = publish_result.get("episode") if isinstance(publish_result.get("episode"), Mapping) else {}
+            if ep_obj:
+                staged_episode_doc = ep_obj
             aspect_ratio = str(ep_obj.get("aspect_ratio") or aspect_ratio)
         else:
             ep_id = str(ep_id or prepared_manifest.get("episode_id") or "").strip()
@@ -1421,6 +1445,7 @@ def stage_episode_colab_notebook(
                     require_assembled_dialogue=True,
                 )
         store.validate_episode_assets_on_gcs(loaded_ep)
+        staged_episode_doc = loaded_ep
         ep_folder_link = store.gcs_console_prefix_url(f"channels/{cid}/episodes/{ep_id}/") or ""
         vs = loaded_ep.get("video_spec") if isinstance(loaded_ep.get("video_spec"), Mapping) else {}
         aspect_ratio = str(vs.get("aspect_ratio") or loaded_ep.get("aspect_ratio") or DEFAULT_ASPECT_RATIO)
@@ -1530,6 +1555,31 @@ def stage_episode_colab_notebook(
         drive_notebook_name = str((drive_res or {}).get("name") or drive_filename)
         drive_sync_mode = str((drive_res or {}).get("mode") or "create")
 
+    voice_modes_summary: Dict[str, int] = {
+        "voice_swap": 0,
+        "precision_override": 0,
+        "legacy_timbre": 0,
+        "native": 0,
+    }
+    if isinstance(staged_episode_doc, Mapping):
+        for _c in staged_episode_doc.get("clips") or ():
+            if isinstance(_c, Mapping):
+                _vm = resolve_clip_voice_mode(_c)
+                voice_modes_summary[_vm] = voice_modes_summary.get(_vm, 0) + 1
+    raw_ref_cap = (
+        staged_episode_doc.get("ref_image_max_edge_px")
+        if isinstance(staged_episode_doc, Mapping)
+        else None
+    )
+    eff_ref_image_max_edge_px = validate_ref_image_max_edge_px(
+        raw_ref_cap,
+        default=REF_IMAGE_MAX_EDGE_PX,
+    )
+    precision_override_turbo_advisory = bool(
+        str(resolved_profile.get("profile_id") or "").strip().lower() == "turbo_8step"
+        and voice_modes_summary.get("precision_override", 0) > 0
+    )
+
     return {
         "ok": True,
         "storage_backend": "gcs",
@@ -1559,6 +1609,9 @@ def stage_episode_colab_notebook(
         "reroll_clip": int(reroll_clip or 0),
         "watermark_logo_synced": watermark_logo_synced,
         "watermark_logo_sync_error": watermark_logo_sync_error,
+        "voice_modes_summary": voice_modes_summary,
+        "ref_image_max_edge_px": eff_ref_image_max_edge_px,
+        "precision_override_turbo_advisory": precision_override_turbo_advisory,
     }
 
 
@@ -4256,7 +4309,7 @@ def _queue_requires_turbo_preload(queue_kind: str, queue_demand_info: Mapping[st
     raw_profiles = queue_demand_info.get("required_profiles") or []
     profiles = {str(p).strip().lower() for p in raw_profiles if str(p).strip()}
     if queue_kind == "episodes":
-        return "turbo_8step" in profiles
+        return bool({"turbo_8step", "draft_turbo_8step"} & profiles)
     return "swap_turbo_8step" in profiles
 
 
