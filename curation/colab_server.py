@@ -2505,12 +2505,31 @@ def _check_host_ram_for_ple_offload(
     }
 
 
+def _needs_vllm_auto_context(explicit_max_model_len: Optional[int] = None) -> bool:
+    """Returns False iff an explicit positive max_model_len override is supplied (param or env)."""
+    if explicit_max_model_len is not None:
+        try:
+            if int(explicit_max_model_len) > 0:
+                return False
+        except (TypeError, ValueError):
+            pass
+    raw_env = str(os.environ.get("PLATODOOM_MAX_MODEL_LEN") or "").strip()
+    if raw_env:
+        try:
+            if int(raw_env) > 0:
+                return False
+        except ValueError:
+            pass
+    return True
+
+
 def _is_standard_vllm_venv_sentinel_ready(
     venv_dir: Path | str = DEFAULT_VLLM_VENV_DIR,
     *,
     vllm_spec: Optional[str] = None,
+    require_auto_context: Optional[bool] = None,
 ) -> bool:
-    """Returns True iff isolated standard vLLM venv exists with matching `vllm_spec` sentinel."""
+    """Returns True iff isolated standard vLLM venv exists with matching `vllm_spec` and (when needed) verified auto-context support."""
     vdir = Path(venv_dir)
     vllm_bin = vdir / "bin" / "vllm"
     py_bin = vdir / "bin" / "python"
@@ -2518,11 +2537,45 @@ def _is_standard_vllm_venv_sentinel_ready(
     if not (vllm_bin.is_file() and py_bin.is_file() and sentinel_path.is_file()):
         return False
     expected_spec = str(vllm_spec or DEFAULT_VLLM_SPEC).strip()
+    eff_req_auto = _needs_vllm_auto_context() if require_auto_context is None else bool(require_auto_context)
     try:
         sdata = json.loads(sentinel_path.read_text(encoding="utf-8"))
-        return bool(isinstance(sdata, dict) and str(sdata.get("vllm_spec") or "").strip() == expected_spec)
+        if not (isinstance(sdata, dict) and str(sdata.get("vllm_spec") or "").strip() == expected_spec):
+            return False
+        if eff_req_auto:
+            return bool(
+                sdata.get("supports_max_model_len_auto") is True
+                and str(sdata.get("max_model_len_auto_token") or "").strip() in ("auto", "-1")
+            )
+        return True
     except Exception:
         return False
+
+
+def _verify_standard_vllm_auto_context_or_raise(
+    vllm_bin: str,
+    *,
+    explicit_max_model_len: Optional[int] = None,
+    vllm_spec: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Probes `[vllm_bin, 'serve', '--help']` and raises `VLLMStartupError(error_code='unsupported_vllm_auto_context')` if auto-context is required but unsupported."""
+    caps = _detect_vllm_serve_capabilities(vllm_bin, force_refresh=True)
+    if _needs_vllm_auto_context(explicit_max_model_len) and not caps.get("supports_max_model_len_auto"):
+        spec_label = str(vllm_spec or DEFAULT_VLLM_SPEC).strip()
+        probe_err = str(caps.get("probe_error") or "").strip()
+        suffix = f" (probe_error={probe_err})" if probe_err else ""
+        raise VLLMStartupError(
+            f"Installed standard vLLM binary '{vllm_bin}' ({spec_label}) does not support native automatic "
+            f"context-length sizing (--max-model-len auto / -1){suffix}; refusing to proceed to weight staging "
+            f"or hand-rolled memory math. Align to a compatible vLLM build, switch to llama.cpp/GGUF, or supply "
+            f"an explicit --max-model-len.",
+            error_code="unsupported_vllm_auto_context",
+            http_status=500,
+            root_cause_line=f"unsupported_vllm_auto_context: {vllm_bin} lacks --max-model-len auto / -1",
+            diagnostic_excerpt=f"unsupported_vllm_auto_context: {vllm_bin} ({spec_label}) lacks --max-model-len auto / -1{suffix}",
+            engine="vllm",
+        )
+    return caps
 
 
 def _is_qwen4_venv_sentinel_ready(
@@ -2551,7 +2604,11 @@ def _is_qwen4_venv_sentinel_ready(
         return False
 
 
-def _ensure_target_vllm_venv_installed(*, is_qwen4: bool) -> str:
+def _ensure_target_vllm_venv_installed(
+    *,
+    is_qwen4: bool,
+    require_auto_context: Optional[bool] = None,
+) -> str:
     """Provisions strictly the target isolated vLLM venv on demand (zero legacy quantization wrappers, zero cross-contamination)."""
     if is_qwen4:
         venv_dir = os.environ.get("PLATODOOM_QWEN4_VENV") or QWEN4_VLLM_VENV_DIR
@@ -2662,7 +2719,12 @@ def _ensure_target_vllm_venv_installed(*, is_qwen4: bool) -> str:
     sentinel_path = os.path.join(venv_dir, ".platodoom_vllm_ready.json")
     std_rt = _get_runtime_config("vllm_standard_runtime")
     std_vllm_spec = str(std_rt.get("vllm_spec") or DEFAULT_VLLM_SPEC).strip()
-    if _is_standard_vllm_venv_sentinel_ready(venv_dir, vllm_spec=std_vllm_spec):
+    eff_req_auto = _needs_vllm_auto_context() if require_auto_context is None else bool(require_auto_context)
+    if _is_standard_vllm_venv_sentinel_ready(
+        venv_dir,
+        vllm_spec=std_vllm_spec,
+        require_auto_context=eff_req_auto,
+    ):
         return vllm_bin
 
     def _run_std_checked(cmd: List[str]) -> str:
@@ -2682,10 +2744,59 @@ def _ensure_target_vllm_venv_installed(*, is_qwen4: bool) -> str:
         std_vllm_spec,
         *std_pkgs,
     ])
+    if not os.path.isfile(vllm_bin):
+        raise RuntimeError(f"Missing isolated standard vLLM binary '{vllm_bin}' after installation.")
+
+    caps = _detect_vllm_serve_capabilities(vllm_bin, force_refresh=True)
+    if eff_req_auto and not caps.get("supports_max_model_len_auto"):
+        upgrade_spec = str(
+            os.environ.get("PLATODOOM_VLLM_AUTO_CONTEXT_UPGRADE_SPEC")
+            or std_rt.get("auto_context_upgrade_spec")
+            or ""
+        ).strip()
+        if upgrade_spec:
+            upgrade_index = str(
+                os.environ.get("PLATODOOM_VLLM_AUTO_CONTEXT_INDEX_URL")
+                or std_rt.get("auto_context_index_url")
+                or ""
+            ).strip()
+            upgrade_cmd = [
+                "uv", "pip", "install",
+                "--python", py_bin,
+                "--torch-backend=auto",
+            ]
+            if upgrade_index:
+                upgrade_cmd.extend([
+                    "--index-strategy", "unsafe-best-match",
+                    "--prerelease=allow",
+                    "--extra-index-url", upgrade_index,
+                ])
+            upgrade_cmd.append(upgrade_spec)
+            _run_std_checked(upgrade_cmd)
+            caps = _detect_vllm_serve_capabilities(vllm_bin, force_refresh=True)
+        if not caps.get("supports_max_model_len_auto"):
+            try:
+                Path(sentinel_path).unlink(missing_ok=True)
+            except OSError:
+                pass
+            _VENV_FST_CACHE.pop(vllm_bin, None)
+            _VLLM_CAPABILITIES_CACHE.pop(vllm_bin, None)
+            _verify_standard_vllm_auto_context_or_raise(
+                vllm_bin,
+                explicit_max_model_len=None,
+                vllm_spec=std_vllm_spec,
+            )
+
     _run_std_checked([vllm_bin, "download-kernels"])
     try:
         Path(sentinel_path).write_text(
-            json.dumps({"vllm_spec": std_vllm_spec, "ts": time.time()}),
+            json.dumps({
+                "vllm_spec": std_vllm_spec,
+                "supports_max_model_len_auto": bool(caps.get("supports_max_model_len_auto")),
+                "max_model_len_auto_token": caps.get("max_model_len_auto_token"),
+                "probed": bool(caps.get("probed")),
+                "ts": time.time(),
+            }),
             encoding="utf-8",
         )
     except OSError:
@@ -3958,12 +4069,32 @@ def extract_vllm_root_cause_diagnostic(
 
     is_oom = False
     is_invalid = False
+    is_unsupported_auto_ctx = False
     primary_idx: Optional[int] = None
     primary_line = ""
     allocator_oom_lines: List[str] = []
 
     for idx, ln in enumerate(filtered):
         low = ln.lower()
+        if (
+            "unsupported_vllm_auto_context" in low
+            or "does not support native automatic context-length sizing" in low
+            or (
+                ("max-model-len" in low or "max_model_len" in low)
+                and (
+                    "invalid int value: 'auto'" in low
+                    or 'invalid int value: "auto"' in low
+                    or "invalid int value: auto" in low
+                    or "invalid int value: '-1'" in low
+                    or 'invalid int value: "-1"' in low
+                    or ("'auto'" in low and any(tok in low for tok in ("invalid", "unrecognized", "not support", "unsupported", "expected int", "must be")))
+                    or ("-1" in low and any(tok in low for tok in ("not support", "unsupported", "must be positive", "greater than 0", "invalid")))
+                )
+            )
+        ):
+            is_unsupported_auto_ctx = True
+            primary_idx = idx
+            primary_line = ln.strip()
         if "cudacachingallocator" in low and "oom" in low:
             is_oom = True
             if ln not in allocator_oom_lines:
@@ -4073,7 +4204,9 @@ def extract_vllm_root_cause_diagnostic(
         else:
             excerpt = excerpt[: max_chars - 24] + "\n...[truncated]..."
 
-    if is_oom:
+    if is_unsupported_auto_ctx:
+        err_code, http_status = "unsupported_vllm_auto_context", 500
+    elif is_oom:
         err_code, http_status = "cuda_oom", 507
     elif is_invalid:
         err_code, http_status = "invalid_model_identifier", 400
@@ -4385,6 +4518,7 @@ def _default_spawn_vllm_process_slot(
                 and not _is_standard_vllm_venv_sentinel_ready(
                     Path(resolved_bin_path).parent.parent,
                     vllm_spec=std_vllm_spec,
+                    require_auto_context=_needs_vllm_auto_context(max_model_len),
                 )
             )
         )
@@ -4395,7 +4529,10 @@ def _default_spawn_vllm_process_slot(
         )
     )
     if needs_auto_venv:
-        resolved_bin_path = _ensure_target_vllm_venv_installed(is_qwen4=is_q4_target)
+        resolved_bin_path = _ensure_target_vllm_venv_installed(
+            is_qwen4=is_q4_target,
+            require_auto_context=_needs_vllm_auto_context(max_model_len),
+        )
 
     vllm_caps = _detect_vllm_serve_capabilities(resolved_bin_path)
     built = build_vllm_serve_args(
@@ -6049,7 +6186,12 @@ class BatchedQwen35ServingEngine:
         self.switch_in_progress: Optional[str] = None
         self.last_switch_error: Optional[str] = None
         self._shutdown_requested: bool = False
+        self._shutdown_reason: Optional[str] = None
         self._shutdown_event = threading.Event()
+        self._tunnel_url: Optional[str] = None
+        self._tunnel_provider: Optional[str] = None
+        self._tunnel_probe_fn: Optional[Callable[[], bool]] = None
+        self._active_lease_count: int = 0
         self._switch_job_state: Dict[str, Any] = {
             "status": "idle",
             "job_id": None,
@@ -6076,9 +6218,12 @@ class BatchedQwen35ServingEngine:
         }
         self._control_lock = threading.Lock()
         self._metrics_lock = threading.Lock()
+        self._server_started_at: float = time.time()
         self._total_requests_served = 0
+        self._total_inference_requests = 0
         self._inflight_requests = 0
-        self._last_activity_epoch = time.time()
+        self._last_activity_epoch = self._server_started_at
+        self._last_inference_activity_at: Optional[float] = None
         self._crashed_slots: List[Dict[str, Any]] = []
         self._last_error_excerpt: Optional[str] = None
 
@@ -6116,7 +6261,9 @@ class BatchedQwen35ServingEngine:
         now = time.time()
         with self._metrics_lock:
             self._total_requests_served += int(count)
+            self._total_inference_requests += int(count)
             self._last_activity_epoch = now
+            self._last_inference_activity_at = now
 
     @contextmanager
     def _track_inflight_request(self) -> Iterator[None]:
@@ -6124,6 +6271,7 @@ class BatchedQwen35ServingEngine:
         with self._metrics_lock:
             self._inflight_requests += 1
             self._last_activity_epoch = now
+            self._last_inference_activity_at = now
         try:
             yield
         finally:
@@ -6131,6 +6279,45 @@ class BatchedQwen35ServingEngine:
             with self._metrics_lock:
                 self._inflight_requests = max(0, self._inflight_requests - 1)
                 self._last_activity_epoch = done_ts
+                self._last_inference_activity_at = done_ts
+
+    def set_tunnel_state(
+        self,
+        *,
+        public_url: Optional[str] = None,
+        provider: Optional[str] = None,
+        probe_fn: Optional[Callable[[], bool]] = None,
+    ) -> None:
+        """Registers live public HTTPS tunnel metadata and a non-blocking O(1) liveness probe."""
+        with self._metrics_lock:
+            if public_url is not None:
+                self._tunnel_url = str(public_url).strip() or None
+            if provider is not None:
+                self._tunnel_provider = str(provider).strip() or None
+            if probe_fn is not None:
+                self._tunnel_probe_fn = probe_fn
+
+    def get_tunnel_status(self) -> Dict[str, Any]:
+        """Returns non-blocking public tunnel telemetry (`tunnel_url`, `tunnel_provider`, `tunnel_alive`)."""
+        with self._metrics_lock:
+            t_url = self._tunnel_url
+            t_prov = self._tunnel_provider
+            t_probe = self._tunnel_probe_fn
+        t_alive: Optional[bool]
+        if callable(t_probe):
+            try:
+                t_alive = bool(t_probe())
+            except Exception:
+                t_alive = False
+        elif t_url:
+            t_alive = True
+        else:
+            t_alive = None
+        return {
+            "tunnel_url": t_url,
+            "tunnel_provider": t_prov,
+            "tunnel_alive": t_alive,
+        }
 
     def _reap_dead_slots(self) -> List[Dict[str, Any]]:
         """Detects exited child engine subprocesses, captures exit code + diagnostic tail, and evicts phantom slots."""
@@ -6296,7 +6483,9 @@ class BatchedQwen35ServingEngine:
         gc.collect()
         return reclaim_info
 
-    def close(self) -> None:
+    def close(self, reason: Optional[str] = None) -> None:
+        if reason is not None and str(reason).strip():
+            self._shutdown_reason = str(reason).strip()
         self._shutdown_requested = True
         self._shutdown_event.set()
         self._evict_loaded_model(verify_vram_reclaimed=False, terminate_timeout_sec=2.5)
@@ -7530,7 +7719,13 @@ BatchedModelServingEngine = BatchedQwen35ServingEngine
 # Active Colab Runtime Unassignment Helper (FS-015 §3.4.1 & §5)
 # ---------------------------------------------------------------------------
 
-def _invoke_colab_runtime_unassign(reason: str = "shutdown", *, stage: Optional[str] = None, emit_fatal: bool = False) -> bool:
+def _invoke_colab_runtime_unassign(
+    reason: str = "shutdown",
+    *,
+    stage: Optional[str] = None,
+    emit_fatal: bool = False,
+    error_code: Optional[str] = None,
+) -> bool:
     """Flushes structured sentinel and calls `google.colab.runtime.unassign()` when running inside Colab."""
     unassign_available = False
     colab_runtime = None
@@ -7544,11 +7739,13 @@ def _invoke_colab_runtime_unassign(reason: str = "shutdown", *, stage: Optional[
         unassign_available = False
 
     if emit_fatal:
-        sentinel_payload = {
+        sentinel_payload: Dict[str, Any] = {
             "stage": str(stage or "cell4"),
             "reason": str(reason),
             "unassign_invoked": bool(unassign_available),
         }
+        if error_code and str(error_code).strip():
+            sentinel_payload["error_code"] = str(error_code).strip()
         print(f"PLATODOOM_COLAB_FATAL_UNASSIGN_JSON:{json.dumps(sentinel_payload, separators=(',', ':'))}", flush=True)
     else:
         sentinel_payload = {
@@ -7802,20 +7999,48 @@ def build_openai_request_handler(
                 )
                 active_ctx: Optional[int] = raw_active_ctx if raw_active_ctx > 0 else None
                 metrics_lock = getattr(engine, "_metrics_lock", None)
+                now_health = time.time()
                 if metrics_lock is not None:
                     with metrics_lock:
                         total_reqs = int(getattr(engine, "_total_requests_served", 0))
+                        total_inf_reqs = int(getattr(engine, "_total_inference_requests", total_reqs))
                         inflight_reqs = int(getattr(engine, "_inflight_requests", 0))
-                        last_act_epoch = float(getattr(engine, "_last_activity_epoch", time.time()))
+                        server_started_at = float(getattr(engine, "_server_started_at", now_health))
+                        last_act_epoch = float(getattr(engine, "_last_activity_epoch", server_started_at))
+                        last_inf_raw = getattr(engine, "_last_inference_activity_at", None)
+                        last_inf_at = float(last_inf_raw) if isinstance(last_inf_raw, (int, float)) else None
                         crashed_slots = list(getattr(engine, "_crashed_slots", []) or [])
                         last_err_excerpt = getattr(engine, "_last_error_excerpt", None) or getattr(engine, "last_switch_error", None)
                 else:
                     total_reqs = int(getattr(engine, "_total_requests_served", 0))
+                    total_inf_reqs = int(getattr(engine, "_total_inference_requests", total_reqs))
                     inflight_reqs = int(getattr(engine, "_inflight_requests", 0))
-                    last_act_epoch = float(getattr(engine, "_last_activity_epoch", time.time()))
+                    server_started_at = float(getattr(engine, "_server_started_at", now_health))
+                    last_act_epoch = float(getattr(engine, "_last_activity_epoch", server_started_at))
+                    last_inf_raw = getattr(engine, "_last_inference_activity_at", None)
+                    last_inf_at = float(last_inf_raw) if isinstance(last_inf_raw, (int, float)) else None
                     crashed_slots = list(getattr(engine, "_crashed_slots", []) or [])
                     last_err_excerpt = getattr(engine, "_last_error_excerpt", None) or getattr(engine, "last_switch_error", None)
-                idle_sec = round(max(0.0, time.time() - last_act_epoch), 3)
+                idle_sec = round(max(0.0, now_health - last_act_epoch), 3)
+                if inflight_reqs > 0:
+                    idle_inf_sec = 0.0
+                else:
+                    ref_inf_ts = last_inf_at if (last_inf_at is not None and last_inf_at > 0.0) else server_started_at
+                    idle_inf_sec = round(max(0.0, now_health - ref_inf_ts), 3)
+                raw_active_leases = getattr(engine, "_active_leases", None)
+                if isinstance(raw_active_leases, (list, tuple, set, dict)):
+                    active_lease_count = len(raw_active_leases)
+                else:
+                    active_lease_count = int(getattr(engine, "_active_lease_count", 0) or 0)
+                tunnel_status = (
+                    engine.get_tunnel_status()
+                    if hasattr(engine, "get_tunnel_status") and callable(getattr(engine, "get_tunnel_status"))
+                    else {"tunnel_url": None, "tunnel_provider": None, "tunnel_alive": None}
+                )
+                shutdown_requested = bool(getattr(engine, "_shutdown_requested", False))
+                shutdown_reason = getattr(engine, "_shutdown_reason", None)
+                primary_vision = bool(primary_slot.vision) if primary_slot is not None else False
+                primary_modalities = ["text", "image"] if primary_vision else ["text"]
 
                 base_health: Dict[str, Any] = {
                     "stateless_inference_only": True,
@@ -7834,13 +8059,25 @@ def build_openai_request_handler(
                     "active_context_length": active_ctx,
                     "max_model_len": active_ctx,
                     "memory_placement": primary_slot.memory_placement if primary_slot is not None else None,
-                    "vision": bool(primary_slot.vision) if primary_slot is not None else False,
+                    "vision": primary_vision,
+                    "input_modalities": primary_modalities,
                     "total_vram_gb": hw["vram_total_gib"],
                     "max_num_seqs": int(primary_slot.vllm_slot.max_num_seqs) if (primary_slot and primary_slot.vllm_slot) else int(engine.config["max_num_seqs"]),
                     "total_requests_served": total_reqs,
+                    "total_inference_requests": total_inf_reqs,
                     "inflight_requests": inflight_reqs,
+                    "active_request_count": inflight_reqs,
+                    "active_lease_count": active_lease_count,
                     "last_activity_epoch": last_act_epoch,
+                    "last_inference_activity_at": last_inf_at,
                     "idle_seconds": idle_sec,
+                    "idle_inference_seconds": idle_inf_sec,
+                    "server_started_at": server_started_at,
+                    "tunnel_alive": tunnel_status.get("tunnel_alive"),
+                    "tunnel_url": tunnel_status.get("tunnel_url"),
+                    "tunnel_provider": tunnel_status.get("tunnel_provider"),
+                    "shutdown_requested": shutdown_requested,
+                    "shutdown_reason": shutdown_reason,
                     "crashed_slots": crashed_slots,
                     "last_error_excerpt": last_err_excerpt,
                     "resident_models": resident_list,
@@ -7851,8 +8088,25 @@ def build_openai_request_handler(
                     "model_count": len(resident_list),
                     "stack_preset": getattr(engine, "stack_preset", None),
                 }
+                if shutdown_requested:
+                    base_health.update({
+                        "status": "shutting_down",
+                        "loaded": False,
+                        "backend_alive": False,
+                        "model": None,
+                        "root": None,
+                    })
+                    self._send_json(503, base_health)
+                    return
                 if switch_target:
-                    base_health.update({"status": "switching", "loaded": False, "switching_to": switch_target, "model": None, "root": None})
+                    base_health.update({
+                        "status": "switching",
+                        "loaded": False,
+                        "backend_alive": False,
+                        "switching_to": switch_target,
+                        "model": None,
+                        "root": None,
+                    })
                     self._send_json(503, base_health)
                     return
                 if not resident_slots or primary_slot is None:
@@ -7860,6 +8114,7 @@ def build_openai_request_handler(
                     base_health.update({
                         "status": unloaded_status,
                         "loaded": False,
+                        "backend_alive": False,
                         "model": None,
                         "root": None,
                         "last_switch_error": last_err_excerpt,
@@ -7870,6 +8125,7 @@ def build_openai_request_handler(
                 base_health.update({
                     "status": "ok",
                     "loaded": True,
+                    "backend_alive": True,
                     "model": primary_slot.alias,
                     "root": primary_slot.hf_repo_id or primary_slot.alias,
                 })
@@ -7925,6 +8181,10 @@ def build_openai_request_handler(
                     return
                 unassign_rt = bool(body.get("unassign_runtime", True))
                 reason = str(body.get("reason") or "owner_shutdown")
+                try:
+                    setattr(engine, "_shutdown_reason", reason)
+                except Exception:
+                    pass
                 engine.close()
                 _sync_ns()
                 resp_payload = {
@@ -8141,12 +8401,29 @@ active_served_model = None
 _ColabServingHandler = None
 
 
-def _cell4_fatal_unassign(reason: str) -> None:
+def _cell4_fatal_unassign(reason: str, *, error_code: Optional[str] = None) -> None:
     _evict_prior_cell4_runtime_state(globals())
     _c1_fail = globals().get("_colab_fail_and_unassign")
     if callable(_c1_fail):
-        _c1_fail("cell4", reason)
-    _invoke_colab_runtime_unassign(reason=reason, stage="cell4", emit_fatal=True)
+        _accepts_err_code = False
+        if error_code:
+            try:
+                _c1_params = inspect.signature(_c1_fail).parameters
+                _accepts_err_code = (
+                    "error_code" in _c1_params
+                    or len(_c1_params) >= 3
+                    or any(
+                        p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+                        for p in _c1_params.values()
+                    )
+                )
+            except Exception:
+                _accepts_err_code = False
+        if _accepts_err_code:
+            _c1_fail("cell4", reason, error_code=error_code)
+        else:
+            _c1_fail("cell4", reason)
+    _invoke_colab_runtime_unassign(reason=reason, stage="cell4", emit_fatal=True, error_code=error_code)
     raise RuntimeError(reason)
 
 
@@ -8266,7 +8543,10 @@ if 'LOCAL_MODEL_DIR' in globals():
                     max_model_len=_init_explicit_max_len,
                 )
                 if not _boot_res.get("ok"):
-                    _cell4_fatal_unassign(f"Initial stack boot failed: {_boot_res.get('diagnostic') or _boot_res}")
+                    _cell4_fatal_unassign(
+                        f"Initial stack boot failed: {_boot_res.get('diagnostic') or _boot_res}",
+                        error_code=str(_boot_res.get("code") or "").strip() or None,
+                    )
             else:
                 _boot_res = _engine.switch_model(
                     model_alias=_init_alias,
@@ -8281,7 +8561,10 @@ if 'LOCAL_MODEL_DIR' in globals():
                     mmproj_file=_init_mmproj_file,
                 )
                 if not _boot_res.get("ok"):
-                    _cell4_fatal_unassign(f"Initial dual-engine slot boot failed: {_boot_res.get('diagnostic') or _boot_res}")
+                    _cell4_fatal_unassign(
+                        f"Initial dual-engine slot boot failed: {_boot_res.get('diagnostic') or _boot_res}",
+                        error_code=str(_boot_res.get("code") or "").strip() or None,
+                    )
     except RuntimeError:
         raise
     except Exception as _boot_exc:
