@@ -1,0 +1,2 @@
+AUTO_BRIDGED_STAGE3 runId=20261228T030721-219-g5db
+wayfinder/20261228T030721-219-g5db/verification-blueprint.md
