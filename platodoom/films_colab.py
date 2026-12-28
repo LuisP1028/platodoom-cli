@@ -3827,6 +3827,30 @@ def run_selenium_colab_batch_worker(
         )
         if slot_fields:
             _update_batch_worker_state(qkind, run_id, **slot_fields)
+        try:
+            snap_dir = _resolve_platodoom_home() / "logs" / "batch_runs"
+            snap_dir.mkdir(parents=True, exist_ok=True)
+            snap_path = snap_dir / f"live_{qkind}.json"
+            cur_slot = get_batch_worker_status(qkind)
+            snap_payload = {
+                "run_id": run_id,
+                "queue_kind": qkind,
+                "worker_id": worker_id,
+                "notebook_name": nb_name,
+                "colab_url": last_colab_url or cur_slot.get("colab_url") or "",
+                "state": fields.get("state") or cur_slot.get("state") or "",
+                "cell_current": fields.get("cell_current", cur_slot.get("cell_current")),
+                "cell_total": fields.get("cell_total", cur_slot.get("cell_total")),
+                "kernel_state": fields.get("kernel_state", cur_slot.get("kernel_state")),
+                "message": fields.get("message", cur_slot.get("message")),
+                "output_tail": fields.get("output_tail", last_output_tail),
+                "updated_at": _utc_now_iso(),
+            }
+            tmp_snap = snap_dir / f".live_{qkind}.{os.getpid()}.tmp"
+            tmp_snap.write_text(json.dumps(snap_payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            os.replace(str(tmp_snap), str(snap_path))
+        except Exception:
+            pass
         if callable(state_callback):
             try:
                 state_callback({"run_id": run_id, "queue_kind": qkind, "worker_id": worker_id, **fields})
