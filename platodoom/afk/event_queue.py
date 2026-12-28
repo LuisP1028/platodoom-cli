@@ -299,6 +299,7 @@ class EventQueue:
         repos: Sequence[Mapping[str, Any]] = (),
         afk_state: Optional[Mapping[str, Any]] = None,
         target_repo_id: Optional[str] = None,
+        can_dispatch: Optional[Callable[[Mapping[str, Any]], bool]] = None,
     ) -> Optional[Dict[str, Any]]:
         if paused:
             return None
@@ -344,6 +345,15 @@ class EventQueue:
                                 keep.append(item)
                                 continue
 
+                if callable(can_dispatch):
+                    try:
+                        if not bool(can_dispatch(item)):
+                            keep.append(item)
+                            continue
+                    except Exception:
+                        keep.append(item)
+                        continue
+
                 chosen = item
 
             store["items"] = keep
@@ -374,6 +384,7 @@ class EventQueue:
                     repos=ctx.get("repos") or (),
                     afk_state=ctx.get("afk_state"),
                     target_repo_id=ctx.get("target_repo_id"),
+                    can_dispatch=ctx.get("can_dispatch"),
                 )
                 if nxt is not None:
                     return nxt

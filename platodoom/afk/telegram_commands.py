@@ -44,8 +44,15 @@ from platodoom.afk.suggestions import (
     load_suggestions_store,
     match_inbound_reply_to_suggestion,
 )
+from platodoom.afk.llm_runner import release_shared_colab_endpoint_managers
 from platodoom.afk.tools.redact import redact_text
-from platodoom.rsi.state import record_human_feedback_event
+from platodoom.rsi.config import resolve_rsi_paths
+from platodoom.rsi.state import (
+    clear_provider_cooldown,
+    get_all_provider_outages,
+    record_human_feedback_event,
+    reset_cold_boot_circuit_breaker,
+)
 
 _BOT_OPT = r"(?:@[a-z0-9_]+)?"
 _HELP_RE = re.compile(rf"^(?:/(?:help|start){_BOT_OPT}|help)\s*$", re.IGNORECASE)
@@ -355,6 +362,7 @@ def format_telegram_provider_reply(
     repos: Sequence[Mapping[str, Any]] = (),
     *,
     live_colab_summary: Optional[Mapping[str, Any]] = None,
+    provider_outages: Optional[Mapping[str, Any]] = None,
 ) -> str:
     eff = resolve_effective_provider_config(settings)
     lines = [
@@ -374,6 +382,26 @@ def format_telegram_provider_reply(
             )
     else:
         lines.append("Live Colab sessions: skipped (pure agy mode)")
+
+    if provider_outages:
+        lines.append("")
+        lines.append("Active provider outages:")
+        for pk, info in sorted(provider_outages.items()):
+            if not isinstance(info, Mapping):
+                continue
+            code = str(info.get("reason_code") or info.get("reason") or "OUTAGE")
+            waiting = list(info.get("waiting_repos") or ())
+            wait_str = f" | waiting: {', '.join(waiting)}" if waiting else ""
+            if info.get("circuit_breaker_tripped"):
+                lines.append(
+                    f"- {pk}: {code} — waiting for warm Colab session (circuit breaker open){wait_str}"
+                )
+            elif info.get("in_cooldown"):
+                wait_s = int(round(float(info.get("wait_sec") or 0.0)))
+                nxt = info.get("next_retry_at") or info.get("reset_at_iso") or "unknown"
+                lines.append(f"- {pk}: {code} — next probe {nxt} (~{wait_s}s){wait_str}")
+            else:
+                lines.append(f"- {pk}: {code}{wait_str}")
 
     overrides = [
         r for r in (repos or ()) if isinstance(r, Mapping) and (r.get("provider") or r.get("platodoom_model"))
@@ -906,6 +934,7 @@ def route_authorized_telegram_message(
 ) -> Dict[str, Any]:
     """Routes one authorized owner Telegram message: mutate SSOT -> refresh hooks -> advance offset."""
     paths = resolve_afk_paths(env=env)
+    eff_rsi = rsi_paths if rsi_paths is not None else resolve_rsi_paths(env=env)
     msg_id = message.get("message_id") if isinstance(message.get("message_id"), int) else None
     eff_queue = (
         runtime_hooks.event_queue
@@ -950,7 +979,19 @@ def route_authorized_telegram_message(
         return result
 
     if intent == "status":
-        status_text = question_helpers["format_status"](settings=settings, repos=repos, runtime_hooks=runtime_hooks)
+        try:
+            status_text = question_helpers["format_status"](
+                settings=settings,
+                repos=repos,
+                runtime_hooks=runtime_hooks,
+                rsi_paths=eff_rsi,
+            )
+        except TypeError:
+            status_text = question_helpers["format_status"](
+                settings=settings,
+                repos=repos,
+                runtime_hooks=runtime_hooks,
+            )
         reply_safe(status_text, msg_id)
         advance_offset(update_id + 1)
         return result
@@ -965,12 +1006,21 @@ def route_authorized_telegram_message(
 
     if intent == "resume":
         set_factory_paused_state(False, by="telegram", state_path=state_path or paths.afk_state_path)
+        cb_res = reset_cold_boot_circuit_breaker("platodoom-colab", clear_cooldown=True, paths=eff_rsi)
+        release_shared_colab_endpoint_managers()
         if runtime_hooks is not None and callable(runtime_hooks.on_pause_changed):
             runtime_hooks.on_pause_changed(False)
         if runtime_hooks is not None and callable(runtime_hooks.on_resume):
             runtime_hooks.on_resume()
         eff_queue.notify_wake()
-        reply_safe("PlatoDoom AFK Factory resumed.", msg_id)
+        result["circuit_breaker_reset"] = cb_res
+        extra_notes: List[str] = []
+        if cb_res.get("was_open"):
+            extra_notes.append("cleared platodoom-colab cold-boot circuit breaker")
+        elif cb_res.get("cleared_cooldown"):
+            extra_notes.append("cleared platodoom-colab outage cooldown")
+        suffix = f" ({', '.join(extra_notes)}; resuming queued work)." if extra_notes else "."
+        reply_safe(f"PlatoDoom AFK Factory resumed{suffix}", msg_id)
         advance_offset(update_id + 1)
         return result
 
@@ -1029,8 +1079,14 @@ def route_authorized_telegram_message(
 
         if action == "status":
             live_colab = collect_live_colab_status_summary(settings, repos, env=env)
+            outages = get_all_provider_outages(only_active=True, paths=eff_rsi)
             reply_safe(
-                format_telegram_provider_reply(settings, repos, live_colab_summary=live_colab),
+                format_telegram_provider_reply(
+                    settings,
+                    repos,
+                    live_colab_summary=live_colab,
+                    provider_outages=outages,
+                ),
                 msg_id,
             )
             advance_offset(update_id + 1)
@@ -1043,13 +1099,33 @@ def route_authorized_telegram_message(
                     settings_path=settings_path or paths.settings_path,
                     paths=paths,
                 )
+                cleared_note = ""
+                if parsed["mode"] in ("hybrid", "agy"):
+                    clr = clear_provider_cooldown(
+                        "platodoom-colab",
+                        clear_circuit_breaker=True,
+                        paths=eff_rsi,
+                    )
+                    release_shared_colab_endpoint_managers()
+                    if clr.get("cleared"):
+                        cleared_note = " Cleared platodoom-colab outage block and resuming queued work."
+                    else:
+                        cleared_note = " Resuming queued work."
                 _trigger_hooks_refresh(runtime_hooks, settings_changed=True)
+                if parsed["mode"] in ("hybrid", "agy"):
+                    eff_queue.notify_wake()
                 result["config_updated"] = True
                 result["provider_change"] = {"default": parsed["mode"]}
                 live_colab = collect_live_colab_status_summary(updated_s, repos, env=env)
+                outages = get_all_provider_outages(only_active=True, paths=eff_rsi)
                 reply_safe(
-                    f"Updated global provider to '{parsed['mode']}'.\n\n"
-                    + format_telegram_provider_reply(updated_s, repos, live_colab_summary=live_colab),
+                    f"Updated global provider to '{parsed['mode']}'.{cleared_note}\n\n"
+                    + format_telegram_provider_reply(
+                        updated_s,
+                        repos,
+                        live_colab_summary=live_colab,
+                        provider_outages=outages,
+                    ),
                     msg_id,
                 )
             elif action == "set_model":
@@ -1106,10 +1182,13 @@ def route_authorized_telegram_message(
                             paths=paths,
                         )
                         _trigger_hooks_refresh(runtime_hooks, repos_changed=True)
+                        if new_val in ("hybrid", "agy"):
+                            eff_queue.notify_wake()
                         result["config_updated"] = True
                         result["provider_change"] = {"repo_id": target["id"], "provider": new_val}
+                        wake_note = " Resuming queued work." if new_val in ("hybrid", "agy") else ""
                         reply_safe(
-                            f"Updated provider for '{target['id']}' to '{new_val or 'inherit global'}'.",
+                            f"Updated provider for '{target['id']}' to '{new_val or 'inherit global'}'.{wake_note}",
                             msg_id,
                         )
                     else:

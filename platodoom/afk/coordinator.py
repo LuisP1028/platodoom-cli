@@ -94,6 +94,9 @@ from platodoom.afk.process_groups import is_process_group_alive, send_signal_to_
 from platodoom.afk.provider_status import (
     collect_live_colab_status_summary,
     is_pure_agy_configuration,
+    is_repo_blocked_by_provider_outage,
+    list_waiting_repos_for_provider,
+    probe_warm_colab_recovery,
     resolve_effective_provider_config,
 )
 from platodoom.afk.quality_contract import ensure_repo_quality_contract
@@ -127,6 +130,8 @@ from platodoom.afk.suggestions import (
     publish_suggestion_card,
 )
 from platodoom.afk.telegram import (
+    format_provider_outage_alert,
+    format_provider_recovery_alert,
     resolve_telegram_credentials,
     send_telegram_message,
     verify_telegram_bot,
@@ -137,11 +142,23 @@ from platodoom.afk.triggers.index import scan_all_repos, select_next_work_candid
 from platodoom.afk.visual_evidence import detect_playwright_runtime, prune_retention_artifacts
 from platodoom.rsi.config import RsiPaths, resolve_rsi_paths
 from platodoom.rsi.fs_utils import ensure_dir_cached, generate_run_id, read_json_safe, write_atomic, write_atomic_json
+from platodoom.rsi.omp_runner import EndpointUnreachableError, TerminalColdBootError
 from platodoom.rsi.state import (
+    MAX_QUOTA_QUEUE_ATTEMPTS,
+    claim_provider_outage_telegram_alert,
+    clear_provider_cooldown,
+    get_all_provider_outages,
     get_unreviewed_failure_stats,
+    is_provider_in_cooldown,
     load_quota_queue,
     load_watermark,
     record_provider_cooldown,
+    record_turn_failure_event,
+)
+from scripts.provision_colab_serving import (
+    ColabColdBootError,
+    TERMINAL_COLD_BOOT_ERROR_CODES,
+    classify_colab_cold_boot_error,
 )
 
 _CONTROL_PLANE_PROMPT_NAMES = (
@@ -229,6 +246,155 @@ def _notify_telegram_optional(
         pass
 
 
+def try_recover_warm_colab_outage(
+    *,
+    settings: Mapping[str, Any],
+    repos: Sequence[Mapping[str, Any]] = (),
+    active_session: Any = None,
+    timeout_sec: float = 1.2,
+    paths: Optional[AfkPaths] = None,
+    rsi_paths: Optional[RsiPaths] = None,
+    env: Optional[Mapping[str, str]] = None,
+    notify_telegram: bool = True,
+) -> Dict[str, Any]:
+    """Single shared warm-reconnect recovery helper for both `coordinator.py` and `appliance.py`.
+
+    Passively probes live warm Colab (`<= 1.5 s`, `0` cold boots, `0` worktrees, `0` run dirs).
+    When reachable, evicts stale cached endpoint managers, clears cooldown & cold-boot circuit breaker,
+    resets `consecutive_failures = 0`, and emits strictly `1` concise recovery Telegram message.
+    """
+    eff_paths = paths or resolve_afk_paths(env=env)
+    eff_rsi = rsi_paths or resolve_rsi_paths(env=env)
+    cd = is_provider_in_cooldown("platodoom-colab", paths=eff_rsi)
+    if not (cd.get("outage_active") or cd.get("in_cooldown") or cd.get("circuit_breaker_tripped")):
+        return {"recovered": False, "probed": False, "cooldown": cd}
+
+    probe = probe_warm_colab_recovery(
+        settings,
+        repos,
+        active_session=active_session,
+        timeout_sec=timeout_sec,
+        env=env,
+    )
+    if not probe.get("available"):
+        return {"recovered": False, "probed": True, "probe": probe, "cooldown": cd}
+
+    release_shared_colab_endpoint_managers()
+    cleared = clear_provider_cooldown("platodoom-colab", clear_circuit_breaker=True, paths=eff_rsi)
+    recovery_notified = False
+    if notify_telegram and (cleared.get("was_outage_active") or cleared.get("was_telegram_notified")):
+        msg = format_provider_recovery_alert(
+            provider_key="platodoom-colab",
+            model_alias=probe.get("model_alias"),
+            gpu_tier=probe.get("gpu_tier"),
+            via="warm_reconnect",
+        )
+        _notify_telegram_optional(settings, msg, paths=eff_paths, env=env)
+        recovery_notified = True
+    return {
+        "recovered": True,
+        "probed": True,
+        "probe": probe,
+        "cleared": cleared,
+        "recovery_notified": recovery_notified,
+    }
+
+
+def _extract_provider_outage_metadata(exc: BaseException) -> Dict[str, Any]:
+    """Walks exception chain (`__cause__` / `__context__`) to classify outage & terminal cold-boot metadata."""
+    is_outage = False
+    is_terminal = False
+    error_code: Optional[str] = None
+    already_recorded = False
+    reset_at_iso: Optional[str] = None
+    is_agy_quota = False
+    text_parts: List[str] = []
+
+    visited: set[int] = set()
+    cur: Optional[BaseException] = exc
+    hops = 0
+    while cur is not None and id(cur) not in visited and hops < 8:
+        visited.add(id(cur))
+        hops += 1
+        msg = str(cur)
+        if msg:
+            text_parts.append(msg)
+
+        if isinstance(cur, TerminalColdBootError):
+            is_outage = True
+            is_terminal = True
+            error_code = cur.error_code
+            if cur.recorded_in_state:
+                already_recorded = True
+        elif isinstance(cur, ColabColdBootError):
+            is_outage = True
+            c_code = str(cur.error_code or "COLAB_PROVISIONING_ERROR").strip()
+            if cur.terminal_cold_boot or c_code.upper() in TERMINAL_COLD_BOOT_ERROR_CODES:
+                is_terminal = True
+                error_code = c_code
+            elif not error_code:
+                error_code = c_code
+        elif isinstance(cur, EndpointUnreachableError):
+            is_outage = True
+        elif isinstance(cur, PlatodoomRunnerError):
+            if cur.reset_at_iso and not reset_at_iso:
+                reset_at_iso = cur.reset_at_iso
+            if cur.is_colab_unavailable or cur.is_quota_exhausted or cur.is_vision_mismatch or cur.is_model_mismatch:
+                is_outage = True
+            if (
+                str(cur.code or "").upper() == "AGY_QUOTA_EXHAUSTED"
+                or (cur.is_quota_exhausted and not cur.is_colab_unavailable and "agy" in msg.lower())
+            ):
+                is_agy_quota = True
+            if not error_code and cur.code:
+                error_code = cur.code
+
+        nxt = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+        cur = nxt if isinstance(nxt, BaseException) else None
+
+    combined_text = " | ".join(text_parts)
+    if not is_terminal and not is_agy_quota:
+        cls = classify_colab_cold_boot_error(combined_text, explicit_error_code=error_code)
+        cls_code = str(cls.get("error_code") or "").strip()
+        if cls.get("terminal_cold_boot") or cls_code.upper() in TERMINAL_COLD_BOOT_ERROR_CODES:
+            is_terminal = True
+            is_outage = True
+            error_code = cls_code
+
+    return {
+        "is_provider_outage": is_outage,
+        "is_terminal_cold_boot": is_terminal,
+        "error_code": error_code or ("AGY_QUOTA_EXHAUSTED" if is_agy_quota else "COLAB_UNAVAILABLE"),
+        "already_recorded": already_recorded,
+        "reset_at_iso": reset_at_iso,
+        "is_agy_quota": is_agy_quota,
+    }
+
+
+def _format_provider_outage_status_lines(provider_outages: Mapping[str, Any]) -> List[str]:
+    lines: List[str] = []
+    for pk, info in sorted((provider_outages or {}).items()):
+        if not isinstance(info, Mapping):
+            continue
+        code = str(info.get("reason_code") or info.get("reason") or "OUTAGE")
+        fails = int(info.get("consecutive_failures") or 0)
+        waiting = list(info.get("waiting_repos") or ())
+        wait_part = f" | waiting={','.join(waiting)}" if waiting else ""
+        if info.get("circuit_breaker_tripped"):
+            lines.append(
+                f"  Outage [{pk}] : {code} (failures={fails}) — waiting for warm Colab session (circuit breaker open){wait_part}"
+            )
+        elif info.get("in_cooldown"):
+            wait_s = int(round(float(info.get("wait_sec") or 0.0)))
+            nxt = info.get("next_retry_at") or info.get("reset_at_iso") or "unknown"
+            lines.append(
+                f"  Outage [{pk}] : {code} (failures={fails}) — next probe {nxt} (~{wait_s}s){wait_part}"
+            )
+        else:
+            lines.append(f"  Outage [{pk}] : {code} (failures={fails}){wait_part}")
+    return lines
+
+
 def execute_turn_for_signal(
     *,
     signal: Mapping[str, Any],
@@ -255,6 +421,70 @@ def execute_turn_for_signal(
     repo_id = str(repo.get("id") or "repo")
     sig_id = str(signal.get("signal_id") or f"sig-{generate_run_id()}")
     source_type = str(signal.get("source_type") or "unknown")
+    eff_prov_start = resolve_effective_provider_config(settings, repo)
+
+    # Hard Zero-Churn Pre-run_dir Cooldown & Circuit-Breaker Gate (0 run dirs, 0 worktrees, 0 cold boots)
+    block = is_repo_blocked_by_provider_outage(settings, repo, rsi_paths=eff_rsi, env=env)
+    if block["blocked"] and block["provider"] == "platodoom-colab":
+        rec = try_recover_warm_colab_outage(
+            settings=settings,
+            repos=repos or (repo,),
+            active_session=active_session,
+            timeout_sec=1.2,
+            paths=eff_paths,
+            rsi_paths=eff_rsi,
+            env=env,
+            notify_telegram=True,
+        )
+        if rec.get("recovered"):
+            block = is_repo_blocked_by_provider_outage(settings, repo, rsi_paths=eff_rsi, env=env)
+
+    if block["blocked"]:
+        return {
+            "status": "queued",
+            "turn_id": None,
+            "repo_id": repo_id,
+            "signal_id": sig_id,
+            "source_type": source_type,
+            "run_dir": None,
+            "cooldown_active": True,
+            "circuit_open": bool(block.get("circuit_breaker_tripped")),
+            "provider": block.get("provider"),
+            "error_code": block.get("reason_code") or "COLAB_UNAVAILABLE",
+            "error": block.get("reason_detail")
+            or f"Provider '{block.get('provider')}' is in cooldown/circuit-open",
+            "next_retry_at": block.get("next_retry_at"),
+            "wait_sec": block.get("wait_sec", 0.0),
+            "stacked_result": None,
+            "satisfaction_summary": None,
+            "escalation": None,
+            "rsi_result": None,
+            "provider_attribution": [],
+            "agent_conversation_ids": [],
+            "log_paths": [],
+            "blackboard_log_paths": [],
+            "platodoom_session_dirs": [],
+            "preserved_branch": None,
+            "preserved_commit_sha": None,
+        }
+
+    pending_recovery_notice = False
+    if eff_prov_start["provider_mode"] == "platodoom-colab":
+        colab_cd_before = is_provider_in_cooldown("platodoom-colab", paths=eff_rsi)
+        if colab_cd_before.get("outage_active") or colab_cd_before.get("telegram_notified_at"):
+            rec = try_recover_warm_colab_outage(
+                settings=settings,
+                repos=repos or (repo,),
+                active_session=active_session,
+                timeout_sec=1.2,
+                paths=eff_paths,
+                rsi_paths=eff_rsi,
+                env=env,
+                notify_telegram=True,
+            )
+            if not rec.get("recovered"):
+                pending_recovery_notice = True
+
     turn_id = generate_run_id()
     run_dir = eff_paths.runs_dir / turn_id
     ensure_dir_cached(run_dir)
@@ -852,41 +1082,95 @@ def execute_turn_for_signal(
             env=env,
         )
         raise
-    except PlatodoomRunnerError as err:
+    except (PlatodoomRunnerError, TerminalColdBootError, ColabColdBootError, EndpointUnreachableError) as err:
         eff_prov = resolve_effective_provider_config(settings, repo)
-        if eff_prov["failover_policy"] == "queue" and (
-            err.is_colab_unavailable or err.is_quota_exhausted or err.is_vision_mismatch or err.is_model_mismatch
-        ):
-            skip_rsi = True
-            turn_result["status"] = "queued"
-            turn_result["error"] = str(err)
-            turn_result["error_code"] = err.code
-            _preserve_work_if_needed(reason=str(err), error_code=err.code)
-            record_provider_cooldown(
-                "platodoom-colab",
-                reset_at_iso=err.reset_at_iso,
-                cooldown_sec=300.0,
-                reason=err.code,
+        meta = _extract_provider_outage_metadata(err)
+        eff_code = meta["error_code"]
+        is_terminal = bool(meta["is_terminal_cold_boot"])
+        provider_key = "agy-gemini" if meta["is_agy_quota"] else "platodoom-colab"
+        is_queueable_outage = bool(meta["is_provider_outage"] or is_terminal)
+
+        if is_queueable_outage:
+            _preserve_work_if_needed(reason=str(err), error_code=eff_code)
+            if provider_key == "platodoom-colab":
+                release_shared_colab_endpoint_managers()
+            waiting_repos = list_waiting_repos_for_provider(
+                settings,
+                repos or (repo,),
+                provider_key,
+                include_repo_id=repo_id,
+            )
+            qq_doc = record_provider_cooldown(
+                provider_key,
+                reset_at_iso=meta["reset_at_iso"],
+                cooldown_sec=None,
+                reason=eff_code,
+                reason_code=eff_code,
+                reason_detail=str(err),
+                terminal_cold_boot=is_terminal,
+                waiting_repos=waiting_repos,
+                increment_failure=not meta["already_recorded"],
                 paths=eff_rsi,
             )
-            _notify_telegram_optional(
-                settings,
-                f"⏸ Queued `{repo_id}` turn `{turn_id}` ({err.code}): {err}"
-                + _format_preserved_work_suffix(
-                    turn_result["preserved_branch"], turn_result["preserved_commit_sha"]
-                ),
-                paths=eff_paths,
-                env=env,
-            )
-            return turn_result
+            cd_rec = (qq_doc.get("provider_cooldowns") or {}).get(provider_key) or {}
+            try:
+                record_turn_failure_event(
+                    {
+                        "event_id": f"tfe-{turn_id}",
+                        "turn_id": turn_id,
+                        "repo_id": repo_id,
+                        "signal_id": sig_id,
+                        "failure_category": "queued" if eff_prov["failover_policy"] == "queue" else "failed",
+                        "error_code": eff_code,
+                        "summary": str(err),
+                        "session_ids": [],
+                        "is_infra_outage": True,
+                        "has_transcripts": False,
+                        "outage_episode_id": cd_rec.get("first_failed_at"),
+                    },
+                    paths=eff_rsi,
+                )
+            except Exception:
+                pass
+
+            creds = resolve_telegram_credentials(settings, env=env, paths=eff_paths)
+            if creds.get("enabled") and creds.get("token") and creds.get("chat_id"):
+                claim = claim_provider_outage_telegram_alert(
+                    provider_key,
+                    waiting_repos=waiting_repos,
+                    paths=eff_rsi,
+                )
+                if claim.get("should_notify"):
+                    outage_rec = claim.get("outage") or cd_rec
+                    alert_text = format_provider_outage_alert(
+                        provider_key=provider_key,
+                        reason_code=eff_code,
+                        reason_detail=str(err),
+                        waiting_repos=outage_rec.get("waiting_repos") or waiting_repos,
+                        terminal_cold_boot=is_terminal or bool(cd_rec.get("circuit_breaker_tripped")),
+                        next_retry_at=cd_rec.get("next_retry_at"),
+                        preserved_branch=turn_result.get("preserved_branch"),
+                        preserved_commit_sha=turn_result.get("preserved_commit_sha"),
+                    )
+                    _notify_telegram_optional(settings, alert_text, paths=eff_paths, env=env)
+
+            if eff_prov["failover_policy"] == "queue":
+                skip_rsi = True
+                turn_result["status"] = "queued"
+                turn_result["error"] = str(err)
+                turn_result["error_code"] = eff_code
+                turn_result["circuit_open"] = bool(is_terminal or cd_rec.get("circuit_breaker_tripped"))
+                turn_result["next_retry_at"] = cd_rec.get("next_retry_at")
+                return turn_result
+
         turn_result["status"] = "failed"
         turn_result["error"] = str(err)
-        turn_result["error_code"] = err.code
-        _preserve_work_if_needed(reason=str(err), error_code=err.code)
-        if turn_result["preserved_branch"]:
+        turn_result["error_code"] = eff_code
+        _preserve_work_if_needed(reason=str(err), error_code=eff_code)
+        if not is_queueable_outage and turn_result["preserved_branch"]:
             _notify_telegram_optional(
                 settings,
-                f"✗ Failed `{repo_id}` turn `{turn_id}` ({err.code}): {err}"
+                f"✗ Failed `{repo_id}` turn `{turn_id}` ({eff_code}): {err}"
                 + _format_preserved_work_suffix(
                     turn_result["preserved_branch"], turn_result["preserved_commit_sha"]
                 ),
@@ -1005,6 +1289,35 @@ def execute_turn_for_signal(
                 if logger is not None and hasattr(logger, "warn"):
                     logger.warn(f"[coordinator] Post-turn RSI hook warning: {rsi_exc}")
 
+    if pending_recovery_notice and turn_result.get("status") in (
+        "shipped",
+        "completed",
+        "already_satisfied",
+        "proposed",
+        "skipped",
+        "escalated",
+    ):
+        try:
+            cleared = clear_provider_cooldown("platodoom-colab", clear_circuit_breaker=True, paths=eff_rsi)
+            if cleared.get("was_outage_active") or cleared.get("was_telegram_notified"):
+                model_hint = eff_prov_start.get("platodoom_model")
+                for attr in turn_result.get("provider_attribution") or ():
+                    if isinstance(attr, Mapping) and attr.get("provider") == "platodoom-colab" and attr.get("model_used"):
+                        model_hint = str(attr["model_used"])
+                        break
+                _notify_telegram_optional(
+                    settings,
+                    format_provider_recovery_alert(
+                        provider_key="platodoom-colab",
+                        model_alias=model_hint,
+                        via="guarded_retry",
+                    ),
+                    paths=eff_paths,
+                    env=env,
+                )
+        except Exception:
+            pass
+
     return turn_result
 
 
@@ -1055,9 +1368,13 @@ def run_afk_cycle(
                 repos_path=eff_paths.repos_path,
                 settings_path=eff_paths.settings_path,
                 queue_path=eff_paths.event_queue_path,
+                rsi_paths=eff_rsi,
                 env=env,
             )
-            if poll_res.get("config_updated"):
+            if poll_res.get("config_updated") or any(
+                isinstance(o, Mapping) and o.get("handled_as") in ("resume", "provider")
+                for o in (poll_res.get("outcomes") or ())
+            ):
                 settings, repos_doc = ensure_default_afk_configs(eff_paths)
                 repos = list(repos_doc.get("repos") or [])
                 if target_repo_id:
@@ -1069,9 +1386,44 @@ def run_afk_cycle(
     if state.get("factory_paused"):
         return {"status": "paused"}
 
-    # Check EventQueue first for high-priority Telegram / webhook signals
+    # Fast passive warm-reconnect check before dispatching queued or discovered work
+    try_recover_warm_colab_outage(
+        settings=settings,
+        repos=repos,
+        active_session=active_session,
+        timeout_sec=1.2,
+        paths=eff_paths,
+        rsi_paths=eff_rsi,
+        env=env,
+        notify_telegram=True,
+    )
+
+    repo_by_id = {str(r["id"]): r for r in repos if isinstance(r, Mapping) and r.get("id")}
+
+    def _can_dispatch_queue_item(item: Mapping[str, Any]) -> bool:
+        kind = str(item.get("kind") or "")
+        if kind in ("explicit_rsi", "rsi_review"):
+            return not is_repo_blocked_by_provider_outage(
+                settings, None, rsi_paths=eff_rsi, env=env
+            )["blocked"]
+        if kind in ("work_signal", "propose_chore"):
+            sig_obj = item.get("signal") if isinstance(item.get("signal"), Mapping) else {}
+            rid = item.get("repo_id") or sig_obj.get("repo_id")
+            repo_m = repo_by_id.get(str(rid)) if rid else None
+            return not is_repo_blocked_by_provider_outage(
+                settings, repo_m, rsi_paths=eff_rsi, env=env
+            )["blocked"]
+        return True
+
+    # Check EventQueue first for high-priority Telegram / webhook signals (non-destructive cooldown gate!)
     eq = EventQueue(queue_path=eff_paths.event_queue_path, state_path=eff_paths.afk_state_path)
-    queued_item = eq.pop_next()
+    queued_item = eq.pop_next(
+        paused=bool(state.get("factory_paused")),
+        repos=repos,
+        afk_state=state,
+        target_repo_id=target_repo_id,
+        can_dispatch=_can_dispatch_queue_item,
+    )
     if queued_item and queued_item.get("kind") in ("explicit_rsi", "rsi_review"):
         rsi_res = trigger_explicit_rsi_review(
             queued_item.get("payload") or {},
@@ -1089,7 +1441,7 @@ def run_afk_cycle(
         sig = queued_item["signal"]
         repo_match = next((r for r in repos if r.get("id") == sig.get("repo_id")), None)
         if repo_match is not None and repo_match.get("mode") != "paused":
-            return execute_turn_for_signal(
+            turn_res = execute_turn_for_signal(
                 signal=sig,
                 repo=repo_match,
                 repos=repos,
@@ -1105,14 +1457,32 @@ def run_afk_cycle(
                 env=env,
                 logger=logger,
             )
+            if isinstance(turn_res, Mapping) and turn_res.get("status") == "queued":
+                eq.requeue_front(queued_item)
+            return turn_res
 
-    quota = check_agy_quota_reserve(settings, cancel_event=cancel_event, paths=eff_paths, rsi_paths=eff_rsi, env=env)
-    if quota["reserve_reached"]:
-        return {"status": "quota_paused", "quota": quota}
+    non_paused_repos = [r for r in repos if isinstance(r, Mapping) and r.get("mode") != "paused"]
+    eligible_repos = [
+        r
+        for r in non_paused_repos
+        if not is_repo_blocked_by_provider_outage(settings, r, rsi_paths=eff_rsi, env=env)["blocked"]
+    ]
+    if non_paused_repos and not eligible_repos:
+        return {
+            "status": "quota_paused",
+            "cooldown_active": True,
+            "provider_outages": get_all_provider_outages(only_active=True, paths=eff_rsi),
+        }
 
-    # Step 2-3: Zero-LLM trigger scan + feedback correlation + fair selection
+    # Global quota check ONLY when no per-repo eligible override can run independently
+    if not eligible_repos:
+        quota = check_agy_quota_reserve(settings, cancel_event=cancel_event, paths=eff_paths, rsi_paths=eff_rsi, env=env)
+        if quota["reserve_reached"]:
+            return {"status": "quota_paused", "quota": quota}
+
+    # Step 2-3: Zero-LLM trigger scan (strictly unblocked repos) + feedback correlation + fair selection
     scan = scan_all_repos(
-        repos,
+        eligible_repos,
         settings,
         state,
         logger=logger,
@@ -1122,8 +1492,8 @@ def run_afk_cycle(
         gh_bin=eff_paths.gh_bin,
     )
     hf_events = correlate_human_feedback_events(scan.get("human_feedback_events") or (), state)
-    pick = select_next_work_candidate(scan.get("signals") or (), repos, state)
-    chosen_sig = pick.get("signal")
+    pick = select_next_work_candidate(scan.get("signals") or (), eligible_repos, state)
+    chosen_sig = pick.get("candidate") or pick.get("signal")
     if not chosen_sig:
         if hf_events:
             run_post_turn_rsi_hook(
@@ -1439,6 +1809,16 @@ def collect_afk_status_snapshot(
     wm = load_watermark(paths=eff_rsi)["raw"]
     rsi_stats = get_unreviewed_failure_stats(paths=eff_rsi)
     qq = load_quota_queue(paths=eff_rsi)
+    qq_items = list(qq.get("pending_items") or ())
+    active_qq_count = sum(
+        1
+        for it in qq_items
+        if isinstance(it, Mapping)
+        and str(it.get("status") or "").lower() != "expired"
+        and int(it.get("attempts") or 0) < int(it.get("max_attempts") or MAX_QUOTA_QUEUE_ATTEMPTS)
+    )
+    expired_qq_count = len(qq_items) - active_qq_count
+    provider_outages = get_all_provider_outages(only_active=True, paths=eff_rsi)
     agy_cache = read_persisted_agy_usage_cache(paths=eff_paths)
 
     tracked_pids = [
@@ -1458,6 +1838,7 @@ def collect_afk_status_snapshot(
         "paused": bool(state.get("factory_paused")),
         "active_turn": state.get("active_turn"),
         "provider": eff_prov,
+        "provider_outages": provider_outages,
         "live_colab": live_colab,
         "agy_usage_cache": agy_cache,
         "auth": auth_sum,
@@ -1481,8 +1862,10 @@ def collect_afk_status_snapshot(
             "scored_count": len(wm.get("scored_ids") or ()),
             "unreviewed_failed_sessions": rsi_stats["distinct_failed_sessions"],
             "unreviewed_turn_failures": rsi_stats["unreviewed_turn_failure_count"],
+            "unreviewed_infra_outages": rsi_stats["unreviewed_infra_outage_count"],
             "unreviewed_human_feedback": rsi_stats["unreviewed_human_feedback_count"],
-            "quota_queue_pending": len(qq.get("pending_items") or ()),
+            "quota_queue_pending": active_qq_count,
+            "quota_queue_expired": expired_qq_count,
         },
         "elapsed_ms": int((time.monotonic() - t0) * 1000),
     }
@@ -1726,6 +2109,7 @@ def handle_afk_status_cli(
             f"  Daemon       : pid={snap['daemon'].get('pid') or 'none'} | rss={snap['daemon'].get('rss_mib', 0.0)} MiB",
             f"  Provider     : {eff['provider_mode']} (model={eff['platodoom_model']}, failover={eff['failover_policy']})",
             f"  Colab Warm   : {lc['active_session_count'] if lc is not None else 'skipped (pure agy)'}",
+            *_format_provider_outage_status_lines(snap.get("provider_outages") or {}),
             f"  Telegram     : {'configured' if auth['telegram_configured'] else 'not configured'} ({auth['telegram_token_preview'] or 'unset'})",
             f"  Webhook      : {'configured' if auth['webhook_tunnel_configured'] else 'local-only / skipped'}",
             f"  Enrolled     : {len(snap['repos'])} repo(s) | Queue: {snap['queue']['depth']} | Q-NNN: {snap['open_questions_count']} | S-NNN: {snap['open_suggestions_count']}",

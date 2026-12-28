@@ -16,10 +16,21 @@ from curation.api_client import (
 from platodoom.catalog import resolve_model_profile
 from platodoom.leases import acquire_lease as acquire_endpoint_lease
 from platodoom.leases import release_lease as release_endpoint_lease
-from platodoom.rsi.config import DEFAULT_MODEL_ALIAS, SCORER_BUDGET_DEFAULTS
+from platodoom.rsi.config import DEFAULT_MODEL_ALIAS, SCORER_BUDGET_DEFAULTS, resolve_rsi_paths
 from platodoom.rsi.fs_utils import ensure_dir_cached
+from platodoom.rsi.state import (
+    clear_provider_cooldown,
+    is_cold_boot_circuit_open,
+    is_provider_in_cooldown,
+    record_provider_cooldown,
+)
 from scripts.omp_qwen_adapter import run_omp_turn
-from scripts.provision_colab_serving import discover_warm_colab_endpoints
+from scripts.provision_colab_serving import (
+    ColabColdBootError,
+    TERMINAL_COLD_BOOT_ERROR_CODES,
+    classify_colab_cold_boot_error,
+    discover_warm_colab_endpoints,
+)
 
 _ORIG_RUN_OMP_TURN = run_omp_turn
 
@@ -135,6 +146,29 @@ def extract_first_json_object(text: str) -> Optional[Dict[str, Any]]:
 
 class EndpointUnreachableError(RuntimeError):
     """Raised when the Colab Qwen4 endpoint or tunnel is unreachable or drops mid-run."""
+
+
+class TerminalColdBootError(EndpointUnreachableError):
+    """Raised when Colab cold-boot fails with a terminal fault (session quota, vLLM mismatch, or expired auth) or when the circuit breaker is open."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: str = "COLAB_SESSION_LIMIT",
+        category: str = "session_quota",
+        reason: Optional[str] = None,
+        circuit_already_open: bool = False,
+        recorded_in_state: bool = False,
+    ) -> None:
+        super().__init__(str(message))
+        self.error_code = str(error_code or "COLAB_SESSION_LIMIT").strip()
+        self.code = self.error_code
+        self.terminal_cold_boot = True
+        self.category = str(category or "session_quota").strip()
+        self.reason = str(reason if reason is not None else message)
+        self.circuit_already_open = bool(circuit_already_open)
+        self.recorded_in_state = bool(recorded_in_state)
 
 
 class ColabModelMismatchError(EndpointUnreachableError):
@@ -371,6 +405,48 @@ class ColabEndpointManager:
         with self._lock:
             return self._endpoint
 
+    def _clear_stale_unnotified_outage(self) -> None:
+        """Clears stale cooldown/circuit-breaker on standalone warm attach without swallowing an unannounced Telegram recovery."""
+        try:
+            rsi_paths = resolve_rsi_paths(env=self.env)
+            cd = is_provider_in_cooldown("platodoom-colab", paths=rsi_paths)
+            if (cd.get("outage_active") or cd.get("in_cooldown") or cd.get("circuit_breaker_tripped")) and not cd.get(
+                "telegram_notified_at"
+            ):
+                clear_provider_cooldown("platodoom-colab", clear_circuit_breaker=True, paths=rsi_paths)
+        except Exception:
+            pass
+
+    def invalidate(self) -> None:
+        """Releases own borrower lease (never interactive GPU) and evicts cached endpoint/session references."""
+        with self._lock:
+            ctx = self._endpoint
+            session = self._session
+            self._endpoint = None
+            self._session = None
+            if ctx is not None and ctx.borrowed_external_session:
+                if ctx.borrower_lease_slug:
+                    try:
+                        release_endpoint_lease(
+                            ctx.endpoint_url,
+                            session_slug=ctx.borrower_lease_slug,
+                            env=self.env,
+                        )
+                    except Exception as exc:
+                        if self.logger is not None:
+                            self.logger.warn(f"[colab] RSI borrower invalidate release_lease() warning: {exc}")
+                ctx.lease_acquired = False
+                return
+            eff_sess = ctx.session if ctx is not None else session
+            if eff_sess is not None:
+                try:
+                    eff_sess.release_lease()
+                except Exception as exc:
+                    if self.logger is not None:
+                        self.logger.warn(f"[colab] invalidate release_lease() returned warning: {exc}")
+            if ctx is not None:
+                ctx.lease_acquired = False
+
     def _resolve_context_window(
         self,
         *,
@@ -497,6 +573,7 @@ class ColabEndpointManager:
             borrower_lease_slug=borrower_slug,
         )
         self._endpoint = ctx
+        self._clear_stale_unnotified_outage()
         if self.logger is not None:
             self.logger.info(
                 f"[colab] Borrowed active Colab endpoint (non-destructive): url={ctx.endpoint_url}, "
@@ -689,12 +766,82 @@ class ColabEndpointManager:
                 else:
                     if cancel_event is not None and cancel_event.is_set():
                         raise EndpointUnreachableError("Run cancelled before booting Colab GPU.")
+                    rsi_paths = resolve_rsi_paths(env=self.env)
+                    cb_state = is_cold_boot_circuit_open("platodoom-colab", paths=rsi_paths)
+                    if cb_state.get("open"):
+                        cb_code = str(cb_state.get("reason_code") or "COLAB_SESSION_LIMIT")
+                        cb_reason = str(
+                            cb_state.get("reason")
+                            or "Waiting for warm Colab session or /resume (cold-boot circuit breaker open)"
+                        )
+                        raise TerminalColdBootError(
+                            f"Colab cold-boot circuit breaker is open ({cb_code}): {cb_reason}",
+                            error_code=cb_code,
+                            category="circuit_open",
+                            reason=cb_reason,
+                            circuit_already_open=True,
+                            recorded_in_state=True,
+                        )
                     if self.logger is not None:
                         self.logger.info(
                             f"[colab] No compatible warm GPU found; provisioning 1 "
                             f"Colab VM for '{provision_model}' (gpu={self.gpu_tier or 'auto'}, vision={'on' if self.enable_vision else 'off'})..."
                         )
-                    session.ensure_endpoint(auto_provision=True, headless_launch=True)
+                    try:
+                        session.ensure_endpoint(auto_provision=True, headless_launch=True)
+                    except EndpointUnreachableError:
+                        raise
+                    except ColabColdBootError as cb_exc:
+                        err_code = str(cb_exc.error_code or "COLAB_PROVISIONING_ERROR").strip()
+                        detail = str(cb_exc.reason or cb_exc)
+                        is_term = bool(cb_exc.terminal_cold_boot) or (
+                            err_code.upper() in TERMINAL_COLD_BOOT_ERROR_CODES
+                        )
+                        if is_term:
+                            record_provider_cooldown(
+                                "platodoom-colab",
+                                reason=err_code,
+                                reason_code=err_code,
+                                reason_detail=detail,
+                                terminal_cold_boot=True,
+                                paths=rsi_paths,
+                            )
+                            raise TerminalColdBootError(
+                                detail,
+                                error_code=err_code,
+                                category=cb_exc.category or "terminal",
+                                reason=detail,
+                                circuit_already_open=False,
+                                recorded_in_state=True,
+                            ) from cb_exc
+                        raise EndpointUnreachableError(detail) from cb_exc
+                    except Exception as boot_exc:
+                        cls = classify_colab_cold_boot_error(
+                            str(boot_exc),
+                            explicit_error_code=getattr(boot_exc, "error_code", None),
+                        )
+                        err_code = str(cls.get("error_code") or "COLAB_PROVISIONING_ERROR").strip()
+                        is_term = bool(cls.get("terminal_cold_boot")) or (
+                            err_code.upper() in TERMINAL_COLD_BOOT_ERROR_CODES
+                        )
+                        if is_term:
+                            record_provider_cooldown(
+                                "platodoom-colab",
+                                reason=err_code,
+                                reason_code=err_code,
+                                reason_detail=str(boot_exc),
+                                terminal_cold_boot=True,
+                                paths=rsi_paths,
+                            )
+                            raise TerminalColdBootError(
+                                str(boot_exc),
+                                error_code=err_code,
+                                category=str(cls.get("category") or "terminal"),
+                                reason=str(boot_exc),
+                                circuit_already_open=False,
+                                recorded_in_state=True,
+                            ) from boot_exc
+                        raise EndpointUnreachableError(str(boot_exc)) from boot_exc
 
             endpoint_url = normalize_colab_endpoint_url(str(getattr(session, "endpoint_url", None) or ""))
             if not endpoint_url:
@@ -774,6 +921,7 @@ class ColabEndpointManager:
                 borrower_lease_slug=None,
             )
             self._endpoint = ctx
+            self._clear_stale_unnotified_outage()
             if self.logger is not None:
                 self.logger.info(
                     f"[colab] Endpoint ready: url={ctx.endpoint_url}, model={ctx.model_id}, "

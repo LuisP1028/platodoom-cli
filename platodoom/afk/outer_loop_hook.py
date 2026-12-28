@@ -33,15 +33,19 @@ from platodoom.rsi.fs_utils import generate_run_id, read_json_safe, write_atomic
 from platodoom.rsi.improve import run_improve_stage
 from platodoom.rsi.score import run_score_stage
 from platodoom.rsi.state import (
+    MAX_QUOTA_QUEUE_ATTEMPTS,
+    classify_turn_failure_infra,
     dequeue_quota_work,
     enqueue_quota_work,
     get_due_quota_work,
     get_unreviewed_failure_stats,
     is_provider_in_cooldown,
     load_last_improve_run,
+    load_quota_queue,
     record_human_feedback_event_result,
     record_improve_run,
     record_provider_cooldown,
+    record_quota_work_attempt_failure,
     record_turn_failure_event,
 )
 
@@ -105,28 +109,37 @@ def check_agy_quota_reserve(
     # In `platodoom-colab` mode: NEVER probe `agy usage --json` (0 AGY calls)
     if eff_prov["provider_mode"] == "platodoom-colab":
         cd = is_provider_in_cooldown("platodoom-colab", paths=eff_rsi)
+        blocked = bool(cd["in_cooldown"] or cd["circuit_breaker_tripped"])
         return {
-            "exhausted": bool(cd["in_cooldown"]),
-            "reserve_reached": bool(cd["in_cooldown"]),
-            "remaining_percent": 0.0 if cd["in_cooldown"] else 100.0,
+            "exhausted": blocked,
+            "reserve_reached": blocked,
+            "provider": "platodoom-colab",
+            "remaining_percent": 0.0 if blocked else 100.0,
             "reserve_percent": reserve_pct,
             "reset_at_iso": cd.get("reset_at_iso"),
+            "next_retry_at": cd.get("next_retry_at"),
             "wait_sec": cd.get("wait_sec", 0.0),
-            "reason": cd.get("reason") if cd["in_cooldown"] else None,
+            "reason": cd.get("reason") if blocked else None,
+            "reason_code": cd.get("reason_code") if blocked else None,
+            "circuit_open": bool(cd.get("circuit_breaker_tripped")),
             "agy_skipped": True,
         }
 
     # Check local AGY cooldown first
     agy_cd = is_provider_in_cooldown("agy-gemini", paths=eff_rsi)
-    if agy_cd["in_cooldown"]:
+    if agy_cd["blocked"]:
         return {
             "exhausted": True,
             "reserve_reached": True,
+            "provider": "agy-gemini",
             "remaining_percent": 0.0,
             "reserve_percent": reserve_pct,
             "reset_at_iso": agy_cd.get("reset_at_iso"),
+            "next_retry_at": agy_cd.get("next_retry_at"),
             "wait_sec": agy_cd.get("wait_sec", 0.0),
             "reason": agy_cd.get("reason") or "agy_cooldown",
+            "reason_code": agy_cd.get("reason_code") or "AGY_QUOTA_EXHAUSTED",
+            "circuit_open": bool(agy_cd.get("circuit_breaker_tripped")),
             "agy_skipped": False,
         }
 
@@ -159,11 +172,15 @@ def check_agy_quota_reserve(
         return {
             "exhausted": False,
             "reserve_reached": False,
+            "provider": "agy-gemini",
             "remaining_percent": 100.0,
             "reserve_percent": reserve_pct,
             "reset_at_iso": None,
+            "next_retry_at": None,
             "wait_sec": 0.0,
             "reason": None,
+            "reason_code": None,
+            "circuit_open": False,
             "agy_skipped": False,
         }
 
@@ -175,11 +192,15 @@ def check_agy_quota_reserve(
     return {
         "exhausted": exhausted,
         "reserve_reached": reserve_hit,
+        "provider": "agy-gemini",
         "remaining_percent": rem_pct,
         "reserve_percent": reserve_pct,
         "reset_at_iso": bucket.get("reset_at_iso"),
+        "next_retry_at": bucket.get("reset_at_iso"),
         "wait_sec": 0.0,
         "reason": f"agy remaining {rem_pct:.1f}% <= reserve {reserve_pct:.1f}%" if reserve_hit else None,
+        "reason_code": "AGY_QUOTA_EXHAUSTED" if reserve_hit else None,
+        "circuit_open": False,
         "agy_skipped": False,
     }
 
@@ -226,6 +247,7 @@ def evaluate_and_maybe_run_improve(
     afk_paths: Optional[AfkPaths] = None,
     env: Optional[Mapping[str, str]] = None,
     repo: Optional[Mapping[str, Any]] = None,
+    enqueue_on_pause: bool = True,
 ) -> Dict[str, Any]:
     """Evaluates ALL 4 signal-only self-improvement conditions (0 runs on clean passes; 0 dead config keys)."""
     del quiet
@@ -281,15 +303,19 @@ def evaluate_and_maybe_run_improve(
         settings, repo=repo, cancel_event=cancel_event, paths=eff_afk, rsi_paths=eff_rsi, env=env
     )
     if quota["reserve_reached"]:
-        enqueue_quota_work(
-            {
-                "kind": "improve",
-                "run_id": trigger_run_id or generate_run_id(),
-                "reasons": reasons,
-                "not_before_iso": quota.get("reset_at_iso"),
-            },
-            paths=eff_rsi,
-        )
+        if enqueue_on_pause:
+            enqueue_quota_work(
+                {
+                    "kind": "improve",
+                    "provider": quota.get("provider") or "platodoom-colab",
+                    "run_id": trigger_run_id or generate_run_id(),
+                    "reasons": reasons,
+                    "status": "deferred_waiting_for_provider",
+                    "not_before_iso": quota.get("next_retry_at") or quota.get("reset_at_iso"),
+                },
+                increment_attempt=False,
+                paths=eff_rsi,
+            )
         return {
             "triggered": False,
             "reasons": reasons,
@@ -297,6 +323,7 @@ def evaluate_and_maybe_run_improve(
             "improve_run_id": None,
             "improve_result": None,
             "quota_paused": quota,
+            "endpoint_paused": None,
         }
 
     fleet_info = _resolve_rsi_fleet_and_model(settings, repo)
@@ -344,15 +371,34 @@ def evaluate_and_maybe_run_improve(
     )
 
     if imp_res.get("quota_paused") or imp_res.get("endpoint_paused"):
-        enqueue_quota_work(
-            {
-                "kind": "improve",
-                "run_id": imp_run_id,
-                "reasons": reasons,
-                "not_before_iso": (imp_res.get("quota_paused") or {}).get("reset_at"),
-            },
-            paths=eff_rsi,
-        )
+        ep_p = imp_res.get("endpoint_paused")
+        q_p = imp_res.get("quota_paused")
+        prov_key = "platodoom-colab" if ep_p else str((q_p or {}).get("bucket") or "agy-gemini")
+        if ep_p and not ep_p.get("cooldown_recorded"):
+            eff_code = str(ep_p.get("error_code") or "COLAB_UNAVAILABLE")
+            record_provider_cooldown(
+                "platodoom-colab",
+                reason=eff_code,
+                reason_code=eff_code,
+                reason_detail=str(ep_p.get("error") or ""),
+                terminal_cold_boot=bool(ep_p.get("terminal_cold_boot")),
+                paths=eff_rsi,
+            )
+        cd_now = is_provider_in_cooldown(prov_key, paths=eff_rsi)
+        if enqueue_on_pause:
+            enqueue_quota_work(
+                {
+                    "kind": "improve",
+                    "provider": prov_key,
+                    "run_id": imp_run_id,
+                    "reasons": reasons,
+                    "status": "deferred_waiting_for_provider",
+                    "not_before_iso": (q_p or {}).get("reset_at") or cd_now.get("next_retry_at"),
+                    "last_error": str((ep_p or {}).get("error") or (q_p or {}).get("reset_text") or "provider_paused"),
+                },
+                increment_attempt=True,
+                paths=eff_rsi,
+            )
     else:
         record_improve_run(
             {
@@ -372,6 +418,7 @@ def evaluate_and_maybe_run_improve(
         "improve_run_id": imp_run_id,
         "improve_result": imp_res,
         "quota_paused": imp_res.get("quota_paused"),
+        "endpoint_paused": imp_res.get("endpoint_paused"),
     }
 
 
@@ -413,16 +460,31 @@ def _classify_turn_failure_event(turn_result: Mapping[str, Any], repo: Mapping[s
     is_fail = status in ("failed", "blocked", "escalated", "stage_a_failed", "stage_b_failed", "judge_blocked") or sat_status in ("BLOCK", "INSUFFICIENT_EVIDENCE")
     if not is_fail:
         return None
-    return {
+    merged_sids: List[str] = []
+    seen_sids: set[str] = set()
+    for raw_sid in [*list(turn_result.get("session_ids") or ()), *list(turn_result.get("agent_conversation_ids") or ())]:
+        if isinstance(raw_sid, str) and raw_sid.strip() and raw_sid.strip() not in seen_sids:
+            seen_sids.add(raw_sid.strip())
+            merged_sids.append(raw_sid.strip())
+    rec: Dict[str, Any] = {
         "event_id": f"tfe-{turn_result.get('turn_id', 'turn')}",
         "turn_id": turn_result.get("turn_id"),
         "repo_id": repo.get("id"),
         "signal_id": turn_result.get("signal_id"),
         "failure_category": status or sat_status or "turn_failed",
+        "error_code": turn_result.get("error_code"),
         "summary": str(turn_result.get("error") or turn_result.get("escalation_note") or sat.get("summary") or f"AFK turn ended with status={status}"),
-        "session_ids": list(turn_result.get("session_ids") or ()),
+        "session_ids": merged_sids,
         "judge_verdict_path": sat.get("verdict_path"),
     }
+    cls = classify_turn_failure_infra(rec)
+    rec["is_infra_outage"] = cls["is_infra_outage"]
+    rec["has_transcripts"] = cls["has_transcripts"]
+    if cls["error_code"] and not rec.get("error_code"):
+        rec["error_code"] = cls["error_code"]
+    if cls["outage_fingerprint"]:
+        rec["outage_fingerprint"] = cls["outage_fingerprint"]
+    return rec
 
 
 def run_post_turn_rsi_hook(
@@ -507,11 +569,14 @@ def run_post_turn_rsi_hook(
                 enqueue_quota_work(
                     {
                         "kind": "score",
+                        "provider": quota.get("provider") or "platodoom-colab",
                         "run_id": rsi_run_id,
                         "turn_id": turn_id,
                         "manifest_path": str(eff_rsi.runs_dir / rsi_run_id / "manifest.json"),
-                        "not_before_iso": quota.get("reset_at_iso"),
+                        "status": "deferred_waiting_for_provider",
+                        "not_before_iso": quota.get("next_retry_at") or quota.get("reset_at_iso"),
                     },
+                    increment_attempt=False,
                     paths=eff_rsi,
                 )
             else:
@@ -571,14 +636,22 @@ def run_post_turn_rsi_hook(
                     overflow_skipped_count = len(overflow_sids)
                     if score_res.get("quota_paused") or score_res.get("endpoint_paused"):
                         quota_paused = score_res.get("quota_paused") or score_res.get("endpoint_paused")
+                        ep_p = score_res.get("endpoint_paused")
+                        q_p = score_res.get("quota_paused")
+                        prov_key = "platodoom-colab" if ep_p else "agy-gemini"
+                        cd_now = is_provider_in_cooldown(prov_key, paths=eff_rsi)
                         enqueue_quota_work(
                             {
                                 "kind": "score",
+                                "provider": prov_key,
                                 "run_id": rsi_run_id,
                                 "turn_id": turn_id,
                                 "manifest_path": str(eff_rsi.runs_dir / rsi_run_id / "manifest.json"),
-                                "not_before_iso": (score_res.get("quota_paused") or {}).get("reset_at"),
+                                "status": "deferred_waiting_for_provider",
+                                "not_before_iso": (q_p or {}).get("reset_at") or cd_now.get("next_retry_at"),
+                                "last_error": str((ep_p or {}).get("error") or "provider_paused"),
                             },
+                            increment_attempt=True,
                             paths=eff_rsi,
                         )
                 except Exception as exc:
@@ -622,15 +695,32 @@ def drain_due_quota_queue(
     afk_paths: Optional[AfkPaths] = None,
     env: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
-    """Resumes due deferred scoring/improve work in `quota-queue.json` once provider cooldown expires."""
+    """Resumes due deferred scoring/improve work in `quota-queue.json` once provider cooldown expires.
+
+    Guarantees `0` subprocess spawns and `0` attempt increments for items whose provider is in active
+    cooldown or circuit-broken, and bounds real post-cooldown retries at `<= MAX_QUOTA_QUEUE_ATTEMPTS` (5).
+    """
     eff_rsi = rsi_paths or resolve_rsi_paths(env=env)
     eff_afk = afk_paths or resolve_afk_paths(env=env)
+    eff_prov_cfg = resolve_effective_provider_config(settings)
+    default_provider = (
+        "platodoom-colab" if eff_prov_cfg["provider_mode"] == "platodoom-colab" else "agy-gemini"
+    )
+
     due = get_due_quota_work(paths=eff_rsi)
     drained_scoring = 0
     drained_improve = 0
+    skipped_cooldown_count = 0
     completed_ids: List[str] = []
 
     for item in due:
+        item_id = str(item.get("id") or "")
+        item_prov = str(item.get("provider") or default_provider).strip() or default_provider
+        cd_chk = is_provider_in_cooldown(item_prov, paths=eff_rsi)
+        if cd_chk["blocked"]:
+            skipped_cooldown_count += 1
+            continue
+
         kind = str(item.get("kind") or "")
         if kind == "improve":
             res = evaluate_and_maybe_run_improve(
@@ -642,15 +732,36 @@ def drain_due_quota_queue(
                 rsi_paths=eff_rsi,
                 afk_paths=eff_afk,
                 env=env,
+                enqueue_on_pause=False,
             )
-            if not res.get("quota_paused"):
+            if res.get("triggered") and (res.get("quota_paused") or res.get("endpoint_paused")):
+                ep_p = res.get("endpoint_paused")
+                q_p = res.get("quota_paused")
+                cd_after = is_provider_in_cooldown(item_prov, paths=eff_rsi)
+                record_quota_work_attempt_failure(
+                    item_id,
+                    reason=str((ep_p or {}).get("error") or (q_p or {}).get("reason") or "improve_paused"),
+                    not_before_iso=(q_p or {}).get("reset_at") or cd_after.get("next_retry_at"),
+                    max_attempts=MAX_QUOTA_QUEUE_ATTEMPTS,
+                    paths=eff_rsi,
+                )
+            elif (not res.get("triggered")) and res.get("quota_paused"):
+                # Pre-execution cooldown / quota reserve hit — leave untouched with 0 attempt increment
+                skipped_cooldown_count += 1
+            else:
                 drained_improve += 1
-                completed_ids.append(str(item["id"]))
+                completed_ids.append(item_id)
         elif kind == "score":
             mf_path = item.get("manifest_path")
             mf = read_json_safe(mf_path) if mf_path else None
             if not isinstance(mf, dict):
-                completed_ids.append(str(item["id"]))
+                completed_ids.append(item_id)
+                continue
+            quota = check_agy_quota_reserve(
+                settings, cancel_event=cancel_event, paths=eff_afk, rsi_paths=eff_rsi, env=env
+            )
+            if quota["reserve_reached"]:
+                skipped_cooldown_count += 1
                 continue
             fleet_info = _resolve_rsi_fleet_and_model(settings)
             ep_mgr = (
@@ -686,17 +797,44 @@ def drain_due_quota_queue(
                 paths=eff_rsi,
                 env=env,
             )
-            if not sres.get("quota_paused") and not sres.get("endpoint_paused"):
+            if sres.get("quota_paused") or sres.get("endpoint_paused"):
+                ep_p = sres.get("endpoint_paused")
+                q_p = sres.get("quota_paused")
+                cd_after = is_provider_in_cooldown(item_prov, paths=eff_rsi)
+                record_quota_work_attempt_failure(
+                    item_id,
+                    reason=str((ep_p or {}).get("error") or "score_paused"),
+                    not_before_iso=(q_p or {}).get("reset_at") or cd_after.get("next_retry_at"),
+                    max_attempts=MAX_QUOTA_QUEUE_ATTEMPTS,
+                    paths=eff_rsi,
+                )
+            else:
                 drained_scoring += 1
-                completed_ids.append(str(item["id"]))
+                completed_ids.append(item_id)
 
     if completed_ids:
         dequeue_quota_work(completed_ids, paths=eff_rsi)
 
-    rem = get_due_quota_work(paths=eff_rsi)
+    qq_after = load_quota_queue(paths=eff_rsi)
+    all_pending = list(qq_after.get("pending_items") or ())
+    active_items = [
+        it
+        for it in all_pending
+        if str(it.get("status") or "").lower() != "expired"
+        and int(it.get("attempts") or 0) < int(it.get("max_attempts") or MAX_QUOTA_QUEUE_ATTEMPTS)
+    ]
+    expired_count = len(all_pending) - len(active_items)
+    # Also count items skipped earlier by get_due_quota_work due to provider cooldown
+    for it in active_items:
+        it_prov = str(it.get("provider") or default_provider).strip() or default_provider
+        if is_provider_in_cooldown(it_prov, paths=eff_rsi)["blocked"]:
+            skipped_cooldown_count = max(skipped_cooldown_count, 1)
+
     return {
         "drained_scoring": drained_scoring,
         "drained_improve": drained_improve,
-        "remaining_scoring": sum(1 for r in rem if r.get("kind") == "score"),
-        "remaining_improve": sum(1 for r in rem if r.get("kind") == "improve"),
+        "remaining_scoring": sum(1 for r in active_items if r.get("kind") == "score"),
+        "remaining_improve": sum(1 for r in active_items if r.get("kind") == "improve"),
+        "skipped_cooldown_count": skipped_cooldown_count,
+        "expired_count": expired_count,
     }

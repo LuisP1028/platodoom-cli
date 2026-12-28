@@ -44,14 +44,18 @@ from platodoom.rsi.git_gh import (
 from platodoom.rsi.guardrails import GuardrailViolationError, verify_worktree_edits
 from platodoom.rsi.omp_runner import (
     ColabEndpointManager,
+    ColabModelMismatchError,
     EndpointUnreachableError,
+    TerminalColdBootError,
     run_omp_rsi_turn,
 )
 from platodoom.rsi.secret_guard import assert_no_unredacted_secrets, redact_secrets_strict
 from platodoom.rsi.state import (
+    classify_turn_failure_infra,
     mark_failures_reviewed,
     mark_human_feedback_processed,
     mark_turn_failures_reviewed,
+    record_provider_cooldown,
     register_rsi_internal_id,
 )
 from scripts.omp_qwen_adapter import OMP_WORKTREE_CODING_TOOLS
@@ -289,7 +293,7 @@ def run_improve_stage(
         )
         if isinstance(ev, Mapping)
     ]
-    eff_turn_failures: List[Dict[str, Any]] = [
+    raw_turn_failures: List[Dict[str, Any]] = [
         dict(ev)
         for ev in (
             turn_failure_events
@@ -298,6 +302,13 @@ def run_improve_stage(
         )
         if isinstance(ev, Mapping)
     ]
+    filtered_outage_events: List[Dict[str, Any]] = []
+    eff_turn_failures: List[Dict[str, Any]] = []
+    for ev in raw_turn_failures:
+        if classify_turn_failure_infra(ev)["is_pure_outage_no_transcript"]:
+            filtered_outage_events.append(ev)
+        else:
+            eff_turn_failures.append(ev)
     error_count = sum(1 for e in raw_entries if isinstance(e, Mapping) and e.get("status") == "ERROR")
 
     if error_count > 0 and logger is not None:
@@ -306,20 +317,32 @@ def run_improve_stage(
             f"score-index.json (proceeding with {len(failed_entries)} valid FAIL entry/entries)."
         )
 
-    # Zero-failure short-circuit: 0 LLM calls, 0 GPU boots, 0 git worktrees (only when ALL signal sources are empty)
+    # Zero-failure short-circuit: 0 LLM calls, 0 GPU boots, 0 git worktrees (only when ALL actionable signal sources are empty)
     if not failed_entries and not eff_human_feedback and not eff_turn_failures:
-        zero_msg = f"Zero failed scorer entries, turn failures, or human feedback in run {run_id}; Self-Improvement Agent skipped with zero edits.\n"
+        skipped_outage_only = len(filtered_outage_events) > 0
+        if skipped_outage_only:
+            zero_msg = (
+                f"Filtered {len(filtered_outage_events)} pure zero-transcript infrastructure outage event(s) "
+                f"in run {run_id}; Self-Improvement Agent skipped with zero edits.\n"
+            )
+        else:
+            zero_msg = f"Zero failed scorer entries, turn failures, or human feedback in run {run_id}; Self-Improvement Agent skipped with zero edits.\n"
         write_atomic(notes_path, zero_msg, mode=0o600)
         write_atomic_json(proposals_path, {"run_id": run_id, "proposals": []}, mode=0o600)
         sys.stdout.write(f"\n{zero_msg}")
         if logger is not None:
-            logger.info("Step 3 [improve]: 0 failure/feedback signals; skipped LLM call.")
+            logger.info(
+                "Step 3 [improve]: 0 actionable failure/feedback signals "
+                f"(filtered_outage_events={len(filtered_outage_events)}); skipped LLM call."
+            )
         return {
             "notes_path": str(notes_path),
             "proposals_path": str(proposals_path),
             "pr_urls": [],
             "dry_run_files": [],
             "skipped_zero_failures": True,
+            "skipped_outage_only": skipped_outage_only,
+            "filtered_outage_events": len(filtered_outage_events),
             "quota_paused": None,
             "endpoint_paused": None,
         }
@@ -486,10 +509,26 @@ def run_improve_stage(
                 if omp_res.session_id:
                     _record_omp_improve_session_id(omp_res.session_id)
             except EndpointUnreachableError as exc:
+                is_term = isinstance(exc, TerminalColdBootError)
+                err_code = (
+                    exc.error_code
+                    if is_term
+                    else ("COLAB_MODEL_MISMATCH" if isinstance(exc, ColabModelMismatchError) else "COLAB_UNAVAILABLE")
+                )
+                already_recorded = bool(getattr(exc, "recorded_in_state", False))
+                record_provider_cooldown(
+                    "platodoom-colab",
+                    reason=err_code,
+                    reason_code=err_code,
+                    reason_detail=str(exc),
+                    terminal_cold_boot=is_term,
+                    increment_failure=not already_recorded,
+                    paths=eff_paths,
+                )
                 resume_cmd = _build_improve_resume_command(run_id, fleet, dry_run)
                 if logger is not None:
                     logger.warn(
-                        f"Step 3 [improve]: Paused cleanly because Colab endpoint became unreachable ({exc}). "
+                        f"Step 3 [improve]: Paused cleanly because Colab endpoint became unreachable ({err_code}: {exc}). "
                         f"Resume later with:\n  {resume_cmd}"
                     )
                 return {
@@ -500,6 +539,9 @@ def run_improve_stage(
                     "quota_paused": None,
                     "endpoint_paused": {
                         "error": str(exc),
+                        "error_code": err_code,
+                        "terminal_cold_boot": is_term,
+                        "cooldown_recorded": True,
                         "resume_command": resume_cmd,
                     },
                 }

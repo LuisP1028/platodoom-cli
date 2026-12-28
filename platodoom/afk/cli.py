@@ -65,6 +65,8 @@ from platodoom.afk.telegram import (
 )
 from platodoom.afk.tools.cli import run_tools_cli
 from platodoom.afk.tools.redact import redact_text
+from platodoom.rsi.config import resolve_rsi_paths
+from platodoom.rsi.state import clear_provider_cooldown, get_all_provider_outages
 
 _SUBCOMMAND_HANDLERS: Dict[str, Callable[..., int]] = {}
 _PART2_REGISTERED: bool = False
@@ -206,6 +208,7 @@ def _handle_status(
     lock_info = inspect_pid_lock(paths.afk_lock_path)
     eff_prov = resolve_effective_provider_config(settings)
     live_colab = collect_live_colab_status_summary(settings, repos, env=env)
+    provider_outages = get_all_provider_outages(only_active=True, paths=resolve_rsi_paths(env=env))
     queue_sum = EventQueue(
         queue_path=paths.event_queue_path,
         state_path=paths.afk_state_path,
@@ -221,6 +224,7 @@ def _handle_status(
         "daemon": lock_info,
         "paused": bool(state.get("factory_paused")),
         "provider": eff_prov,
+        "provider_outages": provider_outages,
         "live_colab": live_colab,
         "auth": auth_sum,
         "repos": [
@@ -244,11 +248,29 @@ def _handle_status(
         output_fn(redact_text(json.dumps(snapshot, indent=2)))
     else:
         state_lbl = "PAUSED" if snapshot["paused"] else ("RUNNING" if lock_info["alive"] else "STANDBY")
+        outage_lines: List[str] = []
+        for pk, info in sorted(provider_outages.items()):
+            if not isinstance(info, Mapping):
+                continue
+            code = str(info.get("reason_code") or info.get("reason") or "OUTAGE")
+            waiting = list(info.get("waiting_repos") or ())
+            w_part = f" | waiting={','.join(waiting)}" if waiting else ""
+            if info.get("circuit_breaker_tripped"):
+                outage_lines.append(
+                    f"  Outage [{pk}] : {code} — waiting for warm Colab session (circuit breaker open){w_part}"
+                )
+            elif info.get("in_cooldown"):
+                nxt = info.get("next_retry_at") or info.get("reset_at_iso") or "unknown"
+                wait_s = int(round(float(info.get("wait_sec") or 0.0)))
+                outage_lines.append(f"  Outage [{pk}] : {code} — next probe {nxt} (~{wait_s}s){w_part}")
+            else:
+                outage_lines.append(f"  Outage [{pk}] : {code}{w_part}")
         lines = [
             f"PlatoDoom AFK Factory Status: {state_lbl}",
             f"  AFK Home     : {paths.afk_home}",
             f"  Provider     : {eff_prov['provider_mode']} (model={eff_prov['platodoom_model']}, failover={eff_prov['failover_policy']})",
             f"  Colab Warm   : {live_colab['active_session_count'] if live_colab is not None else 'skipped (pure agy)'}",
+            *outage_lines,
             f"  Telegram     : {'configured' if auth_sum['telegram_configured'] else 'not configured'} ({auth_sum['telegram_token_preview'] or 'unset'})",
             f"  Webhook      : {'configured' if auth_sum['webhook_tunnel_configured'] else 'local-only / skipped'}",
             f"  Enrolled     : {len(repos)} repo(s) | Queue: {queue_sum['depth']} | Q-NNN: {len(open_qs)} | S-NNN: {len(open_sugs)}",
@@ -527,6 +549,7 @@ def _handle_telegram(
             repos_path=paths.repos_path,
             settings_path=paths.settings_path,
             queue_path=paths.event_queue_path,
+            rsi_paths=resolve_rsi_paths(env=env),
             env=env,
         )
         if as_json:
@@ -556,14 +579,23 @@ def _handle_provider(
         if sub in ("show", "status"):
             eff = resolve_effective_provider_config(settings)
             live = collect_live_colab_status_summary(settings, repos, env=env)
-            payload = {"ok": True, "effective": eff, "live_colab": live}
+            outages = get_all_provider_outages(only_active=True, paths=resolve_rsi_paths(env=env))
+            payload = {"ok": True, "effective": eff, "live_colab": live, "provider_outages": outages}
             if as_json:
                 output_fn(json.dumps(payload, indent=2))
             else:
-                output_fn(
+                line = (
                     f"Provider: {eff['provider_mode']} | Model: {eff['platodoom_model']} | "
                     f"Failover: {eff['failover_policy']} | Cold-boot: {'on' if eff['allow_cold_boot'] else 'off'}"
                 )
+                if outages:
+                    outage_strs = [
+                        f"{pk}={info.get('reason_code') or info.get('reason')}"
+                        + (" (circuit-open)" if info.get("circuit_breaker_tripped") else " (cooldown)")
+                        for pk, info in sorted(outages.items())
+                    ]
+                    line += f" | Outages: {', '.join(outage_strs)}"
+                output_fn(line)
             return 0
 
         if sub == "set":
@@ -572,8 +604,23 @@ def _handle_provider(
                 return 2
             mode = args[0].lower()
             updated = upsert_settings_providers_config({"default": mode}, settings_path=paths.settings_path, paths=paths)
-            res = {"ok": True, "providers": updated["providers"]}
-            output_fn(json.dumps(res, indent=2) if as_json else f"✓ Provider set to '{mode}'")
+            cleared_colab = False
+            if mode in ("hybrid", "agy"):
+                clr = clear_provider_cooldown(
+                    "platodoom-colab",
+                    clear_circuit_breaker=True,
+                    paths=resolve_rsi_paths(env=env),
+                )
+                cleared_colab = bool(clr.get("cleared"))
+                try:
+                    from platodoom.afk.llm_runner import release_shared_colab_endpoint_managers
+
+                    release_shared_colab_endpoint_managers()
+                except Exception:
+                    pass
+            res = {"ok": True, "providers": updated["providers"], "cleared_colab_outage": cleared_colab}
+            note = " (cleared platodoom-colab outage block; queued work can resume)" if cleared_colab else ""
+            output_fn(json.dumps(res, indent=2) if as_json else f"✓ Provider set to '{mode}'{note}")
             return 0
 
         if sub == "model":
