@@ -6289,6 +6289,225 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     padding: 9px 10px; border-radius: 7px; background: var(--bg-inset);
     border: 1px solid var(--border); display: flex; flex-direction: column; gap: 6px;
   }}
+
+  /* Persistent Batch Backlog Nav Badge */
+  .ws-batch-badge {{
+    display: inline-flex; align-items: center; justify-content: center;
+    min-width: 20px; padding: 1px 7px; border-radius: 999px;
+    font-family: var(--mono); font-size: 10.5px; font-weight: 700;
+    background: var(--bg-inset); border: 1px solid var(--border-strong); color: var(--text-dim);
+  }}
+  .ws-batch-badge.has-queued {{
+    background: var(--amber-soft); border-color: rgba(245, 158, 11, 0.55); color: #fde68a;
+  }}
+  .ws-batch-badge.is-running {{
+    background: rgba(34, 197, 94, 0.18); border-color: rgba(34, 197, 94, 0.55); color: #bbf7d0;
+  }}
+
+  /* Discreet Opt-In Legacy Timbre Reference Disclosure (Clip Card Declutter) */
+  .kc-legacy-timbre-disclosure {{
+    margin: 4px 0 6px; border-radius: 6px; border: 1px dashed var(--border);
+    background: rgba(15, 23, 42, 0.28);
+  }}
+  .kc-legacy-timbre-summary {{
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 8px; padding: 5px 9px; cursor: pointer; list-style: none;
+    font-size: 11px; color: var(--text-muted); font-weight: 500;
+  }}
+  .kc-legacy-timbre-summary::-webkit-details-marker {{ display: none; }}
+  .kc-legacy-timbre-summary:hover {{ color: var(--text-dim); }}
+  .kc-legacy-timbre-body {{
+    padding: 8px 9px; border-top: 1px dashed var(--border);
+    display: flex; flex-direction: column; gap: 8px;
+  }}
+
+  /* Unified Cross-Channel Batch Backlog Control Surface */
+  .bb-view {{
+    display: none; flex-direction: column; gap: 14px; width: 100%; min-width: 0;
+  }}
+  .bb-summary-bar {{
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+    gap: 10px; align-items: stretch;
+  }}
+  .bb-metric-tile {{
+    padding: 12px 14px; border-radius: 9px; background: var(--bg-card);
+    border: 1px solid var(--border); display: flex; flex-direction: column; gap: 4px;
+    min-width: 0;
+  }}
+  .bb-metric-label {{
+    font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em;
+    color: var(--text-muted);
+  }}
+  .bb-metric-val {{
+    font-family: var(--mono); font-size: 22px; font-weight: 800; color: var(--text);
+  }}
+  .bb-metric-val.val-queued {{ color: #fde68a; }}
+  .bb-metric-val.val-running {{ color: #86efac; }}
+  .bb-metric-val.val-failed {{ color: #fca5a5; }}
+  .bb-metric-val.val-completed {{ color: #bae6fd; }}
+  .bb-worker-tile {{
+    padding: 12px 14px; border-radius: 9px; background: var(--bg-card);
+    border: 1px solid var(--border); display: flex; flex-direction: column;
+    justify-content: center; gap: 6px; grid-column: span 2; min-width: 210px;
+  }}
+  .bb-worker-row {{ display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }}
+  .bb-worker-pill {{
+    display: inline-flex; align-items: center; gap: 7px; padding: 5px 11px;
+    border-radius: 999px; font-family: var(--mono); font-size: 11.5px; font-weight: 700;
+    border: 1px solid var(--border-strong); background: var(--bg-inset); color: var(--text-dim);
+  }}
+  .bb-worker-pill.state-idle {{ background: var(--bg-inset); border-color: var(--border-strong); color: var(--text-dim); }}
+  .bb-worker-pill.state-booting {{ background: rgba(56, 189, 248, 0.16); border-color: rgba(56, 189, 248, 0.50); color: #bae6fd; }}
+  .bb-worker-pill.state-draining {{ background: rgba(34, 197, 94, 0.16); border-color: rgba(34, 197, 94, 0.50); color: #bbf7d0; }}
+  .bb-worker-pill.state-cooldown {{ background: var(--amber-soft); border-color: rgba(245, 158, 11, 0.55); color: #fde68a; }}
+  .bb-worker-pill.state-circuit {{ background: rgba(220, 38, 38, 0.20); border-color: rgba(239, 68, 68, 0.65); color: #fecaca; }}
+  .bb-worker-pill.state-stopping {{ background: rgba(251, 146, 60, 0.18); border-color: rgba(251, 146, 60, 0.55); color: #fed7aa; }}
+  .bb-worker-pill.state-paused {{ background: var(--violet-soft); border-color: rgba(167, 139, 250, 0.45); color: #ddd6fe; }}
+  .bb-remote-tag {{
+    font-family: var(--mono); font-size: 10.5px; padding: 2px 7px; border-radius: 999px;
+    background: rgba(56, 189, 248, 0.14); border: 1px solid rgba(56, 189, 248, 0.45); color: #bae6fd;
+  }}
+
+  .bb-warning-banner {{
+    padding: 10px 14px; border-radius: 8px;
+    background: var(--amber-soft); border: 1px solid rgba(245, 158, 11, 0.55);
+    color: #fde68a; font-size: 12px; display: flex; flex-wrap: wrap;
+    align-items: center; justify-content: space-between; gap: 10px;
+  }}
+  .bb-warning-banner[hidden] {{ display: none; }}
+
+  .bb-controls-bar {{
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+    padding: 12px 14px; border-radius: 9px; background: var(--bg-card);
+    border: 1px solid var(--border);
+  }}
+  .bb-autocontinue-toggle {{
+    display: inline-flex; align-items: center; gap: 7px; padding: 6px 10px;
+    border-radius: 7px; background: var(--bg-inset); border: 1px solid var(--border-strong);
+    font-size: 12px; font-weight: 600; color: var(--text); cursor: pointer;
+  }}
+  .bb-autocontinue-toggle input {{ accent-color: var(--amber); width: 14px; height: 14px; cursor: pointer; }}
+
+  .bb-telemetry-card {{
+    padding: 13px 15px; border-radius: 9px; background: rgba(15, 23, 42, 0.65);
+    border: 1px solid rgba(56, 189, 248, 0.35); display: flex; flex-direction: column; gap: 10px;
+  }}
+  .bb-telemetry-card[hidden] {{ display: none; }}
+  .bb-telemetry-head {{
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+  }}
+  .bb-telemetry-grid {{
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 10px;
+  }}
+  .bb-tele-item {{
+    padding: 8px 10px; border-radius: 7px; background: var(--bg-inset);
+    border: 1px solid var(--border); display: flex; flex-direction: column; gap: 3px;
+    min-width: 0;
+  }}
+  .bb-tele-label {{ font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-muted); }}
+  .bb-tele-val {{ font-family: var(--mono); font-size: 12px; font-weight: 700; color: var(--text); overflow-wrap: anywhere; }}
+  .bb-progress-track {{
+    width: 100%; height: 6px; border-radius: 999px; background: rgba(148, 163, 184, 0.16);
+    overflow: hidden; margin-top: 4px;
+  }}
+  .bb-progress-fill {{
+    height: 100%; width: 0%; border-radius: 999px;
+    background: linear-gradient(90deg, #22c55e, #38bdf8); transition: width 0.25s ease;
+  }}
+  .bb-cooldown-banner {{
+    padding: 7px 10px; border-radius: 6px; background: var(--amber-soft);
+    border: 1px solid rgba(245, 158, 11, 0.45); color: #fde68a;
+    font-family: var(--mono); font-size: 11.5px; font-weight: 600;
+  }}
+  .bb-cooldown-banner[hidden] {{ display: none; }}
+  .bb-circuit-box {{
+    padding: 10px 12px; border-radius: 7px; background: rgba(220, 38, 38, 0.16);
+    border: 1px solid rgba(239, 68, 68, 0.60); color: #fecaca;
+    display: flex; flex-direction: column; gap: 6px; font-size: 12px;
+  }}
+  .bb-circuit-box[hidden] {{ display: none; }}
+  .bb-circuit-head {{ display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-family: var(--mono); font-weight: 700; }}
+  .bb-circuit-list {{ margin: 0; padding-left: 18px; font-family: var(--mono); font-size: 11px; color: #fee2e2; }}
+
+  .bb-filter-bar {{
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 10px; padding: 10px 12px; border-radius: 8px;
+    background: var(--bg-inset); border: 1px solid var(--border);
+  }}
+  .bb-filter-left {{ display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }}
+  .bb-status-group {{ display: inline-flex; flex-wrap: wrap; gap: 4px; }}
+  .bb-channel-select {{
+    padding: 5px 9px; border-radius: 6px; font-family: var(--mono); font-size: 11.5px;
+    background: var(--bg-card); color: var(--text); border: 1px solid var(--border-strong);
+  }}
+  .bb-list-count {{ font-family: var(--mono); font-size: 11px; color: var(--text-muted); }}
+
+  .bb-jobs-list {{ display: flex; flex-direction: column; gap: 9px; width: 100%; min-width: 0; }}
+  .bb-job-row {{
+    padding: 11px 13px; border-radius: 9px; background: var(--bg-card);
+    border: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px;
+    min-width: 0;
+  }}
+  .bb-job-row.is-running {{ border-color: rgba(34, 197, 94, 0.50); background: rgba(20, 32, 26, 0.55); }}
+  .bb-job-row.is-failed {{ border-color: rgba(239, 68, 68, 0.45); }}
+  .bb-job-top {{
+    display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 10px;
+    min-width: 0;
+  }}
+  .bb-job-left {{
+    display: flex; flex-wrap: wrap; align-items: flex-start; gap: 10px; flex: 1; min-width: 220px;
+  }}
+  .bb-job-order {{
+    font-family: var(--mono); font-size: 12px; font-weight: 800; padding: 4px 8px;
+    border-radius: 6px; background: var(--bg-inset); border: 1px solid var(--border-strong);
+    color: #fde68a; white-space: nowrap; flex-shrink: 0;
+  }}
+  .bb-job-order.is-terminal {{ color: var(--text-muted); font-size: 10.5px; font-weight: 600; }}
+  .bb-job-ident {{ display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 180px; }}
+  .bb-job-title-row {{ display: flex; flex-wrap: wrap; align-items: center; gap: 7px; min-width: 0; }}
+  .bb-channel-badge {{
+    display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 5px;
+    font-family: var(--mono); font-size: 10.5px; font-weight: 700;
+    background: rgba(56, 189, 248, 0.14); border: 1px solid rgba(56, 189, 248, 0.45); color: #bae6fd;
+    max-width: 100%; overflow-wrap: anywhere;
+  }}
+  .bb-job-title {{ font-size: 13px; font-weight: 700; color: var(--text); overflow-wrap: anywhere; }}
+  .bb-job-ep-id {{ font-family: var(--mono); font-size: 10.5px; color: var(--text-muted); overflow-wrap: anywhere; }}
+  .bb-job-summary {{ font-size: 11.5px; color: var(--text-dim); overflow-wrap: anywhere; }}
+  .bb-job-specs {{ display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 2px; }}
+  .bb-dlg-lock-badge {{
+    display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 999px;
+    font-family: var(--mono); font-size: 10px; font-weight: 700;
+    background: var(--violet-soft); border: 1px solid rgba(167, 139, 250, 0.55); color: #ddd6fe;
+  }}
+  .bb-job-right {{
+    display: flex; flex-wrap: wrap; align-items: center; gap: 7px; justify-content: flex-end;
+  }}
+  .bb-state-pill {{
+    display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 999px;
+    font-family: var(--mono); font-size: 10.5px; font-weight: 700;
+    border: 1px solid var(--border-strong); background: var(--bg-inset); color: var(--text-dim);
+  }}
+  .bb-state-pill.st-queued {{ background: var(--amber-soft); border-color: rgba(245, 158, 11, 0.50); color: #fde68a; }}
+  .bb-state-pill.st-running {{ background: rgba(34, 197, 94, 0.18); border-color: rgba(34, 197, 94, 0.55); color: #bbf7d0; }}
+  .bb-state-pill.st-completed {{ background: rgba(56, 189, 248, 0.16); border-color: rgba(56, 189, 248, 0.50); color: #bae6fd; }}
+  .bb-state-pill.st-failed {{ background: rgba(220, 38, 38, 0.18); border-color: rgba(239, 68, 68, 0.55); color: #fecaca; }}
+  .bb-state-pill.st-cancelled {{ background: rgba(148, 163, 184, 0.14); border-color: rgba(148, 163, 184, 0.40); color: var(--text-muted); }}
+  .bb-error-diag {{
+    padding: 7px 10px; border-radius: 6px; background: rgba(220, 38, 38, 0.14);
+    border: 1px solid rgba(239, 68, 68, 0.45); color: #fecaca;
+    font-family: var(--mono); font-size: 11px; line-height: 1.4; overflow-wrap: anywhere;
+  }}
+  .bb-inline-video {{
+    width: 100%; max-width: 420px; max-height: 280px; border-radius: 7px;
+    background: #000; border: 1px solid var(--border-strong); display: block;
+  }}
+  .bb-pagination-bar {{
+    display: flex; align-items: center; justify-content: center; gap: 12px;
+    padding: 10px 0 4px;
+  }}
+  .bb-pagination-bar[hidden] {{ display: none; }}
+  .bb-page-indicator {{ font-family: var(--mono); font-size: 12px; color: var(--text-dim); }}
 </style>
 </head>
 <body>
@@ -6344,6 +6563,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         </button>
         <button id="wsTabImageStudio" type="button" class="ws-tab" role="tab" aria-selected="false" data-ws="image">Image Studio</button>
         <button id="wsTabVoiceStudio" type="button" class="ws-tab" role="tab" aria-selected="false" data-ws="voice">Voice Studio</button>
+        <button id="wsTabBatchBacklog" type="button" class="ws-tab" role="tab" aria-selected="false" data-ws="batch">
+          Batch Backlog
+          <span id="wsBatchBacklogBadge" class="ws-batch-badge" data-queued-count="0" data-running-count="0" data-active-count="0">0</span>
+        </button>
       </div>
     </nav>
 
@@ -7186,6 +7409,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
               <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
                 <button id="kcResetDraftBtn" type="button" class="btn-ghost">Reset Draft</button>
                 <button id="kcPublishBtn" type="button" class="btn-success" disabled>Publish to GCS</button>
+                <button id="kcPublishQueueBtn" type="button" class="btn-amber" disabled title="Validate, assemble dialogue, publish to GCS, and append to the cross-channel FIFO Batch Backlog">Publish &amp; Add to Batch Queue</button>
                 <button id="kcOpenColabTabBtn" type="button" class="btn-colab" disabled>Publish &amp; Open in Colab &#8599;</button>
                 <button id="kcAutorunColabBtn" type="button" class="btn-autorun" disabled>Publish &amp; Auto-Run &#9654;</button>
                 <button id="kcStopColabAutorunBtn" type="button" class="btn-danger" style="display:none;">Stop Auto-Run</button>
@@ -8097,6 +8321,124 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         </div>
       </div>
     </section>
+
+    <section id="batchBacklogView" class="bb-view" aria-label="Cross-Channel Batch Backlog Control Surface">
+      <div class="bb-summary-bar" aria-label="Batch Backlog Summary">
+        <div class="bb-metric-tile">
+          <span class="bb-metric-label">Queued</span>
+          <span id="bbCountQueued" class="bb-metric-val val-queued">0</span>
+        </div>
+        <div class="bb-metric-tile">
+          <span class="bb-metric-label">Running</span>
+          <span id="bbCountRunning" class="bb-metric-val val-running">0</span>
+        </div>
+        <div class="bb-metric-tile">
+          <span class="bb-metric-label">Failed</span>
+          <span id="bbCountFailed" class="bb-metric-val val-failed">0</span>
+        </div>
+        <div class="bb-metric-tile">
+          <span class="bb-metric-label">Completed</span>
+          <span id="bbCountCompleted" class="bb-metric-val val-completed">0</span>
+        </div>
+        <div class="bb-worker-tile">
+          <span class="bb-metric-label">Batch Worker State</span>
+          <div class="bb-worker-row">
+            <span id="bbWorkerStatePill" class="bb-worker-pill state-idle" data-worker-state="idle">Idle</span>
+            <span id="bbWorkerRemoteTag" class="bb-remote-tag" style="display:none;">Remote Colab Worker</span>
+          </div>
+        </div>
+      </div>
+
+      <div id="bbGcsWarningBanner" class="bb-warning-banner" role="alert" hidden>
+        <span id="bbGcsWarningText"></span>
+        <button id="bbRetryPollBtn" type="button" class="btn-xs btn-amber">Retry Sync</button>
+      </div>
+
+      <div class="bb-controls-bar" aria-label="Backlog Execution Controls">
+        <button id="batchBacklogStartBtn" type="button" class="btn-autorun">Start Backlog Auto-Run &#9654;</button>
+        <label class="bb-autocontinue-toggle" for="batchBacklogAutoContinueCheck">
+          <input id="batchBacklogAutoContinueCheck" type="checkbox">
+          <span>Auto-Continue Across Sessions Until Empty</span>
+        </label>
+        <button id="batchBacklogOpenColabBtn" type="button" class="btn-colab">Open Batch Notebook in Colab &#8599;</button>
+        <button id="batchBacklogStopBtn" type="button" class="btn-danger" disabled>Stop Backlog Runner</button>
+        <button id="batchBacklogRefreshBtn" type="button" class="btn-ghost" style="margin-left:auto;">Refresh</button>
+      </div>
+
+      <div id="bbTelemetryCard" class="bb-telemetry-card" aria-label="Active Render Telemetry" hidden>
+        <div class="bb-telemetry-head">
+          <span style="font-size:12.5px;font-weight:700;color:var(--text);">Active Render Telemetry</span>
+          <span id="bbTelemetrySession" class="meta-chip">Session #1</span>
+        </div>
+        <div class="bb-telemetry-grid">
+          <div class="bb-tele-item">
+            <span class="bb-tele-label">Channel</span>
+            <span id="bbTelemetryChannel" class="bb-tele-val">&mdash;</span>
+          </div>
+          <div class="bb-tele-item">
+            <span class="bb-tele-label">Active Episode</span>
+            <span id="bbTelemetryEpisode" class="bb-tele-val">&mdash;</span>
+          </div>
+          <div class="bb-tele-item">
+            <span class="bb-tele-label">Clip Progress</span>
+            <span id="bbTelemetryClip" class="bb-tele-val">&mdash;</span>
+            <div class="bb-progress-track"><div id="bbTelemetryProgressFill" class="bb-progress-fill"></div></div>
+          </div>
+          <div class="bb-tele-item">
+            <span class="bb-tele-label">Session Elapsed / 10h Limit</span>
+            <span id="bbTelemetryElapsed" class="bb-tele-val">0s / 10h 00m</span>
+          </div>
+          <div class="bb-tele-item">
+            <span class="bb-tele-label">Drain Progress</span>
+            <span id="bbTelemetryCompleted" class="bb-tele-val">Episodes completed: 0</span>
+          </div>
+        </div>
+        <div id="bbTelemetryCooldown" class="bb-cooldown-banner" hidden></div>
+        <div id="bbCircuitBreakerBox" class="bb-circuit-box" hidden>
+          <div class="bb-circuit-head">
+            <span id="bbCircuitCode">BATCH_AUTOCONTINUE_CIRCUIT_OPEN</span>
+            <span id="bbCircuitStreak" class="meta-chip">0 / 3 zero-progress sessions</span>
+          </div>
+          <div id="bbCircuitReason"></div>
+          <ul id="bbCircuitFailures" class="bb-circuit-list"></ul>
+        </div>
+      </div>
+
+      <section class="panel" aria-label="Ordered FIFO Episode Backlog">
+        <div class="panel-header">
+          <span class="panel-title">Cross-Channel Episode FIFO Backlog</span>
+          <span id="bbListCountTag" class="bb-list-count">Showing 0 items</span>
+        </div>
+        <div class="panel-body" style="display:flex;flex-direction:column;gap:12px;">
+          <div class="bb-filter-bar">
+            <div class="bb-filter-left">
+              <div id="bbStatusFilterGroup" class="bb-status-group" role="group" aria-label="Status Filter">
+                <button type="button" class="btn-xs btn-amber" data-bb-status="all">All</button>
+                <button type="button" class="btn-xs btn-ghost" data-bb-status="active">Active</button>
+                <button type="button" class="btn-xs btn-ghost" data-bb-status="failed">Failed</button>
+                <button type="button" class="btn-xs btn-ghost" data-bb-status="completed">Completed</button>
+              </div>
+              <select id="bbChannelFilterSelect" class="bb-channel-select" aria-label="Channel Filter">
+                <option value="all">All Channels</option>
+              </select>
+            </div>
+          </div>
+
+          <div id="bbJobsList" class="bb-jobs-list">
+            <div class="empty-state">
+              <h3>No Episodes in Batch Backlog</h3>
+              <p>Author an episode in <strong>Channels Studio</strong> and click <strong>Publish &amp; Add to Batch Queue</strong> to queue episodes across any channel.</p>
+            </div>
+          </div>
+
+          <div id="bbPaginationBar" class="bb-pagination-bar" hidden>
+            <button id="bbPagePrevBtn" type="button" class="btn-xs btn-ghost">&larr; Prev</button>
+            <span id="bbPageIndicator" class="bb-page-indicator">Page 1 / 1</span>
+            <button id="bbPageNextBtn" type="button" class="btn-xs btn-ghost">Next &rarr;</button>
+          </div>
+        </div>
+      </section>
+    </section>
   </main>
 
   <div id="newChannelModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="newChannelModalHeading">
@@ -8743,6 +9085,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       updateAuthUI();
       updateGeminiAndModesUI();
       if (st.gcs_ready) {{
+        if (kcState.activeWorkspace !== "batch" && typeof pollBatchBacklogBadge === "function") pollBatchBacklogBadge();
+        if (typeof ensureBatchBacklogBadgePoller === "function") ensureBatchBacklogBadgePoller();
         await loadLibrary();
       }} else {{
         renderLibrary();
@@ -11446,6 +11790,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       preview_url: take.preview_url || buildVocMediaUrl(take.gcs_object_path),
     }});
     invalidateDialogueTrackAssemblyJS(clip);
+    kcState.attachingVoiceClipIndex = null;
+    if (kcState.openLegacyTimbreClipIds) kcState.openLegacyTimbreClipIds.delete(Number(clip.clip_index));
     kcState.openDialogueClipIds.add(Number(clip.clip_index));
     syncClipPromptToDialogueTrackJS(clip);
     syncKcDraftDialogueMode();
@@ -11563,11 +11909,13 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       ec16Notice: "",
     }},
     openDialogueClipIds: new Set(),
+    openLegacyTimbreClipIds: new Set(),
     dialogueTakesCache: [],
     pickTakeTarget: null,
     pendingDialogueTake: null,
     inlineGenByClip: {{}},
     assembledPreviewByClip: {{}},
+    batchQueueing: false,
     profileId: "realism_30step",
     clipCount: 6,
     multiScenario: true,
@@ -11838,7 +12186,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       epHoverPreview.stop();
     }}
     const norm = String(mode || "").trim().toLowerCase();
-    if (norm === "voice" || norm === "voice_studio") {{
+    if (norm === "batch" || norm === "backlog") {{
+      kcState.activeWorkspace = "batch";
+    }} else if (norm === "voice" || norm === "voice_studio") {{
       kcState.activeWorkspace = "voice";
     }} else if (norm === "image" || norm === "image_studio") {{
       kcState.activeWorkspace = "image";
@@ -11851,10 +12201,12 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const isKc = kcState.activeWorkspace === "knightcore";
     const isImg = kcState.activeWorkspace === "image";
     const isVoc = kcState.activeWorkspace === "voice";
+    const isBatch = kcState.activeWorkspace === "batch";
     $("referenceLibraryView").style.display = isRefs ? "block" : "none";
     $("knightcoreChannelView").style.display = isKc ? "flex" : "none";
     if ($("imageStudioView")) $("imageStudioView").style.display = isImg ? "flex" : "none";
     if ($("voiceStudioView")) $("voiceStudioView").style.display = isVoc ? "flex" : "none";
+    if ($("batchBacklogView")) $("batchBacklogView").style.display = isBatch ? "flex" : "none";
     $("wsTabRefs").classList.toggle("active", isRefs);
     $("wsTabRefs").setAttribute("aria-selected", String(isRefs));
     $("wsTabKnightcore").classList.toggle("active", isKc);
@@ -11867,9 +12219,16 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       $("wsTabVoiceStudio").classList.toggle("active", isVoc);
       $("wsTabVoiceStudio").setAttribute("aria-selected", String(isVoc));
     }}
+    if ($("wsTabBatchBacklog")) {{
+      $("wsTabBatchBacklog").classList.toggle("active", isBatch);
+      $("wsTabBatchBacklog").setAttribute("aria-selected", String(isBatch));
+    }}
     if (!isImg && typeof pauseImageStudioPolling === "function") pauseImageStudioPolling();
     if (!isVoc && typeof pauseVoiceStudioPolling === "function") pauseVoiceStudioPolling();
-    if (isImg) {{
+    if (!isBatch && typeof pauseBatchBacklogPolling === "function") pauseBatchBacklogPolling();
+    if (isBatch) {{
+      if (typeof enterBatchBacklogWorkspace === "function") enterBatchBacklogWorkspace();
+    }} else if (isImg) {{
       if (typeof enterImageStudioWorkspace === "function") enterImageStudioWorkspace();
     }} else if (isVoc) {{
       if (typeof enterVoiceStudioWorkspace === "function") enterVoiceStudioWorkspace();
@@ -13030,9 +13389,15 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   function updateKcApproveBar() {{
     const p = KC_PROFILES[kcState.profileId] || KC_PROFILES.realism_30step;
     const hasClips = Boolean(kcState.draft && Array.isArray(kcState.draft.clips) && kcState.draft.clips.length >= 1);
-    const actionDisabled = !hasClips || kcState.compiling || kcState.colabLaunching;
+    const actionDisabled = !hasClips || kcState.compiling || kcState.colabLaunching || Boolean(kcState.batchQueueing);
     const autorunActive = Boolean(kcState.colabStatus && kcState.colabStatus.active);
     if ($("kcPublishBtn")) $("kcPublishBtn").disabled = actionDisabled;
+    if ($("kcPublishQueueBtn")) {{
+      $("kcPublishQueueBtn").disabled = actionDisabled;
+      $("kcPublishQueueBtn").textContent = kcState.batchQueueing
+        ? "Validating & Queueing..."
+        : "Publish & Add to Batch Queue";
+    }}
     if ($("kcOpenColabTabBtn")) {{
       $("kcOpenColabTabBtn").disabled = actionDisabled;
       if (!kcState.colabLaunching) $("kcOpenColabTabBtn").textContent = `Publish & Open in Colab (${{p.shortLabel}}) ↗`;
@@ -15037,6 +15402,18 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       const actions = document.createElement("div");
       actions.className = "ep-row-actions";
 
+      const enqueueHistBtn = document.createElement("button");
+      enqueueHistBtn.type = "button";
+      enqueueHistBtn.className = "btn-xs btn-amber";
+      enqueueHistBtn.dataset.action = "enqueue-history-episode";
+      enqueueHistBtn.dataset.episodeId = ep.episode_id || "";
+      enqueueHistBtn.textContent = "Add to Batch Queue";
+      enqueueHistBtn.title = "Enqueue this published episode directly into the cross-channel FIFO Batch Backlog";
+      enqueueHistBtn.addEventListener("click", () => {{
+        enqueuePublishedHistoryEpisode(ep, enqueueHistBtn);
+      }});
+      actions.appendChild(enqueueHistBtn);
+
       const openColabBtn = document.createElement("button");
       openColabBtn.type = "button";
       openColabBtn.className = "btn-xs btn-colab";
@@ -15615,21 +15992,14 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       guardsEl.appendChild(retOkChip);
     }}
 
-    if (g.dialogueLocked) {{
-      if (Array.isArray(g.dialogueLockErrors) && g.dialogueLockErrors.length) {{
-        g.dialogueLockErrors.forEach((errTxt) => {{
-          const dtErr = document.createElement("span");
-          dtErr.className = "guard-err";
-          dtErr.textContent = errTxt;
-          dtErr.title = errTxt;
-          guardsEl.appendChild(dtErr);
-        }});
-      }} else {{
-        const dtOk = document.createElement("span");
-        dtOk.className = "guard-ok";
-        dtOk.textContent = "Audio-Guided Dialogue Lock OK";
-        guardsEl.appendChild(dtOk);
-      }}
+    if (g.dialogueLocked && Array.isArray(g.dialogueLockErrors) && g.dialogueLockErrors.length) {{
+      g.dialogueLockErrors.forEach((errTxt) => {{
+        const dtErr = document.createElement("span");
+        dtErr.className = "guard-err";
+        dtErr.textContent = errTxt;
+        dtErr.title = errTxt;
+        guardsEl.appendChild(dtErr);
+      }});
     }}
   }}
 
@@ -16048,14 +16418,16 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       lockBadge.className = "kc-dt-lock-badge";
       lockBadge.dataset.audioGuidedLockBadge = String(clip.clip_index);
       lockBadge.textContent = "Audio-Guided Dialogue Lock Active";
-      lockBadge.title = "Legacy <Audio> timbre slot bypassed · Pristine 48 kHz export";
+      lockBadge.title = "Voice Studio 48 kHz master + 32 kHz exact-sample guide active";
       sumLeft.appendChild(lockBadge);
     }}
     summary.appendChild(sumLeft);
-    const sumRight = document.createElement("span");
-    sumRight.className = "voc-formula-hint";
-    sumRight.textContent = dtLocked ? "Legacy <Audio> bypassed · 48 kHz master" : "Expand to attach Voice Studio dialogue";
-    summary.appendChild(sumRight);
+    if (!dtLocked) {{
+      const sumRight = document.createElement("span");
+      sumRight.className = "voc-formula-hint";
+      sumRight.textContent = "Expand to attach Voice Studio dialogue";
+      summary.appendChild(sumRight);
+    }}
     details.appendChild(summary);
 
     const body = document.createElement("div");
@@ -17030,7 +17402,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       clipDialCb.disabled = hasClipVoices || isClipDialogueLocked;
       const clipDialTxt = document.createElement("span");
       clipDialTxt.textContent = isClipDialogueLocked
-        ? "Dialogue ON (Audio-Guided)"
+        ? "Dialogue ON"
         : (hasClipVoices ? "Dialogue ON (Voice)" : (clipDialOn ? "Dialogue ON" : "Dialogue OFF"));
       clipDialLbl.appendChild(clipDialCb);
       clipDialLbl.appendChild(clipDialTxt);
@@ -17263,36 +17635,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         pills.appendChild(rp);
       }});
 
-      (clip.voice_references || []).forEach((vr, vIdx) => {{
-        const aslot = vr.audio_slot || (vIdx + 1);
-        const stag = vr.speaker_tag || `S${{aslot}}`;
-        const targetText = vr.target_role === "subject" && vr.target_subject_slot
-          ? `<Subject ${{vr.target_subject_slot}}>`
-          : "Narrator";
-        const vp = document.createElement("span");
-        vp.className = "ref-pill voice";
-        const vStrong = document.createElement("strong");
-        vStrong.textContent = `<Audio ${{aslot}}>`;
-        vp.appendChild(vStrong);
-        vp.appendChild(document.createTextNode(` → ${{targetText}} (${{stag}}) ${{vr.display_name || vr.voice_label || vr.drive_name || ""}}`));
-        const rmVBtn = document.createElement("button");
-        rmVBtn.type = "button";
-        rmVBtn.className = "ref-pill-rm";
-        rmVBtn.title = "Detach voice reference from this clip and re-compact <Audio 1..M>";
-        rmVBtn.textContent = "×";
-        rmVBtn.addEventListener("click", () => {{
-          clip.voice_references = (clip.voice_references || []).filter((_, j) => j !== vIdx);
-          if (!clip.voice_references.length && !clip.dialogue_mode) {{
-            clip.dialogue_mode = "dialogue_allowed";
-          }}
-          recompactClipReferencesAndPrompt(clip);
-          syncKcDraftDialogueMode();
-          renderKcDraft();
-        }});
-        vp.appendChild(rmVBtn);
-        pills.appendChild(vp);
-      }});
-
       const attachBtn = document.createElement("button");
       attachBtn.type = "button";
       attachBtn.className = "btn-xs btn-ghost";
@@ -17304,22 +17646,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }});
       pills.appendChild(attachBtn);
 
-      const attachVoiceBtn = document.createElement("button");
-      attachVoiceBtn.type = "button";
-      attachVoiceBtn.className = "btn-xs btn-violet";
-      attachVoiceBtn.dataset.action = "attach-legacy-voice";
-      attachVoiceBtn.textContent = "+ Attach Voice";
-      if (isClipDialogueLocked) {{
-        attachVoiceBtn.disabled = true;
-        attachVoiceBtn.title = "Disabled while Audio-Guided Dialogue Lock is active (EC-09: legacy <Audio> slot bypassed).";
+      if (isClipDialogueLocked && kcState.attachingVoiceClipIndex === clip.clip_index) {{
+        kcState.attachingVoiceClipIndex = null;
       }}
-      attachVoiceBtn.addEventListener("click", () => {{
-        if (isDialogueTrackLockedJS(clip.dialogue_track)) return;
-        kcState.attachingClipIndex = null;
-        kcState.attachingVoiceClipIndex = kcState.attachingVoiceClipIndex === clip.clip_index ? null : clip.clip_index;
-        renderKcDraft();
-      }});
-      pills.appendChild(attachVoiceBtn);
 
       updateClipGuardChips(guards, clip);
       syncCardRetentionMeta();
@@ -17330,6 +17659,177 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       body.appendChild(cardAdvStrip);
       body.appendChild(cardRetHint);
       body.appendChild(renderClipDialogueTrackEditorJS(clip, clipArrIdx, promptArea, guards));
+
+      if (!isClipDialogueLocked) {{
+        const legacyDet = document.createElement("details");
+        legacyDet.className = "kc-legacy-timbre-disclosure";
+        legacyDet.dataset.legacyTimbreDisclosure = String(clip.clip_index);
+        if (kcState.openLegacyTimbreClipIds && kcState.openLegacyTimbreClipIds.has(Number(clip.clip_index))) {{
+          legacyDet.open = true;
+        }}
+        legacyDet.addEventListener("toggle", () => {{
+          if (!kcState.openLegacyTimbreClipIds) kcState.openLegacyTimbreClipIds = new Set();
+          if (legacyDet.open) kcState.openLegacyTimbreClipIds.add(Number(clip.clip_index));
+          else kcState.openLegacyTimbreClipIds.delete(Number(clip.clip_index));
+        }});
+        const legacySum = document.createElement("summary");
+        legacySum.className = "kc-legacy-timbre-summary";
+        const legacyTitle = document.createElement("span");
+        legacyTitle.textContent = "Legacy Timbre Reference (Advanced)";
+        legacySum.appendChild(legacyTitle);
+        const curLegacyCount = (clip.voice_references || []).length;
+        if (curLegacyCount > 0) {{
+          const lcnt = document.createElement("span");
+          lcnt.className = "meta-chip";
+          lcnt.textContent = `${{curLegacyCount}} attached`;
+          legacySum.appendChild(lcnt);
+        }}
+        legacyDet.appendChild(legacySum);
+
+        const legacyBody = document.createElement("div");
+        legacyBody.className = "kc-legacy-timbre-body";
+
+        if (curLegacyCount > 0) {{
+          const legacyPills = document.createElement("div");
+          legacyPills.className = "ref-pills";
+          (clip.voice_references || []).forEach((vr, vIdx) => {{
+            const aslot = vr.audio_slot || (vIdx + 1);
+            const stag = vr.speaker_tag || `S${{aslot}}`;
+            const targetText = vr.target_role === "subject" && vr.target_subject_slot
+              ? `<Subject ${{vr.target_subject_slot}}>`
+              : "Narrator";
+            const vp = document.createElement("span");
+            vp.className = "ref-pill voice";
+            const vStrong = document.createElement("strong");
+            vStrong.textContent = `<Audio ${{aslot}}>`;
+            vp.appendChild(vStrong);
+            vp.appendChild(document.createTextNode(` → ${{targetText}} (${{stag}}) ${{vr.display_name || vr.voice_label || vr.drive_name || ""}}`));
+            const rmVBtn = document.createElement("button");
+            rmVBtn.type = "button";
+            rmVBtn.className = "ref-pill-rm";
+            rmVBtn.title = "Detach voice reference from this clip and re-compact <Audio 1..M>";
+            rmVBtn.textContent = "×";
+            rmVBtn.addEventListener("click", () => {{
+              clip.voice_references = (clip.voice_references || []).filter((_, j) => j !== vIdx);
+              if (!clip.voice_references.length && !clip.dialogue_mode) {{
+                clip.dialogue_mode = "dialogue_allowed";
+              }}
+              recompactClipReferencesAndPrompt(clip);
+              syncKcDraftDialogueMode();
+              renderKcDraft();
+            }});
+            vp.appendChild(rmVBtn);
+            legacyPills.appendChild(vp);
+          }});
+          legacyBody.appendChild(legacyPills);
+        }}
+
+        const vbar = document.createElement("div");
+        vbar.className = "clip-attach-bar";
+        const existingVIds = new Set((clip.voice_references || []).map((vr) => vr.drive_file_id));
+        const vCandidates = (kcState.voices || []).filter((v) => !existingVIds.has(v.id));
+        const currVLen = (clip.voice_references || []).length;
+        const currTotal = (clip.references || []).length + currVLen;
+        if (vCandidates.length && currVLen < 3 && currTotal < 12) {{
+          const vSel = document.createElement("select");
+          vSel.setAttribute("aria-label", `Legacy voice sample for Clip ${{clip.clip_index}}`);
+          for (const v of vCandidates) {{
+            const opt = document.createElement("option");
+            opt.value = v.id;
+            const vLbl = v.display_name || v.voice_label || v.name;
+            opt.textContent = `${{vLbl}} (${{v.format || "AUDIO"}})`;
+            vSel.appendChild(opt);
+          }}
+          const targetSel = document.createElement("select");
+          targetSel.setAttribute("aria-label", `Legacy voice target for Clip ${{clip.clip_index}}`);
+          const personRefs = (clip.references || []).filter((r) => (r.kind || "person") === "person");
+          for (const pr of personRefs) {{
+            const opt = document.createElement("option");
+            opt.value = `subject:${{pr.picture_slot}}:${{pr.drive_file_id || ""}}`;
+            opt.textContent = `<Subject ${{pr.picture_slot}}> · ${{pr.drive_name || "person"}}`;
+            targetSel.appendChild(opt);
+          }}
+          const narrOpt = document.createElement("option");
+          narrOpt.value = "narrator";
+          narrOpt.textContent = "Off-Screen Narrator";
+          targetSel.appendChild(narrOpt);
+
+          const langSel = document.createElement("select");
+          langSel.setAttribute("aria-label", `Legacy voice language for Clip ${{clip.clip_index}}`);
+          for (const lang of VOICE_LANGUAGES) {{
+            const opt = document.createElement("option");
+            opt.value = lang;
+            opt.textContent = lang;
+            if (lang === "English") opt.selected = true;
+            langSel.appendChild(opt);
+          }}
+
+          const confirmVBtn = document.createElement("button");
+          confirmVBtn.type = "button";
+          confirmVBtn.className = "btn-xs btn-violet";
+          confirmVBtn.dataset.action = "attach-legacy-voice-submit";
+          confirmVBtn.textContent = "Attach Voice & Re-Compact";
+          confirmVBtn.addEventListener("click", () => {{
+            const chosen = vCandidates.find((v) => v.id === vSel.value);
+            if (!chosen) return;
+            const tVal = targetSel.value || "narrator";
+            let tRole = "narrator";
+            let tSlot = null;
+            let tSubjId = null;
+            if (tVal.startsWith("subject:")) {{
+              const parts = tVal.split(":");
+              tRole = "subject";
+              tSlot = parseInt(parts[1], 10) || 1;
+              tSubjId = parts.slice(2).join(":") || null;
+            }}
+            const cleanLbl = chosen.display_name || chosen.voice_label || String(chosen.name || "voice").replace(/\\.[^.]+$/, "").replace(/[_-]+/g, " ");
+            clip.voice_references = (clip.voice_references || []).slice();
+            clip.voice_references.push({{
+              audio_slot: clip.voice_references.length + 1,
+              speaker_tag: `S${{clip.voice_references.length + 1}}`,
+              kind: "voice",
+              category: "voices",
+              voice_id: chosen.voice_id || null,
+              display_name: chosen.display_name || null,
+              structured: Boolean(chosen.structured),
+              voice_label: cleanLbl,
+              target_role: tRole,
+              target_subject_slot: tSlot,
+              target_subject_id: tSubjId,
+              language: langSel.value || chosen.language || "English",
+              object_path: chosen.object_path || "",
+              gcs_uri: chosen.gcs_uri || "",
+              drive_file_id: chosen.id,
+              drive_name: chosen.name,
+              drive_rel_path: chosen.object_path || chosen.drive_rel_path || `${{(state.status && state.status.refs_root_name) || "{DEFAULT_REFS_ROOT_NAME}"}}/voices/${{chosen.name}}`,
+              duration_sec: chosen.duration_sec || null,
+            }});
+            clip.dialogue_mode = "dialogue_allowed";
+            syncKcDraftDialogueMode();
+            recompactClipReferencesAndPrompt(clip);
+            if (kcState.openLegacyTimbreClipIds) kcState.openLegacyTimbreClipIds.add(Number(clip.clip_index));
+            renderKcDraft();
+          }});
+          vbar.appendChild(vSel);
+          vbar.appendChild(targetSel);
+          vbar.appendChild(langSel);
+          vbar.appendChild(confirmVBtn);
+        }} else {{
+          const msg = document.createElement("span");
+          msg.style.color = "var(--text-muted)";
+          if (currVLen >= 3) {{
+            msg.textContent = "Max 3 voice references (<Audio 1..3>) reached for this clip.";
+          }} else if (currTotal >= 12) {{
+            msg.textContent = "Max 12 combined visual + audio references reached for this clip.";
+          }} else {{
+            msg.textContent = "No unattached voice samples available. Upload voices in Reference Library -> Voices.";
+          }}
+          vbar.appendChild(msg);
+        }}
+        legacyBody.appendChild(vbar);
+        legacyDet.appendChild(legacyBody);
+        body.appendChild(legacyDet);
+      }}
 
       if (kcState.attachingClipIndex === clip.clip_index) {{
         const bar = document.createElement("div");
@@ -17388,108 +17888,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           bar.appendChild(msg);
         }}
         body.appendChild(bar);
-      }}
-
-      if (kcState.attachingVoiceClipIndex === clip.clip_index) {{
-        const vbar = document.createElement("div");
-        vbar.className = "clip-attach-bar";
-        const existingVIds = new Set((clip.voice_references || []).map((vr) => vr.drive_file_id));
-        const vCandidates = (kcState.voices || []).filter((v) => !existingVIds.has(v.id));
-        const currVLen = (clip.voice_references || []).length;
-        const currTotal = (clip.references || []).length + currVLen;
-        if (vCandidates.length && currVLen < 3 && currTotal < 12) {{
-          const vSel = document.createElement("select");
-          for (const v of vCandidates) {{
-            const opt = document.createElement("option");
-            opt.value = v.id;
-            const vLbl = v.display_name || v.voice_label || v.name;
-            opt.textContent = `${{vLbl}} (${{v.format || "AUDIO"}})`;
-            vSel.appendChild(opt);
-          }}
-          const targetSel = document.createElement("select");
-          const personRefs = (clip.references || []).filter((r) => (r.kind || "person") === "person");
-          for (const pr of personRefs) {{
-            const opt = document.createElement("option");
-            opt.value = `subject:${{pr.picture_slot}}:${{pr.drive_file_id || ""}}`;
-            opt.textContent = `<Subject ${{pr.picture_slot}}> · ${{pr.drive_name || "person"}}`;
-            targetSel.appendChild(opt);
-          }}
-          const narrOpt = document.createElement("option");
-          narrOpt.value = "narrator";
-          narrOpt.textContent = "Off-Screen Narrator";
-          targetSel.appendChild(narrOpt);
-
-          const langSel = document.createElement("select");
-          for (const lang of VOICE_LANGUAGES) {{
-            const opt = document.createElement("option");
-            opt.value = lang;
-            opt.textContent = lang;
-            if (lang === "English") opt.selected = true;
-            langSel.appendChild(opt);
-          }}
-
-          const confirmVBtn = document.createElement("button");
-          confirmVBtn.type = "button";
-          confirmVBtn.className = "btn-xs btn-violet";
-          confirmVBtn.textContent = "Attach Voice & Re-Compact";
-          confirmVBtn.addEventListener("click", () => {{
-            const chosen = vCandidates.find((v) => v.id === vSel.value);
-            if (!chosen) return;
-            const tVal = targetSel.value || "narrator";
-            let tRole = "narrator";
-            let tSlot = null;
-            let tSubjId = null;
-            if (tVal.startsWith("subject:")) {{
-              const parts = tVal.split(":");
-              tRole = "subject";
-              tSlot = parseInt(parts[1], 10) || 1;
-              tSubjId = parts.slice(2).join(":") || null;
-            }}
-            const cleanLbl = chosen.display_name || chosen.voice_label || String(chosen.name || "voice").replace(/\\.[^.]+$/, "").replace(/[_-]+/g, " ");
-            clip.voice_references = (clip.voice_references || []).slice();
-            clip.voice_references.push({{
-              audio_slot: clip.voice_references.length + 1,
-              speaker_tag: `S${{clip.voice_references.length + 1}}`,
-              kind: "voice",
-              category: "voices",
-              voice_id: chosen.voice_id || null,
-              display_name: chosen.display_name || null,
-              structured: Boolean(chosen.structured),
-              voice_label: cleanLbl,
-              target_role: tRole,
-              target_subject_slot: tSlot,
-              target_subject_id: tSubjId,
-              language: langSel.value || chosen.language || "English",
-              object_path: chosen.object_path || "",
-              gcs_uri: chosen.gcs_uri || "",
-              drive_file_id: chosen.id,
-              drive_name: chosen.name,
-              drive_rel_path: chosen.object_path || chosen.drive_rel_path || `${{(state.status && state.status.refs_root_name) || "{DEFAULT_REFS_ROOT_NAME}"}}/voices/${{chosen.name}}`,
-              duration_sec: chosen.duration_sec || null,
-            }});
-            clip.dialogue_mode = "dialogue_allowed";
-            syncKcDraftDialogueMode();
-            recompactClipReferencesAndPrompt(clip);
-            kcState.attachingVoiceClipIndex = null;
-            renderKcDraft();
-          }});
-          vbar.appendChild(vSel);
-          vbar.appendChild(targetSel);
-          vbar.appendChild(langSel);
-          vbar.appendChild(confirmVBtn);
-        }} else {{
-          const msg = document.createElement("span");
-          msg.style.color = "var(--text-muted)";
-          if (currVLen >= 3) {{
-            msg.textContent = "Max 3 voice references (<Audio 1..3>) reached for this clip.";
-          }} else if (currTotal >= 12) {{
-            msg.textContent = "Max 12 combined visual + audio references reached for this clip.";
-          }} else {{
-            msg.textContent = "No unattached voice samples available. Upload voices in panel 4 or Reference Library -> Voices.";
-          }}
-          vbar.appendChild(msg);
-        }}
-        body.appendChild(vbar);
       }}
 
       promptArea.addEventListener("input", () => {{
@@ -17556,6 +17954,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       kcState.pinningSeedId = null;
       kcState.attachingClipIndex = null;
       kcState.attachingVoiceClipIndex = null;
+      if (kcState.openLegacyTimbreClipIds) kcState.openLegacyTimbreClipIds.clear();
       if ($("kcPremiseInput")) $("kcPremiseInput").value = "";
     }}
     try {{
@@ -18273,6 +18672,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   }}
   if ($("wsTabVoiceStudio")) {{
     $("wsTabVoiceStudio").addEventListener("click", () => setStudioWorkspace("voice"));
+  }}
+  if ($("wsTabBatchBacklog")) {{
+    $("wsTabBatchBacklog").addEventListener("click", () => setStudioWorkspace("batch"));
   }}
   $("kcToggleBibleBtn").addEventListener("click", () => {{
     const drawer = $("chAestheticEditorDrawer");
@@ -19106,6 +19508,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     kcState.draft = null;
     kcState.attachingClipIndex = null;
     kcState.attachingVoiceClipIndex = null;
+    if (kcState.openLegacyTimbreClipIds) kcState.openLegacyTimbreClipIds.clear();
     kcState.videoTitle = "";
     kcState.videoCreator = "";
     kcState.videoDescription = "";
@@ -19141,6 +19544,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       updateKcApproveBar();
     }}
   }});
+  if ($("kcPublishQueueBtn")) {{
+    $("kcPublishQueueBtn").addEventListener("click", publishAndEnqueueEpisode);
+  }}
   if ($("kcOpenColabTabBtn")) {{
     $("kcOpenColabTabBtn").addEventListener("click", () => {{
       launchKcColabRun("open_tab", {{ fromDraft: true, buttonEl: $("kcOpenColabTabBtn") }});
@@ -25081,12 +25487,1090 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   }}
   if ($("kcPickTakeModal")) $("kcPickTakeModal").addEventListener("click", (ev) => {{ if (ev.target === $("kcPickTakeModal")) closeKcPickTakeModal(); }});
 
+  // =========================================================================
+  // Cross-Channel Batch Backlog Control Surface & Episode Queueing Controller
+  // =========================================================================
+  const BB_PAGE_SIZE = 25;
+  const bbState = {{
+    loaded: false,
+    loading: false,
+    reqSeq: 0,
+    statusFilter: "all",
+    channelFilter: "all",
+    page: 1,
+    counts: {{
+      queued_count: 0,
+      pending_compile_count: 0,
+      active_leased_count: 0,
+      failed_count: 0,
+      completed_count: 0,
+      cancelled_count: 0,
+      eligible_gpu_count: 0,
+    }},
+    channels: [],
+    episodes: [],
+    lastGoodEpisodes: [],
+    autorun: null,
+    autoContinue: false,
+    gcsWarning: null,
+    expandedVideoJobIds: new Set(),
+    launching: false,
+    stopping: false,
+    mutatingJobIds: new Set(),
+    viewPollTimer: null,
+    badgePollTimer: null,
+  }};
+
+  function fmtElapsedHM(totalSec) {{
+    const s = Math.max(0, Math.floor(Number(totalSec || 0)));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const rem = s % 60;
+    if (h > 0) return `${{h}}h ${{String(m).padStart(2, "0")}}m`;
+    if (m > 0) return `${{m}}m ${{String(rem).padStart(2, "0")}}s`;
+    return `${{rem}}s`;
+  }}
+
+  function resolveBatchWorkerUiState(autorun) {{
+    const epSlot = (autorun && autorun.workers && autorun.workers.episodes) || autorun || {{}};
+    const sv = String(epSlot.supervisor_state || (autorun && autorun.supervisor_state) || "IDLE").toUpperCase();
+    const st = String(epSlot.state || (autorun && autorun.state) || "idle").toLowerCase();
+    const circuitOpen = Boolean(
+      epSlot.circuit_open
+      || epSlot.circuit_breaker_open
+      || (autorun && (autorun.circuit_open || autorun.circuit_breaker_open))
+      || sv === "HALTED_CIRCUIT_OPEN"
+    );
+    const localActive = Boolean(epSlot.active || (autorun && autorun.active));
+    const remoteActive = Boolean(!localActive && autorun && autorun.remote_active_job);
+    if (st === "stopping") {{
+      return {{ key: "stopping", label: "Stopping", cls: "state-stopping", remote: false, isRunning: true }};
+    }}
+    if (circuitOpen) {{
+      return {{ key: "circuit_open", label: "Halted — Circuit Breaker", cls: "state-circuit", remote: false, isRunning: false }};
+    }}
+    if (sv === "LAUNCHING_SESSION") {{
+      return {{ key: "launching", label: "Booting Colab", cls: "state-booting", remote: false, isRunning: true }};
+    }}
+    if (sv === "DRAINING_ACTIVE") {{
+      return {{ key: "draining", label: "Draining", cls: "state-draining", remote: false, isRunning: true }};
+    }}
+    if (sv === "COOLDOWN") {{
+      return {{ key: "cooldown", label: "Cooling Down for Next Session", cls: "state-cooldown", remote: false, isRunning: true }};
+    }}
+    if (sv === "STOPPED_BY_USER") {{
+      return {{ key: "stopped", label: "Stopped", cls: "state-paused", remote: false, isRunning: false }};
+    }}
+    if (sv === "PAUSED_BACKLOG_REMAINING") {{
+      return {{ key: "paused", label: "Paused (Backlog Remaining)", cls: "state-paused", remote: false, isRunning: false }};
+    }}
+    if (remoteActive) {{
+      return {{ key: "draining_remote", label: "Draining", cls: "state-draining", remote: true, isRunning: true }};
+    }}
+    return {{ key: "idle", label: "Idle", cls: "state-idle", remote: false, isRunning: false }};
+  }}
+
+  function renderBatchBacklogBadge() {{
+    const badge = $("wsBatchBacklogBadge");
+    if (!badge) return;
+    const c = bbState.counts || {{}};
+    const queued = Number(c.queued_count || 0) + Number(c.pending_compile_count || 0);
+    const running = Number(c.active_leased_count || 0);
+    const activeTotal = queued + running;
+    badge.dataset.queuedCount = String(queued);
+    badge.dataset.runningCount = String(running);
+    badge.dataset.activeCount = String(activeTotal);
+    badge.classList.toggle("is-running", running > 0);
+    badge.classList.toggle("has-queued", running === 0 && queued > 0);
+    if (running > 0 && queued > 0) {{
+      badge.textContent = `${{running}} running · ${{queued}} queued`;
+    }} else if (running > 0) {{
+      badge.textContent = `${{running}} running`;
+    }} else {{
+      badge.textContent = String(queued);
+    }}
+  }}
+
+  function syncAutoContinueCheckboxFromAutorun(autorun) {{
+    if (!autorun || typeof autorun !== "object") return;
+    const epSlot = (autorun.workers && autorun.workers.episodes) || autorun;
+    if (typeof epSlot.auto_continue === "boolean") {{
+      bbState.autoContinue = epSlot.auto_continue;
+    }}
+    const cb = $("batchBacklogAutoContinueCheck");
+    if (cb) cb.checked = Boolean(bbState.autoContinue);
+  }}
+
+  function applyBatchBacklogDemandSnapshot(demand, autorun) {{
+    if (demand && typeof demand === "object" && demand.episodes && typeof demand.episodes === "object") {{
+      bbState.counts = Object.assign({{}}, bbState.counts, demand.episodes);
+    }}
+    if (autorun && typeof autorun === "object") {{
+      bbState.autorun = autorun;
+      syncAutoContinueCheckboxFromAutorun(autorun);
+    }}
+    renderBatchBacklogBadge();
+    if (kcState.activeWorkspace === "batch") {{
+      renderBatchBacklogSummary();
+      renderBatchBacklogControls();
+      renderBatchBacklogTelemetry();
+    }}
+  }}
+
+  function renderBatchBacklogSummary() {{
+    const c = bbState.counts || {{}};
+    const queued = Number(c.queued_count || 0) + Number(c.pending_compile_count || 0);
+    const running = Number(c.active_leased_count || 0);
+    const failed = Number(c.failed_count || 0);
+    const completed = Number(c.completed_count || 0);
+    if ($("bbCountQueued")) $("bbCountQueued").textContent = String(queued);
+    if ($("bbCountRunning")) $("bbCountRunning").textContent = String(running);
+    if ($("bbCountFailed")) $("bbCountFailed").textContent = String(failed);
+    if ($("bbCountCompleted")) $("bbCountCompleted").textContent = String(completed);
+
+    const uiSt = resolveBatchWorkerUiState(bbState.autorun);
+    const pill = $("bbWorkerStatePill");
+    if (pill) {{
+      pill.className = `bb-worker-pill ${{uiSt.cls}}`;
+      pill.dataset.workerState = uiSt.key;
+      pill.textContent = uiSt.label;
+    }}
+    const remTag = $("bbWorkerRemoteTag");
+    if (remTag) {{
+      remTag.style.display = uiSt.remote ? "inline-flex" : "none";
+    }}
+
+    const warnBanner = $("bbGcsWarningBanner");
+    const warnText = $("bbGcsWarningText");
+    if (warnBanner && warnText) {{
+      if (bbState.gcsWarning) {{
+        const wcode = bbState.gcsWarning.code || "GCS_UNAVAILABLE";
+        const wmsg = bbState.gcsWarning.message || "Transient GCS read error.";
+        warnText.textContent = `GCS Sync Warning (${{wcode}}): ${{wmsg}} — local supervisor state remains intact.`;
+        warnBanner.hidden = false;
+      }} else {{
+        warnText.textContent = "";
+        warnBanner.hidden = true;
+      }}
+    }}
+  }}
+
+  function renderBatchBacklogControls() {{
+    const ar = bbState.autorun || {{}};
+    const epSlot = (ar.workers && ar.workers.episodes) || ar;
+    const sv = String(epSlot.supervisor_state || ar.supervisor_state || "IDLE").toUpperCase();
+    const localBusy = Boolean(
+      epSlot.active
+      || ar.active
+      || sv === "LAUNCHING_SESSION"
+      || sv === "DRAINING_ACTIVE"
+      || sv === "COOLDOWN"
+    );
+    const startBtn = $("batchBacklogStartBtn");
+    if (startBtn) {{
+      startBtn.disabled = Boolean(bbState.launching || localBusy);
+      startBtn.textContent = bbState.launching
+        ? "Starting..."
+        : (localBusy ? "Backlog Auto-Run Active..." : "Start Backlog Auto-Run ▶");
+    }}
+    const acCb = $("batchBacklogAutoContinueCheck");
+    if (acCb) {{
+      acCb.checked = Boolean(bbState.autoContinue);
+    }}
+    const openBtn = $("batchBacklogOpenColabBtn");
+    if (openBtn) {{
+      openBtn.disabled = Boolean(bbState.launching);
+    }}
+    const stopBtn = $("batchBacklogStopBtn");
+    if (stopBtn) {{
+      const canStop = Boolean(localBusy || bbState.autoContinue || epSlot.auto_continue);
+      stopBtn.disabled = Boolean(bbState.stopping || !canStop);
+      stopBtn.textContent = bbState.stopping ? "Stopping..." : "Stop Backlog Runner";
+    }}
+  }}
+
+  function renderBatchBacklogTelemetry() {{
+    const card = $("bbTelemetryCard");
+    if (!card) return;
+    const ar = bbState.autorun || {{}};
+    const epSlot = (ar.workers && ar.workers.episodes) || ar;
+    const sv = String(epSlot.supervisor_state || ar.supervisor_state || "IDLE").toUpperCase();
+    const st = String(epSlot.state || ar.state || "idle").toLowerCase();
+    const circuitOpen = Boolean(
+      epSlot.circuit_open
+      || epSlot.circuit_breaker_open
+      || ar.circuit_open
+      || ar.circuit_breaker_open
+      || sv === "HALTED_CIRCUIT_OPEN"
+    );
+    const remoteJob = (!epSlot.active && !ar.active && ar.remote_active_job) ? ar.remote_active_job : null;
+    const showCard = Boolean(
+      sv === "LAUNCHING_SESSION"
+      || sv === "DRAINING_ACTIVE"
+      || sv === "COOLDOWN"
+      || st === "stopping"
+      || circuitOpen
+      || remoteJob
+    );
+    card.hidden = !showCard;
+    if (!showCard) return;
+
+    const sessionNum = Number(epSlot.session_number || ar.session_number || 0);
+    if ($("bbTelemetrySession")) {{
+      $("bbTelemetrySession").textContent = sessionNum >= 1
+        ? `Session #${{sessionNum}}`
+        : (remoteJob ? "Remote Colab Session" : "Session #1");
+    }}
+
+    const actCh = epSlot.active_channel_id || ar.active_channel_id || (remoteJob && remoteJob.channel_id) || "—";
+    const actEpId = epSlot.active_episode_id || ar.active_episode_id || (remoteJob && (remoteJob.episode_id || remoteJob.target_id)) || "";
+    const matchedJob = actEpId
+      ? (bbState.episodes.concat(bbState.lastGoodEpisodes)).find(
+          (j) => (j.episode_id === actEpId || j.target_id === actEpId) && (!actCh || actCh === "—" || j.channel_id === actCh)
+        )
+      : null;
+    const actTitle = (matchedJob && matchedJob.title) || (remoteJob && remoteJob.title) || "";
+    const actEpLabel = actEpId
+      ? (actTitle && actTitle !== actEpId ? `${{actEpId}} · ${{actTitle}}` : actEpId)
+      : "Waiting for next episode...";
+
+    if ($("bbTelemetryChannel")) $("bbTelemetryChannel").textContent = String(actCh);
+    if ($("bbTelemetryEpisode")) $("bbTelemetryEpisode").textContent = actEpLabel;
+
+    const clipIdx = Number(epSlot.active_clip_index || ar.active_clip_index || (remoteJob && remoteJob.active_clip_index) || 0);
+    const clipTot = Number(epSlot.active_clip_total || ar.active_clip_total || (remoteJob && remoteJob.clip_count) || 0);
+    if ($("bbTelemetryClip")) {{
+      $("bbTelemetryClip").textContent = clipTot > 0
+        ? `Clip ${{clipIdx}} / ${{clipTot}}`
+        : (sv === "LAUNCHING_SESSION" ? "Booting Colab runtime..." : "—");
+    }}
+    if ($("bbTelemetryProgressFill")) {{
+      const pct = clipTot > 0 ? Math.max(0, Math.min(100, Math.round((clipIdx / clipTot) * 100))) : 0;
+      $("bbTelemetryProgressFill").style.width = `${{pct}}%`;
+    }}
+
+    const elapsedSec = Number(epSlot.session_elapsed_sec ?? ar.session_elapsed_sec ?? 0);
+    const softLimitSec = Number(epSlot.session_soft_limit_sec || ar.session_soft_limit_sec || 36000);
+    if ($("bbTelemetryElapsed")) {{
+      $("bbTelemetryElapsed").textContent = `${{fmtElapsedHM(elapsedSec)}} / ${{fmtElapsedHM(softLimitSec)}}`;
+    }}
+
+    const cumEps = Number(epSlot.cumulative_episodes_completed ?? epSlot.episodes_completed_this_run ?? ar.cumulative_episodes_completed ?? 0);
+    const cumClips = Number(epSlot.cumulative_clips_rendered ?? epSlot.clips_rendered_this_run ?? ar.cumulative_clips_rendered ?? 0);
+    if ($("bbTelemetryCompleted")) {{
+      $("bbTelemetryCompleted").textContent = cumClips > 0
+        ? `Episodes completed: ${{cumEps}} (${{cumClips}} clips)`
+        : `Episodes completed: ${{cumEps}}`;
+    }}
+
+    const cdBanner = $("bbTelemetryCooldown");
+    if (cdBanner) {{
+      if (sv === "COOLDOWN") {{
+        const rem = Math.max(0, Math.ceil(Number(epSlot.cooldown_remaining_sec ?? ar.cooldown_remaining_sec ?? 0)));
+        cdBanner.textContent = `Cooling down for next session — launching Session #${{Math.max(2, sessionNum + 1)}} in ${{rem}}s`;
+        cdBanner.hidden = false;
+      }} else {{
+        cdBanner.textContent = "";
+        cdBanner.hidden = true;
+      }}
+    }}
+
+    const cbBox = $("bbCircuitBreakerBox");
+    if (cbBox) {{
+      cbBox.hidden = !circuitOpen;
+      if (circuitOpen) {{
+        const code = epSlot.circuit_breaker_code || ar.circuit_breaker_code || "BATCH_AUTOCONTINUE_CIRCUIT_OPEN";
+        const reason = epSlot.circuit_reason || ar.circuit_reason || "Auto-Continue halted after consecutive zero-progress Colab sessions.";
+        const streak = Number(epSlot.consecutive_zero_progress ?? ar.consecutive_zero_progress ?? 0);
+        const maxStreak = Number(epSlot.max_zero_progress_sessions || ar.max_zero_progress_sessions || 3);
+        const failures = Array.isArray(epSlot.last_failures) && epSlot.last_failures.length
+          ? epSlot.last_failures
+          : (Array.isArray(epSlot.last_failure_causes) && epSlot.last_failure_causes.length
+            ? epSlot.last_failure_causes
+            : (Array.isArray(ar.last_failures) ? ar.last_failures : []));
+        if ($("bbCircuitCode")) $("bbCircuitCode").textContent = String(code);
+        if ($("bbCircuitStreak")) $("bbCircuitStreak").textContent = `${{streak}} / ${{maxStreak}} zero-progress sessions`;
+        if ($("bbCircuitReason")) $("bbCircuitReason").textContent = String(reason);
+        const ul = $("bbCircuitFailures");
+        if (ul) {{
+          ul.textContent = "";
+          failures.slice(-3).forEach((cause) => {{
+            const li = document.createElement("li");
+            if (cause && typeof cause === "object") {{
+              const cc = cause.code ? `[${{cause.code}}] ` : "";
+              li.textContent = `${{cc}}${{cause.message || cause.reason || JSON.stringify(cause)}}`;
+            }} else {{
+              li.textContent = String(cause || "");
+            }}
+            ul.appendChild(li);
+          }});
+        }}
+      }}
+    }}
+  }}
+
+  function renderBatchBacklogChannelFilter() {{
+    const sel = $("bbChannelFilterSelect");
+    if (!sel) return;
+    const chSet = new Set();
+    (bbState.channels || []).forEach((c) => {{
+      const s = String(c || "").trim().toLowerCase();
+      if (s) chSet.add(s);
+    }});
+    (kcState.channels || []).forEach((ch) => {{
+      if (ch && ch.channel_id && String(ch.channel_kind || "ref2va").toLowerCase() !== "character_swap") {{
+        chSet.add(String(ch.channel_id).trim().toLowerCase());
+      }}
+    }});
+    if (bbState.channelFilter && bbState.channelFilter !== "all") {{
+      chSet.add(bbState.channelFilter);
+    }}
+    const sorted = Array.from(chSet).sort();
+    sel.textContent = "";
+    const allOpt = document.createElement("option");
+    allOpt.value = "all";
+    allOpt.textContent = "All Channels";
+    sel.appendChild(allOpt);
+    sorted.forEach((cid) => {{
+      const opt = document.createElement("option");
+      opt.value = cid;
+      opt.textContent = cid;
+      sel.appendChild(opt);
+    }});
+    sel.value = bbState.channelFilter || "all";
+
+    const grp = $("bbStatusFilterGroup");
+    if (grp) {{
+      grp.querySelectorAll("button[data-bb-status]").forEach((b) => {{
+        const active = (b.dataset.bbStatus || "all") === (bbState.statusFilter || "all");
+        b.className = active ? "btn-xs btn-amber" : "btn-xs btn-ghost";
+      }});
+    }}
+  }}
+
+  function formatBatchJobStateUi(job) {{
+    const st = String((job && job.state) || "QUEUED").toUpperCase();
+    if (st === "QUEUED" || st === "PENDING_COMPILE") {{
+      return {{ label: st === "PENDING_COMPILE" ? "Compiling" : "Queued", cls: "st-queued", rowCls: "" }};
+    }}
+    if (st === "CLAIMED" || st === "RENDERING" || st === "POST_PROCESSING") {{
+      const prog = (job && job.progress) || {{}};
+      const cur = Number(prog.active_clip_index || prog.clip_current || job.active_clip_index || 0);
+      const tot = Number(prog.clip_total || job.clip_count || 0);
+      const suffix = tot > 0 && cur > 0 ? ` · Clip ${{cur}} / ${{tot}}` : "";
+      return {{ label: `Running${{suffix}}`, cls: "st-running", rowCls: "is-running" }};
+    }}
+    if (st === "COMPLETED") {{
+      return {{ label: "Completed", cls: "st-completed", rowCls: "" }};
+    }}
+    if (st === "FAILED") {{
+      return {{ label: "Failed", cls: "st-failed", rowCls: "is-failed" }};
+    }}
+    if (st === "CANCELLED") {{
+      return {{ label: "Cancelled", cls: "st-cancelled", rowCls: "" }};
+    }}
+    return {{ label: st, cls: "", rowCls: "" }};
+  }}
+
+  function renderBatchBacklogList() {{
+    const listEl = $("bbJobsList");
+    const countEl = $("bbListCountTag");
+    const pagBar = $("bbPaginationBar");
+    const prevBtn = $("bbPagePrevBtn");
+    const nextBtn = $("bbPageNextBtn");
+    const pageInd = $("bbPageIndicator");
+    if (!listEl) return;
+
+    const allJobs = Array.isArray(bbState.episodes) ? bbState.episodes : [];
+    const total = allJobs.length;
+    const totalPages = Math.max(1, Math.ceil(total / BB_PAGE_SIZE));
+    if (bbState.page > totalPages) bbState.page = totalPages;
+    if (bbState.page < 1) bbState.page = 1;
+
+    const startIdx = (bbState.page - 1) * BB_PAGE_SIZE;
+    const pageJobs = allJobs.slice(startIdx, startIdx + BB_PAGE_SIZE);
+
+    if (countEl) {{
+      if (total === 0) {{
+        countEl.textContent = "Showing 0 items";
+      }} else {{
+        countEl.textContent = `Showing ${{startIdx + 1}}–${{startIdx + pageJobs.length}} of ${{total}} item${{total === 1 ? "" : "s"}}`;
+      }}
+    }}
+
+    if (pagBar) {{
+      pagBar.hidden = totalPages <= 1;
+      if (prevBtn) prevBtn.disabled = bbState.page <= 1;
+      if (nextBtn) nextBtn.disabled = bbState.page >= totalPages;
+      if (pageInd) pageInd.textContent = `Page ${{bbState.page}} / ${{totalPages}}`;
+    }}
+
+    listEl.textContent = "";
+    if (!pageJobs.length) {{
+      const empty = document.createElement("div");
+      empty.className = "empty-state";
+      const h3 = document.createElement("h3");
+      const p = document.createElement("p");
+      if (bbState.statusFilter !== "all" || bbState.channelFilter !== "all") {{
+        h3.textContent = "No Matching Backlog Items";
+        p.textContent = "Try switching the Status or Channel filter back to All.";
+      }} else {{
+        h3.textContent = "No Episodes in Batch Backlog";
+        p.textContent = "Author an episode in Channels Studio and click Publish & Add to Batch Queue to queue episodes across any channel.";
+      }}
+      empty.appendChild(h3);
+      empty.appendChild(p);
+      listEl.appendChild(empty);
+      return;
+    }}
+
+    for (const job of pageJobs) {{
+      const jid = String(job.batch_job_id || "");
+      const stUpper = String(job.state || "QUEUED").toUpperCase();
+      const stUi = formatBatchJobStateUi(job);
+      const isMutating = bbState.mutatingJobIds.has(jid);
+
+      const row = document.createElement("div");
+      row.className = `bb-job-row ${{stUi.rowCls}}`.trim();
+      row.dataset.batchJobId = jid;
+      row.dataset.jobState = stUpper;
+      row.dataset.channelId = String(job.channel_id || "");
+
+      const top = document.createElement("div");
+      top.className = "bb-job-top";
+
+      const left = document.createElement("div");
+      left.className = "bb-job-left";
+
+      const ord = document.createElement("span");
+      const qPos = job.queue_position ?? job.fifo_position;
+      if (qPos !== null && qPos !== undefined && Number(qPos) >= 1) {{
+        ord.className = "bb-job-order";
+        ord.textContent = `#${{qPos}}`;
+      }} else {{
+        ord.className = "bb-job-order is-terminal";
+        ord.textContent = fmtDate(job.completed_at || job.updated_at || job.queued_at) || "Terminal";
+      }}
+      left.appendChild(ord);
+
+      const ident = document.createElement("div");
+      ident.className = "bb-job-ident";
+
+      const titleRow = document.createElement("div");
+      titleRow.className = "bb-job-title-row";
+
+      const chBadge = document.createElement("span");
+      chBadge.className = "bb-channel-badge";
+      chBadge.textContent = String(job.channel_id || "unknown");
+      titleRow.appendChild(chBadge);
+
+      const epId = String(job.episode_id || job.target_id || jid);
+      const titleText = String(job.title || "").trim() || epId;
+      const titleSpan = document.createElement("span");
+      titleSpan.className = "bb-job-title";
+      titleSpan.textContent = titleText;
+      titleRow.appendChild(titleSpan);
+
+      if (epId && epId !== titleText) {{
+        const epIdSpan = document.createElement("span");
+        epIdSpan.className = "bb-job-ep-id";
+        epIdSpan.textContent = epId;
+        titleRow.appendChild(epIdSpan);
+      }}
+      ident.appendChild(titleRow);
+
+      const summaryTxt = String(job.summary || "").trim();
+      if (summaryTxt && summaryTxt !== titleText) {{
+        const sumEl = document.createElement("div");
+        sumEl.className = "bb-job-summary";
+        sumEl.textContent = summaryTxt.length > 180 ? `${{summaryTxt.slice(0, 177)}}...` : summaryTxt;
+        ident.appendChild(sumEl);
+      }}
+
+      const specs = document.createElement("div");
+      specs.className = "bb-job-specs";
+
+      const clipCount = Number(job.clip_count || job.total_clips || 1);
+      const rawDur = Number(job.total_duration_sec ?? job.duration_sec ?? 0);
+      const durChip = document.createElement("span");
+      durChip.className = "meta-chip";
+      durChip.textContent = rawDur > 0
+        ? `${{clipCount}} clip${{clipCount === 1 ? "" : "s"}} · ${{rawDur.toFixed(1)}}s`
+        : `${{clipCount}} clip${{clipCount === 1 ? "" : "s"}}`;
+      specs.appendChild(durChip);
+
+      const profId = String(job.render_profile_id || job.render_profile || "realism_30step");
+      const profChip = document.createElement("span");
+      profChip.className = "meta-chip";
+      profChip.textContent = profId;
+      specs.appendChild(profChip);
+
+      if (job.aspect_ratio) {{
+        const arChip = document.createElement("span");
+        arChip.className = "meta-chip";
+        arChip.textContent = String(job.aspect_ratio);
+        specs.appendChild(arChip);
+      }}
+
+      if (Boolean(job.dialogue_lock_active)) {{
+        const dlgBadge = document.createElement("span");
+        dlgBadge.className = "bb-dlg-lock-badge";
+        dlgBadge.dataset.bbDialogueLock = "true";
+        dlgBadge.textContent = "Audio-Guided Dialogue Lock";
+        specs.appendChild(dlgBadge);
+      }}
+
+      ident.appendChild(specs);
+      left.appendChild(ident);
+      top.appendChild(left);
+
+      const right = document.createElement("div");
+      right.className = "bb-job-right";
+
+      const stPill = document.createElement("span");
+      stPill.className = `bb-state-pill ${{stUi.cls}}`.trim();
+      stPill.textContent = stUi.label;
+      right.appendChild(stPill);
+
+      if (stUpper === "QUEUED" || stUpper === "PENDING_COMPILE") {{
+        const cancelBtn = document.createElement("button");
+        cancelBtn.type = "button";
+        cancelBtn.className = "btn-xs btn-danger";
+        cancelBtn.dataset.action = "bb-cancel-job";
+        cancelBtn.dataset.batchJobId = jid;
+        cancelBtn.disabled = isMutating;
+        cancelBtn.textContent = isMutating ? "Cancelling..." : "Cancel";
+        cancelBtn.addEventListener("click", () => cancelBatchBacklogJob(jid));
+        right.appendChild(cancelBtn);
+      }} else if (stUpper === "FAILED" || stUpper === "CANCELLED") {{
+        const retryBtn = document.createElement("button");
+        retryBtn.type = "button";
+        retryBtn.className = "btn-xs btn-amber";
+        retryBtn.dataset.action = "bb-retry-job";
+        retryBtn.dataset.batchJobId = jid;
+        retryBtn.disabled = isMutating;
+        retryBtn.textContent = isMutating ? "Retrying..." : "Retry";
+        retryBtn.addEventListener("click", () => retryBatchBacklogJob(jid));
+        right.appendChild(retryBtn);
+      }} else if (stUpper === "COMPLETED") {{
+        const playUrl = job.playable_url || (job.outputs && (job.outputs.playable_url || job.outputs.web_video_url || job.outputs.master_video_url)) || "";
+        if (playUrl) {{
+          const isOpen = bbState.expandedVideoJobIds.has(jid);
+          const prevBtnEl = document.createElement("button");
+          prevBtnEl.type = "button";
+          prevBtnEl.className = "btn-xs btn-blue";
+          prevBtnEl.dataset.action = "bb-toggle-video";
+          prevBtnEl.dataset.batchJobId = jid;
+          prevBtnEl.textContent = isOpen ? "Hide Video" : "Preview Video";
+          prevBtnEl.addEventListener("click", () => {{
+            if (bbState.expandedVideoJobIds.has(jid)) bbState.expandedVideoJobIds.delete(jid);
+            else bbState.expandedVideoJobIds.add(jid);
+            renderBatchBacklogList();
+          }});
+          right.appendChild(prevBtnEl);
+
+          const openA = document.createElement("a");
+          openA.href = playUrl;
+          openA.target = "_blank";
+          openA.rel = "noopener noreferrer";
+          openA.className = "btn-xs btn-ghost";
+          openA.style.textDecoration = "none";
+          openA.textContent = "Open MP4 ↗";
+          right.appendChild(openA);
+        }}
+        const gcsUrl = job.gcs_console_url || (job.outputs && job.outputs.gcs_console_url) || "";
+        if (gcsUrl) {{
+          const gcsA = document.createElement("a");
+          gcsA.href = gcsUrl;
+          gcsA.target = "_blank";
+          gcsA.rel = "noopener noreferrer";
+          gcsA.className = "btn-xs btn-ghost";
+          gcsA.style.textDecoration = "none";
+          gcsA.textContent = "GCS ↗";
+          right.appendChild(gcsA);
+        }}
+      }}
+
+      top.appendChild(right);
+      row.appendChild(top);
+
+      if (stUpper === "FAILED" && job.error && (job.error.code || job.error.message)) {{
+        const errDiv = document.createElement("div");
+        errDiv.className = "bb-error-diag";
+        const ec = job.error.code ? `[${{job.error.code}}] ` : "";
+        errDiv.textContent = `${{ec}}${{job.error.message || "Episode render failed."}}`;
+        row.appendChild(errDiv);
+      }}
+
+      if (stUpper === "COMPLETED" && bbState.expandedVideoJobIds.has(jid)) {{
+        const playUrl = job.playable_url || (job.outputs && (job.outputs.playable_url || job.outputs.web_video_url || job.outputs.master_video_url)) || "";
+        if (playUrl) {{
+          const vid = document.createElement("video");
+          vid.className = "bb-inline-video";
+          vid.controls = true;
+          vid.preload = "metadata";
+          vid.src = playUrl;
+          const posterUrl = job.poster_url || (job.outputs && job.outputs.poster_url) || "";
+          if (posterUrl) vid.poster = posterUrl;
+          row.appendChild(vid);
+        }}
+      }}
+
+      listEl.appendChild(row);
+    }}
+  }}
+
+  function renderBatchBacklogAll() {{
+    renderBatchBacklogBadge();
+    renderBatchBacklogSummary();
+    renderBatchBacklogControls();
+    renderBatchBacklogTelemetry();
+    renderBatchBacklogChannelFilter();
+    renderBatchBacklogList();
+  }}
+
+  function scheduleBatchBacklogViewPoll() {{
+    if (bbState.viewPollTimer) {{
+      clearTimeout(bbState.viewPollTimer);
+      bbState.viewPollTimer = null;
+    }}
+    if (kcState.activeWorkspace !== "batch") return;
+    const uiSt = resolveBatchWorkerUiState(bbState.autorun);
+    const delayMs = uiSt.isRunning ? 2000 : 3000;
+    bbState.viewPollTimer = setTimeout(() => {{
+      bbState.viewPollTimer = null;
+      if (kcState.activeWorkspace !== "batch") return;
+      if (document.visibilityState === "hidden") {{
+        scheduleBatchBacklogViewPoll();
+        return;
+      }}
+      loadBatchBacklog({{ silent: true }});
+    }}, delayMs);
+  }}
+
+  function pauseBatchBacklogPolling() {{
+    if (bbState.viewPollTimer) {{
+      clearTimeout(bbState.viewPollTimer);
+      bbState.viewPollTimer = null;
+    }}
+  }}
+
+  function ensureBatchBacklogBadgePoller() {{
+    if (bbState.badgePollTimer) return;
+    bbState.badgePollTimer = setInterval(() => {{
+      if (document.visibilityState === "hidden") return;
+      if (kcState.activeWorkspace === "batch") return;
+      if (!isGcsReady()) return;
+      pollBatchBacklogBadge();
+    }}, 15000);
+  }}
+
+  async function pollBatchBacklogBadge() {{
+    if (!isGcsReady()) return;
+    try {{
+      const res = await apiFetch("/api/batch/status?queue_kind=episodes");
+      if (!res || !res.ok) return;
+      if (!res.gcs_degraded) {{
+        applyBatchBacklogDemandSnapshot(res.demand, res.batch_autorun);
+      }} else if (res.batch_autorun) {{
+        bbState.autorun = res.batch_autorun;
+        syncAutoContinueCheckboxFromAutorun(res.batch_autorun);
+      }}
+    }} catch (_err) {{
+      // Keep last known badge count on transient poll errors
+    }}
+  }}
+
+  async function loadBatchBacklog(opts = {{}}) {{
+    const reqId = ++bbState.reqSeq;
+    bbState.loading = true;
+    try {{
+      const params = new URLSearchParams();
+      params.set("queue_kind", "episodes");
+      params.set("status", bbState.statusFilter || "all");
+      params.set("channel_id", bbState.channelFilter || "all");
+      params.set("limit", "500");
+      const res = await apiFetch(`/api/batch/queue?${{params.toString()}}`);
+      if (reqId !== bbState.reqSeq) return;
+      bbState.loaded = true;
+      if (res && res.gcs_degraded) {{
+        bbState.gcsWarning = res.gcs_warning || {{ code: "GCS_UNAVAILABLE", message: "Transient GCS read error." }};
+        if (res.batch_autorun) {{
+          bbState.autorun = res.batch_autorun;
+          syncAutoContinueCheckboxFromAutorun(res.batch_autorun);
+        }}
+        bbState.episodes = bbState.lastGoodEpisodes.slice();
+      }} else if (res) {{
+        bbState.gcsWarning = null;
+        bbState.episodes = Array.isArray(res.episodes) ? res.episodes : [];
+        bbState.lastGoodEpisodes = bbState.episodes.slice();
+        if (res.counts && res.counts.episodes) {{
+          bbState.counts = Object.assign({{}}, bbState.counts, res.counts.episodes);
+        }} else if (res.demand && res.demand.episodes) {{
+          bbState.counts = Object.assign({{}}, bbState.counts, res.demand.episodes);
+        }}
+        if (Array.isArray(res.channels)) {{
+          bbState.channels = res.channels.slice();
+        }}
+        if (res.batch_autorun) {{
+          bbState.autorun = res.batch_autorun;
+          syncAutoContinueCheckboxFromAutorun(res.batch_autorun);
+        }}
+      }}
+      renderBatchBacklogAll();
+    }} catch (err) {{
+      if (reqId !== bbState.reqSeq) return;
+      bbState.gcsWarning = {{
+        code: (err && err.code) || "POLL_ERROR",
+        message: (err && err.message) || "Failed to query Batch Backlog.",
+      }};
+      bbState.episodes = bbState.lastGoodEpisodes.slice();
+      renderBatchBacklogAll();
+      if (opts && opts.manual) {{
+        showAlert(bbState.gcsWarning.message, "warn");
+      }}
+    }} finally {{
+      if (reqId === bbState.reqSeq) {{
+        bbState.loading = false;
+      }}
+      if (kcState.activeWorkspace === "batch") {{
+        scheduleBatchBacklogViewPoll();
+      }}
+    }}
+  }}
+
+  function enterBatchBacklogWorkspace() {{
+    renderBatchBacklogAll();
+    loadBatchBacklog({{ manual: false }});
+  }}
+
+  async function publishAndEnqueueEpisode() {{
+    if (!kcState.draft || kcState.batchQueueing) return;
+    kcState.batchQueueing = true;
+    updateKcApproveBar();
+    try {{
+      syncDraftPromptsForProfile(kcState.profileId);
+      syncKcDraftAssetsAndMusic();
+      syncKcDraftDialogueMode();
+      syncKcDraftMetadata();
+      kcState.draft.watermark_enabled = Boolean(kcState.watermarkEnabled);
+      kcState.draft.post_processing = {{
+        watermark: {{ enabled: Boolean(kcState.watermarkEnabled), duration_sec: 3.0 }},
+      }};
+      const p = KC_PROFILES[kcState.profileId] || KC_PROFILES.realism_30step;
+      const payload = {{
+        episode: kcState.draft,
+        render_profile: kcState.profileId,
+        steps: p.isBaseZeroLora ? normalizeBaseStepsJS(kcState.baseSteps) : undefined,
+        on_duplicate: "return",
+      }};
+      const res = await apiFetch(chApi("/batch/enqueue"), {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify(payload),
+      }});
+      if (res && res.episode_id && kcState.draft) {{
+        kcState.draft.episode_id = res.episode_id;
+      }}
+      applyBatchBacklogDemandSnapshot(res.demand, res.batch_autorun);
+      const pos = res.queue_position || res.fifo_position || 1;
+      const cid = res.channel_id || kcState.channelId || "knightcore";
+      const isDup = Boolean(res.already_queued || res.duplicate);
+      const msg = res.message || (
+        isDup
+          ? `Already in Batch Backlog (#${{pos}}, ${{res.state || "QUEUED"}}) — ${{cid}}`
+          : `Queued #${{pos}} in Batch Backlog — ${{cid}}`
+      );
+      showAlert(msg, isDup ? "info" : "success", {{
+        autoHideMs: 8000,
+        actionLabel: "Open Batch Backlog",
+        onAction: () => {{
+          clearAlert();
+          setStudioWorkspace("batch");
+        }},
+      }});
+      await loadKnightcoreChannel(kcState.channelId);
+    }} catch (err) {{
+      showAlert((err && err.message) || "Failed to publish and add episode to Batch Queue.", "error", {{ persistent: true }});
+    }} finally {{
+      kcState.batchQueueing = false;
+      updateKcApproveBar();
+    }}
+  }}
+
+  async function enqueuePublishedHistoryEpisode(ep, btnEl) {{
+    if (!ep || !ep.episode_id) return;
+    const origText = btnEl ? btnEl.textContent : "";
+    if (btnEl) {{
+      btnEl.disabled = true;
+      btnEl.textContent = "Queueing...";
+    }}
+    try {{
+      const res = await apiFetch(chApi("/batch/enqueue"), {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ episode_id: ep.episode_id, on_duplicate: "return" }}),
+      }});
+      applyBatchBacklogDemandSnapshot(res.demand, res.batch_autorun);
+      const pos = res.queue_position || res.fifo_position || 1;
+      const cid = res.channel_id || kcState.channelId || "knightcore";
+      const isDup = Boolean(res.already_queued || res.duplicate);
+      const msg = res.message || (
+        isDup
+          ? `Already in Batch Backlog (#${{pos}}, ${{res.state || "QUEUED"}}) — ${{cid}}`
+          : `Queued #${{pos}} in Batch Backlog — ${{cid}}`
+      );
+      showAlert(msg, isDup ? "info" : "success", {{
+        autoHideMs: 8000,
+        actionLabel: "Open Batch Backlog",
+        onAction: () => {{
+          clearAlert();
+          setStudioWorkspace("batch");
+        }},
+      }});
+    }} catch (err) {{
+      showAlert((err && err.message) || "Failed to add published episode to Batch Queue.", "error", {{ persistent: true }});
+    }} finally {{
+      if (btnEl) {{
+        btnEl.disabled = false;
+        btnEl.textContent = origText || "Add to Batch Queue";
+      }}
+    }}
+  }}
+
+  async function startBatchBacklogAutorun() {{
+    if (bbState.launching) return;
+    bbState.launching = true;
+    renderBatchBacklogControls();
+    try {{
+      const res = await apiFetch("/api/batch/launch", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{
+          mode: "autorun",
+          queue_kind: "episodes",
+          auto_continue: Boolean(bbState.autoContinue),
+        }}),
+      }});
+      applyBatchBacklogDemandSnapshot(res.demand, res.batch_autorun);
+      if (res && res.noop) {{
+        showAlert(res.message || "Batch queue is empty — no Colab GPU launched.", "warn", {{ autoHideMs: 6000 }});
+      }} else if (res && res.already_running) {{
+        showAlert(res.message || "Batch backlog runner is already active.", "info", {{ autoHideMs: 5000 }});
+      }} else {{
+        showAlert((res && res.message) || "Batch Backlog Auto-Run started.", "success", {{ autoHideMs: 6000 }});
+      }}
+      await loadBatchBacklog({{ silent: true }});
+    }} catch (err) {{
+      showAlert((err && err.message) || "Failed to start Batch Backlog Auto-Run.", "error", {{ persistent: true }});
+    }} finally {{
+      bbState.launching = false;
+      renderBatchBacklogControls();
+    }}
+  }}
+
+  async function toggleBatchBacklogAutoContinue(checked) {{
+    bbState.autoContinue = Boolean(checked);
+    renderBatchBacklogControls();
+    try {{
+      const res = await apiFetch("/api/batch/auto-continue", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ auto_continue: Boolean(checked), queue_kind: "episodes" }}),
+      }});
+      if (res && res.batch_autorun) {{
+        bbState.autorun = res.batch_autorun;
+        syncAutoContinueCheckboxFromAutorun(res.batch_autorun);
+      }}
+      renderBatchBacklogSummary();
+      renderBatchBacklogControls();
+      renderBatchBacklogTelemetry();
+    }} catch (err) {{
+      showAlert((err && err.message) || "Failed to update Auto-Continue setting.", "error");
+    }}
+  }}
+
+  async function openBatchBacklogInColab() {{
+    if (bbState.launching) return;
+    let preopenedTab = window.open("about:blank", "_blank");
+    if (preopenedTab && preopenedTab.document) {{
+      try {{
+        preopenedTab.document.title = "Opening Batch Notebook in Google Colab...";
+        preopenedTab.document.body.style.cssText = "margin:0;padding:36px;background:#090a0e;color:#e2e8f0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;";
+        preopenedTab.document.body.textContent = "Opening Batch Notebook in Google Colab...";
+      }} catch (_e) {{}}
+    }}
+    bbState.launching = true;
+    renderBatchBacklogControls();
+    try {{
+      const res = await apiFetch("/api/batch/launch", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ mode: "open_tab", queue_kind: "episodes" }}),
+      }});
+      applyBatchBacklogDemandSnapshot(res.demand, res.batch_autorun);
+      if (res && res.noop) {{
+        if (preopenedTab && !preopenedTab.closed) preopenedTab.close();
+        showAlert(res.message || "Batch queue is empty — no Colab GPU launched.", "warn", {{ autoHideMs: 6000 }});
+        return;
+      }}
+      const colabUrl = (res && res.colab_url) || (res && res.staged && res.staged[0] && res.staged[0].colab_url) || "";
+      const opened = openColabTabWithFallback(colabUrl, preopenedTab);
+      if (opened) {{
+        showAlert("Opened Batch Notebook in Colab.", "success", {{ autoHideMs: 6000 }});
+      }} else if (colabUrl) {{
+        showAlert("Popup blocked — click Open Colab to launch the batch notebook.", "warn", {{
+          linkUrl: colabUrl,
+          linkLabel: "Open Colab ↗",
+          persistent: true,
+        }});
+      }} else {{
+        showAlert("Batch notebook staged for Colab.", "info", {{ autoHideMs: 6000 }});
+      }}
+    }} catch (err) {{
+      if (preopenedTab && !preopenedTab.closed) preopenedTab.close();
+      if (err && err.code === "DRIVE_AUTH_REQUIRED") {{
+        if ($("connectDriveColabBtn")) $("connectDriveColabBtn").style.display = "inline-flex";
+        showAlert("Connect Google Drive to open the Batch Notebook in Colab.", "warn", {{
+          actionLabel: "Connect Google Drive",
+          onAction: () => beginGoogleSignIn(false),
+          persistent: true,
+        }});
+      }} else {{
+        showAlert((err && err.message) || "Failed to open Batch Notebook in Colab.", "error", {{ persistent: true }});
+      }}
+    }} finally {{
+      bbState.launching = false;
+      renderBatchBacklogControls();
+    }}
+  }}
+
+  async function stopBatchBacklogRunner() {{
+    if (bbState.stopping) return;
+    bbState.stopping = true;
+    renderBatchBacklogControls();
+    try {{
+      const res = await apiFetch("/api/batch/stop", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ queue_kind: "episodes" }}),
+      }});
+      bbState.autoContinue = false;
+      if (res && res.batch_autorun) {{
+        bbState.autorun = res.batch_autorun;
+        syncAutoContinueCheckboxFromAutorun(res.batch_autorun);
+      }}
+      renderBatchBacklogAll();
+      showAlert("Batch Backlog runner stopped and Auto-Continue disarmed. Checkpoints and queued episodes remain intact.", "info", {{ autoHideMs: 6000 }});
+      await loadBatchBacklog({{ silent: true }});
+    }} catch (err) {{
+      showAlert((err && err.message) || "Failed to stop Batch Backlog runner.", "error", {{ persistent: true }});
+    }} finally {{
+      bbState.stopping = false;
+      renderBatchBacklogControls();
+    }}
+  }}
+
+  async function cancelBatchBacklogJob(jobId) {{
+    if (!jobId || bbState.mutatingJobIds.has(jobId)) return;
+    bbState.mutatingJobIds.add(jobId);
+    renderBatchBacklogList();
+    try {{
+      const res = await apiFetch(`/api/batch/jobs/${{encodeURIComponent(jobId)}}/cancel`, {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ queue_kind: "episodes" }}),
+      }});
+      applyBatchBacklogDemandSnapshot(res.demand, res.batch_autorun);
+      showAlert("Episode cancelled and removed from active backlog.", "info", {{ autoHideMs: 5000 }});
+      await loadBatchBacklog({{ silent: true }});
+    }} catch (err) {{
+      showAlert((err && err.message) || "Failed to cancel queued episode.", "error", {{ persistent: true }});
+    }} finally {{
+      bbState.mutatingJobIds.delete(jobId);
+      renderBatchBacklogList();
+    }}
+  }}
+
+  async function retryBatchBacklogJob(jobId) {{
+    if (!jobId || bbState.mutatingJobIds.has(jobId)) return;
+    bbState.mutatingJobIds.add(jobId);
+    renderBatchBacklogList();
+    try {{
+      const res = await apiFetch(`/api/batch/jobs/${{encodeURIComponent(jobId)}}/retry`, {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ queue_kind: "episodes" }}),
+      }});
+      applyBatchBacklogDemandSnapshot(res.demand, res.batch_autorun);
+      const pos = res.queue_position || res.fifo_position;
+      showAlert(
+        pos ? `Episode re-validated and re-queued at #${{pos}} in Batch Backlog.` : "Episode re-validated and re-queued in Batch Backlog.",
+        "success",
+        {{ autoHideMs: 6000 }},
+      );
+      await loadBatchBacklog({{ silent: true }});
+    }} catch (err) {{
+      showAlert((err && err.message) || "Failed to retry episode.", "error", {{ persistent: true }});
+    }} finally {{
+      bbState.mutatingJobIds.delete(jobId);
+      renderBatchBacklogList();
+    }}
+  }}
+
+  if ($("batchBacklogStartBtn")) $("batchBacklogStartBtn").addEventListener("click", startBatchBacklogAutorun);
+  if ($("batchBacklogAutoContinueCheck")) {{
+    $("batchBacklogAutoContinueCheck").addEventListener("change", (ev) => {{
+      toggleBatchBacklogAutoContinue(Boolean(ev.target.checked));
+    }});
+  }}
+  if ($("batchBacklogOpenColabBtn")) $("batchBacklogOpenColabBtn").addEventListener("click", openBatchBacklogInColab);
+  if ($("batchBacklogStopBtn")) $("batchBacklogStopBtn").addEventListener("click", stopBatchBacklogRunner);
+  if ($("batchBacklogRefreshBtn")) $("batchBacklogRefreshBtn").addEventListener("click", () => loadBatchBacklog({{ manual: true }}));
+  if ($("bbRetryPollBtn")) $("bbRetryPollBtn").addEventListener("click", () => loadBatchBacklog({{ manual: true }}));
+  if ($("bbStatusFilterGroup")) {{
+    $("bbStatusFilterGroup").querySelectorAll("button[data-bb-status]").forEach((btn) => {{
+      btn.addEventListener("click", () => {{
+        bbState.statusFilter = btn.dataset.bbStatus || "all";
+        bbState.page = 1;
+        renderBatchBacklogChannelFilter();
+        loadBatchBacklog({{ manual: false }});
+      }});
+    }});
+  }}
+  if ($("bbChannelFilterSelect")) {{
+    $("bbChannelFilterSelect").addEventListener("change", () => {{
+      bbState.channelFilter = $("bbChannelFilterSelect").value || "all";
+      bbState.page = 1;
+      loadBatchBacklog({{ manual: false }});
+    }});
+  }}
+  if ($("bbPagePrevBtn")) {{
+    $("bbPagePrevBtn").addEventListener("click", () => {{
+      if (bbState.page > 1) {{
+        bbState.page -= 1;
+        renderBatchBacklogList();
+      }}
+    }});
+  }}
+  if ($("bbPageNextBtn")) {{
+    $("bbPageNextBtn").addEventListener("click", () => {{
+      const totalPages = Math.max(1, Math.ceil((bbState.episodes || []).length / BB_PAGE_SIZE));
+      if (bbState.page < totalPages) {{
+        bbState.page += 1;
+        renderBatchBacklogList();
+      }}
+    }});
+  }}
+
   // Inspect post-OAuth query notices & optional workspace/channel deep link
   const qs = new URLSearchParams(window.location.search);
   const initialWsParam = (qs.get("workspace") || qs.get("ws") || "").trim().toLowerCase();
   const cleanUrlAfterNotice = initialWsParam === "image"
     ? "/?workspace=image"
-    : (initialWsParam === "voice" ? "/?workspace=voice" : "/");
+    : (initialWsParam === "voice"
+      ? "/?workspace=voice"
+      : ((initialWsParam === "batch" || initialWsParam === "backlog") ? "/?workspace=batch" : "/"));
   if (qs.get("auth_notice") === "connected") {{
     showAlert("Google Drive connected! Publish & Open in Colab will now open your pre-filled notebook in 1 click.", "success", {{ autoHideMs: 6000 }});
     window.history.replaceState({{}}, "", cleanUrlAfterNotice);
@@ -25103,9 +26587,11 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     setStudioWorkspace("image");
   }} else if (initialWsParam === "voice") {{
     setStudioWorkspace("voice");
+  }} else if (initialWsParam === "batch" || initialWsParam === "backlog") {{
+    setStudioWorkspace("batch");
   }}
   loadChannelList().then(() => {{
-    if (initialWsParam === "image" || initialWsParam === "voice") return;
+    if (initialWsParam === "image" || initialWsParam === "voice" || initialWsParam === "batch" || initialWsParam === "backlog") return;
     const channelParam = (qs.get("channel") || "").trim().toLowerCase();
     if (channelParam) {{
       kcState.channelId = channelParam;
@@ -25834,6 +27320,123 @@ def _parse_strict_clip_index(raw_val: Any) -> int:
     return n
 
 
+def _parse_optional_numeric(
+    raw: Any,
+    field_name: str,
+    *,
+    kind: str,
+) -> Optional[Any]:
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None
+    if isinstance(raw, bool):
+        raise FilmsValidationError(
+            "INVALID_PARAMETER",
+            f"Parameter '{field_name}' must be a valid {kind}, not boolean.",
+            status_code=400,
+        )
+    if kind == "float":
+        try:
+            val = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise FilmsValidationError(
+                "INVALID_PARAMETER",
+                f"Parameter '{field_name}' must be a finite number; got {raw!r}.",
+                status_code=400,
+            ) from exc
+        if not math.isfinite(val):
+            raise FilmsValidationError(
+                "INVALID_PARAMETER",
+                f"Parameter '{field_name}' must be a finite number; got {raw!r}.",
+                status_code=400,
+            )
+        return val
+    if kind == "int":
+        if isinstance(raw, int):
+            return raw
+        if isinstance(raw, float) and math.isfinite(raw) and raw.is_integer():
+            return int(raw)
+        if isinstance(raw, str) and re.fullmatch(r"[+-]?\d+", raw.strip()):
+            return int(raw.strip())
+        raise FilmsValidationError(
+            "INVALID_PARAMETER",
+            f"Parameter '{field_name}' must be an integer; got {raw!r}.",
+            status_code=400,
+        )
+    raise FilmsValidationError(
+        "INVALID_PARAMETER",
+        f"Unsupported numeric kind '{kind}' for '{field_name}'.",
+        status_code=400,
+    )
+
+
+def _clean_rel_gcs_object_path(val: Any) -> str:
+    s = str(val or "").strip()
+    if not s:
+        return ""
+    if s.startswith("gs://"):
+        rest = s[5:]
+        if "/" in rest:
+            return rest.split("/", 1)[1].lstrip("/")
+        return ""
+    return s.lstrip("/")
+
+
+def _enrich_batch_job_outputs_for_ui(
+    job: Mapping[str, Any],
+    *,
+    bucket: Optional[str],
+    project_id: str,
+) -> Dict[str, Any]:
+    """
+    Pure, zero-network-call enrichment of a display batch job record so `COMPLETED` items
+    expose directly playable local HTTP 206 media URLs (`/api/files/<id>/media`) and
+    GCS Console deep links without issuing additional GCS requests.
+    """
+    from platodoom.gcs_storage import encode_object_id
+
+    out_job = dict(job)
+    raw_outputs = out_job.get("outputs")
+    if isinstance(raw_outputs, Mapping) and raw_outputs:
+        outputs = dict(raw_outputs)
+        web_path = _clean_rel_gcs_object_path(
+            outputs.get("web_video_path") or outputs.get("web_object_path") or outputs.get("web_gcs_uri")
+        )
+        master_path = _clean_rel_gcs_object_path(
+            outputs.get("master_video_path") or outputs.get("master_object_path") or outputs.get("master_gcs_uri")
+        )
+        poster_path = _clean_rel_gcs_object_path(
+            outputs.get("poster_path") or outputs.get("poster_object_path") or outputs.get("poster_gcs_uri")
+        )
+        if web_path:
+            outputs["web_video_url"] = f"/api/files/{urllib.parse.quote(encode_object_id(web_path), safe='')}/media"
+        if master_path:
+            outputs["master_video_url"] = f"/api/files/{urllib.parse.quote(encode_object_id(master_path), safe='')}/media"
+        if poster_path:
+            outputs["poster_url"] = f"/api/files/{urllib.parse.quote(encode_object_id(poster_path), safe='')}/media"
+        playable_url = outputs.get("web_video_url") or outputs.get("master_video_url") or None
+        if playable_url:
+            outputs["playable_url"] = playable_url
+        console_target = web_path or master_path or poster_path
+        if console_target and bucket:
+            gcs_console_url = (
+                f"https://console.cloud.google.com/storage/browser/_details/"
+                f"{urllib.parse.quote(str(bucket), safe='')}/{urllib.parse.quote(console_target, safe='/')}"
+                f"?project={urllib.parse.quote(str(project_id or '986841091516'), safe='')}"
+            )
+            outputs["gcs_console_url"] = gcs_console_url
+        else:
+            gcs_console_url = outputs.get("gcs_console_url")
+        out_job["outputs"] = outputs
+        out_job["playable_url"] = playable_url
+        out_job["poster_url"] = outputs.get("poster_url")
+        out_job["gcs_console_url"] = gcs_console_url
+    else:
+        out_job.setdefault("playable_url", None)
+        out_job.setdefault("poster_url", None)
+        out_job.setdefault("gcs_console_url", None)
+    return out_job
+
+
 class FilmsLocalServer:
     """
     Loopback-only (`127.0.0.1`) multi-threaded HTTP server backed by GCS Single Source of Truth:
@@ -25859,6 +27462,7 @@ class FilmsLocalServer:
         qwen_client_fn: Optional[Callable[..., Any]] = None,
         colab_worker_fn: Optional[Callable[..., None]] = None,
         batch_worker_fn: Optional[Callable[..., Any]] = None,
+        batch_cooldown_wait_fn: Optional[Callable[..., Any]] = None,
         drive_sync_fn: Optional[Callable[..., Dict[str, Any]]] = None,
         image_studio_worker_fn: Optional[Callable[..., Any]] = None,
         image_studio_now_fn: Optional[Callable[[], float]] = None,
@@ -25878,6 +27482,7 @@ class FilmsLocalServer:
         self._qwen_client_fn = qwen_client_fn
         self._colab_worker_fn = colab_worker_fn
         self._batch_worker_fn = batch_worker_fn
+        self._batch_cooldown_wait_fn = batch_cooldown_wait_fn
         self._drive_sync_fn = drive_sync_fn
         self._image_studio_worker_fn = image_studio_worker_fn
         self._image_studio_now_fn = image_studio_now_fn
@@ -26717,13 +28322,15 @@ class FilmsLocalServer:
         channel_id: Optional[str] = None,
     ) -> str:
         ws = str(workspace or "").strip().lower()
-        if ws in ("image", "voice"):
+        if ws == "backlog":
+            ws = "batch"
+        if ws in ("image", "voice", "batch"):
             params: List[Tuple[str, str]] = [("workspace", ws), ("token", self.bootstrap_token)]
         else:
             params = [("token", self.bootstrap_token)]
             if ws in ("channels", "knightcore", "library"):
                 params.append(("ws", ws))
-        if channel_id and ws not in ("image", "voice"):
+        if channel_id and ws not in ("image", "voice", "batch"):
             params.append(("channel", str(channel_id).strip().lower()))
         return f"http://127.0.0.1:{self.port}/launch?{urllib.parse.urlencode(params)}"
 
@@ -26991,12 +28598,14 @@ class FilmsLocalServer:
                             return
                         redir_params: List[Tuple[str, str]] = []
                         ws_q = str(query.get("workspace") or query.get("ws") or "").strip().lower()
-                        if ws_q in ("image", "voice"):
+                        if ws_q == "backlog":
+                            ws_q = "batch"
+                        if ws_q in ("image", "voice", "batch"):
                             redir_params.append(("workspace", ws_q))
                         elif ws_q in ("channels", "knightcore", "library"):
                             redir_params.append(("ws", ws_q))
                         ch_q = str(query.get("channel") or "").strip().lower()
-                        if ch_q and ws_q not in ("image", "voice"):
+                        if ch_q and ws_q not in ("image", "voice", "batch"):
                             try:
                                 from platodoom.channels import validate_channel_id
 
@@ -27016,12 +28625,14 @@ class FilmsLocalServer:
                             ("auth_notice", "cancelled" if res.get("cancelled") else "connected")
                         ]
                         ret_ws = str(res.get("return_ws") or "").strip().lower()
+                        if ret_ws == "backlog":
+                            ret_ws = "batch"
                         ret_ch = str(res.get("return_channel") or "").strip().lower()
-                        if ret_ws in ("image", "voice"):
+                        if ret_ws in ("image", "voice", "batch"):
                             cb_params.append(("workspace", ret_ws))
                         elif ret_ws in ("channels", "knightcore", "library"):
                             cb_params.append(("ws", ret_ws))
-                        if ret_ch and ret_ws not in ("image", "voice"):
+                        if ret_ch and ret_ws not in ("image", "voice", "batch"):
                             try:
                                 from platodoom.channels import validate_channel_id
 
@@ -28812,8 +30423,10 @@ class FilmsLocalServer:
                                     enqueue_studio_swap_job,
                                     inspect_queues_demand,
                                 )
+                                from platodoom.films_colab import get_batch_colab_autorun_status
 
                                 body = dict(self._read_json_body(max_bytes=MAX_EPISODE_JSON_BODY_BYTES))
+                                on_duplicate = str(body.get("on_duplicate") or "return").strip().lower()
                                 store = owner._get_channel_store()
                                 gcs = store._gcs()
                                 gcs_bucket = gcs.require_bucket()
@@ -28877,11 +30490,18 @@ class FilmsLocalServer:
                                                 strict=True,
                                             )
                                         ep_manifest = _align_manifest_for_target_profile(ep_manifest, req_prof)
-                                    enq = enqueue_studio_episode_job(store, cid, ep_manifest, source="studio")
+                                    enq = enqueue_studio_episode_job(
+                                        store,
+                                        cid,
+                                        ep_manifest,
+                                        source="studio",
+                                        on_duplicate=on_duplicate,
+                                    )
 
                                 demand = inspect_queues_demand(gcs)
                                 resp_payload = dict(enq)
                                 resp_payload["demand"] = demand
+                                resp_payload["batch_autorun"] = get_batch_colab_autorun_status(gcs=gcs)
                                 self._send_json(200, resp_payload)
                                 return
 
@@ -29065,36 +30685,48 @@ class FilmsLocalServer:
                             return
 
                         # ------------------------------------------------------------------
-                        # 6. Automated Warm FIFO Batch Queue Endpoints (Spec 004 §5)
+                        # 6. Automated Warm FIFO Batch Queue Endpoints (Spec 004 §5 / FS-044 §7)
                         # ------------------------------------------------------------------
                         if method == "GET" and route in ("/api/batch/queue", "/api/batch/status"):
+                            from platodoom.batch_queue import (
+                                VALID_STATUS_FILTERS,
+                                BatchQueueError,
+                                inspect_queues_demand,
+                                list_batch_queue_jobs,
+                            )
                             from platodoom.films_colab import get_batch_colab_autorun_status
+                            from platodoom.gcs_storage import GCSStorageError
 
-                            gcs_ready = bool(owner._get_gcs_status(probe_remote=False).get("ready"))
-                            batch_autorun = get_batch_colab_autorun_status()
+                            gcs_st = owner._get_gcs_status(probe_remote=False)
+                            gcs_ready = bool(gcs_st.get("ready"))
+                            empty_counts = {
+                                "pending_compile_count": 0,
+                                "queued_count": 0,
+                                "stale_reclaimable_count": 0,
+                                "active_leased_count": 0,
+                                "failed_count": 0,
+                                "completed_count": 0,
+                                "cancelled_count": 0,
+                                "eligible_gpu_count": 0,
+                                "required_profiles": [],
+                            }
                             if not gcs_ready:
-                                empty_counts = {
-                                    "pending_compile_count": 0,
-                                    "queued_count": 0,
-                                    "stale_reclaimable_count": 0,
-                                    "active_leased_count": 0,
-                                    "failed_count": 0,
-                                    "completed_count": 0,
-                                    "cancelled_count": 0,
-                                    "eligible_gpu_count": 0,
-                                    "required_profiles": [],
-                                }
+                                batch_autorun = get_batch_colab_autorun_status()
                                 self._send_json(
                                     200,
                                     {
                                         "ok": True,
                                         "gcs_ready": False,
+                                        "gcs_degraded": False,
+                                        "gcs_warning": None,
                                         "episodes": [],
                                         "swap": [],
                                         "counts": {
                                             "episodes": dict(empty_counts),
                                             "swap": dict(empty_counts),
                                         },
+                                        "channels": [],
+                                        "filters": {"status": "all", "channel_id": "all"},
                                         "demand": {
                                             "ok": True,
                                             "elapsed_ms": 0.0,
@@ -29108,41 +30740,163 @@ class FilmsLocalServer:
                                 )
                                 return
 
-                            from platodoom.batch_queue import inspect_queues_demand, list_batch_queue_jobs
-
                             qkind_param = str(query_multi.get("queue_kind", [""])[0] or "").strip().lower() or None
+                            status_param = (
+                                str(
+                                    query_multi.get("status", [""])[0]
+                                    or query_multi.get("status_filter", [""])[0]
+                                    or ""
+                                )
+                                .strip()
+                                .lower()
+                                or None
+                            )
+                            channel_param = (
+                                str(
+                                    query_multi.get("channel_id", [""])[0]
+                                    or query_multi.get("channel", [""])[0]
+                                    or ""
+                                )
+                                .strip()
+                                .lower()
+                                or None
+                            )
                             inc_comp_raw = str(query_multi.get("include_completed", ["true"])[0] or "true").strip().lower()
                             inc_completed = inc_comp_raw not in ("0", "false", "no")
+                            inc_jobs_default = "true" if route == "/api/batch/queue" else "false"
+                            inc_jobs_raw = str(query_multi.get("include_jobs", [inc_jobs_default])[0] or inc_jobs_default).strip().lower()
+                            include_jobs = inc_jobs_raw not in ("0", "false", "no")
                             try:
                                 limit_int = max(1, min(500, int(query_multi.get("limit", ["200"])[0] or 200)))
                             except (TypeError, ValueError):
                                 limit_int = 200
 
+                            if status_param is not None and status_param not in VALID_STATUS_FILTERS:
+                                raise BatchQueueError(
+                                    "INVALID_STATUS_FILTER",
+                                    f"Unsupported status_filter {status_param!r}. Expected one of {sorted(VALID_STATUS_FILTERS)}.",
+                                    status_code=400,
+                                )
+
                             gcs = owner._get_gcs_store()
-                            demand = inspect_queues_demand(gcs)
-                            listing = list_batch_queue_jobs(
-                                gcs,
-                                queue_kind=qkind_param,
-                                include_completed=inc_completed,
-                                limit=limit_int,
-                            )
-                            self._send_json(
-                                200,
-                                {
+                            bucket_name = getattr(gcs, "bucket", None) or gcs_st.get("bucket")
+                            project_id = str(getattr(gcs, "project_id", None) or gcs_st.get("project_id") or "986841091516")
+
+                            try:
+                                if not include_jobs:
+                                    demand = inspect_queues_demand(gcs)
+                                    batch_autorun = get_batch_colab_autorun_status(gcs=gcs)
+                                    self._send_json(
+                                        200,
+                                        {
+                                            "ok": True,
+                                            "gcs_ready": True,
+                                            "gcs_degraded": False,
+                                            "gcs_warning": None,
+                                            "episodes": [],
+                                            "swap": [],
+                                            "counts": {
+                                                "episodes": demand.get("episodes") or dict(empty_counts),
+                                                "swap": demand.get("swap") or dict(empty_counts),
+                                            },
+                                            "channels": [],
+                                            "filters": {
+                                                "status": status_param or "all",
+                                                "channel_id": channel_param or "all",
+                                            },
+                                            "demand": demand,
+                                            "batch_autorun": batch_autorun,
+                                        },
+                                    )
+                                    return
+
+                                listing = list_batch_queue_jobs(
+                                    gcs,
+                                    queue_kind=qkind_param,
+                                    include_completed=inc_completed,
+                                    limit=limit_int,
+                                    status_filter=status_param,
+                                    channel_id=channel_param,
+                                )
+                                counts_map = listing.get("counts") or {
+                                    "episodes": dict(empty_counts),
+                                    "swap": dict(empty_counts),
+                                }
+                                demand = {
                                     "ok": True,
-                                    "gcs_ready": True,
-                                    "episodes": list(listing.get("episodes") or []),
-                                    "swap": list(listing.get("swap") or []),
-                                    "counts": listing.get("counts")
-                                    or {
-                                        "episodes": demand.get("episodes") or {},
-                                        "swap": demand.get("swap") or {},
+                                    "queue_scope": listing.get("queue_scope", "all"),
+                                    "elapsed_ms": float(listing.get("elapsed_ms") or 0.0),
+                                    "episodes": dict(counts_map.get("episodes") or empty_counts),
+                                    "swap": dict(counts_map.get("swap") or empty_counts),
+                                    "any_pending_compile": bool(listing.get("any_pending_compile", False)),
+                                    "any_gpu_demand": bool(listing.get("any_gpu_demand", False)),
+                                }
+                                episodes_out = [
+                                    _enrich_batch_job_outputs_for_ui(j, bucket=bucket_name, project_id=project_id)
+                                    for j in (listing.get("episodes") or [])
+                                ]
+                                swap_out = [
+                                    _enrich_batch_job_outputs_for_ui(j, bucket=bucket_name, project_id=project_id)
+                                    for j in (listing.get("swap") or [])
+                                ]
+                                batch_autorun = get_batch_colab_autorun_status(gcs=gcs)
+                                self._send_json(
+                                    200,
+                                    {
+                                        "ok": True,
+                                        "gcs_ready": True,
+                                        "gcs_degraded": False,
+                                        "gcs_warning": None,
+                                        "episodes": episodes_out,
+                                        "swap": swap_out,
+                                        "counts": counts_map,
+                                        "channels": list(listing.get("channels") or []),
+                                        "filters": dict(
+                                            listing.get("filters")
+                                            or {"status": status_param or "all", "channel_id": channel_param or "all"}
+                                        ),
+                                        "demand": demand,
+                                        "batch_autorun": batch_autorun,
                                     },
-                                    "demand": demand,
-                                    "batch_autorun": batch_autorun,
-                                },
-                            )
-                            return
+                                )
+                                return
+                            except GCSStorageError as exc:
+                                if isinstance(exc, BatchQueueError) and int(getattr(exc, "status_code", 500)) < 500:
+                                    raise
+                                batch_autorun_safe = get_batch_colab_autorun_status(gcs=None)
+                                self._send_json(
+                                    200,
+                                    {
+                                        "ok": True,
+                                        "gcs_ready": True,
+                                        "gcs_degraded": True,
+                                        "gcs_warning": {
+                                            "code": str(getattr(exc, "code", "GCS_UNAVAILABLE") or "GCS_UNAVAILABLE"),
+                                            "message": str(getattr(exc, "message", str(exc)) or "Transient GCS read error."),
+                                        },
+                                        "episodes": [],
+                                        "swap": [],
+                                        "counts": {
+                                            "episodes": dict(empty_counts),
+                                            "swap": dict(empty_counts),
+                                        },
+                                        "channels": [],
+                                        "filters": {
+                                            "status": status_param or "all",
+                                            "channel_id": channel_param or "all",
+                                        },
+                                        "demand": {
+                                            "ok": False,
+                                            "elapsed_ms": 0.0,
+                                            "episodes": dict(empty_counts),
+                                            "swap": dict(empty_counts),
+                                            "any_pending_compile": False,
+                                            "any_gpu_demand": False,
+                                        },
+                                        "batch_autorun": batch_autorun_safe,
+                                    },
+                                )
+                                return
 
                         if method == "POST" and route == "/api/batch/enqueue":
                             from platodoom.batch_queue import (
@@ -29155,17 +30909,52 @@ class FilmsLocalServer:
                                 get_channel_kind,
                                 validate_channel_id,
                             )
+                            from platodoom.films_colab import get_batch_colab_autorun_status
 
                             body = dict(self._read_json_body(max_bytes=MAX_EPISODE_JSON_BODY_BYTES))
+                            on_duplicate = str(body.get("on_duplicate") or "return").strip().lower()
                             cid_req = validate_channel_id(str(body.get("channel_id") or "knightcore"))
                             ch_kind_req = get_channel_kind(cid_req, env=owner.env)
                             store = owner._get_channel_store()
+                            gcs = store._gcs()
+                            gcs_bucket = gcs.require_bucket()
                             if ch_kind_req == CHANNEL_KIND_CHARACTER_SWAP or str(body.get("queue_kind") or "").lower() == "swap":
-                                manifest_obj = body.get("job") or body.get("manifest") or body.get("draft") or body
+                                raw_job = body.get("job") or body.get("manifest") or body.get("draft")
+                                if isinstance(raw_job, Mapping) and raw_job:
+                                    manifest_obj: Dict[str, Any] = copy.deepcopy(dict(raw_job))
+                                elif body.get("job_id"):
+                                    loaded_job, _, _ = store.read_swap_job_manifest(cid_req, str(body["job_id"]).strip())
+                                    manifest_obj = copy.deepcopy(dict(loaded_job))
+                                else:
+                                    manifest_obj = copy.deepcopy(body)
+                                manifest_obj["channel_id"] = cid_req
+                                if body.get("render_profile") or body.get("profile_id"):
+                                    from platodoom.character_swap import resolve_character_swap_profile
+
+                                    manifest_obj["render_profile"] = resolve_character_swap_profile(
+                                        body.get("render_profile") or body.get("profile_id"),
+                                        strict=True,
+                                    )
                                 enq = enqueue_studio_swap_job(store, cid_req, manifest_obj, source="studio")
                             else:
-                                manifest_obj = body.get("episode") or body.get("draft") or body.get("manifest") or body
-                                if isinstance(manifest_obj, Mapping) and (body.get("render_profile") or body.get("profile_id")):
+                                raw_ep = body.get("episode") or body.get("draft") or body.get("manifest")
+                                if isinstance(raw_ep, Mapping) and raw_ep:
+                                    ep_manifest = copy.deepcopy(dict(raw_ep))
+                                elif body.get("episode_id"):
+                                    ep_id_req = str(body["episode_id"]).strip()
+                                    ep_obj_path = f"channels/{cid_req}/episodes/{ep_id_req}/episode.json"
+                                    loaded_ep, _ = gcs.get_json(ep_obj_path, default=None)
+                                    if not isinstance(loaded_ep, Mapping):
+                                        raise FilmsError(
+                                            "EPISODE_NOT_FOUND",
+                                            f"Episode '{ep_id_req}' was not found in GCS at gs://{gcs_bucket}/{ep_obj_path}.",
+                                            status_code=404,
+                                        )
+                                    ep_manifest = copy.deepcopy(dict(loaded_ep))
+                                else:
+                                    ep_manifest = copy.deepcopy(body)
+                                ep_manifest["channel_id"] = cid_req
+                                if body.get("render_profile") or body.get("profile_id"):
                                     from platodoom.channels import CHANNEL_KIND_REF2VA, resolve_render_profile
                                     from platodoom.films_colab import _align_manifest_for_target_profile
 
@@ -29187,10 +30976,17 @@ class FilmsLocalServer:
                                             channel_kind=CHANNEL_KIND_REF2VA,
                                             strict=True,
                                         )
-                                    manifest_obj = _align_manifest_for_target_profile(manifest_obj, req_prof)
-                                enq = enqueue_studio_episode_job(store, cid_req, manifest_obj, source="studio")
+                                    ep_manifest = _align_manifest_for_target_profile(ep_manifest, req_prof)
+                                enq = enqueue_studio_episode_job(
+                                    store,
+                                    cid_req,
+                                    ep_manifest,
+                                    source="studio",
+                                    on_duplicate=on_duplicate,
+                                )
                             resp_payload = dict(enq)
-                            resp_payload["demand"] = inspect_queues_demand(store._gcs())
+                            resp_payload["demand"] = inspect_queues_demand(gcs)
+                            resp_payload["batch_autorun"] = get_batch_colab_autorun_status(gcs=gcs)
                             self._send_json(200, resp_payload)
                             return
 
@@ -29201,6 +30997,7 @@ class FilmsLocalServer:
                                 inspect_queues_demand,
                                 retry_batch_job,
                             )
+                            from platodoom.films_colab import get_batch_colab_autorun_status
 
                             bj_id = urllib.parse.unquote(batch_job_act_m.group(1)).strip()
                             act_name = batch_job_act_m.group(2)
@@ -29213,9 +31010,17 @@ class FilmsLocalServer:
                             if act_name == "cancel":
                                 res = cancel_batch_job(gcs, bj_id, queue_kind=qkind_hint)
                             else:
-                                res = retry_batch_job(gcs, bj_id, queue_kind=qkind_hint)
+                                res = retry_batch_job(
+                                    gcs,
+                                    bj_id,
+                                    queue_kind=qkind_hint,
+                                    reset_checkpoints=bool(body.get("reset_checkpoints", False)),
+                                    channel_store=owner._get_channel_store(),
+                                    validate_assets=True,
+                                )
                             out = dict(res)
                             out["demand"] = inspect_queues_demand(gcs)
+                            out["batch_autorun"] = get_batch_colab_autorun_status(gcs=gcs)
                             self._send_json(200, out)
                             return
 
@@ -29223,6 +31028,15 @@ class FilmsLocalServer:
                             from platodoom.films_colab import launch_conditional_batch_on_colab
 
                             body = dict(self._read_json_body()) if int(self.headers.get("Content-Length") or 0) > 0 else {}
+                            auto_continue_flag = bool(body.get("auto_continue", False))
+                            cooldown_sec_val = _parse_optional_numeric(
+                                body.get("cooldown_sec"), "cooldown_sec", kind="float"
+                            )
+                            max_zero_val = _parse_optional_numeric(
+                                body.get("max_zero_progress_sessions"),
+                                "max_zero_progress_sessions",
+                                kind="int",
+                            )
                             launch_res = launch_conditional_batch_on_colab(
                                 owner._get_channel_store(),
                                 mode=str(body.get("mode") or "autorun"),
@@ -29232,8 +31046,35 @@ class FilmsLocalServer:
                                 env=owner.env,
                                 worker_fn=owner._batch_worker_fn,
                                 drive_sync_fn=owner._drive_sync_fn,
+                                auto_continue=auto_continue_flag,
+                                cooldown_sec=cooldown_sec_val,
+                                max_zero_progress_sessions=max_zero_val,
+                                cooldown_wait_fn=owner._batch_cooldown_wait_fn,
                             )
                             self._send_json(200, launch_res)
+                            return
+
+                        if method == "POST" and route == "/api/batch/auto-continue":
+                            from platodoom.films_colab import (
+                                get_batch_colab_autorun_status,
+                                set_batch_colab_auto_continue,
+                            )
+                            from platodoom.gcs_storage import GCSStorageError
+
+                            body = dict(self._read_json_body()) if int(self.headers.get("Content-Length") or 0) > 0 else {}
+                            raw_ac = body.get("auto_continue") if "auto_continue" in body else body.get("enabled", False)
+                            ac_enabled = bool(raw_ac)
+                            qkind_ac = str(body.get("queue_kind") or "").strip().lower() or None
+                            ac_status = set_batch_colab_auto_continue(ac_enabled, queue_kind=qkind_ac)
+                            if bool(owner._get_gcs_status(probe_remote=False).get("ready")):
+                                try:
+                                    ac_status = get_batch_colab_autorun_status(gcs=owner._get_gcs_store())
+                                except GCSStorageError:
+                                    pass
+                            self._send_json(
+                                200,
+                                {"ok": True, "auto_continue": ac_enabled, "batch_autorun": ac_status},
+                            )
                             return
 
                         if method == "POST" and route == "/api/batch/stop":
