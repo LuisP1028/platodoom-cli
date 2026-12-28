@@ -3828,10 +3828,11 @@ def run_selenium_colab_batch_worker(
         if slot_fields:
             _update_batch_worker_state(qkind, run_id, **slot_fields)
         try:
-            snap_dir = _resolve_platodoom_home() / "logs" / "batch_runs"
+            snap_dir = Path.home() / ".platodoom" / "logs" / "batch_runs"
             snap_dir.mkdir(parents=True, exist_ok=True)
             snap_path = snap_dir / f"live_{qkind}.json"
-            cur_slot = get_batch_worker_status(qkind)
+            with _BATCH_AUTORUN_LOCK:
+                cur_slot = dict(_BATCH_AUTORUN_STATE["workers"].get(qkind) or {})
             snap_payload = {
                 "run_id": run_id,
                 "queue_kind": qkind,
