@@ -182,8 +182,8 @@ def _slot_honoring_llm_factory(captured: Optional[List[str]] = None):
                     kind = "person"
 
                 if kind == "person":
-                    subj_defs.append(f"<Subject {ss}> is the person [role=person orig={ss}] from <Picture {pk}>.")
-                    ret_lines.append(f"<Subject {ss}> (appears in [Shot 1]): {mk} - preserves person slot {ss} likeness.")
+                    subj_defs.append(f"<Subject {ss}> is the character [role=person orig={ss}] from <Picture {pk}>.")
+                    ret_lines.append(f"<Subject {ss}> (appears in [Shot 1]): {mk} - preserves character slot {ss} visual identity.")
                     tags_for_scene.append(f"<Subject {ss}> [kind=person]")
                 elif kind == "set":
                     subj_defs.append(f"<Subject {ss}> is the setting [role=set orig={ss}] from <Picture {pk}>.")
@@ -367,7 +367,7 @@ class TestFS038Part1CompilerAndStudio(unittest.TestCase):
             self.assertEqual([r["name"] for r in web_clip["references"]], ["me_suit.jpeg", "brit_ortho.jpeg", "IMG_2608.jpg", "platodoom_angle.jpeg"])
             web_secs = parse_ref2va_sections(web_clip["prompt"])
             self.assertIn("<Subject 3> is the setting [role=set orig=3] from <Picture 3>.", web_secs["subject_definitions"])
-            self.assertIn("<Subject 4> is the person [role=person orig=4] from <Picture 4>.", web_secs["subject_definitions"])
+            self.assertIn("<Subject 4> is the character [role=person orig=4] from <Picture 4>.", web_secs["subject_definitions"])
             # Top-level assets must contain ZERO clip-local fields!
             for cat in ("subjects", "items", "sets", "styles"):
                 for a in ep_web["assets"][cat]:
@@ -425,7 +425,7 @@ class TestFS038Part1CompilerAndStudio(unittest.TestCase):
         rr_secs = parse_ref2va_sections(rr["clip"]["prompt"])
         self.assertEqual([r["name"] for r in rr["clip"]["references"]], ["me_suit.jpeg", "brit_ortho.jpeg", "IMG_2608.jpg", "platodoom_angle.jpeg"])
         self.assertIn("<Subject 3> is the setting [role=set orig=3] from <Picture 3>.", rr_secs["subject_definitions"])
-        self.assertIn("<Subject 4> is the person [role=person orig=4] from <Picture 4>.", rr_secs["subject_definitions"])
+        self.assertIn("<Subject 4> is the character [role=person orig=4] from <Picture 4>.", rr_secs["subject_definitions"])
 
         # Episode compile & Verbatim episode compile with explicit non-canonical refs
         ep_verb = compile_verbatim_episode(
@@ -562,7 +562,7 @@ class TestFS038Part1CompilerAndStudio(unittest.TestCase):
         self.assertEqual([r["name"] for r in rr["clip"]["references"]], ["me_suit.jpeg", "brit_ortho.jpeg", "IMG_2608.jpg", "platodoom_angle.jpeg"])
         rr_secs = parse_ref2va_sections(rr["clip"]["prompt"])
         self.assertIn("<Subject 3> is the setting [role=set orig=3] from <Picture 3>.", rr_secs["subject_definitions"])
-        self.assertIn("<Subject 4> is the person [role=person orig=4] from <Picture 4>.", rr_secs["subject_definitions"])
+        self.assertIn("<Subject 4> is the character [role=person orig=4] from <Picture 4>.", rr_secs["subject_definitions"])
 
         # 3. Live HTTP POST /api/channels/<cid>/reroll-clip MUST NOT inject unselected GCS assets when clip has refs
         fake_gcs = _FakeGCSClient()
@@ -1033,8 +1033,15 @@ class TestFS038Part1CompilerAndStudio(unittest.TestCase):
         self.assertNotIn("[cite", vs["label"].lower())
         self.assertNotIn("[cite", vs["signature"].lower())
 
-        # EC-10: Underlying provenance preserved & RAW_PHOTO_FULLY_PRESERVED_STYLIZED NEVER suppressed by Keep as-is
-        raw_keep_auto = _make_ref("me_suit.jpeg", kind="person", provenance="raw_photo", provenance_override="stylized", retention_mode="auto")
+        # EC-10 + FS-046 §2.2: Underlying provenance preserved & RAW_PHOTO_FULLY_PRESERVED_STYLIZED
+        # NEVER suppressed by Keep as-is on non-character (e.g. set) raw photos; character refs default
+        # to fully_preserved with zero false advisory under FS-046 EC-01.
+        raw_person_auto = _make_ref("me_suit.jpeg", kind="person", provenance="raw_photo", retention_mode="auto")
+        r_person = resolve_effective_visual_retention(raw_person_auto, vs)
+        self.assertEqual(r_person["locked_marker"], "fully_preserved")
+        self.assertIsNone(r_person["high_conflict_advisory"])
+
+        raw_keep_auto = _make_ref("IMG_2608.jpg", kind="set", provenance="raw_photo", provenance_override="stylized", retention_mode="auto")
         prov_info = resolve_effective_clip_provenance(raw_keep_auto, vs)
         self.assertEqual(prov_info["stored_provenance"], "raw_photo")
         self.assertEqual(prov_info["provenance"], "stylized")
@@ -1042,10 +1049,10 @@ class TestFS038Part1CompilerAndStudio(unittest.TestCase):
 
         for label_case, ref_case in (
             ("keep_as_is_auto", raw_keep_auto),
-            ("keep_as_is_full", _make_ref("me_suit.jpeg", kind="person", provenance="raw_photo", provenance_override="stylized", retention_mode="fully_preserved")),
-            ("keep_as_is_partial", _make_ref("me_suit.jpeg", kind="person", provenance="raw_photo", provenance_override="stylized", retention_mode="partially_preserved")),
-            ("keep_as_is_bool", _make_ref("me_suit.jpeg", kind="person", provenance="raw_photo", keep_as_is=True, retention_mode="auto")),
-            ("raw_full_no_override", _make_ref("me_suit.jpeg", kind="person", provenance="raw_photo", retention_mode="fully_preserved")),
+            ("keep_as_is_full", _make_ref("IMG_2608.jpg", kind="set", provenance="raw_photo", provenance_override="stylized", retention_mode="fully_preserved")),
+            ("keep_as_is_partial", _make_ref("IMG_2608.jpg", kind="set", provenance="raw_photo", provenance_override="stylized", retention_mode="partially_preserved")),
+            ("keep_as_is_bool", _make_ref("IMG_2608.jpg", kind="set", provenance="raw_photo", keep_as_is=True, retention_mode="auto")),
+            ("raw_full_no_override", _make_ref("IMG_2608.jpg", kind="set", provenance="raw_photo", retention_mode="fully_preserved")),
         ):
             r_info = resolve_effective_visual_retention(ref_case, vs)
             self.assertEqual(r_info["high_conflict_advisory"], "RAW_PHOTO_FULLY_PRESERVED_STYLIZED", label_case)
@@ -1165,8 +1172,10 @@ class TestFS038Part1CompilerAndStudio(unittest.TestCase):
                 _extract_fn("recompactClipReferencesAndPrompt"),
                 """
 const vs = getActiveEpisodeVisualStyleJS();
-const rawKeepRef = { id: 'p1', name: 'me_suit.jpeg', kind: 'person', provenance: 'raw_photo', already_stylized: false, provenance_override: 'stylized', retention_mode: 'auto' };
+const rawKeepRef = { id: 's1', name: 'IMG_2608.jpg', kind: 'set', provenance: 'raw_photo', already_stylized: false, provenance_override: 'stylized', retention_mode: 'auto' };
 const retInfo = resolveEffectiveVisualRetentionJS(rawKeepRef, vs);
+const personStylizedRef = { id: 'p1', name: 'me_suit.jpeg', kind: 'person', provenance: 'raw_photo', already_stylized: false, retention_mode: 'auto' };
+const personRetInfo = resolveEffectiveVisualRetentionJS(personStylizedRef, vs);
 
 // FS-042 Choice A 39f/51m Chained 10s (243f window = 10.12s):
 // 00:01.800 rejected (< 2.125s), 00:02.125 & 00:09.620 accepted, 00:09.630 & 00:09.800 rejected (> 9.62s)
@@ -1232,6 +1241,8 @@ console.log(JSON.stringify({
   vsSig: vs.signature,
   advisoryCode: retInfo.advisory_code,
   hasAdvisoryMsg: Boolean(retInfo.physics_advisory),
+  personLockedMarker: personRetInfo.locked_marker,
+  personAdvisoryCode: personRetInfo.advisory_code,
   gEarlyOk: gEarly.timecodesValid,
   gValidOk: gValid.timecodesValid,
   gLateTickOk: gLateTick.timecodesValid,
@@ -1254,6 +1265,8 @@ console.log(JSON.stringify({
         self.assertEqual(res["vsSig"], py_vs["signature"])
         self.assertEqual(res["advisoryCode"], "RAW_PHOTO_FULLY_PRESERVED_STYLIZED")
         self.assertTrue(res["hasAdvisoryMsg"])
+        self.assertEqual(res["personLockedMarker"], "fully_preserved")
+        self.assertIsNone(res["personAdvisoryCode"])
         self.assertFalse(res["gEarlyOk"])
         self.assertTrue(res["gValidOk"])
         self.assertFalse(res["gLateTickOk"])

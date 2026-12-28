@@ -1754,12 +1754,13 @@ class TestFS043Part3PlaywrightChromiumE2E(unittest.TestCase):
                     "refs/people/sir_todd.png",
                 )
 
-                # Re-select sir_todd.png in composer to verify EC-16 non-blocking notice (>15s linked voice)
+                # Re-select sir_todd.png in composer: FS-046 Voice Swap binds >15s voices directly on chip (0 legacy <Audio> cap block)
                 page.locator("#ccRefPickerGrid .cc-ref-chip", has_text="sir_todd.png").click()
                 page.locator("#ccRefPickerGrid .cc-ref-chip", has_text="sir_todd.png").click()
-                ec16_notice = page.locator("#ccLegacyVoiceCapNotice")
-                ec16_notice.wait_for(state="visible", timeout=5000)
-                self.assertIn("exceeds the legacy 15.0s", ec16_notice.inner_text())
+                self.assertEqual(
+                    page.locator('#ccSelectedSlotsStrip select.kc-char-voice-select[data-char-ref="refs/people/sir_todd.png"]').input_value(),
+                    "narrator_long",
+                )
 
                 # Now assign knight_voice to sir_todd.png via inline badge
                 page.locator('#ccSelectedSlotsStrip select.kc-char-voice-select[data-char-ref="refs/people/sir_todd.png"]').select_option("knight_voice")
@@ -1772,15 +1773,20 @@ class TestFS043Part3PlaywrightChromiumE2E(unittest.TestCase):
                     self.gcs_state.get_json("refs/voices/narrator_long/voice_meta.json")["default_character_ref"]
                 )
 
-                # 3. Compile Clip #1 (5s / 124f, Verbatim)
+                # 3. Compile Clip #1 (5s / 124f, Verbatim) in single-speaker Voice Swap mode
+                # (lady_vera carries default vera_voice, so set her clip Voice: to None / Native to resolve EC-05 cleanly)
+                page.locator('[data-multi-speaker-voice-swap-warn="composer"]').wait_for(state="visible", timeout=5000)
+                page.locator('#ccSelectedSlotsStrip select.kc-char-voice-select[data-char-ref="refs/people/lady_vera.png"]').select_option("")
                 page.check("#ccVerbatimCheck")
                 page.fill("#ccSituationInput", "<Subject 1> and <Subject 2> brace behind the neon barricade.")
                 page.click("#ccCompileAddBtn")
                 page.wait_for_selector("#kcClipList .clip-card", timeout=10000)
 
-                # 4. Expand collapsible Dialogue Track (Voice Studio) editor
+                # 4. FS-046 §5.1: Dialogue Track is hidden by default on Voice Swap clips; opt into Precision Override to reveal it
+                self.assertEqual(page.locator('details[data-clip-dialogue-editor="1"]').count(), 0)
+                page.locator('#kcClipList .clip-card input[data-action="toggle-precision-override"]').check()
                 dt_box = page.locator('details[data-clip-dialogue-editor="1"]')
-                dt_box.locator("summary").click()
+                dt_box.wait_for(state="visible", timeout=5000)
 
                 # 5. EC-13: Click Generate Line Inline while Colab worker is offline -> non-crashing offline prompt
                 dt_box.locator('button[data-action="toggle-inline-gen"]').click()
@@ -1829,55 +1835,22 @@ class TestFS043Part3PlaywrightChromiumE2E(unittest.TestCase):
                 audio_src = mix_audio.get_attribute("src") or ""
                 self.assertTrue(audio_src.startswith("/api/channels/knightcore/assets/"), f"Unexpected audio src: {audio_src}")
 
-                # Verify synced prompt has zero r34l1sm and both exact <d> blocks
+                # FS-046 §5.2 (EC-11): Zero regex prompt surgery — sync-dialogue-prompt is permanently removed;
+                # clip must be cleanly re-compiled via Re-Compile Clip before publishing!
+                self.assertEqual(page.locator('button[data-action="sync-dialogue-prompt"]').count(), 0)
+                page.locator('[data-needs-recompile-badge="1"]').wait_for(state="visible", timeout=5000)
+                self.assertTrue(page.locator("#kcPublishBtn").is_disabled())
+                page.locator('button[data-action="recompile-clip"]').click()
+                page.wait_for_function(
+                    "() => { const b = document.querySelector('[data-needs-recompile-badge=\"1\"]'); return !b || b.style.display === 'none'; }",
+                    timeout=10000,
+                )
+
+                # Verify cleanly re-compiled prompt has zero r34l1sm and both exact <d> blocks
                 prompt_val = page.locator("#kcClipList .clip-card textarea.clip-prompt").input_value()
                 self.assertNotIn("r34l1sm", prompt_val.lower())
                 self.assertIn("<d>[English] Hold the line right here!</d>", prompt_val)
                 self.assertIn("<d>[English] Right behind you, Sir Todd!</d>", prompt_val)
-
-                # Regression check: stylized prompt where [Shot 1] shares a line with stale inline <d>...</d>
-                # MUST preserve BOTH the style opening line and [Shot 1] (never triggering missing [Shot 1] error!)
-                from platodoom.channels import validate_ref2va_prompt
-
-                stylized_inline_prompt = (
-                    "subject_definitions:\n"
-                    "<Subject 1> is the person referenced from <Picture 1>.\n"
-                    "<Subject 2> is the person referenced from <Picture 2>.\n\n"
-                    "summary:\n"
-                    "[reference generation] Stylized liminal hallway confrontation.\n\n"
-                    "retention_analysis:\n"
-                    "<Subject 1>: partially_preserved - identity retained under stylized lighting.\n"
-                    "<Subject 2>: partially_preserved - identity retained under stylized lighting.\n\n"
-                    "detailed_description:\n"
-                    "Liminal, fever-dream backrooms aesthetic with cold off-kilter lighting and hard-edged shadows.\n"
-                    "[Shot 1] <Subject 1> (S1) emerges from the green pipe, runs at the screen, and shouts, <d>[English] Old placeholder line!</d>\n\n"
-                    "overall_soundscape:\n"
-                    "Echoing concrete footsteps and tense room tone.\n\n"
-                    "non_diegetic_music:\n"
-                    "None."
-                )
-                page.locator("#kcClipList .clip-card textarea.clip-prompt").fill(stylized_inline_prompt)
-                page.locator("#kcClipList .clip-card textarea.clip-prompt").dispatch_event("input")
-                page.locator('details[data-clip-dialogue-editor="1"] button[data-action="sync-dialogue-prompt"]').click()
-                synced_prompt = page.locator("#kcClipList .clip-card textarea.clip-prompt").input_value()
-                self.assertIn("Liminal, fever-dream backrooms aesthetic", synced_prompt)
-                self.assertIn("[Shot 1]", synced_prompt)
-                self.assertIn("emerges from the green pipe, runs at the screen", synced_prompt)
-                self.assertNotIn("Old placeholder line!", synced_prompt)
-                self.assertIn("<d>[English] Hold the line right here!</d>", synced_prompt)
-                self.assertIn("<d>[English] Right behind you, Sir Todd!</d>", synced_prompt)
-                validate_ref2va_prompt(
-                    synced_prompt,
-                    references=[
-                        {"slot": 1, "kind": "person", "retention_mode": "auto"},
-                        {"slot": 2, "kind": "person", "retention_mode": "auto"},
-                    ],
-                    dialogue_mode="dialogue_allowed",
-                    strict_style_sections=True,
-                )
-                # Restore original non-stylized knightcore prompt before publishing Step 10
-                page.locator("#kcClipList .clip-card textarea.clip-prompt").fill(prompt_val)
-                page.locator("#kcClipList .clip-card textarea.clip-prompt").dispatch_event("input")
 
                 # 10. Publish to GCS -> verify episode.json written cleanly with assembled dialogue_track
                 page.click("#kcPublishBtn")
