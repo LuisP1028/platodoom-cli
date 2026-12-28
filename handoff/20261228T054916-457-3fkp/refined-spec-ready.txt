@@ -1,2 +1,0 @@
-AUTO_BRIDGED_STAGE1 runId=20261228T054916-457-3fkp
-wayfinder/20261228T054916-457-3fkp/refined-specification.md
