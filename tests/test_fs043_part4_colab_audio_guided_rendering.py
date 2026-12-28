@@ -951,6 +951,7 @@ class TestFS043Part4ColabAudioGuidedRendering(unittest.TestCase):
                     "seed": 4242,
                     "ref_guides": [(0, 0), (1, -1)],
                     "dialogue_guide_audio_name": "guide_c01.wav",
+                    "hard_audio_mask_image_name": "hard_mask_c01.png",
                     "dialogue_guide_frame_idx": 0,
                 }
                 g_s, out_s, logs_s = _build(standalone_clip, "unchained", use_turbo=False, use_realism_lora=True)
@@ -958,19 +959,33 @@ class TestFS043Part4ColabAudioGuidedRendering(unittest.TestCase):
                 # EC-09: zero ref_audios on node "6" and no legacy LoadAudio "200"
                 self.assertFalse(any(k.startswith("ref_audios.") for k in g_s["6"]["inputs"]))
                 self.assertNotIn("200", g_s)
-                # Audio guide wired at frame_idx=0 on ["6", 1]
+                # FS-046 §4: Hard Audio Latent Lock (ZERO soft MiniMaxH3AddGuide(audio=...))
+                self.assertEqual(
+                    [n for n in g_s.values() if n.get("class_type") == "MiniMaxH3AddGuide" and "audio" in n.get("inputs", {})],
+                    [],
+                )
                 self.assertEqual(g_s["250"]["class_type"], "LoadAudio")
                 self.assertEqual(g_s["250"]["inputs"]["audio"], "guide_c01.wav")
-                self.assertEqual(g_s["350"]["class_type"], "MiniMaxH3AddGuide")
-                self.assertEqual(g_s["350"]["inputs"]["frame_idx"], 0)
-                self.assertEqual(g_s["350"]["inputs"]["audio_vae"], ["4", 0])
-                self.assertEqual(g_s["350"]["inputs"]["audio"], ["250", 0])
-                self.assertEqual(g_s["350"]["inputs"]["latent"], ["6", 1])
-                self.assertEqual(g_s["7"]["inputs"]["conditioning"], ["350", 0])
-                # Visual guides "300" and "301" chained before "350"
+                self.assertEqual(g_s["251"]["class_type"], "VAEEncodeAudio")
+                self.assertEqual(g_s["251"]["inputs"]["audio"], ["250", 0])
+                self.assertEqual(g_s["251"]["inputs"]["vae"], ["4", 0])
+                self.assertEqual(g_s["252"]["class_type"], "LoadImage")
+                self.assertEqual(g_s["252"]["inputs"]["image"], "hard_mask_c01.png")
+                self.assertEqual(g_s["253"]["class_type"], "ImageToMask")
+                self.assertEqual(g_s["253"]["inputs"]["channel"], "red")
+                self.assertEqual(g_s["254"]["class_type"], "SetLatentNoiseMask")
+                self.assertEqual(g_s["254"]["inputs"]["samples"], ["251", 0])
+                self.assertEqual(g_s["254"]["inputs"]["mask"], ["253", 0])
+                self.assertEqual(g_s["255"]["class_type"], "LTXVSeparateAVLatent")
+                self.assertEqual(g_s["255"]["inputs"]["av_latent"], ["6", 1])
+                self.assertEqual(g_s["256"]["class_type"], "LTXVConcatAVLatent")
+                self.assertEqual(g_s["256"]["inputs"]["video_latent"], ["255", 0])
+                self.assertEqual(g_s["256"]["inputs"]["audio_latent"], ["254", 0])
+                self.assertEqual(g_s["11"]["inputs"]["latent_image"], ["256", 0])
+                # Visual guides "300" and "301" preserved cleanly on positive conditioning
                 self.assertEqual(g_s["300"]["inputs"]["frame_idx"], 0)
                 self.assertEqual(g_s["301"]["inputs"]["frame_idx"], -1)
-                self.assertEqual(g_s["350"]["inputs"]["positive"], ["301", 0])
+                self.assertEqual(g_s["7"]["inputs"]["conditioning"], ["301", 0])
                 # EC-15 & scheduler checks
                 self.assertNotIn("17", g_s)
                 self.assertEqual(g_s["18"]["class_type"], "MiniMaxH3SigmaShift")
@@ -985,7 +1000,7 @@ class TestFS043Part4ColabAudioGuidedRendering(unittest.TestCase):
                     self.assertIn("5", g_s)
                     self.assertEqual(g_s["5"]["class_type"], "LoraLoaderModelOnly")
 
-                # Batch Turbo8 mode keeps Turbo8 LoRA + 8 steps + simple scheduler + zero Realism
+                # Batch Turbo8 mode keeps Turbo8 LoRA + 8 steps + simple scheduler + zero Realism + Hard Lock
                 if nb_name == "batch":
                     dl_calls.clear()
                     g_bt, _, _ = _build(standalone_clip, "unchained", use_turbo=True, use_realism_lora=True)
@@ -993,9 +1008,10 @@ class TestFS043Part4ColabAudioGuidedRendering(unittest.TestCase):
                     self.assertNotIn("17", g_bt)
                     self.assertEqual(g_bt["9"]["inputs"]["steps"], 8)
                     self.assertEqual(g_bt["9"]["inputs"]["scheduler"], "simple")
-                    self.assertEqual(g_bt["350"]["inputs"]["frame_idx"], 0)
+                    self.assertEqual(g_bt["254"]["class_type"], "SetLatentNoiseMask")
+                    self.assertEqual(g_bt["11"]["inputs"]["latent_image"], ["256", 0])
 
-                # 2. Chained roles (`chain_root`, `chain_interior`, `chain_terminal`) — EC-10 & §6.2 #4
+                # 2. Chained roles (`chain_root`, `chain_interior`, `chain_terminal`) — FS-046 Hard Lock + 65-token tail
                 for role, exp_fidx, has_tail in (
                     ("chain_root", 0, True),
                     ("chain_interior", 39, True),
@@ -1014,6 +1030,7 @@ class TestFS043Part4ColabAudioGuidedRendering(unittest.TestCase):
                         "continuation": cont,
                         "ref_guides": guides,
                         "dialogue_guide_audio_name": f"guide_{role}.wav",
+                        "hard_audio_mask_image_name": f"mask_{role}.png",
                         "dialogue_guide_frame_idx": exp_fidx,
                     }
                     g_r, out_r, logs_r = _build(cl, role, use_turbo=False, use_realism_lora=True)
@@ -1028,29 +1045,32 @@ class TestFS043Part4ColabAudioGuidedRendering(unittest.TestCase):
                         self.assertIn("DIALOGUE_LOCK_REALISM_LORA_BYPASSED", logs_r)
                         self.assertEqual(dl_calls, [])
 
+                    # ZERO soft MiniMaxH3AddGuide(audio=...) — replaced by Hard Audio Latent Lock!
                     aud_guides = [
                         (nid, n)
                         for nid, n in g_r.items()
                         if n["class_type"] == "MiniMaxH3AddGuide" and "audio" in n["inputs"]
                     ]
-                    self.assertEqual(len(aud_guides), 1)
-                    ag_id, ag_node = aud_guides[0]
-                    self.assertEqual(ag_node["inputs"]["frame_idx"], exp_fidx)
-                    self.assertEqual(ag_node["inputs"]["audio_vae"], ["4", 0])
+                    self.assertEqual(aud_guides, [])
+
+                    enc_nodes = [(nid, n) for nid, n in g_r.items() if n["class_type"] == "VAEEncodeAudio"]
+                    set_msk_nodes = [(nid, n) for nid, n in g_r.items() if n["class_type"] == "SetLatentNoiseMask"]
+                    self.assertEqual(len(enc_nodes), 1)
+                    self.assertEqual(len(set_msk_nodes), 1)
+                    enc_id, enc_node = enc_nodes[0]
+                    msk_id, msk_node = set_msk_nodes[0]
+                    self.assertEqual(enc_node["inputs"]["vae"], ["4", 0])
+                    self.assertEqual(msk_node["inputs"]["samples"], [enc_id, 0])
+                    sampler_node = next(n for n in g_r.values() if n["class_type"] == "SamplerCustomAdvanced")
+                    cat_id = sampler_node["inputs"]["latent_image"][0]
+                    self.assertEqual(g_r[cat_id]["class_type"], "LTXVConcatAVLatent")
+                    self.assertEqual(g_r[cat_id]["inputs"]["audio_latent"], [msk_id, 0])
 
                     guider = next(n for n in g_r.values() if n["class_type"] == "BasicGuider")
-                    if role == "chain_root":
-                        self.assertEqual(guider["inputs"]["conditioning"], [ag_id, 0])
-                    else:
-                        # EC-10: audio guide wired strictly BEFORE MiniMaxH3LatentTailGuide!
-                        tail_id, tail_node = next(
+                    if role != "chain_root":
+                        tail_id, _ = next(
                             (nid, n) for nid, n in g_r.items() if n["class_type"] == "MiniMaxH3LatentTailGuide"
                         )
-                        win_id = next(
-                            nid for nid, n in g_r.items() if n["class_type"] == "MiniMaxH3GuidedContinuationWindow"
-                        )
-                        self.assertEqual(ag_node["inputs"]["latent"], [win_id, 0])
-                        self.assertEqual(tail_node["inputs"]["positive"], [ag_id, 0])
                         self.assertEqual(guider["inputs"]["conditioning"], [tail_id, 0])
 
                     # §6.2 #4: 65-token latent audio tail preserved on chain_root & chain_interior
@@ -1075,6 +1095,7 @@ class TestFS043Part4ColabAudioGuidedRendering(unittest.TestCase):
                     "seed": 4242,
                     "continuation": {"overlap_frames": 39, "extension_frames": 102, "window_frames": 141},
                     "dialogue_guide_audio_name": "guide.wav",
+                    "hard_audio_mask_image_name": "mask.png",
                     "dialogue_guide_frame_idx": 12,
                 }
                 with self.assertRaises(ValueError) as bad_ctx:

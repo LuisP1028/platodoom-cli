@@ -1752,7 +1752,9 @@ class TestFS044Part5BatchBacklogAndAutoContinue(unittest.TestCase):
 
             # (C) Cell 5 AST & live multi-channel isolation + failure isolation + mid-run pickup + soft-limit loop test
             cell5_src = "".join(nb["cells"][5]["source"])
-            loop_tail_src = cell5_src[cell5_src.index("ACTIVE_VRAM_GB = require_probed_vram_gb()") :]
+            loop_split_idx = cell5_src.index("ACTIVE_VRAM_GB = require_probed_vram_gb()")
+            cell5_defs_src = cell5_src[:loop_split_idx]
+            loop_tail_src = cell5_src[loop_split_idx:]
             self.assertIn("def _check_mid_episode_soft_limit(", loop_tail_src)
             self.assertIn("except SessionSoftLimitReached as soft_exc:", loop_tail_src)
             self.assertLess(
@@ -1814,10 +1816,13 @@ class TestFS044Part5BatchBacklogAndAutoContinue(unittest.TestCase):
             comfy_dir = self.tmp_path / "comfy"
             work_root.mkdir(parents=True, exist_ok=True)
             (comfy_dir / "input").mkdir(parents=True, exist_ok=True)
-            (work_root / "g.wav").write_bytes(self.wav_1_8s)
+            (work_root / "g.wav").write_bytes(
+                _make_pcm_wav_bytes(duration_sec=5.0, sample_rate=32000, channels=1, freq_hz=280.0)
+            )
             (work_root / "m.wav").write_bytes(self.wav_1_8s)
 
             loop_ns = dict(ns)
+            exec(cell5_defs_src, loop_ns)
             loop_ns.update(
                 {
                     "GCS_CLIENT": nb_gcs,
@@ -1887,6 +1892,12 @@ class TestFS044Part5BatchBacklogAndAutoContinue(unittest.TestCase):
                     ),
                     "relay_checkpoint_paths": lambda c_idx, **kw: {"audio": f"relay/c_{c_idx}.flac"},
                     "remux_standalone_clip_with_master_audio": lambda prod, m_wav, out, **kw: Path(out).write_bytes(b"mp4-48k-master"),
+                    "execute_post_render_precision_override_audio": lambda **kw: (
+                        Path(kw["target_audio_path"]).parent.mkdir(parents=True, exist_ok=True),
+                        Path(kw["target_audio_path"]).write_bytes(b"fLaCmock-po"),
+                        {"final_audio_path": str(kw["target_audio_path"]), "mode": "precision_override"},
+                    )[2],
+                    "mux_standalone_clip_with_audio_lossless_video": lambda prod, audio_p, out, **kw: Path(out).write_bytes(b"mp4-48k-master"),
                     "resample_standalone_clip_audio_to_48k": lambda prod, out: Path(out).write_bytes(b"mp4-48k"),
                     "is_valid_rendered_clip": lambda p: Path(p).is_file(),
                     "record_clip_relay_meta": lambda *a, **kw: None,
