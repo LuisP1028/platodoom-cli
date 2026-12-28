@@ -6658,6 +6658,7 @@ def resolve_cross_registry_candidate_paths(
                 candidates.append(("active_endpoint", ep_file))
         leases_dir = sh / "leases"
         if leases_dir.is_dir():
+            lease_ep_candidates: List[Tuple[float, Path]] = []
             try:
                 for lfp in leases_dir.glob("*.json"):
                     if ".corrupt." in lfp.name or not lfp.is_file():
@@ -6675,9 +6676,16 @@ def resolve_cross_registry_candidate_paths(
                     if owner_ws and owner_slug and (not excluded or owner_slug != excluded):
                         ws_ep = Path(owner_ws).expanduser() / ".platodoom" / "sessions" / owner_slug / "endpoint.json"
                         if ws_ep.is_file():
-                            candidates.append(("active_endpoint", ws_ep))
+                            try:
+                                l_ts = float(lrec.get("updated_at_epoch") or ws_ep.stat().st_mtime)
+                            except (TypeError, ValueError, OSError):
+                                l_ts = 0.0
+                            lease_ep_candidates.append((l_ts, ws_ep))
             except OSError:
                 pass
+            lease_ep_candidates.sort(key=lambda item: item[0], reverse=True)
+            for _, ws_ep in lease_ep_candidates:
+                candidates.append(("active_endpoint", ws_ep))
 
     candidates.append(("workspace", project_root / ".sandcastle" / "colab_qwen_endpoint.json"))
     candidates.append(("workspace", project_root / ".sandcastle" / "colab_endpoint.json"))
@@ -6911,29 +6919,54 @@ def discover_warm_colab_endpoints(
         if not norm_url:
             continue
 
-        hb_epoch = float(loaded.get("heartbeat_epoch") or loaded.get("updated_at_epoch") or 0.0)
+        try:
+            explicit_hb = float(loaded.get("heartbeat_epoch") or loaded.get("updated_at_epoch") or 0.0)
+        except (TypeError, ValueError):
+            explicit_hb = 0.0
+        try:
+            file_mtime = float(path.stat().st_mtime)
+        except OSError:
+            file_mtime = 0.0
+        src_rank = source_rank.get(source_kind, 9)
         tok = str(loaded.get("bearer_token") or loaded.get("auth_token") or "").strip()
+        freshness_key = (explicit_hb, file_mtime, 1 if tok else 0, -src_rank)
+        priority_key = (-explicit_hb, src_rank, -file_mtime, order_idx)
+
+        def _backfill_missing_fields(primary: Dict[str, Any], secondary: Mapping[str, Any]) -> None:
+            sec_tok = str(secondary.get("bearer_token") or secondary.get("auth_token") or "").strip()
+            if sec_tok and not str(primary.get("bearer_token") or primary.get("auth_token") or "").strip():
+                primary["bearer_token"] = sec_tok
+            if not (primary.get("gpu_tier") or primary.get("gpu_type") or primary.get("colab_gpu_type")):
+                for gk in ("gpu_tier", "gpu_type", "colab_gpu_type", "vram_total_gb", "vram_gb"):
+                    if secondary.get(gk) is not None:
+                        primary[gk] = secondary[gk]
+            for lm_k in ("launch_mode", "endpoint_launch_mode", "ownership_mode", "manual_launch"):
+                if secondary.get(lm_k) is not None and primary.get(lm_k) is None:
+                    primary[lm_k] = secondary[lm_k]
+
         entry = by_url.get(norm_url)
         if entry is None:
             merged = dict(loaded)
             merged["endpoint_url"] = norm_url
             merged["_registry_source"] = source_kind
             merged["_registry_path"] = str(path)
-            merged["_priority_key"] = (source_rank.get(source_kind, 9), -hb_epoch, order_idx)
+            merged["_freshness_key"] = freshness_key
+            merged["_priority_key"] = priority_key
             by_url[norm_url] = merged
         else:
-            if tok and not str(entry.get("bearer_token") or entry.get("auth_token") or "").strip():
-                entry["bearer_token"] = tok
-            if not (entry.get("gpu_tier") or entry.get("gpu_type") or entry.get("colab_gpu_type")):
-                for gk in ("gpu_tier", "gpu_type", "colab_gpu_type", "vram_total_gb", "vram_gb"):
-                    if loaded.get(gk) is not None:
-                        entry[gk] = loaded[gk]
-            for lm_k in ("launch_mode", "endpoint_launch_mode", "ownership_mode", "manual_launch"):
-                if loaded.get(lm_k) is not None and entry.get(lm_k) is None:
-                    entry[lm_k] = loaded[lm_k]
-            prev_hb = float(entry.get("heartbeat_epoch") or entry.get("updated_at_epoch") or 0.0)
-            if hb_epoch > prev_hb:
-                entry["heartbeat_epoch"] = hb_epoch
+            prev_freshness = entry.get("_freshness_key") or (0.0, 0.0, 0, -9)
+            if freshness_key > prev_freshness:
+                # Newer session sharing a reused tunnel URL MUST supersede stale token/model/GPU metadata.
+                merged = dict(loaded)
+                merged["endpoint_url"] = norm_url
+                merged["_registry_source"] = source_kind
+                merged["_registry_path"] = str(path)
+                merged["_freshness_key"] = freshness_key
+                merged["_priority_key"] = min(priority_key, entry.get("_priority_key", priority_key))
+                _backfill_missing_fields(merged, entry)
+                by_url[norm_url] = merged
+            else:
+                _backfill_missing_fields(entry, loaded)
 
     if not by_url:
         return {

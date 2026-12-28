@@ -96,6 +96,7 @@ def run_catch_up_sync(
     paths: Optional[AfkPaths] = None,
     env: Optional[Mapping[str, str]] = None,
     logger: Any = None,
+    poll_telegram: bool = True,
 ) -> Dict[str, Any]:
     """Bounded (`<= 10s`) strictly ZERO-LLM catch-up sync run on startup, wake, `/resume`, and reconnect."""
     t0 = time.monotonic()
@@ -150,27 +151,28 @@ def run_catch_up_sync(
         except Exception:
             pass
 
-    creds = resolve_telegram_credentials(settings, env=env, paths=eff_paths)
-    if creds.get("enabled") and creds.get("token") and creds.get("chat_id"):
-        try:
-            p_res = poll_and_process_telegram_updates(
-                settings=settings,
-                repos=repos,
-                timeout_seconds=0,
-                stop_event=cancel_event,
-                runtime_hooks=runtime_hooks,
-                questions_path=eff_paths.human_questions_path,
-                suggestions_path=eff_paths.suggestions_path,
-                state_path=eff_paths.afk_state_path,
-                repos_path=eff_paths.repos_path,
-                settings_path=eff_paths.settings_path,
-                queue_path=eff_paths.event_queue_path,
-                rsi_paths=resolve_rsi_paths(env=env),
-                env=env,
-            )
-            tg_updates = int(p_res.get("processed") or 0)
-        except Exception as exc:
-            errors.append(f"telegram_catchup: {exc}")
+    if poll_telegram:
+        creds = resolve_telegram_credentials(settings, env=env, paths=eff_paths)
+        if creds.get("enabled") and creds.get("token") and creds.get("chat_id"):
+            try:
+                p_res = poll_and_process_telegram_updates(
+                    settings=settings,
+                    repos=repos,
+                    timeout_seconds=0,
+                    stop_event=cancel_event,
+                    runtime_hooks=runtime_hooks,
+                    questions_path=eff_paths.human_questions_path,
+                    suggestions_path=eff_paths.suggestions_path,
+                    state_path=eff_paths.afk_state_path,
+                    repos_path=eff_paths.repos_path,
+                    settings_path=eff_paths.settings_path,
+                    queue_path=eff_paths.event_queue_path,
+                    rsi_paths=resolve_rsi_paths(env=env),
+                    env=env,
+                )
+                tg_updates = int(p_res.get("processed") or 0)
+            except Exception as exc:
+                errors.append(f"telegram_catchup: {exc}")
 
     return {
         "duration_ms": int((time.monotonic() - t0) * 1000),
@@ -408,6 +410,7 @@ def run_appliance_foreground(
                 paths=eff_paths,
                 env=eff_env,
                 logger=logger,
+                poll_telegram=False,
             )
 
         local_watchers = LocalWatchers(
@@ -445,6 +448,7 @@ def run_appliance_foreground(
                     paths=eff_paths,
                     env=eff_env,
                     logger=logger,
+                    poll_telegram=False,
                 )
 
         sleep_mon = SleepWakeMonitor(on_wake=_on_wake, logger=logger)
@@ -522,7 +526,7 @@ def run_appliance_foreground(
                 mode=0o600,
             )
 
-        # Initial zero-LLM catch-up scan
+        # Initial zero-LLM catch-up scan (Telegram is exclusively polled by tg_thread)
         if not state_box["paused"]:
             run_catch_up_sync(
                 repos=_get_repos(),
@@ -533,6 +537,7 @@ def run_appliance_foreground(
                 paths=eff_paths,
                 env=eff_env,
                 logger=logger,
+                poll_telegram=False,
             )
 
         # 8. Concurrency-1 EventQueue consumer loop
@@ -578,6 +583,7 @@ def run_appliance_foreground(
                         paths=eff_paths,
                         env=eff_env,
                         logger=logger,
+                        poll_telegram=False,
                     )
                 continue
 

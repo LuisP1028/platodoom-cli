@@ -580,6 +580,49 @@ def poll_and_process_telegram_updates(
             "outcomes": [],
         }
 
+    # Serialize Telegram `getUpdates` + offset advancement + command dispatch across threads and processes
+    # (uses a dedicated lock target sibling to human-questions.json so store updates inside never deadlock).
+    poll_lock_target = eff_q_path.parent / "telegram-poll"
+    with with_cross_process_lock(poll_lock_target):
+        return _poll_and_process_telegram_updates_locked(
+            active_settings=active_settings,
+            active_repos=active_repos,
+            tg_creds=tg_creds,
+            paths=paths,
+            eff_q_path=eff_q_path,
+            eff_s_path=eff_s_path,
+            eff_st_path=eff_st_path,
+            eff_r_path=eff_r_path,
+            eff_cfg_path=eff_cfg_path,
+            eff_eq_path=eff_eq_path,
+            logger=logger,
+            timeout_seconds=timeout_seconds,
+            stop_event=stop_event,
+            runtime_hooks=runtime_hooks,
+            rsi_paths=rsi_paths,
+            env=env,
+        )
+
+
+def _poll_and_process_telegram_updates_locked(
+    *,
+    active_settings: Dict[str, Any],
+    active_repos: List[Dict[str, Any]],
+    tg_creds: Mapping[str, Any],
+    paths: Any,
+    eff_q_path: Path,
+    eff_s_path: Path,
+    eff_st_path: Path,
+    eff_r_path: Path,
+    eff_cfg_path: Path,
+    eff_eq_path: Path,
+    logger: Any,
+    timeout_seconds: int,
+    stop_event: Optional[threading.Event],
+    runtime_hooks: Optional[TelegramRuntimeHooks],
+    rsi_paths: Any,
+    env: Optional[Mapping[str, str]],
+) -> Dict[str, Any]:
     store = load_human_questions_store(eff_q_path)
     offset = store.get("update_offset")
 
@@ -774,6 +817,9 @@ def poll_and_process_telegram_updates(
 
     for upd in sorted_updates:
         uid = int(upd["update_id"])
+        persisted_offset = int(load_human_questions_store(eff_q_path).get("update_offset") or 0)
+        if uid < persisted_offset:
+            continue
         msg = upd.get("message")
         if not isinstance(msg, Mapping):
             _advance_offset(uid + 1)

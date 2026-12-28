@@ -19,6 +19,7 @@ from platodoom.afk.appliance import launch_detached_appliance
 from platodoom.afk.config_schema import ensure_default_afk_configs, load_and_validate_repos
 from platodoom.afk.coordinator import collect_afk_status_snapshot, stop_afk_daemon
 from platodoom.afk.event_queue import EventQueue
+from platodoom.afk.human_questions import poll_and_process_telegram_updates
 from platodoom.afk.onboarding import setup_telegram_auth
 from platodoom.afk.paths import ensure_afk_layout, resolve_afk_paths
 from platodoom.afk.provider_status import collect_live_colab_status_summary
@@ -31,9 +32,10 @@ from scripts.provision_colab_serving import discover_warm_colab_endpoints
 class _LoopbackOpenAIServer:
     """Minimal live HTTP `/v1/models` server simulating a manual Colab vLLM endpoint."""
 
-    def __init__(self, model_id: str, bearer: str) -> None:
+    def __init__(self, model_id: str, bearer: str, gpu_tier: str = "A100") -> None:
         self.model_id = model_id
         self.bearer = bearer
+        self.gpu_tier = gpu_tier
         self._srv: socketserver.TCPServer | None = None
         self._thread: threading.Thread | None = None
         self.base_url = ""
@@ -60,7 +62,7 @@ class _LoopbackOpenAIServer:
                                     "id": parent.model_id,
                                     "object": "model",
                                     "max_model_len": 228352,
-                                    "gpu_tier": "A100",
+                                    "gpu_tier": parent.gpu_tier,
                                 }
                             ],
                         }
@@ -664,6 +666,167 @@ class TestAfkAuthWarmAndGithubEnroll(unittest.TestCase):
                 stop_afk_daemon(timeout_sec=8.0, paths=paths, env=env)
             except Exception:
                 pass
+            tg_api.stop()
+
+    def test_05_warm_discovery_prefers_newest_token_for_reused_static_url(self) -> None:
+        ws_dir = self.tmp / "workspace"
+        ws_plato = ws_dir / ".platodoom"
+        user_plato = self.tmp / "user_home" / ".platodoom"
+        stale_sess_dir = ws_plato / "sessions" / "platodoom-chat-staleold"
+        live_sess_dir = ws_plato / "sessions" / "platodoom-chat-livenew"
+        stale_sess_dir.mkdir(parents=True, exist_ok=True)
+        live_sess_dir.mkdir(parents=True, exist_ok=True)
+        (ws_plato / "leases").mkdir(parents=True, exist_ok=True)
+        (user_plato / "active_endpoints").mkdir(parents=True, exist_ok=True)
+
+        srv = _LoopbackOpenAIServer(
+            model_id="qwen4-obliteratus-35b",
+            bearer="sk-live-newest-token",
+            gpu_tier="L4",
+        )
+        url = srv.start()
+        try:
+            # Stale workspace session + stale workspace lease pointing to the SAME static URL with expired token
+            (stale_sess_dir / "endpoint.json").write_text(
+                json.dumps(
+                    {
+                        "endpoint_url": url,
+                        "bearer_token": "sk-stale-dec24-token",
+                        "active_model": "qwen4-cyberfrost-35b",
+                        "gpu_tier": "A100",
+                        "status": "Online",
+                        "heartbeat_epoch": 1700000000.0,
+                        "session_slug": "platodoom-chat-staleold",
+                        "launch_mode": "manual",
+                        "manual_launch": True,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (ws_plato / "leases" / "stalelease.json").write_text(
+                json.dumps(
+                    {
+                        "endpoint_url": url,
+                        "owner_workspace_dir": str(ws_dir),
+                        "owner_session_slug": "platodoom-chat-staleold",
+                        "status": "active",
+                        "updated_at_epoch": 1700000000.0,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # Newer live session sharing the exact same URL with today's bearer token
+            live_payload = {
+                "endpoint_url": url,
+                "bearer_token": "sk-live-newest-token",
+                "active_model": "qwen4-obliteratus-35b",
+                "gpu_tier": "L4",
+                "status": "Online",
+                "heartbeat_epoch": 1800000000.0,
+                "session_slug": "platodoom-chat-livenew",
+                "owner_session_slug": "platodoom-chat-livenew",
+                "launch_mode": "manual",
+                "manual_launch": True,
+            }
+            (live_sess_dir / "endpoint.json").write_text(json.dumps(live_payload), encoding="utf-8")
+            (user_plato / "active_endpoints" / "platodoom-chat-livenew.json").write_text(
+                json.dumps(live_payload), encoding="utf-8"
+            )
+
+            env = {
+                **os.environ,
+                "PLATODOOM_HOME": str(ws_plato),
+                "PLATODOOM_USER_HOME": str(user_plato),
+                "PLATODOOM_HOME_IS_WORKSPACE": "1",
+            }
+            res = discover_warm_colab_endpoints(
+                repo_dir=self.tmp / "other-worktree",
+                target_model="active",
+                allow_leased_switch=False,
+                probe_timeout_sec=2.0,
+                env=env,
+            )
+            self.assertEqual(res["match_type"], "exact_model_loaded", f"Unexpected warm discovery result: {res}")
+            self.assertEqual(res["candidate"]["bearer_token"], "sk-live-newest-token")
+            self.assertEqual(res["candidate"]["active_model"], "qwen4-obliteratus-35b")
+            self.assertEqual(res["candidate"]["gpu_tier"], "L4")
+        finally:
+            srv.stop()
+
+    def test_06_concurrent_telegram_pollers_never_double_dispatch_same_update(self) -> None:
+        fake_home = self.tmp / "home_conc"
+        plato_home = fake_home / ".platodoom"
+        plato_home.mkdir(parents=True, exist_ok=True)
+        token = "777888999:AABBCCDDEEFFGGHHIIJJKKLLMMNNOOPP5566"
+        tg_api = _LoopbackTelegramApi(expected_token=token, bot_username="plato_conc_bot")
+        api_base = tg_api.start()
+        env = {
+            **os.environ,
+            "HOME": str(fake_home),
+            "PLATODOOM_HOME": str(plato_home),
+            "PLATODOOM_USER_HOME": str(plato_home),
+            "PLATODOOM_AFK_TELEGRAM_API_BASE_URL": api_base,
+        }
+        paths = ensure_afk_layout(resolve_afk_paths(env=env))
+        try:
+            setup_telegram_auth(
+                token=token,
+                chat_id="888999",
+                allowed_user_ids=["888999"],
+                api_base_url=api_base,
+                send_confirmation=False,
+                non_interactive=True,
+                env=env,
+                paths=paths,
+            )
+            settings, repos_doc = ensure_default_afk_configs(paths)
+            tg_api.updates.append(
+                {
+                    "update_id": 901,
+                    "message": {
+                        "message_id": 91,
+                        "from": {"id": 888999, "is_bot": False},
+                        "chat": {"id": 888999},
+                        "text": "/help",
+                    },
+                }
+            )
+            barrier = threading.Barrier(2)
+            results: list[dict] = []
+            errors: list[Exception] = []
+
+            def _worker() -> None:
+                try:
+                    barrier.wait(timeout=5.0)
+                    r = poll_and_process_telegram_updates(
+                        settings=settings,
+                        repos=repos_doc.get("repos") or [],
+                        timeout_seconds=0,
+                        questions_path=paths.human_questions_path,
+                        suggestions_path=paths.suggestions_path,
+                        state_path=paths.afk_state_path,
+                        repos_path=paths.repos_path,
+                        settings_path=paths.settings_path,
+                        queue_path=paths.event_queue_path,
+                        env=env,
+                    )
+                    results.append(r)
+                except Exception as exc:
+                    errors.append(exc)
+
+            t1 = threading.Thread(target=_worker)
+            t2 = threading.Thread(target=_worker)
+            t1.start()
+            t2.start()
+            t1.join(timeout=10.0)
+            t2.join(timeout=10.0)
+
+            self.assertEqual(errors, [])
+            self.assertEqual(len(results), 2)
+            total_processed = sum(int(r.get("processed") or 0) for r in results)
+            self.assertEqual(total_processed, 1, f"Duplicate dispatch detected: {results}")
+            self.assertEqual(len(tg_api.sent_messages), 1, f"Expected 1 Telegram reply, got: {tg_api.sent_messages}")
+        finally:
             tg_api.stop()
 
 
