@@ -1195,6 +1195,11 @@ class TestGroup4CompilerSyncVerbatimGateAndPublish(unittest.TestCase):
             content_type="audio/wav",
         )
         self.state.seed(
+            "refs/voices/aldric_v1/master_ref.wav",
+            _make_tone_wav_bytes(duration_sec=6.0, sample_rate=48000, channels=1, freq_hz=205.0),
+            content_type="audio/wav",
+        )
+        self.state.seed(
             "voice_studio/jobs/job_pub/outputs/take_01.wav",
             _make_tone_wav_bytes(duration_sec=1.6, sample_rate=24000, channels=1, freq_hz=210.0),
             content_type="audio/wav",
@@ -1525,11 +1530,12 @@ class TestGroup4CompilerSyncVerbatimGateAndPublish(unittest.TestCase):
         self.assertEqual(c1["voice_references"], [])
         self.assertNotIn("r34l1sm", c1["prompt"].lower())
         self.assertIn("<d>[English] Hold the line.</d>", c1["prompt"])
-        # Clip 2 has no dialogue_track -> retains 100% backward-compatible legacy <Audio 1> & r34l1sm!
+        # Clip 2 has no dialogue_track -> retains backward-compatible legacy <Audio 1>,
+        # while suppressing r34l1sm on talking clips per FS-046 §3.2!
         self.assertNotIn("dialogue_track", c2)
         self.assertEqual(len(c2["voice_references"]), 1)
         self.assertIn("<Audio 1>", c2["prompt"])
-        self.assertIn("r34l1sm", c2["prompt"].lower())
+        self.assertNotIn("r34l1sm", c2["prompt"].lower())
 
         # 2. Publish via ChannelGCSStore -> auto-assembles & uploads 48k master + 32k guide + episode.json
         store = ChannelGCSStore(gcs_store=self.gcs)

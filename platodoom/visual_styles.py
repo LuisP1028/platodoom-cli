@@ -11,15 +11,17 @@ Single source of truth for FS-028 visual style controls across:
 from __future__ import annotations
 
 import copy
+import math
 import re
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 VALID_PROVENANCE_VALUES: Tuple[str, ...] = ("raw_photo", "stylized")
 VALID_REF_IMAGE_SIZES: Tuple[str, ...] = ("match", "max")
 VALID_BASE_UI_STEPS: Tuple[int, ...] = (20, 30)
-DEFAULT_BASE_STEPS: int = 30
+DEFAULT_BASE_STEPS: int = 20
 MIN_BASE_STEPS: int = 10
 MAX_BASE_STEPS: int = 50
+REF_IMAGE_MAX_EDGE_PX: int = 1536
 
 VALID_VISUAL_RETENTION_MARKERS: Tuple[str, ...] = (
     "fully_preserved",
@@ -915,12 +917,12 @@ def resolve_effective_visual_retention(
                     "Style reference pinned to fully_preserved: MiniMax-H3 may copy the style image's "
                     "literal cast, objects, and layout instead of transferring only its visual treatment."
                 )
-        elif is_stylized and underlying_is_raw and (locked_marker == "fully_preserved" or prov_override == "stylized"):
+        elif kind != "person" and is_stylized and underlying_is_raw and (locked_marker == "fully_preserved" or prov_override == "stylized"):
             high_conflict_advisory = "RAW_PHOTO_FULLY_PRESERVED_STYLIZED"
             advisory_message = (
                 "Raw photo pinned to fully_preserved or Keep as-is under active stylization: "
-                "H3-VisualVAE photographic pixel latents (especially studio/ortho portraits on white backdrops) "
-                "may pull live-action skin, lighting, and white studio backgrounds into the stylized render."
+                "H3-VisualVAE photographic pixel latents (especially studio/ortho shots on white backdrops) "
+                "may pull photographic surfaces, lighting, and studio backgrounds into the stylized render."
             )
 
     return {
@@ -993,18 +995,18 @@ def build_default_retention_explanation(
             )
         if not is_stylized:
             if norm_kind == "person":
-                return "maintains the person's facial likeness, hair, build, and clothing consistently across the scene."
+                return "maintains the character's visual identity, silhouette, proportions, markings, and surface traits depicted in the reference image consistently across the scene."
             if norm_kind in ("weapon", "prop", "vehicle"):
                 return f"maintains the {asset_word}'s recognizable design, scale, and surface details throughout the action."
             return "preserves the location's spatial layout, architectural details, and lighting consistently across the scene."
         if prov == "stylized":
             if norm_kind == "person":
-                return "retains the already-stylized character's silhouette, features, outfit, and existing stylized rendering consistently."
+                return "retains the already-stylized character's visual identity, silhouette, proportions, markings, and existing stylized rendering consistently."
             if norm_kind in ("weapon", "prop", "vehicle"):
                 return f"retains the already-stylized {asset_word}'s geometry, proportions, and existing stylized rendering across the scene."
             return "retains the already-stylized environment layout and existing stylized surface treatment across the scene."
         if norm_kind == "person":
-            return "preserves the person's full facial likeness, hair, clothing, and surface detail directly from the reference image across the scene."
+            return "preserves the character's full visual identity, silhouette, proportions, markings, and surface traits directly from the reference image across the scene."
         if norm_kind in ("weapon", "prop", "vehicle"):
             return f"preserves the {asset_word}'s full geometry, material finish, and surface details directly from the reference image across the action."
         return "preserves the environment's full spatial layout, architectural surfaces, and lighting directly from the reference image."
@@ -1014,18 +1016,18 @@ def build_default_retention_explanation(
             return "retains recognizable stylistic elements, color palette, and motifs from the style reference while adapting them flexibly to the scene."
         if not is_stylized:
             if norm_kind == "person":
-                return "retains the person's recognizable facial identity and build while allowing wardrobe, styling, and lighting details to adapt naturally to the scene."
+                return "retains the character's recognizable visual identity, silhouette, and proportions while allowing surface details, framing, and lighting to adapt naturally to the scene."
             if norm_kind in ("weapon", "prop", "vehicle"):
                 return f"retains the {asset_word}'s recognizable silhouette and core design while allowing surface details and lighting to adapt to the scene."
             return "retains the location's spatial layout and recognizable architectural elements while adapting perspective and lighting to camera motion."
         if prov == "stylized":
             if norm_kind == "person":
-                return "retains the character's core identity and silhouette while adapting outfit details, framing, and stylized lighting to the scene."
+                return "retains the character's core visual identity and silhouette while adapting surface details, framing, and stylized lighting to the scene."
             if norm_kind in ("weapon", "prop", "vehicle"):
                 return f"retains the {asset_word}'s recognizable silhouette and design cues while adapting its stylized details and lighting to the action."
             return "retains the stylized environment's spatial layout while adapting architectural framing and lighting to the camera movement."
         if norm_kind == "person":
-            return "retains core facial identity, hairstyle, build, and outfit color cues while transforming skin, clothing surfaces, and lighting into the target visual style."
+            return "retains the character's core visual identity, silhouette, proportions, and primary color markings while adapting surfaces, materials, and lighting into the target visual style."
         if norm_kind in ("weapon", "prop", "vehicle"):
             return f"retains the {asset_word}'s recognizable silhouette and design cues while transforming its geometry, materials, and shading into the target visual style."
         return "retains overall spatial layout and recognizable landmarks while rebuilding surfaces, geometry, and lighting in the target visual style."
@@ -1037,7 +1039,7 @@ def build_default_retention_explanation(
                 "the video while keeping its original cast, objects, and layout separate from the target scene."
             )
         if norm_kind == "person":
-            return "transfers selected visual attributes such as wardrobe palette, styling, or visual treatment from the reference onto the target subject or scene."
+            return "transfers selected visual attributes such as color palette, markings, surface finish, or visual treatment from the reference onto the target subject or scene."
         if norm_kind in ("weapon", "prop", "vehicle"):
             return f"transfers selected visual attributes such as surface finish, color scheme, or design motifs from the {asset_word} reference onto the target scene."
         return "transfers atmospheric lighting, color palette, and surface material cues from the environment reference onto the target scene."
@@ -1137,8 +1139,74 @@ def resolve_effective_clip_provenance(
         "already_in_target_style": False,
         "style_label": style_label,
         "provenance_override": None,
-        "recommended_marker": "partially_preserved",
+        "recommended_marker": "fully_preserved" if kind == "person" else "partially_preserved",
     }
+
+
+def validate_ref_image_max_edge_px(
+    raw_val: Any,
+    *,
+    default: int = REF_IMAGE_MAX_EDGE_PX,
+) -> int:
+    """
+    Validates L4 compute-budget ceiling `ref_image_max_edge_px` (FS-046 F-07, EC-13).
+    Accepts `None` or empty string -> `default` (`1536`), or an integer in `[1, 1536]`.
+    Rejects booleans, non-integer floats/strings, non-positive values, and values > 1536.
+    """
+    if raw_val is None or (isinstance(raw_val, str) and not raw_val.strip()):
+        return int(default)
+    if isinstance(raw_val, bool):
+        raise ValueError(f"ref_image_max_edge_px must be an integer in [1, {REF_IMAGE_MAX_EDGE_PX}] (got bool).")
+    if isinstance(raw_val, int):
+        val = int(raw_val)
+    elif isinstance(raw_val, float):
+        if not math.isfinite(raw_val) or not raw_val.is_integer():
+            raise ValueError(
+                f"ref_image_max_edge_px must be a whole integer in [1, {REF_IMAGE_MAX_EDGE_PX}] (got {raw_val!r})."
+            )
+        val = int(raw_val)
+    elif isinstance(raw_val, str):
+        text = raw_val.strip()
+        if not re.fullmatch(r"[+-]?\d+", text):
+            raise ValueError(
+                f"ref_image_max_edge_px must be an integer in [1, {REF_IMAGE_MAX_EDGE_PX}] (got {raw_val!r})."
+            )
+        val = int(text)
+    else:
+        raise ValueError(
+            f"ref_image_max_edge_px must be an integer in [1, {REF_IMAGE_MAX_EDGE_PX}] (got {type(raw_val).__name__})."
+        )
+    if val < 1 or val > REF_IMAGE_MAX_EDGE_PX:
+        raise ValueError(
+            f"ref_image_max_edge_px must be within [1, {REF_IMAGE_MAX_EDGE_PX}] (got {val})."
+        )
+    return val
+
+
+def compute_capped_ref_dimensions(
+    width: int,
+    height: int,
+    *,
+    max_edge_px: int = REF_IMAGE_MAX_EDGE_PX,
+) -> Tuple[int, int]:
+    """
+    Computes proportional reference-image dimensions capped at `max_edge_px <= 1536`
+    longest edge (FS-046 F-07, EC-13). Never upscales smaller uploads.
+    """
+    if isinstance(width, bool) or not isinstance(width, int) or width < 1:
+        raise ValueError(f"width must be a positive integer (got {width!r}).")
+    if isinstance(height, bool) or not isinstance(height, int) or height < 1:
+        raise ValueError(f"height must be a positive integer (got {height!r}).")
+    cap = validate_ref_image_max_edge_px(max_edge_px)
+    if max(width, height) <= cap:
+        return (width, height)
+    if width >= height:
+        new_w = cap
+        new_h = max(1, int(round(height * (cap / float(width)))))
+    else:
+        new_h = cap
+        new_w = max(1, int(round(width * (cap / float(height)))))
+    return (new_w, new_h)
 
 
 def resolve_ref_image_size(
@@ -1149,17 +1217,19 @@ def resolve_ref_image_size(
     visual_style: Optional[Mapping[str, Any]] = None,
 ) -> str:
     """
-    Determine MiniMax-H3 `ref_image_size` (`"match"` or `"max"`):
-      - Raw photos being restyled ALWAYS use `"match"`.
-      - When stylized and every character/prop reference is already stylized in the
-        active target style, defaults to `"max"` (unless explicitly overridden to `"match"`).
-      - When photorealistic, defaults to `"match"` (and honors explicit `"max"`).
+    Determine MiniMax-H3 `ref_image_size` (`"match"` or `"max"`, FS-046 §2.2):
+      - Explicit `"match"` or `"max"` override is always honored.
+      - Character-bearing episodes/clips (any ref with kind == `"person"`) default to
+        `"max"` on BOTH photorealistic and stylized channels (paired with the
+        `<= 1536 px` longest-edge ceiling in `REF_IMAGE_MAX_EDGE_PX`).
+      - Non-character episodes preserve prior provenance-based sizing (`"max"` only when
+        stylized and all content refs are already stylized; otherwise `"match"`).
     """
     req = str(requested_ref_image_size or "").strip().lower()
     if req == "match":
         return "match"
-    if not is_stylized:
-        return "max" if req == "max" else "match"
+    if req == "max":
+        return "max"
 
     refs: List[Mapping[str, Any]] = []
     for item in clips_or_refs or ():
@@ -1171,6 +1241,12 @@ def resolve_ref_image_size(
                     refs.append(r)
         else:
             refs.append(item)
+
+    if any(_infer_ref_kind(r) == "person" for r in refs):
+        return "max"
+
+    if not is_stylized:
+        return "match"
 
     content_refs = [r for r in refs if _infer_ref_kind(r) in ("person", "prop", "weapon", "vehicle", "set")]
     if not content_refs:

@@ -302,6 +302,10 @@ MIN_LORA_TOTAL_DURATION_SEC: float = 60.0
 MIN_LORA_CLIP_DURATION_SEC: float = 3.0
 MAX_LORA_CLIP_DURATION_SEC: float = 30.0
 MAX_TRAILING_SILENCE_SEC: float = 0.50
+MIN_VOICE_PITCH_SHIFT_SEMITONES: float = -12.0
+MAX_VOICE_PITCH_SHIFT_SEMITONES: float = 12.0
+VALID_RVC_MODEL_EXTENSIONS: Tuple[str, ...] = (".pth", ".zip")
+_VALID_VOICE_AUDIO_EXTENSIONS: Tuple[str, ...] = (".wav", ".mp3", ".m4a", ".flac", ".ogg")
 
 _SAFE_JOB_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{3,79}$")
 _SAFE_VOICE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
@@ -530,6 +534,252 @@ def build_voice_studio_media_url(gcs_object_path: str, *, download: bool = False
     valid = validate_voice_media_proxy_path(gcs_object_path)
     base = f"/api/voice-studio/media?path={urllib.parse.quote(valid, safe='')}"
     return f"{base}&download=1" if download else base
+
+
+def resolve_voice_master_ref_gcs_path(voice_id_or_path: str) -> Dict[str, Any]:
+    """
+    Resolves a Voice Studio voice identifier or canonical GCS reference path into its
+    authoritative `{GCS Single Source of Truth}` `master_ref.wav` (or flat voice audio) path
+    and optional `voice_meta.json` path (FS-046 §3.1, EC-06).
+    Fails fast with `FilmsValidationError("MISSING_VOICE_STUDIO_REFERENCE", status_code=400)`
+    on empty, malformed, traversal, `gs://`, or out-of-scope inputs.
+    """
+    if not isinstance(voice_id_or_path, str) or not voice_id_or_path.strip():
+        raise FilmsValidationError(
+            "MISSING_VOICE_STUDIO_REFERENCE",
+            "Voice Studio reference voice_id or GCS object path is required.",
+            status_code=400,
+            details={"voice_id": voice_id_or_path if isinstance(voice_id_or_path, str) else None, "object_path": None},
+        )
+    raw = voice_id_or_path.strip()
+    if (
+        raw.lower().startswith("gs://")
+        or "\\" in raw
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw)
+    ):
+        raise FilmsValidationError(
+            "MISSING_VOICE_STUDIO_REFERENCE",
+            f"Invalid Voice Studio reference '{raw}'. Expected structured voice_id or canonical 'refs/voices/...' path.",
+            status_code=400,
+            details={"voice_id": raw, "object_path": raw},
+        )
+
+    if "/" not in raw:
+        if not _SAFE_VOICE_ID_RE.fullmatch(raw):
+            raise FilmsValidationError(
+                "MISSING_VOICE_STUDIO_REFERENCE",
+                f"Invalid Voice Studio voice_id '{raw}'. Expected lowercase slug matching '^[a-z0-9][a-z0-9_-]{{1,63}}$'.",
+                status_code=400,
+                details={"voice_id": raw, "object_path": None},
+            )
+        vpaths = build_structured_voice_paths(raw)
+        return {
+            "voice_id": vpaths["voice_id"],
+            "structured": True,
+            "master_ref_gcs_path": vpaths["master_ref"],
+            "voice_meta_gcs_path": vpaths["voice_meta"],
+        }
+
+    try:
+        valid_path = validate_voice_media_proxy_path(raw)
+    except FilmsError as exc:
+        raise FilmsValidationError(
+            "MISSING_VOICE_STUDIO_REFERENCE",
+            f"Invalid Voice Studio reference path '{raw}': {exc.message}",
+            status_code=400,
+            details={"voice_id": None, "object_path": raw},
+        ) from exc
+
+    if not valid_path.startswith(VOICE_LIBRARY_PREFIX):
+        raise FilmsValidationError(
+            "MISSING_VOICE_STUDIO_REFERENCE",
+            f"Voice Studio reference path must reside under '{VOICE_LIBRARY_PREFIX}' (got '{valid_path}').",
+            status_code=400,
+            details={"voice_id": None, "object_path": valid_path},
+        )
+
+    parts = valid_path.split("/")
+    if len(parts) == 4 and parts[3].lower() == "master_ref.wav":
+        if not _SAFE_VOICE_ID_RE.fullmatch(parts[2]):
+            raise FilmsValidationError(
+                "MISSING_VOICE_STUDIO_REFERENCE",
+                f"Invalid structured voice_id '{parts[2]}' in '{valid_path}'.",
+                status_code=400,
+                details={"voice_id": parts[2], "object_path": valid_path},
+            )
+        vpaths = build_structured_voice_paths(parts[2])
+        return {
+            "voice_id": vpaths["voice_id"],
+            "structured": True,
+            "master_ref_gcs_path": vpaths["master_ref"],
+            "voice_meta_gcs_path": vpaths["voice_meta"],
+        }
+
+    if len(parts) == 3 and Path(parts[2]).suffix.lower() in _VALID_VOICE_AUDIO_EXTENSIONS:
+        return {
+            "voice_id": None,
+            "structured": False,
+            "master_ref_gcs_path": valid_path,
+            "voice_meta_gcs_path": None,
+        }
+
+    raise FilmsValidationError(
+        "MISSING_VOICE_STUDIO_REFERENCE",
+        (
+            f"Unsupported Voice Studio reference path '{valid_path}'. Expected structured voice_id, "
+            "'refs/voices/<voice_id>/master_ref.wav', or flat 'refs/voices/<file>.<audio_ext>'."
+        ),
+        status_code=400,
+        details={"voice_id": None, "object_path": valid_path},
+    )
+
+
+def verify_voice_studio_reference_on_gcs(
+    gcs_store: FilmsGCSStore,
+    voice_id_or_path: str,
+    *,
+    rvc_model_gcs_path: Optional[str] = None,
+    clip_index: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Fail-fast `{GCS Single Source of Truth}` existence verifier for Voice Studio references
+    (FS-046 EC-06):
+      - Resolves `master_ref.wav` (or flat voice audio) via `resolve_voice_master_ref_gcs_path`.
+      - Verifies non-null, non-empty (`size_bytes > 0`) object via `gcs_store.head_object`.
+      - Hydrates optional `voice_meta.json` when structured (raising `INVALID_VOICE_META` if corrupt).
+      - Verifies optional `rvc_model_gcs_path` (explicit or from `voice_meta.json`) via `head_object`.
+      - Raises `FilmsValidationError("MISSING_VOICE_STUDIO_REFERENCE", status_code=400)`
+        whenever the Voice Studio reference or configured RVC model is missing/empty in GCS.
+    """
+    resolved = resolve_voice_master_ref_gcs_path(voice_id_or_path)
+    master_path = str(resolved["master_ref_gcs_path"])
+    vid = resolved["voice_id"]
+    clip_prefix = f"Clip {clip_index}: " if clip_index is not None else ""
+
+    try:
+        head = gcs_store.head_object(master_path)
+    except GCSStorageError as exc:
+        raise FilmsValidationError(
+            "MISSING_VOICE_STUDIO_REFERENCE",
+            f"{clip_prefix}failed verifying Voice Studio reference '{master_path}' in GCS: {exc.message}",
+            status_code=400,
+            details={"voice_id": vid, "object_path": master_path, "clip_index": clip_index},
+        ) from exc
+
+    size_bytes = int((head or {}).get("size_bytes") or (head or {}).get("size") or 0) if isinstance(head, Mapping) else 0
+    if head is None or size_bytes <= 0:
+        raise FilmsValidationError(
+            "MISSING_VOICE_STUDIO_REFERENCE",
+            (
+                f"{clip_prefix}Voice Studio reference '{vid or master_path}' is missing or empty at "
+                f"'{master_path}' in GCS. Re-save or re-select a valid Voice Studio voice before publishing."
+            ),
+            status_code=400,
+            details={
+                "voice_id": vid,
+                "object_path": master_path,
+                "clip_index": clip_index,
+                "size_bytes": size_bytes,
+            },
+        )
+
+    voice_meta: Optional[Dict[str, Any]] = None
+    vmeta_path = resolved.get("voice_meta_gcs_path")
+    if resolved["structured"] and vmeta_path:
+        try:
+            raw_meta, _ = gcs_store.get_json(str(vmeta_path), default=None)
+        except (GCSStorageError, json.JSONDecodeError, ValueError) as exc:
+            raise FilmsValidationError(
+                "INVALID_VOICE_META",
+                f"{clip_prefix}corrupt voice_meta.json at '{vmeta_path}': {exc}",
+                status_code=400,
+                details={"voice_id": vid, "object_path": vmeta_path, "clip_index": clip_index},
+            ) from exc
+        if raw_meta is not None:
+            if not isinstance(raw_meta, Mapping):
+                raise FilmsValidationError(
+                    "INVALID_VOICE_META",
+                    f"{clip_prefix}voice_meta.json at '{vmeta_path}' must be a JSON object.",
+                    status_code=400,
+                    details={"voice_id": vid, "object_path": vmeta_path, "clip_index": clip_index},
+                )
+            voice_meta = dict(raw_meta)
+
+    eff_rvc_raw = (
+        str(rvc_model_gcs_path).strip()
+        if (rvc_model_gcs_path is not None and str(rvc_model_gcs_path).strip())
+        else str((voice_meta or {}).get("rvc_model_gcs_path") or "").strip()
+    )
+    eff_rvc_path: Optional[str] = None
+    if eff_rvc_raw:
+        if eff_rvc_raw.lower().startswith("gs://"):
+            raise FilmsValidationError(
+                "MISSING_VOICE_STUDIO_REFERENCE",
+                f"{clip_prefix}invalid rvc_model_gcs_path '{eff_rvc_raw}' (must be relative GCS path).",
+                status_code=400,
+                details={"voice_id": vid, "object_path": eff_rvc_raw, "clip_index": clip_index},
+            )
+        try:
+            eff_rvc_path = validate_voice_media_proxy_path(eff_rvc_raw)
+        except FilmsError as exc:
+            raise FilmsValidationError(
+                "MISSING_VOICE_STUDIO_REFERENCE",
+                f"{clip_prefix}invalid rvc_model_gcs_path '{eff_rvc_raw}': {exc.message}",
+                status_code=400,
+                details={"voice_id": vid, "object_path": eff_rvc_raw, "clip_index": clip_index},
+            ) from exc
+        if Path(eff_rvc_path).suffix.lower() not in VALID_RVC_MODEL_EXTENSIONS:
+            raise FilmsValidationError(
+                "MISSING_VOICE_STUDIO_REFERENCE",
+                f"{clip_prefix}rvc_model_gcs_path '{eff_rvc_path}' must have suffix in {VALID_RVC_MODEL_EXTENSIONS}.",
+                status_code=400,
+                details={"voice_id": vid, "object_path": eff_rvc_path, "clip_index": clip_index},
+            )
+        if vid and eff_rvc_path.startswith(VOICE_LIBRARY_PREFIX):
+            expected_folder = build_structured_voice_paths(vid)["folder_prefix"]
+            if not eff_rvc_path.startswith(expected_folder):
+                raise FilmsValidationError(
+                    "MISSING_VOICE_STUDIO_REFERENCE",
+                    f"{clip_prefix}rvc_model_gcs_path '{eff_rvc_path}' is outside '{expected_folder}'.",
+                    status_code=400,
+                    details={"voice_id": vid, "object_path": eff_rvc_path, "clip_index": clip_index},
+                )
+        try:
+            rvc_head = gcs_store.head_object(eff_rvc_path)
+        except GCSStorageError as exc:
+            raise FilmsValidationError(
+                "MISSING_VOICE_STUDIO_REFERENCE",
+                f"{clip_prefix}failed verifying RVC model '{eff_rvc_path}' in GCS: {exc.message}",
+                status_code=400,
+                details={"voice_id": vid, "object_path": eff_rvc_path, "clip_index": clip_index},
+            ) from exc
+        rvc_size = int((rvc_head or {}).get("size_bytes") or (rvc_head or {}).get("size") or 0) if isinstance(rvc_head, Mapping) else 0
+        if rvc_head is None or rvc_size <= 0:
+            raise FilmsValidationError(
+                "MISSING_VOICE_STUDIO_REFERENCE",
+                f"{clip_prefix}configured RVC model '{eff_rvc_path}' for voice '{vid or master_path}' is missing or empty in GCS.",
+                status_code=400,
+                details={
+                    "voice_id": vid,
+                    "object_path": eff_rvc_path,
+                    "master_ref_gcs_path": master_path,
+                    "clip_index": clip_index,
+                },
+            )
+
+    bucket_name = getattr(gcs_store, "bucket", None)
+    fallback_uri = f"gs://{bucket_name}/{master_path}" if bucket_name else master_path
+    return {
+        "ok": True,
+        "voice_id": vid,
+        "structured": bool(resolved["structured"]),
+        "master_ref_gcs_path": master_path,
+        "gcs_uri": str(head.get("gcs_uri") or fallback_uri),
+        "generation": str(head.get("generation") or ""),
+        "size_bytes": size_bytes,
+        "voice_meta": voice_meta,
+        "rvc_model_gcs_path": eff_rvc_path,
+    }
 
 
 # ===========================================================================
@@ -3214,6 +3464,67 @@ def validate_voice_meta(
     if not isinstance(cleanup_applied, bool):
         raise FilmsValidationError("INVALID_VOICE_META", "voice_meta.cleanup_applied must be a boolean.", status_code=400)
 
+    raw_pitch = meta.get("pitch_shift_semitones")
+    if raw_pitch is None or (isinstance(raw_pitch, str) and not raw_pitch.strip()):
+        pitch_shift_semitones: Optional[float] = None
+    elif isinstance(raw_pitch, bool) or not isinstance(raw_pitch, (int, float)) or not math.isfinite(float(raw_pitch)):
+        raise FilmsValidationError(
+            "INVALID_VOICE_META",
+            (
+                f"voice_meta.pitch_shift_semitones must be null or a finite number in "
+                f"[{MIN_VOICE_PITCH_SHIFT_SEMITONES}, {MAX_VOICE_PITCH_SHIFT_SEMITONES}] (got {raw_pitch!r})."
+            ),
+            status_code=400,
+        )
+    else:
+        pitch_f = float(raw_pitch)
+        if pitch_f < MIN_VOICE_PITCH_SHIFT_SEMITONES or pitch_f > MAX_VOICE_PITCH_SHIFT_SEMITONES:
+            raise FilmsValidationError(
+                "INVALID_VOICE_META",
+                (
+                    f"voice_meta.pitch_shift_semitones ({pitch_f}) must be within "
+                    f"[{MIN_VOICE_PITCH_SHIFT_SEMITONES}, {MAX_VOICE_PITCH_SHIFT_SEMITONES}]."
+                ),
+                status_code=400,
+            )
+        pitch_shift_semitones = round(pitch_f, 3)
+
+    raw_rvc = meta.get("rvc_model_gcs_path")
+    if raw_rvc is None or (isinstance(raw_rvc, str) and not raw_rvc.strip()):
+        rvc_model_gcs_path: Optional[str] = None
+    elif isinstance(raw_rvc, str):
+        rvc_raw = raw_rvc.strip()
+        if rvc_raw.lower().startswith("gs://"):
+            raise FilmsValidationError(
+                "INVALID_VOICE_META",
+                f"voice_meta.rvc_model_gcs_path must be a relative GCS object path (got '{raw_rvc}').",
+                status_code=400,
+            )
+        try:
+            rvc_clean = validate_voice_media_proxy_path(rvc_raw)
+        except FilmsError as exc:
+            raise FilmsValidationError(
+                "INVALID_VOICE_META",
+                f"Invalid voice_meta.rvc_model_gcs_path '{raw_rvc}': {exc.message}",
+                status_code=400,
+            ) from exc
+        if Path(rvc_clean).suffix.lower() not in VALID_RVC_MODEL_EXTENSIONS:
+            raise FilmsValidationError(
+                "INVALID_VOICE_META",
+                f"voice_meta.rvc_model_gcs_path must end with one of {VALID_RVC_MODEL_EXTENSIONS} (got '{rvc_clean}').",
+                status_code=400,
+            )
+        expected_voice_folder = build_structured_voice_paths(voice_id)["folder_prefix"]
+        if rvc_clean.startswith(VOICE_LIBRARY_PREFIX) and not rvc_clean.startswith(expected_voice_folder):
+            raise FilmsValidationError(
+                "INVALID_VOICE_META",
+                f"voice_meta.rvc_model_gcs_path under '{VOICE_LIBRARY_PREFIX}' must reside under '{expected_voice_folder}' (got '{rvc_clean}').",
+                status_code=400,
+            )
+        rvc_model_gcs_path = rvc_clean
+    else:
+        raise FilmsValidationError("INVALID_VOICE_META", "voice_meta.rvc_model_gcs_path must be a string or null.", status_code=400)
+
     now_iso = _utc_now_iso()
     raw_created = meta.get("created_at")
     raw_updated = meta.get("updated_at")
@@ -3252,6 +3563,8 @@ def validate_voice_meta(
         "qwen_prompt_model_size": qwen_prompt_model_size,
         "default_character_ref": default_character_ref,
         "cleanup_applied": bool(cleanup_applied),
+        "pitch_shift_semitones": pitch_shift_semitones,
+        "rvc_model_gcs_path": rvc_model_gcs_path,
         "created_at": created_at,
         "updated_at": updated_at,
     }
@@ -5126,6 +5439,8 @@ class VoiceStudioGCSStore:
         ref_text: Optional[str] = None,
         language: Optional[str] = None,
         default_character_ref: Optional[str] = None,
+        pitch_shift_semitones: Optional[float] = None,
+        rvc_model_gcs_path: Optional[str] = None,
         raw_upload_gcs_path: Optional[str] = None,
         overwrite: bool = False,
         trim_start_sec: Optional[float] = None,
@@ -5288,6 +5603,8 @@ class VoiceStudioGCSStore:
                 "qwen_prompt_model_size": qwen_prompt_size,
                 "default_character_ref": default_character_ref,
                 "cleanup_applied": bool(j_type == "voice_cleanup" or target_out.get("cleanup_applied", False)),
+                "pitch_shift_semitones": pitch_shift_semitones,
+                "rvc_model_gcs_path": rvc_model_gcs_path,
                 "created_at": now_iso,
                 "updated_at": now_iso,
             },
@@ -5403,6 +5720,8 @@ class VoiceStudioGCSStore:
         design_instruct: str = "",
         default_character_ref: Optional[str] = None,
         cleanup_applied: bool = False,
+        pitch_shift_semitones: Optional[float] = None,
+        rvc_model_gcs_path: Optional[str] = None,
         raw_upload_bytes: Optional[bytes] = None,
         raw_upload_filename: Optional[str] = None,
         overwrite: bool = False,
@@ -5438,6 +5757,8 @@ class VoiceStudioGCSStore:
                 "qwen_prompt_model_size": None,
                 "default_character_ref": default_character_ref,
                 "cleanup_applied": cleanup_applied,
+                "pitch_shift_semitones": pitch_shift_semitones,
+                "rvc_model_gcs_path": rvc_model_gcs_path,
                 "created_at": now_iso,
                 "updated_at": now_iso,
             },
@@ -5728,6 +6049,21 @@ class VoiceStudioGCSStore:
             "deleted_count": 1,
             "deleted_objects": [valid_path],
         }
+
+    def verify_voice_reference(
+        self,
+        voice_id_or_path: str,
+        *,
+        rvc_model_gcs_path: Optional[str] = None,
+        clip_index: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Fail-fast GCS existence verifier for Voice Studio `master_ref.wav` & optional RVC model."""
+        return verify_voice_studio_reference_on_gcs(
+            self._gcs(),
+            voice_id_or_path,
+            rvc_model_gcs_path=rvc_model_gcs_path,
+            clip_index=clip_index,
+        )
 
     def read_media_bytes(self, object_path: str) -> Tuple[bytes, Dict[str, Any]]:
         """

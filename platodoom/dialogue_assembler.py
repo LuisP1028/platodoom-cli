@@ -20,7 +20,7 @@ import struct
 import subprocess
 import tempfile
 import time
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from platodoom.channels import (
     AUDIO_LATENT_HZ,
@@ -44,6 +44,7 @@ from platodoom.channels import (
     VALID_DIALOGUE_AUDIO_POLICIES,
     VALID_DIALOGUE_SPEAKER_TYPES,
     VALID_DIALOGUE_TRACK_MODES,
+    compute_dialogue_speech_spans,
     compute_dialogue_track_hash,
     effective_clip_visible_frames,
     format_clip_index_token,
@@ -51,6 +52,7 @@ from platodoom.channels import (
     recommend_fitting_frame_tier,
     resolve_dialogue_timeline_spec,
     resolve_dialogue_track_speakers,
+    resolve_room_acoustics_preset,
     validate_channel_id,
     validate_dialogue_track,
     validate_episode_manifest,
@@ -101,11 +103,13 @@ __all__ = [
     "VALID_DIALOGUE_AUDIO_POLICIES",
     "VALID_DIALOGUE_SPEAKER_TYPES",
     "VALID_DIALOGUE_TRACK_MODES",
+    "compute_dialogue_speech_spans",
     "compute_dialogue_track_hash",
     "is_dialogue_track_locked",
     "recommend_fitting_frame_tier",
     "resolve_dialogue_timeline_spec",
     "resolve_dialogue_track_speakers",
+    "resolve_room_acoustics_preset",
     "validate_dialogue_track",
     # Local DSP & GCS assembly symbols
     "DIALOGUE_FADE_SEC",
@@ -116,11 +120,230 @@ __all__ = [
     "DIALOGUE_SILENCE_GATE_LUFS",
     "DIALOGUE_TARGET_LUFS",
     "DIALOGUE_TRUE_PEAK_CEILING_DBFS",
+    "align_sample_count_800",
+    "align_wav_32k_to_800_samples",
     "assemble_clip_dialogue_track",
     "ensure_episode_dialogue_tracks_assembled",
     "mix_dialogue_wavs_local",
     "probe_audio_file_exact",
 ]
+
+
+# ---------------------------------------------------------------------------
+# FS-046 EC-10 Exact 800-Sample 32 kHz AudioVAE Alignment (`crop_input=False`)
+# ---------------------------------------------------------------------------
+def align_sample_count_800(sample_count: int) -> int:
+    """
+    Rounds a positive sample count UP to the nearest exact multiple of
+    `DIALOGUE_GUIDE_SAMPLES_PER_TOKEN` (`800` samples @ 32 kHz = 1 AudioVAE token @ 40 Hz).
+    """
+    if isinstance(sample_count, bool) or not isinstance(sample_count, int) or sample_count <= 0:
+        raise FilmsValidationError(
+            "INVALID_AUDIO_ALIGNMENT_INPUT",
+            f"sample_count must be a positive integer (got {sample_count!r}).",
+            status_code=400,
+            details={"sample_count": repr(sample_count)},
+        )
+    step = DIALOGUE_GUIDE_SAMPLES_PER_TOKEN
+    return ((sample_count + step - 1) // step) * step
+
+
+def align_wav_32k_to_800_samples(
+    input_wav_path: Union[Path, str],
+    output_wav_path: Union[Path, str],
+) -> Dict[str, Any]:
+    """
+    Pure-stdlib RIFF PCM 32 kHz WAV tail-padder enforcing exact 800-sample alignment
+    with `crop_input=False` parity (0 leading samples dropped, eliminating upstream's
+    12.5 ms leading-sample crop, FS-046 §4, EC-10).
+    Supports in-place paths atomically and re-probes via `probe_audio_file_exact`.
+    """
+    in_path = Path(input_wav_path)
+    out_path = Path(output_wav_path)
+    if not in_path.is_file():
+        raise FilmsValidationError(
+            "INVALID_AUDIO_ALIGNMENT_INPUT",
+            f"Input 32 kHz WAV file does not exist: '{in_path}'.",
+            status_code=400,
+            details={"input_path": str(in_path)},
+        )
+    file_size = int(in_path.stat().st_size)
+    if file_size < 44:
+        raise FilmsValidationError(
+            "INVALID_AUDIO_ALIGNMENT_INPUT",
+            f"Input WAV file '{in_path.name}' is too small ({file_size} bytes) to be a valid RIFF PCM WAV.",
+            status_code=400,
+            details={"input_path": str(in_path), "size_bytes": file_size},
+        )
+
+    audio_fmt: Optional[int] = None
+    channels: Optional[int] = None
+    sample_rate: Optional[int] = None
+    block_align: Optional[int] = None
+    bits_per_sample: Optional[int] = None
+    pcm_data: Optional[bytes] = None
+
+    try:
+        with open(in_path, "rb") as fh:
+            hdr = fh.read(12)
+            if len(hdr) != 12 or hdr[:4] != b"RIFF" or hdr[8:12] != b"WAVE":
+                raise FilmsValidationError(
+                    "INVALID_AUDIO_ALIGNMENT_INPUT",
+                    f"Input file '{in_path.name}' is not a RIFF WAVE file.",
+                    status_code=400,
+                    details={"input_path": str(in_path)},
+                )
+            offset = 12
+            while offset + 8 <= file_size:
+                fh.seek(offset)
+                chdr = fh.read(8)
+                if len(chdr) < 8:
+                    break
+                cid_bytes = chdr[:4]
+                csize = struct.unpack("<I", chdr[4:8])[0]
+                cstart = offset + 8
+                if cid_bytes == b"fmt ":
+                    if csize < 16 or cstart + 16 > file_size:
+                        raise FilmsValidationError(
+                            "INVALID_AUDIO_ALIGNMENT_INPUT",
+                            f"Corrupt WAV '{in_path.name}': truncated 'fmt ' chunk.",
+                            status_code=400,
+                            details={"input_path": str(in_path)},
+                        )
+                    audio_fmt, channels, sample_rate, _byte_rate, block_align, bits_per_sample = struct.unpack(
+                        "<HHIIHH", fh.read(16)
+                    )
+                elif cid_bytes == b"data":
+                    if cstart + csize > file_size:
+                        raise FilmsValidationError(
+                            "INVALID_AUDIO_ALIGNMENT_INPUT",
+                            f"Corrupt WAV '{in_path.name}': truncated 'data' chunk.",
+                            status_code=400,
+                            details={"input_path": str(in_path)},
+                        )
+                    pcm_data = fh.read(csize)
+                step_b = csize + (csize & 1)
+                if step_b == 0 and cid_bytes == b"\x00\x00\x00\x00":
+                    break
+                offset = cstart + step_b
+    except FilmsValidationError:
+        raise
+    except OSError as exc:
+        raise FilmsValidationError(
+            "INVALID_AUDIO_ALIGNMENT_INPUT",
+            f"Unable to read WAV '{in_path.name}': {exc}",
+            status_code=400,
+            details={"input_path": str(in_path)},
+        ) from exc
+
+    if audio_fmt != 1:
+        raise FilmsValidationError(
+            "INVALID_AUDIO_ALIGNMENT_INPUT",
+            f"align_wav_32k_to_800_samples requires uncompressed RIFF PCM WAV (audio_format=1; got {audio_fmt!r}).",
+            status_code=400,
+            details={"input_path": str(in_path), "audio_format": audio_fmt},
+        )
+    if sample_rate != DIALOGUE_GUIDE_SAMPLE_RATE:
+        raise FilmsValidationError(
+            "INVALID_AUDIO_ALIGNMENT_INPUT",
+            f"align_wav_32k_to_800_samples requires sample_rate={DIALOGUE_GUIDE_SAMPLE_RATE} Hz (got {sample_rate!r}).",
+            status_code=400,
+            details={"input_path": str(in_path), "sample_rate": sample_rate},
+        )
+    if bits_per_sample not in (16, 24, 32):
+        raise FilmsValidationError(
+            "INVALID_AUDIO_ALIGNMENT_INPUT",
+            f"align_wav_32k_to_800_samples requires PCM bits_per_sample in (16, 24, 32) (got {bits_per_sample!r}).",
+            status_code=400,
+            details={"input_path": str(in_path), "bits_per_sample": bits_per_sample},
+        )
+    if channels is None or channels < 1 or channels > 8 or pcm_data is None:
+        raise FilmsValidationError(
+            "INVALID_AUDIO_ALIGNMENT_INPUT",
+            f"Invalid WAV stream metadata in '{in_path.name}' (channels={channels!r}).",
+            status_code=400,
+            details={"input_path": str(in_path), "channels": channels},
+        )
+
+    eff_align = block_align if (block_align is not None and block_align > 0) else (channels * (bits_per_sample // 8))
+    if eff_align <= 0 or (len(pcm_data) % eff_align) != 0 or len(pcm_data) == 0:
+        raise FilmsValidationError(
+            "INVALID_AUDIO_ALIGNMENT_INPUT",
+            f"Invalid PCM data length ({len(pcm_data)} bytes) for block_align={eff_align} in '{in_path.name}'.",
+            status_code=400,
+            details={"input_path": str(in_path), "data_bytes": len(pcm_data), "block_align": eff_align},
+        )
+
+    in_samples = len(pcm_data) // eff_align
+    out_samples = align_sample_count_800(in_samples)
+    padded_samples = out_samples - in_samples
+    out_pcm = pcm_data + (b"\x00" * (padded_samples * eff_align))
+    out_data_size = len(out_pcm)
+    out_byte_rate = sample_rate * eff_align
+    riff_size = 36 + out_data_size
+    wav_header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        riff_size,
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,
+        channels,
+        sample_rate,
+        out_byte_rate,
+        eff_align,
+        bits_per_sample,
+        b"data",
+        out_data_size,
+    )
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".align800_", suffix=".wav", dir=str(out_path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as out_fh:
+            out_fh.write(wav_header)
+            out_fh.write(out_pcm)
+            out_fh.flush()
+            os.fsync(out_fh.fileno())
+        os.replace(str(tmp_path), str(out_path))
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+    verified = probe_audio_file_exact(out_path)
+    if (
+        verified["source"] != "wav_riff"
+        or verified["sample_rate"] != DIALOGUE_GUIDE_SAMPLE_RATE
+        or verified["sample_count"] != out_samples
+        or (verified["sample_count"] % DIALOGUE_GUIDE_SAMPLES_PER_TOKEN) != 0
+    ):
+        raise FilmsError(
+            "DIALOGUE_ASSEMBLY_SAMPLE_MISMATCH",
+            (
+                f"Post-alignment RIFF verification failed for '{out_path.name}': "
+                f"got {verified['sample_count']} samples @ {verified['sample_rate']} Hz, expected {out_samples}."
+            ),
+            status_code=500,
+        )
+
+    return {
+        "ok": True,
+        "input_sample_count": in_samples,
+        "output_sample_count": out_samples,
+        "padded_samples": padded_samples,
+        "sample_rate": DIALOGUE_GUIDE_SAMPLE_RATE,
+        "channels": int(channels),
+        "bits_per_sample": int(bits_per_sample),
+        "audio_tokens": out_samples // DIALOGUE_GUIDE_SAMPLES_PER_TOKEN,
+        "crop_input": False,
+        "output_path": str(out_path),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -684,6 +907,8 @@ def mix_dialogue_wavs_local(
     return {
         "master_sample_count": master_samples,
         "guide_sample_count": guide_samples,
+        "guide_audio_tokens": guide_samples // DIALOGUE_GUIDE_SAMPLES_PER_TOKEN,
+        "crop_input": False,
         "pre_lufs": round(pre_lufs, 3) if pre_lufs is not None else None,
         "applied_gain_db": round(applied_gain_db, 4),
         "measured_lufs": round(measured_lufs, 3) if measured_lufs is not None else None,
@@ -836,6 +1061,8 @@ def assemble_clip_dialogue_track(
     chain_from_previous: bool = False,
     continuation: Optional[Mapping[str, Any]] = None,
     audio_policy: str = "studio_dialogue_only",
+    room_acoustics_preset: str = "auto",
+    scene_text: str = "",
     force_reassemble: bool = False,
     gcs_output_prefix: Optional[str] = None,
     ffmpeg_bin: Optional[str] = None,
@@ -898,6 +1125,8 @@ def assemble_clip_dialogue_track(
         gcs_output_prefix=gcs_output_prefix,
         require_assembled=False,
         allow_unprobed_duration=True,
+        room_acoustics_preset=room_acoustics_preset,
+        scene_text=scene_text,
     )
     assert pre_track is not None
 
@@ -967,6 +1196,8 @@ def assemble_clip_dialogue_track(
             gcs_output_prefix=gcs_output_prefix,
             require_assembled=False,
             allow_unprobed_duration=False,
+            room_acoustics_preset=room_acoustics_preset,
+            scene_text=scene_text,
         )
         assert early_validated is not None
         cached = _check_gcs_dialogue_cache(
@@ -1092,6 +1323,8 @@ def assemble_clip_dialogue_track(
             gcs_output_prefix=gcs_output_prefix,
             require_assembled=False,
             allow_unprobed_duration=False,
+            room_acoustics_preset=room_acoustics_preset,
+            scene_text=scene_text,
         )
         assert validated_track is not None
         final_hash = validated_track["dialogue_track_hash"]
@@ -1165,6 +1398,15 @@ def assemble_clip_dialogue_track(
             "measured_lufs": lufs_str,
             "measured_true_peak_dbfs": tp_str,
         }
+        compact_speech_spans = [
+            {
+                "start_sec": sp["start_sec"],
+                "end_sec": sp["end_sec"],
+                "speaker_id": sp["speaker_id"],
+                "voice_id": sp.get("voice_id"),
+            }
+            for sp in (validated_track.get("speech_spans") or ())
+        ]
         guide_custom_meta = {
             "dialogue_track_hash": final_hash,
             "target_audio_tokens": str(timeline_spec["target_audio_tokens"]),
@@ -1173,6 +1415,13 @@ def assemble_clip_dialogue_track(
             "channels": "2",
             "measured_lufs": lufs_str,
             "measured_true_peak_dbfs": tp_str,
+            "audio_vae_crop_input": "false",
+            "speech_spans": json.dumps(compact_speech_spans, separators=(",", ":"), ensure_ascii=False),
+            "speech_token_spans": json.dumps(validated_track.get("speech_token_spans") or [], separators=(",", ":")),
+            "room_acoustics_preset": str(validated_track.get("room_acoustics_preset") or "auto"),
+            "room_acoustics_resolved": str(
+                (validated_track.get("room_acoustics_resolved") or {}).get("resolved_preset") or "subtle_room"
+            ),
         }
 
         master_meta = gcs_store.put_file_streaming(
@@ -1251,6 +1500,8 @@ def ensure_episode_dialogue_tracks_assembled(
         c_frames = int(clip.get("num_frames") or CLIP_NUM_FRAMES)
         c_chained = bool(clip.get("chain_from_previous", False))
         c_cont = clip.get("continuation") if isinstance(clip.get("continuation"), Mapping) else None
+        clip_acoustics_req = str(clip.get("room_acoustics_preset") or dt.get("room_acoustics_preset") or "auto")
+        clip_scene_hint = str(clip.get("situation") or clip.get("prompt") or "")
         result = assemble_clip_dialogue_track(
             gcs_store,
             channel_id=cid,
@@ -1262,6 +1513,8 @@ def ensure_episode_dialogue_tracks_assembled(
             chain_from_previous=c_chained,
             continuation=c_cont,
             audio_policy=str(dt.get("audio_policy") or "studio_dialogue_only"),
+            room_acoustics_preset=clip_acoustics_req,
+            scene_text=clip_scene_hint,
             force_reassemble=False,
             gcs_output_prefix=clean_prefix,
             ffmpeg_bin=ffmpeg_bin,
@@ -1270,5 +1523,8 @@ def ensure_episode_dialogue_tracks_assembled(
         clip["dialogue_track"] = result["dialogue_track"]
         clip["voice_references"] = []
         clip["dialogue_mode"] = "dialogue_allowed"
+        clip["voice_mode"] = "precision_override"
+        clip["room_acoustics_preset"] = result["dialogue_track"]["room_acoustics_preset"]
+        clip["room_acoustics_resolved"] = result["dialogue_track"]["room_acoustics_resolved"]
 
     return working
