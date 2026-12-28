@@ -28020,7 +28020,11 @@ class FilmsLocalServer:
                                     clip_index=req_clip_index,
                                     seed=body.get("seed"),
                                     compiler_backend=str(body.get("compiler_backend") or body.get("backend") or prefs_curr.get("compiler_backend") or "agy-local"),
-                                    timeout_sec=float(body.get("timeout_sec") or 55.0),
+                                    timeout_sec=(
+                                        float(body["timeout_sec"])
+                                        if body.get("timeout_sec") not in (None, "")
+                                        else None
+                                    ),
                                     env=owner.env,
                                     agy_runner_fn=owner._agy_runner_fn,
                                     qwen_client_fn=owner._qwen_client_fn,

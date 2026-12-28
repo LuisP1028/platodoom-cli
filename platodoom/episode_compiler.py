@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -128,10 +129,10 @@ from platodoom.visual_styles import (
 # Public Constants, Prompt-Refiner System Prompt & JSON Schemas
 # ---------------------------------------------------------------------------
 COMPILER_BACKENDS: Tuple[str, ...] = ("agy-local", "qwen3.8-27b", "gemini")
-DEFAULT_AGY_COMPILER_MODEL: str = "gemini-4-hydrogen-high"
-DEFAULT_AGY_COMPILER_EFFORT: str = "high"
-FULL_COMPILE_TIMEOUT_SEC: float = 95.0
-CLIP_REROLL_TIMEOUT_SEC: float = 55.0
+DEFAULT_AGY_COMPILER_MODEL: str = "gemini-4-neon-medium"
+DEFAULT_AGY_COMPILER_EFFORT: str = "medium"
+FULL_COMPILE_TIMEOUT_SEC: Optional[float] = None
+CLIP_REROLL_TIMEOUT_SEC: Optional[float] = None
 
 MINIMAX_H3_REF2VA_SYSTEM_PROMPT: str = """You are the MiniMax-H3 Ref2VA prompt author. Write all six official MiniMax-H3 Full-Reference Ref2VA sections in a single structured JSON response using positive-only plain English.
 
@@ -458,19 +459,51 @@ def _extract_json_object_from_text(raw_text: str) -> Dict[str, Any]:
     return parsed
 
 
+def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
+    """Best-effort termination of an isolated child process group so MCP subprocesses cannot orphan."""
+    try:
+        pgid = os.getpgid(proc.pid)
+    except Exception:
+        pgid = None
+    try:
+        if pgid is not None:
+            os.killpg(pgid, signal.SIGTERM)
+        else:
+            proc.terminate()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=2.0)
+        return
+    except Exception:
+        pass
+    try:
+        if pgid is not None:
+            os.killpg(pgid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=2.0)
+    except Exception:
+        pass
+
+
 def _invoke_headless_agy(
     prompt: str,
     *,
     schema: Mapping[str, Any],
-    timeout_sec: float,
+    timeout_sec: Optional[float] = None,
     env: Optional[Mapping[str, str]] = None,
     subprocess_fn: Optional[Callable[..., Any]] = None,
     agy_bin: Optional[str] = None,
     add_dirs: Sequence[str] = (),
 ) -> Tuple[Dict[str, Any], float]:
     """
-    Executes headless `agy` in an isolated temporary directory with strict JSON schema output
-    and bounded subprocess timeout. Zero workspace files are modified.
+    Executes headless `agy` in an isolated temporary directory with strict JSON schema output.
+    When `timeout_sec` is `None` or `<= 0`, passes `--print-timeout 0s` and waits for completion
+    without an arbitrary wall-clock cutoff. Zero workspace files are modified.
     """
     eff_env = dict(env) if env is not None else dict(os.environ)
     resolved_bin = agy_bin or _resolve_agy_binary(eff_env)
@@ -482,9 +515,16 @@ def _invoke_headless_agy(
         )
 
     t0 = time.perf_counter()
-    run_fn = subprocess_fn or subprocess.run
-    bounded_timeout = max(5.0, float(timeout_sec))
-    print_timeout_int = max(5, int(bounded_timeout))
+    bounded_timeout: Optional[float] = None
+    if timeout_sec is not None:
+        parsed_timeout = float(timeout_sec)
+        if parsed_timeout > 0.0:
+            bounded_timeout = max(5.0, parsed_timeout)
+    print_timeout_int = (
+        max(5, int(bounded_timeout) - 3)
+        if (bounded_timeout is not None and bounded_timeout > 10.0)
+        else (max(5, int(bounded_timeout)) if bounded_timeout is not None else 0)
+    )
     raw_effort = eff_env.get("PLATODOOM_AGY_COMPILER_EFFORT")
     effort = str(raw_effort).strip() if raw_effort is not None else ""
     raw_model = eff_env.get("PLATODOOM_AGY_COMPILER_MODEL")
@@ -527,21 +567,43 @@ def _invoke_headless_agy(
         cmd.extend(["--print", prompt])
 
         try:
-            proc = run_fn(
-                cmd,
-                cwd=tmp_dir,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=bounded_timeout,
-                env=eff_env,
-            )
+            if subprocess_fn is not None:
+                proc = subprocess_fn(
+                    cmd,
+                    cwd=tmp_dir,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=bounded_timeout,
+                    env=eff_env,
+                )
+            else:
+                popen_proc = subprocess.Popen(
+                    cmd,
+                    cwd=tmp_dir,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=eff_env,
+                    start_new_session=True,
+                )
+                try:
+                    out_str, err_str = popen_proc.communicate(timeout=bounded_timeout)
+                except subprocess.TimeoutExpired:
+                    _terminate_process_group(popen_proc)
+                    raise
+                except BaseException:
+                    _terminate_process_group(popen_proc)
+                    raise
+                proc = subprocess.CompletedProcess(cmd, int(popen_proc.returncode or 0), out_str, err_str)
         except subprocess.TimeoutExpired as exc:
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            timeout_lbl = f"{bounded_timeout:.0f}s" if bounded_timeout is not None else "configured limit"
             raise FilmsError(
                 "AGY_TIMEOUT",
-                f"Headless `agy` prompt compilation timed out after {bounded_timeout:.0f}s "
-                "(retry or switch Level 2 OFF for instant verbatim editing).",
+                f"Headless `agy` prompt compilation timed out after {timeout_lbl} "
+                "(retry or switch to Verbatim mode for instant editing).",
                 status_code=504,
                 details={"timeout_sec": bounded_timeout, "elapsed_ms": elapsed_ms},
             ) from exc
@@ -4263,12 +4325,18 @@ def compile_episode_prompts(
     )
 
     if backend == "agy-local":
+        raw_req_timeout = request.get("timeout_sec")
+        eff_agy_timeout: Optional[float] = (
+            float(raw_req_timeout)
+            if raw_req_timeout not in (None, "") and float(raw_req_timeout) > 0.0
+            else FULL_COMPILE_TIMEOUT_SEC
+        )
         if agy_runner_fn is not None:
             t0 = time.perf_counter()
             raw_out = agy_runner_fn(
                 prompt=prompt_text,
                 schema=EPISODE_COMPILE_JSON_SCHEMA,
-                timeout_sec=FULL_COMPILE_TIMEOUT_SEC,
+                timeout_sec=eff_agy_timeout,
                 mode="compile",
             )
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -4284,7 +4352,7 @@ def compile_episode_prompts(
             raw_payload, elapsed_ms = _invoke_headless_agy(
                 prompt_text,
                 schema=EPISODE_COMPILE_JSON_SCHEMA,
-                timeout_sec=FULL_COMPILE_TIMEOUT_SEC,
+                timeout_sec=eff_agy_timeout,
                 env=env,
                 agy_bin=agy_bin,
             )
@@ -4795,11 +4863,17 @@ def reroll_single_clip(
             include_system_prompt=(backend == "agy-local"),
         )
         if backend == "agy-local":
+            raw_req_timeout = request.get("timeout_sec")
+            eff_reroll_timeout: Optional[float] = (
+                float(raw_req_timeout)
+                if raw_req_timeout not in (None, "") and float(raw_req_timeout) > 0.0
+                else CLIP_REROLL_TIMEOUT_SEC
+            )
             if agy_runner_fn is not None:
                 raw_out = agy_runner_fn(
                     prompt=reroll_prompt,
                     schema=CLIP_REROLL_JSON_SCHEMA,
-                    timeout_sec=CLIP_REROLL_TIMEOUT_SEC,
+                    timeout_sec=eff_reroll_timeout,
                     mode="reroll",
                     clip_index=target_idx,
                 )
@@ -4816,7 +4890,7 @@ def reroll_single_clip(
                 raw_payload, elapsed_ms = _invoke_headless_agy(
                     reroll_prompt,
                     schema=CLIP_REROLL_JSON_SCHEMA,
-                    timeout_sec=CLIP_REROLL_TIMEOUT_SEC,
+                    timeout_sec=eff_reroll_timeout,
                     env=env,
                     agy_bin=agy_bin,
                 )
@@ -5313,7 +5387,7 @@ def compile_single_custom_clip(
     continuation: Optional[Mapping[str, Any]] = None,
     strict_canonical_frames: bool = True,
     compiler_backend: str = "agy-local",
-    timeout_sec: float = 55.0,
+    timeout_sec: Optional[float] = None,
     repo_dir: Optional[Path] = None,
     env: Optional[Mapping[str, str]] = None,
     agy_runner_fn: Optional[Callable[..., Any]] = None,
@@ -5737,14 +5811,18 @@ def compile_single_custom_clip(
         '"detailed_description": "[Shot 1] ...", "overall_soundscape": "..."}}.'
     )
 
-    capped_timeout = min(55.0, max(10.0, float(timeout_sec or 55.0)))
+    eff_agy_timeout: Optional[float] = (
+        max(5.0, float(timeout_sec))
+        if timeout_sec is not None and float(timeout_sec) > 0.0
+        else None
+    )
     if backend == "agy-local":
         full_prompt = f"{MINIMAX_H3_REF2VA_SYSTEM_PROMPT}\n\n{user_prompt}"
         if agy_runner_fn is not None:
             raw_out = agy_runner_fn(
                 prompt=full_prompt,
                 schema=SINGLE_CLIP_COMPILE_JSON_SCHEMA,
-                timeout_sec=capped_timeout,
+                timeout_sec=eff_agy_timeout,
                 mode="single_clip",
                 clip_index=c_idx,
             )
@@ -5755,7 +5833,7 @@ def compile_single_custom_clip(
             raw_payload, elapsed_ms = _invoke_headless_agy(
                 full_prompt,
                 schema=SINGLE_CLIP_COMPILE_JSON_SCHEMA,
-                timeout_sec=capped_timeout,
+                timeout_sec=eff_agy_timeout,
                 env=eff_env,
                 agy_bin=pf["agy_bin"],
             )
