@@ -10,6 +10,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from curation.api_client import (
     normalize_colab_endpoint_url,
+    probe_colab_health,
     probe_colab_qwen_endpoint,
     resolve_serving_bearer_token,
 )
@@ -191,6 +192,123 @@ class ColabModelMismatchError(EndpointUnreachableError):
         )
 
 
+class ColabVisionMismatchError(RuntimeError):
+    """Raised fail-fast at the omp_runner transport boundary when image/vision payload targets a live vision=false endpoint."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        requested_model: str = "",
+        endpoint_url: str = "",
+        input_modalities: Optional[Sequence[str]] = None,
+    ) -> None:
+        super().__init__(str(message))
+        self.code: str = "COLAB_VISION_MISMATCH"
+        self.requested_model: str = str(requested_model or "")
+        self.endpoint_url: str = str(endpoint_url or "")
+        self.input_modalities: List[str] = [
+            str(m).strip().lower() for m in (input_modalities or ("text",)) if str(m).strip()
+        ] or ["text"]
+
+
+def _normalize_input_modalities(raw: Any) -> Optional[List[str]]:
+    """Normalizes an `input_modalities` / `input` list into deduplicated lowercase tokens, or None if absent/empty."""
+    if not isinstance(raw, (list, tuple)):
+        return None
+    seen: set[str] = set()
+    out: List[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        tok = item.strip().lower()
+        if not tok or tok in seen:
+            continue
+        seen.add(tok)
+        out.append(tok)
+    return out if out else None
+
+
+def _parse_live_vision_record(
+    rec: Mapping[str, Any],
+    *,
+    vision_keys: Sequence[str] = ("vision",),
+) -> Tuple[Optional[bool], Optional[List[str]]]:
+    """Parses live vision capability and input_modalities from a single server/session metadata mapping."""
+    mods = _normalize_input_modalities(rec.get("input_modalities") or rec.get("input"))
+    for vk in vision_keys:
+        val = rec.get(vk)
+        if isinstance(val, bool):
+            if val is False:
+                return False, (mods or ["text"])
+            if mods is not None and "image" not in mods:
+                # Conservative fail-safe when live server omits "image" from explicit input_modalities
+                return False, mods
+            return True, (mods or ["text", "image"])
+    if mods is not None:
+        return ("image" in mods), mods
+    modality_str = str(rec.get("modality") or "").strip().lower()
+    if modality_str in ("multimodal", "vision", "vlm"):
+        return True, ["text", "image"]
+    return None, None
+
+
+def extract_live_endpoint_vision(
+    live_model_record: Optional[Mapping[str, Any]] = None,
+    *,
+    health: Optional[Mapping[str, Any]] = None,
+    session_meta: Optional[Any] = None,
+) -> Tuple[Optional[bool], Optional[List[str]]]:
+    """Authoritative SSOT parser for live Colab endpoint vision capability and input modalities.
+
+    Strict precedence:
+      1. Live `/v1/models` model record (`live_model_record`)
+      2. Live `/health` payload (`health`)
+      3. Live session metadata (`session_meta`: mapping or `PlatodoomSession` object, inspecting ONLY
+         live server fields `live_model_record`, `health`, `vision`, `warm_vision_enabled`,
+         `input_modalities` — NEVER client-requested `enable_vision`).
+      4. `(None, None)` when no authoritative live metadata is present.
+    """
+    if isinstance(live_model_record, Mapping):
+        vis, mods = _parse_live_vision_record(live_model_record, vision_keys=("vision",))
+        if vis is not None:
+            return vis, mods
+
+    if isinstance(health, Mapping):
+        vis, mods = _parse_live_vision_record(health, vision_keys=("vision",))
+        if vis is not None:
+            return vis, mods
+
+    if session_meta is not None:
+        meta_map: Optional[Mapping[str, Any]]
+        if isinstance(session_meta, Mapping):
+            meta_map = session_meta
+        else:
+            # Read ONLY live server capability attributes — NEVER client-requested `enable_vision`!
+            meta_map = {
+                k: getattr(session_meta, k, None)
+                for k in ("warm_vision_enabled", "vision", "input_modalities", "live_model_record", "health")
+            }
+
+        nested_model = meta_map.get("live_model_record")
+        if isinstance(nested_model, Mapping):
+            vis, mods = _parse_live_vision_record(nested_model, vision_keys=("vision",))
+            if vis is not None:
+                return vis, mods
+
+        nested_health = meta_map.get("health")
+        if isinstance(nested_health, Mapping):
+            vis, mods = _parse_live_vision_record(nested_health, vision_keys=("vision",))
+            if vis is not None:
+                return vis, mods
+
+        vis, mods = _parse_live_vision_record(meta_map, vision_keys=("vision", "warm_vision_enabled"))
+        if vis is not None:
+            return vis, mods
+
+    return None, None
+
+
 @dataclass
 class EndpointContext:
     endpoint_url: str
@@ -206,6 +324,31 @@ class EndpointContext:
     agent_dir: Optional[Path] = None
     borrowed_external_session: bool = False
     borrower_lease_slug: Optional[str] = None
+    vision_capable: Optional[bool] = None
+    input_modalities: Optional[List[str]] = None
+    health_metadata: Optional[Dict[str, Any]] = None
+
+    def resolve_live_vision_capable(self) -> Optional[bool]:
+        """Returns authoritative live vision boolean if known, or None when unprobed."""
+        if isinstance(self.vision_capable, bool):
+            return self.vision_capable
+        vis, _ = extract_live_endpoint_vision(
+            self.live_model_record,
+            health=self.health_metadata,
+            session_meta=self.session,
+        )
+        return vis
+
+    def resolve_live_input_modalities(self) -> Optional[List[str]]:
+        """Returns authoritative live input_modalities list if known, or None."""
+        if isinstance(self.input_modalities, list) and self.input_modalities:
+            return list(self.input_modalities)
+        _, mods = extract_live_endpoint_vision(
+            self.live_model_record,
+            health=self.health_metadata,
+            session_meta=self.session,
+        )
+        return mods
 
 
 @dataclass
@@ -466,6 +609,75 @@ class ColabEndpointManager:
                 return int(prof_len)
         return int(SCORER_BUDGET_DEFAULTS["DEFAULT_COLAB_CONTEXT_WINDOW"])
 
+    def _hydrate_live_vision_and_gpu(
+        self,
+        *,
+        norm_url: str,
+        api_key: str,
+        live_model_record: Optional[Mapping[str, Any]],
+        probe: Mapping[str, Any],
+        raw_gpu_tier: Optional[str],
+        session_meta: Any = None,
+    ) -> Tuple[Optional[bool], Optional[List[str]], Optional[Dict[str, Any]], str]:
+        """Hydrates authoritative live vision capability, modalities, and truthful GPU tier with <=1 /health fallback."""
+        health_meta: Optional[Dict[str, Any]] = (
+            dict(probe["health"]) if isinstance(probe.get("health"), Mapping) else None
+        )
+        vis, mods = extract_live_endpoint_vision(
+            live_model_record,
+            health=health_meta,
+            session_meta=session_meta,
+        )
+        # Zero-extra-roundtrip optimization: only probe /health when /v1/models + session metadata omit vision info
+        if vis is None and health_meta is None and norm_url:
+            tok = None if api_key in ("", "EMPTY") else api_key
+            try:
+                h_res = probe_colab_health(
+                    norm_url,
+                    api_key=tok,
+                    bearer_token=tok,
+                    timeout_sec=1.5,
+                )
+                if isinstance(h_res, Mapping) and (h_res.get("ok") or h_res.get("http_status") == 200):
+                    health_meta = dict(h_res)
+                    vis, mods = extract_live_endpoint_vision(
+                        live_model_record,
+                        health=health_meta,
+                        session_meta=session_meta,
+                    )
+            except Exception:
+                pass
+
+        # Truthful GPU tier upgrade when initial tier is empty / "auto" / "unknown"
+        resolved_gpu = str(raw_gpu_tier or "").strip()
+        if not resolved_gpu or resolved_gpu.lower() in ("auto", "unknown"):
+            candidates: List[Any] = []
+            if isinstance(live_model_record, Mapping):
+                candidates.extend(
+                    (
+                        live_model_record.get("gpu_tier"),
+                        live_model_record.get("gpu_type"),
+                        live_model_record.get("gpu"),
+                    )
+                )
+            candidates.append(probe.get("gpu_tier"))
+            if isinstance(health_meta, Mapping):
+                candidates.extend(
+                    (
+                        health_meta.get("gpu_tier"),
+                        health_meta.get("gpu_type"),
+                        health_meta.get("gpu"),
+                    )
+                )
+            for cand in candidates:
+                if isinstance(cand, str) and cand.strip() and cand.strip().lower() not in ("auto", "unknown"):
+                    resolved_gpu = cand.strip()
+                    break
+        if not resolved_gpu:
+            resolved_gpu = "auto"
+
+        return vis, mods, health_meta, resolved_gpu
+
     def _acquire_borrowed_external_locked(
         self,
         *,
@@ -477,6 +689,7 @@ class ColabEndpointManager:
         hf_repo_id: str,
         owner_session_slug: Optional[str],
         source_session: Any,
+        session_meta: Any = None,
     ) -> EndpointContext:
         norm_url = normalize_colab_endpoint_url(endpoint_url)
         if not norm_url:
@@ -534,6 +747,18 @@ class ColabEndpointManager:
             profile=profile,
         )
 
+        eff_sess_meta = session_meta if session_meta is not None else (
+            source_session if source_session is not None else self.attached_endpoint
+        )
+        live_vis, live_mods, health_meta, resolved_gpu_tier = self._hydrate_live_vision_and_gpu(
+            norm_url=norm_url,
+            api_key=api_key or "EMPTY",
+            live_model_record=live_model_record,
+            probe=probe,
+            raw_gpu_tier=gpu_tier,
+            session_meta=eff_sess_meta,
+        )
+
         borrower_slug = f"platodoom-{self.consumer_type}-{secrets.token_hex(4)}"
         lease_ok = False
         try:
@@ -543,7 +768,7 @@ class ColabEndpointManager:
                 role="borrower",
                 consumer_type=self.consumer_type,
                 model_alias=eff_model_id,
-                gpu_tier=gpu_tier,
+                gpu_tier=resolved_gpu_tier,
                 daemon_session_slug=owner_session_slug,
                 workspace_dir=self.workspace_dir,
                 env=self.env,
@@ -562,7 +787,7 @@ class ColabEndpointManager:
             api_key=api_key or "EMPTY",
             model_id=eff_model_id,
             served_model_id=served_model_id,
-            gpu_tier=gpu_tier,
+            gpu_tier=resolved_gpu_tier,
             context_window=ctx_window,
             live_model_record=dict(live_model_record) if isinstance(live_model_record, dict) else None,
             session=source_session,
@@ -571,6 +796,9 @@ class ColabEndpointManager:
             agent_dir=eff_agent_dir,
             borrowed_external_session=True,
             borrower_lease_slug=borrower_slug,
+            vision_capable=live_vis,
+            input_modalities=live_mods,
+            health_metadata=health_meta,
         )
         self._endpoint = ctx
         self._clear_stale_unnotified_outage()
@@ -578,7 +806,7 @@ class ColabEndpointManager:
             self.logger.info(
                 f"[colab] Borrowed active Colab endpoint (non-destructive): url={ctx.endpoint_url}, "
                 f"model={ctx.model_id}, served_model={ctx.served_model_id}, gpu={ctx.gpu_tier}, "
-                f"context_window={ctx.context_window}, lease={borrower_slug}"
+                f"vision={ctx.vision_capable}, context_window={ctx.context_window}, lease={borrower_slug}"
             )
         return ctx
 
@@ -670,6 +898,7 @@ class ColabEndpointManager:
                         warm_cand.get("owner_session_slug") or warm_cand.get("session_slug") or ""
                     ) or None,
                     source_session=None,
+                    session_meta=warm_cand,
                 )
 
             mismatched_live = warm_res.get("mismatched_live_endpoints") or []
@@ -735,6 +964,7 @@ class ColabEndpointManager:
                             rc_cand.get("owner_session_slug") or rc_cand.get("session_slug") or ""
                         ) or None,
                         source_session=None,
+                        session_meta=rc_cand,
                     )
 
                 session = PlatodoomSession(
@@ -905,12 +1135,21 @@ class ColabEndpointManager:
             if eff_agent_dir is not None:
                 ensure_dir_cached(eff_agent_dir)
 
+            live_vis, live_mods, health_meta, resolved_gpu_tier = self._hydrate_live_vision_and_gpu(
+                norm_url=endpoint_url,
+                api_key=api_key or "EMPTY",
+                live_model_record=live_model_record,
+                probe=probe,
+                raw_gpu_tier=resolved_gpu,
+                session_meta=session,
+            )
+
             ctx = EndpointContext(
                 endpoint_url=endpoint_url,
                 api_key=api_key or "EMPTY",
                 model_id=self.model_alias,
                 served_model_id=served_model_id,
-                gpu_tier=resolved_gpu,
+                gpu_tier=resolved_gpu_tier,
                 context_window=ctx_window,
                 live_model_record=dict(live_model_record) if isinstance(live_model_record, dict) else None,
                 session=session,
@@ -919,6 +1158,9 @@ class ColabEndpointManager:
                 agent_dir=eff_agent_dir,
                 borrowed_external_session=False,
                 borrower_lease_slug=None,
+                vision_capable=live_vis,
+                input_modalities=live_mods,
+                health_metadata=health_meta,
             )
             self._endpoint = ctx
             self._clear_stale_unnotified_outage()
@@ -926,7 +1168,7 @@ class ColabEndpointManager:
                 self.logger.info(
                     f"[colab] Endpoint ready: url={ctx.endpoint_url}, model={ctx.model_id}, "
                     f"served_model={ctx.served_model_id}, gpu={ctx.gpu_tier}, "
-                    f"context_window={ctx.context_window}, reused_warm={ctx.reused_warm}"
+                    f"vision={ctx.vision_capable}, context_window={ctx.context_window}, reused_warm={ctx.reused_warm}"
                 )
             return ctx
 
@@ -1011,6 +1253,18 @@ def run_omp_rsi_turn(
             files_modified=[],
             steps=0,
             is_endpoint_drop=False,
+        )
+
+    # Defense-in-depth fail-fast guard BEFORE HTTP or omp dispatch
+    if (bool(images) or bool(vision)) and endpoint.resolve_live_vision_capable() is False:
+        live_mods = endpoint.resolve_live_input_modalities() or ["text"]
+        raise ColabVisionMismatchError(
+            f"Live Colab endpoint {endpoint.endpoint_url} serving '{endpoint.served_model_id or endpoint.model_id}' "
+            f"reports vision=false (input_modalities={live_mods}); "
+            "refusing to transmit image/vision payload (0 image bytes sent).",
+            requested_model=endpoint.served_model_id or endpoint.model_id,
+            endpoint_url=endpoint.endpoint_url,
+            input_modalities=live_mods,
         )
 
     eff_cwd = Path(cwd).expanduser().resolve()

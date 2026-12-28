@@ -7,8 +7,10 @@ Enforces all FS-026 Part 2 invariants:
   cold-boot coalescing via `platodoom.rsi.omp_runner.ColabEndpointManager`.
 - Zero idle timeout on Colab inference (`PI_OPENAI_STREAM_IDLE_TIMEOUT_MS=0`, socket `timeout=None`,
   cancelled strictly via explicit `threading.Event`).
-- Strict vision capability boundary BEFORE any image dispatch (`COLAB_VISION_MISMATCH` with `0` AGY
-  calls in strict `"platodoom-colab"`, visible AGY routing in `"hybrid"` or `"fallback-agy"`).
+- Live endpoint capability truthfulness (`vision`, `input_modalities` from `/v1/models` and
+  `/health`) strictly overriding static catalog assumptions, with zero-fallback text-only GUI
+  completion (`0` AGY/external fallback calls) and a defense-in-depth transport-boundary
+  `COLAB_VISION_MISMATCH` guard before any image bytes leave the process.
 - Strict secret-canary check before any outbound prompt or disk write (`0o600` session transcripts
   preserving `100%` verbatim redacted CoT for FS-023/FS-011 outer-loop RSI).
 """
@@ -59,9 +61,11 @@ from platodoom.rsi.fs_utils import ensure_dir_cached, write_atomic, write_atomic
 from platodoom.rsi.omp_runner import (
     ColabEndpointManager,
     ColabModelMismatchError,
+    ColabVisionMismatchError,
     EndpointContext,
     EndpointUnreachableError,
     extract_first_json_object,
+    extract_live_endpoint_vision,
     run_omp_rsi_turn,
 )
 from platodoom.rsi.secret_guard import assert_no_unredacted_secrets, redact_secrets_strict
@@ -258,6 +262,362 @@ def release_shared_colab_endpoint_managers() -> None:
             pass
 
 
+def _clean_gpu_tier(raw: Any) -> Optional[str]:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned or cleaned.lower() in ("auto", "unknown"):
+        return None
+    return cleaned
+
+
+def _select_live_model_record_from_probe(
+    probe: Mapping[str, Any],
+    target_alias: str,
+) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+    served = [str(m).strip() for m in (probe.get("served_models") or probe.get("models") or ()) if str(m).strip()]
+    details = probe.get("model_details") if isinstance(probe.get("model_details"), Mapping) else {}
+    clean_target = extract_platodoom_alias(target_alias).lower()
+
+    if clean_target and clean_target not in ("active", "selected"):
+        accepted = {clean_target, clean_target.split("@", 1)[0]}
+        try:
+            from platodoom.catalog import resolve_model_profile
+
+            prof = resolve_model_profile(clean_target)
+            if isinstance(prof, Mapping):
+                for k in ("alias", "hf_repo_id"):
+                    v = str(prof.get(k) or "").strip().lower()
+                    if v:
+                        accepted.add(v)
+        except Exception:
+            pass
+        for cid in served:
+            rec = details.get(cid)
+            if cid.lower() in accepted:
+                return cid, (dict(rec) if isinstance(rec, Mapping) else None)
+            if isinstance(rec, Mapping):
+                root = str(rec.get("root") or "").strip().lower()
+                if root and root in accepted:
+                    return cid, dict(rec)
+
+    if served:
+        cid0 = served[0]
+        rec0 = details.get(cid0)
+        return cid0, (dict(rec0) if isinstance(rec0, Mapping) else None)
+    for cid, rec in details.items():
+        if isinstance(rec, Mapping):
+            return str(cid), dict(rec)
+    return None, None
+
+
+def _probe_endpoint_live_capabilities(
+    raw_url: str,
+    bearer_token: Optional[str],
+    target_alias: str,
+    deadline: float,
+) -> Optional[Dict[str, Any]]:
+    """Bounded passive HTTP probe (`/v1/models`, plus at most 1 `/health` fallback if vision omitted)."""
+    rem = max(0.0, deadline - time.monotonic())
+    if rem < 0.1 or not str(raw_url or "").strip():
+        return None
+    try:
+        from curation.api_client import (
+            normalize_colab_endpoint_url,
+            probe_colab_health,
+            probe_colab_qwen_endpoint,
+        )
+
+        norm_url = normalize_colab_endpoint_url(str(raw_url))
+        if not norm_url:
+            return None
+        probe = probe_colab_qwen_endpoint(
+            norm_url,
+            api_key=bearer_token,
+            bearer_token=bearer_token,
+            timeout_sec=min(1.5, rem),
+            verify_inference=False,
+            fetch_health=False,
+        )
+        if not probe.get("ok"):
+            return None
+
+        matched_id, matched_rec = _select_live_model_record_from_probe(probe, target_alias)
+        health_meta: Optional[Dict[str, Any]] = (
+            dict(probe["health"]) if isinstance(probe.get("health"), Mapping) else None
+        )
+        live_vis, live_mods = extract_live_endpoint_vision(matched_rec, health=health_meta)
+        source = "live_models"
+
+        if live_vis is None:
+            rem2 = max(0.0, deadline - time.monotonic())
+            if rem2 >= 0.2:
+                try:
+                    h_res = probe_colab_health(
+                        norm_url,
+                        api_key=bearer_token,
+                        bearer_token=bearer_token,
+                        timeout_sec=min(0.6, rem2),
+                    )
+                    if isinstance(h_res, Mapping) and (h_res.get("ok") or h_res.get("http_status") == 200):
+                        health_meta = dict(h_res)
+                        live_vis, live_mods = extract_live_endpoint_vision(
+                            matched_rec, health=health_meta
+                        )
+                        if live_vis is not None:
+                            source = "live_health"
+                except Exception:
+                    pass
+
+        live_gpu: Optional[str] = None
+        for cand_gpu in (
+            (matched_rec or {}).get("gpu_tier"),
+            (matched_rec or {}).get("gpu_type"),
+            (matched_rec or {}).get("gpu"),
+            probe.get("gpu_tier"),
+            (health_meta or {}).get("gpu_tier"),
+            (health_meta or {}).get("gpu_type"),
+            (health_meta or {}).get("gpu"),
+        ):
+            cleaned_gpu = _clean_gpu_tier(cand_gpu)
+            if cleaned_gpu:
+                live_gpu = cleaned_gpu
+                break
+
+        raw_live_model = matched_id or (
+            target_alias if target_alias.lower() not in ("", "active", "selected") else None
+        )
+        live_model = extract_platodoom_alias(raw_live_model) if raw_live_model else None
+        if live_vis is not None:
+            eff_vis = bool(live_vis)
+        else:
+            eff_vis = is_model_vision_capable(live_model or target_alias or "")
+        eff_mods = list(live_mods) if live_mods is not None else (["text", "image"] if eff_vis else ["text"])
+
+        return {
+            "has_live_endpoint": True,
+            "endpoint_url": norm_url,
+            "live_model": live_model,
+            "live_gpu": live_gpu,
+            "live_vision_capable": live_vis,
+            "effective_vision_capable": eff_vis,
+            "input_modalities": eff_mods,
+            "live_model_record": dict(matched_rec) if isinstance(matched_rec, Mapping) else None,
+            "source": source,
+        }
+    except Exception:
+        return None
+
+
+def resolve_live_colab_capabilities(
+    *,
+    settings: Optional[Mapping[str, Any]],
+    repo: Optional[Mapping[str, Any]] = None,
+    active_session: Any = None,
+    model_alias: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+    allow_network_probe: bool = True,
+) -> Dict[str, Any]:
+    """Authoritative cached resolver for live Colab vision, modalities, model, and GPU tier.
+
+    Enforces <= 2.0 s hard probe deadline, 0 extra roundtrips when cached on `EndpointContext`
+    or live session metadata, and 0 ms short-circuit in pure `"agy"` mode.
+    """
+    eff = resolve_effective_provider_config(settings, repo)
+    if eff["provider_mode"] == "agy":
+        return {
+            "has_live_endpoint": False,
+            "endpoint_url": None,
+            "live_model": None,
+            "live_gpu": None,
+            "live_vision_capable": None,
+            "effective_vision_capable": True,
+            "input_modalities": ["text", "image"],
+            "live_model_record": None,
+            "source": "pure_agy",
+        }
+
+    eff_env = env if env is not None else os.environ
+    providers = (
+        settings.get("providers")
+        if isinstance(settings, Mapping) and isinstance(settings.get("providers"), Mapping)
+        else {}
+    )
+    endpoint_override = str(
+        providers.get("colab_endpoint_url")
+        or eff_env.get("PLATODOOM_AFK_COLAB_ENDPOINT_URL")
+        or ""
+    ).strip()
+    bearer_override = str(
+        eff_env.get("PLATODOOM_AFK_COLAB_API_KEY")
+        or eff_env.get("PLATODOOM_COLAB_API_KEY")
+        or ""
+    ).strip() or None
+    env_home = str(resolve_afk_paths(env=eff_env).afk_home)
+    sess_id = str(id(active_session)) if active_session is not None else ""
+    target_alias = extract_platodoom_alias(model_alias or eff["platodoom_model"]) or DEFAULT_PLATODOOM_MODEL
+    target_low = target_alias.lower()
+    expected_ep_sess = f"{endpoint_override}|{sess_id}"
+    deadline = time.monotonic() + 1.8
+
+    # Priority 1: Cached EndpointContext in _SHARED_ENDPOINT_MANAGERS (0 roundtrips, < 0.1 ms)
+    with _SHARED_MGR_LOCK:
+        cached_candidates = list(_SHARED_ENDPOINT_MANAGERS.items())
+    for (key_alias, key_ep_sess, _key_vis, key_env_home), mgr in cached_candidates:
+        if key_ep_sess != expected_ep_sess or key_env_home != env_home:
+            continue
+        ep = mgr.current_endpoint
+        if ep is None:
+            continue
+        served_low = (ep.served_model_id or "").strip().lower()
+        model_low = (ep.model_id or "").strip().lower()
+        if not (
+            target_low in ("", "active", "selected")
+            or key_alias == target_low
+            or served_low == target_low
+            or model_low == target_low
+        ):
+            continue
+        live_vis = ep.resolve_live_vision_capable()
+        live_mods = ep.resolve_live_input_modalities()
+        if isinstance(live_vis, bool):
+            return {
+                "has_live_endpoint": True,
+                "endpoint_url": ep.endpoint_url,
+                "live_model": ep.served_model_id or ep.model_id,
+                "live_gpu": _clean_gpu_tier(ep.gpu_tier),
+                "live_vision_capable": live_vis,
+                "effective_vision_capable": live_vis,
+                "input_modalities": (
+                    list(live_mods)
+                    if live_mods is not None
+                    else (["text", "image"] if live_vis else ["text"])
+                ),
+                "live_model_record": (
+                    dict(ep.live_model_record) if isinstance(ep.live_model_record, Mapping) else None
+                ),
+                "source": "cached_endpoint",
+            }
+
+    # Priority 2: In-memory active_session (0 roundtrips when populated; <= 1.5 s probe otherwise)
+    if active_session is not None:
+        sess_url = str(getattr(active_session, "endpoint_url", None) or "").strip() or None
+        sess_model_raw = str(getattr(active_session, "active_model", None) or "").strip()
+        sess_model = (
+            extract_platodoom_alias(sess_model_raw)
+            if sess_model_raw and sess_model_raw.lower() not in ("active", "selected")
+            else None
+        )
+        sess_gpu = _clean_gpu_tier(getattr(active_session, "gpu_tier", None))
+        live_vis, live_mods = extract_live_endpoint_vision(session_meta=active_session)
+        if isinstance(live_vis, bool):
+            sess_rec = getattr(active_session, "live_model_record", None)
+            return {
+                "has_live_endpoint": bool(sess_url),
+                "endpoint_url": sess_url,
+                "live_model": sess_model,
+                "live_gpu": sess_gpu,
+                "live_vision_capable": live_vis,
+                "effective_vision_capable": live_vis,
+                "input_modalities": (
+                    list(live_mods)
+                    if live_mods is not None
+                    else (["text", "image"] if live_vis else ["text"])
+                ),
+                "live_model_record": dict(sess_rec) if isinstance(sess_rec, Mapping) else None,
+                "source": "active_session",
+            }
+        if sess_url and allow_network_probe:
+            probed = _probe_endpoint_live_capabilities(
+                sess_url,
+                getattr(active_session, "bearer_token", None),
+                target_alias,
+                deadline,
+            )
+            if probed is not None:
+                if not probed.get("live_gpu") and sess_gpu:
+                    probed["live_gpu"] = sess_gpu
+                if not probed.get("live_model") and sess_model:
+                    probed["live_model"] = sess_model
+                return probed
+
+    # Priority 3: Explicit colab_endpoint_url / PLATODOOM_AFK_COLAB_ENDPOINT_URL
+    if endpoint_override and allow_network_probe:
+        probed = _probe_endpoint_live_capabilities(
+            endpoint_override,
+            bearer_override,
+            target_alias,
+            deadline,
+        )
+        if probed is not None:
+            return probed
+
+    # Priority 4: Local warm registry (0 network calls when disk summary has vision_source=="live")
+    live_summary = collect_live_colab_status_summary(settings, [repo] if repo else (), env=eff_env)
+    if isinstance(live_summary, Mapping):
+        alive_list = [s for s in (live_summary.get("alive_sessions") or ()) if isinstance(s, Mapping)]
+        matched_sess: Optional[Mapping[str, Any]] = None
+        if target_low in ("", "active", "selected"):
+            matched_sess = alive_list[0] if alive_list else None
+        else:
+            for s in alive_list:
+                sm = extract_platodoom_alias(str(s.get("model_alias") or "")).lower()
+                if sm and (sm == target_low or sm.split("@", 1)[0] == target_low.split("@", 1)[0]):
+                    matched_sess = s
+                    break
+        if matched_sess is not None:
+            sm_clean = extract_platodoom_alias(str(matched_sess.get("model_alias") or "")) or None
+            if sm_clean and sm_clean.lower() in ("unknown", "active", "selected"):
+                sm_clean = None
+            s_gpu = _clean_gpu_tier(matched_sess.get("gpu_tier"))
+            s_url = str(matched_sess.get("endpoint_url") or "").strip() or None
+            if matched_sess.get("vision_source") == "live":
+                s_vis = bool(matched_sess.get("vision_capable"))
+                s_mods = matched_sess.get("input_modalities")
+                return {
+                    "has_live_endpoint": True,
+                    "endpoint_url": s_url,
+                    "live_model": sm_clean,
+                    "live_gpu": s_gpu,
+                    "live_vision_capable": s_vis,
+                    "effective_vision_capable": s_vis,
+                    "input_modalities": (
+                        list(s_mods)
+                        if isinstance(s_mods, list) and s_mods
+                        else (["text", "image"] if s_vis else ["text"])
+                    ),
+                    "live_model_record": None,
+                    "source": "warm_registry",
+                }
+            if s_url and allow_network_probe:
+                probed = _probe_endpoint_live_capabilities(
+                    s_url,
+                    bearer_override,
+                    target_alias,
+                    deadline,
+                )
+                if probed is not None:
+                    if not probed.get("live_gpu") and s_gpu:
+                        probed["live_gpu"] = s_gpu
+                    if not probed.get("live_model") and sm_clean:
+                        probed["live_model"] = sm_clean
+                    return probed
+
+    # Priority 5: Static catalog fallback ONLY when no live endpoint metadata exists
+    cat_vis = is_model_vision_capable(target_alias)
+    return {
+        "has_live_endpoint": False,
+        "endpoint_url": None,
+        "live_model": None if target_low in ("", "active", "selected") else target_alias,
+        "live_gpu": None,
+        "live_vision_capable": None,
+        "effective_vision_capable": bool(cat_vis),
+        "input_modalities": ["text", "image"] if cat_vis else ["text"],
+        "live_model_record": None,
+        "source": "catalog",
+    }
+
+
 def _probe_live_model_for_active(
     *,
     settings: Optional[Mapping[str, Any]],
@@ -266,46 +626,15 @@ def _probe_live_model_for_active(
     env: Optional[Mapping[str, str]],
 ) -> Optional[str]:
     """Resolves the actual served model alias when configured model is `'active'` without booting Colab."""
-    if active_session is not None:
-        m = str(getattr(active_session, "active_model", None) or "").strip()
-        if m and m.lower() != "active":
-            return extract_platodoom_alias(m)
-
-    eff_env = env if env is not None else os.environ
-    providers = (
-        settings.get("providers")
-        if isinstance(settings, Mapping) and isinstance(settings.get("providers"), Mapping)
-        else {}
+    cap = resolve_live_colab_capabilities(
+        settings=settings,
+        repo=repo,
+        active_session=active_session,
+        model_alias="active",
+        env=env,
+        allow_network_probe=True,
     )
-    ep_url = str(providers.get("colab_endpoint_url") or eff_env.get("PLATODOOM_AFK_COLAB_ENDPOINT_URL") or "").strip()
-    if ep_url:
-        try:
-            from curation.api_client import normalize_colab_endpoint_url, probe_colab_qwen_endpoint
-
-            norm = normalize_colab_endpoint_url(ep_url)
-            api_key = str(eff_env.get("PLATODOOM_AFK_COLAB_API_KEY") or "").strip() or None
-            probe = probe_colab_qwen_endpoint(
-                norm,
-                api_key=api_key,
-                bearer_token=api_key,
-                timeout_sec=3.0,
-                verify_inference=False,
-            )
-            if probe.get("ok"):
-                served = list(probe.get("served_models") or probe.get("models") or [])
-                if served:
-                    return extract_platodoom_alias(str(served[0]))
-        except Exception:
-            pass
-
-    live = collect_live_colab_status_summary(settings, [repo] if repo else (), env=env)
-    if isinstance(live, Mapping):
-        alive = live.get("alive_sessions") or []
-        if alive and isinstance(alive[0], Mapping):
-            m = str(alive[0].get("model_alias") or "").strip()
-            if m and m.lower() not in ("", "unknown", "active"):
-                return extract_platodoom_alias(m)
-    return None
+    return cap.get("live_model")
 
 
 def resolve_role_dispatch_target(
@@ -319,17 +648,20 @@ def resolve_role_dispatch_target(
     env: Optional[Mapping[str, str]] = None,
     active_session: Any = None,
 ) -> Dict[str, Any]:
-    """Resolves provider (`platodoom-colab` | `agy`), model, and vision-boundary routing for a role.
+    """Resolves provider (`platodoom-colab` | `agy`), model, and live vision mode for a role.
 
+    FS-044 §5.1 Zero-Fallback Contract:
     - Pure `"agy"` short-circuits with `0 ms` Colab probing.
-    - When `requires_vision=True` and Colab model is text-only:
-      * `"hybrid"` or `"fallback-agy"` -> routes visibly to AGY (`routed_from="platodoom-colab"`).
-      * Strict `"platodoom-colab"` (`"fail-fast"` / `"queue"`) -> raises `COLAB_VISION_MISMATCH` (`0` AGY calls).
+    - Explicit `"hybrid"` AGY role overrides in `settings.providers.control_plane_models` stay on AGY.
+    - For ALL roles targeting `platodoom-colab` (in BOTH `platodoom-colab` AND `hybrid` modes):
+      when `requires_vision=True` and the live Colab endpoint is text-only (`vision: false` /
+      `"image"` absent from `input_modalities`), NEVER fall back to AGY and NEVER raise
+      `COLAB_VISION_MISMATCH`. Stay on `platodoom-colab` with `enable_vision=False`,
+      `vision_mode="text_only_live_evidence"`, and `pixel_inspection_performed=False`.
     """
     throw_if_operational_interruption(cancel_event)
     eff = resolve_effective_provider_config(settings, repo)
     mode = eff["provider_mode"]
-    failover = eff["failover_policy"]
     colab_model = eff["platodoom_model"]
 
     providers_cfg = (
@@ -354,18 +686,32 @@ def resolve_role_dispatch_target(
             "model": agy_fallback_model,
             "target_id": agy_fallback_model,
             "enable_vision": bool(requires_vision),
+            "live_vision_capable": True,
+            "vision_mode": "native_multimodal" if requires_vision else "not_applicable",
+            "pixel_inspection_performed": bool(requires_vision),
+            "live_model": agy_fallback_model,
+            "live_gpu": None,
+            "input_modalities": ["text", "image"],
+            "vision_source": "pure_agy",
             "routed_from": None,
             "route_reason": None,
             "effective_provider": eff,
         }
 
-    # Hybrid mode: honor explicit AGY control-plane model overrides; default heavy vision roles to vision check
+    # Hybrid mode: honor explicit user-pinned AGY control-plane model overrides (NOT a vision fallback)
     if mode == "hybrid" and role_override and not role_override.lower().startswith("platodoom:") and role_override in VALID_AGY_MODELS:
         return {
             "provider": "agy",
             "model": role_override,
             "target_id": role_override,
             "enable_vision": bool(requires_vision),
+            "live_vision_capable": True,
+            "vision_mode": "native_multimodal" if requires_vision else "not_applicable",
+            "pixel_inspection_performed": bool(requires_vision),
+            "live_model": role_override,
+            "live_gpu": None,
+            "input_modalities": ["text", "image"],
+            "vision_source": "hybrid_role_override",
             "routed_from": None,
             "route_reason": "hybrid_role_override",
             "effective_provider": eff,
@@ -377,41 +723,72 @@ def resolve_role_dispatch_target(
         else colab_model
     ) or DEFAULT_PLATODOOM_MODEL
 
-    if requires_vision:
-        resolved_for_vision = chosen_colab_model
-        if resolved_for_vision.lower() in ("", "active", "selected"):
-            probed_m = _probe_live_model_for_active(
-                settings=settings, repo=repo, active_session=active_session, env=env
-            )
-            if probed_m:
-                resolved_for_vision = probed_m
+    cap = resolve_live_colab_capabilities(
+        settings=settings,
+        repo=repo,
+        active_session=active_session,
+        model_alias=chosen_colab_model,
+        env=env,
+        allow_network_probe=bool(requires_vision),
+    )
+    live_model = cap.get("live_model") or (
+        None if chosen_colab_model.lower() in ("", "active", "selected") else chosen_colab_model
+    )
+    live_gpu = cap.get("live_gpu")
+    live_vis = cap.get("live_vision_capable")
+    vision_ok = bool(cap.get("effective_vision_capable"))
+    input_mods = list(cap.get("input_modalities") or (["text", "image"] if vision_ok else ["text"]))
+    vision_source = cap.get("source")
+    target_id = f"platodoom:{chosen_colab_model}" if chosen_colab_model != "active" else "active"
 
-        vision_ok = is_model_vision_capable(resolved_for_vision)
+    if requires_vision:
         if not vision_ok:
-            if mode == "hybrid" or failover == "fallback-agy":
-                return {
-                    "provider": "agy",
-                    "model": agy_fallback_model,
-                    "target_id": agy_fallback_model,
-                    "enable_vision": True,
-                    "routed_from": "platodoom-colab",
-                    "route_reason": f"vision_capability_boundary:{resolved_for_vision}",
-                    "effective_provider": eff,
-                }
-            raise PlatodoomRunnerError(
-                f"Vision capability mismatch for role '{role}': configured Colab model "
-                f"'{resolved_for_vision}' is text-only (is_vision_capable_model=False) and "
-                f"provider mode '{mode}' with failover_policy='{failover}' prohibits AGY routing (0 AGY calls made).",
-                code="COLAB_VISION_MISMATCH",
-                is_vision_mismatch=True,
-                requested_model=resolved_for_vision,
-            )
+            # FS-044 §5.1 #2: Stay on platodoom-colab in Text-Only Live-Evidence Mode (0 AGY calls, 0 halts)
+            return {
+                "provider": "platodoom-colab",
+                "model": chosen_colab_model,
+                "target_id": target_id,
+                "enable_vision": False,
+                "live_vision_capable": False,
+                "vision_mode": "text_only_live_evidence",
+                "pixel_inspection_performed": False,
+                "live_model": live_model,
+                "live_gpu": live_gpu,
+                "input_modalities": input_mods,
+                "vision_source": vision_source,
+                "routed_from": None,
+                "route_reason": "text_only_live_evidence",
+                "effective_provider": eff,
+            }
+        return {
+            "provider": "platodoom-colab",
+            "model": chosen_colab_model,
+            "target_id": target_id,
+            "enable_vision": True,
+            "live_vision_capable": True,
+            "vision_mode": "native_multimodal",
+            "pixel_inspection_performed": True,
+            "live_model": live_model,
+            "live_gpu": live_gpu,
+            "input_modalities": input_mods,
+            "vision_source": vision_source,
+            "routed_from": None,
+            "route_reason": None,
+            "effective_provider": eff,
+        }
 
     return {
         "provider": "platodoom-colab",
         "model": chosen_colab_model,
-        "target_id": f"platodoom:{chosen_colab_model}" if chosen_colab_model != "active" else "active",
-        "enable_vision": bool(requires_vision),
+        "target_id": target_id,
+        "enable_vision": False,
+        "live_vision_capable": live_vis,
+        "vision_mode": "not_applicable",
+        "pixel_inspection_performed": False,
+        "live_model": live_model,
+        "live_gpu": live_gpu,
+        "input_modalities": input_mods,
+        "vision_source": vision_source,
         "routed_from": None,
         "route_reason": None,
         "effective_provider": eff,
@@ -822,6 +1199,45 @@ def _persist_http_session_artifacts(
     write_atomic(session_dir / "transcript.jsonl", "\n".join(lines) + "\n", mode=0o600)
 
 
+def _assert_live_endpoint_supports_images(
+    endpoint: EndpointContext,
+    *,
+    session_slug: Optional[str] = None,
+    session_dir: Optional[Path | str] = None,
+) -> None:
+    """Defense-in-depth transport guard refusing image transmission to a live text-only endpoint (0 bytes sent)."""
+    live_vis = endpoint.resolve_live_vision_capable()
+    live_model = endpoint.served_model_id or endpoint.model_id
+    live_mods = endpoint.resolve_live_input_modalities() or ["text"]
+    if live_vis is False:
+        raise PlatodoomRunnerError(
+            f"Vision capability mismatch on live Colab endpoint {endpoint.endpoint_url}: served model "
+            f"'{live_model}' reports vision=false (input_modalities={live_mods}); "
+            "refusing to transmit image bytes (0 image bytes sent).",
+            code="COLAB_VISION_MISMATCH",
+            is_vision_mismatch=True,
+            requested_model=live_model,
+            served_models=[live_model],
+            session_slug=session_slug,
+            session_dir=str(session_dir) if session_dir else None,
+        )
+    if (
+        live_vis is None
+        and not is_model_vision_capable(live_model)
+        and not is_model_vision_capable(endpoint.model_id)
+    ):
+        raise PlatodoomRunnerError(
+            f"Vision capability mismatch on live Colab endpoint: served model '{live_model}' "
+            "is not vision-capable in platodoom.catalog (0 broken image payloads sent).",
+            code="COLAB_VISION_MISMATCH",
+            is_vision_mismatch=True,
+            requested_model=live_model,
+            served_models=[live_model],
+            session_slug=session_slug,
+            session_dir=str(session_dir) if session_dir else None,
+        )
+
+
 def _run_colab_via_http(
     *,
     endpoint: EndpointContext,
@@ -840,6 +1256,12 @@ def _run_colab_via_http(
     cancel_event: Optional[threading.Event] = None,
 ) -> Dict[str, Any]:
     """Executes one Colab turn (including optional tool_calls loop) directly against OpenAI `/v1`."""
+    if enable_vision and image_paths:
+        _assert_live_endpoint_supports_images(
+            endpoint,
+            session_slug=session_slug,
+            session_dir=session_dir,
+        )
     user_content: Any = prompt
     if enable_vision and image_paths:
         openai_imgs, _ = _prepare_normalized_images(image_paths)
@@ -1030,6 +1452,9 @@ def _run_colab_via_http(
         "session_slug": session_slug,
         "session_dir": str(session_dir),
         "active_model": endpoint.served_model_id or endpoint.model_id,
+        "live_model": endpoint.served_model_id or endpoint.model_id,
+        "live_gpu": _clean_gpu_tier(endpoint.gpu_tier),
+        "live_vision_capable": endpoint.resolve_live_vision_capable(),
         "read_only_violations": ro_violations,
         "mcp_violations": [],
     }
@@ -1113,20 +1538,13 @@ def run_colab_turn(
             session_dir=str(session_dir),
         ) from exc
 
-    # Post-acquire vision boundary verification for `'active'` endpoints
+    # Defense-in-depth post-acquire live vision boundary verification BEFORE image encoding or transport
     if enable_vision and image_paths:
-        live_model = endpoint.served_model_id or endpoint.model_id
-        if not is_model_vision_capable(live_model) and not is_model_vision_capable(endpoint.model_id):
-            raise PlatodoomRunnerError(
-                f"Vision capability mismatch on live Colab endpoint: served model '{live_model}' "
-                "is not vision-capable in platodoom.catalog (0 broken image payloads sent).",
-                code="COLAB_VISION_MISMATCH",
-                is_vision_mismatch=True,
-                requested_model=live_model,
-                served_models=[live_model],
-                session_slug=session_slug,
-                session_dir=str(session_dir),
-            )
+        _assert_live_endpoint_supports_images(
+            endpoint,
+            session_slug=session_slug,
+            session_dir=session_dir,
+        )
 
     transport = _select_colab_transport(eff_env)
     merged_extra_env = dict(extra_env or {})
@@ -1192,6 +1610,16 @@ def run_colab_turn(
             base_env=omp_base_env,
             mcp_servers=list(allowed_mcp_servers) if allowed_mcp_servers is not None else [],
         )
+    except ColabVisionMismatchError as exc:
+        raise PlatodoomRunnerError(
+            str(exc),
+            code="COLAB_VISION_MISMATCH",
+            is_vision_mismatch=True,
+            requested_model=exc.requested_model or model,
+            served_models=[exc.requested_model] if exc.requested_model else [],
+            session_slug=session_slug,
+            session_dir=str(session_dir),
+        ) from exc
     except EndpointUnreachableError as exc:
         raise PlatodoomRunnerError(
             str(exc),
@@ -1274,6 +1702,9 @@ def run_colab_turn(
         "session_slug": omp_res.session_id or session_slug,
         "session_dir": str(session_dir),
         "active_model": endpoint.served_model_id or endpoint.model_id,
+        "live_model": endpoint.served_model_id or endpoint.model_id,
+        "live_gpu": _clean_gpu_tier(endpoint.gpu_tier),
+        "live_vision_capable": endpoint.resolve_live_vision_capable(),
         "read_only_violations": ro_violations,
         "mcp_violations": [],
     }
@@ -1402,6 +1833,8 @@ def run_structured_control_plane_turn(
 
     def _invoke(call_prompt: str, resume_id: Optional[str], use_provider: str, use_model: str) -> Dict[str, Any]:
         if use_provider == "platodoom-colab":
+            eff_enable_vision = bool(dispatch.get("enable_vision") and image_paths)
+            eff_image_paths = image_paths if (eff_enable_vision and resume_id is None) else ()
             out = run_colab_turn(
                 prompt=call_prompt,
                 model=use_model,
@@ -1410,8 +1843,8 @@ def run_structured_control_plane_turn(
                 session_label=eff_label,
                 read_only=read_only,
                 deny_shell=deny_shell,
-                enable_vision=bool(requires_vision and image_paths),
-                image_paths=image_paths if resume_id is None else (),
+                enable_vision=eff_enable_vision,
+                image_paths=eff_image_paths,
                 add_dirs=add_dirs,
                 allowed_mcp_servers=allowed_mcp_servers,
                 resume_session_id=resume_id,
@@ -1434,6 +1867,9 @@ def run_structured_control_plane_turn(
                 "conversation_id": out["session_slug"],
                 "session_dir": out["session_dir"],
                 "model_used": out["active_model"],
+                "live_model": out.get("live_model") or out["active_model"],
+                "live_gpu": out.get("live_gpu"),
+                "live_vision_capable": out.get("live_vision_capable"),
                 "read_only_violations": out.get("read_only_violations") or [],
             }
 
@@ -1455,6 +1891,9 @@ def run_structured_control_plane_turn(
         )
         out["session_dir"] = None
         out["model_used"] = use_model
+        out["live_model"] = use_model
+        out["live_gpu"] = None
+        out["live_vision_capable"] = True
         return out
 
     effective_prompt = prompt
@@ -1468,13 +1907,14 @@ def run_structured_control_plane_turn(
     try:
         first = _invoke(effective_prompt, None, provider, target_model)
     except PlatodoomRunnerError as err:
-        # Failover to AGY ONLY when explicitly opted into `fallback-agy` AND NOT context overflow / model mismatch
+        # FS-044 §5.1 #2: NEVER fall back to AGY on vision mismatch (0 AGY calls even under fallback-agy)
         can_fallback = (
             provider == "platodoom-colab"
             and failover_policy == "fallback-agy"
             and not err.is_context_too_large
             and not err.is_model_mismatch
-            and (err.is_colab_unavailable or err.is_quota_exhausted or err.is_vision_mismatch)
+            and not err.is_vision_mismatch
+            and (err.is_colab_unavailable or err.is_quota_exhausted)
         )
         if not can_fallback:
             raise
@@ -1531,6 +1971,24 @@ def run_structured_control_plane_turn(
                 cause=second_err,
             ) from second_err
 
+    eff_vision_mode = (
+        ("native_multimodal" if (requires_vision and image_paths) else "not_applicable")
+        if fallback_from == "platodoom-colab"
+        else dispatch.get("vision_mode")
+    )
+    eff_pixel_inspected = (
+        bool(requires_vision and image_paths)
+        if fallback_from == "platodoom-colab"
+        else bool(dispatch.get("pixel_inspection_performed"))
+    )
+    eff_live_model = first.get("live_model") or dispatch.get("live_model") or model_used
+    eff_live_gpu = first.get("live_gpu") if first.get("live_gpu") is not None else dispatch.get("live_gpu")
+    eff_live_vis = (
+        first.get("live_vision_capable")
+        if first.get("live_vision_capable") is not None
+        else dispatch.get("live_vision_capable")
+    )
+
     return {
         "parsed": parsed,
         "conversation_id": conv_id,
@@ -1544,6 +2002,11 @@ def run_structured_control_plane_turn(
         "route_reason": route_reason,
         "fallback_from": fallback_from,
         "fallback_reason": fallback_reason,
+        "vision_mode": eff_vision_mode,
+        "pixel_inspection_performed": eff_pixel_inspected,
+        "live_model": eff_live_model,
+        "live_gpu": eff_live_gpu,
+        "live_vision_capable": eff_live_vis,
     }
 
 
@@ -1604,7 +2067,7 @@ def run_agentic_stage_turn(
                 session_label=role,
                 read_only=read_only,
                 deny_shell=False,
-                enable_vision=bool(requires_vision),
+                enable_vision=bool(dispatch.get("enable_vision")),
                 add_dirs=(eff_wt,),
                 allowed_mcp_servers=allowed_mcp_servers,
                 settings=settings,
@@ -1619,6 +2082,9 @@ def run_agentic_stage_turn(
                 "conversation_id": out["session_slug"],
                 "provider": "platodoom-colab",
                 "model_used": out["active_model"],
+                "live_model": out.get("live_model") or out["active_model"],
+                "live_gpu": out.get("live_gpu"),
+                "live_vision_capable": out.get("live_vision_capable"),
                 "session_dir": out["session_dir"],
                 "mcp_violations": list(out.get("mcp_violations") or ()),
                 "response_text": out["response_text"],
@@ -1640,11 +2106,15 @@ def run_agentic_stage_turn(
             cancel_event=cancel_event,
             env=env,
         )
+        agy_m = use_model if use_model in VALID_AGY_MODELS else "gemini-4-neon-high"
         return {
             "ok": True,
             "conversation_id": out["conversation_id"],
             "provider": "agy",
-            "model_used": use_model if use_model in VALID_AGY_MODELS else "gemini-4-neon-high",
+            "model_used": agy_m,
+            "live_model": agy_m,
+            "live_gpu": None,
+            "live_vision_capable": True,
             "session_dir": None,
             "mcp_violations": list(out.get("mcp_violations") or ()),
             "response_text": out["response_text"],
@@ -1653,12 +2123,14 @@ def run_agentic_stage_turn(
     try:
         res = _run_provider(provider, target_model)
     except PlatodoomRunnerError as err:
+        # FS-044 §5.1 #2: NEVER fall back to AGY on vision mismatch (0 AGY calls even under fallback-agy)
         can_fallback = (
             provider == "platodoom-colab"
             and failover_policy == "fallback-agy"
             and not err.is_context_too_large
             and not err.is_model_mismatch
-            and (err.is_colab_unavailable or err.is_quota_exhausted or err.is_vision_mismatch)
+            and not err.is_vision_mismatch
+            and (err.is_colab_unavailable or err.is_quota_exhausted)
         )
         if not can_fallback:
             raise
@@ -1684,4 +2156,19 @@ def run_agentic_stage_turn(
 
     res["routed_from"] = routed_from or fallback_from
     res["log_path"] = str(eff_log)
+    res["vision_mode"] = (
+        ("native_multimodal" if requires_vision else "not_applicable")
+        if fallback_from == "platodoom-colab"
+        else dispatch.get("vision_mode")
+    )
+    res["pixel_inspection_performed"] = (
+        bool(requires_vision)
+        if fallback_from == "platodoom-colab"
+        else bool(dispatch.get("pixel_inspection_performed"))
+    )
+    res["live_model"] = res.get("live_model") or dispatch.get("live_model") or res.get("model_used")
+    if res.get("live_gpu") is None:
+        res["live_gpu"] = dispatch.get("live_gpu")
+    if res.get("live_vision_capable") is None:
+        res["live_vision_capable"] = dispatch.get("live_vision_capable")
     return res
