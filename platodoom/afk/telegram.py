@@ -489,6 +489,93 @@ def is_authorized_telegram_message(
     return {"authorized": True, "reason": None, "chat_id": chat_id, "user_id": user_id}
 
 
+_OUTAGE_REASON_DESCRIPTIONS: Dict[str, str] = {
+    "COLAB_SESSION_LIMIT": "Google Colab rejected a new runtime (account session / compute-unit limit reached).",
+    "COLAB_VLLM_INCOMPATIBLE": "Colab vLLM runtime rejected automatic context-length sizing (--max-model-len auto / -1).",
+    "COLAB_AUTH_EXPIRED": "Google Colab authentication expired and requires interactive sign-in.",
+    "COLAB_UNAVAILABLE": "Colab serving endpoint is unreachable or went offline.",
+    "COLAB_ENDPOINT_DROPPED": "Colab serving tunnel/endpoint dropped mid-turn.",
+    "COLAB_RATE_LIMIT": "Colab serving endpoint returned HTTP 429 rate limiting.",
+    "COLAB_MODEL_MISMATCH": "Live warm Colab session is serving a different model than configured.",
+    "COLAB_VISION_MISMATCH": "Configured Colab model is text-only and cannot serve a vision stage under strict policy.",
+    "AGY_QUOTA_EXHAUSTED": "AGY Gemini quota reserve floor was reached.",
+}
+
+
+def format_provider_outage_alert(
+    *,
+    provider_key: str = "platodoom-colab",
+    reason_code: str = "COLAB_UNAVAILABLE",
+    reason_detail: str = "",
+    waiting_repos: Sequence[str] = (),
+    terminal_cold_boot: bool = False,
+    next_retry_at: Optional[str] = None,
+    preserved_branch: Optional[str] = None,
+    preserved_commit_sha: Optional[str] = None,
+) -> str:
+    """Formats the single consolidated provider-scoped outage Telegram alert (`<= 3800` chars, redacted)."""
+    pk = str(provider_key or "platodoom-colab").strip() or "platodoom-colab"
+    code = str(reason_code or "COLAB_UNAVAILABLE").strip() or "COLAB_UNAVAILABLE"
+    cause_desc = _OUTAGE_REASON_DESCRIPTIONS.get(code.upper()) or f"Provider '{pk}' is unavailable ({code})."
+    detail_clean = redact_text(str(reason_detail or "").strip())
+    if len(detail_clean) > 420:
+        detail_clean = detail_clean[:417].rstrip() + "..."
+
+    clean_repos = sorted({str(r).strip() for r in (waiting_repos or ()) if isinstance(r, str) and r.strip()})
+    lines = [
+        f"⏸ Queued — {pk} unavailable ({code})",
+        f"Cause: {cause_desc}",
+    ]
+    if detail_clean and detail_clean.lower() not in cause_desc.lower():
+        lines.append(f"Detail: {detail_clean}")
+    if clean_repos:
+        lines.append(f"Waiting repos: {', '.join(clean_repos)}")
+    if terminal_cold_boot:
+        lines.append("Status: waiting for warm Colab session (cold-boot circuit breaker open)")
+    elif next_retry_at:
+        lines.append(f"Next probe: {next_retry_at}")
+    else:
+        lines.append("Status: in outage cooldown backoff")
+    if preserved_branch and preserved_commit_sha:
+        lines.append(f"Preserved branch: `{preserved_branch}` ({preserved_commit_sha})")
+    if pk == "platodoom-colab":
+        lines.append(
+            "Recovery: reconnect a Colab notebook, send /resume, or switch with /provider set hybrid or /provider set agy"
+        )
+    else:
+        lines.append("Recovery: wait for quota reset, send /resume, or switch provider with /provider set platodoom-colab")
+    return redact_text("\n".join(lines))[:3800]
+
+
+def format_provider_recovery_alert(
+    *,
+    provider_key: str = "platodoom-colab",
+    model_alias: Optional[str] = None,
+    gpu_tier: Optional[str] = None,
+    via: str = "warm_reconnect",
+) -> str:
+    """Formats the single concise provider recovery Telegram message."""
+    del via
+    pk = str(provider_key or "platodoom-colab").strip() or "platodoom-colab"
+    if pk == "platodoom-colab":
+        m = str(model_alias or "").strip()
+        if m.lower() in ("", "unknown", "active"):
+            m = ""
+        g = str(gpu_tier or "").strip()
+        if g.lower() in ("", "unknown", "auto"):
+            g = ""
+        if m and g:
+            spec = f" ({m} on {g})"
+        elif m:
+            spec = f" ({m})"
+        elif g:
+            spec = f" (on {g})"
+        else:
+            spec = ""
+        return redact_text(f"✓ Colab back online{spec} — resuming queued work")
+    return redact_text(f"✓ Provider {pk} back online — resuming queued work")
+
+
 def set_telegram_bot_commands(
     token: str,
     *,

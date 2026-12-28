@@ -30,6 +30,7 @@ from platodoom.afk.coordinator import (
     collect_afk_status_snapshot,
     correlate_human_feedback_events,
     execute_turn_for_signal,
+    try_recover_warm_colab_outage,
 )
 from platodoom.afk.event_queue import EVENT_PRIORITIES, EventQueue
 from platodoom.afk.git_gh import list_recent_failed_deployments
@@ -43,6 +44,10 @@ from platodoom.afk.outer_loop_hook import (
     trigger_explicit_rsi_review,
 )
 from platodoom.afk.paths import AfkPaths, ensure_afk_layout, resolve_afk_paths, resolve_env_secret
+from platodoom.afk.provider_status import (
+    is_pure_agy_configuration,
+    is_repo_blocked_by_provider_outage,
+)
 from platodoom.afk.sleep_wake import (
     ShutdownInterruptedError,
     SleepInterruptedError,
@@ -63,6 +68,7 @@ from platodoom.afk.tunnel import TunnelSupervisor
 from platodoom.afk.webhook_server import WebhookServer, sync_repo_webhooks
 from platodoom.rsi.config import RsiPaths, resolve_rsi_paths
 from platodoom.rsi.fs_utils import read_json_safe, write_atomic_json
+from platodoom.rsi.state import is_provider_in_cooldown, reset_cold_boot_circuit_breaker
 
 
 def _utc_now_iso() -> str:
@@ -94,62 +100,92 @@ def run_catch_up_sync(
     runtime_hooks: Optional[TelegramRuntimeHooks] = None,
     cancel_event: Optional[threading.Event] = None,
     paths: Optional[AfkPaths] = None,
+    rsi_paths: Optional[RsiPaths] = None,
     env: Optional[Mapping[str, str]] = None,
     logger: Any = None,
     poll_telegram: bool = True,
 ) -> Dict[str, Any]:
-    """Bounded (`<= 10s`) strictly ZERO-LLM catch-up sync run on startup, wake, `/resume`, and reconnect."""
+    """Bounded (`<= 10s`) strictly ZERO-LLM catch-up sync run on startup, wake, `/resume`, and reconnect.
+
+    Skips repos whose effective provider is in active cooldown or circuit-broken (`0` churn, `0` wasted `gh` calls).
+    """
     t0 = time.monotonic()
     eff_paths = paths or resolve_afk_paths(env=env)
+    eff_rsi = rsi_paths or resolve_rsi_paths(env=env)
     errors: List[str] = []
     enqueued_signals = 0
     hf_count = 0
     tg_updates = 0
+    skipped_cooled_down_repos: List[str] = []
 
     if cancel_event is not None and cancel_event.is_set():
-        return {"duration_ms": 0, "enqueued_signals": 0, "human_feedback_count": 0, "telegram_updates": 0, "errors": []}
+        return {
+            "duration_ms": 0,
+            "enqueued_signals": 0,
+            "human_feedback_count": 0,
+            "telegram_updates": 0,
+            "skipped_cooled_down_repos": [],
+            "errors": [],
+        }
+
+    unblocked_repos: List[Mapping[str, Any]] = []
+    for r in repos or ():
+        if not isinstance(r, Mapping):
+            continue
+        if r.get("mode") == "paused":
+            continue
+        blk = is_repo_blocked_by_provider_outage(settings, r, rsi_paths=eff_rsi, env=env)
+        if blk["blocked"]:
+            rid = str(r.get("id") or "").strip()
+            if rid:
+                skipped_cooled_down_repos.append(rid)
+            continue
+        unblocked_repos.append(r)
 
     state = load_afk_state(eff_paths.afk_state_path)
-    try:
-        scan = scan_all_repos(
-            repos,
-            settings,
-            state,
-            logger=logger,
-            state_path=eff_paths.afk_state_path,
-            questions_path=eff_paths.human_questions_path,
-            paths=eff_paths,
-            gh_bin=eff_paths.gh_bin,
-        )
-        for sig in scan.get("signals") or ():
-            res = event_queue.enqueue(
-                {
-                    "kind": "work_signal",
-                    "dedupe_key": sig.get("signal_id"),
-                    "priority": EVENT_PRIORITIES.get("github_issue", 50),
-                    "repo_id": sig.get("repo_id"),
-                    "source": "catch-up-scan",
-                    "signal": sig,
-                }
-            )
-            if res.get("enqueued"):
-                enqueued_signals += 1
-
-        hf_events = correlate_human_feedback_events(scan.get("human_feedback_events") or (), state)
-        hf_count = len(hf_events)
-    except Exception as exc:
-        errors.append(f"scan_all_repos: {exc}")
-
-    # Check failed deployments for remote repos (bounded, non-fatal)
-    for r in repos:
-        if r.get("mode") == "paused" or not r.get("github_slug"):
-            continue
-        if time.monotonic() - t0 > 7.5:
-            break
+    if unblocked_repos:
         try:
-            list_recent_failed_deployments(str(r["github_slug"]), limit=3, gh_bin=eff_paths.gh_bin, timeout_sec=3.0)
-        except Exception:
-            pass
+            scan = scan_all_repos(
+                unblocked_repos,
+                settings,
+                state,
+                logger=logger,
+                state_path=eff_paths.afk_state_path,
+                questions_path=eff_paths.human_questions_path,
+                paths=eff_paths,
+                gh_bin=eff_paths.gh_bin,
+            )
+            for sig in scan.get("signals") or ():
+                res = event_queue.enqueue(
+                    {
+                        "kind": "work_signal",
+                        "dedupe_key": sig.get("signal_id"),
+                        "priority": EVENT_PRIORITIES.get("github_issue", 50),
+                        "repo_id": sig.get("repo_id"),
+                        "source": "catch-up-scan",
+                        "signal": sig,
+                    }
+                )
+                if res.get("enqueued"):
+                    enqueued_signals += 1
+
+            hf_events = correlate_human_feedback_events(scan.get("human_feedback_events") or (), state)
+            hf_count = len(hf_events)
+        except Exception as exc:
+            errors.append(f"scan_all_repos: {exc}")
+
+        # Check failed deployments ONLY for unblocked remote repos (bounded, non-fatal)
+        for r in unblocked_repos:
+            if not r.get("github_slug"):
+                continue
+            if time.monotonic() - t0 > 7.5:
+                break
+            try:
+                list_recent_failed_deployments(
+                    str(r["github_slug"]), limit=3, gh_bin=eff_paths.gh_bin, timeout_sec=3.0
+                )
+            except Exception:
+                pass
 
     if poll_telegram:
         creds = resolve_telegram_credentials(settings, env=env, paths=eff_paths)
@@ -167,7 +203,7 @@ def run_catch_up_sync(
                     repos_path=eff_paths.repos_path,
                     settings_path=eff_paths.settings_path,
                     queue_path=eff_paths.event_queue_path,
-                    rsi_paths=resolve_rsi_paths(env=env),
+                    rsi_paths=eff_rsi,
                     env=env,
                 )
                 tg_updates = int(p_res.get("processed") or 0)
@@ -179,6 +215,7 @@ def run_catch_up_sync(
         "enqueued_signals": enqueued_signals,
         "human_feedback_count": hf_count,
         "telegram_updates": tg_updates,
+        "skipped_cooled_down_repos": skipped_cooled_down_repos,
         "errors": errors,
     }
 
@@ -268,6 +305,28 @@ def run_appliance_foreground(
             state_box["paused"] = bool(paused)
         _publish_status()
 
+    def _on_resume() -> None:
+        _reload_configs()
+        release_shared_colab_endpoint_managers()
+        reset_cold_boot_circuit_breaker("platodoom-colab", clear_cooldown=True, paths=eff_rsi)
+        event_queue.notify_wake()
+        if not shutdown_event.is_set() and not state_box["paused"]:
+            try:
+                run_catch_up_sync(
+                    repos=_get_repos(),
+                    settings=_get_settings(),
+                    event_queue=event_queue,
+                    runtime_hooks=runtime_hooks,
+                    cancel_event=shutdown_event,
+                    paths=eff_paths,
+                    rsi_paths=eff_rsi,
+                    env=eff_env,
+                    logger=logger,
+                    poll_telegram=False,
+                )
+            except Exception:
+                pass
+
     def _on_rsi_requested(ev: Dict[str, Any]) -> None:
         event_queue.enqueue(
             {
@@ -299,6 +358,7 @@ def run_appliance_foreground(
         is_paused=lambda: bool(state_box["paused"]),
         get_active_turn=lambda: state_box["active_turn"],
         on_pause_changed=_on_pause_changed,
+        on_resume=_on_resume,
         on_rsi_requested=_on_rsi_requested,
         event_queue=event_queue,
     )
@@ -408,6 +468,7 @@ def run_appliance_foreground(
                 runtime_hooks=runtime_hooks,
                 cancel_event=shutdown_event,
                 paths=eff_paths,
+                rsi_paths=eff_rsi,
                 env=eff_env,
                 logger=logger,
                 poll_telegram=False,
@@ -446,6 +507,7 @@ def run_appliance_foreground(
                     runtime_hooks=runtime_hooks,
                     cancel_event=shutdown_event,
                     paths=eff_paths,
+                    rsi_paths=eff_rsi,
                     env=eff_env,
                     logger=logger,
                     poll_telegram=False,
@@ -535,18 +597,96 @@ def run_appliance_foreground(
                 runtime_hooks=runtime_hooks,
                 cancel_event=shutdown_event,
                 paths=eff_paths,
+                rsi_paths=eff_rsi,
                 env=eff_env,
                 logger=logger,
                 poll_telegram=False,
             )
 
-        # 8. Concurrency-1 EventQueue consumer loop
+        # 8. Concurrency-1 EventQueue consumer loop with zero-churn cooldown gate & fast passive warm-reconnect poller
+        try:
+            raw_wp = eff_env.get("PLATODOOM_AFK_WARM_PROBE_INTERVAL_SEC")
+            warm_probe_interval = min(max(float(raw_wp) if raw_wp else 3.0, 0.2), 10.0)
+        except (TypeError, ValueError):
+            warm_probe_interval = 3.0
+
+        def _can_dispatch_item(eq_item: Mapping[str, Any]) -> bool:
+            s_now = _get_settings()
+            kind_i = str(eq_item.get("kind") or "")
+            if kind_i in ("explicit_rsi", "rsi_review"):
+                return not is_repo_blocked_by_provider_outage(
+                    s_now, None, rsi_paths=eff_rsi, env=eff_env
+                )["blocked"]
+            if kind_i in ("work_signal", "propose_chore"):
+                sig_obj = eq_item.get("signal") if isinstance(eq_item.get("signal"), Mapping) else {}
+                rid = eq_item.get("repo_id") or sig_obj.get("repo_id")
+                r_match = next((r for r in _get_repos() if r.get("id") == rid), None) if rid else None
+                return not is_repo_blocked_by_provider_outage(
+                    s_now, r_match, rsi_paths=eff_rsi, env=eff_env
+                )["blocked"]
+            return True
+
         last_periodic_sync = time.monotonic()
+        last_warm_probe = 0.0
         while not shutdown_event.is_set():
             if state_box["paused"]:
                 shutdown_event.wait(timeout=0.5)
                 continue
 
+            # Passive warm-reconnect poller (<= 1.5s bounded probe, 0 cold boots, 0 worktrees, <= 15s recovery SLA)
+            colab_cd = is_provider_in_cooldown("platodoom-colab", paths=eff_rsi)
+            if (
+                colab_cd.get("outage_active")
+                or colab_cd.get("in_cooldown")
+                or colab_cd.get("circuit_breaker_tripped")
+            ):
+                s_now = _get_settings()
+                r_now = _get_repos()
+                if not is_pure_agy_configuration(s_now, r_now) and (
+                    time.monotonic() - last_warm_probe >= warm_probe_interval
+                ):
+                    last_warm_probe = time.monotonic()
+                    rec = try_recover_warm_colab_outage(
+                        settings=s_now,
+                        repos=r_now,
+                        active_session=active_session,
+                        timeout_sec=1.2,
+                        paths=eff_paths,
+                        rsi_paths=eff_rsi,
+                        env=eff_env,
+                        notify_telegram=True,
+                    )
+                    if rec.get("recovered"):
+                        event_queue.notify_wake()
+                        try:
+                            drain_due_quota_queue(
+                                s_now,
+                                active_session=active_session,
+                                logger=logger,
+                                cancel_event=shutdown_event,
+                                rsi_paths=eff_rsi,
+                                afk_paths=eff_paths,
+                                env=eff_env,
+                            )
+                        except Exception:
+                            pass
+                        try:
+                            run_catch_up_sync(
+                                repos=r_now,
+                                settings=s_now,
+                                event_queue=event_queue,
+                                runtime_hooks=runtime_hooks,
+                                cancel_event=shutdown_event,
+                                paths=eff_paths,
+                                rsi_paths=eff_rsi,
+                                env=eff_env,
+                                logger=logger,
+                                poll_telegram=False,
+                            )
+                        except Exception:
+                            pass
+
+            wait_slice = min(1.0, warm_probe_interval)
             item = event_queue.wait_for_next(
                 stop_event=shutdown_event,
                 is_paused=lambda: bool(state_box["paused"]),
@@ -555,8 +695,10 @@ def run_appliance_foreground(
                     "repos": _get_repos(),
                     "afk_state": load_afk_state(eff_paths.afk_state_path),
                     "target_repo_id": target_repo_id,
+                    "can_dispatch": _can_dispatch_item,
                 },
-                timeout_sec=1.0,
+                poll_fallback_sec=wait_slice,
+                timeout_sec=wait_slice,
             )
             if shutdown_event.is_set():
                 break
@@ -581,6 +723,7 @@ def run_appliance_foreground(
                         runtime_hooks=runtime_hooks,
                         cancel_event=shutdown_event,
                         paths=eff_paths,
+                        rsi_paths=eff_rsi,
                         env=eff_env,
                         logger=logger,
                         poll_telegram=False,
@@ -615,7 +758,7 @@ def run_appliance_foreground(
                     if repo_match is not None and repo_match.get("mode") != "paused":
                         state_box["active_turn"] = {"repo_id": repo_match["id"], "signal_id": sig.get("signal_id")}
                         _publish_status()
-                        execute_turn_for_signal(
+                        turn_res = execute_turn_for_signal(
                             signal=sig,
                             repo=repo_match,
                             repos=cur_repos,
@@ -627,6 +770,8 @@ def run_appliance_foreground(
                             env=eff_env,
                             logger=logger,
                         )
+                        if isinstance(turn_res, Mapping) and turn_res.get("status") == "queued":
+                            event_queue.requeue_front(item)
             except (SleepInterruptedError, ShutdownInterruptedError):
                 if not shutdown_event.is_set():
                     event_queue.requeue_front(item)
