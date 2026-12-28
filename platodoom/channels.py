@@ -3691,7 +3691,9 @@ def validate_clip_voice_swap(
             eff_char_ref = str(first_person["ref"].get("object_path") or first_person["ref"].get("name") or "").strip() or None
 
     raw_lang = vs_map.get("language")
-    if raw_lang is None or (isinstance(raw_lang, str) and not raw_lang.strip()):
+    if raw_lang is None or (
+        isinstance(raw_lang, str) and (not raw_lang.strip() or raw_lang.strip().lower() == "auto")
+    ):
         eff_lang = "English"
     else:
         valid_langs_lower = {lang.lower(): lang for lang in SUPPORTED_VOICE_LANGUAGES}
@@ -5041,7 +5043,7 @@ def validate_dialogue_tags_syntax(
 
 def normalize_voice_language(raw_lang: Any) -> str:
     val = str(raw_lang or "").strip()
-    if not val:
+    if not val or val.lower() == "auto":
         return "English"
     low = val.lower()
     for canon in SUPPORTED_VOICE_LANGUAGES:

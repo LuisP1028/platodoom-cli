@@ -1253,6 +1253,37 @@ class TestGroup6RenderProfilesColdImportAndHygiene(unittest.TestCase):
             self.assertTrue(ep_val["render_profile"].get("precision_override_turbo_advisory"))
             self.assertTrue(bool(ep_val["render_profile"].get("precision_override_advisory_message")))
 
+    def test_voice_swap_auto_language_normalizes_while_invalid_fails_fast(self) -> None:
+        from platodoom.channels import FilmsValidationError, normalize_voice_language, validate_clip_voice_swap
+
+        cat_ref = _make_cat_refs()[0]
+        vs_auto = validate_clip_voice_swap(
+            {
+                "voice_id": "dev_homo",
+                "master_ref_gcs_path": "refs/voices/dev_homo/master_ref.wav",
+                "language": "Auto",
+            },
+            voice_mode="voice_swap",
+            visual_references=[cat_ref],
+            clip_index=1,
+        )
+        self.assertEqual(vs_auto["language"], "English")
+        self.assertEqual(normalize_voice_language("Auto"), "English")
+        self.assertEqual(normalize_voice_language("auto"), "English")
+
+        with self.assertRaises(FilmsValidationError) as ctx:
+            validate_clip_voice_swap(
+                {
+                    "voice_id": "dev_homo",
+                    "master_ref_gcs_path": "refs/voices/dev_homo/master_ref.wav",
+                    "language": "Klingon",
+                },
+                voice_mode="voice_swap",
+                visual_references=[cat_ref],
+                clip_index=1,
+            )
+        self.assertEqual(ctx.exception.code, "INVALID_DIALOGUE_LANGUAGE")
+
     def test_cold_import_hygiene_and_183_entry_bundle_parity(self) -> None:
         from platodoom.bundle import RUNTIME_BUNDLE_MANIFEST
 

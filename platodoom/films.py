@@ -11314,7 +11314,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       master_ref_gcs_path: masterPath,
       character_ref: binding.character_ref || (vDoc && vDoc.default_character_ref) || null,
       subject_slot: binding.subject_slot || null,
-      language: (vDoc && vDoc.language) || "English",
+      language: normalizeDialogueTrackLanguageJS((vDoc && vDoc.language) || "English"),
     }};
     if (vDoc && vDoc.ref_text) out.ref_text = String(vDoc.ref_text);
     if (vDoc && vDoc.pitch_shift_semitones !== undefined && vDoc.pitch_shift_semitones !== null) {{
@@ -13510,7 +13510,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
                   drive_rel_path: it.object_path || it.drive_rel_path || "",
                   voice_label: it.display_name || it.voice_label || String(it.name || "voice").replace(/\\.[^.]+$/, "").replace(/[_-]+/g, " "),
                   duration_sec: it.duration_sec || null,
-                  language: it.language || "English",
+                  language: normalizeDialogueTrackLanguageJS(it.language || "English"),
                   target_role: "narrator",
                 }}]);
               }}
@@ -14925,7 +14925,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             id: voice.id,
             targetRole: nextFreeSubj ? "subject" : "narrator",
             targetSubjectId: nextFreeSubj ? nextFreeSubj.id : null,
-            language: voice.language || "English",
+            language: normalizeDialogueTrackLanguageJS(voice.language || "English"),
           }});
         }}
         renderKcVoices();
