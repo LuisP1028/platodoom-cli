@@ -1354,9 +1354,14 @@ class TestFS044Part6PlaywrightBrowserE2E(unittest.TestCase):
                 page.wait_for_selector("#kcCustomClipComposer", state="visible", timeout=10000)
                 page.wait_for_selector("#ccRefPickerGrid .cc-ref-chip", timeout=10000)
 
-                # Compile Clip #1 (5s / 124f, Verbatim) with sir_todd & lady_vera
+                # Compile Clip #1 (5s / 124f, Verbatim) with sir_todd & lady_vera unlinked (Native unlocked clip)
                 page.locator("#ccRefPickerGrid .cc-ref-chip", has_text="sir_todd.png").click()
                 page.locator("#ccRefPickerGrid .cc-ref-chip", has_text="lady_vera.png").click()
+                # Both seeded characters carry linked voices -> EC-05 conflict banner surfaces; unlink both to test unlocked Native card
+                page.locator('[data-multi-speaker-voice-swap-warn="composer"]').wait_for(state="visible", timeout=5000)
+                page.locator('#ccSelectedSlotsStrip select.kc-char-voice-select[data-char-ref="refs/people/sir_todd.png"]').select_option("")
+                page.locator('#ccSelectedSlotsStrip select.kc-char-voice-select[data-char-ref="refs/people/lady_vera.png"]').select_option("")
+                page.wait_for_timeout(300)
                 page.check("#ccVerbatimCheck")
                 page.fill("#ccSituationInput", "<Subject 1> and <Subject 2> brace beneath crimson neon spires.")
                 page.click("#ccCompileAddBtn")
@@ -1364,7 +1369,7 @@ class TestFS044Part6PlaywrightBrowserE2E(unittest.TestCase):
 
                 clip_card = page.locator("#kcClipList .clip-card").first
 
-                # --- EC-16: Unlocked clip card (0 Voice Studio lines) ---
+                # --- EC-16: Unlocked Native clip card (0 Voice Studio lines) ---
                 # Top-level + Attach Voice button MUST NOT exist
                 self.assertEqual(clip_card.locator('button[data-action="attach-legacy-voice"]').count(), 0)
                 # Discreet opt-in disclosure MUST be collapsed by default
@@ -1385,16 +1390,17 @@ class TestFS044Part6PlaywrightBrowserE2E(unittest.TestCase):
                 # Per-character Voice: dropdown preserved on character chip
                 self.assertGreaterEqual(clip_card.locator("select.kc-char-voice-select").count(), 1)
 
-                # --- EC-15: Attach Voice Studio dialogue take -> legacy controls COMPLETELY HIDDEN ---
+                # --- EC-15: Opt into Precision Override & attach Voice Studio take -> legacy controls COMPLETELY HIDDEN ---
+                clip_card.locator('input[data-action="toggle-precision-override"]').check()
                 dt_box = page.locator('details[data-clip-dialogue-editor="1"]')
-                dt_box.locator("summary").click()
+                dt_box.wait_for(state="visible", timeout=5000)
                 dt_box.locator(".kc-dt-add-bar select").first.select_option("character:refs/people/sir_todd.png")
                 dt_box.locator('button[data-action="pick-existing-take"]').click()
                 page.wait_for_selector('#kcPickTakeList .kc-pick-take-card[data-take-id="job_synth_todd:take_00"]', timeout=8000)
                 page.locator('#kcPickTakeList .kc-pick-take-card[data-take-id="job_synth_todd:take_00"] button[data-action="attach-existing-take"]').click()
 
                 page.wait_for_selector('[data-audio-guided-lock-badge="1"]', state="visible", timeout=5000)
-                # Legacy controls completely absent/hidden when Audio-Guided Dialogue Lock Active
+                # Legacy controls completely absent/hidden when Precision Override / Audio-Guided Dialogue Lock Active
                 self.assertEqual(clip_card.locator('button[data-action="attach-legacy-voice"]').count(), 0)
                 self.assertEqual(clip_card.locator('[data-legacy-timbre-disclosure="1"]').count(), 0)
                 self.assertEqual(clip_card.locator('button[data-action="attach-legacy-voice-submit"]').count(), 0)
@@ -1404,7 +1410,7 @@ class TestFS044Part6PlaywrightBrowserE2E(unittest.TestCase):
                 self.assertNotIn("Legacy <Audio> bypassed", card_text)
                 self.assertEqual(card_text.count("Audio-Guided Dialogue Lock Active"), 1)
 
-                # Attach second take -> OVERFLOW -> 1-Click Resize Clip to Fit -> Assemble & Preview
+                # Attach second take -> OVERFLOW -> 1-Click Resize Clip to Fit -> Assemble & Preview -> Re-Compile Clip (EC-11)
                 dt_box = page.locator('details[data-clip-dialogue-editor="1"]')
                 dt_box.locator(".kc-dt-add-bar select").first.select_option("character:refs/people/lady_vera.png")
                 dt_box.locator('button[data-action="pick-existing-take"]').click()
@@ -1420,6 +1426,11 @@ class TestFS044Part6PlaywrightBrowserE2E(unittest.TestCase):
                 )
                 page.locator('details[data-clip-dialogue-editor="1"] button[data-action="assemble-dialogue"]').click()
                 page.locator('audio[data-assembled-dialogue-audio="1"]').wait_for(state="visible", timeout=15000)
+                page.locator('button[data-action="recompile-clip"]').click()
+                page.wait_for_function(
+                    "() => { const b = document.querySelector('[data-needs-recompile-badge=\"1\"]'); return !b || b.style.display === 'none'; }",
+                    timeout=10000,
+                )
 
                 # --- §7.1: Publish & Add to Batch Queue on Channel #1 (red-blue-surrealism) ---
                 page.click("#kcPublishQueueBtn")

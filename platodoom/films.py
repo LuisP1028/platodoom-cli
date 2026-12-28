@@ -4726,6 +4726,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   .profile-card:hover {{ background: var(--bg-card); border-color: var(--border-strong); }}
   .profile-card.active {{ background: var(--bg-card); border-color: var(--crimson-bright); box-shadow: 0 0 0 1px rgba(239, 68, 68, 0.35); }}
   .profile-card.active[data-profile="realism_30step"] {{ border-color: var(--green); box-shadow: 0 0 0 1px rgba(34, 197, 94, 0.35); }}
+  .profile-card.active[data-profile="base_20step"] {{ border-color: var(--blue); box-shadow: 0 0 0 1px rgba(59, 130, 246, 0.45); }}
   .profile-card.active[data-profile="turbo_8step"] {{ border-color: var(--amber); box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.45); }}
   .btn-colab {{
     background: rgba(56, 189, 248, 0.14); color: #bae6fd; border: 1px solid rgba(56, 189, 248, 0.45);
@@ -6321,6 +6322,97 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     display: flex; flex-direction: column; gap: 8px;
   }}
 
+  /* FS-046: Voice Swap, Room Acoustics, Opt-In Precision Override & Needs Re-Compile */
+  .kc-voice-mode-bar {{
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 8px; padding: 6px 9px; border-radius: 7px;
+    background: rgba(15, 23, 42, 0.48); border: 1px solid var(--border);
+    font-size: 11px;
+  }}
+  .kc-voice-mode-bar-left {{
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  }}
+  .kc-voice-mode-badge {{
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 2px 8px; border-radius: 999px; font-family: var(--mono);
+    font-size: 10.5px; font-weight: 700;
+    background: var(--bg-inset); border: 1px solid var(--border-strong); color: var(--text-dim);
+  }}
+  .kc-voice-mode-badge.voice-swap {{
+    background: rgba(16, 185, 129, 0.16); border-color: rgba(16, 185, 129, 0.55); color: #a7f3d0;
+  }}
+  .kc-voice-mode-badge.precision {{
+    background: rgba(139, 92, 246, 0.18); border-color: rgba(167, 139, 250, 0.6); color: #ede9fe;
+  }}
+  .kc-voice-mode-badge.legacy {{
+    background: rgba(245, 158, 11, 0.14); border-color: rgba(245, 158, 11, 0.45); color: #fde68a;
+  }}
+  .kc-room-acoustics-wrap {{
+    display: inline-flex; align-items: center; gap: 5px;
+    font-size: 11px; color: var(--text-dim);
+  }}
+  .kc-room-acoustics-select {{
+    padding: 2px 6px; border-radius: 5px; font-size: 11px;
+    background: var(--bg-card); color: var(--text); border: 1px solid var(--border-strong);
+  }}
+  .kc-precision-optin-toggle {{
+    display: inline-flex; align-items: center; gap: 6px; cursor: pointer;
+    padding: 2px 8px; border-radius: 999px; font-size: 11px;
+    color: var(--text-dim); border: 1px solid var(--border);
+    background: rgba(15, 23, 42, 0.45);
+  }}
+  .kc-precision-optin-toggle.active {{
+    color: #ede9fe; border-color: rgba(167, 139, 250, 0.65);
+    background: rgba(139, 92, 246, 0.2);
+  }}
+  .kc-voice-swap-conflict-banner {{
+    display: none; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 8px; padding: 8px 10px; border-radius: 7px;
+    background: rgba(220, 38, 38, 0.16); border: 1px solid rgba(239, 68, 68, 0.58);
+    font-size: 11.5px; color: #fecaca; line-height: 1.4;
+  }}
+  .kc-voice-swap-conflict-banner.show {{ display: flex; }}
+  .kc-precision-turbo-advisory {{
+    display: none; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    padding: 7px 10px; border-radius: 7px; background: rgba(59, 130, 246, 0.14);
+    border: 1px solid rgba(96, 165, 250, 0.55); font-size: 11px; color: #dbeafe;
+  }}
+  .kc-precision-turbo-advisory.show {{ display: flex; }}
+  .kc-needs-recompile-badge {{
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 2px 8px; border-radius: 999px; font-family: var(--mono);
+    font-size: 10.5px; font-weight: 800; letter-spacing: 0.02em;
+    background: rgba(245, 158, 11, 0.22); border: 1px solid rgba(245, 158, 11, 0.68); color: #fef3c7;
+  }}
+  .kc-recompile-bar {{
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 8px; padding: 8px 10px; border-radius: 7px;
+    background: rgba(245, 158, 11, 0.14); border: 1px solid rgba(245, 158, 11, 0.55);
+    font-size: 11.5px; color: #fde68a;
+  }}
+  .kc-clip-situation-wrap {{
+    display: flex; flex-direction: column; gap: 4px;
+  }}
+  .kc-clip-situation-label {{
+    font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em;
+    color: var(--text-muted);
+  }}
+  .kc-clip-situation-input {{
+    width: 100%; min-height: 46px; resize: vertical; padding: 6px 8px;
+    border-radius: 6px; font-size: 12px; line-height: 1.4;
+    background: var(--bg-inset); color: var(--text); border: 1px solid var(--border-strong);
+  }}
+  .kc-composer-precision-panel {{
+    display: flex; flex-direction: column; gap: 8px;
+    padding: 9px 10px; border-radius: 7px;
+    background: rgba(139, 92, 246, 0.09); border: 1px solid rgba(167, 139, 250, 0.42);
+  }}
+  .kc-approve-block-banner {{
+    width: 100%; margin-bottom: 8px; padding: 7px 10px; border-radius: 7px;
+    background: rgba(245, 158, 11, 0.14); border: 1px solid rgba(245, 158, 11, 0.52);
+    font-size: 11.5px; color: #fde68a;
+  }}
+
   /* Unified Cross-Channel Batch Backlog Control Surface */
   .bb-view {{
     display: none; flex-direction: column; gap: 14px; width: 100%; min-width: 0;
@@ -6907,17 +6999,17 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         </div>
 
         <div id="kcProfileGrid" class="profile-grid" role="radiogroup" aria-label="Render Profile">
-          <button type="button" class="profile-card active" data-profile="realism_30step">
+          <button type="button" class="profile-card active" data-profile="turbo_8step">
             <div class="profile-card-head">
-              <span class="profile-card-title">30-Step Realism LoRA</span>
-              <span class="profile-card-eta">~10-12m/clip</span>
+              <span class="profile-card-title">8-Step Turbo (Default)</span>
+              <span class="profile-card-eta">~45s/clip</span>
             </div>
           </button>
 
-          <button type="button" class="profile-card" data-profile="turbo_8step">
+          <button type="button" class="profile-card" data-profile="base_20step">
             <div class="profile-card-head">
-              <span class="profile-card-title">8-Step Turbo</span>
-              <span class="profile-card-eta">~45s/clip</span>
+              <span class="profile-card-title">20-Step Base (Max Detail)</span>
+              <span class="profile-card-eta">~5.5-6m/clip</span>
             </div>
           </button>
         </div>
@@ -7012,15 +7104,19 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             <div id="kcBaseStepsGroup" class="base-steps-group" role="radiogroup" aria-label="Base Model Render Steps">
               <span class="ctrl-label" style="margin:0;">Base Steps</span>
               <div class="seg-inline">
-                <button type="button" class="seg-opt" data-bsteps="20">20 steps (~6m)</button>
-                <button type="button" class="seg-opt active-blue" data-bsteps="30">30 steps (Default)</button>
+                <button type="button" class="seg-opt active-blue" data-bsteps="20">20 steps (Default)</button>
+                <button type="button" class="seg-opt" data-bsteps="30">30 steps (~8-9m)</button>
               </div>
             </div>
           </div>
         </div>
         <div id="kcTurboStylizedAdvisory" class="turbo-stylized-advisory">
           <span><strong>Stylized 8-Step Turbo Draft Advisory:</strong> Realism LoRA is OFF and <code>r34l1sm</code> is stripped. 8-Step Turbo smooths fine stylized edges/textures compared to <strong>20&ndash;30 Step Base Model (Zero Realism LoRA)</strong>.</span>
-          <button id="kcSwitchToBaseFromTurboBtn" type="button" class="btn-xs btn-blue">Switch to Base 30-Step</button>
+          <button id="kcSwitchToBaseFromTurboBtn" type="button" class="btn-xs btn-blue">Switch to Base 20-Step</button>
+        </div>
+        <div id="kcPrecisionOverrideTurboAdvisory" class="kc-precision-turbo-advisory" role="status">
+          <span><strong>Precision Override (Hard Audio Lock) Advisory:</strong> Exact pre-recorded audio tracks lips most reliably on <strong>20-Step Base (Max Detail)</strong>. 8-Step Turbo remains active unless you switch.</span>
+          <button id="kcSwitchToBaseFromPrecisionBtn" type="button" class="btn-xs btn-blue" data-action="switch-to-base-20step">Switch to 20-Step Base</button>
         </div>
         <div id="kcStyleStaleBanner" class="style-stale-banner">
           <span id="kcStyleStaleText"><strong>Visual Style Changed Mid-Draft:</strong> One or more compiled clips were authored under a different visual style. Re-roll stale clips or reset the draft before publishing so all clips share one uniform style.</span>
@@ -7229,24 +7325,61 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
               <div id="kcCustomClipComposer" class="custom-clip-card" style="display:none;" aria-label="Single-Clip Custom Builder">
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-                  <strong style="font-size:12.5px;">Author Independent Clip (1&ndash;9 Visuals, 0&ndash;3 Voices &le; 15s, &le; 12 Total)</strong>
+                  <strong style="font-size:12.5px;">Author Independent Clip (1&ndash;9 Visuals &middot; Voice Swap Auto Timing)</strong>
                   <div id="ccCapBar" class="cc-cap-bar">
                     <span id="ccVisualCapPill" class="cc-cap-pill">Visual: 0 / 9</span>
-                    <span id="ccVoiceCapPill" class="cc-cap-pill">Voices: 0 / 3 &middot; 0.0s / 15.0s</span>
+                    <span id="ccVoiceCapPill" class="cc-cap-pill" style="display:none;">Voices: 0 / 3 &middot; 0.0s / 15.0s</span>
                     <span id="ccTotalCapPill" class="cc-cap-pill">Total: 0 / 12</span>
                   </div>
                 </div>
 
                 <div id="ccSelectedSlotsStrip" class="cc-slot-strip">
-                  <span style="font-size:11px;color:var(--text-muted);">Click GCS references below to assign <code>&lt;Subject 1..K&gt;</code> and optional <code>&lt;Voice 1..3&gt;</code> for this clip.</span>
+                  <span style="font-size:11px;color:var(--text-muted);">Click GCS references below to assign <code>&lt;Picture 1..K&gt;</code> and bind per-character <code>Voice:</code> right on each character chip.</span>
                 </div>
+
+                <div id="ccMultiSpeakerVoiceSwapWarn" class="kc-voice-swap-conflict-banner" data-multi-speaker-voice-swap-warn="composer" role="alert">
+                  <span id="ccMultiSpeakerVoiceSwapText"><strong>Multi-Speaker Voice Swap Conflict:</strong> Voice Swap converts one speaking voice per clip.</span>
+                  <button id="ccSwitchToPrecisionBtn" type="button" class="btn-xs btn-blue" data-action="switch-composer-precision-override">Switch to Precision Override</button>
+                </div>
+
+                <div id="ccVoiceModeBar" class="kc-voice-mode-bar">
+                  <div class="kc-voice-mode-bar-left">
+                    <span id="ccVoiceModeBadge" class="kc-voice-mode-badge">Native Audio</span>
+                    <span id="ccRoomAcousticsWrap" class="kc-room-acoustics-wrap" style="display:none;">
+                      <label for="ccRoomAcousticsSelect">Room Acoustics</label>
+                      <select id="ccRoomAcousticsSelect" class="kc-room-acoustics-select" aria-label="Composer Room Acoustics Preset">
+                        <option value="auto" selected>Auto / Subtle Room</option>
+                        <option value="subtle_room">Subtle Room (Default)</option>
+                        <option value="hallway">Hallway / Echo</option>
+                        <option value="outdoor">Outdoor</option>
+                        <option value="dry">Dry</option>
+                      </select>
+                    </span>
+                  </div>
+                  <label id="ccPrecisionOverrideWrap" class="kc-precision-optin-toggle" for="ccPrecisionOverrideCheck">
+                    <input id="ccPrecisionOverrideCheck" type="checkbox" data-action="toggle-composer-precision-override">
+                    <span>Precision Override (Exact Pre-Recorded Audio)</span>
+                  </label>
+                </div>
+
+                <div id="ccPrecisionOverridePanel" class="kc-composer-precision-panel" data-composer-precision-panel="1" style="display:none;"></div>
+
+                <details id="ccLegacyTimbreDisclosure" class="kc-legacy-timbre-disclosure" data-composer-legacy-timbre="1">
+                  <summary class="kc-legacy-timbre-summary">
+                    <span>Legacy Timbre Reference (Advanced)</span>
+                    <span class="voc-formula-hint">Expand only for legacy &lt;Audio 1..3&gt; timbre refs</span>
+                  </summary>
+                  <div class="kc-legacy-timbre-body">
+                    <span style="font-size:11px;color:var(--text-muted);">Legacy MiniMax native <code>&lt;Audio 1..3&gt;</code> timbre references (&le; 15.0s total). Use the <strong>Voices</strong> picker tab below while expanded.</span>
+                  </div>
+                </details>
 
                 <div class="cc-ref-tabs" id="ccRefPickerTabs" role="tablist">
                   <button type="button" class="btn-xs btn-blue" data-cctab="people">People</button>
                   <button type="button" class="btn-xs btn-ghost" data-cctab="assets">Assets</button>
                   <button type="button" class="btn-xs btn-ghost" data-cctab="sets">Sets</button>
                   <button type="button" class="btn-xs btn-ghost" data-cctab="styles">Styles</button>
-                  <button type="button" class="btn-xs btn-ghost" data-cctab="voices">Voices</button>
+                  <button type="button" class="btn-xs btn-ghost" data-cctab="voices" style="display:none;">Voices</button>
                   <button id="ccClearRefsBtn" type="button" class="btn-xs btn-ghost" style="margin-left:auto;">Clear Clip Refs</button>
                 </div>
 
@@ -7406,6 +7539,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
               </div>
             </div>
             <div class="approve-bar">
+              <div id="kcApproveBlockBanner" class="kc-approve-block-banner" role="status" style="display:none;"></div>
               <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
                 <button id="kcResetDraftBtn" type="button" class="btn-ghost">Reset Draft</button>
                 <button id="kcPublishBtn" type="button" class="btn-success" disabled>Publish to GCS</button>
@@ -10310,17 +10444,38 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   }};
 
   const KC_PROFILES = {{
-    realism_30step: {{
-      name: "30-Step Realism LoRA",
-      shortLabel: "30-Step Realism",
-      lora: "Realism LoRA @ 0.75",
-      loraOn: true,
+    turbo_8step: {{
+      name: "8-Step Turbo (Default)",
+      shortLabel: "8-Step Turbo",
+      lora: "Realism OFF (Turbo v1.1)",
+      loraOn: false,
       isBaseZeroLora: false,
-      steps: 30,
-      workflowMode: "final_30step_realism",
-      badgeCls: "profile-hero",
+      steps: 8,
+      sampler: "euler",
+      scheduler: "simple",
+      shift_video: 6.0,
+      shift_audio: 3.0,
+      workflowMode: "draft_turbo_8step",
+      badgeCls: "profile-turbo",
+      notebookName: "MiniMax_H3_Prompt_Lab_Turbo8.ipynb",
+      summary: "turbo_8step (8-Step Turbo v1.1 · Default · MiniMax_H3_Prompt_Lab_Turbo8.ipynb)",
+    }},
+    base_20step: {{
+      name: "20-Step Base (Max Detail)",
+      shortLabel: "20-Step Base",
+      lora: "Realism OFF (Base Zero-LoRA)",
+      loraOn: false,
+      isBaseZeroLora: true,
+      steps: 20,
+      quantization: "int8_convrot",
+      sampler: "res_multistep",
+      scheduler: "simple",
+      shift_video: 12.0,
+      shift_audio: 3.0,
+      workflowMode: "final_base_zero_lora",
+      badgeCls: "profile-base",
       notebookName: "MiniMax_H3_Episode_Engine.ipynb",
-      summary: "realism_30step (Realism LoRA @ 0.75 · MiniMax_H3_Episode_Engine.ipynb)",
+      summary: "base_20step (20-Step Base · Max Detail · Zero Realism LoRA · MiniMax_H3_Episode_Engine.ipynb)",
     }},
     base_30step: {{
       name: "30-Step Base Model (Zero LoRA)",
@@ -10329,34 +10484,30 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       loraOn: false,
       isBaseZeroLora: true,
       steps: 30,
+      sampler: "res_multistep",
+      scheduler: "beta",
+      shift_video: 12.0,
+      shift_audio: 3.0,
       workflowMode: "final_base_zero_lora",
       badgeCls: "profile-base",
       notebookName: "MiniMax_H3_Episode_Engine.ipynb",
       summary: "base_30step (30-Step Base Model · Zero Realism LoRA · MiniMax_H3_Episode_Engine.ipynb)",
     }},
-    base_20step: {{
-      name: "20-Step Base Model (Zero LoRA)",
-      shortLabel: "20-Step Base",
-      lora: "Realism OFF (Base Zero-LoRA)",
-      loraOn: false,
-      isBaseZeroLora: true,
-      steps: 20,
-      workflowMode: "final_base_zero_lora",
-      badgeCls: "profile-base",
-      notebookName: "MiniMax_H3_Episode_Engine.ipynb",
-      summary: "base_20step (20-Step Base Model · Zero Realism LoRA · MiniMax_H3_Episode_Engine.ipynb)",
-    }},
-    turbo_8step: {{
-      name: "8-Step Turbo LoRA",
-      shortLabel: "8-Step Turbo",
-      lora: "Realism OFF (Turbo v1.1)",
-      loraOn: false,
+    realism_30step: {{
+      name: "30-Step Realism LoRA",
+      shortLabel: "30-Step Realism",
+      lora: "Realism LoRA @ 0.75",
+      loraOn: true,
       isBaseZeroLora: false,
-      steps: 8,
-      workflowMode: "draft_turbo_8step",
-      badgeCls: "profile-turbo",
-      notebookName: "MiniMax_H3_Prompt_Lab_Turbo8.ipynb",
-      summary: "turbo_8step (8-Step Turbo v1.1 · MiniMax_H3_Prompt_Lab_Turbo8.ipynb)",
+      steps: 30,
+      sampler: "res_multistep",
+      scheduler: "beta",
+      shift_video: 12.0,
+      shift_audio: 3.0,
+      workflowMode: "final_30step_realism",
+      badgeCls: "profile-hero",
+      notebookName: "MiniMax_H3_Episode_Engine.ipynb",
+      summary: "realism_30step (Realism LoRA @ 0.75 · MiniMax_H3_Episode_Engine.ipynb)",
     }},
   }};
 
@@ -10366,10 +10517,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     turbo_4step: "turbo_8step",
     draft_turbo_4step: "turbo_8step",
     draft_turbo_8step: "turbo_8step",
-    base_stylized: "base_30step",
-    stylized_base: "base_30step",
-    base_zero_lora: "base_30step",
-    final_base_zero_lora: "base_30step",
+    base_stylized: "base_20step",
+    stylized_base: "base_20step",
+    base_zero_lora: "base_20step",
+    final_base_zero_lora: "base_20step",
     base_20: "base_20step",
     base_30: "base_30step",
   }};
@@ -10399,7 +10550,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   }};
 
   function normalizeBaseStepsJS(raw) {{
-    return Number(raw) === 20 ? 20 : 30;
+    return Number(raw) === 30 ? 30 : 20;
   }}
 
   function cleanStyleWsJS(raw) {{
@@ -10701,6 +10852,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     let autoMarker = "fully_preserved";
     if (isPinnedKf) autoMarker = "fully_preserved";
     else if (kind === "style") autoMarker = "attribute_transfer";
+    else if (kind === "person") autoMarker = "fully_preserved";
     else if (isStylized) autoMarker = prov.keep_as_is ? "fully_preserved" : "partially_preserved";
     else if (kind === "set") autoMarker = "partially_preserved";
     const isManual = mode !== "auto";
@@ -10715,9 +10867,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           advisoryCode = "STYLE_REF_FULLY_PRESERVED";
           physicsAdvisory = "Physics advisory (STYLE_REF_FULLY_PRESERVED): forcing fully_preserved on a Style Reference encourages MiniMax-H3 to copy its literal cast and layout, not just its rendering style. Consider Auto (attribute_transfer).";
         }}
-      }} else if (isStylized && underlyingIsRaw && (lockedMarker === "fully_preserved" || keepAsIsOverride)) {{
+      }} else if (kind !== "person" && isStylized && underlyingIsRaw && (lockedMarker === "fully_preserved" || keepAsIsOverride)) {{
         advisoryCode = "RAW_PHOTO_FULLY_PRESERVED_STYLIZED";
-        physicsAdvisory = "Physics advisory (RAW_PHOTO_FULLY_PRESERVED_STYLIZED): forcing full pixel/lighting preservation or Keep as-is on a raw photograph (especially studio/ortho portraits on white backdrops) can pull live-action skin, lighting, and white studio backgrounds into the stylized render. Consider Auto (partially_preserved / Restyle).";
+        physicsAdvisory = "Physics advisory (RAW_PHOTO_FULLY_PRESERVED_STYLIZED): forcing full pixel/lighting preservation or Keep as-is on a raw photograph (especially studio/ortho shots on white backdrops) can pull photographic surfaces, lighting, and studio backgrounds into the stylized render. Consider Auto (partially_preserved / Restyle).";
       }}
     }}
     return {{
@@ -10761,38 +10913,38 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     if (m === "fully_preserved") {{
       if (k === "style") return "preserves the style reference's visual rendering treatment, palette, and recognizable elements directly across the scene.";
       if (!isStylized) {{
-        if (k === "person") return "preserves the person's full facial likeness, hair, build, and outfit details directly from the reference image.";
-        if (k === "weapon" || k === "prop" || k === "vehicle") return `preserves the ${{assetWord}}'s full geometry, proportions, and material finish across the action.`;
+        if (k === "person") return "maintains the character's visual identity, silhouette, proportions, markings, and surface traits depicted in the reference image consistently across the scene.";
+        if (k === "weapon" || k === "prop" || k === "vehicle") return `maintains the ${{assetWord}}'s recognizable design, scale, and surface details throughout the action.`;
         return "preserves the location's spatial layout, architectural details, and lighting consistently across the scene.";
       }}
       if (prov === "stylized") {{
-        if (k === "person") return "retains the already-stylized character's silhouette, features, outfit, and existing stylized rendering consistently.";
+        if (k === "person") return "retains the already-stylized character's visual identity, silhouette, proportions, markings, and existing stylized rendering consistently.";
         if (k === "weapon" || k === "prop" || k === "vehicle") return `retains the already-stylized ${{assetWord}}'s geometry, proportions, and existing stylized rendering across the scene.`;
         return "retains the already-stylized environment layout and existing stylized surface treatment across the scene.";
       }}
-      if (k === "person") return "preserves the person's full facial likeness, hair, clothing, and surface detail directly from the reference image across the scene.";
+      if (k === "person") return "preserves the character's full visual identity, silhouette, proportions, markings, and surface traits directly from the reference image across the scene.";
       if (k === "weapon" || k === "prop" || k === "vehicle") return `preserves the ${{assetWord}}'s full geometry, material finish, and surface details directly from the reference image across the action.`;
       return "preserves the environment's full spatial layout, architectural surfaces, and lighting directly from the reference image.";
     }}
     if (m === "partially_preserved") {{
       if (k === "style") return "retains recognizable stylistic elements, color palette, and motifs from the style reference while adapting them flexibly to the scene.";
       if (!isStylized) {{
-        if (k === "person") return "retains the person's recognizable facial identity and build while allowing wardrobe, styling, and lighting details to adapt naturally to the scene.";
+        if (k === "person") return "retains the character's recognizable visual identity, silhouette, and proportions while allowing surface details, framing, and lighting to adapt naturally to the scene.";
         if (k === "weapon" || k === "prop" || k === "vehicle") return `retains the ${{assetWord}}'s recognizable silhouette and core design while allowing surface details and lighting to adapt to the scene.`;
         return "retains the location's spatial layout and recognizable architectural elements while adapting perspective and lighting to camera motion.";
       }}
       if (prov === "stylized") {{
-        if (k === "person") return "retains the character's core identity and silhouette while adapting outfit details, framing, and stylized lighting to the scene.";
+        if (k === "person") return "retains the character's core visual identity and silhouette while adapting surface details, framing, and stylized lighting to the scene.";
         if (k === "weapon" || k === "prop" || k === "vehicle") return `retains the ${{assetWord}}'s recognizable silhouette and design cues while adapting its stylized details and lighting to the action.`;
         return "retains the stylized environment's spatial layout while adapting architectural framing and lighting to the camera movement.";
       }}
-      if (k === "person") return "retains core facial identity, hairstyle, build, and outfit color cues while transforming skin, clothing surfaces, and lighting into the target visual style.";
+      if (k === "person") return "retains the character's core visual identity, silhouette, proportions, and primary color markings while adapting surfaces, materials, and lighting into the target visual style.";
       if (k === "weapon" || k === "prop" || k === "vehicle") return `retains the ${{assetWord}}'s recognizable silhouette and design cues while transforming its geometry, materials, and shading into the target visual style.`;
       return "retains overall spatial layout and recognizable landmarks while rebuilding surfaces, geometry, and lighting in the target visual style.";
     }}
     if (m === "attribute_transfer") {{
       if (k === "style") return "transfers its visual rendering style, shading, surface texture, and color palette onto the video while keeping its original cast, objects, and layout separate from the target scene.";
-      if (k === "person") return "transfers selected visual attributes such as wardrobe palette, styling, or visual treatment from the reference onto the target subject or scene.";
+      if (k === "person") return "transfers selected visual attributes such as color palette, markings, surface finish, or visual treatment from the reference onto the target subject or scene.";
       if (k === "weapon" || k === "prop" || k === "vehicle") return `transfers selected visual attributes such as surface finish, color scheme, or design motifs from the ${{assetWord}} reference onto the target scene.`;
       return "transfers atmospheric lighting, color palette, and surface material cues from the environment reference onto the target scene.";
     }}
@@ -10974,7 +11126,272 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const key = String(rawId || "").trim().toLowerCase();
     if (KC_PROFILES[key]) return key;
     if (KC_PROFILE_ALIASES[key]) return KC_PROFILE_ALIASES[key];
-    return "realism_30step";
+    return "turbo_8step";
+  }}
+
+  const VALID_CLIP_VOICE_MODES_JS = [
+    "voice_swap",
+    "precision_override",
+    "legacy_timbre",
+    "native",
+  ];
+  const VALID_ROOM_ACOUSTICS_PRESETS_JS = [
+    "auto",
+    "subtle_room",
+    "hallway",
+    "outdoor",
+    "dry",
+  ];
+  const ROOM_ACOUSTICS_PRESET_SPECS_JS = {{
+    subtle_room: {{
+      resolved_preset: "subtle_room",
+      display_label: "Subtle Room (Default)",
+      wet_mix: 0.10,
+      highpass_hz: 100,
+      hf_rolloff_hz: 8500,
+      decay_sec: 0.35,
+    }},
+    hallway: {{
+      resolved_preset: "hallway",
+      display_label: "Hallway / Large Indoor",
+      wet_mix: 0.15,
+      highpass_hz: 110,
+      hf_rolloff_hz: 7500,
+      decay_sec: 0.85,
+    }},
+    outdoor: {{
+      resolved_preset: "outdoor",
+      display_label: "Outdoor / Open Air",
+      wet_mix: 0.05,
+      highpass_hz: 90,
+      hf_rolloff_hz: 9500,
+      decay_sec: 0.18,
+    }},
+    dry: {{
+      resolved_preset: "dry",
+      display_label: "Dry (Direct Voice)",
+      wet_mix: 0.0,
+      highpass_hz: 80,
+      hf_rolloff_hz: null,
+      decay_sec: 0.0,
+    }},
+  }};
+  const HALLWAY_SCENE_ACOUSTICS_RE_JS = /\\b(?:hallway|corridor|gym|gymnasium|warehouse|tunnel|stairwell|lobby|cathedral)\\b/i;
+  const OUTDOOR_SCENE_ACOUSTICS_RE_JS = /\\b(?:street|alley|park|beach|forest|outdoor|outdoors|outside|rooftop|courtyard|plaza)\\b/i;
+
+  function normalizeRoomAcousticsPresetJS(raw) {{
+    const s = String(raw || "auto").trim().toLowerCase();
+    return VALID_ROOM_ACOUSTICS_PRESETS_JS.includes(s) ? s : "auto";
+  }}
+
+  function resolveRoomAcousticsPresetJS(raw, sceneText = "") {{
+    const req = normalizeRoomAcousticsPresetJS(raw);
+    let resolvedKey = req;
+    if (req === "auto") {{
+      const txt = String(sceneText || "");
+      if (HALLWAY_SCENE_ACOUSTICS_RE_JS.test(txt)) resolvedKey = "hallway";
+      else if (OUTDOOR_SCENE_ACOUSTICS_RE_JS.test(txt)) resolvedKey = "outdoor";
+      else resolvedKey = "subtle_room";
+    }}
+    const spec = ROOM_ACOUSTICS_PRESET_SPECS_JS[resolvedKey] || ROOM_ACOUSTICS_PRESET_SPECS_JS.subtle_room;
+    return Object.assign({{ requested_preset: req }}, spec);
+  }}
+
+  function resolveClipVoiceModeJS(clipOrInput) {{
+    if (!clipOrInput || typeof clipOrInput !== "object") return "native";
+    if (clipOrInput.precisionOverride === true) return "precision_override";
+    const explicitRaw = clipOrInput.voice_mode !== undefined && clipOrInput.voice_mode !== null
+      ? String(clipOrInput.voice_mode).trim().toLowerCase()
+      : "";
+    if (explicitRaw && VALID_CLIP_VOICE_MODES_JS.includes(explicitRaw)) {{
+      return explicitRaw;
+    }}
+    const dt = clipOrInput.dialogue_track || clipOrInput.dialogueTrack || null;
+    if (dt && typeof dt === "object" && String(dt.mode || "").trim().toLowerCase() === "voice_studio_locked") {{
+      return "precision_override";
+    }}
+    const vs = clipOrInput.voice_swap || clipOrInput.voiceSwap || null;
+    if (
+      vs &&
+      typeof vs === "object" &&
+      (
+        String(vs.voice_id || "").trim() ||
+        String(vs.master_ref_gcs_path || "").trim() ||
+        (Array.isArray(vs.speakers) && vs.speakers.length > 0) ||
+        (Array.isArray(vs.voice_ids) && vs.voice_ids.length > 0)
+      )
+    ) {{
+      return "voice_swap";
+    }}
+    const visRefs = Array.isArray(clipOrInput.references)
+      ? clipOrInput.references
+      : (Array.isArray(clipOrInput.visual_references)
+        ? clipOrInput.visual_references
+        : (Array.isArray(clipOrInput.visualRefs) ? clipOrInput.visualRefs : []));
+    for (const r of visRefs) {{
+      if (!r || typeof r !== "object") continue;
+      const rk = inferRefKindJS(r);
+      const vid = String(r.voice_id || "").trim();
+      if (rk === "person" && vid && r.speaking !== false) {{
+        return "voice_swap";
+      }}
+    }}
+    const vrefs = Array.isArray(clipOrInput.voice_references)
+      ? clipOrInput.voice_references
+      : (Array.isArray(clipOrInput.voiceRefs) ? clipOrInput.voiceRefs : []);
+    if (vrefs.length > 0) return "legacy_timbre";
+    return "native";
+  }}
+
+  function analyzeClipVoiceSwapJS(visualRefs, voiceMode, rawVoiceSwap = null) {{
+    const refs = Array.isArray(visualRefs) ? visualRefs : [];
+    const layout = typeof kcComputeVisualSlotLayout === "function"
+      ? kcComputeVisualSlotLayout(refs)
+      : {{ entries: refs.map((ref, i) => ({{ ref, kind: inferRefKindJS(ref), subjectSlot: i + 1 }})) }};
+    const bindings = [];
+    const distinctIds = [];
+    const pushBinding = (vidRaw, charRef, subjectSlot, charLabel) => {{
+      const vid = String(vidRaw || "").trim();
+      if (!vid) return;
+      if (!distinctIds.includes(vid)) distinctIds.push(vid);
+      if (!bindings.some((b) => b.voice_id === vid && b.character_ref === (charRef || null))) {{
+        bindings.push({{
+          voice_id: vid,
+          character_ref: charRef || null,
+          subject_slot: subjectSlot || null,
+          character_label: charLabel || (charRef ? charRef.split("/").pop() : vid),
+        }});
+      }}
+    }};
+    if (rawVoiceSwap && typeof rawVoiceSwap === "object") {{
+      if (Array.isArray(rawVoiceSwap.voice_ids)) {{
+        rawVoiceSwap.voice_ids.forEach((v) => pushBinding(v, null, null, null));
+      }}
+      if (Array.isArray(rawVoiceSwap.speakers)) {{
+        rawVoiceSwap.speakers.forEach((sp) => {{
+          if (sp && typeof sp === "object" && sp.speaking !== false) {{
+            pushBinding(sp.voice_id, sp.character_ref || null, sp.subject_slot || null, null);
+          }}
+        }});
+      }}
+      if (rawVoiceSwap.voice_id) {{
+        pushBinding(
+          rawVoiceSwap.voice_id,
+          rawVoiceSwap.character_ref || null,
+          rawVoiceSwap.subject_slot || null,
+          null
+        );
+      }}
+    }}
+    (layout.entries || []).forEach((entry) => {{
+      const r = entry.ref;
+      if (!r || entry.kind !== "person") return;
+      if (r.speaking === false) return;
+      const vid = String(r.voice_id || "").trim();
+      if (!vid) return;
+      const cPath = String(r.object_path || r.drive_rel_path || "").trim() || null;
+      const cLbl = String(r.drive_name || r.name || r.label || (cPath ? cPath.split("/").pop() : "") || vid);
+      pushBinding(vid, cPath, entry.subjectSlot, cLbl);
+    }});
+    const effMode = String(voiceMode || "").trim().toLowerCase();
+    return {{
+      distinctVoiceIds: distinctIds,
+      bindings,
+      activeCount: distinctIds.length,
+      conflict: effMode === "voice_swap" && distinctIds.length >= 2,
+      primaryBinding: bindings.length ? bindings[0] : null,
+    }};
+  }}
+
+  function buildVoiceSwapPayloadFromBindingJS(binding) {{
+    if (!binding || !binding.voice_id) return null;
+    const vid = String(binding.voice_id).trim();
+    const pool = (kcState.voices && kcState.voices.length) ? kcState.voices : ((typeof vocState !== "undefined" && vocState.voices) || []);
+    const vDoc = pool.find((v) => v && String(v.voice_id || "").trim() === vid) || null;
+    const masterPath = (vDoc && (vDoc.master_ref_gcs_path || vDoc.object_path)) || `refs/voices/${{vid}}/master_ref.wav`;
+    const out = {{
+      voice_id: vid,
+      master_ref_gcs_path: masterPath,
+      character_ref: binding.character_ref || (vDoc && vDoc.default_character_ref) || null,
+      subject_slot: binding.subject_slot || null,
+      language: (vDoc && vDoc.language) || "English",
+    }};
+    if (vDoc && vDoc.ref_text) out.ref_text = String(vDoc.ref_text);
+    if (vDoc && vDoc.pitch_shift_semitones !== undefined && vDoc.pitch_shift_semitones !== null) {{
+      out.pitch_shift_semitones = Number(vDoc.pitch_shift_semitones);
+    }}
+    if (vDoc && vDoc.rvc_model_gcs_path) out.rvc_model_gcs_path = String(vDoc.rvc_model_gcs_path);
+    return out;
+  }}
+
+  function markClipNeedsRecompileJS(clip, reason = "clip_inputs_modified") {{
+    if (!clip || typeof clip !== "object") return;
+    clip.needs_recompile = true;
+    clip.recompile_reason = String(reason || "clip_inputs_modified").trim() || "clip_inputs_modified";
+  }}
+
+  function formatRecompileReasonJS(reason) {{
+    const code = String(reason || "clip_inputs_modified").trim().toLowerCase();
+    const map = {{
+      spoken_wording_edited: "Spoken wording or scene situation was edited after compiling.",
+      voice_mode_changed: "Voice mode changed (Voice Swap / Precision Override / Native).",
+      voice_binding_changed: "Character voice binding changed after compiling.",
+      dialogue_timing_modified: "Precision Override dialogue lines or timing changed.",
+      clip_duration_changed: "Clip duration or chaining changed after compiling.",
+      references_modified: "Attached references or retention locks changed after compiling.",
+      dialogue_mode_changed: "Clip dialogue setting changed after compiling.",
+      compiled_input_hash_drifted: "Clip inputs drifted from the compiled prompt.",
+    }};
+    return map[code] || "Clip inputs changed after compiling. Re-compile cleanly before publishing.";
+  }}
+
+  function getDraftBlockingIssuesJS() {{
+    const clips = (kcState.draft && Array.isArray(kcState.draft.clips)) ? kcState.draft.clips : [];
+    const staleClipIndices = [];
+    const conflictClipIndices = [];
+    const emptyPrecisionIndices = [];
+    clips.forEach((c, idx) => {{
+      if (!c || typeof c !== "object") return;
+      const ci = Number(c.clip_index || (idx + 1));
+      if (c.needs_recompile) staleClipIndices.push(ci);
+      const vm = resolveClipVoiceModeJS(c);
+      const vsa = analyzeClipVoiceSwapJS(c.references || [], vm, c.voice_swap);
+      if (vsa.conflict) conflictClipIndices.push(ci);
+      if (vm === "precision_override") {{
+        const lnCnt = (c.dialogue_track && Array.isArray(c.dialogue_track.lines)) ? c.dialogue_track.lines.length : 0;
+        if (lnCnt < 1) emptyPrecisionIndices.push(ci);
+      }}
+    }});
+    const parts = [];
+    if (staleClipIndices.length) {{
+      parts.push(`Clip${{staleClipIndices.length > 1 ? "s" : ""}} ${{staleClipIndices.join(", ")}} need${{staleClipIndices.length === 1 ? "s" : ""}} Re-Compile before publishing or rendering.`);
+    }}
+    if (conflictClipIndices.length) {{
+      parts.push(`Clip${{conflictClipIndices.length > 1 ? "s" : ""}} ${{conflictClipIndices.join(", ")}} ${{conflictClipIndices.length > 1 ? "have" : "has"}} a multi-speaker Voice Swap conflict (split 1 shot = 1 beat or switch to Precision Override).`);
+    }}
+    if (emptyPrecisionIndices.length) {{
+      parts.push(`Clip${{emptyPrecisionIndices.length > 1 ? "s" : ""}} ${{emptyPrecisionIndices.join(", ")}} ${{emptyPrecisionIndices.length > 1 ? "have" : "has"}} Precision Override enabled with 0 pre-recorded takes attached.`);
+    }}
+    return {{
+      staleClipIndices,
+      conflictClipIndices,
+      emptyPrecisionIndices,
+      blocked: parts.length > 0,
+      message: parts.join(" "),
+    }};
+  }}
+
+  function hasAnyPrecisionOverrideActiveJS() {{
+    if (kcState.customClip && kcState.customClip.precisionOverride) return true;
+    const clips = (kcState.draft && Array.isArray(kcState.draft.clips)) ? kcState.draft.clips : [];
+    return clips.some((c) => c && (resolveClipVoiceModeJS(c) === "precision_override" || isDialogueTrackLockedJS(c.dialogue_track)));
+  }}
+
+  function updatePrecisionOverrideTurboAdvisoryJS() {{
+    const el = $("kcPrecisionOverrideTurboAdvisory");
+    if (!el) return;
+    const show = kcState.profileId === "turbo_8step" && hasAnyPrecisionOverrideActiveJS();
+    el.classList.toggle("show", show);
   }}
 
   const KC_FRAME_LADDER = [
@@ -11388,6 +11805,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }}
     kcClampMiddleFramesForClip(clip.references || [], clip.num_frames, Boolean(clip.chain_from_previous), clip.continuation);
     reindexKcDraftClips();
+    if (clip.compiled_input_hash || clip.prompt) {{
+      markClipNeedsRecompileJS(clip, "clip_duration_changed");
+    }}
     const prevKey = String(clip.clip_id || clip.clip_index);
     if (kcState.assembledPreviewByClip && kcState.assembledPreviewByClip[prevKey]) {{
       kcState.assembledPreviewByClip[prevKey].errorText = "";
@@ -11414,7 +11834,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     return {{ voice: matches[0], conflictCount: matches.length }};
   }}
 
-  async function assignVoiceToCharacterInlineJS(nextVoiceId, characterRef, prevVoiceId = null) {{
+  async function assignVoiceToCharacterInlineJS(nextVoiceId, characterRef, prevVoiceId = null, opts = {{}}) {{
     const charPath = String(characterRef || "").trim();
     if (!charPath) return;
     const cleanNext = String(nextVoiceId || "").trim();
@@ -11461,35 +11881,45 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         }});
         showAlert(`Unlinked voice from ${{charPath.split("/").pop()}}.`, "info", {{ autoHideMs: 3000 }});
       }}
-      if (kcState.builderMode === "custom") renderCustomClipComposer();
-      if (kcState.draft) renderKcDraft();
+      if (!opts.skipRender) {{
+        if (kcState.builderMode === "custom") renderCustomClipComposer();
+        if (kcState.draft) renderKcDraft();
+      }}
       if (typeof renderVocVoicesList === "function") renderVocVoicesList();
     }} catch (err) {{
       showAlert(err.message || "Failed to update character voice binding.", "error");
     }}
   }}
 
-  function createInlineCharVoiceBadgeJS(personRef) {{
+  function createInlineCharVoiceBadgeJS(personRef, opts = {{}}) {{
     const charPath = String((personRef && (personRef.object_path || personRef.drive_rel_path)) || "").trim();
-    const resolved = resolveDefaultVoiceForCharacterJS(charPath);
-    const linked = resolved.voice;
+    const defaultLinked = resolveDefaultVoiceForCharacterJS(charPath).voice;
+    const hasExplicitChipVoice = Boolean(
+      personRef && Object.prototype.hasOwnProperty.call(personRef, "voice_id")
+    );
+    const activeVoiceId = opts.currentVoiceId !== undefined
+      ? String(opts.currentVoiceId || "").trim()
+      : (hasExplicitChipVoice
+        ? String(personRef.voice_id || "").trim()
+        : String((defaultLinked && defaultLinked.voice_id) || "").trim());
+
     const wrap = document.createElement("span");
-    wrap.className = `kc-char-voice-wrap ${{linked ? "" : "unbound"}}`.trim();
+    wrap.className = `kc-char-voice-wrap ${{activeVoiceId ? "" : "unbound"}}`.trim();
     wrap.dataset.charVoiceBadge = charPath;
     wrap.addEventListener("click", (ev) => ev.stopPropagation());
 
     const lbl = document.createElement("span");
-    lbl.textContent = linked ? "Voice:" : "Voice:";
+    lbl.textContent = "Voice:";
     wrap.appendChild(lbl);
 
     const sel = document.createElement("select");
     sel.className = "kc-char-voice-select";
     sel.dataset.charRef = charPath;
-    sel.setAttribute("aria-label", `Linked voice for ${{(personRef && (personRef.drive_name || personRef.name || personRef.label)) || charPath}}`);
+    sel.setAttribute("aria-label", `Voice for ${{(personRef && (personRef.drive_name || personRef.name || personRef.label)) || charPath}}`);
     const noneOpt = document.createElement("option");
     noneOpt.value = "";
-    noneOpt.textContent = linked ? "Unlink voice" : "No voice linked";
-    if (!linked) noneOpt.selected = true;
+    noneOpt.textContent = "None / Native";
+    if (!activeVoiceId) noneOpt.selected = true;
     sel.appendChild(noneOpt);
 
     const structuredVoices = (kcState.voices || []).filter((v) => v && v.structured && v.voice_id);
@@ -11497,16 +11927,24 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       const opt = document.createElement("option");
       opt.value = v.voice_id;
       const dName = v.display_name || v.voice_label || v.voice_id;
-      const durBit = Number(v.duration_sec) > 0 ? ` (${{Number(v.duration_sec).toFixed(1)}}s${{Number(v.duration_sec) > 15.0 ? " >15s" : ""}})` : "";
+      const durBit = Number(v.duration_sec) > 0 ? ` (${{Number(v.duration_sec).toFixed(1)}}s)` : "";
       opt.textContent = `${{dName}}${{durBit}}`;
-      if (linked && linked.voice_id === v.voice_id) opt.selected = true;
+      if (activeVoiceId && activeVoiceId === v.voice_id) opt.selected = true;
       sel.appendChild(opt);
     }});
 
     sel.addEventListener("change", (ev) => {{
       ev.stopPropagation();
-      const prevVid = linked ? linked.voice_id : null;
-      assignVoiceToCharacterInlineJS(sel.value, charPath, prevVid);
+      const nextVid = String(sel.value || "").trim();
+      const prevVid = activeVoiceId || null;
+      if (typeof opts.onSelect === "function") {{
+        opts.onSelect(nextVid, prevVid);
+        if (nextVid && opts.persistDefault !== false) {{
+          assignVoiceToCharacterInlineJS(nextVid, charPath, prevVid, {{ skipRender: true }});
+        }}
+      }} else if (opts.persistDefault !== false) {{
+        assignVoiceToCharacterInlineJS(nextVid, charPath, prevVid, {{ skipRender: false }});
+      }}
     }});
     wrap.appendChild(sel);
     return wrap;
@@ -11633,120 +12071,53 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     clip.dialogue_track.assembled_guide_sample_count = null;
   }}
 
-  function syncClipPromptToDialogueTrackJS(clip) {{
-    if (!clip || !isDialogueTrackLockedJS(clip.dialogue_track)) return;
-    const dt = clip.dialogue_track;
-    const lines = Array.isArray(dt.lines) ? dt.lines : [];
-    if (!lines.length) return;
-    clip.voice_references = [];
-    clip.dialogue_mode = "dialogue_allowed";
-    recompactClipReferencesAndPrompt(clip);
-    // Strip r34l1sm unconditionally on voice_studio_locked clips
-    if (typeof clip.prompt === "string") {{
-      clip.prompt = clip.prompt.replace(/\\br34l1sm\\b[\\.,:]*[ \\t]*/gi, "").trim();
-    }}
-    const sections = parseRef2vaSections(clip.prompt || "");
-    if (!sections) return;
-
-    const stripNegSubtitlesOutsideD = (txt) => {{
-      const s = String(txt || "");
-      const negRe = /\\b(?:no|without|zero|avoid(?:ing)?|free\\s+of)\\s+(?:any\\s+)?(?:(?:on[\\-\\s]?screen|burned[\\-\\s]?in|embedded|hard[\\-\\s]?coded)\\s+)?(?:subtitles?|captions?)\\b[.,;:]*/gi;
-      const parts = s.split(/(<\\s*d\\s*>[\\s\\S]*?<\\s*\\/\\s*d\\s*>)/gi);
-      return parts.map((part, i) => (i % 2 === 1 ? part : part.replace(negRe, ""))).join("").replace(/[ \\t]{{2,}}/g, " ").trim();
-    }};
-
-    const stripLegacyAudioRefs = (txt) => {{
-      let s = String(txt || "");
-      s = s.replace(/\\s*Uses\\s+<\\s*Audio\\s+\\d+\\s*>[^\\n.]*\\.?/gi, "");
-      s = s.replace(/,?\\s*using\\s+the\\s+voice\\s+timbre\\s+referenced\\s+from\\s+<\\s*Audio\\s+\\d+\\s*>\\s*,?/gi, " ");
-      s = s.replace(/<\\s*Audio\\s+\\d+\\s*>/gi, "");
-      return s.replace(/[ \\t]{{2,}}/g, " ").replace(/\\s+([.,;:])/g, "$1").trim();
-    }};
-
-    const rawDetailLines = String(sections.detailed_description || "").split(/\\r?\\n/);
-    const keptDetailLines = [];
-    for (const rawLn of rawDetailLines) {{
-      const t = rawLn.trim();
-      if (!t) continue;
-      if (/^\\[Voice Studio Dialogue Lock\\]/i.test(t)) continue;
-      if (/^(?:From\\s+0\\.00s\\s+to|At\\s+\\d+\\.\\d+s,|Between\\s+\\d+\\.\\d+s\\s+and|After\\s+\\d+\\.\\d+s,)\\s+/i.test(t)) continue;
-      let cleaned = stripNegSubtitlesOutsideD(stripLegacyAudioRefs(t));
-      const hadDialogueTag = /<\\s*d\\s*>/i.test(cleaned) || /<\\s*\\/\\s*d\\s*>/i.test(cleaned);
-      if (hadDialogueTag) {{
-        // Strip stale inline <d>...</d> spans WITHOUT deleting [Shot N] or scene-action lines
-        cleaned = cleaned
-          .replace(/,?\\s*(?:and\\s+|then\\s+)?(?:says|shouts|yells|whispers|asks|replies|mutters|speaks|exclaims|calls\\s+out|declares|cries|screams)\\s*(?:in\\s+[^,:<]{{1,90}})?\\s*[,:]?\\s*<\\s*d\\s*>[\\s\\S]*?<\\s*\\/\\s*d\\s*>/gi, "")
-          .replace(/<\\s*d\\s*>[\\s\\S]*?<\\s*\\/\\s*d\\s*>/gi, "")
-          .replace(/<\\s*\\/?\\s*d\\s*>/gi, "")
-          .replace(/\\(\\s*S\\d+(?:\\s*,\\s*S\\d+)*\\s*\\)/gi, "")
-          .replace(/[ \\t]{{2,}}/g, " ")
-          .replace(/\\s+([.,;:])/g, "$1")
-          .replace(/,?\\s+(?:and|then|as)\\s*$/i, "")
-          .replace(/[,;:]\\s*$/, ".")
-          .trim();
-        if (/^\\[Shot\\s+\\d+\\]\\s*(?:\\d{{2}}:\\d{{2}}(?:\\.\\d+)?(?:\\s*[-–—]\\s*\\d{{2}}:\\d{{2}}(?:\\.\\d+)?)?\\s*[:]?)?$/i.test(cleaned)) {{
-          cleaned = `${{cleaned}} The scene unfolds with natural character motion and framing.`;
-        }}
-      }} else {{
-        cleaned = cleaned
-          .replace(/\\(\\s*S\\d+(?:\\s*,\\s*S\\d+)*\\s*\\)/gi, "")
-          .replace(/[ \\t]{{2,}}/g, " ")
-          .replace(/\\s+([.,;:])/g, "$1")
-          .trim();
-      }}
-      if (cleaned) keptDetailLines.push(cleaned);
-    }}
-    const cleanedDetail = keptDetailLines.join("\\n").trim();
-    const metrics = computeDialogueLinesMetricsJS(clip);
-
-    const cueLines = [];
-    if (metrics.items.length && metrics.items[0].startSec >= 0.50) {{
-      cueLines.push(`From 0.00s to ${{metrics.items[0].startSec.toFixed(2)}}s, on-screen characters' lips remain closed in silent visual anticipation.`);
-    }}
-    metrics.items.forEach((it, idx) => {{
-      const canonText = canonicalizeDialogueSpokenTextJS(it.ln.spoken_text || "Spoken line.");
-      const lang = normalizeDialogueTrackLanguageJS(it.ln.language, canonText);
-      const tagStr = it.compoundTag || `(${{it.speakerTag}})`;
-      if (it.isNarr) {{
-        cueLines.push(`At ${{it.startSec.toFixed(2)}}s, the off-screen narrator ${{tagStr}} says in an off-screen voiceover: <d>[${{lang}}] ${{canonText}}</d> while on-screen characters' lips remain closed.`);
-      }} else if (it.personInfo) {{
-        const overlapNote = it.compoundTag ? ` (overlapping ${{it.compoundTag}})` : "";
-        cueLines.push(`At ${{it.startSec.toFixed(2)}}s, <Subject ${{it.personInfo.subjectSlot}}> (${{it.speakerTag}})${{overlapNote}} says, <d>[${{lang}}] ${{canonText}}</d>`);
-      }} else {{
-        cueLines.push(`At ${{it.startSec.toFixed(2)}}s, the speaker (${{it.speakerTag}}) says, <d>[${{lang}}] ${{canonText}}</d>`);
-      }}
-      const nextIt = metrics.items[idx + 1];
-      if (nextIt && (nextIt.startSec - it.endSec) >= 0.40) {{
-        cueLines.push(`Between ${{it.endSec.toFixed(2)}}s and ${{nextIt.startSec.toFixed(2)}}s, on-screen characters' lips remain closed during the pause.`);
-      }}
+  function ensureComposerDialogueTrackJS() {{
+    const cc = kcState.customClip;
+    const isChained = Boolean(cc.chainFromPrevious) && Boolean(kcState.draft && Array.isArray(kcState.draft.clips) && kcState.draft.clips.length > 0);
+    const visFrames = kcVisibleFramesForClip(Number(cc.frames || 124), isChained);
+    const spec = resolveDialogueTimelineSpecJS({{
+      num_frames: Number(cc.frames || 124),
+      chain_from_previous: isChained,
+      continuation: isChained ? kcResolveContinuation(Number(cc.frames || 124), true) : null,
     }});
-    if (metrics.items.length && (metrics.spec.clip_duration_sec - metrics.totalSpokenEndSec) >= 0.15) {{
-      cueLines.push(`After ${{metrics.totalSpokenEndSec.toFixed(2)}}s, on-screen characters' lips remain closed through the final beat.`);
-    }}
-
-    const nextDetail = `${{cleanedDetail ? `${{cleanedDetail}}\\n` : ""}}${{cueLines.join("\\n")}}`.trim();
-    const expectedPrefix = `[${{kcExpectedSummaryTaskTags(clip).join(" + ")}}]`;
-    let nextSummary = stripNegSubtitlesOutsideD(stripLegacyAudioRefs(sections.summary || "")).replace(/\\br34l1sm\\b[\\.,:]*[ \\t]*/gi, "").trim();
-    if (/^\\[[^\\]]*\\]/i.test(nextSummary)) {{
-      nextSummary = nextSummary.replace(/^\\[[^\\]]*\\]/i, expectedPrefix);
+    if (!cc.dialogueTrack || typeof cc.dialogueTrack !== "object") {{
+      cc.dialogueTrack = {{
+        schema_version: "1.0",
+        mode: "voice_studio_locked",
+        audio_policy: "studio_dialogue_only",
+        target_frame_count: spec.target_frame_count || visFrames,
+        target_audio_tokens: spec.target_audio_tokens,
+        lines: [],
+      }};
     }} else {{
-      nextSummary = `${{expectedPrefix}} ${{nextSummary}}`.trim();
+      cc.dialogueTrack.schema_version = "1.0";
+      cc.dialogueTrack.mode = "voice_studio_locked";
+      cc.dialogueTrack.audio_policy = cc.dialogueTrack.audio_policy || "studio_dialogue_only";
+      cc.dialogueTrack.target_frame_count = spec.target_frame_count || visFrames;
+      cc.dialogueTrack.target_audio_tokens = spec.target_audio_tokens;
+      if (!Array.isArray(cc.dialogueTrack.lines)) cc.dialogueTrack.lines = [];
     }}
-
-    clip.prompt = [
-      `subject_definitions:\\n${{stripNegSubtitlesOutsideD(stripLegacyAudioRefs(sections.subject_definitions))}}`,
-      `summary:\\n${{nextSummary}}`,
-      `retention_analysis:\\n${{stripNegSubtitlesOutsideD(stripLegacyAudioRefs(sections.retention_analysis))}}`,
-      `detailed_description:\\n${{nextDetail}}`,
-      `overall_soundscape:\\n${{stripNegSubtitlesOutsideD(stripLegacyAudioRefs(sections.overall_soundscape))}}`,
-      `non_diegetic_music:\\n${{stripNegSubtitlesOutsideD(stripLegacyAudioRefs(sections.non_diegetic_music))}}`,
-    ].join("\\n\\n");
-    clip.spoken_dialogue = metrics.items.map((it) => canonicalizeDialogueSpokenTextJS(it.ln.spoken_text)).join(" ");
+    return cc.dialogueTrack;
   }}
 
   function attachTakeToClipDialogueTrackJS(clip, take, opts = {{}}) {{
-    if (!clip || !take || !take.gcs_object_path) return;
-    const dt = ensureClipDialogueTrackJS(clip);
+    if (!take || !take.gcs_object_path) return;
+    const isComposerTarget = opts.targetKind === "composer";
+    let dt = null;
+    let wasPrecision = false;
+    if (isComposerTarget) {{
+      kcState.customClip.precisionOverride = true;
+      kcState.customClip.voiceRefs = [];
+      dt = ensureComposerDialogueTrackJS();
+    }} else {{
+      if (!clip) return;
+      wasPrecision = resolveClipVoiceModeJS(clip) === "precision_override";
+      clip.voice_mode = "precision_override";
+      clip.voice_swap = null;
+      clip.voice_references = [];
+      clip.dialogue_mode = "dialogue_allowed";
+      dt = ensureClipDialogueTrackJS(clip);
+    }}
     if (!dt) return;
     if (dt.lines.length >= 16) {{
       showAlert("Maximum 16 dialogue lines per clip reached.", "warn");
@@ -11789,13 +12160,20 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       source_sample_rate: Number(take.sample_rate || 48000),
       preview_url: take.preview_url || buildVocMediaUrl(take.gcs_object_path),
     }});
+    if (isComposerTarget) {{
+      updatePrecisionOverrideTurboAdvisoryJS();
+      renderCustomClipComposer();
+      return;
+    }}
     invalidateDialogueTrackAssemblyJS(clip);
     kcState.attachingVoiceClipIndex = null;
     if (kcState.openLegacyTimbreClipIds) kcState.openLegacyTimbreClipIds.delete(Number(clip.clip_index));
+    if (kcState.openPrecisionOverrideClipIds) kcState.openPrecisionOverrideClipIds.add(Number(clip.clip_index));
     kcState.openDialogueClipIds.add(Number(clip.clip_index));
-    syncClipPromptToDialogueTrackJS(clip);
+    markClipNeedsRecompileJS(clip, wasPrecision ? "dialogue_timing_modified" : "voice_mode_changed");
     syncKcDraftDialogueMode();
     syncKcDraftAssetsAndMusic();
+    updatePrecisionOverrideTurboAdvisoryJS();
     renderKcDraft();
   }}
 
@@ -11905,18 +12283,30 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       verbatim: false,
       dialogueMode: "non_verbal_only",
       dialogueTouched: false,
+      precisionOverride: false,
+      dialogueTrack: null,
+      roomAcousticsPreset: "auto",
+      legacyTimbreOpen: false,
       compiling: false,
       ec16Notice: "",
     }},
     openDialogueClipIds: new Set(),
+    openPrecisionOverrideClipIds: new Set(),
     openLegacyTimbreClipIds: new Set(),
+    roomAcousticsPresets: [
+      {{ id: "auto", display_label: "Auto / Subtle Room", is_default: true }},
+      {{ id: "subtle_room", display_label: "Subtle Room (Default)", is_default: false }},
+      {{ id: "hallway", display_label: "Hallway / Large Indoor", is_default: false }},
+      {{ id: "outdoor", display_label: "Outdoor / Open Air", is_default: false }},
+      {{ id: "dry", display_label: "Dry (Direct Voice)", is_default: false }},
+    ],
     dialogueTakesCache: [],
     pickTakeTarget: null,
     pendingDialogueTake: null,
     inlineGenByClip: {{}},
     assembledPreviewByClip: {{}},
     batchQueueing: false,
-    profileId: "realism_30step",
+    profileId: "turbo_8step",
     clipCount: 6,
     multiScenario: true,
     level2Enabled: true,
@@ -11946,7 +12336,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     visualStyleChannelId: null,
     visualStyleTouched: false,
     pendingMismatchStyle: null,
-    baseSteps: 30,
+    baseSteps: 20,
     castProvenanceOverrides: {{}},
     refRetentionOverrides: {{}},
     targetKnightCount: 2,
@@ -12020,12 +12410,24 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
   function getCustomClipEffectiveDialogueMode() {{
     const cc = kcState.customClip || {{}};
-    if (Array.isArray(cc.voiceRefs) && cc.voiceRefs.length > 0) return "dialogue_allowed";
+    const vm = resolveClipVoiceModeJS({{
+      references: cc.visualRefs || [],
+      voice_references: cc.voiceRefs || [],
+      dialogue_track: cc.dialogueTrack || null,
+      precisionOverride: Boolean(cc.precisionOverride),
+    }});
+    if (vm === "voice_swap" || vm === "precision_override" || vm === "legacy_timbre") {{
+      return "dialogue_allowed";
+    }}
     return cc.dialogueMode || kcState.dialogueMode || "non_verbal_only";
   }}
 
   function effectiveKcDialogueMode(clip = null) {{
     if (clip && typeof clip === "object") {{
+      const vm = resolveClipVoiceModeJS(clip);
+      if (vm === "voice_swap" || vm === "precision_override" || vm === "legacy_timbre") {{
+        return "dialogue_allowed";
+      }}
       if (isDialogueTrackLockedJS(clip.dialogue_track)) {{
         return "dialogue_allowed";
       }}
@@ -12318,21 +12720,29 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
   function syncDraftPromptsForProfile(pid) {{
     if (!kcState.draft || !Array.isArray(kcState.draft.clips)) return;
-    const p = KC_PROFILES[pid] || KC_PROFILES.realism_30step;
+    const p = KC_PROFILES[pid] || KC_PROFILES.turbo_8step;
     if (kcState.draft.render_profile && typeof kcState.draft.render_profile === "object") {{
       kcState.draft.render_profile.profile_id = pid;
       kcState.draft.render_profile.workflow_mode = p.workflowMode || (p.loraOn ? "final_30step_realism" : "draft_turbo_8step");
       kcState.draft.render_profile.use_realism_lora = p.loraOn;
       kcState.draft.render_profile.realism_lora_strength = p.loraOn ? 0.75 : 0.0;
       kcState.draft.render_profile.realism_trigger_token = p.loraOn ? "r34l1sm" : "";
-      kcState.draft.render_profile.steps = Number(p.steps || 30);
+      kcState.draft.render_profile.steps = Number(p.steps || 20);
+      kcState.draft.render_profile.sampler = p.sampler || (pid === "turbo_8step" ? "euler" : "res_multistep");
+      kcState.draft.render_profile.scheduler = p.scheduler || (pid === "base_30step" || pid === "realism_30step" ? "beta" : "simple");
+      kcState.draft.render_profile.shift_video = Number(p.shift_video || (pid === "turbo_8step" ? 6.0 : 12.0));
+      kcState.draft.render_profile.shift_audio = Number(p.shift_audio || 3.0);
+      if (p.quantization) kcState.draft.render_profile.quantization = p.quantization;
+      else delete kcState.draft.render_profile.quantization;
       kcState.draft.render_profile.notebook_name = p.notebookName;
     }}
     for (const clip of kcState.draft.clips) {{
       if (!clip || typeof clip.prompt !== "string") continue;
-      const clipLocked = isDialogueTrackLockedJS(clip.dialogue_track);
+      const clipVMode = resolveClipVoiceModeJS(clip);
+      const clipLocked = isDialogueTrackLockedJS(clip.dialogue_track) || clipVMode === "precision_override";
+      const clipIsTalking = clipLocked || clipVMode === "voice_swap" || effectiveKcDialogueMode(clip) === "dialogue_allowed";
       const refPrefix = `[${{kcExpectedSummaryTaskTags(clip).join(" + ")}}]`;
-      if (!p.loraOn || clipLocked) {{
+      if (!p.loraOn || clipIsTalking) {{
         clip.prompt = clip.prompt.replace(/\\br34l1sm\\b[\\.,:]*[ \\t]*/gi, "").trim();
       }} else if (!/\\br34l1sm\\b/i.test(clip.prompt)) {{
         const sections = parseRef2vaSections(clip.prompt);
@@ -12431,8 +12841,244 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }};
   }}
 
+  function populateRoomAcousticsSelectOptionsJS(selEl, selectedVal) {{
+    if (!selEl) return;
+    const normVal = normalizeRoomAcousticsPresetJS(selectedVal);
+    const presets = (Array.isArray(kcState.roomAcousticsPresets) && kcState.roomAcousticsPresets.length)
+      ? kcState.roomAcousticsPresets
+      : [
+        {{ id: "auto", display_label: "Auto / Subtle Room" }},
+        {{ id: "subtle_room", display_label: "Subtle Room (Default)" }},
+        {{ id: "hallway", display_label: "Hallway / Large Indoor" }},
+        {{ id: "outdoor", display_label: "Outdoor / Open Air" }},
+        {{ id: "dry", display_label: "Dry (Direct Voice)" }},
+      ];
+    selEl.textContent = "";
+    presets.forEach((pr) => {{
+      const opt = document.createElement("option");
+      opt.value = pr.id;
+      opt.textContent = pr.display_label || pr.id;
+      if (pr.id === normVal) opt.selected = true;
+      selEl.appendChild(opt);
+    }});
+    selEl.value = normVal;
+  }}
+
+  function renderComposerPrecisionOverridePanelJS() {{
+    const panel = $("ccPrecisionOverridePanel");
+    if (!panel) return;
+    const cc = kcState.customClip;
+    if (!cc.precisionOverride) {{
+      panel.style.display = "none";
+      panel.textContent = "";
+      return;
+    }}
+    panel.style.display = "flex";
+    panel.textContent = "";
+    const dt = ensureComposerDialogueTrackJS();
+    const isChained = Boolean(cc.chainFromPrevious) && Boolean(kcState.draft && Array.isArray(kcState.draft.clips) && kcState.draft.clips.length > 0);
+    const pseudoClip = {{
+      clip_index: ((kcState.draft && Array.isArray(kcState.draft.clips)) ? kcState.draft.clips.length : 0) + 1,
+      num_frames: Number(cc.frames || 124),
+      chain_from_previous: isChained,
+      continuation: isChained ? kcResolveContinuation(Number(cc.frames || 124), true) : null,
+      references: cc.visualRefs || [],
+      dialogue_track: dt,
+    }};
+    const metrics = computeDialogueLinesMetricsJS(pseudoClip);
+    const spec = metrics.spec;
+
+    const headRow = document.createElement("div");
+    headRow.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;";
+    const hTitle = document.createElement("strong");
+    hTitle.style.cssText = "font-size:11.5px;color:#ede9fe;";
+    hTitle.textContent = "Precision Override · Pre-Recorded Voice Studio Lines (Pre-Compile)";
+    const hMeta = document.createElement("span");
+    hMeta.className = "meta-chip";
+    hMeta.textContent = `${{metrics.items.length}} line${{metrics.items.length === 1 ? "" : "s"}} · max ${{spec.max_spoken_end_sec.toFixed(2)}}s`;
+    headRow.appendChild(hTitle);
+    headRow.appendChild(hMeta);
+    panel.appendChild(headRow);
+
+    const addBar = document.createElement("div");
+    addBar.className = "kc-dt-add-bar";
+
+    const spkSel = document.createElement("select");
+    spkSel.setAttribute("aria-label", "Speaker for pre-compile Precision Override line");
+    const ccLayout = kcComputeVisualSlotLayout(cc.visualRefs || []);
+    const attachedPeople = ccLayout.entries.filter((e) => e.subjectSlot !== null && e.kind === "person");
+    attachedPeople.forEach((pe) => {{
+      const cPath = String(pe.ref.object_path || pe.ref.drive_rel_path || "").trim();
+      const opt = document.createElement("option");
+      opt.value = `character:${{cPath}}`;
+      opt.textContent = `<Subject ${{pe.subjectSlot}}> · ${{pe.ref.drive_name || pe.ref.name || pe.ref.label || cPath}}`;
+      spkSel.appendChild(opt);
+    }});
+    const narrOpt = document.createElement("option");
+    narrOpt.value = "off_screen_narrator";
+    narrOpt.textContent = "Off-screen Narrator";
+    spkSel.appendChild(narrOpt);
+
+    const voiceSel = document.createElement("select");
+    voiceSel.setAttribute("aria-label", "Voice filter for pre-compile Precision Override line");
+    const anyVOpt = document.createElement("option");
+    anyVOpt.value = "";
+    anyVOpt.textContent = "Any Voice (filter)";
+    voiceSel.appendChild(anyVOpt);
+    (kcState.voices || []).filter((v) => v && v.structured && v.voice_id).forEach((v) => {{
+      const opt = document.createElement("option");
+      opt.value = v.voice_id;
+      opt.textContent = `${{v.display_name || v.voice_id}}${{Number(v.duration_sec) > 0 ? ` (${{Number(v.duration_sec).toFixed(1)}}s)` : ""}}`;
+      voiceSel.appendChild(opt);
+    }});
+    const syncCompVoice = () => {{
+      const sv = String(spkSel.value || "");
+      if (sv.startsWith("character:")) {{
+        const cPath = sv.slice("character:".length);
+        const matchedRef = (cc.visualRefs || []).find((r) => String(r.object_path || r.drive_rel_path || "").trim() === cPath);
+        const prefVid = (matchedRef && matchedRef.voice_id) || (resolveDefaultVoiceForCharacterJS(cPath).voice && resolveDefaultVoiceForCharacterJS(cPath).voice.voice_id) || "";
+        if (prefVid) {{
+          voiceSel.value = prefVid;
+          return;
+        }}
+      }}
+      voiceSel.value = "";
+    }};
+    syncCompVoice();
+    spkSel.addEventListener("change", syncCompVoice);
+
+    const pickBtn = document.createElement("button");
+    pickBtn.type = "button";
+    pickBtn.className = "btn-xs btn-blue";
+    pickBtn.dataset.action = "composer-pick-existing-take";
+    pickBtn.textContent = "Pick Existing Take";
+    pickBtn.addEventListener("click", () => {{
+      const sv = String(spkSel.value || "off_screen_narrator");
+      const isNarr = sv === "off_screen_narrator";
+      openKcPickTakeModal(null, {{
+        targetKind: "composer",
+        speakerType: isNarr ? "off_screen_narrator" : "character",
+        characterRef: isNarr ? null : sv.slice("character:".length),
+        voiceId: voiceSel.value || null,
+      }});
+    }});
+    addBar.appendChild(spkSel);
+    addBar.appendChild(voiceSel);
+    addBar.appendChild(pickBtn);
+    panel.appendChild(addBar);
+
+    if (!metrics.items.length) {{
+      const hint = document.createElement("div");
+      hint.className = "voc-formula-hint";
+      hint.textContent = "Pick at least 1 pre-recorded Voice Studio take above to compile this clip in Precision Override (Hard Audio Lock) mode.";
+      panel.appendChild(hint);
+      return;
+    }}
+
+    const linesWrap = document.createElement("div");
+    linesWrap.className = "kc-dt-lines";
+    metrics.items.forEach((it, sortedPos) => {{
+      const ln = it.ln;
+      const row = document.createElement("div");
+      row.className = `kc-dt-line-row ${{it.missingCharacter ? "has-error" : ""}}`.trim();
+
+      const top = document.createElement("div");
+      top.className = "kc-dt-line-top";
+      const spkBadge = document.createElement("span");
+      spkBadge.className = "meta-chip";
+      spkBadge.style.borderColor = it.speakerColor;
+      spkBadge.style.color = it.speakerColor;
+      spkBadge.textContent = it.isNarr
+        ? `Off-screen Narrator (${{it.speakerTag}})`
+        : (it.personInfo ? `<Subject ${{it.personInfo.subjectSlot}}> (${{it.speakerTag}}) · ${{it.personInfo.name}}` : `${{String(it.charRef || "").split("/").pop()}} (${{it.speakerTag}})`);
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn-xs btn-danger";
+      delBtn.textContent = "×";
+      delBtn.title = "Remove pre-compile line";
+      delBtn.addEventListener("click", () => {{
+        dt.lines.splice(it.origIdx, 1);
+        dt.lines.forEach((l, k) => {{ l.line_id = `line_${{String(k + 1).padStart(2, "0")}}`; }});
+        renderCustomClipComposer();
+      }});
+      top.appendChild(spkBadge);
+      top.appendChild(delBtn);
+      row.appendChild(top);
+
+      const txtInp = document.createElement("input");
+      txtInp.type = "text";
+      txtInp.className = "kc-dt-text-input";
+      txtInp.value = ln.spoken_text || "";
+      txtInp.addEventListener("change", () => {{
+        ln.spoken_text = txtInp.value.trim() || "Spoken line.";
+      }});
+      row.appendChild(txtInp);
+
+      const ctrls = document.createElement("div");
+      ctrls.className = "kc-dt-line-controls";
+      const startLbl = document.createElement("label");
+      startLbl.textContent = "Start(s) ";
+      const startInp = document.createElement("input");
+      startInp.type = "number";
+      startInp.step = "0.05";
+      startInp.min = "0";
+      startInp.value = Number(ln.start_offset_sec || 0).toFixed(2);
+      startInp.addEventListener("change", () => {{
+        const v = Math.max(0, Number(startInp.value || 0));
+        ln.start_offset_sec = Number.isFinite(v) ? Number(v.toFixed(3)) : 0;
+        ln.end_offset_sec = Number((ln.start_offset_sec + Number(ln.duration_sec || 0)).toFixed(4));
+        renderCustomClipComposer();
+      }});
+      startLbl.appendChild(startInp);
+      const spanInfo = document.createElement("span");
+      spanInfo.textContent = `→ ${{it.endSec.toFixed(2)}}s (${{it.durSec.toFixed(2)}}s)`;
+      ctrls.appendChild(startLbl);
+      ctrls.appendChild(spanInfo);
+      row.appendChild(ctrls);
+      linesWrap.appendChild(row);
+    }});
+    panel.appendChild(linesWrap);
+
+    const tlMeta = document.createElement("div");
+    tlMeta.className = `kc-dt-timeline-meta ${{metrics.fits ? "fits" : "overflow"}}`;
+    const tlMsg = document.createElement("span");
+    tlMsg.textContent = metrics.fits
+      ? `Fits ${{spec.target_frame_count}}f (${{spec.clip_duration_sec.toFixed(2)}}s) · Ends ${{metrics.totalSpokenEndSec.toFixed(2)}}s`
+      : `OVERFLOW +${{metrics.excessSec.toFixed(2)}}s · Ends ${{metrics.totalSpokenEndSec.toFixed(2)}}s > max ${{spec.max_spoken_end_sec.toFixed(2)}}s`;
+    tlMeta.appendChild(tlMsg);
+    if (!metrics.fits && metrics.recommendedTier) {{
+      const rszBtn = document.createElement("button");
+      rszBtn.type = "button";
+      rszBtn.className = "btn-xs btn-amber";
+      rszBtn.textContent = `Resize Clip to Fit (${{metrics.recommendedTier.preset_label}})`;
+      rszBtn.addEventListener("click", () => {{
+        cc.frames = Number(metrics.recommendedTier.canonical_num_frames || metrics.recommendedTier.target_frame_count || 243);
+        renderCustomClipComposer();
+      }});
+      tlMeta.appendChild(rszBtn);
+    }}
+    panel.appendChild(tlMeta);
+  }}
+
   function renderCustomClipComposer() {{
     const cc = kcState.customClip;
+    const effVoiceMode = resolveClipVoiceModeJS({{
+      references: cc.visualRefs || [],
+      voice_references: cc.voiceRefs || [],
+      dialogue_track: cc.dialogueTrack || null,
+      precisionOverride: Boolean(cc.precisionOverride),
+    }});
+    const isStudioVoiceMode = effVoiceMode === "voice_swap" || effVoiceMode === "precision_override";
+    if (isStudioVoiceMode) {{
+      cc.voiceRefs = [];
+      cc.legacyTimbreOpen = false;
+      if (cc.pickerTab === "voices") cc.pickerTab = "people";
+    }} else if (!cc.legacyTimbreOpen && !(cc.voiceRefs || []).length && cc.pickerTab === "voices") {{
+      cc.pickerTab = "people";
+    }}
+    const showLegacyVoiceUi = !isStudioVoiceMode && (Boolean(cc.legacyTimbreOpen) || (cc.voiceRefs || []).length > 0);
+    const vsAnalysis = analyzeClipVoiceSwapJS(cc.visualRefs || [], effVoiceMode);
+
     const counts = getCustomClipCounts();
     const vPill = $("ccVisualCapPill");
     const aPill = $("ccVoiceCapPill");
@@ -12442,6 +13088,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       vPill.className = `cc-cap-pill ${{counts.visualCount > 9 ? "over-cap" : (counts.visualCount === 9 ? "at-cap" : "")}}`.trim();
     }}
     if (aPill) {{
+      aPill.style.display = showLegacyVoiceUi ? "inline-flex" : "none";
       aPill.textContent = `Voices: ${{counts.voiceCount}} / 3 · ${{counts.voiceDurationSec.toFixed(1)}}s / 15.0s`;
       aPill.className = `cc-cap-pill ${{(counts.voiceCount > 3 || counts.voiceDurationSec > 15.25) ? "over-cap" : (counts.voiceFull ? "at-cap" : "")}}`.trim();
     }}
@@ -12495,7 +13142,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       if (!cc.visualRefs.length && !cc.voiceRefs.length) {{
         const hint = document.createElement("span");
         hint.style.cssText = "font-size:11px;color:var(--text-muted);";
-        hint.textContent = "Click GCS references below to assign <Picture 1..K> (Reference / Start / Middle / End, 1–9 visuals) and optional <Voice 1..3> for this clip.";
+        hint.textContent = "Click GCS references below to assign <Picture 1..K> (1–9 visuals) and bind Voice: directly on each attached character chip.";
         strip.appendChild(hint);
       }} else {{
         ccLayout.entries.forEach((entry, idx) => {{
@@ -12630,7 +13277,14 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           );
           pill.appendChild(ccRetSel);
           if (kind === "person" && (vr.object_path || vr.drive_rel_path)) {{
-            pill.appendChild(createInlineCharVoiceBadgeJS(vr));
+            pill.appendChild(createInlineCharVoiceBadgeJS(vr, {{
+              currentVoiceId: Object.prototype.hasOwnProperty.call(vr, "voice_id") ? (vr.voice_id || "") : undefined,
+              onSelect: (nextVid) => {{
+                vr.voice_id = nextVid || null;
+                vr.speaking = Boolean(nextVid);
+                renderCustomClipComposer();
+              }},
+            }}));
           }}
           const rm = document.createElement("button");
           rm.type = "button";
@@ -12652,13 +13306,12 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           st.textContent = `<Voice ${{idx + 1}}>`;
           pill.appendChild(st);
           const durStr = ar.duration_sec ? ` (${{Number(ar.duration_sec).toFixed(1)}}s)` : "";
-          const autoCue = ar.auto_bound_character_ref ? " · auto-linked" : "";
-          pill.appendChild(document.createTextNode(` ${{ar.display_name || ar.voice_label || ar.name || ""}}${{durStr}}${{autoCue}}`));
+          pill.appendChild(document.createTextNode(` ${{ar.display_name || ar.voice_label || ar.name || ""}}${{durStr}}`));
           const rm = document.createElement("button");
           rm.type = "button";
           rm.className = "ref-pill-rm";
           rm.textContent = "×";
-          rm.title = "Remove voice reference";
+          rm.title = "Remove legacy voice reference";
           rm.addEventListener("click", () => {{
             cc.voiceRefs = cc.voiceRefs.filter((_, j) => j !== idx);
             renderCustomClipComposer();
@@ -12666,21 +13319,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           pill.appendChild(rm);
           strip.appendChild(pill);
         }});
-      }}
-      let ccEc16 = $("ccLegacyVoiceCapNotice");
-      if (cc.ec16Notice && strip.parentNode) {{
-        if (!ccEc16) {{
-          ccEc16 = document.createElement("div");
-          ccEc16.id = "ccLegacyVoiceCapNotice";
-          ccEc16.className = "kc-ec16-notice";
-          ccEc16.setAttribute("role", "status");
-          strip.parentNode.insertBefore(ccEc16, strip.nextSibling);
-        }}
-        ccEc16.style.display = "block";
-        ccEc16.textContent = cc.ec16Notice;
-      }} else if (ccEc16) {{
-        ccEc16.style.display = "none";
-        ccEc16.textContent = "";
       }}
       let ccAdv = $("ccRetentionAdvisoryStrip");
       const ccAdvisories = collectPhysicsAdvisoriesJS(cc.visualRefs, effStyle);
@@ -12694,6 +13332,70 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         renderAdvisoryStripContentJS(ccAdv, ccAdvisories);
       }} else if (ccAdv) {{
         renderAdvisoryStripContentJS(ccAdv, []);
+      }}
+    }}
+
+    // EC-05 Multi-Speaker Voice Swap Conflict Warning
+    const warnEl = $("ccMultiSpeakerVoiceSwapWarn");
+    const warnTxt = $("ccMultiSpeakerVoiceSwapText");
+    if (warnEl) {{
+      warnEl.classList.toggle("show", Boolean(vsAnalysis.conflict));
+      if (vsAnalysis.conflict && warnTxt) {{
+        const voiceNames = vsAnalysis.distinctVoiceIds.map((vid) => {{
+          const found = (kcState.voices || []).find((v) => v && v.voice_id === vid);
+          return (found && (found.display_name || found.voice_id)) || vid;
+        }});
+        warnTxt.innerHTML = "";
+        const stEl = document.createElement("strong");
+        stEl.textContent = "Multi-Speaker Voice Swap Conflict (EC-05): ";
+        warnTxt.appendChild(stEl);
+        warnTxt.appendChild(document.createTextNode(
+          `Assigned ${{vsAnalysis.distinctVoiceIds.length}} distinct speaking voices (${{voiceNames.join(", ")}}). Voice Swap handles 1 speaking voice per clip — split into separate clips (1 shot = 1 beat), set non-speaking character's Voice: to None / Native, or switch to Precision Override.`
+        ));
+      }}
+    }}
+
+    // Composer Voice-Mode, Room Acoustics & Precision Override Bar
+    const modeBadge = $("ccVoiceModeBadge");
+    if (modeBadge) {{
+      if (effVoiceMode === "voice_swap") {{
+        modeBadge.className = "kc-voice-mode-badge voice-swap";
+        modeBadge.textContent = "Voice Swap · Auto Timing";
+      }} else if (effVoiceMode === "precision_override") {{
+        modeBadge.className = "kc-voice-mode-badge precision";
+        modeBadge.textContent = "Precision Override · Hard Audio Lock";
+      }} else if (effVoiceMode === "legacy_timbre") {{
+        modeBadge.className = "kc-voice-mode-badge legacy";
+        modeBadge.textContent = "Legacy Timbre (<Audio>)";
+      }} else {{
+        modeBadge.className = "kc-voice-mode-badge";
+        modeBadge.textContent = "Native Audio";
+      }}
+    }}
+    const acWrap = $("ccRoomAcousticsWrap");
+    const acSel = $("ccRoomAcousticsSelect");
+    if (acWrap) {{
+      acWrap.style.display = isStudioVoiceMode ? "inline-flex" : "none";
+    }}
+    if (acSel && isStudioVoiceMode) {{
+      populateRoomAcousticsSelectOptionsJS(acSel, cc.roomAcousticsPreset || "auto");
+    }}
+    const precCheck = $("ccPrecisionOverrideCheck");
+    const precWrap = $("ccPrecisionOverrideWrap");
+    if (precCheck) precCheck.checked = Boolean(cc.precisionOverride);
+    if (precWrap) precWrap.classList.toggle("active", Boolean(cc.precisionOverride));
+    renderComposerPrecisionOverridePanelJS();
+
+    const legDisc = $("ccLegacyTimbreDisclosure");
+    if (legDisc) {{
+      if (isStudioVoiceMode) {{
+        legDisc.style.display = "none";
+        legDisc.open = false;
+      }} else {{
+        legDisc.style.display = "block";
+        if (legDisc.open !== Boolean(cc.legacyTimbreOpen)) {{
+          legDisc.open = Boolean(cc.legacyTimbreOpen);
+        }}
       }}
     }}
 
@@ -12721,9 +13423,13 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }}
     }}
 
-    // Render picker tabs & chips
+    // Render picker tabs & chips (Legacy Voices tab hidden unless Legacy Timbre expanded)
     document.querySelectorAll("#ccRefPickerTabs button[data-cctab]").forEach((btn) => {{
-      const active = (btn.dataset.cctab || "people") === cc.pickerTab;
+      const tabKey = btn.dataset.cctab || "people";
+      if (tabKey === "voices") {{
+        btn.style.display = showLegacyVoiceUi ? "inline-flex" : "none";
+      }}
+      const active = tabKey === cc.pickerTab;
       btn.className = active ? "btn-xs btn-blue" : "btn-xs btn-ghost";
     }});
 
@@ -12763,7 +13469,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           const isVoiceOver15s = isVoice && (Boolean(it.exceeds_legacy_h3_voice_ref_cap) || itemDur > 15.0);
           if (disabled && voiceWouldExceedDur) {{
             chip.title = isVoiceOver15s
-              ? `${{it.display_name || it.name}} (${{itemDur.toFixed(1)}}s) exceeds legacy 15.0s <Audio> cap — attach via Clip Dialogue Track (Voice Studio) for Audio-Guided Dialogue Lock of any length.`
+              ? `${{it.display_name || it.name}} (${{itemDur.toFixed(1)}}s) exceeds legacy 15.0s <Audio> cap — use Voice Swap on character chips or Precision Override.`
               : `Adding this voice (${{itemDur.toFixed(1)}}s) exceeds the 15.0s total legacy <Audio> voice budget.`;
           }} else if (disabled) {{
             chip.title = isVoice ? "Voice or combined 12-reference cap reached." : "Visual (9) or combined (12) reference cap reached.";
@@ -12776,12 +13482,11 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           }}
           const lblSpan = document.createElement("span");
           const durSuffix = isVoice && itemDur > 0 ? ` · ${{itemDur.toFixed(1)}}s` : "";
-          const ec16Suffix = isVoiceOver15s ? " · >15s (Use Dialogue Track)" : "";
           const loraSuffix = isVoice && it.has_lora ? " · LoRA" : "";
           const chipLabel = isVoice
             ? (it.structured ? (it.display_name || it.voice_label || it.name || it.id) : (it.display_name || it.name || it.id))
             : (it.name || it.label || it.id);
-          lblSpan.textContent = `${{already ? "✓ " : "+ "}}${{chipLabel}}${{durSuffix}}${{ec16Suffix}}${{loraSuffix}}`;
+          lblSpan.textContent = `${{already ? "✓ " : "+ "}}${{chipLabel}}${{durSuffix}}${{loraSuffix}}`;
           chip.appendChild(lblSpan);
           chip.addEventListener("click", () => {{
             if (isVoice) {{
@@ -12813,6 +13518,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
               if (already) {{
                 cc.visualRefs = cc.visualRefs.filter((x) => x.id !== it.id);
               }} else {{
+                const isPerson = (it._ccKind || "person") === "person";
+                const linkedVoice = (isPerson && it.object_path)
+                  ? resolveDefaultVoiceForCharacterJS(it.object_path).voice
+                  : null;
                 cc.visualRefs = cc.visualRefs.concat([{{
                   id: it.id,
                   name: it.name,
@@ -12828,6 +13537,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
                   frame_role: "reference",
                   keyframe_time_sec: null,
                   _middleTimeTouched: false,
+                  voice_id: (isPerson && linkedVoice && linkedVoice.voice_id) ? linkedVoice.voice_id : null,
+                  speaking: Boolean(isPerson && linkedVoice && linkedVoice.voice_id),
                   object_path: it.object_path || "",
                   gcs_uri: it.gcs_uri || "",
                   generation: it.generation || "",
@@ -12836,41 +13547,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
                   drive_rel_path: it.object_path || it.drive_rel_path || "",
                   size_bytes: it.size_bytes || 0,
                 }}]);
-                // FS-041 §5.2 + FS-043 EC-16: Auto-bind linked default_character_ref voice (never silently drop >15s voices)
-                if ((it._ccKind || "person") === "person" && it.object_path) {{
-                  const linkedVoice = resolveDefaultVoiceForCharacterJS(it.object_path).voice;
-                  if (linkedVoice && !cc.voiceRefs.some((vr) => vr.id === linkedVoice.id)) {{
-                    const lvDur = Math.max(0, Number(linkedVoice.duration_sec || 0));
-                    const curVoiceDur = cc.voiceRefs.reduce((acc, x) => acc + Math.max(0, Number(x.duration_sec || 0)), 0);
-                    const nextDur = curVoiceDur + lvDur;
-                    const nextTotal = cc.visualRefs.length + cc.voiceRefs.length + 1;
-                    if (Boolean(linkedVoice.exceeds_legacy_h3_voice_ref_cap) || lvDur > 15.0) {{
-                      cc.ec16Notice = `Linked voice "${{linkedVoice.display_name || linkedVoice.name}}" (${{lvDur.toFixed(1)}}s) exceeds the legacy 15.0s <Audio> cap — not auto-attached to legacy <Audio>; attach via Clip Dialogue Track (Voice Studio) for Audio-Guided Dialogue Lock of any length.`;
-                    }} else if (cc.voiceRefs.length < 3 && nextTotal <= 12 && nextDur <= 15.25) {{
-                      cc.voiceRefs = cc.voiceRefs.concat([{{
-                        id: linkedVoice.id,
-                        name: linkedVoice.name,
-                        voice_id: linkedVoice.voice_id || null,
-                        display_name: linkedVoice.display_name || null,
-                        structured: Boolean(linkedVoice.structured),
-                        ref_text: linkedVoice.ref_text || "",
-                        has_lora: Boolean(linkedVoice.has_lora),
-                        default_character_ref: linkedVoice.default_character_ref || null,
-                        auto_bound_character_ref: it.object_path,
-                        object_path: linkedVoice.object_path || "",
-                        gcs_uri: linkedVoice.gcs_uri || "",
-                        generation: linkedVoice.generation || "",
-                        drive_file_id: linkedVoice.id,
-                        drive_name: linkedVoice.name,
-                        drive_rel_path: linkedVoice.object_path || linkedVoice.drive_rel_path || "",
-                        voice_label: linkedVoice.display_name || linkedVoice.voice_label || String(linkedVoice.name || "voice").replace(/\\.[^.]+$/, "").replace(/[_-]+/g, " "),
-                        duration_sec: linkedVoice.duration_sec || null,
-                        language: linkedVoice.language || "English",
-                        target_role: "subject",
-                      }}]);
-                    }}
-                  }}
-                }}
               }}
               syncVisualStyleAndAutoProfileUI({{ skipComposerRender: true }});
             }}
@@ -12885,11 +13561,20 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const ccDialLbl = $("ccDialogueLabel");
     const ccDialTxt = $("ccDialogueLabelText");
     if (ccDialCb && ccDialLbl && ccDialTxt) {{
-      const hasCcVoice = (cc.voiceRefs || []).length > 0;
-      if (hasCcVoice) {{
+      if (effVoiceMode === "voice_swap") {{
         ccDialCb.checked = true;
         ccDialCb.disabled = true;
-        ccDialTxt.textContent = "Dialogue ON (Auto via Voice)";
+        ccDialTxt.textContent = "Dialogue ON (Voice Swap)";
+        ccDialLbl.classList.add("on-violet", "locked");
+      }} else if (effVoiceMode === "precision_override") {{
+        ccDialCb.checked = true;
+        ccDialCb.disabled = true;
+        ccDialTxt.textContent = "Dialogue ON (Precision Override)";
+        ccDialLbl.classList.add("on-violet", "locked");
+      }} else if (effVoiceMode === "legacy_timbre") {{
+        ccDialCb.checked = true;
+        ccDialCb.disabled = true;
+        ccDialTxt.textContent = "Dialogue ON (Voice)";
         ccDialLbl.classList.add("on-violet", "locked");
       }} else {{
         const isOn = (cc.dialogueMode || kcState.dialogueMode || "non_verbal_only") === "dialogue_allowed";
@@ -12903,13 +13588,15 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
     const sitText = ($("ccSituationInput") ? $("ccSituationInput").value : "").trim();
     const curDraftLen = (kcState.draft && Array.isArray(kcState.draft.clips)) ? kcState.draft.clips.length : 0;
+    const precLinesCount = (cc.dialogueTrack && Array.isArray(cc.dialogueTrack.lines)) ? cc.dialogueTrack.lines.length : 0;
     const addBtn = $("ccCompileAddBtn");
     if (addBtn) {{
-      addBtn.disabled = cc.compiling || counts.visualCount < 1 || !sitText;
+      addBtn.disabled = cc.compiling || counts.visualCount < 1 || !sitText || Boolean(vsAnalysis.conflict) || (Boolean(cc.precisionOverride) && precLinesCount < 1);
       addBtn.textContent = cc.compiling
         ? "Compiling Clip..."
         : (cc.verbatim ? `Add Verbatim Clip #${{curDraftLen + 1}}` : `Compile & Add Clip #${{curDraftLen + 1}}`);
     }}
+    updatePrecisionOverrideTurboAdvisoryJS();
     renderStyleMismatchBannerJS();
   }}
 
@@ -13079,6 +13766,24 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       showAlert("Describe the clip situation in plain English before compiling.", "error");
       return;
     }}
+    const effVoiceMode = resolveClipVoiceModeJS({{
+      references: cc.visualRefs || [],
+      voice_references: cc.voiceRefs || [],
+      dialogue_track: cc.dialogueTrack || null,
+      precisionOverride: Boolean(cc.precisionOverride),
+    }});
+    const vsAnalysis = analyzeClipVoiceSwapJS(cc.visualRefs || [], effVoiceMode);
+    if (vsAnalysis.conflict) {{
+      showAlert("Voice Swap handles 1 speaking voice per clip. Split into separate clips (1 shot = 1 beat), unlink one speaker, or switch to Precision Override.", "error");
+      return;
+    }}
+    if (effVoiceMode === "precision_override") {{
+      const pLines = (cc.dialogueTrack && Array.isArray(cc.dialogueTrack.lines)) ? cc.dialogueTrack.lines : [];
+      if (!pLines.length) {{
+        showAlert("Attach at least 1 pre-recorded Voice Studio take before compiling in Precision Override mode.", "error");
+        return;
+      }}
+    }}
     const existingClips = (kcState.draft && Array.isArray(kcState.draft.clips)) ? kcState.draft.clips : [];
     const nextIdx = existingClips.length + 1;
     const tel = $("ccTelemetryLine");
@@ -13090,7 +13795,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }}
     try {{
       const effStylePayload = getEpisodeVisualStyleInputJS();
-      const curProf = KC_PROFILES[kcState.profileId] || KC_PROFILES.realism_30step;
+      const curProf = KC_PROFILES[kcState.profileId] || KC_PROFILES.turbo_8step;
       const clipDialogueMode = getCustomClipEffectiveDialogueMode();
       const isChainedNext = Boolean(cc.chainFromPrevious) && existingClips.length > 0;
       const cleanVisualPayload = (cc.visualRefs || []).map((r) => {{
@@ -13101,12 +13806,23 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         delete c._middleTimeTouched;
         return c;
       }});
+      const voiceSwapPayload = effVoiceMode === "voice_swap" && vsAnalysis.primaryBinding
+        ? buildVoiceSwapPayloadFromBindingJS(vsAnalysis.primaryBinding)
+        : null;
+      const dialogueTrackPayload = effVoiceMode === "precision_override" ? ensureComposerDialogueTrackJS() : null;
+      const voiceRefsPayload = effVoiceMode === "legacy_timbre" ? (cc.voiceRefs || []) : [];
+      const roomAcousticsPreset = normalizeRoomAcousticsPresetJS(cc.roomAcousticsPreset || "auto");
       const res = await apiFetch(chApi("/clips/compile"), {{
         method: "POST",
         headers: {{ "Content-Type": "application/json" }},
         body: JSON.stringify({{
           visual_references: cleanVisualPayload,
-          voice_references: cc.voiceRefs,
+          voice_references: voiceRefsPayload,
+          voice_mode: effVoiceMode,
+          voice_swap: voiceSwapPayload,
+          dialogue_track: dialogueTrackPayload,
+          room_acoustics_preset: roomAcousticsPreset,
+          ref_image_max_edge_px: 1536,
           situation: sitText,
           verbatim: Boolean(cc.verbatim),
           num_frames: Number(cc.frames || 124),
@@ -13116,7 +13832,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           aspect_ratio: normalizeAspectRatioJS(kcState.aspectRatio),
           visual_style: effStylePayload,
           render_profile: kcState.profileId,
-          steps: curProf.isBaseZeroLora ? kcState.baseSteps : undefined,
+          steps: curProf.isBaseZeroLora ? normalizeBaseStepsJS(kcState.baseSteps) : undefined,
           dialogue_mode: clipDialogueMode,
           music_mode: kcState.musicMode,
           clip_index: nextIdx,
@@ -13125,8 +13841,12 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }});
       const compiledClip = res && res.clip;
       if (!compiledClip) throw new Error("Server returned no compiled clip.");
+      compiledClip._verbatim = Boolean(res.verbatim || cc.verbatim);
       if (!compiledClip.dialogue_mode) {{
         compiledClip.dialogue_mode = clipDialogueMode;
+      }}
+      if (!compiledClip.voice_mode) {{
+        compiledClip.voice_mode = effVoiceMode;
       }}
       const ar = normalizeAspectRatioJS(kcState.aspectRatio);
       const arp = KC_ASPECT_PRESETS[ar];
@@ -13135,9 +13855,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         kcState.profileId = normalizeKcProfileId(serverRp.profile_id);
         if (serverRp.steps === 20 || serverRp.steps === 30) kcState.baseSteps = Number(serverRp.steps);
       }}
-      const p = KC_PROFILES[kcState.profileId] || KC_PROFILES.realism_30step;
+      const p = KC_PROFILES[kcState.profileId] || KC_PROFILES.turbo_8step;
       const resolvedVs = (res && res.visual_style && typeof res.visual_style === "object") ? res.visual_style : getActiveEpisodeVisualStyleJS();
       const resolvedRefSize = (res && res.ref_image_size) || (resolvedVs && resolvedVs.is_stylized ? "max" : "match");
+      const resolvedMaxEdge = Number((res && res.ref_image_max_edge_px) || 1536);
       if (!kcState.draft || !Array.isArray(kcState.draft.clips)) {{
         const ts = new Date().toISOString().replace(/[-:TZ.]/g, "").slice(0, 14);
         const mObj = (kcState.music || []).find((m) => m.id === kcState.selectedMusicId) || null;
@@ -13149,6 +13870,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           music_mode: kcState.musicMode,
           visual_style: resolvedVs,
           ref_image_size: resolvedRefSize,
+          ref_image_max_edge_px: resolvedMaxEdge,
           watermark_enabled: Boolean(kcState.watermarkEnabled),
           post_processing: {{ watermark: {{ enabled: Boolean(kcState.watermarkEnabled), duration_sec: 3.0 }} }},
           render_profile: serverRp || {{
@@ -13157,9 +13879,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             use_realism_lora: p.loraOn,
             realism_lora_strength: p.loraOn ? 0.75 : 0.0,
             realism_trigger_token: p.loraOn ? "r34l1sm" : "",
-            steps: Number(p.steps || 30),
-            shift_video: 12.0,
-            shift_audio: 3.0,
+            steps: Number(p.steps || 20),
+            shift_video: Number(p.shift_video || 6.0),
+            shift_audio: Number(p.shift_audio || 3.0),
             notebook_name: p.notebookName,
           }},
           video_spec: {{
@@ -13195,15 +13917,24 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         kcState.draft.visual_style = resolvedVs;
         if (serverRp) kcState.draft.render_profile = serverRp;
         if (resolvedRefSize === "max") kcState.draft.ref_image_size = "max";
+        kcState.draft.ref_image_max_edge_px = resolvedMaxEdge;
       }}
       kcState.draft.clips.push(compiledClip);
+      if (resolveClipVoiceModeJS(compiledClip) === "precision_override") {{
+        kcState.openPrecisionOverrideClipIds.add(Number(compiledClip.clip_index || kcState.draft.clips.length));
+        kcState.openDialogueClipIds.add(Number(compiledClip.clip_index || kcState.draft.clips.length));
+      }}
       reindexKcDraftClips();
       syncKcDraftAssetsAndMusic();
       syncKcDraftDialogueMode();
       syncKcDraftMetadata();
-      // Reset single-clip composer cleanly — ZERO cross-clip carry-over (including Chain toggle reset OFF)!
+      // Reset single-clip composer cleanly — ZERO cross-clip carry-over!
       cc.visualRefs = [];
       cc.voiceRefs = [];
+      cc.precisionOverride = false;
+      cc.dialogueTrack = null;
+      cc.roomAcousticsPreset = "auto";
+      cc.legacyTimbreOpen = false;
       cc.ec16Notice = "";
       cc.chainFromPrevious = false;
       cc.dialogueMode = kcState.dialogueMode || "non_verbal_only";
@@ -13243,13 +13974,11 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const curPid = normalizeKcProfileId(kcState.profileId);
     let nextPid = curPid;
     if (eff.is_stylized) {{
-      if (opts.forceBase || curPid === "realism_30step" || curPid === "base_20step" || curPid === "base_30step") {{
-        nextPid = normalizeBaseStepsJS(kcState.baseSteps) === 20 ? "base_20step" : "base_30step";
+      if (opts.forceBase || curPid === "realism_30step") {{
+        nextPid = normalizeBaseStepsJS(kcState.baseSteps) === 30 ? "base_30step" : "base_20step";
       }}
-    }} else {{
-      if (curPid === "base_20step" || curPid === "base_30step") {{
-        nextPid = "realism_30step";
-      }}
+    }} else if (opts.forceBase) {{
+      nextPid = normalizeBaseStepsJS(kcState.baseSteps) === 30 ? "base_30step" : "base_20step";
     }}
     kcState.profileId = nextPid;
     renderChannelIdentityAndSettings();
@@ -13268,24 +13997,26 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   function applyKcProfileUI(profileId) {{
     const pid = normalizeKcProfileId(profileId);
     kcState.profileId = pid;
-    const p = KC_PROFILES[pid];
+    const p = KC_PROFILES[pid] || KC_PROFILES.turbo_8step;
     const effStyle = getActiveEpisodeVisualStyleJS();
     const isBase = Boolean(p.isBaseZeroLora);
     const isTurbo = pid === "turbo_8step";
 
     document.querySelectorAll("#kcProfileGrid .profile-card").forEach((c) => {{
       const cardProf = c.dataset.profile;
-      const isActiveCard = cardProf === pid || (isBase && cardProf === "realism_30step");
+      const isActiveCard = (cardProf === "turbo_8step" && isTurbo)
+        || (cardProf === "base_20step" && !isTurbo)
+        || cardProf === pid;
       c.classList.toggle("active", isActiveCard);
-      if (cardProf === "realism_30step") {{
+      if (cardProf === "base_20step") {{
         const titleEl = c.querySelector(".profile-card-title");
         const etaEl = c.querySelector(".profile-card-eta");
-        if (isBase) {{
-          if (titleEl) titleEl.textContent = `${{p.steps}}-Step Base Model (Zero LoRA)`;
-          if (etaEl) etaEl.textContent = p.steps === 20 ? "~6-8m/clip" : "~10-12m/clip";
+        if (pid === "base_30step") {{
+          if (titleEl) titleEl.textContent = "30-Step Base Model (Zero LoRA)";
+          if (etaEl) etaEl.textContent = "~8-9m/clip";
         }} else {{
-          if (titleEl) titleEl.textContent = "30-Step Realism LoRA";
-          if (etaEl) etaEl.textContent = "~10-12m/clip";
+          if (titleEl) titleEl.textContent = "20-Step Base (Max Detail)";
+          if (etaEl) etaEl.textContent = "~5.5-6m/clip";
         }}
       }}
     }});
@@ -13297,9 +14028,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         : `Base Model · Zero Realism LoRA · ${{effStyle.label}} (${{p.steps}} steps)`;
     }}
     if ($("kcBaseStepsGroup")) {{
-      $("kcBaseStepsGroup").classList.toggle("show", effStyle.is_stylized && isBase);
+      $("kcBaseStepsGroup").classList.toggle("show", isBase);
       $("kcBaseStepsGroup").querySelectorAll("button[data-bsteps]").forEach((btn) => {{
-        const bVal = Number(btn.dataset.bsteps || 30);
+        const bVal = Number(btn.dataset.bsteps || 20);
         btn.classList.toggle("active-blue", bVal === normalizeBaseStepsJS(kcState.baseSteps));
       }});
     }}
@@ -13309,6 +14040,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     if ($("kcSwitchToBaseFromTurboBtn")) {{
       $("kcSwitchToBaseFromTurboBtn").textContent = `Switch to Base ${{normalizeBaseStepsJS(kcState.baseSteps)}}-Step`;
     }}
+    updatePrecisionOverrideTurboAdvisoryJS();
     if ($("kcStyleStaleBanner")) {{
       const staleCount = (kcState.draft && Array.isArray(kcState.draft.clips))
         ? kcState.draft.clips.filter((c) => c && c.style_signature && c.style_signature !== effStyle.signature).length
@@ -13387,9 +14119,20 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   }}
 
   function updateKcApproveBar() {{
-    const p = KC_PROFILES[kcState.profileId] || KC_PROFILES.realism_30step;
+    const p = KC_PROFILES[kcState.profileId] || KC_PROFILES.turbo_8step;
     const hasClips = Boolean(kcState.draft && Array.isArray(kcState.draft.clips) && kcState.draft.clips.length >= 1);
-    const actionDisabled = !hasClips || kcState.compiling || kcState.colabLaunching || Boolean(kcState.batchQueueing);
+    const block = hasClips ? getDraftBlockingIssuesJS() : {{ blocked: false, message: "" }};
+    const banner = $("kcApproveBlockBanner");
+    if (banner) {{
+      if (block.blocked) {{
+        banner.style.display = "block";
+        banner.textContent = block.message;
+      }} else {{
+        banner.style.display = "none";
+        banner.textContent = "";
+      }}
+    }}
+    const actionDisabled = !hasClips || kcState.compiling || kcState.colabLaunching || Boolean(kcState.batchQueueing) || Boolean(block.blocked);
     const autorunActive = Boolean(kcState.colabStatus && kcState.colabStatus.active);
     if ($("kcPublishBtn")) $("kcPublishBtn").disabled = actionDisabled;
     if ($("kcPublishQueueBtn")) {{
@@ -14663,11 +15406,19 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const fromDraft = Boolean(opts.fromDraft);
     const epId = opts.episodeId || (fromDraft && kcState.draft ? kcState.draft.episode_id : "");
     const btnEl = opts.buttonEl || null;
-    const p = KC_PROFILES[kcState.profileId] || KC_PROFILES.realism_30step;
+    const p = KC_PROFILES[kcState.profileId] || KC_PROFILES.turbo_8step;
 
     if (fromDraft && !kcState.draft) {{
       showAlert("Compile a draft episode before launching Google Colab.", "error", {{ persistent: true }});
       return;
+    }}
+    if (fromDraft) {{
+      const block = getDraftBlockingIssuesJS();
+      if (block.blocked) {{
+        showAlert(block.message, "error", {{ persistent: true }});
+        updateKcApproveBar();
+        return;
+      }}
     }}
     if (!fromDraft && !epId) {{
       showAlert("Missing episode ID for Colab launch.", "error", {{ persistent: true }});
@@ -15829,10 +16580,36 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }}
     }}
 
-    const effDialMode = _dtLocked ? "dialogue_allowed" : effectiveKcDialogueMode(clip);
+    const _rawVoiceMode = String((clip && clip.voice_mode) || "").trim().toLowerCase();
+    const _isVoiceSwap = _rawVoiceMode === "voice_swap" || (!_dtLocked && Boolean(clip && clip.voice_swap && typeof clip.voice_swap === "object" && (clip.voice_swap.voice_id || clip.voice_swap.master_ref_gcs_path)));
+    const _voiceSwapErrors = [];
+    if (_isVoiceSwap) {{
+      if (M > 0) {{
+        _voiceSwapErrors.push("VOICE_SWAP_AUDIO_REF_CONFLICT: Voice-Swap clips forbid legacy <Audio> voice references");
+      }}
+      if (REALISM_TOKEN_RE.test(promptText)) {{
+        _voiceSwapErrors.push("FORBIDDEN_PROFILE_COMBO: Remove r34l1sm on Voice-Swap talking clip");
+      }}
+      const _vsSeen = new Set();
+      if (clip && clip.voice_swap && typeof clip.voice_swap === "object" && clip.voice_swap.voice_id) {{
+        _vsSeen.add(String(clip.voice_swap.voice_id).trim());
+      }}
+      layout.entries.forEach((entry) => {{
+        if (entry.kind === "person" && entry.ref && entry.ref.speaking !== false) {{
+          const _v = String(entry.ref.voice_id || "").trim();
+          if (_v) _vsSeen.add(_v);
+        }}
+      }});
+      if (_vsSeen.size >= 2) {{
+        _voiceSwapErrors.push("MULTI_SPEAKER_VOICE_SWAP_CONFLICT: Voice Swap handles 1 speaking voice per clip");
+      }}
+    }}
+    const _needsRecompile = Boolean(clip && clip.needs_recompile);
+
+    const effDialMode = (_dtLocked || _isVoiceSwap) ? "dialogue_allowed" : effectiveKcDialogueMode(clip);
     const dialogueViolation = effDialMode === "non_verbal_only" && DIALOGUE_TAG_RE.test(promptText);
     const dialogueSyntaxErrors = effDialMode === "dialogue_allowed" ? validateDialogueTagsSyntaxJS(promptText, sections) : [];
-    const curProfile = KC_PROFILES[kcState.profileId] || KC_PROFILES.realism_30step;
+    const curProfile = KC_PROFILES[kcState.profileId] || KC_PROFILES.turbo_8step || {{ loraOn: false }};
     const isRealismOff = !curProfile.loraOn;
     const turboViolation = isRealismOff && REALISM_TOKEN_RE.test(promptText);
     const refsValid = K >= 1 && K <= 9 && (K + M) <= 12 && ghostCount === 0 && outOfRange === 0;
@@ -15864,10 +16641,13 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       voicesValid,
       dialogueLocked: _dtLocked,
       dialogueLockErrors,
+      voiceSwap: _isVoiceSwap,
+      voiceSwapErrors: _voiceSwapErrors,
+      needsRecompile: _needsRecompile,
       dialogueViolation,
       dialogueSyntaxErrors,
       turboViolation,
-      allOk: headersOk && refsValid && voicesValid && retentionValid && timecodesValid && semanticValid && !legacyOverlapError && !summaryPrefixError && !spuriousAudioPrefix && !retentionSpeakerError && !dialogueViolation && dialogueSyntaxErrors.length === 0 && dialogueLockErrors.length === 0 && !turboViolation,
+      allOk: headersOk && refsValid && voicesValid && retentionValid && timecodesValid && semanticValid && !legacyOverlapError && !summaryPrefixError && !spuriousAudioPrefix && !retentionSpeakerError && !dialogueViolation && dialogueSyntaxErrors.length === 0 && dialogueLockErrors.length === 0 && _voiceSwapErrors.length === 0 && !_needsRecompile && !turboViolation,
     }};
   }}
 
@@ -16000,6 +16780,24 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         dtErr.title = errTxt;
         guardsEl.appendChild(dtErr);
       }});
+    }}
+
+    if (g.voiceSwap && Array.isArray(g.voiceSwapErrors) && g.voiceSwapErrors.length) {{
+      g.voiceSwapErrors.forEach((errTxt) => {{
+        const vsErr = document.createElement("span");
+        vsErr.className = "guard-err";
+        vsErr.textContent = errTxt;
+        vsErr.title = errTxt;
+        guardsEl.appendChild(vsErr);
+      }});
+    }}
+
+    if (g.needsRecompile) {{
+      const rcChip = document.createElement("span");
+      rcChip.className = "guard-err";
+      rcChip.textContent = "Needs Re-Compile";
+      rcChip.title = "Clip inputs changed after compilation — click Re-Compile Clip before publishing.";
+      guardsEl.appendChild(rcChip);
     }}
   }}
 
@@ -16164,7 +16962,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       if (oldSubj && prevSdBySubj.has(oldSubj)) {{
         sdLines.push(remapTokensAtomic(prevSdBySubj.get(oldSubj)));
       }} else if (k === "person") {{
-        sdLines.push(`<Subject ${{subjSlot}}> is the person in <Picture ${{picSlot}}>.`);
+        sdLines.push(`<Subject ${{subjSlot}}> is the character in <Picture ${{picSlot}}>.`);
       }} else if (k === "set") {{
         sdLines.push(`<Subject ${{subjSlot}}> is the environment in <Picture ${{picSlot}}>.`);
       }} else if (k === "style") {{
@@ -16307,13 +17105,24 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         attBtn.textContent = "Attach Take";
         attBtn.addEventListener("click", () => {{
           const tgt = kcState.pickTakeTarget;
-          if (!tgt || !tgt.clip) return;
+          if (!tgt) return;
+          if (tgt.targetKind === "composer") {{
+            attachTakeToClipDialogueTrackJS(null, tk, {{
+              targetKind: "composer",
+              speakerType: tgt.speakerType,
+              characterRef: tgt.characterRef,
+            }});
+            closeKcPickTakeModal();
+            showAlert(`Attached pre-compile take (${{Number(tk.duration_sec || 0).toFixed(2)}}s) to Precision Override.`, "success", {{ autoHideMs: 3500 }});
+            return;
+          }}
+          if (!tgt.clip) return;
           attachTakeToClipDialogueTrackJS(tgt.clip, tk, {{
             speakerType: tgt.speakerType,
             characterRef: tgt.characterRef,
           }});
           closeKcPickTakeModal();
-          showAlert(`Attached take (${{Number(tk.duration_sec || 0).toFixed(2)}}s) to Clip #${{tgt.clip.clip_index}}.`, "success", {{ autoHideMs: 3500 }});
+          showAlert(`Attached take (${{Number(tk.duration_sec || 0).toFixed(2)}}s) to Clip #${{tgt.clip.clip_index}} — click Re-Compile Clip before publishing.`, "success", {{ autoHideMs: 4000 }});
         }});
         head.appendChild(meta);
         head.appendChild(attBtn);
@@ -16343,9 +17152,11 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   }}
 
   function openKcPickTakeModal(clip, opts = {{}}) {{
-    if (!clip) return;
+    const isComposer = opts.targetKind === "composer";
+    if (!isComposer && !clip) return;
     kcState.pickTakeTarget = {{
-      clip,
+      targetKind: isComposer ? "composer" : "clip",
+      clip: isComposer ? null : clip,
       speakerType: opts.speakerType || "off_screen_narrator",
       characterRef: opts.characterRef || null,
     }};
@@ -16768,7 +17579,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           ln.start_offset_sec = tmpStart;
           ln.end_offset_sec = Number((tmpStart + Number(ln.duration_sec || 0)).toFixed(4));
           invalidateDialogueTrackAssemblyJS(clip);
-          syncClipPromptToDialogueTrackJS(clip);
+          markClipNeedsRecompileJS(clip, "dialogue_timing_modified");
           renderKcDraft();
         }});
         const dnBtn = document.createElement("button");
@@ -16786,7 +17597,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           ln.start_offset_sec = Number((nextItem.ln.end_offset_sec + 0.30).toFixed(3));
           ln.end_offset_sec = Number((ln.start_offset_sec + Number(ln.duration_sec || 0)).toFixed(4));
           invalidateDialogueTrackAssemblyJS(clip);
-          syncClipPromptToDialogueTrackJS(clip);
+          markClipNeedsRecompileJS(clip, "dialogue_timing_modified");
           renderKcDraft();
         }});
         const delBtn = document.createElement("button");
@@ -16798,12 +17609,26 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           dtLines.splice(it.origIdx, 1);
           if (!dtLines.length) {{
             clip.dialogue_track = null;
+            if (kcState.openPrecisionOverrideClipIds) kcState.openPrecisionOverrideClipIds.delete(Number(clip.clip_index));
+            kcState.openDialogueClipIds.delete(Number(clip.clip_index));
+            const restoredVs = analyzeClipVoiceSwapJS(clip.references || [], "voice_swap");
+            if (restoredVs.activeCount > 0) {{
+              clip.voice_mode = "voice_swap";
+              clip.voice_swap = !restoredVs.conflict && restoredVs.primaryBinding
+                ? buildVoiceSwapPayloadFromBindingJS(restoredVs.primaryBinding)
+                : null;
+            }} else {{
+              clip.voice_mode = "native";
+              clip.voice_swap = null;
+            }}
+            markClipNeedsRecompileJS(clip, "voice_mode_changed");
           }} else {{
             dtLines.forEach((l, k) => {{ l.line_id = `line_${{String(k + 1).padStart(2, "0")}}`; }});
             invalidateDialogueTrackAssemblyJS(clip);
-            syncClipPromptToDialogueTrackJS(clip);
+            markClipNeedsRecompileJS(clip, "dialogue_timing_modified");
           }}
           syncKcDraftDialogueMode();
+          updatePrecisionOverrideTurboAdvisoryJS();
           renderKcDraft();
         }});
         rightBtns.appendChild(upBtn);
@@ -16822,9 +17647,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         textInp.addEventListener("change", () => {{
           ln.spoken_text = textInp.value.trim() || "Spoken line.";
           invalidateDialogueTrackAssemblyJS(clip);
-          syncClipPromptToDialogueTrackJS(clip);
-          if (promptArea) promptArea.value = clip.prompt || "";
-          if (guardsEl) updateClipGuardChips(guardsEl, clip);
+          markClipNeedsRecompileJS(clip, "spoken_wording_edited");
+          renderKcDraft();
         }});
         row.appendChild(textInp);
 
@@ -16844,9 +17668,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         lSel.addEventListener("change", () => {{
           ln.language = lSel.value;
           invalidateDialogueTrackAssemblyJS(clip);
-          syncClipPromptToDialogueTrackJS(clip);
-          if (promptArea) promptArea.value = clip.prompt || "";
-          if (guardsEl) updateClipGuardChips(guardsEl, clip);
+          markClipNeedsRecompileJS(clip, "spoken_wording_edited");
+          renderKcDraft();
         }});
 
         const startLbl = document.createElement("label");
@@ -16862,7 +17685,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           ln.start_offset_sec = Number.isFinite(v) ? Number(v.toFixed(3)) : 0;
           ln.end_offset_sec = Number((ln.start_offset_sec + Number(ln.duration_sec || 0)).toFixed(4));
           invalidateDialogueTrackAssemblyJS(clip);
-          syncClipPromptToDialogueTrackJS(clip);
+          markClipNeedsRecompileJS(clip, "dialogue_timing_modified");
           renderKcDraft();
         }});
         startLbl.appendChild(startInp);
@@ -16992,12 +17815,13 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
               chain_from_previous: Boolean(clip.chain_from_previous),
               continuation: clip.continuation || null,
               audio_policy: (clip.dialogue_track && clip.dialogue_track.audio_policy) || "studio_dialogue_only",
+              room_acoustics_preset: normalizeRoomAcousticsPresetJS(clip.room_acoustics_preset || "auto"),
+              scene_text: String(clip.situation || clip.prompt || ""),
             }}),
           }});
           clip.dialogue_track = res.dialogue_track;
           clip.voice_references = [];
           clip.dialogue_mode = "dialogue_allowed";
-          syncClipPromptToDialogueTrackJS(clip);
           syncKcDraftDialogueMode();
           const lufsBit = Number.isFinite(Number(res.measured_lufs)) ? `${{Number(res.measured_lufs).toFixed(1)}} LUFS` : "-17.0 LUFS";
           const tpBit = Number.isFinite(Number(res.measured_true_peak_dbfs)) ? ` · TP ${{Number(res.measured_true_peak_dbfs).toFixed(1)}} dBFS` : "";
@@ -17033,18 +17857,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }});
       asmRow.appendChild(asmBtn);
 
-      const syncBtn = document.createElement("button");
-      syncBtn.type = "button";
-      syncBtn.className = "btn-xs btn-ghost";
-      syncBtn.dataset.action = "sync-dialogue-prompt";
-      syncBtn.textContent = "Sync Prompt to Dialogue";
-      syncBtn.addEventListener("click", () => {{
-        syncClipPromptToDialogueTrackJS(clip);
-        renderKcDraft();
-        showAlert(`Synced Clip #${{clip.clip_index}} prompt verbatim to Dialogue Track (0 LLM calls).`, "success", {{ autoHideMs: 3000 }});
-      }});
-      asmRow.appendChild(syncBtn);
-
       const clrBtn = document.createElement("button");
       clrBtn.type = "button";
       clrBtn.className = "btn-xs btn-ghost";
@@ -17053,7 +17865,21 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       clrBtn.addEventListener("click", () => {{
         clip.dialogue_track = null;
         delete kcState.assembledPreviewByClip[clipKey];
+        if (kcState.openPrecisionOverrideClipIds) kcState.openPrecisionOverrideClipIds.delete(Number(clip.clip_index));
+        kcState.openDialogueClipIds.delete(Number(clip.clip_index));
+        const restoredVs = analyzeClipVoiceSwapJS(clip.references || [], "voice_swap");
+        if (restoredVs.activeCount > 0) {{
+          clip.voice_mode = "voice_swap";
+          clip.voice_swap = !restoredVs.conflict && restoredVs.primaryBinding
+            ? buildVoiceSwapPayloadFromBindingJS(restoredVs.primaryBinding)
+            : null;
+        }} else {{
+          clip.voice_mode = "native";
+          clip.voice_swap = null;
+        }}
+        markClipNeedsRecompileJS(clip, "voice_mode_changed");
         syncKcDraftDialogueMode();
+        updatePrecisionOverrideTurboAdvisoryJS();
         renderKcDraft();
       }});
       asmRow.appendChild(clrBtn);
@@ -17162,7 +17988,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const draftTurboH = (draft.video_spec && Number(draft.video_spec.draft_height)) || draftArp.draft_height;
 
     let totalSec = 0;
-    const activeProf = KC_PROFILES[kcState.profileId] || KC_PROFILES.realism_30step;
+    const activeProf = KC_PROFILES[kcState.profileId] || KC_PROFILES.turbo_8step;
     const isRealismOn = Boolean(activeProf.loraOn);
     const isBaseZeroLora = Boolean(activeProf.isBaseZeroLora);
     const effStyleForDraft = getActiveEpisodeVisualStyleJS();
@@ -17311,6 +18137,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         clip.continuation = kcResolveContinuation(nf, Boolean(clip.chain_from_previous), null);
         clip.duration_sec = kcVisibleDurationForClip(nf, Boolean(clip.chain_from_previous), clip.continuation);
         kcClampMiddleFramesForClip(clip.references || [], nf, Boolean(clip.chain_from_previous), clip.continuation);
+        if (clip.compiled_input_hash || clip.prompt) {{
+          markClipNeedsRecompileJS(clip, "clip_duration_changed");
+        }}
         reindexKcDraftClips();
         renderKcDraft();
         if (kcState.builderMode === "custom") renderCustomClipComposer();
@@ -17319,6 +18148,12 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       const seedPill = document.createElement("span");
       seedPill.className = "clip-seed-pill";
       seedPill.textContent = clip.seed_id || clip.beat_role || `clip_${{clip.clip_index}}`;
+
+      const needsRecompileBadge = document.createElement("span");
+      needsRecompileBadge.className = "kc-needs-recompile-badge";
+      needsRecompileBadge.dataset.needsRecompileBadge = String(clip.clip_index);
+      needsRecompileBadge.textContent = "Needs Re-Compile";
+      needsRecompileBadge.style.display = clip.needs_recompile ? "inline-flex" : "none";
 
       headLeft.appendChild(numSpan);
       headLeft.appendChild(tcSpan);
@@ -17331,6 +18166,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         headLeft.appendChild(chainBadge);
       }}
       headLeft.appendChild(seedPill);
+      headLeft.appendChild(needsRecompileBadge);
       if (clip.style_signature && effStyleForDraft.signature && clip.style_signature !== effStyleForDraft.signature) {{
         const stalePill = document.createElement("span");
         stalePill.className = "guard-err";
@@ -17338,6 +18174,11 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         stalePill.title = "Compiled under a different episode visual style. Click Re-Roll Clip to match the active style.";
         headLeft.appendChild(stalePill);
       }}
+
+      const effClipVoiceMode = resolveClipVoiceModeJS(clip);
+      const isPrecisionClip = effClipVoiceMode === "precision_override" || Boolean(kcState.openPrecisionOverrideClipIds && kcState.openPrecisionOverrideClipIds.has(Number(clip.clip_index)));
+      const isVoiceSwapClip = effClipVoiceMode === "voice_swap";
+      const clipVsAnalysis = analyzeClipVoiceSwapJS(clip.references || [], effClipVoiceMode, clip.voice_swap);
 
       const headRight = document.createElement("div");
       headRight.className = "clip-head-right";
@@ -17386,24 +18227,29 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       removeClipBtn.addEventListener("click", () => removeKcDraftClip(clipArrIdx));
 
       const hasClipVoices = Array.isArray(clip.voice_references) && clip.voice_references.length > 0;
-      const isClipDialogueLocked = isDialogueTrackLockedJS(clip.dialogue_track);
+      const isClipDialogueLocked = isDialogueTrackLockedJS(clip.dialogue_track) || isPrecisionClip;
       const clipDialOn = effectiveKcDialogueMode(clip) === "dialogue_allowed";
+      const clipDialLocked = hasClipVoices || isClipDialogueLocked || isVoiceSwapClip;
       const clipDialLbl = document.createElement("label");
-      clipDialLbl.className = `toggle-pill clip-dialogue-toggle ${{clipDialOn ? "on-violet" : ""}} ${{(hasClipVoices || isClipDialogueLocked) ? "locked" : ""}}`.trim();
+      clipDialLbl.className = `toggle-pill clip-dialogue-toggle ${{clipDialOn ? "on-violet" : ""}} ${{clipDialLocked ? "locked" : ""}}`.trim();
       clipDialLbl.title = isClipDialogueLocked
-        ? "Auto-locked ON while Audio-Guided Dialogue Lock (Voice Studio) is active."
-        : (hasClipVoices
-          ? "Auto-locked ON while <Audio> voice reference(s) are attached to this clip."
-          : "Toggle spoken dialogue for THIS clip only (does not change channel default).");
+        ? "Auto-locked ON while Precision Override (Hard Audio Lock) is active."
+        : (isVoiceSwapClip
+          ? "Auto-locked ON while Voice Swap is active on a character chip."
+          : (hasClipVoices
+            ? "Auto-locked ON while <Audio> voice reference(s) are attached to this clip."
+            : "Toggle spoken dialogue for THIS clip only (does not change channel default)."));
       const clipDialCb = document.createElement("input");
       clipDialCb.type = "checkbox";
       clipDialCb.dataset.clipDialogueToggle = String(clip.clip_index);
       clipDialCb.checked = clipDialOn;
-      clipDialCb.disabled = hasClipVoices || isClipDialogueLocked;
+      clipDialCb.disabled = clipDialLocked;
       const clipDialTxt = document.createElement("span");
       clipDialTxt.textContent = isClipDialogueLocked
-        ? "Dialogue ON"
-        : (hasClipVoices ? "Dialogue ON (Voice)" : (clipDialOn ? "Dialogue ON" : "Dialogue OFF"));
+        ? "Dialogue ON (Precision)"
+        : (isVoiceSwapClip
+          ? "Dialogue ON (Voice Swap)"
+          : (hasClipVoices ? "Dialogue ON (Voice)" : (clipDialOn ? "Dialogue ON" : "Dialogue OFF")));
       clipDialLbl.appendChild(clipDialCb);
       clipDialLbl.appendChild(clipDialTxt);
 
@@ -17443,6 +18289,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           clip.continuation = kcResolveContinuation(cFrames, nextCh, null);
           clip.duration_sec = kcVisibleDurationForClip(cFrames, nextCh, clip.continuation);
           kcClampMiddleFramesForClip(clip.references || [], cFrames, nextCh, clip.continuation);
+          if (clip.compiled_input_hash || clip.prompt) {{
+            markClipNeedsRecompileJS(clip, "clip_duration_changed");
+          }}
           reindexKcDraftClips();
           renderKcDraft();
           if (kcState.builderMode === "custom") renderCustomClipComposer();
@@ -17460,6 +18309,35 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       refsRow.className = "clip-refs-row";
       const guards = document.createElement("div");
       guards.className = "guard-chips";
+
+      // Re-Compile Bar (live-updatable without destroying textarea focus)
+      const recompileBar = document.createElement("div");
+      recompileBar.className = "kc-recompile-bar";
+      recompileBar.dataset.recompileBar = String(clip.clip_index);
+      recompileBar.style.display = clip.needs_recompile ? "flex" : "none";
+      const recompileMsg = document.createElement("span");
+      recompileMsg.dataset.recompileReason = String(clip.clip_index);
+      recompileMsg.textContent = `Needs Re-Compile: ${{formatRecompileReasonJS(clip.recompile_reason)}}`;
+      const recompileBtn = document.createElement("button");
+      recompileBtn.type = "button";
+      recompileBtn.className = "btn-sm btn-amber";
+      recompileBtn.dataset.action = "recompile-clip";
+      recompileBtn.dataset.clipIndex = String(clip.clip_index);
+      recompileBtn.textContent = "Re-Compile Clip";
+      recompileBtn.addEventListener("click", () => recompileKcClip(clip.clip_index, recompileBtn));
+      recompileBar.appendChild(recompileMsg);
+      recompileBar.appendChild(recompileBtn);
+
+      const syncClipRecompileUiInPlace = () => {{
+        const dirty = Boolean(clip.needs_recompile);
+        needsRecompileBadge.style.display = dirty ? "inline-flex" : "none";
+        recompileBar.style.display = dirty ? "flex" : "none";
+        recompileMsg.textContent = `Needs Re-Compile: ${{formatRecompileReasonJS(clip.recompile_reason)}}`;
+        updateClipGuardChips(guards, clip);
+        refreshKcDraftHealthBadge();
+        updateKcApproveBar();
+      }};
+
       clipDialCb.addEventListener("change", () => {{
         const nextOn = Boolean(clipDialCb.checked);
         clip.dialogue_mode = nextOn ? "dialogue_allowed" : "non_verbal_only";
@@ -17469,10 +18347,11 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         }}
         clipDialLbl.classList.toggle("on-violet", nextOn);
         clipDialTxt.textContent = nextOn ? "Dialogue ON" : "Dialogue OFF";
+        if (clip.compiled_input_hash || clip.prompt) {{
+          markClipNeedsRecompileJS(clip, "dialogue_mode_changed");
+        }}
         syncKcDraftDialogueMode();
-        updateClipGuardChips(guards, clip);
-        refreshKcDraftHealthBadge();
-        updateKcApproveBar();
+        syncClipRecompileUiInPlace();
       }});
       const cardAdvStrip = document.createElement("div");
       cardAdvStrip.className = "retention-advisory-strip";
@@ -17610,14 +18489,58 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             else delete selEl.dataset.retentionManual;
             updateClipRetentionLineInPlaceJS(clip, slotNum, r);
             promptArea.value = clip.prompt || "";
-            updateClipGuardChips(guards, clip);
+            if (clip.compiled_input_hash) {{
+              markClipNeedsRecompileJS(clip, "references_modified");
+              syncClipRecompileUiInPlace();
+            }} else {{
+              updateClipGuardChips(guards, clip);
+            }}
             syncCardRetentionMeta();
           }},
           `Retention mode for Clip ${{clip.clip_index}} <Picture ${{slotNum}}>`,
         );
         rp.appendChild(clipRetSel);
         if (kind === "person" && (r.object_path || r.drive_rel_path)) {{
-          rp.appendChild(createInlineCharVoiceBadgeJS(r));
+          const rPath = String(r.object_path || r.drive_rel_path || "").trim();
+          let chipCurVid = "";
+          if (Object.prototype.hasOwnProperty.call(r, "voice_id")) {{
+            chipCurVid = String(r.voice_id || "").trim();
+          }} else if (
+            clip.voice_swap &&
+            typeof clip.voice_swap === "object" &&
+            clip.voice_swap.voice_id &&
+            (
+              (clip.voice_swap.character_ref && String(clip.voice_swap.character_ref).trim() === rPath) ||
+              (entry.subjectSlot && Number(clip.voice_swap.subject_slot) === Number(entry.subjectSlot))
+            )
+          ) {{
+            chipCurVid = String(clip.voice_swap.voice_id).trim();
+          }}
+          rp.appendChild(createInlineCharVoiceBadgeJS(r, {{
+            currentVoiceId: chipCurVid,
+            onSelect: (nextVid) => {{
+              r.voice_id = nextVid || null;
+              r.speaking = Boolean(nextVid);
+              if (!isPrecisionClip) {{
+                const nextVs = analyzeClipVoiceSwapJS(clip.references || [], "voice_swap");
+                if (nextVs.activeCount > 0) {{
+                  clip.voice_mode = "voice_swap";
+                  clip.voice_references = [];
+                  clip.dialogue_mode = "dialogue_allowed";
+                  clip.voice_swap = (!nextVs.conflict && nextVs.primaryBinding)
+                    ? buildVoiceSwapPayloadFromBindingJS(nextVs.primaryBinding)
+                    : null;
+                }} else {{
+                  clip.voice_mode = (clip.voice_references && clip.voice_references.length > 0) ? "legacy_timbre" : "native";
+                  clip.voice_swap = null;
+                }}
+              }}
+              markClipNeedsRecompileJS(clip, "voice_binding_changed");
+              syncKcDraftDialogueMode();
+              updatePrecisionOverrideTurboAdvisoryJS();
+              renderKcDraft();
+            }},
+          }}));
         }}
         if (kind === "weapon" || kind === "prop" || kind === "vehicle") {{
           const rmBtn = document.createElement("button");
@@ -17658,9 +18581,172 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       body.appendChild(refsRow);
       body.appendChild(cardAdvStrip);
       body.appendChild(cardRetHint);
-      body.appendChild(renderClipDialogueTrackEditorJS(clip, clipArrIdx, promptArea, guards));
 
-      if (!isClipDialogueLocked) {{
+      // Compact Voice-Mode, Room Acoustics & Opt-In Precision Override Bar (FS-046 §5.1)
+      const voiceBar = document.createElement("div");
+      voiceBar.className = "kc-voice-mode-bar";
+      voiceBar.dataset.clipVoiceBar = String(clip.clip_index);
+
+      const voiceBarLeft = document.createElement("div");
+      voiceBarLeft.className = "kc-voice-mode-bar-left";
+
+      const vModePill = document.createElement("span");
+      if (isPrecisionClip) {{
+        vModePill.className = "kc-voice-mode-badge precision";
+        vModePill.textContent = "Precision Override · Hard Audio Lock";
+      }} else if (isVoiceSwapClip) {{
+        vModePill.className = "kc-voice-mode-badge voice-swap";
+        vModePill.textContent = "Voice Swap · Auto Timing";
+      }} else if (effClipVoiceMode === "legacy_timbre") {{
+        vModePill.className = "kc-voice-mode-badge legacy";
+        vModePill.textContent = "Legacy Timbre (<Audio>)";
+      }} else {{
+        vModePill.className = "kc-voice-mode-badge";
+        vModePill.textContent = "Native Audio";
+      }}
+      voiceBarLeft.appendChild(vModePill);
+
+      if (isVoiceSwapClip || isPrecisionClip) {{
+        const acWrap = document.createElement("span");
+        acWrap.className = "kc-room-acoustics-wrap";
+        const acLbl = document.createElement("label");
+        acLbl.textContent = "Room Acoustics";
+        const acSel = document.createElement("select");
+        acSel.className = "kc-room-acoustics-select";
+        acSel.dataset.clipRoomAcoustics = String(clip.clip_index);
+        acSel.setAttribute("aria-label", `Room Acoustics preset for Clip ${{clip.clip_index}}`);
+        populateRoomAcousticsSelectOptionsJS(acSel, clip.room_acoustics_preset || "auto");
+        acSel.addEventListener("change", () => {{
+          const nextAc = normalizeRoomAcousticsPresetJS(acSel.value);
+          clip.room_acoustics_preset = nextAc;
+          clip.room_acoustics_resolved = resolveRoomAcousticsPresetJS(nextAc, clip.situation || clip.prompt || "");
+        }});
+        acWrap.appendChild(acLbl);
+        acWrap.appendChild(acSel);
+        voiceBarLeft.appendChild(acWrap);
+      }}
+
+      const precToggleLbl = document.createElement("label");
+      precToggleLbl.className = `kc-precision-optin-toggle ${{isPrecisionClip ? "active" : ""}}`.trim();
+      const precToggleCb = document.createElement("input");
+      precToggleCb.type = "checkbox";
+      precToggleCb.dataset.action = "toggle-precision-override";
+      precToggleCb.dataset.clipIndex = String(clip.clip_index);
+      precToggleCb.checked = isPrecisionClip;
+      precToggleCb.addEventListener("change", () => {{
+        const turnOn = Boolean(precToggleCb.checked);
+        if (turnOn) {{
+          clip.voice_mode = "precision_override";
+          clip.voice_swap = null;
+          clip.voice_references = [];
+          clip.dialogue_mode = "dialogue_allowed";
+          ensureClipDialogueTrackJS(clip);
+          if (!kcState.openPrecisionOverrideClipIds) kcState.openPrecisionOverrideClipIds = new Set();
+          kcState.openPrecisionOverrideClipIds.add(Number(clip.clip_index));
+          kcState.openDialogueClipIds.add(Number(clip.clip_index));
+          if (kcState.openLegacyTimbreClipIds) kcState.openLegacyTimbreClipIds.delete(Number(clip.clip_index));
+          markClipNeedsRecompileJS(clip, "voice_mode_changed");
+        }} else {{
+          clip.dialogue_track = null;
+          if (kcState.openPrecisionOverrideClipIds) kcState.openPrecisionOverrideClipIds.delete(Number(clip.clip_index));
+          kcState.openDialogueClipIds.delete(Number(clip.clip_index));
+          const restoredVs = analyzeClipVoiceSwapJS(clip.references || [], "voice_swap");
+          if (restoredVs.activeCount > 0) {{
+            clip.voice_mode = "voice_swap";
+            clip.voice_swap = (!restoredVs.conflict && restoredVs.primaryBinding)
+              ? buildVoiceSwapPayloadFromBindingJS(restoredVs.primaryBinding)
+              : null;
+          }} else {{
+            clip.voice_mode = "native";
+            clip.voice_swap = null;
+          }}
+          markClipNeedsRecompileJS(clip, "voice_mode_changed");
+        }}
+        syncKcDraftDialogueMode();
+        updatePrecisionOverrideTurboAdvisoryJS();
+        renderKcDraft();
+      }});
+      const precToggleTxt = document.createElement("span");
+      precToggleTxt.textContent = "Precision Override (Exact Pre-Recorded Audio)";
+      precToggleLbl.appendChild(precToggleCb);
+      precToggleLbl.appendChild(precToggleTxt);
+
+      voiceBar.appendChild(voiceBarLeft);
+      voiceBar.appendChild(precToggleLbl);
+      body.appendChild(voiceBar);
+
+      // EC-05 Multi-Speaker Voice-Swap Warning Banner on Compiled Clip Card
+      if (clipVsAnalysis.conflict) {{
+        const vsWarn = document.createElement("div");
+        vsWarn.className = "kc-voice-swap-conflict-banner show";
+        vsWarn.dataset.multiSpeakerVoiceSwapWarn = String(clip.clip_index);
+        vsWarn.setAttribute("role", "alert");
+        const vsWarnTxt = document.createElement("span");
+        const vNames = clipVsAnalysis.distinctVoiceIds.map((vid) => {{
+          const found = (kcState.voices || []).find((v) => v && v.voice_id === vid);
+          return (found && (found.display_name || found.voice_id)) || vid;
+        }});
+        const vsStrong = document.createElement("strong");
+        vsStrong.textContent = "Multi-Speaker Voice Swap Conflict (EC-05): ";
+        vsWarnTxt.appendChild(vsStrong);
+        vsWarnTxt.appendChild(document.createTextNode(
+          `Clip #${{clip.clip_index}} assigns ${{clipVsAnalysis.distinctVoiceIds.length}} distinct speaking voices (${{vNames.join(", ")}}). Voice Swap handles 1 speaking voice per clip — split into separate clips (1 shot = 1 beat), set one character's Voice: to None / Native, or switch to Precision Override.`
+        ));
+        const swBtn = document.createElement("button");
+        swBtn.type = "button";
+        swBtn.className = "btn-xs btn-blue";
+        swBtn.dataset.action = "switch-clip-precision-override";
+        swBtn.dataset.clipIndex = String(clip.clip_index);
+        swBtn.textContent = "Switch to Precision Override";
+        swBtn.addEventListener("click", () => {{
+          clip.voice_mode = "precision_override";
+          clip.voice_swap = null;
+          clip.voice_references = [];
+          clip.dialogue_mode = "dialogue_allowed";
+          ensureClipDialogueTrackJS(clip);
+          if (!kcState.openPrecisionOverrideClipIds) kcState.openPrecisionOverrideClipIds = new Set();
+          kcState.openPrecisionOverrideClipIds.add(Number(clip.clip_index));
+          kcState.openDialogueClipIds.add(Number(clip.clip_index));
+          markClipNeedsRecompileJS(clip, "voice_mode_changed");
+          syncKcDraftDialogueMode();
+          updatePrecisionOverrideTurboAdvisoryJS();
+          renderKcDraft();
+        }});
+        vsWarn.appendChild(vsWarnTxt);
+        vsWarn.appendChild(swBtn);
+        body.appendChild(vsWarn);
+      }}
+
+      // Editable Clip Scene & Spoken Wording Box (triggers Needs Re-Compile, ZERO regex prompt patching!)
+      const sitWrap = document.createElement("div");
+      sitWrap.className = "kc-clip-situation-wrap";
+      const sitLbl = document.createElement("label");
+      sitLbl.className = "kc-clip-situation-label";
+      sitLbl.textContent = "Clip Scene & Spoken Wording (edits mark Needs Re-Compile — zero regex patching)";
+      const sitInp = document.createElement("textarea");
+      sitInp.className = "kc-clip-situation-input";
+      sitInp.rows = 2;
+      sitInp.dataset.clipSituationInput = String(clip.clip_index);
+      sitInp.setAttribute("aria-label", `Clip ${{clip.clip_index}} Scene and Spoken Wording`);
+      sitInp.placeholder = "Describe scene action and spoken wording for this clip...";
+      sitInp.value = String(clip.situation || "");
+      sitInp.addEventListener("input", () => {{
+        clip.situation = sitInp.value;
+        markClipNeedsRecompileJS(clip, "spoken_wording_edited");
+        syncClipRecompileUiInPlace();
+      }});
+      sitWrap.appendChild(sitLbl);
+      sitWrap.appendChild(sitInp);
+      body.appendChild(sitWrap);
+
+      body.appendChild(recompileBar);
+
+      // Strict Opt-In Disclosures: Precision Override OR Collapsed Legacy Timbre (NEVER on Voice Swap!)
+      if (isPrecisionClip) {{
+        body.appendChild(renderClipDialogueTrackEditorJS(clip, clipArrIdx, promptArea, guards));
+      }}
+
+      if (!isPrecisionClip && !isVoiceSwapClip) {{
         const legacyDet = document.createElement("details");
         legacyDet.className = "kc-legacy-timbre-disclosure";
         legacyDet.dataset.legacyTimbreDisclosure = String(clip.clip_index);
@@ -17919,7 +19005,142 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       card.appendChild(foot);
       list.appendChild(card);
     }});
+    updatePrecisionOverrideTurboAdvisoryJS();
     updateKcApproveBar();
+  }}
+
+  async function recompileKcClip(clipIndex, btnEl) {{
+    if (!kcState.draft || !Array.isArray(kcState.draft.clips)) return;
+    const clipArrIdx = kcState.draft.clips.findIndex((c) => Number(c.clip_index) === Number(clipIndex));
+    const clip = clipArrIdx >= 0 ? kcState.draft.clips[clipArrIdx] : kcState.draft.clips[clipIndex - 1];
+    if (!clip) return;
+    const effVoiceMode = resolveClipVoiceModeJS(clip);
+    const vsAnalysis = analyzeClipVoiceSwapJS(clip.references || [], effVoiceMode, clip.voice_swap);
+    if (vsAnalysis.conflict) {{
+      showAlert("Resolve the multi-speaker Voice Swap conflict before re-compiling (split 1 shot = 1 beat, unlink one speaker, or switch to Precision Override).", "error");
+      return;
+    }}
+    if (effVoiceMode === "precision_override") {{
+      const pLines = (clip.dialogue_track && Array.isArray(clip.dialogue_track.lines)) ? clip.dialogue_track.lines : [];
+      if (!pLines.length) {{
+        showAlert("Attach at least 1 pre-recorded Voice Studio take before re-compiling in Precision Override mode.", "error");
+        return;
+      }}
+    }}
+    const origText = btnEl ? btnEl.textContent : "Re-Compile Clip";
+    if (btnEl) {{
+      btnEl.disabled = true;
+      btnEl.textContent = "Re-Compiling...";
+    }}
+    try {{
+      const curProf = KC_PROFILES[kcState.profileId] || KC_PROFILES.turbo_8step;
+      const isCustomDraft = String(kcState.draft.episode_mode || "") === "custom_clip_builder";
+      const voiceSwapPayload = effVoiceMode === "voice_swap" && vsAnalysis.primaryBinding
+        ? buildVoiceSwapPayloadFromBindingJS(vsAnalysis.primaryBinding)
+        : null;
+      const dialogueTrackPayload = effVoiceMode === "precision_override" ? clip.dialogue_track : null;
+      const voiceRefsPayload = effVoiceMode === "legacy_timbre" ? (clip.voice_references || []) : [];
+      const roomAcousticsPreset = normalizeRoomAcousticsPresetJS(clip.room_acoustics_preset || "auto");
+
+      if (isCustomDraft) {{
+        const cleanRefs = (clip.references || []).map((r) => {{
+          const c = Object.assign({{}}, r);
+          const role = kcNormalizeFrameRole(c.frame_role);
+          c.frame_role = role;
+          c.keyframe_time_sec = role === "middle_frame" ? Number(c.keyframe_time_sec) : null;
+          delete c._middleTimeTouched;
+          return c;
+        }});
+        const isChained = Boolean(clip.chain_from_previous) && clipArrIdx > 0;
+        const sitText = String(clip.situation || "").trim() || String(kcState.draft.premise || "").trim() || "Scene beat.";
+        const res = await apiFetch(chApi("/clips/compile"), {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify({{
+            visual_references: cleanRefs,
+            voice_references: voiceRefsPayload,
+            voice_mode: effVoiceMode,
+            voice_swap: voiceSwapPayload,
+            dialogue_track: dialogueTrackPayload,
+            room_acoustics_preset: roomAcousticsPreset,
+            ref_image_max_edge_px: 1536,
+            situation: sitText,
+            verbatim: Boolean(clip._verbatim) || !kcState.level2Enabled,
+            num_frames: Number(clip.num_frames || 124),
+            chain_from_previous: isChained,
+            previous_clip: isChained ? kcState.draft.clips[clipArrIdx - 1] : null,
+            continuation: isChained && clip.continuation && !kcIsLegacyContinuation(clip.continuation) ? clip.continuation : null,
+            seed: clip.seed || undefined,
+            camera_style_id: clip.camera_style_id || null,
+            aspect_ratio: normalizeAspectRatioJS((kcState.draft.video_spec && kcState.draft.video_spec.aspect_ratio) || kcState.aspectRatio),
+            visual_style: getEpisodeVisualStyleInputJS(),
+            render_profile: kcState.profileId,
+            steps: curProf.isBaseZeroLora ? normalizeBaseStepsJS(kcState.baseSteps) : undefined,
+            dialogue_mode: effectiveKcDialogueMode(clip),
+            music_mode: kcState.musicMode,
+            clip_index: Number(clip.clip_index || (clipArrIdx + 1)),
+            compiler_backend: kcState.backend || "agy-local",
+          }}),
+        }});
+        const freshClip = res && res.clip;
+        if (!freshClip) throw new Error("Server returned no re-compiled clip.");
+        freshClip._verbatim = Boolean(clip._verbatim || res.verbatim);
+        kcState.draft.clips[clipArrIdx] = freshClip;
+        if (res.render_profile && typeof res.render_profile === "object") {{
+          kcState.draft.render_profile = res.render_profile;
+        }}
+        if (res.visual_style && typeof res.visual_style === "object") {{
+          kcState.draft.visual_style = res.visual_style;
+        }}
+        reindexKcDraftClips();
+        syncKcDraftAssetsAndMusic();
+        syncKcDraftDialogueMode();
+        syncKcDraftMetadata();
+        updatePrecisionOverrideTurboAdvisoryJS();
+        renderKcDraft();
+        showAlert(`Re-compiled Clip #${{clip.clip_index}} cleanly (0 regex patching).`, "success", {{ autoHideMs: 4000 }});
+      }} else {{
+        const res = await apiFetch(chApi("/reroll-clip"), {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify({{
+            draft: kcState.draft,
+            clip_index: Number(clip.clip_index || (clipArrIdx + 1)),
+            num_frames: Number(clip.num_frames || 124),
+            chain_from_previous: Boolean(clip.chain_from_previous),
+            continuation: (
+              clip.chain_from_previous &&
+              clip.continuation &&
+              !kcIsLegacyContinuation(clip.continuation)
+            ) ? clip.continuation : undefined,
+            voice_mode: effVoiceMode,
+            voice_swap: voiceSwapPayload,
+            room_acoustics_preset: roomAcousticsPreset,
+            situation: String(clip.situation || "").trim() || undefined,
+            instruction: String(clip.situation || "").trim() || undefined,
+            dialogue_mode: effectiveKcDialogueMode(clip),
+            dialogue_track: dialogueTrackPayload,
+            visual_style: getEpisodeVisualStyleInputJS(),
+            render_profile: kcState.profileId,
+            steps: curProf.isBaseZeroLora ? normalizeBaseStepsJS(kcState.baseSteps) : undefined,
+            level2_enabled: kcState.level2Enabled,
+            backend: kcState.backend,
+          }}),
+        }});
+        kcState.draft = res.draft;
+        syncKcDraftMetadata();
+        syncVisualStyleAndAutoProfileUI({{ skipRailRender: true }});
+        renderKcDraft();
+        showAlert(`Re-compiled Clip #${{clip.clip_index}} cleanly.`, "success", {{ autoHideMs: 4000 }});
+      }}
+    }} catch (err) {{
+      showAlert(err.message || `Failed to re-compile Clip #${{clipIndex}}.`, "error");
+    }} finally {{
+      if (btnEl && btnEl.isConnected) {{
+        btnEl.disabled = false;
+        btnEl.textContent = origText;
+      }}
+    }}
   }}
 
   async function loadChannelList() {{
@@ -18053,11 +19274,14 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       kcState.music = data.music || [];
       kcState.episodes = data.episodes || [];
       kcState.seedAutoAssetBindingMap = data.seed_auto_asset_binding_map || {{}};
+      if (Array.isArray(data.room_acoustics_presets) && data.room_acoustics_presets.length) {{
+        kcState.roomAcousticsPresets = data.room_acoustics_presets;
+      }}
 
       const rawDefVs = manifest.default_visual_style || prefs.default_visual_style || null;
       kcState.channelDefaultVisualStyle = (rawDefVs && typeof rawDefVs === "object" && rawDefVs.is_stylized) ? rawDefVs : null;
       const rp = data.sticky_render_profile || manifest.sticky_render_profile || {{}};
-      kcState.baseSteps = normalizeBaseStepsJS(manifest.base_steps || prefs.base_steps || (rp && rp.steps) || 30);
+      kcState.baseSteps = normalizeBaseStepsJS(manifest.base_steps || prefs.base_steps || (rp && rp.steps) || 20);
       const shouldResetEpisodeStyle = isChannelChange || (!kcState.draft && !kcState.visualStyleTouched);
       if (shouldResetEpisodeStyle) {{
         if (kcState.channelDefaultVisualStyle && kcState.channelDefaultVisualStyle.is_stylized) {{
@@ -18106,7 +19330,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       if (qwenOpt && caps["qwen3.8-27b"]) {{
         qwenOpt.textContent = caps["qwen3.8-27b"].label;
       }}
-      kcState.profileId = normalizeKcProfileId(rp.profile_id || prefs.render_profile || "realism_30step");
+      kcState.profileId = normalizeKcProfileId(rp.profile_id || prefs.render_profile || "turbo_8step");
       renderChannelSwitcher();
       renderChannelIdentityAndSettings({{ forceDrawerHydrate: isChannelChange }});
       applyKcAspectRatioUI(kcState.aspectRatio, false);
@@ -18628,7 +19852,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     if (btnEl) {{ btnEl.disabled = true; btnEl.textContent = "Re-Rolling..."; }}
     const targetClip = (kcState.draft.clips || [])[clipIndex - 1];
     try {{
-      const curProf = KC_PROFILES[kcState.profileId] || KC_PROFILES.realism_30step;
+      const curProf = KC_PROFILES[kcState.profileId] || KC_PROFILES.turbo_8step;
+      const effVm = targetClip ? resolveClipVoiceModeJS(targetClip) : "native";
+      const vsa = targetClip ? analyzeClipVoiceSwapJS(targetClip.references || [], effVm, targetClip.voice_swap) : {{ conflict: false, primaryBinding: null }};
       const res = await apiFetch(chApi("/reroll-clip"), {{
         method: "POST",
         headers: {{ "Content-Type": "application/json" }},
@@ -18643,6 +19869,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             targetClip.continuation &&
             !kcIsLegacyContinuation(targetClip.continuation)
           ) ? targetClip.continuation : undefined,
+          voice_mode: targetClip ? effVm : undefined,
+          voice_swap: (effVm === "voice_swap" && !vsa.conflict && vsa.primaryBinding) ? buildVoiceSwapPayloadFromBindingJS(vsa.primaryBinding) : undefined,
+          room_acoustics_preset: targetClip ? normalizeRoomAcousticsPresetJS(targetClip.room_acoustics_preset || "auto") : undefined,
+          situation: (targetClip && targetClip.situation) ? String(targetClip.situation) : undefined,
           dialogue_mode: targetClip ? effectiveKcDialogueMode(targetClip) : kcState.dialogueMode,
           dialogue_track: (targetClip && targetClip.dialogue_track) ? targetClip.dialogue_track : undefined,
           visual_style: getEpisodeVisualStyleInputJS(),
@@ -18824,7 +20054,49 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     $("ccClearRefsBtn").addEventListener("click", () => {{
       kcState.customClip.visualRefs = [];
       kcState.customClip.voiceRefs = [];
+      kcState.customClip.precisionOverride = false;
+      kcState.customClip.dialogueTrack = null;
+      kcState.customClip.roomAcousticsPreset = "auto";
+      kcState.customClip.legacyTimbreOpen = false;
       syncVisualStyleAndAutoProfileUI({{ skipComposerRender: true }});
+      renderCustomClipComposer();
+    }});
+  }}
+  if ($("ccRoomAcousticsSelect")) {{
+    $("ccRoomAcousticsSelect").addEventListener("change", () => {{
+      kcState.customClip.roomAcousticsPreset = normalizeRoomAcousticsPresetJS($("ccRoomAcousticsSelect").value);
+    }});
+  }}
+  if ($("ccPrecisionOverrideCheck")) {{
+    $("ccPrecisionOverrideCheck").addEventListener("change", () => {{
+      const turnOn = Boolean($("ccPrecisionOverrideCheck").checked);
+      kcState.customClip.precisionOverride = turnOn;
+      if (turnOn) {{
+        kcState.customClip.voiceRefs = [];
+        kcState.customClip.legacyTimbreOpen = false;
+        ensureComposerDialogueTrackJS();
+      }} else {{
+        kcState.customClip.dialogueTrack = null;
+      }}
+      renderCustomClipComposer();
+    }});
+  }}
+  if ($("ccSwitchToPrecisionBtn")) {{
+    $("ccSwitchToPrecisionBtn").addEventListener("click", () => {{
+      kcState.customClip.precisionOverride = true;
+      kcState.customClip.voiceRefs = [];
+      kcState.customClip.legacyTimbreOpen = false;
+      ensureComposerDialogueTrackJS();
+      renderCustomClipComposer();
+    }});
+  }}
+  if ($("ccLegacyTimbreDisclosure")) {{
+    $("ccLegacyTimbreDisclosure").addEventListener("toggle", () => {{
+      const isOpen = Boolean($("ccLegacyTimbreDisclosure").open);
+      kcState.customClip.legacyTimbreOpen = isOpen;
+      if (!isOpen && kcState.customClip.pickerTab === "voices" && !(kcState.customClip.voiceRefs || []).length) {{
+        kcState.customClip.pickerTab = "people";
+      }}
       renderCustomClipComposer();
     }});
   }}
@@ -19157,27 +20429,53 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }});
   }}
 
+  if ($("kcSwitchToBaseFromPrecisionBtn")) {{
+    $("kcSwitchToBaseFromPrecisionBtn").addEventListener("click", async () => {{
+      kcState.baseSteps = 20;
+      kcState.profileId = "base_20step";
+      applyKcProfileUI("base_20step");
+      try {{
+        const res = await apiFetch(chApi("/settings"), {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify({{ profile_id: "base_20step", steps: 20, base_steps: 20, strict: false }}),
+        }});
+        if (kcState.draft && res && res.sticky_render_profile) {{
+          kcState.draft.render_profile = res.sticky_render_profile;
+        }}
+        showAlert("Switched episode render profile to 20-Step Base (Max Detail).", "success", {{ autoHideMs: 3500 }});
+      }} catch (err) {{
+        showAlert(err.message || "Failed to persist 20-Step Base profile.", "error");
+      }}
+    }});
+  }}
+
   document.querySelectorAll("#kcProfileGrid .profile-card").forEach((card) => {{
     card.addEventListener("click", async () => {{
       let pid = card.dataset.profile;
-      const effStyle = getActiveEpisodeVisualStyleJS();
-      if (pid === "realism_30step" && effStyle.is_stylized) {{
-        pid = normalizeBaseStepsJS(kcState.baseSteps) === 20 ? "base_20step" : "base_30step";
+      if (pid === "base_20step") {{
+        kcState.baseSteps = 20;
+      }} else if (pid === "realism_30step") {{
+        const effStyle = getActiveEpisodeVisualStyleJS();
+        if (effStyle.is_stylized) {{
+          pid = normalizeBaseStepsJS(kcState.baseSteps) === 30 ? "base_30step" : "base_20step";
+        }}
       }}
+      const isBase = Boolean(KC_PROFILES[pid] && KC_PROFILES[pid].isBaseZeroLora);
       applyKcProfileUI(pid);
       try {{
-        await apiFetch(chApi("/settings"), {{
+        const res = await apiFetch(chApi("/settings"), {{
           method: "POST",
           headers: {{ "Content-Type": "application/json" }},
           body: JSON.stringify({{
             profile_id: pid,
-            steps: (KC_PROFILES[pid] && KC_PROFILES[pid].isBaseZeroLora) ? normalizeBaseStepsJS(kcState.baseSteps) : undefined,
+            steps: isBase ? normalizeBaseStepsJS(kcState.baseSteps) : undefined,
+            base_steps: isBase ? normalizeBaseStepsJS(kcState.baseSteps) : undefined,
             strict: false,
           }}),
         }});
-        if (kcState.draft) {{
-          const r = await apiFetch(chApi(""));
-          if (r && r.sticky_render_profile) kcState.draft.render_profile = r.sticky_render_profile;
+        if (kcState.draft && res && res.sticky_render_profile) {{
+          kcState.draft.render_profile = res.sticky_render_profile;
         }}
       }} catch (err) {{
         showAlert(err.message, "error");
@@ -19520,6 +20818,12 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   }});
   $("kcPublishBtn").addEventListener("click", async () => {{
     if (!kcState.draft) return;
+    const block = getDraftBlockingIssuesJS();
+    if (block.blocked) {{
+      showAlert(block.message, "error");
+      updateKcApproveBar();
+      return;
+    }}
     $("kcPublishBtn").disabled = true;
     try {{
       syncDraftPromptsForProfile(kcState.profileId);
@@ -19535,7 +20839,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         headers: {{ "Content-Type": "application/json" }},
         body: JSON.stringify({{ episode: kcState.draft }}),
       }});
-      const p = KC_PROFILES[kcState.profileId] || KC_PROFILES.realism_30step;
+      const p = KC_PROFILES[kcState.profileId] || KC_PROFILES.turbo_8step;
       showAlert(`Published ${{res.gcs_uri || res.object_path || res.drive_rel_path}} (${{res.verified_assets_count}} GCS assets verified). Ready for ${{p.notebookName}}!`, "success");
       await loadKnightcoreChannel(kcState.channelId);
     }} catch (err) {{
@@ -25287,7 +26591,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }}
     closeVocSendToClipModal();
     setStudioWorkspace("knightcore");
-    showAlert(`Attached take to Clip #${{clip.clip_index}} Dialogue Track (Audio-Guided Dialogue Lock Active).`, "success", {{ autoHideMs: 5000 }});
+    showAlert(`Attached take to Clip #${{clip.clip_index}} Precision Override — click Re-Compile Clip before publishing.`, "success", {{ autoHideMs: 5000 }});
   }}
 
   async function deleteVoiceStudioVoice(voice) {{
@@ -26246,6 +27550,12 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
   async function publishAndEnqueueEpisode() {{
     if (!kcState.draft || kcState.batchQueueing) return;
+    const block = getDraftBlockingIssuesJS();
+    if (block.blocked) {{
+      showAlert(block.message, "error", {{ persistent: true }});
+      updateKcApproveBar();
+      return;
+    }}
     kcState.batchQueueing = true;
     updateKcApproveBar();
     try {{
@@ -26257,7 +27567,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       kcState.draft.post_processing = {{
         watermark: {{ enabled: Boolean(kcState.watermarkEnabled), duration_sec: 3.0 }},
       }};
-      const p = KC_PROFILES[kcState.profileId] || KC_PROFILES.realism_30step;
+      const p = KC_PROFILES[kcState.profileId] || KC_PROFILES.turbo_8step;
       const payload = {{
         episode: kcState.draft,
         render_profile: kcState.profileId,
@@ -27318,6 +28628,129 @@ def _parse_strict_clip_index(raw_val: Any) -> int:
             details={"clip_index": n},
         )
     return n
+
+
+def _build_room_acoustics_ui_metadata() -> List[Dict[str, Any]]:
+    """
+    Canonical UI metadata for FS-046 Room Acoustics presets derived directly from
+    Part 1 SSOT `ROOM_ACOUSTICS_PRESET_SPECS` (zero duplicated DSP constants).
+    """
+    from platodoom.channels import ROOM_ACOUSTICS_PRESET_SPECS
+
+    return [
+        {"id": "auto", "display_label": "Auto / Subtle Room", "is_default": True},
+        {
+            "id": "subtle_room",
+            "display_label": str(ROOM_ACOUSTICS_PRESET_SPECS["subtle_room"]["display_label"]),
+            "is_default": False,
+        },
+        {
+            "id": "hallway",
+            "display_label": str(ROOM_ACOUSTICS_PRESET_SPECS["hallway"]["display_label"]),
+            "is_default": False,
+        },
+        {
+            "id": "outdoor",
+            "display_label": str(ROOM_ACOUSTICS_PRESET_SPECS["outdoor"]["display_label"]),
+            "is_default": False,
+        },
+        {
+            "id": "dry",
+            "display_label": str(ROOM_ACOUSTICS_PRESET_SPECS["dry"]["display_label"]),
+            "is_default": False,
+        },
+    ]
+
+
+def _inspect_episode_voice_and_staleness(
+    manifest: Mapping[str, Any],
+    *,
+    reject_stale: bool = True,
+) -> Dict[str, Any]:
+    """
+    Single-source-of-truth route pre-flight inspector enforcing FS-046 EC-11 stale-clip
+    blocking (`CLIP_NEEDS_RECOMPILE`) and computing `has_precision_override` /
+    `has_talking_clips` flags for Part 1 profile routing.
+    """
+    from platodoom.channels import (
+        evaluate_clip_recompile_status,
+        is_dialogue_track_locked,
+        resolve_clip_voice_mode,
+        resolve_effective_clip_dialogue_mode,
+    )
+
+    clips = manifest.get("clips") if isinstance(manifest, Mapping) and isinstance(manifest.get("clips"), list) else []
+    stale_indices: List[int] = []
+    stale_reasons: Dict[str, str] = {}
+    has_precision_override = False
+    has_talking_clips = False
+
+    for idx, c in enumerate(clips, start=1):
+        if not isinstance(c, Mapping):
+            continue
+        try:
+            ci = int(c.get("clip_index") or idx)
+        except (TypeError, ValueError):
+            ci = idx
+        if reject_stale:
+            st = evaluate_clip_recompile_status(c)
+            if st.get("needs_recompile"):
+                stale_indices.append(ci)
+                stale_reasons[str(ci)] = str(st.get("reason") or "clip_inputs_modified")
+        vmode = resolve_clip_voice_mode(c)
+        dt_locked = is_dialogue_track_locked(c.get("dialogue_track"))
+        dmode = resolve_effective_clip_dialogue_mode(c)
+        if vmode == "precision_override" or dt_locked:
+            has_precision_override = True
+        if vmode in ("voice_swap", "precision_override") or dt_locked or dmode == "dialogue_allowed":
+            has_talking_clips = True
+
+    if reject_stale and stale_indices:
+        clip_list_str = ", ".join(f"Clip {i}" for i in stale_indices)
+        raise FilmsValidationError(
+            "CLIP_NEEDS_RECOMPILE",
+            f"{clip_list_str} changed after compilation and must be re-compiled cleanly before publishing or rendering.",
+            status_code=400,
+            details={"stale_clip_indices": stale_indices, "reasons": stale_reasons},
+        )
+
+    return {
+        "has_precision_override": has_precision_override,
+        "has_talking_clips": has_talking_clips,
+    }
+
+
+def _resolve_episode_route_render_profile(
+    manifest: Mapping[str, Any],
+    *,
+    requested_profile: Any,
+    steps: Any,
+    channel_id: str,
+    env: Optional[Mapping[str, str]] = None,
+    reject_stale: bool = True,
+) -> Dict[str, Any]:
+    """
+    Resolves an episode's effective render profile via Part 1 SSOT
+    `resolve_effective_render_profile_for_style(...)` with `has_precision_override`
+    and `has_talking_clips` flags BEFORE delegating to `films_colab.py` or batch enqueue,
+    ensuring zero `r34l1sm` injection on talking clips and zero stale-clip launch bypasses.
+    """
+    from platodoom.channels import resolve_effective_render_profile_for_style
+
+    flags = _inspect_episode_voice_and_staleness(manifest, reject_stale=reject_stale)
+    eff_steps = steps
+    if eff_steps is None and isinstance(requested_profile, Mapping):
+        eff_steps = requested_profile.get("steps")
+    return resolve_effective_render_profile_for_style(
+        requested_profile,
+        visual_style=manifest.get("visual_style") if isinstance(manifest, Mapping) else None,
+        steps=eff_steps,
+        channel_id=channel_id,
+        env=env,
+        strict=True,
+        has_precision_override=flags["has_precision_override"],
+        has_talking_clips=flags["has_talking_clips"],
+    )
 
 
 def _parse_optional_numeric(
@@ -29121,10 +30554,15 @@ class FilmsLocalServer:
                                 gcs_st = owner._get_gcs_status(probe_remote=False)
                                 gcs_ready = bool(gcs_st.get("ready"))
                                 if gcs_ready:
+                                    from platodoom.channels import VALID_CLIP_VOICE_MODES
+
                                     store = owner._get_channel_store()
                                     payload = store.list_channel_assets(cid, env=owner.env)
                                     if isinstance(payload.get("voices"), list):
                                         payload["voices"] = [_enrich_voice_studio_voice(v) for v in payload["voices"]]
+                                    if ch_kind != CHANNEL_KIND_CHARACTER_SWAP:
+                                        payload["room_acoustics_presets"] = _build_room_acoustics_ui_metadata()
+                                        payload["valid_voice_modes"] = list(VALID_CLIP_VOICE_MODES)
                                     payload["authenticated"] = True
                                     payload["gcs_ready"] = True
                                     payload["gcs_status"] = gcs_st
@@ -29166,6 +30604,7 @@ class FilmsLocalServer:
                                             },
                                         )
                                     else:
+                                        from platodoom.channels import VALID_CLIP_VOICE_MODES
                                         from platodoom.visual_styles import list_visual_style_presets
 
                                         self._send_json(
@@ -29185,6 +30624,8 @@ class FilmsLocalServer:
                                                 "sticky_render_profile": prefs["sticky_render_profile"],
                                                 "render_profiles": list_render_profiles(channel_kind=CHANNEL_KIND_REF2VA),
                                                 "visual_style_presets": list_visual_style_presets(),
+                                                "room_acoustics_presets": _build_room_acoustics_ui_metadata(),
+                                                "valid_voice_modes": list(VALID_CLIP_VOICE_MODES),
                                                 "preferences": prefs,
                                                 "people": [],
                                                 "assets": [],
@@ -29395,9 +30836,11 @@ class FilmsLocalServer:
                                         ch_manifest["default_compiler_backend"] = prefs.get("compiler_backend", "agy-local")
                                         ch_manifest["default_mask_expansion_px"] = int(prefs.get("default_sam_expansion_px", 64))
                                     else:
+                                        from platodoom.visual_styles import DEFAULT_BASE_STEPS
+
                                         ch_manifest["aesthetic_vibe"] = prefs["aesthetic_vibe"]
                                         ch_manifest["default_visual_style"] = prefs.get("default_visual_style")
-                                        ch_manifest["base_steps"] = prefs.get("base_steps", 30)
+                                        ch_manifest["base_steps"] = prefs.get("base_steps", DEFAULT_BASE_STEPS)
                                         ch_manifest["dialogue_mode"] = prefs["dialogue_mode"]
                                         ch_manifest["music_mode"] = prefs["music_mode"]
                                         ch_manifest["episode_mode"] = prefs["episode_mode"]
@@ -29421,7 +30864,7 @@ class FilmsLocalServer:
                                             "use_realism_lora": srp["use_realism_lora"],
                                             "realism_lora_strength": srp["realism_lora_strength"],
                                             "realism_trigger_token": srp.get("realism_trigger_token", ""),
-                                            "steps": srp.get("steps", 30),
+                                            "steps": srp.get("steps", DEFAULT_BASE_STEPS),
                                         }
                                         ch_manifest["default_clip_count"] = prefs["default_clip_count"]
                                     from platodoom.watermark import normalize_watermark_config
@@ -29517,6 +30960,12 @@ class FilmsLocalServer:
                                     chain_from_previous=raw_chain,
                                     continuation=raw_cont,
                                     audio_policy=str(body.get("audio_policy") or "studio_dialogue_only"),
+                                    room_acoustics_preset=(
+                                        body.get("room_acoustics_preset")
+                                        if "room_acoustics_preset" in body
+                                        else "auto"
+                                    ),
+                                    scene_text=str(body.get("scene_text") or body.get("situation") or ""),
                                     force_reassemble=raw_force,
                                     gcs_output_prefix=body.get("gcs_output_prefix"),
                                 )
@@ -29571,7 +31020,7 @@ class FilmsLocalServer:
                                         f"Custom Clip Builder is only supported on Ref2VA Episode channels (channel '{cid}' is a Character Swap channel).",
                                         status_code=400,
                                     )
-                                from platodoom.channels import is_dialogue_track_locked
+                                from platodoom.channels import is_dialogue_track_locked, resolve_clip_voice_mode
                                 from platodoom.episode_compiler import compile_single_custom_clip
 
                                 body = dict(self._read_json_body(max_bytes=MAX_EPISODE_JSON_BODY_BYTES))
@@ -29584,18 +31033,29 @@ class FilmsLocalServer:
                                         )["manifest"]
                                     except Exception:
                                         pass
+                                raw_vis_refs = body.get("visual_references") or body.get("references") or []
                                 raw_dialogue_track = body.get("dialogue_track")
+                                raw_voice_swap = body.get("voice_swap")
+                                raw_voice_mode = body.get("voice_mode")
                                 req_dt_locked = is_dialogue_track_locked(raw_dialogue_track)
+                                req_voice_mode = resolve_clip_voice_mode(
+                                    raw_voice_mode,
+                                    visual_references=raw_vis_refs if isinstance(raw_vis_refs, list) else [],
+                                    voice_references=() if req_dt_locked else (body.get("voice_references") or []),
+                                    dialogue_track=raw_dialogue_track,
+                                    voice_swap=raw_voice_swap,
+                                )
+                                req_is_studio_voice = req_dt_locked or req_voice_mode in ("voice_swap", "precision_override")
                                 raw_req_dm = (
                                     "dialogue_allowed"
-                                    if req_dt_locked
+                                    if req_is_studio_voice
                                     else (
                                         body["dialogue_mode"]
                                         if ("dialogue_mode" in body and body["dialogue_mode"] is not None)
                                         else (prefs_curr.get("dialogue_mode") or "non_verbal_only")
                                     )
                                 )
-                                eff_voice_refs = [] if req_dt_locked else (body.get("voice_references") or [])
+                                eff_voice_refs = [] if req_is_studio_voice else (body.get("voice_references") or [])
                                 raw_req_frames = (
                                     body.get("num_frames")
                                     if ("num_frames" in body and body.get("num_frames") not in (None, ""))
@@ -29606,7 +31066,7 @@ class FilmsLocalServer:
                                 raw_continuation = body["continuation"] if "continuation" in body else None
                                 res = compile_single_custom_clip(
                                     channel_id=cid,
-                                    visual_references=body.get("visual_references") or body.get("references") or [],
+                                    visual_references=raw_vis_refs,
                                     voice_references=eff_voice_refs,
                                     situation=str(body.get("situation") or ""),
                                     raw_prompt=str(body.get("raw_prompt") or body.get("prompt") or ""),
@@ -29624,8 +31084,16 @@ class FilmsLocalServer:
                                     aspect_ratio=body.get("aspect_ratio") or prefs_curr.get("aspect_ratio"),
                                     steps=body.get("steps"),
                                     ref_image_size=body.get("ref_image_size"),
+                                    ref_image_max_edge_px=body.get("ref_image_max_edge_px"),
                                     dialogue_mode=raw_req_dm,
                                     dialogue_track=raw_dialogue_track,
+                                    voice_mode=raw_voice_mode,
+                                    voice_swap=raw_voice_swap,
+                                    room_acoustics_preset=(
+                                        body.get("room_acoustics_preset")
+                                        if "room_acoustics_preset" in body
+                                        else "auto"
+                                    ),
                                     music_mode=str(body.get("music_mode") or prefs_curr.get("music_mode") or "external_bed_only"),
                                     aesthetic_vibe=body.get("aesthetic_vibe") or ch_manifest.get("aesthetics_markdown") or ch_manifest.get("aesthetic_vibe"),
                                     clip_index=req_clip_index,
@@ -30008,51 +31476,79 @@ class FilmsLocalServer:
                                         f"Ref2VA clip reroll is not supported on Character Swap channel '{cid}'.",
                                         status_code=400,
                                     )
-                                from platodoom.channels import is_dialogue_track_locked
+                                from platodoom.channels import is_dialogue_track_locked, resolve_clip_voice_mode
                                 from platodoom.episode_compiler import reroll_single_clip
 
                                 body = dict(self._read_json_body(max_bytes=MAX_EPISODE_JSON_BODY_BYTES))
                                 ch_manifest = build_default_channel_manifest(cid, env=owner.env)
-                                if owner._get_gcs_status(probe_remote=False).get("ready"):
-                                    store = owner._get_channel_store()
+                                gcs_ready = bool(owner._get_gcs_status(probe_remote=False).get("ready"))
+                                store = owner._get_channel_store() if gcs_ready else None
+                                if gcs_ready and store is not None:
                                     try:
                                         ch_manifest = store.read_or_init_channel_manifest(
                                             cid, env=owner.env
                                         )["manifest"]
                                     except Exception:
                                         pass
-                                    draft_obj = body.get("draft") or body.get("episode")
-                                    draft_assets = (
-                                        draft_obj.get("assets")
-                                        if isinstance(draft_obj, Mapping)
-                                        else {}
-                                    )
-                                    try:
-                                        req_clip_idx = int(body.get("clip_index") or body.get("target_clip_index") or 0)
-                                    except (TypeError, ValueError):
-                                        req_clip_idx = 0
-                                    target_clip_obj = (
-                                        draft_obj["clips"][req_clip_idx - 1]
-                                        if (
-                                            isinstance(draft_obj, Mapping)
-                                            and isinstance(draft_obj.get("clips"), list)
-                                            and 1 <= req_clip_idx <= len(draft_obj["clips"])
-                                            and isinstance(draft_obj["clips"][req_clip_idx - 1], Mapping)
-                                        )
-                                        else None
-                                    )
+                                draft_obj = body.get("draft") or body.get("episode")
+                                draft_assets = (
+                                    draft_obj.get("assets")
+                                    if isinstance(draft_obj, Mapping)
+                                    else {}
+                                )
+                                try:
+                                    req_clip_idx = int(body.get("clip_index") or body.get("target_clip_index") or 0)
+                                except (TypeError, ValueError):
+                                    req_clip_idx = 0
+                                target_clip_obj = (
+                                    draft_obj["clips"][req_clip_idx - 1]
                                     if (
-                                        "dialogue_track" in body
-                                        and isinstance(target_clip_obj, dict)
-                                    ):
-                                        target_clip_obj["dialogue_track"] = body.get("dialogue_track")
-                                    target_is_dialogue_locked = (
-                                        (isinstance(target_clip_obj, Mapping) and is_dialogue_track_locked(target_clip_obj.get("dialogue_track")))
-                                        or is_dialogue_track_locked(body.get("dialogue_track"))
+                                        isinstance(draft_obj, Mapping)
+                                        and isinstance(draft_obj.get("clips"), list)
+                                        and 1 <= req_clip_idx <= len(draft_obj["clips"])
+                                        and isinstance(draft_obj["clips"][req_clip_idx - 1], Mapping)
                                     )
-                                    if target_is_dialogue_locked and isinstance(target_clip_obj, dict):
-                                        target_clip_obj["voice_references"] = []
-                                        target_clip_obj["dialogue_mode"] = "dialogue_allowed"
+                                    else None
+                                )
+                                if isinstance(target_clip_obj, dict):
+                                    if "dialogue_track" in body:
+                                        target_clip_obj["dialogue_track"] = body.get("dialogue_track")
+                                    if "voice_mode" in body:
+                                        target_clip_obj["voice_mode"] = body.get("voice_mode")
+                                    if "voice_swap" in body:
+                                        target_clip_obj["voice_swap"] = body.get("voice_swap")
+                                    if "room_acoustics_preset" in body:
+                                        target_clip_obj["room_acoustics_preset"] = body.get("room_acoustics_preset")
+                                    if "situation" in body and body.get("situation") is not None:
+                                        sit_str = str(body.get("situation") or "").strip()
+                                        target_clip_obj["situation"] = sit_str
+                                        if sit_str and not str(body.get("instruction") or "").strip():
+                                            body["instruction"] = sit_str
+                                        if sit_str and not bool(body.get("level2_enabled", True)) and not str(body.get("prompt") or "").strip():
+                                            body["prompt"] = sit_str
+                                target_is_dialogue_locked = (
+                                    (isinstance(target_clip_obj, Mapping) and is_dialogue_track_locked(target_clip_obj.get("dialogue_track")))
+                                    or is_dialogue_track_locked(body.get("dialogue_track"))
+                                )
+                                target_voice_mode = resolve_clip_voice_mode(
+                                    body.get("voice_mode") if "voice_mode" in body else (target_clip_obj.get("voice_mode") if isinstance(target_clip_obj, Mapping) else None),
+                                    visual_references=(target_clip_obj.get("references") or ()) if isinstance(target_clip_obj, Mapping) else (),
+                                    voice_references=() if target_is_dialogue_locked else ((target_clip_obj.get("voice_references") or ()) if isinstance(target_clip_obj, Mapping) else ()),
+                                    dialogue_track=body.get("dialogue_track") if "dialogue_track" in body else (target_clip_obj.get("dialogue_track") if isinstance(target_clip_obj, Mapping) else None),
+                                    voice_swap=body.get("voice_swap") if "voice_swap" in body else (target_clip_obj.get("voice_swap") if isinstance(target_clip_obj, Mapping) else None),
+                                )
+                                target_is_studio_voice = target_is_dialogue_locked or target_voice_mode in ("voice_swap", "precision_override")
+                                if target_is_studio_voice and isinstance(target_clip_obj, dict):
+                                    target_clip_obj["voice_references"] = []
+                                    target_clip_obj["dialogue_mode"] = "dialogue_allowed"
+                                    if target_is_dialogue_locked and target_voice_mode == "precision_override":
+                                        # Ensure reroll_single_clip pre-validation relaxes outgoing voice_mode
+                                        # alongside dialogue_track while restoring both from request body.
+                                        body.setdefault("voice_mode", "precision_override")
+                                        if "dialogue_track" not in body and isinstance(target_clip_obj.get("dialogue_track"), Mapping):
+                                            body["dialogue_track"] = copy.deepcopy(dict(target_clip_obj["dialogue_track"]))
+                                        target_clip_obj["needs_recompile"] = True
+                                if gcs_ready and store is not None:
                                     target_clip_has_refs = bool(
                                         isinstance(target_clip_obj, Mapping) and target_clip_obj.get("references")
                                     )
@@ -30087,7 +31583,7 @@ class FilmsLocalServer:
                                         "voices" not in body
                                         and not has_draft_voices
                                         and not target_has_explicit_voices_key
-                                        and not target_is_dialogue_locked
+                                        and not target_is_studio_voice
                                     ):
                                         try:
                                             vlist = store.list_reference_files(
@@ -30370,19 +31866,58 @@ class FilmsLocalServer:
                                 else:
                                     from platodoom.films_colab import launch_episode_on_colab
 
+                                    store = owner._get_channel_store()
                                     req_rp_launch = body.get("render_profile") or body.get("profile_id")
                                     if body.get("steps") is not None:
                                         if isinstance(req_rp_launch, Mapping):
                                             req_rp_launch = {**dict(req_rp_launch), "steps": body.get("steps")}
                                         elif isinstance(req_rp_launch, str) and req_rp_launch.strip():
                                             req_rp_launch = {"profile_id": req_rp_launch.strip(), "steps": body.get("steps")}
+                                    inline_manifest = body.get("episode") or body.get("draft")
+                                    eff_rp_launch = req_rp_launch
+                                    if isinstance(inline_manifest, Mapping) and inline_manifest:
+                                        eff_rp_launch = _resolve_episode_route_render_profile(
+                                            inline_manifest,
+                                            requested_profile=(
+                                                req_rp_launch
+                                                if req_rp_launch is not None
+                                                else inline_manifest.get("render_profile")
+                                            ),
+                                            steps=body.get("steps"),
+                                            channel_id=cid,
+                                            env=owner.env,
+                                            reject_stale=True,
+                                        )
+                                    elif body.get("episode_id"):
+                                        ep_id_chk = str(body.get("episode_id") or "").strip()
+                                        if ep_id_chk:
+                                            try:
+                                                loaded_ep_chk, _ = store._gcs().get_json(
+                                                    f"channels/{cid}/episodes/{ep_id_chk}/episode.json",
+                                                    default=None,
+                                                )
+                                            except Exception:
+                                                loaded_ep_chk = None
+                                            if isinstance(loaded_ep_chk, Mapping):
+                                                eff_rp_launch = _resolve_episode_route_render_profile(
+                                                    loaded_ep_chk,
+                                                    requested_profile=(
+                                                        req_rp_launch
+                                                        if req_rp_launch is not None
+                                                        else loaded_ep_chk.get("render_profile")
+                                                    ),
+                                                    steps=body.get("steps"),
+                                                    channel_id=cid,
+                                                    env=owner.env,
+                                                    reject_stale=True,
+                                                )
                                     res = launch_episode_on_colab(
-                                        owner._get_channel_store(),
+                                        store,
                                         cid,
                                         mode=str(body.get("mode") or "open_tab"),
                                         episode_id=body.get("episode_id"),
-                                        manifest=body.get("episode") or body.get("draft"),
-                                        render_profile=req_rp_launch,
+                                        manifest=inline_manifest,
+                                        render_profile=eff_rp_launch,
                                         reroll_clip=int(body.get("reroll_clip") or 0),
                                         publish_first=bool(body.get("publish_first", True)),
                                         headless=bool(body.get("headless", False)),
@@ -30467,28 +32002,19 @@ class FilmsLocalServer:
                                     else:
                                         ep_manifest = copy.deepcopy(body)
                                     ep_manifest["channel_id"] = cid
+                                    _inspect_episode_voice_and_staleness(ep_manifest, reject_stale=True)
                                     if body.get("render_profile") or body.get("profile_id"):
-                                        from platodoom.channels import resolve_render_profile
                                         from platodoom.films_colab import _align_manifest_for_target_profile
 
                                         raw_req_rp = body.get("render_profile") or body.get("profile_id")
-                                        if isinstance(raw_req_rp, Mapping):
-                                            req_prof = resolve_render_profile(
-                                                profile_id=raw_req_rp.get("profile_id") or raw_req_rp.get("render_profile_id"),
-                                                workflow_mode=raw_req_rp.get("workflow_mode"),
-                                                use_realism_lora=raw_req_rp.get("use_realism_lora"),
-                                                realism_lora_strength=raw_req_rp.get("realism_lora_strength"),
-                                                steps=body.get("steps") if body.get("steps") is not None else raw_req_rp.get("steps"),
-                                                channel_kind=CHANNEL_KIND_REF2VA,
-                                                strict=True,
-                                            )
-                                        else:
-                                            req_prof = resolve_render_profile(
-                                                str(raw_req_rp),
-                                                steps=body.get("steps"),
-                                                channel_kind=CHANNEL_KIND_REF2VA,
-                                                strict=True,
-                                            )
+                                        req_prof = _resolve_episode_route_render_profile(
+                                            ep_manifest,
+                                            requested_profile=raw_req_rp,
+                                            steps=body.get("steps"),
+                                            channel_id=cid,
+                                            env=owner.env,
+                                            reject_stale=True,
+                                        )
                                         ep_manifest = _align_manifest_for_target_profile(ep_manifest, req_prof)
                                     enq = enqueue_studio_episode_job(
                                         store,
@@ -30954,28 +32480,19 @@ class FilmsLocalServer:
                                 else:
                                     ep_manifest = copy.deepcopy(body)
                                 ep_manifest["channel_id"] = cid_req
+                                _inspect_episode_voice_and_staleness(ep_manifest, reject_stale=True)
                                 if body.get("render_profile") or body.get("profile_id"):
-                                    from platodoom.channels import CHANNEL_KIND_REF2VA, resolve_render_profile
                                     from platodoom.films_colab import _align_manifest_for_target_profile
 
                                     raw_req_rp = body.get("render_profile") or body.get("profile_id")
-                                    if isinstance(raw_req_rp, Mapping):
-                                        req_prof = resolve_render_profile(
-                                            profile_id=raw_req_rp.get("profile_id") or raw_req_rp.get("render_profile_id"),
-                                            workflow_mode=raw_req_rp.get("workflow_mode"),
-                                            use_realism_lora=raw_req_rp.get("use_realism_lora"),
-                                            realism_lora_strength=raw_req_rp.get("realism_lora_strength"),
-                                            steps=body.get("steps") if body.get("steps") is not None else raw_req_rp.get("steps"),
-                                            channel_kind=CHANNEL_KIND_REF2VA,
-                                            strict=True,
-                                        )
-                                    else:
-                                        req_prof = resolve_render_profile(
-                                            str(raw_req_rp),
-                                            steps=body.get("steps"),
-                                            channel_kind=CHANNEL_KIND_REF2VA,
-                                            strict=True,
-                                        )
+                                    req_prof = _resolve_episode_route_render_profile(
+                                        ep_manifest,
+                                        requested_profile=raw_req_rp,
+                                        steps=body.get("steps"),
+                                        channel_id=cid_req,
+                                        env=owner.env,
+                                        reject_stale=True,
+                                    )
                                     ep_manifest = _align_manifest_for_target_profile(ep_manifest, req_prof)
                                 enq = enqueue_studio_episode_job(
                                     store,
