@@ -36,6 +36,9 @@ from __future__ import annotations
 
 import copy
 from datetime import datetime, timezone
+import errno
+import fcntl
+import inspect
 import json
 import os
 from pathlib import Path
@@ -47,7 +50,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Callable, Dict, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from platodoom.channels import (
     CHANNEL_KIND_CHARACTER_SWAP,
@@ -2669,11 +2672,26 @@ CHARACTER_SWAP_BATCH_NOTEBOOK_NAME: str = "MiniMax_H3_Character_Swap_Batch.ipynb
 CHARACTER_SWAP_BATCH_BACKING_NOTEBOOK: str = "notebooks/MiniMax_H3_Character_Swap_Batch.ipynb"
 VALID_BATCH_QUEUE_KINDS: Tuple[str, ...] = ("episodes", "swap")
 
+DEFAULT_BATCH_AUTOCONTINUE_COOLDOWN_SEC: float = 45.0
+MIN_BATCH_AUTOCONTINUE_COOLDOWN_SEC: float = 30.0
+MAX_BATCH_AUTOCONTINUE_COOLDOWN_SEC: float = 60.0
+DEFAULT_BATCH_MAX_ZERO_PROGRESS_SESSIONS: int = 3
+BATCH_AUTOCONTINUE_CIRCUIT_OPEN_CODE: str = "BATCH_AUTOCONTINUE_CIRCUIT_OPEN"
+SUPERVISOR_ACTIVE_STATES: frozenset[str] = frozenset(
+    {"LAUNCHING_SESSION", "DRAINING_ACTIVE", "COOLDOWN"}
+)
+
 BATCH_RECEIPT_SENTINEL_RE = re.compile(r"PLATODOOM_BATCH_RECEIPT_JSON:(\{[^\r\n]+\})")
 
+_BATCH_LAUNCH_MUTEX = threading.Lock()
 _BATCH_AUTORUN_LOCK = threading.Lock()
 _BATCH_CANCEL_EVENTS: Dict[str, threading.Event] = {}
+_BATCH_COOLDOWN_WAKE_EVENTS: Dict[str, threading.Event] = {}
 _BATCH_WORKER_THREADS: Dict[str, threading.Thread] = {}
+_BATCH_SUPERVISOR_TIMERS: Dict[str, Dict[str, float]] = {
+    "episodes": {"session_started_mono": 0.0, "cooldown_deadline_mono": 0.0},
+    "swap": {"session_started_mono": 0.0, "cooldown_deadline_mono": 0.0},
+}
 _BATCH_SEQUENCE_CANCEL_EVENT: Optional[threading.Event] = None
 _BATCH_SEQUENCE_THREAD: Optional[threading.Thread] = None
 
@@ -2690,6 +2708,32 @@ def _new_batch_worker_slot(queue_kind: str) -> Dict[str, Any]:
         "worker_id": "",
         "active": False,
         "state": "idle",
+        "supervisor_state": "IDLE",
+        "auto_continue": False,
+        "session_number": 0,
+        "session_started_at": "",
+        "session_elapsed_sec": 0.0,
+        "session_soft_limit_sec": 36000,
+        "episodes_completed_this_run": 0,
+        "cumulative_episodes_completed": 0,
+        "clips_rendered_this_run": 0,
+        "cumulative_clips_rendered": 0,
+        "consecutive_zero_progress": 0,
+        "max_zero_progress_sessions": DEFAULT_BATCH_MAX_ZERO_PROGRESS_SESSIONS,
+        "circuit_open": False,
+        "circuit_breaker_open": False,
+        "circuit_reason": None,
+        "circuit_breaker_code": None,
+        "last_failures": [],
+        "last_failure_causes": [],
+        "cooldown_sec": DEFAULT_BATCH_AUTOCONTINUE_COOLDOWN_SEC,
+        "cooldown_remaining_sec": 0.0,
+        "next_launch_at": "",
+        "active_channel_id": None,
+        "active_episode_id": None,
+        "active_clip_index": 0,
+        "active_clip_total": 0,
+        "sessions_history": [],
         "mode": "",
         "notebook_name": nb_name,
         "colab_url": "",
@@ -2712,6 +2756,32 @@ def _new_batch_worker_slot(queue_kind: str) -> Dict[str, Any]:
 _BATCH_AUTORUN_STATE: Dict[str, Any] = {
     "active": False,
     "state": "idle",
+    "supervisor_state": "IDLE",
+    "auto_continue": False,
+    "session_number": 0,
+    "session_started_at": "",
+    "session_elapsed_sec": 0.0,
+    "session_soft_limit_sec": 36000,
+    "episodes_completed_this_run": 0,
+    "cumulative_episodes_completed": 0,
+    "clips_rendered_this_run": 0,
+    "cumulative_clips_rendered": 0,
+    "consecutive_zero_progress": 0,
+    "max_zero_progress_sessions": DEFAULT_BATCH_MAX_ZERO_PROGRESS_SESSIONS,
+    "circuit_open": False,
+    "circuit_breaker_open": False,
+    "circuit_reason": None,
+    "circuit_breaker_code": None,
+    "last_failures": [],
+    "last_failure_causes": [],
+    "cooldown_sec": DEFAULT_BATCH_AUTOCONTINUE_COOLDOWN_SEC,
+    "cooldown_remaining_sec": 0.0,
+    "next_launch_at": "",
+    "active_channel_id": None,
+    "active_episode_id": None,
+    "active_clip_index": 0,
+    "active_clip_total": 0,
+    "sessions_history": [],
     "mode": "",
     "noop": False,
     "message": "Idle — click Open Batch in Colab or Auto-Run Batch to drain waiting FIFO queues.",
@@ -2759,6 +2829,14 @@ def _resolve_batch_colab_settings(
         except (TypeError, ValueError):
             return default
 
+    raw_cd = _float_opt(
+        "PLATODOOM_BATCH_AUTOCONTINUE_COOLDOWN_SEC",
+        batch_cfg.get("auto_continue_cooldown_sec", DEFAULT_BATCH_AUTOCONTINUE_COOLDOWN_SEC),
+        DEFAULT_BATCH_AUTOCONTINUE_COOLDOWN_SEC,
+        minimum=MIN_BATCH_AUTOCONTINUE_COOLDOWN_SEC,
+    )
+    clamped_cd = min(MAX_BATCH_AUTOCONTINUE_COOLDOWN_SEC, max(MIN_BATCH_AUTOCONTINUE_COOLDOWN_SEC, raw_cd))
+
     return {
         "lease_ttl_sec": _int_opt(
             "PLATODOOM_BATCH_LEASE_TTL_SEC",
@@ -2796,7 +2874,121 @@ def _resolve_batch_colab_settings(
             20.0,
             minimum=5.0,
         ),
+        "auto_continue_cooldown_sec": round(clamped_cd, 3),
+        "auto_continue_max_zero_progress_sessions": _int_opt(
+            "PLATODOOM_BATCH_MAX_ZERO_PROGRESS_SESSIONS",
+            batch_cfg.get("auto_continue_max_zero_progress_sessions", DEFAULT_BATCH_MAX_ZERO_PROGRESS_SESSIONS),
+            DEFAULT_BATCH_MAX_ZERO_PROGRESS_SESSIONS,
+            minimum=1,
+        ),
     }
+
+
+def resolve_autocontinue_cooldown_sec(
+    cooldown_sec: Optional[float] = None,
+    *,
+    settings: Optional[Mapping[str, Any]] = None,
+    allow_short_for_test: bool = False,
+) -> float:
+    """
+    Validates and resolves the bounded Auto-Continue inter-session cooldown (`30–60 s`,
+    default `45.0 s`). Fails fast with `INVALID_COOLDOWN_SEC` on out-of-range explicit values.
+    """
+    if cooldown_sec is None:
+        raw_default = (
+            settings.get("auto_continue_cooldown_sec", DEFAULT_BATCH_AUTOCONTINUE_COOLDOWN_SEC)
+            if isinstance(settings, Mapping)
+            else DEFAULT_BATCH_AUTOCONTINUE_COOLDOWN_SEC
+        )
+        try:
+            val = float(raw_default)
+        except (TypeError, ValueError):
+            val = DEFAULT_BATCH_AUTOCONTINUE_COOLDOWN_SEC
+        return round(min(MAX_BATCH_AUTOCONTINUE_COOLDOWN_SEC, max(MIN_BATCH_AUTOCONTINUE_COOLDOWN_SEC, val)), 3)
+
+    try:
+        val = float(cooldown_sec)
+    except (TypeError, ValueError) as exc:
+        raise FilmsValidationError(
+            "INVALID_COOLDOWN_SEC",
+            f"Invalid Auto-Continue cooldown_sec {cooldown_sec!r}; expected a number between 30 and 60 seconds.",
+            status_code=400,
+        ) from exc
+
+    if val < 0.0 or val > MAX_BATCH_AUTOCONTINUE_COOLDOWN_SEC:
+        raise FilmsValidationError(
+            "INVALID_COOLDOWN_SEC",
+            f"Auto-Continue cooldown_sec must be <= {MAX_BATCH_AUTOCONTINUE_COOLDOWN_SEC:.0f}s and >= 0s; got {val}.",
+            status_code=400,
+        )
+    if (not allow_short_for_test) and val < MIN_BATCH_AUTOCONTINUE_COOLDOWN_SEC:
+        raise FilmsValidationError(
+            "INVALID_COOLDOWN_SEC",
+            (
+                f"Auto-Continue cooldown_sec must be between {MIN_BATCH_AUTOCONTINUE_COOLDOWN_SEC:.0f} and "
+                f"{MAX_BATCH_AUTOCONTINUE_COOLDOWN_SEC:.0f} seconds; got {val}."
+            ),
+            status_code=400,
+        )
+    return round(val, 3)
+
+
+def _acquire_batch_supervisor_flock(
+    queue_kind: str,
+    env: Optional[Mapping[str, str]] = None,
+) -> Optional[int]:
+    """
+    Non-blocking exclusive POSIX advisory lock at `<PLATODOOM_HOME>/locks/batch_supervisor_<queue_kind>.lock`
+    (`0o600` file, `0o700` dir) guaranteeing `<= 1` active supervisor per queue across local processes.
+    """
+    qkind = str(queue_kind or "episodes").strip().lower()
+    lock_dir = _resolve_platodoom_home(env=env) / "locks"
+    lock_path = (lock_dir / f"batch_supervisor_{qkind}.lock").resolve()
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(str(lock_path.parent), 0o700)
+    except OSError:
+        pass
+
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+        except (AttributeError, OSError):
+            pass
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, OSError) as exc:
+        err_no = getattr(exc, "errno", None)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        if isinstance(exc, BlockingIOError) or err_no in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+            return None
+        raise
+
+    payload = json.dumps({"pid": os.getpid(), "queue_kind": qkind, "started_at": _utc_now_iso()}) + "\n"
+    try:
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, payload.encode("utf-8"))
+        os.fsync(fd)
+    except OSError:
+        pass
+    return fd
+
+
+def _release_batch_supervisor_flock(fd: Optional[int]) -> None:
+    if fd is None:
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
 
 
 def _recompute_aggregate_batch_state_locked() -> None:
@@ -2806,6 +2998,92 @@ def _recompute_aggregate_batch_state_locked() -> None:
     any_active = bool(ep_w.get("active") or sw_w.get("active"))
     _BATCH_AUTORUN_STATE["active"] = any_active
     _BATCH_AUTORUN_STATE["updated_at"] = _utc_now_iso()
+
+    # Choose primary slot for single-valued telemetry (active episodes > active swap > non-idle episodes > non-idle swap > episodes)
+    if ep_w.get("active"):
+        primary = ep_w
+    elif sw_w.get("active"):
+        primary = sw_w
+    elif str(ep_w.get("supervisor_state") or "IDLE") != "IDLE":
+        primary = ep_w
+    elif str(sw_w.get("supervisor_state") or "IDLE") != "IDLE":
+        primary = sw_w
+    else:
+        primary = ep_w
+
+    sv_states = [
+        str(ep_w.get("supervisor_state") or "IDLE"),
+        str(sw_w.get("supervisor_state") or "IDLE"),
+    ]
+    if any_active:
+        if "DRAINING_ACTIVE" in sv_states:
+            agg_sv = "DRAINING_ACTIVE"
+        elif "LAUNCHING_SESSION" in sv_states:
+            agg_sv = "LAUNCHING_SESSION"
+        elif "COOLDOWN" in sv_states:
+            agg_sv = "COOLDOWN"
+        else:
+            agg_sv = str(primary.get("supervisor_state") or "DRAINING_ACTIVE")
+    else:
+        agg_sv = "IDLE"
+        for cand in ("HALTED_CIRCUIT_OPEN", "STOPPED_BY_USER", "PAUSED_BACKLOG_REMAINING", "COMPLETED_EMPTY"):
+            if cand in sv_states:
+                agg_sv = cand
+                break
+
+    ep_eps = int(ep_w.get("episodes_completed_this_run") or 0)
+    sw_eps = int(sw_w.get("episodes_completed_this_run") or 0)
+    total_eps = ep_eps + sw_eps
+    ep_clips = int(ep_w.get("clips_rendered_this_run") or 0)
+    sw_clips = int(sw_w.get("clips_rendered_this_run") or 0)
+    total_clips = ep_clips + sw_clips
+
+    circuit_slot = (
+        ep_w
+        if ep_w.get("circuit_open")
+        else (sw_w if sw_w.get("circuit_open") else primary)
+    )
+    circuit_open = bool(ep_w.get("circuit_open") or sw_w.get("circuit_open"))
+    circuit_reason = circuit_slot.get("circuit_reason") if circuit_open else None
+    circuit_code = (
+        circuit_slot.get("circuit_breaker_code") or BATCH_AUTOCONTINUE_CIRCUIT_OPEN_CODE
+        if circuit_open
+        else None
+    )
+    failures_list = list(circuit_slot.get("last_failures") or [])
+
+    _BATCH_AUTORUN_STATE["supervisor_state"] = agg_sv
+    _BATCH_AUTORUN_STATE["auto_continue"] = bool(ep_w.get("auto_continue") or sw_w.get("auto_continue"))
+    _BATCH_AUTORUN_STATE["session_number"] = int(primary.get("session_number") or 0)
+    _BATCH_AUTORUN_STATE["session_started_at"] = str(primary.get("session_started_at") or "")
+    _BATCH_AUTORUN_STATE["session_elapsed_sec"] = float(primary.get("session_elapsed_sec") or 0.0)
+    _BATCH_AUTORUN_STATE["session_soft_limit_sec"] = int(primary.get("session_soft_limit_sec") or 36000)
+    _BATCH_AUTORUN_STATE["episodes_completed_this_run"] = total_eps
+    _BATCH_AUTORUN_STATE["cumulative_episodes_completed"] = total_eps
+    _BATCH_AUTORUN_STATE["clips_rendered_this_run"] = total_clips
+    _BATCH_AUTORUN_STATE["cumulative_clips_rendered"] = total_clips
+    _BATCH_AUTORUN_STATE["consecutive_zero_progress"] = max(
+        int(ep_w.get("consecutive_zero_progress") or 0),
+        int(sw_w.get("consecutive_zero_progress") or 0),
+    )
+    _BATCH_AUTORUN_STATE["max_zero_progress_sessions"] = int(
+        primary.get("max_zero_progress_sessions") or DEFAULT_BATCH_MAX_ZERO_PROGRESS_SESSIONS
+    )
+    _BATCH_AUTORUN_STATE["circuit_open"] = circuit_open
+    _BATCH_AUTORUN_STATE["circuit_breaker_open"] = circuit_open
+    _BATCH_AUTORUN_STATE["circuit_reason"] = circuit_reason
+    _BATCH_AUTORUN_STATE["circuit_breaker_code"] = circuit_code
+    _BATCH_AUTORUN_STATE["last_failures"] = failures_list
+    _BATCH_AUTORUN_STATE["last_failure_causes"] = list(failures_list)
+    _BATCH_AUTORUN_STATE["cooldown_sec"] = float(primary.get("cooldown_sec") or DEFAULT_BATCH_AUTOCONTINUE_COOLDOWN_SEC)
+    _BATCH_AUTORUN_STATE["cooldown_remaining_sec"] = float(primary.get("cooldown_remaining_sec") or 0.0)
+    _BATCH_AUTORUN_STATE["next_launch_at"] = str(primary.get("next_launch_at") or "")
+    _BATCH_AUTORUN_STATE["active_channel_id"] = primary.get("active_channel_id")
+    _BATCH_AUTORUN_STATE["active_episode_id"] = primary.get("active_episode_id")
+    _BATCH_AUTORUN_STATE["active_clip_index"] = int(primary.get("active_clip_index") or 0)
+    _BATCH_AUTORUN_STATE["active_clip_total"] = int(primary.get("active_clip_total") or 0)
+    _BATCH_AUTORUN_STATE["sessions_history"] = list(primary.get("sessions_history") or [])
+
     if any_active:
         active_labels = []
         for qk in ("episodes", "swap"):
@@ -2837,13 +3115,117 @@ def _recompute_aggregate_batch_state_locked() -> None:
                 _BATCH_AUTORUN_STATE["message"] = " | ".join(done_msgs)
         elif "stopped" in states:
             _BATCH_AUTORUN_STATE["state"] = "stopped"
+            stop_msgs = [
+                f"{qk}: {workers[qk].get('message')}"
+                for qk in ("episodes", "swap")
+                if workers[qk].get("state") == "stopped"
+            ]
+            if stop_msgs:
+                _BATCH_AUTORUN_STATE["message"] = " | ".join(stop_msgs)
         elif "opened" in states:
             _BATCH_AUTORUN_STATE["state"] = "opened"
+        else:
+            _BATCH_AUTORUN_STATE["state"] = "idle"
 
 
-def get_batch_colab_autorun_status() -> Dict[str, Any]:
+def get_batch_colab_autorun_status(*, gcs: Optional[Any] = None) -> Dict[str, Any]:
+    """
+    Returns a deep snapshot of the batch Auto-Run supervisor status.
+    Computes live monotonic `session_elapsed_sec` and `cooldown_remaining_sec` ONLY while
+    actively draining or cooling down so consecutive idle snapshots stay strictly static (`==`).
+    When optional `gcs` is supplied, overlays live active episode/clip progress from GCS (`0` `get_json` reads).
+    """
     with _BATCH_AUTORUN_LOCK:
-        return copy.deepcopy(_BATCH_AUTORUN_STATE)
+        snap = copy.deepcopy(_BATCH_AUTORUN_STATE)
+        now_mono = time.monotonic()
+        workers = snap.get("workers") if isinstance(snap.get("workers"), dict) else {}
+        primary_qk: Optional[str] = None
+        for qk in ("episodes", "swap"):
+            slot = workers.get(qk)
+            if not isinstance(slot, dict):
+                continue
+            sv_st = str(slot.get("supervisor_state") or "IDLE")
+            timers = _BATCH_SUPERVISOR_TIMERS.get(qk) or {}
+            if sv_st in ("LAUNCHING_SESSION", "DRAINING_ACTIVE"):
+                if primary_qk is None:
+                    primary_qk = qk
+                start_m = float(timers.get("session_started_mono") or 0.0)
+                if start_m > 0.0:
+                    slot["session_elapsed_sec"] = round(max(0.0, now_mono - start_m), 2)
+                slot["cooldown_remaining_sec"] = 0.0
+            elif sv_st == "COOLDOWN":
+                if primary_qk is None:
+                    primary_qk = qk
+                dl_m = float(timers.get("cooldown_deadline_mono") or 0.0)
+                if dl_m > 0.0:
+                    slot["cooldown_remaining_sec"] = round(max(0.0, dl_m - now_mono), 2)
+        if primary_qk is not None and primary_qk in workers:
+            p_slot = workers[primary_qk]
+            snap["session_elapsed_sec"] = float(p_slot.get("session_elapsed_sec") or 0.0)
+            snap["cooldown_remaining_sec"] = float(p_slot.get("cooldown_remaining_sec") or 0.0)
+
+    if gcs is not None:
+        try:
+            from platodoom.batch_queue import snapshot_queue_progress
+
+            q_snap = snapshot_queue_progress(gcs, "episodes")
+            act = q_snap.get("active_job")
+            if isinstance(act, Mapping):
+                ep_slot = snap.get("workers", {}).get("episodes")
+                if isinstance(ep_slot, dict):
+                    ep_slot["active_channel_id"] = act.get("channel_id") or None
+                    ep_slot["active_episode_id"] = act.get("episode_id") or None
+                    ep_slot["active_clip_index"] = int(act.get("active_clip_index") or 0)
+                    ep_slot["active_clip_total"] = int(act.get("clip_count") or 0)
+                snap["active_channel_id"] = act.get("channel_id") or None
+                snap["active_episode_id"] = act.get("episode_id") or None
+                snap["active_clip_index"] = int(act.get("active_clip_index") or 0)
+                snap["active_clip_total"] = int(act.get("clip_count") or 0)
+                if not snap.get("active"):
+                    snap["remote_active_job"] = dict(act)
+        except Exception:
+            pass
+
+    return snap
+
+
+def set_batch_colab_auto_continue(
+    enabled: bool,
+    *,
+    queue_kind: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Atomically arms or disarms continuous multi-session Auto-Continue on targeted queue slot(s).
+    Disarming while in `COOLDOWN` immediately wakes the supervisor to exit cleanly into
+    `PAUSED_BACKLOG_REMAINING` with `0` further Colab launches.
+    """
+    target_kinds: Tuple[str, ...]
+    if queue_kind and str(queue_kind).strip().lower() not in ("all", "*"):
+        qk_norm = str(queue_kind).strip().lower()
+        if qk_norm not in VALID_BATCH_QUEUE_KINDS:
+            raise FilmsValidationError(
+                "INVALID_QUEUE_KIND",
+                f"Unsupported queue_kind '{queue_kind}'. Expected 'episodes', 'swap', or 'all'.",
+                status_code=400,
+            )
+        target_kinds = (qk_norm,)
+    else:
+        target_kinds = VALID_BATCH_QUEUE_KINDS
+
+    flag = bool(enabled)
+    with _BATCH_AUTORUN_LOCK:
+        for qk in target_kinds:
+            slot = _BATCH_AUTORUN_STATE["workers"].get(qk)
+            if isinstance(slot, dict):
+                slot["auto_continue"] = flag
+                slot["updated_at"] = _utc_now_iso()
+            if not flag:
+                wake_ev = _BATCH_COOLDOWN_WAKE_EVENTS.get(qk)
+                if wake_ev is not None:
+                    wake_ev.set()
+        _recompute_aggregate_batch_state_locked()
+
+    return get_batch_colab_autorun_status()
 
 
 def _update_batch_worker_state(queue_kind: str, run_id: str, **updates: Any) -> bool:
@@ -2854,6 +3236,23 @@ def _update_batch_worker_state(queue_kind: str, run_id: str, **updates: Any) -> 
         if run_id and slot.get("run_id") and slot.get("run_id") != run_id:
             return False
         slot.update(updates)
+        # Keep mirrored aliases in strict lockstep whenever either side updates
+        if "episodes_completed_this_run" in updates:
+            slot["cumulative_episodes_completed"] = int(updates["episodes_completed_this_run"])
+        elif "cumulative_episodes_completed" in updates:
+            slot["episodes_completed_this_run"] = int(updates["cumulative_episodes_completed"])
+        if "clips_rendered_this_run" in updates:
+            slot["cumulative_clips_rendered"] = int(updates["clips_rendered_this_run"])
+        elif "cumulative_clips_rendered" in updates:
+            slot["clips_rendered_this_run"] = int(updates["cumulative_clips_rendered"])
+        if "circuit_open" in updates:
+            slot["circuit_breaker_open"] = bool(updates["circuit_open"])
+        elif "circuit_breaker_open" in updates:
+            slot["circuit_open"] = bool(updates["circuit_breaker_open"])
+        if "last_failures" in updates:
+            slot["last_failure_causes"] = list(updates["last_failures"])
+        elif "last_failure_causes" in updates:
+            slot["last_failures"] = list(updates["last_failure_causes"])
         slot["updated_at"] = _utc_now_iso()
         _recompute_aggregate_batch_state_locked()
         return True
@@ -2864,6 +3263,10 @@ def stop_batch_colab_autorun(
     queue_kind: Optional[str] = None,
     wait_sec: float = 0.0,
 ) -> Dict[str, Any]:
+    """
+    Immediately disarms Auto-Continue, signals cancellation (waking any `COOLDOWN` sleep in
+    `< 50 ms`), prevents all further Colab launches, and leaves GCS checkpoints & queued jobs intact.
+    """
     target_kinds: Tuple[str, ...]
     if queue_kind and str(queue_kind).strip().lower() in VALID_BATCH_QUEUE_KINDS:
         target_kinds = (str(queue_kind).strip().lower(),)
@@ -2878,16 +3281,21 @@ def stop_batch_colab_autorun(
                 threads_to_join.append(_BATCH_SEQUENCE_THREAD)
         for qk in target_kinds:
             ev = _BATCH_CANCEL_EVENTS.get(qk)
+            wake_ev = _BATCH_COOLDOWN_WAKE_EVENTS.get(qk)
             th = _BATCH_WORKER_THREADS.get(qk)
             if ev is not None:
                 ev.set()
+            if wake_ev is not None:
+                wake_ev.set()
             if th is not None:
                 threads_to_join.append(th)
             slot = _BATCH_AUTORUN_STATE["workers"].get(qk)
-            if isinstance(slot, dict) and slot.get("active"):
-                slot["state"] = "stopping"
-                slot["message"] = f"Stopping {qk} batch Auto-Run and closing browser session..."
-                slot["updated_at"] = _utc_now_iso()
+            if isinstance(slot, dict):
+                slot["auto_continue"] = False
+                if slot.get("active"):
+                    slot["state"] = "stopping"
+                    slot["message"] = f"Stopping {qk} batch Auto-Run and disarming Auto-Continue..."
+                    slot["updated_at"] = _utc_now_iso()
         _recompute_aggregate_batch_state_locked()
 
     if wait_sec > 0:
@@ -3316,11 +3724,17 @@ def run_selenium_colab_batch_worker(
     max_runtime_sec: float = 39600.0,
     keepalive_interval_sec: float = 20.0,
     state_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    manage_slot_lifecycle: bool = True,
 ) -> Dict[str, Any]:
     """
     Executes a staged FIFO Batch Notebook inside an isolated per-queue Chromium/Brave
     Selenium session (`films_batch_<queue_kind>`) and monitors until `runtime.unassign()`
     receipt completion, session error, or operator cancellation.
+
+    When invoked by the continuous Auto-Continue supervisor (`manage_slot_lifecycle=False`),
+    only live progress telemetry (`cell_current`, `cell_total`, `kernel_state`, `output_tail`,
+    `colab_url`, `receipt`, `message`) is streamed while the supervisor exclusively owns
+    `active`, `state`, `supervisor_state`, and `finished_at` (eliminating inter-session flicker).
 
     Root-Cause Unassign Handling:
       Checks `combinedOutput` for `PLATODOOM_BATCH_RECEIPT_JSON:<json>` BEFORE evaluating
@@ -3340,9 +3754,16 @@ def run_selenium_colab_batch_worker(
     last_output_tail = ""
     last_colab_url = str(staged.get("colab_url") or "")
     final_state = "failed"
+    _lifecycle_keys = frozenset({"active", "state", "finished_at", "supervisor_state", "auto_continue"})
 
     def _emit_state(**fields: Any) -> None:
-        _update_batch_worker_state(qkind, run_id, **fields)
+        slot_fields = (
+            fields
+            if manage_slot_lifecycle
+            else {k: v for k, v in fields.items() if k not in _lifecycle_keys}
+        )
+        if slot_fields:
+            _update_batch_worker_state(qkind, run_id, **slot_fields)
         if callable(state_callback):
             try:
                 state_callback({"run_id": run_id, "queue_kind": qkind, "worker_id": worker_id, **fields})
@@ -3820,7 +4241,7 @@ def run_selenium_colab_batch_worker(
                 driver.quit()
             except Exception:
                 pass
-        if final_state == "stopped":
+        if final_state == "stopped" and manage_slot_lifecycle:
             _emit_state(
                 active=False,
                 state="stopped",
@@ -3847,6 +4268,737 @@ def _queue_requires_realism_preload(queue_kind: str, queue_demand_info: Mapping[
     return any(p in ("realism_30step", "final_30step_realism", "final_30step", "realism") for p in profiles)
 
 
+def _wait_cooldown_interruptible(
+    cooldown_sec: float,
+    cancel_event: threading.Event,
+    wake_event: threading.Event,
+    cooldown_wait_fn: Optional[Callable[..., Any]] = None,
+) -> None:
+    """
+    Waits `cooldown_sec` while waking in `< 50 ms` on either operator Stop (`cancel_event`)
+    or Auto-Continue disarm (`wake_event`). Supports deterministic test injection via `cooldown_wait_fn`.
+    """
+    if callable(cooldown_wait_fn):
+        try:
+            sig = inspect.signature(cooldown_wait_fn)
+            pos_params = [
+                p
+                for p in sig.parameters.values()
+                if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            ]
+            has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
+            if has_varargs or len(pos_params) >= 3:
+                cooldown_wait_fn(cooldown_sec, cancel_event, wake_event)
+            elif len(pos_params) == 2:
+                cooldown_wait_fn(cooldown_sec, cancel_event)
+            else:
+                cooldown_wait_fn(cooldown_sec)
+        except (TypeError, ValueError):
+            cooldown_wait_fn(cooldown_sec, cancel_event)
+        return
+
+    deadline = time.monotonic() + max(0.0, float(cooldown_sec))
+    while True:
+        if cancel_event.is_set() or wake_event.is_set():
+            return
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            return
+        cancel_event.wait(min(0.05, rem))
+
+
+def _invoke_batch_worker_runner(
+    target_runner: Callable[..., Any],
+    run_id: str,
+    cancel_event: threading.Event,
+    staged: Mapping[str, Any],
+    *,
+    headless: bool,
+    repo_dir: Optional[Path | str],
+    max_runtime_sec: float,
+    keepalive_interval_sec: float,
+    state_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+) -> Dict[str, Any]:
+    kwargs: Dict[str, Any] = {
+        "headless": bool(headless),
+        "repo_dir": repo_dir,
+        "max_runtime_sec": float(max_runtime_sec),
+        "keepalive_interval_sec": float(keepalive_interval_sec),
+    }
+    try:
+        sig = inspect.signature(target_runner)
+        params = sig.parameters
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if has_varkw or "manage_slot_lifecycle" in params:
+            kwargs["manage_slot_lifecycle"] = False
+        if state_callback is not None and (has_varkw or "state_callback" in params):
+            kwargs["state_callback"] = state_callback
+    except (TypeError, ValueError):
+        pass
+
+    res = target_runner(run_id, cancel_event, staged, **kwargs)
+    if isinstance(res, Mapping):
+        return dict(res)
+    return {"ok": True, "state": "completed", "receipt": None}
+
+
+def _run_single_queue_supervisor(
+    *,
+    store: ChannelGCSStore,
+    gcs: Any,
+    qk: str,
+    run_id: str,
+    cancel_event: threading.Event,
+    wake_event: threading.Event,
+    initial_staged: Dict[str, Any],
+    lock_fd: Optional[int],
+    target_runner: Callable[..., Any],
+    headless: bool,
+    repo_dir: Optional[Path | str],
+    config: Optional[Mapping[str, Any]],
+    env: Optional[Mapping[str, str]],
+    settings: Mapping[str, Any],
+    eff_cooldown_sec: float,
+    eff_max_zero: int,
+    cooldown_wait_fn: Optional[Callable[..., Any]] = None,
+    drive_sync_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+) -> None:
+    """
+    Deterministic multi-session Auto-Continue supervisor state machine for a single batch queue:
+      `LAUNCHING_SESSION` -> `DRAINING_ACTIVE` -> (reclaim dead worker + stale leases ->
+      GCS progress delta) -> `COMPLETED_EMPTY` / `PAUSED_BACKLOG_REMAINING` / `STOPPED_BY_USER` /
+      `HALTED_CIRCUIT_OPEN` (`BATCH_AUTOCONTINUE_CIRCUIT_OPEN`) / `COOLDOWN` -> next session.
+    """
+    from platodoom.batch_queue import (
+        compute_progress_delta,
+        inspect_queues_demand,
+        reclaim_jobs_for_dead_worker,
+        reclaim_or_fail_expired_leases,
+        snapshot_queue_progress,
+    )
+
+    max_runtime_sec = float(settings["session_soft_limit_sec"]) + 3600.0
+    keepalive_sec = float(settings["keepalive_interval_sec"])
+
+    session_number = 1
+    cur_staged: Optional[Dict[str, Any]] = dict(initial_staged)
+    cumulative_eps = 0
+    cumulative_clips = 0
+    zero_progress_streak = 0
+    last_failures: List[Dict[str, Any]] = []
+    sessions_history: List[Dict[str, Any]] = []
+
+    def _read_live_auto_continue() -> bool:
+        with _BATCH_AUTORUN_LOCK:
+            slot = _BATCH_AUTORUN_STATE["workers"].get(qk)
+            if isinstance(slot, dict) and slot.get("run_id") == run_id:
+                return bool(slot.get("auto_continue", False))
+            return False
+
+    def _clear_timers() -> None:
+        with _BATCH_AUTORUN_LOCK:
+            timers = _BATCH_SUPERVISOR_TIMERS.get(qk)
+            if isinstance(timers, dict):
+                timers["session_started_mono"] = 0.0
+                timers["cooldown_deadline_mono"] = 0.0
+
+    def _finalize_stopped(
+        *,
+        sess_elapsed: float = 0.0,
+        receipt: Optional[Mapping[str, Any]] = None,
+        msg: Optional[str] = None,
+    ) -> None:
+        _clear_timers()
+        _update_batch_worker_state(
+            qk,
+            run_id,
+            active=False,
+            state="stopped",
+            supervisor_state="STOPPED_BY_USER",
+            auto_continue=False,
+            session_number=session_number,
+            session_elapsed_sec=sess_elapsed,
+            episodes_completed_this_run=cumulative_eps,
+            clips_rendered_this_run=cumulative_clips,
+            consecutive_zero_progress=zero_progress_streak,
+            last_failures=list(last_failures),
+            sessions_history=list(sessions_history),
+            cooldown_remaining_sec=0.0,
+            next_launch_at="",
+            active_channel_id=None,
+            active_episode_id=None,
+            active_clip_index=0,
+            active_clip_total=0,
+            receipt=dict(receipt) if isinstance(receipt, Mapping) else receipt,
+            error=None,
+            error_code="CANCELLED",
+            message=msg or f"Batch '{qk}' runner stopped by operator (checkpoints & queued episodes preserved).",
+            finished_at=_utc_now_iso(),
+        )
+
+    def _finalize_circuit_open(
+        *,
+        sess_elapsed: float,
+        receipt: Optional[Mapping[str, Any]] = None,
+    ) -> None:
+        _clear_timers()
+        causes_summary = "; ".join(
+            f"Session #{f['session_number']} ({f['error_code']}): {f['error']}" for f in last_failures
+        )
+        reason = (
+            f"{BATCH_AUTOCONTINUE_CIRCUIT_OPEN_CODE}: Halted after {zero_progress_streak} consecutive "
+            f"zero-progress sessions — {causes_summary}"
+        )
+        _update_batch_worker_state(
+            qk,
+            run_id,
+            active=False,
+            state="failed",
+            supervisor_state="HALTED_CIRCUIT_OPEN",
+            auto_continue=False,
+            session_number=session_number,
+            session_elapsed_sec=sess_elapsed,
+            episodes_completed_this_run=cumulative_eps,
+            clips_rendered_this_run=cumulative_clips,
+            consecutive_zero_progress=zero_progress_streak,
+            circuit_open=True,
+            circuit_breaker_open=True,
+            circuit_breaker_code=BATCH_AUTOCONTINUE_CIRCUIT_OPEN_CODE,
+            circuit_reason=reason,
+            last_failures=list(last_failures),
+            sessions_history=list(sessions_history),
+            cooldown_remaining_sec=0.0,
+            next_launch_at="",
+            active_channel_id=None,
+            active_episode_id=None,
+            active_clip_index=0,
+            active_clip_total=0,
+            receipt=dict(receipt) if isinstance(receipt, Mapping) else receipt,
+            error_code=BATCH_AUTOCONTINUE_CIRCUIT_OPEN_CODE,
+            error=reason,
+            message=reason,
+            finished_at=_utc_now_iso(),
+        )
+
+    try:
+        while True:
+            if cancel_event.is_set():
+                _finalize_stopped()
+                return
+
+            # For Session >= 2, re-stage fresh notebook with fresh worker_id & updated LoRA preload
+            if cur_staged is None:
+                _update_batch_worker_state(
+                    qk,
+                    run_id,
+                    active=True,
+                    state="launching",
+                    supervisor_state="LAUNCHING_SESSION",
+                    session_number=session_number,
+                    cooldown_remaining_sec=0.0,
+                    next_launch_at="",
+                    message=f"Staging fresh notebook for '{qk}' Session #{session_number}...",
+                )
+                try:
+                    pre_demand = inspect_queues_demand(gcs)
+                    pre_q_info = pre_demand.get(qk) if isinstance(pre_demand.get(qk), Mapping) else {}
+                    if int(pre_q_info.get("eligible_gpu_count") or 0) <= 0:
+                        _clear_timers()
+                        _update_batch_worker_state(
+                            qk,
+                            run_id,
+                            active=False,
+                            state="completed",
+                            supervisor_state="COMPLETED_EMPTY",
+                            session_number=session_number - 1,
+                            episodes_completed_this_run=cumulative_eps,
+                            clips_rendered_this_run=cumulative_clips,
+                            consecutive_zero_progress=0,
+                            sessions_history=list(sessions_history),
+                            cooldown_remaining_sec=0.0,
+                            next_launch_at="",
+                            error=None,
+                            error_code=None,
+                            message=f"Batch '{qk}' backlog drained cleanly ({cumulative_eps} episode(s) completed).",
+                            finished_at=_utc_now_iso(),
+                        )
+                        return
+                    preload_turbo = _queue_requires_turbo_preload(qk, pre_q_info)
+                    cur_staged = stage_batch_colab_notebook(
+                        store,
+                        qk,
+                        preload_turbo_lora=preload_turbo,
+                        sync_to_drive=False,
+                        drive_sync_fn=drive_sync_fn,
+                        config=config,
+                        repo_dir=repo_dir,
+                        env=env,
+                    )
+                except Exception as stage_exc:
+                    if cancel_event.is_set():
+                        _finalize_stopped()
+                        return
+                    s_code = str(getattr(stage_exc, "code", None) or "NOTEBOOK_STAGE_FAILED")
+                    s_msg = str(stage_exc)
+                    zero_progress_streak += 1
+                    fail_entry = {
+                        "session_number": session_number,
+                        "worker_id": "",
+                        "error_code": s_code,
+                        "error": s_msg[:400],
+                        "stop_reason": "staging_error",
+                        "finished_at": _utc_now_iso(),
+                    }
+                    last_failures = (last_failures + [fail_entry])[-3:]
+                    sessions_history = (
+                        sessions_history
+                        + [
+                            {
+                                "session_number": session_number,
+                                "worker_id": "",
+                                "ok": False,
+                                "stop_reason": "staging_error",
+                                "error_code": s_code,
+                                "error": s_msg[:400],
+                                "episodes_completed_delta": 0,
+                                "clip_checkpoints_advanced_delta": 0,
+                                "made_progress": False,
+                                "elapsed_sec": 0.0,
+                                "finished_at": fail_entry["finished_at"],
+                            }
+                        ]
+                    )[-20:]
+                    live_ac = _read_live_auto_continue()
+                    if not live_ac:
+                        _clear_timers()
+                        _update_batch_worker_state(
+                            qk,
+                            run_id,
+                            active=False,
+                            state="failed",
+                            supervisor_state="PAUSED_BACKLOG_REMAINING",
+                            auto_continue=False,
+                            session_number=session_number,
+                            consecutive_zero_progress=zero_progress_streak,
+                            last_failures=list(last_failures),
+                            sessions_history=list(sessions_history),
+                            error_code=s_code,
+                            error=s_msg,
+                            message=f"Session #{session_number} staging failed ({s_code}): {s_msg}",
+                            finished_at=_utc_now_iso(),
+                        )
+                        return
+                    if zero_progress_streak >= eff_max_zero:
+                        _finalize_circuit_open(sess_elapsed=0.0, receipt=None)
+                        return
+                    # Cooldown before retrying staging
+                    wake_event.clear()
+                    next_iso = datetime.fromtimestamp(
+                        time.time() + eff_cooldown_sec, tz=timezone.utc
+                    ).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+                    with _BATCH_AUTORUN_LOCK:
+                        _BATCH_SUPERVISOR_TIMERS[qk]["session_started_mono"] = 0.0
+                        _BATCH_SUPERVISOR_TIMERS[qk]["cooldown_deadline_mono"] = time.monotonic() + eff_cooldown_sec
+                    _update_batch_worker_state(
+                        qk,
+                        run_id,
+                        active=True,
+                        state="cooldown",
+                        supervisor_state="COOLDOWN",
+                        session_number=session_number,
+                        consecutive_zero_progress=zero_progress_streak,
+                        last_failures=list(last_failures),
+                        sessions_history=list(sessions_history),
+                        cooldown_sec=eff_cooldown_sec,
+                        cooldown_remaining_sec=round(eff_cooldown_sec, 2),
+                        next_launch_at=next_iso,
+                        message=f"Staging failed ({s_code}); cooling down {eff_cooldown_sec:.0f}s before retry...",
+                    )
+                    _wait_cooldown_interruptible(eff_cooldown_sec, cancel_event, wake_event, cooldown_wait_fn)
+                    _clear_timers()
+                    if cancel_event.is_set():
+                        _finalize_stopped()
+                        return
+                    if not _read_live_auto_continue():
+                        _update_batch_worker_state(
+                            qk,
+                            run_id,
+                            active=False,
+                            state="failed",
+                            supervisor_state="PAUSED_BACKLOG_REMAINING",
+                            auto_continue=False,
+                            cooldown_remaining_sec=0.0,
+                            next_launch_at="",
+                            error_code=s_code,
+                            error=s_msg,
+                            message=f"Auto-Continue disarmed during cooldown after staging error ({s_code}).",
+                            finished_at=_utc_now_iso(),
+                        )
+                        return
+                    session_number += 1
+                    cur_staged = None
+                    continue
+
+            # Capture pre-session GCS progress snapshot
+            try:
+                before_snap = snapshot_queue_progress(gcs, qk)
+            except Exception:
+                before_snap = {
+                    "completed_ids": set(),
+                    "clips_done_by_job": {},
+                    "eligible_gpu_count": 0,
+                    "active_leased_count": 0,
+                    "active_job": None,
+                }
+
+            sess_start_mono = time.monotonic()
+            sess_started_iso = _utc_now_iso()
+            with _BATCH_AUTORUN_LOCK:
+                _BATCH_SUPERVISOR_TIMERS[qk]["session_started_mono"] = sess_start_mono
+                _BATCH_SUPERVISOR_TIMERS[qk]["cooldown_deadline_mono"] = 0.0
+
+            act_before = before_snap.get("active_job") if isinstance(before_snap.get("active_job"), Mapping) else None
+            _update_batch_worker_state(
+                qk,
+                run_id,
+                active=True,
+                state="running",
+                supervisor_state="DRAINING_ACTIVE",
+                session_number=session_number,
+                worker_id=str(cur_staged.get("worker_id") or ""),
+                notebook_name=str(cur_staged.get("notebook_name") or ""),
+                colab_url=str(cur_staged.get("colab_url") or ""),
+                download_url=str(cur_staged.get("download_url") or ""),
+                preload_turbo_lora=bool(cur_staged.get("preload_turbo_lora", False)),
+                session_started_at=sess_started_iso,
+                session_elapsed_sec=0.0,
+                cooldown_remaining_sec=0.0,
+                next_launch_at="",
+                active_channel_id=(act_before.get("channel_id") if act_before else None),
+                active_episode_id=(act_before.get("episode_id") if act_before else None),
+                active_clip_index=int(act_before.get("active_clip_index") or 0) if act_before else 0,
+                active_clip_total=int(act_before.get("clip_count") or 0) if act_before else 0,
+                error=None,
+                error_code=None,
+                message=f"Draining '{qk}' backlog — Session #{session_number} ({cur_staged.get('notebook_name')})...",
+            )
+
+            last_gcs_poll = {"mono": 0.0}
+
+            def _on_worker_state(_ev: Dict[str, Any]) -> None:
+                now_m = time.monotonic()
+                if (now_m - last_gcs_poll["mono"]) < 2.0:
+                    return
+                last_gcs_poll["mono"] = now_m
+                try:
+                    live_snap = snapshot_queue_progress(gcs, qk)
+                    act_live = live_snap.get("active_job")
+                    if isinstance(act_live, Mapping):
+                        _update_batch_worker_state(
+                            qk,
+                            run_id,
+                            active_channel_id=act_live.get("channel_id") or None,
+                            active_episode_id=act_live.get("episode_id") or None,
+                            active_clip_index=int(act_live.get("active_clip_index") or 0),
+                            active_clip_total=int(act_live.get("clip_count") or 0),
+                        )
+                except Exception:
+                    pass
+
+            try:
+                res = _invoke_batch_worker_runner(
+                    target_runner,
+                    run_id,
+                    cancel_event,
+                    cur_staged,
+                    headless=headless,
+                    repo_dir=repo_dir,
+                    max_runtime_sec=max_runtime_sec,
+                    keepalive_interval_sec=keepalive_sec,
+                    state_callback=_on_worker_state,
+                )
+            except Exception as worker_exc:
+                res = {
+                    "ok": False,
+                    "state": "failed",
+                    "error_code": str(getattr(worker_exc, "code", None) or "COLAB_WORKER_EXCEPTION"),
+                    "error": str(worker_exc),
+                    "receipt": None,
+                }
+
+            sess_elapsed = round(max(0.0, time.monotonic() - sess_start_mono), 2)
+            with _BATCH_AUTORUN_LOCK:
+                _BATCH_SUPERVISOR_TIMERS[qk]["session_started_mono"] = 0.0
+
+            ok_flag = bool(res.get("ok", True))
+            receipt = res.get("receipt") if isinstance(res.get("receipt"), Mapping) else None
+            err_code = str(res.get("error_code") or "").strip() or None
+            err_msg = str(res.get("error") or "").strip() or None
+            stop_reason = (
+                str(receipt.get("stop_reason") or "").strip()
+                if isinstance(receipt, Mapping)
+                else (str(res.get("stop_reason") or "").strip() or (err_code or ""))
+            )
+
+            # 1. Operator Stop takes immediate precedence (0 further launches)
+            if cancel_event.is_set() or str(res.get("state") or "").lower() == "stopped":
+                _finalize_stopped(sess_elapsed=sess_elapsed, receipt=receipt)
+                return
+
+            # 2. Abnormal exit -> immediately reclaim dead worker's exact unexpired lease (Trap T-01 / EC-07)
+            if (not ok_flag) or (receipt is None):
+                try:
+                    reclaim_jobs_for_dead_worker(
+                        gcs,
+                        str(cur_staged.get("worker_id") or ""),
+                        queue_kind=qk,
+                    )
+                except Exception:
+                    pass
+            try:
+                reclaim_or_fail_expired_leases(gcs)
+            except Exception:
+                pass
+
+            # 3. Post-session GCS progress snapshot & demand re-check
+            after_snap = snapshot_queue_progress(gcs, qk)
+            demand_post = inspect_queues_demand(gcs)
+            q_post = demand_post.get(qk) if isinstance(demand_post.get(qk), Mapping) else {}
+            eligible_remaining = int(q_post.get("eligible_gpu_count") or 0)
+            delta = compute_progress_delta(before_snap, after_snap, receipt=receipt)
+
+            cumulative_eps += int(delta["episodes_completed_delta"])
+            cumulative_clips += int(delta["clip_checkpoints_advanced_delta"])
+            sess_finished_iso = _utc_now_iso()
+            sessions_history = (
+                sessions_history
+                + [
+                    {
+                        "session_number": session_number,
+                        "worker_id": str(cur_staged.get("worker_id") or ""),
+                        "ok": ok_flag,
+                        "stop_reason": stop_reason,
+                        "error_code": err_code,
+                        "error": err_msg,
+                        "episodes_completed_delta": int(delta["episodes_completed_delta"]),
+                        "clip_checkpoints_advanced_delta": int(delta["clip_checkpoints_advanced_delta"]),
+                        "made_progress": bool(delta["made_progress"]),
+                        "elapsed_sec": sess_elapsed,
+                        "finished_at": sess_finished_iso,
+                    }
+                ]
+            )[-20:]
+
+            live_ac = _read_live_auto_continue()
+
+            # 4. Truth Table: Empty queue -> COMPLETED_EMPTY (0 further launches)
+            if eligible_remaining <= 0:
+                if ok_flag or delta["made_progress"]:
+                    zero_progress_streak = 0
+                final_legacy = "completed" if (ok_flag or cumulative_eps > 0 or delta["made_progress"]) else "failed"
+                done_msg = (
+                    str(res.get("message"))
+                    if (session_number == 1 and res.get("message") and final_legacy == "completed")
+                    else (
+                        f"Batch '{qk}' backlog drained cleanly across {session_number} session(s) "
+                        f"({cumulative_eps} episode(s), {cumulative_clips} clip checkpoint(s))."
+                        if final_legacy == "completed"
+                        else f"Batch '{qk}' exited with error ({err_code or 'FAILED'}): {err_msg or 'unknown error'}"
+                    )
+                )
+                _clear_timers()
+                _update_batch_worker_state(
+                    qk,
+                    run_id,
+                    active=False,
+                    state=final_legacy,
+                    supervisor_state="COMPLETED_EMPTY",
+                    session_number=session_number,
+                    session_elapsed_sec=sess_elapsed,
+                    episodes_completed_this_run=cumulative_eps,
+                    clips_rendered_this_run=cumulative_clips,
+                    consecutive_zero_progress=zero_progress_streak,
+                    last_failures=list(last_failures),
+                    sessions_history=list(sessions_history),
+                    cooldown_remaining_sec=0.0,
+                    next_launch_at="",
+                    active_channel_id=None,
+                    active_episode_id=None,
+                    active_clip_index=0,
+                    active_clip_total=0,
+                    receipt=dict(receipt) if isinstance(receipt, Mapping) else None,
+                    error=(None if final_legacy == "completed" else err_msg),
+                    error_code=(None if final_legacy == "completed" else err_code),
+                    message=done_msg,
+                    finished_at=sess_finished_iso,
+                )
+                return
+
+            # 5. Truth Table: Remaining backlog with Auto-Continue OFF -> PAUSED_BACKLOG_REMAINING
+            if not live_ac:
+                final_legacy = "completed" if ok_flag else "failed"
+                pause_msg = (
+                    f"Session #{session_number} completed; {eligible_remaining} episode(s) remain queued (Auto-Continue OFF)."
+                    if ok_flag
+                    else f"Session #{session_number} failed ({err_code or 'FAILED'}): {err_msg or 'worker error'} ({eligible_remaining} remaining)."
+                )
+                _clear_timers()
+                _update_batch_worker_state(
+                    qk,
+                    run_id,
+                    active=False,
+                    state=final_legacy,
+                    supervisor_state="PAUSED_BACKLOG_REMAINING",
+                    auto_continue=False,
+                    session_number=session_number,
+                    session_elapsed_sec=sess_elapsed,
+                    episodes_completed_this_run=cumulative_eps,
+                    clips_rendered_this_run=cumulative_clips,
+                    consecutive_zero_progress=zero_progress_streak,
+                    last_failures=list(last_failures),
+                    sessions_history=list(sessions_history),
+                    cooldown_remaining_sec=0.0,
+                    next_launch_at="",
+                    active_channel_id=None,
+                    active_episode_id=None,
+                    active_clip_index=0,
+                    active_clip_total=0,
+                    receipt=dict(receipt) if isinstance(receipt, Mapping) else None,
+                    error=(None if ok_flag else err_msg),
+                    error_code=(None if ok_flag else err_code),
+                    message=pause_msg,
+                    finished_at=sess_finished_iso,
+                )
+                return
+
+            # 6. Truth Table: Remaining backlog with Auto-Continue ON -> progress delta + 3-strike circuit breaker
+            if delta["made_progress"]:
+                zero_progress_streak = 0
+            else:
+                zero_progress_streak += 1
+                fail_entry = {
+                    "session_number": session_number,
+                    "worker_id": str(cur_staged.get("worker_id") or ""),
+                    "error_code": err_code or "ZERO_PROGRESS_SESSION",
+                    "error": (
+                        err_msg
+                        or f"Session #{session_number} exited with 0 episodes completed and 0 clip checkpoints advanced (stop_reason={stop_reason or 'unknown'})."
+                    )[:400],
+                    "stop_reason": stop_reason,
+                    "finished_at": sess_finished_iso,
+                }
+                last_failures = (last_failures + [fail_entry])[-3:]
+                if zero_progress_streak >= eff_max_zero:
+                    _finalize_circuit_open(sess_elapsed=sess_elapsed, receipt=receipt)
+                    return
+
+            # 7. Enter COOLDOWN (30-60s) before Session #(N+1)
+            wake_event.clear()
+            next_launch_iso = datetime.fromtimestamp(
+                time.time() + eff_cooldown_sec, tz=timezone.utc
+            ).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            with _BATCH_AUTORUN_LOCK:
+                _BATCH_SUPERVISOR_TIMERS[qk]["session_started_mono"] = 0.0
+                _BATCH_SUPERVISOR_TIMERS[qk]["cooldown_deadline_mono"] = time.monotonic() + eff_cooldown_sec
+
+            _update_batch_worker_state(
+                qk,
+                run_id,
+                active=True,
+                state="cooldown",
+                supervisor_state="COOLDOWN",
+                session_number=session_number,
+                session_elapsed_sec=sess_elapsed,
+                episodes_completed_this_run=cumulative_eps,
+                clips_rendered_this_run=cumulative_clips,
+                consecutive_zero_progress=zero_progress_streak,
+                last_failures=list(last_failures),
+                sessions_history=list(sessions_history),
+                cooldown_sec=eff_cooldown_sec,
+                cooldown_remaining_sec=round(eff_cooldown_sec, 2),
+                next_launch_at=next_launch_iso,
+                active_channel_id=None,
+                active_episode_id=None,
+                active_clip_index=0,
+                active_clip_total=0,
+                receipt=dict(receipt) if isinstance(receipt, Mapping) else None,
+                error=None,
+                error_code=None,
+                message=(
+                    f"Cooling down {eff_cooldown_sec:.0f}s before Session #{session_number + 1} "
+                    f"({eligible_remaining} episode(s) remaining)..."
+                ),
+            )
+
+            _wait_cooldown_interruptible(eff_cooldown_sec, cancel_event, wake_event, cooldown_wait_fn)
+            _clear_timers()
+
+            if cancel_event.is_set():
+                _finalize_stopped(sess_elapsed=sess_elapsed, receipt=receipt)
+                return
+
+            if not _read_live_auto_continue():
+                _update_batch_worker_state(
+                    qk,
+                    run_id,
+                    active=False,
+                    state=("completed" if ok_flag else "failed"),
+                    supervisor_state="PAUSED_BACKLOG_REMAINING",
+                    auto_continue=False,
+                    session_number=session_number,
+                    session_elapsed_sec=sess_elapsed,
+                    episodes_completed_this_run=cumulative_eps,
+                    clips_rendered_this_run=cumulative_clips,
+                    consecutive_zero_progress=zero_progress_streak,
+                    last_failures=list(last_failures),
+                    sessions_history=list(sessions_history),
+                    cooldown_remaining_sec=0.0,
+                    next_launch_at="",
+                    message=(
+                        f"Auto-Continue disarmed during cooldown; paused cleanly with "
+                        f"{eligible_remaining} queued episode(s)."
+                    ),
+                    finished_at=_utc_now_iso(),
+                )
+                return
+
+            # Post-cooldown empty check (in case operator cancelled remaining jobs during cooldown)
+            try:
+                reclaim_or_fail_expired_leases(gcs)
+            except Exception:
+                pass
+            demand_after_cd = inspect_queues_demand(gcs)
+            rem_after_cd = int(((demand_after_cd.get(qk) or {}).get("eligible_gpu_count")) or 0)
+            if rem_after_cd <= 0:
+                _update_batch_worker_state(
+                    qk,
+                    run_id,
+                    active=False,
+                    state="completed",
+                    supervisor_state="COMPLETED_EMPTY",
+                    session_number=session_number,
+                    session_elapsed_sec=sess_elapsed,
+                    episodes_completed_this_run=cumulative_eps,
+                    clips_rendered_this_run=cumulative_clips,
+                    consecutive_zero_progress=0,
+                    last_failures=list(last_failures),
+                    sessions_history=list(sessions_history),
+                    cooldown_remaining_sec=0.0,
+                    next_launch_at="",
+                    error=None,
+                    error_code=None,
+                    message=f"Batch '{qk}' backlog became empty during cooldown — 0 wasted boots.",
+                    finished_at=_utc_now_iso(),
+                )
+                return
+
+            session_number += 1
+            cur_staged = None
+    finally:
+        _clear_timers()
+        _release_batch_supervisor_flock(lock_fd)
+
+
 def launch_conditional_batch_on_colab(
     store: ChannelGCSStore,
     *,
@@ -3858,15 +5010,23 @@ def launch_conditional_batch_on_colab(
     env: Optional[Mapping[str, str]] = None,
     worker_fn: Optional[Callable[..., Any]] = None,
     drive_sync_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+    auto_continue: bool = False,
+    cooldown_sec: Optional[float] = None,
+    max_zero_progress_sessions: Optional[int] = None,
+    cooldown_wait_fn: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
     """
     Smart Conditional Batch Launcher for `platodoom films` ("Open Batch in Colab ↗" / "Auto-Run Batch ▶").
 
-    1. Executes `inspect_queues_demand(gcs)` (`<= 3 s`, metadata-only covering index).
-    2. If zero eligible GPU jobs exist in the requested queue(s), returns immediately with
-       `noop=True` and `"Both batch queues are empty — no Colab GPU launched"` (`0` browser/GPU boots).
-    3. Stages and launches ONLY the `{FIFO Batch Notebook}`(s) whose queue has waiting jobs,
-       honoring `colab.max_concurrent_sessions` while keeping Direct Studio Runs 100% isolated.
+    1. Serializes launches via `_BATCH_LAUNCH_MUTEX` + per-queue advisory POSIX flock so duplicate
+       or rapid concurrent starts return idempotently (`already_running=True`, `0` killed sessions,
+       `0` duplicate Colab launches).
+    2. Executes `inspect_queues_demand(gcs)` (`<= 3 s`, metadata-only covering index).
+    3. If zero eligible GPU jobs exist in the requested queue(s), returns immediately with
+       `noop=True` (`0` browser/GPU boots), preserving remote-worker awareness (`remote_active=True`).
+    4. Stages and launches ONLY the `{FIFO Batch Notebook}`(s) whose queue has waiting jobs,
+       supporting continuous multi-session Auto-Continue (`auto_continue=True`), bounded `30–60 s`
+       cooldown, and the `3`-consecutive zero-progress circuit breaker (`BATCH_AUTOCONTINUE_CIRCUIT_OPEN`).
     """
     global _BATCH_SEQUENCE_CANCEL_EVENT, _BATCH_SEQUENCE_THREAD
 
@@ -3892,288 +5052,412 @@ def launch_conditional_batch_on_colab(
 
     eff_env = dict(env) if env is not None else store._eff_env()
     settings = _resolve_batch_colab_settings(config=config, env=eff_env)
-    gcs = store._gcs()
-    gcs.require_bucket()
-
-    demand = inspect_queues_demand(gcs)
-    candidate_kinds: Tuple[str, ...] = (
-        ("episodes", "swap") if qfilter == "all" else (qfilter,)
+    eff_cooldown_sec = resolve_autocontinue_cooldown_sec(
+        cooldown_sec,
+        settings=settings,
+        allow_short_for_test=False,
+    )
+    eff_max_zero = (
+        max(1, int(max_zero_progress_sessions))
+        if max_zero_progress_sessions is not None
+        else int(settings["auto_continue_max_zero_progress_sessions"])
     )
 
-    eligible_targets = []
-    for qk in candidate_kinds:
-        q_info = demand.get(qk) if isinstance(demand.get(qk), Mapping) else {}
-        if int(q_info.get("eligible_gpu_count") or 0) > 0:
-            eligible_targets.append((qk, q_info))
+    gcs = store._gcs()
+    gcs.require_bucket()
+    candidate_kinds: Tuple[str, ...] = ("episodes", "swap") if qfilter == "all" else (qfilter,)
 
-    if not eligible_targets:
-        noop_msg = (
-            "Both batch queues are empty — no Colab GPU launched"
-            if qfilter == "all"
-            else f"Batch queue '{qfilter}' is empty — no Colab GPU launched"
-        )
-        with _BATCH_AUTORUN_LOCK:
-            _BATCH_AUTORUN_STATE["noop"] = True
-            _BATCH_AUTORUN_STATE["last_demand_ms"] = float(demand.get("elapsed_ms") or 0.0)
-            if not _BATCH_AUTORUN_STATE.get("active"):
-                _BATCH_AUTORUN_STATE["state"] = "idle"
-                _BATCH_AUTORUN_STATE["message"] = noop_msg
-                _BATCH_AUTORUN_STATE["updated_at"] = _utc_now_iso()
-        return {
-            "ok": True,
-            "mode": eff_mode,
-            "noop": True,
-            "launched": [],
-            "staged": [],
-            "demand": demand,
-            "message": noop_msg,
-            "batch_autorun": get_batch_colab_autorun_status(),
-        }
+    with _BATCH_LAUNCH_MUTEX:
+        # 1. Idempotent Single-Supervisor Check BEFORE staging or touching active workers (EC-14)
+        if eff_mode == "autorun":
+            with _BATCH_AUTORUN_LOCK:
+                already_active_kinds = [
+                    qk
+                    for qk in candidate_kinds
+                    if bool(_BATCH_AUTORUN_STATE["workers"][qk].get("active"))
+                    or str(_BATCH_AUTORUN_STATE["workers"][qk].get("supervisor_state") or "IDLE")
+                    in SUPERVISOR_ACTIVE_STATES
+                ]
+            if already_active_kinds:
+                demand_now = inspect_queues_demand(gcs)
+                return {
+                    "ok": True,
+                    "mode": "autorun",
+                    "noop": False,
+                    "already_running": True,
+                    "launched": [],
+                    "staged": [],
+                    "demand": demand_now,
+                    "message": (
+                        f"Batch backlog supervisor is already active for {', '.join(already_active_kinds)} "
+                        "— returning live status (0 duplicate Colab launches)."
+                    ),
+                    "batch_autorun": get_batch_colab_autorun_status(gcs=gcs),
+                }
 
-    # Only check Selenium/Brave/Auth AFTER confirming non-empty GPU demand!
-    if eff_mode == "autorun" and worker_fn is None:
-        _preflight_autorun_environment()
+        demand = inspect_queues_demand(gcs)
+        eligible_targets = []
+        for qk in candidate_kinds:
+            q_info = demand.get(qk) if isinstance(demand.get(qk), Mapping) else {}
+            if int(q_info.get("eligible_gpu_count") or 0) > 0:
+                eligible_targets.append((qk, q_info))
 
-    staged_list = []
-    for qk, q_info in eligible_targets:
-        preload_turbo = _queue_requires_turbo_preload(qk, q_info)
-        staged_item = stage_batch_colab_notebook(
-            store,
-            qk,
-            preload_turbo_lora=preload_turbo,
-            sync_to_drive=(eff_mode == "open_tab"),
-            drive_sync_fn=drive_sync_fn,
-            config=config,
-            repo_dir=repo_dir,
-            env=eff_env,
-        )
-        staged_list.append(staged_item)
+        if not eligible_targets:
+            active_leased_total = sum(
+                int((demand.get(qk) or {}).get("active_leased_count") or 0)
+                for qk in candidate_kinds
+                if isinstance(demand.get(qk), Mapping)
+            )
+            remote_active = active_leased_total > 0
+            if remote_active:
+                noop_msg = (
+                    f"A remote Colab batch worker is already draining {active_leased_total} active job(s) "
+                    "— no duplicate Colab GPU launched"
+                )
+            else:
+                noop_msg = (
+                    "Both batch queues are empty — no Colab GPU launched"
+                    if qfilter == "all"
+                    else f"Batch queue '{qfilter}' is empty — no Colab GPU launched"
+                )
+            with _BATCH_AUTORUN_LOCK:
+                _BATCH_AUTORUN_STATE["noop"] = True
+                _BATCH_AUTORUN_STATE["last_demand_ms"] = float(demand.get("elapsed_ms") or 0.0)
+                if not _BATCH_AUTORUN_STATE.get("active"):
+                    _BATCH_AUTORUN_STATE["state"] = "idle"
+                    _BATCH_AUTORUN_STATE["message"] = noop_msg
+                    _BATCH_AUTORUN_STATE["updated_at"] = _utc_now_iso()
+            return {
+                "ok": True,
+                "mode": eff_mode,
+                "noop": True,
+                "already_running": False,
+                "remote_active": remote_active,
+                "launched": [],
+                "staged": [],
+                "demand": demand,
+                "message": noop_msg,
+                "batch_autorun": get_batch_colab_autorun_status(gcs=gcs if remote_active else None),
+            }
 
-    launched_kinds = [s["queue_kind"] for s in staged_list]
-    now_iso = _utc_now_iso()
+        # Only check Selenium/Brave/Auth AFTER confirming non-empty GPU demand!
+        if eff_mode == "autorun" and worker_fn is None:
+            _preflight_autorun_environment()
 
-    if eff_mode == "open_tab":
-        with _BATCH_AUTORUN_LOCK:
-            _BATCH_AUTORUN_STATE["noop"] = False
-            _BATCH_AUTORUN_STATE["mode"] = "open_tab"
-            _BATCH_AUTORUN_STATE["last_demand_ms"] = float(demand.get("elapsed_ms") or 0.0)
-            for st_item in staged_list:
-                qk = st_item["queue_kind"]
-                slot = _BATCH_AUTORUN_STATE["workers"][qk]
-                if not slot.get("active"):
+        # Acquire per-queue cross-process advisory locks BEFORE staging/spawning in autorun mode
+        acquired_flocks: Dict[str, int] = {}
+        if eff_mode == "autorun":
+            blocked_kinds: List[str] = []
+            for qk, _ in eligible_targets:
+                fd = _acquire_batch_supervisor_flock(qk, env=eff_env)
+                if fd is None:
+                    blocked_kinds.append(qk)
+                else:
+                    acquired_flocks[qk] = fd
+            if blocked_kinds:
+                for fd in acquired_flocks.values():
+                    _release_batch_supervisor_flock(fd)
+                return {
+                    "ok": True,
+                    "mode": "autorun",
+                    "noop": False,
+                    "already_running": True,
+                    "launched": [],
+                    "staged": [],
+                    "demand": demand,
+                    "message": (
+                        f"Another local process already holds the batch supervisor lock for "
+                        f"{', '.join(blocked_kinds)} — skipping duplicate launch."
+                    ),
+                    "batch_autorun": get_batch_colab_autorun_status(gcs=gcs),
+                }
+
+        try:
+            staged_list = []
+            for qk, q_info in eligible_targets:
+                preload_turbo = _queue_requires_turbo_preload(qk, q_info)
+                staged_item = stage_batch_colab_notebook(
+                    store,
+                    qk,
+                    preload_turbo_lora=preload_turbo,
+                    sync_to_drive=(eff_mode == "open_tab"),
+                    drive_sync_fn=drive_sync_fn,
+                    config=config,
+                    repo_dir=repo_dir,
+                    env=eff_env,
+                )
+                staged_list.append(staged_item)
+        except Exception:
+            for fd in acquired_flocks.values():
+                _release_batch_supervisor_flock(fd)
+            raise
+
+        launched_kinds = [s["queue_kind"] for s in staged_list]
+        now_iso = _utc_now_iso()
+
+        if eff_mode == "open_tab":
+            with _BATCH_AUTORUN_LOCK:
+                _BATCH_AUTORUN_STATE["noop"] = False
+                _BATCH_AUTORUN_STATE["mode"] = "open_tab"
+                _BATCH_AUTORUN_STATE["last_demand_ms"] = float(demand.get("elapsed_ms") or 0.0)
+                for st_item in staged_list:
+                    qk = st_item["queue_kind"]
+                    slot = _BATCH_AUTORUN_STATE["workers"][qk]
+                    if not slot.get("active"):
+                        slot.update(
+                            {
+                                "run_id": f"btab_{secrets.token_hex(4)}",
+                                "worker_id": st_item["worker_id"],
+                                "active": False,
+                                "state": "opened",
+                                "mode": "open_tab",
+                                "notebook_name": st_item["notebook_name"],
+                                "colab_url": st_item["colab_url"],
+                                "download_url": st_item["download_url"],
+                                "preload_turbo_lora": st_item["preload_turbo_lora"],
+                                "message": (
+                                    f"Synced {st_item['notebook_name']} for '{qk}' queue to Google Drive. "
+                                    "Opened in Colab — click Runtime -> Run all."
+                                ),
+                                "error": None,
+                                "error_code": None,
+                                "started_at": now_iso,
+                                "updated_at": now_iso,
+                                "finished_at": now_iso,
+                            }
+                        )
+                _recompute_aggregate_batch_state_locked()
+
+            nb_names = ", ".join(s["notebook_name"] for s in staged_list)
+            return {
+                "ok": True,
+                "mode": "open_tab",
+                "noop": False,
+                "already_running": False,
+                "launched": launched_kinds,
+                "staged": staged_list,
+                "colab_url": staged_list[0]["colab_url"],
+                "download_url": staged_list[0]["download_url"],
+                "demand": demand,
+                "message": f"Synced {nb_names} to Google Drive for non-empty queue(s): {', '.join(launched_kinds)}.",
+                "batch_autorun": get_batch_colab_autorun_status(),
+            }
+
+        target_runner = worker_fn if worker_fn is not None else run_selenium_colab_batch_worker
+        max_sessions = max(1, int(settings["max_concurrent_sessions"]))
+        soft_limit_sec = int(settings["session_soft_limit_sec"])
+
+        def _init_slot_dict(
+            r_id: str,
+            st_item: Mapping[str, Any],
+            *,
+            state_str: str,
+            msg: str,
+        ) -> Dict[str, Any]:
+            return {
+                "run_id": r_id,
+                "worker_id": st_item["worker_id"],
+                "active": True,
+                "state": state_str,
+                "supervisor_state": "LAUNCHING_SESSION",
+                "auto_continue": bool(auto_continue),
+                "session_number": 1,
+                "session_started_at": "",
+                "session_elapsed_sec": 0.0,
+                "session_soft_limit_sec": soft_limit_sec,
+                "episodes_completed_this_run": 0,
+                "cumulative_episodes_completed": 0,
+                "clips_rendered_this_run": 0,
+                "cumulative_clips_rendered": 0,
+                "consecutive_zero_progress": 0,
+                "max_zero_progress_sessions": eff_max_zero,
+                "circuit_open": False,
+                "circuit_breaker_open": False,
+                "circuit_reason": None,
+                "circuit_breaker_code": None,
+                "last_failures": [],
+                "last_failure_causes": [],
+                "cooldown_sec": eff_cooldown_sec,
+                "cooldown_remaining_sec": 0.0,
+                "next_launch_at": "",
+                "active_channel_id": None,
+                "active_episode_id": None,
+                "active_clip_index": 0,
+                "active_clip_total": 0,
+                "sessions_history": [],
+                "mode": "autorun",
+                "notebook_name": st_item["notebook_name"],
+                "colab_url": st_item["colab_url"],
+                "download_url": st_item["download_url"],
+                "preload_turbo_lora": st_item["preload_turbo_lora"],
+                "cell_current": 0,
+                "cell_total": 0,
+                "kernel_state": "",
+                "message": msg,
+                "error": None,
+                "error_code": None,
+                "output_tail": "",
+                "receipt": None,
+                "started_at": now_iso,
+                "updated_at": now_iso,
+                "finished_at": "",
+            }
+
+        if len(staged_list) == 2 and max_sessions == 1:
+            seq_cancel = threading.Event()
+            run_specs = []
+            with _BATCH_AUTORUN_LOCK:
+                _BATCH_AUTORUN_STATE["noop"] = False
+                _BATCH_AUTORUN_STATE["mode"] = "autorun"
+                _BATCH_AUTORUN_STATE["last_demand_ms"] = float(demand.get("elapsed_ms") or 0.0)
+                _BATCH_SEQUENCE_CANCEL_EVENT = seq_cancel
+                for idx, st_item in enumerate(staged_list):
+                    qk = st_item["queue_kind"]
+                    r_id = f"brun_{qk[:2]}_{secrets.token_hex(5)}"
+                    q_ev = threading.Event()
+                    w_ev = threading.Event()
+                    _BATCH_CANCEL_EVENTS[qk] = q_ev
+                    _BATCH_COOLDOWN_WAKE_EVENTS[qk] = w_ev
+                    _BATCH_SUPERVISOR_TIMERS[qk]["session_started_mono"] = 0.0
+                    _BATCH_SUPERVISOR_TIMERS[qk]["cooldown_deadline_mono"] = 0.0
+                    slot = _BATCH_AUTORUN_STATE["workers"][qk]
                     slot.update(
-                        {
-                            "run_id": f"btab_{secrets.token_hex(4)}",
-                            "worker_id": st_item["worker_id"],
-                            "active": False,
-                            "state": "opened",
-                            "mode": "open_tab",
-                            "notebook_name": st_item["notebook_name"],
-                            "colab_url": st_item["colab_url"],
-                            "download_url": st_item["download_url"],
-                            "preload_turbo_lora": st_item["preload_turbo_lora"],
-                            "message": (
-                                f"Synced {st_item['notebook_name']} for '{qk}' queue to Google Drive. "
-                                "Opened in Colab — click Runtime -> Run all."
+                        _init_slot_dict(
+                            r_id,
+                            st_item,
+                            state_str=("launching" if idx == 0 else "queued_local"),
+                            msg=(
+                                f"Launching {st_item['notebook_name']}..."
+                                if idx == 0
+                                else "Queued behind episodes session (max_concurrent_sessions=1)..."
                             ),
-                            "error": None,
-                            "error_code": None,
-                            "started_at": now_iso,
-                            "updated_at": now_iso,
-                            "finished_at": now_iso,
-                        }
+                        )
                     )
-            _recompute_aggregate_batch_state_locked()
+                    run_specs.append((r_id, q_ev, w_ev, st_item, acquired_flocks.pop(qk, None)))
+                _recompute_aggregate_batch_state_locked()
+
+            def _run_sequential_pair() -> None:
+                for r_id, q_ev, w_ev, st_item, fd_item in run_specs:
+                    qk_item = str(st_item["queue_kind"])
+                    if seq_cancel.is_set() or q_ev.is_set():
+                        _release_batch_supervisor_flock(fd_item)
+                        _update_batch_worker_state(
+                            qk_item,
+                            r_id,
+                            active=False,
+                            state="stopped",
+                            supervisor_state="STOPPED_BY_USER",
+                            auto_continue=False,
+                            error=None,
+                            error_code="CANCELLED",
+                            message="Sequential batch launch cancelled before start.",
+                            finished_at=_utc_now_iso(),
+                        )
+                        continue
+                    _run_single_queue_supervisor(
+                        store=store,
+                        gcs=gcs,
+                        qk=qk_item,
+                        run_id=r_id,
+                        cancel_event=q_ev,
+                        wake_event=w_ev,
+                        initial_staged=st_item,
+                        lock_fd=fd_item,
+                        target_runner=target_runner,
+                        headless=headless,
+                        repo_dir=repo_dir,
+                        config=config,
+                        env=eff_env,
+                        settings=settings,
+                        eff_cooldown_sec=eff_cooldown_sec,
+                        eff_max_zero=eff_max_zero,
+                        cooldown_wait_fn=cooldown_wait_fn,
+                        drive_sync_fn=drive_sync_fn,
+                    )
+
+            seq_thread = threading.Thread(
+                target=_run_sequential_pair,
+                name="films-batch-seq-coordinator",
+                daemon=True,
+            )
+            with _BATCH_AUTORUN_LOCK:
+                _BATCH_SEQUENCE_THREAD = seq_thread
+            seq_thread.start()
+            exec_plan = "sequential"
+        else:
+            threads_to_start: List[threading.Thread] = []
+            with _BATCH_AUTORUN_LOCK:
+                _BATCH_AUTORUN_STATE["noop"] = False
+                _BATCH_AUTORUN_STATE["mode"] = "autorun"
+                _BATCH_AUTORUN_STATE["last_demand_ms"] = float(demand.get("elapsed_ms") or 0.0)
+                for st_item in staged_list:
+                    qk = st_item["queue_kind"]
+                    r_id = f"brun_{qk[:2]}_{secrets.token_hex(5)}"
+                    q_ev = threading.Event()
+                    w_ev = threading.Event()
+                    _BATCH_CANCEL_EVENTS[qk] = q_ev
+                    _BATCH_COOLDOWN_WAKE_EVENTS[qk] = w_ev
+                    _BATCH_SUPERVISOR_TIMERS[qk]["session_started_mono"] = 0.0
+                    _BATCH_SUPERVISOR_TIMERS[qk]["cooldown_deadline_mono"] = 0.0
+                    slot = _BATCH_AUTORUN_STATE["workers"][qk]
+                    slot.update(
+                        _init_slot_dict(
+                            r_id,
+                            st_item,
+                            state_str="launching",
+                            msg=f"Staged {st_item['notebook_name']}. Launching Colab Batch Auto-Run...",
+                        )
+                    )
+                    w_thread = threading.Thread(
+                        target=_run_single_queue_supervisor,
+                        kwargs={
+                            "store": store,
+                            "gcs": gcs,
+                            "qk": qk,
+                            "run_id": r_id,
+                            "cancel_event": q_ev,
+                            "wake_event": w_ev,
+                            "initial_staged": st_item,
+                            "lock_fd": acquired_flocks.pop(qk, None),
+                            "target_runner": target_runner,
+                            "headless": headless,
+                            "repo_dir": repo_dir,
+                            "config": config,
+                            "env": eff_env,
+                            "settings": settings,
+                            "eff_cooldown_sec": eff_cooldown_sec,
+                            "eff_max_zero": eff_max_zero,
+                            "cooldown_wait_fn": cooldown_wait_fn,
+                            "drive_sync_fn": drive_sync_fn,
+                        },
+                        name=f"films-batch-{qk}-{r_id}",
+                        daemon=True,
+                    )
+                    _BATCH_WORKER_THREADS[qk] = w_thread
+                    threads_to_start.append(w_thread)
+                _recompute_aggregate_batch_state_locked()
+
+            for th in threads_to_start:
+                th.start()
+            exec_plan = "parallel" if len(staged_list) > 1 else "single"
 
         nb_names = ", ".join(s["notebook_name"] for s in staged_list)
         return {
             "ok": True,
-            "mode": "open_tab",
+            "mode": "autorun",
             "noop": False,
+            "already_running": False,
+            "auto_continue": bool(auto_continue),
+            "cooldown_sec": eff_cooldown_sec,
+            "execution_plan": exec_plan,
             "launched": launched_kinds,
             "staged": staged_list,
             "colab_url": staged_list[0]["colab_url"],
             "download_url": staged_list[0]["download_url"],
             "demand": demand,
-            "message": f"Synced {nb_names} to Google Drive for non-empty queue(s): {', '.join(launched_kinds)}.",
+            "message": f"Started Colab Batch Auto-Run ({nb_names}) for queue(s): {', '.join(launched_kinds)}.",
             "batch_autorun": get_batch_colab_autorun_status(),
         }
-
-    # Stop any prior finished/active worker for the targeted queue(s) before starting fresh drain
-    stop_batch_colab_autorun(
-        queue_kind=launched_kinds[0] if len(launched_kinds) == 1 else None,
-        wait_sec=2.0,
-    )
-
-    target_runner = worker_fn if worker_fn is not None else run_selenium_colab_batch_worker
-    max_sessions = max(1, int(settings["max_concurrent_sessions"]))
-    max_runtime_sec = float(settings["session_soft_limit_sec"]) + 3600.0
-    keepalive_sec = float(settings["keepalive_interval_sec"])
-
-    def _invoke_runner(r_id: str, c_ev: threading.Event, st_obj: Mapping[str, Any]) -> None:
-        res = target_runner(
-            r_id,
-            c_ev,
-            st_obj,
-            headless=bool(headless),
-            repo_dir=repo_dir,
-            max_runtime_sec=max_runtime_sec,
-            keepalive_interval_sec=keepalive_sec,
-        )
-        # If a custom test `worker_fn` did not mutate `_BATCH_AUTORUN_STATE`, finalize slot cleanly
-        with _BATCH_AUTORUN_LOCK:
-            slot = _BATCH_AUTORUN_STATE["workers"].get(str(st_obj["queue_kind"]))
-            if isinstance(slot, dict) and slot.get("run_id") == r_id and slot.get("active"):
-                ok_flag = True if not isinstance(res, Mapping) else bool(res.get("ok", True))
-                slot["active"] = False
-                slot["state"] = "completed" if ok_flag else "failed"
-                if isinstance(res, Mapping):
-                    if res.get("receipt") is not None:
-                        slot["receipt"] = res.get("receipt")
-                    if res.get("error"):
-                        slot["error"] = str(res["error"])
-                    if res.get("error_code"):
-                        slot["error_code"] = str(res["error_code"])
-                    slot["message"] = str(
-                        res.get("message")
-                        or (f"Batch '{st_obj['queue_kind']}' completed." if ok_flag else f"Batch failed: {res.get('error')}")
-                    )
-                else:
-                    slot["message"] = f"Batch '{st_obj['queue_kind']}' completed."
-                slot["finished_at"] = _utc_now_iso()
-                slot["updated_at"] = _utc_now_iso()
-                _recompute_aggregate_batch_state_locked()
-
-    if len(staged_list) == 2 and max_sessions == 1:
-        seq_cancel = threading.Event()
-        run_Specs = []
-        with _BATCH_AUTORUN_LOCK:
-            _BATCH_AUTORUN_STATE["noop"] = False
-            _BATCH_AUTORUN_STATE["mode"] = "autorun"
-            _BATCH_AUTORUN_STATE["last_demand_ms"] = float(demand.get("elapsed_ms") or 0.0)
-            _BATCH_SEQUENCE_CANCEL_EVENT = seq_cancel
-            for idx, st_item in enumerate(staged_list):
-                qk = st_item["queue_kind"]
-                r_id = f"brun_{qk[:2]}_{secrets.token_hex(5)}"
-                q_ev = threading.Event()
-                _BATCH_CANCEL_EVENTS[qk] = q_ev
-                slot = _BATCH_AUTORUN_STATE["workers"][qk]
-                slot.update(
-                    {
-                        "run_id": r_id,
-                        "worker_id": st_item["worker_id"],
-                        "active": True,
-                        "state": "launching" if idx == 0 else "queued_local",
-                        "mode": "autorun",
-                        "notebook_name": st_item["notebook_name"],
-                        "colab_url": st_item["colab_url"],
-                        "download_url": st_item["download_url"],
-                        "preload_turbo_lora": st_item["preload_turbo_lora"],
-                        "cell_current": 0,
-                        "cell_total": 0,
-                        "kernel_state": "",
-                        "message": (
-                            f"Launching {st_item['notebook_name']}..."
-                            if idx == 0
-                            else f"Queued behind episodes session (max_concurrent_sessions=1)..."
-                        ),
-                        "error": None,
-                        "error_code": None,
-                        "output_tail": "",
-                        "receipt": None,
-                        "started_at": now_iso,
-                        "updated_at": now_iso,
-                        "finished_at": "",
-                    }
-                )
-                run_Specs.append((r_id, q_ev, st_item))
-            _recompute_aggregate_batch_state_locked()
-
-        def _run_sequential_pair() -> None:
-            for r_id, q_ev, st_item in run_Specs:
-                if seq_cancel.is_set() or q_ev.is_set():
-                    _update_batch_worker_state(
-                        st_item["queue_kind"],
-                        r_id,
-                        active=False,
-                        state="stopped",
-                        error=None,
-                        error_code="CANCELLED",
-                        message="Sequential batch launch cancelled before start.",
-                        finished_at=_utc_now_iso(),
-                    )
-                    continue
-                _invoke_runner(r_id, q_ev, st_item)
-
-        seq_thread = threading.Thread(
-            target=_run_sequential_pair,
-            name="films-batch-seq-coordinator",
-            daemon=True,
-        )
-        with _BATCH_AUTORUN_LOCK:
-            _BATCH_SEQUENCE_THREAD = seq_thread
-        seq_thread.start()
-        exec_plan = "sequential"
-    else:
-        with _BATCH_AUTORUN_LOCK:
-            _BATCH_AUTORUN_STATE["noop"] = False
-            _BATCH_AUTORUN_STATE["mode"] = "autorun"
-            _BATCH_AUTORUN_STATE["last_demand_ms"] = float(demand.get("elapsed_ms") or 0.0)
-            for st_item in staged_list:
-                qk = st_item["queue_kind"]
-                r_id = f"brun_{qk[:2]}_{secrets.token_hex(5)}"
-                q_ev = threading.Event()
-                _BATCH_CANCEL_EVENTS[qk] = q_ev
-                slot = _BATCH_AUTORUN_STATE["workers"][qk]
-                slot.update(
-                    {
-                        "run_id": r_id,
-                        "worker_id": st_item["worker_id"],
-                        "active": True,
-                        "state": "launching",
-                        "mode": "autorun",
-                        "notebook_name": st_item["notebook_name"],
-                        "colab_url": st_item["colab_url"],
-                        "download_url": st_item["download_url"],
-                        "preload_turbo_lora": st_item["preload_turbo_lora"],
-                        "cell_current": 0,
-                        "cell_total": 0,
-                        "kernel_state": "",
-                        "message": f"Staged {st_item['notebook_name']}. Launching Colab Batch Auto-Run...",
-                        "error": None,
-                        "error_code": None,
-                        "output_tail": "",
-                        "receipt": None,
-                        "started_at": now_iso,
-                        "updated_at": now_iso,
-                        "finished_at": "",
-                    }
-                )
-                w_thread = threading.Thread(
-                    target=_invoke_runner,
-                    args=(r_id, q_ev, st_item),
-                    name=f"films-batch-{qk}-{r_id}",
-                    daemon=True,
-                )
-                _BATCH_WORKER_THREADS[qk] = w_thread
-                w_thread.start()
-            _recompute_aggregate_batch_state_locked()
-        exec_plan = "parallel" if len(staged_list) > 1 else "single"
-
-    nb_names = ", ".join(s["notebook_name"] for s in staged_list)
-    return {
-        "ok": True,
-        "mode": "autorun",
-        "noop": False,
-        "execution_plan": exec_plan,
-        "launched": launched_kinds,
-        "staged": staged_list,
-        "colab_url": staged_list[0]["colab_url"],
-        "download_url": staged_list[0]["download_url"],
-        "demand": demand,
-        "message": f"Started Colab Batch Auto-Run ({nb_names}) for queue(s): {', '.join(launched_kinds)}.",
-        "batch_autorun": get_batch_colab_autorun_status(),
-    }
 
 
 # ---------------------------------------------------------------------------

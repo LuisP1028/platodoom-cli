@@ -65,6 +65,17 @@ def build_cron_parser() -> argparse.ArgumentParser:
         help="Enforce strictly <= 1 active Colab notebook session",
     )
     parser.add_argument(
+        "--auto-continue",
+        action="store_true",
+        help="Automatically continue launching bounded Colab batch sessions until backlog is empty (3-strike circuit breaker)",
+    )
+    parser.add_argument(
+        "--cooldown-sec",
+        type=float,
+        default=None,
+        help="Inter-session cooldown in seconds for --auto-continue (strictly bounded 30-60s, default: 45s)",
+    )
+    parser.add_argument(
         "--queue-scope",
         dest="queue_scope",
         default=os.environ.get("PLATODOOM_BATCH_QUEUE_SCOPE", "all"),
@@ -103,6 +114,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = build_cron_parser()
     args = parser.parse_args(list(argv if argv is not None else sys.argv[1:]))
 
+    if args.cooldown_sec is not None and not (30.0 <= float(args.cooldown_sec) <= 60.0):
+        parser.error(
+            f"--cooldown-sec must be between 30 and 60 seconds; got {args.cooldown_sec}."
+        )
+
     from platodoom.batch_orchestrator import (
         _format_human_status,
         get_batch_orchestrator_status,
@@ -133,6 +149,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         max_concurrent_sessions_override=(1 if single_session else None),
         recheck_after_exit=bool(args.social_safety_check),
         queue_scope=str(args.queue_scope or "all"),
+        auto_continue=bool(args.auto_continue),
+        cooldown_sec=args.cooldown_sec,
     )
     if args.json:
         print(json.dumps(res, indent=2, ensure_ascii=False))

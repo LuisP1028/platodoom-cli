@@ -42,6 +42,11 @@ _LAST_TRIGGER_TS: float = 0.0
 
 MAX_ORCHESTRATOR_JSONL_BYTES: int = 10 * 1024 * 1024
 MAX_ORCHESTRATOR_JSONL_ROTATIONS: int = 5
+MIN_AUTOCONTINUE_COOLDOWN_SEC: float = 30.0
+MAX_AUTOCONTINUE_COOLDOWN_SEC: float = 60.0
+DEFAULT_AUTOCONTINUE_COOLDOWN_SEC: float = 45.0
+DEFAULT_AUTOCONTINUE_MAX_ZERO_PROGRESS: int = 3
+BATCH_AUTOCONTINUE_CIRCUIT_OPEN_CODE: str = "BATCH_AUTOCONTINUE_CIRCUIT_OPEN"
 
 DEFAULT_BATCH_ORCHESTRATOR_SETTINGS: Dict[str, Any] = {
     "lease_ttl_sec": 900,
@@ -57,6 +62,8 @@ DEFAULT_BATCH_ORCHESTRATOR_SETTINGS: Dict[str, Any] = {
     "cron_log_dir": "~/.platodoom/logs/batch_runs",
     "max_concurrent_sessions": 3,
     "keepalive_interval_sec": 20.0,
+    "auto_continue_cooldown_sec": DEFAULT_AUTOCONTINUE_COOLDOWN_SEC,
+    "auto_continue_max_zero_progress_sessions": DEFAULT_AUTOCONTINUE_MAX_ZERO_PROGRESS,
 }
 
 
@@ -190,6 +197,27 @@ def resolve_batch_orchestrator_config(
             colab_cfg.get("keepalive_interval_sec", 20.0),
             20.0,
             minimum=5.0,
+        ),
+        "auto_continue_cooldown_sec": round(
+            min(
+                MAX_AUTOCONTINUE_COOLDOWN_SEC,
+                max(
+                    MIN_AUTOCONTINUE_COOLDOWN_SEC,
+                    _float_val(
+                        "PLATODOOM_BATCH_AUTOCONTINUE_COOLDOWN_SEC",
+                        batch_cfg.get("auto_continue_cooldown_sec", DEFAULT_AUTOCONTINUE_COOLDOWN_SEC),
+                        DEFAULT_AUTOCONTINUE_COOLDOWN_SEC,
+                        minimum=MIN_AUTOCONTINUE_COOLDOWN_SEC,
+                    ),
+                ),
+            ),
+            3,
+        ),
+        "auto_continue_max_zero_progress_sessions": _int_val(
+            "PLATODOOM_BATCH_MAX_ZERO_PROGRESS_SESSIONS",
+            batch_cfg.get("auto_continue_max_zero_progress_sessions", DEFAULT_AUTOCONTINUE_MAX_ZERO_PROGRESS),
+            DEFAULT_AUTOCONTINUE_MAX_ZERO_PROGRESS,
+            minimum=1,
         ),
         "effective_config": dict(base_cfg) if isinstance(base_cfg, Mapping) else {},
     }
@@ -565,13 +593,20 @@ def run_batch_orchestrator_tick(
     recheck_after_exit: bool = False,
     max_recheck_rounds: int = 8,
     queue_scope: str = "all",
+    auto_continue: bool = False,
+    cooldown_sec: Optional[float] = None,
+    max_zero_progress_sessions: Optional[int] = None,
+    sleep_fn: Optional[Callable[[float], None]] = None,
 ) -> Dict[str, Any]:
     """
-    Executes a single deterministic SSH Server Mac batch orchestrator tick:
+    Executes a deterministic SSH Server Mac batch orchestrator tick:
       Step 1: Non-blocking `fcntl.flock` overlap guard.
       Step 2: Gemini API `PENDING_COMPILE -> QUEUED` sweep (isolated so 401/402/403 never stalls `QUEUED` GPU jobs).
       Step 3: `<= 3 s` GCS covering-metadata demand pre-check (`0` browser/GPU launches when empty).
-      Step 4: Conditional Colab Pro+ execution within `colab.max_concurrent_sessions`.
+      Step 4: Conditional Colab Pro+ execution within `colab.max_concurrent_sessions`, or
+              continuous multi-session Auto-Continue draining (`auto_continue=True`) with bounded
+              `30–60 s` cooldown, shared GCS progress-delta tracking, dead-worker lease reclamation,
+              and `3`-strike `BATCH_AUTOCONTINUE_CIRCUIT_OPEN` circuit breaker.
     """
     t0 = time.perf_counter()
     started_at = _utc_now_iso()
@@ -585,6 +620,27 @@ def run_batch_orchestrator_tick(
 
     eff_env = dict(env) if env is not None else dict(os.environ)
     settings = resolve_batch_orchestrator_config(config=config, env=eff_env)
+
+    if cooldown_sec is not None:
+        try:
+            eff_cooldown_sec = float(cooldown_sec)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Invalid cooldown_sec {cooldown_sec!r}; expected a number between 30 and 60 seconds."
+            ) from exc
+        if eff_cooldown_sec < MIN_AUTOCONTINUE_COOLDOWN_SEC or eff_cooldown_sec > MAX_AUTOCONTINUE_COOLDOWN_SEC:
+            raise ValueError(
+                f"cooldown_sec must be between {MIN_AUTOCONTINUE_COOLDOWN_SEC:.0f} and "
+                f"{MAX_AUTOCONTINUE_COOLDOWN_SEC:.0f} seconds; got {eff_cooldown_sec}."
+            )
+    else:
+        eff_cooldown_sec = float(settings["auto_continue_cooldown_sec"])
+
+    eff_max_zero = (
+        max(1, int(max_zero_progress_sessions))
+        if max_zero_progress_sessions is not None
+        else int(settings["auto_continue_max_zero_progress_sessions"])
+    )
     eff_cfg = config if isinstance(config, Mapping) else settings["effective_config"]
     eff_headless = bool(settings["cron_headless"] if headless is None else headless)
     lock_path = Path(settings["cron_lock_path"])
@@ -717,8 +773,11 @@ def run_batch_orchestrator_tick(
         # Step 3: Smart Conditional Queue Pre-Check (`<= 3 s`) + Server-Side Stale-Lease Reclamation
         from platodoom.batch_queue import (
             archive_expired_terminal_jobs,
+            compute_progress_delta,
             inspect_queues_demand,
+            reclaim_jobs_for_dead_worker,
             reclaim_or_fail_expired_leases,
+            snapshot_queue_progress,
         )
         from platodoom.films_colab import (
             _preflight_autorun_environment,
@@ -800,7 +859,13 @@ def run_batch_orchestrator_tick(
         )
         target_kinds = [qk for qk, _ in targets]
         execution_plan = (
-            "parallel" if (len(targets) == 2 and max_sessions >= 2 and not recheck_after_exit) else ("sequential" if (len(targets) == 2 or recheck_after_exit) else "single")
+            "auto_continue"
+            if auto_continue
+            else (
+                "parallel"
+                if (len(targets) == 2 and max_sessions >= 2 and not recheck_after_exit)
+                else ("sequential" if (len(targets) == 2 or recheck_after_exit) else "single")
+            )
         )
 
         if dry_run:
@@ -877,6 +942,13 @@ def run_batch_orchestrator_tick(
         launched_queues_seq: List[str] = []
         sessions_launched_total = 0
         sessions_written = True
+        ac_circuit_open = False
+        ac_circuit_reason: Optional[str] = None
+        ac_supervisor_state: Optional[str] = None
+        ac_zero_progress_streak = 0
+        ac_last_failures: List[Dict[str, Any]] = []
+        ac_cumulative_eps = 0
+        ac_cumulative_clips = 0
 
         def _stage_one(qk: str, q_info: Mapping[str, Any]) -> Dict[str, Any]:
             preload_turbo = _queue_requires_turbo_preload(qk, q_info)
@@ -908,7 +980,164 @@ def run_batch_orchestrator_tick(
                 )
             )
 
-        if max_sessions == 1 and recheck_after_exit:
+        if auto_continue:
+            # Continuous multi-session Auto-Continue draining loop under held POSIX flock:
+            # Uses shared GCS progress-delta tracking, dead-worker + stale-lease reclamation,
+            # bounded 30-60s cooldown, and 3-strike BATCH_AUTOCONTINUE_CIRCUIT_OPEN circuit breaker.
+            cur_targets = list(targets)
+            sleeper = sleep_fn if callable(sleep_fn) else time.sleep
+            session_num = 0
+            while cur_targets:
+                session_num += 1
+                target_qk, target_q_info = _select_next_fifo_target(cur_targets)
+                before_snap = snapshot_queue_progress(gcs, target_qk, queue_scope=queue_scope)
+                st_obj = _stage_one(target_qk, target_q_info)
+                staged_by_kind[target_qk] = st_obj
+
+                _write_sessions_ledger(
+                    sessions_path,
+                    [
+                        {
+                            "queue_kind": target_qk,
+                            "worker_id": st_obj["worker_id"],
+                            "notebook_name": st_obj["notebook_name"],
+                            "session_number": session_num,
+                            "auto_continue": True,
+                            "started_at": _utc_now_iso(),
+                        }
+                    ],
+                )
+                try:
+                    w_res = _execute_staged(target_qk, st_obj, run_suffix=f"_s{session_num}")
+                except Exception as worker_exc:
+                    w_res = {
+                        "ok": False,
+                        "queue_kind": target_qk,
+                        "state": "failed",
+                        "error_code": str(getattr(worker_exc, "code", None) or "COLAB_WORKER_EXCEPTION"),
+                        "error": str(worker_exc),
+                        "receipt": None,
+                    }
+
+                sessions_launched_total += 1
+                launched_queues_seq.append(target_qk)
+                worker_results[target_qk] = w_res
+
+                w_ok = bool(w_res.get("ok"))
+                w_receipt = w_res.get("receipt") if isinstance(w_res.get("receipt"), Mapping) else None
+                if (not w_ok) or (w_receipt is None):
+                    try:
+                        reclaim_jobs_for_dead_worker(
+                            gcs,
+                            str(st_obj.get("worker_id") or ""),
+                            queue_kind=target_qk,
+                            queue_scope=queue_scope,
+                        )
+                    except Exception:
+                        pass
+
+                demand = inspect_queues_demand(gcs, queue_scope=queue_scope)
+                if demand.get("any_pending_compile"):
+                    sw_next, sw_err_next = _run_compile_sweep_once()
+                    if sw_next is not None:
+                        compile_sweep = sw_next
+                    if sw_err_next is not None:
+                        compile_error = sw_err_next
+                try:
+                    stale_reclaim_summary = reclaim_or_fail_expired_leases(gcs, queue_scope=queue_scope)
+                except Exception:
+                    pass
+
+                after_snap = snapshot_queue_progress(gcs, target_qk, queue_scope=queue_scope)
+                demand = inspect_queues_demand(gcs, queue_scope=queue_scope)
+                delta = compute_progress_delta(before_snap, after_snap, receipt=w_receipt)
+                ac_cumulative_eps += int(delta["episodes_completed_delta"])
+                ac_cumulative_clips += int(delta["clip_checkpoints_advanced_delta"])
+
+                rounds_history.append(
+                    {
+                        "round": session_num,
+                        "session_number": session_num,
+                        "queue_kind": target_qk,
+                        "worker_id": st_obj["worker_id"],
+                        "ok": w_ok,
+                        "made_progress": bool(delta["made_progress"]),
+                        "episodes_completed_delta": int(delta["episodes_completed_delta"]),
+                        "clip_checkpoints_advanced_delta": int(delta["clip_checkpoints_advanced_delta"]),
+                        "result": w_res,
+                    }
+                )
+
+                next_targets: List[Tuple[str, Mapping[str, Any]]] = []
+                for qk in candidate_kinds:
+                    q_info = demand.get(qk) if isinstance(demand.get(qk), Mapping) else {}
+                    if int(q_info.get("eligible_gpu_count") or 0) > 0:
+                        next_targets.append((qk, q_info))
+
+                if not next_targets:
+                    if w_ok or delta["made_progress"]:
+                        ac_zero_progress_streak = 0
+                    ac_supervisor_state = "COMPLETED_EMPTY"
+                    break
+
+                if delta["made_progress"]:
+                    ac_zero_progress_streak = 0
+                else:
+                    ac_zero_progress_streak += 1
+                    err_code = str(w_res.get("error_code") or "").strip() or "ZERO_PROGRESS_SESSION"
+                    stop_r = (
+                        str(w_receipt.get("stop_reason") or "").strip()
+                        if isinstance(w_receipt, Mapping)
+                        else str(w_res.get("stop_reason") or "").strip()
+                    )
+                    err_msg = (
+                        str(w_res.get("error") or "").strip()
+                        or f"Session #{session_num} exited with 0 episodes completed and 0 clip checkpoints advanced."
+                    )
+                    ac_last_failures = (
+                        ac_last_failures
+                        + [
+                            {
+                                "session_number": session_num,
+                                "queue_kind": target_qk,
+                                "worker_id": str(st_obj.get("worker_id") or ""),
+                                "error_code": err_code,
+                                "error": err_msg[:400],
+                                "stop_reason": stop_r,
+                                "finished_at": _utc_now_iso(),
+                            }
+                        ]
+                    )[-3:]
+                    if ac_zero_progress_streak >= eff_max_zero:
+                        ac_circuit_open = True
+                        ac_supervisor_state = "HALTED_CIRCUIT_OPEN"
+                        causes_str = "; ".join(
+                            f"Session #{f['session_number']} ({f['error_code']}): {f['error']}"
+                            for f in ac_last_failures
+                        )
+                        ac_circuit_reason = (
+                            f"{BATCH_AUTOCONTINUE_CIRCUIT_OPEN_CODE}: Halted after {ac_zero_progress_streak} "
+                            f"consecutive zero-progress sessions — {causes_str}"
+                        )
+                        break
+
+                sleeper(eff_cooldown_sec)
+
+                # Post-cooldown demand check (0 wasted boots if queue emptied during cooldown)
+                try:
+                    reclaim_or_fail_expired_leases(gcs, queue_scope=queue_scope)
+                except Exception:
+                    pass
+                demand = inspect_queues_demand(gcs, queue_scope=queue_scope)
+                cur_targets = []
+                for qk in candidate_kinds:
+                    q_info = demand.get(qk) if isinstance(demand.get(qk), Mapping) else {}
+                    if int(q_info.get("eligible_gpu_count") or 0) > 0:
+                        cur_targets.append((qk, q_info))
+                if not cur_targets:
+                    ac_supervisor_state = "COMPLETED_EMPTY"
+                    break
+        elif max_sessions == 1 and recheck_after_exit:
             # Single-session on-demand / safety-check drain loop with post-exit re-check
             # (enforces strictly <= 1 active Colab notebook while seamlessly handling mixed
             # scene+swap queues and shutdown-window arrival races before releasing POSIX flock)
@@ -1033,23 +1262,54 @@ def run_batch_orchestrator_tick(
         except Exception:
             archived_count = 0
 
-        workers_ok = (
-            all(bool(r.get("ok")) for r in rounds_history)
-            if rounds_history
-            else all(bool(w.get("ok")) for w in worker_results.values())
-        )
-        overall_ok = workers_ok and (compile_error is None)
-        status_str = (
-            "COMPLETED"
-            if overall_ok
-            else ("COMPLETED_WITH_COMPILE_ERROR" if workers_ok else "WORKER_ERROR")
-        )
-        exit_code = 0 if overall_ok else (2 if workers_ok else 1)
+        if auto_continue:
+            if ac_circuit_open:
+                overall_ok = False
+                status_str = "HALTED_CIRCUIT_OPEN"
+                exit_code = 1
+                final_msg = ac_circuit_reason or BATCH_AUTOCONTINUE_CIRCUIT_OPEN_CODE
+            else:
+                overall_ok = compile_error is None
+                status_str = "COMPLETED" if overall_ok else "COMPLETED_WITH_COMPILE_ERROR"
+                exit_code = 0 if overall_ok else 2
+                final_msg = (
+                    f"Auto-Continue batch run drained backlog ({status_str}) across {sessions_launched_total} "
+                    f"session(s) ({ac_cumulative_eps} episode(s), {ac_cumulative_clips} clip checkpoint(s)) "
+                    f"in {round(time.perf_counter() - t0, 1)}s."
+                )
+        else:
+            workers_ok = (
+                all(bool(r.get("ok")) for r in rounds_history)
+                if rounds_history
+                else all(bool(w.get("ok")) for w in worker_results.values())
+            )
+            overall_ok = workers_ok and (compile_error is None)
+            status_str = (
+                "COMPLETED"
+                if overall_ok
+                else ("COMPLETED_WITH_COMPILE_ERROR" if workers_ok else "WORKER_ERROR")
+            )
+            exit_code = 0 if overall_ok else (2 if workers_ok else 1)
+            final_msg = (
+                f"Batch run finished ({status_str}) across {target_kinds} in {round(time.perf_counter() - t0, 1)}s."
+            )
 
         final_receipt: Dict[str, Any] = {
             "ok": overall_ok,
             "orchestrator_run_id": orch_run_id,
             "status": status_str,
+            "supervisor_state": ac_supervisor_state or ("COMPLETED_EMPTY" if overall_ok else status_str),
+            "auto_continue": bool(auto_continue),
+            "cooldown_sec": eff_cooldown_sec,
+            "circuit_open": bool(ac_circuit_open),
+            "circuit_breaker_open": bool(ac_circuit_open),
+            "error_code": (BATCH_AUTOCONTINUE_CIRCUIT_OPEN_CODE if ac_circuit_open else None),
+            "circuit_reason": ac_circuit_reason,
+            "consecutive_zero_progress": ac_zero_progress_streak,
+            "last_failures": list(ac_last_failures),
+            "last_failure_causes": list(ac_last_failures),
+            "episodes_completed_this_run": ac_cumulative_eps,
+            "clips_rendered_this_run": ac_cumulative_clips,
             "noop": False,
             "exit_code": exit_code,
             "queue_filter": qfilter,
@@ -1081,9 +1341,7 @@ def run_batch_orchestrator_tick(
             "started_at": started_at,
             "finished_at": _utc_now_iso(),
             "elapsed_sec": round(time.perf_counter() - t0, 4),
-            "message": (
-                f"Batch run finished ({status_str}) across {target_kinds} in {round(time.perf_counter() - t0, 1)}s."
-            ),
+            "message": final_msg,
         }
         final_receipt["receipt_path"] = _persist_run_receipt(log_dir, final_receipt)
         return final_receipt
@@ -1194,6 +1452,17 @@ def build_batch_cli_parser(prog: str = "platodoom batch") -> argparse.ArgumentPa
     mode_group.add_argument("--headless", dest="headless", action="store_true", default=None, help="Run Chromium/Brave headlessly")
     mode_group.add_argument("--headed", dest="headless", action="store_false", help="Run Chromium/Brave with visible window")
     parser.add_argument("--dry-run", action="store_true", help="Inspect queues and compute execution plan without booting Colab")
+    parser.add_argument(
+        "--auto-continue",
+        action="store_true",
+        help="Automatically continue launching bounded Colab batch sessions until backlog is empty (3-strike circuit breaker)",
+    )
+    parser.add_argument(
+        "--cooldown-sec",
+        type=float,
+        default=None,
+        help="Inter-session cooldown in seconds for --auto-continue (strictly bounded 30-60s, default: 45s)",
+    )
     parser.add_argument("--json", action="store_true", help="Emit structured JSON output")
     return parser
 
@@ -1206,6 +1475,14 @@ def run_batch_cli(
 ) -> int:
     parser = build_batch_cli_parser(prog=prog)
     args = parser.parse_args(list(argv or []))
+
+    if args.cooldown_sec is not None and not (
+        MIN_AUTOCONTINUE_COOLDOWN_SEC <= float(args.cooldown_sec) <= MAX_AUTOCONTINUE_COOLDOWN_SEC
+    ):
+        parser.error(
+            f"--cooldown-sec must be between {MIN_AUTOCONTINUE_COOLDOWN_SEC:.0f} and "
+            f"{MAX_AUTOCONTINUE_COOLDOWN_SEC:.0f} seconds; got {args.cooldown_sec}."
+        )
 
     if args.action == "status":
         st = get_batch_orchestrator_status(env=env)
@@ -1221,6 +1498,8 @@ def run_batch_cli(
         dry_run=bool(args.dry_run),
         headless=args.headless,
         env=env,
+        auto_continue=bool(args.auto_continue),
+        cooldown_sec=args.cooldown_sec,
     )
     if args.json:
         print(json.dumps(res, indent=2, ensure_ascii=False))
