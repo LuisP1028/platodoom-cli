@@ -12,7 +12,9 @@ Enforces two critical FS-026 invariants:
 
 from __future__ import annotations
 
+import os
 import re
+import time
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from platodoom.afk.paths import (
@@ -387,3 +389,265 @@ def collect_live_colab_status_summary(
         "lease_count": len(leases_map),
         "warm_available": len(alive_sessions) > 0,
     }
+
+
+def _extract_probe_gpu_tier(
+    probe_res: Mapping[str, Any],
+    fallback_gpu: Optional[str] = None,
+) -> Optional[str]:
+    health = probe_res.get("health") if isinstance(probe_res.get("health"), Mapping) else {}
+    for key in ("gpu_tier", "gpu_type", "gpu", "hardware_tier", "accelerator"):
+        val = health.get(key)
+        if isinstance(val, str) and val.strip() and val.strip().lower() not in ("unknown", "auto"):
+            return val.strip()
+    if isinstance(fallback_gpu, str) and fallback_gpu.strip() and fallback_gpu.strip().lower() not in ("unknown", "auto"):
+        return fallback_gpu.strip()
+    return None
+
+
+def _extract_probe_model_alias(
+    probe_res: Mapping[str, Any],
+    fallback_model: Optional[str] = None,
+) -> Optional[str]:
+    served = [str(m).strip() for m in (probe_res.get("served_models") or probe_res.get("models") or ()) if str(m).strip()]
+    if served:
+        return extract_platodoom_alias(served[0]) or served[0]
+    health = probe_res.get("health") if isinstance(probe_res.get("health"), Mapping) else {}
+    for key in ("active_model", "model_alias", "model", "served_model_name"):
+        val = health.get(key)
+        if isinstance(val, str) and val.strip() and val.strip().lower() not in ("unknown", "active"):
+            return extract_platodoom_alias(val) or val.strip()
+    if isinstance(fallback_model, str) and fallback_model.strip() and fallback_model.strip().lower() not in ("unknown", "active"):
+        return extract_platodoom_alias(fallback_model) or fallback_model.strip()
+    return None
+
+
+def probe_warm_colab_recovery(
+    settings: Optional[Mapping[str, Any]],
+    repos: Sequence[Mapping[str, Any]] = (),
+    *,
+    active_session: Any = None,
+    timeout_sec: float = 1.2,
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """Bounded (`<= 1.5 s`), strictly passive HTTP probe for a live warm Colab session.
+
+    Guarantees:
+    - Pure `"agy"` configuration short-circuits immediately (`0 ms`, `0` network/swarm/lease calls).
+    - Zero cold boots, zero worktrees, zero run folders, `verify_inference=False`.
+    """
+    if is_pure_agy_configuration(settings, repos):
+        return {
+            "available": False,
+            "skipped_pure_agy": True,
+            "source": None,
+            "endpoint_url": None,
+            "model_alias": None,
+            "gpu_tier": None,
+            "elapsed_ms": 0.0,
+        }
+
+    t0 = time.perf_counter()
+    budget_sec = min(max(float(timeout_sec), 0.2), 1.4)
+    deadline = time.monotonic() + budget_sec
+    eff_env = dict(env) if env is not None else dict(os.environ)
+    eff_prov = resolve_effective_provider_config(settings)
+
+    def _remaining() -> float:
+        return max(0.0, deadline - time.monotonic())
+
+    from curation.api_client import normalize_colab_endpoint_url, probe_colab_qwen_endpoint
+
+    # (A) Active interactive PlatoSession
+    if active_session is not None:
+        sess_url = normalize_colab_endpoint_url(str(getattr(active_session, "endpoint_url", None) or ""))
+        rem = _remaining()
+        if sess_url and rem >= 0.15:
+            bearer = getattr(active_session, "bearer_token", None)
+            try:
+                probe = probe_colab_qwen_endpoint(
+                    sess_url,
+                    api_key=bearer,
+                    bearer_token=bearer,
+                    timeout_sec=min(0.6, rem),
+                    verify_inference=False,
+                    fetch_health=True,
+                )
+            except Exception:
+                probe = {"ok": False}
+            if probe.get("ok"):
+                return {
+                    "available": True,
+                    "skipped_pure_agy": False,
+                    "source": "active_session",
+                    "endpoint_url": sess_url,
+                    "model_alias": _extract_probe_model_alias(
+                        probe, getattr(active_session, "active_model", None)
+                    ),
+                    "gpu_tier": _extract_probe_gpu_tier(
+                        probe, getattr(active_session, "gpu_tier", None)
+                    ),
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                }
+
+    # (B) Explicitly configured Colab endpoint URL (settings.providers.colab_endpoint_url or env)
+    cfg_url_raw = (
+        eff_prov.get("colab_endpoint_url")
+        or eff_env.get("PLATODOOM_AFK_COLAB_ENDPOINT_URL")
+        or ""
+    )
+    cfg_url = normalize_colab_endpoint_url(str(cfg_url_raw))
+    rem = _remaining()
+    if cfg_url and rem >= 0.15:
+        bearer = str(
+            eff_env.get("PLATODOOM_AFK_COLAB_API_KEY")
+            or eff_env.get("PLATODOOM_COLAB_API_KEY")
+            or ""
+        ).strip() or None
+        try:
+            probe = probe_colab_qwen_endpoint(
+                cfg_url,
+                api_key=bearer,
+                bearer_token=bearer,
+                timeout_sec=min(0.6, rem),
+                verify_inference=False,
+                fetch_health=True,
+            )
+        except Exception:
+            probe = {"ok": False}
+        if probe.get("ok"):
+            return {
+                "available": True,
+                "skipped_pure_agy": False,
+                "source": "configured_endpoint",
+                "endpoint_url": cfg_url,
+                "model_alias": _extract_probe_model_alias(probe, eff_prov.get("platodoom_model")),
+                "gpu_tier": _extract_probe_gpu_tier(probe, None),
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+
+    # (C) Local cross-registry warm endpoint discovery (strictly passive HTTP probes, no cold boot)
+    rem = _remaining()
+    if rem >= 0.15:
+        try:
+            from scripts.provision_colab_serving import discover_warm_colab_endpoints
+
+            warm_res = discover_warm_colab_endpoints(
+                target_model=eff_prov["platodoom_model"],
+                allow_leased_switch=False,
+                probe_timeout_sec=min(0.65, rem),
+                env=eff_env,
+            )
+            cand = warm_res.get("candidate") if isinstance(warm_res, Mapping) else None
+            if (
+                isinstance(warm_res, Mapping)
+                and warm_res.get("match_type") == "exact_model_loaded"
+                and isinstance(cand, Mapping)
+                and cand.get("endpoint_url")
+            ):
+                res_models = list(cand.get("resident_models") or ())
+                cand_model = str(
+                    cand.get("active_model")
+                    or (res_models[0] if res_models else "")
+                    or eff_prov.get("platodoom_model")
+                    or ""
+                ).strip()
+                cand_gpu = str(cand.get("gpu_tier") or cand.get("gpu_type") or "").strip() or None
+                if cand_gpu and cand_gpu.lower() in ("unknown", "auto"):
+                    cand_gpu = None
+                return {
+                    "available": True,
+                    "skipped_pure_agy": False,
+                    "source": "warm_registry",
+                    "endpoint_url": normalize_colab_endpoint_url(str(cand["endpoint_url"])),
+                    "model_alias": extract_platodoom_alias(cand_model) or cand_model or None,
+                    "gpu_tier": cand_gpu,
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                }
+        except Exception:
+            pass
+
+    return {
+        "available": False,
+        "skipped_pure_agy": False,
+        "source": None,
+        "endpoint_url": None,
+        "model_alias": None,
+        "gpu_tier": None,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }
+
+
+def is_repo_blocked_by_provider_outage(
+    settings: Optional[Mapping[str, Any]],
+    repo: Optional[Mapping[str, Any]] = None,
+    *,
+    rsi_paths: Any = None,
+    now_epoch: Optional[float] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """Evaluates strictly provider-scoped outage/cooldown/circuit-breaker gating for a repo (or global settings)."""
+    from platodoom.rsi.config import resolve_rsi_paths
+    from platodoom.rsi.state import is_provider_in_cooldown
+
+    eff = resolve_effective_provider_config(settings, repo)
+    mode = eff["provider_mode"]
+    failover = eff["failover_policy"]
+    eff_rsi = rsi_paths if rsi_paths is not None else resolve_rsi_paths(env=env)
+
+    def _pack(provider_key: str, cd: Mapping[str, Any], blocked: bool) -> Dict[str, Any]:
+        return {
+            "blocked": bool(blocked),
+            "provider": provider_key,
+            "in_cooldown": bool(cd.get("in_cooldown")),
+            "circuit_breaker_tripped": bool(cd.get("circuit_breaker_tripped")),
+            "outage_active": bool(cd.get("outage_active")),
+            "reason_code": cd.get("reason_code") or cd.get("reason"),
+            "reason_detail": cd.get("reason_detail"),
+            "next_retry_at": cd.get("next_retry_at") or cd.get("reset_at_iso"),
+            "wait_sec": float(cd.get("wait_sec") or 0.0),
+            "cooldown": dict(cd),
+        }
+
+    if mode == "platodoom-colab":
+        colab_cd = is_provider_in_cooldown("platodoom-colab", now_epoch=now_epoch, paths=eff_rsi)
+        if failover == "fallback-agy":
+            if colab_cd["blocked"]:
+                agy_cd = is_provider_in_cooldown("agy-gemini", now_epoch=now_epoch, paths=eff_rsi)
+                if agy_cd["blocked"]:
+                    return _pack("platodoom-colab", colab_cd, True)
+            return _pack("platodoom-colab", colab_cd, False)
+        return _pack("platodoom-colab", colab_cd, bool(colab_cd["blocked"]))
+
+    # "hybrid" or "agy": NEVER blocked by `platodoom-colab`; only gated by `agy-gemini` cooldown
+    agy_cd = is_provider_in_cooldown("agy-gemini", now_epoch=now_epoch, paths=eff_rsi)
+    return _pack("agy-gemini", agy_cd, bool(agy_cd["blocked"]))
+
+
+def list_waiting_repos_for_provider(
+    settings: Optional[Mapping[str, Any]],
+    repos: Sequence[Mapping[str, Any]],
+    provider_key: str = "platodoom-colab",
+    *,
+    include_repo_id: Optional[str] = None,
+) -> List[str]:
+    """Returns sorted unique IDs of non-paused enrolled repos waiting on `provider_key`."""
+    pk = str(provider_key or "platodoom-colab").strip() or "platodoom-colab"
+    waiting: set[str] = set()
+    for repo in repos or ():
+        if not isinstance(repo, Mapping):
+            continue
+        rid = str(repo.get("id") or "").strip()
+        if not rid or str(repo.get("mode") or "").strip() == "paused":
+            continue
+        eff = resolve_effective_provider_config(settings, repo)
+        mode = eff["provider_mode"]
+        if pk == "platodoom-colab":
+            if mode == "platodoom-colab" and eff["failover_policy"] != "fallback-agy":
+                waiting.add(rid)
+        elif pk == "agy-gemini":
+            if mode in ("agy", "hybrid"):
+                waiting.add(rid)
+    if include_repo_id and str(include_repo_id).strip():
+        waiting.add(str(include_repo_id).strip())
+    return sorted(waiting)

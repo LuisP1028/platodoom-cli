@@ -436,10 +436,15 @@ def format_telegram_status_reply(
     repos: Sequence[Mapping[str, Any]] = (),
     settings: Optional[Mapping[str, Any]] = None,
     runtime_hooks: Optional[TelegramRuntimeHooks] = None,
+    rsi_paths: Any = None,
     env: Optional[Mapping[str, str]] = None,
 ) -> str:
-    """Formats concise Telegram `/status` reply with live provider/model, agent caps, queue, Q-NNN, S-NNN."""
+    """Formats concise Telegram `/status` reply with live provider/model, outage/circuit-breaker telemetry, agent caps, queue, Q-NNN, S-NNN."""
+    from platodoom.rsi.config import resolve_rsi_paths
+    from platodoom.rsi.state import get_all_provider_outages
+
     paths = resolve_afk_paths(env=env)
+    eff_rsi = rsi_paths if rsi_paths is not None else resolve_rsi_paths(env=env)
     lock_info = inspect_pid_lock(paths.afk_lock_path)
     paused = (
         bool(runtime_hooks.is_paused())
@@ -455,6 +460,7 @@ def format_telegram_status_reply(
     state_label = "PAUSED" if paused else ("RUNNING" if lock_info.get("alive") else "STANDBY")
     eff_prov = resolve_effective_provider_config(settings)
     live_colab = collect_live_colab_status_summary(settings, repos, env=env)
+    provider_outages = get_all_provider_outages(only_active=True, paths=eff_rsi)
     q_depth = 0
     if runtime_hooks is not None and runtime_hooks.event_queue is not None:
         q_depth = runtime_hooks.event_queue.get_summary().get("depth", 0)
@@ -472,6 +478,24 @@ def format_telegram_status_reply(
     ]
     if live_colab is not None:
         lines.append(f"Warm Colab sessions: {live_colab.get('active_session_count', 0)}")
+    for pk, info in sorted(provider_outages.items()):
+        if not isinstance(info, Mapping):
+            continue
+        code = str(info.get("reason_code") or info.get("reason") or "OUTAGE")
+        waiting = list(info.get("waiting_repos") or ())
+        wait_str = f" | waiting: {', '.join(waiting)}" if waiting else ""
+        if info.get("circuit_breaker_tripped"):
+            lines.append(
+                f"Outage [{pk}]: {code} — waiting for warm Colab session (circuit breaker open){wait_str}"
+            )
+        elif info.get("in_cooldown"):
+            wait_s = int(round(float(info.get("wait_sec") or 0.0)))
+            nxt = info.get("next_retry_at") or info.get("reset_at_iso") or "unknown"
+            lines.append(
+                f"Outage [{pk}]: {code} — next probe {nxt} (~{wait_s}s){wait_str}"
+            )
+        else:
+            lines.append(f"Outage [{pk}]: {code}{wait_str}")
     if active_turn:
         lines.append(f"Active turn: {active_turn.get('turn_id')} ({active_turn.get('repo_id')})")
 
@@ -799,13 +823,14 @@ def _poll_and_process_telegram_updates_locked(
     question_helpers: Dict[str, Callable[..., Any]] = {
         "get_open_questions": lambda: get_open_human_questions(eff_q_path),
         "get_all_questions": lambda: load_human_questions_store(eff_q_path)["questions"],
-        "format_status": lambda *, settings, repos, runtime_hooks=None: format_telegram_status_reply(
+        "format_status": lambda *, settings, repos, runtime_hooks=None, rsi_paths=rsi_paths: format_telegram_status_reply(
             load_human_questions_store(eff_q_path),
             load_afk_state(eff_st_path),
             suggestions_store=load_suggestions_store(eff_s_path),
             repos=repos,
             settings=settings,
             runtime_hooks=runtime_hooks,
+            rsi_paths=rsi_paths,
             env=env,
         ),
         "handle_question_reply": _handle_question_reply,

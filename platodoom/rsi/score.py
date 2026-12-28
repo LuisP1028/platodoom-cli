@@ -49,6 +49,7 @@ from platodoom.rsi.omp_runner import (
     ColabModelMismatchError,
     EndpointContext,
     EndpointUnreachableError,
+    TerminalColdBootError,
     resolve_gpu_concurrency,
     run_omp_rsi_turn,
 )
@@ -58,6 +59,7 @@ from platodoom.rsi.state import (
     commit_scored_sessions,
     dequeue_resume_sessions,
     enqueue_resume_sessions,
+    record_provider_cooldown,
     register_rsi_internal_id,
 )
 from scripts.omp_qwen_adapter import OMP_READ_ONLY_AUDIT_TOOLS
@@ -1084,6 +1086,9 @@ def run_score_stage(
         "endpoint_url": None,
         "error": None,
         "error_code": None,
+        "terminal_cold_boot": False,
+        "already_recorded": False,
+        "cooldown_recorded": False,
         "unscheduled_count": 0,
         "fallback_used": False,
     }
@@ -1096,7 +1101,12 @@ def run_score_stage(
             endpoint = endpoint_mgr.acquire(cancel_event=cancel_event)
             colab_concurrency = resolve_gpu_concurrency(endpoint.gpu_tier, explicit_concurrency)
         except EndpointUnreachableError as exc:
-            err_code = "COLAB_MODEL_MISMATCH" if isinstance(exc, ColabModelMismatchError) else "COLAB_UNAVAILABLE"
+            is_term = isinstance(exc, TerminalColdBootError)
+            err_code = (
+                exc.error_code
+                if is_term
+                else ("COLAB_MODEL_MISMATCH" if isinstance(exc, ColabModelMismatchError) else "COLAB_UNAVAILABLE")
+            )
             if failover_policy == "fallback-agy":
                 omp_endpoint_state["fallback_used"] = True
                 if logger is not None:
@@ -1113,6 +1123,8 @@ def run_score_stage(
                 omp_endpoint_state["dropped"] = True
                 omp_endpoint_state["error"] = str(exc)
                 omp_endpoint_state["error_code"] = err_code
+                omp_endpoint_state["terminal_cold_boot"] = is_term
+                omp_endpoint_state["already_recorded"] = bool(getattr(exc, "recorded_in_state", False))
                 if isinstance(exc, ColabModelMismatchError):
                     omp_endpoint_state["endpoint_url"] = exc.endpoint_url
                 if use_single_chat:
@@ -1224,6 +1236,8 @@ def run_score_stage(
                     or (endpoint.endpoint_url if endpoint is not None else None),
                     "error": omp_endpoint_state["error"],
                     "error_code": omp_endpoint_state.get("error_code"),
+                    "terminal_cold_boot": bool(omp_endpoint_state.get("terminal_cold_boot")),
+                    "cooldown_recorded": bool(omp_endpoint_state.get("cooldown_recorded")),
                     "remaining_tasks": int(omp_endpoint_state["unscheduled_count"]),
                     "resume_command": resume_cmd,
                 }
@@ -1768,13 +1782,22 @@ def run_score_stage(
                                     agy_single_chat_queue.append(omp_single_chat_queue.popleft())
                             else:
                                 if not omp_endpoint_state["dropped"]:
+                                    is_term = isinstance(exc, TerminalColdBootError)
                                     omp_endpoint_state["dropped"] = True
                                     omp_endpoint_state["endpoint_url"] = endpoint.endpoint_url
                                     omp_endpoint_state["error"] = str(exc)
+                                    omp_endpoint_state["terminal_cold_boot"] = is_term
+                                    omp_endpoint_state["already_recorded"] = bool(
+                                        getattr(exc, "recorded_in_state", False)
+                                    )
                                     omp_endpoint_state["error_code"] = (
-                                        "COLAB_MODEL_MISMATCH"
-                                        if isinstance(exc, ColabModelMismatchError)
-                                        else "COLAB_ENDPOINT_DROPPED"
+                                        exc.error_code
+                                        if is_term
+                                        else (
+                                            "COLAB_MODEL_MISMATCH"
+                                            if isinstance(exc, ColabModelMismatchError)
+                                            else "COLAB_ENDPOINT_DROPPED"
+                                        )
                                     )
                                     if logger is not None:
                                         logger.warn(
@@ -1837,13 +1860,22 @@ def run_score_stage(
                                 agy_queue.append(omp_queue.popleft())
                         else:
                             if not omp_endpoint_state["dropped"]:
+                                is_term = isinstance(exc, TerminalColdBootError)
                                 omp_endpoint_state["dropped"] = True
                                 omp_endpoint_state["endpoint_url"] = endpoint.endpoint_url
                                 omp_endpoint_state["error"] = str(exc)
+                                omp_endpoint_state["terminal_cold_boot"] = is_term
+                                omp_endpoint_state["already_recorded"] = bool(
+                                    getattr(exc, "recorded_in_state", False)
+                                )
                                 omp_endpoint_state["error_code"] = (
-                                    "COLAB_MODEL_MISMATCH"
-                                    if isinstance(exc, ColabModelMismatchError)
-                                    else "COLAB_ENDPOINT_DROPPED"
+                                    exc.error_code
+                                    if is_term
+                                    else (
+                                        "COLAB_MODEL_MISMATCH"
+                                        if isinstance(exc, ColabModelMismatchError)
+                                        else "COLAB_ENDPOINT_DROPPED"
+                                    )
                                 )
                                 if logger is not None:
                                     logger.warn(
@@ -2358,6 +2390,23 @@ def run_score_stage(
         secret_breach_aborted = True
         raise
     finally:
+        # Persist shared provider cooldown once per run on Colab unavailability when not falling back to AGY
+        if omp_endpoint_state["dropped"] and failover_policy != "fallback-agy":
+            try:
+                eff_code = str(omp_endpoint_state.get("error_code") or "COLAB_UNAVAILABLE")
+                record_provider_cooldown(
+                    "platodoom-colab",
+                    reason=eff_code,
+                    reason_code=eff_code,
+                    reason_detail=str(omp_endpoint_state.get("error") or ""),
+                    terminal_cold_boot=bool(omp_endpoint_state.get("terminal_cold_boot")),
+                    increment_failure=not bool(omp_endpoint_state.get("already_recorded")),
+                    paths=eff_paths,
+                )
+                omp_endpoint_state["cooldown_recorded"] = True
+            except Exception:
+                pass
+
         # Phase 2c: Deterministic final atomic `0o600` score-index.json flush (0 writes on secret breach)
         if not secret_breach_aborted:
             with state_lock:

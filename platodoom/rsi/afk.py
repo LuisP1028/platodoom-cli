@@ -28,12 +28,15 @@ from .omp_runner import ColabEndpointManager
 from .score import run_score_stage
 from .state import (
     afk_instance_lock,
+    clear_provider_cooldown,
     flush_watermark_queue,
+    is_provider_in_cooldown,
     load_resume_queue,
     load_unreviewed_failures,
     load_watermark,
     write_afk_status,
 )
+from scripts.provision_colab_serving import discover_warm_colab_endpoints
 
 
 @dataclass
@@ -154,6 +157,48 @@ def run_afk_cycle(
             "llm_calls": 0,
             "elapsed_ms": elapsed_ms,
         }
+
+    # Provider cooldown / cold-boot circuit-breaker fast-path BEFORE creating any run dir
+    fleet = str(getattr(opts, "fleet", "colab") or "colab")
+    if fleet == "colab" and active_session is None and attached_endpoint is None:
+        colab_cd = is_provider_in_cooldown("platodoom-colab", paths=eff_paths)
+        if colab_cd.get("blocked"):
+            warm_recovered = False
+            try:
+                warm_probe = discover_warm_colab_endpoints(
+                    repo_dir=eff_paths.rsi_home,
+                    target_model=str(getattr(opts, "model", DEFAULT_MODEL_ALIAS) or DEFAULT_MODEL_ALIAS),
+                    required_gpu_tier=getattr(opts, "gpu", None),
+                    allow_leased_switch=False,
+                    probe_timeout_sec=1.2,
+                    env=dict(eff_env),
+                )
+                w_cand = warm_probe.get("candidate") if isinstance(warm_probe, Mapping) else None
+                if (
+                    isinstance(warm_probe, Mapping)
+                    and warm_probe.get("match_type") == "exact_model_loaded"
+                    and isinstance(w_cand, Mapping)
+                    and w_cand.get("endpoint_url")
+                ):
+                    clear_provider_cooldown("platodoom-colab", clear_circuit_breaker=True, paths=eff_paths)
+                    warm_recovered = True
+            except Exception:
+                warm_recovered = False
+            if not warm_recovered:
+                elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+                return {
+                    "action": "cooldown_paused",
+                    "run_id": None,
+                    "eligible": len(new_plato_eligible),
+                    "scored": 0,
+                    "failed_entries": 0,
+                    "colab_boots": 0,
+                    "llm_calls": 0,
+                    "reason_code": colab_cd.get("reason_code") or colab_cd.get("reason"),
+                    "next_retry_at": colab_cd.get("next_retry_at"),
+                    "circuit_open": bool(colab_cd.get("circuit_breaker_tripped")),
+                    "elapsed_ms": elapsed_ms,
+                }
 
     run_id = str(getattr(opts, "run_id", None) or generate_run_id())
     run_dir = eff_paths.runs_dir / run_id
