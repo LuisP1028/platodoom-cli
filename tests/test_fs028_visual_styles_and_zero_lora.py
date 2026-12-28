@@ -557,25 +557,33 @@ class TestFS028VisualStylesAndZeroLora(unittest.TestCase):
         self.assertEqual(rp_photo["realism_lora_strength"], 0.75)
         self.assertEqual(rp_photo["steps"], 30)
 
-        # Stylized automatically switches Realism -> Base Zero-LoRA (default 30 steps)
-        rp_base30 = resolve_effective_render_profile_for_style("realism_30step", visual_style=ps2)
-        self.assertEqual(rp_base30["profile_id"], "base_30step")
-        self.assertEqual(rp_base30["workflow_mode"], "final_base_zero_lora")
-        self.assertFalse(rp_base30["use_realism_lora"])
-        self.assertEqual(rp_base30["realism_lora_strength"], 0.0)
-        self.assertEqual(rp_base30["realism_trigger_token"], "")
-        self.assertEqual(rp_base30["lora_repo"], "")
-        self.assertEqual(rp_base30["lora_filename"], "")
-        self.assertEqual(rp_base30["steps"], 30)
-        self.assertEqual(rp_base30["shift_video"], 12.0)
-        self.assertEqual(rp_base30["shift_audio"], 3.0)
+        # Stylized automatically switches Realism -> Base Zero-LoRA (FS-046 §5.3 default: 20 steps Stock Base)
+        with tempfile.TemporaryDirectory() as td_rp:
+            fresh_env = {"PLATODOOM_HOME": td_rp}
+            rp_base20_default = resolve_effective_render_profile_for_style(
+                "realism_30step", visual_style=ps2, env=fresh_env
+            )
+            self.assertEqual(rp_base20_default["profile_id"], "base_20step")
+            self.assertEqual(rp_base20_default["workflow_mode"], "final_base_zero_lora")
+            self.assertFalse(rp_base20_default["use_realism_lora"])
+            self.assertEqual(rp_base20_default["realism_lora_strength"], 0.0)
+            self.assertEqual(rp_base20_default["realism_trigger_token"], "")
+            self.assertEqual(rp_base20_default["lora_repo"], "")
+            self.assertEqual(rp_base20_default["lora_filename"], "")
+            self.assertEqual(rp_base20_default["steps"], 20)
+            self.assertEqual(rp_base20_default["scheduler"], "simple")
+            self.assertEqual(rp_base20_default["quantization"], "int8_convrot")
+            self.assertEqual(rp_base20_default["shift_video"], 12.0)
+            self.assertEqual(rp_base20_default["shift_audio"], 3.0)
 
-        # Stylized + 20 steps routes cleanly to base_20step
-        rp_base20 = resolve_effective_render_profile_for_style("realism_30step", visual_style=ps2, steps=20)
-        self.assertEqual(rp_base20["profile_id"], "base_20step")
-        self.assertFalse(rp_base20["use_realism_lora"])
-        self.assertEqual(rp_base20["realism_lora_strength"], 0.0)
-        self.assertEqual(rp_base20["steps"], 20)
+            # Stylized + explicit 30 steps routes cleanly to base_30step
+            rp_base30 = resolve_effective_render_profile_for_style(
+                "realism_30step", visual_style=ps2, steps=30, env=fresh_env
+            )
+            self.assertEqual(rp_base30["profile_id"], "base_30step")
+            self.assertFalse(rp_base30["use_realism_lora"])
+            self.assertEqual(rp_base30["realism_lora_strength"], 0.0)
+            self.assertEqual(rp_base30["steps"], 30)
 
         # Stylized + explicit Turbo keeps Turbo (Zero Realism LoRA)
         rp_turbo = resolve_effective_render_profile_for_style("turbo_8step", visual_style=ps2)
@@ -632,9 +640,9 @@ class TestFS028VisualStylesAndZeroLora(unittest.TestCase):
             )
             sd = ["<Subject 1> is the knight in battered armor from <Picture 1>."]
             ret = [
-                "<Subject 1> (appears in [Shot 1]): partially_preserved - his silhouette and armor markings stay recognizable while restyled into the target medium."
+                "<Subject 1> (appears in [Shot 1]): fully_preserved - its visual identity, silhouette, and armor markings stay faithful in the target medium."
                 if (is_clay or is_ps2)
-                else "<Subject 1> (appears in [Shot 1]): fully_preserved - his face and armor remain faithful."
+                else "<Subject 1> (appears in [Shot 1]): fully_preserved - its visual identity and armor remain faithful."
             ]
             if has_style_ref:
                 sd.append("<Subject 2> is the visual style exemplar from <Picture 2>.")
@@ -704,10 +712,11 @@ class TestFS028VisualStylesAndZeroLora(unittest.TestCase):
         self.assertEqual(res_single["render_profile"]["profile_id"], "base_20step")
         self.assertFalse(res_single["render_profile"]["use_realism_lora"])
         self.assertEqual(res_single["render_profile"]["steps"], 20)
-        self.assertEqual(res_single["ref_image_size"], "match")
+        self.assertEqual(res_single["ref_image_size"], "max")
+        self.assertEqual(res_single["ref_image_max_edge_px"], 1536)
         self.assertNotIn("r34l1sm", res_single["clip"]["prompt"].lower())
         self.assertIn("attribute_transfer -", res_single["clip"]["prompt"])
-        self.assertIn("partially_preserved -", res_single["clip"]["prompt"])
+        self.assertIn("fully_preserved -", res_single["clip"]["prompt"])
         # Verify single LLM call + contradiction-free input (zero Look & Lighting / Handheld / wrong 768x1344)
         self.assertEqual(len(captured_prompts), 1)
         self.assertNotIn("live-action everyday realism", captured_prompts[0].lower())
@@ -723,30 +732,31 @@ class TestFS028VisualStylesAndZeroLora(unittest.TestCase):
             qwen_calls.append(user_prompt)
             return fake_agy_runner(prompt=user_prompt, mode="compile")
 
-        draft = compile_episode_prompts(
-            {
-                "channel_id": "knightcore",
-                "clip_count": 2,
-                "aspect_ratio": "9:16",
-                "visual_style": "claymation",
-                "render_profile": "realism_30step",
-                "backend": "qwen3.8-27b",
-                "premise": "Knight attempts to pour tea without spilling.",
-                "subjects": [
-                    {
-                        "id": "p1",
-                        "name": "sir_reginald.png",
-                        "object_path": "refs/people/sir_reginald.png",
-                        "provenance": "raw_photo",
-                    }
-                ],
-            },
-            channel_manifest=manifest,
-            env={"PLATODOOM_QWEN_URL": "http://127.0.0.1:18080/v1"},
-            qwen_client_fn=fake_qwen_client,
-        )
+        with tempfile.TemporaryDirectory() as td_qwen:
+            draft = compile_episode_prompts(
+                {
+                    "channel_id": "knightcore",
+                    "clip_count": 2,
+                    "aspect_ratio": "9:16",
+                    "visual_style": "claymation",
+                    "render_profile": "realism_30step",
+                    "backend": "qwen3.8-27b",
+                    "premise": "Knight attempts to pour tea without spilling.",
+                    "subjects": [
+                        {
+                            "id": "p1",
+                            "name": "sir_reginald.png",
+                            "object_path": "refs/people/sir_reginald.png",
+                            "provenance": "raw_photo",
+                        }
+                    ],
+                },
+                channel_manifest=manifest,
+                env={"PLATODOOM_HOME": td_qwen, "PLATODOOM_QWEN_URL": "http://127.0.0.1:18080/v1"},
+                qwen_client_fn=fake_qwen_client,
+            )
         self.assertEqual(len(qwen_calls), 1)
-        self.assertEqual(draft["render_profile"]["profile_id"], "base_30step")
+        self.assertEqual(draft["render_profile"]["profile_id"], "base_20step")
         self.assertFalse(draft["render_profile"]["use_realism_lora"])
         self.assertEqual(draft["visual_style"]["preset"], "claymation")
         self.assertEqual(len(draft["clips"]), 2)
@@ -829,9 +839,9 @@ class TestFS028VisualStylesAndZeroLora(unittest.TestCase):
             gemini_captured.append(user_prompt)
             payload = {
                 "clip_index": 1,
-                "subject_definitions": ["<Subject 1> is the person shown in <Picture 1>."],
+                "subject_definitions": ["<Subject 1> is the character shown in <Picture 1>."],
                 "retention_analysis": [
-                    "<Subject 1> (appears in [Shot 1]): fully_preserved - face and outfit stay faithful."
+                    "<Subject 1> (appears in [Shot 1]): fully_preserved - visual identity and surface traits stay faithful."
                 ],
                 "style_opening": "A candid live-action video captured with natural location lighting.",
                 "summary": "r34l1sm <Subject 1> walks across a sunlit plaza.",
@@ -981,8 +991,8 @@ class TestFS028VisualStylesAndZeroLora(unittest.TestCase):
                 self.assertIn("attribute_transfer -", body_sref["clip"]["prompt"])
                 self.assertNotIn("r34l1sm", body_sref["clip"]["prompt"].lower())
 
-                # 6. Way A mismatch rule via HTTP: ps2 person under claymation defaults to restyle (partially_preserved),
-                #    under low_poly_ps2 defaults to keep as-is (fully_preserved + ref_image_size="max")!
+                # 6. FS-046 §2.2: character references default to fully_preserved + ref_image_size="max"
+                #    under stylized channels, while explicit manual retention_mode="partially_preserved" downgrade works cleanly!
                 st_match, body_match = _http_json(
                     f"{base_url}/api/channels/knightcore/clips/compile",
                     method="POST",
@@ -1012,8 +1022,23 @@ class TestFS028VisualStylesAndZeroLora(unittest.TestCase):
                     },
                 )
                 self.assertEqual(st_mismatch, 200, body_mismatch)
-                self.assertEqual(body_mismatch["ref_image_size"], "match")
-                self.assertIn("partially_preserved -", body_mismatch["clip"]["prompt"])
+                self.assertEqual(body_mismatch["ref_image_size"], "max")
+                self.assertIn("fully_preserved -", body_mismatch["clip"]["prompt"])
+
+                st_manual_partial, body_manual_partial = _http_json(
+                    f"{base_url}/api/channels/knightcore/clips/compile",
+                    method="POST",
+                    headers=hdrs,
+                    payload={
+                        "visual_references": [{**people_items[0], "retention_mode": "partially_preserved"}],
+                        "situation": "<Subject 1> waves a sword.",
+                        "verbatim": True,
+                        "visual_style": "claymation",
+                        "render_profile": "realism_30step",
+                    },
+                )
+                self.assertEqual(st_manual_partial, 200, body_manual_partial)
+                self.assertIn("partially_preserved -", body_manual_partial["clip"]["prompt"])
 
                 # 7. Combined 1..9 visual cap enforced with Style Reference (9 people + 1 style = 10 -> HTTP 400)
                 nine_people = [
@@ -1362,15 +1387,20 @@ class TestFS028VisualStylesAndZeroLora(unittest.TestCase):
         from platodoom.films import FilmsLocalServer, _render_studio_html
         from platodoom.visual_styles import resolve_ref_image_size, resolve_visual_style
 
-        # 1. resolve_ref_image_size MUST inspect `set` references too (raw photo set -> "match"; stylized set -> "max")
+        # 1. FS-046 §2.2: character-bearing episodes default to "max" (capped <= 1536 px);
+        #    non-character set-only episodes preserve raw-set -> "match", stylized-set -> "max"
         ps2_style = resolve_visual_style(episode_style="low_poly_ps2")
         stylized_p1 = {"kind": "person", "provenance": "stylized", "style_label": "low poly"}
         stylized_p2 = {"kind": "person", "provenance": "stylized", "style_label": "low poly"}
         raw_set = {"kind": "set", "provenance": "raw_photo", "style_label": ""}
         stylized_set = {"kind": "set", "provenance": "stylized", "style_label": "low poly"}
         self.assertEqual(
-            resolve_ref_image_size([stylized_p1, stylized_p2, raw_set], is_stylized=True, visual_style=ps2_style),
+            resolve_ref_image_size([raw_set], is_stylized=True, visual_style=ps2_style),
             "match",
+        )
+        self.assertEqual(
+            resolve_ref_image_size([stylized_p1, stylized_p2, raw_set], is_stylized=True, visual_style=ps2_style),
+            "max",
         )
         self.assertEqual(
             resolve_ref_image_size([stylized_p1, stylized_p2, stylized_set], is_stylized=True, visual_style=ps2_style),

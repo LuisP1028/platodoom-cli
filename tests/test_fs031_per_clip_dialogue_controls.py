@@ -839,6 +839,7 @@ class TestFS031PerClipDialogueControls(unittest.TestCase):
                 visual_references=refs,
                 situation="PS2 knight rallies under heraldic banners.",
                 visual_style="low_poly_ps2",
+                render_profile="realism_30step",
                 dialogue_mode="dialogue_allowed",
                 compiler_backend="agy-local",
                 env=env,

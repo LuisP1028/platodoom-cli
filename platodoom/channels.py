@@ -25,7 +25,7 @@ import tempfile
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 import urllib.parse
 
-from platodoom.config import load_user_config, save_user_config
+from platodoom.config import load_user_config, resolve_user_config_path, save_user_config
 from platodoom.films import (
     FilmsDriveClient,
     FilmsDriveError,
@@ -41,6 +41,7 @@ from platodoom.visual_styles import (
     FORBIDDEN_AUDIO_ONLY_RETENTION_MARKERS,
     MAX_BASE_STEPS,
     MIN_BASE_STEPS,
+    REF_IMAGE_MAX_EDGE_PX,
     VALID_BASE_UI_STEPS,
     VALID_VISUAL_RETENTION_MARKERS,
     VALID_VISUAL_RETENTION_MODES,
@@ -48,6 +49,7 @@ from platodoom.visual_styles import (
     VISUAL_STYLE_PRESETS,
     build_default_retention_explanation,
     build_default_style_opening,
+    compute_capped_ref_dimensions,
     condition_aesthetics_markdown_for_style,
     list_visual_style_presets,
     normalize_reference_provenance,
@@ -59,6 +61,7 @@ from platodoom.visual_styles import (
     resolve_visual_style,
     style_label_matches_visual_style,
     translate_camera_style_for_style,
+    validate_ref_image_max_edge_px,
 )
 
 # ---------------------------------------------------------------------------
@@ -198,6 +201,69 @@ DEFAULT_TARGET_KNIGHT_COUNT: int = 2
 KNIGHTCORE_STYLE_BIBLE_VERSION: str = "5.0.0-aesthetic-profile"
 
 VALID_DIALOGUE_MODES: Tuple[str, ...] = ("non_verbal_only", "dialogue_allowed")
+VALID_CLIP_VOICE_MODES: Tuple[str, ...] = ("voice_swap", "precision_override", "legacy_timbre", "native")
+VALID_ROOM_ACOUSTICS_PRESETS: Tuple[str, ...] = ("auto", "subtle_room", "hallway", "outdoor", "dry")
+ROOM_ACOUSTICS_PRESET_SPECS: Dict[str, Dict[str, Any]] = {
+    "subtle_room": {
+        "resolved_preset": "subtle_room",
+        "display_label": "Subtle Room (Default)",
+        "wet_mix": 0.10,
+        "highpass_hz": 100,
+        "hf_rolloff_hz": 8500,
+        "decay_sec": 0.35,
+    },
+    "hallway": {
+        "resolved_preset": "hallway",
+        "display_label": "Hallway / Large Indoor",
+        "wet_mix": 0.15,
+        "highpass_hz": 110,
+        "hf_rolloff_hz": 7500,
+        "decay_sec": 0.85,
+    },
+    "outdoor": {
+        "resolved_preset": "outdoor",
+        "display_label": "Outdoor / Open Air",
+        "wet_mix": 0.05,
+        "highpass_hz": 90,
+        "hf_rolloff_hz": 9500,
+        "decay_sec": 0.18,
+    },
+    "dry": {
+        "resolved_preset": "dry",
+        "display_label": "Dry (Direct Voice)",
+        "wet_mix": 0.0,
+        "highpass_hz": 80,
+        "hf_rolloff_hz": None,
+        "decay_sec": 0.0,
+    },
+}
+_HALLWAY_SCENE_ACOUSTICS_RE = re.compile(
+    r"\b(?:hallway|corridor|gym|gymnasium|warehouse|tunnel|stairwell|lobby|cathedral)\b",
+    flags=re.IGNORECASE,
+)
+_OUTDOOR_SCENE_ACOUSTICS_RE = re.compile(
+    r"\b(?:street|alley|park|beach|forest|outdoor|outdoors|outside|rooftop|courtyard|plaza)\b",
+    flags=re.IGNORECASE,
+)
+PROHIBITED_FABRICATED_ANATOMY_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("skin rendering", re.compile(r"\bskin\s+rendering\b", flags=re.IGNORECASE)),
+    ("index finger", re.compile(r"\bindex\s+fingers?\b", flags=re.IGNORECASE)),
+    ("the person", re.compile(r"\bthe\s+person\b", flags=re.IGNORECASE)),
+    ("hairstyle", re.compile(r"\bhairstyles?\b", flags=re.IGNORECASE)),
+    ("eyebrows", re.compile(r"\beyebrows?\b", flags=re.IGNORECASE)),
+    ("clothing", re.compile(r"\bclothing\b", flags=re.IGNORECASE)),
+    ("wardrobe", re.compile(r"\bwardrobes?\b", flags=re.IGNORECASE)),
+    ("sneakers", re.compile(r"\bsneakers?\b", flags=re.IGNORECASE)),
+    ("fingers", re.compile(r"\bfingers\b", flags=re.IGNORECASE)),
+    ("outfit", re.compile(r"\boutfits?\b", flags=re.IGNORECASE)),
+    ("woman", re.compile(r"\bwoman\b", flags=re.IGNORECASE)),
+    ("hands", re.compile(r"\bhands\b", flags=re.IGNORECASE)),
+    ("brows", re.compile(r"\bbrows\b", flags=re.IGNORECASE)),
+    ("hair", re.compile(r"\bhair\b", flags=re.IGNORECASE)),
+    ("skin", re.compile(r"\bskin\b", flags=re.IGNORECASE)),
+    ("arms", re.compile(r"\barms\b", flags=re.IGNORECASE)),
+    ("man", re.compile(r"\bman\b", flags=re.IGNORECASE)),
+)
 VALID_MUSIC_MODES: Tuple[str, ...] = ("external_bed_only", "native_music_allowed")
 VALID_EPISODE_MODES: Tuple[str, ...] = (
     "custom_clip_builder",
@@ -229,7 +295,7 @@ CANNED_SOUNDSCAPE_SPEECH_SUFFIX: str = (
     "Purely physical environmental and impact sounds, with no human speech or voices."
 )
 
-DEFAULT_RENDER_PROFILE_ID: str = "realism_30step"
+DEFAULT_RENDER_PROFILE_ID: str = "turbo_8step"
 DEFAULT_COMPILER_BACKEND: str = "agy-local"
 VALID_COMPILER_BACKENDS: Tuple[str, ...] = ("agy-local", "qwen3.8-27b", "gemini")
 VALID_OFFICIAL_VISUAL_RETENTION_MARKERS: Tuple[str, ...] = VALID_VISUAL_RETENTION_MARKERS
@@ -257,7 +323,7 @@ RENDER_PROFILE_REGISTRY: Dict[str, Dict[str, Any]] = {
         "shift_audio": 3.0,
         "custom_sigmas": None,
         "eta_a100_bf16": "~8-9 min/clip",
-        "is_default": True,
+        "is_default": False,
     },
     "base_30step": {
         "profile_id": "base_30step",
@@ -283,11 +349,12 @@ RENDER_PROFILE_REGISTRY: Dict[str, Dict[str, Any]] = {
     },
     "base_20step": {
         "profile_id": "base_20step",
-        "display_label": "20-Step Base Model (Zero Realism LoRA · Stylized)",
-        "short_label": "20-Step Base (Zero LoRA)",
+        "display_label": "20-Step Base (Max Detail)",
+        "short_label": "20-Step Base",
         "workflow_mode": "final_base_zero_lora",
         "backing_notebook": "notebooks/MiniMax_H3_Episode_Engine.ipynb",
         "notebook_name": "MiniMax_H3_Episode_Engine.ipynb",
+        "quantization": "int8_convrot",
         "lora_repo": "",
         "lora_filename": "",
         "use_realism_lora": False,
@@ -296,7 +363,7 @@ RENDER_PROFILE_REGISTRY: Dict[str, Dict[str, Any]] = {
         "steps": 20,
         "supported_steps": [20, 30],
         "sampler": "res_multistep",
-        "scheduler": "beta",
+        "scheduler": "simple",
         "shift_video": 12.0,
         "shift_audio": 3.0,
         "custom_sigmas": None,
@@ -305,8 +372,8 @@ RENDER_PROFILE_REGISTRY: Dict[str, Dict[str, Any]] = {
     },
     "turbo_8step": {
         "profile_id": "turbo_8step",
-        "display_label": "8-Step Turbo v1.1 LoRA (Fast Draft)",
-        "short_label": "8-Step Turbo LoRA",
+        "display_label": "8-Step Turbo (Default)",
+        "short_label": "8-Step Turbo",
         "workflow_mode": "draft_turbo_8step",
         "backing_notebook": "notebooks/MiniMax_H3_Prompt_Lab_Turbo8.ipynb",
         "notebook_name": "MiniMax_H3_Prompt_Lab_Turbo8.ipynb",
@@ -323,7 +390,7 @@ RENDER_PROFILE_REGISTRY: Dict[str, Dict[str, Any]] = {
         "shift_audio": 3.0,
         "custom_sigmas": None,
         "eta_a100_bf16": "~45s/clip",
-        "is_default": False,
+        "is_default": True,
     },
 }
 
@@ -3182,6 +3249,822 @@ def _validate_optional_assembled_wav_path(raw_path: Any, *, field_name: str, cli
     return p
 
 
+def compute_dialogue_speech_spans(
+    lines: Sequence[Mapping[str, Any]],
+    *,
+    target_audio_tokens: int,
+    clip_duration_sec: float,
+) -> Dict[str, Any]:
+    """
+    Computes exact Precision-Override active speech spans (`speech_spans`), merged 40 Hz
+    audio-latent token intervals (`speech_token_spans`), and complementary silent intervals
+    (`silent_spans`) for hard audio-latent locking (`audio_denoise_mask = 0`, FS-046 §4, EC-09).
+    """
+    t_aud = max(0, int(target_audio_tokens))
+    clip_dur = max(0.0, float(clip_duration_sec))
+    speech_spans: List[Dict[str, Any]] = []
+
+    for ln in lines or ():
+        if not isinstance(ln, Mapping):
+            continue
+        raw_s = ln.get("start_offset_sec")
+        raw_e = ln.get("end_offset_sec")
+        if raw_s is None or raw_e is None:
+            continue
+        s_sec = max(0.0, min(clip_dur, float(raw_s)))
+        e_sec = max(s_sec, min(clip_dur, float(raw_e)))
+        s_tok = max(0, min(t_aud, int(math.floor(s_sec * AUDIO_LATENT_HZ + 1e-9))))
+        e_tok = max(s_tok, min(t_aud, int(math.ceil(e_sec * AUDIO_LATENT_HZ - 1e-9))))
+        speech_spans.append(
+            {
+                "line_id": str(ln.get("line_id") or ""),
+                "start_sec": round(s_sec, 6),
+                "end_sec": round(e_sec, 6),
+                "speaker_id": str(ln.get("speaker_tag") or "S1"),
+                "voice_id": ln.get("voice_id"),
+                "character_ref": ln.get("character_ref"),
+                "subject_slot": ln.get("subject_slot"),
+                "start_token": s_tok,
+                "end_token": e_tok,
+            }
+        )
+
+    speech_spans.sort(key=lambda sp: (sp["start_sec"], sp["end_sec"], sp["line_id"]))
+
+    speech_token_spans: List[List[int]] = []
+    for sp in speech_spans:
+        s_t = int(sp["start_token"])
+        e_t = int(sp["end_token"])
+        if e_t <= s_t:
+            continue
+        if speech_token_spans and s_t <= speech_token_spans[-1][1]:
+            speech_token_spans[-1][1] = max(speech_token_spans[-1][1], e_t)
+        else:
+            speech_token_spans.append([s_t, e_t])
+
+    merged_time: List[Tuple[float, float, int, int]] = []
+    for sp in speech_spans:
+        ms = float(sp["start_sec"])
+        me = float(sp["end_sec"])
+        mt_s = int(sp["start_token"])
+        mt_e = int(sp["end_token"])
+        if merged_time and ms <= merged_time[-1][1] + 1e-6:
+            p_s, p_e, p_ts, p_te = merged_time[-1]
+            merged_time[-1] = (p_s, max(p_e, me), min(p_ts, mt_s), max(p_te, mt_e))
+        else:
+            merged_time.append((ms, me, mt_s, mt_e))
+
+    silent_spans: List[Dict[str, Any]] = []
+    cursor_sec = 0.0
+    cursor_tok = 0
+    for ms, me, mt_s, mt_e in merged_time:
+        if ms > cursor_sec + 1e-6 or mt_s > cursor_tok:
+            silent_spans.append(
+                {
+                    "start_sec": round(cursor_sec, 6),
+                    "end_sec": round(ms, 6),
+                    "start_token": cursor_tok,
+                    "end_token": mt_s,
+                }
+            )
+        cursor_sec = max(cursor_sec, me)
+        cursor_tok = max(cursor_tok, mt_e)
+    if clip_dur > cursor_sec + 1e-6 or t_aud > cursor_tok:
+        silent_spans.append(
+            {
+                "start_sec": round(cursor_sec, 6),
+                "end_sec": round(clip_dur, 6),
+                "start_token": cursor_tok,
+                "end_token": t_aud,
+            }
+        )
+
+    return {
+        "speech_spans": speech_spans,
+        "speech_token_spans": speech_token_spans,
+        "silent_spans": silent_spans,
+    }
+
+
+def validate_room_acoustics_preset(
+    raw: Any,
+    *,
+    default: str = "auto",
+) -> str:
+    """Validates per-clip `room_acoustics_preset` against `VALID_ROOM_ACOUSTICS_PRESETS` (FS-046)."""
+    if raw is None:
+        return default
+    if isinstance(raw, bool) or not isinstance(raw, str):
+        raise FilmsValidationError(
+            "INVALID_ROOM_ACOUSTICS_PRESET",
+            f"room_acoustics_preset must be one of {VALID_ROOM_ACOUSTICS_PRESETS} (got {type(raw).__name__}).",
+            status_code=400,
+            details={"value": repr(raw), "valid": list(VALID_ROOM_ACOUSTICS_PRESETS)},
+        )
+    norm = raw.strip().lower()
+    if norm not in VALID_ROOM_ACOUSTICS_PRESETS:
+        raise FilmsValidationError(
+            "INVALID_ROOM_ACOUSTICS_PRESET",
+            f"Unsupported room_acoustics_preset {raw!r}. Valid values: {', '.join(VALID_ROOM_ACOUSTICS_PRESETS)}.",
+            status_code=400,
+            details={"value": raw, "valid": list(VALID_ROOM_ACOUSTICS_PRESETS)},
+        )
+    return norm
+
+
+def resolve_room_acoustics_preset(
+    raw: Any,
+    *,
+    scene_text: str = "",
+) -> Dict[str, Any]:
+    """Resolves `room_acoustics_preset` (`auto` -> `hallway` / `outdoor` / `subtle_room`) into DSP metadata."""
+    req = validate_room_acoustics_preset(raw, default="auto")
+    if req == "auto":
+        text = str(scene_text or "")
+        if _HALLWAY_SCENE_ACOUSTICS_RE.search(text):
+            resolved_key = "hallway"
+        elif _OUTDOOR_SCENE_ACOUSTICS_RE.search(text):
+            resolved_key = "outdoor"
+        else:
+            resolved_key = "subtle_room"
+    else:
+        resolved_key = req
+    spec = copy.deepcopy(ROOM_ACOUSTICS_PRESET_SPECS[resolved_key])
+    return {
+        "requested_preset": req,
+        **spec,
+    }
+
+
+def validate_clip_voice_mode(
+    raw: Any,
+    *,
+    allow_none: bool = False,
+    default: str = "native",
+) -> Optional[str]:
+    """Strictly validates per-clip `voice_mode` against `VALID_CLIP_VOICE_MODES` (FS-046 §3.1)."""
+    if raw is None:
+        return None if allow_none else default
+    if isinstance(raw, bool) or not isinstance(raw, str):
+        raise FilmsValidationError(
+            "INVALID_VOICE_MODE",
+            f"voice_mode must be one of {VALID_CLIP_VOICE_MODES} (got {type(raw).__name__}).",
+            status_code=400,
+            details={"value": repr(raw), "valid": list(VALID_CLIP_VOICE_MODES)},
+        )
+    norm = raw.strip().lower()
+    if norm not in VALID_CLIP_VOICE_MODES:
+        raise FilmsValidationError(
+            "INVALID_VOICE_MODE",
+            f"Unsupported voice_mode {raw!r}. Valid values: {', '.join(VALID_CLIP_VOICE_MODES)}.",
+            status_code=400,
+            details={"value": raw, "valid": list(VALID_CLIP_VOICE_MODES)},
+        )
+    return norm
+
+
+def resolve_clip_voice_mode(
+    clip_or_mode: Any = None,
+    *,
+    visual_references: Sequence[Mapping[str, Any]] = (),
+    voice_references: Sequence[Mapping[str, Any]] = (),
+    dialogue_track: Optional[Mapping[str, Any]] = None,
+    voice_swap: Optional[Mapping[str, Any]] = None,
+) -> str:
+    """
+    Deterministic per-clip `voice_mode` resolver (FS-046 §3.1, EC-03):
+      - Honors explicit `voice_mode` when provided.
+      - Otherwise infers: `precision_override` (locked `dialogue_track`) -> `voice_swap`
+        (active `voice_swap` or speaking character ref with `voice_id`) -> `legacy_timbre`
+        (legacy `voice_references`) -> `native` (silent or unswapped native dialogue).
+    """
+    if isinstance(clip_or_mode, Mapping):
+        explicit_mode = clip_or_mode.get("voice_mode")
+        vis_refs = visual_references if visual_references else (clip_or_mode.get("references") or ())
+        v_refs = voice_references if voice_references else (clip_or_mode.get("voice_references") or ())
+        dt = dialogue_track if dialogue_track is not None else clip_or_mode.get("dialogue_track")
+        vs = voice_swap if voice_swap is not None else clip_or_mode.get("voice_swap")
+    else:
+        explicit_mode = clip_or_mode
+        vis_refs = visual_references
+        v_refs = voice_references
+        dt = dialogue_track
+        vs = voice_swap
+
+    if explicit_mode is not None:
+        return validate_clip_voice_mode(explicit_mode, allow_none=False) or "native"
+
+    if is_dialogue_track_locked(dt):
+        return "precision_override"
+
+    if isinstance(vs, Mapping) and (
+        str(vs.get("voice_id") or "").strip()
+        or str(vs.get("master_ref_gcs_path") or "").strip()
+        or bool(vs.get("speakers"))
+        or bool(vs.get("voice_ids"))
+    ):
+        return "voice_swap"
+
+    for r in vis_refs or ():
+        if not isinstance(r, Mapping):
+            continue
+        if _norm_ref_kind(r) == "person" and str(r.get("voice_id") or "").strip() and r.get("speaking", True) is not False:
+            return "voice_swap"
+
+    if isinstance(v_refs, (list, tuple)) and len(v_refs) > 0:
+        return "legacy_timbre"
+
+    return "native"
+
+
+def validate_clip_voice_swap(
+    raw_voice_swap: Optional[Mapping[str, Any]],
+    *,
+    visual_references: Sequence[Mapping[str, Any]],
+    voice_mode: str,
+    clip_index: Optional[int] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Validates single-speaker Voice-Swap binding & enforces FS-046 EC-05 fail-fast
+    `MULTI_SPEAKER_VOICE_SWAP_CONFLICT` whenever 2+ distinct speaking swapped voices
+    are assigned in the same clip.
+    """
+    clip_prefix = f"Clip {clip_index}: " if clip_index is not None else ""
+    eff_mode = validate_clip_voice_mode(voice_mode, default="native") or "native"
+
+    if eff_mode != "voice_swap":
+        if raw_voice_swap is not None:
+            raise FilmsValidationError(
+                "INVALID_VOICE_MODE",
+                f"{clip_prefix}voice_swap payload cannot be provided when voice_mode='{eff_mode}'.",
+                status_code=400,
+                details={"clip_index": clip_index, "voice_mode": eff_mode},
+            )
+        return None
+
+    if raw_voice_swap is not None and not isinstance(raw_voice_swap, Mapping):
+        raise FilmsValidationError(
+            "INVALID_VOICE_MODE",
+            f"{clip_prefix}voice_swap must be a JSON object or null.",
+            status_code=400,
+            details={"clip_index": clip_index},
+        )
+
+    from platodoom.voice_studio import (
+        MAX_VOICE_PITCH_SHIFT_SEMITONES,
+        MIN_VOICE_PITCH_SHIFT_SEMITONES,
+        VALID_RVC_MODEL_EXTENSIONS,
+        VOICE_LIBRARY_PREFIX,
+        build_structured_voice_paths,
+        resolve_voice_master_ref_gcs_path,
+        validate_voice_media_proxy_path,
+    )
+
+    refs_list = [dict(r) for r in (visual_references or ()) if isinstance(r, Mapping)]
+    layout = compute_visual_slot_layout(refs_list) if refs_list else {"entries": []}
+
+    # Collect every active speaking swapped voice binding from both `raw_voice_swap` and `visual_references`
+    candidates: List[Dict[str, Any]] = []
+    if isinstance(raw_voice_swap, Mapping):
+        raw_vids = raw_voice_swap.get("voice_ids")
+        if isinstance(raw_vids, (list, tuple)):
+            for item in raw_vids:
+                s = str(item or "").strip()
+                if s:
+                    candidates.append({"raw_ref": s, "source": "voice_swap.voice_ids"})
+        raw_spks = raw_voice_swap.get("speakers")
+        if isinstance(raw_spks, (list, tuple)):
+            for sp in raw_spks:
+                if not isinstance(sp, Mapping):
+                    continue
+                if sp.get("speaking", True) is False:
+                    continue
+                s = str(sp.get("voice_id") or sp.get("master_ref_gcs_path") or "").strip()
+                if s:
+                    candidates.append(
+                        {
+                            "raw_ref": s,
+                            "character_ref": str(sp.get("character_ref") or "").strip() or None,
+                            "subject_slot": sp.get("subject_slot"),
+                            "source": "voice_swap.speakers",
+                        }
+                    )
+        direct_ref = str(raw_voice_swap.get("voice_id") or raw_voice_swap.get("master_ref_gcs_path") or "").strip()
+        if direct_ref:
+            candidates.append(
+                {
+                    "raw_ref": direct_ref,
+                    "character_ref": str(raw_voice_swap.get("character_ref") or "").strip() or None,
+                    "subject_slot": raw_voice_swap.get("subject_slot"),
+                    "source": "voice_swap",
+                }
+            )
+
+    for entry in layout.get("entries") or ():
+        ref = entry["ref"]
+        if entry["kind"] != "person":
+            continue
+        chip_vid = str(ref.get("voice_id") or "").strip()
+        if chip_vid and ref.get("speaking", True) is not False:
+            candidates.append(
+                {
+                    "raw_ref": chip_vid,
+                    "character_ref": str(ref.get("object_path") or ref.get("name") or "").strip() or None,
+                    "subject_slot": entry.get("subject_slot"),
+                    "source": "visual_reference",
+                }
+            )
+
+    if not candidates:
+        raise FilmsValidationError(
+            "MISSING_VOICE_STUDIO_REFERENCE",
+            f"{clip_prefix}voice_mode='voice_swap' requires a linked Voice Studio voice_id or master_ref_gcs_path.",
+            status_code=400,
+            details={"clip_index": clip_index, "voice_id": None},
+        )
+
+    # Deduplicate distinct canonical voices (EC-05 single-speaker guard runs before deeper normalization)
+    resolved_by_key: Dict[str, Dict[str, Any]] = {}
+    distinct_labels: List[str] = []
+    first_meta: Optional[Dict[str, Any]] = None
+    for cand in candidates:
+        res_path = resolve_voice_master_ref_gcs_path(cand["raw_ref"])
+        canon_key = str(res_path["master_ref_gcs_path"])
+        label = str(res_path["voice_id"] or canon_key)
+        if canon_key not in resolved_by_key:
+            resolved_by_key[canon_key] = res_path
+            distinct_labels.append(label)
+        if first_meta is None:
+            first_meta = {"resolved": res_path, **cand}
+        elif first_meta.get("subject_slot") is None and cand.get("subject_slot") is not None:
+            first_meta["subject_slot"] = cand["subject_slot"]
+            if not first_meta.get("character_ref") and cand.get("character_ref"):
+                first_meta["character_ref"] = cand["character_ref"]
+
+    if len(resolved_by_key) >= 2:
+        raise FilmsValidationError(
+            "MULTI_SPEAKER_VOICE_SWAP_CONFLICT",
+            (
+                f"{clip_prefix}Voice-Swap mode supports strictly 1 speaking swapped voice per clip "
+                f"(found {len(resolved_by_key)}: {', '.join(distinct_labels)}). "
+                "Split into single-speaker clips (1 shot = 1 beat) or switch this clip to voice_mode='precision_override'."
+            ),
+            status_code=400,
+            details={
+                "clip_index": clip_index,
+                "voice_ids": distinct_labels,
+                "recommended_actions": [
+                    "split_into_single_speaker_clips",
+                    "switch_to_precision_override",
+                ],
+            },
+        )
+
+    assert first_meta is not None
+    resolved_voice = first_meta["resolved"]
+    vs_map = raw_voice_swap if isinstance(raw_voice_swap, Mapping) else {}
+
+    # Resolve target subject_slot & character_ref cleanly against layout
+    eff_char_ref = str(vs_map.get("character_ref") or first_meta.get("character_ref") or "").strip() or None
+    raw_slot = vs_map.get("subject_slot") if vs_map.get("subject_slot") is not None else first_meta.get("subject_slot")
+    eff_subject_slot: Optional[int] = None
+    if raw_slot is not None:
+        if isinstance(raw_slot, bool) or not isinstance(raw_slot, int) or raw_slot < 1:
+            raise FilmsValidationError(
+                "INVALID_VOICE_MODE",
+                f"{clip_prefix}voice_swap.subject_slot must be a positive integer (got {raw_slot!r}).",
+                status_code=400,
+                details={"clip_index": clip_index, "subject_slot": repr(raw_slot)},
+            )
+        matched_entry = next((e for e in (layout.get("entries") or ()) if e.get("subject_slot") == raw_slot), None)
+        if layout.get("entries") and matched_entry is None:
+            raise FilmsValidationError(
+                "INVALID_VOICE_MODE",
+                f"{clip_prefix}voice_swap.subject_slot={raw_slot} does not match any visual subject slot in this clip.",
+                status_code=400,
+                details={"clip_index": clip_index, "subject_slot": raw_slot},
+            )
+        if matched_entry is not None and matched_entry.get("kind") in ("set", "style"):
+            raise FilmsValidationError(
+                "INVALID_SPEAKER_SLOT_KIND",
+                f"{clip_prefix}voice_swap.subject_slot={raw_slot} points to non-speaking kind='{matched_entry.get('kind')}'.",
+                status_code=400,
+                details={"clip_index": clip_index, "subject_slot": raw_slot, "kind": matched_entry.get("kind")},
+            )
+        eff_subject_slot = int(raw_slot)
+        if not eff_char_ref and matched_entry is not None:
+            eff_char_ref = str(matched_entry["ref"].get("object_path") or matched_entry["ref"].get("name") or "").strip() or None
+    elif eff_char_ref and layout.get("entries"):
+        matched_entry = next(
+            (
+                e
+                for e in layout["entries"]
+                if e.get("subject_slot") is not None
+                and (
+                    str(e["ref"].get("object_path") or "").strip() == eff_char_ref
+                    or str(e["ref"].get("name") or "").strip() == eff_char_ref
+                    or str(e["ref"].get("id") or "").strip() == eff_char_ref
+                )
+            ),
+            None,
+        )
+        if matched_entry is None:
+            raise FilmsValidationError(
+                "INVALID_VOICE_MODE",
+                f"{clip_prefix}voice_swap.character_ref '{eff_char_ref}' is not attached to this clip.",
+                status_code=400,
+                details={"clip_index": clip_index, "character_ref": eff_char_ref},
+            )
+        if matched_entry.get("kind") in ("set", "style"):
+            raise FilmsValidationError(
+                "INVALID_SPEAKER_SLOT_KIND",
+                f"{clip_prefix}voice_swap.character_ref '{eff_char_ref}' has non-speaking kind='{matched_entry.get('kind')}'.",
+                status_code=400,
+                details={"clip_index": clip_index, "character_ref": eff_char_ref, "kind": matched_entry.get("kind")},
+            )
+        eff_subject_slot = int(matched_entry["subject_slot"])
+        eff_char_ref = str(matched_entry["ref"].get("object_path") or eff_char_ref).strip()
+    elif layout.get("entries"):
+        first_person = next((e for e in layout["entries"] if e.get("kind") == "person" and e.get("subject_slot") is not None), None)
+        if first_person is not None:
+            eff_subject_slot = int(first_person["subject_slot"])
+            eff_char_ref = str(first_person["ref"].get("object_path") or first_person["ref"].get("name") or "").strip() or None
+
+    raw_lang = vs_map.get("language")
+    if raw_lang is None or (isinstance(raw_lang, str) and not raw_lang.strip()):
+        eff_lang = "English"
+    else:
+        valid_langs_lower = {lang.lower(): lang for lang in SUPPORTED_VOICE_LANGUAGES}
+        eff_lang = valid_langs_lower.get(str(raw_lang).strip().lower())
+        if eff_lang is None:
+            raise FilmsValidationError(
+                "INVALID_DIALOGUE_LANGUAGE",
+                f"{clip_prefix}Unsupported voice_swap.language {raw_lang!r}. Valid: {', '.join(SUPPORTED_VOICE_LANGUAGES)}.",
+                status_code=400,
+                details={"clip_index": clip_index, "language": raw_lang},
+            )
+
+    raw_pitch = vs_map.get("pitch_shift_semitones")
+    if raw_pitch is None or (isinstance(raw_pitch, str) and not raw_pitch.strip()):
+        eff_pitch: Optional[float] = None
+    elif isinstance(raw_pitch, bool) or not isinstance(raw_pitch, (int, float)) or not math.isfinite(float(raw_pitch)):
+        raise FilmsValidationError(
+            "INVALID_VOICE_META",
+            f"{clip_prefix}voice_swap.pitch_shift_semitones must be null or a finite number in [{MIN_VOICE_PITCH_SHIFT_SEMITONES}, {MAX_VOICE_PITCH_SHIFT_SEMITONES}].",
+            status_code=400,
+        )
+    else:
+        pf = float(raw_pitch)
+        if pf < MIN_VOICE_PITCH_SHIFT_SEMITONES or pf > MAX_VOICE_PITCH_SHIFT_SEMITONES:
+            raise FilmsValidationError(
+                "INVALID_VOICE_META",
+                f"{clip_prefix}voice_swap.pitch_shift_semitones ({pf}) must be within [{MIN_VOICE_PITCH_SHIFT_SEMITONES}, {MAX_VOICE_PITCH_SHIFT_SEMITONES}].",
+                status_code=400,
+            )
+        eff_pitch = round(pf, 3)
+
+    raw_rvc = vs_map.get("rvc_model_gcs_path")
+    if raw_rvc is None or (isinstance(raw_rvc, str) and not raw_rvc.strip()):
+        eff_rvc: Optional[str] = None
+    elif isinstance(raw_rvc, str):
+        rvc_str = raw_rvc.strip()
+        if rvc_str.lower().startswith("gs://"):
+            raise FilmsValidationError(
+                "INVALID_VOICE_META",
+                f"{clip_prefix}voice_swap.rvc_model_gcs_path must be a relative GCS object path (got '{raw_rvc}').",
+                status_code=400,
+            )
+        try:
+            rvc_clean = validate_voice_media_proxy_path(rvc_str)
+        except FilmsError as exc:
+            raise FilmsValidationError("INVALID_VOICE_META", f"{clip_prefix}Invalid rvc_model_gcs_path: {exc.message}", status_code=400) from exc
+        if Path(rvc_clean).suffix.lower() not in VALID_RVC_MODEL_EXTENSIONS:
+            raise FilmsValidationError(
+                "INVALID_VOICE_META",
+                f"{clip_prefix}voice_swap.rvc_model_gcs_path must end with {VALID_RVC_MODEL_EXTENSIONS} (got '{rvc_clean}').",
+                status_code=400,
+            )
+        if resolved_voice["voice_id"] and rvc_clean.startswith(VOICE_LIBRARY_PREFIX):
+            expected_folder = build_structured_voice_paths(resolved_voice["voice_id"])["folder_prefix"]
+            if not rvc_clean.startswith(expected_folder):
+                raise FilmsValidationError(
+                    "INVALID_VOICE_META",
+                    f"{clip_prefix}voice_swap.rvc_model_gcs_path must reside under '{expected_folder}' (got '{rvc_clean}').",
+                    status_code=400,
+                )
+        eff_rvc = rvc_clean
+    else:
+        raise FilmsValidationError("INVALID_VOICE_META", f"{clip_prefix}voice_swap.rvc_model_gcs_path must be a string or null.", status_code=400)
+
+    return {
+        "voice_id": resolved_voice["voice_id"],
+        "master_ref_gcs_path": resolved_voice["master_ref_gcs_path"],
+        "character_ref": eff_char_ref,
+        "subject_slot": eff_subject_slot,
+        "speaker_tag": "S1",
+        "language": eff_lang,
+        "ref_text": str(vs_map.get("ref_text") or "").strip(),
+        "pitch_shift_semitones": eff_pitch,
+        "rvc_model_gcs_path": eff_rvc,
+    }
+
+
+def find_fabricated_anatomy_terms(
+    prompt_or_sections: Union[str, Mapping[str, str]],
+    *,
+    allowed_source_text: str = "",
+    sections_to_check: Sequence[str] = (
+        "subject_definitions",
+        "retention_analysis",
+        "summary",
+        "detailed_description",
+        "overall_soundscape",
+    ),
+) -> List[Dict[str, str]]:
+    """
+    Deterministic appearance-neutrality scanner (FS-046 §2.1, EC-01, §7.1 #1).
+    Detects unrequested fabricated human-anatomy/species/wardrobe terms in compiled
+    Ref2VA prose while:
+      - stripping `<d>...</d>` spoken dialogue spans before scanning,
+      - exempting any term explicitly authored in `allowed_source_text` (operator's
+        `situation`/`premise`/`raw_prompt`/`instruction`), and
+      - avoiding substring false positives (`handheld`, `armor`, `human`, `manager`, `chair`, `browse`).
+    Returns a list of `{"section": ..., "term": ..., "matched": ...}` dicts.
+    """
+    if isinstance(prompt_or_sections, Mapping):
+        raw_map = {str(k): str(v or "") for k, v in prompt_or_sections.items()}
+        target_keys = [k for k in sections_to_check if k in raw_map]
+        if not target_keys:
+            target_keys = list(raw_map.keys())
+        sec_items = [(k, raw_map[k]) for k in target_keys]
+    else:
+        raw_str = str(prompt_or_sections or "")
+        if is_ref2va_prompt(raw_str):
+            try:
+                parsed = parse_ref2va_sections(raw_str)
+                sec_items = [(k, str(parsed.get(k) or "")) for k in sections_to_check if k in parsed]
+            except Exception:
+                sec_items = [("prompt", raw_str)]
+        else:
+            sec_items = [("prompt", raw_str)]
+
+    source_text = str(allowed_source_text or "")
+    exempt_terms: set[str] = set()
+    if source_text:
+        for term, pat in PROHIBITED_FABRICATED_ANATOMY_PATTERNS:
+            if pat.search(source_text):
+                exempt_terms.add(term)
+
+    violations: List[Dict[str, str]] = []
+    for sec_name, sec_text in sec_items:
+        if not sec_text:
+            continue
+        outside_dialogue = _DIALOGUE_BLOCK_RE.sub(" ", sec_text)
+        occupied_spans: List[Tuple[int, int]] = []
+        for term, pat in PROHIBITED_FABRICATED_ANATOMY_PATTERNS:
+            if term in exempt_terms:
+                continue
+            for m in pat.finditer(outside_dialogue):
+                s_idx, e_idx = m.start(), m.end()
+                if any(s_idx >= os_ and e_idx <= oe_ for os_, oe_ in occupied_spans):
+                    continue
+                occupied_spans.append((s_idx, e_idx))
+                violations.append(
+                    {
+                        "section": sec_name,
+                        "term": term,
+                        "matched": m.group(0),
+                    }
+                )
+    return violations
+
+
+def compute_clip_compile_fingerprint(clip: Mapping[str, Any]) -> str:
+    """
+    Deterministic 64-char SHA-256 hex fingerprint over strictly prompt-driving clip inputs
+    (FS-046 §5.2, EC-11). Intentionally excludes `audio_gcs_path`, `audio_generation`,
+    `gain_db`, `assembled_*`, `speech_spans`, `prompt`, `seed`, and `needs_recompile` so
+    auto-assembly of Precision-Override WAVs during publish never falsely invalidates clean clips.
+    """
+    if not isinstance(clip, Mapping):
+        return hashlib.sha256(b"{}").hexdigest()
+
+    eff_vmode = resolve_clip_voice_mode(clip)
+    eff_dmode = resolve_effective_clip_dialogue_mode(clip)
+    vs = clip.get("voice_swap")
+    if isinstance(vs, Mapping):
+        vs_fp: Any = [
+            str(vs.get("voice_id") or "").strip() or None,
+            str(vs.get("master_ref_gcs_path") or "").strip() or None,
+            str(vs.get("character_ref") or "").strip() or None,
+            vs.get("subject_slot"),
+            normalize_voice_language(vs.get("language") or "English"),
+        ]
+    else:
+        vs_fp = None
+
+    dt = clip.get("dialogue_track")
+    if is_dialogue_track_locked(dt):
+        dt_lines_fp: List[List[Any]] = []
+        for ln in dt.get("lines") or ():
+            if not isinstance(ln, Mapping):
+                continue
+            s_off = ln.get("start_offset_sec")
+            d_sec = ln.get("duration_sec")
+            dt_lines_fp.append(
+                [
+                    str(ln.get("line_id") or "").strip(),
+                    str(ln.get("speaker_type") or "").strip().lower(),
+                    str(ln.get("character_ref") or "").strip() or None,
+                    str(ln.get("voice_id") or "").strip() or None,
+                    canonicalize_dialogue_spoken_text(str(ln.get("spoken_text") or "")),
+                    normalize_voice_language(ln.get("language") or "English"),
+                    round(float(s_off), 6) if s_off is not None else None,
+                    round(float(d_sec), 6) if d_sec is not None else None,
+                ]
+            )
+        dt_fp: Any = ["voice_studio_locked", dt_lines_fp]
+    else:
+        dt_fp = None
+
+    vrefs_fp: List[List[Any]] = []
+    for vr in clip.get("voice_references") or ():
+        if not isinstance(vr, Mapping):
+            continue
+        vrefs_fp.append(
+            [
+                str(vr.get("object_path") or vr.get("name") or "").strip(),
+                str(vr.get("target_role") or "subject").strip().lower(),
+                vr.get("target_subject_slot"),
+                normalize_voice_language(vr.get("language") or "English"),
+            ]
+        )
+
+    refs_fp: List[List[Any]] = []
+    for idx, r in enumerate(clip.get("references") or (), start=1):
+        if not isinstance(r, Mapping):
+            continue
+        kt = r.get("keyframe_time_sec")
+        refs_fp.append(
+            [
+                int(r.get("picture_slot") or idx),
+                str(r.get("object_path") or r.get("name") or "").strip(),
+                _norm_ref_kind(r),
+                str(r.get("frame_role") or "reference").strip().lower(),
+                str(r.get("retention_mode") or "auto").strip().lower(),
+                round(float(kt), 3) if kt is not None else None,
+                str(r.get("voice_id") or "").strip() or None,
+                bool(r.get("speaking", True)),
+            ]
+        )
+
+    payload = {
+        "situation": str(clip.get("situation") or "").strip(),
+        "dialogue_mode": eff_dmode,
+        "voice_mode": eff_vmode,
+        "voice_swap": vs_fp,
+        "dialogue_track": dt_fp,
+        "voice_references": vrefs_fp,
+        "references": refs_fp,
+        "num_frames": int(clip.get("num_frames") or CLIP_NUM_FRAMES),
+        "chain_from_previous": bool(clip.get("chain_from_previous", False)),
+        "style_signature": str(clip.get("style_signature") or "").strip(),
+    }
+    raw_bytes = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw_bytes).hexdigest()
+
+
+def mark_clip_needs_recompile(
+    clip: Mapping[str, Any],
+    *,
+    reason: str = "clip_inputs_modified",
+) -> Dict[str, Any]:
+    """Returns a deep copy of `clip` marked `needs_recompile=True` without touching `clip['prompt']`."""
+    out = copy.deepcopy(dict(clip))
+    out["needs_recompile"] = True
+    out["recompile_reason"] = str(reason or "clip_inputs_modified").strip() or "clip_inputs_modified"
+    return out
+
+
+_ALLOWED_POST_COMPILE_EDIT_KEYS: Tuple[str, ...] = (
+    "situation",
+    "dialogue_mode",
+    "voice_mode",
+    "voice_swap",
+    "dialogue_track",
+    "voice_references",
+    "references",
+    "room_acoustics_preset",
+    "num_frames",
+    "chain_from_previous",
+    "style_signature",
+)
+
+
+def apply_clip_post_compile_edit(
+    clip: Mapping[str, Any],
+    patch: Mapping[str, Any],
+    *,
+    reason: str = "",
+) -> Dict[str, Any]:
+    """
+    Applies structured post-compile input edits strictly WITHOUT mutating `clip['prompt']`
+    (zero regex prompt surgery, FS-046 §5.2, EC-11). Flips `needs_recompile=True` with a
+    deterministic `recompile_reason` whenever prompt-driving inputs change.
+    """
+    if not isinstance(clip, Mapping) or not isinstance(patch, Mapping):
+        raise FilmsValidationError("INVALID_EPISODE_MANIFEST", "clip and patch must be JSON objects.", status_code=400)
+    if "prompt" in patch:
+        raise FilmsValidationError(
+            "REGEX_PROMPT_SURGERY_FORBIDDEN",
+            "Direct post-compile prompt patching is forbidden; edit structured clip inputs and re-compile cleanly.",
+            status_code=400,
+        )
+
+    updated = copy.deepcopy(dict(clip))
+    baseline_fp = str(clip.get("compiled_input_hash") or "").strip() or compute_clip_compile_fingerprint(clip)
+
+    for key in _ALLOWED_POST_COMPILE_EDIT_KEYS:
+        if key in patch:
+            updated[key] = copy.deepcopy(patch[key])
+
+    if "room_acoustics_preset" in patch:
+        ac_res = resolve_room_acoustics_preset(
+            updated.get("room_acoustics_preset"),
+            scene_text=str(updated.get("situation") or updated.get("prompt") or ""),
+        )
+        updated["room_acoustics_preset"] = ac_res["requested_preset"]
+        updated["room_acoustics_resolved"] = ac_res
+
+    new_fp = compute_clip_compile_fingerprint(updated)
+    changed = new_fp != baseline_fp
+
+    eff_reason = str(reason or "").strip()
+    if not eff_reason and changed:
+        old_vmode = resolve_clip_voice_mode(clip)
+        new_vmode = resolve_clip_voice_mode(updated)
+        if "voice_mode" in patch and old_vmode != new_vmode:
+            eff_reason = "voice_mode_changed"
+        elif "situation" in patch and str(clip.get("situation") or "").strip() != str(updated.get("situation") or "").strip():
+            eff_reason = "spoken_wording_edited"
+        elif "dialogue_track" in patch:
+            old_dt = clip.get("dialogue_track") if isinstance(clip.get("dialogue_track"), Mapping) else {}
+            new_dt = updated.get("dialogue_track") if isinstance(updated.get("dialogue_track"), Mapping) else {}
+            old_words = [canonicalize_dialogue_spoken_text(str(l.get("spoken_text") or "")) for l in (old_dt.get("lines") or []) if isinstance(l, Mapping)]
+            new_words = [canonicalize_dialogue_spoken_text(str(l.get("spoken_text") or "")) for l in (new_dt.get("lines") or []) if isinstance(l, Mapping)]
+            old_times = [(l.get("start_offset_sec"), l.get("duration_sec")) for l in (old_dt.get("lines") or []) if isinstance(l, Mapping)]
+            new_times = [(l.get("start_offset_sec"), l.get("duration_sec")) for l in (new_dt.get("lines") or []) if isinstance(l, Mapping)]
+            if old_words != new_words:
+                eff_reason = "spoken_wording_edited"
+            elif old_times != new_times:
+                eff_reason = "dialogue_timing_modified"
+            else:
+                eff_reason = "voice_binding_changed"
+        elif "voice_swap" in patch or "voice_references" in patch:
+            eff_reason = "voice_binding_changed"
+        elif "num_frames" in patch or "chain_from_previous" in patch:
+            eff_reason = "clip_duration_changed"
+        elif "references" in patch:
+            old_voices = [(r.get("voice_id"), r.get("speaking", True)) for r in (clip.get("references") or []) if isinstance(r, Mapping)]
+            new_voices = [(r.get("voice_id"), r.get("speaking", True)) for r in (updated.get("references") or []) if isinstance(r, Mapping)]
+            eff_reason = "voice_binding_changed" if old_voices != new_voices else "references_modified"
+        elif "dialogue_mode" in patch:
+            eff_reason = "dialogue_mode_changed"
+        else:
+            eff_reason = "clip_inputs_modified"
+
+    if changed:
+        updated["needs_recompile"] = True
+        updated["recompile_reason"] = eff_reason or "clip_inputs_modified"
+    elif bool(clip.get("needs_recompile", False)):
+        updated["needs_recompile"] = True
+        updated["recompile_reason"] = eff_reason or str(clip.get("recompile_reason") or "clip_inputs_modified")
+
+    return updated
+
+
+def evaluate_clip_recompile_status(clip: Mapping[str, Any]) -> Dict[str, Any]:
+    """
+    Evaluates whether a compiled clip requires re-compilation before publish/render
+    (explicit `needs_recompile=True` OR silent `compiled_input_hash` drift, EC-11).
+    """
+    compiled_hash = str(clip.get("compiled_input_hash") or "").strip() or None
+    current_hash = compute_clip_compile_fingerprint(clip)
+    explicit_flag = bool(clip.get("needs_recompile", False))
+    hash_drifted = bool(compiled_hash is not None and compiled_hash != current_hash)
+    needs = explicit_flag or hash_drifted
+    reason = str(clip.get("recompile_reason") or "").strip()
+    if needs and not reason:
+        reason = "compiled_input_hash_drifted" if hash_drifted else "clip_inputs_modified"
+    return {
+        "needs_recompile": needs,
+        "reason": reason if needs else "",
+        "compiled_input_hash": compiled_hash,
+        "current_input_hash": current_hash,
+        "hash_drifted": hash_drifted,
+    }
+
+
 def validate_dialogue_track(
     raw_track: Optional[Mapping[str, Any]],
     *,
@@ -3195,6 +4078,9 @@ def validate_dialogue_track(
     gcs_output_prefix: Optional[str] = None,
     require_assembled: bool = False,
     allow_unprobed_duration: bool = False,
+    room_acoustics_preset: Optional[str] = None,
+    scene_text: str = "",
+    ambient_bed_enabled: Optional[bool] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Authoritative FS-043 §4.2 `dialogue_track` schema normalizer & validator.
@@ -3794,6 +4680,23 @@ def validate_dialogue_track(
                 },
             )
 
+    eff_acoustics_raw = (
+        room_acoustics_preset
+        if room_acoustics_preset is not None
+        else raw_track.get("room_acoustics_preset")
+    )
+    acoustics_resolved = resolve_room_acoustics_preset(eff_acoustics_raw, scene_text=scene_text)
+    eff_ambient_bed = (
+        bool(ambient_bed_enabled)
+        if ambient_bed_enabled is not None
+        else bool(raw_track.get("ambient_bed_enabled", True))
+    )
+    spans_bundle = compute_dialogue_speech_spans(
+        ordered_lines,
+        target_audio_tokens=timeline["target_audio_tokens"],
+        clip_duration_sec=timeline["clip_duration_sec"],
+    )
+
     return {
         "schema_version": schema_version,
         "mode": "voice_studio_locked",
@@ -3801,6 +4704,13 @@ def validate_dialogue_track(
         "target_frame_count": timeline["target_frame_count"],
         "target_audio_tokens": timeline["target_audio_tokens"],
         "clip_duration_sec": timeline["clip_duration_sec"],
+        "audio_vae_crop_input": False,
+        "room_acoustics_preset": acoustics_resolved["requested_preset"],
+        "room_acoustics_resolved": acoustics_resolved,
+        "ambient_bed_enabled": eff_ambient_bed,
+        "speech_spans": spans_bundle["speech_spans"],
+        "speech_token_spans": spans_bundle["speech_token_spans"],
+        "silent_spans": spans_bundle["silent_spans"],
         "lines": ordered_lines,
         "assembled_master_48k_gcs_path": assembled_master_path,
         "assembled_guide_32k_gcs_path": assembled_guide_path,
@@ -3977,6 +4887,18 @@ def resolve_effective_clip_dialogue_mode(
     if isinstance(clip, Mapping):
         if is_dialogue_track_locked(clip.get("dialogue_track")):
             return "dialogue_allowed"
+        raw_vm = str(clip.get("voice_mode") or "").strip().lower()
+        if raw_vm == "voice_swap" or bool(clip.get("voice_swap")):
+            return "dialogue_allowed"
+        if raw_vm != "native":
+            for _r in clip.get("references") or ():
+                if (
+                    isinstance(_r, Mapping)
+                    and _norm_ref_kind(_r) == "person"
+                    and str(_r.get("voice_id") or "").strip()
+                    and _r.get("speaking", True) is not False
+                ):
+                    return "dialogue_allowed"
         raw_voices = clip.get("voice_references")
         if isinstance(raw_voices, (list, tuple)) and len(raw_voices) > 0:
             return "dialogue_allowed"
@@ -4587,6 +5509,8 @@ def format_ref2va_prompt(
     visible_duration_sec: Optional[float] = None,
     auto_anchor_missing_subjects: bool = True,
     dialogue_track: Optional[Mapping[str, Any]] = None,
+    voice_mode: str = "native",
+    dialogue_mode: Optional[str] = None,
 ) -> str:
     """
     Thin structural 6-section MiniMax-H3 `Ref2VA` prompt assembler.
@@ -4594,9 +5518,10 @@ def format_ref2va_prompt(
     get sequential `<Subject 1..S>` citing `<Picture k>`, pinned keyframes `start_frame` /
     `middle_frame` / `end_frame` stand alone as `<Picture k>` with zero `<Subject>` wrapper),
     dynamic `summary:` task-type tags (`video continuation`, `reference generation`,
-    `keyframe completion`, `audio reference`), official retention markers + explanations,
-    conditional `r34l1sm` trigger injection ONLY when `use_realism_lora=True` (unconditionally
-    suppressed when `dialogue_track.mode == 'voice_studio_locked'`), and `non_diegetic_music: N/A` lock.
+    `keyframe completion`, `audio reference`), strictly appearance-neutral subject defaults,
+    official retention markers + explanations, conditional `r34l1sm` trigger injection ONLY
+    when `use_realism_lora=True` on non-talking clips (unconditionally suppressed on talking,
+    Voice-Swap, and Precision-Override clips), and `non_diegetic_music: N/A` lock.
     """
     refs_list = [dict(r) for r in (references or []) if isinstance(r, Mapping)]
     if not (1 <= len(refs_list) <= MAX_REFS_PER_CLIP):
@@ -4607,10 +5532,14 @@ def format_ref2va_prompt(
         )
     layout = compute_visual_slot_layout(refs_list)
     dialogue_locked = is_dialogue_track_locked(dialogue_track)
+    eff_voice_mode = validate_clip_voice_mode(voice_mode, default="native") or "native"
     if dialogue_locked:
+        eff_voice_mode = "precision_override"
+    forbid_audio_tokens = dialogue_locked or eff_voice_mode in ("voice_swap", "precision_override")
+    if forbid_audio_tokens:
         voices_list: List[Dict[str, Any]] = []
         has_voices = False
-        # Fail fast if any leaked `<Audio N>` token appears in any raw section on a dialogue-locked clip (EC-09)
+        # Fail fast if any leaked `<Audio N>` token appears in any raw section on Voice-Swap or Precision-Override clips
         for _sec_lbl, _raw_val in (
             ("subject_definitions", "\n".join(_flatten_section_lines(subject_definitions))),
             ("summary", str(summary or "")),
@@ -4622,11 +5551,12 @@ def format_ref2va_prompt(
         ):
             _am_leak = _AUDIO_TOKEN_RE.search(_raw_val)
             if _am_leak is not None:
+                mode_lbl = "Voice-Swap" if eff_voice_mode == "voice_swap" else "Dialogue-locked"
                 raise FilmsValidationError(
                     "INVALID_AUDIO_SLOT",
                     (
-                        f"Dialogue-locked clip forbids legacy <Audio {int(_am_leak.group(1))}> references "
-                        f"(found in {_sec_lbl}:). Voice Studio dialogue locks emit 0 <Audio N> references."
+                        f"{mode_lbl} clip forbids legacy <Audio {int(_am_leak.group(1))}> references "
+                        f"(found in {_sec_lbl}:). Emit 0 <Audio N> references."
                     ),
                     status_code=400,
                     details={"audio_slot": int(_am_leak.group(1)), "voice_count": 0, "section": _sec_lbl},
@@ -4653,7 +5583,14 @@ def format_ref2va_prompt(
         )
         ret_info_by_pic[pic_slot] = resolve_effective_visual_retention(ref, eff_visual_style)
 
-    if dialogue_locked:
+    is_talking_clip = bool(
+        dialogue_locked
+        or eff_voice_mode in ("voice_swap", "precision_override")
+        or has_voices
+        or str(dialogue_mode or "").strip().lower() == "dialogue_allowed"
+        or _DIALOGUE_TAG_RE.search(str(detailed_description or ""))
+    )
+    if is_talking_clip:
         use_realism = False
     elif isinstance(render_profile, Mapping):
         wf = str(render_profile.get("workflow_mode") or "").strip().lower()
@@ -4663,7 +5600,10 @@ def format_ref2va_prompt(
             else bool(render_profile.get("use_realism_lora", True))
         )
     else:
-        use_realism = not is_stylized
+        default_rp_uses_realism = bool(
+            RENDER_PROFILE_REGISTRY.get(DEFAULT_RENDER_PROFILE_ID, {}).get("use_realism_lora", False)
+        )
+        use_realism = (not is_stylized) and default_rp_uses_realism
 
     max_pic_slot = layout["pic_count"]
     max_subj_slot = layout["subject_count"]
@@ -4678,13 +5618,13 @@ def format_ref2va_prompt(
             return f"<Picture {k}>"
         if k in pic_to_subject:
             return f"<Subject {pic_to_subject[k]}>"
-        return "the other person"
+        return "another character"
 
     def _clamp_or_format_subject_slot(match: re.Match[str]) -> str:
         n = int(match.group(1))
         if 1 <= n <= max_subj_slot:
             return f"<Subject {n}>"
-        return "the other person"
+        return "another character"
 
     def _clamp_or_format_audio_slot(match: re.Match[str]) -> str:
         n = int(match.group(1))
@@ -5109,8 +6049,8 @@ def format_ref2va_prompt(
                     )
                 elif kind == "person":
                     subj_def_lines.append(
-                        f"<Subject {s_slot}> supplies transferable visual attributes from the person in <Picture {pic_slot}> "
-                        f"(such as wardrobe palette, styling, or surface treatment) applied onto the target scene."
+                        f"<Subject {s_slot}> supplies transferable visual attributes from the character in <Picture {pic_slot}> "
+                        f"(such as color palette, markings, or visual treatment) applied onto the target scene."
                     )
                 elif kind in ("weapon", "prop", "vehicle"):
                     subj_def_lines.append(
@@ -5154,24 +6094,24 @@ def format_ref2va_prompt(
                 if locked_marker == "fully_preserved":
                     if is_stylized and prov_info["provenance"] == "stylized":
                         subj_def_lines.append(
-                            f"<Subject {s_slot}> is the already-stylized character in <Picture {pic_slot}>, retaining recognizable appearance and existing stylized visual treatment."
+                            f"<Subject {s_slot}> is the already-stylized character in <Picture {pic_slot}>, retaining recognizable visual identity, silhouette, proportions, markings, and existing stylized visual treatment."
                         )
                     else:
                         subj_def_lines.append(
-                            f"<Subject {s_slot}> is the person in <Picture {pic_slot}>, preserving facial likeness, build, hair, and outfit details."
+                            f"<Subject {s_slot}> is the character depicted in <Picture {pic_slot}>, preserving full visual identity, silhouette, proportions, markings, and surface traits directly from the reference image."
                         )
                 elif not is_stylized:
                     subj_def_lines.append(
-                        f"<Subject {s_slot}> is the person in <Picture {pic_slot}>, retaining recognizable facial identity and build while allowing wardrobe and lighting details to adapt."
+                        f"<Subject {s_slot}> is the character depicted in <Picture {pic_slot}>, retaining recognizable visual identity, silhouette, and proportions while allowing surface details, framing, and lighting to adapt."
                     )
                 elif prov_info["provenance"] == "stylized":
                     subj_def_lines.append(
-                        f"<Subject {s_slot}> is the already-stylized character in <Picture {pic_slot}>, retaining core identity and silhouette while adapting details to the scene."
+                        f"<Subject {s_slot}> is the already-stylized character in <Picture {pic_slot}>, retaining core visual identity and silhouette while adapting surface details and stylized lighting to the scene."
                     )
                 else:
                     subj_def_lines.append(
                         f"<Subject {s_slot}> is the character based on identity anchors from <Picture {pic_slot}> "
-                        f"(recognizable facial silhouette, hairstyle, build, and outfit color cues, rendered in the active target visual style)."
+                        f"(recognizable silhouette, proportions, and primary color markings, rendered in the active target visual style)."
                     )
             elif kind in ("weapon", "prop", "vehicle"):
                 if locked_marker == "fully_preserved":
@@ -5428,9 +6368,12 @@ def validate_ref2va_prompt(
     window_duration_sec: Optional[float] = None,
     overlap_frames: int = CONTINUATION_OVERLAP_FRAMES,
     dialogue_track: Optional[Mapping[str, Any]] = None,
+    voice_mode: str = "native",
+    enforce_appearance_neutrality: bool = False,
+    operator_text: str = "",
 ) -> Dict[str, str]:
     """
-    Technical-only MiniMax-H3 `Ref2VA` prompt validator (zero creative-prose keyword blacklists):
+    Technical-only MiniMax-H3 `Ref2VA` prompt validator:
       1. Exact 6 lowercase headers in order and non-empty (`INVALID_REF2VA_SCHEMA`).
       2. `1 <= len(references) <= 9` and independent `<Picture 1..K>` vs `<Subject 1..S>`
          exact bijection (normal references `-> <Subject s>` citing `<Picture k>`, pinned
@@ -5440,18 +6383,19 @@ def validate_ref2va_prompt(
       3. Dynamic `summary:` task-type tag validation (`video continuation`, `reference generation`,
          `keyframe completion`, `audio reference`) with zero duplicates or missing tags.
       4. `retention_analysis:` forbids `(Sx)` speaker IDs unconditionally, verifies official
-         visual markers, allows `fully_preserved` on pinned keyframes even under stylization,
-         and enforces `attribute_transfer` for `kind == "style"` (unless manual override).
+         visual markers, allows `fully_preserved` on character references and pinned keyframes
+         even under stylization (FS-046 §2.2), and enforces `attribute_transfer` for `kind == "style"`.
       5. `detailed_description:` validates `[Shot N] At MM:SS.mmm` sequential monotonicity &
          duration bounds (`INVALID_SHOT_TIMECODE`).
       6. `0 <= len(voice_references) <= 3` and `len(references) + len(voice_references) <= 12`:
-         100% `<Audio 1..M>` bijection (`reference` marker, never `fully_copy`).
-      7. Turbo / Base Zero-LoRA / Realism-off / Dialogue-locked guard forbidding `r34l1sm`
-         (`FORBIDDEN_PROFILE_COMBO`).
-      8. Channel-scoped `dialogue_mode` guard plus FS-043 Part 2 dialogue-locked checks
-         (0 `<Audio N>`, ComfyUI `#18311` clean-frame guard, and verbatim `<d>` alignment).
+         100% `<Audio 1..M>` bijection (`reference` marker, never `fully_copy`); Voice-Swap and
+         Precision-Override enforce strictly 0 `<Audio N>` references.
+      7. Turbo / Base Zero-LoRA / Realism-off / Talking-clip guard forbidding `r34l1sm`
+         (`FORBIDDEN_PROFILE_COMBO`, FS-046 §3.2).
+      8. Appearance-neutrality guard (`FABRICATED_ANATOMY_TERM`, FS-046 §2.1) when enabled.
     """
     dm = validate_dialogue_mode(dialogue_mode, field_label="dialogue_mode") or "non_verbal_only"
+    eff_voice_mode = validate_clip_voice_mode(voice_mode, default="native") or "native"
     sections = parse_ref2va_sections(prompt)
     refs_list = [r for r in (references or []) if isinstance(r, Mapping)]
     ref_count = len(refs_list)
@@ -5465,9 +6409,11 @@ def validate_ref2va_prompt(
     subject_count = layout["subject_count"]
     keyframe_slots_set = layout["keyframe_slots_set"]
     dialogue_locked = is_dialogue_track_locked(dialogue_track)
+    if dialogue_locked:
+        eff_voice_mode = "precision_override"
     voices_list = (
         []
-        if dialogue_locked
+        if (dialogue_locked or eff_voice_mode in ("voice_swap", "precision_override"))
         else (normalize_voice_references(voice_references, visual_references=refs_list) if voice_references else [])
     )
     voice_count = len(voices_list)
@@ -5696,7 +6642,7 @@ def validate_ref2va_prompt(
                     status_code=400,
                     details={"slot": pic_slot, "subject_slot": s_slot, "marker": marker},
                 )
-            if is_stylized and kind != "style":
+            if is_stylized and kind not in ("style", "person"):
                 if ret_info["provenance"] != "stylized" and marker == "fully_preserved":
                     raise FilmsValidationError(
                         "INVALID_REF2VA_SCHEMA",
@@ -5889,13 +6835,27 @@ def validate_ref2va_prompt(
                     details={"audio_slot": aslot, "voice_count": voice_count},
                 )
 
-    # 4. 8-Step Turbo / Base Zero-LoRA / Realism-off / Dialogue-locked guard
-    if dialogue_locked and re.search(r"\br34l1sm\b", prompt, flags=re.IGNORECASE):
+    # 4. 8-Step Turbo / Base Zero-LoRA / Realism-off / Talking-clip guard (FS-046 §3.2)
+    eff_dm = (
+        "dialogue_allowed"
+        if (voice_count > 0 or dialogue_locked or eff_voice_mode in ("voice_swap", "precision_override"))
+        else dm
+    )
+    if (
+        dialogue_locked
+        or eff_voice_mode in ("voice_swap", "precision_override")
+        or eff_dm == "dialogue_allowed"
+    ) and re.search(r"\br34l1sm\b", prompt, flags=re.IGNORECASE):
         raise FilmsValidationError(
             "FORBIDDEN_PROFILE_COMBO",
-            f"{clip_prefix}Realism trigger token `r34l1sm` is forbidden on voice_studio_locked dialogue clips (Realism LoRA is bypassed).",
+            f"{clip_prefix}Realism trigger token `r34l1sm` is forbidden on talking clips (FS-046 §3.2; Realism LoRA is disabled for speech).",
             status_code=400,
-            details={"clip_index": clip_index, "dialogue_locked": True},
+            details={
+                "clip_index": clip_index,
+                "dialogue_locked": dialogue_locked,
+                "voice_mode": eff_voice_mode,
+                "dialogue_mode": eff_dm,
+            },
         )
     if isinstance(render_profile, Mapping):
         wf = str(render_profile.get("workflow_mode") or "").strip().lower()
@@ -5916,7 +6876,6 @@ def validate_ref2va_prompt(
         )
 
     # 5. Per-clip dialogue guard & official MiniMax-H3 `<d>[Language] ...</d>` technical checks
-    eff_dm = "dialogue_allowed" if (voice_count > 0 or dialogue_locked) else dm
     if eff_dm == "non_verbal_only":
         if _DIALOGUE_TAG_RE.search(prompt):
             raise FilmsValidationError(
@@ -5965,6 +6924,30 @@ def validate_ref2va_prompt(
             dialogue_track,
             clip_index=clip_index,
         )
+
+    # 7. FS-046 §2.1 Appearance-neutrality gate (rejects unrequested fabricated human anatomy/wardrobe)
+    if enforce_appearance_neutrality:
+        anat_violations = find_fabricated_anatomy_terms(
+            sections,
+            allowed_source_text=operator_text,
+        )
+        if anat_violations:
+            first_v = anat_violations[0]
+            raise FilmsValidationError(
+                "FABRICATED_ANATOMY_TERM",
+                (
+                    f"{clip_prefix}{first_v['section']}: contains unrequested fabricated anatomy/appearance term "
+                    f"'{first_v['matched']}' ('{first_v['term']}'). Describe <Subject N> strictly neutrally from <Picture K> pixels."
+                ),
+                status_code=400,
+                details={
+                    "clip_index": clip_index,
+                    "section": first_v["section"],
+                    "term": first_v["term"],
+                    "matched": first_v["matched"],
+                    "violations": anat_violations,
+                },
+            )
 
     return sections
 
@@ -6221,10 +7204,10 @@ def list_render_profiles(channel_kind: Optional[str] = None) -> List[Dict[str, A
 
         return list_character_swap_render_profiles()
     return [
-        copy.deepcopy(RENDER_PROFILE_REGISTRY["realism_30step"]),
-        copy.deepcopy(RENDER_PROFILE_REGISTRY["base_30step"]),
-        copy.deepcopy(RENDER_PROFILE_REGISTRY["base_20step"]),
         copy.deepcopy(RENDER_PROFILE_REGISTRY["turbo_8step"]),
+        copy.deepcopy(RENDER_PROFILE_REGISTRY["base_20step"]),
+        copy.deepcopy(RENDER_PROFILE_REGISTRY["base_30step"]),
+        copy.deepcopy(RENDER_PROFILE_REGISTRY["realism_30step"]),
     ]
 
 
@@ -6518,14 +7501,21 @@ def resolve_effective_render_profile_for_style(
     channel_id: str = KNIGHTCORE_CHANNEL_ID,
     env: Optional[Mapping[str, str]] = None,
     strict: bool = True,
+    has_precision_override: bool = False,
+    has_talking_clips: bool = False,
 ) -> Dict[str, Any]:
     """
-    Resolves the effective Ref2VA render profile with automatic FS-028 visual-style routing:
-      - Stylized episode/clip (or Style Reference attached): keeps `turbo_8step` if explicitly
-        selected (with `stylized_turbo_advisory=True`), otherwise auto-switches `realism_30step`
-        to `base_30step` / `base_20step` (`final_base_zero_lora`, `auto_switched_from_realism=True`).
-      - Photorealistic episode/clip: preserves `realism_30step` (or explicit `turbo_8step` / `base_*`),
-        and routes channel-defaulted `base_*` back to `realism_30step` on explicit photorealistic override.
+    Resolves the effective Ref2VA render profile with FS-028 visual-style & FS-046 routing:
+      - Preserves `turbo_8step` as the default across BOTH photorealistic and stylized channels
+        (attaching `stylized_turbo_advisory=True` when stylized, and non-blocking
+        `precision_override_turbo_advisory=True` when `has_precision_override=True`, EC-08).
+      - Stylized episode/clip (or Style Reference attached): auto-switches `realism_30step`
+        to `base_20step` (`DEFAULT_BASE_STEPS=20`) or `base_30step` when `steps=30`
+        (`final_base_zero_lora`, `auto_switched_from_realism=True`).
+      - Talking clips (`has_talking_clips=True`) with `use_realism_lora=True` auto-route to
+        `base_20step` (or `base_30step` when `steps=30`, `talking_clip_realism_disabled=True`, §3.2).
+      - Never silently overrides an operator's sticky `base_20step` / `base_30step` back to
+        `realism_30step` or `turbo_8step` (EC-07).
     """
     eff_style = resolve_visual_style(
         episode_style=visual_style,
@@ -6535,9 +7525,6 @@ def resolve_effective_render_profile_for_style(
     )
     is_stylized = bool(eff_style.get("is_stylized"))
 
-    explicit_request = requested_profile is not None and not (
-        isinstance(requested_profile, str) and not requested_profile.strip()
-    )
     req_steps = steps
     if isinstance(requested_profile, Mapping):
         if req_steps is None and requested_profile.get("steps") is not None:
@@ -6567,12 +7554,21 @@ def resolve_effective_render_profile_for_style(
             channel_kind=CHANNEL_KIND_REF2VA,
         )
 
+    def _attach_precision_advisory(rp_obj: Dict[str, Any]) -> Dict[str, Any]:
+        if has_precision_override and rp_obj.get("profile_id") == "turbo_8step":
+            rp_obj["precision_override_turbo_advisory"] = True
+            rp_obj["precision_override_advisory_message"] = (
+                "Precision Override audio conditioning performs best on 20-Step Base (Max Detail); "
+                "8-Step Turbo remains active and may yield softer lip-sync alignment."
+            )
+        return rp_obj
+
     wf = str(resolved.get("workflow_mode") or "").strip().lower()
     if is_stylized:
         if wf in ("draft_turbo_8step", "draft_turbo_4step"):
             resolved["auto_switched_from_realism"] = False
             resolved["stylized_turbo_advisory"] = True
-            return resolved
+            return _attach_precision_advisory(resolved)
         if wf != "final_base_zero_lora":
             eff_steps = _parse_validated_steps(req_steps)
             if eff_steps is None:
@@ -6585,7 +7581,9 @@ def resolve_effective_render_profile_for_style(
                 channel_kind=CHANNEL_KIND_REF2VA,
             )
             base_rp["auto_switched_from_realism"] = True
-            return base_rp
+            if has_talking_clips:
+                base_rp["talking_clip_realism_disabled"] = True
+            return _attach_precision_advisory(base_rp)
         if req_steps is not None:
             resolved = resolve_render_profile(
                 resolved["profile_id"],
@@ -6594,15 +7592,55 @@ def resolve_effective_render_profile_for_style(
                 channel_kind=CHANNEL_KIND_REF2VA,
             )
         resolved["auto_switched_from_realism"] = False
-        return resolved
+        return _attach_precision_advisory(resolved)
 
-    # Photorealistic mode
-    if not explicit_request and wf == "final_base_zero_lora":
-        rp_photo = resolve_render_profile(DEFAULT_RENDER_PROFILE_ID, strict=strict, channel_kind=CHANNEL_KIND_REF2VA)
-        rp_photo["auto_switched_from_realism"] = False
-        return rp_photo
+    # Photorealistic mode: disable Realism LoRA on talking clips (FS-046 §3.2)
+    if has_talking_clips and bool(resolved.get("use_realism_lora")):
+        eff_steps = _parse_validated_steps(req_steps)
+        if eff_steps is None:
+            prefs = get_channel_preferences(channel_id, env=env)
+            eff_steps = int(prefs.get("base_steps") or DEFAULT_BASE_STEPS)
+        base_rp = resolve_render_profile(
+            "base_20step" if eff_steps == 20 else "base_30step",
+            steps=eff_steps,
+            strict=strict,
+            channel_kind=CHANNEL_KIND_REF2VA,
+        )
+        base_rp["auto_switched_from_realism"] = True
+        base_rp["talking_clip_realism_disabled"] = True
+        return _attach_precision_advisory(base_rp)
+
     resolved["auto_switched_from_realism"] = False
-    return resolved
+    return _attach_precision_advisory(resolved)
+
+
+def _read_raw_user_config_channel(
+    channel_id: str,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """
+    Reads raw on-disk `films.channels.<channel_id>` keys from `~/.platodoom/config.json`
+    without `DEFAULT_USER_CONFIG_SCHEMA` deep-merge so fresh workspaces default cleanly
+    to FS-046's `turbo_8step` and `base_steps=20` without touching `platodoom/config.py`.
+    """
+    try:
+        cfg_path = resolve_user_config_path(env=dict(env) if env is not None else None)
+        if not cfg_path.is_file():
+            return {}
+        raw_doc = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if not isinstance(raw_doc, Mapping):
+            return {}
+        films_raw = raw_doc.get("films")
+        if not isinstance(films_raw, Mapping):
+            return {}
+        ch_map = films_raw.get("channels")
+        if not isinstance(ch_map, Mapping):
+            return {}
+        ch_raw = ch_map.get(channel_id)
+        return dict(ch_raw) if isinstance(ch_raw, Mapping) else {}
+    except Exception:
+        return {}
 
 
 # ---------------------------------------------------------------------------
@@ -6622,6 +7660,35 @@ def get_active_channel_id(
     return KNIGHTCORE_CHANNEL_ID
 
 
+def _align_unpersisted_channel_defaults(
+    cfg: Dict[str, Any],
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> None:
+    """
+    Prevents `platodoom/config.py`'s legacy `knightcore` defaults (`realism_30step`, `base_steps=30`)
+    from leaking onto disk whenever `save_user_config` writes `~/.platodoom/config.json` on a fresh
+    workspace where those keys were never explicitly persisted by the operator.
+    """
+    films_block = cfg.get("films")
+    if not isinstance(films_block, dict):
+        return
+    channels_block = films_block.get("channels")
+    if not isinstance(channels_block, dict):
+        return
+    for ch_id, ch_obj in channels_block.items():
+        if not isinstance(ch_obj, dict):
+            continue
+        ch_kind = str(ch_obj.get("channel_kind") or "").strip().lower()
+        if ch_kind == CHANNEL_KIND_CHARACTER_SWAP or ch_id == CHARACTER_SWAP_CHANNEL_ID:
+            continue
+        raw_disk_ch = _read_raw_user_config_channel(str(ch_id), env=env)
+        if "render_profile" not in raw_disk_ch:
+            ch_obj["render_profile"] = DEFAULT_RENDER_PROFILE_ID
+        if "base_steps" not in raw_disk_ch:
+            ch_obj["base_steps"] = DEFAULT_BASE_STEPS
+
+
 def set_active_channel_id(
     channel_id: str,
     *,
@@ -6631,6 +7698,7 @@ def set_active_channel_id(
     cid = validate_channel_id(channel_id)
     eff_env = dict(env) if env is not None else None
     cfg = load_user_config(env=eff_env)
+    _align_unpersisted_channel_defaults(cfg, env=eff_env)
     films_block = dict(cfg.get("films")) if isinstance(cfg.get("films"), Mapping) else {}
     films_block["active_channel_id"] = cid
     cfg["films"] = films_block
@@ -6730,7 +7798,11 @@ def get_channel_preferences(
             "watermark_enabled": watermark_enabled,
         }
 
-    raw_profile = raw_ch.get("render_profile") or DEFAULT_RENDER_PROFILE_ID
+    raw_disk_ch = _read_raw_user_config_channel(cid, env=env) if not isinstance(config, Mapping) else None
+    if raw_disk_ch is not None:
+        raw_profile = raw_disk_ch.get("render_profile") or DEFAULT_RENDER_PROFILE_ID
+    else:
+        raw_profile = raw_ch.get("render_profile") or DEFAULT_RENDER_PROFILE_ID
     try:
         resolved_profile = resolve_render_profile(str(raw_profile), strict=False, channel_kind=CHANNEL_KIND_REF2VA)
     except FilmsValidationError:
@@ -6823,7 +7895,12 @@ def get_channel_preferences(
         default_visual_style = None
 
     try:
-        raw_bs = _parse_validated_steps(raw_ch.get("base_steps"))
+        raw_bs_src = (
+            raw_disk_ch.get("base_steps")
+            if raw_disk_ch is not None
+            else raw_ch.get("base_steps")
+        )
+        raw_bs = _parse_validated_steps(raw_bs_src)
         base_steps = raw_bs if (raw_bs is not None and MIN_BASE_STEPS <= raw_bs <= MAX_BASE_STEPS) else DEFAULT_BASE_STEPS
     except FilmsValidationError:
         base_steps = DEFAULT_BASE_STEPS
@@ -6868,9 +7945,11 @@ def save_channel_preferences(
     cid = validate_channel_id(channel_id)
     eff_env = dict(env) if env is not None else None
     cfg = load_user_config(env=eff_env)
+    _align_unpersisted_channel_defaults(cfg, env=eff_env)
     films_block = dict(cfg.get("films")) if isinstance(cfg.get("films"), Mapping) else {}
     channels_block = dict(films_block.get("channels")) if isinstance(films_block.get("channels"), Mapping) else {}
     current_ch = dict(channels_block.get(cid)) if isinstance(channels_block.get(cid), Mapping) else {}
+    raw_disk_ch = _read_raw_user_config_channel(cid, env=eff_env)
 
     existing_kind = get_channel_kind(cid, config=cfg, env=eff_env)
     if "channel_kind" in patch and patch.get("channel_kind") is not None:
@@ -6883,6 +7962,11 @@ def save_channel_preferences(
     else:
         eff_kind = existing_kind
     current_ch["channel_kind"] = eff_kind
+    if eff_kind == CHANNEL_KIND_REF2VA:
+        if "render_profile" not in raw_disk_ch:
+            current_ch["render_profile"] = DEFAULT_RENDER_PROFILE_ID
+        if "base_steps" not in raw_disk_ch:
+            current_ch["base_steps"] = DEFAULT_BASE_STEPS
 
     if "display_title" in patch and patch.get("display_title") is not None:
         title_str = str(patch["display_title"]).strip()
@@ -7961,6 +9045,8 @@ def validate_episode_manifest(
     strict_profile: bool = True,
     gcs_bucket: Optional[str] = None,
     require_assembled_dialogue: bool = False,
+    reject_stale_clips: bool = False,
+    enforce_appearance_neutrality: bool = False,
 ) -> Dict[str, Any]:
     """
     Validates and returns a normalized deep copy of `episode.json` enforcing technical contracts:
@@ -8387,6 +9473,10 @@ def validate_episode_manifest(
                 ref_entry["frame_role"] = ref.get("frame_role")
             if "keyframe_time_sec" in ref:
                 ref_entry["keyframe_time_sec"] = ref.get("keyframe_time_sec")
+            if ref.get("voice_id") is not None and str(ref.get("voice_id") or "").strip():
+                ref_entry["voice_id"] = str(ref.get("voice_id")).strip()
+            if "speaking" in ref and ref.get("speaking") is not None:
+                ref_entry["speaking"] = bool(ref.get("speaking"))
             norm_refs.append(ref_entry)
 
         norm_refs = validate_clip_frame_roles(
@@ -8398,9 +9488,46 @@ def validate_episode_manifest(
             clip_index=expected_idx,
         )
 
+        clip_voice_mode = resolve_clip_voice_mode(
+            raw_clip.get("voice_mode"),
+            visual_references=norm_refs,
+            voice_references=raw_voice_refs or (),
+            dialogue_track=raw_dialogue_track,
+            voice_swap=raw_clip.get("voice_swap"),
+        )
+        if clip_voice_mode == "precision_override" and not clip_dialogue_locked:
+            raise FilmsValidationError(
+                "INVALID_VOICE_MODE",
+                f"Clip {expected_idx}: voice_mode='precision_override' requires dialogue_track.mode='voice_studio_locked'.",
+                status_code=400,
+                details={"clip_index": expected_idx, "voice_mode": clip_voice_mode},
+            )
+        if clip_voice_mode == "voice_swap":
+            if clip_dialogue_locked:
+                raise FilmsValidationError(
+                    "INVALID_VOICE_MODE",
+                    f"Clip {expected_idx}: voice_mode='voice_swap' cannot be combined with dialogue_track.mode='voice_studio_locked'.",
+                    status_code=400,
+                    details={"clip_index": expected_idx, "voice_mode": clip_voice_mode},
+                )
+            if raw_voice_refs:
+                raise FilmsValidationError(
+                    "INVALID_VOICE_MODE",
+                    f"Clip {expected_idx}: voice_mode='voice_swap' forbids legacy voice_references (<Audio N>).",
+                    status_code=400,
+                    details={"clip_index": expected_idx, "voice_mode": clip_voice_mode},
+                )
+
+        norm_voice_swap = validate_clip_voice_swap(
+            raw_clip.get("voice_swap"),
+            visual_references=norm_refs,
+            voice_mode=clip_voice_mode,
+            clip_index=expected_idx,
+        )
+
         norm_voice_refs = (
             []
-            if clip_dialogue_locked
+            if (clip_dialogue_locked or clip_voice_mode == "voice_swap")
             else (
                 normalize_voice_references(raw_voice_refs or [], visual_references=norm_refs)
                 if raw_voice_refs
@@ -8411,6 +9538,23 @@ def validate_episode_manifest(
             for vr in norm_voice_refs:
                 if vr.get("object_path") and not vr.get("gcs_uri"):
                     vr["gcs_uri"] = f"gs://{eff_bucket}/{vr['object_path']}"
+
+        clip_scene_hint = " ".join(
+            part
+            for part in (
+                str(raw_clip.get("situation") or "").strip(),
+                str(manifest.get("premise") or "").strip(),
+                prompt_text,
+            )
+            if part
+        )
+        raw_acoustics = (
+            raw_clip.get("room_acoustics_preset")
+            if raw_clip.get("room_acoustics_preset") is not None
+            else (raw_dialogue_track.get("room_acoustics_preset") if isinstance(raw_dialogue_track, Mapping) else None)
+        )
+        clip_acoustics_resolved = resolve_room_acoustics_preset(raw_acoustics, scene_text=clip_scene_hint)
+        clip_acoustics_preset = clip_acoustics_resolved["requested_preset"]
 
         norm_dialogue_track = validate_dialogue_track(
             raw_dialogue_track,
@@ -8423,6 +9567,8 @@ def validate_episode_manifest(
             clip_index=expected_idx,
             gcs_output_prefix=str(manifest.get("gcs_output_prefix") or "").strip() or None,
             require_assembled=require_assembled_dialogue,
+            room_acoustics_preset=clip_acoustics_preset,
+            scene_text=clip_scene_hint,
         )
 
         explicit_clip_dm = (
@@ -8437,6 +9583,9 @@ def validate_episode_manifest(
         clip_dialogue_mode = resolve_effective_clip_dialogue_mode(
             {
                 "dialogue_mode": explicit_clip_dm,
+                "voice_mode": clip_voice_mode,
+                "voice_swap": norm_voice_swap,
+                "references": norm_refs,
                 "voice_references": norm_voice_refs,
                 "dialogue_track": norm_dialogue_track,
             },
@@ -8476,6 +9625,14 @@ def validate_episode_manifest(
             if (chain_from_prev and isinstance(c_continuation, Mapping) and c_continuation.get("overlap_frames") is not None)
             else CONTINUATION_OVERLAP_FRAMES
         )
+        clip_operator_text = " ".join(
+            part
+            for part in (
+                str(raw_clip.get("situation") or "").strip(),
+                str(manifest.get("premise") or "").strip(),
+            )
+            if part
+        )
         validated_secs: Optional[Dict[str, str]] = None
         if is_ref2va_prompt(prompt_text):
             validated_secs = validate_ref2va_prompt(
@@ -8492,24 +9649,32 @@ def validate_episode_manifest(
                 window_duration_sec=c_window_dur,
                 overlap_frames=c_ov_frames,
                 dialogue_track=norm_dialogue_track,
+                voice_mode=clip_voice_mode,
+                enforce_appearance_neutrality=enforce_appearance_neutrality,
+                operator_text=clip_operator_text,
             )
         else:
             validate_picture_tokens(prompt_text, len(norm_refs))
-            if clip_dialogue_locked:
+            if clip_dialogue_locked or clip_voice_mode == "voice_swap":
                 m_aud_flat = _AUDIO_TOKEN_RE.search(prompt_text)
                 if m_aud_flat is not None:
                     raise FilmsValidationError(
                         "INVALID_AUDIO_SLOT",
-                        f"Clip {expected_idx}: Dialogue-locked clip forbids <Audio {int(m_aud_flat.group(1))}> references.",
+                        f"Clip {expected_idx}: {clip_voice_mode} clip forbids <Audio {int(m_aud_flat.group(1))}> references.",
                         status_code=400,
                         details={"audio_slot": int(m_aud_flat.group(1)), "voice_count": 0},
                     )
-                if re.search(r"\br34l1sm\b", prompt_text, flags=re.IGNORECASE):
-                    raise FilmsValidationError(
-                        "FORBIDDEN_PROFILE_COMBO",
-                        f"Clip {expected_idx}: Realism trigger token `r34l1sm` is forbidden on voice_studio_locked dialogue clips.",
-                        status_code=400,
-                    )
+            if (
+                clip_dialogue_locked
+                or clip_voice_mode in ("voice_swap", "precision_override")
+                or clip_dialogue_mode == "dialogue_allowed"
+            ) and re.search(r"\br34l1sm\b", prompt_text, flags=re.IGNORECASE):
+                raise FilmsValidationError(
+                    "FORBIDDEN_PROFILE_COMBO",
+                    f"Clip {expected_idx}: Realism trigger token `r34l1sm` is forbidden on talking clips (FS-046 §3.2).",
+                    status_code=400,
+                )
+            if clip_dialogue_locked:
                 bad_sub_flat = find_negative_subtitle_phrasing({"prompt": prompt_text})
                 if bad_sub_flat is not None:
                     raise FilmsValidationError(
@@ -8546,6 +9711,16 @@ def validate_episode_manifest(
                         norm_dialogue_track,
                         clip_index=expected_idx,
                     )
+            if enforce_appearance_neutrality:
+                anat_flat = find_fabricated_anatomy_terms({"prompt": prompt_text}, allowed_source_text=clip_operator_text)
+                if anat_flat:
+                    first_v = anat_flat[0]
+                    raise FilmsValidationError(
+                        "FABRICATED_ANATOMY_TERM",
+                        f"Clip {expected_idx}: prompt contains unrequested fabricated anatomy term '{first_v['matched']}'.",
+                        status_code=400,
+                        details={"clip_index": expected_idx, "section": "prompt", "term": first_v["term"], "violations": anat_flat},
+                    )
 
         if clip_dialogue_mode == "dialogue_allowed":
             d_source = validated_secs["detailed_description"] if validated_secs is not None else prompt_text
@@ -8581,11 +9756,19 @@ def validate_episode_manifest(
             "seed": seed_val,
             "prompt": prompt_text,
             "dialogue_mode": clip_dialogue_mode,
+            "voice_mode": clip_voice_mode,
+            "voice_swap": norm_voice_swap,
+            "room_acoustics_preset": clip_acoustics_preset,
+            "room_acoustics_resolved": clip_acoustics_resolved,
+            "needs_recompile": bool(raw_clip.get("needs_recompile", False)),
+            "recompile_reason": str(raw_clip.get("recompile_reason") or "").strip(),
             "spoken_dialogue": spoken_dialogue,
             "spoken_word_count": effective_words,
             "references": norm_refs,
             "voice_references": norm_voice_refs,
         }
+        if raw_clip.get("compiled_input_hash"):
+            clip_out["compiled_input_hash"] = str(raw_clip.get("compiled_input_hash")).strip()
         if raw_clip.get("situation"):
             clip_out["situation"] = str(raw_clip.get("situation"))
         if raw_clip.get("camera_style_id"):
@@ -8597,6 +9780,30 @@ def validate_episode_manifest(
         if norm_dialogue_track is not None:
             clip_out["dialogue_track"] = norm_dialogue_track
         normalized_clips.append(clip_out)
+
+    # FS-046 EC-11 fail-fast gate blocking stale post-compile clips before publish/render
+    if reject_stale_clips:
+        stale_indices: List[int] = []
+        stale_reasons: Dict[int, str] = {}
+        for c_item in normalized_clips:
+            rc_status = evaluate_clip_recompile_status(c_item)
+            if rc_status["needs_recompile"]:
+                ci = int(c_item["clip_index"])
+                stale_indices.append(ci)
+                stale_reasons[ci] = rc_status["reason"]
+        if stale_indices:
+            raise FilmsValidationError(
+                "CLIP_NEEDS_RECOMPILE",
+                (
+                    f"Episode cannot be published because {len(stale_indices)} clip(s) require re-compilation "
+                    f"after post-compile edits: clip(s) {stale_indices}. Re-compile stale clips first."
+                ),
+                status_code=400,
+                details={
+                    "stale_clip_indices": stale_indices,
+                    "reasons": stale_reasons,
+                },
+            )
 
     # Partition & validate render segments (unlimited chain length under FS-042 Choice A relay)
     partition_episode_render_segments(normalized_clips)
@@ -8707,12 +9914,52 @@ def validate_episode_manifest(
         is_stylized=bool(eff_visual_style.get("is_stylized")),
         visual_style=eff_visual_style,
     )
+    try:
+        eff_ref_image_max_edge_px = validate_ref_image_max_edge_px(
+            manifest.get("ref_image_max_edge_px"),
+            default=REF_IMAGE_MAX_EDGE_PX,
+        )
+    except ValueError as exc:
+        raise FilmsValidationError(
+            "INVALID_REF_IMAGE_RESOLUTION",
+            str(exc),
+            status_code=400,
+            details={"ref_image_max_edge_px": manifest.get("ref_image_max_edge_px"), "max_allowed": REF_IMAGE_MAX_EDGE_PX},
+        ) from exc
 
     summary_dialogue_mode = (
         "dialogue_allowed"
         if any(c.get("dialogue_mode") == "dialogue_allowed" for c in normalized_clips)
         else "non_verbal_only"
     )
+    has_any_precision_override = any(c.get("voice_mode") == "precision_override" for c in normalized_clips)
+
+    rp_out: Dict[str, Any] = {
+        "profile_id": resolved_rp["profile_id"],
+        "display_label": resolved_rp["display_label"],
+        "workflow_mode": resolved_rp["workflow_mode"],
+        "backing_notebook": resolved_rp.get("backing_notebook", "notebooks/MiniMax_H3_Episode_Engine.ipynb"),
+        "notebook_name": resolved_rp.get("notebook_name", "MiniMax_H3_Episode_Engine.ipynb"),
+        "lora_repo": resolved_rp.get("lora_repo", ""),
+        "lora_filename": resolved_rp.get("lora_filename", ""),
+        "use_realism_lora": resolved_rp["use_realism_lora"],
+        "realism_lora_strength": resolved_rp["realism_lora_strength"],
+        "realism_trigger_token": resolved_rp.get("realism_trigger_token", ""),
+        "steps": resolved_rp["steps"],
+        "sampler": resolved_rp["sampler"],
+        "scheduler": resolved_rp["scheduler"],
+        "shift_video": float(resolved_rp.get("shift_video", 12.0)),
+        "shift_audio": float(resolved_rp.get("shift_audio", 3.0)),
+        "custom_sigmas": resolved_rp.get("custom_sigmas"),
+    }
+    if resolved_rp.get("quantization"):
+        rp_out["quantization"] = resolved_rp["quantization"]
+    if resolved_rp["profile_id"] == "turbo_8step" and has_any_precision_override:
+        rp_out["precision_override_turbo_advisory"] = True
+        rp_out["precision_override_advisory_message"] = (
+            "Precision Override audio conditioning performs best on 20-Step Base (Max Detail); "
+            "8-Step Turbo remains active and may yield softer lip-sync alignment."
+        )
 
     out_ep: Dict[str, Any] = {
         "schema_version": 2,
@@ -8727,6 +9974,7 @@ def validate_episode_manifest(
         "aspect_ratio": aspect_ratio,
         "visual_style": eff_visual_style,
         "ref_image_size": eff_ref_image_size,
+        "ref_image_max_edge_px": eff_ref_image_max_edge_px,
         "created_at": str(manifest.get("created_at") or _utc_now_iso()),
         "premise": str(manifest.get("premise") or "").strip(),
         "clip_count": clip_count,
@@ -8741,24 +9989,7 @@ def validate_episode_manifest(
             "export_profile": export_profile,
             "video_crf": video_crf,
         },
-        "render_profile": {
-            "profile_id": resolved_rp["profile_id"],
-            "display_label": resolved_rp["display_label"],
-            "workflow_mode": resolved_rp["workflow_mode"],
-            "backing_notebook": resolved_rp.get("backing_notebook", "notebooks/MiniMax_H3_Episode_Engine.ipynb"),
-            "notebook_name": resolved_rp.get("notebook_name", "MiniMax_H3_Episode_Engine.ipynb"),
-            "lora_repo": resolved_rp.get("lora_repo", ""),
-            "lora_filename": resolved_rp.get("lora_filename", ""),
-            "use_realism_lora": resolved_rp["use_realism_lora"],
-            "realism_lora_strength": resolved_rp["realism_lora_strength"],
-            "realism_trigger_token": resolved_rp.get("realism_trigger_token", ""),
-            "steps": resolved_rp["steps"],
-            "sampler": resolved_rp["sampler"],
-            "scheduler": resolved_rp["scheduler"],
-            "shift_video": float(resolved_rp.get("shift_video", 12.0)),
-            "shift_audio": float(resolved_rp.get("shift_audio", 3.0)),
-            "custom_sigmas": resolved_rp.get("custom_sigmas"),
-        },
+        "render_profile": rp_out,
         "watermark_enabled": wm_cfg["enabled"],
         "post_processing": {
             "watermark": wm_cfg,
@@ -11574,6 +12805,8 @@ class ChannelGCSStore:
                 raw_char_ref = vmeta.get("default_character_ref")
                 item["default_character_ref"] = str(raw_char_ref).strip() if raw_char_ref else None
                 item["cleanup_applied"] = bool(vmeta.get("cleanup_applied", False))
+                item["pitch_shift_semitones"] = vmeta.get("pitch_shift_semitones")
+                item["rvc_model_gcs_path"] = vmeta.get("rvc_model_gcs_path")
                 item["meta_object_path"] = vside.get("meta_object_path")
                 item["raw_upload_object_path"] = vside.get("raw_upload_object_path")
                 item["qwen_prompt_object_path"] = vside.get("qwen_prompt_object_path")
@@ -12394,6 +13627,62 @@ class ChannelGCSStore:
             )
 
         checked: Dict[str, Dict[str, Any]] = {}
+        # FS-046 EC-06 fail-fast Voice Studio `master_ref.wav` (+ optional RVC model) verification
+        from platodoom.voice_studio import verify_voice_studio_reference_on_gcs
+
+        verified_voice_keys: set[Tuple[str, Optional[str]]] = set()
+        for clip in manifest.get("clips") or []:
+            if not isinstance(clip, Mapping):
+                continue
+            c_idx_val = clip.get("clip_index")
+            c_idx_int = int(c_idx_val) if isinstance(c_idx_val, int) else None
+            c_vmode = str(clip.get("voice_mode") or "").strip().lower()
+            vs = clip.get("voice_swap") if isinstance(clip.get("voice_swap"), Mapping) else None
+            if c_vmode == "voice_swap" or vs is not None:
+                v_key = str((vs or {}).get("voice_id") or (vs or {}).get("master_ref_gcs_path") or "").strip()
+                rvc_p = str((vs or {}).get("rvc_model_gcs_path") or "").strip() or None
+                dedup_k = (v_key, rvc_p)
+                if dedup_k not in verified_voice_keys:
+                    v_res = verify_voice_studio_reference_on_gcs(
+                        gcs,
+                        v_key,
+                        rvc_model_gcs_path=rvc_p,
+                        clip_index=c_idx_int,
+                    )
+                    verified_voice_keys.add(dedup_k)
+                    mp = str(v_res["master_ref_gcs_path"])
+                    checked[mp] = {
+                        "object_path": mp,
+                        "gcs_uri": v_res.get("gcs_uri"),
+                        "generation": v_res.get("generation"),
+                        "size_bytes": v_res.get("size_bytes"),
+                        "kind": "voice_studio_master_ref",
+                    }
+            dt_v = clip.get("dialogue_track")
+            if is_dialogue_track_locked(dt_v):
+                for ln in dt_v.get("lines") or []:
+                    if not isinstance(ln, Mapping):
+                        continue
+                    ln_vid = str(ln.get("voice_id") or "").strip()
+                    if not ln_vid:
+                        continue
+                    dedup_k = (ln_vid, None)
+                    if dedup_k not in verified_voice_keys:
+                        v_res = verify_voice_studio_reference_on_gcs(
+                            gcs,
+                            ln_vid,
+                            clip_index=c_idx_int,
+                        )
+                        verified_voice_keys.add(dedup_k)
+                        mp = str(v_res["master_ref_gcs_path"])
+                        checked[mp] = {
+                            "object_path": mp,
+                            "gcs_uri": v_res.get("gcs_uri"),
+                            "generation": v_res.get("generation"),
+                            "size_bytes": v_res.get("size_bytes"),
+                            "kind": "voice_studio_master_ref",
+                        }
+
         for obj_path, lbl, kind in refs_to_verify:
             is_dialogue_kind = kind in ("dialogue_master_48k", "dialogue_guide_32k", "dialogue_line")
             err_code = "DIALOGUE_AUDIO_MISSING" if is_dialogue_kind else "MISSING_ASSET"
@@ -12443,7 +13732,12 @@ class ChannelGCSStore:
         cid = validate_channel_id(channel_id)
         gcs = self._gcs()
         bucket = gcs.require_bucket()
-        normalized = validate_episode_manifest(manifest, strict_profile=True, gcs_bucket=bucket)
+        normalized = validate_episode_manifest(
+            manifest,
+            strict_profile=True,
+            gcs_bucket=bucket,
+            reject_stale_clips=True,
+        )
         normalized["channel_id"] = cid
         normalized["gcs_bucket"] = bucket
         raw_source = str(manifest.get("source") or "").strip()
@@ -12479,6 +13773,7 @@ class ChannelGCSStore:
                 strict_profile=True,
                 gcs_bucket=bucket,
                 require_assembled_dialogue=True,
+                reject_stale_clips=True,
             )
             normalized["channel_id"] = cid
             normalized["gcs_bucket"] = bucket
