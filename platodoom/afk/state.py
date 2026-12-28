@@ -26,6 +26,7 @@ from platodoom.rsi.fs_utils import ensure_dir_cached, read_json_safe, write_atom
 MAX_FLAKE_LOG_ENTRIES = 200
 MAX_VISITED_FINGERPRINTS = 32
 MAX_SHIPPED_JUDGE_TURNS_PER_REPO = 50
+MAX_PRESERVED_WORK_BRANCHES_PER_REPO = 5
 MAX_HANDLED_WEBHOOK_DELIVERIES = 1_000
 MAX_HANDLED_DEPLOYMENT_IDS_PER_REPO = 200
 
@@ -375,6 +376,7 @@ def default_afk_state() -> Dict[str, Any]:
         "exploratory_qa_last_run_by_repo": {},
         "run_timestamps_by_repo": {},
         "shipped_judge_turns_by_repo": {},
+        "preserved_work_by_repo": {},
         "flake_log": [],
         "active_turn": None,
         "factory_paused": False,
@@ -427,6 +429,7 @@ def _normalize_afk_state(raw: Any) -> Dict[str, Any]:
         "exploratory_qa_last_run_by_repo": _dict_or_empty(raw.get("exploratory_qa_last_run_by_repo")),
         "run_timestamps_by_repo": _dict_or_empty(raw.get("run_timestamps_by_repo")),
         "shipped_judge_turns_by_repo": _dict_or_empty(raw.get("shipped_judge_turns_by_repo")),
+        "preserved_work_by_repo": _dict_or_empty(raw.get("preserved_work_by_repo")),
         "flake_log": list(raw["flake_log"]) if isinstance(raw.get("flake_log"), list) else [],
         "active_turn": dict(raw["active_turn"]) if isinstance(raw.get("active_turn"), dict) else None,
         "factory_paused": bool(raw.get("factory_paused")),
@@ -469,6 +472,15 @@ def _compact_afk_state(state: Dict[str, Any], window_hours: Optional[float] = No
             continue
         if len(turns) > MAX_SHIPPED_JUDGE_TURNS_PER_REPO:
             state["shipped_judge_turns_by_repo"][repo_id] = turns[-MAX_SHIPPED_JUDGE_TURNS_PER_REPO:]
+
+    for repo_id, saved in list(state["preserved_work_by_repo"].items()):
+        if not isinstance(saved, list):
+            state["preserved_work_by_repo"][repo_id] = []
+            continue
+        valid_saved = [dict(e) for e in saved if isinstance(e, Mapping)]
+        if len(valid_saved) > MAX_PRESERVED_WORK_BRANCHES_PER_REPO:
+            valid_saved = valid_saved[-MAX_PRESERVED_WORK_BRANCHES_PER_REPO:]
+        state["preserved_work_by_repo"][repo_id] = valid_saved
 
     if len(state["handled_webhook_deliveries"]) > MAX_HANDLED_WEBHOOK_DELIVERIES:
         state["handled_webhook_deliveries"] = state["handled_webhook_deliveries"][
@@ -526,6 +538,8 @@ def record_task_attempt(
     max_attempts: Optional[int] = None,
     spec_path: Any = ...,
     spec_content_hash: Any = ...,
+    preserved_branch: Any = ...,
+    preserved_commit_sha: Any = ...,
     state_path: Optional[Path | str] = None,
 ) -> Dict[str, Any]:
     """Tracks coding-failure state per task key with mathematical cycle detection."""
@@ -545,6 +559,8 @@ def record_task_attempt(
         "blocked_reason": None,
         "status": "active",
         "visited_fingerprints": [],
+        "preserved_branch": None,
+        "preserved_commit_sha": None,
     }
 
     def _mutate(draft: Dict[str, Any]) -> None:
@@ -564,6 +580,8 @@ def record_task_attempt(
             "human_question_id": None,
             "spec_path": None,
             "spec_content_hash": None,
+            "preserved_branch": None,
+            "preserved_commit_sha": None,
         }
         preserved_answers = list(prev.get("human_answers") or [])
         eff_spec_path = prev.get("spec_path") if spec_path is ... else spec_path
@@ -584,6 +602,8 @@ def record_task_attempt(
                 "human_question_id": prev.get("human_question_id"),
                 "spec_path": eff_spec_path,
                 "spec_content_hash": eff_spec_hash,
+                "preserved_branch": None,
+                "preserved_commit_sha": None,
                 "updated_at": now_iso,
             }
             result = {
@@ -593,6 +613,8 @@ def record_task_attempt(
                 "blocked_reason": None,
                 "status": "passed",
                 "visited_fingerprints": [],
+                "preserved_branch": None,
+                "preserved_commit_sha": None,
             }
             return
 
@@ -623,6 +645,8 @@ def record_task_attempt(
             if is_blocked
             else None
         )
+        eff_preserved_branch = prev.get("preserved_branch") if preserved_branch is ... else preserved_branch
+        eff_preserved_sha = prev.get("preserved_commit_sha") if preserved_commit_sha is ... else preserved_commit_sha
 
         draft["task_attempts"][clean_key] = {
             "count": next_cnt,
@@ -638,6 +662,8 @@ def record_task_attempt(
             "human_question_id": prev.get("human_question_id"),
             "spec_path": eff_spec_path,
             "spec_content_hash": eff_spec_hash,
+            "preserved_branch": eff_preserved_branch,
+            "preserved_commit_sha": eff_preserved_sha,
             "updated_at": now_iso,
         }
         result = {
@@ -647,6 +673,8 @@ def record_task_attempt(
             "blocked_reason": eff_reason,
             "status": draft["task_attempts"][clean_key]["status"],
             "visited_fingerprints": next_fps,
+            "preserved_branch": eff_preserved_branch,
+            "preserved_commit_sha": eff_preserved_sha,
         }
 
     update_afk_state(_mutate, state_path=state_path)
@@ -962,6 +990,60 @@ def find_shipped_judge_turn(
                 return rec
 
     return None
+
+
+def record_preserved_work_branch(
+    repo_id: str,
+    *,
+    turn_id: str,
+    branch: str,
+    commit_sha: str,
+    signal_id: Optional[str] = None,
+    source_ref: Optional[str] = None,
+    reason: Optional[str] = None,
+    error_code: Optional[str] = None,
+    pruned_branches: Sequence[str] = (),
+    max_keep: int = MAX_PRESERVED_WORK_BRANCHES_PER_REPO,
+    state_path: Optional[Path | str] = None,
+) -> Dict[str, Any]:
+    """Atomically persists a preserved `afk-saved/<turn_id>` recovery branch entry in `afk-state.json` (bounded `<= max_keep`)."""
+    clean_repo = str(repo_id or "").strip()
+    clean_turn = str(turn_id or "").strip()
+    clean_branch = str(branch or "").strip()
+    clean_sha = str(commit_sha or "").strip()
+    if not clean_repo or not clean_turn or not clean_branch or not clean_sha:
+        raise ValueError(
+            "record_preserved_work_branch requires non-empty repo_id, turn_id, branch, and commit_sha"
+        )
+
+    eff_keep = max(1, int(max_keep))
+    pruned_set = {str(b).strip() for b in (pruned_branches or ()) if str(b or "").strip()}
+    normalized: Dict[str, Any] = {
+        "turn_id": clean_turn,
+        "repo_id": clean_repo,
+        "signal_id": str(signal_id).strip() if isinstance(signal_id, str) and signal_id.strip() else None,
+        "preserved_branch": clean_branch,
+        "preserved_commit_sha": clean_sha,
+        "source_ref": str(source_ref).strip() if isinstance(source_ref, str) and source_ref.strip() else None,
+        "reason": str(reason)[:1000] if reason is not None and str(reason).strip() else None,
+        "error_code": str(error_code).strip() if isinstance(error_code, str) and error_code.strip() else None,
+        "preserved_at": _utc_now_iso(),
+    }
+
+    def _mutate(draft: Dict[str, Any]) -> None:
+        existing = [
+            dict(e)
+            for e in (draft["preserved_work_by_repo"].get(clean_repo) or [])
+            if isinstance(e, Mapping)
+            and str(e.get("turn_id") or "").strip() != clean_turn
+            and str(e.get("preserved_branch") or "").strip() != clean_branch
+            and str(e.get("preserved_branch") or "").strip() not in pruned_set
+        ]
+        existing.append(normalized)
+        draft["preserved_work_by_repo"][clean_repo] = existing[-eff_keep:]
+
+    update_afk_state(_mutate, state_path=state_path)
+    return normalized
 
 
 def set_factory_paused_state(

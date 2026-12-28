@@ -21,11 +21,18 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set
 
-from platodoom.afk.blackboard import BlackboardServer, bootstrap_shims
+from platodoom.afk.blackboard import (
+    BlackboardServer,
+    HarnessBootstrapError,
+    bootstrap_shims,
+    verify_harness_shims_ready,
+)
 from platodoom.afk.config_schema import (
     SchemaValidationError,
     validate_orchestrator_run_config,
 )
+from platodoom.afk.git_gh import git_resolve_ref_sha
+from platodoom.afk.git_stacking import commit_has_project_changes
 from platodoom.afk.gui_runtime import cleanup_turn_runtime_processes, with_browser_mutex
 from platodoom.afk.llm_runner import run_agentic_stage_turn
 from platodoom.afk.paths import (
@@ -307,6 +314,54 @@ def _render_role_prompt(
     return append_tool_discovery_hint(rendered)
 
 
+def _resolve_checkpoint_turn_id(
+    repo_dir: Path,
+    explicit_turn_id: Optional[str] = None,
+) -> Optional[str]:
+    """Resolves the enclosing AFK turn ID from an explicit override or `afk-turn/<turn_id>` branch name."""
+    if isinstance(explicit_turn_id, str) and explicit_turn_id.strip():
+        return explicit_turn_id.strip()
+    res = exec_cmd(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=str(repo_dir), timeout_sec=8.0)
+    if res.get("code") == 0:
+        branch = str(res.get("stdout") or "").strip()
+        if branch.startswith("afk-turn/"):
+            extracted = branch[len("afk-turn/") :].strip()
+            if extracted:
+                return extracted
+    return None
+
+
+def _pin_inner_stage_checkpoint(
+    *,
+    repo_dir: Path,
+    plan_wt: Path,
+    turn_id: Optional[str],
+    base_sha: str,
+    round_run_id: str,
+    iter_idx: int,
+    stage_num: int,
+    iter_run_id: str,
+) -> Optional[str]:
+    """Pins a GC-safe inner-loop checkpoint ref after Stage 3/4 merges into `plan_wt`."""
+    if not turn_id or stage_num not in (3, 4):
+        return None
+    commit_leftovers(plan_wt, f"stage{stage_num}-checkpoint", iter_run_id)
+    plan_sha = git_resolve_ref_sha(plan_wt, "HEAD")
+    if not plan_sha:
+        return None
+    if not commit_has_project_changes(
+        repo_dir,
+        base_sha or None,
+        plan_sha,
+        turn_id=turn_id,
+        turn_run_ids=(round_run_id, iter_run_id),
+    ):
+        return None
+    ref_name = f"refs/afk-checkpoints/{turn_id}/inner-{round_run_id}-i{iter_idx}-s{stage_num}"
+    upd = exec_cmd(["git", "update-ref", ref_name, plan_sha], cwd=str(repo_dir), timeout_sec=10.0)
+    return plan_sha if upd.get("code") == 0 else None
+
+
 def _execute_stage_roles(
     *,
     stage_num: int,
@@ -344,15 +399,17 @@ def _execute_stage_roles(
     ensure_dir_cached(bb_dir)
     ensure_dir_cached(logs_dir)
 
+    # Materialize & postcondition-verify shims BEFORE starting BlackboardServer or creating role worktrees
+    # so any HarnessBootstrapError leaks 0 server threads, 0 sockets, and 0 orphan worktrees.
+    shims = bootstrap_shims(repo_dir)
+    shim_bin = str(shims["shim_bin_dir"])
+
     board = BlackboardServer(
         run_id=run_id,
         participants=roles,
         log_dir=bb_dir,
         stage_name=stage_name,
     )
-    bb_url = board.start()
-    shims = bootstrap_shims(repo_dir)
-    shim_bin = str(shims["shim_bin_dir"])
 
     eff_workers = max(1, min(int(max_concurrent), len(roles)))
     if stage_num == 4 and run_config.get("verification_profile") == "gui":
@@ -364,11 +421,6 @@ def _execute_stage_roles(
     seed_path = str(run_config["seed_path"])
 
     role_branches: List[tuple[str, str, Path]] = []
-    for role in roles:
-        bname = f"agent/{role}-{run_id}"
-        wt = ensure_worktree(bname, repo_dir, plan_branch)
-        role_branches.append((role, bname, wt))
-
     results_lock = threading.Lock()
     log_paths: List[str] = []
     conv_ids: List[str] = []
@@ -376,6 +428,7 @@ def _execute_stage_roles(
     session_dirs: List[str] = []
     attribution: List[Dict[str, Any]] = []
     merge_conflicts: List[str] = []
+    bb_url = ""
 
     def _run_one(item: tuple[str, str, Path]) -> Dict[str, Any]:
         role, bname, wt = item
@@ -444,6 +497,12 @@ def _execute_stage_roles(
             )
 
         try:
+            # Pre-dispatch physical readiness gate immediately before invoking any stage agent.
+            try:
+                verify_harness_shims_ready(repo_dir)
+            except HarnessBootstrapError:
+                bootstrap_shims(repo_dir)
+
             if role == "visual-tester":
                 with with_browser_mutex():
                     res = _invoke()
@@ -472,6 +531,12 @@ def _execute_stage_roles(
         return res
 
     try:
+        bb_url = board.start()
+        for role in roles:
+            bname = f"agent/{role}-{run_id}"
+            wt = ensure_worktree(bname, repo_dir, plan_branch)
+            role_branches.append((role, bname, wt))
+
         with ThreadPoolExecutor(max_workers=eff_workers) as pool:
             futs = [pool.submit(_run_one, item) for item in role_branches]
             for f in as_completed(futs):
@@ -518,6 +583,7 @@ def run_configured_pipeline(
     active_session: Any = None,
     cancel_event: Optional[threading.Event] = None,
     task_runner: Optional[Callable[..., Dict[str, Any]]] = None,
+    checkpoint_turn_id: Optional[str] = None,
     paths: Optional[AfkPaths] = None,
     env: Optional[Mapping[str, str]] = None,
     logger: Any = None,
@@ -529,6 +595,8 @@ def run_configured_pipeline(
     eff_repo_dir = Path(repo_dir).expanduser().resolve()
     eff_run_dir = Path(run_dir).expanduser().resolve()
     ensure_dir_cached(eff_run_dir)
+    eff_turn_id = _resolve_checkpoint_turn_id(eff_repo_dir, checkpoint_turn_id)
+    pipeline_base_sha = git_resolve_ref_sha(eff_repo_dir, base_branch) or ""
 
     validated = validate_run_config(
         run_config,
@@ -565,6 +633,8 @@ def run_configured_pipeline(
     validation_verdict: Dict[str, Any] = {"passed": False, "status": "MISSING", "summary": ""}
     iterations_run = 0
     max_iters = int(validated["max_pipeline_iterations"])
+    plan_merge_res: Dict[str, Any] = {"ok": False, "conflicts": []}
+    merged_head_sha: Optional[str] = None
 
     try:
         for iter_idx in range(1, max_iters + 1):
@@ -607,6 +677,18 @@ def run_configured_pipeline(
                     all_sess_dirs.extend(s_res["platodoom_session_dirs"])
                     all_attribution.extend(s_res["provider_attribution"])
 
+                    if stage_num in (3, 4):
+                        _pin_inner_stage_checkpoint(
+                            repo_dir=eff_repo_dir,
+                            plan_wt=plan_wt,
+                            turn_id=eff_turn_id,
+                            base_sha=pipeline_base_sha,
+                            round_run_id=run_id,
+                            iter_idx=iter_idx,
+                            stage_num=stage_num,
+                            iter_run_id=iter_run_id,
+                        )
+
                 if stage_num in (1, 2):
                     ensure_synthesized_stage_bridge(
                         stage_num,
@@ -623,7 +705,8 @@ def run_configured_pipeline(
 
         # Fast-forward / copy plan branch commits back into `eff_repo_dir` (which is the isolated turn worktree!)
         commit_leftovers(plan_wt, "plan-final", run_id)
-        merge_into(eff_repo_dir, plan_branch, role="plan-branch")
+        plan_merge_res = merge_into(eff_repo_dir, plan_branch, role="plan-branch")
+        merged_head_sha = git_resolve_ref_sha(eff_repo_dir, "HEAD")
     finally:
         teardown_worktree(plan_branch, plan_wt, eff_repo_dir, delete_branch=True)
         try:
@@ -641,6 +724,8 @@ def run_configured_pipeline(
     return {
         "run_id": run_id,
         "plan_branch": plan_branch,
+        "plan_merge_ok": bool(plan_merge_res.get("ok")),
+        "merged_head_sha": merged_head_sha,
         "validation_passed": bool(validation_verdict["passed"]),
         "validation_status": str(validation_verdict["status"]),
         "validation_summary": str(validation_verdict["summary"]),
