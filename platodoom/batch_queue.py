@@ -17,6 +17,7 @@ Storage & Concurrency Architecture (Spec 004):
 from __future__ import annotations
 
 import collections
+import contextlib
 import copy
 from datetime import datetime, timezone
 import os
@@ -63,7 +64,13 @@ VALID_JOB_STATES: Tuple[str, ...] = (
     "CANCELLED",
 )
 ACTIVE_LEASED_STATES: frozenset[str] = frozenset({"CLAIMED", "RENDERING", "POST_PROCESSING"})
+ACTIVE_NON_TERMINAL_STATES: frozenset[str] = frozenset(
+    {"PENDING_COMPILE", "QUEUED", "CLAIMED", "RENDERING", "POST_PROCESSING"}
+)
 TERMINAL_STATES: frozenset[str] = frozenset({"COMPLETED", "FAILED", "CANCELLED"})
+VALID_STATUS_FILTERS: frozenset[str] = frozenset(
+    {"all", "active", "queued", "running", "failed", "completed", "cancelled", "terminal"}
+)
 
 DEFAULT_LEASE_TTL_SEC: int = int(DEFAULT_USER_CONFIG_SCHEMA["batch"]["lease_ttl_sec"])
 DEFAULT_HEARTBEAT_INTERVAL_SEC: int = int(DEFAULT_USER_CONFIG_SCHEMA["batch"]["heartbeat_interval_sec"])
@@ -79,6 +86,24 @@ _LAST_MONOTONIC_US: int = 0
 
 _JOB_CACHE_LOCK = threading.Lock()
 _JOB_DOC_CACHE: "collections.OrderedDict[Tuple[str, str, str], Dict[str, Any]]" = collections.OrderedDict()
+
+_ENQUEUE_KEY_LOCKS_GUARD = threading.Lock()
+_ENQUEUE_KEY_LOCKS: Dict[Tuple[str, str, str, str], threading.Lock] = {}
+
+
+def _get_enqueue_lock(bucket: str, queue_kind: str, channel_id: str, target_id: str) -> threading.Lock:
+    key = (
+        str(bucket or "").strip(),
+        str(queue_kind or "episodes").strip().lower(),
+        str(channel_id or "").strip().lower(),
+        str(target_id or "").strip(),
+    )
+    with _ENQUEUE_KEY_LOCKS_GUARD:
+        lock = _ENQUEUE_KEY_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _ENQUEUE_KEY_LOCKS[key] = lock
+        return lock
 
 
 class BatchQueueError(GCSStorageError):
@@ -309,6 +334,83 @@ def _get_job_json_cached(
 # ---------------------------------------------------------------------------
 # Canonical Schema Normalization & Covering GCS Metadata (`bj_*`)
 # ---------------------------------------------------------------------------
+def _compute_episode_manifest_metadata(manifest: Mapping[str, Any]) -> Dict[str, Any]:
+    """
+    Computes enriched cross-channel episode display metadata (`title`, `summary`, `clip_count`,
+    exact FS-042 visible `total_duration_sec`, `dialogue_lock_active`, and
+    `dialogue_locked_clip_count`) using lazy imports from `platodoom.channels` so cold-import
+    budgets stay `<= 50 ms`.
+    """
+    from platodoom.channels import (
+        FilmsValidationError,
+        effective_clip_visible_duration_sec,
+        is_dialogue_track_locked,
+    )
+
+    title = str(manifest.get("title") or "").strip()
+    summary = str(
+        manifest.get("description")
+        or manifest.get("premise")
+        or manifest.get("summary")
+        or ""
+    ).strip()
+
+    raw_clips = manifest.get("clips")
+    clips = [c for c in raw_clips if isinstance(c, Mapping)] if isinstance(raw_clips, Sequence) else []
+    clip_count = max(1, int(manifest.get("clip_count") or len(clips) or 1))
+    vspec = manifest.get("video_spec") if isinstance(manifest.get("video_spec"), Mapping) else {}
+    try:
+        default_frames = max(1, int(vspec.get("num_frames") or 124))
+    except (TypeError, ValueError):
+        default_frames = 124
+
+    total_dur = 0.0
+    dialogue_locked_count = 0
+    if clips:
+        for clip in clips:
+            raw_frames = clip.get("num_frames")
+            try:
+                c_frames = max(1, int(raw_frames if raw_frames is not None else default_frames))
+            except (TypeError, ValueError):
+                c_frames = default_frames
+            chained = bool(clip.get("chain_from_previous", False))
+            cont = clip.get("continuation") if isinstance(clip.get("continuation"), Mapping) else None
+            try:
+                dur = float(
+                    effective_clip_visible_duration_sec(
+                        c_frames,
+                        chain_from_previous=chained,
+                        continuation=cont,
+                    )
+                )
+            except (FilmsValidationError, ValueError, TypeError):
+                dur = round(max(1, c_frames) / 24.0, 2)
+            total_dur += max(0.0, dur)
+            if is_dialogue_track_locked(clip.get("dialogue_track")):
+                dialogue_locked_count += 1
+    elif manifest.get("total_duration_sec") is not None:
+        try:
+            total_dur = max(0.0, float(manifest["total_duration_sec"]))
+        except (TypeError, ValueError):
+            total_dur = 0.0
+    else:
+        try:
+            per_clip_dur = float(effective_clip_visible_duration_sec(default_frames))
+        except (FilmsValidationError, ValueError, TypeError):
+            per_clip_dur = round(max(1, default_frames) / 24.0, 2)
+        total_dur = float(clip_count) * max(0.0, per_clip_dur)
+
+    dialogue_lock_active = (dialogue_locked_count > 0) or bool(manifest.get("dialogue_lock_active", False))
+    return {
+        "title": title,
+        "summary": summary,
+        "clip_count": clip_count,
+        "total_duration_sec": round(total_dur, 2),
+        "dialogue_lock_active": bool(dialogue_lock_active),
+        "dialogue_locked_clip_count": int(dialogue_locked_count),
+    }
+
+
 def _normalize_and_sync_job_record(raw: Mapping[str, Any]) -> Dict[str, Any]:
     """
     Ensures canonical nested structures (`lease`, `attempts`, `progress`, `error`, `outputs`)
@@ -368,6 +470,19 @@ def _normalize_and_sync_job_record(raw: Mapping[str, Any]) -> Dict[str, Any]:
     updated_at = str(doc.get("updated_at") or now_iso)
 
     target_id = str(doc.get("target_id") or "").strip()
+    episode_id = target_id if qkind == "episodes" else str(doc.get("episode_id") or "").strip()
+    title = str(doc.get("title") or "").strip()
+    summary = str(doc.get("summary") or "").strip()
+    try:
+        total_duration_sec = round(max(0.0, float(doc.get("total_duration_sec") or 0.0)), 2)
+    except (TypeError, ValueError):
+        total_duration_sec = 0.0
+    try:
+        dialogue_locked_clip_count = max(0, int(doc.get("dialogue_locked_clip_count") or 0))
+    except (TypeError, ValueError):
+        dialogue_locked_clip_count = 0
+    dialogue_lock_active = bool(doc.get("dialogue_lock_active", False)) or (dialogue_locked_clip_count > 0)
+
     manifest_obj = str(doc["manifest_object_path"]).strip() if doc.get("manifest_object_path") else None
     sub_payload = doc.get("submission_payload") if doc.get("submission_payload") is not None else doc.get("compile_input")
     submission_payload = copy.deepcopy(dict(sub_payload)) if isinstance(sub_payload, Mapping) else None
@@ -447,8 +562,34 @@ def _normalize_and_sync_job_record(raw: Mapping[str, Any]) -> Dict[str, Any]:
     raw_prog = doc.get("progress") if isinstance(doc.get("progress"), Mapping) else {}
     prog_stage = str(raw_prog.get("stage") or state.lower()).strip()
     prog_label = str(raw_prog.get("label") or raw_prog.get("detail") or state).strip()
-    clip_curr = int(raw_prog.get("clip_current") if raw_prog.get("clip_current") is not None else raw_prog.get("current_clip") or len(completed_clips))
-    clip_tot = int(raw_prog.get("clip_total") if raw_prog.get("clip_total") is not None else raw_prog.get("total_clips") or clip_count)
+    raw_clip_curr = (
+        raw_prog.get("clip_current")
+        if raw_prog.get("clip_current") is not None
+        else (
+            raw_prog.get("active_clip_index")
+            if raw_prog.get("active_clip_index") is not None
+            else (
+                raw_prog.get("current_clip")
+                if raw_prog.get("current_clip") is not None
+                else (
+                    doc.get("active_clip_index")
+                    if doc.get("active_clip_index") is not None
+                    else len(completed_clips)
+                )
+            )
+        )
+    )
+    clip_curr = max(0, int(raw_clip_curr or 0))
+    raw_clip_tot = (
+        raw_prog.get("clip_total")
+        if raw_prog.get("clip_total") is not None
+        else (
+            raw_prog.get("total_clips")
+            if raw_prog.get("total_clips") is not None
+            else (doc.get("total_clips") if doc.get("total_clips") is not None else clip_count)
+        )
+    )
+    clip_tot = max(1, int(raw_clip_tot or clip_count))
     win_curr = int(raw_prog.get("window_current") or 0)
     win_tot = int(raw_prog.get("window_total") or 0)
     progress_block: Dict[str, Any] = {
@@ -457,6 +598,7 @@ def _normalize_and_sync_job_record(raw: Mapping[str, Any]) -> Dict[str, Any]:
         "detail": prog_label,
         "clip_current": clip_curr,
         "clip_total": clip_tot,
+        "active_clip_index": clip_curr,
         "completed_clips": len(completed_clips),
         "total_clips": clip_tot,
         "current_clip": clip_curr,
@@ -501,6 +643,12 @@ def _normalize_and_sync_job_record(raw: Mapping[str, Any]) -> Dict[str, Any]:
         "updated_at": updated_at,
         "completed_at": completed_at,
         "target_id": target_id,
+        "episode_id": episode_id,
+        "title": title,
+        "summary": summary,
+        "total_duration_sec": total_duration_sec,
+        "dialogue_lock_active": dialogue_lock_active,
+        "dialogue_locked_clip_count": dialogue_locked_clip_count,
         "gcs_output_prefix": gcs_output_prefix,
         "metadata_object_path": metadata_object_path,
         "episode_date": episode_date,
@@ -510,7 +658,10 @@ def _normalize_and_sync_job_record(raw: Mapping[str, Any]) -> Dict[str, Any]:
         "compile_input": submission_payload,
         "checkpoint_prefix": checkpoint_prefix,
         "completed_clips": completed_clips,
+        "completed_clips_count": len(completed_clips),
         "clip_count": clip_count,
+        "total_clips": clip_tot,
+        "active_clip_index": clip_curr,
         "progress": progress_block,
         "lease": lease_block,
         "worker_id": lease_block["worker_id"],
@@ -530,7 +681,7 @@ def _normalize_and_sync_job_record(raw: Mapping[str, Any]) -> Dict[str, Any]:
 
 def build_job_custom_metadata(job: Mapping[str, Any]) -> Dict[str, str]:
     """
-    Projects a `BatchJobRecord` into compact GCS custom `metadata` (`bj_*` string keys, `< 450 B`)
+    Projects a `BatchJobRecord` into compact GCS custom `metadata` (`bj_*` string keys, `<= 588 B`)
     enabling `O(1)` covering-index pre-checks (`<= 3 s` across both queues, `0` `get_json` reads).
     """
     norm = _normalize_and_sync_job_record(job)
@@ -559,6 +710,12 @@ def build_job_custom_metadata(job: Mapping[str, Any]) -> Dict[str, str]:
         "bj_prefix": str(norm.get("gcs_output_prefix") or "")[:120],
         "bj_progress": str(prog.get("label") or norm["state"])[:64],
         "bj_error_code": str(err["code"])[:48] if isinstance(err, Mapping) and err.get("code") else "",
+        "bj_clips": str(max(1, int(norm.get("clip_count") or 1))),
+        "bj_dur_sec": f"{float(norm.get('total_duration_sec') or 0.0):.2f}",
+        "bj_dlg_lock": "1" if norm.get("dialogue_lock_active") else "0",
+        "bj_title": str(norm.get("title") or "")[:80],
+        "bj_done_clips": str(len(norm.get("completed_clips") or [])),
+        "bj_act_clip": str(int(norm.get("active_clip_index") or 0)),
     }
 
 
@@ -591,6 +748,27 @@ def _extract_index_summary_from_list_item(
             max_att = int(meta.get("bj_max_attempts") or 3)
         except ValueError:
             max_att = 3
+        try:
+            clip_count_meta = max(1, int(meta.get("bj_clips") or 1))
+        except ValueError:
+            clip_count_meta = 1
+        try:
+            dur_sec_meta = round(max(0.0, float(meta.get("bj_dur_sec") or 0.0)), 2)
+        except ValueError:
+            dur_sec_meta = 0.0
+        dlg_lock_meta = str(meta.get("bj_dlg_lock") or "").strip().lower() in ("1", "true", "yes")
+        title_meta = str(meta.get("bj_title") or "")
+        done_clips_meta: Optional[int] = None
+        if "bj_done_clips" in meta and str(meta.get("bj_done_clips") or "").strip() != "":
+            try:
+                done_clips_meta = max(0, int(meta.get("bj_done_clips") or 0))
+            except ValueError:
+                done_clips_meta = None
+        try:
+            act_clip_meta = max(0, int(meta.get("bj_act_clip") or 0))
+        except ValueError:
+            act_clip_meta = 0
+        target_val = str(meta.get("bj_target") or "")
         return {
             "object_path": obj_path,
             "generation": gen,
@@ -609,7 +787,14 @@ def _extract_index_summary_from_list_item(
             "aspect_ratio": str(meta.get("bj_aspect") or "9:16"),
             "render_profile_id": str(meta.get("bj_profile") or ""),
             "execution_mode": str(meta.get("bj_exec_mode") or ""),
-            "target_id": str(meta.get("bj_target") or ""),
+            "target_id": target_val,
+            "episode_id": target_val if qkind_norm == "episodes" else "",
+            "clip_count": clip_count_meta,
+            "total_duration_sec": dur_sec_meta,
+            "dialogue_lock_active": dlg_lock_meta,
+            "title": title_meta,
+            "completed_clips_count": done_clips_meta,
+            "active_clip_index": act_clip_meta,
             "gcs_output_prefix": str(meta.get("bj_prefix") or ""),
             "progress_label": str(meta.get("bj_progress") or bj_state),
             "error_code": str(meta.get("bj_error_code") or ""),
@@ -641,6 +826,13 @@ def _extract_index_summary_from_list_item(
         "render_profile_id": proj["bj_profile"],
         "execution_mode": proj["bj_exec_mode"],
         "target_id": proj["bj_target"],
+        "episode_id": proj["bj_target"] if proj["bj_queue"] == "episodes" else "",
+        "clip_count": int(proj["bj_clips"]),
+        "total_duration_sec": float(proj["bj_dur_sec"]),
+        "dialogue_lock_active": proj["bj_dlg_lock"] == "1",
+        "title": proj["bj_title"],
+        "completed_clips_count": int(proj["bj_done_clips"]),
+        "active_clip_index": int(proj["bj_act_clip"]),
         "gcs_output_prefix": str(doc.get("gcs_output_prefix") or ""),
         "progress_label": proj["bj_progress"],
         "error_code": proj["bj_error_code"],
@@ -855,6 +1047,148 @@ def inspect_queues_demand(
 
 
 # ---------------------------------------------------------------------------
+# Global FIFO Queue Positioning & Active Duplicate Lookup (Zero `get_json`)
+# ---------------------------------------------------------------------------
+def _ordered_active_fifo_ids(summaries: Sequence[Mapping[str, Any]]) -> List[str]:
+    """
+    Returns non-terminal `batch_job_id`s in strict global FIFO execution order:
+      1. `ACTIVE_LEASED_STATES` ascending by `(queued_at or created_at, batch_job_id)`
+      2. `QUEUED` ascending by `(queued_at or created_at, batch_job_id)`
+      3. `PENDING_COMPILE` ascending by `(created_at, batch_job_id)`
+    """
+    active_group: List[Mapping[str, Any]] = []
+    queued_group: List[Mapping[str, Any]] = []
+    pending_group: List[Mapping[str, Any]] = []
+
+    for s in summaries:
+        st = str(s.get("state") or "").strip().upper()
+        if st in ACTIVE_LEASED_STATES:
+            active_group.append(s)
+        elif st == "QUEUED":
+            queued_group.append(s)
+        elif st == "PENDING_COMPILE":
+            pending_group.append(s)
+
+    active_group.sort(key=lambda x: (str(x.get("queued_at") or x.get("created_at") or ""), str(x.get("batch_job_id") or "")))
+    queued_group.sort(key=lambda x: (str(x.get("queued_at") or x.get("created_at") or ""), str(x.get("batch_job_id") or "")))
+    pending_group.sort(key=lambda x: (str(x.get("created_at") or ""), str(x.get("batch_job_id") or "")))
+
+    return [str(s.get("batch_job_id") or "") for s in (active_group + queued_group + pending_group) if s.get("batch_job_id")]
+
+
+def compute_fifo_queue_position(
+    gcs: FilmsGCSStore,
+    queue_kind: str,
+    batch_job_id: str,
+    *,
+    queue_scope: str = "all",
+    summaries: Optional[Sequence[Mapping[str, Any]]] = None,
+) -> Optional[int]:
+    """
+    Computes the 1-indexed global FIFO position across all channels for `batch_job_id`
+    (or `None` if terminal/not present). Accepts pre-fetched `summaries` to incur `0` extra GCS calls.
+    """
+    qkind = normalize_queue_kind(queue_kind)
+    jid = str(batch_job_id or "").strip().lower()
+    if not jid:
+        return None
+    if summaries is None:
+        sums: Sequence[Mapping[str, Any]] = _list_and_partition_summaries(
+            gcs, queue_scope=queue_scope, queue_kind=qkind
+        )[qkind]
+    else:
+        sums = summaries
+    ordered_ids = _ordered_active_fifo_ids(sums)
+    for idx, cur_id in enumerate(ordered_ids, start=1):
+        if cur_id.lower() == jid:
+            return idx
+    return None
+
+
+def find_active_duplicate_job(
+    gcs: FilmsGCSStore,
+    queue_kind: str,
+    channel_id: str,
+    target_id: str,
+    *,
+    queue_scope: str = "all",
+    exclude_batch_job_id: Optional[str] = None,
+    summaries: Optional[Sequence[Mapping[str, Any]]] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Returns the earliest active (`PENDING_COMPILE`, `QUEUED`, `CLAIMED`, `RENDERING`,
+    `POST_PROCESSING`) job summary matching `(channel_id, target_id)` enriched with global
+    1-indexed `queue_position` & `fifo_position`, or `None` if no active entry exists.
+    Terminal entries (`COMPLETED`, `FAILED`, `CANCELLED`) are ignored cleanly.
+    """
+    qkind = normalize_queue_kind(queue_kind)
+    cid = str(channel_id or "").strip().lower()
+    tid = str(target_id or "").strip()
+    if not cid or not tid:
+        return None
+    excl = str(exclude_batch_job_id or "").strip().lower()
+
+    if summaries is None:
+        sums: Sequence[Mapping[str, Any]] = _list_and_partition_summaries(
+            gcs, queue_scope=queue_scope, queue_kind=qkind
+        )[qkind]
+    else:
+        sums = summaries
+
+    matches: List[Mapping[str, Any]] = []
+    for s in sums:
+        st = str(s.get("state") or "").strip().upper()
+        if st not in ACTIVE_NON_TERMINAL_STATES:
+            continue
+        if str(s.get("channel_id") or "").strip().lower() != cid:
+            continue
+        if str(s.get("target_id") or "").strip() != tid:
+            continue
+        cur_jid = str(s.get("batch_job_id") or "").strip().lower()
+        if excl and cur_jid == excl:
+            continue
+        matches.append(s)
+
+    if not matches:
+        return None
+
+    matches.sort(
+        key=lambda x: (
+            str(x.get("queued_at") or x.get("created_at") or "9999"),
+            str(x.get("batch_job_id") or ""),
+        )
+    )
+    winner = dict(matches[0])
+    pos = compute_fifo_queue_position(
+        gcs, qkind, str(winner.get("batch_job_id") or ""), queue_scope=queue_scope, summaries=sums
+    )
+    winner["queue_position"] = pos
+    winner["fifo_position"] = pos
+    return winner
+
+
+def _matches_status_filter(state: str, status_filter: Optional[str]) -> bool:
+    if not status_filter or status_filter == "all":
+        return True
+    st = str(state or "").strip().upper()
+    if status_filter == "active":
+        return st in ACTIVE_NON_TERMINAL_STATES
+    if status_filter == "queued":
+        return st in ("QUEUED", "PENDING_COMPILE")
+    if status_filter == "running":
+        return st in ACTIVE_LEASED_STATES
+    if status_filter == "failed":
+        return st == "FAILED"
+    if status_filter == "completed":
+        return st == "COMPLETED"
+    if status_filter == "cancelled":
+        return st == "CANCELLED"
+    if status_filter == "terminal":
+        return st in TERMINAL_STATES
+    return True
+
+
+# ---------------------------------------------------------------------------
 # Queue Listing for Studio UI & CLI (Generation-Cached Hydration)
 # ---------------------------------------------------------------------------
 def _hydrate_queue_jobs_for_display(
@@ -864,6 +1198,7 @@ def _hydrate_queue_jobs_for_display(
     include_completed: bool,
     limit: int,
     now_epoch: float,
+    global_fifo_positions: Optional[Mapping[str, int]] = None,
 ) -> List[Dict[str, Any]]:
     active_group: List[Mapping[str, Any]] = []
     queued_group: List[Mapping[str, Any]] = []
@@ -912,11 +1247,17 @@ def _hydrate_queue_jobs_for_display(
         lease_exp = float((job_view.get("lease") or {}).get("lease_expires_epoch") or 0.0)
         is_stale = st in ACTIVE_LEASED_STATES and 0.0 < lease_exp < now_epoch
         job_view["lease_expired"] = is_stale
-        if st in ("CLAIMED", "RENDERING", "POST_PROCESSING", "QUEUED", "PENDING_COMPILE"):
-            fifo_pos_counter += 1
-            job_view["fifo_position"] = fifo_pos_counter
+        if st in ACTIVE_NON_TERMINAL_STATES:
+            if global_fifo_positions is not None:
+                pos = global_fifo_positions.get(str(job_view["batch_job_id"]))
+            else:
+                fifo_pos_counter += 1
+                pos = fifo_pos_counter
+            job_view["fifo_position"] = pos
+            job_view["queue_position"] = pos
         else:
             job_view["fifo_position"] = None
+            job_view["queue_position"] = None
         hydrated_out.append(job_view)
 
     return hydrated_out
@@ -930,15 +1271,39 @@ def list_batch_queue_jobs(
     limit: int = 200,
     now_epoch: Optional[float] = None,
     queue_scope: str = "all",
+    status_filter: Optional[str] = None,
+    channel_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Lists batch jobs in deterministic FIFO display order across `platodoomsocial/queue/` and
     `queue/{episodes,swap}/` with generation-keyed LRU caching so Studio UI polling incurs zero
     `get_json` roundtrips on unchanged jobs.
+
+    Global unfiltered `counts` and global 1-indexed `queue_position` / `fifo_position` are ALWAYS
+    computed across ALL channels/statuses BEFORE applying `status_filter` or `channel_id` display
+    filters so filtered views never distort true execution order or summary bar totals.
     """
     t0 = time.perf_counter()
     scope = normalize_queue_scope(queue_scope)
     eff_now = float(now_epoch) if now_epoch is not None else time.time()
+
+    norm_status: Optional[str] = None
+    if status_filter is not None and str(status_filter).strip():
+        cand_status = str(status_filter).strip().lower()
+        if cand_status not in VALID_STATUS_FILTERS:
+            raise BatchQueueError(
+                "INVALID_STATUS_FILTER",
+                f"Unsupported status_filter {status_filter!r}. Expected one of {sorted(VALID_STATUS_FILTERS)}.",
+                status_code=400,
+            )
+        norm_status = cand_status
+
+    norm_channel: Optional[str] = None
+    if channel_id is not None and str(channel_id).strip():
+        cand_ch = str(channel_id).strip().lower()
+        if cand_ch not in ("all", "*"):
+            norm_channel = cand_ch
+
     kinds: List[QueueKind] = (
         [normalize_queue_kind(queue_kind)]
         if (queue_kind and str(queue_kind).strip().lower() not in ("all", "*"))
@@ -953,13 +1318,44 @@ def list_batch_queue_jobs(
 
     counts_map: Dict[str, Dict[str, Any]] = {}
     jobs_map: Dict[str, List[Dict[str, Any]]] = {"episodes": [], "swap": []}
+    distinct_channels: Set[str] = set()
+
+    # If caller explicitly requests completed/cancelled/terminal/all status_filter, ensure terminal entries aren't hidden
+    eff_include_completed = (
+        True
+        if norm_status in ("completed", "cancelled", "terminal")
+        else bool(include_completed)
+    )
 
     for qk in ("episodes", "swap"):
         if qk in kinds:
             sums = part[qk]
             counts_map[qk] = _aggregate_queue_demand_from_summaries(qk, sums, now_epoch=eff_now)
+            global_positions = {
+                jid: idx for idx, jid in enumerate(_ordered_active_fifo_ids(sums), start=1)
+            }
+            for s in sums:
+                ch_val = str(s.get("channel_id") or "").strip().lower()
+                if ch_val:
+                    distinct_channels.add(ch_val)
+
+            filtered_sums = sums
+            if norm_status is not None and norm_status != "all":
+                filtered_sums = [
+                    s for s in filtered_sums if _matches_status_filter(str(s.get("state") or ""), norm_status)
+                ]
+            if norm_channel is not None:
+                filtered_sums = [
+                    s for s in filtered_sums if str(s.get("channel_id") or "").strip().lower() == norm_channel
+                ]
+
             jobs_map[qk] = _hydrate_queue_jobs_for_display(
-                gcs, sums, include_completed=include_completed, limit=limit, now_epoch=eff_now
+                gcs,
+                filtered_sums,
+                include_completed=eff_include_completed,
+                limit=limit,
+                now_epoch=eff_now,
+                global_fifo_positions=global_positions,
             )
         else:
             counts_map[qk] = _aggregate_queue_demand_from_summaries(qk, [], now_epoch=eff_now)
@@ -972,6 +1368,11 @@ def list_batch_queue_jobs(
         "episodes": jobs_map["episodes"],
         "swap": jobs_map["swap"],
         "counts": counts_map,
+        "channels": sorted(distinct_channels),
+        "filters": {
+            "status": norm_status or "all",
+            "channel_id": norm_channel or "all",
+        },
         "any_pending_compile": (
             counts_map["episodes"]["pending_compile_count"] + counts_map["swap"]["pending_compile_count"]
         ) > 0,
@@ -1012,92 +1413,231 @@ def enqueue_studio_episode_job(
     source: str = "studio",
     batch_job_id: Optional[str] = None,
     max_transient_retries: int = DEFAULT_MAX_TRANSIENT_RETRIES,
+    on_duplicate: str = "return",
 ) -> Dict[str, Any]:
     """
-    Validates & publishes `episode.json` (plus GCS asset verification and watermark logo sync)
-    via `ChannelGCSStore.publish_episode_manifest`, then atomically commits a `QUEUED`
-    `BatchJobRecord` at `queue/episodes/<batch_job_id>.json` (`ifGenerationMatch=0`).
+    Validates & publishes `episode.json` (plus FS-043 dialogue assembly, GCS asset verification,
+    and watermark logo sync) via `ChannelGCSStore.publish_episode_manifest`, then atomically
+    commits a `QUEUED` `BatchJobRecord` at `queue/episodes/<batch_job_id>.json` (`ifGenerationMatch=0`).
+
+    Atomic Duplicate Protection (`EC-03`):
+      If `(channel_id, episode_id)` already has an active non-terminal entry (`PENDING_COMPILE`,
+      `QUEUED`, `CLAIMED`, `RENDERING`, `POST_PROCESSING`), returns idempotently (`already_queued=True`,
+      `duplicate=True`, existing `batch_job_id` & `queue_position`) with `0` GCS writes when
+      `on_duplicate == "return"`, or raises `BatchQueueError("DUPLICATE_ACTIVE_JOB", status_code=409)`
+      when `on_duplicate == "raise"`. Terminal entries (`COMPLETED`, `FAILED`, `CANCELLED`) never block
+      re-enqueue.
     """
-    pub = store.publish_episode_manifest(channel_id, manifest)
-    normalized_ep = pub["episode"]
+    dup_policy = str(on_duplicate or "return").strip().lower()
+    if dup_policy not in ("return", "raise"):
+        raise BatchQueueError(
+            "INVALID_ON_DUPLICATE",
+            f"Unsupported on_duplicate policy {on_duplicate!r}. Expected 'return' or 'raise'.",
+            status_code=400,
+        )
+
     gcs: FilmsGCSStore = store._gcs()
-    cid = str(pub["channel_id"])
-    ep_id = str(pub["episode_id"])
-    manifest_path = str(pub["object_path"])
+    bucket = str(getattr(gcs, "bucket", "") or "")
+    raw_cid = str(channel_id or "").strip().lower()
+    raw_ep_id = str(manifest.get("episode_id") or "").strip() if isinstance(manifest, Mapping) else ""
 
-    vspec = normalized_ep.get("video_spec") if isinstance(normalized_ep.get("video_spec"), Mapping) else {}
-    aspect = str(vspec.get("aspect_ratio") or normalized_ep.get("aspect_ratio") or "9:16")
-    rp = normalized_ep.get("render_profile") if isinstance(normalized_ep.get("render_profile"), Mapping) else {}
-    rp_id = str(rp.get("profile_id") or normalized_ep.get("render_profile") or "realism_30step")
-    clip_count = max(1, int(normalized_ep.get("clip_count") or len(normalized_ep.get("clips") or []) or 1))
-    wm_enabled = bool(normalized_ep.get("watermark_enabled", True))
-    ch_title = str(normalized_ep.get("channel_title") or cid)
+    def _build_duplicate_response(
+        dup_summary: Mapping[str, Any],
+        all_sums: Sequence[Mapping[str, Any]],
+        eff_cid: str,
+        eff_ep_id: str,
+    ) -> Dict[str, Any]:
+        dup_jid = str(dup_summary.get("batch_job_id") or "")
+        dup_obj_path = str(dup_summary.get("object_path") or "")
+        dup_gen = str(dup_summary.get("generation") or "1")
+        pos = dup_summary.get("queue_position")
+        if pos is None:
+            pos = compute_fifo_queue_position(gcs, "episodes", dup_jid, summaries=all_sums)
+        dup_state = str(dup_summary.get("state") or "QUEUED")
+        if dup_policy == "raise":
+            raise BatchQueueError(
+                "DUPLICATE_ACTIVE_JOB",
+                (
+                    f"Episode '{eff_ep_id}' in channel '{eff_cid}' is already {dup_state} "
+                    f"in the batch backlog (#{pos}, job {dup_jid})."
+                ),
+                status_code=409,
+                details={
+                    "batch_job_id": dup_jid,
+                    "state": dup_state,
+                    "channel_id": eff_cid,
+                    "episode_id": eff_ep_id,
+                    "queue_position": pos,
+                    "fifo_position": pos,
+                },
+            )
+        existing_doc, loaded_gen = _get_job_json_cached(gcs, dup_obj_path, expected_generation=dup_gen)
+        final_doc = existing_doc if isinstance(existing_doc, dict) else dict(dup_summary)
+        final_state = str(final_doc.get("state") or dup_state)
+        manifest_obj = str(
+            final_doc.get("manifest_object_path") or f"channels/{eff_cid}/episodes/{eff_ep_id}/episode.json"
+        )
+        pos_lbl = f"#{pos}" if pos is not None else "active"
+        return {
+            "ok": True,
+            "already_queued": True,
+            "duplicate": True,
+            "batch_job_id": dup_jid,
+            "queue_kind": "episodes",
+            "state": final_state,
+            "object_path": dup_obj_path,
+            "gcs_uri": f"gs://{gcs.bucket}/{dup_obj_path}",
+            "generation": str(loaded_gen or dup_gen),
+            "channel_id": eff_cid,
+            "episode_id": eff_ep_id,
+            "manifest_object_path": manifest_obj,
+            "queue_position": pos,
+            "fifo_position": pos,
+            "message": f"Already in Batch Backlog ({pos_lbl}, {final_state}) — {eff_cid}",
+            "job": final_doc,
+        }
 
-    now_iso = _monotonic_utc_iso()
-    jid = generate_batch_job_id("episodes", explicit_id=batch_job_id)
-    eff_source = str(source or "studio").strip().lower()
-    if eff_source not in VALID_JOB_SOURCES:
-        eff_source = "studio"
+    with contextlib.ExitStack() as stack:
+        locked_key: Optional[Tuple[str, str]] = None
+        if raw_cid and raw_ep_id:
+            stack.enter_context(_get_enqueue_lock(bucket, "episodes", raw_cid, raw_ep_id))
+            locked_key = (raw_cid, raw_ep_id)
+            pre_sums = _list_and_partition_summaries(gcs, queue_scope="all", queue_kind="episodes")["episodes"]
+            pre_dup = find_active_duplicate_job(
+                gcs, "episodes", raw_cid, raw_ep_id, summaries=pre_sums
+            )
+            if pre_dup is not None:
+                return _build_duplicate_response(pre_dup, pre_sums, raw_cid, raw_ep_id)
 
-    record = {
-        "schema_version": 1,
-        "batch_job_id": jid,
-        "queue_kind": "episodes",
-        "state": "QUEUED",
-        "source": eff_source,
-        "channel_id": cid,
-        "channel_title": ch_title,
-        "aspect_ratio": aspect,
-        "render_profile_id": rp_id,
-        "execution_mode": "episode",
-        "watermark_enabled": wm_enabled,
-        "created_at": now_iso,
-        "queued_at": now_iso,
-        "updated_at": now_iso,
-        "completed_at": None,
-        "target_id": ep_id,
-        "manifest_object_path": manifest_path,
-        "submission_payload": None,
-        "checkpoint_prefix": f"channels/{cid}/episodes/{ep_id}/",
-        "completed_clips": [],
-        "clip_count": clip_count,
-        "progress": {
-            "stage": "queued",
-            "label": f"QUEUED ({clip_count} clip{'s' if clip_count != 1 else ''})",
-            "clip_current": 0,
-            "clip_total": clip_count,
-            "window_current": 0,
-            "window_total": 0,
-        },
-        "lease": {
-            "worker_id": None,
-            "lease_token": None,
-            "claimed_at": None,
-            "heartbeat_at": None,
-            "lease_expires_at": None,
-            "lease_expires_epoch": 0.0,
-        },
-        "attempts": {
-            "attempt_count": 0,
-            "max_attempts": 1 + max(0, int(max_transient_retries)),
-            "history": [],
-        },
-        "cancel_requested": False,
-        "error": None,
-        "outputs": None,
-    }
-    saved_job, obj_path, gen = _write_new_job_record(gcs, record)
-    return {
-        "ok": True,
-        "batch_job_id": jid,
-        "queue_kind": "episodes",
-        "object_path": obj_path,
-        "gcs_uri": f"gs://{gcs.bucket}/{obj_path}",
-        "generation": gen,
-        "episode_id": ep_id,
-        "manifest_object_path": manifest_path,
-        "job": saved_job,
-    }
+        pub = store.publish_episode_manifest(channel_id, manifest)
+        normalized_ep = pub["episode"]
+        cid = str(pub["channel_id"]).strip().lower()
+        ep_id = str(pub["episode_id"]).strip()
+        manifest_path = str(pub["object_path"])
+
+        if (cid, ep_id) != locked_key and cid and ep_id:
+            stack.enter_context(_get_enqueue_lock(bucket, "episodes", cid, ep_id))
+            mid_sums = _list_and_partition_summaries(gcs, queue_scope="all", queue_kind="episodes")["episodes"]
+            mid_dup = find_active_duplicate_job(gcs, "episodes", cid, ep_id, summaries=mid_sums)
+            if mid_dup is not None:
+                return _build_duplicate_response(mid_dup, mid_sums, cid, ep_id)
+
+        vspec = normalized_ep.get("video_spec") if isinstance(normalized_ep.get("video_spec"), Mapping) else {}
+        aspect = str(vspec.get("aspect_ratio") or normalized_ep.get("aspect_ratio") or "9:16")
+        rp = normalized_ep.get("render_profile") if isinstance(normalized_ep.get("render_profile"), Mapping) else {}
+        rp_id = str(rp.get("profile_id") or normalized_ep.get("render_profile") or "realism_30step")
+        ep_meta = _compute_episode_manifest_metadata(normalized_ep)
+        clip_count = int(ep_meta["clip_count"])
+        wm_enabled = bool(normalized_ep.get("watermark_enabled", True))
+        ch_title = str(normalized_ep.get("channel_title") or cid)
+
+        now_iso = _monotonic_utc_iso()
+        jid = generate_batch_job_id("episodes", explicit_id=batch_job_id)
+        eff_source = str(source or "studio").strip().lower()
+        if eff_source not in VALID_JOB_SOURCES:
+            eff_source = "studio"
+
+        record = {
+            "schema_version": 1,
+            "batch_job_id": jid,
+            "queue_kind": "episodes",
+            "state": "QUEUED",
+            "source": eff_source,
+            "channel_id": cid,
+            "channel_title": ch_title,
+            "aspect_ratio": aspect,
+            "render_profile_id": rp_id,
+            "execution_mode": "episode",
+            "watermark_enabled": wm_enabled,
+            "created_at": now_iso,
+            "queued_at": now_iso,
+            "updated_at": now_iso,
+            "completed_at": None,
+            "target_id": ep_id,
+            "episode_id": ep_id,
+            "title": ep_meta["title"],
+            "summary": ep_meta["summary"],
+            "total_duration_sec": ep_meta["total_duration_sec"],
+            "dialogue_lock_active": ep_meta["dialogue_lock_active"],
+            "dialogue_locked_clip_count": ep_meta["dialogue_locked_clip_count"],
+            "manifest_object_path": manifest_path,
+            "submission_payload": None,
+            "checkpoint_prefix": f"channels/{cid}/episodes/{ep_id}/",
+            "completed_clips": [],
+            "completed_clips_count": 0,
+            "clip_count": clip_count,
+            "total_clips": clip_count,
+            "active_clip_index": 0,
+            "progress": {
+                "stage": "queued",
+                "label": f"QUEUED ({clip_count} clip{'s' if clip_count != 1 else ''})",
+                "clip_current": 0,
+                "clip_total": clip_count,
+                "active_clip_index": 0,
+                "window_current": 0,
+                "window_total": 0,
+            },
+            "lease": {
+                "worker_id": None,
+                "lease_token": None,
+                "claimed_at": None,
+                "heartbeat_at": None,
+                "lease_expires_at": None,
+                "lease_expires_epoch": 0.0,
+            },
+            "attempts": {
+                "attempt_count": 0,
+                "max_attempts": 1 + max(0, int(max_transient_retries)),
+                "history": [],
+            },
+            "cancel_requested": False,
+            "error": None,
+            "outputs": None,
+        }
+        saved_job, obj_path, gen = _write_new_job_record(gcs, record)
+
+        # Single post-write covering scan: reconcile any cross-process concurrent duplicate race AND compute global queue_position
+        post_sums = _list_and_partition_summaries(gcs, queue_scope="all", queue_kind="episodes")["episodes"]
+        active_matches = [
+            s
+            for s in post_sums
+            if str(s.get("state") or "").upper() in ACTIVE_NON_TERMINAL_STATES
+            and str(s.get("channel_id") or "").strip().lower() == cid
+            and str(s.get("target_id") or "").strip() == ep_id
+        ]
+        if len(active_matches) > 1:
+            active_matches.sort(
+                key=lambda x: (
+                    str(x.get("queued_at") or x.get("created_at") or "9999"),
+                    str(x.get("batch_job_id") or ""),
+                )
+            )
+            winner = active_matches[0]
+            if str(winner.get("batch_job_id") or "") != jid:
+                gcs.delete_object(obj_path, ignore_missing=True)
+                reconciled_sums = [s for s in post_sums if str(s.get("batch_job_id") or "") != jid]
+                return _build_duplicate_response(winner, reconciled_sums, cid, ep_id)
+
+        pos = compute_fifo_queue_position(gcs, "episodes", jid, summaries=post_sums)
+        pos_lbl = f"#{pos}" if pos is not None else "#1"
+        return {
+            "ok": True,
+            "already_queued": False,
+            "duplicate": False,
+            "batch_job_id": jid,
+            "queue_kind": "episodes",
+            "state": "QUEUED",
+            "object_path": obj_path,
+            "gcs_uri": f"gs://{gcs.bucket}/{obj_path}",
+            "generation": gen,
+            "channel_id": cid,
+            "episode_id": ep_id,
+            "manifest_object_path": manifest_path,
+            "queue_position": pos,
+            "fifo_position": pos,
+            "message": f"Queued {pos_lbl} in Batch Backlog — {cid}",
+            "job": saved_job,
+        }
 
 
 def enqueue_studio_swap_job(
@@ -1398,6 +1938,7 @@ def transition_compiled_job_to_queued(
         str(existing.get("gcs_output_prefix") or compiled_manifest.get("gcs_output_prefix") or "").strip().rstrip("/")
         or None
     )
+    ep_compiled_meta: Optional[Dict[str, Any]] = None
     if qkind == "episodes":
         pub = store.publish_episode_manifest(cid, compiled_manifest, gcs_output_prefix=eff_output_prefix)
         norm_m = pub["episode"]
@@ -1407,7 +1948,8 @@ def transition_compiled_job_to_queued(
         aspect = str(vspec.get("aspect_ratio") or existing["aspect_ratio"] or "9:16")
         rp = norm_m.get("render_profile") if isinstance(norm_m.get("render_profile"), Mapping) else {}
         rp_id = str(rp.get("profile_id") or "realism_30step")
-        clip_count = max(1, int(norm_m.get("clip_count") or 1))
+        ep_compiled_meta = _compute_episode_manifest_metadata(norm_m)
+        clip_count = int(ep_compiled_meta["clip_count"])
         wm_enabled = bool(norm_m.get("watermark_enabled", True))
         ckpt_prefix = f"{eff_output_prefix}/" if eff_output_prefix else f"channels/{pub['channel_id']}/episodes/{target_id}/"
         exec_mode = "episode"
@@ -1487,6 +2029,13 @@ def transition_compiled_job_to_queued(
         norm_curr["execution_mode"] = exec_mode
         norm_curr["watermark_enabled"] = wm_enabled
         norm_curr["target_id"] = target_id
+        if ep_compiled_meta is not None:
+            norm_curr["episode_id"] = target_id
+            norm_curr["title"] = ep_compiled_meta["title"]
+            norm_curr["summary"] = ep_compiled_meta["summary"]
+            norm_curr["total_duration_sec"] = ep_compiled_meta["total_duration_sec"]
+            norm_curr["dialogue_lock_active"] = ep_compiled_meta["dialogue_lock_active"]
+            norm_curr["dialogue_locked_clip_count"] = ep_compiled_meta["dialogue_locked_clip_count"]
         norm_curr["manifest_object_path"] = manifest_path
         norm_curr["checkpoint_prefix"] = ckpt_prefix
         norm_curr["clip_count"] = clip_count
@@ -1905,8 +2454,16 @@ def record_job_progress(
         norm["progress"]["label"] = str(label or target_state)
         if "clip_current" in counters:
             norm["progress"]["clip_current"] = int(counters["clip_current"])
+            norm["progress"]["active_clip_index"] = int(counters["clip_current"])
+        elif "active_clip_index" in counters:
+            norm["progress"]["clip_current"] = int(counters["active_clip_index"])
+            norm["progress"]["active_clip_index"] = int(counters["active_clip_index"])
         if "clip_total" in counters:
             norm["progress"]["clip_total"] = int(counters["clip_total"])
+            norm["progress"]["total_clips"] = int(counters["clip_total"])
+        elif "total_clips" in counters:
+            norm["progress"]["clip_total"] = int(counters["total_clips"])
+            norm["progress"]["total_clips"] = int(counters["total_clips"])
         if "window_current" in counters:
             norm["progress"]["window_current"] = int(counters["window_current"])
         if "window_total" in counters:
@@ -2081,6 +2638,380 @@ def fail_or_requeue_batch_job(
     updated, gen = gcs.cas_update_json(job_path, _mutate_fail, metadata_fn=build_job_custom_metadata)
     _cache_put_job_doc(str(getattr(gcs, "bucket", "") or ""), job_path, gen, updated)
     return updated
+
+
+def release_job_for_session_soft_limit(
+    gcs: FilmsGCSStore,
+    job_path: str,
+    *,
+    lease_token: str,
+    completed_clips: Optional[Sequence[int]] = None,
+    clip_current: Optional[int] = None,
+    clip_total: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Fenced CAS handoff invoked when a Colab batch session hits its `<= 10h` (`36,000 s`) soft
+    limit mid-episode (`EC-06`). Returns the job cleanly to `QUEUED` while:
+      - preserving original `queued_at` (stays at head of FIFO) and merged `completed_clips`,
+      - clearing `lease` and `error`,
+      - restoring `attempt_count = max(0, cur_att - 1)` so multi-session episodes never exhaust
+        failure retries (`max_attempts = 3`),
+      - recording `outcome="SESSION_SOFT_LIMIT_HANDOFF"` in `attempts.history`.
+    """
+
+    def _mutate_soft_limit(curr: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        if curr is None:
+            raise LeaseFencedOutError(f"Batch job '{job_path}' no longer exists.")
+        norm = _normalize_and_sync_job_record(curr)
+        _assert_active_lease_fencing(norm, lease_token, job_path)
+
+        now_iso = _monotonic_utc_iso()
+        if completed_clips is not None:
+            merged_done = sorted({*norm["completed_clips"], *(int(x) for x in completed_clips if int(x) >= 1)})
+            norm["completed_clips"] = merged_done
+        if clip_total is not None:
+            norm["progress"]["clip_total"] = max(1, int(clip_total))
+            norm["progress"]["total_clips"] = max(1, int(clip_total))
+        if clip_current is not None:
+            norm["progress"]["clip_current"] = max(0, int(clip_current))
+            norm["progress"]["active_clip_index"] = max(0, int(clip_current))
+
+        prev_worker = norm["lease"].get("worker_id")
+        cur_att = int(norm["attempts"]["attempt_count"])
+        norm["attempts"]["attempt_count"] = max(0, cur_att - 1)
+        norm["attempts"]["history"].append(
+            {
+                "attempt": cur_att,
+                "worker_id": prev_worker,
+                "outcome": "SESSION_SOFT_LIMIT_HANDOFF",
+                "completed_clips_count": len(norm["completed_clips"]),
+                "timestamp": now_iso,
+            }
+        )
+        norm["state"] = "QUEUED"
+        if not norm.get("queued_at"):
+            norm["queued_at"] = norm["created_at"]
+        norm["updated_at"] = now_iso
+        norm["error"] = None
+        norm["last_error"] = None
+        norm["lease"] = {
+            "worker_id": None,
+            "lease_token": None,
+            "claimed_at": None,
+            "heartbeat_at": None,
+            "lease_expires_at": None,
+            "lease_expires_epoch": 0.0,
+        }
+        norm["progress"]["stage"] = "queued_handoff"
+        norm["progress"]["label"] = (
+            f"QUEUED (10h session handoff after {len(norm['completed_clips'])}/{norm['clip_count']} clips)"
+        )
+        return _normalize_and_sync_job_record(norm)
+
+    updated, gen = gcs.cas_update_json(job_path, _mutate_soft_limit, metadata_fn=build_job_custom_metadata)
+    _cache_put_job_doc(str(getattr(gcs, "bucket", "") or ""), job_path, gen, updated)
+    return updated
+
+
+def reclaim_jobs_for_dead_worker(
+    gcs: FilmsGCSStore,
+    worker_id: str,
+    *,
+    queue_kind: Optional[str] = None,
+    queue_scope: str = "all",
+    now_epoch: Optional[float] = None,
+) -> Dict[str, Any]:
+    """
+    Reclaims active leases owned by an exact dead `worker_id` after abnormal supervisor session
+    exit (`EC-07`), even when the dead worker's `lease_expires_epoch` has not yet elapsed.
+    Strictly leaves any other live/remote worker's leases (`EC-13`) untouched.
+    """
+    wid = str(worker_id or "").strip()
+    if not wid:
+        return {
+            "ok": True,
+            "worker_id": "",
+            "reclaimed_count": 0,
+            "failed_count": 0,
+            "reclaimed_job_ids": [],
+            "failed_job_ids": [],
+        }
+
+    eff_now = float(now_epoch) if now_epoch is not None else time.time()
+    kinds: List[QueueKind] = (
+        [normalize_queue_kind(queue_kind)]
+        if (queue_kind and str(queue_kind).strip().lower() not in ("all", "*"))
+        else list(VALID_QUEUE_KINDS)
+    )
+    part = _list_and_partition_summaries(
+        gcs,
+        queue_scope=queue_scope,
+        queue_kind=(kinds[0] if len(kinds) == 1 else None),
+    )
+    bucket = str(getattr(gcs, "bucket", "") or "")
+    reclaimed_ids: List[str] = []
+    failed_ids: List[str] = []
+
+    for qk in kinds:
+        for s in part[qk]:
+            if str(s.get("state") or "").upper() not in ACTIVE_LEASED_STATES:
+                continue
+            obj_path = str(s["object_path"])
+            try:
+                raw_doc, gen = gcs.get_json(obj_path, default=None)
+            except GCSStorageError as exc:
+                if exc.status_code == 404:
+                    continue
+                raise
+            if raw_doc is None:
+                continue
+            doc = _normalize_and_sync_job_record(raw_doc)
+            if doc["cancel_requested"] or doc["state"] not in ACTIVE_LEASED_STATES:
+                continue
+            if str((doc.get("lease") or {}).get("worker_id") or "").strip() != wid:
+                continue
+
+            now_iso = _monotonic_utc_iso(eff_now)
+            cur_attempts = int(doc["attempts"]["attempt_count"])
+            max_attempts = int(doc["attempts"]["max_attempts"])
+            cur_stage = str(doc["progress"].get("stage") or doc["state"].lower())
+            doc["lease"] = {
+                "worker_id": None,
+                "lease_token": None,
+                "claimed_at": None,
+                "heartbeat_at": None,
+                "lease_expires_at": None,
+                "lease_expires_epoch": 0.0,
+            }
+            doc["updated_at"] = now_iso
+
+            if cur_attempts >= max_attempts:
+                doc["state"] = "FAILED"
+                doc["completed_at"] = now_iso
+                doc["error"] = {
+                    "code": "WORKER_SESSION_DISCONNECTED_MAX_RETRIES",
+                    "message": (
+                        f"Worker '{wid}' disconnected mid-episode after {cur_attempts}/{max_attempts} attempts."
+                    ),
+                    "stage": cur_stage,
+                    "retryable": False,
+                    "failed_at": now_iso,
+                }
+                doc["progress"]["stage"] = "failed"
+                doc["progress"]["label"] = "FAILED (worker session disconnected; retries exhausted)"
+                doc["attempts"]["history"].append(
+                    {
+                        "attempt": cur_attempts,
+                        "worker_id": wid,
+                        "outcome": "WORKER_SESSION_DISCONNECTED_MAX_RETRIES",
+                        "timestamp": now_iso,
+                    }
+                )
+                norm_next = _normalize_and_sync_job_record(doc)
+                try:
+                    w_meta = gcs.put_json(
+                        obj_path,
+                        norm_next,
+                        if_generation_match=gen,
+                        custom_metadata=build_job_custom_metadata(norm_next),
+                    )
+                    _cache_put_job_doc(bucket, obj_path, str(w_meta.get("generation") or ""), norm_next)
+                    failed_ids.append(norm_next["batch_job_id"])
+                except GCSStorageError as exc:
+                    if exc.status_code != 412:
+                        raise
+            else:
+                doc["state"] = "QUEUED"
+                if not doc.get("queued_at"):
+                    doc["queued_at"] = doc["created_at"]
+                doc["progress"]["stage"] = "queued_reclaimed"
+                doc["progress"]["label"] = (
+                    f"QUEUED (dead worker '{wid}' reclaimed; "
+                    f"{len(doc['completed_clips'])}/{doc['clip_count']} clips preserved)"
+                )
+                doc["attempts"]["history"].append(
+                    {
+                        "attempt": cur_attempts,
+                        "worker_id": wid,
+                        "outcome": "DEAD_WORKER_LEASE_RECLAIMED",
+                        "completed_clips_count": len(doc["completed_clips"]),
+                        "timestamp": now_iso,
+                    }
+                )
+                norm_next = _normalize_and_sync_job_record(doc)
+                try:
+                    w_meta = gcs.put_json(
+                        obj_path,
+                        norm_next,
+                        if_generation_match=gen,
+                        custom_metadata=build_job_custom_metadata(norm_next),
+                    )
+                    _cache_put_job_doc(bucket, obj_path, str(w_meta.get("generation") or ""), norm_next)
+                    reclaimed_ids.append(norm_next["batch_job_id"])
+                except GCSStorageError as exc:
+                    if exc.status_code != 412:
+                        raise
+
+    return {
+        "ok": True,
+        "worker_id": wid,
+        "reclaimed_count": len(reclaimed_ids),
+        "failed_count": len(failed_ids),
+        "reclaimed_job_ids": reclaimed_ids,
+        "failed_job_ids": failed_ids,
+    }
+
+
+def snapshot_queue_progress(
+    gcs: FilmsGCSStore,
+    queue_kind: str = "episodes",
+    *,
+    queue_scope: str = "all",
+    now_epoch: Optional[float] = None,
+) -> Dict[str, Any]:
+    """
+    Captures a lightweight `{GCS Single Source of Truth}` progress snapshot (`0` `get_json` reads
+    for modern records carrying `bj_done_clips` / `bj_act_clip`, with LRU-cached fallback only for
+    legacy records or enriching the single active leased job's `worker_id`).
+    Shared by both `platodoom/films_colab.py` and `platodoom/batch_orchestrator.py`.
+    """
+    qkind = normalize_queue_kind(queue_kind)
+    eff_now = float(now_epoch) if now_epoch is not None else time.time()
+    part = _list_and_partition_summaries(gcs, queue_scope=queue_scope, queue_kind=qkind)
+    sums = part[qkind]
+    demand = _aggregate_queue_demand_from_summaries(qkind, sums, now_epoch=eff_now)
+
+    completed_ids: Set[str] = set()
+    failed_ids: Set[str] = set()
+    cancelled_ids: Set[str] = set()
+    clips_done_by_job: Dict[str, int] = {}
+    active_candidates: List[Mapping[str, Any]] = []
+
+    for s in sums:
+        jid = str(s.get("batch_job_id") or "")
+        st = str(s.get("state") or "").upper()
+        if not jid:
+            continue
+        if st == "COMPLETED":
+            completed_ids.add(jid)
+        elif st == "FAILED":
+            failed_ids.add(jid)
+        elif st == "CANCELLED":
+            cancelled_ids.add(jid)
+        elif st in ACTIVE_LEASED_STATES:
+            exp = float(s.get("lease_expires_epoch") or 0.0)
+            if exp <= 0.0 or exp >= eff_now:
+                active_candidates.append(s)
+
+        done_cnt = s.get("completed_clips_count")
+        if done_cnt is None:
+            doc, _ = _get_job_json_cached(
+                gcs, str(s.get("object_path") or ""), expected_generation=str(s.get("generation") or "")
+            )
+            done_cnt = len((doc or {}).get("completed_clips") or [])
+        clip_total_est = max(1, int(s.get("clip_count") or 1))
+        if st == "COMPLETED":
+            done_cnt = max(int(done_cnt), clip_total_est)
+        clips_done_by_job[jid] = max(0, int(done_cnt))
+
+    active_job: Optional[Dict[str, Any]] = None
+    if active_candidates:
+        active_candidates.sort(
+            key=lambda x: (
+                str(x.get("queued_at") or x.get("created_at") or ""),
+                str(x.get("batch_job_id") or ""),
+            )
+        )
+        head = active_candidates[0]
+        head_doc, _ = _get_job_json_cached(
+            gcs, str(head.get("object_path") or ""), expected_generation=str(head.get("generation") or "")
+        )
+        worker_id_val = str(((head_doc or {}).get("lease") or {}).get("worker_id") or "")
+        clip_tot_val = max(
+            1,
+            int(
+                (head_doc or {}).get("clip_count")
+                or head.get("clip_count")
+                or 1
+            ),
+        )
+        act_clip_val = int(
+            (head_doc or {}).get("active_clip_index")
+            if isinstance(head_doc, dict) and head_doc.get("active_clip_index") is not None
+            else (head.get("active_clip_index") or 0)
+        )
+        active_job = {
+            "batch_job_id": str(head.get("batch_job_id") or ""),
+            "channel_id": str(head.get("channel_id") or ""),
+            "episode_id": str(head.get("target_id") or ""),
+            "title": str((head_doc or {}).get("title") or head.get("title") or ""),
+            "active_clip_index": max(0, act_clip_val),
+            "clip_count": clip_tot_val,
+            "completed_clips_count": clips_done_by_job.get(str(head.get("batch_job_id") or ""), 0),
+            "worker_id": worker_id_val,
+            "state": str(head.get("state") or ""),
+        }
+
+    return {
+        "queue_kind": qkind,
+        "captured_at": _monotonic_utc_iso(eff_now),
+        "completed_ids": completed_ids,
+        "failed_ids": failed_ids,
+        "cancelled_ids": cancelled_ids,
+        "clips_done_by_job": clips_done_by_job,
+        "eligible_gpu_count": int(demand["eligible_gpu_count"]),
+        "active_leased_count": int(demand["active_leased_count"]),
+        "active_job": active_job,
+    }
+
+
+def compute_progress_delta(
+    before_snap: Mapping[str, Any],
+    after_snap: Mapping[str, Any],
+    *,
+    receipt: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Deterministically computes concrete forward progress between pre-session and post-session
+    GCS snapshots combined with any emitted `PLATODOOM_BATCH_RECEIPT_JSON`.
+    Works even on receipt-less mid-episode VM disconnects (`EC-07`) via per-clip GCS checkpoints!
+    """
+    before_done = set(before_snap.get("completed_ids") or set())
+    after_done = set(after_snap.get("completed_ids") or set())
+    gcs_episodes_completed_delta = len(after_done - before_done)
+
+    before_clips = before_snap.get("clips_done_by_job") or {}
+    after_clips = after_snap.get("clips_done_by_job") or {}
+    gcs_clips_checkpointed_delta = 0
+    for jid, after_cnt in after_clips.items():
+        prev_cnt = int(before_clips.get(jid, 0) or 0)
+        cur_cnt = int(after_cnt or 0)
+        if cur_cnt > prev_cnt:
+            gcs_clips_checkpointed_delta += cur_cnt - prev_cnt
+
+    rec_map = receipt if isinstance(receipt, Mapping) else {}
+    try:
+        receipt_episodes_completed = max(0, int(rec_map.get("jobs_completed") or 0))
+    except (TypeError, ValueError):
+        receipt_episodes_completed = 0
+    try:
+        receipt_clips_rendered = max(0, int(rec_map.get("clips_rendered") or 0))
+    except (TypeError, ValueError):
+        receipt_clips_rendered = 0
+
+    episodes_completed_delta = max(gcs_episodes_completed_delta, receipt_episodes_completed)
+    clip_checkpoints_advanced_delta = max(gcs_clips_checkpointed_delta, receipt_clips_rendered)
+    made_progress = (episodes_completed_delta > 0) or (clip_checkpoints_advanced_delta > 0)
+
+    return {
+        "gcs_episodes_completed_delta": gcs_episodes_completed_delta,
+        "gcs_clips_checkpointed_delta": gcs_clips_checkpointed_delta,
+        "receipt_episodes_completed": receipt_episodes_completed,
+        "receipt_clips_rendered": receipt_clips_rendered,
+        "episodes_completed_delta": episodes_completed_delta,
+        "clip_checkpoints_advanced_delta": clip_checkpoints_advanced_delta,
+        "made_progress": bool(made_progress),
+    }
 
 
 def reclaim_or_fail_expired_leases(
@@ -2332,12 +3263,17 @@ def retry_batch_job(
     *,
     queue_kind: Optional[str] = None,
     reset_checkpoints: bool = False,
+    channel_store: Optional[Any] = None,
+    validate_assets: bool = True,
 ) -> Dict[str, Any]:
     """
     Operator Retry (`FAILED` or `CANCELLED` -> `QUEUED` or `PENDING_COMPILE`):
-    Resets `attempt_count = 0`, clears `error` & `cancel_requested`, and assigns a fresh
-    `queued_at = _monotonic_utc_iso()` (tail of FIFO) if compiled `manifest_object_path` exists,
-    or returns to `PENDING_COMPILE` if compilation failed prior to manifest generation.
+      - Rejects retry if another active job for the same `(channel_id, target_id)` already exists (`409`).
+      - For `episodes` with a manifest and `validate_assets=True`, re-validates every referenced
+        GCS visual/voice/music/dialogue asset via `ChannelGCSStore.validate_episode_assets_on_gcs`
+        BEFORE mutating queue state (failing fast with `MISSING_ASSET` / `DIALOGUE_AUDIO_MISSING`).
+      - Resets `attempt_count = 0`, clears `error` & `cancel_requested`, assigns a fresh
+        `queued_at = _monotonic_utc_iso()`, and returns updated global `queue_position`.
     """
     qkind, obj_path = resolve_batch_job_location(gcs, batch_job_id, queue_kind=queue_kind)
 
@@ -2351,6 +3287,30 @@ def retry_batch_job(
             status_code=409,
         )
 
+    # Duplicate-active guard: never re-insert if another active job for the same (channel_id, target_id) exists
+    dup_active = find_active_duplicate_job(
+        gcs,
+        qkind,
+        existing["channel_id"],
+        existing["target_id"],
+        exclude_batch_job_id=existing["batch_job_id"],
+    )
+    if dup_active is not None:
+        raise BatchQueueError(
+            "DUPLICATE_ACTIVE_JOB",
+            (
+                f"Cannot retry '{existing['batch_job_id']}': another active job "
+                f"('{dup_active['batch_job_id']}', {dup_active['state']}, #{dup_active.get('queue_position')}) "
+                f"already exists for {existing['channel_id']}/{existing['target_id']}."
+            ),
+            status_code=409,
+            details={
+                "existing_batch_job_id": dup_active["batch_job_id"],
+                "state": dup_active["state"],
+                "queue_position": dup_active.get("queue_position"),
+            },
+        )
+
     manifest_path = existing.get("manifest_object_path")
     has_valid_manifest = bool(manifest_path and gcs.head_object(manifest_path) is not None)
     if not has_valid_manifest and not (existing["source"] in ("website", "platodoomsocial") and existing.get("submission_payload")):
@@ -2359,6 +3319,24 @@ def retry_batch_job(
             f"Cannot retry job '{existing['batch_job_id']}': manifest '{manifest_path}' does not exist in GCS.",
             status_code=400,
         )
+
+    refreshed_ep_meta: Optional[Dict[str, Any]] = None
+    if qkind == "episodes" and has_valid_manifest and validate_assets:
+        ep_manifest, _ = gcs.get_json(str(manifest_path), default=None)
+        if not isinstance(ep_manifest, Mapping):
+            raise BatchQueueError(
+                "MISSING_JOB_MANIFEST",
+                f"Cannot retry job '{existing['batch_job_id']}': manifest '{manifest_path}' could not be read from GCS.",
+                status_code=400,
+            )
+        if channel_store is not None:
+            c_store = channel_store
+        else:
+            from platodoom.channels import ChannelGCSStore
+
+            c_store = ChannelGCSStore(gcs_store=gcs)
+        c_store.validate_episode_assets_on_gcs(ep_manifest)
+        refreshed_ep_meta = _compute_episode_manifest_metadata(ep_manifest)
 
     def _mutate_retry(curr: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         if curr is None:
@@ -2385,8 +3363,20 @@ def retry_batch_job(
             "lease_expires_at": None,
             "lease_expires_epoch": 0.0,
         }
+        if refreshed_ep_meta is not None:
+            norm["title"] = refreshed_ep_meta["title"]
+            norm["summary"] = refreshed_ep_meta["summary"]
+            norm["clip_count"] = refreshed_ep_meta["clip_count"]
+            norm["total_clips"] = refreshed_ep_meta["clip_count"]
+            norm["total_duration_sec"] = refreshed_ep_meta["total_duration_sec"]
+            norm["dialogue_lock_active"] = refreshed_ep_meta["dialogue_lock_active"]
+            norm["dialogue_locked_clip_count"] = refreshed_ep_meta["dialogue_locked_clip_count"]
+            norm["progress"]["clip_total"] = refreshed_ep_meta["clip_count"]
+            norm["progress"]["total_clips"] = refreshed_ep_meta["clip_count"]
         if reset_checkpoints:
             norm["completed_clips"] = []
+            norm["progress"]["clip_current"] = 0
+            norm["progress"]["active_clip_index"] = 0
 
         if has_valid_manifest:
             norm["state"] = "QUEUED"
@@ -2404,12 +3394,15 @@ def retry_batch_job(
 
     updated, gen = gcs.cas_update_json(obj_path, _mutate_retry, metadata_fn=build_job_custom_metadata)
     _cache_put_job_doc(str(getattr(gcs, "bucket", "") or ""), obj_path, gen, updated)
+    pos = compute_fifo_queue_position(gcs, qkind, updated["batch_job_id"])
     return {
         "ok": True,
         "batch_job_id": updated["batch_job_id"],
         "queue_kind": qkind,
         "object_path": obj_path,
         "generation": gen,
+        "queue_position": pos,
+        "fifo_position": pos,
         "job": updated,
     }
 
@@ -2506,16 +3499,33 @@ class BatchQueueStore:
         queue_kind: Optional[str] = None,
         include_completed: bool = True,
         limit: int = 200,
+        status_filter: Optional[str] = None,
+        channel_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         return list_batch_queue_jobs(
             self.gcs,
             queue_kind=queue_kind,
             include_completed=include_completed,
             limit=limit,
+            status_filter=status_filter,
+            channel_id=channel_id,
         )
 
-    def enqueue_episode_job(self, channel_id: str, manifest: Mapping[str, Any], *, source: str = "studio") -> Dict[str, Any]:
-        return enqueue_studio_episode_job(self._require_channel_store(), channel_id, manifest, source=source)
+    def enqueue_episode_job(
+        self,
+        channel_id: str,
+        manifest: Mapping[str, Any],
+        *,
+        source: str = "studio",
+        on_duplicate: str = "return",
+    ) -> Dict[str, Any]:
+        return enqueue_studio_episode_job(
+            self._require_channel_store(),
+            channel_id,
+            manifest,
+            source=source,
+            on_duplicate=on_duplicate,
+        )
 
     def enqueue_swap_job(self, channel_id: str, manifest: Mapping[str, Any], *, source: str = "studio") -> Dict[str, Any]:
         return enqueue_studio_swap_job(self._require_channel_store(), channel_id, manifest, source=source)
@@ -2590,8 +3600,62 @@ class BatchQueueStore:
     def cancel_batch_job(self, batch_job_id: str, *, queue_kind: Optional[str] = None) -> Dict[str, Any]:
         return cancel_batch_job(self.gcs, batch_job_id, queue_kind=queue_kind)
 
-    def retry_batch_job(self, batch_job_id: str, *, queue_kind: Optional[str] = None) -> Dict[str, Any]:
-        return retry_batch_job(self.gcs, batch_job_id, queue_kind=queue_kind)
+    def retry_batch_job(
+        self,
+        batch_job_id: str,
+        *,
+        queue_kind: Optional[str] = None,
+        reset_checkpoints: bool = False,
+        validate_assets: bool = True,
+    ) -> Dict[str, Any]:
+        return retry_batch_job(
+            self.gcs,
+            batch_job_id,
+            queue_kind=queue_kind,
+            reset_checkpoints=reset_checkpoints,
+            channel_store=self.channel_store,
+            validate_assets=validate_assets,
+        )
+
+    def release_for_soft_limit(
+        self,
+        job_path: str,
+        *,
+        lease_token: str,
+        completed_clips: Optional[Sequence[int]] = None,
+        clip_current: Optional[int] = None,
+        clip_total: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return release_job_for_session_soft_limit(
+            self.gcs,
+            job_path,
+            lease_token=lease_token,
+            completed_clips=completed_clips,
+            clip_current=clip_current,
+            clip_total=clip_total,
+        )
+
+    def reclaim_dead_worker(
+        self,
+        worker_id: str,
+        *,
+        queue_kind: Optional[str] = None,
+        queue_scope: str = "all",
+    ) -> Dict[str, Any]:
+        return reclaim_jobs_for_dead_worker(
+            self.gcs,
+            worker_id,
+            queue_kind=queue_kind,
+            queue_scope=queue_scope,
+        )
+
+    def snapshot_progress(
+        self,
+        queue_kind: str = "episodes",
+        *,
+        queue_scope: str = "all",
+    ) -> Dict[str, Any]:
+        return snapshot_queue_progress(self.gcs, queue_kind=queue_kind, queue_scope=queue_scope)
 
     def compact_archived_jobs(self, *, older_than_hours: float = DEFAULT_ARCHIVE_AFTER_HOURS, max_to_archive: int = 50) -> int:
         return archive_expired_terminal_jobs(self.gcs, older_than_hours=older_than_hours, max_to_archive=max_to_archive)
