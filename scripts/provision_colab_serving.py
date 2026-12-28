@@ -34,7 +34,7 @@ import warnings
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
 
 warnings.filterwarnings("ignore", category=FutureWarning)
 warnings.filterwarnings("ignore", message=".*quota project.*")
@@ -308,13 +308,13 @@ function collectShadowDialogs(rootNode, maxDepth = 10, depth = 0) {
 
 const allShadowTexts = collectShadowDialogs(document, 10);
 const dialogErrors = allShadowTexts.filter(t =>
-    /cannot connect to gpu|too many active sessions|manage sessions|experiencing issues provisioning runtimes|out of compute units|usage limit|runtime disconnected|runtime died/i.test(t)
+    /cannot connect to gpu|too many active sessions|too many sessions|terminate an existing session|manage sessions|experiencing issues provisioning runtimes|out of compute units|usage limit|runtime disconnected|runtime died/i.test(t)
 );
 const outageBanners = allShadowTexts.filter(t =>
     /experiencing issues provisioning runtimes|service unavailable|provisioning outage/i.test(t)
 );
 const sessionLimitDialogs = allShadowTexts.filter(t =>
-    /too many active sessions|manage sessions|terminate other sessions/i.test(t)
+    /too many active sessions|too many sessions|terminate an existing session|manage sessions|terminate other sessions/i.test(t)
 );
 
 return {
@@ -333,7 +333,6 @@ COLAB_KEEPALIVE_PING_JS = """
 const nb = window.colab && window.colab.global && window.colab.global.notebook;
 const k = nb && typeof nb.getKernel === "function" ? nb.getKernel() : null;
 const kernelState = k && typeof k.getState === "function" ? String(k.getState()) : "";
-document.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, clientX: 120, clientY: 120 }));
 return { kernelState, url: window.location.href };
 """
 
@@ -342,8 +341,22 @@ const nb = window.colab && window.colab.global && window.colab.global.notebook;
 if (!nb || typeof nb.getCells !== "function") return false;
 const codeCells = nb.getCells().filter(c => c.getType && c.getType() === "code");
 const cell5 = codeCells[4];
+const cell6 = codeCells[5];
+const k = typeof nb.getKernel === "function" ? nb.getKernel() : (nb.kernel || null);
+if (cell6) {
+    const el6 = typeof cell6.getElement === "function" ? cell6.getElement() : null;
+    const c6Running = (typeof cell6.isRunning === "function" && cell6.isRunning()) ||
+        (typeof cell6.isBusy === "function" && cell6.isBusy()) ||
+        Boolean(el6 && el6.classList && el6.classList.contains("running"));
+    if (c6Running && k && typeof k.interrupt === "function") {
+        try { k.interrupt(); } catch (e) {}
+    }
+}
 if (cell5 && typeof cell5.run === "function") {
     cell5.run();
+    if (cell6 && typeof cell6.run === "function") {
+        cell6.run();
+    }
     return true;
 }
 return false;
@@ -373,8 +386,225 @@ COLAB_STAGE_LABELS: List[str] = [
     "Cell 3/6: Staging verified single-format checkpoint (Drive / HuggingFace Hub)",
     "Cell 4/6: Booting Port-8000 Dual-Engine Supervisor (vLLM / llama.cpp)",
     "Cell 5/6: Opening public HTTPS tunnel & publishing redacted endpoint metadata",
-    "Cell 6/6: Running end-to-end inference verification & keep-alive readiness check",
+    "Cell 6/6: Verifying end-to-end readiness & running active serving supervision loop",
 ]
+
+COLAB_COLD_BOOT_ERROR_SESSION_LIMIT = "COLAB_SESSION_LIMIT"
+COLAB_COLD_BOOT_ERROR_VLLM_INCOMPATIBLE = "COLAB_VLLM_INCOMPATIBLE"
+COLAB_COLD_BOOT_ERROR_AUTH_EXPIRED = "COLAB_AUTH_EXPIRED"
+TERMINAL_COLD_BOOT_ERROR_CODES: FrozenSet[str] = frozenset({
+    COLAB_COLD_BOOT_ERROR_SESSION_LIMIT,
+    COLAB_COLD_BOOT_ERROR_VLLM_INCOMPATIBLE,
+    COLAB_COLD_BOOT_ERROR_AUTH_EXPIRED,
+})
+
+
+class ColabColdBootError(RuntimeError):
+    """Structured Colab cold-boot / provisioning exception with canonical error_code and terminal_cold_boot flag."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: str = "COLAB_PROVISIONING_ERROR",
+        terminal_cold_boot: bool = False,
+        reason: Optional[str] = None,
+        stage: Optional[str] = None,
+        category: str = "transient",
+        details: Optional[Mapping[str, Any]] = None,
+    ) -> None:
+        super().__init__(str(message))
+        self.error_code = str(error_code or "COLAB_PROVISIONING_ERROR").strip()
+        self.terminal_cold_boot = bool(terminal_cold_boot)
+        self.reason = str(reason if reason is not None else message)
+        self.stage = str(stage).strip() if stage else None
+        self.category = str(category or "transient").strip()
+        self.details: Dict[str, Any] = dict(details) if isinstance(details, Mapping) else {}
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "error_code": self.error_code,
+            "terminal_cold_boot": self.terminal_cold_boot,
+            "category": self.category,
+            "stage": self.stage,
+            "reason": self.reason,
+            **({"details": dict(self.details)} if self.details else {}),
+        }
+
+
+def classify_colab_cold_boot_error(
+    reason: str = "",
+    *,
+    dialog_errors: Optional[Sequence[str]] = None,
+    session_limit_dialogs: Optional[Sequence[str]] = None,
+    fatal_unassign: Optional[Mapping[str, Any]] = None,
+    current_url: Optional[str] = None,
+    explicit_error_code: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Classifies Colab cold-boot / provisioning faults into canonical error_code + terminal_cold_boot metadata."""
+    exp_raw = str(explicit_error_code or "").strip()
+    exp_up = exp_raw.upper()
+    if exp_up == "UNSUPPORTED_VLLM_AUTO_CONTEXT" or exp_up == COLAB_COLD_BOOT_ERROR_VLLM_INCOMPATIBLE:
+        return {
+            "error_code": COLAB_COLD_BOOT_ERROR_VLLM_INCOMPATIBLE,
+            "terminal_cold_boot": True,
+            "category": "engine_incompatible",
+            "matched_signal": f"explicit:{exp_raw}",
+        }
+    if exp_up == COLAB_COLD_BOOT_ERROR_SESSION_LIMIT:
+        return {
+            "error_code": COLAB_COLD_BOOT_ERROR_SESSION_LIMIT,
+            "terminal_cold_boot": True,
+            "category": "session_quota",
+            "matched_signal": f"explicit:{exp_raw}",
+        }
+    if exp_up == COLAB_COLD_BOOT_ERROR_AUTH_EXPIRED:
+        return {
+            "error_code": COLAB_COLD_BOOT_ERROR_AUTH_EXPIRED,
+            "terminal_cold_boot": True,
+            "category": "auth_expired",
+            "matched_signal": f"explicit:{exp_raw}",
+        }
+
+    parts: List[str] = []
+    if reason:
+        parts.append(str(reason))
+    if isinstance(fatal_unassign, Mapping):
+        for fk in ("error_code", "reason", "stage"):
+            fv = fatal_unassign.get(fk)
+            if fv:
+                parts.append(str(fv))
+    if dialog_errors:
+        parts.extend(str(x) for x in dialog_errors if x)
+    if session_limit_dialogs:
+        parts.extend(str(x) for x in session_limit_dialogs if x)
+    if current_url:
+        parts.append(str(current_url))
+    low_all = " | ".join(parts).lower()
+
+    fatal_err_code = (
+        str(fatal_unassign.get("error_code") or "").strip().lower()
+        if isinstance(fatal_unassign, Mapping)
+        else ""
+    )
+
+    # 1. Incompatible vLLM binary lacking native --max-model-len auto / -1
+    if (
+        fatal_err_code in ("unsupported_vllm_auto_context", "colab_vllm_incompatible")
+        or "unsupported_vllm_auto_context" in low_all
+        or "colab_vllm_incompatible" in low_all
+        or "does not support native automatic context-length sizing" in low_all
+        or (
+            ("max-model-len" in low_all or "max_model_len" in low_all)
+            and any(tok in low_all for tok in ("auto", "-1"))
+            and any(tok in low_all for tok in ("invalid", "unrecognized", "not support", "unsupported", "rejected", "incompatible", "error"))
+        )
+    ):
+        return {
+            "error_code": COLAB_COLD_BOOT_ERROR_VLLM_INCOMPATIBLE,
+            "terminal_cold_boot": True,
+            "category": "engine_incompatible",
+            "matched_signal": "unsupported_vllm_auto_context",
+        }
+
+    # 2. Account-level Colab session / compute-unit quota exhaustion
+    if session_limit_dialogs and any(str(x).strip() for x in session_limit_dialogs):
+        return {
+            "error_code": COLAB_COLD_BOOT_ERROR_SESSION_LIMIT,
+            "terminal_cold_boot": True,
+            "category": "session_quota",
+            "matched_signal": "session_limit_dialogs",
+        }
+    session_limit_tokens = (
+        "too many sessions",
+        "too many active sessions",
+        "terminate an existing session",
+        "terminate other sessions",
+        "manage sessions",
+        "out of compute units",
+        "usage limit",
+        "colab_session_limit",
+    )
+    for tok in session_limit_tokens:
+        if tok in low_all:
+            return {
+                "error_code": COLAB_COLD_BOOT_ERROR_SESSION_LIMIT,
+                "terminal_cold_boot": True,
+                "category": "session_quota",
+                "matched_signal": tok,
+            }
+
+    # 3. Expired / missing interactive Google Colab authentication
+    auth_expired_tokens = (
+        "accounts.google.com",
+        "requires google sign-in",
+        "google colab authentication is not configured",
+        "invalid_grant",
+        "browser upload did not load notebook cells",
+        "colab_auth_expired",
+    )
+    for tok in auth_expired_tokens:
+        if tok in low_all:
+            return {
+                "error_code": COLAB_COLD_BOOT_ERROR_AUTH_EXPIRED,
+                "terminal_cold_boot": True,
+                "category": "auth_expired",
+                "matched_signal": tok,
+            }
+
+    # 4. Non-terminal structured categories
+    if exp_up:
+        cat_map = {
+            "COLAB_AUTH_MISMATCH": "auth_mismatch",
+            "COLAB_RUNTIME_OUTAGE": "runtime_outage",
+            "COLAB_CELL_ERROR": "cell_error",
+        }
+        return {
+            "error_code": exp_up,
+            "terminal_cold_boot": False,
+            "category": cat_map.get(exp_up, "transient"),
+            "matched_signal": f"explicit:{exp_raw}",
+        }
+
+    if "authentication mismatch" in low_all or "http 401 unauthorized" in low_all:
+        return {
+            "error_code": "COLAB_AUTH_MISMATCH",
+            "terminal_cold_boot": False,
+            "category": "auth_mismatch",
+            "matched_signal": "auth_mismatch",
+        }
+
+    outage_tokens = (
+        "cannot connect to gpu",
+        "experiencing issues provisioning runtimes",
+        "service unavailable",
+        "provisioning outage",
+        "runtime disconnected",
+        "runtime died",
+    )
+    for tok in outage_tokens:
+        if tok in low_all:
+            return {
+                "error_code": "COLAB_RUNTIME_OUTAGE",
+                "terminal_cold_boot": False,
+                "category": "runtime_outage",
+                "matched_signal": tok,
+            }
+
+    if fatal_unassign is not None or "cell execution error" in low_all or "fatal rejection in " in low_all:
+        return {
+            "error_code": "COLAB_CELL_ERROR",
+            "terminal_cold_boot": False,
+            "category": "cell_error",
+            "matched_signal": "cell_error",
+        }
+
+    return {
+        "error_code": "COLAB_PROVISIONING_ERROR",
+        "terminal_cold_boot": False,
+        "category": "transient",
+        "matched_signal": "default",
+    }
 
 DEFAULT_GCS_PROJECT_ID = ""
 DEFAULT_GCS_BUCKET_NAME = ""
@@ -602,7 +832,7 @@ def get_colab_stage_labels(
         cell3_label,
         cell4_label,
         "Cell 5/6: Opening public HTTPS tunnel & publishing redacted per-directory endpoint metadata",
-        f"Cell 6/6: Running end-to-end {raw_model} inference verification & keep-alive readiness check",
+        f"Cell 6/6: Verifying {raw_model} readiness & running active serving supervision loop",
     ]
     mapping = {
         "stage_0": ordered[0],
@@ -803,6 +1033,15 @@ def _extract_live_probe_model_metadata(
         out["input_modalities"] = [str(m) for m in in_mods if str(m).strip()]
         if "vision" not in out:
             out["vision"] = "image" in [m.lower() for m in out["input_modalities"]]
+    else:
+        h_map = probe.get("health") if isinstance(probe.get("health"), Mapping) else {}
+        h_mods = h_map.get("input_modalities") if isinstance(h_map, Mapping) else None
+        if isinstance(h_mods, list) and h_mods:
+            out["input_modalities"] = [str(m) for m in h_mods if str(m).strip()]
+            if "vision" not in out:
+                out["vision"] = "image" in [m.lower() for m in out["input_modalities"]]
+        elif "vision" in out:
+            out["input_modalities"] = ["text", "image"] if out["vision"] else ["text"]
 
     return out
 
@@ -827,6 +1066,8 @@ def register_colab_qwen_endpoint(
         "session_type": "interactive" if (session_slug and str(session_slug).strip().startswith("platodoom-chat-")) else "pipeline",
         "project_root": str(project_root),
         "offline_reason": None,
+        "error_code": None,
+        "terminal_cold_boot": False,
         "checked_at": now_iso,
         "updated_at": now_iso,
         "updated_at_epoch": now_epoch,
@@ -1918,6 +2159,8 @@ def update_registry_status(
             data["heartbeat_epoch"] = now_epoch
             if status != "Offline":
                 data["offline_reason"] = None
+                data["error_code"] = None
+                data["terminal_cold_boot"] = False
             if extra:
                 data.update(extra)
             atomic_write_json(reg_path, data)
@@ -1934,9 +2177,26 @@ def mark_endpoint_offline(
     include_global: bool = False,
     colab_notebook_url: Optional[str] = None,
     session_slug: Optional[str] = None,
+    error_code: Optional[str] = None,
+    terminal_cold_boot: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Marks a stale or failed tunnel URL as Offline in the per-directory or interactive-session endpoint registry."""
-    extra: Dict[str, Any] = {"offline_reason": reason, "daemon_pid": None}
+    cls_info = classify_colab_cold_boot_error(
+        reason=str(reason or ""),
+        explicit_error_code=error_code,
+    )
+    eff_error_code = str(error_code).strip() if (error_code and str(error_code).strip()) else str(cls_info["error_code"])
+    eff_terminal = (
+        bool(terminal_cold_boot)
+        if terminal_cold_boot is not None
+        else bool(cls_info["terminal_cold_boot"])
+    )
+    extra: Dict[str, Any] = {
+        "offline_reason": reason,
+        "error_code": eff_error_code,
+        "terminal_cold_boot": eff_terminal,
+        "daemon_pid": None,
+    }
     if colab_notebook_url:
         extra["colab_notebook_url"] = colab_notebook_url
     return update_registry_status(
@@ -2625,11 +2885,15 @@ def _build_cell1_setup_code(
             f"_PLATODOOM_CATALOG_JSON_STR = {payload_json_literal}\n",
             "PLATODOOM_CATALOG_PAYLOAD = json.loads(_PLATODOOM_CATALOG_JSON_STR)\n",
             "Path('/tmp/platodoom_catalog.json').write_text(_PLATODOOM_CATALOG_JSON_STR, encoding='utf-8')\n",
-            "def _colab_fail_and_unassign(stage: str, reason: str) -> None:\n",
+            "def _colab_fail_and_unassign(stage: str, reason: str, error_code: str = '') -> None:\n",
             "    unassign_invoked = False\n",
+            "    _ec = str(error_code or '').strip()\n",
             "    try:\n",
             "        from google.colab import runtime as _colab_rt\n",
-            "        print('PLATODOOM_COLAB_FATAL_UNASSIGN_JSON:' + json.dumps({'stage': str(stage), 'reason': str(reason), 'unassign_invoked': True}), flush=True)\n",
+            "        _fp = {'stage': str(stage), 'reason': str(reason), 'unassign_invoked': True}\n",
+            "        if _ec:\n",
+            "            _fp['error_code'] = _ec\n",
+            "        print('PLATODOOM_COLAB_FATAL_UNASSIGN_JSON:' + json.dumps(_fp), flush=True)\n",
             "        sys.stdout.flush()\n",
             "        sys.stderr.flush()\n",
             "        time.sleep(0.5)\n",
@@ -2637,7 +2901,10 @@ def _build_cell1_setup_code(
             "        unassign_invoked = True\n",
             "    except Exception:\n",
             "        if not unassign_invoked:\n",
-            "            print('PLATODOOM_COLAB_FATAL_UNASSIGN_JSON:' + json.dumps({'stage': str(stage), 'reason': str(reason), 'unassign_invoked': False}), flush=True)\n",
+            "            _fp = {'stage': str(stage), 'reason': str(reason), 'unassign_invoked': False}\n",
+            "            if _ec:\n",
+            "                _fp['error_code'] = _ec\n",
+            "            print('PLATODOOM_COLAB_FATAL_UNASSIGN_JSON:' + json.dumps(_fp), flush=True)\n",
             "            sys.stdout.flush()\n",
             "    raise RuntimeError(f'[{stage}] {reason}')\n",
             "def _pip_install(*pip_args):\n",
@@ -2789,6 +3056,7 @@ _force_cloudflared = (
     or os.environ.get("PLATODOOM_TUNNEL_PROVIDER", "").strip().lower() == "cloudflared"
 )
 public_url = ""
+_tunnel_provider = ""
 ngrok_err = None
 
 if not _force_cloudflared:
@@ -2807,6 +3075,7 @@ if not _force_cloudflared:
             ngrok.set_auth_token(ngrok_token)
         tunnel = ngrok.connect(8000)
         public_url = tunnel.public_url.rstrip("/")
+        _tunnel_provider = "ngrok"
     except Exception as _ng_err:
         ngrok_err = _ng_err
         print(f"ngrok tunnel failed ({_ng_err}); falling back to Cloudflare Quick Tunnel (cloudflared)...")
@@ -2853,6 +3122,7 @@ if not public_url:
                 m = re.search(r"(https://[a-zA-Z0-9-]+\\.trycloudflare\\.com)", _cf_txt)
                 if m:
                     public_url = m.group(1)
+                    _tunnel_provider = "cloudflared"
                     break
             except Exception:
                 pass
@@ -2862,6 +3132,29 @@ if not public_url:
 
 if not public_url:
     _c5_fail("Failed to establish public HTTPS tunnel to port 8000.")
+
+_c5_engine_obj = globals().get("_engine")
+if _c5_engine_obj is not None and callable(getattr(_c5_engine_obj, "set_tunnel_state", None)):
+    _c5_probe_fn = None
+    if _tunnel_provider == "cloudflared" and globals().get("cf_proc") is not None:
+        _cf_ref = globals()["cf_proc"]
+        _c5_probe_fn = lambda _p=_cf_ref: (_p.poll() is None)
+    elif _tunnel_provider == "ngrok":
+        def _c5_ngrok_probe(_u=public_url):
+            try:
+                from pyngrok import ngrok as _ng_chk
+                return any(str(getattr(t, "public_url", "") or "").rstrip("/") == _u for t in (_ng_chk.get_tunnels() or []))
+            except Exception:
+                return False
+        _c5_probe_fn = _c5_ngrok_probe
+    try:
+        _c5_engine_obj.set_tunnel_state(
+            public_url=public_url,
+            provider=_tunnel_provider or "tunnel",
+            probe_fn=_c5_probe_fn,
+        )
+    except Exception:
+        pass
 
 DIR_SLUG = os.environ.get("SANDCASTLE_DIR_SLUG", "").strip()
 _c5_bearer_token = (
@@ -2953,6 +3246,12 @@ endpoint_meta = {
     "host_ram_available_gib": _c5_ram_avail,
     "precision_tier": _c5_prec,
     "vision": bool(_live_health.get("vision", _live_model_rec.get("vision", False))),
+    "input_modalities": (
+        list(_live_health.get("input_modalities"))
+        if isinstance(_live_health.get("input_modalities"), list) and _live_health.get("input_modalities")
+        else (["text", "image"] if bool(_live_health.get("vision", _live_model_rec.get("vision", False))) else ["text"])
+    ),
+    "tunnel_provider": _tunnel_provider or None,
     "status": "Online",
     "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     "project_id": _c5_project_id,
@@ -3003,18 +3302,35 @@ def _build_cell6_verification_code(
     env_bootstrap: str,
     c6_warmup_marker: str = "# FS-015 dual-engine readiness verification\n",
 ) -> str:
-    """Builds Cell 6 readiness verification (`/health` + `/v1/models` + `/v1/chat/completions`, zero chat kill timers, tunnel gateway loopback fallback & active unassign)."""
-    body = """# Cell 6: End-to-End Verification (/health + /v1/models + /v1/chat/completions, Zero Chat Kill Timers & Tunnel DNS/Gateway Fallback)
+    """Builds Cell 6 readiness verification + immediate `PLATODOOM_COLAB_READY_JSON` flush + active foreground serving-supervision loop."""
+    body = """# Cell 6: End-to-End Verification, Immediate Readiness Sentinel & Foreground Serving-Supervision Loop
 import concurrent.futures
+import inspect
+import json
 import os
 import socket
+import sys
 import time
 import requests
 
-def _c6_fail(reason: str) -> None:
+def _c6_fail(reason: str, error_code: str = "") -> None:
     fn = globals().get("_colab_fail_and_unassign")
     if callable(fn):
-        fn("cell6", reason)
+        _accepts_ec = False
+        if error_code:
+            try:
+                _params = inspect.signature(fn).parameters
+                _accepts_ec = (
+                    "error_code" in _params
+                    or len(_params) >= 3
+                    or any(p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD) for p in _params.values())
+                )
+            except Exception:
+                _accepts_ec = False
+        if _accepts_ec:
+            fn("cell6", reason, error_code=error_code)
+        else:
+            fn("cell6", reason)
     raise RuntimeError(f"[cell6] {reason}")
 
 loopback_base = str(os.environ.get("PLATODOOM_CELL6_LOOPBACK_URL") or "http://127.0.0.1:8000/v1").rstrip("/")
@@ -3137,6 +3453,7 @@ def _probe_base_once(target_base: str) -> dict:
     health_data = r_health.json() or {}
     active_engine = str(health_data.get("engine") or globals().get("ACTIVE_ENGINE") or "vllm")
     active_placement = str(health_data.get("memory_placement") or globals().get("MEMORY_PLACEMENT") or "gpu_resident")
+    active_gpu_tier = str(health_data.get("gpu_tier") or globals().get("detected_tier") or os.environ.get("PLATODOOM_GPU") or "T4")
 
     r_mod = requests.get(f"{target_base}/models", headers=headers, timeout=10)
     if r_mod.status_code == 401:
@@ -3198,10 +3515,13 @@ def _probe_base_once(target_base: str) -> dict:
         "ok": True,
         "base": target_base,
         "engine": active_engine,
+        "gpu_tier": active_gpu_tier,
         "memory_placement": active_placement,
         "active_context_length": health_data.get("active_context_length"),
         "models": served_ids,
         "vision": vision_by_id,
+        "active_vision": active_vision,
+        "input_modalities": ["text", "image"] if active_vision else ["text"],
         "sample": str(content)[:80],
         **({"vision_sample": vision_sample} if vision_sample is not None else {}),
     }
@@ -3229,12 +3549,353 @@ try:
             print(f"Tunnel hostname DNS still propagating ({last_dns_exc}); verifying loopback {loopback_base}...")
             verified_info = _probe_base_once(loopback_base)
         dt = time.perf_counter() - t0
-        print(f"Headless readiness verified in {dt:.2f}s: {verified_info}")
+        print(f"Headless readiness verified in {dt:.2f}s: {verified_info}", flush=True)
     else:
         verified_info = _probe_base_once(base)
-        print(f"Interactive readiness verified: {verified_info}")
+        print(f"Interactive readiness verified: {verified_info}", flush=True)
 except Exception as _c6_err:
     _c6_fail(str(_c6_err))
+
+# Phase 1.5: Immediately flush machine-readable readiness sentinel BEFORE entering active supervision loop
+_c6_single_shot = str(os.environ.get("PLATODOOM_CELL6_SINGLE_SHOT") or "").strip().lower() in ("1", "true", "yes", "on")
+_c6_keepalive_env = str(os.environ.get("PLATODOOM_CELL6_KEEPALIVE_LOOP") or "").strip().lower()
+_c6_in_colab = bool("google.colab" in sys.modules or os.environ.get("COLAB_GPU") or os.environ.get("COLAB_TPU_ADDR"))
+_c6_in_kernel_srv = bool(globals().get("_engine") is not None or globals().get("http_srv") is not None)
+if _c6_single_shot or _c6_keepalive_env in ("0", "false", "no", "off"):
+    _should_run_monitor_loop = False
+elif _c6_keepalive_env in ("1", "true", "yes", "on"):
+    _should_run_monitor_loop = True
+else:
+    _should_run_monitor_loop = bool(_c6_in_colab or _c6_in_kernel_srv)
+
+_c6_pub_origin = str(globals().get("public_url") or (base[:-3] if base.endswith("/v1") else base)).rstrip("/")
+_c6_ep_url = f"{_c6_pub_origin}/v1" if not _c6_pub_origin.endswith("/v1") else _c6_pub_origin
+_c6_vis_map = verified_info.get("vision") if isinstance(verified_info.get("vision"), dict) else {}
+_c6_primary_vision = bool(verified_info.get("active_vision", _c6_vis_map.get(expected_model, any(_c6_vis_map.values()))))
+_c6_modalities = list(verified_info.get("input_modalities") or (["text", "image"] if _c6_primary_vision else ["text"]))
+_c6_now_epoch = time.time()
+_c6_ready_payload = {
+    "ok": True,
+    "endpoint_url": _c6_ep_url,
+    "public_url": _c6_pub_origin,
+    "verified_base": str(verified_info.get("base") or base),
+    "model": expected_model,
+    "models": list(verified_info.get("models") or ([expected_model] if expected_model else [])),
+    "engine": str(verified_info.get("engine") or globals().get("ACTIVE_ENGINE") or "vllm"),
+    "gpu_tier": str(verified_info.get("gpu_tier") or globals().get("detected_tier") or os.environ.get("PLATODOOM_GPU") or "T4"),
+    "active_context_length": verified_info.get("active_context_length"),
+    "memory_placement": str(verified_info.get("memory_placement") or globals().get("MEMORY_PLACEMENT") or "gpu_resident"),
+    "vision": _c6_primary_vision,
+    "input_modalities": _c6_modalities,
+    "verified_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(_c6_now_epoch)),
+    "verified_epoch": round(_c6_now_epoch, 3),
+    "monitor_loop_starting": bool(_should_run_monitor_loop),
+}
+print(
+    "PLATODOOM_COLAB_READY_JSON:" + json.dumps(_c6_ready_payload, separators=(",", ":")),
+    flush=True,
+)
+sys.stdout.flush()
+
+# Phase 2: Sanctioned Foreground Serving-Supervision Loop (keeps Colab kernel legitimately active; O(1) DOM output)
+cell6_monitor_state = {
+    "started_at": time.time(),
+    "ticks": 0,
+    "emitted_lines": 0,
+    "display_handle_updates": 0,
+    "recent_lines": [],
+    "exit_reason": None,
+    "last_health": None,
+    "last_diagnostic": None,
+    "unassign_invoked": False,
+}
+
+if _should_run_monitor_loop:
+    _mon_interval_sec = max(0.05, float(os.environ.get("PLATODOOM_CELL6_MONITOR_INTERVAL_SEC") or "25.0"))
+    _hb_log_interval_sec = max(0.05, float(os.environ.get("PLATODOOM_CELL6_HEARTBEAT_LOG_INTERVAL_SEC") or "90.0"))
+    _max_idle_sec = max(0.0, float(os.environ.get("PLATODOOM_CELL6_MAX_IDLE_SEC") or "0.0"))
+    _fail_threshold = max(1, int(os.environ.get("PLATODOOM_CELL6_FAILURE_THRESHOLD") or "3"))
+    _max_output_lines = max(1, int(os.environ.get("PLATODOOM_CELL6_MAX_OUTPUT_LINES") or "24"))
+
+    _disp_ctx = {
+        "handle": None,
+        "init_attempted": False,
+        "last_emit_ts": 0.0,
+        "last_state_sig": None,
+    }
+    _consecutive_failures = 0
+
+    def _c6_emit_status(line: str, *, force: bool = False, state_sig=None) -> None:
+        now_s = time.time()
+        changed = state_sig is not None and state_sig != _disp_ctx["last_state_sig"]
+        if not force and not changed and _disp_ctx["last_emit_ts"] > 0.0 and (now_s - _disp_ctx["last_emit_ts"]) < _hb_log_interval_sec:
+            return
+        _disp_ctx["last_emit_ts"] = now_s
+        if state_sig is not None:
+            _disp_ctx["last_state_sig"] = state_sig
+        rec_lines = cell6_monitor_state["recent_lines"]
+        rec_lines.append(line)
+        if len(rec_lines) > _max_output_lines:
+            del rec_lines[:-_max_output_lines]
+
+        if not _disp_ctx["init_attempted"]:
+            _disp_ctx["init_attempted"] = True
+            try:
+                import IPython.display as _ipy_disp_mod
+                _disp_fn = getattr(_ipy_disp_mod, "display", None)
+                _pretty_cls = getattr(_ipy_disp_mod, "Pretty", None)
+                if callable(_disp_fn):
+                    _payload_obj = _pretty_cls(line) if callable(_pretty_cls) else line
+                    _cand_h = _disp_fn(_payload_obj, display_id=True)
+                    if _cand_h is not None and callable(getattr(_cand_h, "update", None)):
+                        _disp_ctx["handle"] = (_cand_h, _pretty_cls)
+                        cell6_monitor_state["emitted_lines"] += 1
+                        return
+            except Exception:
+                _disp_ctx["handle"] = None
+
+        if _disp_ctx["handle"] is not None:
+            _h_obj, _p_cls = _disp_ctx["handle"]
+            try:
+                _h_obj.update(_p_cls(line) if callable(_p_cls) else line)
+                cell6_monitor_state["display_handle_updates"] += 1
+                return
+            except Exception:
+                _disp_ctx["handle"] = None
+
+        if cell6_monitor_state["emitted_lines"] < _max_output_lines:
+            print(line, flush=True)
+            cell6_monitor_state["emitted_lines"] += 1
+
+    def _c6_trigger_unassign(_u_reason: str, *, _emit_fatal: bool) -> bool:
+        _inv = globals().get("_invoke_colab_runtime_unassign")
+        if callable(_inv):
+            try:
+                _inv(reason=_u_reason, stage="cell6_monitor", emit_fatal=_emit_fatal)
+            except Exception:
+                pass
+            return True
+        if _emit_fatal:
+            _f_fn = globals().get("_colab_fail_and_unassign")
+            if callable(_f_fn):
+                try:
+                    _f_fn("cell6_monitor", _u_reason)
+                except RuntimeError:
+                    pass
+                return True
+        try:
+            from google.colab import runtime as _c6_rt
+            if hasattr(_c6_rt, "unassign"):
+                print(
+                    "PLATODOOM_COLAB_SHUTDOWN_JSON:" + json.dumps({"ok": True, "reason": _u_reason, "unassign_invoked": True}, separators=(",", ":")),
+                    flush=True,
+                )
+                sys.stdout.flush()
+                _c6_rt.unassign()
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _c6_collect_backend_diag(_health_dict: dict, _fallback_exc: str = "") -> str:
+        _ex = str((_health_dict or {}).get("last_error_excerpt") or "").strip()
+        if _ex:
+            return _ex[:1200]
+        _c_slots = (_health_dict or {}).get("crashed_slots") or []
+        if isinstance(_c_slots, list) and _c_slots:
+            _last_c = _c_slots[-1]
+            if isinstance(_last_c, dict) and _last_c.get("diagnostic_excerpt"):
+                return str(_last_c["diagnostic_excerpt"])[:1200]
+        _eng_ref = globals().get("_engine")
+        if _eng_ref is not None:
+            _ex2 = str(getattr(_eng_ref, "_last_error_excerpt", None) or getattr(_eng_ref, "last_switch_error", None) or "").strip()
+            if _ex2:
+                return _ex2[:1200]
+            _lmods = getattr(_eng_ref, "loaded_models", None) or {}
+            for _sl in _lmods.values():
+                _vs = getattr(_sl, "vllm_slot", None)
+                _lp = getattr(_vs, "log_path", None) if _vs is not None else None
+                if _lp and os.path.isfile(str(_lp)):
+                    try:
+                        with open(str(_lp), "r", encoding="utf-8", errors="replace") as _lf:
+                            _lf.seek(0, os.SEEK_END)
+                            _sz = _lf.tell()
+                            _lf.seek(max(0, _sz - 4096), os.SEEK_SET)
+                            _tail = _lf.read().strip()
+                            if _tail:
+                                return _tail[-1200:]
+                    except Exception:
+                        pass
+        return _fallback_exc[:1200] or "local Port-8000 supervisor unreachable"
+
+    def _c6_wait_interruptible(_dur: float) -> bool:
+        _deadline = time.monotonic() + float(_dur)
+        while True:
+            _eng_ref = globals().get("_engine")
+            if _eng_ref is not None:
+                if bool(getattr(_eng_ref, "_shutdown_requested", False)):
+                    return True
+                _ev = getattr(_eng_ref, "_shutdown_event", None)
+                if _ev is not None and callable(getattr(_ev, "is_set", None)) and _ev.is_set():
+                    return True
+            _rem = _deadline - time.monotonic()
+            if _rem <= 0.0:
+                return False
+            _step = min(0.5, _rem)
+            if _eng_ref is not None:
+                _ev = getattr(_eng_ref, "_shutdown_event", None)
+                if _ev is not None and callable(getattr(_ev, "wait", None)):
+                    if _ev.wait(timeout=_step):
+                        return True
+                    continue
+            time.sleep(_step)
+
+    try:
+        while True:
+            _eng_ref = globals().get("_engine")
+            if _eng_ref is not None and (
+                bool(getattr(_eng_ref, "_shutdown_requested", False))
+                or (
+                    getattr(_eng_ref, "_shutdown_event", None) is not None
+                    and callable(getattr(_eng_ref._shutdown_event, "is_set", None))
+                    and _eng_ref._shutdown_event.is_set()
+                )
+            ):
+                _sd_reason = str(getattr(_eng_ref, "_shutdown_reason", None) or "owner_shutdown")
+                cell6_monitor_state["exit_reason"] = "remote_shutdown"
+                print(f"[Cell 6 Monitor] Remote shutdown requested ({_sd_reason}); exiting cleanly.", flush=True)
+                break
+
+            cell6_monitor_state["ticks"] += 1
+            _h_code = 0
+            _h_data = {}
+            _h_err = ""
+            try:
+                _r_mon = requests.get(f"{loopback_origin}/health", headers=headers, timeout=5.0)
+                _h_code = int(_r_mon.status_code)
+                try:
+                    _parsed_h = _r_mon.json()
+                    if isinstance(_parsed_h, dict):
+                        _h_data = _parsed_h
+                except Exception:
+                    _h_data = {}
+            except requests.exceptions.RequestException as _req_exc:
+                _h_err = str(_req_exc)
+
+            cell6_monitor_state["last_health"] = dict(_h_data) if _h_data else None
+            _h_status = str(_h_data.get("status") or "").strip().lower()
+
+            # Check remote shutdown signaled via /health or in-kernel engine
+            if (
+                bool(_h_data.get("shutdown_requested"))
+                or _h_status == "shutting_down"
+                or (_eng_ref is not None and bool(getattr(_eng_ref, "_shutdown_requested", False)))
+            ):
+                _sd_reason = str(
+                    _h_data.get("shutdown_reason")
+                    or (getattr(_eng_ref, "_shutdown_reason", None) if _eng_ref is not None else None)
+                    or "owner_shutdown"
+                )
+                cell6_monitor_state["exit_reason"] = "remote_shutdown"
+                print(f"[Cell 6 Monitor] Remote shutdown requested ({_sd_reason}); exiting cleanly.", flush=True)
+                break
+
+            # Permanent backend crash reported directly by supervisor -> exit immediately
+            if _h_status == "crashed":
+                _diag_tail = _c6_collect_backend_diag(_h_data, _h_err)
+                cell6_monitor_state["exit_reason"] = "backend_dead"
+                cell6_monitor_state["last_diagnostic"] = _diag_tail
+                print(f"[Cell 6 Monitor] Backing engine crashed permanently: {_diag_tail}", flush=True)
+                if HEADLESS_SERVING or str(os.environ.get("PLATODOOM_CELL6_UNASSIGN_ON_BACKEND_DEATH") or "").strip().lower() in ("1", "true", "yes", "on"):
+                    cell6_monitor_state["unassign_invoked"] = _c6_trigger_unassign(
+                        f"cell6_backend_dead: {_diag_tail}",
+                        _emit_fatal=True,
+                    )
+                break
+
+            if _h_code == 200 or _h_status == "switching":
+                _consecutive_failures = 0
+                _tot_inf = int(
+                    _h_data.get("total_inference_requests")
+                    if _h_data.get("total_inference_requests") is not None
+                    else (_h_data.get("total_requests_served") or 0)
+                )
+                _inflight_now = int(_h_data.get("inflight_requests") or _h_data.get("active_request_count") or 0)
+                _leases_now = int(_h_data.get("active_lease_count") or 0)
+                _raw_idle_inf = _h_data.get("idle_inference_seconds")
+                if isinstance(_raw_idle_inf, (int, float)):
+                    _idle_inf_now = max(0.0, float(_raw_idle_inf))
+                else:
+                    _last_inf_ts = _h_data.get("last_inference_activity_at")
+                    _ref_ts = (
+                        float(_last_inf_ts)
+                        if isinstance(_last_inf_ts, (int, float))
+                        else float(_h_data.get("server_started_at") or cell6_monitor_state["started_at"])
+                    )
+                    _idle_inf_now = 0.0 if _inflight_now > 0 else max(0.0, time.time() - _ref_ts)
+
+                _tun_alive = _h_data.get("tunnel_alive")
+                if _tun_alive is None and globals().get("cf_proc") is not None:
+                    try:
+                        _tun_alive = globals()["cf_proc"].poll() is None
+                    except Exception:
+                        _tun_alive = None
+                _tun_txt = "up" if _tun_alive is True else ("down" if _tun_alive is False else "ok")
+                _backend_up = bool(_h_data.get("backend_alive", _h_code == 200))
+                _line = (
+                    f"[Cell 6 Monitor] status={_h_status or 'ok'} "
+                    f"backend={'up' if _backend_up else 'switching'} "
+                    f"tunnel={_tun_txt} reqs={_tot_inf} inflight={_inflight_now} "
+                    f"idle={_idle_inf_now:.0f}s"
+                )
+                _c6_emit_status(_line, force=(cell6_monitor_state["ticks"] == 1), state_sig=(_h_status or "ok", _backend_up, _tun_txt))
+
+                # Optional operator-configured max idle-traffic ceiling (disabled by default: 0.0)
+                if _max_idle_sec > 0.0 and _inflight_now == 0 and _leases_now == 0 and _idle_inf_now >= _max_idle_sec:
+                    cell6_monitor_state["exit_reason"] = "idle_ceiling_exceeded"
+                    _idle_msg = (
+                        f"idle_ceiling_exceeded ({_idle_inf_now:.1f}s >= {_max_idle_sec:.1f}s "
+                        f"with 0 active requests and 0 active leases)"
+                    )
+                    print(f"[Cell 6 Monitor] {_idle_msg}; shutting down and releasing runtime cleanly.", flush=True)
+                    if _eng_ref is not None and callable(getattr(_eng_ref, "close", None)):
+                        try:
+                            _eng_ref.close()
+                        except Exception:
+                            pass
+                    cell6_monitor_state["unassign_invoked"] = _c6_trigger_unassign(_idle_msg, _emit_fatal=False)
+                    break
+            else:
+                _consecutive_failures += 1
+                _diag_tail = _c6_collect_backend_diag(_h_data, _h_err or f"HTTP {_h_code}")
+                _c6_emit_status(
+                    f"[Cell 6 Monitor] health_warn failures={_consecutive_failures}/{_fail_threshold} detail={_diag_tail[:160]}",
+                    force=True,
+                    state_sig=("warn", _consecutive_failures),
+                )
+                if _consecutive_failures >= _fail_threshold:
+                    cell6_monitor_state["exit_reason"] = "backend_dead"
+                    cell6_monitor_state["last_diagnostic"] = _diag_tail
+                    print(
+                        f"[Cell 6 Monitor] Local supervisor failed {_consecutive_failures} consecutive /health probes: {_diag_tail}",
+                        flush=True,
+                    )
+                    if HEADLESS_SERVING or str(os.environ.get("PLATODOOM_CELL6_UNASSIGN_ON_BACKEND_DEATH") or "").strip().lower() in ("1", "true", "yes", "on"):
+                        cell6_monitor_state["unassign_invoked"] = _c6_trigger_unassign(
+                            f"cell6_backend_dead: {_diag_tail}",
+                            _emit_fatal=True,
+                        )
+                    break
+
+            if _c6_wait_interruptible(_mon_interval_sec):
+                _eng_after = globals().get("_engine")
+                _sd_reason = str(getattr(_eng_after, "_shutdown_reason", None) or "owner_shutdown")
+                cell6_monitor_state["exit_reason"] = "remote_shutdown"
+                print(f"[Cell 6 Monitor] Remote shutdown requested ({_sd_reason}); exiting cleanly.", flush=True)
+                break
+    except KeyboardInterrupt:
+        cell6_monitor_state["exit_reason"] = "keyboard_interrupt"
+        print("[Cell 6 Monitor] Stopped cleanly by operator (KeyboardInterrupt).", flush=True)
 """
     return env_bootstrap + c6_warmup_marker + body
 
@@ -3250,17 +3911,44 @@ def _build_cell2_hardware_code(env_bootstrap: str, expected_tier: str, expected_
     return (
         env_bootstrap
         + "# Cell 2: Hardware Measurement, Zero-Math Dual-Engine Router & On-Demand Single-Engine Provisioning\n"
-        "import importlib, importlib.metadata, importlib.util, json, os, platform, shutil, subprocess, sys, tarfile, time, urllib.request, zipfile\n"
+        "import importlib, importlib.metadata, importlib.util, inspect, json, os, platform, re, shutil, subprocess, sys, tarfile, time, urllib.request, zipfile\n"
         "from pathlib import Path\n"
         "import torch\n"
         f"_expected_tier = os.environ.get('PLATODOOM_GPU', {json.dumps(expected_tier)})\n"
         "DISK_SAFETY_MARGIN_GIB = 15.0\n"
         "\n"
-        "def _c2_fail(reason: str) -> None:\n"
+        "def _c2_fail(reason: str, error_code: str = '') -> None:\n"
         "    fn = globals().get('_colab_fail_and_unassign')\n"
         "    if callable(fn):\n"
-        "        fn('cell2', reason)\n"
+        "        _accepts_ec = False\n"
+        "        if error_code:\n"
+        "            try:\n"
+        "                _p = inspect.signature(fn).parameters\n"
+        "                _accepts_ec = ('error_code' in _p or len(_p) >= 3 or any(x.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD) for x in _p.values()))\n"
+        "            except Exception:\n"
+        "                _accepts_ec = False\n"
+        "        if _accepts_ec:\n"
+        "            fn('cell2', reason, error_code=error_code)\n"
+        "        else:\n"
+        "            fn('cell2', reason)\n"
         "    raise RuntimeError(f'[cell2] {reason}')\n"
+        "\n"
+        "def _c2_probe_vllm_auto_context(vllm_bin_path: str) -> tuple:\n"
+        "    try:\n"
+        "        _pr = subprocess.run([vllm_bin_path, 'serve', '--help'], capture_output=True, text=True, timeout=25.0)\n"
+        "        _ht = ((_pr.stdout or '') + '\\n' + (_pr.stderr or '')).strip()\n"
+        "        if _pr.returncode != 0 and not _ht:\n"
+        "            return False, None, f'vllm serve --help exited with code {_pr.returncode}'\n"
+        "        _mm = re.search(r'--max-model-len\\b(.*?)(?=\\n\\s+--[a-zA-Z0-9]|\\Z)', _ht, re.DOTALL)\n"
+        "        if _mm:\n"
+        "            _ms = _mm.group(1)\n"
+        "            if re.search(r'''(?:^|[\\s\"'`(=,/])auto(?:[\\s\"'`),./;]|$)''', _ms, re.IGNORECASE):\n"
+        "                return True, 'auto', None\n"
+        "            if re.search(r'''(?:^|[\\s\"'`(=,/])-1(?:[\\s\"'`),./;]|$)''', _ms):\n"
+        "                return True, '-1', None\n"
+        "        return False, None, None\n"
+        "    except Exception as _pe:\n"
+        "        return False, None, str(_pe)\n"
         "\n"
         "def _c2_load_catalog() -> dict:\n"
         "    cat = globals().get('PLATODOOM_CATALOG_PAYLOAD')\n"
@@ -3411,6 +4099,7 @@ def _build_cell2_hardware_code(env_bootstrap: str, expected_tier: str, expected_
         "ACTIVE_ARTIFACT = {}\n"
         "MEMORY_PLACEMENT = 'gpu_resident'\n"
         "SELECTED_MODEL_PRECISION = _c2_req_prec or 'AUTO'\n"
+        "_c2_select_gguf_fn = None\n"
         "_c2_stack_raw = os.environ.get('PLATODOOM_MODEL_STACK', '').strip()\n"
         "_c2_stack_items = [s for s in json.loads(_c2_stack_raw) if isinstance(s, dict) and int(s.get('agent_count', 1)) > 0] if _c2_stack_raw else []\n"
         "if _c2_entry.get('modality') == 'image':\n"
@@ -3466,6 +4155,7 @@ def _build_cell2_hardware_code(env_bootstrap: str, expected_tier: str, expected_
         "                return g, ''\n"
         "            reasons.append(f\"{g.get('variant')}: {why}\")\n"
         "        return None, ('; '.join(reasons) or 'no declarative GGUF artifacts available')\n"
+        "    _c2_select_gguf_fn = _select_gguf\n"
         "    def _select_vllm(allow_online: bool = True, explicit_vllm_pin: bool = False):\n"
         "        if not _variants:\n"
         "            if '/' in _c2_target_model:\n"
@@ -3588,23 +4278,56 @@ def _build_cell2_hardware_code(env_bootstrap: str, expected_tier: str, expected_
         "            _v_spec = _std_rt.get('vllm_spec') or 'vllm==0.35.0'\n"
         "            _v_pkgs = list(_std_rt.get('runtime_packages') or ['ninja', 'pillow', 'hf_transfer', 'fastsafetensors'])\n"
         "            _v_sentinel = os.path.join(_v_venv, '.platodoom_vllm_ready.json')\n"
+        "            _raw_mml = str(os.environ.get('PLATODOOM_MAX_MODEL_LEN') or '').strip()\n"
+        "            _need_auto_ctx = not (_raw_mml.isdigit() and int(_raw_mml) > 0)\n"
         "            _v_ok = False\n"
         "            if os.path.isfile(_v_sentinel) and os.path.isfile(_v_bin) and os.path.isfile(_v_py):\n"
         "                try:\n"
         "                    _vsd = json.loads(Path(_v_sentinel).read_text(encoding='utf-8'))\n"
-        "                    _v_ok = bool(isinstance(_vsd, dict) and str(_vsd.get('vllm_spec') or '').strip() == str(_v_spec).strip())\n"
+        "                    _spec_match = bool(isinstance(_vsd, dict) and str(_vsd.get('vllm_spec') or '').strip() == str(_v_spec).strip())\n"
+        "                    if _spec_match:\n"
+        "                        _v_ok = (not _need_auto_ctx) or bool(_vsd.get('supports_max_model_len_auto') is True and str(_vsd.get('max_model_len_auto_token') or '').strip() in ('auto', '-1'))\n"
         "                except Exception:\n"
         "                    _v_ok = False\n"
         "            if not _v_ok:\n"
         "                if not os.path.isfile(_v_py):\n"
         "                    _run_chk(['uv', 'venv', '--python', '3.12', _v_venv])\n"
         "                _run_chk(['uv', 'pip', 'install', '--python', _v_py, '--torch-backend=auto', _v_spec, *_v_pkgs])\n"
-        "                _run_chk([_v_bin, 'download-kernels'])\n"
-        "                Path(_v_sentinel).write_text(json.dumps({'vllm_spec': _v_spec, 'ts': time.time()}), encoding='utf-8')\n"
-        "            os.environ['PLATODOOM_VLLM_BIN'] = _v_bin\n"
-        "            os.environ['PATH'] = os.path.join(_v_venv, 'bin') + os.pathsep + os.environ.get('PATH', '')\n"
-        "            print(f'Provisioned isolated standard vLLM runtime ({_v_bin}) in {time.perf_counter() - _t_eng:.1f}s.')\n"
-        "        elif ACTIVE_ENGINE == 'llama.cpp':\n"
+        "                _v_auto_ok, _v_auto_tok, _v_probe_err = _c2_probe_vllm_auto_context(_v_bin)\n"
+        "                if _need_auto_ctx and not _v_auto_ok:\n"
+        "                    _upg_spec = str(os.environ.get('PLATODOOM_VLLM_AUTO_CONTEXT_UPGRADE_SPEC') or _std_rt.get('auto_context_upgrade_spec') or '').strip()\n"
+        "                    if _upg_spec:\n"
+        "                        _upg_idx = str(os.environ.get('PLATODOOM_VLLM_AUTO_CONTEXT_INDEX_URL') or _std_rt.get('auto_context_index_url') or '').strip()\n"
+        "                        _upg_cmd = ['uv', 'pip', 'install', '--python', _v_py, '--torch-backend=auto']\n"
+        "                        if _upg_idx:\n"
+        "                            _upg_cmd.extend(['--index-strategy', 'unsafe-best-match', '--prerelease=allow', '--extra-index-url', _upg_idx])\n"
+        "                        _upg_cmd.append(_upg_spec)\n"
+        "                        _run_chk(_upg_cmd)\n"
+        "                        _v_auto_ok, _v_auto_tok, _v_probe_err = _c2_probe_vllm_auto_context(_v_bin)\n"
+        "                if _need_auto_ctx and not _v_auto_ok:\n"
+        "                    Path(_v_sentinel).unlink(missing_ok=True)\n"
+        "                    _g_alt = None\n"
+        "                    if _c2_eng_pref == 'auto' and not _c2_req_prec and len(_c2_stack_items) < 2 and callable(_c2_select_gguf_fn):\n"
+        "                        _g_alt, _g_alt_why = _c2_select_gguf_fn()\n"
+        "                    if _g_alt is not None:\n"
+        "                        ACTIVE_ENGINE = 'llama.cpp'\n"
+        "                        SELECTED_MODEL_PRECISION = str(_g_alt.get('variant') or 'GGUF')\n"
+        "                        _g_tot = float(_g_alt.get('estimated_total_gib') or _g_alt.get('disk_gib') or 0.0)\n"
+        "                        MEMORY_PLACEMENT = 'hybrid_gpu_cpu_offload' if (_c2_is_q4 or _c2_entry.get('ple_offload') or _g_tot <= 0 or vram_gb <= 0 or _g_tot >= vram_gb) else 'gpu_resident'\n"
+        "                        ACTIVE_ARTIFACT = {'engine': 'llama.cpp', 'hf_repo_id': str(_g_alt.get('hf_repo_id') or ''), 'variant': SELECTED_MODEL_PRECISION, 'precision': SELECTED_MODEL_PRECISION, 'gguf_filename': str(_g_alt.get('filename') or ''), 'gguf_pattern': str(_g_alt.get('pattern') or ''), 'mmproj_filename': str(_g_alt.get('mmproj_filename') or ''), 'disk_gib': float(_g_alt.get('disk_gib') or 0.0), 'estimated_total_gib': _g_tot, 'memory_placement': MEMORY_PLACEMENT, 'is_qwen4': _c2_is_q4}\n"
+        "                        os.environ['PLATODOOM_ACTIVE_ENGINE'] = ACTIVE_ENGINE\n"
+        "                        os.environ['PLATODOOM_ACTIVE_ARTIFACT_JSON'] = json.dumps(ACTIVE_ARTIFACT)\n"
+        "                        print(f'Standard vLLM ({_v_spec}) lacks native --max-model-len auto/-1; aligning to CUDA llama.cpp ({SELECTED_MODEL_PRECISION}) in Cell 2 before Cell 3 weight staging.', flush=True)\n"
+        "                    else:\n"
+        "                        _c2_fail(f\"unsupported_vllm_auto_context: Installed standard vLLM binary '{_v_bin}' ({_v_spec}) does not support native automatic context-length sizing (--max-model-len auto / -1; probe_error={_v_probe_err}); aborting before Cell 3 weight staging.\", error_code='unsupported_vllm_auto_context')\n"
+        "                if ACTIVE_ENGINE == 'vllm':\n"
+        "                    _run_chk([_v_bin, 'download-kernels'])\n"
+        "                    Path(_v_sentinel).write_text(json.dumps({'vllm_spec': _v_spec, 'supports_max_model_len_auto': bool(_v_auto_ok), 'max_model_len_auto_token': _v_auto_tok, 'probed': True, 'ts': time.time()}), encoding='utf-8')\n"
+        "            if ACTIVE_ENGINE == 'vllm':\n"
+        "                os.environ['PLATODOOM_VLLM_BIN'] = _v_bin\n"
+        "                os.environ['PATH'] = os.path.join(_v_venv, 'bin') + os.pathsep + os.environ.get('PATH', '')\n"
+        "                print(f'Provisioned isolated standard vLLM runtime ({_v_bin}) in {time.perf_counter() - _t_eng:.1f}s.')\n"
+        "        if ACTIVE_ENGINE == 'llama.cpp':\n"
         "            _lc_dir = Path(os.environ.get('PLATODOOM_LLAMA_CPP_DIR') or '/opt/llama-cpp')\n"
         "            _lc_bin = _lc_dir / 'bin' / 'llama-server'\n"
         "            _lc_sentinel = _lc_dir / '.platodoom_llama_cpp_ready.json'\n"
@@ -3740,7 +4463,7 @@ def _build_cell2_hardware_code(env_bootstrap: str, expected_tier: str, expected_
         "            os.environ['PLATODOOM_LLAMA_SERVER_BIN'] = str(_lc_bin)\n"
         "            os.environ['LD_LIBRARY_PATH'] = _lc_env['LD_LIBRARY_PATH']\n"
         "            print(f'Provisioned CUDA llama.cpp runtime ({_lc_bin}) in {time.perf_counter() - _t_eng:.1f}s.')\n"
-        "        else:\n"
+        "        elif ACTIVE_ENGINE not in ('vllm', 'llama.cpp'):\n"
         "            _tpu_pkgs = list(_c2_cat.get('tpu_safe_serving_packages') or ['accelerate>=0.34.0', 'transformers>=4.49.0', 'diffusers', 'sentencepiece'])\n"
         "            _c_args = []\n"
         "            try:\n"
@@ -3750,6 +4473,10 @@ def _build_cell2_hardware_code(env_bootstrap: str, expected_tier: str, expected_
         "            except Exception:\n"
         "                pass\n"
         "            _pip_inst(*_c_args, *_tpu_pkgs)\n"
+        "    except RuntimeError as _eng_rt:\n"
+        "        if str(_eng_rt).startswith('[cell2] '):\n"
+        "            raise\n"
+        "        _c2_fail(f'Engine provisioning failed ({ACTIVE_ENGINE}): {_eng_rt}')\n"
         "    except Exception as _eng_err:\n"
         "        _c2_fail(f'Engine provisioning failed ({ACTIVE_ENGINE}): {_eng_err}')\n"
         "\n"
@@ -5070,7 +5797,20 @@ def wait_for_directory_daemon_endpoint(
         # 2. Deterministic Fail-Fast if daemon marked status == Offline / Failed / Error
         if status in ("Offline", "Failed", "Error") and time.time() > spawn_grace_until:
             reason = str(rec.get("offline_reason") or rec.get("message") or "Colab provisioning failed fast.")
-            raise RuntimeError(f"Colab provisioning failed for {project_root}: {reason}")
+            explicit_ec = str(rec.get("error_code") or "").strip() or None
+            cls_info = classify_colab_cold_boot_error(reason=reason, explicit_error_code=explicit_ec)
+            is_term = (
+                bool(rec.get("terminal_cold_boot"))
+                if isinstance(rec.get("terminal_cold_boot"), bool)
+                else bool(cls_info["terminal_cold_boot"])
+            )
+            raise ColabColdBootError(
+                f"Colab provisioning failed for {project_root}: {reason}",
+                error_code=str(explicit_ec or cls_info["error_code"]),
+                terminal_cold_boot=is_term,
+                reason=reason,
+                category=str(cls_info["category"]),
+            )
 
         # 3. Check daemon PID liveness & heartbeat freshness (<= 30.0s dead-daemon detection window)
         pid_rec = read_directory_daemon_pid_record(project_root, session_slug=session_slug)
@@ -5114,6 +5854,21 @@ def parse_fatal_unassign_sentinel(combined_output: str) -> Optional[Dict[str, An
         try:
             parsed = json.loads(raw)
             if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            continue
+    return None
+
+
+def parse_readiness_sentinel(combined_output: str) -> Optional[Dict[str, Any]]:
+    """Extracts the latest `PLATODOOM_COLAB_READY_JSON:{...}` sentinel from Cell 6 DOM stdout."""
+    if not combined_output or "PLATODOOM_COLAB_READY_JSON:" not in combined_output:
+        return None
+    matches = re.findall(r"PLATODOOM_COLAB_READY_JSON:(\{[^\n]*\})", combined_output)
+    for raw in reversed(matches):
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict) and parsed.get("ok") is True:
                 return parsed
         except Exception:
             continue
@@ -5785,43 +6540,23 @@ def run_headless_colab_session(
         driver.set_page_load_timeout(45)
         if hasattr(driver, "set_script_timeout"):
             driver.set_script_timeout(35.0)
-        if local_notebook_path and not str(colab_url or "").strip():
-            ok_upload = _upload_local_notebook_in_colab_browser(driver, Path(local_notebook_path))
-            if "accounts.google.com" in str(driver.current_url):
-                reason = (
-                    "Headless Colab session requires Google sign-in. "
-                    "Run 'platodoom auth' (or '/auth' inside platodoom) once to sign into Google Colab in your browser."
-                )
-                mark_endpoint_offline(
-                    repo_dir=project_root,
-                    reason=reason,
-                    include_global=include_global,
-                    colab_notebook_url=colab_url,
-                    session_slug=session_slug,
-                )
-                raise RuntimeError(reason)
-            if not ok_upload:
-                reason = (
-                    "Headless Colab browser upload did not load notebook cells. "
-                    "Run 'platodoom auth' to verify your Google Colab sign-in session."
-                )
-                mark_endpoint_offline(
-                    repo_dir=project_root,
-                    reason=reason,
-                    include_global=include_global,
-                    colab_notebook_url=colab_url,
-                    session_slug=session_slug,
-                )
-                raise RuntimeError(reason)
-            colab_url = str(driver.current_url or colab_url)
-        else:
-            driver.get(colab_url)
-            time.sleep(6.0)
-
-        if "accounts.google.com" in str(driver.current_url):
-            reason = (
-                "Headless Colab session requires Google sign-in. "
-                "Run 'platodoom auth' (or '/auth' inside platodoom) once to sign into Google Colab in your browser."
+        def _fail_cold_boot(
+            reason: str,
+            *,
+            dialog_errors: Optional[Sequence[str]] = None,
+            session_limit_dialogs: Optional[Sequence[str]] = None,
+            fatal_unassign: Optional[Mapping[str, Any]] = None,
+            current_url: Optional[str] = None,
+            explicit_error_code: Optional[str] = None,
+            stage: Optional[str] = None,
+        ) -> None:
+            cls_info = classify_colab_cold_boot_error(
+                reason=reason,
+                dialog_errors=dialog_errors,
+                session_limit_dialogs=session_limit_dialogs,
+                fatal_unassign=fatal_unassign,
+                current_url=current_url,
+                explicit_error_code=explicit_error_code,
             )
             mark_endpoint_offline(
                 repo_dir=project_root,
@@ -5829,8 +6564,50 @@ def run_headless_colab_session(
                 include_global=include_global,
                 colab_notebook_url=colab_url,
                 session_slug=session_slug,
+                error_code=str(cls_info["error_code"]),
+                terminal_cold_boot=bool(cls_info["terminal_cold_boot"]),
             )
-            raise RuntimeError(reason)
+            raise ColabColdBootError(
+                reason,
+                error_code=str(cls_info["error_code"]),
+                terminal_cold_boot=bool(cls_info["terminal_cold_boot"]),
+                reason=reason,
+                stage=stage,
+                category=str(cls_info["category"]),
+                details={"matched_signal": cls_info["matched_signal"]},
+            )
+
+        if local_notebook_path and not str(colab_url or "").strip():
+            ok_upload = _upload_local_notebook_in_colab_browser(driver, Path(local_notebook_path))
+            if "accounts.google.com" in str(driver.current_url):
+                _fail_cold_boot(
+                    "Headless Colab session requires Google sign-in. "
+                    "Run 'platodoom auth' (or '/auth' inside platodoom) once to sign into Google Colab in your browser.",
+                    current_url=str(driver.current_url),
+                    explicit_error_code=COLAB_COLD_BOOT_ERROR_AUTH_EXPIRED,
+                    stage="auth",
+                )
+            if not ok_upload:
+                _fail_cold_boot(
+                    "Headless Colab browser upload did not load notebook cells. "
+                    "Run 'platodoom auth' to verify your Google Colab sign-in session.",
+                    current_url=str(driver.current_url),
+                    explicit_error_code=COLAB_COLD_BOOT_ERROR_AUTH_EXPIRED,
+                    stage="upload",
+                )
+            colab_url = str(driver.current_url or colab_url)
+        else:
+            driver.get(colab_url)
+            time.sleep(6.0)
+
+        if "accounts.google.com" in str(driver.current_url):
+            _fail_cold_boot(
+                "Headless Colab session requires Google sign-in. "
+                "Run 'platodoom auth' (or '/auth' inside platodoom) once to sign into Google Colab in your browser.",
+                current_url=str(driver.current_url),
+                explicit_error_code=COLAB_COLD_BOOT_ERROR_AUTH_EXPIRED,
+                stage="auth",
+            )
 
         authenticated_colab_observed = True
         last_auth_persist_ts = time.time()
@@ -5866,15 +6643,12 @@ def run_headless_colab_session(
 
             if "accounts.google.com" in str(driver.current_url):
                 authenticated_colab_observed = False
-                reason = "Headless Colab session redirected to accounts.google.com during provisioning."
-                mark_endpoint_offline(
-                    repo_dir=project_root,
-                    reason=reason,
-                    include_global=include_global,
-                    colab_notebook_url=colab_url,
-                    session_slug=session_slug,
+                _fail_cold_boot(
+                    "Headless Colab session redirected to accounts.google.com during provisioning.",
+                    current_url=str(driver.current_url),
+                    explicit_error_code=COLAB_COLD_BOOT_ERROR_AUTH_EXPIRED,
+                    stage="auth",
                 )
-                raise RuntimeError(reason)
 
             try:
                 nb_state = driver.execute_script(COLAB_DOM_INSPECT_JS)
@@ -5951,31 +6725,28 @@ def run_headless_colab_session(
                 f_stage = str(fatal_unassign.get("stage") or "colab")
                 f_reason = str(fatal_unassign.get("reason") or "Fatal startup rejection")
                 f_unassigned = bool(fatal_unassign.get("unassign_invoked", False))
+                f_code = str(fatal_unassign.get("error_code") or "").strip() or None
                 reason = (
                     f"Headless Colab fatal rejection in {f_stage} ({gpu_label}): {f_reason} "
                     f"(runtime_unassign={f_unassigned})"
                 )
-                mark_endpoint_offline(
-                    repo_dir=project_root,
-                    reason=reason,
-                    include_global=include_global,
-                    colab_notebook_url=colab_url,
-                    session_slug=session_slug,
+                _fail_cold_boot(
+                    reason,
+                    fatal_unassign=fatal_unassign,
+                    explicit_error_code=f_code,
+                    stage=f_stage,
                 )
-                raise RuntimeError(reason)
 
             # Fail-Fast Condition 1: Colab GPU Backend / Quota / Session Limit / Outage Dialog (FR-2.3, FR-7.2)
             if dialog_errors:
                 err_summary = "; ".join(dialog_errors)
                 reason = f"Colab GPU backend / quota dialog error ({gpu_label}): {err_summary}"
-                mark_endpoint_offline(
-                    repo_dir=project_root,
-                    reason=reason,
-                    include_global=include_global,
-                    colab_notebook_url=colab_url,
-                    session_slug=session_slug,
+                _fail_cold_boot(
+                    reason,
+                    dialog_errors=dialog_errors,
+                    session_limit_dialogs=session_limit_dialogs,
+                    stage="dialog",
                 )
-                raise RuntimeError(reason)
 
             # Fail-Fast Condition 2: Cell Execution Exception (FR-2.3) — proactively release billed VM via frontend disconnect
             if cell_errors:
@@ -5985,14 +6756,85 @@ def run_headless_colab_session(
                 except Exception:
                     pass
                 reason = f"Headless Colab cell execution error ({gpu_label}): {err_summary}"
-                mark_endpoint_offline(
-                    repo_dir=project_root,
-                    reason=reason,
-                    include_global=include_global,
-                    colab_notebook_url=colab_url,
-                    session_slug=session_slug,
+                _fail_cold_boot(
+                    reason,
+                    stage="cell",
                 )
-                raise RuntimeError(reason)
+
+            auth_mismatch_bumped_this_tick = False
+
+            # Candidate Tunnel Discovery 0 (FS-044 P-03): Non-blocking Cell 6 PLATODOOM_COLAB_READY_JSON sentinel
+            # Transitions immediately to Online without waiting for Cell 6's foreground supervision loop to finish.
+            ready_sentinel = parse_readiness_sentinel(combined_out)
+            if ready_sentinel is not None:
+                try:
+                    cand_ready_url = str(ready_sentinel.get("endpoint_url") or ready_sentinel.get("verified_base") or "").strip()
+                    if not cand_ready_url:
+                        ep_fallback = re.findall(r"SANDCASTLE_COLAB_ENDPOINT_JSON:(\{[^\n]*\})", combined_out)
+                        if ep_fallback:
+                            cand_ready_url = str(json.loads(ep_fallback[-1]).get("endpoint_url") or "").strip()
+                    if cand_ready_url:
+                        cand_ready_tok = effective_bearer
+                        pr_ready = probe_colab_qwen_endpoint(
+                            cand_ready_url,
+                            api_key=str(cand_ready_tok) if cand_ready_tok else None,
+                            bearer_token=str(cand_ready_tok) if cand_ready_tok else None,
+                            expected_model=model_alias,
+                            timeout_sec=5.0,
+                            verify_inference=verify_inference,
+                            dns_retry_window_sec=25.0,
+                            fetch_health=True,
+                        )
+                        if pr_ready["online"]:
+                            sentinel_meta = {
+                                k: v for k, v in ready_sentinel.items()
+                                if k in ("model", "models", "engine", "gpu_tier", "active_context_length", "memory_placement", "vision", "input_modalities")
+                                and v is not None
+                            }
+                            registered_rec = register_colab_qwen_endpoint(
+                                cand_ready_url,
+                                metadata={
+                                    **gpu_extra,
+                                    **sentinel_meta,
+                                    **({"bearer_token": str(cand_ready_tok)} if cand_ready_tok else {}),
+                                    "cell6_ready_sentinel": True,
+                                    "daemon_pid": os.getpid(),
+                                    "latency_ms": pr_ready["latency_ms"],
+                                    "inference_verified": bool(pr_ready.get("inference_verified", True)),
+                                    "served_models": pr_ready["models"],
+                                    "colab_notebook_url": colab_url,
+                                    "message": f"Connected via Headless Colab ({pr_ready['latency_ms']}ms) — Serving {served_model_label} on {gpu_label}",
+                                    **_extract_live_probe_model_metadata(pr_ready, model_alias),
+                                },
+                                repo_dir=project_root,
+                                include_global=include_global,
+                                session_slug=session_slug,
+                            )
+                            break
+                        elif pr_ready.get("auth_error"):
+                            auth_mismatch_count += 1
+                            auth_mismatch_bumped_this_tick = True
+                            if auth_mismatch_count >= 3:
+                                try:
+                                    driver.execute_script(COLAB_DISCONNECT_RUNTIME_JS)
+                                except Exception:
+                                    pass
+                                _fail_cold_boot(
+                                    f"Colab tunnel authentication mismatch (HTTP 401 Unauthorized) for {cand_ready_url}: "
+                                    "Colab Cell 4 expected a different bearer token than the local keep-alive daemon.",
+                                    explicit_error_code="COLAB_AUTH_MISMATCH",
+                                    stage="cell6",
+                                )
+                except RuntimeError:
+                    raise
+                except Exception as ready_exc:
+                    try:
+                        with session_log_path.open("a", encoding="utf-8") as lf:
+                            lf.write(
+                                f"[{time.strftime('%H:%M:%S')}] slug={effective_slug} ready_sentinel_discovery_error={ready_exc}\n"
+                            )
+                    except Exception:
+                        pass
 
             # Candidate Tunnel Discovery 1: DOM stdout SANDCASTLE_COLAB_ENDPOINT_JSON
             json_matches = re.findall(r"SANDCASTLE_COLAB_ENDPOINT_JSON:(\{[^\n]*\})", combined_out)
@@ -6010,6 +6852,7 @@ def run_headless_colab_session(
                             timeout_sec=5.0,
                             verify_inference=verify_inference,
                             dns_retry_window_sec=25.0,
+                            fetch_health=True,
                         )
                         if pr["online"]:
                             registered_rec = register_colab_qwen_endpoint(
@@ -6041,25 +6884,23 @@ def run_headless_colab_session(
                                     )
                             except Exception:
                                 pass
-                            if pr.get("auth_error") and completed_count >= 6 and "idle" in kernel_state.lower():
+                            if (
+                                pr.get("auth_error")
+                                and not auth_mismatch_bumped_this_tick
+                                and (completed_count >= 5 or active_idx >= 5 or ready_sentinel is not None)
+                            ):
                                 auth_mismatch_count += 1
                                 if auth_mismatch_count >= 3:
                                     try:
                                         driver.execute_script(COLAB_DISCONNECT_RUNTIME_JS)
                                     except Exception:
                                         pass
-                                    reason = (
+                                    _fail_cold_boot(
                                         f"Colab tunnel authentication mismatch (HTTP 401 Unauthorized) for {cand_url}: "
-                                        "Colab Cell 4 expected a different bearer token than the local keep-alive daemon."
+                                        "Colab Cell 4 expected a different bearer token than the local keep-alive daemon.",
+                                        explicit_error_code="COLAB_AUTH_MISMATCH",
+                                        stage="cell6",
                                     )
-                                    mark_endpoint_offline(
-                                        repo_dir=project_root,
-                                        reason=reason,
-                                        include_global=include_global,
-                                        colab_notebook_url=colab_url,
-                                        session_slug=session_slug,
-                                    )
-                                    raise RuntimeError(reason)
                 except RuntimeError:
                     raise
                 except Exception as probe_exc:
@@ -6314,8 +7155,17 @@ def run_headless_colab_session(
 
                     if not explicit_duration and health_dict:
                         inflight_now = int(health_dict.get("inflight_requests") or 0)
-                        tot_reqs_now = int(health_dict.get("total_requests_served") or 0)
-                        act_epoch_now = float(health_dict.get("last_activity_epoch") or 0.0)
+                        tot_reqs_now = int(
+                            health_dict.get("total_inference_requests")
+                            if health_dict.get("total_inference_requests") is not None
+                            else (health_dict.get("total_requests_served") or 0)
+                        )
+                        raw_inf_act = health_dict.get("last_inference_activity_at")
+                        act_epoch_now = float(
+                            raw_inf_act
+                            if isinstance(raw_inf_act, (int, float))
+                            else (health_dict.get("last_activity_epoch") or 0.0)
+                        )
                         if inflight_now > 0:
                             last_activity_ts = time.time()
                         elif last_seen_total_requests >= 0 and tot_reqs_now > last_seen_total_requests:
@@ -8843,16 +9693,33 @@ def ensure_colab_serving_endpoint(
             f"No live Colab tunnel detected yet for {effective_slug} ({gpu_label}). "
             "Click 'Launch / Verify Colab GPU' to start headless Colab provisioning or paste a live tunnel URL."
         )
+    existing_err_code = str(current_reg.get("error_code") or "").strip() or None
+    cls_fail = classify_colab_cold_boot_error(
+        reason=fail_msg,
+        explicit_error_code=existing_err_code,
+    )
+    eff_fail_code = str(existing_err_code or cls_fail["error_code"])
+    eff_fail_term = (
+        bool(current_reg.get("terminal_cold_boot"))
+        if isinstance(current_reg.get("terminal_cold_boot"), bool)
+        else bool(cls_fail["terminal_cold_boot"])
+    )
     mark_endpoint_offline(
         repo_dir=project_root,
         reason=fail_msg,
         include_global=include_global,
         colab_notebook_url=colab_url,
         session_slug=session_slug,
+        error_code=eff_fail_code,
+        terminal_cold_boot=eff_fail_term,
     )
-    raise RuntimeError(
+    raise ColabColdBootError(
         f"Automated Colab GPU pre-flight check failed for {project_root}: no reachable endpoint serving '{target_model}'. "
-        f"{fail_msg}"
+        f"{fail_msg}",
+        error_code=eff_fail_code,
+        terminal_cold_boot=eff_fail_term,
+        reason=fail_msg,
+        category=str(cls_fail["category"]),
     )
 
 
@@ -9152,8 +10019,27 @@ def main() -> int:
                 )
                 if LAST_DRIVE_SYNC_ERROR:
                     reason = f"{reason} ({LAST_DRIVE_SYNC_ERROR})"
-                mark_endpoint_offline(project_root, reason=reason, include_global=False, session_slug=session_slug)
-                print(json.dumps({"ok": False, "error": reason}), file=sys.stderr)
+                cls_auth = classify_colab_cold_boot_error(
+                    reason=reason,
+                    explicit_error_code=COLAB_COLD_BOOT_ERROR_AUTH_EXPIRED,
+                )
+                mark_endpoint_offline(
+                    project_root,
+                    reason=reason,
+                    include_global=False,
+                    session_slug=session_slug,
+                    error_code=str(cls_auth["error_code"]),
+                    terminal_cold_boot=bool(cls_auth["terminal_cold_boot"]),
+                )
+                print(
+                    json.dumps({
+                        "ok": False,
+                        "error": reason,
+                        "error_code": str(cls_auth["error_code"]),
+                        "terminal_cold_boot": bool(cls_auth["terminal_cold_boot"]),
+                    }),
+                    file=sys.stderr,
+                )
                 return 1
             rec = run_headless_colab_session(
                 colab_url=colab_url or "",
@@ -9202,8 +10088,29 @@ def main() -> int:
         )
         print(json.dumps({"ok": True, "endpoint": rec, "gpu_routing": gpu_profile}))
         return 0
+    except ColabColdBootError as cbe:
+        print(
+            json.dumps({
+                "ok": False,
+                "error": str(cbe),
+                "error_code": cbe.error_code,
+                "terminal_cold_boot": cbe.terminal_cold_boot,
+                "category": cbe.category,
+            }),
+            file=sys.stderr,
+        )
+        return 1
     except Exception as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
+        cls_exc = classify_colab_cold_boot_error(str(exc))
+        print(
+            json.dumps({
+                "ok": False,
+                "error": str(exc),
+                "error_code": str(cls_exc["error_code"]),
+                "terminal_cold_boot": bool(cls_exc["terminal_cold_boot"]),
+            }),
+            file=sys.stderr,
+        )
         return 1
 
 

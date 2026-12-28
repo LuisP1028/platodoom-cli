@@ -2332,6 +2332,16 @@ class PlatoSession:
             "max_model_len": self.max_model_len,
             "enable_vision": self.enable_vision,
             "warm_vision_enabled": self.warm_vision_enabled,
+            "vision": self.warm_vision_enabled,
+            "input_modalities": (
+                list(getattr(self, "input_modalities", None))
+                if isinstance(getattr(self, "input_modalities", None), list) and getattr(self, "input_modalities", None)
+                else (
+                    (["text", "image"] if self.warm_vision_enabled else ["text"])
+                    if self.warm_vision_enabled is not None
+                    else None
+                )
+            ),
             "vision_detail_tier": getattr(self, "vision_detail_tier", "medium"),
             "active_image_budget": int(getattr(self, "active_image_budget", 4)),
             "gpu_role": self.gpu_role,
@@ -3819,6 +3829,26 @@ class PlatoSession:
 
         self._refresh_system_prompt()
 
+        live_input_modalities: Optional[List[str]] = None
+        if isinstance(health_sub, dict):
+            raw_h_mods = health_sub.get("input_modalities")
+            if isinstance(raw_h_mods, list) and raw_h_mods:
+                live_input_modalities = [str(m) for m in raw_h_mods if str(m).strip()]
+        if not live_input_modalities and isinstance(probe, dict):
+            p_details = probe.get("model_details") if isinstance(probe.get("model_details"), dict) else {}
+            m_rec = p_details.get(self.active_model) if isinstance(p_details.get(self.active_model), dict) else None
+            if m_rec is None and len(p_details) == 1:
+                only_val = next(iter(p_details.values()))
+                if isinstance(only_val, dict):
+                    m_rec = only_val
+            if isinstance(m_rec, dict):
+                raw_m_mods = m_rec.get("input_modalities") or m_rec.get("input")
+                if isinstance(raw_m_mods, list) and raw_m_mods:
+                    live_input_modalities = [str(m) for m in raw_m_mods if str(m).strip()]
+        if not live_input_modalities:
+            live_input_modalities = ["text", "image"] if self.warm_vision_enabled else ["text"]
+        self.input_modalities = list(live_input_modalities)
+
         reg_metadata: Dict[str, Any] = {
             "bearer_token": eff_token,
             "active_model": self.active_model,
@@ -3843,6 +3873,7 @@ class PlatoSession:
             "active_context_length": self.active_context_length,
             "max_model_len": self.active_context_length,
             "vision": self.warm_vision_enabled,
+            "input_modalities": list(live_input_modalities),
             "gpu_role": "owner",
             "owner_session_slug": self.session_slug,
             "owner_pid": os.getpid(),
@@ -3910,6 +3941,7 @@ class PlatoSession:
             "memory_placement": self.memory_placement,
             "active_context_length": self.active_context_length,
             "vision": self.warm_vision_enabled,
+            "input_modalities": list(live_input_modalities),
             "resident_models": list(self.resident_models),
             "latency_ms": float(probe.get("latency_ms") or 0.0),
             "discovery_source": discovery_source,
