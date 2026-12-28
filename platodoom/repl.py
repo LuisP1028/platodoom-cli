@@ -1297,6 +1297,10 @@ def run_manual_colab_launch_flow(
     output_fn(f"  2. Select Runtime → Change runtime type → pick your GPU (recommended: {prep['gpu_tier']}).")
     output_fn("  3. Click Runtime → Run all and wait for Cell 5 to display the public https:// tunnel URL.")
     output_fn("  4. Paste the public https:// tunnel URL below (your session bearer token is paired automatically).")
+    output_fn(
+        "  5. Leave Cell 6 running — its active serving-monitor loop keeps Colab alive "
+        "(on Colab Pro+, optionally enable Runtime → Background execution for long AFK runs)."
+    )
     if gcs_enabled and gcs_bucket:
         output_fn(
             dim(f"  Auto-discovery active: watching gs://{gcs_bucket} for session '{prep['session_slug']}' (or paste anytime).")
@@ -1457,6 +1461,12 @@ def run_manual_colab_launch_flow(
                     b_green(
                         f"{GLYPH_CHECK} Online (Manual Colab) · {conn_res['active_model']} · "
                         f"{conn_res['gpu_tier']}{eng_txt}{place_txt}{ctx_txt}"
+                    )
+                )
+                output_fn(
+                    dim(
+                        "  Tip: Leave Cell 6 running in Colab (and optionally enable Colab Pro+ "
+                        "Runtime → Background execution) to prevent idle disconnects during long AFK runs."
                     )
                 )
                 return {
@@ -2082,7 +2092,7 @@ PROVISIONING_STAGE_LABELS: Tuple[str, ...] = (
     "Cell 3/6: Authenticating & downloading model weights",
     "Cell 4/6: Loading model into GPU VRAM & starting single-GPU server",
     "Cell 5/6: Opening authenticated public Cloudflare Quick Tunnel",
-    "Cell 6/6: Running end-to-end inference verification & readiness check",
+    "Cell 6/6: Verifying end-to-end readiness & running active serving supervision loop",
 )
 
 

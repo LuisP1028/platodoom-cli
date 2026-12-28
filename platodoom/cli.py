@@ -1513,7 +1513,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             elif session.colab_launch_mode == "manual" and args.prompt is None:
                 err_manual_ni = (
                     "Manual Colab launch mode was explicitly requested in a non-interactive environment "
-                    "with no live endpoint URL. Launch your Colab notebook manually and pass "
+                    "with no live endpoint URL. Launch your Colab notebook manually, leave Cell 6 running "
+                    "(optionally enable Colab Pro+ Runtime → Background execution for long AFK runs), and pass "
                     "`--endpoint <https-tunnel-url>` (or use `--background-colab` for automated headless launch)."
                 )
                 if args.json:
