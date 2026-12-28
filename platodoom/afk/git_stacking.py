@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import posixpath
+import re
 import shutil
 import threading
 from pathlib import Path
@@ -26,6 +27,7 @@ from platodoom.afk.git_gh import (
     rebase_onto_default_branch,
     reset_afk_branch_from_default,
 )
+from platodoom.afk.local_watchers import resolve_git_dirs
 from platodoom.afk.paths import AfkPaths, ensure_afk_layout, resolve_afk_paths
 from platodoom.afk.sleep_wake import throw_if_operational_interruption
 from platodoom.rsi.diff_gen import inspect_golden_test_mutations
@@ -44,6 +46,15 @@ _FORBIDDEN_SCRATCH_ROOTS: Tuple[str, ...] = (
     ".sandcastle/",
     ".platodoom/",
 )
+
+PRESERVED_BRANCH_PREFIX: str = "afk-saved/"
+MAX_PRESERVED_BRANCHES_PER_REPO: int = 5
+
+_CKPT_ROUND_RE = re.compile(r"^round-(\d+)$")
+_CKPT_STAGE_A_RE = re.compile(r"^round-(\d+)-stage-a$")
+_CKPT_IMPL_RE = re.compile(r"^round-(\d+)-impl$")
+_CKPT_INNER_RE = re.compile(r"^inner-(.+)-i(\d+)-s(\d+)$")
+_CKPT_RID_ROUND_RE = re.compile(r"-r(\d+)$")
 
 
 def is_holdout_leak_path(rel_path: str) -> bool:
@@ -364,6 +375,333 @@ def cleanup_turn_worktree(
     exec_cmd(["git", "worktree", "prune"], cwd=str(repo_path), timeout_sec=10.0)
     if turn_branch and (turn_branch.startswith("afk-turn/") or turn_branch.startswith("afk/turn-")):
         exec_cmd(["git", "branch", "-D", turn_branch], cwd=str(repo_path), timeout_sec=8.0)
+
+
+def _is_turn_scoped_scratch_path(rel_path: str, turn_id: Optional[str]) -> bool:
+    """Returns True for turn-scoped `wayfinder/<turn_id>*`, `handoff/<turn_id>*`, or `assets/<turn_id>*` scratch files."""
+    tid = str(turn_id or "").strip()
+    if not tid:
+        return False
+    clean = posixpath.normpath(str(rel_path or "").strip().replace("\\", "/")).lstrip("/")
+    if not clean or clean == ".":
+        return False
+    parts = clean.split("/", 2)
+    if len(parts) < 2 or parts[0] not in ("wayfinder", "handoff", "assets"):
+        return False
+    seg = parts[1]
+    return seg == tid or seg.startswith(f"{tid}-")
+
+
+def commit_has_project_changes(
+    repo_path: Path | str,
+    base_sha: Optional[str],
+    candidate_sha: str,
+    *,
+    turn_id: Optional[str] = None,
+    turn_run_ids: Sequence[str] = (),
+    internal_spec_rel_paths: Sequence[str] = (),
+) -> bool:
+    """Returns True iff `candidate_sha` introduces at least one non-scratch project file diff beyond `base_sha`."""
+    cwd = str(Path(repo_path).expanduser().resolve())
+    cand = git_resolve_ref_sha(cwd, candidate_sha)
+    if not cand:
+        return False
+    base = git_resolve_ref_sha(cwd, base_sha) if base_sha else None
+    if base:
+        if base == cand:
+            return False
+        diff_res = exec_cmd(["git", "diff", "--name-only", f"{base}..{cand}"], cwd=cwd, timeout_sec=15.0)
+    else:
+        diff_res = exec_cmd(
+            ["git", "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", cand],
+            cwd=cwd,
+            timeout_sec=15.0,
+        )
+    if diff_res.get("code") != 0:
+        return False
+    for raw_line in str(diff_res.get("stdout") or "").splitlines():
+        rel = raw_line.strip()
+        if not rel:
+            continue
+        if is_factory_scratch_path(
+            rel,
+            turn_run_ids=turn_run_ids,
+            internal_spec_rel_paths=internal_spec_rel_paths,
+        ):
+            continue
+        if _is_turn_scoped_scratch_path(rel, turn_id):
+            continue
+        return True
+    return False
+
+
+def _parse_checkpoint_ref_priority(ref_name: str, turn_id: str) -> Tuple[int, int, int, int, str]:
+    """Parses `refs/afk-checkpoints/<turn_id>/<leaf>` into a deterministic descending priority tuple."""
+    prefix = f"refs/afk-checkpoints/{turn_id}/"
+    leaf = ref_name[len(prefix) :] if ref_name.startswith(prefix) else ref_name.rsplit("/", 1)[-1]
+
+    m = _CKPT_ROUND_RE.match(leaf)
+    if m:
+        return (4, int(m.group(1)), 0, 0, leaf)
+    m = _CKPT_STAGE_A_RE.match(leaf)
+    if m:
+        return (3, int(m.group(1)), 0, 0, leaf)
+    m = _CKPT_IMPL_RE.match(leaf)
+    if m:
+        return (2, int(m.group(1)), 0, 0, leaf)
+    m = _CKPT_INNER_RE.match(leaf)
+    if m:
+        rid_part = m.group(1)
+        r_match = _CKPT_RID_ROUND_RE.search(rid_part)
+        round_num = int(r_match.group(1)) if r_match else 0
+        return (1, round_num, int(m.group(2)), int(m.group(3)), leaf)
+    return (0, 0, 0, 0, leaf)
+
+
+def resolve_latest_preservable_commit(
+    *,
+    repo_path: Path | str,
+    turn_id: str,
+    worktree_path: Optional[Path | str] = None,
+    anchor_sha: Optional[str] = None,
+    preferred_sha: Optional[str] = None,
+    turn_run_ids: Sequence[str] = (),
+    internal_spec_rel_paths: Sequence[str] = (),
+) -> Optional[Dict[str, str]]:
+    """Selects the highest-priority valid commit with non-scratch project diffs across Tiers 5..0."""
+    cwd = str(Path(repo_path).expanduser().resolve())
+    clean_turn_id = str(turn_id or "").strip()
+    candidates: List[Tuple[str, str]] = []
+
+    # Tier 5: Best-of-N / preferred SHA
+    if isinstance(preferred_sha, str) and preferred_sha.strip():
+        candidates.append(("preferred", preferred_sha.strip()))
+
+    # Tiers 4..1: pinned `refs/afk-checkpoints/<turn_id>/*` ordered descending by tier/round/iter/stage
+    if clean_turn_id:
+        prefix = f"refs/afk-checkpoints/{clean_turn_id}/"
+        ref_res = exec_cmd(
+            ["git", "for-each-ref", "--format=%(refname)\t%(objectname)", prefix],
+            cwd=cwd,
+            timeout_sec=10.0,
+        )
+        if ref_res.get("code") == 0:
+            ref_entries: List[Tuple[Tuple[int, int, int, int, str], str, str]] = []
+            for line in str(ref_res.get("stdout") or "").splitlines():
+                if "\t" not in line:
+                    continue
+                ref_name, obj_sha = line.split("\t", 1)
+                ref_name = ref_name.strip()
+                obj_sha = obj_sha.strip()
+                if ref_name.startswith(prefix) and obj_sha:
+                    prio = _parse_checkpoint_ref_priority(ref_name, clean_turn_id)
+                    ref_entries.append((prio, ref_name, obj_sha))
+            ref_entries.sort(key=lambda item: item[0], reverse=True)
+            for _prio, ref_name, obj_sha in ref_entries:
+                candidates.append((ref_name, obj_sha))
+
+    # Tier 0: live turn worktree HEAD fallback
+    if worktree_path is not None:
+        wt = Path(worktree_path).expanduser()
+        if wt.is_dir():
+            wt_head = git_resolve_ref_sha(wt, "HEAD")
+            if wt_head:
+                candidates.append(("worktree:HEAD", wt_head))
+
+    checked_shas: Set[str] = set()
+    for source_label, raw_sha in candidates:
+        resolved = git_resolve_ref_sha(cwd, raw_sha)
+        if not resolved or resolved in checked_shas:
+            continue
+        checked_shas.add(resolved)
+        if commit_has_project_changes(
+            cwd,
+            anchor_sha,
+            resolved,
+            turn_id=clean_turn_id or None,
+            turn_run_ids=turn_run_ids,
+            internal_spec_rel_paths=internal_spec_rel_paths,
+        ):
+            return {"commit_sha": resolved, "source_ref": source_label}
+    return None
+
+
+def _sanitize_preserved_turn_id(turn_id: str) -> str:
+    """Sanitizes `turn_id` into a strictly valid git branch segment under `refs/heads/afk-saved/`."""
+    raw = str(turn_id or "").strip()
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", raw)
+    cleaned = re.sub(r"\.{2,}", ".", cleaned)
+    cleaned = cleaned.strip(".-/")
+    if cleaned.endswith(".lock"):
+        cleaned = cleaned[:-5].rstrip(".-/") or "turn"
+    return cleaned or "turn"
+
+
+def prune_preserved_work_branches(
+    repo_path: Path | str,
+    *,
+    max_keep: int = MAX_PRESERVED_BRANCHES_PER_REPO,
+    keep_branches: Sequence[str] = (),
+) -> Dict[str, List[str]]:
+    """Bounds `refs/heads/afk-saved/*` to at most `max_keep` newest branches, deterministically pruning oldest."""
+    root = Path(repo_path).expanduser().resolve()
+    cwd = str(root)
+    eff_keep = max(1, int(max_keep))
+    keep_set: Set[str] = set()
+    for kb in keep_branches or ():
+        s = str(kb or "").strip()
+        if s.startswith("refs/heads/"):
+            s = s[len("refs/heads/") :]
+        if s:
+            keep_set.add(s)
+
+    ref_res = exec_cmd(
+        [
+            "git",
+            "for-each-ref",
+            "--format=%(refname)\t%(refname:short)\t%(objectname)\t%(committerdate:unix)",
+            f"refs/heads/{PRESERVED_BRANCH_PREFIX}",
+        ],
+        cwd=cwd,
+        timeout_sec=10.0,
+    )
+    if ref_res.get("code") != 0:
+        return {"kept_branches": [], "pruned_branches": []}
+
+    git_dirs = resolve_git_dirs(root)
+    common_dir = git_dirs[1] if git_dirs is not None else (root / ".git")
+
+    entries: List[Tuple[int, int, int, str, str]] = []
+    for line in str(ref_res.get("stdout") or "").splitlines():
+        parts = line.split("\t")
+        if len(parts) < 4:
+            continue
+        full_ref = parts[0].strip()
+        short_name = parts[1].strip()
+        if not full_ref.startswith(f"refs/heads/{PRESERVED_BRANCH_PREFIX}") or not short_name:
+            continue
+        try:
+            committer_unix = int(parts[3].strip())
+        except ValueError:
+            committer_unix = 0
+        mtime_ns = committer_unix * 1_000_000_000
+        loose_ref = common_dir / full_ref
+        if loose_ref.is_file():
+            try:
+                mtime_ns = int(loose_ref.stat().st_mtime_ns)
+            except OSError:
+                pass
+        in_keep = 1 if short_name in keep_set else 0
+        entries.append((in_keep, mtime_ns, committer_unix, short_name, full_ref))
+
+    entries.sort(key=lambda item: (item[0], item[1], item[2], item[3]), reverse=True)
+    kept_entries = entries[:eff_keep]
+    prune_entries = entries[eff_keep:]
+
+    kept_branches = [item[3] for item in kept_entries]
+    pruned_branches: List[str] = []
+    for _in_keep, _mtime_ns, _cu, short_name, full_ref in prune_entries:
+        if not full_ref.startswith(f"refs/heads/{PRESERVED_BRANCH_PREFIX}"):
+            continue
+        del_res = exec_cmd(["git", "update-ref", "-d", full_ref], cwd=cwd, timeout_sec=8.0)
+        if del_res.get("code") == 0:
+            pruned_branches.append(short_name)
+
+    return {"kept_branches": kept_branches, "pruned_branches": pruned_branches}
+
+
+def preserve_turn_work_branch(
+    *,
+    repo: Mapping[str, Any],
+    turn_id: str,
+    commit_sha: str,
+    max_keep: int = MAX_PRESERVED_BRANCHES_PER_REPO,
+    logger: Any = None,
+) -> Dict[str, Any]:
+    """Creates/updates local `refs/heads/afk-saved/<turn_id>` pointing to `commit_sha` and enforces `<= max_keep` retention."""
+    repo_path = Path(str(repo["local_path"])).expanduser().resolve()
+    cwd = str(repo_path)
+    resolved_sha = git_resolve_ref_sha(cwd, commit_sha)
+    if not resolved_sha:
+        raise AfkStackingInvariantError(
+            f"Cannot preserve work branch for turn '{turn_id}': invalid commit_sha '{commit_sha}'"
+        )
+
+    safe_turn_id = _sanitize_preserved_turn_id(turn_id)
+    branch_name = f"{PRESERVED_BRANCH_PREFIX}{safe_turn_id}"
+    full_ref = f"refs/heads/{branch_name}"
+
+    git_dirs = resolve_git_dirs(repo_path)
+    common_dir = git_dirs[1] if git_dirs is not None else (repo_path / ".git")
+
+    # Capture max existing ref timestamp across `refs/heads/afk-saved/*` for strict monotonic ordering
+    prev_max_ns = 0
+    existing_refs = exec_cmd(
+        [
+            "git",
+            "for-each-ref",
+            "--format=%(refname)\t%(committerdate:unix)",
+            f"refs/heads/{PRESERVED_BRANCH_PREFIX}",
+        ],
+        cwd=cwd,
+        timeout_sec=10.0,
+    )
+    if existing_refs.get("code") == 0:
+        for line in str(existing_refs.get("stdout") or "").splitlines():
+            if "\t" not in line:
+                continue
+            ref_n, cu_raw = line.split("\t", 1)
+            ref_n = ref_n.strip()
+            if not ref_n or ref_n == full_ref:
+                continue
+            try:
+                ts_ns = int(cu_raw.strip()) * 1_000_000_000
+            except ValueError:
+                ts_ns = 0
+            loose_p = common_dir / ref_n
+            if loose_p.is_file():
+                try:
+                    ts_ns = int(loose_p.stat().st_mtime_ns)
+                except OSError:
+                    pass
+            if ts_ns > prev_max_ns:
+                prev_max_ns = ts_ns
+
+    upd = exec_cmd(["git", "update-ref", full_ref, resolved_sha], cwd=cwd, timeout_sec=10.0)
+    if upd.get("code") != 0:
+        raise AfkStackingInvariantError(
+            f"Failed creating preserved recovery branch '{branch_name}' at '{resolved_sha}': "
+            f"{upd.get('stderr') or upd.get('stdout') or 'unknown git error'}"
+        )
+
+    # Best-effort strictly monotonic nanosecond mtime on loose ref so rapid back-to-back failures prune oldest-first
+    new_loose_ref = common_dir / full_ref
+    if new_loose_ref.is_file():
+        try:
+            cur_ns = int(new_loose_ref.stat().st_mtime_ns)
+            if cur_ns <= prev_max_ns:
+                bumped_ns = prev_max_ns + 1_000_000
+                os.utime(new_loose_ref, ns=(bumped_ns, bumped_ns))
+        except OSError:
+            pass
+
+    prune_res = prune_preserved_work_branches(
+        repo_path,
+        max_keep=max_keep,
+        keep_branches=(branch_name,),
+    )
+    if logger is not None and hasattr(logger, "info"):
+        logger.info(
+            f"[stacking] Preserved verified commit {resolved_sha[:10]} on local branch '{branch_name}' "
+            f"(kept={len(prune_res['kept_branches'])}, pruned={len(prune_res['pruned_branches'])})"
+        )
+
+    return {
+        "preserved_branch": branch_name,
+        "preserved_commit_sha": resolved_sha,
+        "kept_branches": prune_res["kept_branches"],
+        "pruned_branches": prune_res["pruned_branches"],
+    }
 
 
 def _archive_and_strip_scratch_from_staged(

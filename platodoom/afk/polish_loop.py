@@ -17,6 +17,7 @@ import threading
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set
 
+from platodoom.afk.blackboard import HarnessBootstrapError, bootstrap_shims
 from platodoom.afk.control_plane import (
     run_orchestrator_recovery_stage,
     run_orchestrator_stage,
@@ -24,6 +25,7 @@ from platodoom.afk.control_plane import (
 )
 from platodoom.afk.evaluation_cascade import run_stage_a_fast_gate, run_stage_b_live_capture
 from platodoom.afk.git_gh import git_resolve_ref_sha
+from platodoom.afk.git_stacking import commit_has_project_changes
 from platodoom.afk.holdout_checklist import (
     append_holdout_regression_checks,
     assert_visible_text_clean_of_holdout,
@@ -59,6 +61,27 @@ def resolve_max_polish_rounds(
     return 3
 
 
+def _pin_turn_checkpoint_ref(
+    repo_local_path: Path | str,
+    turn_id: str,
+    leaf: str,
+    commit_sha: str,
+) -> str:
+    """Pins `refs/afk-checkpoints/<turn_id>/<leaf>` to `commit_sha`, failing fast on git ref update error."""
+    ref_name = f"refs/afk-checkpoints/{turn_id}/{leaf}"
+    res = exec_cmd(
+        ["git", "update-ref", ref_name, commit_sha],
+        cwd=str(Path(repo_local_path).expanduser().resolve()),
+        timeout_sec=10.0,
+    )
+    if res.get("code") != 0:
+        raise RuntimeError(
+            f"Failed pinning checkpoint ref '{ref_name}' -> '{commit_sha}': "
+            f"{res.get('stderr') or res.get('stdout') or 'unknown git error'}"
+        )
+    return ref_name
+
+
 def create_round_checkpoint(
     *,
     repo_local_path: Path | str,
@@ -71,12 +94,7 @@ def create_round_checkpoint(
     evidence_dir: str,
 ) -> Dict[str, Any]:
     """Pins a GC-safe Git ref `refs/afk-checkpoints/<turn_id>/round-<N>` pointing to `commit_sha`."""
-    ref_name = f"refs/afk-checkpoints/{turn_id}/round-{round_num}"
-    exec_cmd(
-        ["git", "update-ref", ref_name, commit_sha],
-        cwd=str(Path(repo_local_path).expanduser().resolve()),
-        timeout_sec=10.0,
-    )
+    ref_name = _pin_turn_checkpoint_ref(repo_local_path, turn_id, f"round-{round_num}", commit_sha)
     return {
         "round_num": int(round_num),
         "ref_name": ref_name,
@@ -357,6 +375,7 @@ def run_satisfaction_polish_loop(
     max_rounds = resolve_max_polish_rounds(cli_override=max_polish_rounds, repo=repo, settings=settings)
 
     best_checkpoint: Optional[Dict[str, Any]] = None
+    latest_verified_commit_sha: Optional[str] = None
     rounds_meta: List[Dict[str, Any]] = []
     promotion_history: List[Dict[str, Any]] = []
     judge_conv_ids: List[str] = []
@@ -395,8 +414,26 @@ def run_satisfaction_polish_loop(
                 break
             reset_target = best_checkpoint["commit_sha"] if best_checkpoint is not None else anchor_sha
             if reset_target:
-                exec_cmd(["git", "reset", "--hard", reset_target], cwd=str(eff_wt), timeout_sec=15.0)
-                exec_cmd(["git", "clean", "-fd"], cwd=str(eff_wt), timeout_sec=15.0)
+                rst = exec_cmd(["git", "reset", "--hard", reset_target], cwd=str(eff_wt), timeout_sec=15.0)
+                if rst.get("code") != 0:
+                    raise HarnessBootstrapError(
+                        f"Round {r_num} worktree git reset --hard '{reset_target}' failed: "
+                        f"{rst.get('stderr') or rst.get('stdout') or 'unknown error'}",
+                        code="HARNESS_BOOTSTRAP_ERROR",
+                        repo_dir=str(eff_wt),
+                        missing_or_invalid=[f"git reset --hard {reset_target}"],
+                    )
+                cln = exec_cmd(["git", "clean", "-fd"], cwd=str(eff_wt), timeout_sec=15.0)
+                if cln.get("code") != 0:
+                    raise HarnessBootstrapError(
+                        f"Round {r_num} worktree git clean -fd failed: "
+                        f"{cln.get('stderr') or cln.get('stdout') or 'unknown error'}",
+                        code="HARNESS_BOOTSTRAP_ERROR",
+                        repo_dir=str(eff_wt),
+                        missing_or_invalid=["git clean -fd"],
+                    )
+            # Re-materialize & physically verify 0o755 shims + <common_dir>/info/exclude before Round N >= 2 dispatch
+            bootstrap_shims(eff_wt)
 
         holdout_doc = load_holdout_checklist(holdout_path)
 
@@ -424,6 +461,18 @@ def run_satisfaction_polish_loop(
         all_agent_conv_ids.extend(eng_res.get("agent_conversation_ids") or ())
         all_plato_session_dirs.extend(eng_res.get("platodoom_session_dirs") or ())
         all_provider_attr.extend(eng_res.get("provider_attribution") or ())
+
+        # Pin post-engine implementation checkpoint BEFORE Stage A or any Round R+1 reset can overwrite eff_wt
+        post_eng_sha = git_resolve_ref_sha(eff_wt, "HEAD") or ""
+        if post_eng_sha and commit_has_project_changes(
+            repo_local_path,
+            anchor_sha or None,
+            post_eng_sha,
+            turn_id=turn_id,
+            turn_run_ids=turn_run_ids,
+        ):
+            _pin_turn_checkpoint_ref(repo_local_path, turn_id, f"round-{r_num}-impl", post_eng_sha)
+            latest_verified_commit_sha = post_eng_sha
 
         # 2. Stage A Deterministic Fast Gate
         stage_a = run_stage_a_fast_gate(
@@ -490,6 +539,18 @@ def run_satisfaction_polish_loop(
                 escalation_note = rec.get("human_note") or rec.get("diagnosis") or last_failure
                 break
             continue
+
+        # Pin verified Stage A checkpoint BEFORE Stage B / Stage C execute
+        stage_a_sha = str(stage_a.get("head_sha") or post_eng_sha or "").strip()
+        if stage_a_sha and commit_has_project_changes(
+            repo_local_path,
+            anchor_sha or None,
+            stage_a_sha,
+            turn_id=turn_id,
+            turn_run_ids=turn_run_ids,
+        ):
+            _pin_turn_checkpoint_ref(repo_local_path, turn_id, f"round-{r_num}-stage-a", stage_a_sha)
+            latest_verified_commit_sha = stage_a_sha
 
         # 3. Stage B Live Runtime Capture
         stage_b = run_stage_b_live_capture(
@@ -664,6 +725,9 @@ def run_satisfaction_polish_loop(
     return {
         "status": final_loop_status,
         "best_checkpoint": best_checkpoint,
+        "latest_verified_commit_sha": (
+            best_checkpoint["commit_sha"] if best_checkpoint is not None else latest_verified_commit_sha
+        ),
         "total_rounds_run": len(rounds_meta),
         "rounds": rounds_meta,
         "judge_conversation_ids": judge_conv_ids,

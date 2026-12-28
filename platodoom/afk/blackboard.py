@@ -12,6 +12,7 @@ import datetime as _dt
 import http.client
 import json
 import os
+import shlex
 import stat
 import sys
 import threading
@@ -21,7 +22,35 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
-from platodoom.rsi.fs_utils import ensure_dir_cached, write_atomic_json
+from platodoom.afk.local_watchers import resolve_git_dirs
+from platodoom.rsi.fs_utils import ensure_dir_cached, write_atomic, write_atomic_json
+
+REQUIRED_SHIM_NAMES: Tuple[str, ...] = ("blackboard", "context-manifest")
+REQUIRED_SHIM_MODE: int = (
+    stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH
+)
+_SHIM_BOOTSTRAP_LOCK = threading.RLock()
+
+
+class HarnessBootstrapError(RuntimeError):
+    """Fail-fast typed infrastructure error when Sandcastle harness shims cannot be materialized or verified."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "HARNESS_BOOTSTRAP_ERROR",
+        repo_dir: Optional[str] = None,
+        missing_or_invalid: Sequence[str] = (),
+    ) -> None:
+        eff_code = str(code or "HARNESS_BOOTSTRAP_ERROR").strip() or "HARNESS_BOOTSTRAP_ERROR"
+        clean_msg = str(message or "").strip()
+        if eff_code not in clean_msg:
+            clean_msg = f"[{eff_code}] {clean_msg}" if clean_msg else f"[{eff_code}] Harness bootstrap failed"
+        super().__init__(clean_msg)
+        self.code: str = eff_code
+        self.repo_dir: Optional[str] = str(repo_dir) if repo_dir is not None else None
+        self.missing_or_invalid: List[str] = [str(item) for item in (missing_or_invalid or ())]
 
 
 def _utc_now_iso() -> str:
@@ -195,6 +224,7 @@ class BlackboardServer:
         }
         self._entries.append(rec)
         try:
+            ensure_dir_cached(self.log_dir)
             with open(self.events_path, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
             try:
@@ -476,58 +506,130 @@ class BlackboardServer:
             return 200, self._envelope_locked(agent=agent, status="DONE_ACCEPTED", published=pub)
 
 
-def bootstrap_shims(repo_dir: Path | str) -> Dict[str, Path]:
-    """Writes `.sandcastle/bin/blackboard` and `.sandcastle/bin/context-manifest` shims (git-excluded)."""
+def _ensure_sandcastle_git_excluded(root: Path) -> Optional[Path]:
+    """Ensures `.sandcastle/` is excluded in `<common_dir>/info/exclude` (works for main repos AND linked worktrees)."""
+    git_dirs = resolve_git_dirs(root)
+    if git_dirs is None:
+        return None
+    _git_dir, common_dir = git_dirs
+    exclude_file = common_dir / "info" / "exclude"
+    try:
+        existing = exclude_file.read_text(encoding="utf-8", errors="replace") if exclude_file.is_file() else ""
+        lines = [ln.strip() for ln in existing.splitlines()]
+        if ".sandcastle/" not in lines:
+            ensure_dir_cached(exclude_file.parent)
+            new_text = (existing.rstrip("\n") + "\n.sandcastle/\n") if existing.strip() else ".sandcastle/\n"
+            write_atomic(exclude_file, new_text, fsync_dir=False)
+    except OSError as exc:
+        raise HarnessBootstrapError(
+            f"Failed updating git exclude file '{exclude_file}' for '.sandcastle/': {exc}",
+            code="HARNESS_BOOTSTRAP_ERROR",
+            repo_dir=str(root),
+            missing_or_invalid=[str(exclude_file)],
+        ) from exc
+    return exclude_file
+
+
+def verify_harness_shims_ready(repo_dir: Path | str) -> Dict[str, Path]:
+    """Pure read-only physical disk check asserting all required `0o755` executable shims exist under `.sandcastle/bin/`."""
     root = Path(repo_dir).expanduser().resolve()
     bin_dir = root / ".sandcastle" / "bin"
-    ensure_dir_cached(bin_dir)
+    problems: List[str] = []
 
-    py_exe = sys.executable or "python3"
-    bb_shim = bin_dir / "blackboard"
-    bb_shim.write_text(
-        f"#!/bin/sh\nexec \"{py_exe}\" -m platodoom.afk.blackboard \"$@\"\n",
-        encoding="utf-8",
-    )
-    os.chmod(bb_shim, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)
+    if not root.is_dir():
+        problems.append(f"repo_dir missing or not a directory: {root}")
+    elif not bin_dir.is_dir():
+        problems.append(f"shim bin directory missing or not a directory: {bin_dir}")
+    else:
+        for name in REQUIRED_SHIM_NAMES:
+            shim = bin_dir / name
+            try:
+                st = shim.stat()
+            except OSError as exc:
+                problems.append(f"{name}: missing or unreadable ({exc})")
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                problems.append(f"{name}: not a regular file")
+                continue
+            if st.st_size <= 0:
+                problems.append(f"{name}: empty file (0 bytes)")
+                continue
+            mode = stat.S_IMODE(st.st_mode)
+            if (mode & REQUIRED_SHIM_MODE) != REQUIRED_SHIM_MODE or not os.access(shim, os.X_OK | os.R_OK):
+                problems.append(f"{name}: invalid mode {oct(mode)} or non-executable (expected 0o755)")
+                continue
+            try:
+                with open(shim, "rb") as fh:
+                    head = fh.read(2)
+            except OSError as exc:
+                problems.append(f"{name}: unreadable ({exc})")
+                continue
+            if head != b"#!":
+                problems.append(f"{name}: missing '#!' shebang header")
 
-    cm_shim = bin_dir / "context-manifest"
-    cm_shim.write_text(
-        "#!/bin/sh\necho \"context-manifest ready\"\n",
-        encoding="utf-8",
-    )
-    os.chmod(cm_shim, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)
-
-    # Ensure `.sandcastle/` is in `.git/info/exclude` without modifying tracked `.gitignore`
-    dot_git = root / ".git"
-    git_dir: Optional[Path] = None
-    if dot_git.is_dir():
-        git_dir = dot_git
-    elif dot_git.is_file():
-        try:
-            raw = dot_git.read_text(encoding="utf-8", errors="replace").strip()
-            if raw.lower().startswith("gitdir:"):
-                gd = Path(raw.split(":", 1)[1].strip())
-                git_dir = gd if gd.is_absolute() else (root / gd).resolve()
-        except OSError:
-            git_dir = None
-    if git_dir is not None:
-        info_dir = git_dir / "info"
-        exclude_file = info_dir / "exclude"
-        try:
-            info_dir.mkdir(parents=True, exist_ok=True)
-            existing = exclude_file.read_text(encoding="utf-8") if exclude_file.is_file() else ""
-            lines = existing.splitlines()
-            if ".sandcastle/" not in lines:
-                new_text = (existing.rstrip("\n") + "\n.sandcastle/\n") if existing.strip() else ".sandcastle/\n"
-                exclude_file.write_text(new_text, encoding="utf-8")
-        except OSError:
-            pass
+    if problems:
+        raise HarnessBootstrapError(
+            f"Harness shims not ready under '{bin_dir}': {'; '.join(problems)}",
+            code="HARNESS_BOOTSTRAP_ERROR",
+            repo_dir=str(root),
+            missing_or_invalid=problems,
+        )
 
     return {
         "shim_bin_dir": bin_dir,
-        "blackboard_shim": bb_shim,
-        "context_manifest_shim": cm_shim,
+        "blackboard_shim": bin_dir / "blackboard",
+        "context_manifest_shim": bin_dir / "context-manifest",
     }
+
+
+def bootstrap_shims(repo_dir: Path | str) -> Dict[str, Path]:
+    """Atomically writes `0o755` `.sandcastle/bin/{blackboard,context-manifest}` shims, updates `<common_dir>/info/exclude`, and verifies disk readiness."""
+    with _SHIM_BOOTSTRAP_LOCK:
+        root = Path(repo_dir).expanduser().resolve()
+        if not root.is_dir():
+            raise HarnessBootstrapError(
+                f"Cannot bootstrap harness shims: repo_dir does not exist or is not a directory: {root}",
+                code="HARNESS_BOOTSTRAP_ERROR",
+                repo_dir=str(root),
+                missing_or_invalid=[str(root)],
+            )
+        bin_dir = root / ".sandcastle" / "bin"
+        try:
+            ensure_dir_cached(bin_dir)
+        except OSError as exc:
+            raise HarnessBootstrapError(
+                f"Failed creating shim directory '{bin_dir}': {exc}",
+                code="HARNESS_BOOTSTRAP_ERROR",
+                repo_dir=str(root),
+                missing_or_invalid=[str(bin_dir)],
+            ) from exc
+
+        py_exe = sys.executable or "python3"
+        shim_specs = (
+            (
+                "blackboard",
+                f"#!/bin/sh\nexec {shlex.quote(py_exe)} -m platodoom.afk.blackboard \"$@\"\n",
+            ),
+            (
+                "context-manifest",
+                "#!/bin/sh\necho \"context-manifest ready\"\n",
+            ),
+        )
+        for name, content in shim_specs:
+            shim_path = bin_dir / name
+            try:
+                write_atomic(shim_path, content, fsync_dir=False, mode=REQUIRED_SHIM_MODE)
+                os.chmod(shim_path, REQUIRED_SHIM_MODE)
+            except OSError as exc:
+                raise HarnessBootstrapError(
+                    f"Failed materializing harness shim '{shim_path}': {exc}",
+                    code="HARNESS_BOOTSTRAP_ERROR",
+                    repo_dir=str(root),
+                    missing_or_invalid=[str(shim_path)],
+                ) from exc
+
+        _ensure_sandcastle_git_excluded(root)
+        return verify_harness_shims_ready(root)
 
 
 def _http_call(base_url: str, method: str, path: str, body: Optional[Mapping[str, Any]] = None) -> Tuple[int, Dict[str, Any]]:

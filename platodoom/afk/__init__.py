@@ -131,6 +131,7 @@ from platodoom.afk.sleep_wake import (
     throw_if_operational_interruption,
 )
 from platodoom.afk.state import (
+    MAX_PRESERVED_WORK_BRANCHES_PER_REPO,
     PidLockContentionError,
     PidLockHandle,
     acquire_exclusive_pid_lock,
@@ -143,6 +144,7 @@ from platodoom.afk.state import (
     mark_spec_completed,
     mark_task_skipped,
     record_chore_run,
+    record_preserved_work_branch,
     record_repo_served,
     record_shipped_judge_turn,
     record_task_attempt,
@@ -229,7 +231,13 @@ from platodoom.afk.appliance import (
     start_afk_daemon,
     write_daemon_status,
 )
-from platodoom.afk.blackboard import BlackboardServer, bootstrap_shims
+from platodoom.afk.blackboard import (
+    REQUIRED_SHIM_NAMES,
+    BlackboardServer,
+    HarnessBootstrapError,
+    bootstrap_shims,
+    verify_harness_shims_ready,
+)
 from platodoom.afk.control_plane import (
     ControlPlaneOutputError,
     is_transient_infra_error,
@@ -258,11 +266,17 @@ from platodoom.afk.evaluation_cascade import (
     run_stage_b_live_capture,
 )
 from platodoom.afk.git_stacking import (
+    MAX_PRESERVED_BRANCHES_PER_REPO,
+    PRESERVED_BRANCH_PREFIX,
     AfkStackingInvariantError,
     cleanup_turn_worktree,
+    commit_has_project_changes,
     is_factory_scratch_path,
     is_holdout_leak_path,
+    preserve_turn_work_branch,
     provision_turn_worktree,
+    prune_preserved_work_branches,
+    resolve_latest_preservable_commit,
     stack_verified_turn_and_update_pr,
     sync_repo_afk_branch_before_turn,
 )
@@ -531,17 +545,28 @@ __all__ = [
     "BlackboardServer",
     "ControlPlaneOutputError",
     "EngineConfigError",
+    "HarnessBootstrapError",
     "HoldoutIsolationError",
     "IDLE_TIMEOUT_SECONDS",
+    "MAX_PRESERVED_BRANCHES_PER_REPO",
+    "MAX_PRESERVED_WORK_BRANCHES_PER_REPO",
+    "PRESERVED_BRANCH_PREFIX",
     "PlatodoomRunnerError",
     "QualityContractError",
     "QualityContractTamperedError",
+    "REQUIRED_SHIM_NAMES",
     "ReadOnlyViolationError",
+    "bootstrap_shims",
     "collect_afk_status_snapshot",
+    "commit_has_project_changes",
     "drain_afk_queue",
     "ensure_repo_quality_contract",
     "execute_turn_for_signal",
     "generate_dual_checklists",
+    "preserve_turn_work_branch",
+    "prune_preserved_work_branches",
+    "record_preserved_work_branch",
+    "resolve_latest_preservable_commit",
     "run_afk_cycle",
     "run_afk_preflight",
     "run_configured_pipeline",
@@ -549,5 +574,6 @@ __all__ = [
     "run_single_spec_turn",
     "start_afk_daemon",
     "stop_afk_daemon",
+    "verify_harness_shims_ready",
     "verify_quality_contract_immutable",
 ]

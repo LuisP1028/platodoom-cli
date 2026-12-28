@@ -56,6 +56,8 @@ def _is_ignored_ref_relpath(rel_posix: str, afk_branch: str) -> bool:
         return True
     if "/afk-turn/" in f"/{rel_posix}" or rel_posix.startswith("afk-turn/"):
         return True
+    if "/afk-saved/" in f"/{rel_posix}" or rel_posix.startswith("afk-saved/"):
+        return True
     if "/agent/" in f"/{rel_posix}" or rel_posix.startswith("agent/"):
         return True
     if afk_branch and (
