@@ -26,6 +26,7 @@ from platodoom.afk.paths import (
     VALID_PROVIDER_MODES,
 )
 from platodoom.catalog import get_merged_model_catalog, is_vision_capable_model
+from platodoom.rsi.omp_runner import extract_live_endpoint_vision
 
 _PLATODOOM_ALIAS_SYNTAX_RE = re.compile(r"^(?:platodoom:)?[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$")
 _MULTI_PROVIDER_FIELD_PREFIXES: Tuple[str, ...] = (
@@ -157,8 +158,24 @@ def is_model_vision_capable(
     model_alias: str,
     *,
     config: Optional[Dict[str, Any]] = None,
+    live_model_record: Optional[Mapping[str, Any]] = None,
+    health: Optional[Mapping[str, Any]] = None,
+    live_metadata: Optional[Any] = None,
 ) -> bool:
-    """Delegates vision capability checks to `platodoom.catalog.is_vision_capable_model`."""
+    """Checks vision capability prioritizing live endpoint metadata over static catalog assumptions.
+
+    When any live metadata (`live_model_record`, `health`, or `live_metadata`) carries an
+    authoritative boolean (`vision`, `warm_vision_enabled`, or `input_modalities`), that live
+    server value ALWAYS overrides `platodoom.catalog.is_vision_capable_model`.
+    """
+    if live_model_record is not None or health is not None or live_metadata is not None:
+        live_vis, _ = extract_live_endpoint_vision(
+            live_model_record,
+            health=health,
+            session_meta=live_metadata,
+        )
+        if isinstance(live_vis, bool):
+            return live_vis
     cleaned = extract_platodoom_alias(model_alias)
     if not cleaned or cleaned.lower() == "active":
         return False
@@ -361,11 +378,29 @@ def collect_live_colab_status_summary(
             owner_slug = str(lease_info.get("owner_session_slug") or owner_slug).strip()
         session_slug = str(sess.get("session_slug") or sess.get("slug") or "").strip()
 
+        live_rec = sess.get("live_model_record") if isinstance(sess.get("live_model_record"), Mapping) else None
+        live_health = sess.get("health") if isinstance(sess.get("health"), Mapping) else None
+        live_vis, live_mods = extract_live_endpoint_vision(
+            live_rec,
+            health=live_health,
+            session_meta=sess,
+        )
+        if isinstance(live_vis, bool):
+            eff_vision = live_vis
+            vision_source = "live"
+        else:
+            eff_vision = is_model_vision_capable(model_alias) if model_alias else False
+            vision_source = "catalog"
+        eff_mods = list(live_mods) if live_mods is not None else (["text", "image"] if eff_vision else ["text"])
+
         item = {
             "session_slug": session_slug,
             "model_alias": model_alias or "unknown",
             "gpu_tier": str(sess.get("gpu_tier") or sess.get("gpu") or "unknown"),
-            "vision_capable": is_model_vision_capable(model_alias) if model_alias else False,
+            "vision_capable": eff_vision,
+            "input_modalities": eff_mods,
+            "vision_source": vision_source,
+            "endpoint_url": endpoint_url or None,
             "status": status_val,
             "gpu_role": str(sess.get("gpu_role") or "primary"),
             "active_borrower_count": borrower_count,
@@ -422,6 +457,38 @@ def _extract_probe_model_alias(
     return None
 
 
+def _extract_probe_live_vision(
+    probe_res: Mapping[str, Any],
+    *,
+    preferred_model: Optional[str] = None,
+    session_meta: Any = None,
+) -> Tuple[Optional[bool], Optional[List[str]], Optional[Dict[str, Any]]]:
+    """Extracts matched live model record, vision boolean, and input_modalities from a probe response."""
+    details = probe_res.get("model_details") if isinstance(probe_res.get("model_details"), Mapping) else {}
+    served = [str(m).strip() for m in (probe_res.get("served_models") or probe_res.get("models") or ()) if str(m).strip()]
+    matched_rec: Optional[Dict[str, Any]] = None
+    pref_clean = extract_platodoom_alias(preferred_model or "").lower()
+    if pref_clean and pref_clean not in ("active", "selected"):
+        for mid, rec in details.items():
+            if not isinstance(rec, Mapping):
+                continue
+            if str(mid).strip().lower() == pref_clean or str(rec.get("root") or "").strip().lower() == pref_clean:
+                matched_rec = dict(rec)
+                break
+    if matched_rec is None and served:
+        rec0 = details.get(served[0])
+        if isinstance(rec0, Mapping):
+            matched_rec = dict(rec0)
+    if matched_rec is None and details:
+        first_rec = next((v for v in details.values() if isinstance(v, Mapping)), None)
+        if first_rec is not None:
+            matched_rec = dict(first_rec)
+
+    health = probe_res.get("health") if isinstance(probe_res.get("health"), Mapping) else None
+    vis, mods = extract_live_endpoint_vision(matched_rec, health=health, session_meta=session_meta)
+    return vis, mods, matched_rec
+
+
 def probe_warm_colab_recovery(
     settings: Optional[Mapping[str, Any]],
     repos: Sequence[Mapping[str, Any]] = (),
@@ -444,6 +511,9 @@ def probe_warm_colab_recovery(
             "endpoint_url": None,
             "model_alias": None,
             "gpu_tier": None,
+            "vision": None,
+            "input_modalities": None,
+            "live_model_record": None,
             "elapsed_ms": 0.0,
         }
 
@@ -476,17 +546,24 @@ def probe_warm_colab_recovery(
             except Exception:
                 probe = {"ok": False}
             if probe.get("ok"):
+                m_alias = _extract_probe_model_alias(
+                    probe, getattr(active_session, "active_model", None)
+                )
+                live_vis, live_mods, live_rec = _extract_probe_live_vision(
+                    probe, preferred_model=m_alias, session_meta=active_session
+                )
                 return {
                     "available": True,
                     "skipped_pure_agy": False,
                     "source": "active_session",
                     "endpoint_url": sess_url,
-                    "model_alias": _extract_probe_model_alias(
-                        probe, getattr(active_session, "active_model", None)
-                    ),
+                    "model_alias": m_alias,
                     "gpu_tier": _extract_probe_gpu_tier(
                         probe, getattr(active_session, "gpu_tier", None)
                     ),
+                    "vision": live_vis,
+                    "input_modalities": live_mods,
+                    "live_model_record": live_rec,
                     "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                 }
 
@@ -516,13 +593,20 @@ def probe_warm_colab_recovery(
         except Exception:
             probe = {"ok": False}
         if probe.get("ok"):
+            m_alias = _extract_probe_model_alias(probe, eff_prov.get("platodoom_model"))
+            live_vis, live_mods, live_rec = _extract_probe_live_vision(
+                probe, preferred_model=m_alias
+            )
             return {
                 "available": True,
                 "skipped_pure_agy": False,
                 "source": "configured_endpoint",
                 "endpoint_url": cfg_url,
-                "model_alias": _extract_probe_model_alias(probe, eff_prov.get("platodoom_model")),
+                "model_alias": m_alias,
                 "gpu_tier": _extract_probe_gpu_tier(probe, None),
+                "vision": live_vis,
+                "input_modalities": live_mods,
+                "live_model_record": live_rec,
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             }
 
@@ -555,6 +639,17 @@ def probe_warm_colab_recovery(
                 cand_gpu = str(cand.get("gpu_tier") or cand.get("gpu_type") or "").strip() or None
                 if cand_gpu and cand_gpu.lower() in ("unknown", "auto"):
                     cand_gpu = None
+                cand_rec = (
+                    dict(cand["live_model_record"])
+                    if isinstance(cand.get("live_model_record"), Mapping)
+                    else None
+                )
+                cand_health = cand.get("health") if isinstance(cand.get("health"), Mapping) else None
+                live_vis, live_mods = extract_live_endpoint_vision(
+                    cand_rec,
+                    health=cand_health,
+                    session_meta=cand,
+                )
                 return {
                     "available": True,
                     "skipped_pure_agy": False,
@@ -562,6 +657,9 @@ def probe_warm_colab_recovery(
                     "endpoint_url": normalize_colab_endpoint_url(str(cand["endpoint_url"])),
                     "model_alias": extract_platodoom_alias(cand_model) or cand_model or None,
                     "gpu_tier": cand_gpu,
+                    "vision": live_vis,
+                    "input_modalities": live_mods,
+                    "live_model_record": cand_rec,
                     "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                 }
         except Exception:
@@ -574,6 +672,9 @@ def probe_warm_colab_recovery(
         "endpoint_url": None,
         "model_alias": None,
         "gpu_tier": None,
+        "vision": None,
+        "input_modalities": None,
+        "live_model_record": None,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }
 

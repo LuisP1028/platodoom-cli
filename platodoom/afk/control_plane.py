@@ -12,7 +12,7 @@ import os
 import re
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from platodoom.afk.config_schema import (
     build_exploratory_qa_json_schema,
@@ -36,6 +36,8 @@ from platodoom.afk.gui_runtime import (
 from platodoom.afk.llm_runner import (
     ControlPlaneOutputError,
     compute_orchestrator_allowed_models,
+    resolve_live_colab_capabilities,
+    resolve_role_dispatch_target,
     run_colab_turn,
     run_structured_control_plane_turn,
 )
@@ -46,7 +48,8 @@ from platodoom.afk.paths import (
     resolve_afk_paths,
 )
 from platodoom.afk.process_groups import teardown_process_group
-from platodoom.afk.sandcastle_engine import run_configured_pipeline
+from platodoom.afk.provider_status import resolve_effective_provider_config
+from platodoom.afk.sandcastle_engine import adapt_run_config_for_live_vision, run_configured_pipeline
 from platodoom.afk.sleep_wake import throw_if_operational_interruption
 from platodoom.afk.state import mark_task_skipped, record_task_attempt
 from platodoom.afk.suggestions import publish_suggestion_card
@@ -557,6 +560,46 @@ def run_spec_review_stage(
     }
 
 
+def _resolve_orchestrator_allowed_roles(
+    *,
+    settings: Mapping[str, Any],
+    repo: Mapping[str, Any],
+    active_session: Any = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Tuple[Tuple[str, ...], Optional[str], Dict[str, Any]]:
+    """Filters image-dependent vision roles out of Orchestrator `ALLOWED_ROLES` on live text-only Colab."""
+    eff = resolve_effective_provider_config(settings, repo)
+    if eff["provider_mode"] == "agy":
+        return AFK_ALLOWED_ROLES, None, {
+            "effective_vision_capable": True,
+            "live_vision_capable": True,
+            "source": "pure_agy",
+        }
+    cap = resolve_live_colab_capabilities(
+        settings=settings,
+        repo=repo,
+        active_session=active_session,
+        env=env,
+    )
+    if not bool(cap.get("effective_vision_capable")):
+        filtered = tuple(
+            r for r in AFK_ALLOWED_ROLES if r not in ("visual-implementer", "visual-tester")
+        )
+        live_model_label = str(cap.get("live_model") or eff["platodoom_model"] or "active")
+        mods_label = json.dumps(cap.get("input_modalities") or ["text"])
+        text_only_note = (
+            "\n\n## Live Colab Vision Constraint (Text-Only Mode)\n"
+            f"The active live Colab endpoint (`{live_model_label}`, `vision: false`, "
+            f"`input_modalities: {mods_label}`) is strictly text-only. "
+            "`visual-implementer` and `visual-tester` have been excluded from `ALLOWED_ROLES`. "
+            "Select coding implementers (e.g., `architecture-implementer`) paired with "
+            "text-compatible `e2e-validator` for Stage 4 Playwright E2E verification. "
+            "Never request cross-provider fallbacks.\n"
+        )
+        return filtered, text_only_note, cap
+    return AFK_ALLOWED_ROLES, None, cap
+
+
 def run_orchestrator_stage(
     *,
     signal: Optional[Mapping[str, Any]],
@@ -589,6 +632,12 @@ def run_orchestrator_stage(
     max_agents_cap = _effective_turn_max_agents(signal=signal, repo=repo, settings=settings)
     max_iter_cap = resolve_max_pipeline_iterations_cap(settings)
     parsed_qc = quality_contract.get("parsed") if isinstance(quality_contract.get("parsed"), Mapping) else {}
+    eff_allowed_roles, vision_note, vision_cap = _resolve_orchestrator_allowed_roles(
+        settings=settings,
+        repo=repo,
+        active_session=active_session,
+        env=env,
+    )
 
     template = load_control_plane_prompt("orchestrator", paths=eff_paths)
     prompt = render_prompt_template(
@@ -602,16 +651,18 @@ def run_orchestrator_stage(
             "TRIAGE_JSON_PATH": str(triage_verdict_path),
             "QUALITY_MD_PATH": str(quality_contract.get("quality_path") or eff_wt / "QUALITY.md"),
             "QUALITY_TIER": str(parsed_qc.get("quality_tier") or "production"),
-            "ALLOWED_ROLES": ", ".join(AFK_ALLOWED_ROLES),
+            "ALLOWED_ROLES": ", ".join(eff_allowed_roles),
             "ALLOWED_MODELS": ", ".join(allowed_models),
             "HOST_MCP_SERVERS": ", ".join(host_mcps) if host_mcps else "(none)",
             "MAX_AGENTS_CAP": str(max_agents_cap),
             "MAX_PIPELINE_ITERATIONS_CAP": str(max_iter_cap),
         },
     )
+    if vision_note:
+        prompt = prompt.rstrip() + vision_note
 
     schema_obj = build_orchestrator_json_schema(
-        allowed_roles=AFK_ALLOWED_ROLES,
+        allowed_roles=eff_allowed_roles,
         allowed_models=allowed_models,
         allowed_mcp_servers=host_mcps,
         max_pipeline_iterations_cap=max_iter_cap,
@@ -655,6 +706,16 @@ def run_orchestrator_stage(
     )
 
     run_config = dict(res["parsed"])
+    if not bool(vision_cap.get("effective_vision_capable")):
+        run_config, _ = adapt_run_config_for_live_vision(
+            run_config,
+            settings=settings,
+            repo=repo,
+            max_agents_cap=max_agents_cap,
+            active_session=active_session,
+            env=env,
+            logger=logger,
+        )
     # Ensure seed_path points at the actual seed file
     run_config["seed_path"] = str(seed_path)
     config_path = eff_run_dir / f"{label}-config.json"
@@ -671,6 +732,7 @@ def run_orchestrator_stage(
         "max_pipeline_iterations_cap": max_iter_cap,
         "allowed_models": allowed_models,
         "host_mcp_servers": host_mcps,
+        "allowed_roles": list(eff_allowed_roles),
     }
 
 
@@ -705,6 +767,12 @@ def run_orchestrator_recovery_stage(
     allowed_models = model_info["allowed_models"]
     max_agents_cap = _effective_turn_max_agents(signal=signal, repo=repo, settings=settings)
     max_iter_cap = resolve_max_pipeline_iterations_cap(settings)
+    eff_allowed_roles, vision_note, vision_cap = _resolve_orchestrator_allowed_roles(
+        settings=settings,
+        repo=repo,
+        active_session=active_session,
+        env=env,
+    )
 
     prompt = "\n".join(
         [
@@ -718,14 +786,17 @@ def run_orchestrator_recovery_stage(
             "Failing output excerpt:",
             str(failing_output or "")[:3000],
             "",
-            f"Allowed roles (max {max_agents_cap}): {', '.join(AFK_ALLOWED_ROLES)}",
+            f"Allowed roles (max {max_agents_cap}): {', '.join(eff_allowed_roles)}",
             f"Allowed models: {', '.join(allowed_models)}",
             f"Max pipeline iterations cap: {max_iter_cap}",
             "Return JSON with action ('retry' | 'needs-spec' | 'ask-human'), diagnosis, human_note, and run_config (valid RunConfig when action=='retry', else null).",
         ]
     )
+    if vision_note:
+        prompt = prompt.rstrip() + vision_note
+
     schema_obj = build_orchestrator_recovery_json_schema(
-        allowed_roles=AFK_ALLOWED_ROLES,
+        allowed_roles=eff_allowed_roles,
         allowed_models=allowed_models,
         allowed_mcp_servers=host_mcps,
         max_pipeline_iterations_cap=max_iter_cap,
@@ -764,7 +835,19 @@ def run_orchestrator_recovery_stage(
     )
     decision = dict(res["parsed"])
     if decision.get("run_config"):
-        decision["run_config"]["seed_path"] = str(seed_path)
+        rc = dict(decision["run_config"])
+        if not bool(vision_cap.get("effective_vision_capable")):
+            rc, _ = adapt_run_config_for_live_vision(
+                rc,
+                settings=settings,
+                repo=repo,
+                max_agents_cap=max_agents_cap,
+                active_session=active_session,
+                env=env,
+                logger=logger,
+            )
+        rc["seed_path"] = str(seed_path)
+        decision["run_config"] = rc
     decision["conversation_id"] = res.get("conversation_id")
     decision["provider"] = res.get("provider")
     decision["model_used"] = res.get("model_used")
@@ -832,14 +915,52 @@ def run_exploratory_qa_turn(
             },
         )
 
+        dispatch = resolve_role_dispatch_target(
+            role="exploratory-qa",
+            settings=settings,
+            repo=repo,
+            default_agy_model="gemini-4-neon-high",
+            requires_vision=(iface == "gui" and len(image_paths) > 0),
+            cancel_event=cancel_event,
+            env=env,
+            active_session=active_session,
+        )
+        if iface == "gui" and dispatch.get("provider") == "platodoom-colab" and not dispatch.get("enable_vision"):
+            qa_requires_vision = False
+            qa_image_paths: List[str] = []
+            vision_mode = "text_only_live_evidence"
+            pixel_inspection_performed = False
+            qa_live_model = dispatch.get("live_model") or "active-colab-model"
+            qa_live_gpu = dispatch.get("live_gpu")
+            gpu_suffix = f" ({qa_live_gpu})" if qa_live_gpu else ""
+            prompt = (
+                prompt.rstrip()
+                + "\n\n## Text-Only Live-Evidence Mode (Live Colab Endpoint: `vision: false`)\n"
+                f"- Active live Colab endpoint `{qa_live_model}`{gpu_suffix} is text-only (`vision: false`, `0` image attachments).\n"
+                "- Inspect the structured JSON telemetry files inside `EVIDENCE_DIR` "
+                "(`console-network-telemetry.json`, `blank-frozen-report.json`, "
+                "`desktop-aria-snapshot.json`, `mobile-aria-snapshot.json`) rather than PNG/image files.\n"
+                "- Do NOT attempt to read `.png`/`.jpg`/`.webp`/`.webm` files, and do NOT report skipped pixel inspection as a product bug.\n"
+            )
+        elif iface == "gui" and len(image_paths) > 0:
+            qa_requires_vision = True
+            qa_image_paths = image_paths
+            vision_mode = "native_multimodal"
+            pixel_inspection_performed = True
+        else:
+            qa_requires_vision = False
+            qa_image_paths = []
+            vision_mode = "not_applicable"
+            pixel_inspection_performed = False
+
         res = run_structured_control_plane_turn(
             prompt=prompt,
             model="gemini-4-neon-high",
             role="exploratory-qa",
             settings=settings,
             repo=repo,
-            requires_vision=(iface == "gui" and len(image_paths) > 0),
-            image_paths=image_paths,
+            requires_vision=qa_requires_vision,
+            image_paths=qa_image_paths,
             schema_obj=build_exploratory_qa_json_schema(),
             validate_fn=validate_exploratory_qa_output,
             add_dirs=(eff_wt, ev_dir),
@@ -879,6 +1000,10 @@ def run_exploratory_qa_turn(
         "provider": res.get("provider"),
         "model_used": res.get("model_used"),
         "session_dir": res.get("session_dir"),
+        "vision_mode": vision_mode,
+        "pixel_inspection_performed": pixel_inspection_performed,
+        "live_model": res.get("live_model") or dispatch.get("live_model") or res.get("model_used"),
+        "live_gpu": res.get("live_gpu") if res.get("live_gpu") is not None else dispatch.get("live_gpu"),
     }
 
 

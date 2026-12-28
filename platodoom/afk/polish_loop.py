@@ -321,6 +321,10 @@ def build_satisfaction_summary(
             "holdout_summary": {"passed": 0, "failed": 0, "total": 0},
             "evidence_paths": [],
             "verdict_path": None,
+            "vision_mode": None,
+            "pixel_inspection_performed": None,
+            "live_model": None,
+            "live_gpu": None,
             "promotion_history": list(promotion_history),
         }
     verdict = best_checkpoint.get("judge_verdict") or {}
@@ -329,6 +333,7 @@ def build_satisfaction_summary(
     h_res = verdict.get("holdout_results") or []
     h_pass = sum(1 for h in h_res if h.get("verdict") == "PASS")
     h_fail = len(h_res) - h_pass
+    raw_pixel = verdict.get("pixel_inspection_performed")
     return {
         "final_status": str(derived.get("overall_verdict") or ("PASS" if derived.get("overall_passed") else "BLOCK")),
         "overall_passed": bool(derived.get("overall_passed")),
@@ -338,6 +343,10 @@ def build_satisfaction_summary(
         "holdout_summary": {"passed": h_pass, "failed": h_fail, "total": len(h_res)},
         "evidence_dir": best_checkpoint.get("evidence_dir"),
         "verdict_path": best_checkpoint.get("verdict_path"),
+        "vision_mode": verdict.get("vision_mode"),
+        "pixel_inspection_performed": bool(raw_pixel) if isinstance(raw_pixel, bool) else None,
+        "live_model": verdict.get("live_model"),
+        "live_gpu": verdict.get("live_gpu"),
         "promotion_history": list(promotion_history),
     }
 

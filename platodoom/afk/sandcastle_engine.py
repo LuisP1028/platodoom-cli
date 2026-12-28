@@ -19,7 +19,7 @@ import shutil
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from platodoom.afk.blackboard import (
     BlackboardServer,
@@ -34,14 +34,16 @@ from platodoom.afk.config_schema import (
 from platodoom.afk.git_gh import git_resolve_ref_sha
 from platodoom.afk.git_stacking import commit_has_project_changes
 from platodoom.afk.gui_runtime import cleanup_turn_runtime_processes, with_browser_mutex
-from platodoom.afk.llm_runner import run_agentic_stage_turn
+from platodoom.afk.llm_runner import resolve_live_colab_capabilities, run_agentic_stage_turn
 from platodoom.afk.paths import (
     AFK_DEFAULT_MAX_PIPELINE_ITERATIONS,
     AFK_MAX_AGENTS_LIMIT,
     AFK_STAGE_ROLES,
+    VALID_AGY_MODELS,
     AfkPaths,
     resolve_afk_paths,
 )
+from platodoom.afk.provider_status import resolve_effective_provider_config
 from platodoom.afk.sleep_wake import throw_if_operational_interruption
 from platodoom.afk.tools.env_wiring import append_tool_discovery_hint, build_agent_child_env
 from platodoom.afk.tools.mcp_session import teardown_turn_sessions
@@ -112,6 +114,138 @@ def validate_run_config(
             raise EngineConfigError(f"seed_path does not exist or is unreadable: {seed_p}")
 
     return validated
+
+
+def adapt_run_config_for_live_vision(
+    validated_config: Mapping[str, Any],
+    *,
+    settings: Mapping[str, Any],
+    repo: Mapping[str, Any],
+    max_agents_cap: int = AFK_MAX_AGENTS_LIMIT,
+    active_session: Any = None,
+    env: Optional[Mapping[str, str]] = None,
+    logger: Any = None,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Adapts a validated `OrchestratorRunConfig` for live text-only Colab endpoints (FS-044 §5.1 #2).
+
+    - Pure `"agy"` short-circuits in `0 ms` with zero mutations.
+    - Live vision-capable Colab (`effective_vision_capable == True`) returns unchanged.
+    - Live text-only Colab (`effective_vision_capable == False`) strips `visual-implementer` and
+      `visual-tester`, substituting `architecture-implementer` (when Stage 3 becomes empty) and
+      `e2e-validator` (when Stage 4 lacks `e2e-validator`), strictly honoring `max_agents_cap` and
+      preserving disjoint ownership notes with `0` AGY/external fallbacks.
+    """
+    eff = resolve_effective_provider_config(settings, repo)
+    if eff["provider_mode"] == "agy":
+        return dict(validated_config), {
+            "live_vision_capable": True,
+            "effective_vision_capable": True,
+            "adapted_vision_roles": [],
+            "substituted_roles": {},
+            "vision_source": "pure_agy",
+        }
+
+    cap = resolve_live_colab_capabilities(
+        settings=settings,
+        repo=repo,
+        active_session=active_session,
+        env=env,
+    )
+    if bool(cap.get("effective_vision_capable")):
+        return dict(validated_config), {
+            "live_vision_capable": cap.get("live_vision_capable"),
+            "effective_vision_capable": True,
+            "adapted_vision_roles": [],
+            "substituted_roles": {},
+            "vision_source": str(cap.get("source") or "live"),
+        }
+
+    enabled: List[str] = list(validated_config.get("enabled_agents") or ())
+    stage_models: Dict[str, str] = dict(validated_config.get("stage_models") or {})
+    stage_mcps: Dict[str, List[str]] = {
+        str(k): list(v or ())
+        for k, v in (validated_config.get("stage_mcp_allowlist") or {}).items()
+    }
+    notes: Dict[str, str] = {
+        str(k): str(v)
+        for k, v in (validated_config.get("disjoint_file_ownership_notes") or {}).items()
+    }
+
+    colab_m = eff["platodoom_model"]
+    default_stage_model = f"platodoom:{colab_m}" if colab_m != "active" else "active"
+    removed_roles: List[str] = []
+    substituted: Dict[str, str] = {}
+    stage3_roles = set(AFK_STAGE_ROLES[3])
+
+    def _colab_stage_model(prev_model: Optional[str]) -> str:
+        cand = str(prev_model or "").strip()
+        if cand and cand not in VALID_AGY_MODELS:
+            return cand
+        return default_stage_model
+
+    def _merge_note(target_role: str, extra_note: str) -> None:
+        clean = str(extra_note or "").strip()
+        if not clean:
+            return
+        existing = str(notes.get(target_role) or "").strip()
+        if existing:
+            if clean not in existing:
+                notes[target_role] = f"{existing} | {clean}"
+        else:
+            notes[target_role] = clean
+
+    if "visual-implementer" in enabled:
+        vi_model = stage_models.pop("visual-implementer", None)
+        stage_mcps.pop("visual-implementer", None)
+        vi_note = notes.pop("visual-implementer", "")
+        enabled = [r for r in enabled if r != "visual-implementer"]
+        removed_roles.append("visual-implementer")
+
+        has_stage3 = any(r in stage3_roles for r in enabled)
+        if not has_stage3 and len(enabled) < max(1, int(max_agents_cap)):
+            enabled.append("architecture-implementer")
+            stage_models["architecture-implementer"] = _colab_stage_model(vi_model)
+            stage_mcps["architecture-implementer"] = []
+            _merge_note("architecture-implementer", vi_note)
+            substituted["visual-implementer"] = "architecture-implementer"
+        elif "architecture-implementer" in enabled:
+            _merge_note("architecture-implementer", vi_note)
+
+    if "visual-tester" in enabled:
+        vt_model = stage_models.pop("visual-tester", None)
+        vt_mcps = list(stage_mcps.pop("visual-tester", []) or ())
+        vt_note = notes.pop("visual-tester", "")
+        enabled = [r for r in enabled if r != "visual-tester"]
+        removed_roles.append("visual-tester")
+
+        if "e2e-validator" not in enabled and len(enabled) < max(1, int(max_agents_cap)):
+            enabled.append("e2e-validator")
+            stage_models["e2e-validator"] = _colab_stage_model(vt_model)
+            stage_mcps["e2e-validator"] = vt_mcps[:2]
+            _merge_note("e2e-validator", vt_note)
+            substituted["visual-tester"] = "e2e-validator"
+        elif "e2e-validator" in enabled:
+            _merge_note("e2e-validator", vt_note)
+
+    adapted = dict(validated_config)
+    adapted["enabled_agents"] = enabled
+    adapted["stage_models"] = stage_models
+    adapted["stage_mcp_allowlist"] = stage_mcps
+    adapted["disjoint_file_ownership_notes"] = notes
+
+    if removed_roles and logger is not None and hasattr(logger, "info"):
+        logger.info(
+            f"[sandcastle] Live Colab endpoint is text-only (source={cap.get('source')}); "
+            f"adapted vision roles removed={removed_roles}, substituted={substituted}"
+        )
+
+    return adapted, {
+        "live_vision_capable": cap.get("live_vision_capable"),
+        "effective_vision_capable": False,
+        "adapted_vision_roles": removed_roles,
+        "substituted_roles": substituted,
+        "vision_source": str(cap.get("source") or "live"),
+    }
 
 
 def _sanitize_branch_dir(branch: str) -> str:
@@ -382,6 +516,7 @@ def _execute_stage_roles(
     task_runner: Optional[Callable[..., Dict[str, Any]]],
     env: Optional[Mapping[str, str]],
     logger: Any,
+    live_vision_capable: bool = True,
 ) -> Dict[str, Any]:
     if not roles:
         return {
@@ -452,7 +587,11 @@ def _execute_stage_roles(
         base_child_env["BLACKBOARD_AGENT"] = role
 
         log_path = logs_dir / f"{run_id}-{role}.log"
-        requires_vision = role in _VISION_ROLES and run_config.get("verification_profile") == "gui"
+        requires_vision = bool(
+            role in _VISION_ROLES
+            and run_config.get("verification_profile") == "gui"
+            and live_vision_capable
+        )
         read_only = False  # Stage 1/2 still write wayfinder/ and handoff/ inside their own worktree
         model_target = str(stage_models.get(role) or "active")
         allowed_mcps = list(stage_mcps.get(role) or ())
@@ -609,6 +748,15 @@ def run_configured_pipeline(
         max_agents_cap=max_agents_cap,
         repo_interface_type=str(repo.get("interface_type") or "") or None,
     )
+    validated, vision_ctx = adapt_run_config_for_live_vision(
+        validated,
+        settings=settings,
+        repo=repo,
+        max_agents_cap=max_agents_cap,
+        active_session=active_session,
+        env=env,
+        logger=logger,
+    )
 
     sched = settings.get("scheduling") if isinstance(settings.get("scheduling"), Mapping) else {}
     max_concurrent = max(1, int(sched.get("max_concurrent_stage_agents") or 4))
@@ -669,6 +817,7 @@ def run_configured_pipeline(
                         task_runner=task_runner,
                         env=env,
                         logger=logger,
+                        live_vision_capable=bool(vision_ctx["effective_vision_capable"]),
                     )
                     all_logs.extend(s_res["log_paths"])
                     all_bbs.extend(s_res["blackboard_paths"])
@@ -737,4 +886,8 @@ def run_configured_pipeline(
         "platodoom_session_dirs": all_sess_dirs,
         "provider_attribution": all_attribution,
         "remediation_spec_path": None,
+        "live_vision_capable": vision_ctx["live_vision_capable"],
+        "effective_vision_capable": vision_ctx["effective_vision_capable"],
+        "adapted_vision_roles": vision_ctx["adapted_vision_roles"],
+        "substituted_vision_roles": vision_ctx["substituted_roles"],
     }
