@@ -24,6 +24,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence
 
+from platodoom.afk.blackboard import HarnessBootstrapError
 from platodoom.afk.chores import (
     PROPOSE_CHORE_JSON_SCHEMA,
     run_propose_only_chore_turn,
@@ -48,7 +49,9 @@ from platodoom.afk.event_queue import EventQueue
 from platodoom.afk.git_gh import check_gh_auth_detailed, git_get_blob_sha
 from platodoom.afk.git_stacking import (
     cleanup_turn_worktree,
+    preserve_turn_work_branch,
     provision_turn_worktree,
+    resolve_latest_preservable_commit,
     stack_verified_turn_and_update_pr,
     sync_repo_afk_branch_before_turn,
 )
@@ -112,6 +115,7 @@ from platodoom.afk.state import (
     load_afk_state,
     load_runtime_pgids,
     mark_spec_completed,
+    record_preserved_work_branch,
     record_repo_served,
     record_shipped_judge_turn,
     record_task_attempt,
@@ -194,6 +198,15 @@ def _set_active_turn_state(paths: AfkPaths, active_turn: Optional[Dict[str, Any]
     )
 
 
+def _format_preserved_work_suffix(
+    preserved_branch: Optional[str],
+    preserved_commit_sha: Optional[str],
+) -> str:
+    if not preserved_branch or not preserved_commit_sha:
+        return ""
+    return f"\nPreserved branch: `{preserved_branch}` ({preserved_commit_sha})"
+
+
 def _notify_telegram_optional(
     settings: Mapping[str, Any],
     text: str,
@@ -259,6 +272,9 @@ def execute_turn_for_signal(
     )
 
     worktree_info: Optional[Dict[str, Any]] = None
+    anchor_sha: Optional[str] = None
+    turn_run_ids: List[str] = []
+    best_ckpt_sha: Optional[str] = None
     turn_result: Dict[str, Any] = {
         "status": "failed",
         "turn_id": turn_id,
@@ -275,9 +291,69 @@ def execute_turn_for_signal(
         "log_paths": [],
         "blackboard_log_paths": [],
         "platodoom_session_dirs": [],
+        "preserved_branch": None,
+        "preserved_commit_sha": None,
         "error": None,
+        "error_code": None,
     }
     skip_rsi = False
+
+    def _preserve_work_if_needed(
+        *,
+        reason: Optional[str] = None,
+        error_code: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        if turn_result.get("preserved_branch"):
+            return {
+                "preserved_branch": turn_result["preserved_branch"],
+                "preserved_commit_sha": turn_result["preserved_commit_sha"],
+            }
+        if turn_result.get("stacked_result") is not None:
+            return None
+        if turn_result.get("status") in (
+            "shipped",
+            "completed",
+            "already_satisfied",
+            "proposed",
+            "skipped",
+            "escalated",
+        ):
+            return None
+        if worktree_info is None:
+            return None
+
+        cand = resolve_latest_preservable_commit(
+            repo_path=repo["local_path"],
+            turn_id=turn_id,
+            worktree_path=worktree_info["worktree_path"],
+            anchor_sha=anchor_sha,
+            preferred_sha=best_ckpt_sha,
+            turn_run_ids=turn_run_ids,
+        )
+        if cand is None:
+            return None
+
+        pres = preserve_turn_work_branch(
+            repo=repo,
+            turn_id=turn_id,
+            commit_sha=cand["commit_sha"],
+            logger=logger,
+        )
+        turn_result["preserved_branch"] = pres["preserved_branch"]
+        turn_result["preserved_commit_sha"] = pres["preserved_commit_sha"]
+        record_preserved_work_branch(
+            repo_id,
+            turn_id=turn_id,
+            branch=pres["preserved_branch"],
+            commit_sha=pres["preserved_commit_sha"],
+            signal_id=sig_id,
+            source_ref=cand.get("source_ref"),
+            reason=reason or turn_result.get("error"),
+            error_code=error_code or turn_result.get("error_code"),
+            pruned_branches=pres.get("pruned_branches") or (),
+            state_path=eff_paths.afk_state_path,
+        )
+        return pres
 
     try:
         # Step 4a: Branch sync (remote OR local-only) + Isolated worktree + QUALITY.md anchor
@@ -303,11 +379,16 @@ def execute_turn_for_signal(
             return turn_result
 
         worktree_info = provision_turn_worktree(repo, turn_id, sync_res["base_ref"], paths=eff_paths)
+        anchor_sha = str(worktree_info.get("base_sha") or "").strip() or None
         wt_path = Path(worktree_info["worktree_path"])
         quality_contract = ensure_repo_quality_contract(
             wt_path,
             quality_rel_path=str(repo.get("quality_path") or "QUALITY.md"),
             logger=logger,
+        )
+        anchor_sha = (
+            str(quality_contract.get("quality_anchor_sha") or worktree_info.get("base_sha") or "").strip()
+            or None
         )
 
         # Branch A1: Exploratory QA
@@ -644,8 +725,14 @@ def execute_turn_for_signal(
         turn_result["provider_attribution"].extend(polish_res.get("provider_attribution") or ())
         turn_result["polish_result"] = polish_res
 
+        turn_run_ids = list(polish_res.get("turn_run_ids") or ())
         best_ckpt = polish_res.get("best_checkpoint")
-        if best_ckpt is not None and not dry_run:
+        best_ckpt_sha = (
+            str(best_ckpt["commit_sha"])
+            if isinstance(best_ckpt, Mapping) and best_ckpt.get("commit_sha")
+            else (str(polish_res.get("latest_verified_commit_sha") or "").strip() or None)
+        )
+        if polish_res["status"] == "passed" and best_ckpt is not None and not dry_run:
             # Step 4e: Verified Stacking onto `afk_branch` (NEVER touches `main`!)
             stk = stack_verified_turn_and_update_pr(
                 repo=repo,
@@ -658,12 +745,12 @@ def execute_turn_for_signal(
                 satisfaction_summary=polish_res["satisfaction_summary"],
                 settings=settings,
                 run_dir=run_dir,
-                turn_run_ids=polish_res.get("turn_run_ids") or (),
+                turn_run_ids=turn_run_ids,
                 paths=eff_paths,
                 logger=logger,
             )
             turn_result["stacked_result"] = stk
-            turn_result["status"] = "shipped" if polish_res["status"] == "passed" else "shipped_best_effort"
+            turn_result["status"] = "shipped"
 
             record_task_attempt(sig_id, passed=True, state_path=eff_paths.afk_state_path)
             record_repo_served(
@@ -709,19 +796,62 @@ def execute_turn_for_signal(
                 paths=eff_paths,
                 env=env,
             )
-        elif dry_run and best_ckpt is not None:
+        elif dry_run and polish_res["status"] == "passed" and best_ckpt is not None:
             turn_result["status"] = "completed"
         else:
             turn_result["status"] = "blocked"
-            turn_result["error"] = polish_res.get("escalation_note") or polish_res.get("last_failure") or "No passing checkpoint"
+            turn_result["error_code"] = "POLISH_ROUNDS_EXHAUSTED"
+            turn_result["error"] = (
+                polish_res.get("escalation_note")
+                or polish_res.get("last_failure")
+                or "No passing checkpoint"
+            )
+            _preserve_work_if_needed(
+                reason=turn_result["error"],
+                error_code="POLISH_ROUNDS_EXHAUSTED",
+            )
             record_task_attempt(
                 sig_id,
                 passed=False,
                 error=turn_result["error"],
                 blocked=bool(polish_res.get("escalation_note")),
                 blocked_reason=polish_res.get("escalation_note"),
+                preserved_branch=turn_result["preserved_branch"],
+                preserved_commit_sha=turn_result["preserved_commit_sha"],
                 state_path=eff_paths.afk_state_path,
             )
+            _notify_telegram_optional(
+                settings,
+                f"⚠ Blocked `{repo_id}` turn `{turn_id}` (POLISH_ROUNDS_EXHAUSTED): {turn_result['error']}"
+                + _format_preserved_work_suffix(
+                    turn_result["preserved_branch"], turn_result["preserved_commit_sha"]
+                ),
+                paths=eff_paths,
+                env=env,
+            )
+    except HarnessBootstrapError as err:
+        turn_result["status"] = "failed"
+        turn_result["error"] = str(err)
+        turn_result["error_code"] = err.code
+        _preserve_work_if_needed(reason=str(err), error_code=err.code)
+        record_task_attempt(
+            sig_id,
+            passed=False,
+            error=str(err),
+            preserved_branch=turn_result["preserved_branch"],
+            preserved_commit_sha=turn_result["preserved_commit_sha"],
+            state_path=eff_paths.afk_state_path,
+        )
+        _notify_telegram_optional(
+            settings,
+            f"✗ Failed `{repo_id}` turn `{turn_id}` ({err.code}): {err}"
+            + _format_preserved_work_suffix(
+                turn_result["preserved_branch"], turn_result["preserved_commit_sha"]
+            ),
+            paths=eff_paths,
+            env=env,
+        )
+        raise
     except PlatodoomRunnerError as err:
         eff_prov = resolve_effective_provider_config(settings, repo)
         if eff_prov["failover_policy"] == "queue" and (
@@ -731,6 +861,7 @@ def execute_turn_for_signal(
             turn_result["status"] = "queued"
             turn_result["error"] = str(err)
             turn_result["error_code"] = err.code
+            _preserve_work_if_needed(reason=str(err), error_code=err.code)
             record_provider_cooldown(
                 "platodoom-colab",
                 reset_at_iso=err.reset_at_iso,
@@ -740,7 +871,10 @@ def execute_turn_for_signal(
             )
             _notify_telegram_optional(
                 settings,
-                f"⏸ Queued `{repo_id}` turn `{turn_id}` ({err.code}): {err}",
+                f"⏸ Queued `{repo_id}` turn `{turn_id}` ({err.code}): {err}"
+                + _format_preserved_work_suffix(
+                    turn_result["preserved_branch"], turn_result["preserved_commit_sha"]
+                ),
                 paths=eff_paths,
                 env=env,
             )
@@ -748,18 +882,71 @@ def execute_turn_for_signal(
         turn_result["status"] = "failed"
         turn_result["error"] = str(err)
         turn_result["error_code"] = err.code
+        _preserve_work_if_needed(reason=str(err), error_code=err.code)
+        if turn_result["preserved_branch"]:
+            _notify_telegram_optional(
+                settings,
+                f"✗ Failed `{repo_id}` turn `{turn_id}` ({err.code}): {err}"
+                + _format_preserved_work_suffix(
+                    turn_result["preserved_branch"], turn_result["preserved_commit_sha"]
+                ),
+                paths=eff_paths,
+                env=env,
+            )
         raise
     except Exception as exc:
+        exc_code = getattr(exc, "code", None)
         if is_operational_interruption_error(exc, cancel_event) or is_transient_infra_error(exc):
             skip_rsi = True
             turn_result["status"] = "interrupted"
             turn_result["error"] = str(exc)
+            turn_result["error_code"] = str(exc_code) if exc_code else None
+            _preserve_work_if_needed(reason=str(exc), error_code=turn_result["error_code"])
+            if turn_result["preserved_branch"]:
+                _notify_telegram_optional(
+                    settings,
+                    f"⏸ Interrupted `{repo_id}` turn `{turn_id}`: {exc}"
+                    + _format_preserved_work_suffix(
+                        turn_result["preserved_branch"], turn_result["preserved_commit_sha"]
+                    ),
+                    paths=eff_paths,
+                    env=env,
+                )
             raise
         turn_result["status"] = "failed"
         turn_result["error"] = str(exc)
-        record_task_attempt(sig_id, passed=False, error=str(exc), state_path=eff_paths.afk_state_path)
+        turn_result["error_code"] = str(exc_code) if exc_code else None
+        _preserve_work_if_needed(reason=str(exc), error_code=turn_result["error_code"])
+        record_task_attempt(
+            sig_id,
+            passed=False,
+            error=str(exc),
+            preserved_branch=turn_result["preserved_branch"],
+            preserved_commit_sha=turn_result["preserved_commit_sha"],
+            state_path=eff_paths.afk_state_path,
+        )
+        if turn_result["preserved_branch"]:
+            _notify_telegram_optional(
+                settings,
+                f"✗ Failed `{repo_id}` turn `{turn_id}`: {exc}"
+                + _format_preserved_work_suffix(
+                    turn_result["preserved_branch"], turn_result["preserved_commit_sha"]
+                ),
+                paths=eff_paths,
+                env=env,
+            )
         raise
     finally:
+        # Step 5a: Idempotent pre-teardown safety net preserving verified work BEFORE ephemeral cleanup
+        try:
+            _preserve_work_if_needed(
+                reason=turn_result.get("error"),
+                error_code=turn_result.get("error_code"),
+            )
+        except Exception as pres_exc:
+            if logger is not None and hasattr(logger, "warn"):
+                logger.warn(f"[coordinator] Pre-teardown work preservation warning: {pres_exc}")
+
         # Step 5: Unconditional cleanup (0 stray PIDs, 0 lingering worktrees, 0 leftover checkpoint refs)
         try:
             teardown_turn_sessions(
@@ -1288,6 +1475,7 @@ def collect_afk_status_snapshot(
         "queue": {"depth": queue_sum["depth"], "by_kind": queue_sum["by_kind"]},
         "open_questions_count": len(open_qs),
         "open_suggestions_count": len(open_sugs),
+        "preserved_work_by_repo": state.get("preserved_work_by_repo") or {},
         "schedule": sched,
         "rsi": {
             "scored_count": len(wm.get("scored_ids") or ()),

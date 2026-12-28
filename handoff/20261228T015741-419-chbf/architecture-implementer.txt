@@ -1,0 +1,10 @@
+platodoom/rsi/fs_utils.py
+platodoom/afk/local_watchers.py
+platodoom/afk/blackboard.py
+platodoom/afk/state.py
+platodoom/afk/git_stacking.py
+platodoom/afk/sandcastle_engine.py
+platodoom/afk/polish_loop.py
+platodoom/afk/coordinator.py
+platodoom/afk/__init__.py
+tests/test_fs044_part2_worktree_shim_preservation.py

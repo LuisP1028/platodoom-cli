@@ -29,12 +29,18 @@ _SQLITE_SPACE_TS_RE = re.compile(
 
 
 def ensure_dir_cached(dir_path: Union[Path, str]) -> Path:
-    """Creates `dir_path` (with parents) once per path, cached under a thread lock."""
+    """Creates `dir_path` (with parents) and verifies physical disk existence on every cache hit."""
     target = Path(dir_path)
     with _DIR_CACHE_LOCK:
-        if target in _ENSURED_DIRS:
+        cached = target in _ENSURED_DIRS
+    if cached:
+        if target.is_dir():
             return target
+        with _DIR_CACHE_LOCK:
+            _ENSURED_DIRS.discard(target)
     target.mkdir(parents=True, exist_ok=True)
+    if not target.is_dir():
+        raise NotADirectoryError(f"Expected directory at {target}, found non-directory")
     with _DIR_CACHE_LOCK:
         _ENSURED_DIRS.add(target)
     return target
@@ -77,7 +83,15 @@ def write_atomic(
     ensure_dir_cached(parent)
     tmp_path = parent / f".tmp-{os.getpid()}-{uuid.uuid4()}"
     try:
-        with open(tmp_path, "w", encoding="utf-8", newline="\n") as fh:
+        try:
+            fh = open(tmp_path, "w", encoding="utf-8", newline="\n")
+        except FileNotFoundError:
+            if not parent.is_dir():
+                ensure_dir_cached(parent)
+                fh = open(tmp_path, "w", encoding="utf-8", newline="\n")
+            else:
+                raise
+        with fh:
             if mode is not None:
                 try:
                     os.fchmod(fh.fileno(), int(mode))
