@@ -582,12 +582,12 @@ class TestFS046Part3ColabVoiceSwapAndHardLock(unittest.TestCase):
                     state["version"] = "0.49.1"
 
                     # Missing voice-swap node (HTTP 200 {} unregistered) aborts with exact class name
-                    state["empty_200"] = {"SeedVCRun", "AudioReverb"}
+                    state["empty_200"] = {"SeedVCRun", "WASAudioReverb"}
                     with self.assertRaises(RuntimeError) as ctx_n:
                         c4_ns["verify_comfyui_server_preflight"](url)
                     self.assertIn("COMFYUI_MISSING_REQUIRED_NODES", str(ctx_n.exception))
                     self.assertIn("SeedVCRun", str(ctx_n.exception))
-                    self.assertIn("AudioReverb", str(ctx_n.exception))
+                    self.assertIn("WASAudioReverb", str(ctx_n.exception))
                     state["empty_200"] = set()
 
                     # Missing hard-lock node (HTTP 404) aborts with exact class name
@@ -957,9 +957,13 @@ class TestFS046Part3ColabVoiceSwapAndHardLock(unittest.TestCase):
                 )
                 self.assertEqual(m_auto["engine"], "seed_vc_v2")
                 self.assertEqual(g_auto["5"]["class_type"], "SeedVCRun")
+                self.assertEqual(g_auto["5"]["inputs"]["source_audio"], ["1", 0])
+                self.assertEqual(g_auto["5"]["inputs"]["ref_audio"], ["3", 0])
+                self.assertEqual(g_auto["5"]["inputs"]["steps"], 25)
+                self.assertEqual(g_auto["5"]["inputs"]["speed"], 1.0)
                 self.assertTrue(g_auto["5"]["inputs"]["auto_f0_adjust"])
-                self.assertEqual(g_auto["5"]["inputs"]["semi_tone_shift"], 0)
-                self.assertEqual(g_auto["6"]["class_type"], "AudioReverb")
+                self.assertEqual(g_auto["5"]["inputs"]["pitch_shift"], 0)
+                self.assertEqual(g_auto["6"]["class_type"], "WASAudioReverb")
                 self.assertEqual(g_auto["6"]["inputs"]["room"], "hall")
                 self.assertEqual(g_auto["6"]["inputs"]["tail"], 0.0)
                 self.assertEqual(g_auto["7"]["class_type"], "AudioMerge")
@@ -976,7 +980,8 @@ class TestFS046Part3ColabVoiceSwapAndHardLock(unittest.TestCase):
                     pitch_shift_semitones=3.0,
                 )
                 self.assertFalse(g_pitch["5"]["inputs"]["auto_f0_adjust"])
-                self.assertEqual(g_pitch["5"]["inputs"]["semi_tone_shift"], 3)
+                self.assertEqual(g_pitch["5"]["inputs"]["pitch_shift"], 3)
+                self.assertEqual(g_pitch["6"]["inputs"]["room"], "room")
                 self.assertAlmostEqual(g_pitch["6"]["inputs"]["mix"], 0.05)
 
                 g_rvc, m_rvc = ns["build_voice_swap_stage2_to_4_graph"](
@@ -990,9 +995,12 @@ class TestFS046Part3ColabVoiceSwapAndHardLock(unittest.TestCase):
                 )
                 self.assertEqual(m_rvc["engine"], "rvc_v2")
                 self.assertEqual(g_rvc["3"]["class_type"], "LoadRVCModelNode")
+                self.assertEqual(g_rvc["3"]["inputs"]["model"], "hero_rvc.pth")
                 self.assertEqual(g_rvc["4"]["class_type"], "RVCEngineNode")
-                self.assertEqual(g_rvc["4"]["inputs"]["f0_up_key"], -2)
+                self.assertEqual(g_rvc["4"]["inputs"]["pitch"], -2)
                 self.assertEqual(g_rvc["5"]["class_type"], "UnifiedVoiceChangerNode")
+                self.assertEqual(g_rvc["5"]["inputs"]["refinement_passes"], 1)
+                self.assertEqual(g_rvc["6"]["inputs"]["room"], "room")
                 self.assertAlmostEqual(g_rvc["6"]["inputs"]["mix"], 0.0)
 
                 # Negative quality gates: clipping (> -1.0 dBFS) & A/V parity (> 0.10 s)
@@ -1076,6 +1084,7 @@ class TestFS046Part3ColabVoiceSwapAndHardLock(unittest.TestCase):
                 try:
                     url = f"http://127.0.0.1:{srv.server_address[1]}"
                     out_flac = self.tmp_root / f"v4_out_{nb_name}.flac"
+                    seed_vc_checks: List[str] = []
                     vs_res = ns["execute_post_render_voice_swap_clip"](
                         source_media_path=mp4_src,
                         target_audio_path=out_flac,
@@ -1083,6 +1092,9 @@ class TestFS046Part3ColabVoiceSwapAndHardLock(unittest.TestCase):
                         video_duration_sec=2.0,
                         target_sample_rate=48000,
                         expected_samples=96000,
+                        ensure_seed_vc_weights_fn=lambda d: (
+                            seed_vc_checks.append(str(d)) or {"downloaded": [], "cached": ["ok"], "total": 1}
+                        ),
                         output_prefix=f"vs_e2e_{nb_name}",
                         comfy_url=url,
                         comfy_dir=str(comfy_dir),
@@ -1206,7 +1218,8 @@ class TestFS046Part3ColabVoiceSwapAndHardLock(unittest.TestCase):
                     room_acoustics_resolved={"resolved_preset": "subtle_room"},
                     ambient_bed_enabled=True,
                 )
-                self.assertEqual(g_po["2"]["class_type"], "AudioReverb")
+                self.assertEqual(g_po["2"]["class_type"], "WASAudioReverb")
+                self.assertEqual(g_po["2"]["inputs"]["room"], "room")
                 self.assertEqual(g_po["2"]["inputs"]["tail"], 0.0)
                 self.assertEqual(g_po["4"]["class_type"], "AudioMerge")
                 self.assertEqual(g_po["5"]["class_type"], "AudioAdjustVolume")
