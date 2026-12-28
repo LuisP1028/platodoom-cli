@@ -1796,9 +1796,11 @@ class TestFS043Part3PlaywrightChromiumE2E(unittest.TestCase):
                 page.wait_for_selector('#kcPickTakeList .kc-pick-take-card[data-take-id="job_synth_todd:take_00"]', timeout=8000)
                 page.locator('#kcPickTakeList .kc-pick-take-card[data-take-id="job_synth_todd:take_00"] button[data-action="attach-existing-take"]').click()
 
-                # Verify Audio-Guided Dialogue Lock Active badge & disabled legacy + Attach Voice (EC-09)
+                # Verify Audio-Guided Dialogue Lock Active badge & complete hiding of legacy voice controls (FS-044 §7.4 / EC-15)
                 page.wait_for_selector('[data-audio-guided-lock-badge="1"]', state="visible", timeout=5000)
-                self.assertTrue(page.locator('#kcClipList .clip-card button[data-action="attach-legacy-voice"]').is_disabled())
+                self.assertEqual(page.locator('#kcClipList .clip-card button[data-action="attach-legacy-voice"]').count(), 0)
+                self.assertEqual(page.locator('#kcClipList .clip-card [data-legacy-timbre-disclosure="1"]').count(), 0)
+                self.assertEqual(page.locator('#kcClipList .clip-card button[data-action="attach-legacy-voice-submit"]').count(), 0)
 
                 # 7. Select Lady Vera as speaker & Pick Existing Take -> attach Line 2 (2.6s -> ends at 5.95s > 4.85s -> OVERFLOW!)
                 dt_box = page.locator('details[data-clip-dialogue-editor="1"]')
