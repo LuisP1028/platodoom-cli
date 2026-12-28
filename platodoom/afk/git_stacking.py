@@ -767,6 +767,42 @@ def _build_pr_body(
         lines.append(
             f"### Hidden Holdouts\n- Passed: `{hs.get('passed', 0)}/{hs.get('total', 0)}` (failed: `{hs.get('failed', 0)}`)\n"
         )
+
+    vision_mode = sat.get("vision_mode")
+    pixel_inspected = sat.get("pixel_inspection_performed")
+    live_model = sat.get("live_model")
+    live_gpu = sat.get("live_gpu")
+    model_gpu_line: Optional[str] = None
+    if live_model and live_gpu:
+        model_gpu_line = f"- **Live Model / GPU:** `{live_model}` (`{live_gpu}`)"
+    elif live_model:
+        model_gpu_line = f"- **Live Model / GPU:** `{live_model}`"
+    elif live_gpu:
+        model_gpu_line = f"- **Live Model / GPU:** `{live_gpu}`"
+
+    if vision_mode == "text_only_live_evidence" or (
+        pixel_inspected is False and vision_mode not in (None, "not_applicable")
+    ):
+        lines.append("### Visual Verification Mode")
+        lines.append("- **Vision Mode:** `text_only_live_evidence`")
+        lines.append("- **Pixel Inspection Performed:** `false` (`pixel_inspection_performed: false`)")
+        if model_gpu_line:
+            lines.append(model_gpu_line)
+        lines.append(
+            "- **Disclosure:** Live Playwright E2E holdouts, desktop/mobile ARIA DOM snapshots, "
+            "console/pageerror/HTTP 4xx-5xx telemetry, deterministic `ffmpeg` blank/frozen frame checks, "
+            "broken-image checks, and mobile overflow checks were evaluated; pixel-level aesthetic "
+            "screenshot inspection was skipped because the live Colab endpoint is text-only (`vision: false`). "
+            "Captured screenshots remain archived in the run directory for human review."
+        )
+        lines.append("")
+    elif vision_mode == "native_multimodal" and pixel_inspected is True:
+        lines.append("### Visual Verification Mode")
+        lines.append("- **Vision Mode:** `native_multimodal` (`pixel_inspection_performed: true`)")
+        if model_gpu_line:
+            lines.append(model_gpu_line)
+        lines.append("")
+
     raw = "\n".join(lines)
     scrubbed, _ = redact_secrets_strict(raw)
     assert_no_unredacted_secrets(scrubbed, artifact_label=f"pr_body:{turn_id}")
@@ -892,6 +928,13 @@ def stack_verified_turn_and_update_pr(
         if upd.get("code") != 0:
             raise AfkStackingInvariantError(f"git update-ref {afk_branch} failed: {upd.get('stderr')}")
 
+        pr_body = _build_pr_body(
+            turn_id=turn_id,
+            signal=signal,
+            triage=triage,
+            satisfaction_summary=satisfaction_summary,
+            staged_files=staged_files,
+        )
         pr_number: Optional[int] = None
         pr_url: Optional[str] = None
         if has_remote and github_slug:
@@ -904,13 +947,6 @@ def stack_verified_turn_and_update_pr(
                 raise AfkStackingInvariantError(
                     f"git push origin {afk_branch} failed: {push_res.get('stderr') or push_res.get('stdout')}"
                 )
-            pr_body = _build_pr_body(
-                turn_id=turn_id,
-                signal=signal,
-                triage=triage,
-                satisfaction_summary=satisfaction_summary,
-                staged_files=staged_files,
-            )
             pr_res = create_or_update_cumulative_pr(
                 github_slug,
                 head_branch=afk_branch,
@@ -936,6 +972,7 @@ def stack_verified_turn_and_update_pr(
             "local_only": not has_remote,
             "pr_number": pr_number,
             "pr_url": pr_url,
+            "pr_body": pr_body,
             "staged_files": staged_files,
         }
     finally:

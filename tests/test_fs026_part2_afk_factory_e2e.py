@@ -1202,7 +1202,7 @@ class TestFS026Part2AfkFactoryE2E(unittest.TestCase):
     # =====================================================================
 
     def test_group6_outage_mismatch_vision_secret_canary_and_pure_agy_switchback(self) -> None:
-        # 1. Vision capability boundary check using live catalog
+        # 1. FS-044 §5.1 zero-fallback text-only vision dispatch + transport-boundary COLAB_VISION_MISMATCH guard
         catalog = plato_catalog.get_merged_model_catalog()
         text_only_alias = next(
             k
@@ -1212,15 +1212,56 @@ class TestFS026Part2AfkFactoryE2E(unittest.TestCase):
             and not plato_catalog.is_vision_capable_model(k)
         )
         strict_settings = {"providers": {"default": "platodoom-colab", "platodoom_model": text_only_alias, "failover_policy": "queue"}}
-        with self.assertRaises(PlatodoomRunnerError) as cm_vis:
-            resolve_role_dispatch_target(role="satisfaction-judge", settings=strict_settings, requires_vision=True)
-        self.assertEqual(cm_vis.exception.code, "COLAB_VISION_MISMATCH")
-        self.assertTrue(cm_vis.exception.is_vision_mismatch)
+        strict_target = resolve_role_dispatch_target(role="satisfaction-judge", settings=strict_settings, requires_vision=True)
+        self.assertEqual(strict_target["provider"], "platodoom-colab")
+        self.assertFalse(strict_target["enable_vision"])
+        self.assertEqual(strict_target["vision_mode"], "text_only_live_evidence")
+        self.assertFalse(strict_target["pixel_inspection_performed"])
+        self.assertIsNone(strict_target["routed_from"])
 
         hybrid_settings = {"providers": {"default": "hybrid", "platodoom_model": text_only_alias, "failover_policy": "queue"}}
         hyb_target = resolve_role_dispatch_target(role="satisfaction-judge", settings=hybrid_settings, requires_vision=True)
-        self.assertEqual(hyb_target["provider"], "agy")
-        self.assertEqual(hyb_target["routed_from"], "platodoom-colab")
+        self.assertEqual(hyb_target["provider"], "platodoom-colab")
+        self.assertFalse(hyb_target["enable_vision"])
+        self.assertEqual(hyb_target["vision_mode"], "text_only_live_evidence")
+        self.assertFalse(hyb_target["pixel_inspection_performed"])
+        self.assertIsNone(hyb_target["routed_from"])
+
+        # Direct low-level image dispatch to a text-only Colab server still fails fast locally (0 chat POSTs)
+        sample_png = self.tmp_dir / "group6-sample.png"
+        sample_png.write_bytes(
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde"
+            b"\x00\x00\x00\x0cIDATx\x9cc`\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        text_colab = LoopbackColabServer(served_model=text_only_alias, mode="normal")
+        text_colab_url = text_colab.start()
+        try:
+            direct_vis_settings = {
+                "providers": {
+                    "default": "platodoom-colab",
+                    "platodoom_model": text_only_alias,
+                    "failover_policy": "queue",
+                    "colab_endpoint_url": text_colab_url,
+                    "allow_cold_boot": False,
+                }
+            }
+            with self.assertRaises(PlatodoomRunnerError) as cm_vis:
+                run_colab_turn(
+                    prompt="inspect screenshot",
+                    model=text_only_alias,
+                    cwd=self.tmp_dir,
+                    run_dir=self.tmp_dir / "vis-guard-run",
+                    enable_vision=True,
+                    image_paths=[sample_png],
+                    settings=direct_vis_settings,
+                    env=self.env,
+                )
+            self.assertEqual(cm_vis.exception.code, "COLAB_VISION_MISMATCH")
+            self.assertTrue(cm_vis.exception.is_vision_mismatch)
+            self.assertEqual(text_colab.total_chat_calls, 0, "0 /chat/completions POSTs may be sent on vision mismatch")
+        finally:
+            text_colab.stop()
+            release_shared_colab_endpoint_managers()
 
         # 2. Warm-session model mismatch: names BOTH requested & served models, 0 hijacks, 0 teardowns, 0 AGY calls
         colab = LoopbackColabServer(served_model="qwen3.8-27b", mode="normal")

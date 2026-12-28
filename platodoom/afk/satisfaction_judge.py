@@ -4,8 +4,13 @@ Eliminates LLM self-summary sycophancy & pairwise position bias:
 - Layer 1: Read-only + `deny_shell=True` tool denial.
 - Layer 2: Live tool-call event monitoring (`fail_on_read_only_violation=True`).
 - Layer 3: Deterministic `snapshot_worktree_integrity` before/after + rollback on any mutation.
-- Vision boundary: passes GUI screenshots/3x2 strips with `requires_vision=True` so text-only Colab
-  models trigger `COLAB_VISION_MISMATCH` (strict) or visible AGY routing (`hybrid`/`fallback-agy`).
+- Vision boundary: adapts seamlessly to live Colab capabilities (FS-044 §5.1). On a live
+  text-only Colab endpoint (`vision: false`), runs directly in Text-Only Live-Evidence Mode
+  (`requires_vision=False`, `image_paths=[]`, `0` image bytes sent, `0` AGY fallbacks) evaluating
+  Stage A + Stage B structured live artifacts while transparently recording
+  `vision_mode="text_only_live_evidence"` and `pixel_inspection_performed=False`. On a live
+  vision-capable Colab endpoint (`vision: true`), preserves full native multimodal screenshot and
+  3x2 keyframe-strip inspection (`vision_mode="native_multimodal"`, `pixel_inspection_performed=True`).
 - Pairwise tournament runs blinded Pass 1 (`A=current_best, B=candidate`) and Pass 2 swapped
   (`A=candidate, B=current_best`), promoting `candidate` ONLY when BOTH passes consistently prefer it.
 """
@@ -28,7 +33,11 @@ from platodoom.afk.config_schema import (
 )
 from platodoom.afk.control_plane import load_control_plane_prompt, render_prompt_template
 from platodoom.afk.git_gh import git_resolve_ref_sha
-from platodoom.afk.llm_runner import PlatodoomRunnerError, run_structured_control_plane_turn
+from platodoom.afk.llm_runner import (
+    PlatodoomRunnerError,
+    resolve_role_dispatch_target,
+    run_structured_control_plane_turn,
+)
 from platodoom.afk.paths import AfkPaths, resolve_afk_paths
 from platodoom.afk.sleep_wake import throw_if_operational_interruption
 from platodoom.rsi.fs_utils import ensure_dir_cached, write_atomic_json
@@ -205,6 +214,56 @@ def build_insufficient_evidence_verdict(
     return derive_deterministic_judge_summary(raw, holdout_checklist=holdout_checklist)
 
 
+_MEDIA_FILE_SUFFIXES = frozenset(
+    {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".webm", ".mp4"}
+)
+
+
+def _build_text_only_judge_addendum(
+    *,
+    live_model: Optional[str],
+    live_gpu: Optional[str],
+    stage_b_result: Mapping[str, Any],
+) -> str:
+    """Builds transparent Text-Only Live-Evidence Mode prompt instructions for Stage C Judge."""
+    model_desc = str(live_model or "active-colab-model")
+    gpu_desc = f" ({live_gpu})" if live_gpu else ""
+    holdout_exec = list(stage_b_result.get("holdout_execution_results") or ())
+    h_pass = sum(
+        1 for item in holdout_exec if isinstance(item, Mapping) and str(item.get("status") or "").upper() == "PASS"
+    )
+    h_fail = len(holdout_exec) - h_pass
+    vb = stage_b_result.get("visual_bundle") if isinstance(stage_b_result.get("visual_bundle"), Mapping) else {}
+    overflow_px = vb.get("mobile_overflow_px")
+    broken_imgs = vb.get("broken_images") if isinstance(vb.get("broken_images"), list) else []
+    console_errs = vb.get("console_errors") if isinstance(vb.get("console_errors"), list) else []
+    page_errs = vb.get("page_errors") if isinstance(vb.get("page_errors"), list) else []
+    failed_reqs = vb.get("failed_requests") if isinstance(vb.get("failed_requests"), list) else []
+    blank_flag = vb.get("blank_or_solid_screen")
+    frozen_flag = vb.get("video_frozen")
+
+    lines = [
+        "",
+        "## Text-Only Live-Evidence Mode (Live Colab Endpoint: `vision: false`)",
+        f"- **vision_mode:** `text_only_live_evidence` | **pixel_inspection_performed:** `false`",
+        f"- **Live Endpoint:** `{model_desc}`{gpu_desc} reports `vision: false` / `input_modalities: [\"text\"]`.",
+        "- **Zero Image Attachments:** `0` image files are attached to this turn. Captured screenshots remain saved on disk strictly for human review — **do NOT attempt to read `.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, or `.webm` files.**",
+        "- **Evaluation Rules:**",
+        "  1. **Do NOT emit `INSUFFICIENT_EVIDENCE` or `BLOCK` solely because pixel-level screenshot inspection was skipped.**",
+        "  2. Judge all quality dimensions and hidden holdouts strictly from Stage A and Stage B's structured live runtime artifacts:",
+        "     - `stage-a.json` & git diff (`diff_patch_path`),",
+        "     - `stage-b.json` (Playwright `holdout_execution_results` `PASS`/`FAIL`, `visual_bundle.interactive_controls`, `visual_bundle.mobile_overflow_px`, `visual_bundle.broken_images`),",
+        "     - `console-network-telemetry.json` (console errors, uncaught `pageerror`, failed requests, HTTP 4xx-5xx),",
+        "     - `blank-frozen-report.json` (deterministic `ffmpeg` desktop/mobile blank/solid screen & frozen-video checks, overflow, broken `<img>` inventory),",
+        "     - `desktop-aria-snapshot.json` and `mobile-aria-snapshot.json` (live accessibility DOM trees).",
+        "  3. Still strictly `BLOCK` any real failure evidenced in those live artifacts (failing holdout steps, console/pageerror/HTTP 4xx-5xx errors, blank/solid/frozen screen flagged by `ffmpeg`, broken `<img>` elements, `mobile_overflow_px > 0`, stubbed controls, missing tests, or `QUALITY.md` edits).",
+        "  4. Explicitly state in `rationale_before_verdict` that evaluation ran in Text-Only Live-Evidence Mode (`pixel_inspection_performed: false`).",
+        f"- **Stage B Snapshot Summary:** holdouts={h_pass} PASS / {h_fail} FAIL, console_errors={len(console_errs)}, page_errors={len(page_errs)}, failed_requests={len(failed_reqs)}, broken_images={len(broken_imgs)}, mobile_overflow_px={overflow_px}, blank_or_solid_screen={blank_flag}, video_frozen={frozen_flag}.",
+        "",
+    ]
+    return "\n".join(lines)
+
+
 def _collect_gui_image_evidence(stage_b_result: Mapping[str, Any]) -> List[str]:
     vb = stage_b_result.get("visual_bundle") if isinstance(stage_b_result.get("visual_bundle"), Mapping) else {}
     imgs: List[str] = []
@@ -252,14 +311,40 @@ def run_stage_c_satisfaction_judge(
     parsed_qc = quality_contract.get("parsed") if isinstance(quality_contract.get("parsed"), Mapping) else {}
     tier = str(parsed_qc.get("quality_tier") or "production")
     verdict_path = eff_round / "judge-verdict.json"
+    iface = str(repo.get("interface_type") or "cli").lower()
+
+    dispatch = resolve_role_dispatch_target(
+        role="satisfaction-judge",
+        settings=settings,
+        repo=repo,
+        default_agy_model="gemini-4-neon-xhigh",
+        requires_vision=(iface == "gui"),
+        cancel_event=cancel_event,
+        env=env,
+        active_session=active_session,
+    )
+    text_only_gui = bool(
+        iface == "gui"
+        and dispatch.get("provider") == "platodoom-colab"
+        and not dispatch.get("enable_vision")
+    )
 
     # Fail closed immediately if Stage B capture did not complete (never wave through as PASS)
     if not bool(stage_b_result.get("capture_complete")):
+        early_vision_mode = (
+            "text_only_live_evidence"
+            if text_only_gui
+            else ("not_applicable" if iface != "gui" else "native_multimodal")
+        )
         insuff = build_insufficient_evidence_verdict(
             quality_tier=tier,
             reason=str(stage_b_result.get("failure_reason") or "Stage B live capture incomplete"),
             holdout_checklist=holdout_checklist,
         )
+        insuff["vision_mode"] = early_vision_mode
+        insuff["pixel_inspection_performed"] = False
+        insuff["live_model"] = dispatch.get("live_model")
+        insuff["live_gpu"] = dispatch.get("live_gpu")
         write_atomic_json(verdict_path, insuff, fsync_dir=False, mode=0o600)
         return {
             "verdict": insuff,
@@ -271,6 +356,10 @@ def run_stage_c_satisfaction_judge(
             "session_dir": None,
             "repaired": False,
             "timed_out": False,
+            "vision_mode": early_vision_mode,
+            "pixel_inspection_performed": False,
+            "live_model": dispatch.get("live_model"),
+            "live_gpu": dispatch.get("live_gpu"),
             "duration_ms": int((time.monotonic() - t0) * 1000),
         }
 
@@ -280,8 +369,25 @@ def run_stage_c_satisfaction_judge(
     ev_dir = Path(str(stage_b_result.get("evidence_dir") or eff_round / "evidence"))
     ev_files = sorted(str(p) for p in ev_dir.rglob("*") if p.is_file()) if ev_dir.is_dir() else []
     image_paths = _collect_gui_image_evidence(stage_b_result)
-    iface = str(repo.get("interface_type") or "cli").lower()
-    requires_vision = iface == "gui" and len(image_paths) > 0
+
+    if text_only_gui:
+        requires_vision = False
+        dispatch_image_paths: List[str] = []
+        prompt_ev_files = [f for f in ev_files if Path(f).suffix.lower() not in _MEDIA_FILE_SUFFIXES]
+        vision_mode = "text_only_live_evidence"
+        pixel_inspection_performed = False
+    elif iface == "gui" and len(image_paths) > 0:
+        requires_vision = True
+        dispatch_image_paths = image_paths
+        prompt_ev_files = ev_files
+        vision_mode = "native_multimodal"
+        pixel_inspection_performed = True
+    else:
+        requires_vision = False
+        dispatch_image_paths = []
+        prompt_ev_files = ev_files
+        vision_mode = "not_applicable"
+        pixel_inspection_performed = False
 
     expected_hids = [
         str(sc.get("id")) for sc in (holdout_checklist.get("holdout_scenarios") or ()) if isinstance(sc, Mapping) and sc.get("id")
@@ -302,12 +408,18 @@ def run_stage_c_satisfaction_judge(
             "STAGE_A_JSON_PATH": str(eff_round / "stage-a.json"),
             "STAGE_B_JSON_PATH": str(eff_round / "stage-b.json"),
             "EVIDENCE_DIR": str(ev_dir),
-            "EVIDENCE_FILES_LIST": "\n".join(f"- {f}" for f in ev_files) or "(none)",
+            "EVIDENCE_FILES_LIST": "\n".join(f"- {f}" for f in prompt_ev_files) or "(none)",
             "PRIOR_ROUNDS_SUMMARY_PATH": str(prior_path),
             "ROUND": str(round_num),
             "MAX_ROUNDS": str(max_rounds),
         },
     )
+    if text_only_gui:
+        prompt = prompt.rstrip() + "\n" + _build_text_only_judge_addendum(
+            live_model=dispatch.get("live_model"),
+            live_gpu=dispatch.get("live_gpu"),
+            stage_b_result=stage_b_result,
+        )
 
     before_snap = snapshot_worktree_integrity(eff_wt)
     try:
@@ -318,7 +430,7 @@ def run_stage_c_satisfaction_judge(
             settings=settings,
             repo=repo,
             requires_vision=requires_vision,
-            image_paths=image_paths,
+            image_paths=dispatch_image_paths,
             schema_obj=build_satisfaction_judge_json_schema(),
             validate_fn=lambda raw: validate_satisfaction_judge_verdict(raw, expected_holdout_ids=expected_hids),
             add_dirs=(eff_wt, eff_round, Path(holdout_path).parent),
@@ -341,6 +453,12 @@ def run_stage_c_satisfaction_judge(
         assert_worktree_unchanged(eff_wt, before_snap, label=f"satisfaction-judge-r{round_num}")
 
     derived = derive_deterministic_judge_summary(res["parsed"], holdout_checklist=holdout_checklist)
+    live_model = res.get("live_model") or dispatch.get("live_model") or res.get("model_used")
+    live_gpu = res.get("live_gpu") if res.get("live_gpu") is not None else dispatch.get("live_gpu")
+    derived["vision_mode"] = vision_mode
+    derived["pixel_inspection_performed"] = pixel_inspection_performed
+    derived["live_model"] = live_model
+    derived["live_gpu"] = live_gpu
     write_atomic_json(verdict_path, derived, fsync_dir=False, mode=0o600)
 
     return {
@@ -353,6 +471,10 @@ def run_stage_c_satisfaction_judge(
         "session_dir": res.get("session_dir"),
         "repaired": bool(res.get("repaired")),
         "timed_out": False,
+        "vision_mode": vision_mode,
+        "pixel_inspection_performed": pixel_inspection_performed,
+        "live_model": live_model,
+        "live_gpu": live_gpu,
         "duration_ms": int((time.monotonic() - t0) * 1000),
     }
 

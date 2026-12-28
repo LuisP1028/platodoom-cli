@@ -938,6 +938,26 @@ def record_shipped_judge_turn(
         "session_ids": _dedup(record.get("session_ids")),
         "judge_conversation_ids": _dedup(record.get("judge_conversation_ids")),
         "pairwise_conversation_ids": _dedup(record.get("pairwise_conversation_ids")),
+        "vision_mode": (
+            str(record["vision_mode"]).strip()
+            if isinstance(record.get("vision_mode"), str) and str(record.get("vision_mode")).strip()
+            else None
+        ),
+        "pixel_inspection_performed": (
+            bool(record["pixel_inspection_performed"])
+            if isinstance(record.get("pixel_inspection_performed"), bool)
+            else None
+        ),
+        "live_model": (
+            str(record["live_model"]).strip()
+            if isinstance(record.get("live_model"), str) and str(record.get("live_model")).strip()
+            else None
+        ),
+        "live_gpu": (
+            str(record["live_gpu"]).strip()
+            if isinstance(record.get("live_gpu"), str) and str(record.get("live_gpu")).strip()
+            else None
+        ),
         "shipped_at": (
             str(record["shipped_at"]).strip()
             if isinstance(record.get("shipped_at"), str) and str(record.get("shipped_at")).strip()

@@ -339,7 +339,8 @@ def _extract_provider_outage_metadata(exc: BaseException) -> Dict[str, Any]:
         elif isinstance(cur, PlatodoomRunnerError):
             if cur.reset_at_iso and not reset_at_iso:
                 reset_at_iso = cur.reset_at_iso
-            if cur.is_colab_unavailable or cur.is_quota_exhausted or cur.is_vision_mismatch or cur.is_model_mismatch:
+            # Local COLAB_VISION_MISMATCH is a transport capability guard breach, NOT a dead server outage
+            if cur.is_colab_unavailable or cur.is_quota_exhausted or cur.is_model_mismatch:
                 is_outage = True
             if (
                 str(cur.code or "").upper() == "AGY_QUOTA_EXHAUSTED"
@@ -654,6 +655,10 @@ def execute_turn_for_signal(
                 )
                 published_cards.append(pub.get("suggestion"))
             turn_result["status"] = "proposed"
+            turn_result["vision_mode"] = qa_res.get("vision_mode")
+            turn_result["pixel_inspection_performed"] = qa_res.get("pixel_inspection_performed")
+            turn_result["live_model"] = qa_res.get("live_model")
+            turn_result["live_gpu"] = qa_res.get("live_gpu")
             turn_result["qa_result"] = {**qa_res, "published_cards": published_cards}
             return turn_result
 
@@ -945,7 +950,12 @@ def execute_turn_for_signal(
             env=env,
             logger=logger,
         )
-        turn_result["satisfaction_summary"] = polish_res["satisfaction_summary"]
+        sat_sum = polish_res.get("satisfaction_summary") or {}
+        turn_result["satisfaction_summary"] = sat_sum
+        turn_result["vision_mode"] = sat_sum.get("vision_mode")
+        turn_result["pixel_inspection_performed"] = sat_sum.get("pixel_inspection_performed")
+        turn_result["live_model"] = sat_sum.get("live_model")
+        turn_result["live_gpu"] = sat_sum.get("live_gpu")
         turn_result["agent_conversation_ids"].extend(polish_res.get("agent_conversation_ids") or ())
         turn_result["agent_conversation_ids"].extend(polish_res.get("judge_conversation_ids") or ())
         turn_result["agent_conversation_ids"].extend(polish_res.get("pairwise_conversation_ids") or ())
@@ -1013,16 +1023,29 @@ def execute_turn_for_signal(
                     "judge_verdict_path": best_ckpt.get("verdict_path"),
                     "judge_evidence_dir": best_ckpt.get("evidence_dir"),
                     "winning_round": best_ckpt.get("round_num"),
-                    "total_rounds": polish_res["satisfaction_summary"].get("rounds_executed"),
-                    "judge_status": polish_res["satisfaction_summary"].get("final_status"),
+                    "total_rounds": sat_sum.get("total_rounds_run") or sat_sum.get("rounds_executed"),
+                    "judge_status": sat_sum.get("final_status"),
+                    "vision_mode": sat_sum.get("vision_mode"),
+                    "pixel_inspection_performed": sat_sum.get("pixel_inspection_performed"),
+                    "live_model": sat_sum.get("live_model"),
+                    "live_gpu": sat_sum.get("live_gpu"),
                 },
                 state_path=eff_paths.afk_state_path,
             )
+            vision_note = ""
+            if sat_sum.get("vision_mode") == "text_only_live_evidence":
+                model_part = f" | model={sat_sum['live_model']}" if sat_sum.get("live_model") else ""
+                gpu_part = f" ({sat_sum['live_gpu']})" if sat_sum.get("live_gpu") else ""
+                vision_note = (
+                    f"\nVision: text_only_live_evidence "
+                    f"(pixel_inspection_performed=false{model_part}{gpu_part})"
+                )
             _notify_telegram_optional(
                 settings,
                 f"✓ Shipped `{repo_id}` ({turn_id}) -> `{stk['stacked_branch']}@{stk['stacked_sha'][:8]}` "
-                f"[status={polish_res['satisfaction_summary'].get('final_status')}]"
-                + (f"\nPR: {stk['pr_url']}" if stk.get("pr_url") else " (local-only)"),
+                f"[status={sat_sum.get('final_status')}]"
+                + (f"\nPR: {stk['pr_url']}" if stk.get("pr_url") else " (local-only)")
+                + vision_note,
                 paths=eff_paths,
                 env=env,
             )
