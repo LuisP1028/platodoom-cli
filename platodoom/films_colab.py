@@ -2358,6 +2358,11 @@ def _run_selenium_colab_episode_worker(
         )
     finally:
         if driver is not None:
+            if final_state == "failed":
+                try:
+                    driver.execute_script(pcs.COLAB_DISCONNECT_RUNTIME_JS)
+                except Exception:
+                    pass
             try:
                 driver.quit()
             except Exception:
@@ -3505,7 +3510,12 @@ def build_configured_batch_notebook_dict(
         )
 
     _assert_notebook_has_no_hardcoded_secrets(nb, nb_name)
-    nb.setdefault("metadata", {}).setdefault("colab", {})["name"] = nb_name
+    meta = nb.setdefault("metadata", {})
+    meta.setdefault("accelerator", "GPU")
+    colab_meta = meta.setdefault("colab", {})
+    colab_meta["name"] = nb_name
+    colab_meta["gpuType"] = str(colab_meta.get("gpuType") or "A100")
+    colab_meta["machine_shape"] = str(colab_meta.get("machine_shape") or "hm")
     return nb, nb_name, str(template_path)
 
 
@@ -4290,6 +4300,11 @@ def run_selenium_colab_batch_worker(
         }
     finally:
         if driver is not None:
+            if final_state == "failed":
+                try:
+                    driver.execute_script(pcs.COLAB_DISCONNECT_RUNTIME_JS)
+                except Exception:
+                    pass
             try:
                 driver.quit()
             except Exception:
@@ -6480,6 +6495,11 @@ def _run_selenium_colab_image_studio_worker(
         }
     finally:
         if driver is not None:
+            if final_state == "failed":
+                try:
+                    driver.execute_script(pcs.COLAB_DISCONNECT_RUNTIME_JS)
+                except Exception:
+                    pass
             try:
                 driver.quit()
             except Exception:
@@ -7675,6 +7695,11 @@ def _run_selenium_colab_voice_studio_worker(
         }
     finally:
         if driver is not None:
+            if final_state == "failed":
+                try:
+                    driver.execute_script(pcs.COLAB_DISCONNECT_RUNTIME_JS)
+                except Exception:
+                    pass
             try:
                 driver.quit()
             except Exception:
