@@ -745,7 +745,7 @@ class TestFS038Part1CompilerAndStudio(unittest.TestCase):
             validate_ref2va_prompt(style_speaking, refs_with_style, dialogue_mode="dialogue_allowed")
         self.assertEqual(ctx_b2.exception.code, "INVALID_SPEAKER_SLOT_KIND")
 
-        # (c) Contradictory `retention_analysis` markers in auto mode (e.g. set given `fully_preserved`,
+        # (c) Contradictory `retention_analysis` markers in auto mode (e.g. set given `partially_preserved`,
         #     photorealistic person given `partially_preserved`) -> formatter surfaces -> SLOT_SEMANTIC_MISMATCH
         swapped_ret = format_ref2va_prompt(
             summary="<Subject 1>, <Subject 2>, <Subject 3>, and <Subject 4> meet.",
@@ -756,12 +756,12 @@ class TestFS038Part1CompilerAndStudio(unittest.TestCase):
             retention_analysis=[
                 "<Subject 1> (appears in [Shot 1]): fully_preserved - keeps face.",
                 "<Subject 2> (appears in [Shot 1]): fully_preserved - keeps face.",
-                "<Subject 3> (appears in [Shot 1]): fully_preserved - WRONG (set auto-locks to partially_preserved).",
+                "<Subject 3> (appears in [Shot 1]): partially_preserved - WRONG (set auto-locks to fully_preserved).",
                 "<Subject 4> (appears in [Shot 1]): partially_preserved - WRONG (person auto-locks to fully_preserved).",
             ],
             auto_anchor_missing_subjects=False,
         )
-        self.assertIn("<Subject 3> (appears in [Shot 1]): fully_preserved", swapped_ret)
+        self.assertIn("<Subject 3> (appears in [Shot 1]): partially_preserved", swapped_ret)
         self.assertIn("<Subject 4> (appears in [Shot 1]): partially_preserved", swapped_ret)
         with self.assertRaises(FilmsValidationError) as ctx_c:
             validate_ref2va_prompt(swapped_ret, refs)
@@ -784,7 +784,7 @@ class TestFS038Part1CompilerAndStudio(unittest.TestCase):
                     "retention_analysis": [
                         "<Subject 1> (appears in [Shot 1]): fully_preserved - keeps face.",
                         "<Subject 2> (appears in [Shot 1]): fully_preserved - keeps face.",
-                        "<Subject 3> (appears in [Shot 1]): partially_preserved - keeps room layout.",
+                        "<Subject 3> (appears in [Shot 1]): fully_preserved - keeps room layout.",
                         "<Subject 4> (appears in [Shot 1]): fully_preserved - keeps dealer face.",
                     ],
                     "style_opening": "Candid live-action shot.",
@@ -1033,15 +1033,20 @@ class TestFS038Part1CompilerAndStudio(unittest.TestCase):
         self.assertNotIn("[cite", vs["label"].lower())
         self.assertNotIn("[cite", vs["signature"].lower())
 
-        # EC-10 + FS-046 §2.2: Underlying provenance preserved & RAW_PHOTO_FULLY_PRESERVED_STYLIZED
-        # NEVER suppressed by Keep as-is on non-character (e.g. set) raw photos; character refs default
-        # to fully_preserved with zero false advisory under FS-046 EC-01.
+        # EC-10 + FS-046 §2.2 + FS-047 Part 1: Underlying provenance preserved & RAW_PHOTO_FULLY_PRESERVED_STYLIZED
+        # NEVER suppressed by Keep as-is on raw props/weapons/vehicles; character & set refs default
+        # to fully_preserved with zero false advisory.
         raw_person_auto = _make_ref("me_suit.jpeg", kind="person", provenance="raw_photo", retention_mode="auto")
         r_person = resolve_effective_visual_retention(raw_person_auto, vs)
         self.assertEqual(r_person["locked_marker"], "fully_preserved")
         self.assertIsNone(r_person["high_conflict_advisory"])
 
-        raw_keep_auto = _make_ref("IMG_2608.jpg", kind="set", provenance="raw_photo", provenance_override="stylized", retention_mode="auto")
+        raw_set_auto = _make_ref("IMG_2608.jpg", kind="set", provenance="raw_photo", retention_mode="auto")
+        r_set = resolve_effective_visual_retention(raw_set_auto, vs)
+        self.assertEqual(r_set["locked_marker"], "fully_preserved")
+        self.assertIsNone(r_set["high_conflict_advisory"])
+
+        raw_keep_auto = _make_ref("chair.jpg", kind="prop", provenance="raw_photo", provenance_override="stylized", retention_mode="auto")
         prov_info = resolve_effective_clip_provenance(raw_keep_auto, vs)
         self.assertEqual(prov_info["stored_provenance"], "raw_photo")
         self.assertEqual(prov_info["provenance"], "stylized")
@@ -1049,10 +1054,10 @@ class TestFS038Part1CompilerAndStudio(unittest.TestCase):
 
         for label_case, ref_case in (
             ("keep_as_is_auto", raw_keep_auto),
-            ("keep_as_is_full", _make_ref("IMG_2608.jpg", kind="set", provenance="raw_photo", provenance_override="stylized", retention_mode="fully_preserved")),
-            ("keep_as_is_partial", _make_ref("IMG_2608.jpg", kind="set", provenance="raw_photo", provenance_override="stylized", retention_mode="partially_preserved")),
-            ("keep_as_is_bool", _make_ref("IMG_2608.jpg", kind="set", provenance="raw_photo", keep_as_is=True, retention_mode="auto")),
-            ("raw_full_no_override", _make_ref("IMG_2608.jpg", kind="set", provenance="raw_photo", retention_mode="fully_preserved")),
+            ("keep_as_is_full", _make_ref("chair.jpg", kind="prop", provenance="raw_photo", provenance_override="stylized", retention_mode="fully_preserved")),
+            ("keep_as_is_partial", _make_ref("chair.jpg", kind="prop", provenance="raw_photo", provenance_override="stylized", retention_mode="partially_preserved")),
+            ("keep_as_is_bool", _make_ref("chair.jpg", kind="prop", provenance="raw_photo", keep_as_is=True, retention_mode="auto")),
+            ("raw_full_no_override", _make_ref("chair.jpg", kind="prop", provenance="raw_photo", retention_mode="fully_preserved")),
         ):
             r_info = resolve_effective_visual_retention(ref_case, vs)
             self.assertEqual(r_info["high_conflict_advisory"], "RAW_PHOTO_FULLY_PRESERVED_STYLIZED", label_case)

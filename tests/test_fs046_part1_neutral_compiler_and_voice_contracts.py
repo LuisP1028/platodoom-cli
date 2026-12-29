@@ -211,7 +211,7 @@ class TestGroup1AppearanceNeutrality(unittest.TestCase):
                     "retention_analysis": [
                         "<Subject 1> (appears in [Shot 1]): fully_preserved - retains visual identity, silhouette, proportions, and markings from the reference image.",
                         "<Subject 2> (appears in [Shot 1]): partially_preserved - keeps silhouette and core structure while adapting to claymation shading.",
-                        "<Subject 3> (appears in [Shot 1]): partially_preserved - retains room layout while rebuilding surfaces in claymation.",
+                        "<Subject 3> (appears in [Shot 1]): fully_preserved - retains room layout consistently from the reference image.",
                     ],
                     "style_opening": "The video is rendered in tactile stop-motion claymation with sculptural matte surfaces.",
                     "detailed_description": "[Shot 1] Handheld medium shot as <Subject 1> perches atop <Subject 2> inside <Subject 3>, gesturing playfully toward camera.",
@@ -228,7 +228,7 @@ class TestGroup1AppearanceNeutrality(unittest.TestCase):
                     "visual_style": "claymation",
                     "premise": "Character perches on a cat tower and gestures playfully.",
                     "subjects": [refs[0]],
-                    "items": [refs[1]],
+                    "items": [{**refs[1], "selected": True}],
                     "sets": [refs[2]],
                 },
                 env=env,
@@ -381,15 +381,22 @@ class TestGroup2FullyPreservedDefaultAndRefSizingCap(unittest.TestCase):
             self.assertTrue(ov["is_manual_override"])
             self.assertEqual(ov["locked_marker"], manual_mk)
 
-        # Non-character defaults preserved: style -> attribute_transfer, raw set -> partially_preserved, keyframe -> fully_preserved
+        # Non-character defaults (FS-047 Part 1: set also auto-locks to fully_preserved with 0 advisory; style -> attribute_transfer; keyframe -> fully_preserved)
         self.assertEqual(resolve_effective_visual_retention(style_ref, ps2)["locked_marker"], "attribute_transfer")
-        self.assertEqual(resolve_effective_visual_retention(set_ref, ps2)["locked_marker"], "partially_preserved")
+        set_auto = resolve_effective_visual_retention(set_ref, ps2)
+        self.assertEqual(set_auto["locked_marker"], "fully_preserved")
+        self.assertIsNone(set_auto["high_conflict_advisory"])
+        set_manual_partial = resolve_effective_visual_retention({**set_ref, "retention_mode": "partially_preserved"}, ps2)
+        self.assertTrue(set_manual_partial["is_manual_override"])
+        self.assertEqual(set_manual_partial["locked_marker"], "partially_preserved")
+        self.assertIsNone(set_manual_partial["high_conflict_advisory"])
         self.assertEqual(resolve_effective_visual_retention(kf_ref, ps2)["locked_marker"], "fully_preserved")
 
-        # Manual raw-set lock to fully_preserved under stylization still warns (without "live-action skin")
-        set_locked = resolve_effective_visual_retention({**set_ref, "retention_mode": "fully_preserved"}, ps2)
-        self.assertEqual(set_locked["high_conflict_advisory"], "RAW_PHOTO_FULLY_PRESERVED_STYLIZED")
-        self.assertNotIn("skin", set_locked["advisory_message"].lower())
+        # Manual raw-prop lock to fully_preserved under stylization still warns (without "live-action skin")
+        prop_ref = _make_cat_refs()[1]
+        prop_locked = resolve_effective_visual_retention({**prop_ref, "retention_mode": "fully_preserved"}, ps2)
+        self.assertEqual(prop_locked["high_conflict_advisory"], "RAW_PHOTO_FULLY_PRESERVED_STYLIZED")
+        self.assertNotIn("skin", prop_locked["advisory_message"].lower())
 
         # Character-bearing ref_image_size defaults to "max" on both photorealistic & stylized; respects explicit "match"
         self.assertEqual(resolve_ref_image_size([cat_ref], is_stylized=False), "max")
@@ -508,7 +515,7 @@ class TestGroup3VoiceSwapAcousticsAndVoiceMeta(unittest.TestCase):
             res_vs = compile_single_custom_clip(
                 channel_id="knightcore",
                 visual_references=[cat_with_voice],
-                situation="Character greets viewers enthusiastically.",
+                situation='Character greets viewers enthusiastically and says, "Welcome back to the studio."',
                 render_profile="realism_30step",
                 room_acoustics_preset="auto",
                 env=env,

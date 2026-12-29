@@ -917,7 +917,7 @@ def resolve_effective_visual_retention(
                     "Style reference pinned to fully_preserved: MiniMax-H3 may copy the style image's "
                     "literal cast, objects, and layout instead of transferring only its visual treatment."
                 )
-        elif kind != "person" and is_stylized and underlying_is_raw and (locked_marker == "fully_preserved" or prov_override == "stylized"):
+        elif kind not in ("person", "set") and is_stylized and underlying_is_raw and (locked_marker == "fully_preserved" or prov_override == "stylized"):
             high_conflict_advisory = "RAW_PHOTO_FULLY_PRESERVED_STYLIZED"
             advisory_message = (
                 "Raw photo pinned to fully_preserved or Keep as-is under active stylization: "
@@ -998,7 +998,7 @@ def build_default_retention_explanation(
                 return "maintains the character's visual identity, silhouette, proportions, markings, and surface traits depicted in the reference image consistently across the scene."
             if norm_kind in ("weapon", "prop", "vehicle"):
                 return f"maintains the {asset_word}'s recognizable design, scale, and surface details throughout the action."
-            return "preserves the location's spatial layout, architectural details, and lighting consistently across the scene."
+            return "preserves the location's spatial layout, environmental elements, ground/sky/surface details, and lighting consistently across the scene."
         if prov == "stylized":
             if norm_kind == "person":
                 return "retains the already-stylized character's visual identity, silhouette, proportions, markings, and existing stylized rendering consistently."
@@ -1009,7 +1009,7 @@ def build_default_retention_explanation(
             return "preserves the character's full visual identity, silhouette, proportions, markings, and surface traits directly from the reference image across the scene."
         if norm_kind in ("weapon", "prop", "vehicle"):
             return f"preserves the {asset_word}'s full geometry, material finish, and surface details directly from the reference image across the action."
-        return "preserves the environment's full spatial layout, architectural surfaces, and lighting directly from the reference image."
+        return "preserves the environment's full spatial layout, visual elements, surface details, and lighting directly from the reference image."
 
     if norm_marker == "partially_preserved":
         if norm_kind == "style":
@@ -1019,13 +1019,13 @@ def build_default_retention_explanation(
                 return "retains the character's recognizable visual identity, silhouette, and proportions while allowing surface details, framing, and lighting to adapt naturally to the scene."
             if norm_kind in ("weapon", "prop", "vehicle"):
                 return f"retains the {asset_word}'s recognizable silhouette and core design while allowing surface details and lighting to adapt to the scene."
-            return "retains the location's spatial layout and recognizable architectural elements while adapting perspective and lighting to camera motion."
+            return "retains the location's spatial layout and recognizable environmental landmarks while adapting perspective and lighting to camera motion."
         if prov == "stylized":
             if norm_kind == "person":
                 return "retains the character's core visual identity and silhouette while adapting surface details, framing, and stylized lighting to the scene."
             if norm_kind in ("weapon", "prop", "vehicle"):
                 return f"retains the {asset_word}'s recognizable silhouette and design cues while adapting its stylized details and lighting to the action."
-            return "retains the stylized environment's spatial layout while adapting architectural framing and lighting to the camera movement."
+            return "retains the stylized environment's spatial layout while adapting framing and lighting to the camera movement."
         if norm_kind == "person":
             return "retains the character's core visual identity, silhouette, proportions, and primary color markings while adapting surfaces, materials, and lighting into the target visual style."
         if norm_kind in ("weapon", "prop", "vehicle"):
@@ -1087,7 +1087,7 @@ def resolve_effective_clip_provenance(
             "already_in_target_style": False,
             "style_label": style_label,
             "provenance_override": None,
-            "recommended_marker": "partially_preserved" if kind == "set" else "fully_preserved",
+            "recommended_marker": "fully_preserved",
         }
 
     raw_override = str(ref.get("provenance_override") or "").strip().lower()
@@ -1139,7 +1139,7 @@ def resolve_effective_clip_provenance(
         "already_in_target_style": False,
         "style_label": style_label,
         "provenance_override": None,
-        "recommended_marker": "fully_preserved" if kind == "person" else "partially_preserved",
+        "recommended_marker": "fully_preserved" if kind in ("person", "set") else "partially_preserved",
     }
 
 

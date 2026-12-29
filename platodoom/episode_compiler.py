@@ -77,6 +77,7 @@ from platodoom.channels import (
     evaluate_clip_recompile_status,
     extract_dialogue_blocks,
     find_fabricated_anatomy_terms,
+    find_fabricated_set_architecture_terms,
     find_negative_subtitle_phrasing,
     format_ref2va_prompt,
     generate_episode_id,
@@ -85,6 +86,7 @@ from platodoom.channels import (
     get_knightcore_music_mix_defaults,
     get_knightcore_style_bible,
     get_sticky_render_profile,
+    has_explicit_spoken_dialogue_input,
     is_dialogue_track_locked,
     is_ref2va_prompt,
     load_channel_aesthetics_markdown,
@@ -120,6 +122,7 @@ from platodoom.channels import (
     validate_room_acoustics_preset,
     validate_visual_retention_mode,
     validate_voice_no_retention_override,
+    validate_voice_swap_dialogue_present,
 )
 from platodoom.films import FilmsError, FilmsValidationError
 from platodoom.visual_styles import (
@@ -152,6 +155,11 @@ STRICT APPEARANCE-NEUTRALITY RULE (MANDATORY — ZERO FABRICATED HUMAN ANATOMY O
 - NEVER invent or inject unrequested human-assumption terms (`the person`, `man`, `woman`, `hairstyle`, `hair`, `skin`, `skin rendering`, `clothing`, `outfit`, `wardrobe`, `arms`, `hands`, `index finger`, `fingers`, `eyebrows`, `brows`, `sneakers`) unless the operator explicitly wrote those exact terms in the clip's situation or premise.
 - Refer strictly neutrally to `<Subject N>` as `the character depicted in <Picture K>` (or `the subject in <Picture K>`), citing their visual identity, silhouette, proportions, markings, and surface traits from `<Picture K>`.
 - Preserve the operator's stated action verbatim in neutral terms without expanding verbs like "gesturing" or "pointing" into unrequested human limbs, hands, fingers, eyebrows, or clothing.
+
+STRICT ENVIRONMENT / SET-NEUTRALITY RULE (MANDATORY — ZERO FABRICATED INDOOR ARCHITECTURE OVER ATTACHED SETS):
+- Attached `set` references (`<Picture k>`, `<Subject s>`) may depict outdoor fields, meadows, flower gardens, beaches, streets, nature, or indoor locations. You DO NOT inspect reference pixels during compilation, so you MUST NEVER assume an indoor corridor or office interior from channel style adjectives.
+- Whenever a `set` reference is attached, NEVER invent or inject unrequested indoor architecture terms (`backrooms`, `corridor`, `hallway`, `stairwell`, `fluorescent`, `fluorescent panels`, `fluorescent lighting`, `fluorescent ceiling`, `fluorescent hum`, `ceiling`, `dropped ceiling`, `ceiling tiles`, `office ceiling`, `sterile walls`, `windowless walls`, `sterile corridor`, `sterile hallway`, `sterile room`, `linoleum`, `drywall`) derived from channel style adjectives unless the operator explicitly authored those environment words in the clip's situation or premise.
+- Refer strictly neutrally to `<Subject s>` as `the environment depicted in <Picture k>`, preserving its visible spatial layout, environmental elements, ground/sky/surface details, lighting, and scene-grounded soundscape.
 
 Core Model Physics & Positive-Only Rule:
 - MiniMax-H3 runs guidance-distilled at CFG = 1.0 with NO negative prompt branch. NEVER write negative or prohibitive wording (such as "no photorealism", "not live-action", "no realistic surfaces", or "without camera grain"). Describe the active visual medium positively through concrete geometry, surface materials, shading, lighting, textures, color palette, and animation cadence.
@@ -1391,15 +1399,21 @@ def _format_ref_slot_for_llm(
         )
 
     if raw_k == "set":
+        set_neutral_tag = (
+            f"set (location environment) [ENVIRONMENT-NEUTRAL — rely 100% on <Picture {slot}> pixels; "
+            "the photo may be an outdoor open-air scene or an indoor space; NEVER fabricate unrequested "
+            "corridors, hallways, backrooms, fluorescent panels/hum, ceilings, drywall, linoleum, or "
+            "sterile walls unless explicitly written by the operator]"
+        )
         if not is_stylized:
-            return f"    - <Subject {s_ord}> (bound to <Picture {slot}>): set (location environment) {lock_clause}"
+            return f"    - <Subject {s_ord}> (bound to <Picture {slot}>): {set_neutral_tag} {lock_clause}"
         if prov_info["provenance"] == "stylized":
             return (
-                f"    - <Subject {s_ord}> (bound to <Picture {slot}>): set (location environment) "
+                f"    - <Subject {s_ord}> (bound to <Picture {slot}>): {set_neutral_tag} "
                 f"[ALREADY STYLIZED matching target style] {lock_clause}"
             )
         return (
-            f"    - <Subject {s_ord}> (bound to <Picture {slot}>): set (location environment) "
+            f"    - <Subject {s_ord}> (bound to <Picture {slot}>): {set_neutral_tag} "
             f"[RAW PHOTOGRAPH ENVIRONMENT] {lock_clause}"
         )
 
@@ -1991,9 +2005,10 @@ def _build_dialogue_instructions(
             "- ZERO `<Audio N>` references are attached: NEVER write `<Audio 1>`, `<Audio 2>`, or `+ audio reference` anywhere in the 6 sections.",
             "- ZERO `r34l1sm` trigger token (Realism LoRA is disabled on all talking clips).",
             "- ZERO artificial timestamps or rigid word-offset schedules: let MiniMax-H3 own natural acting onset, emotional delivery, and lip-sync naturally inside the scene beat.",
-            f"- Single swapped speaking character: attribute spoken dialogue cleanly to `{speaker_ref}` using exact verbatim `<d>[{lang}] ...</d>` (preserve explicit user-authored spoken words verbatim; keep delivery and neutral acting cues strictly outside `<d>` without inventing unrequested species, gender, age, or human anatomy).",
+            f"- ZERO INVENTED DIALOGUE (STRICT VERBATIM AUTHORING): Transcribe ONLY the operator's authored spoken line(s) from SITUATION verbatim inside <d>[{lang}] ...</d>. NEVER invent, fabricate, extrapolate, or pad extra spoken sentences, banter, or filler lines to meet a word-count target; if the operator authored a short line in a 10s or 15s clip, keep ONLY those exact spoken words and fill remaining duration with silent physical action and post-speech lip closure.",
+            f"- Single swapped speaking character: attribute spoken dialogue cleanly to `{speaker_ref}` using exact verbatim `<d>[{lang}] ...</d>` (keep delivery and neutral acting cues strictly outside `<d>` without inventing unrequested species, gender, age, or human anatomy).",
             "- Include a brief natural lip/mouth-closure cue after speech when followed by silent beats; NEVER write `(S1)` inside `retention_analysis:` and NEVER repeat `<d>` inside `summary:`, `overall_soundscape:`, or `non_diegetic_music:`.",
-            f"- Pace spoken dialogue naturally for this clip ({pacing_hint}).",
+            f"- Clip duration capacity ({c_frames}f / {dur:.2f}s): keep delivery naturally paced within this clip's duration (reference ceiling {pacing_hint}; NEVER pad shorter operator-authored speech up to this range).",
         ]
         return "\n".join(lines)
 
@@ -2428,6 +2443,7 @@ def _build_reroll_compiler_prompt(
     dialogue_track: Optional[Mapping[str, Any]] = None,
     voice_mode: Optional[str] = None,
     voice_swap: Optional[Mapping[str, Any]] = None,
+    situation_override: Optional[str] = None,
     include_system_prompt: bool = True,
 ) -> str:
     cid = str(channel_manifest.get("channel_id") or draft.get("channel_id") or KNIGHTCORE_CHANNEL_ID)
@@ -2622,7 +2638,11 @@ def _build_reroll_compiler_prompt(
     )
     translated_cam = translate_camera_style_for_style(raw_cam, eff_visual_style) if raw_cam else ""
     cam_line = f"- Camera Framing: {translated_cam}\n" if translated_cam else ""
-    raw_scenario = str((target_prev or {}).get("situation") or draft.get("premise") or "(active channel scenario)")
+    raw_scenario = str(
+        (situation_override if situation_override is not None else (target_prev or {}).get("situation"))
+        or draft.get("premise")
+        or "(active channel scenario)"
+    )
     scenario_text = (
         _adapt_scenario_for_attached_refs(
             raw_scenario,
@@ -3701,7 +3721,7 @@ def _validate_and_hydrate_compiled_clips(
             else rc.get("room_acoustics_preset")
         )
         clip_scene_text = " ".join(
-            p for p in (c_premise, str(rc.get("situation") or "").strip(), str(rc.get("detailed_description") or rc.get("prompt") or "").strip()) if p
+            p for p in (str(rc.get("situation") or "").strip(), c_premise) if p
         )
         clip_acoustics_res = resolve_room_acoustics_preset(raw_clip_acoustics, scene_text=clip_scene_text)
 
@@ -3718,6 +3738,21 @@ def _validate_and_hydrate_compiled_clips(
             voice_mode=clip_voice_mode,
             clip_index=idx,
         )
+        if clip_voice_mode == "voice_swap" and not level2_enabled:
+            verb_dialogue_text = " ".join(
+                p
+                for p in (
+                    str(rc.get("situation") or "").strip(),
+                    c_premise,
+                    str(rc.get("detailed_description") or rc.get("prompt") or "").strip(),
+                )
+                if p
+            )
+            validate_voice_swap_dialogue_present(
+                verb_dialogue_text,
+                voice_swap=norm_clip_vswap,
+                clip_index=idx,
+            )
 
         norm_clip_dt = validate_dialogue_track(
             raw_clip_dt,
@@ -4545,6 +4580,24 @@ def compile_episode_prompts(
             voice_mode=c_vm_i,
             clip_index=idx,
         )
+        req_clips_list = request.get("clips") if isinstance(request.get("clips"), (list, tuple)) else ()
+        c_req_sit = (
+            str(req_clips_list[idx - 1].get("situation") or "").strip()
+            if (idx - 1 < len(req_clips_list) and isinstance(req_clips_list[idx - 1], Mapping))
+            else ""
+        )
+        c_seed_text = (
+            str(clip_seeds[idx - 1].get("text") or "").strip()
+            if (clip_seeds and idx - 1 < len(clip_seeds) and isinstance(clip_seeds[idx - 1], Mapping))
+            else ""
+        )
+        clip_op_text_i = " ".join(p for p in (c_req_sit, c_seed_text, premise) if p)
+        if c_vm_i == "voice_swap":
+            validate_voice_swap_dialogue_present(
+                clip_op_text_i,
+                voice_swap=c_vs_i,
+                clip_index=idx,
+            )
         validate_room_acoustics_preset(raw_clip_acoustics[idx - 1], default="auto")
         norm_dt_i = validate_dialogue_track(
             c_dt_raw_i,
@@ -4557,7 +4610,7 @@ def compile_episode_prompts(
             clip_index=idx,
             require_assembled=False,
             room_acoustics_preset=raw_clip_acoustics[idx - 1],
-            scene_text=premise,
+            scene_text=clip_op_text_i,
         )
         norm_clip_dialogue_tracks.append(norm_dt_i)
         norm_clip_voice_modes.append(c_vm_i)
@@ -4900,8 +4953,44 @@ def reroll_single_clip(
         voice_mode=target_voice_mode,
         clip_index=target_idx,
     )
+    req_situation: Optional[str] = (
+        str(request.get("situation") or "").strip()
+        if ("situation" in request and request.get("situation") is not None)
+        else None
+    )
+    effective_situation = (
+        req_situation
+        if req_situation is not None
+        else str(existing_clip.get("situation") or "").strip()
+    )
+    reroll_op_dialogue_text = " ".join(
+        p
+        for p in (
+            effective_situation,
+            instruction,
+            (str(validated_draft.get("premise") or "").strip() if req_situation is None else ""),
+            (
+                str(request.get("prompt") or "").strip()
+                if (not level2_enabled and str(request.get("prompt") or "").strip())
+                else ""
+            ),
+        )
+        if p
+    )
+    if target_voice_mode == "voice_swap":
+        validate_voice_swap_dialogue_present(
+            reroll_op_dialogue_text,
+            voice_swap=norm_target_vswap,
+            clip_index=target_idx,
+        )
     reroll_scene_hint = " ".join(
-        p for p in (instruction, str(existing_clip.get("situation") or "").strip(), str(validated_draft.get("premise") or "").strip()) if p
+        p
+        for p in (
+            effective_situation,
+            instruction,
+            (str(validated_draft.get("premise") or "").strip() if req_situation is None else ""),
+        )
+        if p
     )
     target_acoustics_res = resolve_room_acoustics_preset(target_raw_acoustics, scene_text=reroll_scene_hint)
     existing_clip_voices = [] if (target_dt_locked or target_voice_mode == "voice_swap") else list(existing_clip.get("voice_references") or [])
@@ -5127,6 +5216,8 @@ def reroll_single_clip(
         new_clip["continuation"] = c_cont
         new_clip["seed"] = new_seed
         new_clip["style_signature"] = str(eff_visual_style.get("signature") or "")
+        if effective_situation:
+            new_clip["situation"] = effective_situation
         if norm_target_dt is not None:
             new_clip["dialogue_track"] = norm_target_dt
         else:
@@ -5260,6 +5351,7 @@ def reroll_single_clip(
             dialogue_track=pre_norm_target_dt,
             voice_mode=target_voice_mode,
             voice_swap=norm_target_vswap,
+            situation_override=effective_situation if req_situation is not None else None,
             include_system_prompt=(backend == "agy-local"),
         )
         if backend == "agy-local":
@@ -5491,8 +5583,8 @@ def reroll_single_clip(
                 new_clip["camera_style_id"] = str(existing_clip["camera_style_id"])
             if existing_clip.get("camera_style_label"):
                 new_clip["camera_style_label"] = str(existing_clip["camera_style_label"])
-        if existing_clip.get("situation"):
-            new_clip["situation"] = existing_clip["situation"]
+        if effective_situation:
+            new_clip["situation"] = effective_situation
         used_backend = backend
 
     # Replace ONLY clips[target_idx - 1]; if this clip is an unchained chain root, propagate its
@@ -5949,8 +6041,20 @@ def compile_single_custom_clip(
         voice_mode=eff_voice_mode,
         clip_index=c_idx,
     )
-    clip_scene_hint = " ".join(p for p in (situation_text, raw_prompt_text) if p)
-    acoustics_res = resolve_room_acoustics_preset(room_acoustics_preset, scene_text=clip_scene_hint)
+    dialogue_guard_text = " ".join(p for p in (situation_text, raw_prompt_text) if p)
+    if eff_voice_mode == "voice_swap":
+        validate_voice_swap_dialogue_present(
+            dialogue_guard_text,
+            voice_swap=norm_voice_swap,
+            clip_index=c_idx,
+        )
+    acoustics_scene_hint = (
+        situation_text
+        if situation_text
+        else (raw_prompt_text if (raw_prompt_text and not is_ref2va_prompt(raw_prompt_text)) else "")
+    )
+    clip_scene_hint = dialogue_guard_text
+    acoustics_res = resolve_room_acoustics_preset(room_acoustics_preset, scene_text=acoustics_scene_hint)
     norm_dialogue_track = validate_dialogue_track(
         dialogue_track,
         visual_references=bound_refs,
@@ -5961,7 +6065,7 @@ def compile_single_custom_clip(
         clip_index=c_idx,
         require_assembled=False,
         room_acoustics_preset=acoustics_res["requested_preset"],
-        scene_text=clip_scene_hint,
+        scene_text=acoustics_scene_hint,
     )
     clip_dialogue_locked = is_dialogue_track_locked(norm_dialogue_track)
     bound_voices = (
@@ -6183,6 +6287,7 @@ def compile_single_custom_clip(
             "latency_ms": elapsed_ms,
             "compiler_backend": "verbatim",
             "verbatim": True,
+            "voice_ref_advisories": list((norm_voice_swap or {}).get("voice_ref_advisories") or []),
             "compiler_telemetry": {
                 "backend": "verbatim",
                 "latency_ms": elapsed_ms,
@@ -6429,6 +6534,7 @@ def compile_single_custom_clip(
         "latency_ms": round(float(elapsed_ms), 2),
         "compiler_backend": backend,
         "verbatim": False,
+        "voice_ref_advisories": list((norm_voice_swap or {}).get("voice_ref_advisories") or []),
         "compiler_telemetry": {
             "backend": backend,
             "latency_ms": round(float(elapsed_ms), 2),
