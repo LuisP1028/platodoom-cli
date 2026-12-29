@@ -5149,8 +5149,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   .seed-box input {{ width: 78px; background: transparent; border: none; color: var(--text); font-family: var(--mono); font-size: 10px; }}
   .clip-card-body {{ padding: 11px 12px; display: flex; flex-direction: column; gap: 9px; }}
   .clip-refs-row {{ display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }}
-  .ref-pills {{ display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }}
-  .ref-pill {{ display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 999px; background: var(--bg-inset); border: 1px solid var(--border-strong); font-family: var(--mono); font-size: 10px; color: var(--text); }}
+  .ref-pills {{ display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; max-width: 100%; }}
+  .ref-pill {{ display: inline-flex; flex-wrap: wrap; align-items: center; gap: 5px; max-width: 100%; padding: 4px 8px; border-radius: 10px; background: var(--bg-inset); border: 1px solid var(--border-strong); font-family: var(--mono); font-size: 10px; color: var(--text); }}
+  .ref-pill strong {{ white-space: nowrap; }}
   .ref-pill.person, .ref-pill.subj {{ border-color: rgba(239, 68, 68, 0.5); }}
   .ref-pill.person strong, .ref-pill.subj strong {{ color: #fca5a5; }}
   .ref-pill.weapon {{ border-color: rgba(245, 158, 11, 0.55); }}
@@ -6150,7 +6151,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     background: var(--amber-soft); color: #fde68a; border-color: rgba(245, 158, 11, 0.45);
   }}
   .kc-char-voice-wrap {{
-    display: inline-flex; align-items: center; gap: 4px; margin-left: 4px;
+    display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; max-width: 100%;
     padding: 1px 5px; border-radius: 5px;
     background: rgba(167, 139, 250, 0.14); border: 1px solid rgba(167, 139, 250, 0.35);
     font-size: 10px; color: #ddd6fe;
@@ -6411,6 +6412,57 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     width: 100%; margin-bottom: 8px; padding: 7px 10px; border-radius: 7px;
     background: rgba(245, 158, 11, 0.14); border: 1px solid rgba(245, 158, 11, 0.52);
     font-size: 11.5px; color: #fde68a;
+  }}
+
+  /* FS-047 Part 2: Plain-English Voice-Mode Clarity, Empty-Dialogue Guard & Non-Blocking Voice Hygiene */
+  .kc-voice-mode-explain {{
+    font-size: 11px; line-height: 1.42; padding: 6px 9px; border-radius: 6px;
+    background: rgba(15, 23, 42, 0.34); border: 1px solid var(--border);
+    color: var(--text-dim);
+  }}
+  .kc-voice-mode-explain strong {{
+    color: var(--text); font-weight: 700;
+  }}
+  .kc-voice-mode-explain.mode-voice-swap {{
+    border-left: 3px solid rgba(16, 185, 129, 0.72);
+  }}
+  .kc-voice-mode-explain.mode-precision-override {{
+    border-left: 3px solid rgba(167, 139, 250, 0.78);
+  }}
+  .kc-voice-mode-explain.mode-legacy-timbre {{
+    border-left: 3px solid rgba(245, 158, 11, 0.65);
+  }}
+  .kc-empty-dialogue-warn-banner {{
+    display: none; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 8px; padding: 8px 10px; border-radius: 7px;
+    background: rgba(245, 158, 11, 0.15); border: 1px solid rgba(245, 158, 11, 0.62);
+    font-size: 11.5px; color: #fef3c7; line-height: 1.42;
+  }}
+  .kc-empty-dialogue-warn-banner.show {{ display: flex; }}
+  .kc-empty-dialogue-actions {{
+    display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  }}
+  .kc-voice-ref-advisory-badge {{
+    display: inline-flex; align-items: center; gap: 3px;
+    padding: 1px 6px; border-radius: 999px; font-family: var(--mono);
+    font-size: 9.5px; font-weight: 700; cursor: help; white-space: nowrap;
+  }}
+  .kc-voice-ref-advisory-badge.severity-warning {{
+    background: rgba(245, 158, 11, 0.16); border: 1px solid rgba(245, 158, 11, 0.55); color: #fde68a;
+  }}
+  .kc-voice-ref-advisory-badge.severity-info {{
+    background: rgba(56, 189, 248, 0.14); border: 1px solid rgba(56, 189, 248, 0.48); color: #bae6fd;
+  }}
+  .kc-voice-ref-advisory-strip {{
+    display: none; align-items: center; gap: 8px; flex-wrap: wrap;
+    padding: 6px 9px; border-radius: 6px; font-size: 11px; line-height: 1.38;
+  }}
+  .kc-voice-ref-advisory-strip.show {{ display: flex; }}
+  .kc-voice-ref-advisory-strip.severity-warning {{
+    background: rgba(245, 158, 11, 0.11); border: 1px solid rgba(245, 158, 11, 0.46); color: #fde68a;
+  }}
+  .kc-voice-ref-advisory-strip.severity-info {{
+    background: rgba(56, 189, 248, 0.11); border: 1px solid rgba(56, 189, 248, 0.44); color: #bae6fd;
   }}
 
   /* Unified Cross-Channel Batch Backlog Control Surface */
@@ -7356,11 +7408,14 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
                       </select>
                     </span>
                   </div>
-                  <label id="ccPrecisionOverrideWrap" class="kc-precision-optin-toggle" for="ccPrecisionOverrideCheck">
+                  <label id="ccPrecisionOverrideWrap" class="kc-precision-optin-toggle" for="ccPrecisionOverrideCheck" title="Lock an exact pre-recorded Voice Studio take directly into MiniMax-H3 during rendering (preserves exact words + voice; 20-Step Base recommended).">
                     <input id="ccPrecisionOverrideCheck" type="checkbox" data-action="toggle-composer-precision-override">
                     <span>Precision Override (Exact Pre-Recorded Audio)</span>
                   </label>
                 </div>
+
+                <div id="ccVoiceModeExplain" class="kc-voice-mode-explain" data-voice-mode-explain="composer" role="note"></div>
+                <div id="ccVoiceRefAdvisoryStrip" class="kc-voice-ref-advisory-strip" data-voice-ref-advisory-strip="composer" role="status"></div>
 
                 <div id="ccPrecisionOverridePanel" class="kc-composer-precision-panel" data-composer-precision-panel="1" style="display:none;"></div>
 
@@ -7386,13 +7441,21 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
                 <div id="ccRefPickerGrid" class="cc-ref-picker-grid"></div>
 
                 <div>
-                  <label for="ccSituationInput" class="ctrl-label" style="display:block;margin-bottom:5px;">Clip Situation (Plain English for THIS clip only)</label>
+                  <label id="ccSituationLabel" for="ccSituationInput" class="ctrl-label" style="display:block;margin-bottom:5px;">Clip Situation (Plain English for THIS clip only)</label>
                   <textarea
                     id="ccSituationInput"
                     class="premise-input"
                     rows="3"
                     placeholder="Describe what happens in this clip alone (e.g., <Subject 1> accidentally drops <Subject 2> into a neon puddle outside a 24-hour diner)..."
                   ></textarea>
+                </div>
+
+                <div id="ccEmptyDialogueVoiceSwapWarn" class="kc-empty-dialogue-warn-banner" data-empty-dialogue-voice-swap-warn="composer" role="alert">
+                  <span id="ccEmptyDialogueVoiceSwapText"></span>
+                  <div class="kc-empty-dialogue-actions">
+                    <button id="ccEmptyDialSwitchPrecisionBtn" type="button" class="btn-xs btn-blue" data-action="switch-composer-empty-dialogue-precision-override">Switch to Precision Override</button>
+                    <button id="ccEmptyDialUnlinkVoiceBtn" type="button" class="btn-xs btn-ghost" data-action="unlink-composer-voice-for-silent-clip">Mute / Unlink Voice (Silent Clip)</button>
+                  </div>
                 </div>
 
                 <div class="cc-controls-row">
@@ -9476,6 +9539,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           cEl.textContent = vc;
           chipRow.appendChild(cEl);
         }}
+        const refVoiceAdvBadge = createVoiceRefAdvisoryBadgeElJS(item);
+        if (refVoiceAdvBadge) chipRow.appendChild(refVoiceAdvBadge);
         if (item.ref_text) chipRow.title = `ref_text: ${{item.ref_text}}`;
         body.appendChild(chipRow);
       }}
@@ -10852,9 +10917,11 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     let autoMarker = "fully_preserved";
     if (isPinnedKf) autoMarker = "fully_preserved";
     else if (kind === "style") autoMarker = "attribute_transfer";
-    else if (kind === "person") autoMarker = "fully_preserved";
-    else if (isStylized) autoMarker = prov.keep_as_is ? "fully_preserved" : "partially_preserved";
-    else if (kind === "set") autoMarker = "partially_preserved";
+    else if (!isStylized) autoMarker = "fully_preserved";
+    else if (prov.provenance_override === "stylized") autoMarker = "fully_preserved";
+    else if (prov.provenance_override === "raw_photo") autoMarker = "partially_preserved";
+    else if (prov.keep_as_is) autoMarker = "fully_preserved";
+    else autoMarker = (kind === "person" || kind === "set") ? "fully_preserved" : "partially_preserved";
     const isManual = mode !== "auto";
     const lockedMarker = isManual ? mode : autoMarker;
     const underlyingIsRaw = prov.raw_provenance !== "stylized";
@@ -10867,7 +10934,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           advisoryCode = "STYLE_REF_FULLY_PRESERVED";
           physicsAdvisory = "Physics advisory (STYLE_REF_FULLY_PRESERVED): forcing fully_preserved on a Style Reference encourages MiniMax-H3 to copy its literal cast and layout, not just its rendering style. Consider Auto (attribute_transfer).";
         }}
-      }} else if (kind !== "person" && isStylized && underlyingIsRaw && (lockedMarker === "fully_preserved" || keepAsIsOverride)) {{
+      }} else if (kind !== "person" && kind !== "set" && isStylized && underlyingIsRaw && (lockedMarker === "fully_preserved" || keepAsIsOverride)) {{
         advisoryCode = "RAW_PHOTO_FULLY_PRESERVED_STYLIZED";
         physicsAdvisory = "Physics advisory (RAW_PHOTO_FULLY_PRESERVED_STYLIZED): forcing full pixel/lighting preservation or Keep as-is on a raw photograph (especially studio/ortho shots on white backdrops) can pull photographic surfaces, lighting, and studio backgrounds into the stylized render. Consider Auto (partially_preserved / Restyle).";
       }}
@@ -10915,7 +10982,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       if (!isStylized) {{
         if (k === "person") return "maintains the character's visual identity, silhouette, proportions, markings, and surface traits depicted in the reference image consistently across the scene.";
         if (k === "weapon" || k === "prop" || k === "vehicle") return `maintains the ${{assetWord}}'s recognizable design, scale, and surface details throughout the action.`;
-        return "preserves the location's spatial layout, architectural details, and lighting consistently across the scene.";
+        return "preserves the location's spatial layout, environmental elements, ground/sky/surface details, and lighting consistently across the scene.";
       }}
       if (prov === "stylized") {{
         if (k === "person") return "retains the already-stylized character's visual identity, silhouette, proportions, markings, and existing stylized rendering consistently.";
@@ -10924,19 +10991,19 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }}
       if (k === "person") return "preserves the character's full visual identity, silhouette, proportions, markings, and surface traits directly from the reference image across the scene.";
       if (k === "weapon" || k === "prop" || k === "vehicle") return `preserves the ${{assetWord}}'s full geometry, material finish, and surface details directly from the reference image across the action.`;
-      return "preserves the environment's full spatial layout, architectural surfaces, and lighting directly from the reference image.";
+      return "preserves the environment's full spatial layout, visual elements, surface details, and lighting directly from the reference image.";
     }}
     if (m === "partially_preserved") {{
       if (k === "style") return "retains recognizable stylistic elements, color palette, and motifs from the style reference while adapting them flexibly to the scene.";
       if (!isStylized) {{
         if (k === "person") return "retains the character's recognizable visual identity, silhouette, and proportions while allowing surface details, framing, and lighting to adapt naturally to the scene.";
         if (k === "weapon" || k === "prop" || k === "vehicle") return `retains the ${{assetWord}}'s recognizable silhouette and core design while allowing surface details and lighting to adapt to the scene.`;
-        return "retains the location's spatial layout and recognizable architectural elements while adapting perspective and lighting to camera motion.";
+        return "retains the location's spatial layout and recognizable environmental landmarks while adapting perspective and lighting to camera motion.";
       }}
       if (prov === "stylized") {{
         if (k === "person") return "retains the character's core visual identity and silhouette while adapting surface details, framing, and stylized lighting to the scene.";
         if (k === "weapon" || k === "prop" || k === "vehicle") return `retains the ${{assetWord}}'s recognizable silhouette and design cues while adapting its stylized details and lighting to the action.`;
-        return "retains the stylized environment's spatial layout while adapting architectural framing and lighting to the camera movement.";
+        return "retains the stylized environment's spatial layout while adapting framing and lighting to the camera movement.";
       }}
       if (k === "person") return "retains the character's core visual identity, silhouette, proportions, and primary color markings while adapting surfaces, materials, and lighting into the target visual style.";
       if (k === "weapon" || k === "prop" || k === "vehicle") return `retains the ${{assetWord}}'s recognizable silhouette and design cues while transforming its geometry, materials, and shading into the target visual style.`;
@@ -11177,7 +11244,287 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }},
   }};
   const HALLWAY_SCENE_ACOUSTICS_RE_JS = /\\b(?:hallway|corridor|gym|gymnasium|warehouse|tunnel|stairwell|lobby|cathedral)\\b/i;
-  const OUTDOOR_SCENE_ACOUSTICS_RE_JS = /\\b(?:street|alley|park|beach|forest|outdoor|outdoors|outside|rooftop|courtyard|plaza)\\b/i;
+  const OUTDOOR_SCENE_ACOUSTICS_RE_JS = /\\b(?:street|alley|park|beach|forest|outdoor|outdoors|outside|rooftop|courtyard|plaza|field|meadow|flowers?|garden|yard|lawn|hill|mountain|valley|desert|trail|open\\s+air|sky)\\b/i;
+
+  // FS-047 Part 2 SSOT Mirrors: Spoken-Dialogue Detector & Non-Blocking Voice-Reference Hygiene
+  const DIALOGUE_BLOCK_RE_JS = /<\\s*d\\s*>([\\s\\S]*?)<\\s*\\/\\s*d\\s*>/gi;
+  const DIALOGUE_TAG_RE_JS = /<\\s*\\/?\\s*d(?:\\s*>|\\s+[^>]*>|(?=\\s|\\[|$))/gi;
+  const WORD_CHAR_RE_JS = /[\\p{{L}}\\p{{N}}_]/u;
+  const WORD_CHAR_GLOBAL_RE_JS = /[\\p{{L}}\\p{{N}}_]/gu;
+  const DOUBLE_QUOTED_SPEECH_RE_JS = /(?:"([^"\\n]*?[\\p{{L}}\\p{{N}}_][^"\\n]*?)"|\\u201c([^\\u201d\\n]*?[\\p{{L}}\\p{{N}}_][^\\u201d\\n]*?)\\u201d|\\u00ab([^\\u00bb\\n]*?[\\p{{L}}\\p{{N}}_][^\\u00bb\\n]*?)\\u00bb|\\u300c([^\\u300d\\n]*?[\\p{{L}}\\p{{N}}_][^\\u300d\\n]*?)\\u300d|\\u300e([^\\u300f\\n]*?[\\p{{L}}\\p{{N}}_][^\\u300f\\n]*?)\\u300f)/u;
+  const SINGLE_QUOTED_SPEECH_RE_JS = /(?<![\\p{{L}}\\p{{N}}_])['\\u2018](?!\\s|\\d{{2}}s\\b)([^'\\u2019\\n]*?[\\p{{L}}\\p{{N}}_][^'\\u2019\\n]*?)(?<!\\s)['\\u2019](?![\\p{{L}}\\p{{N}}_])/gu;
+  const DIALOGUE_COLON_DIRECTIVE_RE_JS = /\\b(?:say|says|saying|said|yell|yells|yelling|yelled|shout|shouts|shouting|shouted|whisper|whispers|whispering|whispered|ask|asks|asking|asked|reply|replies|replying|replied|exclaim|exclaims|exclaimed|mutter|mutters|muttered|scream|screams|screamed|announce|announces|announced|declare|declares|declared|sing|sings|rap|raps|chant|chants|tell|tells|told|speak|speaks|spoken|dialogue|line|voiceover|vo)\\b[^.\\n]{{0,48}}:\\s*(?=\\S*[\\p{{L}}\\p{{N}}_])/iu;
+  const DIALOGUE_COMMA_VERB_RE_JS = /\\b(?:says|say|said|yells|yell|yelled|shouts|shout|shouted|whispers|whisper|whispered|asks|ask|asked|replies|reply|replied|exclaims|exclaim|exclaimed|mutters|mutter|muttered|screams|scream|screamed|announces|announce|announced|declares|declare|declared|sings|sing)\\b\\s*,\\s*(?!(?:and|but|then|while|as|before|after)\\b)\\S*[\\p{{L}}\\p{{N}}_]/iu;
+  const DIALOGUE_DIRECT_VERB_RE_JS = /\\b(?:says|say|said|yells|yell|yelled|shouts|shout|shouted|whispers|whisper|whispered|mutters|mutter|muttered|exclaims|exclaim|exclaimed|replies|reply|replied|asks|ask|asked|screams|scream|screamed|chants|chant)\\b\\s+([^.;\\n]+)/gi;
+  const NON_SPEECH_VERB_TAIL_STARTERS_JS = new Set([
+    "to", "at", "in", "into", "with", "toward", "towards", "from", "for", "about",
+    "by", "on", "off", "out", "up", "down", "over", "back", "away", "across",
+    "through", "under", "softly", "quietly", "loudly", "angrily", "calmly",
+    "nervously", "excitedly", "enthusiastically", "silently", "wildly", "frantically",
+    "furiously", "gently", "barely", "nothing", "something", "anything", "everything",
+    "and", "but", "or", "while", "as", "before", "after", "then",
+  ]);
+  const RECOMMENDED_VOICE_SWAP_MIN_DURATION_SEC_JS = 6.0;
+  const SYNTHETIC_VOICE_ORIGINS_JS = new Set(["designed_voxcpm2", "designed_qwen3"]);
+
+  function hasExplicitSpokenDialogueInputJS(text) {{
+    const raw = String(text || "").trim();
+    if (!raw) return false;
+
+    DIALOGUE_BLOCK_RE_JS.lastIndex = 0;
+    let m;
+    while ((m = DIALOGUE_BLOCK_RE_JS.exec(raw)) !== null) {{
+      const inner = String(m[1] || "").trim();
+      const innerNoLang = inner.replace(/^\\s*\\[\\s*[^\\]]+\\s*\\]\\s*/, "").trim();
+      if (WORD_CHAR_RE_JS.test(innerNoLang)) return true;
+    }}
+
+    const cleaned = raw
+      .replace(DIALOGUE_BLOCK_RE_JS, " ")
+      .replace(DIALOGUE_TAG_RE_JS, " ");
+
+    if (DOUBLE_QUOTED_SPEECH_RE_JS.test(cleaned)) return true;
+
+    SINGLE_QUOTED_SPEECH_RE_JS.lastIndex = 0;
+    while ((m = SINGLE_QUOTED_SPEECH_RE_JS.exec(cleaned)) !== null) {{
+      const inner = String(m[1] || "").trim();
+      const wMatches = inner.match(WORD_CHAR_GLOBAL_RE_JS) || [];
+      if (wMatches.length >= 2 || /[.!?]/.test(inner)) return true;
+    }}
+
+    if (DIALOGUE_COLON_DIRECTIVE_RE_JS.test(cleaned)) return true;
+    if (DIALOGUE_COMMA_VERB_RE_JS.test(cleaned)) return true;
+
+    DIALOGUE_DIRECT_VERB_RE_JS.lastIndex = 0;
+    while ((m = DIALOGUE_DIRECT_VERB_RE_JS.exec(cleaned)) !== null) {{
+      let tail = String(m[1] || "").trim();
+      tail = tail.replace(/^(?:(?:<\\s*(?:Subject|Picture|Audio)\\s+\\d+\\s*>|\\(\\s*S\\d+\\s*\\))\\s*)+/i, "").trim();
+      if (!tail || !WORD_CHAR_RE_JS.test(tail)) continue;
+      const mw = tail.match(/^([A-Za-z']+)/);
+      if (mw && NON_SPEECH_VERB_TAIL_STARTERS_JS.has(mw[1].toLowerCase())) continue;
+      return true;
+    }}
+
+    return false;
+  }}
+
+  function findVoiceDocByIdJS(vid) {{
+    const clean = String(vid || "").trim();
+    if (!clean) return null;
+    const pools = [];
+    if (typeof kcState !== "undefined" && Array.isArray(kcState.voices)) pools.push(kcState.voices);
+    if (typeof vocState !== "undefined" && Array.isArray(vocState.voices)) pools.push(vocState.voices);
+    for (const pool of pools) {{
+      const found = pool.find((v) => v && String(v.voice_id || "").trim() === clean);
+      if (found) return found;
+    }}
+    return null;
+  }}
+
+  function evaluateVoiceRefAdvisoriesJS(voiceDoc, opts = {{}}) {{
+    if (!voiceDoc || typeof voiceDoc !== "object") return [];
+    const options = (opts && typeof opts === "object") ? opts : {{}};
+    if (
+      Array.isArray(voiceDoc.voice_ref_advisories) &&
+      !options.recompute &&
+      options.rvc_model_gcs_path === undefined
+    ) {{
+      return voiceDoc.voice_ref_advisories
+        .filter((a) => a && typeof a === "object" && a.code)
+        .map((a) => {{
+          const clone = Object.assign({{}}, a, {{
+            details: (a.details && typeof a.details === "object") ? Object.assign({{}}, a.details) : {{}},
+          }});
+          if (options.clip_index !== undefined && options.clip_index !== null && (clone.clip_index === undefined || clone.clip_index === null)) {{
+            clone.clip_index = options.clip_index;
+          }}
+          return clone;
+        }});
+    }}
+
+    const vid = String((options.voice_id !== undefined ? options.voice_id : voiceDoc.voice_id) || "").trim() || null;
+    const effRvc = String((options.rvc_model_gcs_path !== undefined ? options.rvc_model_gcs_path : voiceDoc.rvc_model_gcs_path) || "").trim() || null;
+    const clipIdx = options.clip_index !== undefined ? options.clip_index : null;
+    const effSeverity = effRvc ? "info" : "warning";
+
+    const rawDur = voiceDoc.duration_sec;
+    const durVal = (typeof rawDur === "number" && Number.isFinite(rawDur) && rawDur > 0) ? rawDur : null;
+    const hasCleanupKey = Object.prototype.hasOwnProperty.call(voiceDoc, "cleanup_applied");
+    const cleanupVal = hasCleanupKey ? voiceDoc.cleanup_applied : null;
+    const originVal = String(voiceDoc.origin || "").trim();
+
+    const baseDetails = {{
+      duration_sec: durVal !== null ? Math.round(durVal * 1000) / 1000 : null,
+      recommended_min_duration_sec: RECOMMENDED_VOICE_SWAP_MIN_DURATION_SEC_JS,
+      cleanup_applied: hasCleanupKey ? cleanupVal : null,
+      origin: originVal || null,
+      has_rvc_model: Boolean(effRvc),
+    }};
+
+    const advisories = [];
+    const label = vid || "voice";
+
+    if (durVal !== null && durVal < RECOMMENDED_VOICE_SWAP_MIN_DURATION_SEC_JS) {{
+      advisories.push({{
+        code: "VOICE_REF_SHORT_DURATION",
+        severity: effSeverity,
+        voice_id: vid,
+        clip_index: clipIdx,
+        message: `Voice reference '${{label}}' is ${{durVal.toFixed(2)}}s (< ${{RECOMMENDED_VOICE_SWAP_MIN_DURATION_SEC_JS.toFixed(1)}}s recommended for zero-shot Voice Swap; aim for 6–10s of clean speech for stable speaker likeness).`,
+        details: Object.assign({{}}, baseDetails),
+      }});
+    }}
+
+    if (hasCleanupKey && cleanupVal === false) {{
+      advisories.push({{
+        code: "VOICE_REF_NOT_CLEANED",
+        severity: effSeverity,
+        voice_id: vid,
+        clip_index: clipIdx,
+        message: `Voice reference '${{label}}' has cleanup_applied=false. Run Voice Studio Audio Hygiene (dereverb + denoise + normalize) on master_ref.wav before zero-shot Voice Swap to prevent background room tone from smearing likeness.`,
+        details: Object.assign({{}}, baseDetails),
+      }});
+    }}
+
+    if (SYNTHETIC_VOICE_ORIGINS_JS.has(originVal)) {{
+      advisories.push({{
+        code: "VOICE_REF_SYNTHETIC_ORIGIN",
+        severity: effSeverity,
+        voice_id: vid,
+        clip_index: clipIdx,
+        message: `Voice reference '${{label}}' originated from synthetic TTS ('${{originVal}}'). Synthetic takes can reduce zero-shot Voice Swap likeness; consider cleaning a 6–10s sample or using Precision Override to lock the exact pre-recorded Voice Studio take.`,
+        details: Object.assign({{}}, baseDetails),
+      }});
+    }}
+
+    return advisories;
+  }}
+
+  function formatVoiceRefAdvisoryShortLabelJS(advisories, voiceDoc = null) {{
+    if (!Array.isArray(advisories) || !advisories.length) return null;
+    const codes = [];
+    const parts = [];
+    let severity = "info";
+    for (const a of advisories) {{
+      if (!a || typeof a !== "object" || !a.code) continue;
+      const c = String(a.code).trim();
+      if (a.severity === "warning") severity = "warning";
+      if (!codes.includes(c)) codes.push(c);
+      if (c === "VOICE_REF_SHORT_DURATION") {{
+        const dRaw = (a.details && typeof a.details.duration_sec === "number")
+          ? a.details.duration_sec
+          : (voiceDoc && typeof voiceDoc.duration_sec === "number" ? voiceDoc.duration_sec : null);
+        const durLbl = (typeof dRaw === "number" && Number.isFinite(dRaw) && dRaw > 0)
+          ? `${{dRaw.toFixed(1)}}s (<6s)`
+          : "<6s";
+        if (!parts.includes(durLbl)) parts.push(durLbl);
+      }} else if (c === "VOICE_REF_NOT_CLEANED") {{
+        if (!parts.includes("Uncleaned")) parts.push("Uncleaned");
+      }} else if (c === "VOICE_REF_SYNTHETIC_ORIGIN") {{
+        if (!parts.includes("Synthetic")) parts.push("Synthetic");
+      }} else {{
+        if (!parts.includes(c)) parts.push(c);
+      }}
+    }}
+    if (!parts.length) return null;
+    const prefix = severity === "warning" ? "⚠ " : "ℹ ";
+    const tooltipLines = advisories.map((a) => String((a && (a.message || a.code)) || "")).filter(Boolean);
+    tooltipLines.push("(Non-blocking advisory — you can still compile, publish, and render.)");
+    return {{
+      severity,
+      codes,
+      badgeText: `${{prefix}}${{parts.join(" · ")}}`,
+      tooltipText: tooltipLines.join("\\n"),
+    }};
+  }}
+
+  function createVoiceRefAdvisoryBadgeElJS(voiceDoc, opts = {{}}) {{
+    const advisories = evaluateVoiceRefAdvisoriesJS(voiceDoc, opts);
+    const fmt = formatVoiceRefAdvisoryShortLabelJS(advisories, voiceDoc);
+    if (!fmt) return null;
+    const vid = String((opts && opts.voice_id) || (voiceDoc && voiceDoc.voice_id) || "").trim();
+    const badge = document.createElement("span");
+    badge.className = `kc-voice-ref-advisory-badge severity-${{fmt.severity}}`;
+    if (vid) badge.dataset.voiceRefAdvisoryBadge = vid;
+    badge.dataset.advisorySeverity = fmt.severity;
+    badge.dataset.advisoryCodes = fmt.codes.join(",");
+    badge.textContent = fmt.badgeText;
+    badge.title = fmt.tooltipText;
+    return badge;
+  }}
+
+  function renderVoiceRefAdvisoryStripElJS(el, advisories, voiceLabel = "") {{
+    if (!el) return;
+    if (!Array.isArray(advisories) || !advisories.length) {{
+      el.className = "kc-voice-ref-advisory-strip";
+      el.textContent = "";
+      delete el.dataset.advisorySeverity;
+      delete el.dataset.advisoryCodes;
+      return;
+    }}
+    const fmt = formatVoiceRefAdvisoryShortLabelJS(advisories);
+    const sev = (fmt && fmt.severity) || "warning";
+    const codes = (fmt && fmt.codes) || advisories.map((a) => a.code).filter(Boolean);
+    el.className = `kc-voice-ref-advisory-strip show severity-${{sev}}`;
+    el.dataset.advisorySeverity = sev;
+    el.dataset.advisoryCodes = codes.join(",");
+    el.textContent = "";
+    const st = document.createElement("strong");
+    st.textContent = voiceLabel
+      ? `Voice Ref Hygiene (${{voiceLabel}} — Non-Blocking): `
+      : "Voice Ref Hygiene (Non-Blocking): ";
+    el.appendChild(st);
+    const msgText = advisories.map((a) => String(a.message || a.code || "")).filter(Boolean).join(" ");
+    el.appendChild(document.createTextNode(`${{msgText}} Compile and render remain enabled.`));
+  }}
+
+  function formatVoiceModeExplanationJS(voiceMode, opts = {{}}) {{
+    const mode = String(voiceMode || "native").trim().toLowerCase();
+    const options = (opts && typeof opts === "object") ? opts : {{}};
+    const vName = String(options.voiceName || "").trim();
+    const hasRefText = Boolean(options.hasStoredRefText);
+    if (mode === "voice_swap") {{
+      const who = vName ? `'${{vName}}'` : "the attached Voice Studio voice";
+      const refNote = hasRefText
+        ? " (the voice sample's stored original words / ref_text are NOT played)"
+        : " (the voice sample's original words are NOT played)";
+      return {{
+        badgePrefix: "Voice Swap (Default)",
+        headline: "Voice Swap (Default) — sound/timbre only on your typed words",
+        body: `Uses only ${{who}}'s sound/timbre to convert spoken words you type in Clip Situation${{refNote}}. To play an exact pre-recorded Voice Studio recording instead, check Precision Override.`,
+      }};
+    }}
+    if (mode === "precision_override") {{
+      return {{
+        badgePrefix: "Precision Override",
+        headline: "Precision Override — hard-locks an exact pre-recorded Voice Studio take",
+        body: "Locks your exact pre-recorded Voice Studio audio directly into MiniMax-H3 during rendering so both exact words and voice are preserved (20-Step Base recommended; no post-render overlay on freely rendered non-human clips).",
+      }};
+    }}
+    if (mode === "legacy_timbre") {{
+      return {{
+        badgePrefix: "Legacy Timbre (<Audio>)",
+        headline: "Legacy Timbre (<Audio 1..3>) — native audio reference slots",
+        body: "Passes legacy MiniMax-H3 <Audio 1..3> timbre references (<= 15.0s total) directly to the video model.",
+      }};
+    }}
+    return {{
+      badgePrefix: "Native Audio",
+      headline: "Native Audio — MiniMax-H3 built-in speech & sound",
+      body: "Generates native audio from Clip Situation. Attach a Voice on a character chip for Voice Swap (timbre-only on typed words), or check Precision Override to lock an exact pre-recorded Voice Studio recording.",
+    }};
+  }}
+
+  function isClipMissingVoiceSwapDialogueJS(clip, effMode, vsAnalysis) {{
+    if (!clip || effMode !== "voice_swap") return false;
+    if (vsAnalysis && vsAnalysis.conflict) return false;
+    if (clip._serverMissingDialogueError) return true;
+    const sit = String(clip.situation || "").trim();
+    if (sit.length > 0) {{
+      return !hasExplicitSpokenDialogueInputJS(sit);
+    }}
+    return Boolean(clip.needs_recompile && clip.recompile_reason === "spoken_wording_edited");
+  }}
 
   function normalizeRoomAcousticsPresetJS(raw) {{
     const s = String(raw || "auto").trim().toLowerCase();
@@ -11306,8 +11653,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   function buildVoiceSwapPayloadFromBindingJS(binding) {{
     if (!binding || !binding.voice_id) return null;
     const vid = String(binding.voice_id).trim();
-    const pool = (kcState.voices && kcState.voices.length) ? kcState.voices : ((typeof vocState !== "undefined" && vocState.voices) || []);
-    const vDoc = pool.find((v) => v && String(v.voice_id || "").trim() === vid) || null;
+    const vDoc = findVoiceDocByIdJS(vid);
     const masterPath = (vDoc && (vDoc.master_ref_gcs_path || vDoc.object_path)) || `refs/voices/${{vid}}/master_ref.wav`;
     const out = {{
       voice_id: vid,
@@ -11321,6 +11667,21 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       out.pitch_shift_semitones = Number(vDoc.pitch_shift_semitones);
     }}
     if (vDoc && vDoc.rvc_model_gcs_path) out.rvc_model_gcs_path = String(vDoc.rvc_model_gcs_path);
+    if (vDoc && typeof vDoc.duration_sec === "number" && Number.isFinite(vDoc.duration_sec) && vDoc.duration_sec > 0) {{
+      out.duration_sec = vDoc.duration_sec;
+    }}
+    if (vDoc && typeof vDoc.cleanup_applied === "boolean") {{
+      out.cleanup_applied = vDoc.cleanup_applied;
+    }}
+    if (vDoc && vDoc.origin) {{
+      out.origin = String(vDoc.origin);
+    }}
+    const advs = vDoc
+      ? evaluateVoiceRefAdvisoriesJS(vDoc, {{ voice_id: vid, rvc_model_gcs_path: out.rvc_model_gcs_path || null }})
+      : [];
+    if (advs.length) {{
+      out.voice_ref_advisories = advs;
+    }}
     return out;
   }}
 
@@ -11350,6 +11711,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const staleClipIndices = [];
     const conflictClipIndices = [];
     const emptyPrecisionIndices = [];
+    const emptyDialogueClipIndices = [];
     clips.forEach((c, idx) => {{
       if (!c || typeof c !== "object") return;
       const ci = Number(c.clip_index || (idx + 1));
@@ -11357,6 +11719,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       const vm = resolveClipVoiceModeJS(c);
       const vsa = analyzeClipVoiceSwapJS(c.references || [], vm, c.voice_swap);
       if (vsa.conflict) conflictClipIndices.push(ci);
+      if (isClipMissingVoiceSwapDialogueJS(c, vm, vsa)) emptyDialogueClipIndices.push(ci);
       if (vm === "precision_override") {{
         const lnCnt = (c.dialogue_track && Array.isArray(c.dialogue_track.lines)) ? c.dialogue_track.lines.length : 0;
         if (lnCnt < 1) emptyPrecisionIndices.push(ci);
@@ -11369,16 +11732,83 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     if (conflictClipIndices.length) {{
       parts.push(`Clip${{conflictClipIndices.length > 1 ? "s" : ""}} ${{conflictClipIndices.join(", ")}} ${{conflictClipIndices.length > 1 ? "have" : "has"}} a multi-speaker Voice Swap conflict (split 1 shot = 1 beat or switch to Precision Override).`);
     }}
+    if (emptyDialogueClipIndices.length) {{
+      parts.push(`Clip${{emptyDialogueClipIndices.length > 1 ? "s" : ""}} ${{emptyDialogueClipIndices.join(", ")}} ${{emptyDialogueClipIndices.length > 1 ? "have" : "has"}} Voice Swap active with no spoken dialogue in Clip Situation (type spoken words, switch to Precision Override, or mute/unlink voice).`);
+    }}
     if (emptyPrecisionIndices.length) {{
       parts.push(`Clip${{emptyPrecisionIndices.length > 1 ? "s" : ""}} ${{emptyPrecisionIndices.join(", ")}} ${{emptyPrecisionIndices.length > 1 ? "have" : "has"}} Precision Override enabled with 0 pre-recorded takes attached.`);
     }}
     return {{
       staleClipIndices,
       conflictClipIndices,
+      emptyDialogueClipIndices,
       emptyPrecisionIndices,
       blocked: parts.length > 0,
       message: parts.join(" "),
     }};
+  }}
+
+  function switchComposerToPrecisionOverrideJS() {{
+    const cc = kcState.customClip;
+    if (!cc) return;
+    cc.precisionOverride = true;
+    cc.voiceRefs = [];
+    cc.legacyTimbreOpen = false;
+    cc.serverEmptyDialogueError = null;
+    ensureComposerDialogueTrackJS();
+    renderCustomClipComposer();
+    clearAlert();
+  }}
+
+  function unlinkComposerVoicesForSilentClipJS() {{
+    const cc = kcState.customClip;
+    if (!cc) return;
+    (cc.visualRefs || []).forEach((vr) => {{
+      if (vr && inferRefKindJS(vr) === "person") {{
+        vr.voice_id = null;
+        vr.speaking = false;
+      }}
+    }});
+    cc.serverEmptyDialogueError = null;
+    renderCustomClipComposer();
+    clearAlert();
+  }}
+
+  function switchClipToPrecisionOverrideJS(clip) {{
+    if (!clip || typeof clip !== "object") return;
+    clip.voice_mode = "precision_override";
+    clip.voice_swap = null;
+    clip.voice_references = [];
+    clip.dialogue_mode = "dialogue_allowed";
+    clip._serverMissingDialogueError = null;
+    ensureClipDialogueTrackJS(clip);
+    if (!kcState.openPrecisionOverrideClipIds) kcState.openPrecisionOverrideClipIds = new Set();
+    kcState.openPrecisionOverrideClipIds.add(Number(clip.clip_index));
+    kcState.openDialogueClipIds.add(Number(clip.clip_index));
+    if (kcState.openLegacyTimbreClipIds) kcState.openLegacyTimbreClipIds.delete(Number(clip.clip_index));
+    markClipNeedsRecompileJS(clip, "voice_mode_changed");
+    syncKcDraftDialogueMode();
+    updatePrecisionOverrideTurboAdvisoryJS();
+    renderKcDraft();
+    clearAlert();
+  }}
+
+  function unlinkClipVoicesForSilentClipJS(clip) {{
+    if (!clip || typeof clip !== "object") return;
+    (clip.references || []).forEach((r) => {{
+      if (r && inferRefKindJS(r) === "person") {{
+        r.voice_id = null;
+        r.speaking = false;
+      }}
+    }});
+    clip.voice_mode = (clip.voice_references && clip.voice_references.length > 0) ? "legacy_timbre" : "native";
+    clip.voice_swap = null;
+    clip._serverMissingDialogueError = null;
+    markClipNeedsRecompileJS(clip, "voice_binding_changed");
+    syncKcDraftDialogueMode();
+    updatePrecisionOverrideTurboAdvisoryJS();
+    renderKcDraft();
+    clearAlert();
   }}
 
   function hasAnyPrecisionOverrideActiveJS() {{
@@ -11947,6 +12377,11 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }}
     }});
     wrap.appendChild(sel);
+    if (activeVoiceId) {{
+      const activeVoiceDoc = findVoiceDocByIdJS(activeVoiceId);
+      const advBadge = activeVoiceDoc ? createVoiceRefAdvisoryBadgeElJS(activeVoiceDoc, {{ voice_id: activeVoiceId }}) : null;
+      if (advBadge) wrap.appendChild(advBadge);
+    }}
     return wrap;
   }}
 
@@ -12289,6 +12724,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       legacyTimbreOpen: false,
       compiling: false,
       ec16Notice: "",
+      serverEmptyDialogueError: null,
     }},
     openDialogueClipIds: new Set(),
     openPrecisionOverrideClipIds: new Set(),
@@ -13255,10 +13691,12 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             pBtn.className = `prov-toggle-btn ${{prov.keep_as_is ? "keep" : "restyle"}}`;
             pBtn.textContent = prov.keep_as_is ? "Keep as-is" : "Restyle";
             pBtn.title = prov.keep_as_is
-              ? `Already in target style (${{prov.style_label || effStyle.label}}) -> keep as-is (fully_preserved). Click to override to Restyle.`
+              ? `Already in target style (${{prov.style_label || effStyle.label}}) -> Keep as-is (fully_preserved). Click to explicitly Restyle (partially_preserved).`
               : (prov.mismatched
-                ? `Uploaded as "${{prov.style_label || "stylized"}}" (mismatches "${{effStyle.label}}") -> defaulting to Restyle. Click to override to Keep as-is.`
-                : `Raw photo -> restyle into "${{effStyle.label}}" (partially_preserved / identity-only). Click to override to Keep as-is.`);
+                ? `Uploaded as "${{prov.style_label || "stylized"}}" (mismatches "${{effStyle.label}}") -> Auto defaults to ${{(kind === "person" || kind === "set") ? "fully_preserved" : "partially_preserved"}}. Click to override Keep as-is vs explicit Restyle.`
+                : ((kind === "person" || kind === "set")
+                  ? `Raw photo ${{kind}} -> Auto defaults to fully_preserved under "${{effStyle.label}}". Click to override to Keep as-is or explicit Restyle (partially_preserved).`
+                  : `Raw photo -> Auto defaults to Restyle into "${{effStyle.label}}" (partially_preserved). Click to override to Keep as-is (fully_preserved).`));
             pBtn.addEventListener("click", (ev) => {{
               ev.stopPropagation();
               vr.provenance_override = prov.keep_as_is ? "raw_photo" : "stylized";
@@ -13282,6 +13720,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
               onSelect: (nextVid) => {{
                 vr.voice_id = nextVid || null;
                 vr.speaking = Boolean(nextVid);
+                cc.serverEmptyDialogueError = null;
                 renderCustomClipComposer();
               }},
             }}));
@@ -13293,6 +13732,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           rm.title = "Remove visual reference";
           rm.addEventListener("click", () => {{
             cc.visualRefs = cc.visualRefs.filter((_, j) => j !== idx);
+            cc.serverEmptyDialogueError = null;
             syncVisualStyleAndAutoProfileUI({{ skipComposerRender: true }});
             renderCustomClipComposer();
           }});
@@ -13384,6 +13824,49 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const precWrap = $("ccPrecisionOverrideWrap");
     if (precCheck) precCheck.checked = Boolean(cc.precisionOverride);
     if (precWrap) precWrap.classList.toggle("active", Boolean(cc.precisionOverride));
+
+    // FS-047 Part 2: Plain-English Voice-Mode Clarity & Non-Blocking Voice-Ref Hygiene Strip
+    const primaryVoiceId = (vsAnalysis.primaryBinding && vsAnalysis.primaryBinding.voice_id) || "";
+    const activeVoiceDoc = (effVoiceMode === "voice_swap" && !vsAnalysis.conflict && primaryVoiceId)
+      ? findVoiceDocByIdJS(primaryVoiceId)
+      : null;
+    const activeVoiceName = (activeVoiceDoc && (activeVoiceDoc.display_name || activeVoiceDoc.voice_label || activeVoiceDoc.voice_id)) || primaryVoiceId || "";
+    const activeVoiceHasRefText = Boolean(activeVoiceDoc && String(activeVoiceDoc.ref_text || "").trim());
+    const modeExplainEl = $("ccVoiceModeExplain");
+    if (modeExplainEl) {{
+      const exp = formatVoiceModeExplanationJS(effVoiceMode, {{
+        voiceName: activeVoiceName,
+        hasStoredRefText: activeVoiceHasRefText,
+      }});
+      modeExplainEl.className = `kc-voice-mode-explain mode-${{effVoiceMode.replace(/_/g, "-")}}`;
+      modeExplainEl.textContent = "";
+      const expStrong = document.createElement("strong");
+      expStrong.textContent = `${{exp.headline}}: `;
+      modeExplainEl.appendChild(expStrong);
+      modeExplainEl.appendChild(document.createTextNode(exp.body));
+    }}
+    const ccVoiceAdvStrip = $("ccVoiceRefAdvisoryStrip");
+    if (ccVoiceAdvStrip) {{
+      const activeVoiceAdvisories = activeVoiceDoc
+        ? evaluateVoiceRefAdvisoriesJS(activeVoiceDoc, {{ voice_id: primaryVoiceId }})
+        : [];
+      renderVoiceRefAdvisoryStripElJS(ccVoiceAdvStrip, activeVoiceAdvisories, activeVoiceName);
+    }}
+    const sitLblEl = $("ccSituationLabel");
+    const sitInpEl = $("ccSituationInput");
+    if (sitLblEl && sitInpEl) {{
+      if (effVoiceMode === "voice_swap") {{
+        sitLblEl.textContent = "Clip Situation & Spoken Dialogue (Voice Swap — type what the character says here)";
+        sitInpEl.placeholder = `Describe action AND type the character's spoken words (e.g., <Subject 1> runs forward and yells, "Hold the line!" — the voice sample's original words are NOT played)...`;
+      }} else if (effVoiceMode === "precision_override") {{
+        sitLblEl.textContent = "Clip Situation (Precision Override — describe visual action; exact words come from your locked Voice Studio take)";
+        sitInpEl.placeholder = "Describe the visual action, framing, and expression matching your locked pre-recorded Voice Studio take...";
+      }} else {{
+        sitLblEl.textContent = "Clip Situation (Plain English for THIS clip only)";
+        sitInpEl.placeholder = "Describe what happens in this clip alone (e.g., <Subject 1> accidentally drops <Subject 2> into a neon puddle outside a 24-hour diner)...";
+      }}
+    }}
+
     renderComposerPrecisionOverridePanelJS();
 
     const legDisc = $("ccLegacyTimbreDisclosure");
@@ -13550,6 +14033,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
               }}
               syncVisualStyleAndAutoProfileUI({{ skipComposerRender: true }});
             }}
+            cc.serverEmptyDialogueError = null;
             renderCustomClipComposer();
           }});
           grid.appendChild(chip);
@@ -13587,11 +14071,38 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }}
 
     const sitText = ($("ccSituationInput") ? $("ccSituationInput").value : "").trim();
+    const hasSpokenDial = hasExplicitSpokenDialogueInputJS(sitText);
+    const missingVoiceSwapDialogue = (
+      effVoiceMode === "voice_swap" &&
+      !vsAnalysis.conflict &&
+      ((sitText.length > 0 && !hasSpokenDial) || Boolean(cc.serverEmptyDialogueError))
+    );
+    const emptyDialWarnEl = $("ccEmptyDialogueVoiceSwapWarn");
+    const emptyDialTxtEl = $("ccEmptyDialogueVoiceSwapText");
+    if (emptyDialWarnEl) {{
+      emptyDialWarnEl.classList.toggle("show", Boolean(missingVoiceSwapDialogue));
+      if (missingVoiceSwapDialogue && emptyDialTxtEl) {{
+        const vLabel = activeVoiceName || "attached voice";
+        const refTxtNote = activeVoiceHasRefText
+          ? " Its stored ref_text sample wording is ignored in Voice Swap mode."
+          : "";
+        emptyDialTxtEl.textContent = "";
+        const stEl = document.createElement("strong");
+        stEl.textContent = "Voice Swap Needs Spoken Dialogue: ";
+        emptyDialTxtEl.appendChild(stEl);
+        emptyDialTxtEl.appendChild(document.createTextNode(
+          `Voice Swap ('${{vLabel}}') converts spoken words typed in Clip Situation, but no spoken dialogue was found.${{refTxtNote}} Type what the character should say (quotes, 'says: ...', or <d>[English] ...</d>), switch to Precision Override for an exact pre-recorded Voice Studio recording, or mute/unlink the voice for a silent clip.`
+        ));
+      }}
+    }}
     const curDraftLen = (kcState.draft && Array.isArray(kcState.draft.clips)) ? kcState.draft.clips.length : 0;
     const precLinesCount = (cc.dialogueTrack && Array.isArray(cc.dialogueTrack.lines)) ? cc.dialogueTrack.lines.length : 0;
     const addBtn = $("ccCompileAddBtn");
     if (addBtn) {{
-      addBtn.disabled = cc.compiling || counts.visualCount < 1 || !sitText || Boolean(vsAnalysis.conflict) || (Boolean(cc.precisionOverride) && precLinesCount < 1);
+      addBtn.disabled = cc.compiling || counts.visualCount < 1 || !sitText || Boolean(vsAnalysis.conflict) || Boolean(missingVoiceSwapDialogue) || (Boolean(cc.precisionOverride) && precLinesCount < 1);
+      addBtn.title = missingVoiceSwapDialogue
+        ? "Type spoken dialogue in Clip Situation, click Switch to Precision Override, or click Mute / Unlink Voice (Silent Clip)."
+        : "";
       addBtn.textContent = cc.compiling
         ? "Compiling Clip..."
         : (cc.verbatim ? `Add Verbatim Clip #${{curDraftLen + 1}}` : `Compile & Add Clip #${{curDraftLen + 1}}`);
@@ -13777,6 +14288,21 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       showAlert("Voice Swap handles 1 speaking voice per clip. Split into separate clips (1 shot = 1 beat), unlink one speaker, or switch to Precision Override.", "error");
       return;
     }}
+    if (effVoiceMode === "voice_swap" && !hasExplicitSpokenDialogueInputJS(sitText)) {{
+      cc.serverEmptyDialogueError = {{
+        message: "Voice Swap requires spoken dialogue typed in Clip Situation.",
+      }};
+      renderCustomClipComposer();
+      showAlert(
+        "Voice Swap needs spoken dialogue typed in Clip Situation (quotes, 'says: ...', or <d>[English] ...</d>) — or switch to Precision Override to lock an exact pre-recorded Voice Studio recording.",
+        "error",
+        {{
+          actionLabel: "Switch to Precision Override",
+          onAction: switchComposerToPrecisionOverrideJS,
+        }},
+      );
+      return;
+    }}
     if (effVoiceMode === "precision_override") {{
       const pLines = (cc.dialogueTrack && Array.isArray(cc.dialogueTrack.lines)) ? cc.dialogueTrack.lines : [];
       if (!pLines.length) {{
@@ -13936,6 +14462,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       cc.roomAcousticsPreset = "auto";
       cc.legacyTimbreOpen = false;
       cc.ec16Notice = "";
+      cc.serverEmptyDialogueError = null;
       cc.chainFromPrevious = false;
       cc.dialogueMode = kcState.dialogueMode || "non_verbal_only";
       cc.dialogueTouched = false;
@@ -13949,11 +14476,30 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       renderCustomClipComposer();
       showAlert(`Added Clip #${{kcState.draft.clips.length}} to custom episode draft.`, "success");
     }} catch (err) {{
-      if (tel) {{
-        tel.className = "cc-telemetry-err error";
-        tel.textContent = `Error (${{err.code || "COMPILE_ERROR"}}): ${{err.message}}`;
+      if (err && err.code === "VOICE_SWAP_MISSING_SPOKEN_DIALOGUE") {{
+        cc.serverEmptyDialogueError = {{
+          message: err.message || "Voice Swap requires spoken dialogue typed in Clip Situation.",
+          details: (err.payload && err.payload.details) || {{}},
+        }};
+        if (tel) {{
+          tel.className = "cc-telemetry-err";
+          tel.textContent = "";
+        }}
+        showAlert(
+          "Voice Swap needs spoken dialogue typed in Clip Situation — or click 'Switch to Precision Override' to lock an exact pre-recorded Voice Studio recording.",
+          "error",
+          {{
+            actionLabel: "Switch to Precision Override",
+            onAction: switchComposerToPrecisionOverrideJS,
+          }},
+        );
+      }} else {{
+        if (tel) {{
+          tel.className = "cc-telemetry-err error";
+          tel.textContent = `Error (${{err.code || "COMPILE_ERROR"}}): ${{err.message}}`;
+        }}
+        showAlert(err.message || "Failed to compile custom clip.", "error");
       }}
-      showAlert(err.message || "Failed to compile custom clip.", "error");
     }} finally {{
       cc.compiling = false;
       renderCustomClipComposer();
@@ -14319,8 +14865,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         pBtn.style.width = "100%";
         pBtn.textContent = prov.keep_as_is ? "Keep as-is" : "Restyle";
         pBtn.title = prov.keep_as_is
-          ? `Already in target style (${{prov.style_label || effStyleCast.label}}) -> keep as-is. Click to override to Restyle.`
-          : `Raw photo -> restyle into "${{effStyleCast.label}}". Click to override to Keep as-is.`;
+          ? `Already in target style (${{prov.style_label || effStyleCast.label}}) -> Keep as-is (fully_preserved). Click to explicitly Restyle (partially_preserved).`
+          : `Raw photo character -> Auto defaults to fully_preserved under "${{effStyleCast.label}}". Click to override to Keep as-is or explicit Restyle (partially_preserved).`;
         pBtn.addEventListener("click", (ev) => {{
           ev.stopPropagation();
           kcState.castProvenanceOverrides[item.id] = prov.keep_as_is ? "raw_photo" : "stylized";
@@ -14667,8 +15213,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         pBtn.style.width = "100%";
         pBtn.textContent = prov.keep_as_is ? "Keep as-is" : "Restyle";
         pBtn.title = prov.keep_as_is
-          ? `Already in target style (${{prov.style_label || effStyleSets.label}}) -> keep as-is. Click to override to Restyle.`
-          : `Raw photo set -> restyle into "${{effStyleSets.label}}". Click to override to Keep as-is.`;
+          ? `Already in target style (${{prov.style_label || effStyleSets.label}}) -> Keep as-is (fully_preserved). Click to explicitly Restyle (partially_preserved).`
+          : `Raw photo set -> Auto defaults to fully_preserved under "${{effStyleSets.label}}". Click to override to Keep as-is or explicit Restyle (partially_preserved).`;
         pBtn.addEventListener("click", (ev) => {{
           ev.stopPropagation();
           kcState.castProvenanceOverrides[item.id] = prov.keep_as_is ? "raw_photo" : "stylized";
@@ -18328,11 +18874,15 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       recompileBar.appendChild(recompileMsg);
       recompileBar.appendChild(recompileBtn);
 
+      let syncClipEmptyDialogueUiInPlace = null;
       const syncClipRecompileUiInPlace = () => {{
         const dirty = Boolean(clip.needs_recompile);
         needsRecompileBadge.style.display = dirty ? "inline-flex" : "none";
         recompileBar.style.display = dirty ? "flex" : "none";
         recompileMsg.textContent = `Needs Re-Compile: ${{formatRecompileReasonJS(clip.recompile_reason)}}`;
+        if (typeof syncClipEmptyDialogueUiInPlace === "function") {{
+          syncClipEmptyDialogueUiInPlace();
+        }}
         updateClipGuardChips(guards, clip);
         refreshKcDraftHealthBadge();
         updateKcApproveBar();
@@ -18521,6 +19071,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             onSelect: (nextVid) => {{
               r.voice_id = nextVid || null;
               r.speaking = Boolean(nextVid);
+              clip._serverMissingDialogueError = null;
               if (!isPrecisionClip) {{
                 const nextVs = analyzeClipVoiceSwapJS(clip.references || [], "voice_swap");
                 if (nextVs.activeCount > 0) {{
@@ -18619,7 +19170,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         acSel.addEventListener("change", () => {{
           const nextAc = normalizeRoomAcousticsPresetJS(acSel.value);
           clip.room_acoustics_preset = nextAc;
-          clip.room_acoustics_resolved = resolveRoomAcousticsPresetJS(nextAc, clip.situation || clip.prompt || "");
+          clip.room_acoustics_resolved = resolveRoomAcousticsPresetJS(nextAc, clip.situation || "");
         }});
         acWrap.appendChild(acLbl);
         acWrap.appendChild(acSel);
@@ -18628,6 +19179,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
       const precToggleLbl = document.createElement("label");
       precToggleLbl.className = `kc-precision-optin-toggle ${{isPrecisionClip ? "active" : ""}}`.trim();
+      precToggleLbl.title = "Lock an exact pre-recorded Voice Studio take directly into MiniMax-H3 during rendering (preserves exact words + voice; 20-Step Base recommended).";
       const precToggleCb = document.createElement("input");
       precToggleCb.type = "checkbox";
       precToggleCb.dataset.action = "toggle-precision-override";
@@ -18636,18 +19188,11 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       precToggleCb.addEventListener("change", () => {{
         const turnOn = Boolean(precToggleCb.checked);
         if (turnOn) {{
-          clip.voice_mode = "precision_override";
-          clip.voice_swap = null;
-          clip.voice_references = [];
-          clip.dialogue_mode = "dialogue_allowed";
-          ensureClipDialogueTrackJS(clip);
-          if (!kcState.openPrecisionOverrideClipIds) kcState.openPrecisionOverrideClipIds = new Set();
-          kcState.openPrecisionOverrideClipIds.add(Number(clip.clip_index));
-          kcState.openDialogueClipIds.add(Number(clip.clip_index));
-          if (kcState.openLegacyTimbreClipIds) kcState.openLegacyTimbreClipIds.delete(Number(clip.clip_index));
-          markClipNeedsRecompileJS(clip, "voice_mode_changed");
+          switchClipToPrecisionOverrideJS(clip);
+          return;
         }} else {{
           clip.dialogue_track = null;
+          clip._serverMissingDialogueError = null;
           if (kcState.openPrecisionOverrideClipIds) kcState.openPrecisionOverrideClipIds.delete(Number(clip.clip_index));
           kcState.openDialogueClipIds.delete(Number(clip.clip_index));
           const restoredVs = analyzeClipVoiceSwapJS(clip.references || [], "voice_swap");
@@ -18675,6 +19220,47 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       voiceBar.appendChild(precToggleLbl);
       body.appendChild(voiceBar);
 
+      // FS-047 Part 2: Plain-English Voice-Mode Explanation & Non-Blocking Voice-Ref Hygiene Strip on Clip Card
+      const clipBoundVoiceId = (clipVsAnalysis.primaryBinding && clipVsAnalysis.primaryBinding.voice_id)
+        || (clip.voice_swap && clip.voice_swap.voice_id)
+        || "";
+      const clipBoundVoiceDoc = clipBoundVoiceId ? findVoiceDocByIdJS(clipBoundVoiceId) : null;
+      const clipBoundVoiceName = (clipBoundVoiceDoc && (clipBoundVoiceDoc.display_name || clipBoundVoiceDoc.voice_label || clipBoundVoiceDoc.voice_id))
+        || clipBoundVoiceId
+        || "";
+      const clipHasStoredRefText = Boolean(
+        (clipBoundVoiceDoc && String(clipBoundVoiceDoc.ref_text || "").trim()) ||
+        (clip.voice_swap && String(clip.voice_swap.ref_text || "").trim())
+      );
+
+      const clipVoiceExplain = document.createElement("div");
+      const clipExp = formatVoiceModeExplanationJS(effClipVoiceMode, {{
+        voiceName: clipBoundVoiceName,
+        hasStoredRefText: clipHasStoredRefText,
+      }});
+      clipVoiceExplain.className = `kc-voice-mode-explain mode-${{effClipVoiceMode.replace(/_/g, "-")}}`;
+      clipVoiceExplain.dataset.clipVoiceModeExplain = String(clip.clip_index);
+      clipVoiceExplain.setAttribute("role", "note");
+      const clipExpStrong = document.createElement("strong");
+      clipExpStrong.textContent = `${{clipExp.headline}}: `;
+      clipVoiceExplain.appendChild(clipExpStrong);
+      clipVoiceExplain.appendChild(document.createTextNode(clipExp.body));
+      body.appendChild(clipVoiceExplain);
+
+      const clipVoiceAdvStrip = document.createElement("div");
+      clipVoiceAdvStrip.className = "kc-voice-ref-advisory-strip";
+      clipVoiceAdvStrip.dataset.clipVoiceRefAdvisory = String(clip.clip_index);
+      clipVoiceAdvStrip.setAttribute("role", "status");
+      if (isVoiceSwapClip && !clipVsAnalysis.conflict) {{
+        const serverAdvs = (clip.voice_swap && Array.isArray(clip.voice_swap.voice_ref_advisories) && clip.voice_swap.voice_ref_advisories.length)
+          ? clip.voice_swap.voice_ref_advisories
+          : (clipBoundVoiceDoc
+            ? evaluateVoiceRefAdvisoriesJS(clipBoundVoiceDoc, {{ voice_id: clipBoundVoiceId, clip_index: clip.clip_index }})
+            : []);
+        renderVoiceRefAdvisoryStripElJS(clipVoiceAdvStrip, serverAdvs, clipBoundVoiceName);
+      }}
+      body.appendChild(clipVoiceAdvStrip);
+
       // EC-05 Multi-Speaker Voice-Swap Warning Banner on Compiled Clip Card
       if (clipVsAnalysis.conflict) {{
         const vsWarn = document.createElement("div");
@@ -18698,20 +19284,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         swBtn.dataset.action = "switch-clip-precision-override";
         swBtn.dataset.clipIndex = String(clip.clip_index);
         swBtn.textContent = "Switch to Precision Override";
-        swBtn.addEventListener("click", () => {{
-          clip.voice_mode = "precision_override";
-          clip.voice_swap = null;
-          clip.voice_references = [];
-          clip.dialogue_mode = "dialogue_allowed";
-          ensureClipDialogueTrackJS(clip);
-          if (!kcState.openPrecisionOverrideClipIds) kcState.openPrecisionOverrideClipIds = new Set();
-          kcState.openPrecisionOverrideClipIds.add(Number(clip.clip_index));
-          kcState.openDialogueClipIds.add(Number(clip.clip_index));
-          markClipNeedsRecompileJS(clip, "voice_mode_changed");
-          syncKcDraftDialogueMode();
-          updatePrecisionOverrideTurboAdvisoryJS();
-          renderKcDraft();
-        }});
+        swBtn.addEventListener("click", () => switchClipToPrecisionOverrideJS(clip));
         vsWarn.appendChild(vsWarnTxt);
         vsWarn.appendChild(swBtn);
         body.appendChild(vsWarn);
@@ -18722,22 +19295,80 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       sitWrap.className = "kc-clip-situation-wrap";
       const sitLbl = document.createElement("label");
       sitLbl.className = "kc-clip-situation-label";
-      sitLbl.textContent = "Clip Scene & Spoken Wording (edits mark Needs Re-Compile — zero regex patching)";
+      sitLbl.textContent = isVoiceSwapClip
+        ? "Clip Scene & Spoken Dialogue (Voice Swap — type spoken words here; edits mark Needs Re-Compile)"
+        : (isPrecisionClip
+          ? "Clip Scene Action (Precision Override — exact words come from your locked Voice Studio take; edits mark Needs Re-Compile)"
+          : "Clip Scene & Spoken Wording (edits mark Needs Re-Compile — zero regex patching)");
       const sitInp = document.createElement("textarea");
       sitInp.className = "kc-clip-situation-input";
       sitInp.rows = 2;
       sitInp.dataset.clipSituationInput = String(clip.clip_index);
       sitInp.setAttribute("aria-label", `Clip ${{clip.clip_index}} Scene and Spoken Wording`);
-      sitInp.placeholder = "Describe scene action and spoken wording for this clip...";
+      sitInp.placeholder = isVoiceSwapClip
+        ? `Describe scene action AND type spoken words (e.g., <Subject 1> yells, "Hold the line!" — stored voice sample wording is ignored)...`
+        : "Describe scene action and spoken wording for this clip...";
       sitInp.value = String(clip.situation || "");
       sitInp.addEventListener("input", () => {{
         clip.situation = sitInp.value;
+        clip._serverMissingDialogueError = null;
         markClipNeedsRecompileJS(clip, "spoken_wording_edited");
         syncClipRecompileUiInPlace();
       }});
       sitWrap.appendChild(sitLbl);
       sitWrap.appendChild(sitInp);
       body.appendChild(sitWrap);
+
+      // FS-047 Part 2: Live In-Place Empty-Dialogue Voice Swap Warning Banner on Compiled Clip Card
+      const emptyDialWarn = document.createElement("div");
+      emptyDialWarn.className = "kc-empty-dialogue-warn-banner";
+      emptyDialWarn.dataset.emptyDialogueVoiceSwapWarn = String(clip.clip_index);
+      emptyDialWarn.setAttribute("role", "alert");
+      const emptyDialTxt = document.createElement("span");
+      const emptyDialActs = document.createElement("div");
+      emptyDialActs.className = "kc-empty-dialogue-actions";
+      const emptyDialPrecBtn = document.createElement("button");
+      emptyDialPrecBtn.type = "button";
+      emptyDialPrecBtn.className = "btn-xs btn-blue";
+      emptyDialPrecBtn.dataset.action = "switch-clip-empty-dialogue-precision-override";
+      emptyDialPrecBtn.dataset.clipIndex = String(clip.clip_index);
+      emptyDialPrecBtn.textContent = "Switch to Precision Override";
+      emptyDialPrecBtn.addEventListener("click", () => switchClipToPrecisionOverrideJS(clip));
+      const emptyDialUnlinkBtn = document.createElement("button");
+      emptyDialUnlinkBtn.type = "button";
+      emptyDialUnlinkBtn.className = "btn-xs btn-ghost";
+      emptyDialUnlinkBtn.dataset.action = "unlink-clip-voice-for-silent-clip";
+      emptyDialUnlinkBtn.dataset.clipIndex = String(clip.clip_index);
+      emptyDialUnlinkBtn.textContent = "Mute / Unlink Voice (Silent Clip)";
+      emptyDialUnlinkBtn.addEventListener("click", () => unlinkClipVoicesForSilentClipJS(clip));
+      emptyDialActs.appendChild(emptyDialPrecBtn);
+      emptyDialActs.appendChild(emptyDialUnlinkBtn);
+      emptyDialWarn.appendChild(emptyDialTxt);
+      emptyDialWarn.appendChild(emptyDialActs);
+      body.appendChild(emptyDialWarn);
+
+      syncClipEmptyDialogueUiInPlace = () => {{
+        const missingDial = isClipMissingVoiceSwapDialogueJS(clip, effClipVoiceMode, clipVsAnalysis);
+        emptyDialWarn.classList.toggle("show", missingDial);
+        if (missingDial) {{
+          const vLbl = clipBoundVoiceName || "attached voice";
+          const refNote = clipHasStoredRefText
+            ? " Its stored ref_text sample wording is ignored in Voice Swap mode."
+            : "";
+          emptyDialTxt.textContent = "";
+          const stEl = document.createElement("strong");
+          stEl.textContent = "Voice Swap Needs Spoken Dialogue: ";
+          emptyDialTxt.appendChild(stEl);
+          emptyDialTxt.appendChild(document.createTextNode(
+            `Clip #${{clip.clip_index}} binds '${{vLbl}}' in Voice Swap mode, but Clip Situation has no spoken dialogue.${{refNote}} Type spoken words (quotes, 'says: ...', or <d>[English] ...</d>), switch to Precision Override for an exact pre-recorded Voice Studio take, or mute/unlink the voice.`
+          ));
+        }}
+        recompileBtn.disabled = Boolean(missingDial) || Boolean(clipVsAnalysis.conflict);
+        recompileBtn.title = missingDial
+          ? "Type spoken dialogue in Clip Situation, switch to Precision Override, or mute/unlink the voice before re-compiling."
+          : (clipVsAnalysis.conflict ? "Resolve the multi-speaker Voice Swap conflict before re-compiling." : "");
+      }};
+      syncClipEmptyDialogueUiInPlace();
 
       body.appendChild(recompileBar);
 
@@ -19020,6 +19651,22 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       showAlert("Resolve the multi-speaker Voice Swap conflict before re-compiling (split 1 shot = 1 beat, unlink one speaker, or switch to Precision Override).", "error");
       return;
     }}
+    const curSitForCheck = String(clip.situation || "").trim();
+    if (effVoiceMode === "voice_swap" && !hasExplicitSpokenDialogueInputJS(curSitForCheck)) {{
+      clip._serverMissingDialogueError = {{
+        message: "Voice Swap requires spoken dialogue typed in Clip Situation.",
+      }};
+      renderKcDraft();
+      showAlert(
+        `Clip #${{clip.clip_index}}: Voice Swap needs spoken dialogue typed in Clip Situation — or switch to Precision Override to lock an exact pre-recorded Voice Studio recording.`,
+        "error",
+        {{
+          actionLabel: "Switch to Precision Override",
+          onAction: () => switchClipToPrecisionOverrideJS(clip),
+        }},
+      );
+      return;
+    }}
     if (effVoiceMode === "precision_override") {{
       const pLines = (clip.dialogue_track && Array.isArray(clip.dialogue_track.lines)) ? clip.dialogue_track.lines : [];
       if (!pLines.length) {{
@@ -19085,6 +19732,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         const freshClip = res && res.clip;
         if (!freshClip) throw new Error("Server returned no re-compiled clip.");
         freshClip._verbatim = Boolean(clip._verbatim || res.verbatim);
+        freshClip._serverMissingDialogueError = null;
         kcState.draft.clips[clipArrIdx] = freshClip;
         if (res.render_profile && typeof res.render_profile === "object") {{
           kcState.draft.render_profile = res.render_profile;
@@ -19134,10 +19782,26 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         showAlert(`Re-compiled Clip #${{clip.clip_index}} cleanly.`, "success", {{ autoHideMs: 4000 }});
       }}
     }} catch (err) {{
-      showAlert(err.message || `Failed to re-compile Clip #${{clipIndex}}.`, "error");
+      if (err && err.code === "VOICE_SWAP_MISSING_SPOKEN_DIALOGUE") {{
+        clip._serverMissingDialogueError = {{
+          message: err.message || "Voice Swap requires spoken dialogue typed in Clip Situation.",
+          details: (err.payload && err.payload.details) || {{}},
+        }};
+        renderKcDraft();
+        showAlert(
+          `Clip #${{clip.clip_index}}: Voice Swap needs spoken dialogue typed in Clip Situation — or click 'Switch to Precision Override' to lock an exact pre-recorded Voice Studio recording.`,
+          "error",
+          {{
+            actionLabel: "Switch to Precision Override",
+            onAction: () => switchClipToPrecisionOverrideJS(clip),
+          }},
+        );
+      }} else {{
+        showAlert(err.message || `Failed to re-compile Clip #${{clipIndex}}.`, "error");
+      }}
     }} finally {{
       if (btnEl && btnEl.isConnected) {{
-        btnEl.disabled = false;
+        btnEl.disabled = Boolean(isClipMissingVoiceSwapDialogueJS(clip, effVoiceMode, vsAnalysis)) || Boolean(vsAnalysis.conflict);
         btnEl.textContent = origText;
       }}
     }}
@@ -19888,7 +20552,23 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       renderKcDraft();
       showAlert(`Re-rolled Clip ${{clipIndex}} in ${{(Number(res.latency_ms || 0) / 1000).toFixed(1)}}s (all sibling clips preserved).`, "success");
     }} catch (err) {{
-      showAlert(err.message, "error");
+      if (err && err.code === "VOICE_SWAP_MISSING_SPOKEN_DIALOGUE" && targetClip) {{
+        targetClip._serverMissingDialogueError = {{
+          message: err.message || "Voice Swap requires spoken dialogue typed in Clip Situation.",
+          details: (err.payload && err.payload.details) || {{}},
+        }};
+        renderKcDraft();
+        showAlert(
+          `Clip #${{clipIndex}}: Voice Swap needs spoken dialogue typed in Clip Situation — or click 'Switch to Precision Override' to lock an exact pre-recorded Voice Studio recording.`,
+          "error",
+          {{
+            actionLabel: "Switch to Precision Override",
+            onAction: () => switchClipToPrecisionOverrideJS(targetClip),
+          }},
+        );
+      }} else {{
+        showAlert(err.message, "error");
+      }}
     }} finally {{
       if (btnEl) {{ btnEl.disabled = false; btnEl.textContent = `Re-Roll Clip ${{clipIndex}}`; }}
     }}
@@ -20058,6 +20738,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       kcState.customClip.dialogueTrack = null;
       kcState.customClip.roomAcousticsPreset = "auto";
       kcState.customClip.legacyTimbreOpen = false;
+      kcState.customClip.serverEmptyDialogueError = null;
       syncVisualStyleAndAutoProfileUI({{ skipComposerRender: true }});
       renderCustomClipComposer();
     }});
@@ -20071,6 +20752,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     $("ccPrecisionOverrideCheck").addEventListener("change", () => {{
       const turnOn = Boolean($("ccPrecisionOverrideCheck").checked);
       kcState.customClip.precisionOverride = turnOn;
+      kcState.customClip.serverEmptyDialogueError = null;
       if (turnOn) {{
         kcState.customClip.voiceRefs = [];
         kcState.customClip.legacyTimbreOpen = false;
@@ -20082,13 +20764,13 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }});
   }}
   if ($("ccSwitchToPrecisionBtn")) {{
-    $("ccSwitchToPrecisionBtn").addEventListener("click", () => {{
-      kcState.customClip.precisionOverride = true;
-      kcState.customClip.voiceRefs = [];
-      kcState.customClip.legacyTimbreOpen = false;
-      ensureComposerDialogueTrackJS();
-      renderCustomClipComposer();
-    }});
+    $("ccSwitchToPrecisionBtn").addEventListener("click", () => switchComposerToPrecisionOverrideJS());
+  }}
+  if ($("ccEmptyDialSwitchPrecisionBtn")) {{
+    $("ccEmptyDialSwitchPrecisionBtn").addEventListener("click", () => switchComposerToPrecisionOverrideJS());
+  }}
+  if ($("ccEmptyDialUnlinkVoiceBtn")) {{
+    $("ccEmptyDialUnlinkVoiceBtn").addEventListener("click", () => unlinkComposerVoicesForSilentClipJS());
   }}
   if ($("ccLegacyTimbreDisclosure")) {{
     $("ccLegacyTimbreDisclosure").addEventListener("toggle", () => {{
@@ -20101,7 +20783,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }});
   }}
   if ($("ccSituationInput")) {{
-    $("ccSituationInput").addEventListener("input", () => renderCustomClipComposer());
+    $("ccSituationInput").addEventListener("input", () => {{
+      kcState.customClip.serverEmptyDialogueError = null;
+      renderCustomClipComposer();
+    }});
   }}
   if ($("ccFramesSelect")) {{
     $("ccFramesSelect").addEventListener("change", () => {{
@@ -25785,6 +26470,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         ec16Chip.title = "Valid for Voice Studio synthesis & Audio-Guided Dialogue Lock of any length; exceeds legacy 15.0s MiniMax-H3 <Audio 1..3> slot cap.";
         chips.appendChild(ec16Chip);
       }}
+      const vocAdvBadge = createVoiceRefAdvisoryBadgeElJS(v);
+      if (vocAdvBadge) chips.appendChild(vocAdvBadge);
       card.appendChild(chips);
 
       const audioEl = document.createElement("audio");
@@ -28574,6 +29261,17 @@ def _enrich_voice_studio_voice(voice_doc: Mapping[str, Any]) -> Dict[str, Any]:
     if "exceeds_legacy_h3_voice_ref_cap" not in enriched or enriched.get("exceeds_legacy_h3_voice_ref_cap") is None:
         enriched["exceeds_legacy_h3_voice_ref_cap"] = bool(dur_val is not None and dur_val > 15.0)
     enriched.setdefault("valid_for_voice_studio_dialogue", True)
+    if not isinstance(enriched.get("voice_ref_advisories"), list):
+        if enriched.get("structured") or any(k in enriched for k in ("duration_sec", "cleanup_applied", "origin")):
+            from platodoom.voice_studio import evaluate_voice_reference_hygiene
+
+            enriched["voice_ref_advisories"] = evaluate_voice_reference_hygiene(
+                enriched,
+                voice_id=str(enriched.get("voice_id") or "").strip() or None,
+                rvc_model_gcs_path=str(enriched.get("rvc_model_gcs_path") or "").strip() or None,
+            )
+        else:
+            enriched["voice_ref_advisories"] = []
     return enriched
 
 

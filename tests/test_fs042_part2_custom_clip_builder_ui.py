@@ -130,7 +130,7 @@ def _make_valid_ref2va_prompt(
             "<Subject 1> is the armored knight from <Picture 1>.",
             "",
             "summary:",
-            f"{prefix} r34l1sm <Subject 1> moves through the rain-slick plaza.",
+            f"{prefix} <Subject 1> moves through the rain-slick plaza.",
             "",
             "retention_analysis:",
             "<Subject 1> (appears in [Shot 1]): fully_preserved - keeps face, armor finish, and silhouette intact.",

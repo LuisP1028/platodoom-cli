@@ -1778,7 +1778,7 @@ class TestFS043Part3PlaywrightChromiumE2E(unittest.TestCase):
                 page.locator('[data-multi-speaker-voice-swap-warn="composer"]').wait_for(state="visible", timeout=5000)
                 page.locator('#ccSelectedSlotsStrip select.kc-char-voice-select[data-char-ref="refs/people/lady_vera.png"]').select_option("")
                 page.check("#ccVerbatimCheck")
-                page.fill("#ccSituationInput", "<Subject 1> and <Subject 2> brace behind the neon barricade.")
+                page.fill("#ccSituationInput", '<Subject 1> and <Subject 2> brace behind the neon barricade as <Subject 1> yells, "Hold the line!"')
                 page.click("#ccCompileAddBtn")
                 page.wait_for_selector("#kcClipList .clip-card", timeout=10000)
 

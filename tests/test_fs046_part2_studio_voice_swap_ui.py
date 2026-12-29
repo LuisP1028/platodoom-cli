@@ -602,6 +602,14 @@ const setManualFullStylized = resolveEffectiveVisualRetentionJS(
   { id: "s1", name: "hallway_set.png", kind: "set", provenance: "raw_photo", retention_mode: "fully_preserved" },
   stylizedVs
 );
+const propAutoStylized = resolveEffectiveVisualRetentionJS(
+  { id: "pr1", name: "green_tube.png", kind: "prop", provenance: "raw_photo", retention_mode: "auto" },
+  stylizedVs
+);
+const propManualFullStylized = resolveEffectiveVisualRetentionJS(
+  { id: "pr1", name: "green_tube.png", kind: "prop", provenance: "raw_photo", retention_mode: "fully_preserved" },
+  stylizedVs
+);
 
 const neutralExplanations = [];
 for (const mk of VALID_VISUAL_RETENTION_MARKERS_JS) {
@@ -656,6 +664,8 @@ console.log(JSON.stringify({
   catManualPartial,
   setAutoStylized,
   setManualFullStylized,
+  propAutoStylized,
+  propManualFullStylized,
   neutralExplanations,
   vmVoiceSwap,
   vmPrecision,
@@ -687,8 +697,10 @@ console.log(JSON.stringify({
         self.assertIsNone(py_cat_auto["high_conflict_advisory"])
 
         self.assertEqual(res["catManualPartial"]["locked_marker"], "partially_preserved")
-        self.assertEqual(res["setAutoStylized"]["locked_marker"], "partially_preserved")
-        self.assertEqual(res["setManualFullStylized"]["advisory_code"], "RAW_PHOTO_FULLY_PRESERVED_STYLIZED")
+        self.assertEqual(res["setAutoStylized"]["locked_marker"], "fully_preserved")
+        self.assertIsNone(res["setManualFullStylized"]["advisory_code"])
+        self.assertEqual(res["propAutoStylized"]["locked_marker"], "partially_preserved")
+        self.assertEqual(res["propManualFullStylized"]["advisory_code"], "RAW_PHOTO_FULLY_PRESERVED_STYLIZED")
 
         # Appearance-neutral character explanations: zero fabricated anatomy terms
         for expl in res["neutralExplanations"]:
@@ -911,7 +923,7 @@ class TestGroup3LoopbackHttpApiAndGcsEnforcement(unittest.TestCase):
                 "clip_index": 1,
                 "voice_mode": "voice_swap",
                 "room_acoustics_preset": "outdoor",
-                "situation": "Updated rooftop speech for clean re-compile!",
+                "situation": '<Subject 1> yells, "Updated rooftop speech for clean re-compile!"',
                 "level2_enabled": False,
                 "render_profile": "base_20step",
             },
