@@ -1,0 +1,15 @@
+LANGUAGE.md
+functional_specification_046.md
+functional_specification_047.md
+platodoom/films.py
+platodoom/channels.py
+platodoom/episode_compiler.py
+platodoom/visual_styles.py
+platodoom/voice_studio.py
+platodoom/batch_queue.py
+tests/test_fs030_visual_retention_controls.py
+tests/test_fs038_part1_compiler_and_studio.py
+tests/test_fs042_part2_custom_clip_builder_ui.py
+tests/test_fs046_part2_studio_voice_swap_ui.py
+tests/test_fs047_part1_compiler_acoustics_and_dialogue_guards.py
+wayfinder/20261229T003410-487-vvr0/codebase-map.md
