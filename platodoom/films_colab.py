@@ -65,10 +65,12 @@ from platodoom.channels import (
     compute_visual_slot_layout,
     get_channel_kind,
     get_sticky_render_profile,
+    has_explicit_spoken_dialogue_input,
     is_dialogue_track_locked,
     resolve_aspect_ratio_dimensions,
     resolve_clip_voice_mode,
     resolve_render_profile,
+    resolve_room_acoustics_preset,
     validate_channel_id,
     validate_episode_manifest,
 )
@@ -1012,6 +1014,153 @@ def _assert_notebook_has_no_hardcoded_secrets(nb_obj: Mapping[str, Any], noteboo
                 )
 
 
+def _assert_episode_notebook_has_no_legacy_seed_vc_v1(nb_obj: Mapping[str, Any], notebook_name: str) -> None:
+    """
+    Fail-fast FS-047 Part 3 guard ensuring zero legacy Seed-VC v1.0 wrapper, v1.0 checkpoints,
+    or hardcoded singing-mode `f0_condition=True` exist in any staged episode/batch notebook.
+    """
+    raw = json.dumps(nb_obj, ensure_ascii=False)
+    cell_chunks: list[str] = []
+    for cell in (nb_obj.get("cells") or []):
+        if isinstance(cell, Mapping):
+            src = cell.get("source")
+            if isinstance(src, str):
+                cell_chunks.append(src)
+            elif isinstance(src, list):
+                cell_chunks.append("".join(str(x) for x in src))
+    searchable_texts = (raw, "\n".join(cell_chunks))
+    forbidden_patterns: Tuple[Tuple[str, str], ...] = (
+        ("billwuhao/ComfyUI_Seed-VC", r"billwuhao/ComfyUI_Seed-VC"),
+        ("ComfyUI_Seed-VC", r"ComfyUI_Seed-VC"),
+        ("DiT_seed_v2_uvit_whisper_", r"DiT_seed_v2_uvit_whisper_"),
+        ("SeedVCRun", r"\bSeedVCRun\b"),
+        ("f0_condition=True", r"""(?:\bf0_condition\s*=\s*True\b|["']f0_condition["']\s*:\s*True\b)"""),
+    )
+    for text in searchable_texts:
+        for label, pat in forbidden_patterns:
+            if re.search(pat, text):
+                raise FilmsError(
+                    "LEGACY_SEED_VC_V1_DETECTED",
+                    f"Refusing to stage '{notebook_name}': detected forbidden legacy Seed-VC v1.0 / "
+                    f"singing-mode artifact ({label}). Episode notebooks must run authentic Plachtaa/seed-vc v2.0 "
+                    "in speech mode (f0_condition=False).",
+                    status_code=500,
+                    details={"notebook_name": notebook_name, "matched_artifact": label},
+                )
+
+
+def summarize_episode_voice_swap_staging(manifest: Mapping[str, Any]) -> Dict[str, Any]:
+    """
+    Pure staging telemetry summary for an episode manifest (FS-047 Part 3 — ERR-01, ERR-04, ERR-06):
+      - `voice_modes_summary`: clip counts across `voice_swap`, `precision_override`, `legacy_timbre`, `native`
+      - `stage2_voice_swap_backends`: truthful per-clip Stage 2 engine (`seed_vc_v2_official` vs `rvc_v2`),
+        checkpoints (`['v2/cfm_small.pth', 'v2/ar_base.pth']` vs RVC `.pth`), `f0_condition=False`, `convert_style`
+      - `room_acoustics_summary`: per-clip acoustics honoring `room_acoustics_resolved` or falling back ONLY
+        to operator-authored `situation` / `scene_description` (NEVER compiled `prompt`)
+      - `voice_ref_advisories`: flattened Part 1 non-blocking voice reference hygiene advisories
+      - `perceptual_verification_required` & `perceptual_verification_status`
+    """
+    voice_modes_summary: Dict[str, int] = {
+        "voice_swap": 0,
+        "precision_override": 0,
+        "legacy_timbre": 0,
+        "native": 0,
+    }
+    stage2_voice_swap_backends: List[Dict[str, Any]] = []
+    room_acoustics_summary: List[Dict[str, Any]] = []
+    voice_ref_advisories: List[Dict[str, Any]] = []
+
+    clips = manifest.get("clips") if isinstance(manifest, Mapping) else None
+    if isinstance(clips, (list, tuple)):
+        for idx, clip in enumerate(clips, start=1):
+            if not isinstance(clip, Mapping):
+                continue
+            try:
+                c_idx = int(clip.get("clip_index") or idx)
+            except (TypeError, ValueError):
+                c_idx = idx
+            vm = resolve_clip_voice_mode(clip)
+            voice_modes_summary[vm] = voice_modes_summary.get(vm, 0) + 1
+
+            dt = clip.get("dialogue_track") if isinstance(clip.get("dialogue_track"), Mapping) else {}
+            existing_ra = clip.get("room_acoustics_resolved") or dt.get("room_acoustics_resolved")
+            if isinstance(existing_ra, Mapping) and str(existing_ra.get("resolved_preset") or "").strip():
+                ra = dict(existing_ra)
+                ra.setdefault("requested_preset", str(clip.get("room_acoustics_preset") or ra.get("resolved_preset") or "auto"))
+            else:
+                scene_text = " ".join(
+                    str(x or "")
+                    for x in (clip.get("situation"), clip.get("scene_description"), dt.get("scene_description"))
+                    if str(x or "").strip()
+                )
+                ra = resolve_room_acoustics_preset(
+                    clip.get("room_acoustics_preset") or dt.get("room_acoustics_preset") or "auto",
+                    scene_text=scene_text,
+                )
+
+            room_acoustics_summary.append(
+                {
+                    "clip_index": c_idx,
+                    "voice_mode": vm,
+                    "requested_preset": str(ra.get("requested_preset") or "auto"),
+                    "resolved_preset": str(ra.get("resolved_preset") or "subtle_room"),
+                    "wet_mix": ra.get("wet_mix"),
+                    "decay_sec": ra.get("decay_sec"),
+                }
+            )
+
+            if vm == "voice_swap":
+                vs = clip.get("voice_swap") if isinstance(clip.get("voice_swap"), Mapping) else {}
+                vid = str(vs.get("voice_id") or "").strip() or None
+                rvc_path = str(vs.get("rvc_model_gcs_path") or "").strip().lstrip("/") or None
+                if rvc_path:
+                    backend_rec: Dict[str, Any] = {
+                        "clip_index": c_idx,
+                        "voice_id": vid,
+                        "engine": "rvc_v2",
+                        "checkpoints": [Path(rvc_path).name],
+                        "f0_condition": False,
+                        "convert_style": None,
+                    }
+                else:
+                    raw_cs = vs.get("convert_style")
+                    eff_cs = raw_cs if isinstance(raw_cs, bool) else True
+                    backend_rec = {
+                        "clip_index": c_idx,
+                        "voice_id": vid,
+                        "engine": "seed_vc_v2_official",
+                        "checkpoints": ["v2/cfm_small.pth", "v2/ar_base.pth"],
+                        "f0_condition": False,
+                        "convert_style": eff_cs,
+                    }
+                stage2_voice_swap_backends.append(backend_rec)
+
+                raw_advs = vs.get("voice_ref_advisories")
+                if isinstance(raw_advs, (list, tuple)):
+                    for adv in raw_advs:
+                        if isinstance(adv, Mapping):
+                            adv_copy = copy.deepcopy(dict(adv))
+                            adv_copy.setdefault("clip_index", c_idx)
+                            if vid and not adv_copy.get("voice_id"):
+                                adv_copy["voice_id"] = vid
+                            voice_ref_advisories.append(adv_copy)
+
+    perceptual_required = bool(
+        voice_modes_summary.get("voice_swap", 0) > 0
+        or voice_modes_summary.get("precision_override", 0) > 0
+    )
+    return {
+        "voice_modes_summary": voice_modes_summary,
+        "stage2_voice_swap_backends": stage2_voice_swap_backends,
+        "room_acoustics_summary": room_acoustics_summary,
+        "voice_ref_advisories": voice_ref_advisories,
+        "perceptual_verification_required": perceptual_required,
+        "perceptual_verification_status": (
+            "pending_live_operator_audit" if perceptual_required else "not_required"
+        ),
+    }
+
+
 def build_configured_episode_notebook_dict(
     *,
     channel_id: str,
@@ -1177,6 +1326,7 @@ def build_configured_episode_notebook_dict(
         )
 
     _assert_notebook_has_no_hardcoded_secrets(nb, nb_name)
+    _assert_episode_notebook_has_no_legacy_seed_vc_v1(nb, nb_name)
     nb.setdefault("metadata", {}).setdefault("colab", {})["name"] = nb_name
     return nb, resolved_profile, nb_name, str(template_path)
 
@@ -1445,6 +1595,26 @@ def stage_episode_colab_notebook(
                     require_assembled_dialogue=True,
                 )
         store.validate_episode_assets_on_gcs(loaded_ep)
+        for _idx, _clip in enumerate(loaded_ep.get("clips") or (), start=1):
+            if not isinstance(_clip, Mapping):
+                continue
+            if resolve_clip_voice_mode(_clip) == "voice_swap":
+                try:
+                    _c_idx = int(_clip.get("clip_index") or _idx)
+                except (TypeError, ValueError):
+                    _c_idx = _idx
+                _prompt_txt = str(_clip.get("prompt") or "")
+                _sit_txt = str(_clip.get("situation") or "")
+                if not (
+                    has_explicit_spoken_dialogue_input(_prompt_txt)
+                    or has_explicit_spoken_dialogue_input(_sit_txt)
+                ):
+                    raise FilmsValidationError(
+                        "VOICE_SWAP_EMPTY_DIALOGUE",
+                        f"Clip {_c_idx} uses voice_mode='voice_swap' but lacks explicit spoken dialogue in both prompt and situation.",
+                        status_code=400,
+                        details={"clip_index": _c_idx, "episode_id": ep_id},
+                    )
         staged_episode_doc = loaded_ep
         ep_folder_link = store.gcs_console_prefix_url(f"channels/{cid}/episodes/{ep_id}/") or ""
         vs = loaded_ep.get("video_spec") if isinstance(loaded_ep.get("video_spec"), Mapping) else {}
@@ -1555,17 +1725,8 @@ def stage_episode_colab_notebook(
         drive_notebook_name = str((drive_res or {}).get("name") or drive_filename)
         drive_sync_mode = str((drive_res or {}).get("mode") or "create")
 
-    voice_modes_summary: Dict[str, int] = {
-        "voice_swap": 0,
-        "precision_override": 0,
-        "legacy_timbre": 0,
-        "native": 0,
-    }
-    if isinstance(staged_episode_doc, Mapping):
-        for _c in staged_episode_doc.get("clips") or ():
-            if isinstance(_c, Mapping):
-                _vm = resolve_clip_voice_mode(_c)
-                voice_modes_summary[_vm] = voice_modes_summary.get(_vm, 0) + 1
+    staging_voice_summary = summarize_episode_voice_swap_staging(staged_episode_doc or {})
+    voice_modes_summary = staging_voice_summary["voice_modes_summary"]
     raw_ref_cap = (
         staged_episode_doc.get("ref_image_max_edge_px")
         if isinstance(staged_episode_doc, Mapping)
@@ -1610,6 +1771,11 @@ def stage_episode_colab_notebook(
         "watermark_logo_synced": watermark_logo_synced,
         "watermark_logo_sync_error": watermark_logo_sync_error,
         "voice_modes_summary": voice_modes_summary,
+        "stage2_voice_swap_backends": staging_voice_summary["stage2_voice_swap_backends"],
+        "room_acoustics_summary": staging_voice_summary["room_acoustics_summary"],
+        "voice_ref_advisories": staging_voice_summary["voice_ref_advisories"],
+        "perceptual_verification_required": staging_voice_summary["perceptual_verification_required"],
+        "perceptual_verification_status": staging_voice_summary["perceptual_verification_status"],
         "ref_image_max_edge_px": eff_ref_image_max_edge_px,
         "precision_override_turbo_advisory": precision_override_turbo_advisory,
     }
@@ -1745,6 +1911,7 @@ def build_configured_swap_notebook_dict(
         )
 
     _assert_notebook_has_no_hardcoded_secrets(nb, nb_name)
+    _assert_episode_notebook_has_no_legacy_seed_vc_v1(nb, nb_name)
     nb.setdefault("metadata", {}).setdefault("colab", {})["name"] = nb_name
     return nb, resolved_profile, nb_name, str(template_path)
 
@@ -3510,6 +3677,8 @@ def build_configured_batch_notebook_dict(
         )
 
     _assert_notebook_has_no_hardcoded_secrets(nb, nb_name)
+    if qkind == "episodes":
+        _assert_episode_notebook_has_no_legacy_seed_vc_v1(nb, nb_name)
     meta = nb.setdefault("metadata", {})
     meta.setdefault("accelerator", "GPU")
     colab_meta = meta.setdefault("colab", {})
@@ -5781,6 +5950,8 @@ def build_configured_image_studio_notebook_dict(
         )
 
     _assert_notebook_has_no_hardcoded_secrets(nb, nb_name)
+    if qkind == "episodes":
+        _assert_episode_notebook_has_no_legacy_seed_vc_v1(nb, nb_name)
     meta = nb.setdefault("metadata", {})
     meta.setdefault("accelerator", "GPU")
     colab_meta = meta.setdefault("colab", {})
@@ -6978,6 +7149,8 @@ def build_configured_voice_studio_notebook_dict(
         )
 
     _assert_notebook_has_no_hardcoded_secrets(nb, nb_name)
+    if qkind == "episodes":
+        _assert_episode_notebook_has_no_legacy_seed_vc_v1(nb, nb_name)
     meta = nb.setdefault("metadata", {})
     meta.setdefault("accelerator", "GPU")
     colab_meta = meta.setdefault("colab", {})
