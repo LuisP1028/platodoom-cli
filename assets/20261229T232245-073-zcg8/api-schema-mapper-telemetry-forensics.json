@@ -1,0 +1,144 @@
+{
+  "audit_run_id": "20261229T232245-073-zcg8",
+  "agent": "api-schema-mapper",
+  "scope": "FS-049 Part 1 — Live Session & Debug Log Forensics (Strictly Secret-Redacted)",
+  "corpus_scanned": {
+    "repo_platodoom_sessions": 119,
+    "home_platodoom_sessions": 257,
+    "total_sessions": 376,
+    "omp_debug_logs_total": 206,
+    "omp_debug_logs_deep_scanned": 40,
+    "omp_debug_logs_2026_12_29": 11
+  },
+  "tool_execution_totals_in_omp_jsonl": {
+    "bash": { "total": 472, "isError_true": 86, "error_breakdown": { "exit_1": 55, "exit_2": 9, "approval_denied": 9, "exit_124_timeout": 4, "exit_141_sigpipe_pipefail": 3, "exit_None": 2, "exit_7": 2, "exit_6": 1, "exit_28": 1 } },
+    "eval": { "total": 44, "isError_true": 15 },
+    "read": { "total": 10, "isError_true": 0 },
+    "web_search": { "total": 6, "isError_true": 0, "actual_failures_masked": 6 },
+    "write": { "total": 4, "isError_true": 0 },
+    "edit": { "total": 3, "isError_true": 2 },
+    "ask": { "total": 1, "isError_true": 1 }
+  },
+  "empirically_observed_masked_errors_isError_false": [
+    {
+      "category": "web_search_no_model_configured",
+      "count": 6,
+      "sessions": ["platodoom-chat-db12860d:L45", "platodoom-chat-d0627c11:L16,L35,L512", "platodoom-chat-f6429090:L12,L13"],
+      "omp_isError": false,
+      "platodoom_transcript_is_error": false,
+      "platodoom_masked_error": null,
+      "payload_excerpt": "Error: No web search model configured."
+    },
+    {
+      "category": "read_url_fetch_http_429",
+      "count": 1,
+      "location": "repo:platodoom-chat-d0627c11/omp/...jsonl:L20 (transcript.jsonl:L6)",
+      "omp_isError": false,
+      "platodoom_transcript_is_error": false,
+      "platodoom_masked_error": null,
+      "details_method": "failed",
+      "details_notes": ["Failed to fetch URL (HTTP 429)"],
+      "payload_excerpt": "URL: https://www.googleapis.com/books/v1/volumes?... | Content-Type: application/json | Method: failed | Notes: Failed to fetch URL (HTTP 429)",
+      "why_missed_by_platodoom": "read is in _MASKED_ERROR_PASSIVE_TOOLS (scripts/omp_qwen_adapter.py:409-431) so _detect_masked_error_safe returns None unconditionally."
+    },
+    {
+      "category": "bash_curl_json_429_quota_exceeded",
+      "count": 1,
+      "location": "repo:platodoom-chat-d0627c11/transcript.jsonl:L7",
+      "omp_isError": false,
+      "platodoom_transcript_is_error": false,
+      "platodoom_masked_error": null,
+      "payload_excerpt": "{\"error\": {\"code\": 429, \"message\": \"Quota exceeded for quota metric 'Queries'...\"}}",
+      "why_missed_by_platodoom": "curl without -f exited 0; _MASKED_ERROR_RULES http_429 regex does not match JSON '\"code\": 429' or 'Quota exceeded'."
+    },
+    {
+      "category": "bash_curl_duckduckgo_bot_block",
+      "count": 1,
+      "location": "repo:platodoom-chat-f6429090/omp/...jsonl:L17",
+      "omp_isError": false,
+      "payload_excerpt": "DuckDuckGo — Unfortunately, bots use DuckDuckGo too.",
+      "why_missed_by_platodoom": "_MASKED_ERROR_RULES anti_bot regex does not match DuckDuckGo's bot-block copy."
+    },
+    {
+      "category": "eval_nested_mcp_protocol_error",
+      "count": 3,
+      "locations": ["home:platodoom-chat-af4d099a:L15", "home:platodoom-chat-8a263b33:L13", "home:platodoom-chat-eca91ee3:L12"],
+      "omp_isError": false,
+      "details_trigger": "cells[*].statusEvents[*].hasError === true",
+      "payload_excerpt": "MCP failure | server: fail-probe | tool: always_fail | failure: json_rpc | MCP error -32000",
+      "note": "Detected post-hoc by platodoom _extract_eval_subcall_errors (ERR-20-07A), but omp still returned isError: false to the model."
+    }
+  ],
+  "empirically_observed_tool_friction_and_failures": {
+    "ask_cancelled_in_rpc_ui": {
+      "location": "repo:platodoom-chat-fe3a6dc9/omp/...jsonl:L15-L18",
+      "workflow_mode": "build",
+      "access_mode": "workspace-write",
+      "model": "qwen4-obliteratus-35b",
+      "tool_args_summary": "5-fieldset HTML <form> with <input type='radio'> controls",
+      "toolResult_isError": true,
+      "toolResult_text": "Ask tool was cancelled by the user",
+      "subsequent_assistant_stopReason": "aborted"
+    },
+    "edit_hashline_syntax_failures": {
+      "rate": "2/3 (66.7%)",
+      "locations": ["repo:platodoom-chat-f6429090/omp/...jsonl:L89", "repo:platodoom-chat-f6429090/omp/...jsonl:L92"],
+      "model": "qwen4-obliteratus-35b",
+      "error_excerpts": [
+        "line 1: payload line has no preceding hunk header. Use `PUT N.=M:`, `CUT N.=M`, or `PUT <N:`/`PUT >N:` above the body. Got \"PUT 115*:+...\"",
+        "line 1: payload line has no preceding hunk header. Use `PUT N.=M:`, `CUT N.=M`, or `PUT <N:`/`PUT >N:` above the body. Got \"PUT 115*:=\"."
+      ]
+    },
+    "bash_pipefail_sigpipe_141_false_errors": {
+      "count": 3,
+      "locations": [
+        "repo:platodoom-chat-f6429090:L22 (curl Bing piped command returned 10,890 chars stdout + exit code 141)",
+        "repo:platodoom-chat-f6429090:L31 (curl Google News RSS | tr | ... returned 2,437 chars stdout + exit code 141)",
+        "repo:platodoom-chat-d0627c11:L780 (curl piped command returned HTTP 302 body + exit code 141)"
+      ],
+      "cause": "PI_SHELL_PREFIX='set -o pipefail;' (introduced in be38077)"
+    },
+    "eval_webkit_browser_friction": {
+      "session": "repo:platodoom-chat-d0627c11",
+      "eval_calls_total": 23,
+      "eval_isError_true": 7,
+      "observed_errors": [
+        "L1044: ToolError: page.on('console') is not supported on the WebKit browser backend: its page emits no events.",
+        "L1047: TypeError: tab.console() returns { entries, nextSeq, dropped }, not an array, so it has no .slice()",
+        "omp.2026-12-29.58367.log:L27-28: Mid-turn WebKit engine auto-download abkit-0.2.11-darwin-arm64.tar.gz took 16.5s (14:03:56.242 -> 14:04:12.716)",
+        "omp.2026-12-29.58367.log:L41,L43: WebKit host stderr: libsoup-WARNING **: Failed to execute query: attempt to write a readonly database"
+      ]
+    },
+    "mcp_startup_timeouts_and_turn1_races": {
+      "server": "motion-canvas",
+      "observed_in_logs": [
+        "omp.2026-12-29.48762.log:L9-12: timed out after 30000ms; reconnected at +31.1s (30 tools)",
+        "omp.2026-12-29.48796.log:L9-12: timed out after 30000ms; reconnected at +53.4s (30 tools)",
+        "omp.2026-12-29.53524.log:L9-13: timed out twice (30000ms x 2); reconnected at +63.7s (30 tools)",
+        "omp.2026-12-29.58367.log:L9-13: timed out twice (30000ms x 2); reconnected at +80.6s (30 tools)",
+        "omp.2026-12-29.63021.log:L1-9: connected at +23.8s",
+        "omp.2026-12-29.63253.log:L1-9: connected at +7.7s",
+        "omp.2026-12-29.65304.log:L1-9: connected at +2.74s (> 2500ms OmpRpcSession startupTimeoutMs)"
+      ],
+      "compounding_cause": "Per-session blank PI_CODING_AGENT_DIR resets agent.db MCPToolCache to 0 rows on every new session, eliminating DeferredMCPTool fallback stubs during Turn 1."
+    },
+    "speculative_async_compaction_and_shake_loss": {
+      "session": "repo:platodoom-chat-d0627c11 (contextWindow=73728, thresholdPercent=82 -> ~60,457 tok)",
+      "compaction_entries_count": 9,
+      "shaken_tool_results_count": 39,
+      "speculative_handoff_wall_durations": [
+        "omp.2026-12-29.48796.log:L16-18: armed 12:05:23 -> applied 12:07:21 (118s), 129->64 msgs",
+        "omp.2026-12-29.48796.log:L21: Speculative compaction failed (method=handoff, error='Interrupted by user')",
+        "omp.2026-12-29.53524.log:L14-15: armed 12:20:44 (tokensBefore=0 on cancel-a leaf) -> applied 12:23:53 (189s)",
+        "omp.2026-12-29.58367.log:L32-34: armed 14:14:38 -> applied 14:18:40 (242s), 161->78 msgs",
+        "omp.2026-12-29.58367.log:L35-37: armed 14:25:01 -> applied 14:30:37 (336s), 164->71 msgs",
+        "omp.2026-12-29.61906.log:L11: Automatic compaction method failed (method=handoff, error='Handoff generation failed: model output ended incomplete (stopReason: length)') -> fell back to shake"
+      ]
+    },
+    "non_interactive_approval_denials": {
+      "count": 10,
+      "sample_sessions": ["home:platodoom-chat-c3476385", "home:platodoom-chat-0dd032cd", "home:platodoom-chat-bb6aedaa", "home:platodoom-chat-8b212ba2", "home:platodoom-chat-50f91514"],
+      "message": "Tool \"bash\"/\"eval\" requires approval but no interactive UI available."
+    }
+  }
+}
