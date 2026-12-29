@@ -1240,16 +1240,17 @@ class TestFS046Part3ColabVoiceSwapAndHardLock(unittest.TestCase):
                 self.assertEqual((w_info["width"], w_info["height"]), (235, 2))
                 self.assertEqual(w_info["locked_tokens"], 80)
                 with Image.open(mask_png) as mim:
+                    self.assertEqual(mim.mode, "RGB")
                     self.assertEqual(mim.size, (235, 2))
-                    # [0, 65) overlap MUST be 255 (free for MiniMaxH3LatentTailGuide)
-                    self.assertEqual(mim.getpixel((0, 0)), 255)
-                    self.assertEqual(mim.getpixel((64, 1)), 255)
-                    # Silent beat [65, 85) MUST be 255 (free for footsteps/ambience)
-                    self.assertEqual(mim.getpixel((70, 0)), 255)
-                    # Speech span [85, 125) MUST be 0 (HARD LOCK speech!)
-                    self.assertEqual(mim.getpixel((85, 0)), 0)
-                    self.assertEqual(mim.getpixel((124, 1)), 0)
-                    self.assertEqual(mim.getpixel((125, 0)), 255)
+                    # [0, 65) overlap MUST be (255, 255, 255) (free for MiniMaxH3LatentTailGuide)
+                    self.assertEqual(mim.getpixel((0, 0)), (255, 255, 255))
+                    self.assertEqual(mim.getpixel((64, 1)), (255, 255, 255))
+                    # Silent beat [65, 85) MUST be (255, 255, 255) (free for footsteps/ambience)
+                    self.assertEqual(mim.getpixel((70, 0)), (255, 255, 255))
+                    # Speech span [85, 125) MUST be (0, 0, 0) (HARD LOCK speech!)
+                    self.assertEqual(mim.getpixel((85, 0)), (0, 0, 0))
+                    self.assertEqual(mim.getpixel((124, 1)), (0, 0, 0))
+                    self.assertEqual(mim.getpixel((125, 0)), (255, 255, 255))
 
                 # Missing hard mask fails fast on Precision Override graph build
                 relay_fn = ns[{
