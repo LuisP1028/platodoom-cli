@@ -197,6 +197,7 @@ def _extract_c5_full_fs046_ns(nb_name: str, *, extra_globals: Optional[Dict[str,
         "resolve_ref_image_max_edge_px",
         "resolve_clip_voice_mode_nb",
         "resolve_room_acoustics_nb",
+        "_evaluate_voice_ref_hygiene_nb",
         "resolve_clip_voice_swap_spec",
         "compute_voice_swap_spec_hash",
         "verify_and_stage_voice_swap_assets",
@@ -205,10 +206,14 @@ def _extract_c5_full_fs046_ns(nb_name: str, *, extra_globals: Optional[Dict[str,
         "compute_hard_audio_mask_tokens",
         "write_hard_audio_denoise_mask_png",
         "offload_minimax_vram_for_voice_swap",
+        "ensure_seed_vc_v2_weights_downloaded",
+        "run_seed_vc_v2_conversion",
+        "align_converted_vocal_to_source_stem",
         "build_room_acoustics_reverb_inputs",
         "build_voice_swap_stage1_separation_graph",
         "_probe_audio_metrics_ffmpeg",
         "assert_vocal_stem_audible",
+        "build_voice_swap_stage3_to_4_graph",
         "build_voice_swap_stage2_to_4_graph",
         "build_precision_override_acoustic_mix_graph",
         "prepare_precision_override_ambient_bed",
@@ -258,6 +263,20 @@ def _extract_c5_full_fs046_ns(nb_name: str, *, extra_globals: Optional[Dict[str,
         "VOICE_SWAP_MAX_TRUE_PEAK_DBFS",
         "VOICE_SWAP_MAX_AV_DELTA_SEC",
         "DEFAULT_ROFORMER_MODEL",
+        "SEED_VC_V2_REPO",
+        "SEED_VC_V2_DIR",
+        "SEED_VC_V2_DEFAULT_STEPS",
+        "SEED_VC_V2_DEFAULT_LENGTH_ADJUST",
+        "SEED_VC_V2_DEFAULT_INTELLIGIBILITY_CFG",
+        "SEED_VC_V2_DEFAULT_SIMILARITY_CFG",
+        "SEED_VC_V2_DEFAULT_CONVERT_STYLE",
+        "SEED_VC_V2_DEFAULT_TOP_P",
+        "SEED_VC_V2_DEFAULT_TEMPERATURE",
+        "SEED_VC_V2_DEFAULT_REPETITION_PENALTY",
+        "SEED_VC_V2_MIN_DURATION_RATIO",
+        "SEED_VC_V2_MAX_DURATION_RATIO",
+        "RECOMMENDED_VOICE_SWAP_MIN_DURATION_SEC",
+        "SEED_VC_V2_REQUIRED_WEIGHTS",
         "VALID_CLIP_VOICE_MODES",
         "VALID_ROOM_ACOUSTICS_PRESETS",
         "ROOM_ACOUSTICS_PRESET_SPECS",
@@ -447,32 +466,54 @@ class TestFS046Part3ColabVoiceSwapAndHardLock(unittest.TestCase):
         def _make_fake_comfy_tree(root: Path, version_str: str, *, omit_pack: Optional[str] = None) -> Path:
             if root.exists():
                 shutil.rmtree(root)
-            (root / "comfy_extras").mkdir(parents=True)
-            (root / "custom_nodes" / "ComfyUI-Minimax-H3-Continuation").mkdir(parents=True)
-            (root / "custom_nodes" / "TTS-Audio-Suite" / "nodes" / "audio").mkdir(parents=True)
-            (root / "custom_nodes" / "ComfyUI_Seed-VC").mkdir(parents=True)
-            (root / "custom_nodes" / "was-node-suite-comfyui").mkdir(parents=True)
-            (root / "comfyui_version.py").write_text(f'__version__ = "{version_str}"\n', encoding="utf-8")
+            comfy_root = root / "ComfyUI"
+            seed_root = root / "seed-vc"
+            (comfy_root / "comfy_extras").mkdir(parents=True)
+            (comfy_root / "custom_nodes" / "ComfyUI-Minimax-H3-Continuation").mkdir(parents=True)
+            (comfy_root / "custom_nodes" / "TTS-Audio-Suite" / "nodes" / "audio").mkdir(parents=True)
+            (comfy_root / "custom_nodes" / "was-node-suite-comfyui").mkdir(parents=True)
+            (comfy_root / "comfyui_version.py").write_text(f'__version__ = "{version_str}"\n', encoding="utf-8")
             files = {
-                "nodes_minimax_h3": root / "comfy_extras" / "nodes_minimax_h3.py",
-                "nodes_audio": root / "comfy_extras" / "nodes_audio.py",
-                "continuation": root / "custom_nodes" / "ComfyUI-Minimax-H3-Continuation" / "continuation_nodes.py",
-                "tts_audio_suite": root / "custom_nodes" / "TTS-Audio-Suite" / "nodes" / "audio" / "vocal_removal_node.py",
-                "seed_vc": root / "custom_nodes" / "ComfyUI_Seed-VC" / "__init__.py",
-                "was_suite": root / "custom_nodes" / "was-node-suite-comfyui" / "__init__.py",
+                "nodes_minimax_h3": comfy_root / "comfy_extras" / "nodes_minimax_h3.py",
+                "nodes_audio": comfy_root / "comfy_extras" / "nodes_audio.py",
+                "continuation": comfy_root / "custom_nodes" / "ComfyUI-Minimax-H3-Continuation" / "continuation_nodes.py",
+                "tts_audio_suite": comfy_root / "custom_nodes" / "TTS-Audio-Suite" / "nodes" / "audio" / "vocal_removal_node.py",
+                "was_suite": comfy_root / "custom_nodes" / "was-node-suite-comfyui" / "__init__.py",
             }
             for k, p in files.items():
                 if k != omit_pack:
                     p.write_text("# stub\n", encoding="utf-8")
-            return root
+            if omit_pack != "seed_vc":
+                (seed_root / "configs" / "v2").mkdir(parents=True)
+                (seed_root / "modules" / "v2").mkdir(parents=True)
+                (seed_root / "modules" / "bigvgan").mkdir(parents=True)
+                (seed_root / "modules" / "astral_quantization").mkdir(parents=True)
+                (seed_root / "configs" / "v2" / "vc_wrapper.yaml").write_text(
+                    "sr: 22050\ncfm_length_regulator:\n  f0_condition: false\nar_length_regulator:\n  f0_condition: false\n",
+                    encoding="utf-8",
+                )
+                (seed_root / "modules" / "v2" / "vc_wrapper.py").write_text(
+                    'DEFAULT_CFM = "v2/cfm_small.pth"\nDEFAULT_AR = "v2/ar_base.pth"\n'
+                    'ASTRAL = "Plachta/ASTRAL-quantization"\nCAMP = "funasr/campplus"\n',
+                    encoding="utf-8",
+                )
+                (seed_root / "modules" / "bigvgan" / "bigvgan.py").write_text("# stub\n", encoding="utf-8")
+                (seed_root / "modules" / "astral_quantization" / "default_model.py").write_text("# stub\n", encoding="utf-8")
+            return comfy_root
 
         for nb_name in NOTEBOOK_PATHS:
             with self.subTest(notebook=nb_name):
                 c2_ns = _extract_defs_from_cell(
                     nb_name,
                     2,
-                    func_names={"parse_comfyui_semver", "_detect_installed_comfyui_version", "verify_comfyui_and_node_packs_preflight"},
-                    assign_names={"MIN_COMFYUI_VERSION"},
+                    func_names={
+                        "parse_comfyui_semver",
+                        "_detect_installed_comfyui_version",
+                        "_check_seed_vc_v2_yaml_speech_mode",
+                        "verify_seed_vc_v2_repo_on_disk",
+                        "verify_comfyui_and_node_packs_preflight",
+                    },
+                    assign_names={"MIN_COMFYUI_VERSION", "SEED_VC_V2_REPO", "SEED_VC_V2_DIR"},
                 )
                 parse_ver = c2_ns["parse_comfyui_semver"]
                 verify_disk = c2_ns["verify_comfyui_and_node_packs_preflight"]
@@ -489,20 +530,27 @@ class TestFS046Part3ColabVoiceSwapAndHardLock(unittest.TestCase):
                         verify_disk(str(tree_bad))
                     self.assertIn("COMFYUI_VERSION_TOO_OLD", str(ctx.exception))
 
-                # Pass on 0.49.1 and 0.50.2 in << 5s
+                # Pass on 0.49.1 and 0.50.2 in << 5s (5 ComfyUI packs + authentic Plachtaa/seed-vc v2.0)
                 for good_v in ("0.49.1", "0.50.2"):
                     tree_ok = _make_fake_comfy_tree(self.tmp_root / f"c2_{nb_name}_{good_v}", good_v)
                     res = verify_disk(str(tree_ok))
                     self.assertEqual(res["comfyui_version"], good_v)
                     self.assertLessEqual(res["elapsed_sec"], 5.0)
                     self.assertEqual(len(res["verified_packs"]), 6)
+                    self.assertIn("seed-vc-v2", res["verified_packs"])
+                    self.assertFalse(res["seed_vc_v2"]["config_f0_condition"])
 
-                # Fail fast on any missing pack
-                for miss_key in ("nodes_minimax_h3", "tts_audio_suite", "seed_vc", "was_suite"):
+                # Fail fast on any missing pack (ComfyUI packs or authentic Seed-VC v2.0 repo)
+                for miss_key, exp_code in (
+                    ("nodes_minimax_h3", "COMFYUI_MISSING_NODE_PACK"),
+                    ("tts_audio_suite", "COMFYUI_MISSING_NODE_PACK"),
+                    ("was_suite", "COMFYUI_MISSING_NODE_PACK"),
+                    ("seed_vc", "SEED_VC_V2_MISSING_REPO"),
+                ):
                     tree_miss = _make_fake_comfy_tree(self.tmp_root / f"c2_{nb_name}_miss_{miss_key}", "0.49.1", omit_pack=miss_key)
                     with self.assertRaises(RuntimeError) as ctx_m:
                         verify_disk(str(tree_miss))
-                    self.assertIn("COMFYUI_MISSING_NODE_PACK", str(ctx_m.exception))
+                    self.assertIn(exp_code, str(ctx_m.exception))
 
                 # AST ordering proof: Cell 2 runs preflight before Cell 3 downloads weights, and Cell 3 re-asserts before HF download
                 nb = _load_nb(nb_name)
@@ -512,20 +560,22 @@ class TestFS046Part3ColabVoiceSwapAndHardLock(unittest.TestCase):
                 self.assertIn("verify_comfyui_and_node_packs_preflight(COMFY_DIR)", c3_src)
                 self.assertLess(c3_src.index("verify_comfyui_and_node_packs_preflight"), c3_src.index("hf_hub_download"))
 
-                # Cell 4 live HTTP preflight test via real loopback server
+                # Cell 4 live HTTP preflight test via real loopback server (7 ComfyUI Voice-Swap nodes; no v1.0 wrapper)
                 c4_ns = _extract_defs_from_cell(
                     nb_name,
                     4,
-                    func_names={"parse_comfyui_semver", "verify_comfyui_server_preflight"},
+                    func_names={"parse_comfyui_semver", "verify_seed_vc_v2_runtime_preflight", "verify_comfyui_server_preflight"},
                     assign_names={
                         "MIN_COMFYUI_VERSION",
+                        "SEED_VC_V2_DIR",
+                        "SEED_VC_V2_REQUIRED_MODULES",
                         "REQUIRED_EPISODE_NODES",
                         "REQUIRED_VOICE_SWAP_NODES",
                         "REQUIRED_HARD_AUDIO_LOCK_NODES",
                     },
                 )
                 self.assertEqual(len(c4_ns["REQUIRED_EPISODE_NODES"]), 29)
-                self.assertEqual(len(c4_ns["REQUIRED_VOICE_SWAP_NODES"]), 8)
+                self.assertEqual(len(c4_ns["REQUIRED_VOICE_SWAP_NODES"]), 7)
                 self.assertEqual(len(c4_ns["REQUIRED_HARD_AUDIO_LOCK_NODES"]), 3)
 
                 all_nodes = set(c4_ns["REQUIRED_EPISODE_NODES"]) | set(c4_ns["REQUIRED_VOICE_SWAP_NODES"]) | set(c4_ns["REQUIRED_HARD_AUDIO_LOCK_NODES"])
@@ -570,7 +620,7 @@ class TestFS046Part3ColabVoiceSwapAndHardLock(unittest.TestCase):
                     ok_res = c4_ns["verify_comfyui_server_preflight"](url)
                     self.assertTrue(ok_res["ok"])
                     self.assertEqual(ok_res["verified_core"], 29)
-                    self.assertEqual(ok_res["verified_voice_swap"], 8)
+                    self.assertEqual(ok_res["verified_voice_swap"], 7)
                     self.assertEqual(ok_res["verified_hard_lock"], 3)
                     self.assertLessEqual(ok_res["elapsed_sec"], 5.0)
 
@@ -582,11 +632,11 @@ class TestFS046Part3ColabVoiceSwapAndHardLock(unittest.TestCase):
                     state["version"] = "0.49.1"
 
                     # Missing voice-swap node (HTTP 200 {} unregistered) aborts with exact class name
-                    state["empty_200"] = {"SeedVCRun", "WASAudioReverb"}
+                    state["empty_200"] = {"VocalRemovalNode", "WASAudioReverb"}
                     with self.assertRaises(RuntimeError) as ctx_n:
                         c4_ns["verify_comfyui_server_preflight"](url)
                     self.assertIn("COMFYUI_MISSING_REQUIRED_NODES", str(ctx_n.exception))
-                    self.assertIn("SeedVCRun", str(ctx_n.exception))
+                    self.assertIn("VocalRemovalNode", str(ctx_n.exception))
                     self.assertIn("WASAudioReverb", str(ctx_n.exception))
                     state["empty_200"] = set()
 
@@ -946,43 +996,41 @@ class TestFS046Part3ColabVoiceSwapAndHardLock(unittest.TestCase):
                     ns["assert_vocal_stem_audible"](vocal_silent)
                 _assert_err_code(ctx_empty.exception, "VOICE_SWAP_EMPTY_VOCAL_STEM")
 
-                # Sub-graph B: Seed-VC v2 (auto_f0_adjust + explicit pitch shift EC-16) AND RVC v2 + 4 Room Acoustics presets
-                g_auto, m_auto = ns["build_voice_swap_stage2_to_4_graph"](
-                    isolated_vocal_name="v.flac",
+                # Sub-graph B (Zero-shot Seed-VC v2.0 official -> Stage 3-4 ComfyUI Reverb + Merge) AND RVC v2 (Stage 2-4)
+                g_s34_hall, m_s34_hall = ns["build_voice_swap_stage3_to_4_graph"](
+                    converted_vocal_name="conv_v.flac",
                     residual_foley_name="r.flac",
-                    master_ref_audio_name="ref.wav",
-                    output_prefix="s24_auto",
+                    output_prefix="s34_hall",
                     room_acoustics_resolved={"resolved_preset": "hallway"},
-                    pitch_shift_semitones=None,
                 )
-                self.assertEqual(m_auto["engine"], "seed_vc_v2")
-                self.assertEqual(g_auto["5"]["class_type"], "SeedVCRun")
-                self.assertEqual(g_auto["5"]["inputs"]["source_audio"], ["1", 0])
-                self.assertEqual(g_auto["5"]["inputs"]["ref_audio"], ["3", 0])
-                self.assertEqual(g_auto["5"]["inputs"]["steps"], 25)
-                self.assertEqual(g_auto["5"]["inputs"]["speed"], 1.0)
-                self.assertTrue(g_auto["5"]["inputs"]["auto_f0_adjust"])
-                self.assertEqual(g_auto["5"]["inputs"]["pitch_shift"], 0)
-                self.assertEqual(g_auto["6"]["class_type"], "WASAudioReverb")
-                self.assertEqual(g_auto["6"]["inputs"]["room"], "hall")
-                self.assertEqual(g_auto["6"]["inputs"]["tail"], 0.0)
-                self.assertEqual(g_auto["7"]["class_type"], "AudioMerge")
-                self.assertEqual(g_auto["7"]["inputs"]["merge_method"], "add")
-                self.assertEqual(g_auto["8"]["class_type"], "AudioAdjustVolume")
-                self.assertEqual(g_auto["8"]["inputs"]["volume"], -1)
+                self.assertEqual(m_s34_hall["engine"], "seed_vc_v2_official")
+                self.assertEqual(g_s34_hall["6"]["class_type"], "WASAudioReverb")
+                self.assertEqual(g_s34_hall["6"]["inputs"]["audio"], ["1", 0])
+                self.assertEqual(g_s34_hall["6"]["inputs"]["room"], "hall")
+                self.assertEqual(g_s34_hall["6"]["inputs"]["tail"], 0.0)
+                self.assertEqual(g_s34_hall["7"]["class_type"], "AudioMerge")
+                self.assertEqual(g_s34_hall["7"]["inputs"]["merge_method"], "add")
+                self.assertEqual(g_s34_hall["8"]["class_type"], "AudioAdjustVolume")
+                self.assertEqual(g_s34_hall["8"]["inputs"]["volume"], -1)
 
-                g_pitch, _ = ns["build_voice_swap_stage2_to_4_graph"](
-                    isolated_vocal_name="v.flac",
+                g_s34_out, _ = ns["build_voice_swap_stage3_to_4_graph"](
+                    converted_vocal_name="conv_v.flac",
                     residual_foley_name="r.flac",
-                    master_ref_audio_name="ref.wav",
-                    output_prefix="s24_pitch",
+                    output_prefix="s34_out",
                     room_acoustics_resolved={"resolved_preset": "outdoor"},
-                    pitch_shift_semitones=3.0,
                 )
-                self.assertFalse(g_pitch["5"]["inputs"]["auto_f0_adjust"])
-                self.assertEqual(g_pitch["5"]["inputs"]["pitch_shift"], 3)
-                self.assertEqual(g_pitch["6"]["inputs"]["room"], "room")
-                self.assertAlmostEqual(g_pitch["6"]["inputs"]["mix"], 0.05)
+                self.assertEqual(g_s34_out["6"]["inputs"]["room"], "room")
+                self.assertAlmostEqual(g_s34_out["6"]["inputs"]["mix"], 0.05)
+
+                # build_voice_swap_stage2_to_4_graph is strictly RVC v2 only (fails fast if rvc_model_filename is None)
+                with self.assertRaises(expected_err) as ctx_no_rvc:
+                    ns["build_voice_swap_stage2_to_4_graph"](
+                        isolated_vocal_name="v.flac",
+                        residual_foley_name="r.flac",
+                        output_prefix="s24_no_rvc",
+                        rvc_model_filename=None,
+                    )
+                _assert_err_code(ctx_no_rvc.exception, "MISSING_RVC_MODEL_FILENAME")
 
                 g_rvc, m_rvc = ns["build_voice_swap_stage2_to_4_graph"](
                     isolated_vocal_name="v.flac",
@@ -1011,7 +1059,7 @@ class TestFS046Part3ColabVoiceSwapAndHardLock(unittest.TestCase):
                     ns["verify_output_audio_quality_and_parity"](drifted_flac, video_duration_sec=2.0)
                 _assert_err_code(ctx_drift.exception, "AUDIO_VIDEO_PARITY_BREACH")
 
-                # End-to-end live loopback HTTP + real FFmpeg execution of execute_post_render_voice_swap_clip
+                # End-to-end live loopback HTTP + authentic Seed-VC v2.0 runner + real FFmpeg execution
                 comfy_dir = self.tmp_root / f"comfy_v4_{nb_name}"
                 (comfy_dir / "input").mkdir(parents=True, exist_ok=True)
                 (comfy_dir / "output").mkdir(parents=True, exist_ok=True)
@@ -1052,7 +1100,7 @@ class TestFS046Part3ColabVoiceSwapAndHardLock(unittest.TestCase):
                                     },
                                 }
                             else:
-                                events.append("STAGE2_4_CONVERT_GLUE_MERGE")
+                                events.append("STAGE3_4_REVERB_MERGE")
                                 mf = comfy_dir / "output" / f"{pid}_mix.flac"
                                 shutil.copy2(mixed_hot, mf)  # Deliberately hot 0.98 amp -> limiter MUST clamp <= -1.0 dBFS!
                                 history_map[pid] = {
@@ -1078,6 +1126,31 @@ class TestFS046Part3ColabVoiceSwapAndHardLock(unittest.TestCase):
                         self.send_response(404)
                         self.end_headers()
 
+                def _mock_seed_vc_v2_runner(**kw):
+                    self.assertFalse(kw["f0_condition"])
+                    self.assertTrue(kw["convert_style"])
+                    self.assertEqual(kw["pitch_shift_semitones"], 3.0)
+                    events.append("STAGE2_SEED_VC_V2_OFFICIAL")
+                    out_p = Path(kw["output_wav_path"])
+                    _write_pcm_wav(out_p, sample_rate=22050, channels=1, num_samples=44100, amplitude=0.25, freq_hz=330.0)
+                    return {
+                        "output_wav_path": str(out_p),
+                        "engine": "seed_vc_v2_official",
+                        "backend_repo": "https://github.com/Plachtaa/seed-vc.git",
+                        "checkpoints": ["v2/cfm_small.pth", "v2/ar_base.pth"],
+                        "supporting_checkpoints": ["bsq32/bsq32_light.pth", "bsq2048/bsq2048_light.pth", "campplus_cn_common.bin"],
+                        "f0_condition": False,
+                        "convert_style": True,
+                        "diffusion_steps": 30,
+                        "length_adjust": 1.0,
+                        "intelligibility_cfg_rate": 0.7,
+                        "similarity_cfg_rate": 0.7,
+                        "pitch_shift_semitones": 3.0,
+                        "sample_rate": 22050,
+                        "stage2_elapsed_sec": 1.25,
+                        "peak_vram_gb": 2.95,
+                    }
+
                 srv = ThreadingHTTPServer(("127.0.0.1", 0), _ComfyAudioStub)
                 th = threading.Thread(target=srv.serve_forever, daemon=True)
                 th.start()
@@ -1093,16 +1166,22 @@ class TestFS046Part3ColabVoiceSwapAndHardLock(unittest.TestCase):
                         target_sample_rate=48000,
                         expected_samples=96000,
                         ensure_seed_vc_weights_fn=lambda d: (
-                            seed_vc_checks.append(str(d)) or {"downloaded": [], "cached": ["ok"], "total": 1}
+                            seed_vc_checks.append(str(d)) or {"downloaded": [], "cached": ["ok"], "total": 17, "paths": {}}
                         ),
+                        seed_vc_v2_runner_fn=_mock_seed_vc_v2_runner,
                         output_prefix=f"vs_e2e_{nb_name}",
                         comfy_url=url,
                         comfy_dir=str(comfy_dir),
                         work_dir=self.tmp_root / f"v4_work_{nb_name}",
                     )
-                    # Strict sequential order: offload VRAM -> Stage 1 -> Stage 2-4
-                    self.assertEqual(events, ["POST /free", "STAGE1_ROFORMER", "STAGE2_4_CONVERT_GLUE_MERGE"])
-                    self.assertEqual(vs_res["engine"], "seed_vc_v2")
+                    # Strict sequential order: offload VRAM -> Stage 1 -> Stage 2 Seed-VC v2.0 -> Stage 3-4 Reverb & Merge
+                    self.assertEqual(events, ["POST /free", "STAGE1_ROFORMER", "STAGE2_SEED_VC_V2_OFFICIAL", "STAGE3_4_REVERB_MERGE"])
+                    self.assertEqual(vs_res["engine"], "seed_vc_v2_official")
+                    self.assertEqual(vs_res["voice_swap_engine"], "seed_vc_v2_official")
+                    self.assertEqual(vs_res["voice_swap_checkpoints"], ["v2/cfm_small.pth", "v2/ar_base.pth"])
+                    self.assertFalse(vs_res["f0_condition"])
+                    self.assertTrue(vs_res["convert_style"])
+                    self.assertEqual(vs_res["perceptual_verification_status"], "pending_live_operator_audit")
                     self.assertLessEqual(vs_res["true_peak_dbfs"], -1.0)
                     self.assertLessEqual(vs_res["av_delta_sec"], 0.10)
                     self.assertTrue(out_flac.is_file())
