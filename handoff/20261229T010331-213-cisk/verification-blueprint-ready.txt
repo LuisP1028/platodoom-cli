@@ -1,0 +1,2 @@
+AUTO_BRIDGED_STAGE3 runId=20261229T010331-213-cisk
+wayfinder/20261229T010331-213-cisk/verification-blueprint.md
