@@ -272,6 +272,8 @@ MINIMAX_H3_ALL_CLIP_TIERS: Tuple[Dict[str, Any], ...] = (
 MINIMAX_H3_DIALOGUE_SAFETY_MARGIN_SEC: float = 0.15
 
 TRANSCRIPT_SANITY_MIN_DURATION_SEC: float = 6.0
+RECOMMENDED_VOICE_SWAP_MIN_DURATION_SEC: float = 6.0
+SYNTHETIC_VOICE_ORIGINS: Tuple[str, ...] = ("designed_voxcpm2", "designed_qwen3")
 TRANSCRIPT_LATIN_MIN_WPS: float = 0.75
 TRANSCRIPT_LATIN_MAX_WPS: float = 5.5
 TRANSCRIPT_CJK_MIN_CPS: float = 1.2
@@ -634,6 +636,103 @@ def resolve_voice_master_ref_gcs_path(voice_id_or_path: str) -> Dict[str, Any]:
     )
 
 
+def evaluate_voice_reference_hygiene(
+    voice_meta: Optional[Mapping[str, Any]],
+    *,
+    voice_id: Optional[str] = None,
+    rvc_model_gcs_path: Optional[str] = None,
+    clip_index: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Deterministic, strictly non-blocking Voice Studio reference hygiene evaluator
+    (FS-047 Part 1 — ERR-04, FM-03). Never raises; surfaces structured advisories when:
+      - `duration_sec < 6.0` (`VOICE_REF_SHORT_DURATION`),
+      - `cleanup_applied is False` (`VOICE_REF_NOT_CLEANED`), or
+      - `origin in ("designed_voxcpm2", "designed_qwen3")` (`VOICE_REF_SYNTHETIC_ORIGIN`).
+    Downgrades severity from `"warning"` to `"info"` when an RVC model is bound.
+    """
+    if not isinstance(voice_meta, Mapping):
+        return []
+
+    vid = str(voice_id or voice_meta.get("voice_id") or "").strip() or None
+    eff_rvc = str(rvc_model_gcs_path or voice_meta.get("rvc_model_gcs_path") or "").strip() or None
+    eff_severity = "info" if eff_rvc else "warning"
+
+    raw_dur = voice_meta.get("duration_sec")
+    dur_val: Optional[float] = None
+    if (
+        not isinstance(raw_dur, bool)
+        and isinstance(raw_dur, (int, float))
+        and math.isfinite(float(raw_dur))
+        and float(raw_dur) > 0.0
+    ):
+        dur_val = float(raw_dur)
+
+    has_cleanup_key = "cleanup_applied" in voice_meta
+    cleanup_val = voice_meta.get("cleanup_applied") if has_cleanup_key else None
+    origin_val = str(voice_meta.get("origin") or "").strip()
+
+    base_details: Dict[str, Any] = {
+        "duration_sec": round(dur_val, 3) if dur_val is not None else None,
+        "recommended_min_duration_sec": RECOMMENDED_VOICE_SWAP_MIN_DURATION_SEC,
+        "cleanup_applied": cleanup_val if has_cleanup_key else None,
+        "origin": origin_val or None,
+        "has_rvc_model": bool(eff_rvc),
+    }
+
+    advisories: List[Dict[str, Any]] = []
+    label = vid or "voice"
+
+    if dur_val is not None and dur_val < RECOMMENDED_VOICE_SWAP_MIN_DURATION_SEC:
+        advisories.append(
+            {
+                "code": "VOICE_REF_SHORT_DURATION",
+                "severity": eff_severity,
+                "voice_id": vid,
+                "clip_index": clip_index,
+                "message": (
+                    f"Voice reference '{label}' is {dur_val:.2f}s (< {RECOMMENDED_VOICE_SWAP_MIN_DURATION_SEC:.1f}s "
+                    "recommended for zero-shot Voice Swap; aim for 6–10s of clean speech for stable speaker likeness)."
+                ),
+                "details": dict(base_details),
+            }
+        )
+
+    if has_cleanup_key and cleanup_val is False:
+        advisories.append(
+            {
+                "code": "VOICE_REF_NOT_CLEANED",
+                "severity": eff_severity,
+                "voice_id": vid,
+                "clip_index": clip_index,
+                "message": (
+                    f"Voice reference '{label}' has cleanup_applied=false. Run Voice Studio Audio Hygiene "
+                    "(dereverb + denoise + normalize) on master_ref.wav before zero-shot Voice Swap to prevent "
+                    "background room tone from smearing likeness."
+                ),
+                "details": dict(base_details),
+            }
+        )
+
+    if origin_val in SYNTHETIC_VOICE_ORIGINS:
+        advisories.append(
+            {
+                "code": "VOICE_REF_SYNTHETIC_ORIGIN",
+                "severity": eff_severity,
+                "voice_id": vid,
+                "clip_index": clip_index,
+                "message": (
+                    f"Voice reference '{label}' originated from synthetic TTS ('{origin_val}'). "
+                    "Synthetic takes can reduce zero-shot Voice Swap likeness; consider cleaning a 6–10s sample "
+                    "or using Precision Override to lock the exact pre-recorded Voice Studio take."
+                ),
+                "details": dict(base_details),
+            }
+        )
+
+    return advisories
+
+
 def verify_voice_studio_reference_on_gcs(
     gcs_store: FilmsGCSStore,
     voice_id_or_path: str,
@@ -769,6 +868,12 @@ def verify_voice_studio_reference_on_gcs(
 
     bucket_name = getattr(gcs_store, "bucket", None)
     fallback_uri = f"gs://{bucket_name}/{master_path}" if bucket_name else master_path
+    advisories = evaluate_voice_reference_hygiene(
+        voice_meta,
+        voice_id=vid,
+        rvc_model_gcs_path=eff_rvc_path,
+        clip_index=clip_index,
+    )
     return {
         "ok": True,
         "voice_id": vid,
@@ -779,6 +884,7 @@ def verify_voice_studio_reference_on_gcs(
         "size_bytes": size_bytes,
         "voice_meta": voice_meta,
         "rvc_model_gcs_path": eff_rvc_path,
+        "voice_ref_advisories": advisories,
     }
 
 
@@ -5825,6 +5931,11 @@ class VoiceStudioGCSStore:
             "raw_upload_object_path": raw_dst,
             "voice_meta": validated_meta,
             "cleared_previous_owner_voice_ids": cleared_owners,
+            "voice_ref_advisories": evaluate_voice_reference_hygiene(
+                validated_meta,
+                voice_id=vid,
+                rvc_model_gcs_path=validated_meta.get("rvc_model_gcs_path"),
+            ),
         }
 
     def list_voices(self) -> Dict[str, Any]:
