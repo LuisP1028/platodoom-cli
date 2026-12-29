@@ -1177,8 +1177,10 @@ class TestFS038Part1CompilerAndStudio(unittest.TestCase):
                 _extract_fn("recompactClipReferencesAndPrompt"),
                 """
 const vs = getActiveEpisodeVisualStyleJS();
-const rawKeepRef = { id: 's1', name: 'IMG_2608.jpg', kind: 'set', provenance: 'raw_photo', already_stylized: false, provenance_override: 'stylized', retention_mode: 'auto' };
+const rawKeepRef = { id: 'p2', name: 'green_tube.png', kind: 'prop', provenance: 'raw_photo', already_stylized: false, provenance_override: 'stylized', retention_mode: 'auto' };
 const retInfo = resolveEffectiveVisualRetentionJS(rawKeepRef, vs);
+const setStylizedRef = { id: 's1', name: 'IMG_2608.jpg', kind: 'set', provenance: 'raw_photo', already_stylized: false, retention_mode: 'auto' };
+const setRetInfo = resolveEffectiveVisualRetentionJS(setStylizedRef, vs);
 const personStylizedRef = { id: 'p1', name: 'me_suit.jpeg', kind: 'person', provenance: 'raw_photo', already_stylized: false, retention_mode: 'auto' };
 const personRetInfo = resolveEffectiveVisualRetentionJS(personStylizedRef, vs);
 
@@ -1246,6 +1248,8 @@ console.log(JSON.stringify({
   vsSig: vs.signature,
   advisoryCode: retInfo.advisory_code,
   hasAdvisoryMsg: Boolean(retInfo.physics_advisory),
+  setLockedMarker: setRetInfo.locked_marker,
+  setAdvisoryCode: setRetInfo.advisory_code,
   personLockedMarker: personRetInfo.locked_marker,
   personAdvisoryCode: personRetInfo.advisory_code,
   gEarlyOk: gEarly.timecodesValid,
@@ -1270,6 +1274,8 @@ console.log(JSON.stringify({
         self.assertEqual(res["vsSig"], py_vs["signature"])
         self.assertEqual(res["advisoryCode"], "RAW_PHOTO_FULLY_PRESERVED_STYLIZED")
         self.assertTrue(res["hasAdvisoryMsg"])
+        self.assertEqual(res["setLockedMarker"], "fully_preserved")
+        self.assertIsNone(res["setAdvisoryCode"])
         self.assertEqual(res["personLockedMarker"], "fully_preserved")
         self.assertIsNone(res["personAdvisoryCode"])
         self.assertFalse(res["gEarlyOk"])
