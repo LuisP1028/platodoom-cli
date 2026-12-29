@@ -242,7 +242,8 @@ _HALLWAY_SCENE_ACOUSTICS_RE = re.compile(
     flags=re.IGNORECASE,
 )
 _OUTDOOR_SCENE_ACOUSTICS_RE = re.compile(
-    r"\b(?:street|alley|park|beach|forest|outdoor|outdoors|outside|rooftop|courtyard|plaza)\b",
+    r"\b(?:street|alley|park|beach|forest|outdoor|outdoors|outside|rooftop|courtyard|plaza|"
+    r"field|meadow|flowers?|garden|yard|lawn|hill|mountain|valley|desert|trail|open\s+air|sky)\b",
     flags=re.IGNORECASE,
 )
 PROHIBITED_FABRICATED_ANATOMY_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
@@ -263,6 +264,107 @@ PROHIBITED_FABRICATED_ANATOMY_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] 
     ("skin", re.compile(r"\bskin\b", flags=re.IGNORECASE)),
     ("arms", re.compile(r"\barms\b", flags=re.IGNORECASE)),
     ("man", re.compile(r"\bman\b", flags=re.IGNORECASE)),
+)
+PROHIBITED_FABRICATED_SET_ARCHITECTURE_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("fluorescent panels", re.compile(r"\bfluorescent\s+panels?\b", flags=re.IGNORECASE)),
+    ("fluorescent lighting", re.compile(r"\bfluorescent\s+light(?:ing|s)?\b", flags=re.IGNORECASE)),
+    ("fluorescent ceiling", re.compile(r"\bfluorescent\s+ceilings?\b", flags=re.IGNORECASE)),
+    ("fluorescent hum", re.compile(r"\bfluorescent\s+(?:hum|buzz|humming|buzzing)\b", flags=re.IGNORECASE)),
+    ("dropped ceiling", re.compile(r"\bdrop(?:ped)?\s+ceilings?\b", flags=re.IGNORECASE)),
+    ("ceiling tiles", re.compile(r"\bceiling\s+tiles?\b", flags=re.IGNORECASE)),
+    ("office ceiling", re.compile(r"\boffice\s+ceilings?\b", flags=re.IGNORECASE)),
+    ("sterile corridor", re.compile(r"\bsterile\s+corridors?\b", flags=re.IGNORECASE)),
+    ("sterile hallway", re.compile(r"\bsterile\s+hallways?\b", flags=re.IGNORECASE)),
+    ("sterile walls", re.compile(r"\bsterile\s+walls?\b", flags=re.IGNORECASE)),
+    ("sterile room", re.compile(r"\bsterile\s+(?:room|interior)\b", flags=re.IGNORECASE)),
+    ("windowless walls", re.compile(r"\bwindowless\s+walls?\b", flags=re.IGNORECASE)),
+    ("backrooms", re.compile(r"\bbackrooms?\b", flags=re.IGNORECASE)),
+    ("fluorescent", re.compile(r"\bfluorescent\b", flags=re.IGNORECASE)),
+    ("corridor", re.compile(r"\bcorridors?\b", flags=re.IGNORECASE)),
+    ("hallway", re.compile(r"\bhallways?\b", flags=re.IGNORECASE)),
+    ("stairwell", re.compile(r"\bstairwells?\b", flags=re.IGNORECASE)),
+    ("linoleum", re.compile(r"\blinoleum\b", flags=re.IGNORECASE)),
+    ("drywall", re.compile(r"\bdrywall\b", flags=re.IGNORECASE)),
+    ("ceiling", re.compile(r"\bceilings?\b", flags=re.IGNORECASE)),
+)
+_DOUBLE_QUOTED_SPEECH_RE = re.compile(
+    r'(?:"([^"\n]*?\w[^"\n]*?)"|“([^”\n]*?\w[^”\n]*?)”|«([^»\n]*?\w[^»\n]*?)»|「([^」\n]*?\w[^」\n]*?)」|『([^』\n]*?\w[^』\n]*?)』)'
+)
+_SINGLE_QUOTED_SPEECH_RE = re.compile(
+    r"(?<!\w)['‘](?!\s|\d{2}s\b)([^'’\n]*?\w[^'’\n]*?)(?<!\s)['’](?!\w)"
+)
+_DIALOGUE_COLON_DIRECTIVE_RE = re.compile(
+    r"\b(?:say|says|saying|said|yell|yells|yelling|yelled|shout|shouts|shouting|shouted|"
+    r"whisper|whispers|whispering|whispered|ask|asks|asking|asked|reply|replies|replying|replied|"
+    r"exclaim|exclaims|exclaimed|mutter|mutters|muttered|scream|screams|screamed|"
+    r"announce|announces|announced|declare|declares|declared|sing|sings|rap|raps|chant|chants|"
+    r"tell|tells|told|speak|speaks|spoken|dialogue|line|voiceover|vo)\b[^.\n]{0,48}:\s*(?=\S*\w)",
+    flags=re.IGNORECASE,
+)
+_DIALOGUE_COMMA_VERB_RE = re.compile(
+    r"\b(?:says|say|said|yells|yell|yelled|shouts|shout|shouted|whispers|whisper|whispered|"
+    r"asks|ask|asked|replies|reply|replied|exclaims|exclaim|exclaimed|mutters|mutter|muttered|"
+    r"screams|scream|screamed|announces|announce|announced|declares|declare|declared|sings|sing)\b"
+    r"\s*,\s*(?!(?:and|but|then|while|as|before|after)\b)\S*\w",
+    flags=re.IGNORECASE,
+)
+_DIALOGUE_DIRECT_VERB_RE = re.compile(
+    r"\b(?:says|say|said|yells|yell|yelled|shouts|shout|shouted|whispers|whisper|whispered|"
+    r"mutters|mutter|muttered|exclaims|exclaim|exclaimed|replies|reply|replied|asks|ask|asked|"
+    r"screams|scream|screamed|chants|chant)\b\s+(?P<tail>[^.;\n]+)",
+    flags=re.IGNORECASE,
+)
+_NON_SPEECH_VERB_TAIL_STARTERS: frozenset[str] = frozenset(
+    {
+        "to",
+        "at",
+        "in",
+        "into",
+        "with",
+        "toward",
+        "towards",
+        "from",
+        "for",
+        "about",
+        "by",
+        "on",
+        "off",
+        "out",
+        "up",
+        "down",
+        "over",
+        "back",
+        "away",
+        "across",
+        "through",
+        "under",
+        "softly",
+        "quietly",
+        "loudly",
+        "angrily",
+        "calmly",
+        "nervously",
+        "excitedly",
+        "enthusiastically",
+        "silently",
+        "wildly",
+        "frantically",
+        "furiously",
+        "gently",
+        "barely",
+        "nothing",
+        "something",
+        "anything",
+        "everything",
+        "and",
+        "but",
+        "or",
+        "while",
+        "as",
+        "before",
+        "after",
+        "then",
+    }
 )
 VALID_MUSIC_MODES: Tuple[str, ...] = ("external_bed_only", "native_music_allowed")
 VALID_EPISODE_MODES: Tuple[str, ...] = (
@@ -3516,6 +3618,7 @@ def validate_clip_voice_swap(
         VALID_RVC_MODEL_EXTENSIONS,
         VOICE_LIBRARY_PREFIX,
         build_structured_voice_paths,
+        evaluate_voice_reference_hygiene,
         resolve_voice_master_ref_gcs_path,
         validate_voice_media_proxy_path,
     )
@@ -3758,6 +3861,62 @@ def validate_clip_voice_swap(
     else:
         raise FilmsValidationError("INVALID_VOICE_META", f"{clip_prefix}voice_swap.rvc_model_gcs_path must be a string or null.", status_code=400)
 
+    matched_vref_obj: Optional[Mapping[str, Any]] = None
+    for entry in layout.get("entries") or ():
+        if entry.get("kind") != "person":
+            continue
+        r_cand = entry["ref"]
+        if (
+            (eff_subject_slot is not None and entry.get("subject_slot") == eff_subject_slot)
+            or (
+                eff_char_ref
+                and (
+                    str(r_cand.get("object_path") or "").strip() == eff_char_ref
+                    or str(r_cand.get("name") or "").strip() == eff_char_ref
+                    or str(r_cand.get("id") or "").strip() == eff_char_ref
+                )
+            )
+        ):
+            matched_vref_obj = r_cand
+            break
+
+    vmeta_hint: Dict[str, Any] = {}
+    if isinstance(matched_vref_obj, Mapping):
+        if isinstance(matched_vref_obj.get("voice_meta"), Mapping):
+            vmeta_hint.update(matched_vref_obj["voice_meta"])
+        if matched_vref_obj.get("voice_duration_sec") is not None:
+            vmeta_hint["duration_sec"] = matched_vref_obj.get("voice_duration_sec")
+        if "voice_cleanup_applied" in matched_vref_obj and matched_vref_obj.get("voice_cleanup_applied") is not None:
+            vmeta_hint["cleanup_applied"] = matched_vref_obj.get("voice_cleanup_applied")
+        if matched_vref_obj.get("voice_origin"):
+            vmeta_hint["origin"] = matched_vref_obj.get("voice_origin")
+    if isinstance(vs_map.get("voice_meta"), Mapping):
+        vmeta_hint.update(vs_map["voice_meta"])
+    for meta_k in ("duration_sec", "cleanup_applied", "origin"):
+        if meta_k in vs_map and vs_map.get(meta_k) is not None:
+            vmeta_hint[meta_k] = vs_map.get(meta_k)
+
+    if any(k in vmeta_hint for k in ("duration_sec", "cleanup_applied", "origin")):
+        voice_ref_advisories = evaluate_voice_reference_hygiene(
+            vmeta_hint,
+            voice_id=resolved_voice["voice_id"],
+            rvc_model_gcs_path=eff_rvc,
+            clip_index=clip_index,
+        )
+    elif isinstance(vs_map.get("voice_ref_advisories"), list) and (
+        not vs_map.get("voice_id")
+        or str(vs_map.get("voice_id")).strip() == str(resolved_voice["voice_id"] or "")
+    ):
+        voice_ref_advisories = []
+        for adv in vs_map["voice_ref_advisories"]:
+            if isinstance(adv, Mapping):
+                adv_copy = dict(adv)
+                if clip_index is not None and adv_copy.get("clip_index") is None:
+                    adv_copy["clip_index"] = clip_index
+                voice_ref_advisories.append(adv_copy)
+    else:
+        voice_ref_advisories = []
+
     return {
         "voice_id": resolved_voice["voice_id"],
         "master_ref_gcs_path": resolved_voice["master_ref_gcs_path"],
@@ -3768,7 +3927,114 @@ def validate_clip_voice_swap(
         "ref_text": str(vs_map.get("ref_text") or "").strip(),
         "pitch_shift_semitones": eff_pitch,
         "rvc_model_gcs_path": eff_rvc,
+        "voice_ref_advisories": voice_ref_advisories,
     }
+
+
+def has_explicit_spoken_dialogue_input(text: str) -> bool:
+    """
+    Deterministic O(N) classifier checking whether operator-authored text contains
+    explicit spoken words/dialogue content (FS-047 Part 1 — ERR-03, ERR-05, FM-02).
+    Detects:
+      1. Non-empty `<d>...</d>` dialogue tags containing at least one word char beyond `[Language]`;
+      2. Double/curly/angle/corner-quoted spoken text containing at least one word char;
+      3. Standalone single-quoted speech (strictly avoiding contractions/possessives and `'90s`);
+      4. Explicit speech/dialogue colon directives (`says: ...`, `yells: ...`, `Dialogue: ...`);
+      5. Explicit speech verbs followed by comma + spoken clause (`says, Watch out!`);
+      6. Direct speech verbs followed by spoken content (`whispers we need to leave now`),
+         rejecting pure physical/adverbial/prepositional action tails (`shouts loudly at the sky`).
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        return False
+
+    for m in _DIALOGUE_BLOCK_RE.finditer(raw):
+        inner = str(m.group(1) or "").strip()
+        inner_no_lang = re.sub(r"^\s*\[\s*[^\]]+\s*\]\s*", "", inner).strip()
+        if re.search(r"\w", inner_no_lang):
+            return True
+
+    # Strip any empty `<d>...</d>` tags so an empty tag never fools speech-verb heuristics below
+    cleaned = _DIALOGUE_BLOCK_RE.sub(" ", raw)
+    cleaned = _DIALOGUE_TAG_RE.sub(" ", cleaned)
+
+    if _DOUBLE_QUOTED_SPEECH_RE.search(cleaned):
+        return True
+
+    for m in _SINGLE_QUOTED_SPEECH_RE.finditer(cleaned):
+        inner = str(m.group(1) or "").strip()
+        if len(re.findall(r"\w", inner)) >= 2 or bool(re.search(r"[.!?]", inner)):
+            return True
+
+    if _DIALOGUE_COLON_DIRECTIVE_RE.search(cleaned):
+        return True
+
+    if _DIALOGUE_COMMA_VERB_RE.search(cleaned):
+        return True
+
+    for m in _DIALOGUE_DIRECT_VERB_RE.finditer(cleaned):
+        tail = str(m.group("tail") or "").strip()
+        tail = re.sub(
+            r"^(?:(?:<\s*(?:Subject|Picture|Audio)\s+\d+\s*>|\(\s*S\d+\s*\))\s*)+",
+            "",
+            tail,
+            flags=re.IGNORECASE,
+        ).strip()
+        if not tail or not re.search(r"\w", tail):
+            continue
+        m_w = re.match(r"([A-Za-z']+)", tail)
+        if m_w and m_w.group(1).lower() in _NON_SPEECH_VERB_TAIL_STARTERS:
+            continue
+        return True
+
+    return False
+
+
+def validate_voice_swap_dialogue_present(
+    operator_text: str,
+    *,
+    voice_swap: Optional[Mapping[str, Any]] = None,
+    clip_index: Optional[int] = None,
+) -> None:
+    """
+    Pre-LLM fail-fast boundary gate for `voice_mode='voice_swap'` (FS-047 Part 1 — ERR-03, ERR-05, FM-02).
+    Raises `FilmsValidationError('VOICE_SWAP_MISSING_SPOKEN_DIALOGUE', status_code=400)` whenever
+    the operator's clip situation/premise contains zero authored spoken words, preventing the LLM
+    compiler from fabricating arbitrary dialogue and clearly explaining `voice_swap` vs
+    **Precision Override**.
+    """
+    if has_explicit_spoken_dialogue_input(operator_text):
+        return
+
+    clip_prefix = f"Clip {clip_index}: " if clip_index is not None else ""
+    vs = voice_swap if isinstance(voice_swap, Mapping) else {}
+    vid = str(vs.get("voice_id") or "").strip() or None
+    has_ref_text = bool(str(vs.get("ref_text") or "").strip())
+    voice_desc = f" (voice '{vid}')" if vid else ""
+    raise FilmsValidationError(
+        "VOICE_SWAP_MISSING_SPOKEN_DIALOGUE",
+        (
+            f"{clip_prefix}Voice Swap{voice_desc} converts spoken words typed in the clip situation box "
+            "and ignores the attached Voice Studio reference audio's original words (ref_text), "
+            "but no authored spoken dialogue was found in this clip's situation. "
+            "Either type what the character should say in situation (using quotes, 'says: ...', or "
+            "<d>[English] ...</d>), OR switch this clip to Precision Override "
+            "(dialogue_track.mode='voice_studio_locked') to lock an exact pre-recorded Voice Studio audio clip, "
+            "OR mute/unlink the voice for a silent clip."
+        ),
+        status_code=400,
+        details={
+            "clip_index": clip_index,
+            "voice_id": vid,
+            "voice_mode": "voice_swap",
+            "has_stored_ref_text": has_ref_text,
+            "recommended_actions": [
+                "add_spoken_dialogue_in_situation",
+                "switch_to_precision_override",
+                "mute_or_unlink_voice_for_silent_clip",
+            ],
+        },
+    )
 
 
 def find_fabricated_anatomy_terms(
@@ -3824,6 +4090,76 @@ def find_fabricated_anatomy_terms(
         outside_dialogue = _DIALOGUE_BLOCK_RE.sub(" ", sec_text)
         occupied_spans: List[Tuple[int, int]] = []
         for term, pat in PROHIBITED_FABRICATED_ANATOMY_PATTERNS:
+            if term in exempt_terms:
+                continue
+            for m in pat.finditer(outside_dialogue):
+                s_idx, e_idx = m.start(), m.end()
+                if any(s_idx >= os_ and e_idx <= oe_ for os_, oe_ in occupied_spans):
+                    continue
+                occupied_spans.append((s_idx, e_idx))
+                violations.append(
+                    {
+                        "section": sec_name,
+                        "term": term,
+                        "matched": m.group(0),
+                    }
+                )
+    return violations
+
+
+def find_fabricated_set_architecture_terms(
+    prompt_or_sections: Union[str, Mapping[str, str]],
+    *,
+    allowed_source_text: str = "",
+    sections_to_check: Sequence[str] = (
+        "subject_definitions",
+        "retention_analysis",
+        "summary",
+        "detailed_description",
+        "overall_soundscape",
+    ),
+) -> List[Dict[str, str]]:
+    """
+    Deterministic environment/set-neutrality scanner (FS-047 Part 1 — ERR-04, FM-04).
+    Detects unrequested fabricated indoor/backrooms/corridor/fluorescent/ceiling architecture
+    prose over an attached `fully_preserved` set reference while:
+      - stripping `<d>...</d>` spoken dialogue spans before scanning,
+      - exempting any pattern explicitly authored in `allowed_source_text` (operator's
+        `situation`/`premise`/`instruction`), and
+      - tracking occupied spans per section so longer phrases subsume shorter tokens.
+    Returns a list of `{"section": ..., "term": ..., "matched": ...}` dicts.
+    """
+    if isinstance(prompt_or_sections, Mapping):
+        raw_map = {str(k): str(v or "") for k, v in prompt_or_sections.items()}
+        target_keys = [k for k in sections_to_check if k in raw_map]
+        if not target_keys:
+            target_keys = list(raw_map.keys())
+        sec_items = [(k, raw_map[k]) for k in target_keys]
+    else:
+        raw_str = str(prompt_or_sections or "")
+        if is_ref2va_prompt(raw_str):
+            try:
+                parsed = parse_ref2va_sections(raw_str)
+                sec_items = [(k, str(parsed.get(k) or "")) for k in sections_to_check if k in parsed]
+            except Exception:
+                sec_items = [("prompt", raw_str)]
+        else:
+            sec_items = [("prompt", raw_str)]
+
+    source_text = str(allowed_source_text or "")
+    exempt_terms: set[str] = set()
+    if source_text:
+        for term, pat in PROHIBITED_FABRICATED_SET_ARCHITECTURE_PATTERNS:
+            if pat.search(source_text):
+                exempt_terms.add(term)
+
+    violations: List[Dict[str, str]] = []
+    for sec_name, sec_text in sec_items:
+        if not sec_text:
+            continue
+        outside_dialogue = _DIALOGUE_BLOCK_RE.sub(" ", sec_text)
+        occupied_spans: List[Tuple[int, int]] = []
+        for term, pat in PROHIBITED_FABRICATED_SET_ARCHITECTURE_PATTERNS:
             if term in exempt_terms:
                 continue
             for m in pat.finditer(outside_dialogue):
@@ -3990,10 +4326,11 @@ def apply_clip_post_compile_edit(
         if key in patch:
             updated[key] = copy.deepcopy(patch[key])
 
-    if "room_acoustics_preset" in patch:
+    eff_ac_req = str(updated.get("room_acoustics_preset") or "auto").strip().lower()
+    if "room_acoustics_preset" in patch or ("situation" in patch and eff_ac_req == "auto"):
         ac_res = resolve_room_acoustics_preset(
             updated.get("room_acoustics_preset"),
-            scene_text=str(updated.get("situation") or updated.get("prompt") or ""),
+            scene_text=str(updated.get("situation") or ""),
         )
         updated["room_acoustics_preset"] = ac_res["requested_preset"]
         updated["room_acoustics_resolved"] = ac_res
@@ -6145,11 +6482,11 @@ def format_ref2va_prompt(
                         )
                     else:
                         subj_def_lines.append(
-                            f"<Subject {s_slot}> is the environment in <Picture {pic_slot}>, preserving its full spatial layout, architectural surfaces, and lighting."
+                            f"<Subject {s_slot}> is the environment in <Picture {pic_slot}>, preserving its full spatial layout, environmental elements, surface details, and lighting."
                         )
                 elif not is_stylized:
                     subj_def_lines.append(
-                        f"<Subject {s_slot}> is the environment in <Picture {pic_slot}>, supplying spatial layout and architectural context."
+                        f"<Subject {s_slot}> is the environment in <Picture {pic_slot}>, supplying spatial layout and environmental context."
                     )
                 elif prov_info["provenance"] == "stylized":
                     subj_def_lines.append(
@@ -6644,7 +6981,7 @@ def validate_ref2va_prompt(
                     status_code=400,
                     details={"slot": pic_slot, "subject_slot": s_slot, "marker": marker},
                 )
-            if is_stylized and kind not in ("style", "person"):
+            if is_stylized and kind not in ("style", "person", "set"):
                 if ret_info["provenance"] != "stylized" and marker == "fully_preserved":
                     raise FilmsValidationError(
                         "INVALID_REF2VA_SCHEMA",
@@ -6927,7 +7264,7 @@ def validate_ref2va_prompt(
             clip_index=clip_index,
         )
 
-    # 7. FS-046 §2.1 Appearance-neutrality gate (rejects unrequested fabricated human anatomy/wardrobe)
+    # 7. FS-046 §2.1 Appearance-neutrality & FS-047 Part 1 Set-neutrality gates
     if enforce_appearance_neutrality:
         anat_violations = find_fabricated_anatomy_terms(
             sections,
@@ -6950,6 +7287,66 @@ def validate_ref2va_prompt(
                     "violations": anat_violations,
                 },
             )
+        has_fully_preserved_set_ref = any(
+            entry["kind"] == "set"
+            and entry["frame_role"] == "reference"
+            and resolve_effective_visual_retention(entry["ref"], eff_visual_style)["locked_marker"] == "fully_preserved"
+            for entry in layout["entries"]
+        )
+        if has_fully_preserved_set_ref:
+            raw_desc_for_set = str(sections.get("detailed_description") or "")
+            desc_shot_m = _SHOT_MARKER_RE.search(raw_desc_for_set)
+            if desc_shot_m is not None:
+                pre_shot_style_opening = raw_desc_for_set[: desc_shot_m.start()]
+                shot_action_body = raw_desc_for_set[desc_shot_m.start() :]
+            else:
+                pre_shot_style_opening = ""
+                shot_action_body = raw_desc_for_set
+
+            non_style_sections = {
+                "subject_definitions": str(sections.get("subject_definitions") or ""),
+                "retention_analysis": str(sections.get("retention_analysis") or ""),
+                "summary": str(sections.get("summary") or ""),
+                "detailed_description": shot_action_body,
+                "overall_soundscape": str(sections.get("overall_soundscape") or ""),
+            }
+            set_arch_violations = find_fabricated_set_architecture_terms(
+                non_style_sections,
+                allowed_source_text=operator_text,
+            )
+            if pre_shot_style_opening.strip():
+                style_allowed_source = " ".join(
+                    p
+                    for p in (
+                        str(operator_text or "").strip(),
+                        str((eff_visual_style or {}).get("prompt") or "").strip(),
+                    )
+                    if p
+                )
+                set_arch_violations.extend(
+                    find_fabricated_set_architecture_terms(
+                        {"detailed_description": pre_shot_style_opening},
+                        allowed_source_text=style_allowed_source,
+                    )
+                )
+            if set_arch_violations:
+                first_sv = set_arch_violations[0]
+                raise FilmsValidationError(
+                    "FABRICATED_SET_ARCHITECTURE_TERM",
+                    (
+                        f"{clip_prefix}{first_sv['section']}: contains unrequested fabricated indoor/set architecture term "
+                        f"'{first_sv['matched']}' ('{first_sv['term']}') over a fully_preserved set reference. "
+                        "Describe the attached set strictly neutrally from <Picture K> pixels without inventing corridors, hallways, ceilings, or fluorescent lighting."
+                    ),
+                    status_code=400,
+                    details={
+                        "clip_index": clip_index,
+                        "section": first_sv["section"],
+                        "term": first_sv["term"],
+                        "matched": first_sv["matched"],
+                        "violations": set_arch_violations,
+                    },
+                )
 
     return sections
 
@@ -9546,7 +9943,6 @@ def validate_episode_manifest(
             for part in (
                 str(raw_clip.get("situation") or "").strip(),
                 str(manifest.get("premise") or "").strip(),
-                prompt_text,
             )
             if part
         )
@@ -9723,6 +10119,34 @@ def validate_episode_manifest(
                         status_code=400,
                         details={"clip_index": expected_idx, "section": "prompt", "term": first_v["term"], "violations": anat_flat},
                     )
+                has_fp_set_flat = any(
+                    _norm_ref_kind(r) == "set"
+                    and normalize_frame_role(r.get("frame_role")) == "reference"
+                    and resolve_effective_visual_retention(r, eff_visual_style)["locked_marker"] == "fully_preserved"
+                    for r in norm_refs
+                )
+                if has_fp_set_flat:
+                    set_arch_flat = find_fabricated_set_architecture_terms(
+                        {"prompt": prompt_text},
+                        allowed_source_text=clip_operator_text,
+                    )
+                    if set_arch_flat:
+                        first_sv = set_arch_flat[0]
+                        raise FilmsValidationError(
+                            "FABRICATED_SET_ARCHITECTURE_TERM",
+                            (
+                                f"Clip {expected_idx}: prompt contains unrequested fabricated indoor/set architecture term "
+                                f"'{first_sv['matched']}' ('{first_sv['term']}') over a fully_preserved set reference."
+                            ),
+                            status_code=400,
+                            details={
+                                "clip_index": expected_idx,
+                                "section": "prompt",
+                                "term": first_sv["term"],
+                                "matched": first_sv["matched"],
+                                "violations": set_arch_flat,
+                            },
+                        )
 
         if clip_dialogue_mode == "dialogue_allowed":
             d_source = validated_secs["detailed_description"] if validated_secs is not None else prompt_text
@@ -12823,9 +13247,17 @@ class ChannelGCSStore:
                     item["created_at"] = str(vmeta["created_at"])
                 if vmeta.get("updated_at"):
                     item["updated_at"] = str(vmeta["updated_at"])
+                from platodoom.voice_studio import evaluate_voice_reference_hygiene
+
+                item["voice_ref_advisories"] = evaluate_voice_reference_hygiene(
+                    vmeta,
+                    voice_id=structured_voice_id,
+                    rvc_model_gcs_path=item.get("rvc_model_gcs_path"),
+                )
             else:
                 item["structured"] = False
                 item["voice_label"] = clean_voice_label({"name": name, "object_path": obj_path})
+                item["voice_ref_advisories"] = []
         elif category == "videos":
             item["kind"] = "video"
             if custom_md.get("default_target_description"):
@@ -13632,7 +14064,8 @@ class ChannelGCSStore:
         # FS-046 EC-06 fail-fast Voice Studio `master_ref.wav` (+ optional RVC model) verification
         from platodoom.voice_studio import verify_voice_studio_reference_on_gcs
 
-        verified_voice_keys: set[Tuple[str, Optional[str]]] = set()
+        verified_voice_results: Dict[Tuple[str, Optional[str]], Dict[str, Any]] = {}
+        collected_voice_advisories: List[Dict[str, Any]] = []
         for clip in manifest.get("clips") or []:
             if not isinstance(clip, Mapping):
                 continue
@@ -13644,14 +14077,14 @@ class ChannelGCSStore:
                 v_key = str((vs or {}).get("voice_id") or (vs or {}).get("master_ref_gcs_path") or "").strip()
                 rvc_p = str((vs or {}).get("rvc_model_gcs_path") or "").strip() or None
                 dedup_k = (v_key, rvc_p)
-                if dedup_k not in verified_voice_keys:
+                if dedup_k not in verified_voice_results:
                     v_res = verify_voice_studio_reference_on_gcs(
                         gcs,
                         v_key,
                         rvc_model_gcs_path=rvc_p,
                         clip_index=c_idx_int,
                     )
-                    verified_voice_keys.add(dedup_k)
+                    verified_voice_results[dedup_k] = v_res
                     mp = str(v_res["master_ref_gcs_path"])
                     checked[mp] = {
                         "object_path": mp,
@@ -13660,6 +14093,12 @@ class ChannelGCSStore:
                         "size_bytes": v_res.get("size_bytes"),
                         "kind": "voice_studio_master_ref",
                     }
+                cached_v_res = verified_voice_results[dedup_k]
+                for adv in cached_v_res.get("voice_ref_advisories") or []:
+                    if isinstance(adv, Mapping):
+                        adv_clone = dict(adv)
+                        adv_clone["clip_index"] = c_idx_int
+                        collected_voice_advisories.append(adv_clone)
             dt_v = clip.get("dialogue_track")
             if is_dialogue_track_locked(dt_v):
                 for ln in dt_v.get("lines") or []:
@@ -13669,13 +14108,13 @@ class ChannelGCSStore:
                     if not ln_vid:
                         continue
                     dedup_k = (ln_vid, None)
-                    if dedup_k not in verified_voice_keys:
+                    if dedup_k not in verified_voice_results:
                         v_res = verify_voice_studio_reference_on_gcs(
                             gcs,
                             ln_vid,
                             clip_index=c_idx_int,
                         )
-                        verified_voice_keys.add(dedup_k)
+                        verified_voice_results[dedup_k] = v_res
                         mp = str(v_res["master_ref_gcs_path"])
                         checked[mp] = {
                             "object_path": mp,
@@ -13720,7 +14159,12 @@ class ChannelGCSStore:
                 "size_bytes": size_val,
                 "kind": kind,
             }
-        return {"ok": True, "verified_count": len(checked), "assets": checked}
+        return {
+            "ok": True,
+            "verified_count": len(checked),
+            "assets": checked,
+            "voice_ref_advisories": collected_voice_advisories,
+        }
 
     def publish_episode_manifest(
         self,
@@ -13810,6 +14254,7 @@ class ChannelGCSStore:
             "web_view_link": self.gcs_console_object_url(obj_path),
             "drive_rel_path": obj_path,
             "verified_assets_count": verified_assets["verified_count"],
+            "voice_ref_advisories": list(verified_assets.get("voice_ref_advisories") or []),
             "watermark_logo_synced": watermark_logo_synced,
             "episode": normalized,
         }

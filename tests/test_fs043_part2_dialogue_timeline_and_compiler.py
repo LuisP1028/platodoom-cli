@@ -1319,7 +1319,7 @@ class TestGroup4CompilerSyncVerbatimGateAndPublish(unittest.TestCase):
                     "retention_analysis": [
                         "<Subject 1>: fully_preserved - retain armor and likeness across [Shot 1].",
                         "<Subject 2>: fully_preserved - retain facial features and armor across [Shot 1].",
-                        "<Subject 3>: partially_preserved - retain stone courtyard architecture across [Shot 1].",
+                        "<Subject 3>: fully_preserved - retain stone courtyard layout across [Shot 1].",
                     ],
                     "style_opening": "Candid handheld live-action footage without captions.",
                     "detailed_description": (
@@ -1583,7 +1583,7 @@ class TestGroup4CompilerSyncVerbatimGateAndPublish(unittest.TestCase):
                     "retention_analysis": [
                         "<Subject 1>: fully_preserved - keep likeness.",
                         "<Subject 2>: fully_preserved - keep likeness.",
-                        "<Subject 3>: partially_preserved - keep courtyard.",
+                        "<Subject 3>: fully_preserved - keep courtyard.",
                     ],
                     "style_opening": "Candid handheld live-action shot in natural overcast light.",
                     "detailed_description": (
