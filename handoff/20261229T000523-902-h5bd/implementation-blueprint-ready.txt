@@ -1,2 +1,0 @@
-AUTO_BRIDGED_STAGE2 runId=20261229T000523-902-h5bd
-wayfinder/20261229T000523-902-h5bd/implementation-blueprint.md
