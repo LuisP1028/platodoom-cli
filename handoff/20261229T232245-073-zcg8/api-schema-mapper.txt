@@ -1,4 +1,0 @@
-wayfinder/20261229T232245-073-zcg8/api-schemas.md
-assets/20261229T232245-073-zcg8/api-schema-mapper-obj1-baseline-evidence.json
-assets/20261229T232245-073-zcg8/api-schema-mapper-telemetry-forensics.json
-assets/20261229T232245-073-zcg8/api-schema-mapper-models-yml-probe.json

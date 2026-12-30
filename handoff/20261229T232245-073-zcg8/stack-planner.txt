@@ -1,2 +1,0 @@
-docs/ompi_harness_tool_hindrance_audit_research.md
-wayfinder/20261229T232245-073-zcg8/stack-usage-guide.md
