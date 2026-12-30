@@ -1290,7 +1290,7 @@ class TestGroup5ExactEp20261228134214ReproAndBudgets(unittest.TestCase):
         m = re.search(r"const RUNTIME_BUNDLE_MANIFEST\s*=\s*\[([\s\S]*?)\];", mjs)
         self.assertIsNotNone(m)
         mjs_items = re.findall(r'"([^"]+)"', m.group(1))
-        self.assertEqual(len(RUNTIME_BUNDLE_MANIFEST), 183)
+        self.assertEqual(len(RUNTIME_BUNDLE_MANIFEST), 184)
         self.assertEqual(list(RUNTIME_BUNDLE_MANIFEST), mjs_items)
 
         probe_code = (

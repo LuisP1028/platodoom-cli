@@ -162,6 +162,7 @@ const RUNTIME_BUNDLE_MANIFEST = [
   "platodoom/security.py",
   "platodoom/session.py",
   "platodoom/skills.py",
+  "platodoom/social_auth.py",
   "platodoom/standby.py",
   "platodoom/swarm.py",
   "platodoom/terminal_ui.py",
@@ -434,7 +435,7 @@ const effectiveRuntimeRoot =
 
 if (argv.length === 1 && (argv[0] === "-v" || argv[0] === "--version")) {
   const digestLabel = verifiedPkgDigest || "unknown";
-  console.log(`platodoom v1.6.1 (runtime: ${digestLabel}, root: ${effectiveRuntimeRoot})`);
+  console.log(`platodoom v1.7.0 (runtime: ${digestLabel}, root: ${effectiveRuntimeRoot})`);
   for (const gDir of ["/opt/homebrew/share/platodoom/runtime", "/usr/local/share/platodoom/runtime"]) {
     const vFile = join(gDir, "VERSION");
     if (existsSync(vFile)) {

@@ -1592,7 +1592,7 @@ class TestFilmsColabVoiceStudioStagingAndAutoRun(unittest.TestCase):
 class TestBundleManifestParity182(unittest.TestCase):
     def test_182_entry_lockstep_parity_and_digest(self) -> None:
         py_manifest = list(plato_bundle.RUNTIME_BUNDLE_MANIFEST)
-        self.assertEqual(len(py_manifest), 183)
+        self.assertEqual(len(py_manifest), 184)
         self.assertIn("platodoom/voice_studio.py", py_manifest)
         self.assertIn("notebooks/Voice_Studio_VoxCPM2_Qwen3TTS.ipynb", py_manifest)
 

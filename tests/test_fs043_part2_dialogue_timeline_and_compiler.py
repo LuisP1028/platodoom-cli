@@ -1718,7 +1718,7 @@ class TestGroup4CompilerSyncVerbatimGateAndPublish(unittest.TestCase):
 class TestGroup5BundleParityAndColdImportHygiene(unittest.TestCase):
     def test_183_entry_bundle_lockstep_parity_and_module_registration(self) -> None:
         py_manifest = list(plato_bundle.RUNTIME_BUNDLE_MANIFEST)
-        self.assertEqual(len(py_manifest), 183)
+        self.assertEqual(len(py_manifest), 184)
         self.assertIn("platodoom/dialogue_assembler.py", py_manifest)
 
         mjs_text = (REPO_ROOT / "bin" / "platodoom.mjs").read_text(encoding="utf-8")

@@ -1,7 +1,7 @@
 {
   "name": "platodoom",
-  "version": "1.6.1",
-  "description": "Standalone open-source Colab GPU AI coding, reasoning & multi-model CLI",
+  "version": "1.7.0",
+  "description": "Standalone open-source Colab GPU AI coding, autonomous AFK software factory, RSI self-improvement & multi-model CLI",
   "license": "MIT",
   "author": "LuisP1028",
   "type": "module",
@@ -32,7 +32,9 @@
     "README.md",
     "LICENSE",
     "!**/__pycache__/**",
-    "!**/*.py[cod]"
+    "!**/*.py[cod]",
+    "!**/.DS_Store",
+    "!platodoom/films_prompts/**"
   ],
   "scripts": {
     "postinstall": "node ./scripts/postinstall.mjs"
@@ -44,6 +46,9 @@
     "ai",
     "cli",
     "coding-agent",
+    "afk",
+    "rsi",
+    "autonomous",
     "google-colab",
     "vllm",
     "llama.cpp",

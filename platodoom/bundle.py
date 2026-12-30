@@ -174,6 +174,7 @@ RUNTIME_BUNDLE_MANIFEST: Tuple[str, ...] = (
     "platodoom/security.py",
     "platodoom/session.py",
     "platodoom/skills.py",
+    "platodoom/social_auth.py",
     "platodoom/standby.py",
     "platodoom/swarm.py",
     "platodoom/terminal_ui.py",
@@ -295,7 +296,7 @@ def get_runtime_version_info(
     try:
         from platodoom import __version__ as platodoom_version
     except Exception:
-        platodoom_version = "1.6.1"
+        platodoom_version = "1.7.0"
 
     src = resolve_runtime_source_root(source_root)
     digest = compute_bundle_digest(src)
