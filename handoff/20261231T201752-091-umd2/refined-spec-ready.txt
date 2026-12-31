@@ -1,0 +1,2 @@
+AUTO_BRIDGED_STAGE1 runId=20261231T201752-091-umd2
+wayfinder/20261231T201752-091-umd2/refined-specification.md
