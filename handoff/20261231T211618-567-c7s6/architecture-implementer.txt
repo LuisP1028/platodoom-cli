@@ -1,0 +1,8 @@
+platodoom/gemini_compiler.py
+platodoom/web_api.py
+web/js/api-client.js
+web/js/create-deck.js
+web/css/create.css
+tests/test_web_api.py
+tests/test_fs035_social_full_parity.py
+tests/test_fs050_part7_web_async_compile_gemini_and_native_audio.py
