@@ -813,9 +813,44 @@ def style_label_matches_visual_style(
     return False
 
 
+def validate_stylized_promotion_provenance(
+    provenance: Any = None,
+    style_label: Any = None,
+    *,
+    visual_style: Optional[Mapping[str, Any]] = None,
+) -> Tuple[str, str]:
+    """
+    Validates mandatory dual provenance tagging (`provenance` + `style_label`) for
+    Image Studio promotion and RefRegistry entries (FS-050 §3.3.3, EC-12).
+    Whenever `visual_style.is_stylized == True` or `provenance == "stylized"`,
+    requires a non-empty `style_label` (and exact `style_label_matches_visual_style()`
+    match when `visual_style.is_stylized == True`), failing fast with `ValueError`
+    prefixed by `MISSING_STYLE_LABEL`.
+    """
+    is_stylized_channel = bool(isinstance(visual_style, Mapping) and visual_style.get("is_stylized"))
+    raw_clean_label = _clean_whitespace(style_label)[:80]
+    prov, _ = normalize_reference_provenance(provenance, style_label=raw_clean_label)
+
+    if is_stylized_channel or prov == "stylized":
+        if not raw_clean_label:
+            raise ValueError(
+                "MISSING_STYLE_LABEL: Stylized promotion requires a non-empty style_label "
+                "matching the active visual style."
+            )
+        if is_stylized_channel and not style_label_matches_visual_style(raw_clean_label, visual_style):
+            raise ValueError(
+                f"MISSING_STYLE_LABEL: style_label '{raw_clean_label}' does not match "
+                "the active stylized visual_style."
+            )
+        return "stylized", raw_clean_label
+
+    return "raw_photo", ""
+
+
 def _infer_ref_kind(ref: Mapping[str, Any]) -> str:
     raw_k = str(ref.get("kind") or "").strip().lower()
     raw_cat = str(ref.get("category") or "").strip().lower()
+    raw_sub = str(ref.get("asset_subfolder") or "").strip().lower()
     obj_path = str(
         ref.get("object_path")
         or ref.get("gcs_object_path")
@@ -827,10 +862,18 @@ def _infer_ref_kind(ref: Mapping[str, Any]) -> str:
         return "style"
     if raw_k in ("person", "prop", "weapon", "vehicle", "set"):
         return raw_k
+    if raw_sub == "weapons":
+        return "weapon"
+    if raw_sub == "vehicles":
+        return "vehicle"
+    if raw_sub == "props":
+        return "prop"
     if raw_cat == "people" or "/people/" in obj_path or obj_path.startswith("refs/people/"):
         return "person"
     if raw_cat == "assets" or "/assets/" in obj_path or obj_path.startswith("refs/assets/"):
         return "prop"
+    if raw_cat == "scenes" or "/scenes/" in obj_path or obj_path.startswith("refs/scenes/"):
+        return "set"
     return "set"
 
 

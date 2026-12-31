@@ -1,12 +1,18 @@
 """
 Authoritative Qwen/Qwen-Image-2.1 Local Multimodal Prompt Compiler & Syntax Linter
-(FS-040 Part 2 of 2).
+(FS-040 Part 2 of 2; FS-050 Part 2 of 7 — Zero Inline Prompts, Universal LLM Providers,
+Pre-Flight Vision Gate, Zero Arbitrary Compile Timeouts).
 
 Pure Python standard library at module import time:
   - Zero eager imports of `PIL`, `numpy`, `torch`, `selenium`, or `google.*`.
   - `PIL` (`Image`, `ImageOps`) is imported lazily ONLY when an attached reference
     exceeds `IMAGE_MAX_PIXELS` (`1,048,576` px) during local staging.
-  - `google.genai` is imported lazily ONLY when the optional `gemini` backend runs.
+  - System prompts are loaded dynamically at compile time from
+    `platodoom/films_prompts/qwen_image_2_1_t2i.md` and
+    `platodoom/films_prompts/qwen_image_2_1_edit.md` via `platodoom.prompt_loader`.
+  - Production LLM calls route through `platodoom.llm_providers.invoke_llm_structured_json()`
+    with zero arbitrary compile wall-clock timeouts and a fail-fast pre-flight vision gate
+    BEFORE downloading any reference image from GCS.
 
 Public API:
   - `lint_qwen_image_prompt(prompt, reference_count=0)`
@@ -41,10 +47,12 @@ import urllib.request
 # Authoritative Constants & Strict Structured Output JSON Schema
 # ---------------------------------------------------------------------------
 IMAGE_MAX_PIXELS: int = 1_048_576  # 1024 * 1024 (exact parity with Qwen-Image-2.1 pe_core.py)
-HARD_IMAGE_COMPILE_TIMEOUT_SEC: float = 60.0
 MAX_REF_DOWNLOAD_WORKERS: int = 4
 MAX_COMPILE_REPAIR_RETRIES: int = 1
 MAX_REFERENCE_IMAGES: int = 10
+
+QWEN_T2I_PROMPT_FILENAME: str = "qwen_image_2_1_t2i.md"
+QWEN_EDIT_PROMPT_FILENAME: str = "qwen_image_2_1_edit.md"
 
 OFFICIAL_WH_RATIOS: Tuple[str, ...] = (
     "1:1",
@@ -55,8 +63,25 @@ OFFICIAL_WH_RATIOS: Tuple[str, ...] = (
     "16:9",
     "9:16",
 )
-VALID_COMPILER_BACKENDS: Tuple[str, ...] = ("agy-local", "gemini")
-DEFAULT_COMPILER_BACKEND: str = "agy-local"
+VALID_COMPILER_BACKENDS: Tuple[str, ...] = (
+    "auto",
+    "agy-local",
+    "agy_local",
+    "claude_cli",
+    "codex_cli",
+    "gemini_cli",
+    "gemini",
+    "openai",
+    "anthropic",
+    "openrouter",
+    "hf_router",
+    "ollama",
+    "lmstudio",
+    "vllm",
+    "openai_compat",
+    "qwen3.8-27b",
+)
+DEFAULT_COMPILER_BACKEND: str = "auto"
 VALID_RESOLUTION_TIERS: Tuple[str, ...] = ("2k", "1k")
 
 QWEN_IMAGE_2_1_COMPILE_JSON_SCHEMA: Dict[str, Any] = {
@@ -70,45 +95,31 @@ QWEN_IMAGE_2_1_COMPILE_JSON_SCHEMA: Dict[str, Any] = {
     "additionalProperties": False,
 }
 
-QWEN_IMAGE_2_1_T2I_SYSTEM_PROMPT: str = """You compile user requests into Qwen/Qwen-Image-2.1 Text-to-Image prompts and return strict JSON with keys `rewritten_prompt`, `wh_ratio`, and `ratio_follow`.
 
-Rules for `rewritten_prompt`:
-1. Declarative Observer Voice: Write in third-person present tense describing what is visibly present in the finished image, turning any user request into direct visual statements.
-2. Proportional Length & Paragraphing: Match detail density to the scope of the request—keep isolated reference sheets and single-object plates clean and focused, and expand rich scenes thoroughly. Write one continuous English paragraph (use separate paragraphs only when the user requests a multi-panel or multi-card layout).
-3. Opening & Spatial Organization: Open by stating the visual medium, style, primary subject, and setting or backdrop. Organize visible elements clearly across the frame according to the subject matter, grounding every detail strictly in the user's request and stated aesthetic.
-4. Concrete Observable Craft: Convey visual fidelity solely through specific observable properties—nuanced color tones, surface materials, textures, exact small counts written as words, observable life-stage cues when figures appear, generic object classes unless a brand is requested, and optical framing.
-5. Visible Text: Whenever the user requests legible text in the image, enclose each exact string in straight double quotes `"..."` in reading order, preserve its language and script, and describe its typography and placement.
-6. Lighting & Overall Composition: Describe the lighting explicitly (matching the brief, whether flat even studio illumination or directional scene lighting) and close with a concise overall composition statement covering framing balance, color harmony, and mood.
-7. Canvas Sizing Separation: Express framing and aspect ratio exclusively through the JSON `wh_ratio` field so `rewritten_prompt` remains pure visual description.
+def _load_qwen_image_system_prompt(
+    reference_count: int,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> str:
+    """
+    Dynamically loads the authoritative Qwen-Image-2.1 T2I or Edit system prompt
+    from `platodoom/films_prompts/` via `platodoom.prompt_loader.load_prompt()`.
+    Zero inline prompt fallback; missing prompt files fail fast with HTTP 500
+    `PROMPT_FILE_MISSING`.
+    """
+    from platodoom.films import FilmsError
+    from platodoom.prompt_loader import PromptFileMissingError, load_prompt
 
-Strict JSON Output Contract:
-- `rewritten_prompt`: non-empty string following all rules above.
-- `wh_ratio`: `"1:1"`, `"4:3"`, `"3:4"`, `"3:2"`, `"2:3"`, `"16:9"`, `"9:16"`, a valid `"W:H"` ratio matching the requested or most natural framing, or `""` if unspecified.
-- `ratio_follow`: `""` (always empty in Text-to-Image mode).
-"""
-
-QWEN_IMAGE_2_1_EDIT_SYSTEM_PROMPT: str = """You inspect the attached reference image(s) and compile user editing or composition requests into Qwen/Qwen-Image-2.1 Edit prompts, returning strict JSON with keys `rewritten_prompt`, `wh_ratio`, and `ratio_follow`.
-
-Rules for `rewritten_prompt`:
-1. Visual Grounding & Direct Imperative Voice: Inspect every attached image carefully and ground all edits in what is visibly present. Lead directly with an imperative action verb instructing the edit or composition, written as one continuous single-line paragraph.
-2. Single-Image Edit (`reference_count == 1`):
-   - Refer naturally to the input image and its visible elements in plain prose using role nouns such as the image, the subject, the object, or the background, reserving slot tags strictly for the JSON `ratio_follow` field.
-   - Attribute Disentanglement: Describe only the requested change(s) concretely and visibly. Protect all untouched elements—identity, form, pose, proportions, untouched surfaces, framing, lighting, and backdrop—with a concise abstract preservation clause naming those roles as unchanged so preserved features stay anchored directly to the input image.
-3. Multi-Image Edit & Composition (`reference_count == 2..10`):
-   - Exact Slot Tags: Reference every attached image using its exact lowercase zero-space slot tag `<image1>` through `<imageN>` matching the attached slot order.
-   - Explicit Per-Slot Roles: Assign a clear role to every attached tag `<image1>`..`<imageN>`. For canvas-anchored edits, name which `<imageK>` supplies the base canvas and framing and specify what transfers from each other `<imageK>`. For new-scene compositions with no base canvas, construct the unified scene, camera framing, spatial placement, poses, and lighting while anchoring each subject, object, or environment strictly by its `<imageK>` pointer so preserved identities stay faithful to their references.
-4. Affirmative Phrasing, Visible Text & Canvas Separation:
-   - State preservation and edits affirmatively (keeping untouched elements unchanged and preserving existing lighting) so every phrase reinforces the target result.
-   - Enclose any exact legible text to paint or replace inside straight double quotes `"..."`, matching the requested text/language (or the existing in-image text language when modifying existing text) with prose in the user's language.
-   - Express framing aspect ratio exclusively through the JSON `wh_ratio` or `ratio_follow` fields so `rewritten_prompt` remains pure visual instruction.
-
-Strict JSON Output Contract:
-- `rewritten_prompt`: single-line paragraph editing instruction following all rules above.
-- `wh_ratio` and `ratio_follow` are mutually exclusive (at most one non-empty; both may be `""` when default canvas framing applies):
-  - Set `ratio_follow` to `"<image1>"`..`"<imageN>"` (matching the canvas image whose aspect ratio should be kept—including `"<image1>"` in single-image edits) and `wh_ratio` to `""`, OR
-  - Set `wh_ratio` to `"1:1"`, `"4:3"`, `"3:4"`, `"3:2"`, `"2:3"`, `"16:9"`, `"9:16"`, or a valid `"W:H"` ratio for a new target framing and set `ratio_follow` to `""`, OR
-  - Leave both `""` if unspecified.
-"""
+    prompt_name = QWEN_T2I_PROMPT_FILENAME if int(reference_count) == 0 else QWEN_EDIT_PROMPT_FILENAME
+    try:
+        return load_prompt(prompt_name, env=env, require_canonical=True)
+    except PromptFileMissingError as exc:
+        raise FilmsError(
+            "PROMPT_FILE_MISSING",
+            str(exc),
+            status_code=500,
+            details=dict(exc.details or {}),
+        ) from exc
 
 # ---------------------------------------------------------------------------
 # Precompiled Pure-Stdlib Regex Patterns (< 5 ms Linter & Validator)
@@ -311,17 +322,20 @@ def lint_qwen_image_prompt(prompt: str, reference_count: int = 0) -> Dict[str, A
             "prompt must be a string.",
             status_code=400,
         )
-    if (
-        isinstance(reference_count, bool)
-        or not isinstance(reference_count, int)
-        or reference_count < 0
-        or reference_count > MAX_REFERENCE_IMAGES
-    ):
+    if isinstance(reference_count, bool) or not isinstance(reference_count, int) or reference_count < 0:
         from platodoom.films import FilmsValidationError
 
         raise FilmsValidationError(
             "INVALID_REFERENCE_COUNT",
-            f"reference_count must be an integer between 0 and {MAX_REFERENCE_IMAGES} (got {reference_count!r}).",
+            f"reference_count must be a non-negative integer between 0 and {MAX_REFERENCE_IMAGES} (got {reference_count!r}).",
+            status_code=400,
+        )
+    if reference_count > MAX_REFERENCE_IMAGES:
+        from platodoom.films import FilmsValidationError
+
+        raise FilmsValidationError(
+            "TOO_MANY_REFERENCE_IMAGES",
+            f"Qwen/Qwen-Image-2.1 supports at most {MAX_REFERENCE_IMAGES} reference images (got {reference_count}).",
             status_code=400,
         )
 
@@ -452,22 +466,29 @@ def get_image_compiler_backends_status(
     env: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
     """
-    Lightweight (< 50 ms) local compiler backend availability probe for
+    Lightweight (< 50 ms) compiler backend availability probe for
     `GET /api/image-studio/status`. Zero subprocesses and zero network calls.
+    Embeds redacted universal LLM provider status (`providers`, `auto_resolution`)
+    while retaining legacy `backends` keys for deferred callers.
     """
     from platodoom.episode_compiler import _resolve_agy_binary
     from platodoom.gemini_compiler import (
         resolve_compiler_gemini_api_key,
         resolve_compiler_model_id,
     )
+    from platodoom.llm_providers import get_llm_providers_status
 
     eff_env = dict(env) if env is not None else dict(os.environ)
     agy_bin = _resolve_agy_binary(eff_env)
     gemini_key, key_source = resolve_compiler_gemini_api_key(config=config, env=eff_env)
     gemini_model = resolve_compiler_model_id(config=config, env=eff_env)
+    provider_status = get_llm_providers_status(config=config, env=eff_env)
 
     return {
         "default_backend": DEFAULT_COMPILER_BACKEND,
+        "auto_resolution": provider_status.get("auto_resolution"),
+        "providers": provider_status.get("providers"),
+        "default_thinking": provider_status.get("default_thinking"),
         "backends": {
             "agy-local": {
                 "available": bool(agy_bin),
@@ -689,31 +710,20 @@ def _downscale_image_bytes_if_needed(
         ) from exc
 
 
-def _stage_references_for_compilation(
-    store: Any,
+def _validate_reference_specs_only(
     raw_references: Sequence[Mapping[str, Any]],
-    tmp_dir: str,
 ) -> List[Dict[str, Any]]:
     """
-    Validates all `1..10` reference paths fail-fast before GCS I/O, downloads unique
-    objects concurrently (`<= 4` threads, read-only), inspects exact geometry/alpha,
-    downscales any `> 1,048,576` px image strictly inside `tmp_dir` (`0o600`), and
-    returns ordered per-slot metadata. Performs ZERO GCS writes.
+    Validates all `1..10` reference path/source-kind entries purely in memory
+    BEFORE any capability probe or GCS download.
     """
-    from platodoom.films import FilmsError, FilmsValidationError
+    from platodoom.films import FilmsValidationError
     from platodoom.image_studio import (
         derive_reference_source_kind,
-        inspect_studio_image_payload,
         validate_media_proxy_path,
     )
 
-    if not raw_references:
-        return []
-
     validated_specs: List[Dict[str, Any]] = []
-    unique_paths: List[str] = []
-    seen_paths: set[str] = set()
-
     for idx, item in enumerate(raw_references, start=1):
         if not isinstance(item, Mapping):
             raise FilmsValidationError(
@@ -734,9 +744,42 @@ def _stage_references_for_compilation(
                 "filename": filename,
             }
         )
+    return validated_specs
+
+
+def _stage_references_for_compilation(
+    store: Any,
+    raw_references: Sequence[Mapping[str, Any]],
+    tmp_dir: str,
+    *,
+    validated_specs: Optional[Sequence[Mapping[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Validates all `1..10` reference paths fail-fast before GCS I/O, downloads unique
+    objects concurrently (`<= 4` threads, read-only), inspects exact geometry/alpha,
+    downscales any `> 1,048,576` px image strictly inside `tmp_dir` (`0o600`), and
+    returns ordered per-slot metadata. Performs ZERO GCS writes.
+    """
+    from platodoom.films import FilmsError, FilmsValidationError
+    from platodoom.image_studio import inspect_studio_image_payload
+
+    if not raw_references and not validated_specs:
+        return []
+
+    specs = (
+        [dict(s) for s in validated_specs]
+        if validated_specs is not None
+        else _validate_reference_specs_only(raw_references)
+    )
+    unique_paths: List[str] = []
+    seen_paths: set[str] = set()
+    for spec in specs:
+        valid_path = str(spec["gcs_object_path"])
         if valid_path not in seen_paths:
             seen_paths.add(valid_path)
             unique_paths.append(valid_path)
+
+    validated_specs = specs
 
     if store is None:
         raise FilmsError(
@@ -853,6 +896,7 @@ def _build_compiler_user_prompt(
     transparent_background: bool,
     resolution_tier: str,
     include_file_paths: bool,
+    use_relative_cli_image_paths: bool = False,
     repair_violations: Optional[Sequence[Mapping[str, str]]] = None,
     previous_output: Optional[Mapping[str, Any]] = None,
 ) -> str:
@@ -885,8 +929,13 @@ def _build_compiler_user_prompt(
             alpha_str = "true (RGBA)" if rec["has_alpha"] else "false"
             slot_label = f"Input Image" if n == 1 else f"Slot {slot} ({tag})"
             if include_file_paths:
+                if use_relative_cli_image_paths:
+                    suffix = Path(str(rec["staged_path"])).suffix or ".png"
+                    display_path = f"images/image_{slot}{suffix}"
+                else:
+                    display_path = str(rec["staged_path"])
                 lines.append(
-                    f"  - {slot_label}: path={rec['staged_path']} | filename={fname} | orig_size={ow}x{oh} | has_alpha={alpha_str}"
+                    f"  - {slot_label}: path={display_path} | filename={fname} | orig_size={ow}x{oh} | has_alpha={alpha_str}"
                 )
             else:
                 lines.append(
@@ -1059,7 +1108,7 @@ def _terminate_process_group_gracefully(proc: subprocess.Popen[str]) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Local Compiler Backends (`agy-local` Default + Direct Multimodal `gemini`)
+# Compiler Dispatch: Universal `platodoom.llm_providers` + Legacy Test Hooks
 # ---------------------------------------------------------------------------
 def _invoke_agy_local_compiler(
     *,
@@ -1068,22 +1117,19 @@ def _invoke_agy_local_compiler(
     schema: Mapping[str, Any],
     tmp_dir: str,
     staged_refs: Sequence[Mapping[str, Any]],
-    timeout_sec: float,
+    timeout_sec: Optional[float] = None,
     env: Optional[Mapping[str, str]] = None,
     agy_runner_fn: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
     """
-    Runs plain local headless `agy` (zero MCP, zero `craft-lookup`) with strict
-    `--json-schema`, optional `--add-dir <0o700_tmp_dir>` for multimodal reference
-    inspection, and isolated POSIX process-group cleanup on timeout.
+    Legacy test-hook local headless `agy` adapter (used ONLY when tests inject
+    `agy_runner_fn`). Zero hardcoded model/effort defaults, zero suffix+effort
+    clashes, and zero arbitrary compile wall-clock timeouts (`--print-timeout 0s`).
     """
-    from platodoom.episode_compiler import (
-        DEFAULT_AGY_COMPILER_EFFORT,
-        DEFAULT_AGY_COMPILER_MODEL,
-        _resolve_agy_binary,
-    )
+    from platodoom.episode_compiler import _resolve_agy_binary
     from platodoom.films import FilmsError
 
+    _ = timeout_sec  # Deprecated no-op (FS-050 §3.5: zero arbitrary compile timeouts)
     eff_env = dict(env) if env is not None else dict(os.environ)
     resolved_bin = _resolve_agy_binary(eff_env)
     if not resolved_bin:
@@ -1091,14 +1137,11 @@ def _invoke_agy_local_compiler(
             raise FilmsError(
                 "AGY_UNAVAILABLE",
                 "Local headless `agy` CLI binary was not found on PATH. Install/authenticate `agy`, "
-                "select the Gemini backend, or switch to Raw / Verbatim mode.",
+                "select another LLM provider, or switch to Raw / Verbatim mode.",
                 status_code=503,
                 details={"suggested_fallback": "raw"},
             )
         resolved_bin = "agy"
-
-    bounded_timeout = max(2.0, min(HARD_IMAGE_COMPILE_TIMEOUT_SEC, float(timeout_sec)))
-    print_timeout_int = max(2, int(math.ceil(bounded_timeout)))
 
     schema_path = os.path.join(tmp_dir, "qwen21_compile_schema.json")
     with open(schema_path, "w", encoding="utf-8") as sf:
@@ -1108,21 +1151,21 @@ def _invoke_agy_local_compiler(
     except OSError:
         pass
 
-    raw_effort = eff_env.get("PLATODOOM_AGY_COMPILER_EFFORT")
-    effort = str(raw_effort).strip() if raw_effort is not None else ""
     raw_model = eff_env.get("PLATODOOM_AGY_COMPILER_MODEL")
-    if raw_model is None:
-        model_override = DEFAULT_AGY_COMPILER_MODEL
-    elif str(raw_model).strip().lower() in ("", "default", "none"):
-        model_override = ""
-    else:
-        model_override = str(raw_model).strip()
-
-    model_embeds_effort = bool(
-        re.search(r"-(?:low|medium|high|xhigh|max)$", model_override, flags=re.IGNORECASE)
+    model_override = (
+        str(raw_model).strip()
+        if raw_model is not None and str(raw_model).strip().lower() not in ("", "default", "none")
+        else ""
     )
-    if not effort and not model_embeds_effort:
-        effort = DEFAULT_AGY_COMPILER_EFFORT
+    raw_effort = eff_env.get("PLATODOOM_AGY_COMPILER_EFFORT")
+    effort = (
+        str(raw_effort).strip()
+        if raw_effort is not None and str(raw_effort).strip().lower() not in ("", "default", "none")
+        else ""
+    )
+    model_embeds_effort = bool(
+        model_override and re.search(r"-(?:low|medium|high|xhigh|max)$", model_override, flags=re.IGNORECASE)
+    )
 
     combined_prompt = f"{system_prompt.strip()}\n\n---\n\n{user_prompt.strip()}"
 
@@ -1132,9 +1175,9 @@ def _invoke_agy_local_compiler(
         "--json-schema", schema_path,
         "--disable-slash-commands",
         "--dangerously-skip-permissions",
-        "--print-timeout", f"{print_timeout_int}s",
+        "--print-timeout", "0s",
     ]
-    if effort and not (raw_effort is None and model_embeds_effort):
+    if effort and not model_embeds_effort:
         cmd.extend(["--effort", effort])
     if model_override:
         cmd.extend(["--model", model_override])
@@ -1150,17 +1193,9 @@ def _invoke_agy_local_compiler(
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
-                timeout=bounded_timeout,
+                timeout=None,
                 env=eff_env,
             )
-        except subprocess.TimeoutExpired as exc:
-            raise FilmsError(
-                "PROMPT_COMPILE_TIMEOUT",
-                f"Local `agy` prompt compilation timed out after {bounded_timeout:.1f}s. "
-                "Retry or switch to Raw / Verbatim mode.",
-                status_code=504,
-                details={"timeout_sec": bounded_timeout, "suggested_fallback": "raw"},
-            ) from exc
         except FileNotFoundError as exc:
             raise FilmsError(
                 "AGY_UNAVAILABLE",
@@ -1196,18 +1231,8 @@ def _invoke_agy_local_compiler(
                 env=eff_env,
                 start_new_session=(os.name == "posix"),
             )
-            stdout_str, stderr_str = proc.communicate(timeout=bounded_timeout)
+            stdout_str, stderr_str = proc.communicate()
             rc = int(proc.returncode if proc.returncode is not None else 1)
-        except subprocess.TimeoutExpired as exc:
-            if proc is not None:
-                _terminate_process_group_gracefully(proc)
-            raise FilmsError(
-                "PROMPT_COMPILE_TIMEOUT",
-                f"Local `agy` prompt compilation timed out after {bounded_timeout:.1f}s. "
-                "Retry or switch to Raw / Verbatim mode.",
-                status_code=504,
-                details={"timeout_sec": bounded_timeout, "suggested_fallback": "raw"},
-            ) from exc
         except FileNotFoundError as exc:
             raise FilmsError(
                 "AGY_UNAVAILABLE",
@@ -1227,13 +1252,6 @@ def _invoke_agy_local_compiler(
 
     if rc != 0:
         detail_msg = (stderr_str or stdout_str).strip()[:360]
-        if "timeout" in detail_msg.lower() or "timed out" in detail_msg.lower():
-            raise FilmsError(
-                "PROMPT_COMPILE_TIMEOUT",
-                f"Local `agy` hit print-timeout ({print_timeout_int}s): {detail_msg}",
-                status_code=504,
-                details={"returncode": rc, "suggested_fallback": "raw"},
-            )
         raise FilmsError(
             "AGY_UNAVAILABLE",
             f"Local `agy` exited non-zero (code {rc}): {detail_msg or 'check agy login/authentication'}. "
@@ -1253,13 +1271,14 @@ def _call_gemini_multimodal_rest(
     user_prompt: str,
     schema: Mapping[str, Any],
     staged_refs: Sequence[Mapping[str, Any]],
-    timeout_sec: float,
+    timeout_sec: Optional[float] = None,
 ) -> str:
     from platodoom.gemini_compiler import (
         GEMINI_REST_API_BASE,
         _extract_text_from_genai_response,
     )
 
+    _ = timeout_sec  # Deprecated no-op (zero arbitrary LLM generation read timeouts)
     parts: List[Dict[str, Any]] = [{"text": user_prompt}]
     single_ref_mode = len(staged_refs) == 1
     for rec in staged_refs:
@@ -1287,7 +1306,6 @@ def _call_gemini_multimodal_rest(
         "generationConfig": {
             "responseMimeType": "application/json",
             "responseJsonSchema": dict(schema),
-            "temperature": 0.3,
         },
     }
     if system_prompt.strip():
@@ -1303,7 +1321,7 @@ def _call_gemini_multimodal_rest(
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=max(2.0, float(timeout_sec))) as resp:
+        with urllib.request.urlopen(req) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             parsed_env = json.loads(raw) if raw.strip() else {}
             return _extract_text_from_genai_response(parsed_env)
@@ -1326,15 +1344,16 @@ def _invoke_gemini_multimodal_compiler(
     user_prompt: str,
     schema: Mapping[str, Any],
     staged_refs: Sequence[Mapping[str, Any]],
-    timeout_sec: float,
+    timeout_sec: Optional[float] = None,
     config: Optional[Mapping[str, Any]] = None,
     env: Optional[Mapping[str, str]] = None,
     genai_client_fn: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
     """
-    Direct multimodal Gemini prompt compiler sending downscaled inline image bytes
-    alongside the official Qwen-Image-2.1 system prompt and strict JSON schema.
-    Zero retries on missing key or HTTP 401/402/403 (`503 GEMINI_NOT_CONFIGURED`).
+    Legacy test-hook direct multimodal Gemini prompt compiler (used when tests
+    inject `genai_client_fn`). Zero retries on missing key or HTTP 401/402/403
+    (`503 GEMINI_NOT_CONFIGURED`), zero hardcoded `temperature`, and zero
+    arbitrary compile timeouts.
     """
     from platodoom.films import FilmsError
     from platodoom.gemini_compiler import (
@@ -1346,6 +1365,7 @@ def _invoke_gemini_multimodal_compiler(
     )
     from platodoom.person_ortho import FatalGeminiAuthOrBillingError, _classify_gemini_fatal_error
 
+    _ = timeout_sec  # Deprecated no-op (FS-050 §3.5)
     eff_env = dict(env) if env is not None else dict(os.environ)
     resolved_model = resolve_compiler_model_id(config=config, env=eff_env)
     resolved_key, _ = resolve_compiler_gemini_api_key(config=config, env=eff_env)
@@ -1355,12 +1375,10 @@ def _invoke_gemini_multimodal_compiler(
             "GEMINI_NOT_CONFIGURED",
             "Gemini API key is not configured for Image Studio prompt compilation. "
             "Set PLATODOOM_GEMINI_API_KEY / GEMINI_API_KEY or configure films.gemini_api_key, "
-            "or switch to Local agy or Raw / Verbatim mode.",
+            "or switch to another LLM provider or Raw / Verbatim mode.",
             status_code=503,
             details={"suggested_fallback": "raw"},
         )
-
-    bounded_timeout = max(2.0, min(HARD_IMAGE_COMPILE_TIMEOUT_SEC, float(timeout_sec)))
 
     try:
         if genai_client_fn is not None:
@@ -1385,7 +1403,7 @@ def _invoke_gemini_multimodal_compiler(
                 response_schema=dict(schema),
                 model_id=resolved_model,
                 api_key=resolved_key,
-                timeout_sec=bounded_timeout,
+                timeout_sec=None,
                 image_parts=image_parts,
             )
             if hasattr(injected, "models") and hasattr(injected.models, "generate_content"):
@@ -1402,7 +1420,6 @@ def _invoke_gemini_multimodal_compiler(
                         "system_instruction": system_prompt,
                         "response_mime_type": "application/json",
                         "response_json_schema": dict(schema),
-                        "temperature": 0.3,
                     },
                 )
                 raw_text = _extract_text_from_genai_response(resp)
@@ -1423,15 +1440,11 @@ def _invoke_gemini_multimodal_compiler(
         default_rest_base = "https://generativelanguage.googleapis.com/v1beta/models"
         if has_sdk and GEMINI_REST_API_BASE == default_rest_base:
             client = genai.Client(api_key=resolved_key, vertexai=False)
-            timeout_ms = max(1000, int(bounded_timeout * 1000))
             cfg_kwargs: Dict[str, Any] = {
                 "system_instruction": system_prompt,
                 "response_mime_type": "application/json",
-                "temperature": 0.3,
             }
             model_fields = getattr(types.GenerateContentConfig, "model_fields", {})
-            if "http_options" in model_fields:
-                cfg_kwargs["http_options"] = types.HttpOptions(timeout=timeout_ms)
             if "response_json_schema" in model_fields:
                 cfg_kwargs["response_json_schema"] = dict(schema)
             else:
@@ -1467,7 +1480,6 @@ def _invoke_gemini_multimodal_compiler(
             user_prompt=user_prompt,
             schema=schema,
             staged_refs=staged_refs,
-            timeout_sec=bounded_timeout,
         )
         return _strip_think_blocks_and_parse_json(raw_text)
 
@@ -1477,7 +1489,7 @@ def _invoke_gemini_multimodal_compiler(
         raise FilmsError(
             "GEMINI_NOT_CONFIGURED",
             f"Gemini authentication/billing error ({exc.code}): {exc}. "
-            "Verify your Gemini API key or switch to Local agy or Raw / Verbatim mode.",
+            "Verify your Gemini API key or switch to another LLM provider or Raw / Verbatim mode.",
             status_code=503,
             details={"suggested_fallback": "raw", "upstream_code": exc.code},
         ) from exc
@@ -1488,19 +1500,9 @@ def _invoke_gemini_multimodal_compiler(
             raise FilmsError(
                 "GEMINI_NOT_CONFIGURED",
                 f"Gemini API rejected compilation (HTTP {f_status} {f_code}): {exc}. "
-                "Verify your Gemini API key or switch to Local agy or Raw / Verbatim mode.",
+                "Verify your Gemini API key or switch to another LLM provider or Raw / Verbatim mode.",
                 status_code=503,
                 details={"suggested_fallback": "raw", "upstream_status": f_status, "upstream_code": f_code},
-            ) from exc
-
-        msg_low = str(exc).lower()
-        if isinstance(exc, TimeoutError) or "timed out" in msg_low or "timeout" in msg_low:
-            raise FilmsError(
-                "PROMPT_COMPILE_TIMEOUT",
-                f"Gemini prompt compilation timed out after {bounded_timeout:.1f}s. "
-                "Retry or switch to Raw / Verbatim mode.",
-                status_code=504,
-                details={"timeout_sec": bounded_timeout, "suggested_fallback": "raw"},
             ) from exc
 
         raise FilmsError(
@@ -1509,6 +1511,131 @@ def _invoke_gemini_multimodal_compiler(
             status_code=502,
             details={"suggested_fallback": "raw"},
         ) from exc
+
+
+def _invoke_universal_image_compiler(
+    *,
+    system_prompt: str,
+    user_prompt: str,
+    schema: Mapping[str, Any],
+    staged_refs: Sequence[Mapping[str, Any]],
+    backend: str,
+    preset: Optional[str] = None,
+    base_url: Optional[str] = None,
+    model_id: Optional[str] = None,
+    api_key: Optional[str] = None,
+    thinking: Optional[str] = None,
+    manual_wire_protocol: Optional[str] = None,
+    cancel_token: Optional[Any] = None,
+    config: Optional[Mapping[str, Any]] = None,
+    env: Optional[Mapping[str, str]] = None,
+    transport_fn: Optional[Callable[..., Any]] = None,
+    subprocess_fn: Optional[Callable[..., Any]] = None,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """
+    Routes Image Studio prompt compilation through `platodoom.llm_providers.invoke_llm_structured_json()`
+    with zero arbitrary compile timeouts, zero hardcoded `temperature`, and full
+    cancellation + warm Colab lease support.
+    """
+    from platodoom.films import FilmsError
+    from platodoom.llm_providers import (
+        LLMProviderError,
+        invoke_llm_structured_json,
+        normalize_provider_spec,
+    )
+
+    eff_env = dict(env) if env is not None else dict(os.environ)
+    eff_base_url = base_url
+    lease_acquired = False
+
+    try:
+        provider_id, norm_preset = normalize_provider_spec(
+            backend,
+            preset=preset,
+            base_url=base_url,
+            model_id=model_id,
+            config=config,
+            env=eff_env,
+        )
+    except LLMProviderError as exc:
+        raise FilmsError(
+            "INVALID_COMPILER_BACKEND",
+            exc.message,
+            status_code=400,
+            details=dict(exc.details or {}),
+        ) from exc
+
+    if provider_id == "openai_compat" and norm_preset == "colab_supervisor" and not eff_base_url and transport_fn is None:
+        from platodoom.episode_compiler import probe_warm_qwen_endpoint
+        from platodoom.leases import acquire_films_llm_lease, release_films_llm_lease
+
+        probe = probe_warm_qwen_endpoint(env=eff_env, timeout_sec=0.65)
+        if not probe.get("available"):
+            raise FilmsError(
+                "WARM_QWEN_UNAVAILABLE",
+                f"Warm Colab Qwen endpoint is offline ({probe.get('reason') or 'unreachable'}).",
+                status_code=503,
+                details={"suggested_fallback": "raw"},
+            )
+        eff_base_url = str(probe.get("endpoint") or "").strip() or None
+        acquire_films_llm_lease(owner="image_prompt_compiler")
+        lease_acquired = True
+
+    image_specs = [
+        {"path": str(rec["staged_path"]), "mime_type": str(rec["mime_type"])}
+        for rec in staged_refs
+    ]
+
+    try:
+        result = invoke_llm_structured_json(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            response_schema=dict(schema),
+            backend=backend,
+            preset=preset,
+            base_url=eff_base_url,
+            model_id=model_id,
+            api_key=api_key,
+            thinking=thinking,
+            images=image_specs,
+            manual_wire_protocol=manual_wire_protocol,
+            cancel_token=cancel_token,
+            config=config,
+            env=eff_env,
+            transport_fn=transport_fn,
+            subprocess_fn=subprocess_fn,
+        )
+    except LLMProviderError as exc:
+        err_details = dict(exc.details or {})
+        err_details.setdefault("suggested_fallback", "raw")
+        err_details.setdefault("provider_id", exc.provider_id)
+        err_details.setdefault("model_id", exc.model_id)
+        raise FilmsError(
+            exc.code,
+            exc.message,
+            status_code=exc.status_code,
+            details=err_details,
+        ) from exc
+    finally:
+        if lease_acquired:
+            from platodoom.leases import release_films_llm_lease
+
+            release_films_llm_lease(owner="image_prompt_compiler")
+
+    parsed = (
+        dict(result.parsed_json)
+        if isinstance(result.parsed_json, Mapping)
+        else _strip_think_blocks_and_parse_json(result.content)
+    )
+    telemetry = {
+        "provider_id": result.provider_id,
+        "preset_id": result.preset_id,
+        "model_id": result.model_id,
+        "lane": result.lane,
+        "thinking_applied": result.thinking_applied,
+        "wire_control_used": result.wire_control_used,
+    }
+    return parsed, telemetry
 
 
 # ---------------------------------------------------------------------------
@@ -1742,27 +1869,51 @@ def compile_qwen_image_prompt(
     transparent_background: bool = False,
     resolution_tier: str = "2k",
     backend: Optional[str] = None,
+    preset: Optional[str] = None,
+    base_url: Optional[str] = None,
+    model_id: Optional[str] = None,
+    api_key: Optional[str] = None,
+    thinking: Optional[str] = None,
+    manual_wire_protocol: Optional[str] = None,
+    cancel_token: Optional[Any] = None,
     store: Optional[Any] = None,
     config: Optional[Mapping[str, Any]] = None,
     env: Optional[Mapping[str, str]] = None,
-    timeout_sec: float = HARD_IMAGE_COMPILE_TIMEOUT_SEC,
+    timeout_sec: Optional[float] = None,
+    transport_fn: Optional[Callable[..., Any]] = None,
+    subprocess_fn: Optional[Callable[..., Any]] = None,
     agy_runner_fn: Optional[Callable[..., Any]] = None,
     genai_client_fn: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
     """
-    Compiles a user prompt + `0..10` ordered GCS reference images locally into
+    Compiles a user prompt + `0..10` ordered GCS reference images into
     authoritative `Qwen/Qwen-Image-2.1` prompt syntax with:
-      - Fail-fast input validation before any GCS/disk/LLM I/O
+      - Fail-fast input & reference-path validation before any GCS/disk/LLM I/O
+      - Dynamic prompt loading from `platodoom/films_prompts/qwen_image_2_1_{t2i,edit}.md`
+        (`500 PROMPT_FILE_MISSING` if missing)
+      - Pre-flight vision capability gate (`422 VISION_NOT_SUPPORTED`) BEFORE
+        downloading any reference image from GCS (zero wasted bandwidth on text-only models)
+      - Universal LLM provider routing (`platodoom.llm_providers.invoke_llm_structured_json`)
+        with zero arbitrary compile wall-clock timeouts and full `CancellationToken` support
       - Read-only GCS staging + `<= 1,048,576` px downscaling inside an isolated `0o700` temp dir
-      - Unconditional `try/finally` scratch cleanup (0 leaked files on success, timeout, or error)
-      - Hard `60.0s` wall-clock ceiling shared across staging, attempt 1, and max 1 bounded repair retry
-      - Zero silent fallback to raw prompt on any failure
+      - Unconditional `try/finally` scratch cleanup (0 leaked files on success or error)
+      - Max 1 bounded structural repair retry + zero silent fallback to raw prompt
       - Post-compile idempotent RGBA wrapper and deterministic `Auto` canvas dimension resolution
     """
     from platodoom.films import FilmsError, FilmsValidationError
     from platodoom.image_studio import format_rgba_effective_prompt
+    from platodoom.llm_providers import (
+        LLMProviderError,
+        normalize_provider_spec,
+        probe_model_capabilities,
+        resolve_provider,
+        resolve_provider_credential,
+        validate_preflight_capabilities,
+    )
 
+    _ = timeout_sec  # Deprecated no-op (FS-050 §3.5: zero arbitrary compile timeouts)
     t0 = time.perf_counter()
+    eff_env = dict(env) if env is not None else dict(os.environ)
 
     # 1) Fail-fast input validation before any GCS, disk, or LLM work
     if not isinstance(prompt, str) or not prompt.strip():
@@ -1807,23 +1958,122 @@ def compile_qwen_image_prompt(
         )
 
     if backend is None or (isinstance(backend, str) and not backend.strip()):
-        eff_backend = DEFAULT_COMPILER_BACKEND
-    elif isinstance(backend, str) and backend.strip().lower() in VALID_COMPILER_BACKENDS:
-        eff_backend = backend.strip().lower()
+        if agy_runner_fn is not None:
+            eff_backend = "agy-local"
+        elif genai_client_fn is not None:
+            eff_backend = "gemini"
+        else:
+            eff_backend = DEFAULT_COMPILER_BACKEND
+        norm_provider, _norm_preset = normalize_provider_spec(
+            eff_backend,
+            preset=preset,
+            base_url=base_url,
+            model_id=model_id,
+            config=config,
+            env=eff_env,
+        )
+    elif isinstance(backend, str):
+        eff_backend = backend.strip()
+        try:
+            norm_provider, _norm_preset = normalize_provider_spec(
+                eff_backend,
+                preset=preset,
+                base_url=base_url,
+                model_id=model_id,
+                config=config,
+                env=eff_env,
+            )
+        except LLMProviderError as exc:
+            raise FilmsValidationError(
+                "INVALID_COMPILER_BACKEND",
+                exc.message,
+                status_code=400,
+                details=dict(exc.details or {}),
+            ) from exc
     else:
         raise FilmsValidationError(
             "INVALID_COMPILER_BACKEND",
-            f"Unsupported compiler backend '{backend}'. Expected one of {VALID_COMPILER_BACKENDS}.",
+            f"Unsupported compiler backend '{backend}'.",
             status_code=400,
         )
 
-    eff_timeout = min(HARD_IMAGE_COMPILE_TIMEOUT_SEC, max(2.0, float(timeout_sec or HARD_IMAGE_COMPILE_TIMEOUT_SEC)))
-    deadline = t0 + eff_timeout
     n_refs = len(raw_refs)
     mode = "t2i" if n_refs == 0 else ("single_edit" if n_refs == 1 else "multi_ref")
-    system_prompt = QWEN_IMAGE_2_1_T2I_SYSTEM_PROMPT if n_refs == 0 else QWEN_IMAGE_2_1_EDIT_SYSTEM_PROMPT
 
-    # 2) Isolated 0o700 scratch dir with unconditional cleanup
+    # Validate reference path syntax purely in memory BEFORE capability probes or GCS I/O
+    validated_ref_specs: List[Dict[str, Any]] = _validate_reference_specs_only(raw_refs) if n_refs >= 1 else []
+
+    # 2) Dynamic prompt file load (fail-fast 500 PROMPT_FILE_MISSING if deleted)
+    system_prompt = _load_qwen_image_system_prompt(n_refs, env=eff_env)
+
+    # 3) Pre-flight cancellation + vision capability gate BEFORE GCS download (EC-04)
+    use_agy_hook = (agy_runner_fn is not None) and (norm_provider in ("agy_local", "auto"))
+    use_gemini_hook = (genai_client_fn is not None) and (
+        norm_provider == "gemini" or (norm_provider == "auto" and not use_agy_hook)
+    )
+    use_legacy_hook = use_agy_hook or use_gemini_hook
+    resolved_lane: str = "cli" if use_agy_hook else "api"
+    if not use_legacy_hook:
+        if cancel_token is not None and hasattr(cancel_token, "raise_if_cancelled"):
+            try:
+                cancel_token.raise_if_cancelled()
+            except LLMProviderError as exc:
+                raise FilmsError(
+                    exc.code,
+                    exc.message,
+                    status_code=exc.status_code,
+                    details=dict(exc.details or {}),
+                ) from exc
+        try:
+            resolved_provider = resolve_provider(
+                eff_backend,
+                preset=preset,
+                base_url=base_url,
+                model_id=model_id,
+                config=config,
+                env=eff_env,
+            )
+            resolved_lane = resolved_provider.lane
+            if n_refs >= 1 and resolved_provider.lane == "api":
+                eff_api_key, _ = resolve_provider_credential(
+                    resolved_provider.provider_id,
+                    preset_id=resolved_provider.preset_id,
+                    explicit_api_key=api_key,
+                    config=config,
+                    env=eff_env,
+                )
+                desc = probe_model_capabilities(
+                    resolved_provider.provider_id,
+                    resolved_provider.model_id,
+                    preset_id=resolved_provider.preset_id,
+                    base_url=resolved_provider.base_url,
+                    api_key=eff_api_key,
+                    executable_path=resolved_provider.executable_path,
+                    config=config,
+                    env=eff_env,
+                    transport_fn=transport_fn,
+                    subprocess_fn=subprocess_fn,
+                    cancel_token=cancel_token,
+                )
+                validate_preflight_capabilities(
+                    desc,
+                    thinking=thinking if thinking is not None else resolved_provider.default_thinking,
+                    has_images=True,
+                    manual_wire_protocol=manual_wire_protocol,
+                )
+        except LLMProviderError as exc:
+            err_details = dict(exc.details or {})
+            err_details.setdefault("suggested_fallback", "raw")
+            err_details.setdefault("provider_id", exc.provider_id)
+            err_details.setdefault("model_id", exc.model_id)
+            raise FilmsError(
+                exc.code,
+                exc.message,
+                status_code=exc.status_code,
+                details=err_details,
+            ) from exc
+
+    # 4) Isolated 0o700 scratch dir with unconditional cleanup
     tmp_dir = tempfile.mkdtemp(prefix="platodoom_qwen21_compile_")
     try:
         os.chmod(tmp_dir, 0o700)
@@ -1833,74 +2083,83 @@ def compile_qwen_image_prompt(
     try:
         staged_refs: List[Dict[str, Any]] = []
         if n_refs >= 1:
-            staged_refs = _stage_references_for_compilation(store, raw_refs, tmp_dir)
+            staged_refs = _stage_references_for_compilation(
+                store,
+                raw_refs,
+                tmp_dir,
+                validated_specs=validated_ref_specs,
+            )
+
+        last_telemetry: Dict[str, Any] = {}
 
         def _invoke_once(user_prompt_text: str) -> Dict[str, Any]:
-            remaining = deadline - time.perf_counter()
-            if remaining <= 0.25:
-                raise FilmsError(
-                    "PROMPT_COMPILE_TIMEOUT",
-                    f"Prompt compilation exceeded hard {eff_timeout:.1f}s wall-clock ceiling.",
-                    status_code=504,
-                    details={"timeout_sec": eff_timeout, "suggested_fallback": "raw"},
-                )
-            if eff_backend == "agy-local":
+            if use_agy_hook:
                 return _invoke_agy_local_compiler(
                     system_prompt=system_prompt,
                     user_prompt=user_prompt_text,
                     schema=QWEN_IMAGE_2_1_COMPILE_JSON_SCHEMA,
                     tmp_dir=tmp_dir,
                     staged_refs=staged_refs,
-                    timeout_sec=remaining,
-                    env=env,
+                    env=eff_env,
                     agy_runner_fn=agy_runner_fn,
                 )
-            return _invoke_gemini_multimodal_compiler(
+            if use_gemini_hook:
+                return _invoke_gemini_multimodal_compiler(
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt_text,
+                    schema=QWEN_IMAGE_2_1_COMPILE_JSON_SCHEMA,
+                    staged_refs=staged_refs,
+                    config=config,
+                    env=eff_env,
+                    genai_client_fn=genai_client_fn,
+                )
+            parsed_out, telem = _invoke_universal_image_compiler(
                 system_prompt=system_prompt,
                 user_prompt=user_prompt_text,
                 schema=QWEN_IMAGE_2_1_COMPILE_JSON_SCHEMA,
                 staged_refs=staged_refs,
-                timeout_sec=remaining,
+                backend=eff_backend,
+                preset=preset,
+                base_url=base_url,
+                model_id=model_id,
+                api_key=api_key,
+                thinking=thinking,
+                manual_wire_protocol=manual_wire_protocol,
+                cancel_token=cancel_token,
                 config=config,
-                env=env,
-                genai_client_fn=genai_client_fn,
+                env=eff_env,
+                transport_fn=transport_fn,
+                subprocess_fn=subprocess_fn,
             )
+            last_telemetry.clear()
+            last_telemetry.update(telem)
+            return parsed_out
+
+        include_cli_paths = (resolved_lane == "cli")
+        use_rel_cli_paths = include_cli_paths and (not use_agy_hook)
 
         user_prompt_1 = _build_compiler_user_prompt(
             raw_prompt=raw_prompt,
             staged_refs=staged_refs,
             transparent_background=transparent_background,
             resolution_tier=eff_tier,
-            include_file_paths=(eff_backend == "agy-local"),
+            include_file_paths=include_cli_paths,
+            use_relative_cli_image_paths=use_rel_cli_paths,
         )
 
         parsed_1 = _invoke_once(user_prompt_1)
         normalized, violations = _normalize_and_validate_compiled_output(parsed_1, reference_count=n_refs)
         repaired = False
 
-        # 3) Bounded 1-retry structural repair if any hard Qwen-Image-2.1 rule failed
+        # 5) Bounded 1-retry structural repair if any hard Qwen-Image-2.1 rule failed
         if violations:
-            remaining_for_repair = deadline - time.perf_counter()
-            if remaining_for_repair <= 2.0:
-                raise FilmsError(
-                    "PROMPT_COMPILE_TIMEOUT",
-                    "Compiled prompt violated Qwen-Image-2.1 rules and insufficient budget remained for repair retry. "
-                    "Retry or switch to Raw / Verbatim mode.",
-                    status_code=504,
-                    details={
-                        "violations": violations,
-                        "violation_codes": [v["code"] for v in violations],
-                        "compiler_backend": eff_backend,
-                        "suggested_fallback": "raw",
-                    },
-                )
-
             user_prompt_repair = _build_compiler_user_prompt(
                 raw_prompt=raw_prompt,
                 staged_refs=staged_refs,
                 transparent_background=transparent_background,
                 resolution_tier=eff_tier,
-                include_file_paths=(eff_backend == "agy-local"),
+                include_file_paths=include_cli_paths,
+                use_relative_cli_image_paths=use_rel_cli_paths,
                 repair_violations=violations,
                 previous_output=normalized,
             )
@@ -1936,7 +2195,7 @@ def compile_qwen_image_prompt(
         lint_out = lint_qwen_image_prompt(compiled_prompt, reference_count=n_refs)
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
-        return {
+        response: Dict[str, Any] = {
             "ok": True,
             "mode": mode,
             "raw_prompt": raw_prompt,
@@ -1951,5 +2210,12 @@ def compile_qwen_image_prompt(
             "repaired": repaired,
             "elapsed_ms": elapsed_ms,
         }
+        if last_telemetry:
+            response["provider_id"] = last_telemetry.get("provider_id")
+            response["preset_id"] = last_telemetry.get("preset_id")
+            response["model_id"] = last_telemetry.get("model_id")
+            response["thinking_applied"] = last_telemetry.get("thinking_applied")
+            response["wire_control_used"] = last_telemetry.get("wire_control_used")
+        return response
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)

@@ -202,7 +202,7 @@ class TestFS040Part2LinterAndColdImport(unittest.TestCase):
 
         with self.assertRaises(FilmsValidationError) as ctx_n:
             ipc.lint_qwen_image_prompt("ok", reference_count=11)
-        self.assertEqual(ctx_n.exception.code, "INVALID_REFERENCE_COUNT")
+        self.assertEqual(ctx_n.exception.code, "TOO_MANY_REFERENCE_IMAGES")
 
         with self.assertRaises(FilmsValidationError) as ctx_b:
             ipc.lint_qwen_image_prompt("ok", reference_count=True)  # type: ignore[arg-type]
@@ -252,7 +252,9 @@ class TestFS040Part2PromptCompilerContracts(unittest.TestCase):
             "GEMINI_API_KEY": "test-gemini-key-123",
         }
         st = ipc.get_image_compiler_backends_status(config={}, env=env_both)
-        self.assertEqual(st["default_backend"], "agy-local")
+        self.assertEqual(st["default_backend"], "auto")
+        self.assertIn("providers", st)
+        self.assertIn("auto_resolution", st)
         self.assertFalse(st["backends"]["agy-local"]["available"])
         self.assertTrue(st["backends"]["gemini"]["available"])
         self.assertEqual(st["backends"]["gemini"]["key_source"], "env:GEMINI_API_KEY")
@@ -478,7 +480,9 @@ class TestFS040Part2PromptCompilerContracts(unittest.TestCase):
             self.assertEqual(check_rgba.mode, "RGBA")
 
     def test_06_fail_fast_error_codes_agy_unavailable_gemini_unconfigured_timeout_malformed(self) -> None:
-        # 1) Missing agy binary -> 503 AGY_UNAVAILABLE
+        from platodoom.llm_providers import CancellationToken
+
+        # 1) Missing agy binary -> 503 NO_LLM_COMPILER_CONFIGURED
         with self.assertRaises(FilmsError) as ctx_agy:
             ipc.compile_qwen_image_prompt(
                 prompt="red lantern",
@@ -486,10 +490,10 @@ class TestFS040Part2PromptCompilerContracts(unittest.TestCase):
                 env={"PATH": "", "HOME": self.tmp_home.name},
             )
         self.assertEqual(ctx_agy.exception.status_code, 503)
-        self.assertEqual(ctx_agy.exception.code, "AGY_UNAVAILABLE")
+        self.assertEqual(ctx_agy.exception.code, "NO_LLM_COMPILER_CONFIGURED")
         self.assertEqual(ctx_agy.exception.details.get("suggested_fallback"), "raw")
 
-        # 2) Missing Gemini key -> 503 GEMINI_NOT_CONFIGURED
+        # 2) Missing Gemini key -> 401 PROVIDER_AUTH_ERROR
         with self.assertRaises(FilmsError) as ctx_gem:
             ipc.compile_qwen_image_prompt(
                 prompt="red lantern",
@@ -497,10 +501,10 @@ class TestFS040Part2PromptCompilerContracts(unittest.TestCase):
                 config={},
                 env={"PATH": "", "HOME": self.tmp_home.name, "PLATODOOM_HOME": self.tmp_home.name},
             )
-        self.assertEqual(ctx_gem.exception.status_code, 503)
-        self.assertEqual(ctx_gem.exception.code, "GEMINI_NOT_CONFIGURED")
+        self.assertEqual(ctx_gem.exception.status_code, 401)
+        self.assertEqual(ctx_gem.exception.code, "PROVIDER_AUTH_ERROR")
 
-        # 3) Gemini HTTP 403 -> immediate 503 GEMINI_NOT_CONFIGURED (0 retries)
+        # 3) Gemini HTTP 403 -> immediate 503 GEMINI_NOT_CONFIGURED (0 retries) on legacy genai_client_fn hook
         gem_calls = {"n": 0}
 
         def failing_403_gemini(**_kwargs: Any) -> Any:
@@ -520,19 +524,18 @@ class TestFS040Part2PromptCompilerContracts(unittest.TestCase):
         self.assertEqual(ctx_403.exception.code, "GEMINI_NOT_CONFIGURED")
         self.assertEqual(gem_calls["n"], 1)
 
-        # 4) Timeout -> 504 PROMPT_COMPILE_TIMEOUT
-        def timeout_agy(*_args: Any, **_kwargs: Any) -> Any:
-            raise subprocess.TimeoutExpired(cmd=["agy"], timeout=5.0)
-
-        with self.assertRaises(FilmsError) as ctx_to:
+        # 4) Explicit operator cancellation via CancellationToken -> 499 LLM_REQUEST_CANCELLED (zero arbitrary compile timeouts)
+        tok = CancellationToken()
+        tok.cancel("operator cancelled compile")
+        with self.assertRaises(FilmsError) as ctx_cancel:
             ipc.compile_qwen_image_prompt(
                 prompt="red lantern",
-                backend="agy-local",
-                env=self.env,
-                agy_runner_fn=timeout_agy,
+                backend="gemini",
+                env={**self.env, "GEMINI_API_KEY": "fake-key"},
+                cancel_token=tok,
             )
-        self.assertEqual(ctx_to.exception.status_code, 504)
-        self.assertEqual(ctx_to.exception.code, "PROMPT_COMPILE_TIMEOUT")
+        self.assertEqual(ctx_cancel.exception.status_code, 499)
+        self.assertEqual(ctx_cancel.exception.code, "LLM_REQUEST_CANCELLED")
 
         # 5) Malformed non-JSON stdout -> 502 PROMPT_COMPILE_FAILED
         def malformed_agy(*_args: Any, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
@@ -561,77 +564,63 @@ class TestFS040Part2PromptCompilerContracts(unittest.TestCase):
         self.assertEqual(ctx_ref.exception.code, "REFERENCE_NOT_FOUND")
 
     def test_07_gemini_rest_multimodal_inline_data_and_posix_process_group_timeout(self) -> None:
-        # 1) Verify REST fallback sends real inlineData base64 image parts for N >= 1
+        # 1) Verify universal Gemini provider path sends real inlineData base64 image parts for N >= 1
+        #    with zero hardcoded temperature and unbounded generation read timeout (timeout_sec=None).
         captured_rest_body: Dict[str, Any] = {}
 
-        class _FakeResp:
-            def __enter__(self) -> "_FakeResp":
-                return self
-
-            def __exit__(self, *_a: Any) -> bool:
-                return False
-
-            def read(self) -> bytes:
-                return json.dumps(
+        def _fake_transport(
+            method: str,
+            url: str,
+            headers: Any = None,
+            json_body: Any = None,
+            timeout_sec: Any = None,
+            **_kw: Any,
+        ) -> Tuple[int, Dict[str, str], Any]:
+            if method == "GET":
+                return 200, {}, {"models": [{"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]}]}
+            captured_rest_body["payload"] = json_body
+            captured_rest_body["timeout"] = timeout_sec
+            return 200, {}, {
+                "candidates": [
                     {
-                        "candidates": [
-                            {
-                                "content": {
-                                    "parts": [
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps(
                                         {
-                                            "text": json.dumps(
-                                                {
-                                                    "rewritten_prompt": (
-                                                        "Change the person's coat to deep charcoal wool, keeping facial "
-                                                        "identity, hair, pose, and background unchanged."
-                                                    ),
-                                                    "wh_ratio": "",
-                                                    "ratio_follow": "<image1>",
-                                                }
-                                            )
+                                            "rewritten_prompt": (
+                                                "Change the person's coat to deep charcoal wool, keeping facial "
+                                                "identity, hair, pose, and background unchanged."
+                                            ),
+                                            "wh_ratio": "",
+                                            "ratio_follow": "<image1>",
                                         }
-                                    ]
+                                    )
                                 }
-                            }
-                        ]
+                            ]
+                        }
                     }
-                ).encode("utf-8")
+                ]
+            }
 
-        def _fake_urlopen(req: Any, timeout: float = 10.0) -> _FakeResp:
-            captured_rest_body["payload"] = json.loads(req.data.decode("utf-8"))
-            captured_rest_body["timeout"] = timeout
-            return _FakeResp()
-
-        with mock.patch("platodoom.gemini_compiler.GEMINI_REST_API_BASE", "http://127.0.0.1:9/v1beta/models"), mock.patch(
-            "urllib.request.urlopen", side_effect=_fake_urlopen
-        ):
-            res = ipc.compile_qwen_image_prompt(
-                prompt="make coat charcoal wool",
-                references=[{"gcs_object_path": "refs/people/hero.png"}],
-                backend="gemini",
-                store=self.image_store,
-                env={**self.env, "GEMINI_API_KEY": "fake-rest-key"},
-            )
+        res = ipc.compile_qwen_image_prompt(
+            prompt="make coat charcoal wool",
+            references=[{"gcs_object_path": "refs/people/hero.png"}],
+            backend="gemini",
+            model_id="gemini-2.5-flash",
+            store=self.image_store,
+            env={**self.env, "GEMINI_API_KEY": "fake-rest-key"},
+            transport_fn=_fake_transport,
+        )
         self.assertTrue(res["ok"])
+        self.assertIsNone(captured_rest_body["timeout"])
+        gen_cfg = captured_rest_body["payload"].get("generationConfig") or {}
+        self.assertNotIn("temperature", gen_cfg)
         parts = captured_rest_body["payload"]["contents"][0]["parts"]
         inline_parts = [p["inlineData"] for p in parts if isinstance(p, dict) and "inlineData" in p]
         self.assertEqual(len(inline_parts), 1)
         self.assertEqual(inline_parts[0]["mimeType"], "image/png")
         self.assertEqual(base64.b64decode(inline_parts[0]["data"]), self.small_rgb)
-
-        # 2) Verify production subprocess.Popen path terminates isolated POSIX process group cleanly on timeout
-        fake_agy_bin = Path(self.tmp_home.name) / "slow_fake_agy.py"
-        fake_agy_bin.write_text("#!/usr/bin/env python3\nimport time\ntime.sleep(30)\n", encoding="utf-8")
-        os.chmod(fake_agy_bin, 0o755)
-        with self.assertRaises(FilmsError) as ctx_real_to:
-            ipc.compile_qwen_image_prompt(
-                prompt="red lantern",
-                backend="agy-local",
-                env={**self.env, "PLATODOOM_AGY_BIN": str(fake_agy_bin)},
-                timeout_sec=2.0,
-            )
-        self.assertEqual(ctx_real_to.exception.status_code, 504)
-        self.assertEqual(ctx_real_to.exception.code, "PROMPT_COMPILE_TIMEOUT")
 
 
 class TestFS040Part2LoopbackApiAndUi(unittest.TestCase):
@@ -769,7 +758,7 @@ class TestFS040Part2LoopbackApiAndUi(unittest.TestCase):
         self.assertEqual(st_s, 200)
         b_s = json.loads(raw_s)
         self.assertIn("compiler_backends", b_s)
-        self.assertEqual(b_s["compiler_backends"]["default_backend"], "agy-local")
+        self.assertEqual(b_s["compiler_backends"]["default_backend"], "auto")
         self.assertIn("agy-local", b_s["compiler_backends"]["backends"])
         self.assertTrue(b_s["compiler_backends"]["backends"]["gemini"]["available"])
         self.assertEqual(b_s["backend"], "comfyui")

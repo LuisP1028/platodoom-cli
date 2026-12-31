@@ -1323,24 +1323,26 @@ class TestChannelsFlatAndStructuredVoiceCompatibility(unittest.TestCase):
             "sir galahad",
         )
 
-        # normalize_voice_references & validate_episode_assets_on_gcs accept both flat & structured
-        norm = plato_channels.normalize_voice_references(
-            [
-                {"voice_id": "sir_galahad", "name": "master_ref.wav", "duration_sec": 6.0},
-                {"name": "hero_flat.wav", "duration_sec": 6.0},
-            ]
-        )
-        self.assertEqual(norm[0]["object_path"], "refs/voices/sir_galahad/master_ref.wav")
-        self.assertEqual(norm[1]["object_path"], "refs/voices/hero_flat.wav")
+        # FS-050 §3.4: Episode video manifests reject retired video voice refs fail-fast (0 video voice refs,
+        # RETIRED_VOICE_MODE), while standalone Voice Studio listing & storage above remain 100% intact.
+        legacy_voice_items = [
+            {"voice_id": "sir_galahad", "object_path": "refs/voices/sir_galahad/master_ref.wav", "name": "master_ref.wav", "duration_sec": 6.0},
+            {"object_path": "refs/voices/hero_flat.wav", "name": "hero_flat.wav", "duration_sec": 6.0},
+        ]
+        with self.assertRaises(FilmsValidationError) as ctx_cap:
+            plato_channels.normalize_voice_references(legacy_voice_items)
+        self.assertEqual(ctx_cap.exception.code, "REF_CONTEXT_OVERFLOW")
 
-        val_res = self.ch_store.validate_episode_assets_on_gcs(
-            {
-                "channel_id": "knightcore",
-                "assets": {"subjects": [], "items": [], "sets": [], "voices": norm},
-                "clips": [],
-            }
-        )
-        self.assertTrue(val_res["ok"])
+        with self.assertRaises(FilmsValidationError) as ctx_ret:
+            self.ch_store.validate_episode_assets_on_gcs(
+                {
+                    "channel_id": "knightcore",
+                    "assets": {"subjects": [], "items": [], "sets": [], "voices": legacy_voice_items},
+                    "clips": [],
+                }
+            )
+        self.assertEqual(ctx_ret.exception.code, "RETIRED_VOICE_MODE")
+        self.assertEqual(ctx_ret.exception.status_code, 400)
 
 
 # ---------------------------------------------------------------------------

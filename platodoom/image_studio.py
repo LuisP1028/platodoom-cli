@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+import json
 import math
 import os
 from pathlib import Path
@@ -31,6 +32,7 @@ import struct
 import threading
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+import urllib.parse
 
 from platodoom.channels import VALID_ASSET_SUBFOLDERS
 from platodoom.films import (
@@ -39,11 +41,11 @@ from platodoom.films import (
     FilmsValidationError,
     MAX_UPLOAD_FILE_BYTES,
     VALID_CONFLICT_POLICIES,
-    VALID_REF_CATEGORIES,
     inspect_image_payload,
     sanitize_reference_filename,
 )
-from platodoom.gcs_storage import FilmsGCSStore, GCSStorageError
+from platodoom.gcs_storage import FilmsGCSStore, GCSStorageError, validate_gcs_object_path
+from platodoom.visual_styles import validate_stylized_promotion_provenance
 
 # ---------------------------------------------------------------------------
 # Authoritative Qwen/Qwen-Image-2.1 & Image Studio Domain Constants (§2, §4.1)
@@ -58,7 +60,11 @@ INBOX_PREFIX: str = "image_studio/inbox/"
 JOBS_PREFIX: str = "image_studio/jobs/"
 UPLOADS_PREFIX: str = "image_studio/uploads/"
 LAUNCHERS_PREFIX: str = "image_studio/launchers/"
-ALLOWED_MEDIA_PROXY_PREFIXES: Tuple[str, ...] = ("image_studio/", "refs/")
+ALLOWED_MEDIA_PROXY_PREFIXES: Tuple[str, ...] = ("image_studio/", "refs/", "channels/")
+VALID_REF_CATEGORIES: Tuple[str, ...] = ("people", "scenes", "assets", "styles", "state_variants")
+_CHANNEL_SET_PATH_RE = re.compile(r"^channels/([a-z0-9][a-z0-9_-]{1,63})/sets/([^/\x00-\x1f\x7f]+)$")
+_STATE_VARIANT_ENTITY_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,79}$")
+_STATE_VARIANT_HASH_RE = re.compile(r"^[0-9a-f]{8,64}$")
 
 DIM_MULTIPLE: int = 32
 MIN_SIDE_PX: int = 512
@@ -96,7 +102,32 @@ VALID_WEIGHT_PRECISIONS: Tuple[str, ...] = ("bf16", "int8_convrot", "auto")
 DEFAULT_WEIGHT_PRECISION: str = "bf16"
 VALID_PROMPT_MODES: Tuple[str, ...] = ("compiled", "raw")
 DEFAULT_PROMPT_MODE: str = "raw"
-VALID_COMPILER_BACKENDS: Tuple[str, ...] = ("agy-local", "gemini")
+VALID_COMPILER_BACKENDS: Tuple[str, ...] = (
+    "auto",
+    "agy-local",
+    "hf_router",
+    "hf-router",
+    "openai_compat",
+    "openai-compat",
+    "anthropic",
+    "gemini",
+    "claude_cli",
+    "claude-cli",
+    "codex_cli",
+    "codex-cli",
+    "gemini_cli",
+    "gemini-cli",
+    "qwen3.8-27b",
+    "openrouter",
+    "openai",
+    "xai",
+    "ollama",
+    "lmstudio",
+    "llamacpp",
+    "mlx",
+    "colab_supervisor",
+    "custom",
+)
 VALID_SAMPLER_NAMES: Tuple[str, ...] = ("euler",)
 DEFAULT_SAMPLER_NAME: str = "euler"
 VALID_SCHEDULERS: Tuple[str, ...] = ("simple",)
@@ -462,11 +493,15 @@ def resolve_and_validate_dimensions(
 
 def validate_media_proxy_path(object_path: str) -> str:
     """
-    Validates a GCS object path for Image Studio media access and reference resolution:
+    Gate 1 — Validates a GCS object path for Image Studio media access and reference resolution (FS-050 §3.3.3):
       - Rejects empty strings, traversal (`..`/`.`), backslashes, leading/trailing `/`,
         double slashes, or control characters with HTTP `400` (`INVALID_MEDIA_PATH`).
-      - Rejects syntactically valid paths outside `image_studio/` and `refs/` with
-        HTTP `403` (`FORBIDDEN_MEDIA_PATH`).
+      - Permits:
+          * `image_studio/<non-empty>`
+          * `refs/<non-empty>` (including `refs/state_variants/<entity_id>/<state_hash>.png`)
+          * strictly 4-segment `channels/<cid>/sets/<filename>`
+      - Rejects all other syntactically safe paths (including non-set `channels/<cid>/*` and
+        nested `channels/<cid>/sets/nested/x.png`) with HTTP `403` (`FORBIDDEN_MEDIA_PATH`).
     """
     if not isinstance(object_path, str):
         raise FilmsValidationError("INVALID_MEDIA_PATH", "Media object path must be a string.", status_code=400)
@@ -481,22 +516,31 @@ def validate_media_proxy_path(object_path: str) -> str:
     if any(seg in ("", ".", "..") for seg in segments):
         raise FilmsValidationError("INVALID_MEDIA_PATH", f"Path traversal is forbidden: '{p}'.", status_code=400)
 
-    matched_prefix = next((pfx for pfx in ALLOWED_MEDIA_PROXY_PREFIXES if p.startswith(pfx)), None)
-    if matched_prefix is None:
-        raise FilmsError(
-            "FORBIDDEN_MEDIA_PATH",
-            f"Access to GCS prefix for '{p}' is forbidden. Only 'image_studio/' and 'refs/' are permitted.",
-            status_code=403,
-        )
-    if len(p) <= len(matched_prefix):
-        raise FilmsValidationError("INVALID_MEDIA_PATH", f"Incomplete media object path: '{p}'.", status_code=400)
-    return p
+    if p.startswith("image_studio/"):
+        if len(p) <= len("image_studio/"):
+            raise FilmsValidationError("INVALID_MEDIA_PATH", f"Incomplete media object path: '{p}'.", status_code=400)
+        return p
+    if p.startswith("refs/"):
+        if len(p) <= len("refs/"):
+            raise FilmsValidationError("INVALID_MEDIA_PATH", f"Incomplete media object path: '{p}'.", status_code=400)
+        return p
+    if _CHANNEL_SET_PATH_RE.fullmatch(p):
+        return p
+
+    raise FilmsError(
+        "FORBIDDEN_MEDIA_PATH",
+        (
+            f"Access to GCS prefix for '{p}' is forbidden. Only 'image_studio/', 'refs/', "
+            "and 4-segment 'channels/<channel_id>/sets/<filename>' are permitted."
+        ),
+        status_code=403,
+    )
 
 
 def derive_reference_source_kind(gcs_object_path: str, explicit_kind: Optional[str] = None) -> str:
-    """Derives and verifies canonical `source_kind` from a validated GCS object path."""
+    """Gate 2 — Derives and verifies canonical `source_kind` from a validated GCS object path (FS-050 §3.3.3)."""
     valid_path = validate_media_proxy_path(gcs_object_path)
-    if valid_path.startswith("refs/"):
+    if valid_path.startswith("refs/") or _CHANNEL_SET_PATH_RE.fullmatch(valid_path):
         derived = "library_ref"
     elif valid_path.startswith(UPLOADS_PREFIX):
         derived = "studio_upload"
@@ -505,7 +549,7 @@ def derive_reference_source_kind(gcs_object_path: str, explicit_kind: Optional[s
     else:
         raise FilmsValidationError(
             "INVALID_REFERENCE_PATH",
-            f"Reference path '{valid_path}' must reside under 'refs/', '{UPLOADS_PREFIX}', or '{JOBS_PREFIX}'.",
+            f"Reference path '{valid_path}' must reside under 'refs/', 'channels/<cid>/sets/', '{UPLOADS_PREFIX}', or '{JOBS_PREFIX}'.",
             status_code=400,
         )
 
@@ -749,14 +793,25 @@ def _validate_non_reference_fields(payload: Mapping[str, Any], ref_count: int) -
     raw_compiler_backend = payload.get("compiler_backend", None)
     if raw_compiler_backend is None or (isinstance(raw_compiler_backend, str) and not raw_compiler_backend.strip()):
         compiler_backend: Optional[str] = None
-    elif not isinstance(raw_compiler_backend, str) or raw_compiler_backend.strip().lower() not in VALID_COMPILER_BACKENDS:
+    elif not isinstance(raw_compiler_backend, str):
         raise FilmsValidationError(
             "INVALID_COMPILER_BACKEND",
-            f"compiler_backend must be null or one of {VALID_COMPILER_BACKENDS} (got {raw_compiler_backend!r}).",
+            f"compiler_backend must be null or a valid LLM provider string (got {raw_compiler_backend!r}).",
             status_code=400,
         )
     else:
-        compiler_backend = raw_compiler_backend.strip().lower()
+        cand_backend = raw_compiler_backend.strip().lower()
+        from platodoom.llm_providers import LLMProviderError, normalize_provider_spec
+
+        try:
+            normalize_provider_spec(cand_backend)
+        except LLMProviderError as exc:
+            raise FilmsValidationError(
+                "INVALID_COMPILER_BACKEND",
+                f"Unsupported compiler_backend {raw_compiler_backend!r}: {exc.message}",
+                status_code=400,
+            ) from exc
+        compiler_backend = cand_backend
 
     raw_ratio_sugg = payload.get("compiler_ratio_suggestion", None)
     if raw_ratio_sugg is None:
@@ -1796,6 +1851,105 @@ class ImageStudioGCSStore:
             "deleted_objects": deleted_objects,
         }
 
+    @staticmethod
+    def _rewrite_object_with_metadata(
+        gcs: Any,
+        src_path: str,
+        dst_path: str,
+        *,
+        conflict_policy: str,
+        custom_metadata: Optional[Mapping[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Zero-download server-side GCS `rewriteTo` copy that atomically persists
+        `custom_metadata` (e.g., `provenance` + `style_label`) in the single `rewriteTo`
+        JSON resource body without downloading any image bytes or editing `gcs_storage.py`.
+        """
+        if not custom_metadata:
+            return gcs.copy_or_move_object(
+                src_path,
+                dst_path,
+                delete_source=False,
+                conflict_policy=conflict_policy,
+            )
+
+        bucket = gcs.require_bucket()
+        valid_src = validate_gcs_object_path(src_path)
+        valid_dst = validate_gcs_object_path(dst_path)
+
+        src_meta = gcs.head_object(valid_src)
+        if src_meta is None:
+            raise GCSStorageError("GCS_NOT_FOUND", f"Source object '{valid_src}' not found.", status_code=404)
+
+        merged_meta: Dict[str, str] = {}
+        existing_cm = (
+            src_meta.get("metadata")
+            if isinstance(src_meta.get("metadata"), Mapping)
+            else src_meta.get("custom_metadata")
+        )
+        if isinstance(existing_cm, Mapping):
+            for k, v in existing_cm.items():
+                if v is not None:
+                    merged_meta[str(k)] = str(v)
+        for k, v in custom_metadata.items():
+            if v is not None:
+                merged_meta[str(k)] = str(v)
+
+        if not (hasattr(gcs, "_resolve_conflict_write") and hasattr(gcs, "_gcs_request") and hasattr(gcs, "api_base")):
+            copied = gcs.copy_or_move_object(
+                valid_src,
+                valid_dst,
+                delete_source=False,
+                conflict_policy=conflict_policy,
+            )
+            if isinstance(copied, dict):
+                copied.setdefault("custom_metadata", dict(merged_meta))
+            return copied
+
+        content_type = str(src_meta.get("content_type") or "image/png").strip() or "image/png"
+        resource_body = json.dumps(
+            {
+                "contentType": content_type,
+                "metadata": merged_meta,
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+
+        def _rewrite_once(target_dst: str, gen_match: Optional[Any]) -> Dict[str, Any]:
+            src_enc = urllib.parse.quote(valid_src, safe="")
+            dst_enc = urllib.parse.quote(target_dst, safe="")
+            b_enc = urllib.parse.quote(bucket, safe="")
+            rewrite_token: Optional[str] = None
+            while True:
+                q: Dict[str, str] = {}
+                if gen_match is not None:
+                    q["ifGenerationMatch"] = str(gen_match)
+                if rewrite_token:
+                    q["rewriteToken"] = rewrite_token
+                qs = f"?{urllib.parse.urlencode(q)}" if q else ""
+                url = f"{gcs.api_base}/b/{b_enc}/o/{src_enc}/rewriteTo/b/{b_enc}/o/{dst_enc}{qs}"
+                _, _, resp = gcs._gcs_request(
+                    "POST",
+                    url,
+                    data=resource_body,
+                    headers={"Content-Type": "application/json; charset=UTF-8"},
+                    timeout=60.0,
+                )
+                if isinstance(resp, Mapping) and resp.get("done") is True:
+                    res_obj = resp.get("resource")
+                    return dict(res_obj) if isinstance(res_obj, Mapping) else {"name": target_dst, "metadata": dict(merged_meta)}
+                next_rt = str(resp.get("rewriteToken") or "").strip() if isinstance(resp, Mapping) else ""
+                if not next_rt:
+                    raise GCSStorageError("GCS_API_ERROR", "GCS rewrite response omitted rewriteToken.", status_code=502)
+                rewrite_token = next_rt
+
+        return gcs._resolve_conflict_write(
+            valid_dst,
+            _rewrite_once,
+            conflict_policy=conflict_policy,
+            if_generation_match=None,
+        )
+
     def promote_output_to_reference_library(
         self,
         job_id: str,
@@ -1805,11 +1959,17 @@ class ImageStudioGCSStore:
         asset_subfolder: Optional[str] = None,
         filename: Optional[str] = None,
         conflict_policy: str = DEFAULT_CONFLICT_POLICY,
+        entity_id: Optional[str] = None,
+        state_hash: Optional[str] = None,
+        provenance: Optional[str] = None,
+        style_label: Optional[str] = None,
+        visual_style: Optional[Mapping[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
-        Performs a zero-download server-side GCS `rewriteTo` copy of a completed
-        job output PNG into `refs/{people,scenes,assets/<sub_folder>,styles}/<file>.png`,
-        preserving lossless RGBA bytes and handling duplicate conflicts cleanly.
+        Gate 3 — Performs a zero-download server-side GCS `rewriteTo` copy of a completed
+        job output PNG into `refs/{people,scenes,assets/<sub_folder>,styles}/<file>.png` or
+        `refs/state_variants/<entity_id>/<state_hash>.png`, enforcing mandatory dual stylized
+        `provenance` + `style_label` metadata (`MISSING_STYLE_LABEL` fail-fast) before copying.
         """
         jid = validate_job_id(job_id)
 
@@ -1837,7 +1997,49 @@ class ImageStudioGCSStore:
             )
 
         sub_norm: Optional[str] = None
-        if cat == "assets":
+        clean_entity_id: Optional[str] = None
+        clean_state_hash: Optional[str] = None
+
+        if cat == "state_variants":
+            if asset_subfolder is not None and str(asset_subfolder).strip():
+                raise FilmsValidationError(
+                    "INVALID_ASSET_SUBFOLDER",
+                    f"asset_subfolder is forbidden for category 'state_variants' (got '{asset_subfolder}').",
+                    status_code=400,
+                )
+            clean_entity_id = str(entity_id or "").strip()
+            if not clean_entity_id or not _STATE_VARIANT_ENTITY_ID_RE.fullmatch(clean_entity_id):
+                raise FilmsValidationError(
+                    "INVALID_ENTITY_ID",
+                    f"state_variants promotion requires entity_id matching {_STATE_VARIANT_ENTITY_ID_RE.pattern} (got {entity_id!r}).",
+                    status_code=400,
+                )
+            raw_hash = str(state_hash or "").strip().lower()
+            if filename is not None and str(filename).strip():
+                raw_fn = str(filename).strip()
+                if "/" in raw_fn or "\\" in raw_fn or ".." in raw_fn or not raw_fn.lower().endswith(".png"):
+                    raise FilmsValidationError(
+                        "INVALID_FILENAME",
+                        f"state_variants filename '{raw_fn}' must be a plain '<state_hash>.png' basename.",
+                        status_code=400,
+                    )
+                fn_stem = raw_fn[:-4].lower()
+                if raw_hash and raw_hash != fn_stem:
+                    raise FilmsValidationError(
+                        "INVALID_STATE_HASH",
+                        f"state_hash '{raw_hash}' does not match filename stem '{fn_stem}'.",
+                        status_code=400,
+                    )
+                raw_hash = raw_hash or fn_stem
+            if not raw_hash or not _STATE_VARIANT_HASH_RE.fullmatch(raw_hash):
+                raise FilmsValidationError(
+                    "INVALID_STATE_HASH",
+                    f"state_variants promotion requires lowercase hex state_hash (8..64 hex chars, got {raw_hash!r}).",
+                    status_code=400,
+                )
+            clean_state_hash = raw_hash
+            target_dir = f"refs/state_variants/{clean_entity_id}"
+        elif cat == "assets":
             sub_raw = str(asset_subfolder).strip().lower() if asset_subfolder is not None and str(asset_subfolder).strip() else "props"
             if sub_raw not in VALID_ASSET_SUBFOLDERS:
                 raise FilmsValidationError(
@@ -1855,6 +2057,46 @@ class ImageStudioGCSStore:
                     status_code=400,
                 )
             target_dir = f"refs/{cat}"
+
+        # Mandatory dual provenance validation BEFORE any GCS copy (EC-12)
+        custom_meta: Optional[Dict[str, str]] = None
+        eff_prov: str = "raw_photo"
+        eff_style_label: str = ""
+        has_provenance_args = (
+            provenance is not None
+            or style_label is not None
+            or visual_style is not None
+        )
+        if has_provenance_args:
+            try:
+                eff_prov, eff_style_label = validate_stylized_promotion_provenance(
+                    provenance,
+                    style_label,
+                    visual_style=visual_style,
+                )
+            except ValueError as exc:
+                raise FilmsValidationError(
+                    "MISSING_STYLE_LABEL",
+                    str(exc),
+                    status_code=400,
+                    details={"provenance": provenance, "style_label": style_label},
+                ) from exc
+            custom_meta = {
+                "provenance": eff_prov,
+                "style_label": eff_style_label,
+            }
+            if cat == "state_variants":
+                assert clean_entity_id is not None and clean_state_hash is not None
+                custom_meta["entity_id"] = clean_entity_id
+                custom_meta["state_hash"] = clean_state_hash
+        elif cat == "state_variants":
+            assert clean_entity_id is not None and clean_state_hash is not None
+            custom_meta = {
+                "provenance": eff_prov,
+                "style_label": eff_style_label,
+                "entity_id": clean_entity_id,
+                "state_hash": clean_state_hash,
+            }
 
         gcs = self._gcs()
         gcs.require_bucket()
@@ -1886,22 +2128,27 @@ class ImageStudioGCSStore:
                 status_code=400,
             )
 
-        default_out_name = str(target_out.get("filename") or Path(src_path).name)
-        raw_name = str(filename).strip() if filename is not None and str(filename).strip() else f"{jid}_{default_out_name}"
-        clean_name = sanitize_reference_filename(raw_name, expected_ext=".png")
-        if not clean_name.lower().endswith(".png"):
-            raise FilmsValidationError(
-                "INVALID_FILENAME",
-                f"Promoted Image Studio output filename '{clean_name}' must use the '.png' extension to preserve lossless RGBA.",
-                status_code=400,
-            )
+        if cat == "state_variants":
+            assert clean_state_hash is not None
+            clean_name = f"{clean_state_hash}.png"
+        else:
+            default_out_name = str(target_out.get("filename") or Path(src_path).name)
+            raw_name = str(filename).strip() if filename is not None and str(filename).strip() else f"{jid}_{default_out_name}"
+            clean_name = sanitize_reference_filename(raw_name, expected_ext=".png")
+            if not clean_name.lower().endswith(".png"):
+                raise FilmsValidationError(
+                    "INVALID_FILENAME",
+                    f"Promoted Image Studio output filename '{clean_name}' must use the '.png' extension to preserve lossless RGBA.",
+                    status_code=400,
+                )
 
         dst_path = f"{target_dir}/{clean_name}"
-        copied = gcs.copy_or_move_object(
+        copied = self._rewrite_object_with_metadata(
+            gcs,
             src_path,
             dst_path,
-            delete_source=False,
             conflict_policy=policy,
+            custom_metadata=custom_meta,
         )
 
         final_dst_path = str(copied.get("object_path") or dst_path)
@@ -1911,10 +2158,15 @@ class ImageStudioGCSStore:
             "output_index": output_index,
             "category": cat,
             "asset_subfolder": sub_norm,
+            "entity_id": clean_entity_id,
+            "state_hash": clean_state_hash,
+            "provenance": eff_prov,
+            "style_label": eff_style_label,
             "source_gcs_path": src_path,
             "destination_gcs_path": final_dst_path,
             "filename": Path(final_dst_path).name,
             "gcs_uri": str(copied.get("gcs_uri") or f"gs://{gcs.require_bucket()}/{final_dst_path}"),
+            "generation": str(copied.get("generation") or ""),
             "conflict_mode": copied.get("mode"),
             "size_bytes": int(copied.get("size_bytes") or target_out.get("size_bytes") or 0),
             "has_alpha": bool(target_out.get("has_alpha", False)),

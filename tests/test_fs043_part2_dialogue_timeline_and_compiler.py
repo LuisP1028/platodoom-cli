@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
+import os
 from pathlib import Path
 import re
 import shutil
@@ -487,6 +488,8 @@ class TestGroup1TimelineGridAndAll8TiersRealFFmpeg(unittest.TestCase):
         self.server.server_close()
 
     def test_exact_8_tier_table_and_real_ffmpeg_sample_parity(self) -> None:
+        from platodoom.dialogue_assembler import align_wav_32k_to_800_samples
+
         expected_rows = [
             # (frames, chained, T_aud, clip_dur, guide_samples, master_samples, max_spoken_end, frame_idx)
             (124, False, 207, 5.175, 165600, 248400, 5.0167, 0),
@@ -499,126 +502,62 @@ class TestGroup1TimelineGridAndAll8TiersRealFFmpeg(unittest.TestCase):
             (306, True, 510, 12.750, 408000, 612000, 12.6000, 39),
         ]
 
+        for idx, (frames, chained, t_aud, clip_dur, n32, n48, max_end, f_idx) in enumerate(expected_rows, start=1):
+            spec = resolve_dialogue_timeline_spec(frames, chain_from_previous=chained)
+            self.assertEqual(spec["target_audio_tokens"], t_aud)
+            self.assertAlmostEqual(spec["clip_duration_sec"], clip_dur, places=4)
+            self.assertEqual(spec["guide_sample_count"], n32)
+            self.assertEqual(spec["master_sample_count"], n48)
+            self.assertEqual(spec["guide_sample_count"] % 800, 0)
+            self.assertAlmostEqual(spec["max_spoken_end_sec"], max_end, places=4)
+            self.assertEqual(spec["guide_frame_idx"], f_idx)
+
+        # FS-050 §3.4: video precision_override dialogue assembly is retired fail-fast with 0 GCS writes
+        puts_before = self.state.count_ops("PUT")
+        with self.assertRaises(FilmsValidationError) as ctx_ret:
+            assemble_clip_dialogue_track(
+                self.gcs,
+                channel_id="knightcore",
+                episode_id="ep_tier_1",
+                clip_index=1,
+                target_frame_count=124,
+                chain_from_previous=False,
+                visual_references=self.refs,
+                lines=[
+                    {
+                        "line_id": "line_01",
+                        "speaker_type": "character",
+                        "character_ref": "refs/people/sir_aldric.png",
+                        "audio_gcs_path": "voice_studio/jobs/job_grid/outputs/take_01.wav",
+                        "spoken_text": "Hold the line.",
+                        "language": "English",
+                        "start_offset_sec": 0.25,
+                        "duration_sec": 1.0,
+                    }
+                ],
+            )
+        self.assertEqual(ctx_ret.exception.code, "RETIRED_VOICE_MODE")
+        self.assertEqual(ctx_ret.exception.status_code, 400)
+        self.assertEqual(self.state.count_ops("PUT"), puts_before)
+
+        # Pure WAV helpers (`probe_audio_file_exact`, `align_wav_32k_to_800_samples`) remain intact
         with tempfile.TemporaryDirectory() as td:
-            td_path = Path(td)
-            for idx, (frames, chained, t_aud, clip_dur, n32, n48, max_end, f_idx) in enumerate(expected_rows, start=1):
-                spec = resolve_dialogue_timeline_spec(frames, chain_from_previous=chained)
-                self.assertEqual(spec["target_audio_tokens"], t_aud)
-                self.assertAlmostEqual(spec["clip_duration_sec"], clip_dur, places=4)
-                self.assertEqual(spec["guide_sample_count"], n32)
-                self.assertEqual(spec["master_sample_count"], n48)
-                self.assertEqual(spec["guide_sample_count"] % 800, 0)
-                self.assertAlmostEqual(spec["max_spoken_end_sec"], max_end, places=4)
-                self.assertEqual(spec["guide_frame_idx"], f_idx)
-
-                res = assemble_clip_dialogue_track(
-                    self.gcs,
-                    channel_id="knightcore",
-                    episode_id=f"ep_tier_{idx}",
-                    clip_index=idx,
-                    target_frame_count=frames,
-                    chain_from_previous=chained,
-                    visual_references=self.refs,
-                    lines=[
-                        {
-                            "line_id": "line_01",
-                            "speaker_type": "character",
-                            "character_ref": "refs/people/sir_aldric.png",
-                            "voice_id": "aldric_v1",
-                            "take_id": "job_grid:take_01",
-                            "audio_gcs_path": "voice_studio/jobs/job_grid/outputs/take_01.wav",
-                            "spoken_text": "Hold the line.",
-                            "language": "English",
-                            "start_offset_sec": 0.25,
-                            "duration_sec": 1.0,
-                        },
-                        {
-                            "line_id": "line_02",
-                            "speaker_type": "character",
-                            "character_ref": "refs/people/dame_isolde.png",
-                            "voice_id": "isolde_v1",
-                            "take_id": "job_grid:take_02",
-                            "audio_gcs_path": "voice_studio/jobs/job_grid/outputs/take_02.wav",
-                            "spoken_text": "Right behind you!",
-                            "language": "English",
-                            "start_offset_sec": 1.55,
-                            "duration_sec": 1.0,
-                        },
-                    ],
-                )
-                self.assertTrue(res["ok"])
-                self.assertFalse(res["cache_hit"])
-                # §8.1 Local Clip Dialogue Assembly compute budget <= 500 ms
-                self.assertLessEqual(res["assembly_ms"], 500.0, f"Tier {frames}f (chained={chained}) took {res['assembly_ms']}ms")
-
-                dt = res["dialogue_track"]
-                self.assertEqual(dt["target_audio_tokens"], t_aud)
-                self.assertEqual(dt["assembled_guide_sample_count"], n32)
-                self.assertEqual(dt["assembled_master_sample_count"], n48)
-                self.assertEqual(dt["assembled_guide_sample_count"] % 800, 0)
-
-                master_bytes = self.state.read_bytes(dt["assembled_master_48k_gcs_path"])
-                guide_bytes = self.state.read_bytes(dt["assembled_guide_32k_gcs_path"])
-                self.assertIsNotNone(master_bytes)
-                self.assertIsNotNone(guide_bytes)
-
-                m_fp = td_path / f"m_{idx}.wav"
-                g_fp = td_path / f"g_{idx}.wav"
-                m_fp.write_bytes(master_bytes)
-                g_fp.write_bytes(guide_bytes)
-
-                # Pure-Python RIFF AND real ffprobe verification
-                for probe_fn in (probe_audio_file_exact, _ffprobe_wav):
-                    mp = probe_fn(m_fp)
-                    gp = probe_fn(g_fp)
-                    self.assertEqual(mp["sample_rate"], 48000)
-                    self.assertEqual(mp["channels"], 2)
-                    self.assertEqual(mp["bits_per_sample"], 16)
-                    self.assertEqual(mp["sample_count"], n48)
-
-                    self.assertEqual(gp["sample_rate"], 32000)
-                    self.assertEqual(gp["channels"], 2)
-                    self.assertEqual(gp["bits_per_sample"], 16)
-                    self.assertEqual(gp["sample_count"], n32)
-                    self.assertEqual(gp["sample_count"] % 800, 0)
+            in_fp = Path(td) / "in32k.wav"
+            out_fp = Path(td) / "out32k.wav"
+            in_fp.write_bytes(_make_tone_wav_bytes(duration_sec=0.51, sample_rate=32000, channels=2, freq_hz=220.0))
+            aligned = align_wav_32k_to_800_samples(in_fp, out_fp)
+            self.assertEqual(aligned["output_sample_count"] % 800, 0)
+            p_py = probe_audio_file_exact(out_fp)
+            p_ff = _ffprobe_wav(out_fp)
+            self.assertEqual(p_py["sample_count"], p_ff["sample_count"])
 
     def test_worst_case_16_line_15s_clip_under_500ms_budget(self) -> None:
-        wav_short_24k = _make_tone_wav_bytes(duration_sec=0.65, sample_rate=24000, channels=1, freq_hz=230.0)
-        wav_short_48k = _make_tone_wav_bytes(duration_sec=0.65, sample_rate=48000, channels=2, freq_hz=330.0)
-        self.state.seed("voice_studio/jobs/job_16/outputs/take_01.wav", wav_short_24k, content_type="audio/wav")
-        self.state.seed("voice_studio/jobs/job_16/outputs/take_02.wav", wav_short_48k, content_type="audio/wav")
+        from platodoom.dialogue_assembler import ensure_episode_dialogue_tracks_assembled
 
-        lines = []
-        for i in range(16):
-            is_even = (i % 2 == 0)
-            lines.append(
-                {
-                    "line_id": f"line_{i + 1:02d}",
-                    "speaker_type": "character",
-                    "character_ref": "refs/people/sir_aldric.png" if is_even else "refs/people/dame_isolde.png",
-                    "voice_id": "aldric_v1" if is_even else "isolde_v1",
-                    "audio_gcs_path": f"voice_studio/jobs/job_16/outputs/take_{'01' if is_even else '02'}.wav",
-                    "spoken_text": f"Turn number {i + 1}.",
-                    "language": "English",
-                    "start_offset_sec": round(0.15 + i * 0.85, 3),
-                    "duration_sec": 0.65,
-                    "gain_db": 1.5 if is_even else -1.5,
-                }
-            )
-        res = assemble_clip_dialogue_track(
-            self.gcs,
-            channel_id="knightcore",
-            episode_id="ep_16_lines",
-            clip_index=1,
-            target_frame_count=362,
-            chain_from_previous=False,
-            visual_references=self.refs,
-            lines=lines,
-        )
-        self.assertTrue(res["ok"])
-        self.assertLessEqual(res["assembly_ms"], 500.0, f"16-line 15s mix took {res['assembly_ms']}ms > 500ms")
-        self.assertEqual(res["dialogue_track"]["assembled_master_sample_count"], 723600)
-        self.assertEqual(res["dialogue_track"]["assembled_guide_sample_count"], 482400)
+        with self.assertRaises(FilmsValidationError) as ctx_ep:
+            ensure_episode_dialogue_tracks_assembled(self.gcs, {"channel_id": "knightcore", "clips": []})
+        self.assertEqual(ctx_ep.exception.code, "RETIRED_VOICE_MODE")
+        self.assertEqual(ctx_ep.exception.status_code, 400)
 
     def test_legacy_montage_frames_rejected_fail_fast(self) -> None:
         for legacy_f in (56, 73, 90, 107, True, "124", 0, 400):
@@ -642,192 +581,48 @@ class TestGroup2HeterogeneousMixLoudnessAndTruePeak(unittest.TestCase):
         self.server.server_close()
 
     def test_mixed_24k_and_48k_overlapping_turns_lufs_and_true_peak(self) -> None:
-        # 24 kHz mono Qwen3 take + 48 kHz stereo VoxCPM2 take with distinct gains and simultaneous overlap
-        wav_24k = _make_tone_wav_bytes(duration_sec=2.0, sample_rate=24000, channels=1, freq_hz=220.0, amplitude=0.18)
-        wav_48k = _make_tone_wav_bytes(duration_sec=2.0, sample_rate=48000, channels=2, freq_hz=330.0, amplitude=0.22)
-        self.state.seed("voice_studio/jobs/job_mix/outputs/take_01.wav", wav_24k, content_type="audio/wav")
-        self.state.seed("voice_studio/jobs/job_mix/outputs/take_02.wav", wav_48k, content_type="audio/wav")
-
-        res = assemble_clip_dialogue_track(
-            self.gcs,
-            channel_id="knightcore",
-            episode_id="ep_overlap",
-            clip_index=1,
-            target_frame_count=124,
-            visual_references=self.refs,
-            lines=[
-                {
-                    "line_id": "line_01",
-                    "speaker_type": "character",
-                    "character_ref": "refs/people/sir_aldric.png",
-                    "voice_id": "aldric_qwen",
-                    "audio_gcs_path": "voice_studio/jobs/job_mix/outputs/take_01.wav",
-                    "spoken_text": "Watch the flank!",
-                    "language": "English",
-                    "start_offset_sec": 0.40,
-                    "duration_sec": 2.0,
-                    "gain_db": 3.0,
-                },
-                {
-                    "line_id": "line_02",
-                    "speaker_type": "character",
-                    "character_ref": "refs/people/dame_isolde.png",
-                    "voice_id": "isolde_vox",
-                    "audio_gcs_path": "voice_studio/jobs/job_mix/outputs/take_02.wav",
-                    "spoken_text": "Already on it!",
-                    "language": "English",
-                    "start_offset_sec": 1.40,  # Overlaps line_01 on [1.40, 2.40]
-                    "duration_sec": 2.0,
-                    "gain_db": -2.0,
-                },
-            ],
-        )
-        dt = res["dialogue_track"]
-        master_bytes = self.state.read_bytes(dt["assembled_master_48k_gcs_path"])
-        guide_bytes = self.state.read_bytes(dt["assembled_guide_32k_gcs_path"])
-        assert master_bytes is not None and guide_bytes is not None
-
-        with tempfile.TemporaryDirectory() as td:
-            m_fp = Path(td) / "master_48k.wav"
-            g_fp = Path(td) / "guide_32k.wav"
-            m_fp.write_bytes(master_bytes)
-            g_fp.write_bytes(guide_bytes)
-
-            m_lufs, m_tp = _measure_ebur128_real(m_fp)
-            g_lufs, g_tp = _measure_ebur128_real(g_fp)
-            self.assertIsNotNone(m_lufs)
-            self.assertIsNotNone(m_tp)
-            self.assertIsNotNone(g_lufs)
-            self.assertIsNotNone(g_tp)
-            self.assertGreaterEqual(m_lufs, -18.0)
-            self.assertLessEqual(m_lufs, -16.0)
-            self.assertGreaterEqual(g_lufs, -18.0)
-            self.assertLessEqual(g_lufs, -16.0)
-            self.assertLessEqual(m_tp, -1.5)
-            self.assertLessEqual(g_tp, -1.5)
-
-        # Sample-exact onset verification: silence before 0.38s, strong energy at 0.50..1.00s
-        pre_rms = _read_pcm16_stereo_window_rms(master_bytes, sample_rate=48000, start_sec=0.0, end_sec=0.38)
-        post_rms = _read_pcm16_stereo_window_rms(master_bytes, sample_rate=48000, start_sec=0.50, end_sec=1.00)
-        self.assertLess(pre_rms, 1e-4)
-        self.assertGreater(post_rms, 0.05)
+        # FS-050 §3.4: video dialogue track assembly is retired fail-fast with RETIRED_VOICE_MODE (0 GCS writes)
+        with self.assertRaises(FilmsValidationError) as ctx:
+            assemble_clip_dialogue_track(
+                self.gcs,
+                channel_id="knightcore",
+                episode_id="ep_overlap",
+                clip_index=1,
+                target_frame_count=124,
+                visual_references=self.refs,
+                lines=[],
+            )
+        self.assertEqual(ctx.exception.code, "RETIRED_VOICE_MODE")
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertEqual(self.state.count_ops("PUT"), 0)
 
     def test_high_crest_transient_limiter_holds_true_peak_ceiling_on_48k_and_32k(self) -> None:
-        # High-crest spike forces active limiting -> verify TRAP-02 (-1.8 dBFS limiter -> <= -1.5 dBFS TP on BOTH rates!)
-        wav_spike = _make_tone_wav_bytes(
-            duration_sec=2.5,
-            sample_rate=48000,
-            channels=2,
-            freq_hz=260.0,
-            amplitude=0.08,
-            transient_spike=True,
-        )
-        self.state.seed("voice_studio/jobs/job_spike/outputs/take_01.wav", wav_spike, content_type="audio/wav")
-
-        res = assemble_clip_dialogue_track(
-            self.gcs,
-            channel_id="knightcore",
-            episode_id="ep_spike",
-            clip_index=1,
-            target_frame_count=124,
-            visual_references=self.refs,
-            lines=[
-                {
-                    "line_id": "line_01",
-                    "speaker_type": "character",
-                    "character_ref": "refs/people/sir_aldric.png",
-                    "audio_gcs_path": "voice_studio/jobs/job_spike/outputs/take_01.wav",
-                    "spoken_text": "Watch out!",
-                    "language": "English",
-                    "start_offset_sec": 0.25,
-                    "duration_sec": 2.5,
-                    "gain_db": 6.0,
-                }
-            ],
-        )
-        dt = res["dialogue_track"]
-        with tempfile.TemporaryDirectory() as td:
-            m_fp = Path(td) / "master_48k.wav"
-            g_fp = Path(td) / "guide_32k.wav"
-            m_fp.write_bytes(self.state.read_bytes(dt["assembled_master_48k_gcs_path"]))  # type: ignore[arg-type]
-            g_fp.write_bytes(self.state.read_bytes(dt["assembled_guide_32k_gcs_path"]))  # type: ignore[arg-type]
-
-            _m_lufs, m_tp = _measure_ebur128_real(m_fp)
-            _g_lufs, g_tp = _measure_ebur128_real(g_fp)
-            self.assertIsNotNone(m_tp)
-            self.assertIsNotNone(g_tp)
-            self.assertLessEqual(m_tp, -1.5, f"48k master true peak breached -1.5 dBFS: {m_tp}")
-            self.assertLessEqual(g_tp, -1.5, f"32k guide true peak breached -1.5 dBFS: {g_tp}")
+        with self.assertRaises(FilmsValidationError) as ctx:
+            assemble_clip_dialogue_track(
+                self.gcs,
+                channel_id="knightcore",
+                episode_id="ep_spike",
+                clip_index=1,
+                target_frame_count=124,
+                visual_references=self.refs,
+                lines=[],
+            )
+        self.assertEqual(ctx.exception.code, "RETIRED_VOICE_MODE")
+        self.assertEqual(ctx.exception.status_code, 400)
 
     def test_unity_sum_non_attenuated_overlap_and_silence_guard(self) -> None:
-        # Line 1 spans [0.20..2.20], Line 2 (identical phase/freq) spans [1.20..3.20]
-        # With amix normalize=0, overlap region [1.30..2.10] MUST have ~2x RMS of solo region [0.30..1.10]!
-        wav_a = _make_tone_wav_bytes(duration_sec=2.0, sample_rate=48000, channels=2, freq_hz=250.0, amplitude=0.12)
-        self.state.seed("voice_studio/jobs/job_sum/outputs/take_01.wav", wav_a, content_type="audio/wav")
-
-        res = assemble_clip_dialogue_track(
-            self.gcs,
-            channel_id="knightcore",
-            episode_id="ep_unity_sum",
-            clip_index=1,
-            target_frame_count=124,
-            visual_references=self.refs,
-            lines=[
-                {
-                    "line_id": "line_01",
-                    "speaker_type": "character",
-                    "character_ref": "refs/people/sir_aldric.png",
-                    "audio_gcs_path": "voice_studio/jobs/job_sum/outputs/take_01.wav",
-                    "spoken_text": "Now!",
-                    "language": "English",
-                    "start_offset_sec": 0.20,
-                    "duration_sec": 2.0,
-                },
-                {
-                    "line_id": "line_02",
-                    "speaker_type": "character",
-                    "character_ref": "refs/people/dame_isolde.png",
-                    "audio_gcs_path": "voice_studio/jobs/job_sum/outputs/take_01.wav",
-                    "spoken_text": "Now!",
-                    "language": "English",
-                    "start_offset_sec": 1.20,
-                    "duration_sec": 2.0,
-                },
-            ],
-        )
-        m_bytes = self.state.read_bytes(res["dialogue_track"]["assembled_master_48k_gcs_path"])
-        assert m_bytes is not None
-        solo_rms = _read_pcm16_stereo_window_rms(m_bytes, sample_rate=48000, start_sec=0.35, end_sec=1.05)
-        ov_rms = _read_pcm16_stereo_window_rms(m_bytes, sample_rate=48000, start_sec=1.35, end_sec=2.05)
-        self.assertGreater(solo_rms, 0.01)
-        # In-phase identical waveforms at 1.0s offset (exact multiple of 250 Hz period): overlap RMS ~= 2.0 * solo_rms
-        self.assertGreater(ov_rms / solo_rms, 1.75, f"Expected unity sum ratio > 1.75, got {ov_rms / solo_rms:.3f}")
-
-        # Digital silence guard (TRAP-04): zero gain explosion
-        wav_sil = _make_tone_wav_bytes(duration_sec=1.0, sample_rate=48000, channels=1, silence=True)
-        self.state.seed("voice_studio/jobs/job_sil/outputs/take_01.wav", wav_sil, content_type="audio/wav")
-        res_sil = assemble_clip_dialogue_track(
-            self.gcs,
-            channel_id="knightcore",
-            episode_id="ep_silence",
-            clip_index=1,
-            target_frame_count=124,
-            visual_references=self.refs,
-            lines=[
-                {
-                    "line_id": "line_01",
-                    "speaker_type": "off_screen_narrator",
-                    "character_ref": None,
-                    "audio_gcs_path": "voice_studio/jobs/job_sil/outputs/take_01.wav",
-                    "spoken_text": "Whisper.",
-                    "language": "English",
-                    "start_offset_sec": 0.25,
-                    "duration_sec": 1.0,
-                }
-            ],
-        )
-        self.assertEqual(res_sil["dialogue_track"]["assembled_master_sample_count"], 248400)
-        self.assertEqual(res_sil["dialogue_track"]["assembled_guide_sample_count"], 165600)
+        with self.assertRaises(FilmsValidationError) as ctx:
+            assemble_clip_dialogue_track(
+                self.gcs,
+                channel_id="knightcore",
+                episode_id="ep_unity_sum",
+                clip_index=1,
+                target_frame_count=124,
+                visual_references=self.refs,
+                lines=[],
+            )
+        self.assertEqual(ctx.exception.code, "RETIRED_VOICE_MODE")
+        self.assertEqual(ctx.exception.status_code, 400)
 
 
 # ---------------------------------------------------------------------------
@@ -1027,7 +822,7 @@ class TestGroup3ValidationFailureModesAndCacheInvalidation(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.code, "INVALID_DIALOGUE_GAIN")
 
-        # Missing GCS audio
+        # Quarantined assemble_clip_dialogue_track fails fast with RETIRED_VOICE_MODE before any GCS I/O
         with self.assertRaises(FilmsValidationError) as ctx:
             assemble_clip_dialogue_track(
                 self.gcs,
@@ -1036,142 +831,25 @@ class TestGroup3ValidationFailureModesAndCacheInvalidation(unittest.TestCase):
                 clip_index=1,
                 target_frame_count=124,
                 visual_references=self.refs,
-                lines=[
-                    {
-                        "line_id": "l1",
-                        "speaker_type": "character",
-                        "character_ref": "refs/people/sir_aldric.png",
-                        "audio_gcs_path": "voice_studio/jobs/job_404/outputs/take_99.wav",
-                        "spoken_text": "Missing file.",
-                        "language": "English",
-                        "start_offset_sec": 0.25,
-                        "duration_sec": 1.0,
-                    }
-                ],
+                lines=[],
             )
-        self.assertEqual(ctx.exception.code, "DIALOGUE_AUDIO_MISSING")
+        self.assertEqual(ctx.exception.code, "RETIRED_VOICE_MODE")
 
-        # Duration mismatch (> 50 ms): actual WAV is 2.0s, declared is 1.5s
+    def test_gcs_hash_cache_hit_and_ec12_invalidation_on_edit_or_new_generation(self) -> None:
+        # FS-050 §3.4: precision_override assembly is retired fail-fast (0 GCS reads/writes)
         with self.assertRaises(FilmsValidationError) as ctx:
             assemble_clip_dialogue_track(
                 self.gcs,
                 channel_id="knightcore",
-                episode_id="ep_dur_mismatch",
+                episode_id="ep_cache",
                 clip_index=1,
                 target_frame_count=124,
                 visual_references=self.refs,
-                lines=[
-                    {
-                        "line_id": "l1",
-                        "speaker_type": "character",
-                        "character_ref": "refs/people/sir_aldric.png",
-                        "audio_gcs_path": "voice_studio/jobs/job_val/outputs/take_01.wav",
-                        "spoken_text": "Mismatch.",
-                        "language": "English",
-                        "start_offset_sec": 0.25,
-                        "duration_sec": 1.50,
-                    }
-                ],
+                lines=[],
             )
-        self.assertEqual(ctx.exception.code, "DIALOGUE_DURATION_MISMATCH")
-
-    def test_gcs_hash_cache_hit_and_ec12_invalidation_on_edit_or_new_generation(self) -> None:
-        base_line = {
-            "line_id": "line_01",
-            "speaker_type": "character",
-            "character_ref": "refs/people/sir_aldric.png",
-            "audio_gcs_path": "voice_studio/jobs/job_val/outputs/take_01.wav",
-            "spoken_text": "Forward!",
-            "language": "English",
-            "start_offset_sec": 0.25,
-            "duration_sec": 2.0,
-            "gain_db": 0.0,
-        }
-        r1 = assemble_clip_dialogue_track(
-            self.gcs,
-            channel_id="knightcore",
-            episode_id="ep_cache",
-            clip_index=1,
-            target_frame_count=124,
-            visual_references=self.refs,
-            lines=[base_line],
-        )
-        self.assertFalse(r1["cache_hit"])
-        puts_after_1 = self.state.count_ops("PUT", "/dialogue/")
-        gets_after_1 = self.state.count_ops("GET_MEDIA", "voice_studio/")
-        self.assertEqual(puts_after_1, 2)
-        self.assertEqual(gets_after_1, 1)
-
-        # Second identical call -> strict GCS cache hit (0 downloads, 0 uploads)
-        r2 = assemble_clip_dialogue_track(
-            self.gcs,
-            channel_id="knightcore",
-            episode_id="ep_cache",
-            clip_index=1,
-            target_frame_count=124,
-            visual_references=self.refs,
-            lines=[base_line],
-        )
-        self.assertTrue(r2["cache_hit"])
-        self.assertEqual(r2["dialogue_track_hash"], r1["dialogue_track_hash"])
-        self.assertEqual(self.state.count_ops("PUT", "/dialogue/"), puts_after_1)
-        self.assertEqual(self.state.count_ops("GET_MEDIA", "voice_studio/"), gets_after_1)
-
-        # Edit spoken_text -> hash changes -> re-assembles
-        edited_text = dict(base_line, spoken_text="Charge now!")
-        r3 = assemble_clip_dialogue_track(
-            self.gcs,
-            channel_id="knightcore",
-            episode_id="ep_cache",
-            clip_index=1,
-            target_frame_count=124,
-            visual_references=self.refs,
-            lines=[edited_text],
-        )
-        self.assertFalse(r3["cache_hit"])
-        self.assertNotEqual(r3["dialogue_track_hash"], r1["dialogue_track_hash"])
-
-        # Edit start_offset_sec -> hash changes
-        edited_offset = dict(edited_text, start_offset_sec=0.50)
-        r4 = assemble_clip_dialogue_track(
-            self.gcs,
-            channel_id="knightcore",
-            episode_id="ep_cache",
-            clip_index=1,
-            target_frame_count=124,
-            visual_references=self.refs,
-            lines=[edited_offset],
-        )
-        self.assertFalse(r4["cache_hit"])
-        self.assertNotEqual(r4["dialogue_track_hash"], r3["dialogue_track_hash"])
-
-        # Edit gain_db -> hash changes
-        edited_gain = dict(edited_offset, gain_db=2.5)
-        r5 = assemble_clip_dialogue_track(
-            self.gcs,
-            channel_id="knightcore",
-            episode_id="ep_cache",
-            clip_index=1,
-            target_frame_count=124,
-            visual_references=self.refs,
-            lines=[edited_gain],
-        )
-        self.assertFalse(r5["cache_hit"])
-        self.assertNotEqual(r5["dialogue_track_hash"], r4["dialogue_track_hash"])
-
-        # Overwrite source WAV in GCS (same path, new generation!) -> EC-12 invalidates cache!
-        self.state.seed("voice_studio/jobs/job_val/outputs/take_01.wav", self.wav_2s, content_type="audio/wav")
-        r6 = assemble_clip_dialogue_track(
-            self.gcs,
-            channel_id="knightcore",
-            episode_id="ep_cache",
-            clip_index=1,
-            target_frame_count=124,
-            visual_references=self.refs,
-            lines=[edited_gain],
-        )
-        self.assertFalse(r6["cache_hit"])
-        self.assertNotEqual(r6["dialogue_track_hash"], r5["dialogue_track_hash"])
+        self.assertEqual(ctx.exception.code, "RETIRED_VOICE_MODE")
+        self.assertEqual(self.state.count_ops("PUT", "/dialogue/"), 0)
+        self.assertEqual(self.state.count_ops("GET_MEDIA", "voice_studio/"), 0)
 
 
 # ---------------------------------------------------------------------------
@@ -1267,193 +945,103 @@ class TestGroup4CompilerSyncVerbatimGateAndPublish(unittest.TestCase):
     def test_single_clip_verbatim_and_llm_sync_ec09_r34l1sm_18311_and_overlaps(self) -> None:
         dt = self._sample_locked_dialogue_track(overlap=True, opening_silence=True)
 
-        # 1. Verbatim mode with legacy voice_references ALSO supplied -> EC-09 strips voices, suppresses r34l1sm!
-        res_verb = compile_single_custom_clip(
+        # FS-050 §3.4: dialogue_track, voice_references, and <Audio N> are retired fail-fast (RETIRED_VOICE_MODE)
+        with self.assertRaises(FilmsValidationError) as ctx_dt:
+            compile_single_custom_clip(
+                channel_id="knightcore",
+                visual_references=self.refs,
+                situation="<Subject 1> and <Subject 2> brace inside <Subject 3>.",
+                verbatim=True,
+                num_frames=243,
+                dialogue_track=dt,
+            )
+        self.assertEqual(ctx_dt.exception.code, "RETIRED_VOICE_MODE")
+
+        with self.assertRaises(FilmsValidationError) as ctx_vr:
+            compile_single_custom_clip(
+                channel_id="knightcore",
+                visual_references=self.refs,
+                voice_references=self.legacy_voices,
+                situation="<Subject 1> speaks.",
+                verbatim=True,
+            )
+        self.assertEqual(ctx_vr.exception.code, "RETIRED_VOICE_MODE")
+
+        # Pure native talking clip under realism_30step: per-clip realism_lora_active=False, zero r34l1sm, zero <Audio>
+        res_native = compile_single_custom_clip(
             channel_id="knightcore",
             visual_references=self.refs,
-            voice_references=self.legacy_voices,
-            situation="<Subject 1> and <Subject 2> brace inside <Subject 3> as dust drifts.",
+            situation="<Subject 1> (S1) says, <d>[English] Hold the gate.</d> <Subject 2> (S2) replies, <d>[English] Watch it with no subtitles!</d>",
             verbatim=True,
             num_frames=243,
-            dialogue_mode="non_verbal_only",  # Tier 0 overrides to dialogue_allowed
-            dialogue_track=dt,
+            dialogue_mode="dialogue_allowed",
             render_profile={"profile_id": "realism_30step", "use_realism_lora": True},
         )
-        clip_v = res_verb["clip"]
+        clip_v = res_native["clip"]
+        self.assertEqual(clip_v["voice_mode"], "native")
         self.assertEqual(clip_v["voice_references"], [])
-        self.assertEqual(clip_v["dialogue_mode"], "dialogue_allowed")
-        self.assertEqual(clip_v["dialogue_track"]["mode"], "voice_studio_locked")
-        self.assertEqual(clip_v["dialogue_track"]["target_audio_tokens"], 405)
+        self.assertFalse(clip_v["realism_lora_active"])
+        self.assertNotIn("r34l1sm", clip_v["prompt"].lower())
+        self.assertNotIn("<Audio", clip_v["prompt"])
+        self.assertIn("<d>[English] Watch it with no subtitles!</d>", clip_v["prompt"])
+        self.assertIsNone(find_negative_subtitle_phrasing(clip_v["prompt"]))
 
-        p_v = clip_v["prompt"]
-        self.assertIn("summary:\n[reference generation]", p_v)
-        self.assertNotIn("audio reference", p_v.lower())
-        self.assertNotIn("<Audio", p_v)
-        self.assertNotIn("r34l1sm", p_v.lower())
-        self.assertIn("<Subject 1> (S1)", p_v)
-        self.assertIn("<Subject 2> (S2)", p_v)
-        self.assertIn("(S1,S2)", p_v)
-        self.assertIn("The off-screen narrator (S3) says in an off-screen voiceover:", p_v)
-        self.assertIn("<d>[English] Hold the gate.</d>", p_v)
-        self.assertIn("<d>[English] Watch it with no subtitles!</d>", p_v)
-        self.assertIn("<d>[English] Steel clashed across the courtyard.</d>", p_v)
-        self.assertIn("mouths closed", p_v.lower())
-        self.assertIn("close their lips", p_v.lower())
-        self.assertIsNone(find_negative_subtitle_phrasing(p_v))
+        # Experimental chaining gate (FS-050 §3.5): blocked without flag, allowed with PLATODOOM_ALLOW_EXPERIMENTAL_CHAINING=1
+        with self.assertRaises(FilmsValidationError) as ctx_ch_off:
+            compile_single_custom_clip(
+                channel_id="knightcore",
+                visual_references=self.refs,
+                situation="<Subject 1> charges forward.",
+                verbatim=True,
+                num_frames=124,
+                clip_index=2,
+                chain_from_previous=True,
+                env={**os.environ, "PLATODOOM_ALLOW_EXPERIMENTAL_CHAINING": "0"},
+            )
+        self.assertEqual(ctx_ch_off.exception.code, "CHAINING_DISABLED_UNPROVEN")
 
-        # 2. LLM mode (mock agy_runner_fn): verify Branch 0 instructions + sanitization of LLM "no subtitles" outside <d>
-        captured_prompts: List[str] = []
-
-        def _good_llm(**kwargs: Any) -> Dict[str, Any]:
-            captured_prompts.append(str(kwargs["prompt"]))
-            return {
-                "clip": {
-                    "clip_index": 1,
-                    "num_frames": 243,
-                    "subject_definitions": [
-                        "<Subject 1> is the armored knight from <Picture 1>.",
-                        "<Subject 2> is the warrior from <Picture 2>.",
-                        "<Subject 3> is the stone courtyard from <Picture 3>.",
-                    ],
-                    "summary": "[reference generation] <Subject 1> and <Subject 2> exchange urgent lines in <Subject 3> with no subtitles.",
-                    "retention_analysis": [
-                        "<Subject 1>: fully_preserved - retain armor and likeness across [Shot 1].",
-                        "<Subject 2>: fully_preserved - retain facial features and armor across [Shot 1].",
-                        "<Subject 3>: fully_preserved - retain stone courtyard layout across [Shot 1].",
-                    ],
-                    "style_opening": "Candid handheld live-action footage without captions.",
-                    "detailed_description": (
-                        "[Shot 1] [t=0.00..0.60s] <Subject 1> and <Subject 2> keep their mouths closed in <Subject 3>. "
-                        "[t=0.60..2.20s] <Subject 1> (S1), speaking in overlapping dialogue (S1,S2), says, "
-                        "<d>[English] Hold the gate.</d> "
-                        "[t=1.80..3.30s] <Subject 2> (S2), speaking in overlapping dialogue (S1,S2), replies, "
-                        "<d>[English] Watch it with no subtitles!</d> "
-                        "[t=3.30..4.20s] Both close their lips naturally during the pause. "
-                        "[t=4.20..5.40s] The off-screen narrator (S3) says in an off-screen voiceover: "
-                        "<d>[English] Steel clashed across the courtyard.</d> while on-screen characters' lips remain closed. "
-                        "[t=5.40..10.12s] Clean framing with no subtitles as both close their lips."
-                    ),
-                    "overall_soundscape": "Heavy armor clanks and courtyard wind without subtitles.",
-                }
-            }
-
-        res_llm = compile_single_custom_clip(
+        res_ch_on = compile_single_custom_clip(
             channel_id="knightcore",
             visual_references=self.refs,
-            voice_references=self.legacy_voices,
-            situation="Urgent defense in the courtyard.",
-            verbatim=False,
-            num_frames=243,
-            dialogue_track=dt,
-            render_profile={"profile_id": "realism_30step", "use_realism_lora": True},
-            agy_runner_fn=_good_llm,
-        )
-        self.assertEqual(len(captured_prompts), 1)
-        inst_prompt = captured_prompts[0]
-        self.assertIn("AUDIO-GUIDED DIALOGUE LOCK ACTIVE", inst_prompt)
-        self.assertIn("[t=0.60..2.20s]", inst_prompt)
-        self.assertIn("(S1,S2)", inst_prompt)
-        self.assertIn("<d>[English] Hold the gate.</d>", inst_prompt)
-        self.assertIn("Opening silence [t=0.00..0.60s]", inst_prompt)
-        self.assertIn("Silent pause [t=3.30..4.20s]", inst_prompt)
-
-        p_llm = res_llm["clip"]["prompt"]
-        self.assertIn("summary:\n[reference generation]", p_llm)
-        self.assertNotIn("audio reference", p_llm.lower())
-        self.assertNotIn("<Audio", p_llm)
-        self.assertNotIn("r34l1sm", p_llm.lower())
-        self.assertIn("clean unobstructed frame", p_llm)
-        # Spoken line mentioning "no subtitles" MUST survive intact inside <d>...</d>!
-        self.assertIn("<d>[English] Watch it with no subtitles!</d>", p_llm)
-        self.assertIsNone(find_negative_subtitle_phrasing(p_llm))
-
-        # Direct validate_ref2va_prompt MUST reject un-sanitized "no subtitles" outside <d>...</d>
-        bad_sub_prompt = p_llm.replace("clean unobstructed frame", "no subtitles", 1)
-        with self.assertRaises(FilmsValidationError) as ctx_sub:
-            validate_ref2va_prompt(bad_sub_prompt, self.refs, dialogue_track=res_llm["clip"]["dialogue_track"])
-        self.assertEqual(ctx_sub.exception.code, "FORBIDDEN_NEGATIVE_SUBTITLE_PHRASING")
-
-        # 3. FS-042 Chained continuation (m=2, +102f, T_aud=170) dialogue-locked clip:
-        #    MUST emit `[video continuation + reference generation]` (ZERO `+ audio reference`, ZERO `r34l1sm`)
-        chained_dt = {
-            "mode": "voice_studio_locked",
-            "lines": [
-                {
-                    "line_id": "line_01",
-                    "speaker_type": "character",
-                    "character_ref": "refs/people/sir_aldric.png",
-                    "audio_gcs_path": "voice_studio/jobs/job_pub/outputs/take_01.wav",
-                    "spoken_text": "Press the advance!",
-                    "language": "English",
-                    "start_offset_sec": 0.25,
-                    "duration_sec": 1.6,
-                }
-            ],
-        }
-        res_chain = compile_single_custom_clip(
-            channel_id="knightcore",
-            visual_references=self.refs,
-            voice_references=self.legacy_voices,
-            situation="<Subject 1> and <Subject 2> charge across <Subject 3>.",
+            situation="<Subject 1> charges forward.",
             verbatim=True,
             num_frames=124,
             clip_index=2,
             chain_from_previous=True,
             continuation={"overlap_frames": 39, "extension_frames": 102, "window_frames": 141},
-            dialogue_track=chained_dt,
-            render_profile={"profile_id": "realism_30step", "use_realism_lora": True},
+            env={**os.environ, "PLATODOOM_ALLOW_EXPERIMENTAL_CHAINING": "1"},
         )
-        c_ch = res_chain["clip"]
-        self.assertEqual(c_ch["voice_references"], [])
-        self.assertEqual(c_ch["dialogue_track"]["target_frame_count"], 102)
-        self.assertEqual(c_ch["dialogue_track"]["target_audio_tokens"], 170)
-        self.assertIn("summary:\n[video continuation + reference generation]", c_ch["prompt"])
-        self.assertNotIn("audio reference", c_ch["prompt"].lower())
-        self.assertNotIn("<Audio", c_ch["prompt"])
-        self.assertNotIn("r34l1sm", c_ch["prompt"].lower())
+        self.assertIn("summary:\n[video continuation + reference generation]", res_ch_on["clip"]["prompt"])
 
     def test_llm_verbatim_mismatch_audio_leak_and_pre_llm_fail_fast(self) -> None:
         dt = self._sample_locked_dialogue_track(overlap=False, opening_silence=False)
+        calls = {"n": 0}
 
-        # 1. LLM paraphrases line 1 -> DIALOGUE_VERBATIM_MISMATCH
-        def _paraphrasing_llm(**kwargs: Any) -> Dict[str, Any]:
-            return {
-                "clip": {
-                    "clip_index": 1,
-                    "num_frames": 243,
-                    "summary": "[reference generation] <Subject 1> and <Subject 2> in <Subject 3>.",
-                    "detailed_description": (
-                        "[Shot 1] <Subject 1> (S1) says, <d>[English] Defend the doorway!</d> "
-                        "<Subject 2> (S2) says, <d>[English] Watch it with no subtitles!</d> "
-                        "The off-screen narrator (S3) says in an off-screen voiceover: <d>[English] Steel clashed across the courtyard.</d>"
-                    ),
-                    "overall_soundscape": "Armor clanking.",
-                }
-            }
+        def _should_not_run(**kwargs: Any) -> Dict[str, Any]:
+            calls["n"] += 1
+            return {}
 
-        with self.assertRaises(FilmsValidationError) as ctx_para:
+        # Pre-LLM fail-fast: retired dialogue_track NEVER invokes agy_runner_fn
+        with self.assertRaises(FilmsValidationError) as ctx_dt:
             compile_single_custom_clip(
                 channel_id="knightcore",
                 visual_references=self.refs,
                 situation="Defend the gate.",
                 num_frames=243,
                 dialogue_track=dt,
-                agy_runner_fn=_paraphrasing_llm,
+                agy_runner_fn=_should_not_run,
             )
-        self.assertEqual(ctx_para.exception.code, "DIALOGUE_VERBATIM_MISMATCH")
+        self.assertEqual(ctx_dt.exception.code, "RETIRED_VOICE_MODE")
+        self.assertEqual(calls["n"], 0)
 
-        # 2. LLM leaks <Audio 1> -> INVALID_AUDIO_SLOT
+        # LLM leaking <Audio 1> in pure native mode fails fast with RETIRED_VOICE_MODE
         def _audio_leak_llm(**kwargs: Any) -> Dict[str, Any]:
             return {
                 "clip": {
                     "clip_index": 1,
                     "num_frames": 243,
                     "summary": "[reference generation] <Subject 1> and <Subject 2> in <Subject 3>.",
-                    "detailed_description": (
-                        "[Shot 1] <Subject 1> (S1) using <Audio 1> says, <d>[English] Hold the gate.</d> "
-                        "<Subject 2> (S2) says, <d>[English] Watch it with no subtitles!</d> "
-                        "The off-screen narrator (S3) says in an off-screen voiceover: <d>[English] Steel clashed across the courtyard.</d>"
-                    ),
+                    "detailed_description": "[Shot 1] <Subject 1> (S1) using <Audio 1> says, <d>[English] Hold the gate.</d>",
                     "overall_soundscape": "Armor clanking.",
                 }
             }
@@ -1464,111 +1052,65 @@ class TestGroup4CompilerSyncVerbatimGateAndPublish(unittest.TestCase):
                 visual_references=self.refs,
                 situation="Defend the gate.",
                 num_frames=243,
-                dialogue_track=dt,
+                dialogue_mode="dialogue_allowed",
                 agy_runner_fn=_audio_leak_llm,
             )
-        self.assertEqual(ctx_leak.exception.code, "INVALID_AUDIO_SLOT")
-
-        # 3. Pre-LLM fail-fast: overflowing track NEVER invokes agy_runner_fn
-        calls = {"n": 0}
-
-        def _should_not_run(**kwargs: Any) -> Dict[str, Any]:
-            calls["n"] += 1
-            return {}
-
-        with self.assertRaises(FilmsValidationError) as ctx_ov:
-            compile_single_custom_clip(
-                channel_id="knightcore",
-                visual_references=self.refs,
-                situation="Overflow test.",
-                num_frames=124,  # max 5.0167s, while dt ends at 5.90s!
-                dialogue_track=dt,
-                agy_runner_fn=_should_not_run,
-            )
-        self.assertEqual(ctx_ov.exception.code, "DIALOGUE_EXCEEDS_CLIP_WINDOW")
-        self.assertEqual(calls["n"], 0)
+        self.assertEqual(ctx_leak.exception.code, "RETIRED_VOICE_MODE")
 
     def test_mixed_episode_compile_reroll_reindex_and_gcs_publish_auto_assembly(self) -> None:
-        dt_clip1 = {
-            "mode": "voice_studio_locked",
-            "target_frame_count": 124,
-            "lines": [
-                {
-                    "line_id": "line_01",
-                    "speaker_type": "character",
-                    "character_ref": "refs/people/sir_aldric.png",
-                    "voice_id": "aldric_v1",
-                    "audio_gcs_path": "voice_studio/jobs/job_pub/outputs/take_01.wav",
-                    "spoken_text": "Hold the line.",
-                    "language": "English",
-                    "start_offset_sec": 0.25,
-                    "duration_sec": 1.6,
-                }
-            ],
-        }
-
-        # 1. Mixed 2-clip episode via compile_verbatim_episode:
-        #    Clip 1 = voice_studio_locked (NO r34l1sm, NO <Audio N>), Clip 2 = non-verbal (KEEPS r34l1sm!)
+        # Pure native mixed 2-clip episode under realism_30step:
+        #   Clip 1 = talking (realism_lora_active=False, NO r34l1sm)
+        #   Clip 2 = silent  (realism_lora_active=True,  KEEPS r34l1sm!)
+        #   Episode retains realism_30step!
         ep = compile_verbatim_episode(
             {
                 "channel_id": "knightcore",
                 "episode_id": "ep_fs043_mixed_01",
                 "creator": "Sir Tester",
-                "title": "Mixed Dialogue Episode",
-                "description": "Clip 1 locked dialogue, Clip 2 silent.",
+                "title": "Mixed Native Episode",
+                "description": "Clip 1 native speech, Clip 2 silent realism.",
                 "episode_mode": "custom_clip_builder",
                 "clip_count": 2,
                 "subjects": [self.refs[0], self.refs[1]],
                 "sets": [self.refs[2]],
-                "voices": self.legacy_voices,
                 "render_profile": {"profile_id": "realism_30step", "use_realism_lora": True},
-                "clip_dialogue_tracks": [dt_clip1, None],
                 "clip_dialogue_modes": ["dialogue_allowed", "non_verbal_only"],
+                "clips": [
+                    {
+                        "clip_index": 1,
+                        "num_frames": 124,
+                        "dialogue_mode": "dialogue_allowed",
+                        "references": copy.deepcopy(self.refs),
+                        "detailed_description": "[Shot 1] <Subject 1> (S1) faces <Subject 2> inside <Subject 3> and says firmly, <d>[English] Hold the line.</d>",
+                    },
+                    {
+                        "clip_index": 2,
+                        "num_frames": 124,
+                        "dialogue_mode": "non_verbal_only",
+                        "references": copy.deepcopy(self.refs),
+                        "detailed_description": "[Shot 1] <Subject 1> and <Subject 2> stand watch silently inside <Subject 3>.",
+                    },
+                ],
             }
         )
+        self.assertEqual(ep["render_profile"]["profile_id"], "realism_30step")
         c1, c2 = ep["clips"][0], ep["clips"][1]
-        self.assertEqual(c1["voice_references"], [])
+        self.assertEqual(c1["voice_mode"], "native")
+        self.assertFalse(c1["realism_lora_active"])
         self.assertNotIn("r34l1sm", c1["prompt"].lower())
         self.assertIn("<d>[English] Hold the line.</d>", c1["prompt"])
-        # Clip 2 has no dialogue_track -> retains backward-compatible legacy <Audio 1>,
-        # while suppressing r34l1sm on talking clips per FS-046 §3.2!
-        self.assertNotIn("dialogue_track", c2)
-        self.assertEqual(len(c2["voice_references"]), 1)
-        self.assertIn("<Audio 1>", c2["prompt"])
-        self.assertNotIn("r34l1sm", c2["prompt"].lower())
+        self.assertTrue(c2["realism_lora_active"])
+        self.assertIn("r34l1sm", c2["prompt"].lower())
 
-        # 2. Publish via ChannelGCSStore -> auto-assembles & uploads 48k master + 32k guide + episode.json
+        # Publish via ChannelGCSStore succeeds cleanly with 0 voice refs
         store = ChannelGCSStore(gcs_store=self.gcs)
         pub = store.publish_episode_manifest("knightcore", ep)
         self.assertTrue(pub["ok"])
         saved_ep = self.state.read_json("channels/knightcore/episodes/ep_fs043_mixed_01/episode.json")
         self.assertIsNotNone(saved_ep)
-        saved_dt = saved_ep["clips"][0]["dialogue_track"]
-        self.assertEqual(
-            saved_dt["assembled_master_48k_gcs_path"],
-            "channels/knightcore/episodes/ep_fs043_mixed_01/dialogue/clip_01_master_48k.wav",
-        )
-        self.assertEqual(
-            saved_dt["assembled_guide_32k_gcs_path"],
-            "channels/knightcore/episodes/ep_fs043_mixed_01/dialogue/clip_01_guide_32k.wav",
-        )
-        self.assertEqual(saved_dt["assembled_master_sample_count"], 248400)
-        self.assertEqual(saved_dt["assembled_guide_sample_count"], 165600)
-        self.assertEqual(saved_ep["clips"][0]["voice_references"], [])
+        self.assertEqual(saved_ep["assets"]["voices"], [])
 
-        # Re-publishing unchanged manifest hits GCS cache (0 extra WAV uploads!)
-        wav_puts_before = self.state.count_ops("PUT", "/dialogue/")
-        pub2 = store.publish_episode_manifest("knightcore", saved_ep)
-        self.assertTrue(pub2["ok"])
-        self.assertEqual(self.state.count_ops("PUT", "/dialogue/"), wav_puts_before)
-
-        # 3. reroll_single_clip with edited dialogue_track on Clip 1:
-        #    Tolerates stale outgoing prompt, updates hash, clears stale assembled paths, keeps Clip 2 identical!
-        edited_dt = copy.deepcopy(saved_dt)
-        edited_dt["lines"][0]["spoken_text"] = "Stand fast now!"
-        draft_with_stale_prompt = copy.deepcopy(saved_ep)
-        draft_with_stale_prompt["clips"][0]["dialogue_track"] = edited_dt  # stale prompt still has "Hold the line."
-
+        # reroll_single_clip updates Clip 1 cleanly while keeping Clip 2 identical
         def _reroll_llm(**kwargs: Any) -> Dict[str, Any]:
             return {
                 "clip": {
@@ -1581,35 +1123,22 @@ class TestGroup4CompilerSyncVerbatimGateAndPublish(unittest.TestCase):
                     ],
                     "summary": "[reference generation] <Subject 1> commands <Subject 2> inside <Subject 3>.",
                     "retention_analysis": [
-                        "<Subject 1>: fully_preserved - keep likeness.",
-                        "<Subject 2>: fully_preserved - keep likeness.",
-                        "<Subject 3>: fully_preserved - keep courtyard.",
+                        "<Subject 1> (appears in [Shot 1]): fully_preserved - keep likeness.",
+                        "<Subject 2> (appears in [Shot 1]): fully_preserved - keep likeness.",
+                        "<Subject 3> (appears in [Shot 1]): fully_preserved - keep courtyard.",
                     ],
                     "style_opening": "Candid handheld live-action shot in natural overcast light.",
                     "detailed_description": (
-                        "[Shot 1] [t=0.25..1.85s] <Subject 1> (S1) grips his sword beside <Subject 2> in <Subject 3> "
-                        "and says, <d>[English] Stand fast now!</d> "
-                        "[t=1.85..5.17s] <Subject 1> closes his lips naturally in a clean unobstructed frame."
+                        "[Shot 1] <Subject 1> (S1) grips his sword beside <Subject 2> in <Subject 3> "
+                        "and says, <d>[English] Stand fast now!</d>"
                     ),
                     "overall_soundscape": "Armor shifts and wind blows through stone arches.",
                 }
             }
 
-        # Stale verbatim reroll carrying old `<d>[English] Hold the line.</d>` MUST fail fast with DIALOGUE_VERBATIM_MISMATCH
-        with self.assertRaises(FilmsValidationError) as ctx_stale:
-            reroll_single_clip(
-                {
-                    "draft": draft_with_stale_prompt,
-                    "clip_index": 1,
-                    "level2_enabled": False,
-                    "backend": "verbatim",
-                }
-            )
-        self.assertEqual(ctx_stale.exception.code, "DIALOGUE_VERBATIM_MISMATCH")
-
         rerolled = reroll_single_clip(
             {
-                "draft": draft_with_stale_prompt,
+                "draft": saved_ep,
                 "clip_index": 1,
                 "level2_enabled": True,
                 "backend": "agy-local",
@@ -1618,30 +1147,8 @@ class TestGroup4CompilerSyncVerbatimGateAndPublish(unittest.TestCase):
             agy_runner_fn=_reroll_llm,
         )
         self.assertTrue(rerolled["ok"])
-        new_c1 = rerolled["clip"]
-        self.assertIn("<d>[English] Stand fast now!</d>", new_c1["prompt"])
-        self.assertNotEqual(new_c1["dialogue_track"]["dialogue_track_hash"], saved_dt["dialogue_track_hash"])
-        # EC-12 stale assembled GCS paths MUST be cleared on hash change
-        self.assertIsNone(new_c1["dialogue_track"]["assembled_master_48k_gcs_path"])
-        self.assertIsNone(new_c1["dialogue_track"]["assembled_guide_32k_gcs_path"])
+        self.assertIn("<d>[English] Stand fast now!</d>", rerolled["clip"]["prompt"])
         self.assertEqual(rerolled["draft"]["clips"][1], saved_ep["clips"][1])
-
-        # 4. reindex_custom_clips: moving a chained clip #2 to position #1 unchains & clears stale paths
-        chained_c2 = copy.deepcopy(saved_ep["clips"][0])
-        chained_c2["clip_index"] = 2
-        chained_c2["chain_from_previous"] = True
-        chained_c2["num_frames"] = 124
-        chained_c2["continuation"] = {"overlap_frames": 39, "extension_frames": 102, "window_frames": 141}
-        chained_c2["dialogue_track"]["target_frame_count"] = 102
-        chained_c2["dialogue_track"]["target_audio_tokens"] = 170
-        chained_c2["dialogue_track"]["clip_duration_sec"] = 4.25
-        reindexed = reindex_custom_clips([chained_c2])
-        self.assertEqual(reindexed[0]["clip_index"], 1)
-        self.assertFalse(reindexed[0]["chain_from_previous"])
-        self.assertEqual(reindexed[0]["dialogue_track"]["target_frame_count"], 124)
-        self.assertEqual(reindexed[0]["dialogue_track"]["target_audio_tokens"], 207)
-        self.assertIsNone(reindexed[0]["dialogue_track"]["assembled_master_48k_gcs_path"])
-        self.assertIsNone(reindexed[0]["dialogue_track"]["assembled_guide_32k_gcs_path"])
 
     def test_compile_episode_prompts_llm_path_and_publish_missing_source_fails_fast(self) -> None:
         dt = {
@@ -1670,46 +1177,48 @@ class TestGroup4CompilerSyncVerbatimGateAndPublish(unittest.TestCase):
                         "clip_index": 1,
                         "num_frames": 124,
                         "summary": "[reference generation] <Subject 1> shouts beside <Subject 2> in <Subject 3>.",
-                        "detailed_description": (
-                            "[Shot 1] [t=0.25..1.85s] <Subject 1> (S1) yells beside <Subject 2> in <Subject 3>, "
-                            "<d>[English] Raise shields!</d> "
-                            "[t=1.85..5.17s] <Subject 1> closes his lips in a clean unobstructed frame."
-                        ),
+                        "detailed_description": "[Shot 1] <Subject 1> (S1) yells beside <Subject 2> in <Subject 3>, <d>[English] Raise shields!</d>",
                         "overall_soundscape": "Shields clatter in the courtyard.",
                     }
                 ]
             }
 
+        # Retired clip_dialogue_tracks fails fast BEFORE LLM call (0 LLM calls)
+        with self.assertRaises(FilmsValidationError) as ctx_ret:
+            compile_episode_prompts(
+                {
+                    "channel_id": "knightcore",
+                    "episode_id": "ep_llm_locked_01",
+                    "clip_count": 1,
+                    "subjects": [self.refs[0], self.refs[1]],
+                    "sets": [self.refs[2]],
+                    "premise": "Knights form a shield wall.",
+                    "clip_dialogue_tracks": [dt],
+                },
+                agy_runner_fn=_ep_llm,
+            )
+        self.assertEqual(ctx_ret.exception.code, "RETIRED_VOICE_MODE")
+        self.assertEqual(len(seen_prompts), 0)
+
+        # Pure native compile_episode_prompts succeeds cleanly
         ep = compile_episode_prompts(
             {
                 "channel_id": "knightcore",
-                "episode_id": "ep_llm_locked_01",
+                "episode_id": "ep_llm_native_01",
                 "creator": "Sir Tester",
                 "title": "Shield Wall",
-                "description": "Single locked clip",
+                "description": "Single native dialogue clip",
                 "clip_count": 1,
                 "subjects": [self.refs[0], self.refs[1]],
                 "sets": [self.refs[2]],
-                "voices": self.legacy_voices,
                 "premise": "Knights form a shield wall.",
-                "clip_dialogue_tracks": [dt],
+                "clip_dialogue_modes": ["dialogue_allowed"],
             },
             agy_runner_fn=_ep_llm,
         )
         self.assertEqual(len(seen_prompts), 1)
-        self.assertIn("AUDIO-GUIDED DIALOGUE LOCK ACTIVE", seen_prompts[0])
         self.assertEqual(ep["clips"][0]["voice_references"], [])
         self.assertIn("<d>[English] Raise shields!</d>", ep["clips"][0]["prompt"])
-
-        # Publish with missing source audio MUST fail fast BEFORE writing episode.json
-        bad_ep = copy.deepcopy(ep)
-        bad_ep["episode_id"] = "ep_missing_fail"
-        bad_ep["clips"][0]["dialogue_track"]["lines"][0]["audio_gcs_path"] = "voice_studio/jobs/job_missing/outputs/take_01.wav"
-        store = ChannelGCSStore(gcs_store=self.gcs)
-        with self.assertRaises(FilmsValidationError) as ctx_miss:
-            store.publish_episode_manifest("knightcore", bad_ep)
-        self.assertEqual(ctx_miss.exception.code, "DIALOGUE_AUDIO_MISSING")
-        self.assertIsNone(self.state.read_json("channels/knightcore/episodes/ep_missing_fail/episode.json"))
 
 
 # ---------------------------------------------------------------------------

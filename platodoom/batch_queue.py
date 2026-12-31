@@ -332,19 +332,79 @@ def _get_job_json_cached(
 
 
 # ---------------------------------------------------------------------------
-# Canonical Schema Normalization & Covering GCS Metadata (`bj_*`)
+# Pure Native Audio Fail-Fast Guard (FS-050 §3.4) & Canonical Schema Metadata
 # ---------------------------------------------------------------------------
+def _assert_no_retired_voice_payload(
+    payload: Mapping[str, Any],
+    *,
+    context: str,
+) -> None:
+    """
+    Fail-fast FS-050 §3.4 pure native audio guard for batch queue episode
+    enqueue and transition entrypoints. Rejects retired video voice modes
+    (`voice_swap`, `precision_override`, `hybrid`), video `voice_references` /
+    `assets.voices`, `dialogue_track`, and `<Audio N>` tokens BEFORE any GCS
+    read/write or manifest publication.
+    """
+    if not isinstance(payload, Mapping):
+        return
+    from platodoom.channels import FilmsValidationError, assert_pure_native_video_audio
+
+    def _check_doc(doc: Mapping[str, Any], ctx: str) -> None:
+        _ = ctx
+        assets = doc.get("assets") if isinstance(doc.get("assets"), Mapping) else {}
+        assets_voices = assets.get("voices") if isinstance(assets, Mapping) else None
+        top_voices = doc.get("voices")
+        merged_voices: Any = assets_voices if assets_voices else top_voices
+        assert_pure_native_video_audio(
+            voice_mode=doc.get("voice_mode"),
+            voice_swap=doc.get("voice_swap"),
+            voice_references=doc.get("voice_references"),
+            voice_refs=doc.get("voice_refs"),
+            voices=merged_voices,
+            dialogue_track=doc.get("dialogue_track"),
+            prompt_texts=doc.get("prompt") if isinstance(doc.get("prompt"), str) else (),
+        )
+        raw_clips = doc.get("clips")
+        if isinstance(raw_clips, Sequence) and not isinstance(raw_clips, (str, bytes)):
+            for idx, clip in enumerate(raw_clips, start=1):
+                if not isinstance(clip, Mapping):
+                    continue
+                assert_pure_native_video_audio(
+                    voice_mode=clip.get("voice_mode"),
+                    voice_swap=clip.get("voice_swap"),
+                    voice_references=clip.get("voice_references"),
+                    voice_refs=clip.get("voice_refs"),
+                    voices=clip.get("voices"),
+                    dialogue_track=clip.get("dialogue_track"),
+                    prompt_texts=clip.get("prompt") if isinstance(clip.get("prompt"), str) else (),
+                    clip_index=idx,
+                )
+
+    try:
+        _check_doc(payload, context)
+        nested_ep = payload.get("episode")
+        if isinstance(nested_ep, Mapping):
+            _check_doc(nested_ep, f"{context}.episode")
+    except FilmsValidationError as exc:
+        raise BatchQueueError(
+            exc.code,
+            exc.message,
+            status_code=exc.status_code,
+            details=dict(exc.details or {}),
+        ) from exc
+
+
 def _compute_episode_manifest_metadata(manifest: Mapping[str, Any]) -> Dict[str, Any]:
     """
     Computes enriched cross-channel episode display metadata (`title`, `summary`, `clip_count`,
-    exact FS-042 visible `total_duration_sec`, `dialogue_lock_active`, and
-    `dialogue_locked_clip_count`) using lazy imports from `platodoom.channels` so cold-import
+    exact FS-042 visible `total_duration_sec`, and pure-native `dialogue_lock_active=False` /
+    `dialogue_locked_clip_count=0`) using lazy imports from `platodoom.channels` so cold-import
     budgets stay `<= 50 ms`.
     """
     from platodoom.channels import (
         FilmsValidationError,
         effective_clip_visible_duration_sec,
-        is_dialogue_track_locked,
     )
 
     title = str(manifest.get("title") or "").strip()
@@ -365,7 +425,6 @@ def _compute_episode_manifest_metadata(manifest: Mapping[str, Any]) -> Dict[str,
         default_frames = 124
 
     total_dur = 0.0
-    dialogue_locked_count = 0
     if clips:
         for clip in clips:
             raw_frames = clip.get("num_frames")
@@ -386,8 +445,6 @@ def _compute_episode_manifest_metadata(manifest: Mapping[str, Any]) -> Dict[str,
             except (FilmsValidationError, ValueError, TypeError):
                 dur = round(max(1, c_frames) / 24.0, 2)
             total_dur += max(0.0, dur)
-            if is_dialogue_track_locked(clip.get("dialogue_track")):
-                dialogue_locked_count += 1
     elif manifest.get("total_duration_sec") is not None:
         try:
             total_dur = max(0.0, float(manifest["total_duration_sec"]))
@@ -400,14 +457,13 @@ def _compute_episode_manifest_metadata(manifest: Mapping[str, Any]) -> Dict[str,
             per_clip_dur = round(max(1, default_frames) / 24.0, 2)
         total_dur = float(clip_count) * max(0.0, per_clip_dur)
 
-    dialogue_lock_active = (dialogue_locked_count > 0) or bool(manifest.get("dialogue_lock_active", False))
     return {
         "title": title,
         "summary": summary,
         "clip_count": clip_count,
         "total_duration_sec": round(total_dur, 2),
-        "dialogue_lock_active": bool(dialogue_lock_active),
-        "dialogue_locked_clip_count": int(dialogue_locked_count),
+        "dialogue_lock_active": False,
+        "dialogue_locked_clip_count": 0,
     }
 
 
@@ -1416,9 +1472,10 @@ def enqueue_studio_episode_job(
     on_duplicate: str = "return",
 ) -> Dict[str, Any]:
     """
-    Validates & publishes `episode.json` (plus FS-043 dialogue assembly, GCS asset verification,
-    and watermark logo sync) via `ChannelGCSStore.publish_episode_manifest`, then atomically
-    commits a `QUEUED` `BatchJobRecord` at `queue/episodes/<batch_job_id>.json` (`ifGenerationMatch=0`).
+    Validates pure native audio invariants & publishes `episode.json` (plus GCS asset
+    verification and watermark logo sync) via `ChannelGCSStore.publish_episode_manifest`,
+    then atomically commits a `QUEUED` `BatchJobRecord` at
+    `queue/episodes/<batch_job_id>.json` (`ifGenerationMatch=0`).
 
     Atomic Duplicate Protection (`EC-03`):
       If `(channel_id, episode_id)` already has an active non-terminal entry (`PENDING_COMPILE`,
@@ -1435,6 +1492,9 @@ def enqueue_studio_episode_job(
             f"Unsupported on_duplicate policy {on_duplicate!r}. Expected 'return' or 'raise'.",
             status_code=400,
         )
+
+    if isinstance(manifest, Mapping):
+        _assert_no_retired_voice_payload(manifest, context="studio_episode_enqueue")
 
     gcs: FilmsGCSStore = store._gcs()
     bucket = str(getattr(gcs, "bucket", "") or "")
@@ -1763,6 +1823,7 @@ def enqueue_website_submission_job(
     if not isinstance(submission_payload, Mapping):
         raise BatchQueueError("INVALID_SUBMISSION_PAYLOAD", "submission_payload must be a JSON object.", status_code=400)
     qkind = normalize_queue_kind(queue_kind)
+    _assert_no_retired_voice_payload(submission_payload, context="website_submission_enqueue")
     cid = str(channel_id or submission_payload.get("channel_id") or ("character-swap" if qkind == "swap" else "knightcore")).strip().lower()
     if not cid:
         raise BatchQueueError("INVALID_CHANNEL_ID", "channel_id is required.", status_code=400)
@@ -1906,6 +1967,8 @@ def transition_compiled_job_to_queued(
     """
     qkind = normalize_queue_kind(queue_kind)
     jid = validate_batch_job_id(batch_job_id)
+    if qkind == "episodes" and isinstance(compiled_manifest, Mapping):
+        _assert_no_retired_voice_payload(compiled_manifest, context="compiled_job_transition")
     gcs: FilmsGCSStore = store._gcs()
     if job_object_path_override and str(job_object_path_override).strip():
         obj_path = str(job_object_path_override).strip()
