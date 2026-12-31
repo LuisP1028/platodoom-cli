@@ -2114,7 +2114,7 @@ class TestGroup6Cell5LoopbackGCSWorkerE2E(unittest.TestCase):
 class TestGroup7LockstepBundleManifestParity182(unittest.TestCase):
     def test_182_entry_lockstep_parity_package_json_and_digest(self) -> None:
         py_manifest = list(plato_bundle.RUNTIME_BUNDLE_MANIFEST)
-        self.assertEqual(len(py_manifest), 184)
+        self.assertEqual(len(py_manifest), 198)
         self.assertIn("notebooks/Voice_Studio_VoxCPM2_Qwen3TTS.ipynb", py_manifest)
 
         mjs_text = (REPO_ROOT / "bin" / "platodoom.mjs").read_text(encoding="utf-8")

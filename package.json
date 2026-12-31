@@ -33,8 +33,7 @@
     "LICENSE",
     "!**/__pycache__/**",
     "!**/*.py[cod]",
-    "!**/.DS_Store",
-    "!platodoom/films_prompts/**"
+    "!**/.DS_Store"
   ],
   "scripts": {
     "postinstall": "node ./scripts/postinstall.mjs"
