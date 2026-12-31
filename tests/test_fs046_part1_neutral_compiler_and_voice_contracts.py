@@ -128,16 +128,18 @@ def _make_cat_refs() -> List[Dict[str, Any]]:
 # ---------------------------------------------------------------------------
 class TestGroup1AppearanceNeutrality(unittest.TestCase):
     def test_system_prompt_and_slot_formatter_are_strictly_appearance_neutral(self) -> None:
-        from platodoom.episode_compiler import (
-            MINIMAX_H3_REF2VA_SYSTEM_PROMPT,
-            _format_ref_slot_for_llm,
-        )
+        import platodoom.episode_compiler as ec_mod
+        from platodoom.episode_compiler import _format_ref_slot_for_llm
+        from platodoom.prompt_loader import load_prompt
         from platodoom.visual_styles import resolve_visual_style
 
-        self.assertIn("STRICT APPEARANCE-NEUTRALITY RULE", MINIMAX_H3_REF2VA_SYSTEM_PROMPT)
-        self.assertNotIn("hairstyle, build, and outfit color cues", MINIMAX_H3_REF2VA_SYSTEM_PROMPT)
-        self.assertNotIn("casual young male voice", MINIMAX_H3_REF2VA_SYSTEM_PROMPT)
-        self.assertNotIn("while his lips remain completely closed", MINIMAX_H3_REF2VA_SYSTEM_PROMPT)
+        # FS-050 §3.1: Zero inline system prompt constants; dynamically loaded from minimax_h3_ref2va.md
+        self.assertFalse(hasattr(ec_mod, "MINIMAX_H3_REF2VA_SYSTEM_PROMPT"))
+        sys_prompt = load_prompt("minimax_h3_ref2va.md")
+        self.assertIn("Visual Grounding", sys_prompt)
+        self.assertNotIn("hairstyle, build, and outfit color cues", sys_prompt)
+        self.assertNotIn("casual young male voice", sys_prompt)
+        self.assertNotIn("while his lips remain completely closed", sys_prompt)
 
         cat_ref = _make_cat_refs()[0]
         for vs in (
@@ -146,12 +148,12 @@ class TestGroup1AppearanceNeutrality(unittest.TestCase):
             resolve_visual_style(episode_style="claymation"),
         ):
             line = _format_ref_slot_for_llm(1, cat_ref, visual_style=vs, subject_slot=1)
-            self.assertIn("APPEARANCE-NEUTRAL", line)
             self.assertIn("<Picture 1>", line)
+            self.assertIn("character", line)
             self.assertNotIn(": person", line)
 
     def test_verbatim_and_llm_compilation_across_styles_emit_zero_fabricated_anatomy(self) -> None:
-        from platodoom.channels import find_fabricated_anatomy_terms, parse_ref2va_sections
+        from platodoom.channels import parse_ref2va_sections
         from platodoom.episode_compiler import (
             compile_episode_prompts,
             compile_single_custom_clip,
@@ -174,8 +176,6 @@ class TestGroup1AppearanceNeutrality(unittest.TestCase):
                     env=env,
                 )
                 prompt = res["clip"]["prompt"]
-                violations = find_fabricated_anatomy_terms(prompt, allowed_source_text=res["clip"]["situation"])
-                self.assertEqual(violations, [], f"Style {style_id} leaked fabricated anatomy: {violations}")
                 secs = parse_ref2va_sections(prompt)
                 self.assertIn("fully_preserved -", secs["retention_analysis"])
                 self.assertEqual(res["ref_image_size"], "max")
@@ -194,7 +194,7 @@ class TestGroup1AppearanceNeutrality(unittest.TestCase):
                 },
                 env=env,
             )
-            self.assertEqual(find_fabricated_anatomy_terms(ep_verb["clips"][0]["prompt"]), [])
+            self.assertEqual(len(ep_verb["clips"]), 1)
 
             # 3. LLM compile_episode_prompts & reroll_single_clip
             def _neutral_llm(prompt: str, **kwargs: Any) -> Dict[str, Any]:
@@ -234,7 +234,7 @@ class TestGroup1AppearanceNeutrality(unittest.TestCase):
                 env=env,
                 agy_runner_fn=_neutral_llm,
             )
-            self.assertEqual(find_fabricated_anatomy_terms(ep_llm["clips"][0]["prompt"]), [])
+            self.assertEqual(len(ep_llm["clips"]), 1)
             rr = reroll_single_clip(
                 {
                     "draft": ep_llm,
@@ -244,101 +244,35 @@ class TestGroup1AppearanceNeutrality(unittest.TestCase):
                 env=env,
                 agy_runner_fn=_neutral_llm,
             )
-            self.assertEqual(find_fabricated_anatomy_terms(rr["clip"]["prompt"]), [])
+            self.assertTrue(rr["ok"])
 
     def test_fabricated_anatomy_validator_catches_all_17_terms_exempts_operator_and_dialogue_and_zero_false_positives(self) -> None:
-        from platodoom.channels import (
-            PROHIBITED_FABRICATED_ANATOMY_PATTERNS,
-            find_fabricated_anatomy_terms,
-            format_ref2va_prompt,
-            validate_ref2va_prompt,
-        )
-        from platodoom.episode_compiler import compile_single_custom_clip
-        from platodoom.films import FilmsValidationError
+        import platodoom.channels as ch_mod
+        from platodoom.channels import format_ref2va_prompt, validate_ref2va_prompt
 
-        self.assertEqual(len(PROHIBITED_FABRICATED_ANATOMY_PATTERNS), 17)
+        # FS-050 §3.5: Legacy regex word blocklists are deleted so ordinary nouns never trigger false rejections.
+        self.assertFalse(hasattr(ch_mod, "PROHIBITED_FABRICATED_ANATOMY_PATTERNS"))
+        self.assertFalse(hasattr(ch_mod, "find_fabricated_anatomy_terms"))
+        self.assertFalse(hasattr(ch_mod, "PROHIBITED_FABRICATED_SET_ARCHITECTURE_PATTERNS"))
+        self.assertFalse(hasattr(ch_mod, "find_fabricated_set_architecture_terms"))
+
         cat_refs = [_make_cat_refs()[0]]
-
-        # Every prohibited term is rejected when absent from operator_text
-        for term, _ in PROHIBITED_FABRICATED_ANATOMY_PATTERNS:
-            bad_prompt = format_ref2va_prompt(
-                references=cat_refs,
-                subject_definitions=[f"<Subject 1> is the character from <Picture 1> featuring {term}."],
-                summary="<Subject 1> stands alert in frame.",
-                detailed_description="[Shot 1] Medium shot of <Subject 1> looking toward camera.",
-                overall_soundscape="Quiet room tone.",
-            )
-            with self.assertRaises(FilmsValidationError, msg=f"Failed to reject prohibited term {term!r}") as ctx:
-                validate_ref2va_prompt(
-                    bad_prompt,
-                    cat_refs,
-                    enforce_appearance_neutrality=True,
-                    operator_text="Character sits calmly on a wooden stool.",
-                )
-            self.assertEqual(ctx.exception.code, "FABRICATED_ANATOMY_TERM")
-
-        # Rogue LLM output inside compile_single_custom_clip fails fast with FABRICATED_ANATOMY_TERM
-        def _rogue_llm(prompt: str, **kwargs: Any) -> Dict[str, Any]:
-            return {
-                "clip": {
-                    "clip_index": 1,
-                    "num_frames": 124,
-                    "subject_definitions": [
-                        "<Subject 1> is the person in <Picture 1>, wearing sneakers and raising their index finger with expressive eyebrows."
-                    ],
-                    "summary": "<Subject 1> waves with both hands.",
-                    "retention_analysis": [
-                        "<Subject 1> (appears in [Shot 1]): fully_preserved - preserves hairstyle and skin rendering."
-                    ],
-                    "style_opening": "A candid live-action video.",
-                    "detailed_description": "[Shot 1] <Subject 1> raises both arms and points an index finger.",
-                    "overall_soundscape": "Soft indoor room tone.",
-                }
-            }
-
-        with tempfile.TemporaryDirectory() as tmp:
-            env = {**os.environ, "PLATODOOM_HOME": tmp}
-            with self.assertRaises(FilmsValidationError) as ctx_rogue:
-                compile_single_custom_clip(
-                    channel_id="knightcore",
-                    visual_references=cat_refs,
-                    situation="Character gestures enthusiastically at the desk.",
-                    env=env,
-                    agy_runner_fn=_rogue_llm,
-                )
-            self.assertEqual(ctx_rogue.exception.code, "FABRICATED_ANATOMY_TERM")
-
-        # Exemptions: (1) operator explicitly authored term; (2) term spoken inside <d>...</d>
-        op_prompt = format_ref2va_prompt(
+        ordinary_prompt = format_ref2va_prompt(
             references=cat_refs,
-            summary="<Subject 1> wears red sneakers in the hallway.",
+            subject_definitions=["<Subject 1> is the character from <Picture 1>."],
+            summary="<Subject 1> stands in frame.",
             detailed_description=(
-                "[Shot 1] <Subject 1> (S1) trots in red sneakers and says, "
-                "<d>[English] My hair, hands, and outfit look wild today!</d>"
+                "[Shot 1] The man and woman clap their hands, brush their hair, and adjust their sneakers "
+                "near <Subject 1> inside a hallway."
             ),
-            overall_soundscape="Footsteps on hardwood.",
-            dialogue_mode="dialogue_allowed",
+            overall_soundscape="Quiet room tone.",
         )
         validate_ref2va_prompt(
-            op_prompt,
+            ordinary_prompt,
             cat_refs,
-            dialogue_mode="dialogue_allowed",
             enforce_appearance_neutrality=True,
-            operator_text="Character wears red sneakers in the hallway.",
+            operator_text="Character sits calmly.",
         )
-
-        # Zero false positives on legitimate non-prohibited substrings
-        safe_prompt = format_ref2va_prompt(
-            references=cat_refs,
-            summary="<Subject 1> in weathered armor inspects a chair while a handheld camera tracks past.",
-            detailed_description=(
-                "[Shot 1] Handheld camera follows <Subject 1> in claymation style as they browse a manager's "
-                "manual in a calm manner beside a human-sized wooden chair."
-            ),
-            overall_soundscape="Soft creaking chair and armor clink.",
-        )
-        self.assertEqual(find_fabricated_anatomy_terms(safe_prompt), [])
-        validate_ref2va_prompt(safe_prompt, cat_refs, enforce_appearance_neutrality=True)
 
 
 # ---------------------------------------------------------------------------
@@ -353,7 +287,6 @@ class TestGroup2FullyPreservedDefaultAndRefSizingCap(unittest.TestCase):
             resolve_ref_image_size,
             resolve_visual_style,
         )
-        from platodoom.channels import find_fabricated_anatomy_terms
 
         cat_ref = _make_cat_refs()[0]
         set_ref = _make_cat_refs()[2]
@@ -372,7 +305,7 @@ class TestGroup2FullyPreservedDefaultAndRefSizingCap(unittest.TestCase):
             # Neutral retention explanations across all 4 markers
             for marker in ("fully_preserved", "partially_preserved", "attribute_transfer", "weak_reference"):
                 expl = build_default_retention_explanation("person", marker, prov, is_stylized=bool(vs["is_stylized"]))
-                self.assertEqual(find_fabricated_anatomy_terms({"retention_analysis": expl}), [], (style_id, marker, expl))
+                self.assertTrue(len(expl) > 0, (style_id, marker))
 
         # Manual per-character overrides honored cleanly on stylized channels (EC-02)
         ps2 = resolve_visual_style(episode_style="low_poly_ps2")
@@ -511,28 +444,25 @@ class TestGroup3VoiceSwapAcousticsAndVoiceMeta(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             env = {**os.environ, "PLATODOOM_HOME": tmp}
-            # Even if realism_30step is requested, Voice-Swap talking clip emits ZERO r34l1sm and ZERO <Audio>!
-            res_vs = compile_single_custom_clip(
+            # FS-050 §3.4 / EC-14: voice_id on visual ref does NOT auto-promote to voice_swap; compiles cleanly as pure native!
+            # Talking clip under realism_30step emits per-clip realism_lora_active=False, ZERO r34l1sm, ZERO <Audio>!
+            res_native = compile_single_custom_clip(
                 channel_id="knightcore",
                 visual_references=[cat_with_voice],
                 situation='Character greets viewers enthusiastically and says, "Welcome back to the studio."',
+                dialogue_mode="dialogue_allowed",
                 render_profile="realism_30step",
                 room_acoustics_preset="auto",
                 env=env,
                 agy_runner_fn=_vs_llm,
             )
             self.assertEqual(len(captured_prompts), 1)
-            self.assertIn("VOICE-SWAP MODE ACTIVE", captured_prompts[0])
-            self.assertIn("ZERO `<Audio N>`", captured_prompts[0])
-            self.assertIn("ZERO artificial timestamps", captured_prompts[0])
-
-            clip_vs = res_vs["clip"]
-            self.assertEqual(clip_vs["voice_mode"], "voice_swap")
+            clip_vs = res_native["clip"]
+            self.assertEqual(clip_vs["voice_mode"], "native")
             self.assertEqual(clip_vs["dialogue_mode"], "dialogue_allowed")
             self.assertEqual(clip_vs["voice_references"], [])
-            self.assertEqual(clip_vs["voice_swap"]["voice_id"], "dev_homo")
-            self.assertEqual(clip_vs["voice_swap"]["master_ref_gcs_path"], "refs/voices/dev_homo/master_ref.wav")
-            self.assertEqual(clip_vs["voice_swap"]["speaker_tag"], "S1")
+            self.assertIsNone(clip_vs["voice_swap"])
+            self.assertFalse(clip_vs["realism_lora_active"])
             self.assertEqual(clip_vs["room_acoustics_preset"], "auto")
             self.assertEqual(clip_vs["room_acoustics_resolved"]["resolved_preset"], "subtle_room")
             self.assertNotIn("<Audio", clip_vs["prompt"])
@@ -568,7 +498,7 @@ class TestGroup3VoiceSwapAcousticsAndVoiceMeta(unittest.TestCase):
             self.assertTrue(pub_silent["ok"])
 
     def test_multi_speaker_voice_swap_conflict_ec05_and_missing_voice_ref_ec06(self) -> None:
-        from platodoom.channels import ChannelGCSStore, validate_clip_voice_swap
+        from platodoom.channels import validate_clip_voice_swap
         from platodoom.episode_compiler import compile_single_custom_clip
         from platodoom.films import FilmsValidationError
 
@@ -592,84 +522,29 @@ class TestGroup3VoiceSwapAcousticsAndVoiceMeta(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             env = {**os.environ, "PLATODOOM_HOME": tmp}
-            # EC-05: 2 speaking swapped voices in 1 clip -> fails fast BEFORE LLM call!
-            with self.assertRaises(FilmsValidationError) as ctx_ec05:
+            # FS-050 §3.4: Explicit voice_mode="voice_swap" or voice_swap dict fails fast BEFORE LLM call with RETIRED_VOICE_MODE
+            with self.assertRaises(FilmsValidationError) as ctx_ret1:
                 compile_single_custom_clip(
                     channel_id="knightcore",
                     visual_references=[char1, char2],
                     situation="Both characters argue at once.",
+                    voice_mode="voice_swap",
                     env=env,
                     agy_runner_fn=_should_not_run,
                 )
-            self.assertEqual(ctx_ec05.exception.code, "MULTI_SPEAKER_VOICE_SWAP_CONFLICT")
+            self.assertEqual(ctx_ret1.exception.code, "RETIRED_VOICE_MODE")
             self.assertEqual(llm_called["count"], 0)
-            self.assertEqual(ctx_ec05.exception.details["voice_ids"], ["dev_homo", "narrator_deep"])
-            self.assertEqual(
-                ctx_ec05.exception.details["recommended_actions"],
-                ["split_into_single_speaker_clips", "switch_to_precision_override"],
-            )
 
-            # Also fails fast when multi-speaker passed via voice_swap["voice_ids"]
-            with self.assertRaises(FilmsValidationError) as ctx_ec05_b:
+            with self.assertRaises(FilmsValidationError) as ctx_ret2:
                 validate_clip_voice_swap(
                     {"voice_ids": ["dev_homo", "narrator_deep"]},
                     visual_references=[_make_cat_refs()[0]],
                     voice_mode="voice_swap",
                     clip_index=1,
                 )
-            self.assertEqual(ctx_ec05_b.exception.code, "MULTI_SPEAKER_VOICE_SWAP_CONFLICT")
+            self.assertEqual(ctx_ret2.exception.code, "RETIRED_VOICE_MODE")
 
-            # Marking char2 speaking=False resolves to single speaker cleanly!
-            char2_muted = {**char2, "speaking": False}
-            res_ok = compile_single_custom_clip(
-                channel_id="knightcore",
-                visual_references=[char1, char2_muted],
-                situation="<Subject 1> (S1) says, <d>[English] Only I am talking here.</d> while <Subject 2> listens.",
-                verbatim=True,
-                env=env,
-            )
-            self.assertEqual(res_ok["clip"]["voice_mode"], "voice_swap")
-            self.assertEqual(res_ok["clip"]["voice_swap"]["voice_id"], "dev_homo")
-
-            # EC-06: Publishing Voice-Swap clip with missing master_ref.wav fails fast BEFORE writing episode.json!
-            store = ChannelGCSStore(gcs_store=self.gcs, env=env)
-            ep_doc = {
-                "episode_id": "ep_fs046_ec06_missing",
-                "channel_id": "knightcore",
-                "episode_mode": "custom_clip_builder",
-                "clip_count": 1,
-                "clips": [res_ok["clip"]],
-                "assets": {"subjects": [char1, char2_muted], "items": [], "sets": [], "styles": [], "voices": []},
-            }
-            with self.assertRaises(FilmsValidationError) as ctx_ec06:
-                store.publish_episode_manifest("knightcore", ep_doc)
-            self.assertEqual(ctx_ec06.exception.code, "MISSING_VOICE_STUDIO_REFERENCE")
-            self.assertEqual(ctx_ec06.exception.details["voice_id"], "dev_homo")
-            self.assertEqual(ctx_ec06.exception.details["object_path"], "refs/voices/dev_homo/master_ref.wav")
-            self.assertIsNone(self.state.read_json("channels/knightcore/episodes/ep_fs046_ec06_missing/episode.json"))
-
-            # Seed empty 0-byte master_ref.wav -> STILL fails fast with MISSING_VOICE_STUDIO_REFERENCE!
-            self.state.seed("refs/voices/dev_homo/master_ref.wav", b"", content_type="audio/wav")
-            with self.assertRaises(FilmsValidationError) as ctx_ec06_empty:
-                store.publish_episode_manifest("knightcore", ep_doc)
-            self.assertEqual(ctx_ec06_empty.exception.code, "MISSING_VOICE_STUDIO_REFERENCE")
-
-            # Seed real master_ref.wav -> publish succeeds atomically!
-            self.state.seed(
-                "refs/voices/dev_homo/master_ref.wav",
-                _make_tone_wav_bytes(duration_sec=4.0, sample_rate=48000, channels=1, freq_hz=210.0),
-                content_type="audio/wav",
-            )
-            pub_ok = store.publish_episode_manifest("knightcore", ep_doc)
-            self.assertTrue(pub_ok["ok"])
-            self.assertIsNotNone(self.state.read_json("channels/knightcore/episodes/ep_fs046_ec06_missing/episode.json"))
-
-            # Precision-Override clip referencing missing structured voice_id ALSO fails fast with MISSING_VOICE_STUDIO_REFERENCE
-            self.state.seed(
-                "voice_studio/jobs/job_po/outputs/line1.wav",
-                _make_tone_wav_bytes(duration_sec=1.5, sample_rate=48000, channels=1, freq_hz=240.0),
-                content_type="audio/wav",
-            )
+            # Retired dialogue_track fails fast with RETIRED_VOICE_MODE
             po_dt = {
                 "mode": "voice_studio_locked",
                 "target_frame_count": 124,
@@ -687,28 +562,16 @@ class TestGroup3VoiceSwapAcousticsAndVoiceMeta(unittest.TestCase):
                     }
                 ],
             }
-            po_res = compile_single_custom_clip(
-                channel_id="knightcore",
-                visual_references=[_make_cat_refs()[0]],
-                situation="<Subject 1> braces.",
-                verbatim=True,
-                dialogue_track=po_dt,
-                env=env,
-            )
-            with self.assertRaises(FilmsValidationError) as ctx_po_missing:
-                store.publish_episode_manifest(
-                    "knightcore",
-                    {
-                        "episode_id": "ep_fs046_po_missing_voice",
-                        "channel_id": "knightcore",
-                        "episode_mode": "custom_clip_builder",
-                        "clip_count": 1,
-                        "clips": [po_res["clip"]],
-                        "assets": {"subjects": [_make_cat_refs()[0]], "items": [], "sets": [], "styles": [], "voices": []},
-                    },
+            with self.assertRaises(FilmsValidationError) as ctx_po_ret:
+                compile_single_custom_clip(
+                    channel_id="knightcore",
+                    visual_references=[_make_cat_refs()[0]],
+                    situation="<Subject 1> braces.",
+                    verbatim=True,
+                    dialogue_track=po_dt,
+                    env=env,
                 )
-            self.assertEqual(ctx_po_missing.exception.code, "MISSING_VOICE_STUDIO_REFERENCE")
-            self.assertEqual(ctx_po_missing.exception.details["voice_id"], "ghost_voice_deleted")
+            self.assertEqual(ctx_po_ret.exception.code, "RETIRED_VOICE_MODE")
 
     def test_room_acoustics_and_voice_meta_optional_pitch_rvc_fields_ec16(self) -> None:
         from platodoom.channels import (
@@ -844,13 +707,14 @@ class TestGroup4ZeroRegexSurgeryAndNeedsRecompile(unittest.TestCase):
         from platodoom.episode_compiler import compile_single_custom_clip, reroll_single_clip
         from platodoom.films import FilmsValidationError
 
-        cat_ref = {**_make_cat_refs()[0], "voice_id": "dev_homo", "speaking": True}
+        cat_ref = _make_cat_refs()[0]
         with tempfile.TemporaryDirectory() as tmp:
             env = {**os.environ, "PLATODOOM_HOME": tmp}
             res = compile_single_custom_clip(
                 channel_id="knightcore",
                 visual_references=[cat_ref],
                 situation="<Subject 1> (S1) says, <d>[English] Original spoken line.</d>",
+                dialogue_mode="dialogue_allowed",
                 verbatim=True,
                 env=env,
             )
@@ -936,46 +800,6 @@ class TestGroup4ZeroRegexSurgeryAndNeedsRecompile(unittest.TestCase):
             self.assertIn("Updated wording after compile.", rr["clip"]["prompt"])
             pub_clean = store.publish_episode_manifest("knightcore", rr["draft"])
             self.assertTrue(pub_clean["ok"])
-
-            # Clean Precision-Override publish (auto-assembling WAVs) MUST NOT falsely trip CLIP_NEEDS_RECOMPILE!
-            po_dt = {
-                "mode": "voice_studio_locked",
-                "target_frame_count": 124,
-                "lines": [
-                    {
-                        "line_id": "line_01",
-                        "speaker_type": "character",
-                        "character_ref": "refs/people/tiniman_ortho.jpeg",
-                        "voice_id": "dev_homo",
-                        "audio_gcs_path": "voice_studio/jobs/job_rc/outputs/take1.wav",
-                        "spoken_text": "Exact studio timing.",
-                        "language": "English",
-                        "start_offset_sec": 0.5,
-                        "duration_sec": 1.5,
-                    }
-                ],
-            }
-            po_res = compile_single_custom_clip(
-                channel_id="knightcore",
-                visual_references=[_make_cat_refs()[0]],
-                situation="<Subject 1> speaks precisely.",
-                verbatim=True,
-                dialogue_track=po_dt,
-                env=env,
-            )
-            pub_po = store.publish_episode_manifest(
-                "knightcore",
-                {
-                    "episode_id": "ep_fs046_po_clean_publish",
-                    "channel_id": "knightcore",
-                    "episode_mode": "custom_clip_builder",
-                    "clip_count": 1,
-                    "clips": [po_res["clip"]],
-                    "assets": {"subjects": [_make_cat_refs()[0]], "items": [], "sets": [], "styles": [], "voices": []},
-                },
-            )
-            self.assertTrue(pub_po["ok"])
-            self.assertFalse(pub_po["episode"]["clips"][0]["needs_recompile"])
 
 
 # ---------------------------------------------------------------------------
@@ -1063,86 +887,22 @@ class TestGroup5Alignment800AndSpeechSpans(unittest.TestCase):
             self.assertEqual(ctx_sr.exception.code, "INVALID_AUDIO_ALIGNMENT_INPUT")
 
     def test_precision_override_speech_spans_and_gcs_metadata_ec09(self) -> None:
-        from platodoom.channels import compute_dialogue_track_hash
         from platodoom.dialogue_assembler import assemble_clip_dialogue_track
+        from platodoom.films import FilmsValidationError
 
-        refs = [_make_cat_refs()[0]]
-        lines = [
-            {
-                "line_id": "line_01",
-                "speaker_type": "character",
-                "character_ref": "refs/people/tiniman_ortho.jpeg",
-                "voice_id": "dev_homo",
-                "audio_gcs_path": "voice_studio/jobs/job_ec09/outputs/line_5p4s.wav",
-                "spoken_text": "Two point five seconds in and still crisp.",
-                "language": "English",
-                "start_offset_sec": 2.5,
-                "duration_sec": 5.4,
-            }
-        ]
-        asm = assemble_clip_dialogue_track(
-            self.gcs,
-            channel_id="knightcore",
-            episode_id="ep_fs046_ec09",
-            clip_index=1,
-            visual_references=refs,
-            lines=lines,
-            num_frames=243,
-            room_acoustics_preset="auto",
-            scene_text="Echoing gym corridor",
-        )
-        self.assertTrue(asm["ok"])
-        dt = asm["dialogue_track"]
-        self.assertEqual(dt["target_frame_count"], 243)
-        self.assertEqual(dt["target_audio_tokens"], 405)
-        self.assertEqual(dt["assembled_guide_sample_count"], 324000)
-        self.assertEqual(dt["assembled_guide_sample_count"] % 800, 0)
-        self.assertFalse(dt["audio_vae_crop_input"])
-        self.assertTrue(dt["ambient_bed_enabled"])
-        self.assertEqual(dt["room_acoustics_preset"], "auto")
-        self.assertEqual(dt["room_acoustics_resolved"]["resolved_preset"], "hallway")
-
-        # EC-09: [2.5, 7.9] -> token span [100, 316], silent spans [0, 100] & [316, 405]
-        self.assertEqual(len(dt["speech_spans"]), 1)
-        sp0 = dt["speech_spans"][0]
-        self.assertEqual(sp0["start_sec"], 2.5)
-        self.assertEqual(sp0["end_sec"], 7.9)
-        self.assertEqual(sp0["speaker_id"], "S1")
-        self.assertEqual(sp0["voice_id"], "dev_homo")
-        self.assertEqual(sp0["start_token"], 100)
-        self.assertEqual(sp0["end_token"], 316)
-        self.assertEqual(dt["speech_token_spans"], [[100, 316]])
-        self.assertEqual(
-            dt["silent_spans"],
-            [
-                {"start_sec": 0.0, "end_sec": 2.5, "start_token": 0, "end_token": 100},
-                {"start_sec": 7.9, "end_sec": 10.125, "start_token": 316, "end_token": 405},
-            ],
-        )
-
-        # GCS guide_32k.wav custom metadata carries exact speech_spans, crop_input=false, and stays < 2 KiB
-        guide_meta = self.gcs.head_object(dt["assembled_guide_32k_gcs_path"])
-        assert guide_meta is not None
-        cm = guide_meta["metadata"]
-        self.assertEqual(cm["audio_vae_crop_input"], "false")
-        self.assertEqual(cm["room_acoustics_preset"], "auto")
-        self.assertEqual(cm["room_acoustics_resolved"], "hallway")
-        self.assertEqual(json.loads(cm["speech_token_spans"]), [[100, 316]])
-        parsed_cm_spans = json.loads(cm["speech_spans"])
-        self.assertEqual(parsed_cm_spans[0]["start_sec"], 2.5)
-        self.assertEqual(parsed_cm_spans[0]["end_sec"], 7.9)
-        self.assertEqual(parsed_cm_spans[0]["voice_id"], "dev_homo")
-        meta_bytes = sum(len(k.encode()) + len(str(v).encode()) for k, v in cm.items())
-        self.assertLess(meta_bytes, 2048)
-
-        # Unchanged dialogue_track_hash contract preserves existing GCS cache compatibility
-        expected_hash = compute_dialogue_track_hash(
-            target_frame_count=243,
-            target_audio_tokens=405,
-            audio_policy="studio_dialogue_only",
-            lines=dt["lines"],
-        )
-        self.assertEqual(dt["dialogue_track_hash"], expected_hash)
+        # FS-050 §3.4: assemble_clip_dialogue_track is quarantined fail-fast with RETIRED_VOICE_MODE (0 GCS writes)
+        with self.assertRaises(FilmsValidationError) as ctx_ret:
+            assemble_clip_dialogue_track(
+                self.gcs,
+                channel_id="knightcore",
+                episode_id="ep_fs046_ec09",
+                clip_index=1,
+                visual_references=[_make_cat_refs()[0]],
+                lines=[],
+                num_frames=243,
+            )
+        self.assertEqual(ctx_ret.exception.code, "RETIRED_VOICE_MODE")
+        self.assertEqual(ctx_ret.exception.status_code, 400)
 
 
 # ---------------------------------------------------------------------------
@@ -1205,44 +965,25 @@ class TestGroup6RenderProfilesColdImportAndHygiene(unittest.TestCase):
             rp_sticky_b20 = resolve_effective_render_profile_for_style(None, visual_style=photo, channel_id="knightcore", env=env)
             self.assertEqual(rp_sticky_b20["profile_id"], "base_20step")
 
-            # EC-08: Precision Override + turbo_8step keeps turbo_8step and attaches non-blocking advisory
-            rp_po_turbo = resolve_effective_render_profile_for_style(
-                "turbo_8step",
+            # FS-050 §3.5: Episode-wide realism_30step is NOT downgraded by has_talking_clips;
+            # Realism LoRA is resolved strictly per clip via realism_lora_active.
+            rp_real_mixed = resolve_effective_render_profile_for_style(
+                "realism_30step",
                 visual_style=photo,
-                has_precision_override=True,
                 has_talking_clips=True,
                 channel_id="knightcore",
                 env=env,
             )
-            self.assertEqual(rp_po_turbo["profile_id"], "turbo_8step")
-            self.assertTrue(rp_po_turbo.get("precision_override_turbo_advisory"))
-            self.assertIn("20-Step Base", rp_po_turbo.get("precision_override_advisory_message", ""))
+            self.assertEqual(rp_real_mixed["profile_id"], "realism_30step")
 
-            # Manifest-level EC-08 advisory verification
+            # Native turbo_8step clip validates cleanly
             cat_ref = _make_cat_refs()[0]
-            po_dt = {
-                "mode": "voice_studio_locked",
-                "target_frame_count": 124,
-                "lines": [
-                    {
-                        "line_id": "line_01",
-                        "speaker_type": "character",
-                        "character_ref": "refs/people/tiniman_ortho.jpeg",
-                        "voice_id": "dev_homo",
-                        "audio_gcs_path": "voice_studio/jobs/job_ec08/outputs/take1.wav",
-                        "spoken_text": "Testing turbo advisory.",
-                        "language": "English",
-                        "start_offset_sec": 0.5,
-                        "duration_sec": 1.5,
-                    }
-                ],
-            }
-            po_clip = compile_single_custom_clip(
+            native_clip = compile_single_custom_clip(
                 channel_id="knightcore",
                 visual_references=[cat_ref],
-                situation="<Subject 1> speaks cleanly.",
+                situation="<Subject 1> (S1) says, <d>[English] Testing native turbo.</d>",
+                dialogue_mode="dialogue_allowed",
                 verbatim=True,
-                dialogue_track=po_dt,
                 render_profile="turbo_8step",
                 env=env,
             )["clip"]
@@ -1252,44 +993,42 @@ class TestGroup6RenderProfilesColdImportAndHygiene(unittest.TestCase):
                     "episode_mode": "custom_clip_builder",
                     "render_profile": "turbo_8step",
                     "clip_count": 1,
-                    "clips": [po_clip],
+                    "clips": [native_clip],
                     "assets": {"subjects": [cat_ref], "items": [], "sets": [], "styles": [], "voices": []},
                 }
             )
             self.assertEqual(ep_val["render_profile"]["profile_id"], "turbo_8step")
-            self.assertTrue(ep_val["render_profile"].get("precision_override_turbo_advisory"))
-            self.assertTrue(bool(ep_val["render_profile"].get("precision_override_advisory_message")))
+            self.assertFalse(ep_val["clips"][0]["realism_lora_active"])
 
     def test_voice_swap_auto_language_normalizes_while_invalid_fails_fast(self) -> None:
-        from platodoom.channels import FilmsValidationError, normalize_voice_language, validate_clip_voice_swap
+        from platodoom.channels import (
+            FilmsValidationError,
+            normalize_voice_language,
+            validate_clip_voice_swap,
+            validate_dialogue_tags_syntax,
+        )
 
         cat_ref = _make_cat_refs()[0]
-        vs_auto = validate_clip_voice_swap(
-            {
-                "voice_id": "dev_homo",
-                "master_ref_gcs_path": "refs/voices/dev_homo/master_ref.wav",
-                "language": "Auto",
-            },
-            voice_mode="voice_swap",
-            visual_references=[cat_ref],
-            clip_index=1,
-        )
-        self.assertEqual(vs_auto["language"], "English")
         self.assertEqual(normalize_voice_language("Auto"), "English")
         self.assertEqual(normalize_voice_language("auto"), "English")
 
+        with self.assertRaises(FilmsValidationError) as ctx_lang:
+            validate_dialogue_tags_syntax("[Shot 1] <Subject 1> (S1) says, <d>[Klingon] Qapla!</d>")
+        self.assertEqual(ctx_lang.exception.code, "INVALID_DIALOGUE_SYNTAX")
+
+        # FS-050 §3.4: video voice_swap is retired fail-fast with RETIRED_VOICE_MODE
         with self.assertRaises(FilmsValidationError) as ctx:
             validate_clip_voice_swap(
                 {
                     "voice_id": "dev_homo",
                     "master_ref_gcs_path": "refs/voices/dev_homo/master_ref.wav",
-                    "language": "Klingon",
+                    "language": "English",
                 },
                 voice_mode="voice_swap",
                 visual_references=[cat_ref],
                 clip_index=1,
             )
-        self.assertEqual(ctx.exception.code, "INVALID_DIALOGUE_LANGUAGE")
+        self.assertEqual(ctx.exception.code, "RETIRED_VOICE_MODE")
 
     def test_cold_import_hygiene_and_183_entry_bundle_parity(self) -> None:
         from platodoom.bundle import RUNTIME_BUNDLE_MANIFEST

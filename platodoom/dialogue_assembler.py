@@ -1069,18 +1069,16 @@ def assemble_clip_dialogue_track(
     ffprobe_bin: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    End-to-end deterministic local clip dialogue assembler & GCS hash cache coordinator:
-      1. Resolves exact §4.1 timeline spec (`T_aud`, `N_guide_32k`, `N_master_48k`, `max_spoken_end_sec`).
-      2. Pre-validates speaker bindings (`DIALOGUE_SPEAKER_NOT_IN_CLIP`), line caps, languages, gains, and paths.
-      3. Verifies every source line's GCS existence via `head_object` (`DIALOGUE_AUDIO_MISSING`) and captures
-         live `audio_generation` for EC-12 cache invalidation.
-      4. Checks strict 6-invariant GCS hash cache (`cache_hit=True` skips download, FFmpeg, and upload).
-      5. On miss: streams unique line WAVs into a `0o700` temp dir, probes exact durations (`<= 50 ms`
-         tolerance -> `DIALOGUE_DURATION_MISMATCH`), enforces authoritative EC-05 hard fit gate
-         (`DIALOGUE_EXCEEDS_CLIP_WINDOW`), executes 2-pass FFmpeg mastering (`-17 LUFS`, `TP <= -1.5 dBFS`),
-         verifies RIFF sample counts, uploads `master_48k.wav` & `guide_32k.wav` with custom metadata,
-         and returns the finalized canonical §4.2 `dialogue_track` plus telemetry.
+    QUARANTINED (FS-050 §3.4): `precision_override` video dialogue assembly is retired.
+    Always fails fast with HTTP 400 `RETIRED_VOICE_MODE`.
     """
+    raise FilmsValidationError(
+        "RETIRED_VOICE_MODE",
+        "precision_override dialogue assembly is retired for video pipelines (FS-050 §3.4). "
+        "Use pure native MiniMax-H3 audio.",
+        status_code=400,
+        details={"entrypoint": "assemble_clip_dialogue_track", "clip_index": clip_index},
+    )
     cid = validate_channel_id(channel_id)
     ep_id = str(episode_id or "").strip()
     if not ep_id or "/" in ep_id or "\\" in ep_id or ".." in ep_id or "\x00" in ep_id:
@@ -1475,12 +1473,16 @@ def ensure_episode_dialogue_tracks_assembled(
     ffprobe_bin: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Iterates every clip in `manifest["clips"]`; for every clip with
-    `dialogue_track.mode == "voice_studio_locked"`, calls `assemble_clip_dialogue_track(...)`
-    (automatically hitting GCS hash cache on clean clips), updates `clip["dialogue_track"]`
-    with finalized assembled GCS paths & exact sample counts, and enforces `voice_references = []`.
-    Returns a deep-copied manifest without mutating caller input on failure.
+    QUARANTINED (FS-050 §3.4): `precision_override` episode dialogue assembly is retired.
+    Always fails fast with HTTP 400 `RETIRED_VOICE_MODE`.
     """
+    raise FilmsValidationError(
+        "RETIRED_VOICE_MODE",
+        "precision_override episode dialogue assembly is retired for video pipelines (FS-050 §3.4). "
+        "Use pure native MiniMax-H3 audio.",
+        status_code=400,
+        details={"entrypoint": "ensure_episode_dialogue_tracks_assembled"},
+    )
     working = copy.deepcopy(dict(manifest))
     cid = validate_channel_id(str(working.get("channel_id") or ""))
     ep_id = str(working.get("episode_id") or "").strip()

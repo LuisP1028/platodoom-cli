@@ -42,7 +42,7 @@ description: Authoritative system evaluation glossary and PLATODOOM // FILMS dom
 - One of the two dedicated warm Google Colab Pro+ batch drainer notebooks (`MiniMax_H3_Episode_Batch.ipynb`, `MiniMax_H3_Character_Swap_Batch.ipynb`) booted conditionally ONLY when its corresponding GCS FIFO queue has waiting jobs, draining strictly FIFO with per-clip checkpointing and executing `runtime.unassign()` immediately upon empty queue.
 
 ## {Custom Clip Builder}
-- The seed-bank-free mode inside `platodoom films` Ref2VA Episode Studio allowing independent `1..N` clip creation (select per-clip refs within `<= 9` visual / `<= 3` voice limits -> describe situation -> compile via plain local headless `agy` with zero `craft-lookup` dependency -> repeat independently).
+- The seed-bank-free mode inside `platodoom films` Ref2VA Episode Studio allowing independent `1..N` clip creation (select per-clip refs within `1..9` visual refs and pure native MiniMax-H3 audio with `0` video voice refs -> describe situation -> compile via the universal provider-agnostic LLM registry with zero `craft-lookup` dependency -> repeat independently).
 
 ## {Web Delivery Packaging}
 - The companion artifacts produced alongside every archival master MP4: compact faststart `web_<id>.mp4`, non-black `poster_<id>.jpg`, `video_meta.json`, and atomic `feeds/catalog.json` index update.
