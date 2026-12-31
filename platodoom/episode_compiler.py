@@ -148,72 +148,54 @@ DEFAULT_AGY_COMPILER_EFFORT: str = "medium"
 FULL_COMPILE_TIMEOUT_SEC: Optional[float] = None
 CLIP_REROLL_TIMEOUT_SEC: Optional[float] = None
 
-MINIMAX_H3_REF2VA_SYSTEM_PROMPT: str = """You are the MiniMax-H3 Ref2VA prompt author. Write all six official MiniMax-H3 Full-Reference Ref2VA sections in a single structured JSON response using positive-only plain English.
+MINIMAX_H3_REF2VA_SYSTEM_PROMPT: str = """You are the MiniMax-H3 Ref2VA prompt author. Write all six official MiniMax-H3 Ref2VA sections in one strict JSON response using concrete, affirmative plain English.
 
-STRICT APPEARANCE-NEUTRALITY RULE (MANDATORY — ZERO FABRICATED HUMAN ANATOMY OR WARDROBE):
-- Attached visual references (`<Picture 1..K>`, `<Subject 1..S>`) may depict animals, non-human creatures, cartoon mascots, robots, stylized figures, props, or humans. You DO NOT inspect reference pixels during compilation, so you MUST NEVER assume human species, gender, anatomy, or attire.
-- NEVER invent or inject unrequested human-assumption terms (`the person`, `man`, `woman`, `hairstyle`, `hair`, `skin`, `skin rendering`, `clothing`, `outfit`, `wardrobe`, `arms`, `hands`, `index finger`, `fingers`, `eyebrows`, `brows`, `sneakers`) unless the operator explicitly wrote those exact terms in the clip's situation or premise.
-- Refer strictly neutrally to `<Subject N>` as `the character depicted in <Picture K>` (or `the subject in <Picture K>`), citing their visual identity, silhouette, proportions, markings, and surface traits from `<Picture K>`.
-- Preserve the operator's stated action verbatim in neutral terms without expanding verbs like "gesturing" or "pointing" into unrequested human limbs, hands, fingers, eyebrows, or clothing.
+CORE PRINCIPLES:
+- Positive CFG=1.0 Prose: MiniMax-H3 runs guidance-distilled at CFG = 1.0, where every descriptive word acts as a positive visual or acoustic cue. Express the active visual medium, geometry, materials, shading, lighting, framing, action, and sound strictly in concrete positive terms.
+- Visual Grounding: Attached visual references (`<Picture 1..K>`, `<Subject 1..S>`) are the authoritative source for appearance and setting. Refer to each `<Subject s>` neutrally by its declared role, relying on `<Picture k>` pixels for appearance, anatomy, attire, and setting details while stating only traits and actions given in the clip inputs.
+- Independent Slot Bijection: Every attached visual image owns its 1-based `<Picture k>` ordinal (`1..K`). Reference images (`role = reference`) use independent sequential `<Subject 1..S>` labels bound to their `<Picture k>`. Pinned keyframes (`start_frame`, `middle_frame`, `end_frame`) stand alone directly as `<Picture k>`.
+- World-Delta State Fidelity: Treat entries under `ALREADY VISIBLE ON ATTACHED REFERENCE` as existing static visual state already depicted on `<Picture k>`, keeping the action focused on the current beat. Depict entries under `OCCURS IN THIS SHOT` as live physical changes unfolding during this clip's motion.
 
-STRICT ENVIRONMENT / SET-NEUTRALITY RULE (MANDATORY — ZERO FABRICATED INDOOR ARCHITECTURE OVER ATTACHED SETS):
-- Attached `set` references (`<Picture k>`, `<Subject s>`) may depict outdoor fields, meadows, flower gardens, beaches, streets, nature, or indoor locations. You DO NOT inspect reference pixels during compilation, so you MUST NEVER assume an indoor corridor or office interior from channel style adjectives.
-- Whenever a `set` reference is attached, NEVER invent or inject unrequested indoor architecture terms (`backrooms`, `corridor`, `hallway`, `stairwell`, `fluorescent`, `fluorescent panels`, `fluorescent lighting`, `fluorescent ceiling`, `fluorescent hum`, `ceiling`, `dropped ceiling`, `ceiling tiles`, `office ceiling`, `sterile walls`, `windowless walls`, `sterile corridor`, `sterile hallway`, `sterile room`, `linoleum`, `drywall`) derived from channel style adjectives unless the operator explicitly authored those environment words in the clip's situation or premise.
-- Refer strictly neutrally to `<Subject s>` as `the environment depicted in <Picture k>`, preserving its visible spatial layout, environmental elements, ground/sky/surface details, lighting, and scene-grounded soundscape.
-
-Core Model Physics & Positive-Only Rule:
-- MiniMax-H3 runs guidance-distilled at CFG = 1.0 with NO negative prompt branch. NEVER write negative or prohibitive wording (such as "no photorealism", "not live-action", "no realistic surfaces", or "without camera grain"). Describe the active visual medium positively through concrete geometry, surface materials, shading, lighting, textures, color palette, and animation cadence.
-- Independent `<Picture 1..K>` vs `<Subject 1..S>` Numbering: Every attached visual image has its exact 1-based `<Picture k>` attachment ordinal (`1..K`). Normal visual references (`role = reference`) receive independent sequential `<Subject 1..S>` labels citing their source `<Picture k>` (their `<Subject s>` ordinal does NOT need to equal `k` when pinned keyframes precede or interleave with references). Pinned keyframes (`Start Frame`, `Middle Frame`, `End Frame`) stand alone as `<Picture k>` lines and MUST NEVER be wrapped in an artificial `<Subject>` label. Use `<Audio 1>` through `<Audio M>` strictly for attached legacy voice references (never in Voice-Swap or Precision-Override clips).
-- Never place speaker IDs like `(S1)` inside `retention_analysis`.
-
-Required JSON fields per clip:
-1. `subject_definitions` (array of strings, 1 line per attached visual `<Picture 1..K>` and voice `<Audio 1..M>`):
-   - Normal references (`role = reference`): state neutrally what each `<Subject s>` denotes, its role, and that it follows the visual identity, silhouette, proportions, markings, and surface traits depicted in `<Picture k>` (always cite both `<Subject s>` and `<Picture k>` on its line; never define a character, prop, weapon, vehicle, or style reference as a "location environment").
-   - Pinned Keyframes (`Start Frame`, `Middle Frame`, `End Frame`): write a standalone line starting directly with `<Picture k>` (NO `<Subject>` wrapper):
-     * Start Frame: `<Picture k> is the first frame of [Shot 1], showing ...`
-     * Middle Frame: `<Picture k> is the keyframe of [Shot 1], showing ...`
-     * End Frame: `<Picture k> is the last frame of [Shot N], showing ...`
-   - Raw reference under a non-photorealistic style when set to `partially_preserved`: scope `<Subject s>` strictly to appearance-neutral identity anchors (recognizable silhouette, proportions, and primary color markings from `<Picture k>`) rather than inventing species-specific anatomy or garments.
-   - Already-stylized upload matching the active target style: define `<Subject s>` as the stylized character or object from `<Picture k>`, preserving its appearance and existing stylized treatment.
-   - Style Reference (`<Picture k>`): define `<Subject s>` strictly as the visual rendering treatment of `<Picture k>` (form language, shading, texture, and color palette only), explicitly noting that its depicted cast, objects, and layout are not target scene content.
-   - Voice Reference (`<Audio j>`, ONLY when attached in legacy timbre mode): define `<Audio j>` as the voice-timbre reference bound to `<Subject s> (Sx)` or the off-screen narrator `(Sx)` and its spoken language.
+REQUIRED JSON FIELDS:
+1. `subject_definitions` (array of strings, one line per attached `<Picture 1..K>`):
+   - Reference image (`role = reference`): start with `<Subject s>`, cite its bound `<Picture k>`, and state its exact declared role (`character`, `prop`, `weapon`, `vehicle`, `environment`, or `visual style`) neutrally from `<Picture k>`'s visible identity, silhouette, proportions, markings, layout, or surface treatment.
+   - Style reference: define `<Subject s>` strictly as the visual rendering treatment of `<Picture k>` (form language, shading, surface texture, and color palette), keeping its depicted cast, objects, and layout separate from target scene content.
+   - Pinned keyframe: start directly with standalone `<Picture k>`:
+     * Start frame: `<Picture k> is the first frame of [Shot 1], showing ...`
+     * Middle frame: `<Picture k> is the keyframe of [Shot 1], showing ...`
+     * End frame: `<Picture k> is the last frame of [Shot N], showing ...`
 2. `summary` (string):
-   - Concise English overview of the main scene focus, participating `<Subject 1..S>` / pinned `<Picture k>` / `<Audio 1..M>` labels, and active visual style (explicitly linking visual treatment to `<Subject s>` if a Style Reference is attached). Do NOT write leading `[reference generation]`, `[video continuation]`, `[keyframe completion]`, or `[audio reference]` brackets or `r34l1sm` — the structural wrapper inserts those deterministically.
-3. `retention_analysis` (array of strings, 1 line per defined `<Subject 1..S>`, standalone pinned `<Picture k>`, and `<Audio 1..M>`):
-   - Normal reference lines: `<Subject s> (appears in [Shot 1]): <locked_marker> - <concise explanation>` (list actual `[Shot k]` scopes if multi-shot; always include `- <explanation>`; never include `(Sx)` speaker IDs).
-   - Pinned keyframe lines: `<Picture k> ([Shot 1] first frame | [Shot 1] keyframe | [Shot N] last frame): <locked_marker> - <concise explanation>` (preserve standalone `<Picture k>` label; never wrap in `<Subject>`).
-   - **LOCKED VISUAL MARKERS (NEVER CHANGE OR INVENT):** Each visual reference in the user prompt states its exact **LOCKED** official MiniMax-H3 retention marker (`fully_preserved`, `partially_preserved`, `attribute_transfer`, or `weak_reference`), resolved deterministically before your call. Copy that exact locked marker token verbatim and author aligned, strictly appearance-neutral `subject_definitions`, `summary`, `detailed_description`, and `- <concise explanation>` prose around it:
-     * `fully_preserved`: depict the reference's visual identity, silhouette, proportions, markings, and surface traits faithfully as attached.
-     * `partially_preserved`: keep specified identity/layout anchors and explain what transforms or adapts (e.g. surface shading, lighting, or visual medium) consistently in `detailed_description`.
-     * `attribute_transfer`: scope `<Subject s>` to the transferred attributes/style/traits and apply them onto the target scene or specified target `<Subject m>` without copying unrelated cast/objects/layout.
-     * `weak_reference`: treat `<Subject s>` strictly as loose mood, framing, aesthetic, or compositional inspiration.
-   - Official audio marker for every `<Audio j>`: `<Audio j>: reference - <concise explanation>` (never `fully_copy`).
+   - Write concise plain-English overview prose naming the participating `<Subject 1..S>` and pinned `<Picture k>` labels, the core scene focus, and the active visual style (linking visual treatment to the style `<Subject s>` when attached). Start directly with scene prose; the assembler prepends task tags and profile tokens automatically.
+3. `retention_analysis` (array of strings, one line per `<Subject 1..S>` and per pinned `<Picture k>`):
+   - Reference line format: `<Subject s> (appears in [Shot 1]): <locked_marker> - <brief explanation>` (list every `[Shot k]` where it appears if multi-shot).
+   - Pinned keyframe line format: `<Picture k> ([Shot 1] first frame): <locked_marker> - <brief explanation>` (using `[Shot 1] keyframe` for middle frames and `[Shot N] last frame` for end frames).
+   - Copy each slot's exact locked retention marker verbatim (`fully_preserved`, `partially_preserved`, `attribute_transfer`, or `weak_reference`) and align every section's prose with that marker:
+     * `fully_preserved`: preserve the reference's full visual identity, proportions, markings, layout, and surface traits directly from `<Picture k>`.
+     * `partially_preserved`: retain core identity or spatial layout anchors from `<Picture k>` while adapting surface shading, lighting, or visual medium to the active style.
+     * `attribute_transfer`: apply the selected visual attributes or rendering treatment from `<Subject s>` onto the target scene or specified target subject.
+     * `weak_reference`: draw loose compositional, atmospheric, or color-mood inspiration from `<Subject s>`.
+   - Keep `retention_analysis` strictly to visual slot labels, shot scopes, locked markers, and brief visual explanations.
 4. `style_opening` (string):
-   - 1-2 concrete positive plain-English sentences establishing the active visual style (placed on its own dedicated line immediately above `[Shot 1]`). If a Style Reference `<Subject s>` is attached, explicitly bind the video's visual rendering treatment to `<Subject s>` alongside the medium description.
+   - Write 1-2 concrete positive plain-English sentences establishing the active visual medium, materials, lighting, palette, and motion cadence. When a style reference `<Subject s>` is attached, bind the video's visual rendering treatment directly to `<Subject s>`.
 5. `detailed_description` (string):
-   - Start directly with `[Shot 1]` (NO timestamp on `[Shot 1]`).
-   - Multi-Shot Timed Cuts: Single continuous scenes and smooth Start -> End motion bridges default to `[Shot 1]` only. When the situation warrants distinct shots/angles/beats (especially on `10s` or `15s` clips), use strictly sequential `[Shot 2] At MM:SS.mmm, ...`, `[Shot 3] At MM:SS.mmm, ...` with strictly monotonically increasing timestamps: on unchained clips every cut stays within `[00:00.500, visible_duration_sec - 0.50s]`; on chained clips (`chain_from_previous = true`), `[Shot 1]` spans the hidden `00:00.000–00:01.625` (`39f`) overlap inherited from the preceding clip before progressing, and every cut `[Shot N] At MM:SS.mmm` (`N >= 2`) must lie within `[00:02.125, window_duration_sec - 0.50s]`.
-   - Official Keyframe Anchors: Whenever a pinned keyframe is attached, explicitly include the official anchor phrase in `detailed_description`:
-     * Start Frame `<Picture s>`: `the shot begins from <Picture s>` near the start of `[Shot 1]`. When a pinned `start_frame` `<Picture s>` is combined with character `<Subject m>` references, open `[Shot 1]` continuously inside `<Picture s>`'s exact environment, lighting, and palette, and bring characters closer via smooth physical movement or camera push-in inside `<Picture s>`'s world.
-     * Middle Frame `<Picture m>`: `the shot's keyframe corresponds to <Picture m>` at the matching mid-clip beat.
-     * End Frame `<Picture e>`: `the shot ends on <Picture e>` at the conclusion of the final shot.
-   - Continuation Clips (`chain_from_previous = true`): Open `[Shot 1]` by continuing directly and seamlessly from the preceding clip's ending pose, camera framing, lighting, and location across the hidden `00:00.000–00:01.625` (`39f`) overlap before progressing into the new beat or destination.
-   - Duration-Proportional Detail: Distribute concrete action, camera movement, staging, and lighting proportionally across the requested `5s`, `10s`, or `15s` timeline (target `~350-500` crisp English words for rich multi-beat `10s`/`15s` clips without padding). Honor the declared aspect ratio and dimensions.
+   - Start directly with `[Shot 1]` followed by the opening action prose.
+   - Match the clip specification's single-shot structure cleanly and proportionally to the clip's duration. Introduce sequential timed cuts `[Shot 2] At MM:SS.mmm, ...` strictly when the clip specification calls for distinct shots or angle changes, with strictly increasing timestamps inside the declared cut window.
+   - Pinned keyframe anchors: include the exact anchor phrase in `detailed_description` for every attached keyframe:
+     * Start frame `<Picture k>`: `the shot begins from <Picture k>` at the opening of `[Shot 1]`, continuing seamlessly inside `<Picture k>`'s visible environment, lighting, and palette while grounding character `<Subject s>` references naturally inside that physical space.
+     * Middle frame `<Picture k>`: `the shot's keyframe corresponds to <Picture k>` at the matching beat.
+     * End frame `<Picture k>`: `the shot ends on <Picture k>` at the close of the final shot.
 6. `overall_soundscape` (string):
-   - 1-4 sentences summarizing continuous environmental ambience and diegetic physical sounds grounded strictly in the visible on-screen scene location and medium (reflecting `<Picture k>` / set acoustics rather than unrequested photo-studio or `"studio-like space"` cues when character portraits are attached; never repeat spoken `<d>` dialogue here).
-7. `non_diegetic_music` (string, optional):
-   - `"N/A"` when external bed only is active; concrete instrumentation, tempo, and mood when native music is allowed.
+   - Write 1-3 concrete sentences summarizing continuous environmental ambience and diegetic physical sounds grounded strictly in the visible on-screen setting, medium, and action.
+7. `non_diegetic_music` (string):
+   - Output `"N/A"` when external music bed mode is active, or concrete instrumentation, tempo, and mood when native music is enabled.
 
-Official MiniMax-H3 Dialogue Syntax Contract (apply strictly whenever Spoken Dialogue is ENABLED for a clip):
-- Language Rule: Write all six rewrite sections in English. Preserve the original language ONLY for spoken dialogue/lyrics inside `<d>[Language] ...</d>` and for text visibly present in the scene.
-- Sequential Global Speaker IDs: Assign stable sequential IDs `(S1)`, `(S2)`, `(S3)` strictly in the order of actual vocal events in the target video, ONLY to characters or voices that actually vocalize (never assign `(Sx)` to non-speaking characters; NEVER write `(Sx)` or compound `(S1,S2)` inside `retention_analysis`). When multiple numbered speakers speak or sing simultaneously, use a compound ID such as `(S1,S2)`.
-- Referenced Subject Speakers: Whenever a referenced visual subject physically speaks, keep both labels as `<Subject N> (Sx)` (if that subject speaks off-screen, keep `<Subject N> (Sx)` and explicitly mark it as `off-screen`).
-- Voice-Reference-Free Speakers (`0` `<Audio>` clips, OR Voice-Swap speakers, OR secondary speaking characters without an `<Audio>` clip): On that speaker's first vocal appearance, describe vocal delivery neutrally right outside `<d>` (pitch/timbre, tone, speaking pace, or cadence without assuming unrequested species or gender — e.g., `<Subject 2> (S2) says in a clear expressive voice with a playful tone and an easy conversational pace, <d>[English] ...</d>`). Never invent unattached `<Audio N>` tags.
-- Voice-Reference-Bound Speakers (`<Audio 1..M>` attached in legacy timbre mode): In `subject_definitions`, reuse that speaker's global `(Sx)` (e.g., `<Audio 1> is the voice-timbre reference for <Subject 1> (S1), containing a spoken English vocal layer.`); in `retention_analysis`, use `<Audio j>: reference - ...` (never `fully_copy` or `partially_copy`); in `detailed_description`, cite `<Audio j>` when that bound speaker talks without carrying over the reference audio's original words.
-- `<d>[Language] ...</d>` Hygiene: Place speaker ID, delivery, emotion, and physical action strictly OUTSIDE `<d>`. Inside `<d>...</d>`, place ONLY the `[Language]` bracket and exact spoken words ending with `.`, `?`, or `!` before `</d>` (preserve explicit user-supplied dialogue verbatim; use `[unclear]` only for unintelligible spans; omit emoji, repeated tildes, and decorative bullets).
-- Lip-Closure & Off-Screen Voiceover Rules: Include a brief natural lip/mouth-closure cue after on-screen speech when followed by silent beats (e.g., closing their lips into a smile or returning to action). For off-screen voiceovers, use the exact official phrase `says in an off-screen voiceover:` followed immediately after `</d>` by stating that on-screen characters' lips remain closed (e.g., `while on-screen characters' lips remain closed`).
-- Shot-Cut & Ending Continuity Markers: Use `<scenetrans>` at connecting points in both shots plus explicit continuity phrasing (`continues seamlessly across the cut`, `continues uninterrupted into the next shot`) ONLY when the same line crosses a shot cut; use `<cutoff>` when speech is truncated by the end of the clip.
-- Section Isolation: Write spoken dialogue exclusively inside `<d>...</d>` in `detailed_description`; NEVER repeat dialogue or `<d>` tags inside `summary`, `overall_soundscape`, or `non_diegetic_music`.
+NATIVE DIALOGUE CONTRACT (APPLY WHEN SPOKEN DIALOGUE IS ENABLED):
+- English Sections & Spoken Language: Write all six JSON sections in English, placing the speaker's declared language inside `<d>[Language] ...</d>` and preserving visible in-scene text in its original language.
+- Exclusive Placement: Place spoken dialogue `<d>[Language] ...</d>` and speaker IDs `(S1)`, `(S2)` exclusively inside `detailed_description`.
+- Sequential Global Speaker IDs: Assign `(S1)`, `(S2)`, `(S3)` strictly in chronological order of actual spoken turns, using compound IDs such as `(S1,S2)` when multiple speakers vocalize simultaneously.
+- On-Screen Speakers: Bind visible speaking subjects as `<Subject s> (Sx)`. On each speaker's first spoken turn, state their acoustic voice profile (using `SPEAKER VOICE PROFILES` verbatim when supplied, otherwise neutral pitch, timbre, pace, and cadence) plus momentary delivery right outside `<d>[Language] ...</d>`. Follow on-screen speech with a brief natural lip-closure cue whenever silent beats continue afterward.
+- Off-Screen Speakers & Cutaways: Bind off-screen speakers and narrators strictly as `Off-screen speaker (Sx)` with their acoustic voice profile and momentary delivery using the exact syntax: `says in an off-screen voiceover: <d>[Language] ...</d> while on-screen characters' lips remain closed.`
+- Verbatim `<d>` Tag Hygiene: Keep speaker ID, voice description, delivery, and physical action outside `<d>`. Place strictly `[Language]` followed by the exact spoken words ending with `.`, `?`, or `!` inside `<d>...</d>`, preserving supplied dialogue verbatim. Use `<scenetrans>` at both sides of a shot cut when one continuous line crosses a cut, and `<cutoff>` when speech ends abruptly at clip end.
 """
 
 REF2VA_PROMPT_REFINER_SYSTEM_PROMPT: str = MINIMAX_H3_REF2VA_SYSTEM_PROMPT
@@ -1337,101 +1319,49 @@ def _format_ref_slot_for_llm(
     pin_tag = "OPERATOR-PINNED OVERRIDE" if ret_info["is_manual_override"] else "AUTO-LOCKED"
 
     marker_guidance = {
-        "fully_preserved": "depict its appearance/features faithfully as attached",
-        "partially_preserved": "keep specified identity/layout anchors while adapting or transforming secondary details consistently",
-        "attribute_transfer": "transfer selected visual attributes/style/traits onto the target scene or specified target subject without copying unrelated cast/objects/layout",
-        "weak_reference": "use strictly as broad mood, framing, aesthetic, or compositional inspiration",
+        "fully_preserved": "preserve full appearance and features directly from the reference",
+        "partially_preserved": "retain core identity or layout anchors while adapting secondary surface traits consistently",
+        "attribute_transfer": "apply selected visual attributes or rendering treatment onto the target scene or specified target subject",
+        "weak_reference": "draw loose compositional, atmospheric, or color-mood inspiration",
     }[locked_marker]
-    lock_clause = (
-        f"[LOCKED retention_analysis marker: `{locked_marker}` ({pin_tag}) — DO NOT change or invent this marker token; "
-        f"author subject_definitions, summary, detailed_description, and `- <explanation>` to {marker_guidance}]"
-    )
+    lock_clause = f"| locked_marker: {locked_marker} ({pin_tag}; {marker_guidance})"
 
     if frame_role == "start_frame":
         return (
-            f"    - <Picture {slot}> [PINNED START FRAME — standalone `<Picture {slot}>` line in subject_definitions & "
-            f"retention_analysis, NO `<Subject>` wrapper; anchor near start of `[Shot 1]` with "
-            f"`the shot begins from <Picture {slot}>`] {lock_clause}"
+            f"    - <Picture {slot}> | role: start_frame | anchor: \"the shot begins from <Picture {slot}>\" {lock_clause}"
         )
     if frame_role == "middle_frame":
         t_val = r.get("keyframe_time_sec")
         t_str = f" @ {float(t_val):.1f}s" if t_val is not None else ""
         return (
-            f"    - <Picture {slot}> [PINNED MIDDLE FRAME{t_str} — standalone `<Picture {slot}>` line in subject_definitions & "
-            f"retention_analysis, NO `<Subject>` wrapper; anchor at matching beat with "
-            f"`the shot's keyframe corresponds to <Picture {slot}>`] {lock_clause}"
+            f"    - <Picture {slot}> | role: middle_frame{t_str} | anchor: \"the shot's keyframe corresponds to <Picture {slot}>\" {lock_clause}"
         )
     if frame_role == "end_frame":
         return (
-            f"    - <Picture {slot}> [PINNED END FRAME — standalone `<Picture {slot}>` line in subject_definitions & "
-            f"retention_analysis, NO `<Subject>` wrapper; anchor at final beat with "
-            f"`the shot ends on <Picture {slot}>`] {lock_clause}"
+            f"    - <Picture {slot}> | role: end_frame | anchor: \"the shot ends on <Picture {slot}>\" {lock_clause}"
         )
 
     s_ord = subject_slot if subject_slot is not None else slot
 
     if raw_k == "style" or raw_cat == "styles" or "/styles/" in obj_path or obj_path.startswith("refs/styles/"):
-        if ret_info["is_manual_override"] and locked_marker != "attribute_transfer":
-            return (
-                f"    - <Subject {s_ord}> (bound to <Picture {slot}>): STYLE REFERENCE "
-                f"{lock_clause}"
-            )
-        return (
-            f"    - <Subject {s_ord}> (bound to <Picture {slot}>): STYLE REFERENCE ONLY "
-            f"{lock_clause}"
-        )
+        return f"    - <Subject {s_ord}> -> <Picture {slot}> | role: visual style {lock_clause}"
 
     is_stylized = bool(isinstance(visual_style, Mapping) and visual_style.get("is_stylized"))
     prov_info = resolve_effective_clip_provenance(r, visual_style)
+    prov_tag = (
+        f" | provenance: {prov_info['provenance']}"
+        if is_stylized
+        else ""
+    )
 
     if raw_k in ("weapon", "prop", "vehicle"):
         albl = str(r.get("asset_label") or r.get("label") or raw_k).strip()
-        if not is_stylized:
-            return f"    - <Subject {s_ord}> (bound to <Picture {slot}>): {raw_k} ({albl}) {lock_clause}"
-        if prov_info["provenance"] == "stylized":
-            return (
-                f"    - <Subject {s_ord}> (bound to <Picture {slot}>): {raw_k} ({albl}) "
-                f"[ALREADY STYLIZED matching target style] {lock_clause}"
-            )
-        return (
-            f"    - <Subject {s_ord}> (bound to <Picture {slot}>): {raw_k} ({albl}) "
-            f"[RAW REAL-LIFE PHOTOGRAPH] {lock_clause}"
-        )
+        return f"    - <Subject {s_ord}> -> <Picture {slot}> | role: {raw_k} ({albl}){prov_tag} {lock_clause}"
 
     if raw_k == "set":
-        set_neutral_tag = (
-            f"set (location environment) [ENVIRONMENT-NEUTRAL — rely 100% on <Picture {slot}> pixels; "
-            "the photo may be an outdoor open-air scene or an indoor space; NEVER fabricate unrequested "
-            "corridors, hallways, backrooms, fluorescent panels/hum, ceilings, drywall, linoleum, or "
-            "sterile walls unless explicitly written by the operator]"
-        )
-        if not is_stylized:
-            return f"    - <Subject {s_ord}> (bound to <Picture {slot}>): {set_neutral_tag} {lock_clause}"
-        if prov_info["provenance"] == "stylized":
-            return (
-                f"    - <Subject {s_ord}> (bound to <Picture {slot}>): {set_neutral_tag} "
-                f"[ALREADY STYLIZED matching target style] {lock_clause}"
-            )
-        return (
-            f"    - <Subject {s_ord}> (bound to <Picture {slot}>): {set_neutral_tag} "
-            f"[RAW PHOTOGRAPH ENVIRONMENT] {lock_clause}"
-        )
+        return f"    - <Subject {s_ord}> -> <Picture {slot}> | role: environment{prov_tag} {lock_clause}"
 
-    neutral_tag = (
-        f"character/subject [APPEARANCE-NEUTRAL — rely 100% on <Picture {slot}> pixels; "
-        "NEVER assume human species, gender, hair, skin, hands, fingers, eyebrows, or clothing]"
-    )
-    if not is_stylized:
-        return f"    - <Subject {s_ord}> (bound to <Picture {slot}>): {neutral_tag} {lock_clause}"
-    if prov_info["provenance"] == "stylized":
-        return (
-            f"    - <Subject {s_ord}> (bound to <Picture {slot}>): {neutral_tag} "
-            f"[ALREADY STYLIZED matching target style] {lock_clause}"
-        )
-    return (
-        f"    - <Subject {s_ord}> (bound to <Picture {slot}>): {neutral_tag} "
-        f"[RAW REFERENCE IMAGE] {lock_clause}"
-    )
+    return f"    - <Subject {s_ord}> -> <Picture {slot}> | role: character{prov_tag} {lock_clause}"
 
 
 def _format_voice_slot_for_llm(v: Mapping[str, Any]) -> str:
@@ -1531,14 +1461,14 @@ def _build_start_frame_continuity_instructions(
     kf_tag = f"<Picture {start_entry['picture_slot']}>"
     person_tags = ", ".join(f"<Subject {e['subject_slot']}>" for e in person_entries)
     lines = [
-        f"START-FRAME SCALE & IDENTITY CONTINUITY ({kf_tag} + {person_tags}):",
-        f"- Open `[Shot 1]` strictly inside {kf_tag}'s exact environment, lighting, and color palette, maintaining continuous spatial presence inside {kf_tag}'s world throughout the opening (zero cutaways to plain or gridded white studio backdrops).",
-        f"- Bind {person_tags} directly onto the characters appearing, stepping forward, or emerging within {kf_tag}'s physical space; bridge distant figures smoothly into closer framing via continuous character movement or a steady camera push-in inside {kf_tag}'s environment.",
-        f"- Ground `overall_soundscape` strictly in {kf_tag}'s visible on-screen location acoustics, avoiding unrequested photo-studio or \"studio-like space\" cues even when ortho character portraits are attached.",
+        f"START-FRAME CONTINUITY ({kf_tag} + {person_tags}):",
+        f"- Open `[Shot 1]` inside {kf_tag}'s visible environment, lighting, and palette using `the shot begins from {kf_tag}`.",
+        f"- Ground {person_tags} directly inside {kf_tag}'s physical space, bridging distance through natural movement or smooth camera push-in.",
+        f"- Ground `overall_soundscape` strictly in {kf_tag}'s visible setting acoustics.",
     ]
     if str(dialogue_mode or "").strip().lower() == "dialogue_allowed":
         lines.append(
-            f"- Keep all spoken `<d>...</d>` exchanges unfolding directly inside {kf_tag}'s environment during or after the smooth visual approach or push-in toward {person_tags}."
+            f"- Unfold spoken `<d>...</d>` exchanges directly inside {kf_tag}'s environment alongside {person_tags}."
         )
     return "\n".join(lines)
 
@@ -1941,12 +1871,10 @@ def _build_dialogue_instructions(
         line_overlaps = _compute_dialogue_line_overlaps(dt_lines)
         clip_dur = float(dialogue_track.get("clip_duration_sec") or dur)
         inst: List[str] = [
-            f"AUDIO-GUIDED DIALOGUE LOCK ACTIVE (Voice Studio Locked — 0 <Audio N> References, {c_frames}f / {clip_dur:.3f}s):",
-            "- ZERO `<Audio N>` references are attached: NEVER write `<Audio 1>`, `<Audio 2>`, or any `<Audio N>` token in ANY of the 6 sections (`subject_definitions`, `summary`, `retention_analysis`, `detailed_description`, `overall_soundscape`, `non_diegetic_music`).",
-            "- `summary:` MUST begin with `[reference generation]` (or `[video continuation + reference generation]` when chained) — NEVER `+ audio reference`, and NEVER emit `r34l1sm` (Realism LoRA is bypassed on dialogue-locked clips).",
-            "- Positive clean-frame wording ONLY (ComfyUI #18311 guard): NEVER write negative phrases such as 'no subtitles', 'without subtitles', 'no captions', or 'without captions' anywhere outside `<d>...</d>`; use positive phrasing such as 'clean unobstructed frame'.",
-            "- NEVER write speaker IDs `(S1)` or `(S1,S2)` inside `retention_analysis:`.",
-            "- Exact Chronological Dialogue Timeline (EVERY `<d>[Language] ...</d>` line MUST appear verbatim in `detailed_description` in exact chronological order, with ZERO paraphrasing, ZERO dropped lines, and ZERO extra `<d>` blocks):",
+            f"AUDIO-GUIDED DIALOGUE LOCK ACTIVE ({c_frames}f / {clip_dur:.3f}s):",
+            "- Keep framing described positively as a clean unobstructed frame.",
+            "- Place speaker IDs `(S1)`, `(S2)` and `<d>[Language] ...</d>` strictly inside `detailed_description`.",
+            "- Follow the exact chronological dialogue timeline below verbatim inside `detailed_description`:",
         ]
         if dt_lines:
             start0 = float(dt_lines[0].get("start_offset_sec") or 0.0)
@@ -1994,24 +1922,6 @@ def _build_dialogue_instructions(
             )
         return "\n".join(inst)
 
-    eff_vmode = str(voice_mode or "native").strip().lower()
-    if eff_vmode == "voice_swap":
-        vs_map = voice_swap if isinstance(voice_swap, Mapping) else {}
-        subj_slot = vs_map.get("subject_slot")
-        speaker_ref = f"<Subject {int(subj_slot)}> (S1)" if isinstance(subj_slot, int) and subj_slot >= 1 else "<Subject 1> (S1)"
-        lang = normalize_voice_language(vs_map.get("language") or "English")
-        lines = [
-            f"VOICE-SWAP MODE ACTIVE (Default Post-Render Voice Swap — 0 <Audio N> References, {c_frames}f / {dur:.2f}s):",
-            "- ZERO `<Audio N>` references are attached: NEVER write `<Audio 1>`, `<Audio 2>`, or `+ audio reference` anywhere in the 6 sections.",
-            "- ZERO `r34l1sm` trigger token (Realism LoRA is disabled on all talking clips).",
-            "- ZERO artificial timestamps or rigid word-offset schedules: let MiniMax-H3 own natural acting onset, emotional delivery, and lip-sync naturally inside the scene beat.",
-            f"- ZERO INVENTED DIALOGUE (STRICT VERBATIM AUTHORING): Transcribe ONLY the operator's authored spoken line(s) from SITUATION verbatim inside <d>[{lang}] ...</d>. NEVER invent, fabricate, extrapolate, or pad extra spoken sentences, banter, or filler lines to meet a word-count target; if the operator authored a short line in a 10s or 15s clip, keep ONLY those exact spoken words and fill remaining duration with silent physical action and post-speech lip closure.",
-            f"- Single swapped speaking character: attribute spoken dialogue cleanly to `{speaker_ref}` using exact verbatim `<d>[{lang}] ...</d>` (keep delivery and neutral acting cues strictly outside `<d>` without inventing unrequested species, gender, age, or human anatomy).",
-            "- Include a brief natural lip/mouth-closure cue after speech when followed by silent beats; NEVER write `(S1)` inside `retention_analysis:` and NEVER repeat `<d>` inside `summary:`, `overall_soundscape:`, or `non_diegetic_music:`.",
-            f"- Clip duration capacity ({c_frames}f / {dur:.2f}s): keep delivery naturally paced within this clip's duration (reference ceiling {pacing_hint}; NEVER pad shorter operator-authored speech up to this range).",
-        ]
-        return "\n".join(lines)
-
     voices = [v for v in (voice_items or ()) if isinstance(v, Mapping)]
     norm_dm = str(dialogue_mode or "non_verbal_only").strip().lower()
 
@@ -2019,38 +1929,33 @@ def _build_dialogue_instructions(
         has_subject = any(str(v.get("target_role") or "subject").strip().lower() != "narrator" for v in voices)
         has_narrator = any(str(v.get("target_role") or "").strip().lower() == "narrator" for v in voices)
         lines = [
-            "Official MiniMax-H3 Dialogue & Voice Reference Rules (Dialogue ENABLED):",
-            "- Reuse each bound speaker's global `(Sx)` in `subject_definitions` (`<Audio j> is the voice-timbre reference for <Subject N> (Sx), containing a spoken <Language> vocal layer.`), use `<Audio j>: reference - ...` in `retention_analysis` (never `fully_copy`, and zero `(Sx)`/`(S1,S2)` in `retention_analysis`), and cite `<Audio j>` in `detailed_description` without copying the reference audio's original words.",
+            "DIALOGUE MODE: Spoken dialogue enabled with attached `<Audio 1..M>` timbre references.",
+            "- Define each `<Audio j>` in `subject_definitions` bound to its assigned speaker `(Sx)`, mark `<Audio j>: reference - <brief explanation>` in `retention_analysis`, and cite `<Audio j>` in `detailed_description` when that speaker talks.",
         ]
         if has_subject:
             lines.append(
-                "- Bound on-screen speaker format: `<Subject N> (Sx), using the voice timbre referenced from <Audio j>, says, <d>[Language] ...</d>` (include a brief post-speech lip-closure cue if followed by silent beats)."
+                "- Bound on-screen speaker format: `<Subject N> (Sx), using the voice timbre referenced from <Audio j>, says, <d>[Language] ...</d>` followed by a brief lip-closure cue when silent beats continue."
             )
         if has_narrator:
             lines.append(
-                "- Bound off-screen narrator format: `The off-screen narrator (Sx), using the voice timbre referenced from <Audio j>, says in an off-screen voiceover: <d>[Language] ...</d> while on-screen characters' lips remain closed.`"
+                "- Bound off-screen speaker format: `Off-screen speaker (Sx), using the voice timbre referenced from <Audio j>, says in an off-screen voiceover: <d>[Language] ...</d> while on-screen characters' lips remain closed.`"
             )
-        lines.extend(
-            [
-                "- Co-speakers without an `<Audio>` file: assign the next sequential ID `(S2)` / `(S3)` to `<Subject M> (Sx)` (or compound `(S1,S2)` for simultaneous speech), describe their voice identity right outside `<d>` on first appearance (age/gender, pitch/timbre, tone, pace, accent), and NEVER invent out-of-range `<Audio N>` tokens.",
-                f"- `<d>[Language] ...</d>` hygiene & pacing ({c_frames}f / {dur:.2f}s): keep delivery/action strictly outside `<d>`; place only `[Language]` + spoken words ending in `.`, `?`, or `!` before `</d>` (preserve explicit user lines verbatim; use `[unclear]` only for unintelligible spans); target roughly {pacing_hint}; use `<scenetrans>` + continuity phrasing only if dialogue crosses a cut and `<cutoff>` if truncated at clip end; NEVER place `<d>` inside `summary`, `overall_soundscape`, or `non_diegetic_music`.",
-            ]
+        lines.append(
+            "- Additional speakers: assign sequential `(Sx)` IDs and state neutral acoustic pitch, timbre, pace, and cadence right outside `<d>[Language] ...</d>` on first vocal appearance, preserving supplied lines verbatim."
         )
         return "\n".join(lines)
 
     if norm_dm == "dialogue_allowed":
         lines = [
-            "Official MiniMax-H3 Dialogue Rules (Dialogue ENABLED — 0 Voice Reference Files Attached):",
-            "- Zero `<Audio>` files are attached: NEVER write `<Audio N>` tokens anywhere (`summary` uses `[reference generation]`, never `+ audio reference`).",
-            "- Assign sequential global speaker IDs `(S1)`, `(S2)` strictly in order of actual vocal events, ONLY to characters/voices that actually speak (write `<Subject N> (Sx)` for referenced visual subjects, add `off-screen` when speaking off-screen, use compound `(S1,S2)` for simultaneous speech, and NEVER write `(Sx)` or `(S1,S2)` inside `retention_analysis`).",
-            "- Voice-reference-free identity (REQUIRED on each speaker's first vocal appearance): describe vocal delivery neutrally right outside `<d>` — pitch/timbre, tone, speaking pace, or cadence without assuming unrequested species or gender (e.g., `<Subject 1> (S1) says in a clear expressive voice with an earnest tone and steady conversational pace, <d>[English] ...</d>`).",
-            "- `<d>[Language] ...</d>` hygiene: keep speaker ID, delivery, and physical action strictly outside `<d>`. Inside `<d>`, put only `[Language]` and exact spoken words ending in `.`, `?`, or `!` before `</d>` (preserve explicit user-supplied lines verbatim; use `[unclear]` only for unintelligible spans; write all 6 sections in English while preserving original language inside `<d>`).",
-            "- Lip-closure & voiceover rules: include a brief natural lip/mouth-closure cue after on-screen speech before silent beats. For off-screen voiceovers, use the exact official phrase `says in an off-screen voiceover: <d>[Language] ...</d>` followed immediately by stating that the on-screen character's lips remain closed.",
-            f"- Continuity & pacing ({c_frames}f / {dur:.2f}s): pace spoken dialogue naturally for this duration (roughly {pacing_hint}); use `<scenetrans>` + continuity phrasing (`continues seamlessly across the cut`) only when dialogue crosses a shot cut and `<cutoff>` if truncated by the clip ending; NEVER duplicate dialogue or `<d>` inside `summary`, `overall_soundscape`, or `non_diegetic_music`.",
+            "DIALOGUE MODE: Native MiniMax-H3 speech enabled.",
+            "- Preserve supplied spoken wording verbatim inside `<d>[Language] ...</d>` with sequential `(S1)`, `(S2)` speaker IDs strictly inside `detailed_description`.",
+            "- Bind visible speaking subjects as `<Subject s> (Sx)` and off-screen speakers strictly as `Off-screen speaker (Sx)` using `says in an off-screen voiceover: <d>[Language] ...</d> while on-screen characters' lips remain closed.`",
+            "- State each speaker's locked acoustic voice profile verbatim right outside `<d>` on first vocal appearance (or neutral pitch, timbre, pace, and cadence when free-form), plus momentary delivery.",
+            "- Follow on-screen speech with a brief natural lip-closure cue when silent beats continue afterward.",
         ]
         return "\n".join(lines)
 
-    return "- Spoken Dialogue: NONE (non-verbal physical action only; zero `<d>` tags and zero spoken words)."
+    return "DIALOGUE MODE: Visual action and diegetic soundscape strictly (purely visual clip)."
 
 
 def _build_voice_reference_instructions(voice_items: Sequence[Mapping[str, Any]]) -> str:
@@ -2147,21 +2052,19 @@ def _format_active_visual_style_block(
     )
     if not eff.get("is_stylized"):
         return (
-            "ACTIVE VISUAL STYLE: Photorealistic live-action default "
-            "(render natively with authentic real-world lighting, textures, and camera behavior)."
+            "ACTIVE VISUAL STYLE: Photorealistic live-action medium with authentic real-world lighting, surfaces, and camera physics."
         )
     slots_note = ""
     if style_ref_slots:
         stags = ", ".join(f"<Subject {int(s)}>" for s in style_ref_slots)
         slots_note = (
             f"\n- Style Reference Binding: Bind the video's overall visual rendering treatment to {stags} "
-            f"via `attribute_transfer` (never copy its depicted cast, objects, or layout)."
+            f"via `attribute_transfer`, keeping its original cast, objects, and layout separate from the target scene."
         )
     return (
         f"ACTIVE VISUAL STYLE ({eff.get('label') or 'Stylized'}):\n"
-        f"- Target Visual Medium (Positive-Only): {eff.get('prompt') or eff.get('label')}\n"
-        f"- Every visual surface, character model, prop, environment, lighting model, and motion cadence "
-        f"must be described natively in this visual medium using concrete positive descriptors."
+        f"- Target Medium: {eff.get('prompt') or eff.get('label')}\n"
+        f"- Render every surface, character, object, environment, lighting model, and motion cadence natively in this medium."
         f"{slots_note}"
     )
 

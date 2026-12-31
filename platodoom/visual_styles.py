@@ -204,10 +204,9 @@ _BULLET_HEADING_PREFIX_RE = re.compile(r"^(\s*[-*]\s*(?:\*\*[^*]+\*\*\s*)?)(.*)$
 
 _DIALOGUE_OVERRIDE_PREFIX: str = "- **Dialogue (Active Clip Override):**"
 _DIALOGUE_OVERRIDE_BULLET: str = (
-    "- **Dialogue (Active Clip Override):** Spoken dialogue is ENABLED for this clip. "
+    "- **Dialogue (Active Clip Override):** Spoken dialogue is active for this clip. "
     "Characters speak naturally on-screen or in off-screen voiceover using official MiniMax-H3 "
-    "speaker IDs `(S1)`, `(S2)` and `<d>[Language] ...</d>` tags; do not replace spoken moments "
-    "with silent lip-mouthing or mime."
+    "speaker IDs `(S1)`, `(S2)` and `<d>[Language] ...</d>` tags with clear natural mouth movement during on-screen speech."
 )
 
 _EXACT_CAMERA_TRANSLATIONS: Dict[str, str] = {

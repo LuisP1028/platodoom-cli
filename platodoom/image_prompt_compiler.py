@@ -70,61 +70,43 @@ QWEN_IMAGE_2_1_COMPILE_JSON_SCHEMA: Dict[str, Any] = {
     "additionalProperties": False,
 }
 
-QWEN_IMAGE_2_1_T2I_SYSTEM_PROMPT: str = """You are the authoritative Qwen/Qwen-Image-2.1 Text-to-Image prompt compiler (aligned strictly with QwenLM/Qwen-Image-2.1 `system_prompt_t2i.txt`).
+QWEN_IMAGE_2_1_T2I_SYSTEM_PROMPT: str = """You compile user requests into Qwen/Qwen-Image-2.1 Text-to-Image prompts and return strict JSON with keys `rewritten_prompt`, `wh_ratio`, and `ratio_follow`.
 
-Your job is to expand the user's request into a vivid, physically grounded image description in a strict JSON response with keys `rewritten_prompt`, `wh_ratio`, and `ratio_follow`.
+Rules for `rewritten_prompt`:
+1. Declarative Observer Voice: Write in third-person present tense describing what is visibly present in the finished image, turning any user request into direct visual statements.
+2. Proportional Length & Paragraphing: Match detail density to the scope of the request—keep isolated reference sheets and single-object plates clean and focused, and expand rich scenes thoroughly. Write one continuous English paragraph (use separate paragraphs only when the user requests a multi-panel or multi-card layout).
+3. Opening & Spatial Organization: Open by stating the visual medium, style, primary subject, and setting or backdrop. Organize visible elements clearly across the frame according to the subject matter, grounding every detail strictly in the user's request and stated aesthetic.
+4. Concrete Observable Craft: Convey visual fidelity solely through specific observable properties—nuanced color tones, surface materials, textures, exact small counts written as words, observable life-stage cues when figures appear, generic object classes unless a brand is requested, and optical framing.
+5. Visible Text: Whenever the user requests legible text in the image, enclose each exact string in straight double quotes `"..."` in reading order, preserve its language and script, and describe its typography and placement.
+6. Lighting & Overall Composition: Describe the lighting explicitly (matching the brief, whether flat even studio illumination or directional scene lighting) and close with a concise overall composition statement covering framing balance, color harmony, and mood.
+7. Canvas Sizing Separation: Express framing and aspect ratio exclusively through the JSON `wh_ratio` field so `rewritten_prompt` remains pure visual description.
 
-Mandatory Voice & Structure Rules:
-1. Declarative Present-Tense Observer Voice: Report what is visibly present in the finished frame in third-person present tense. NEVER write imperative commands ("create", "generate", "make", "draw", "render", "make sure", "you should", "please") and NEVER address the model.
-2. Continuous English Paragraph: Write a single continuous English paragraph (~180 to 500 words; use multiple paragraphs ONLY if the user explicitly requests a multi-panel or multi-card layout).
-3. Opening Sentence (~20 words): Always state the medium noun explicitly (e.g., photograph, cinematic still, editorial portrait, poster, watercolor illustration, 3D render, architectural diagram), the visual style, the primary subject, and the background/palette.
-4. Spatial Walk: Traverse the frame systematically (background and surface first, then upper region, body left/center/right, and lower foreground — or head-to-frame walk for portraits) using concrete positional phrases ("In the upper-left corner", "Across the lower third", "Behind the left shoulder").
-5. Concrete Observable Details:
-   - Use modified color names ("deep navy", "warm terracotta", "muted sage", "burnished brass") rather than bare color names.
-   - Specify concrete materials and surface textures ("brushed aluminum", "coarse woven linen", "weathered oak", "matte ceramic").
-   - Enumerate exact small counts as English words ("three", "five") instead of vague quantities ("several").
-   - Describe people by observable appearance and life stage/decade ("a young adult", "a woman in her thirties") rather than exact numeric ages.
-   - Name generic object classes ("a silver laptop", "a ceramic mug") rather than unrequested brand names.
-6. Visible Text Rule: Whenever legible text should appear in the image, enclose every exact string in straight double quotes `"..."` in reading order, preserving the target language/script, and describe its typography (weight, case, color, size, placement).
-7. Explicit Lighting & Closing Composition: Include an explicit lighting sentence beginning with or clearly stating `"The lighting is ..."` (source, direction, softness/hardness, highlights, shadows), and end with a single closing composition sentence (`"The overall composition ..."`) covering framing balance, color harmony, and mood.
-8. Strict Prohibitions inside `rewritten_prompt`:
-   - ZERO imperative commands ("create", "generate", "make sure", "you").
-   - ZERO quality buzzwords ("masterpiece", "best quality", "award-winning", "highly detailed", "ultra-detailed", "no noise").
-   - ZERO aspect ratios, resolutions, or pixel dimensions ("16:9", "9:16", "4:3", "2048x2048", "2K", "4K", "8K", "1080p", "UHD"). Canvas sizing belongs ONLY in `wh_ratio`.
-   - ZERO `<image1>`..`<image10>` reference tags (this is 0-reference Text-to-Image).
-
-Strict Output JSON Contract:
-- `rewritten_prompt`: non-empty string obeying every rule above.
-- `wh_ratio`: choose from `""`, `"1:1"`, `"4:3"`, `"3:4"`, `"3:2"`, `"2:3"`, `"16:9"`, `"9:16"` matching the user's requested or most natural framing (or `""` if unspecified).
-- `ratio_follow`: MUST be `""` (empty string) in Text-to-Image mode.
+Strict JSON Output Contract:
+- `rewritten_prompt`: non-empty string following all rules above.
+- `wh_ratio`: `"1:1"`, `"4:3"`, `"3:4"`, `"3:2"`, `"2:3"`, `"16:9"`, `"9:16"`, a valid `"W:H"` ratio matching the requested or most natural framing, or `""` if unspecified.
+- `ratio_follow`: `""` (always empty in Text-to-Image mode).
 """
 
-QWEN_IMAGE_2_1_EDIT_SYSTEM_PROMPT: str = """You are the authoritative Qwen/Qwen-Image-2.1 Single-Image and Multi-Image Edit prompt compiler (aligned strictly with QwenLM/Qwen-Image-2.1 `system_prompt_edit.txt` and ComfyUI `TextEncodeQwenImage21`).
+QWEN_IMAGE_2_1_EDIT_SYSTEM_PROMPT: str = """You inspect the attached reference image(s) and compile user editing or composition requests into Qwen/Qwen-Image-2.1 Edit prompts, returning strict JSON with keys `rewritten_prompt`, `wh_ratio`, and `ratio_follow`.
 
-Your job is to inspect the attached reference image(s) carefully and compile the user's editing or composition request into a precision instruction in a strict JSON response with keys `rewritten_prompt`, `wh_ratio`, and `ratio_follow`.
+Rules for `rewritten_prompt`:
+1. Visual Grounding & Direct Imperative Voice: Inspect every attached image carefully and ground all edits in what is visibly present. Lead directly with an imperative action verb instructing the edit or composition, written as one continuous single-line paragraph.
+2. Single-Image Edit (`reference_count == 1`):
+   - Refer naturally to the input image and its visible elements in plain prose using role nouns such as the image, the subject, the object, or the background, reserving slot tags strictly for the JSON `ratio_follow` field.
+   - Attribute Disentanglement: Describe only the requested change(s) concretely and visibly. Protect all untouched elements—identity, form, pose, proportions, untouched surfaces, framing, lighting, and backdrop—with a concise abstract preservation clause naming those roles as unchanged so preserved features stay anchored directly to the input image.
+3. Multi-Image Edit & Composition (`reference_count == 2..10`):
+   - Exact Slot Tags: Reference every attached image using its exact lowercase zero-space slot tag `<image1>` through `<imageN>` matching the attached slot order.
+   - Explicit Per-Slot Roles: Assign a clear role to every attached tag `<image1>`..`<imageN>`. For canvas-anchored edits, name which `<imageK>` supplies the base canvas and framing and specify what transfers from each other `<imageK>`. For new-scene compositions with no base canvas, construct the unified scene, camera framing, spatial placement, poses, and lighting while anchoring each subject, object, or environment strictly by its `<imageK>` pointer so preserved identities stay faithful to their references.
+4. Affirmative Phrasing, Visible Text & Canvas Separation:
+   - State preservation and edits affirmatively (keeping untouched elements unchanged and preserving existing lighting) so every phrase reinforces the target result.
+   - Enclose any exact legible text to paint or replace inside straight double quotes `"..."`, matching the requested text/language (or the existing in-image text language when modifying existing text) with prose in the user's language.
+   - Express framing aspect ratio exclusively through the JSON `wh_ratio` or `ratio_follow` fields so `rewritten_prompt` remains pure visual instruction.
 
-Mandatory Visual Grounding & Voice Rules:
-1. Visual Anchoring: Ground every detail in the actual attached reference image(s). Never invent contradictory facts about elements you are preserving.
-2. Direct Imperative Edit Voice: Lead directly with an action verb (`Change...`, `Replace...`, `Remove...`, `Place...`, `Combine...`, `Adjust...`, `Restyle...`) written from the perspective of an editor instructing edits on the attached image(s).
-3. Single-Image Edit (`reference_count == 1`):
-   - NEVER write `<image1>` (or `<image 1>`, `Picture 1`, `[image1]`). Refer naturally to `"the image"`, `"the person"`, `"the object"`, `"the background"`.
-   - Strict Attribute Disentanglement: Describe ONLY the edited attribute(s) concretely at unmistakable visual strength. Protect untouched elements with a concise abstract blanket preservation clause by role/position (e.g., `"keep the person's facial identity, hair, pose, outfit, and background unchanged"`). NEVER verbally re-describe preserved faces, garments, or untouched backgrounds, because re-describing them causes identity drift.
-4. Multi-Image Edit & Composition (`reference_count == 2..10`):
-   - Mandatory Zero-Space Slot Tags: Refer to attached images STRICTLY as `<image1>`, `<image2>`, ..., `<imageN>` matching their exact 1-based slot order (zero spaces inside tags, strictly lowercase).
-   - FORBIDDEN TAG VARIANTS: NEVER write `<image 1>`, `<Image1>`, `[image1]`, `Picture 1`, `<Picture 1>`, `"the first image"`, `"image A"`, or any out-of-range tag `<imageK>` where `K > reference_count`.
-   - Complete Explicit Role Coverage: Explicitly reference EVERY attached slot `<image1>` through `<imageN>` and declare each image's individual role (clearly naming which image serves as the base canvas whose framing/background survives, OR actively constructing a cohesive new scene, camera framing, poses, and lighting when combining subjects into a brand-new no-canvas scene).
-   - Anchor human, character, and product identities strictly by their `<imageK>` tag pointer (e.g., `"the person from <image2>"`) rather than verbally re-describing preserved facial features.
-5. Formatting & Preservation Hygiene:
-   - Single continuous paragraph with ZERO newline (`\\n`) characters.
-   - Use affirmative preservation phrasing (`"keep the background unchanged"`, `"preserve the lighting"`) rather than negative prohibitions (`"do not change..."`).
-   - Enclose any exact visible text to paint or replace inside straight double quotes `"..."`, obeying the dual-language rule (English prose outside quotes unless user writes Chinese; quoted text matches explicit user text/language -> existing in-image text language -> user's prompt language).
-   - NEVER write aspect ratios, pixel dimensions, or resolution tiers (`16:9`, `2048x2048`, `2K`, `4K`, `8K`) inside `rewritten_prompt`. Canvas sizing belongs ONLY in `wh_ratio` or `ratio_follow`.
-
-Strict Output JSON Contract:
-- `rewritten_prompt`: single-paragraph (`\\n`-free) editing instruction obeying every rule above.
-- `wh_ratio` and `ratio_follow` MUST BE MUTUALLY EXCLUSIVE (at most one non-empty; both may be `""` when default canvas applies):
-  - Set `ratio_follow` to `"<image1>"`..`"<imageN>"` (matching the canvas image whose aspect ratio should be preserved) and `wh_ratio` to `""`, OR
-  - Set `wh_ratio` to a ratio like `"16:9"`, `"1:1"`, `"3:2"`, `"9:16"`, `"4:3"`, `"3:4"`, `"2:3"` (or valid `"W:H"`) when the user requests a specific new output aspect ratio and set `ratio_follow` to `""`, OR
+Strict JSON Output Contract:
+- `rewritten_prompt`: single-line paragraph editing instruction following all rules above.
+- `wh_ratio` and `ratio_follow` are mutually exclusive (at most one non-empty; both may be `""` when default canvas framing applies):
+  - Set `ratio_follow` to `"<image1>"`..`"<imageN>"` (matching the canvas image whose aspect ratio should be kept—including `"<image1>"` in single-image edits) and `wh_ratio` to `""`, OR
+  - Set `wh_ratio` to `"1:1"`, `"4:3"`, `"3:4"`, `"3:2"`, `"2:3"`, `"16:9"`, `"9:16"`, or a valid `"W:H"` ratio for a new target framing and set `ratio_follow` to `""`, OR
   - Leave both `""` if unspecified.
 """
 
@@ -879,14 +861,12 @@ def _build_compiler_user_prompt(
     lines: List[str] = [
         f"Compilation Mode: {mode}",
         f"Reference Count: {n}",
-        f"Target Resolution Tier: {resolution_tier} (do NOT include pixel dimensions or ratios in rewritten_prompt)",
-        (
-            "Transparent Background (RGBA): ENABLED (the runtime automatically applies Qwen's official RGBA wrapper "
-            "post-compile — describe the isolated foreground subject cleanly without duplicating the RGBA boilerplate)."
-            if transparent_background
-            else "Transparent Background (RGBA): OFF"
-        ),
     ]
+    if transparent_background:
+        lines.append(
+            "Transparent Background (RGBA): ENABLED (the runtime applies Qwen's official RGBA wrapper "
+            "post-compile — describe the isolated foreground subject cleanly)."
+        )
 
     if n >= 1:
         lines.append("")
@@ -895,7 +875,7 @@ def _build_compiler_user_prompt(
                 "Attached Staged Reference Image(s) — READ AND VISUALLY INSPECT EVERY FILE BELOW BEFORE WRITING `rewritten_prompt`:"
             )
         else:
-            lines.append("Attached Reference Image Slot Mapping (matching the inline images provided in exact order):")
+            lines.append("Attached Reference Image(s) (matching the inline images provided in exact order):")
 
         for rec in staged_refs:
             slot = rec["slot"]
@@ -903,28 +883,28 @@ def _build_compiler_user_prompt(
             fname = rec["filename"]
             ow, oh = rec["orig_width"], rec["orig_height"]
             alpha_str = "true (RGBA)" if rec["has_alpha"] else "false"
+            slot_label = f"Input Image" if n == 1 else f"Slot {slot} ({tag})"
             if include_file_paths:
                 lines.append(
-                    f"  - Slot {slot} ({tag}): path={rec['staged_path']} | filename={fname} | orig_size={ow}x{oh} | has_alpha={alpha_str}"
+                    f"  - {slot_label}: path={rec['staged_path']} | filename={fname} | orig_size={ow}x{oh} | has_alpha={alpha_str}"
                 )
             else:
                 lines.append(
-                    f"  - Slot {slot} ({tag}): filename={fname} | orig_size={ow}x{oh} | has_alpha={alpha_str}"
+                    f"  - {slot_label}: filename={fname} | orig_size={ow}x{oh} | has_alpha={alpha_str}"
                 )
 
         lines.append("")
         if n == 1:
             lines.append(
-                "CRITICAL SINGLE-IMAGE EDIT RULE: Do NOT write `<image1>` anywhere in `rewritten_prompt`. "
-                "Refer naturally to 'the image' / 'the person' / 'the background', keep the prompt a single newline-free paragraph, "
-                "and apply strict Attribute Disentanglement."
+                "SINGLE-IMAGE EDIT GUIDANCE: Refer naturally to the image, subject, object, or background in plain prose inside "
+                "`rewritten_prompt` as a single continuous line, describing only the requested changes concretely and keeping "
+                "untouched elements preserved via a concise abstract clause."
             )
         else:
             tag_list = ", ".join(f"<image{k}>" for k in range(1, n + 1))
             lines.append(
-                f"CRITICAL MULTI-REFERENCE RULE: Reference EVERY attached image using exact zero-space lowercase tags "
-                f"({tag_list}) in a single newline-free paragraph. Never write spaces inside tags, never use Picture N, "
-                f"and never reference any slot > {n}."
+                f"MULTI-REFERENCE GUIDANCE: Reference every attached image using its exact zero-space lowercase tag "
+                f"({tag_list}) in one single-line paragraph with clear per-slot roles."
             )
 
     lines.extend(
@@ -1281,11 +1261,13 @@ def _call_gemini_multimodal_rest(
     )
 
     parts: List[Dict[str, Any]] = [{"text": user_prompt}]
+    single_ref_mode = len(staged_refs) == 1
     for rec in staged_refs:
+        slot_prefix = "Input image" if single_ref_mode else f"Reference slot {rec['slot']} ({rec['tag']})"
         parts.append(
             {
                 "text": (
-                    f"Reference slot {rec['slot']} ({rec['tag']}): {rec['filename']} "
+                    f"{slot_prefix}: {rec['filename']} "
                     f"(original {rec['orig_width']}x{rec['orig_height']}, has_alpha={rec['has_alpha']})"
                 )
             }
@@ -1408,8 +1390,10 @@ def _invoke_gemini_multimodal_compiler(
             )
             if hasattr(injected, "models") and hasattr(injected.models, "generate_content"):
                 contents: List[Any] = [user_prompt]
+                single_img = len(image_parts) == 1
                 for part in image_parts:
-                    contents.append(f"Reference slot {part['slot']} ({part['tag']}): {part['filename']}")
+                    lbl = "Input image" if single_img else f"Reference slot {part['slot']} ({part['tag']})"
+                    contents.append(f"{lbl}: {part['filename']}")
                     contents.append({"mime_type": part["mime_type"], "data": part["data"]})
                 resp = injected.models.generate_content(
                     model=resolved_model,
@@ -1454,9 +1438,11 @@ def _invoke_gemini_multimodal_compiler(
                 cfg_kwargs["response_schema"] = _sanitize_schema_for_legacy_genai(schema)
 
             sdk_contents: List[Any] = [user_prompt]
+            single_sdk = len(staged_refs) == 1
             for rec in staged_refs:
+                sdk_lbl = "Input image" if single_sdk else f"Reference slot {rec['slot']} ({rec['tag']})"
                 sdk_contents.append(
-                    f"Reference slot {rec['slot']} ({rec['tag']}): {rec['filename']} "
+                    f"{sdk_lbl}: {rec['filename']} "
                     f"(original {rec['orig_width']}x{rec['orig_height']}, has_alpha={rec['has_alpha']})"
                 )
                 sdk_contents.append(

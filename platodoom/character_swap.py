@@ -865,13 +865,11 @@ def inspect_video_file_with_ffprobe(
 #   - `meld`: Akatz's 6-section `[video editing + reference generation]` prompt
 # (Completely Separate from `knightcore` / Ref2VA Episode Compiler)
 # ---------------------------------------------------------------------------
-CHARACTER_SWAP_TRUE_REPLACE_SYSTEM_PROMPT: str = """You refine user instructions into short, direct prompts for MiniMax-H3 Character Swap LoRA V1.5.
+CHARACTER_SWAP_TRUE_REPLACE_SYSTEM_PROMPT: str = """You refine user instructions into short, direct prompts for MiniMax-H3 Character Swap LoRA V1.5 and return strict JSON with a single key `prompt`.
 
-Write 1 to 2 clear, natural sentences that fully replace the targeted person with the reference character.
+Write 1 to 2 clear, natural, affirmative sentences that fully replace the targeted subject in `<Video 1>` with the reference character from `<Picture 1>`.
 
-MiniMax-H3 resolves media inputs through 1-indexed angle-bracket slot tags (<Video N>, <Picture N>, <Audio N>). Refer to each supplied input by its assigned slot tag.
-
-Describe only what the user provided and let the reference image define the character visually."""
+Describe only what the user provided and let `<Picture 1>` define the character visually."""
 
 CHARACTER_SWAP_TRUE_REPLACE_JSON_SCHEMA: Dict[str, Any] = {
     "type": "object",
@@ -882,14 +880,14 @@ CHARACTER_SWAP_TRUE_REPLACE_JSON_SCHEMA: Dict[str, Any] = {
     "additionalProperties": True,
 }
 
-CHARACTER_SWAP_REFINER_SYSTEM_PROMPT: str = """You write MiniMax-H3 Character Swap LoRA V1.5 video-editing prompts in Akatz's verified 6-section `[video editing + reference generation]` structure.
+CHARACTER_SWAP_REFINER_SYSTEM_PROMPT: str = """You compile MiniMax-H3 Character Swap LoRA V1.5 video-editing prompts in the 6-section `[video editing + reference generation]` structure and return strict JSON matching the provided schema.
 
 Rules:
-- Strictly single-character swap: bind `<Video 1>` (source performance video) and `<Picture 1>` (replacement character image or character sheet).
-- NEVER mention `knightcore`, NEVER inject `r34l1sm`, NEVER add new dialogue/SFX/music, and NEVER invent camera angles or backgrounds different from `<Video 1>`.
-- Keep `<Subject 1>` faithful to `<Picture 1>`'s face, hair, clothing, and rendering medium while following the exact pose, body mechanics, gestures, gaze, facial expressions, mouth motion, crop, and scale of the target person in `<Video 1>`.
-- Keep `<Subject 2>` (the surrounding scene, background, lighting, objects, and all other people from `<Video 1>`) completely preserved. Adapt `<Subject 1>`'s illumination, shading, perspective, shadows, contact points, and foreground/background occlusions naturally into `<Video 1>`. Explicitly forbid importing `<Picture 1>`'s background, static pose, or extraneous props.
-- Return ONLY the structured JSON object matching the provided schema."""
+1. Single-Character Slot Binding: Bind `<Video 1>` (source performance video) and `<Picture 1>` (replacement character reference) for a single-character swap.
+2. Subject & Retention Alignment: Define `<Subject 1>` strictly from `<Picture 1>` in alignment with the locked `<Subject 1>` retention strength provided in the input (preserving `<Picture 1>`'s full identity, appearance, and rendering medium when `fully_preserved`), while following the exact pose, body mechanics, gestures, gaze, expressions, mouth motion, crop, and scale of the targeted subject in `<Video 1>`.
+3. Scene & Performance Preservation: Define `<Subject 2>` as the complete surrounding environment from `<Video 1>`—background, camera framing, camera movement, lighting, props, and all other figures—kept intact across the shot. Source all motion, pose, environment, and staging exclusively from `<Video 1>`, and integrate `<Subject 1>` naturally into `<Subject 2>`'s illumination, shading, perspective, shadows, contact points, and occlusions.
+4. Audio Fidelity: Preserve `<Video 1>`'s original soundtrack, speech, ambient room tone, and any existing music verbatim (or preserve complete silence when `<Video 1>` is silent).
+5. Affirmative Video-Prompt Hygiene: Write every JSON field in concise, concrete, affirmative language grounded solely in the supplied metadata and user swap instruction, populating all 8 required schema keys (`lead_line`, `subject_1_def`, `subject_2_def`, `video_1_def`, `summary`, `detailed_description`, `overall_soundscape`, `non_diegetic_music`)."""
 
 CHARACTER_SWAP_COMPILE_JSON_SCHEMA: Dict[str, Any] = {
     "type": "object",
@@ -1030,28 +1028,27 @@ def format_character_swap_prompt(
     if not detail:
         detail = (
             f"Preserve the exact camera framing, crop, scale, and movement of <Video 1>. "
-            f"Replace only the target {target_desc} with <Subject 1> from <Picture 1>, matching the original actor's "
+            f"Replace only the target {target_desc} with <Subject 1> from <Picture 1>, matching the original subject's "
             "posture, gestures, gaze, facial expressions, and mouth movement across every frame. "
-            "Adapt <Subject 1>'s illumination, shading, shadows, perspective, and foreground/background occlusions naturally "
-            "to <Subject 2>. Do not import <Picture 1>'s background, static pose, or extraneous props."
+            "Source the entire environment, staging, and lighting exclusively from <Subject 2>, adapting <Subject 1>'s "
+            "illumination, shading, shadows, perspective, and foreground/background occlusions naturally into <Subject 2>."
         )
 
     soundscape = _strip_forbidden_tokens(str(fields.get("overall_soundscape") or ""))
     if not soundscape:
         if has_audio is False:
-            soundscape = "Source video <Video 1> is silent; preserve silence with no added dialogue or sound effects."
+            soundscape = "Source video <Video 1> is silent; preserve complete silence across the entire clip."
         else:
             soundscape = (
-                "Preserve the exact original soundtrack, ambient room tone, speech, and diegetic sound of <Video 1> "
-                "without adding any new dialogue or sound effects."
+                "Preserve the exact original soundtrack, ambient room tone, speech, and diegetic sound of <Video 1> verbatim."
             )
 
     music = _strip_forbidden_tokens(str(fields.get("non_diegetic_music") or ""))
     if not music:
         if has_audio is False:
-            music = "None; preserve silent source <Video 1> without adding score or music."
+            music = "N/A (preserve complete silence from <Video 1>)."
         else:
-            music = "Preserve any existing music already present in <Video 1>; do not add new background score."
+            music = "Preserve exclusively any existing music already present in <Video 1>."
 
     return (
         f"{lead_line}\n\n"
