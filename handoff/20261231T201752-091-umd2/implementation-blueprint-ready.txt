@@ -1,2 +1,0 @@
-AUTO_BRIDGED_STAGE2 runId=20261231T201752-091-umd2
-wayfinder/20261231T201752-091-umd2/implementation-blueprint.md

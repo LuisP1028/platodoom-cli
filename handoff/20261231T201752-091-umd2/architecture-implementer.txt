@@ -1,5 +1,0 @@
-platodoom/films.py
-tests/test_fs050_part6_studio_ui_director_llm_and_native_audio.py
-tests/test_fs043_part3_studio_dialogue_bridge_ui.py
-tests/test_fs046_part2_studio_voice_swap_ui.py
-tests/test_fs047_part2_studio_dialogue_clarity_ui.py
