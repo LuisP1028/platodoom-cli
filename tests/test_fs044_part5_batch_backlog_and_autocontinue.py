@@ -63,6 +63,7 @@ from platodoom.batch_queue import (
     snapshot_queue_progress,
 )
 from platodoom.channels import ChannelGCSStore, FilmsValidationError
+from platodoom.films import FilmsError
 import platodoom.films_colab as fc
 from platodoom.gcs_storage import FilmsGCSStore
 from scripts import batch_cron_orchestrator
@@ -401,9 +402,12 @@ class TestFS044Part5BatchBacklogAndAutoContinue(unittest.TestCase):
         _reset_films_colab_batch_state()
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp_path = Path(self._tmp.name)
+        self._prev_allow_chain = os.environ.get("PLATODOOM_ALLOW_EXPERIMENTAL_CHAINING")
+        os.environ["PLATODOOM_ALLOW_EXPERIMENTAL_CHAINING"] = "1"
         self.env = {
             "PLATODOOM_HOME": str(self.tmp_path / "platodoom_home"),
             "PLATODOOM_GCS_ACCESS_TOKEN": "fs044-part5-test-token",
+            "PLATODOOM_ALLOW_EXPERIMENTAL_CHAINING": "1",
         }
         with self.gcs_state.lock:
             self.gcs_state.objects.clear()
@@ -435,6 +439,10 @@ class TestFS044Part5BatchBacklogAndAutoContinue(unittest.TestCase):
 
     def tearDown(self) -> None:
         _reset_films_colab_batch_state()
+        if self._prev_allow_chain is None:
+            os.environ.pop("PLATODOOM_ALLOW_EXPERIMENTAL_CHAINING", None)
+        else:
+            os.environ["PLATODOOM_ALLOW_EXPERIMENTAL_CHAINING"] = self._prev_allow_chain
         self._tmp.cleanup()
 
     def _make_episode_manifest(
@@ -586,15 +594,22 @@ class TestFS044Part5BatchBacklogAndAutoContinue(unittest.TestCase):
             ref_path="refs/people/surreal_speaker.png",
             ref_name="surreal_speaker.png",
             clips_spec=[
-                {
-                    "num_frames": 124,
-                    "chained": False,
-                    "dialogue_track": self._make_locked_dialogue_track(),
-                },
+                {"num_frames": 124, "chained": False},
                 {"num_frames": 124, "chained": True, "extension_frames": 102},
                 {"num_frames": 124, "chained": False},
             ],
         )
+        # FS-050 §3.4: Enqueueing a retired locked dialogue_track manifest MUST fail fast with RETIRED_VOICE_MODE
+        m_retired_enq = self._make_episode_manifest(
+            channel_id="red-blue-surrealism",
+            episode_id="ep_rbs_retired",
+            ref_path="refs/people/surreal_speaker.png",
+            ref_name="surreal_speaker.png",
+            clips_spec=[{"num_frames": 124, "dialogue_track": self._make_locked_dialogue_track()}],
+        )
+        with self.assertRaises(BatchQueueError) as ret_enq_ctx:
+            enqueue_studio_episode_job(self.store, "red-blue-surrealism", m_retired_enq)
+        self.assertEqual(ret_enq_ctx.exception.code, "RETIRED_VOICE_MODE")
         m_kc = self._make_episode_manifest(
             channel_id="knightcore",
             episode_id="ep_kc_002",
@@ -637,10 +652,10 @@ class TestFS044Part5BatchBacklogAndAutoContinue(unittest.TestCase):
         self.assertEqual(j1["title"], "Blue Corridor Monologue")
         self.assertEqual(j1["clip_count"], 3)
         self.assertEqual(j1["total_clips"], 3)
-        # 5.00 + 4.25 (chained 102f) + 5.00 = 14.25s
+        # 5.00 + 4.25 (chained 102f) + 5.00 = 14.25s (FS-050 pure native: dialogue_lock_active is False)
         self.assertAlmostEqual(j1["total_duration_sec"], 14.25, places=2)
-        self.assertTrue(j1["dialogue_lock_active"])
-        self.assertEqual(j1["dialogue_locked_clip_count"], 1)
+        self.assertFalse(j1["dialogue_lock_active"])
+        self.assertEqual(j1["dialogue_locked_clip_count"], 0)
 
         self.assertEqual(j2["channel_id"], "knightcore")
         self.assertEqual(j2["aspect_ratio"], "16:9")
@@ -658,7 +673,7 @@ class TestFS044Part5BatchBacklogAndAutoContinue(unittest.TestCase):
         self.assertEqual(len(meta1), 25)
         self.assertEqual(meta1["bj_clips"], "3")
         self.assertEqual(meta1["bj_dur_sec"], "14.25")
-        self.assertEqual(meta1["bj_dlg_lock"], "1")
+        self.assertEqual(meta1["bj_dlg_lock"], "0")
         self.assertEqual(meta1["bj_title"], "Blue Corridor Monologue")
         self.assertEqual(meta1["bj_done_clips"], "0")
         self.assertEqual(meta1["bj_act_clip"], "0")
@@ -729,9 +744,7 @@ class TestFS044Part5BatchBacklogAndAutoContinue(unittest.TestCase):
             title="Duplicate Protected Episode",
             ref_path="refs/people/surreal_speaker.png",
             ref_name="surreal_speaker.png",
-            clips_spec=[
-                {"num_frames": 124, "dialogue_track": self._make_locked_dialogue_track()},
-            ],
+            clips_spec=[{"num_frames": 124}],
         )
         first = enqueue_studio_episode_job(self.store, "red-blue-surrealism", m_dup)
         ep_head_before = self.gcs.head_object(first["manifest_object_path"])
@@ -789,7 +802,7 @@ class TestFS044Part5BatchBacklogAndAutoContinue(unittest.TestCase):
         self.assertEqual(sum(1 for r in race_results if not r["already_queued"]), 1)
         self.assertEqual(sum(1 for r in race_results if r["already_queued"]), 7)
 
-        # 4) Pre-enqueue fail-fast (EC-04): overflowing dialogue & missing asset write NOTHING to GCS or queue!
+        # 4) Pre-enqueue fail-fast (EC-04 + FS-050 §3.4): retired dialogue_track & missing asset write NOTHING to GCS or queue!
         q_before_bad = inspect_queues_demand(self.gcs)["episodes"]["total_hot_objects"]
         m_overflow = self._make_episode_manifest(
             channel_id="red-blue-surrealism",
@@ -805,9 +818,9 @@ class TestFS044Part5BatchBacklogAndAutoContinue(unittest.TestCase):
                 }
             ],
         )
-        with self.assertRaises(FilmsValidationError) as ov_ctx:
+        with self.assertRaises(BatchQueueError) as ov_ctx:
             enqueue_studio_episode_job(self.store, "red-blue-surrealism", m_overflow)
-        self.assertEqual(ov_ctx.exception.code, "DIALOGUE_EXCEEDS_CLIP_WINDOW")
+        self.assertEqual(ov_ctx.exception.code, "RETIRED_VOICE_MODE")
         self.assertIsNone(self.gcs.head_object("channels/red-blue-surrealism/episodes/ep_bad_overflow/episode.json"))
         self.assertEqual(inspect_queues_demand(self.gcs)["episodes"]["total_hot_objects"], q_before_bad)
 
@@ -855,21 +868,20 @@ class TestFS044Part5BatchBacklogAndAutoContinue(unittest.TestCase):
             stage="rendering",
             retryable=False,
         )
-        # Delete assembled dialogue guide from GCS -> retry MUST fail fast with DIALOGUE_AUDIO_MISSING!
-        ep_doc_saved, _ = self.gcs.get_json(first["manifest_object_path"])
-        guide_gcs_path = ep_doc_saved["clips"][0]["dialogue_track"]["assembled_guide_32k_gcs_path"]
-        guide_backup, _ = self.gcs.get_bytes(guide_gcs_path)
-        self.gcs.delete_object(guide_gcs_path)
+        # Delete referenced character asset from GCS -> retry MUST fail fast with MISSING_ASSET!
+        ref_gcs_path = "refs/people/surreal_speaker.png"
+        ref_backup, _ = self.gcs.get_bytes(ref_gcs_path)
+        self.gcs.delete_object(ref_gcs_path)
 
         with self.assertRaises(FilmsValidationError) as retry_miss:
             retry_batch_job(self.gcs, first["batch_job_id"])
-        self.assertEqual(retry_miss.exception.code, "DIALOGUE_AUDIO_MISSING")
+        self.assertEqual(retry_miss.exception.code, "MISSING_ASSET")
         # Job remains FAILED (not corrupted into QUEUED!)
         still_failed, _ = self.gcs.get_json(c_path)
         self.assertEqual(still_failed["state"], "FAILED")
 
-        # Restore dialogue guide -> retry succeeds cleanly with reset attempt_count=0 & queue_position!
-        self.gcs.put_bytes(guide_gcs_path, guide_backup, content_type="audio/wav")
+        # Restore character reference -> retry succeeds cleanly with reset attempt_count=0 & queue_position!
+        self.gcs.put_bytes(ref_gcs_path, ref_backup, content_type="image/png")
         retried = retry_batch_job(self.gcs, first["batch_job_id"])
         self.assertTrue(retried["ok"])
         self.assertEqual(retried["job"]["state"], "QUEUED")
@@ -943,32 +955,37 @@ class TestFS044Part5BatchBacklogAndAutoContinue(unittest.TestCase):
 
         def _race_launch(_i: int):
             barrier.wait(timeout=5.0)
-            return fc.launch_conditional_batch_on_colab(
-                self.store,
-                mode="autorun",
-                queue_filter="episodes",
-                repo_dir=REPO_ROOT,
-                env=self.env,
-                worker_fn=_blocking_worker,
-            )
+            try:
+                return fc.launch_conditional_batch_on_colab(
+                    self.store,
+                    mode="autorun",
+                    queue_filter="episodes",
+                    repo_dir=REPO_ROOT,
+                    env=self.env,
+                    worker_fn=_blocking_worker,
+                )
+            except FilmsError as exc:
+                return {"busy_error": exc.code, "status_code": exc.status_code}
 
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            res_list = list(pool.map(_race_launch, range(8)))
+        try:
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                res_list = list(pool.map(_race_launch, range(8)))
 
-        self.assertTrue(worker_started.wait(timeout=3.0))
-        started_launches = [r for r in res_list if not r.get("already_running") and r.get("launched")]
-        idempotent_hits = [r for r in res_list if r.get("already_running")]
-        self.assertEqual(len(started_launches), 1, f"Expected strictly 1 launch, got {len(started_launches)}")
-        self.assertEqual(len(idempotent_hits), 7)
-        self.assertEqual(worker_calls["count"], 1)
+            self.assertTrue(worker_started.wait(timeout=3.0))
+            started_launches = [r for r in res_list if not r.get("busy_error") and not r.get("already_running") and r.get("launched")]
+            blocked_hits = [r for r in res_list if r.get("busy_error") == "COLAB_GPU_BUSY" or r.get("already_running")]
+            self.assertEqual(len(started_launches), 1, f"Expected strictly 1 launch, got {len(started_launches)}")
+            self.assertEqual(len(blocked_hits), 7)
+            self.assertEqual(worker_calls["count"], 1)
+        finally:
+            release_worker.set()
 
-        release_worker.set()
         self.assertTrue(
             _wait_until(lambda: not fc.get_batch_colab_autorun_status()["active"], timeout_sec=5.0)
         )
         self.assertEqual(fc.get_batch_colab_autorun_status()["supervisor_state"], "COMPLETED_EMPTY")
 
-        # 4) Cross-process advisory flock guard
+        # 4) Cross-process advisory flock guard (FS-050 Part 4 Plane 2 fails fast with 409 COLAB_GPU_BUSY)
         enqueue_studio_episode_job(
             self.store,
             "ice",
@@ -999,24 +1016,24 @@ class TestFS044Part5BatchBacklogAndAutoContinue(unittest.TestCase):
         try:
             assert holder.stdout is not None
             self.assertEqual(holder.stdout.readline().strip(), "LOCKED")
-            flock_res = fc.launch_conditional_batch_on_colab(
-                self.store,
-                mode="autorun",
-                queue_filter="episodes",
-                repo_dir=REPO_ROOT,
-                env=self.env,
-                worker_fn=lambda *a, **kw: {"ok": True},
-            )
-            self.assertTrue(flock_res["ok"])
-            self.assertTrue(flock_res["already_running"])
-            self.assertEqual(flock_res["launched"], [])
+            with self.assertRaises(FilmsError) as flock_busy:
+                fc.launch_conditional_batch_on_colab(
+                    self.store,
+                    mode="autorun",
+                    queue_filter="episodes",
+                    repo_dir=REPO_ROOT,
+                    env=self.env,
+                    worker_fn=lambda *a, **kw: self.fail("MUST NOT launch while cross-process flock is held!"),
+                )
+            self.assertEqual(flock_busy.exception.code, "COLAB_GPU_BUSY")
+            self.assertEqual(flock_busy.exception.status_code, 409)
         finally:
             if holder.stdout is not None:
                 holder.stdout.close()
             holder.terminate()
             holder.wait(timeout=5)
 
-        # 5) Remote active Colab worker visibility after local Studio restart (EC-13)
+        # 5) Remote active Colab worker visibility after local Studio restart (EC-13 + FS-050 Part 4 409 COLAB_GPU_BUSY)
         c_rem, p_rem = claim_next_fifo_job(self.gcs, "episodes", worker_id="remote_colab_worker_99")
         record_job_progress(
             self.gcs,
@@ -1029,17 +1046,17 @@ class TestFS044Part5BatchBacklogAndAutoContinue(unittest.TestCase):
             active_clip_index=4,
             total_clips=12,
         )
-        rem_launch = fc.launch_conditional_batch_on_colab(
-            self.store,
-            mode="autorun",
-            queue_filter="episodes",
-            repo_dir=REPO_ROOT,
-            env=self.env,
-            worker_fn=lambda *a, **kw: self.fail("MUST NOT launch duplicate GPU while remote worker drains!"),
-        )
-        self.assertTrue(rem_launch["noop"])
-        self.assertTrue(rem_launch["remote_active"])
-        self.assertEqual(rem_launch["launched"], [])
+        with self.assertRaises(FilmsError) as rem_busy:
+            fc.launch_conditional_batch_on_colab(
+                self.store,
+                mode="autorun",
+                queue_filter="episodes",
+                repo_dir=REPO_ROOT,
+                env=self.env,
+                worker_fn=lambda *a, **kw: self.fail("MUST NOT launch duplicate GPU while remote worker drains!"),
+            )
+        self.assertEqual(rem_busy.exception.code, "COLAB_GPU_BUSY")
+        self.assertEqual(rem_busy.exception.status_code, 409)
 
         live_status = fc.get_batch_colab_autorun_status(gcs=self.gcs)
         self.assertEqual(live_status["active_channel_id"], "ice")
@@ -1204,12 +1221,33 @@ class TestFS044Part5BatchBacklogAndAutoContinue(unittest.TestCase):
                 ref_name="ice_walker.png",
             ),
         )
-        # Separate remote worker claims ep_b (must remain untouched!)
-        # Claim ep_a temporarily or directly enqueue ep_b first? Instead claim ep_b by claiming both then releasing ep_a:
-        c_tmp_a, p_tmp_a = claim_next_fifo_job(self.gcs, "episodes", worker_id="tmp_setup")
+        # Separate remote worker claims ep_b (FS-050 Part 4 Plane 2 enforces 1-GPU exclusivity!)
+        c_tmp_a, p_tmp_a = claim_next_fifo_job(self.gcs, "episodes", worker_id="dead_worker_probe")
         c_rem_b, p_rem_b = claim_next_fifo_job(self.gcs, "episodes", worker_id="remote_untouched_worker")
-        release_job_for_session_soft_limit(self.gcs, p_tmp_a, lease_token=c_tmp_a["lease"]["lease_token"])
         self.assertEqual(c_rem_b["batch_job_id"], ep_b["batch_job_id"])
+        # While remote_untouched_worker holds an active lease, Plane 2 strictly blocks a second Colab launch
+        with self.assertRaises(FilmsError) as p2_busy:
+            fc.launch_conditional_batch_on_colab(
+                self.store,
+                mode="autorun",
+                queue_filter="episodes",
+                repo_dir=REPO_ROOT,
+                env=self.env,
+                worker_fn=lambda *a, **kw: self.fail("Plane 2 must block second GPU while remote worker is active"),
+            )
+        self.assertEqual(p2_busy.exception.code, "COLAB_GPU_BUSY")
+        # reclaim_jobs_for_dead_worker reclaims ONLY dead_worker_probe's unexpired lease, keeping remote_untouched_worker intact!
+        reclaim_jobs_for_dead_worker(self.gcs, "dead_worker_probe", queue_kind="episodes")
+        ep_a_reclaimed, _ = self.gcs.get_json(p_tmp_a)
+        self.assertEqual(ep_a_reclaimed["state"], "QUEUED")
+        rem_b_doc, _ = self.gcs.get_json(p_rem_b)
+        self.assertEqual(rem_b_doc["state"], "CLAIMED")
+        self.assertEqual(rem_b_doc["lease"]["worker_id"], "remote_untouched_worker")
+        # Complete ep_b to clear Plane 2 so auto-continue crash recovery runs cleanly on ep_a
+        complete_batch_job(self.gcs, p_rem_b, lease_token=c_rem_b["lease"]["lease_token"], outputs={})
+        # Reset attempt_count on ep_a before full crash-and-recover run
+        ep_a_reclaimed["attempts"]["attempt_count"] = 0
+        self.gcs.put_json(p_tmp_a, ep_a_reclaimed)
 
         crash_sessions = {"count": 0, "resumed_clips": None}
 
@@ -1241,7 +1279,7 @@ class TestFS044Part5BatchBacklogAndAutoContinue(unittest.TestCase):
             self.assertIsNotNone(c, "Dead worker's unexpired lease MUST have been reclaimed!")
             crash_sessions["resumed_clips"] = list(c["completed_clips"])
             complete_batch_job(self.gcs, p, lease_token=c["lease"]["lease_token"], outputs={})
-            return {"ok": True, "state": "completed", "receipt": {"jobs_completed": 1, "clips_rendered": 2, "stop_reason": "queue_empty"}}
+            return {"ok": True, "state": "completed", "receipt": {"jobs_completed": 1, "clips_rendered": 2, "stop_reason": "queue_empty", "unassign_invoked": True}}
 
         fc.launch_conditional_batch_on_colab(
             self.store,
@@ -1255,15 +1293,37 @@ class TestFS044Part5BatchBacklogAndAutoContinue(unittest.TestCase):
         )
         self.assertTrue(_wait_until(lambda: not fc.get_batch_colab_autorun_status()["active"], timeout_sec=6.0))
         st_crash = fc.get_batch_colab_autorun_status()
-        self.assertEqual(st_crash["supervisor_state"], "COMPLETED_EMPTY")
+        # FS-050 Part 4 4-Plane safety: abnormal exit with receipt=None & active remote lease preserves
+        # Plane 4 lock (halts Session #2 with COLAB_GPU_BUSY) while still reclaiming ep_a's dead lease
+        # and preserving clip checkpoints [1, 2, 3] with zero-progress streak reset to 0!
+        self.assertEqual(st_crash["consecutive_zero_progress"], 0, "Clip checkpoint progress MUST reset zero-progress counter!")
+        self.assertEqual(st_crash["clips_rendered_this_run"], 3)
+        ep_a_after_crash, _ = self.gcs.get_json(p_tmp_a)
+        self.assertEqual(ep_a_after_crash["state"], "QUEUED")
+        self.assertEqual(ep_a_after_crash["completed_clips"], [1, 2, 3])
+        # Once operator verifies the dead crash and releases the fenced Plane 4 lock, recovery resumes from [1, 2, 3]!
+        from platodoom.leases import inspect_colab_gpu_lock, release_colab_gpu_lock
+        lock_rec = inspect_colab_gpu_lock(env=self.env)
+        holder_sid = str((lock_rec or {}).get("session_id") or "")
+        if holder_sid:
+            release_colab_gpu_lock(holder_sid, terminal_verified=True, reason="operator_verified_crash_dead", env=self.env)
+        _reset_films_colab_batch_state()
+        fc.launch_conditional_batch_on_colab(
+            self.store,
+            mode="autorun",
+            queue_filter="episodes",
+            repo_dir=REPO_ROOT,
+            env=self.env,
+            worker_fn=_crash_then_recover_worker,
+            auto_continue=True,
+            cooldown_wait_fn=lambda _s, _ev: None,
+        )
+        self.assertTrue(_wait_until(lambda: not fc.get_batch_colab_autorun_status()["active"], timeout_sec=6.0))
+        st_recov = fc.get_batch_colab_autorun_status()
+        self.assertEqual(st_recov["supervisor_state"], "COMPLETED_EMPTY")
         self.assertEqual(crash_sessions["count"], 2)
         self.assertEqual(crash_sessions["resumed_clips"], [1, 2, 3])
-        self.assertEqual(st_crash["consecutive_zero_progress"], 0, "Clip checkpoint progress MUST reset zero-progress counter!")
-        # Remote worker's lease on ep_b MUST remain 100% untouched!
-        rem_b_doc, _ = self.gcs.get_json(p_rem_b)
-        self.assertEqual(rem_b_doc["state"], "CLAIMED")
-        self.assertEqual(rem_b_doc["lease"]["worker_id"], "remote_untouched_worker")
-        complete_batch_job(self.gcs, p_rem_b, lease_token=c_rem_b["lease"]["lease_token"], outputs={})
+        self.assertEqual(st_recov["consecutive_zero_progress"], 0)
 
         # (C) Stop Runner during real 45s COOLDOWN -> interrupts in < 500ms, disarms Auto-Continue (EC-09)
         _reset_films_colab_batch_state()
@@ -1644,7 +1704,7 @@ class TestFS044Part5BatchBacklogAndAutoContinue(unittest.TestCase):
                 ref_path="refs/people/surreal_speaker.png",
                 ref_name="surreal_speaker.png",
                 clips_spec=[
-                    {"num_frames": 124, "dialogue_track": self._make_locked_dialogue_track()},
+                    {"num_frames": 124},
                     {"num_frames": 124},
                     {"num_frames": 124},
                     {"num_frames": 124},
@@ -1682,7 +1742,7 @@ class TestFS044Part5BatchBacklogAndAutoContinue(unittest.TestCase):
                 head_meta = self.gcs.head_object(c_path)["metadata"]
                 self.assertEqual(head_meta["bj_clips"], "4")
                 self.assertEqual(head_meta["bj_dur_sec"], "20.00")
-                self.assertEqual(head_meta["bj_dlg_lock"], "1")
+                self.assertEqual(head_meta["bj_dlg_lock"], "0")
                 self.assertEqual(head_meta["bj_title"], "Cobalt Wire Test")
                 self.assertEqual(head_meta["bj_done_clips"], str(sess_k))
                 self.assertEqual(head_meta["bj_act_clip"], str(sess_k))
@@ -1767,7 +1827,8 @@ class TestFS044Part5BatchBacklogAndAutoContinue(unittest.TestCase):
             # Both standalone and relay-chain clip paths must invoke _check_mid_episode_soft_limit
             self.assertGreaterEqual(loop_tail_src.count("_check_mid_episode_soft_limit(c_idx)"), 2)
 
-            # Enqueue 3 episodes: (1) red-blue-surrealism 9:16 dialogue-locked, (2) bad structural ep (missing manifest), (3) knightcore 16:9 non-verbal
+            # Enqueue 3 valid episodes (pure native FS-050 §3.4) + 1 bad structural ep (missing manifest)
+            # + 1 retired legacy dialogue_track ep verifying RETIRED_VOICE_MODE permanent failure isolation!
             ep_c1 = enqueue_studio_episode_job(
                 self.store,
                 "red-blue-surrealism",
@@ -1778,7 +1839,7 @@ class TestFS044Part5BatchBacklogAndAutoContinue(unittest.TestCase):
                     profile="base_20step",
                     ref_path="refs/people/surreal_speaker.png",
                     ref_name="surreal_speaker.png",
-                    clips_spec=[{"num_frames": 124, "dialogue_track": self._make_locked_dialogue_track()}],
+                    clips_spec=[{"num_frames": 124}],
                 ),
             )
             ep_bad = enqueue_studio_episode_job(
@@ -1793,6 +1854,26 @@ class TestFS044Part5BatchBacklogAndAutoContinue(unittest.TestCase):
             )
             # Delete ep_bad's manifest so Cell 5 triggers StructuralJobError("MISSING_EPISODE_MANIFEST") mid-loop (EC-05)!
             self.gcs.delete_object(ep_bad["manifest_object_path"])
+
+            # Enqueue pure-native ep_retired, then mutate its GCS episode.json to a legacy retired
+            # dialogue_track + voice_swap manifest so Cell 5 runtime guard proves RETIRED_VOICE_MODE isolation!
+            ep_retired = enqueue_studio_episode_job(
+                self.store,
+                "red-blue-surrealism",
+                self._make_episode_manifest(
+                    channel_id="red-blue-surrealism",
+                    episode_id="ep_c5_retired_voice",
+                    aspect="9:16",
+                    profile="base_20step",
+                    ref_path="refs/people/surreal_speaker.png",
+                    ref_name="surreal_speaker.png",
+                    clips_spec=[{"num_frames": 124}],
+                ),
+            )
+            retired_ep_doc, _ = self.gcs.get_json(ep_retired["manifest_object_path"])
+            retired_ep_doc["voice_mode"] = "voice_swap"
+            retired_ep_doc["clips"][0]["dialogue_track"] = self._make_locked_dialogue_track()
+            self.gcs.put_json(ep_retired["manifest_object_path"], retired_ep_doc)
 
             ep_c3 = enqueue_studio_episode_job(
                 self.store,
@@ -1964,15 +2045,19 @@ class TestFS044Part5BatchBacklogAndAutoContinue(unittest.TestCase):
 
             exec(loop_tail_src, loop_ns)
 
-            # Verify: 3 valid episodes across 3 channels completed (including mid-run ep_c5_midrun_ice!),
-            # 1 structural bad episode isolated as FAILED without aborting backlog, immediate queue_empty exit!
+            # Verify: 3 valid pure-native episodes across 3 channels completed (including mid-run ep_c5_midrun_ice!),
+            # 2 structural bad episodes (missing manifest + retired locked dialogue_track -> RETIRED_VOICE_MODE)
+            # isolated as FAILED without aborting backlog, immediate queue_empty exit!
             self.assertEqual(len(emitted_receipts), 1)
             rec = emitted_receipts[0]
             self.assertEqual(rec["stop_reason"], "queue_empty")
             self.assertEqual(rec["jobs_completed"], 3)
-            self.assertEqual(rec["jobs_failed"], 1)
+            self.assertEqual(rec["jobs_failed"], 2)
             self.assertEqual(rec["jobs_handed_off"], 0)
-            self.assertEqual(rec["failed_ids"], [ep_bad["batch_job_id"]])
+            self.assertEqual(rec["failed_ids"], [ep_bad["batch_job_id"], ep_retired["batch_job_id"]])
+            retired_doc, _ = self.gcs.get_json(ep_retired["object_path"])
+            self.assertEqual(retired_doc["state"], "FAILED")
+            self.assertEqual(retired_doc["last_error"]["code"], "RETIRED_VOICE_MODE")
             self.assertEqual(
                 [p["channel_id"] for p in published_outputs],
                 ["red-blue-surrealism", "knightcore", "ice"],
@@ -1984,7 +2069,7 @@ class TestFS044Part5BatchBacklogAndAutoContinue(unittest.TestCase):
             # Cross-channel isolation verified across all 3 rendered episodes:
             self.assertEqual(rendered_contexts[0]["width"], 768)
             self.assertEqual(rendered_contexts[0]["height"], 1344)
-            self.assertTrue(rendered_contexts[0]["dialogue_locked"])
+            self.assertFalse(rendered_contexts[0]["dialogue_locked"])
             self.assertFalse(rendered_contexts[0]["use_realism_lora"])
 
             self.assertEqual(rendered_contexts[1]["width"], 1344)
