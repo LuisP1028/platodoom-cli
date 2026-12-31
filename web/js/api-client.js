@@ -10,8 +10,8 @@
  *   - POST /api/web/ortho/approve      ({ preview_id, filename? })
  *   - POST /api/web/ortho/cancel       ({ preview_id })
  *   - POST /api/web/upload/video       (multipart: video)
- *   - POST /api/web/submit/scene       ({ channel_id, visual_refs, voice_refs, music_ref, scenario, aspect_ratio })
- *   - POST /api/web/submit/swap        ({ character_image, source_video, target_description })
+ *   - POST /api/web/submit/scene       ({ channel_id, visual_refs, music_ref, scenario, aspect_ratio }) -> HTTP 202 PENDING_COMPILE
+ *   - POST /api/web/submit/swap        ({ character_image, source_video, target_description }) -> HTTP 202 PENDING_COMPILE
  *   - GET  /api/web/jobs/<batch_job_id>
  *   - GET  /api/web/auth/me
  *   - POST /api/web/auth/register
@@ -220,7 +220,6 @@ export function createApiClient(config) {
   async function submitCustomScene({
     channel_id,
     visual_refs,
-    voice_refs,
     music_ref,
     scenario,
     aspect_ratio,
@@ -262,17 +261,9 @@ export function createApiClient(config) {
       return copy;
     });
 
-    const cleanVoices = (Array.isArray(voice_refs) ? voice_refs : []).map((vref) => {
-      const copy = { ...vref };
-      delete copy.retention_mode;
-      delete copy.retention_override;
-      return copy;
-    });
-
     const payload = {
       channel_id,
       visual_refs: cleanVisuals,
-      voice_refs: cleanVoices,
       music_ref: music_ref || null,
       scenario: String(scenario || '').trim(),
       aspect_ratio: aspect_ratio === '16:9' ? '16:9' : '9:16',
@@ -296,7 +287,7 @@ export function createApiClient(config) {
     return requestJson('/api/web/submit/scene', {
       method: 'POST',
       body: payload,
-      timeoutMs: 50000,
+      timeoutMs: 15000,
     });
   }
 
@@ -323,7 +314,7 @@ export function createApiClient(config) {
     return requestJson('/api/web/submit/swap', {
       method: 'POST',
       body: payload,
-      timeoutMs: 50000,
+      timeoutMs: 15000,
     });
   }
 

@@ -19,8 +19,10 @@ Architectural & Operational Invariants:
   - Bounded `WebOrthoPreviewStore` (`TTL = 1200s`, `max_items = 64`) so abandoned browser tabs never
     leak `/tmp` disk on the SSH Server Mac, and unapproved ortho previews NEVER touch `refs/people/`.
   - Authoritative server-side `ffprobe` `<= 15.0s` (`+0.05s` container rounding tolerance) duration gate
-    on all Character Swap video uploads and submissions, plus hard MiniMax-H3 reference caps
-    (`1..9` visual, `0..3` voice `<= 15.0s`, `<= 12` combined) on Custom Scene submissions.
+    on all Character Swap video uploads and submissions, pure native MiniMax-H3 audio (`1..9` visual
+    refs, `0` video voice refs, fail-fast `HTTP 400 RETIRED_VOICE_MODE`), per-clip `realism_lora_active`,
+    and single-owner async `HTTP 202 Accepted` compilation (`PENDING_COMPILE -> QUEUED`) with startup
+    orphan reconciliation, per-job non-blocking `fcntl.flock`, and crash-safe atomic SQLite quota refunds.
 """
 
 from __future__ import annotations
@@ -28,7 +30,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import collections
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait as futures_wait
 import copy
 from datetime import datetime, timezone
 import getpass
@@ -54,6 +56,8 @@ from platodoom.batch_queue import (
     JobCancelledError,
     SOCIAL_QUEUE_NAMESPACE,
     SOCIAL_QUEUE_PREFIX,
+    VALID_QUEUE_KINDS,
+    _list_and_partition_summaries,
     enqueue_website_submission_job,
     fail_or_requeue_batch_job,
     job_object_path,
@@ -79,11 +83,22 @@ from platodoom.gcs_storage import (
     write_social_metadata_json,
 )
 from platodoom.gemini_compiler import (
-    HARD_COMPILE_TIMEOUT_SEC,
     WEBSITE_SWAP_MAX_DURATION_SEC,
+    WebsiteCompilerSpec,
+    _acquire_nonblocking_compile_lock,
+    _bridge_raw_submissions_to_pending_queue,
+    _release_compile_lock,
     compile_website_custom_scene_submission,
     compile_website_swap_submission,
     resolve_compiler_gemini_api_key,
+    resolve_website_compiler_spec,
+)
+from platodoom.llm_providers import (
+    CancellationToken,
+    DEFAULT_LANE1_API_CONCURRENCY,
+    LLMProviderError,
+    collect_configured_secrets,
+    scrub_secrets_text,
 )
 from platodoom.person_ortho import FatalGeminiAuthOrBillingError
 from platodoom.social_auth import (
@@ -125,6 +140,31 @@ WEBSITE_MAX_VIDEO_DURATION_SEC: float = float(WEBSITE_SWAP_MAX_DURATION_SEC)  # 
 WEBSITE_VIDEO_DURATION_TOLERANCE_SEC: float = 0.05  # Matches gemini_compiler 15.05s gate (<= 0.1s tol)
 DEFAULT_ORTHO_PREVIEW_TTL_SEC: float = 1200.0
 DEFAULT_ORTHO_PREVIEW_MAX_ITEMS: int = 64
+DEFAULT_WEB_COMPILE_MAX_WORKERS: int = DEFAULT_LANE1_API_CONCURRENCY  # 4 (safe on 8.0 GiB Server Mac)
+DEFAULT_WEB_COMPILE_WATCHDOG_SEC: float = 30.0
+
+_PROVIDER_OR_SERVER_ERROR_CODES = frozenset(
+    {
+        "PROVIDER_AUTH_ERROR",
+        "HF_MODEL_GATED_ACCESS_DENIED",
+        "THINKING_PARAM_REJECTED_BY_PROVIDER",
+        "UNSUPPORTED_THINKING_EFFORT",
+        "HF_ROUTER_MODEL_UNROUTABLE",
+        "HF_ROUTER_PROVIDER_UNAVAILABLE",
+        "COMPLETION_TRUNCATED_LENGTH",
+        "NO_LLM_COMPILER_CONFIGURED",
+        "PROVIDER_TRANSPORT_ERROR",
+        "PROVIDER_IN_BODY_ERROR",
+        "GEMINI_COMPILE_FAILED",
+        "GEMINI_AUTH_FAILED",
+        "GEMINI_PERMISSION_DENIED",
+        "GEMINI_BILLING_OR_QUOTA_EXCEEDED",
+        "GEMINI_KEY_MISSING",
+        "AGY_MALFORMED_OUTPUT",
+        "WARM_QWEN_UNAVAILABLE",
+        "COMPILE_UNEXPECTED_ERROR",
+    }
+)
 
 _GITHUB_PAGES_ORIGIN_RE = re.compile(r"^https://[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?\.github\.io$")
 _LOCAL_DEV_ORIGIN_RE = re.compile(r"^https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$")
@@ -160,12 +200,7 @@ def _utc_now_iso() -> str:
 
 
 def _redact_secrets(text: str, extra_secrets: Sequence[str] = ()) -> str:
-    redacted = _SECRET_REDACT_RE.sub("[REDACTED]", str(text or ""))
-    for sec in extra_secrets or ():
-        s = str(sec or "").strip()
-        if len(s) >= 8 and s in redacted:
-            redacted = redacted.replace(s, "[REDACTED]")
-    return redacted
+    return scrub_secrets_text(str(text or ""), extra_secrets=extra_secrets)
 
 
 class WebApiError(RuntimeError):
@@ -522,7 +557,16 @@ def resolve_web_api_config(
         "video_duration_tolerance_sec": WEBSITE_VIDEO_DURATION_TOLERANCE_SEC,
         "ortho_ttl_sec": DEFAULT_ORTHO_PREVIEW_TTL_SEC,
         "ortho_max_items": DEFAULT_ORTHO_PREVIEW_MAX_ITEMS,
-        "compile_timeout_sec": HARD_COMPILE_TIMEOUT_SEC,
+        "compile_max_workers": min(8, _parse_int_env(eff_env, "PLATODOOM_WEB_COMPILE_WORKERS", DEFAULT_WEB_COMPILE_MAX_WORKERS, min_value=1)),
+        "compile_watchdog_sec": max(
+            1.0,
+            float(str(eff_env.get("PLATODOOM_WEB_COMPILE_WATCHDOG_SEC") or DEFAULT_WEB_COMPILE_WATCHDOG_SEC)),
+        ),
+        "compiler_backend": str(eff_env.get("PLATODOOM_WEB_COMPILER_BACKEND") or "").strip() or None,
+        "compiler_preset": str(eff_env.get("PLATODOOM_WEB_COMPILER_PRESET") or "").strip() or None,
+        "compiler_base_url": str(eff_env.get("PLATODOOM_WEB_COMPILER_BASE_URL") or "").strip() or None,
+        "compiler_model": str(eff_env.get("PLATODOOM_WEB_COMPILER_MODEL") or "").strip() or None,
+        "compiler_thinking": str(eff_env.get("PLATODOOM_WEB_COMPILER_THINKING") or "").strip() or None,
         "auth_db_path": str(resolved_auth_db),
         "avatars_dir": str(resolved_avatars_dir),
         "google_client_id": resolved_google_cid,
@@ -1295,7 +1339,8 @@ class WebApiService:
     """
     Coordinates health checks, channel/library listings with public GCS URLs, immediate selfie
     ortho preview/approve/cancel, authoritative `<= 15.0s` `ffprobe` swap video uploads,
-    Custom Scene & Character Swap submission + inline Gemini compilation, and FIFO job status.
+    single-owner async `HTTP 202` Custom Scene & Character Swap compilation + startup orphan
+    reconciliation, crash-safe SQLite quota refunds, and FIFO job status.
     """
 
     def __init__(
@@ -1309,8 +1354,14 @@ class WebApiService:
         env: Optional[Mapping[str, str]] = None,
         ortho_generator_fn: Optional[Callable[..., bytes]] = None,
         genai_client_fn: Optional[Callable[..., Any]] = None,
+        transport_fn: Optional[Callable[..., Any]] = None,
+        subprocess_fn: Optional[Callable[..., Any]] = None,
         orchestrator_trigger_fn: Optional[Callable[..., Dict[str, Any]]] = None,
         jwks_fetcher_fn: Optional[Callable[..., Any]] = None,
+        compile_max_workers: Optional[int] = None,
+        lock_dir: Optional[Path | str] = None,
+        reconcile_on_startup: bool = False,
+        watchdog_interval_sec: Optional[float] = None,
     ) -> None:
         self._env: Dict[str, str] = dict(env) if env is not None else dict(os.environ)
         self._runtime_cfg = resolve_web_api_config(
@@ -1376,21 +1427,186 @@ class WebApiService:
             )
         self._ortho_generator_fn = ortho_generator_fn
         self._genai_client_fn = genai_client_fn
+        self._transport_fn = transport_fn
+        self._subprocess_fn = subprocess_fn
         self._orchestrator_trigger_fn = orchestrator_trigger_fn
 
+        eff_workers = max(
+            1,
+            min(
+                8,
+                int(
+                    compile_max_workers
+                    if compile_max_workers is not None
+                    else (self._runtime_cfg.get("compile_max_workers") or DEFAULT_WEB_COMPILE_MAX_WORKERS)
+                ),
+            ),
+        )
+        self._compile_max_workers: int = eff_workers
+        self._compile_executor: ThreadPoolExecutor = ThreadPoolExecutor(
+            max_workers=eff_workers,
+            thread_name_prefix="web-compile",
+        )
+        self._compile_lock_dir: Path = (
+            Path(lock_dir).expanduser().resolve()
+            if lock_dir is not None
+            else (resolve_platodoom_home(self._env) / "locks").resolve()
+        )
+        self._compile_state_lock: threading.Lock = threading.Lock()
+        self._active_compile_futures: Dict[str, Future] = {}
+        self._active_cancel_tokens: Dict[str, CancellationToken] = {}
+        self._pending_quota_reservations: Dict[str, QuotaReservation] = {}
+        self._refunded_job_ids: set[str] = set()
+        self._shutdown_event: threading.Event = threading.Event()
+        self._watchdog_interval_sec: float = max(
+            0.5,
+            float(
+                watchdog_interval_sec
+                if watchdog_interval_sec is not None
+                else (self._runtime_cfg.get("compile_watchdog_sec") or DEFAULT_WEB_COMPILE_WATCHDOG_SEC)
+            ),
+        )
+        self._watchdog_thread: Optional[threading.Thread] = None
+        self._workers_started: bool = False
+        self._closed: bool = False
+
+        if reconcile_on_startup:
+            self.start_background_compile_workers()
+
+    def _compiler_config_for_resolution(self) -> Dict[str, Any]:
+        cfg: Dict[str, Any] = {"web_api": self._runtime_cfg}
+        for passthrough in ("llm_providers", "films", "auth", "batch"):
+            if isinstance(self._runtime_cfg.get(passthrough), Mapping):
+                cfg[passthrough] = self._runtime_cfg[passthrough]
+        if self._runtime_cfg.get("compiler_backend"):
+            cfg["compiler_backend"] = self._runtime_cfg["compiler_backend"]
+        return cfg
+
+    def _resolve_compiler_spec(self) -> WebsiteCompilerSpec:
+        return resolve_website_compiler_spec(
+            config=self._compiler_config_for_resolution(),
+            env=self._env,
+            genai_client_fn=self._genai_client_fn,
+        )
+
+    def _assert_compiler_ready(self) -> WebsiteCompilerSpec:
+        spec = self._resolve_compiler_spec()
+        if not spec.configured:
+            raise WebApiError(
+                spec.missing_code or "GEMINI_API_KEY_MISSING",
+                spec.missing_message or "Website LLM compiler credentials are not configured on the SSH Server Mac.",
+                status_code=503,
+            )
+        return spec
+
     def _known_secrets(self) -> Tuple[str, ...]:
-        found: List[str] = []
+        extra: List[str] = []
         for key_name in ("PLATODOOM_GEMINI_API_KEY", "GEMINI_API_KEY"):
             val = str(self._env.get(key_name) or "").strip()
-            if len(val) >= 8 and val not in found:
-                found.append(val)
+            if len(val) >= 4 and val not in extra:
+                extra.append(val)
         try:
-            resolved_k, _ = resolve_compiler_gemini_api_key(env=self._env)
-            if resolved_k and len(resolved_k) >= 8 and resolved_k not in found:
-                found.append(resolved_k)
+            resolved_k, _ = resolve_compiler_gemini_api_key(config=self._compiler_config_for_resolution(), env=self._env)
+            if resolved_k and len(resolved_k) >= 4 and resolved_k not in extra:
+                extra.append(resolved_k)
         except Exception:
             pass
-        return tuple(found)
+        return collect_configured_secrets(
+            config=self._compiler_config_for_resolution(),
+            env=self._env,
+            extra_secrets=extra,
+        )
+
+    def start_background_compile_workers(self) -> None:
+        """
+        Idempotently starts single-owner startup orphan reconciliation (`PENDING_COMPILE`)
+        and the lightweight periodic watchdog thread inside `web_api.py`.
+        """
+        with self._compile_state_lock:
+            if self._closed or self._workers_started or not self.bucket:
+                return
+            self._workers_started = True
+
+            def _watchdog_loop() -> None:
+                try:
+                    self.reconcile_pending_compile_jobs(wait=False)
+                except Exception as exc:
+                    logger.warning(
+                        "Non-fatal startup PENDING_COMPILE orphan reconciliation error: %s",
+                        _redact_secrets(str(exc), self._known_secrets()),
+                    )
+                while not self._shutdown_event.wait(self._watchdog_interval_sec):
+                    if self._closed:
+                        break
+                    try:
+                        self.reconcile_pending_compile_jobs(wait=False)
+                    except Exception as exc:
+                        logger.warning(
+                            "Non-fatal periodic PENDING_COMPILE watchdog error: %s",
+                            _redact_secrets(str(exc), self._known_secrets()),
+                        )
+
+            self._watchdog_thread = threading.Thread(
+                target=_watchdog_loop,
+                name="web-compile-watchdog",
+                daemon=True,
+            )
+            self._watchdog_thread.start()
+
+    def wait_for_pending_compiles(self, timeout_sec: float = 30.0) -> bool:
+        """Waits up to `timeout_sec` for all currently dispatched background compile futures to finish."""
+        deadline = time.monotonic() + max(0.1, float(timeout_sec))
+        while True:
+            with self._compile_state_lock:
+                futs = list(self._active_compile_futures.values())
+            if not futs:
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return False
+            futures_wait(futs, timeout=min(0.25, remaining))
+
+    def close(self, timeout_sec: float = 5.0) -> None:
+        """
+        Gracefully shuts down background compile workers (aborting active LLM sockets via
+        `CancellationToken` while leaving interrupted GCS jobs in `PENDING_COMPILE` for
+        startup recovery on next boot), joins watchdog thread, and closes local stores.
+        """
+        with self._compile_state_lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._shutdown_event.set()
+            tokens = list(self._active_cancel_tokens.values())
+            watchdog = self._watchdog_thread
+
+        for tok in tokens:
+            try:
+                tok.cancel("web_api_shutdown")
+            except Exception:
+                pass
+
+        if watchdog is not None and watchdog.is_alive() and watchdog is not threading.current_thread():
+            try:
+                watchdog.join(timeout=min(2.0, max(0.2, float(timeout_sec))))
+            except Exception:
+                pass
+
+        try:
+            self._compile_executor.shutdown(wait=True, cancel_futures=True)
+        except TypeError:
+            self._compile_executor.shutdown(wait=True)
+        except Exception:
+            pass
+
+        try:
+            self.ortho_store.close()
+        except Exception:
+            pass
+        try:
+            self.auth_store.close()
+        except Exception:
+            pass
 
     def _dispatch_ondemand_orchestrator(self, queue_kind: str) -> Dict[str, Any]:
         """Non-blocking <= 2s wake-up of the Server Mac single-notebook orchestrator."""
@@ -1451,12 +1667,16 @@ class WebApiService:
             except Exception:
                 gcs_reachable = False
 
-        key, _key_src = resolve_compiler_gemini_api_key(env=self._env)
+        key, _key_src = resolve_compiler_gemini_api_key(config=self._compiler_config_for_resolution(), env=self._env)
+        compiler_spec = self._resolve_compiler_spec()
         gemini_configured = bool(key) or (self._genai_client_fn is not None) or (self._ortho_generator_fn is not None)
+        compiler_configured = bool(compiler_spec.configured) or gemini_configured
         ffprobe_available = bool(shutil.which("ffprobe"))
-        ready = bool(gcs_configured and gcs_reachable and gemini_configured)
+        ready = bool(gcs_configured and gcs_reachable and compiler_configured)
         auth_enabled = bool(getattr(self, "auth_store", None))
         google_auth_enabled = bool(auth_enabled and self.auth_store.google_auth_enabled)
+        with self._compile_state_lock:
+            pending_compile_active = len(self._active_compile_futures)
 
         return {
             "ok": True,
@@ -1466,6 +1686,10 @@ class WebApiService:
             "gcs_configured": gcs_configured,
             "gcs_reachable": gcs_reachable,
             "gemini_configured": gemini_configured,
+            "compiler_configured": compiler_configured,
+            "compiler_backend": compiler_spec.provider_id,
+            "compiler_model": compiler_spec.model_id,
+            "pending_compile_active": pending_compile_active,
             "ffprobe_available": ffprobe_available,
             "auth_enabled": auth_enabled,
             "google_auth_enabled": google_auth_enabled,
@@ -1796,7 +2020,7 @@ class WebApiService:
             refs_fut = pool.submit(
                 ch_store.list_reference_files,
                 include_videos=True,
-                include_voices=True,
+                include_voices=False,
                 include_asset_subfolders=True,
             )
             ch_media_fut = (
@@ -1837,10 +2061,8 @@ class WebApiService:
             enriched_style["category"] = "styles"
             enriched_style["locked_retention_mode"] = "attribute_transfer"
             styles_out.append(enriched_style)
-        voices = [
-            enrich_public_gcs_item(it, bucket, gcs_public_host=self.gcs_public_host)
-            for it in (categories.get("voices") or [])
-        ]
+        # FS-050 §3.4: 100% pure native MiniMax-H3 video audio (zero video voice references offered)
+        voices: List[Dict[str, Any]] = []
 
         max_vid_dur = self.max_video_duration_sec + self.video_duration_tolerance_sec
         videos: List[Dict[str, Any]] = []
@@ -2159,10 +2381,12 @@ class WebApiService:
             CHARACTER_SWAP_CHANNEL_ID,
             CLIP_NUM_FRAMES,
             KNIGHTCORE_CHANNEL_ID,
+            assert_pure_native_video_audio,
             clip_duration_for_frames,
             compute_visual_slot_layout,
             get_channel_kind,
             resolve_aspect_ratio_dimensions,
+            resolve_clip_realism_lora_active,
             resolve_effective_render_profile_for_style,
             resolve_render_profile,
             validate_channel_id,
@@ -2176,6 +2400,38 @@ class WebApiService:
 
         if not isinstance(payload, Mapping):
             raise WebApiValidationError("INVALID_JSON_PAYLOAD", "Request body must be a JSON object.", status_code=400)
+
+        # First gate (FS-050 §3.4 / EC-14): pure native MiniMax-H3 audio ONLY — fail fast 400 RETIRED_VOICE_MODE
+        raw_scenario_texts = tuple(
+            str(payload.get(k) or "")
+            for k in ("scenario", "custom_scenario", "situation", "premise")
+            if payload.get(k)
+        )
+        try:
+            assert_pure_native_video_audio(
+                voice_mode=payload.get("voice_mode"),
+                voice_swap=payload.get("voice_swap"),
+                voice_references=payload.get("voice_references"),
+                voice_refs=payload.get("voice_refs"),
+                voices=payload.get("voices"),
+                dialogue_track=payload.get("dialogue_track"),
+                prompt_texts=raw_scenario_texts,
+                clip_index=1,
+            )
+        except FilmsValidationError as exc:
+            raise WebApiValidationError(exc.code, exc.message, status_code=exc.status_code, details=exc.details) from exc
+        raw_dtrack = payload.get("dialogue_track")
+        if isinstance(raw_dtrack, Mapping) and (
+            bool(raw_dtrack.get("locked"))
+            or str(raw_dtrack.get("object_path") or "").strip()
+            or str(raw_dtrack.get("assembled_wav_path") or "").strip()
+        ):
+            raise WebApiValidationError(
+                "RETIRED_VOICE_MODE",
+                "precision_override / locked dialogue_track is retired for video pipelines (FS-050 §3.4). Use pure native MiniMax-H3 audio.",
+                status_code=400,
+                details={"field": "dialogue_track"},
+            )
 
         # Public + Create strictly forbids multi-clip arrays and chaining (HTTP 400 PUBLIC_CHAINING_NOT_SUPPORTED).
         # Legacy scalar `clip_count` is ignored and locked to 1 for Spec 005 backward compatibility.
@@ -2246,28 +2502,6 @@ class WebApiService:
                             d.setdefault("category", cat_val)
                             visual_refs.append(d)
 
-        raw_voices = (
-            payload.get("voice_refs")
-            if payload.get("voice_refs") is not None
-            else (
-                payload.get("voice_references")
-                if payload.get("voice_references") is not None
-                else payload.get("voices")
-            )
-        )
-        voice_refs: List[Dict[str, Any]] = []
-        if isinstance(raw_voices, list):
-            for entry in raw_voices:
-                if isinstance(entry, Mapping):
-                    vd = copy.deepcopy(dict(entry))
-                    if vd.get("retention_mode") not in (None, "") or vd.get("retention_override") not in (None, ""):
-                        raise WebApiValidationError(
-                            "INVALID_RETENTION_MODE",
-                            "Voice references do not accept visual retention_mode overrides (they always follow official <Audio j>: reference).",
-                            status_code=400,
-                        )
-                    voice_refs.append(vd)
-
         # Enforce FS-030 per-ref visual retention rules & lock style refs to attribute_transfer
         for vref in visual_refs:
             obj_p = str(vref.get("object_path") or "").strip()
@@ -2303,7 +2537,7 @@ class WebApiService:
                 vref.pop("retention_override", None)
 
         try:
-            validate_clip_reference_caps(visual_refs, voice_refs)
+            validate_clip_reference_caps(visual_refs, ())
             num_frames = validate_clip_num_frames(
                 payload.get("num_frames"),
                 allowed_frames=CANONICAL_CLIP_NUM_FRAMES,
@@ -2368,7 +2602,7 @@ class WebApiService:
         except FilmsValidationError as exc:
             raise WebApiValidationError(exc.code, exc.message, status_code=exc.status_code, details=exc.details) from exc
 
-        # Validate Dialogue Mode (FS-031) with unconditional voice-ref auto-lock ON
+        # Validate Pure Native Dialogue Mode (zero voice-ref auto-lock)
         raw_dialogue = payload.get("dialogue_mode")
         if isinstance(raw_dialogue, bool):
             raw_dialogue = "dialogue_allowed" if raw_dialogue else "non_verbal_only"
@@ -2379,16 +2613,20 @@ class WebApiService:
             elif low_d in ("off", "false", "no", "0"):
                 raw_dialogue = "non_verbal_only"
         try:
-            requested_dialogue = validate_dialogue_mode(
-                raw_dialogue
-                if (raw_dialogue is not None and str(raw_dialogue).strip() != "")
-                else ("dialogue_allowed" if voice_refs else "non_verbal_only"),
+            eff_dialogue_mode = validate_dialogue_mode(
+                raw_dialogue if (raw_dialogue is not None and str(raw_dialogue).strip() != "") else "non_verbal_only",
                 field_label="dialogue_mode",
-                default=("dialogue_allowed" if voice_refs else "non_verbal_only"),
+                default="non_verbal_only",
             )
         except FilmsValidationError as exc:
             raise WebApiValidationError(exc.code, exc.message, status_code=exc.status_code, details=exc.details) from exc
-        eff_dialogue_mode = "dialogue_allowed" if len(voice_refs) >= 1 else requested_dialogue
+
+        # Per-clip Realism LoRA resolution (FS-050 EC-17): OFF on talking clips while preserving episode render_profile
+        realism_lora_active = resolve_clip_realism_lora_active(
+            resolved_rp,
+            visual_style=eff_visual_style,
+            dialogue_mode=eff_dialogue_mode,
+        )
 
         raw_music = payload.get("music_ref") if payload.get("music_ref") is not None else payload.get("music")
         music_obj = copy.deepcopy(dict(raw_music)) if isinstance(raw_music, Mapping) else None
@@ -2413,9 +2651,11 @@ class WebApiService:
             "num_frames": num_frames,
             "visual_style": eff_visual_style,
             "render_profile": str(resolved_rp["profile_id"]),
+            "realism_lora_active": realism_lora_active,
             "dialogue_mode": eff_dialogue_mode,
+            "voice_mode": "native",
             "visual_references": visual_refs,
-            "voice_references": voice_refs,
+            "voice_references": [],
             "music": music_obj,
             "scenario": scenario,
             "creator": human_meta["creator"],
@@ -2429,6 +2669,525 @@ class WebApiService:
             normalized["seed"] = int(payload["seed"])
         return cid, normalized
 
+    def _build_pending_compile_response(
+        self,
+        *,
+        job_doc: Mapping[str, Any],
+        queue_kind: str,
+        episode_id: str,
+        utc_date: str,
+        gcs_output_prefix: str,
+        metadata_path: str,
+        creator_handle: str,
+        creator_user_id: Optional[str],
+        quota_remaining: Optional[int],
+    ) -> Dict[str, Any]:
+        """
+        Pure zero-GCS-I/O builder returning the deterministic `HTTP 202 Accepted` snapshot
+        directly from `enq["job"]` (prevents redundant GCS reads and worker-race state drift).
+        """
+        jid = str(job_doc.get("batch_job_id") or "")
+        progress = copy.deepcopy(
+            job_doc.get("progress")
+            if isinstance(job_doc.get("progress"), Mapping)
+            else {"percent": 0, "stage": "pending_compile", "label": "Preparing Prompt"}
+        )
+        clean_job = {
+            "batch_job_id": jid,
+            "queue_kind": queue_kind,
+            "queue_namespace": str(job_doc.get("queue_namespace") or SOCIAL_QUEUE_NAMESPACE),
+            "state": "PENDING_COMPILE",
+            "source": str(job_doc.get("source") or "platodoomsocial"),
+            "channel_id": str(job_doc.get("channel_id") or ""),
+            "channel_title": str(job_doc.get("channel_title") or ""),
+            "aspect_ratio": str(job_doc.get("aspect_ratio") or "9:16"),
+            "render_profile_id": str(job_doc.get("render_profile_id") or ""),
+            "target_id": str(job_doc.get("target_id") or episode_id or ""),
+            "gcs_output_prefix": gcs_output_prefix,
+            "metadata_object_path": metadata_path,
+            "episode_date": utc_date,
+            "created_at": job_doc.get("created_at"),
+            "queued_at": None,
+            "updated_at": job_doc.get("updated_at") or job_doc.get("created_at"),
+            "completed_at": None,
+            "progress": progress,
+        }
+        return {
+            "ok": True,
+            "http_status": 202,
+            "batch_job_id": jid,
+            "queue_kind": queue_kind,
+            "state": "PENDING_COMPILE",
+            "status_label": self._human_status_label("PENDING_COMPILE", None),
+            "queue_position": None,
+            "queued_ahead": 0,
+            "episode_id": episode_id,
+            "date": utc_date,
+            "gcs_prefix": gcs_output_prefix,
+            "metadata_path": metadata_path,
+            "creator_handle": creator_handle,
+            "creator_user_id": creator_user_id,
+            "quota_remaining": quota_remaining,
+            "progress": progress,
+            "outputs": None,
+            "error": None,
+            "job": clean_job,
+        }
+
+    def _reconstruct_quota_reservation_from_db(self, batch_job_id: str) -> Tuple[Optional[str], Optional[QuotaReservation]]:
+        """
+        Reads private 0o600 `social_auth.db` (`user_jobs` + `rate_limits`) to inspect the job's
+        status and reconstruct exact `QuotaReservation` coordinates after a process crash/restart
+        (zero visitor IP data ever written to public GCS).
+        """
+        with self.auth_store._read_conn() as conn:
+            row = conn.execute(
+                "SELECT batch_job_id, user_id, ip_key, status FROM user_jobs WHERE batch_job_id = ?",
+                (batch_job_id,),
+            ).fetchone()
+            if row is None:
+                return None, None
+            cur_status = str(row["status"] or "").strip().upper()
+            uid = row["user_id"]
+            ip_k = str(row["ip_key"] or "").strip()
+            if uid:
+                bucket_key = f"user_render:{uid}"
+                scope = "user"
+                limit = int(self.auth_store.quota_config.user_render_limit)
+                win_sec = int(self.auth_store.quota_config.user_render_window_sec)
+            elif ip_k:
+                bucket_key = f"anon_render:{ip_k}"
+                scope = "anonymous"
+                limit = int(self.auth_store.quota_config.anon_render_limit)
+                win_sec = int(self.auth_store.quota_config.anon_render_window_sec)
+            else:
+                return cur_status, None
+
+            rl_row = conn.execute(
+                "SELECT bucket_key, count, window_start_epoch, window_sec FROM rate_limits WHERE bucket_key = ?",
+                (bucket_key,),
+            ).fetchone()
+            if rl_row is None or int(rl_row["count"] or 0) <= 0:
+                return cur_status, None
+            cnt = int(rl_row["count"])
+            res = QuotaReservation(
+                scope=scope,
+                bucket_key=bucket_key,
+                window_start_epoch=int(rl_row["window_start_epoch"]),
+                count=cnt,
+                limit=limit,
+                remaining=max(0, limit - cnt),
+                window_sec=int(rl_row["window_sec"] or win_sec),
+                provisional_job_id=None,
+            )
+            return cur_status, res
+
+    def _refund_quota_for_failed_job_once(self, batch_job_id: str) -> bool:
+        """
+        At-most-once atomic SQLite `BEGIN IMMEDIATE` quota refund for failed background compiles
+        (supports both in-memory reservations and crash-recovered jobs from private `social_auth.db`).
+        """
+        jid = str(batch_job_id or "").strip()
+        if not jid:
+            return False
+        with self._compile_state_lock:
+            if jid in self._refunded_job_ids:
+                return False
+            in_mem_res = self._pending_quota_reservations.pop(jid, None)
+            now_iso = _utc_now_iso()
+            refunded = False
+            try:
+                with self.auth_store._write_tx() as conn:
+                    row = conn.execute(
+                        "SELECT batch_job_id, user_id, ip_key, status FROM user_jobs WHERE batch_job_id = ?",
+                        (jid,),
+                    ).fetchone()
+                    if row is not None and str(row["status"] or "").strip().upper() in ("FAILED", "CANCELLED"):
+                        self._refunded_job_ids.add(jid)
+                        return False
+
+                    if row is not None:
+                        conn.execute(
+                            "UPDATE user_jobs SET status = 'FAILED', updated_at = ? WHERE batch_job_id = ?",
+                            (now_iso, jid),
+                        )
+
+                    bucket_key = ""
+                    window_start_epoch: Optional[int] = None
+                    if in_mem_res is not None:
+                        bucket_key = str(in_mem_res.bucket_key or "")
+                        window_start_epoch = int(in_mem_res.window_start_epoch)
+                    elif row is not None:
+                        uid = row["user_id"]
+                        ip_k = str(row["ip_key"] or "").strip()
+                        if uid:
+                            bucket_key = f"user_render:{uid}"
+                        elif ip_k:
+                            bucket_key = f"anon_render:{ip_k}"
+                        if bucket_key:
+                            rl_row = conn.execute(
+                                "SELECT window_start_epoch, count FROM rate_limits WHERE bucket_key = ?",
+                                (bucket_key,),
+                            ).fetchone()
+                            if rl_row is not None and int(rl_row["count"] or 0) > 0:
+                                window_start_epoch = int(rl_row["window_start_epoch"])
+
+                    if bucket_key and window_start_epoch is not None:
+                        cur = conn.execute(
+                            """
+                            UPDATE rate_limits
+                            SET count = count - 1, updated_at = ?
+                            WHERE bucket_key = ? AND window_start_epoch = ? AND count > 0
+                            """,
+                            (now_iso, bucket_key, window_start_epoch),
+                        )
+                        refunded = int(cur.rowcount or 0) > 0
+            except Exception as exc:
+                logger.warning("Failed atomic SQLite quota refund for %s: %s", jid, exc)
+                return False
+
+            self._refunded_job_ids.add(jid)
+            return refunded
+
+    def _dispatch_background_compile(
+        self,
+        *,
+        batch_job_id: str,
+        queue_kind: str,
+        job_path: str,
+    ) -> Optional[Future]:
+        jid = str(batch_job_id or "").strip()
+        if not jid:
+            return None
+        with self._compile_state_lock:
+            if self._closed or self._shutdown_event.is_set():
+                return None
+            existing = self._active_compile_futures.get(jid)
+            if existing is not None and not existing.done():
+                return None
+            token = CancellationToken()
+            self._active_cancel_tokens[jid] = token
+            try:
+                fut = self._compile_executor.submit(
+                    self._compile_pending_job_worker,
+                    jid,
+                    str(queue_kind),
+                    str(job_path),
+                    token,
+                )
+            except RuntimeError:
+                self._active_cancel_tokens.pop(jid, None)
+                return None
+            self._active_compile_futures[jid] = fut
+
+        def _cleanup_future(done_fut: Future, target_jid: str = jid) -> None:
+            with self._compile_state_lock:
+                if self._active_compile_futures.get(target_jid) is done_fut:
+                    self._active_compile_futures.pop(target_jid, None)
+                self._active_cancel_tokens.pop(target_jid, None)
+
+        fut.add_done_callback(_cleanup_future)
+        return fut
+
+    def _compile_pending_job_worker(
+        self,
+        batch_job_id: str,
+        queue_kind: str,
+        job_path: str,
+        cancel_token: CancellationToken,
+    ) -> Dict[str, Any]:
+        """
+        Single-owner background compile worker executed inside `WebApiService._compile_executor`:
+          - Acquires per-job non-blocking POSIX `fcntl.flock` (`0` duplicate compiles across
+            submissions, startup orphan reconciliation, watchdog ticks, and overlapping restarts).
+          - Compiles with ZERO arbitrary wall-clock timeout via `gemini_compiler.py` ->
+            `llm_providers.py` (`CancellationToken` aborts cleanly on server shutdown leaving the
+            job in `PENDING_COMPILE` for next startup recovery).
+          - On success: CAS `PENDING_COMPILE -> QUEUED`, update SQLite & `metadata.json`, and
+            invoke `trigger_ondemand_orchestrator(queue_kind)`.
+          - On fatal provider/server errors: scrub ALL configured secrets, mark GCS `FAILED`,
+            update `metadata.json` (`"failed"`), and atomically refund visitor SQLite quota once.
+        """
+        from platodoom.films import FilmsError, FilmsValidationError
+
+        if self._shutdown_event.is_set():
+            return {"batch_job_id": batch_job_id, "status": "shutdown_deferred"}
+
+        lock_fd = _acquire_nonblocking_compile_lock(self._compile_lock_dir, batch_job_id)
+        if lock_fd is None:
+            return {"batch_job_id": batch_job_id, "status": "skipped_locked"}
+
+        known_secrets = self._known_secrets()
+        ch_store = self._ch_store()
+        gcs_output_prefix = ""
+
+        def _sync_meta_status(status_val: str, extra: Optional[Mapping[str, Any]] = None) -> None:
+            if gcs_output_prefix.startswith("platodoomsocial/"):
+                updates: Dict[str, Any] = {"status": status_val}
+                if extra:
+                    updates.update(dict(extra))
+                try:
+                    write_social_metadata_json(
+                        self.gcs,
+                        gcs_output_prefix=gcs_output_prefix,
+                        updates=updates,
+                    )
+                except Exception:
+                    pass
+
+        try:
+            # Always read live GCS object (bypassing any cache) after acquiring flock
+            doc, _ = self.gcs.get_json(job_path, default=None)
+            if not isinstance(doc, Mapping):
+                return {"batch_job_id": batch_job_id, "status": "missing"}
+            cur_state = str(doc.get("state") or "").upper()
+            if cur_state != "PENDING_COMPILE" or doc.get("cancel_requested"):
+                with self._compile_state_lock:
+                    self._pending_quota_reservations.pop(batch_job_id, None)
+                return {"batch_job_id": batch_job_id, "status": f"skipped_{cur_state.lower()}"}
+
+            if self._shutdown_event.is_set():
+                return {"batch_job_id": batch_job_id, "status": "shutdown_deferred"}
+
+            sub_payload = doc.get("submission_payload")
+            if not isinstance(sub_payload, Mapping) and doc.get("submission_object_path"):
+                loaded_sub, _ = self.gcs.get_json(str(doc["submission_object_path"]), default=None)
+                if isinstance(loaded_sub, Mapping):
+                    sub_payload = loaded_sub
+
+            gcs_output_prefix = str(
+                doc.get("gcs_output_prefix")
+                or (sub_payload.get("gcs_output_prefix") if isinstance(sub_payload, Mapping) else "")
+                or ""
+            ).strip().strip("/")
+
+            if not isinstance(sub_payload, Mapping):
+                fail_or_requeue_batch_job(
+                    self.gcs,
+                    job_path,
+                    lease_token=None,
+                    error_code="MISSING_SUBMISSION_PAYLOAD",
+                    message=f"PENDING_COMPILE job '{batch_job_id}' has no submission_payload or submission_object_path.",
+                    stage="compiling",
+                    retryable=False,
+                )
+                _sync_meta_status("failed")
+                self._refund_quota_for_failed_job_once(batch_job_id)
+                return {"batch_job_id": batch_job_id, "status": "failed", "error_code": "MISSING_SUBMISSION_PAYLOAD"}
+
+            eff_qkind = "swap" if str(doc.get("queue_kind") or queue_kind).lower() == "swap" else "episodes"
+            eff_cid = str(doc.get("channel_id") or sub_payload.get("channel_id") or ("character-swap" if eff_qkind == "swap" else "knightcore"))
+            comp_cfg = self._compiler_config_for_resolution()
+
+            if eff_qkind == "episodes":
+                compiled_manifest = compile_website_custom_scene_submission(
+                    ch_store,
+                    sub_payload,
+                    channel_id=eff_cid,
+                    timeout_sec=None,
+                    cancel_token=cancel_token,
+                    config=comp_cfg,
+                    env=self._env,
+                    transport_fn=self._transport_fn,
+                    subprocess_fn=self._subprocess_fn,
+                    genai_client_fn=self._genai_client_fn,
+                )
+            else:
+                compiled_manifest = compile_website_swap_submission(
+                    ch_store,
+                    sub_payload,
+                    channel_id=eff_cid,
+                    timeout_sec=None,
+                    cancel_token=cancel_token,
+                    config=comp_cfg,
+                    env=self._env,
+                    transport_fn=self._transport_fn,
+                    subprocess_fn=self._subprocess_fn,
+                    genai_client_fn=self._genai_client_fn,
+                )
+
+            transition_compiled_job_to_queued(
+                ch_store,
+                batch_job_id,
+                queue_kind=eff_qkind,
+                compiled_manifest=compiled_manifest,
+                job_object_path_override=job_path,
+            )
+            with self._compile_state_lock:
+                self._pending_quota_reservations.pop(batch_job_id, None)
+            try:
+                self.auth_store.update_user_job_status(batch_job_id, status="QUEUED")
+            except Exception:
+                pass
+            compiled_rp_id = str(
+                (compiled_manifest.get("render_profile") or {}).get("profile_id")
+                or sub_payload.get("render_profile")
+                or ""
+            )
+            _sync_meta_status("queued", extra={"render_profile": compiled_rp_id} if compiled_rp_id else None)
+            self._dispatch_ondemand_orchestrator(eff_qkind)
+            return {"batch_job_id": batch_job_id, "status": "queued"}
+
+        except JobCancelledError:
+            with self._compile_state_lock:
+                self._pending_quota_reservations.pop(batch_job_id, None)
+            try:
+                self.auth_store.update_user_job_status(batch_job_id, status="CANCELLED")
+            except Exception:
+                pass
+            return {"batch_job_id": batch_job_id, "status": "cancelled"}
+
+        except FilmsValidationError as exc:
+            redacted_msg = _redact_secrets(exc.message, known_secrets)
+            try:
+                fail_or_requeue_batch_job(
+                    self.gcs,
+                    job_path,
+                    lease_token=None,
+                    error_code=str(getattr(exc, "code", None) or "INVALID_SUBMISSION"),
+                    message=redacted_msg,
+                    stage="compiling",
+                    retryable=False,
+                )
+            except Exception:
+                pass
+            _sync_meta_status("failed")
+            with self._compile_state_lock:
+                self._pending_quota_reservations.pop(batch_job_id, None)
+            try:
+                self.auth_store.update_user_job_status(batch_job_id, status="FAILED")
+            except Exception:
+                pass
+            return {"batch_job_id": batch_job_id, "status": "failed", "error_code": exc.code}
+
+        except (FatalGeminiAuthOrBillingError, LLMProviderError, FilmsError) as exc:
+            err_code = str(getattr(exc, "code", None) or "COMPILE_FAILED")
+            status_code = int(getattr(exc, "status_code", 502) or 502)
+            # Clean server shutdown cancellation: leave GCS PENDING_COMPILE + 0 quota refund for next startup recovery
+            if self._shutdown_event.is_set() and (err_code == "LLM_CANCELLED" or cancel_token.is_cancelled()):
+                return {"batch_job_id": batch_job_id, "status": "shutdown_deferred"}
+
+            redacted_msg = _redact_secrets(str(exc), known_secrets)
+            is_provider_or_server_fault = (
+                isinstance(exc, (FatalGeminiAuthOrBillingError, LLMProviderError))
+                or err_code in _PROVIDER_OR_SERVER_ERROR_CODES
+                or status_code in (401, 402, 403)
+                or status_code >= 500
+            )
+            try:
+                fail_or_requeue_batch_job(
+                    self.gcs,
+                    job_path,
+                    lease_token=None,
+                    error_code=err_code,
+                    message=redacted_msg,
+                    stage="compiling",
+                    retryable=False,
+                )
+            except Exception:
+                pass
+            _sync_meta_status("failed")
+            if is_provider_or_server_fault:
+                self._refund_quota_for_failed_job_once(batch_job_id)
+            else:
+                with self._compile_state_lock:
+                    self._pending_quota_reservations.pop(batch_job_id, None)
+                try:
+                    self.auth_store.update_user_job_status(batch_job_id, status="FAILED")
+                except Exception:
+                    pass
+            logger.warning("Background compile failed for %s (%s): %s", batch_job_id, err_code, redacted_msg)
+            return {"batch_job_id": batch_job_id, "status": "failed", "error_code": err_code}
+
+        except Exception as exc:
+            if self._shutdown_event.is_set() and cancel_token.is_cancelled():
+                return {"batch_job_id": batch_job_id, "status": "shutdown_deferred"}
+            redacted_msg = _redact_secrets(str(exc), known_secrets)
+            try:
+                fail_or_requeue_batch_job(
+                    self.gcs,
+                    job_path,
+                    lease_token=None,
+                    error_code="COMPILE_UNEXPECTED_ERROR",
+                    message=redacted_msg,
+                    stage="compiling",
+                    retryable=False,
+                )
+            except Exception:
+                pass
+            _sync_meta_status("failed")
+            self._refund_quota_for_failed_job_once(batch_job_id)
+            logger.warning("Unexpected background compile error for %s: %s", batch_job_id, redacted_msg)
+            return {"batch_job_id": batch_job_id, "status": "failed", "error_code": "COMPILE_UNEXPECTED_ERROR"}
+
+        finally:
+            _release_compile_lock(lock_fd)
+
+    def reconcile_pending_compile_jobs(
+        self,
+        *,
+        queue_scope: str = "all",
+        wait: bool = False,
+        timeout_sec: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """
+        Startup & watchdog orphan reconciler: discovers any `PENDING_COMPILE` jobs stranded in
+        GCS after a crash/restart (plus raw `submissions/` bridges) and dispatches each onto
+        `self._compile_executor` guarded by in-process dedup + per-job non-blocking `fcntl.flock`.
+        """
+        if self._shutdown_event.is_set() or self._closed or not self.bucket:
+            return {
+                "ok": True,
+                "bridged_count": 0,
+                "discovered_pending_count": 0,
+                "dispatched_job_ids": [],
+                "skipped_active_count": 0,
+            }
+
+        bridged = _bridge_raw_submissions_to_pending_queue(self.gcs)
+        part = _list_and_partition_summaries(self.gcs, queue_scope=queue_scope)
+        pending: List[Dict[str, Any]] = []
+        for qkind in VALID_QUEUE_KINDS:
+            for summary in part[qkind]:
+                if summary["state"] == "PENDING_COMPILE":
+                    pending.append(summary)
+
+        pending.sort(key=lambda s: (str(s.get("created_at") or ""), str(s.get("batch_job_id") or "")))
+
+        dispatched_ids: List[str] = []
+        skipped_active = 0
+        tracked_futures: List[Future] = []
+
+        for cand in pending:
+            jid = str(cand["batch_job_id"])
+            qkind = str(cand["queue_kind"])
+            obj_path = str(cand["object_path"])
+            fut = self._dispatch_background_compile(
+                batch_job_id=jid,
+                queue_kind=qkind,
+                job_path=obj_path,
+            )
+            if fut is not None:
+                dispatched_ids.append(jid)
+                tracked_futures.append(fut)
+            else:
+                skipped_active += 1
+                with self._compile_state_lock:
+                    existing = self._active_compile_futures.get(jid)
+                if existing is not None:
+                    tracked_futures.append(existing)
+
+        if wait and tracked_futures:
+            futures_wait(tracked_futures, timeout=timeout_sec)
+
+        return {
+            "ok": True,
+            "bridged_count": bridged,
+            "discovered_pending_count": len(pending),
+            "dispatched_job_ids": dispatched_ids,
+            "skipped_active_count": skipped_active,
+        }
+
     def submit_custom_scene(
         self,
         payload: Mapping[str, Any],
@@ -2436,21 +3195,11 @@ class WebApiService:
         user: Optional[Mapping[str, Any]] = None,
         ip_key: Optional[str] = None,
     ) -> Dict[str, Any]:
-        from platodoom.films import FilmsError, FilmsValidationError
-
         self.gcs.require_bucket()
-        ch_store = self._ch_store()
         cid, normalized_sub = self._normalize_scene_submission_payload(payload)
 
-        # Upfront < 1ms personal Gemini API key presence gate (0 SQLite/GCS writes if unconfigured)
-        if self._genai_client_fn is None:
-            resolved_key, _ = resolve_compiler_gemini_api_key(env=self._env)
-            if not resolved_key:
-                raise WebApiError(
-                    "GEMINI_API_KEY_MISSING",
-                    "Personal Gemini API key is not configured on the SSH Server Mac.",
-                    status_code=503,
-                )
+        # Upfront < 1ms compiler credential/provider availability gate (0 SQLite/GCS writes if unconfigured)
+        self._assert_compiler_ready()
 
         # FS-039 §6.1 Anti-Impersonation Attribution Override (client-supplied creator is NEVER trusted on web)
         if isinstance(user, Mapping) and user.get("user_id"):
@@ -2494,8 +3243,7 @@ class WebApiService:
         normalized_sub["gcs_output_prefix"] = gcs_output_prefix
         normalized_sub["metadata_object_path"] = metadata_path
 
-        # Topological Commit Steps B & C (OUTSIDE SQLite lock): stage metadata.json + enqueue PENDING_COMPILE.
-        # Refund reserved quota automatically on ANY infrastructure failure before durable enqueue (FS-039 §5.3 / E2).
+        # Stage metadata.json + durable PENDING_COMPILE job (auto-refund quota on any pre-enqueue error)
         try:
             write_social_metadata_json(
                 self.gcs,
@@ -2514,7 +3262,7 @@ class WebApiService:
                     "render_profile": normalized_sub["render_profile"],
                     "source": "platodoomsocial",
                     "gcs_prefix": gcs_output_prefix,
-                    "status": "compiling",
+                    "status": "pending_compile",
                     "updated_at": utc_iso,
                 },
             )
@@ -2556,122 +3304,64 @@ class WebApiService:
             title=normalized_sub["title"],
         )
 
-        http_status = 200
-        compile_warning: Optional[str] = None
-        trigger_info: Optional[Dict[str, Any]] = None
-        known_secrets = self._known_secrets()
-        try:
-            compiled_ep = compile_website_custom_scene_submission(
-                ch_store,
-                normalized_sub,
-                channel_id=cid,
-                timeout_sec=float(self._runtime_cfg.get("compile_timeout_sec") or HARD_COMPILE_TIMEOUT_SEC),
-                env=self._env,
-                genai_client_fn=self._genai_client_fn,
-            )
-            transition_compiled_job_to_queued(
-                ch_store,
-                batch_job_id,
-                queue_kind="episodes",
-                compiled_manifest=compiled_ep,
-                job_object_path_override=job_path,
-            )
-            self.auth_store.update_user_job_status(batch_job_id, status="QUEUED")
-            compiled_rp_id = str((compiled_ep.get("render_profile") or {}).get("profile_id") or normalized_sub["render_profile"])
-            write_social_metadata_json(
-                self.gcs,
-                gcs_output_prefix=gcs_output_prefix,
-                updates={"status": "queued", "render_profile": compiled_rp_id},
-            )
-            trigger_info = self._dispatch_ondemand_orchestrator("episodes")
-        except FatalGeminiAuthOrBillingError as exc:
-            redacted_msg = _redact_secrets(str(exc), known_secrets)
-            fail_or_requeue_batch_job(
-                self.gcs,
-                job_path,
-                lease_token=None,
-                error_code=str(getattr(exc, "code", None) or "GEMINI_AUTH_OR_BILLING_ERROR"),
-                message=redacted_msg,
-                stage="compiling",
-                retryable=False,
-            )
-            write_social_metadata_json(self.gcs, gcs_output_prefix=gcs_output_prefix, updates={"status": "failed"})
-            # Broken server Gemini key must never burn the visitor's render quota
-            try:
-                self.auth_store.refund_render_quota(reservation)
-            except Exception:
-                pass
-            self.auth_store.update_user_job_status(batch_job_id, status="FAILED")
-            raise WebApiError(
-                str(getattr(exc, "code", None) or "GEMINI_AUTH_OR_BILLING_ERROR"),
-                redacted_msg,
-                status_code=int(getattr(exc, "status_code", 401) or 401),
-            ) from exc
-        except FilmsValidationError as exc:
-            redacted_msg = _redact_secrets(exc.message, known_secrets)
-            fail_or_requeue_batch_job(
-                self.gcs,
-                job_path,
-                lease_token=None,
-                error_code=exc.code,
-                message=redacted_msg,
-                stage="compiling",
-                retryable=False,
-            )
-            write_social_metadata_json(self.gcs, gcs_output_prefix=gcs_output_prefix, updates={"status": "failed"})
-            self.auth_store.update_user_job_status(batch_job_id, status="FAILED")
-            raise WebApiValidationError(exc.code, redacted_msg, status_code=exc.status_code, details=exc.details) from exc
-        except FilmsError as exc:
-            redacted_msg = _redact_secrets(exc.message, known_secrets)
-            if int(getattr(exc, "status_code", 500) or 500) < 500:
-                fail_or_requeue_batch_job(
-                    self.gcs,
-                    job_path,
-                    lease_token=None,
-                    error_code=exc.code,
-                    message=redacted_msg,
-                    stage="compiling",
-                    retryable=False,
-                )
-                write_social_metadata_json(self.gcs, gcs_output_prefix=gcs_output_prefix, updates={"status": "failed"})
-                self.auth_store.update_user_job_status(batch_job_id, status="FAILED")
-                raise WebApiValidationError(exc.code, redacted_msg, status_code=exc.status_code, details=exc.details) from exc
-            http_status = 202
-            compile_warning = redacted_msg
-            write_social_metadata_json(self.gcs, gcs_output_prefix=gcs_output_prefix, updates={"status": "pending_compile"})
-            logger.warning("Deferred inline Gemini compile for %s to PENDING_COMPILE sweep: %s", batch_job_id, compile_warning)
-        except JobCancelledError as exc:
-            self.auth_store.update_user_job_status(batch_job_id, status="CANCELLED")
-            raise WebApiError("JOB_CANCELLED", str(exc), status_code=409) from exc
-        except Exception as exc:
-            # Leave safely in PENDING_COMPILE so on-demand / 5-minute safety check retries compilation
-            http_status = 202
-            compile_warning = _redact_secrets(str(exc), known_secrets)
-            write_social_metadata_json(self.gcs, gcs_output_prefix=gcs_output_prefix, updates={"status": "pending_compile"})
-            logger.warning("Deferred inline Gemini scene compile for %s to PENDING_COMPILE sweep: %s", batch_job_id, compile_warning)
+        post_res = QuotaReservation(
+            scope=reservation.scope,
+            bucket_key=reservation.bucket_key,
+            window_start_epoch=reservation.window_start_epoch,
+            count=reservation.count,
+            limit=reservation.limit,
+            remaining=reservation.remaining,
+            window_sec=reservation.window_sec,
+            provisional_job_id=None,
+        )
+        with self._compile_state_lock:
+            self._pending_quota_reservations[batch_job_id] = post_res
 
-        status_view = self.get_job_status(batch_job_id, queue_kind="episodes")
-        status_view["http_status"] = http_status
-        status_view["episode_id"] = episode_id
-        status_view["date"] = utc_date
-        status_view["gcs_prefix"] = gcs_output_prefix
-        status_view["metadata_path"] = metadata_path
-        status_view["creator_handle"] = eff_handle
-        status_view["creator_user_id"] = eff_uid
-        status_view["quota_remaining"] = reservation.remaining
-        if trigger_info is not None:
-            status_view["orchestrator_trigger"] = trigger_info
-        if compile_warning:
-            status_view["compile_deferred"] = True
-            status_view["compile_warning"] = compile_warning
-        return status_view
+        # Build deterministic HTTP 202 snapshot BEFORE background worker dispatch (0 extra GCS calls, 0 race)
+        response_payload = self._build_pending_compile_response(
+            job_doc=enq["job"],
+            queue_kind="episodes",
+            episode_id=episode_id,
+            utc_date=utc_date,
+            gcs_output_prefix=gcs_output_prefix,
+            metadata_path=metadata_path,
+            creator_handle=eff_handle,
+            creator_user_id=eff_uid,
+            quota_remaining=reservation.remaining,
+        )
+        self._dispatch_background_compile(
+            batch_job_id=batch_job_id,
+            queue_kind="episodes",
+            job_path=job_path,
+        )
+        return response_payload
 
     def _normalize_swap_submission_payload(self, payload: Mapping[str, Any]) -> Dict[str, Any]:
+        from platodoom.channels import assert_pure_native_video_audio
         from platodoom.character_swap import resolve_character_swap_profile
         from platodoom.films import FilmsValidationError
 
         if not isinstance(payload, Mapping):
             raise WebApiValidationError("INVALID_JSON_PAYLOAD", "Request body must be a JSON object.", status_code=400)
+
+        # Pure native audio gate: fail fast 400 RETIRED_VOICE_MODE on retired voice fields or <Audio N>
+        raw_swap_texts = tuple(
+            str(payload.get(k) or "")
+            for k in ("instruction", "raw_instruction", "target_description", "sam_target")
+            if payload.get(k)
+        )
+        try:
+            assert_pure_native_video_audio(
+                voice_mode=payload.get("voice_mode"),
+                voice_swap=payload.get("voice_swap"),
+                voice_references=payload.get("voice_references"),
+                voice_refs=payload.get("voice_refs"),
+                voices=payload.get("voices"),
+                dialogue_track=payload.get("dialogue_track"),
+                prompt_texts=raw_swap_texts,
+            )
+        except FilmsValidationError as exc:
+            raise WebApiValidationError(exc.code, exc.message, status_code=exc.status_code, details=exc.details) from exc
 
         # Hard single-character invariant: reject multi-character arrays
         for multi_key in ("characters", "character_images", "extra_pictures", "visual_refs", "visual_references", "references"):
@@ -2780,20 +3470,11 @@ class WebApiService:
         user: Optional[Mapping[str, Any]] = None,
         ip_key: Optional[str] = None,
     ) -> Dict[str, Any]:
-        from platodoom.films import FilmsError, FilmsValidationError
-
         self.gcs.require_bucket()
-        ch_store = self._ch_store()
         normalized_sub = self._normalize_swap_submission_payload(payload)
 
-        if self._genai_client_fn is None:
-            resolved_key, _ = resolve_compiler_gemini_api_key(env=self._env)
-            if not resolved_key:
-                raise WebApiError(
-                    "GEMINI_API_KEY_MISSING",
-                    "Personal Gemini API key is not configured on the SSH Server Mac.",
-                    status_code=503,
-                )
+        # Upfront < 1ms compiler credential/provider availability gate (0 SQLite/GCS writes if unconfigured)
+        self._assert_compiler_ready()
 
         # FS-039 §6.1 Anti-Impersonation Attribution Override
         if isinstance(user, Mapping) and user.get("user_id"):
@@ -2854,7 +3535,7 @@ class WebApiService:
                     "render_profile": normalized_sub["render_profile"],
                     "source": "platodoomsocial",
                     "gcs_prefix": gcs_output_prefix,
-                    "status": "compiling",
+                    "status": "pending_compile",
                     "updated_at": utc_iso,
                 },
             )
@@ -2896,113 +3577,36 @@ class WebApiService:
             title=normalized_sub["title"],
         )
 
-        http_status = 200
-        compile_warning: Optional[str] = None
-        trigger_info: Optional[Dict[str, Any]] = None
-        known_secrets = self._known_secrets()
-        try:
-            compiled_swap = compile_website_swap_submission(
-                ch_store,
-                normalized_sub,
-                channel_id="character-swap",
-                timeout_sec=float(self._runtime_cfg.get("compile_timeout_sec") or HARD_COMPILE_TIMEOUT_SEC),
-                env=self._env,
-                genai_client_fn=self._genai_client_fn,
-            )
-            transition_compiled_job_to_queued(
-                ch_store,
-                batch_job_id,
-                queue_kind="swap",
-                compiled_manifest=compiled_swap,
-                job_object_path_override=job_path,
-            )
-            self.auth_store.update_user_job_status(batch_job_id, status="QUEUED")
-            compiled_rp_id = str((compiled_swap.get("render_profile") or {}).get("profile_id") or normalized_sub["render_profile"])
-            write_social_metadata_json(
-                self.gcs,
-                gcs_output_prefix=gcs_output_prefix,
-                updates={"status": "queued", "render_profile": compiled_rp_id},
-            )
-            trigger_info = self._dispatch_ondemand_orchestrator("swap")
-        except FatalGeminiAuthOrBillingError as exc:
-            redacted_msg = _redact_secrets(str(exc), known_secrets)
-            fail_or_requeue_batch_job(
-                self.gcs,
-                job_path,
-                lease_token=None,
-                error_code=str(getattr(exc, "code", None) or "GEMINI_AUTH_OR_BILLING_ERROR"),
-                message=redacted_msg,
-                stage="compiling",
-                retryable=False,
-            )
-            write_social_metadata_json(self.gcs, gcs_output_prefix=gcs_output_prefix, updates={"status": "failed"})
-            try:
-                self.auth_store.refund_render_quota(reservation)
-            except Exception:
-                pass
-            self.auth_store.update_user_job_status(batch_job_id, status="FAILED")
-            raise WebApiError(
-                str(getattr(exc, "code", None) or "GEMINI_AUTH_OR_BILLING_ERROR"),
-                redacted_msg,
-                status_code=int(getattr(exc, "status_code", 401) or 401),
-            ) from exc
-        except FilmsValidationError as exc:
-            redacted_msg = _redact_secrets(exc.message, known_secrets)
-            fail_or_requeue_batch_job(
-                self.gcs,
-                job_path,
-                lease_token=None,
-                error_code=exc.code,
-                message=redacted_msg,
-                stage="compiling",
-                retryable=False,
-            )
-            write_social_metadata_json(self.gcs, gcs_output_prefix=gcs_output_prefix, updates={"status": "failed"})
-            self.auth_store.update_user_job_status(batch_job_id, status="FAILED")
-            raise WebApiValidationError(exc.code, redacted_msg, status_code=exc.status_code, details=exc.details) from exc
-        except FilmsError as exc:
-            redacted_msg = _redact_secrets(exc.message, known_secrets)
-            if int(getattr(exc, "status_code", 500) or 500) < 500:
-                fail_or_requeue_batch_job(
-                    self.gcs,
-                    job_path,
-                    lease_token=None,
-                    error_code=exc.code,
-                    message=redacted_msg,
-                    stage="compiling",
-                    retryable=False,
-                )
-                write_social_metadata_json(self.gcs, gcs_output_prefix=gcs_output_prefix, updates={"status": "failed"})
-                self.auth_store.update_user_job_status(batch_job_id, status="FAILED")
-                raise WebApiValidationError(exc.code, redacted_msg, status_code=exc.status_code, details=exc.details) from exc
-            http_status = 202
-            compile_warning = redacted_msg
-            write_social_metadata_json(self.gcs, gcs_output_prefix=gcs_output_prefix, updates={"status": "pending_compile"})
-            logger.warning("Deferred inline Gemini compile for %s to PENDING_COMPILE sweep: %s", batch_job_id, compile_warning)
-        except JobCancelledError as exc:
-            self.auth_store.update_user_job_status(batch_job_id, status="CANCELLED")
-            raise WebApiError("JOB_CANCELLED", str(exc), status_code=409) from exc
-        except Exception as exc:
-            http_status = 202
-            compile_warning = _redact_secrets(str(exc), known_secrets)
-            write_social_metadata_json(self.gcs, gcs_output_prefix=gcs_output_prefix, updates={"status": "pending_compile"})
-            logger.warning("Deferred inline Gemini swap compile for %s to PENDING_COMPILE sweep: %s", batch_job_id, compile_warning)
+        post_res = QuotaReservation(
+            scope=reservation.scope,
+            bucket_key=reservation.bucket_key,
+            window_start_epoch=reservation.window_start_epoch,
+            count=reservation.count,
+            limit=reservation.limit,
+            remaining=reservation.remaining,
+            window_sec=reservation.window_sec,
+            provisional_job_id=None,
+        )
+        with self._compile_state_lock:
+            self._pending_quota_reservations[batch_job_id] = post_res
 
-        status_view = self.get_job_status(batch_job_id, queue_kind="swap")
-        status_view["http_status"] = http_status
-        status_view["episode_id"] = episode_id
-        status_view["date"] = utc_date
-        status_view["gcs_prefix"] = gcs_output_prefix
-        status_view["metadata_path"] = metadata_path
-        status_view["creator_handle"] = eff_handle
-        status_view["creator_user_id"] = eff_uid
-        status_view["quota_remaining"] = reservation.remaining
-        if trigger_info is not None:
-            status_view["orchestrator_trigger"] = trigger_info
-        if compile_warning:
-            status_view["compile_deferred"] = True
-            status_view["compile_warning"] = compile_warning
-        return status_view
+        response_payload = self._build_pending_compile_response(
+            job_doc=enq["job"],
+            queue_kind="swap",
+            episode_id=episode_id,
+            utc_date=utc_date,
+            gcs_output_prefix=gcs_output_prefix,
+            metadata_path=metadata_path,
+            creator_handle=eff_handle,
+            creator_user_id=eff_uid,
+            quota_remaining=reservation.remaining,
+        )
+        self._dispatch_background_compile(
+            batch_job_id=batch_job_id,
+            queue_kind="swap",
+            job_path=job_path,
+        )
+        return response_payload
 
     def _find_archived_job(self, jid: str, queue_kind: Optional[str] = None) -> Optional[Tuple[str, Dict[str, Any]]]:
         candidates = (
@@ -3184,6 +3788,7 @@ class WebApiHTTPServer(ThreadingHTTPServer):
         *,
         allowed_origins: Sequence[str] = DEFAULT_ALLOWED_CORS_ORIGINS,
         quiet: bool = False,
+        auto_reconcile: bool = True,
     ) -> None:
         bind_host = str(server_address[0] if server_address else "").strip()
         if not is_loopback_host(bind_host):
@@ -3196,14 +3801,13 @@ class WebApiHTTPServer(ThreadingHTTPServer):
         self.allowed_origins: Tuple[str, ...] = tuple(allowed_origins)
         self.quiet: bool = bool(quiet)
         super().__init__(server_address, WebApiHTTPHandler)
+        disable_rec = str(self.service._env.get("PLATODOOM_DISABLE_COMPILE_RECONCILIATION") or "").strip().lower()
+        if auto_reconcile and disable_rec not in ("1", "true", "yes", "on") and self.service.bucket:
+            self.service.start_background_compile_workers()
 
     def server_close(self) -> None:
         try:
-            self.service.ortho_store.close()
-        except Exception:
-            pass
-        try:
-            self.service.auth_store.close()
+            self.service.close()
         except Exception:
             pass
         super().server_close()
