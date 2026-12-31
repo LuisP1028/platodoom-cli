@@ -1,0 +1,9 @@
+bin/platodoom.mjs
+platodoom/bundle.py
+platodoom/cli.py
+platodoom/director_room.py
+platodoom/director_tools.py
+platodoom/world_deltas.py
+tests/test_fs050_part1_llm_providers_prompts_and_packaging.py
+tests/test_fs050_part2_native_audio_compilers_and_image_gates.py
+tests/test_fs050_part3_director_room_world_deltas_and_cli_fastpath.py

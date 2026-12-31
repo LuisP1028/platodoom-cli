@@ -27,25 +27,30 @@ def fast_non_hanging_exit(exit_code: int = 0) -> None:
     """
     Flushes stdout/stderr, cleans up ephemeral `.tok`/overlay artifacts and tracked child processes,
     and terminates immediately via os._exit(exit_code) to prevent Py_FinalizeEx hangs (<= 1.0s budget).
+    Guards optional teardown imports via `sys.modules` so fast-path CLI invocations never eagerly
+    import heavy modules (`platodoom.films`, `platodoom.repl`, `scripts.omp_qwen_adapter`) on exit.
     """
-    try:
-        from scripts.omp_qwen_adapter import cleanup_ephemeral_runtime_artifacts
+    if "scripts.omp_qwen_adapter" in sys.modules:
+        try:
+            from scripts.omp_qwen_adapter import cleanup_ephemeral_runtime_artifacts
 
-        cleanup_ephemeral_runtime_artifacts()
-    except Exception:
-        pass
-    try:
-        from platodoom.films import stop_films_server
+            cleanup_ephemeral_runtime_artifacts()
+        except Exception:
+            pass
+    if "platodoom.films" in sys.modules:
+        try:
+            from platodoom.films import stop_films_server
 
-        stop_films_server()
-    except Exception:
-        pass
-    try:
-        from platodoom.repl import emit_terminal_goodbye
+            stop_films_server()
+        except Exception:
+            pass
+    if "platodoom.repl" in sys.modules:
+        try:
+            from platodoom.repl import emit_terminal_goodbye
 
-        emit_terminal_goodbye(force=False)
-    except Exception:
-        pass
+            emit_terminal_goodbye(force=False)
+        except Exception:
+            pass
     try:
         sys.stdout.flush()
     except Exception:
@@ -732,6 +737,15 @@ _PIPELINE_WATCHDOG_FLAGS = (
 
 def main(argv: Optional[List[str]] = None) -> int:
     raw_argv = list(argv if argv is not None else sys.argv[1:])
+    if (
+        len(raw_argv) >= 2
+        and raw_argv[0].lower() == "films"
+        and raw_argv[1].lower() in ("context", "message")
+    ):
+        from platodoom.director_tools import run_director_tool_cli
+
+        return run_director_tool_cli(raw_argv[1:])
+
     if raw_argv and raw_argv[0].lower() == "skills":
         from platodoom.skills import run_skills_cli
 
