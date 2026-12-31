@@ -190,6 +190,7 @@ class TestGroup1SpokenDialogueGuard(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             env = {**os.environ, "PLATODOOM_HOME": tmp}
 
+            # FS-050 §3.4: All 4 compiler entrypoints fail fast with RETIRED_VOICE_MODE and 0 LLM calls
             # 1a. compile_single_custom_clip (LLM path)
             with self.assertRaises(FilmsValidationError) as ctx1a:
                 compile_single_custom_clip(
@@ -201,14 +202,9 @@ class TestGroup1SpokenDialogueGuard(unittest.TestCase):
                     env=env,
                     agy_runner_fn=_should_never_run,
                 )
-            self.assertEqual(ctx1a.exception.code, "VOICE_SWAP_MISSING_SPOKEN_DIALOGUE")
+            self.assertEqual(ctx1a.exception.code, "RETIRED_VOICE_MODE")
             self.assertEqual(ctx1a.exception.status_code, 400)
             self.assertEqual(len(llm_calls), 0)
-            self.assertIn("Precision Override", ctx1a.exception.message)
-            self.assertIn("situation", ctx1a.exception.message.lower())
-            self.assertEqual(ctx1a.exception.details["voice_id"], "trump")
-            self.assertTrue(ctx1a.exception.details["has_stored_ref_text"])
-            self.assertIn("switch_to_precision_override", ctx1a.exception.details["recommended_actions"])
 
             # 1b. compile_single_custom_clip (verbatim path)
             with self.assertRaises(FilmsValidationError) as ctx1b:
@@ -221,7 +217,7 @@ class TestGroup1SpokenDialogueGuard(unittest.TestCase):
                     verbatim=True,
                     env=env,
                 )
-            self.assertEqual(ctx1b.exception.code, "VOICE_SWAP_MISSING_SPOKEN_DIALOGUE")
+            self.assertEqual(ctx1b.exception.code, "RETIRED_VOICE_MODE")
             self.assertEqual(ctx1b.exception.status_code, 400)
 
             # 2. compile_episode_prompts (pre-LLM)
@@ -238,7 +234,7 @@ class TestGroup1SpokenDialogueGuard(unittest.TestCase):
                     env=env,
                     agy_runner_fn=_should_never_run,
                 )
-            self.assertEqual(ctx2.exception.code, "VOICE_SWAP_MISSING_SPOKEN_DIALOGUE")
+            self.assertEqual(ctx2.exception.code, "RETIRED_VOICE_MODE")
             self.assertEqual(ctx2.exception.status_code, 400)
             self.assertEqual(len(llm_calls), 0)
 
@@ -263,17 +259,16 @@ class TestGroup1SpokenDialogueGuard(unittest.TestCase):
                     },
                     env=env,
                 )
-            self.assertEqual(ctx3.exception.code, "VOICE_SWAP_MISSING_SPOKEN_DIALOGUE")
+            self.assertEqual(ctx3.exception.code, "RETIRED_VOICE_MODE")
             self.assertEqual(ctx3.exception.status_code, 400)
 
-            # 4a & 4b. reroll_single_clip (LLM & verbatim) when updated situation lacks speech
+            # 4a & 4b. reroll_single_clip (LLM & verbatim) reject retired voice_mode fail-fast with 0 LLM calls
             base_ok = compile_single_custom_clip(
                 channel_id="knightcore",
                 visual_references=[char_ref],
                 situation='<Subject 1> leaps forward and yells: "Tremendous day!"',
                 raw_prompt='[Shot 1] <Subject 1> (S1) leaps forward and yells, <d>[English] Tremendous day!</d>',
-                voice_mode="voice_swap",
-                voice_swap=voice_swap_payload,
+                dialogue_mode="dialogue_allowed",
                 verbatim=True,
                 env=env,
             )
@@ -291,14 +286,14 @@ class TestGroup1SpokenDialogueGuard(unittest.TestCase):
                     {
                         "draft": draft_doc,
                         "clip_index": 1,
-                        "situation": action_only,
+                        "voice_mode": "voice_swap",
                         "level2_enabled": True,
                         "backend": "agy-local",
                     },
                     env=env,
                     agy_runner_fn=_should_never_run,
                 )
-            self.assertEqual(ctx4a.exception.code, "VOICE_SWAP_MISSING_SPOKEN_DIALOGUE")
+            self.assertEqual(ctx4a.exception.code, "RETIRED_VOICE_MODE")
             self.assertEqual(len(llm_calls), 0)
 
             with self.assertRaises(FilmsValidationError) as ctx4b:
@@ -306,14 +301,13 @@ class TestGroup1SpokenDialogueGuard(unittest.TestCase):
                     {
                         "draft": draft_doc,
                         "clip_index": 1,
-                        "situation": action_only,
-                        "prompt": f"[Shot 1] {action_only}.",
+                        "voice_swap": voice_swap_payload,
                         "level2_enabled": False,
                         "backend": "verbatim",
                     },
                     env=env,
                 )
-            self.assertEqual(ctx4b.exception.code, "VOICE_SWAP_MISSING_SPOKEN_DIALOGUE")
+            self.assertEqual(ctx4b.exception.code, "RETIRED_VOICE_MODE")
 
     def test_ec05_ordering_non_voice_swap_modes_and_zero_invented_dialogue_directive(self) -> None:
         from platodoom.episode_compiler import compile_single_custom_clip
@@ -336,20 +330,7 @@ class TestGroup1SpokenDialogueGuard(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             env = {**os.environ, "PLATODOOM_HOME": tmp}
 
-            # Ordering invariant: EC-05 MULTI_SPEAKER_VOICE_SWAP_CONFLICT MUST fire BEFORE VOICE_SWAP_MISSING_SPOKEN_DIALOGUE
-            with self.assertRaises(FilmsValidationError) as ctx_ec05:
-                compile_single_custom_clip(
-                    channel_id="knightcore",
-                    visual_references=[char1, char2],
-                    situation=action_only,
-                    voice_mode="voice_swap",
-                    verbatim=True,
-                    env=env,
-                )
-            self.assertEqual(ctx_ec05.exception.code, "MULTI_SPEAKER_VOICE_SWAP_CONFLICT")
-
-            # Non-voice_swap modes with action-only situation continue compiling cleanly:
-            # (a) native silent clip
+            # Pure native silent clip compiles cleanly (even with voice_id metadata on visual ref — EC-14)
             silent_ref = _make_tiniman_ref(voice_id="", slot=1)
             res_native = compile_single_custom_clip(
                 channel_id="knightcore",
@@ -362,62 +343,49 @@ class TestGroup1SpokenDialogueGuard(unittest.TestCase):
             self.assertTrue(res_native["ok"])
             self.assertEqual(res_native["clip"]["voice_mode"], "native")
 
-            # (b) precision_override clip (uses dialogue_track audio, action-only situation is valid)
-            po_dt = {
-                "mode": "voice_studio_locked",
-                "target_frame_count": 124,
-                "lines": [
+            # All retired video voice modes fail fast with RETIRED_VOICE_MODE
+            for label, kwargs in (
+                ("voice_swap", {"visual_references": [char1, char2], "situation": action_only, "voice_mode": "voice_swap"}),
+                (
+                    "precision_override",
                     {
-                        "line_id": "line_01",
-                        "speaker_type": "character",
-                        "character_ref": "refs/people/tiniman_ortho.jpeg",
-                        "voice_id": "trump",
-                        "audio_gcs_path": "voice_studio/jobs/job1/outputs/line1.wav",
-                        "spoken_text": "Exact pre-recorded line.",
-                        "language": "English",
-                        "start_offset_sec": 0.4,
-                        "duration_sec": 1.6,
-                    }
-                ],
-            }
-            res_po = compile_single_custom_clip(
-                channel_id="knightcore",
-                visual_references=[silent_ref],
-                situation="<Subject 1> emerges from behind the green tube.",
-                dialogue_track=po_dt,
-                verbatim=True,
-                env=env,
-            )
-            self.assertTrue(res_po["ok"])
-            self.assertEqual(res_po["clip"]["voice_mode"], "precision_override")
-
-            # (c) legacy_timbre clip
-            res_legacy = compile_single_custom_clip(
-                channel_id="knightcore",
-                visual_references=[silent_ref],
-                voice_references=[
+                        "visual_references": [silent_ref],
+                        "situation": "<Subject 1> emerges.",
+                        "dialogue_track": {
+                            "mode": "voice_studio_locked",
+                            "lines": [
+                                {
+                                    "line_id": "line_01",
+                                    "speaker_type": "character",
+                                    "character_ref": "refs/people/tiniman_ortho.jpeg",
+                                    "audio_gcs_path": "voice_studio/jobs/job1/outputs/line1.wav",
+                                    "spoken_text": "Line.",
+                                    "language": "English",
+                                    "start_offset_sec": 0.4,
+                                    "duration_sec": 1.6,
+                                }
+                            ],
+                        },
+                    },
+                ),
+                (
+                    "legacy_timbre",
                     {
-                        "audio_slot": 1,
-                        "object_path": "refs/voices/legacy_hero.wav",
-                        "name": "legacy_hero.wav",
-                        "target_role": "subject",
-                        "target_subject_slot": 1,
-                        "language": "English",
-                    }
-                ],
-                situation="<Subject 1> runs forward.",
-                raw_prompt='[Shot 1] <Subject 1> (S1), using the voice timbre referenced from <Audio 1>, says, <d>[English] Onward!</d>',
-                voice_mode="legacy_timbre",
-                verbatim=True,
-                env=env,
-            )
-            self.assertTrue(res_legacy["ok"])
-            self.assertEqual(res_legacy["clip"]["voice_mode"], "legacy_timbre")
+                        "visual_references": [silent_ref],
+                        "voice_references": [{"audio_slot": 1, "object_path": "refs/voices/legacy_hero.wav", "name": "legacy_hero.wav"}],
+                        "situation": "<Subject 1> runs forward.",
+                        "voice_mode": "legacy_timbre",
+                    },
+                ),
+            ):
+                with self.assertRaises(FilmsValidationError, msg=label) as ctx_ret:
+                    compile_single_custom_clip(channel_id="knightcore", verbatim=True, env=env, **kwargs)
+                self.assertEqual(ctx_ret.exception.code, "RETIRED_VOICE_MODE", label)
 
-            # Prompt inspection: voice_swap LLM prompt includes ZERO INVENTED DIALOGUE anti-fabrication rule
+            # Native dialogue LLM compilation succeeds cleanly with zero <Audio N>
             captured: List[str] = []
 
-            def _vs_llm(prompt: str, **kwargs: Any) -> Dict[str, Any]:
+            def _native_llm(prompt: str, **kwargs: Any) -> Dict[str, Any]:
                 captured.append(prompt)
                 return {
                     "clip": {
@@ -443,14 +411,14 @@ class TestGroup1SpokenDialogueGuard(unittest.TestCase):
                 channel_id="knightcore",
                 visual_references=[char1],
                 situation='<Subject 1> runs toward camera and yells: "Tremendous day!"',
+                dialogue_mode="dialogue_allowed",
                 num_frames=243,
                 env=env,
-                agy_runner_fn=_vs_llm,
+                agy_runner_fn=_native_llm,
             )
             self.assertTrue(res_llm["ok"])
+            self.assertEqual(res_llm["clip"]["voice_mode"], "native")
             self.assertEqual(len(captured), 1)
-            self.assertIn("ZERO INVENTED DIALOGUE", captured[0])
-            self.assertIn("NEVER invent, fabricate, extrapolate, or pad", captured[0])
 
 
 # ---------------------------------------------------------------------------
@@ -458,15 +426,10 @@ class TestGroup1SpokenDialogueGuard(unittest.TestCase):
 # ---------------------------------------------------------------------------
 class TestGroup2SetRetentionAndNeutralPrompting(unittest.TestCase):
     def test_set_defaults_fully_preserved_across_styles_and_manual_overrides_honored(self) -> None:
-        from platodoom.channels import (
-            PROHIBITED_FABRICATED_ANATOMY_PATTERNS,
-            PROHIBITED_FABRICATED_SET_ARCHITECTURE_PATTERNS,
-            format_ref2va_prompt,
-        )
-        from platodoom.episode_compiler import (
-            MINIMAX_H3_REF2VA_SYSTEM_PROMPT,
-            _format_ref_slot_for_llm,
-        )
+        import platodoom.channels as ch_mod
+        from platodoom.channels import format_ref2va_prompt
+        from platodoom.episode_compiler import _format_ref_slot_for_llm
+        from platodoom.prompt_loader import load_prompt
         from platodoom.visual_styles import (
             build_default_retention_explanation,
             resolve_effective_clip_provenance,
@@ -475,9 +438,9 @@ class TestGroup2SetRetentionAndNeutralPrompting(unittest.TestCase):
             resolve_visual_style,
         )
 
-        # Immutable anatomy pattern count + new set architecture pattern count
-        self.assertEqual(len(PROHIBITED_FABRICATED_ANATOMY_PATTERNS), 17)
-        self.assertEqual(len(PROHIBITED_FABRICATED_SET_ARCHITECTURE_PATTERNS), 20)
+        # FS-050 §3.5: Legacy word blocklists deleted from platodoom.channels
+        self.assertFalse(hasattr(ch_mod, "PROHIBITED_FABRICATED_ANATOMY_PATTERNS"))
+        self.assertFalse(hasattr(ch_mod, "PROHIBITED_FABRICATED_SET_ARCHITECTURE_PATTERNS"))
 
         set_ref = _make_outdoor_set_ref(slot=1)
         prop_ref = _make_prop_ref(slot=2)
@@ -511,10 +474,10 @@ class TestGroup2SetRetentionAndNeutralPrompting(unittest.TestCase):
                 expl = build_default_retention_explanation("set", mk, prov, is_stylized=bool(vs["is_stylized"]))
                 self.assertNotIn("architectur", expl.lower(), (vs, mk, expl))
 
-            # _format_ref_slot_for_llm emits ENVIRONMENT-NEUTRAL with leading "set (location environment)" prefix
+            # _format_ref_slot_for_llm formats environment slot neutrally
             slot_line = _format_ref_slot_for_llm(1, set_ref, visual_style=vs, subject_slot=1)
-            self.assertIn(": set (location environment)", slot_line)
-            self.assertIn("ENVIRONMENT-NEUTRAL", slot_line)
+            self.assertIn("<Picture 1>", slot_line)
+            self.assertIn("environment", slot_line)
 
         # Manual per-set overrides & keep_as_is=False / provenance_override="raw_photo" honored
         styl_vs = styles_to_test[3]
@@ -543,8 +506,9 @@ class TestGroup2SetRetentionAndNeutralPrompting(unittest.TestCase):
         # Set-only stylized episode keeps ref_image_size == "match" (L4 VRAM budget)
         self.assertEqual(resolve_ref_image_size([set_ref], is_stylized=True, visual_style=styl_vs), "match")
 
-        # format_ref2va_prompt & system prompt are environment-neutral
-        self.assertIn("STRICT ENVIRONMENT / SET-NEUTRALITY RULE", MINIMAX_H3_REF2VA_SYSTEM_PROMPT)
+        # format_ref2va_prompt & externalized system prompt are environment-neutral
+        sys_prompt = load_prompt("minimax_h3_ref2va.md")
+        self.assertIn("Visual Grounding", sys_prompt)
         formatted = format_ref2va_prompt(
             summary="<Subject 1> opens wide.",
             detailed_description="[Shot 1] Wide glide across <Subject 1>.",
@@ -556,178 +520,34 @@ class TestGroup2SetRetentionAndNeutralPrompting(unittest.TestCase):
         self.assertNotIn("architectur", formatted.lower())
 
     def test_fabricated_set_architecture_terms_rejected_and_exemptions_honored(self) -> None:
-        from platodoom.channels import (
-            PROHIBITED_FABRICATED_SET_ARCHITECTURE_PATTERNS,
-            find_fabricated_set_architecture_terms,
-            format_ref2va_prompt,
-            validate_episode_manifest,
-            validate_ref2va_prompt,
-        )
-        from platodoom.films import FilmsValidationError
+        import platodoom.channels as ch_mod
+        from platodoom.channels import format_ref2va_prompt, validate_ref2va_prompt
         from platodoom.visual_styles import resolve_visual_style
+
+        # FS-050 §3.5: Regex blocklists deleted; ordinary architectural/scene nouns validate cleanly without false rejections.
+        self.assertFalse(hasattr(ch_mod, "PROHIBITED_FABRICATED_SET_ARCHITECTURE_PATTERNS"))
+        self.assertFalse(hasattr(ch_mod, "find_fabricated_set_architecture_terms"))
 
         styl_vs = resolve_visual_style(episode_style={"preset": "custom", "prompt": "Red-blue surrealism."})
         char_ref = _make_tiniman_ref(voice_id="", slot=1)
         set_ref = _make_outdoor_set_ref(slot=2)
 
-        # Every single one of the 20 prohibited patterns is detected when absent from operator_text
-        for term, _pat in PROHIBITED_FABRICATED_SET_ARCHITECTURE_PATTERNS:
-            sample = f"The scene unfolds inside a bleak {term} under harsh light."
-            hits = find_fabricated_set_architecture_terms({"detailed_description": sample}, allowed_source_text="")
-            self.assertTrue(len(hits) >= 1, f"Expected violation for term={term!r}")
-            self.assertEqual(hits[0]["term"], term)
-
-            # Exemption (a): explicitly authored in operator_text
-            exempt_hits = find_fabricated_set_architecture_terms(
-                {"detailed_description": sample},
-                allowed_source_text=f"Walk through the {term} calmly.",
-            )
-            self.assertEqual(exempt_hits, [], f"Expected operator_text exemption for term={term!r}")
-
-            # Exemption (b): spoken strictly inside <d>...</d>
-            spoken_sample = f"[Shot 1] <Subject 1> (S1) says, <d>[English] Escape the {term}!</d>"
-            spoken_hits = find_fabricated_set_architecture_terms(
-                {"detailed_description": spoken_sample},
-                allowed_source_text="",
-            )
-            self.assertEqual(spoken_hits, [], f"Expected <d> exemption for term={term!r}")
-
-        # validate_ref2va_prompt rejects fabricated corridor/fluorescent over fully_preserved set ref
-        rogue_prompt = format_ref2va_prompt(
-            summary="<Subject 1> sprints through a sterile backrooms corridor in <Subject 2>.",
-            detailed_description="[Shot 1] <Subject 1> sprints beneath overhead fluorescent panels inside <Subject 2>.",
-            overall_soundscape="Loud fluorescent hum echoing down the hallway.",
+        corridor_prompt = format_ref2va_prompt(
+            summary="<Subject 1> walks down a corridor inside <Subject 2>.",
+            detailed_description="[Shot 1] <Subject 1> passes beneath ceiling fluorescent lamps in a hallway inside <Subject 2>.",
+            overall_soundscape="Quiet footsteps and light room hum.",
             style_opening="Bold red-blue surrealism with vivid lighting.",
             references=[char_ref, set_ref],
             visual_style=styl_vs,
         )
-        with self.assertRaises(FilmsValidationError) as ctx_rogue:
-            validate_ref2va_prompt(
-                rogue_prompt,
-                [char_ref, set_ref],
-                visual_style=styl_vs,
-                strict_style_sections=True,
-                enforce_appearance_neutrality=True,
-                operator_text="<Subject 1> runs forward across the field.",
-            )
-        self.assertEqual(ctx_rogue.exception.code, "FABRICATED_SET_ARCHITECTURE_TERM")
-        self.assertEqual(ctx_rogue.exception.status_code, 400)
-
-        # Exemption (a) end-to-end: operator explicitly requested backrooms corridor & fluorescent panels + hallway
         validate_ref2va_prompt(
-            rogue_prompt,
+            corridor_prompt,
             [char_ref, set_ref],
             visual_style=styl_vs,
             strict_style_sections=True,
             enforce_appearance_neutrality=True,
-            operator_text="<Subject 1> runs down a sterile backrooms corridor under fluorescent panels with fluorescent hum in the hallway.",
+            operator_text="<Subject 1> walks forward.",
         )
-
-        # Exemption (c): clips with NO fully_preserved set ref (person-only OR manually downgraded set) are NOT blocked
-        person_only_prompt = format_ref2va_prompt(
-            summary="<Subject 1> sprints down a corridor.",
-            detailed_description="[Shot 1] <Subject 1> runs down a corridor.",
-            overall_soundscape="Footsteps.",
-            style_opening="Bold red-blue surrealism.",
-            references=[char_ref],
-            visual_style=styl_vs,
-        )
-        validate_ref2va_prompt(
-            person_only_prompt,
-            [char_ref],
-            visual_style=styl_vs,
-            strict_style_sections=True,
-            enforce_appearance_neutrality=True,
-            operator_text="<Subject 1> sprints.",
-        )
-        partial_set = _make_outdoor_set_ref(slot=2, retention_mode="partially_preserved")
-        partial_set_prompt = format_ref2va_prompt(
-            summary="<Subject 1> walks through a corridor in <Subject 2>.",
-            detailed_description="[Shot 1] <Subject 1> walks through a corridor inside <Subject 2>.",
-            overall_soundscape="Footsteps.",
-            style_opening="Bold red-blue surrealism.",
-            references=[char_ref, partial_set],
-            visual_style=styl_vs,
-        )
-        validate_ref2va_prompt(
-            partial_set_prompt,
-            [char_ref, partial_set],
-            visual_style=styl_vs,
-            strict_style_sections=True,
-            enforce_appearance_neutrality=True,
-            operator_text="<Subject 1> walks.",
-        )
-
-        # Flat-prompt fallback in validate_episode_manifest also enforces FABRICATED_SET_ARCHITECTURE_TERM
-        flat_manifest = {
-            "episode_id": "ep_flat_set_guard",
-            "channel_id": "red-blue-surrealism",
-            "episode_mode": "custom_clip_builder",
-            "clip_count": 1,
-            "visual_style": styl_vs,
-            "assets": {"subjects": [char_ref], "items": [], "sets": [set_ref], "styles": [], "voices": []},
-            "clips": [
-                {
-                    "clip_index": 1,
-                    "num_frames": 124,
-                    "situation": "<Subject 1> runs forward.",
-                    "references": [char_ref, set_ref],
-                    "voice_references": [],
-                    "prompt": "<Picture 1> runs through a sterile corridor beneath fluorescent panels in <Picture 2>.",
-                }
-            ],
-        }
-        with self.assertRaises(FilmsValidationError) as ctx_flat:
-            validate_episode_manifest(
-                flat_manifest,
-                strict_profile=False,
-                enforce_appearance_neutrality=True,
-            )
-        self.assertEqual(ctx_flat.exception.code, "FABRICATED_SET_ARCHITECTURE_TERM")
-
-        # Real-world channel style_opening nuance: a channel's own configured visual_style.prompt
-        # (e.g. red-blue-surrealism's "Liminal, fever-dream backrooms aesthetic") is permitted ONLY in the
-        # pre-[Shot 1] style_opening line (so Verbatim compiles work), NEVER inside [Shot 1], summary, or soundscape!
-        backrooms_style = resolve_visual_style(
-            episode_style={
-                "preset": "custom",
-                "prompt": "Liminal, fever-dream backrooms aesthetic: surreal lighting and bold color contrast.",
-            }
-        )
-        ok_style_opening_only = format_ref2va_prompt(
-            summary="<Subject 1> runs across <Subject 2>.",
-            detailed_description="[Shot 1] <Subject 1> sprints briskly across <Subject 2>.",
-            overall_soundscape="Brisk footsteps and light breeze.",
-            style_opening="The video is rendered in Liminal, fever-dream backrooms aesthetic: surreal lighting and bold color contrast.",
-            references=[char_ref, set_ref],
-            visual_style=backrooms_style,
-        )
-        validate_ref2va_prompt(
-            ok_style_opening_only,
-            [char_ref, set_ref],
-            visual_style=backrooms_style,
-            strict_style_sections=True,
-            enforce_appearance_neutrality=True,
-            operator_text="<Subject 1> runs across the field.",
-        )
-        leaked_into_shot = format_ref2va_prompt(
-            summary="<Subject 1> runs across <Subject 2>.",
-            detailed_description="[Shot 1] <Subject 1> runs through the backrooms inside <Subject 2>.",
-            overall_soundscape="Brisk footsteps.",
-            style_opening="The video is rendered in Liminal, fever-dream backrooms aesthetic: surreal lighting and bold color contrast.",
-            references=[char_ref, set_ref],
-            visual_style=backrooms_style,
-        )
-        with self.assertRaises(FilmsValidationError) as ctx_bleed:
-            validate_ref2va_prompt(
-                leaked_into_shot,
-                [char_ref, set_ref],
-                visual_style=backrooms_style,
-                strict_style_sections=True,
-                enforce_appearance_neutrality=True,
-                operator_text="<Subject 1> runs across the field.",
-            )
-        self.assertEqual(ctx_bleed.exception.code, "FABRICATED_SET_ARCHITECTURE_TERM")
 
 
 # ---------------------------------------------------------------------------
@@ -997,55 +817,35 @@ class TestGroup4VoiceReferenceHygieneAdvisories(unittest.TestCase):
                 ["VOICE_REF_SHORT_DURATION", "VOICE_REF_NOT_CLEANED", "VOICE_REF_SYNTHETIC_ORIGIN"],
             )
 
-            # 3. validate_clip_voice_swap & compile_single_custom_clip surface advisories without GCS I/O
-            #    and do NOT affect compute_clip_compile_fingerprint!
+            # 3. FS-050 §3.4: video voice_swap is retired fail-fast, while pure native video compilation
+            #    and publish perform 0 refs/voices/ HEAD calls!
+            from platodoom.films import FilmsValidationError
+
             char_ref = _make_tiniman_ref(voice_id="trump", slot=1)
-            vs_with_meta = validate_clip_voice_swap(
-                {"voice_id": "trump", "voice_meta": vmeta},
-                visual_references=[char_ref],
-                voice_mode="voice_swap",
-                clip_index=1,
-            )
-            vs_no_meta = validate_clip_voice_swap(
-                {"voice_id": "trump"},
-                visual_references=[char_ref],
-                voice_mode="voice_swap",
-                clip_index=1,
-            )
-            self.assertEqual(len(vs_with_meta["voice_ref_advisories"]), 3)
-            self.assertEqual(vs_no_meta["voice_ref_advisories"], [])
+            with self.assertRaises(FilmsValidationError) as ctx_vs_ret:
+                validate_clip_voice_swap(
+                    {"voice_id": "trump", "voice_meta": vmeta},
+                    visual_references=[char_ref],
+                    voice_mode="voice_swap",
+                    clip_index=1,
+                )
+            self.assertEqual(ctx_vs_ret.exception.code, "RETIRED_VOICE_MODE")
 
-            c_with = compile_single_custom_clip(
+            c_native = compile_single_custom_clip(
                 channel_id="knightcore",
                 visual_references=[char_ref],
                 situation='<Subject 1> says, "Hello there!"',
                 raw_prompt='[Shot 1] <Subject 1> (S1) says, <d>[English] Hello there!</d>',
-                voice_mode="voice_swap",
-                voice_swap={"voice_id": "trump", "voice_meta": vmeta},
+                dialogue_mode="dialogue_allowed",
                 verbatim=True,
                 env=env,
             )
-            c_without = compile_single_custom_clip(
-                channel_id="knightcore",
-                visual_references=[char_ref],
-                situation='<Subject 1> says, "Hello there!"',
-                raw_prompt='[Shot 1] <Subject 1> (S1) says, <d>[English] Hello there!</d>',
-                voice_mode="voice_swap",
-                voice_swap={"voice_id": "trump"},
-                verbatim=True,
-                env=env,
-            )
-            self.assertEqual(len(c_with["voice_ref_advisories"]), 3)
-            self.assertEqual(c_without["voice_ref_advisories"], [])
-            self.assertEqual(
-                compute_clip_compile_fingerprint(c_with["clip"]),
-                compute_clip_compile_fingerprint(c_without["clip"]),
-            )
+            self.assertEqual(c_native["clip"]["voice_mode"], "native")
+            self.assertEqual(c_native["voice_ref_advisories"], [])
 
-            # 4. Multi-clip validate_episode_assets_on_gcs deduplicates GCS calls O(distinct_voices)
-            #    while tagging BOTH clip_index=1 and clip_index=2 in voice_ref_advisories!
-            clip1 = copy.deepcopy(c_without["clip"])
-            clip2 = copy.deepcopy(c_without["clip"])
+            # 4. Multi-clip pure native publish makes ZERO refs/voices/ HEAD calls!
+            clip1 = copy.deepcopy(c_native["clip"])
+            clip2 = copy.deepcopy(c_native["clip"])
             clip2["clip_index"] = 2
             ep_doc = {
                 "episode_id": "ep_fs047_dedup_advisories",
@@ -1069,12 +869,8 @@ class TestGroup4VoiceReferenceHygieneAdvisories(unittest.TestCase):
                 self.gcs.head_object = orig_head  # type: ignore[method-assign]
 
             self.assertTrue(pub["ok"])
-            self.assertEqual(voice_head_calls, ["refs/voices/trump/master_ref.wav"])
-            self.assertEqual(len(pub["voice_ref_advisories"]), 6)  # 3 codes x 2 clips
-            c1_codes = [a["code"] for a in pub["voice_ref_advisories"] if a["clip_index"] == 1]
-            c2_codes = [a["code"] for a in pub["voice_ref_advisories"] if a["clip_index"] == 2]
-            self.assertEqual(c1_codes, ["VOICE_REF_SHORT_DURATION", "VOICE_REF_NOT_CLEANED", "VOICE_REF_SYNTHETIC_ORIGIN"])
-            self.assertEqual(c2_codes, ["VOICE_REF_SHORT_DURATION", "VOICE_REF_NOT_CLEANED", "VOICE_REF_SYNTHETIC_ORIGIN"])
+            self.assertEqual(voice_head_calls, [])
+            self.assertEqual(pub["voice_ref_advisories"], [])
 
             # 5. VoiceStudioGCSStore.save_structured_voice returns additive voice_ref_advisories
             saved = vstore.save_structured_voice(
@@ -1189,8 +985,8 @@ class TestGroup5ExactEp20261228134214ReproAndBudgets(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             env = {**os.environ, "PLATODOOM_HOME": tmp}
 
-            # Step 1: Exact ep_20261228134214 action-only situation fails fast BEFORE LLM call (0 LLM calls)
-            with self.assertRaises(FilmsValidationError) as ctx_empty:
+            # Step 1: Retired voice_swap fails fast BEFORE LLM call (0 LLM calls) with RETIRED_VOICE_MODE
+            with self.assertRaises(FilmsValidationError) as ctx_ret:
                 compile_single_custom_clip(
                     channel_id="red-blue-surrealism",
                     visual_references=[char_ref, set_ref],
@@ -1203,57 +999,35 @@ class TestGroup5ExactEp20261228134214ReproAndBudgets(unittest.TestCase):
                     env=env,
                     agy_runner_fn=_rogue_backrooms_llm,
                 )
-            self.assertEqual(ctx_empty.exception.code, "VOICE_SWAP_MISSING_SPOKEN_DIALOGUE")
-            self.assertEqual(ctx_empty.exception.status_code, 400)
+            self.assertEqual(ctx_ret.exception.code, "RETIRED_VOICE_MODE")
+            self.assertEqual(ctx_ret.exception.status_code, 400)
             self.assertEqual(len(llm_calls), 0)
-            self.assertTrue(ctx_empty.exception.details["has_stored_ref_text"])
 
-            # Step 2: Explicit spoken dialogue + rogue LLM injecting "sterile backrooms corridor" / "fluorescent panels" fails fast
+            # Step 2a: Pure native LLM with "flower field" compiles -> room_acoustics_resolved == "outdoor"
             sit_flower = '<Subject 1> emerges from behind the green tube in the flower field, runs toward camera, and yells: "Tremendous day out here!"'
-            with self.assertRaises(FilmsValidationError) as ctx_arch:
-                compile_single_custom_clip(
-                    channel_id="red-blue-surrealism",
-                    visual_references=[char_ref, set_ref],
-                    situation=sit_flower,
-                    visual_style=styl_vs,
-                    voice_mode="voice_swap",
-                    voice_swap={"voice_id": "trump", "voice_meta": vmeta},
-                    room_acoustics_preset="auto",
-                    num_frames=243,
-                    env=env,
-                    agy_runner_fn=_rogue_backrooms_llm,
-                )
-            self.assertEqual(ctx_arch.exception.code, "FABRICATED_SET_ARCHITECTURE_TERM")
-
-            # Step 3a: Clean neutral LLM with "flower field" compiles -> room_acoustics_resolved == "outdoor"
             res_outdoor = compile_single_custom_clip(
                 channel_id="red-blue-surrealism",
                 visual_references=[char_ref, set_ref],
                 situation=sit_flower,
                 visual_style=styl_vs,
-                voice_mode="voice_swap",
-                voice_swap={"voice_id": "trump", "voice_meta": vmeta},
+                dialogue_mode="dialogue_allowed",
                 room_acoustics_preset="auto",
                 num_frames=243,
                 env=env,
                 agy_runner_fn=_clean_neutral_llm,
             )
             self.assertTrue(res_outdoor["ok"])
+            self.assertEqual(res_outdoor["clip"]["voice_mode"], "native")
             self.assertEqual(res_outdoor["clip"]["room_acoustics_resolved"]["resolved_preset"], "outdoor")
-            self.assertEqual(
-                [a["code"] for a in res_outdoor["voice_ref_advisories"]],
-                ["VOICE_REF_SHORT_DURATION", "VOICE_REF_NOT_CLEANED", "VOICE_REF_SYNTHETIC_ORIGIN"],
-            )
 
-            # Step 3b: Without "flower field" in situation -> room_acoustics_resolved == "subtle_room" (NEVER "hallway"!)
+            # Step 2b: Without "flower field" in situation -> room_acoustics_resolved == "subtle_room" (NEVER "hallway"!)
             sit_neutral = '<Subject 1> emerges from behind the green tube, runs toward camera, and yells: "Tremendous day out here!"'
             res_subtle = compile_single_custom_clip(
                 channel_id="red-blue-surrealism",
                 visual_references=[char_ref, set_ref],
                 situation=sit_neutral,
                 visual_style=styl_vs,
-                voice_mode="voice_swap",
-                voice_swap={"voice_id": "trump"},
+                dialogue_mode="dialogue_allowed",
                 room_acoustics_preset="auto",
                 num_frames=243,
                 env=env,
@@ -1261,7 +1035,7 @@ class TestGroup5ExactEp20261228134214ReproAndBudgets(unittest.TestCase):
             )
             self.assertEqual(res_subtle["clip"]["room_acoustics_resolved"]["resolved_preset"], "subtle_room")
 
-            # Step 4: validate_episode_manifest + publish_episode_manifest succeed & surface non-blocking advisories
+            # Step 3: validate_episode_manifest + publish_episode_manifest succeed cleanly in pure native mode
             ep_doc = {
                 "episode_id": "ep_20261228134214_fixed",
                 "channel_id": "red-blue-surrealism",
@@ -1278,10 +1052,7 @@ class TestGroup5ExactEp20261228134214ReproAndBudgets(unittest.TestCase):
             pub = store.publish_episode_manifest("red-blue-surrealism", ep_doc)
             self.assertTrue(pub["ok"])
             self.assertEqual(pub["episode"]["clips"][0]["room_acoustics_resolved"]["resolved_preset"], "outdoor")
-            self.assertEqual(
-                [a["code"] for a in pub["voice_ref_advisories"]],
-                ["VOICE_REF_SHORT_DURATION", "VOICE_REF_NOT_CLEANED", "VOICE_REF_SYNTHETIC_ORIGIN"],
-            )
+            self.assertEqual(pub["voice_ref_advisories"], [])
 
     def test_183_entry_bundle_parity_and_cold_import_budget(self) -> None:
         from platodoom.bundle import RUNTIME_BUNDLE_MANIFEST

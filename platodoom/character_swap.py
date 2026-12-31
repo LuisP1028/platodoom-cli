@@ -860,16 +860,14 @@ def inspect_video_file_with_ffprobe(
 
 
 # ---------------------------------------------------------------------------
-# Dedicated Character Swap Prompt-Refiners
+# Dedicated Character Swap Prompt-Refiners (Dynamic Disk Prompts — FS-050 §3.1)
 #   - `true_replace` (Default): short, direct 1-2 sentence native LoRA V1.5 prompt
 #   - `meld`: Akatz's 6-section `[video editing + reference generation]` prompt
 # (Completely Separate from `knightcore` / Ref2VA Episode Compiler)
 # ---------------------------------------------------------------------------
-CHARACTER_SWAP_TRUE_REPLACE_SYSTEM_PROMPT: str = """You refine user instructions into short, direct prompts for MiniMax-H3 Character Swap LoRA V1.5 and return strict JSON with a single key `prompt`.
-
-Write 1 to 2 clear, natural, affirmative sentences that fully replace the targeted subject in `<Video 1>` with the reference character from `<Picture 1>`.
-
-Describe only what the user provided and let `<Picture 1>` define the character visually."""
+CHARACTER_SWAP_TRUE_REPLACE_PROMPT_FILENAME: str = "character_swap_true_replace.md"
+CHARACTER_SWAP_REFINER_PROMPT_FILENAME: str = "character_swap_refiner.md"
+DEFAULT_SWAP_COMPILER_BACKEND: str = "auto"
 
 CHARACTER_SWAP_TRUE_REPLACE_JSON_SCHEMA: Dict[str, Any] = {
     "type": "object",
@@ -879,15 +877,6 @@ CHARACTER_SWAP_TRUE_REPLACE_JSON_SCHEMA: Dict[str, Any] = {
     "required": ["prompt"],
     "additionalProperties": True,
 }
-
-CHARACTER_SWAP_REFINER_SYSTEM_PROMPT: str = """You compile MiniMax-H3 Character Swap LoRA V1.5 video-editing prompts in the 6-section `[video editing + reference generation]` structure and return strict JSON matching the provided schema.
-
-Rules:
-1. Single-Character Slot Binding: Bind `<Video 1>` (source performance video) and `<Picture 1>` (replacement character reference) for a single-character swap.
-2. Subject & Retention Alignment: Define `<Subject 1>` strictly from `<Picture 1>` in alignment with the locked `<Subject 1>` retention strength provided in the input (preserving `<Picture 1>`'s full identity, appearance, and rendering medium when `fully_preserved`), while following the exact pose, body mechanics, gestures, gaze, expressions, mouth motion, crop, and scale of the targeted subject in `<Video 1>`.
-3. Scene & Performance Preservation: Define `<Subject 2>` as the complete surrounding environment from `<Video 1>`—background, camera framing, camera movement, lighting, props, and all other figures—kept intact across the shot. Source all motion, pose, environment, and staging exclusively from `<Video 1>`, and integrate `<Subject 1>` naturally into `<Subject 2>`'s illumination, shading, perspective, shadows, contact points, and occlusions.
-4. Audio Fidelity: Preserve `<Video 1>`'s original soundtrack, speech, ambient room tone, and any existing music verbatim (or preserve complete silence when `<Video 1>` is silent).
-5. Affirmative Video-Prompt Hygiene: Write every JSON field in concise, concrete, affirmative language grounded solely in the supplied metadata and user swap instruction, populating all 8 required schema keys (`lead_line`, `subject_1_def`, `subject_2_def`, `video_1_def`, `summary`, `detailed_description`, `overall_soundscape`, `non_diegetic_music`)."""
 
 CHARACTER_SWAP_COMPILE_JSON_SCHEMA: Dict[str, Any] = {
     "type": "object",
@@ -1197,6 +1186,15 @@ def compile_character_swap_prompt(
     env: Optional[Mapping[str, str]] = None,
     config: Optional[Mapping[str, Any]] = None,
     timeout_sec: Optional[float] = None,
+    preset: Optional[str] = None,
+    base_url: Optional[str] = None,
+    model_id: Optional[str] = None,
+    api_key: Optional[str] = None,
+    thinking: Any = None,
+    manual_wire_protocol: Optional[str] = None,
+    cancel_token: Optional[Any] = None,
+    transport_fn: Optional[Callable[..., Any]] = None,
+    subprocess_fn: Optional[Callable[..., Any]] = None,
     agy_runner_fn: Optional[Callable[..., Any]] = None,
     qwen_client_fn: Optional[Callable[..., Any]] = None,
     genai_client_fn: Optional[Callable[..., Any]] = None,
@@ -1205,11 +1203,13 @@ def compile_character_swap_prompt(
     Compiles a Character Swap prompt in either `true_replace` (default: 1-2 direct sentences +
     `ref_image_size="max"`) or `meld` (6-section `[video editing + reference generation]` +
     `ref_image_size="match"`):
-      - `prompt_refiner_enabled=False` (Verbatim): `< 10 ms`, 0 LLM calls, passes text straight through.
-      - `prompt_refiner_enabled=True` + `backend="agy-local"` (default): single-turn headless `agy`
-        structured JSON compile (ZERO `craft-lookup` MCP overhead).
-      - `prompt_refiner_enabled=True` + `backend="qwen3.8-27b"`: warm-only Colab Qwen with lease protection.
+      - `prompt_refiner_enabled=False` (Verbatim): `< 10 ms`, 0 LLM calls, 0 disk prompt reads.
+      - `prompt_refiner_enabled=True`: loads externalized `.md` prompt dynamically via
+        `platodoom.prompt_loader.load_prompt()` (`PROMPT_FILE_MISSING` fail-fast) and routes
+        through the universal provider registry (`platodoom.llm_providers.invoke_llm_structured_json()`)
+        with `backend="auto"` default and zero arbitrary compile wall-clock timeouts.
     """
+    _ = timeout_sec  # Deprecated no-op (FS-050 §3.6.3 removes arbitrary compile timeouts)
     t0 = time.perf_counter()
     eff_env = dict(env) if env is not None else dict(os.environ)
 
@@ -1229,13 +1229,6 @@ def compile_character_swap_prompt(
         refiner_on = False
     else:
         refiner_on = True
-    backend = str(request.get("backend") or request.get("compiler_backend") or "agy-local").strip().lower()
-    if backend not in ("agy-local", "qwen3.8-27b", "gemini"):
-        raise FilmsValidationError(
-            "INVALID_COMPILER_BACKEND",
-            f"Unsupported compiler backend '{backend}'. Choose 'agy-local', 'gemini', or 'qwen3.8-27b'.",
-            status_code=400,
-        )
 
     sam_target = str(request.get("sam_target") or request.get("target_description") or "person").strip() or "person"
     source_video = request.get("source_video") if isinstance(request.get("source_video"), Mapping) else {}
@@ -1244,7 +1237,7 @@ def compile_character_swap_prompt(
     retention_mode, locked_retention_marker = resolve_swap_subject_retention_marker(raw_retention)
     has_audio = source_video.get("has_audio")
 
-    # 1. Verbatim Mode (< 10 ms, 0 LLM calls)
+    # 1. Verbatim Mode (< 10 ms, 0 LLM calls, 0 disk prompt reads)
     if not refiner_on:
         validation = validate_character_swap_prompt(
             raw_instruction,
@@ -1269,6 +1262,57 @@ def compile_character_swap_prompt(
             "latency_ms": elapsed_ms,
         }
 
+    backend = str(
+        request.get("backend")
+        or request.get("compiler_backend")
+        or DEFAULT_SWAP_COMPILER_BACKEND
+    ).strip().lower()
+    eff_preset = preset if preset is not None else request.get("preset")
+    eff_base_url = base_url if base_url is not None else request.get("base_url")
+    eff_model_id = model_id if model_id is not None else request.get("model_id")
+    eff_api_key = api_key if api_key is not None else request.get("api_key")
+    eff_thinking = thinking if thinking is not None else request.get("thinking")
+    eff_manual_wire = manual_wire_protocol if manual_wire_protocol is not None else request.get("manual_wire_protocol")
+
+    from platodoom.llm_providers import (
+        LLMProviderError,
+        invoke_llm_structured_json,
+        normalize_provider_spec,
+    )
+
+    try:
+        norm_provider, norm_preset = normalize_provider_spec(
+            backend,
+            preset=eff_preset,
+            base_url=eff_base_url,
+            model_id=eff_model_id,
+            config=config,
+            env=eff_env,
+        )
+    except LLMProviderError as exc:
+        raise FilmsValidationError(
+            "INVALID_COMPILER_BACKEND",
+            f"Unsupported compiler backend '{backend}': {exc.message}",
+            status_code=400,
+        ) from exc
+
+    from platodoom.prompt_loader import PromptFileMissingError, load_prompt
+
+    prompt_filename = (
+        CHARACTER_SWAP_TRUE_REPLACE_PROMPT_FILENAME
+        if swap_style == "true_replace"
+        else CHARACTER_SWAP_REFINER_PROMPT_FILENAME
+    )
+    try:
+        system_prompt = load_prompt(prompt_filename, env=eff_env, require_canonical=True)
+    except PromptFileMissingError as exc:
+        raise FilmsError(
+            exc.code,
+            str(exc),
+            status_code=exc.status_code,
+            details=exc.details,
+        ) from exc
+
     # Build concise single-turn user prompt for refiner (no Ref2VA/knightcore leakage)
     vid_meta_parts = []
     if source_video.get("drive_name") or source_video.get("name"):
@@ -1287,101 +1331,64 @@ def compile_character_swap_prompt(
         char_meta_parts.append(f"dimensions={character_image['width']}x{character_image['height']}")
 
     if swap_style == "true_replace":
-        system_prompt = CHARACTER_SWAP_TRUE_REPLACE_SYSTEM_PROMPT
         compile_schema = CHARACTER_SWAP_TRUE_REPLACE_JSON_SCHEMA
-        qwen_user_prompt = (
+        user_prompt = (
             f"Assigned media slots:\n"
             f"- <Video 1>: {', '.join(vid_meta_parts) or 'source performance video'}\n"
             f"- <Picture 1>: {', '.join(char_meta_parts) or 'character reference image'}\n"
             f"Target person: {sam_target}\n"
             f"User instruction: {raw_instruction}"
         )
-        agy_prompt = f"{system_prompt}\n\n{qwen_user_prompt}"
     else:
-        system_prompt = CHARACTER_SWAP_REFINER_SYSTEM_PROMPT
         compile_schema = CHARACTER_SWAP_COMPILE_JSON_SCHEMA
-        qwen_user_prompt = (
+        user_prompt = (
             f"INPUT METADATA:\n"
             f"- <Video 1>: {', '.join(vid_meta_parts) or 'source performance video'}\n"
             f"- <Picture 1>: {', '.join(char_meta_parts) or 'character reference image'}\n"
             f"- SAM Target Person Description: {sam_target}\n"
             f"- LOCKED <Subject 1> retention_analysis marker: `{locked_retention_marker}` "
-            f"({'OPERATOR-PINNED OVERRIDE' if retention_mode != 'auto' else 'AUTO-LOCKED'}) — align `subject_1_def` and `detailed_description` with this retention strength; DO NOT invent or change the marker.\n\n"
+            f"({'OPERATOR-PINNED OVERRIDE' if retention_mode != 'auto' else 'AUTO-LOCKED'}) — align `subject_1_def` and `detailed_description` with this retention strength, preserving the marker verbatim.\n\n"
             f"USER SWAP INSTRUCTION:\n{raw_instruction}\n\n"
             "Expand the user swap instruction into concise, high-fidelity values for the JSON schema fields: "
             "`lead_line`, `subject_1_def`, `subject_2_def`, `video_1_def`, `summary`, `detailed_description`, "
             "`overall_soundscape`, `non_diegetic_music`."
         )
-        agy_prompt = f"{system_prompt}\n\n{qwen_user_prompt}"
 
     from platodoom.episode_compiler import (
         _extract_json_object_from_text,
         _invoke_headless_agy,
-        _resolve_agy_binary,
         probe_warm_qwen_endpoint,
     )
 
-    if backend == "agy-local":
-        agy_bin = _resolve_agy_binary(eff_env) if agy_runner_fn is None else "agy"
-        if not agy_bin:
-            raise FilmsError(
-                "AGY_UNAVAILABLE",
-                "Local `agy` CLI binary was not found on PATH. Install/authenticate `agy` or switch to Verbatim mode.",
-                status_code=503,
-                details={"suggested_fallback": "verbatim"},
-            )
-        swap_agy_env = dict(eff_env)
-        if not swap_agy_env.get("PLATODOOM_AGY_COMPILER_MODEL"):
-            swap_agy_env["PLATODOOM_AGY_COMPILER_MODEL"] = (
-                str(swap_agy_env.get("PLATODOOM_SWAP_AGY_MODEL") or "").strip() or "gemini-4-hydrogen-low"
-            )
-        try:
-            swap_timeout = max(15.0, float(swap_agy_env.get("PLATODOOM_SWAP_AGY_TIMEOUT_SEC") or 75.0))
-        except (TypeError, ValueError):
-            swap_timeout = 75.0
+    llm_telemetry: Dict[str, Any] = {}
+    if agy_runner_fn is not None and norm_provider in ("agy_local", "auto"):
         payload, latency_ms = _invoke_headless_agy(
-            agy_prompt,
+            f"{system_prompt}\n\n{user_prompt}",
             schema=compile_schema,
-            timeout_sec=swap_timeout,
-            env=swap_agy_env,
+            timeout_sec=None,
+            env=eff_env,
             subprocess_fn=agy_runner_fn,
-            agy_bin=agy_bin,
+            agy_bin="agy",
         )
-    elif backend == "gemini":
+    elif genai_client_fn is not None and norm_provider == "gemini":
         from platodoom.gemini_compiler import invoke_gemini_structured_json
 
-        eff_gemini_timeout = min(
-            45.0,
-            float(timeout_sec if timeout_sec is not None else (request.get("timeout_sec") or 45.0)),
-        )
         payload, latency_ms = invoke_gemini_structured_json(
             system_prompt=system_prompt,
-            user_prompt=qwen_user_prompt,
+            user_prompt=user_prompt,
             response_schema=compile_schema,
-            timeout_sec=eff_gemini_timeout,
+            timeout_sec=None,
             config=config,
             env=eff_env,
             genai_client_fn=genai_client_fn,
         )
-    else:
-        warm = (
-            probe_warm_qwen_endpoint(env=eff_env, timeout_sec=0.65)
-            if qwen_client_fn is None
-            else {
-                "endpoint_url": "http://127.0.0.1:8000/v1",
-                "bearer_token": "EMPTY",
-                "model_alias": "qwen3.8-27b",
-                "gpu_tier": "A100",
-            }
-        )
-        if warm is None:
-            raise FilmsError(
-                "WARM_QWEN_UNAVAILABLE",
-                "No warm Colab `qwen3.8-27b` GPU endpoint is currently online. "
-                "Use `agy-local` (Local · Default) or switch to Verbatim mode.",
-                status_code=503,
-                details={"suggested_fallback": "verbatim", "suggested_backend": "agy-local"},
-            )
+    elif qwen_client_fn is not None and norm_provider == "openai_compat" and norm_preset == "colab_supervisor":
+        warm = {
+            "endpoint_url": str(eff_base_url or "http://127.0.0.1:8000/v1"),
+            "bearer_token": "EMPTY",
+            "model_alias": str(eff_model_id or "qwen3.8-27b"),
+            "gpu_tier": "A100",
+        }
         from platodoom.films import acquire_films_llm_lease, release_films_llm_lease
 
         lease_slug = f"films-swap-compile-{os.getpid()}-{secrets.token_hex(3)}"
@@ -1397,58 +1404,97 @@ def compile_character_swap_prompt(
         try:
             messages = [
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": qwen_user_prompt},
+                {"role": "user", "content": user_prompt},
             ]
-            if qwen_client_fn is not None:
-                raw_resp = qwen_client_fn(messages=messages, warm_endpoint=warm)
-                if isinstance(raw_resp, dict):
-                    payload = raw_resp
-                elif swap_style == "true_replace":
-                    raw_text = str(raw_resp or "").strip()
-                    try:
-                        parsed = _extract_json_object_from_text(raw_text)
-                        payload = parsed if isinstance(parsed, dict) and parsed.get("prompt") else {"prompt": raw_text}
-                    except Exception:
-                        payload = {"prompt": raw_text}
-                else:
-                    payload = _extract_json_object_from_text(str(raw_resp))
+            raw_resp = qwen_client_fn(messages=messages, warm_endpoint=warm)
+            if isinstance(raw_resp, dict):
+                payload = raw_resp
+            elif swap_style == "true_replace":
+                raw_text = str(raw_resp or "").strip()
+                try:
+                    parsed = _extract_json_object_from_text(raw_text)
+                    payload = parsed if isinstance(parsed, dict) and parsed.get("prompt") else {"prompt": raw_text}
+                except Exception:
+                    payload = {"prompt": raw_text}
             else:
-                from curation.api_client import ColabClient
-
-                client = ColabClient(
-                    base_url=endpoint_url,
-                    api_key=str(warm.get("bearer_token") or "EMPTY"),
-                    timeout=20,
-                    max_retries=1,
-                )
-                resp = client.chat_completion(
-                    messages=messages,
-                    role_or_model=str(warm.get("model_alias") or "qwen3.8-27b"),
-                    temperature=0.2,
-                    max_tokens=512 if swap_style == "true_replace" else 1536,
-                    enable_thinking=False,
-                )
-                content = ""
-                if isinstance(resp, dict):
-                    choices = resp.get("choices") or []
-                    content = str(((choices[0] or {}).get("message") or {}).get("content") or "") if choices else ""
-                else:
-                    choices = getattr(resp, "choices", None) or []
-                    if choices:
-                        msg = getattr(choices[0], "message", None)
-                        content = str(getattr(msg, "content", "") or "")
-                if swap_style == "true_replace":
-                    content_str = content.strip()
-                    try:
-                        parsed = _extract_json_object_from_text(content_str)
-                        payload = parsed if isinstance(parsed, dict) and parsed.get("prompt") else {"prompt": content_str}
-                    except Exception:
-                        payload = {"prompt": content_str}
-                else:
-                    payload = _extract_json_object_from_text(content)
+                payload = _extract_json_object_from_text(str(raw_resp))
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         finally:
             release_films_llm_lease(endpoint_url, session_slug=lease_slug, env=eff_env)
+    else:
+        lease_endpoint: Optional[str] = None
+        lease_slug = ""
+        resolved_base_url = eff_base_url
+        resolved_api_key = eff_api_key
+        resolved_model_id = eff_model_id
+
+        if norm_provider == "openai_compat" and norm_preset == "colab_supervisor" and not resolved_base_url and transport_fn is None:
+            warm = probe_warm_qwen_endpoint(env=eff_env, timeout_sec=0.65)
+            if warm is None:
+                raise FilmsError(
+                    "WARM_QWEN_UNAVAILABLE",
+                    "No warm Colab `qwen3.8-27b` GPU endpoint is currently online. "
+                    "Use `auto` or another configured provider, or switch to Verbatim mode.",
+                    status_code=503,
+                    details={"suggested_fallback": "verbatim", "suggested_backend": "auto"},
+                )
+            resolved_base_url = str(warm["endpoint_url"])
+            resolved_api_key = resolved_api_key or str(warm.get("bearer_token") or "EMPTY")
+            resolved_model_id = resolved_model_id or str(warm.get("model_alias") or "qwen3.8-27b")
+            from platodoom.films import acquire_films_llm_lease, release_films_llm_lease
+
+            lease_endpoint = resolved_base_url
+            lease_slug = f"films-swap-compile-{os.getpid()}-{secrets.token_hex(3)}"
+            acquire_films_llm_lease(
+                lease_endpoint,
+                model_alias=str(resolved_model_id),
+                gpu_tier=warm.get("gpu_tier"),
+                role="borrower",
+                session_slug=lease_slug,
+                env=eff_env,
+            )
+
+        try:
+            inv_res = invoke_llm_structured_json(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                response_schema=compile_schema,
+                backend=backend,
+                preset=eff_preset,
+                base_url=resolved_base_url,
+                model_id=resolved_model_id,
+                api_key=resolved_api_key,
+                thinking=eff_thinking,
+                manual_wire_protocol=eff_manual_wire,
+                cancel_token=cancel_token,
+                config=config,
+                env=eff_env,
+                transport_fn=transport_fn,
+                subprocess_fn=subprocess_fn,
+            )
+            payload = inv_res.parsed_json if isinstance(inv_res.parsed_json, Mapping) else _extract_json_object_from_text(inv_res.content)
+            latency_ms = float(inv_res.elapsed_ms)
+            llm_telemetry = {
+                "provider_id": inv_res.provider_id,
+                "preset_id": inv_res.preset_id,
+                "model_id": inv_res.model_id,
+                "lane": inv_res.lane,
+                "thinking_requested": inv_res.thinking_requested,
+                "thinking_applied": inv_res.thinking_applied,
+                "wire_control_used": inv_res.wire_control_used,
+            }
+        except LLMProviderError as exc:
+            raise FilmsError(
+                exc.code,
+                exc.message,
+                status_code=exc.status_code,
+                details=dict(exc.details or {}),
+            ) from exc
+        finally:
+            if lease_endpoint:
+                from platodoom.films import release_films_llm_lease
+
+                release_films_llm_lease(lease_endpoint, session_slug=lease_slug, env=eff_env)
 
     if swap_style == "true_replace":
         compiled_prompt = format_true_replace_prompt(payload.get("prompt") if isinstance(payload, Mapping) else payload)
@@ -1466,7 +1512,7 @@ def compile_character_swap_prompt(
         retention_mode=retention_mode,
         strict_tags=True,
     )
-    return {
+    out_doc: Dict[str, Any] = {
         "ok": True,
         "swap_style": swap_style,
         "ref_image_size": ref_image_size,
@@ -1480,6 +1526,9 @@ def compile_character_swap_prompt(
         "validation": validation,
         "latency_ms": round(float(latency_ms), 2),
     }
+    if llm_telemetry:
+        out_doc["llm_telemetry"] = llm_telemetry
+    return out_doc
 
 
 # ---------------------------------------------------------------------------

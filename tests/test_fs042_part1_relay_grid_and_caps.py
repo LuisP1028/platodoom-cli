@@ -21,6 +21,7 @@ import threading
 import time
 from typing import Any, Dict, List, Optional
 import unittest
+import unittest.mock
 import urllib.request
 
 import platodoom.channels as channels_mod
@@ -74,7 +75,6 @@ from platodoom.batch_queue import (
 )
 from platodoom.episode_compiler import (
     EPISODE_COMPILE_JSON_SCHEMA,
-    MINIMAX_H3_REF2VA_SYSTEM_PROMPT,
     _CLIP_ITEM_SCHEMA,
     _dialogue_word_pacing_hint,
     compile_episode_prompts,
@@ -83,6 +83,7 @@ from platodoom.episode_compiler import (
     reindex_custom_clips,
     reroll_single_clip,
 )
+from platodoom.prompt_loader import load_prompt
 from platodoom.films import FilmsValidationError
 from platodoom.films_colab import build_configured_episode_notebook_dict
 from platodoom.gcs_storage import FilmsGCSStore
@@ -187,10 +188,38 @@ def _make_manifest(
 
 
 class TestFS042Part1RelayGridAndUnlimitedCaps(unittest.TestCase):
+    def setUp(self) -> None:
+        # FS-050 §3.5 gates experimental clip chaining behind PLATODOOM_ALLOW_EXPERIMENTAL_CHAINING=1.
+        # Also isolate PLATODOOM_HOME so host ~/.platodoom/config.json sticky profiles never skew tests.
+        self._tmp_home = tempfile.TemporaryDirectory(prefix="fs042_p1_home_")
+        self._chaining_patch = unittest.mock.patch.dict(
+            os.environ,
+            {
+                "PLATODOOM_ALLOW_EXPERIMENTAL_CHAINING": "1",
+                "PLATODOOM_HOME": self._tmp_home.name,
+            },
+        )
+        self._chaining_patch.start()
+
+    def tearDown(self) -> None:
+        self._chaining_patch.stop()
+        self._tmp_home.cleanup()
+
     # ------------------------------------------------------------------
     # 1. Unlimited Episode Clip Count, Unlimited Continuous Chains, EC-01 / EC-12 & <= 25ms Budget
     # ------------------------------------------------------------------
     def test_01_removed_caps_unlimited_episodes_chains_and_50_clip_latency_budget(self) -> None:
+        # Verify FS-050 default fail-fast gate when PLATODOOM_ALLOW_EXPERIMENTAL_CHAINING is unset
+        with unittest.mock.patch.dict(os.environ, {"PLATODOOM_ALLOW_EXPERIMENTAL_CHAINING": "0"}):
+            with self.assertRaises(FilmsValidationError) as ctx_gate:
+                validate_episode_manifest(
+                    _make_manifest(
+                        [_make_valid_clip(1, num_frames=124, chained=False), _make_valid_clip(2, num_frames=124, chained=True)],
+                        episode_id="ep_chaining_disabled",
+                    )
+                )
+            self.assertEqual(ctx_gate.exception.code, "CHAINING_DISABLED_UNPROVEN")
+
         # Removed module-level cap symbols
         self.assertFalse(hasattr(channels_mod, "MAX_EPISODE_CLIPS"))
         self.assertFalse(hasattr(channels_mod, "MAX_CHAIN_RUN_FRAMES"))
@@ -463,12 +492,12 @@ class TestFS042Part1RelayGridAndUnlimitedCaps(unittest.TestCase):
     # 3. Overlap-Aligned Chained Prompting, Exact 2.125s Cut Bounds & Middle Frame Mapping (EC-04, EC-05)
     # ------------------------------------------------------------------
     def test_03_exact_2_125s_cut_bounds_prompts_and_middle_frame_mapping(self) -> None:
-        # System prompt updated to 39f / 00:01.625 / 00:02.125
-        self.assertIn("00:00.000–00:01.625", MINIMAX_H3_REF2VA_SYSTEM_PROMPT)
-        self.assertIn("39f", MINIMAX_H3_REF2VA_SYSTEM_PROMPT)
-        self.assertIn("00:02.125", MINIMAX_H3_REF2VA_SYSTEM_PROMPT)
-        self.assertNotIn("00:00.917", MINIMAX_H3_REF2VA_SYSTEM_PROMPT)
-        self.assertNotIn("00:01.420", MINIMAX_H3_REF2VA_SYSTEM_PROMPT)
+        # Externalized minimax_h3_ref2va.md contains zero legacy 22f / 00:00.917 / 00:01.420 hints
+        minimax_sys_prompt = load_prompt("minimax_h3_ref2va.md")
+        self.assertIn("[Shot 1]", minimax_sys_prompt)
+        self.assertIn("[Shot 2] At MM:SS.mmm", minimax_sys_prompt)
+        self.assertNotIn("00:00.917", minimax_sys_prompt)
+        self.assertNotIn("00:01.420", minimax_sys_prompt)
 
         # EC-04: Exact [2.125s, window_dur - 0.50s] across all 5 valid 51m extensions (including banker's-rounding trap 00:02.120!)
         for ext_f, vis_s, win_s, max_ok, max_bad in (
