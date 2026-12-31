@@ -455,20 +455,15 @@ class TestFS042Part3ColabRelayEngine(unittest.TestCase):
             self.assertNotIn("VAEDecodeAudio", req_nodes)
             self.assertNotIn("MiniMaxH3ContextWindows", req_nodes)
 
-            # Cells 4 & 5: zero forbidden tokens (FS-046 Part 3 scopes /free, free_memory, unload_models
-            # strictly inside `offload_minimax_vram_for_voice_swap` for L4 cross-model voice-swap handoff)
+            # Cells 4 & 5: zero forbidden tokens (FS-050 Part 5 permanently removed voice-swap
+            # and `offload_minimax_vram_for_voice_swap`, so 0 `/free` / `free_memory` / `unload_models` anywhere!)
             c5 = _cell_src(nb, 5)
-            c5_lines = c5.splitlines()
             c5_tree = ast.parse(c5, filename=f"{name}:cell5")
             offload_fn_nodes = [
                 n for n in c5_tree.body
                 if isinstance(n, ast.FunctionDef) and n.name == "offload_minimax_vram_for_voice_swap"
             ]
-            self.assertEqual(len(offload_fn_nodes), 1, f"{name} Cell 5 must define exactly 1 offload_minimax_vram_for_voice_swap")
-            offload_span = set(range(offload_fn_nodes[0].lineno, offload_fn_nodes[0].end_lineno + 1))
-            c5_without_offload = "\n".join(
-                line for idx, line in enumerate(c5_lines, start=1) if idx not in offload_span
-            )
+            self.assertEqual(len(offload_fn_nodes), 0, f"{name} Cell 5 must not define retired offload_minimax_vram_for_voice_swap")
             for label, src in (("cell4", c4), ("cell5", c5)):
                 for tok in (
                     "VAEDecodeAudio",
@@ -477,12 +472,12 @@ class TestFS042Part3ColabRelayEngine(unittest.TestCase):
                     "INSUFFICIENT_HOST_RAM_FOR_LONG_CHAIN",
                     "or 80.0",
                     "1..24",
+                    "/free",
+                    "free_memory",
+                    "unload_models",
                 ):
                     self.assertNotIn(tok, src, f"{name} {label} contains forbidden token {tok!r}")
                 self.assertEqual(re.findall(r"amix", src, flags=re.IGNORECASE), [])
-            for label, src in (("cell4", c4), ("cell5_outside_voice_swap_offload", c5_without_offload)):
-                for tok in ("/free", "free_memory", "unload_models"):
-                    self.assertNotIn(tok, src, f"{name} {label} contains forbidden token {tok!r}")
 
             # Monolithic segment graph builders are fully removed
             for dead_fn in ("build_realism_segment_graph", "build_turbo8_segment_graph", "build_episode_segment_graph"):
@@ -652,7 +647,7 @@ class TestFS042Part3ColabRelayEngine(unittest.TestCase):
             "clip_index": 1,
             "prompt": "subject_definitions:\n<Subject 1> from <Picture 1>.\n\nsummary:\n[reference generation] Walk.",
             "ref_image_names": ["start.png", "char.png"],
-            "ref_audio_names": ["v1.wav"],
+            "ref_audio_names": [],
             "num_frames": 362,
             "seed": 2097670040,
             "chain_from_previous": False,
@@ -663,7 +658,7 @@ class TestFS042Part3ColabRelayEngine(unittest.TestCase):
             "clip_index": 2,
             "prompt": "subject_definitions:\n<Subject 1> from <Picture 1>.\n\nsummary:\n[video continuation] Continue.",
             "ref_image_names": ["char.png", "mid.png", "end.png"],
-            "ref_audio_names": ["v1.wav"],
+            "ref_audio_names": [],
             "num_frames": 243,
             "seed": 506627515,
             "chain_from_previous": True,
