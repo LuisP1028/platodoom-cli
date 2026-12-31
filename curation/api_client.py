@@ -2964,7 +2964,7 @@ class VLLMMultiLoRAClient:
         self,
         base_url: Optional[str] = None,
         api_key: Optional[str] = None,
-        timeout: int = 120,
+        timeout: Optional[float] = None,
         max_retries: int = 3,
         unified: bool = False,
     ) -> None:
@@ -3029,11 +3029,14 @@ class VLLMMultiLoRAClient:
         temperature: float = 0.0,
         max_tokens: int = 4096,
         stop: Optional[List[str]] = None,
-        enable_thinking: bool = False,
+        enable_thinking: Optional[bool] = None,
+        reasoning_effort: Optional[str] = None,
+        reasoning: Optional[Mapping[str, Any]] = None,
     ) -> ChatCompletionResponse:
         """
-        Executes a synchronous OpenAI-compatible ChatML completion request with
-        enable_thinking=False for Qwen/Qwen3.5-9B direct-action parity.
+        Executes a synchronous OpenAI-compatible ChatML completion request without
+        forcing a hardcoded `enable_thinking=False` override or fixed compile read timeout.
+        Thinking / reasoning controls are forwarded strictly when explicitly requested.
         Enforces exponential backoff on transient network faults (max 3 retries).
         """
         if role_or_model.startswith("distilled:") or role_or_model == UNIFIED_MODEL_ALIAS:
@@ -3076,8 +3079,13 @@ class VLLMMultiLoRAClient:
             "temperature": temperature,
             "max_tokens": max_tokens,
             "stream": False,
-            "chat_template_kwargs": {"enable_thinking": enable_thinking},
         }
+        if enable_thinking is not None:
+            payload["chat_template_kwargs"] = {"enable_thinking": bool(enable_thinking)}
+        if reasoning_effort is not None and str(reasoning_effort).strip():
+            payload["reasoning_effort"] = str(reasoning_effort).strip()
+        if isinstance(reasoning, Mapping):
+            payload["reasoning"] = dict(reasoning)
         if tools:
             payload["tools"] = tools
         if stop:
@@ -3162,7 +3170,7 @@ class VLLMUnifiedClient(VLLMMultiLoRAClient):
         self,
         base_url: Optional[str] = None,
         api_key: Optional[str] = None,
-        timeout: int = 120,
+        timeout: Optional[float] = None,
         max_retries: int = 3,
     ) -> None:
         super().__init__(

@@ -2965,6 +2965,469 @@ class DirectorProductionRoom:
             "committed_inventory": self.workspace.list_inventory()["inventory"],
         }
 
+    def _effective_env(self, env: Optional[Mapping[str, str]] = None) -> Optional[Dict[str, str]]:
+        if env is not None:
+            return dict(env)
+        llm_env = self.llm_kwargs.get("env")
+        if isinstance(llm_env, Mapping):
+            return dict(llm_env)
+        return None
+
+    def build_director_gpu_lock_hooks(
+        self,
+        *,
+        gcs: Optional[Any] = None,
+        env: Optional[Mapping[str, str]] = None,
+        config: Optional[Mapping[str, Any]] = None,
+        launch_mode: str = "autorun",
+        health_probe_fn: Optional[Callable[..., Any]] = None,
+    ) -> Any:
+        return build_director_gpu_lock_hooks(
+            gcs=gcs,
+            env=self._effective_env(env),
+            config=config,
+            channel_id=self.channel_id,
+            chapter_id=self.chapter_id,
+            launch_mode=launch_mode,
+            health_probe_fn=health_probe_fn,
+        )
+
+    def handoff_phase1_to_phase2(
+        self,
+        *,
+        endpoint_url: Optional[str] = None,
+        bearer_token: Optional[str] = None,
+        env: Optional[Mapping[str, str]] = None,
+        shutdown_fn: Optional[Callable[..., Any]] = None,
+        health_probe_fn: Optional[Callable[..., Any]] = None,
+        health_unreachable_timeout_sec: float = 15.0,
+        poll_interval_sec: float = 0.5,
+    ) -> Dict[str, Any]:
+        """
+        Verifies Phase 1 reached `phase1_complete`, cleanly shuts down any active Phase 1
+        Colab vLLM runtime (`POST /v1/internal/shutdown` `unassign_runtime=True` -> verify
+        `/health` unreachable `<= 15 s` -> `mark_endpoint_forced_offline()` -> release Plane 4),
+        and confirms Plane 3 is clear before Phase 2 starts.
+        """
+        from platodoom import leases as leases_mod
+
+        chapter_doc = self.workspace.read_record("chapter")
+        ch_status = str(chapter_doc.get("status") or "").strip().lower()
+        if ch_status not in ("phase1_complete", "phase2_complete", "phase3_compiled"):
+            raise DirectorRoomError(
+                "PHASE1_NOT_COMPLETE",
+                f"Cannot hand off to Phase 2 while chapter status is '{ch_status or 'unknown'}' (expected 'phase1_complete').",
+                status_code=409,
+                details={"chapter_id": self.chapter_id, "status": ch_status},
+            )
+
+        eff_env = self._effective_env(env)
+        eff_ep = endpoint_url
+        eff_tok = bearer_token
+        if not eff_ep and self._resolved_provider is not None:
+            preset = str(getattr(self._resolved_provider, "preset_id", "") or "").strip().lower()
+            prov_id = str(getattr(self._resolved_provider, "provider_id", "") or "").strip().lower()
+            if preset == "colab_supervisor" or prov_id == "colab_supervisor":
+                eff_ep = str(getattr(self._resolved_provider, "base_url", "") or "").strip() or None
+                if not eff_tok:
+                    eff_tok = str(getattr(self._resolved_provider, "api_key", "") or "").strip() or None
+
+        shutdown_report = shutdown_phase1_colab_vllm_if_active(
+            endpoint_url=eff_ep,
+            bearer_token=eff_tok,
+            actor_session_slug=f"director_phase1_{self.chapter_id}",
+            env=eff_env,
+            check_all_vllm_leases=True,
+            health_unreachable_timeout_sec=health_unreachable_timeout_sec,
+            poll_interval_sec=poll_interval_sec,
+            shutdown_fn=shutdown_fn,
+            health_probe_fn=health_probe_fn,
+        )
+
+        probe = leases_mod.probe_colab_gpu_planes(
+            gcs=None,
+            env=eff_env,
+            health_probe_fn=health_probe_fn,
+        )
+        p3 = (probe.get("planes") or {}).get("plane3") or {}
+        if bool(p3.get("busy")):
+            raise DirectorRoomError(
+                "PHASE1_VLLM_SHUTDOWN_FAILED",
+                f"Plane 3 Colab vLLM endpoint is still busy after Phase 1 teardown: {p3.get('holder')}",
+                status_code=409,
+                details={"plane3": p3, "shutdown_report": shutdown_report},
+            )
+
+        report = {
+            "ok": True,
+            "channel_id": self.channel_id,
+            "chapter_id": self.chapter_id,
+            "shutdown_report": shutdown_report,
+            "plane3_clear": True,
+        }
+        self._emit_event("phase1_to_phase2_handoff", report)
+        return report
+
+    def run_phase2_with_gpu_lock(
+        self,
+        *,
+        gcs_store: Any,
+        image_studio_store: Any,
+        wait_for_job_fn: Callable[[str], Dict[str, Any]],
+        shutdown_receipt_fn: Optional[Callable[[], str]] = None,
+        compiler_kwargs: Optional[Mapping[str, Any]] = None,
+        session_id: Optional[str] = None,
+        env: Optional[Mapping[str, str]] = None,
+        config: Optional[Mapping[str, Any]] = None,
+        health_probe_fn: Optional[Callable[..., Any]] = None,
+        shutdown_fn: Optional[Callable[..., Any]] = None,
+        endpoint_url: Optional[str] = None,
+        bearer_token: Optional[str] = None,
+        health_unreachable_timeout_sec: float = 15.0,
+        poll_interval_sec: float = 0.5,
+    ) -> Dict[str, Any]:
+        """
+        Executes Phase 1 -> Phase 2 handoff (`handoff_phase1_to_phase2`) and runs
+        `world_deltas.execute_phase2_subbatches()` bound to the 4-Plane 1-GPU Lock.
+        """
+        from platodoom.world_deltas import execute_phase2_subbatches
+
+        handoff = self.handoff_phase1_to_phase2(
+            endpoint_url=endpoint_url,
+            bearer_token=bearer_token,
+            env=env,
+            shutdown_fn=shutdown_fn,
+            health_probe_fn=health_probe_fn,
+            health_unreachable_timeout_sec=health_unreachable_timeout_sec,
+            poll_interval_sec=poll_interval_sec,
+        )
+        hooks = self.build_director_gpu_lock_hooks(
+            gcs=gcs_store,
+            env=env,
+            config=config,
+            health_probe_fn=health_probe_fn,
+        )
+        p2_res = execute_phase2_subbatches(
+            self.workspace,
+            gcs_store=gcs_store,
+            image_studio_store=image_studio_store,
+            wait_for_job_fn=wait_for_job_fn,
+            gpu_lock_hooks=hooks,
+            shutdown_receipt_fn=shutdown_receipt_fn,
+            compiler_kwargs=compiler_kwargs,
+            cancel_token=self.cancel_token,
+            session_id=session_id,
+        )
+        return {
+            **p2_res,
+            "handoff": handoff,
+        }
+
+    def run_phase3_with_gpu_lock(
+        self,
+        *,
+        gcs_store: Any,
+        episode_id: Optional[str] = None,
+        enqueue_fn: Optional[Callable[[Mapping[str, Any]], Dict[str, Any]]] = None,
+        compiler_kwargs: Optional[Mapping[str, Any]] = None,
+        env: Optional[Mapping[str, str]] = None,
+        config: Optional[Mapping[str, Any]] = None,
+        health_probe_fn: Optional[Callable[..., Any]] = None,
+        commit_continuity: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Runs Phase 3 stateless compilation + mandatory 100% GCS Asset Pre-Flight Lock
+        (`MISSING_PREREQUISITE_IMAGES` boots 0 GPUs and acquires 0 locks) + 4-Plane
+        1-GPU locked FIFO batch enqueue.
+        """
+        from platodoom.world_deltas import compile_chapter_episode
+
+        hooks = self.build_director_gpu_lock_hooks(
+            gcs=gcs_store,
+            env=env,
+            config=config,
+            health_probe_fn=health_probe_fn,
+        )
+        return compile_chapter_episode(
+            self.workspace,
+            gcs_store=gcs_store,
+            episode_id=episode_id,
+            director_repair_factory=lambda sid, shid: build_tier2_shot_director_repair_fn(
+                self, scene_id=sid, shot_id=shid
+            ),
+            gpu_lock_hooks=hooks,
+            compiler_kwargs=compiler_kwargs,
+            cancel_token=self.cancel_token,
+            enqueue_fn=enqueue_fn,
+            commit_continuity=commit_continuity,
+        )
+
+    def run_sequential_chapter_pipeline(
+        self,
+        *,
+        gcs_store: Any,
+        image_studio_store: Any,
+        wait_for_job_fn: Callable[[str], Dict[str, Any]],
+        shutdown_receipt_fn: Callable[[], str],
+        enqueue_fn: Optional[Callable[[Mapping[str, Any]], Dict[str, Any]]] = None,
+        episode_id: Optional[str] = None,
+        phase2_compiler_kwargs: Optional[Mapping[str, Any]] = None,
+        phase3_compiler_kwargs: Optional[Mapping[str, Any]] = None,
+        env: Optional[Mapping[str, str]] = None,
+        config: Optional[Mapping[str, Any]] = None,
+        shutdown_fn: Optional[Callable[..., Any]] = None,
+        health_probe_fn: Optional[Callable[..., Any]] = None,
+        endpoint_url: Optional[str] = None,
+        bearer_token: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Executes strict sequential Phase 1 -> Phase 2 -> Phase 3 under 1-GPU exclusivity."""
+        phase1_res: Optional[Dict[str, Any]] = None
+        already_p1 = False
+        try:
+            cdoc = self.workspace.read_record("chapter")
+            if str(cdoc.get("status") or "").strip().lower() in ("phase1_complete", "phase2_complete", "phase3_compiled"):
+                already_p1 = True
+        except DirectorToolError:
+            already_p1 = False
+
+        if not already_p1:
+            phase1_res = self.run()
+
+        phase2_res = self.run_phase2_with_gpu_lock(
+            gcs_store=gcs_store,
+            image_studio_store=image_studio_store,
+            wait_for_job_fn=wait_for_job_fn,
+            shutdown_receipt_fn=shutdown_receipt_fn,
+            compiler_kwargs=phase2_compiler_kwargs,
+            env=env,
+            config=config,
+            health_probe_fn=health_probe_fn,
+            shutdown_fn=shutdown_fn,
+            endpoint_url=endpoint_url,
+            bearer_token=bearer_token,
+        )
+        phase3_res = self.run_phase3_with_gpu_lock(
+            gcs_store=gcs_store,
+            episode_id=episode_id,
+            enqueue_fn=enqueue_fn,
+            compiler_kwargs=phase3_compiler_kwargs,
+            env=env,
+            config=config,
+            health_probe_fn=health_probe_fn,
+        )
+        return {
+            "ok": True,
+            "channel_id": self.channel_id,
+            "chapter_id": self.chapter_id,
+            "phase1": phase1_res,
+            "phase2": phase2_res,
+            "phase3": phase3_res,
+        }
+
+
+# ---------------------------------------------------------------------------
+# Phase 1 -> Phase 2 -> Phase 3 GPU Handoff Helpers (Lazy Imports Only)
+# ---------------------------------------------------------------------------
+
+
+def _default_post_vllm_shutdown(
+    endpoint_url: str,
+    *,
+    bearer_token: Optional[str] = None,
+    reason: str = "phase1_to_phase2_handoff",
+    timeout_sec: float = 6.0,
+) -> Dict[str, Any]:
+    """Issues bounded `POST <origin>/v1/internal/shutdown` with `{"unassign_runtime": True}`."""
+    import urllib.error
+    import urllib.request
+    from platodoom.leases import endpoint_url_to_origin
+
+    origin = endpoint_url_to_origin(endpoint_url)
+    shutdown_url = f"{origin}/v1/internal/shutdown"
+    payload = json.dumps({"unassign_runtime": True, "reason": str(reason)}).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "ngrok-skip-browser-warning": "true",
+        "User-Agent": "platodoom-director-handoff/1.0",
+    }
+    if bearer_token and str(bearer_token).strip():
+        headers["Authorization"] = f"Bearer {str(bearer_token).strip()}"
+
+    req = urllib.request.Request(shutdown_url, data=payload, headers=headers, method="POST")
+    eff_timeout = min(max(0.5, float(timeout_sec)), 6.0)
+    try:
+        with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
+            code = int(getattr(resp, "status", 200) or 200)
+            raw = resp.read(32768).decode("utf-8", errors="replace")
+        return {"ok": 200 <= code < 300, "http_status": code, "body": raw, "shutdown_url": shutdown_url}
+    except urllib.error.HTTPError as exc:
+        return {"ok": False, "http_status": int(getattr(exc, "code", 0) or 0), "error": str(exc), "shutdown_url": shutdown_url}
+    except Exception as exc:
+        return {"ok": False, "http_status": 0, "error": str(exc), "shutdown_url": shutdown_url}
+
+
+def shutdown_phase1_colab_vllm_if_active(
+    *,
+    endpoint_url: Optional[str] = None,
+    bearer_token: Optional[str] = None,
+    actor_session_slug: str = "director_phase1",
+    env: Optional[Mapping[str, str]] = None,
+    check_all_vllm_leases: bool = True,
+    shutdown_timeout_sec: float = 6.0,
+    health_unreachable_timeout_sec: float = 15.0,
+    poll_interval_sec: float = 0.5,
+    shutdown_fn: Optional[Callable[..., Any]] = None,
+    health_probe_fn: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Phase 1 -> Phase 2 Colab vLLM teardown protocol (FS-050 §3.7.1, EC-20):
+      1. Discovers explicit `endpoint_url` and/or all non-offline/non-rotated leases in
+         `platodoom.leases.list_all_endpoint_leases(env=env)`.
+      2. Issues authenticated `POST <origin>/v1/internal/shutdown` (`unassign_runtime=True`, `<= 6.0 s`).
+      3. Polls `GET <origin>/health` (`<= 3.0 s`/probe) until unreachable within `<= 15.0 s`.
+      4. If `/health` stays live (`200`/`401`/`403`/`switching`) past the deadline, fails fast
+         with `DirectorRoomError("PHASE1_VLLM_SHUTDOWN_FAILED", status_code=409)` WITHOUT marking
+         offline or clearing Plane 4 — strictly blocking Phase 2!
+      5. Once unreachable is verified, calls `mark_endpoint_forced_offline()` and releases
+         Plane 4 if currently held by `phase == "vllm_serving"` (`terminal_verified=True`).
+    """
+    from platodoom import leases as leases_mod
+
+    targets: List[Tuple[str, Optional[str]]] = []
+    seen_norm: Set[str] = set()
+
+    if endpoint_url and str(endpoint_url).strip():
+        norm_ep = leases_mod.normalize_lease_endpoint_url(str(endpoint_url))
+        if norm_ep:
+            seen_norm.add(norm_ep)
+            tok = (
+                str(bearer_token).strip()
+                if (bearer_token and str(bearer_token).strip())
+                else leases_mod._resolve_bearer_token_for_endpoint(norm_ep, env=env)
+            )
+            targets.append((norm_ep, tok))
+
+    if check_all_vllm_leases:
+        all_leases = leases_mod.list_all_endpoint_leases(env=env)
+        for norm_ep, info in sorted(all_leases.items()):
+            if norm_ep in seen_norm:
+                continue
+            st = str((info or {}).get("status") or "").strip().lower()
+            if st in ("offline", "rotated"):
+                continue
+            seen_norm.add(norm_ep)
+            tok = leases_mod._resolve_bearer_token_for_endpoint(norm_ep, env=env)
+            targets.append((norm_ep, tok))
+
+    if not targets:
+        return {"ok": True, "shutdown_attempted": False, "endpoints_shutdown": [], "plane4_released": False}
+
+    eff_shutdown_fn = shutdown_fn or _default_post_vllm_shutdown
+    eff_health_fn = health_probe_fn or leases_mod._probe_vllm_endpoint_health
+    eff_poll = max(0.05, float(poll_interval_sec))
+    eff_deadline_budget = max(0.1, float(health_unreachable_timeout_sec))
+
+    endpoints_shutdown: List[Dict[str, Any]] = []
+    for norm_ep, tok in targets:
+        try:
+            sd_res = eff_shutdown_fn(
+                norm_ep,
+                bearer_token=tok,
+                reason="phase1_to_phase2_handoff",
+                timeout_sec=min(max(0.5, float(shutdown_timeout_sec)), 6.0),
+            )
+        except TypeError:
+            sd_res = eff_shutdown_fn(norm_ep)
+
+        deadline = time.monotonic() + eff_deadline_budget
+        last_probe: Dict[str, Any] = {"live": True, "status": "unknown"}
+        while True:
+            last_probe = leases_mod._invoke_health_probe_fn(
+                eff_health_fn,
+                norm_ep,
+                bearer_token=tok,
+                timeout_sec=min(leases_mod.PLANE3_HEALTH_TIMEOUT_SEC, max(0.2, deadline - time.monotonic())),
+            )
+            if not bool(last_probe.get("live")):
+                break
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                raise DirectorRoomError(
+                    "PHASE1_VLLM_SHUTDOWN_FAILED",
+                    (
+                        f"Phase 1 Colab vLLM endpoint '{norm_ep}' remained live "
+                        f"(HTTP {last_probe.get('http_status')}, status={last_probe.get('status')}) "
+                        f"{eff_deadline_budget:.1f}s after POST /v1/internal/shutdown. "
+                        "Refusing to start Phase 2 while Phase 1 GPU is still active."
+                    ),
+                    status_code=409,
+                    details={
+                        "endpoint_url": norm_ep,
+                        "shutdown_response": sd_res,
+                        "last_health_probe": last_probe,
+                    },
+                )
+            time.sleep(min(eff_poll, rem))
+
+        offline_res = leases_mod.mark_endpoint_forced_offline(
+            norm_ep,
+            actor_session_slug=actor_session_slug,
+            reason="Phase 1 -> Phase 2 handoff verified /health unreachable after /v1/internal/shutdown",
+            env=env,
+        )
+        endpoints_shutdown.append(
+            {
+                "endpoint_url": norm_ep,
+                "shutdown_response": sd_res,
+                "last_health_probe": last_probe,
+                "offline_result": offline_res,
+            }
+        )
+
+    plane4_released = False
+    cur_lock = leases_mod.inspect_colab_gpu_lock(env=env)
+    if isinstance(cur_lock, Mapping) and str(cur_lock.get("phase") or "").strip().lower() == "vllm_serving":
+        rel = leases_mod.release_colab_gpu_lock(
+            str(cur_lock.get("session_id") or ""),
+            terminal_verified=True,
+            reason="phase1_vllm_shutdown_verified",
+            env=env,
+        )
+        plane4_released = bool(rel.get("released"))
+
+    return {
+        "ok": True,
+        "shutdown_attempted": True,
+        "endpoints_shutdown": endpoints_shutdown,
+        "plane4_released": plane4_released,
+    }
+
+
+def build_director_gpu_lock_hooks(
+    *,
+    gcs: Optional[Any] = None,
+    env: Optional[Mapping[str, str]] = None,
+    config: Optional[Mapping[str, Any]] = None,
+    channel_id: Optional[str] = None,
+    chapter_id: Optional[str] = None,
+    launch_mode: str = "autorun",
+    health_probe_fn: Optional[Callable[..., Any]] = None,
+) -> Any:
+    """Delegates to `platodoom.leases.build_colab_gpu_lock_hooks()` for Director Room Phases 2–3."""
+    from platodoom.leases import build_colab_gpu_lock_hooks
+
+    return build_colab_gpu_lock_hooks(
+        gcs=gcs,
+        env=env,
+        config=config,
+        owner_entrypoint="director_room",
+        launch_mode=launch_mode,
+        channel_id=channel_id,
+        target_id=chapter_id,
+        health_probe_fn=health_probe_fn,
+    )
+
 
 # ---------------------------------------------------------------------------
 # Phase 3 Tier 2 `04_shot_director` Repair Callback Factory

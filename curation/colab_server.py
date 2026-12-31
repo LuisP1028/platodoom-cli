@@ -59,7 +59,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 if __name__ not in sys.modules:
     class _SupervisorNamespaceModule:
@@ -452,7 +452,7 @@ def resolve_vllm_model_parser_spec(
             "reasoning_parser": "deepseek_r1",
             "tool_call_parser": "hermes",
             "enable_auto_tool_choice": True,
-            "supports_enable_thinking": True,
+            "supports_enable_thinking": False,
         }
     if "qwen" in low:
         return {
@@ -4921,6 +4921,15 @@ def extract_tool_calls_from_text(text: str) -> ToolCallExtractionResult:
     return ToolCallExtractionResult(cleaned_text.strip(), tool_calls, reasoning_content)
 
 
+_THINKING_POSITIVE_EFFORTS: FrozenSet[str] = frozenset(
+    {"minimal", "low", "medium", "high", "xhigh", "max", "enabled", "true", "on"}
+)
+_THINKING_NEGATIVE_EFFORTS: FrozenSet[str] = frozenset(
+    {"none", "off", "disabled", "false", "0"}
+)
+_OPENAI_STANDARD_REASONING_EFFORTS: FrozenSet[str] = frozenset({"low", "medium", "high"})
+
+
 def _extract_caller_thinking_flag(payload: Dict[str, Any]) -> Optional[bool]:
     if not isinstance(payload, dict):
         return None
@@ -4943,10 +4952,26 @@ def _extract_caller_thinking_flag(payload: Dict[str, Any]) -> Optional[bool]:
     effort = payload.get("reasoning_effort")
     if isinstance(effort, str):
         eff_low = effort.strip().lower()
-        if eff_low in ("none", "off", "disabled", "false", "0"):
+        if eff_low in _THINKING_NEGATIVE_EFFORTS:
             return False
-        if eff_low in ("low", "medium", "high", "enabled", "true", "on"):
+        if eff_low in _THINKING_POSITIVE_EFFORTS:
             return True
+    reas = payload.get("reasoning")
+    if isinstance(reas, bool):
+        return reas
+    if isinstance(reas, dict):
+        if isinstance(reas.get("enabled"), bool):
+            return bool(reas["enabled"])
+        reas_effort = reas.get("effort")
+        if isinstance(reas_effort, str):
+            r_eff_low = reas_effort.strip().lower()
+            if r_eff_low in _THINKING_NEGATIVE_EFFORTS:
+                return False
+            if r_eff_low in _THINKING_POSITIVE_EFFORTS:
+                return True
+        reas_max_tokens = reas.get("max_tokens")
+        if isinstance(reas_max_tokens, int) and not isinstance(reas_max_tokens, bool):
+            return reas_max_tokens > 0
     return None
 
 
@@ -5415,8 +5440,13 @@ def _normalize_openai_chat_request_for_vllm(
         ctk.setdefault("enable_thinking", bool(thinking_pref))
         out["chat_template_kwargs"] = ctk
 
-    for custom_key in ("enable_thinking", "thinking", "prefer_batched"):
+    for custom_key in ("enable_thinking", "thinking", "reasoning", "prefer_batched"):
         out.pop(custom_key, None)
+
+    raw_eff = out.get("reasoning_effort")
+    if raw_eff is not None:
+        if not isinstance(raw_eff, str) or raw_eff.strip().lower() not in _OPENAI_STANDARD_REASONING_EFFORTS:
+            out.pop("reasoning_effort", None)
 
     raw_tools = out.get("tools")
     if isinstance(raw_tools, list) and len(raw_tools) > 0:
@@ -7930,6 +7960,7 @@ def build_openai_request_handler(
                     cat_entry = cat_models.get(slot.alias) or {}
                     p_spec = resolve_vllm_model_parser_spec(slot.alias, catalog_payload=getattr(engine, "_catalog_payload", None))
                     has_reas = bool(p_spec.get("reasoning_parser") is not None)
+                    supports_enable_thinking = bool(p_spec.get("supports_enable_thinking", False))
                     raw_ctx = int(slot.active_context_length or slot.max_model_len or 0)
                     ctx_len: Optional[int] = raw_ctx if raw_ctx > 0 else None
                     max_out = int(cat_entry.get("max_output_tokens") or (8192 if (ctx_len or 0) >= 65536 else 4096))
@@ -7955,6 +7986,7 @@ def build_openai_request_handler(
                         "active_context_length": ctx_len,
                         "max_output_tokens": max_out,
                         "reasoning": has_reas,
+                        "supports_enable_thinking": supports_enable_thinking,
                         "vision": slot_vision,
                         "input_modalities": ["text", "image"] if slot_vision else ["text"],
                         "max_num_seqs": slot_max_batch,

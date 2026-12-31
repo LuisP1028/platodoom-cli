@@ -52,7 +52,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from platodoom.channels import (
     CHANNEL_KIND_CHARACTER_SWAP,
@@ -61,16 +61,13 @@ from platodoom.channels import (
     DEFAULT_ASPECT_RATIO,
     DEFAULT_RENDER_PROFILE_ID,
     REF_IMAGE_MAX_EDGE_PX,
+    assert_pure_native_video_audio,
     build_expected_summary_task_tags,
     compute_visual_slot_layout,
     get_channel_kind,
     get_sticky_render_profile,
-    has_explicit_spoken_dialogue_input,
-    is_dialogue_track_locked,
     resolve_aspect_ratio_dimensions,
-    resolve_clip_voice_mode,
     resolve_render_profile,
-    resolve_room_acoustics_preset,
     validate_channel_id,
     validate_episode_manifest,
 )
@@ -94,6 +91,128 @@ DRIVE_WRITE_SCOPES = frozenset(
         "https://www.googleapis.com/auth/drive",
     }
 )
+
+DIRECT_STUDIO_ACTIVE_PATH: str = "direct_studio/session/active.json"
+DIRECT_STUDIO_RECEIPT_SENTINEL_RE = re.compile(r"PLATODOOM_DIRECT_STUDIO_RECEIPT_JSON:(\{[^\r\n]+\})")
+
+
+def parse_direct_studio_receipt_from_output(combined_output: str) -> Optional[Dict[str, Any]]:
+    """
+    Extracts the structured JSON payload from `PLATODOOM_DIRECT_STUDIO_RECEIPT_JSON:<json>`
+    emitted by a Direct Studio Notebook immediately before `runtime.unassign()`.
+    """
+    if not combined_output:
+        return None
+    matches = DIRECT_STUDIO_RECEIPT_SENTINEL_RE.findall(combined_output)
+    for raw_json in reversed(matches):
+        try:
+            parsed = json.loads(raw_json)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            continue
+    return None
+
+
+def _acquire_films_gpu_lock(
+    *,
+    owner_entrypoint: str,
+    notebook_name: str,
+    launch_mode: str,
+    phase: str,
+    channel_id: Optional[str] = None,
+    target_id: Optional[str] = None,
+    session_id: Optional[str] = None,
+    remote_state_ref: Optional[str] = None,
+    gcs: Optional[Any] = None,
+    env: Optional[Mapping[str, str]] = None,
+    config: Optional[Mapping[str, Any]] = None,
+    ignore_local_lock_paths: Sequence[Any] = (),
+    ignore_vllm_endpoint_url: Optional[str] = None,
+    adopt_session_id: Optional[str] = None,
+    health_probe_fn: Optional[Callable[..., Any]] = None,
+    select_target_fn: Optional[Callable[[Optional[Dict[str, Any]]], Optional[Dict[str, Any]]]] = None,
+) -> Dict[str, Any]:
+    """
+    Acquires the Cross-Process 4-Plane 1-GPU Exclusivity Lock (`platodoom.leases`),
+    translating `ColabGPUBusyError` into HTTP 409 `FilmsError("COLAB_GPU_BUSY")`.
+    """
+    from platodoom.leases import ColabGPUBusyError, acquire_colab_gpu_lock
+
+    try:
+        return acquire_colab_gpu_lock(
+            owner_entrypoint=owner_entrypoint,
+            notebook_name=notebook_name,
+            launch_mode=launch_mode,
+            phase=phase,
+            channel_id=channel_id,
+            target_id=target_id,
+            session_id=session_id,
+            remote_state_ref=remote_state_ref,
+            gcs=gcs,
+            env=env,
+            config=config,
+            ignore_local_lock_paths=ignore_local_lock_paths,
+            ignore_vllm_endpoint_url=ignore_vllm_endpoint_url,
+            adopt_session_id=adopt_session_id,
+            health_probe_fn=health_probe_fn,
+            select_target_fn=select_target_fn,
+        )
+    except ColabGPUBusyError as exc:
+        raise FilmsError(
+            "COLAB_GPU_BUSY",
+            exc.message,
+            status_code=409,
+            details=exc.details,
+        ) from exc
+
+
+def _release_films_gpu_lock(
+    session_id: Optional[str],
+    *,
+    pre_boot_abort: bool = False,
+    terminal_verified: bool = False,
+    reason: str = "",
+    gcs: Optional[Any] = None,
+    env: Optional[Mapping[str, str]] = None,
+    config: Optional[Mapping[str, Any]] = None,
+    health_probe_fn: Optional[Callable[..., Any]] = None,
+    ignore_local_lock_paths: Sequence[Any] = (),
+) -> Optional[Dict[str, Any]]:
+    if not session_id:
+        return None
+    from platodoom.leases import release_colab_gpu_lock
+
+    try:
+        return release_colab_gpu_lock(
+            str(session_id),
+            pre_boot_abort=pre_boot_abort,
+            terminal_verified=terminal_verified,
+            reason=reason,
+            gcs=gcs,
+            env=env,
+            config=config,
+            health_probe_fn=health_probe_fn,
+            ignore_local_lock_paths=ignore_local_lock_paths,
+        )
+    except Exception:
+        return None
+
+
+def _heartbeat_films_gpu_lock(
+    session_id: Optional[str],
+    *,
+    remote_state_ref: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> None:
+    if not session_id:
+        return
+    from platodoom.leases import heartbeat_colab_gpu_lock
+
+    try:
+        heartbeat_colab_gpu_lock(str(session_id), remote_state_ref=remote_state_ref, env=env)
+    except Exception:
+        pass
 DRIVE_TOKEN_REFRESH_MARGIN_SECONDS: float = 60.0
 
 _DRIVE_FOLDER_LOCK = threading.Lock()
@@ -1049,115 +1168,50 @@ def _assert_episode_notebook_has_no_legacy_seed_vc_v1(nb_obj: Mapping[str, Any],
                 )
 
 
-def summarize_episode_voice_swap_staging(manifest: Mapping[str, Any]) -> Dict[str, Any]:
+def _validate_episode_pure_native_audio(manifest: Mapping[str, Any]) -> Dict[str, Any]:
     """
-    Pure staging telemetry summary for an episode manifest (FS-047 Part 3 — ERR-01, ERR-04, ERR-06):
-      - `voice_modes_summary`: clip counts across `voice_swap`, `precision_override`, `legacy_timbre`, `native`
-      - `stage2_voice_swap_backends`: truthful per-clip Stage 2 engine (`seed_vc_v2_official` vs `rvc_v2`),
-        checkpoints (`['v2/cfm_small.pth', 'v2/ar_base.pth']` vs RVC `.pth`), `f0_condition=False`, `convert_style`
-      - `room_acoustics_summary`: per-clip acoustics honoring `room_acoustics_resolved` or falling back ONLY
-        to operator-authored `situation` / `scene_description` (NEVER compiled `prompt`)
-      - `voice_ref_advisories`: flattened Part 1 non-blocking voice reference hygiene advisories
-      - `perceptual_verification_required` & `perceptual_verification_status`
+    Fail-fast FS-050 §3.4 pure-native video audio validator across an episode manifest.
+    Rejects retired video voice modes (`voice_swap`, `precision_override`, `legacy_timbre`),
+    non-empty `voice_swap`, `voice_references`, `voice_refs`, `assets.voices`, locked
+    `dialogue_track` payloads, and `<Audio N>` prompt tokens with HTTP 400 `RETIRED_VOICE_MODE`.
     """
-    voice_modes_summary: Dict[str, int] = {
-        "voice_swap": 0,
-        "precision_override": 0,
-        "legacy_timbre": 0,
-        "native": 0,
-    }
-    stage2_voice_swap_backends: List[Dict[str, Any]] = []
-    room_acoustics_summary: List[Dict[str, Any]] = []
-    voice_ref_advisories: List[Dict[str, Any]] = []
+    if isinstance(manifest, Mapping):
+        top_assets = manifest.get("assets") if isinstance(manifest.get("assets"), Mapping) else {}
+        assert_pure_native_video_audio(
+            voice_mode=manifest.get("voice_mode"),
+            voice_swap=manifest.get("voice_swap"),
+            voice_references=manifest.get("voice_references"),
+            voice_refs=manifest.get("voice_refs"),
+            voices=top_assets.get("voices") if isinstance(top_assets, Mapping) else manifest.get("voices"),
+            dialogue_track=manifest.get("dialogue_track"),
+        )
 
+    clip_count = 0
     clips = manifest.get("clips") if isinstance(manifest, Mapping) else None
     if isinstance(clips, (list, tuple)):
         for idx, clip in enumerate(clips, start=1):
             if not isinstance(clip, Mapping):
                 continue
+            clip_count += 1
             try:
                 c_idx = int(clip.get("clip_index") or idx)
             except (TypeError, ValueError):
                 c_idx = idx
-            vm = resolve_clip_voice_mode(clip)
-            voice_modes_summary[vm] = voice_modes_summary.get(vm, 0) + 1
-
-            dt = clip.get("dialogue_track") if isinstance(clip.get("dialogue_track"), Mapping) else {}
-            existing_ra = clip.get("room_acoustics_resolved") or dt.get("room_acoustics_resolved")
-            if isinstance(existing_ra, Mapping) and str(existing_ra.get("resolved_preset") or "").strip():
-                ra = dict(existing_ra)
-                ra.setdefault("requested_preset", str(clip.get("room_acoustics_preset") or ra.get("resolved_preset") or "auto"))
-            else:
-                scene_text = " ".join(
-                    str(x or "")
-                    for x in (clip.get("situation"), clip.get("scene_description"), dt.get("scene_description"))
-                    if str(x or "").strip()
-                )
-                ra = resolve_room_acoustics_preset(
-                    clip.get("room_acoustics_preset") or dt.get("room_acoustics_preset") or "auto",
-                    scene_text=scene_text,
-                )
-
-            room_acoustics_summary.append(
-                {
-                    "clip_index": c_idx,
-                    "voice_mode": vm,
-                    "requested_preset": str(ra.get("requested_preset") or "auto"),
-                    "resolved_preset": str(ra.get("resolved_preset") or "subtle_room"),
-                    "wet_mix": ra.get("wet_mix"),
-                    "decay_sec": ra.get("decay_sec"),
-                }
+            clip_assets = clip.get("assets") if isinstance(clip.get("assets"), Mapping) else {}
+            assert_pure_native_video_audio(
+                voice_mode=clip.get("voice_mode"),
+                voice_swap=clip.get("voice_swap"),
+                voice_references=clip.get("voice_references"),
+                voice_refs=clip.get("voice_refs"),
+                voices=clip_assets.get("voices") if isinstance(clip_assets, Mapping) else clip.get("voices"),
+                dialogue_track=clip.get("dialogue_track"),
+                prompt_texts=(clip.get("prompt"), clip.get("situation")),
+                clip_index=c_idx,
             )
 
-            if vm == "voice_swap":
-                vs = clip.get("voice_swap") if isinstance(clip.get("voice_swap"), Mapping) else {}
-                vid = str(vs.get("voice_id") or "").strip() or None
-                rvc_path = str(vs.get("rvc_model_gcs_path") or "").strip().lstrip("/") or None
-                if rvc_path:
-                    backend_rec: Dict[str, Any] = {
-                        "clip_index": c_idx,
-                        "voice_id": vid,
-                        "engine": "rvc_v2",
-                        "checkpoints": [Path(rvc_path).name],
-                        "f0_condition": False,
-                        "convert_style": None,
-                    }
-                else:
-                    raw_cs = vs.get("convert_style")
-                    eff_cs = raw_cs if isinstance(raw_cs, bool) else True
-                    backend_rec = {
-                        "clip_index": c_idx,
-                        "voice_id": vid,
-                        "engine": "seed_vc_v2_official",
-                        "checkpoints": ["v2/cfm_small.pth", "v2/ar_base.pth"],
-                        "f0_condition": False,
-                        "convert_style": eff_cs,
-                    }
-                stage2_voice_swap_backends.append(backend_rec)
-
-                raw_advs = vs.get("voice_ref_advisories")
-                if isinstance(raw_advs, (list, tuple)):
-                    for adv in raw_advs:
-                        if isinstance(adv, Mapping):
-                            adv_copy = copy.deepcopy(dict(adv))
-                            adv_copy.setdefault("clip_index", c_idx)
-                            if vid and not adv_copy.get("voice_id"):
-                                adv_copy["voice_id"] = vid
-                            voice_ref_advisories.append(adv_copy)
-
-    perceptual_required = bool(
-        voice_modes_summary.get("voice_swap", 0) > 0
-        or voice_modes_summary.get("precision_override", 0) > 0
-    )
     return {
-        "voice_modes_summary": voice_modes_summary,
-        "stage2_voice_swap_backends": stage2_voice_swap_backends,
-        "room_acoustics_summary": room_acoustics_summary,
-        "voice_ref_advisories": voice_ref_advisories,
-        "perceptual_verification_required": perceptual_required,
-        "perceptual_verification_status": (
-            "pending_live_operator_audit" if perceptual_required else "not_required"
-        ),
+        "voice_mode": "native",
+        "voice_modes_summary": {"native": clip_count},
     }
 
 
@@ -1383,8 +1437,10 @@ def _align_manifest_for_target_profile(
     """
     Aligns a draft episode manifest's `render_profile` and Realism trigger word (`r34l1sm`)
     with the explicitly selected target render profile before publishing to GCS.
+    Enforces pure native MiniMax-H3 video audio (`assert_pure_native_video_audio`).
     """
     aligned = copy.deepcopy(dict(manifest))
+    _validate_episode_pure_native_audio(aligned)
     aligned["render_profile"] = dict(target_profile)
     wf_mode = str(target_profile.get("workflow_mode") or "").strip().lower()
     use_realism = (
@@ -1397,37 +1453,24 @@ def _align_manifest_for_target_profile(
         for clip in clips:
             if not isinstance(clip, dict):
                 continue
-            clip_voice_mode = resolve_clip_voice_mode(clip)
-            clip_locked = (clip_voice_mode == "precision_override") or is_dialogue_track_locked(clip.get("dialogue_track"))
-            clip_voice_swap = clip_voice_mode == "voice_swap"
-            clip_is_talking = (
-                clip_locked
-                or clip_voice_swap
-                or (str(clip.get("dialogue_mode") or "").strip().lower() == "dialogue_allowed")
-            )
-            if clip_locked or clip_voice_swap:
-                clip["voice_references"] = []
-                clip["dialogue_mode"] = "dialogue_allowed"
             prompt = str(clip.get("prompt") or "")
+            has_dialogue_turns = isinstance(clip.get("dialogue_turns"), (list, tuple)) and len(clip["dialogue_turns"]) > 0
+            clip_is_talking = (
+                str(clip.get("dialogue_mode") or "").strip().lower() == "dialogue_allowed"
+                or has_dialogue_turns
+                or bool(re.search(r"<d\b[^>]*>", prompt, flags=re.IGNORECASE))
+            )
             if not prompt:
                 continue
             clip_use_realism = False if clip_is_talking else use_realism
-            has_voices = False if (clip_locked or clip_voice_swap) else bool(clip.get("voice_references"))
             clip_layout = compute_visual_slot_layout(clip.get("references") or ())
             expected_tags = build_expected_summary_task_tags(
                 chain_from_previous=bool(clip.get("chain_from_previous", False)),
                 has_normal_references=clip_layout["subject_count"] > 0,
                 has_keyframes=bool(clip_layout["keyframe_slots_set"]),
-                has_voices=has_voices,
+                has_voices=False,
             )
             ref_prefix = "[" + " + ".join(expected_tags) + "]"
-            if clip_locked or clip_voice_swap:
-                prompt = re.sub(
-                    r"(?im)(^summary:\s*\n)\[[^\]]*\]",
-                    lambda m: f"{m.group(1)}{ref_prefix}",
-                    prompt,
-                    count=1,
-                )
             if not clip_use_realism:
                 clip["prompt"] = re.sub(r"\br34l1sm\b[\.,:]*[ \t]*", "", prompt, flags=re.IGNORECASE).strip()
             else:
@@ -1561,60 +1604,8 @@ def stage_episode_colab_notebook(
                 f"Episode '{ep_id}' was not found in GCS at gs://{gcs_bucket}/{manifest_object_path}. Publish it first.",
                 status_code=404,
             )
-        if any(
-            is_dialogue_track_locked(c.get("dialogue_track"))
-            for c in (loaded_ep.get("clips") or [])
-            if isinstance(c, Mapping)
-        ):
-            from platodoom.dialogue_assembler import ensure_episode_dialogue_tracks_assembled
-
-            working_ep = copy.deepcopy(dict(loaded_ep))
-            working_ep.setdefault("channel_id", cid)
-            working_ep.setdefault("episode_id", ep_id)
-            assembled_ep = ensure_episode_dialogue_tracks_assembled(gcs, working_ep)
-            orig_tracks = [
-                c.get("dialogue_track")
-                for c in (loaded_ep.get("clips") or [])
-                if isinstance(c, Mapping)
-            ]
-            new_tracks = [
-                c.get("dialogue_track")
-                for c in (assembled_ep.get("clips") or [])
-                if isinstance(c, Mapping)
-            ]
-            if new_tracks != orig_tracks:
-                publish_result = store.publish_episode_manifest(cid, assembled_ep)
-                published_now = True
-                if isinstance(publish_result.get("episode"), Mapping):
-                    loaded_ep = publish_result["episode"]
-            else:
-                validate_episode_manifest(
-                    loaded_ep,
-                    strict_profile=True,
-                    gcs_bucket=gcs_bucket,
-                    require_assembled_dialogue=True,
-                )
+        _validate_episode_pure_native_audio(loaded_ep)
         store.validate_episode_assets_on_gcs(loaded_ep)
-        for _idx, _clip in enumerate(loaded_ep.get("clips") or (), start=1):
-            if not isinstance(_clip, Mapping):
-                continue
-            if resolve_clip_voice_mode(_clip) == "voice_swap":
-                try:
-                    _c_idx = int(_clip.get("clip_index") or _idx)
-                except (TypeError, ValueError):
-                    _c_idx = _idx
-                _prompt_txt = str(_clip.get("prompt") or "")
-                _sit_txt = str(_clip.get("situation") or "")
-                if not (
-                    has_explicit_spoken_dialogue_input(_prompt_txt)
-                    or has_explicit_spoken_dialogue_input(_sit_txt)
-                ):
-                    raise FilmsValidationError(
-                        "VOICE_SWAP_EMPTY_DIALOGUE",
-                        f"Clip {_c_idx} uses voice_mode='voice_swap' but lacks explicit spoken dialogue in both prompt and situation.",
-                        status_code=400,
-                        details={"clip_index": _c_idx, "episode_id": ep_id},
-                    )
         staged_episode_doc = loaded_ep
         ep_folder_link = store.gcs_console_prefix_url(f"channels/{cid}/episodes/{ep_id}/") or ""
         vs = loaded_ep.get("video_spec") if isinstance(loaded_ep.get("video_spec"), Mapping) else {}
@@ -1725,7 +1716,7 @@ def stage_episode_colab_notebook(
         drive_notebook_name = str((drive_res or {}).get("name") or drive_filename)
         drive_sync_mode = str((drive_res or {}).get("mode") or "create")
 
-    staging_voice_summary = summarize_episode_voice_swap_staging(staged_episode_doc or {})
+    staging_voice_summary = _validate_episode_pure_native_audio(staged_episode_doc or {})
     voice_modes_summary = staging_voice_summary["voice_modes_summary"]
     raw_ref_cap = (
         staged_episode_doc.get("ref_image_max_edge_px")
@@ -1735,10 +1726,6 @@ def stage_episode_colab_notebook(
     eff_ref_image_max_edge_px = validate_ref_image_max_edge_px(
         raw_ref_cap,
         default=REF_IMAGE_MAX_EDGE_PX,
-    )
-    precision_override_turbo_advisory = bool(
-        str(resolved_profile.get("profile_id") or "").strip().lower() == "turbo_8step"
-        and voice_modes_summary.get("precision_override", 0) > 0
     )
 
     return {
@@ -1770,14 +1757,9 @@ def stage_episode_colab_notebook(
         "reroll_clip": int(reroll_clip or 0),
         "watermark_logo_synced": watermark_logo_synced,
         "watermark_logo_sync_error": watermark_logo_sync_error,
+        "voice_mode": "native",
         "voice_modes_summary": voice_modes_summary,
-        "stage2_voice_swap_backends": staging_voice_summary["stage2_voice_swap_backends"],
-        "room_acoustics_summary": staging_voice_summary["room_acoustics_summary"],
-        "voice_ref_advisories": staging_voice_summary["voice_ref_advisories"],
-        "perceptual_verification_required": staging_voice_summary["perceptual_verification_required"],
-        "perceptual_verification_status": staging_voice_summary["perceptual_verification_status"],
         "ref_image_max_edge_px": eff_ref_image_max_edge_px,
-        "precision_override_turbo_advisory": precision_override_turbo_advisory,
     }
 
 
@@ -2266,15 +2248,23 @@ def _run_selenium_colab_episode_worker(
     headless: bool = False,
     repo_dir: Optional[Path | str] = None,
     max_runtime_sec: float = 5400.0,
-) -> None:
+    gpu_session_id: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+    boot_tracker: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     """
     Background worker that opens the staged notebook in Brave/Chrome via Selenium,
     waits for Colab cells to hydrate (falling back to local `.ipynb` upload if
     Drive URL access is mismatched), triggers `Run All`, auto-confirms Drive mount
-    prompts, and streams cell execution progress until completion or cancellation.
+    prompts, and streams cell execution progress until `PLATODOOM_DIRECT_STUDIO_RECEIPT_JSON`
+    receipt completion, cell completion, error, or cancellation.
     """
     driver = None
     final_state = "failed"
+    observed_receipt: Optional[Dict[str, Any]] = None
+    receipt_first_seen_mono: Optional[float] = None
+    boot_triggered = False
+    eff_gpu_sid = gpu_session_id or (str(staged.get("gpu_lock_session_id") or "").strip() or None)
     try:
         from selenium import webdriver
         from selenium.webdriver.chrome.service import Service as ChromeService
@@ -2319,7 +2309,7 @@ def _run_selenium_colab_episode_worker(
 
         if cancel_event.is_set():
             final_state = "stopped"
-            return
+            return {"ok": False, "state": "stopped", "receipt": observed_receipt, "boot_triggered": boot_triggered}
 
         _update_autorun_state(
             run_id,
@@ -2336,7 +2326,7 @@ def _run_selenium_colab_episode_worker(
             while time.time() < hydrate_deadline:
                 if cancel_event.is_set():
                     final_state = "stopped"
-                    return
+                    return {"ok": False, "state": "stopped", "receipt": observed_receipt, "boot_triggered": boot_triggered}
                 cur_url = str(driver.current_url or "")
                 if "accounts.google.com" in cur_url:
                     raise RuntimeError(
@@ -2373,7 +2363,7 @@ def _run_selenium_colab_episode_worker(
         for attempt in range(1, 4):
             if cancel_event.is_set():
                 final_state = "stopped"
-                return
+                return {"ok": False, "state": "stopped", "receipt": observed_receipt, "boot_triggered": boot_triggered}
             try:
                 res = driver.execute_script(pcs.COLAB_RUN_ALL_JS)
                 if bool(res):
@@ -2389,6 +2379,10 @@ def _run_selenium_colab_episode_worker(
                 "Click 'Open in Colab ↗' or trigger Runtime -> Run all in Colab."
             )
 
+        boot_triggered = True
+        if isinstance(boot_tracker, dict):
+            boot_tracker["boot_triggered"] = True
+
         run_started_mono = time.time()
         last_keepalive_mono = run_started_mono
         _update_autorun_state(
@@ -2403,7 +2397,7 @@ def _run_selenium_colab_episode_worker(
         while time.time() - run_started_mono < float(max_runtime_sec):
             if cancel_event.wait(2.5):
                 final_state = "stopped"
-                return
+                return {"ok": False, "state": "stopped", "receipt": observed_receipt, "boot_triggered": boot_triggered}
 
             # Auto-click Colab "Run anyway" trust dialogs in Shadow DOM (zero Drive mount dialogs)
             try:
@@ -2419,6 +2413,8 @@ def _run_selenium_colab_episode_worker(
             try:
                 dom = driver.execute_script(pcs.COLAB_DOM_INSPECT_JS) or {}
             except Exception as exc:
+                if observed_receipt is not None:
+                    break
                 raise RuntimeError(f"Lost connection to Colab browser window: {exc}") from exc
 
             kernel_state = str(dom.get("kernelState") or "")
@@ -2431,6 +2427,44 @@ def _run_selenium_colab_episode_worker(
             combined_out = str(dom.get("combinedOutput") or "")
             output_tail = combined_out[-1600:] if combined_out else ""
 
+            # 1. Receipt-First Check BEFORE evaluating dialogErrors (`runtime.unassign()` disconnect modal)
+            parsed_receipt = parse_direct_studio_receipt_from_output(combined_out)
+            if parsed_receipt is not None:
+                observed_receipt = parsed_receipt
+                if isinstance(boot_tracker, dict):
+                    boot_tracker["receipt"] = dict(observed_receipt)
+                if receipt_first_seen_mono is None:
+                    receipt_first_seen_mono = time.time()
+                disconnected_after_receipt = bool(dialog_errors) or (
+                    kernel_state.lower() in ("disconnected", "not connected", "idle", "")
+                    and (time.time() - receipt_first_seen_mono >= 3.0)
+                )
+                if bool(observed_receipt.get("unassign_invoked")) or disconnected_after_receipt:
+                    final_state = "completed"
+                    done_msg = (
+                        f"Direct Studio run completed ({nb_name}; receipt verified, "
+                        f"unassign_invoked={bool(observed_receipt.get('unassign_invoked'))})."
+                    )
+                    _update_autorun_state(
+                        run_id,
+                        active=False,
+                        state="completed",
+                        cell_current=code_cell_count,
+                        cell_total=code_cell_count,
+                        kernel_state=kernel_state,
+                        output_tail=output_tail,
+                        receipt=dict(observed_receipt),
+                        error=None,
+                        message=done_msg,
+                        finished_at=_utc_now_iso(),
+                    )
+                    return {
+                        "ok": True,
+                        "state": "completed",
+                        "receipt": dict(observed_receipt),
+                        "boot_triggered": boot_triggered,
+                    }
+
             try:
                 cinfo = driver.execute_script(COLAB_CELL_COUNT_JS) or {}
                 detected_total = int(cinfo.get("codeCells") or 0)
@@ -2439,14 +2473,15 @@ def _run_selenium_colab_episode_worker(
             except Exception:
                 pass
 
-            if cell_errors:
-                raise RuntimeError(f"Colab notebook error: {cell_errors[0]}")
-            if session_limit_dialogs:
-                raise RuntimeError(f"Colab session limit reached: {session_limit_dialogs[0][:240]}")
-            if outage_banners:
-                raise RuntimeError(f"Colab runtime provisioning error: {outage_banners[0][:240]}")
-            if dialog_errors:
-                raise RuntimeError(f"Colab runtime error: {dialog_errors[0][:240]}")
+            if observed_receipt is None:
+                if cell_errors:
+                    raise RuntimeError(f"Colab notebook error: {cell_errors[0]}")
+                if session_limit_dialogs:
+                    raise RuntimeError(f"Colab session limit reached: {session_limit_dialogs[0][:240]}")
+                if outage_banners:
+                    raise RuntimeError(f"Colab runtime provisioning error: {outage_banners[0][:240]}")
+                if dialog_errors:
+                    raise RuntimeError(f"Colab runtime error: {dialog_errors[0][:240]}")
 
             elapsed = time.time() - run_started_mono
             if (
@@ -2482,7 +2517,12 @@ def _run_selenium_colab_episode_worker(
                     message=done_msg,
                     finished_at=_utc_now_iso(),
                 )
-                return
+                return {
+                    "ok": True,
+                    "state": "completed",
+                    "receipt": observed_receipt,
+                    "boot_triggered": boot_triggered,
+                }
 
             display_cell = (active_idx + 1) if active_idx >= 0 else max(1, min(completed_count + 1, code_cell_count))
             k_suffix = f" | kernel: {kernel_state}" if kernel_state else ""
@@ -2506,7 +2546,26 @@ def _run_selenium_colab_episode_worker(
                     driver.execute_script(pcs.COLAB_KEEPALIVE_PING_JS)
                 except Exception:
                     pass
+                _heartbeat_films_gpu_lock(eff_gpu_sid, remote_state_ref=DIRECT_STUDIO_ACTIVE_PATH, env=env)
                 last_keepalive_mono = time.time()
+
+        if observed_receipt is not None:
+            final_state = "completed"
+            _update_autorun_state(
+                run_id,
+                active=False,
+                state="completed",
+                receipt=dict(observed_receipt),
+                error=None,
+                message=f"Direct Studio run completed ({nb_name}; receipt verified).",
+                finished_at=_utc_now_iso(),
+            )
+            return {
+                "ok": True,
+                "state": "completed",
+                "receipt": dict(observed_receipt),
+                "boot_triggered": boot_triggered,
+            }
 
         raise RuntimeError(
             f"Colab Auto-Run exceeded the {int(max_runtime_sec // 60)}-minute monitor timeout. "
@@ -2523,6 +2582,13 @@ def _run_selenium_colab_episode_worker(
             message=f"Auto-Run failed: {exc}",
             finished_at=_utc_now_iso(),
         )
+        return {
+            "ok": False,
+            "state": "failed",
+            "error": str(exc),
+            "receipt": observed_receipt,
+            "boot_triggered": boot_triggered,
+        }
     finally:
         if driver is not None:
             if final_state == "failed":
@@ -2559,16 +2625,16 @@ def launch_episode_on_colab(
     config: Optional[Mapping[str, Any]] = None,
     repo_dir: Optional[Path | str] = None,
     env: Optional[Mapping[str, str]] = None,
-    worker_fn: Optional[Callable[..., None]] = None,
+    worker_fn: Optional[Callable[..., Any]] = None,
     drive_sync_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+    adopt_gpu_session_id: Optional[str] = None,
+    health_probe_fn: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
     """
-    Stages the configured Colab notebook in GCS + local `0o600` cache and either:
-      - `mode="open_tab"`: syncs ONLY the lightweight `.ipynb` shell to Google Drive
-        (`PLATODOOM_COLAB_LAUNCHERS/`) and returns the real `colab.research.google.com/drive/<id>`
-        URL + 1-click `.ipynb` `download_url`, or
-      - `mode="autorun"`: pre-flights Selenium/Brave/auth (zero Drive API calls), cancels any
-        prior worker, and launches the per-run cancelable Colab Auto-Run background worker.
+    Enforces the Cross-Process 4-Plane 1-GPU Exclusivity Lock (`COLAB_GPU_BUSY` HTTP 409)
+    BEFORE any preflight, staging, Drive sync, or browser boot (zero silent preemption),
+    then stages and launches the configured Direct Studio Episode notebook in `open_tab`
+    or `autorun` mode.
     """
     global _ACTIVE_CANCEL_EVENT, _ACTIVE_WORKER_THREAD
 
@@ -2580,25 +2646,81 @@ def launch_episode_on_colab(
             status_code=400,
         )
 
-    # Pre-flight Auto-Run dependencies BEFORE staging if running real Selenium worker
-    if eff_mode == "autorun" and worker_fn is None:
-        _preflight_autorun_environment()
+    cid = validate_channel_id(channel_id)
+    eff_env = dict(env) if env is not None else store._eff_env()
+    gcs = store._gcs()
 
-    staged = stage_episode_colab_notebook(
-        store,
-        channel_id,
-        episode_id=episode_id,
-        manifest=manifest,
-        render_profile=render_profile,
-        reroll_clip=reroll_clip,
-        publish_first=publish_first,
-        sync_to_drive=(eff_mode == "open_tab"),
-        drive_sync_fn=drive_sync_fn,
+    # Resolve expected notebook name upfront (0 GCS/Drive calls) for Plane 4 metadata
+    est_nb_name = "MiniMax_H3_Prompt_Lab_Turbo8.ipynb"
+    try:
+        rp_src = render_profile
+        if rp_src is None and isinstance(manifest, Mapping):
+            rp_src = manifest.get("render_profile")
+        if isinstance(rp_src, Mapping):
+            est_rp = resolve_render_profile(
+                profile_id=rp_src.get("profile_id") or rp_src.get("render_profile_id"),
+                workflow_mode=rp_src.get("workflow_mode"),
+                channel_kind=CHANNEL_KIND_REF2VA,
+                strict=False,
+            )
+            est_nb_name = str(est_rp.get("notebook_name") or est_nb_name)
+        elif isinstance(rp_src, str) and rp_src.strip():
+            est_rp = resolve_render_profile(rp_src.strip(), channel_kind=CHANNEL_KIND_REF2VA, strict=False)
+            est_nb_name = str(est_rp.get("notebook_name") or est_nb_name)
+        else:
+            est_nb_name = str(get_sticky_render_profile(cid, env=eff_env).get("notebook_name") or est_nb_name)
+    except Exception:
+        pass
+
+    target_ep_hint = str(episode_id or (manifest.get("episode_id") if isinstance(manifest, Mapping) else "") or "").strip() or None
+
+    # Mandatory 4-Plane 1-GPU Exclusivity Lock BEFORE preflight, staging, Drive sync, or browser boot!
+    gpu_lock_res = _acquire_films_gpu_lock(
+        owner_entrypoint="launch_episode_on_colab",
+        notebook_name=est_nb_name,
+        launch_mode=eff_mode,
+        phase="direct_episode",
+        channel_id=cid,
+        target_id=target_ep_hint,
+        remote_state_ref=DIRECT_STUDIO_ACTIVE_PATH,
+        gcs=gcs,
+        env=eff_env,
         config=config,
-        repo_dir=repo_dir,
-        env=env,
+        adopt_session_id=adopt_gpu_session_id,
+        health_probe_fn=health_probe_fn,
     )
+    gpu_session_id = str(gpu_lock_res["session_id"])
 
+    try:
+        # Pre-flight Auto-Run dependencies AFTER 4-Plane Lock, BEFORE staging if running real Selenium worker
+        if eff_mode == "autorun" and worker_fn is None:
+            _preflight_autorun_environment()
+
+        staged = stage_episode_colab_notebook(
+            store,
+            cid,
+            episode_id=episode_id,
+            manifest=manifest,
+            render_profile=render_profile,
+            reroll_clip=reroll_clip,
+            publish_first=publish_first,
+            sync_to_drive=(eff_mode == "open_tab"),
+            drive_sync_fn=drive_sync_fn,
+            config=config,
+            repo_dir=repo_dir,
+            env=eff_env,
+        )
+    except Exception:
+        if not gpu_lock_res.get("adopted"):
+            _release_films_gpu_lock(
+                gpu_session_id,
+                pre_boot_abort=True,
+                reason="launch_episode_pre_boot_abort",
+                env=eff_env,
+            )
+        raise
+
+    staged["gpu_lock_session_id"] = gpu_session_id
     rp = staged["render_profile"]
     rp_label = str(rp.get("display_label") or rp.get("short_label") or rp.get("profile_id") or "")
     now_iso = _utc_now_iso()
@@ -2641,6 +2763,7 @@ def launch_episode_on_colab(
         return {
             "ok": True,
             "mode": "open_tab",
+            "gpu_lock_session_id": gpu_session_id,
             "staged": staged,
             "colab_url": staged["colab_url"],
             "drive_file_id": staged.get("drive_file_id"),
@@ -2651,12 +2774,53 @@ def launch_episode_on_colab(
             "autorun": get_episode_colab_autorun_status(),
         }
 
-    # Cancel any existing active Auto-Run worker cleanly before spawning the new one
-    stop_episode_colab_autorun(wait_sec=2.0)
-
     run_id = f"run_{secrets.token_hex(6)}"
     cancel_event = threading.Event()
+    is_real_worker = worker_fn is None
     target_fn = worker_fn if worker_fn is not None else _run_selenium_colab_episode_worker
+    boot_tracker: Dict[str, Any] = {"boot_triggered": False, "receipt": None}
+
+    def _run_episode_worker_with_lock() -> None:
+        res: Any = None
+        try:
+            call_kwargs: Dict[str, Any] = {"headless": bool(headless), "repo_dir": repo_dir}
+            if is_real_worker:
+                call_kwargs.update(
+                    {
+                        "gpu_session_id": gpu_session_id,
+                        "env": eff_env,
+                        "boot_tracker": boot_tracker,
+                    }
+                )
+            res = target_fn(run_id, cancel_event, staged, **call_kwargs)
+        except Exception as exc:
+            _update_autorun_state(
+                run_id,
+                active=False,
+                state="failed",
+                error=str(exc),
+                message=f"Auto-Run failed: {exc}",
+                finished_at=_utc_now_iso(),
+            )
+        finally:
+            if not gpu_lock_res.get("adopted"):
+                rec_out = (
+                    res.get("receipt")
+                    if isinstance(res, Mapping) and isinstance(res.get("receipt"), Mapping)
+                    else boot_tracker.get("receipt")
+                )
+                term_ok = bool(isinstance(rec_out, Mapping) and rec_out.get("unassign_invoked") is True)
+                pre_abort = bool(is_real_worker and not boot_tracker.get("boot_triggered"))
+                _release_films_gpu_lock(
+                    gpu_session_id,
+                    pre_boot_abort=pre_abort,
+                    terminal_verified=term_ok,
+                    reason="launch_episode_worker_exit",
+                    gcs=gcs,
+                    env=eff_env,
+                    config=config,
+                    health_probe_fn=health_probe_fn,
+                )
 
     with _AUTORUN_LOCK:
         _ACTIVE_CANCEL_EVENT = cancel_event
@@ -2690,9 +2854,7 @@ def launch_episode_on_colab(
             }
         )
         worker = threading.Thread(
-            target=target_fn,
-            args=(run_id, cancel_event, staged),
-            kwargs={"headless": bool(headless), "repo_dir": repo_dir},
+            target=_run_episode_worker_with_lock,
             name=f"films-colab-{run_id}",
             daemon=True,
         )
@@ -2702,6 +2864,7 @@ def launch_episode_on_colab(
     return {
         "ok": True,
         "mode": "autorun",
+        "gpu_lock_session_id": gpu_session_id,
         "staged": staged,
         "colab_url": staged["colab_url"],
         "download_url": staged.get("download_url", ""),
@@ -2727,16 +2890,15 @@ def launch_swap_on_colab(
     config: Optional[Mapping[str, Any]] = None,
     repo_dir: Optional[Path | str] = None,
     env: Optional[Mapping[str, str]] = None,
-    worker_fn: Optional[Callable[..., None]] = None,
+    worker_fn: Optional[Callable[..., Any]] = None,
     drive_sync_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+    adopt_gpu_session_id: Optional[str] = None,
+    health_probe_fn: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
     """
-    Stages `MiniMax_H3_Character_Swap.ipynb` via GCS + local `0o600` cache and either:
-      - `mode="open_tab"`: syncs ONLY the lightweight `.ipynb` shell to Google Drive
-        (`PLATODOOM_COLAB_LAUNCHERS/`) and returns the real `colab.research.google.com/drive/<id>`
-        URL + 1-click `.ipynb` `download_url`, or
-      - `mode="autorun"`: pre-flights Selenium/Brave/auth (zero Drive API calls), cancels any
-        prior worker, and launches the per-run cancelable Colab Auto-Run background worker (5400s ceiling).
+    Enforces the Cross-Process 4-Plane 1-GPU Exclusivity Lock (`COLAB_GPU_BUSY` HTTP 409)
+    BEFORE any preflight, staging, Drive sync, or browser boot (zero silent preemption),
+    then stages and launches `MiniMax_H3_Character_Swap.ipynb` in `open_tab` or `autorun` mode.
     """
     global _ACTIVE_CANCEL_EVENT, _ACTIVE_WORKER_THREAD
 
@@ -2748,25 +2910,58 @@ def launch_swap_on_colab(
             status_code=400,
         )
 
-    if eff_mode == "autorun" and worker_fn is None:
-        _preflight_autorun_environment()
+    cid = validate_channel_id(channel_id)
+    eff_env = dict(env) if env is not None else store._eff_env()
+    gcs = store._gcs()
+    target_job_hint = str(job_id or (manifest.get("job_id") if isinstance(manifest, Mapping) else "") or "").strip() or None
 
-    staged = stage_swap_colab_notebook(
-        store,
-        channel_id,
-        job_id=job_id,
-        manifest=manifest,
-        render_profile=render_profile,
-        precision=precision,
-        hero_steps_override=hero_steps_override,
-        publish_first=publish_first,
-        sync_to_drive=(eff_mode == "open_tab"),
-        drive_sync_fn=drive_sync_fn,
+    # Mandatory 4-Plane 1-GPU Exclusivity Lock BEFORE preflight, staging, Drive sync, or browser boot!
+    gpu_lock_res = _acquire_films_gpu_lock(
+        owner_entrypoint="launch_swap_on_colab",
+        notebook_name=CHARACTER_SWAP_NOTEBOOK_NAME,
+        launch_mode=eff_mode,
+        phase="direct_swap",
+        channel_id=cid,
+        target_id=target_job_hint,
+        remote_state_ref=DIRECT_STUDIO_ACTIVE_PATH,
+        gcs=gcs,
+        env=eff_env,
         config=config,
-        repo_dir=repo_dir,
-        env=env,
+        adopt_session_id=adopt_gpu_session_id,
+        health_probe_fn=health_probe_fn,
     )
+    gpu_session_id = str(gpu_lock_res["session_id"])
 
+    try:
+        if eff_mode == "autorun" and worker_fn is None:
+            _preflight_autorun_environment()
+
+        staged = stage_swap_colab_notebook(
+            store,
+            cid,
+            job_id=job_id,
+            manifest=manifest,
+            render_profile=render_profile,
+            precision=precision,
+            hero_steps_override=hero_steps_override,
+            publish_first=publish_first,
+            sync_to_drive=(eff_mode == "open_tab"),
+            drive_sync_fn=drive_sync_fn,
+            config=config,
+            repo_dir=repo_dir,
+            env=eff_env,
+        )
+    except Exception:
+        if not gpu_lock_res.get("adopted"):
+            _release_films_gpu_lock(
+                gpu_session_id,
+                pre_boot_abort=True,
+                reason="launch_swap_pre_boot_abort",
+                env=eff_env,
+            )
+        raise
+
+    staged["gpu_lock_session_id"] = gpu_session_id
     rp = staged["render_profile"]
     rp_label = str(rp.get("display_label") or rp.get("short_label") or rp.get("profile_id") or "")
     exec_mode = str(staged.get("execution_mode") or "full_swap")
@@ -2811,6 +3006,7 @@ def launch_swap_on_colab(
         return {
             "ok": True,
             "mode": "open_tab",
+            "gpu_lock_session_id": gpu_session_id,
             "channel_kind": CHANNEL_KIND_CHARACTER_SWAP,
             "staged": staged,
             "colab_url": staged["colab_url"],
@@ -2824,11 +3020,57 @@ def launch_swap_on_colab(
             "autorun": get_episode_colab_autorun_status(),
         }
 
-    stop_episode_colab_autorun(wait_sec=2.0)
-
     run_id = f"run_{secrets.token_hex(6)}"
     cancel_event = threading.Event()
+    is_real_worker = worker_fn is None
     target_fn = worker_fn if worker_fn is not None else _run_selenium_colab_episode_worker
+    boot_tracker: Dict[str, Any] = {"boot_triggered": False, "receipt": None}
+
+    def _run_swap_worker_with_lock() -> None:
+        res: Any = None
+        try:
+            call_kwargs: Dict[str, Any] = {
+                "headless": bool(headless),
+                "repo_dir": repo_dir,
+                "max_runtime_sec": 5400.0,
+            }
+            if is_real_worker:
+                call_kwargs.update(
+                    {
+                        "gpu_session_id": gpu_session_id,
+                        "env": eff_env,
+                        "boot_tracker": boot_tracker,
+                    }
+                )
+            res = target_fn(run_id, cancel_event, staged, **call_kwargs)
+        except Exception as exc:
+            _update_autorun_state(
+                run_id,
+                active=False,
+                state="failed",
+                error=str(exc),
+                message=f"Auto-Run failed: {exc}",
+                finished_at=_utc_now_iso(),
+            )
+        finally:
+            if not gpu_lock_res.get("adopted"):
+                rec_out = (
+                    res.get("receipt")
+                    if isinstance(res, Mapping) and isinstance(res.get("receipt"), Mapping)
+                    else boot_tracker.get("receipt")
+                )
+                term_ok = bool(isinstance(rec_out, Mapping) and rec_out.get("unassign_invoked") is True)
+                pre_abort = bool(is_real_worker and not boot_tracker.get("boot_triggered"))
+                _release_films_gpu_lock(
+                    gpu_session_id,
+                    pre_boot_abort=pre_abort,
+                    terminal_verified=term_ok,
+                    reason="launch_swap_worker_exit",
+                    gcs=gcs,
+                    env=eff_env,
+                    config=config,
+                    health_probe_fn=health_probe_fn,
+                )
 
     with _AUTORUN_LOCK:
         _ACTIVE_CANCEL_EVENT = cancel_event
@@ -2862,9 +3104,7 @@ def launch_swap_on_colab(
             }
         )
         worker = threading.Thread(
-            target=target_fn,
-            args=(run_id, cancel_event, staged),
-            kwargs={"headless": bool(headless), "repo_dir": repo_dir, "max_runtime_sec": 5400.0},
+            target=_run_swap_worker_with_lock,
             name=f"films-colab-swap-{run_id}",
             daemon=True,
         )
@@ -2874,6 +3114,7 @@ def launch_swap_on_colab(
     return {
         "ok": True,
         "mode": "autorun",
+        "gpu_lock_session_id": gpu_session_id,
         "channel_kind": CHANNEL_KIND_CHARACTER_SWAP,
         "staged": staged,
         "colab_url": staged["colab_url"],
@@ -3087,12 +3328,7 @@ def _resolve_batch_colab_settings(
             15.0,
             minimum=1.0,
         ),
-        "max_concurrent_sessions": _int_opt(
-            "PLATODOOM_COLAB_MAX_SESSIONS",
-            colab_cfg.get("max_concurrent_sessions", 3),
-            3,
-            minimum=1,
-        ),
+        "max_concurrent_sessions": 1,
         "keepalive_interval_sec": _float_opt(
             "PLATODOOM_COLAB_KEEPALIVE_SEC",
             colab_cfg.get("keepalive_interval_sec", 20.0),
@@ -3158,6 +3394,15 @@ def resolve_autocontinue_cooldown_sec(
     return round(val, 3)
 
 
+def _resolve_batch_supervisor_lock_path(
+    queue_kind: str,
+    env: Optional[Mapping[str, str]] = None,
+) -> Path:
+    qkind = str(queue_kind or "episodes").strip().lower()
+    lock_dir = _resolve_platodoom_home(env=env) / "locks"
+    return (lock_dir / f"batch_supervisor_{qkind}.lock").resolve()
+
+
 def _acquire_batch_supervisor_flock(
     queue_kind: str,
     env: Optional[Mapping[str, str]] = None,
@@ -3167,8 +3412,7 @@ def _acquire_batch_supervisor_flock(
     (`0o600` file, `0o700` dir) guaranteeing `<= 1` active supervisor per queue across local processes.
     """
     qkind = str(queue_kind or "episodes").strip().lower()
-    lock_dir = _resolve_platodoom_home(env=env) / "locks"
-    lock_path = (lock_dir / f"batch_supervisor_{qkind}.lock").resolve()
+    lock_path = _resolve_batch_supervisor_lock_path(qkind, env=env)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(str(lock_path.parent), 0o700)
@@ -4404,6 +4648,10 @@ def run_selenium_colab_batch_worker(
                     driver.execute_script(pcs.COLAB_KEEPALIVE_PING_JS)
                 except Exception:
                     pass
+                _heartbeat_films_gpu_lock(
+                    str(staged.get("gpu_lock_session_id") or "").strip() or None,
+                    remote_state_ref=f"queue/{qkind}/",
+                )
                 last_keepalive_mono = time.time()
 
         # If we broke out after already capturing a receipt right as unassign tore down the tab:
@@ -4612,7 +4860,7 @@ def _run_single_queue_supervisor(
     run_id: str,
     cancel_event: threading.Event,
     wake_event: threading.Event,
-    initial_staged: Dict[str, Any],
+    initial_staged: Optional[Dict[str, Any]],
     lock_fd: Optional[int],
     target_runner: Callable[..., Any],
     headless: bool,
@@ -4624,12 +4872,15 @@ def _run_single_queue_supervisor(
     eff_max_zero: int,
     cooldown_wait_fn: Optional[Callable[..., Any]] = None,
     drive_sync_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+    initial_gpu_session_id: Optional[str] = None,
+    health_probe_fn: Optional[Callable[..., Any]] = None,
 ) -> None:
     """
     Deterministic multi-session Auto-Continue supervisor state machine for a single batch queue:
-      `LAUNCHING_SESSION` -> `DRAINING_ACTIVE` -> (reclaim dead worker + stale leases ->
-      GCS progress delta) -> `COMPLETED_EMPTY` / `PAUSED_BACKLOG_REMAINING` / `STOPPED_BY_USER` /
-      `HALTED_CIRCUIT_OPEN` (`BATCH_AUTOCONTINUE_CIRCUIT_OPEN`) / `COOLDOWN` -> next session.
+      `LAUNCHING_SESSION` -> `DRAINING_ACTIVE` -> (release Plane 4 lock -> reclaim dead worker
+      + stale leases -> GCS progress delta) -> `COMPLETED_EMPTY` / `PAUSED_BACKLOG_REMAINING` /
+      `STOPPED_BY_USER` / `HALTED_CIRCUIT_OPEN` (`BATCH_AUTOCONTINUE_CIRCUIT_OPEN`) /
+      `COOLDOWN` -> (re-verify & re-acquire 4-Plane Lock) -> next session.
     """
     from platodoom.batch_queue import (
         compute_progress_delta,
@@ -4641,9 +4892,11 @@ def _run_single_queue_supervisor(
 
     max_runtime_sec = float(settings["session_soft_limit_sec"]) + 3600.0
     keepalive_sec = float(settings["keepalive_interval_sec"])
+    sup_lock_path = _resolve_batch_supervisor_lock_path(qk, env=env)
+    cur_gpu_sid: Optional[str] = str(initial_gpu_session_id).strip() if initial_gpu_session_id else None
 
     session_number = 1
-    cur_staged: Optional[Dict[str, Any]] = dict(initial_staged)
+    cur_staged: Optional[Dict[str, Any]] = dict(initial_staged) if isinstance(initial_staged, Mapping) else None
     cumulative_eps = 0
     cumulative_clips = 0
     zero_progress_streak = 0
@@ -4748,7 +5001,7 @@ def _run_single_queue_supervisor(
                 _finalize_stopped()
                 return
 
-            # For Session >= 2, re-stage fresh notebook with fresh worker_id & updated LoRA preload
+            # For Session >= 2 (or sequential Queue 2), re-verify 4-Plane Lock & stage fresh notebook
             if cur_staged is None:
                 _update_batch_worker_state(
                     qk,
@@ -4759,7 +5012,7 @@ def _run_single_queue_supervisor(
                     session_number=session_number,
                     cooldown_remaining_sec=0.0,
                     next_launch_at="",
-                    message=f"Staging fresh notebook for '{qk}' Session #{session_number}...",
+                    message=f"Re-verifying 4-Plane GPU Lock & staging '{qk}' Session #{session_number}...",
                 )
                 try:
                     pre_demand = inspect_queues_demand(gcs)
@@ -4772,7 +5025,7 @@ def _run_single_queue_supervisor(
                             active=False,
                             state="completed",
                             supervisor_state="COMPLETED_EMPTY",
-                            session_number=session_number - 1,
+                            session_number=max(0, session_number - 1),
                             episodes_completed_this_run=cumulative_eps,
                             clips_rendered_this_run=cumulative_clips,
                             consecutive_zero_progress=0,
@@ -4785,6 +5038,26 @@ def _run_single_queue_supervisor(
                             finished_at=_utc_now_iso(),
                         )
                         return
+                    if not cur_gpu_sid:
+                        nb_for_qk = (
+                            EPISODE_BATCH_NOTEBOOK_NAME
+                            if qk == "episodes"
+                            else CHARACTER_SWAP_BATCH_NOTEBOOK_NAME
+                        )
+                        reacq = _acquire_films_gpu_lock(
+                            owner_entrypoint="launch_conditional_batch_on_colab",
+                            notebook_name=nb_for_qk,
+                            launch_mode="autorun",
+                            phase="batch_render",
+                            target_id=f"{qk}_s{session_number}",
+                            remote_state_ref=f"queue/{qk}/",
+                            gcs=gcs,
+                            env=env,
+                            config=config,
+                            ignore_local_lock_paths=(sup_lock_path,),
+                            health_probe_fn=health_probe_fn,
+                        )
+                        cur_gpu_sid = str(reacq["session_id"])
                     preload_turbo = _queue_requires_turbo_preload(qk, pre_q_info)
                     cur_staged = stage_batch_colab_notebook(
                         store,
@@ -4796,7 +5069,39 @@ def _run_single_queue_supervisor(
                         repo_dir=repo_dir,
                         env=env,
                     )
+                    cur_staged["gpu_lock_session_id"] = cur_gpu_sid
                 except Exception as stage_exc:
+                    if isinstance(stage_exc, FilmsError) and stage_exc.code == "COLAB_GPU_BUSY":
+                        _clear_timers()
+                        _update_batch_worker_state(
+                            qk,
+                            run_id,
+                            active=False,
+                            state="failed",
+                            supervisor_state="PAUSED_BACKLOG_REMAINING",
+                            auto_continue=False,
+                            session_number=session_number,
+                            episodes_completed_this_run=cumulative_eps,
+                            clips_rendered_this_run=cumulative_clips,
+                            consecutive_zero_progress=zero_progress_streak,
+                            last_failures=list(last_failures),
+                            sessions_history=list(sessions_history),
+                            cooldown_remaining_sec=0.0,
+                            next_launch_at="",
+                            error_code="COLAB_GPU_BUSY",
+                            error=stage_exc.message,
+                            message=f"Halted Session #{session_number} ({stage_exc.code}): {stage_exc.message}",
+                            finished_at=_utc_now_iso(),
+                        )
+                        return
+                    if cur_gpu_sid:
+                        _release_films_gpu_lock(
+                            cur_gpu_sid,
+                            pre_boot_abort=True,
+                            reason=f"batch_{qk}_session_{session_number}_stage_failed",
+                            env=env,
+                        )
+                        cur_gpu_sid = None
                     if cancel_event.is_set():
                         _finalize_stopped()
                         return
@@ -4901,6 +5206,9 @@ def _run_single_queue_supervisor(
                     cur_staged = None
                     continue
 
+            if cur_gpu_sid:
+                cur_staged["gpu_lock_session_id"] = cur_gpu_sid
+
             # Capture pre-session GCS progress snapshot
             try:
                 before_snap = snapshot_queue_progress(gcs, qk)
@@ -4952,6 +5260,7 @@ def _run_single_queue_supervisor(
                 if (now_m - last_gcs_poll["mono"]) < 2.0:
                     return
                 last_gcs_poll["mono"] = now_m
+                _heartbeat_films_gpu_lock(cur_gpu_sid, remote_state_ref=f"queue/{qk}/", env=env)
                 try:
                     live_snap = snapshot_queue_progress(gcs, qk)
                     act_live = live_snap.get("active_job")
@@ -5001,6 +5310,23 @@ def _run_single_queue_supervisor(
                 if isinstance(receipt, Mapping)
                 else (str(res.get("stop_reason") or "").strip() or (err_code or ""))
             )
+
+            # Release Plane 4 BEFORE cooldown or exit (fenced by session_id; probes remote planes if not terminal_verified)
+            if cur_gpu_sid:
+                term_ok = bool(isinstance(receipt, Mapping) and receipt.get("unassign_invoked") is True)
+                pre_abort = bool(res.get("pre_boot_abort", False))
+                _release_films_gpu_lock(
+                    cur_gpu_sid,
+                    pre_boot_abort=pre_abort,
+                    terminal_verified=term_ok,
+                    reason=f"batch_{qk}_session_{session_number}_done",
+                    gcs=gcs,
+                    env=env,
+                    config=config,
+                    health_probe_fn=health_probe_fn,
+                    ignore_local_lock_paths=(sup_lock_path,),
+                )
+                cur_gpu_sid = None
 
             # 1. Operator Stop takes immediate precedence (0 further launches)
             if cancel_event.is_set() or str(res.get("state") or "").lower() == "stopped":
@@ -5258,6 +5584,19 @@ def _run_single_queue_supervisor(
             cur_staged = None
     finally:
         _clear_timers()
+        if cur_gpu_sid:
+            _release_films_gpu_lock(
+                cur_gpu_sid,
+                pre_boot_abort=False,
+                terminal_verified=False,
+                reason=f"batch_{qk}_supervisor_exit",
+                gcs=gcs,
+                env=env,
+                config=config,
+                health_probe_fn=health_probe_fn,
+                ignore_local_lock_paths=(sup_lock_path,),
+            )
+            cur_gpu_sid = None
         _release_batch_supervisor_flock(lock_fd)
 
 
@@ -5276,19 +5615,24 @@ def launch_conditional_batch_on_colab(
     cooldown_sec: Optional[float] = None,
     max_zero_progress_sessions: Optional[int] = None,
     cooldown_wait_fn: Optional[Callable[..., Any]] = None,
+    adopt_gpu_session_id: Optional[str] = None,
+    health_probe_fn: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
     """
     Smart Conditional Batch Launcher for `platodoom films` ("Open Batch in Colab ↗" / "Auto-Run Batch ▶").
 
-    1. Serializes launches via `_BATCH_LAUNCH_MUTEX` + per-queue advisory POSIX flock so duplicate
-       or rapid concurrent starts return idempotently (`already_running=True`, `0` killed sessions,
-       `0` duplicate Colab launches).
-    2. Executes `inspect_queues_demand(gcs)` (`<= 3 s`, metadata-only covering index).
-    3. If zero eligible GPU jobs exist in the requested queue(s), returns immediately with
-       `noop=True` (`0` browser/GPU boots), preserving remote-worker awareness (`remote_active=True`).
-    4. Stages and launches ONLY the `{FIFO Batch Notebook}`(s) whose queue has waiting jobs,
-       supporting continuous multi-session Auto-Continue (`auto_continue=True`), bounded `30–60 s`
-       cooldown, and the `3`-consecutive zero-progress circuit breaker (`BATCH_AUTOCONTINUE_CIRCUIT_OPEN`).
+    1. Atomically checks ALL 4 GPU Exclusivity Planes (`platodoom/leases.py`) under
+       `colab_gpu_session.lock` BEFORE staging, Drive syncing, or booting a browser —
+       failing fast with `FilmsError("COLAB_GPU_BUSY", status_code=409)` whenever ANY
+       plane (Plane 1 GCS active.json, Plane 2 active leases/local batch locks, Plane 3
+       live vLLM `/health`, Plane 4 local GPU lock) is busy (zero silent preemption,
+       zero `already_running` masking).
+    2. Reuses Plane 2's `inspect_queues_demand(gcs, queue_scope="all")` result (`0`
+       duplicate GCS calls): if zero eligible GPU jobs exist across all clear planes,
+       returns `noop=True` without writing Plane 4 or launching a GPU.
+    3. Strictly enforces `max_concurrent_sessions = 1` sequential FIFO draining ordered by
+       `(earliest_queued_at, 0 if queue == "episodes" else 1)`, releasing Plane 4 before
+       `30–60 s` cooldowns and re-verifying + re-acquiring Plane 4 before Session `N+1`.
     """
     global _BATCH_SEQUENCE_CANCEL_EVENT, _BATCH_SEQUENCE_THREAD
 
@@ -5310,8 +5654,6 @@ def launch_conditional_batch_on_colab(
             status_code=400,
         )
 
-    from platodoom.batch_queue import inspect_queues_demand
-
     eff_env = dict(env) if env is not None else store._eff_env()
     settings = _resolve_batch_colab_settings(config=config, env=eff_env)
     eff_cooldown_sec = resolve_autocontinue_cooldown_sec(
@@ -5330,58 +5672,63 @@ def launch_conditional_batch_on_colab(
     candidate_kinds: Tuple[str, ...] = ("episodes", "swap") if qfilter == "all" else (qfilter,)
 
     with _BATCH_LAUNCH_MUTEX:
-        # 1. Idempotent Single-Supervisor Check BEFORE staging or touching active workers (EC-14)
-        if eff_mode == "autorun":
-            with _BATCH_AUTORUN_LOCK:
-                already_active_kinds = [
-                    qk
-                    for qk in candidate_kinds
-                    if bool(_BATCH_AUTORUN_STATE["workers"][qk].get("active"))
-                    or str(_BATCH_AUTORUN_STATE["workers"][qk].get("supervisor_state") or "IDLE")
-                    in SUPERVISOR_ACTIVE_STATES
-                ]
-            if already_active_kinds:
-                demand_now = inspect_queues_demand(gcs)
-                return {
-                    "ok": True,
-                    "mode": "autorun",
-                    "noop": False,
-                    "already_running": True,
-                    "launched": [],
-                    "staged": [],
-                    "demand": demand_now,
-                    "message": (
-                        f"Batch backlog supervisor is already active for {', '.join(already_active_kinds)} "
-                        "— returning live status (0 duplicate Colab launches)."
-                    ),
-                    "batch_autorun": get_batch_colab_autorun_status(gcs=gcs),
-                }
-
-        demand = inspect_queues_demand(gcs)
-        eligible_targets = []
-        for qk in candidate_kinds:
-            q_info = demand.get(qk) if isinstance(demand.get(qk), Mapping) else {}
-            if int(q_info.get("eligible_gpu_count") or 0) > 0:
-                eligible_targets.append((qk, q_info))
-
-        if not eligible_targets:
-            active_leased_total = sum(
-                int((demand.get(qk) or {}).get("active_leased_count") or 0)
-                for qk in candidate_kinds
-                if isinstance(demand.get(qk), Mapping)
+        def _select_fifo_batch_target(demand_obj: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+            if not isinstance(demand_obj, Mapping):
+                return None
+            eligible: List[Tuple[str, Mapping[str, Any]]] = []
+            for qk_cand in candidate_kinds:
+                q_info = demand_obj.get(qk_cand) if isinstance(demand_obj.get(qk_cand), Mapping) else {}
+                if int(q_info.get("eligible_gpu_count") or 0) > 0:
+                    eligible.append((qk_cand, q_info))
+            if not eligible:
+                return None
+            eligible.sort(
+                key=lambda pair: (
+                    str(pair[1].get("earliest_queued_at") or "9999-12-31T23:59:59Z"),
+                    0 if pair[0] == "episodes" else 1,
+                )
             )
-            remote_active = active_leased_total > 0
-            if remote_active:
-                noop_msg = (
-                    f"A remote Colab batch worker is already draining {active_leased_total} active job(s) "
-                    "— no duplicate Colab GPU launched"
-                )
-            else:
-                noop_msg = (
-                    "Both batch queues are empty — no Colab GPU launched"
-                    if qfilter == "all"
-                    else f"Batch queue '{qfilter}' is empty — no Colab GPU launched"
-                )
+            first_qk = eligible[0][0]
+            first_nb = (
+                EPISODE_BATCH_NOTEBOOK_NAME
+                if first_qk == "episodes"
+                else CHARACTER_SWAP_BATCH_NOTEBOOK_NAME
+            )
+            return {
+                "notebook_name": first_nb,
+                "target_id": first_qk,
+                "remote_state_ref": f"queue/{first_qk}/",
+                "phase": "batch_render",
+                "eligible_targets": eligible,
+            }
+
+        gpu_lock_res = _acquire_films_gpu_lock(
+            owner_entrypoint="launch_conditional_batch_on_colab",
+            notebook_name=EPISODE_BATCH_NOTEBOOK_NAME,
+            launch_mode=eff_mode,
+            phase="batch_render",
+            target_id=qfilter,
+            remote_state_ref=f"queue/{qfilter}/",
+            gcs=gcs,
+            env=eff_env,
+            config=config,
+            adopt_session_id=adopt_gpu_session_id,
+            health_probe_fn=health_probe_fn,
+            select_target_fn=_select_fifo_batch_target,
+        )
+
+        demand = gpu_lock_res.get("demand")
+        if not isinstance(demand, Mapping):
+            from platodoom.batch_queue import inspect_queues_demand
+
+            demand = inspect_queues_demand(gcs, queue_scope="all")
+
+        if gpu_lock_res.get("noop") or not gpu_lock_res.get("acquired"):
+            noop_msg = (
+                "Both batch queues are empty — no Colab GPU launched"
+                if qfilter == "all"
+                else f"Batch queue '{qfilter}' is empty — no Colab GPU launched"
+            )
             with _BATCH_AUTORUN_LOCK:
                 _BATCH_AUTORUN_STATE["noop"] = True
                 _BATCH_AUTORUN_STATE["last_demand_ms"] = float(demand.get("elapsed_ms") or 0.0)
@@ -5394,53 +5741,60 @@ def launch_conditional_batch_on_colab(
                 "mode": eff_mode,
                 "noop": True,
                 "already_running": False,
-                "remote_active": remote_active,
+                "remote_active": False,
                 "launched": [],
                 "staged": [],
                 "demand": demand,
                 "message": noop_msg,
-                "batch_autorun": get_batch_colab_autorun_status(gcs=gcs if remote_active else None),
+                "batch_autorun": get_batch_colab_autorun_status(gcs=None),
             }
 
-        # Only check Selenium/Brave/Auth AFTER confirming non-empty GPU demand!
-        if eff_mode == "autorun" and worker_fn is None:
-            _preflight_autorun_environment()
+        gpu_lock_sid = str(gpu_lock_res["session_id"])
+        selected_meta = gpu_lock_res.get("selected") if isinstance(gpu_lock_res.get("selected"), Mapping) else {}
+        eligible_targets: List[Tuple[str, Mapping[str, Any]]] = list(selected_meta.get("eligible_targets") or [])
+        if not eligible_targets:
+            for qk_cand in candidate_kinds:
+                q_info = demand.get(qk_cand) if isinstance(demand.get(qk_cand), Mapping) else {}
+                if int(q_info.get("eligible_gpu_count") or 0) > 0:
+                    eligible_targets.append((qk_cand, q_info))
+            eligible_targets.sort(
+                key=lambda pair: (
+                    str(pair[1].get("earliest_queued_at") or "9999-12-31T23:59:59Z"),
+                    0 if pair[0] == "episodes" else 1,
+                )
+            )
 
-        # Acquire per-queue cross-process advisory locks BEFORE staging/spawning in autorun mode
-        acquired_flocks: Dict[str, int] = {}
-        if eff_mode == "autorun":
-            blocked_kinds: List[str] = []
-            for qk, _ in eligible_targets:
-                fd = _acquire_batch_supervisor_flock(qk, env=eff_env)
-                if fd is None:
-                    blocked_kinds.append(qk)
-                else:
-                    acquired_flocks[qk] = fd
-            if blocked_kinds:
-                for fd in acquired_flocks.values():
-                    _release_batch_supervisor_flock(fd)
-                return {
-                    "ok": True,
-                    "mode": "autorun",
-                    "noop": False,
-                    "already_running": True,
-                    "launched": [],
-                    "staged": [],
-                    "demand": demand,
-                    "message": (
-                        f"Another local process already holds the batch supervisor lock for "
-                        f"{', '.join(blocked_kinds)} — skipping duplicate launch."
-                    ),
-                    "batch_autorun": get_batch_colab_autorun_status(gcs=gcs),
-                }
+        # In open_tab mode strictly launch the single highest-priority FIFO queue (1-GPU exclusivity)
+        if eff_mode == "open_tab" and len(eligible_targets) > 1:
+            eligible_targets = [eligible_targets[0]]
+
+        first_qk, first_q_info = eligible_targets[0]
+        first_sup_fd: Optional[int] = None
+        staged_list: List[Dict[str, Any]] = []
 
         try:
-            staged_list = []
-            for qk, q_info in eligible_targets:
-                preload_turbo = _queue_requires_turbo_preload(qk, q_info)
+            if eff_mode == "autorun" and worker_fn is None:
+                _preflight_autorun_environment()
+
+            if eff_mode == "autorun":
+                first_sup_fd = _acquire_batch_supervisor_flock(first_qk, env=eff_env)
+                if first_sup_fd is None:
+                    raise FilmsError(
+                        "COLAB_GPU_BUSY",
+                        f"COLAB_GPU_BUSY (plane2_batch_queue): Local batch supervisor lock for '{first_qk}' is already held.",
+                        status_code=409,
+                        details={
+                            "blocking_plane": "plane2_batch_queue",
+                            "holder": {"queue_kind": first_qk, "lock_path": str(_resolve_batch_supervisor_lock_path(first_qk, env=eff_env))},
+                            "remediation": f"Wait for the active '{first_qk}' batch supervisor to finish before starting another.",
+                        },
+                    )
+
+            for idx, (qk_item, q_info) in enumerate(eligible_targets):
+                preload_turbo = _queue_requires_turbo_preload(qk_item, q_info)
                 staged_item = stage_batch_colab_notebook(
                     store,
-                    qk,
+                    qk_item,
                     preload_turbo_lora=preload_turbo,
                     sync_to_drive=(eff_mode == "open_tab"),
                     drive_sync_fn=drive_sync_fn,
@@ -5448,10 +5802,18 @@ def launch_conditional_batch_on_colab(
                     repo_dir=repo_dir,
                     env=eff_env,
                 )
+                if idx == 0:
+                    staged_item["gpu_lock_session_id"] = gpu_lock_sid
                 staged_list.append(staged_item)
         except Exception:
-            for fd in acquired_flocks.values():
-                _release_batch_supervisor_flock(fd)
+            _release_batch_supervisor_flock(first_sup_fd)
+            if not gpu_lock_res.get("adopted"):
+                _release_films_gpu_lock(
+                    gpu_lock_sid,
+                    pre_boot_abort=True,
+                    reason="launch_conditional_batch_pre_boot_abort",
+                    env=eff_env,
+                )
             raise
 
         launched_kinds = [s["queue_kind"] for s in staged_list]
@@ -5494,6 +5856,7 @@ def launch_conditional_batch_on_colab(
             return {
                 "ok": True,
                 "mode": "open_tab",
+                "gpu_lock_session_id": gpu_lock_sid,
                 "noop": False,
                 "already_running": False,
                 "launched": launched_kinds,
@@ -5501,12 +5864,11 @@ def launch_conditional_batch_on_colab(
                 "colab_url": staged_list[0]["colab_url"],
                 "download_url": staged_list[0]["download_url"],
                 "demand": demand,
-                "message": f"Synced {nb_names} to Google Drive for non-empty queue(s): {', '.join(launched_kinds)}.",
+                "message": f"Synced {nb_names} to Google Drive for FIFO queue: {', '.join(launched_kinds)}.",
                 "batch_autorun": get_batch_colab_autorun_status(),
             }
 
         target_runner = worker_fn if worker_fn is not None else run_selenium_colab_batch_worker
-        max_sessions = max(1, int(settings["max_concurrent_sessions"]))
         soft_limit_sec = int(settings["session_soft_limit_sec"])
 
         def _init_slot_dict(
@@ -5565,7 +5927,8 @@ def launch_conditional_batch_on_colab(
                 "finished_at": "",
             }
 
-        if len(staged_list) == 2 and max_sessions == 1:
+        # Strict 1-GPU Exclusivity (`max_concurrent_sessions = 1`): always sequential FIFO!
+        if len(staged_list) >= 2:
             seq_cancel = threading.Event()
             run_specs = []
             with _BATCH_AUTORUN_LOCK:
@@ -5591,18 +5954,26 @@ def launch_conditional_batch_on_colab(
                             msg=(
                                 f"Launching {st_item['notebook_name']}..."
                                 if idx == 0
-                                else "Queued behind episodes session (max_concurrent_sessions=1)..."
+                                else f"Queued sequentially behind '{first_qk}' (1-GPU exclusivity)..."
                             ),
                         )
                     )
-                    run_specs.append((r_id, q_ev, w_ev, st_item, acquired_flocks.pop(qk, None)))
+                    run_specs.append((idx, r_id, q_ev, w_ev, st_item))
                 _recompute_aggregate_batch_state_locked()
 
             def _run_sequential_pair() -> None:
-                for r_id, q_ev, w_ev, st_item, fd_item in run_specs:
+                for idx, r_id, q_ev, w_ev, st_item in run_specs:
                     qk_item = str(st_item["queue_kind"])
                     if seq_cancel.is_set() or q_ev.is_set():
-                        _release_batch_supervisor_flock(fd_item)
+                        if idx == 0:
+                            _release_batch_supervisor_flock(first_sup_fd)
+                            if not gpu_lock_res.get("adopted"):
+                                _release_films_gpu_lock(
+                                    gpu_lock_sid,
+                                    pre_boot_abort=True,
+                                    reason="sequential_batch_cancelled_before_start",
+                                    env=eff_env,
+                                )
                         _update_batch_worker_state(
                             qk_item,
                             r_id,
@@ -5616,26 +5987,67 @@ def launch_conditional_batch_on_colab(
                             finished_at=_utc_now_iso(),
                         )
                         continue
-                    _run_single_queue_supervisor(
-                        store=store,
-                        gcs=gcs,
-                        qk=qk_item,
-                        run_id=r_id,
-                        cancel_event=q_ev,
-                        wake_event=w_ev,
-                        initial_staged=st_item,
-                        lock_fd=fd_item,
-                        target_runner=target_runner,
-                        headless=headless,
-                        repo_dir=repo_dir,
-                        config=config,
-                        env=eff_env,
-                        settings=settings,
-                        eff_cooldown_sec=eff_cooldown_sec,
-                        eff_max_zero=eff_max_zero,
-                        cooldown_wait_fn=cooldown_wait_fn,
-                        drive_sync_fn=drive_sync_fn,
-                    )
+                    if idx == 0:
+                        _run_single_queue_supervisor(
+                            store=store,
+                            gcs=gcs,
+                            qk=qk_item,
+                            run_id=r_id,
+                            cancel_event=q_ev,
+                            wake_event=w_ev,
+                            initial_staged=st_item,
+                            lock_fd=first_sup_fd,
+                            target_runner=target_runner,
+                            headless=headless,
+                            repo_dir=repo_dir,
+                            config=config,
+                            env=eff_env,
+                            settings=settings,
+                            eff_cooldown_sec=eff_cooldown_sec,
+                            eff_max_zero=eff_max_zero,
+                            cooldown_wait_fn=cooldown_wait_fn,
+                            drive_sync_fn=drive_sync_fn,
+                            initial_gpu_session_id=(None if gpu_lock_res.get("adopted") else gpu_lock_sid),
+                            health_probe_fn=health_probe_fn,
+                        )
+                    else:
+                        q2_fd = _acquire_batch_supervisor_flock(qk_item, env=eff_env)
+                        if q2_fd is None:
+                            _update_batch_worker_state(
+                                qk_item,
+                                r_id,
+                                active=False,
+                                state="failed",
+                                supervisor_state="PAUSED_BACKLOG_REMAINING",
+                                auto_continue=False,
+                                error_code="COLAB_GPU_BUSY",
+                                error=f"Local supervisor lock for '{qk_item}' is already held.",
+                                message=f"Skipped sequential '{qk_item}' (COLAB_GPU_BUSY).",
+                                finished_at=_utc_now_iso(),
+                            )
+                            continue
+                        _run_single_queue_supervisor(
+                            store=store,
+                            gcs=gcs,
+                            qk=qk_item,
+                            run_id=r_id,
+                            cancel_event=q_ev,
+                            wake_event=w_ev,
+                            initial_staged=None,
+                            lock_fd=q2_fd,
+                            target_runner=target_runner,
+                            headless=headless,
+                            repo_dir=repo_dir,
+                            config=config,
+                            env=eff_env,
+                            settings=settings,
+                            eff_cooldown_sec=eff_cooldown_sec,
+                            eff_max_zero=eff_max_zero,
+                            cooldown_wait_fn=cooldown_wait_fn,
+                            drive_sync_fn=drive_sync_fn,
+                            initial_gpu_session_id=None,
+                            health_probe_fn=health_probe_fn,
+                        )
 
             seq_thread = threading.Thread(
                 target=_run_sequential_pair,
@@ -5647,66 +6059,66 @@ def launch_conditional_batch_on_colab(
             seq_thread.start()
             exec_plan = "sequential"
         else:
-            threads_to_start: List[threading.Thread] = []
+            st_item = staged_list[0]
+            qk = st_item["queue_kind"]
+            r_id = f"brun_{qk[:2]}_{secrets.token_hex(5)}"
+            q_ev = threading.Event()
+            w_ev = threading.Event()
             with _BATCH_AUTORUN_LOCK:
                 _BATCH_AUTORUN_STATE["noop"] = False
                 _BATCH_AUTORUN_STATE["mode"] = "autorun"
                 _BATCH_AUTORUN_STATE["last_demand_ms"] = float(demand.get("elapsed_ms") or 0.0)
-                for st_item in staged_list:
-                    qk = st_item["queue_kind"]
-                    r_id = f"brun_{qk[:2]}_{secrets.token_hex(5)}"
-                    q_ev = threading.Event()
-                    w_ev = threading.Event()
-                    _BATCH_CANCEL_EVENTS[qk] = q_ev
-                    _BATCH_COOLDOWN_WAKE_EVENTS[qk] = w_ev
-                    _BATCH_SUPERVISOR_TIMERS[qk]["session_started_mono"] = 0.0
-                    _BATCH_SUPERVISOR_TIMERS[qk]["cooldown_deadline_mono"] = 0.0
-                    slot = _BATCH_AUTORUN_STATE["workers"][qk]
-                    slot.update(
-                        _init_slot_dict(
-                            r_id,
-                            st_item,
-                            state_str="launching",
-                            msg=f"Staged {st_item['notebook_name']}. Launching Colab Batch Auto-Run...",
-                        )
+                _BATCH_CANCEL_EVENTS[qk] = q_ev
+                _BATCH_COOLDOWN_WAKE_EVENTS[qk] = w_ev
+                _BATCH_SUPERVISOR_TIMERS[qk]["session_started_mono"] = 0.0
+                _BATCH_SUPERVISOR_TIMERS[qk]["cooldown_deadline_mono"] = 0.0
+                slot = _BATCH_AUTORUN_STATE["workers"][qk]
+                slot.update(
+                    _init_slot_dict(
+                        r_id,
+                        st_item,
+                        state_str="launching",
+                        msg=f"Staged {st_item['notebook_name']}. Launching Colab Batch Auto-Run...",
                     )
-                    w_thread = threading.Thread(
-                        target=_run_single_queue_supervisor,
-                        kwargs={
-                            "store": store,
-                            "gcs": gcs,
-                            "qk": qk,
-                            "run_id": r_id,
-                            "cancel_event": q_ev,
-                            "wake_event": w_ev,
-                            "initial_staged": st_item,
-                            "lock_fd": acquired_flocks.pop(qk, None),
-                            "target_runner": target_runner,
-                            "headless": headless,
-                            "repo_dir": repo_dir,
-                            "config": config,
-                            "env": eff_env,
-                            "settings": settings,
-                            "eff_cooldown_sec": eff_cooldown_sec,
-                            "eff_max_zero": eff_max_zero,
-                            "cooldown_wait_fn": cooldown_wait_fn,
-                            "drive_sync_fn": drive_sync_fn,
-                        },
-                        name=f"films-batch-{qk}-{r_id}",
-                        daemon=True,
-                    )
-                    _BATCH_WORKER_THREADS[qk] = w_thread
-                    threads_to_start.append(w_thread)
+                )
+                w_thread = threading.Thread(
+                    target=_run_single_queue_supervisor,
+                    kwargs={
+                        "store": store,
+                        "gcs": gcs,
+                        "qk": qk,
+                        "run_id": r_id,
+                        "cancel_event": q_ev,
+                        "wake_event": w_ev,
+                        "initial_staged": st_item,
+                        "lock_fd": first_sup_fd,
+                        "target_runner": target_runner,
+                        "headless": headless,
+                        "repo_dir": repo_dir,
+                        "config": config,
+                        "env": eff_env,
+                        "settings": settings,
+                        "eff_cooldown_sec": eff_cooldown_sec,
+                        "eff_max_zero": eff_max_zero,
+                        "cooldown_wait_fn": cooldown_wait_fn,
+                        "drive_sync_fn": drive_sync_fn,
+                        "initial_gpu_session_id": (None if gpu_lock_res.get("adopted") else gpu_lock_sid),
+                        "health_probe_fn": health_probe_fn,
+                    },
+                    name=f"films-batch-{qk}-{r_id}",
+                    daemon=True,
+                )
+                _BATCH_WORKER_THREADS[qk] = w_thread
                 _recompute_aggregate_batch_state_locked()
 
-            for th in threads_to_start:
-                th.start()
-            exec_plan = "parallel" if len(staged_list) > 1 else "single"
+            w_thread.start()
+            exec_plan = "single"
 
         nb_names = ", ".join(s["notebook_name"] for s in staged_list)
         return {
             "ok": True,
             "mode": "autorun",
+            "gpu_lock_session_id": gpu_lock_sid,
             "noop": False,
             "already_running": False,
             "auto_continue": bool(auto_continue),
@@ -6600,6 +7012,10 @@ def _run_selenium_colab_image_studio_worker(
                     driver.execute_script(pcs.COLAB_KEEPALIVE_PING_JS)
                 except Exception:
                     pass
+                _heartbeat_films_gpu_lock(
+                    str(staged.get("gpu_lock_session_id") or "").strip() or None,
+                    remote_state_ref="image_studio/session/active.json",
+                )
                 last_keepalive_mono = time.time()
 
         if observed_receipt is not None:
@@ -6726,12 +7142,13 @@ def launch_image_studio_on_colab(
     env: Optional[Mapping[str, str]] = None,
     worker_fn: Optional[Callable[..., Any]] = None,
     drive_sync_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+    adopt_gpu_session_id: Optional[str] = None,
+    health_probe_fn: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
     """
-    Stages and launches `Qwen_Image_2_1_Studio.ipynb` in either `open_tab` (Drive launcher
-    shell sync; fails fast on `DRIVE_AUTH_REQUIRED`, never `#create=true`) or `autorun`
-    (dedicated isolated `films_image_studio` Selenium profile, zero Drive API calls, zero
-    collision with MiniMax `_AUTORUN_STATE` or `_BATCH_AUTORUN_STATE`).
+    Enforces the Cross-Process 4-Plane 1-GPU Exclusivity Lock (`COLAB_GPU_BUSY` HTTP 409)
+    BEFORE preflight, staging, Drive sync, or browser boot (zero silent preemption), then
+    stages and launches `Qwen_Image_2_1_Studio.ipynb` in `open_tab` or `autorun` mode.
     """
     global _IMAGE_STUDIO_CANCEL_EVENT, _IMAGE_STUDIO_WORKER_THREAD
 
@@ -6749,23 +7166,51 @@ def launch_image_studio_on_colab(
     )
     eff_precision = validate_image_studio_weight_precision(precision)
     gcs.require_bucket()
+    eff_env = dict(env) if env is not None else None
 
-    if eff_mode == "autorun" and worker_fn is None:
-        _preflight_autorun_environment()
-
-    staged = stage_image_studio_colab_notebook(
-        gcs,
-        session_id=session_id,
-        idle_timeout_min=idle_min,
-        session_soft_limit_sec=soft_sec,
-        precision=eff_precision,
-        sync_to_drive=(eff_mode == "open_tab"),
-        drive_sync_fn=drive_sync_fn,
+    # Mandatory 4-Plane 1-GPU Exclusivity Lock BEFORE preflight, staging, Drive sync, or browser boot!
+    gpu_lock_res = _acquire_films_gpu_lock(
+        owner_entrypoint="launch_image_studio_on_colab",
+        notebook_name=IMAGE_STUDIO_NOTEBOOK_NAME,
+        launch_mode=eff_mode,
+        phase="image_studio",
+        target_id=str(session_id).strip() if session_id else None,
+        remote_state_ref="image_studio/session/active.json",
+        gcs=gcs,
+        env=eff_env,
         config=config,
-        repo_dir=repo_dir,
-        env=env,
+        adopt_session_id=adopt_gpu_session_id,
+        health_probe_fn=health_probe_fn,
     )
+    gpu_session_id = str(gpu_lock_res["session_id"])
 
+    try:
+        if eff_mode == "autorun" and worker_fn is None:
+            _preflight_autorun_environment()
+
+        staged = stage_image_studio_colab_notebook(
+            gcs,
+            session_id=session_id,
+            idle_timeout_min=idle_min,
+            session_soft_limit_sec=soft_sec,
+            precision=eff_precision,
+            sync_to_drive=(eff_mode == "open_tab"),
+            drive_sync_fn=drive_sync_fn,
+            config=config,
+            repo_dir=repo_dir,
+            env=eff_env,
+        )
+    except Exception:
+        if not gpu_lock_res.get("adopted"):
+            _release_films_gpu_lock(
+                gpu_session_id,
+                pre_boot_abort=True,
+                reason="launch_image_studio_pre_boot_abort",
+                env=eff_env,
+            )
+        raise
+
+    staged["gpu_lock_session_id"] = gpu_session_id
     now_iso = _utc_now_iso()
     sid = str(staged["session_id"])
 
@@ -6801,6 +7246,7 @@ def launch_image_studio_on_colab(
         return {
             "ok": True,
             "mode": "open_tab",
+            "gpu_lock_session_id": gpu_session_id,
             **staged,
             "message": (
                 f"Synced {staged['notebook_name']} to Google Drive for session {sid}. "
@@ -6809,12 +7255,10 @@ def launch_image_studio_on_colab(
             "autorun": get_image_studio_colab_autorun_status(),
         }
 
-    # Stop ONLY any prior Image Studio Auto-Run worker (NEVER MiniMax direct or batch!)
-    stop_image_studio_colab_autorun(wait_sec=2.0)
-
     run_id = f"imgrun_{secrets.token_hex(5)}"
     cancel_ev = threading.Event()
     max_runtime_sec = float(soft_sec) + 1800.0
+    is_real_worker = worker_fn is None
     target_runner = worker_fn if worker_fn is not None else _run_selenium_colab_image_studio_worker
 
     with _IMAGE_STUDIO_AUTORUN_LOCK:
@@ -6848,6 +7292,7 @@ def launch_image_studio_on_colab(
         )
 
     def _invoke_worker() -> None:
+        res: Any = None
         try:
             res = target_runner(
                 run_id,
@@ -6870,6 +7315,21 @@ def launch_image_studio_on_colab(
                 finished_at=_utc_now_iso(),
             )
             return
+        finally:
+            if not gpu_lock_res.get("adopted"):
+                rec_out = res.get("receipt") if isinstance(res, Mapping) else None
+                term_ok = bool(isinstance(rec_out, Mapping) and rec_out.get("unassign_invoked") is True)
+                pre_abort = bool(is_real_worker and isinstance(res, Mapping) and res.get("pre_boot_abort") is True)
+                _release_films_gpu_lock(
+                    gpu_session_id,
+                    pre_boot_abort=pre_abort,
+                    terminal_verified=term_ok,
+                    reason="launch_image_studio_worker_exit",
+                    gcs=gcs,
+                    env=eff_env,
+                    config=config,
+                    health_probe_fn=health_probe_fn,
+                )
 
         with _IMAGE_STUDIO_AUTORUN_LOCK:
             if _IMAGE_STUDIO_AUTORUN_STATE.get("run_id") == run_id and _IMAGE_STUDIO_AUTORUN_STATE.get("active"):
@@ -6911,6 +7371,7 @@ def launch_image_studio_on_colab(
     return {
         "ok": True,
         "mode": "autorun",
+        "gpu_lock_session_id": gpu_session_id,
         "run_id": run_id,
         **staged,
         "message": f"Started isolated Image Studio Colab Auto-Run ({staged['notebook_name']}, session {sid}).",
@@ -7802,6 +8263,10 @@ def _run_selenium_colab_voice_studio_worker(
                     driver.execute_script(pcs.COLAB_KEEPALIVE_PING_JS)
                 except Exception:
                     pass
+                _heartbeat_films_gpu_lock(
+                    str(staged.get("gpu_lock_session_id") or "").strip() or None,
+                    remote_state_ref="voice_studio/session/active.json",
+                )
                 last_keepalive_mono = time.time()
 
         if observed_receipt is not None:
@@ -7929,13 +8394,13 @@ def launch_voice_studio_on_colab(
     env: Optional[Mapping[str, str]] = None,
     worker_fn: Optional[Callable[..., Any]] = None,
     drive_sync_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+    adopt_gpu_session_id: Optional[str] = None,
+    health_probe_fn: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
     """
-    Stages and launches `Voice_Studio_VoxCPM2_Qwen3TTS.ipynb` in either `open_tab`
-    (Drive launcher shell sync; fails fast on `DRIVE_AUTH_REQUIRED`, never `#create=true`)
-    or `autorun` (dedicated isolated `films_voice_studio` Selenium profile, zero Drive API
-    calls, zero collision with MiniMax `_AUTORUN_STATE`, `_BATCH_AUTORUN_STATE`, or
-    `_IMAGE_STUDIO_AUTORUN_STATE`).
+    Enforces the Cross-Process 4-Plane 1-GPU Exclusivity Lock (`COLAB_GPU_BUSY` HTTP 409)
+    BEFORE preflight, staging, Drive sync, or browser boot (zero silent preemption), then
+    stages and launches `Voice_Studio_VoxCPM2_Qwen3TTS.ipynb` in `open_tab` or `autorun` mode.
     """
     global _VOICE_STUDIO_CANCEL_EVENT, _VOICE_STUDIO_WORKER_THREAD
 
@@ -7954,24 +8419,52 @@ def launch_voice_studio_on_colab(
         voxcpm_optimize=voxcpm_optimize,
     )
     gcs.require_bucket()
+    eff_env = dict(env) if env is not None else None
 
-    if eff_mode == "autorun" and worker_fn is None:
-        _preflight_autorun_environment()
-
-    staged = stage_voice_studio_colab_notebook(
-        gcs,
-        session_id=session_id,
-        idle_timeout_min=idle_min,
-        session_soft_limit_sec=soft_sec,
-        enable_lora_training=eff_lora,
-        voxcpm_optimize=eff_opt,
-        sync_to_drive=(eff_mode == "open_tab"),
-        drive_sync_fn=drive_sync_fn,
+    # Mandatory 4-Plane 1-GPU Exclusivity Lock BEFORE preflight, staging, Drive sync, or browser boot!
+    gpu_lock_res = _acquire_films_gpu_lock(
+        owner_entrypoint="launch_voice_studio_on_colab",
+        notebook_name=VOICE_STUDIO_NOTEBOOK_NAME,
+        launch_mode=eff_mode,
+        phase="voice_studio",
+        target_id=str(session_id).strip() if session_id else None,
+        remote_state_ref="voice_studio/session/active.json",
+        gcs=gcs,
+        env=eff_env,
         config=config,
-        repo_dir=repo_dir,
-        env=env,
+        adopt_session_id=adopt_gpu_session_id,
+        health_probe_fn=health_probe_fn,
     )
+    gpu_session_id = str(gpu_lock_res["session_id"])
 
+    try:
+        if eff_mode == "autorun" and worker_fn is None:
+            _preflight_autorun_environment()
+
+        staged = stage_voice_studio_colab_notebook(
+            gcs,
+            session_id=session_id,
+            idle_timeout_min=idle_min,
+            session_soft_limit_sec=soft_sec,
+            enable_lora_training=eff_lora,
+            voxcpm_optimize=eff_opt,
+            sync_to_drive=(eff_mode == "open_tab"),
+            drive_sync_fn=drive_sync_fn,
+            config=config,
+            repo_dir=repo_dir,
+            env=eff_env,
+        )
+    except Exception:
+        if not gpu_lock_res.get("adopted"):
+            _release_films_gpu_lock(
+                gpu_session_id,
+                pre_boot_abort=True,
+                reason="launch_voice_studio_pre_boot_abort",
+                env=eff_env,
+            )
+        raise
+
+    staged["gpu_lock_session_id"] = gpu_session_id
     now_iso = _utc_now_iso()
     sid = str(staged["session_id"])
 
@@ -8008,6 +8501,7 @@ def launch_voice_studio_on_colab(
         return {
             "ok": True,
             "mode": "open_tab",
+            "gpu_lock_session_id": gpu_session_id,
             **staged,
             "message": (
                 f"Synced {staged['notebook_name']} to Google Drive for session {sid}. "
@@ -8016,12 +8510,10 @@ def launch_voice_studio_on_colab(
             "autorun": get_voice_studio_colab_autorun_status(),
         }
 
-    # Stop ONLY any prior Voice Studio Auto-Run worker (NEVER MiniMax or Image Studio!)
-    stop_voice_studio_colab_autorun(wait_sec=2.0)
-
     run_id = f"vocrun_{secrets.token_hex(5)}"
     cancel_ev = threading.Event()
     max_runtime_sec = float(soft_sec) + 1800.0
+    is_real_worker = worker_fn is None
     target_runner = worker_fn if worker_fn is not None else _run_selenium_colab_voice_studio_worker
 
     with _VOICE_STUDIO_AUTORUN_LOCK:
@@ -8056,6 +8548,7 @@ def launch_voice_studio_on_colab(
         )
 
     def _invoke_worker() -> None:
+        res: Any = None
         try:
             res = target_runner(
                 run_id,
@@ -8078,6 +8571,21 @@ def launch_voice_studio_on_colab(
                 finished_at=_utc_now_iso(),
             )
             return
+        finally:
+            if not gpu_lock_res.get("adopted"):
+                rec_out = res.get("receipt") if isinstance(res, Mapping) else None
+                term_ok = bool(isinstance(rec_out, Mapping) and rec_out.get("unassign_invoked") is True)
+                pre_abort = bool(is_real_worker and isinstance(res, Mapping) and res.get("pre_boot_abort") is True)
+                _release_films_gpu_lock(
+                    gpu_session_id,
+                    pre_boot_abort=pre_abort,
+                    terminal_verified=term_ok,
+                    reason="launch_voice_studio_worker_exit",
+                    gcs=gcs,
+                    env=eff_env,
+                    config=config,
+                    health_probe_fn=health_probe_fn,
+                )
 
         with _VOICE_STUDIO_AUTORUN_LOCK:
             if _VOICE_STUDIO_AUTORUN_STATE.get("run_id") == run_id and _VOICE_STUDIO_AUTORUN_STATE.get("active"):
@@ -8119,6 +8627,7 @@ def launch_voice_studio_on_colab(
     return {
         "ok": True,
         "mode": "autorun",
+        "gpu_lock_session_id": gpu_session_id,
         "run_id": run_id,
         **staged,
         "message": f"Started isolated Voice Studio Colab Auto-Run ({staged['notebook_name']}, session {sid}).",
