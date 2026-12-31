@@ -129,14 +129,28 @@ RUNTIME_BUNDLE_MANIFEST: Tuple[str, ...] = (
     "platodoom/episode_compiler.py",
     "platodoom/films.py",
     "platodoom/films_colab.py",
+    "platodoom/films_prompts/00_scene_marker.md",
+    "platodoom/films_prompts/01_screenwriter.md",
+    "platodoom/films_prompts/02_entity_finder.md",
+    "platodoom/films_prompts/04_shot_director.md",
+    "platodoom/films_prompts/05a_subject_visual_brief.md",
+    "platodoom/films_prompts/05b_setting_visual_brief.md",
+    "platodoom/films_prompts/05c_asset_visual_brief.md",
+    "platodoom/films_prompts/character_swap_refiner.md",
+    "platodoom/films_prompts/character_swap_true_replace.md",
+    "platodoom/films_prompts/minimax_h3_ref2va.md",
+    "platodoom/films_prompts/qwen_image_2_1_edit.md",
+    "platodoom/films_prompts/qwen_image_2_1_t2i.md",
     "platodoom/gcs_storage.py",
     "platodoom/gemini_compiler.py",
     "platodoom/image_prompt_compiler.py",
     "platodoom/image_studio.py",
     "platodoom/leases.py",
+    "platodoom/llm_providers.py",
     "platodoom/mcp_bridge.py",
     "platodoom/onboarding.py",
     "platodoom/person_ortho.py",
+    "platodoom/prompt_loader.py",
     "platodoom/repl.py",
     "platodoom/response_cache.py",
     "platodoom/rsi/__init__.py",
@@ -424,7 +438,7 @@ def bootstrap_directory_platodoom_runtime(
 ) -> Dict[str, Any]:
     """
     Bootstraps a self-contained `<workspace_dir>/.platodoom/` directory containing:
-      - `<workspace_dir>/.platodoom/runtime/` (strictly the 76 runtime files in `RUNTIME_BUNDLE_MANIFEST`)
+      - `<workspace_dir>/.platodoom/runtime/` (strictly the 198 runtime files in `RUNTIME_BUNDLE_MANIFEST`)
       - `<workspace_dir>/.platodoom/config.json` (0o600 permissions, default_model="qwen3.8-27b")
       - `<workspace_dir>/.platodoom/sessions/` (0o700 permissions)
       - `<workspace_dir>/.platodoom/cache/responses/` (0o700 permissions)

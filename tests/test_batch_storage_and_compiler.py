@@ -772,7 +772,7 @@ class BatchStorageAndCompilerTests(unittest.TestCase):
         self.assertEqual(cfg["batch"]["max_transient_retries"], 2)
         self.assertEqual(cfg["batch"]["session_soft_limit_sec"], 36000)
         self.assertEqual(cfg["batch"]["nvme_min_free_gb"], 15.0)
-        self.assertEqual(cfg["batch"]["compile_timeout_sec"], 45.0)
+        self.assertNotIn("compile_timeout_sec", cfg["batch"])
 
         expected_params = (
             "GCS_BUCKET",

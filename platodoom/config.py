@@ -58,7 +58,7 @@ DEFAULT_USER_CONFIG_SCHEMA: Dict[str, Any] = {
     "default_backend": "colab",
     "colab": {
         "launch_mode": "ask",
-        "max_concurrent_sessions": 3,
+        "max_concurrent_sessions": 1,
         "subscription_tier": "pro_plus",
         "keepalive_interval_sec": 20,
     },
@@ -115,7 +115,7 @@ DEFAULT_USER_CONFIG_SCHEMA: Dict[str, Any] = {
                 "render_profile": "realism_30step",
                 "default_visual_style": None,
                 "base_steps": 30,
-                "compiler_backend": "agy-local",
+                "compiler_backend": "auto",
                 "default_clip_count": 6,
                 "watermark_enabled": True,
                 "autopilot": False,
@@ -130,7 +130,7 @@ DEFAULT_USER_CONFIG_SCHEMA: Dict[str, Any] = {
                 "channel_kind": "character_swap",
                 "display_title": "character-swap — Video-to-Video Character Swap (V1.5)",
                 "render_profile": "swap_turbo_8step",
-                "compiler_backend": "agy-local",
+                "compiler_backend": "auto",
                 "default_swap_style": "true_replace",
                 "default_prompt_refiner": True,
                 "default_sam_target": "person",
@@ -145,6 +145,38 @@ DEFAULT_USER_CONFIG_SCHEMA: Dict[str, Any] = {
             },
         },
     },
+    "llm_providers": {
+        "default_provider": "auto",
+        "lane2_cli_concurrency": 2,
+        "lane1_api_concurrency": 4,
+        "capability_cache_ttl_sec": 300,
+        "providers": {
+            "hf_router": {
+                "base_url": "https://router.huggingface.co/v1",
+                "model_id": "Qwen/Qwen4-35B-A3B",
+                "default_thinking": "high",
+            },
+            "anthropic": {
+                "base_url": "https://api.anthropic.com/v1/messages",
+                "api_key": None,
+                "model_id": None,
+                "default_thinking": "default",
+            },
+            "gemini": {
+                "base_url": "https://generativelanguage.googleapis.com/v1beta/models",
+                "model_id": "gemini-2.5-flash",
+                "default_thinking": "default",
+            },
+            "openai_compat": {
+                "preset": None,
+                "base_url": None,
+                "api_key": None,
+                "model_id": None,
+                "default_thinking": "default",
+                "manual_wire_protocol": None,
+            },
+        },
+    },
     "models": {
         "custom": {},
     },
@@ -155,7 +187,6 @@ DEFAULT_USER_CONFIG_SCHEMA: Dict[str, Any] = {
         "max_transient_retries": 2,
         "session_soft_limit_sec": 36000,
         "nvme_min_free_gb": 15.0,
-        "compile_timeout_sec": 45.0,
         "gemini_compiler_model": "gemini-2.5-flash",
         "archive_completed_after_hours": 48,
         "archive_retention_days": 30,
@@ -204,11 +235,92 @@ _FORBIDDEN_PROJECT_SECRET_KEYS = {
     "refresh_token",
     "films_google_token_path",
     "gemini_api_key",
+    "anthropic_api_key",
+    "openai_api_key",
+    "openrouter_api_key",
+    "xai_api_key",
+    "custom_api_key",
+    "llm_api_key",
+    "provider_api_key",
+    "x_api_key",
+    "x-api-key",
+    "x-goog-api-key",
     "gcs_credentials_path",
     "gcs_service_account_json",
     "gcs_access_token",
     "private_key",
 }
+
+
+def _strip_forbidden_secret_keys_recursive(
+    obj: Any,
+    *,
+    source_label: str = "",
+    log_warnings: bool = False,
+) -> Any:
+    """Recursively strips any key in `_FORBIDDEN_PROJECT_SECRET_KEYS` at arbitrary nesting depth."""
+    if isinstance(obj, dict):
+        cleaned: Dict[str, Any] = {}
+        for k, v in obj.items():
+            key_str = str(k)
+            if key_str.lower() in _FORBIDDEN_PROJECT_SECRET_KEYS:
+                if log_warnings:
+                    logger.warning("Ignoring secret key '%s' in project config %s", key_str, source_label)
+                continue
+            cleaned[k] = _strip_forbidden_secret_keys_recursive(
+                v,
+                source_label=source_label,
+                log_warnings=log_warnings,
+            )
+        return cleaned
+    if isinstance(obj, list):
+        return [
+            _strip_forbidden_secret_keys_recursive(
+                item,
+                source_label=source_label,
+                log_warnings=log_warnings,
+            )
+            for item in obj
+        ]
+    return obj
+
+
+def _dict_contains_secret_keys(obj: Any) -> bool:
+    """Returns True iff any arbitrarily nested mapping contains a populated secret key."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            key_lower = str(k).lower()
+            if key_lower in _FORBIDDEN_PROJECT_SECRET_KEYS:
+                if isinstance(v, (dict, list)):
+                    if _dict_contains_secret_keys(v):
+                        return True
+                elif isinstance(v, str):
+                    if v.strip():
+                        return True
+                elif v:
+                    return True
+            elif isinstance(v, (dict, list)):
+                if _dict_contains_secret_keys(v):
+                    return True
+    elif isinstance(obj, list):
+        for item in obj:
+            if isinstance(item, (dict, list)) and _dict_contains_secret_keys(item):
+                return True
+    return False
+
+
+def resolve_channel_compiler_backend(
+    channel_cfg: Optional[Mapping[str, Any]],
+    *,
+    default: str = "auto",
+) -> str:
+    """Reads `compiler_backend`, gracefully falling back to legacy `default_compiler_backend`."""
+    if isinstance(channel_cfg, Mapping):
+        for key in ("compiler_backend", "default_compiler_backend"):
+            raw = channel_cfg.get(key)
+            if raw is not None and str(raw).strip():
+                return str(raw).strip()
+    return str(default or "auto").strip() or "auto"
 
 
 def atomic_write_json(
@@ -254,20 +366,7 @@ def atomic_write_json(
             "films_drive_folders.json",
             "gcs_credentials.json",
         )
-        or (
-            isinstance(data, dict)
-            and (
-                bool(data.get("bearer_token"))
-                or bool(data.get("auth_token"))
-                or bool(data.get("access_token"))
-                or bool(data.get("refresh_token"))
-                or bool(data.get("oauth_client_secret"))
-                or bool(data.get("gemini_api_key"))
-                or bool(data.get("private_key"))
-                or bool(data.get("gcs_service_account_json"))
-                or bool(data.get("gcs_access_token"))
-            )
-        )
+        or _dict_contains_secret_keys(data)
     ):
         effective_mode = 0o600
     else:
@@ -538,6 +637,8 @@ def load_user_config(
         loaded = json.loads(target.read_text(encoding="utf-8"))
         if isinstance(loaded, dict):
             merged = _deep_merge_dicts(base, loaded)
+            if isinstance(merged.get("batch"), dict):
+                merged["batch"].pop("compile_timeout_sec", None)
             if isinstance(merged.get("storage"), dict) and not str(merged["storage"].get("gcs_project_id") or "").strip():
                 merged["storage"]["gcs_project_id"] = DEFAULT_GCP_PROJECT_ID
             return merged
@@ -563,6 +664,8 @@ def save_user_config(
     except OSError:
         pass
     merged = _deep_merge_dicts(DEFAULT_USER_CONFIG_SCHEMA, config_data or {})
+    if isinstance(merged.get("batch"), dict):
+        merged["batch"].pop("compile_timeout_sec", None)
     atomic_write_json(target, merged, mode=0o600)
     return target
 
@@ -669,8 +772,6 @@ def get_user_config_value(
         return cfg
     cleaned_key = str(key_path).strip()
     canonical_key = _CONFIG_KEY_ALIASES.get(cleaned_key, cleaned_key)
-    if canonical_key == "colab.launch_mode":
-        coerced = normalize_colab_launch_mode(coerced)
     parts = [p.strip() for p in canonical_key.split(".") if p.strip()]
     curr: Any = cfg
     for part in parts:
@@ -706,18 +807,11 @@ def load_project_config(cwd: Optional[Path | str] = None) -> Dict[str, Any]:
         raw = json.loads(cfg_file.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             return {}
-        sanitized: Dict[str, Any] = {}
-        for k, v in raw.items():
-            if k.lower() in _FORBIDDEN_PROJECT_SECRET_KEYS:
-                logger.warning("Ignoring secret key '%s' in project config %s", k, cfg_file)
-                continue
-            if isinstance(v, dict):
-                v = {
-                    sk: sv
-                    for sk, sv in v.items()
-                    if str(sk).lower() not in _FORBIDDEN_PROJECT_SECRET_KEYS
-                }
-            sanitized[k] = v
+        sanitized = _strip_forbidden_secret_keys_recursive(
+            raw,
+            source_label=str(cfg_file),
+            log_warnings=True,
+        )
         sanitized["_project_config_path"] = str(cfg_file)
         return sanitized
     except Exception as exc:
@@ -738,15 +832,12 @@ def init_project_config(
 
     payload = copy.deepcopy(DEFAULT_PROJECT_CONFIG_TEMPLATE)
     if overrides and isinstance(overrides, dict):
-        for k, v in overrides.items():
-            if k.lower() in _FORBIDDEN_PROJECT_SECRET_KEYS or k.startswith("_"):
-                continue
-            if isinstance(v, dict):
-                v = {
-                    sk: sv
-                    for sk, sv in v.items()
-                    if str(sk).lower() not in _FORBIDDEN_PROJECT_SECRET_KEYS
-                }
+        cleaned_overrides = _strip_forbidden_secret_keys_recursive(
+            {k: v for k, v in overrides.items() if not str(k).startswith("_")},
+            source_label=str(target),
+            log_warnings=False,
+        )
+        for k, v in cleaned_overrides.items():
             payload[k] = v
 
     atomic_write_json(target, payload, mode=0o644)
@@ -820,6 +911,7 @@ def resolve_platodoom_config(
             resolved["models"] = _deep_merge_dicts(resolved.get("models", {}), proj_cfg["models"])
         if isinstance(proj_cfg.get("batch"), dict):
             resolved["batch"] = _deep_merge_dicts(resolved.get("batch", {}), proj_cfg["batch"])
+            resolved["batch"].pop("compile_timeout_sec", None)
         if isinstance(proj_cfg.get("vision"), dict):
             resolved["vision"] = _deep_merge_dicts(resolved.get("vision", {}), proj_cfg["vision"])
         proj_colab = proj_cfg.get("colab") if isinstance(proj_cfg.get("colab"), dict) else {}
@@ -936,7 +1028,6 @@ def resolve_platodoom_config(
         ("PLATODOOM_BATCH_MAX_TRANSIENT_RETRIES", "max_transient_retries", int),
         ("PLATODOOM_BATCH_SESSION_SOFT_LIMIT_SEC", "session_soft_limit_sec", int),
         ("PLATODOOM_BATCH_NVME_MIN_FREE_GB", "nvme_min_free_gb", float),
-        ("PLATODOOM_BATCH_COMPILE_TIMEOUT_SEC", "compile_timeout_sec", float),
         ("PLATODOOM_BATCH_ARCHIVE_AFTER_HOURS", "archive_completed_after_hours", float),
     ):
         raw_bval = eff_env.get(env_key)

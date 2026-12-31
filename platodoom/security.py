@@ -60,6 +60,11 @@ SECRET_ENDPOINT_KEYS: Tuple[str, ...] = (
     "client_secret",
     "oauth_client_secret",
     "gemini_api_key",
+    "openrouter_api_key",
+    "xai_api_key",
+    "custom_api_key",
+    "llm_api_key",
+    "provider_api_key",
     "access_token",
     "refresh_token",
     "headers",
@@ -229,7 +234,8 @@ _TELEGRAM_BOT_API_URL_RE = re.compile(
 
 _INLINE_TOKEN_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(r"sk-plato-[0-9a-fA-F]{12,64}"),
-    re.compile(r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}"),
+    re.compile(r"\bsk-(?:proj-|ant-|or-|live-|test-)?[A-Za-z0-9_-]{16,}"),
+    re.compile(r"\bxai-[A-Za-z0-9_-]{12,}"),
     re.compile(r"\bhf_[A-Za-z0-9]{16,}"),
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{16,}"),
     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"),
@@ -433,7 +439,8 @@ class SecretRedactionError(ValueError):
 
 _UNREDACTED_SECRET_CANARY_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("sk_plato_token", re.compile(r"sk-plato-[0-9a-fA-F]{12,64}")),
-    ("sk_api_token", re.compile(r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}")),
+    ("sk_api_token", re.compile(r"\bsk-(?:proj-|ant-|or-|live-|test-)?[A-Za-z0-9_-]{20,}")),
+    ("xai_api_token", re.compile(r"\bxai-[A-Za-z0-9_-]{12,}")),
     ("hf_token", re.compile(r"\bhf_[A-Za-z0-9]{16,}")),
     ("github_token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,})")),
     ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{20,}")),
@@ -585,6 +592,11 @@ DISPLAY_SECRET_FIELD_NAMES: frozenset[str] = frozenset(
         "platodoom_serving_token",
         "openai_api_key",
         "anthropic_api_key",
+        "openrouter_api_key",
+        "xai_api_key",
+        "custom_api_key",
+        "llm_api_key",
+        "provider_api_key",
         "github_token",
         "gh_token",
         "aws_secret_access_key",

@@ -67,7 +67,7 @@ export function resolvePlatoConfig(cliOverrides = {}, cwd = process.cwd(), env =
     default_backend: "colab",
     colab: {
       launch_mode: "ask",
-      max_concurrent_sessions: 3,
+      max_concurrent_sessions: 1,
       subscription_tier: "pro_plus",
       keepalive_interval_sec: 20,
     },
