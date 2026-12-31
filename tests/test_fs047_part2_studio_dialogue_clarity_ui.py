@@ -44,10 +44,6 @@ try:
 except Exception:  # pragma: no cover
     sync_playwright = None  # type: ignore[assignment]
 
-from platodoom.channels import (
-    has_explicit_spoken_dialogue_input,
-    resolve_room_acoustics_preset,
-)
 from platodoom.films import (
     FilmsLocalServer,
     _enrich_voice_studio_voice,
@@ -421,76 +417,28 @@ class TestGroup1StaticSyntaxAndAnchors(unittest.TestCase):
         finally:
             os.unlink(js_path)
 
-        required_anchors = [
+        # Retained Voice Studio / Reference Library hygiene badges + FS-050 removal of retired Episode Studio voice-swap banners
+        for retained in (
+            'id="ccSituationLabel"',
+            "voiceRefAdvisoryBadge",
+            ".kc-voice-ref-advisory-badge",
+        ):
+            self.assertIn(retained, html, f"Missing retained anchor: {retained!r}")
+        for retired in (
             'id="ccVoiceModeExplain"',
             'id="ccVoiceRefAdvisoryStrip"',
-            'id="ccSituationLabel"',
             'id="ccEmptyDialogueVoiceSwapWarn"',
-            'id="ccEmptyDialogueVoiceSwapText"',
-            'id="ccEmptyDialSwitchPrecisionBtn"',
-            'id="ccEmptyDialUnlinkVoiceBtn"',
-            'data-voice-mode-explain="composer"',
-            'data-voice-ref-advisory-strip="composer"',
-            'data-empty-dialogue-voice-swap-warn="composer"',
-            "clipVoiceModeExplain",
-            "clipVoiceRefAdvisory",
-            "emptyDialogueVoiceSwapWarn",
-            "voiceRefAdvisoryBadge",
-            ".kc-voice-mode-explain",
-            ".kc-empty-dialogue-warn-banner",
-            ".kc-voice-ref-advisory-badge",
-            ".kc-voice-ref-advisory-strip",
-        ]
-        for anchor in required_anchors:
-            self.assertIn(anchor, html, f"Missing required FS-047 Part 2 anchor: {anchor!r}")
-
-        # Verify operator-only acoustics resolution (never falls back to clip.prompt)
-        self.assertNotIn('resolveRoomAcousticsPresetJS(nextAc, clip.situation || clip.prompt || "")', html)
-        self.assertIn('resolveRoomAcousticsPresetJS(nextAc, clip.situation || "")', html)
+        ):
+            self.assertNotIn(retired, html, f"Retired voice-swap anchor still present: {retired!r}")
 
 
 # ===========================================================================
-# Group 2 — Exhaustive Node-vs-Python SSOT Parity
+# Group 2 — Exhaustive Node-vs-Python SSOT Parity (Retention Neutrality & Voice Hygiene)
 # ===========================================================================
 class TestGroup2NodeVsPythonSSOTParity(unittest.TestCase):
     def test_exhaustive_ssot_parity_against_part1_python(self) -> None:
         html = _render_studio_html("tok-fs047-p2-parity", 8765)
         script = re.findall(r"<script[^>]*>([\s\S]*?)</script>", html, flags=re.I)[0]
-
-        false_cases = [
-            "",
-            "   \n\t  ",
-            "<Subject 1> emerges from behind the green tube, and runs at the camera on his hind legs",
-            "Character greets viewers enthusiastically.",
-            "<Subject 1> shouts loudly at the sky, and runs away.",
-            "<Subject 1> whispers softly to <Subject 2> in the dark.",
-            "<Subject 1> inspects the dog's bowl and doesn't blink.",
-            "<d>[English]</d>",
-            "<Subject 1> says <d>[English]</d>",
-            "In the '90s, the cats' bowls don't move.",
-            "<Subject 1> yells at <Subject 2> from across the yard.",
-            "<Subject 1> whispers nothing and turns away.",
-        ]
-        true_cases = [
-            '<Subject 1> says, "Tremendous flower field!"',
-            "<Subject 1> yells: Get back here!",
-            "<Subject 1> says, Watch out behind you!",
-            "<Subject 1> whispers we need to leave now",
-            "Dialogue: Move out.",
-            "<Subject 1> (S1) says, <d>[English] Hello world.</d>",
-            "<Subject 1> shouts “Hold the line!”",
-            "<Subject 1> shouts 'Run now!'",
-            "<Subject 1> says to <Subject 2>: Stay right there.",
-            "<Subject 1> calls out 「こちらへ来て」",
-        ]
-        acoustics_cases = [
-            ("auto", "Two characters chat in a bedroom."),
-            ("auto", "Walking down a concrete hallway."),
-            ("auto", "Running through a bright flower field under open air."),
-            ("auto", "Standing in a quiet meadow beside the garden."),
-            ("auto", "Climbing a misty mountain trail toward the sky."),
-            ("dry", "Echoing cathedral"),
-        ]
 
         harness = "\n".join(
             [
@@ -498,20 +446,6 @@ class TestGroup2NodeVsPythonSSOTParity(unittest.TestCase):
                 _extract_js_const(script, "VALID_VISUAL_RETENTION_MARKERS_JS"),
                 _extract_js_const(script, "VISUAL_RETENTION_SHORT_LABELS_JS"),
                 _extract_js_const(script, "VISUAL_RETENTION_TOOLTIP_JS"),
-                _extract_js_const(script, "VALID_ROOM_ACOUSTICS_PRESETS_JS"),
-                _extract_js_const(script, "ROOM_ACOUSTICS_PRESET_SPECS_JS"),
-                _extract_js_const(script, "HALLWAY_SCENE_ACOUSTICS_RE_JS"),
-                _extract_js_const(script, "OUTDOOR_SCENE_ACOUSTICS_RE_JS"),
-                _extract_js_const(script, "DIALOGUE_BLOCK_RE_JS"),
-                _extract_js_const(script, "DIALOGUE_TAG_RE_JS"),
-                _extract_js_const(script, "WORD_CHAR_RE_JS"),
-                _extract_js_const(script, "WORD_CHAR_GLOBAL_RE_JS"),
-                _extract_js_const(script, "DOUBLE_QUOTED_SPEECH_RE_JS"),
-                _extract_js_const(script, "SINGLE_QUOTED_SPEECH_RE_JS"),
-                _extract_js_const(script, "DIALOGUE_COLON_DIRECTIVE_RE_JS"),
-                _extract_js_const(script, "DIALOGUE_COMMA_VERB_RE_JS"),
-                _extract_js_const(script, "DIALOGUE_DIRECT_VERB_RE_JS"),
-                _extract_js_const(script, "NON_SPEECH_VERB_TAIL_STARTERS_JS"),
                 _extract_js_const(script, "RECOMMENDED_VOICE_SWAP_MIN_DURATION_SEC_JS"),
                 _extract_js_const(script, "SYNTHETIC_VOICE_ORIGINS_JS"),
                 _extract_js_function(script, "cleanStyleWsJS"),
@@ -521,16 +455,8 @@ class TestGroup2NodeVsPythonSSOTParity(unittest.TestCase):
                 _extract_js_function(script, "resolveEffectiveClipProvenanceJS"),
                 _extract_js_function(script, "resolveEffectiveVisualRetentionJS"),
                 _extract_js_function(script, "buildDefaultRetentionExplanationJS"),
-                _extract_js_function(script, "normalizeRoomAcousticsPresetJS"),
-                _extract_js_function(script, "resolveRoomAcousticsPresetJS"),
-                _extract_js_function(script, "hasExplicitSpokenDialogueInputJS"),
                 _extract_js_function(script, "evaluateVoiceRefAdvisoriesJS"),
                 _extract_js_function(script, "formatVoiceRefAdvisoryShortLabelJS"),
-                _extract_js_function(script, "formatVoiceModeExplanationJS"),
-                _extract_js_function(script, "isClipMissingVoiceSwapDialogueJS"),
-                f"const FALSE_CASES = {json.dumps(false_cases)};",
-                f"const TRUE_CASES = {json.dumps(true_cases)};",
-                f"const ACOUSTICS_CASES = {json.dumps(acoustics_cases)};",
                 """
 const stylizedVs = { preset: "custom", label: "Red-Blue Surrealism", prompt: "Stylized surreal animation", is_stylized: true };
 const photoVs = { preset: "photorealistic", label: "Photorealistic", prompt: "", is_stylized: false };
@@ -594,34 +520,14 @@ const hygienePassthrough = evaluateVoiceRefAdvisoriesJS(
 );
 
 console.log(JSON.stringify({
-  falseResults: FALSE_CASES.map((s) => hasExplicitSpokenDialogueInputJS(s)),
-  trueResults: TRUE_CASES.map((s) => hasExplicitSpokenDialogueInputJS(s)),
   retentionOut,
   setExplanations,
-  acousticsResults: ACOUSTICS_CASES.map(([preset, txt]) => resolveRoomAcousticsPresetJS(preset, txt)),
   hygieneTrump,
   hygieneTrumpRvc,
   hygieneClean6s,
   hygieneMissingCleanupKey,
   hygienePassthrough,
   shortBadgeTrump: formatVoiceRefAdvisoryShortLabelJS(hygieneTrump),
-  modeExplainVoiceSwap: formatVoiceModeExplanationJS("voice_swap", { voiceName: "dev homo", hasStoredRefText: true }),
-  modeExplainPrecision: formatVoiceModeExplanationJS("precision_override", {}),
-  clipMissingEc05Priority: isClipMissingVoiceSwapDialogueJS(
-    { situation: "Runs across field." },
-    "voice_swap",
-    { conflict: true }
-  ),
-  clipMissingActionOnly: isClipMissingVoiceSwapDialogueJS(
-    { situation: "<Subject 1> emerges from behind the green tube, and runs at the camera on his hind legs" },
-    "voice_swap",
-    { conflict: false }
-  ),
-  clipMissingLegacyNoSit: isClipMissingVoiceSwapDialogueJS(
-    { situation: "", needs_recompile: false },
-    "voice_swap",
-    { conflict: false }
-  ),
 }));
 """,
             ]
@@ -629,19 +535,7 @@ console.log(JSON.stringify({
 
         res = json.loads(subprocess.check_output(["node", "-e", harness], text=True))
 
-        # 1. Spoken-dialogue detector: 100% parity across all 22 cases
-        for idx, text in enumerate(false_cases):
-            py_val = has_explicit_spoken_dialogue_input(text)
-            js_val = res["falseResults"][idx]
-            self.assertFalse(py_val, f"Python expected False for {text!r}")
-            self.assertEqual(js_val, py_val, f"JS-vs-Python mismatch on false case {text!r}")
-        for idx, text in enumerate(true_cases):
-            py_val = has_explicit_spoken_dialogue_input(text)
-            js_val = res["trueResults"][idx]
-            self.assertTrue(py_val, f"Python expected True for {text!r}")
-            self.assertEqual(js_val, py_val, f"JS-vs-Python mismatch on true case {text!r}")
-
-        # 2. Visual retention parity vs Part 1 Python
+        # 1. Visual retention parity vs Part 1 Python
         py_stylized = resolve_visual_style(episode_style={"preset": "custom", "prompt": "Stylized surreal animation"})
         py_photo = resolve_visual_style(episode_style={"preset": "photorealistic"})
         py_cases = {
@@ -667,27 +561,19 @@ console.log(JSON.stringify({
             self.assertEqual(js_ret["auto_marker"], py_ret["auto_marker"], f"auto_marker mismatch on {key}")
             self.assertEqual(js_ret["advisory_code"], py_ret["high_conflict_advisory"], f"advisory mismatch on {key}")
 
-        # Explicit checks for set default = fully_preserved & zero false advisory
         self.assertEqual(res["retentionOut"]["set_auto_stylized"]["locked_marker"], "fully_preserved")
         self.assertIsNone(res["retentionOut"]["set_auto_stylized"]["advisory_code"])
         self.assertEqual(res["retentionOut"]["prop_auto_stylized"]["locked_marker"], "partially_preserved")
         self.assertEqual(res["retentionOut"]["prop_manual_full_stylized"]["advisory_code"], "RAW_PHOTO_FULLY_PRESERVED_STYLIZED")
 
-        # 3. Environment-neutral set explanations: zero "architectur*"
+        # 2. Environment-neutral set explanations: zero "architectur*"
         for expl in res["setExplanations"]:
             self.assertIsNone(re.search(r"architectur", expl, flags=re.I), f"Architectural bias in JS set explanation: {expl!r}")
         for mk in ("fully_preserved", "partially_preserved", "attribute_transfer", "weak_reference"):
             py_expl = build_default_retention_explanation("set", mk, {"provenance": "raw_photo"}, False)
             self.assertIsNone(re.search(r"architectur", py_expl, flags=re.I))
 
-        # 4. Room acoustics parity across expanded outdoor keywords
-        for idx, (preset, txt) in enumerate(acoustics_cases):
-            py_ac = resolve_room_acoustics_preset(preset, scene_text=txt)
-            js_ac = res["acousticsResults"][idx]
-            self.assertEqual(js_ac["resolved_preset"], py_ac["resolved_preset"], f"Acoustics mismatch on {txt!r}")
-            self.assertEqual(js_ac["wet_mix"], py_ac["wet_mix"])
-
-        # 5. Voice-reference hygiene parity vs Part 1 Python
+        # 3. Voice-reference hygiene parity vs Part 1 Python
         py_trump = evaluate_voice_reference_hygiene(
             {"voice_id": "trump", "duration_sec": 5.44, "cleanup_applied": False, "origin": "designed_voxcpm2"}
         )
@@ -701,15 +587,6 @@ console.log(JSON.stringify({
         self.assertIn("5.4s (<6s)", res["shortBadgeTrump"]["badgeText"])
         self.assertIn("Uncleaned", res["shortBadgeTrump"]["badgeText"])
         self.assertIn("Synthetic", res["shortBadgeTrump"]["badgeText"])
-
-        # 6. Plain-English mode clarity + EC-05 priority over empty-dialogue warning
-        self.assertIn("timbre", res["modeExplainVoiceSwap"]["body"].lower())
-        self.assertIn("not played", res["modeExplainVoiceSwap"]["body"].lower())
-        self.assertIn("precision override", res["modeExplainVoiceSwap"]["body"].lower())
-        self.assertIn("pre-recorded", res["modeExplainPrecision"]["body"].lower())
-        self.assertFalse(res["clipMissingEc05Priority"])
-        self.assertTrue(res["clipMissingActionOnly"])
-        self.assertFalse(res["clipMissingLegacyNoSit"])
 
 
 # ===========================================================================
@@ -780,7 +657,7 @@ class TestGroup3LoopbackHttpHydrationAndEnforcement(unittest.TestCase):
         self.assertEqual(len(vs_by_id["trump"]["voice_ref_advisories"]), 3)
         self.assertEqual(vs_by_id["clean_baritone"]["voice_ref_advisories"], [])
 
-        # 3. POST /clips/compile with action-only ep_20261228134214 situation -> HTTP 400 VOICE_SWAP_MISSING_SPOKEN_DIALOGUE
+        # 3. POST /clips/compile with retired voice_swap -> HTTP 400 RETIRED_VOICE_MODE
         vis_refs = [
             {
                 "id": "refs/people/tiniman_ortho.jpeg",
@@ -789,8 +666,6 @@ class TestGroup3LoopbackHttpHydrationAndEnforcement(unittest.TestCase):
                 "category": "people",
                 "object_path": "refs/people/tiniman_ortho.jpeg",
                 "provenance": "raw_photo",
-                "voice_id": "trump",
-                "speaking": True,
             },
             {
                 "id": "channels/red-blue-surrealism/sets/IMG_2609.jpg",
@@ -802,24 +677,13 @@ class TestGroup3LoopbackHttpHydrationAndEnforcement(unittest.TestCase):
                 "retention_mode": "auto",
             },
         ]
-        voice_swap_payload = {
-            "voice_id": "trump",
-            "master_ref_gcs_path": "refs/voices/trump/master_ref.wav",
-            "character_ref": "refs/people/tiniman_ortho.jpeg",
-            "subject_slot": 1,
-            "language": "English",
-            "ref_text": "Devon is a tremendous friend. Really tremendous.",
-            "duration_sec": 5.44,
-            "cleanup_applied": False,
-            "origin": "designed_voxcpm2",
-        }
         st_400, body_400 = self.client.req(
             "POST",
             "/api/channels/red-blue-surrealism/clips/compile",
             {
                 "visual_references": vis_refs,
                 "voice_mode": "voice_swap",
-                "voice_swap": voice_swap_payload,
+                "voice_swap": {"voice_id": "trump"},
                 "situation": "<Subject 1> emerges from behind the green tube, and runs at the camera on his hind legs",
                 "verbatim": True,
                 "num_frames": 124,
@@ -827,18 +691,15 @@ class TestGroup3LoopbackHttpHydrationAndEnforcement(unittest.TestCase):
             },
         )
         self.assertEqual(st_400, 400, body_400)
-        self.assertEqual(body_400.get("code"), "VOICE_SWAP_MISSING_SPOKEN_DIALOGUE")
-        self.assertTrue(body_400["details"]["has_stored_ref_text"])
-        self.assertIn("switch_to_precision_override", body_400["details"]["recommended_actions"])
+        self.assertEqual(body_400.get("code"), "RETIRED_VOICE_MODE")
 
-        # 4. POST /clips/compile with explicit spoken dialogue + forwarded hygiene metadata -> HTTP 200 + 3 non-blocking advisories
+        # 4. Pure native POST /clips/compile succeeds cleanly on stylized channel with Auto · Full set retention!
         st_200, body_200 = self.client.req(
             "POST",
             "/api/channels/red-blue-surrealism/clips/compile",
             {
                 "visual_references": vis_refs,
-                "voice_mode": "voice_swap",
-                "voice_swap": voice_swap_payload,
+                "dialogue_mode": "dialogue_allowed",
                 "situation": '<Subject 1> emerges from behind the green tube in the flower field and yells, "Tremendous flower field!"',
                 "verbatim": True,
                 "num_frames": 124,
@@ -846,13 +707,12 @@ class TestGroup3LoopbackHttpHydrationAndEnforcement(unittest.TestCase):
             },
         )
         self.assertEqual(st_200, 200, body_200)
-        self.assertEqual(len(body_200["voice_ref_advisories"]), 3)
-        self.assertEqual(len(body_200["clip"]["voice_swap"]["voice_ref_advisories"]), 3)
-        self.assertEqual(body_200["clip"]["room_acoustics_resolved"]["resolved_preset"], "outdoor")
+        self.assertEqual(body_200["clip"]["voice_mode"], "native")
+        self.assertFalse(body_200["clip"]["realism_lora_active"])
 
 
 # ===========================================================================
-# Group 4 — Live Headless Playwright Chromium E2E (`ep_20261228134214` Journey)
+# Group 4 — Live Headless Playwright Chromium E2E (Set Retention & Voice Studio Hygiene)
 # ===========================================================================
 @unittest.skipIf(sync_playwright is None, "playwright is not installed in this Python interpreter")
 class TestGroup4PlaywrightStudioDialogueClarityE2E(unittest.TestCase):
@@ -886,7 +746,7 @@ class TestGroup4PlaywrightStudioDialogueClarityE2E(unittest.TestCase):
             pass
         self.tmp_dir.cleanup()
 
-    def test_ep_20261228134214_full_studio_ux_guardrails_zero_console_errors(self) -> None:
+    def test_ep_20261228134214_pure_native_set_retention_and_voice_library_hygiene_zero_console_errors(self) -> None:
         console_errors: List[str] = []
         page_errors: List[str] = []
 
@@ -904,29 +764,17 @@ class TestGroup4PlaywrightStudioDialogueClarityE2E(unittest.TestCase):
                 page.wait_for_selector("#kcCustomClipComposer", state="visible", timeout=10000)
                 page.wait_for_selector("#ccRefPickerGrid button.cc-ref-chip", timeout=10000)
 
-                # Attach tuxedo cat `tiniman_ortho.jpeg` (`trump` / `dev homo` auto-binds!)
+                # Attach tiniman_ortho.jpeg -> pure visual ref (ZERO voice auto-binding from default_character_ref!)
                 page.locator('#ccRefPickerGrid button.cc-ref-chip', has_text="tiniman_ortho.jpeg").click()
-                page.wait_for_selector('#ccSelectedSlotsStrip [data-char-voice-badge="refs/people/tiniman_ortho.jpeg"]', timeout=8000)
+                self.assertEqual(page.locator('#ccSelectedSlotsStrip [data-char-voice-badge]').count(), 0)
+                self.assertEqual(page.locator('#ccSelectedSlotsStrip select.kc-char-voice-select').count(), 0)
 
                 # Switch to Sets tab and attach outdoor flower-field set `IMG_2609.jpg`
                 page.click('#ccRefPickerTabs button[data-cctab="sets"]')
                 page.locator('#ccRefPickerGrid button.cc-ref-chip', has_text="IMG_2609.jpg").click()
                 page.wait_for_selector('#ccSelectedSlotsStrip select[data-retention-kind="set"]', timeout=8000)
 
-                # 1. Plain-English Voice-Swap vs Precision-Override clarity visible AND FS-046 §5.1 decluttering preserved
-                explain_el = page.locator("#ccVoiceModeExplain")
-                explain_el.wait_for(state="visible", timeout=5000)
-                explain_txt = explain_el.inner_text().lower()
-                self.assertIn("voice swap", explain_txt)
-                self.assertIn("timbre", explain_txt)
-                self.assertIn("not played", explain_txt)
-                self.assertIn("precision override", explain_txt)
-                self.assertFalse(page.locator("#ccPrecisionOverridePanel").is_visible())
-                self.assertFalse(page.locator("#ccLegacyTimbreDisclosure").is_visible())
-                self.assertFalse(page.locator('#ccRefPickerTabs button[data-cctab="voices"]').is_visible())
-                self.assertIn("spoken dialogue", page.locator("#ccSituationLabel").inner_text().lower())
-
-                # 2. Attached `set` chip (`IMG_2609.jpg`) defaults to `Auto · Full` (`fully_preserved`) with 0 false advisory + working manual override
+                # Attached `set` chip (`IMG_2609.jpg`) defaults to `Auto · Full` (`fully_preserved`) with 0 false advisory + working manual override
                 set_sel = page.locator('#ccSelectedSlotsStrip select[data-retention-kind="set"]')
                 self.assertEqual(set_sel.input_value(), "auto")
                 auto_opt_text = set_sel.locator('option[value="auto"]').inner_text()
@@ -939,98 +787,18 @@ class TestGroup4PlaywrightStudioDialogueClarityE2E(unittest.TestCase):
                 set_sel.select_option("auto")
                 self.assertEqual(set_sel.input_value(), "auto")
 
-                # 3. Short/uncleaned/synthetic voice-ref hygiene badge on character chip + composer strip (strictly non-blocking)
-                chip_badge = page.locator('#ccSelectedSlotsStrip [data-voice-ref-advisory-badge="trump"]')
-                chip_badge.wait_for(state="visible", timeout=5000)
-                chip_badge_txt = chip_badge.inner_text()
-                self.assertIn("5.4s (<6s)", chip_badge_txt)
-                self.assertIn("Uncleaned", chip_badge_txt)
-                self.assertIn("Synthetic", chip_badge_txt)
-                comp_strip = page.locator("#ccVoiceRefAdvisoryStrip")
-                comp_strip.wait_for(state="visible", timeout=5000)
-                comp_codes = comp_strip.get_attribute("data-advisory-codes") or ""
-                self.assertIn("VOICE_REF_SHORT_DURATION", comp_codes)
-                self.assertIn("VOICE_REF_NOT_CLEANED", comp_codes)
-                self.assertIn("VOICE_REF_SYNTHETIC_ORIGIN", comp_codes)
-
-                # 4. Type exact `ep_20261228134214` action-only situation -> empty-dialogue warning banner visible & Compile disabled
-                action_only = "<Subject 1> emerges from behind the green tube, and runs at the camera on his hind legs"
-                page.fill("#ccSituationInput", action_only)
-                empty_warn = page.locator("#ccEmptyDialogueVoiceSwapWarn")
-                empty_warn.wait_for(state="visible", timeout=5000)
-                warn_text = empty_warn.inner_text().lower()
-                self.assertIn("spoken dialogue", warn_text)
-                self.assertIn("ref_text", warn_text)
-                self.assertTrue(page.locator("#ccCompileAddBtn").is_disabled())
-
-                # 4a. Click 1-click Switch to Precision Override -> hides empty-dialogue banner, opens Precision Override panel + Turbo advisory
-                page.click("#ccEmptyDialSwitchPrecisionBtn")
-                self.assertFalse(empty_warn.is_visible())
-                page.locator("#ccPrecisionOverridePanel").wait_for(state="visible", timeout=5000)
-                page.locator("#kcPrecisionOverrideTurboAdvisory.show").wait_for(state="visible", timeout=5000)
-                self.assertIn("pre-recorded", explain_el.inner_text().lower())
-
-                # 4b. Uncheck Precision Override -> returns to Voice Swap & restores empty-dialogue warning while action-only text remains
-                page.uncheck("#ccPrecisionOverrideCheck")
-                empty_warn.wait_for(state="visible", timeout=5000)
-
-                # 4c. Click 1-click Mute / Unlink Voice (Silent Clip) -> switches to Native, hides warning, enables Compile (without wiping GCS default!)
-                page.click("#ccEmptyDialUnlinkVoiceBtn")
-                self.assertFalse(empty_warn.is_visible())
-                self.assertFalse(page.locator("#ccCompileAddBtn").is_disabled())
-                self.assertEqual(
-                    self.gcs_state.get_json("refs/voices/trump/voice_meta.json")["default_character_ref"],
-                    "refs/people/tiniman_ortho.jpeg",
-                )
-
-                # 5. Re-bind `trump` on chip -> warning returns; type spoken dialogue -> warning disappears & Compile enabled EVEN WITH non-blocking hygiene badge!
-                page.locator('#ccSelectedSlotsStrip select.kc-char-voice-select[data-char-ref="refs/people/tiniman_ortho.jpeg"]').select_option("trump")
-                empty_warn.wait_for(state="visible", timeout=5000)
-                spoken_sit = '<Subject 1> emerges from behind the green tube in the flower field and yells, "Tremendous flower field!"'
-                page.fill("#ccSituationInput", spoken_sit)
-                self.assertFalse(empty_warn.is_visible())
-                self.assertTrue(chip_badge.is_visible())
-                self.assertFalse(page.locator("#ccCompileAddBtn").is_disabled())
-
-                # 6. Compile Clip #1 (Verbatim) -> verify clip card clarity, hygiene badge/strip, `Auto · Full` set chip, & FS-046 decluttering
+                # Compile pure native clip (Verbatim) and verify `Auto · Full` set chip on clip card
+                page.check("#ccDialogueCheck")
+                page.fill("#ccSituationInput", '<Subject 1> emerges from behind the green tube in the flower field and yells, "Tremendous flower field!"')
                 page.check("#ccVerbatimCheck")
                 page.click("#ccCompileAddBtn")
                 page.wait_for_selector("#kcClipList .clip-card", timeout=10000)
 
                 card = page.locator("#kcClipList .clip-card").first
-                self.assertIn("Voice Swap · Auto Timing", card.locator('[data-clip-voice-bar="1"]').inner_text())
-                card_explain = card.locator('[data-clip-voice-mode-explain="1"]')
-                card_explain.wait_for(state="visible", timeout=5000)
-                self.assertIn("timbre", card_explain.inner_text().lower())
-                card.locator('[data-voice-ref-advisory-badge="trump"]').wait_for(state="visible", timeout=5000)
-                card_adv_strip = card.locator('[data-clip-voice-ref-advisory="1"]')
-                card_adv_strip.wait_for(state="visible", timeout=5000)
-                self.assertIn("VOICE_REF_SHORT_DURATION", card_adv_strip.get_attribute("data-advisory-codes") or "")
                 card_set_sel = card.locator('select[data-retention-kind="set"]')
                 self.assertIn("Auto · Full", card_set_sel.locator('option[value="auto"]').inner_text())
-                self.assertEqual(card.locator('details[data-clip-dialogue-editor="1"]').count(), 0)
-                self.assertEqual(card.locator('details[data-legacy-timbre-disclosure="1"]').count(), 0)
 
-                # 7. Live edit compiled clip's situation to action-only -> banner appears WITHOUT losing focus, Re-Compile & Publish blocked, 1-click switch works!
-                clip_sit_inp = card.locator('textarea[data-clip-situation-input="1"]')
-                clip_sit_inp.focus()
-                clip_sit_inp.fill(action_only)
-                still_focused = page.evaluate(
-                    'document.activeElement && document.activeElement.dataset && document.activeElement.dataset.clipSituationInput === "1"'
-                )
-                self.assertTrue(still_focused, "Editing clip situation must preserve textarea focus!")
-                clip_empty_warn = card.locator('[data-empty-dialogue-voice-swap-warn="1"]')
-                clip_empty_warn.wait_for(state="visible", timeout=5000)
-                self.assertTrue(card.locator('button[data-action="recompile-clip"]').is_disabled())
-                self.assertTrue(page.locator("#kcPublishBtn").is_disabled())
-                self.assertTrue(page.locator("#kcPublishQueueBtn").is_disabled())
-
-                # Click 1-click Switch to Precision Override on clip card -> hides warning & reveals Dialogue Track editor
-                card.locator('button[data-action="switch-clip-empty-dialogue-precision-override"]').click()
-                page.locator('#kcClipList .clip-card details[data-clip-dialogue-editor="1"]').wait_for(state="visible", timeout=5000)
-                self.assertFalse(page.locator('#kcClipList .clip-card [data-empty-dialogue-voice-swap-warn="1"]').is_visible())
-
-                # 8. Voice Studio library & Reference Library render non-blocking hygiene badge on `trump` (`dev homo`)
+                # Voice Studio library & Reference Library still render non-blocking hygiene badge on `trump` (`dev homo`)!
                 page.click("#wsTabVoiceStudio")
                 page.locator('#vocVoicesList [data-voice-ref-advisory-badge="trump"]').wait_for(state="visible", timeout=8000)
 
@@ -1038,7 +806,6 @@ class TestGroup4PlaywrightStudioDialogueClarityE2E(unittest.TestCase):
                 page.click('#libraryTabs button[data-tab="voices"]')
                 page.locator('#libraryContainer [data-voice-ref-advisory-badge="trump"]').wait_for(state="visible", timeout=8000)
 
-                # 9. Strictly 0 browser console errors & 0 uncaught page errors
                 self.assertEqual(console_errors, [], f"Browser console errors: {console_errors}")
                 self.assertEqual(page_errors, [], f"Uncaught page errors: {page_errors}")
             finally:

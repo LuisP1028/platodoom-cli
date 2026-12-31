@@ -51,11 +51,6 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from platodoom.channels import (
-    canonicalize_dialogue_spoken_text,
-    recommend_fitting_frame_tier,
-    resolve_dialogue_timeline_spec,
-)
 from platodoom.films import (
     FilmsLocalServer,
     _CSRF_HEADER_NAME,
@@ -857,10 +852,8 @@ class TestFS043Part3StaticSyntaxAndJsParity(unittest.TestCase):
         self.assertNotIn("1. Pre-Clone Audio Hygiene Cleanup", html)
         self.assertNotIn("2. Train VoxCPM2 Own-Voice LoRA", html)
 
-        # New bridge modals + controls present
+        # Standalone Voice Studio hardening controls preserved; retired video dialogue bridge modals removed (FS-050)
         for marker in (
-            'id="vocSendToClipModal"',
-            'id="kcPickTakeModal"',
             'id="vocCleanupAsrStatusBanner"',
             'id="vocSynthRefRatePill"',
             'id="vocEditAutoTranscribeBtn"',
@@ -868,22 +861,18 @@ class TestFS043Part3StaticSyntaxAndJsParity(unittest.TestCase):
             'id="vocLockTrimEndInput"',
             'id="vocLockClearPrevOwnerCheck"',
         ):
-            self.assertIn(marker, html, f"Missing FS-043 Part 3 DOM marker: {marker}")
+            self.assertIn(marker, html, f"Missing FS-043 standalone Voice Studio marker: {marker}")
+        self.assertNotIn('id="vocSendToClipModal"', html)
+        self.assertNotIn('id="kcPickTakeModal"', html)
 
         # Forbidden Qwen SFT strings and FS-042 banned cap strings remain absent
         self.assertNotIn("sft_12hz", html.lower())
         self.assertNotIn("train qwen", html.lower())
         self.assertNotIn("Max 24 Clips Reached", html)
 
-    def test_02_node_vs_python_transcript_sanity_and_timeline_fit_parity(self) -> None:
+    def test_02_node_vs_python_transcript_sanity_parity(self) -> None:
         html = _render_studio_html("tok-fs043-p3-parity", 8765)
         js_src = re.findall(r"<script[^>]*>([\s\S]*?)</script>", html)[0]
-
-        def _extract_const(name: str) -> str:
-            m = re.search(rf"const {name}\s*=\s*[\s\S]*?;", js_src)
-            self.assertIsNotNone(m, f"Missing JS const {name}")
-            assert m is not None
-            return m.group(0)
 
         def _extract_fn(name: str) -> str:
             m = re.search(rf"function {name}\([^)]*\)\s*\{{[\s\S]*?\n  \}}", js_src)
@@ -893,23 +882,7 @@ class TestFS043Part3StaticSyntaxAndJsParity(unittest.TestCase):
 
         harness = "\n".join(
             [
-                _extract_const("KC_CONTINUATION_OVERLAP_FRAMES"),
-                _extract_const("KC_CONTINUATION_OVERLAP_VIDEO_TOKENS"),
-                _extract_const("KC_CONTINUATION_OVERLAP_AUDIO_TOKENS"),
-                _extract_const("KC_CONTINUATION_SEAM_VIDEO_HOLDBACK_FRAMES"),
-                _extract_const("KC_VALID_CHAIN_EXTENSION_FRAMES"),
-                _extract_const("KC_CHAIN_CONTINUATION"),
-                _extract_const("KC_DIALOGUE_STANDALONE_TOKENS"),
-                _extract_const("KC_DIALOGUE_CHAINED_TOKENS"),
-                _extract_const("KC_DIALOGUE_CHAINED_CANONICAL_NUM_FRAMES"),
-                _extract_const("KC_DIALOGUE_TAIL_MARGIN_SEC"),
-                _extract_fn("kcIsLegacyContinuation"),
-                _extract_fn("kcResolveContinuation"),
-                _extract_fn("kcVisibleFramesForClip"),
                 _extract_fn("evaluateTranscriptSanityJS"),
-                _extract_fn("canonicalizeDialogueSpokenTextJS"),
-                _extract_fn("resolveDialogueTimelineSpecJS"),
-                _extract_fn("recommendFittingFrameTierJS"),
                 """
 const sanityCases = [
   ["Hello world", 12.0],
@@ -919,27 +892,7 @@ const sanityCases = [
   ["Short clip.", 4.5],
 ];
 const sanityOut = sanityCases.map(([t, d]) => evaluateTranscriptSanityJS(t, d));
-
-const canonCases = [
-  "Hold the line",
-  "Hold the line!",
-  "Hold ~~the~~ line",
-  "\\"Move now\\"",
-];
-const canonOut = canonCases.map((t) => canonicalizeDialogueSpokenTextJS(t));
-
-const standaloneSpecs = [124, 243, 362].map((nf) => resolveDialogueTimelineSpecJS({ num_frames: nf, chain_from_previous: false }));
-const chainedSpecs = [102, 153, 204, 255, 306].map((ext) =>
-  resolveDialogueTimelineSpecJS({
-    num_frames: KC_DIALOGUE_CHAINED_CANONICAL_NUM_FRAMES[ext],
-    chain_from_previous: true,
-    continuation: { overlap_frames: 39, extension_frames: ext, window_frames: 39 + ext },
-  })
-);
-const recStandalone = [3.5, 5.2, 11.0, 16.0].map((s) => recommendFittingFrameTierJS(s, false));
-const recChained = [3.8, 5.5, 7.8, 9.9, 12.0, 13.5].map((s) => recommendFittingFrameTierJS(s, true));
-
-console.log(JSON.stringify({ sanityOut, canonOut, standaloneSpecs, chainedSpecs, recStandalone, recChained }));
+console.log(JSON.stringify({ sanityOut }));
 """,
             ]
         )
@@ -948,7 +901,6 @@ console.log(JSON.stringify({ sanityOut, canonOut, standaloneSpecs, chainedSpecs,
         self.assertEqual(proc.returncode, 0, f"Node parity harness failed:\n{proc.stderr}")
         js_res = json.loads(proc.stdout)
 
-        # 1. Transcript sanity parity (EC-01 Latin, EC-02 CJK)
         sanity_cases = [
             ("Hello world", 12.0),
             ("Hold the gate until dawn when the signal flares over the ridge and nobody moves before my word is given.", 10.0),
@@ -965,44 +917,6 @@ console.log(JSON.stringify({ sanityOut, canonOut, standaloneSpecs, chainedSpecs,
             self.assertEqual(js_ev["unit"], py_ev["unit"])
             self.assertEqual(js_ev["count"], py_ev["count"])
 
-        # 2. Canonicalize spoken text parity
-        for raw_t, js_ct in zip(["Hold the line", "Hold the line!", "Hold ~~the~~ line", '"Move now"'], js_res["canonOut"]):
-            self.assertEqual(js_ct, canonicalize_dialogue_spoken_text(raw_t))
-
-        # 3. All 8 standalone + FS-042 51m chained timeline specs parity
-        for nf, js_sp in zip([124, 243, 362], js_res["standaloneSpecs"]):
-            py_sp = resolve_dialogue_timeline_spec(nf, chain_from_previous=False)
-            self.assertEqual(js_sp["target_audio_tokens"], py_sp["target_audio_tokens"])
-            self.assertAlmostEqual(js_sp["clip_duration_sec"], py_sp["clip_duration_sec"], places=4)
-            self.assertAlmostEqual(js_sp["max_spoken_end_sec"], py_sp["max_spoken_end_sec"], places=4)
-
-        for ext, js_sp in zip([102, 153, 204, 255, 306], js_res["chainedSpecs"]):
-            py_sp = resolve_dialogue_timeline_spec(ext, chain_from_previous=True)
-            self.assertEqual(js_sp["target_audio_tokens"], py_sp["target_audio_tokens"])
-            self.assertAlmostEqual(js_sp["clip_duration_sec"], py_sp["clip_duration_sec"], places=4)
-            self.assertAlmostEqual(js_sp["max_spoken_end_sec"], py_sp["max_spoken_end_sec"], places=4)
-
-        # 4. Resize recommendation parity (including canonical num_frames mapping on 153f & 255f!)
-        for req_s, js_rec in zip([3.5, 5.2, 11.0, 16.0], js_res["recStandalone"]):
-            py_rec = recommend_fitting_frame_tier(req_s, chain_from_previous=False)
-            if py_rec is None:
-                self.assertIsNone(js_rec)
-            else:
-                self.assertEqual(js_rec["recommended_frame_count"], py_rec["recommended_frame_count"])
-                self.assertEqual(js_rec["canonical_num_frames"], py_rec["recommended_frame_count"])
-
-        expected_canonical_chained = {102: 124, 153: 243, 204: 243, 255: 362, 306: 362}
-        for req_s, js_rec in zip([3.8, 5.5, 7.8, 9.9, 12.0, 13.5], js_res["recChained"]):
-            py_rec = recommend_fitting_frame_tier(req_s, chain_from_previous=True)
-            if py_rec is None:
-                self.assertIsNone(js_rec)
-            else:
-                self.assertEqual(js_rec["recommended_frame_count"], py_rec["recommended_frame_count"])
-                self.assertEqual(
-                    js_rec["canonical_num_frames"],
-                    expected_canonical_chained[py_rec["recommended_frame_count"]],
-                )
-
 
 class TestFS043Part3HttpApiAndRealFfmpeg(unittest.TestCase):
     """Live loopback `FilmsLocalServer` HTTP API + real FFmpeg/FFprobe roundtrip verification."""
@@ -1015,6 +929,8 @@ class TestFS043Part3HttpApiAndRealFfmpeg(unittest.TestCase):
         self.gcs_httpd, self.gcs_base, self.gcs_store = _start_gcs_server(self.gcs_state)
         self.env = {
             **os.environ,
+            "HOME": self._tmp_dir.name,
+            "PLATODOOM_HOME": self._tmp_dir.name,
             "PLATODOOM_CONFIG_PATH": str(self.cfg_path),
             "PLATODOOM_FILMS_GCS_BUCKET": self.gcs_state.bucket,
         }
@@ -1198,188 +1114,19 @@ class TestFS043Part3HttpApiAndRealFfmpeg(unittest.TestCase):
         self.assertTrue(voices_by_id["narrator_long"]["valid_for_voice_studio_dialogue"])
         self.assertFalse(voices_by_id["knight_voice"]["exceeds_legacy_h3_voice_ref_cap"])
 
-    def test_02_dialogue_assemble_real_ffmpeg_mix_overlap_and_fail_fast_errors(self) -> None:
-        vis_refs = [
-            {"picture_slot": 1, "kind": "person", "object_path": "refs/people/sir_todd.png", "drive_name": "sir_todd.png"},
-            {"picture_slot": 2, "kind": "person", "object_path": "refs/people/lady_vera.png", "drive_name": "lady_vera.png"},
-        ]
-        # 1. Heterogeneous 24 kHz + 48 kHz 2-character mix on 10s (243f -> T_aud=405)
-        lines = [
-            {
-                "line_id": "line_01",
-                "speaker_type": "character",
-                "character_ref": "refs/people/sir_todd.png",
-                "voice_id": "knight_voice",
-                "audio_gcs_path": self.seeded["take1_path"],
-                "spoken_text": "Hold the line right here!",
-                "language": "English",
-                "start_offset_sec": 0.25,
-                "duration_sec": 2.8,
-                "gain_db": 0.0,
-            },
-            {
-                "line_id": "line_02",
-                "speaker_type": "character",
-                "character_ref": "refs/people/lady_vera.png",
-                "voice_id": "vera_voice",
-                "audio_gcs_path": self.seeded["take2_path"],
-                "spoken_text": "Right behind you, Sir Todd!",
-                "language": "English",
-                "start_offset_sec": 3.35,
-                "duration_sec": 2.6,
-                "gain_db": 0.0,
-            },
-        ]
+    def test_02_dialogue_assemble_retired_fails_fast_400(self) -> None:
         st, _, raw = _http_req(
             self.port,
             "POST",
             "/api/channels/knightcore/dialogue/assemble",
             cookie=self.cookie,
             csrf=self.csrf,
-            json_body={
-                "episode_id": "ep_fs043_mix",
-                "clip_index": 1,
-                "visual_references": vis_refs,
-                "lines": lines,
-                "num_frames": 243,
-                "target_frame_count": 243,
-            },
+            json_body={"episode_id": "ep_fs043_retired", "clip_index": 1, "lines": []},
         )
-        self.assertEqual(st, 200, raw.decode("utf-8", "replace"))
-        asm = json.loads(raw)
-        self.assertTrue(asm["ok"])
-        self.assertFalse(asm["cache_hit"])
-        self.assertTrue(asm["preview_url"].startswith("/api/channels/knightcore/assets/"))
+        self.assertEqual(st, 400, raw.decode("utf-8", "replace"))
+        self.assertEqual(json.loads(raw)["code"], "RETIRED_VOICE_MODE")
 
-        dt = asm["dialogue_track"]
-        master_bytes = self.gcs_state.get_bytes(dt["assembled_master_48k_gcs_path"])
-        guide_bytes = self.gcs_state.get_bytes(dt["assembled_guide_32k_gcs_path"])
-        self.assertIsNotNone(master_bytes)
-        self.assertIsNotNone(guide_bytes)
-        m_probe = _ffprobe_wav_bytes(master_bytes)
-        g_probe = _ffprobe_wav_bytes(guide_bytes)
-        self.assertEqual(m_probe["sample_rate"], 48000)
-        self.assertEqual(m_probe["channels"], 2)
-        self.assertEqual(m_probe["nframes"], 405 * 1200)
-        self.assertEqual(g_probe["sample_rate"], 32000)
-        self.assertEqual(g_probe["channels"], 2)
-        self.assertEqual(g_probe["nframes"], 405 * 800)
-        self.assertEqual(g_probe["nframes"] % 800, 0)
-
-        # Range 206 streaming on preview_url
-        st_r, hdrs_r, chunk_r = _http_req(
-            self.port,
-            "GET",
-            asm["preview_url"],
-            cookie=self.cookie,
-            extra_headers={"Range": "bytes=0-1023"},
-        )
-        self.assertEqual(st_r, 206)
-        self.assertEqual(len(chunk_r), 1024)
-        self.assertTrue(chunk_r.startswith(b"RIFF"))
-        self.assertIn("content-range", hdrs_r)
-
-        # Second identical call hits GCS hash cache
-        st2, _, raw2 = _http_req(
-            self.port,
-            "POST",
-            "/api/channels/knightcore/dialogue/assemble",
-            cookie=self.cookie,
-            csrf=self.csrf,
-            json_body={
-                "episode_id": "ep_fs043_mix",
-                "clip_index": 1,
-                "visual_references": vis_refs,
-                "lines": lines,
-                "num_frames": 243,
-                "target_frame_count": 243,
-            },
-        )
-        self.assertEqual(st2, 200)
-        self.assertTrue(json.loads(raw2)["cache_hit"])
-
-        # 2. EC-07 deliberate overlap assembles cleanly on 5s (124f)
-        overlap_lines = [
-            {**lines[0], "start_offset_sec": 0.25},
-            {**lines[1], "start_offset_sec": 1.20},
-        ]
-        st_ovl, _, raw_ovl = _http_req(
-            self.port,
-            "POST",
-            "/api/channels/knightcore/dialogue/assemble",
-            cookie=self.cookie,
-            csrf=self.csrf,
-            json_body={
-                "episode_id": "ep_fs043_ovl",
-                "clip_index": 1,
-                "visual_references": vis_refs,
-                "lines": overlap_lines,
-                "num_frames": 124,
-                "target_frame_count": 124,
-            },
-        )
-        self.assertEqual(st_ovl, 200, raw_ovl.decode("utf-8", "replace"))
-
-        # 3. EC-05 overflow -> HTTP 400 DIALOGUE_EXCEEDS_CLIP_WINDOW with recommended tier 243f
-        st_ec05, _, raw_ec05 = _http_req(
-            self.port,
-            "POST",
-            "/api/channels/knightcore/dialogue/assemble",
-            cookie=self.cookie,
-            csrf=self.csrf,
-            json_body={
-                "episode_id": "ep_fs043_ec05",
-                "clip_index": 1,
-                "visual_references": vis_refs,
-                "lines": lines,
-                "num_frames": 124,
-                "target_frame_count": 124,
-            },
-        )
-        self.assertEqual(st_ec05, 400)
-        ec05_doc = json.loads(raw_ec05)
-        self.assertEqual(ec05_doc["code"], "DIALOGUE_EXCEEDS_CLIP_WINDOW")
-        self.assertEqual(ec05_doc["details"]["recommended_frame_count"], 243)
-
-        # 4. EC-08 detached character -> HTTP 400 DIALOGUE_SPEAKER_NOT_IN_CLIP
-        st_ec08, _, raw_ec08 = _http_req(
-            self.port,
-            "POST",
-            "/api/channels/knightcore/dialogue/assemble",
-            cookie=self.cookie,
-            csrf=self.csrf,
-            json_body={
-                "episode_id": "ep_fs043_ec08",
-                "clip_index": 1,
-                "visual_references": [vis_refs[0]],
-                "lines": lines,
-                "num_frames": 243,
-                "target_frame_count": 243,
-            },
-        )
-        self.assertEqual(st_ec08, 400)
-        self.assertEqual(json.loads(raw_ec08)["code"], "DIALOGUE_SPEAKER_NOT_IN_CLIP")
-
-        # 5. Missing source take -> HTTP 400 DIALOGUE_AUDIO_MISSING
-        st_miss, _, raw_miss = _http_req(
-            self.port,
-            "POST",
-            "/api/channels/knightcore/dialogue/assemble",
-            cookie=self.cookie,
-            csrf=self.csrf,
-            json_body={
-                "episode_id": "ep_fs043_miss",
-                "clip_index": 1,
-                "visual_references": vis_refs,
-                "lines": [{**lines[0], "audio_gcs_path": "voice_studio/jobs/missing/outputs/take_00.wav"}],
-                "num_frames": 124,
-                "target_frame_count": 124,
-            },
-        )
-        self.assertEqual(st_miss, 400)
-        self.assertEqual(json.loads(raw_miss)["code"], "DIALOGUE_AUDIO_MISSING")
-
-    def test_03_compile_reroll_publish_colab_launch_and_batch_enqueue_under_realism_30step(self) -> None:
+    def test_03_retired_dialogue_track_rejected_and_pure_native_realism_30step_per_clip_lora(self) -> None:
         vis_refs = [
             {
                 "picture_slot": 1,
@@ -1394,28 +1141,26 @@ class TestFS043Part3HttpApiAndRealFfmpeg(unittest.TestCase):
                 "gcs_uri": f"gs://{self.gcs_state.bucket}/refs/people/sir_todd.png",
             }
         ]
-        dt_payload = {
-            "schema_version": "1.0",
-            "mode": "voice_studio_locked",
-            "audio_policy": "studio_dialogue_only",
-            "target_frame_count": 124,
-            "lines": [
-                {
-                    "line_id": "line_01",
-                    "speaker_type": "character",
-                    "character_ref": "refs/people/sir_todd.png",
-                    "voice_id": "knight_voice",
-                    "audio_gcs_path": self.seeded["take1_path"],
-                    "spoken_text": "Hold the line right here!",
-                    "language": "English",
-                    "start_offset_sec": 0.25,
-                    "duration_sec": 2.8,
-                    "gain_db": 0.0,
-                }
-            ],
-        }
+        # 1. Legacy voice_studio_locked dialogue_track rejected with 400 RETIRED_VOICE_MODE
+        st_ret, _, raw_ret = _http_req(
+            self.port,
+            "POST",
+            "/api/channels/knightcore/clips/compile",
+            cookie=self.cookie,
+            csrf=self.csrf,
+            json_body={
+                "visual_references": vis_refs,
+                "situation": "<Subject 1> braces his shield beneath the neon overpass.",
+                "verbatim": True,
+                "num_frames": 124,
+                "render_profile": "realism_30step",
+                "dialogue_track": {"mode": "voice_studio_locked", "lines": []},
+            },
+        )
+        self.assertEqual(st_ret, 400, raw_ret.decode("utf-8", "replace"))
+        self.assertEqual(json.loads(raw_ret)["code"], "RETIRED_VOICE_MODE")
 
-        # 1. /clips/compile with dialogue_track enforces EC-09 (0 <Audio>, 0 r34l1sm, exact <d>)
+        # 2. Pure native talking clip compiles cleanly with realism_lora_active=False and zero r34l1sm!
         st_c, _, raw_c = _http_req(
             self.port,
             "POST",
@@ -1424,38 +1169,28 @@ class TestFS043Part3HttpApiAndRealFfmpeg(unittest.TestCase):
             csrf=self.csrf,
             json_body={
                 "visual_references": vis_refs,
-                "voice_references": [{"id": "legacy_should_be_cleared"}],
-                "situation": "<Subject 1> braces his shield beneath the neon overpass.",
+                "situation": '<Subject 1> braces his shield and says, "Hold the line right here!"',
                 "verbatim": True,
                 "num_frames": 124,
+                "dialogue_mode": "dialogue_allowed",
                 "render_profile": "realism_30step",
-                "dialogue_track": dt_payload,
             },
         )
         self.assertEqual(st_c, 200, raw_c.decode("utf-8", "replace"))
         compiled_clip = json.loads(raw_c)["clip"]
-        self.assertEqual(compiled_clip["voice_references"], [])
-        self.assertEqual(compiled_clip["dialogue_mode"], "dialogue_allowed")
+        self.assertEqual(compiled_clip["voice_mode"], "native")
+        self.assertFalse(compiled_clip["realism_lora_active"])
         self.assertNotIn("r34l1sm", compiled_clip["prompt"].lower())
         self.assertNotIn("<Audio", compiled_clip["prompt"])
-        self.assertIn("<d>[English] Hold the line right here!</d>", compiled_clip["prompt"])
 
-        # 2. Build draft episode with dirty (unassembled) dialogue_track under default realism_30step
         draft = {
-            "episode_id": "ep_fs043_realism_bridge",
+            "episode_id": "ep_fs043_pure_native_realism",
             "channel_id": "knightcore",
             "episode_mode": "custom_clip_builder",
             "dialogue_mode": "dialogue_allowed",
             "music_mode": "external_bed_only",
             "watermark_enabled": False,
-            "render_profile": {
-                "profile_id": "realism_30step",
-                "workflow_mode": "final_30step_realism",
-                "use_realism_lora": True,
-                "realism_lora_strength": 0.75,
-                "realism_trigger_token": "r34l1sm",
-                "steps": 30,
-            },
+            "render_profile": {"profile_id": "realism_30step"},
             "video_spec": {
                 "aspect_ratio": "9:16",
                 "width": 768,
@@ -1464,32 +1199,12 @@ class TestFS043Part3HttpApiAndRealFfmpeg(unittest.TestCase):
                 "draft_height": 960,
                 "fps": 24,
             },
-            "assets": {"subjects": vis_refs, "items": [], "sets": [], "styles": [], "voices": [], "music": None},
+            "assets": {"subjects": vis_refs, "items": [], "sets": [], "styles": [], "music": None},
             "clips": [compiled_clip],
             "clip_count": 1,
         }
 
-        # 3. /reroll-clip preserves dialogue_track and skips fallback voices
-        st_rr, _, raw_rr = _http_req(
-            self.port,
-            "POST",
-            "/api/channels/knightcore/reroll-clip",
-            cookie=self.cookie,
-            csrf=self.csrf,
-            json_body={
-                "draft": draft,
-                "clip_index": 1,
-                "render_profile": "realism_30step",
-                "level2_enabled": False,
-            },
-        )
-        self.assertEqual(st_rr, 200, raw_rr.decode("utf-8", "replace"))
-        rr_clip = json.loads(raw_rr)["draft"]["clips"][0]
-        self.assertEqual(rr_clip["dialogue_track"]["mode"], "voice_studio_locked")
-        self.assertEqual(rr_clip["voice_references"], [])
-        self.assertNotIn("r34l1sm", rr_clip["prompt"].lower())
-
-        # 4. /episodes/publish auto-assembles dirty dialogue_track & writes episode.json
+        # 3. Publish, Colab launch & Batch enqueue succeed under realism_30step without injecting r34l1sm onto talking clips!
         st_pub, _, raw_pub = _http_req(
             self.port,
             "POST",
@@ -1499,11 +1214,6 @@ class TestFS043Part3HttpApiAndRealFfmpeg(unittest.TestCase):
             json_body={"episode": draft},
         )
         self.assertEqual(st_pub, 200, raw_pub.decode("utf-8", "replace"))
-        pub_ep = json.loads(raw_pub)["episode"]
-        self.assertTrue(pub_ep["clips"][0]["dialogue_track"]["assembled_master_48k_gcs_path"].endswith("_master_48k.wav"))
-        self.assertEqual(pub_ep["clips"][0]["dialogue_track"]["assembled_guide_sample_count"], 207 * 800)
-
-        # 5. /colab/launch under realism_30step (publish_first=True) must NOT inject r34l1sm!
         self.server._drive_sync_fn = lambda *_a, **_kw: {
             "file_id": "fake_drive_nb_id",
             "colab_url": "https://colab.research.google.com/drive/fake_drive_nb_id",
@@ -1522,33 +1232,11 @@ class TestFS043Part3HttpApiAndRealFfmpeg(unittest.TestCase):
             },
         )
         self.assertEqual(st_col, 200, raw_col.decode("utf-8", "replace"))
-        stored_ep = self.gcs_state.get_json("channels/knightcore/episodes/ep_fs043_realism_bridge/episode.json")
+        stored_ep = self.gcs_state.get_json("channels/knightcore/episodes/ep_fs043_pure_native_realism/episode.json")
+        self.assertEqual(stored_ep["render_profile"]["profile_id"], "realism_30step")
+        self.assertFalse(stored_ep["clips"][0]["realism_lora_active"])
         self.assertNotIn("r34l1sm", stored_ep["clips"][0]["prompt"].lower())
 
-        # 6. /colab/launch with publish_first=False verifies/assembles dirty episode.json before staging
-        dirty_ep = json.loads(json.dumps(stored_ep))
-        dirty_ep["clips"][0]["dialogue_track"]["dialogue_track_hash"] = None
-        dirty_ep["clips"][0]["dialogue_track"]["assembled_master_48k_gcs_path"] = None
-        dirty_ep["clips"][0]["dialogue_track"]["assembled_guide_32k_gcs_path"] = None
-        self.gcs_state.seed_json("channels/knightcore/episodes/ep_fs043_realism_bridge/episode.json", dirty_ep)
-        st_col2, _, raw_col2 = _http_req(
-            self.port,
-            "POST",
-            "/api/channels/knightcore/colab/launch",
-            cookie=self.cookie,
-            csrf=self.csrf,
-            json_body={
-                "mode": "open_tab",
-                "render_profile": "realism_30step",
-                "publish_first": False,
-                "episode_id": "ep_fs043_realism_bridge",
-            },
-        )
-        self.assertEqual(st_col2, 200, raw_col2.decode("utf-8", "replace"))
-        repaired_ep = self.gcs_state.get_json("channels/knightcore/episodes/ep_fs043_realism_bridge/episode.json")
-        self.assertTrue(repaired_ep["clips"][0]["dialogue_track"]["assembled_master_48k_gcs_path"])
-
-        # 7. /channels/<cid>/batch/enqueue & /api/batch/enqueue under realism_30step succeed without r34l1sm crash
         for b_ep, ep_name in (
             ("/api/channels/knightcore/batch/enqueue", "ep_fs043_batch_1"),
             ("/api/batch/enqueue", "ep_fs043_batch_2"),
@@ -1561,32 +1249,9 @@ class TestFS043Part3HttpApiAndRealFfmpeg(unittest.TestCase):
                 b_ep,
                 cookie=self.cookie,
                 csrf=self.csrf,
-                json_body={
-                    "channel_id": "knightcore",
-                    "render_profile": "realism_30step",
-                    "episode": b_draft,
-                },
+                json_body={"channel_id": "knightcore", "render_profile": "realism_30step", "episode": b_draft},
             )
             self.assertEqual(st_b, 200, f"{b_ep} failed: {raw_b.decode('utf-8', 'replace')}")
-
-        # 8. Overflowing clip in /episodes/publish fails fast HTTP 400 before writing episode.json
-        bad_draft = json.loads(json.dumps(draft))
-        bad_draft["episode_id"] = "ep_fs043_overflow_failfast"
-        bad_draft["clips"][0]["dialogue_track"]["lines"][0]["start_offset_sec"] = 3.0
-        bad_draft["clips"][0]["dialogue_track"]["lines"][0]["duration_sec"] = 2.8
-        st_fail, _, raw_fail = _http_req(
-            self.port,
-            "POST",
-            "/api/channels/knightcore/episodes/publish",
-            cookie=self.cookie,
-            csrf=self.csrf,
-            json_body={"episode": bad_draft},
-        )
-        self.assertEqual(st_fail, 400)
-        self.assertEqual(json.loads(raw_fail)["code"], "DIALOGUE_EXCEEDS_CLIP_WINDOW")
-        self.assertIsNone(
-            self.gcs_state.get_json("channels/knightcore/episodes/ep_fs043_overflow_failfast/episode.json")
-        )
 
 
 class TestFS043Part3PlaywrightChromiumE2E(unittest.TestCase):
@@ -1604,6 +1269,8 @@ class TestFS043Part3PlaywrightChromiumE2E(unittest.TestCase):
         self.gcs_httpd, self.gcs_base, self.gcs_store = _start_gcs_server(self.gcs_state)
         self.env = {
             **os.environ,
+            "HOME": self._tmp_dir.name,
+            "PLATODOOM_HOME": self._tmp_dir.name,
             "PLATODOOM_CONFIG_PATH": str(self.cfg_path),
             "PLATODOOM_FILMS_GCS_BUCKET": self.gcs_state.bucket,
         }
@@ -1706,9 +1373,9 @@ class TestFS043Part3PlaywrightChromiumE2E(unittest.TestCase):
                 self.assertGreaterEqual(page.locator("#vocVoicesList .voc-ec16-badge").count(), 1)
                 self.assertIn("exceeds legacy 15s", page.locator("#vocVoicesList .voc-ec16-badge").first.inner_text())
 
-                # 6. Audition Deck: voice_synthesize takes have primary Send to Episode Clip + secondary Save Take as New Voice Ref
+                # 6. Audition Deck: retired Send-to-Episode-Clip button removed; standalone Save Take as New Voice Ref intact
                 synth_card = page.locator('#vocJobsList article[data-voc-job-id="job_synth_todd"]')
-                self.assertEqual(synth_card.locator('button[data-action="send-to-episode-clip"]').count(), 1)
+                self.assertEqual(synth_card.locator('button[data-action="send-to-episode-clip"]').count(), 0)
                 self.assertEqual(
                     synth_card.locator('button[data-action="lock-voice"]').inner_text().strip(),
                     "Save Take as New Voice Ref",
@@ -1725,7 +1392,7 @@ class TestFS043Part3PlaywrightChromiumE2E(unittest.TestCase):
         self.assertEqual(self.console_errors, [], f"Browser console errors: {self.console_errors}")
         self.assertEqual(self.page_errors, [], f"Uncaught page errors: {self.page_errors}")
 
-    def test_02_episode_studio_char_voice_dialogue_resize_assemble_and_publish(self) -> None:
+    def test_02_episode_studio_pure_native_decoupled_builder_and_publish(self) -> None:
         assert sync_playwright is not None
         with sync_playwright() as pw:
             browser, context, page = self._open_studio_page(pw, workspace="channels")
@@ -1735,124 +1402,21 @@ class TestFS043Part3PlaywrightChromiumE2E(unittest.TestCase):
                 page.wait_for_selector("#kcCustomClipComposer", state="visible", timeout=10000)
                 page.wait_for_selector("#ccRefPickerGrid .cc-ref-chip", timeout=10000)
 
-                # 1. Attach sir_todd.png & lady_vera.png in Custom Clip Composer
+                # 1. Attach sir_todd.png & lady_vera.png (lady_vera has default_character_ref in Voice Studio) -> pure visual refs!
                 page.locator("#ccRefPickerGrid .cc-ref-chip", has_text="sir_todd.png").click()
                 page.locator("#ccRefPickerGrid .cc-ref-chip", has_text="lady_vera.png").click()
+                self.assertEqual(page.locator("#ccSelectedSlotsStrip select.kc-char-voice-select").count(), 0)
 
-                # 2. Inline Character <-> Voice quick-assign on sir_todd.png -> persists to GCS voice_meta.json!
-                todd_sel = page.locator('#ccSelectedSlotsStrip select.kc-char-voice-select[data-char-ref="refs/people/sir_todd.png"]')
-                todd_sel.wait_for(state="visible", timeout=5000)
-                todd_sel.select_option("narrator_long")
-                page.wait_for_function(
-                    "() => true",
-                    timeout=3000,
-                )
-                # Give PATCH a brief settle and verify GCS persistence directly
-                page.wait_for_timeout(400)
-                self.assertEqual(
-                    self.gcs_state.get_json("refs/voices/narrator_long/voice_meta.json")["default_character_ref"],
-                    "refs/people/sir_todd.png",
-                )
-
-                # Re-select sir_todd.png in composer: FS-046 Voice Swap binds >15s voices directly on chip (0 legacy <Audio> cap block)
-                page.locator("#ccRefPickerGrid .cc-ref-chip", has_text="sir_todd.png").click()
-                page.locator("#ccRefPickerGrid .cc-ref-chip", has_text="sir_todd.png").click()
-                self.assertEqual(
-                    page.locator('#ccSelectedSlotsStrip select.kc-char-voice-select[data-char-ref="refs/people/sir_todd.png"]').input_value(),
-                    "narrator_long",
-                )
-
-                # Now assign knight_voice to sir_todd.png via inline badge
-                page.locator('#ccSelectedSlotsStrip select.kc-char-voice-select[data-char-ref="refs/people/sir_todd.png"]').select_option("knight_voice")
-                page.wait_for_timeout(400)
-                self.assertEqual(
-                    self.gcs_state.get_json("refs/voices/knight_voice/voice_meta.json")["default_character_ref"],
-                    "refs/people/sir_todd.png",
-                )
-                self.assertIsNone(
-                    self.gcs_state.get_json("refs/voices/narrator_long/voice_meta.json")["default_character_ref"]
-                )
-
-                # 3. Compile Clip #1 (5s / 124f, Verbatim) in single-speaker Voice Swap mode
-                # (lady_vera carries default vera_voice, so set her clip Voice: to None / Native to resolve EC-05 cleanly)
-                page.locator('[data-multi-speaker-voice-swap-warn="composer"]').wait_for(state="visible", timeout=5000)
-                page.locator('#ccSelectedSlotsStrip select.kc-char-voice-select[data-char-ref="refs/people/lady_vera.png"]').select_option("")
+                # 2. Compile Clip #1 (10s / 243f, Verbatim, Pure Native Dialogue ON)
+                page.select_option("#ccFramesSelect", "243")
+                page.check("#ccDialogueCheck")
                 page.check("#ccVerbatimCheck")
                 page.fill("#ccSituationInput", '<Subject 1> and <Subject 2> brace behind the neon barricade as <Subject 1> yells, "Hold the line!"')
                 page.click("#ccCompileAddBtn")
                 page.wait_for_selector("#kcClipList .clip-card", timeout=10000)
-
-                # 4. FS-046 §5.1: Dialogue Track is hidden by default on Voice Swap clips; opt into Precision Override to reveal it
                 self.assertEqual(page.locator('details[data-clip-dialogue-editor="1"]').count(), 0)
-                page.locator('#kcClipList .clip-card input[data-action="toggle-precision-override"]').check()
-                dt_box = page.locator('details[data-clip-dialogue-editor="1"]')
-                dt_box.wait_for(state="visible", timeout=5000)
 
-                # 5. EC-13: Click Generate Line Inline while Colab worker is offline -> non-crashing offline prompt
-                dt_box.locator('button[data-action="toggle-inline-gen"]').click()
-                off_banner = page.locator('[data-inline-offline-banner="1"]')
-                off_banner.wait_for(state="visible", timeout=8000)
-                self.assertIn("offline", off_banner.inner_text().lower())
-
-                # 6. Select Sir Todd (auto-selects knight_voice!) & Pick Existing Take (100% offline!) -> attach Line 1 (2.8s)
-                dt_box = page.locator('details[data-clip-dialogue-editor="1"]')
-                dt_box.locator(".kc-dt-add-bar select").first.select_option("character:refs/people/sir_todd.png")
-                self.assertEqual(dt_box.locator(".kc-dt-add-bar select").nth(1).input_value(), "knight_voice")
-                dt_box.locator('button[data-action="pick-existing-take"]').click()
-                page.wait_for_selector('#kcPickTakeList .kc-pick-take-card[data-take-id="job_synth_todd:take_00"]', timeout=8000)
-                page.locator('#kcPickTakeList .kc-pick-take-card[data-take-id="job_synth_todd:take_00"] button[data-action="attach-existing-take"]').click()
-
-                # Verify Audio-Guided Dialogue Lock Active badge & complete hiding of legacy voice controls (FS-044 §7.4 / EC-15)
-                page.wait_for_selector('[data-audio-guided-lock-badge="1"]', state="visible", timeout=5000)
-                self.assertEqual(page.locator('#kcClipList .clip-card button[data-action="attach-legacy-voice"]').count(), 0)
-                self.assertEqual(page.locator('#kcClipList .clip-card [data-legacy-timbre-disclosure="1"]').count(), 0)
-                self.assertEqual(page.locator('#kcClipList .clip-card button[data-action="attach-legacy-voice-submit"]').count(), 0)
-
-                # 7. Select Lady Vera as speaker & Pick Existing Take -> attach Line 2 (2.6s -> ends at 5.95s > 4.85s -> OVERFLOW!)
-                dt_box = page.locator('details[data-clip-dialogue-editor="1"]')
-                dt_box.locator(".kc-dt-add-bar select").first.select_option("character:refs/people/lady_vera.png")
-                dt_box.locator('button[data-action="pick-existing-take"]').click()
-                page.wait_for_selector('#kcPickTakeList .kc-pick-take-card[data-take-id="job_synth_vera:take_00"]', timeout=8000)
-                page.locator('#kcPickTakeList .kc-pick-take-card[data-take-id="job_synth_vera:take_00"] button[data-action="attach-existing-take"]').click()
-
-                # 8. EC-05: Visual Timeline Fit Bar shows OVERFLOW + 1-click Resize Clip to Fit (10s (243f))
-                tl_el = page.locator('[data-dialogue-timeline="1"]')
-                self.assertIn("OVERFLOW", tl_el.inner_text())
-                rsz_btn = tl_el.locator('button[data-action="resize-clip-to-fit"]')
-                rsz_btn.wait_for(state="visible", timeout=5000)
-                self.assertIn("10s (243f)", rsz_btn.inner_text())
-                rsz_btn.click()
-
-                page.wait_for_function(
-                    "() => document.querySelector('[data-dialogue-timeline=\"1\"]').textContent.includes('Fits 243f')",
-                    timeout=5000,
-                )
-
-                # 9. Click Assemble & Preview Clip Dialogue -> real FFmpeg assembly & playable <audio>
-                page.locator('details[data-clip-dialogue-editor="1"] button[data-action="assemble-dialogue"]').click()
-                mix_audio = page.locator('audio[data-assembled-dialogue-audio="1"]')
-                mix_audio.wait_for(state="visible", timeout=15000)
-                audio_src = mix_audio.get_attribute("src") or ""
-                self.assertTrue(audio_src.startswith("/api/channels/knightcore/assets/"), f"Unexpected audio src: {audio_src}")
-
-                # FS-046 §5.2 (EC-11): Zero regex prompt surgery — sync-dialogue-prompt is permanently removed;
-                # clip must be cleanly re-compiled via Re-Compile Clip before publishing!
-                self.assertEqual(page.locator('button[data-action="sync-dialogue-prompt"]').count(), 0)
-                page.locator('[data-needs-recompile-badge="1"]').wait_for(state="visible", timeout=5000)
-                self.assertTrue(page.locator("#kcPublishBtn").is_disabled())
-                page.locator('button[data-action="recompile-clip"]').click()
-                page.wait_for_function(
-                    "() => { const b = document.querySelector('[data-needs-recompile-badge=\"1\"]'); return !b || b.style.display === 'none'; }",
-                    timeout=10000,
-                )
-
-                # Verify cleanly re-compiled prompt has zero r34l1sm and both exact <d> blocks
-                prompt_val = page.locator("#kcClipList .clip-card textarea.clip-prompt").input_value()
-                self.assertNotIn("r34l1sm", prompt_val.lower())
-                self.assertIn("<d>[English] Hold the line right here!</d>", prompt_val)
-                self.assertIn("<d>[English] Right behind you, Sir Todd!</d>", prompt_val)
-
-                # 10. Publish to GCS -> verify episode.json written cleanly with assembled dialogue_track
+                # 3. Publish cleanly to GCS -> verify episode.json written cleanly with pure native voice_mode
                 page.click("#kcPublishBtn")
                 page.wait_for_function(
                     "() => document.getElementById('alertBanner') && document.getElementById('alertBanner').textContent.includes('Published')",
@@ -1865,8 +1429,7 @@ class TestFS043Part3PlaywrightChromiumE2E(unittest.TestCase):
                 self.assertGreaterEqual(len(ep_keys), 1, "Expected published episode.json in GCS")
                 pub_ep = self.gcs_state.get_json(ep_keys[-1])
                 self.assertEqual(pub_ep["clips"][0]["num_frames"], 243)
-                self.assertEqual(pub_ep["clips"][0]["dialogue_track"]["mode"], "voice_studio_locked")
-                self.assertEqual(pub_ep["clips"][0]["dialogue_track"]["assembled_guide_sample_count"], 405 * 800)
+                self.assertEqual(pub_ep["clips"][0]["voice_mode"], "native")
             finally:
                 context.close()
                 browser.close()
