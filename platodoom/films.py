@@ -135,7 +135,7 @@ FILMS_MODES_REGISTRY: Dict[str, Dict[str, Any]] = {
         ],
         "required_inputs": [
             "<Picture 1..K> (GCS refs/people, scenes, assets)",
-            "<Audio 1..3> (optional GCS refs/voices/)",
+            "Pure native MiniMax-H3 audio (0 video voice refs)",
         ],
         "sam_verification_required": False,
         "primary_use_case": "Production Ref2VA episode channels (e.g. knightcore) + Reference Library Studio",
@@ -6652,6 +6652,103 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   }}
   .bb-pagination-bar[hidden] {{ display: none; }}
   .bb-page-indicator {{ font-family: var(--mono); font-size: 12px; color: var(--text-dim); }}
+
+  /* FS-050 Part 6: Universal LLM Providers Drawer, 3-Tier Thinking Control, Async Cancel & Director Production Room */
+  .llm-thinking-wrap {{
+    display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap;
+    padding: 3px 8px; border-radius: 6px; border: 1px solid var(--border-strong);
+    background: var(--bg-inset); font-size: 11px; color: var(--text-dim);
+  }}
+  .llm-thinking-wrap select, .llm-manual-wire-wrap select {{
+    padding: 3px 7px; border-radius: 5px; border: 1px solid var(--border-strong);
+    background: var(--bg-card); color: var(--text); font-family: var(--mono); font-size: 11px;
+  }}
+  .llm-manual-wire-wrap {{
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 2px 6px; border-radius: 5px; border: 1px dashed var(--border-strong);
+    font-size: 10.5px; color: var(--text-muted);
+  }}
+  .llm-thinking-mandatory-note {{
+    font-family: var(--mono); font-size: 10px; color: #fcd34d;
+  }}
+  .llm-drawer-grid {{
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin-top: 10px;
+  }}
+  .llm-cli-strip {{
+    display: flex; flex-wrap: wrap; gap: 7px; margin-top: 8px;
+  }}
+  .llm-cli-pill {{
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 9px; border-radius: 6px;
+    border: 1px solid var(--border); background: var(--bg-inset); font-family: var(--mono); font-size: 11px;
+  }}
+  .llm-cli-pill.avail {{ border-color: rgba(34, 197, 94, 0.45); color: #bbf7d0; }}
+  .llm-cli-pill.unavail {{ opacity: 0.65; color: var(--text-muted); }}
+  .async-compile-bar {{
+    display: none; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    padding: 7px 10px; border-radius: 7px; border: 1px solid rgba(56, 189, 248, 0.45);
+    background: rgba(14, 165, 233, 0.12); color: #bae6fd; font-family: var(--mono); font-size: 11.5px;
+    margin-top: 6px;
+  }}
+  .async-compile-bar.show {{ display: flex; }}
+  .async-compile-bar.cancelled {{ border-color: rgba(245, 158, 11, 0.5); background: rgba(245, 158, 11, 0.12); color: #fde68a; }}
+  .async-compile-bar.failed {{ border-color: rgba(239, 68, 68, 0.5); background: rgba(220, 38, 38, 0.14); color: #fecaca; }}
+  .dir-room-panel {{
+    display: none; flex-direction: column; gap: 12px; padding: 12px;
+    border-radius: 9px; border: 1px solid var(--border-strong); background: var(--bg-inset);
+  }}
+  .dir-phase-bar {{
+    display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+  }}
+  .dir-phase-step {{
+    padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border-strong);
+    background: var(--bg-card); font-family: var(--mono); font-size: 11px; color: var(--text-dim);
+  }}
+  .dir-phase-step.active {{ border-color: rgba(56, 189, 248, 0.6); background: rgba(14, 165, 233, 0.16); color: #bae6fd; }}
+  .dir-phase-step.done {{ border-color: rgba(34, 197, 94, 0.55); background: rgba(34, 197, 94, 0.15); color: #bbf7d0; }}
+  .dir-subcard {{
+    display: flex; flex-direction: column; gap: 8px; padding: 10px;
+    border-radius: 8px; border: 1px solid var(--border); background: var(--bg-card);
+  }}
+  .dir-subcard-head {{
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    font-size: 12px; font-weight: 600; color: var(--text);
+  }}
+  .dir-workers-strip {{ display: flex; flex-wrap: wrap; gap: 6px; }}
+  .dir-worker-pill {{
+    display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 6px;
+    border: 1px solid var(--border); background: var(--bg-inset); font-family: var(--mono); font-size: 10.5px; color: var(--text-dim);
+  }}
+  .dir-worker-pill.running {{ border-color: rgba(56, 189, 248, 0.6); color: #7dd3fc; }}
+  .dir-worker-pill.done {{ border-color: rgba(34, 197, 94, 0.5); color: #86efac; }}
+  .dir-messages-list {{
+    display: flex; flex-direction: column; gap: 6px; max-height: 220px; overflow-y: auto;
+  }}
+  .dir-msg-row {{
+    padding: 7px 9px; border-radius: 6px; border: 1px solid var(--border);
+    background: var(--bg-inset); font-size: 11.5px; line-height: 1.4;
+  }}
+  .dir-msg-head {{
+    display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap;
+    font-family: var(--mono); font-size: 10.5px; color: var(--text-dim); margin-bottom: 4px;
+  }}
+  .dir-phase2-grid {{
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 10px;
+  }}
+  .dir-p2-card {{
+    display: flex; flex-direction: column; gap: 6px; padding: 8px; border-radius: 7px;
+    border: 1px solid var(--border-strong); background: var(--bg-inset); font-size: 11px;
+  }}
+  .dir-p2-thumb {{
+    width: 100%; height: 110px; border-radius: 5px; object-fit: contain;
+    background: #090b10; border: 1px solid var(--border);
+  }}
+  .dir-diag-banner {{
+    display: none; padding: 8px 10px; border-radius: 7px; font-family: var(--mono); font-size: 11px; line-height: 1.45;
+  }}
+  .dir-diag-banner.show {{ display: block; }}
+  .dir-diag-banner.ok {{ border: 1px solid rgba(34, 197, 94, 0.5); background: rgba(34, 197, 94, 0.14); color: #bbf7d0; }}
+  .dir-diag-banner.error {{ border: 1px solid rgba(239, 68, 68, 0.55); background: rgba(220, 38, 38, 0.16); color: #fecaca; }}
+  .dir-diag-banner.warn {{ border: 1px solid rgba(245, 158, 11, 0.55); background: rgba(245, 158, 11, 0.14); color: #fde68a; }}
 </style>
 </head>
 <body>
@@ -6678,6 +6775,11 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       <button id="hfKeyDrawerBtn" class="btn-ghost" type="button" title="Configure Hugging Face Read Token for authenticated Colab model downloads (never hardcoded in notebooks)">
         <span class="dot" id="hfDot"></span>
         <span id="hfBtnLabel">HF Key</span>
+      </button>
+
+      <button id="llmProvidersDrawerBtn" class="btn-ghost" type="button" title="Configure Universal LLM Providers, API keys (0600), OpenAI-compatible presets, and 3-Tier Dynamic Thinking Controls">
+        <span class="dot" id="llmDot"></span>
+        <span id="llmBtnLabel">LLM: Auto</span>
       </button>
 
       <div class="auth-box" id="authBox">
@@ -6749,6 +6851,84 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         <button id="saveHfKeyBtn" class="btn-primary" type="button">Save HF Key</button>
         <button id="clearHfKeyBtn" class="btn-danger" type="button">Clear Key</button>
         <button id="closeHfDrawerBtn" class="btn-ghost" type="button">Close</button>
+      </div>
+    </section>
+
+    <section id="llmProvidersDrawer" class="drawer" aria-label="Universal LLM Providers Configuration">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+        <h2 style="margin:0;">Universal LLM Providers &amp; 3-Tier Dynamic Thinking Controls</h2>
+        <div id="llmAutoResolutionBadge" class="meta-chip" role="status">Auto: Checking...</div>
+      </div>
+      <p style="margin-top:6px;">
+        Configure Lane 1 API providers (Hugging Face Inference Router, OpenAI-Compatible presets or custom URLs, Anthropic, Gemini) or inspect auto-discovered Lane 2 local CLIs.
+        API keys persist locally in <code>~/.platodoom/config.json</code> (<code>0600</code>) and are never echoed back in responses, logs, or DOM.
+      </p>
+      <div class="llm-drawer-grid">
+        <div class="field" style="margin-bottom:0;">
+          <label for="llmProviderSelect">Provider</label>
+          <select id="llmProviderSelect">
+            <option value="hf_router" selected>Hugging Face Inference Router (Default)</option>
+            <option value="openai_compat">OpenAI-Compatible (Presets / Custom URL)</option>
+            <option value="anthropic">Anthropic Claude</option>
+            <option value="gemini">Google Gemini</option>
+          </select>
+        </div>
+        <div class="field" id="llmPresetWrap" style="margin-bottom:0;display:none;">
+          <label for="llmPresetSelect">OpenAI-Compatible Preset</label>
+          <select id="llmPresetSelect">
+            <option value="openrouter">OpenRouter</option>
+            <option value="openai">Direct OpenAI</option>
+            <option value="xai">xAI / Grok</option>
+            <option value="ollama">Ollama (Local)</option>
+            <option value="lmstudio">LM Studio (Local)</option>
+            <option value="llamacpp">llama.cpp Server (Local)</option>
+            <option value="mlx">MLX Server (Apple Silicon)</option>
+            <option value="colab_supervisor">Warm Colab Supervisor</option>
+            <option value="custom">Custom OpenAI-Compatible URL</option>
+          </select>
+        </div>
+        <div class="field" style="margin-bottom:0;">
+          <label for="llmBaseUrlInput">Base URL (optional override)</label>
+          <input id="llmBaseUrlInput" type="text" placeholder="https://router.huggingface.co/v1">
+        </div>
+        <div class="field" style="margin-bottom:0;">
+          <label for="llmModelIdInput">Model ID</label>
+          <input id="llmModelIdInput" type="text" placeholder="Qwen/Qwen4-35B-A3B">
+        </div>
+        <div class="field" style="margin-bottom:0;">
+          <label for="llmApiKeyInput">API Key / Token (Current: <span id="llmKeyPreviewText">&lt;not set&gt;</span>)</label>
+          <input id="llmApiKeyInput" type="password" autocomplete="off" placeholder="Enter key (never echoed back)">
+        </div>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:10px;">
+        <button id="llmSaveProviderBtn" class="btn-primary" type="button">Save Provider Config</button>
+        <button id="llmClearProviderKeyBtn" class="btn-danger" type="button">Clear Key</button>
+        <button id="llmProbeCapabilitiesBtn" class="btn-blue" type="button">Probe Capabilities</button>
+        <button id="closeLlmProvidersDrawerBtn" class="btn-ghost" type="button">Close</button>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:10px;">
+        <div id="llmCapabilitiesSummary" style="font-family:var(--mono);font-size:11px;color:var(--text-dim);">Probe a provider/model to inspect live capabilities and thinking controls.</div>
+        <div id="llmDrawerThinkingPreview">
+          <div id="drawerThinkingWrap" class="llm-thinking-wrap" style="display:none;" data-surface="drawer">
+            <span id="drawerThinkingLabel">Thinking:</span>
+            <select id="drawerThinkingSelect" aria-label="Provider Preview Thinking Effort"></select>
+            <select id="drawerThinkingToggle" aria-label="Provider Preview Thinking Toggle" style="display:none;"></select>
+            <span id="drawerThinkingMandatoryNote" class="llm-thinking-mandatory-note" style="display:none;"></span>
+            <span id="drawerManualWireWrap" class="llm-manual-wire-wrap" style="display:none;">
+              <span>Wire:</span>
+              <select id="drawerManualWireSelect" aria-label="Provider Preview Manual Wire Protocol">
+                <option value="omit" selected>Omit (Model Default)</option>
+                <option value="reasoning_effort">reasoning_effort</option>
+                <option value="reasoning_object">reasoning object</option>
+                <option value="chat_template_kwargs_enable_thinking">chat_template_kwargs.enable_thinking</option>
+              </select>
+            </span>
+          </div>
+        </div>
+      </div>
+      <div style="margin-top:10px;">
+        <div class="ctrl-label" style="margin-bottom:4px;">Lane 2 Auto-Discovered Local CLIs &amp; Workstation Budget</div>
+        <div id="llmLane2CliList" class="llm-cli-strip"></div>
       </div>
     </section>
 
@@ -7064,6 +7244,13 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
               <span class="profile-card-eta">~5.5-6m/clip</span>
             </div>
           </button>
+
+          <button type="button" class="profile-card" data-profile="realism_30step">
+            <div class="profile-card-head">
+              <span class="profile-card-title">30-Step Realism LoRA</span>
+              <span class="profile-card-eta">~8m/clip &middot; Per-Clip r34l1sm</span>
+            </div>
+          </button>
         </div>
 
         <div id="kcAspectRatioBar" class="ar-toggle-bar" aria-label="Video Aspect Ratio Preset">
@@ -7165,10 +7352,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         <div id="kcTurboStylizedAdvisory" class="turbo-stylized-advisory">
           <span><strong>Stylized 8-Step Turbo Draft Advisory:</strong> Realism LoRA is OFF and <code>r34l1sm</code> is stripped. 8-Step Turbo smooths fine stylized edges/textures compared to <strong>20&ndash;30 Step Base Model (Zero Realism LoRA)</strong>.</span>
           <button id="kcSwitchToBaseFromTurboBtn" type="button" class="btn-xs btn-blue">Switch to Base 20-Step</button>
-        </div>
-        <div id="kcPrecisionOverrideTurboAdvisory" class="kc-precision-turbo-advisory" role="status">
-          <span><strong>Precision Override (Hard Audio Lock) Advisory:</strong> Exact pre-recorded audio tracks lips most reliably on <strong>20-Step Base (Max Detail)</strong>. 8-Step Turbo remains active unless you switch.</span>
-          <button id="kcSwitchToBaseFromPrecisionBtn" type="button" class="btn-xs btn-blue" data-action="switch-to-base-20step">Switch to 20-Step Base</button>
         </div>
         <div id="kcStyleStaleBanner" class="style-stale-banner">
           <span id="kcStyleStaleText"><strong>Visual Style Changed Mid-Draft:</strong> One or more compiled clips were authored under a different visual style. Re-roll stale clips or reset the draft before publishing so all clips share one uniform style.</span>
@@ -7289,31 +7472,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           </section>
 
           <section class="panel">
-            <div class="panel-header" style="flex-wrap:nowrap;">
-              <div class="panel-title-wrap">
-                <span class="panel-title">4. Voice References</span>
-              </div>
-              <span id="kcVoiceCountBadge" class="meta-chip accent-violet"><strong>0</strong>/3 selected</span>
-            </div>
-            <div class="panel-body">
-              <div id="kcVoiceAutoDialBanner" class="voice-auto-dial-banner">
-                <div><strong>Auto-Dialogue Active:</strong> Selecting a voice reference automatically enables spoken <code>&lt;d&gt;</code> dialogue for this episode without overwriting your channel&rsquo;s saved default.</div>
-              </div>
-              <div id="kcVoiceList" class="voice-list"></div>
-              <audio id="kcVoiceAudioPreview" controls style="display:none;width:100%;height:34px;margin-bottom:9px;"></audio>
-              <div class="mini-drop">
-                <span>Upload voice sample (2&ndash;15s &middot; .wav/.mp3/.m4a/.flac/.ogg)</span>
-                <button id="kcUploadVoiceBtn" type="button" class="btn-sm">+ Upload Voice</button>
-                <input id="kcVoiceFileInput" type="file" accept=".wav,.mp3,.m4a,.flac,.ogg,audio/wav,audio/mpeg,audio/mp4,audio/flac,audio/ogg" style="display:none;">
-              </div>
-              <div id="kcVoiceUploadStatus" style="display:none;margin-top:7px;font-family:var(--mono);font-size:10.5px;color:var(--text-dim);"></div>
-            </div>
-          </section>
-
-          <section class="panel">
             <div class="panel-header">
               <div class="panel-title-wrap">
-                <span class="panel-title">5. Music Bed</span>
+                <span class="panel-title">4. Music Bed</span>
               </div>
               <span class="meta-chip accent-green">48 kHz Norm</span>
             </div>
@@ -7350,8 +7511,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
                 <div id="kcBuilderModeGroup" class="ws-mode-group" role="tablist">
                   <button id="kcBuilderModeCustomBtn" type="button" class="ws-mode-btn" role="tab" aria-selected="false" data-bmode="custom">Custom Clip Builder</button>
                   <button id="kcBuilderModeMontageBtn" type="button" class="ws-mode-btn active" role="tab" aria-selected="true" data-bmode="montage">Seed Bank Montage</button>
+                  <button id="kcBuilderModeDirectorBtn" type="button" class="ws-mode-btn" role="tab" aria-selected="false" data-bmode="director">Director Production Room</button>
                 </div>
-                <span id="kcBuilderModeHint" style="font-size:11px;color:var(--text-dim);font-family:var(--mono);">Choose independent single-clip authoring or Seed Bank montage</span>
+                <span id="kcBuilderModeHint" style="font-size:11px;color:var(--text-dim);font-family:var(--mono);">Choose single-clip authoring, Seed Bank montage, or Parallel Director Production Room</span>
               </div>
 
               <div class="video-meta-strip" aria-label="Optional Video Metadata">
@@ -7377,64 +7539,21 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
               <div id="kcCustomClipComposer" class="custom-clip-card" style="display:none;" aria-label="Single-Clip Custom Builder">
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-                  <strong style="font-size:12.5px;">Author Independent Clip (1&ndash;9 Visuals &middot; Voice Swap Auto Timing)</strong>
+                  <strong style="font-size:12.5px;">Author Independent Clip (1&ndash;9 Visuals &middot; Pure Native MiniMax-H3 Audio)</strong>
                   <div id="ccCapBar" class="cc-cap-bar">
                     <span id="ccVisualCapPill" class="cc-cap-pill">Visual: 0 / 9</span>
-                    <span id="ccVoiceCapPill" class="cc-cap-pill" style="display:none;">Voices: 0 / 3 &middot; 0.0s / 15.0s</span>
-                    <span id="ccTotalCapPill" class="cc-cap-pill">Total: 0 / 12</span>
                   </div>
                 </div>
 
                 <div id="ccSelectedSlotsStrip" class="cc-slot-strip">
-                  <span style="font-size:11px;color:var(--text-muted);">Click GCS references below to assign <code>&lt;Picture 1..K&gt;</code> and bind per-character <code>Voice:</code> right on each character chip.</span>
+                  <span style="font-size:11px;color:var(--text-muted);">Click GCS references below to assign <code>&lt;Picture 1..K&gt;</code> (1&ndash;9 visual refs; 0 video voice refs).</span>
                 </div>
-
-                <div id="ccMultiSpeakerVoiceSwapWarn" class="kc-voice-swap-conflict-banner" data-multi-speaker-voice-swap-warn="composer" role="alert">
-                  <span id="ccMultiSpeakerVoiceSwapText"><strong>Multi-Speaker Voice Swap Conflict:</strong> Voice Swap converts one speaking voice per clip.</span>
-                  <button id="ccSwitchToPrecisionBtn" type="button" class="btn-xs btn-blue" data-action="switch-composer-precision-override">Switch to Precision Override</button>
-                </div>
-
-                <div id="ccVoiceModeBar" class="kc-voice-mode-bar">
-                  <div class="kc-voice-mode-bar-left">
-                    <span id="ccVoiceModeBadge" class="kc-voice-mode-badge">Native Audio</span>
-                    <span id="ccRoomAcousticsWrap" class="kc-room-acoustics-wrap" style="display:none;">
-                      <label for="ccRoomAcousticsSelect">Room Acoustics</label>
-                      <select id="ccRoomAcousticsSelect" class="kc-room-acoustics-select" aria-label="Composer Room Acoustics Preset">
-                        <option value="auto" selected>Auto / Subtle Room</option>
-                        <option value="subtle_room">Subtle Room (Default)</option>
-                        <option value="hallway">Hallway / Echo</option>
-                        <option value="outdoor">Outdoor</option>
-                        <option value="dry">Dry</option>
-                      </select>
-                    </span>
-                  </div>
-                  <label id="ccPrecisionOverrideWrap" class="kc-precision-optin-toggle" for="ccPrecisionOverrideCheck" title="Lock an exact pre-recorded Voice Studio take directly into MiniMax-H3 during rendering (preserves exact words + voice; 20-Step Base recommended).">
-                    <input id="ccPrecisionOverrideCheck" type="checkbox" data-action="toggle-composer-precision-override">
-                    <span>Precision Override (Exact Pre-Recorded Audio)</span>
-                  </label>
-                </div>
-
-                <div id="ccVoiceModeExplain" class="kc-voice-mode-explain" data-voice-mode-explain="composer" role="note"></div>
-                <div id="ccVoiceRefAdvisoryStrip" class="kc-voice-ref-advisory-strip" data-voice-ref-advisory-strip="composer" role="status"></div>
-
-                <div id="ccPrecisionOverridePanel" class="kc-composer-precision-panel" data-composer-precision-panel="1" style="display:none;"></div>
-
-                <details id="ccLegacyTimbreDisclosure" class="kc-legacy-timbre-disclosure" data-composer-legacy-timbre="1">
-                  <summary class="kc-legacy-timbre-summary">
-                    <span>Legacy Timbre Reference (Advanced)</span>
-                    <span class="voc-formula-hint">Expand only for legacy &lt;Audio 1..3&gt; timbre refs</span>
-                  </summary>
-                  <div class="kc-legacy-timbre-body">
-                    <span style="font-size:11px;color:var(--text-muted);">Legacy MiniMax native <code>&lt;Audio 1..3&gt;</code> timbre references (&le; 15.0s total). Use the <strong>Voices</strong> picker tab below while expanded.</span>
-                  </div>
-                </details>
 
                 <div class="cc-ref-tabs" id="ccRefPickerTabs" role="tablist">
                   <button type="button" class="btn-xs btn-blue" data-cctab="people">People</button>
                   <button type="button" class="btn-xs btn-ghost" data-cctab="assets">Assets</button>
                   <button type="button" class="btn-xs btn-ghost" data-cctab="sets">Sets</button>
                   <button type="button" class="btn-xs btn-ghost" data-cctab="styles">Styles</button>
-                  <button type="button" class="btn-xs btn-ghost" data-cctab="voices" style="display:none;">Voices</button>
                   <button id="ccClearRefsBtn" type="button" class="btn-xs btn-ghost" style="margin-left:auto;">Clear Clip Refs</button>
                 </div>
 
@@ -7448,14 +7567,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
                     rows="3"
                     placeholder="Describe what happens in this clip alone (e.g., <Subject 1> accidentally drops <Subject 2> into a neon puddle outside a 24-hour diner)..."
                   ></textarea>
-                </div>
-
-                <div id="ccEmptyDialogueVoiceSwapWarn" class="kc-empty-dialogue-warn-banner" data-empty-dialogue-voice-swap-warn="composer" role="alert">
-                  <span id="ccEmptyDialogueVoiceSwapText"></span>
-                  <div class="kc-empty-dialogue-actions">
-                    <button id="ccEmptyDialSwitchPrecisionBtn" type="button" class="btn-xs btn-blue" data-action="switch-composer-empty-dialogue-precision-override">Switch to Precision Override</button>
-                    <button id="ccEmptyDialUnlinkVoiceBtn" type="button" class="btn-xs btn-ghost" data-action="unlink-composer-voice-for-silent-clip">Mute / Unlink Voice (Silent Clip)</button>
-                  </div>
                 </div>
 
                 <div class="cc-controls-row">
@@ -7479,12 +7590,18 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
                       <input id="ccVerbatimCheck" type="checkbox">
                       <span>Verbatim (Skip LLM)</span>
                     </label>
-                    <label id="ccDialogueLabel" class="toggle-pill" for="ccDialogueCheck" title="Enable spoken dialogue for THIS clip only (does not change channel default; auto-locked ON when a Voice reference is attached)">
+                    <label id="ccDialogueLabel" class="toggle-pill" for="ccDialogueCheck" title="Enable pure native spoken dialogue for THIS clip only (disables r34l1sm on this talking clip while keeping episode realism_30step intact)">
                       <input id="ccDialogueCheck" type="checkbox">
                       <span id="ccDialogueLabelText">Dialogue OFF</span>
                     </label>
                   </div>
-                  <button id="ccCompileAddBtn" type="button" class="btn-primary" disabled>Compile &amp; Add Clip</button>
+                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                    <button id="ccCompileAddBtn" type="button" class="btn-primary" disabled>Compile &amp; Add Clip</button>
+                    <button id="ccCancelCompileBtn" type="button" class="btn-danger btn-sm" style="display:none;">Cancel Compile</button>
+                  </div>
+                </div>
+                <div id="ccAsyncCompileBar" class="async-compile-bar" role="status" aria-live="polite">
+                  <span id="ccAsyncCompileStatus"></span>
                 </div>
                 <div id="ccTelemetryLine" class="cc-telemetry-err" role="alert"></div>
               </div>
@@ -7573,15 +7690,181 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
                     <button id="kcL2OffBtn" type="button" class="seg-opt">Verbatim</button>
                   </div>
                   <select id="kcBackendSelect" class="backend-select" aria-label="Compiler Backend">
-                    <option value="agy-local" selected>Local Headless agy (Default)</option>
+                    <option value="auto" selected>Auto (Universal LLM)</option>
+                    <option value="hf_router">HF Router</option>
+                    <option value="anthropic">Anthropic</option>
+                    <option value="gemini">Gemini</option>
+                    <option value="agy-local">agy-local (CLI)</option>
+                    <option value="claude-cli">claude-cli (CLI)</option>
+                    <option value="codex-cli">codex-cli (CLI)</option>
+                    <option value="gemini-cli">gemini-cli (CLI)</option>
                     <option value="qwen3.8-27b">qwen3.8-27b (Warm Colab Only)</option>
                   </select>
+                  <div id="kcThinkingWrap" class="llm-thinking-wrap" style="display:none;" data-surface="kc">
+                    <span id="kcThinkingLabel">Thinking:</span>
+                    <select id="kcThinkingSelect" aria-label="Episode Studio Thinking Effort"></select>
+                    <select id="kcThinkingToggle" aria-label="Episode Studio Thinking Toggle" style="display:none;"></select>
+                    <span id="kcThinkingMandatoryNote" class="llm-thinking-mandatory-note" style="display:none;"></span>
+                    <span id="kcManualWireWrap" class="llm-manual-wire-wrap" style="display:none;">
+                      <span>Wire:</span>
+                      <select id="kcManualWireSelect" aria-label="Episode Studio Manual Wire Protocol">
+                        <option value="omit" selected>Omit (Model Default)</option>
+                        <option value="reasoning_effort">reasoning_effort</option>
+                        <option value="reasoning_object">reasoning object</option>
+                        <option value="chat_template_kwargs_enable_thinking">chat_template_kwargs.enable_thinking</option>
+                      </select>
+                    </span>
+                    <button id="kcThinkingRefreshBtn" type="button" class="btn-xs btn-ghost" title="Refresh model thinking capabilities">&#8635;</button>
+                  </div>
                 </div>
-                <button id="kcGenerateBtn" type="button" class="btn-primary">Generate 6-Clip Montage</button>
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                  <button id="kcGenerateBtn" type="button" class="btn-primary">Generate 6-Clip Montage</button>
+                  <button id="kcCancelCompileBtn" type="button" class="btn-danger btn-sm" style="display:none;">Cancel Compile</button>
+                </div>
               </div>
 
+              <div id="kcAsyncCompileBar" class="async-compile-bar" role="status" aria-live="polite">
+                <span id="kcAsyncCompileStatus"></span>
+              </div>
               <div id="kcCompilerTelemetry" class="compiler-telemetry" role="alert"></div>
               </div><!-- /#kcMontageComposerWrap -->
+
+              <div id="kcDirectorRoomPanel" class="dir-room-panel" aria-label="Parallel Live Director Production Room">
+                <div id="dirPhaseBar" class="dir-phase-bar" role="status">
+                  <span id="dirPhaseStep1" class="dir-phase-step active">Phase 1: Production Room (0 GPU)</span>
+                  <span id="dirPhaseStep2" class="dir-phase-step">Phase 2: Base &amp; World-Delta Images (1 GPU)</span>
+                  <span id="dirPhaseStep3" class="dir-phase-step">Phase 3: Pre-Flight Lock &amp; FIFO Render (1 GPU)</span>
+                  <span id="dirRoomStatusPill" class="meta-chip" style="margin-left:auto;">Idle</span>
+                </div>
+
+                <div id="dirLaunchBar" class="dir-subcard">
+                  <div class="dir-subcard-head">
+                    <span>Chapter Launch &amp; Parallel Production Controls</span>
+                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                      <label for="dirChapterSelect" class="ctrl-label" style="margin:0;">Chapter:</label>
+                      <select id="dirChapterSelect" class="backend-select" aria-label="Select Director Chapter">
+                        <option value="">-- New Chapter --</option>
+                      </select>
+                      <input id="dirChapterIdInput" type="text" placeholder="Optional chapter slug (e.g. ch_01)" style="width:170px;padding:4px 8px;border-radius:6px;border:1px solid var(--border-strong);background:var(--bg-inset);color:var(--text);font-family:var(--mono);font-size:11px;">
+                    </div>
+                  </div>
+                  <textarea id="dirSourceTextInput" class="premise-input" rows="3" placeholder="Paste chapter narrative, script outline, or raw story text to launch the parallel Director Production Room (00..05c)..."></textarea>
+                  <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;">
+                    <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+                      <select id="dirBackendSelect" class="backend-select" aria-label="Director Compiler Backend">
+                        <option value="auto" selected>Auto (Universal LLM)</option>
+                        <option value="hf_router">HF Router</option>
+                        <option value="anthropic">Anthropic</option>
+                        <option value="gemini">Gemini</option>
+                        <option value="agy-local">agy-local (CLI)</option>
+                        <option value="claude-cli">claude-cli (CLI)</option>
+                        <option value="codex-cli">codex-cli (CLI)</option>
+                        <option value="gemini-cli">gemini-cli (CLI)</option>
+                      </select>
+                      <div id="dirThinkingWrap" class="llm-thinking-wrap" style="display:none;" data-surface="dir">
+                        <span id="dirThinkingLabel">Thinking:</span>
+                        <select id="dirThinkingSelect" aria-label="Director Thinking Effort"></select>
+                        <select id="dirThinkingToggle" aria-label="Director Thinking Toggle" style="display:none;"></select>
+                        <span id="dirThinkingMandatoryNote" class="llm-thinking-mandatory-note" style="display:none;"></span>
+                        <span id="dirManualWireWrap" class="llm-manual-wire-wrap" style="display:none;">
+                          <span>Wire:</span>
+                          <select id="dirManualWireSelect" aria-label="Director Manual Wire Protocol">
+                            <option value="omit" selected>Omit (Model Default)</option>
+                            <option value="reasoning_effort">reasoning_effort</option>
+                            <option value="reasoning_object">reasoning object</option>
+                            <option value="chat_template_kwargs_enable_thinking">chat_template_kwargs.enable_thinking</option>
+                          </select>
+                        </span>
+                        <button id="dirThinkingRefreshBtn" type="button" class="btn-xs btn-ghost" title="Refresh model thinking capabilities">&#8635;</button>
+                      </div>
+                      <label class="toggle-pill" for="dirDirectContextCheck" title="Opt-in Direct-Context Mode (inlines compact workspace artifacts when context window permits)">
+                        <input id="dirDirectContextCheck" type="checkbox">
+                        <span>Direct-Context Mode</span>
+                      </label>
+                    </div>
+                    <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                      <button id="dirStartRoomBtn" type="button" class="btn-primary btn-sm">Start Production Room</button>
+                      <button id="dirCancelRoomBtn" type="button" class="btn-danger btn-sm" style="display:none;">Cancel Run</button>
+                      <button id="dirRefreshRoomBtn" type="button" class="btn-sm btn-ghost">Refresh</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="dir-subcard">
+                  <div class="dir-subcard-head">
+                    <span>Live Worker Pool &amp; Pre-Image Coherence Gate</span>
+                    <span id="dirWorkerCapBadge" class="meta-chip">Active: 0 / --</span>
+                  </div>
+                  <div id="dirWorkersStrip" class="dir-workers-strip"></div>
+                  <div id="dirCoherenceGateBanner" class="dir-diag-banner" role="status"></div>
+                </div>
+
+                <div class="dir-subcard">
+                  <div class="dir-subcard-head">
+                    <span>Live <code>films_message</code> Thread Stream</span>
+                    <span id="dirMessagesCountChip" class="meta-chip">0 messages</span>
+                  </div>
+                  <div id="dirMessagesList" class="dir-messages-list"></div>
+                </div>
+
+                <div id="dirInspectorPanel" class="dir-subcard">
+                  <div class="dir-subcard-head">
+                    <span>Workspace Artifact Inspector &amp; Inline OCC Editor</span>
+                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                      <select id="dirArtifactRecordSelect" class="backend-select" aria-label="Select Workspace Record"></select>
+                      <span id="dirArtifactVersionChip" class="meta-chip">v0</span>
+                    </div>
+                  </div>
+                  <div id="dirInspectorTabs" style="display:flex;flex-wrap:wrap;gap:5px;" role="tablist">
+                    <button type="button" class="btn-xs btn-blue" data-dirkind="chapter">chapter</button>
+                    <button type="button" class="btn-xs btn-ghost" data-dirkind="scenes">scenes</button>
+                    <button type="button" class="btn-xs btn-ghost" data-dirkind="entities">entities</button>
+                    <button type="button" class="btn-xs btn-ghost" data-dirkind="shots">shots</button>
+                    <button type="button" class="btn-xs btn-ghost" data-dirkind="visual_briefs">visual_briefs</button>
+                    <button type="button" class="btn-xs btn-ghost" data-dirkind="world_deltas">world_deltas</button>
+                    <button type="button" class="btn-xs btn-ghost" data-dirkind="sequences">sequences</button>
+                  </div>
+                  <div id="dirEntityVoiceHighlights" style="display:none;font-family:var(--mono);font-size:11px;color:var(--text-dim);padding:6px 8px;border-radius:6px;border:1px solid var(--border);background:var(--bg-inset);"></div>
+                  <textarea id="dirArtifactEditorInput" rows="8" style="width:100%;padding:8px;border-radius:6px;border:1px solid var(--border-strong);background:var(--bg-inset);color:var(--text);font-family:var(--mono);font-size:11px;" placeholder="Select a chapter and artifact tab to inspect or edit JSON under Optimistic Concurrency Control (OCC)..."></textarea>
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                    <span style="font-size:11px;color:var(--text-muted);">Edits submit <code>expected_version</code> under OCC and return scoped downstream <code>invalidated[]</code> keys.</span>
+                    <button id="dirSaveArtifactEditBtn" type="button" class="btn-primary btn-xs">Save Edit (OCC)</button>
+                  </div>
+                  <div id="dirInvalidatedBanner" class="dir-diag-banner" role="status"></div>
+                </div>
+
+                <div id="dirPhase2Panel" class="dir-subcard">
+                  <div class="dir-subcard-head">
+                    <span>Phase 2: Base References &amp; World-Delta Manifest + Warm Re-Roll</span>
+                    <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                      <button id="dirBuildPhase2Btn" type="button" class="btn-xs btn-blue">Build Phase 2 Manifest</button>
+                      <button id="dirReconcilePhase2Btn" type="button" class="btn-xs btn-amber">Reconcile GCS (WORKER_LOST Resume)</button>
+                    </div>
+                  </div>
+                  <div id="dirPhase2StatusNote" style="font-family:var(--mono);font-size:11px;color:var(--text-dim);">Build or reconcile a chapter's Phase 2 manifest to inspect Sub-Batch 1 base references and Sub-Batch 2 world-delta state variants.</div>
+                  <div class="ctrl-label">Sub-Batch 1: Base References (<code>v0_base</code> / <code>v1_act_base</code>)</div>
+                  <div id="dirPhase2Subbatch1Grid" class="dir-phase2-grid"></div>
+                  <div class="ctrl-label">Sub-Batch 2: World-Delta State Variants (<code>refs/state_variants/&lt;entity_id&gt;/&lt;state_hash&gt;.png</code>)</div>
+                  <div id="dirPhase2Subbatch2Grid" class="dir-phase2-grid"></div>
+                  <div id="dirRerollCascadeSummary" class="dir-diag-banner" role="status"></div>
+                </div>
+
+                <div id="dirContinuityDrawer" class="dir-subcard">
+                  <div class="dir-subcard-head">
+                    <span>Multi-Chapter Continuity (<code>channel_continuity.json</code>)</span>
+                    <span id="dirContinuityCountsChip" class="meta-chip">0 prior chapters</span>
+                  </div>
+                  <div id="dirContinuityBody" style="font-family:var(--mono);font-size:11px;color:var(--text-dim);display:flex;flex-direction:column;gap:5px;">No continuity records committed yet for this channel.</div>
+                </div>
+
+                <div id="dirPhase3Panel" class="dir-subcard">
+                  <div class="dir-subcard-head">
+                    <span>Phase 3: Pre-Flight GCS Asset Lock &amp; Episode Compile</span>
+                    <button id="dirPhase3CompileBtn" type="button" class="btn-primary btn-sm">Phase 3: Verify Assets &amp; Compile Episode</button>
+                  </div>
+                  <div id="dirPhase3DiagnosticBanner" class="dir-diag-banner" role="alert"></div>
+                </div>
+              </div><!-- /#kcDirectorRoomPanel -->
             </div>
           </section>
 
@@ -7724,18 +8007,47 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
                 <button id="swapRefinerOffBtn" type="button" class="seg-opt">Verbatim</button>
               </div>
               <select id="swapBackendSelect" class="backend-select" aria-label="Character Swap Compiler Backend">
-                <option value="agy-local" selected>agy-local (Local · Default)</option>
+                <option value="auto" selected>Auto (Universal LLM)</option>
+                <option value="hf_router">HF Router</option>
+                <option value="anthropic">Anthropic</option>
+                <option value="gemini">Gemini</option>
+                <option value="agy-local">agy-local (CLI)</option>
+                <option value="claude-cli">claude-cli (CLI)</option>
+                <option value="codex-cli">codex-cli (CLI)</option>
+                <option value="gemini-cli">gemini-cli (CLI)</option>
                 <option value="qwen3.8-27b">qwen3.8-27b (Warm Colab Only)</option>
               </select>
+              <div id="swapThinkingWrap" class="llm-thinking-wrap" style="display:none;" data-surface="swap">
+                <span id="swapThinkingLabel">Thinking:</span>
+                <select id="swapThinkingSelect" aria-label="Character Swap Thinking Effort"></select>
+                <select id="swapThinkingToggle" aria-label="Character Swap Thinking Toggle" style="display:none;"></select>
+                <span id="swapThinkingMandatoryNote" class="llm-thinking-mandatory-note" style="display:none;"></span>
+                <span id="swapManualWireWrap" class="llm-manual-wire-wrap" style="display:none;">
+                  <span>Wire:</span>
+                  <select id="swapManualWireSelect" aria-label="Character Swap Manual Wire Protocol">
+                    <option value="omit" selected>Omit (Model Default)</option>
+                    <option value="reasoning_effort">reasoning_effort</option>
+                    <option value="reasoning_object">reasoning object</option>
+                    <option value="chat_template_kwargs_enable_thinking">chat_template_kwargs.enable_thinking</option>
+                  </select>
+                </span>
+                <button id="swapThinkingRefreshBtn" type="button" class="btn-xs btn-ghost" title="Refresh model thinking capabilities">&#8635;</button>
+              </div>
             </div>
           </div>
           <div class="panel-body" style="display:flex;flex-direction:column;gap:10px;">
             <div>
               <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:5px;flex-wrap:wrap;">
                 <span class="ctrl-label">Swap Instruction (Starter / Verbatim Input)</span>
-                <button id="swapCompileBtn" type="button" class="btn-primary btn-sm">Compile Swap Prompt (True Replace)</button>
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                  <button id="swapCompileBtn" type="button" class="btn-primary btn-sm">Compile Swap Prompt (True Replace)</button>
+                  <button id="swapCancelCompileBtn" type="button" class="btn-danger btn-xs" style="display:none;">Cancel Compile</button>
+                </div>
               </div>
               <textarea id="swapInstructionInput" rows="3" style="width:100%;padding:9px 11px;background:var(--bg-inset);border:1px solid var(--border);border-radius:7px;color:var(--text);font-family:var(--sans);font-size:12.5px;" placeholder="Replace the selected person in &lt;Video 1&gt; with the character in &lt;Picture 1&gt;..."></textarea>
+            </div>
+            <div id="swapAsyncCompileBar" class="async-compile-bar" role="status" aria-live="polite">
+              <span id="swapAsyncCompileStatus"></span>
             </div>
             <div id="swapCompilerTelemetry" class="compiler-telemetry" role="alert"></div>
             <div>
@@ -7998,14 +8310,40 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
               <div id="imgCompilerBar" class="img-compiler-bar">
                 <button id="imgCompilePromptBtn" type="button" class="btn-xs btn-blue">Compile Prompt</button>
+                <button id="imgCancelCompileBtn" type="button" class="btn-xs btn-danger" style="display:none;">Cancel Compile</button>
                 <label class="img-idle-wrap" for="imgCompilerBackendSelect">
                   <span>Compiler:</span>
                   <select id="imgCompilerBackendSelect">
-                    <option value="agy-local" selected>Local agy</option>
+                    <option value="auto" selected>Auto (Universal LLM)</option>
+                    <option value="hf_router">HF Router</option>
+                    <option value="anthropic">Anthropic</option>
                     <option value="gemini">Gemini</option>
+                    <option value="agy-local">Local agy</option>
+                    <option value="claude-cli">claude-cli</option>
+                    <option value="codex-cli">codex-cli</option>
+                    <option value="gemini-cli">gemini-cli</option>
                   </select>
                 </label>
-                <span id="imgCompilerBackendBadge" class="meta-chip">Local agy</span>
+                <div id="imgThinkingWrap" class="llm-thinking-wrap" style="display:none;" data-surface="img">
+                  <span id="imgThinkingLabel">Thinking:</span>
+                  <select id="imgThinkingSelect" aria-label="Image Studio Thinking Effort"></select>
+                  <select id="imgThinkingToggle" aria-label="Image Studio Thinking Toggle" style="display:none;"></select>
+                  <span id="imgThinkingMandatoryNote" class="llm-thinking-mandatory-note" style="display:none;"></span>
+                  <span id="imgManualWireWrap" class="llm-manual-wire-wrap" style="display:none;">
+                    <span>Wire:</span>
+                    <select id="imgManualWireSelect" aria-label="Image Studio Manual Wire Protocol">
+                      <option value="omit" selected>Omit (Model Default)</option>
+                      <option value="reasoning_effort">reasoning_effort</option>
+                      <option value="reasoning_object">reasoning object</option>
+                      <option value="chat_template_kwargs_enable_thinking">chat_template_kwargs.enable_thinking</option>
+                    </select>
+                  </span>
+                  <button id="imgThinkingRefreshBtn" type="button" class="btn-xs btn-ghost" title="Refresh model thinking capabilities">&#8635;</button>
+                </div>
+                <span id="imgCompilerBackendBadge" class="meta-chip">Auto</span>
+              </div>
+              <div id="imgAsyncCompileBar" class="async-compile-bar" role="status" aria-live="polite">
+                <span id="imgAsyncCompileStatus"></span>
               </div>
 
               <div id="imgCompiledPreviewWrap" class="img-compiled-wrap" style="display:none;">
@@ -8801,6 +9139,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             <option value="scenes">scenes</option>
             <option value="assets" selected>assets</option>
             <option value="styles">styles</option>
+            <option value="state_variants">World-Delta State Variant (refs/state_variants/)</option>
           </select>
         </div>
         <div id="imgPromoteSubfolderWrap" class="field">
@@ -8810,6 +9149,30 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             <option value="weapons">weapons</option>
             <option value="vehicles">vehicles</option>
           </select>
+        </div>
+        <div id="imgPromoteStateVariantWrap" class="modal-row-2" style="display:none;">
+          <div class="field">
+            <label for="imgPromoteEntityIdInput">Entity ID</label>
+            <input id="imgPromoteEntityIdInput" class="mono" type="text" placeholder="e.g. sir_aldric" autocomplete="off">
+          </div>
+          <div class="field">
+            <label for="imgPromoteStateHashInput">State Hash (SHA-256 hex)</label>
+            <input id="imgPromoteStateHashInput" class="mono" type="text" placeholder="e.g. a1b2c3d4e5f6" autocomplete="off">
+          </div>
+        </div>
+        <div class="modal-row-2">
+          <div class="field">
+            <label for="imgPromoteProvenanceSelect">Visual Provenance</label>
+            <select id="imgPromoteProvenanceSelect">
+              <option value="" selected>Default (raw_photo)</option>
+              <option value="raw_photo">raw_photo (Photorealistic)</option>
+              <option value="stylized">stylized (Requires Style Label)</option>
+            </select>
+          </div>
+          <div id="imgPromoteStyleLabelWrap" class="field" style="display:none;">
+            <label for="imgPromoteStyleLabelInput">Style Label (Required for stylized)</label>
+            <input id="imgPromoteStyleLabelInput" type="text" placeholder="e.g. claymation, low poly" autocomplete="off">
+          </div>
         </div>
         <div class="field">
           <label for="imgPromoteFilenameInput">Filename (.png)</label>
@@ -8960,71 +9323,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     </div>
   </div>
 
-  <div id="vocSendToClipModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="vocSendToClipModalTitle">
-    <div class="modal-card" style="max-width:520px;">
-      <div class="modal-header">
-        <h2 id="vocSendToClipModalTitle">Send Synthesized Take to Episode Clip</h2>
-        <button id="vocSendCloseBtn" type="button" class="btn-xs btn-ghost" aria-label="Close Send to Episode Clip Modal">&times;</button>
-      </div>
-      <div class="modal-body">
-        <div id="vocSendTakeSummary" class="voc-formula-hint"></div>
-        <div id="vocSendNoClipsNotice" class="voc-asr-banner warn" style="display:none;">
-          No clips exist in the active Episode Studio draft yet. Open Custom Clip Builder to author Clip #1 &mdash; this take will stay staged for 1-click attachment.
-        </div>
-        <div id="vocSendClipFields">
-          <div class="field">
-            <label for="vocSendClipSelect">Target Episode Clip</label>
-            <select id="vocSendClipSelect"></select>
-          </div>
-          <div class="modal-row-2">
-            <div class="field">
-              <label for="vocSendSpeakerSelect">Speaker Slot</label>
-              <select id="vocSendSpeakerSelect"></select>
-            </div>
-            <div class="field">
-              <label for="vocSendStartOffsetInput">Start Offset (sec)</label>
-              <input id="vocSendStartOffsetInput" type="number" min="0" step="0.05" value="0.25">
-            </div>
-          </div>
-        </div>
-      </div>
-      <div class="modal-footer">
-        <button id="vocSendCancelBtn" type="button" class="btn-ghost">Cancel</button>
-        <button id="vocSendOpenBuilderBtn" type="button" class="btn-blue" style="display:none;">Open Custom Clip Builder</button>
-        <button id="vocSendConfirmBtn" type="button" class="btn-primary">Attach Take &amp; Open Clip</button>
-      </div>
-    </div>
-  </div>
-
-  <div id="kcPickTakeModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="kcPickTakeModalTitle">
-    <div class="modal-card" style="max-width:640px;">
-      <div class="modal-header">
-        <h2 id="kcPickTakeModalTitle">Pick Existing Voice Studio Take (Offline-Capable)</h2>
-        <button id="kcPickTakeCloseBtn" type="button" class="btn-xs btn-ghost" aria-label="Close Pick Existing Take Modal">&times;</button>
-      </div>
-      <div class="modal-body">
-        <div class="modal-row-2">
-          <div class="field">
-            <label for="kcPickTakeVoiceFilter">Filter by Voice</label>
-            <select id="kcPickTakeVoiceFilter"><option value="">All Voices</option></select>
-          </div>
-          <div class="field">
-            <label for="kcPickTakeCharFilter">Filter by Character</label>
-            <select id="kcPickTakeCharFilter"><option value="">All Characters</option></select>
-          </div>
-        </div>
-        <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px;">
-          <input id="kcPickTakeSearchInput" type="text" placeholder="Search spoken line text or voice name..." style="flex:1;">
-          <button id="kcPickTakeRefreshBtn" type="button" class="btn-sm btn-ghost">Refresh</button>
-        </div>
-        <div id="kcPickTakeList" class="kc-pick-take-list"></div>
-      </div>
-      <div class="modal-footer">
-        <button id="kcPickTakeCancelBtn" type="button" class="btn-ghost">Close</button>
-      </div>
-    </div>
-  </div>
-
 <script>
 (() => {{
   const CSRF_TOKEN = {csrf_json};
@@ -9106,6 +9404,11 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }}
     }}
     banner.className = `banner show ${{kind}}`;
+    if (opts && opts.errorCode) {{
+      banner.dataset.errorCode = String(opts.errorCode);
+    }} else {{
+      delete banner.dataset.errorCode;
+    }}
     const hasInteractiveAction = Boolean(opts && (opts.linkUrl || opts.actionLabel));
     const persistent = Boolean(opts && opts.persistent) || kind === "error" || hasInteractiveAction;
     const hideMs = Number(opts && opts.autoHideMs);
@@ -9123,9 +9426,77 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       alertAutoHideTimer = null;
     }}
     const banner = $("alertBanner");
-    if (banner) banner.className = "banner";
+    if (banner) {{
+      banner.className = "banner";
+      delete banner.dataset.errorCode;
+    }}
     const actionsEl = $("alertActions");
     if (actionsEl) actionsEl.textContent = "";
+  }}
+
+  function formatStructuredErrorBannerJS(err, fallbackMsg = "Operation failed.") {{
+    const payload = (err && err.payload && typeof err.payload === "object") ? err.payload : {{}};
+    const details = (payload.details && typeof payload.details === "object") ? payload.details : {{}};
+    const code = String((err && err.code) || payload.code || payload.error_code || "").trim();
+    const status = Number((err && err.status) || payload.status_code || 0);
+
+    if (status === 409 || code === "COLAB_GPU_BUSY") {{
+      const plane = String(payload.blocking_plane || details.blocking_plane || "unknown_plane");
+      const holderObj = payload.holder || details.holder || null;
+      let holderTxt = "";
+      if (holderObj && typeof holderObj === "object") {{
+        const parts = [
+          holderObj.notebook_name || holderObj.notebook || holderObj.owner_entrypoint || holderObj.kind || "",
+          holderObj.session_id ? `session=${{holderObj.session_id}}` : "",
+          holderObj.owner_pid ? `pid=${{holderObj.owner_pid}}` : "",
+          holderObj.channel_id ? `channel=${{holderObj.channel_id}}` : "",
+        ].filter(Boolean);
+        holderTxt = parts.join(" · ") || JSON.stringify(holderObj);
+      }} else if (holderObj) {{
+        holderTxt = String(holderObj);
+      }}
+      const rem = String(payload.remediation || details.remediation || "Wait for the active Colab GPU workload to finish or shut it down cleanly before launching another.");
+      const text = `COLAB_GPU_BUSY (409) · Plane: ${{plane}}${{holderTxt ? ` · Holder: ${{holderTxt}}` : ""}} · Remediation: ${{rem}}`;
+      showAlert(text, "error", {{
+        persistent: true,
+        errorCode: "COLAB_GPU_BUSY",
+        actionLabel: "Check 4-Plane Lock",
+        onAction: async () => {{
+          try {{
+            const lk = await apiFetch("/api/colab/gpu-lock");
+            if (lk && lk.clear) {{
+              showAlert("All 4 Colab GPU exclusivity planes are clear. You can launch now.", "success", {{ autoHideMs: 5000 }});
+            }} else {{
+              formatStructuredErrorBannerJS({{ status: 409, code: "COLAB_GPU_BUSY", payload: lk }}, "Colab GPU is busy.");
+            }}
+          }} catch (e2) {{
+            showAlert((e2 && e2.message) || "Failed to inspect 4-Plane GPU lock.", "error", {{ persistent: true }});
+          }}
+        }},
+      }});
+      return {{ code: "COLAB_GPU_BUSY", text }};
+    }}
+
+    if (code === "MISSING_PREREQUISITE_IMAGES") {{
+      const missing = Array.isArray(payload.missing_images)
+        ? payload.missing_images
+        : (Array.isArray(details.missing_images) ? details.missing_images : []);
+      const summary = missing.slice(0, 6).map((m) => {{
+        if (!m || typeof m !== "object") return String(m);
+        const ci = m.clip_index != null ? `Clip ${{m.clip_index}}` : "";
+        const sl = m.slot != null ? ` <Picture ${{m.slot}}>` : "";
+        const uri = m.gcs_uri || m.object_path || m.ref_id || "";
+        const rsn = m.reason ? ` (${{m.reason}})` : "";
+        return `${{ci}}${{sl}} ${{uri}}${{rsn}}`.trim();
+      }}).join("; ");
+      const text = `MISSING_PREREQUISITE_IMAGES: ${{missing.length || "One or more"}} GCS image(s) missing before Phase 3 GPU boot${{summary ? ` — ${{summary}}` : ""}}`;
+      showAlert(text, "error", {{ persistent: true, errorCode: "MISSING_PREREQUISITE_IMAGES" }});
+      return {{ code: "MISSING_PREREQUISITE_IMAGES", text }};
+    }}
+
+    const msg = (err && err.message) ? String(err.message) : fallbackMsg;
+    showAlert(msg, "error", {{ persistent: true, errorCode: code || undefined }});
+    return {{ code: code || "ERROR", text: msg }};
   }}
 
   function openColabTabWithFallback(colabUrl, preopenedTab) {{
@@ -9281,6 +9652,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       state.status = st;
       updateAuthUI();
       updateGeminiAndModesUI();
+      if (typeof loadLlmProvidersStatus === "function") {{
+        loadLlmProvidersStatus(false).catch(() => {{}});
+      }}
       if (st.gcs_ready) {{
         if (kcState.activeWorkspace !== "batch" && typeof pollBatchBacklogBadge === "function") pollBatchBacklogBadge();
         if (typeof ensureBatchBacklogBadgePoller === "function") ensureBatchBacklogBadgePoller();
@@ -11196,130 +11570,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     return "turbo_8step";
   }}
 
-  const VALID_CLIP_VOICE_MODES_JS = [
-    "voice_swap",
-    "precision_override",
-    "legacy_timbre",
-    "native",
-  ];
-  const VALID_ROOM_ACOUSTICS_PRESETS_JS = [
-    "auto",
-    "subtle_room",
-    "hallway",
-    "outdoor",
-    "dry",
-  ];
-  const ROOM_ACOUSTICS_PRESET_SPECS_JS = {{
-    subtle_room: {{
-      resolved_preset: "subtle_room",
-      display_label: "Subtle Room (Default)",
-      wet_mix: 0.10,
-      highpass_hz: 100,
-      hf_rolloff_hz: 8500,
-      decay_sec: 0.35,
-    }},
-    hallway: {{
-      resolved_preset: "hallway",
-      display_label: "Hallway / Large Indoor",
-      wet_mix: 0.15,
-      highpass_hz: 110,
-      hf_rolloff_hz: 7500,
-      decay_sec: 0.85,
-    }},
-    outdoor: {{
-      resolved_preset: "outdoor",
-      display_label: "Outdoor / Open Air",
-      wet_mix: 0.05,
-      highpass_hz: 90,
-      hf_rolloff_hz: 9500,
-      decay_sec: 0.18,
-    }},
-    dry: {{
-      resolved_preset: "dry",
-      display_label: "Dry (Direct Voice)",
-      wet_mix: 0.0,
-      highpass_hz: 80,
-      hf_rolloff_hz: null,
-      decay_sec: 0.0,
-    }},
-  }};
-  const HALLWAY_SCENE_ACOUSTICS_RE_JS = /\\b(?:hallway|corridor|gym|gymnasium|warehouse|tunnel|stairwell|lobby|cathedral)\\b/i;
-  const OUTDOOR_SCENE_ACOUSTICS_RE_JS = /\\b(?:street|alley|park|beach|forest|outdoor|outdoors|outside|rooftop|courtyard|plaza|field|meadow|flowers?|garden|yard|lawn|hill|mountain|valley|desert|trail|open\\s+air|sky)\\b/i;
-
-  // FS-047 Part 2 SSOT Mirrors: Spoken-Dialogue Detector & Non-Blocking Voice-Reference Hygiene
-  const DIALOGUE_BLOCK_RE_JS = /<\\s*d\\s*>([\\s\\S]*?)<\\s*\\/\\s*d\\s*>/gi;
-  const DIALOGUE_TAG_RE_JS = /<\\s*\\/?\\s*d(?:\\s*>|\\s+[^>]*>|(?=\\s|\\[|$))/gi;
-  const WORD_CHAR_RE_JS = /[\\p{{L}}\\p{{N}}_]/u;
-  const WORD_CHAR_GLOBAL_RE_JS = /[\\p{{L}}\\p{{N}}_]/gu;
-  const DOUBLE_QUOTED_SPEECH_RE_JS = /(?:"([^"\\n]*?[\\p{{L}}\\p{{N}}_][^"\\n]*?)"|\\u201c([^\\u201d\\n]*?[\\p{{L}}\\p{{N}}_][^\\u201d\\n]*?)\\u201d|\\u00ab([^\\u00bb\\n]*?[\\p{{L}}\\p{{N}}_][^\\u00bb\\n]*?)\\u00bb|\\u300c([^\\u300d\\n]*?[\\p{{L}}\\p{{N}}_][^\\u300d\\n]*?)\\u300d|\\u300e([^\\u300f\\n]*?[\\p{{L}}\\p{{N}}_][^\\u300f\\n]*?)\\u300f)/u;
-  const SINGLE_QUOTED_SPEECH_RE_JS = /(?<![\\p{{L}}\\p{{N}}_])['\\u2018](?!\\s|\\d{{2}}s\\b)([^'\\u2019\\n]*?[\\p{{L}}\\p{{N}}_][^'\\u2019\\n]*?)(?<!\\s)['\\u2019](?![\\p{{L}}\\p{{N}}_])/gu;
-  const DIALOGUE_COLON_DIRECTIVE_RE_JS = /\\b(?:say|says|saying|said|yell|yells|yelling|yelled|shout|shouts|shouting|shouted|whisper|whispers|whispering|whispered|ask|asks|asking|asked|reply|replies|replying|replied|exclaim|exclaims|exclaimed|mutter|mutters|muttered|scream|screams|screamed|announce|announces|announced|declare|declares|declared|sing|sings|rap|raps|chant|chants|tell|tells|told|speak|speaks|spoken|dialogue|line|voiceover|vo)\\b[^.\\n]{{0,48}}:\\s*(?=\\S*[\\p{{L}}\\p{{N}}_])/iu;
-  const DIALOGUE_COMMA_VERB_RE_JS = /\\b(?:says|say|said|yells|yell|yelled|shouts|shout|shouted|whispers|whisper|whispered|asks|ask|asked|replies|reply|replied|exclaims|exclaim|exclaimed|mutters|mutter|muttered|screams|scream|screamed|announces|announce|announced|declares|declare|declared|sings|sing)\\b\\s*,\\s*(?!(?:and|but|then|while|as|before|after)\\b)\\S*[\\p{{L}}\\p{{N}}_]/iu;
-  const DIALOGUE_DIRECT_VERB_RE_JS = /\\b(?:says|say|said|yells|yell|yelled|shouts|shout|shouted|whispers|whisper|whispered|mutters|mutter|muttered|exclaims|exclaim|exclaimed|replies|reply|replied|asks|ask|asked|screams|scream|screamed|chants|chant)\\b\\s+([^.;\\n]+)/gi;
-  const NON_SPEECH_VERB_TAIL_STARTERS_JS = new Set([
-    "to", "at", "in", "into", "with", "toward", "towards", "from", "for", "about",
-    "by", "on", "off", "out", "up", "down", "over", "back", "away", "across",
-    "through", "under", "softly", "quietly", "loudly", "angrily", "calmly",
-    "nervously", "excitedly", "enthusiastically", "silently", "wildly", "frantically",
-    "furiously", "gently", "barely", "nothing", "something", "anything", "everything",
-    "and", "but", "or", "while", "as", "before", "after", "then",
-  ]);
+  const VALID_CLIP_VOICE_MODES_JS = ["native"];
+  const RETIRED_CLIP_VOICE_MODES_JS = new Set(["voice_swap", "precision_override", "legacy_timbre"]);
   const RECOMMENDED_VOICE_SWAP_MIN_DURATION_SEC_JS = 6.0;
   const SYNTHETIC_VOICE_ORIGINS_JS = new Set(["designed_voxcpm2", "designed_qwen3"]);
-
-  function hasExplicitSpokenDialogueInputJS(text) {{
-    const raw = String(text || "").trim();
-    if (!raw) return false;
-
-    DIALOGUE_BLOCK_RE_JS.lastIndex = 0;
-    let m;
-    while ((m = DIALOGUE_BLOCK_RE_JS.exec(raw)) !== null) {{
-      const inner = String(m[1] || "").trim();
-      const innerNoLang = inner.replace(/^\\s*\\[\\s*[^\\]]+\\s*\\]\\s*/, "").trim();
-      if (WORD_CHAR_RE_JS.test(innerNoLang)) return true;
-    }}
-
-    const cleaned = raw
-      .replace(DIALOGUE_BLOCK_RE_JS, " ")
-      .replace(DIALOGUE_TAG_RE_JS, " ");
-
-    if (DOUBLE_QUOTED_SPEECH_RE_JS.test(cleaned)) return true;
-
-    SINGLE_QUOTED_SPEECH_RE_JS.lastIndex = 0;
-    while ((m = SINGLE_QUOTED_SPEECH_RE_JS.exec(cleaned)) !== null) {{
-      const inner = String(m[1] || "").trim();
-      const wMatches = inner.match(WORD_CHAR_GLOBAL_RE_JS) || [];
-      if (wMatches.length >= 2 || /[.!?]/.test(inner)) return true;
-    }}
-
-    if (DIALOGUE_COLON_DIRECTIVE_RE_JS.test(cleaned)) return true;
-    if (DIALOGUE_COMMA_VERB_RE_JS.test(cleaned)) return true;
-
-    DIALOGUE_DIRECT_VERB_RE_JS.lastIndex = 0;
-    while ((m = DIALOGUE_DIRECT_VERB_RE_JS.exec(cleaned)) !== null) {{
-      let tail = String(m[1] || "").trim();
-      tail = tail.replace(/^(?:(?:<\\s*(?:Subject|Picture|Audio)\\s+\\d+\\s*>|\\(\\s*S\\d+\\s*\\))\\s*)+/i, "").trim();
-      if (!tail || !WORD_CHAR_RE_JS.test(tail)) continue;
-      const mw = tail.match(/^([A-Za-z']+)/);
-      if (mw && NON_SPEECH_VERB_TAIL_STARTERS_JS.has(mw[1].toLowerCase())) continue;
-      return true;
-    }}
-
-    return false;
-  }}
-
-  function findVoiceDocByIdJS(vid) {{
-    const clean = String(vid || "").trim();
-    if (!clean) return null;
-    const pools = [];
-    if (typeof kcState !== "undefined" && Array.isArray(kcState.voices)) pools.push(kcState.voices);
-    if (typeof vocState !== "undefined" && Array.isArray(vocState.voices)) pools.push(vocState.voices);
-    for (const pool of pools) {{
-      const found = pool.find((v) => v && String(v.voice_id || "").trim() === clean);
-      if (found) return found;
-    }}
-    return null;
-  }}
 
   function evaluateVoiceRefAdvisoriesJS(voiceDoc, opts = {{}}) {{
     if (!voiceDoc || typeof voiceDoc !== "object") return [];
@@ -11370,7 +11624,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         severity: effSeverity,
         voice_id: vid,
         clip_index: clipIdx,
-        message: `Voice reference '${{label}}' is ${{durVal.toFixed(2)}}s (< ${{RECOMMENDED_VOICE_SWAP_MIN_DURATION_SEC_JS.toFixed(1)}}s recommended for zero-shot Voice Swap; aim for 6–10s of clean speech for stable speaker likeness).`,
+        message: `Voice reference '${{label}}' is ${{durVal.toFixed(2)}}s (< ${{RECOMMENDED_VOICE_SWAP_MIN_DURATION_SEC_JS.toFixed(1)}}s recommended; aim for 6–10s of clean speech for stable speaker likeness).`,
         details: Object.assign({{}}, baseDetails),
       }});
     }}
@@ -11381,7 +11635,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         severity: effSeverity,
         voice_id: vid,
         clip_index: clipIdx,
-        message: `Voice reference '${{label}}' has cleanup_applied=false. Run Voice Studio Audio Hygiene (dereverb + denoise + normalize) on master_ref.wav before zero-shot Voice Swap to prevent background room tone from smearing likeness.`,
+        message: `Voice reference '${{label}}' has cleanup_applied=false. Run Voice Studio Audio Hygiene (dereverb + denoise + normalize) on master_ref.wav.`,
         details: Object.assign({{}}, baseDetails),
       }});
     }}
@@ -11392,7 +11646,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         severity: effSeverity,
         voice_id: vid,
         clip_index: clipIdx,
-        message: `Voice reference '${{label}}' originated from synthetic TTS ('${{originVal}}'). Synthetic takes can reduce zero-shot Voice Swap likeness; consider cleaning a 6–10s sample or using Precision Override to lock the exact pre-recorded Voice Studio take.`,
+        message: `Voice reference '${{label}}' originated from synthetic TTS ('${{originVal}}').`,
         details: Object.assign({{}}, baseDetails),
       }});
     }}
@@ -11429,7 +11683,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     if (!parts.length) return null;
     const prefix = severity === "warning" ? "⚠ " : "ℹ ";
     const tooltipLines = advisories.map((a) => String((a && (a.message || a.code)) || "")).filter(Boolean);
-    tooltipLines.push("(Non-blocking advisory — you can still compile, publish, and render.)");
+    tooltipLines.push("(Non-blocking advisory)");
     return {{
       severity,
       codes,
@@ -11453,236 +11707,17 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     return badge;
   }}
 
-  function renderVoiceRefAdvisoryStripElJS(el, advisories, voiceLabel = "") {{
-    if (!el) return;
-    if (!Array.isArray(advisories) || !advisories.length) {{
-      el.className = "kc-voice-ref-advisory-strip";
-      el.textContent = "";
-      delete el.dataset.advisorySeverity;
-      delete el.dataset.advisoryCodes;
-      return;
-    }}
-    const fmt = formatVoiceRefAdvisoryShortLabelJS(advisories);
-    const sev = (fmt && fmt.severity) || "warning";
-    const codes = (fmt && fmt.codes) || advisories.map((a) => a.code).filter(Boolean);
-    el.className = `kc-voice-ref-advisory-strip show severity-${{sev}}`;
-    el.dataset.advisorySeverity = sev;
-    el.dataset.advisoryCodes = codes.join(",");
-    el.textContent = "";
-    const st = document.createElement("strong");
-    st.textContent = voiceLabel
-      ? `Voice Ref Hygiene (${{voiceLabel}} — Non-Blocking): `
-      : "Voice Ref Hygiene (Non-Blocking): ";
-    el.appendChild(st);
-    const msgText = advisories.map((a) => String(a.message || a.code || "")).filter(Boolean).join(" ");
-    el.appendChild(document.createTextNode(`${{msgText}} Compile and render remain enabled.`));
-  }}
-
-  function formatVoiceModeExplanationJS(voiceMode, opts = {{}}) {{
-    const mode = String(voiceMode || "native").trim().toLowerCase();
-    const options = (opts && typeof opts === "object") ? opts : {{}};
-    const vName = String(options.voiceName || "").trim();
-    const hasRefText = Boolean(options.hasStoredRefText);
-    if (mode === "voice_swap") {{
-      const who = vName ? `'${{vName}}'` : "the attached Voice Studio voice";
-      const refNote = hasRefText
-        ? " (the voice sample's stored original words / ref_text are NOT played)"
-        : " (the voice sample's original words are NOT played)";
-      return {{
-        badgePrefix: "Voice Swap (Default)",
-        headline: "Voice Swap (Default) — sound/timbre only on your typed words",
-        body: `Uses only ${{who}}'s sound/timbre to convert spoken words you type in Clip Situation${{refNote}}. To play an exact pre-recorded Voice Studio recording instead, check Precision Override.`,
-      }};
-    }}
-    if (mode === "precision_override") {{
-      return {{
-        badgePrefix: "Precision Override",
-        headline: "Precision Override — hard-locks an exact pre-recorded Voice Studio take",
-        body: "Locks your exact pre-recorded Voice Studio audio directly into MiniMax-H3 during rendering so both exact words and voice are preserved (20-Step Base recommended; no post-render overlay on freely rendered non-human clips).",
-      }};
-    }}
-    if (mode === "legacy_timbre") {{
-      return {{
-        badgePrefix: "Legacy Timbre (<Audio>)",
-        headline: "Legacy Timbre (<Audio 1..3>) — native audio reference slots",
-        body: "Passes legacy MiniMax-H3 <Audio 1..3> timbre references (<= 15.0s total) directly to the video model.",
-      }};
-    }}
-    return {{
-      badgePrefix: "Native Audio",
-      headline: "Native Audio — MiniMax-H3 built-in speech & sound",
-      body: "Generates native audio from Clip Situation. Attach a Voice on a character chip for Voice Swap (timbre-only on typed words), or check Precision Override to lock an exact pre-recorded Voice Studio recording.",
-    }};
-  }}
-
-  function isClipMissingVoiceSwapDialogueJS(clip, effMode, vsAnalysis) {{
-    if (!clip || effMode !== "voice_swap") return false;
-    if (vsAnalysis && vsAnalysis.conflict) return false;
-    if (clip._serverMissingDialogueError) return true;
-    const sit = String(clip.situation || "").trim();
-    if (sit.length > 0) {{
-      return !hasExplicitSpokenDialogueInputJS(sit);
-    }}
-    return Boolean(clip.needs_recompile && clip.recompile_reason === "spoken_wording_edited");
-  }}
-
-  function normalizeRoomAcousticsPresetJS(raw) {{
-    const s = String(raw || "auto").trim().toLowerCase();
-    return VALID_ROOM_ACOUSTICS_PRESETS_JS.includes(s) ? s : "auto";
-  }}
-
-  function resolveRoomAcousticsPresetJS(raw, sceneText = "") {{
-    const req = normalizeRoomAcousticsPresetJS(raw);
-    let resolvedKey = req;
-    if (req === "auto") {{
-      const txt = String(sceneText || "");
-      if (HALLWAY_SCENE_ACOUSTICS_RE_JS.test(txt)) resolvedKey = "hallway";
-      else if (OUTDOOR_SCENE_ACOUSTICS_RE_JS.test(txt)) resolvedKey = "outdoor";
-      else resolvedKey = "subtle_room";
-    }}
-    const spec = ROOM_ACOUSTICS_PRESET_SPECS_JS[resolvedKey] || ROOM_ACOUSTICS_PRESET_SPECS_JS.subtle_room;
-    return Object.assign({{ requested_preset: req }}, spec);
-  }}
-
-  function resolveClipVoiceModeJS(clipOrInput) {{
-    if (!clipOrInput || typeof clipOrInput !== "object") return "native";
-    if (clipOrInput.precisionOverride === true) return "precision_override";
-    const explicitRaw = clipOrInput.voice_mode !== undefined && clipOrInput.voice_mode !== null
-      ? String(clipOrInput.voice_mode).trim().toLowerCase()
-      : "";
-    if (explicitRaw && VALID_CLIP_VOICE_MODES_JS.includes(explicitRaw)) {{
-      return explicitRaw;
-    }}
-    const dt = clipOrInput.dialogue_track || clipOrInput.dialogueTrack || null;
-    if (dt && typeof dt === "object" && String(dt.mode || "").trim().toLowerCase() === "voice_studio_locked") {{
-      return "precision_override";
-    }}
-    const vs = clipOrInput.voice_swap || clipOrInput.voiceSwap || null;
-    if (
-      vs &&
-      typeof vs === "object" &&
-      (
-        String(vs.voice_id || "").trim() ||
-        String(vs.master_ref_gcs_path || "").trim() ||
-        (Array.isArray(vs.speakers) && vs.speakers.length > 0) ||
-        (Array.isArray(vs.voice_ids) && vs.voice_ids.length > 0)
-      )
-    ) {{
-      return "voice_swap";
-    }}
-    const visRefs = Array.isArray(clipOrInput.references)
-      ? clipOrInput.references
-      : (Array.isArray(clipOrInput.visual_references)
-        ? clipOrInput.visual_references
-        : (Array.isArray(clipOrInput.visualRefs) ? clipOrInput.visualRefs : []));
-    for (const r of visRefs) {{
-      if (!r || typeof r !== "object") continue;
-      const rk = inferRefKindJS(r);
-      const vid = String(r.voice_id || "").trim();
-      if (rk === "person" && vid && r.speaking !== false) {{
-        return "voice_swap";
-      }}
-    }}
-    const vrefs = Array.isArray(clipOrInput.voice_references)
-      ? clipOrInput.voice_references
-      : (Array.isArray(clipOrInput.voiceRefs) ? clipOrInput.voiceRefs : []);
-    if (vrefs.length > 0) return "legacy_timbre";
-    return "native";
-  }}
-
-  function analyzeClipVoiceSwapJS(visualRefs, voiceMode, rawVoiceSwap = null) {{
-    const refs = Array.isArray(visualRefs) ? visualRefs : [];
-    const layout = typeof kcComputeVisualSlotLayout === "function"
-      ? kcComputeVisualSlotLayout(refs)
-      : {{ entries: refs.map((ref, i) => ({{ ref, kind: inferRefKindJS(ref), subjectSlot: i + 1 }})) }};
-    const bindings = [];
-    const distinctIds = [];
-    const pushBinding = (vidRaw, charRef, subjectSlot, charLabel) => {{
-      const vid = String(vidRaw || "").trim();
-      if (!vid) return;
-      if (!distinctIds.includes(vid)) distinctIds.push(vid);
-      if (!bindings.some((b) => b.voice_id === vid && b.character_ref === (charRef || null))) {{
-        bindings.push({{
-          voice_id: vid,
-          character_ref: charRef || null,
-          subject_slot: subjectSlot || null,
-          character_label: charLabel || (charRef ? charRef.split("/").pop() : vid),
-        }});
-      }}
-    }};
-    if (rawVoiceSwap && typeof rawVoiceSwap === "object") {{
-      if (Array.isArray(rawVoiceSwap.voice_ids)) {{
-        rawVoiceSwap.voice_ids.forEach((v) => pushBinding(v, null, null, null));
-      }}
-      if (Array.isArray(rawVoiceSwap.speakers)) {{
-        rawVoiceSwap.speakers.forEach((sp) => {{
-          if (sp && typeof sp === "object" && sp.speaking !== false) {{
-            pushBinding(sp.voice_id, sp.character_ref || null, sp.subject_slot || null, null);
-          }}
-        }});
-      }}
-      if (rawVoiceSwap.voice_id) {{
-        pushBinding(
-          rawVoiceSwap.voice_id,
-          rawVoiceSwap.character_ref || null,
-          rawVoiceSwap.subject_slot || null,
-          null
-        );
-      }}
-    }}
-    (layout.entries || []).forEach((entry) => {{
-      const r = entry.ref;
-      if (!r || entry.kind !== "person") return;
-      if (r.speaking === false) return;
-      const vid = String(r.voice_id || "").trim();
-      if (!vid) return;
-      const cPath = String(r.object_path || r.drive_rel_path || "").trim() || null;
-      const cLbl = String(r.drive_name || r.name || r.label || (cPath ? cPath.split("/").pop() : "") || vid);
-      pushBinding(vid, cPath, entry.subjectSlot, cLbl);
-    }});
-    const effMode = String(voiceMode || "").trim().toLowerCase();
-    return {{
-      distinctVoiceIds: distinctIds,
-      bindings,
-      activeCount: distinctIds.length,
-      conflict: effMode === "voice_swap" && distinctIds.length >= 2,
-      primaryBinding: bindings.length ? bindings[0] : null,
-    }};
-  }}
-
-  function buildVoiceSwapPayloadFromBindingJS(binding) {{
-    if (!binding || !binding.voice_id) return null;
-    const vid = String(binding.voice_id).trim();
-    const vDoc = findVoiceDocByIdJS(vid);
-    const masterPath = (vDoc && (vDoc.master_ref_gcs_path || vDoc.object_path)) || `refs/voices/${{vid}}/master_ref.wav`;
-    const out = {{
-      voice_id: vid,
-      master_ref_gcs_path: masterPath,
-      character_ref: binding.character_ref || (vDoc && vDoc.default_character_ref) || null,
-      subject_slot: binding.subject_slot || null,
-      language: normalizeDialogueTrackLanguageJS((vDoc && vDoc.language) || "English"),
-    }};
-    if (vDoc && vDoc.ref_text) out.ref_text = String(vDoc.ref_text);
-    if (vDoc && vDoc.pitch_shift_semitones !== undefined && vDoc.pitch_shift_semitones !== null) {{
-      out.pitch_shift_semitones = Number(vDoc.pitch_shift_semitones);
-    }}
-    if (vDoc && vDoc.rvc_model_gcs_path) out.rvc_model_gcs_path = String(vDoc.rvc_model_gcs_path);
-    if (vDoc && typeof vDoc.duration_sec === "number" && Number.isFinite(vDoc.duration_sec) && vDoc.duration_sec > 0) {{
-      out.duration_sec = vDoc.duration_sec;
-    }}
-    if (vDoc && typeof vDoc.cleanup_applied === "boolean") {{
-      out.cleanup_applied = vDoc.cleanup_applied;
-    }}
-    if (vDoc && vDoc.origin) {{
-      out.origin = String(vDoc.origin);
-    }}
-    const advs = vDoc
-      ? evaluateVoiceRefAdvisoriesJS(vDoc, {{ voice_id: vid, rvc_model_gcs_path: out.rvc_model_gcs_path || null }})
-      : [];
-    if (advs.length) {{
-      out.voice_ref_advisories = advs;
-    }}
-    return out;
+  function resolveClipRealismLoraActiveJS(clip, profile, effStyle) {{
+    if (effStyle && effStyle.is_stylized) return false;
+    if (!profile || !profile.loraOn) return false;
+    const dialMode = typeof effectiveKcDialogueMode === "function"
+      ? effectiveKcDialogueMode(clip)
+      : ((clip && clip.dialogue_mode) || "non_verbal_only");
+    if (dialMode === "dialogue_allowed") return false;
+    if (clip && Boolean(clip.has_spoken_dialogue)) return false;
+    const pText = String((clip && clip.prompt) || "");
+    if (DIALOGUE_TAG_RE.test(pText)) return false;
+    return true;
   }}
 
   function markClipNeedsRecompileJS(clip, reason = "clip_inputs_modified") {{
@@ -11694,10 +11729,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   function formatRecompileReasonJS(reason) {{
     const code = String(reason || "clip_inputs_modified").trim().toLowerCase();
     const map = {{
-      spoken_wording_edited: "Spoken wording or scene situation was edited after compiling.",
-      voice_mode_changed: "Voice mode changed (Voice Swap / Precision Override / Native).",
-      voice_binding_changed: "Character voice binding changed after compiling.",
-      dialogue_timing_modified: "Precision Override dialogue lines or timing changed.",
+      spoken_wording_edited: "Scene situation or spoken wording was edited after compiling.",
       clip_duration_changed: "Clip duration or chaining changed after compiling.",
       references_modified: "Attached references or retention locks changed after compiling.",
       dialogue_mode_changed: "Clip dialogue setting changed after compiling.",
@@ -11709,119 +11741,20 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   function getDraftBlockingIssuesJS() {{
     const clips = (kcState.draft && Array.isArray(kcState.draft.clips)) ? kcState.draft.clips : [];
     const staleClipIndices = [];
-    const conflictClipIndices = [];
-    const emptyPrecisionIndices = [];
-    const emptyDialogueClipIndices = [];
     clips.forEach((c, idx) => {{
       if (!c || typeof c !== "object") return;
       const ci = Number(c.clip_index || (idx + 1));
       if (c.needs_recompile) staleClipIndices.push(ci);
-      const vm = resolveClipVoiceModeJS(c);
-      const vsa = analyzeClipVoiceSwapJS(c.references || [], vm, c.voice_swap);
-      if (vsa.conflict) conflictClipIndices.push(ci);
-      if (isClipMissingVoiceSwapDialogueJS(c, vm, vsa)) emptyDialogueClipIndices.push(ci);
-      if (vm === "precision_override") {{
-        const lnCnt = (c.dialogue_track && Array.isArray(c.dialogue_track.lines)) ? c.dialogue_track.lines.length : 0;
-        if (lnCnt < 1) emptyPrecisionIndices.push(ci);
-      }}
     }});
     const parts = [];
     if (staleClipIndices.length) {{
       parts.push(`Clip${{staleClipIndices.length > 1 ? "s" : ""}} ${{staleClipIndices.join(", ")}} need${{staleClipIndices.length === 1 ? "s" : ""}} Re-Compile before publishing or rendering.`);
     }}
-    if (conflictClipIndices.length) {{
-      parts.push(`Clip${{conflictClipIndices.length > 1 ? "s" : ""}} ${{conflictClipIndices.join(", ")}} ${{conflictClipIndices.length > 1 ? "have" : "has"}} a multi-speaker Voice Swap conflict (split 1 shot = 1 beat or switch to Precision Override).`);
-    }}
-    if (emptyDialogueClipIndices.length) {{
-      parts.push(`Clip${{emptyDialogueClipIndices.length > 1 ? "s" : ""}} ${{emptyDialogueClipIndices.join(", ")}} ${{emptyDialogueClipIndices.length > 1 ? "have" : "has"}} Voice Swap active with no spoken dialogue in Clip Situation (type spoken words, switch to Precision Override, or mute/unlink voice).`);
-    }}
-    if (emptyPrecisionIndices.length) {{
-      parts.push(`Clip${{emptyPrecisionIndices.length > 1 ? "s" : ""}} ${{emptyPrecisionIndices.join(", ")}} ${{emptyPrecisionIndices.length > 1 ? "have" : "has"}} Precision Override enabled with 0 pre-recorded takes attached.`);
-    }}
     return {{
       staleClipIndices,
-      conflictClipIndices,
-      emptyDialogueClipIndices,
-      emptyPrecisionIndices,
       blocked: parts.length > 0,
       message: parts.join(" "),
     }};
-  }}
-
-  function switchComposerToPrecisionOverrideJS() {{
-    const cc = kcState.customClip;
-    if (!cc) return;
-    cc.precisionOverride = true;
-    cc.voiceRefs = [];
-    cc.legacyTimbreOpen = false;
-    cc.serverEmptyDialogueError = null;
-    ensureComposerDialogueTrackJS();
-    renderCustomClipComposer();
-    clearAlert();
-  }}
-
-  function unlinkComposerVoicesForSilentClipJS() {{
-    const cc = kcState.customClip;
-    if (!cc) return;
-    (cc.visualRefs || []).forEach((vr) => {{
-      if (vr && inferRefKindJS(vr) === "person") {{
-        vr.voice_id = null;
-        vr.speaking = false;
-      }}
-    }});
-    cc.serverEmptyDialogueError = null;
-    renderCustomClipComposer();
-    clearAlert();
-  }}
-
-  function switchClipToPrecisionOverrideJS(clip) {{
-    if (!clip || typeof clip !== "object") return;
-    clip.voice_mode = "precision_override";
-    clip.voice_swap = null;
-    clip.voice_references = [];
-    clip.dialogue_mode = "dialogue_allowed";
-    clip._serverMissingDialogueError = null;
-    ensureClipDialogueTrackJS(clip);
-    if (!kcState.openPrecisionOverrideClipIds) kcState.openPrecisionOverrideClipIds = new Set();
-    kcState.openPrecisionOverrideClipIds.add(Number(clip.clip_index));
-    kcState.openDialogueClipIds.add(Number(clip.clip_index));
-    if (kcState.openLegacyTimbreClipIds) kcState.openLegacyTimbreClipIds.delete(Number(clip.clip_index));
-    markClipNeedsRecompileJS(clip, "voice_mode_changed");
-    syncKcDraftDialogueMode();
-    updatePrecisionOverrideTurboAdvisoryJS();
-    renderKcDraft();
-    clearAlert();
-  }}
-
-  function unlinkClipVoicesForSilentClipJS(clip) {{
-    if (!clip || typeof clip !== "object") return;
-    (clip.references || []).forEach((r) => {{
-      if (r && inferRefKindJS(r) === "person") {{
-        r.voice_id = null;
-        r.speaking = false;
-      }}
-    }});
-    clip.voice_mode = (clip.voice_references && clip.voice_references.length > 0) ? "legacy_timbre" : "native";
-    clip.voice_swap = null;
-    clip._serverMissingDialogueError = null;
-    markClipNeedsRecompileJS(clip, "voice_binding_changed");
-    syncKcDraftDialogueMode();
-    updatePrecisionOverrideTurboAdvisoryJS();
-    renderKcDraft();
-    clearAlert();
-  }}
-
-  function hasAnyPrecisionOverrideActiveJS() {{
-    if (kcState.customClip && kcState.customClip.precisionOverride) return true;
-    const clips = (kcState.draft && Array.isArray(kcState.draft.clips)) ? kcState.draft.clips : [];
-    return clips.some((c) => c && (resolveClipVoiceModeJS(c) === "precision_override" || isDialogueTrackLockedJS(c.dialogue_track)));
-  }}
-
-  function updatePrecisionOverrideTurboAdvisoryJS() {{
-    const el = $("kcPrecisionOverrideTurboAdvisory");
-    if (!el) return;
-    const show = kcState.profileId === "turbo_8step" && hasAnyPrecisionOverrideActiveJS();
-    el.classList.toggle("show", show);
   }}
 
   const KC_FRAME_LADDER = [
@@ -12054,562 +11987,15 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
   function kcExpectedSummaryTaskTags(clip) {{
     const refs = Array.isArray(clip && clip.references) ? clip.references : [];
-    const vrefs = Array.isArray(clip && clip.voice_references) ? clip.voice_references : [];
-    const _dtLocked = Boolean(
-      clip &&
-      clip.dialogue_track &&
-      typeof clip.dialogue_track === "object" &&
-      String(clip.dialogue_track.mode || "").trim().toLowerCase() === "voice_studio_locked"
-    );
     const chained = Boolean(clip && clip.chain_from_previous);
     const layout = kcComputeVisualSlotLayout(refs);
     const hasNormal = layout.subjectCount > 0;
     const hasKf = layout.keyframeSlotsSet.size > 0;
-    const hasVoices = !_dtLocked && vrefs.length > 0;
     const tags = [];
     if (chained) tags.push("video continuation");
     if (hasNormal || (!chained && !hasKf)) tags.push("reference generation");
     if (hasKf) tags.push("keyframe completion");
-    if (hasVoices) tags.push("audio reference");
     return tags;
-  }}
-
-  // FS-043 Part 3: Exact §4.1 Timeline Constants, Character<->Voice Resolver & Prompt Sync
-  const KC_DIALOGUE_STANDALONE_TOKENS = {{ 124: 207, 243: 405, 362: 603 }};
-  const KC_DIALOGUE_CHAINED_TOKENS = {{ 102: 170, 153: 255, 204: 340, 255: 425, 306: 510 }};
-  const KC_DIALOGUE_CHAINED_CANONICAL_NUM_FRAMES = {{ 102: 124, 153: 243, 204: 243, 255: 362, 306: 362 }};
-  const KC_DIALOGUE_TAIL_MARGIN_SEC = 0.15;
-  const MINIMAX_H3_DIALOGUE_LANGUAGES = [
-    "Arabic", "Chinese", "English", "French", "German",
-    "Italian", "Japanese", "Korean", "Portuguese", "Russian", "Spanish",
-  ];
-  const KC_SPEAKER_COLORS = ["#38bdf8", "#a78bfa", "#34d399", "#fbbf24", "#f472b6", "#fb923c"];
-
-  function isDialogueTrackLockedJS(dt) {{
-    return Boolean(
-      dt &&
-      typeof dt === "object" &&
-      String(dt.mode || "").trim().toLowerCase() === "voice_studio_locked"
-    );
-  }}
-
-  function canonicalizeDialogueSpokenTextJS(text) {{
-    let body = String(text || "").trim();
-    if (!body) return "";
-    body = body.replace(/(?:~{{2,}}|[•▪◦])/g, "");
-    body = body.replace(/\\s+/g, " ").trim();
-    if (!body) return "";
-    if (!/[.!?…\\u3002\\uff1f\\uff01]["'\\u201d\\u2019]*$/.test(body)) {{
-      if (/["'\\u201d\\u2019]+$/.test(body)) {{
-        body = body.replace(/(["'\\u201d\\u2019]+)$/, ".$1");
-      }} else {{
-        body = `${{body}}.`;
-      }}
-    }}
-    return body;
-  }}
-
-  function normalizeDialogueTrackLanguageJS(rawLang, spokenText = "") {{
-    const s = String(rawLang || "").trim();
-    const low = s.toLowerCase();
-    if (low === "mandarin" || low === "zh" || low === "zh-cn" || low === "zh-tw") return "Chinese";
-    const exact = MINIMAX_H3_DIALOGUE_LANGUAGES.find((l) => l.toLowerCase() === low);
-    if (exact) return exact;
-    const txt = String(spokenText || "");
-    if (/[\\p{{Script=Hiragana}}\\p{{Script=Katakana}}]/u.test(txt)) return "Japanese";
-    if (/\\p{{Script=Hangul}}/u.test(txt)) return "Korean";
-    if (/\\p{{Script=Han}}/u.test(txt)) return "Chinese";
-    if (/\\p{{Script=Arabic}}/u.test(txt)) return "Arabic";
-    if (/\\p{{Script=Cyrillic}}/u.test(txt)) return "Russian";
-    return "English";
-  }}
-
-  function resolveDialogueTimelineSpecJS(clip) {{
-    const isChained = Boolean(clip && clip.chain_from_previous);
-    const table = isChained ? KC_DIALOGUE_CHAINED_TOKENS : KC_DIALOGUE_STANDALONE_TOKENS;
-    let tf = null;
-    if (isChained) {{
-      const contExt = clip && clip.continuation ? Number(clip.continuation.extension_frames) : NaN;
-      const dtTf = clip && clip.dialogue_track ? Number(clip.dialogue_track.target_frame_count) : NaN;
-      if (Number.isInteger(contExt) && table[contExt]) tf = contExt;
-      else if (Number.isInteger(dtTf) && table[dtTf]) tf = dtTf;
-      else {{
-        const visF = kcVisibleFramesForClip(Number((clip && clip.num_frames) || 124), true, clip && clip.continuation);
-        tf = table[visF] ? visF : 102;
-      }}
-    }} else {{
-      const nf = Number((clip && clip.num_frames) || 124);
-      const dtTf = clip && clip.dialogue_track ? Number(clip.dialogue_track.target_frame_count) : NaN;
-      if (Number.isInteger(nf) && table[nf]) tf = nf;
-      else if (Number.isInteger(dtTf) && table[dtTf]) tf = dtTf;
-      else tf = 124;
-    }}
-    const tAud = Number(table[tf]);
-    const videoDurExact = tf / 24.0;
-    const audioDurExact = tAud / 40.0;
-    const maxSpokenEnd = Number((Math.min(videoDurExact, audioDurExact) - KC_DIALOGUE_TAIL_MARGIN_SEC).toFixed(4));
-    return {{
-      target_frame_count: tf,
-      chain_from_previous: isChained,
-      target_audio_tokens: tAud,
-      video_duration_sec: Number(videoDurExact.toFixed(4)),
-      clip_duration_sec: Number(audioDurExact.toFixed(4)),
-      guide_sample_count: tAud * 800,
-      master_sample_count: tAud * 1200,
-      max_spoken_end_sec: maxSpokenEnd,
-      tail_safety_margin_sec: KC_DIALOGUE_TAIL_MARGIN_SEC,
-      window_frames: isChained ? (KC_CONTINUATION_OVERLAP_FRAMES + tf) : tf,
-      chain_multiplier: isChained ? Math.round(tf / 51) : null,
-    }};
-  }}
-
-  function recommendFittingFrameTierJS(requiredEndSec, chainFromPrevious = false) {{
-    if (typeof requiredEndSec === "boolean") return null;
-    const reqVal = Number(requiredEndSec);
-    if (!Number.isFinite(reqVal) || reqVal < 0) return null;
-    const isChained = Boolean(chainFromPrevious);
-    const table = isChained ? KC_DIALOGUE_CHAINED_TOKENS : KC_DIALOGUE_STANDALONE_TOKENS;
-    const standaloneLabels = {{ 124: "5s (124f)", 243: "10s (243f)", 362: "15s (362f)" }};
-    const keys = Object.keys(table).map((k) => Number(k)).sort((a, b) => a - b);
-    for (const fc of keys) {{
-      const tAud = table[fc];
-      const videoDurExact = fc / 24.0;
-      const audioDurExact = tAud / 40.0;
-      const maxSpokenEnd = Number((Math.min(videoDurExact, audioDurExact) - KC_DIALOGUE_TAIL_MARGIN_SEC).toFixed(4));
-      if (maxSpokenEnd + 1e-6 >= reqVal) {{
-        const mult = isChained ? Math.round(fc / 51) : null;
-        const winF = isChained ? (KC_CONTINUATION_OVERLAP_FRAMES + fc) : fc;
-        const label = isChained
-          ? `Chained m=${{mult}} (+${{fc}}f, window ${{winF}}f)`
-          : (standaloneLabels[fc] || `${{fc}}f`);
-        return {{
-          target_frame_count: fc,
-          chain_from_previous: isChained,
-          target_audio_tokens: tAud,
-          video_duration_sec: Number(videoDurExact.toFixed(4)),
-          clip_duration_sec: Number(audioDurExact.toFixed(4)),
-          max_spoken_end_sec: maxSpokenEnd,
-          tail_safety_margin_sec: KC_DIALOGUE_TAIL_MARGIN_SEC,
-          window_frames: winF,
-          chain_multiplier: mult,
-          preset_label: label,
-          recommended_frame_count: fc,
-          canonical_num_frames: isChained ? (KC_DIALOGUE_CHAINED_CANONICAL_NUM_FRAMES[fc] || 362) : fc,
-        }};
-      }}
-    }}
-    return null;
-  }}
-
-  function applyDialogueClipResizeJS(clip, recSpec) {{
-    if (!clip || !recSpec) return;
-    const isChained = Boolean(recSpec.chain_from_previous);
-    const targetFc = Number(recSpec.target_frame_count || recSpec.recommended_frame_count);
-    const canonicalNf = isChained
-      ? (KC_DIALOGUE_CHAINED_CANONICAL_NUM_FRAMES[targetFc] || Number(recSpec.canonical_num_frames || 362))
-      : targetFc;
-    clip.num_frames = canonicalNf;
-    if (isChained) {{
-      clip.chain_from_previous = true;
-      clip.continuation = {{
-        overlap_frames: KC_CONTINUATION_OVERLAP_FRAMES,
-        extension_frames: targetFc,
-        window_frames: KC_CONTINUATION_OVERLAP_FRAMES + targetFc,
-        overlap_video_tokens: KC_CONTINUATION_OVERLAP_VIDEO_TOKENS,
-        overlap_audio_tokens: KC_CONTINUATION_OVERLAP_AUDIO_TOKENS,
-        seam_video_holdback_frames: KC_CONTINUATION_SEAM_VIDEO_HOLDBACK_FRAMES,
-      }};
-    }} else {{
-      clip.chain_from_previous = false;
-      clip.continuation = null;
-    }}
-    if (clip.dialogue_track && typeof clip.dialogue_track === "object") {{
-      clip.dialogue_track.schema_version = "1.0";
-      clip.dialogue_track.target_frame_count = targetFc;
-      clip.dialogue_track.target_audio_tokens = Number(recSpec.target_audio_tokens);
-      clip.dialogue_track.dialogue_track_hash = null;
-      clip.dialogue_track.assembled_master_48k_gcs_path = null;
-      clip.dialogue_track.assembled_guide_32k_gcs_path = null;
-      clip.dialogue_track.assembled_master_sample_count = null;
-      clip.dialogue_track.assembled_guide_sample_count = null;
-    }}
-    kcClampMiddleFramesForClip(clip.references || [], clip.num_frames, Boolean(clip.chain_from_previous), clip.continuation);
-    reindexKcDraftClips();
-    if (clip.compiled_input_hash || clip.prompt) {{
-      markClipNeedsRecompileJS(clip, "clip_duration_changed");
-    }}
-    const prevKey = String(clip.clip_id || clip.clip_index);
-    if (kcState.assembledPreviewByClip && kcState.assembledPreviewByClip[prevKey]) {{
-      kcState.assembledPreviewByClip[prevKey].errorText = "";
-      kcState.assembledPreviewByClip[prevKey].recommendedTier = null;
-    }}
-    renderKcDraft();
-    if (kcState.builderMode === "custom") renderCustomClipComposer();
-  }}
-
-  function resolveDefaultVoiceForCharacterJS(characterRef) {{
-    const refStr = String(characterRef || "").trim();
-    if (!refStr) return {{ voice: null, conflictCount: 0 }};
-    const pool = (kcState.voices && kcState.voices.length ? kcState.voices : (vocState.voices || []));
-    const matches = pool.filter(
-      (v) => v && v.structured && String(v.default_character_ref || "").trim() === refStr
-    );
-    if (!matches.length) return {{ voice: null, conflictCount: 0 }};
-    matches.sort((a, b) => {{
-      const ua = String(a.updated_at || "");
-      const ub = String(b.updated_at || "");
-      if (ub !== ua) return ub.localeCompare(ua);
-      return String(a.voice_id || "").localeCompare(String(b.voice_id || ""));
-    }});
-    return {{ voice: matches[0], conflictCount: matches.length }};
-  }}
-
-  async function assignVoiceToCharacterInlineJS(nextVoiceId, characterRef, prevVoiceId = null, opts = {{}}) {{
-    const charPath = String(characterRef || "").trim();
-    if (!charPath) return;
-    const cleanNext = String(nextVoiceId || "").trim();
-    const cleanPrev = String(prevVoiceId || "").trim();
-    try {{
-      if (cleanNext) {{
-        await apiFetch(`/api/voice-studio/voices/${{encodeURIComponent(cleanNext)}}`, {{
-          method: "PATCH",
-          headers: {{ "Content-Type": "application/json" }},
-          body: JSON.stringify({{
-            default_character_ref: charPath,
-            clear_previous_owner: true,
-          }}),
-        }});
-        const nowIso = new Date().toISOString();
-        [kcState.voices, vocState.voices].forEach((arr) => {{
-          if (!Array.isArray(arr)) return;
-          arr.forEach((v) => {{
-            if (!v || !v.structured) return;
-            if (v.voice_id === cleanNext) {{
-              v.default_character_ref = charPath;
-              v.updated_at = nowIso;
-            }} else if (v.default_character_ref === charPath) {{
-              v.default_character_ref = null;
-            }}
-          }});
-        }});
-        const linked = (kcState.voices || []).find((v) => v && v.voice_id === cleanNext);
-        const vName = (linked && (linked.display_name || linked.voice_id)) || cleanNext;
-        showAlert(`Linked voice "${{vName}}" to ${{charPath.split("/").pop()}} (saved to voice_meta.json).`, "success", {{ autoHideMs: 3500 }});
-      }} else if (cleanPrev) {{
-        await apiFetch(`/api/voice-studio/voices/${{encodeURIComponent(cleanPrev)}}`, {{
-          method: "PATCH",
-          headers: {{ "Content-Type": "application/json" }},
-          body: JSON.stringify({{ default_character_ref: null }}),
-        }});
-        [kcState.voices, vocState.voices].forEach((arr) => {{
-          if (!Array.isArray(arr)) return;
-          arr.forEach((v) => {{
-            if (v && v.structured && v.voice_id === cleanPrev) {{
-              v.default_character_ref = null;
-            }}
-          }});
-        }});
-        showAlert(`Unlinked voice from ${{charPath.split("/").pop()}}.`, "info", {{ autoHideMs: 3000 }});
-      }}
-      if (!opts.skipRender) {{
-        if (kcState.builderMode === "custom") renderCustomClipComposer();
-        if (kcState.draft) renderKcDraft();
-      }}
-      if (typeof renderVocVoicesList === "function") renderVocVoicesList();
-    }} catch (err) {{
-      showAlert(err.message || "Failed to update character voice binding.", "error");
-    }}
-  }}
-
-  function createInlineCharVoiceBadgeJS(personRef, opts = {{}}) {{
-    const charPath = String((personRef && (personRef.object_path || personRef.drive_rel_path)) || "").trim();
-    const defaultLinked = resolveDefaultVoiceForCharacterJS(charPath).voice;
-    const hasExplicitChipVoice = Boolean(
-      personRef && Object.prototype.hasOwnProperty.call(personRef, "voice_id")
-    );
-    const activeVoiceId = opts.currentVoiceId !== undefined
-      ? String(opts.currentVoiceId || "").trim()
-      : (hasExplicitChipVoice
-        ? String(personRef.voice_id || "").trim()
-        : String((defaultLinked && defaultLinked.voice_id) || "").trim());
-
-    const wrap = document.createElement("span");
-    wrap.className = `kc-char-voice-wrap ${{activeVoiceId ? "" : "unbound"}}`.trim();
-    wrap.dataset.charVoiceBadge = charPath;
-    wrap.addEventListener("click", (ev) => ev.stopPropagation());
-
-    const lbl = document.createElement("span");
-    lbl.textContent = "Voice:";
-    wrap.appendChild(lbl);
-
-    const sel = document.createElement("select");
-    sel.className = "kc-char-voice-select";
-    sel.dataset.charRef = charPath;
-    sel.setAttribute("aria-label", `Voice for ${{(personRef && (personRef.drive_name || personRef.name || personRef.label)) || charPath}}`);
-    const noneOpt = document.createElement("option");
-    noneOpt.value = "";
-    noneOpt.textContent = "None / Native";
-    if (!activeVoiceId) noneOpt.selected = true;
-    sel.appendChild(noneOpt);
-
-    const structuredVoices = (kcState.voices || []).filter((v) => v && v.structured && v.voice_id);
-    structuredVoices.forEach((v) => {{
-      const opt = document.createElement("option");
-      opt.value = v.voice_id;
-      const dName = v.display_name || v.voice_label || v.voice_id;
-      const durBit = Number(v.duration_sec) > 0 ? ` (${{Number(v.duration_sec).toFixed(1)}}s)` : "";
-      opt.textContent = `${{dName}}${{durBit}}`;
-      if (activeVoiceId && activeVoiceId === v.voice_id) opt.selected = true;
-      sel.appendChild(opt);
-    }});
-
-    sel.addEventListener("change", (ev) => {{
-      ev.stopPropagation();
-      const nextVid = String(sel.value || "").trim();
-      const prevVid = activeVoiceId || null;
-      if (typeof opts.onSelect === "function") {{
-        opts.onSelect(nextVid, prevVid);
-        if (nextVid && opts.persistDefault !== false) {{
-          assignVoiceToCharacterInlineJS(nextVid, charPath, prevVid, {{ skipRender: true }});
-        }}
-      }} else if (opts.persistDefault !== false) {{
-        assignVoiceToCharacterInlineJS(nextVid, charPath, prevVid, {{ skipRender: false }});
-      }}
-    }});
-    wrap.appendChild(sel);
-    if (activeVoiceId) {{
-      const activeVoiceDoc = findVoiceDocByIdJS(activeVoiceId);
-      const advBadge = activeVoiceDoc ? createVoiceRefAdvisoryBadgeElJS(activeVoiceDoc, {{ voice_id: activeVoiceId }}) : null;
-      if (advBadge) wrap.appendChild(advBadge);
-    }}
-    return wrap;
-  }}
-
-  function computeDialogueLinesMetricsJS(clip) {{
-    const spec = resolveDialogueTimelineSpecJS(clip);
-    const layout = kcComputeVisualSlotLayout((clip && clip.references) || []);
-    const personByPath = new Map();
-    layout.entries.forEach((e) => {{
-      if (e.subjectSlot !== null && e.kind === "person") {{
-        const p = String(e.ref.object_path || e.ref.drive_rel_path || "").trim();
-        if (p) personByPath.set(p, {{ subjectSlot: e.subjectSlot, name: e.ref.drive_name || e.ref.name || e.ref.label || p, ref: e.ref }});
-      }}
-    }});
-    const rawLines = (clip && clip.dialogue_track && Array.isArray(clip.dialogue_track.lines))
-      ? clip.dialogue_track.lines
-      : [];
-    const indexed = rawLines.map((ln, origIdx) => ({{ ln, origIdx }}));
-    indexed.sort((a, b) => {{
-      const sa = Number(a.ln.start_offset_sec || 0);
-      const sb = Number(b.ln.start_offset_sec || 0);
-      if (sa !== sb) return sa - sb;
-      return a.origIdx - b.origIdx;
-    }});
-    const speakerTagByKey = new Map();
-    let nextSpeakerOrd = 1;
-    const items = indexed.map(({{ ln, origIdx }}) => {{
-      const isNarr = String(ln.speaker_type || "").toLowerCase() === "off_screen_narrator" || !ln.character_ref;
-      const charRef = isNarr ? null : String(ln.character_ref || "").trim();
-      const spkKey = isNarr ? "off_screen_narrator" : `character:${{charRef}}`;
-      if (!speakerTagByKey.has(spkKey)) {{
-        speakerTagByKey.set(spkKey, `S${{nextSpeakerOrd}}`);
-        nextSpeakerOrd += 1;
-      }}
-      const speakerTag = speakerTagByKey.get(spkKey);
-      const personInfo = !isNarr ? (personByPath.get(charRef) || null) : null;
-      const missingCharacter = !isNarr && !personInfo;
-      const startSec = Math.max(0, Number(ln.start_offset_sec || 0));
-      const durSec = Math.max(0, Number(ln.duration_sec || 0));
-      const endSec = Number((startSec + durSec).toFixed(4));
-      return {{
-        ln,
-        origIdx,
-        isNarr,
-        charRef,
-        spkKey,
-        speakerTag,
-        speakerColor: KC_SPEAKER_COLORS[(parseInt(speakerTag.slice(1), 10) - 1) % KC_SPEAKER_COLORS.length],
-        personInfo,
-        missingCharacter,
-        startSec,
-        durSec,
-        endSec,
-        overlapsWith: [],
-        compoundTag: null,
-      }};
-    }});
-    for (let i = 0; i < items.length; i++) {{
-      const overlapTags = new Set([items[i].speakerTag]);
-      for (let j = 0; j < items.length; j++) {{
-        if (i === j) continue;
-        if (items[i].startSec < items[j].endSec - 1e-4 && items[j].startSec < items[i].endSec - 1e-4) {{
-          items[i].overlapsWith.push(items[j].speakerTag);
-          overlapTags.add(items[j].speakerTag);
-        }}
-      }}
-      if (items[i].overlapsWith.length > 0) {{
-        const orderedTags = Array.from(overlapTags).sort((a, b) => parseInt(a.slice(1), 10) - parseInt(b.slice(1), 10));
-        items[i].compoundTag = `(${{orderedTags.join(",")}})`;
-      }}
-    }}
-    const totalSpokenEndSec = items.length ? Math.max(...items.map((x) => x.endSec)) : 0;
-    const fits = totalSpokenEndSec <= (spec.max_spoken_end_sec + 1e-6);
-    const excessSec = fits ? 0 : Number((totalSpokenEndSec - spec.max_spoken_end_sec).toFixed(4));
-    const headroomSec = fits ? Number((spec.max_spoken_end_sec - totalSpokenEndSec).toFixed(4)) : 0;
-    const recommendedTier = fits ? null : recommendFittingFrameTierJS(totalSpokenEndSec, spec.chain_from_previous);
-    const missingSpeakers = items.filter((x) => x.missingCharacter);
-    return {{
-      spec,
-      items,
-      personByPath,
-      totalSpokenEndSec,
-      fits,
-      excessSec,
-      headroomSec,
-      recommendedTier,
-      missingSpeakers,
-    }};
-  }}
-
-  function ensureClipDialogueTrackJS(clip) {{
-    if (!clip || typeof clip !== "object") return null;
-    const spec = resolveDialogueTimelineSpecJS(clip);
-    if (!clip.dialogue_track || typeof clip.dialogue_track !== "object") {{
-      clip.dialogue_track = {{
-        schema_version: "1.0",
-        mode: "voice_studio_locked",
-        audio_policy: "studio_dialogue_only",
-        target_frame_count: spec.target_frame_count,
-        target_audio_tokens: spec.target_audio_tokens,
-        lines: [],
-      }};
-    }} else {{
-      clip.dialogue_track.schema_version = "1.0";
-      clip.dialogue_track.mode = "voice_studio_locked";
-      clip.dialogue_track.audio_policy = clip.dialogue_track.audio_policy || "studio_dialogue_only";
-      clip.dialogue_track.target_frame_count = spec.target_frame_count;
-      clip.dialogue_track.target_audio_tokens = spec.target_audio_tokens;
-      if (!Array.isArray(clip.dialogue_track.lines)) clip.dialogue_track.lines = [];
-    }}
-    // EC-09 mutual exclusion: clear legacy <Audio 1..3> refs & force dialogue_allowed
-    clip.voice_references = [];
-    clip.dialogue_mode = "dialogue_allowed";
-    return clip.dialogue_track;
-  }}
-
-  function invalidateDialogueTrackAssemblyJS(clip) {{
-    if (!clip || !clip.dialogue_track || typeof clip.dialogue_track !== "object") return;
-    clip.dialogue_track.dialogue_track_hash = null;
-    clip.dialogue_track.assembled_master_48k_gcs_path = null;
-    clip.dialogue_track.assembled_guide_32k_gcs_path = null;
-    clip.dialogue_track.assembled_master_sample_count = null;
-    clip.dialogue_track.assembled_guide_sample_count = null;
-  }}
-
-  function ensureComposerDialogueTrackJS() {{
-    const cc = kcState.customClip;
-    const isChained = Boolean(cc.chainFromPrevious) && Boolean(kcState.draft && Array.isArray(kcState.draft.clips) && kcState.draft.clips.length > 0);
-    const visFrames = kcVisibleFramesForClip(Number(cc.frames || 124), isChained);
-    const spec = resolveDialogueTimelineSpecJS({{
-      num_frames: Number(cc.frames || 124),
-      chain_from_previous: isChained,
-      continuation: isChained ? kcResolveContinuation(Number(cc.frames || 124), true) : null,
-    }});
-    if (!cc.dialogueTrack || typeof cc.dialogueTrack !== "object") {{
-      cc.dialogueTrack = {{
-        schema_version: "1.0",
-        mode: "voice_studio_locked",
-        audio_policy: "studio_dialogue_only",
-        target_frame_count: spec.target_frame_count || visFrames,
-        target_audio_tokens: spec.target_audio_tokens,
-        lines: [],
-      }};
-    }} else {{
-      cc.dialogueTrack.schema_version = "1.0";
-      cc.dialogueTrack.mode = "voice_studio_locked";
-      cc.dialogueTrack.audio_policy = cc.dialogueTrack.audio_policy || "studio_dialogue_only";
-      cc.dialogueTrack.target_frame_count = spec.target_frame_count || visFrames;
-      cc.dialogueTrack.target_audio_tokens = spec.target_audio_tokens;
-      if (!Array.isArray(cc.dialogueTrack.lines)) cc.dialogueTrack.lines = [];
-    }}
-    return cc.dialogueTrack;
-  }}
-
-  function attachTakeToClipDialogueTrackJS(clip, take, opts = {{}}) {{
-    if (!take || !take.gcs_object_path) return;
-    const isComposerTarget = opts.targetKind === "composer";
-    let dt = null;
-    let wasPrecision = false;
-    if (isComposerTarget) {{
-      kcState.customClip.precisionOverride = true;
-      kcState.customClip.voiceRefs = [];
-      dt = ensureComposerDialogueTrackJS();
-    }} else {{
-      if (!clip) return;
-      wasPrecision = resolveClipVoiceModeJS(clip) === "precision_override";
-      clip.voice_mode = "precision_override";
-      clip.voice_swap = null;
-      clip.voice_references = [];
-      clip.dialogue_mode = "dialogue_allowed";
-      dt = ensureClipDialogueTrackJS(clip);
-    }}
-    if (!dt) return;
-    if (dt.lines.length >= 16) {{
-      showAlert("Maximum 16 dialogue lines per clip reached.", "warn");
-      return;
-    }}
-    let startOff = (opts.startOffsetSec !== undefined && opts.startOffsetSec !== null && Number.isFinite(Number(opts.startOffsetSec)))
-      ? Math.max(0, Number(opts.startOffsetSec))
-      : null;
-    if (startOff === null) {{
-      if (!dt.lines.length) {{
-        startOff = 0.25;
-      }} else {{
-        let maxEnd = 0;
-        dt.lines.forEach((ln) => {{
-          const e = Number(ln.end_offset_sec || (Number(ln.start_offset_sec || 0) + Number(ln.duration_sec || 0)));
-          if (Number.isFinite(e) && e > maxEnd) maxEnd = e;
-        }});
-        startOff = Number((maxEnd + 0.30).toFixed(2));
-      }}
-    }}
-    const durSec = Math.max(0.05, Number(take.duration_sec || 0));
-    const endOff = Number((startOff + durSec).toFixed(4));
-    const spkType = opts.speakerType === "off_screen_narrator" || !opts.characterRef ? "off_screen_narrator" : "character";
-    const spokenText = String(opts.spokenText || take.spoken_text || "Spoken line.").trim();
-    const lang = normalizeDialogueTrackLanguageJS(opts.language || take.language || "English", spokenText);
-    const nextIdx = dt.lines.length + 1;
-    dt.lines.push({{
-      line_id: `line_${{String(nextIdx).padStart(2, "0")}}`,
-      speaker_type: spkType,
-      character_ref: spkType === "character" ? String(opts.characterRef).trim() : null,
-      voice_id: take.voice_id || null,
-      take_id: take.take_id || null,
-      audio_gcs_path: String(take.gcs_object_path).trim(),
-      spoken_text: spokenText,
-      language: lang,
-      start_offset_sec: Number(startOff.toFixed(3)),
-      duration_sec: Number(durSec.toFixed(4)),
-      end_offset_sec: endOff,
-      gain_db: 0.0,
-      source_sample_rate: Number(take.sample_rate || 48000),
-      preview_url: take.preview_url || buildVocMediaUrl(take.gcs_object_path),
-    }});
-    if (isComposerTarget) {{
-      updatePrecisionOverrideTurboAdvisoryJS();
-      renderCustomClipComposer();
-      return;
-    }}
-    invalidateDialogueTrackAssemblyJS(clip);
-    kcState.attachingVoiceClipIndex = null;
-    if (kcState.openLegacyTimbreClipIds) kcState.openLegacyTimbreClipIds.delete(Number(clip.clip_index));
-    if (kcState.openPrecisionOverrideClipIds) kcState.openPrecisionOverrideClipIds.add(Number(clip.clip_index));
-    kcState.openDialogueClipIds.add(Number(clip.clip_index));
-    markClipNeedsRecompileJS(clip, wasPrecision ? "dialogue_timing_modified" : "voice_mode_changed");
-    syncKcDraftDialogueMode();
-    syncKcDraftAssetsAndMusic();
-    updatePrecisionOverrideTurboAdvisoryJS();
-    renderKcDraft();
   }}
 
   function kcClampMiddleFramesForClip(refs, frames, chained, existingCont = null) {{
@@ -12710,7 +12096,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     builderMode: "montage",
     customClip: {{
       visualRefs: [],
-      voiceRefs: [],
       pickerTab: "people",
       frames: 124,
       cameraStyleId: "",
@@ -12718,35 +12103,16 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       verbatim: false,
       dialogueMode: "non_verbal_only",
       dialogueTouched: false,
-      precisionOverride: false,
-      dialogueTrack: null,
-      roomAcousticsPreset: "auto",
-      legacyTimbreOpen: false,
       compiling: false,
-      ec16Notice: "",
-      serverEmptyDialogueError: null,
+      activeCompileJobId: null,
     }},
-    openDialogueClipIds: new Set(),
-    openPrecisionOverrideClipIds: new Set(),
-    openLegacyTimbreClipIds: new Set(),
-    roomAcousticsPresets: [
-      {{ id: "auto", display_label: "Auto / Subtle Room", is_default: true }},
-      {{ id: "subtle_room", display_label: "Subtle Room (Default)", is_default: false }},
-      {{ id: "hallway", display_label: "Hallway / Large Indoor", is_default: false }},
-      {{ id: "outdoor", display_label: "Outdoor / Open Air", is_default: false }},
-      {{ id: "dry", display_label: "Dry (Direct Voice)", is_default: false }},
-    ],
-    dialogueTakesCache: [],
-    pickTakeTarget: null,
-    pendingDialogueTake: null,
-    inlineGenByClip: {{}},
-    assembledPreviewByClip: {{}},
     batchQueueing: false,
     profileId: "turbo_8step",
     clipCount: 6,
     multiScenario: true,
     level2Enabled: true,
-    backend: "agy-local",
+    backend: "auto",
+    activeCompileJobId: null,
     autopilot: false,
     people: [],
     assets: [],
@@ -12762,7 +12128,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     selectedItemIds: [],
     selectedSetIds: [],
     selectedStyleIds: [],
-    selectedVoices: [],
     excludedSubjectIds: [],
     excludedSetIds: [],
     excludedItemIds: [],
@@ -12787,7 +12152,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     selectedMusicId: null,
     draft: null,
     attachingClipIndex: null,
-    attachingVoiceClipIndex: null,
     compiling: false,
     colabLaunching: false,
     colabStatus: null,
@@ -12818,7 +12182,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     retentionMode: "auto",
     swapStyle: "true_replace",
     promptMode: "refined",
-    backend: "agy-local",
+    backend: "auto",
+    activeCompileJobId: null,
     instruction: DEFAULT_SWAP_INSTRUCTION,
     compiledPrompt: "",
     samTarget: "person",
@@ -12846,30 +12211,11 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
   function getCustomClipEffectiveDialogueMode() {{
     const cc = kcState.customClip || {{}};
-    const vm = resolveClipVoiceModeJS({{
-      references: cc.visualRefs || [],
-      voice_references: cc.voiceRefs || [],
-      dialogue_track: cc.dialogueTrack || null,
-      precisionOverride: Boolean(cc.precisionOverride),
-    }});
-    if (vm === "voice_swap" || vm === "precision_override" || vm === "legacy_timbre") {{
-      return "dialogue_allowed";
-    }}
     return cc.dialogueMode || kcState.dialogueMode || "non_verbal_only";
   }}
 
   function effectiveKcDialogueMode(clip = null) {{
     if (clip && typeof clip === "object") {{
-      const vm = resolveClipVoiceModeJS(clip);
-      if (vm === "voice_swap" || vm === "precision_override" || vm === "legacy_timbre") {{
-        return "dialogue_allowed";
-      }}
-      if (isDialogueTrackLockedJS(clip.dialogue_track)) {{
-        return "dialogue_allowed";
-      }}
-      if (Array.isArray(clip.voice_references) && clip.voice_references.length > 0) {{
-        return "dialogue_allowed";
-      }}
       if (clip.dialogue_mode === "dialogue_allowed" || clip.dialogue_mode === "non_verbal_only") {{
         return clip.dialogue_mode;
       }}
@@ -12880,7 +12226,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         ? "dialogue_allowed"
         : "non_verbal_only";
     }}
-    if ((kcState.selectedVoices || []).length > 0) return "dialogue_allowed";
     return kcState.dialogueMode || "non_verbal_only";
   }}
 
@@ -12888,14 +12233,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     if (kcState.draft && Array.isArray(kcState.draft.clips) && kcState.draft.clips.length > 0) {{
       const total = kcState.draft.clips.length;
       let onCount = 0;
-      let voiceOnCount = 0;
       for (const c of kcState.draft.clips) {{
-        if (effectiveKcDialogueMode(c) === "dialogue_allowed") {{
-          onCount++;
-          if (Array.isArray(c && c.voice_references) && c.voice_references.length > 0) {{
-            voiceOnCount++;
-          }}
-        }}
+        if (effectiveKcDialogueMode(c) === "dialogue_allowed") onCount++;
       }}
       const offCount = total - onCount;
       if (onCount > 0 && offCount > 0) {{
@@ -12908,27 +12247,22 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         }};
       }}
       if (onCount === total) {{
-        const autoVoice = voiceOnCount === total && kcState.dialogueMode === "non_verbal_only";
         return {{
           isMixed: false,
           onCount,
           offCount: 0,
           total,
-          label: autoVoice ? "Dialogue ON (Auto via Voice)" : "Dialogue ON",
+          label: "Dialogue ON",
         }};
       }}
       return {{ isMixed: false, onCount: 0, offCount: total, total, label: "Dialogue OFF" }};
-    }}
-    const hasSelectedVoices = (kcState.selectedVoices || []).length > 0;
-    if (hasSelectedVoices && kcState.dialogueMode === "non_verbal_only") {{
-      return {{ isMixed: false, onCount: 0, offCount: 0, total: 0, label: "Dialogue ON (Auto via Voice)" }};
     }}
     return {{
       isMixed: false,
       onCount: 0,
       offCount: 0,
       total: 0,
-      label: (hasSelectedVoices || kcState.dialogueMode === "dialogue_allowed") ? "Dialogue ON" : "Dialogue OFF",
+      label: kcState.dialogueMode === "dialogue_allowed" ? "Dialogue ON" : "Dialogue OFF",
     }};
   }}
 
@@ -13064,6 +12398,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     if (!isImg && typeof pauseImageStudioPolling === "function") pauseImageStudioPolling();
     if (!isVoc && typeof pauseVoiceStudioPolling === "function") pauseVoiceStudioPolling();
     if (!isBatch && typeof pauseBatchBacklogPolling === "function") pauseBatchBacklogPolling();
+    if (!isKc && typeof pauseDirectorRoomPolling === "function") pauseDirectorRoomPolling();
     if (isBatch) {{
       if (typeof enterBatchBacklogWorkspace === "function") enterBatchBacklogWorkspace();
     }} else if (isImg) {{
@@ -13172,13 +12507,13 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       else delete kcState.draft.render_profile.quantization;
       kcState.draft.render_profile.notebook_name = p.notebookName;
     }}
+    const effStyleSync = getActiveEpisodeVisualStyleJS();
     for (const clip of kcState.draft.clips) {{
       if (!clip || typeof clip.prompt !== "string") continue;
-      const clipVMode = resolveClipVoiceModeJS(clip);
-      const clipLocked = isDialogueTrackLockedJS(clip.dialogue_track) || clipVMode === "precision_override";
-      const clipIsTalking = clipLocked || clipVMode === "voice_swap" || effectiveKcDialogueMode(clip) === "dialogue_allowed";
+      const loraActive = resolveClipRealismLoraActiveJS(clip, p, effStyleSync);
+      clip.realism_lora_active = loraActive;
       const refPrefix = `[${{kcExpectedSummaryTaskTags(clip).join(" + ")}}]`;
-      if (!p.loraOn || clipIsTalking) {{
+      if (!loraActive) {{
         clip.prompt = clip.prompt.replace(/\\br34l1sm\\b[\\.,:]*[ \\t]*/gi, "").trim();
       }} else if (!/\\br34l1sm\\b/i.test(clip.prompt)) {{
         const sections = parseRef2vaSections(clip.prompt);
@@ -13231,306 +12566,65 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   }}
 
   function setKcBuilderMode(mode, opts = {{}}) {{
-    const nextMode = mode === "custom" ? "custom" : "montage";
-    if (nextMode !== kcState.builderMode && !opts.skipConfirm && kcState.draft && Array.isArray(kcState.draft.clips) && kcState.draft.clips.length > 0) {{
+    const nextMode = mode === "custom" ? "custom" : (mode === "director" ? "director" : "montage");
+    if (nextMode !== kcState.builderMode && !opts.skipConfirm && nextMode !== "director" && kcState.builderMode !== "director" && kcState.draft && Array.isArray(kcState.draft.clips) && kcState.draft.clips.length > 0) {{
       const ok = window.confirm(`Switch to ${{nextMode === "custom" ? "Custom Clip Builder" : "Seed Bank Montage"}}? Your current draft has ${{kcState.draft.clips.length}} clip(s) — keep them or cancel to stay.`);
       if (!ok) return;
     }}
     kcState.builderMode = nextMode;
     const isCustom = nextMode === "custom";
+    const isMontage = nextMode === "montage";
+    const isDirector = nextMode === "director";
     if ($("kcBuilderModeCustomBtn")) {{
       $("kcBuilderModeCustomBtn").classList.toggle("active", isCustom);
       $("kcBuilderModeCustomBtn").setAttribute("aria-selected", String(isCustom));
     }}
     if ($("kcBuilderModeMontageBtn")) {{
-      $("kcBuilderModeMontageBtn").classList.toggle("active", !isCustom);
-      $("kcBuilderModeMontageBtn").setAttribute("aria-selected", String(!isCustom));
+      $("kcBuilderModeMontageBtn").classList.toggle("active", isMontage);
+      $("kcBuilderModeMontageBtn").setAttribute("aria-selected", String(isMontage));
+    }}
+    if ($("kcBuilderModeDirectorBtn")) {{
+      $("kcBuilderModeDirectorBtn").classList.toggle("active", isDirector);
+      $("kcBuilderModeDirectorBtn").setAttribute("aria-selected", String(isDirector));
     }}
     if ($("kcCustomClipComposer")) $("kcCustomClipComposer").style.display = isCustom ? "flex" : "none";
-    if ($("kcMontageComposerWrap")) $("kcMontageComposerWrap").style.display = isCustom ? "none" : "flex";
+    if ($("kcMontageComposerWrap")) $("kcMontageComposerWrap").style.display = isMontage ? "flex" : "none";
+    if ($("kcDirectorRoomPanel")) $("kcDirectorRoomPanel").style.display = isDirector ? "flex" : "none";
     if ($("kcModePill")) {{
       if (isCustom) {{
         const cnt = (kcState.draft && Array.isArray(kcState.draft.clips)) ? kcState.draft.clips.length : 0;
         $("kcModePill").className = "meta-chip accent-blue";
         $("kcModePill").textContent = kcFormatCustomModePill(cnt);
+      }} else if (isDirector) {{
+        $("kcModePill").className = "meta-chip accent-blue";
+        $("kcModePill").textContent = "Director Production Room";
       }}
+    }}
+    if (!isDirector && typeof pauseDirectorRoomPolling === "function") {{
+      pauseDirectorRoomPolling();
     }}
     renderChannelIdentityAndSettings();
     updateKcComposerButtons();
     if (isCustom) renderCustomClipComposer();
+    if (isDirector && typeof enterDirectorRoomMode === "function") enterDirectorRoomMode();
   }}
 
   function getCustomClipCounts() {{
     const cc = kcState.customClip;
     const visualCount = (cc.visualRefs || []).length;
-    const voiceCount = (cc.voiceRefs || []).length;
-    const voiceDurationSec = (cc.voiceRefs || []).reduce((acc, v) => acc + Math.max(0, Number(v.duration_sec || 0)), 0);
-    const totalCount = visualCount + voiceCount;
     return {{
       visualCount,
-      voiceCount,
-      voiceDurationSec,
-      totalCount,
       visualFull: visualCount >= 9,
-      voiceFull: voiceCount >= 3 || voiceDurationSec >= 15.0,
-      totalFull: totalCount >= 12,
     }};
-  }}
-
-  function populateRoomAcousticsSelectOptionsJS(selEl, selectedVal) {{
-    if (!selEl) return;
-    const normVal = normalizeRoomAcousticsPresetJS(selectedVal);
-    const presets = (Array.isArray(kcState.roomAcousticsPresets) && kcState.roomAcousticsPresets.length)
-      ? kcState.roomAcousticsPresets
-      : [
-        {{ id: "auto", display_label: "Auto / Subtle Room" }},
-        {{ id: "subtle_room", display_label: "Subtle Room (Default)" }},
-        {{ id: "hallway", display_label: "Hallway / Large Indoor" }},
-        {{ id: "outdoor", display_label: "Outdoor / Open Air" }},
-        {{ id: "dry", display_label: "Dry (Direct Voice)" }},
-      ];
-    selEl.textContent = "";
-    presets.forEach((pr) => {{
-      const opt = document.createElement("option");
-      opt.value = pr.id;
-      opt.textContent = pr.display_label || pr.id;
-      if (pr.id === normVal) opt.selected = true;
-      selEl.appendChild(opt);
-    }});
-    selEl.value = normVal;
-  }}
-
-  function renderComposerPrecisionOverridePanelJS() {{
-    const panel = $("ccPrecisionOverridePanel");
-    if (!panel) return;
-    const cc = kcState.customClip;
-    if (!cc.precisionOverride) {{
-      panel.style.display = "none";
-      panel.textContent = "";
-      return;
-    }}
-    panel.style.display = "flex";
-    panel.textContent = "";
-    const dt = ensureComposerDialogueTrackJS();
-    const isChained = Boolean(cc.chainFromPrevious) && Boolean(kcState.draft && Array.isArray(kcState.draft.clips) && kcState.draft.clips.length > 0);
-    const pseudoClip = {{
-      clip_index: ((kcState.draft && Array.isArray(kcState.draft.clips)) ? kcState.draft.clips.length : 0) + 1,
-      num_frames: Number(cc.frames || 124),
-      chain_from_previous: isChained,
-      continuation: isChained ? kcResolveContinuation(Number(cc.frames || 124), true) : null,
-      references: cc.visualRefs || [],
-      dialogue_track: dt,
-    }};
-    const metrics = computeDialogueLinesMetricsJS(pseudoClip);
-    const spec = metrics.spec;
-
-    const headRow = document.createElement("div");
-    headRow.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;";
-    const hTitle = document.createElement("strong");
-    hTitle.style.cssText = "font-size:11.5px;color:#ede9fe;";
-    hTitle.textContent = "Precision Override · Pre-Recorded Voice Studio Lines (Pre-Compile)";
-    const hMeta = document.createElement("span");
-    hMeta.className = "meta-chip";
-    hMeta.textContent = `${{metrics.items.length}} line${{metrics.items.length === 1 ? "" : "s"}} · max ${{spec.max_spoken_end_sec.toFixed(2)}}s`;
-    headRow.appendChild(hTitle);
-    headRow.appendChild(hMeta);
-    panel.appendChild(headRow);
-
-    const addBar = document.createElement("div");
-    addBar.className = "kc-dt-add-bar";
-
-    const spkSel = document.createElement("select");
-    spkSel.setAttribute("aria-label", "Speaker for pre-compile Precision Override line");
-    const ccLayout = kcComputeVisualSlotLayout(cc.visualRefs || []);
-    const attachedPeople = ccLayout.entries.filter((e) => e.subjectSlot !== null && e.kind === "person");
-    attachedPeople.forEach((pe) => {{
-      const cPath = String(pe.ref.object_path || pe.ref.drive_rel_path || "").trim();
-      const opt = document.createElement("option");
-      opt.value = `character:${{cPath}}`;
-      opt.textContent = `<Subject ${{pe.subjectSlot}}> · ${{pe.ref.drive_name || pe.ref.name || pe.ref.label || cPath}}`;
-      spkSel.appendChild(opt);
-    }});
-    const narrOpt = document.createElement("option");
-    narrOpt.value = "off_screen_narrator";
-    narrOpt.textContent = "Off-screen Narrator";
-    spkSel.appendChild(narrOpt);
-
-    const voiceSel = document.createElement("select");
-    voiceSel.setAttribute("aria-label", "Voice filter for pre-compile Precision Override line");
-    const anyVOpt = document.createElement("option");
-    anyVOpt.value = "";
-    anyVOpt.textContent = "Any Voice (filter)";
-    voiceSel.appendChild(anyVOpt);
-    (kcState.voices || []).filter((v) => v && v.structured && v.voice_id).forEach((v) => {{
-      const opt = document.createElement("option");
-      opt.value = v.voice_id;
-      opt.textContent = `${{v.display_name || v.voice_id}}${{Number(v.duration_sec) > 0 ? ` (${{Number(v.duration_sec).toFixed(1)}}s)` : ""}}`;
-      voiceSel.appendChild(opt);
-    }});
-    const syncCompVoice = () => {{
-      const sv = String(spkSel.value || "");
-      if (sv.startsWith("character:")) {{
-        const cPath = sv.slice("character:".length);
-        const matchedRef = (cc.visualRefs || []).find((r) => String(r.object_path || r.drive_rel_path || "").trim() === cPath);
-        const prefVid = (matchedRef && matchedRef.voice_id) || (resolveDefaultVoiceForCharacterJS(cPath).voice && resolveDefaultVoiceForCharacterJS(cPath).voice.voice_id) || "";
-        if (prefVid) {{
-          voiceSel.value = prefVid;
-          return;
-        }}
-      }}
-      voiceSel.value = "";
-    }};
-    syncCompVoice();
-    spkSel.addEventListener("change", syncCompVoice);
-
-    const pickBtn = document.createElement("button");
-    pickBtn.type = "button";
-    pickBtn.className = "btn-xs btn-blue";
-    pickBtn.dataset.action = "composer-pick-existing-take";
-    pickBtn.textContent = "Pick Existing Take";
-    pickBtn.addEventListener("click", () => {{
-      const sv = String(spkSel.value || "off_screen_narrator");
-      const isNarr = sv === "off_screen_narrator";
-      openKcPickTakeModal(null, {{
-        targetKind: "composer",
-        speakerType: isNarr ? "off_screen_narrator" : "character",
-        characterRef: isNarr ? null : sv.slice("character:".length),
-        voiceId: voiceSel.value || null,
-      }});
-    }});
-    addBar.appendChild(spkSel);
-    addBar.appendChild(voiceSel);
-    addBar.appendChild(pickBtn);
-    panel.appendChild(addBar);
-
-    if (!metrics.items.length) {{
-      const hint = document.createElement("div");
-      hint.className = "voc-formula-hint";
-      hint.textContent = "Pick at least 1 pre-recorded Voice Studio take above to compile this clip in Precision Override (Hard Audio Lock) mode.";
-      panel.appendChild(hint);
-      return;
-    }}
-
-    const linesWrap = document.createElement("div");
-    linesWrap.className = "kc-dt-lines";
-    metrics.items.forEach((it, sortedPos) => {{
-      const ln = it.ln;
-      const row = document.createElement("div");
-      row.className = `kc-dt-line-row ${{it.missingCharacter ? "has-error" : ""}}`.trim();
-
-      const top = document.createElement("div");
-      top.className = "kc-dt-line-top";
-      const spkBadge = document.createElement("span");
-      spkBadge.className = "meta-chip";
-      spkBadge.style.borderColor = it.speakerColor;
-      spkBadge.style.color = it.speakerColor;
-      spkBadge.textContent = it.isNarr
-        ? `Off-screen Narrator (${{it.speakerTag}})`
-        : (it.personInfo ? `<Subject ${{it.personInfo.subjectSlot}}> (${{it.speakerTag}}) · ${{it.personInfo.name}}` : `${{String(it.charRef || "").split("/").pop()}} (${{it.speakerTag}})`);
-      const delBtn = document.createElement("button");
-      delBtn.type = "button";
-      delBtn.className = "btn-xs btn-danger";
-      delBtn.textContent = "×";
-      delBtn.title = "Remove pre-compile line";
-      delBtn.addEventListener("click", () => {{
-        dt.lines.splice(it.origIdx, 1);
-        dt.lines.forEach((l, k) => {{ l.line_id = `line_${{String(k + 1).padStart(2, "0")}}`; }});
-        renderCustomClipComposer();
-      }});
-      top.appendChild(spkBadge);
-      top.appendChild(delBtn);
-      row.appendChild(top);
-
-      const txtInp = document.createElement("input");
-      txtInp.type = "text";
-      txtInp.className = "kc-dt-text-input";
-      txtInp.value = ln.spoken_text || "";
-      txtInp.addEventListener("change", () => {{
-        ln.spoken_text = txtInp.value.trim() || "Spoken line.";
-      }});
-      row.appendChild(txtInp);
-
-      const ctrls = document.createElement("div");
-      ctrls.className = "kc-dt-line-controls";
-      const startLbl = document.createElement("label");
-      startLbl.textContent = "Start(s) ";
-      const startInp = document.createElement("input");
-      startInp.type = "number";
-      startInp.step = "0.05";
-      startInp.min = "0";
-      startInp.value = Number(ln.start_offset_sec || 0).toFixed(2);
-      startInp.addEventListener("change", () => {{
-        const v = Math.max(0, Number(startInp.value || 0));
-        ln.start_offset_sec = Number.isFinite(v) ? Number(v.toFixed(3)) : 0;
-        ln.end_offset_sec = Number((ln.start_offset_sec + Number(ln.duration_sec || 0)).toFixed(4));
-        renderCustomClipComposer();
-      }});
-      startLbl.appendChild(startInp);
-      const spanInfo = document.createElement("span");
-      spanInfo.textContent = `→ ${{it.endSec.toFixed(2)}}s (${{it.durSec.toFixed(2)}}s)`;
-      ctrls.appendChild(startLbl);
-      ctrls.appendChild(spanInfo);
-      row.appendChild(ctrls);
-      linesWrap.appendChild(row);
-    }});
-    panel.appendChild(linesWrap);
-
-    const tlMeta = document.createElement("div");
-    tlMeta.className = `kc-dt-timeline-meta ${{metrics.fits ? "fits" : "overflow"}}`;
-    const tlMsg = document.createElement("span");
-    tlMsg.textContent = metrics.fits
-      ? `Fits ${{spec.target_frame_count}}f (${{spec.clip_duration_sec.toFixed(2)}}s) · Ends ${{metrics.totalSpokenEndSec.toFixed(2)}}s`
-      : `OVERFLOW +${{metrics.excessSec.toFixed(2)}}s · Ends ${{metrics.totalSpokenEndSec.toFixed(2)}}s > max ${{spec.max_spoken_end_sec.toFixed(2)}}s`;
-    tlMeta.appendChild(tlMsg);
-    if (!metrics.fits && metrics.recommendedTier) {{
-      const rszBtn = document.createElement("button");
-      rszBtn.type = "button";
-      rszBtn.className = "btn-xs btn-amber";
-      rszBtn.textContent = `Resize Clip to Fit (${{metrics.recommendedTier.preset_label}})`;
-      rszBtn.addEventListener("click", () => {{
-        cc.frames = Number(metrics.recommendedTier.canonical_num_frames || metrics.recommendedTier.target_frame_count || 243);
-        renderCustomClipComposer();
-      }});
-      tlMeta.appendChild(rszBtn);
-    }}
-    panel.appendChild(tlMeta);
   }}
 
   function renderCustomClipComposer() {{
     const cc = kcState.customClip;
-    const effVoiceMode = resolveClipVoiceModeJS({{
-      references: cc.visualRefs || [],
-      voice_references: cc.voiceRefs || [],
-      dialogue_track: cc.dialogueTrack || null,
-      precisionOverride: Boolean(cc.precisionOverride),
-    }});
-    const isStudioVoiceMode = effVoiceMode === "voice_swap" || effVoiceMode === "precision_override";
-    if (isStudioVoiceMode) {{
-      cc.voiceRefs = [];
-      cc.legacyTimbreOpen = false;
-      if (cc.pickerTab === "voices") cc.pickerTab = "people";
-    }} else if (!cc.legacyTimbreOpen && !(cc.voiceRefs || []).length && cc.pickerTab === "voices") {{
-      cc.pickerTab = "people";
-    }}
-    const showLegacyVoiceUi = !isStudioVoiceMode && (Boolean(cc.legacyTimbreOpen) || (cc.voiceRefs || []).length > 0);
-    const vsAnalysis = analyzeClipVoiceSwapJS(cc.visualRefs || [], effVoiceMode);
-
     const counts = getCustomClipCounts();
     const vPill = $("ccVisualCapPill");
-    const aPill = $("ccVoiceCapPill");
-    const tPill = $("ccTotalCapPill");
     if (vPill) {{
       vPill.textContent = `Visual: ${{counts.visualCount}} / 9`;
       vPill.className = `cc-cap-pill ${{counts.visualCount > 9 ? "over-cap" : (counts.visualCount === 9 ? "at-cap" : "")}}`.trim();
-    }}
-    if (aPill) {{
-      aPill.style.display = showLegacyVoiceUi ? "inline-flex" : "none";
-      aPill.textContent = `Voices: ${{counts.voiceCount}} / 3 · ${{counts.voiceDurationSec.toFixed(1)}}s / 15.0s`;
-      aPill.className = `cc-cap-pill ${{(counts.voiceCount > 3 || counts.voiceDurationSec > 15.25) ? "over-cap" : (counts.voiceFull ? "at-cap" : "")}}`.trim();
-    }}
-    if (tPill) {{
-      tPill.textContent = `Total: ${{counts.totalCount}} / 12`;
-      tPill.className = `cc-cap-pill ${{counts.totalCount > 12 ? "over-cap" : (counts.totalCount === 12 ? "at-cap" : "")}}`.trim();
     }}
 
     const strip = $("ccSelectedSlotsStrip");
@@ -13575,10 +12669,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
     if (strip) {{
       strip.textContent = "";
-      if (!cc.visualRefs.length && !cc.voiceRefs.length) {{
+      if (!cc.visualRefs.length) {{
         const hint = document.createElement("span");
         hint.style.cssText = "font-size:11px;color:var(--text-muted);";
-        hint.textContent = "Click GCS references below to assign <Picture 1..K> (1–9 visuals) and bind Voice: directly on each attached character chip.";
+        hint.textContent = "Click GCS references below to assign <Picture 1..K> (1–9 visual refs · Pure Native MiniMax-H3 Audio).";
         strip.appendChild(hint);
       }} else {{
         ccLayout.entries.forEach((entry, idx) => {{
@@ -13714,17 +12808,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             `Retention mode for <Picture ${{entry.pictureSlot}}>`,
           );
           pill.appendChild(ccRetSel);
-          if (kind === "person" && (vr.object_path || vr.drive_rel_path)) {{
-            pill.appendChild(createInlineCharVoiceBadgeJS(vr, {{
-              currentVoiceId: Object.prototype.hasOwnProperty.call(vr, "voice_id") ? (vr.voice_id || "") : undefined,
-              onSelect: (nextVid) => {{
-                vr.voice_id = nextVid || null;
-                vr.speaking = Boolean(nextVid);
-                cc.serverEmptyDialogueError = null;
-                renderCustomClipComposer();
-              }},
-            }}));
-          }}
           const rm = document.createElement("button");
           rm.type = "button";
           rm.className = "ref-pill-rm";
@@ -13732,28 +12815,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           rm.title = "Remove visual reference";
           rm.addEventListener("click", () => {{
             cc.visualRefs = cc.visualRefs.filter((_, j) => j !== idx);
-            cc.serverEmptyDialogueError = null;
             syncVisualStyleAndAutoProfileUI({{ skipComposerRender: true }});
-            renderCustomClipComposer();
-          }});
-          pill.appendChild(rm);
-          strip.appendChild(pill);
-        }});
-        cc.voiceRefs.forEach((ar, idx) => {{
-          const pill = document.createElement("span");
-          pill.className = "ref-pill voice";
-          const st = document.createElement("strong");
-          st.textContent = `<Voice ${{idx + 1}}>`;
-          pill.appendChild(st);
-          const durStr = ar.duration_sec ? ` (${{Number(ar.duration_sec).toFixed(1)}}s)` : "";
-          pill.appendChild(document.createTextNode(` ${{ar.display_name || ar.voice_label || ar.name || ""}}${{durStr}}`));
-          const rm = document.createElement("button");
-          rm.type = "button";
-          rm.className = "ref-pill-rm";
-          rm.textContent = "×";
-          rm.title = "Remove legacy voice reference";
-          rm.addEventListener("click", () => {{
-            cc.voiceRefs = cc.voiceRefs.filter((_, j) => j !== idx);
             renderCustomClipComposer();
           }});
           pill.appendChild(rm);
@@ -13772,113 +12834,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         renderAdvisoryStripContentJS(ccAdv, ccAdvisories);
       }} else if (ccAdv) {{
         renderAdvisoryStripContentJS(ccAdv, []);
-      }}
-    }}
-
-    // EC-05 Multi-Speaker Voice Swap Conflict Warning
-    const warnEl = $("ccMultiSpeakerVoiceSwapWarn");
-    const warnTxt = $("ccMultiSpeakerVoiceSwapText");
-    if (warnEl) {{
-      warnEl.classList.toggle("show", Boolean(vsAnalysis.conflict));
-      if (vsAnalysis.conflict && warnTxt) {{
-        const voiceNames = vsAnalysis.distinctVoiceIds.map((vid) => {{
-          const found = (kcState.voices || []).find((v) => v && v.voice_id === vid);
-          return (found && (found.display_name || found.voice_id)) || vid;
-        }});
-        warnTxt.innerHTML = "";
-        const stEl = document.createElement("strong");
-        stEl.textContent = "Multi-Speaker Voice Swap Conflict (EC-05): ";
-        warnTxt.appendChild(stEl);
-        warnTxt.appendChild(document.createTextNode(
-          `Assigned ${{vsAnalysis.distinctVoiceIds.length}} distinct speaking voices (${{voiceNames.join(", ")}}). Voice Swap handles 1 speaking voice per clip — split into separate clips (1 shot = 1 beat), set non-speaking character's Voice: to None / Native, or switch to Precision Override.`
-        ));
-      }}
-    }}
-
-    // Composer Voice-Mode, Room Acoustics & Precision Override Bar
-    const modeBadge = $("ccVoiceModeBadge");
-    if (modeBadge) {{
-      if (effVoiceMode === "voice_swap") {{
-        modeBadge.className = "kc-voice-mode-badge voice-swap";
-        modeBadge.textContent = "Voice Swap · Auto Timing";
-      }} else if (effVoiceMode === "precision_override") {{
-        modeBadge.className = "kc-voice-mode-badge precision";
-        modeBadge.textContent = "Precision Override · Hard Audio Lock";
-      }} else if (effVoiceMode === "legacy_timbre") {{
-        modeBadge.className = "kc-voice-mode-badge legacy";
-        modeBadge.textContent = "Legacy Timbre (<Audio>)";
-      }} else {{
-        modeBadge.className = "kc-voice-mode-badge";
-        modeBadge.textContent = "Native Audio";
-      }}
-    }}
-    const acWrap = $("ccRoomAcousticsWrap");
-    const acSel = $("ccRoomAcousticsSelect");
-    if (acWrap) {{
-      acWrap.style.display = isStudioVoiceMode ? "inline-flex" : "none";
-    }}
-    if (acSel && isStudioVoiceMode) {{
-      populateRoomAcousticsSelectOptionsJS(acSel, cc.roomAcousticsPreset || "auto");
-    }}
-    const precCheck = $("ccPrecisionOverrideCheck");
-    const precWrap = $("ccPrecisionOverrideWrap");
-    if (precCheck) precCheck.checked = Boolean(cc.precisionOverride);
-    if (precWrap) precWrap.classList.toggle("active", Boolean(cc.precisionOverride));
-
-    // FS-047 Part 2: Plain-English Voice-Mode Clarity & Non-Blocking Voice-Ref Hygiene Strip
-    const primaryVoiceId = (vsAnalysis.primaryBinding && vsAnalysis.primaryBinding.voice_id) || "";
-    const activeVoiceDoc = (effVoiceMode === "voice_swap" && !vsAnalysis.conflict && primaryVoiceId)
-      ? findVoiceDocByIdJS(primaryVoiceId)
-      : null;
-    const activeVoiceName = (activeVoiceDoc && (activeVoiceDoc.display_name || activeVoiceDoc.voice_label || activeVoiceDoc.voice_id)) || primaryVoiceId || "";
-    const activeVoiceHasRefText = Boolean(activeVoiceDoc && String(activeVoiceDoc.ref_text || "").trim());
-    const modeExplainEl = $("ccVoiceModeExplain");
-    if (modeExplainEl) {{
-      const exp = formatVoiceModeExplanationJS(effVoiceMode, {{
-        voiceName: activeVoiceName,
-        hasStoredRefText: activeVoiceHasRefText,
-      }});
-      modeExplainEl.className = `kc-voice-mode-explain mode-${{effVoiceMode.replace(/_/g, "-")}}`;
-      modeExplainEl.textContent = "";
-      const expStrong = document.createElement("strong");
-      expStrong.textContent = `${{exp.headline}}: `;
-      modeExplainEl.appendChild(expStrong);
-      modeExplainEl.appendChild(document.createTextNode(exp.body));
-    }}
-    const ccVoiceAdvStrip = $("ccVoiceRefAdvisoryStrip");
-    if (ccVoiceAdvStrip) {{
-      const activeVoiceAdvisories = activeVoiceDoc
-        ? evaluateVoiceRefAdvisoriesJS(activeVoiceDoc, {{ voice_id: primaryVoiceId }})
-        : [];
-      renderVoiceRefAdvisoryStripElJS(ccVoiceAdvStrip, activeVoiceAdvisories, activeVoiceName);
-    }}
-    const sitLblEl = $("ccSituationLabel");
-    const sitInpEl = $("ccSituationInput");
-    if (sitLblEl && sitInpEl) {{
-      if (effVoiceMode === "voice_swap") {{
-        sitLblEl.textContent = "Clip Situation & Spoken Dialogue (Voice Swap — type what the character says here)";
-        sitInpEl.placeholder = `Describe action AND type the character's spoken words (e.g., <Subject 1> runs forward and yells, "Hold the line!" — the voice sample's original words are NOT played)...`;
-      }} else if (effVoiceMode === "precision_override") {{
-        sitLblEl.textContent = "Clip Situation (Precision Override — describe visual action; exact words come from your locked Voice Studio take)";
-        sitInpEl.placeholder = "Describe the visual action, framing, and expression matching your locked pre-recorded Voice Studio take...";
-      }} else {{
-        sitLblEl.textContent = "Clip Situation (Plain English for THIS clip only)";
-        sitInpEl.placeholder = "Describe what happens in this clip alone (e.g., <Subject 1> accidentally drops <Subject 2> into a neon puddle outside a 24-hour diner)...";
-      }}
-    }}
-
-    renderComposerPrecisionOverridePanelJS();
-
-    const legDisc = $("ccLegacyTimbreDisclosure");
-    if (legDisc) {{
-      if (isStudioVoiceMode) {{
-        legDisc.style.display = "none";
-        legDisc.open = false;
-      }} else {{
-        legDisc.style.display = "block";
-        if (legDisc.open !== Boolean(cc.legacyTimbreOpen)) {{
-          legDisc.open = Boolean(cc.legacyTimbreOpen);
-        }}
       }}
     }}
 
@@ -13906,12 +12861,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }}
     }}
 
-    // Render picker tabs & chips (Legacy Voices tab hidden unless Legacy Timbre expanded)
+    if (cc.pickerTab === "voices") cc.pickerTab = "people";
     document.querySelectorAll("#ccRefPickerTabs button[data-cctab]").forEach((btn) => {{
       const tabKey = btn.dataset.cctab || "people";
-      if (tabKey === "voices") {{
-        btn.style.display = showLegacyVoiceUi ? "inline-flex" : "none";
-      }}
       const active = tabKey === cc.pickerTab;
       btn.className = active ? "btn-xs btn-blue" : "btn-xs btn-ghost";
     }});
@@ -13925,7 +12877,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       else if (tab === "assets") items = (kcState.assets || []).map((x) => Object.assign({{}}, x, {{ _ccKind: x.kind || "prop", _ccCat: "assets" }}));
       else if (tab === "sets") items = (kcState.sets || []).map((x) => Object.assign({{}}, x, {{ _ccKind: "set", _ccCat: "sets" }}));
       else if (tab === "styles") items = (kcState.styles || []).map((x) => Object.assign({{}}, x, {{ _ccKind: "style", _ccCat: "styles" }}));
-      else if (tab === "voices") items = (kcState.voices || []).map((x) => Object.assign({{}}, x, {{ _ccKind: "voice", _ccCat: "voices" }}));
 
       if (!items.length) {{
         const empty = document.createElement("span");
@@ -13934,106 +12885,56 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         grid.appendChild(empty);
       }} else {{
         const selVisIds = new Set(cc.visualRefs.map((x) => x.id));
-        const selVoiceIds = new Set(cc.voiceRefs.map((x) => x.id));
         for (const it of items) {{
-          const isVoice = tab === "voices";
-          const already = isVoice ? selVoiceIds.has(it.id) : selVisIds.has(it.id);
-          const itemDur = Math.max(0, Number(it.duration_sec || 0));
-          const voiceWouldExceedDur = isVoice && !already && (counts.voiceDurationSec + itemDur > 15.25);
-          const disabled = already
-            ? false
-            : (isVoice
-              ? (counts.voiceFull || counts.totalFull || voiceWouldExceedDur)
-              : (counts.visualFull || counts.totalFull));
+          const already = selVisIds.has(it.id);
+          const disabled = already ? false : counts.visualFull;
           const chip = document.createElement("button");
           chip.type = "button";
           chip.className = `cc-ref-chip ${{already ? "selected" : ""}}`.trim();
           chip.disabled = disabled;
-          const isVoiceOver15s = isVoice && (Boolean(it.exceeds_legacy_h3_voice_ref_cap) || itemDur > 15.0);
-          if (disabled && voiceWouldExceedDur) {{
-            chip.title = isVoiceOver15s
-              ? `${{it.display_name || it.name}} (${{itemDur.toFixed(1)}}s) exceeds legacy 15.0s <Audio> cap — use Voice Swap on character chips or Precision Override.`
-              : `Adding this voice (${{itemDur.toFixed(1)}}s) exceeds the 15.0s total legacy <Audio> voice budget.`;
-          }} else if (disabled) {{
-            chip.title = isVoice ? "Voice or combined 12-reference cap reached." : "Visual (9) or combined (12) reference cap reached.";
+          if (disabled) {{
+            chip.title = "Visual (9) reference cap reached.";
           }}
-          if (!isVoice && it.thumbnail_url) {{
+          if (it.thumbnail_url) {{
             const img = document.createElement("img");
             img.src = it.thumbnail_url;
             img.alt = it.name || "";
             chip.appendChild(img);
           }}
           const lblSpan = document.createElement("span");
-          const durSuffix = isVoice && itemDur > 0 ? ` · ${{itemDur.toFixed(1)}}s` : "";
-          const loraSuffix = isVoice && it.has_lora ? " · LoRA" : "";
-          const chipLabel = isVoice
-            ? (it.structured ? (it.display_name || it.voice_label || it.name || it.id) : (it.display_name || it.name || it.id))
-            : (it.name || it.label || it.id);
-          lblSpan.textContent = `${{already ? "✓ " : "+ "}}${{chipLabel}}${{durSuffix}}${{loraSuffix}}`;
+          lblSpan.textContent = `${{already ? "✓ " : "+ "}}${{it.name || it.label || it.id}}`;
           chip.appendChild(lblSpan);
           chip.addEventListener("click", () => {{
-            if (isVoice) {{
-              if (already) {{
-                cc.voiceRefs = cc.voiceRefs.filter((x) => x.id !== it.id);
-              }} else {{
-                cc.voiceRefs = cc.voiceRefs.concat([{{
-                  id: it.id,
-                  name: it.name,
-                  voice_id: it.voice_id || null,
-                  display_name: it.display_name || null,
-                  structured: Boolean(it.structured),
-                  ref_text: it.ref_text || "",
-                  has_lora: Boolean(it.has_lora),
-                  default_character_ref: it.default_character_ref || null,
-                  object_path: it.object_path || "",
-                  gcs_uri: it.gcs_uri || "",
-                  generation: it.generation || "",
-                  drive_file_id: it.id,
-                  drive_name: it.name,
-                  drive_rel_path: it.object_path || it.drive_rel_path || "",
-                  voice_label: it.display_name || it.voice_label || String(it.name || "voice").replace(/\\.[^.]+$/, "").replace(/[_-]+/g, " "),
-                  duration_sec: it.duration_sec || null,
-                  language: normalizeDialogueTrackLanguageJS(it.language || "English"),
-                  target_role: "narrator",
-                }}]);
-              }}
+            if (already) {{
+              cc.visualRefs = cc.visualRefs.filter((x) => x.id !== it.id);
             }} else {{
-              if (already) {{
-                cc.visualRefs = cc.visualRefs.filter((x) => x.id !== it.id);
-              }} else {{
-                const isPerson = (it._ccKind || "person") === "person";
-                const linkedVoice = (isPerson && it.object_path)
-                  ? resolveDefaultVoiceForCharacterJS(it.object_path).voice
-                  : null;
-                cc.visualRefs = cc.visualRefs.concat([{{
-                  id: it.id,
-                  name: it.name,
-                  label: it.asset_label || it.label || String(it.name || "").replace(/\\.[^.]+$/, "").replace(/[_-]+/g, " "),
-                  kind: it._ccKind || "person",
-                  category: it._ccCat || "people",
-                  asset_subfolder: it.asset_subfolder || null,
-                  provenance: it.provenance || (it.already_stylized ? "stylized" : "raw_photo"),
-                  already_stylized: Boolean(it.already_stylized || it.provenance === "stylized"),
-                  style_label: it.style_label || "",
-                  provenance_override: null,
-                  retention_mode: "auto",
-                  frame_role: "reference",
-                  keyframe_time_sec: null,
-                  _middleTimeTouched: false,
-                  voice_id: (isPerson && linkedVoice && linkedVoice.voice_id) ? linkedVoice.voice_id : null,
-                  speaking: Boolean(isPerson && linkedVoice && linkedVoice.voice_id),
-                  object_path: it.object_path || "",
-                  gcs_uri: it.gcs_uri || "",
-                  generation: it.generation || "",
-                  drive_file_id: it.id,
-                  drive_name: it.name,
-                  drive_rel_path: it.object_path || it.drive_rel_path || "",
-                  size_bytes: it.size_bytes || 0,
-                }}]);
-              }}
-              syncVisualStyleAndAutoProfileUI({{ skipComposerRender: true }});
+              // Pure visual attachment: ZERO Voice Studio default_character_ref lookup or mode promotion!
+              cc.visualRefs = cc.visualRefs.concat([{{
+                id: it.id,
+                name: it.name,
+                label: it.asset_label || it.label || String(it.name || "").replace(/\\.[^.]+$/, "").replace(/[_-]+/g, " "),
+                kind: it._ccKind || "person",
+                category: it._ccCat || "people",
+                asset_subfolder: it.asset_subfolder || null,
+                provenance: it.provenance || (it.already_stylized ? "stylized" : "raw_photo"),
+                already_stylized: Boolean(it.already_stylized || it.provenance === "stylized"),
+                style_label: it.style_label || "",
+                provenance_override: null,
+                retention_mode: "auto",
+                frame_role: "reference",
+                keyframe_time_sec: null,
+                _middleTimeTouched: false,
+                voice_id: null,
+                object_path: it.object_path || "",
+                gcs_uri: it.gcs_uri || "",
+                generation: it.generation || "",
+                drive_file_id: it.id,
+                drive_name: it.name,
+                drive_rel_path: it.object_path || it.drive_rel_path || "",
+                size_bytes: it.size_bytes || 0,
+              }}]);
             }}
-            cc.serverEmptyDialogueError = null;
+            syncVisualStyleAndAutoProfileUI({{ skipComposerRender: true }});
             renderCustomClipComposer();
           }});
           grid.appendChild(chip);
@@ -14045,69 +12946,24 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const ccDialLbl = $("ccDialogueLabel");
     const ccDialTxt = $("ccDialogueLabelText");
     if (ccDialCb && ccDialLbl && ccDialTxt) {{
-      if (effVoiceMode === "voice_swap") {{
-        ccDialCb.checked = true;
-        ccDialCb.disabled = true;
-        ccDialTxt.textContent = "Dialogue ON (Voice Swap)";
-        ccDialLbl.classList.add("on-violet", "locked");
-      }} else if (effVoiceMode === "precision_override") {{
-        ccDialCb.checked = true;
-        ccDialCb.disabled = true;
-        ccDialTxt.textContent = "Dialogue ON (Precision Override)";
-        ccDialLbl.classList.add("on-violet", "locked");
-      }} else if (effVoiceMode === "legacy_timbre") {{
-        ccDialCb.checked = true;
-        ccDialCb.disabled = true;
-        ccDialTxt.textContent = "Dialogue ON (Voice)";
-        ccDialLbl.classList.add("on-violet", "locked");
-      }} else {{
-        const isOn = (cc.dialogueMode || kcState.dialogueMode || "non_verbal_only") === "dialogue_allowed";
-        ccDialCb.checked = isOn;
-        ccDialCb.disabled = false;
-        ccDialTxt.textContent = isOn ? "Dialogue ON" : "Dialogue OFF";
-        ccDialLbl.classList.toggle("on-violet", isOn);
-        ccDialLbl.classList.remove("locked");
-      }}
+      const isOn = (cc.dialogueMode || kcState.dialogueMode || "non_verbal_only") === "dialogue_allowed";
+      ccDialCb.checked = isOn;
+      ccDialCb.disabled = false;
+      ccDialTxt.textContent = isOn ? "Dialogue ON" : "Dialogue OFF";
+      ccDialLbl.classList.toggle("on-violet", isOn);
+      ccDialLbl.classList.remove("locked");
     }}
 
     const sitText = ($("ccSituationInput") ? $("ccSituationInput").value : "").trim();
-    const hasSpokenDial = hasExplicitSpokenDialogueInputJS(sitText);
-    const missingVoiceSwapDialogue = (
-      effVoiceMode === "voice_swap" &&
-      !vsAnalysis.conflict &&
-      ((sitText.length > 0 && !hasSpokenDial) || Boolean(cc.serverEmptyDialogueError))
-    );
-    const emptyDialWarnEl = $("ccEmptyDialogueVoiceSwapWarn");
-    const emptyDialTxtEl = $("ccEmptyDialogueVoiceSwapText");
-    if (emptyDialWarnEl) {{
-      emptyDialWarnEl.classList.toggle("show", Boolean(missingVoiceSwapDialogue));
-      if (missingVoiceSwapDialogue && emptyDialTxtEl) {{
-        const vLabel = activeVoiceName || "attached voice";
-        const refTxtNote = activeVoiceHasRefText
-          ? " Its stored ref_text sample wording is ignored in Voice Swap mode."
-          : "";
-        emptyDialTxtEl.textContent = "";
-        const stEl = document.createElement("strong");
-        stEl.textContent = "Voice Swap Needs Spoken Dialogue: ";
-        emptyDialTxtEl.appendChild(stEl);
-        emptyDialTxtEl.appendChild(document.createTextNode(
-          `Voice Swap ('${{vLabel}}') converts spoken words typed in Clip Situation, but no spoken dialogue was found.${{refTxtNote}} Type what the character should say (quotes, 'says: ...', or <d>[English] ...</d>), switch to Precision Override for an exact pre-recorded Voice Studio recording, or mute/unlink the voice for a silent clip.`
-        ));
-      }}
-    }}
     const curDraftLen = (kcState.draft && Array.isArray(kcState.draft.clips)) ? kcState.draft.clips.length : 0;
-    const precLinesCount = (cc.dialogueTrack && Array.isArray(cc.dialogueTrack.lines)) ? cc.dialogueTrack.lines.length : 0;
     const addBtn = $("ccCompileAddBtn");
     if (addBtn) {{
-      addBtn.disabled = cc.compiling || counts.visualCount < 1 || !sitText || Boolean(vsAnalysis.conflict) || Boolean(missingVoiceSwapDialogue) || (Boolean(cc.precisionOverride) && precLinesCount < 1);
-      addBtn.title = missingVoiceSwapDialogue
-        ? "Type spoken dialogue in Clip Situation, click Switch to Precision Override, or click Mute / Unlink Voice (Silent Clip)."
-        : "";
+      addBtn.disabled = cc.compiling || counts.visualCount < 1 || !sitText;
+      addBtn.title = "";
       addBtn.textContent = cc.compiling
         ? "Compiling Clip..."
         : (cc.verbatim ? `Add Verbatim Clip #${{curDraftLen + 1}}` : `Compile & Add Clip #${{curDraftLen + 1}}`);
     }}
-    updatePrecisionOverrideTurboAdvisoryJS();
     renderStyleMismatchBannerJS();
   }}
 
@@ -14140,25 +12996,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         clip.continuation = cont;
         clip.duration_sec = kcVisibleDurationForClip(nf, true, cont);
         if (curChainRootSeed !== null) clip.seed = curChainRootSeed;
-      }}
-      if (
-        clip.dialogue_track &&
-        typeof clip.dialogue_track === "object" &&
-        String(clip.dialogue_track.mode || "").trim().toLowerCase() === "voice_studio_locked"
-      ) {{
-        const _dtVisF = kcVisibleFramesForClip(nf, Boolean(clip.chain_from_previous), clip.continuation);
-        const _dtTokTbl = Boolean(clip.chain_from_previous)
-          ? {{ 102: 170, 153: 255, 204: 340, 255: 425, 306: 510 }}
-          : {{ 124: 207, 243: 405, 362: 603 }};
-        if (Number(clip.dialogue_track.target_frame_count) !== _dtVisF) {{
-          clip.dialogue_track.target_frame_count = _dtVisF;
-          clip.dialogue_track.target_audio_tokens = _dtTokTbl[_dtVisF] || null;
-          clip.dialogue_track.dialogue_track_hash = null;
-          clip.dialogue_track.assembled_master_48k_gcs_path = null;
-          clip.dialogue_track.assembled_guide_32k_gcs_path = null;
-          clip.dialogue_track.assembled_master_sample_count = null;
-          clip.dialogue_track.assembled_guide_sample_count = null;
-        }}
       }}
     }});
     kcState.draft.clip_count = kcState.draft.clips.length;
@@ -14277,39 +13114,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       showAlert("Describe the clip situation in plain English before compiling.", "error");
       return;
     }}
-    const effVoiceMode = resolveClipVoiceModeJS({{
-      references: cc.visualRefs || [],
-      voice_references: cc.voiceRefs || [],
-      dialogue_track: cc.dialogueTrack || null,
-      precisionOverride: Boolean(cc.precisionOverride),
-    }});
-    const vsAnalysis = analyzeClipVoiceSwapJS(cc.visualRefs || [], effVoiceMode);
-    if (vsAnalysis.conflict) {{
-      showAlert("Voice Swap handles 1 speaking voice per clip. Split into separate clips (1 shot = 1 beat), unlink one speaker, or switch to Precision Override.", "error");
-      return;
-    }}
-    if (effVoiceMode === "voice_swap" && !hasExplicitSpokenDialogueInputJS(sitText)) {{
-      cc.serverEmptyDialogueError = {{
-        message: "Voice Swap requires spoken dialogue typed in Clip Situation.",
-      }};
-      renderCustomClipComposer();
-      showAlert(
-        "Voice Swap needs spoken dialogue typed in Clip Situation (quotes, 'says: ...', or <d>[English] ...</d>) — or switch to Precision Override to lock an exact pre-recorded Voice Studio recording.",
-        "error",
-        {{
-          actionLabel: "Switch to Precision Override",
-          onAction: switchComposerToPrecisionOverrideJS,
-        }},
-      );
-      return;
-    }}
-    if (effVoiceMode === "precision_override") {{
-      const pLines = (cc.dialogueTrack && Array.isArray(cc.dialogueTrack.lines)) ? cc.dialogueTrack.lines : [];
-      if (!pLines.length) {{
-        showAlert("Attach at least 1 pre-recorded Voice Studio take before compiling in Precision Override mode.", "error");
-        return;
-      }}
-    }}
     const existingClips = (kcState.draft && Array.isArray(kcState.draft.clips)) ? kcState.draft.clips : [];
     const nextIdx = existingClips.length + 1;
     const tel = $("ccTelemetryLine");
@@ -14330,50 +13134,54 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         c.frame_role = role;
         c.keyframe_time_sec = role === "middle_frame" ? Number(c.keyframe_time_sec) : null;
         delete c._middleTimeTouched;
+        delete c.voice_id;
+        delete c.speaking;
         return c;
       }});
-      const voiceSwapPayload = effVoiceMode === "voice_swap" && vsAnalysis.primaryBinding
-        ? buildVoiceSwapPayloadFromBindingJS(vsAnalysis.primaryBinding)
-        : null;
-      const dialogueTrackPayload = effVoiceMode === "precision_override" ? ensureComposerDialogueTrackJS() : null;
-      const voiceRefsPayload = effVoiceMode === "legacy_timbre" ? (cc.voiceRefs || []) : [];
-      const roomAcousticsPreset = normalizeRoomAcousticsPresetJS(cc.roomAcousticsPreset || "auto");
-      const res = await apiFetch(chApi("/clips/compile"), {{
-        method: "POST",
-        headers: {{ "Content-Type": "application/json" }},
-        body: JSON.stringify({{
-          visual_references: cleanVisualPayload,
-          voice_references: voiceRefsPayload,
-          voice_mode: effVoiceMode,
-          voice_swap: voiceSwapPayload,
-          dialogue_track: dialogueTrackPayload,
-          room_acoustics_preset: roomAcousticsPreset,
-          ref_image_max_edge_px: 1536,
-          situation: sitText,
-          verbatim: Boolean(cc.verbatim),
-          num_frames: Number(cc.frames || 124),
-          chain_from_previous: isChainedNext,
-          previous_clip: isChainedNext ? existingClips[existingClips.length - 1] : null,
-          camera_style_id: cc.cameraStyleId || null,
-          aspect_ratio: normalizeAspectRatioJS(kcState.aspectRatio),
-          visual_style: effStylePayload,
-          render_profile: kcState.profileId,
-          steps: curProf.isBaseZeroLora ? normalizeBaseStepsJS(kcState.baseSteps) : undefined,
-          dialogue_mode: clipDialogueMode,
-          music_mode: kcState.musicMode,
-          clip_index: nextIdx,
-          compiler_backend: kcState.backend || "agy-local",
-        }}),
-      }});
+      const llmOpts = typeof getSurfaceLlmCompileOptionsJS === "function" ? getSurfaceLlmCompileOptionsJS("kc") : {{}};
+      const reqBody = Object.assign({{
+        visual_references: cleanVisualPayload,
+        ref_image_max_edge_px: 1536,
+        situation: sitText,
+        verbatim: Boolean(cc.verbatim),
+        num_frames: Number(cc.frames || 124),
+        chain_from_previous: isChainedNext,
+        previous_clip: isChainedNext ? existingClips[existingClips.length - 1] : null,
+        camera_style_id: cc.cameraStyleId || null,
+        aspect_ratio: normalizeAspectRatioJS(kcState.aspectRatio),
+        visual_style: effStylePayload,
+        render_profile: kcState.profileId,
+        steps: curProf.isBaseZeroLora ? normalizeBaseStepsJS(kcState.baseSteps) : undefined,
+        dialogue_mode: clipDialogueMode,
+        music_mode: kcState.musicMode,
+        clip_index: nextIdx,
+        compiler_backend: kcState.backend || "auto",
+      }}, llmOpts);
+
+      const useAsync = !Boolean(cc.verbatim) && typeof runAsyncCompileJobJS === "function";
+      const res = useAsync
+        ? await runAsyncCompileJobJS(chApi("/clips/compile"), reqBody, {{
+            barEl: $("ccAsyncCompileBar"),
+            statusEl: $("ccAsyncCompileStatus"),
+            cancelBtnEl: $("ccCancelCompileBtn"),
+            onJobId: (jid) => {{ cc.activeCompileJobId = jid; }},
+          }})
+        : await apiFetch(chApi("/clips/compile"), {{
+            method: "POST",
+            headers: {{ "Content-Type": "application/json" }},
+            body: JSON.stringify(reqBody),
+          }});
+      if (res && res._cancelled) {{
+        showAlert("Clip compilation cancelled.", "info", {{ autoHideMs: 3500 }});
+        return;
+      }}
       const compiledClip = res && res.clip;
       if (!compiledClip) throw new Error("Server returned no compiled clip.");
       compiledClip._verbatim = Boolean(res.verbatim || cc.verbatim);
       if (!compiledClip.dialogue_mode) {{
         compiledClip.dialogue_mode = clipDialogueMode;
       }}
-      if (!compiledClip.voice_mode) {{
-        compiledClip.voice_mode = effVoiceMode;
-      }}
+      compiledClip.voice_mode = "native";
       const ar = normalizeAspectRatioJS(kcState.aspectRatio);
       const arp = KC_ASPECT_PRESETS[ar];
       const serverRp = (res && res.render_profile && typeof res.render_profile === "object") ? res.render_profile : null;
@@ -14383,6 +13191,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }}
       const p = KC_PROFILES[kcState.profileId] || KC_PROFILES.turbo_8step;
       const resolvedVs = (res && res.visual_style && typeof res.visual_style === "object") ? res.visual_style : getActiveEpisodeVisualStyleJS();
+      compiledClip.realism_lora_active = resolveClipRealismLoraActiveJS(compiledClip, p, resolvedVs);
       const resolvedRefSize = (res && res.ref_image_size) || (resolvedVs && resolvedVs.is_stylized ? "max" : "match");
       const resolvedMaxEdge = Number((res && res.ref_image_max_edge_px) || 1536);
       if (!kcState.draft || !Array.isArray(kcState.draft.clips)) {{
@@ -14423,7 +13232,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             items: [],
             sets: [],
             styles: [],
-            voices: [],
             music: mObj ? {{
               id: mObj.id,
               name: mObj.name,
@@ -14446,23 +13254,12 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         kcState.draft.ref_image_max_edge_px = resolvedMaxEdge;
       }}
       kcState.draft.clips.push(compiledClip);
-      if (resolveClipVoiceModeJS(compiledClip) === "precision_override") {{
-        kcState.openPrecisionOverrideClipIds.add(Number(compiledClip.clip_index || kcState.draft.clips.length));
-        kcState.openDialogueClipIds.add(Number(compiledClip.clip_index || kcState.draft.clips.length));
-      }}
       reindexKcDraftClips();
       syncKcDraftAssetsAndMusic();
       syncKcDraftDialogueMode();
       syncKcDraftMetadata();
       // Reset single-clip composer cleanly — ZERO cross-clip carry-over!
       cc.visualRefs = [];
-      cc.voiceRefs = [];
-      cc.precisionOverride = false;
-      cc.dialogueTrack = null;
-      cc.roomAcousticsPreset = "auto";
-      cc.legacyTimbreOpen = false;
-      cc.ec16Notice = "";
-      cc.serverEmptyDialogueError = null;
       cc.chainFromPrevious = false;
       cc.dialogueMode = kcState.dialogueMode || "non_verbal_only";
       cc.dialogueTouched = false;
@@ -14476,32 +13273,14 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       renderCustomClipComposer();
       showAlert(`Added Clip #${{kcState.draft.clips.length}} to custom episode draft.`, "success");
     }} catch (err) {{
-      if (err && err.code === "VOICE_SWAP_MISSING_SPOKEN_DIALOGUE") {{
-        cc.serverEmptyDialogueError = {{
-          message: err.message || "Voice Swap requires spoken dialogue typed in Clip Situation.",
-          details: (err.payload && err.payload.details) || {{}},
-        }};
-        if (tel) {{
-          tel.className = "cc-telemetry-err";
-          tel.textContent = "";
-        }}
-        showAlert(
-          "Voice Swap needs spoken dialogue typed in Clip Situation — or click 'Switch to Precision Override' to lock an exact pre-recorded Voice Studio recording.",
-          "error",
-          {{
-            actionLabel: "Switch to Precision Override",
-            onAction: switchComposerToPrecisionOverrideJS,
-          }},
-        );
-      }} else {{
-        if (tel) {{
-          tel.className = "cc-telemetry-err error";
-          tel.textContent = `Error (${{err.code || "COMPILE_ERROR"}}): ${{err.message}}`;
-        }}
-        showAlert(err.message || "Failed to compile custom clip.", "error");
+      if (tel) {{
+        tel.className = "cc-telemetry-err error";
+        tel.textContent = `Error (${{err.code || "COMPILE_ERROR"}}): ${{err.message}}`;
       }}
+      showAlert(err.message || "Failed to compile custom clip.", "error");
     }} finally {{
       cc.compiling = false;
+      cc.activeCompileJobId = null;
       renderCustomClipComposer();
     }}
   }}
@@ -14586,7 +13365,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     if ($("kcSwitchToBaseFromTurboBtn")) {{
       $("kcSwitchToBaseFromTurboBtn").textContent = `Switch to Base ${{normalizeBaseStepsJS(kcState.baseSteps)}}-Step`;
     }}
-    updatePrecisionOverrideTurboAdvisoryJS();
     if ($("kcStyleStaleBanner")) {{
       const staleCount = (kcState.draft && Array.isArray(kcState.draft.clips))
         ? kcState.draft.clips.filter((c) => c && c.style_signature && c.style_signature !== effStyle.signature).length
@@ -14813,7 +13591,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         }}
         renderKcCast();
         renderKcSets();
-        renderKcVoices();
         updateKcApproveBar();
       }});
       const pill = document.createElement("span");
@@ -14851,7 +13628,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         }}
         renderKcCast();
         renderKcSets();
-        renderKcVoices();
         persistKcPoolState();
       }});
 
@@ -15406,202 +14182,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }}
   }}
 
-  function renderKcVoices() {{
-    const list = $("kcVoiceList");
-    if (!list) return;
-    list.textContent = "";
-    const audioEl = $("kcVoiceAudioPreview");
-    const validVoiceIds = new Set((kcState.voices || []).map((v) => v.id));
-    kcState.selectedVoices = (kcState.selectedVoices || []).filter((sv) => sv && validVoiceIds.has(sv.id)).slice(0, 3);
-
-    const selectedSubjects = (kcState.selectedSubjectIds || []).map((sid, idx) => {{
-      const p = (kcState.people || []).find((x) => x.id === sid);
-      return p ? {{ slot: idx + 1, id: p.id, name: p.name }} : null;
-    }}).filter(Boolean);
-    const selectedSubjectIdSet = new Set(selectedSubjects.map((s) => s.id));
-
-    // Reconcile stale subject bindings cleanly if cast selection changed
-    kcState.selectedVoices.forEach((sv, idx) => {{
-      if (sv.targetRole === "subject" && sv.targetSubjectId && !selectedSubjectIdSet.has(sv.targetSubjectId)) {{
-        if (selectedSubjects[idx]) {{
-          sv.targetSubjectId = selectedSubjects[idx].id;
-        }} else {{
-          sv.targetRole = "narrator";
-          sv.targetSubjectId = null;
-        }}
-      }}
-    }});
-
-    const badge = $("kcVoiceCountBadge");
-    if (badge) {{
-      badge.innerHTML = `<strong>${{kcState.selectedVoices.length}}</strong>/3 selected &middot; <strong>${{(kcState.voices || []).length}}</strong> total`;
-    }}
-    const autoBanner = $("kcVoiceAutoDialBanner");
-    if (autoBanner) {{
-      autoBanner.classList.toggle("show", kcState.selectedVoices.length > 0 && kcState.dialogueMode === "non_verbal_only");
-    }}
-
-    if (!(kcState.voices || []).length) {{
-      const empty = document.createElement("div");
-      empty.style.cssText = "font-size:11px;color:var(--text-dim);margin-bottom:4px;";
-      empty.textContent = "No voice samples in voices/ yet. Upload a 2–15s clean spoken clip below or in Reference Library -> Voices.";
-      list.appendChild(empty);
-      updateKcApproveBar();
-      return;
-    }}
-
-    for (const voice of kcState.voices) {{
-      const selIdx = kcState.selectedVoices.findIndex((sv) => sv.id === voice.id);
-      const isSelected = selIdx >= 0;
-      const selEntry = isSelected ? kcState.selectedVoices[selIdx] : null;
-      const row = document.createElement("div");
-      row.className = `voice-row ${{isSelected ? "active" : ""}}`;
-      row.addEventListener("click", () => {{
-        const pos = kcState.selectedVoices.findIndex((sv) => sv.id === voice.id);
-        if (pos >= 0) {{
-          kcState.selectedVoices.splice(pos, 1);
-        }} else {{
-          if (kcState.selectedVoices.length >= 3) {{
-            showAlert("MiniMax-H3 supports at most 3 voice references (<Audio 1..3>) per clip. Deselect a voice first.", "warn");
-            return;
-          }}
-          const usedSubjIds = new Set(kcState.selectedVoices.map((sv) => sv.targetSubjectId).filter(Boolean));
-          const nextFreeSubj = selectedSubjects.find((s) => !usedSubjIds.has(s.id)) || null;
-          kcState.selectedVoices.push({{
-            id: voice.id,
-            targetRole: nextFreeSubj ? "subject" : "narrator",
-            targetSubjectId: nextFreeSubj ? nextFreeSubj.id : null,
-            language: normalizeDialogueTrackLanguageJS(voice.language || "English"),
-          }});
-        }}
-        renderKcVoices();
-        updateKcApproveBar();
-      }});
-
-      const topLine = document.createElement("div");
-      topLine.className = "voice-top-line";
-
-      const left = document.createElement("div");
-      left.className = "voice-left";
-      const slotPill = document.createElement("span");
-      slotPill.className = "voice-slot-pill";
-      slotPill.textContent = isSelected ? `<Audio ${{selIdx + 1}}>` : "VOICE";
-
-      const meta = document.createElement("div");
-      meta.className = "music-meta";
-      const vDisplayTitle = voice.structured
-        ? (voice.display_name || voice.voice_label || voice.name)
-        : (voice.display_name || voice.name);
-      const vMentionSlug = voice.voice_id || String(voice.name || "").replace(/\\.[^.]+$/, "");
-      const nm = document.createElement("div");
-      nm.className = "music-name";
-      nm.textContent = vDisplayTitle;
-      nm.title = `Click to bind/unbind, or mention @${{vMentionSlug}} in a seed`;
-      const durPart = Number.isFinite(Number(voice.duration_sec)) ? `${{Number(voice.duration_sec).toFixed(1)}}s · ` : "";
-      const ec16Part = (voice.exceeds_legacy_h3_voice_ref_cap || Number(voice.duration_sec) > 15.0)
-        ? " · >15s (Voice Studio / Dialogue Lock OK; exceeds legacy 15s <Audio> cap)"
-        : "";
-      const loraPart = voice.has_lora ? " · LoRA" : "";
-      const sub = document.createElement("div");
-      sub.className = "music-sub";
-      sub.textContent = `${{voice.format || "AUDIO"}} · ${{durPart}}${{fmtBytes(voice.size_bytes || 0)}} · @${{vMentionSlug}}${{loraPart}}${{ec16Part}}`;
-      meta.appendChild(nm);
-      meta.appendChild(sub);
-      left.appendChild(slotPill);
-      left.appendChild(meta);
-
-      const actions = document.createElement("div");
-      actions.style.cssText = "display:flex;gap:5px;flex-shrink:0;";
-      const playBtn = document.createElement("button");
-      playBtn.type = "button";
-      playBtn.className = "btn-xs";
-      playBtn.textContent = "▶ Play";
-      playBtn.addEventListener("click", (ev) => {{
-        ev.stopPropagation();
-        if (voice.media_url && audioEl) {{
-          audioEl.src = voice.media_url;
-          audioEl.style.display = "block";
-          audioEl.play().catch(() => {{}});
-        }}
-      }});
-      const delBtn = document.createElement("button");
-      delBtn.type = "button";
-      delBtn.className = "btn-xs btn-ghost";
-      delBtn.textContent = "×";
-      delBtn.title = "Trash voice reference from Drive voices/";
-      delBtn.addEventListener("click", async (ev) => {{
-        ev.stopPropagation();
-        try {{
-          await apiFetch(`/api/files/${{encodeURIComponent(voice.id)}}`, {{ method: "DELETE" }});
-          kcState.selectedVoices = kcState.selectedVoices.filter((sv) => sv.id !== voice.id);
-          showAlert(`Removed voice reference "${{voice.name}}".`, "info");
-          await loadKnightcoreChannel(kcState.channelId);
-          loadLibrary();
-        }} catch (err) {{
-          showAlert(err.message, "error");
-        }}
-      }});
-      actions.appendChild(playBtn);
-      actions.appendChild(delBtn);
-
-      topLine.appendChild(left);
-      topLine.appendChild(actions);
-      row.appendChild(topLine);
-
-      if (isSelected && selEntry) {{
-        const ctrlRow = document.createElement("div");
-        ctrlRow.className = "voice-controls-row";
-        ctrlRow.addEventListener("click", (ev) => ev.stopPropagation());
-
-        const targetSel = document.createElement("select");
-        targetSel.className = "voice-select";
-        targetSel.setAttribute("aria-label", `Speaker target for ${{voice.name}}`);
-        for (const s of selectedSubjects) {{
-          const opt = document.createElement("option");
-          opt.value = `subject:${{s.id}}`;
-          opt.textContent = `Person ${{s.slot}} (<Subject ${{s.slot}}>) · ${{s.name}}`;
-          if (selEntry.targetRole === "subject" && selEntry.targetSubjectId === s.id) opt.selected = true;
-          targetSel.appendChild(opt);
-        }}
-        const narrOpt = document.createElement("option");
-        narrOpt.value = "narrator";
-        narrOpt.textContent = "Off-Screen Narrator (Voiceover)";
-        if (selEntry.targetRole !== "subject" || !selEntry.targetSubjectId) narrOpt.selected = true;
-        targetSel.appendChild(narrOpt);
-        targetSel.addEventListener("change", () => {{
-          if (targetSel.value.startsWith("subject:")) {{
-            selEntry.targetRole = "subject";
-            selEntry.targetSubjectId = targetSel.value.slice("subject:".length);
-          }} else {{
-            selEntry.targetRole = "narrator";
-            selEntry.targetSubjectId = null;
-          }}
-        }});
-
-        const langSel = document.createElement("select");
-        langSel.className = "voice-select";
-        langSel.setAttribute("aria-label", `Spoken language for ${{voice.name}}`);
-        for (const lang of VOICE_LANGUAGES) {{
-          const opt = document.createElement("option");
-          opt.value = lang;
-          opt.textContent = lang;
-          if ((selEntry.language || "English") === lang) opt.selected = true;
-          langSel.appendChild(opt);
-        }}
-        langSel.addEventListener("change", () => {{
-          selEntry.language = langSel.value || "English";
-        }});
-
-        ctrlRow.appendChild(targetSel);
-        ctrlRow.appendChild(langSel);
-        row.appendChild(ctrlRow);
-      }}
-
-      list.appendChild(row);
-    }}
-    updateKcApproveBar();
-  }}
-
   async function mutateKcSeedBank(payload) {{
     const res = await apiFetch(chApi("/seeds"), {{
       method: "POST",
@@ -16058,7 +14638,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           persistent: true,
         }});
       }} else {{
-        showAlert(errMsg, "error", {{ persistent: true }});
+        formatStructuredErrorBannerJS(err, errMsg);
       }}
       if (fromDraft && errDetails.published) {{
         await loadKnightcoreChannel(kcState.channelId);
@@ -17075,91 +15655,51 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }});
     }}
 
+    const _rawVoiceMode = String((clip && clip.voice_mode) || "").trim().toLowerCase();
     const _dtLocked = Boolean(
       clip &&
       clip.dialogue_track &&
       typeof clip.dialogue_track === "object" &&
       String(clip.dialogue_track.mode || "").trim().toLowerCase() === "voice_studio_locked"
     );
-    const dialogueLockErrors = [];
-    if (_dtLocked) {{
-      if (M > 0) {{
-        dialogueLockErrors.push("DIALOGUE_VOICE_REF_CONFLICT: Remove legacy <Audio> voice references while Dialogue Track is locked");
-      }}
-      if (REALISM_TOKEN_RE.test(promptText)) {{
-        dialogueLockErrors.push("FORBIDDEN_PROFILE_COMBO: Remove r34l1sm on Audio-Guided Dialogue Lock clip");
-      }}
-      const _noDText = promptText.replace(/<\\s*d\\s*>[\\s\\S]*?<\\s*\\/\\s*d\\s*>/gi, " ");
-      if (/\\b(?:no|without|zero|avoid(?:ing)?|free\\s+of)\\s+(?:any\\s+)?(?:(?:on[\\-\\s]?screen|burned[\\-\\s]?in|embedded|hard[\\-\\s]?coded)\\s+)?(?:subtitles?|captions?)\\b/i.test(_noDText)) {{
-        dialogueLockErrors.push("FORBIDDEN_NEGATIVE_SUBTITLE_PHRASING: Remove negative subtitle/caption phrasing");
-      }}
-      const _dtLines = Array.isArray(clip.dialogue_track.lines) ? clip.dialogue_track.lines : [];
-      const _personPaths = new Set();
-      layout.entries.forEach((entry) => {{
-        if (entry.subjectSlot !== null && entry.kind === "person") {{
-          const _pp = String(entry.ref.object_path || entry.ref.drive_rel_path || "").trim();
-          if (_pp) _personPaths.add(_pp);
-        }}
-      }});
-      let _dtMaxEnd = 0;
-      for (const _dln of _dtLines) {{
-        if (!_dln || typeof _dln !== "object") continue;
-        if (String(_dln.speaker_type || "").toLowerCase() === "character" && _dln.character_ref) {{
-          const _cref = String(_dln.character_ref).trim();
-          if (_cref && !_personPaths.has(_cref)) {{
-            dialogueLockErrors.push(`DIALOGUE_SPEAKER_NOT_IN_CLIP: Character '${{_cref.split("/").pop()}}' is not attached to this clip`);
-          }}
-        }}
-        const _endS = Number(_dln.start_offset_sec || 0) + Number(_dln.duration_sec || 0);
-        if (Number.isFinite(_endS) && _endS > _dtMaxEnd) _dtMaxEnd = _endS;
-      }}
-      const _isChDt = Boolean(clip && clip.chain_from_previous);
-      const _tokTbl = _isChDt ? {{ 102: 170, 153: 255, 204: 340, 255: 425, 306: 510 }} : {{ 124: 207, 243: 405, 362: 603 }};
-      const _tfRaw = _isChDt
-        ? Number((clip.continuation && clip.continuation.extension_frames) || clip.dialogue_track.target_frame_count || 102)
-        : Number(clip.num_frames || clip.dialogue_track.target_frame_count || 124);
-      const _tfKey = _tokTbl[_tfRaw] ? _tfRaw : (_isChDt ? 102 : 124);
-      const _tAud = _tokTbl[_tfKey];
-      const _maxSpoken = Number((Math.min(_tfKey / 24.0, _tAud / 40.0) - 0.15).toFixed(4));
-      if (_dtMaxEnd > _maxSpoken + 1e-6) {{
-        dialogueLockErrors.push(`DIALOGUE_EXCEEDS_CLIP_WINDOW: Dialogue ends at ${{_dtMaxEnd.toFixed(2)}}s > max ${{_maxSpoken.toFixed(2)}}s`);
-      }}
+    const _hasVoiceSwap = Boolean(
+      clip &&
+      clip.voice_swap &&
+      typeof clip.voice_swap === "object" &&
+      Object.keys(clip.voice_swap).length > 0
+    );
+    const _hasAudioTag = /<\\s*Audio\\s+\\d+\\s*>/i.test(promptText);
+    const retiredVoiceModeErrors = [];
+    if (_rawVoiceMode === "voice_swap" || _rawVoiceMode === "precision_override" || _rawVoiceMode === "legacy_timbre") {{
+      retiredVoiceModeErrors.push(`RETIRED_VOICE_MODE: voice_mode='${{_rawVoiceMode}}' is retired (use pure native MiniMax-H3 audio)`);
     }}
-
-    const _rawVoiceMode = String((clip && clip.voice_mode) || "").trim().toLowerCase();
-    const _isVoiceSwap = _rawVoiceMode === "voice_swap" || (!_dtLocked && Boolean(clip && clip.voice_swap && typeof clip.voice_swap === "object" && (clip.voice_swap.voice_id || clip.voice_swap.master_ref_gcs_path)));
-    const _voiceSwapErrors = [];
-    if (_isVoiceSwap) {{
-      if (M > 0) {{
-        _voiceSwapErrors.push("VOICE_SWAP_AUDIO_REF_CONFLICT: Voice-Swap clips forbid legacy <Audio> voice references");
-      }}
-      if (REALISM_TOKEN_RE.test(promptText)) {{
-        _voiceSwapErrors.push("FORBIDDEN_PROFILE_COMBO: Remove r34l1sm on Voice-Swap talking clip");
-      }}
-      const _vsSeen = new Set();
-      if (clip && clip.voice_swap && typeof clip.voice_swap === "object" && clip.voice_swap.voice_id) {{
-        _vsSeen.add(String(clip.voice_swap.voice_id).trim());
-      }}
-      layout.entries.forEach((entry) => {{
-        if (entry.kind === "person" && entry.ref && entry.ref.speaking !== false) {{
-          const _v = String(entry.ref.voice_id || "").trim();
-          if (_v) _vsSeen.add(_v);
-        }}
-      }});
-      if (_vsSeen.size >= 2) {{
-        _voiceSwapErrors.push("MULTI_SPEAKER_VOICE_SWAP_CONFLICT: Voice Swap handles 1 speaking voice per clip");
-      }}
+    if (_dtLocked) {{
+      retiredVoiceModeErrors.push("RETIRED_VOICE_MODE: Precision Override dialogue_track is retired");
+    }}
+    if (_hasVoiceSwap) {{
+      retiredVoiceModeErrors.push("RETIRED_VOICE_MODE: voice_swap is retired");
+    }}
+    if (M > 0 || _hasAudioTag) {{
+      retiredVoiceModeErrors.push("RETIRED_VOICE_MODE: Legacy <Audio> voice references are retired (0 video voice refs)");
     }}
     const _needsRecompile = Boolean(clip && clip.needs_recompile);
 
-    const effDialMode = (_dtLocked || _isVoiceSwap) ? "dialogue_allowed" : effectiveKcDialogueMode(clip);
+    const effDialMode = effectiveKcDialogueMode(clip);
     const dialogueViolation = effDialMode === "non_verbal_only" && DIALOGUE_TAG_RE.test(promptText);
     const dialogueSyntaxErrors = effDialMode === "dialogue_allowed" ? validateDialogueTagsSyntaxJS(promptText, sections) : [];
     const curProfile = KC_PROFILES[kcState.profileId] || KC_PROFILES.turbo_8step || {{ loraOn: false }};
-    const isRealismOff = !curProfile.loraOn;
-    const turboViolation = isRealismOff && REALISM_TOKEN_RE.test(promptText);
-    const refsValid = K >= 1 && K <= 9 && (K + M) <= 12 && ghostCount === 0 && outOfRange === 0;
-    const voicesValid = M <= 3 && (K + M) <= 12 && audioGhostCount === 0 && audioOutOfRange === 0 && !audioPrefixMissing && !audioRetentionError;
+    const realismLoraActive = typeof resolveClipRealismLoraActiveJS === "function"
+      ? resolveClipRealismLoraActiveJS(clip, curProfile, effStyleGuards)
+      : (
+        Boolean(curProfile && curProfile.loraOn) &&
+        !(effStyleGuards && effStyleGuards.is_stylized) &&
+        effDialMode !== "dialogue_allowed" &&
+        !(clip && clip.has_spoken_dialogue) &&
+        !DIALOGUE_TAG_RE.test(promptText)
+      );
+    const turboViolation = !realismLoraActive && REALISM_TOKEN_RE.test(promptText);
+    const refsValid = K >= 1 && K <= 9 && ghostCount === 0 && outOfRange === 0;
+    const voicesValid = M === 0 && !_hasAudioTag && !spuriousAudioPrefix;
     const retentionValid = visualRetentionErrors.length === 0;
     const timecodesValid = shotTimecodeErrors.length === 0;
     const semanticValid = semanticErrors.length === 0;
@@ -17185,15 +15725,13 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       retentionValid,
       refsValid,
       voicesValid,
-      dialogueLocked: _dtLocked,
-      dialogueLockErrors,
-      voiceSwap: _isVoiceSwap,
-      voiceSwapErrors: _voiceSwapErrors,
+      retiredVoiceModeErrors,
+      realismLoraActive,
       needsRecompile: _needsRecompile,
       dialogueViolation,
       dialogueSyntaxErrors,
       turboViolation,
-      allOk: headersOk && refsValid && voicesValid && retentionValid && timecodesValid && semanticValid && !legacyOverlapError && !summaryPrefixError && !spuriousAudioPrefix && !retentionSpeakerError && !dialogueViolation && dialogueSyntaxErrors.length === 0 && dialogueLockErrors.length === 0 && _voiceSwapErrors.length === 0 && !_needsRecompile && !turboViolation,
+      allOk: headersOk && refsValid && voicesValid && retentionValid && timecodesValid && semanticValid && !legacyOverlapError && !summaryPrefixError && !spuriousAudioPrefix && !retentionSpeakerError && !dialogueViolation && dialogueSyntaxErrors.length === 0 && retiredVoiceModeErrors.length === 0 && !_needsRecompile && !turboViolation,
     }};
   }}
 
@@ -17206,27 +15744,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     refChip.className = g.refsValid ? "guard-ok" : "guard-err";
     if (g.outOfRange > 0) {{
       refChip.textContent = `Refs ${{g.refCount}} / 9 · ${{g.outOfRange}} Out-of-Range`;
-    }} else if (g.refCount + g.voiceCount > 12) {{
-      refChip.textContent = `Mixed Refs ${{g.refCount + g.voiceCount}} / 12 OVER LIMIT`;
     }} else {{
       refChip.textContent = `Refs ${{g.refCount}} / 9 · ${{g.ghostCount}} Ghost`;
     }}
     guardsEl.appendChild(refChip);
-
-    if (g.voiceCount > 0 || g.audioOutOfRange > 0) {{
-      const vChip = document.createElement("span");
-      vChip.className = g.voicesValid ? "guard-ok" : "guard-err";
-      if (g.audioOutOfRange > 0) {{
-        vChip.textContent = `Voices ${{g.voiceCount}}/3 · ${{g.audioOutOfRange}} Out-of-Range`;
-      }} else if (g.audioRetentionError) {{
-        vChip.textContent = `Voices ${{g.voiceCount}}/3 · Retention Syntax Error`;
-      }} else if (g.audioPrefixMissing) {{
-        vChip.textContent = `Voices ${{g.voiceCount}}/3 · Missing [audio reference]`;
-      }} else {{
-        vChip.textContent = `Voices ${{g.voiceCount}}/3 · ${{g.audioGhostCount}} Ghost`;
-      }}
-      guardsEl.appendChild(vChip);
-    }}
 
     if (g.summaryPrefixError) {{
       const sumChip = document.createElement("span");
@@ -17236,7 +15757,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }} else if (g.spuriousAudioPrefix) {{
       const spChip = document.createElement("span");
       spChip.className = "guard-err";
-      spChip.textContent = "Summary: Remove [+ audio reference] (0 voices)";
+      spChip.textContent = "Summary: Remove [+ audio reference] (Pure Native Audio)";
       guardsEl.appendChild(spChip);
     }}
 
@@ -17290,18 +15811,34 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       modeChip.title = g.dialogueSyntaxErrors.join("\\n");
     }} else {{
       modeChip.className = "guard-mode";
-      const dialText = dialOn
-        ? (g.voiceCount > 0 ? "Dialogue ON (Voice)" : "Dialogue ON")
-        : "Dialogue OFF";
-      modeChip.textContent = `${{dialText}} · ${{nativeMusic ? "Native Music" : "External Bed"}}`;
+      modeChip.textContent = `${{dialOn ? "Dialogue ON (Native)" : "Dialogue OFF"}} · ${{nativeMusic ? "Native Music" : "External Bed"}}`;
     }}
     guardsEl.appendChild(modeChip);
+
+    // Per-Clip Realism LoRA Badge (FS-050 §3.5 #4, B-04, EC-17)
+    const curP = KC_PROFILES[kcState.profileId] || KC_PROFILES.realism_30step;
+    const loraChip = document.createElement("span");
+    loraChip.className = g.realismLoraActive ? "guard-ok" : "guard-mode";
+    loraChip.dataset.realismLoraBadge = "1";
+    loraChip.dataset.realismLoraActive = String(Boolean(g.realismLoraActive));
+    if (g.realismLoraActive) {{
+      loraChip.textContent = "r34l1sm ON";
+      loraChip.title = "Realism LoRA active on this silent photorealistic realism_30step clip.";
+    }} else if (curP && curP.loraOn && (dialOn || (clip && clip.has_spoken_dialogue))) {{
+      loraChip.textContent = "r34l1sm OFF (Talking Clip)";
+      loraChip.title = "Per-clip Realism LoRA disabled on talking clips while sibling silent clips retain realism_30step.";
+    }} else {{
+      loraChip.textContent = "r34l1sm OFF";
+      loraChip.title = "Realism LoRA inactive for this profile/style.";
+    }}
+    guardsEl.appendChild(loraChip);
 
     if (g.turboViolation) {{
       const turboChip = document.createElement("span");
       turboChip.className = "guard-err";
-      const curP = KC_PROFILES[kcState.profileId] || KC_PROFILES.realism_30step;
-      turboChip.textContent = curP.isBaseZeroLora ? "Zero-LoRA Guard: Remove r34l1sm" : "Turbo Guard: Remove r34l1sm";
+      turboChip.textContent = (curP && curP.loraOn)
+        ? "FORBIDDEN_PROFILE_COMBO: Remove r34l1sm on talking clip"
+        : (curP && curP.isBaseZeroLora ? "Zero-LoRA Guard: Remove r34l1sm" : "Turbo Guard: Remove r34l1sm");
       guardsEl.appendChild(turboChip);
     }}
 
@@ -17318,23 +15855,13 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       guardsEl.appendChild(retOkChip);
     }}
 
-    if (g.dialogueLocked && Array.isArray(g.dialogueLockErrors) && g.dialogueLockErrors.length) {{
-      g.dialogueLockErrors.forEach((errTxt) => {{
-        const dtErr = document.createElement("span");
-        dtErr.className = "guard-err";
-        dtErr.textContent = errTxt;
-        dtErr.title = errTxt;
-        guardsEl.appendChild(dtErr);
-      }});
-    }}
-
-    if (g.voiceSwap && Array.isArray(g.voiceSwapErrors) && g.voiceSwapErrors.length) {{
-      g.voiceSwapErrors.forEach((errTxt) => {{
-        const vsErr = document.createElement("span");
-        vsErr.className = "guard-err";
-        vsErr.textContent = errTxt;
-        vsErr.title = errTxt;
-        guardsEl.appendChild(vsErr);
+    if (Array.isArray(g.retiredVoiceModeErrors) && g.retiredVoiceModeErrors.length) {{
+      g.retiredVoiceModeErrors.forEach((errTxt) => {{
+        const rvErr = document.createElement("span");
+        rvErr.className = "guard-err";
+        rvErr.textContent = errTxt;
+        rvErr.title = errTxt;
+        guardsEl.appendChild(rvErr);
       }});
     }}
 
@@ -17585,887 +16112,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     ].join("\\n\\n");
   }}
 
-  function closeKcPickTakeModal() {{
-    kcState.pickTakeTarget = null;
-    if ($("kcPickTakeModal")) $("kcPickTakeModal").classList.remove("open");
-  }}
-
-  async function loadKcPickTakes() {{
-    const list = $("kcPickTakeList");
-    if (!list) return;
-    list.textContent = "";
-    const loading = document.createElement("div");
-    loading.className = "voc-formula-hint";
-    loading.textContent = "Loading Voice Studio takes from GCS...";
-    list.appendChild(loading);
-
-    const params = new URLSearchParams();
-    const vf = $("kcPickTakeVoiceFilter") ? $("kcPickTakeVoiceFilter").value.trim() : "";
-    const cf = $("kcPickTakeCharFilter") ? $("kcPickTakeCharFilter").value.trim() : "";
-    const q = $("kcPickTakeSearchInput") ? $("kcPickTakeSearchInput").value.trim() : "";
-    if (vf) params.set("voice_id", vf);
-    if (cf) params.set("character_ref", cf);
-    if (q) params.set("q", q);
-    params.set("limit", "100");
-
-    try {{
-      const res = await apiFetch(`/api/voice-studio/dialogue-takes?${{params.toString()}}`);
-      const takes = Array.isArray(res && res.takes) ? res.takes : [];
-      kcState.dialogueTakesCache = takes;
-      list.textContent = "";
-      if (!takes.length) {{
-        const emp = document.createElement("div");
-        emp.className = "empty-state";
-        emp.innerHTML = "<h3>No matching Voice Studio takes</h3><p>Synthesize dialogue takes in Voice Studio or clear filters above.</p>";
-        list.appendChild(emp);
-        return;
-      }}
-      takes.forEach((tk) => {{
-        const card = document.createElement("div");
-        card.className = "kc-pick-take-card";
-        card.dataset.takeId = String(tk.take_id || "");
-
-        const head = document.createElement("div");
-        head.className = "kc-dt-line-top";
-        const meta = document.createElement("div");
-        meta.className = "voc-chip-row";
-        const strong = document.createElement("strong");
-        strong.style.fontSize = "12px";
-        strong.textContent = tk.voice_display_name || tk.voice_id || "Voice Studio Take";
-        meta.appendChild(strong);
-        [
-          Number(tk.duration_sec) > 0 ? `${{Number(tk.duration_sec).toFixed(2)}}s` : "",
-          Number(tk.sample_rate) > 0 ? `${{Math.round(Number(tk.sample_rate) / 1000)}} kHz` : "",
-          tk.language || "",
-          tk.engine || "",
-        ].filter(Boolean).forEach((b) => {{
-          const ch = document.createElement("span");
-          ch.className = "meta-chip";
-          ch.textContent = b;
-          meta.appendChild(ch);
-        }});
-        const attBtn = document.createElement("button");
-        attBtn.type = "button";
-        attBtn.className = "btn-xs btn-primary";
-        attBtn.dataset.action = "attach-existing-take";
-        attBtn.textContent = "Attach Take";
-        attBtn.addEventListener("click", () => {{
-          const tgt = kcState.pickTakeTarget;
-          if (!tgt) return;
-          if (tgt.targetKind === "composer") {{
-            attachTakeToClipDialogueTrackJS(null, tk, {{
-              targetKind: "composer",
-              speakerType: tgt.speakerType,
-              characterRef: tgt.characterRef,
-            }});
-            closeKcPickTakeModal();
-            showAlert(`Attached pre-compile take (${{Number(tk.duration_sec || 0).toFixed(2)}}s) to Precision Override.`, "success", {{ autoHideMs: 3500 }});
-            return;
-          }}
-          if (!tgt.clip) return;
-          attachTakeToClipDialogueTrackJS(tgt.clip, tk, {{
-            speakerType: tgt.speakerType,
-            characterRef: tgt.characterRef,
-          }});
-          closeKcPickTakeModal();
-          showAlert(`Attached take (${{Number(tk.duration_sec || 0).toFixed(2)}}s) to Clip #${{tgt.clip.clip_index}} — click Re-Compile Clip before publishing.`, "success", {{ autoHideMs: 4000 }});
-        }});
-        head.appendChild(meta);
-        head.appendChild(attBtn);
-        card.appendChild(head);
-
-        const txtDiv = document.createElement("div");
-        txtDiv.style.cssText = "font-size:12px;color:var(--text);";
-        txtDiv.textContent = `"${{tk.spoken_text || ""}}"`;
-        card.appendChild(txtDiv);
-
-        const audio = document.createElement("audio");
-        audio.className = "voc-audio-player";
-        audio.controls = true;
-        audio.preload = "none";
-        audio.src = tk.preview_url || buildVocMediaUrl(tk.gcs_object_path);
-        card.appendChild(audio);
-
-        list.appendChild(card);
-      }});
-    }} catch (err) {{
-      list.textContent = "";
-      const errDiv = document.createElement("div");
-      errDiv.className = "kc-dt-status-box error";
-      errDiv.textContent = err.message || "Failed to load Voice Studio dialogue takes.";
-      list.appendChild(errDiv);
-    }}
-  }}
-
-  function openKcPickTakeModal(clip, opts = {{}}) {{
-    const isComposer = opts.targetKind === "composer";
-    if (!isComposer && !clip) return;
-    kcState.pickTakeTarget = {{
-      targetKind: isComposer ? "composer" : "clip",
-      clip: isComposer ? null : clip,
-      speakerType: opts.speakerType || "off_screen_narrator",
-      characterRef: opts.characterRef || null,
-    }};
-    const vSel = $("kcPickTakeVoiceFilter");
-    if (vSel) {{
-      vSel.textContent = "";
-      const allOpt = document.createElement("option");
-      allOpt.value = "";
-      allOpt.textContent = "All Voices";
-      vSel.appendChild(allOpt);
-      (kcState.voices || []).filter((v) => v && v.structured && v.voice_id).forEach((v) => {{
-        const opt = document.createElement("option");
-        opt.value = v.voice_id;
-        opt.textContent = v.display_name || v.voice_id;
-        if (opts.voiceId && opts.voiceId === v.voice_id) opt.selected = true;
-        vSel.appendChild(opt);
-      }});
-    }}
-    const cSel = $("kcPickTakeCharFilter");
-    if (cSel) {{
-      cSel.textContent = "";
-      const allC = document.createElement("option");
-      allC.value = "";
-      allC.textContent = "All Characters";
-      cSel.appendChild(allC);
-      (kcState.people || []).forEach((p) => {{
-        if (!p || !p.object_path) return;
-        const opt = document.createElement("option");
-        opt.value = p.object_path;
-        opt.textContent = p.name || p.object_path;
-        cSel.appendChild(opt);
-      }});
-    }}
-    if ($("kcPickTakeSearchInput")) $("kcPickTakeSearchInput").value = "";
-    if ($("kcPickTakeModal")) $("kcPickTakeModal").classList.add("open");
-    loadKcPickTakes();
-  }}
-
-  function renderClipDialogueTrackEditorJS(clip, clipArrIdx, promptArea, guardsEl) {{
-    const clipKey = String(clip.clip_id || clip.clip_index);
-    const dtLocked = isDialogueTrackLockedJS(clip.dialogue_track);
-    const metrics = computeDialogueLinesMetricsJS(clip);
-    const spec = metrics.spec;
-    const linesCount = metrics.items.length;
-
-    const details = document.createElement("details");
-    details.className = `kc-dialogue-track-box ${{dtLocked ? "is-locked" : ""}}`.trim();
-    details.dataset.clipDialogueEditor = String(clip.clip_index);
-    if (kcState.openDialogueClipIds.has(Number(clip.clip_index)) || dtLocked) {{
-      details.open = true;
-    }}
-    details.addEventListener("toggle", () => {{
-      if (details.open) kcState.openDialogueClipIds.add(Number(clip.clip_index));
-      else kcState.openDialogueClipIds.delete(Number(clip.clip_index));
-    }});
-
-    const summary = document.createElement("summary");
-    summary.className = "kc-dt-summary";
-    const sumLeft = document.createElement("span");
-    sumLeft.className = "kc-dt-summary-left";
-    const titleSpan = document.createElement("span");
-    titleSpan.textContent = "Dialogue Track (Voice Studio)";
-    sumLeft.appendChild(titleSpan);
-    const cntPill = document.createElement("span");
-    cntPill.className = "meta-chip";
-    cntPill.textContent = `${{linesCount}} line${{linesCount === 1 ? "" : "s"}} · max ${{spec.max_spoken_end_sec.toFixed(2)}}s`;
-    sumLeft.appendChild(cntPill);
-    if (dtLocked) {{
-      const lockBadge = document.createElement("span");
-      lockBadge.className = "kc-dt-lock-badge";
-      lockBadge.dataset.audioGuidedLockBadge = String(clip.clip_index);
-      lockBadge.textContent = "Audio-Guided Dialogue Lock Active";
-      lockBadge.title = "Voice Studio 48 kHz master + 32 kHz exact-sample guide active";
-      sumLeft.appendChild(lockBadge);
-    }}
-    summary.appendChild(sumLeft);
-    if (!dtLocked) {{
-      const sumRight = document.createElement("span");
-      sumRight.className = "voc-formula-hint";
-      sumRight.textContent = "Expand to attach Voice Studio dialogue";
-      summary.appendChild(sumRight);
-    }}
-    details.appendChild(summary);
-
-    const body = document.createElement("div");
-    body.className = "kc-dt-body";
-
-    // Optional staged take from Voice Studio Send to Episode Clip
-    if (kcState.pendingDialogueTake && kcState.pendingDialogueTake.gcs_object_path) {{
-      const stgBar = document.createElement("div");
-      stgBar.className = "kc-dt-offline-banner";
-      const stgTxt = document.createElement("span");
-      stgTxt.textContent = `Staged Voice Studio take ready: "${{kcState.pendingDialogueTake.spoken_text}}" (${{Number(kcState.pendingDialogueTake.duration_sec || 0).toFixed(2)}}s)`;
-      const stgBtn = document.createElement("button");
-      stgBtn.type = "button";
-      stgBtn.className = "btn-xs btn-primary";
-      stgBtn.textContent = "Attach Staged Take";
-      stgBtn.addEventListener("click", () => {{
-        const tk = kcState.pendingDialogueTake;
-        kcState.pendingDialogueTake = null;
-        const firstPerson = Array.from(metrics.personByPath.keys())[0] || null;
-        const matchedChar = (tk.default_character_ref && metrics.personByPath.has(tk.default_character_ref))
-          ? tk.default_character_ref
-          : firstPerson;
-        attachTakeToClipDialogueTrackJS(clip, tk, {{
-          speakerType: matchedChar ? "character" : "off_screen_narrator",
-          characterRef: matchedChar,
-        }});
-      }});
-      stgBar.appendChild(stgTxt);
-      stgBar.appendChild(stgBtn);
-      body.appendChild(stgBar);
-    }}
-
-    // + Add Line toolbar
-    const addBar = document.createElement("div");
-    addBar.className = "kc-dt-add-bar";
-
-    const spkSel = document.createElement("select");
-    spkSel.setAttribute("aria-label", `Speaker for Clip ${{clip.clip_index}} new dialogue line`);
-    const layout = kcComputeVisualSlotLayout(clip.references || []);
-    const attachedPeople = layout.entries.filter((e) => e.subjectSlot !== null && e.kind === "person");
-    attachedPeople.forEach((pe) => {{
-      const cPath = String(pe.ref.object_path || pe.ref.drive_rel_path || "").trim();
-      const opt = document.createElement("option");
-      opt.value = `character:${{cPath}}`;
-      opt.textContent = `<Subject ${{pe.subjectSlot}}> · ${{pe.ref.drive_name || pe.ref.name || pe.ref.label || cPath}}`;
-      spkSel.appendChild(opt);
-    }});
-    const narrOpt = document.createElement("option");
-    narrOpt.value = "off_screen_narrator";
-    narrOpt.textContent = "Off-screen Narrator";
-    spkSel.appendChild(narrOpt);
-
-    const voiceSel = document.createElement("select");
-    voiceSel.setAttribute("aria-label", `Voice for Clip ${{clip.clip_index}} new dialogue line`);
-    const anyVOpt = document.createElement("option");
-    anyVOpt.value = "";
-    anyVOpt.textContent = "Any Voice (filter)";
-    voiceSel.appendChild(anyVOpt);
-    (kcState.voices || []).filter((v) => v && v.structured && v.voice_id).forEach((v) => {{
-      const opt = document.createElement("option");
-      opt.value = v.voice_id;
-      opt.textContent = `${{v.display_name || v.voice_id}}${{Number(v.duration_sec) > 0 ? ` (${{Number(v.duration_sec).toFixed(1)}}s)` : ""}}`;
-      voiceSel.appendChild(opt);
-    }});
-
-    const syncVoiceForSelectedSpeaker = () => {{
-      const v = String(spkSel.value || "");
-      if (v.startsWith("character:")) {{
-        const cPath = v.slice("character:".length);
-        const linked = resolveDefaultVoiceForCharacterJS(cPath).voice;
-        if (linked && linked.voice_id) {{
-          voiceSel.value = linked.voice_id;
-          return;
-        }}
-      }}
-      voiceSel.value = "";
-    }};
-    syncVoiceForSelectedSpeaker();
-    spkSel.addEventListener("change", syncVoiceForSelectedSpeaker);
-
-    const pickBtn = document.createElement("button");
-    pickBtn.type = "button";
-    pickBtn.className = "btn-xs btn-blue";
-    pickBtn.dataset.action = "pick-existing-take";
-    pickBtn.textContent = "Pick Existing Take";
-    pickBtn.addEventListener("click", () => {{
-      const sv = String(spkSel.value || "off_screen_narrator");
-      const isNarr = sv === "off_screen_narrator";
-      openKcPickTakeModal(clip, {{
-        speakerType: isNarr ? "off_screen_narrator" : "character",
-        characterRef: isNarr ? null : sv.slice("character:".length),
-        voiceId: voiceSel.value || null,
-      }});
-    }});
-
-    if (!kcState.inlineGenByClip[clipKey]) {{
-      kcState.inlineGenByClip[clipKey] = {{
-        open: false,
-        loadingStatus: false,
-        isLive: false,
-        checkedOnce: false,
-        text: "",
-        language: "English",
-        control: "",
-        submitting: false,
-        statusMsg: "",
-      }};
-    }}
-    const genSt = kcState.inlineGenByClip[clipKey];
-
-    const inlineGenBtn = document.createElement("button");
-    inlineGenBtn.type = "button";
-    inlineGenBtn.className = "btn-xs btn-violet";
-    inlineGenBtn.dataset.action = "toggle-inline-gen";
-    inlineGenBtn.textContent = genSt.open ? "Hide Inline Generator" : "Generate Line Inline";
-    inlineGenBtn.addEventListener("click", async () => {{
-      genSt.open = !genSt.open;
-      if (genSt.open) {{
-        genSt.loadingStatus = true;
-        renderKcDraft();
-        try {{
-          const st = await apiFetch("/api/voice-studio/status");
-          vocState.status = st;
-          genSt.isLive = Boolean(st && st.is_live);
-          genSt.checkedOnce = true;
-        }} catch (_err) {{
-          genSt.isLive = false;
-          genSt.checkedOnce = true;
-        }} finally {{
-          genSt.loadingStatus = false;
-          renderKcDraft();
-        }}
-      }} else {{
-        renderKcDraft();
-      }}
-    }});
-
-    addBar.appendChild(spkSel);
-    addBar.appendChild(voiceSel);
-    addBar.appendChild(pickBtn);
-    addBar.appendChild(inlineGenBtn);
-    body.appendChild(addBar);
-
-    // Inline generation drawer (EC-13 offline-safe!)
-    if (genSt.open) {{
-      const genBox = document.createElement("div");
-      genBox.className = "kc-dt-inline-gen";
-      genBox.dataset.inlineGenDrawer = String(clip.clip_index);
-      if (genSt.loadingStatus) {{
-        const ld = document.createElement("div");
-        ld.className = "voc-formula-hint";
-        ld.textContent = "Checking Voice Studio Colab worker status...";
-        genBox.appendChild(ld);
-      }} else if (!genSt.isLive) {{
-        const off = document.createElement("div");
-        off.className = "kc-dt-offline-banner";
-        off.dataset.inlineOfflineBanner = String(clip.clip_index);
-        const msg = document.createElement("span");
-        msg.textContent = "Voice Studio Colab worker is offline — Pick Existing Take works 100% offline with your GCS takes, or boot Voice Studio Colab to generate new lines.";
-        const bootBtn = document.createElement("button");
-        bootBtn.type = "button";
-        bootBtn.className = "btn-xs btn-colab";
-        bootBtn.textContent = "Open Voice Studio & Boot Colab";
-        bootBtn.addEventListener("click", () => setStudioWorkspace("voice"));
-        off.appendChild(msg);
-        off.appendChild(bootBtn);
-        genBox.appendChild(off);
-      }} else {{
-        const ta = document.createElement("textarea");
-        ta.rows = 2;
-        ta.placeholder = "Type spoken dialogue line to synthesize via VoxCPM2 Controllable (48 kHz)...";
-        ta.value = genSt.text || "";
-        ta.addEventListener("input", () => {{ genSt.text = ta.value; }});
-        genBox.appendChild(ta);
-
-        const row2 = document.createElement("div");
-        row2.className = "kc-dt-line-controls";
-        const lSel = document.createElement("select");
-        MINIMAX_H3_DIALOGUE_LANGUAGES.forEach((lg) => {{
-          const o = document.createElement("option");
-          o.value = lg;
-          o.textContent = lg;
-          if (lg === (genSt.language || "English")) o.selected = true;
-          lSel.appendChild(o);
-        }});
-        lSel.addEventListener("change", () => {{ genSt.language = lSel.value; }});
-
-        const ctrlInp = document.createElement("input");
-        ctrlInp.type = "text";
-        ctrlInp.style.cssText = "flex:1;min-width:140px;padding:4px 6px;border-radius:4px;font-size:11px;background:var(--bg-card);color:var(--text);border:1px solid var(--border-strong);";
-        ctrlInp.placeholder = "Optional mood cue (e.g. tense whisper, urgent)";
-        ctrlInp.value = genSt.control || "";
-        ctrlInp.addEventListener("input", () => {{ genSt.control = ctrlInp.value; }});
-
-        const runBtn = document.createElement("button");
-        runBtn.type = "button";
-        runBtn.className = "btn-xs btn-primary";
-        runBtn.disabled = Boolean(genSt.submitting);
-        runBtn.textContent = genSt.submitting ? "Generating..." : "Generate & Attach Line";
-        runBtn.addEventListener("click", async () => {{
-          const spoken = String(genSt.text || "").trim();
-          if (!spoken) {{ showAlert("Enter dialogue text before generating.", "warn"); return; }}
-          const chosenVid = voiceSel.value || "";
-          if (!chosenVid) {{ showAlert("Select a structured voice in the bar above before generating inline.", "warn"); return; }}
-          genSt.submitting = true;
-          genSt.statusMsg = "Checking worker & submitting job...";
-          renderKcDraft();
-          try {{
-            const liveSt = await apiFetch("/api/voice-studio/status");
-            if (!liveSt || !liveSt.is_live) {{
-              genSt.isLive = false;
-              genSt.submitting = false;
-              genSt.statusMsg = "";
-              renderKcDraft();
-              return;
-            }}
-            const res = await apiFetch("/api/voice-studio/jobs", {{
-              method: "POST",
-              headers: {{ "Content-Type": "application/json" }},
-              body: JSON.stringify({{
-                job_type: "voice_synthesize",
-                engine: "voxcpm2",
-                synthesis_mode: "controllable_clone",
-                voice_id: chosenVid,
-                text: spoken,
-                control: String(genSt.control || "").trim() || undefined,
-                target_clip_duration_sec: null,
-              }}),
-            }});
-            const jobId = res && res.job && res.job.job_id;
-            if (!jobId) throw new Error("Voice Studio did not return a job_id.");
-            genSt.statusMsg = `Queued ${{jobId}} — waiting for Colab worker...`;
-            renderKcDraft();
-            let finalJob = res.job;
-            for (let attempt = 0; attempt < 120; attempt++) {{
-              if (finalJob.status === "completed" || finalJob.status === "failed" || finalJob.status === "cancelled") break;
-              await new Promise((r) => setTimeout(r, 1500));
-              const pollRes = await apiFetch(`/api/voice-studio/jobs/${{encodeURIComponent(jobId)}}`);
-              if (pollRes && pollRes.job) finalJob = pollRes.job;
-            }}
-            if (finalJob.status !== "completed" || !Array.isArray(finalJob.outputs) || !finalJob.outputs.length) {{
-              throw new Error((finalJob.error && finalJob.error.message) || `Inline synthesis ended with status: ${{finalJob.status}}`);
-            }}
-            const tk = buildTakeObjectFromVocJobOutput(finalJob, 0);
-            const sv = String(spkSel.value || "off_screen_narrator");
-            const isNarr = sv === "off_screen_narrator";
-            genSt.text = "";
-            genSt.statusMsg = "";
-            genSt.submitting = false;
-            attachTakeToClipDialogueTrackJS(clip, tk, {{
-              speakerType: isNarr ? "off_screen_narrator" : "character",
-              characterRef: isNarr ? null : sv.slice("character:".length),
-              spokenText: spoken,
-              language: genSt.language || "English",
-            }});
-            showAlert(`Generated & attached line to Clip #${{clip.clip_index}}.`, "success", {{ autoHideMs: 4000 }});
-          }} catch (err) {{
-            genSt.submitting = false;
-            genSt.statusMsg = err.message || "Inline generation failed.";
-            showAlert(genSt.statusMsg, "error");
-            renderKcDraft();
-          }}
-        }});
-        row2.appendChild(lSel);
-        row2.appendChild(ctrlInp);
-        row2.appendChild(runBtn);
-        genBox.appendChild(row2);
-        if (genSt.statusMsg) {{
-          const stLine = document.createElement("div");
-          stLine.className = "voc-formula-hint";
-          stLine.textContent = genSt.statusMsg;
-          genBox.appendChild(stLine);
-        }}
-      }}
-      body.appendChild(genBox);
-    }}
-
-    // Ordered dialogue line rows
-    if (metrics.items.length) {{
-      const linesWrap = document.createElement("div");
-      linesWrap.className = "kc-dt-lines";
-      const dtLines = clip.dialogue_track.lines;
-      metrics.items.forEach((it, sortedPos) => {{
-        const ln = it.ln;
-        const row = document.createElement("div");
-        row.className = `kc-dt-line-row ${{it.missingCharacter ? "has-error" : ""}}`.trim();
-        row.dataset.lineId = String(ln.line_id || "");
-
-        const top = document.createElement("div");
-        top.className = "kc-dt-line-top";
-        const leftChips = document.createElement("div");
-        leftChips.className = "voc-chip-row";
-
-        const spkBadge = document.createElement("span");
-        spkBadge.className = "meta-chip";
-        spkBadge.style.borderColor = it.speakerColor;
-        spkBadge.style.color = it.speakerColor;
-        spkBadge.textContent = it.isNarr
-          ? `Off-screen Narrator (${{it.speakerTag}})`
-          : (it.personInfo ? `<Subject ${{it.personInfo.subjectSlot}}> (${{it.speakerTag}}) · ${{it.personInfo.name}}` : `${{String(it.charRef || "").split("/").pop()}} (${{it.speakerTag}})`);
-        leftChips.appendChild(spkBadge);
-
-        if (it.missingCharacter) {{
-          const miss = document.createElement("span");
-          miss.className = "kc-dt-missing-pill";
-          miss.textContent = "DIALOGUE_SPEAKER_NOT_IN_CLIP";
-          miss.title = `Character '${{it.charRef}}' is not attached to this clip's visual references.`;
-          leftChips.appendChild(miss);
-        }}
-        if (it.compoundTag) {{
-          const ov = document.createElement("span");
-          ov.className = "kc-dt-overlap-pill";
-          ov.textContent = `OVERLAP ${{it.compoundTag}}`;
-          ov.title = `Deliberate overlapping speech with ${{it.overlapsWith.join(", ")}} (EC-07).`;
-          leftChips.appendChild(ov);
-        }}
-        if (ln.voice_id) {{
-          const vChip = document.createElement("span");
-          vChip.className = "meta-chip";
-          vChip.textContent = `@${{ln.voice_id}}`;
-          leftChips.appendChild(vChip);
-        }}
-
-        const rightBtns = document.createElement("div");
-        rightBtns.className = "voc-chip-row";
-        const upBtn = document.createElement("button");
-        upBtn.type = "button";
-        upBtn.className = "btn-xs btn-ghost";
-        upBtn.textContent = "↑";
-        upBtn.title = "Move line earlier";
-        upBtn.disabled = sortedPos === 0;
-        upBtn.addEventListener("click", () => {{
-          const prevItem = metrics.items[sortedPos - 1];
-          if (!prevItem) return;
-          const tmpStart = Number(prevItem.ln.start_offset_sec || 0);
-          prevItem.ln.start_offset_sec = Number((tmpStart + Number(ln.duration_sec || 0) + 0.30).toFixed(3));
-          prevItem.ln.end_offset_sec = Number((prevItem.ln.start_offset_sec + Number(prevItem.ln.duration_sec || 0)).toFixed(4));
-          ln.start_offset_sec = tmpStart;
-          ln.end_offset_sec = Number((tmpStart + Number(ln.duration_sec || 0)).toFixed(4));
-          invalidateDialogueTrackAssemblyJS(clip);
-          markClipNeedsRecompileJS(clip, "dialogue_timing_modified");
-          renderKcDraft();
-        }});
-        const dnBtn = document.createElement("button");
-        dnBtn.type = "button";
-        dnBtn.className = "btn-xs btn-ghost";
-        dnBtn.textContent = "↓";
-        dnBtn.title = "Move line later";
-        dnBtn.disabled = sortedPos >= metrics.items.length - 1;
-        dnBtn.addEventListener("click", () => {{
-          const nextItem = metrics.items[sortedPos + 1];
-          if (!nextItem) return;
-          const curStart = Number(ln.start_offset_sec || 0);
-          nextItem.ln.start_offset_sec = curStart;
-          nextItem.ln.end_offset_sec = Number((curStart + Number(nextItem.ln.duration_sec || 0)).toFixed(4));
-          ln.start_offset_sec = Number((nextItem.ln.end_offset_sec + 0.30).toFixed(3));
-          ln.end_offset_sec = Number((ln.start_offset_sec + Number(ln.duration_sec || 0)).toFixed(4));
-          invalidateDialogueTrackAssemblyJS(clip);
-          markClipNeedsRecompileJS(clip, "dialogue_timing_modified");
-          renderKcDraft();
-        }});
-        const delBtn = document.createElement("button");
-        delBtn.type = "button";
-        delBtn.className = "btn-xs btn-danger";
-        delBtn.textContent = "×";
-        delBtn.title = "Remove dialogue line";
-        delBtn.addEventListener("click", () => {{
-          dtLines.splice(it.origIdx, 1);
-          if (!dtLines.length) {{
-            clip.dialogue_track = null;
-            if (kcState.openPrecisionOverrideClipIds) kcState.openPrecisionOverrideClipIds.delete(Number(clip.clip_index));
-            kcState.openDialogueClipIds.delete(Number(clip.clip_index));
-            const restoredVs = analyzeClipVoiceSwapJS(clip.references || [], "voice_swap");
-            if (restoredVs.activeCount > 0) {{
-              clip.voice_mode = "voice_swap";
-              clip.voice_swap = !restoredVs.conflict && restoredVs.primaryBinding
-                ? buildVoiceSwapPayloadFromBindingJS(restoredVs.primaryBinding)
-                : null;
-            }} else {{
-              clip.voice_mode = "native";
-              clip.voice_swap = null;
-            }}
-            markClipNeedsRecompileJS(clip, "voice_mode_changed");
-          }} else {{
-            dtLines.forEach((l, k) => {{ l.line_id = `line_${{String(k + 1).padStart(2, "0")}}`; }});
-            invalidateDialogueTrackAssemblyJS(clip);
-            markClipNeedsRecompileJS(clip, "dialogue_timing_modified");
-          }}
-          syncKcDraftDialogueMode();
-          updatePrecisionOverrideTurboAdvisoryJS();
-          renderKcDraft();
-        }});
-        rightBtns.appendChild(upBtn);
-        rightBtns.appendChild(dnBtn);
-        rightBtns.appendChild(delBtn);
-
-        top.appendChild(leftChips);
-        top.appendChild(rightBtns);
-        row.appendChild(top);
-
-        const textInp = document.createElement("input");
-        textInp.type = "text";
-        textInp.className = "kc-dt-text-input";
-        textInp.value = ln.spoken_text || "";
-        textInp.setAttribute("aria-label", `Spoken text for ${{ln.line_id}}`);
-        textInp.addEventListener("change", () => {{
-          ln.spoken_text = textInp.value.trim() || "Spoken line.";
-          invalidateDialogueTrackAssemblyJS(clip);
-          markClipNeedsRecompileJS(clip, "spoken_wording_edited");
-          renderKcDraft();
-        }});
-        row.appendChild(textInp);
-
-        const ctrls = document.createElement("div");
-        ctrls.className = "kc-dt-line-controls";
-
-        const lSel = document.createElement("select");
-        lSel.setAttribute("aria-label", `Language for ${{ln.line_id}}`);
-        const curLang = normalizeDialogueTrackLanguageJS(ln.language, ln.spoken_text);
-        MINIMAX_H3_DIALOGUE_LANGUAGES.forEach((lg) => {{
-          const o = document.createElement("option");
-          o.value = lg;
-          o.textContent = lg;
-          if (lg === curLang) o.selected = true;
-          lSel.appendChild(o);
-        }});
-        lSel.addEventListener("change", () => {{
-          ln.language = lSel.value;
-          invalidateDialogueTrackAssemblyJS(clip);
-          markClipNeedsRecompileJS(clip, "spoken_wording_edited");
-          renderKcDraft();
-        }});
-
-        const startLbl = document.createElement("label");
-        startLbl.textContent = "Start(s) ";
-        const startInp = document.createElement("input");
-        startInp.type = "number";
-        startInp.step = "0.05";
-        startInp.min = "0";
-        startInp.value = Number(ln.start_offset_sec || 0).toFixed(2);
-        startInp.setAttribute("aria-label", `Start offset seconds for ${{ln.line_id}}`);
-        startInp.addEventListener("change", () => {{
-          const v = Math.max(0, Number(startInp.value || 0));
-          ln.start_offset_sec = Number.isFinite(v) ? Number(v.toFixed(3)) : 0;
-          ln.end_offset_sec = Number((ln.start_offset_sec + Number(ln.duration_sec || 0)).toFixed(4));
-          invalidateDialogueTrackAssemblyJS(clip);
-          markClipNeedsRecompileJS(clip, "dialogue_timing_modified");
-          renderKcDraft();
-        }});
-        startLbl.appendChild(startInp);
-
-        const spanInfo = document.createElement("span");
-        spanInfo.textContent = `→ ${{it.endSec.toFixed(2)}}s (${{it.durSec.toFixed(2)}}s)`;
-
-        const gainLbl = document.createElement("label");
-        gainLbl.textContent = "Gain(dB) ";
-        const gainInp = document.createElement("input");
-        gainInp.type = "number";
-        gainInp.min = "-6";
-        gainInp.max = "6";
-        gainInp.step = "0.5";
-        gainInp.value = Number(ln.gain_db || 0).toFixed(1);
-        gainInp.setAttribute("aria-label", `Gain dB for ${{ln.line_id}}`);
-        gainInp.addEventListener("change", () => {{
-          const g = Number(gainInp.value || 0);
-          ln.gain_db = Number.isFinite(g) ? Math.max(-6, Math.min(6, g)) : 0;
-          invalidateDialogueTrackAssemblyJS(clip);
-        }});
-        gainLbl.appendChild(gainInp);
-
-        ctrls.appendChild(lSel);
-        ctrls.appendChild(startLbl);
-        ctrls.appendChild(spanInfo);
-        ctrls.appendChild(gainLbl);
-        row.appendChild(ctrls);
-
-        if (ln.audio_gcs_path) {{
-          const srcAudio = document.createElement("audio");
-          srcAudio.className = "voc-audio-player";
-          srcAudio.controls = true;
-          srcAudio.preload = "none";
-          srcAudio.src = ln.preview_url || buildVocMediaUrl(ln.audio_gcs_path);
-          row.appendChild(srcAudio);
-        }}
-
-        linesWrap.appendChild(row);
-      }});
-      body.appendChild(linesWrap);
-
-      // Visual Timeline Fit Bar + 1-Click Resize Clip to Fit
-      const tlWrap = document.createElement("div");
-      tlWrap.className = "kc-dt-timeline-wrap";
-      tlWrap.dataset.dialogueTimeline = String(clip.clip_index);
-
-      const bar = document.createElement("div");
-      bar.className = "kc-dt-timeline-bar";
-      const scaleDur = Math.max(spec.clip_duration_sec, metrics.totalSpokenEndSec, 0.1);
-      metrics.items.forEach((it) => {{
-        const seg = document.createElement("div");
-        seg.className = `kc-dt-timeline-seg ${{it.endSec > spec.max_spoken_end_sec + 1e-6 ? "overflow" : ""}}`.trim();
-        const leftPct = Math.min(100, Math.max(0, (it.startSec / scaleDur) * 100));
-        const widthPct = Math.max(2, Math.min(100 - leftPct, (it.durSec / scaleDur) * 100));
-        seg.style.left = `${{leftPct.toFixed(2)}}%`;
-        seg.style.width = `${{widthPct.toFixed(2)}}%`;
-        seg.style.background = it.speakerColor;
-        seg.textContent = `${{it.speakerTag}} · ${{it.durSec.toFixed(1)}}s`;
-        seg.title = `${{it.speakerTag}}: ${{it.startSec.toFixed(2)}}s → ${{it.endSec.toFixed(2)}}s`;
-        bar.appendChild(seg);
-      }});
-      const marginPct = Math.min(100, Math.max(0, (spec.max_spoken_end_sec / scaleDur) * 100));
-      const marginLine = document.createElement("div");
-      marginLine.className = "kc-dt-timeline-margin";
-      marginLine.style.left = `${{marginPct.toFixed(2)}}%`;
-      marginLine.title = `0.15s safety margin ceiling: ${{spec.max_spoken_end_sec.toFixed(2)}}s / ${{spec.clip_duration_sec.toFixed(2)}}s`;
-      bar.appendChild(marginLine);
-      tlWrap.appendChild(bar);
-
-      const tlMeta = document.createElement("div");
-      tlMeta.className = `kc-dt-timeline-meta ${{metrics.fits ? "fits" : "overflow"}}`;
-      const tlMsg = document.createElement("span");
-      if (metrics.fits) {{
-        tlMsg.textContent = `Fits ${{spec.target_frame_count}}f (${{spec.clip_duration_sec.toFixed(2)}}s) · Ends ${{metrics.totalSpokenEndSec.toFixed(2)}}s · ${{metrics.headroomSec.toFixed(2)}}s headroom (0.15s tail margin)`;
-      }} else {{
-        tlMsg.textContent = `OVERFLOW +${{metrics.excessSec.toFixed(2)}}s · Ends ${{metrics.totalSpokenEndSec.toFixed(2)}}s > max ${{spec.max_spoken_end_sec.toFixed(2)}}s (${{spec.target_frame_count}}f)`;
-      }}
-      tlMeta.appendChild(tlMsg);
-      if (!metrics.fits) {{
-        if (metrics.recommendedTier) {{
-          const rszBtn = document.createElement("button");
-          rszBtn.type = "button";
-          rszBtn.className = "btn-xs btn-amber";
-          rszBtn.dataset.action = "resize-clip-to-fit";
-          rszBtn.textContent = `Resize Clip to Fit (${{metrics.recommendedTier.preset_label}})`;
-          rszBtn.addEventListener("click", () => {{
-            applyDialogueClipResizeJS(clip, metrics.recommendedTier);
-            showAlert(`Resized Clip #${{clip.clip_index}} to ${{metrics.recommendedTier.preset_label}}.`, "success", {{ autoHideMs: 3500 }});
-          }});
-          tlMeta.appendChild(rszBtn);
-        }} else {{
-          const splitNote = document.createElement("span");
-          splitNote.textContent = "Exceeds max 15s (362f) ceiling — split across chained clips.";
-          tlMeta.appendChild(splitNote);
-        }}
-      }}
-      tlWrap.appendChild(tlMeta);
-      body.appendChild(tlWrap);
-
-      // Assemble & Preview Row
-      const prevSt = kcState.assembledPreviewByClip[clipKey] || {{}};
-      const asmRow = document.createElement("div");
-      asmRow.className = "kc-dt-assemble-row";
-
-      const asmBtn = document.createElement("button");
-      asmBtn.type = "button";
-      asmBtn.className = "btn-sm btn-success";
-      asmBtn.dataset.action = "assemble-dialogue";
-      asmBtn.disabled = Boolean(prevSt.assembling);
-      asmBtn.textContent = prevSt.assembling ? "Assembling 48 kHz + 32 kHz..." : "Assemble & Preview Clip Dialogue";
-      asmBtn.addEventListener("click", async () => {{
-        const epId = (kcState.draft && kcState.draft.episode_id) ? kcState.draft.episode_id : `ep_draft_${{Date.now()}}`;
-        kcState.assembledPreviewByClip[clipKey] = Object.assign({{}}, prevSt, {{ assembling: true, errorText: "", recommendedTier: null }});
-        renderKcDraft();
-        try {{
-          const res = await apiFetch(chApi("/dialogue/assemble"), {{
-            method: "POST",
-            headers: {{ "Content-Type": "application/json" }},
-            body: JSON.stringify({{
-              episode_id: epId,
-              clip_index: Number(clip.clip_index || (clipArrIdx + 1)),
-              visual_references: clip.references || [],
-              lines: (clip.dialogue_track && clip.dialogue_track.lines) || [],
-              target_frame_count: spec.target_frame_count,
-              num_frames: Number(clip.num_frames || 124),
-              chain_from_previous: Boolean(clip.chain_from_previous),
-              continuation: clip.continuation || null,
-              audio_policy: (clip.dialogue_track && clip.dialogue_track.audio_policy) || "studio_dialogue_only",
-              room_acoustics_preset: normalizeRoomAcousticsPresetJS(clip.room_acoustics_preset || "auto"),
-              scene_text: String(clip.situation || clip.prompt || ""),
-            }}),
-          }});
-          clip.dialogue_track = res.dialogue_track;
-          clip.voice_references = [];
-          clip.dialogue_mode = "dialogue_allowed";
-          syncKcDraftDialogueMode();
-          const lufsBit = Number.isFinite(Number(res.measured_lufs)) ? `${{Number(res.measured_lufs).toFixed(1)}} LUFS` : "-17.0 LUFS";
-          const tpBit = Number.isFinite(Number(res.measured_true_peak_dbfs)) ? ` · TP ${{Number(res.measured_true_peak_dbfs).toFixed(1)}} dBFS` : "";
-          const hitBit = res.cache_hit ? " · GCS cache hit" : ` · ${{Math.round(Number(res.assembly_ms || 0))}} ms`;
-          kcState.assembledPreviewByClip[clipKey] = {{
-            assembling: false,
-            previewUrl: res.preview_url || "",
-            downloadUrl: res.download_url || "",
-            guidePreviewUrl: res.guide_preview_url || "",
-            metricsText: `Assembled 48 kHz master + 32 kHz guide · ${{lufsBit}}${{tpBit}} · headroom ${{Number(res.remaining_margin_sec || 0).toFixed(2)}}s${{hitBit}}`,
-            errorText: "",
-            recommendedTier: null,
-          }};
-          renderKcDraft();
-          showAlert(`Assembled Clip #${{clip.clip_index}} dialogue track (48 kHz master + 32 kHz guide).`, "success", {{ autoHideMs: 4000 }});
-        }} catch (err) {{
-          const det = (err.payload && err.payload.details) || {{}};
-          let recFromErr = null;
-          if (det.recommended_frame_count) {{
-            recFromErr = recommendFittingFrameTierJS(
-              Number(det.total_spoken_end_sec || metrics.totalSpokenEndSec || 0),
-              Boolean(clip.chain_from_previous)
-            );
-          }}
-          kcState.assembledPreviewByClip[clipKey] = Object.assign({{}}, kcState.assembledPreviewByClip[clipKey] || {{}}, {{
-            assembling: false,
-            errorText: `[${{err.code || "ASSEMBLE_ERROR"}}] ${{err.message || "Failed to assemble clip dialogue."}}`,
-            recommendedTier: recFromErr,
-          }});
-          renderKcDraft();
-          showAlert(err.message || "Clip dialogue assembly failed.", "error");
-        }}
-      }});
-      asmRow.appendChild(asmBtn);
-
-      const clrBtn = document.createElement("button");
-      clrBtn.type = "button";
-      clrBtn.className = "btn-xs btn-ghost";
-      clrBtn.dataset.action = "clear-dialogue-track";
-      clrBtn.textContent = "Clear Track";
-      clrBtn.addEventListener("click", () => {{
-        clip.dialogue_track = null;
-        delete kcState.assembledPreviewByClip[clipKey];
-        if (kcState.openPrecisionOverrideClipIds) kcState.openPrecisionOverrideClipIds.delete(Number(clip.clip_index));
-        kcState.openDialogueClipIds.delete(Number(clip.clip_index));
-        const restoredVs = analyzeClipVoiceSwapJS(clip.references || [], "voice_swap");
-        if (restoredVs.activeCount > 0) {{
-          clip.voice_mode = "voice_swap";
-          clip.voice_swap = !restoredVs.conflict && restoredVs.primaryBinding
-            ? buildVoiceSwapPayloadFromBindingJS(restoredVs.primaryBinding)
-            : null;
-        }} else {{
-          clip.voice_mode = "native";
-          clip.voice_swap = null;
-        }}
-        markClipNeedsRecompileJS(clip, "voice_mode_changed");
-        syncKcDraftDialogueMode();
-        updatePrecisionOverrideTurboAdvisoryJS();
-        renderKcDraft();
-      }});
-      asmRow.appendChild(clrBtn);
-      body.appendChild(asmRow);
-
-      if (prevSt.errorText) {{
-        const errBox = document.createElement("div");
-        errBox.className = "kc-dt-status-box error";
-        errBox.textContent = prevSt.errorText;
-        if (prevSt.recommendedTier) {{
-          const rBtn = document.createElement("button");
-          rBtn.type = "button";
-          rBtn.className = "btn-xs btn-amber";
-          rBtn.style.marginLeft = "8px";
-          rBtn.textContent = `Resize to ${{prevSt.recommendedTier.preset_label}}`;
-          rBtn.addEventListener("click", () => applyDialogueClipResizeJS(clip, prevSt.recommendedTier));
-          errBox.appendChild(rBtn);
-        }}
-        body.appendChild(errBox);
-      }}
-      if (prevSt.previewUrl) {{
-        const okBox = document.createElement("div");
-        okBox.className = "kc-dt-status-box ok";
-        okBox.textContent = prevSt.metricsText || "Assembled 48 kHz master + 32 kHz guide ready.";
-        body.appendChild(okBox);
-
-        const mixAudio = document.createElement("audio");
-        mixAudio.className = "kc-dt-assembled-audio";
-        mixAudio.dataset.assembledDialogueAudio = String(clip.clip_index);
-        mixAudio.controls = true;
-        mixAudio.preload = "none";
-        mixAudio.src = prevSt.previewUrl;
-        body.appendChild(mixAudio);
-      }}
-    }}
-
-    details.appendChild(body);
-    return details;
-  }}
-
   function renderKcDraft() {{
     const strip = $("kcArcStrip");
     const premStrip = $("kcFullPremiseStrip");
@@ -18618,10 +16264,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       segRole.textContent = clip.seed_id || clip.beat_role || (`Clip ${{clip.clip_index}}`);
       const segSub = document.createElement("div");
       segSub.className = "arc-seg-cam";
-      const vCnt = (clip.voice_references || []).length;
-      segSub.textContent = vCnt > 0
-        ? `${{(clip.references || []).length}} img · ${{vCnt}} voice · Ref2VA`
-        : `${{(clip.references || []).length}} ref(s) · 6-Section Ref2VA`;
+      segSub.textContent = `${{(clip.references || []).length}} ref(s) · 6-Section Ref2VA`;
       const segMeter = document.createElement("div");
       segMeter.className = "arc-meter";
       const segFill = document.createElement("div");
@@ -18721,11 +16364,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         headLeft.appendChild(stalePill);
       }}
 
-      const effClipVoiceMode = resolveClipVoiceModeJS(clip);
-      const isPrecisionClip = effClipVoiceMode === "precision_override" || Boolean(kcState.openPrecisionOverrideClipIds && kcState.openPrecisionOverrideClipIds.has(Number(clip.clip_index)));
-      const isVoiceSwapClip = effClipVoiceMode === "voice_swap";
-      const clipVsAnalysis = analyzeClipVoiceSwapJS(clip.references || [], effClipVoiceMode, clip.voice_swap);
-
       const headRight = document.createElement("div");
       headRight.className = "clip-head-right";
       const seedLbl = document.createElement("label");
@@ -18772,30 +16410,16 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       removeClipBtn.title = "Remove clip and renumber remaining clips 1..N";
       removeClipBtn.addEventListener("click", () => removeKcDraftClip(clipArrIdx));
 
-      const hasClipVoices = Array.isArray(clip.voice_references) && clip.voice_references.length > 0;
-      const isClipDialogueLocked = isDialogueTrackLockedJS(clip.dialogue_track) || isPrecisionClip;
       const clipDialOn = effectiveKcDialogueMode(clip) === "dialogue_allowed";
-      const clipDialLocked = hasClipVoices || isClipDialogueLocked || isVoiceSwapClip;
       const clipDialLbl = document.createElement("label");
-      clipDialLbl.className = `toggle-pill clip-dialogue-toggle ${{clipDialOn ? "on-violet" : ""}} ${{clipDialLocked ? "locked" : ""}}`.trim();
-      clipDialLbl.title = isClipDialogueLocked
-        ? "Auto-locked ON while Precision Override (Hard Audio Lock) is active."
-        : (isVoiceSwapClip
-          ? "Auto-locked ON while Voice Swap is active on a character chip."
-          : (hasClipVoices
-            ? "Auto-locked ON while <Audio> voice reference(s) are attached to this clip."
-            : "Toggle spoken dialogue for THIS clip only (does not change channel default)."));
+      clipDialLbl.className = `toggle-pill clip-dialogue-toggle ${{clipDialOn ? "on-violet" : ""}}`.trim();
+      clipDialLbl.title = "Toggle pure native spoken dialogue for THIS clip only (disables r34l1sm on talking clips while keeping realism_30step for silent clips).";
       const clipDialCb = document.createElement("input");
       clipDialCb.type = "checkbox";
       clipDialCb.dataset.clipDialogueToggle = String(clip.clip_index);
       clipDialCb.checked = clipDialOn;
-      clipDialCb.disabled = clipDialLocked;
       const clipDialTxt = document.createElement("span");
-      clipDialTxt.textContent = isClipDialogueLocked
-        ? "Dialogue ON (Precision)"
-        : (isVoiceSwapClip
-          ? "Dialogue ON (Voice Swap)"
-          : (hasClipVoices ? "Dialogue ON (Voice)" : (clipDialOn ? "Dialogue ON" : "Dialogue OFF")));
+      clipDialTxt.textContent = clipDialOn ? "Dialogue ON" : "Dialogue OFF";
       clipDialLbl.appendChild(clipDialCb);
       clipDialLbl.appendChild(clipDialTxt);
 
@@ -18874,15 +16498,11 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       recompileBar.appendChild(recompileMsg);
       recompileBar.appendChild(recompileBtn);
 
-      let syncClipEmptyDialogueUiInPlace = null;
       const syncClipRecompileUiInPlace = () => {{
         const dirty = Boolean(clip.needs_recompile);
         needsRecompileBadge.style.display = dirty ? "inline-flex" : "none";
         recompileBar.style.display = dirty ? "flex" : "none";
         recompileMsg.textContent = `Needs Re-Compile: ${{formatRecompileReasonJS(clip.recompile_reason)}}`;
-        if (typeof syncClipEmptyDialogueUiInPlace === "function") {{
-          syncClipEmptyDialogueUiInPlace();
-        }}
         updateClipGuardChips(guards, clip);
         refreshKcDraftHealthBadge();
         updateKcApproveBar();
@@ -18895,6 +16515,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           clip.spoken_dialogue = "";
           clip.spoken_word_count = 0;
         }}
+        clip.realism_lora_active = resolveClipRealismLoraActiveJS(clip, activeProf, effStyleForDraft);
         clipDialLbl.classList.toggle("on-violet", nextOn);
         clipDialTxt.textContent = nextOn ? "Dialogue ON" : "Dialogue OFF";
         if (clip.compiled_input_hash || clip.prompt) {{
@@ -19050,49 +16671,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           `Retention mode for Clip ${{clip.clip_index}} <Picture ${{slotNum}}>`,
         );
         rp.appendChild(clipRetSel);
-        if (kind === "person" && (r.object_path || r.drive_rel_path)) {{
-          const rPath = String(r.object_path || r.drive_rel_path || "").trim();
-          let chipCurVid = "";
-          if (Object.prototype.hasOwnProperty.call(r, "voice_id")) {{
-            chipCurVid = String(r.voice_id || "").trim();
-          }} else if (
-            clip.voice_swap &&
-            typeof clip.voice_swap === "object" &&
-            clip.voice_swap.voice_id &&
-            (
-              (clip.voice_swap.character_ref && String(clip.voice_swap.character_ref).trim() === rPath) ||
-              (entry.subjectSlot && Number(clip.voice_swap.subject_slot) === Number(entry.subjectSlot))
-            )
-          ) {{
-            chipCurVid = String(clip.voice_swap.voice_id).trim();
-          }}
-          rp.appendChild(createInlineCharVoiceBadgeJS(r, {{
-            currentVoiceId: chipCurVid,
-            onSelect: (nextVid) => {{
-              r.voice_id = nextVid || null;
-              r.speaking = Boolean(nextVid);
-              clip._serverMissingDialogueError = null;
-              if (!isPrecisionClip) {{
-                const nextVs = analyzeClipVoiceSwapJS(clip.references || [], "voice_swap");
-                if (nextVs.activeCount > 0) {{
-                  clip.voice_mode = "voice_swap";
-                  clip.voice_references = [];
-                  clip.dialogue_mode = "dialogue_allowed";
-                  clip.voice_swap = (!nextVs.conflict && nextVs.primaryBinding)
-                    ? buildVoiceSwapPayloadFromBindingJS(nextVs.primaryBinding)
-                    : null;
-                }} else {{
-                  clip.voice_mode = (clip.voice_references && clip.voice_references.length > 0) ? "legacy_timbre" : "native";
-                  clip.voice_swap = null;
-                }}
-              }}
-              markClipNeedsRecompileJS(clip, "voice_binding_changed");
-              syncKcDraftDialogueMode();
-              updatePrecisionOverrideTurboAdvisoryJS();
-              renderKcDraft();
-            }},
-          }}));
-        }}
         if (kind === "weapon" || kind === "prop" || kind === "vehicle") {{
           const rmBtn = document.createElement("button");
           rmBtn.type = "button";
@@ -19114,15 +16692,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       attachBtn.className = "btn-xs btn-ghost";
       attachBtn.textContent = "+ Attach Asset";
       attachBtn.addEventListener("click", () => {{
-        kcState.attachingVoiceClipIndex = null;
         kcState.attachingClipIndex = kcState.attachingClipIndex === clip.clip_index ? null : clip.clip_index;
         renderKcDraft();
       }});
       pills.appendChild(attachBtn);
-
-      if (isClipDialogueLocked && kcState.attachingVoiceClipIndex === clip.clip_index) {{
-        kcState.attachingVoiceClipIndex = null;
-      }}
 
       updateClipGuardChips(guards, clip);
       syncCardRetentionMeta();
@@ -19133,185 +16706,21 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       body.appendChild(cardAdvStrip);
       body.appendChild(cardRetHint);
 
-      // Compact Voice-Mode, Room Acoustics & Opt-In Precision Override Bar (FS-046 §5.1)
-      const voiceBar = document.createElement("div");
-      voiceBar.className = "kc-voice-mode-bar";
-      voiceBar.dataset.clipVoiceBar = String(clip.clip_index);
-
-      const voiceBarLeft = document.createElement("div");
-      voiceBarLeft.className = "kc-voice-mode-bar-left";
-
-      const vModePill = document.createElement("span");
-      if (isPrecisionClip) {{
-        vModePill.className = "kc-voice-mode-badge precision";
-        vModePill.textContent = "Precision Override · Hard Audio Lock";
-      }} else if (isVoiceSwapClip) {{
-        vModePill.className = "kc-voice-mode-badge voice-swap";
-        vModePill.textContent = "Voice Swap · Auto Timing";
-      }} else if (effClipVoiceMode === "legacy_timbre") {{
-        vModePill.className = "kc-voice-mode-badge legacy";
-        vModePill.textContent = "Legacy Timbre (<Audio>)";
-      }} else {{
-        vModePill.className = "kc-voice-mode-badge";
-        vModePill.textContent = "Native Audio";
-      }}
-      voiceBarLeft.appendChild(vModePill);
-
-      if (isVoiceSwapClip || isPrecisionClip) {{
-        const acWrap = document.createElement("span");
-        acWrap.className = "kc-room-acoustics-wrap";
-        const acLbl = document.createElement("label");
-        acLbl.textContent = "Room Acoustics";
-        const acSel = document.createElement("select");
-        acSel.className = "kc-room-acoustics-select";
-        acSel.dataset.clipRoomAcoustics = String(clip.clip_index);
-        acSel.setAttribute("aria-label", `Room Acoustics preset for Clip ${{clip.clip_index}}`);
-        populateRoomAcousticsSelectOptionsJS(acSel, clip.room_acoustics_preset || "auto");
-        acSel.addEventListener("change", () => {{
-          const nextAc = normalizeRoomAcousticsPresetJS(acSel.value);
-          clip.room_acoustics_preset = nextAc;
-          clip.room_acoustics_resolved = resolveRoomAcousticsPresetJS(nextAc, clip.situation || "");
-        }});
-        acWrap.appendChild(acLbl);
-        acWrap.appendChild(acSel);
-        voiceBarLeft.appendChild(acWrap);
-      }}
-
-      const precToggleLbl = document.createElement("label");
-      precToggleLbl.className = `kc-precision-optin-toggle ${{isPrecisionClip ? "active" : ""}}`.trim();
-      precToggleLbl.title = "Lock an exact pre-recorded Voice Studio take directly into MiniMax-H3 during rendering (preserves exact words + voice; 20-Step Base recommended).";
-      const precToggleCb = document.createElement("input");
-      precToggleCb.type = "checkbox";
-      precToggleCb.dataset.action = "toggle-precision-override";
-      precToggleCb.dataset.clipIndex = String(clip.clip_index);
-      precToggleCb.checked = isPrecisionClip;
-      precToggleCb.addEventListener("change", () => {{
-        const turnOn = Boolean(precToggleCb.checked);
-        if (turnOn) {{
-          switchClipToPrecisionOverrideJS(clip);
-          return;
-        }} else {{
-          clip.dialogue_track = null;
-          clip._serverMissingDialogueError = null;
-          if (kcState.openPrecisionOverrideClipIds) kcState.openPrecisionOverrideClipIds.delete(Number(clip.clip_index));
-          kcState.openDialogueClipIds.delete(Number(clip.clip_index));
-          const restoredVs = analyzeClipVoiceSwapJS(clip.references || [], "voice_swap");
-          if (restoredVs.activeCount > 0) {{
-            clip.voice_mode = "voice_swap";
-            clip.voice_swap = (!restoredVs.conflict && restoredVs.primaryBinding)
-              ? buildVoiceSwapPayloadFromBindingJS(restoredVs.primaryBinding)
-              : null;
-          }} else {{
-            clip.voice_mode = "native";
-            clip.voice_swap = null;
-          }}
-          markClipNeedsRecompileJS(clip, "voice_mode_changed");
-        }}
-        syncKcDraftDialogueMode();
-        updatePrecisionOverrideTurboAdvisoryJS();
-        renderKcDraft();
-      }});
-      const precToggleTxt = document.createElement("span");
-      precToggleTxt.textContent = "Precision Override (Exact Pre-Recorded Audio)";
-      precToggleLbl.appendChild(precToggleCb);
-      precToggleLbl.appendChild(precToggleTxt);
-
-      voiceBar.appendChild(voiceBarLeft);
-      voiceBar.appendChild(precToggleLbl);
-      body.appendChild(voiceBar);
-
-      // FS-047 Part 2: Plain-English Voice-Mode Explanation & Non-Blocking Voice-Ref Hygiene Strip on Clip Card
-      const clipBoundVoiceId = (clipVsAnalysis.primaryBinding && clipVsAnalysis.primaryBinding.voice_id)
-        || (clip.voice_swap && clip.voice_swap.voice_id)
-        || "";
-      const clipBoundVoiceDoc = clipBoundVoiceId ? findVoiceDocByIdJS(clipBoundVoiceId) : null;
-      const clipBoundVoiceName = (clipBoundVoiceDoc && (clipBoundVoiceDoc.display_name || clipBoundVoiceDoc.voice_label || clipBoundVoiceDoc.voice_id))
-        || clipBoundVoiceId
-        || "";
-      const clipHasStoredRefText = Boolean(
-        (clipBoundVoiceDoc && String(clipBoundVoiceDoc.ref_text || "").trim()) ||
-        (clip.voice_swap && String(clip.voice_swap.ref_text || "").trim())
-      );
-
-      const clipVoiceExplain = document.createElement("div");
-      const clipExp = formatVoiceModeExplanationJS(effClipVoiceMode, {{
-        voiceName: clipBoundVoiceName,
-        hasStoredRefText: clipHasStoredRefText,
-      }});
-      clipVoiceExplain.className = `kc-voice-mode-explain mode-${{effClipVoiceMode.replace(/_/g, "-")}}`;
-      clipVoiceExplain.dataset.clipVoiceModeExplain = String(clip.clip_index);
-      clipVoiceExplain.setAttribute("role", "note");
-      const clipExpStrong = document.createElement("strong");
-      clipExpStrong.textContent = `${{clipExp.headline}}: `;
-      clipVoiceExplain.appendChild(clipExpStrong);
-      clipVoiceExplain.appendChild(document.createTextNode(clipExp.body));
-      body.appendChild(clipVoiceExplain);
-
-      const clipVoiceAdvStrip = document.createElement("div");
-      clipVoiceAdvStrip.className = "kc-voice-ref-advisory-strip";
-      clipVoiceAdvStrip.dataset.clipVoiceRefAdvisory = String(clip.clip_index);
-      clipVoiceAdvStrip.setAttribute("role", "status");
-      if (isVoiceSwapClip && !clipVsAnalysis.conflict) {{
-        const serverAdvs = (clip.voice_swap && Array.isArray(clip.voice_swap.voice_ref_advisories) && clip.voice_swap.voice_ref_advisories.length)
-          ? clip.voice_swap.voice_ref_advisories
-          : (clipBoundVoiceDoc
-            ? evaluateVoiceRefAdvisoriesJS(clipBoundVoiceDoc, {{ voice_id: clipBoundVoiceId, clip_index: clip.clip_index }})
-            : []);
-        renderVoiceRefAdvisoryStripElJS(clipVoiceAdvStrip, serverAdvs, clipBoundVoiceName);
-      }}
-      body.appendChild(clipVoiceAdvStrip);
-
-      // EC-05 Multi-Speaker Voice-Swap Warning Banner on Compiled Clip Card
-      if (clipVsAnalysis.conflict) {{
-        const vsWarn = document.createElement("div");
-        vsWarn.className = "kc-voice-swap-conflict-banner show";
-        vsWarn.dataset.multiSpeakerVoiceSwapWarn = String(clip.clip_index);
-        vsWarn.setAttribute("role", "alert");
-        const vsWarnTxt = document.createElement("span");
-        const vNames = clipVsAnalysis.distinctVoiceIds.map((vid) => {{
-          const found = (kcState.voices || []).find((v) => v && v.voice_id === vid);
-          return (found && (found.display_name || found.voice_id)) || vid;
-        }});
-        const vsStrong = document.createElement("strong");
-        vsStrong.textContent = "Multi-Speaker Voice Swap Conflict (EC-05): ";
-        vsWarnTxt.appendChild(vsStrong);
-        vsWarnTxt.appendChild(document.createTextNode(
-          `Clip #${{clip.clip_index}} assigns ${{clipVsAnalysis.distinctVoiceIds.length}} distinct speaking voices (${{vNames.join(", ")}}). Voice Swap handles 1 speaking voice per clip — split into separate clips (1 shot = 1 beat), set one character's Voice: to None / Native, or switch to Precision Override.`
-        ));
-        const swBtn = document.createElement("button");
-        swBtn.type = "button";
-        swBtn.className = "btn-xs btn-blue";
-        swBtn.dataset.action = "switch-clip-precision-override";
-        swBtn.dataset.clipIndex = String(clip.clip_index);
-        swBtn.textContent = "Switch to Precision Override";
-        swBtn.addEventListener("click", () => switchClipToPrecisionOverrideJS(clip));
-        vsWarn.appendChild(vsWarnTxt);
-        vsWarn.appendChild(swBtn);
-        body.appendChild(vsWarn);
-      }}
-
       // Editable Clip Scene & Spoken Wording Box (triggers Needs Re-Compile, ZERO regex prompt patching!)
       const sitWrap = document.createElement("div");
       sitWrap.className = "kc-clip-situation-wrap";
       const sitLbl = document.createElement("label");
       sitLbl.className = "kc-clip-situation-label";
-      sitLbl.textContent = isVoiceSwapClip
-        ? "Clip Scene & Spoken Dialogue (Voice Swap — type spoken words here; edits mark Needs Re-Compile)"
-        : (isPrecisionClip
-          ? "Clip Scene Action (Precision Override — exact words come from your locked Voice Studio take; edits mark Needs Re-Compile)"
-          : "Clip Scene & Spoken Wording (edits mark Needs Re-Compile — zero regex patching)");
+      sitLbl.textContent = "Clip Scene & Spoken Wording (Pure Native MiniMax-H3 Audio · edits mark Needs Re-Compile)";
       const sitInp = document.createElement("textarea");
       sitInp.className = "kc-clip-situation-input";
       sitInp.rows = 2;
       sitInp.dataset.clipSituationInput = String(clip.clip_index);
       sitInp.setAttribute("aria-label", `Clip ${{clip.clip_index}} Scene and Spoken Wording`);
-      sitInp.placeholder = isVoiceSwapClip
-        ? `Describe scene action AND type spoken words (e.g., <Subject 1> yells, "Hold the line!" — stored voice sample wording is ignored)...`
-        : "Describe scene action and spoken wording for this clip...";
+      sitInp.placeholder = "Describe scene action and any native spoken wording for this clip...";
       sitInp.value = String(clip.situation || "");
       sitInp.addEventListener("input", () => {{
         clip.situation = sitInp.value;
-        clip._serverMissingDialogueError = null;
         markClipNeedsRecompileJS(clip, "spoken_wording_edited");
         syncClipRecompileUiInPlace();
       }});
@@ -19319,234 +16728,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       sitWrap.appendChild(sitInp);
       body.appendChild(sitWrap);
 
-      // FS-047 Part 2: Live In-Place Empty-Dialogue Voice Swap Warning Banner on Compiled Clip Card
-      const emptyDialWarn = document.createElement("div");
-      emptyDialWarn.className = "kc-empty-dialogue-warn-banner";
-      emptyDialWarn.dataset.emptyDialogueVoiceSwapWarn = String(clip.clip_index);
-      emptyDialWarn.setAttribute("role", "alert");
-      const emptyDialTxt = document.createElement("span");
-      const emptyDialActs = document.createElement("div");
-      emptyDialActs.className = "kc-empty-dialogue-actions";
-      const emptyDialPrecBtn = document.createElement("button");
-      emptyDialPrecBtn.type = "button";
-      emptyDialPrecBtn.className = "btn-xs btn-blue";
-      emptyDialPrecBtn.dataset.action = "switch-clip-empty-dialogue-precision-override";
-      emptyDialPrecBtn.dataset.clipIndex = String(clip.clip_index);
-      emptyDialPrecBtn.textContent = "Switch to Precision Override";
-      emptyDialPrecBtn.addEventListener("click", () => switchClipToPrecisionOverrideJS(clip));
-      const emptyDialUnlinkBtn = document.createElement("button");
-      emptyDialUnlinkBtn.type = "button";
-      emptyDialUnlinkBtn.className = "btn-xs btn-ghost";
-      emptyDialUnlinkBtn.dataset.action = "unlink-clip-voice-for-silent-clip";
-      emptyDialUnlinkBtn.dataset.clipIndex = String(clip.clip_index);
-      emptyDialUnlinkBtn.textContent = "Mute / Unlink Voice (Silent Clip)";
-      emptyDialUnlinkBtn.addEventListener("click", () => unlinkClipVoicesForSilentClipJS(clip));
-      emptyDialActs.appendChild(emptyDialPrecBtn);
-      emptyDialActs.appendChild(emptyDialUnlinkBtn);
-      emptyDialWarn.appendChild(emptyDialTxt);
-      emptyDialWarn.appendChild(emptyDialActs);
-      body.appendChild(emptyDialWarn);
-
-      syncClipEmptyDialogueUiInPlace = () => {{
-        const missingDial = isClipMissingVoiceSwapDialogueJS(clip, effClipVoiceMode, clipVsAnalysis);
-        emptyDialWarn.classList.toggle("show", missingDial);
-        if (missingDial) {{
-          const vLbl = clipBoundVoiceName || "attached voice";
-          const refNote = clipHasStoredRefText
-            ? " Its stored ref_text sample wording is ignored in Voice Swap mode."
-            : "";
-          emptyDialTxt.textContent = "";
-          const stEl = document.createElement("strong");
-          stEl.textContent = "Voice Swap Needs Spoken Dialogue: ";
-          emptyDialTxt.appendChild(stEl);
-          emptyDialTxt.appendChild(document.createTextNode(
-            `Clip #${{clip.clip_index}} binds '${{vLbl}}' in Voice Swap mode, but Clip Situation has no spoken dialogue.${{refNote}} Type spoken words (quotes, 'says: ...', or <d>[English] ...</d>), switch to Precision Override for an exact pre-recorded Voice Studio take, or mute/unlink the voice.`
-          ));
-        }}
-        recompileBtn.disabled = Boolean(missingDial) || Boolean(clipVsAnalysis.conflict);
-        recompileBtn.title = missingDial
-          ? "Type spoken dialogue in Clip Situation, switch to Precision Override, or mute/unlink the voice before re-compiling."
-          : (clipVsAnalysis.conflict ? "Resolve the multi-speaker Voice Swap conflict before re-compiling." : "");
-      }};
-      syncClipEmptyDialogueUiInPlace();
-
       body.appendChild(recompileBar);
-
-      // Strict Opt-In Disclosures: Precision Override OR Collapsed Legacy Timbre (NEVER on Voice Swap!)
-      if (isPrecisionClip) {{
-        body.appendChild(renderClipDialogueTrackEditorJS(clip, clipArrIdx, promptArea, guards));
-      }}
-
-      if (!isPrecisionClip && !isVoiceSwapClip) {{
-        const legacyDet = document.createElement("details");
-        legacyDet.className = "kc-legacy-timbre-disclosure";
-        legacyDet.dataset.legacyTimbreDisclosure = String(clip.clip_index);
-        if (kcState.openLegacyTimbreClipIds && kcState.openLegacyTimbreClipIds.has(Number(clip.clip_index))) {{
-          legacyDet.open = true;
-        }}
-        legacyDet.addEventListener("toggle", () => {{
-          if (!kcState.openLegacyTimbreClipIds) kcState.openLegacyTimbreClipIds = new Set();
-          if (legacyDet.open) kcState.openLegacyTimbreClipIds.add(Number(clip.clip_index));
-          else kcState.openLegacyTimbreClipIds.delete(Number(clip.clip_index));
-        }});
-        const legacySum = document.createElement("summary");
-        legacySum.className = "kc-legacy-timbre-summary";
-        const legacyTitle = document.createElement("span");
-        legacyTitle.textContent = "Legacy Timbre Reference (Advanced)";
-        legacySum.appendChild(legacyTitle);
-        const curLegacyCount = (clip.voice_references || []).length;
-        if (curLegacyCount > 0) {{
-          const lcnt = document.createElement("span");
-          lcnt.className = "meta-chip";
-          lcnt.textContent = `${{curLegacyCount}} attached`;
-          legacySum.appendChild(lcnt);
-        }}
-        legacyDet.appendChild(legacySum);
-
-        const legacyBody = document.createElement("div");
-        legacyBody.className = "kc-legacy-timbre-body";
-
-        if (curLegacyCount > 0) {{
-          const legacyPills = document.createElement("div");
-          legacyPills.className = "ref-pills";
-          (clip.voice_references || []).forEach((vr, vIdx) => {{
-            const aslot = vr.audio_slot || (vIdx + 1);
-            const stag = vr.speaker_tag || `S${{aslot}}`;
-            const targetText = vr.target_role === "subject" && vr.target_subject_slot
-              ? `<Subject ${{vr.target_subject_slot}}>`
-              : "Narrator";
-            const vp = document.createElement("span");
-            vp.className = "ref-pill voice";
-            const vStrong = document.createElement("strong");
-            vStrong.textContent = `<Audio ${{aslot}}>`;
-            vp.appendChild(vStrong);
-            vp.appendChild(document.createTextNode(` → ${{targetText}} (${{stag}}) ${{vr.display_name || vr.voice_label || vr.drive_name || ""}}`));
-            const rmVBtn = document.createElement("button");
-            rmVBtn.type = "button";
-            rmVBtn.className = "ref-pill-rm";
-            rmVBtn.title = "Detach voice reference from this clip and re-compact <Audio 1..M>";
-            rmVBtn.textContent = "×";
-            rmVBtn.addEventListener("click", () => {{
-              clip.voice_references = (clip.voice_references || []).filter((_, j) => j !== vIdx);
-              if (!clip.voice_references.length && !clip.dialogue_mode) {{
-                clip.dialogue_mode = "dialogue_allowed";
-              }}
-              recompactClipReferencesAndPrompt(clip);
-              syncKcDraftDialogueMode();
-              renderKcDraft();
-            }});
-            vp.appendChild(rmVBtn);
-            legacyPills.appendChild(vp);
-          }});
-          legacyBody.appendChild(legacyPills);
-        }}
-
-        const vbar = document.createElement("div");
-        vbar.className = "clip-attach-bar";
-        const existingVIds = new Set((clip.voice_references || []).map((vr) => vr.drive_file_id));
-        const vCandidates = (kcState.voices || []).filter((v) => !existingVIds.has(v.id));
-        const currVLen = (clip.voice_references || []).length;
-        const currTotal = (clip.references || []).length + currVLen;
-        if (vCandidates.length && currVLen < 3 && currTotal < 12) {{
-          const vSel = document.createElement("select");
-          vSel.setAttribute("aria-label", `Legacy voice sample for Clip ${{clip.clip_index}}`);
-          for (const v of vCandidates) {{
-            const opt = document.createElement("option");
-            opt.value = v.id;
-            const vLbl = v.display_name || v.voice_label || v.name;
-            opt.textContent = `${{vLbl}} (${{v.format || "AUDIO"}})`;
-            vSel.appendChild(opt);
-          }}
-          const targetSel = document.createElement("select");
-          targetSel.setAttribute("aria-label", `Legacy voice target for Clip ${{clip.clip_index}}`);
-          const personRefs = (clip.references || []).filter((r) => (r.kind || "person") === "person");
-          for (const pr of personRefs) {{
-            const opt = document.createElement("option");
-            opt.value = `subject:${{pr.picture_slot}}:${{pr.drive_file_id || ""}}`;
-            opt.textContent = `<Subject ${{pr.picture_slot}}> · ${{pr.drive_name || "person"}}`;
-            targetSel.appendChild(opt);
-          }}
-          const narrOpt = document.createElement("option");
-          narrOpt.value = "narrator";
-          narrOpt.textContent = "Off-Screen Narrator";
-          targetSel.appendChild(narrOpt);
-
-          const langSel = document.createElement("select");
-          langSel.setAttribute("aria-label", `Legacy voice language for Clip ${{clip.clip_index}}`);
-          for (const lang of VOICE_LANGUAGES) {{
-            const opt = document.createElement("option");
-            opt.value = lang;
-            opt.textContent = lang;
-            if (lang === "English") opt.selected = true;
-            langSel.appendChild(opt);
-          }}
-
-          const confirmVBtn = document.createElement("button");
-          confirmVBtn.type = "button";
-          confirmVBtn.className = "btn-xs btn-violet";
-          confirmVBtn.dataset.action = "attach-legacy-voice-submit";
-          confirmVBtn.textContent = "Attach Voice & Re-Compact";
-          confirmVBtn.addEventListener("click", () => {{
-            const chosen = vCandidates.find((v) => v.id === vSel.value);
-            if (!chosen) return;
-            const tVal = targetSel.value || "narrator";
-            let tRole = "narrator";
-            let tSlot = null;
-            let tSubjId = null;
-            if (tVal.startsWith("subject:")) {{
-              const parts = tVal.split(":");
-              tRole = "subject";
-              tSlot = parseInt(parts[1], 10) || 1;
-              tSubjId = parts.slice(2).join(":") || null;
-            }}
-            const cleanLbl = chosen.display_name || chosen.voice_label || String(chosen.name || "voice").replace(/\\.[^.]+$/, "").replace(/[_-]+/g, " ");
-            clip.voice_references = (clip.voice_references || []).slice();
-            clip.voice_references.push({{
-              audio_slot: clip.voice_references.length + 1,
-              speaker_tag: `S${{clip.voice_references.length + 1}}`,
-              kind: "voice",
-              category: "voices",
-              voice_id: chosen.voice_id || null,
-              display_name: chosen.display_name || null,
-              structured: Boolean(chosen.structured),
-              voice_label: cleanLbl,
-              target_role: tRole,
-              target_subject_slot: tSlot,
-              target_subject_id: tSubjId,
-              language: langSel.value || chosen.language || "English",
-              object_path: chosen.object_path || "",
-              gcs_uri: chosen.gcs_uri || "",
-              drive_file_id: chosen.id,
-              drive_name: chosen.name,
-              drive_rel_path: chosen.object_path || chosen.drive_rel_path || `${{(state.status && state.status.refs_root_name) || "{DEFAULT_REFS_ROOT_NAME}"}}/voices/${{chosen.name}}`,
-              duration_sec: chosen.duration_sec || null,
-            }});
-            clip.dialogue_mode = "dialogue_allowed";
-            syncKcDraftDialogueMode();
-            recompactClipReferencesAndPrompt(clip);
-            if (kcState.openLegacyTimbreClipIds) kcState.openLegacyTimbreClipIds.add(Number(clip.clip_index));
-            renderKcDraft();
-          }});
-          vbar.appendChild(vSel);
-          vbar.appendChild(targetSel);
-          vbar.appendChild(langSel);
-          vbar.appendChild(confirmVBtn);
-        }} else {{
-          const msg = document.createElement("span");
-          msg.style.color = "var(--text-muted)";
-          if (currVLen >= 3) {{
-            msg.textContent = "Max 3 voice references (<Audio 1..3>) reached for this clip.";
-          }} else if (currTotal >= 12) {{
-            msg.textContent = "Max 12 combined visual + audio references reached for this clip.";
-          }} else {{
-            msg.textContent = "No unattached voice samples available. Upload voices in Reference Library -> Voices.";
-          }}
-          vbar.appendChild(msg);
-        }}
-        legacyBody.appendChild(vbar);
-        legacyDet.appendChild(legacyBody);
-        body.appendChild(legacyDet);
-      }}
 
       if (kcState.attachingClipIndex === clip.clip_index) {{
         const bar = document.createElement("div");
@@ -19617,17 +16799,18 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       const foot = document.createElement("div");
       foot.className = "clip-card-foot";
       const specSpan = document.createElement("span");
+      const clipLoraOn = resolveClipRealismLoraActiveJS(clip, activeProf, effStyleForDraft);
       const effDims = isBaseZeroLora
         ? `${{draftW}}×${{draftH}} Base ${{activeProf.steps}}-Step (Zero LoRA)`
         : (isRealismOn ? `${{draftW}}×${{draftH}} Realism 30-Step` : `${{draftTurboW}}×${{draftTurboH}} Turbo (Prod ${{draftW}}×${{draftH}})`);
       const frameTimingSpec = isChained
         ? `+${{cVisFrames}}f (${{cDur.toFixed(2)}}s chained · ${{cWinFrames}}f win) @ 24fps`
         : `${{cFrames}}f @ 24fps`;
-      specSpan.textContent = `${{effDims}} ${{draftAr}} · ${{frameTimingSpec}} · r34l1sm ${{isRealismOn ? "ON" : "OFF"}} · Technical Guards Only`;
+      specSpan.textContent = `${{effDims}} ${{draftAr}} · ${{frameTimingSpec}} · r34l1sm ${{clipLoraOn ? "ON" : "OFF"}} · Pure Native Audio`;
       const termsSpan = document.createElement("span");
       termsSpan.textContent = clip.compiler_backend
         ? `Compiler: ${{clip.compiler_backend}}`
-        : "Compiler: Local Headless agy";
+        : "Compiler: Auto (Universal LLM)";
       foot.appendChild(specSpan);
       foot.appendChild(termsSpan);
 
@@ -19636,7 +16819,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       card.appendChild(foot);
       list.appendChild(card);
     }});
-    updatePrecisionOverrideTurboAdvisoryJS();
     updateKcApproveBar();
   }}
 
@@ -19645,35 +16827,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const clipArrIdx = kcState.draft.clips.findIndex((c) => Number(c.clip_index) === Number(clipIndex));
     const clip = clipArrIdx >= 0 ? kcState.draft.clips[clipArrIdx] : kcState.draft.clips[clipIndex - 1];
     if (!clip) return;
-    const effVoiceMode = resolveClipVoiceModeJS(clip);
-    const vsAnalysis = analyzeClipVoiceSwapJS(clip.references || [], effVoiceMode, clip.voice_swap);
-    if (vsAnalysis.conflict) {{
-      showAlert("Resolve the multi-speaker Voice Swap conflict before re-compiling (split 1 shot = 1 beat, unlink one speaker, or switch to Precision Override).", "error");
-      return;
-    }}
-    const curSitForCheck = String(clip.situation || "").trim();
-    if (effVoiceMode === "voice_swap" && !hasExplicitSpokenDialogueInputJS(curSitForCheck)) {{
-      clip._serverMissingDialogueError = {{
-        message: "Voice Swap requires spoken dialogue typed in Clip Situation.",
-      }};
-      renderKcDraft();
-      showAlert(
-        `Clip #${{clip.clip_index}}: Voice Swap needs spoken dialogue typed in Clip Situation — or switch to Precision Override to lock an exact pre-recorded Voice Studio recording.`,
-        "error",
-        {{
-          actionLabel: "Switch to Precision Override",
-          onAction: () => switchClipToPrecisionOverrideJS(clip),
-        }},
-      );
-      return;
-    }}
-    if (effVoiceMode === "precision_override") {{
-      const pLines = (clip.dialogue_track && Array.isArray(clip.dialogue_track.lines)) ? clip.dialogue_track.lines : [];
-      if (!pLines.length) {{
-        showAlert("Attach at least 1 pre-recorded Voice Studio take before re-compiling in Precision Override mode.", "error");
-        return;
-      }}
-    }}
     const origText = btnEl ? btnEl.textContent : "Re-Compile Clip";
     if (btnEl) {{
       btnEl.disabled = true;
@@ -19682,12 +16835,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     try {{
       const curProf = KC_PROFILES[kcState.profileId] || KC_PROFILES.turbo_8step;
       const isCustomDraft = String(kcState.draft.episode_mode || "") === "custom_clip_builder";
-      const voiceSwapPayload = effVoiceMode === "voice_swap" && vsAnalysis.primaryBinding
-        ? buildVoiceSwapPayloadFromBindingJS(vsAnalysis.primaryBinding)
-        : null;
-      const dialogueTrackPayload = effVoiceMode === "precision_override" ? clip.dialogue_track : null;
-      const voiceRefsPayload = effVoiceMode === "legacy_timbre" ? (clip.voice_references || []) : [];
-      const roomAcousticsPreset = normalizeRoomAcousticsPresetJS(clip.room_acoustics_preset || "auto");
+      const llmOpts = typeof getSurfaceLlmCompileOptionsJS === "function" ? getSurfaceLlmCompileOptionsJS("kc") : {{}};
 
       if (isCustomDraft) {{
         const cleanRefs = (clip.references || []).map((r) => {{
@@ -19696,6 +16844,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           c.frame_role = role;
           c.keyframe_time_sec = role === "middle_frame" ? Number(c.keyframe_time_sec) : null;
           delete c._middleTimeTouched;
+          delete c.voice_id;
+          delete c.speaking;
           return c;
         }});
         const isChained = Boolean(clip.chain_from_previous) && clipArrIdx > 0;
@@ -19703,13 +16853,8 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         const res = await apiFetch(chApi("/clips/compile"), {{
           method: "POST",
           headers: {{ "Content-Type": "application/json" }},
-          body: JSON.stringify({{
+          body: JSON.stringify(Object.assign({{
             visual_references: cleanRefs,
-            voice_references: voiceRefsPayload,
-            voice_mode: effVoiceMode,
-            voice_swap: voiceSwapPayload,
-            dialogue_track: dialogueTrackPayload,
-            room_acoustics_preset: roomAcousticsPreset,
             ref_image_max_edge_px: 1536,
             situation: sitText,
             verbatim: Boolean(clip._verbatim) || !kcState.level2Enabled,
@@ -19726,13 +16871,12 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             dialogue_mode: effectiveKcDialogueMode(clip),
             music_mode: kcState.musicMode,
             clip_index: Number(clip.clip_index || (clipArrIdx + 1)),
-            compiler_backend: kcState.backend || "agy-local",
-          }}),
+            compiler_backend: kcState.backend || "auto",
+          }}, llmOpts)),
         }});
         const freshClip = res && res.clip;
         if (!freshClip) throw new Error("Server returned no re-compiled clip.");
         freshClip._verbatim = Boolean(clip._verbatim || res.verbatim);
-        freshClip._serverMissingDialogueError = null;
         kcState.draft.clips[clipArrIdx] = freshClip;
         if (res.render_profile && typeof res.render_profile === "object") {{
           kcState.draft.render_profile = res.render_profile;
@@ -19744,14 +16888,13 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         syncKcDraftAssetsAndMusic();
         syncKcDraftDialogueMode();
         syncKcDraftMetadata();
-        updatePrecisionOverrideTurboAdvisoryJS();
         renderKcDraft();
         showAlert(`Re-compiled Clip #${{clip.clip_index}} cleanly (0 regex patching).`, "success", {{ autoHideMs: 4000 }});
       }} else {{
         const res = await apiFetch(chApi("/reroll-clip"), {{
           method: "POST",
           headers: {{ "Content-Type": "application/json" }},
-          body: JSON.stringify({{
+          body: JSON.stringify(Object.assign({{
             draft: kcState.draft,
             clip_index: Number(clip.clip_index || (clipArrIdx + 1)),
             num_frames: Number(clip.num_frames || 124),
@@ -19761,19 +16904,15 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
               clip.continuation &&
               !kcIsLegacyContinuation(clip.continuation)
             ) ? clip.continuation : undefined,
-            voice_mode: effVoiceMode,
-            voice_swap: voiceSwapPayload,
-            room_acoustics_preset: roomAcousticsPreset,
             situation: String(clip.situation || "").trim() || undefined,
             instruction: String(clip.situation || "").trim() || undefined,
             dialogue_mode: effectiveKcDialogueMode(clip),
-            dialogue_track: dialogueTrackPayload,
             visual_style: getEpisodeVisualStyleInputJS(),
             render_profile: kcState.profileId,
             steps: curProf.isBaseZeroLora ? normalizeBaseStepsJS(kcState.baseSteps) : undefined,
             level2_enabled: kcState.level2Enabled,
-            backend: kcState.backend,
-          }}),
+            backend: kcState.backend || "auto",
+          }}, llmOpts)),
         }});
         kcState.draft = res.draft;
         syncKcDraftMetadata();
@@ -19782,26 +16921,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         showAlert(`Re-compiled Clip #${{clip.clip_index}} cleanly.`, "success", {{ autoHideMs: 4000 }});
       }}
     }} catch (err) {{
-      if (err && err.code === "VOICE_SWAP_MISSING_SPOKEN_DIALOGUE") {{
-        clip._serverMissingDialogueError = {{
-          message: err.message || "Voice Swap requires spoken dialogue typed in Clip Situation.",
-          details: (err.payload && err.payload.details) || {{}},
-        }};
-        renderKcDraft();
-        showAlert(
-          `Clip #${{clip.clip_index}}: Voice Swap needs spoken dialogue typed in Clip Situation — or click 'Switch to Precision Override' to lock an exact pre-recorded Voice Studio recording.`,
-          "error",
-          {{
-            actionLabel: "Switch to Precision Override",
-            onAction: () => switchClipToPrecisionOverrideJS(clip),
-          }},
-        );
-      }} else {{
-        showAlert(err.message || `Failed to re-compile Clip #${{clipIndex}}.`, "error");
-      }}
+      showAlert(err.message || `Failed to re-compile Clip #${{clipIndex}}.`, "error");
     }} finally {{
       if (btnEl && btnEl.isConnected) {{
-        btnEl.disabled = Boolean(isClipMissingVoiceSwapDialogueJS(clip, effVoiceMode, vsAnalysis)) || Boolean(vsAnalysis.conflict);
+        btnEl.disabled = false;
         btnEl.textContent = origText;
       }}
     }}
@@ -19838,8 +16961,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       kcState.activeSeedId = null;
       kcState.pinningSeedId = null;
       kcState.attachingClipIndex = null;
-      kcState.attachingVoiceClipIndex = null;
-      if (kcState.openLegacyTimbreClipIds) kcState.openLegacyTimbreClipIds.clear();
       if ($("kcPremiseInput")) $("kcPremiseInput").value = "";
     }}
     try {{
@@ -19889,7 +17010,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         }} else if (typeof manifest.default_prompt_refiner === "boolean") {{
           swapState.promptMode = manifest.default_prompt_refiner ? "refined" : "verbatim";
         }}
-        swapState.backend = prefs.compiler_backend || prefs.default_compiler_backend || manifest.default_compiler_backend || swapState.backend || "agy-local";
+        swapState.backend = prefs.compiler_backend || manifest.compiler_backend || prefs.default_compiler_backend || manifest.default_compiler_backend || swapState.backend || "auto";
         swapState.samExpansionPx = Number(prefs.default_sam_expansion_px ?? prefs.default_mask_expansion_px ?? manifest.default_mask_expansion_px ?? swapState.samExpansionPx ?? 64);
         const swapWmRaw = (prefs.watermark_enabled !== undefined)
           ? prefs.watermark_enabled
@@ -19898,13 +17019,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             : (manifest.watermark_enabled !== undefined ? manifest.watermark_enabled : true));
         swapState.watermarkEnabled = Boolean(swapWmRaw);
 
-        const caps = (data.compiler_capabilities && data.compiler_capabilities.backends) || {{}};
-        if ($("swapBackendSelect")) {{
+        if (typeof hydrateCompilerSelectOptionsJS === "function") {{
+          hydrateCompilerSelectOptionsJS("swap", data.compiler_capabilities || null);
+        }} else if ($("swapBackendSelect")) {{
           $("swapBackendSelect").value = swapState.backend;
-          const qOpt = $("swapBackendSelect").querySelector('option[value="qwen3.8-27b"]');
-          if (qOpt && caps["qwen3.8-27b"]) qOpt.textContent = caps["qwen3.8-27b"].label;
-          const aOpt = $("swapBackendSelect").querySelector('option[value="agy-local"]');
-          if (aOpt && caps["agy-local"]) aOpt.textContent = caps["agy-local"].label;
         }}
         const rp = data.sticky_render_profile || manifest.sticky_render_profile || {{}};
         renderChannelSwitcher();
@@ -19938,9 +17056,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       kcState.music = data.music || [];
       kcState.episodes = data.episodes || [];
       kcState.seedAutoAssetBindingMap = data.seed_auto_asset_binding_map || {{}};
-      if (Array.isArray(data.room_acoustics_presets) && data.room_acoustics_presets.length) {{
-        kcState.roomAcousticsPresets = data.room_acoustics_presets;
-      }}
 
       const rawDefVs = manifest.default_visual_style || prefs.default_visual_style || null;
       kcState.channelDefaultVisualStyle = (rawDefVs && typeof rawDefVs === "object" && rawDefVs.is_stylized) ? rawDefVs : null;
@@ -19972,7 +17087,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       kcState.watermarkEnabled = Boolean(kcWmRaw);
       if ($("kcWatermarkCheck")) $("kcWatermarkCheck").checked = kcState.watermarkEnabled;
       if ($("kcWatermarkLabel")) $("kcWatermarkLabel").classList.toggle("on-crimson", kcState.watermarkEnabled);
-      kcState.backend = prefs.compiler_backend || "agy-local";
+      kcState.backend = prefs.compiler_backend || "auto";
       kcState.targetKnightCount = Math.max(1, Math.min(9, Number(prefs.target_knight_count || 2)));
       kcState.excludedSubjectIds = Array.isArray(prefs.excluded_subject_ids) ? prefs.excluded_subject_ids.slice() : [];
       kcState.excludedSetIds = Array.isArray(prefs.excluded_set_ids) ? prefs.excluded_set_ids.slice() : [];
@@ -19983,16 +17098,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         : (Array.isArray(manifest.seed_bank)
           ? manifest.seed_bank
           : (Array.isArray(prefs.seed_bank) ? prefs.seed_bank : []));
-      $("kcBackendSelect").value = kcState.backend;
-
-      const caps = (data.compiler_capabilities && data.compiler_capabilities.backends) || {{}};
-      const agyOpt = $("kcBackendSelect").querySelector('option[value="agy-local"]');
-      if (agyOpt && caps["agy-local"]) {{
-        agyOpt.textContent = caps["agy-local"].label;
-      }}
-      const qwenOpt = $("kcBackendSelect").querySelector('option[value="qwen3.8-27b"]');
-      if (qwenOpt && caps["qwen3.8-27b"]) {{
-        qwenOpt.textContent = caps["qwen3.8-27b"].label;
+      if (typeof hydrateCompilerSelectOptionsJS === "function") {{
+        hydrateCompilerSelectOptionsJS("kc", data.compiler_capabilities || null);
+      }} else if ($("kcBackendSelect")) {{
+        $("kcBackendSelect").value = kcState.backend;
       }}
       kcState.profileId = normalizeKcProfileId(rp.profile_id || prefs.render_profile || "turbo_8step");
       renderChannelSwitcher();
@@ -20006,7 +17115,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       renderKcAssets();
       renderKcSets();
       renderKcStyles();
-      renderKcVoices();
       renderKcMusic();
       syncVisualStyleAndAutoProfileUI({{ skipRailRender: true }});
       renderKcEpisodes();
@@ -20336,70 +17444,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         size_bytes: st.size_bytes || 0,
       }} : null;
     }}).filter(Boolean);
-    const voices = [];
-    const seenVoiceIds = new Set();
-    (kcState.selectedVoices || []).slice(0, 3).forEach((sv, idx) => {{
-      const v = (kcState.voices || []).find((x) => x.id === sv.id);
-      if (!v || seenVoiceIds.has(v.id)) return;
-      seenVoiceIds.add(v.id);
-      const subjIdx = sv.targetRole === "subject" && sv.targetSubjectId
-        ? (kcState.selectedSubjectIds || []).indexOf(sv.targetSubjectId)
-        : -1;
-      const targetRole = subjIdx >= 0 ? "subject" : "narrator";
-      voices.push({{
-        audio_slot: idx + 1,
-        speaker_tag: `S${{idx + 1}}`,
-        id: v.id,
-        name: v.name,
-        voice_id: v.voice_id || null,
-        display_name: v.display_name || null,
-        structured: Boolean(v.structured),
-        default_character_ref: v.default_character_ref || null,
-        kind: "voice",
-        category: "voices",
-        voice_label: v.display_name || v.voice_label || String(v.name || "voice").replace(/\\.[^.]+$/, "").replace(/[_-]+/g, " "),
-        target_role: targetRole,
-        target_subject_slot: subjIdx >= 0 ? (subjIdx + 1) : null,
-        target_subject_id: subjIdx >= 0 ? sv.targetSubjectId : null,
-        language: sv.language || v.language || "English",
-        object_path: v.object_path || "",
-        gcs_uri: v.gcs_uri || "",
-        generation: v.generation || "",
-        drive_file_id: v.id,
-        drive_name: v.name,
-        drive_rel_path: v.object_path || v.drive_rel_path,
-        size_bytes: v.size_bytes || 0,
-        duration_sec: v.duration_sec || null,
-        selected: true,
-      }});
-    }});
-    for (const v of (kcState.voices || [])) {{
-      if (seenVoiceIds.has(v.id)) continue;
-      seenVoiceIds.add(v.id);
-      voices.push({{
-        id: v.id,
-        name: v.name,
-        voice_id: v.voice_id || null,
-        display_name: v.display_name || null,
-        structured: Boolean(v.structured),
-        default_character_ref: v.default_character_ref || null,
-        kind: "voice",
-        category: "voices",
-        voice_label: v.display_name || v.voice_label || String(v.name || "voice").replace(/\\.[^.]+$/, "").replace(/[_-]+/g, " "),
-        target_role: "narrator",
-        target_subject_slot: null,
-        language: v.language || "English",
-        object_path: v.object_path || "",
-        gcs_uri: v.gcs_uri || "",
-        generation: v.generation || "",
-        drive_file_id: v.id,
-        drive_name: v.name,
-        drive_rel_path: v.object_path || v.drive_rel_path,
-        size_bytes: v.size_bytes || 0,
-        duration_sec: v.duration_sec || null,
-        selected: false,
-      }});
-    }}
     const m = kcState.music.find((x) => x.id === kcState.selectedMusicId);
     const music = m ? {{
       id: m.id,
@@ -20412,12 +17456,11 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       drive_rel_path: m.object_path || m.drive_rel_path,
       size_bytes: m.size_bytes || 0,
     }} : null;
-    return {{ subjects, items, sets, styles, voices, music }};
+    return {{ subjects, items, sets, styles, music }};
   }}
 
   async function compileKcEpisode() {{
-    const {{ subjects, items, sets, styles, voices, music }} = buildKcSelectedAssets();
-    const selectedVoiceCount = voices.filter((v) => v.selected).length;
+    const {{ subjects, items, sets, styles, music }} = buildKcSelectedAssets();
     if (!subjects.length && !styles.length) {{
       showAlert("Select or randomize at least one cast portrait from people/ (<Picture 1..K>) before compiling.", "error");
       return;
@@ -20431,32 +17474,45 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }}
     try {{
       const curProf = KC_PROFILES[kcState.profileId] || KC_PROFILES.realism_30step;
-      const res = await apiFetch(chApi("/compile"), {{
-        method: "POST",
-        headers: {{ "Content-Type": "application/json" }},
-        body: JSON.stringify({{
-          clip_count: kcState.clipCount,
-          multi_scenario: kcState.multiScenario,
-          episode_mode: kcState.episodeMode,
-          aspect_ratio: kcState.aspectRatio,
-          visual_style: getEpisodeVisualStyleInputJS(),
-          premise: $("kcPremiseInput").value.trim(),
-          creator: String(kcState.videoCreator || "").trim(),
-          title: String(kcState.videoTitle || "").trim(),
-          description: String(kcState.videoDescription || "").trim(),
-          level2_enabled: kcState.level2Enabled,
-          backend: kcState.backend,
-          render_profile: kcState.profileId,
-          steps: curProf.isBaseZeroLora ? normalizeBaseStepsJS(kcState.baseSteps) : undefined,
-          autopilot: kcState.autopilot,
-          subjects,
-          items,
-          sets,
-          styles,
-          voices,
-          music,
-        }}),
-      }});
+      const llmOpts = typeof getSurfaceLlmCompileOptionsJS === "function" ? getSurfaceLlmCompileOptionsJS("kc") : {{}};
+      const reqBody = Object.assign({{
+        clip_count: kcState.clipCount,
+        multi_scenario: kcState.multiScenario,
+        episode_mode: kcState.episodeMode,
+        aspect_ratio: kcState.aspectRatio,
+        visual_style: getEpisodeVisualStyleInputJS(),
+        premise: $("kcPremiseInput").value.trim(),
+        creator: String(kcState.videoCreator || "").trim(),
+        title: String(kcState.videoTitle || "").trim(),
+        description: String(kcState.videoDescription || "").trim(),
+        level2_enabled: kcState.level2Enabled,
+        backend: kcState.backend || "auto",
+        render_profile: kcState.profileId,
+        steps: curProf.isBaseZeroLora ? normalizeBaseStepsJS(kcState.baseSteps) : undefined,
+        autopilot: kcState.autopilot,
+        subjects,
+        items,
+        sets,
+        styles,
+        music,
+      }}, llmOpts);
+      const useAsync = Boolean(kcState.level2Enabled) && typeof runAsyncCompileJobJS === "function";
+      const res = useAsync
+        ? await runAsyncCompileJobJS(chApi("/compile"), reqBody, {{
+            barEl: $("kcAsyncCompileBar"),
+            statusEl: $("kcAsyncCompileStatus"),
+            cancelBtnEl: $("kcCancelCompileBtn"),
+            onJobId: (jid) => {{ kcState.activeCompileJobId = jid; }},
+          }})
+        : await apiFetch(chApi("/compile"), {{
+            method: "POST",
+            headers: {{ "Content-Type": "application/json" }},
+            body: JSON.stringify(reqBody),
+          }});
+      if (res && res._cancelled) {{
+        showAlert("Episode compilation cancelled.", "info", {{ autoHideMs: 3500 }});
+        return;
+      }}
       kcState.draft = res.draft;
       syncKcDraftMetadata();
       if (res && res.draft && res.draft.render_profile && res.draft.render_profile.profile_id) {{
@@ -20466,7 +17522,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         }}
       }}
       kcState.attachingClipIndex = null;
-      kcState.attachingVoiceClipIndex = null;
       syncVisualStyleAndAutoProfileUI({{ skipRailRender: true }});
       renderKcDraft();
       if (tel) {{
@@ -20487,7 +17542,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         errDiv.appendChild(errCode);
         errDiv.appendChild(document.createTextNode(err.message || "Compilation failed."));
         tel.appendChild(errDiv);
-        const offerVerbatim = err.code === "AGY_UNAVAILABLE" || err.code === "AGY_TIMEOUT";
+        const offerVerbatim = err.code === "AGY_UNAVAILABLE" || err.code === "NO_LLM_COMPILER_CONFIGURED";
         if (offerVerbatim) {{
           const qv = document.createElement("button");
           qv.id = "kcQuickVerbatimBtn";
@@ -20506,6 +17561,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       showAlert(err.message, "error");
     }} finally {{
       kcState.compiling = false;
+      kcState.activeCompileJobId = null;
       updateKcComposerButtons();
       updateKcApproveBar();
     }}
@@ -20517,12 +17573,11 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const targetClip = (kcState.draft.clips || [])[clipIndex - 1];
     try {{
       const curProf = KC_PROFILES[kcState.profileId] || KC_PROFILES.turbo_8step;
-      const effVm = targetClip ? resolveClipVoiceModeJS(targetClip) : "native";
-      const vsa = targetClip ? analyzeClipVoiceSwapJS(targetClip.references || [], effVm, targetClip.voice_swap) : {{ conflict: false, primaryBinding: null }};
+      const llmOpts = typeof getSurfaceLlmCompileOptionsJS === "function" ? getSurfaceLlmCompileOptionsJS("kc") : {{}};
       const res = await apiFetch(chApi("/reroll-clip"), {{
         method: "POST",
         headers: {{ "Content-Type": "application/json" }},
-        body: JSON.stringify({{
+        body: JSON.stringify(Object.assign({{
           draft: kcState.draft,
           clip_index: clipIndex,
           num_frames: targetClip ? targetClip.num_frames : undefined,
@@ -20533,18 +17588,14 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
             targetClip.continuation &&
             !kcIsLegacyContinuation(targetClip.continuation)
           ) ? targetClip.continuation : undefined,
-          voice_mode: targetClip ? effVm : undefined,
-          voice_swap: (effVm === "voice_swap" && !vsa.conflict && vsa.primaryBinding) ? buildVoiceSwapPayloadFromBindingJS(vsa.primaryBinding) : undefined,
-          room_acoustics_preset: targetClip ? normalizeRoomAcousticsPresetJS(targetClip.room_acoustics_preset || "auto") : undefined,
           situation: (targetClip && targetClip.situation) ? String(targetClip.situation) : undefined,
           dialogue_mode: targetClip ? effectiveKcDialogueMode(targetClip) : kcState.dialogueMode,
-          dialogue_track: (targetClip && targetClip.dialogue_track) ? targetClip.dialogue_track : undefined,
           visual_style: getEpisodeVisualStyleInputJS(),
           render_profile: kcState.profileId,
           steps: curProf.isBaseZeroLora ? normalizeBaseStepsJS(kcState.baseSteps) : undefined,
           level2_enabled: kcState.level2Enabled,
-          backend: kcState.backend,
-        }}),
+          backend: kcState.backend || "auto",
+        }}, llmOpts)),
       }});
       kcState.draft = res.draft;
       syncKcDraftMetadata();
@@ -20552,23 +17603,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       renderKcDraft();
       showAlert(`Re-rolled Clip ${{clipIndex}} in ${{(Number(res.latency_ms || 0) / 1000).toFixed(1)}}s (all sibling clips preserved).`, "success");
     }} catch (err) {{
-      if (err && err.code === "VOICE_SWAP_MISSING_SPOKEN_DIALOGUE" && targetClip) {{
-        targetClip._serverMissingDialogueError = {{
-          message: err.message || "Voice Swap requires spoken dialogue typed in Clip Situation.",
-          details: (err.payload && err.payload.details) || {{}},
-        }};
-        renderKcDraft();
-        showAlert(
-          `Clip #${{clipIndex}}: Voice Swap needs spoken dialogue typed in Clip Situation — or click 'Switch to Precision Override' to lock an exact pre-recorded Voice Studio recording.`,
-          "error",
-          {{
-            actionLabel: "Switch to Precision Override",
-            onAction: () => switchClipToPrecisionOverrideJS(targetClip),
-          }},
-        );
-      }} else {{
-        showAlert(err.message, "error");
-      }}
+      showAlert(err.message, "error");
     }} finally {{
       if (btnEl) {{ btnEl.disabled = false; btnEl.textContent = `Re-Roll Clip ${{clipIndex}}`; }}
     }}
@@ -20724,6 +17759,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   if ($("kcBuilderModeMontageBtn")) {{
     $("kcBuilderModeMontageBtn").addEventListener("click", () => setKcBuilderMode("montage"));
   }}
+  if ($("kcBuilderModeDirectorBtn")) {{
+    $("kcBuilderModeDirectorBtn").addEventListener("click", () => setKcBuilderMode("director"));
+  }}
   document.querySelectorAll("#ccRefPickerTabs button[data-cctab]").forEach((btn) => {{
     btn.addEventListener("click", () => {{
       kcState.customClip.pickerTab = btn.dataset.cctab || "people";
@@ -20733,58 +17771,12 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   if ($("ccClearRefsBtn")) {{
     $("ccClearRefsBtn").addEventListener("click", () => {{
       kcState.customClip.visualRefs = [];
-      kcState.customClip.voiceRefs = [];
-      kcState.customClip.precisionOverride = false;
-      kcState.customClip.dialogueTrack = null;
-      kcState.customClip.roomAcousticsPreset = "auto";
-      kcState.customClip.legacyTimbreOpen = false;
-      kcState.customClip.serverEmptyDialogueError = null;
       syncVisualStyleAndAutoProfileUI({{ skipComposerRender: true }});
-      renderCustomClipComposer();
-    }});
-  }}
-  if ($("ccRoomAcousticsSelect")) {{
-    $("ccRoomAcousticsSelect").addEventListener("change", () => {{
-      kcState.customClip.roomAcousticsPreset = normalizeRoomAcousticsPresetJS($("ccRoomAcousticsSelect").value);
-    }});
-  }}
-  if ($("ccPrecisionOverrideCheck")) {{
-    $("ccPrecisionOverrideCheck").addEventListener("change", () => {{
-      const turnOn = Boolean($("ccPrecisionOverrideCheck").checked);
-      kcState.customClip.precisionOverride = turnOn;
-      kcState.customClip.serverEmptyDialogueError = null;
-      if (turnOn) {{
-        kcState.customClip.voiceRefs = [];
-        kcState.customClip.legacyTimbreOpen = false;
-        ensureComposerDialogueTrackJS();
-      }} else {{
-        kcState.customClip.dialogueTrack = null;
-      }}
-      renderCustomClipComposer();
-    }});
-  }}
-  if ($("ccSwitchToPrecisionBtn")) {{
-    $("ccSwitchToPrecisionBtn").addEventListener("click", () => switchComposerToPrecisionOverrideJS());
-  }}
-  if ($("ccEmptyDialSwitchPrecisionBtn")) {{
-    $("ccEmptyDialSwitchPrecisionBtn").addEventListener("click", () => switchComposerToPrecisionOverrideJS());
-  }}
-  if ($("ccEmptyDialUnlinkVoiceBtn")) {{
-    $("ccEmptyDialUnlinkVoiceBtn").addEventListener("click", () => unlinkComposerVoicesForSilentClipJS());
-  }}
-  if ($("ccLegacyTimbreDisclosure")) {{
-    $("ccLegacyTimbreDisclosure").addEventListener("toggle", () => {{
-      const isOpen = Boolean($("ccLegacyTimbreDisclosure").open);
-      kcState.customClip.legacyTimbreOpen = isOpen;
-      if (!isOpen && kcState.customClip.pickerTab === "voices" && !(kcState.customClip.voiceRefs || []).length) {{
-        kcState.customClip.pickerTab = "people";
-      }}
       renderCustomClipComposer();
     }});
   }}
   if ($("ccSituationInput")) {{
     $("ccSituationInput").addEventListener("input", () => {{
-      kcState.customClip.serverEmptyDialogueError = null;
       renderCustomClipComposer();
     }});
   }}
@@ -20877,7 +17869,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     kcState.selectedSubjectIds = pool.slice(0, k).map((p) => p.id);
     renderKcCast();
     renderKcSets();
-    renderKcVoices();
     updateKcApproveBar();
   }});
 
@@ -21080,7 +18071,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     $("kcClearStaleDraftBtn").addEventListener("click", () => {{
       kcState.draft = null;
       kcState.attachingClipIndex = null;
-      kcState.attachingVoiceClipIndex = null;
       syncVisualStyleAndAutoProfileUI({{ skipRailRender: true }});
       renderKcDraft();
     }});
@@ -21110,27 +18100,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         }} else {{
           $("newChannelStylePromptInput").focus();
         }}
-      }}
-    }});
-  }}
-
-  if ($("kcSwitchToBaseFromPrecisionBtn")) {{
-    $("kcSwitchToBaseFromPrecisionBtn").addEventListener("click", async () => {{
-      kcState.baseSteps = 20;
-      kcState.profileId = "base_20step";
-      applyKcProfileUI("base_20step");
-      try {{
-        const res = await apiFetch(chApi("/settings"), {{
-          method: "POST",
-          headers: {{ "Content-Type": "application/json" }},
-          body: JSON.stringify({{ profile_id: "base_20step", steps: 20, base_steps: 20, strict: false }}),
-        }});
-        if (kcState.draft && res && res.sticky_render_profile) {{
-          kcState.draft.render_profile = res.sticky_render_profile;
-        }}
-        showAlert("Switched episode render profile to 20-Step Base (Max Detail).", "success", {{ autoHideMs: 3500 }});
-      }} catch (err) {{
-        showAlert(err.message || "Failed to persist 20-Step Base profile.", "error");
       }}
     }});
   }}
@@ -21207,6 +18176,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   }});
   $("kcBackendSelect").addEventListener("change", async () => {{
     kcState.backend = $("kcBackendSelect").value;
+    if (typeof probeAndHydrateThinkingJS === "function") {{
+      probeAndHydrateThinkingJS("kc").catch(() => {{}});
+    }}
     try {{
       await apiFetch(chApi("/settings"), {{
         method: "POST",
@@ -21490,8 +18462,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   $("kcResetDraftBtn").addEventListener("click", () => {{
     kcState.draft = null;
     kcState.attachingClipIndex = null;
-    kcState.attachingVoiceClipIndex = null;
-    if (kcState.openLegacyTimbreClipIds) kcState.openLegacyTimbreClipIds.clear();
     kcState.videoTitle = "";
     kcState.videoCreator = "";
     kcState.videoDescription = "";
@@ -21575,63 +18545,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     if (files.length && $("kcSetStyleLabelInput")) $("kcSetStyleLabelInput").value = "";
     await loadKnightcoreChannel(kcState.channelId);
   }});
-
-  if ($("kcUploadVoiceBtn") && $("kcVoiceFileInput")) {{
-    $("kcUploadVoiceBtn").addEventListener("click", () => $("kcVoiceFileInput").click());
-    $("kcVoiceFileInput").addEventListener("change", async (ev) => {{
-      const f = ev.target.files && ev.target.files[0];
-      ev.target.value = "";
-      if (!f) return;
-      const btn = $("kcUploadVoiceBtn");
-      const statusEl = $("kcVoiceUploadStatus");
-      btn.disabled = true;
-      btn.textContent = "Uploading...";
-      if (statusEl) {{
-        statusEl.style.display = "block";
-        statusEl.style.color = "#bae6fd";
-        statusEl.textContent = `Uploading "${{f.name}}" to Drive voices/...`;
-      }}
-      try {{
-        const fd = new FormData();
-        fd.append("file", f, f.name);
-        const uploaded = await apiFetch(chApi("/voices/upload"), {{ method: "POST", body: fd }});
-        const uploadedId = (uploaded && uploaded.file && uploaded.file.id) || (uploaded && uploaded.id) || null;
-        let autoSelected = false;
-        if (uploadedId && !(kcState.selectedVoices || []).some((sv) => sv.id === uploadedId) && (kcState.selectedVoices || []).length < 3) {{
-          const usedSubjIds = new Set((kcState.selectedVoices || []).map((sv) => sv.targetSubjectId).filter(Boolean));
-          const nextFreeSubjId = (kcState.selectedSubjectIds || []).find((sid) => !usedSubjIds.has(sid)) || null;
-          kcState.selectedVoices = (kcState.selectedVoices || []).slice();
-          kcState.selectedVoices.push({{
-            id: uploadedId,
-            targetRole: nextFreeSubjId ? "subject" : "narrator",
-            targetSubjectId: nextFreeSubjId,
-            language: "English",
-          }});
-          autoSelected = true;
-        }}
-        const durVal = uploaded && uploaded.duration_sec != null ? Number(uploaded.duration_sec) : NaN;
-        const durTxt = Number.isFinite(durVal) ? ` (${{durVal.toFixed(1)}}s)` : "";
-        if (statusEl) {{
-          statusEl.style.color = "#86efac";
-          statusEl.textContent = autoSelected
-            ? `Uploaded & selected "${{f.name}}"${{durTxt}} as voice reference.`
-            : `Uploaded "${{f.name}}"${{durTxt}} to voices/ (3/3 voice slots already selected).`;
-        }}
-        showAlert(`Uploaded voice reference "${{f.name}}"${{durTxt}} to voices/.`, "success");
-        await loadKnightcoreChannel(kcState.channelId);
-        loadLibrary();
-      }} catch (err) {{
-        if (statusEl) {{
-          statusEl.style.color = "#fca5a5";
-          statusEl.textContent = `Upload failed: ${{err.message}}`;
-        }}
-        showAlert(err.message, "error");
-      }} finally {{
-        btn.disabled = false;
-        btn.textContent = "+ Upload Voice";
-      }}
-    }});
-  }}
 
   $("kcUploadMusicBtn").addEventListener("click", () => $("kcMusicFileInput").click());
   $("kcMusicFileInput").addEventListener("change", async (ev) => {{
@@ -22128,7 +19041,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
   async function compileSwapPrompt() {{
     const instr = ($("swapInstructionInput") ? $("swapInstructionInput").value.trim() : "") || DEFAULT_SWAP_INSTRUCTION;
-    const isTrueReplace = swapState.swapStyle !== "meld";
     swapState.instruction = instr;
     swapState.compiling = true;
     updateSwapPromptModeUI();
@@ -22138,21 +19050,34 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       tel.textContent = "";
     }}
     try {{
-      const res = await apiFetch(chApi("/swap/compile"), {{
-        method: "POST",
-        headers: {{ "Content-Type": "application/json" }},
-        body: JSON.stringify({{
-          swap_style: swapState.swapStyle === "meld" ? "meld" : "true_replace",
-          prompt_mode: swapState.promptMode,
-          prompt_refiner_enabled: swapState.promptMode !== "verbatim",
-          backend: swapState.backend,
-          instruction: instr,
-          source_video: getSelectedSwapVideo(),
-          character_image: getSelectedSwapCharacter(),
-          retention_mode: swapState.retentionMode || "auto",
-          sam_target: swapState.samTarget || "person",
-        }}),
-      }});
+      const llmOpts = typeof getSurfaceLlmCompileOptionsJS === "function" ? getSurfaceLlmCompileOptionsJS("swap") : {{}};
+      const reqBody = Object.assign({{
+        swap_style: swapState.swapStyle === "meld" ? "meld" : "true_replace",
+        prompt_mode: swapState.promptMode,
+        prompt_refiner_enabled: swapState.promptMode !== "verbatim",
+        backend: swapState.backend || "auto",
+        instruction: instr,
+        source_video: getSelectedSwapVideo(),
+        character_image: getSelectedSwapCharacter(),
+        retention_mode: swapState.retentionMode || "auto",
+        sam_target: swapState.samTarget || "person",
+      }}, llmOpts);
+      const useAsync = swapState.promptMode !== "verbatim" && typeof runAsyncCompileJobJS === "function";
+      const res = useAsync
+        ? await runAsyncCompileJobJS(chApi("/swap/compile"), reqBody, {{
+            barEl: $("swapAsyncCompileBar"),
+            statusEl: $("swapAsyncCompileStatus"),
+            cancelBtnEl: $("swapCancelCompileBtn"),
+          }})
+        : await apiFetch(chApi("/swap/compile"), {{
+            method: "POST",
+            headers: {{ "Content-Type": "application/json" }},
+            body: JSON.stringify(reqBody),
+          }});
+      if (res && res._cancelled) {{
+        showAlert("Swap prompt compilation cancelled.", "info", {{ autoHideMs: 3500 }});
+        return;
+      }}
       swapState.compiledPrompt = res.compiled_prompt || instr;
       if ($("swapCompiledPromptInput")) $("swapCompiledPromptInput").value = swapState.compiledPrompt;
       updateSwapPromptGuardChips();
@@ -22272,7 +19197,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
         retention_mode: swapState.retentionMode || "auto",
       }},
       prompt_mode: swapState.promptMode === "verbatim" ? "verbatim" : "refined",
-      compiler_backend: swapState.promptMode === "verbatim" ? "verbatim" : (swapState.backend || "agy-local"),
+      compiler_backend: swapState.promptMode === "verbatim" ? "verbatim" : (swapState.backend || "auto"),
       raw_instruction: rawInstr,
       prompt: finalPrompt,
       sam_config: {{
@@ -22418,7 +19343,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           persistent: true,
         }});
       }} else {{
-        showAlert(errMsg, "error", {{ persistent: true }});
+        formatStructuredErrorBannerJS(err, errMsg);
       }}
       if (errDetails.published) {{
         await loadKnightcoreChannel(kcState.channelId);
@@ -23049,6 +19974,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   if ($("swapBackendSelect")) {{
     $("swapBackendSelect").addEventListener("change", () => {{
       swapState.backend = $("swapBackendSelect").value;
+      if (typeof probeAndHydrateThinkingJS === "function") {{
+        probeAndHydrateThinkingJS("swap").catch(() => {{}});
+      }}
     }});
   }}
   if ($("swapInstructionInput")) {{
@@ -23224,7 +20152,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     references: [],
     weightPrecision: "bf16",
     promptMode: "compiled",
-    compilerBackend: "agy-local",
+    compilerBackend: "auto",
     compilerBackends: null,
     compiling: false,
     compiledPrompt: "",
@@ -23629,7 +20557,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     if (badge) {{
       const backends = (imgState.compilerBackends && imgState.compilerBackends.backends) || {{}};
       const info = backends[imgState.compilerBackend] || null;
-      const baseLabel = imgState.compilerBackend === "gemini" ? "Gemini" : "Local agy";
+      const baseLabel = imgState.compilerBackend === "auto"
+        ? "Auto"
+        : (imgState.compilerBackend === "gemini" ? "Gemini" : imgState.compilerBackend);
       badge.classList.remove("img-compiler-badge-ready", "img-compiler-badge-unavail");
       if (info && info.available) {{
         badge.textContent = `${{info.label || baseLabel}} · Ready`;
@@ -23693,24 +20623,36 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     imgState.compiling = true;
     renderImgPromptCompilerControls();
     try {{
-      const res = await apiFetch("/api/image-studio/compile-prompt", {{
-        method: "POST",
-        headers: {{ "Content-Type": "application/json" }},
-        body: JSON.stringify({{
-          prompt: promptVal,
-          references: imgState.references.map((r) => ({{
-            gcs_object_path: r.gcs_object_path,
-            source_kind: r.source_kind,
-            filename: r.filename,
-            width: r.width || undefined,
-            height: r.height || undefined,
-            has_alpha: Boolean(r.has_alpha),
-          }})),
-          transparent_background: Boolean($("imgTransparentCheck") && $("imgTransparentCheck").checked),
-          resolution_tier: imgState.resolutionTier,
-          backend: imgState.compilerBackend,
-        }}),
-      }});
+      const llmOpts = typeof getSurfaceLlmCompileOptionsJS === "function" ? getSurfaceLlmCompileOptionsJS("img") : {{}};
+      const reqBody = Object.assign({{
+        prompt: promptVal,
+        references: imgState.references.map((r) => ({{
+          gcs_object_path: r.gcs_object_path,
+          source_kind: r.source_kind,
+          filename: r.filename,
+          width: r.width || undefined,
+          height: r.height || undefined,
+          has_alpha: Boolean(r.has_alpha),
+        }})),
+        transparent_background: Boolean($("imgTransparentCheck") && $("imgTransparentCheck").checked),
+        resolution_tier: imgState.resolutionTier,
+        backend: imgState.compilerBackend || "auto",
+      }}, llmOpts);
+      const res = typeof runAsyncCompileJobJS === "function"
+        ? await runAsyncCompileJobJS("/api/image-studio/compile-prompt", reqBody, {{
+            barEl: $("imgAsyncCompileBar"),
+            statusEl: $("imgAsyncCompileStatus"),
+            cancelBtnEl: $("imgCancelCompileBtn"),
+          }})
+        : await apiFetch("/api/image-studio/compile-prompt", {{
+            method: "POST",
+            headers: {{ "Content-Type": "application/json" }},
+            body: JSON.stringify(reqBody),
+          }});
+      if (res && res._cancelled) {{
+        showAlert("Image prompt compilation cancelled.", "info", {{ autoHideMs: 3500 }});
+        return null;
+      }}
       imgState.compiledPrompt = String(res.compiled_prompt || "");
       imgState.compilerRatioSuggestion = res.compiler_ratio_suggestion || {{
         wh_ratio: String(res.wh_ratio || ""),
@@ -23998,7 +20940,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           }}
         );
       }} else {{
-        showAlert(err.message || "Failed to boot Image Studio Colab session.", "error");
+        formatStructuredErrorBannerJS(err, "Failed to boot Image Studio Colab session.");
       }}
       renderImgSessionBar();
     }} finally {{
@@ -24554,9 +21496,18 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     imgState.promoteTarget = {{ job, out }};
     const catSel = $("imgPromoteCategorySelect");
     const subWrap = $("imgPromoteSubfolderWrap");
+    const svWrap = $("imgPromoteStateVariantWrap");
+    const provSel = $("imgPromoteProvenanceSelect");
+    const slWrap = $("imgPromoteStyleLabelWrap");
     const fnInput = $("imgPromoteFilenameInput");
     if (catSel) catSel.value = out.has_alpha ? "assets" : "people";
     if (subWrap && catSel) subWrap.style.display = catSel.value === "assets" ? "block" : "none";
+    if (svWrap && catSel) svWrap.style.display = catSel.value === "state_variants" ? "grid" : "none";
+    if (provSel) provSel.value = "";
+    if (slWrap) slWrap.style.display = "none";
+    if ($("imgPromoteEntityIdInput")) $("imgPromoteEntityIdInput").value = "";
+    if ($("imgPromoteStateHashInput")) $("imgPromoteStateHashInput").value = "";
+    if ($("imgPromoteStyleLabelInput")) $("imgPromoteStyleLabelInput").value = "";
     if (fnInput) {{
       const base = String(out.filename || `out_${{out.index || 0}}.png`).replace(/\\.png$/i, "");
       fnInput.value = `${{job.job_id}}_${{base}}.png`;
@@ -24577,6 +21528,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     const sub = cat === "assets" && $("imgPromoteSubfolderSelect") ? $("imgPromoteSubfolderSelect").value : null;
     const fname = $("imgPromoteFilenameInput") ? $("imgPromoteFilenameInput").value.trim() : "";
     const policy = $("imgPromoteConflictSelect") ? $("imgPromoteConflictSelect").value : "unique_suffix";
+    const entityId = cat === "state_variants" && $("imgPromoteEntityIdInput") ? $("imgPromoteEntityIdInput").value.trim() : "";
+    const stateHash = cat === "state_variants" && $("imgPromoteStateHashInput") ? $("imgPromoteStateHashInput").value.trim() : "";
+    const provenance = $("imgPromoteProvenanceSelect") ? $("imgPromoteProvenanceSelect").value.trim() : "";
+    const styleLabel = $("imgPromoteStyleLabelInput") ? $("imgPromoteStyleLabelInput").value.trim() : "";
     if (btn) {{ btn.disabled = true; btn.textContent = "Saving..."; }}
     try {{
       const res = await apiFetch(`/api/image-studio/jobs/${{encodeURIComponent(target.job.job_id)}}/promote`, {{
@@ -24588,6 +21543,10 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           asset_subfolder: sub,
           filename: fname || undefined,
           conflict_policy: policy,
+          entity_id: entityId || undefined,
+          state_hash: stateHash || undefined,
+          provenance: provenance || undefined,
+          style_label: styleLabel || undefined,
         }}),
       }});
       closeImgPromoteModal();
@@ -24939,7 +21898,9 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
 
     if (imgState.promptMode === "compiled") {{
       const editedCompiled = ($("imgCompiledPromptInput") ? $("imgCompiledPromptInput").value : imgState.compiledPrompt || "").trim();
-      payload.compiler_backend = imgState.compilerBackend;
+      const llmOpts = typeof getSurfaceLlmCompileOptionsJS === "function" ? getSurfaceLlmCompileOptionsJS("img") : {{}};
+      Object.assign(payload, llmOpts);
+      payload.compiler_backend = imgState.compilerBackend || "auto";
       if (editedCompiled && (!imgState.compiledStale || imgState.compiledManuallyEdited)) {{
         payload.compiled_prompt = editedCompiled;
         payload.prompt = editedCompiled;
@@ -25039,8 +22000,11 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   if ($("imgPromptModeRawBtn")) $("imgPromptModeRawBtn").addEventListener("click", () => setImgPromptMode("raw"));
   if ($("imgCompilerBackendSelect")) {{
     $("imgCompilerBackendSelect").addEventListener("change", () => {{
-      imgState.compilerBackend = $("imgCompilerBackendSelect").value || "agy-local";
+      imgState.compilerBackend = $("imgCompilerBackendSelect").value || "auto";
       renderImgPromptCompilerControls();
+      if (typeof probeAndHydrateThinkingJS === "function") {{
+        probeAndHydrateThinkingJS("img").catch(() => {{}});
+      }}
     }});
   }}
   if ($("imgCompilePromptBtn")) $("imgCompilePromptBtn").addEventListener("click", compileImageStudioPrompt);
@@ -25186,8 +22150,15 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   if ($("imgPromoteSubmitBtn")) $("imgPromoteSubmitBtn").addEventListener("click", submitImgPromote);
   if ($("imgPromoteCategorySelect")) {{
     $("imgPromoteCategorySelect").addEventListener("change", () => {{
-      const isAssets = $("imgPromoteCategorySelect").value === "assets";
-      if ($("imgPromoteSubfolderWrap")) $("imgPromoteSubfolderWrap").style.display = isAssets ? "block" : "none";
+      const val = $("imgPromoteCategorySelect").value;
+      if ($("imgPromoteSubfolderWrap")) $("imgPromoteSubfolderWrap").style.display = val === "assets" ? "block" : "none";
+      if ($("imgPromoteStateVariantWrap")) $("imgPromoteStateVariantWrap").style.display = val === "state_variants" ? "grid" : "none";
+    }});
+  }}
+  if ($("imgPromoteProvenanceSelect")) {{
+    $("imgPromoteProvenanceSelect").addEventListener("change", () => {{
+      const isStylized = $("imgPromoteProvenanceSelect").value === "stylized";
+      if ($("imgPromoteStyleLabelWrap")) $("imgPromoteStyleLabelWrap").style.display = isStylized ? "block" : "none";
     }});
   }}
   if ($("imgPromoteModal")) {{
@@ -26286,14 +23257,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           const tBtns = document.createElement("div");
           tBtns.className = "voc-chip-row";
           if (job.job_type === "voice_synthesize") {{
-            const sendBtn = document.createElement("button");
-            sendBtn.type = "button";
-            sendBtn.className = "btn-xs btn-primary";
-            sendBtn.dataset.action = "send-to-episode-clip";
-            sendBtn.textContent = "Send to Episode Clip";
-            sendBtn.addEventListener("click", () => openVocSendToClipModal(job, outIdx));
-            tBtns.appendChild(sendBtn);
-
             const dlLink = document.createElement("a");
             dlLink.className = "btn-xs btn-ghost";
             dlLink.style.textDecoration = "none";
@@ -26652,7 +23615,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           }}
         );
       }} else {{
-        showAlert(err.message || "Failed to boot Voice Studio Colab session.", "error");
+        formatStructuredErrorBannerJS(err, "Failed to boot Voice Studio Colab session.");
       }}
       renderVocSessionBar();
     }} finally {{
@@ -27156,131 +24119,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
     }}
   }}
 
-  function buildTakeObjectFromVocJobOutput(job, outIdx) {{
-    const outs = Array.isArray(job && job.outputs) ? job.outputs : [];
-    const out = outs.find((o) => o && o.index === outIdx) || outs[outIdx] || null;
-    if (!out) return null;
-    const params = (job && job.params) || {{}};
-    const rawTxt = Array.isArray(params.text) ? params.text.join(" ") : (params.text || "");
-    const vid = job.voice_id || params.voice_id || null;
-    const matchedV = vid ? (vocState.voices || kcState.voices || []).find((vx) => vx && vx.voice_id === vid) : null;
-    return {{
-      take_id: `${{job.job_id}}:take_${{String(outIdx).padStart(2, "0")}}`,
-      job_id: job.job_id,
-      take_index: outIdx,
-      gcs_object_path: out.gcs_object_path || "",
-      preview_url: out.preview_url || buildVocMediaUrl(out.gcs_object_path),
-      download_url: out.download_url || buildVocMediaUrl(out.gcs_object_path, true),
-      voice_id: vid,
-      voice_display_name: (matchedV && (matchedV.display_name || matchedV.name)) || vid || "Voice Studio Take",
-      default_character_ref: (matchedV && matchedV.default_character_ref) || null,
-      engine: job.engine || "voxcpm2",
-      synthesis_mode: job.synthesis_mode || "controllable_clone",
-      spoken_text: String(rawTxt || "").trim() || "Spoken line.",
-      language: out.language || params.language || (matchedV && matchedV.language) || "English",
-      duration_sec: Number(out.duration_sec || 0),
-      sample_rate: Number(out.sample_rate || 48000),
-    }};
-  }}
-
-  function populateVocSendSpeakerOptions() {{
-    const clipSel = $("vocSendClipSelect");
-    const spkSel = $("vocSendSpeakerSelect");
-    const offInp = $("vocSendStartOffsetInput");
-    if (!clipSel || !spkSel) return;
-    const clips = (kcState.draft && Array.isArray(kcState.draft.clips)) ? kcState.draft.clips : [];
-    const clipIdx = Number(clipSel.value || 0);
-    const clip = clips.find((c) => Number(c.clip_index) === clipIdx) || clips[0] || null;
-    spkSel.textContent = "";
-    const t = vocState.sendToClipTarget;
-    const defaultCharRef = (t && t.take && t.take.default_character_ref) || "";
-    let matchedDefault = false;
-    if (clip) {{
-      const layout = kcComputeVisualSlotLayout(clip.references || []);
-      layout.entries.forEach((e) => {{
-        if (e.subjectSlot === null || e.kind !== "person") return;
-        const cRef = e.ref.object_path || e.ref.drive_rel_path || "";
-        const opt = document.createElement("option");
-        opt.value = `character:${{cRef}}`;
-        opt.textContent = `<Subject ${{e.subjectSlot}}> · ${{e.ref.drive_name || e.ref.label || cRef}}`;
-        if (defaultCharRef && cRef === defaultCharRef) {{
-          opt.selected = true;
-          matchedDefault = true;
-        }}
-        spkSel.appendChild(opt);
-      }});
-      if (offInp) {{
-        const curLines = (clip.dialogue_track && Array.isArray(clip.dialogue_track.lines)) ? clip.dialogue_track.lines : [];
-        let maxEnd = 0;
-        curLines.forEach((ln) => {{
-          const e = Number(ln.end_offset_sec || (Number(ln.start_offset_sec || 0) + Number(ln.duration_sec || 0)));
-          if (Number.isFinite(e) && e > maxEnd) maxEnd = e;
-        }});
-        offInp.value = curLines.length ? (maxEnd + 0.30).toFixed(2) : "0.25";
-      }}
-    }}
-    const narrOpt = document.createElement("option");
-    narrOpt.value = "off_screen_narrator";
-    narrOpt.textContent = "Off-screen Narrator";
-    if (!matchedDefault && spkSel.options.length === 0) narrOpt.selected = true;
-    spkSel.appendChild(narrOpt);
-  }}
-
-  function openVocSendToClipModal(job, outIdx) {{
-    const take = buildTakeObjectFromVocJobOutput(job, outIdx);
-    if (!take || !take.gcs_object_path) return;
-    vocState.sendToClipTarget = {{ job, outIdx, take }};
-    if ($("vocSendTakeSummary")) {{
-      $("vocSendTakeSummary").textContent = `"${{take.spoken_text}}" (${{Number(take.duration_sec || 0).toFixed(2)}}s · ${{take.voice_display_name}})`;
-    }}
-    const clips = (kcState.draft && Array.isArray(kcState.draft.clips)) ? kcState.draft.clips : [];
-    const hasClips = clips.length > 0;
-    if ($("vocSendNoClipsNotice")) $("vocSendNoClipsNotice").style.display = hasClips ? "none" : "block";
-    if ($("vocSendClipFields")) $("vocSendClipFields").style.display = hasClips ? "block" : "none";
-    if ($("vocSendOpenBuilderBtn")) $("vocSendOpenBuilderBtn").style.display = hasClips ? "none" : "inline-flex";
-    if ($("vocSendConfirmBtn")) $("vocSendConfirmBtn").style.display = hasClips ? "inline-flex" : "none";
-    const clipSel = $("vocSendClipSelect");
-    if (clipSel && hasClips) {{
-      clipSel.textContent = "";
-      clips.forEach((c) => {{
-        const opt = document.createElement("option");
-        opt.value = String(c.clip_index);
-        opt.textContent = `Clip #${{c.clip_index}} (${{Number(c.num_frames || 124)}}f${{c.chain_from_previous ? " · Chained" : ""}})`;
-        clipSel.appendChild(opt);
-      }});
-      populateVocSendSpeakerOptions();
-    }}
-    if ($("vocSendToClipModal")) $("vocSendToClipModal").classList.add("open");
-  }}
-
-  function closeVocSendToClipModal() {{
-    vocState.sendToClipTarget = null;
-    if ($("vocSendToClipModal")) $("vocSendToClipModal").classList.remove("open");
-  }}
-
-  function confirmVocSendToClip() {{
-    const t = vocState.sendToClipTarget;
-    if (!t || !t.take) return;
-    const clips = (kcState.draft && Array.isArray(kcState.draft.clips)) ? kcState.draft.clips : [];
-    const clipIdx = Number($("vocSendClipSelect") ? $("vocSendClipSelect").value : 0);
-    const clip = clips.find((c) => Number(c.clip_index) === clipIdx) || clips[0] || null;
-    if (!clip) return;
-    const spkVal = String($("vocSendSpeakerSelect") ? $("vocSendSpeakerSelect").value : "off_screen_narrator");
-    const isNarr = spkVal === "off_screen_narrator";
-    const charRef = isNarr ? null : spkVal.replace(/^character:/, "");
-    const rawOff = Number($("vocSendStartOffsetInput") ? $("vocSendStartOffsetInput").value : NaN);
-    if (typeof attachTakeToClipDialogueTrackJS === "function") {{
-      attachTakeToClipDialogueTrackJS(clip, t.take, {{
-        speakerType: isNarr ? "off_screen_narrator" : "character",
-        characterRef: charRef,
-        startOffsetSec: Number.isFinite(rawOff) && rawOff >= 0 ? rawOff : null,
-      }});
-    }}
-    closeVocSendToClipModal();
-    setStudioWorkspace("knightcore");
-    showAlert(`Attached take to Clip #${{clip.clip_index}} Precision Override — click Re-Compile Clip before publishing.`, "success", {{ autoHideMs: 5000 }});
-  }}
-
   async function deleteVoiceStudioVoice(voice) {{
     if (!voice) return;
     const key = voice.structured ? voice.voice_id : voice.object_path;
@@ -27448,35 +24286,6 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
   if ($("vocEditCancelBtn")) $("vocEditCancelBtn").addEventListener("click", closeVocEditVoiceModal);
   if ($("vocEditSaveBtn")) $("vocEditSaveBtn").addEventListener("click", submitVocEditVoice);
   if ($("vocEditVoiceModal")) $("vocEditVoiceModal").addEventListener("click", (ev) => {{ if (ev.target === $("vocEditVoiceModal")) closeVocEditVoiceModal(); }});
-  if ($("vocSendCloseBtn")) $("vocSendCloseBtn").addEventListener("click", closeVocSendToClipModal);
-  if ($("vocSendCancelBtn")) $("vocSendCancelBtn").addEventListener("click", closeVocSendToClipModal);
-  if ($("vocSendClipSelect")) $("vocSendClipSelect").addEventListener("change", populateVocSendSpeakerOptions);
-  if ($("vocSendConfirmBtn")) $("vocSendConfirmBtn").addEventListener("click", confirmVocSendToClip);
-  if ($("vocSendOpenBuilderBtn")) {{
-    $("vocSendOpenBuilderBtn").addEventListener("click", () => {{
-      if (vocState.sendToClipTarget && vocState.sendToClipTarget.take) {{
-        kcState.pendingDialogueTake = vocState.sendToClipTarget.take;
-      }}
-      closeVocSendToClipModal();
-      setStudioWorkspace("knightcore");
-      setKcBuilderMode("custom", {{ skipConfirm: true }});
-      showAlert("Take staged — author Clip #1 in Custom Clip Builder and click Attach Staged Take.", "info", {{ autoHideMs: 6000 }});
-    }});
-  }}
-  if ($("vocSendToClipModal")) $("vocSendToClipModal").addEventListener("click", (ev) => {{ if (ev.target === $("vocSendToClipModal")) closeVocSendToClipModal(); }});
-  if ($("kcPickTakeCloseBtn")) $("kcPickTakeCloseBtn").addEventListener("click", closeKcPickTakeModal);
-  if ($("kcPickTakeCancelBtn")) $("kcPickTakeCancelBtn").addEventListener("click", closeKcPickTakeModal);
-  if ($("kcPickTakeVoiceFilter")) $("kcPickTakeVoiceFilter").addEventListener("change", loadKcPickTakes);
-  if ($("kcPickTakeCharFilter")) $("kcPickTakeCharFilter").addEventListener("change", loadKcPickTakes);
-  if ($("kcPickTakeRefreshBtn")) $("kcPickTakeRefreshBtn").addEventListener("click", loadKcPickTakes);
-  if ($("kcPickTakeSearchInput")) {{
-    let _kcPickSearchTimer = null;
-    $("kcPickTakeSearchInput").addEventListener("input", () => {{
-      if (_kcPickSearchTimer) clearTimeout(_kcPickSearchTimer);
-      _kcPickSearchTimer = setTimeout(loadKcPickTakes, 200);
-    }});
-  }}
-  if ($("kcPickTakeModal")) $("kcPickTakeModal").addEventListener("click", (ev) => {{ if (ev.target === $("kcPickTakeModal")) closeKcPickTakeModal(); }});
 
   // =========================================================================
   // Cross-Channel Batch Backlog Control Surface & Episode Queueing Controller
@@ -28288,7 +25097,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }});
       await loadKnightcoreChannel(kcState.channelId);
     }} catch (err) {{
-      showAlert((err && err.message) || "Failed to publish and add episode to Batch Queue.", "error", {{ persistent: true }});
+      formatStructuredErrorBannerJS(err, "Failed to publish and add episode to Batch Queue.");
     }} finally {{
       kcState.batchQueueing = false;
       updateKcApproveBar();
@@ -28359,7 +25168,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }}
       await loadBatchBacklog({{ silent: true }});
     }} catch (err) {{
-      showAlert((err && err.message) || "Failed to start Batch Backlog Auto-Run.", "error", {{ persistent: true }});
+      formatStructuredErrorBannerJS(err, "Failed to start Batch Backlog Auto-Run.");
     }} finally {{
       bbState.launching = false;
       renderBatchBacklogControls();
@@ -28434,7 +25243,7 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
           persistent: true,
         }});
       }} else {{
-        showAlert((err && err.message) || "Failed to open Batch Notebook in Colab.", "error", {{ persistent: true }});
+        formatStructuredErrorBannerJS(err, "Failed to open Batch Notebook in Colab.");
       }}
     }} finally {{
       bbState.launching = false;
@@ -28559,6 +25368,1510 @@ def _render_studio_html(csrf_token: str, port: int) -> str:
       }}
     }});
   }}
+
+  // =========================================================================
+  // FS-050 Part 6 — Module E: Universal LLM Providers Drawer, 3-Tier Dynamic
+  // Thinking Controls & Cancellable Async Compile Jobs
+  // =========================================================================
+  const LLM_PROVIDER_DEFAULTS_JS = {{
+    hf_router: {{ base_url: "https://router.huggingface.co/v1", model_id: "Qwen/Qwen4-35B-A3B" }},
+    anthropic: {{ base_url: "https://api.anthropic.com", model_id: "claude-sonnet-4-6" }},
+    gemini: {{ base_url: "https://generativelanguage.googleapis.com/v1beta", model_id: "gemini-2.5-pro" }},
+    openai_compat: {{ base_url: "", model_id: "" }},
+  }};
+
+  const LLM_OPENAI_PRESET_URLS_JS = {{
+    openrouter: "https://openrouter.ai/api/v1",
+    openai: "https://api.openai.com/v1",
+    xai: "https://api.x.ai/v1",
+    ollama: "http://127.0.0.1:11434/v1",
+    lmstudio: "http://127.0.0.1:1234/v1",
+    llamacpp: "http://127.0.0.1:8080/v1",
+    mlx: "http://127.0.0.1:8080/v1",
+    colab_supervisor: "",
+    custom: "",
+  }};
+
+  const llmState = {{
+    status: null,
+    capabilityCache: new Map(),
+    surfaceState: {{
+      kc: {{ descriptor: null, thinking: undefined, manualWireProtocol: undefined, preset: undefined, baseUrl: undefined, modelId: undefined }},
+      dir: {{ descriptor: null, thinking: undefined, manualWireProtocol: undefined, preset: undefined, baseUrl: undefined, modelId: undefined }},
+      img: {{ descriptor: null, thinking: undefined, manualWireProtocol: undefined, preset: undefined, baseUrl: undefined, modelId: undefined }},
+      swap: {{ descriptor: null, thinking: undefined, manualWireProtocol: undefined, preset: undefined, baseUrl: undefined, modelId: undefined }},
+      drawer: {{ descriptor: null, thinking: undefined, manualWireProtocol: undefined, preset: undefined, baseUrl: undefined, modelId: undefined }},
+    }},
+  }};
+
+  function _llmSurfacePrefix(surface) {{
+    const s = String(surface || "kc").toLowerCase();
+    if (s === "dir" || s === "director") return "dir";
+    if (s === "img" || s === "image") return "img";
+    if (s === "swap") return "swap";
+    if (s === "drawer") return "drawer";
+    return "kc";
+  }}
+
+  function _llmSurfaceBackendValue(surface) {{
+    const p = _llmSurfacePrefix(surface);
+    if (p === "kc") return ($("kcBackendSelect") && $("kcBackendSelect").value) || kcState.backend || "auto";
+    if (p === "swap") return ($("swapBackendSelect") && $("swapBackendSelect").value) || swapState.backend || "auto";
+    if (p === "img") return ($("imgCompilerBackendSelect") && $("imgCompilerBackendSelect").value) || imgState.compilerBackend || "auto";
+    if (p === "dir") return ($("dirBackendSelect") && $("dirBackendSelect").value) || (typeof dirState !== "undefined" && dirState.backend) || "auto";
+    return ($("llmProviderSelect") && $("llmProviderSelect").value) || "hf_router";
+  }}
+
+  function _resolveBackendTargetForProbeJS(rawBackend) {{
+    const b = String(rawBackend || "auto").trim();
+    const low = b.toLowerCase();
+    const st = llmState.status || {{}};
+    const autoRes = st.auto_resolution || {{}};
+    if (!low || low === "auto") {{
+      if (autoRes && autoRes.ok && autoRes.provider_id) {{
+        return {{
+          provider_id: autoRes.provider_id,
+          preset_id: autoRes.preset_id || null,
+          base_url: autoRes.base_url || null,
+          model_id: autoRes.model_id || null,
+        }};
+      }}
+      return null;
+    }}
+    if (low.startsWith("openai_compat:")) {{
+      const preset = b.slice("openai_compat:".length).trim();
+      const presets = (st.lane1_api && st.lane1_api.openai_compat && st.lane1_api.openai_compat.presets) || {{}};
+      const pInfo = presets[preset] || {{}};
+      return {{
+        provider_id: "openai_compat",
+        preset_id: preset || "custom",
+        base_url: pInfo.base_url || LLM_OPENAI_PRESET_URLS_JS[preset] || null,
+        model_id: pInfo.model_id || null,
+      }};
+    }}
+    if (low === "hf_router" || low === "hf-router") {{
+      const info = (st.lane1_api && st.lane1_api.hf_router) || {{}};
+      return {{
+        provider_id: "hf_router",
+        preset_id: null,
+        base_url: info.base_url || LLM_PROVIDER_DEFAULTS_JS.hf_router.base_url,
+        model_id: info.model_id || LLM_PROVIDER_DEFAULTS_JS.hf_router.model_id,
+      }};
+    }}
+    if (low === "anthropic" || low === "gemini") {{
+      const info = (st.lane1_api && st.lane1_api[low]) || {{}};
+      const defs = LLM_PROVIDER_DEFAULTS_JS[low] || {{}};
+      return {{
+        provider_id: low,
+        preset_id: null,
+        base_url: info.base_url || defs.base_url || null,
+        model_id: info.model_id || defs.model_id || null,
+      }};
+    }}
+    if (low === "agy-local" || low === "agy_local") return {{ provider_id: "agy_local", preset_id: null, base_url: null, model_id: null }};
+    if (low === "claude-cli" || low === "claude_cli") return {{ provider_id: "claude_cli", preset_id: null, base_url: null, model_id: null }};
+    if (low === "codex-cli" || low === "codex_cli") return {{ provider_id: "codex_cli", preset_id: null, base_url: null, model_id: null }};
+    if (low === "gemini-cli" || low === "gemini_cli") return {{ provider_id: "gemini_cli", preset_id: null, base_url: null, model_id: null }};
+    if (low === "qwen3.8-27b") {{
+      return {{ provider_id: "openai_compat", preset_id: "colab_supervisor", base_url: null, model_id: "qwen3.8-27b" }};
+    }}
+    return {{ provider_id: low, preset_id: null, base_url: null, model_id: null }};
+  }}
+
+  function renderThinkingControlJS(surface, descriptor) {{
+    const p = _llmSurfacePrefix(surface);
+    const wrap = $(`${{p}}ThinkingWrap`);
+    const sel = $(`${{p}}ThinkingSelect`);
+    const tog = $(`${{p}}ThinkingToggle`);
+    const mandNote = $(`${{p}}ThinkingMandatoryNote`);
+    const wireWrap = $(`${{p}}ManualWireWrap`);
+    const wireSel = $(`${{p}}ManualWireSelect`);
+    const surfState = llmState.surfaceState[p] || (llmState.surfaceState[p] = {{}});
+    surfState.descriptor = descriptor || null;
+    if (!wrap) return;
+
+    const controlKind = descriptor ? String(descriptor.control_kind || "none").trim().toLowerCase() : "none";
+    const tier = descriptor ? Number(descriptor.tier || 0) : 0;
+    const supportsThinking = Boolean(descriptor && descriptor.supports_thinking);
+    const mandatory = Boolean(descriptor && descriptor.mandatory);
+    const isTier3Manual = Boolean(descriptor && (controlKind === "manual" || tier === 3));
+
+    wrap.dataset.controlKind = controlKind;
+    wrap.dataset.tier = String(tier || "");
+    wrap.dataset.mandatory = String(mandatory);
+
+    // Hide completely for non-reasoning models (control_kind === "none" or !supports_thinking outside Tier 3 manual)
+    if (!descriptor || controlKind === "none" || (!supportsThinking && !isTier3Manual)) {{
+      wrap.style.display = "none";
+      surfState.thinking = undefined;
+      surfState.manualWireProtocol = undefined;
+      if (mandNote) {{ mandNote.style.display = "none"; mandNote.textContent = ""; }}
+      if (wireWrap) wireWrap.style.display = "none";
+      return;
+    }}
+
+    wrap.style.display = "inline-flex";
+    if (mandNote) {{
+      if (mandatory) {{
+        mandNote.style.display = "inline";
+        mandNote.textContent = "Thinking required by model";
+      }} else {{
+        mandNote.style.display = "none";
+        mandNote.textContent = "";
+      }}
+    }}
+
+    if (isTier3Manual) {{
+      if (tog) tog.style.display = "none";
+      if (sel) {{
+        sel.style.display = "inline-block";
+        sel.textContent = "";
+        const opts = [
+          {{ val: "default", lbl: "Model Default" }},
+          {{ val: "high", lbl: "high" }},
+          {{ val: "medium", lbl: "medium" }},
+          {{ val: "low", lbl: "low" }},
+        ];
+        if (!mandatory) opts.push({{ val: "off", lbl: "off" }});
+        opts.forEach((item) => {{
+          const o = document.createElement("option");
+          o.value = item.val;
+          o.textContent = item.lbl;
+          sel.appendChild(o);
+        }});
+        sel.value = "default";
+      }}
+      if (wireWrap) wireWrap.style.display = "inline-flex";
+      if (wireSel) wireSel.value = "omit";
+      surfState.thinking = "default";
+      surfState.manualWireProtocol = "omit";
+      return;
+    }}
+
+    if (wireWrap) wireWrap.style.display = "none";
+    surfState.manualWireProtocol = undefined;
+
+    if (controlKind === "toggle") {{
+      if (sel) sel.style.display = "none";
+      if (tog) {{
+        tog.style.display = "inline-block";
+        tog.textContent = "";
+        const toggleOpts = [
+          {{ val: "default", lbl: descriptor.default_effort ? `Model Default (${{descriptor.default_effort}})` : "Model Default", disabled: false }},
+          {{ val: "high", lbl: "On (Thinking)", disabled: false }},
+          {{ val: "off", lbl: "Off", disabled: mandatory }},
+        ];
+        toggleOpts.forEach((item) => {{
+          const o = document.createElement("option");
+          o.value = item.val;
+          o.textContent = item.lbl;
+          if (item.disabled) o.disabled = true;
+          tog.appendChild(o);
+        }});
+        const prev = surfState.thinking;
+        if (prev && prev !== "off" && ["default", "high"].includes(prev)) {{
+          tog.value = prev;
+        }} else if (prev === "off" && !mandatory) {{
+          tog.value = "off";
+        }} else {{
+          tog.value = "default";
+          surfState.thinking = "default";
+        }}
+      }}
+      return;
+    }}
+
+    // Effort / budget discrete dropdown — populate STRICTLY with Model Default + descriptor.supported_efforts
+    if (tog) tog.style.display = "none";
+    if (sel) {{
+      sel.style.display = "inline-block";
+      sel.textContent = "";
+      const defEffort = descriptor.default_effort ? String(descriptor.default_effort).trim() : "";
+      const defOpt = document.createElement("option");
+      defOpt.value = "default";
+      defOpt.textContent = defEffort ? `Model Default (${{defEffort}})` : "Model Default";
+      sel.appendChild(defOpt);
+      const rawEfforts = Array.isArray(descriptor.supported_efforts) ? descriptor.supported_efforts : [];
+      const seen = new Set(["default"]);
+      rawEfforts.forEach((eff) => {{
+        const ev = String(eff || "").trim();
+        if (!ev) return;
+        const lowEv = ev.toLowerCase();
+        if (mandatory && (lowEv === "off" || lowEv === "none")) return;
+        if (seen.has(lowEv)) return;
+        seen.add(lowEv);
+        const o = document.createElement("option");
+        o.value = ev;
+        o.textContent = ev;
+        sel.appendChild(o);
+      }});
+      const prev = surfState.thinking;
+      if (prev && Array.from(sel.options).some((o) => o.value === prev)) {{
+        sel.value = prev;
+      }} else {{
+        sel.value = "default";
+        surfState.thinking = "default";
+      }}
+    }}
+  }}
+
+  async function probeAndHydrateThinkingJS(surface, opts = {{}}) {{
+    const p = _llmSurfacePrefix(surface);
+    const target = opts.target || _resolveBackendTargetForProbeJS(_llmSurfaceBackendValue(p));
+    if (!target || !target.provider_id) {{
+      renderThinkingControlJS(p, null);
+      return null;
+    }}
+    const cacheKey = `${{target.provider_id}}|${{target.preset_id || ""}}|${{target.base_url || ""}}|${{target.model_id || ""}}`;
+    const ttlMs = Math.min(300000, Math.max(10000, Number((llmState.status && llmState.status.capability_cache_ttl_sec) || 300) * 1000));
+    const cached = llmState.capabilityCache.get(cacheKey);
+    if (!opts.refresh && cached && (Date.now() - cached.ts) < ttlMs) {{
+      renderThinkingControlJS(p, cached.descriptor);
+      return cached.descriptor;
+    }}
+    try {{
+      const payload = {{
+        provider_id: target.provider_id,
+        model_id: target.model_id || undefined,
+        preset_id: target.preset_id || undefined,
+        base_url: target.base_url || undefined,
+        refresh: Boolean(opts.refresh),
+      }};
+      const res = await apiFetch("/api/llm/capabilities", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify(payload),
+      }});
+      const desc = (res && res.capabilities) || null;
+      if (desc) {{
+        llmState.capabilityCache.set(cacheKey, {{ ts: Date.now(), descriptor: desc }});
+      }}
+      renderThinkingControlJS(p, desc);
+      return desc;
+    }} catch (_err) {{
+      renderThinkingControlJS(p, null);
+      return null;
+    }}
+  }}
+
+  function getSurfaceLlmCompileOptionsJS(surface) {{
+    const p = _llmSurfacePrefix(surface);
+    const surf = llmState.surfaceState[p] || {{}};
+    const rawBackend = _llmSurfaceBackendValue(p);
+    const out = {{}};
+    if (String(rawBackend || "").toLowerCase().startsWith("openai_compat:")) {{
+      const preset = String(rawBackend).slice("openai_compat:".length).trim();
+      out.backend = "openai_compat";
+      out.preset = preset;
+      const presets = (llmState.status && llmState.status.lane1_api && llmState.status.lane1_api.openai_compat && llmState.status.lane1_api.openai_compat.presets) || {{}};
+      if (presets[preset] && presets[preset].base_url) out.base_url = presets[preset].base_url;
+      if (presets[preset] && presets[preset].model_id) out.model_id = presets[preset].model_id;
+    }}
+    const wrap = $(`${{p}}ThinkingWrap`);
+    const visible = Boolean(wrap && wrap.style.display !== "none");
+    if (visible) {{
+      const ck = String(wrap.dataset.controlKind || "").toLowerCase();
+      if (ck === "toggle") {{
+        const tog = $(`${{p}}ThinkingToggle`);
+        const val = tog ? tog.value : surf.thinking;
+        if (val) out.thinking = val;
+      }} else {{
+        const sel = $(`${{p}}ThinkingSelect`);
+        const val = sel ? sel.value : surf.thinking;
+        if (val) out.thinking = val;
+      }}
+      const wireWrap = $(`${{p}}ManualWireWrap`);
+      const wireSel = $(`${{p}}ManualWireSelect`);
+      if (wireWrap && wireWrap.style.display !== "none" && wireSel && wireSel.value) {{
+        out.manual_wire_protocol = wireSel.value;
+      }}
+    }}
+    return out;
+  }}
+
+  function hydrateCompilerSelectOptionsJS(surface, caps) {{
+    const p = _llmSurfacePrefix(surface);
+    const sel = p === "kc"
+      ? $("kcBackendSelect")
+      : (p === "swap"
+        ? $("swapBackendSelect")
+        : (p === "img" ? $("imgCompilerBackendSelect") : $("dirBackendSelect")));
+    if (!sel) return;
+    const prevVal = (p === "kc" ? kcState.backend : (p === "swap" ? swapState.backend : (p === "img" ? imgState.compilerBackend : (typeof dirState !== "undefined" ? dirState.backend : "auto")))) || sel.value || "auto";
+    const st = llmState.status || {{}};
+    const autoRes = st.auto_resolution || {{}};
+    const lane1 = st.lane1_api || {{}};
+    const lane2 = st.lane2_cli || {{}};
+    const autoLabel = (autoRes && autoRes.ok && autoRes.provider_id)
+      ? `Auto (${{autoRes.provider_id}}${{autoRes.model_id ? " · " + autoRes.model_id : ""}})`
+      : "Auto (Universal LLM)";
+    const opts = [
+      {{ value: "auto", label: autoLabel }},
+      {{ value: "hf_router", label: `HF Router${{lane1.hf_router && lane1.hf_router.configured ? " ✓" : ""}}` }},
+      {{ value: "anthropic", label: `Anthropic${{lane1.anthropic && lane1.anthropic.configured ? " ✓" : ""}}` }},
+      {{ value: "gemini", label: `Gemini${{lane1.gemini && lane1.gemini.configured ? " ✓" : ""}}` }},
+    ];
+    const presets = (lane1.openai_compat && lane1.openai_compat.presets) || {{}};
+    Object.keys(presets).forEach((pid) => {{
+      const pi = presets[pid] || {{}};
+      const suffix = pi.configured ? " ✓" : "";
+      opts.push({{ value: `openai_compat:${{pid}}`, label: `OpenAI-Compat: ${{pi.label || pid}}${{suffix}}` }});
+    }});
+    [
+      ["agy_local", "agy-local", "agy-local (CLI)"],
+      ["claude_cli", "claude-cli", "claude-cli (CLI)"],
+      ["codex_cli", "codex-cli", "codex-cli (CLI)"],
+      ["gemini_cli", "gemini-cli", "gemini-cli (CLI)"],
+    ].forEach(([key, val, lbl]) => {{
+      const info = lane2[key] || {{}};
+      opts.push({{ value: val, label: `${{lbl}}${{info.available ? " ✓" : ""}}` }});
+    }});
+    if (p === "kc" || p === "swap") {{
+      opts.push({{ value: "qwen3.8-27b", label: "qwen3.8-27b (Warm Colab Only)" }});
+    }}
+    sel.textContent = "";
+    opts.forEach((item) => {{
+      const o = document.createElement("option");
+      o.value = item.value;
+      o.textContent = item.label;
+      sel.appendChild(o);
+    }});
+    const hasPrev = opts.some((o) => o.value === prevVal);
+    sel.value = hasPrev ? prevVal : "auto";
+    if (p === "kc") kcState.backend = sel.value;
+    else if (p === "swap") swapState.backend = sel.value;
+    else if (p === "img") imgState.compilerBackend = sel.value;
+    else if (p === "dir" && typeof dirState !== "undefined") dirState.backend = sel.value;
+    probeAndHydrateThinkingJS(p).catch(() => {{}});
+  }}
+
+  function renderLlmProvidersDrawer() {{
+    const st = llmState.status || {{}};
+    const autoRes = st.auto_resolution || {{}};
+    const lane1 = st.lane1_api || {{}};
+    const lane2 = st.lane2_cli || {{}};
+    const conc = st.concurrency || {{}};
+
+    const dot = $("llmDot");
+    const btnLbl = $("llmBtnLabel");
+    const badge = $("llmAutoResolutionBadge");
+    if (autoRes && autoRes.ok) {{
+      if (dot) dot.className = "dot ok";
+      const shortModel = autoRes.model_id ? ` · ${{String(autoRes.model_id).split("/").pop()}}` : "";
+      if (btnLbl) btnLbl.textContent = `LLM: ${{autoRes.provider_id}}${{shortModel}}`;
+      if (badge) {{
+        badge.className = "meta-chip accent-green";
+        const thinkTxt = autoRes.default_thinking ? ` · thinking=${{autoRes.default_thinking}}` : "";
+        badge.textContent = `Auto -> ${{autoRes.provider_id}}${{autoRes.model_id ? " (" + autoRes.model_id + ")" : ""}}${{thinkTxt}}`;
+      }}
+    }} else {{
+      if (dot) dot.className = "dot warn";
+      if (btnLbl) btnLbl.textContent = "LLM: Setup Needed";
+      if (badge) {{
+        badge.className = "meta-chip";
+        badge.textContent = `${{(autoRes && autoRes.code) || "NO_LLM_COMPILER_CONFIGURED"}}`;
+      }}
+    }}
+
+    const provSel = $("llmProviderSelect");
+    const presetWrap = $("llmPresetWrap");
+    const presetSel = $("llmPresetSelect");
+    const baseInp = $("llmBaseUrlInput");
+    const modelInp = $("llmModelIdInput");
+    const previewEl = $("llmKeyPreviewText");
+    const prov = provSel ? provSel.value : "hf_router";
+    if (presetWrap) presetWrap.style.display = prov === "openai_compat" ? "block" : "none";
+
+    let activeEntry = null;
+    if (prov === "openai_compat") {{
+      const preset = presetSel ? presetSel.value : "openrouter";
+      const presets = (lane1.openai_compat && lane1.openai_compat.presets) || {{}};
+      activeEntry = presets[preset] || {{}};
+      if (baseInp && !baseInp.matches(":focus")) {{
+        baseInp.placeholder = LLM_OPENAI_PRESET_URLS_JS[preset] || "https://your-endpoint/v1";
+        if (!baseInp.value) baseInp.value = activeEntry.base_url || LLM_OPENAI_PRESET_URLS_JS[preset] || "";
+      }}
+      if (modelInp) modelInp.placeholder = "provider/model-id";
+    }} else {{
+      activeEntry = lane1[prov] || {{}};
+      const defs = LLM_PROVIDER_DEFAULTS_JS[prov] || {{}};
+      if (baseInp) baseInp.placeholder = defs.base_url || "";
+      if (modelInp) modelInp.placeholder = defs.model_id || "";
+    }}
+    if (previewEl) {{
+      previewEl.textContent = (activeEntry && activeEntry.key_preview)
+        ? `${{activeEntry.key_preview}} (${{activeEntry.credential_source || "configured"}})`
+        : (activeEntry && activeEntry.configured ? "configured (no key required)" : "<not set>");
+    }}
+
+    const cliStrip = $("llmLane2CliList");
+    if (cliStrip) {{
+      cliStrip.textContent = "";
+      Object.values(lane2).forEach((cli) => {{
+        const pill = document.createElement("span");
+        pill.className = `llm-cli-pill ${{cli.available ? "avail" : "unavail"}}`;
+        pill.textContent = `${{cli.backend_alias || cli.provider_id}}: ${{cli.available ? "Ready" : "Not on PATH"}}`;
+        cliStrip.appendChild(pill);
+      }});
+      const capPill = document.createElement("span");
+      capPill.className = "llm-cli-pill";
+      capPill.textContent = `Concurrency: CLI max ${{conc.lane2_cli_max || 2}} (8.0 GiB budget) · API max ${{conc.lane1_api_max || 4}}`;
+      cliStrip.appendChild(capPill);
+    }}
+  }}
+
+  async function loadLlmProvidersStatus(refresh = false) {{
+    try {{
+      const res = await apiFetch(`/api/llm/providers${{refresh ? "?refresh=1" : ""}}`);
+      llmState.status = res;
+      renderLlmProvidersDrawer();
+      ["kc", "swap", "img", "dir"].forEach((s) => hydrateCompilerSelectOptionsJS(s, null));
+      return res;
+    }} catch (_err) {{
+      return null;
+    }}
+  }}
+
+  async function saveLlmProviderConfig(clearKey = false) {{
+    const provider_id = ($("llmProviderSelect") && $("llmProviderSelect").value) || "hf_router";
+    const preset_id = provider_id === "openai_compat" && $("llmPresetSelect") ? $("llmPresetSelect").value : undefined;
+    const base_url = ($("llmBaseUrlInput") && $("llmBaseUrlInput").value.trim()) || undefined;
+    const model_id = ($("llmModelIdInput") && $("llmModelIdInput").value.trim()) || undefined;
+    const api_key = clearKey ? "" : (($("llmApiKeyInput") && $("llmApiKeyInput").value.trim()) || undefined);
+    const body = {{ provider_id, preset_id, base_url, model_id }};
+    if (api_key !== undefined) body.api_key = api_key;
+    const btn = clearKey ? $("llmClearProviderKeyBtn") : $("llmSaveProviderBtn");
+    if (btn) btn.disabled = true;
+    try {{
+      const res = await apiFetch("/api/llm/providers/config", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify(body),
+      }});
+      if ($("llmApiKeyInput")) $("llmApiKeyInput").value = "";
+      if (res && res.status) {{
+        llmState.status = res.status;
+        renderLlmProvidersDrawer();
+        ["kc", "swap", "img", "dir"].forEach((s) => hydrateCompilerSelectOptionsJS(s, null));
+      }} else {{
+        await loadLlmProvidersStatus(true);
+      }}
+      showAlert(
+        clearKey
+          ? `Cleared saved key for ${{provider_id}}${{preset_id ? " (" + preset_id + ")" : ""}}.`
+          : `Saved provider config for ${{provider_id}}${{preset_id ? " (" + preset_id + ")" : ""}} (0600).`,
+        "success",
+        {{ autoHideMs: 4000 }},
+      );
+    }} catch (err) {{
+      showAlert(err.message || "Failed to save LLM provider configuration.", "error");
+    }} finally {{
+      if (btn) btn.disabled = false;
+    }}
+  }}
+
+  async function probeDrawerCapabilities() {{
+    const provider_id = ($("llmProviderSelect") && $("llmProviderSelect").value) || "hf_router";
+    const preset_id = provider_id === "openai_compat" && $("llmPresetSelect") ? $("llmPresetSelect").value : null;
+    const base_url = ($("llmBaseUrlInput") && $("llmBaseUrlInput").value.trim()) || null;
+    const defs = LLM_PROVIDER_DEFAULTS_JS[provider_id] || {{}};
+    const model_id = ($("llmModelIdInput") && $("llmModelIdInput").value.trim()) || defs.model_id || null;
+    const summaryEl = $("llmCapabilitiesSummary");
+    if (summaryEl) summaryEl.textContent = "Probing capabilities...";
+    try {{
+      const desc = await probeAndHydrateThinkingJS("drawer", {{
+        refresh: true,
+        target: {{ provider_id, preset_id, base_url, model_id }},
+      }});
+      if (summaryEl) {{
+        if (!desc) {{
+          summaryEl.textContent = "No capability descriptor returned.";
+        }} else {{
+          const parts = [
+            `Tier ${{desc.tier || "?"}}`,
+            `control=${{desc.control_kind || "none"}}`,
+            `thinking=${{desc.supports_thinking ? "yes" : "no"}}`,
+            `mandatory=${{desc.mandatory ? "yes" : "no"}}`,
+            `wire=${{desc.wire_control || "omit"}}`,
+          ];
+          if (desc.default_effort) parts.push(`default=${{desc.default_effort}}`);
+          if (Array.isArray(desc.supported_efforts) && desc.supported_efforts.length) {{
+            parts.push(`efforts=[${{desc.supported_efforts.join(",")}}]`);
+          }}
+          if (desc.supports_vision !== null && desc.supports_vision !== undefined) {{
+            parts.push(`vision=${{desc.supports_vision ? "yes" : "no"}}`);
+          }}
+          if (desc.max_completion_tokens) parts.push(`max_tokens=${{desc.max_completion_tokens}}`);
+          summaryEl.textContent = parts.join(" · ");
+        }}
+      }}
+    }} catch (err) {{
+      if (summaryEl) summaryEl.textContent = `${{err.code || "PROBE_ERROR"}}: ${{err.message}}`;
+    }}
+  }}
+
+  async function runAsyncCompileJobJS(endpoint, payload, opts = {{}}) {{
+    const barEl = opts.barEl || null;
+    const statusEl = opts.statusEl || null;
+    const cancelBtnEl = opts.cancelBtnEl || null;
+    const reqPayload = Object.assign({{}}, payload || {{}}, {{ async: true }});
+    const initRes = await apiFetch(endpoint, {{
+      method: "POST",
+      headers: {{ "Content-Type": "application/json" }},
+      body: JSON.stringify(reqPayload),
+    }});
+    if (!initRes || !initRes.compile_job_id) {{
+      return initRes;
+    }}
+    const jid = String(initRes.compile_job_id);
+    if (typeof opts.onJobId === "function") opts.onJobId(jid);
+
+    const setBar = (txt, cls = "") => {{
+      if (barEl) {{
+        barEl.className = `async-compile-bar show${{cls ? " " + cls : ""}}`;
+      }}
+      if (statusEl) statusEl.textContent = txt;
+    }};
+    setBar(`Compile job ${{jid}}: ${{initRes.state || "queued"}}`);
+
+    let cancelRequested = false;
+    const onCancelClick = async () => {{
+      if (cancelRequested) return;
+      cancelRequested = true;
+      if (cancelBtnEl) {{
+        cancelBtnEl.disabled = true;
+        cancelBtnEl.textContent = "Cancelling...";
+      }}
+      setBar(`Compile job ${{jid}}: cancelling...`, "cancelled");
+      try {{
+        await apiFetch(`/api/compile-jobs/${{encodeURIComponent(jid)}}/cancel`, {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify({{ reason: "operator_cancelled" }}),
+        }});
+      }} catch (_e) {{}}
+    }};
+
+    if (cancelBtnEl) {{
+      cancelBtnEl.style.display = "inline-flex";
+      cancelBtnEl.disabled = false;
+      cancelBtnEl.textContent = "Cancel Compile";
+      cancelBtnEl.addEventListener("click", onCancelClick);
+    }}
+
+    let lastSeq = 0;
+    try {{
+      while (true) {{
+        await new Promise((r) => setTimeout(r, 350));
+        const poll = await apiFetch(`/api/compile-jobs/${{encodeURIComponent(jid)}}?since_seq=${{lastSeq}}`);
+        const job = (poll && poll.job) || {{}};
+        if (Number.isFinite(Number(job.last_seq))) lastSeq = Number(job.last_seq);
+        const st = String(job.state || "compiling");
+        if (typeof opts.onStateChange === "function") opts.onStateChange(st, job);
+        const provLabel = job.provider_id ? ` [${{job.provider_id}}${{job.model_id ? "/" + job.model_id : ""}}]` : "";
+        setBar(`Compile job ${{jid}}: ${{st}}${{provLabel}}`, st === "cancelled" ? "cancelled" : (st === "failed" ? "failed" : ""));
+        if (st === "completed") {{
+          if (barEl) barEl.classList.remove("show");
+          return job.result || {{ ok: true }};
+        }}
+        if (st === "cancelled") {{
+          setBar(`Compile job ${{jid}}: cancelled`, "cancelled");
+          return {{ _cancelled: true, compile_job_id: jid, job }};
+        }}
+        if (st === "failed") {{
+          const errObj = (job.error && typeof job.error === "object") ? job.error : {{}};
+          const err = new Error(errObj.message || "Async compile job failed.");
+          err.code = errObj.code || errObj.error_code || "COMPILE_FAILED";
+          err.status = Number(errObj.status_code || 500);
+          err.payload = errObj;
+          throw err;
+        }}
+      }}
+    }} finally {{
+      if (cancelBtnEl) {{
+        cancelBtnEl.removeEventListener("click", onCancelClick);
+        cancelBtnEl.style.display = "none";
+        cancelBtnEl.disabled = false;
+        cancelBtnEl.textContent = "Cancel Compile";
+      }}
+    }}
+  }}
+
+  if ($("llmProvidersDrawerBtn")) {{
+    $("llmProvidersDrawerBtn").addEventListener("click", () => {{
+      const d = $("llmProvidersDrawer");
+      if (!d) return;
+      const open = d.classList.toggle("open");
+      if (open) loadLlmProvidersStatus(false).catch(() => {{}});
+    }});
+  }}
+  if ($("closeLlmProvidersDrawerBtn")) {{
+    $("closeLlmProvidersDrawerBtn").addEventListener("click", () => {{
+      if ($("llmProvidersDrawer")) $("llmProvidersDrawer").classList.remove("open");
+    }});
+  }}
+  if ($("llmProviderSelect")) {{
+    $("llmProviderSelect").addEventListener("change", () => {{
+      if ($("llmBaseUrlInput")) $("llmBaseUrlInput").value = "";
+      renderLlmProvidersDrawer();
+    }});
+  }}
+  if ($("llmPresetSelect")) {{
+    $("llmPresetSelect").addEventListener("change", () => {{
+      const preset = $("llmPresetSelect").value;
+      if ($("llmBaseUrlInput")) $("llmBaseUrlInput").value = LLM_OPENAI_PRESET_URLS_JS[preset] || "";
+      renderLlmProvidersDrawer();
+    }});
+  }}
+  if ($("llmSaveProviderBtn")) {{
+    $("llmSaveProviderBtn").addEventListener("click", () => saveLlmProviderConfig(false));
+  }}
+  if ($("llmClearProviderKeyBtn")) {{
+    $("llmClearProviderKeyBtn").addEventListener("click", () => saveLlmProviderConfig(true));
+  }}
+  if ($("llmProbeCapabilitiesBtn")) {{
+    $("llmProbeCapabilitiesBtn").addEventListener("click", probeDrawerCapabilities);
+  }}
+  ["kc", "dir", "img", "swap", "drawer"].forEach((surface) => {{
+    const sel = $(`${{surface}}ThinkingSelect`);
+    if (sel) {{
+      sel.addEventListener("change", () => {{
+        llmState.surfaceState[surface].thinking = sel.value;
+      }});
+    }}
+    const tog = $(`${{surface}}ThinkingToggle`);
+    if (tog) {{
+      tog.addEventListener("change", () => {{
+        llmState.surfaceState[surface].thinking = tog.value;
+      }});
+    }}
+    const wire = $(`${{surface}}ManualWireSelect`);
+    if (wire) {{
+      wire.addEventListener("change", () => {{
+        llmState.surfaceState[surface].manualWireProtocol = wire.value;
+      }});
+    }}
+    const refBtn = $(`${{surface}}ThinkingRefreshBtn`);
+    if (refBtn) {{
+      refBtn.addEventListener("click", () => {{
+        probeAndHydrateThinkingJS(surface, {{ refresh: true }}).catch(() => {{}});
+      }});
+    }}
+  }});
+
+  // =========================================================================
+  // FS-050 Part 6 — Module F: Parallel Live Director Production Room UI
+  // =========================================================================
+  const DIR_WORKER_ROLES_JS = [
+    "00_scene_marker",
+    "01_screenwriter",
+    "02_entity_finder",
+    "04_shot_director",
+    "05a_subject",
+    "05b_setting",
+    "05c_asset",
+  ];
+  const DIR_SINGLETON_KINDS_JS = new Set(["chapter", "entities", "world_deltas"]);
+
+  const dirState = {{
+    backend: "auto",
+    chapters: [],
+    activeChapterId: "",
+    activeCompileJobId: null,
+    lastSeq: 0,
+    workspace: null,
+    messages: [],
+    phase2Manifest: null,
+    continuity: null,
+    priorChapters: [],
+    selectedKind: "chapter",
+    selectedRecordId: "",
+    currentRecordVersion: 0,
+    editorDirty: false,
+    pollTimer: null,
+    pollInFlight: false,
+  }};
+
+  function pauseDirectorRoomPolling() {{
+    if (dirState.pollTimer) {{
+      clearTimeout(dirState.pollTimer);
+      dirState.pollTimer = null;
+    }}
+  }}
+
+  function scheduleDirectorRoomPoll() {{
+    pauseDirectorRoomPolling();
+    if (kcState.activeWorkspace !== "knightcore" || kcState.builderMode !== "director") return;
+    if (!dirState.activeChapterId) return;
+    const st = String((dirState.workspace && dirState.workspace.status) || "").toLowerCase();
+    const jobState = String((dirState.compileJob && dirState.compileJob.state) || "").toLowerCase();
+    const isRunning = (
+      st === "running" || st === "initialized" || st === "coherence_checking" ||
+      jobState === "queued" || jobState === "compiling" || jobState === "repairing"
+    );
+    if (!isRunning) return;
+    dirState.pollTimer = setTimeout(() => {{
+      pollDirectorRoom(false).catch(() => {{}});
+    }}, 800);
+  }}
+
+  function _dirSetBanner(el, kind, text) {{
+    if (!el) return;
+    if (!text) {{
+      el.className = "dir-diag-banner";
+      el.textContent = "";
+      return;
+    }}
+    el.className = `dir-diag-banner show ${{kind || "ok"}}`;
+    el.textContent = text;
+  }}
+
+  function renderDirectorPhaseBar() {{
+    const st = String((dirState.workspace && dirState.workspace.status) || "idle").toLowerCase();
+    const p2 = dirState.phase2Manifest;
+    const s1 = $("dirPhaseStep1");
+    const s2 = $("dirPhaseStep2");
+    const s3 = $("dirPhaseStep3");
+    const pill = $("dirRoomStatusPill");
+    if (pill) {{
+      pill.textContent = dirState.activeChapterId ? `${{dirState.activeChapterId}} · ${{st}}` : "Idle";
+    }}
+    const p1Done = st === "completed" || st === "phase1_complete" || st === "ready_for_phase2" || Boolean(p2);
+    if (s1) s1.className = `dir-phase-step ${{p1Done ? "done" : (dirState.activeChapterId ? "active" : "")}}`;
+    if (s2) s2.className = `dir-phase-step ${{p2 ? "active" : ""}}`;
+    if (s3) s3.className = "dir-phase-step";
+
+    const isActiveRun = st === "running" || st === "coherence_checking" || (dirState.compileJob && ["queued", "compiling", "repairing"].includes(String(dirState.compileJob.state || "")));
+    if ($("dirCancelRoomBtn")) {{
+      $("dirCancelRoomBtn").style.display = isActiveRun ? "inline-flex" : "none";
+    }}
+  }}
+
+  function renderDirectorWorkersAndGate() {{
+    const ws = dirState.workspace || {{}};
+    const activeList = Array.isArray(ws.active_workers) ? ws.active_workers : [];
+    const activeByRole = new Map();
+    activeList.forEach((w) => {{
+      if (w && w.role) activeByRole.set(String(w.role), w);
+    }});
+    const inv = (ws.inventory && typeof ws.inventory === "object") ? ws.inventory : {{}};
+    const hasScenes = Array.isArray(inv.scenes) && inv.scenes.length > 0;
+    const hasEntities = Array.isArray(inv.entities) && inv.entities.length > 0;
+    const hasShots = Array.isArray(inv.shots) && inv.shots.length > 0;
+    const hasBriefs = Array.isArray(inv.visual_briefs) && inv.visual_briefs.length > 0;
+
+    if ($("dirWorkerCapBadge")) {{
+      const act = Number(ws.active_worker_count || activeList.length || 0);
+      const cap = ws.worker_cap !== undefined && ws.worker_cap !== null ? String(ws.worker_cap) : "--";
+      $("dirWorkerCapBadge").textContent = `Active: ${{act}} / ${{cap}}`;
+    }}
+
+    const strip = $("dirWorkersStrip");
+    if (strip) {{
+      strip.textContent = "";
+      DIR_WORKER_ROLES_JS.forEach((role) => {{
+        const pill = document.createElement("span");
+        const activeInfo = activeByRole.get(role);
+        let stateCls = "";
+        let stateTxt = "idle";
+        if (activeInfo) {{
+          stateCls = "running";
+          stateTxt = activeInfo.scene_id ? `running (${{activeInfo.scene_id}})` : "running";
+        }} else if (
+          (role === "00_scene_marker" && hasScenes) ||
+          (role === "01_screenwriter" && hasScenes) ||
+          (role === "02_entity_finder" && hasEntities) ||
+          (role === "04_shot_director" && hasShots) ||
+          (role.startsWith("05") && hasBriefs)
+        ) {{
+          stateCls = "done";
+          stateTxt = "committed";
+        }}
+        pill.className = `dir-worker-pill ${{stateCls}}`;
+        pill.dataset.workerRole = role;
+        pill.textContent = `${{role}}: ${{stateTxt}}`;
+        strip.appendChild(pill);
+      }});
+    }}
+
+    const gateEl = $("dirCoherenceGateBanner");
+    const gate = ws.coherence_gate;
+    if (gateEl) {{
+      if (!gate) {{
+        _dirSetBanner(gateEl, "", "");
+      }} else if (gate.passed) {{
+        _dirSetBanner(gateEl, "ok", `Pre-Image Coherence Gate: PASSED (0 violations${{gate.round !== undefined ? ", round " + gate.round : ""}}).`);
+      }} else {{
+        gateEl.className = "dir-diag-banner show error";
+        gateEl.textContent = "";
+        const head = document.createElement("div");
+        const strong = document.createElement("strong");
+        strong.textContent = `COHERENCE_GATE_FAILED (${{Number(gate.violation_count || (gate.violations || []).length)}} violation(s))`;
+        head.appendChild(strong);
+        gateEl.appendChild(head);
+        (gate.violations || []).forEach((v) => {{
+          const line = document.createElement("div");
+          const code = (v && v.code) || "VIOLATION";
+          const role = (v && v.owner_role) || (v && v.role) || "";
+          const target = (v && (v.scene_id || v.entity_id || v.shot_id)) || "";
+          line.textContent = `• [${{code}}]${{role ? " (" + role + ")" : ""}}${{target ? " " + target : ""}}: ${{(v && v.message) || JSON.stringify(v)}}`;
+          gateEl.appendChild(line);
+        }});
+      }}
+    }}
+  }}
+
+  function renderDirectorMessages() {{
+    const list = $("dirMessagesList");
+    const chip = $("dirMessagesCountChip");
+    const msgs = Array.isArray(dirState.messages) ? dirState.messages : [];
+    if (chip) chip.textContent = `${{msgs.length}} message${{msgs.length === 1 ? "" : "s"}}`;
+    if (!list) return;
+    list.textContent = "";
+    if (!msgs.length) {{
+      const empty = document.createElement("div");
+      empty.style.fontSize = "11px";
+      empty.style.color = "var(--text-muted)";
+      empty.textContent = "No films_message thread activity yet.";
+      list.appendChild(empty);
+      return;
+    }}
+    msgs.forEach((m) => {{
+      const row = document.createElement("div");
+      row.className = "dir-msg-row";
+      const head = document.createElement("div");
+      head.className = "dir-msg-head";
+      const routeSpan = document.createElement("span");
+      routeSpan.textContent = `${{m.from_role || "director"}} -> ${{m.to_role || "broadcast"}}`;
+      const statusPill = document.createElement("span");
+      statusPill.className = "meta-chip";
+      const nrStatus = m.needs_reply ? (String(m.status || "open") === "replied" ? "replied" : "open") : "advisory";
+      statusPill.textContent = nrStatus;
+      head.appendChild(routeSpan);
+      head.appendChild(statusPill);
+      row.appendChild(head);
+      if (Array.isArray(m.artifact_refs) && m.artifact_refs.length) {{
+        const refsDiv = document.createElement("div");
+        refsDiv.style.fontFamily = "var(--mono)";
+        refsDiv.style.fontSize = "10px";
+        refsDiv.style.color = "var(--text-muted)";
+        refsDiv.textContent = `Refs: ${{m.artifact_refs.join(", ")}}`;
+        row.appendChild(refsDiv);
+      }}
+      const bodyDiv = document.createElement("div");
+      bodyDiv.textContent = String(m.body || m.message || "");
+      row.appendChild(bodyDiv);
+      list.appendChild(row);
+    }});
+  }}
+
+  function renderDirectorContinuity() {{
+    const body = $("dirContinuityBody");
+    const chip = $("dirContinuityCountsChip");
+    const cont = dirState.continuity || {{}};
+    const priors = Array.isArray(dirState.priorChapters)
+      ? dirState.priorChapters
+      : (Array.isArray(cont.chapters) ? cont.chapters : []);
+    if (chip) chip.textContent = `${{priors.length}} prior chapter${{priors.length === 1 ? "" : "s"}}`;
+    if (!body) return;
+    body.textContent = "";
+    const entities = cont.canonical_entities || cont.entities || {{}};
+    const voices = cont.locked_voice_profiles || {{}};
+    const v0s = cont.v0_base_refs || {{}};
+    const deltas = cont.surviving_world_deltas || {{}};
+    const entKeys = Object.keys(entities);
+    const voiceKeys = Object.keys(voices);
+    const v0Keys = Object.keys(v0s);
+    const deltaKeys = Object.keys(deltas);
+    if (!entKeys.length && !voiceKeys.length && !v0Keys.length && !deltaKeys.length && !priors.length) {{
+      body.textContent = "No continuity records committed yet for this channel.";
+      return;
+    }}
+    const addLine = (lbl, val) => {{
+      const d = document.createElement("div");
+      const s = document.createElement("strong");
+      s.textContent = `${{lbl}}: `;
+      d.appendChild(s);
+      d.appendChild(document.createTextNode(val));
+      body.appendChild(d);
+    }};
+    if (entKeys.length) addLine("Canonical Entities", entKeys.join(", "));
+    if (voiceKeys.length) {{
+      const vSummary = voiceKeys.map((k) => {{
+        const vp = voices[k] || {{}};
+        return `${{k}} (${{vp.timbre || "locked"}} / ${{vp.cadence || ""}})`;
+      }}).join("; ");
+      addLine("Locked 6-Key Voice Profiles", vSummary);
+    }}
+    if (v0Keys.length) addLine("Promoted v0_base Refs", v0Keys.map((k) => `${{k}}=${{v0s[k]}}`).join(", "));
+    if (deltaKeys.length) addLine("Surviving World Deltas", JSON.stringify(deltas));
+    if (priors.length) {{
+      const pLabels = priors.map((p) => (typeof p === "string" ? p : (p.chapter_id || p.id || JSON.stringify(p))));
+      addLine("Prior Chapters", pLabels.join(", "));
+    }}
+  }}
+
+  function renderDirectorInspectorInventory() {{
+    const inv = (dirState.workspace && dirState.workspace.inventory) || {{}};
+    const kind = dirState.selectedKind || "chapter";
+    const entries = Array.isArray(inv[kind]) ? inv[kind] : [];
+    const sel = $("dirArtifactRecordSelect");
+    if (sel) {{
+      sel.textContent = "";
+      if (DIR_SINGLETON_KINDS_JS.has(kind) || kind === "sequences") {{
+        const o = document.createElement("option");
+        o.value = "";
+        o.textContent = entries.length ? `${{kind}} (v${{entries[0].version ?? 0}})` : `${{kind}} (singleton)`;
+        sel.appendChild(o);
+        dirState.selectedRecordId = "";
+      }} else if (!entries.length) {{
+        const o = document.createElement("option");
+        o.value = "";
+        o.textContent = `(no ${{kind}} committed yet)`;
+        sel.appendChild(o);
+        dirState.selectedRecordId = "";
+      }} else {{
+        entries.forEach((e) => {{
+          const o = document.createElement("option");
+          o.value = String(e.id || "");
+          o.textContent = `${{e.id}} (v${{e.version ?? 0}})`;
+          sel.appendChild(o);
+        }});
+        const hasPrev = entries.some((e) => String(e.id || "") === dirState.selectedRecordId);
+        dirState.selectedRecordId = hasPrev ? dirState.selectedRecordId : String(entries[0].id || "");
+        sel.value = dirState.selectedRecordId;
+      }}
+    }}
+    document.querySelectorAll("#dirInspectorTabs button[data-dirkind]").forEach((b) => {{
+      b.className = b.dataset.dirkind === kind ? "btn-xs btn-blue" : "btn-xs btn-ghost";
+    }});
+  }}
+
+  function renderDirectorEntityHighlights(rec) {{
+    const box = $("dirEntityVoiceHighlights");
+    if (!box) return;
+    if (dirState.selectedKind !== "entities" || !rec || typeof rec !== "object") {{
+      box.style.display = "none";
+      box.textContent = "";
+      return;
+    }}
+    const subjects = (rec.subjects && typeof rec.subjects === "object") ? rec.subjects : {{}};
+    const entries = Object.entries(subjects);
+    if (!entries.length) {{
+      box.style.display = "none";
+      return;
+    }}
+    box.style.display = "block";
+    box.textContent = "";
+    entries.forEach(([eid, ent]) => {{
+      const row = document.createElement("div");
+      const vis = (ent && ent.appears_visually === false) ? "appears_visually=false" : "appears_visually=true";
+      const vp = ent && ent.voice_profile ? JSON.stringify(ent.voice_profile) : "none";
+      row.textContent = `${{eid}} [${{vis}}] voice_profile=${{vp}}`;
+      box.appendChild(row);
+    }});
+  }}
+
+  async function inspectDirectorArtifact(kindOverride = null, recordIdOverride = null) {{
+    if (kindOverride !== null) dirState.selectedKind = kindOverride;
+    if (recordIdOverride !== null) dirState.selectedRecordId = recordIdOverride;
+    renderDirectorInspectorInventory();
+    if (!dirState.activeChapterId) return;
+    const kind = dirState.selectedKind || "chapter";
+    const rid = DIR_SINGLETON_KINDS_JS.has(kind) ? "" : (dirState.selectedRecordId || "");
+    if (!DIR_SINGLETON_KINDS_JS.has(kind) && kind !== "sequences" && !rid) {{
+      if ($("dirArtifactEditorInput")) $("dirArtifactEditorInput").value = "";
+      if ($("dirArtifactVersionChip")) $("dirArtifactVersionChip").textContent = "v0";
+      renderDirectorEntityHighlights(null);
+      return;
+    }}
+    try {{
+      const qs = new URLSearchParams({{ kind }});
+      if (rid) qs.set("record_id", rid);
+      const res = await apiFetch(chApi(`/director/rooms/${{encodeURIComponent(dirState.activeChapterId)}}?${{qs.toString()}}`));
+      const rec = res && res.workspace && res.workspace.record;
+      const ver = Number((rec && rec.version) || 0);
+      dirState.currentRecordVersion = ver;
+      if ($("dirArtifactVersionChip")) $("dirArtifactVersionChip").textContent = `v${{ver}}`;
+      if ($("dirArtifactEditorInput")) {{
+        $("dirArtifactEditorInput").value = rec ? JSON.stringify(rec, null, 2) : "";
+        dirState.editorDirty = false;
+      }}
+      renderDirectorEntityHighlights(rec);
+    }} catch (err) {{
+      if ($("dirArtifactEditorInput")) $("dirArtifactEditorInput").value = "";
+      if ($("dirArtifactVersionChip")) $("dirArtifactVersionChip").textContent = "v0";
+      renderDirectorEntityHighlights(null);
+    }}
+  }}
+
+  function renderDirectorPhase2Panel() {{
+    const p2 = dirState.phase2Manifest;
+    const grid1 = $("dirPhase2Subbatch1Grid");
+    const grid2 = $("dirPhase2Subbatch2Grid");
+    const note = $("dirPhase2StatusNote");
+    if (!grid1 || !grid2) return;
+    grid1.textContent = "";
+    grid2.textContent = "";
+    if (!p2 || typeof p2 !== "object") {{
+      if (note) note.textContent = "No Phase 2 manifest built yet for this chapter.";
+      return;
+    }}
+    const sb1 = Array.isArray(p2.subbatch_1) ? p2.subbatch_1 : [];
+    const sb2 = Array.isArray(p2.subbatch_2) ? p2.subbatch_2 : [];
+    if (note) {{
+      note.textContent = `Phase 2 Manifest: ${{sb1.length}} base ref target(s) in Sub-Batch 1 · ${{sb2.length}} world-delta state variant(s) in Sub-Batch 2.`;
+    }}
+
+    const buildCard = (target, isVariant) => {{
+      const card = document.createElement("div");
+      card.className = "dir-p2-card";
+      const refId = String(target.variant_ref_id || target.ref_id || target.entity_id || "");
+      card.dataset.refId = refId;
+
+      if (target.preview_url && (target.generation || target.status === "promoted" || target.status === "already_promoted")) {{
+        const img = document.createElement("img");
+        img.className = "dir-p2-thumb";
+        img.src = target.preview_url;
+        img.alt = refId;
+        img.loading = "lazy";
+        card.appendChild(img);
+      }} else {{
+        const ph = document.createElement("div");
+        ph.className = "dir-p2-thumb";
+        ph.style.display = "flex";
+        ph.style.alignItems = "center";
+        ph.style.justifyContent = "center";
+        ph.style.fontFamily = "var(--mono)";
+        ph.style.fontSize = "10.5px";
+        ph.style.color = "var(--text-muted)";
+        ph.textContent = "Pending Phase 2 Render";
+        card.appendChild(ph);
+      }}
+      const title = document.createElement("strong");
+      title.style.fontFamily = "var(--mono)";
+      title.style.overflowWrap = "anywhere";
+      title.textContent = refId;
+      card.appendChild(title);
+
+      const meta = document.createElement("div");
+      meta.style.color = "var(--text-dim)";
+      meta.style.fontFamily = "var(--mono)";
+      meta.style.fontSize = "10px";
+      const provStr = target.provenance ? `${{target.provenance}}${{target.style_label ? " (" + target.style_label + ")" : ""}}` : "raw_photo";
+      const genStr = target.generation ? `gen=${{target.generation}}` : "pending";
+      meta.textContent = `${{target.destination_object_path || target.object_path || ""}} · ${{genStr}} · ${{provStr}}`;
+      card.appendChild(meta);
+
+      if (isVariant && target.active_deltas && typeof target.active_deltas === "object") {{
+        const dd = document.createElement("div");
+        dd.style.fontSize = "10px";
+        dd.style.color = "var(--text-muted)";
+        dd.textContent = `Deltas: ${{JSON.stringify(target.active_deltas)}}`;
+        card.appendChild(dd);
+      }}
+
+      const footer = document.createElement("div");
+      footer.style.display = "flex";
+      footer.style.alignItems = "center";
+      footer.style.justifyContent = "space-between";
+      footer.style.gap = "6px";
+      footer.style.marginTop = "auto";
+      const stPill = document.createElement("span");
+      stPill.className = "meta-chip";
+      stPill.textContent = String(target.status || (target.generation ? "promoted" : "pending"));
+      const rrBtn = document.createElement("button");
+      rrBtn.type = "button";
+      rrBtn.className = "btn-xs btn-amber";
+      rrBtn.dataset.action = "dir-reroll-asset";
+      rrBtn.dataset.refId = refId;
+      rrBtn.textContent = "Warm Re-Roll";
+      rrBtn.addEventListener("click", () => rerollDirectorPhase2Asset(refId, rrBtn));
+      footer.appendChild(stPill);
+      footer.appendChild(rrBtn);
+      card.appendChild(footer);
+      return card;
+    }};
+
+    sb1.forEach((t) => grid1.appendChild(buildCard(t, false)));
+    sb2.forEach((t) => grid2.appendChild(buildCard(t, true)));
+  }}
+
+  async function loadDirectorChaptersAndContinuity() {{
+    try {{
+      const [chRes, contRes] = await Promise.all([
+        apiFetch(chApi("/director/chapters")),
+        apiFetch(chApi("/director/continuity")),
+      ]);
+      dirState.chapters = Array.isArray(chRes && chRes.chapters) ? chRes.chapters : [];
+      dirState.continuity = (contRes && contRes.continuity) || null;
+      dirState.priorChapters = Array.isArray(contRes && contRes.prior_chapters) ? contRes.prior_chapters : [];
+      const sel = $("dirChapterSelect");
+      if (sel) {{
+        sel.textContent = "";
+        const defO = document.createElement("option");
+        defO.value = "";
+        defO.textContent = "-- New Chapter --";
+        sel.appendChild(defO);
+        dirState.chapters.forEach((c) => {{
+          const o = document.createElement("option");
+          o.value = String(c.chapter_id || "");
+          o.textContent = `${{c.chapter_id}} (${{c.status || "initialized"}})`;
+          sel.appendChild(o);
+        }});
+        if (!dirState.activeChapterId && dirState.chapters.length > 0) {{
+          dirState.activeChapterId = String(dirState.chapters[0].chapter_id || "");
+        }}
+        if (dirState.activeChapterId && dirState.chapters.some((c) => c.chapter_id === dirState.activeChapterId)) {{
+          sel.value = dirState.activeChapterId;
+        }}
+      }}
+      renderDirectorContinuity();
+      if (dirState.activeChapterId) {{
+        await pollDirectorRoom(true);
+      }} else {{
+        renderDirectorPhaseBar();
+        renderDirectorWorkersAndGate();
+        renderDirectorMessages();
+        renderDirectorPhase2Panel();
+      }}
+    }} catch (err) {{
+      showAlert(err.message || "Failed to load Director Production Room state.", "error");
+    }}
+  }}
+
+  async function pollDirectorRoom(refreshInspector = false) {{
+    if (!dirState.activeChapterId || dirState.pollInFlight) return;
+    dirState.pollInFlight = true;
+    try {{
+      const res = await apiFetch(
+        chApi(`/director/rooms/${{encodeURIComponent(dirState.activeChapterId)}}?since_seq=${{dirState.lastSeq}}`)
+      );
+      dirState.workspace = res.workspace || null;
+      dirState.messages = Array.isArray(res.messages) ? res.messages : [];
+      dirState.compileJob = res.compile_job || null;
+      dirState.activeCompileJobId = res.compile_job_id || null;
+      if (res.compile_job && Number.isFinite(Number(res.compile_job.last_seq))) {{
+        dirState.lastSeq = Number(res.compile_job.last_seq);
+      }}
+      if (res.phase2_manifest) dirState.phase2Manifest = res.phase2_manifest;
+      if (res.continuity) dirState.continuity = res.continuity;
+      renderDirectorPhaseBar();
+      renderDirectorWorkersAndGate();
+      renderDirectorMessages();
+      renderDirectorContinuity();
+      renderDirectorPhase2Panel();
+      renderDirectorInspectorInventory();
+      if (refreshInspector || !dirState.editorDirty) {{
+        await inspectDirectorArtifact();
+      }}
+    }} catch (_err) {{
+      // Keep quiet on transient poll error
+    }} finally {{
+      dirState.pollInFlight = false;
+      scheduleDirectorRoomPoll();
+    }}
+  }}
+
+  async function startDirectorRoom() {{
+    const srcText = ($("dirSourceTextInput") && $("dirSourceTextInput").value.trim()) || "";
+    if (!srcText) {{
+      showAlert("Enter chapter source_text before launching the Director Production Room.", "warn");
+      return;
+    }}
+    const chapSlug = ($("dirChapterIdInput") && $("dirChapterIdInput").value.trim()) || undefined;
+    const directCtx = Boolean($("dirDirectContextCheck") && $("dirDirectContextCheck").checked);
+    const llmOpts = typeof getSurfaceLlmCompileOptionsJS === "function" ? getSurfaceLlmCompileOptionsJS("dir") : {{}};
+    const btn = $("dirStartRoomBtn");
+    if (btn) {{ btn.disabled = true; btn.textContent = "Launching..."; }}
+    try {{
+      const res = await apiFetch(chApi("/director/rooms"), {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify(Object.assign({{
+          source_text: srcText,
+          chapter_id: chapSlug,
+          direct_context_mode: directCtx,
+          aspect_ratio: kcState.aspectRatio || "9:16",
+          visual_style: getEpisodeVisualStyleInputJS(),
+          render_profile: kcState.profileId || "realism_30step",
+          backend: dirState.backend || "auto",
+        }}, llmOpts)),
+      }});
+      dirState.activeChapterId = String(res.chapter_id || "");
+      dirState.activeCompileJobId = res.compile_job_id || null;
+      dirState.lastSeq = 0;
+      dirState.phase2Manifest = null;
+      showAlert(`Director Production Room launched for chapter "${{dirState.activeChapterId}}" (job ${{dirState.activeCompileJobId}}).`, "success", {{ autoHideMs: 4500 }});
+      await loadDirectorChaptersAndContinuity();
+    }} catch (err) {{
+      formatStructuredErrorBannerJS(err, "Director Production Room launch failed.");
+    }} finally {{
+      if (btn) {{ btn.disabled = false; btn.textContent = "Start Production Room"; }}
+    }}
+  }}
+
+  async function saveDirectorArtifactEdit() {{
+    if (!dirState.activeChapterId) {{
+      showAlert("Select or launch a chapter before editing workspace artifacts.", "warn");
+      return;
+    }}
+    const rawJson = ($("dirArtifactEditorInput") && $("dirArtifactEditorInput").value) || "";
+    let parsed;
+    try {{
+      parsed = JSON.parse(rawJson);
+    }} catch (err) {{
+      _dirSetBanner($("dirInvalidatedBanner"), "error", `Invalid JSON: ${{err.message}}`);
+      return;
+    }}
+    const kind = dirState.selectedKind || "chapter";
+    const record_id = DIR_SINGLETON_KINDS_JS.has(kind) ? null : (dirState.selectedRecordId || null);
+    const btn = $("dirSaveArtifactEditBtn");
+    if (btn) btn.disabled = true;
+    try {{
+      const res = await apiFetch(chApi(`/director/rooms/${{encodeURIComponent(dirState.activeChapterId)}}/edit`), {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{
+          kind,
+          record_id,
+          payload: parsed,
+          expected_version: dirState.currentRecordVersion,
+        }}),
+      }});
+      dirState.currentRecordVersion = Number(res.version || (dirState.currentRecordVersion + 1));
+      dirState.editorDirty = false;
+      if ($("dirArtifactVersionChip")) $("dirArtifactVersionChip").textContent = `v${{dirState.currentRecordVersion}}`;
+      if ($("dirArtifactEditorInput") && res.record) {{
+        $("dirArtifactEditorInput").value = JSON.stringify(res.record, null, 2);
+      }}
+      const invKeys = Array.isArray(res.invalidated) ? res.invalidated : [];
+      _dirSetBanner(
+        $("dirInvalidatedBanner"),
+        "ok",
+        `Committed v${{dirState.currentRecordVersion}} (OCC). Invalidated downstream: ${{invKeys.length ? invKeys.join(", ") : "none (0 downstream deletions)"}}.`,
+      );
+      await pollDirectorRoom(false);
+    }} catch (err) {{
+      if (err && (err.status === 409 || err.code === "WORKSPACE_VERSION_CONFLICT")) {{
+        _dirSetBanner($("dirInvalidatedBanner"), "error", `409 WORKSPACE_VERSION_CONFLICT: ${{err.message}} Click Refresh to load the latest version.`);
+      }} else {{
+        _dirSetBanner($("dirInvalidatedBanner"), "error", `${{err.code || "EDIT_ERROR"}}: ${{err.message}}`);
+      }}
+    }} finally {{
+      if (btn) btn.disabled = false;
+    }}
+  }}
+
+  async function cancelDirectorRoom() {{
+    if (!dirState.activeChapterId) return;
+    const btn = $("dirCancelRoomBtn");
+    if (btn) {{ btn.disabled = true; btn.textContent = "Cancelling..."; }}
+    try {{
+      await apiFetch(chApi(`/director/rooms/${{encodeURIComponent(dirState.activeChapterId)}}/cancel`), {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ reason: "operator_cancelled" }}),
+      }});
+      pauseDirectorRoomPolling();
+      showAlert(`Director Production Room "${{dirState.activeChapterId}}" cancelled cleanly (committed checkpoints preserved).`, "info");
+      await pollDirectorRoom(true);
+    }} catch (err) {{
+      showAlert(err.message || "Failed to cancel Director run.", "error");
+    }} finally {{
+      if (btn) {{ btn.disabled = false; btn.textContent = "Cancel Run"; }}
+    }}
+  }}
+
+  async function buildDirectorPhase2Manifest() {{
+    if (!dirState.activeChapterId) return;
+    const btn = $("dirBuildPhase2Btn");
+    if (btn) btn.disabled = true;
+    try {{
+      const res = await apiFetch(chApi(`/director/rooms/${{encodeURIComponent(dirState.activeChapterId)}}/phase2/manifest`), {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{
+          aspect_ratio: kcState.aspectRatio || "9:16",
+          visual_style: getEpisodeVisualStyleInputJS(),
+        }}),
+      }});
+      dirState.phase2Manifest = res.phase2_manifest || null;
+      renderDirectorPhaseBar();
+      renderDirectorPhase2Panel();
+      showAlert("Built Phase 2 Base & World-Delta Manifest.", "success", {{ autoHideMs: 3500 }});
+    }} catch (err) {{
+      formatStructuredErrorBannerJS(err, "Failed to build Phase 2 manifest.");
+    }} finally {{
+      if (btn) btn.disabled = false;
+    }}
+  }}
+
+  async function reconcileDirectorPhase2Gcs() {{
+    if (!dirState.activeChapterId) return;
+    const btn = $("dirReconcilePhase2Btn");
+    if (btn) btn.disabled = true;
+    try {{
+      const res = await apiFetch(chApi(`/director/rooms/${{encodeURIComponent(dirState.activeChapterId)}}/phase2/reconcile`), {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ reconcile_subbatch_2: true }}),
+      }});
+      if (res.phase2_manifest) dirState.phase2Manifest = res.phase2_manifest;
+      renderDirectorPhase2Panel();
+      const alreadyCnt = (res.already_promoted || []).length;
+      const orphanCnt = (res.promoted_from_orphaned_output || []).length;
+      const pend1 = (res.pending_subbatch_1 || []).length;
+      const pend2 = (res.pending_subbatch_2 || []).length;
+      _dirSetBanner(
+        $("dirRerollCascadeSummary"),
+        "ok",
+        `GCS Reconcile complete: already_promoted=${{alreadyCnt}}, recovered_orphans=${{orphanCnt}}, pending_subbatch_1=${{pend1}}, pending_subbatch_2=${{pend2}}.`,
+      );
+    }} catch (err) {{
+      formatStructuredErrorBannerJS(err, "GCS Phase 2 reconciliation failed.");
+    }} finally {{
+      if (btn) btn.disabled = false;
+    }}
+  }}
+
+  async function rerollDirectorPhase2Asset(targetRefId, btnEl) {{
+    if (!dirState.activeChapterId || !targetRefId) return;
+    if (btnEl) {{ btnEl.disabled = true; btnEl.textContent = "Re-Rolling..."; }}
+    try {{
+      const llmOpts = typeof getSurfaceLlmCompileOptionsJS === "function" ? getSurfaceLlmCompileOptionsJS("dir") : {{}};
+      const res = await apiFetch(chApi(`/director/rooms/${{encodeURIComponent(dirState.activeChapterId)}}/phase2/reroll`), {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify(Object.assign({{
+          target_ref_id: targetRefId,
+          backend: dirState.backend || "auto",
+        }}, llmOpts)),
+      }});
+      if (res.phase2_manifest) dirState.phase2Manifest = res.phase2_manifest;
+      renderDirectorPhase2Panel();
+      const invIds = Array.isArray(res.invalidated_variant_ids) ? res.invalidated_variant_ids : [];
+      const rerIds = Array.isArray(res.rerendered_variants)
+        ? res.rerendered_variants.map((x) => (typeof x === "string" ? x : (x.variant_ref_id || x.ref_id || JSON.stringify(x))))
+        : [];
+      const unIds = Array.isArray(res.unaffected_variant_ids) ? res.unaffected_variant_ids : [];
+      const rrTargetLabel = (res.rerolled_target && typeof res.rerolled_target === "object")
+        ? String(res.rerolled_target.ref_id || res.rerolled_target.variant_ref_id || targetRefId)
+        : String(res.rerolled_target || targetRefId);
+      _dirSetBanner(
+        $("dirRerollCascadeSummary"),
+        "ok",
+        `Warm Re-Roll [${{rrTargetLabel}}] -> invalidated_variant_ids=[${{invIds.join(", ")}}], rerendered_variants=[${{rerIds.join(", ")}}], unaffected_variant_ids=[${{unIds.join(", ")}}].`,
+      );
+    }} catch (err) {{
+      formatStructuredErrorBannerJS(err, "Phase 2 Warm Re-Roll failed.");
+    }} finally {{
+      if (btnEl) {{ btnEl.disabled = false; btnEl.textContent = "Warm Re-Roll"; }}
+    }}
+  }}
+
+  async function runDirectorPhase3Compile() {{
+    if (!dirState.activeChapterId) return;
+    const btn = $("dirPhase3CompileBtn");
+    const diagEl = $("dirPhase3DiagnosticBanner");
+    if (btn) {{ btn.disabled = true; btn.textContent = "Verifying & Compiling..."; }}
+    _dirSetBanner(diagEl, "", "");
+    try {{
+      const llmOpts = typeof getSurfaceLlmCompileOptionsJS === "function" ? getSurfaceLlmCompileOptionsJS("dir") : {{}};
+      const res = await apiFetch(chApi(`/director/rooms/${{encodeURIComponent(dirState.activeChapterId)}}/phase3/compile`), {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify(Object.assign({{
+          commit_continuity: true,
+          backend: dirState.backend || "auto",
+        }}, llmOpts)),
+      }});
+      if (res.episode_manifest) {{
+        kcState.draft = res.episode_manifest;
+        renderKcDraft();
+      }}
+      if (res.continuity) {{
+        dirState.continuity = res.continuity;
+        renderDirectorContinuity();
+      }}
+      if ($("dirPhaseStep3")) $("dirPhaseStep3").className = "dir-phase-step done";
+      _dirSetBanner(diagEl, "ok", `Phase 3 Complete: Episode "${{res.episode_id || "compiled"}}" verified with 100% locked GCS assets.`);
+    }} catch (err) {{
+      const payload = (err && err.payload && typeof err.payload === "object") ? err.payload : {{}};
+      const det = (payload.details && typeof payload.details === "object") ? payload.details : {{}};
+      const code = String((err && err.code) || payload.code || "").toUpperCase();
+      if (code === "MISSING_PREREQUISITE_IMAGES") {{
+        const missing = Array.isArray(det.missing) ? det.missing : (Array.isArray(payload.missing) ? payload.missing : []);
+        const summary = missing.map((m) => `clip ${{m.clip_index ?? "?"}} slot ${{m.slot ?? "?"}}: ${{m.gcs_uri || m.object_path || "?"}}`).join(" | ");
+        _dirSetBanner(diagEl, "error", `MISSING_PREREQUISITE_IMAGES: ${{err.message}}${{summary ? " — " + summary : ""}}`);
+      }} else if (err.status === 409 || code === "COLAB_GPU_BUSY") {{
+        const plane = payload.blocking_plane || det.blocking_plane || "unknown";
+        const rem = payload.remediation || det.remediation || "";
+        _dirSetBanner(diagEl, "error", `COLAB_GPU_BUSY (plane=${{plane}}): ${{err.message}}${{rem ? " — " + rem : ""}}`);
+      }} else {{
+        _dirSetBanner(diagEl, "error", `${{code || "PHASE3_ERROR"}}: ${{err.message}}`);
+      }}
+      formatStructuredErrorBannerJS(err, "Phase 3 pre-flight compile failed.");
+    }} finally {{
+      if (btn) {{ btn.disabled = false; btn.textContent = "Phase 3: Verify Assets & Compile Episode"; }}
+    }}
+  }}
+
+  function enterDirectorRoomMode() {{
+    if (typeof hydrateCompilerSelectOptionsJS === "function") {{
+      hydrateCompilerSelectOptionsJS("dir", null);
+    }}
+    loadDirectorChaptersAndContinuity().catch(() => {{}});
+  }}
+
+  if ($("dirBackendSelect")) {{
+    $("dirBackendSelect").addEventListener("change", () => {{
+      dirState.backend = $("dirBackendSelect").value || "auto";
+      if (typeof probeAndHydrateThinkingJS === "function") {{
+        probeAndHydrateThinkingJS("dir").catch(() => {{}});
+      }}
+    }});
+  }}
+  if ($("dirChapterSelect")) {{
+    $("dirChapterSelect").addEventListener("change", () => {{
+      dirState.activeChapterId = $("dirChapterSelect").value || "";
+      dirState.lastSeq = 0;
+      dirState.phase2Manifest = null;
+      dirState.editorDirty = false;
+      if (dirState.activeChapterId) {{
+        pollDirectorRoom(true).catch(() => {{}});
+      }} else {{
+        dirState.workspace = null;
+        dirState.messages = [];
+        renderDirectorPhaseBar();
+        renderDirectorWorkersAndGate();
+        renderDirectorMessages();
+        renderDirectorPhase2Panel();
+      }}
+    }});
+  }}
+  if ($("dirStartRoomBtn")) $("dirStartRoomBtn").addEventListener("click", startDirectorRoom);
+  if ($("dirCancelRoomBtn")) $("dirCancelRoomBtn").addEventListener("click", cancelDirectorRoom);
+  if ($("dirRefreshRoomBtn")) $("dirRefreshRoomBtn").addEventListener("click", () => loadDirectorChaptersAndContinuity());
+  document.querySelectorAll("#dirInspectorTabs button[data-dirkind]").forEach((btn) => {{
+    btn.addEventListener("click", () => {{
+      inspectDirectorArtifact(btn.dataset.dirkind || "chapter", "");
+    }});
+  }});
+  if ($("dirArtifactRecordSelect")) {{
+    $("dirArtifactRecordSelect").addEventListener("change", () => {{
+      inspectDirectorArtifact(dirState.selectedKind, $("dirArtifactRecordSelect").value || "");
+    }});
+  }}
+  if ($("dirArtifactEditorInput")) {{
+    $("dirArtifactEditorInput").addEventListener("input", () => {{
+      dirState.editorDirty = true;
+    }});
+  }}
+  if ($("dirSaveArtifactEditBtn")) $("dirSaveArtifactEditBtn").addEventListener("click", saveDirectorArtifactEdit);
+  if ($("dirBuildPhase2Btn")) $("dirBuildPhase2Btn").addEventListener("click", buildDirectorPhase2Manifest);
+  if ($("dirReconcilePhase2Btn")) $("dirReconcilePhase2Btn").addEventListener("click", reconcileDirectorPhase2Gcs);
+  if ($("dirPhase3CompileBtn")) $("dirPhase3CompileBtn").addEventListener("click", runDirectorPhase3Compile);
 
   // Inspect post-OAuth query notices & optional workspace/channel deep link
   const qs = new URLSearchParams(window.location.search);
@@ -29328,60 +27641,37 @@ def _parse_strict_clip_index(raw_val: Any) -> int:
     return n
 
 
-def _build_room_acoustics_ui_metadata() -> List[Dict[str, Any]]:
-    """
-    Canonical UI metadata for FS-046 Room Acoustics presets derived directly from
-    Part 1 SSOT `ROOM_ACOUSTICS_PRESET_SPECS` (zero duplicated DSP constants).
-    """
-    from platodoom.channels import ROOM_ACOUSTICS_PRESET_SPECS
-
-    return [
-        {"id": "auto", "display_label": "Auto / Subtle Room", "is_default": True},
-        {
-            "id": "subtle_room",
-            "display_label": str(ROOM_ACOUSTICS_PRESET_SPECS["subtle_room"]["display_label"]),
-            "is_default": False,
-        },
-        {
-            "id": "hallway",
-            "display_label": str(ROOM_ACOUSTICS_PRESET_SPECS["hallway"]["display_label"]),
-            "is_default": False,
-        },
-        {
-            "id": "outdoor",
-            "display_label": str(ROOM_ACOUSTICS_PRESET_SPECS["outdoor"]["display_label"]),
-            "is_default": False,
-        },
-        {
-            "id": "dry",
-            "display_label": str(ROOM_ACOUSTICS_PRESET_SPECS["dry"]["display_label"]),
-            "is_default": False,
-        },
-    ]
-
-
 def _inspect_episode_voice_and_staleness(
     manifest: Mapping[str, Any],
     *,
     reject_stale: bool = True,
 ) -> Dict[str, Any]:
     """
-    Single-source-of-truth route pre-flight inspector enforcing FS-046 EC-11 stale-clip
-    blocking (`CLIP_NEEDS_RECOMPILE`) and computing `has_precision_override` /
-    `has_talking_clips` flags for Part 1 profile routing.
+    Single-source-of-truth route pre-flight inspector enforcing FS-050 pure native
+    MiniMax-H3 audio (`RETIRED_VOICE_MODE`), stale-clip blocking (`CLIP_NEEDS_RECOMPILE`),
+    and per-clip talking visibility without episode-wide Realism LoRA downgrade.
     """
     from platodoom.channels import (
+        assert_pure_native_video_audio,
         evaluate_clip_recompile_status,
-        is_dialogue_track_locked,
-        resolve_clip_voice_mode,
         resolve_effective_clip_dialogue_mode,
     )
+
+    if isinstance(manifest, Mapping):
+        raw_assets = manifest.get("assets") if isinstance(manifest.get("assets"), Mapping) else {}
+        assert_pure_native_video_audio(
+            voice_mode=manifest.get("voice_mode"),
+            voice_swap=manifest.get("voice_swap"),
+            voice_references=manifest.get("voice_references"),
+            voice_refs=manifest.get("voice_refs"),
+            voices=manifest.get("voices") or raw_assets.get("voices"),
+            dialogue_track=manifest.get("dialogue_track"),
+        )
 
     clips = manifest.get("clips") if isinstance(manifest, Mapping) and isinstance(manifest.get("clips"), list) else []
     stale_indices: List[int] = []
     stale_reasons: Dict[str, str] = {}
-    has_precision_override = False
-    has_talking_clips = False
+    talking_clip_indices: List[int] = []
 
     for idx, c in enumerate(clips, start=1):
         if not isinstance(c, Mapping):
@@ -29390,18 +27680,28 @@ def _inspect_episode_voice_and_staleness(
             ci = int(c.get("clip_index") or idx)
         except (TypeError, ValueError):
             ci = idx
+        assert_pure_native_video_audio(
+            voice_mode=c.get("voice_mode"),
+            voice_swap=c.get("voice_swap"),
+            voice_references=c.get("voice_references"),
+            voice_refs=c.get("voice_refs"),
+            voices=c.get("voices"),
+            dialogue_track=c.get("dialogue_track"),
+            prompt_texts=(
+                c.get("prompt") or "",
+                c.get("detailed_description") or "",
+                c.get("situation") or "",
+            ),
+            clip_index=ci,
+        )
         if reject_stale:
             st = evaluate_clip_recompile_status(c)
             if st.get("needs_recompile"):
                 stale_indices.append(ci)
                 stale_reasons[str(ci)] = str(st.get("reason") or "clip_inputs_modified")
-        vmode = resolve_clip_voice_mode(c)
-        dt_locked = is_dialogue_track_locked(c.get("dialogue_track"))
         dmode = resolve_effective_clip_dialogue_mode(c)
-        if vmode == "precision_override" or dt_locked:
-            has_precision_override = True
-        if vmode in ("voice_swap", "precision_override") or dt_locked or dmode == "dialogue_allowed":
-            has_talking_clips = True
+        if dmode == "dialogue_allowed" or bool(c.get("has_spoken_dialogue")):
+            talking_clip_indices.append(ci)
 
     if reject_stale and stale_indices:
         clip_list_str = ", ".join(f"Clip {i}" for i in stale_indices)
@@ -29413,9 +27713,50 @@ def _inspect_episode_voice_and_staleness(
         )
 
     return {
-        "has_precision_override": has_precision_override,
-        "has_talking_clips": has_talking_clips,
+        "has_precision_override": False,
+        "has_talking_clips": bool(talking_clip_indices),
+        "talking_clip_indices": talking_clip_indices,
     }
+
+
+def _stamp_manifest_per_clip_realism_lora(
+    manifest: Mapping[str, Any],
+    *,
+    render_profile: Optional[Mapping[str, Any]],
+) -> Dict[str, Any]:
+    """
+    Non-mutating manifest clone that stamps explicit per-clip `realism_lora_active`
+    computed strictly via `platodoom.channels.resolve_clip_realism_lora_active()` so
+    mixed silent + talking photorealistic chapters preserve `realism_30step` at the
+    episode level while disabling `r34l1sm` strictly on talking clips.
+    """
+    from platodoom.channels import (
+        resolve_clip_realism_lora_active,
+        resolve_effective_clip_dialogue_mode,
+    )
+
+    out = copy.deepcopy(dict(manifest))
+    vs = out.get("visual_style") if isinstance(out.get("visual_style"), Mapping) else None
+    eff_rp = render_profile if isinstance(render_profile, Mapping) else (
+        out.get("render_profile") if isinstance(out.get("render_profile"), Mapping) else None
+    )
+    clips = out.get("clips")
+    if isinstance(clips, list):
+        for c in clips:
+            if not isinstance(c, dict):
+                continue
+            dmode = resolve_effective_clip_dialogue_mode(c)
+            c["realism_lora_active"] = bool(
+                resolve_clip_realism_lora_active(
+                    eff_rp,
+                    visual_style=vs,
+                    dialogue_mode=dmode,
+                    has_spoken_dialogue=bool(c.get("has_spoken_dialogue")),
+                    prompt_text=str(c.get("prompt") or ""),
+                    detailed_description=str(c.get("detailed_description") or ""),
+                )
+            )
+    return out
 
 
 def _resolve_episode_route_render_profile(
@@ -29429,13 +27770,13 @@ def _resolve_episode_route_render_profile(
 ) -> Dict[str, Any]:
     """
     Resolves an episode's effective render profile via Part 1 SSOT
-    `resolve_effective_render_profile_for_style(...)` with `has_precision_override`
-    and `has_talking_clips` flags BEFORE delegating to `films_colab.py` or batch enqueue,
-    ensuring zero `r34l1sm` injection on talking clips and zero stale-clip launch bypasses.
+    `resolve_effective_render_profile_for_style(...)` after enforcing pure native audio
+    and stale-clip blocking. Preserves `realism_30step` at the episode level on mixed
+    photorealistic chapters (per-clip `realism_lora_active` disables LoRA on talking clips).
     """
     from platodoom.channels import resolve_effective_render_profile_for_style
 
-    flags = _inspect_episode_voice_and_staleness(manifest, reject_stale=reject_stale)
+    _inspect_episode_voice_and_staleness(manifest, reject_stale=reject_stale)
     eff_steps = steps
     if eff_steps is None and isinstance(requested_profile, Mapping):
         eff_steps = requested_profile.get("steps")
@@ -29446,8 +27787,8 @@ def _resolve_episode_route_render_profile(
         channel_id=channel_id,
         env=env,
         strict=True,
-        has_precision_override=flags["has_precision_override"],
-        has_talking_clips=flags["has_talking_clips"],
+        has_precision_override=False,
+        has_talking_clips=False,
     )
 
 
@@ -29568,6 +27909,237 @@ def _enrich_batch_job_outputs_for_ui(
     return out_job
 
 
+def _serialize_api_exception(
+    exc: Exception,
+    *,
+    config: Optional[Mapping[str, Any]] = None,
+    env: Optional[Mapping[str, str]] = None,
+    fallback_route: str = "",
+) -> Tuple[int, Dict[str, Any]]:
+    """
+    Unified, fail-fast, secret-scrubbing exception serializer for all FilmsLocalServer
+    HTTP routes and async compile workers:
+      - Handles `FilmsError` (`.to_payload()`), Part 1–4 domain exceptions (`.to_dict()` +
+        `.status_code`: `ColabGPUBusyError`, `LLMProviderError`, `DirectorRoomError`,
+        `DirectorToolError`, `WorldDeltaError`), and unexpected exceptions (`500 INTERNAL_ERROR`).
+      - Aligns `code`, `error_code`, and `error` fields.
+      - Hoists `blocking_plane`, `holder`, and `remediation` onto top-level JSON whenever
+        `COLAB_GPU_BUSY` or present on `exc`, `exc.__cause__`, or `details`.
+      - Scrubs ALL string values via `llm_providers.redact_llm_payload(...)` so configured
+        credentials and token patterns never leak across HTTP boundaries.
+    """
+    from platodoom.llm_providers import collect_configured_secrets, redact_llm_payload
+
+    extra_secrets = collect_configured_secrets(config=config, env=env)
+    status = 500
+    raw_body: Dict[str, Any]
+
+    if isinstance(exc, FilmsError):
+        status = int(exc.status_code)
+        raw_body = dict(exc.to_payload())
+    elif hasattr(exc, "to_payload") and callable(getattr(exc, "to_payload")):
+        status = int(getattr(exc, "status_code", 500))
+        try:
+            raw_body = dict(exc.to_payload())
+        except Exception:
+            raw_body = {"ok": False, "code": str(getattr(exc, "code", "ERROR")), "message": str(exc)}
+    elif hasattr(exc, "to_dict") and callable(getattr(exc, "to_dict")):
+        status = int(getattr(exc, "status_code", 500))
+        try:
+            raw_body = dict(exc.to_dict())
+        except Exception:
+            raw_body = {"ok": False, "code": str(getattr(exc, "code", "ERROR")), "message": str(exc)}
+    else:
+        status = 500
+        raw_body = {
+            "ok": False,
+            "code": "INTERNAL_ERROR",
+            "error_code": "INTERNAL_ERROR",
+            "message": f"Unexpected server error: {exc}",
+        }
+
+    code = str(
+        raw_body.get("code")
+        or raw_body.get("error_code")
+        or raw_body.get("error")
+        or getattr(exc, "code", None)
+        or "INTERNAL_ERROR"
+    ).strip() or "INTERNAL_ERROR"
+
+    raw_body["ok"] = False
+    raw_body["code"] = code
+    raw_body["error_code"] = code
+    raw_body.setdefault("error", code)
+    raw_body["status_code"] = status
+    if not raw_body.get("message"):
+        raw_body["message"] = str(getattr(exc, "message", None) or exc)
+
+    details = raw_body.get("details") if isinstance(raw_body.get("details"), Mapping) else {}
+    cause = getattr(exc, "__cause__", None)
+    for hoist_key in ("blocking_plane", "holder", "remediation"):
+        cur_val = raw_body.get(hoist_key)
+        if cur_val is None:
+            cand = details.get(hoist_key)
+            if cand is None:
+                cand = getattr(exc, hoist_key, None)
+            if cand is None and cause is not None:
+                cand = getattr(cause, hoist_key, None)
+            if cand is not None or code == "COLAB_GPU_BUSY":
+                raw_body[hoist_key] = cand
+
+    scrubbed = redact_llm_payload(raw_body, extra_secrets=extra_secrets)
+    if not isinstance(scrubbed, dict):
+        scrubbed = {"ok": False, "code": code, "error_code": code, "message": str(scrubbed)}
+    return status, scrubbed
+
+
+def _wrap_compile_worker(
+    worker_fn: Callable[[Any], Any],
+    *,
+    config: Optional[Mapping[str, Any]] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Callable[[Any], Any]:
+    """
+    Wraps a `CompileJobManager.submit` worker callable so non-`LLMProviderError` structured
+    exceptions (`FilmsError`, `DirectorRoomError`, `DirectorToolError`, `WorldDeltaError`,
+    `ColabGPUBusyError`) preserve their exact HTTP status, code, and structured details
+    inside `CompileJobManager` instead of collapsing into `COMPILE_WORKER_ERROR` (500).
+    """
+
+    def _wrapped(ctx: Any) -> Any:
+        from platodoom.llm_providers import LLMProviderError, collect_configured_secrets, redact_llm_payload
+
+        extra_secrets = collect_configured_secrets(config=config, env=env)
+        try:
+            res = worker_fn(ctx)
+            return redact_llm_payload(res, extra_secrets=extra_secrets)
+        except LLMProviderError:
+            raise
+        except Exception as exc:
+            is_structured = (
+                isinstance(exc, FilmsError)
+                or callable(getattr(exc, "to_payload", None))
+                or callable(getattr(exc, "to_dict", None))
+            )
+            if is_structured:
+                status, err_body = _serialize_api_exception(exc, config=config, env=env)
+                details: Dict[str, Any] = {}
+                if isinstance(err_body.get("details"), Mapping):
+                    details.update(dict(err_body["details"]))
+                for k in (
+                    "blocking_plane",
+                    "holder",
+                    "remediation",
+                    "missing_images",
+                    "gate_report",
+                    "invalidated",
+                    "stale_clip_indices",
+                    "reasons",
+                    "retired_route",
+                ):
+                    if k in err_body and err_body[k] is not None:
+                        details.setdefault(k, err_body[k])
+                raise LLMProviderError(
+                    str(err_body.get("code") or "COMPILE_WORKER_ERROR"),
+                    str(err_body.get("message") or exc),
+                    status_code=int(status),
+                    details=details or None,
+                    extra_secrets=extra_secrets,
+                ) from exc
+            raise
+
+    return _wrapped
+
+
+def _extract_universal_llm_kwargs(
+    body: Mapping[str, Any],
+    *,
+    prefs: Optional[Mapping[str, Any]] = None,
+    owner: Any = None,
+    default_backend: str = "auto",
+) -> Dict[str, Any]:
+    """
+    Extracts universal provider-agnostic LLM kwargs (FS-050 §3.6.1–§3.6.3) from any Studio
+    compile or Director Room request payload. Strictly NEVER extracts or forwards `timeout_sec`.
+    """
+    raw_backend = body.get("compiler_backend")
+    if raw_backend is None or (isinstance(raw_backend, str) and not raw_backend.strip()):
+        raw_backend = body.get("backend")
+    if raw_backend is None or (isinstance(raw_backend, str) and not raw_backend.strip()):
+        raw_backend = prefs.get("compiler_backend") if isinstance(prefs, Mapping) else None
+    backend = str(raw_backend or default_backend).strip() or default_backend
+
+    raw_preset = body.get("preset") if "preset" in body else body.get("preset_id")
+    if (raw_preset is None or (isinstance(raw_preset, str) and not raw_preset.strip())) and isinstance(prefs, Mapping):
+        raw_preset = prefs.get("compiler_preset")
+    preset = str(raw_preset).strip() if isinstance(raw_preset, str) and raw_preset.strip() else None
+
+    raw_base_url = body.get("base_url")
+    base_url = str(raw_base_url).strip() if isinstance(raw_base_url, str) and raw_base_url.strip() else None
+
+    raw_model_id = body.get("model_id")
+    if (raw_model_id is None or (isinstance(raw_model_id, str) and not raw_model_id.strip())) and isinstance(prefs, Mapping):
+        raw_model_id = prefs.get("compiler_model_id")
+    model_id = str(raw_model_id).strip() if isinstance(raw_model_id, str) and raw_model_id.strip() else None
+
+    raw_api_key = body.get("api_key")
+    api_key = str(raw_api_key).strip() if isinstance(raw_api_key, str) and raw_api_key.strip() else None
+
+    thinking = body.get("thinking")
+    if thinking is None and isinstance(prefs, Mapping):
+        thinking = prefs.get("compiler_thinking")
+
+    raw_mwp = body.get("manual_wire_protocol")
+    manual_wire_protocol = str(raw_mwp).strip() if isinstance(raw_mwp, str) and raw_mwp.strip() else None
+
+    out: Dict[str, Any] = {
+        "backend": backend,
+        "preset": preset,
+        "base_url": base_url,
+        "model_id": model_id,
+        "api_key": api_key,
+        "thinking": thinking,
+        "manual_wire_protocol": manual_wire_protocol,
+    }
+    if owner is not None:
+        out["config"] = owner._config_override
+        out["env"] = owner.env
+        out["transport_fn"] = owner._transport_fn
+        out["subprocess_fn"] = owner._subprocess_fn
+    return out
+
+
+def _enrich_phase2_manifest_for_ui(manifest: Optional[Mapping[str, Any]]) -> Optional[Dict[str, Any]]:
+    """
+    Pure zero-network enricher attaching `/api/image-studio/media?path=...` preview URLs
+    (with `?v=<generation>` cache-buster when present) to every Phase 2 Sub-Batch 1 & 2 target.
+    """
+    if not isinstance(manifest, Mapping) or not manifest:
+        return None
+    out = copy.deepcopy(dict(manifest))
+    for bucket in ("subbatch_1", "subbatch_2"):
+        items = out.get(bucket)
+        if not isinstance(items, list):
+            continue
+        for t in items:
+            if not isinstance(t, dict):
+                continue
+            obj_p = str(t.get("destination_object_path") or t.get("object_path") or "").strip().lstrip("/")
+            gen = str(t.get("generation") or "").strip()
+            status_val = str(t.get("status") or "").strip().lower()
+            if obj_p:
+                t.setdefault("object_path", obj_p)
+            if obj_p and (gen or status_val in ("promoted", "already_promoted")):
+                url = _build_image_studio_media_url(obj_p)
+                if gen:
+                    sep = "&" if "?" in url else "?"
+                    url = f"{url}{sep}v={urllib.parse.quote(gen, safe='')}"
+                t["preview_url"] = url
+            else:
+                t["preview_url"] = None
+    return out
+
+
 class FilmsLocalServer:
     """
     Loopback-only (`127.0.0.1`) multi-threaded HTTP server backed by GCS Single Source of Truth:
@@ -29599,6 +28171,11 @@ class FilmsLocalServer:
         image_studio_now_fn: Optional[Callable[[], float]] = None,
         voice_studio_worker_fn: Optional[Callable[..., Any]] = None,
         voice_studio_now_fn: Optional[Callable[[], float]] = None,
+        transport_fn: Optional[Callable[..., Any]] = None,
+        subprocess_fn: Optional[Callable[..., Any]] = None,
+        director_wait_for_job_fn: Optional[Callable[..., Any]] = None,
+        director_shutdown_receipt_fn: Optional[Callable[..., Any]] = None,
+        colab_health_probe_fn: Optional[Callable[..., Any]] = None,
     ) -> None:
         self.env: Optional[Dict[str, str]] = dict(env) if env is not None else None
         self._config_override: Optional[Dict[str, Any]] = dict(config) if isinstance(config, Mapping) else None
@@ -29619,6 +28196,15 @@ class FilmsLocalServer:
         self._image_studio_now_fn = image_studio_now_fn
         self._voice_studio_worker_fn = voice_studio_worker_fn
         self._voice_studio_now_fn = voice_studio_now_fn
+        self._transport_fn = transport_fn
+        self._subprocess_fn = subprocess_fn
+        self._director_wait_for_job_fn = director_wait_for_job_fn
+        self._director_shutdown_receipt_fn = director_shutdown_receipt_fn
+        self._colab_health_probe_fn = colab_health_probe_fn
+        self._compile_jobs: Any = None
+        self._compile_jobs_lock = threading.Lock()
+        self._director_rooms: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self._director_rooms_lock = threading.RLock()
         self._gcs_store: Any = gcs_store
         self._channel_store: Any = None
         self._image_studio_store: Any = None
@@ -29649,6 +28235,16 @@ class FilmsLocalServer:
         self._thread = threading.Thread(target=self._serve_loop, name=f"platodoom-films-{self.port}", daemon=True)
 
     @property
+    def compile_jobs(self) -> Any:
+        if self._compile_jobs is None:
+            with self._compile_jobs_lock:
+                if self._compile_jobs is None:
+                    from platodoom.llm_providers import CompileJobManager
+
+                    self._compile_jobs = CompileJobManager()
+        return self._compile_jobs
+
+    @property
     def is_running(self) -> bool:
         return self._running and self._thread.is_alive()
 
@@ -29665,6 +28261,23 @@ class FilmsLocalServer:
     def stop(self) -> None:
         with self._shutdown_lock:
             self.stop_requested.set()
+            try:
+                with self._director_rooms_lock:
+                    active_entries = list(self._director_rooms.values())
+                for entry in active_entries:
+                    room = entry.get("room")
+                    if room is not None and callable(getattr(room, "cancel", None)):
+                        try:
+                            room.cancel(reason="server_shutdown")
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+            try:
+                if self._compile_jobs is not None:
+                    self._compile_jobs.shutdown_all(reason="server_shutdown")
+            except Exception:
+                pass
             try:
                 self.watermark_jobs.cancel_all()
             except Exception:
@@ -29697,6 +28310,186 @@ class FilmsLocalServer:
                 pass
             if self._thread.is_alive() and threading.current_thread() is not self._thread:
                 self._thread.join(timeout=0.8)
+
+    def _sync_config_override_provider(
+        self,
+        provider_id: str,
+        *,
+        preset_id: Optional[str] = None,
+        api_key: Any = ...,
+        base_url: Any = ...,
+        model_id: Any = ...,
+        default_thinking: Any = ...,
+        manual_wire_protocol: Any = ...,
+    ) -> None:
+        """
+        Keeps in-memory `self._config_override` (and `self.auth_manager._config_override`)
+        strictly synchronized with `~/.platodoom/config.json` whenever provider credentials
+        or defaults are updated via `/api/llm/providers/config`, `/api/config/hf-token`,
+        or `/api/config/gemini-key`.
+        """
+        from platodoom.llm_providers import normalize_provider_spec
+
+        norm_provider, norm_preset = normalize_provider_spec(provider_id, preset=preset_id)
+        if norm_provider == "gemini" and api_key is not ...:
+            cleaned_gem = str(api_key or "").strip() or None
+            if isinstance(self.auth_manager._config_override, dict):
+                fb_auth = self.auth_manager._config_override.setdefault("films", {})
+                if isinstance(fb_auth, dict):
+                    fb_auth["gemini_api_key"] = cleaned_gem
+
+        if not isinstance(self._config_override, dict):
+            return
+
+        llm_cfg = self._config_override.setdefault("llm_providers", {})
+        if not isinstance(llm_cfg, dict):
+            llm_cfg = {}
+            self._config_override["llm_providers"] = llm_cfg
+        providers_cfg = llm_cfg.setdefault("providers", {})
+        if not isinstance(providers_cfg, dict):
+            providers_cfg = {}
+            llm_cfg["providers"] = providers_cfg
+
+        if norm_provider == "hf_router":
+            slot = providers_cfg.setdefault("hf_router", {})
+            if api_key is not ...:
+                cleaned = str(api_key or "").strip() or None
+                ab = self._config_override.setdefault("auth", {})
+                if isinstance(ab, dict):
+                    ab["hf_token"] = cleaned
+                fb = self._config_override.get("films")
+                if isinstance(fb, dict) and "hf_token" in fb:
+                    fb.pop("hf_token", None)
+        elif norm_provider == "gemini":
+            slot = providers_cfg.setdefault("gemini", {})
+            if api_key is not ...:
+                cleaned = str(api_key or "").strip() or None
+                fb = self._config_override.setdefault("films", {})
+                if isinstance(fb, dict):
+                    fb["gemini_api_key"] = cleaned
+        elif norm_provider == "anthropic":
+            slot = providers_cfg.setdefault("anthropic", {})
+            if api_key is not ...:
+                slot["api_key"] = str(api_key or "").strip() or None
+        elif norm_provider == "openai_compat":
+            slot_name = norm_preset or "openai_compat"
+            slot = providers_cfg.setdefault(slot_name, {})
+            if api_key is not ...:
+                slot["api_key"] = str(api_key or "").strip() or None
+            if manual_wire_protocol is not ... and manual_wire_protocol is not None:
+                slot["manual_wire_protocol"] = str(manual_wire_protocol).strip() or None
+        else:
+            slot = providers_cfg.setdefault(norm_provider, {})
+
+        if isinstance(slot, dict):
+            if base_url is not ...:
+                slot["base_url"] = str(base_url or "").strip() or None
+            if model_id is not ...:
+                slot["model_id"] = str(model_id or "").strip() or None
+            if default_thinking is not ... and default_thinking is not None:
+                slot["default_thinking"] = str(default_thinking).strip() or None
+
+    def _get_or_open_director_room(
+        self,
+        channel_id: str,
+        chapter_id: str,
+        *,
+        llm_kwargs: Optional[Mapping[str, Any]] = None,
+    ) -> Tuple[Any, Optional[str]]:
+        """
+        Returns `(DirectorProductionRoom, compile_job_id)` for an active in-memory room,
+        or rehydrates a persisted chapter workspace from
+        `~/.platodoom/films/director/<channel_id>/<chapter_id>/chapter.json`.
+        Fails fast with HTTP 404 `DIRECTOR_CHAPTER_NOT_FOUND` if neither exists.
+        """
+        from platodoom.director_room import DirectorProductionRoom
+        from platodoom.director_tools import (
+            ChapterWorkspace,
+            resolve_director_user_home,
+            validate_scoped_identifier,
+        )
+
+        cid = validate_scoped_identifier(channel_id, kind="channel_id")
+        chap_id = validate_scoped_identifier(chapter_id, kind="chapter_id")
+        key = (cid, chap_id)
+        with self._director_rooms_lock:
+            entry = self._director_rooms.get(key)
+            if entry is not None and entry.get("room") is not None:
+                return entry["room"], entry.get("compile_job_id")
+
+        user_home = resolve_director_user_home(self.env)
+        probe_ws = ChapterWorkspace(cid, chap_id, user_home=user_home, env=self.env, create_dirs=False)
+        chapter_file = probe_ws.chapter_dir / "chapter.json"
+        if not chapter_file.is_file():
+            raise FilmsError(
+                "DIRECTOR_CHAPTER_NOT_FOUND",
+                f"Director chapter '{chap_id}' was not found for channel '{cid}'.",
+                status_code=404,
+                details={"channel_id": cid, "chapter_id": chap_id},
+            )
+        chapter_doc = probe_ws.read_record("chapter")
+        merged_llm_kwargs: Dict[str, Any] = {
+            "config": self._config_override,
+            "env": self.env,
+            "transport_fn": self._transport_fn,
+            "subprocess_fn": self._subprocess_fn,
+        }
+        if isinstance(llm_kwargs, Mapping):
+            merged_llm_kwargs.update(dict(llm_kwargs))
+        gcs_ready = bool(self._get_gcs_status(probe_remote=False).get("ready"))
+        room = DirectorProductionRoom(
+            channel_id=cid,
+            chapter_id=chap_id,
+            source_text=str(chapter_doc.get("source_text") or chapter_doc.get("title") or "Rehydrated chapter"),
+            channel_identity=str(chapter_doc.get("channel_identity") or cid),
+            channel_aesthetic=str(chapter_doc.get("channel_aesthetic") or "cinematic photorealism"),
+            aspect_ratio=str(chapter_doc.get("aspect_ratio") or "9:16"),
+            visual_style=chapter_doc.get("visual_style") if isinstance(chapter_doc.get("visual_style"), Mapping) else None,
+            render_profile=str(chapter_doc.get("render_profile") or "realism_30step"),
+            direct_context_mode=bool(chapter_doc.get("direct_context_mode", False)),
+            user_home=user_home,
+            gcs_store=self._get_gcs_store() if gcs_ready else None,
+            llm_kwargs=merged_llm_kwargs,
+        )
+        return room, None
+
+    def _default_director_wait_for_job(
+        self,
+        job_id: str,
+        *,
+        cancel_token: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """
+        Default Phase 2 Image Studio job waiter when no `director_wait_for_job_fn` is injected.
+        Polls `ImageStudioGCSStore.get_job(job_id)` at 1.0 s intervals with ZERO arbitrary
+        wall-clock kill timer, respecting `cancel_token` immediately.
+        """
+        from platodoom.world_deltas import WorldDeltaError
+
+        store = self._get_image_studio_store()
+        while True:
+            if cancel_token is not None and callable(getattr(cancel_token, "raise_if_cancelled", None)):
+                cancel_token.raise_if_cancelled()
+            if self.stop_requested.is_set():
+                raise WorldDeltaError(
+                    "SERVER_SHUTTING_DOWN",
+                    f"Server stopped while waiting for Image Studio job '{job_id}'.",
+                    status_code=499,
+                    details={"job_id": job_id},
+                )
+            res = store.get_job(job_id)
+            job = res.get("job") if isinstance(res, Mapping) and isinstance(res.get("job"), Mapping) else res
+            status = str((job or {}).get("status") or "").strip().lower()
+            if status in ("completed", "done", "succeeded"):
+                return dict(job)
+            if status in ("failed", "error", "cancelled", "worker_lost"):
+                raise WorldDeltaError(
+                    "PHASE2_IMAGE_JOB_FAILED",
+                    f"Image Studio job '{job_id}' terminated with status '{status}'.",
+                    status_code=502,
+                    details={"job_id": job_id, "status": status, "job": dict(job or {})},
+                )
+            time.sleep(1.0)
 
     def _get_gcs_store(self) -> Any:
         if self._gcs_store is None:
@@ -30491,9 +29284,16 @@ class FilmsLocalServer:
         try:
             from platodoom.episode_compiler import get_compiler_capabilities
 
-            compiler_caps = get_compiler_capabilities(env=self.env)
+            compiler_caps = get_compiler_capabilities(config=self._config_override, env=self.env)
         except Exception:
-            compiler_caps = {"default_backend": "agy-local", "backends": {"agy-local": {"available": False, "label": "Local Headless agy"}}}
+            compiler_caps = {"default_backend": "auto", "backends": {}}
+
+        try:
+            from platodoom.llm_providers import get_llm_providers_status
+
+            llm_providers_status = get_llm_providers_status(config=self._config_override, env=self.env)
+        except Exception:
+            llm_providers_status = {"ok": False, "lane1_api": {}, "lane2_cli": {}}
 
         gem_st = get_public_gemini_status(config=self._config_override, env=self.env)
         hf_st = get_public_hf_status(config=self._config_override, env=self.env)
@@ -30524,6 +29324,7 @@ class FilmsLocalServer:
             "gcs_status": gcs_status,
             "colab_drive_auth": colab_drive_auth,
             "compiler_capabilities": compiler_caps,
+            "llm_providers": llm_providers_status,
             "gemini_configured": bool(gem_st.get("configured")),
             "hf_token_configured": bool(hf_st.get("configured")),
             "gemini": gem_st,
@@ -30543,6 +29344,15 @@ class FilmsLocalServer:
             payload["workspace"] = str(workspace).strip().lower()
         if channel_id:
             payload["target_channel_id"] = str(channel_id).strip().lower()
+        try:
+            from platodoom.llm_providers import collect_configured_secrets, redact_llm_payload
+
+            extra_sec = collect_configured_secrets(config=self._config_override, env=self.env)
+            scrubbed = redact_llm_payload(payload, extra_secrets=extra_sec)
+            if isinstance(scrubbed, dict):
+                return scrubbed
+        except Exception:
+            pass
         return payload
 
     def _is_allowed_host(self, host_header: Optional[str]) -> bool:
@@ -30863,14 +29673,12 @@ class FilmsLocalServer:
                         if method == "POST" and route == "/api/config/gemini-key":
                             body = self._read_json_body()
                             raw_key = body.get("gemini_api_key")
-                            if isinstance(owner.auth_manager._config_override, dict):
-                                fb = owner.auth_manager._config_override.get("films")
-                                if isinstance(fb, dict):
-                                    fb["gemini_api_key"] = str(raw_key or "").strip() or None
+                            cleaned_gem = None if raw_key is None else str(raw_key)
                             res = save_gemini_api_key(
-                                None if raw_key is None else str(raw_key),
+                                cleaned_gem,
                                 env=owner.env,
                             )
+                            owner._sync_config_override_provider("gemini", api_key=cleaned_gem)
                             self._send_json(200, res)
                             return
 
@@ -30882,14 +29690,266 @@ class FilmsLocalServer:
                                 None if raw_tok is None else cleaned_tok,
                                 env=owner.env,
                             )
-                            if isinstance(owner._config_override, dict):
-                                ab = owner._config_override.setdefault("auth", {})
-                                if isinstance(ab, dict):
-                                    ab["hf_token"] = cleaned_tok or None
-                                fb = owner._config_override.get("films")
-                                if isinstance(fb, dict) and "hf_token" in fb:
-                                    fb.pop("hf_token", None)
+                            owner._sync_config_override_provider("hf_router", api_key=cleaned_tok)
                             self._send_json(200, res)
+                            return
+
+                        # --- FS-050 Part 6: Universal LLM Providers, 3-Tier Capabilities, Compile Jobs & 4-Plane GPU Lock ---
+                        if method == "GET" and route == "/api/llm/providers":
+                            from platodoom.llm_providers import get_llm_providers_status
+
+                            refresh_flag = str(query.get("refresh") or "").strip().lower() in ("1", "true", "yes")
+                            status_doc = get_llm_providers_status(
+                                config=owner._config_override,
+                                env=owner.env,
+                                refresh=refresh_flag,
+                            )
+                            self._send_json(200, status_doc)
+                            return
+
+                        if method == "POST" and route == "/api/llm/providers/config":
+                            from platodoom.llm_providers import (
+                                collect_configured_secrets,
+                                get_llm_providers_status,
+                                redact_llm_payload,
+                                save_provider_credential,
+                            )
+
+                            body = self._read_json_body()
+                            provider_id = str(body.get("provider_id") or body.get("provider") or "").strip()
+                            if not provider_id:
+                                raise FilmsValidationError(
+                                    "INVALID_PROVIDER_ID",
+                                    "provider_id is required.",
+                                    status_code=400,
+                                )
+                            preset_id = body.get("preset_id") if "preset_id" in body else body.get("preset")
+                            has_api_key = "api_key" in body
+                            raw_api_key = body.get("api_key") if has_api_key else None
+                            has_base_url = "base_url" in body
+                            raw_base_url = body.get("base_url") if has_base_url else None
+                            has_model_id = "model_id" in body
+                            raw_model_id = body.get("model_id") if has_model_id else None
+                            has_def_think = "default_thinking" in body
+                            raw_def_think = body.get("default_thinking") if has_def_think else None
+                            has_mwp = "manual_wire_protocol" in body
+                            raw_mwp = body.get("manual_wire_protocol") if has_mwp else None
+
+                            saved_doc = save_provider_credential(
+                                provider_id,
+                                api_key=raw_api_key,
+                                base_url=raw_base_url,
+                                model_id=raw_model_id,
+                                default_thinking=raw_def_think,
+                                preset_id=str(preset_id).strip() if isinstance(preset_id, str) and preset_id.strip() else None,
+                                manual_wire_protocol=str(raw_mwp).strip() if isinstance(raw_mwp, str) and raw_mwp.strip() else None,
+                                env=owner.env,
+                            )
+                            owner._sync_config_override_provider(
+                                provider_id,
+                                preset_id=str(preset_id).strip() if isinstance(preset_id, str) and preset_id.strip() else None,
+                                api_key=raw_api_key if has_api_key else ...,
+                                base_url=raw_base_url if has_base_url else ...,
+                                model_id=raw_model_id if has_model_id else ...,
+                                default_thinking=saved_doc.get("default_thinking") if has_def_think else ...,
+                                manual_wire_protocol=raw_mwp if has_mwp else ...,
+                            )
+                            status_doc = get_llm_providers_status(
+                                config=owner._config_override,
+                                env=owner.env,
+                                refresh=False,
+                            )
+                            extra_sec = collect_configured_secrets(
+                                config=owner._config_override,
+                                env=owner.env,
+                                extra_secrets=[str(raw_api_key)] if (has_api_key and raw_api_key) else (),
+                            )
+                            resp_doc = redact_llm_payload(
+                                {"ok": True, "saved": saved_doc, "status": status_doc},
+                                extra_secrets=extra_sec,
+                            )
+                            self._send_json(200, resp_doc)
+                            return
+
+                        if method == "POST" and route == "/api/llm/capabilities":
+                            from platodoom.llm_providers import (
+                                collect_configured_secrets,
+                                probe_model_capabilities,
+                                redact_llm_payload,
+                                resolve_provider,
+                            )
+
+                            body = self._read_json_body()
+                            raw_pid = str(body.get("provider_id") or body.get("backend") or "auto").strip() or "auto"
+                            raw_preset = body.get("preset_id") if "preset_id" in body else body.get("preset")
+                            raw_base_url = body.get("base_url")
+                            raw_model_id = body.get("model_id")
+                            raw_api_key = body.get("api_key")
+                            refresh_flag = bool(body.get("refresh", False))
+
+                            eff_pid = raw_pid
+                            eff_preset = str(raw_preset).strip() if isinstance(raw_preset, str) and raw_preset.strip() else None
+                            eff_base_url = str(raw_base_url).strip() if isinstance(raw_base_url, str) and raw_base_url.strip() else None
+                            eff_model_id = str(raw_model_id).strip() if isinstance(raw_model_id, str) and raw_model_id.strip() else None
+
+                            if eff_pid.lower() == "auto":
+                                resolved = resolve_provider(
+                                    "auto",
+                                    preset=eff_preset,
+                                    base_url=eff_base_url,
+                                    model_id=eff_model_id,
+                                    config=owner._config_override,
+                                    env=owner.env,
+                                )
+                                eff_pid = resolved.provider_id
+                                eff_preset = eff_preset or resolved.preset_id
+                                eff_base_url = eff_base_url or resolved.base_url
+                                eff_model_id = eff_model_id or resolved.model_id
+
+                            desc = probe_model_capabilities(
+                                eff_pid,
+                                eff_model_id,
+                                preset_id=eff_preset,
+                                base_url=eff_base_url,
+                                api_key=str(raw_api_key).strip() if isinstance(raw_api_key, str) and raw_api_key.strip() else None,
+                                config=owner._config_override,
+                                env=owner.env,
+                                refresh=refresh_flag,
+                                transport_fn=owner._transport_fn,
+                                subprocess_fn=owner._subprocess_fn,
+                            )
+                            extra_sec = collect_configured_secrets(
+                                config=owner._config_override,
+                                env=owner.env,
+                                extra_secrets=[str(raw_api_key)] if raw_api_key else (),
+                            )
+                            cap_dict = desc.to_dict() if hasattr(desc, "to_dict") else dict(desc)
+                            resp_doc = redact_llm_payload(
+                                {"ok": True, "capabilities": cap_dict},
+                                extra_secrets=extra_sec,
+                            )
+                            self._send_json(200, resp_doc)
+                            return
+
+                        if method == "GET" and route == "/api/compile-jobs":
+                            from platodoom.llm_providers import collect_configured_secrets, redact_llm_payload
+
+                            raw_limit = str(query.get("limit") or "50").strip()
+                            try:
+                                eff_limit = max(1, min(200, int(raw_limit)))
+                            except ValueError as exc:
+                                raise FilmsValidationError(
+                                    "INVALID_LIMIT", f"limit must be an integer (got {raw_limit!r}).", status_code=400
+                                ) from exc
+                            state_q = str(query.get("state") or "").strip().lower() or None
+                            jobs = owner.compile_jobs.list_jobs(limit=eff_limit, state=state_q)
+                            extra_sec = collect_configured_secrets(config=owner._config_override, env=owner.env)
+                            self._send_json(
+                                200,
+                                redact_llm_payload(
+                                    {"ok": True, "jobs": jobs, "count": len(jobs)},
+                                    extra_secrets=extra_sec,
+                                ),
+                            )
+                            return
+
+                        cjob_cancel_m = re.fullmatch(r"/api/compile-jobs/([^/]+)/cancel", route)
+                        if method == "POST" and cjob_cancel_m:
+                            from platodoom.llm_providers import collect_configured_secrets, redact_llm_payload
+
+                            jid = urllib.parse.unquote(cjob_cancel_m.group(1)).strip()
+                            body = self._read_json_body() if int(self.headers.get("Content-Length") or 0) > 0 else {}
+                            reason = str(body.get("reason") or "operator_cancelled").strip() or "operator_cancelled"
+                            res = owner.compile_jobs.cancel_job(jid, reason=reason)
+                            if not res.get("ok"):
+                                raise FilmsError(
+                                    "COMPILE_JOB_NOT_FOUND",
+                                    f"Compile job '{jid}' was not found.",
+                                    status_code=404,
+                                    details={"compile_job_id": jid},
+                                )
+                            extra_sec = collect_configured_secrets(config=owner._config_override, env=owner.env)
+                            self._send_json(
+                                200,
+                                redact_llm_payload(
+                                    {
+                                        "ok": True,
+                                        "compile_job_id": jid,
+                                        "state": res.get("state") or "cancelled",
+                                        "cancel_summary": res.get("cancel_summary"),
+                                        "job": owner.compile_jobs.get_job(jid),
+                                    },
+                                    extra_secrets=extra_sec,
+                                ),
+                            )
+                            return
+
+                        cjob_get_m = re.fullmatch(r"/api/compile-jobs/([^/]+)", route)
+                        if method == "GET" and cjob_get_m:
+                            from platodoom.llm_providers import collect_configured_secrets, redact_llm_payload
+
+                            jid = urllib.parse.unquote(cjob_get_m.group(1)).strip()
+                            raw_since = str(query.get("since_seq") or "0").strip()
+                            try:
+                                since_seq = max(0, int(raw_since))
+                            except ValueError as exc:
+                                raise FilmsValidationError(
+                                    "INVALID_SINCE_SEQ", f"since_seq must be an integer >= 0 (got {raw_since!r}).", status_code=400
+                                ) from exc
+                            snap = owner.compile_jobs.get_job(jid, since_seq=since_seq)
+                            if snap is None:
+                                raise FilmsError(
+                                    "COMPILE_JOB_NOT_FOUND",
+                                    f"Compile job '{jid}' was not found.",
+                                    status_code=404,
+                                    details={"compile_job_id": jid},
+                                )
+                            err_obj = snap.get("error")
+                            if isinstance(err_obj, dict):
+                                err_det = err_obj.get("details") if isinstance(err_obj.get("details"), Mapping) else {}
+                                err_code = str(err_obj.get("code") or err_obj.get("error_code") or "")
+                                if err_code:
+                                    err_obj.setdefault("code", err_code)
+                                    err_obj.setdefault("error_code", err_code)
+                                for hk in ("blocking_plane", "holder", "remediation", "missing_images"):
+                                    if hk not in err_obj and hk in err_det:
+                                        err_obj[hk] = err_det[hk]
+                            extra_sec = collect_configured_secrets(config=owner._config_override, env=owner.env)
+                            self._send_json(
+                                200,
+                                redact_llm_payload({"ok": True, "job": snap}, extra_secrets=extra_sec),
+                            )
+                            return
+
+                        if method == "GET" and route == "/api/colab/gpu-lock":
+                            from platodoom.leases import probe_colab_gpu_planes
+                            from platodoom.llm_providers import collect_configured_secrets, redact_llm_payload
+
+                            gcs_ready_probe = bool(owner._get_gcs_status(probe_remote=False).get("ready"))
+                            probe_res = probe_colab_gpu_planes(
+                                gcs=owner._get_gcs_store() if gcs_ready_probe else None,
+                                env=owner.env,
+                                config=owner._config_override,
+                                health_probe_fn=owner._colab_health_probe_fn,
+                            )
+                            extra_sec = collect_configured_secrets(config=owner._config_override, env=owner.env)
+                            self._send_json(
+                                200,
+                                redact_llm_payload(
+                                    {
+                                        "ok": True,
+                                        "clear": bool(probe_res.get("clear", True)),
+                                        "busy": not bool(probe_res.get("clear", True)),
+                                        "blocking_plane": probe_res.get("blocking_plane"),
+                                        "holder": probe_res.get("holder"),
+                                        "remediation": probe_res.get("remediation"),
+                                        "message": probe_res.get("message"),
+                                        "planes": probe_res.get("planes"),
+                                        "elapsed_ms": probe_res.get("elapsed_ms"),
+                                    },
+                                    extra_secrets=extra_sec,
+                                ),
+                            )
                             return
 
                         if method == "POST" and route == "/api/ortho/preview":
@@ -31248,7 +30308,7 @@ class FilmsLocalServer:
                                 from platodoom.episode_compiler import get_compiler_capabilities
 
                                 set_active_channel_id(cid, env=owner.env)
-                                caps = get_compiler_capabilities(env=owner.env)
+                                caps = get_compiler_capabilities(config=owner._config_override, env=owner.env)
                                 gcs_st = owner._get_gcs_status(probe_remote=False)
                                 gcs_ready = bool(gcs_st.get("ready"))
                                 if gcs_ready:
@@ -31259,7 +30319,6 @@ class FilmsLocalServer:
                                     if isinstance(payload.get("voices"), list):
                                         payload["voices"] = [_enrich_voice_studio_voice(v) for v in payload["voices"]]
                                     if ch_kind != CHANNEL_KIND_CHARACTER_SWAP:
-                                        payload["room_acoustics_presets"] = _build_room_acoustics_ui_metadata()
                                         payload["valid_voice_modes"] = list(VALID_CLIP_VOICE_MODES)
                                     payload["authenticated"] = True
                                     payload["gcs_ready"] = True
@@ -31322,7 +30381,6 @@ class FilmsLocalServer:
                                                 "sticky_render_profile": prefs["sticky_render_profile"],
                                                 "render_profiles": list_render_profiles(channel_kind=CHANNEL_KIND_REF2VA),
                                                 "visual_style_presets": list_visual_style_presets(),
-                                                "room_acoustics_presets": _build_room_acoustics_ui_metadata(),
                                                 "valid_voice_modes": list(VALID_CLIP_VOICE_MODES),
                                                 "preferences": prefs,
                                                 "people": [],
@@ -31531,7 +30589,8 @@ class FilmsLocalServer:
                                         ch_manifest["default_prompt_refiner_mode"] = (
                                             "refined" if prefs.get("default_prompt_refiner", True) else "verbatim"
                                         )
-                                        ch_manifest["default_compiler_backend"] = prefs.get("compiler_backend", "agy-local")
+                                        ch_manifest["compiler_backend"] = prefs.get("compiler_backend", "auto")
+                                        ch_manifest.pop("default_compiler_backend", None)
                                         ch_manifest["default_mask_expansion_px"] = int(prefs.get("default_sam_expansion_px", 64))
                                     else:
                                         from platodoom.visual_styles import DEFAULT_BASE_STEPS
@@ -31589,127 +30648,17 @@ class FilmsLocalServer:
                                 return
 
                             if method == "POST" and subpath == "dialogue/assemble":
-                                if ch_kind == CHANNEL_KIND_CHARACTER_SWAP:
-                                    raise FilmsValidationError(
-                                        "CHANNEL_KIND_MISMATCH",
-                                        f"Voice Studio dialogue assembly is only supported on Ref2VA Episode channels (channel '{cid}' is a Character Swap channel).",
-                                        status_code=400,
-                                    )
-                                from platodoom.dialogue_assembler import assemble_clip_dialogue_track
-                                from platodoom.gcs_storage import encode_object_id
-
-                                body = dict(self._read_json_body(max_bytes=MAX_EPISODE_JSON_BODY_BYTES))
-                                req_ep_id = str(body.get("episode_id") or "").strip()
-                                if not req_ep_id:
-                                    raise FilmsValidationError(
-                                        "INVALID_EPISODE_ID",
-                                        "episode_id is required to assemble a clip dialogue track.",
-                                        status_code=400,
-                                    )
-                                req_clip_idx = _parse_strict_clip_index(body.get("clip_index"))
-                                raw_vis_refs = (
-                                    body["visual_references"]
-                                    if "visual_references" in body
-                                    else body.get("references")
-                                )
-                                if not isinstance(raw_vis_refs, list):
-                                    raise FilmsValidationError(
-                                        "INVALID_DIALOGUE_TRACK",
-                                        "visual_references (or references) must be a JSON array.",
-                                        status_code=400,
-                                    )
-                                raw_lines = body.get("lines")
-                                if not isinstance(raw_lines, list):
-                                    raise FilmsValidationError(
-                                        "INVALID_DIALOGUE_TRACK",
-                                        "lines must be a JSON array of dialogue line objects.",
-                                        status_code=400,
-                                    )
-                                raw_chain = body.get("chain_from_previous", False)
-                                if not isinstance(raw_chain, bool):
-                                    raise FilmsValidationError(
-                                        "INVALID_PAYLOAD",
-                                        "chain_from_previous must be a boolean.",
-                                        status_code=400,
-                                    )
-                                raw_force = body.get("force_reassemble", False)
-                                if not isinstance(raw_force, bool):
-                                    raise FilmsValidationError(
-                                        "INVALID_PAYLOAD",
-                                        "force_reassemble must be a boolean.",
-                                        status_code=400,
-                                    )
-                                raw_cont = body.get("continuation")
-                                if raw_cont is not None and not isinstance(raw_cont, Mapping):
-                                    raise FilmsValidationError(
-                                        "INVALID_PAYLOAD",
-                                        "continuation must be a JSON object when provided.",
-                                        status_code=400,
-                                    )
-                                asm_res = assemble_clip_dialogue_track(
-                                    owner._get_gcs_store(),
-                                    channel_id=cid,
-                                    episode_id=req_ep_id,
-                                    clip_index=req_clip_idx,
-                                    visual_references=raw_vis_refs,
-                                    lines=raw_lines,
-                                    target_frame_count=body.get("target_frame_count"),
-                                    num_frames=body.get("num_frames"),
-                                    chain_from_previous=raw_chain,
-                                    continuation=raw_cont,
-                                    audio_policy=str(body.get("audio_policy") or "studio_dialogue_only"),
-                                    room_acoustics_preset=(
-                                        body.get("room_acoustics_preset")
-                                        if "room_acoustics_preset" in body
-                                        else "auto"
-                                    ),
-                                    scene_text=str(body.get("scene_text") or body.get("situation") or ""),
-                                    force_reassemble=raw_force,
-                                    gcs_output_prefix=body.get("gcs_output_prefix"),
-                                )
-                                dt_obj = asm_res["dialogue_track"]
-                                cid_q = urllib.parse.quote(cid, safe="")
-                                master_path = str(dt_obj.get("assembled_master_48k_gcs_path") or "")
-                                guide_path = str(dt_obj.get("assembled_guide_32k_gcs_path") or "")
-                                m_meta = asm_res.get("master_meta") if isinstance(asm_res.get("master_meta"), Mapping) else {}
-                                g_meta = asm_res.get("guide_meta") if isinstance(asm_res.get("guide_meta"), Mapping) else {}
-                                m_gen = str(m_meta.get("generation") or asm_res.get("dialogue_track_hash") or "1")
-                                g_gen = str(g_meta.get("generation") or asm_res.get("dialogue_track_hash") or "1")
-                                master_enc_q = urllib.parse.quote(encode_object_id(master_path), safe="") if master_path else ""
-                                guide_enc_q = urllib.parse.quote(encode_object_id(guide_path), safe="") if guide_path else ""
-                                preview_url = (
-                                    f"/api/channels/{cid_q}/assets/{master_enc_q}/media?v={urllib.parse.quote(m_gen, safe='')}"
-                                    if master_enc_q
-                                    else None
-                                )
-                                download_url = f"{preview_url}&download=1" if preview_url else None
-                                guide_preview_url = (
-                                    f"/api/channels/{cid_q}/assets/{guide_enc_q}/media?v={urllib.parse.quote(g_gen, safe='')}"
-                                    if guide_enc_q
-                                    else None
-                                )
-                                self._send_json(
-                                    200,
-                                    {
-                                        "ok": True,
+                                raise FilmsValidationError(
+                                    "RETIRED_VOICE_MODE",
+                                    "Precision Override / dialogue_assembler.py video coupling has been retired in FS-050. "
+                                    "All video clips use 100% pure native MiniMax-H3 audio ('native').",
+                                    status_code=400,
+                                    details={
+                                        "retired_route": "/dialogue/assemble",
                                         "channel_id": cid,
-                                        "episode_id": req_ep_id,
-                                        "clip_index": req_clip_idx,
-                                        "dialogue_track": dt_obj,
-                                        "preview_url": preview_url,
-                                        "download_url": download_url,
-                                        "guide_preview_url": guide_preview_url,
-                                        "total_spoken_end_sec": asm_res["total_spoken_end_sec"],
-                                        "clip_duration_sec": asm_res["clip_duration_sec"],
-                                        "remaining_margin_sec": asm_res["remaining_margin_sec"],
-                                        "dialogue_track_hash": asm_res["dialogue_track_hash"],
-                                        "cache_hit": bool(asm_res.get("cache_hit", False)),
-                                        "measured_lufs": asm_res.get("measured_lufs"),
-                                        "measured_true_peak_dbfs": asm_res.get("measured_true_peak_dbfs"),
-                                        "assembly_ms": asm_res.get("assembly_ms"),
+                                        "valid_voice_modes": ["native"],
                                     },
                                 )
-                                return
 
                             if method == "POST" and subpath == "clips/compile":
                                 if ch_kind == CHANNEL_KIND_CHARACTER_SWAP:
@@ -31718,10 +30667,25 @@ class FilmsLocalServer:
                                         f"Custom Clip Builder is only supported on Ref2VA Episode channels (channel '{cid}' is a Character Swap channel).",
                                         status_code=400,
                                     )
-                                from platodoom.channels import is_dialogue_track_locked, resolve_clip_voice_mode
+                                from platodoom.channels import assert_pure_native_video_audio
                                 from platodoom.episode_compiler import compile_single_custom_clip
 
                                 body = dict(self._read_json_body(max_bytes=MAX_EPISODE_JSON_BODY_BYTES))
+                                req_clip_index = _parse_strict_clip_index(body.get("clip_index"))
+                                raw_vis_refs = body.get("visual_references") or body.get("references") or []
+                                assert_pure_native_video_audio(
+                                    voice_mode=body.get("voice_mode"),
+                                    voice_swap=body.get("voice_swap"),
+                                    voice_references=body.get("voice_references"),
+                                    voice_refs=body.get("voice_refs"),
+                                    voices=body.get("voices"),
+                                    dialogue_track=body.get("dialogue_track"),
+                                    prompt_texts=(
+                                        body.get("raw_prompt") or body.get("prompt") or "",
+                                        body.get("situation") or "",
+                                    ),
+                                    clip_index=req_clip_index,
+                                )
                                 prefs_curr = get_channel_preferences(cid, env=owner.env)
                                 ch_manifest = build_default_channel_manifest(cid, env=owner.env)
                                 if owner._get_gcs_status(probe_remote=False).get("ready"):
@@ -31731,82 +30695,90 @@ class FilmsLocalServer:
                                         )["manifest"]
                                     except Exception:
                                         pass
-                                raw_vis_refs = body.get("visual_references") or body.get("references") or []
-                                raw_dialogue_track = body.get("dialogue_track")
-                                raw_voice_swap = body.get("voice_swap")
-                                raw_voice_mode = body.get("voice_mode")
-                                req_dt_locked = is_dialogue_track_locked(raw_dialogue_track)
-                                req_voice_mode = resolve_clip_voice_mode(
-                                    raw_voice_mode,
-                                    visual_references=raw_vis_refs if isinstance(raw_vis_refs, list) else [],
-                                    voice_references=() if req_dt_locked else (body.get("voice_references") or []),
-                                    dialogue_track=raw_dialogue_track,
-                                    voice_swap=raw_voice_swap,
-                                )
-                                req_is_studio_voice = req_dt_locked or req_voice_mode in ("voice_swap", "precision_override")
                                 raw_req_dm = (
-                                    "dialogue_allowed"
-                                    if req_is_studio_voice
-                                    else (
-                                        body["dialogue_mode"]
-                                        if ("dialogue_mode" in body and body["dialogue_mode"] is not None)
-                                        else (prefs_curr.get("dialogue_mode") or "non_verbal_only")
-                                    )
+                                    body["dialogue_mode"]
+                                    if ("dialogue_mode" in body and body["dialogue_mode"] is not None)
+                                    else (prefs_curr.get("dialogue_mode") or "non_verbal_only")
                                 )
-                                eff_voice_refs = [] if req_is_studio_voice else (body.get("voice_references") or [])
                                 raw_req_frames = (
                                     body.get("num_frames")
                                     if ("num_frames" in body and body.get("num_frames") not in (None, ""))
                                     else 124
                                 )
                                 raw_prev_clip = body.get("previous_clip")
-                                req_clip_index = _parse_strict_clip_index(body.get("clip_index"))
                                 raw_continuation = body["continuation"] if "continuation" in body else None
-                                res = compile_single_custom_clip(
-                                    channel_id=cid,
-                                    visual_references=raw_vis_refs,
-                                    voice_references=eff_voice_refs,
-                                    situation=str(body.get("situation") or ""),
-                                    raw_prompt=str(body.get("raw_prompt") or body.get("prompt") or ""),
-                                    verbatim=bool(body.get("verbatim", False)),
-                                    num_frames=raw_req_frames,
-                                    chain_from_previous=bool(body.get("chain_from_previous", False)),
-                                    previous_clip=raw_prev_clip if isinstance(raw_prev_clip, Mapping) else None,
-                                    chain_run_prior_frames=0,
-                                    continuation=raw_continuation,
-                                    strict_canonical_frames=True,
-                                    camera_style_id=body.get("camera_style_id"),
-                                    camera_styles_bank=ch_manifest.get("camera_styles"),
-                                    render_profile=body.get("render_profile") if body.get("render_profile") is not None else prefs_curr.get("sticky_render_profile"),
-                                    visual_style=body.get("visual_style"),
-                                    aspect_ratio=body.get("aspect_ratio") or prefs_curr.get("aspect_ratio"),
-                                    steps=body.get("steps"),
-                                    ref_image_size=body.get("ref_image_size"),
-                                    ref_image_max_edge_px=body.get("ref_image_max_edge_px"),
-                                    dialogue_mode=raw_req_dm,
-                                    dialogue_track=raw_dialogue_track,
-                                    voice_mode=raw_voice_mode,
-                                    voice_swap=raw_voice_swap,
-                                    room_acoustics_preset=(
-                                        body.get("room_acoustics_preset")
-                                        if "room_acoustics_preset" in body
-                                        else "auto"
-                                    ),
-                                    music_mode=str(body.get("music_mode") or prefs_curr.get("music_mode") or "external_bed_only"),
-                                    aesthetic_vibe=body.get("aesthetic_vibe") or ch_manifest.get("aesthetics_markdown") or ch_manifest.get("aesthetic_vibe"),
-                                    clip_index=req_clip_index,
-                                    seed=body.get("seed"),
-                                    compiler_backend=str(body.get("compiler_backend") or body.get("backend") or prefs_curr.get("compiler_backend") or "agy-local"),
-                                    timeout_sec=(
-                                        float(body["timeout_sec"])
-                                        if body.get("timeout_sec") not in (None, "")
-                                        else None
-                                    ),
-                                    env=owner.env,
-                                    agy_runner_fn=owner._agy_runner_fn,
-                                    qwen_client_fn=owner._qwen_client_fn,
-                                    channel_manifest=ch_manifest,
-                                )
+                                llm_kw = _extract_universal_llm_kwargs(body, prefs=prefs_curr, owner=owner, default_backend="auto")
+
+                                def _run_single_clip_compile(cancel_token: Optional[Any] = None) -> Dict[str, Any]:
+                                    return compile_single_custom_clip(
+                                        channel_id=cid,
+                                        visual_references=raw_vis_refs,
+                                        voice_references=(),
+                                        situation=str(body.get("situation") or ""),
+                                        raw_prompt=str(body.get("raw_prompt") or body.get("prompt") or ""),
+                                        verbatim=bool(body.get("verbatim", False)),
+                                        num_frames=raw_req_frames,
+                                        chain_from_previous=bool(body.get("chain_from_previous", False)),
+                                        previous_clip=raw_prev_clip if isinstance(raw_prev_clip, Mapping) else None,
+                                        chain_run_prior_frames=0,
+                                        continuation=raw_continuation,
+                                        strict_canonical_frames=True,
+                                        camera_style_id=body.get("camera_style_id"),
+                                        camera_styles_bank=ch_manifest.get("camera_styles"),
+                                        render_profile=body.get("render_profile") if body.get("render_profile") is not None else prefs_curr.get("sticky_render_profile"),
+                                        visual_style=body.get("visual_style"),
+                                        aspect_ratio=body.get("aspect_ratio") or prefs_curr.get("aspect_ratio"),
+                                        steps=body.get("steps"),
+                                        ref_image_size=body.get("ref_image_size"),
+                                        ref_image_max_edge_px=body.get("ref_image_max_edge_px"),
+                                        dialogue_mode=raw_req_dm,
+                                        music_mode=str(body.get("music_mode") or prefs_curr.get("music_mode") or "external_bed_only"),
+                                        aesthetic_vibe=body.get("aesthetic_vibe") or ch_manifest.get("aesthetics_markdown") or ch_manifest.get("aesthetic_vibe"),
+                                        clip_index=req_clip_index,
+                                        seed=body.get("seed"),
+                                        compiler_backend=llm_kw["backend"],
+                                        preset=llm_kw["preset"],
+                                        base_url=llm_kw["base_url"],
+                                        model_id=llm_kw["model_id"],
+                                        api_key=llm_kw["api_key"],
+                                        thinking=llm_kw["thinking"],
+                                        manual_wire_protocol=llm_kw["manual_wire_protocol"],
+                                        cancel_token=cancel_token,
+                                        config=owner._config_override,
+                                        env=owner.env,
+                                        transport_fn=owner._transport_fn,
+                                        subprocess_fn=owner._subprocess_fn,
+                                        agy_runner_fn=owner._agy_runner_fn,
+                                        qwen_client_fn=owner._qwen_client_fn,
+                                        genai_client_fn=owner._genai_client_fn,
+                                        channel_manifest=ch_manifest,
+                                    )
+
+                                if bool(body.get("async", False)):
+                                    snap = owner.compile_jobs.submit(
+                                        _wrap_compile_worker(
+                                            lambda ctx: _run_single_clip_compile(cancel_token=ctx.cancel_token),
+                                            config=owner._config_override,
+                                            env=owner.env,
+                                        ),
+                                        kind="custom_clip_compile",
+                                        provider_id=llm_kw["backend"],
+                                        model_id=llm_kw["model_id"],
+                                        metadata={"channel_id": cid, "clip_index": req_clip_index},
+                                    )
+                                    self._send_json(
+                                        202,
+                                        {
+                                            "ok": True,
+                                            "async": True,
+                                            "compile_job_id": snap["compile_job_id"],
+                                            "state": snap["state"],
+                                            "job": snap,
+                                        },
+                                    )
+                                    return
+
+                                res = _run_single_clip_compile(cancel_token=None)
                                 self._send_json(200, res)
                                 return
 
@@ -32081,11 +31053,24 @@ class FilmsLocalServer:
                                         f"Ref2VA episode compiler is forbidden on Character Swap channel '{cid}'. Use /api/channels/{cid}/swap/compile.",
                                         status_code=400,
                                     )
+                                from platodoom.channels import assert_pure_native_video_audio
                                 from platodoom.episode_compiler import compile_episode_prompts
 
-                                body = dict(self._read_json_body())
+                                body = dict(self._read_json_body(max_bytes=MAX_EPISODE_JSON_BODY_BYTES))
+                                raw_assets_in = body.get("assets") if isinstance(body.get("assets"), Mapping) else {}
+                                assert_pure_native_video_audio(
+                                    voice_mode=body.get("voice_mode"),
+                                    voice_swap=body.get("voice_swap"),
+                                    voice_references=body.get("voice_references"),
+                                    voice_refs=body.get("voice_refs"),
+                                    voices=body.get("voices") or raw_assets_in.get("voices"),
+                                    dialogue_track=body.get("dialogue_track"),
+                                    prompt_texts=(body.get("premise") or "",),
+                                )
                                 body["channel_id"] = cid
+                                body.pop("timeout_sec", None)
                                 gcs_ready = bool(owner._get_gcs_status(probe_remote=False).get("ready"))
+                                prefs_curr = get_channel_preferences(cid, env=owner.env)
                                 ch_manifest = build_default_channel_manifest(cid, env=owner.env)
                                 if gcs_ready:
                                     store = owner._get_channel_store()
@@ -32097,7 +31082,6 @@ class FilmsLocalServer:
                                         pass
                                     if "items" not in body and "assets" not in body:
                                         try:
-                                            prefs_curr = get_channel_preferences(cid, env=owner.env)
                                             excl_items = set(prefs_curr.get("excluded_item_ids") or [])
                                             alist = store.list_reference_files(
                                                 category="assets",
@@ -32111,33 +31095,15 @@ class FilmsLocalServer:
                                             ]
                                         except Exception:
                                             pass
-                                    if "voices" not in body and not (
-                                        isinstance(body.get("assets"), Mapping)
-                                        and "voices" in (body.get("assets") or {})
-                                    ):
-                                        try:
-                                            vlist = store.list_reference_files(
-                                                category="voices",
-                                                include_voices=True,
-                                            )
-                                            raw_voices = list((vlist.get("categories") or {}).get("voices") or [])
-                                            body["voices"] = [
-                                                {**v, "selected": False}
-                                                for v in raw_voices
-                                                if isinstance(v, dict)
-                                            ]
-                                        except Exception:
-                                            pass
                                 if bool(body.get("random_seed")) and not str(body.get("premise") or "").strip():
-                                    prefs = get_channel_preferences(cid, env=owner.env)
                                     active_bank = (
                                         ch_manifest["seed_bank"]
                                         if isinstance(ch_manifest.get("seed_bank"), list)
-                                        else prefs["seed_bank"]
+                                        else prefs_curr["seed_bank"]
                                     )
                                     drawn = draw_random_seed(
                                         active_bank,
-                                        last_seed_id=prefs.get("last_random_seed_id"),
+                                        last_seed_id=prefs_curr.get("last_random_seed_id"),
                                     )
                                     body["premise"] = drawn["seed"]["text"]
                                     save_channel_preferences(
@@ -32145,26 +31111,62 @@ class FilmsLocalServer:
                                         channel_id=cid,
                                         env=owner.env,
                                     )
-                                draft = compile_episode_prompts(
-                                    body,
-                                    channel_manifest=ch_manifest,
-                                    env=owner.env,
-                                    agy_runner_fn=owner._agy_runner_fn,
-                                    qwen_client_fn=owner._qwen_client_fn,
-                                )
-                                published = None
+                                llm_kw = _extract_universal_llm_kwargs(body, prefs=prefs_curr, owner=owner, default_backend="auto")
+                                body["compiler_backend"] = llm_kw["backend"]
+                                body["backend"] = llm_kw["backend"]
+                                for k_u in ("preset", "base_url", "model_id", "api_key", "thinking", "manual_wire_protocol"):
+                                    if llm_kw.get(k_u) is not None:
+                                        body[k_u] = llm_kw[k_u]
                                 autopilot = bool(body.get("autopilot", False))
-                                if autopilot:
-                                    published = owner._get_channel_store().publish_episode_manifest(cid, draft)
-                                self._send_json(
-                                    200,
-                                    {
+
+                                def _run_episode_compile(cancel_token: Optional[Any] = None) -> Dict[str, Any]:
+                                    draft = compile_episode_prompts(
+                                        body,
+                                        channel_manifest=ch_manifest,
+                                        env=owner.env,
+                                        config=owner._config_override,
+                                        agy_runner_fn=owner._agy_runner_fn,
+                                        qwen_client_fn=owner._qwen_client_fn,
+                                        genai_client_fn=owner._genai_client_fn,
+                                        transport_fn=owner._transport_fn,
+                                        subprocess_fn=owner._subprocess_fn,
+                                        cancel_token=cancel_token,
+                                    )
+                                    published = None
+                                    if autopilot:
+                                        published = owner._get_channel_store().publish_episode_manifest(cid, draft)
+                                    return {
                                         "ok": True,
                                         "draft": draft,
                                         "autopilot": autopilot,
                                         "published_episode": published,
-                                    },
-                                )
+                                    }
+
+                                if bool(body.get("async", False)):
+                                    snap = owner.compile_jobs.submit(
+                                        _wrap_compile_worker(
+                                            lambda ctx: _run_episode_compile(cancel_token=ctx.cancel_token),
+                                            config=owner._config_override,
+                                            env=owner.env,
+                                        ),
+                                        kind="episode_compile",
+                                        provider_id=llm_kw["backend"],
+                                        model_id=llm_kw["model_id"],
+                                        metadata={"channel_id": cid},
+                                    )
+                                    self._send_json(
+                                        202,
+                                        {
+                                            "ok": True,
+                                            "async": True,
+                                            "compile_job_id": snap["compile_job_id"],
+                                            "state": snap["state"],
+                                            "job": snap,
+                                        },
+                                    )
+                                    return
+
+                                self._send_json(200, _run_episode_compile(cancel_token=None))
                                 return
 
                             if method == "POST" and subpath == "reroll-clip":
@@ -32174,11 +31176,13 @@ class FilmsLocalServer:
                                         f"Ref2VA clip reroll is not supported on Character Swap channel '{cid}'.",
                                         status_code=400,
                                     )
-                                from platodoom.channels import is_dialogue_track_locked, resolve_clip_voice_mode
+                                from platodoom.channels import assert_pure_native_video_audio
                                 from platodoom.episode_compiler import reroll_single_clip
 
                                 body = dict(self._read_json_body(max_bytes=MAX_EPISODE_JSON_BODY_BYTES))
+                                body.pop("timeout_sec", None)
                                 ch_manifest = build_default_channel_manifest(cid, env=owner.env)
+                                prefs_curr = get_channel_preferences(cid, env=owner.env)
                                 gcs_ready = bool(owner._get_gcs_status(probe_remote=False).get("ready"))
                                 store = owner._get_channel_store() if gcs_ready else None
                                 if gcs_ready and store is not None:
@@ -32208,15 +31212,35 @@ class FilmsLocalServer:
                                     )
                                     else None
                                 )
+                                assert_pure_native_video_audio(
+                                    voice_mode=body.get("voice_mode"),
+                                    voice_swap=body.get("voice_swap"),
+                                    voice_references=body.get("voice_references"),
+                                    voice_refs=body.get("voice_refs"),
+                                    voices=body.get("voices"),
+                                    dialogue_track=body.get("dialogue_track"),
+                                    prompt_texts=(
+                                        body.get("prompt") or "",
+                                        body.get("situation") or "",
+                                        body.get("instruction") or "",
+                                    ),
+                                    clip_index=req_clip_idx if req_clip_idx >= 1 else None,
+                                )
+                                if isinstance(target_clip_obj, Mapping):
+                                    assert_pure_native_video_audio(
+                                        voice_mode=target_clip_obj.get("voice_mode"),
+                                        voice_swap=target_clip_obj.get("voice_swap"),
+                                        voice_references=target_clip_obj.get("voice_references"),
+                                        voice_refs=target_clip_obj.get("voice_refs"),
+                                        voices=target_clip_obj.get("voices"),
+                                        dialogue_track=target_clip_obj.get("dialogue_track"),
+                                        prompt_texts=(
+                                            target_clip_obj.get("prompt") or "",
+                                            target_clip_obj.get("situation") or "",
+                                        ),
+                                        clip_index=req_clip_idx if req_clip_idx >= 1 else None,
+                                    )
                                 if isinstance(target_clip_obj, dict):
-                                    if "dialogue_track" in body:
-                                        target_clip_obj["dialogue_track"] = body.get("dialogue_track")
-                                    if "voice_mode" in body:
-                                        target_clip_obj["voice_mode"] = body.get("voice_mode")
-                                    if "voice_swap" in body:
-                                        target_clip_obj["voice_swap"] = body.get("voice_swap")
-                                    if "room_acoustics_preset" in body:
-                                        target_clip_obj["room_acoustics_preset"] = body.get("room_acoustics_preset")
                                     if "situation" in body and body.get("situation") is not None:
                                         sit_str = str(body.get("situation") or "").strip()
                                         target_clip_obj["situation"] = sit_str
@@ -32224,28 +31248,6 @@ class FilmsLocalServer:
                                             body["instruction"] = sit_str
                                         if sit_str and not bool(body.get("level2_enabled", True)) and not str(body.get("prompt") or "").strip():
                                             body["prompt"] = sit_str
-                                target_is_dialogue_locked = (
-                                    (isinstance(target_clip_obj, Mapping) and is_dialogue_track_locked(target_clip_obj.get("dialogue_track")))
-                                    or is_dialogue_track_locked(body.get("dialogue_track"))
-                                )
-                                target_voice_mode = resolve_clip_voice_mode(
-                                    body.get("voice_mode") if "voice_mode" in body else (target_clip_obj.get("voice_mode") if isinstance(target_clip_obj, Mapping) else None),
-                                    visual_references=(target_clip_obj.get("references") or ()) if isinstance(target_clip_obj, Mapping) else (),
-                                    voice_references=() if target_is_dialogue_locked else ((target_clip_obj.get("voice_references") or ()) if isinstance(target_clip_obj, Mapping) else ()),
-                                    dialogue_track=body.get("dialogue_track") if "dialogue_track" in body else (target_clip_obj.get("dialogue_track") if isinstance(target_clip_obj, Mapping) else None),
-                                    voice_swap=body.get("voice_swap") if "voice_swap" in body else (target_clip_obj.get("voice_swap") if isinstance(target_clip_obj, Mapping) else None),
-                                )
-                                target_is_studio_voice = target_is_dialogue_locked or target_voice_mode in ("voice_swap", "precision_override")
-                                if target_is_studio_voice and isinstance(target_clip_obj, dict):
-                                    target_clip_obj["voice_references"] = []
-                                    target_clip_obj["dialogue_mode"] = "dialogue_allowed"
-                                    if target_is_dialogue_locked and target_voice_mode == "precision_override":
-                                        # Ensure reroll_single_clip pre-validation relaxes outgoing voice_mode
-                                        # alongside dialogue_track while restoring both from request body.
-                                        body.setdefault("voice_mode", "precision_override")
-                                        if "dialogue_track" not in body and isinstance(target_clip_obj.get("dialogue_track"), Mapping):
-                                            body["dialogue_track"] = copy.deepcopy(dict(target_clip_obj["dialogue_track"]))
-                                        target_clip_obj["needs_recompile"] = True
                                 if gcs_ready and store is not None:
                                     target_clip_has_refs = bool(
                                         isinstance(target_clip_obj, Mapping) and target_clip_obj.get("references")
@@ -32260,7 +31262,6 @@ class FilmsLocalServer:
                                         and not target_clip_has_refs
                                     ):
                                         try:
-                                            prefs_curr = get_channel_preferences(cid, env=owner.env)
                                             excl_items = set(prefs_curr.get("excluded_item_ids") or [])
                                             alist = store.list_reference_files(category="assets")
                                             raw_assets = list((alist.get("categories") or {}).get("assets") or [])
@@ -32271,38 +31272,52 @@ class FilmsLocalServer:
                                             ]
                                         except Exception:
                                             pass
-                                    has_draft_voices = bool(
-                                        isinstance(draft_assets, Mapping) and (draft_assets.get("voices") or [])
+                                llm_kw = _extract_universal_llm_kwargs(body, prefs=prefs_curr, owner=owner, default_backend="auto")
+                                body["compiler_backend"] = llm_kw["backend"]
+                                body["backend"] = llm_kw["backend"]
+                                for k_u in ("preset", "base_url", "model_id", "api_key", "thinking", "manual_wire_protocol"):
+                                    if llm_kw.get(k_u) is not None:
+                                        body[k_u] = llm_kw[k_u]
+
+                                def _run_reroll_clip(cancel_token: Optional[Any] = None) -> Dict[str, Any]:
+                                    return reroll_single_clip(
+                                        body,
+                                        channel_manifest=ch_manifest,
+                                        env=owner.env,
+                                        config=owner._config_override,
+                                        agy_runner_fn=owner._agy_runner_fn,
+                                        qwen_client_fn=owner._qwen_client_fn,
+                                        genai_client_fn=owner._genai_client_fn,
+                                        transport_fn=owner._transport_fn,
+                                        subprocess_fn=owner._subprocess_fn,
+                                        cancel_token=cancel_token,
                                     )
-                                    target_has_explicit_voices_key = isinstance(target_clip_obj, Mapping) and (
-                                        "voice_references" in target_clip_obj
+
+                                if bool(body.get("async", False)):
+                                    snap = owner.compile_jobs.submit(
+                                        _wrap_compile_worker(
+                                            lambda ctx: _run_reroll_clip(cancel_token=ctx.cancel_token),
+                                            config=owner._config_override,
+                                            env=owner.env,
+                                        ),
+                                        kind="reroll_clip",
+                                        provider_id=llm_kw["backend"],
+                                        model_id=llm_kw["model_id"],
+                                        metadata={"channel_id": cid, "clip_index": req_clip_idx},
                                     )
-                                    if (
-                                        "voices" not in body
-                                        and not has_draft_voices
-                                        and not target_has_explicit_voices_key
-                                        and not target_is_studio_voice
-                                    ):
-                                        try:
-                                            vlist = store.list_reference_files(
-                                                category="voices",
-                                                include_voices=True,
-                                            )
-                                            raw_voices = list((vlist.get("categories") or {}).get("voices") or [])
-                                            body["voices"] = [
-                                                {**v, "selected": False}
-                                                for v in raw_voices
-                                                if isinstance(v, dict)
-                                            ]
-                                        except Exception:
-                                            pass
-                                res = reroll_single_clip(
-                                    body,
-                                    channel_manifest=ch_manifest,
-                                    env=owner.env,
-                                    agy_runner_fn=owner._agy_runner_fn,
-                                    qwen_client_fn=owner._qwen_client_fn,
-                                )
+                                    self._send_json(
+                                        202,
+                                        {
+                                            "ok": True,
+                                            "async": True,
+                                            "compile_job_id": snap["compile_job_id"],
+                                            "state": snap["state"],
+                                            "job": snap,
+                                        },
+                                    )
+                                    return
+
+                                res = _run_reroll_clip(cancel_token=None)
                                 self._send_json(200, res)
                                 return
 
@@ -32315,6 +31330,19 @@ class FilmsLocalServer:
                                     )
                                 body = self._read_json_body(max_bytes=MAX_EPISODE_JSON_BODY_BYTES)
                                 manifest_obj = body.get("episode") or body.get("draft") or body.get("manifest") or body
+                                if isinstance(manifest_obj, Mapping):
+                                    eff_pub_rp = _resolve_episode_route_render_profile(
+                                        manifest_obj,
+                                        requested_profile=manifest_obj.get("render_profile"),
+                                        steps=None,
+                                        channel_id=cid,
+                                        env=owner.env,
+                                        reject_stale=True,
+                                    )
+                                    manifest_obj = _stamp_manifest_per_clip_realism_lora(
+                                        manifest_obj,
+                                        render_profile=eff_pub_rp,
+                                    )
                                 res = owner._get_channel_store().publish_episode_manifest(cid, manifest_obj)
                                 self._send_json(200, res)
                                 return
@@ -32333,6 +31361,620 @@ class FilmsLocalServer:
                                 )
                                 return
 
+                            # --- FS-050 Part 6: Parallel Live Director Production Room Routes ---
+                            if subpath == "director/continuity" and method == "GET":
+                                from platodoom.director_tools import ChapterWorkspace, resolve_director_user_home
+                                from platodoom.llm_providers import collect_configured_secrets, redact_llm_payload
+
+                                user_home = resolve_director_user_home(owner.env)
+                                probe_ws = ChapterWorkspace(cid, "continuity_probe", user_home=user_home, env=owner.env, create_dirs=False)
+                                continuity_doc = probe_ws.load_channel_continuity()
+                                prior_chapters = probe_ws.list_prior_chapters()
+                                extra_sec = collect_configured_secrets(config=owner._config_override, env=owner.env)
+                                self._send_json(
+                                    200,
+                                    redact_llm_payload(
+                                        {
+                                            "ok": True,
+                                            "channel_id": cid,
+                                            "continuity": continuity_doc,
+                                            "prior_chapters": prior_chapters,
+                                        },
+                                        extra_secrets=extra_sec,
+                                    ),
+                                )
+                                return
+
+                            if subpath == "director/chapters" and method == "GET":
+                                from platodoom.director_tools import resolve_director_user_home
+                                from platodoom.llm_providers import collect_configured_secrets, redact_llm_payload
+
+                                user_home = resolve_director_user_home(owner.env)
+                                ch_dir = (user_home / "films" / "director" / cid).resolve()
+                                chapters_by_id: Dict[str, Dict[str, Any]] = {}
+                                if ch_dir.is_dir():
+                                    for child in sorted(ch_dir.iterdir()):
+                                        if not child.is_dir() or child.name.startswith("."):
+                                            continue
+                                        cf = child / "chapter.json"
+                                        if not cf.is_file():
+                                            continue
+                                        try:
+                                            cdoc = json.loads(cf.read_text(encoding="utf-8"))
+                                        except Exception:
+                                            cdoc = {}
+                                        chap_id = str(cdoc.get("chapter_id") or child.name)
+                                        chapters_by_id[chap_id] = {
+                                            "chapter_id": chap_id,
+                                            "status": str(cdoc.get("status") or "initialized"),
+                                            "compile_job_id": None,
+                                            "active_worker_count": 0,
+                                            "updated_at": cdoc.get("updated_at") or cdoc.get("created_at") or "",
+                                            "episode_id": cdoc.get("episode_id"),
+                                            "direct_context_mode": bool(cdoc.get("direct_context_mode", False)),
+                                        }
+                                with owner._director_rooms_lock:
+                                    for (r_cid, r_chap), entry in owner._director_rooms.items():
+                                        if r_cid != cid:
+                                            continue
+                                        rm = entry.get("room")
+                                        try:
+                                            insp = rm.inspect_workspace() if rm is not None else {}
+                                        except Exception:
+                                            insp = {}
+                                        rec = chapters_by_id.setdefault(
+                                            r_chap,
+                                            {
+                                                "chapter_id": r_chap,
+                                                "status": "running",
+                                                "updated_at": entry.get("created_at") or "",
+                                            },
+                                        )
+                                        rec["status"] = str(insp.get("status") or rec.get("status") or "running")
+                                        rec["compile_job_id"] = entry.get("compile_job_id")
+                                        rec["active_worker_count"] = int(insp.get("active_worker_count") or 0)
+                                sorted_chaps = sorted(
+                                    chapters_by_id.values(),
+                                    key=lambda item: (str(item.get("updated_at") or ""), str(item.get("chapter_id") or "")),
+                                    reverse=True,
+                                )
+                                extra_sec = collect_configured_secrets(config=owner._config_override, env=owner.env)
+                                self._send_json(
+                                    200,
+                                    redact_llm_payload(
+                                        {"ok": True, "channel_id": cid, "chapters": sorted_chaps},
+                                        extra_secrets=extra_sec,
+                                    ),
+                                )
+                                return
+
+                            if subpath == "director/rooms" and method == "POST":
+                                if ch_kind == CHANNEL_KIND_CHARACTER_SWAP:
+                                    raise FilmsValidationError(
+                                        "CHANNEL_KIND_MISMATCH",
+                                        f"Director Production Room is only supported on Ref2VA Episode channels (channel '{cid}' is a Character Swap channel).",
+                                        status_code=400,
+                                    )
+                                from platodoom.director_room import DirectorProductionRoom
+                                from platodoom.director_tools import (
+                                    resolve_director_user_home,
+                                    validate_scoped_identifier,
+                                )
+
+                                body = dict(self._read_json_body(max_bytes=MAX_EPISODE_JSON_BODY_BYTES))
+                                source_text = str(body.get("source_text") or "").strip()
+                                if not source_text:
+                                    raise FilmsValidationError(
+                                        "INVALID_SOURCE_TEXT",
+                                        "source_text is required to launch a Director Production Room.",
+                                        status_code=400,
+                                    )
+                                raw_chap_id = str(body.get("chapter_id") or "").strip()
+                                if not raw_chap_id:
+                                    raw_chap_id = f"ch_{time.strftime('%Y%m%d_%H%M%S', time.gmtime())}_{secrets.token_hex(3)}"
+                                chap_id = validate_scoped_identifier(raw_chap_id, kind="chapter_id")
+
+                                prefs_curr = get_channel_preferences(cid, env=owner.env)
+                                ch_manifest = build_default_channel_manifest(cid, env=owner.env)
+                                gcs_ready = bool(owner._get_gcs_status(probe_remote=False).get("ready"))
+                                auto_roster: List[Dict[str, Any]] = []
+                                if gcs_ready:
+                                    try:
+                                        ch_assets = owner._get_channel_store().list_channel_assets(cid, env=owner.env)
+                                        if isinstance(ch_assets.get("channel_manifest"), Mapping):
+                                            ch_manifest = dict(ch_assets["channel_manifest"])
+                                        for p_item in (ch_assets.get("people") or []):
+                                            if isinstance(p_item, Mapping):
+                                                auto_roster.append(dict(p_item))
+                                    except Exception:
+                                        pass
+
+                                ch_identity = str(
+                                    body.get("channel_identity")
+                                    or ch_manifest.get("display_title")
+                                    or ch_manifest.get("identity_markdown")
+                                    or cid
+                                ).strip()
+                                ch_aesthetic = str(
+                                    body.get("channel_aesthetic")
+                                    or ch_manifest.get("aesthetics_markdown")
+                                    or ch_manifest.get("aesthetic_vibe")
+                                    or prefs_curr.get("aesthetic_vibe")
+                                    or "cinematic photorealism"
+                                ).strip()
+                                ch_roster = body.get("channel_roster") if isinstance(body.get("channel_roster"), list) else auto_roster
+                                ep_guests = body.get("episode_guests") if isinstance(body.get("episode_guests"), list) else []
+                                auto_create_assets = body.get("auto_create_assets") if isinstance(body.get("auto_create_assets"), Mapping) else None
+                                direct_ctx = bool(body.get("direct_context_mode", False))
+                                eff_ar = str(body.get("aspect_ratio") or prefs_curr.get("aspect_ratio") or "9:16")
+                                eff_vs = body.get("visual_style") if isinstance(body.get("visual_style"), Mapping) else None
+                                eff_rp = str(
+                                    body.get("render_profile")
+                                    or (
+                                        prefs_curr["sticky_render_profile"].get("profile_id")
+                                        if isinstance(prefs_curr.get("sticky_render_profile"), Mapping)
+                                        else "realism_30step"
+                                    )
+                                    or "realism_30step"
+                                )
+                                max_rev = int(body.get("max_revisions") or 3)
+                                max_workers = int(body["max_workers"]) if body.get("max_workers") not in (None, "") else None
+
+                                llm_kw = _extract_universal_llm_kwargs(body, prefs=prefs_curr, owner=owner, default_backend="auto")
+                                user_home = resolve_director_user_home(owner.env)
+                                ctx_holder: Dict[str, Any] = {"ctx": None}
+
+                                def _forward_room_event(ev: Dict[str, Any]) -> None:
+                                    c_ref = ctx_holder.get("ctx")
+                                    if c_ref is not None:
+                                        try:
+                                            ev_type = str(ev.get("type") or ev.get("event") or "director_event")
+                                            c_ref.emit_event(ev_type, ev)
+                                        except Exception:
+                                            pass
+
+                                room = DirectorProductionRoom(
+                                    channel_id=cid,
+                                    chapter_id=chap_id,
+                                    source_text=source_text,
+                                    channel_identity=ch_identity,
+                                    channel_aesthetic=ch_aesthetic,
+                                    channel_roster=ch_roster,
+                                    episode_guests=ep_guests,
+                                    auto_create_assets=auto_create_assets,
+                                    aspect_ratio=eff_ar,
+                                    visual_style=eff_vs,
+                                    render_profile=eff_rp,
+                                    direct_context_mode=direct_ctx,
+                                    max_revisions=max_rev,
+                                    max_workers=max_workers,
+                                    event_callback=_forward_room_event,
+                                    cancel_token=None,
+                                    user_home=user_home,
+                                    gcs_store=owner._get_gcs_store() if gcs_ready else None,
+                                    llm_kwargs=llm_kw,
+                                )
+
+                                def _run_director_room(ctx: Any) -> Dict[str, Any]:
+                                    ctx_holder["ctx"] = ctx
+                                    room.cancel_token = ctx.cancel_token
+                                    return room.run()
+
+                                snap = owner.compile_jobs.submit(
+                                    _wrap_compile_worker(
+                                        _run_director_room,
+                                        config=owner._config_override,
+                                        env=owner.env,
+                                    ),
+                                    kind="director_room",
+                                    provider_id=llm_kw["backend"],
+                                    model_id=llm_kw["model_id"],
+                                    metadata={
+                                        "channel_id": cid,
+                                        "chapter_id": chap_id,
+                                        "direct_context_mode": direct_ctx,
+                                    },
+                                )
+                                with owner._director_rooms_lock:
+                                    owner._director_rooms[(cid, chap_id)] = {
+                                        "room": room,
+                                        "compile_job_id": snap["compile_job_id"],
+                                        "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                    }
+                                self._send_json(
+                                    202,
+                                    {
+                                        "ok": True,
+                                        "channel_id": cid,
+                                        "chapter_id": chap_id,
+                                        "compile_job_id": snap["compile_job_id"],
+                                        "status": "running",
+                                        "direct_context_mode": direct_ctx,
+                                        "job": snap,
+                                    },
+                                )
+                                return
+
+                            dir_room_m = re.fullmatch(r"director/rooms/([^/]+)(?:/(edit|cancel|phase2/manifest|phase2/reconcile|phase2/reroll|phase3/compile))?", subpath)
+                            if dir_room_m:
+                                from platodoom.director_tools import DirectorToolError, list_messages
+                                from platodoom.llm_providers import collect_configured_secrets, redact_llm_payload
+
+                                chap_id = urllib.parse.unquote(dir_room_m.group(1)).strip()
+                                dir_act = dir_room_m.group(2) or ""
+                                extra_sec = collect_configured_secrets(config=owner._config_override, env=owner.env)
+
+                                if method == "GET" and dir_act == "":
+                                    room, jid = owner._get_or_open_director_room(cid, chap_id)
+                                    kind_q = str(query.get("kind") or "").strip() or None
+                                    rec_id_q = str(query.get("record_id") or "").strip() or None
+                                    raw_since = str(query.get("since_seq") or "0").strip()
+                                    try:
+                                        since_seq = max(0, int(raw_since))
+                                    except ValueError:
+                                        since_seq = 0
+                                    ws_snap = room.inspect_workspace(kind=kind_q, record_id=rec_id_q)
+                                    msgs_res = list_messages(room.workspace)
+                                    job_snap = owner.compile_jobs.get_job(jid, since_seq=since_seq) if jid else None
+                                    continuity_doc = room.workspace.load_channel_continuity()
+                                    p2_manifest = None
+                                    try:
+                                        wd_rec = room.workspace.read_record("world_deltas")
+                                        if isinstance(wd_rec.get("phase2_manifest"), Mapping) and wd_rec["phase2_manifest"]:
+                                            p2_manifest = _enrich_phase2_manifest_for_ui(wd_rec["phase2_manifest"])
+                                    except DirectorToolError:
+                                        p2_manifest = None
+                                    self._send_json(
+                                        200,
+                                        redact_llm_payload(
+                                            {
+                                                "ok": True,
+                                                "channel_id": cid,
+                                                "chapter_id": chap_id,
+                                                "compile_job_id": jid,
+                                                "workspace": ws_snap,
+                                                "messages": msgs_res.get("messages") or [],
+                                                "compile_job": job_snap,
+                                                "phase2_manifest": p2_manifest,
+                                                "continuity": continuity_doc,
+                                            },
+                                            extra_secrets=extra_sec,
+                                        ),
+                                    )
+                                    return
+
+                                if method == "POST" and dir_act == "edit":
+                                    body = self._read_json_body(max_bytes=MAX_EPISODE_JSON_BODY_BYTES)
+                                    room, _jid = owner._get_or_open_director_room(cid, chap_id)
+                                    kind_e = str(body.get("kind") or "").strip()
+                                    rec_id_e = body.get("record_id")
+                                    if isinstance(rec_id_e, str):
+                                        rec_id_e = rec_id_e.strip() or None
+                                    updated_payload = (
+                                        body.get("updated_payload")
+                                        if isinstance(body.get("updated_payload"), Mapping)
+                                        else body.get("payload")
+                                    )
+                                    if not isinstance(updated_payload, Mapping):
+                                        raise FilmsValidationError(
+                                            "INVALID_PAYLOAD",
+                                            "payload (or updated_payload) must be a JSON object.",
+                                            status_code=400,
+                                        )
+                                    raw_ev = body.get("expected_version")
+                                    exp_ver = int(raw_ev) if raw_ev is not None and raw_ev != "" else None
+                                    edit_res = room.operator_edit_artifact(
+                                        kind_e,
+                                        rec_id_e,
+                                        updated_payload,
+                                        expected_version=exp_ver,
+                                    )
+                                    edited_meta = edit_res.get("edited") if isinstance(edit_res.get("edited"), Mapping) else {}
+                                    self._send_json(
+                                        200,
+                                        redact_llm_payload(
+                                            {
+                                                "ok": True,
+                                                "channel_id": cid,
+                                                "chapter_id": chap_id,
+                                                "kind": edited_meta.get("kind") or kind_e,
+                                                "record_id": edited_meta.get("record_id") if "record_id" in edited_meta else rec_id_e,
+                                                "version": edited_meta.get("version") or (edit_res.get("record") or {}).get("version"),
+                                                "edited": edited_meta,
+                                                "record": edit_res.get("record"),
+                                                "invalidated": edit_res.get("invalidated") or [],
+                                            },
+                                            extra_secrets=extra_sec,
+                                        ),
+                                    )
+                                    return
+
+                                if method == "POST" and dir_act == "cancel":
+                                    body = self._read_json_body() if int(self.headers.get("Content-Length") or 0) > 0 else {}
+                                    reason = str(body.get("reason") or "operator_cancelled").strip() or "operator_cancelled"
+                                    room, jid = owner._get_or_open_director_room(cid, chap_id)
+                                    cancel_res = room.cancel(reason=reason)
+                                    if jid:
+                                        try:
+                                            owner.compile_jobs.cancel_job(jid, reason=reason)
+                                        except Exception:
+                                            pass
+                                    self._send_json(
+                                        200,
+                                        redact_llm_payload(
+                                            {
+                                                "ok": True,
+                                                "channel_id": cid,
+                                                "chapter_id": chap_id,
+                                                "compile_job_id": jid,
+                                                "status": "cancelled",
+                                                "reason": reason,
+                                                "committed_inventory": cancel_res.get("committed_inventory"),
+                                            },
+                                            extra_secrets=extra_sec,
+                                        ),
+                                    )
+                                    return
+
+                                if method == "POST" and dir_act == "phase2/manifest":
+                                    from platodoom.world_deltas import build_phase2_manifest
+
+                                    body = self._read_json_body() if int(self.headers.get("Content-Length") or 0) > 0 else {}
+                                    room, _jid = owner._get_or_open_director_room(cid, chap_id)
+                                    p2 = build_phase2_manifest(
+                                        room.workspace,
+                                        visual_style=body.get("visual_style") if isinstance(body.get("visual_style"), Mapping) else None,
+                                        aspect_ratio=body.get("aspect_ratio"),
+                                        resolution_tier=str(body.get("resolution_tier") or "2k"),
+                                        act_promotions=body.get("act_promotions") or (),
+                                        persist=bool(body.get("persist", True)),
+                                    )
+                                    self._send_json(
+                                        200,
+                                        redact_llm_payload(
+                                            {
+                                                "ok": True,
+                                                "channel_id": cid,
+                                                "chapter_id": chap_id,
+                                                "phase2_manifest": _enrich_phase2_manifest_for_ui(p2),
+                                            },
+                                            extra_secrets=extra_sec,
+                                        ),
+                                    )
+                                    return
+
+                                if method == "POST" and dir_act == "phase2/reconcile":
+                                    from platodoom.world_deltas import (
+                                        build_phase2_manifest,
+                                        reconcile_phase2_manifest_against_gcs,
+                                    )
+
+                                    body = self._read_json_body() if int(self.headers.get("Content-Length") or 0) > 0 else {}
+                                    room, _jid = owner._get_or_open_director_room(cid, chap_id)
+                                    try:
+                                        wd_doc = room.workspace.read_record("world_deltas")
+                                    except DirectorToolError:
+                                        wd_doc = {}
+                                    raw_manifest = wd_doc.get("phase2_manifest") if isinstance(wd_doc.get("phase2_manifest"), Mapping) else None
+                                    if not raw_manifest:
+                                        raw_manifest = build_phase2_manifest(room.workspace, persist=True)
+                                    rec_res = reconcile_phase2_manifest_against_gcs(
+                                        raw_manifest,
+                                        gcs_store=owner._get_gcs_store(),
+                                        image_studio_store=owner._get_image_studio_store(),
+                                        reconcile_subbatch_2=bool(body.get("reconcile_subbatch_2", True)),
+                                    )
+                                    updated_manifest = rec_res.get("manifest") or raw_manifest
+                                    try:
+                                        wd_latest = room.workspace.read_record("world_deltas")
+                                        wd_latest["phase2_manifest"] = updated_manifest
+                                        room.workspace.write_record(
+                                            "world_deltas",
+                                            wd_latest,
+                                            expected_version=int(wd_latest.get("version") or 0),
+                                        )
+                                    except Exception:
+                                        pass
+                                    self._send_json(
+                                        200,
+                                        redact_llm_payload(
+                                            {
+                                                "ok": True,
+                                                "channel_id": cid,
+                                                "chapter_id": chap_id,
+                                                "already_promoted": rec_res.get("already_promoted") or [],
+                                                "promoted_from_orphaned_output": rec_res.get("promoted_from_orphaned_output") or [],
+                                                "pending_subbatch_1": rec_res.get("pending_subbatch_1") or [],
+                                                "pending_subbatch_2": rec_res.get("pending_subbatch_2") or [],
+                                                "live_generations": rec_res.get("live_generations") or {},
+                                                "variant_ref_remap": rec_res.get("variant_ref_remap") or {},
+                                                "phase2_manifest": _enrich_phase2_manifest_for_ui(updated_manifest),
+                                            },
+                                            extra_secrets=extra_sec,
+                                        ),
+                                    )
+                                    return
+
+                                if method == "POST" and dir_act == "phase2/reroll":
+                                    from platodoom.gcs_storage import encode_object_id
+                                    from platodoom.world_deltas import reroll_phase2_asset_and_cascade
+
+                                    body = dict(self._read_json_body(max_bytes=MAX_EPISODE_JSON_BODY_BYTES))
+                                    target_ref_id = str(body.get("target_ref_id") or "").strip()
+                                    if not target_ref_id:
+                                        raise FilmsValidationError(
+                                            "INVALID_TARGET_REF_ID",
+                                            "target_ref_id is required to warm re-roll a Phase 2 asset.",
+                                            status_code=400,
+                                        )
+                                    prefs_curr = get_channel_preferences(cid, env=owner.env)
+                                    llm_kw = _extract_universal_llm_kwargs(body, prefs=prefs_curr, owner=owner, default_backend="auto")
+                                    room, _jid = owner._get_or_open_director_room(cid, chap_id, llm_kwargs=llm_kw)
+                                    override_brief = body.get("override_visual_brief")
+                                    if isinstance(override_brief, str):
+                                        override_brief = override_brief.strip() or None
+
+                                    def _run_phase2_reroll(cancel_token: Optional[Any] = None) -> Dict[str, Any]:
+                                        wait_fn = (
+                                            owner._director_wait_for_job_fn
+                                            if owner._director_wait_for_job_fn is not None
+                                            else (lambda job_id: owner._default_director_wait_for_job(job_id, cancel_token=cancel_token))
+                                        )
+                                        rr = reroll_phase2_asset_and_cascade(
+                                            room.workspace,
+                                            target_ref_id=target_ref_id,
+                                            gcs_store=owner._get_gcs_store(),
+                                            image_studio_store=owner._get_image_studio_store(),
+                                            wait_for_job_fn=wait_fn,
+                                            override_visual_brief=override_brief,
+                                            compiler_kwargs=llm_kw,
+                                            cancel_token=cancel_token,
+                                        )
+                                        paths_to_bust: List[str] = []
+                                        rt = rr.get("rerolled_target")
+                                        if isinstance(rt, Mapping):
+                                            p = str(rt.get("destination_object_path") or rt.get("object_path") or "").strip()
+                                            if p:
+                                                paths_to_bust.append(p)
+                                        for rv in rr.get("rerendered_variants") or ():
+                                            if isinstance(rv, Mapping):
+                                                p = str(rv.get("destination_object_path") or rv.get("object_path") or "").strip()
+                                                if p:
+                                                    paths_to_bust.append(p)
+                                        for p_bust in paths_to_bust:
+                                            owner.thumbnail_cache.invalidate_file(p_bust)
+                                            owner.thumbnail_cache.invalidate_file(encode_object_id(p_bust))
+                                        p2_after = None
+                                        try:
+                                            wd_after = room.workspace.read_record("world_deltas")
+                                            if isinstance(wd_after.get("phase2_manifest"), Mapping):
+                                                p2_after = _enrich_phase2_manifest_for_ui(wd_after["phase2_manifest"])
+                                        except Exception:
+                                            pass
+                                        out_rr = dict(rr)
+                                        out_rr["channel_id"] = cid
+                                        out_rr["chapter_id"] = chap_id
+                                        out_rr["phase2_manifest"] = p2_after
+                                        return out_rr
+
+                                    if bool(body.get("async", False)):
+                                        snap = owner.compile_jobs.submit(
+                                            _wrap_compile_worker(
+                                                lambda ctx: _run_phase2_reroll(cancel_token=ctx.cancel_token),
+                                                config=owner._config_override,
+                                                env=owner.env,
+                                            ),
+                                            kind="director_phase2_reroll",
+                                            provider_id=llm_kw["backend"],
+                                            model_id=llm_kw["model_id"],
+                                            metadata={"channel_id": cid, "chapter_id": chap_id, "target_ref_id": target_ref_id},
+                                        )
+                                        self._send_json(
+                                            202,
+                                            {
+                                                "ok": True,
+                                                "async": True,
+                                                "compile_job_id": snap["compile_job_id"],
+                                                "state": snap["state"],
+                                                "job": snap,
+                                            },
+                                        )
+                                        return
+
+                                    self._send_json(
+                                        200,
+                                        redact_llm_payload(_run_phase2_reroll(cancel_token=None), extra_secrets=extra_sec),
+                                    )
+                                    return
+
+                                if method == "POST" and dir_act == "phase3/compile":
+                                    from platodoom.director_room import (
+                                        build_director_gpu_lock_hooks,
+                                        build_tier2_shot_director_repair_fn,
+                                    )
+                                    from platodoom.world_deltas import compile_chapter_episode
+
+                                    body = dict(self._read_json_body(max_bytes=MAX_EPISODE_JSON_BODY_BYTES)) if int(self.headers.get("Content-Length") or 0) > 0 else {}
+                                    prefs_curr = get_channel_preferences(cid, env=owner.env)
+                                    llm_kw = _extract_universal_llm_kwargs(body, prefs=prefs_curr, owner=owner, default_backend="auto")
+                                    room, _jid = owner._get_or_open_director_room(cid, chap_id, llm_kwargs=llm_kw)
+                                    ep_id_req = str(body.get("episode_id") or "").strip() or None
+                                    enqueue_flag = bool(body.get("enqueue", False))
+                                    commit_cont = bool(body.get("commit_continuity", True))
+
+                                    def _run_phase3_compile(cancel_token: Optional[Any] = None) -> Dict[str, Any]:
+                                        gcs_st = owner._get_gcs_store()
+                                        hooks = build_director_gpu_lock_hooks(
+                                            gcs=gcs_st,
+                                            env=owner.env,
+                                            config=owner._config_override,
+                                            channel_id=cid,
+                                            chapter_id=chap_id,
+                                            health_probe_fn=owner._colab_health_probe_fn,
+                                        )
+                                        enq_cb = None
+                                        if enqueue_flag:
+                                            from platodoom.batch_queue import enqueue_studio_episode_job
+
+                                            ch_store = owner._get_channel_store()
+                                            enq_cb = lambda ep_m: enqueue_studio_episode_job(
+                                                ch_store,
+                                                cid,
+                                                ep_m,
+                                                source="director_room",
+                                                on_duplicate="return",
+                                            )
+                                        repair_factory = lambda sid, shid: build_tier2_shot_director_repair_fn(
+                                            room, scene_id=sid, shot_id=shid
+                                        )
+                                        p3_llm_kw = dict(llm_kw)
+                                        p3_llm_kw["compiler_backend"] = p3_llm_kw.pop("backend", "auto")
+                                        comp_res = compile_chapter_episode(
+                                            room.workspace,
+                                            gcs_store=gcs_st,
+                                            episode_id=ep_id_req,
+                                            director_repair_factory=repair_factory,
+                                            gpu_lock_hooks=hooks,
+                                            compiler_kwargs=p3_llm_kw,
+                                            cancel_token=cancel_token,
+                                            enqueue_fn=enq_cb,
+                                            commit_continuity=commit_cont,
+                                        )
+                                        out_c = dict(comp_res)
+                                        out_c["channel_id"] = cid
+                                        out_c["chapter_id"] = chap_id
+                                        return out_c
+
+                                    if bool(body.get("async", False)):
+                                        snap = owner.compile_jobs.submit(
+                                            _wrap_compile_worker(
+                                                lambda ctx: _run_phase3_compile(cancel_token=ctx.cancel_token),
+                                                config=owner._config_override,
+                                                env=owner.env,
+                                            ),
+                                            kind="director_phase3_compile",
+                                            provider_id=llm_kw["backend"],
+                                            model_id=llm_kw["model_id"],
+                                            metadata={"channel_id": cid, "chapter_id": chap_id},
+                                        )
+                                        self._send_json(
+                                            202,
+                                            {
+                                                "ok": True,
+                                                "async": True,
+                                                "compile_job_id": snap["compile_job_id"],
+                                                "state": snap["state"],
+                                                "job": snap,
+                                            },
+                                        )
+                                        return
+
+                                    self._send_json(
+                                        200,
+                                        redact_llm_payload(_run_phase3_compile(cancel_token=None), extra_secrets=extra_sec),
+                                    )
+                                    return
+
                             # 5b. Character Swap (Video-to-Video) Channel Endpoints
                             if method == "POST" and subpath == "swap/compile":
                                 if ch_kind != CHANNEL_KIND_CHARACTER_SWAP:
@@ -32345,12 +31987,56 @@ class FilmsLocalServer:
 
                                 body = dict(self._read_json_body())
                                 body["channel_id"] = cid
-                                compiled = compile_character_swap_prompt(
-                                    body,
-                                    env=owner.env,
-                                    agy_runner_fn=owner._agy_runner_fn,
-                                    qwen_client_fn=owner._qwen_client_fn,
-                                )
+                                body.pop("timeout_sec", None)
+                                prefs_curr = get_channel_preferences(cid, env=owner.env)
+                                llm_kw = _extract_universal_llm_kwargs(body, prefs=prefs_curr, owner=owner, default_backend="auto")
+                                body["compiler_backend"] = llm_kw["backend"]
+                                body["backend"] = llm_kw["backend"]
+
+                                def _run_swap_compile(cancel_token: Optional[Any] = None) -> Dict[str, Any]:
+                                    return compile_character_swap_prompt(
+                                        body,
+                                        env=owner.env,
+                                        config=owner._config_override,
+                                        preset=llm_kw["preset"],
+                                        base_url=llm_kw["base_url"],
+                                        model_id=llm_kw["model_id"],
+                                        api_key=llm_kw["api_key"],
+                                        thinking=llm_kw["thinking"],
+                                        manual_wire_protocol=llm_kw["manual_wire_protocol"],
+                                        cancel_token=cancel_token,
+                                        transport_fn=owner._transport_fn,
+                                        subprocess_fn=owner._subprocess_fn,
+                                        agy_runner_fn=owner._agy_runner_fn,
+                                        qwen_client_fn=owner._qwen_client_fn,
+                                        genai_client_fn=owner._genai_client_fn,
+                                    )
+
+                                if bool(body.get("async", False)):
+                                    snap = owner.compile_jobs.submit(
+                                        _wrap_compile_worker(
+                                            lambda ctx: _run_swap_compile(cancel_token=ctx.cancel_token),
+                                            config=owner._config_override,
+                                            env=owner.env,
+                                        ),
+                                        kind="swap_compile",
+                                        provider_id=llm_kw["backend"],
+                                        model_id=llm_kw["model_id"],
+                                        metadata={"channel_id": cid},
+                                    )
+                                    self._send_json(
+                                        202,
+                                        {
+                                            "ok": True,
+                                            "async": True,
+                                            "compile_job_id": snap["compile_job_id"],
+                                            "state": snap["state"],
+                                            "job": snap,
+                                        },
+                                    )
+                                    return
+
+                                compiled = _run_swap_compile(cancel_token=None)
                                 self._send_json(200, compiled)
                                 return
 
@@ -32586,6 +32272,10 @@ class FilmsLocalServer:
                                             env=owner.env,
                                             reject_stale=True,
                                         )
+                                        inline_manifest = _stamp_manifest_per_clip_realism_lora(
+                                            inline_manifest,
+                                            render_profile=eff_rp_launch,
+                                        )
                                     elif body.get("episode_id"):
                                         ep_id_chk = str(body.get("episode_id") or "").strip()
                                         if ep_id_chk:
@@ -32700,20 +32390,26 @@ class FilmsLocalServer:
                                     else:
                                         ep_manifest = copy.deepcopy(body)
                                     ep_manifest["channel_id"] = cid
-                                    _inspect_episode_voice_and_staleness(ep_manifest, reject_stale=True)
+                                    eff_enq_rp = _resolve_episode_route_render_profile(
+                                        ep_manifest,
+                                        requested_profile=(
+                                            body.get("render_profile")
+                                            or body.get("profile_id")
+                                            or ep_manifest.get("render_profile")
+                                        ),
+                                        steps=body.get("steps"),
+                                        channel_id=cid,
+                                        env=owner.env,
+                                        reject_stale=True,
+                                    )
                                     if body.get("render_profile") or body.get("profile_id"):
                                         from platodoom.films_colab import _align_manifest_for_target_profile
 
-                                        raw_req_rp = body.get("render_profile") or body.get("profile_id")
-                                        req_prof = _resolve_episode_route_render_profile(
-                                            ep_manifest,
-                                            requested_profile=raw_req_rp,
-                                            steps=body.get("steps"),
-                                            channel_id=cid,
-                                            env=owner.env,
-                                            reject_stale=True,
-                                        )
-                                        ep_manifest = _align_manifest_for_target_profile(ep_manifest, req_prof)
+                                        ep_manifest = _align_manifest_for_target_profile(ep_manifest, eff_enq_rp)
+                                    ep_manifest = _stamp_manifest_per_clip_realism_lora(
+                                        ep_manifest,
+                                        render_profile=eff_enq_rp,
+                                    )
                                     enq = enqueue_studio_episode_job(
                                         store,
                                         cid,
@@ -33178,20 +32874,26 @@ class FilmsLocalServer:
                                 else:
                                     ep_manifest = copy.deepcopy(body)
                                 ep_manifest["channel_id"] = cid_req
-                                _inspect_episode_voice_and_staleness(ep_manifest, reject_stale=True)
+                                eff_enq_rp2 = _resolve_episode_route_render_profile(
+                                    ep_manifest,
+                                    requested_profile=(
+                                        body.get("render_profile")
+                                        or body.get("profile_id")
+                                        or ep_manifest.get("render_profile")
+                                    ),
+                                    steps=body.get("steps"),
+                                    channel_id=cid_req,
+                                    env=owner.env,
+                                    reject_stale=True,
+                                )
                                 if body.get("render_profile") or body.get("profile_id"):
                                     from platodoom.films_colab import _align_manifest_for_target_profile
 
-                                    raw_req_rp = body.get("render_profile") or body.get("profile_id")
-                                    req_prof = _resolve_episode_route_render_profile(
-                                        ep_manifest,
-                                        requested_profile=raw_req_rp,
-                                        steps=body.get("steps"),
-                                        channel_id=cid_req,
-                                        env=owner.env,
-                                        reject_stale=True,
-                                    )
-                                    ep_manifest = _align_manifest_for_target_profile(ep_manifest, req_prof)
+                                    ep_manifest = _align_manifest_for_target_profile(ep_manifest, eff_enq_rp2)
+                                ep_manifest = _stamp_manifest_per_clip_realism_lora(
+                                    ep_manifest,
+                                    render_profile=eff_enq_rp2,
+                                )
                                 enq = enqueue_studio_episode_job(
                                     store,
                                     cid_req,
@@ -33384,18 +33086,57 @@ class FilmsLocalServer:
                             from platodoom.image_prompt_compiler import compile_qwen_image_prompt
 
                             body = self._read_json_body()
-                            res = compile_qwen_image_prompt(
-                                prompt=body.get("prompt"),
-                                references=body.get("references") if body.get("references") is not None else (),
-                                transparent_background=body.get("transparent_background", False),
-                                resolution_tier=body.get("resolution_tier", "2k"),
-                                backend=body.get("backend"),
-                                store=owner._get_image_studio_store(),
-                                config=owner._config_override,
-                                env=owner.env,
-                                agy_runner_fn=owner._agy_runner_fn,
-                                genai_client_fn=owner._genai_client_fn,
-                            )
+                            llm_kw = _extract_universal_llm_kwargs(body, owner=owner, default_backend="auto")
+                            req_backend = body.get("backend") if body.get("backend") not in (None, "") else llm_kw["backend"]
+
+                            def _run_img_compile(cancel_token: Optional[Any] = None) -> Dict[str, Any]:
+                                return compile_qwen_image_prompt(
+                                    prompt=body.get("prompt"),
+                                    references=body.get("references") if body.get("references") is not None else (),
+                                    transparent_background=body.get("transparent_background", False),
+                                    resolution_tier=body.get("resolution_tier", "2k"),
+                                    backend=req_backend,
+                                    preset=llm_kw["preset"],
+                                    base_url=llm_kw["base_url"],
+                                    model_id=llm_kw["model_id"],
+                                    api_key=llm_kw["api_key"],
+                                    thinking=llm_kw["thinking"],
+                                    manual_wire_protocol=llm_kw["manual_wire_protocol"],
+                                    cancel_token=cancel_token,
+                                    store=owner._get_image_studio_store(),
+                                    config=owner._config_override,
+                                    env=owner.env,
+                                    transport_fn=owner._transport_fn,
+                                    subprocess_fn=owner._subprocess_fn,
+                                    agy_runner_fn=owner._agy_runner_fn,
+                                    genai_client_fn=owner._genai_client_fn,
+                                )
+
+                            if bool(body.get("async", False)):
+                                snap = owner.compile_jobs.submit(
+                                    _wrap_compile_worker(
+                                        lambda ctx: _run_img_compile(cancel_token=ctx.cancel_token),
+                                        config=owner._config_override,
+                                        env=owner.env,
+                                    ),
+                                    kind="image_prompt_compile",
+                                    provider_id=req_backend,
+                                    model_id=llm_kw["model_id"],
+                                    metadata={"resolution_tier": body.get("resolution_tier", "2k")},
+                                )
+                                self._send_json(
+                                    202,
+                                    {
+                                        "ok": True,
+                                        "async": True,
+                                        "compile_job_id": snap["compile_job_id"],
+                                        "state": snap["state"],
+                                        "job": snap,
+                                    },
+                                )
+                                return
+
+                            res = _run_img_compile(cancel_token=None)
                             self._send_json(200, res)
                             return
 
@@ -33593,15 +33334,24 @@ class FilmsLocalServer:
                                         if (isinstance(raw_src, str) and raw_src.strip())
                                         else job_payload.get("prompt")
                                     )
+                                    llm_kw_job = _extract_universal_llm_kwargs(job_payload, owner=owner, default_backend="auto")
                                     compiled_result = compile_qwen_image_prompt(
                                         prompt=src_prompt,
                                         references=cand_refs if cand_refs is not None else (),
                                         transparent_background=job_payload.get("transparent_background", False),
                                         resolution_tier=job_payload.get("resolution_tier", "2k"),
-                                        backend=job_payload.get("compiler_backend"),
+                                        backend=job_payload.get("compiler_backend") or llm_kw_job["backend"],
+                                        preset=llm_kw_job["preset"],
+                                        base_url=llm_kw_job["base_url"],
+                                        model_id=llm_kw_job["model_id"],
+                                        api_key=llm_kw_job["api_key"],
+                                        thinking=llm_kw_job["thinking"],
+                                        manual_wire_protocol=llm_kw_job["manual_wire_protocol"],
                                         store=owner._get_image_studio_store(),
                                         config=owner._config_override,
                                         env=owner.env,
+                                        transport_fn=owner._transport_fn,
+                                        subprocess_fn=owner._subprocess_fn,
                                         agy_runner_fn=owner._agy_runner_fn,
                                         genai_client_fn=owner._genai_client_fn,
                                     )
@@ -33703,6 +33453,11 @@ class FilmsLocalServer:
                                 conflict_policy=str(
                                     body.get("conflict_policy") or owner._get_default_conflict_policy()
                                 ),
+                                entity_id=body.get("entity_id"),
+                                state_hash=body.get("state_hash"),
+                                provenance=body.get("provenance"),
+                                style_label=body.get("style_label"),
+                                visual_style=body.get("visual_style"),
                             )
                             dst_path = str(res.get("destination_gcs_path") or "")
                             if dst_path:
@@ -34405,22 +34160,16 @@ class FilmsLocalServer:
                         return
 
                     self._send_json(404, {"ok": False, "code": "NOT_FOUND", "message": f"Not found: {route}"})
-                except FilmsError as exc:
-                    self._send_json(exc.status_code, exc.to_payload())
                 except Exception as exc:
-                    if hasattr(exc, "to_payload") and hasattr(exc, "status_code"):
-                        try:
-                            err_body = dict(exc.to_payload())
-                            err_body.setdefault("code", err_body.get("error_code") or err_body.get("error") or getattr(exc, "code", "ERROR"))
-                            self._send_json(int(getattr(exc, "status_code", 500)), err_body)
-                            return
-                        except Exception:
-                            pass
-                    logger.exception("Unhandled /films request error on %s %s", method, route)
-                    self._send_json(
-                        500,
-                        {"ok": False, "code": "INTERNAL_ERROR", "message": f"Unexpected server error: {exc}"},
+                    status, err_body = _serialize_api_exception(
+                        exc,
+                        config=owner._config_override,
+                        env=owner.env,
+                        fallback_route=route,
                     )
+                    if status >= 500:
+                        logger.exception("Unhandled /films request error on %s %s", method, route)
+                    self._send_json(status, err_body)
 
             def do_GET(self) -> None:
                 self._dispatch("GET")
