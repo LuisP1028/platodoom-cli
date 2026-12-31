@@ -125,6 +125,8 @@ RUNTIME_BUNDLE_MANIFEST: Tuple[str, ...] = (
     "platodoom/cli.py",
     "platodoom/config.py",
     "platodoom/dialogue_assembler.py",
+    "platodoom/director_room.py",
+    "platodoom/director_tools.py",
     "platodoom/discovery.py",
     "platodoom/episode_compiler.py",
     "platodoom/films.py",
@@ -198,6 +200,7 @@ RUNTIME_BUNDLE_MANIFEST: Tuple[str, ...] = (
     "platodoom/voice_studio.py",
     "platodoom/watermark.py",
     "platodoom/web_api.py",
+    "platodoom/world_deltas.py",
     "platodoom/assets/platodoom_logo.png",
     "platodoom/assets/platodoom_utf8_blocks_truecolor.ansi",
     "curation/__init__.py",
@@ -438,7 +441,7 @@ def bootstrap_directory_platodoom_runtime(
 ) -> Dict[str, Any]:
     """
     Bootstraps a self-contained `<workspace_dir>/.platodoom/` directory containing:
-      - `<workspace_dir>/.platodoom/runtime/` (strictly the 198 runtime files in `RUNTIME_BUNDLE_MANIFEST`)
+      - `<workspace_dir>/.platodoom/runtime/` (strictly the 201 runtime files in `RUNTIME_BUNDLE_MANIFEST`)
       - `<workspace_dir>/.platodoom/config.json` (0o600 permissions, default_model="qwen3.8-27b")
       - `<workspace_dir>/.platodoom/sessions/` (0o700 permissions)
       - `<workspace_dir>/.platodoom/cache/responses/` (0o700 permissions)
