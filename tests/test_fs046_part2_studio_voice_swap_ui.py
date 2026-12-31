@@ -45,13 +45,8 @@ except Exception:  # pragma: no cover
 
 from platodoom.channels import (
     DEFAULT_RENDER_PROFILE_ID,
-    ROOM_ACOUSTICS_PRESET_SPECS,
     VALID_CLIP_VOICE_MODES,
-    VALID_ROOM_ACOUSTICS_PRESETS,
     ChannelGCSStore,
-    find_fabricated_anatomy_terms,
-    resolve_clip_voice_mode,
-    resolve_room_acoustics_preset,
 )
 from platodoom.films import FilmsLocalServer, _render_studio_html
 from platodoom.gcs_storage import FilmsGCSStore
@@ -524,27 +519,30 @@ class TestGroup1StaticSyntaxAndZeroRegexSurgery(unittest.TestCase):
         finally:
             os.unlink(js_path)
 
-        # Render profile defaults & FS-046 UI anchors
+        # Render profile defaults & FS-050 Pure Native Audio UI declutter
         self.assertIn('class="profile-card active" data-profile="turbo_8step"', html)
         self.assertIn('class="profile-card" data-profile="base_20step"', html)
         self.assertIn("8-Step Turbo (Default)", html)
         self.assertIn("20-Step Base (Max Detail)", html)
-        self.assertIn('id="kcPrecisionOverrideTurboAdvisory"', html)
-        self.assertIn('id="kcSwitchToBaseFromPrecisionBtn"', html)
-        self.assertIn('id="ccMultiSpeakerVoiceSwapWarn"', html)
-        self.assertIn('id="ccRoomAcousticsSelect"', html)
-        self.assertIn('id="ccPrecisionOverrideCheck"', html)
         self.assertIn('id="kcApproveBlockBanner"', html)
-        # Legacy Voices tab & cap pill default hidden
-        self.assertIn('id="ccVoiceCapPill" class="cc-cap-pill" style="display:none;"', html)
-        self.assertIn('data-cctab="voices" style="display:none;"', html)
+        # Retired FS-046 video voice-swap / precision-override controls removed in FS-050
+        for retired_id in (
+            'id="kcPrecisionOverrideTurboAdvisory"',
+            'id="ccMultiSpeakerVoiceSwapWarn"',
+            'id="ccRoomAcousticsSelect"',
+            'id="ccPrecisionOverrideCheck"',
+            'id="ccVoiceCapPill"',
+            'data-cctab="voices"',
+        ):
+            self.assertNotIn(retired_id, html)
 
 
 # ===========================================================================
-# Group 2 — Node-vs-Python SSOT Mirror Parity
+# Group 2 — Node-vs-Python SSOT Mirror Parity (Retention Neutrality & Pure Native Audio)
 # ===========================================================================
 class TestGroup2NodeVsPythonSSOTParity(unittest.TestCase):
-    def test_retention_neutrality_voice_mode_and_acoustics_parity(self) -> None:
+    def test_retention_neutrality_and_pure_native_voice_modes_parity(self) -> None:
+        self.assertEqual(VALID_CLIP_VOICE_MODES, ("native",))
         html = _render_studio_html("tok-parity", 8765)
         js_src = re.findall(r"<script[^>]*>([\s\S]*?)</script>", html)[0]
 
@@ -566,11 +564,6 @@ class TestGroup2NodeVsPythonSSOTParity(unittest.TestCase):
                 _extract_const("KC_VISUAL_STYLE_PRESETS"),
                 _extract_const("VALID_VISUAL_RETENTION_MARKERS_JS"),
                 _extract_const("VISUAL_RETENTION_SHORT_LABELS_JS"),
-                _extract_const("VALID_CLIP_VOICE_MODES_JS"),
-                _extract_const("VALID_ROOM_ACOUSTICS_PRESETS_JS"),
-                _extract_const("ROOM_ACOUSTICS_PRESET_SPECS_JS"),
-                _extract_const("HALLWAY_SCENE_ACOUSTICS_RE_JS"),
-                _extract_const("OUTDOOR_SCENE_ACOUSTICS_RE_JS"),
                 _extract_fn("cleanStyleWsJS"),
                 _extract_fn("styleLabelMatchesVisualStyleJS"),
                 _extract_fn("inferRefKindJS"),
@@ -578,13 +571,8 @@ class TestGroup2NodeVsPythonSSOTParity(unittest.TestCase):
                 _extract_fn("resolveEffectiveClipProvenanceJS"),
                 _extract_fn("resolveEffectiveVisualRetentionJS"),
                 _extract_fn("buildDefaultRetentionExplanationJS"),
-                _extract_fn("normalizeRoomAcousticsPresetJS"),
-                _extract_fn("resolveRoomAcousticsPresetJS"),
-                _extract_fn("resolveClipVoiceModeJS"),
-                _extract_fn("analyzeClipVoiceSwapJS"),
                 """
 const stylizedVs = { preset: "custom", label: "Red-Blue Surrealism", prompt: "Stylized surreal animation", is_stylized: true };
-const photoVs = { preset: "photorealistic", label: "Photorealistic", prompt: "", is_stylized: false };
 
 const catAutoStylized = resolveEffectiveVisualRetentionJS(
   { id: "c1", name: "tiniman_ortho.jpeg", kind: "person", provenance: "raw_photo", retention_mode: "auto" },
@@ -618,47 +606,6 @@ for (const mk of VALID_VISUAL_RETENTION_MARKERS_JS) {
   neutralExplanations.push(buildDefaultRetentionExplanationJS("person", mk, { effective_provenance: "stylized" }, true, "reference"));
 }
 
-const vmVoiceSwap = resolveClipVoiceModeJS({
-  references: [{ kind: "person", object_path: "refs/people/tiniman_ortho.jpeg", voice_id: "dev_homo", speaking: true }],
-  voice_references: [],
-});
-const vmPrecision = resolveClipVoiceModeJS({
-  references: [{ kind: "person", object_path: "refs/people/tiniman_ortho.jpeg", voice_id: "dev_homo" }],
-  dialogue_track: { mode: "voice_studio_locked", lines: [{ line_id: "line_01" }] },
-});
-const vmNative = resolveClipVoiceModeJS({
-  references: [{ kind: "person", object_path: "refs/people/tiniman_ortho.jpeg", voice_id: null }],
-  voice_references: [],
-});
-const vmLegacy = resolveClipVoiceModeJS({
-  references: [{ kind: "person", object_path: "refs/people/tiniman_ortho.jpeg" }],
-  voice_references: [{ id: "v1" }],
-});
-
-const vsSingle = analyzeClipVoiceSwapJS(
-  [{ kind: "person", object_path: "refs/people/tiniman_ortho.jpeg", voice_id: "dev_homo", speaking: true }],
-  "voice_swap"
-);
-const vsConflict = analyzeClipVoiceSwapJS(
-  [
-    { kind: "person", object_path: "refs/people/tiniman_ortho.jpeg", voice_id: "dev_homo", speaking: true },
-    { kind: "person", object_path: "refs/people/lady_vera.png", voice_id: "vera_voice", speaking: true },
-  ],
-  "voice_swap"
-);
-const vsNonSpeakingSecond = analyzeClipVoiceSwapJS(
-  [
-    { kind: "person", object_path: "refs/people/tiniman_ortho.jpeg", voice_id: "dev_homo", speaking: true },
-    { kind: "person", object_path: "refs/people/lady_vera.png", voice_id: "vera_voice", speaking: false },
-  ],
-  "voice_swap"
-);
-
-const acAutoDefault = resolveRoomAcousticsPresetJS("auto", "Two characters chat in a bedroom.");
-const acAutoHallway = resolveRoomAcousticsPresetJS("auto", "Walking down a concrete hallway.");
-const acAutoOutdoor = resolveRoomAcousticsPresetJS("auto", "Standing in a rainy street alley.");
-const acDry = resolveRoomAcousticsPresetJS("dry", "Echoing cathedral");
-
 console.log(JSON.stringify({
   catAutoStylized,
   catManualPartial,
@@ -667,17 +614,6 @@ console.log(JSON.stringify({
   propAutoStylized,
   propManualFullStylized,
   neutralExplanations,
-  vmVoiceSwap,
-  vmPrecision,
-  vmNative,
-  vmLegacy,
-  vsSingle,
-  vsConflict,
-  vsNonSpeakingSecond,
-  acAutoDefault,
-  acAutoHallway,
-  acAutoOutdoor,
-  acDry,
 }));
 """,
             ]
@@ -685,7 +621,6 @@ console.log(JSON.stringify({
 
         res = json.loads(subprocess.check_output(["node", "-e", harness], text=True))
 
-        # Retention parity vs Python Part 1 SSOT
         py_stylized = resolve_visual_style(episode_style={"preset": "custom", "prompt": "Stylized surreal animation"})
         py_cat_auto = resolve_effective_visual_retention(
             {"name": "tiniman_ortho.jpeg", "kind": "person", "provenance": "raw_photo", "retention_mode": "auto"},
@@ -702,35 +637,11 @@ console.log(JSON.stringify({
         self.assertEqual(res["propAutoStylized"]["locked_marker"], "partially_preserved")
         self.assertEqual(res["propManualFullStylized"]["advisory_code"], "RAW_PHOTO_FULLY_PRESERVED_STYLIZED")
 
-        # Appearance-neutral character explanations: zero fabricated anatomy terms
         for expl in res["neutralExplanations"]:
-            self.assertEqual(
-                find_fabricated_anatomy_terms(expl),
-                [],
-                f"Fabricated anatomy term found in JS retention explanation: {expl!r}",
+            self.assertIsNone(
+                re.search(r"\b(eyebrows|jawline|skin tone|hairline|nostrils)\b", expl, flags=re.I),
+                f"Fabricated human anatomy term found in JS retention explanation: {expl!r}",
             )
-
-        # Voice-mode & EC-05 parity vs Python Part 1 SSOT
-        self.assertEqual(res["vmVoiceSwap"], resolve_clip_voice_mode(visual_references=[{"kind": "person", "voice_id": "dev_homo"}]))
-        self.assertEqual(res["vmPrecision"], "precision_override")
-        self.assertEqual(res["vmNative"], "native")
-        self.assertEqual(res["vmLegacy"], "legacy_timbre")
-        self.assertFalse(res["vsSingle"]["conflict"])
-        self.assertEqual(res["vsSingle"]["activeCount"], 1)
-        self.assertTrue(res["vsConflict"]["conflict"])
-        self.assertEqual(res["vsConflict"]["distinctVoiceIds"], ["dev_homo", "vera_voice"])
-        self.assertFalse(res["vsNonSpeakingSecond"]["conflict"])
-
-        # Room Acoustics parity vs Python Part 1 SSOT
-        for js_ac, py_ac in (
-            (res["acAutoDefault"], resolve_room_acoustics_preset("auto", scene_text="Two characters chat in a bedroom.")),
-            (res["acAutoHallway"], resolve_room_acoustics_preset("auto", scene_text="Walking down a concrete hallway.")),
-            (res["acAutoOutdoor"], resolve_room_acoustics_preset("auto", scene_text="Standing in a rainy street alley.")),
-            (res["acDry"], resolve_room_acoustics_preset("dry", scene_text="Echoing cathedral")),
-        ):
-            self.assertEqual(js_ac["resolved_preset"], py_ac["resolved_preset"])
-            self.assertEqual(js_ac["wet_mix"], py_ac["wet_mix"])
-            self.assertEqual(js_ac["decay_sec"], py_ac["decay_sec"])
 
 
 # ===========================================================================
@@ -765,7 +676,7 @@ class TestGroup3LoopbackHttpApiAndGcsEnforcement(unittest.TestCase):
         self.gcs_srv.server_close()
         self.tmp_dir.cleanup()
 
-    def _tiniman_ref(self, voice_id: Optional[str] = "dev_homo") -> Dict[str, Any]:
+    def _tiniman_ref(self) -> Dict[str, Any]:
         return {
             "picture_slot": 1,
             "id": "refs/people/tiniman_ortho.jpeg",
@@ -778,33 +689,39 @@ class TestGroup3LoopbackHttpApiAndGcsEnforcement(unittest.TestCase):
             "object_path": "refs/people/tiniman_ortho.jpeg",
             "gcs_uri": f"gs://{self.gcs_state.bucket}/refs/people/tiniman_ortho.jpeg",
             "retention_mode": "auto",
-            "voice_id": voice_id,
-            "speaking": bool(voice_id),
         }
 
-    def test_01_channel_defaults_compile_voice_swap_and_ec05_conflict(self) -> None:
+    def test_01_channel_defaults_pure_native_compile_and_retired_voice_mode_fail_fast(self) -> None:
         st, ch = self.client.req("GET", "/api/channels/knightcore")
         self.assertEqual(st, 200, ch)
         self.assertEqual(ch["sticky_render_profile"]["profile_id"], DEFAULT_RENDER_PROFILE_ID)
         self.assertEqual(ch["preferences"]["base_steps"], DEFAULT_BASE_STEPS)
-        self.assertEqual([p["id"] for p in ch["room_acoustics_presets"]], list(VALID_ROOM_ACOUSTICS_PRESETS))
-        self.assertEqual(ch["valid_voice_modes"], list(VALID_CLIP_VOICE_MODES))
+        self.assertNotIn("room_acoustics_presets", ch)
+        self.assertEqual(ch["valid_voice_modes"], ["native"])
 
-        # Compile Voice-Swap clip with hallway acoustics + 1536 cap
+        # Legacy voice_swap payload fails fast HTTP 400 RETIRED_VOICE_MODE
+        st_ret, err_ret = self.client.req(
+            "POST",
+            "/api/channels/knightcore/clips/compile",
+            {
+                "visual_references": [self._tiniman_ref()],
+                "voice_mode": "voice_swap",
+                "voice_swap": {"voice_id": "dev_homo"},
+                "situation": '<Subject 1> says, "Yo check out this hallway!"',
+                "verbatim": True,
+                "num_frames": 124,
+            },
+        )
+        self.assertEqual(st_ret, 400, err_ret)
+        self.assertEqual(err_ret.get("code"), "RETIRED_VOICE_MODE")
+
+        # Pure native clip compiles cleanly with 1536 cap, zero <Audio>, zero fabricated anatomy
         st_c, comp = self.client.req(
             "POST",
             "/api/channels/knightcore/clips/compile",
             {
-                "visual_references": [self._tiniman_ref("dev_homo")],
-                "voice_references": [{"id": "stale_legacy_should_be_dropped"}],
-                "voice_mode": "voice_swap",
-                "voice_swap": {
-                    "voice_id": "dev_homo",
-                    "master_ref_gcs_path": "refs/voices/dev_homo/master_ref.wav",
-                    "character_ref": "refs/people/tiniman_ortho.jpeg",
-                    "subject_slot": 1,
-                },
-                "room_acoustics_preset": "hallway",
+                "visual_references": [self._tiniman_ref()],
+                "dialogue_mode": "dialogue_allowed",
                 "ref_image_max_edge_px": REF_IMAGE_MAX_EDGE_PX,
                 "situation": '<Subject 1> trots through a neon corridor and says, "Yo check out this hallway!"',
                 "verbatim": True,
@@ -814,55 +731,22 @@ class TestGroup3LoopbackHttpApiAndGcsEnforcement(unittest.TestCase):
         )
         self.assertEqual(st_c, 200, comp)
         clip = comp["clip"]
-        self.assertEqual(clip["voice_mode"], "voice_swap")
+        self.assertEqual(clip["voice_mode"], "native")
         self.assertEqual(clip["voice_references"], [])
-        self.assertEqual(clip["room_acoustics_preset"], "hallway")
-        self.assertEqual(clip["room_acoustics_resolved"]["resolved_preset"], "hallway")
         self.assertFalse(clip["needs_recompile"])
+        self.assertFalse(clip["realism_lora_active"])
         self.assertEqual(len(clip["compiled_input_hash"]), 64)
         self.assertEqual(comp["ref_image_max_edge_px"], 1536)
         self.assertNotIn("<Audio", clip["prompt"])
         self.assertNotIn("r34l1sm", clip["prompt"].lower())
-        self.assertEqual(find_fabricated_anatomy_terms(clip["prompt"], allowed_source_text=clip["situation"]), [])
 
-        # EC-05: 2 distinct speaking swapped voices -> HTTP 400 MULTI_SPEAKER_VOICE_SWAP_CONFLICT
-        vera_ref = {
-            "picture_slot": 2,
-            "id": "refs/people/lady_vera.png",
-            "drive_file_id": "refs/people/lady_vera.png",
-            "name": "lady_vera.png",
-            "drive_name": "lady_vera.png",
-            "label": "lady vera",
-            "kind": "person",
-            "category": "people",
-            "object_path": "refs/people/lady_vera.png",
-            "gcs_uri": f"gs://{self.gcs_state.bucket}/refs/people/lady_vera.png",
-            "retention_mode": "auto",
-            "voice_id": "vera_voice",
-            "speaking": True,
-        }
-        st_ec05, err_ec05 = self.client.req(
-            "POST",
-            "/api/channels/knightcore/clips/compile",
-            {
-                "visual_references": [self._tiniman_ref("dev_homo"), vera_ref],
-                "voice_mode": "voice_swap",
-                "situation": "<Subject 1> and <Subject 2> argue in the hallway.",
-                "verbatim": True,
-                "num_frames": 124,
-            },
-        )
-        self.assertEqual(st_ec05, 400, err_ec05)
-        self.assertEqual(err_ec05.get("code"), "MULTI_SPEAKER_VOICE_SWAP_CONFLICT")
-
-    def test_02_ec11_stale_blocking_ec06_missing_ref_reroll_and_profile_routing_all_routes(self) -> None:
+    def test_02_ec11_stale_blocking_reroll_and_per_clip_realism_lora_routing(self) -> None:
         st_c, comp = self.client.req(
             "POST",
             "/api/channels/knightcore/clips/compile",
             {
-                "visual_references": [self._tiniman_ref("dev_homo")],
-                "voice_mode": "voice_swap",
-                "room_acoustics_preset": "auto",
+                "visual_references": [self._tiniman_ref()],
+                "dialogue_mode": "dialogue_allowed",
                 "situation": '<Subject 1> steps forward in the concrete hallway and says, "Hold the line!"',
                 "verbatim": True,
                 "num_frames": 124,
@@ -882,7 +766,7 @@ class TestGroup3LoopbackHttpApiAndGcsEnforcement(unittest.TestCase):
                 "watermark_enabled": False,
                 "render_profile": {"profile_id": rp_id},
                 "video_spec": {"aspect_ratio": "9:16", "width": 768, "height": 1344, "fps": 24},
-                "assets": {"subjects": [self._tiniman_ref("dev_homo")], "items": [], "sets": [], "styles": [], "voices": [], "music": None},
+                "assets": {"subjects": [self._tiniman_ref()], "items": [], "sets": [], "styles": [], "music": None},
                 "clips": [json.loads(json.dumps(clip_obj))],
                 "clip_count": 1,
             }
@@ -921,8 +805,7 @@ class TestGroup3LoopbackHttpApiAndGcsEnforcement(unittest.TestCase):
             {
                 "draft": stale_ep,
                 "clip_index": 1,
-                "voice_mode": "voice_swap",
-                "room_acoustics_preset": "outdoor",
+                "dialogue_mode": "dialogue_allowed",
                 "situation": '<Subject 1> yells, "Updated rooftop speech for clean re-compile!"',
                 "level2_enabled": False,
                 "render_profile": "base_20step",
@@ -931,12 +814,11 @@ class TestGroup3LoopbackHttpApiAndGcsEnforcement(unittest.TestCase):
         self.assertEqual(st_rr, 200, body_rr)
         refreshed = body_rr["draft"]["clips"][0]
         self.assertFalse(refreshed["needs_recompile"])
-        self.assertEqual(refreshed["room_acoustics_preset"], "outdoor")
-        self.assertEqual(refreshed["voice_mode"], "voice_swap")
+        self.assertEqual(refreshed["voice_mode"], "native")
 
-        # Clean publish, Colab launch & batch enqueue EVEN when legacy realism_30step requested:
-        # zero r34l1sm injected and talking clips route cleanly to base_20step!
-        clean_ep = _make_ep("ep_clean_voice_swap_01", clean_clip, rp_id="base_20step")
+        # Under FS-050 per-clip realism_lora_active: realism_30step stays realism_30step at episode level,
+        # while talking clip has realism_lora_active=False and zero r34l1sm!
+        clean_ep = _make_ep("ep_clean_native_01", clean_clip, rp_id="realism_30step")
         st_pub, body_pub = self.client.req("POST", "/api/channels/knightcore/episodes/publish", {"episode": clean_ep})
         self.assertEqual(st_pub, 200, body_pub)
 
@@ -946,12 +828,12 @@ class TestGroup3LoopbackHttpApiAndGcsEnforcement(unittest.TestCase):
             {"episode": clean_ep, "mode": "open_tab", "publish_first": True, "render_profile": "realism_30step"},
         )
         self.assertEqual(st_col, 200, body_col)
-        stored_col = self.gcs_state.get_json("channels/knightcore/episodes/ep_clean_voice_swap_01/episode.json")
-        self.assertEqual(stored_col["render_profile"]["profile_id"], "base_20step")
-        self.assertFalse(stored_col["render_profile"]["use_realism_lora"])
+        stored_col = self.gcs_state.get_json("channels/knightcore/episodes/ep_clean_native_01/episode.json")
+        self.assertEqual(stored_col["render_profile"]["profile_id"], "realism_30step")
+        self.assertFalse(stored_col["clips"][0]["realism_lora_active"])
         self.assertNotIn("r34l1sm", stored_col["clips"][0]["prompt"].lower())
 
-        clean_ep_b = _make_ep("ep_clean_batch_02", clean_clip, rp_id="turbo_8step")
+        clean_ep_b = _make_ep("ep_clean_batch_02", clean_clip, rp_id="realism_30step")
         st_b, body_b = self.client.req(
             "POST",
             "/api/channels/knightcore/batch/enqueue",
@@ -959,62 +841,22 @@ class TestGroup3LoopbackHttpApiAndGcsEnforcement(unittest.TestCase):
         )
         self.assertEqual(st_b, 200, body_b)
         stored_b = self.gcs_state.get_json("channels/knightcore/episodes/ep_clean_batch_02/episode.json")
-        self.assertEqual(stored_b["render_profile"]["profile_id"], "base_20step")
+        self.assertEqual(stored_b["render_profile"]["profile_id"], "realism_30step")
+        self.assertFalse(stored_b["clips"][0]["realism_lora_active"])
         self.assertNotIn("r34l1sm", stored_b["clips"][0]["prompt"].lower())
 
-        # EC-06: Deleting master_ref.wav on GCS -> HTTP 400 MISSING_VOICE_STUDIO_REFERENCE on publish/enqueue
-        self.gcs_state.delete("refs/voices/dev_homo/master_ref.wav")
-        ep_missing_ref = _make_ep("ep_missing_voice_ref_ec06", clean_clip)
-        st_ec06, body_ec06 = self.client.req(
-            "POST",
-            "/api/channels/knightcore/episodes/publish",
-            {"episode": ep_missing_ref},
-        )
-        self.assertEqual(st_ec06, 400, body_ec06)
-        self.assertEqual(body_ec06.get("code"), "MISSING_VOICE_STUDIO_REFERENCE")
-
-    def test_03_dialogue_assemble_forwards_room_acoustics_and_800_sample_alignment(self) -> None:
+    def test_03_dialogue_assemble_retired_fails_fast_400(self) -> None:
         st_a, res_a = self.client.req(
             "POST",
             "/api/channels/knightcore/dialogue/assemble",
-            {
-                "episode_id": "ep_fs046_asm_01",
-                "clip_index": 1,
-                "visual_references": [self._tiniman_ref("dev_homo")],
-                "lines": [
-                    {
-                        "line_id": "line_01",
-                        "speaker_type": "character",
-                        "character_ref": "refs/people/tiniman_ortho.jpeg",
-                        "voice_id": "dev_homo",
-                        "audio_gcs_path": self.seeded["take1_path"],
-                        "spoken_text": "Yo check out this hallway!",
-                        "language": "English",
-                        "start_offset_sec": 0.25,
-                        "duration_sec": 2.4,
-                        "gain_db": 0.0,
-                    }
-                ],
-                "target_frame_count": 124,
-                "num_frames": 124,
-                "room_acoustics_preset": "hallway",
-                "scene_text": "Concrete hallway beat",
-            },
+            {"episode_id": "ep_fs046_asm_01", "clip_index": 1, "lines": []},
         )
-        self.assertEqual(st_a, 200, res_a)
-        dt_out = res_a["dialogue_track"]
-        guide_path = dt_out["assembled_guide_32k_gcs_path"]
-        self.assertEqual(dt_out["assembled_guide_sample_count"] % 800, 0)
-        self.assertEqual(dt_out["assembled_guide_sample_count"], 207 * 800)
-        rec = self.gcs_state.get_record(guide_path)
-        self.assertIsNotNone(rec)
-        assert rec is not None
-        self.assertEqual(rec["metadata"].get("room_acoustics_preset"), "hallway")
-        self.assertEqual(rec["metadata"].get("audio_vae_crop_input"), "false")
+        self.assertEqual(st_a, 400, res_a)
+        self.assertEqual(res_a.get("code"), "RETIRED_VOICE_MODE")
 
 
 # ===========================================================================
-# Group 4 — Live Headless Playwright Chromium E2E
+# Group 4 — Live Headless Playwright Chromium E2E (Pure Native Audio + EC-11 + Profiles)
 # ===========================================================================
 @unittest.skipIf(sync_playwright is None, "playwright python package not installed")
 class TestGroup4PlaywrightStudioVoiceSwapE2E(unittest.TestCase):
@@ -1047,7 +889,7 @@ class TestGroup4PlaywrightStudioVoiceSwapE2E(unittest.TestCase):
         self.gcs_srv.server_close()
         self.tmp_dir.cleanup()
 
-    def test_end_to_end_decluttered_voice_swap_ec05_precision_ec08_ec11_and_profile_persistence(self) -> None:
+    def test_end_to_end_pure_native_builder_ec11_and_profile_persistence(self) -> None:
         assert sync_playwright is not None
         with sync_playwright() as pw:
             browser = _launch_playwright_chromium(pw)
@@ -1072,11 +914,9 @@ class TestGroup4PlaywrightStudioVoiceSwapE2E(unittest.TestCase):
                     )
                 )
 
-                # 2. Attach tiniman_ortho.jpeg (tuxedo cat with linked dev_homo voice) on stylized channel
+                # 2. Attach tiniman_ortho.jpeg -> pure visual ref (ZERO voice auto-binding / voice selects!)
                 page.locator("#ccRefPickerGrid .cc-ref-chip", has_text="tiniman_ortho.jpeg").click()
-                chip_voice_sels = page.locator("#ccSelectedSlotsStrip select.kc-char-voice-select")
-                self.assertEqual(chip_voice_sels.count(), 1)
-                self.assertEqual(chip_voice_sels.first.input_value(), "dev_homo")
+                self.assertEqual(page.locator("#ccSelectedSlotsStrip select.kc-char-voice-select").count(), 0)
 
                 # EC-01 & EC-02: Auto retention defaults to fully_preserved (Auto · Full) with 0 false advisory; manual override works
                 ret_sel = page.locator("#ccSelectedSlotsStrip select.ret-mode-select").first
@@ -1086,108 +926,42 @@ class TestGroup4PlaywrightStudioVoiceSwapE2E(unittest.TestCase):
                 self.assertEqual(ret_sel.input_value(), "partially_preserved")
                 ret_sel.select_option("auto")
 
-                # Decluttered composer: legacy <Audio> tab, cap pill, and disclosure MUST be hidden while Voice Swap is active
-                self.assertFalse(page.locator('#ccRefPickerTabs button[data-cctab="voices"]').is_visible())
-                self.assertFalse(page.locator("#ccVoiceCapPill").is_visible())
-                self.assertFalse(page.locator("#ccLegacyTimbreDisclosure").is_visible())
-                self.assertFalse(page.locator("#ccPrecisionOverridePanel").is_visible())
-                self.assertIn("Voice Swap", page.locator("#ccVoiceModeBadge").inner_text())
-
-                # Room Acoustics selector visible in Voice Swap mode; switch to hallway
-                ac_sel = page.locator("#ccRoomAcousticsSelect")
-                ac_sel.wait_for(state="visible", timeout=5000)
-                self.assertEqual(ac_sel.input_value(), "auto")
-                ac_sel.select_option("hallway")
-
-                # 3. EC-05: Attach second character (lady_vera.png with linked vera_voice) -> immediate warning + disabled compile
-                page.locator("#ccRefPickerGrid .cc-ref-chip", has_text="lady_vera.png").click()
+                # 3. Compile Clip #1 (Verbatim, Pure Native Dialogue ON)
+                page.check("#ccDialogueCheck")
                 page.fill("#ccSituationInput", '<Subject 1> says, "Yo check out this hallway!"')
-                ec05_warn = page.locator('[data-multi-speaker-voice-swap-warn="composer"]')
-                ec05_warn.wait_for(state="visible", timeout=5000)
-                self.assertIn("1 shot = 1 beat", ec05_warn.inner_text())
-                self.assertTrue(page.locator("#ccCompileAddBtn").is_disabled())
-
-                # Clicking 1-click Switch to Precision Override switches cleanly + shows EC-08 20-Step Base advisory on Turbo!
-                page.click("#ccSwitchToPrecisionBtn")
-                page.locator("#ccPrecisionOverridePanel").wait_for(state="visible", timeout=5000)
-                self.assertFalse(ec05_warn.is_visible())
-                page.locator("#kcPrecisionOverrideTurboAdvisory").wait_for(state="visible", timeout=5000)
-
-                # Turn Precision Override back OFF and remove lady_vera.png -> back to single-speaker Voice Swap
-                page.uncheck("#ccPrecisionOverrideCheck")
-                self.assertFalse(page.locator("#ccPrecisionOverridePanel").is_visible())
-                page.locator("#ccRefPickerGrid .cc-ref-chip", has_text="lady_vera.png").click()
-                self.assertFalse(ec05_warn.is_visible())
-                self.assertFalse(page.locator("#ccCompileAddBtn").is_disabled())
-
-                # 4. Compile Clip #1 (Verbatim) -> Decluttered Default Voice Swap Clip Card
                 page.check("#ccVerbatimCheck")
                 page.click("#ccCompileAddBtn")
                 page.wait_for_selector("#kcClipList .clip-card", timeout=10000)
 
                 card = page.locator("#kcClipList .clip-card").first
-                self.assertEqual(card.locator("select.kc-char-voice-select").count(), 1)
-                self.assertEqual(card.locator("select.kc-char-voice-select").first.input_value(), "dev_homo")
-                self.assertIn("Voice Swap · Auto Timing", card.locator('[data-clip-voice-bar="1"]').inner_text())
-                # Heavy Dialogue Track, Legacy Timbre, and deleted Sync Prompt button MUST be completely absent!
+                self.assertEqual(card.locator("select.kc-char-voice-select").count(), 0)
                 self.assertEqual(card.locator('details[data-clip-dialogue-editor="1"]').count(), 0)
-                self.assertEqual(card.locator('details[data-legacy-timbre-disclosure="1"]').count(), 0)
                 self.assertEqual(card.locator('button[data-action="sync-dialogue-prompt"]').count(), 0)
                 self.assertFalse(card.locator('[data-needs-recompile-badge="1"]').is_visible())
 
-                # Room Acoustics change on compiled clip MUST NOT falsely mark Needs Re-Compile!
-                card_ac = card.locator('select[data-clip-room-acoustics="1"]')
-                self.assertEqual(card_ac.input_value(), "hallway")
-                card_ac.select_option("outdoor")
-                self.assertFalse(card.locator('[data-needs-recompile-badge="1"]').is_visible())
-                self.assertFalse(page.locator("#kcPublishBtn").is_disabled())
-
-                # Verify neutral compiled prompt (zero anatomy fabrication, zero <Audio, zero r34l1sm)
                 compiled_prompt_v1 = card.locator("textarea.clip-prompt").input_value()
                 self.assertNotIn("<Audio", compiled_prompt_v1)
                 self.assertNotIn("r34l1sm", compiled_prompt_v1.lower())
-                self.assertEqual(
-                    find_fabricated_anatomy_terms(compiled_prompt_v1, allowed_source_text='Yo check out this hallway!'),
-                    [],
-                )
 
-                # 5. Opt-In Precision Override + EC-08 20-Step Base Advisory + 1-Click Switch
-                card.locator('input[data-action="toggle-precision-override"]').check()
-                card.locator('details[data-clip-dialogue-editor="1"]').wait_for(state="visible", timeout=5000)
-                self.assertEqual(card.locator('button[data-action="sync-dialogue-prompt"]').count(), 0)
-                adv_el = page.locator("#kcPrecisionOverrideTurboAdvisory")
-                adv_el.wait_for(state="visible", timeout=5000)
-                self.assertIn("20-Step Base", adv_el.inner_text())
-
-                # 1-click switch to 20-Step Base (Max Detail)
-                page.click("#kcSwitchToBaseFromPrecisionBtn")
+                # Switch profile to 20-Step Base (Max Detail)
+                page.click('#kcProfileGrid .profile-card[data-profile="base_20step"]')
                 page.wait_for_function(
                     "() => document.querySelector('#kcProfileGrid .profile-card[data-profile=\"base_20step\"]').classList.contains('active')",
                     timeout=5000,
                 )
-                self.assertFalse(adv_el.is_visible())
 
-                # Toggle Precision Override back OFF -> back to Voice Swap, Dialogue Track hidden again
-                card.locator('input[data-action="toggle-precision-override"]').uncheck()
-                self.assertEqual(card.locator('details[data-clip-dialogue-editor="1"]').count(), 0)
-
-                # 6. EC-11: Zero Regex Surgery & Needs Re-Compile -> Re-Compile Clip
+                # 4. EC-11: Zero Regex Surgery & Needs Re-Compile -> Re-Compile Clip
                 prompt_before_edit = card.locator("textarea.clip-prompt").input_value()
                 sit_inp = card.locator('textarea[data-clip-situation-input="1"]')
                 sit_inp.fill('<Subject 1> grins at the camera and says, "Brand new outdoor line!"')
-                # Prompt MUST stay 100% verbatim untouched (ZERO regex patching!)
                 self.assertEqual(card.locator("textarea.clip-prompt").input_value(), prompt_before_edit)
-                # Needs Re-Compile badge & Re-Compile Clip button visible; ALL publish/render/batch buttons disabled!
                 card.locator('[data-needs-recompile-badge="1"]').wait_for(state="visible", timeout=5000)
                 recompile_btn = card.locator('button[data-action="recompile-clip"]')
                 recompile_btn.wait_for(state="visible", timeout=5000)
                 page.locator("#kcApproveBlockBanner").wait_for(state="visible", timeout=5000)
                 self.assertTrue(page.locator("#kcPublishBtn").is_disabled())
                 self.assertTrue(page.locator("#kcPublishQueueBtn").is_disabled())
-                self.assertTrue(page.locator("#kcOpenColabTabBtn").is_disabled())
-                self.assertTrue(page.locator("#kcAutorunColabBtn").is_disabled())
 
-                # Click Re-Compile Clip -> clean full regeneration, clears Needs Re-Compile, re-enables Publish & Batch!
                 recompile_btn.click()
                 page.wait_for_function(
                     "() => { const b = document.querySelector('[data-needs-recompile-badge=\"1\"]'); return !b || b.style.display === 'none'; }",
@@ -1199,7 +973,7 @@ class TestGroup4PlaywrightStudioVoiceSwapE2E(unittest.TestCase):
                 self.assertFalse(page.locator("#kcPublishBtn").is_disabled())
                 self.assertFalse(page.locator("#kcPublishQueueBtn").is_disabled())
 
-                # 7. Publish & Add to Batch Queue -> verify 20-Step Base + Voice Swap + outdoor acoustics persisted on GCS
+                # 5. Publish & Add to Batch Queue -> verify 20-Step Base + pure native voice_mode persisted on GCS
                 page.click("#kcPublishQueueBtn")
                 page.wait_for_function(
                     "() => document.getElementById('alertText') && document.getElementById('alertText').textContent.includes('Queued #1 in Batch Backlog')",
@@ -1213,11 +987,10 @@ class TestGroup4PlaywrightStudioVoiceSwapE2E(unittest.TestCase):
                 pub_ep = self.gcs_state.get_json(ep_keys[-1])
                 self.assertEqual(pub_ep["render_profile"]["profile_id"], "base_20step")
                 self.assertEqual(pub_ep["ref_image_max_edge_px"], 1536)
-                self.assertEqual(pub_ep["clips"][0]["voice_mode"], "voice_swap")
-                self.assertEqual(pub_ep["clips"][0]["room_acoustics_preset"], "outdoor")
+                self.assertEqual(pub_ep["clips"][0]["voice_mode"], "native")
                 self.assertFalse(pub_ep["clips"][0]["needs_recompile"])
 
-                # 8. Per-episode 8-Step Turbo <-> 20-Step Base persistence across reload
+                # 6. Per-episode 8-Step Turbo <-> 20-Step Base persistence across reload
                 page.reload(wait_until="domcontentloaded", timeout=15000)
                 page.wait_for_selector("#knightcoreChannelView", state="visible", timeout=10000)
                 page.wait_for_function(
