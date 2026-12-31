@@ -827,13 +827,6 @@
   box-shadow: 0 0 10px rgba(94, 224, 245, 0.25);
 }
 
-.prod-toggle-btn.is-voice-locked {
-  border-color: rgba(242, 184, 75, 0.72);
-  color: #ffe3a8;
-  opacity: 0.92;
-  cursor: not-allowed;
-}
-
 .prod-toggle-led {
   width: 7px;
   height: 7px;
@@ -845,11 +838,6 @@
 .prod-toggle-btn.is-on .prod-toggle-led {
   background: var(--pd-cyan-hot);
   box-shadow: 0 0 8px var(--pd-cyan-glow);
-}
-
-.prod-toggle-btn.is-voice-locked .prod-toggle-led {
-  background: var(--pd-amber);
-  box-shadow: 0 0 8px rgba(242, 184, 75, 0.85);
 }
 
 .prod-frames-wrap {

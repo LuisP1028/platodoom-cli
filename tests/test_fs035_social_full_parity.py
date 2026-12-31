@@ -80,7 +80,18 @@ from server.seed_starter_assets import (
     synthesize_starter_video_mp4,
 )
 from http.server import ThreadingHTTPServer
-from tests.test_web_api import _FullGCSServerState, _make_full_gcs_handler, _http_request
+try:
+    from tests.test_web_api import _FullGCSServerState, _make_full_gcs_handler, _http_request
+except ModuleNotFoundError:
+    import importlib.util as _ilu
+
+    _tw_spec = _ilu.spec_from_file_location("_local_test_web_api", Path(__file__).resolve().parent / "test_web_api.py")
+    assert _tw_spec is not None and _tw_spec.loader is not None
+    _tw_mod = _ilu.module_from_spec(_tw_spec)
+    _tw_spec.loader.exec_module(_tw_mod)
+    _FullGCSServerState = _tw_mod._FullGCSServerState
+    _make_full_gcs_handler = _tw_mod._make_full_gcs_handler
+    _http_request = _tw_mod._http_request
 
 
 def _synthesize_wav_file(dst: Path, duration_sec: float = 3.0) -> None:
@@ -138,8 +149,26 @@ class TestFS035SocialFullParity(unittest.TestCase):
             "PLATODOOM_GCS_UPLOAD_API_BASE": upload_base,
             "PLATODOOM_DISABLE_ONDEMAND_ORCHESTRATOR": "1",
         }
-        env.pop("PLATODOOM_GEMINI_API_KEY", None)
-        env.pop("GEMINI_API_KEY", None)
+        for secret_env in (
+            "PLATODOOM_GEMINI_API_KEY",
+            "GEMINI_API_KEY",
+            "HF_TOKEN",
+            "PLATODOOM_HF_TOKEN",
+            "HUGGING_FACE_HUB_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "PLATODOOM_ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "PLATODOOM_OPENAI_API_KEY",
+            "OPENROUTER_API_KEY",
+            "PLATODOOM_OPENROUTER_API_KEY",
+            "XAI_API_KEY",
+            "PLATODOOM_XAI_API_KEY",
+            "PLATODOOM_WEB_COMPILER_BACKEND",
+            "PLATODOOM_WEB_COMPILER_BASE_URL",
+            "PLATODOOM_WEB_COMPILER_MODEL",
+            "PLATODOOM_WEB_COMPILER_THINKING",
+        ):
+            env.pop(secret_env, None)
 
         gcs = FilmsGCSStore(
             bucket=bucket,
@@ -341,7 +370,11 @@ class TestFS035SocialFullParity(unittest.TestCase):
                     "overall_soundscape": "Ambient audio from <Video 1>.",
                     "non_diegetic_music": "None.",
                 }
-            has_dialogue = "DIALOGUE ALLOWED" in usr_p.upper() or "<Audio 1>" in usr_p
+            has_dialogue = (
+                "NATIVE MINIMAX-H3 SPEECH ENABLED" in usr_p.upper()
+                or "DIALOGUE ALLOWED" in usr_p.upper()
+                or "DIALOGUE_ALLOWED" in usr_p.upper()
+            )
             has_style = "<Picture 2>" in usr_p
             if has_dialogue:
                 return {
@@ -455,7 +488,7 @@ class TestFS035SocialFullParity(unittest.TestCase):
             self.assertEqual(c_bad, 400)
             self.assertEqual(r_bad["error"], "INVALID_RETENTION_MODE")
 
-        # 2c. Retention override on voice ref -> 400 INVALID_RETENTION_MODE
+        # 2c. Legacy voice_refs -> fail-fast 400 RETIRED_VOICE_MODE (FS-050 §3.4)
         c_vbad, r_vbad = _post_json(
             "/api/web/submit/scene",
             {
@@ -466,7 +499,7 @@ class TestFS035SocialFullParity(unittest.TestCase):
             },
         )
         self.assertEqual(c_vbad, 400)
-        self.assertEqual(r_vbad["error"], "INVALID_RETENTION_MODE")
+        self.assertEqual(r_vbad["error"], "RETIRED_VOICE_MODE")
 
         # 2d. Incompatible retention override on style ref -> 400 INVALID_RETENTION_MODE
         c_sbad, r_sbad = _post_json(
@@ -527,16 +560,31 @@ class TestFS035SocialFullParity(unittest.TestCase):
             )
             return code, json.loads(raw.decode("utf-8"))
 
-        # Stylized 30-Step Base (Non-Realism) + Style Ref + per-ref retention + Voice Ref auto-locking Dialogue ON + 243f (10s)
+        def _wait_job(jid: str, target_states: Sequence[str], *, target_svc: Optional[WebApiService] = None) -> Dict[str, Any]:
+            targets = {s.upper() for s in target_states}
+            deadline = time.monotonic() + 10.0
+            last: Dict[str, Any] = {}
+            while time.monotonic() < deadline:
+                if target_svc is not None:
+                    last = target_svc.get_job_status(jid)
+                else:
+                    code_j, _, raw_j = _http_request(f"{api_base}/api/web/jobs/{jid}")
+                    self.assertEqual(code_j, 200)
+                    last = json.loads(raw_j.decode("utf-8"))
+                if str(last.get("state") or "").upper() in targets:
+                    return last
+                time.sleep(0.05)
+            self.fail(f"Job '{jid}' did not reach {sorted(targets)}; last={last}")
+
+        # Stylized 30-Step Base (Non-Realism) + Style Ref + per-ref retention + Pure Native Dialogue ON + 243f (10s) -> HTTP 202 async
         c_ok, r_ok = _post_auth_json(
             "/api/web/submit/scene",
             {
                 "channel_id": "knightcore",
                 "visual_refs": [{**person_ref, "retention_mode": "fully_preserved"}, style_ref],
-                "voice_refs": [voice_ref],
                 "visual_style": "low_poly_ps2",
                 "render_profile": "base_30step",
-                "dialogue_mode": "non_verbal_only",  # Must be unconditionally auto-locked to dialogue_allowed!
+                "dialogue_mode": "dialogue_allowed",
                 "num_frames": 243,
                 "scenario": "The knight delivers a battle vow at the gate.",
                 "creator": "PS2Creator",
@@ -544,16 +592,19 @@ class TestFS035SocialFullParity(unittest.TestCase):
                 "description": "Full controls test clip",
             },
         )
-        self.assertEqual(c_ok, 200, msg=r_ok)
-        self.assertEqual(r_ok["state"], "QUEUED")
-        self.assertEqual(r_ok["job"]["render_profile_id"], "base_30step")
+        self.assertEqual(c_ok, 202, msg=r_ok)
+        self.assertEqual(r_ok["state"], "PENDING_COMPILE")
         self.assertTrue(r_ok["gcs_prefix"].startswith("platodoomsocial/"))
+        q_ok = _wait_job(r_ok["batch_job_id"], ("QUEUED",))
+        self.assertEqual(q_ok["job"]["render_profile_id"], "base_30step")
         self.assertEqual(triggered[-1], "episodes")
 
         ep_doc, _ = gcs.get_json(f"{r_ok['gcs_prefix']}/episode.json")
         self.assertEqual(ep_doc["render_profile"]["profile_id"], "base_30step")
         self.assertFalse(ep_doc["render_profile"]["use_realism_lora"])
         self.assertEqual(ep_doc["dialogue_mode"], "dialogue_allowed")
+        self.assertEqual(ep_doc["assets"]["voices"], [])
+        self.assertFalse(ep_doc["clips"][0].get("realism_lora_active"))
         self.assertEqual(ep_doc["video_spec"]["num_frames"], 243)
         self.assertEqual(len(ep_doc["assets"]["styles"]), 1)
         self.assertNotIn("r34l1sm", ep_doc["clips"][0]["prompt"].lower())
@@ -567,7 +618,7 @@ class TestFS035SocialFullParity(unittest.TestCase):
         self.assertEqual(meta_doc["creator_handle"], "ps2creator")
         self.assertTrue(meta_doc["creator_user_id"])
 
-        # 4. Character Swap with 8-Step Turbo profile routed into platodoomsocial/
+        # 4. Character Swap with 8-Step Turbo profile routed into platodoomsocial/ -> HTTP 202 async
         vid_ref = {
             "name": "starter_stage_solo_9x16.mp4",
             "object_path": "refs/videos/starter_stage_solo_9x16.mp4",
@@ -584,15 +635,17 @@ class TestFS035SocialFullParity(unittest.TestCase):
                 "title": "Turbo Swap Test",
             },
         )
-        self.assertEqual(c_sw, 200, msg=r_sw)
-        self.assertEqual(r_sw["job"]["render_profile_id"], "swap_turbo_8step")
+        self.assertEqual(c_sw, 202, msg=r_sw)
+        self.assertEqual(r_sw["state"], "PENDING_COMPILE")
         self.assertTrue(r_sw["gcs_prefix"].startswith("platodoomsocial/"))
+        q_sw = _wait_job(r_sw["batch_job_id"], ("QUEUED",))
+        self.assertEqual(q_sw["job"]["render_profile_id"], "swap_turbo_8step")
         self.assertEqual(triggered[-1], "swap")
         sw_manifest, _ = gcs.get_json(f"{r_sw['gcs_prefix']}/swap_job.json")
         self.assertEqual(sw_manifest["render_profile"]["profile_id"], "swap_turbo_8step")
         self.assertNotIn("r34l1sm", sw_manifest["prompt"].lower())
 
-        # 5. B2 Fix: Upfront missing Gemini key (503) & FatalGeminiAuthOrBillingError (401 redacted, 0 retries!)
+        # 5. Upfront missing API credentials (503, 0 GCS writes) & async FatalGeminiAuthOrBillingError (FAILED + [REDACTED] + refunded quota!)
         svc_nokey = WebApiService(
             gcs_store=gcs,
             channel_store=ch_store,
@@ -600,6 +653,7 @@ class TestFS035SocialFullParity(unittest.TestCase):
             env=env,
             genai_client_fn=None,
         )
+        self.addCleanup(svc_nokey.close)
         before_nokey_objs = set(state.objects.keys())
         with self.assertRaises(Exception) as ctx_nokey:
             svc_nokey.submit_custom_scene({"channel_id": "knightcore", "visual_refs": [person_ref], "scenario": "Test"})
@@ -625,41 +679,57 @@ class TestFS035SocialFullParity(unittest.TestCase):
             env=env_with_key,
             genai_client_fn=_fatal_auth_fn,
         )
-        with self.assertRaises(Exception) as ctx_fatal:
-            svc_fatal.submit_custom_scene(
-                {"channel_id": "knightcore", "visual_refs": [person_ref], "scenario": "Test"},
-                ip_key="198.51.100.51",
-            )
-        self.assertEqual(getattr(ctx_fatal.exception, "status_code", None), 401)
-        err_msg = str(ctx_fatal.exception)
+        self.addCleanup(svc_fatal.close)
+        res_fatal = svc_fatal.submit_custom_scene(
+            {"channel_id": "knightcore", "visual_refs": [person_ref], "scenario": "Test"},
+            ip_key="198.51.100.51",
+        )
+        self.assertEqual(res_fatal["http_status"], 202)
+        self.assertEqual(res_fatal["state"], "PENDING_COMPILE")
+        failed_view = _wait_job(res_fatal["batch_job_id"], ("FAILED",), target_svc=svc_fatal)
+        err_msg = str((failed_view.get("error") or {}).get("message") or "")
         self.assertNotIn(secret_aiza, err_msg)
         self.assertNotIn(secret_custom, err_msg)
         self.assertIn("[REDACTED]", err_msg)
+        # Refunded anonymous quota restores remaining back to 1
+        q_after_refund = svc_fatal.auth_store.get_quota_summary(user_id=None, ip_key="198.51.100.51")
+        self.assertEqual(q_after_refund["remaining"], 1)
 
-        # 6. Transient failure -> HTTP 202 PENDING_COMPILE, recovered cleanly by sweep_pending_compile_jobs
-        svc_trans = WebApiService(
+        # 6. Crash-stranded PENDING_COMPILE job in GCS recovered cleanly by single-owner WebApiService.reconcile_pending_compile_jobs
+        ep_id_orph, dt_orph, iso_orph = generate_social_episode_id()
+        pfx_orph = build_social_episode_prefix(ep_id_orph, dt_orph)
+        enq_orph = enqueue_website_submission_job(
+            gcs,
+            queue_kind="episodes",
+            channel_id="knightcore",
+            submission_payload={
+                "channel_id": "knightcore",
+                "visual_references": [person_ref],
+                "scenario": "Recover me after restart",
+                "render_profile": "turbo_8step",
+                "aspect_ratio": "9:16",
+                "num_frames": 124,
+                "episode_id": ep_id_orph,
+                "target_id": ep_id_orph,
+                "gcs_output_prefix": pfx_orph,
+            },
+            queue_namespace="platodoomsocial",
+            source="platodoomsocial",
+            gcs_output_prefix=pfx_orph,
+        )
+        svc_rec = WebApiService(
             gcs_store=gcs,
             channel_store=ch_store,
             config={"bucket": gcs.bucket},
             env=env,
-            genai_client_fn=lambda **_k: (_ for _ in ()).throw(TimeoutError("Temporary 504 gateway timeout")),
-        )
-        res_202 = svc_trans.submit_custom_scene(
-            {"channel_id": "knightcore", "visual_refs": [person_ref], "scenario": "Retry me later", "render_profile": "turbo_8step"},
-            ip_key="198.51.100.52",
-        )
-        self.assertEqual(res_202["http_status"], 202)
-        self.assertEqual(res_202["state"], "PENDING_COMPILE")
-
-        sweep_res = sweep_pending_compile_jobs(
-            ch_store,
             lock_dir=tmp_root / "locks",
-            env=env,
             genai_client_fn=_fake_gemini_compiler,
         )
-        self.assertTrue(sweep_res["ok"])
-        self.assertIn(res_202["batch_job_id"], sweep_res["compiled_job_ids"])
-        recovered_status = svc.get_job_status(res_202["batch_job_id"])
+        self.addCleanup(svc_rec.close)
+        rec_res = svc_rec.reconcile_pending_compile_jobs(wait=True, timeout_sec=10.0)
+        self.assertTrue(rec_res["ok"])
+        self.assertIn(enq_orph["batch_job_id"], rec_res["dispatched_job_ids"])
+        recovered_status = svc_rec.get_job_status(enq_orph["batch_job_id"])
         self.assertEqual(recovered_status["state"], "QUEUED")
         self.assertEqual(recovered_status["job"]["render_profile_id"], "turbo_8step")
 
